@@ -5,6 +5,8 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { sourceHash } from "../blood-server/bukkit-host/sources.ts";
 import { parseArgs, runProbe } from "./lib/client-probe.ts";
 import { linkTree } from "./lib/proc.ts";
 import { freePort, Rcon } from "./lib/server.ts";
@@ -16,6 +18,10 @@ const flag = process.argv.indexOf("--server");
 let server = flag > 0 ? process.argv[flag + 1] : "";
 if (!existsSync(join(paper, "plugins/WelcomeMessage.jar"))) throw new Error(`no Paper folder at ${paper}: run bun tools/fetch-paper.ts`);
 
+// The server embeds the compiled host: Java edited without `generate.ts` would be tested against old classes.
+if (!readFileSync(join(root, "blood-server/mc-proto/bukkit_host_classes.blood"), "utf8").includes(`/// sources ${sourceHash()}\n`)) {
+  throw new Error("the embedded host classes are behind their sources: run bun blood-server/bukkit-host/generate.ts");
+}
 const work = mkdtempSync(join(tmpdir(), "plugin-check-"));
 if (!server) {
   server = join(work, "mchyper-blood");
