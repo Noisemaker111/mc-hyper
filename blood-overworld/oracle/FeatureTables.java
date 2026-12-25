@@ -231,6 +231,7 @@ public final class FeatureTables {
                 }
                 return put(3, provider(from, check), number(get(p, "values")), apart, low);
             }
+            case "RotatedBlockProvider": { Block b = (Block) get(p, "block"); return put(7, id(b.defaultBlockState().setValue(BlockStateProperties.AXIS, Direction.Axis.X))); }
             case "NoiseProvider": {
                 List<Integer> l = new ArrayList<>(List.of(4, noise(p, "parameters"), real((double) (Float) get(p, "scale"))));
                 listed(l, (List<?>) get(p, "states"), check);
@@ -474,6 +475,7 @@ public final class FeatureTables {
             }
             case "sculk_patch": return put(38, num(c, "chargeCount"), num(c, "amountPerCharge"), num(c, "spreadAttempts"), num(c, "growthRounds"), num(c, "spreadRounds"), number(get(c, "extraRareGrowths")), real((Float) get(c, "catalystChance")));
             case "pointed_dripstone": return put(37, real((Float) get(c, "chanceOfTallerDripstone")), real((Float) get(c, "chanceOfDirectionalSpread")), real((Float) get(c, "chanceOfSpreadRadius2")), real((Float) get(c, "chanceOfSpreadRadius3")));
+            case "block_pile": return put(40, provider(get(c, "stateProvider"), false));
             case "fossil": return put(39, num(c, "maxEmptyCornersAllowed"), ((List<?>) get(c, "fossilStructures")).size(), processors(get(c, "fossilProcessors")), processors(get(c, "overlayProcessors")));
             default: throw new Unported(n);
         }
@@ -546,6 +548,8 @@ public final class FeatureTables {
             }
         }
         starts.add("" + flat.size());
+        List<String> pieces = new ArrayList<>();
+        for (String n : JigsawTables.features(all)) pieces.add("" + placed(all.lookupOrThrow(Registries.PLACED_FEATURE).getOrThrow(ResourceKey.create(Registries.PLACED_FEATURE, net.minecraft.resources.ResourceLocation.withDefaultNamespace(n)))));
         List<String> biomes = new ArrayList<>(), has = new ArrayList<>();
         ClimateTables.walk(get(get(param.value().parameters(), "index"), "root"), biomes, new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
         int words = (flat.size() + 63) / 64;
@@ -590,6 +594,7 @@ public final class FeatureTables {
         set("SET_KELP", "Kelp and its stem.", set(s -> s.is(Blocks.KELP) || s.is(Blocks.KELP_PLANT)));
         set("SET_KELP_TOP", "Kelp's growing end.", set(s -> s.is(Blocks.KELP)));
         set("SET_CHEST", "Chests.", set(s -> s.is(Blocks.CHEST)));
+        set("SET_STORE", "What can be filled from loot.", set(s -> s.getBlock() instanceof EntityBlock e && e.newBlockEntity(BlockPos.ZERO, s) instanceof net.minecraft.world.RandomizableContainer));
         Set<Block> loose = tag(net.minecraft.tags.BlockTags.UNSTABLE_BOTTOM_CENTER);
         set("SET_HANGS", "What a chain can hang from.", set(s -> !loose.contains(s.getBlock()) && !(s.getBlock() instanceof FallingBlock) && s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)));
         set("SET_STILL", "Water and lava at rest.", set(s -> s == Blocks.WATER.defaultBlockState() || s == Blocks.LAVA.defaultBlockState()));
@@ -722,6 +727,7 @@ public final class FeatureTables {
         ClimateTables.array("FEATURE_STEPS", "u64", "Where each step's features begin among them all.", starts);
         ClimateTables.array("FEATURE_NAMES", "str", "Every overworld feature, in the game's order.", said);
         ClimateTables.array("FEATURE_AT", "u64", "Where each is in `FEATURES`; 0 for one that is not ported.", places);
+        ClimateTables.array("PIECE_FEATURES", "u64", "Where the features are that structures have for pieces, by name.", pieces);
         GroundTables.one("FEATURE_WORDS", "u64", "How many words a biome's features take.", words);
         ClimateTables.array("BIOME_FEATURES", "u64", "The features of each biome, as `BIOME_NAMES`, a bit each.", has);
         ClimateTables.source = "levelgen/placement/PlacedFeature.placeWithContext";

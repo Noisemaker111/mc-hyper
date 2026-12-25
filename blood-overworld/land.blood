@@ -111,6 +111,10 @@ pub struct Land {
     /// The structures found so far, and which chunks were looked at for them.
     pub starts: Vec<Start>
     searched: Vec<i64>
+    /// The bare heights of chunks structures asked about, a window of 32 x 32.
+    height_keys: Vec<i64>
+    known_heights: Vec<i32>
+    joints: Joints
     /// The sets of blocks each state is in, two words a state.
     pub kinds: Vec<u64>
     /// What built blocks ask of each state, as `MARK_RUNS`.
@@ -153,6 +157,9 @@ pub fn Land.new(seed: i64) -> Land {
         gone: [],
         starts: [],
         searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
+        height_keys: Vec.filled<i64>(1024u64, 9223372036854775807i64),
+        known_heights: Vec.filled<i32>(262144u64, 0),
+        joints: Joints.new(),
         kinds,
         marks: marks(),
         dice: Dice.new(),
@@ -215,8 +222,11 @@ priv fn Land.find(l: Land, cx: i32, cz: i32) -> Option<u64> {
 /// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateCarvers
 fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
     if l.find(cx, cz) is .Some(at) { return at }
+    l.search(cx, cz)
+    let _ = l.make_room(cx, cz)
     let field = l.climate.field(cx, cz)
     l.ground.fill(mut l.climate, cx, cz)
+    l.ground.bare = false
     l.ground.build_surface(field)
     l.ground.carve(mut l.climate, field)
     let maps: Vec<i32> = Vec.filled<i32>(1536u64, -64)

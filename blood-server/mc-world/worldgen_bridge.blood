@@ -167,16 +167,12 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
     "structures from ${templates} stock templates"
 }
 
-/// Each kind of structure this server places from a grid, with how many chunks it can reach.
+/// Each kind of structure the old generator still places from a grid, with how many chunks it can reach.
 ///
 /// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
-const PLACED: [(i32, i32, i64, i32); 6] = [
-    (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 6),
-    (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 5),
+const PLACED: [(i32, i32, i64, i32); 2] = [
     (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 2),
     (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 2),
-    (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, 8),
-    (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, 8),
 ]
 
 /// The biomes a structure is chosen by, in `worldgen`'s numbers: of the surface (from high above it, where no cave biome is), y -24 and y -51.
@@ -194,8 +190,7 @@ priv fn OverworldGenEngine.anchor_biomes(mut eng: OverworldGenEngine, x: i32, z:
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.getBaseHeight
 priv fn OverworldGenEngine.anchor_height(mut eng: OverworldGenEngine, x: i32, z: i32) -> i32 {
-    eng.land.ground.fill(mut eng.land.climate, x >> 4, z >> 4)
-    let y: i32 = eng.land.ground.heights[((z & 15) * 16 + (x & 15)).to_i64().to_u64()]
+    let y: i32 = eng.land.base_height(x, z)
     if y < 63 { 63 } else if y > 220 { 220 } else { y }
 }
 
@@ -250,6 +245,9 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
         let k = p.keepers[i]
         let here: u16 = p.blocks[k.place.to_u64()]
         if k.spawner || k.bees != 0u32 || overworld.is_brushed(here) { continue }
+        let fitted = false
+        for f in 0u64..p.fittings.len() { if p.fittings[f].place == k.place { fitted = true } }
+        if fitted { continue }
         let place: i32 = k.place.to_i64().to_i32()
         out.push(DiskBlockEntity {
             id: worldgen.state_id_to_block_name_1211(p.blocks[k.place.to_u64()]).clone(),
@@ -329,6 +327,9 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         let .Ok(given) = try anvil.decode_nbt(p.fittings[i].data.view_of()) else { continue }
         let place: i32 = p.fittings[i].place.to_i64().to_i32()
         let c = move given.value
+        // The game's trial spawners say no kind; saving one says its block's.
+        if c.find_index("id") is .None { c.set("id", anvil.NbtTag.String { v: worldgen.state_id_to_block_name_1211(p.blocks[p.fittings[i].place.to_u64()]).clone() }) }
+        for k in 0u64..p.keepers.len() { if p.keepers[k].place == p.fittings[i].place { c.set("LootTableSeed", anvil.NbtTag.Long { v: p.keepers[k].seed }) } }
         c.set("x", anvil.NbtTag.Int { v: p.cx * 16 + (place & 15) })
         c.set("y", anvil.NbtTag.Int { v: (place >> 8) - 64 })
         c.set("z", anvil.NbtTag.Int { v: p.cz * 16 + ((place >> 4) & 15) })
@@ -649,11 +650,14 @@ pub fn OverworldGenEngine.locate_structure(
         "witch_hut" => "swamp_hut",
         "jungle_temple" => "jungle_pyramid",
         "abandoned_mineshaft" => "mineshaft",
+        "trial_chamber" => "trial_chambers",
+        // Any of the five: stock's tag of them.
+        "village" => "village_plains",
         _ => kind.clone(),
     }
     for i in 0u64..overworld.STRUCTURE_NAMES.len() {
         if overworld.STRUCTURE_NAMES[i] != named || overworld.STRUCTURE_KINDS[i] == 0u64 { continue }
-        let .Some((x, z)) = eng.land.nearest(i, floor_div_16(origin_x), floor_div_16(origin_z), 100) else { return .None }
+        let .Some((x, z)) = eng.land.nearest(i, kind == "village", floor_div_16(origin_x), floor_div_16(origin_z), 100) else { return .None }
         return .Some((x, eng.anchor_height(x, z), z))
     }
     if kind == "stronghold" {
@@ -726,11 +730,7 @@ pub fn OverworldGenEngine.locate_structure(
     }
 
     let (spacing, separation, salt, y_hint, max_r): (i32, i32, i64, i32, i32) = match kind {
-        "village" | "village_plains" => (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 68, 8i32),
-        "pillager_outpost" => (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 68, 8i32),
         "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
-        "ancient_city" => (worldgen.ANCIENT_CITY_SPACING, worldgen.ANCIENT_CITY_SEPARATION, worldgen.ANCIENT_CITY_SALT, -51, 20i32),
-        "trial_chamber" | "trial_chambers" => (worldgen.TRIAL_CHAMBERS_SPACING, worldgen.TRIAL_CHAMBERS_SEPARATION, worldgen.TRIAL_CHAMBERS_SALT, -26, 8i32),
         "woodland_mansion" | "mansion" => (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 68, 24i32),
         "fortress" | "nether_fortress" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 60, 8i32),
         "bastion_remnant" | "bastion" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 48, 8i32),
@@ -757,17 +757,11 @@ pub fn OverworldGenEngine.locate_structure(
                 let (cx, cz) = worldgen.potential_structure_chunk(world_seed, gx0 + dx, gz0 + dz, spacing, separation, salt)
                 let wx: i32 = cx * 16 + 8
                 let wz: i32 = cz * 16 + 8
-                let (bio, at_24, at_51) = eng.anchor_biomes(wx, wz)
+                let (bio, _, _) = eng.anchor_biomes(wx, wz)
                 let biome_ok: bool = if kind == "monument" || kind == "ocean_monument" {
                     worldgen.is_deep_ocean_biome(bio)
-                } else if kind == "ancient_city" {
-                    at_51 == worldgen.BIOME_DEEP_DARK
-                } else if kind == "trial_chamber" || kind == "trial_chambers" {
-                    at_24 != worldgen.BIOME_DEEP_DARK
                 } else if kind == "woodland_mansion" || kind == "mansion" {
                     bio == worldgen.BIOME_DARK_FOREST
-                } else if kind == "village" || kind == "village_plains" {
-                    !worldgen.is_ocean_biome(bio)
                 } else {
                     true
                 }
@@ -782,11 +776,6 @@ pub fn OverworldGenEngine.locate_structure(
                     best_x = wx
                     best_y = if kind == "monument" || kind == "ocean_monument" {
                         39i32
-                    } else if kind == "ancient_city" {
-                        -51i32
-                    } else if kind == "trial_chamber" || kind == "trial_chambers" {
-                        let th: u64 = worldgen.pos_hash_10(world_seed, wx, -24i32, wz)
-                        -28i32 + (th % 4u64).to_i32()
                     } else {
                         eng.anchor_height(wx, wz)
                     }

@@ -56,7 +56,7 @@ pub struct Cast {
 
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings.<init>
 priv fn Setting.of(turn: worldgen.StructureRotation, pivot: (i32, i32, i32), how: u8) -> Setting {
-    Setting { turn, flip: .None, pivot, box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps: 0u64, how, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true }
+    Setting { turn, flip: .None, pivot, box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps: 0u64, how, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true, falls: false }
 }
 
 /// @derived net/minecraft/world/level/block/Rotation.getRandom
@@ -94,7 +94,7 @@ fn Land.lay_cast(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     let y = l.occupied(x + 8, z + 8, kind != IGLOO && !beached)
     if !l.welcomes(which, x + 8, y, z + 8) { return .None }
     let r = large_feature_random(l.seed, cx, cz)
-    let s = Start { which, cx, cz, box: Box { x0: x, y0: 90, z0: z, x1: x, y1: 90, z1: z }, pieces: [], doors: [], casts: [] }
+    let s = Start { which, cx, cz, box: Box { x0: x, y0: 90, z0: z, x1: x, y1: 90, z1: z }, pieces: [], doors: [], casts: [], placed: [], seams: [] }
     let turn = any_turn(mut r)
     if kind == IGLOO {
         let deep: Vec<(u64, i32)> = []
@@ -211,7 +211,7 @@ priv fn Land.lay_portal(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Sta
     // Down to where three of its corners are on something.
     let corners: Vec<u16> = Vec.with_capacity<u16>(1536u64)
     for (px, pz) in [(box.x0, box.z0), (box.x1, box.z0), (box.x0, box.z1), (box.x1, box.z1)] {
-        let _ = l.base_height(px, pz)
+        l.stand_in(px >> 4, pz >> 4)
         for up in 0u64..384u64 { corners.push(l.ground.blocks[up * 256u64 + column_of(px, pz)]) }
     }
     while y > -49 {
@@ -227,7 +227,7 @@ priv fn Land.lay_portal(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Sta
     s.look = Look { stand, cold: SETUPS[setup + 5u64] == 1.0 && l.ground.warmth.at(l.climate.at_block(x, y, z), x, y, z) < 0.15f32 }
     let at: (i32, i32, i32) = (x, y, z)
     let room = s.room(at, size)
-    .Some(Start { which, cx, cz, box: room, pieces: [Piece.new(0u8, room, 2u64)], doors: [], casts: [Cast { template, at, s, large: false, setup }] })
+    .Some(Start { which, cx, cz, box: room, pieces: [Piece.new(0u8, room, 2u64)], doors: [], casts: [Cast { template, at, s, large: false, setup }], placed: [], seams: [] })
 }
 
 /// Puts this chunk's part of a template of a structure down, at the height the ground gives it.

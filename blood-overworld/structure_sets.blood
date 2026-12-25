@@ -48,10 +48,28 @@ pub fn Land.set_place(l: Land, set: u64, cx: i32, cz: i32) -> (i32, i32) {
 
 /// Whether a set has a structure try to begin in a chunk.
 ///
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement$ExclusionZone.isPlacementForbidden
+/// @derived net/minecraft/world/level/chunk/ChunkGeneratorStructureState.hasStructureChunkInRange
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.isStructureChunk
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyArbitrarySaltProbabilityReducer
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyProbabilityReducerWithDouble
 pub fn Land.set_begins(l: Land, set: u64, cx: i32, cz: i32) -> bool {
+    if !l.set_drawn(set, cx, cz) { return false }
+    let other = SETS[set * 7u64 + 5u64]
+    if other < 0 { return true }
+    let far = SETS[set * 7u64 + 6u64]
+    for x in cx - far..cx + far + 1 {
+        for z in cz - far..cz + far + 1 { if l.set_begins(other.to_i64().to_u64(), x, z) { return false } }
+    }
+    true
+}
+
+/// Whether a set's place is in a chunk and is used.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.applyAdditionalChunkRestrictions
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyPillagerOutpostReducer
+@overflow(wrap)
+priv fn Land.set_drawn(l: Land, set: u64, cx: i32, cz: i32) -> bool {
     let k: u64 = set * 7u64
     if SETS[k] > 1 && l.set_place(set, cx, cz) != (cx, cz) { return false }
     let odds = SET_ODDS[set]
@@ -59,6 +77,11 @@ pub fn Land.set_begins(l: Land, set: u64, cx: i32, cz: i32) -> bool {
     if SETS[k + 4u64] == 3 {
         let r = large_feature_random(l.seed, cx, cz)
         return r.next_double() < odds
+    }
+    if SETS[k + 4u64] == 1 {
+        let r = worldgen.LegacyRandomSource.from_seed(((cx >> 4) ^ ((cz >> 4) << 4)).to_i64() ^ l.seed)
+        let _ = r.next_int()
+        return r.next_int_bound((1.0f32 / odds.to_f32()).to_i64().to_u32()) == 0u32
     }
     let r = salted(l.seed, cx, cz, 10387320)
     r.next_float() < odds.to_f32()
@@ -111,12 +134,12 @@ priv fn Land.begin_set(mut l: Land, set: u64, cx: i32, cz: i32) {
     }
 }
 
-/// Where the nearest structure of a kind begins, up to so many cells of its grid away: the nearest ring's first, as the game finds it.
+/// Where the nearest structure of a kind (or any its set can begin) is, up to so many cells of its grid away: the nearest ring's first, as the game finds it.
 ///
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.findNearestMapStructure
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.getNearestGeneratedStructure
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.getLocatePos
-pub fn Land.nearest(mut l: Land, which: u64, cx: i32, cz: i32, reach: i32) -> Option<(i32, i32)> {
+pub fn Land.nearest(mut l: Land, which: u64, any: bool, cx: i32, cz: i32, reach: i32) -> Option<(i32, i32)> {
     let set: u64 = for i in 0u64..SET_ODDS.len() {
         let has = false
         for m in SET_FIRST[i]..SET_FIRST[i + 1u64] { if SET_MEMBERS[m * 2u64] == which.cast_signed().to_i32() { has = true } }
@@ -131,7 +154,7 @@ pub fn Land.nearest(mut l: Land, which: u64, cx: i32, cz: i32, reach: i32) -> Op
                 let (x, z) = l.set_place(set, cx + spacing * dx, cz + spacing * dz)
                 if !l.set_begins(set, x, z) { continue }
                 l.begin_set(set, x, z)
-                let hit: bool = l.starts.len() > known && l.starts[known].which == which
+                let hit: bool = l.starts.len() > known && (any || l.starts[known].which == which)
                 while l.starts.len() > known { let _ = try l.starts.pop() }
                 if !hit { continue }
                 let off: i32 = if STRUCTURE_KINDS[which] == TREASURE { 9 } else { 0 }
@@ -148,8 +171,13 @@ pub fn Land.nearest(mut l: Land, which: u64, cx: i32, cz: i32, reach: i32) -> Op
 priv fn Land.lay(mut l: Land, which: i32, cx: i32, cz: i32) -> Option<Start> {
     if which < 0 { return .None }
     let w: u64 = which.to_i64().to_u64()
-    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else if STRUCTURE_KINDS[w] < IGLOO { l.lay_single(w, cx, cz) } else { l.lay_cast(w, cx, cz) }
+    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else if STRUCTURE_KINDS[w] < IGLOO { l.lay_single(w, cx, cz) } else if STRUCTURE_KINDS[w] == JOINED { l.lay_joined(w, cx, cz) } else { l.lay_cast(w, cx, cz) }
 }
+
+/// Has the bare ground of a chunk at hand, for what reads its blocks: `base_height` may know a height without it.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.getBaseColumn
+fn Land.stand_in(mut l: Land, cx: i32, cz: i32) { if !l.ground.bare || l.ground.cx != cx || l.ground.cz != cz { l.ground.fill(mut l.climate, cx, cz) } }
 
 /// The highest block of a column of ground before surface and caves: of its water too, or only of what blocks the way.
 ///
@@ -157,6 +185,7 @@ priv fn Land.lay(mut l: Land, which: i32, cx: i32, cz: i32) -> Option<Start> {
 fn Land.occupied(mut l: Land, x: i32, z: i32, floor: bool) -> i32 {
     let y: i32 = l.base_height(x, z) - 1
     if !floor { return y }
+    l.stand_in(x >> 4, z >> 4)
     top_of(l.ground.blocks, l.kinds, FLOOR, column_of(x, z), y) - 1
 }
 

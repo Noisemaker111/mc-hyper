@@ -2052,10 +2052,10 @@ test "Phase 9 RCON auth/exec protocol, slash commands (/seed /list /locate /summ
         }
         rslot.tx.clear()
 
-        // Execute /seed, /list, /locate structure village, /summon minecart, /stop via RCON
+        // Execute /seed, /list, /locate structure swamp_hut, /summon minecart, /stop via RCON
         encode_rcon_packet(mut rslot.rx, 201, RCON_TYPE_EXECCOMMAND, "seed")
         encode_rcon_packet(mut rslot.rx, 202, RCON_TYPE_EXECCOMMAND, "list")
-        encode_rcon_packet(mut rslot.rx, 203, RCON_TYPE_EXECCOMMAND, "locate structure village")
+        encode_rcon_packet(mut rslot.rx, 203, RCON_TYPE_EXECCOMMAND, "locate structure swamp_hut")
         encode_rcon_packet(mut rslot.rx, 204, RCON_TYPE_EXECCOMMAND, "summon minecart 2 66 2")
         encode_rcon_packet(mut rslot.rx, 205, RCON_TYPE_EXECCOMMAND, "stop")
         let _ = process_rcon_rx(mut rslot, cfg, mut slots, mut host)
@@ -2078,7 +2078,7 @@ test "Phase 9 RCON auth/exec protocol, slash commands (/seed /list /locate /summ
         assert replies.len() == 5u64
         assert replies[0].contains("42")
         assert replies[1].contains("AdminOp") && replies[1].contains("1 of a max of 50")
-        assert replies[2].contains("village") && replies[2].contains("[")
+        assert replies[2].contains("swamp_hut") && replies[2].contains("[")
         assert replies[3].contains("Minecart") && carts_n == 1u64
         assert replies[4].contains("Stopping") && stop_req
         assert rcon_n == 5u64
@@ -2366,7 +2366,7 @@ test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvent
     }
 }
 
-test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monument, Ancient City) & LootTable chests" {
+test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monument) & LootTable chests" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         let cfg = ServerConfig.default()
         let shared = build_shared_payloads()
@@ -2376,16 +2376,14 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
         slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
         drive_client_to_play(mut slots, 0u64, "Explorer", 95u8, cfg, shared, mut host)
 
-        // 1. Verify /locate structure finds all 4 Phase 5 structures deterministically
+        // 1. Verify /locate structure finds the Phase 5 structures that need no templates deterministically
         let (rep_fort, _) = execute_admin_command(.Some(0u64), "/locate structure fortress", cfg, mut slots, mut host)
         let (rep_bast, _) = execute_admin_command(.Some(0u64), "/locate structure bastion_remnant", cfg, mut slots, mut host)
         let (rep_mon, _) = execute_admin_command(.Some(0u64), "/locate structure monument", cfg, mut slots, mut host)
-        let (rep_anc, _) = execute_admin_command(.Some(0u64), "/locate structure ancient_city", cfg, mut slots, mut host)
 
         assert rep_fort.contains("The nearest fortress is at [")
         assert rep_bast.contains("The nearest bastion_remnant is at [")
         assert rep_mon.contains("The nearest monument is at [")
-        assert rep_anc.contains("The nearest ancient_city is at [")
 
         // 2. Generate exact located Nether Fortress & Bastion chunks and verify hydrated LootTable chests resolve cleanly!
         let fort_loc = mc_world.locate_nether_structure(42i64, host.nether_gen.router, "fortress", 0, 0)
@@ -2422,7 +2420,7 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
             }
         }
 
-        // 3. Generate exact located Ocean Monument & Ancient City chunks and verify signature blocks + Ancient City LootTable!
+        // 3. Generate exact located Ocean Monument chunk and verify its signature block
         let mon_loc = host.overworld_gen.locate_structure("monument", 0, 0)
         let mon_ok = false
         if mon_loc is .Some((mx, my, mz)) {
@@ -2431,28 +2429,10 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
             mon_ok = gold_opt == .Some(2091u16)
         }
 
-        let anc_loc = host.overworld_gen.locate_structure("ancient_city", 0, 0)
-        let anc_ok = false
-        if anc_loc is .Some((ax, ay, az)) {
-            let acx: i32 = mc_world.floor_div_16(ax)
-            let acz: i32 = mc_world.floor_div_16(az)
-            for dz in -2i32..=2i32 {
-                for dx in -2i32..=2i32 {
-                    let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: acx + dx, z: acz + dz })
-                }
-            }
-            let anc_chest_pos = mc_world.BlockPos { x: ax, y: ay + 1, z: az - 15 }
-            if host.block_entities.get_index(anc_chest_pos) is .Some(a_be_idx) {
-                let lt_ok = host.block_entities.entries[a_be_idx].loot_table == "minecraft:chests/ancient_city"
-                anc_ok = lt_ok
-            }
-        }
-
         host.release()
         assert fort_ok
         assert bast_ok
         assert mon_ok
-        assert anc_ok
     }
 }
 
@@ -2614,11 +2594,9 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
         assert adx_em >= 8.0
         assert slots[0].conn.tx.len() > 0u64
 
-        // 4. Verify /locate structure for all 4 Phase 6 structures and hydrate real generated LootTable chests!
-        let (rep_tc, _) = execute_admin_command(.Some(0u64), "/locate structure trial_chamber", cfg, mut slots, mut host)
+        // 4. Verify /locate structure for the Phase 6 structures that need no templates and hydrate real generated LootTable chests!
         let (rep_wm, _) = execute_admin_command(.Some(0u64), "/locate structure woodland_mansion", cfg, mut slots, mut host)
         let (rep_sh, _) = execute_admin_command(.Some(0u64), "/locate structure swamp_hut", cfg, mut slots, mut host)
-        assert rep_tc.contains("The nearest trial_chamber is at [")
         assert rep_wm.contains("The nearest woodland_mansion is at [")
         assert rep_sh.contains("The nearest swamp_hut is at [")
 

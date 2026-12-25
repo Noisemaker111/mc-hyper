@@ -157,6 +157,9 @@ priv fn Land.wall_shape(l: Land, at: u16, way: u64, there: u16, x: i32, y: i32, 
 /// @derived net/minecraft/world/level/block/BaseTorchBlock.updateShape
 /// @derived net/minecraft/world/level/block/WallSignBlock.updateShape
 /// @derived net/minecraft/world/level/block/MagmaBlock.updateShape
+/// @derived net/minecraft/world/level/block/DirtPathBlock.updateShape
+/// @derived net/minecraft/world/level/block/FarmBlock.updateShape
+/// @derived net/minecraft/world/level/block/CropBlock.canSurvive
 fn Land.reshape_built(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, there: u16) -> u16 {
     let .Some(i) = built(state) else { return state }
     let first = BUILT[i]
@@ -164,6 +167,15 @@ fn Land.reshape_built(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64,
     let at: u16 = state - first
     if kind == 0u16 { return state }
     if kind == 1u16 { return if way < 2u64 { state } else { state - at / 2u16 % 5u16 * 2u16 + l.stairs_shape(at, x, y, z) * 2u16 } }
+    if kind == 14u16 {
+        // A path or a field under something solid becomes dirt again.
+        if way == 1u64 && l.is(there, SET_SOLID) && !l.marked(there, MARK_GATE) && !l.marked(there, MARK_GATE + 1u32) { l.look_again(x, y, z, state) }
+        return state
+    }
+    if kind == 15u16 {
+        let under = l.block(x, y - 1, z)
+        return if under >= FARMLAND && under <= FARMLAND + 7u16 { state } else { 0u16 }
+    }
     if kind == 2u16 || kind >= 12u16 {
         if way < 2u64 { return state }
         // The arms: north, south, west, east, a set bit for one it does not have.

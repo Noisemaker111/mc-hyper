@@ -89,6 +89,7 @@ pub fn Land.build(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
         37 => l.drip_point(at, x, y, z),
         38 => l.sculk_patch(at, x, y, z),
         39 => l.fossil(at, x, y, z),
+        40 => l.pile(at, x, y, z),
         _ => false,
     }
 }
@@ -654,6 +655,32 @@ fn Land.keep_bees(mut l: Land, x: i32, y: i32, z: i32, bees: u32) {
     let .Some(s) = l.spot(x, z) else { return }
     if l.block(x, y, z) != BEE_NEST { return }
     l.protos[s].keepers.push(Keeper { place: block_place(column_of(x, z), y).to_u32(), spawner: false, loot: 0u64, seed: 0i64, mob: 0u32, bees })
+}
+
+/// A heap of one thing, thinner towards its rim.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/BlockPileFeature.place
+/// @derived net/minecraft/world/level/levelgen/feature/BlockPileFeature.tryPlaceBlock
+/// @derived net/minecraft/world/level/levelgen/feature/BlockPileFeature.mayPlaceOn
+priv fn Land.pile(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    if y < -59 { return false }
+    let wide: i32 = 2 + l.dice.under(2)
+    let long: i32 = 2 + l.dice.under(2)
+    for dz in -long..long + 1 {
+        for dy in 0i32..2i32 {
+            for dx in -wide..wide + 1 {
+                let near: f32 = l.dice.float() * 10.0f32
+                if (dx * dx + dz * dz).to_f32() > near - l.dice.float() * 6.0f32 && l.dice.float().to_f64() >= 0.031 { continue }
+                let (px, py, pz): (i32, i32, i32) = (x + dx, y + dy, z + dz)
+                if !l.has(px, py, pz, SET_AIR) { continue }
+                let under = l.block(px, py - 1, pz)
+                if !(if under == DIRT_PATH { l.dice.flip() } else { l.is(under, SET_STURDY[1]) }) { continue }
+                let state = l.pick(f_at(at + 1u64), px, py, pz)
+                l.put(px, py, pz, state)
+            }
+        }
+    }
+    true
 }
 
 /// A chest with its back to the one wall beside it.

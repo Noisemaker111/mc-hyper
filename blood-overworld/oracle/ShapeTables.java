@@ -21,7 +21,7 @@ final class ShapeTables {
     /** How a block takes its shape from those beside it: 0 it does not, but holds water. */
     static int kind(Block b) {
         return b instanceof StairBlock ? 1 : b instanceof IronBarsBlock ? 2 : b instanceof WallBlock ? 3 : b instanceof DoorBlock ? 4 : b instanceof BedBlock ? 5 : b instanceof ChestBlock ? 6 : b instanceof LadderBlock ? 7
-            : b instanceof WallTorchBlock || b instanceof RedstoneWallTorchBlock ? 8 : b instanceof BaseTorchBlock ? 9 : b instanceof WallSignBlock ? 10 : b instanceof MagmaBlock ? 11 : b == Blocks.NETHER_BRICK_FENCE ? 13 : b instanceof FenceBlock ? 12 : 0;
+            : b instanceof WallTorchBlock || b instanceof RedstoneWallTorchBlock ? 8 : b instanceof BaseTorchBlock ? 9 : b instanceof WallSignBlock ? 10 : b instanceof MagmaBlock ? 11 : b == Blocks.NETHER_BRICK_FENCE ? 13 : b instanceof FenceBlock ? 12 : b instanceof DirtPathBlock || b instanceof FarmBlock ? 14 : b instanceof CropBlock || b instanceof StemBlock || b instanceof AttachedStemBlock ? 15 : 0;
     }
     static void write(List<String> names, Map<String, Structure> byFile) {
         List<String> rows = new ArrayList<>(), marks = new ArrayList<>(), setups = new ArrayList<>(), at = new ArrayList<>();
@@ -69,7 +69,7 @@ final class ShapeTables {
         ClimateTables.source = "block/Blocks.<clinit>";
         Object[][] named = {{"STRUCTURE_BLOCK", Blocks.STRUCTURE_BLOCK}, {"JIGSAW", Blocks.JIGSAW}, {"LADDER", Blocks.LADDER}, {"GOLD_BLOCK", Blocks.GOLD_BLOCK}, {"NETHERRACK", Blocks.NETHERRACK}, {"OBSIDIAN", Blocks.OBSIDIAN},
             {"CRYING_OBSIDIAN", Blocks.CRYING_OBSIDIAN}, {"CRACKED_BRICKS", Blocks.CRACKED_STONE_BRICKS}, {"MOSSY_BRICKS", Blocks.MOSSY_STONE_BRICKS}, {"BRICK_STAIRS", Blocks.STONE_BRICK_STAIRS}, {"MOSSY_STAIRS", Blocks.MOSSY_STONE_BRICK_STAIRS},
-            {"SUSPICIOUS_GRAVEL", Blocks.SUSPICIOUS_GRAVEL}, {"GRAVEL", Blocks.GRAVEL}, {"FROSTED_ICE", Blocks.FROSTED_ICE}};
+            {"SUSPICIOUS_GRAVEL", Blocks.SUSPICIOUS_GRAVEL}, {"GRAVEL", Blocks.GRAVEL}, {"FROSTED_ICE", Blocks.FROSTED_ICE}, {"FARMLAND", Blocks.FARMLAND}};
         for (Object[] n : named) FeatureTables.state((String) n[0], "The first state of " + BuiltInRegistries.BLOCK.getKey((Block) n[1]).getPath() + ".", ((Block) n[1]).getStateDefinition().getPossibleStates().get(0));
         FeatureTables.state("STONE_SLAB", "A slab of stone, as put down.", Blocks.STONE_SLAB.defaultBlockState());
         FeatureTables.state("BRICK_SLAB", "One of stone bricks.", Blocks.STONE_BRICK_SLAB.defaultBlockState());

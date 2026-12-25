@@ -88,10 +88,10 @@ public final class StructureTables {
         }
         ClimateTables.array("SHAFT_TURNED", "u16", "For a corridor to the north, south, west, east: rails along and across it, a torch on its near and far side, and the fences on its left and right, common then badlands.", turned);
         // What each is a kind of; those of kind 0 are not ported.
-        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure"), kind = new ArrayList<>();
+        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure", "JigsawStructure"), kind = new ArrayList<>();
         for (String n : said) kind.add("" + Math.max(0, kinds.indexOf(byFile.get(n.replace("\"", "") + ".json").getClass().getSimpleName())));
         ClimateTables.source = "levelgen/structure/StructureType";
-        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal.", kind);
+        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal, 10 one put together from pools.", kind);
 
         Map<net.minecraft.world.level.levelgen.structure.StructureSet, String> named = new IdentityHashMap<>();
         TreeMap<String, net.minecraft.world.level.levelgen.structure.StructureSet> sets = new TreeMap<>();
@@ -116,6 +116,12 @@ public final class StructureTables {
         ClimateTables.array("SET_FIRST", "u64", "Where the members of each set begin.", firsts);
         ClimateTables.array("SET_MEMBERS", "i32", "The structures of the sets, -1 for one of another dimension, each with its weight.", members);
 
+        ClimateTables.source = "levelgen/structure/TerrainAdjustment";
+        List<String> rooms = new ArrayList<>();
+        for (String n : said) rooms.add("" + byFile.get(n.replace("\"", "") + ".json").terrainAdaptation().ordinal());
+        ClimateTables.array("STRUCTURE_ROOM", "u8", "How the ground makes room for each: 0 not, 1 buries it, 2 bears it up, 3 bears it up and clears its inside, 4 closes round it.", rooms);
+        JigsawTables.write(Path.of(a[0]).resolveSibling("jigsaws_1211.blood"), all, said, byFile);
+
         ClimateTables.source = "levelgen/structure/structures/SwampHutPiece.postProcess";
         ClimateTables.array("HUT_STEPS", "i32", "How a swamp hut is built, nine numbers a step (layout: `oracle/PieceSteps.java`).", PieceSteps.of(0));
         ClimateTables.source = "levelgen/structure/structures/DesertPyramidPiece.postProcess";
@@ -133,6 +139,7 @@ public final class StructureTables {
         ShapeTables.write(said, byFile);
         ClimateTables.source = "block/Blocks.<clinit>";
         FeatureTables.state("CHAIN", "An upright chain.", Blocks.CHAIN.defaultBlockState());
+        FeatureTables.state("DIRT_PATH", "A path.", Blocks.DIRT_PATH.defaultBlockState());
         FeatureTables.state("COBWEB", "A cobweb.", Blocks.COBWEB.defaultBlockState());
         Files.writeString(Path.of(a[0]), ClimateTables.out.toString().stripTrailing() + "\n");
         System.out.println(said.size() + " structures " + said + step + order);

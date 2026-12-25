@@ -45,13 +45,15 @@ pub struct Setting {
     pub pivot: (i32, i32, i32)
     pub box: Box
     pub steps: u64
-    /// What happens to its blocks on the way: 0 those steps; 1 structure blocks stay out, 2 air too; 3 a warm ruin, 4 a cold one; 5 a portal, 6 one without its air.
+    /// What happens to its blocks on the way: 0 those steps; 1 structure blocks stay out, 2 air too; 3 a warm ruin, 4 a cold one; 5 a portal, 6 one without its air; 7 a piece with the wear at a place in `WEAR`, 8 one without its air.
     how: u8
     /// How much of a ruin is left, or how mossy a portal is.
     wear: f32
     look: Look
     /// Whether its blocks hold the water they come to be in.
     soaks: bool
+    /// Whether each of its columns stands on the ground there.
+    falls: bool
 }
 
 /// Where a portal stands, and whether it has gone cold.
@@ -78,13 +80,14 @@ struct Laid {
 /// The folders of templates that are used.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
-const FOLDERS: [str; 5] = ["fossil/", "igloo/", "shipwreck/", "underwater_ruin/", "ruined_portal/"]
+const FOLDERS: [str; 10] = ["fossil/", "igloo/", "shipwreck/", "underwater_ruin/", "ruined_portal/", "village/", "pillager_outpost/", "ancient_city/", "trail_ruins/", "trial_chambers/"]
 
 /// Takes the templates out of a server jar.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
 pub fn Land.learn(mut l: Land, jar: worldgen.JarArchive) {
     l.templates.clear()
+    l.joints = Joints.new()
     for i in 0u64..jar.names.len() {
         let name = jar.names[i]
         if !name.starts_with("data/minecraft/structure/") || !name.ends_with(".nbt") { continue }
@@ -121,6 +124,14 @@ priv fn real_at(raw: [u8], at: u64) -> f64 { std.f64.from_bits((std.bytes.load_u
 fn Template.text(t: Template, compound: u64, name: str) -> str {
     let at = field(t.raw.view_of(), compound, name)
     if at == 0u64 { "" } else { text_at(t.raw.view_of(), at) }
+}
+
+/// The number a compound of a template has under a name, 0 if it has none.
+///
+/// @derived net/minecraft/nbt/CompoundTag.getInt
+fn Template.number(t: Template, compound: u64, name: str) -> i32 {
+    let at = field(t.raw.view_of(), compound, name)
+    if at == 0u64 { 0 } else { int_at(t.raw.view_of(), at) }
 }
 
 /// A compound of a template by itself, with a root of no name.
@@ -427,14 +438,24 @@ priv fn Land.hide_five(l: Land, mut laid: Vec<Laid>, at: (i32, i32, i32), warm: 
 fn Land.put_template(mut l: Land, which: u64, at: (i32, i32, i32), s: Setting) {
     let palette: u64 = if s.how == 0u8 { l.dice.under(l.templates[which].palettes.len().to_i64().to_i32()).to_i64().to_u64() } else { l.palette_of(which, at) }
     let laid: Vec<Laid> = []
+    let joined: bool = s.how >= 7u8
+    let few: bool = joined && is_capped(s.steps)
     for i in 0u64..l.templates[which].palettes[palette].len() {
         let c = l.templates[which].palettes[palette][i]
         let p = s.turned(c.at)
         let to: (i32, i32, i32) = (at.0 + p.0, at.1 + p.1, at.2 + p.2)
+        if joined {
+            // What is put elsewhere matters only where so many blocks of all are changed.
+            if !few && (to.0 < s.box.x0 || to.0 > s.box.x1 || to.2 < s.box.z0 || to.2 > s.box.z1) { continue }
+            let one = Laid { at: to, state: c.state, data: c.data, loot: .None, seed: 0i64 }
+            if l.worn(which, s, c.at.1, mut one) { laid.push(one) }
+            continue
+        }
         let .Some(state) = (if s.how == 0u8 { l.treated(s.steps, c.state, to) } else { l.weathered(s, c.state, to) }) else { continue }
         laid.push(Laid { at: to, state, data: c.data, loot: .None, seed: 0i64 })
     }
     if s.how == 3u8 || s.how == 4u8 { l.hide_five(mut laid, at, s.how == 3u8) }
+    if few { l.change_few(mut laid, at, s.steps) }
     let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
     let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
     let ready: Vec<Laid> = []
@@ -457,7 +478,7 @@ fn Land.put_template(mut l: Land, which: u64, at: (i32, i32, i32), s: Setting) {
         }
     }
     l.let_water_in(mut dry, full_of)
-    if ready.len() > 0u64 {
+    if ready.len() > 0u64 && !joined {
         let full = Shape.new(low, high)
         for i in 0u64..ready.len() { full.fill(ready[i].at) }
         l.settle_edges(full)
@@ -496,11 +517,15 @@ priv fn Land.fit(mut l: Land, which: u64, c: Laid) {
     let (x, y, z) = c.at
     if c.loot is .Some(loot) { return l.keep(x, y, z, loot, c.seed) }
     if c.data == 0u64 { return }
-    if l.is(c.state, SET_CHEST) {
+    if l.is(c.state, SET_STORE) {
         let seed = l.dice.long()
         let table = l.templates[which].text(c.data, "LootTable")
-        for i in 0u64..LOOTS.len() { if LOOTS[i] == table { l.keep(x, y, z, i, seed) } }
-        return
+        for i in 0u64..LOOTS.len() { if LOOTS[i] == table {
+            l.keep(x, y, z, i, seed)
+            // A pot has its sherds beside its loot.
+            if field(l.templates[which].raw.view_of(), c.data, "sherds") == 0u64 { return }
+            break
+        } }
     }
     let .Some(s) = l.spot(x, z) else { return }
     if c.state >= JIGSAW && c.state <= JIGSAW + 11u16 { return }
@@ -597,7 +622,7 @@ pub fn Land.fossil(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
     }
     let cx: i32 = (x >> 4) * 16
     let cz: i32 = (z >> 4) * 16
-    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64), how: 0u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true }
+    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64), how: 0u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true, falls: false }
     let room = s.room(from, size)
     let open: i32 = 0
     for bx in [room.x0, room.x1] {

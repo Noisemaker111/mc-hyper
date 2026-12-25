@@ -80,6 +80,9 @@ pub struct Start {
     pub pieces: Vec<Piece>
     /// The openings of a mineshaft's room.
     pub doors: Vec<Box>
+    /// What the pieces of one put together from pools are, and where they meet.
+    placed: Vec<Placed>
+    seams: Vec<Seam>
     /// For each piece of one made of templates, which.
     pub casts: Vec<Cast>
 }
@@ -112,8 +115,14 @@ pub fn Land.welcomes(mut l: Land, which: u64, x: i32, y: i32, z: i32) -> bool {
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.getBaseHeight
 pub fn Land.base_height(mut l: Land, x: i32, z: i32) -> i32 {
-    l.ground.fill(mut l.climate, x >> 4, z >> 4)
-    l.ground.heights[column_of(x, z)]
+    let at: u64 = (((x >> 4) & 31) * 32 + ((z >> 4) & 31)).to_i64().to_u64()
+    let key = chunk_key(x >> 4, z >> 4)
+    if l.height_keys[at] != key {
+        l.ground.fill(mut l.climate, x >> 4, z >> 4)
+        l.height_keys[at] = key
+        for i in 0u64..256u64 { l.known_heights[at * 256u64 + i] = l.ground.heights[i] }
+    }
+    l.known_heights[at * 256u64 + column_of(x, z)]
 }
 
 /// Finds the structures that can reach a chunk.
@@ -179,7 +188,7 @@ fn Land.raise(mut l: Land, step: u64, seed: i64) {
             let .Some(i) = table[32u64 - back] else { continue }
             for p in 0u64..l.starts[i].pieces.len() {
                 if !l.starts[i].pieces[p].box.meets(here) { continue }
-                if STRUCTURE_KINDS[which] == SHAFT { l.shaft_piece(i, p) } else if STRUCTURE_KINDS[which] < IGLOO { l.single_piece(i) } else { l.cast_piece(i, p, here) }
+                if STRUCTURE_KINDS[which] == SHAFT { l.shaft_piece(i, p) } else if STRUCTURE_KINDS[which] == JOINED { l.joined_piece(i, p, here) } else if STRUCTURE_KINDS[which] < IGLOO { l.single_piece(i) } else { l.cast_piece(i, p, here) }
             }
             if STRUCTURE_KINDS[which] == PYRAMID { l.fill_cellar(i) }
         }

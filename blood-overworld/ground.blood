@@ -66,6 +66,12 @@ pub struct Ground {
     level_values: Vec<i32>
     pub cx: i32
     pub cz: i32
+    /// What structures do to the ground of the next chunk, once any does.
+    room: Vec<f64>
+    roomy: bool
+    /// Whether the blocks are as `fill` leaves them with no room made: no surface, no caves.
+    bare: bool
+    kernel: Vec<f32>
     /// The chunk's block states, `y` then `z` then `x`, from y -64.
     pub blocks: Vec<u16>
     /// The first air above each column, `z` then `x`.
@@ -129,6 +135,9 @@ pub fn Ground.new(seed: i64) -> Ground {
         level_values: Vec.filled<i32>(KNOWN_COLUMNS, 0),
         cx: 0,
         cz: 0,
+        room: [],
+        roomy: false, bare: false,
+        kernel: [],
         blocks: Vec.filled<u16>(98304u64, 0u16),
         heights: Vec.filled<i32>(256u64, -64),
         unsettled: [],
@@ -331,9 +340,10 @@ pub fn Ground.fill(mut g: Ground, mut climate: Climate, cx: i32, cz: i32) {
     g.cx = cx
     g.cz = cz
     let q: [i32; 6] = [cx - 1, -7, cz - 1, 3, 3, -65]
-    let none: [f64; 1] = [0.0]
     dropin.fill_density(shape(cx, cz), GROUND_CODE, GROUND_K, GROUND_REGIONS, GROUND_NOISE, g.noises.octaves.view_of(), g.noises.permutations.view_of(), GROUND_SPLINES,
-        GROUND_SPLINE_VALUES, GROUND_OUTS, none[0..0], GROUND_SIGN, GROUND_SURE, mut g.flats, mut g.corners, mut g.m, mut g.w, mut g.density, mut g.kind)
+        GROUND_SPLINE_VALUES, GROUND_OUTS, g.room.view_of()[0..if g.roomy { 98304u64 } else { 0u64 }], GROUND_SIGN, GROUND_SURE, mut g.flats, mut g.corners, mut g.m, mut g.w, mut g.density, mut g.kind)
+    g.bare = !g.roomy
+    g.roomy = false
     g.fill_aquifers(mut climate, q)
     dropin.fill_blocks(shape(cx, cz), GROUND_CODE, GROUND_K, GROUND_REGIONS, GROUND_NOISE, g.noises.octaves.view_of(), g.noises.permutations.view_of(), GROUND_SPLINES,
         GROUND_SPLINE_VALUES, g.flats.view_of(), g.corners.view_of(), mut g.m, mut g.w, mut g.density, g.kind.view_of(), GROUND_RESULT, q, -65, g.centre.view_of(), g.status.view_of(),
@@ -355,6 +365,93 @@ pub fn Ground.fill(mut g: Ground, mut climate: Climate, cx: i32, cz: i32) {
                         if id != 0u8 && g.heights[column] == -64 { g.heights[column] = y.to_i64().to_i32() - 63 }
                     }
                 }
+            }
+        }
+    }
+}
+
+// ---- the room structures want ----
+
+/// Begins the sum of what structures do to the next chunk's ground.
+///
+/// @derived net/minecraft/world/level/levelgen/Beardifier.<init>
+/// @derived net/minecraft/world/level/levelgen/Beardifier.computeBeardContribution
+fn Ground.start_room(mut g: Ground) {
+    if g.kernel.len() == 0u64 {
+        for z in -12i32..12 {
+            for x in -12i32..12 {
+                for y in -12i32..12 {
+                    let up: f64 = y.to_f64() + 0.5
+                    let far: f64 = x.to_f64() * x.to_f64() + up * up + z.to_f64() * z.to_f64()
+                    g.kernel.push(std.f64.exp(-far / 16.0).to_f32())
+                }
+            }
+        }
+    }
+    g.room = Vec.filled<f64>(98304u64, 0.0)
+    g.roomy = true
+}
+
+/// A block's place in the order the kernels go through a chunk's.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+@inline(always)
+priv fn room_place(x: i32, y: i32, z: i32) -> u64 {
+    (((((x & 15) >> 2) * 4 + ((z & 15) >> 2)) * 384 + 319 - y) * 16 + (x & 3) * 4 + (z & 3)).to_i64().to_u64()
+}
+
+/// How a place is borne up, by how far it is from what stands there and from its foot.
+///
+/// @derived net/minecraft/world/level/levelgen/Beardifier.getBeardContribution
+/// @derived net/minecraft/util/Mth.fastInvSqrt
+@overflow(wrap)
+priv fn Ground.beard(g: Ground, x: i32, y: i32, z: i32, over: i32) -> f64 {
+    if x < -12 || x > 11 || y < -12 || y > 11 || z < -12 || z > 11 { return 0.0 }
+    let up: f64 = over.to_f64() + 0.5
+    let v: f64 = (x.to_f64() * x.to_f64() + up * up + z.to_f64() * z.to_f64()) / 2.0
+    let d: f64 = std.f64.from_bits(6910469410427058090u64 - (v.to_bits() >> 1u32))
+    let root: f64 = d * (1.5 - 0.5 * v * d * d)
+    -up * root / 2.0 * g.kernel[((z + 12) * 576 + (x + 12) * 24 + y + 12).to_i64().to_u64()].to_f64()
+}
+
+/// How a place is buried, by how far it is from what stands there.
+///
+/// @derived net/minecraft/world/level/levelgen/Beardifier.getBuryContribution
+priv fn bury(x: f64, y: f64, z: f64) -> f64 {
+    let t: f64 = std.f64.sqrt(x * x + y * y + z * z) / 6.0
+    if t < 0.0 { 1.0 } else if t > 1.0 { 0.0 } else { 1.0 + t * (0.0 - 1.0) }
+}
+
+/// Adds what one piece of a structure does: `how` as in `STRUCTURE_ROOM`, its ground so far over its foot.
+///
+/// @derived net/minecraft/world/level/levelgen/Beardifier.compute
+fn Ground.bear(mut g: Ground, cx: i32, cz: i32, b: Box, how: u8, ground: i32) {
+    let foot: i32 = b.y0 + ground
+    let low: i32 = std.num.max(-64, std.num.min(foot, b.y0) - 13)
+    let high: i32 = std.num.min(319, std.num.max(foot, b.y1) + 13)
+    for x in std.num.max(cx * 16, b.x0 - 12)..std.num.min(cx * 16 + 15, b.x1 + 12) + 1 {
+        for z in std.num.max(cz * 16, b.z0 - 12)..std.num.min(cz * 16 + 15, b.z1 + 12) + 1 {
+            let dx: i32 = std.num.max(0, std.num.max(b.x0 - x, x - b.x1))
+            let dz: i32 = std.num.max(0, std.num.max(b.z0 - z, z - b.z1))
+            for y in low..high + 1 {
+                let over: i32 = y - foot
+                let add: f64 = if how == 1u8 { bury(dx.to_f64(), over.to_f64() / 2.0, dz.to_f64()) } else if how == 2u8 { g.beard(dx, over, dz, over) * 0.8 } else if how == 3u8 {
+                    g.beard(dx, std.num.max(0i32, std.num.max(foot - y, y - b.y1)), dz, over) * 0.8
+                } else { bury(dx.to_f64() / 2.0, std.num.max(0i32, std.num.max(b.y0 - y, y - b.y1)).to_f64() / 2.0, dz.to_f64() / 2.0) * 0.8 }
+                g.room[room_place(x, y, z)] += add
+            }
+        }
+    }
+}
+
+/// Adds what a place where two pieces meet does.
+///
+/// @derived net/minecraft/world/level/levelgen/Beardifier.compute
+fn Ground.bear_seam(mut g: Ground, cx: i32, cz: i32, at: (i32, i32, i32)) {
+    for x in std.num.max(cx * 16, at.0 - 12)..std.num.min(cx * 16 + 15, at.0 + 11) + 1 {
+        for z in std.num.max(cz * 16, at.2 - 12)..std.num.min(cz * 16 + 15, at.2 + 11) + 1 {
+            for y in std.num.max(-64i32, at.1 - 12)..std.num.min(319, at.1 + 11) + 1 {
+                g.room[room_place(x, y, z)] += g.beard(x - at.0, y - at.1, z - at.2, y - at.1) * 0.4
             }
         }
     }

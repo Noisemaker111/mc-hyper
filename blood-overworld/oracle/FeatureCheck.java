@@ -39,9 +39,9 @@ public class FeatureCheck {
     interface Shy { String kind(); }
     static final ThreadLocal<double[]> LAST = new ThreadLocal<>();
     static RegistryAccess blocks;
-    static final class ShyWitch extends net.minecraft.world.entity.monster.Witch implements Shy { ShyWitch() { super(null, null); } public String kind() { return "minecraft:witch"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
-    static final class ShyCat extends net.minecraft.world.entity.animal.Cat implements Shy { ShyCat() { super(null, null); } public String kind() { return "minecraft:cat"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
-    static final class ShyDrowned extends net.minecraft.world.entity.monster.Drowned implements Shy { ShyDrowned() { super(null, null); } public String kind() { return "minecraft:drowned"; } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyWitch extends net.minecraft.world.entity.monster.Witch implements Shy { ShyWitch() { super(null, null); } public String kind() { return "minecraft:witch"; } @Override public void load(net.minecraft.nbt.CompoundTag c) { } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyCat extends net.minecraft.world.entity.animal.Cat implements Shy { ShyCat() { super(null, null); } public String kind() { return "minecraft:cat"; } @Override public void load(net.minecraft.nbt.CompoundTag c) { } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
+    static final class ShyDrowned extends net.minecraft.world.entity.monster.Drowned implements Shy { ShyDrowned() { super(null, null); } public String kind() { return "minecraft:drowned"; } @Override public void load(net.minecraft.nbt.CompoundTag c) { } @Override public void setPersistenceRequired() { } @Override public void moveTo(double x, double y, double z, float a, float b) { LAST.set(new double[]{x, y, z}); } @Override public SpawnGroupData finalizeSpawn(ServerLevelAccessor l, net.minecraft.world.DifficultyInstance d, MobSpawnType t, SpawnGroupData g) { return null; } }
 
     static HolderLookup.Provider all; static long seed; static RandomState rs; static Holder<NoiseGeneratorSettings> settings; static NoiseBasedChunkGenerator gen; static BiomeSource src;
     static MappedRegistry<Biome> reg; static LevelHeightAccessor h = LevelHeightAccessor.create(-64, 384); static BiomeManager zoom;
@@ -78,12 +78,26 @@ public class FeatureCheck {
             return m;
         } catch (Exception e) { throw new RuntimeException(e); } });
     }
+    /** `Beardifier.forStructuresInChunk`, of what begins near. */
+    static DensityFunctions.BeardifierOrMarker room(ChunkPos p) {
+        var pieces = new it.unimi.dsi.fastutil.objects.ObjectArrayList<Beardifier.Rigid>(); var seams = new it.unimi.dsi.fastutil.objects.ObjectArrayList<net.minecraft.world.level.levelgen.structure.pools.JigsawJunction>();
+        int bx = p.getMinBlockX(), bz = p.getMinBlockZ();
+        for (int x = p.x - 8; x <= p.x + 8; x++) for (int z = p.z - 8; z <= p.z + 8; z++) for (StructureStart t : begun(new ChunkPos(x, z))) {
+            TerrainAdjustment how = t.getStructure().terrainAdaptation(); if (how == TerrainAdjustment.NONE || !t.getBoundingBox().intersects(bx, bz, bx + 15, bz + 15)) continue;
+            for (StructurePiece q : t.getPieces()) if (q.isCloseToChunk(p, 12)) {
+                if (!(q instanceof PoolElementStructurePiece e)) { pieces.add(new Beardifier.Rigid(q.getBoundingBox(), how, 0)); continue; }
+                if (e.getElement().getProjection() == net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.Projection.RIGID) pieces.add(new Beardifier.Rigid(e.getBoundingBox(), how, e.getGroundLevelDelta()));
+                for (var j : e.getJunctions()) if (j.getSourceX() > bx - 12 && j.getSourceZ() > bz - 12 && j.getSourceX() < bx + 27 && j.getSourceZ() < bz + 27) seams.add(j);
+            }
+        }
+        return new Beardifier(pieces.iterator(), seams.iterator());
+    }
     static Made ground(ChunkPos p) {
         Made m = carved(p);
         if (!done.get().add(p)) return m;
         ProtoChunk c = m.c;
         try {
-            c.getOrCreateNoiseChunk(k -> { try { return NoiseChunk.forChunk(k, rs, DensityFunctions.BeardifierMarker.INSTANCE, settings.value(), ((java.util.function.Supplier<Aquifer.FluidPicker>) pick.get(gen)).get(), Blender.empty()); } catch (Exception e) { throw new RuntimeException(e); } });
+            c.getOrCreateNoiseChunk(k -> { try { return NoiseChunk.forChunk(k, rs, room(p), settings.value(), ((java.util.function.Supplier<Aquifer.FluidPicker>) pick.get(gen)).get(), Blender.empty()); } catch (Exception e) { throw new RuntimeException(e); } });
             fill.invoke(gen, Blender.empty(), null, rs, c, -8, 48);
         } catch (Exception e) { throw new RuntimeException(e); }
         gen.buildSurface(c, new WorldGenerationContext(gen, h), rs, null, zoom, reg, Blender.empty());
@@ -132,7 +146,10 @@ public class FeatureCheck {
         all.lookupOrThrow(Registries.STRUCTURE_SET).listElements().forEach(x -> { if (has.contains(called.get(x.value().structures().get(0).structure().value()))) sets.add(x); });
         Constructor<?> c = ChunkGeneratorStructureState.class.getDeclaredConstructor(RandomState.class, BiomeSource.class, long.class, long.class, List.class); c.setAccessible(true);
         places = (ChunkGeneratorStructureState) c.newInstance(rs, src, seed, 0L, sets);
-        manager = new StructureManager(null, new WorldOptions(seed, true, false), null); access = new RegistryAccess.ImmutableRegistryAccess(List.of(reg));
+        manager = new StructureManager(null, new WorldOptions(seed, true, false), null);
+        var pools = new MappedRegistry<net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool>(Registries.TEMPLATE_POOL, Lifecycle.stable());
+        all.lookupOrThrow(Registries.TEMPLATE_POOL).listElements().forEach(x -> pools.register(x.key(), x.value(), RegistrationInfo.BUILT_IN)); pools.freeze();
+        access = new RegistryAccess.ImmutableRegistryAccess(List.of(reg, pools));
     }
     /** What the game begins in a chunk. */
     static List<StructureStart> begun(ChunkPos p) {
@@ -150,8 +167,9 @@ public class FeatureCheck {
         InvocationHandler on = (me, m, v) -> {
             BlockPos at = v != null && v.length > 0 && v[0] instanceof BlockPos b ? b : null;
             switch (m.getName()) {
-                case "getBlockState": return near(mid, at).c.getBlockState(at);
-                case "getFluidState": return near(mid, at).c.getFluidState(at);
+                // chunks further out have only their structures begun, so they are still blank
+                case "getBlockState": return !writes(mid, at) ? Blocks.AIR.defaultBlockState() : near(mid, at).c.getBlockState(at);
+                case "getFluidState": return !writes(mid, at) ? Fluids.EMPTY.defaultFluidState() : near(mid, at).c.getFluidState(at);
                 case "isStateAtPosition": return ((java.util.function.Predicate<BlockState>) v[1]).test(near(mid, at).c.getBlockState(at));
                 case "isFluidAtPosition": return ((java.util.function.Predicate<FluidState>) v[1]).test(near(mid, at).c.getFluidState(at));
                 case "ensureCanWrite": return writes(mid, at);
@@ -169,7 +187,7 @@ public class FeatureCheck {
                 }
                 case "getBlockEntity": { BlockEntity e = near(mid, at).c.getBlockEntity(at); return v.length == 1 ? e : Optional.ofNullable(e).filter(x -> x.getType() == v[1]); }
                 case "getBiome": return zoom.getBiome(at);
-                case "getHeight": return v == null ? 384 : near(mid, new BlockPos((Integer) v[1], 0, (Integer) v[2])).c.getHeight((Heightmap.Types) v[0], (Integer) v[1], (Integer) v[2]) + 1;
+                case "getHeight": return v == null ? 384 : !writes(mid, new BlockPos((Integer) v[1], 0, (Integer) v[2])) ? -64 : near(mid, new BlockPos((Integer) v[1], 0, (Integer) v[2])).c.getHeight((Heightmap.Types) v[0], (Integer) v[1], (Integer) v[2]) + 1;
                 case "getMinBuildHeight": return -64;
                 case "getSeed": return seed;
                 case "getSeaLevel": return 63;
@@ -207,6 +225,8 @@ public class FeatureCheck {
                 known.put(ResourceLocation.withDefaultNamespace(root.relativize(p).toString().replace(".nbt", "")), Optional.of(t));
             }
         }
+        // a city names one the game does not have, for which `getOrCreate` makes an empty one
+        known.put(ResourceLocation.withDefaultNamespace("ancient_city/walls/intact_horizontal_wall_stairs_5"), Optional.of(new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate()));
         var manager = unsafe.allocateInstance(net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class);
         put(unsafe, manager, manager.getClass(), "structureRepository", known);
         var server = unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedServer.class);
@@ -268,7 +288,11 @@ public class FeatureCheck {
             ChunkPos q = new ChunkPos(x, z); boolean any = false;
             for (var s : places.possibleStructureSets()) any |= only.stream().anyMatch(n -> s.value().structures().stream().anyMatch(e -> n.equals(called.get(e.structure().value()))) && want.getOrDefault(n, List.of()).size() < each) && s.value().placement().isStructureChunk(places, x, z);
             if (any) for (StructureStart s : begun(q)) { String n = called.get(s.getStructure()); if (!only.contains(n)) continue; var l = want.computeIfAbsent(n, k -> new ArrayList<>()); if (l.size() >= each) continue;
-                var b = s.getBoundingBox(); for (ChunkPos to : new LinkedHashSet<>(List.of(new ChunkPos(b.minX() >> 4, b.minZ() >> 4), new ChunkPos(b.maxX() >> 4, b.maxZ() >> 4), new ChunkPos(b.maxX() >> 4, b.minZ() >> 4)))) if (l.size() < each) l.add(to); }
+                var b = s.getBoundingBox(); var to = new LinkedHashSet<ChunkPos>();
+                // of one with many pieces, the chunks some of them stand in; of the others, those at its corners
+                if (s.getPieces().get(0) instanceof PoolElementStructurePiece) for (int i = 0; i < s.getPieces().size(); i += Math.max(1, s.getPieces().size() / 6)) to.add(new ChunkPos(s.getPieces().get(i).getBoundingBox().getCenter()));
+                else to.addAll(List.of(new ChunkPos(b.minX() >> 4, b.minZ() >> 4), new ChunkPos(b.maxX() >> 4, b.maxZ() >> 4), new ChunkPos(b.maxX() >> 4, b.minZ() >> 4)));
+                for (ChunkPos c : to) if (l.size() < each) l.add(c); }
         } } else for (int r = 0; r < 260 && !(want.size() == kinds && want.values().stream().allMatch(l -> l.size() == each)); r++) for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++) if (Math.max(Math.abs(x), Math.abs(z)) == r)
             for (int y : new int[]{16, 0, -12}) { int bx = x * 20, bz = z * 20; String b = src.getNoiseBiome(bx + 2, y, bz + 2, rs.sampler()).unwrapKey().get().location().getPath(); if (only != null && !only.contains(b)) continue; var l = want.computeIfAbsent(b, k -> new ArrayList<>()); if (l.size() < each) l.add(new ChunkPos(bx >> 2, bz >> 2)); }
         long found = System.nanoTime();
