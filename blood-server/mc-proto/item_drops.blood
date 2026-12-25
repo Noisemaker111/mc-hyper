@@ -150,6 +150,20 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if drop.pickup_delay > 0u16 {
             drop.pickup_delay -= 1u16
         }
+        if drop.vx != 0.0 || drop.vz != 0.0 {
+            let ahead = mc_world.BlockPos { x: floor_f64_i32(drop.x + drop.vx), y: floor_f64_i32(drop.y), z: floor_f64_i32(drop.z + drop.vz) }
+            if (try host.get_block_in_dim(drop.dimension, ahead)) is .Ok(there) && mc_world.is_passable_state(there) {
+                drop.x += drop.vx
+                drop.z += drop.vz
+                // Air takes a little of a throw each tick, the ground most of it.
+                let drag: f64 = if drop.vy == 0.0 { 0.588 } else { 0.98 }
+                drop.vx *= drag
+                drop.vz *= drag
+            } else {
+                drop.vx = 0.0
+                drop.vz = 0.0
+            }
+        }
         // Gravity, resting on whatever solid block it falls into in its own dimension.
         drop.vy = (drop.vy - 0.04) * 0.98
         let next: f64 = drop.y + drop.vy
