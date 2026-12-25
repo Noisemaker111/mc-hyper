@@ -96,6 +96,12 @@ int64_t jvm_posix_write(int32_t fd, const uint8_t *buf, size_t len, int64_t offs
     return (int64_t)done;
 }
 
+// The end of `Shutdown.halt`: every thread stops and the process reports `status`.
+void jvm_posix_exit(int32_t status) {
+    fflush(NULL);
+    _exit(status);
+}
+
 int64_t jvm_posix_seek(int32_t fd, int64_t offset, int32_t whence) {
     off_t r = lseek(fd, (off_t)offset, whence);
     return r < 0 ? -errno : (int64_t)r;

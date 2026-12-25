@@ -75,6 +75,8 @@ pub struct ClassPathIndex {
     /// Bounded archive byte cache so hot archives (java.base.jmod, server jar, loader jars) are read once.
     pub cache_keys: Vec<u32>
     pub cache_blobs: Vec<Vec<u8>>
+    /// `META-INF/MANIFEST.MF` text by archive, once one of its packages has asked.
+    manifests: Map<u32, str>
     pub loaded_woven: u64
     /// Classes Java class loaders defined from their own bytes.
     pub defined: u64
@@ -98,6 +100,7 @@ pub fn ClassPathIndex.new() -> ClassPathIndex {
         service_providers: Map.new(),
         cache_keys: [],
         cache_blobs: [],
+        manifests: Map.new(),
         loaded_woven: 0u64,
         defined: 0u64,
         loaded_server: 0u64,
@@ -700,6 +703,62 @@ priv fn get_cached_archive_bytes(mut cp: ClassPathIndex, aidx: u32) -> Option<u6
     .Some(slot)
 }
 
+/// `len` bytes of `path` starting at `at`.
+/// @derived java/util/zip/ZipFile$Source.readAt
+priv fn read_file_range(path: str, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return .None }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    while buf.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + buf.len(), len - buf.len(), mut buf) catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+    }
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+    if buf.len() != len { return .None }
+    .Some(buf.into_vec())
+}
+
+/// One entry's bytes. A file on disk is read range by range, so no archive stays in memory; only a JAR nested
+/// inside another is held (inflated) in the archive cache.
+/// @derived java/util/zip/ZipFile.getInputStream
+priv fn entry_bytes(mut cp: ClassPathIndex, loc: ClassLoc) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let aidx = loc.archive_idx
+    let arch = cp.archives.view_of()[aidx.to_u64()]
+    let is_jmod = arch.is_jmod
+    let entry = ZipEntryRef {
+        path: "",
+        method: loc.method,
+        crc32: loc.crc32,
+        comp_size: loc.comp_size,
+        plain_size: loc.plain_size,
+        lfh_off: loc.lfh_off,
+    }
+    if !arch.nested_entry.is_empty() && arch.parent_archive != 0xffff_ffffu32 {
+        let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else { return .None }
+        let .Ok(bytes) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), entry, is_jmod) else { return .None }
+        return .Some(move bytes)
+    }
+    let path = arch.path.clone()
+    if loc.method == JIMAGE_METHOD {
+        return read_file_range(path, loc.lfh_off, loc.plain_size)
+    }
+    // A JMOD is a ZIP behind a four-byte header, and its offsets count from the ZIP.
+    let at = loc.lfh_off + if is_jmod { 4u64 } else { 0u64 }
+    let .Some(head) = read_file_range(path, at, 30u64) else { return .None }
+    let names = head.view_of()[26u64].to_u64() + head.view_of()[27u64].to_u64() * 256u64
+    let extra = head.view_of()[28u64].to_u64() + head.view_of()[29u64].to_u64() * 256u64
+    let .Some(record) = read_file_range(path, at, 30u64 + names + extra + loc.comp_size) else { return .None }
+    let local = ZipEntryRef {
+        path: "",
+        method: entry.method,
+        crc32: entry.crc32,
+        comp_size: entry.comp_size,
+        plain_size: entry.plain_size,
+        lfh_off: 0u64,
+    }
+    let .Ok(bytes) = try extract_zip_entry(record.view_of(), local, false) else { return .None }
+    .Some(move bytes)
+}
+
 /// On-demand read of a single `.class` file's raw bytes from `ClassPathIndex`.
 /// Checks woven overrides first, then priority-ordered JARs / JDK `.jmod`s.
 pub fn ClassPathIndex.read_class_bytes(
@@ -715,21 +774,8 @@ pub fn ClassPathIndex.read_class_bytes(
     let .Some(loc) = cp.class_entries.lookup(internal_name) else {
         return .None
     }
-    let aidx = loc.archive_idx
-    let kind = cp.archives.view_of()[aidx.to_u64()].kind
-    let is_jmod = cp.archives.view_of()[aidx.to_u64()].is_jmod
-    let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else {
-        return .None
-    }
-    let entry = ZipEntryRef {
-        path: "",
-        method: loc.method,
-        crc32: loc.crc32,
-        comp_size: loc.comp_size,
-        plain_size: loc.plain_size,
-        lfh_off: loc.lfh_off,
-    }
-    let .Ok(bytes) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), entry, is_jmod) else {
+    let kind = cp.archives.view_of()[loc.archive_idx.to_u64()].kind
+    let .Some(bytes) = entry_bytes(mut cp, loc) else {
         return .None
     }
     .Some((move bytes, kind))
@@ -746,32 +792,40 @@ pub fn ClassPathIndex.read_class_manifest_attrs(
         return out
     }
     let aidx = loc.archive_idx
-    let is_jmod = cp.archives.view_of()[aidx.to_u64()].is_jmod
-    if is_jmod {
+    if cp.archives.view_of()[aidx.to_u64()].is_jmod {
         return out
     }
-    let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else {
+    if cp.manifests.lookup(aidx) is .None {
+        let text = read_manifest(mut cp, aidx)
+        let _none = cp.manifests.insert(aidx, move text)
+    }
+    let .Some(text) = cp.manifests.lookup(aidx) else {
         return out
-    }
-    let .Ok(scanned) = try scan_zip_central_dir(cp.cache_blobs.view_of()[slot].view_of()) else {
-        return out
-    }
-    let mf_entry: Option<ZipEntryRef> = .None
-    for e in scanned.1.view_of() {
-        if e.path == "META-INF/MANIFEST.MF" {
-            mf_entry = .Some(e.clone())
-        }
-    }
-    let .Some(me) = mf_entry else {
-        return out
-    }
-    let .Ok(raw) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), me, false) else {
-        return out
-    }
-    let text = std.text.from_utf8_slice(raw.view_of()) catch {
-        std.Malformed { .. } => return out
     }
     manifest_package_attrs(text, class_name)
+}
+
+/// The text of an archive's `META-INF/MANIFEST.MF`, empty when it has none.
+/// @derived java/util/jar/JarFile.getManifest
+priv fn read_manifest(mut cp: ClassPathIndex, aidx: u32) -> str needs { std.sys.Fs } {
+    let arch = cp.archives.view_of()[aidx.to_u64()]
+    let nested = !arch.nested_entry.is_empty() && arch.parent_archive != 0xffff_ffffu32
+    let raw: Vec<u8> = if nested {
+        let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else { return "" }
+        cp.cache_blobs.view_of()[slot].clone()
+    } else {
+        let path = arch.path.clone()
+        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return "" }
+    for e in scanned.1.view_of() {
+        if e.path == "META-INF/MANIFEST.MF" {
+            let .Ok(bytes) = try extract_zip_entry(raw.view_of(), e, false) else { return "" }
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return "" }
+            return text.clone()
+        }
+    }
+    ""
 }
 
 /// Class files are resources too; they are indexed under their class name.
@@ -795,23 +849,7 @@ pub fn ClassPathIndex.read_resource_bytes(
     let .Some(loc) = resource_location(cp, clean) else {
         return .None
     }
-    let aidx = loc.archive_idx
-    let is_jmod = cp.archives.view_of()[aidx.to_u64()].is_jmod
-    let .Some(slot) = get_cached_archive_bytes(mut cp, aidx) else {
-        return .None
-    }
-    let entry = ZipEntryRef {
-        path: "",
-        method: loc.method,
-        crc32: loc.crc32,
-        comp_size: loc.comp_size,
-        plain_size: loc.plain_size,
-        lfh_off: loc.lfh_off,
-    }
-    let .Ok(bytes) = try extract_zip_entry(cp.cache_blobs.view_of()[slot].view_of(), entry, is_jmod) else {
-        return .None
-    }
-    .Some(move bytes)
+    entry_bytes(mut cp, loc)
 }
 
 // ── Composite Pack Hash + Cached In-Process `blood-mixin` Weaving ──────────

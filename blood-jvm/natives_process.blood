@@ -43,7 +43,7 @@ pub fn try_process_native(
         }
         return .None
     }
-    let ours = owner.starts_with("java/lang/Process") || owner == "java/lang/Runtime" || owner.starts_with("sun/management/")
+    let ours = owner.starts_with("java/lang/Process") || owner == "java/lang/Runtime" || owner == "java/lang/Shutdown" || owner.starts_with("sun/management/")
         || owner.starts_with("com/sun/management/internal/")
     if !ours { return .None }
     // The Windows JDK declares its own process natives (`windows_natives.blood`).
@@ -73,6 +73,7 @@ priv fn process_dispatch(
         "java/lang/ProcessImpl" => process_impl_native(mut vm, name, args)?
         "java/lang/ProcessEnvironment" => if name == "environ" { .Some(.Some(.Ref { id: environ_array(mut vm) })) } else { .None }
         "java/lang/Runtime" => runtime_native(mut vm, name)
+        "java/lang/Shutdown" => shutdown_native(name, args)?
         "sun/management/VMManagementImpl" => vm_management_native(mut vm, name)
         "com/sun/management/internal/OperatingSystemImpl" => operating_system_native(mut vm, name)
         _ => management_native(mut vm, owner, name, args, at)?
@@ -325,6 +326,19 @@ priv fn runtime_native(mut vm: Vm, name: str) -> Option<Option<JvmVal>> needs { 
         // The next safepoint collects.
         "gc" => {
             vm.state.heap.gc.since = vm.state.heap.gc.budget
+            nothing()
+        }
+        _ => .None
+    }
+}
+
+/// `System.exit` ends here, from whichever thread called it.
+/// @derived java/lang/Shutdown.beforeHalt, java/lang/Shutdown.halt0
+priv fn shutdown_native(name: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    match name {
+        "beforeHalt" => nothing()
+        "halt0" => {
+            AotBridgeC.posix_exit(jval_as_int(args[0u64])?)
             nothing()
         }
         _ => .None
