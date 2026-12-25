@@ -108,6 +108,16 @@ pub fn apply_damage_to_player(
     take_damage(mut slots, target_idx, amount, source_type_id, attacker_eid, death_reason, taken, glancing)
 }
 
+/// The same for a blow that comes from somewhere: `dx`, `dz` point from there to the player, who is
+/// knocked that way when it lands.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+pub fn strike_and_shove(mut slots: Vec<SessionSlot>, si: u64, damage: f32, kind: i32, attacker: i32, death: str, dx: f64, dz: f64) {
+    let fresh: bool = slots[si].conn.hurt_cooldown == 0u8
+    let _died: bool = apply_damage_to_player(mut slots, si, damage, kind, attacker, death)
+    if fresh && slots[si].conn.hurt_cooldown > 0u8 { shove(mut slots[si].conn, 0.4000000059604645, dx, dz) }
+}
+
 /// What a hit comes to after resistance and armour.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterArmorAbsorb
@@ -144,6 +154,7 @@ pub fn take_damage(
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
     if taken > 0.0f32 { record_damage(mut slots[target_idx].conn, attacker_eid != 0) }
     if !glancing {
+        if source_type_id != DAMAGE_TYPE_DROWN { slots[target_idx].conn.hurt_marked = true }
         broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
         if (NO_KNOCKBACK_1211 >> source_type_id.to_u64()) & 1u64 == 0u64 {
             // Only the one hurt sees their view tilt.
@@ -505,7 +516,7 @@ priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     let how: str = if kind == DAMAGE_TYPE_ARROW { "was shot by" } else { "was slain by" }
     slots[si].conn.striker = name.clone()
-    let _died: bool = apply_damage_to_player(mut slots, si, damage, kind, mv.id[mi], "$how ${title_case(name)}")
+    strike_and_shove(mut slots, si, damage, kind, mv.id[mi], "$how ${title_case(name)}", slots[si].conn.x - mv.x[mi], slots[si].conn.z - mv.z[mi])
 }
 
 /// Computes local block light level (`0..=15`) at `pos` by scanning nearby light-emitting blocks

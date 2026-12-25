@@ -16,6 +16,7 @@ priv fn is_shield(item: ItemStack) -> bool { !item.is_empty() && item_name_1211(
 ///
 /// @derived net/minecraft/world/inventory/InventoryMenu
 pub fn sync_offhand(mut conn: ConnState, books: BookStore) {
+    if conn.crossed is .Some(_) { return }
     conn.inv_state_id += 1
     let pkt = encode_container_set_slot_stack(0u8, conn.inv_state_id, 45i16, conn.offhand, books)
     send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
@@ -91,6 +92,8 @@ pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, heard.view_of())
     // Whoever is behind it cries out all the same.
     if slots[ti].conn.hurt_cooldown == 0u8 { player_cries(mut slots, ti, DAMAGE_TYPE_MOB_ATTACK, false) }
+    // Held off, it still pushes.
+    if slots[ti].conn.hurt_cooldown == 0u8 { shove(mut slots[ti].conn, 0.4000000059604645, slots[ti].conn.x - from_x, slots[ti].conn.z - from_z) }
     true
 }
 
@@ -102,16 +105,20 @@ pub fn cross_hands(mut conn: ConnState) {
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() { return }
     let held: ItemStack = conn.hotbar[at]
+    conn.crossed = if conn.crossed is .Some(_) { .None } else { .Some((held, conn.offhand)) }
     conn.hotbar[at] = conn.offhand
     conn.offhand = held
 }
 
-/// @derived net/minecraft/world/InteractionHand
+/// Uncrosses the hands and tells the client of each that is not as it was.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
 pub fn settle_hands(mut conn: ConnState, books: BookStore) {
+    let .Some((held, other)) = conn.crossed else { return }
     cross_hands(mut conn)
     let at: u64 = conn.held_slot.to_u64()
-    if at < conn.hotbar.len() { sync_hotbar_slot(mut conn, at, books) }
-    sync_offhand(mut conn, books)
+    if conn.hotbar[at] != held { sync_hotbar_slot(mut conn, at, books) }
+    if conn.offhand != other { sync_offhand(mut conn, books) }
 }
 
 /// How long an axe keeps a shield down.

@@ -108,7 +108,7 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
         let .Some(near) = burst_reach(a, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, direct) else { continue }
         for e in effects.view_of() {
             if e.ticks == 1 {
-                instant_on_player(mut slots, ti, e, near, a.owner)
+                instant_on_player(mut slots, ti, e, near, a.owner, a.x, a.z)
             } else {
                 let ticks: i32 = (near * e.ticks.to_f64() + 0.5).to_i64().to_i32()
                 if ticks > 20 { apply_effect(mut slots, ti, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks }) }
@@ -134,16 +134,16 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
     }
 }
 
-/// Healing or harming done to a player at once, at `near` of its full strength.
+/// Healing or harming done to a player at once from `x`, `z`, at `near` of its full strength.
 ///
 /// @derived net/minecraft/world/effect/MobEffect.applyInstantenousEffect
-priv fn instant_on_player(mut slots: Vec<SessionSlot>, ti: u64, e: ActiveEffect, near: f64, owner: i32) {
+priv fn instant_on_player(mut slots: Vec<SessionSlot>, ti: u64, e: ActiveEffect, near: f64, owner: i32, x: f64, z: f64) {
     let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
     let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
     if e.id == EFFECT_HEAL {
         heal_player(mut slots[ti].conn, amount.to_f32())
     } else {
-        let _ = apply_damage_to_player(mut slots, ti, amount.to_f32(), DAMAGE_TYPE_INDIRECT_MAGIC, owner, "was killed by magic")
+        strike_and_shove(mut slots, ti, amount.to_f32(), DAMAGE_TYPE_INDIRECT_MAGIC, owner, "was killed by magic", slots[ti].conn.x - x, slots[ti].conn.z - z)
     }
 }
 
@@ -381,7 +381,7 @@ priv fn cloud_reaches(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut c: A
         if !cloud_takes(mut host, c, slots[ti].conn.entity_id, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, tall) { continue }
         for e in effects.view_of() {
             if e.ticks == 1 {
-                instant_on_player(mut slots, ti, e, 0.5, c.owner)
+                instant_on_player(mut slots, ti, e, 0.5, c.owner, c.x, c.z)
             } else {
                 apply_effect(mut slots, ti, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks / 4 })
             }

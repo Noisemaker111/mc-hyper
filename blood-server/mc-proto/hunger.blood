@@ -106,6 +106,7 @@ pub fn move_player(mut conn: ConnState, x: f64, y: f64, z: f64, on_ground: bool)
     let dz: f64 = z - conn.z
     let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
     if conn.on_ground && !on_ground && y > conn.y {
+        leap(mut conn)
         add_exhaustion(mut conn, if conn.sprinting { 0.2f32 } else { 0.05f32 })
     } else if on_ground && conn.sprinting {
         // A teleport is not a run.
@@ -118,16 +119,6 @@ pub fn move_player(mut conn: ConnState, x: f64, y: f64, z: f64, on_ground: bool)
     conn.on_ground = on_ground
 }
 
-/// Whether a player is at rest on top of a block. A client that has not moved since it was put
-/// somewhere says nothing of the ground; the server's own physics finds it.
-///
-/// @derived net/minecraft/world/entity/Entity.move
-priv fn stands(conn: ConnState, host: WorldHost) -> bool {
-    if conn.gliding || conn.y != std.f64.floor(conn.y) { return false }
-    let under = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y) - 1, z: floor_f64_i32(conn.z) }
-    if (try host.get_block_in_dim(conn.dimension, under)) is .Ok(state) { !mc_world.is_air_state(state) && !mc_world.is_fluid_state(state) } else { false }
-}
-
 /// One tick of every survival player's food: exhaustion empties saturation then food, a fed player
 /// heals, a starving one is hurt, and peaceful fills everyone back up.
 ///
@@ -137,9 +128,6 @@ pub fn step_hunger(mut slots: Vec<SessionSlot>, host: WorldHost) {
     let difficulty: u8 = host.rules.difficulty
     let regen: bool = host.rules.is_on("naturalRegeneration")
     for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && !slots[si].conn.on_ground && stands(slots[si].conn, host) {
-            slots[si].conn.on_ground = true
-        }
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead {
             continue
         }

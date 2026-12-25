@@ -88,7 +88,7 @@ fn teleport_player_slot(
     slots[target_idx].conn.x = tx
     slots[target_idx].conn.y = ty
     slots[target_idx].conn.z = tz
-    slots[target_idx].conn.pos_dirty = true
+    settle(mut slots[target_idx].conn)
     slots[target_idx].conn.teleport_id += 1
     let tid: i32 = slots[target_idx].conn.teleport_id
     let ncx: i32 = mc_world.floor_div_16(floor_f64_i32_cmd(tx))
@@ -143,12 +143,13 @@ priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, token
 fn set_game_mode(mut slots: Vec<SessionSlot>, who: u64, gm: i32) {
     slots[who].conn.game_mode = gm
     if gm != 1 && gm != 3 { slots[who].conn.flying = false }
-    let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
-    send_packet(mut slots[who].conn, S2C_GAME_EVENT, ge.view_of())
-    let abil = encode_player_abilities(gm, slots[who].conn.flying)
-    send_packet(mut slots[who].conn, S2C_PLAYER_ABILITIES, abil.view_of())
+    // Stock says the abilities twice, around the rest.
+    send_own_abilities(mut slots[who].conn)
     let info = encode_player_info_game_mode(slots[who].conn.uuid.view_of(), gm)
     broadcast_to_all_play(mut slots, S2C_PLAYER_INFO_UPDATE, info.view_of())
+    let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
+    send_packet(mut slots[who].conn, S2C_GAME_EVENT, ge.view_of())
+    send_own_abilities(mut slots[who].conn)
 }
 
 /// @derived net/minecraft/commands/arguments/item/ItemParser
@@ -395,7 +396,6 @@ priv fn turn_for_tp(move tokens: Vec<str>, actor_idx_opt: Option<u64>, mut slots
     let .Ok(tilt) = pitch else { return move tokens }
     slots[who].conn.yaw = turn.to_f32()
     slots[who].conn.pitch = tilt.to_f32()
-    slots[who].conn.pos_dirty = true
     let position: Vec<str> = []
     for i in 0u64..tokens.len() - 2u64 { position.push(tokens[i].clone()) }
     move position

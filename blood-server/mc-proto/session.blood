@@ -172,9 +172,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_packet(mut conn, S2C_PLAYER_INFO_UPDATE, self_info.view_of())
 
     // 11. SynchronizePlayerPosition (0x40)
-    conn.last_sent_x = conn.x
-    conn.last_sent_y = conn.y
-    conn.last_sent_z = conn.z
+    seen_afresh(mut conn)
     let pos = std.bytes.Bytes.with_capacity(40u64)
     write_f64_be(mut pos, conn.x)
     write_f64_be(mut pos, conn.y)
@@ -315,7 +313,6 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             if payload.len() >= p2 + 8u64 {
                 let (yaw, p3) = read_f32_be(payload, p2)?
                 let (pitch, _end) = read_f32_be(payload, p3)?
-                if yaw != conn.yaw || pitch != conn.pitch { conn.pos_dirty = true }
                 conn.yaw = yaw
                 conn.pitch = pitch
             }
@@ -366,7 +363,6 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         conn.pitch = pitch
         track_fall(mut conn, 0.0, on_ground)
         conn.on_ground = on_ground
-        conn.pos_dirty = true
     } else if packet_id == C2S_SET_PLAYER_ON_GROUND {
         let (on_ground, _p1) = read_bool(payload, 0u64)?
         track_fall(mut conn, 0.0, on_ground)
@@ -617,10 +613,11 @@ pub fn dispatch_client_actions(
     mut host: WorldHost,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let need_vis_sync = false
+    let window: u8 = slots[actor_idx].conn.open_window_id
     let crossed = false
     for ai in 0u64..actions.len() {
         // An action of the other hand runs with the hands crossed; this puts the last one's back.
-        if crossed { settle_hands(mut slots[actor_idx].conn, host.books) }
+    if crossed { settle_hands(mut slots[actor_idx].conn, host.books) }
         crossed = uses_other_hand(slots[actor_idx].conn, actions[ai])
         if crossed { cross_hands(mut slots[actor_idx].conn) }
         match actions[ai] {
@@ -871,8 +868,6 @@ pub fn dispatch_client_actions(
                     plugin_window_closed(mut host, mut slots, actor_idx)
                 }
                 close_window(mut slots[actor_idx].conn, window_id, host.books)
-                // The lid starts down at once, as stock's opener count drops with the window.
-                step_lids(mut slots, mut host)
             },
             ClientAction.InteractEntity { pkt } => {
                 if pkt.action_type == 1 {
@@ -944,6 +939,7 @@ pub fn dispatch_client_actions(
         }
     }
     if crossed { settle_hands(mut slots[actor_idx].conn, host.books) }
+    if window != slots[actor_idx].conn.open_window_id { step_lids(mut slots, mut host) }
     if need_vis_sync {
         let _ = sync_player_visibility_simd(mut slots, mut host)
     }
@@ -977,8 +973,8 @@ pub fn announce_player_disconnect(mut slots: Vec<SessionSlot>, closing_idx: u64)
 }
 
 /// Runs `mc_tick`'s `@derive(std.SoA)` + AVX2 `std.simd.f64x4` `sweep_track_xz_simd`
-/// visibility pass over all active Play players and emits `AddEntity`, `MoveEntityPosRot`,
-/// `TeleportEntity`, `RotateHead`, and `RemoveEntities` updates.
+/// visibility pass over all active Play players and emits `AddEntity` and `RemoveEntities`
+/// (`look_at_players` tells the moves).
 pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
     let play_indices: Vec<u64> = []
     for i in 0u64..slots.len() {
@@ -987,18 +983,7 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
         }
     }
     let n_play: u64 = play_indices.len()
-    if n_play <= 1u64 {
-        for k in 0u64..n_play {
-            let si: u64 = play_indices[k]
-            slots[si].conn.last_sent_x = slots[si].conn.x
-            slots[si].conn.last_sent_y = slots[si].conn.y
-            slots[si].conn.last_sent_z = slots[si].conn.z
-            slots[si].conn.last_sent_yaw = slots[si].conn.yaw
-            slots[si].conn.last_sent_pitch = slots[si].conn.pitch
-            slots[si].conn.pos_dirty = false
-        }
-        return n_play
-    }
+    if n_play <= 1u64 { return n_play }
 
     let players_soa = mc_tick.Player.SoA.with_capacity(n_play)
     let entities_soa = mc_tick.Entity.SoA.with_capacity(n_play)
@@ -1068,60 +1053,21 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
                 let spawn_pkt = encode_add_player_entity(
                     target_eid,
                     slots[target_slot].conn.uuid.view_of(),
-                    slots[target_slot].conn.x,
-                    slots[target_slot].conn.y,
-                    slots[target_slot].conn.z,
+                    slots[target_slot].conn.seen.x, // later steps count from here
+                    slots[target_slot].conn.seen.y,
+                    slots[target_slot].conn.seen.z,
                     slots[target_slot].conn.yaw,
                     slots[target_slot].conn.pitch,
                 )
                 send_packet(mut slots[viewer_slot].conn, S2C_ADD_ENTITY, spawn_pkt.view_of())
-                let head_pkt = encode_rotate_head(target_eid, slots[target_slot].conn.yaw)
-                send_packet(mut slots[viewer_slot].conn, S2C_ROTATE_HEAD, head_pkt.view_of())
                 show_player_look(mut slots, viewer_slot, target_slot, host.books)
                 slots[viewer_slot].conn.known_peers.push(target_eid)
-            } else if is_vis && already_known && slots[target_slot].conn.pos_dirty {
-                let dx: f64 = slots[target_slot].conn.x - slots[target_slot].conn.last_sent_x
-                let dy: f64 = slots[target_slot].conn.y - slots[target_slot].conn.last_sent_y
-                let dz: f64 = slots[target_slot].conn.z - slots[target_slot].conn.last_sent_z
-                let tyaw: f32 = slots[target_slot].conn.yaw
-                let tpitch: f32 = slots[target_slot].conn.pitch
-                let tong: bool = slots[target_slot].conn.on_ground
-                if abs_f64(dx) < 7.9 && abs_f64(dy) < 7.9 && abs_f64(dz) < 7.9 {
-                    let qdx: i16 = wire_step(slots[target_slot].conn.last_sent_x, slots[target_slot].conn.x)
-                    let qdy: i16 = wire_step(slots[target_slot].conn.last_sent_y, slots[target_slot].conn.y)
-                    let qdz: i16 = wire_step(slots[target_slot].conn.last_sent_z, slots[target_slot].conn.z)
-                    let mv = encode_move_entity_pos_rot(target_eid, qdx, qdy, qdz, tyaw, tpitch, tong)
-                    send_packet(mut slots[viewer_slot].conn, S2C_MOVE_ENTITY_POS_ROT, mv.view_of())
-                } else {
-                    let tp = encode_teleport_entity(
-                        target_eid,
-                        slots[target_slot].conn.x,
-                        slots[target_slot].conn.y,
-                        slots[target_slot].conn.z,
-                        tyaw,
-                        tpitch,
-                        tong,
-                    )
-                    send_packet(mut slots[viewer_slot].conn, S2C_TELEPORT_ENTITY, tp.view_of())
-                }
-                let head_pkt = encode_rotate_head(target_eid, tyaw)
-                send_packet(mut slots[viewer_slot].conn, S2C_ROTATE_HEAD, head_pkt.view_of())
             } else if !is_vis && already_known {
                 let rem = encode_remove_entity(target_eid)
                 send_packet(mut slots[viewer_slot].conn, S2C_REMOVE_ENTITIES, rem.view_of())
                 vec_remove_i32(mut slots[viewer_slot].conn.known_peers, target_eid)
             }
         }
-    }
-
-    for k in 0u64..n_play {
-        let si: u64 = play_indices[k]
-        slots[si].conn.last_sent_x = slots[si].conn.x
-        slots[si].conn.last_sent_y = slots[si].conn.y
-        slots[si].conn.last_sent_z = slots[si].conn.z
-        slots[si].conn.last_sent_yaw = slots[si].conn.yaw
-        slots[si].conn.last_sent_pitch = slots[si].conn.pitch
-        slots[si].conn.pos_dirty = false
     }
 
     visible_pairs
@@ -1359,6 +1305,7 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     let _bt_changed: u64 = step_world_block_ticks(mut slots, mut host)
     let _rt_changed: u64 = step_random_block_ticks(mut slots, mut host)
     run_block_events(mut host)
+    swing_lids(mut slots, mut host)
     host.updates.in_tick = false
     let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
@@ -1391,6 +1338,7 @@ pub fn step_server_tick(
 ) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let t0: u64 = std.perf.now_ns()
 
+    look_at_players(mut slots)
     step_player_data(mut slots)
     step_player_feet(mut slots, host)
     host.ticking = host.tick_rate.next()
@@ -1403,6 +1351,7 @@ pub fn step_server_tick(
         step_combat_and_hunger(mut slots, mut host)
     }
 
+    step_player_speeds(mut slots, host)
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_advancements(mut slots, mut host)
     step_player_looks(mut slots, host.books)

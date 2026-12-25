@@ -78,6 +78,14 @@ fn send_own_abilities(mut conn: ConnState) {
     send_packet(mut conn, S2C_PLAYER_ABILITIES, out.view_of())
 }
 
+/// @derived net/minecraft/network/protocol/game/ClientboundSetDefaultSpawnPositionPacket.write
+priv fn send_spawn_point(mut conn: ConnState, host: WorldHost) {
+    let spawn = std.bytes.Bytes.with_capacity(12u64)
+    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
+    write_f32_be(mut spawn, 0.0f32)
+    send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+}
+
 /// The border, clock, spawn point and weather, that chunks are coming, and how fast the level ticks.
 ///
 /// @derived net/minecraft/server/players/PlayerList.sendLevelInfo
@@ -93,10 +101,7 @@ fn send_level_info(mut conn: ConnState, host: WorldHost) {
     write_varint(mut border, 15)
     send_packet(mut conn, S2C_INITIALIZE_BORDER, border.view_of())
     send_packet(mut conn, S2C_SET_TIME, host.time_packet().view_of())
-    let spawn = std.bytes.Bytes.with_capacity(12u64)
-    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
-    write_f32_be(mut spawn, 0.0f32)
-    send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+    send_spawn_point(mut conn, host)
     send_weather(mut conn, host)
     send_packet(mut conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32).view_of())
     send_packet(mut conn, S2C_TICKING_STATE, encode_ticking_state(host.tick_rate).view_of())
@@ -236,7 +241,8 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     slots[si].conn.x = x
     slots[si].conn.y = y
     slots[si].conn.z = z
-    slots[si].conn.pos_dirty = true
+    slots[si].conn.speed = [0.0; 3]
+    seen_afresh(mut slots[si].conn)
     slots[si].conn.teleport_id += 1
     let pos = std.bytes.Bytes.with_capacity(40u64)
     write_f64_be(mut pos, x)
@@ -247,6 +253,7 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     pos.push_byte(0u8)
     write_varint(mut pos, slots[si].conn.teleport_id)
     send_packet(mut slots[si].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+    send_spawn_point(mut slots[si].conn, host)
     send_difficulty(mut slots[si].conn, host.rules.difficulty)
     let xp = encode_set_experience(slots[si].conn.xp_progress, slots[si].conn.xp_level, slots[si].conn.xp_total)
     send_packet(mut slots[si].conn, S2C_SET_EXPERIENCE, xp.view_of())

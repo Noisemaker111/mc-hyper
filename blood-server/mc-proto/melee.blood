@@ -191,10 +191,17 @@ priv fn push_from(conn: ConnState, x: f64, z: f64, shove: i32) -> (f64, f64) {
 /// Pushes a player a hit landed on away from whoever dealt it.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.knockback
-pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64, shove: i32) {
-    let (kx, kz) = push_from(slots[from_idx].conn, slots[target_idx].conn.x, slots[target_idx].conn.z, shove)
-    let motion = encode_set_entity_motion(slots[target_idx].conn.entity_id, kx, 0.36, kz)
+pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64, harder: i32) {
+    // Told at once, to the one struck alone, and the server's own reckoning goes on as before.
+    let was: [f64; 3] = slots[target_idx].conn.speed
+    let yaw: f64 = slots[from_idx].conn.yaw.to_f64() * 0.017453292519943295
+    shove(mut slots[target_idx].conn, 0.4000000059604645, slots[target_idx].conn.x - slots[from_idx].conn.x, slots[target_idx].conn.z - slots[from_idx].conn.z)
+    if harder > 0 { shove(mut slots[target_idx].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw)) }
+    let speed: [f64; 3] = slots[target_idx].conn.speed
+    let motion = encode_set_entity_motion(slots[target_idx].conn.entity_id, speed[0u64], speed[1u64], speed[2u64])
     send_packet(mut slots[target_idx].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
+    slots[target_idx].conn.hurt_marked = false
+    slots[target_idx].conn.speed = was
 }
 
 /// A sword's sweep hurts, for one point, whatever else stands by the one struck.

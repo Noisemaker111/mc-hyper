@@ -581,16 +581,11 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         if shield_stops(mut slots, ti, a.x - a.vx, a.z - a.vz, points.to_f32(), host.books) { return true }
         let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
         let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
-        let _ = apply_damage_to_player(mut slots, ti, points.to_f32(), if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, death)
+        strike_and_shove(mut slots, ti, points.to_f32(), if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, death, a.vx, a.vz)
         arrow_knocks(mut slots, a, true)
         if !a.trident && unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
             slots[ti].conn.arrows += 1
             if slots[ti].conn.arrow_ticks <= 0 { slots[ti].conn.arrow_ticks = arrow_falls_after(slots[ti].conn.arrows) }
-        }
-        // A hit that did not land (PvP off) pushes nothing.
-        if unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
-            let motion = encode_set_entity_motion(slots[ti].conn.entity_id, a.vx * push, 0.36, a.vz * push)
-            send_packet(mut slots[ti].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
         }
         return true
     }
