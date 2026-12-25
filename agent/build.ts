@@ -190,7 +190,9 @@ async function families(java: string, game: string, jars: string[], classes: str
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (times are CPU time of the working thread; the wall ratio also counts waiting for a core)`);
   console.log(`${"family".padEnd(36)} ${"plain Java".padStart(13)} ${"drop-in".padStart(13)} ${"speed-up".padStart(9)} ${"wall".padStart(7)}  outcome`);
   let bad = 0;
-  for (const name of names) {
+  // Three families at a time; within one, plain Java and the drop-in alternate under the same load.
+  const queue = [...names];
+  const work = async (name: string) => {
     const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; alloc: { stock: number; dropin: number }; digests: Set<string> }>();
     for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"] as const) {
       const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out", name)}`] : [];
@@ -212,7 +214,8 @@ async function families(java: string, game: string, jars: string[], classes: str
       if (!same || !faster) bad++;
       console.log(`${id.padEnd(36)} ${(g.stock / 1000).toFixed(1).padStart(10)} us ${(g.dropin / 1000).toFixed(1).padStart(10)} us ${(g.stock / g.dropin).toFixed(2).padStart(8)}x ${(g.wall.stock / g.wall.dropin).toFixed(2).padStart(6)}x  ${same ? "identical" : "DIFFERENT"}${faster ? "" : ", NOT FASTER"} (${g.units} units, ${g.alloc.stock} -> ${g.alloc.dropin} B allocated/unit)`);
     }
-  }
+  };
+  await Promise.all([0, 1, 2].map(async () => { for (let n; (n = queue.shift()); ) await work(n); }));
   if (bad) process.exit(1);
 }
 

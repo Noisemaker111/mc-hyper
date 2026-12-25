@@ -8,7 +8,8 @@ public abstract class FamilyPatch {
     public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
         new ClimatePatch(),
         new LightPatch(),
-        new NbtPatch()
+        new NbtPatch(),
+        new TerrainPatch()
     ));
 
     /** Family id from docs/dropin-map.md, then what is replaced: "worldgen-chunks.aquifer". */
