@@ -94,7 +94,7 @@ No kernel was built, and no client or Sodium code was run or timed. The reasons:
 - Section unpack is the one that crosses in whole sections. A Java stand-in for Sodium's loop (`SimpleBitStorage.sodium$unpack`, 4, 5 and 8 bits) took 7.0-8.3 us a section, and the copying and palette stores a Blood version would still need took 7.0-8.4 us with a free kernel (thread CPU time, load 19 on 12 threads).
 - The largest single Java cost, `ClonedChunkSectionCache.cleanup` walking its map on the render thread (0.4%), is a loop over Java objects.
 
-**Tracking rests when it cannot help.** Players standing among the entities leave little to skip (4% in the crowd above), and the bookkeeping then costs more than it saves. After 128 sweeps that skipped under a third of their pairs, sweeps run stock for 4,096 and then try again.
+**Tracking rests when it cannot help.** Players standing among the entities leave little to skip (4% in the crowd above), and the bookkeeping then costs more than it saves. After 128 sweeps that skipped under a third of their pairs, sweeps run stock for 4,096 and then try again. Pass 2's hooks sit in the class every entity position goes through, so adding them makes Java compile much of the game again: they wait for a window that paid, and a crowd never gets them.
 
 ## Adding a family
 

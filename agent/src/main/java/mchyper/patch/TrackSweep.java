@@ -327,8 +327,11 @@ public final class TrackSweep implements Opcodes {
         @Override public void prepare(Track.Site s, Class<?> tracker, Object lookup, Object first) throws Exception {
             TrackOps ops = arm(s, tracker, lookup, false);
             ahead.put(s.id, ops);
+        }
+
+        @Override public void hooks(Track.Site s, Class<?> tracker, Object first) throws Exception {
             TrackShape.Spec spec = armed.get(s.id);
-            Object entity = ops.entity(first);
+            Object entity = s.ops().entity(first);
             if (!Track.pass2 || spec.p2fail != null || entity == null || TrackPass2.inst == null) return;
             barriers(spec, tracker.getClassLoader(), entity.getClass());
         }

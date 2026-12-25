@@ -57,6 +57,8 @@ public final class Track {
         String arm2(Site s, Object firstEntry, Object player) throws Exception;
         /** Does the slow part of both ahead of time, so arming itself takes no noticeable part of a tick. Runs on a thread of its own. */
         void prepare(Site s, Class<?> tracker, Object lookup, Object firstEntry) throws Exception;
+        /** Pass 2's hooks in the entity and position classes; slow, and makes Java recompile what touches a position. */
+        void hooks(Site s, Class<?> tracker, Object first) throws Exception;
     }
     /** Prepare each site on a spare thread, once its sweeps reach half of minEntries; they run stock until that is done. Off in tests, which arm on the spot. */
     public static volatile boolean ahead;
@@ -90,7 +92,8 @@ public final class Track {
         public final String outer, t, u, udesc;
         volatile TrackOps ops;
         volatile boolean masked;            // ops include the mask accessors (the shape was proved on the loaded class)
-        boolean preparing;
+        boolean preparing, hooking, p2tried, pays;
+        volatile boolean hooked;            // pass 2's hooks are in, or failed
         volatile boolean ready;             // the slow part of arming is done
         volatile boolean tried;             // arming ran (masked says whether it worked)
         volatile String state = "waiting for the first sweep", detail;
@@ -167,6 +170,7 @@ public final class Track {
         last = null;
         if (s.sparse || (s.tried && !s.masked)) return;
         if (s.p2) { beginP2(s, coll, p); return; }
+        if (ahead && s.masked && resting(s)) return;
         if (s.masks == SPARSE_AFTER && s.pairs * SPARSE_RATIO < s.entries) {
             s.sparse = true;
             s.state = "stock";
@@ -190,7 +194,13 @@ public final class Track {
         if (count < minEntries) { s.small++; return; }
         if (!s.tried) {
             if (!arm(s, a[0])) return;
-            if (pass2) { player0 = p; arm2(s, a[0]); player0 = null; }
+            if (pass2 && !ahead) { s.p2tried = true; player0 = p; arm2(s, a[0]); player0 = null; }
+        }
+        if (ahead && pass2 && !s.p2tried && s.pays) {
+            player0 = p;
+            hook(s, a[0]);
+            player0 = null;
+            if (s.p2) return; // this sweep runs stock, the next one reads the store
         }
         TrackOps ops = s.ops;
         Class<?> tc = s.tracker;
@@ -332,6 +342,41 @@ public final class Track {
         }
     }
 
+    /** Whether this sweep runs stock because the last window saved too little. A window that paid sets pays. */
+    private static boolean resting(Site s) {
+        if (s.rest > 0) { s.rest--; s.rested++; return true; }
+        if (s.masks % WINDOW != 0) return false;
+        long pairs = s.pairs - s.windowPairs, skips = s.skipped - s.windowSkipped;
+        s.windowPairs = s.pairs;
+        s.windowSkipped = s.skipped;
+        if (pairs == 0) return false;
+        s.pays = skips * PAYS >= pairs;
+        if (s.pays) return false;
+        s.masks++;
+        s.rest = REST;
+        return true;
+    }
+
+    /**
+     * Pass 2 rewrites the class every entity position goes through, and Java then compiles again whatever touches a position. In a
+     * crowd, where little can be skipped, that is wasted. So its hooks wait for a pass 1 window that paid, and go in on a thread of
+     * their own.
+     */
+    private static void hook(final Site s, final Object first) {
+        if (s.hooked) { s.p2tried = true; arm2(s, first); return; }
+        if (s.hooking) return;
+        s.hooking = true;
+        Thread t = new Thread("mc-hyper tracking hooks") {
+            @Override public void run() {
+                try { armer.hooks(s, s.tracker, first); }
+                catch (Throwable e) { Log.info("entity tracking: hooks for " + s.outer + " ended early, arming will say why: " + e); }
+                finally { s.hooked = true; }
+            }
+        };
+        t.setDaemon(true);
+        t.start();
+    }
+
     private static void beginP2(Site s, Object coll, Object p) {
         if (s.shadow.disabled()) { TrackStore.on = false; return; }
         if (!TrackStore.on) {
@@ -342,13 +387,7 @@ public final class Track {
         }
         int count = coll instanceof Collection ? ((Collection<?>) coll).size() : Integer.MAX_VALUE;
         if (count < minEntries) { s.small++; return; }
-        if (s.rest > 0) { s.rest--; s.rested++; return; }
-        if (s.masks % WINDOW == 0) {
-            long pairs = s.pairs - s.windowPairs, skips = s.skipped - s.windowSkipped;
-            s.windowPairs = s.pairs;
-            s.windowSkipped = s.skipped;
-            if (pairs > 0 && skips * PAYS < pairs) { s.masks++; s.rest = REST; return; }
-        }
+        if (resting(s)) return;
         TrackOps ops = s.ops;
         long t0 = System.nanoTime();
         try {
