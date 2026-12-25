@@ -150,6 +150,7 @@ priv fn remap_block_entities(t: Tables, mut d: Doc, root: u32) {
     for i in 0..d.count(list) {
         let e = d.at(list, i)
         let to = t.block_entity(d.num(e, "type"))
+        if d.find(e, "nbtData") is .Some(n) { block_entity_words(t, mut d, n) }
         if t.proto < P_1_20_1 && d.find(e, "nbtData") is .Some(n) { sign_lines(mut d, n) }
         if to >= 0 {
             d.set_int(e, "type", to)
@@ -219,7 +220,13 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         d.n[raw.to_u64()].b = fresh
         remap_block_entities(t, mut d, root)
     } else if name == "tile_entity_data" {
+        if d.find(root, "nbtData") is .Some(n) { block_entity_words(t, mut d, n) }
         if t.proto < P_1_20_1 && d.find(root, "nbtData") is .Some(n) { sign_lines(mut d, n) }
+        // Until 1.20.4 one with nothing to say was sent without a compound.
+        if t.proto < P_1_20_6 && d.find(root, "nbtData") is .Some(n) && d.count(n) == 0 {
+            let none = d.null()
+            d.set(root, "nbtData", none)
+        }
         let to = t.block_entity(d.num(root, "action"))
         if to < 0 { return false }
         d.set_int(root, "action", to)
@@ -314,7 +321,7 @@ priv fn lid_unchanged(mut s: Session, d: Doc, root: u32) -> bool {
 priv fn never_forwarded(name: str) -> bool {
     let list = [
         "statistics",
-        "tags", "entity_update_attributes", "damage_event", "chunk_biomes",
+        "tags", "entity_update_attributes", "chunk_biomes",
         "set_player_inventory",
     ]
     for i in 0..list.len() {
@@ -379,10 +386,21 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     let root = x.root
     // Before 1.17 a lid is told only when its viewers change.
     if low_world(t.proto) && name == "block_action" && lid_unchanged(mut s, d, root) { return }
+    if name == "entity_effect" { s.effect_levels.insert(d.num(root, "entityId") * 256 + d.num(root, "effectId"), d.num(root, "amplifier")) }
     if (name == "entity_effect" || name == "remove_entity_effect") && !effect_down(t, mut d, root) {
         s.drop_packet(name)
         return
     }
+    if name == "damage_event" {
+        let kind = d.num(root, "sourceTypeId")
+        if kind < 0 || kind.to_u64() >= s.damage_map.len() || s.damage_map[kind.to_u64()] < 0 {
+            s.drop_packet(name)
+            return
+        }
+        d.set_int(root, "sourceTypeId", s.damage_map[kind.to_u64()].to_i64())
+    }
+    // The puff of a dead mob was the client's own doing until 1.17.
+    if name == "entity_status" && t.proto < P_1_17 && d.num(root, "entityStatus") == 60 { return }
     if name == "spawn_entity_experience_orb" { note_orb(t, mut s, d.num(root, "entityId")) }
     if low_world(t.proto) && low_world_down(t, mut s, name, mut d, root)? { return }
     if book_down(t, mut s, name) {

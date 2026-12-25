@@ -152,6 +152,7 @@ priv fn entity_nbt(t: Tables, mut d: Doc, kind: i64, x: i64, y: i64, z: i64, dat
             d.push(out, child)
         }
     }
+    block_entity_words(t, mut d, out)
     sign_lines(mut d, out)
     d.nbt_str(out, "id", "minecraft:${t.block_entity_names[kind.to_u64()]}")
     d.nbt_int(out, "x", 3u8, x)
@@ -299,6 +300,37 @@ pub fn low_world_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u3
         return false
     }
     true
+}
+
+/// What a block entity says, in the client's own form: plain words were `{"text":..}` until 1.20.3, and text is no
+/// longer JSON since 1.21.5.
+///
+/// @derived net/minecraft/network/chat/Component.Serializer.serialize
+pub fn block_entity_words(t: Tables, mut d: Doc, nbt: u32) {
+    if t.proto >= P_1_20_4 && t.proto < P_1_21_5 { return }
+    let told: Vec<u32> = [nbt]
+    for side in ["front_text", "back_text"] { if d.find(nbt, side) is .Some(s) { told.push(s) } }
+    for i in 0..told.len() {
+        for key in ["messages", "filtered_messages", "CustomName"] {
+            let .Some(held) = d.find(told[i], key) else { continue }
+            if key == "CustomName" {
+                let now = words_for(t, mut d, held)
+                d.set(told[i], key, now)
+                continue
+            }
+            for k in 0..d.count(held) {
+                let now = words_for(t, mut d, d.at(held, k))
+                d.n[held.to_u64()].kids[k] = now
+            }
+        }
+    }
+}
+
+priv fn words_for(t: Tables, mut d: Doc, json: u32) -> u32 {
+    let told = component_of(mut d, d.n[json.to_u64()].s.clone())
+    if t.proto >= P_1_21_5 { return told }
+    if d.n[told.to_u64()].kind != K_STR { return json }
+    d.add(Node { kind: K_STR, tag: 8u8, s: json_component(d, told) })
 }
 
 /// Signs gained two sides in 1.20; older clients read the front as four numbered lines.

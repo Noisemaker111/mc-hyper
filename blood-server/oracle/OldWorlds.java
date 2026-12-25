@@ -91,7 +91,7 @@ public class OldWorlds {
         for (var e : map(BlockEntityIdFix.class, "ID_MAP").entrySet()) holders.put(e.getKey(), bare(e.getValue()));
         // Every later change of a name, `was=now<version` for what was saved before that version.
         List<String> later = new ArrayList<>();
-        for (var kind : List.of(Map.entry("item", References.ITEM_NAME), Map.entry("entity", References.ENTITY_NAME)))
+        for (var kind : List.of(Map.entry("item", References.ITEM_NAME), Map.entry("block", References.BLOCK_NAME), Map.entry("entity", References.ENTITY_NAME)))
             for (String id : Files.readAllLines(Path.of(args[1], kind.getKey() + "s.txt"))) {
                 String next = id;
                 for (int v = 3954; v >= 1451; v--) {

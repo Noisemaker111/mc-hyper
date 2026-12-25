@@ -129,7 +129,7 @@ priv fn is_number(kind: str) -> bool { kind == "byte" || kind == "short" || kind
 priv fn is_text(kind: str) -> bool { kind == "component" || kind == "optional_component" }
 
 /// The value at `v` as the client's type for the same field; `.None` when it cannot say it.
-priv fn data_value(t: Tables, mut d: Doc, entry: u32, from: DataField, to: DataField, v: u32) -> Option<u32> {
+priv fn data_value(t: Tables, s: Session, id: i64, mut d: Doc, entry: u32, from: DataField, to: DataField, v: u32) -> Option<u32> {
     let n = d.n[v.to_u64()].i
     if to.kind == "optional_block_state" && (from.kind == "optional_block_state" || from.kind == "block_state") || from.kind == "block_state" && to.kind == from.kind {
         if n == 0 { return .Some(v) }
@@ -140,7 +140,7 @@ priv fn data_value(t: Tables, mut d: Doc, entry: u32, from: DataField, to: DataF
     if from.kind == "particle" && to.kind == "particle" { return if translate_particle(t, mut d, entry, "value") { d.find(entry, "value") } else { .None } }
     // Which painting it is goes by a number of the client's own list.
     if from.kind == "painting_variant" { return .None }
-    if from.kind == "particles" && to.kind == "int" { return .Some(d.int(potion_color(t, d, v))) }
+    if from.kind == "particles" && to.kind == "int" { return .Some(d.int(potion_color(t, s, id, d, v))) }
     if from.kind == "particles" && to.kind == from.kind {
         let kept: Vec<u32> = []
         for i in 0..d.count(v) {
@@ -196,23 +196,26 @@ priv fn colors_of(proto: i32) -> Vec<(str, i64)> {
 /// The one colour of all of an entity's effects, which was all a client was told until 1.20.4.
 ///
 /// @derived net/minecraft/world/item/alchemy/PotionUtils.getColor
-priv fn potion_color(t: Tables, d: Doc, list: u32) -> i64 {
-    let (r, g, b, n): (i64, i64, i64, i64) = (0, 0, 0, 0)
+priv fn potion_color(t: Tables, s: Session, id: i64, d: Doc, list: u32) -> i64 {
+    let (r, g, b, n): (f32, f32, f32, f32) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
     for i in 0..d.count(list) {
         let .Some(held) = d.find(d.at(list, i), "data") else { continue }
-        let now = d.as_int(held) & 0xffffff
-        let color = now
+        let color = d.as_int(held) & 0xffffff
+        let level: i64 = 0
         for k in 0..t.effect_colors_now.len() {
-            if t.effect_colors_now[k].1 != now { continue }
+            if t.effect_colors_now[k].1 != color { continue }
+            level = s.effect_levels.lookup(id * 256 + k.to_i64()) ?? 0
             for one in t.effect_colors_then.view_of() { if one.0 == t.effect_colors_now[k].0 { color = one.1 } }
             break
         }
-        r += (color >> 16) & 255
-        g += (color >> 8) & 255
-        b += color & 255
-        n += 1
+        let weight = (level + 1).to_f32()
+        r += weight * ((color >> 16) & 255).to_f32() / 255.0f32
+        g += weight * ((color >> 8) & 255).to_f32() / 255.0f32
+        b += weight * (color & 255).to_f32() / 255.0f32
+        n += weight
     }
-    if n == 0 { 0 } else { (r / n << 16) | (g / n << 8) | b / n }
+    if n == 0.0f32 { return 0 }
+    ((r / n * 255.0f32).to_i64() << 16) | ((g / n * 255.0f32).to_i64() << 8) | (b / n * 255.0f32).to_i64()
 }
 
 /// An effect given or taken, by the client's number for it; false when it knows no such effect.
@@ -304,7 +307,7 @@ pub fn entity_data(t: Tables, mut s: Session, mut d: Doc, root: u32) -> bool {
         if key < 0 || key.to_u64() >= from.len() { continue }
         for k in 0..to.len() {
             if to[k].name != from[key.to_u64()].name { continue }
-            if data_value(t, mut d, e, from[key.to_u64()], to[k], v) is .Some(value) {
+            if data_value(t, s, id, mut d, e, from[key.to_u64()], to[k], v) is .Some(value) {
                 d.set(e, "value", value)
                 d.set_int(e, "key", to[k].at)
                 set_kind(t, mut d, e, to[k].kind)

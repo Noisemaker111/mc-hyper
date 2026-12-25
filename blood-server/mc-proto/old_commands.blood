@@ -192,11 +192,61 @@ priv fn flattened_line(words: [str], begun_in: i32, books: BookStore) -> str {
     "${words[0]}$rest"
 }
 
+/// What `was`, a block, item, entity or rule of a release other than this one, is called here.
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+priv fn renamed_here(kind: str, was: str, begun_in: i32) -> Option<str> {
+    let end: u64 = 0
+    while end < was.len() && was.byte(end) != '[' && was.byte(end) != '{' { end += 1u64 }
+    let name = bare_name(was[0u64..end].clone())
+    let later: bool = begun_in > DROP_IN_DATA_VERSION
+    let list: str = if kind == "rule" { mc_world.NEWER_RULES } else if later { mc_world.NEWER_NAMES } else { mc_world.LATER_NAMES }
+    let .Some(now) = now_called(list, if kind == "rule" { name } else { "$kind:$name" }) else { return .None }
+    if kind == "rule" { return .Some(now) }
+    // `now<version` for what was so called before it, `now>version` for what is so called since.
+    let sign: u64 = now.find(if later { ">" } else { "<" }) catch { NotFound => return .None }
+    let at: i64 = std.num.parse_i64(now[sign + 1u64..now.len()].clone()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if later && begun_in.to_i64() < at || !later && begun_in.to_i64() >= at { return .None }
+    .Some("minecraft:${now[0u64..sign]}${was[end..was.len()]}")
+}
+
+/// A line in today's words, but with the names its release has for blocks, items, entities and rules, in the names of this one.
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+priv fn renamed_line(line: str, begun_in: i32) -> str {
+    if begun_in == DROP_IN_DATA_VERSION { return line.clone() }
+    let kind: str = ""
+    let turned: bool = false
+    let spoken: bool = false
+    let out: str = ""
+    for one in split_outside(line, ' ') {
+        let word: str = one.clone()
+        match if spoken { "" } else { one.clone() } {
+            "say" | "me" | "tellraw" | "title" | "msg" | "tell" | "w" | "tm" | "teammsg" => { spoken = true },
+            "setblock" | "fill" | "block" | "blocks" => { kind = "block" },
+            "give" | "clear" | "with" => { kind = "item" },
+            "summon" => { kind = "entity" },
+            "gamerule" => { kind = if begun_in > DROP_IN_DATA_VERSION { "rule" } else { "" } },
+            "run" => { kind = "" },
+            _ => if spoken {
+                word = one.clone()
+            } else if turned && (one == "true" || one == "false") {
+                word = if one == "true" { "false" } else { "true" }
+            } else if kind != "" && renamed_here(kind, one, begun_in) is .Some(now) {
+                turned = kind == "rule" && now.starts_with("!")
+                word = if turned { now[1u64..now.len()].clone() } else { now }
+            },
+        }
+        out.push("${if out.is_empty() { "" } else { " " }}$word")
+    }
+    out
+}
+
 /// A command line typed in a world begun in `begun_in`, in today's words.
 ///
 /// @derived net/minecraft/commands/Commands.performPrefixedCommand
 pub fn todays_line(line: str, begun_in: i32, books: BookStore) -> str {
-    if begun_in >= ITEM_COMMAND_SINCE { return line.clone() }
+    if begun_in >= ITEM_COMMAND_SINCE { return renamed_line(line, begun_in) }
     let old: bool = begun_in < TODAYS_WORDS_SINCE
     let words: Vec<str> = []
     for one in split_outside(line, ' ') { if !one.is_empty() { words.push(if old { todays_selector(one) } else { one.clone() }) } }
@@ -210,9 +260,9 @@ pub fn todays_line(line: str, begun_in: i32, books: BookStore) -> str {
             at = if at.starts_with("slot.") { at[5u64..at.len()].clone() } else { at }
             item = "${numbered_item(item, word_or(words.view_of(), slot + 3u64, "0"))}${words_from(words.view_of(), slot + 4u64).trim()}"
         }
-        return "item replace${words_from(words[0u64..slot], 1u64)} $at with $item ${word_or(words.view_of(), slot + 2u64, "1")}"
+        return renamed_line("item replace${words_from(words[0u64..slot], 1u64)} $at with $item ${word_or(words.view_of(), slot + 2u64, "1")}", begun_in)
     }
-    if old { flattened_line(words.view_of(), begun_in, books) } else { line.clone() }
+    if old { flattened_line(words.view_of(), begun_in, books) } else { renamed_line(line, begun_in) }
 }
 
 test "old command words do what they did" {
@@ -224,4 +274,7 @@ test "old command words do what they did" {
     assert todays_line("execute @p ~ ~1 ~ /xp 7L Ann", 1343, books) == "execute as @p at @s positioned ~ ~1 ~ run experience add Ann 7 levels"
     assert todays_line("summon SnowMan 1 2 3 {NoAI:1b}", 0, books) == "summon snow_golem 1 2 3 {NoAI:1b}"
     assert todays_line("replaceitem x", 3955, books) == "replaceitem x"
+    assert todays_line("setblock 1 2 3 minecraft:grass", 3465, books) == "setblock 1 2 3 minecraft:short_grass"
+    assert todays_line("setblock 1 2 3 iron_chain[axis=y]", 4671, books) == "setblock 1 2 3 minecraft:chain[axis=y]"
+    assert todays_line("gamerule raids false", 4671, books) == "gamerule disableRaids true"
 }

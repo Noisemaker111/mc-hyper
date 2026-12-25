@@ -59,6 +59,19 @@ priv fn pretty_json(display: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "{\"text\":\"item\"}" }
 }
 
+/// Whether an item of before 1.20.5 wears out with use.
+///
+/// @derived net/minecraft/world/item/Item.canBeDepleted
+priv fn wears_out(name: str) -> bool {
+    for end in ["_sword", "axe", "_shovel", "_hoe", "_helmet", "_chestplate", "_leggings", "_boots", "bow", "_on_a_stick"] {
+        if name.ends_with(end) { return true }
+    }
+    for one in ["trident", "shield", "fishing_rod", "flint_and_steel", "shears", "elytra", "brush"] {
+        if name == one { return true }
+    }
+    false
+}
+
 /// Old-format item NBT (before 1.20.5) carrying a server stack's name and durability.
 priv fn old_tag(t: Tables, mut d: Doc, stack: u32, server_id: i64, legacy: bool) -> u32 {
     let tag = d.nbt(10u8)
@@ -83,7 +96,8 @@ priv fn old_tag(t: Tables, mut d: Doc, stack: u32, server_id: i64, legacy: bool)
         } else {
             d.nbt_int(tag, "CustomModelData", 3u8, key)
         }
-    } else if damage > 0 && !legacy {
+    } else if !legacy && (damage > 0 || wears_out(t.item_name(server_id))) {
+        // From 1.13 to 1.20.4 what can wear out says so even when it is new.
         d.nbt_int(tag, "Damage", 3u8, damage)
     }
     if !name.is_empty() {
