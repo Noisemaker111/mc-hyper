@@ -231,20 +231,6 @@ pub fn stream_chunks_for_player(
         }
     }
 
-    // Match Vanilla 1.21.1 PlayerChunkSender: allow up to MAX_UNACKED_CHUNK_BATCHES (10)
-    // in flight before applying backpressure until ChunkBatchReceivedC2S (0x08) arrives.
-    if slots[actor_idx].conn.unacked_chunk_batches < MAX_UNACKED_CHUNK_BATCHES
-        && slots[actor_idx].conn.pending_chunk_queue.len() > 0u64
-    {
-        let limit: u64 = if slots[actor_idx].conn.chunk_batches_acked == 0u64 {
-            25u64
-        } else {
-            let desired_i: i32 = slots[actor_idx].conn.desired_chunks_per_tick.to_i32()
-            if desired_i < 4 { 4u64 } else if desired_i > 25 { 25u64 } else { desired_i.to_u64() }
-        }
-        let _ = flush_next_chunk_batch(mut slots[actor_idx].conn, mut host, limit)
-    }
-
     // 3. Send ForgetLevelChunk (0x21) for chunks no longer in view and remove from sent_chunks
     let i: u64 = slots[actor_idx].conn.sent_chunks.len()
     while i > 0u64 {
@@ -303,9 +289,6 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             conn.unacked_chunk_batches -= 1u64
         }
         conn.chunk_batches_acked += 1u64
-        if conn.pending_chunk_queue.len() > 0u64 {
-            actions.push(ClientAction.FlushChunkBatch)
-        }
     } else if packet_id == C2S_CLIENT_COMMAND {
         if payload.len() == 0u64 {
             conn.client_ticks_ended += 1u64
@@ -656,13 +639,6 @@ pub fn dispatch_client_actions(
                 if plugins_hear(host, PLUGIN_EVENT_MOVE) { plugin_move(mut host, mut slots, actor_idx) }
                 if check_player_portal_entry(mut slots, actor_idx, mut host) {
                     need_vis_sync = true
-                }
-            },
-            ClientAction.FlushChunkBatch => {
-                if slots[actor_idx].conn.pending_chunk_queue.len() > 0u64 {
-                    let desired_i: i32 = slots[actor_idx].conn.desired_chunks_per_tick.to_i32()
-                    let limit: u64 = if desired_i < 4 { 4u64 } else if desired_i > 25 { 25u64 } else { desired_i.to_u64() }
-                    let _ = flush_next_chunk_batch(mut slots[actor_idx].conn, mut host, limit)
                 }
             },
             ClientAction.ChatCommand { cmd } => {
@@ -1475,6 +1451,8 @@ pub fn step_server_tick(
         write_i64_be(mut ka, ka_id)
         broadcast_to_all_play(mut slots, S2C_KEEP_ALIVE, ka.view_of())
     }
+
+    step_chunk_batches(mut slots, mut host)
 
     let _mod_end_ticks: u64 = host.mods.fire_world_tick_end(host.world_age)
     let work_ns: u64 = std.perf.now_ns() - t0

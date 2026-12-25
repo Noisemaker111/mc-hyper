@@ -14,6 +14,6 @@ Checked by the truth pack's `terrain/biomes`: 61 recorded chunks, 1,536 cells ea
 
 `GroundCheck.java` given a count of mineshafts has the game lay out and build that many of each kind: at seed 1211 two common and two badlands ones, 442 chunks, are the same block for block, with their fences to settle, chest carts and loot seeds.
 
-With features and mineshafts, 33 of the 38 recorded chunks that came out alike in all three of stock's takes are the same block for block. Where two neighbouring chunks reach for one block the later has it, and stock's order within a ring of chunks is not fixed; here it is x, then z. Four of the other five chunks are one such corner; in the fifth, bubbles rise over magma a little before the chunk is sent, which stock does after.
+With features and mineshafts, 34 of the 38 recorded chunks that came out alike in all three of stock's takes are the same block for block. Where two neighbouring chunks reach for one block the later has it, and stock's order within a ring of chunks is not fixed; here it is x, then z. The other four chunks are one such corner.
 
 Not here yet: trees, bamboo, vines, coral, sea pickles, dripstone, the plants of lush caves, sculk, huge mushrooms, ice spikes, blue ice, forest rocks, fossils, desert wells, structures other than mineshafts, and the room structures make in the ground. [`blood-worldgen`](../blood-worldgen/README.md) puts its own on this ground, and they are not stock's.

@@ -465,8 +465,8 @@ pub fn keep_saved_ticks(mut sched: BlockTickScheduler, dim: u8, cp: mc_world.Chu
     sched.saved.push(move work)
 }
 
-/// Starts the chunks the world has come to run in. One a player still waits for starts when the next batches
-/// have it: the game settles a chunk between two ticks, the world runs once, and then it is sent. Those round the spawn run
+/// Starts the chunks the world has come to run in. One a player still waits for starts when the next batch
+/// has it: the game settles a chunk between two ticks, the world runs once, and then it is sent. Those round the spawn run
 /// before anybody comes.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
@@ -481,7 +481,7 @@ priv fn start_saved(slots: [SessionSlot], mut host: WorldHost) needs { std.sys.F
         let waits = false
         for i in 0u64..slots.len() {
             if by_spawn || !slots[i].active || slots[i].conn.dimension != work.dim { continue }
-            for q in READY_AHEAD..slots[i].conn.pending_chunk_queue.len() { if slots[i].conn.pending_chunk_queue[q] == work.at { waits = true } }
+            for q in next_batch(slots[i].conn)..slots[i].conn.pending_chunk_queue.len() { if slots[i].conn.pending_chunk_queue[q] == work.at { waits = true } }
         }
         if runs && !waits { start_work(mut host, work) } else { kept.push(move work) }
     }
@@ -511,6 +511,7 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
     for dx in -1i32..2 {
         for dz in -1i32..2 { let _ = host.ensure_chunk_loaded_in_dim(work.dim, mc_world.ChunkPos { x: work.at.x + dx, z: work.at.z + dz }) }
     }
+    host.note_first_light(work.dim, work.at)
     host.swap_dim(work.dim)
     for pos in work.unsettled.view_of() { settle_generated(mut host, pos) }
     for t in work.ticks.view_of() {

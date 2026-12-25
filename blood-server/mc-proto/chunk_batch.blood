@@ -49,7 +49,23 @@ priv fn flush_next_chunk_batch(
     batch_n
 }
 
-/// How many of the chunks a client waits for are made ready ahead: two full batches, since it may answer two in one tick.
+/// How many chunks go to a client at the end of this tick: none while it owes too many answers, and only one batch before its first.
 ///
 /// @derived net/minecraft/server/network/PlayerChunkSender.sendNextChunks
-pub const READY_AHEAD: u64 = 50
+pub fn next_batch(conn: ConnState) -> u64 {
+    if conn.chunk_batches_acked == 0u64 { return if conn.unacked_chunk_batches == 0u64 { 25u64 } else { 0u64 } }
+    if conn.unacked_chunk_batches >= MAX_UNACKED_CHUNK_BATCHES { return 0u64 }
+    let wanted: i32 = conn.desired_chunks_per_tick.to_i32()
+    if wanted < 4 { 4u64 } else if wanted > 25 { 25u64 } else { wanted.to_u64() }
+}
+
+/// Sends every player their next batch, once a tick and after the world has run, so a chunk that began to run this tick is in it.
+///
+/// @derived net/minecraft/server/MinecraftServer.tickChildren
+pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        let n = next_batch(slots[i].conn)
+        if n > 0u64 { let _ = flush_next_chunk_batch(mut slots[i].conn, mut host, n) }
+    }
+}

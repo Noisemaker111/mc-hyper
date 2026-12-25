@@ -98,11 +98,42 @@ pub fn relight_around(mut cache: Vec<ChunkCacheEntry>, cp: mc_world.ChunkPos) {
     }
 }
 
+/// How long a chunk is sent with its first light, in ticks. Only stock's light thread knows; a second is well past the sends that
+/// follow a chunk's start and well before anybody comes to chunks that ran since the server began.
+///
+/// @derived net/minecraft/server/level/ThreadedLevelLightEngine.tryScheduleUpdate
+const LIGHT_CATCHES_UP: i64 = 20
+
+/// Notes the light of the chunk at `at` and the eight round it, which is about to begin to run. A chunk is lit before any beside
+/// it may settle, on a thread of its own, and is sent as soon as it has settled: with this light, not what its fluids make of it.
+///
+/// @derived net/minecraft/server/level/ThreadedLevelLightEngine.lightChunk
+/// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
+pub fn WorldHost.note_first_light(mut host: WorldHost, dim: u8, at: mc_world.ChunkPos) needs { std.sys.Fs } {
+    if dim != DIM_OVERWORLD { return }
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            let i: u64 = host.ensure_chunk_loaded(mc_world.ChunkPos { x: at.x + dx, z: at.z + dz })
+            if host.world_age - host.chunk_cache[i].first_lit <= LIGHT_CATCHES_UP { continue }
+            let light = host.light_for_send(dim, i)
+            host.chunk_cache[i].first_light = move light
+            host.chunk_cache[i].first_lit = host.world_age
+        }
+    }
+}
+
 /// Frames the chunk at `idx` of `dim` for sending, lit.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.write
 pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u64, threshold: i32) needs { std.sys.Fs } {
-    let light = host.light_for_send(dim, idx)
+    let first: bool = false
+    if dim == DIM_OVERWORLD && host.chunk_cache[idx].first_light.len() > 0u64 {
+        // Later on it is sent with the light it has by then.
+        first = host.world_age - host.chunk_cache[idx].first_lit <= LIGHT_CATCHES_UP
+        if !first { host.chunk_cache[idx].first_light = [] }
+        host.chunk_cache[idx].dirty = true
+    }
+    let light = if first { host.chunk_cache[idx].first_light.clone() } else { host.light_for_send(dim, idx) }
     if dim == DIM_NETHER {
         host.nether.ensure_chunk_framed(idx, threshold, host.books, light.view_of())
     } else if dim == DIM_END {

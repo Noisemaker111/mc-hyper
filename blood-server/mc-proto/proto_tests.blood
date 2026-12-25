@@ -501,9 +501,7 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     assert host.mobs.len() == 20u64
     step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
     let mob_spawn_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
-    let mob_adds: u64 = 0u64
-    mob_adds += count_frames(mob_spawn_frames, S2C_ADD_ENTITY)
-    assert mob_adds == 20u64
+    assert count_frames(mob_spawn_frames, S2C_ADD_ENTITY) == 20u64
 
     // Within five seconds one has set off -> Alice receives MoveEntityPosRot (0x2F)
     let mob_moves: u64 = 0u64
@@ -520,13 +518,12 @@ priv fn run_phase3_streaming_gameplay_mobs(mut host: WorldHost) needs { std.sys.
     slots[1].active = false
     slots[0].conn.tx.clear()
     send_test_cmd(mut slots, 0u64, "tp 530 70 8", cfg, shared, mut host)
+    slots[0].conn.unacked_chunk_batches = 0u64 // she has answered every batch so far; the next goes out at the end of the tick
+    step_chunk_batches(mut slots, mut host)
     let stream_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
-    let saw_center = false
-    let new_chunks: u64 = 0u64
-    let forgot_chunks: u64 = 0u64
-    saw_center = count_frames(stream_frames, S2C_SET_CENTER_CHUNK) > 0u64
-    new_chunks += count_frames(stream_frames, S2C_CHUNK_DATA)
-    forgot_chunks += count_frames(stream_frames, S2C_FORGET_LEVEL_CHUNK)
+    let saw_center: bool = count_frames(stream_frames, S2C_SET_CENTER_CHUNK) > 0u64
+    let new_chunks: u64 = count_frames(stream_frames, S2C_CHUNK_DATA)
+    let forgot_chunks: u64 = count_frames(stream_frames, S2C_FORGET_LEVEL_CHUNK)
     assert saw_center && new_chunks == 25u64 && forgot_chunks == 25u64
     assert host.chunks_unloaded_total >= 20u64
 
@@ -675,10 +672,10 @@ priv fn run_phase4_protocol_and_survival(
     assert slots[0].conn.keep_alives_acked == 1u64
     assert slots[0].conn.client_ticks_ended == 1u64
     assert slots[0].conn.chunk_batches_acked == 1u64
+    step_chunk_batches(mut slots, mut host)
     assert slots[0].conn.pending_chunk_queue.len() == 0u64
     let batch2 = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
-    let b2_chunks: u64 = 0u64
-    b2_chunks += count_frames(batch2, S2C_CHUNK_DATA)
+    let b2_chunks: u64 = count_frames(batch2, S2C_CHUNK_DATA)
     assert b2_chunks == 20u64
 
     // 5. Survival block-breaking hardness & tool timing validation
@@ -1311,6 +1308,8 @@ priv fn run_phase6_dimensions_and_worldgen(
     send_test_cmd(mut slots, 0u64, "dim overworld", cfg, shared, mut host)
     let wg_before: u64 = host.worldgen_chunks_generated
     send_test_cmd(mut slots, 0u64, "tp 1605 90 1605", cfg, shared, mut host)
+    slots[0].conn.unacked_chunk_batches = 0u64
+    step_chunk_batches(mut slots, mut host)
     assert host.worldgen_chunks_generated >= wg_before + 9u64
     let _ = host.set_block(mc_world.BlockPos { x: 1605, y: 90, z: 1605 }, 2092u16)? // iron_block
     let saved_total: u64 = host.save_dirty_chunks()?
