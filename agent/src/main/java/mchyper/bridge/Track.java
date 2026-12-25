@@ -28,8 +28,9 @@ public final class Track {
             int words = (n + 63) >>> 6;
             for (int i = 0; i < words; i++) out.putLong(i << 3, 0L);
             // docs/bridge.md layout: x column, z column, then the int ranges; one player in a stride of 4
-            return Native.trackRow(players.getDouble(0), players.getDouble(32), players.getInt(64),
+            long r = Native.trackRow(players.getDouble(0), players.getDouble(32), players.getInt(64),
                 ea, n, ea + 8L * stride, n, ea + 16L * stride, n, oa, words);
+            return r - 1;       // the call answers one more than its count; a trap in Blood answers 0
         }
         @Override public boolean nativeMemory() { return true; }
     };

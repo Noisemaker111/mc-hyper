@@ -110,8 +110,16 @@ public final class LightPatch extends FamilyPatch {
         for (String want : SHAPES.get(internalName)) {
             String[] p = want.split(" ");
             boolean same = p.length == 1 ? !declared.contains(p[0]) : Arrays.asList(p).subList(2, p.length).contains(ShapeHash.ofMethod(bytes, p[0], p[1]));
+            String mod = "";
+            if (!same && p.length > 1) {
+                byte[] jar = Hooks.original(loader, internalName);
+                if (jar != null && Arrays.asList(p).subList(2, p.length).contains(ShapeHash.ofMethod(jar, p[0], p[1]))) {
+                    mod = Hooks.check(bytes, Hooks.node(bytes), Hooks.node(jar), p[0], p[1], false);
+                    same = mod.isEmpty();
+                }
+            }
             if (!same) {
-                String why = internalName.substring(internalName.lastIndexOf('/') + 1) + "." + p[0] + " is not the code the kernel was ported from";
+                String why = internalName.substring(internalName.lastIndexOf('/') + 1) + "." + p[0] + " is not the code the kernel was ported from" + (mod.isEmpty() ? "" : ": " + mod);
                 Light.refuse(why);
                 return new ZipSwap.Result(null, why);
             }

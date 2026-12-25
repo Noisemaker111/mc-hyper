@@ -4,7 +4,8 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 
 | File | What it does |
 | --- | --- |
-| `noise.blood` | `PerlinNoise` octaves at many points, four at a time. **Not called by the game yet** |
+| `noise.blood` | `PerlinNoise` octaves at many points, four at a time; used by `terrain.blood` |
+| `terrain.blood` | every block of a chunk's terrain: density functions, cell interpolation, aquifers and ore veins ([tables](../docs/bridge.md#terrain-tables)) |
 | `tracking.blood` | which entities are in a player's tracking range; through the game's `ChunkMap.move` the whole patch is 1.5x, but the default pass 2 rarely calls this (`bun agent/build.ts families ... TrackingFamily`) |
 | `climate.blood` | the biome search (`Climate.RTree.search`) over a flat copy of the tree, two SIMD box distances per node |
 | `lighting.blood` | the increase half of light propagation (`LightEngine.propagateIncreases`, block and sky) over a box of sections |
