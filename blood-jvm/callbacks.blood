@@ -250,7 +250,9 @@ priv fn try_callback_host_native_c(
     }
 
     // ── java/lang/Class.getResourceAsStream & ClassLoader.getResourceAsStream (reads real JAR/jmod resource!) ──
-    if has_recv && (owner == "java/lang/Class" || owner == "java/lang/ClassLoader") && mname == "getResourceAsStream" && mdesc == "(Ljava/lang/String;)Ljava/io/InputStream;" {
+    // A loader Java code made (a plugin's) finds its own jar's entries: its bytecode answers.
+    if has_recv && (owner == "java/lang/Class" || owner == "java/lang/ClassLoader") && mname == "getResourceAsStream" && mdesc == "(Ljava/lang/String;)Ljava/io/InputStream;"
+        && !(owner == "java/lang/ClassLoader" && is_custom_loader(vm, jval_as_ref(call_args[0u64])?)) {
         let nr = jval_as_ref(call_args[1u64])?
         if nr == 0u32 { fail .NullPointer { pc: 0u64 } }
         let raw_name = heap_read_string(vm.state.heap, nr)?

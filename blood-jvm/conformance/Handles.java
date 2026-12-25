@@ -11,6 +11,10 @@ public class Handles {
     static byte small; static char letter; static double ratio;
     int x; long y; String name = "n"; volatile int hits;
     static final class Box { final int v; Box(int v) { this.v = v; } int plus(int o) { return v + o; } static int twice(int o) { return o * 2; } }
+    static final class Eight {
+        String a() { return "a"; } String b() { return "b"; } String c() { return "c"; } String d() { return "d"; }
+        String e() { return "e"; } String f() { return "f"; } String g() { return "g"; } String h() { return "h"; }
+    }
     interface Greeter { String greet(String who); default String shout(String who) { return greet(who).toUpperCase(); } }
     public static final class Hidden implements Supplier<String> { public String get() { return "hidden"; } }
 
@@ -96,6 +100,11 @@ public class Handles {
         Optional<String> o = Optional.of("value");
         out.append(o.map(v -> v + "!").filter(v -> v.length() > 2).orElse("none")).append(' ');
         out.append(Optional.<String>empty().map(String::length).orElseGet(() -> -1));
+        // handles to many methods of one shape, resolved first and then called: each must keep its own target
+        MethodHandle[] eight = new MethodHandle[8];
+        for (int i = 0; i < 8; i++) eight[i] = l.findVirtual(Eight.class, "abcdefgh".substring(i, i + 1), MethodType.methodType(String.class));
+        out.append(' ');
+        for (int i = 0; i < 16; i++) out.append((String) eight[i % 8].invoke(new Eight()));
         throw new RuntimeException(out.toString());
     }
 

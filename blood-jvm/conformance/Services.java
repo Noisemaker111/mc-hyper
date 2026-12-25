@@ -1,7 +1,13 @@
+import java.io.InputStream;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 
-/** ServiceLoader creates providers lazily and wraps their failures; an unbound native throws to its handler. */
+/** ServiceLoader creates providers lazily and wraps their failures; an unbound native throws to its handler; a loader over its own
+ * jar finds that jar's resources. */
 public class Services {
     public interface Named { String name(); }
 
@@ -27,7 +33,22 @@ public class Services {
         }
     }
 
-    public static void main(String[] args) {
+    /** What a plugin's loader does with its own jar, which the class path does not hold. */
+    static String ownResource() throws Exception {
+        Path jar = Files.createTempFile("own", ".jar");
+        try (var out = new java.util.jar.JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new java.util.zip.ZipEntry("own.txt"));
+            out.write("own".getBytes());
+        }
+        try (var loader = new URLClassLoader(new URL[] {jar.toUri().toURL()}); InputStream in = loader.getResourceAsStream("own.txt")) {
+            return in == null ? "missing" : new String(in.readAllBytes());
+        } finally {
+            Files.delete(jar);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        LOG.append(ownResource()).append(',');
         var providers = ServiceLoader.load(Named.class, Services.class.getClassLoader()).iterator();
         while (providers.hasNext()) {
             try {
