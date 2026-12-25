@@ -673,6 +673,13 @@ public class StockClient {
         return until(millis, done);
     }
 
+    /** Waits until the food bar has fallen to `most`. What the client does next it does because it saw that. */
+    static boolean hungry(long millis, int most) throws Exception {
+        boolean fell = until(millis, () -> food <= most);
+        trace("G", Integer.toString(most));
+        return fell;
+    }
+
     /** Only blows from here on count. */
     static void awaitBlow() {
         lastBlow = 0;
@@ -1130,7 +1137,7 @@ public class StockClient {
         give("instant_health 1 4");
         check(until(3000, () -> health == 20), "healed to " + health);
         give("hunger 60 255");
-        check(until(15000, () -> food == 0), "the hunger effect empties the food bar: " + food);
+        check(hungry(15000, 0), "the hunger effect empties the food bar: " + food);
         check(until(9000, () -> health < 20), "an empty stomach hurts");
         dumpLines.add("starve " + (20 - health));
         command("effect clear " + NAME);
@@ -1323,20 +1330,25 @@ public class StockClient {
         int zombie = summon(EntityType.ZOMBIE, px - 1.5, py, pz + 0.5);
         if (zombie < 0) return;
         dumpLines.add("mob plain blow " + nextBlow());
+        // It goes on hitting meanwhile, so each of these waits for its next blow as well.
+        awaitBlow();
         splash("strength");
-        check(until(3000, () -> swirls.getOrDefault(zombie, 0) == 1), "the zombie is strengthened: " + swirls.get(zombie));
+        check(blow(4000, () -> lastBlow > 0 && swirls.getOrDefault(zombie, 0) == 1), "the zombie is strengthened: " + swirls.get(zombie));
         command("effect clear " + NAME);
         dumpLines.add("mob strong blow " + nextBlow());
+        awaitBlow();
         splash("weakness");
-        check(until(3000, () -> swirls.getOrDefault(zombie, 0) == 2), "and weakened: " + swirls.get(zombie));
+        check(blow(4000, () -> lastBlow > 0 && swirls.getOrDefault(zombie, 0) == 2), "and weakened: " + swirls.get(zombie));
         command("effect clear " + NAME);
         dumpLines.add("mob weak blow " + nextBlow());
         give("instant_health 1 4");
+        awaitBlow();
         splash("strong_poison");
-        check(until(3000, () -> effects.containsKey("minecraft:poison")), "the burst reaches us: " + effects);
+        check(blow(4000, () -> lastBlow > 0 && effects.containsKey("minecraft:poison")), "the burst reaches us: " + effects);
         command("effect clear " + NAME);
+        awaitBlow();
         pump(1500);
-        check(swirls.getOrDefault(zombie, 0) == 2, "the undead take no poison: " + swirls.get(zombie));
+        check(blow(4000, () -> lastBlow > 0) && swirls.getOrDefault(zombie, 0) == 2, "the undead take no poison: " + swirls.get(zombie));
         dumpLines.add("mob zombie poisoned " + healths.getOrDefault(zombie, 20f) + " " + swirls.getOrDefault(zombie, 0));
         command("difficulty peaceful");
         check(until(3000, () -> !entities.containsKey(zombie)), "peaceful takes the zombie away");
@@ -1573,7 +1585,7 @@ public class StockClient {
         }
 
         give("hunger 60 255");
-        check(until(20000, () -> food <= 14), "hungry: " + food);
+        check(hungry(20000, 14), "hungry: " + food);
         command("effect clear " + NAME);
         pump(500);
         if (offhand("bread", Items.BREAD, 2)) {
@@ -2926,7 +2938,7 @@ public class StockClient {
         BlockPos cake = o.offset(-2, 0, 0);
         command("difficulty normal");
         give("hunger 60 255");
-        check(until(15000, () -> food < 16), "hungry");
+        check(hungry(15000, 15), "hungry");
         command("effect clear " + NAME);
         set(cake, "cake");
         hold(8);

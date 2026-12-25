@@ -29,6 +29,18 @@ priv struct ReplayClient {
     /// blows began to count.
     pub health: f32
     pub hurt: bool
+    pub food: i32
+}
+
+/// How late the scorer lets anything be: half a second.
+const REPLAY_GRACE_TICKS: u64 = 10u64
+
+/// The food bar a `G` line names.
+priv fn replay_number(text: str) -> i32 {
+    (std.num.parse_u64(text) catch {
+        std.Malformed { .. } => 20u64,
+        std.Overflow { .. } => 20u64,
+    }).to_i64().to_i32()
 }
 
 /// A trace line's number of milliseconds, in ticks.
@@ -145,7 +157,8 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
         if playing && id == 0x40 && (try read_varint(frame.payload.view_of(), 33u64)) is .Ok((tid, _)) { client.teleport = tid }
         if playing && id == 0x01 && replay_added(frame.payload.view_of()) is .Some(e) { client.ours.push(e) }
         if playing && id == 0x33 && (try read_varint(frame.payload.view_of(), 0u64)) is .Ok((wid, _)) { client.windows.push(wid) }
-        if playing && id == S2C_SET_HEALTH && (try read_f32_be(frame.payload.view_of(), 0u64)) is .Ok((health, _)) {
+        if playing && id == S2C_SET_HEALTH && (try read_f32_be(frame.payload.view_of(), 0u64)) is .Ok((health, past)) {
+            if (try read_varint(frame.payload.view_of(), past)) is .Ok((food, _)) { client.food = food }
             if health < client.health { client.hurt = true }
             client.health = health
         }
@@ -163,7 +176,9 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
 /// `<milliseconds> C|D <hex packet>` from the first or second client, `S|Z` what stock sent them that
 /// carries an id, and `<milliseconds> R <command>`, in order. `<milliseconds> W <end> <limit>` is where the
 /// first client waited for a mob's blow, which comes by chance: play goes on until a blow has landed since the last `F` line or
-/// the limit the recorded client had is up, and what follows happens at its recorded moment, `end` on. The
+/// the limit the recorded client had is up, and what follows happens at its recorded moment, `end` on. A
+/// line `G <food>` is where the first client saw its food bar fall that far and acted on it: a tick's
+/// rounding must not put the act first, so it is held back until ours has, by half a second at most. The
 /// last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
 /// end as on a shutdown, so that a second trace can be played on it.
 pub fn run_replay(
@@ -212,7 +227,8 @@ pub fn run_replay(
         // Time the recording spent waiting is spent ticking.
         let (end, limit) = if kind == 87u8 { replay_wait(rest) } else { (at, 0u64) }
         let waited: u64 = 0u64
-        while tick < at || (waited < limit && !clients[0u64].hurt) {
+        let hungry: i32 = if kind == 71u8 { replay_number(rest) } else { 20 }
+        while tick < at || (waited < limit && !clients[0u64].hurt) || (waited < REPLAY_GRACE_TICKS && clients.len() > 0u64 && clients[0u64].food > hungry) {
             if tick >= at { waited += 1u64 }
             step_server_tick(mut slots, mut host, 50_000_000u64, played % KEEPALIVE_INTERVAL_TICKS == 0u64)
             send_held_maps(mut slots, host.block_entities.maps)
@@ -229,7 +245,7 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false })
+            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false, food: 20 })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }

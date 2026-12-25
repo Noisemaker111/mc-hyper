@@ -15,6 +15,9 @@ pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
     }
     let (next, stops) = use_result_1211(state)
     let dim: u8 = slots[actor_idx].conn.dimension
+    let slice: bool = worldgen.state_get_prop_1211(state, "bites") is .Some(_)
+    // The full leave the cake alone, except in creative.
+    if slice && slots[actor_idx].conn.game_mode != 1 && slots[actor_idx].conn.food >= 20 { return false }
     if next != state {
         if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
             broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
@@ -24,7 +27,8 @@ pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
             after_use(mut host, pos, state, next, actor)
             host.swap_dim(dim)
             // Eating a slice swings the eater's own arm too, which only the server starts.
-            if worldgen.state_get_prop_1211(state, "bites") is .Some(_) {
+            if slice {
+                eat_slice(mut slots[actor_idx].conn)
                 let swing = std.bytes.Bytes.with_capacity(8u64)
                 write_varint(mut swing, actor)
                 swing.push_byte(0u8)
@@ -35,6 +39,18 @@ pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
         reject_block_change(mut slots, actor_idx, pos, sequence, host)
     }
     stops
+}
+
+/// A slice of cake: two points of food, and saturation for a tenth of it.
+///
+/// @derived net/minecraft/world/level/block/CakeBlock.eat
+/// @derived net/minecraft/world/food/FoodData.eat
+priv fn eat_slice(mut conn: ConnState) {
+    conn.food = if conn.food + 2 > 20 { 20 } else { conn.food + 2 }
+    let most: f32 = conn.food.to_f32()
+    conn.saturation = if conn.saturation + 0.4f32 > most { most } else { conn.saturation + 0.4f32 }
+    let pkt = encode_set_health(conn.health, conn.food, conn.saturation)
+    send_packet(mut conn, S2C_SET_HEALTH, pkt.view_of())
 }
 
 /// What a click does past changing the block: its sound, and whom else it wakes.

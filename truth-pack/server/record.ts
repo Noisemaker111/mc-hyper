@@ -179,12 +179,12 @@ function merge(texts: string[]): string {
 }
 
 /** What the replayed client needs: its own packets, the commands, the ids stock dealt out, where it waited for a blow
- * (`F` from when one counted, `W <the check that ended the wait> <the longest it would have waited>`), and how long it stayed to watch at the end. */
+ * (`F` from when one counted, `G <food>` where it saw its food bar fall and acted on that, `W <the check that ended the wait> <the longest it would have waited>`), and how long it stayed to watch at the end. */
 function input(all: Line[]): string {
   const configured = { S: false, Z: false };
   const played = all.flatMap((l, i) => {
     if (l.kind === "W") return [`${l.at} W ${all.slice(i).find((x) => x.kind === "K")!.at} ${l.rest}`];
-    if ("CDRF".includes(l.kind)) return [`${l.at} ${l.kind} ${l.rest}`];
+    if ("CDRFG".includes(l.kind)) return [`${l.at} ${l.kind} ${l.rest}`];
     if (l.kind !== "S" && l.kind !== "Z") return [];
     if (l.rest === "03") configured[l.kind] = true;
     if (!configured[l.kind]) return [];

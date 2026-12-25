@@ -74,13 +74,18 @@ export type Result = { feature: string; matched: boolean; wrong: string[] };
 export function score(round: string, expected: Expected[], ours: Timeline, shown = 6): Result[] {
   const out: Result[] = [];
   const stray: string[] = [];
+  // A mob is heard at every so many blocks walked, its pushes and strolls included: stock's own takes put the
+  // same step into different steps of the round. So it has to be heard in the round, and only a mob stock never
+  // heard walking is heard too much.
+  const walks = (key: string) => /^sound entity\..+\.step( |$)/.test(key);
+  const heard = new Set(expected.flatMap((s) => [...s.must.map((m) => m[1]), ...s.may]).filter(walks));
   expected.forEach((step, i) => {
     const by = new Map<Facet, string[]>();
     for (const [facet, key, value] of step.must) {
       const wrong = by.get(facet) ?? [];
       by.set(facet, wrong);
       if (value === null) {
-        if (!(ours.events.get(key) ?? []).some((t) => t > step.from - GRACE && t <= step.to + GRACE)) wrong.push(`missing: ${key}`);
+        if (!(ours.events.get(key) ?? []).some((t) => walks(key) || (t > step.from - GRACE && t <= step.to + GRACE))) wrong.push(`missing: ${key}`);
       } else {
         const had = ours.held(key, step.to - GRACE, step.to + GRACE);
         if (!had.includes(value)) wrong.push(`${key}: stock ${value}, ours ${had.at(-1) ?? "nothing"}`);
@@ -89,7 +94,7 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
     const known = new Set([expected[i - 1], step, expected[i + 1]].flatMap((s) => (s ? [...s.must.map((m) => m[1]), ...s.may] : [])));
     const got = ours.step(step.from, step.to);
     for (const key of [...got.changed.keys(), ...got.happened]) {
-      if (known.has(key)) continue;
+      if (known.has(key) || heard.has(key)) continue;
       const facet = got.facets.get(key)!, said = `not in stock: ${key}${got.changed.has(key) ? ` = ${got.changed.get(key)}` : ""}`;
       (by.get(facet) ?? stray).push(said);
     }
