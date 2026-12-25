@@ -237,6 +237,14 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
         }
     }
 
+    let target_raw = try { std.sys.Fs.read(target_jar_path)? } catch {
+        _err => {
+            write_line("TARGET_READ_FAIL $target_jar_path")?
+            return 1u8
+        }
+    }
+    let side = target_side(target_raw.view_of())
+
     let t_start = std.perf.now_ns()
 
     // 1. Load all mod bundles & build target-class index
@@ -252,7 +260,7 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let total_access_rules: u64 = 0u64
 
     for mp in mod_paths.view_of() {
-        let bundle = try { load_mod_jar_file(mp, .All)? } catch {
+        let bundle = try { load_mod_jar_file(mp, side)? } catch {
             err => {
                 write_line("MOD_LOAD_WARN $mp: ${fmt_meta_err(err)}")?
                 continue
@@ -295,12 +303,6 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let t_mods_loaded = std.perf.now_ns()
 
     // 2. Open target Minecraft JAR and weave every matched class
-    let target_raw = try { std.sys.Fs.read(target_jar_path)? } catch {
-        _err => {
-            write_line("TARGET_READ_FAIL $target_jar_path")?
-            return 1u8
-        }
-    }
     let opts = jar_zip_options()
     let archive = try { JarArchive.open(target_raw.view_of(), opts)? } catch {
         _err => {
@@ -385,6 +387,7 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
                 }
             }
         }
+        if modified { stats.stackmaps_synthesized += recompute_frames(mut cf) }
 
         if modified {
             let out_bytes = try { write_class(cf)? } catch {

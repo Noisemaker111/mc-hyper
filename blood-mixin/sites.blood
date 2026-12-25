@@ -217,3 +217,78 @@ pub fn call_splice_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { 
     }
     out
 }
+
+/// Whether the local in `slot` at `pc` has the type `@ModifyVariable` asks for. An `astore` alone does not say;
+/// the local variable table does.
+/// @derived org/spongepowered/asm/mixin/injection/modify/LocalVariableDiscriminator
+pub fn slot_holds(lvt: [LvtEntry], slot: u16, pc: u64, ty: JvmType) -> bool fails { WeaveError } {
+    if !(ty is .Ref { .. }) || lvt.is_empty() { return true }
+    for e in lvt {
+        if e.slot == slot && pc >= e.start_pc && pc < e.end_pc {
+            return jvm_types_equal(parse_field_type(e.desc)?, ty)
+        }
+    }
+    false
+}
+
+/// A `LocalVariableTable` with its ranges moved by a splice.
+/// @derived org/objectweb/asm/MethodWriter.computeAllFrames
+pub fn relocate_local_table(raw: [u8], pc_map: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in raw { out.push(b) }
+    if raw.len() < 2u64 { return out }
+    for i in 0u64..read_be_u16(raw, 0u64).to_u64() {
+        let at = 2u64 + i * 10u64
+        if at + 10u64 > raw.len() { break }
+        let start = read_be_u16(raw, at).to_u64()
+        let end = start + read_be_u16(raw, at + 2u64).to_u64()
+        if end >= pc_map.len() { continue }
+        write_be_u16_at(mut out, at, pc_map[start].to_u16())
+        write_be_u16_at(mut out, at + 2u64, (pc_map[end] - pc_map[start]).to_u16())
+    }
+    out
+}
+
+/// A target without the client entry point is a dedicated server: its configs' `client` mixins do not apply.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.prepare
+pub fn target_side(jar: [u8]) -> MixinSide {
+    let name = std.bytes.of_str("net/minecraft/client/main/Main.class")
+    let want = name.view_of()
+    let n = jar.len()
+    // The central directory, at the end of the jar, names every entry.
+    let at = n
+    while at >= want.len() {
+        at -= 1u64
+        if at + want.len() > n || jar[at] != want[0u64] { continue }
+        let same = true
+        for k in 1u64..want.len() {
+            if jar[at + k] != want[k] {
+                same = false
+                break
+            }
+        }
+        if same { return .Client }
+    }
+    .Server
+}
+
+/// A handler that takes MixinExtras' `LocalRef` family, which needs a generated holder to write the local back.
+/// @derived com/llamalad7/mixinextras/sugar/impl/LocalSugarApplicator
+pub fn takes_local_ref(sig: MethodSig) -> bool {
+    for p in sig.params.view_of() {
+        if p is .Ref { desc } {
+            if desc.starts_with("Lcom/llamalad7/mixinextras/sugar/ref/") { return true }
+        }
+    }
+    false
+}
+
+/// `CallbackInfo` goes with a `void` target and `CallbackInfoReturnable` with a returning one.
+/// @derived org/spongepowered/asm/mixin/injection/callback/CallbackInjector
+pub fn callback_fits(handler: MethodSig, target: MethodSig) -> bool {
+    for p in handler.params.view_of() {
+        if is_callback_info_returnable_type(p) { return !(target.ret is .Void) }
+        if is_callback_info_type(p) { return target.ret is .Void }
+    }
+    true
+}
