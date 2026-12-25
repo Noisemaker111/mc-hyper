@@ -195,11 +195,45 @@ public class Arrays {
         note(thrown(() -> java.util.Arrays.equals(null, 0, 1, b, 0, 1)));
     }
 
+    static String failure(Runnable r) {
+        try { r.run(); return "none"; }
+        catch (RuntimeException e) { return e.getClass().getSimpleName() + ":" + e.getMessage(); }
+    }
+
+    static void copies() {
+        byte[] bytes = { 1, -2, 3 };
+        char[] chars = { 'a', 'b' };
+        String[] names = { "x", "y" };
+        boolean[] flags = { true, false };
+        for (int round = 0; round < 3; round++) {
+            byte[] c = bytes.clone(); c[0] = 9;
+            note(c.length + "" + c[0] + bytes[0] + " " + chars.clone()[1] + " " + names.clone().getClass().getSimpleName() + " " + new int[] { 4, 5 }.clone()[1] + " " + new long[] { 7L }.clone()[0] + " " + new double[] { 1.5 }.clone()[0] + " " + new short[] { 3 }.clone()[0] + " " + new float[] { 2.5f }.clone()[0] + " " + flags.clone()[0]);
+            note(java.util.Arrays.toString(java.util.Arrays.copyOf(bytes, 5)) + java.util.Arrays.toString(java.util.Arrays.copyOf(bytes, 2)) + java.util.Arrays.toString(java.util.Arrays.copyOf(flags, 3)));
+            note(new String(java.util.Arrays.copyOf(chars, 1)) + java.util.Arrays.copyOf(chars, 4).length);
+            Object[] grown = java.util.Arrays.copyOf(names, 3);
+            note(grown.getClass().getSimpleName() + java.util.Arrays.toString(grown));
+            note(java.util.Objects.checkIndex(2, 3) + " " + java.util.Objects.checkFromToIndex(1, 3, 3) + " " + java.util.Objects.checkFromIndexSize(1, 2, 3));
+            note(int[].class.getComponentType() + " " + String[][].class.getComponentType().getSimpleName() + " " + String.class.getComponentType() + " " + (names.getClass().getComponentType() == String.class));
+            for (Class<?> kind : new Class<?>[] { int.class, long.class, byte.class, char.class, short.class, float.class, double.class, String.class, int[].class })
+                note(java.lang.reflect.Array.newInstance(kind, 2).getClass().getSimpleName());
+            for (int size : new int[] { 0, 1, 3, 17, 1000 }) { java.util.HashMap<Integer, Integer> m = new java.util.HashMap<>(size); for (int i = 0; i < 40; i++) m.put(i, i); note(m.size()); }
+        }
+        note(failure(() -> java.util.Objects.checkIndex(3, 3)));
+        note(failure(() -> java.util.Objects.checkFromToIndex(2, 1, 3)));
+        note(failure(() -> java.util.Objects.checkFromIndexSize(2, 2, 3)));
+        note(failure(() -> java.util.Arrays.copyOf(bytes, -1)).split(":")[0]);
+        note(failure(() -> java.util.Arrays.copyOf(names, -1)).split(":")[0]);
+        note(failure(() -> java.util.Arrays.copyOf((byte[]) null, 1)).split(":")[0]);
+        note(failure(() -> java.lang.reflect.Array.newInstance(int.class, -1)).split(":")[0]);
+        try { java.util.Arrays.copyOf(chars, -2); } catch (NegativeArraySizeException e) { note("negative"); }
+    }
+
     public static void main(String[] args) throws Exception {
         typeSites();
         leaves();
         queries();
         compares();
+        copies();
         hotLoops();
         hotLoops();
         kinds(new String[1]);

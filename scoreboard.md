@@ -96,6 +96,10 @@ A warm ATM10 launch up to the first bytecode (468 mods, weave and index cached):
 
 Array comparisons at the call site (same method, before → after, HotSpot `-Xint` in brackets): 50k 64-byte `Arrays.equals` 21 → 4 ms (46); 50k ranged `equals` 30 → 3 ms (289). These are about 2% of an ATM10 boot's bytecodes.
 
+Copies, allocations and range checks at the call site, with compiled loops on (same host, ms for 100k calls, before → after, HotSpot `-Xint` in brackets): `byte[].clone` 58 → 16 (7); `Arrays.copyOf` 41 → 22 (14); `Objects.checkFromIndexSize` 15 → 4 (4); `getComponentType` + `Array.newInstance` 121 → 30 (13). `new String(bytes)`, `replace` and `Optional` still go through name matching (60 / 34 / 45 ms, against 45 / 28 / 4). Negative array sizes now throw `NegativeArraySizeException`, and bad ranges `IndexOutOfBoundsException`, as HotSpot does. Known gap: `Array.newInstance(boolean.class, n)` reports class `byte[]`.
+
+Mod scan with compiled loops on (59 of the 468 ATM10 jars, each mounted, manifest and mod file read, tree walked; same answers as HotSpot): 4.8 s, HotSpot `-Xint` 3.1 s, HotSpot 0.35 s. The time is in interpreted and compiled `zipfs` Java and frame entry; host-answered calls are about 3% of it.
+
 A boot now needs fewer bytecodes for the same work, so the two boot rows understate the gain. Codecs, maps and zips did not move: they are frame entry, field access and dispatch, which is next.
 
 ## Headless JVM startup — 1.21.1 and 1.20.1

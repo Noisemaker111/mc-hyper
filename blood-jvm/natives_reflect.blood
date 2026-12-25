@@ -927,6 +927,49 @@ priv fn try_phase3_stream_and_reflect_native_c(
     .None
 }
 
+/// `n` zeroed elements of the component class `comp`, as `java.lang.reflect.Array.newInstance` makes them.
+/// @derived java/lang/reflect/Array.newArray
+priv fn new_array_of(comp: str, n: u64, mut heap: JvmHeap) -> u32 {
+    if comp == "I" {
+        let d: Vec<i32> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0i32) }
+        return heap.alloc_int_array(move d)
+    }
+    if comp == "J" {
+        let d: Vec<i64> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0i64) }
+        return heap.alloc_long_array(move d)
+    }
+    if comp == "F" {
+        let d: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0.0f32) }
+        return heap.alloc_float_array(move d)
+    }
+    if comp == "D" {
+        let d: Vec<f64> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0.0f64) }
+        return heap.alloc_double_array(move d)
+    }
+    if comp == "B" || comp == "Z" {
+        let d: Vec<i8> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0i8) }
+        return heap.alloc_byte_array(move d)
+    }
+    if comp == "C" {
+        let d: Vec<u16> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0u16) }
+        return heap.alloc_char_array(move d)
+    }
+    if comp == "S" {
+        let d: Vec<i16> = Vec.with_capacity(n)
+        for _ in 0u64..n { d.push(0i16) }
+        return heap.alloc_short_array(move d)
+    }
+    let d: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { d.push(0u32) }
+    heap.alloc_ref_array(array_of(comp), move d)
+}
+
 /// @derived java/lang/reflect/Array, java/nio/file/Path, java/nio/file/Paths
 priv fn try_phase3_stream_and_reflect_native_d(
     owner: str,
@@ -944,51 +987,17 @@ priv fn try_phase3_stream_and_reflect_native_d(
             let cr = jval_as_ref(args[0u64])?
             let length = jval_as_int(args[1u64])?
             if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if length < 0i32 { fail .ArrayIndexOutOfBounds { index: length, len: 0u64 } }
+            if length < 0i32 {
+                let ex = state.heap.alloc_host_exception("java/lang/NegativeArraySizeException", "$length")
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
             let n = length.to_u64()
             let comp: str = match state.heap.kinds.view_of()[cr.to_u64() - 1u64] {
                 .ClassObj { idx: ci } => state.heap.class_objs.view_of()[ci.to_u64()].clone()
                 .StringObj { idx: si } => state.heap.strings.view_of()[si.to_u64()].clone()
                 _ => fail .TypeMismatch { detail: "Array.newInstance expected Class" }
             }
-            if comp == "I" {
-                let d: Vec<i32> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0i32) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_int_array(move d) }))
-            }
-            if comp == "J" {
-                let d: Vec<i64> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0i64) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_long_array(move d) }))
-            }
-            if comp == "F" {
-                let d: Vec<f32> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0.0f32) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_float_array(move d) }))
-            }
-            if comp == "D" {
-                let d: Vec<f64> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0.0f64) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_double_array(move d) }))
-            }
-            if comp == "B" || comp == "Z" {
-                let d: Vec<i8> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0i8) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move d) }))
-            }
-            if comp == "C" {
-                let d: Vec<u16> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0u16) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move d) }))
-            }
-            if comp == "S" {
-                let d: Vec<i16> = Vec.with_capacity(n)
-                for _ in 0u64..n { d.push(0i16) }
-                return .Some(.Some(.Ref { id: state.heap.alloc_short_array(move d) }))
-            }
-            let d: Vec<u32> = Vec.with_capacity(n)
-            for _ in 0u64..n { d.push(0u32) }
-            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(array_of(comp), move d) }))
+            return .Some(.Some(.Ref { id: new_array_of(comp, n, mut state.heap) }))
         }
         if name == "multiNewArray" && desc == "(Ljava/lang/Class;[I)Ljava/lang/Object;" {
             return .Some(.Some(.Ref { id: reflect_multi_array(mut state, args[0u64], args[1u64])? }))

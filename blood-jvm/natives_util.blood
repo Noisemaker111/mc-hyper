@@ -67,18 +67,6 @@ priv fn try_extended_host_native_i(
             }
             return .Some(.Some(.Ref { id: mid }))
         }
-        if owner == "java/util/HashMap" && name == "tableSizeFor" && desc == "(I)I" {
-            state.native_calls += 1u64
-            let cap = jval_as_int(args[0u64])?
-            if cap <= 1i32 { return .Some(.Some(jval_int(1i32))) }
-            let n = (cap - 1i32).to_u32()
-            let lz = n.leading_zeros()
-            let res: i32 = if lz == 0u32 { 1_073_741_824i32 } else {
-                let m = (0xffff_ffffu32 >> lz)
-                if m >= 1_073_741_824u32 { 1_073_741_824i32 } else { (m + 1u32).to_i32() }
-            }
-            return .Some(.Some(jval_int(res)))
-        }
         if !args.is_empty() {
             if args[0u64] is .Ref { id: mr } && mr != 0u32 {
                 if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
@@ -517,18 +505,6 @@ priv fn try_extended_host_native_k(
             for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0i64 }) }
             return .Some(.Some(.Ref { id: state.heap.alloc_long_array(move dst) }))
         }
-        if name == "copyOf" && (desc == "([BI)[B" || desc == "([ZI)[Z") {
-            let ar = jval_as_ref(args[0u64])?
-            let new_len = jval_as_int(args[1u64])?
-            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
-            let .ByteArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(byte[])" } }
-            let src = state.heap.byte_arrays.view_of()[ai.to_u64()].view_of()
-            let n = new_len.to_u64()
-            let dst: Vec<i8> = Vec.with_capacity(n)
-            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0i8 }) }
-            return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move dst) }))
-        }
         if name == "copyOf" && desc == "([FI)[F" {
             let ar = jval_as_ref(args[0u64])?
             let new_len = jval_as_int(args[1u64])?
@@ -564,18 +540,6 @@ priv fn try_extended_host_native_k(
             let dst: Vec<i16> = Vec.with_capacity(n)
             for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0i16 }) }
             return .Some(.Some(.Ref { id: state.heap.alloc_short_array(move dst) }))
-        }
-        if name == "copyOf" && desc == "([CI)[C" {
-            let ar = jval_as_ref(args[0u64])?
-            let new_len = jval_as_int(args[1u64])?
-            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
-            let .CharArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(char[])" } }
-            let src = state.heap.char_arrays.view_of()[ai.to_u64()].view_of()
-            let n = new_len.to_u64()
-            let dst: Vec<u16> = Vec.with_capacity(n)
-            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0u16 }) }
-            return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move dst) }))
         }
         if name == "copyOfRange" && desc == "([III)[I" {
             let ar = jval_as_ref(args[0u64])?
@@ -626,22 +590,6 @@ priv fn try_extended_host_native_k(
                 dst.push(if k < src.len() { src[k] } else { 0i32 })
             }
             return .Some(.Some(.Ref { id: state.heap.alloc_int_array(move dst) }))
-        }
-        if name == "copyOf" && desc == "([Ljava/lang/Object;I)[Ljava/lang/Object;" {
-            let ar = jval_as_ref(args[0u64])?
-            let new_len = jval_as_int(args[1u64])?
-            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
-            let .RefArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
-                fail .TypeMismatch { detail: "Arrays.copyOf(Object[])" }
-            }
-            let src = state.heap.ref_arrays.view_of()[ai.to_u64()].view_of()
-            let n = new_len.to_u64()
-            let dst: Vec<u32> = Vec.with_capacity(n)
-            for k in 0u64..n {
-                dst.push(if k < src.len() { src[k] } else { 0u32 })
-            }
-            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(state.heap.array_class_of(ar), move dst) }))
         }
         if name == "equals" && desc == "([I[I)Z" {
             let a = jval_as_ref(args[0u64])?

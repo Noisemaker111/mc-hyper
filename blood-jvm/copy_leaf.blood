@@ -1,0 +1,165 @@
+/// Leaf bodies (`leaf.blood`) for the copies, allocations and bounds checks HotSpot treats as intrinsics. Only
+/// calls that return normally are answered; a null, a negative length or a bad range runs the JDK's own bytecode,
+/// which throws what HotSpot throws.
+namespace jvm
+
+pub const LEAF_ARRAY_CLONE: u32 = 80u32
+pub const LEAF_COPY_BYTES: u32 = 81u32
+pub const LEAF_COPY_CHARS: u32 = 82u32
+pub const LEAF_COPY_REFS: u32 = 83u32
+pub const LEAF_CHECK_INDEX: u32 = 84u32
+pub const LEAF_CHECK_FROM_TO: u32 = 85u32
+pub const LEAF_CHECK_FROM_SIZE: u32 = 86u32
+pub const LEAF_TABLE_SIZE_FOR: u32 = 87u32
+pub const LEAF_COMPONENT_TYPE: u32 = 88u32
+pub const LEAF_NEW_ARRAY: u32 = 89u32
+
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn copy_leaf_id(owner: str, name: str, desc: str) -> u32 {
+    if name == "clone" && desc == "()Ljava/lang/Object;" && (owner.starts_with("[") || owner == "java/lang/Object") { return LEAF_ARRAY_CLONE }
+    if owner == "java/util/Arrays" && name == "copyOf" {
+        if desc == "([BI)[B" || desc == "([ZI)[Z" { return LEAF_COPY_BYTES }
+        if desc == "([CI)[C" { return LEAF_COPY_CHARS }
+        if desc == "([Ljava/lang/Object;I)[Ljava/lang/Object;" { return LEAF_COPY_REFS }
+        return LEAF_NONE
+    }
+    if owner == "java/util/Objects" {
+        if name == "checkIndex" && desc == "(II)I" { return LEAF_CHECK_INDEX }
+        if name == "checkFromToIndex" && desc == "(III)I" { return LEAF_CHECK_FROM_TO }
+        if name == "checkFromIndexSize" && desc == "(III)I" { return LEAF_CHECK_FROM_SIZE }
+        return LEAF_NONE
+    }
+    if owner == "java/util/HashMap" && name == "tableSizeFor" && desc == "(I)I" { return LEAF_TABLE_SIZE_FOR }
+    if owner == "java/lang/Class" && desc == "()Ljava/lang/Class;" && (name == "getComponentType" || name == "componentType") { return LEAF_COMPONENT_TYPE }
+    if owner == "java/lang/reflect/Array" && name == "newInstance" && desc == "(Ljava/lang/Class;I)Ljava/lang/Object;" { return LEAF_NEW_ARRAY }
+    LEAF_NONE
+}
+
+/// `length` elements of `src`, the rest `zero`.
+/// @derived java/util/Arrays.copyOf
+priv fn resized<T: std.Copy + std.Storable + std.Clone>(src: [T], length: u64, zero: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(length)
+    let kept = std.num.min(length, src.len())
+    for k in 0u64..kept { out.push(src[k].clone()) }
+    for _ in kept..length { out.push(zero.clone()) }
+    out
+}
+
+/// A copy of the primitive or reference array `r`, `length` elements long, `.None` for anything else.
+/// @derived JLS §10.7 array clone, java/util/Arrays.copyOf
+priv fn copy_array(mut heap: JvmHeap, r: u32, length: Option<u64>) -> Option<u32> {
+    let at = r.to_u64() - 1u64
+    match heap.kinds.view_of()[at] {
+        .ByteArray { idx } => {
+            let n = length ?? heap.byte_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.byte_arrays.view_of()[idx.to_u64()].view_of(), n, 0i8)
+            .Some(heap.alloc_byte_array(move out))
+        }
+        .CharArray { idx } => {
+            let n = length ?? heap.char_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.char_arrays.view_of()[idx.to_u64()].view_of(), n, 0u16)
+            .Some(heap.alloc_char_array(move out))
+        }
+        .ShortArray { idx } => {
+            let n = length ?? heap.short_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.short_arrays.view_of()[idx.to_u64()].view_of(), n, 0i16)
+            .Some(heap.alloc_short_array(move out))
+        }
+        .IntArray { idx } => {
+            let n = length ?? heap.int_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.int_arrays.view_of()[idx.to_u64()].view_of(), n, 0i32)
+            .Some(heap.alloc_int_array(move out))
+        }
+        .LongArray { idx } => {
+            let n = length ?? heap.long_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.long_arrays.view_of()[idx.to_u64()].view_of(), n, 0i64)
+            .Some(heap.alloc_long_array(move out))
+        }
+        .FloatArray { idx } => {
+            let n = length ?? heap.float_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.float_arrays.view_of()[idx.to_u64()].view_of(), n, 0.0f32)
+            .Some(heap.alloc_float_array(move out))
+        }
+        .DoubleArray { idx } => {
+            let n = length ?? heap.double_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.double_arrays.view_of()[idx.to_u64()].view_of(), n, 0.0f64)
+            .Some(heap.alloc_double_array(move out))
+        }
+        .RefArray { idx } => {
+            let n = length ?? heap.ref_arrays.view_of()[idx.to_u64()].len()
+            let out = resized(heap.ref_arrays.view_of()[idx.to_u64()].view_of(), n, 0u32)
+            let class_name = heap.array_class_of(r)
+            .Some(heap.alloc_ref_array(class_name, move out))
+        }
+        _ => .None
+    }
+}
+
+/// @derived java/util/Arrays.copyOf, jdk/internal/util/Preconditions, java/util/HashMap.tableSizeFor
+priv fn run_copy_leaf(id: u32, at: u64, mut vm: Vm) -> u32 fails { JvmError } {
+    if id >= LEAF_CHECK_INDEX && id <= LEAF_TABLE_SIZE_FOR {
+        let a = jval_as_int(vm.state.eval_stack.view_of()[at])?
+        if id == LEAF_TABLE_SIZE_FOR {
+            // The smallest power of two holding `a`, between 1 and 2^30.
+            let size: i32 = if a <= 1i32 {
+                1i32
+            } else {
+                let mask = 0xffff_ffffu32 >> (a - 1i32).to_u32().leading_zeros()
+                if mask >= 1_073_741_823u32 { 1_073_741_824i32 } else { (mask + 1u32).to_i32() }
+            }
+            vm.state.eval_stack[at] = jval_int(size)
+            return LEAF_VALUE
+        }
+        let b = jval_as_int(vm.state.eval_stack.view_of()[at + 1u64])?
+        let fine = if id == LEAF_CHECK_INDEX {
+            a >= 0i32 && a < b
+        } else {
+            let length = jval_as_int(vm.state.eval_stack.view_of()[at + 2u64])?
+            if id == LEAF_CHECK_FROM_TO {
+                a >= 0i32 && a <= b && b <= length
+            } else {
+                a >= 0i32 && b >= 0i32 && length >= 0i32 && a.to_i64() + b.to_i64() <= length.to_i64()
+            }
+        }
+        // The index is already in the result slot.
+        return if fine { LEAF_VALUE } else { LEAF_MISS }
+    }
+    let r = leaf_ref(vm.state.eval_stack.view_of()[at])
+    if r == 0u32 { return LEAF_MISS }
+    if id == LEAF_COMPONENT_TYPE || id == LEAF_NEW_ARRAY {
+        let .ClassObj { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+        let cname = vm.state.heap.class_objs.view_of()[idx.to_u64()]
+        if id == LEAF_COMPONENT_TYPE {
+            if !cname.starts_with("[") {
+                vm.state.eval_stack[at] = jval_null()
+                return LEAF_VALUE
+            }
+            let component = field_desc_to_class_name(cname[1u64..cname.len()].clone())
+            vm.state.eval_stack[at] = .Ref { id: vm.state.heap.alloc_class_obj(move component) }
+            return LEAF_VALUE
+        }
+        let length = jval_as_int(vm.state.eval_stack.view_of()[at + 1u64])?
+        if length < 0i32 || cname == "V" { return LEAF_MISS }
+        let component = cname.clone()
+        vm.state.eval_stack[at] = .Ref { id: new_array_of(component, length.to_u64(), mut vm.state.heap) }
+        return LEAF_VALUE
+    }
+    let length: Option<u64> = if id == LEAF_ARRAY_CLONE {
+        .None
+    } else {
+        let wanted = jval_as_int(vm.state.eval_stack.view_of()[at + 1u64])?
+        if wanted < 0i32 { return LEAF_MISS }
+        .Some(wanted.to_u64())
+    }
+    // `copyOf` names its array type; a host value of another kind takes the ordinary path.
+    let kind_fits = match vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] {
+        .ByteArray { .. } => id == LEAF_ARRAY_CLONE || id == LEAF_COPY_BYTES
+        .CharArray { .. } => id == LEAF_ARRAY_CLONE || id == LEAF_COPY_CHARS
+        .RefArray { .. } => id == LEAF_ARRAY_CLONE || id == LEAF_COPY_REFS
+        _ => id == LEAF_ARRAY_CLONE
+    }
+    if !kind_fits { return LEAF_MISS }
+    let .Some(copy) = copy_array(mut vm.state.heap, r, length) else { return LEAF_MISS }
+    vm.state.eval_stack[at] = .Ref { id: copy }
+    LEAF_VALUE
+}
