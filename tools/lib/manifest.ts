@@ -7,7 +7,7 @@ export const MANIFEST_PATH = join(import.meta.dir, "..", "manifest.toml");
 
 interface VanillaPin { server_sha1: string; mappings_sha1?: string; java: number }
 interface UrlPin { url: string; sha1?: string; sha256?: string; size?: number }
-interface JdkPin { release: string; url: string; sha256: string }
+interface JdkPin { release: string; url: string; sha256: string; windows_url?: string; windows_sha256?: string }
 interface Manifest {
   bun: string;
   vanilla: Record<string, VanillaPin>;
@@ -42,7 +42,9 @@ export const vanillaUrl = (sha1: string, file: "server.jar" | "server.txt") => `
 export function jdkPin(major: number): JdkPin {
   const p = manifest.jdk?.[String(major)];
   if (!p) throw new NotPinned(`JDK ${major}`, `pin it with: bun tools/pin.ts jdk ${major}`);
-  return p;
+  if (process.platform !== "win32") return p;
+  if (!p.windows_url || !p.windows_sha256) throw new NotPinned(`JDK ${major} for Windows`, "add windows_url and windows_sha256 of the same release beside it");
+  return { release: p.release, url: p.windows_url, sha256: p.windows_sha256 };
 }
 
 export function packPin(name: string): UrlPin {
