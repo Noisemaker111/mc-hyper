@@ -273,6 +273,12 @@ public class Arrays {
         note(names.getClass().getName() + java.lang.reflect.Array.getLength(names));
         try { java.lang.reflect.Array.newInstance(long.class, 1, -1); } catch (NegativeArraySizeException e) { note("negative"); }
         try { java.lang.reflect.Array.newInstance(long.class, new int[0]); } catch (IllegalArgumentException e) { note("empty"); }
+        // boxes made by `new` (and by reflection) answer like boxes made by `valueOf`
+        @SuppressWarnings("removal")
+        Object[] boxes = { new Integer(5), new Long(6), new Float(2.5f), new Double(3.5), new Boolean(true), new Character('c'), new Byte((byte) 7), new Short((short) 8) };
+        for (Object box : boxes) OUT.append(box).append(box instanceof Number n ? n.doubleValue() : -1).append(box.equals(box)).append(' ');
+        try { OUT.append(((Double) Double.class.getConstructor(double.class).newInstance(5.5)).doubleValue()); }
+        catch (ReflectiveOperationException e) { OUT.append(e); }
         throw new RuntimeException("R:" + OUT);
     }
 }
