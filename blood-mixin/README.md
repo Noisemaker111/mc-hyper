@@ -37,7 +37,7 @@ As recorded in [`scoreboard.md`](../scoreboard.md); update both together after a
 
 ## Remaining Queue
 
-- `bun tools/mixin-scan.ts <binary>` ranks what is not woven across 618 NeoForge 1.21.1 mods and runs Java's verifier over the woven classes ([docs/mixin-scan.md](../docs/mixin-scan.md)). Left: injectors whose target is not found (15 mods), MixinExtras `LocalRef` parameters (passed as null, or skipped on `@Redirect`; 11 mods), and a few `@ModifyVariable` locals that are not found.
+- `bun tools/mixin-scan.ts <binary>` ranks what is not woven across 618 NeoForge 1.21.1 mods, or with `--fabric` 150 Fabric 1.21.1 mods, and runs Java's verifier over the woven classes ([NeoForge](../docs/mixin-scan.md), [Fabric](../docs/mixin-scan-fabric.md)). Left: injectors whose target is not found (15 mods), MixinExtras `LocalRef` parameters (passed as null, or skipped on `@Redirect`; 11 mods), and a few `@ModifyVariable` locals that are not found.
 - Only the configs the running loader declares are read (`neoforge.mods.toml` and the manifest, or `fabric.mod.json`), and a target without the client entry point gets no `client` mixins.
 - `frames.blood` computes every woven method's stack map by data flow; two different reference types meeting with no frame in the original code become `java/lang/Object`.
 - Quilt support is covered by unit tests only; no live Quilt pack has been verified end-to-end.

@@ -2,15 +2,19 @@
 // server jar and ranks every queued or failed injector by how many mods have it.
 // The server it weaves onto is the one NeoForge runs: the SRG jar with NeoForge's patched classes over it.
 // It then weaves all of them together and has Java's bytecode verifier judge every woven class.
-// Usage: bun tools/mixin-scan.ts <blood-mixin binary> [JDK 21 home]
+// `--fabric` does the same for Fabric 1.21.1 mods, on the vanilla server renamed to intermediary.
+// Usage: bun tools/mixin-scan.ts <blood-mixin binary> [JDK 21 home] [--fabric]
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { resolvePack } from "./lib/pack";
 
 const root = resolve(import.meta.dir, "..");
-const bin = resolve(process.argv[2] ?? "");
-const jdk = resolve(process.argv[3] ?? "/srv/t3/.mmt/jdks/temurin-21-linux-x64");
+const args = process.argv.slice(2).filter((a) => a !== "--fabric");
+const fabric = process.argv.includes("--fabric");
+const bin = resolve(args[0] ?? "");
+const jdk = resolve(args[1] ?? "/srv/t3/.mmt/jdks/temurin-21-linux-x64");
+const exposure = "/srv/t3/.mmt/exposure/jars";
 
 function findJar(dir: string, name: RegExp): string | undefined {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -51,7 +55,8 @@ async function verifyTogether(pack: string, target: string, jars: Map<string, st
   mkdirSync(woven, { recursive: true });
   const together = Bun.spawn([bin, "weave", target, ...jars.values(), "--out-dir", join(woven, "out")], { stdout: "pipe", timeout: 60_000 });
   if (!(await new Response(together.stdout).text()).includes("WEAVE_SUMMARY")) throw new Error("mixin-scan: weaving every mod together did not finish");
-  const libraries = [...new Bun.Glob("**/*.jar").scanSync(join(pack, "libraries"))].map((p) => join(pack, "libraries", p)).sort();
+  const libraries = [...new Bun.Glob("**/*.jar").scanSync(join(pack, "libraries"))]
+    .filter((p) => !fabric || !/neoforge|net\/minecraft/.test(p)).map((p) => join(pack, "libraries", p)).sort();
   writeFileSync(join(woven, "classpath.txt"), [target, ...libraries, ...jars.values()].join("\n"));
   const java = join(jdk, "bin/java");
   const checked = Bun.spawn([java, join(root, "tools/probe/WovenVerify.java"), join(woven, "out"), join(woven, "classpath.txt"), join(woven, "rejected.txt")], { cwd: woven, stdout: "pipe", stderr: "inherit", timeout: 60_000 });
@@ -62,14 +67,35 @@ async function verifyTogether(pack: string, target: string, jars: Map<string, st
   return { passed, rejected, unloadable, judged };
 }
 
+/** The vanilla server under the names Fabric mods are compiled against (tools/probe/Intermediary.java). */
+async function intermediaryServer(pack: string): Promise<string> {
+  const vanilla = findJar(join(pack, "libraries", "net", "minecraft", "server", "1.21.1"), /^server-1\.21\.1\.jar$/);
+  if (!vanilla) throw new Error("mixin-scan: the pack has no vanilla server jar");
+  const work = join(homedir(), ".cache/mc-hyper/fabric");
+  const out = join(work, "server-intermediary-1.21.1.jar");
+  if (!existsSync(out)) {
+    mkdirSync(work, { recursive: true });
+    const mappings = join(work, "intermediary-1.21.1-v2.jar");
+    if (!existsSync(mappings)) {
+      const got = await fetch("https://maven.fabricmc.net/net/fabricmc/intermediary/1.21.1/intermediary-1.21.1-v2.jar");
+      if (!got.ok) throw new Error(`mixin-scan: intermediary download failed (${got.status})`);
+      await Bun.write(mappings, got);
+    }
+    const asm = ["", ".commons"].flatMap((p) => ["--add-exports", `java.base/jdk.internal.org.objectweb.asm${p}=ALL-UNNAMED`]);
+    const made = Bun.spawnSync([join(jdk, "bin/java"), ...asm, join(root, "tools/probe/Intermediary.java"), vanilla, mappings, `${out}.part`], { stderr: "inherit", timeout: 90_000 });
+    if (made.exitCode !== 0) throw new Error("mixin-scan: could not rename the server jar");
+    renameSync(`${out}.part`, out);
+  }
+  return out;
+}
+
 async function main() {
   const started = performance.now();
   const pack = await resolvePack("atm10-8.7"); // pinned in tools/manifest.toml
-  const target = patchedServer(pack);
+  const target = fabric ? await intermediaryServer(pack) : patchedServer(pack);
   if (!existsSync(bin)) throw new Error("usage: bun tools/mixin-scan.ts <blood-mixin binary>");
-  const popular = "/srv/t3/.mmt/exposure/jars/neoforge-1.21.1";
   const jars = new Map<string, string>(); // one copy of each file name and size
-  for (const dir of [join(pack, "mods"), popular].filter((d) => existsSync(d))) {
+  for (const dir of (fabric ? [join(exposure, "fabric-1.21.1")] : [join(pack, "mods"), join(exposure, "neoforge-1.21.1")]).filter((d) => existsSync(d))) {
     for (const f of readdirSync(dir)) {
       if (f.endsWith(".jar")) jars.set(`${f}:${statSync(join(dir, f)).size}`, join(dir, f));
     }
@@ -110,16 +136,17 @@ async function main() {
     problem, mods: mods.size, count: [...mods.values()].reduce((a, b) => a + b, 0),
     examples: [...mods].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([m]) => m),
   })).sort((a, b) => b.mods - a.mods || b.count - a.count);
-  const head = `${jars.size} NeoForge 1.21.1 mods, ${mixins} mixin classes, ${applied} mixins applied to the server jar`;
-  writeFileSync(join(root, "docs/mixin-scan.md"), [
+  const head = `${jars.size} ${fabric ? "Fabric" : "NeoForge"} 1.21.1 mods, ${mixins} mixin classes, ${applied} mixins applied to the server jar`;
+  const report = fabric ? "docs/mixin-scan-fabric.md" : "docs/mixin-scan.md";
+  writeFileSync(join(root, report), [
     "# What blood-mixin cannot weave, across mods", "",
-    "Generated by `bun tools/mixin-scan.ts`. Do not edit; rerun it.", "",
+    `Generated by \`bun tools/mixin-scan.ts${fabric ? " --fabric" : ""}\`. Do not edit; rerun it.`, "",
     `${head}. Each mod is woven alone, so injectors into other mods' classes are not exercised.`, "",
     judged, "",
     "| Problem | Mods | Injectors | Examples |", "|---|---:|---:|---|",
     ...ranked.map((r) => `| ${r.problem.replace(/\|/g, "\\|")} | ${r.mods} | ${r.count} | ${r.examples.join(", ")} |`), "",
   ].join("\n"));
-  console.log(`${head}; verifier ${passed} ok, ${rejected} rejected; ${ranked.length} kinds of problem, ${((performance.now() - started) / 1000).toFixed(1)}s -> docs/mixin-scan.md`);
+  console.log(`${head}; verifier ${passed} ok, ${rejected} rejected; ${ranked.length} kinds of problem, ${((performance.now() - started) / 1000).toFixed(1)}s -> ${report}`);
 }
 
 await main();
