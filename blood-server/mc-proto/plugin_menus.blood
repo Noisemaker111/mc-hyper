@@ -87,16 +87,73 @@ priv fn plugin_set_slot(mut host: WorldHost, mut slots: Vec<SessionSlot>, at: u6
     }
 }
 
-/// Does what the VM asked for one player: `open`, `items`, `close` or `slot` (`mchyper/Menus`).
+/// A packet the VM encoded with the game's protocol: its id, then its body.
+///
+/// @derived net/minecraft/network/PacketEncoder.encode
+priv fn plugin_packet(mut conn: ConnState, data: [u8]) {
+    let read = try read_varint(data, 0u64)
+    let .Ok(head) = read else { return }
+    send_packet(mut conn, head.0, data[head.1..data.len()])
+}
+
+/// A plugin message on one of the plugin's channels.
+///
+/// @derived net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket.write
+priv fn plugin_channel(mut conn: ConnState, channel: str, data: [u8]) {
+    let out = std.bytes.Bytes.with_capacity(channel.len() + data.len() + 8u64)
+    write_string(mut out, channel)
+    out.push_bytes(data)
+    send_packet(mut conn, S2C_CUSTOM_PAYLOAD, out.view_of())
+}
+
+/// `teleport dim x y z yaw pitch`, to this dimension or another.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftPlayer.teleport
+priv fn plugin_teleport(mut host: WorldHost, mut slots: Vec<SessionSlot>, at: u64, words: [str]) needs { std.sys.Fs } {
+    let read = try {
+        PlayerPlace {
+            x: std.num.parse_f64(words[2u64])?,
+            y: std.num.parse_f64(words[3u64])?,
+            z: std.num.parse_f64(words[4u64])?,
+            yaw: std.num.parse_f64(words[5u64])?.to_f32(),
+            pitch: std.num.parse_f64(words[6u64])?.to_f32(),
+        }
+    }
+    let .Ok(to) = read else { return }
+    let dim: i32 = plugin_number(words[1u64])
+    if dim < 0i32 || dim > 2i32 {
+        host.plugin_log.push("plugin teleported a player to a world this server does not have")
+        return
+    }
+    // Known before the next move event, so the jump is not taken for the player's own.
+    host.plugin_vm.places.insert(slots[at].conn.entity_id, to)
+    slots[at].conn.yaw = to.yaw
+    slots[at].conn.pitch = to.pitch
+    if dim.to_u8() == slots[at].conn.dimension {
+        teleport_player_slot(mut slots, at, to.x, to.y, to.z, mut host)
+    } else {
+        transition_player_dimension(mut slots, at, dim.to_u8(), to.x, to.y, to.z, mut host)
+    }
+}
+
+/// Does what the VM asked for one player (`mchyper/Menus.tell`).
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.openMenu
-fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str) {
+fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str) needs { std.sys.Fs } {
     let found: u64 = for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.username == name { break i }
     } else { slots.len() }
     if found == slots.len() { return }
     let words = what.split(" ")
-    if words.len() == 5u64 && words[0u64] == "open" {
+    if words.len() == 2u64 && words[0u64] == "packet" {
+        let data = bytes_of_hex(words[1u64])
+        plugin_packet(mut slots[found].conn, data.view_of())
+    } else if words.len() == 3u64 && words[0u64] == "channel" {
+        let data = bytes_of_hex(words[2u64])
+        plugin_channel(mut slots[found].conn, words[1u64], data.view_of())
+    } else if words.len() == 7u64 && words[0u64] == "teleport" {
+        plugin_teleport(mut host, mut slots, found, words.view_of())
+    } else if words.len() == 5u64 && words[0u64] == "open" {
         let kind: i32 = plugin_number(words[1u64])
         let size: i32 = plugin_number(words[2u64])
         // A station still open hands its inputs back first.

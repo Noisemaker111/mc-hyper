@@ -43,7 +43,7 @@ public final class Menus {
 
     private static final int SLOTS = 41;
 
-    private static void tell(PlayerBase player, String what) {
+    static void tell(PlayerBase player, String what) {
         Log.log("\u0002" + player.getName() + "\u0001" + what);
     }
 
@@ -51,7 +51,7 @@ public final class Menus {
         return new RegistryFriendlyByteBuf(Unpooled.buffer(), (net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry());
     }
 
-    private static String hex(RegistryFriendlyByteBuf buf) {
+    static String hex(io.netty.buffer.ByteBuf buf) {
         StringBuilder out = new StringBuilder(buf.readableBytes() * 2);
         for (int i = 0; i < buf.readableBytes(); i++) {
             int b = buf.getByte(i) & 0xff;

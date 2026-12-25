@@ -121,6 +121,11 @@ public final class Events {
         return said.startsWith("/") ? said.substring(1) : said;
     }
 
+    /** A player now stands in another dimension than when last looked. */
+    public static void changedWorld(String name, int from) {
+        call(new org.bukkit.event.player.PlayerChangedWorldEvent(player(name), Host.server.getWorlds().get(from)));
+    }
+
     public static boolean blockBreak(String name, int dim, int x, int y, int z) {
         BlockBreakEvent event = new BlockBreakEvent(block(dim, x, y, z), player(name));
         call(event);

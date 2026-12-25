@@ -53,6 +53,7 @@ public final class Host {
     static ServerBase server;
     static HostPluginManager manager;
     private static File pluginsDir;
+    private static boolean loadRaised;
 
     /** The three dimensions, named as CraftBukkit names them after `level-name`. */
     public static void start(String pluginsFolder, String level, long seed) throws ReflectiveOperationException {
@@ -298,6 +299,11 @@ public final class Host {
     }
 
     public static int tick() {
+        // As the server raises it: once, when every plugin is enabled and before the first tick's tasks.
+        if (!loadRaised) {
+            loadRaised = true;
+            event(new org.bukkit.event.server.ServerLoadEvent(org.bukkit.event.server.ServerLoadEvent.LoadType.STARTUP));
+        }
         ((SchedulerBase) server.getScheduler()).tick();
         return Events.listening();
     }

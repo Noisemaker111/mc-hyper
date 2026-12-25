@@ -287,15 +287,20 @@ public class PluginScan {
         try (var walk = Stream.concat(Files.walk(paper.resolve("libraries")), Files.walk(paper.resolve("versions")))) {
             libraries = walk.filter(p -> p.toString().endsWith(".jar")).sorted().toList();
         }
-        // The server jar's own classes do not run here: only its API packages and libraries exist.
+        // Of the server jar's own classes only CraftBukkit's inventories and items run here (`mchyper/Game`).
         for (var lib : libraries.parallelStream().map(p -> {
             try {
                 return jar(p, n -> n.startsWith("org/bukkit/") && !n.startsWith("org/bukkit/craftbukkit/")
+                        || n.startsWith("org/bukkit/craftbukkit/inventory/")
                         || starts(n, API) && !n.startsWith("org/bukkit/"));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
         }).toList()) lib.forEach(server::putIfAbsent);
+        // They run against the server jar itself, so nothing they reach is missing.
+        for (var t : server.values()) {
+            if (t.name.startsWith("org/bukkit/craftbukkit/inventory/")) t.methods.values().forEach(m -> broken.put(m, false));
+        }
         var embedded = Pattern.compile("\\(\"([^\"]+)\", \"([0-9a-f]+)\"\\)");
         var source = Files.readString(Path.of("blood-server/mc-proto/bukkit_host_classes.blood"));
         var match = embedded.matcher(source);

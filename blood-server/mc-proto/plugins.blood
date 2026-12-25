@@ -281,19 +281,33 @@ pub fn parse_plugin_descriptor(raw: [u8], descriptor: str, jar_file: str) -> Plu
 priv const GAME_NAMES: [str; 9] = ["org/bukkit/Material", "org/bukkit/Registry", "org/bukkit/inventory/", "org/bukkit/enchantments/",
     "org/bukkit/potion/", "org/bukkit/Sound", "org/bukkit/Particle", "org/bukkit/Tag", "net/minecraft/"]
 
+/// @derived java/lang/String.regionMatches
+priv fn bytes_at(bytes: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > bytes.len() { return false }
+    for i in 0u64..text.len() {
+        if bytes[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// Calls on a player that send one of the game's own packets, which its protocol encodes.
+priv const GAME_CALLS: [str; 6] = ["sendTitle", "showTitle", "sendActionBar", "playSound", "resetTitle", "PlayerListHeader"]
+
 /// @derived net/minecraft/server/Bootstrap.bootStrap
 priv fn class_names_game(bytes: [u8]) -> bool {
     if bytes.len() < 10u64 { return false }
     for at in 0u64..bytes.len() - 10u64 {
-        // Every name starts `org/` or `net/`.
+        // Every class name starts `org/` or `net/`.
         let first: u8 = bytes[at]
-        if (first != 'o' && first != 'n') || bytes[at + 3u64] != '/' { continue }
-        for name in GAME_NAMES {
-            if at + name.len() > bytes.len() { continue }
-            let same: bool = for i in 0u64..name.len() {
-                if bytes[at + i] != name.byte(i) { break false }
-            } else { true }
-            if same { return true }
+        if (first == 'o' || first == 'n') && bytes[at + 3u64] == '/' {
+            for name in GAME_NAMES {
+                if bytes_at(bytes, at, name) { return true }
+            }
+        }
+        if first == 's' || first == 'r' || first == 'P' {
+            for name in GAME_CALLS {
+                if bytes_at(bytes, at, name) { return true }
+            }
         }
     }
     false

@@ -80,6 +80,133 @@ public abstract class PlayerBase implements Player {
     /** The server sends every change a plugin makes. */
     public void updateInventory() { }
 
+    // ---- what the player sees and hears --------------------------------------------------
+
+    public void sendActionBar(Component text) { Packets.actionBar(this, text); }
+    @SuppressWarnings("deprecation")
+    public void sendActionBar(String text) { Packets.actionBar(this, Packets.legacy(text)); }
+    @SuppressWarnings("deprecation")
+    public void sendActionBar(char code, String text) { sendActionBar(org.bukkit.ChatColor.translateAlternateColorCodes(code, text)); }
+    public void sendActionBar(net.md_5.bungee.api.chat.BaseComponent... text) {
+        sendActionBar(net.md_5.bungee.api.chat.BaseComponent.toLegacyText(text));
+    }
+
+    public <T> void sendTitlePart(net.kyori.adventure.title.TitlePart<T> part, T value) {
+        if (part == net.kyori.adventure.title.TitlePart.TITLE) {
+            Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket(Packets.vanilla((Component) value)));
+        } else if (part == net.kyori.adventure.title.TitlePart.SUBTITLE) {
+            Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket(Packets.vanilla((Component) value)));
+        } else {
+            net.kyori.adventure.title.Title.Times times = (net.kyori.adventure.title.Title.Times) value;
+            titleTimes((int) (times.fadeIn().toMillis() / 50), (int) (times.stay().toMillis() / 50), (int) (times.fadeOut().toMillis() / 50));
+        }
+    }
+
+    private void titleTimes(int fadeIn, int stay, int fadeOut) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket(fadeIn, stay, fadeOut));
+    }
+
+    @SuppressWarnings("deprecation")
+    public void sendTitle(String title, String subtitle, int fadeIn, int stay, int fadeOut) {
+        titleTimes(fadeIn, stay, fadeOut);
+        sendTitlePart(net.kyori.adventure.title.TitlePart.SUBTITLE, Packets.legacy(subtitle));
+        sendTitlePart(net.kyori.adventure.title.TitlePart.TITLE, Packets.legacy(title));
+    }
+
+    @SuppressWarnings("deprecation")
+    public void sendTitle(String title, String subtitle) { sendTitle(title, subtitle, 10, 70, 20); }
+    public void clearTitle() { Packets.send(this, new net.minecraft.network.protocol.game.ClientboundClearTitlesPacket(false)); }
+    public void resetTitle() { Packets.send(this, new net.minecraft.network.protocol.game.ClientboundClearTitlesPacket(true)); }
+
+    public void sendPlayerListHeaderAndFooter(Component header, Component footer) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundTabListPacket(Packets.vanilla(header), Packets.vanilla(footer)));
+    }
+
+    @SuppressWarnings("deprecation")
+    public void setPlayerListHeaderFooter(String header, String footer) {
+        sendPlayerListHeaderAndFooter(Packets.legacy(header), Packets.legacy(footer));
+    }
+
+    private void sound(String key, org.bukkit.SoundCategory category, Location at, float volume, float pitch, long seed) {
+        Packets.sound(this, key, net.minecraft.sounds.SoundSource.valueOf(category.name()), at.getX(), at.getY(), at.getZ(), volume, pitch, seed);
+    }
+
+    private static long seed() { return java.util.concurrent.ThreadLocalRandom.current().nextLong(); }
+
+    public void playSound(Location at, org.bukkit.Sound sound, float volume, float pitch) {
+        sound(sound.getKey().toString(), org.bukkit.SoundCategory.MASTER, at, volume, pitch, seed());
+    }
+    public void playSound(Location at, String sound, float volume, float pitch) {
+        sound(sound, org.bukkit.SoundCategory.MASTER, at, volume, pitch, seed());
+    }
+    public void playSound(Location at, org.bukkit.Sound sound, org.bukkit.SoundCategory category, float volume, float pitch) {
+        sound(sound.getKey().toString(), category, at, volume, pitch, seed());
+    }
+    public void playSound(Location at, String sound, org.bukkit.SoundCategory category, float volume, float pitch) {
+        sound(sound, category, at, volume, pitch, seed());
+    }
+    public void playSound(Location at, org.bukkit.Sound sound, org.bukkit.SoundCategory category, float volume, float pitch, long seed) {
+        sound(sound.getKey().toString(), category, at, volume, pitch, seed);
+    }
+    public void playSound(Location at, String sound, org.bukkit.SoundCategory category, float volume, float pitch, long seed) {
+        sound(sound, category, at, volume, pitch, seed);
+    }
+
+    /** Bytes for a mod or proxy on the other end of one of the plugin's channels. */
+    public void sendPluginMessage(org.bukkit.plugin.Plugin source, String channel, byte[] message) {
+        org.bukkit.plugin.messaging.StandardMessenger.validatePluginMessage(Bukkit.getMessenger(), source, channel, message);
+        StringBuilder hex = new StringBuilder(message.length * 2);
+        for (byte b : message) hex.append(Character.forDigit(b >> 4 & 15, 16)).append(Character.forDigit(b & 15, 16));
+        Menus.tell(this, "channel " + channel + " " + hex);
+    }
+
+    private final Player.Spigot spigot = new Player.Spigot() {
+        @Override public void sendMessage(net.md_5.bungee.api.chat.BaseComponent component) {
+            PlayerBase.this.sendMessage(component.toLegacyText());
+        }
+        @Override public void sendMessage(net.md_5.bungee.api.chat.BaseComponent... components) {
+            PlayerBase.this.sendMessage(net.md_5.bungee.api.chat.BaseComponent.toLegacyText(components));
+        }
+        @Override public void sendMessage(net.md_5.bungee.api.ChatMessageType where, net.md_5.bungee.api.chat.BaseComponent... components) {
+            if (where == net.md_5.bungee.api.ChatMessageType.ACTION_BAR) sendActionBar(components);
+            else sendMessage(components);
+        }
+    };
+    public Player.Spigot spigot() { return spigot; }
+
+    // ---- where the player is -------------------------------------------------------------
+
+    public boolean isSneaking() { return Bridge.ask(Bridge.PLAYER, entity, 8, 0, 0, 0) != 0; }
+    public double getEyeHeight() { return isSneaking() ? 1.27 : 1.62; }
+    public Location getEyeLocation() { return getLocation().add(0, getEyeHeight(), 0); }
+
+    public boolean teleport(Location to) {
+        return teleport(to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
+    }
+
+    /** The server moves the player before this returns, so the plugin reads the new place at once. */
+    public boolean teleport(Location to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        org.bukkit.event.player.PlayerTeleportEvent event =
+                new org.bukkit.event.player.PlayerTeleportEvent(this, getLocation(), to.clone(), cause);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled()) return false;
+        Location end = event.getTo();
+        int dim = end.getWorld() == null ? getWorld().getEnvironment().ordinal() : Bukkit.getWorlds().indexOf(end.getWorld());
+        if (end.getWorld() != null && !end.getWorld().equals(getWorld())) {
+            closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.TELEPORT);
+        }
+        Menus.tell(this, "teleport " + dim + " " + end.getX() + " " + end.getY() + " " + end.getZ() + " " + end.getYaw() + " " + end.getPitch());
+        Bridge.ask(Bridge.ACT, 0, 0, 0, 0, 0);
+        return true;
+    }
+
+    public boolean teleport(org.bukkit.entity.Entity to) { return teleport(to.getLocation()); }
+
+    public java.util.concurrent.CompletableFuture<Boolean> teleportAsync(Location to,
+            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause, io.papermc.paper.entity.TeleportFlag... flags) {
+        return java.util.concurrent.CompletableFuture.completedFuture(teleport(to, cause));
+    }
+
     public boolean isOp() { return Log.ops.contains(name); }
     public void setOp(boolean value) { throw Log.missing("Player.setOp"); }
 }

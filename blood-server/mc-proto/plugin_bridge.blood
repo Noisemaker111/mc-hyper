@@ -16,6 +16,7 @@ priv const ASK_SPAWN: i32 = 5i32
 priv const ASK_CHUNK: i32 = 6i32
 priv const ASK_WORLD: i32 = 7i32
 priv const ASK_SLOT: i32 = 8i32
+priv const ASK_ACT: i32 = 9i32
 
 /// Chunks plugins may have generated before the server saves and unloads them.
 priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
@@ -88,6 +89,7 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 4 => double_reply(slots[i].conn.pitch.to_f64()),
                 6 => slots[i].conn.game_mode.to_i64(),
                 7 => slots[i].conn.held_slot.to_i64(),
+                8 => (if slots[i].conn.sneaking { 1i64 } else { 0i64 }),
                 _ => slots[i].conn.dimension.to_i64(),
             }
         }
@@ -97,6 +99,11 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         for i in 0u64..slots.len() {
             if slots[i].active && slots[i].conn.entity_id == q.a { return plugin_slot_bytes(slots[i].conn, q.b, q.c, host.books) }
         }
+        return 0i64
+    }
+    if q.op == ASK_ACT {
+        // Plugin code wants what it asked of players done before it goes on.
+        plugin_deliver(mut host, mut slots)
         return 0i64
     }
     if q.op == ASK_SPAWN {
@@ -290,6 +297,13 @@ fn plugin_flush(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sy
     if !settled.1.is_empty() {
         host.plugin_log.push("sending plugins' inventory changes failed: ${settled.1}")
     }
+    plugin_deliver(mut host, mut slots)
+}
+
+/// Delivers what the VM has logged, without calling into it.
+///
+/// @derived org/bukkit/command/CommandSender.sendMessage
+priv fn plugin_deliver(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs } {
     let said = host.plugin_vm.drain()
     for text in deliver_plugin_messages(said.0.view_of(), "", mut slots).view_of() {
         host.plugin_log.push(text.clone())
@@ -301,7 +315,7 @@ fn plugin_flush(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sy
 }
 
 /// @derived net/minecraft/server/level/ServerPlayer.openMenu
-priv fn plugin_act(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+priv fn plugin_act(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs } {
     let asked = std.mem.replace(mut host.plugin_vm.actions, [])
     for action in asked.view_of() {
         plugin_action(mut host, mut slots, action.target.clone(), action.text.clone())
@@ -529,6 +543,7 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { st
     if !host.plugin_vm.started { return }
     plugin_save_chunks(mut host, mut slots)
     plugin_sync_online(mut host, mut slots)
+    plugin_changed_worlds(mut host, mut slots)
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
     if ran.0 is .Some(.Int { v }) {
         host.plugin_vm.events = v
@@ -536,6 +551,23 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { st
     plugin_flush(mut host, mut slots)
     if !ran.1.is_empty() {
         host.plugin_log.push("plugin scheduler failed: ${ran.1}")
+    }
+}
+
+/// `PlayerChangedWorldEvent`, for however the player got there: a portal, a command or a plugin.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.triggerDimensionChangeTriggers
+priv fn plugin_changed_worlds(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || !host.plugin_vm.online.contains(slots[i].conn.username) { continue }
+        let entity: i32 = slots[i].conn.entity_id
+        let now: u8 = slots[i].conn.dimension
+        let was = host.plugin_vm.dimensions.lookup(entity)
+        host.plugin_vm.dimensions.insert(entity, now)
+        let .Some(from) = was else { continue }
+        if from == now { continue }
+        let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[i].conn.username), jvm.jval_int(from.to_i32())]
+        let _void = plugin_fire(mut host, mut slots, "changedWorld", "(Ljava/lang/String;I)V", args.view_of())
     }
 }
 
