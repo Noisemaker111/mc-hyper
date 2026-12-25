@@ -1,0 +1,214 @@
+/// Which methods a selector names, and where in their bytecode an `@At` points.
+namespace mixin
+
+pub fn parse_method_selector(sel: str) -> (str, str) {
+    let s = sel.trim()
+    // Strip optional owner prefix `Lnet/minecraft/...;`
+    let clean: str = if s.starts_with("L") {
+        let semi_opt: Option<u64> = try { .Some(s.find(";")?) } catch { NotFound => .None }
+        if semi_opt is .Some(si) {
+            s[si + 1u64..s.len()].clone()
+        } else {
+            s
+        }
+    } else {
+        s
+    }
+    let p_opt: Option<u64> = try { .Some(clean.find("(")?) } catch { NotFound => .None }
+    let (name, desc) = if p_opt is .Some(pi) {
+        (clean[0u64..pi].clone(), clean[pi..clean.len()].clone())
+    } else {
+        (clean, "")
+    }
+    // `name*` (and `name+`) is Mixin's quantifier for every member of that name, not a name prefix.
+    if name.len() > 1u64 && (name.ends_with("*") || name.ends_with("+")) { return (name[0u64..name.len() - 1u64].clone(), desc) }
+    (name, desc)
+}
+
+pub fn find_matching_target_methods(cf: ClassFile, selector: str) -> Vec<u64> {
+    let parsed = parse_method_selector(selector)
+    let out: Vec<u64> = []
+    let ms = cf.methods.view_of()
+    for i in 0u64..ms.len() {
+        if (ms[i].name == parsed.0 || parsed.0 == "*") && (parsed.1.is_empty() || ms[i].descriptor == parsed.1) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Parse `@At(target = ...)` descriptor into `(owner, member_name, descriptor)`.
+/// Supports:
+/// - `"Lnet/minecraft/util/Mth;floor(D)I"` -> `("net/minecraft/util/Mth", "floor", "(D)I")`
+/// - `"Lnet/minecraft/core/BlockPos;ZERO:Lnet/minecraft/core/BlockPos;"` -> `("net/minecraft/core/BlockPos", "ZERO", "Lnet/minecraft/core/BlockPos;")`
+/// - `"net/minecraft/util/Mth.floor(D)I"` / `"floor(D)I"` / `"ZERO:I"`
+pub fn parse_at_target(target: str) -> (str, str, str) {
+    let s = target.trim()
+    if s.is_empty() {
+        return ("", "", "")
+    }
+    let owner: str = ""
+    let rest: str = s.clone()
+    if s.starts_with("L") {
+        let semi_opt: Option<u64> = try { .Some(s.find(";")?) } catch { NotFound => .None }
+        if semi_opt is .Some(si) {
+            owner = s[1u64..si].clone().replace(".", "/")
+            rest = s[si + 1u64..s.len()].clone()
+        }
+    } else {
+        // Optional `owner.member` before `(` or `:`
+        let cut_end: u64 = rest.len()
+        let p_opt: Option<u64> = try { .Some(rest.find("(")?) } catch { NotFound => .None }
+        if p_opt is .Some(pi) {
+            if pi < cut_end { cut_end = pi }
+        }
+        let c_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound => .None }
+        if c_opt is .Some(ci) {
+            if ci < cut_end { cut_end = ci }
+        }
+        let head = rest[0u64..cut_end]
+        let dot_opt: Option<u64> = try { .Some(head.find(".")?) } catch { NotFound => .None }
+        if dot_opt is .Some(_) {
+            // Find last '.' inside head
+            let last_dot: u64 = 0u64
+            for i in 0u64..cut_end {
+                if rest.byte(i) == 46u8 { last_dot = i }
+            }
+            owner = rest[0u64..last_dot].clone().replace(".", "/")
+            rest = rest[last_dot + 1u64..rest.len()].clone()
+        }
+    }
+    // Split member name & descriptor at `(` (method) or `:` (field)
+    let p2_opt: Option<u64> = try { .Some(rest.find("(")?) } catch { NotFound => .None }
+    if p2_opt is .Some(pi) {
+        return (move owner, rest[0u64..pi].clone(), rest[pi..rest.len()].clone())
+    }
+    let c2_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound => .None }
+    if c2_opt is .Some(ci) {
+        return (move owner, rest[0u64..ci].clone(), rest[ci + 1u64..rest.len()].clone())
+    }
+    (move owner, move rest, "")
+}
+
+pub struct MemberSite {
+    pc: u64
+    ilen: u64
+    opcode: u8
+    owner: str
+    name: str
+    desc: str
+}
+
+pub fn find_invoke_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+    let want = parse_at_target(at.target)
+    let out: Vec<MemberSite> = []
+    if want.1.is_empty() {
+        return out
+    }
+    let cp_v = cf.cp.view_of()
+    let pc: u64 = 0u64
+    let match_ord: u64 = 0u64
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op >= 0xb6u8 && op <= 0xb9u8 {
+            if at.opcode <= 0i32 || at.opcode.to_u8() == op {
+                let cp_idx = read_be_u16(bc, pc + 1u64)
+                let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
+                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => {
+                        pc += ilen
+                        continue
+                    }
+                    err => fail .Class { err }
+                }
+                let owner_ok = want.0.is_empty() || mr.0 == want.0
+                let name_ok = mr.1 == want.1
+                let desc_ok = want.2.is_empty() || mr.2 == want.2
+                if owner_ok && name_ok && desc_ok {
+                    if at.ordinal < 0i32 || at.ordinal.to_u64() == match_ord {
+                        out.push(MemberSite {
+                            pc,
+                            ilen,
+                            opcode: op,
+                            owner: move mr.0,
+                            name: move mr.1,
+                            desc: move mr.2,
+                        })
+                    }
+                    match_ord += 1u64
+                }
+            }
+        }
+        pc += ilen
+    }
+    out
+}
+
+pub fn find_field_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+    let want = parse_at_target(at.target)
+    let out: Vec<MemberSite> = []
+    if want.1.is_empty() {
+        return out
+    }
+    let cp_v = cf.cp.view_of()
+    let pc: u64 = 0u64
+    let match_ord: u64 = 0u64
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op >= 0xb2u8 && op <= 0xb5u8 {
+            if at.opcode <= 0i32 || at.opcode.to_u8() == op {
+                let cp_idx = read_be_u16(bc, pc + 1u64)
+                let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
+                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => {
+                        pc += ilen
+                        continue
+                    }
+                    err => fail .Class { err }
+                }
+                let owner_ok = want.0.is_empty() || mr.0 == want.0
+                let name_ok = mr.1 == want.1
+                let desc_ok = want.2.is_empty() || mr.2 == want.2
+                if owner_ok && name_ok && desc_ok {
+                    if at.ordinal < 0i32 || at.ordinal.to_u64() == match_ord {
+                        out.push(MemberSite {
+                            pc,
+                            ilen,
+                            opcode: op,
+                            owner: move mr.0,
+                            name: move mr.1,
+                            desc: move mr.2,
+                        })
+                    }
+                    match_ord += 1u64
+                }
+            }
+        }
+        pc += ilen
+    }
+    out
+}
+
+/// Where an `@Inject` around a call or an allocation goes: before the `invoke` (after it with `shift = AFTER`),
+/// after the store that takes an `INVOKE_ASSIGN` call's result, or before the `new` of `@At("NEW")`.
+/// @derived org/spongepowered/asm/mixin/injection/points/AfterInvoke
+pub fn call_splice_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { WeaveError } {
+    let out: Vec<u64> = []
+    if at.value == "NEW" {
+        let allocations = find_new_init_sites_full(cf, bc, at, -1i32)?
+        for site in allocations.view_of() { out.push(site.new_pc) }
+        return out
+    }
+    let calls = find_invoke_sites(cf, bc, at)?
+    for site in calls.view_of() {
+        let after = site.pc + site.ilen
+        if at.value == "INVOKE" {
+            out.push(if at.shift == "AFTER" { after } else { site.pc })
+            continue
+        }
+        // `istore`..`astore` and their one-byte forms; a result left on the stack is used directly.
+        let store = if after < bc.len() { bc[after] } else { 0u8 }
+        out.push(if (store >= 0x36u8 && store <= 0x3au8) || (store >= 0x3bu8 && store <= 0x4eu8) { after + instr_len(bc, after)? } else { after })
+    }
+    out
+}
