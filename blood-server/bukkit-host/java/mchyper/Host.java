@@ -13,6 +13,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.craftbukkit.CraftWorldBorder;
 import org.bukkit.craftbukkit.block.CraftBlock;
 import org.bukkit.craftbukkit.block.CraftBlockState;
 import org.bukkit.craftbukkit.block.data.CraftBlockData;
@@ -68,7 +69,9 @@ public final class Host {
         File folder = pluginsDir.getAbsoluteFile().getParentFile();
         String[] names = {level, level + "_nether", level + "_the_end"};
         for (int dim = 0; dim < names.length; dim++) {
-            server.worlds.add(new CraftWorld(dim, names[dim], seed, new File(folder, names[dim])));
+            CraftWorld world = new CraftWorld(dim, names[dim], seed, new File(folder, names[dim]));
+            ((WorldBase) world).border = new CraftWorldBorder(world);
+            server.worlds.add(world);
         }
     }
 

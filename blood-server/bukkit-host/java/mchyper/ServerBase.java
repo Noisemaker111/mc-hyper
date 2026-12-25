@@ -79,6 +79,15 @@ public abstract class ServerBase implements Server {
         return org.bukkit.Warning.WarningState.value(yaml("bukkit.yml").getString("settings.deprecated-verbose", "default"));
     }
 
+    private final Help help = new Help();
+
+    public org.bukkit.help.HelpMap getHelpMap() { return help; }
+
+    private final org.bukkit.plugin.messaging.Messenger messenger = new org.bukkit.plugin.messaging.StandardMessenger();
+
+    /** Plugin channels register as on CraftBukkit; no client payload is sent on them yet. */
+    public org.bukkit.plugin.messaging.Messenger getMessenger() { return messenger; }
+
     public boolean getOnlineMode() { return !property("online-mode", "true").equals("false"); }
     public String getVersion() { return "MC Hyper (MC: 1.21.1)"; }
     public String getBukkitVersion() { return "1.21.1-R0.1-SNAPSHOT"; }

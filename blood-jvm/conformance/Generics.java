@@ -33,6 +33,9 @@ public class Generics {
                 .append(first).append(' ').append(second).append(' ').append(annotated).append(';');
         for (var i : Base.class.getAnnotatedInterfaces()) out.append(i).append(' ');
         out.append(Leaf.class.getAnnotatedSuperclass()).append(' ').append(Object.class.getAnnotatedSuperclass()).append(Runnable.class.getAnnotatedSuperclass()).append(int[].class.getAnnotatedSuperclass());
+        // ByteBuddy walks these: an interface has no superclass, an array's is Object.
+        for (Class<?> c : new Class<?>[] { Runnable.class, int[].class, String[].class, Object.class })
+            out.append(' ').append(c.getSuperclass()).append('/').append(c.getGenericSuperclass());
         throw new RuntimeException("R:" + out);
     }
 }

@@ -27,6 +27,7 @@ public final class Stubs {
         write(out, "org.bukkit.craftbukkit.block.CraftBlockState", "StateBase", "mchyper.BlockBase block, Integer state",
                 "block, state", "BlockState", null);
         write(out, "org.bukkit.craftbukkit.block.data.CraftBlockData", "DataBase", "Integer state", "state", "BlockData", null);
+        write(out, "org.bukkit.craftbukkit.CraftWorldBorder", "BorderBase", "org.bukkit.World world", "world", "WorldBorder", null);
         write(out, "HostPlayer", "PlayerBase", "String name, java.util.UUID id, Integer entity", "name, id, entity", "Player", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);

@@ -330,7 +330,7 @@ priv fn is_annotation_method(mname: str) -> bool {
         || mname == "getAnnotationType" || mname == "casAnnotationType"
         || mname == "getAnnotatedType" || mname == "getAnnotatedReturnType" || mname == "getAnnotatedParameterTypes"
         || mname == "getAnnotatedExceptionTypes" || mname == "getAnnotatedSuperclass" || mname == "getAnnotatedReceiverType"
-        || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0" || mname == "getParameters"
+        || mname == "getAnnotatedInterfaces" || mname == "getEnclosingMethod0" || mname == "getParameters" || mname == "hasRealParameterData"
         || mname == "getClasses" || mname == "getDeclaredClasses"
 }
 
@@ -387,6 +387,9 @@ priv fn annotation_method(
     }
     if mname == "getParameters" && target.is_method {
         return .Some(.Some(parameters_of(mut vm, call_args[0u64], target, sp, base)?))
+    }
+    if mname == "hasRealParameterData" && target.is_method {
+        return .Some(.Some(jval_int(if has_method_parameters(mut vm, target)? { 1i32 } else { 0i32 })))
     }
     if mname == "getDefaultValue" && target.is_method {
         return .Some(.Some(default_value(mut vm, target, sp, base)?))
@@ -518,6 +521,14 @@ priv fn parameters_of(
         refs.push(made)
     }
     .Ref { id: vm.state.heap.alloc_ref_array("[Ljava/lang/reflect/Parameter;", move refs) }
+}
+
+/// Whether the class file names this method's parameters.
+/// @derived java/lang/reflect/Executable.hasRealParameterData
+priv fn has_method_parameters(mut vm: Vm, target: Annotated) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Some(cid) = annotated_class(mut vm, target.owner.clone())? else { return false }
+    let found = vm.classes.view_of()[cid.to_u64()].reflect.members.get_view(target.member.clone())
+    if found is .Some(attrs) { !attrs.method_parameters.is_empty() } else { false }
 }
 
 /// @derived java/lang/reflect/Method.getDefaultValue

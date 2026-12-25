@@ -15,6 +15,10 @@ import org.bukkit.entity.Player;
 
 /** One dimension of the served world; {@code CraftWorld} stubs the rest of {@code World}. */
 public abstract class WorldBase implements World {
+    org.bukkit.WorldBorder border;
+
+    public org.bukkit.WorldBorder getWorldBorder() { return border; }
+
     final int dim;
     private final String name;
     private final long seed;
