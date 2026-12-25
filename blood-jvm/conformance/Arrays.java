@@ -299,6 +299,11 @@ public class Arrays {
         for (Object box : boxes) OUT.append(box).append(box instanceof Number n ? n.doubleValue() : -1).append(box.equals(box)).append(' ');
         try { OUT.append(((Double) Double.class.getConstructor(double.class).newInstance(5.5)).doubleValue()); }
         catch (ReflectiveOperationException e) { OUT.append(e); }
+        // The deprecated high-byte constructors, which LWJGL's memASCII decodes every C string with.
+        byte[] ascii = {65, 66, 67, -23};
+        @SuppressWarnings("deprecation")
+        String all = new String(ascii, 0), part = new String(ascii, 0, 1, 3), wide = new String(ascii, 1, 0, 2);
+        note(all + part + wide.length() + " " + (int) wide.charAt(0));
         throw new RuntimeException("R:" + OUT);
     }
 }

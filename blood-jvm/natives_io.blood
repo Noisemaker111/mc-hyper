@@ -366,7 +366,24 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
         }
         return .Some(.None)
     }
-    if desc == "([B)V" || desc == "([BII)V" || desc == "([BLjava/nio/charset/Charset;)V" || desc == "([BIILjava/nio/charset/Charset;)V" || desc == "([BLjava/lang/String;)V" || desc == "([BIILjava/lang/String;)V" || desc == "([BI)V" || desc == "([BIII)V" {
+    // The deprecated `(ascii, hibyte[, offset, count])` forms: the second argument is each char's high byte, not an offset.
+    if desc == "([BI)V" || desc == "([BIII)V" {
+        let br = jval_as_ref(args[1u64])?
+        if br == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
+            let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+            let high = (jval_as_int(args[2u64])? & 0xffi32).to_u32() << 8u32
+            let off = if desc == "([BIII)V" { jval_as_int(args[3u64])?.to_u64() } else { 0u64 }
+            let cnt = if desc == "([BIII)V" { jval_as_int(args[4u64])?.to_u64() } else { src.len() }
+            // Out of range: the JDK's own constructor runs and throws.
+            if off > src.len() || cnt > src.len() - off { return .None }
+            let text = std.text.Builder.new()
+            for k in off..off + cnt { let _n = text.push_scalar(high | src[k].to_u8().to_u32()) }
+            state.heap.set_string(sidx, text.finish())
+        }
+        return .Some(.None)
+    }
+    if desc == "([B)V" || desc == "([BII)V" || desc == "([BLjava/nio/charset/Charset;)V" || desc == "([BIILjava/nio/charset/Charset;)V" || desc == "([BLjava/lang/String;)V" || desc == "([BIILjava/lang/String;)V" {
         let br = jval_as_ref(args[1u64])?
         if br == 0u32 { fail .NullPointer { pc: 0u64 } }
         if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
