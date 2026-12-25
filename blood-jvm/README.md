@@ -166,6 +166,8 @@ blood build jvm_cli.main --release -o blood-jvm
 
 The VM builds and runs natively on Windows x86-64 with a Windows JDK 21 (`windows_files.c`, `windows_native.c`, `windows_net.c`, `windows_green.c`; `aot_bridge.c` and `zlib_bridge.c` carry their own Windows branches). Path syntax, `os.name` and the class path separator follow the JDK's `release` file. zlib is compiled in. `conformance/Files.java` (files, channels, mappings, locks, compression, adapters aside) matches HotSpot there.
 
-Not on Windows yet: `Selector.open` (the JDK's WEPoll natives, so no NIO networking), subprocesses, AWT and file-watching. [docs/jvm-gaps-windows.md](../docs/jvm-gaps-windows.md) lists every Windows JDK native the client can reach that has no body (`bun tools/jvm-gaps.ts windows <JDK home> <game dir>`).
+`windows_net.c` answers the JDK's WEPoll selector natives over its own epoll emulation and takes Windows socket option numbers, so NIO and Netty clients connect; DNS configuration comes from `GetNetworkParams`.
+
+Not on Windows yet: UDP datagrams (`conformance/Net.java` stops there with "Invalid argument"), Unix domain sockets, subprocesses, AWT and file-watching. [docs/jvm-gaps-windows.md](../docs/jvm-gaps-windows.md) lists every Windows JDK native the client can reach that has no body (`bun tools/jvm-gaps.ts windows <JDK home> <game dir>`).
 
 No file in a Blood package may carry the Unix executable bit: Windows cannot keep it, so the package's hash never matches there.
