@@ -79,8 +79,8 @@ fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
     }
 }
 
-/// Emits the full 1.21.1 Play join burst, streaming the `(2*radius + 1)^2` chunk window
-/// around spawn `(spawn_cx, spawn_cz)` with Vanilla chunk-batch pacing, syncing the
+/// Emits the full 1.21.1 Play join burst, streaming the chunks stock would send at this view
+/// distance around spawn `(spawn_cx, spawn_cz)` with Vanilla chunk-batch pacing, syncing the
 /// 9-slot hotbar, health/food, world time, and weather state.
 priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) needs { std.sys.Fs } {
     let view_dist: i32 = if cfg.chunk_radius + 2 > 8 { cfg.chunk_radius + 2 } else { 8 }
@@ -160,7 +160,8 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
 
     // 7-9. Queue chunk window centered at (join_cx, join_cz) and flush first batch (<=25 chunks).
     //      For radii > 2 (e.g. 49 chunks at radius=3), remaining chunks pace via ChunkBatchReceivedC2S (0x08).
-    let coords = collect_sorted_chunk_coords_around(join_cx, join_cz, host.chunk_radius)
+    host.load_unsent_corners(conn.dimension, join_cx, join_cz)
+    let coords = collect_tracked_chunk_coords(join_cx, join_cz, host.chunk_radius)
     conn.sent_chunks.clear()
     conn.pending_chunk_queue.clear()
     for i in 0u64..coords.len() {
@@ -216,8 +217,14 @@ pub fn stream_chunks_for_player(
     let center_pkt = encode_set_center_chunk(new_cx, new_cz)
     send_packet(mut slots[actor_idx].conn, S2C_SET_CENTER_CHUNK, center_pkt.view_of())
 
-    // 2. Collect newly visible chunks in center-out order and enqueue for paced streaming
-    let target = collect_sorted_chunk_coords_around(new_cx, new_cz, radius)
+    // 2. Drop queued chunks that left the view, then queue the newly visible ones center-out
+    let still: Vec<mc_world.ChunkPos> = []
+    for cp in slots[actor_idx].conn.pending_chunk_queue.view_of() {
+        if chunk_tracked(cp.x - new_cx, cp.z - new_cz, radius) { still.push(cp) }
+    }
+    slots[actor_idx].conn.pending_chunk_queue = move still
+    host.load_unsent_corners(slots[actor_idx].conn.dimension, new_cx, new_cz)
+    let target = collect_tracked_chunk_coords(new_cx, new_cz, radius)
     for i in 0u64..target.len() {
         let cp = target[i]
         if !vec_contains_chunk(slots[actor_idx].conn.sent_chunks.view_of(), cp)
@@ -241,12 +248,12 @@ pub fn stream_chunks_for_player(
         let _ = flush_next_chunk_batch(mut slots[actor_idx].conn, mut host, limit)
     }
 
-    // 3. Send ForgetLevelChunk (0x21) for chunks outside evict_radius and remove from sent_chunks
+    // 3. Send ForgetLevelChunk (0x21) for chunks no longer in view and remove from sent_chunks
     let i: u64 = slots[actor_idx].conn.sent_chunks.len()
     while i > 0u64 {
         i -= 1u64
         let cp = slots[actor_idx].conn.sent_chunks[i]
-        if abs_i32_s(cp.x - new_cx) > evict_radius || abs_i32_s(cp.z - new_cz) > evict_radius {
+        if !chunk_tracked(cp.x - new_cx, cp.z - new_cz, radius) {
             let forget = encode_forget_level_chunk(cp.x, cp.z)
             send_packet(mut slots[actor_idx].conn, S2C_FORGET_LEVEL_CHUNK, forget.view_of())
             let last: u64 = slots[actor_idx].conn.sent_chunks.len() - 1u64
@@ -259,7 +266,7 @@ pub fn stream_chunks_for_player(
         }
     }
 
-    // 4. Reclaim clean unviewed server-side chunks outside every player's evict_radius
+    // 4. Reclaim clean unviewed server-side chunks outside every player's view
     let _ = host.unload_unviewed_clean_chunks(slots.view_of(), evict_radius)
 }
 

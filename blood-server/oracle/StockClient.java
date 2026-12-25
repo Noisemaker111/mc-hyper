@@ -201,6 +201,7 @@ public class StockClient {
     static final Map<Long, LevelChunkSection[]> chunks = new HashMap<>();
     static final Map<BlockPos, String> blockEntities = new HashMap<>();
     static final Map<Long, ClientboundLightUpdatePacketData> lights = new HashMap<>();
+    static final Map<Long, List<ClientboundLightUpdatePacketData>> relit = new HashMap<>();
     static final Map<Integer, Tracked> entities = new HashMap<>();
     static DimensionType dimension;
     static int playerId;
@@ -416,6 +417,8 @@ public class StockClient {
             entities.clear();
         } else if (p instanceof ClientboundLevelChunkWithLightPacket c) {
             chunk(c);
+        } else if (p instanceof ClientboundLightUpdatePacket u) {
+            relit.computeIfAbsent(ChunkPos.asLong(u.getX(), u.getZ()), k -> new ArrayList<>()).add(u.getLightData());
         } else if (p instanceof ClientboundForgetLevelChunkPacket f) {
             chunks.remove(f.pos().toLong());
         } else if (p instanceof ClientboundBlockUpdatePacket u) {
@@ -547,6 +550,7 @@ public class StockClient {
         if (buf.readableBytes() != 0) fail("chunk data has " + buf.readableBytes() + " bytes past its last section");
         chunks.put(ChunkPos.asLong(c.getX(), c.getZ()), sections);
         lights.put(ChunkPos.asLong(c.getX(), c.getZ()), c.getLightData());
+        relit.remove(ChunkPos.asLong(c.getX(), c.getZ()));
         data.getBlockEntitiesTagsConsumer(c.getX(), c.getZ()).accept((pos, type, tag) -> {
             blockEntities.put(pos.immutable(), String.valueOf(tag));
             var state = block(pos);
@@ -974,14 +978,27 @@ public class StockClient {
         return Long.toHexString(crc.getValue());
     }
 
-    /** "sky/block" at a position, as the chunk packet gave it. */
+    /** What last spoke of a section's light: a later light update, or the chunk packet. */
+    static ClientboundLightUpdatePacketData lightData(long chunk, int section, boolean sky) {
+        var later = relit.getOrDefault(chunk, List.of());
+        for (int i = later.size() - 1; i >= 0; i--) {
+            var d = later.get(i);
+            if (sky ? d.getSkyYMask().get(section) || d.getEmptySkyYMask().get(section)
+                    : d.getBlockYMask().get(section) || d.getEmptyBlockYMask().get(section)) return d;
+        }
+        return lights.get(chunk);
+    }
+
+    /** "sky/block" at a position, as the server last gave it. */
     static String lightAt(BlockPos p) {
-        var light = lights.get(ChunkPos.asLong(p.getX() >> 4, p.getZ() >> 4));
-        if (light == null) return "none";
+        long chunk = ChunkPos.asLong(p.getX() >> 4, p.getZ() >> 4);
+        if (!lights.containsKey(chunk)) return "none";
         int section = ((p.getY() - dimension.minY()) >> 4) + 1;
         int cell = (p.getY() & 15) << 8 | (p.getZ() & 15) << 4 | (p.getX() & 15);
-        byte[] sky = lightIn(light.getSkyYMask(), light.getEmptySkyYMask(), light.getSkyUpdates(), section, dimension.hasSkyLight());
-        byte[] block = lightIn(light.getBlockYMask(), light.getEmptyBlockYMask(), light.getBlockUpdates(), section, false);
+        var s = lightData(chunk, section, true);
+        var b = lightData(chunk, section, false);
+        byte[] sky = lightIn(s.getSkyYMask(), s.getEmptySkyYMask(), s.getSkyUpdates(), section, dimension.hasSkyLight());
+        byte[] block = lightIn(b.getBlockYMask(), b.getEmptyBlockYMask(), b.getBlockUpdates(), section, false);
         int shift = 4 * (cell & 1);
         return (dimension.hasSkyLight() ? sky[cell >> 1] >> shift & 15 : 0) + "/" + (block[cell >> 1] >> shift & 15);
     }
@@ -1013,9 +1030,10 @@ public class StockClient {
                 int sy = (dimension.minY() >> 4) + i;
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " blocks " + Long.toHexString(blocks.getValue()) + " " + counts);
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " biomes " + Long.toHexString(biomes.getValue()));
-                var light = lights.get(key);
+                var light = lightData(key, i + 1, true);
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " skylight "
                         + lightOf(light.getSkyYMask(), light.getEmptySkyYMask(), light.getSkyUpdates(), i + 1, dimension.hasSkyLight()));
+                light = lightData(key, i + 1, false);
                 dumpLines.add("section " + pos.x + " " + sy + " " + pos.z + " blocklight "
                         + lightOf(light.getBlockYMask(), light.getEmptyBlockYMask(), light.getBlockUpdates(), i + 1, false));
             }
@@ -2565,11 +2583,19 @@ public class StockClient {
         rcon = new Socket("127.0.0.1", Integer.parseInt(args[1]));
         try {
             rconCall(3, args[2]);
+            // Before two worlds are compared, nothing may happen by chance: no grass, fire or grazing.
+            if (mode.equals("settle")) {
+                rconCall(2, "gamerule randomTickSpeed 0");
+                rconCall(2, "gamerule mobGriefing false");
+                rconCall(2, "gamerule spawnRadius 0");
+            }
             join(port);
             traceNames();
             feature(mode);
             switch (mode) {
                 case "world" -> dumpWorld();
+                // Stands by while the water and lava the chunks were saved with run out.
+                case "settle" -> pump(12000);
                 case "move" -> stage(true);
                 case "play" -> playSession();
                 case "craft" -> craftSession();

@@ -230,6 +230,53 @@ priv struct LoadedMcaRegion {
     priv header: anvil.RegionHeader
 }
 
+/// Whether a player is sent the chunk `(dx, dz)` away from their own at view distance `radius`:
+/// stock's square one wider than the distance, with the corners rounded off.
+///
+/// @derived net/minecraft/server/level/ChunkTrackingView.isWithinDistance
+pub fn chunk_tracked(dx: i32, dz: i32, radius: i32) -> bool {
+    let r: i32 = if radius < 1 { 1 } else if radius > 8 { 8 } else { radius }
+    let i: i32 = std.num.max(abs_i32(dx) - 1, 0)
+    let j: i32 = std.num.max(abs_i32(dz) - 1, 0)
+    let far: i32 = std.num.max(std.num.max(i, j) - 1, 0)
+    let near: i32 = std.num.min(i, j)
+    near * near + far * far < r * r
+}
+
+/// Loads the corners stock runs but does not send: it ticks the whole square one wider than the
+/// distance, so water and lava saved there still flow into view.
+///
+/// @derived net/minecraft/server/level/DistanceManager.addPlayer
+pub fn WorldHost.load_unsent_corners(mut host: WorldHost, dim: u8, center_x: i32, center_z: i32) needs { std.sys.Fs } {
+    let radius: i32 = host.chunk_radius
+    let reach: i32 = (if radius < 1 { 1 } else if radius > 8 { 8 } else { radius }) + 1
+    for dz in -reach..=reach {
+        for dx in -reach..=reach {
+            if !chunk_tracked(dx, dz, radius) {
+                let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: center_x + dx, z: center_z + dz })
+            }
+        }
+    }
+}
+
+/// The chunks a player in `(center_x, center_z)` is sent, nearest first.
+///
+/// @derived net/minecraft/server/level/ChunkTrackingView.difference
+pub fn collect_tracked_chunk_coords(center_x: i32, center_z: i32, radius: i32) -> Vec<mc_world.ChunkPos> {
+    let reach: i32 = (if radius < 1 { 1 } else if radius > 8 { 8 } else { radius }) + 1
+    let coords: Vec<mc_world.ChunkPos> = Vec.with_capacity<mc_world.ChunkPos>(((reach * 2 + 1) * (reach * 2 + 1)).to_u64())
+    for dist in 0i32..=reach * 2 {
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                if abs_i32(dx) + abs_i32(dz) == dist && chunk_tracked(dx, dz, radius) {
+                    coords.push(mc_world.ChunkPos { x: center_x + dx, z: center_z + dz })
+                }
+            }
+        }
+    }
+    coords
+}
+
 /// Generates a `(2*radius + 1)^2` multi-chunk Overworld around `(0, 0)` in memory (no disk I/O),
 /// stored inside DPOR-verified `mc_world.WorldRegions` buckets, sorted center-out for streaming.
 pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
@@ -487,6 +534,7 @@ pub fn WorldHost.load_or_generate(
     let gen_loaded: u64 = 0u64
     let disk_items_loaded: u64 = 0u64
     let mech = MechanicalState.new(effective_seed.to_u64())
+    let tick_sched = BlockTickScheduler.new()
 
     for i in 0u64..coords.len() {
         let cp = coords[i]
@@ -515,6 +563,7 @@ pub fn WorldHost.load_or_generate(
                     if parsed_chunk is .Some(c) {
                         disk_chunk = .Some(move c)
                         disk_nbt = raw_buf.clone()
+                        schedule_saved_fluids(mut tick_sched, raw_buf.view_of(), init_world_age)
                         if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
                             let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                         }
@@ -665,7 +714,7 @@ pub fn WorldHost.load_or_generate(
         chunks_saved_total: 0u64,
         mobs,
         drops,
-        tick_sched: BlockTickScheduler.new(),
+        tick_sched: move tick_sched,
         random_ticks: RandomTickState.new(effective_seed.to_u64()),
         villager_trades: Map.new<i32, VillagerTradeState>(),
         block_entities,
@@ -748,6 +797,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                                 if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
                                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                                 }
+                                schedule_saved_fluids(mut host.tick_sched, raw_buf.view_of(), host.world_age)
                                 disk_nbt = move raw_buf
                             }
                         }

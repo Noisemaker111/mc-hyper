@@ -656,7 +656,7 @@ priv fn run_phase4_protocol_and_survival(
     }
     assert reg_count == 11u64 && saw_64_biomes && saw_47_damage && saw_tags && saw_finish
 
-    // 3. FinishConfigAck -> enters Play; first batch sends 25 of 49 chunks + SetHealth
+    // 3. FinishConfigAck -> enters Play; first batch sends 25 of 45 chunks + SetHealth
     actions.clear()
     encode_frame(mut slots[0].conn.rx, 0x03, empty, cfg.compression_threshold)
     process_conn_rx(mut slots[0].conn, cfg, shared, 0, mut host, mut actions)
@@ -669,7 +669,7 @@ priv fn run_phase4_protocol_and_survival(
         if batch1[i].packet_id == S2C_SET_HEALTH { saw_health = true }
     }
     assert b1_chunks == 25u64 && saw_health
-    assert slots[0].conn.pending_chunk_queue.len() == 24u64
+    assert slots[0].conn.pending_chunk_queue.len() == 20u64
 
     // 4. Send ConfirmTeleport (0x00) + KeepAlive (0x18) + ClientTickEnd (0x09) + ChunkBatchReceived (0x08)
     let ct = std.bytes.Bytes.new()
@@ -696,7 +696,7 @@ priv fn run_phase4_protocol_and_survival(
     for i in 0u64..batch2.len() {
         if batch2[i].packet_id == S2C_CHUNK_DATA { b2_chunks += 1u64 }
     }
-    assert b2_chunks == 24u64
+    assert b2_chunks == 20u64
 
     // 5. Survival block-breaking hardness & tool timing validation
     send_test_cmd(mut slots, 0u64, "gamemode survival", cfg, shared, mut host)
@@ -815,9 +815,9 @@ priv fn run_phase4_protocol_and_survival(
 test "Phase 4 stock 1.21.1 KnownPacks, UpdateTags, ChunkBatch pacing, digging hardness, and 2x2/3x3 ContainerClick crafting" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         let cfg = ServerConfig.default()
-        cfg.chunk_radius = 3 // 7x7 = 49 chunks -> exercises 2 paced batches (25 + 24)
+        cfg.chunk_radius = 2 // 45 chunks in view -> exercises 2 paced batches (25 + 20)
         let shared = build_shared_payloads()
-        let host = WorldHost.generate(3, 42u64)
+        let host = WorldHost.generate(2, 42u64)
         let outcome: Option<()> = try run_phase4_protocol_and_survival(mut host, cfg, shared)
         host.release()
         assert outcome.is_some()
@@ -889,9 +889,9 @@ test "Phase 4 real Anvil entity chunk NBT & level.dat decoding" {
 priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridgeC, jvm.HostLibs } fails { mc_world.WorldError } {
     let slots: Vec<SessionSlot> = []
 
-    // Build a flat stone platform at Y=100 in chunk (0, 0)
-    for x in 0i32..14i32 {
-        for z in 0i32..10i32 {
+    // A flat stone platform at Y=100, wide enough that no edge draws the water toward it
+    for x in -6i32..18i32 {
+        for z in -4i32..14i32 {
             let _ = host.set_block(mc_world.BlockPos { x, y: 100, z }, mc_world.STONE_STATE)?
             let _ = host.set_block(mc_world.BlockPos { x, y: 101, z }, mc_world.AIR_STATE)?
             let _ = host.set_block(mc_world.BlockPos { x, y: 102, z }, mc_world.AIR_STATE)?
@@ -1283,7 +1283,7 @@ priv fn run_phase6_dimensions_and_worldgen(
         if nether_frames[i].packet_id == S2C_CHUNK_BATCH_FINISHED { saw_batch_fin = true }
         if nether_frames[i].packet_id == S2C_CHUNK_DATA { nether_chunk_cnt += 1u64 }
     }
-    assert saw_respawn_nether && saw_ge13 && saw_batch_start && saw_batch_fin && nether_chunk_cnt == 9u64
+    assert saw_respawn_nether && saw_ge13 && saw_batch_start && saw_batch_fin && nether_chunk_cnt == 21u64
 
     // Place gold_block marker in Nether (DIM-1)
     let nether_mark = mc_world.BlockPos { x: 4, y: 71, z: 4 }

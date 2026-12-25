@@ -261,25 +261,24 @@ function unlight(regions: string) {
 }
 
 async function light() {
-  await both(["unlit-first.txt"], async (kind) => {
+  await both(["unlit-stock.txt"], async (kind) => {
     const dir = copy(`unlit-${kind}`);
     unlight(join(dir, "world/region"));
     const server = await start(kind, dir, `unlit-${kind}.log`);
-    // Stock lights in the background after the first chunks go out: ask again once it has settled.
-    const first = kind !== "stock" || (await client(server, "world", "unlit-first.txt"));
-    const ok = await client(server, "world", `unlit-${kind}.txt`);
+    // A second join: stock lights in the background, and saved water and lava have run by then.
+    const ok = (await client(server, "settle", `settle-${kind}.txt`)) && (await client(server, "world", `unlit-${kind}.txt`));
     await server.stop();
-    return ok && first;
+    return ok;
   });
-  // Against stock's first view: by its second, lava and fire have moved.
-  compare("unlit world, lit by MC Hyper against lit by stock", "unlit-ours.txt", "unlit-first.txt", sectionKey, true, /^section \S+ \S+ \S+ (sky|block)light /);
+  compare("unlit world, lit by MC Hyper against lit by stock", "unlit-ours.txt", "unlit-stock.txt", sectionKey, true, /^section \S+ \S+ \S+ (sky|block)light /);
 }
 
 // The untouched world as each server streams it, then walking, sprinting and jumping on it.
 async function move() {
   await both(["world-stock.txt"], async (kind) => {
     const server = await start(kind, copy(`move-${kind}`), `move-${kind}.log`);
-    const seen = await client(server, "world", `world-${kind}.txt`);
+    // The world is read by a second join, once its saved water and lava have run.
+    const seen = (await client(server, "settle", `settle-${kind}.txt`)) && (await client(server, "world", `world-${kind}.txt`));
     const moved = await client(server, "move", `move-${kind}.txt`);
     await server.stop();
     return seen && moved;
