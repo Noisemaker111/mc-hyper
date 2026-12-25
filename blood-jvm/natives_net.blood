@@ -77,6 +77,9 @@ priv fn net_dispatch(
         "sun/nio/ch/DatagramDispatcher" => socket_io_native(mut vm, name, args, at)?
         "sun/nio/ch/UnixDispatcher" => dispatcher_close_native(mut vm, name, args, at)?
         "sun/nio/ch/EPoll" => epoll_native(mut vm, name, args, at)?
+        "sun/nio/ch/WEPoll" => wepoll_native(mut vm, name, args, at)?
+        // No Unix domain sockets here, as on a Windows without them: the JDK uses loopback instead.
+        "sun/nio/ch/UnixDomainSockets" => if name == "init" { .Some(.Some(jval_int(0i32))) } else { .None }
         "sun/nio/ch/EventFD" => event_fd_native(mut vm, name, args, at)?
         "sun/nio/fs/LinuxWatchService" => watch_native(mut vm, name, args, at)?
         "sun/nio/ch/NativeThread" => {
@@ -716,6 +719,31 @@ priv fn epoll_native(
         return .Some(.Some(jval_int(checked(mut vm, after, at)?.to_i32())))
     }
     .None
+}
+
+/// The Windows JDK's selector: `EPoll`'s calls behind a `long` handle, and a `long` socket.
+/// @derived sun/nio/ch/WEPoll
+priv fn wepoll_native(
+    mut vm: Vm,
+    name: str,
+    args: [JvmVal],
+    at: NetFrame,
+) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "create" {
+        return .Some(.Some(jval_long(checked(mut vm, AotBridgeC.net_epoll_create(), at)?)))
+    }
+    if name == "close" {
+        let _rc = checked(mut vm, AotBridgeC.net_epoll_close(jval_as_long(args[0u64])?.to_i32()), at)?
+        return .Some(.None)
+    }
+    if name == "ctl" || name == "wait" {
+        let handle: JvmVal = jval_int(jval_as_long(args[0u64])?.to_i32())
+        // `ctl`'s socket is a `long` too; `wait`'s address stays one.
+        let third: JvmVal = if name == "ctl" { jval_int(jval_as_long(args[2u64])?.to_i32()) } else { args[2u64] }
+        let rest: [JvmVal; 4] = [handle, args[1u64], third, args[3u64]]
+        return epoll_native(mut vm, name, rest[0u64..4u64], at)?
+    }
+    epoll_native(mut vm, name, args, at)?
 }
 
 /// @derived sun/nio/ch/EventFD

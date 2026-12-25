@@ -279,7 +279,8 @@ int64_t jvm_net_name(int32_t fd, int32_t peer, uint8_t *out, size_t len) {
     return 0;
 }
 
-// A Linux (level, option) pair as Winsock's. 0 when there is no equivalent.
+// A Java (level, option) pair as Winsock's: a Linux JDK passes Linux's numbers, the Windows JDK its own (its
+// `SOL_SOCKET` is 0xffff, and its IP, TCP and IPv6 numbers clash with none of Linux's here). 0 when there is none.
 static int option_of(int32_t level, int32_t opt, int *to_level, int *to_opt) {
     static const int map[][4] = {
         {1, 4, SOL_SOCKET, SO_ERROR}, {1, 6, SOL_SOCKET, SO_BROADCAST}, {1, 7, SOL_SOCKET, SO_SNDBUF},
@@ -290,6 +291,14 @@ static int option_of(int32_t level, int32_t opt, int *to_level, int *to_opt) {
         {6, 6, IPPROTO_TCP, TCP_KEEPCNT}, {41, 17, IPPROTO_IPV6, IPV6_MULTICAST_IF},
         {41, 18, IPPROTO_IPV6, IPV6_MULTICAST_HOPS}, {41, 19, IPPROTO_IPV6, IPV6_MULTICAST_LOOP},
         {41, 26, IPPROTO_IPV6, IPV6_V6ONLY},
+        {0xffff, 0x80, SOL_SOCKET, SO_LINGER}, {0xffff, 8, SOL_SOCKET, SO_KEEPALIVE},
+        {0xffff, 0x1001, SOL_SOCKET, SO_SNDBUF}, {0xffff, 0x1002, SOL_SOCKET, SO_RCVBUF},
+        {0xffff, 0x20, SOL_SOCKET, SO_BROADCAST}, {0xffff, 0x100, SOL_SOCKET, SO_OOBINLINE},
+        {0xffff, 0x1007, SOL_SOCKET, SO_ERROR}, {0, 3, IPPROTO_IP, IP_TOS}, {0, 9, IPPROTO_IP, IP_MULTICAST_IF},
+        {0, 10, IPPROTO_IP, IP_MULTICAST_TTL}, {0, 11, IPPROTO_IP, IP_MULTICAST_LOOP},
+        {6, 16, IPPROTO_TCP, TCP_KEEPCNT}, {6, 17, IPPROTO_TCP, TCP_KEEPINTVL},
+        {41, 9, IPPROTO_IPV6, IPV6_MULTICAST_IF}, {41, 10, IPPROTO_IPV6, IPV6_MULTICAST_HOPS},
+        {41, 11, IPPROTO_IPV6, IPV6_MULTICAST_LOOP}, {41, 27, IPPROTO_IPV6, IPV6_V6ONLY},
     };
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
         if (map[i][0] == level && map[i][1] == opt) {
@@ -305,12 +314,12 @@ static int option_of(int32_t level, int32_t opt, int *to_level, int *to_opt) {
 int64_t jvm_net_get_option(int32_t fd, int32_t level, int32_t opt, int64_t *out, size_t n) {
     if (n != 1) return -L_EINVAL;
     int to_level, to_opt;
-    if (level == 1 && opt == 2) {
+    if ((level == 1 && opt == 2) || (level == 0xffff && opt == 4)) {
         out[0] = 1;
         return 0;
     }
     if (!option_of(level, opt, &to_level, &to_opt)) return -L_ENOPROTOOPT;
-    if (level == 1 && opt == 13) {
+    if (to_level == SOL_SOCKET && to_opt == SO_LINGER) {
         struct linger linger;
         int len = sizeof linger;
         if (getsockopt(socket_of(fd), to_level, to_opt, (char *)&linger, &len) == SOCKET_ERROR) return last_wsa();
@@ -319,6 +328,8 @@ int64_t jvm_net_get_option(int32_t fd, int32_t level, int32_t opt, int64_t *out,
     }
     int value = 0, len = sizeof value;
     if (getsockopt(socket_of(fd), to_level, to_opt, (char *)&value, &len) == SOCKET_ERROR) return last_wsa();
+    // A pending connect's error is a Winsock code; the caller reads Linux's.
+    if (to_opt == SO_ERROR && to_level == SOL_SOCKET && value) value = (int)-wsa_error(value);
     out[0] = value;
     return 0;
 }
@@ -326,9 +337,9 @@ int64_t jvm_net_get_option(int32_t fd, int32_t level, int32_t opt, int64_t *out,
 int64_t jvm_net_set_option(int32_t fd, int32_t level, int32_t opt, int32_t value) {
     int to_level, to_opt;
     // SO_REUSEADDR: see `jvm_net_socket`.
-    if (level == 1 && opt == 2) return 0;
+    if ((level == 1 && opt == 2) || (level == 0xffff && opt == 4)) return 0;
     if (!option_of(level, opt, &to_level, &to_opt)) return -L_ENOPROTOOPT;
-    if (level == 1 && opt == 13) {
+    if (to_level == SOL_SOCKET && to_opt == SO_LINGER) {
         struct linger linger = {(u_short)(value >= 0), (u_short)(value >= 0 ? value : 0)};
         return rc_of(setsockopt(socket_of(fd), to_level, to_opt, (const char *)&linger, sizeof linger));
     }
@@ -405,9 +416,130 @@ static int32_t poll_out(short revents) {
          | (revents & POLLHUP ? 16 : 0) | (revents & POLLNVAL ? 32 : 0);
 }
 
+// Winsock has no epoll: an instance is the list of sockets it watches, waited on with `WSAPoll`. Its descriptor is
+// above every socket's and is readable while any of them has an event, as Linux's is.
+#define JVM_WIN_EPOLL_BASE (JVM_WIN_SOCKET_BASE + 0x10000000)
+#define JVM_WIN_EPOLLS 256
+#define EPOLL_EVENT_BYTES 16
+typedef struct { int used; size_t n, cap; int32_t *fd; short *want; } Epoll;
+static Epoll epolls[JVM_WIN_EPOLLS];
+int64_t jvm_net_wait(const int64_t *entries, size_t n, int64_t timeout_ns);
+
+static Epoll *epoll_of(int64_t fd) {
+    int64_t at = fd - JVM_WIN_EPOLL_BASE;
+    return at >= 0 && at < JVM_WIN_EPOLLS && epolls[at].used ? &epolls[at] : NULL;
+}
+
+// `e`'s live sockets, ready or not, appended to `p` with their descriptors in `fds`.
+static ULONG watch(const Epoll *e, WSAPOLLFD *p, int32_t *fds) {
+    ULONG n = 0;
+    for (size_t i = 0; i < e->n; i++) {
+        SOCKET s = socket_of(e->fd[i]);
+        if (s == INVALID_SOCKET) continue;
+        p[n].fd = s;
+        p[n].events = e->want[i];
+        p[n].revents = 0;
+        if (fds) fds[n] = e->fd[i];
+        n++;
+    }
+    return n;
+}
+
+// Up to `max` ready events of `e` as `{uint32 events; uint32 pad; uint64 data}` at `out` (NULL: just count them).
+static int64_t epoll_ready(const Epoll *e, uint8_t *out, int32_t max) {
+    if (!e->n) return 0;
+    WSAPOLLFD *p = malloc(e->n * sizeof *p);
+    int32_t *fds = malloc(e->n * sizeof *fds);
+    int64_t found = p && fds ? 0 : -L_ENOMEM;
+    ULONG n = found ? 0 : watch(e, p, fds);
+    if (n && WSAPoll(p, n, 0) == SOCKET_ERROR) found = last_wsa();
+    for (ULONG i = 0; found >= 0 && i < n && found < max; i++) {
+        uint32_t events = (uint32_t)poll_out(p[i].revents);
+        if (!events) continue;
+        if (out) {
+            uint64_t data = (uint32_t)fds[i];
+            memcpy(out + found * EPOLL_EVENT_BYTES, &events, 4);
+            memcpy(out + found * EPOLL_EVENT_BYTES + 8, &data, 8);
+        }
+        found++;
+    }
+    free(p);
+    free(fds);
+    return found;
+}
+
+int64_t jvm_net_epoll_create(void) {
+    start();
+    for (int i = 0; i < JVM_WIN_EPOLLS; i++) {
+        if (epolls[i].used) continue;
+        epolls[i].used = 1;
+        epolls[i].n = 0;
+        return JVM_WIN_EPOLL_BASE + i;
+    }
+    return -L_EMFILE;
+}
+
+int64_t jvm_net_epoll_close(int32_t epfd) {
+    Epoll *e = epoll_of(epfd);
+    if (!e) return -L_EBADF;
+    free(e->fd);
+    free(e->want);
+    memset(e, 0, sizeof *e);
+    return 0;
+}
+
+// `op`: 1 add, 2 modify, 3 delete.
+int64_t jvm_net_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, int32_t events) {
+    Epoll *e = epoll_of(epfd);
+    if (!e) return -L_EBADF;
+    size_t at = 0;
+    while (at < e->n && e->fd[at] != fd) at++;
+    if (op == 3) {
+        if (at == e->n) return -L_ENOENT;
+        e->n--;
+        e->fd[at] = e->fd[e->n];
+        e->want[at] = e->want[e->n];
+        return 0;
+    }
+    if (op == 2 && at == e->n) return -L_ENOENT;
+    if (at == e->n) {
+        if (e->n == e->cap) {
+            size_t cap = e->cap ? e->cap * 2 : 8;
+            int32_t *fds = realloc(e->fd, cap * sizeof *fds);
+            short *want = fds ? realloc(e->want, cap * sizeof *want) : NULL;
+            if (fds) e->fd = fds;
+            if (!want) return -L_ENOMEM;
+            e->want = want;
+            e->cap = cap;
+        }
+        e->fd[e->n++] = fd;
+    }
+    e->want[at] = poll_in(events);
+    return 0;
+}
+
+int64_t jvm_net_epoll_poll(int32_t epfd, uint64_t address, int32_t max) {
+    Epoll *e = epoll_of(epfd);
+    return e ? epoll_ready(e, (uint8_t *)(uintptr_t)address, max) : -L_EBADF;
+}
+
+// Size of an event, then the offsets of its `events` and `data`.
+int64_t jvm_net_epoll_layout(int32_t which) { return which == 0 ? EPOLL_EVENT_BYTES : which == 1 ? 0 : 8; }
+
 // Events of `fd` that are ready within `timeout_ms` (-1: no limit). A file is always ready.
 int64_t jvm_net_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
     if (fd < JVM_WIN_SOCKET_BASE) return events & 5;
+    Epoll *e = epoll_of(fd);
+    if (e) {
+        int64_t n = epoll_ready(e, NULL, 1);
+        if (n == 0 && timeout_ms != 0) {
+            int64_t entry = (int64_t)fd << 16 | events;
+            int64_t rc = jvm_net_wait(&entry, 1, timeout_ms < 0 ? -1 : (int64_t)timeout_ms * 1000000);
+            if (rc < 0) return rc;
+            n = epoll_ready(e, NULL, 1);
+        }
+        return n < 0 ? n : n ? (events & 1) : 0;
+    }
     SOCKET s = socket_of(fd);
     if (s == INVALID_SOCKET) return 32;
     WSAPOLLFD p = {s, poll_in(events), 0};
@@ -424,7 +556,12 @@ int64_t jvm_net_wait(const int64_t *entries, size_t n, int64_t timeout_ns) {
         int64_t round = timeout_ns / 1000000 + (timeout_ns % 1000000 != 0);
         ms = round > 0x7fffffff ? 0x7fffffff : (int)round;
     }
-    WSAPOLLFD *p = calloc(n ? n : 1, sizeof *p);
+    size_t most = n ? n : 1;
+    for (size_t i = 0; i < n; i++) {
+        Epoll *e = epoll_of(entries[i] >> 16);
+        if (e) most += e->n;
+    }
+    WSAPOLLFD *p = calloc(most, sizeof *p);
     if (!p) return -L_ENOMEM;
     ULONG count = 0;
     for (size_t i = 0; i < n; i++) {
@@ -432,6 +569,11 @@ int64_t jvm_net_wait(const int64_t *entries, size_t n, int64_t timeout_ns) {
         if (fd < JVM_WIN_SOCKET_BASE) {
             free(p);
             return 0;
+        }
+        Epoll *e = epoll_of(fd);
+        if (e) {
+            count += watch(e, p + count, NULL);
+            continue;
         }
         p[count].fd = socket_of(fd);
         p[count].events = poll_in((int32_t)(entries[i] & 0xffff));
@@ -491,19 +633,6 @@ int64_t jvm_net_dup2(int32_t from, int32_t to) {
     return _dup2(from, to) < 0 ? -L_EBADF : to;
 }
 
-int64_t jvm_net_epoll_create(void) { return -L_ENOSYS; }
-int64_t jvm_net_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, int32_t events) {
-    (void)epfd, (void)op, (void)fd, (void)events;
-    return -L_ENOSYS;
-}
-int64_t jvm_net_epoll_poll(int32_t epfd, uint64_t address, int32_t max) {
-    (void)epfd, (void)address, (void)max;
-    return -L_ENOSYS;
-}
-int64_t jvm_net_epoll_layout(int32_t which) {
-    (void)which;
-    return -L_ENOSYS;
-}
 int64_t jvm_net_eventfd(void) { return -L_ENOSYS; }
 
 // One wake-up byte of a pipe.

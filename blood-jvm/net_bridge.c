@@ -345,6 +345,9 @@ int64_t jvm_net_preclose_fd(void) {
 
 int64_t jvm_net_dup2(int32_t from, int32_t to) { return rc_of(dup2(from, to)); }
 
+// An epoll instance is a descriptor here; only Windows' emulation is closed differently.
+int64_t jvm_net_epoll_close(int32_t epfd) { return rc_of(close(epfd)); }
+
 #ifdef __linux__
 int64_t jvm_net_epoll_create(void) { return rc_of(epoll_create1(EPOLL_CLOEXEC)); }
 

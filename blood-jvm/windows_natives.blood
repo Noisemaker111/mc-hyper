@@ -229,6 +229,7 @@ pub fn try_windows_native(
     let declares = owner == "sun/nio/fs/WindowsNativeDispatcher" || owner == "sun/io/Win32ErrorMode"
         || owner == "java/lang/ProcessEnvironment" || owner == "java/lang/ProcessHandleImpl" || owner == "java/lang/ProcessImpl"
         || owner == "sun/security/provider/NativeSeedGenerator" || owner == "sun/nio/fs/RegistryFileTypeDetector"
+        || owner == "sun/net/dns/ResolverConfigurationImpl"
     if !declares || !on_windows(state) { return .None }
     match owner {
         "sun/nio/fs/WindowsNativeDispatcher" => windows_dispatcher_native(name, desc, args, classes, mut state)?
@@ -289,7 +290,30 @@ pub fn try_windows_native(
             let value = if n < 0i64 { jval_null() } else { java_string(mut state, out.view_of()[0u64..n.to_u64()]) }
             done(mut state, value)
         }
+        "sun/net/dns/ResolverConfigurationImpl" => {
+            if name == "init0" { return done_void(mut state) }
+            // Non-zero ends the thread that waits for address changes, which would hold every Java thread.
+            if name == "notifyAddrChange0" { return done(mut state, jval_int(-1i32)) }
+            if name != "loadDNSconfig0" { return .None }
+            let out = zeroed(16384u64)
+            let n = win(classes, mut state, 78i32, [], [], mut out.items.slice_mut(0u64, 16384u64))?
+            let found = bytes_to_str(out.view_of()[0u64..n.to_u64()])
+            let cut = found.find("\n") catch { std.NotFound => 0u64 }
+            set_static_string(classes, mut state, owner, "os_searchlist", found[0u64..cut])
+            set_static_string(classes, mut state, owner, "os_nameservers", found[cut + 1u64..found.len()])
+            done_void(mut state)
+        }
         _ => .None
+    }
+}
+
+/// @derived JNI SetStaticObjectField
+priv fn set_static_string(classes: [LoadedClass], mut state: VmState, owner: str, name: str, value: str) {
+    if find_loaded_class_idx(state.class_map, owner) is .Some(cid) {
+        if classes[cid].static_field_slots.lookup(name) is .Some(slot) {
+            let text = java_string(mut state, std.bytes.of_str(value).view_of())
+            state.statics[cid][slot] = text
+        }
     }
 }
 

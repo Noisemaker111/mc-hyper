@@ -10,9 +10,11 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <bcrypt.h>
+#include <iphlpapi.h>
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
+#include <stdio.h>
 #include <sddl.h>
 #include <winioctl.h>
 #include <stdint.h>
@@ -422,6 +424,20 @@ int64_t jvm_win_call(int32_t op, const int64_t *a, size_t na, const uint8_t *in,
             DWORD bytes = sizeof data;
             LSTATUS rc = RegGetValueW(HKEY_CLASSES_ROOT, W(0), W(1), RRF_RT_REG_SZ, NULL, data, &bytes);
             return rc ? -(int64_t)rc : text(data, (int)wcslen(data), out, cap);
+        }
+        case 78: {  // The DNS search suffix, a newline, then the DNS servers, space-separated.
+            static union { FIXED_INFO info; unsigned char room[16384]; } net;
+            ULONG size = sizeof net;
+            DWORD rc = GetNetworkParams(&net.info, &size);
+            if (rc != ERROR_SUCCESS) return -(int64_t)rc;
+            int n = snprintf((char *)out, cap, "%s\n", net.info.DomainName);
+            if (n < 0 || (size_t)n >= cap) return -(int64_t)ERROR_INSUFFICIENT_BUFFER;
+            for (IP_ADDR_STRING *server = &net.info.DnsServerList; server; server = server->Next) {
+                int more = snprintf((char *)out + n, cap - n, "%s ", server->IpAddress.String);
+                if (more < 0 || (size_t)(n + more) >= cap) break;
+                n += more;
+            }
+            return n;
         }
         default: return -(int64_t)ERROR_CALL_NOT_IMPLEMENTED;
     }
