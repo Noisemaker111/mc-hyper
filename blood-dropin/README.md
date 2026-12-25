@@ -18,4 +18,6 @@ bun agent/build.ts bench LIBRARIES REGION                         # against the 
 
 NBT parsing and writing have no kernel here: the game's tags must stay Java objects, so that family is Java glue ([agent/README.md](../agent/README.md#replaced-families)).
 
+Ore veins and event dispatch have no kernel here ([why](../agent/README.md#replaced-families)).
+
 A batch of 5 noise points is slower in Blood than in Java (0.85x); from about 49 it is faster. Call it only with batches.

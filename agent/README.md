@@ -51,6 +51,14 @@ Not replaced in entity ticking (ATM10 recording: 728 samples under the entity ti
 
 Not replaced in block, fluid and random ticks (`fluid-random-tick`, 1.41% of active): random tick selection reads the live block after the previous pick's tick has changed the world, and the ticks themselves are Java (mods' own included), so there is at most one call per section to make. Measured on 555 ticking sections of the region: selection is 53 ns per section (3 picks), an empty Blood call 9 ns, and Blood would need its own copy of the blocks. `LevelTicks` scheduling (a queue of Java objects) was not benchmarked and no kernel was built for either.
 
+Not replaced in feature placement (`Feature.place`, 5.18% of active samples). No bench in `families` covers it; the numbers are from the recording and a throwaway probe (2026-12-25):
+
+- Ore veins (vanilla `OreFeature`, 1.9%): only the geometry (spheres to an ordered block list) can leave Java, since every block after it is a tag or rule test, a palette read and a write. A Blood kernel returned the same cells in the same order as a Java copy of the loop on 20,000 random veins per size, but was only 1.08-1.16x faster at sizes 4-33 and 1.32x at 64 (CPU time, load 27 on 12 threads), call included. Geometry is at most the 205 of 661 samples that are `doPlace`'s own frame, so ore placement would gain about 4%. The larger cost beside it is `WorldGenRegion.getHeight` (158 samples), a chunk lookup on Java objects.
+- Geodes (0.30%): half is `NormalNoise.getValue`, which `noise.blood` could batch, about 0.1% of active at best. Not built.
+- Trees and the rest: mostly mods' own features (`TreeFromStructureNBTFeature` 1.39%, Create and Mekanism ores), which stay Java, or block reads and writes.
+
+Not replaced in mod event dispatch (`mod-loader-events`, 3.49%): the event bus's own frames (`net.neoforged.bus`, `post` and the generated invokers) are 49 of 34,212 samples, 0.14% of active. The rest is mods' listeners, hooks and mixin glue, which run in Java in their own order, so there is nothing to hand to Blood.
+
 Not replaced: `Climate.Sampler.sample` (arbitrary density functions) and `SurfaceSystem.buildSurface` (7.6% of the recording; its time is in surface rules, which are a tree of Java objects holding mods' own rules, plus block reads and writes through the chunk).
 
 Not replaced on the client: chunk meshing and render preparation. Shares are of active samples in the ATM10 recording (Sodium 0.8.13); a leaf frame in LWJGL or a GL binding counts as driver time.
