@@ -78,6 +78,40 @@ public abstract class PlayerBase implements Player {
     public String getLocale() { return locale; }
     public Component displayName() { return Component.text(name); }
     public UUID getUniqueId() { return id; }
+
+    public double getHealth() { return where(9); }
+    public double getMaxHealth() { return 20; }
+
+    public <T> void playEffect(Location at, org.bukkit.Effect effect, T data) {
+        int value = data == null ? 0 : org.bukkit.craftbukkit.CraftEffect.getDataValue(effect, data);
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(effect.getId(),
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), value, false));
+    }
+
+    /** Nothing gives a player their own time or weather, or a mount. */
+    public boolean isPlayerTimeRelative() { return true; }
+    public long getPlayerTimeOffset() { return 0; }
+    public org.bukkit.WeatherType getPlayerWeather() { return null; }
+    public org.bukkit.entity.Entity getVehicle() { return null; }
+    public int getFoodLevel() { return (int) Bridge.ask(Bridge.PLAYER, entity, 10, 0, 0, 0); }
+    public void setHealth(double health) {
+        if (health < 0 || health > getMaxHealth()) throw new IllegalArgumentException("Health must be between 0 and 20: " + health);
+        Menus.tell(this, "vitals " + (float) health + " " + getFoodLevel());
+        Bridge.ask(Bridge.ACT, 0, 0, 0, 0, 0);
+    }
+    public void setFoodLevel(int food) {
+        Menus.tell(this, "vitals " + (float) getHealth() + " " + food);
+        Bridge.ask(Bridge.ACT, 0, 0, 0, 0, 0);
+    }
+
+    /** What plugins hang on a player, kept by id until the server stops, as CraftBukkit keeps it. */
+    private static final org.bukkit.metadata.MetadataStoreBase<Player> metadata = new org.bukkit.metadata.MetadataStoreBase<>() {
+        protected String disambiguate(Player player, String key) { return player.getUniqueId() + ":" + key; }
+    };
+    public void setMetadata(String key, org.bukkit.metadata.MetadataValue value) { metadata.setMetadata(this, key, value); }
+    public java.util.List<org.bukkit.metadata.MetadataValue> getMetadata(String key) { return metadata.getMetadata(this, key); }
+    public boolean hasMetadata(String key) { return metadata.hasMetadata(this, key); }
+    public void removeMetadata(String key, org.bukkit.plugin.Plugin plugin) { metadata.removeMetadata(this, key, plugin); }
     public Component name() { return Component.text(name); }
     public Server getServer() { return Bukkit.getServer(); }
     public boolean isOnline() { return true; }

@@ -295,6 +295,8 @@ public abstract class ServerBase implements Server {
         return all.toArray(new org.bukkit.OfflinePlayer[0]);
     }
 
+    public int getCurrentTick() { return ((SchedulerBase) getScheduler()).ticks(); }
+
     public org.bukkit.scoreboard.ScoreboardManager getScoreboardManager() { return Boards.manager; }
 
     public org.bukkit.scoreboard.Criteria getScoreboardCriteria(String name) {

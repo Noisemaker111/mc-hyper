@@ -87,6 +87,8 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 2 => double_reply(slots[i].conn.z),
                 3 => double_reply(slots[i].conn.yaw.to_f64()),
                 4 => double_reply(slots[i].conn.pitch.to_f64()),
+                9 => double_reply(slots[i].conn.health.to_f64()),
+                10 => slots[i].conn.food.to_i64(),
                 6 => slots[i].conn.game_mode.to_i64(),
                 7 => slots[i].conn.held_slot.to_i64(),
                 8 => (if slots[i].conn.sneaking { 1i64 } else { 0i64 }),
@@ -538,7 +540,7 @@ priv fn is_server_command(head: str) -> bool {
 /// @derived org/bukkit/craftbukkit/command/VanillaCommandWrapper.testPermission
 priv fn plugin_forbids(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, line: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     if host.plugin_vm.enabled.is_empty() { return false }
-    let words = split_cmd_tokens(without_slash(line.trim()))
+    let words = split_cmd_tokens(line.trim())
     if words.is_empty() || !is_server_command(words[0u64]) { return false }
     plugin_sync_online(mut host, mut slots)
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username), jvm_heap_string(mut host.plugin_vm, words[0u64])]
@@ -862,7 +864,7 @@ fn handle_slash_command(
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
         return false
     }
-    let (reply, need_vis) = execute_admin_command(.Some(actor_idx), line, cfg, mut slots, mut host)
+    let (reply, need_vis) = execute_admin_command(.Some(actor_idx), "/$line", cfg, mut slots, mut host)
     if reply != "" {
         let pkt = encode_system_chat(reply)
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())

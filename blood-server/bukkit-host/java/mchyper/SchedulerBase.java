@@ -52,6 +52,8 @@ public abstract class SchedulerBase implements BukkitScheduler {
         return task;
     }
 
+    int ticks() { return (int) now; }
+
     void tick() {
         now++;
         for (Task task : new ArrayList<>(tasks)) {
