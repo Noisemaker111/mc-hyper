@@ -16,8 +16,14 @@ priv const ARROW_PICKUP_ALLOWED: u8 = 1u8
 priv const ARROW_STEP: f64 = 0.2
 priv const DEG: f64 = 0.017453292519943295
 
+/// Stands for the other hand, whose arrows are used first.
+///
+/// @derived net/minecraft/world/entity/player/Player.getProjectile
+const OFFHAND_ARROWS: u64 = 99u64
+
 /// @derived net/minecraft/world/entity/player/Player.getProjectile
 priv fn arrow_slot(conn: ConnState) -> Option<u64> {
+    if conn.offhand.item_id == ITEM_ARROW && !conn.offhand.is_empty() { return .Some(OFFHAND_ARROWS) }
     for i in 0u64..conn.hotbar.len() {
         if conn.hotbar[i].item_id == ITEM_ARROW && !conn.hotbar[i].is_empty() { return .Some(i) }
     }
@@ -61,7 +67,11 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     if !creative && ammo.is_none() { return }
     let kept: bool = creative || enchant_level(bow.data, ENCHANT_INFINITY) > 0
     if !kept {
-        if ammo is .Some(i) {
+        if ammo == .Some(OFFHAND_ARROWS) {
+            slots[actor_idx].conn.offhand.count -= 1
+            if slots[actor_idx].conn.offhand.count <= 0 { slots[actor_idx].conn.offhand = ItemStack.empty() }
+            sync_offhand(mut slots[actor_idx].conn, host.books)
+        } else if ammo is .Some(i) {
             slots[actor_idx].conn.hotbar[i].count -= 1
             if slots[actor_idx].conn.hotbar[i].count <= 0 { slots[actor_idx].conn.hotbar[i] = ItemStack.empty() }
             sync_hotbar_slot(mut slots[actor_idx].conn, i, host.books)
@@ -256,6 +266,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             burst_potion(mut slots, mut host, from, slots[ti].conn.entity_id)
             return true
         }
+        if shield_stops(mut slots, ti, a.x - a.vx, a.z - a.vz, points.to_f32(), host.books) { return true }
         let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
         let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
         let _ = apply_damage_to_player(mut slots, ti, points.to_f32(), DAMAGE_TYPE_ARROW, a.owner, death)

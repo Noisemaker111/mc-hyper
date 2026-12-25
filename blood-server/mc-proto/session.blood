@@ -304,11 +304,13 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let pkt = decode_sign_update(payload)?
         actions.push(ClientAction.UpdateSign { pkt })
     } else if packet_id == C2S_USE_ITEM {
+        let offhand = false
         if payload.len() > 0u64 {
-            let (_hand, p1) = read_varint(payload, 0u64)?
+            let (hand, p1) = read_varint(payload, 0u64)?
             let (_seq, _end) = read_varint(payload, p1)?
+            offhand = hand == 1
         }
-        actions.push(ClientAction.UseHeldItem)
+        actions.push(ClientAction.UseHeldItem { offhand })
     } else if packet_id == C2S_KEEP_ALIVE {
         let (_ka_id, _end) = read_i64_be(payload, 0u64)?
         conn.keep_alives_acked += 1u64
@@ -372,7 +374,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_SET_HELD_ITEM {
         let (slot, _p1) = read_i16_be(payload, 0u64)?
         if slot >= 0i16 && slot <= 8i16 {
-            if slot != conn.held_slot { conn.draw_ticks = -1 }
+            if slot != conn.held_slot { stop_using(mut conn) }
             conn.held_slot = slot
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
@@ -400,6 +402,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             actions.push(ClientAction.DropHeldItem { drop_all: status == 3 })
         } else if status == 5 {
             actions.push(ClientAction.ReleaseUseItem)
+        } else if status == 6 {
+            actions.push(ClientAction.SwapHands)
         }
     } else if packet_id == C2S_USE_ITEM_ON {
         queue_use_item_on(mut conn, payload, mut actions)?
@@ -864,20 +868,28 @@ pub fn dispatch_client_actions(
             ClientAction.SelectTrade { slot } => {
                 handle_select_trade(mut slots[actor_idx].conn, slot, host)
             },
-            ClientAction.UseHeldItem => {
+            ClientAction.UseHeldItem { offhand } => {
                 let nowhere = mc_world.BlockPos { x: 0, y: 0, z: 0 }
                 if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 2i32, nowhere, 1i32) & PLUGIN_DENY_ITEM) != 0i32 {
                     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
                     if at < slots[actor_idx].conn.hotbar.len() { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
                     continue
                 }
+                if raise_shield(mut slots[actor_idx].conn, offhand) || offhand { continue }
                 if !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
                     if !start_drink(mut slots[actor_idx].conn) && !throw_potion(mut slots, actor_idx, mut host) {
                         let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
                     }
                 }
             },
-            ClientAction.ReleaseUseItem => release_bow(mut slots, actor_idx, mut host),
+            ClientAction.ReleaseUseItem => {
+                if slots[actor_idx].conn.blocking {
+                    stop_using(mut slots[actor_idx].conn)
+                } else {
+                    release_bow(mut slots, actor_idx, mut host)
+                }
+            },
+            ClientAction.SwapHands => swap_hands(mut slots[actor_idx].conn, host.books),
             ClientAction.PerformRespawn => {
                 handle_player_perform_respawn(mut slots, actor_idx, mut host)
                 need_vis_sync = true

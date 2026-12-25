@@ -3,7 +3,7 @@
 // compares what the same client sees on both.
 //   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar> [suite]
 // Each suite is one round that fits under two minutes; the table in README.md says what each covers:
-// `play`, `move`, `craft`, `smith`, `books`, `gear`, `mobs`, `blows`, `survival`, `village`, `nether`, `end`, `portal`, `duo`, `rules`, `flat`, `light`.
+// `play`, `move`, `craft`, `smith`, `books`, `gear`, `mobs`, `blows`, `shield`, `survival`, `village`, `nether`, `end`, `portal`, `duo`, `rules`, `flat`, `light`.
 // The folder is a stock 1.21.1 server folder with `world`, `libraries` and `versions`; only copies
 // of it are served. The work directory is printed and keeps the logs and dumps; the copied server
 // folders are deleted when the run ends, however it ends.
@@ -338,14 +338,14 @@ async function gear() {
   compare("potion bursts and harm, MC Hyper against stock", "gear-ours.txt", "gear-stock.txt", () => 2, false, /^(burst|harm) /);
 }
 
-async function mobs(part: "mobs" | "blows") {
+async function mobs(part: "mobs" | "blows" | "shield") {
   await both([`${part}-stock.txt`], async (kind) => {
     const server = await start(kind, copy(`${part}-${kind}`), `${part}-${kind}.log`);
     const ok = await client(server, part, `${part}-${kind}.txt`);
     await server.stop();
     return ok;
   });
-  compare("potions on mobs, MC Hyper against stock", `${part}-ours.txt`, `${part}-stock.txt`, () => 3, false, /^mob /);
+  compare(`${part}: MC Hyper against stock`, `${part}-ours.txt`, `${part}-stock.txt`, () => 3, false, /^(mob|shield) /);
 }
 
 async function survival() {
@@ -476,6 +476,7 @@ const run = {
   books: () => everyday("books"),
   mobs: () => mobs("mobs"),
   blows: () => mobs("blows"),
+  shield: () => mobs("shield"),
   nether: () => dims("nether"),
   end: () => dims("end"),
   gear, survival, village, light, portal, duo, rules, flat,

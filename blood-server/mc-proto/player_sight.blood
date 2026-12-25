@@ -53,7 +53,7 @@ priv fn held_stack(conn: ConnState) -> ItemStack {
     if hs < conn.hotbar.len() { conn.hotbar[hs] } else { ItemStack.empty() }
 }
 
-/// What `conn` holds and wears, as the players watching it are told: main hand, then feet to head.
+/// What `conn` holds and wears, as the players watching it are told: both hands, then feet to head.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket.write
 priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
@@ -61,6 +61,8 @@ priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
     write_varint(mut out, conn.entity_id)
     out.push_byte(0x80u8)
     write_wire_slot(mut out, held_stack(conn), books)
+    out.push_byte(0x81u8)
+    write_wire_slot(mut out, conn.offhand, books)
     for i in 0u64..ARMOR_SLOTS {
         let slot: u8 = (2u64 + i).to_u8()
         out.push_byte(if i + 1u64 < ARMOR_SLOTS { slot | 0x80u8 } else { slot })
@@ -72,12 +74,15 @@ priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
 /// The shared-flags byte, which fire and sneaking set, and the pose sneaking changes.
 ///
 /// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
-priv fn pose_packet(eid: i32, sneaking: bool, burning: bool) -> Vec<u8> {
+priv fn pose_packet(eid: i32, sneaking: bool, burning: bool, using: u8) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
     write_varint(mut out, eid)
     out.push_byte(0u8)
     write_varint(mut out, 0)
     out.push_byte((if sneaking { 2u8 } else { 0u8 }) | (if burning { 1u8 } else { 0u8 }))
+    out.push_byte(8u8)
+    write_varint(mut out, 0)
+    out.push_byte(using)
     out.push_byte(6u8)
     write_varint(mut out, 21)
     write_varint(mut out, if sneaking { 5 } else { 0 })
@@ -103,18 +108,22 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
             send_packet(mut slots[i].conn, S2C_CONTAINER_SET_SLOT, own.view_of())
             dressed = true
         }
-        if held != slots[i].conn.shown_held || dressed {
+        if held != slots[i].conn.shown_held || slots[i].conn.offhand != slots[i].conn.shown_offhand || dressed {
             slots[i].conn.shown_held = held
+            slots[i].conn.shown_offhand = slots[i].conn.offhand
             let pkt = equipment_packet(slots[i].conn, books)
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
         }
         let sneaking: bool = slots[i].conn.sneaking
         let burning: bool = slots[i].conn.fire_ticks > 0
-        if sneaking != slots[i].conn.shown_sneaking || burning != slots[i].conn.shown_burning {
+        // The living-entity flags: a hand in use, and whether it is the other one.
+        let using: u8 = if !slots[i].conn.blocking { 0u8 } else if slots[i].conn.blocking_offhand { 3u8 } else { 1u8 }
+        if sneaking != slots[i].conn.shown_sneaking || burning != slots[i].conn.shown_burning || using != slots[i].conn.shown_using {
+            slots[i].conn.shown_using = using
             let lit: bool = burning != slots[i].conn.shown_burning
             slots[i].conn.shown_sneaking = sneaking
             slots[i].conn.shown_burning = burning
-            let pkt = pose_packet(eid, sneaking, burning)
+            let pkt = pose_packet(eid, sneaking, burning, using)
             send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
             // A player draws their own flames from the same flags.
             if lit { send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of()) }
@@ -129,12 +138,12 @@ pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, b
     let worn: bool = for a in 0u64..ARMOR_SLOTS {
         if !slots[target].conn.armor[a].is_empty() { break true }
     } else { false }
-    if worn || !held_stack(slots[target].conn).is_empty() {
+    if worn || !held_stack(slots[target].conn).is_empty() || !slots[target].conn.offhand.is_empty() {
         let pkt = equipment_packet(slots[target].conn, books)
         send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
     }
-    if slots[target].conn.sneaking || slots[target].conn.shown_burning {
-        let pkt = pose_packet(slots[target].conn.entity_id, slots[target].conn.sneaking, slots[target].conn.shown_burning)
+    if slots[target].conn.sneaking || slots[target].conn.shown_burning || slots[target].conn.shown_using != 0u8 {
+        let pkt = pose_packet(slots[target].conn.entity_id, slots[target].conn.sneaking, slots[target].conn.shown_burning, slots[target].conn.shown_using)
         send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
     }
 }

@@ -2,14 +2,17 @@
 /// inventory and state, and write back only what changed.
 ///
 /// An unchanged slot keeps its original NBT, so item components the server does not model
-/// survive. Armor, the offhand and every other tag are never touched.
+/// survive. Every other tag is never touched.
 ///
 /// @derived net/minecraft/world/level/storage/PlayerDataStorage.load, PlayerDataStorage.save
 /// @derived net/minecraft/world/entity/player/Inventory.load
 /// @derived net/minecraft/core/UUIDUtil.createOfflinePlayerUUID
 namespace mc_proto
 
-/// Hotbar (0..9) and main inventory (9..36), the slots the server models.
+/// The other hand's place in `Inventory`.
+const OFFHAND_NBT_SLOT: i64 = -106i64
+
+/// Hotbar (0..9) and main inventory (9..36).
 const PLAYERDATA_SLOTS: u64 = 36u64
 
 /// The UUID vanilla gives a player on an offline-mode server: a version 3 UUID of
@@ -267,6 +270,12 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         }
         conn.loaded_armor.push(slot_print(conn.armor[i]))
     }
+    conn.offhand = ItemStack.empty()
+    for t in inventory_list(data).view_of() {
+        let .Compound { compound: c } = t else { continue }
+        if pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT) { conn.offhand = read_slot(c, mut books) }
+    }
+    conn.loaded_offhand = slot_print(conn.offhand)
     for t in ender_list(data).view_of() {
         let .Compound { compound: c } = t else { continue }
         let slot: i64 = pd_int(c, "Slot") ?? -1i64
@@ -368,7 +377,7 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
     for t in saved {
         if inventory_slot(t) is .Some(slot) {
             originals[slot] = .Some(t.clone())
-        } else if armor_entry(t).is_none() {
+        } else if armor_entry(t).is_none() && !(t is .Compound { compound: c } && pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT)) {
             others.push(t.clone())
         }
     }
@@ -445,6 +454,18 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
             }
         } else if !conn.armor[i].is_empty() {
             items.push(slot_tag(103u64 - i, conn.armor[i], books))
+        }
+    }
+    if slot_print(conn.offhand) == conn.loaded_offhand {
+        for t in saved {
+            if t is .Compound { compound: c } && pd_int(c, "Slot") == .Some(OFFHAND_NBT_SLOT) { items.push(t.clone()) }
+        }
+    } else if !conn.offhand.is_empty() {
+        let tag = slot_tag(0u64, conn.offhand, books)
+        if tag is .Compound { compound: written } {
+            let c = written.clone()
+            c.set("Slot", anvil.NbtTag.Byte { v: -106i8 })
+            items.push(anvil.NbtTag.Compound { compound: move c })
         }
     }
     items

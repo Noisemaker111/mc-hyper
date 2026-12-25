@@ -1285,6 +1285,53 @@ public class StockClient {
         check(until(3000, () -> !entities.containsKey(zombie)), "peaceful takes the zombie away");
     }
 
+    /** The swap-hands key, until the other hand holds what `item` names. */
+    static void swapHands(net.minecraft.world.item.Item item) throws Exception {
+        play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN));
+        check(until(3000, () -> inventory[45].is(item)), "swapping hands puts it in the other hand: " + describe(inventory[45]));
+    }
+
+    /** A shield in the other hand: what it stops from the front, what it wears, and what gets past. */
+    static void shieldSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        command("time set 18000");
+        command("clear " + NAME);
+        heal();
+        command("give " + NAME + " minecraft:shield 1");
+        check(until(3000, () -> hotbarWith(Items.SHIELD) >= 0), "given a shield");
+        hold(Math.max(0, hotbarWith(Items.SHIELD)));
+        swapHands(Items.SHIELD);
+        dumpLines.add("shield offhand " + describe(inventory[45]));
+        // West of us, which yaw 90 faces.
+        look(90, 0);
+        play(new ServerboundUseItemPacket(InteractionHand.OFF_HAND, ++sequence, (float) yaw, (float) pitch));
+        // A shield is not up until it has been held for a moment.
+        pump(500);
+        int zombie = summon(EntityType.ZOMBIE, x - 1.5, y, z);
+        if (zombie < 0) return;
+        check(until(6000, () -> inventory[45].getDamageValue() > 0), "a blow lands on the shield: " + describe(inventory[45]));
+        dumpLines.add("shield wears by-four " + (inventory[45].getDamageValue() % 4 == 0));
+        dumpLines.add("shield health kept " + (health == 20));
+        // Turned away, the zombie is behind the shield.
+        lastBlow = 0;
+        look(-90, 0);
+        check(until(4000, () -> lastBlow > 0), "a blow from behind gets past");
+        dumpLines.add(String.format(Locale.ROOT, "shield behind blow %.1f", lastBlow));
+        // Lowered, it stops nothing from the front either.
+        look(90, 0);
+        release();
+        give("instant_health 1 4");
+        lastBlow = 0;
+        check(until(4000, () -> lastBlow > 0), "a lowered shield stops nothing");
+        dumpLines.add(String.format(Locale.ROOT, "shield lowered blow %.1f", lastBlow));
+        swapHands(Items.AIR);
+        check(hotbarWith(Items.SHIELD) >= 0, "swapping back puts it in the hotbar");
+        dumpLines.add("shield swapped-back " + (hotbarWith(Items.SHIELD) >= 0));
+        command("difficulty peaceful");
+    }
+
     /** Drinks or throws whatever potion `item` names, from the hotbar, looking at our feet. */
     static boolean use(String item, net.minecraft.world.item.Item as) throws Exception {
         command("give " + NAME + " minecraft:" + item + " 1");
@@ -1698,6 +1745,10 @@ public class StockClient {
         check(until(3000, () -> swirls.getOrDefault(penned, 0) > 0), "the penned cow is weakened");
         command("effect clear " + NAME);
         command("clear " + NAME);
+        command("give " + NAME + " minecraft:shield 1");
+        check(until(3000, () -> hotbarWith(Items.SHIELD) >= 0), "given a shield");
+        hold(Math.max(0, hotbarWith(Items.SHIELD)));
+        swapHands(Items.SHIELD);
         // One arrow into the floor, which has to still be there after the restart.
         command("give " + NAME + " minecraft:bow 1");
         command("give " + NAME + " minecraft:arrow 1");
@@ -2242,6 +2293,7 @@ public class StockClient {
                 case "survival" -> survivalSession();
                 case "mobs" -> mobsSession();
                 case "blows" -> blowsSession();
+                case "shield" -> shieldSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);

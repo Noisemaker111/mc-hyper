@@ -670,14 +670,10 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
 
         if mkind == mc_tick.MOB_KIND_CREEPER {
             if fuse >= 30u16 {
-                let _ = apply_damage_to_player(
-                    mut slots,
-                    best_si,
-                    scaled_damage(host.rules.difficulty, 10.0f32),
-                    DAMAGE_TYPE_EXPLOSION,
-                    meid,
-                    "was blown up by Creeper",
-                )
+                let blast: f32 = scaled_damage(host.rules.difficulty, 10.0f32)
+                if !shield_stops(mut slots, best_si, mx, mz, blast, host.books) {
+                    let _ = apply_damage_to_player(mut slots, best_si, blast, DAMAGE_TYPE_EXPLOSION, meid, "was blown up by Creeper")
+                }
                 // Creeper dies after exploding
                 let _ = host.mobs.damage_mob(mi, 100.0f32, 0.0, 0.0, 0.0)
                 let rem_pkt = encode_remove_entity(meid)
@@ -685,19 +681,15 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
                 clear_mob_bit_for_all_players(mut slots, mi)
             }
         } else if mkind == mc_tick.MOB_KIND_SKELETON {
-            let _ = apply_damage_to_player(
-                mut slots,
-                best_si,
-                scaled_damage(host.rules.difficulty, 2.0f32),
-                DAMAGE_TYPE_MOB_ATTACK,
-                meid,
-                "was shot by Skeleton",
-            )
+            let shot: f32 = scaled_damage(host.rules.difficulty, 2.0f32)
+            if !shield_stops(mut slots, best_si, mx, mz, shot, host.books) {
+                let _ = apply_damage_to_player(mut slots, best_si, shot, DAMAGE_TYPE_MOB_ATTACK, meid, "was shot by Skeleton")
+            }
             let mv_mut = host.mobs.mobs.view_of_mut()
             mv_mut.attack_cooldown[mi] = 40u8
         } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
             let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 7.0f32)
-            if blow > 0.0f32 {
+            if blow > 0.0f32 && !shield_stops(mut slots, best_si, mx, mz, scaled_damage(host.rules.difficulty, blow), host.books) {
                 let _ = apply_damage_to_player(
                     mut slots,
                     best_si,
@@ -711,7 +703,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             mv_mut.attack_cooldown[mi] = 20u8
         } else {
             let blow: f32 = mob_melee(host.mech.mob_effects.view_of(), meid, 3.0f32)
-            if blow > 0.0f32 {
+            if blow > 0.0f32 && !shield_stops(mut slots, best_si, mx, mz, scaled_damage(host.rules.difficulty, blow), host.books) {
                 let _ = apply_damage_to_player(
                     mut slots,
                     best_si,

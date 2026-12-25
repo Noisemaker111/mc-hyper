@@ -35,6 +35,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `gear` | Wears a chestplate through a hit and shoots a bow, into the ground and into a cow, throws splash potions, drinks a potion and milk, on both servers at once |
 | `mobs` | Splashes a penned cow with poison until it is down to half a heart, then with regeneration, on both servers |
 | `blows` | Takes a zombie's blow plain, strengthened and also weakened, and checks poison does nothing to it, on both servers |
+| `shield` | Swaps a shield into the other hand, blocks a zombie with it, takes a blow from behind and one with it lowered, swaps back, on both servers |
 | `survival` | Takes a zombie's hit on easy, normal and hard, has peaceful remove it, starves under the hunger effect and is fed again on peaceful, stands in fire, burns on after leaving, is put out by water and wades into lava, on both servers |
 | `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world |
 | `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, and compares every section's sky and block light |
@@ -60,7 +61,7 @@ bun oracle/replay.ts mobs ./mchyper-blood       # MC Hyper's answers to that fea
 
 The `mobs` round (796 ticks, 40 s of play) replays in 0.5 s, about 2.4 s with the server's start, on the Linux build host. It compares what the player was shown about itself, what the feature summoned and the blocks around it, ignoring ids and timing. A replayed client cannot react to MC Hyper, and health between two beats can differ by a tick, so it is the loop to edit against; the live round still decides.
 
-It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks.
+It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks; the other hand raises shields and holds arrows but does not place, eat or throw; an axe does not knock a shield down and a blocked attacker is not pushed back.
 
 ### Books
 
@@ -138,6 +139,7 @@ On 25 December 2026, `--java`: 42 of 80 enable cleanly, 12 enable with errors, 2
   - `login.blood`, `conn_state.blood` — the phases before play, and what is held for each connection.
   - `replay.blood` — `--replay <trace> --replay-out <file>`: feeds a recorded client's packets and commands to the server in memory and writes what it answers; teleport and entity ids are swapped for this server's, keep-alives are answered as they come, nothing is saved.
   - `armor.blood` — the four worn slots: putting pieces on, armour and Protection against hits, wear, shift-clicks in the player's own window and `/damage`.
+  - `shield.blood` — the other hand: swapping hands (also in the inventory window, shift-clicking a shield in, saved as stock's slot -106, shown to others, arrows there used first), and a raised shield stopping melee, arrows and creeper blasts from the front, taking the wear stock does.
   - `lectern.blood` — a book put on a lectern, read a page at a time, taken back and saved with its page.
   - `wire_slot.blood` — the item stack a client sends, with its custom name, enchantments, wear and potion.
   - `end_boss.blood` — full Vanilla 1.21.1 Ender Dragon boss fight (`BossEvent 0x0A` purple boss bar, 10 End Crystals atop real `blood-worldgen` Phase 3 obsidian pillars with `SetEntityData 0x58` healing beams, crystal destruction feedback damage, circling/perching flight AI, Dragon defeat `200 -> 0 HP` awarding 12,000 XP via `AddExperienceOrb 0x02` + `SetExperience 0x5C`, activating the central bedrock exit portal back to Overworld, and placing `minecraft:dragon_egg` at `(0, 67, 0)` persisted to `DIM1/region/*.mca`).
