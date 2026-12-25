@@ -1049,6 +1049,39 @@ public class StockClient {
         command("difficulty peaceful");
         check(until(5000, () -> food >= 6), "peaceful fills the food bar again: " + food);
         dumpLines.add("fed peaceful " + (food >= 6));
+
+        command("difficulty normal");
+        give("instant_health 1 4");
+        check(until(3000, () -> health == 20), "healed to " + health);
+        int fx = origin.getX() + 3, fy = origin.getY(), fz = origin.getZ() + 3;
+        command("setblock " + fx + " " + fy + " " + fz + " minecraft:fire");
+        command("tp " + NAME + " " + (fx + 0.5) + " " + fy + " " + (fz + 0.5));
+        check(until(3000, () -> health < 20), "fire burns");
+        dumpLines.add("fire first " + (20 - health));
+        pump(1500);
+        command("tp " + NAME + " " + (origin.getX() + 0.5) + " " + fy + " " + (origin.getZ() + 0.5));
+        pump(700);
+        float left = health;
+        check(until(3000, () -> health < left), "still alight after stepping out: " + left + " -> " + health);
+        dumpLines.add("fire after-leaving " + (left - health));
+        // Water in a hole in the stage: walking into it puts the player out.
+        command("setblock " + (fx - 6) + " " + (fy - 2) + " " + fz + " minecraft:stone");
+        command("setblock " + (fx - 6) + " " + (fy - 1) + " " + fz + " minecraft:water");
+        command("tp " + NAME + " " + (fx - 5.5) + " " + (fy - 1) + " " + (fz + 0.5));
+        pump(700);
+        float wet = health;
+        pump(1500);
+        check(health >= wet, "water puts the fire out: " + wet + " -> " + health);
+        dumpLines.add("fire in-water " + (health >= wet));
+        command("difficulty peaceful");
+        check(until(20000, () -> health == 20), "healed to " + health);
+        command("difficulty normal");
+        command("setblock " + fx + " " + (fy - 2) + " " + fz + " minecraft:stone");
+        command("setblock " + fx + " " + (fy - 1) + " " + fz + " minecraft:lava");
+        command("tp " + NAME + " " + (fx + 0.5) + " " + (fy - 1) + " " + (fz + 0.5));
+        check(until(3000, () -> health < 20), "lava burns");
+        dumpLines.add("lava first " + (20 - health));
+        command("tp " + NAME + " " + (fx - 5.5) + " " + (fy - 1) + " " + (fz + 0.5));
     }
 
     static void give(String effect) throws Exception {

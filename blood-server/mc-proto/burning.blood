@@ -1,0 +1,81 @@
+/// Players in fire and lava: what it does to them, how long they stay alight after leaving, what
+/// puts them out, and the flames everyone sees.
+///
+/// @derived net/minecraft/world/entity/Entity.baseTick
+namespace mc_proto
+
+pub const DAMAGE_TYPE_IN_FIRE: i32 = 20
+pub const DAMAGE_TYPE_ON_FIRE: i32 = 29
+priv const EFFECT_FIRE_RESISTANCE: i32 = 11
+/// A player stands in fire this many ticks before catching.
+pub const FIRE_IMMUNE_TICKS: i32 = 20
+
+/// What a player's body is touching this tick: lava, water, and the worst fire.
+///
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+priv fn touching(host: WorldHost, conn: ConnState) -> (bool, bool, f32) {
+    let height: f64 = if conn.sneaking { 1.5 } else { 1.8 }
+    let lava = false
+    let water = false
+    let fire: f32 = 0.0f32
+    for bx in floor_f64_i32(conn.x - 0.2999)..(floor_f64_i32(conn.x + 0.2999) + 1) {
+        for by in floor_f64_i32(conn.y + 0.001)..(floor_f64_i32(conn.y + height - 0.001) + 1) {
+            for bz in floor_f64_i32(conn.z - 0.2999)..(floor_f64_i32(conn.z + 0.2999) + 1) {
+                let at = mc_world.BlockPos { x: bx, y: by, z: bz }
+                let state: u16 = host.get_block_in_dim(conn.dimension, at) catch { _ => mc_world.AIR_STATE }
+                if mc_world.is_lava_state(state) { lava = true }
+                if mc_world.is_water_state(state) { water = true }
+                if state == mc_world.SOUL_FIRE_STATE {
+                    fire = 2.0f32
+                } else if mc_world.is_fire_state(state) && fire < 1.0f32 {
+                    fire = 1.0f32
+                }
+            }
+        }
+    }
+    (lava, water, fire)
+}
+
+/// Fire and lava hurt only a player who can burn, and not when `fireDamage` is off.
+///
+/// @derived net/minecraft/world/entity/Entity.isInvulnerableTo
+priv fn burn(mut slots: Vec<SessionSlot>, si: u64, amount: f32, kind: i32, death: str, harmful: bool) {
+    if !harmful || effect_level(slots[si].conn, EFFECT_FIRE_RESISTANCE) > 0 { return }
+    let _died: bool = apply_damage_to_player(mut slots, si, amount, kind, 0, death)
+}
+
+/// One tick of burning for every player who can be hurt.
+///
+/// @derived net/minecraft/world/entity/Entity.lavaHurt
+/// @derived net/minecraft/world/level/block/BaseFireBlock.entityInside
+pub fn step_burning(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    let harmful: bool = host.rules.is_on("fireDamage")
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        if slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead {
+            slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
+        } else {
+            let (lava, water, fire) = touching(host, slots[si].conn)
+            if slots[si].conn.fire_ticks > 0 {
+                if slots[si].conn.fire_ticks % 20 == 0 && !lava {
+                    burn(mut slots, si, 1.0f32, DAMAGE_TYPE_ON_FIRE, "burned to death", harmful)
+                }
+                slots[si].conn.fire_ticks -= 1
+            }
+            if lava {
+                if slots[si].conn.fire_ticks < 300 { slots[si].conn.fire_ticks = 300 }
+                burn(mut slots, si, 4.0f32, DAMAGE_TYPE_LAVA, "tried to swim in lava", harmful)
+            }
+            if fire > 0.0f32 {
+                slots[si].conn.fire_ticks += 1
+                if slots[si].conn.fire_ticks == 0 { slots[si].conn.fire_ticks = 160 }
+                burn(mut slots, si, fire, DAMAGE_TYPE_IN_FIRE, "went up in flames", harmful)
+            }
+            if water && !lava {
+                slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
+            } else if fire == 0.0f32 && !lava && slots[si].conn.fire_ticks <= 0 {
+                slots[si].conn.fire_ticks = 0 - FIRE_IMMUNE_TICKS
+            }
+        }
+    }
+}

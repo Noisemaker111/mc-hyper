@@ -69,15 +69,15 @@ priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// The shared-flags byte and the pose, both of which sneaking changes.
+/// The shared-flags byte, which fire and sneaking set, and the pose sneaking changes.
 ///
 /// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
-priv fn pose_packet(eid: i32, sneaking: bool) -> Vec<u8> {
+priv fn pose_packet(eid: i32, sneaking: bool, burning: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
     write_varint(mut out, eid)
     out.push_byte(0u8)
     write_varint(mut out, 0)
-    out.push_byte(if sneaking { 2u8 } else { 0u8 })
+    out.push_byte((if sneaking { 2u8 } else { 0u8 }) | (if burning { 1u8 } else { 0u8 }))
     out.push_byte(6u8)
     write_varint(mut out, 21)
     write_varint(mut out, if sneaking { 5 } else { 0 })
@@ -109,10 +109,15 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
             send_to_watchers(mut slots, eid, S2C_SET_EQUIPMENT, pkt.view_of())
         }
         let sneaking: bool = slots[i].conn.sneaking
-        if sneaking != slots[i].conn.shown_sneaking {
+        let burning: bool = slots[i].conn.fire_ticks > 0
+        if sneaking != slots[i].conn.shown_sneaking || burning != slots[i].conn.shown_burning {
+            let lit: bool = burning != slots[i].conn.shown_burning
             slots[i].conn.shown_sneaking = sneaking
-            let pkt = pose_packet(eid, sneaking)
+            slots[i].conn.shown_burning = burning
+            let pkt = pose_packet(eid, sneaking, burning)
             send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
+            // A player draws their own flames from the same flags.
+            if lit { send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of()) }
         }
     }
 }
@@ -128,8 +133,8 @@ pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, b
         let pkt = equipment_packet(slots[target].conn, books)
         send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
     }
-    if slots[target].conn.sneaking {
-        let pkt = pose_packet(slots[target].conn.entity_id, true)
+    if slots[target].conn.sneaking || slots[target].conn.shown_burning {
+        let pkt = pose_packet(slots[target].conn.entity_id, slots[target].conn.sneaking, slots[target].conn.shown_burning)
         send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
     }
 }

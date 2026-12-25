@@ -330,7 +330,7 @@ async function survival() {
     await server.stop();
     return ok;
   });
-  compare("difficulty and hunger, MC Hyper against stock", "survival-ours.txt", "survival-stock.txt", () => 2, false, /^(difficulty|hit|starve|fed) /);
+  compare("difficulty, hunger and burning, MC Hyper against stock", "survival-ours.txt", "survival-stock.txt", () => 2, false, /^(difficulty|hit|starve|fed|fire|lava) /);
 }
 
 // Ground nobody has stored: MC Hyper builds a village there, then stock opens the world it saved.
