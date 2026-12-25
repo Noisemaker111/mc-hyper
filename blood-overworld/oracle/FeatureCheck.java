@@ -120,7 +120,8 @@ public class FeatureCheck {
                 case "getLevel": return null;
                 case "getBrightness": return v[0] == LightLayer.SKY ? 15 : 0;
                 case "getRawBrightness": return 15;
-                case "levelEvent", "gameEvent": return null;
+                case "levelEvent", "gameEvent", "playSound": return null;
+                case "getEntities", "getEntitiesOfClass": return List.of();
                 case "isClientSide": return false;
                 default:
                     if (m.isDefault()) return InvocationHandler.invokeDefault(me, m, v);

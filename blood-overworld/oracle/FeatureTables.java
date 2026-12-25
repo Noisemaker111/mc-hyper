@@ -441,6 +441,7 @@ public final class FeatureTables {
                 return put(36, num(c, "floorToCeilingSearchRange"), r.getMinValue(), r.getMaxValue(), fraction(get(c, "heightScale")), real((Float) get(c, "maxColumnRadiusToCaveHeightRatio")), fraction(get(c, "stalactiteBluntness")), fraction(get(c, "stalagmiteBluntness")),
                     fraction(get(c, "windSpeed")), num(c, "minRadiusForWind"), real((Float) get(c, "minBluntnessForWind")));
             }
+            case "sculk_patch": return put(38, num(c, "chargeCount"), num(c, "amountPerCharge"), num(c, "spreadAttempts"), num(c, "growthRounds"), num(c, "spreadRounds"), number(get(c, "extraRareGrowths")), real((Float) get(c, "catalystChance")));
             case "pointed_dripstone": return put(37, real((Float) get(c, "chanceOfTallerDripstone")), real((Float) get(c, "chanceOfDirectionalSpread")), real((Float) get(c, "chanceOfSpreadRadius2")), real((Float) get(c, "chanceOfSpreadRadius3")));
             default: throw new Unported(n);
         }
@@ -603,6 +604,13 @@ public final class FeatureTables {
         set("SET_DRIP_ENDS", "What ends a room for great dripstone.", set(s -> s.is(Blocks.DRIPSTONE_BLOCK) || drips.contains(s.getBlock()) || s.is(Blocks.LAVA)));
         set("SET_NO_POOL", "What no pool among dripstone takes the place of.", set(s -> s.is(Blocks.WATER) || s.is(Blocks.DRIPSTONE_BLOCK) || s.is(Blocks.POINTED_DRIPSTONE)));
         set("SET_POOL_SIDE", "What can be beside such a pool.", set(s -> stone.contains(s.getBlock()) || s.getFluidState().is(Fluids.WATER) || s.getFluidState().is(Fluids.FLOWING_WATER)));
+        Set<Block> eats = tag(net.minecraft.tags.BlockTags.SCULK_REPLACEABLE_WORLD_GEN), food = tag(net.minecraft.tags.BlockTags.SCULK_REPLACEABLE), fire = tag(net.minecraft.tags.BlockTags.FIRE);
+        set("SET_FULL_SHAPE", "Blocks that fill their whole place to walk on.", set(s -> s.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)));
+        set("SET_SCULK_EATS", "What sculk takes the place of as the world is made.", set(s -> eats.contains(s.getBlock())));
+        set("SET_SCULK_FOOD", "What it takes the place of later.", set(s -> food.contains(s.getBlock())));
+        set("SET_SCULK_GROWTH", "Sculk sensors and shriekers.", set(s -> s.is(Blocks.SCULK_SENSOR) || s.is(Blocks.SCULK_SHRIEKER)));
+        set("SET_NO_VEIN", "What a sculk vein does not cling to.", set(s -> s.is(Blocks.SCULK) || s.is(Blocks.SCULK_CATALYST) || s.is(Blocks.MOVING_PISTON)));
+        set("SET_VEIN_ROOM", "What a sculk vein takes the place of.", set(s -> (s.getFluidState().isEmpty() || s.getFluidState().is(Fluids.WATER)) && !fire.contains(s.getBlock()) && (s.canBeReplaced() || s.isAir() || s.is(Blocks.SCULK_VEIN) || s.is(Blocks.WATER) && s.getFluidState().isSource())));
         List<String> hold = new ArrayList<>(), firm = new ArrayList<>();
         for (Direction d : Direction.values()) { hold.add("" + holds(d)); firm.add("" + sturdy(d)); }
         ClimateTables.array("SET_HOLDS", "u64", "Blocks something can cling to, for each of their faces: down, up, north, south, west, east.", hold);
@@ -658,6 +666,18 @@ public final class FeatureTables {
         for (Direction d : new Direction[]{Direction.DOWN, Direction.UP}) for (DripstoneThickness t : DripstoneThickness.values()) for (boolean w : new boolean[]{false, true}) drip.add("" + id(Blocks.POINTED_DRIPSTONE.defaultBlockState().setValue(PointedDripstoneBlock.TIP_DIRECTION, d).setValue(PointedDripstoneBlock.THICKNESS, t).setValue(PointedDripstoneBlock.WATERLOGGED, w)));
         if (!Arrays.toString(DripstoneThickness.values()).equals("[tip_merge, tip, frustum, middle, base]")) throw new IllegalStateException("points " + Arrays.toString(DripstoneThickness.values()));
         ClimateTables.array("DRIPS", "u16", "Pointed dripstone, down then up: where two meet, a tip, under it, the middle and the base, each dry then in water.", drip);
+        for (Block b : BuiltInRegistries.BLOCK) if (b instanceof SculkBehaviour && b != Blocks.SCULK && b != Blocks.SCULK_VEIN) throw new IllegalStateException("sculk " + b);
+        BlockState thread = Blocks.SCULK_VEIN.getStateDefinition().getPossibleStates().get(0);
+        for (BlockState s : Blocks.SCULK_VEIN.getStateDefinition().getPossibleStates()) {
+            int bits = 0;
+            for (BooleanProperty q : List.of(BlockStateProperties.DOWN, BlockStateProperties.EAST, BlockStateProperties.NORTH, BlockStateProperties.SOUTH, BlockStateProperties.UP, BlockStateProperties.WATERLOGGED, BlockStateProperties.WEST)) bits = bits * 2 + (s.getValue(q) ? 0 : 1);
+            if (id(s) != id(thread) + bits) throw new IllegalStateException("sculk vein " + s);
+        }
+        state("SCULK", "Sculk.", Blocks.SCULK.defaultBlockState());
+        state("SCULK_VEIN", "The first sculk vein; its faces are as glow lichen's.", thread);
+        state("SCULK_CATALYST", "A sculk catalyst.", Blocks.SCULK_CATALYST.defaultBlockState());
+        BlockState hears = Blocks.SCULK_SENSOR.defaultBlockState(), cries = Blocks.SCULK_SHRIEKER.defaultBlockState().setValue(SculkShriekerBlock.CAN_SUMMON, true);
+        ClimateTables.array("SCULK_GROWTHS", "u16", "A sculk sensor and a shrieker that summons, each dry then in water.", List.of("" + id(hears), "" + id(hears.setValue(BlockStateProperties.WATERLOGGED, true)), "" + id(cries), "" + id(cries.setValue(BlockStateProperties.WATERLOGGED, true))));
         List<String> chests = new ArrayList<>();
         for (Direction d : new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST}) chests.add("" + id(Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, d)));
         ClimateTables.array("CHESTS", "u16", "A chest facing north, east, south, west.", chests);
