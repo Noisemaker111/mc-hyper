@@ -1,0 +1,135 @@
+/// The lectern: a book is put on it, read a page at a time by anyone who opens it, and taken back.
+///
+/// @derived net/minecraft/world/level/block/LecternBlock.useWithoutItem
+namespace mc_proto
+
+pub const CONTAINER_LECTERN: u8 = 13u8
+priv const MENU_TYPE_LECTERN: i32 = 17
+/// The sixteen states run facing, then `has_book` (true first), then `powered`.
+priv const LECTERN_FIRST: u16 = 18450u16
+priv const LECTERN_LAST: u16 = 18465u16
+
+/// @derived net/minecraft/world/level/block/LecternBlock.createBlockStateDefinition
+priv fn is_lectern(state: u16) -> bool { state >= LECTERN_FIRST && state <= LECTERN_LAST }
+
+/// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.getPageCount
+priv fn page_count(books: BookStore, book: ItemStack) -> i32 { content(books, book.data).pages.len().to_u32().to_i32() }
+
+/// Puts the held book on an empty lectern, or opens the one that lies there.
+///
+/// @derived net/minecraft/world/item/WrittenBookItem.useOn
+pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+    if !is_lectern(state) { return false }
+    if (state - LECTERN_FIRST) % 4u16 < 2u16 {
+        open_lectern(mut slots, actor_idx, pos, sequence, mut host)
+        return true
+    }
+    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if hs >= slots[actor_idx].conn.hotbar.len() { return false }
+    let held: ItemStack = slots[actor_idx].conn.hotbar[hs]
+    if held.is_empty() { return false }
+    let name: str = item_name_1211(held.item_id)
+    if name != "writable_book" && name != "written_book" { return false }
+
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let next: u16 = worldgen.state_with_prop_1211(state, "has_book", "true")
+    if (try host.set_block_in_dim(dim, pos, next)) is .Err(_) { return true }
+    host.swap_dim(dim)
+    let at: u64 = host.block_entities.ensure_at(pos, BlockEntityKind.Lectern)
+    host.block_entities.entries[at].slots[0] = ItemStack { item_id: held.item_id, count: 1, data: held.data }
+    host.block_entities.entries[at].page = 0
+    host.block_entities.entries[at].dirty_save = true
+    host.swap_dim(dim)
+    host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
+    if slots[actor_idx].conn.game_mode != 1 {
+        slots[actor_idx].conn.hotbar[hs].count -= 1
+        if slots[actor_idx].conn.hotbar[hs].count <= 0 { slots[actor_idx].conn.hotbar[hs] = ItemStack.empty() }
+        sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
+    }
+    broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
+    true
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.openMenu
+priv fn open_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, sequence: i32, mut host: WorldHost) {
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    let wid: u8 = next_window(mut slots[actor_idx].conn)
+    slots[actor_idx].conn.open_window_id = wid
+    slots[actor_idx].conn.open_container_pos = pos
+    slots[actor_idx].conn.open_container_kind = CONTAINER_LECTERN
+    let open = encode_open_screen(wid.to_i32(), MENU_TYPE_LECTERN, "Lectern")
+    send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open.view_of())
+    send_lectern(mut slots[actor_idx].conn, mut host)
+}
+
+/// The book and the page it lies open at.
+///
+/// @derived net/minecraft/world/inventory/LecternMenu.<init>
+priv fn send_lectern(mut conn: ConnState, mut host: WorldHost) {
+    let dim: u8 = conn.dimension
+    let book: ItemStack = ItemStack.empty()
+    let page: i32 = 0
+    host.swap_dim(dim)
+    if host.block_entities.get_index(conn.open_container_pos) is .Some(at) && host.block_entities.entries[at].kind == .Lectern {
+        book = host.block_entities.entries[at].slots[0]
+        page = host.block_entities.entries[at].page
+    }
+    host.swap_dim(dim)
+    conn.inv_state_id += 1
+    let wid: u8 = conn.open_window_id
+    let pkt = encode_container_set_content(wid, conn.inv_state_id, [book], conn.carried, host.books)
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+    let data = encode_container_set_data(wid, 0i16, page.to_i16())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, data.view_of())
+}
+
+/// The screen's buttons: 1 turns back, 2 forward, 3 takes the book, and 100 up jumps to a page.
+///
+/// @derived net/minecraft/world/inventory/LecternMenu.clickMenuButton
+pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, mut host: WorldHost) {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let pos: mc_world.BlockPos = slots[actor_idx].conn.open_container_pos
+    host.swap_dim(dim)
+    let found: Option<u64> = host.block_entities.get_index(pos)
+    let taken: ItemStack = ItemStack.empty()
+    if found is .Some(at) && host.block_entities.entries[at].kind == .Lectern && !host.block_entities.entries[at].slots[0].is_empty() {
+        if button == 3u8 {
+            taken = host.block_entities.entries[at].slots[0]
+            host.block_entities.entries[at].slots[0] = ItemStack.empty()
+            host.block_entities.entries[at].page = 0
+        } else {
+            let page: i32 = host.block_entities.entries[at].page
+            let wanted: i32 = if button == 1u8 { page - 1 } else if button == 2u8 { page + 1 } else if button >= 100u8 { button.to_i32() - 100 } else { page }
+            let pages: i32 = page_count(host.books, host.block_entities.entries[at].slots[0])
+            host.block_entities.entries[at].page = std.num.max(0, std.num.min(wanted, pages - 1))
+        }
+        host.block_entities.entries[at].dirty_save = true
+    }
+    host.swap_dim(dim)
+    host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
+    if !taken.is_empty() {
+        let state: u16 = if (try host.get_block_in_dim(dim, pos)) is .Ok(s) { s } else { 0u16 }
+        let next: u16 = worldgen.state_with_prop_1211(state, "has_book", "false")
+        if is_lectern(state) && (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) { broadcast_block_update_in_dim(mut slots, dim, pos, next) }
+        let (added, _) = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, taken)
+        if added == 0 {
+            host.drops.spawn_stack(taken, slots[actor_idx].conn.x, slots[actor_idx].conn.y + 0.5, slots[actor_idx].conn.z)
+            host.drops.items[host.drops.items.len() - 1u64].dimension = dim
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+        }
+    }
+    // Everyone reading it sees the turned page; a lectern with no book closes on them.
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.open_container_kind != CONTAINER_LECTERN || slots[i].conn.dimension != dim || slots[i].conn.open_container_pos != pos { continue }
+        if taken.is_empty() {
+            send_lectern(mut slots[i].conn, mut host)
+        } else {
+            let shut: Vec<u8> = [slots[i].conn.open_window_id]
+            send_packet(mut slots[i].conn, S2C_CONTAINER_CLOSE, shut.view_of())
+            slots[i].conn.open_window_id = 0u8
+            slots[i].conn.open_container_kind = CONTAINER_NONE
+            sync_container_window(mut slots[i].conn, 0u8, host.books)
+        }
+    }
+}

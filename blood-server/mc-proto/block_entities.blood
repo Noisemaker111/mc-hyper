@@ -38,6 +38,7 @@ pub enum BlockEntityKind {
     Barrel,
     ShulkerBox,
     Crafter,
+    Lectern,
 }
 
 pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
@@ -55,6 +56,7 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Barrel => "minecraft:barrel",
         .ShulkerBox => "minecraft:shulker_box",
         .Crafter => "minecraft:crafter",
+        .Lectern => "minecraft:lectern",
     }
 }
 
@@ -65,6 +67,7 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:barrel" => .Some(.Barrel),
         "minecraft:shulker_box" => .Some(.ShulkerBox),
         "minecraft:crafter" => .Some(.Crafter),
+        "minecraft:lectern" => .Some(.Lectern),
         "minecraft:furnace" => .Some(.Furnace),
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
         "minecraft:smoker" => .Some(.Smoker),
@@ -132,6 +135,8 @@ pub struct LiveBlockEntity {
     pub burn_duration: i16
     pub cook_time: i16
     pub cook_time_total: i16
+    /// The page a lectern's book lies open at.
+    pub page: i32 = 0
     pub transfer_cooldown: i32
     pub loot_table: str
     pub loot_table_seed: i64
@@ -157,6 +162,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .Sign => 0u64,
         .TrappedChest | .Barrel | .ShulkerBox => CHEST_SLOT_COUNT,
         .Crafter => DISPENSER_SLOT_COUNT,
+        .Lectern => 1u64,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
     for _ in 0u64..n_slots {
@@ -282,6 +288,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
         be.burn_time = dbe.burn_time
         be.burn_duration = if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
         be.cook_time = dbe.cook_time
+        be.page = dbe.page
         be.cook_time_total = if dbe.cook_time_total > 0i16 { dbe.cook_time_total } else { furnace_cook_total_ticks(kind) }
         be.transfer_cooldown = dbe.transfer_cooldown
         be.loot_table = dbe.loot_table.clone()
@@ -340,12 +347,13 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
         loot_table_seed: be.loot_table_seed,
         front_lines: move lines,
         removed: be.removed,
+        page: be.page,
     }
 }
 
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
 priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
-    let out = "${r.id} ${r.burn_time} ${r.cook_time} ${r.cook_time_total} ${r.transfer_cooldown} ${r.loot_table} ${r.loot_table_seed} ${r.removed}"
+    let out = "${r.id} ${r.page} ${r.burn_time} ${r.cook_time} ${r.cook_time_total} ${r.transfer_cooldown} ${r.loot_table} ${r.loot_table_seed} ${r.removed}"
     for line in r.front_lines.view_of() {
         out.push("\n")
         out.push(line)

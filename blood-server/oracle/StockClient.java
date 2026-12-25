@@ -45,6 +45,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.LecternBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -1195,6 +1196,41 @@ public class StockClient {
             }
         }
 
+        // A lectern takes a written-in book, turns its pages, gives it back and keeps it.
+        command("give " + NAME + " minecraft:lectern 1");
+        command("give " + NAME + " minecraft:writable_book 1");
+        pump(500);
+        BlockPos lectern = floorAt(origin, 6, -2).above();
+        beside(lectern);
+        if (place(Items.LECTERN, lectern.below()) && hotbarWith(Items.WRITABLE_BOOK) >= 0) {
+            int slot = hotbarWith(Items.WRITABLE_BOOK);
+            hold(slot);
+            play(new ServerboundEditBookPacket(slot, List.of("one", "two", "three"), Optional.empty()));
+            pump(500);
+            String book = describe(inventory[36 + slot]);
+            useOn(lectern, Direction.UP);
+            check(block(lectern).getValue(LecternBlock.HAS_BOOK) && inventory[36 + slot].isEmpty(), "the lectern takes the book: " + describe(block(lectern)));
+            if (open(lectern, MenuType.LECTERN)) {
+                check(describe(window.slots[0]).equals(book), "it shows the written pages: " + describe(window.slots[0]));
+                play(new ServerboundContainerButtonClickPacket(window.id, 2));
+                check(until(3000, () -> window != null && window.data.getOrDefault(0, -1) == 1), "the page turns");
+                play(new ServerboundContainerButtonClickPacket(window.id, 3));
+                check(until(3000, () -> !block(lectern).getValue(LecternBlock.HAS_BOOK)
+                        && Arrays.stream(inventory, 9, 45).anyMatch(i -> describe(i).equals(book))), "taking the book gives it back unchanged");
+                closeWindow();
+            }
+            int again = hotbarWith(Items.WRITABLE_BOOK);
+            if (again >= 0) {
+                hold(again);
+                useOn(lectern, Direction.UP);
+                if (open(lectern, MenuType.LECTERN)) {
+                    play(new ServerboundContainerButtonClickPacket(window.id, 102));
+                    check(until(3000, () -> window != null && window.data.getOrDefault(0, -1) == 2), "a page is jumped to");
+                    closeWindow();
+                }
+            }
+        }
+
         String summoned = command("summon minecraft:villager " + (origin.getX() + 6.5) + " " + origin.getY() + " " + (origin.getZ() + 3.5)
                 + " {NoAI:1b,VillagerData:{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"}}");
         pump(1500);
@@ -1258,6 +1294,15 @@ public class StockClient {
             dumpWindow("furnace", 3);
             closeWindow();
         }
+        dumpLectern(lectern);
+    }
+
+    static void dumpLectern(BlockPos at) throws Exception {
+        if (!open(at, MenuType.LECTERN)) return;
+        pump(300);
+        dumpLines.add("lectern 0 " + describe(window.slots[0]));
+        dumpLines.add("lectern page " + window.data.getOrDefault(0, -1));
+        closeWindow();
     }
 
     // ---- commands and game rules -------------------------------------------------------------
@@ -1388,6 +1433,7 @@ public class StockClient {
             dumpWindow("furnace", 3);
             closeWindow();
         }
+        dumpLectern(floorAt(origin, 6, -2));
     }
 
     static void dumpLight(BlockPos origin) {

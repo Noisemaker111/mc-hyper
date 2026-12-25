@@ -160,7 +160,7 @@ function describe(a = "-", b = "-") {
 
 const sectionKey = () => 5;
 const stateKey = (line: string) =>
-  /^(block|sign|light) /.test(line) ? 4 : /^(inventory|chest\w*|furnace) /.test(line) ? 2 : 1;
+  /^(block|sign|light) /.test(line) ? 4 : /^(inventory|chest\w*|furnace|lectern) /.test(line) ? 2 : 1;
 
 /** A dump without what only a freshly streamed chunk can be asked: its light, and where the rooms are. */
 function unlit(name: string) {

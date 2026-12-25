@@ -973,6 +973,8 @@ pub struct DiskBlockEntity {
     pub loot_table_seed: i64
     pub front_lines: Vec<str>
     pub removed: bool
+    /// The page a lectern's book lies open at.
+    pub page: i32 = 0
 }
 
 priv fn compound_short_or(c: anvil.NbtCompound, key: str, fallback: i16) -> i16 {
@@ -1007,7 +1009,7 @@ priv fn extract_sign_line_text(raw: str) -> str {
 }
 
 /// Block entities whose contents MC Hyper reads; every other one stays as its NBT.
-priv const BLOCK_ENTITY_IDS: str = "minecraft:chest minecraft:trapped_chest minecraft:barrel minecraft:shulker_box minecraft:crafter minecraft:furnace minecraft:blast_furnace minecraft:smoker minecraft:brewing_stand minecraft:hopper minecraft:dispenser minecraft:dropper minecraft:sign minecraft:hanging_sign"
+priv const BLOCK_ENTITY_IDS: str = "minecraft:chest minecraft:trapped_chest minecraft:barrel minecraft:shulker_box minecraft:crafter minecraft:furnace minecraft:blast_furnace minecraft:smoker minecraft:brewing_stand minecraft:hopper minecraft:dispenser minecraft:dropper minecraft:sign minecraft:hanging_sign minecraft:lectern"
 
 /// Decodes all supported Minecraft 1.21.1 block entities (`chest`, `furnace`,
 /// `blast_furnace`, `smoker`, `sign`) from a chunk's raw uncompressed NBT bytes.
@@ -1053,6 +1055,13 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
                     }
                 }
             }
+        }
+
+        // A lectern holds its one book beside `Items`.
+        if id_str == "minecraft:lectern" && bc.find_index("Book") is .Some(at) && bc.entries[at].tag is .Compound { compound: ic } {
+            let entry = DiskSlotItem { slot: 0u8, item_id_str: compound_str_or(ic, "id", ""), count: 1, data: anvil.NbtCompound.new() }
+            read_item_components(ic, mut entry)
+            items.push(move entry)
         }
 
         let burn_time: i16 = if id_str == "minecraft:brewing_stand" {
@@ -1110,6 +1119,7 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             loot_table_seed,
             front_lines: move front_lines,
             removed: false,
+            page: compound_int_or(bc, "Page", 0),
         })
     }
     out
@@ -1134,6 +1144,16 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
         ft.push("has_glowing_text", anvil.NbtTag.Byte { v: 0i8 })
         ft.push("messages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move msgs) })
         c.push("front_text", anvil.NbtTag.Compound { compound: move ft })
+    } else if be.id == "minecraft:lectern" {
+        if be.items.len() > 0u64 {
+            let it = be.items[0]
+            let book = anvil.NbtCompound.with_capacity(3u64)
+            book.push("id", anvil.NbtTag.String { v: it.item_id_str.clone() })
+            book.push("count", anvil.NbtTag.Int { v: 1 })
+            push_item_components(mut book, it)
+            c.push("Book", anvil.NbtTag.Compound { compound: move book })
+            c.push("Page", anvil.NbtTag.Int { v: be.page })
+        }
     } else if be.loot_table != "" {
         // Unopened Vanilla 1.21.1 loot chest: write LootTable + LootTableSeed (no Items yet)
         c.push("LootTable", anvil.NbtTag.String { v: be.loot_table.clone() })
