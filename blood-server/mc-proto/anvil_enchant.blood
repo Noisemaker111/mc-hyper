@@ -227,7 +227,7 @@ pub fn count_nearby_bookshelves(host: WorldHost, dim: u8, table_pos: mc_world.Bl
 
 /// What an anvil offers for its two inputs.
 pub struct AnvilOffer {
-    pub out: Cell
+    pub out: ItemStack
     /// Levels it asks for.
     pub cost: i32 = 0
     /// Units of repair material it takes; 0 takes the whole right-hand stack.
@@ -238,44 +238,46 @@ pub struct AnvilOffer {
 /// takes a custom name off.
 ///
 /// @derived net/minecraft/world/inventory/AnvilMenu.createResult
-pub fn anvil_offer(left: Cell, right: Cell, rename: str, creative: bool) -> AnvilOffer {
-    let nothing = AnvilOffer { out: empty_cell() }
-    if left.stack.is_empty() { return nothing }
-    let out = copy_cell(left)
+pub fn anvil_offer(left: ItemStack, right: ItemStack, rename: i32, creative: bool) -> AnvilOffer {
+    let nothing = AnvilOffer { out: ItemStack.empty() }
+    if left.is_empty() { return nothing }
+    let out: ItemStack = left
+    let have_enchants = enchant_list(left.data)
+    let offered = enchant_list(right.data)
     let cost: i32 = 0
     let renaming: i32 = 0
     let units: i32 = 0
-    let max: i32 = max_damage(left.stack.item_id)
-    if !right.stack.is_empty() && max > 0 && repairs_with(left.stack.item_id, right.stack.item_id) {
+    let max: i32 = max_damage(left.item_id)
+    if !right.is_empty() && max > 0 && repairs_with(left.item_id, right.item_id) {
         // Each unit of material mends up to a quarter.
-        let mend: i32 = std.num.min(out.stack.data.damage, max / 4)
+        let mend: i32 = std.num.min(out.data.damage, max / 4)
         if mend <= 0 { return nothing }
-        while mend > 0 && units < right.stack.count {
-            out.stack.data.damage -= mend
+        while mend > 0 && units < right.count {
+            out.data.damage -= mend
             cost += 1
             units += 1
-            mend = std.num.min(out.stack.data.damage, max / 4)
+            mend = std.num.min(out.data.damage, max / 4)
         }
-    } else if !right.stack.is_empty() {
-        let book: bool = right.stack.item_id == ITEM_ENCHANTED_BOOK && !right.enchants.is_empty()
-        if !book && (right.stack.item_id != left.stack.item_id || max == 0) { return nothing }
+    } else if !right.is_empty() {
+        let book: bool = right.item_id == ITEM_ENCHANTED_BOOK && !offered.is_empty()
+        if !book && (right.item_id != left.item_id || max == 0) { return nothing }
         if !book {
-            let mended: i32 = merged_damage(left.stack.item_id, left.stack.data.damage, right.stack.data.damage, 12)
-            if mended < out.stack.data.damage {
-                out.stack.data.damage = mended
+            let mended: i32 = merged_damage(left.item_id, left.data.damage, right.data.damage, 12)
+            if mended < out.data.damage {
+                out.data.damage = mended
                 cost += 2
             }
         }
         let fitted: bool = false
         let refused: bool = false
-        for e in right.enchants.view_of() {
+        for e in offered.view_of() {
             let have: i32 = 0
-            for h in out.enchants.view_of() {
+            for h in have_enchants.view_of() {
                 if h.id == e.id { have = h.level }
             }
             let level: i32 = if have == e.level { e.level + 1 } else { std.num.max(e.level, have) }
-            let fits: bool = creative || left.stack.item_id == ITEM_ENCHANTED_BOOK || supports(e.id, left.stack.item_id)
-            for h in out.enchants.view_of() {
+            let fits: bool = creative || left.item_id == ITEM_ENCHANTED_BOOK || supports(e.id, left.item_id)
+            for h in have_enchants.view_of() {
                 if h.id != e.id && !compatible(e.id, h.id) {
                     fits = false
                     cost += 1
@@ -289,38 +291,39 @@ pub fn anvil_offer(left: Cell, right: Cell, rename: str, creative: bool) -> Anvi
             let at: u64 = e.id.to_i64().to_u64()
             level = std.num.min(level, ENCH_MAX_LEVEL[at].to_i32())
             let placed: bool = false
-            for i in 0u64..out.enchants.len() {
-                if out.enchants[i].id == e.id {
-                    out.enchants[i].level = level
+            for i in 0u64..have_enchants.len() {
+                if have_enchants[i].id == e.id {
+                    have_enchants[i].level = level
                     placed = true
                 }
             }
-            if !placed { out.enchants.push(ItemEnchantment { id: e.id, level }) }
+            if !placed { have_enchants.push(ItemEnchantment { id: e.id, level }) }
             let each: i32 = ENCH_ANVIL_COST[at].to_i32()
             cost += (if book { std.num.max(1, each / 2) } else { each }) * level
-            if left.stack.count > 1 { cost = 40 }
+            if left.count > 1 { cost = 40 }
         }
         if refused && !fitted { return nothing }
     }
-    if !rename.trim().is_empty() {
-        if rename != left.name {
+    set_enchants(mut out.data, have_enchants.view_of())
+    if rename != 0 {
+        if rename != left.data.name {
             renaming = 1
             cost += 1
-            out.name = rename.clone()
+            out.data.name = rename
         }
-    } else if !left.name.is_empty() {
+    } else if left.data.name != 0 {
         renaming = 1
         cost += 1
-        out.name = ""
+        out.data.name = 0
     }
     if cost <= 0 { return nothing }
     // Work already done on either input is charged again. Renaming alone is never too dear.
-    let price: i32 = cost + left.stack.data.repair_cost + right.stack.data.repair_cost
+    let price: i32 = cost + left.data.repair_cost + right.data.repair_cost
     let only_named: bool = renaming == cost
     if only_named && price >= 40 { price = 39 }
-    if price >= 40 && !creative { return AnvilOffer { out: empty_cell(), cost: price } }
-    out.stack.data.repair_cost = std.num.max(out.stack.data.repair_cost, right.stack.data.repair_cost)
-    if !only_named { out.stack.data.repair_cost = out.stack.data.repair_cost * 2 + 1 }
+    if price >= 40 && !creative { return AnvilOffer { out: ItemStack.empty(), cost: price } }
+    out.data.repair_cost = std.num.max(out.data.repair_cost, right.data.repair_cost)
+    if !only_named { out.data.repair_cost = out.data.repair_cost * 2 + 1 }
     AnvilOffer { out, cost: price, units }
 }
 

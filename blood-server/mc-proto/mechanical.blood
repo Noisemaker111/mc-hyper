@@ -464,14 +464,15 @@ pub fn eval_piston_redstone_tick(
 // 2. Vanilla 1.21.1 Dispensers & Droppers (rising redstone edge)
 // ---------------------------------------------------------------------------
 
-/// Inserts 1 item of `item_id` into container block entity `dst_idx` respecting Vanilla slot rules.
+/// Inserts one of `from` into container block entity `dst_idx` respecting Vanilla slot rules.
 /// `from_side`: true if inserting horizontally (e.g. fuel slot of furnace), false if from top.
 pub fn try_insert_one_into_be(
     mut store: BlockEntityStore,
     dst_idx: u64,
-    item_id: i32,
+    from: ItemStack,
     from_side: bool,
 ) -> bool {
+    let item_id: i32 = from.item_id
     if dst_idx >= store.entries.len() || store.entries[dst_idx].removed || item_id <= 0 {
         return false
     }
@@ -510,6 +511,7 @@ pub fn try_insert_one_into_be(
     for s in s_start..s_end {
         if s < store.entries[dst_idx].slots.len()
             && store.entries[dst_idx].slots[s].item_id == item_id
+            && store.entries[dst_idx].slots[s].data == from.data
             && store.entries[dst_idx].slots[s].count < max_st
         {
             store.entries[dst_idx].slots[s].count += 1
@@ -520,7 +522,7 @@ pub fn try_insert_one_into_be(
     // Otherwise fill first empty slot
     for s in s_start..s_end {
         if s < store.entries[dst_idx].slots.len() && store.entries[dst_idx].slots[s].is_empty() {
-            store.entries[dst_idx].slots[s] = ItemStack { item_id, count: 1 }
+            store.entries[dst_idx].slots[s] = ItemStack { item_id, count: 1, data: from.data }
             store.entries[dst_idx].dirty_save = true
             return true
         }
@@ -569,7 +571,9 @@ pub fn eval_dispenser_redstone_tick(
     }
 
     let cs: u64 = chosen_slot.to_u64()
-    let item_id: i32 = host.block_entities.entries[be_idx].slots[cs].item_id
+    let held: ItemStack = host.block_entities.entries[be_idx].slots[cs]
+    let item_id: i32 = held.item_id
+    let one: ItemStack = ItemStack { item_id, count: 1, data: held.data }
     let (dx, dy, dz) = six_way_delta(facing)
     let front_pos = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
     let fx: f64 = front_pos.x.to_f64() + 0.5
@@ -583,13 +587,13 @@ pub fn eval_dispenser_redstone_tick(
         if block_entity_kind_for_state(front_st) is .Some(fkind) && fkind != .Sign {
             let dst_idx: u64 = host.block_entities.ensure_at(front_pos, fkind)
             let from_side: bool = dy == 0
-            if try_insert_one_into_be(mut host.block_entities, dst_idx, item_id, from_side) {
+            if try_insert_one_into_be(mut host.block_entities, dst_idx, one, from_side) {
                 host.mark_chunk_dirty_save(front_pos.chunk_pos())
                 inserted = true
             }
         }
         if !inserted {
-            host.drops.spawn(item_id, 1, fx, fy, fz)
+            host.drops.spawn_stack(one, fx, fy, fz)
             host.entities_dirty = true
             broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
         }
@@ -643,7 +647,7 @@ pub fn eval_dispenser_redstone_tick(
                 return
             }
         } else {
-            host.drops.spawn(item_id, 1, fx, fy, fz)
+            host.drops.spawn_stack(one, fx, fy, fz)
             host.entities_dirty = true
             broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
         }
@@ -719,7 +723,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
                     if st.is_empty() {
                         continue
                     }
-                    if try_insert_one_into_be(mut host.block_entities, dst_idx, st.item_id, from_side) {
+                    if try_insert_one_into_be(mut host.block_entities, dst_idx, st, from_side) {
                         host.block_entities.entries[i].slots[s].count -= 1
                         if host.block_entities.entries[i].slots[s].count <= 0 {
                             host.block_entities.entries[i].slots[s] = ItemStack.empty()
@@ -753,7 +757,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
                     if st.is_empty() {
                         continue
                     }
-                    if try_insert_one_into_be(mut host.block_entities, i, st.item_id, false) {
+                    if try_insert_one_into_be(mut host.block_entities, i, st, false) {
                         host.block_entities.entries[src_idx].slots[s].count -= 1
                         if host.block_entities.entries[src_idx].slots[s].count <= 0 {
                             host.block_entities.entries[src_idx].slots[s] = ItemStack.empty()
@@ -782,7 +786,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
                 let min_y: f64 = hpos.y.to_f64() + 0.4
                 let max_y: f64 = hpos.y.to_f64() + 2.0
                 if d.x >= min_x && d.x <= max_x && d.z >= min_z && d.z <= max_z && d.y >= min_y && d.y <= max_y {
-                    if try_insert_one_into_be(mut host.block_entities, i, d.item_id, false) {
+                    if try_insert_one_into_be(mut host.block_entities, i, ItemStack { item_id: d.item_id, count: 1, data: d.data }, false) {
                         if d.count > 1 {
                             host.drops.items[di].count -= 1
                         } else {

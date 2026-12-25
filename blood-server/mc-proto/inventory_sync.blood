@@ -11,30 +11,7 @@ pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
     // The inventory window numbers the hotbar 36..44 and main storage 9..35.
     let window_slot: i16 = if slot_idx < HOTBAR_SLOTS { PLAYER_INV_HOTBAR_BASE + slot_idx.to_i16() } else { slot_idx.to_i16() }
     conn.inv_state_id += 1
-    let st = conn.hotbar[slot_idx]
-    let nm: str = if slot_idx < conn.item_custom_names.len() { conn.item_custom_names[slot_idx].clone() } else { "" }
-    let empty_e: Vec<ItemEnchantment> = []
-    let pkt = if slot_idx < conn.item_enchants.len() {
-        encode_container_set_slot_full(
-            0u8,
-            conn.inv_state_id,
-            window_slot,
-            st,
-            nm,
-            conn.item_enchants[slot_idx].view_of(),
-            books,
-        )
-    } else {
-        encode_container_set_slot_full(
-            0u8,
-            conn.inv_state_id,
-            window_slot,
-            st,
-            nm,
-            empty_e.view_of(),
-            books,
-        )
-    }
+    let pkt = encode_container_set_slot_stack(0u8, conn.inv_state_id, window_slot, conn.hotbar[slot_idx], books)
     send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
 }
 
@@ -53,37 +30,6 @@ pub fn sync_container_window(mut conn: ConnState, window_id: u8, books: BookStor
         conn.craft_grid.view_of(),
         window_id,
     )
-    if window_id == 0u8 {
-        let wnames = Vec.with_capacity<str>(wslots.len())
-        let wench = Vec.with_capacity<Vec<ItemEnchantment>>(wslots.len())
-        for _ in 0u64..9u64 {
-            wnames.push("")
-            wench.push([])
-        }
-        for i in 9u64..36u64 {
-            wnames.push(if i < conn.item_custom_names.len() { conn.item_custom_names[i].clone() } else { "" })
-            wench.push(if i < conn.item_enchants.len() { conn.item_enchants[i].clone() } else { [] })
-        }
-        for i in 0u64..9u64 {
-            wnames.push(if i < conn.item_custom_names.len() { conn.item_custom_names[i].clone() } else { "" })
-            wench.push(if i < conn.item_enchants.len() { conn.item_enchants[i].clone() } else { [] })
-        }
-        wnames.push("")
-        wench.push([])
-        let pkt = encode_container_set_content_full(
-            window_id,
-            conn.inv_state_id,
-            wslots.view_of(),
-            wnames.view_of(),
-            wench.view_of(),
-            conn.carried,
-            conn.carried_name,
-            conn.carried_enchants.view_of(),
-            books,
-        )
-        send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
-        return
-    }
     let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried, books)
     send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
 }

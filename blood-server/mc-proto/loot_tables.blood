@@ -62,7 +62,6 @@ priv fn roll_pool_into(
     min_rolls: i32,
     max_rolls: i32,
     mut out_stacks: Vec<ItemStack>,
-    mut out_enchants: Vec<Vec<ItemEnchantment>>,
 ) {
     if pool.len() == 0u64 {
         return
@@ -125,8 +124,9 @@ priv fn roll_pool_into(
                 }
             }
         }
-        out_stacks.push(ItemStack { item_id: chosen.item_id, count: clamped })
-        out_enchants.push(move enchs)
+        let stack: ItemStack = ItemStack { item_id: chosen.item_id, count: clamped }
+        set_enchants(mut stack.data, enchs.view_of())
+        out_stacks.push(stack)
     }
 }
 
@@ -143,17 +143,16 @@ pub fn normalize_loot_table_name(raw: str) -> str {
     }
 }
 
-/// Resolves an authentic Vanilla 1.21.1 loot table into concrete `(stacks, enchants)` lists.
+/// Resolves an authentic Vanilla 1.21.1 loot table into concrete stacks.
 pub fn roll_vanilla_1211_loot_table(
     raw_table: str,
     loot_seed: i64,
     pos: mc_world.BlockPos,
     world_seed: u64,
-) -> (Vec<ItemStack>, Vec<Vec<ItemEnchantment>>) {
+) -> Vec<ItemStack> {
     let table: str = normalize_loot_table_name(raw_table)
     let rng = LootRng.from_seed(loot_seed, pos, world_seed)
     let stacks: Vec<ItemStack> = []
-    let enchants: Vec<Vec<ItemEnchantment>> = []
 
     if table.starts_with("minecraft:chests/village/") {
         // Authentic Vanilla 1.21.1 village_plains_house / village_weaponsmith pools
@@ -168,7 +167,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_GOLD_NUGGET, weight: 3u32, min_count: 1, max_count: 3, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_BOOK, weight: 2u32, min_count: 1, max_count: 2, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 3, 8, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 3, 8, mut stacks)
     } else if table == "minecraft:chests/desert_pyramid" {
         // Pool 1 (2..4 treasure rolls) + Pool 2 (4 filler rolls) matching 1.21.1 desert_pyramid.json
         let pool1: [LootEntry; 10] = [
@@ -190,8 +189,8 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_STRING, weight: 10u32, min_count: 1, max_count: 8, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_SAND, weight: 10u32, min_count: 1, max_count: 8, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 4, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool2, 4, 4, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 4, mut stacks)
+        roll_pool_into(mut rng, pool2, 4, 4, mut stacks)
     } else if table == "minecraft:chests/jungle_temple" {
         // Authentic Vanilla 1.21.1 jungle_temple.json (2..6 rolls)
         let pool1: [LootEntry; 10] = [
@@ -206,7 +205,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_IRON_HORSE_ARMOR, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_ENCHANTED_BOOK, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 1u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 6, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 6, mut stacks)
     } else if table == "minecraft:chests/abandoned_mineshaft" {
         // Authentic Vanilla 1.21.1 abandoned_mineshaft.json (3 pools)
         let pool1: [LootEntry; 6] = [
@@ -233,9 +232,9 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_DETECTOR_RAIL, weight: 5u32, min_count: 1, max_count: 4, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_TORCH, weight: 15u32, min_count: 1, max_count: 16, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 1, 1, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool2, 2, 4, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool3, 3, 3, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 1, 1, mut stacks)
+        roll_pool_into(mut rng, pool2, 2, 4, mut stacks)
+        roll_pool_into(mut rng, pool3, 3, 3, mut stacks)
     } else if table == "minecraft:chests/stronghold_corridor" {
         let pool1: [LootEntry; 11] = [
             LootEntry { item_id: ITEM_ENDER_PEARL, weight: 10u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
@@ -250,7 +249,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_IRON_CHESTPLATE, weight: 5u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_GOLDEN_APPLE, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 3, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 3, mut stacks)
     } else if table == "minecraft:chests/stronghold_library" {
         let pool1: [LootEntry; 5] = [
             LootEntry { item_id: ITEM_BOOK, weight: 20u32, min_count: 1, max_count: 3, enchant_tier: 0u8 },
@@ -259,7 +258,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_COMPASS, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_ENCHANTED_BOOK, weight: 10u32, min_count: 1, max_count: 1, enchant_tier: 2u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 10, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 10, mut stacks)
     } else if table == "minecraft:chests/nether_bridge" {
         // Authentic Vanilla 1.21.1 Nether Fortress (`nether_bridge.json`, 2..4 rolls)
         let pool1: [LootEntry; 11] = [
@@ -275,7 +274,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_DIAMOND_HORSE_ARMOR, weight: 3u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_OBSIDIAN, weight: 2u32, min_count: 2, max_count: 4, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 4, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 4, mut stacks)
     } else if table == "minecraft:chests/ruined_portal" {
         let pool1: [LootEntry; 11] = [
             LootEntry { item_id: ITEM_OBSIDIAN, weight: 40u32, min_count: 1, max_count: 2, enchant_tier: 0u8 },
@@ -290,7 +289,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_GOLDEN_HELMET, weight: 15u32, min_count: 1, max_count: 1, enchant_tier: 1u8 },
             LootEntry { item_id: ITEM_GOLD_BLOCK, weight: 1u32, min_count: 1, max_count: 2, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 4, 8, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 4, 8, mut stacks)
     } else if table == "minecraft:chests/pillager_outpost" {
         let pool1: [LootEntry; 1] = [
             LootEntry { item_id: ITEM_CROSSBOW, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
@@ -308,9 +307,9 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_IRON_INGOT, weight: 3u32, min_count: 1, max_count: 3, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_ENCHANTED_BOOK, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 1u8 },
         ]
-        roll_pool_into(mut rng, pool1, 1, 1, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool2, 2, 3, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool3, 2, 3, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 1, 1, mut stacks)
+        roll_pool_into(mut rng, pool2, 2, 3, mut stacks)
+        roll_pool_into(mut rng, pool3, 2, 3, mut stacks)
     } else if table == "minecraft:chests/bastion_treasure" {
         // Authentic Vanilla 1.21.1 Bastion Remnant Treasure Room (`bastion_treasure.json`)
         let pool1: [LootEntry; 10] = [
@@ -333,8 +332,8 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_IRON_INGOT, weight: 8u32, min_count: 2, max_count: 6, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_ENCHANTED_BOOK, weight: 6u32, min_count: 1, max_count: 1, enchant_tier: 2u8 },
         ]
-        roll_pool_into(mut rng, pool1, 3, 4, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool2, 3, 4, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 3, 4, mut stacks)
+        roll_pool_into(mut rng, pool2, 3, 4, mut stacks)
     } else if table == "minecraft:chests/bastion_other" {
         // Authentic Vanilla 1.21.1 Bastion Remnant Rampart/Other (`bastion_other.json`)
         let pool1: [LootEntry; 9] = [
@@ -348,7 +347,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_GOLDEN_APPLE, weight: 4u32, min_count: 1, max_count: 2, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_ENCHANTED_BOOK, weight: 8u32, min_count: 1, max_count: 1, enchant_tier: 1u8 },
         ]
-        roll_pool_into(mut rng, pool1, 3, 6, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 3, 6, mut stacks)
     } else if table == "minecraft:chests/ancient_city" {
         // Authentic Vanilla 1.21.1 Ancient City (`ancient_city.json`, 5..10 deep-dark treasure rolls)
         let pool1: [LootEntry; 12] = [
@@ -365,7 +364,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_COMPASS, weight: 6u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_SADDLE, weight: 4u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 5, 10, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 5, 10, mut stacks)
     } else if table == "minecraft:chests/trial_chambers/reward" {
         // Authentic Vanilla 1.21.1 Trial Chambers Reward (`trial_chambers/reward.json`: common + rare + unique pools)
         let pool_common: [LootEntry; 10] = [
@@ -391,8 +390,8 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_DIAMOND, weight: 6u32, min_count: 2, max_count: 3, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_EMERALD, weight: 8u32, min_count: 3, max_count: 6, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool_common, 2, 4, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool_rare, 1, 2, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool_common, 2, 4, mut stacks)
+        roll_pool_into(mut rng, pool_rare, 1, 2, mut stacks)
     } else if table == "minecraft:chests/woodland_mansion" {
         // Authentic Vanilla 1.21.1 Woodland Mansion (`woodland_mansion.json`, 3 pools)
         let pool1: [LootEntry; 8] = [
@@ -423,9 +422,9 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_ROTTEN_FLESH, weight: 10u32, min_count: 1, max_count: 8, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_STRING, weight: 10u32, min_count: 1, max_count: 8, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 1, 3, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool2, 1, 4, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool3, 3, 3, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 1, 3, mut stacks)
+        roll_pool_into(mut rng, pool2, 1, 4, mut stacks)
+        roll_pool_into(mut rng, pool3, 3, 3, mut stacks)
     } else if table == "minecraft:chests/igloo_chest" {
         // Authentic Vanilla 1.21.1 Igloo Basement Chest (`igloo_chest.json`: supplies + guaranteed Golden Apple)
         let pool1: [LootEntry; 7] = [
@@ -440,8 +439,8 @@ pub fn roll_vanilla_1211_loot_table(
         let pool2: [LootEntry; 1] = [
             LootEntry { item_id: ITEM_GOLDEN_APPLE, weight: 1u32, min_count: 1, max_count: 1, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 8, mut stacks, mut enchants)
-        roll_pool_into(mut rng, pool2, 1, 1, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 8, mut stacks)
+        roll_pool_into(mut rng, pool2, 1, 1, mut stacks)
     } else if table == "minecraft:chests/end_city_treasure" {
         // Authentic Vanilla 1.21.1 End City treasure (`end_city_treasure.json`, 2..6 high-tier rolls)
         let pool1: [LootEntry; 11] = [
@@ -457,7 +456,7 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_DIAMOND_HELMET, weight: 3u32, min_count: 1, max_count: 1, enchant_tier: 2u8 },
             LootEntry { item_id: ITEM_DIAMOND_BOOTS, weight: 3u32, min_count: 1, max_count: 1, enchant_tier: 2u8 },
         ]
-        roll_pool_into(mut rng, pool1, 2, 6, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 2, 6, mut stacks)
     } else {
         // Fallback / `minecraft:chests/simple_dungeon`
         let pool1: [LootEntry; 8] = [
@@ -470,10 +469,10 @@ pub fn roll_vanilla_1211_loot_table(
             LootEntry { item_id: ITEM_REDSTONE, weight: 15u32, min_count: 1, max_count: 4, enchant_tier: 0u8 },
             LootEntry { item_id: ITEM_COAL, weight: 15u32, min_count: 1, max_count: 4, enchant_tier: 0u8 },
         ]
-        roll_pool_into(mut rng, pool1, 3, 6, mut stacks, mut enchants)
+        roll_pool_into(mut rng, pool1, 3, 6, mut stacks)
     }
 
-    (move stacks, move enchants)
+    move stacks
 }
 
 /// If `be` is an unopened loot chest (`be.loot_table != ""`), deterministically resolves its
@@ -488,7 +487,7 @@ pub fn resolve_chest_loot_table_if_pending(
     }
     let table_name: str = be.loot_table.clone()
     let seed: i64 = be.loot_table_seed
-    let (stacks, enchants) = roll_vanilla_1211_loot_table(table_name, seed, be.pos, world_seed)
+    let stacks = roll_vanilla_1211_loot_table(table_name, seed, be.pos, world_seed)
 
     // Fisher-Yates shuffle of chest slot indices 0..27 using the same deterministic seed
     let rng = LootRng.from_seed(seed ^ 0x4C4F_4F54_534C_4F54i64, be.pos, world_seed)
@@ -513,9 +512,6 @@ pub fn resolve_chest_loot_table_if_pending(
         let sidx: u64 = slot_order[placed]
         if sidx < be.slots.len() {
             be.slots[sidx] = stacks[i]
-            if sidx < be.slot_enchants.len() && i < enchants.len() {
-                be.slot_enchants[sidx] = enchants[i].clone()
-            }
             placed += 1u64
         }
     }

@@ -1557,8 +1557,8 @@ priv fn run_phase7_survival_features(
     actions.clear()
     process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
-    let found_excalibur: bool = for i in 0u64..slots[0].conn.item_custom_names.len() {
-        if slots[0].conn.item_custom_names[i] == "Excalibur" { break true }
+    let found_excalibur: bool = for i in 0u64..slots[0].conn.hotbar.len() {
+        if host.books.name_of(slots[0].conn.hotbar[i].data.name) == "Excalibur" { break true }
     } else { false }
     assert found_excalibur
 
@@ -1747,7 +1747,6 @@ priv fn run_phase8_end_dragon_and_enchanting(
     slots[0].conn.y = 73.0
     slots[0].conn.z = 5.5
     slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
-    slots[0].conn.item_enchants[0].clear()
     slots[0].conn.hotbar[1] = ItemStack { item_id: ITEM_LAPIS_LAZULI, count: 16 }
     slots[0].conn.tx.clear()
     send_use_item_on_test(mut slots, 0u64, et_p.x, et_p.y, et_p.z, 1, 500, cfg, shared, mut host)
@@ -1785,17 +1784,16 @@ priv fn run_phase8_end_dragon_and_enchanting(
         if slots[0].conn.hotbar[i].item_id == ITEM_DIAMOND_SWORD { break i }
     } else { 99u64 }
     assert sword_slot < slots[0].conn.hotbar.len()
-    assert slots[0].conn.item_enchants[sword_slot].len() == expected.len()
-    for i in 0u64..expected.len() {
-        assert slots[0].conn.item_enchants[sword_slot][i] == expected[i]
+    assert enchant_list(slots[0].conn.hotbar[sword_slot].data).len() == expected.len()
+    for e in expected.view_of() {
+        assert enchant_level(slots[0].conn.hotbar[sword_slot].data, e.id) == e.level
     }
 
     // 6. Store enchanted diamond sword in a Chest and save all 3 dimensions atomically to .mca!
     let chest_p = mc_world.BlockPos { x: 4, y: 72, z: 7 }
     let _ = host.set_block(chest_p, STATE_CHEST)?
     let be_idx: u64 = host.block_entities.ensure_at(chest_p, BlockEntityKind.Chest)
-    host.block_entities.entries[be_idx].slots[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
-    host.block_entities.entries[be_idx].slot_enchants[0] = slots[0].conn.item_enchants[sword_slot].clone()
+    host.block_entities.entries[be_idx].slots[0] = slots[0].conn.hotbar[sword_slot]
     host.mark_chunk_dirty_save(chest_p.chunk_pos())
 
     let saved: u64 = host.save_dirty_chunks()?
@@ -1825,12 +1823,12 @@ test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit po
         let chest_ok = false
         if host2.block_entities.get_index(mc_world.BlockPos { x: 4, y: 72, z: 7 }) is .Some(ci) {
             let st = host2.block_entities.entries[ci].slots[0]
-            let en = host2.block_entities.entries[ci].slot_enchants[0].view_of()
+            let en = enchant_list(st.data)
             let roll = JavaRandom.new(1211 + 2)
             let expected = table_enchantments(mut roll, ITEM_DIAMOND_SWORD, 30)
             if st.item_id == ITEM_DIAMOND_SWORD && en.len() == expected.len() {
                 chest_ok = for i in 0u64..expected.len() {
-                    if en[i] != expected[i] { break false }
+                    if enchant_level(st.data, expected[i].id) != expected[i].level { break false }
                 } else { true }
             }
         }
@@ -1894,8 +1892,8 @@ test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .m
         ]
         let p0 = mc_world.BlockPos { x: 10, y: 65, z: 10 }
         for ti in 0u64..tables.len() {
-            let (s1, _) = roll_vanilla_1211_loot_table(tables[ti], 123456789i64, p0, 42u64)
-            let (s2, _) = roll_vanilla_1211_loot_table(tables[ti], 123456789i64, p0, 42u64)
+            let s1 = roll_vanilla_1211_loot_table(tables[ti], 123456789i64, p0, 42u64)
+            let s2 = roll_vanilla_1211_loot_table(tables[ti], 123456789i64, p0, 42u64)
             assert s1.len() > 0u64
             assert s1.len() == s2.len()
             for si in 0u64..s1.len() {
@@ -2651,12 +2649,12 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
 
         // 2. Verify deterministic Vanilla 1.21.1 loot resolution for all 3 new Phase 6 loot tables
         let p0 = mc_world.BlockPos { x: 16, y: -26, z: -12 }
-        let (tc1, _) = roll_vanilla_1211_loot_table("minecraft:chests/trial_chambers/reward", 13001i64, p0, 42u64)
-        let (tc2, _) = roll_vanilla_1211_loot_table("minecraft:chests/trial_chambers/reward", 13001i64, p0, 42u64)
+        let tc1 = roll_vanilla_1211_loot_table("minecraft:chests/trial_chambers/reward", 13001i64, p0, 42u64)
+        let tc2 = roll_vanilla_1211_loot_table("minecraft:chests/trial_chambers/reward", 13001i64, p0, 42u64)
         assert tc1.len() >= 3u64 && tc1.len() == tc2.len()
-        let (wm1, _) = roll_vanilla_1211_loot_table("minecraft:chests/woodland_mansion", 13002i64, p0, 42u64)
+        let wm1 = roll_vanilla_1211_loot_table("minecraft:chests/woodland_mansion", 13002i64, p0, 42u64)
         assert wm1.len() >= 5u64
-        let (ig1, _) = roll_vanilla_1211_loot_table("minecraft:chests/igloo_chest", 13003i64, p0, 42u64)
+        let ig1 = roll_vanilla_1211_loot_table("minecraft:chests/igloo_chest", 13003i64, p0, 42u64)
         let has_gapple = false
         for si in 0u64..ig1.len() {
             if ig1[si].item_id == ITEM_GOLDEN_APPLE { has_gapple = true }

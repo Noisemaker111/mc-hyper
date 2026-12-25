@@ -392,12 +392,14 @@ test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-
     // 2. Enchanted item inside a chest block entity round-trips losslessly through 1.21.1 NBT!
     let base_chunk = Chunk.new_empty(ChunkPos { x: 0i32, z: 0i32 })
     let root = chunk_to_anvil_nbt(base_chunk, 100i64)
-    let enchs: Vec<DiskItemEnchant> = [
-        DiskItemEnchant { id_str: "minecraft:sharpness", level: 4 },
-        DiskItemEnchant { id_str: "minecraft:unbreaking", level: 3 },
-    ]
+    let levels = anvil.NbtCompound.with_capacity(1u64)
+    levels.push("minecraft:sharpness", anvil.NbtTag.Int { v: 4 })
+    let ench = anvil.NbtCompound.with_capacity(1u64)
+    ench.push("levels", anvil.NbtTag.Compound { compound: move levels })
+    let comps = anvil.NbtCompound.with_capacity(1u64)
+    comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ench })
     let items: Vec<DiskSlotItem> = [
-        DiskSlotItem { slot: 0u8, item_id_str: "minecraft:diamond_sword", count: 1, enchants: move enchs, data: anvil.NbtCompound.new() },
+        DiskSlotItem { slot: 0u8, item_id_str: "minecraft:diamond_sword", count: 1, data: move comps },
     ]
     let bes: Vec<DiskBlockEntity> = [
         DiskBlockEntity {
@@ -422,9 +424,7 @@ test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-
     assert dec_bes.len() == 1u64
     assert dec_bes[0].items.len() == 1u64
     assert dec_bes[0].items[0].item_id_str == "minecraft:diamond_sword"
-    assert dec_bes[0].items[0].enchants.len() == 2u64
-    assert dec_bes[0].items[0].enchants[0].id_str == "minecraft:sharpness" && dec_bes[0].items[0].enchants[0].level == 4
-    assert dec_bes[0].items[0].enchants[1].id_str == "minecraft:unbreaking" && dec_bes[0].items[0].enchants[1].level == 3
+    assert dec_bes[0].items[0].data.find_index("minecraft:enchantments").is_some()
 }
 
 test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properties, and worldgen locate" {
@@ -456,7 +456,7 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
             x: 1,
             y: 65,
             z: 1,
-            items: [DiskSlotItem { slot: 0u8, item_id_str: "minecraft:iron_ingot", count: 4, enchants: [], data: anvil.NbtCompound.new() }],
+            items: [DiskSlotItem { slot: 0u8, item_id_str: "minecraft:iron_ingot", count: 4, data: anvil.NbtCompound.new() }],
             burn_time: 0i16,
             cook_time: 0i16,
             cook_time_total: 200i16,

@@ -24,6 +24,7 @@ priv fn hydrate_disk_entities_into(
     mut mobs: mc_tick.MobPool,
     mut drops: ItemDropPool,
     mut preserved_nbt: Map<i32, Vec<u8>>,
+    mut books: BookStore,
 ) -> u64 {
     let items_loaded: u64 = 0u64
     for i in 0u64..entities.len() {
@@ -33,6 +34,7 @@ priv fn hydrate_disk_entities_into(
             let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
             let spawned = drops.spawn(item_id, cnt, e.x, e.y, e.z)
             drops.items[drops.items.len() - 1u64].dimension = dim
+            drops.items[drops.items.len() - 1u64].data = read_item_data(e.item_components, mut books)
             if e.raw_compound_nbt.len() > 0u64 {
                 preserved_nbt.insert(spawned.entity_id, e.raw_compound_nbt.clone())
             }
@@ -92,6 +94,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
                 mut host.mobs,
                 mut host.drops,
                 mut host.preserved_entity_nbt,
+                mut host.books,
             )
         }
     }
@@ -199,6 +202,8 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             pres.push_bytes(pb.view_of())
         }
         let iname: str = item_name_1211(d.item_id)
+        let held = anvil.NbtCompound.with_capacity(2u64)
+        push_item_data(mut held, ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books)
         recs.push(mc_world.SaveEntityRecord {
             entity_id_str: "minecraft:item",
             entity_num: d.entity_id,
@@ -214,6 +219,7 @@ priv fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<m
             on_ground: true,
             item_id_str: "minecraft:${iname}",
             item_count: d.count,
+            item_components: move held,
             preserved_nbt: move pres,
         })
     }

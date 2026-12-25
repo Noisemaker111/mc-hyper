@@ -683,6 +683,8 @@ pub struct DiskEntity {
     pub on_ground: bool
     pub item_id_str: str
     pub item_count: i32
+    /// A dropped item's components.
+    pub item_components: anvil.NbtCompound = anvil.NbtCompound.new()
     pub raw_compound_nbt: Vec<u8>
 }
 
@@ -702,6 +704,8 @@ pub struct SaveEntityRecord {
     pub on_ground: bool
     pub item_id_str: str
     pub item_count: i32
+    /// A dropped item's components.
+    pub item_components: anvil.NbtCompound = anvil.NbtCompound.new()
     pub preserved_nbt: Vec<u8>
 }
 
@@ -755,6 +759,11 @@ priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
             c.set("OnGround", anvil.NbtTag.Byte { v: if rec.on_ground { 1i8 } else { 0i8 } })
             if rec.entity_id_str != "minecraft:item" {
                 c.set("Health", anvil.NbtTag.Float { v: rec.health })
+            } else if c.find_index("Item") is .Some(at) && c.entries[at].tag is .Compound { compound: held } {
+                // A stack only loses count on the ground; what else it holds stays as it was read.
+                let it = held.clone()
+                it.set("count", anvil.NbtTag.Int { v: rec.item_count })
+                c.set("Item", anvil.NbtTag.Compound { compound: move it })
             }
             return anvil.NbtTag.Compound { compound: move c }
         }
@@ -782,6 +791,9 @@ priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
         let it = anvil.NbtCompound.with_capacity(2u64)
         it.push("id", anvil.NbtTag.String { v: rec.item_id_str.clone() })
         it.push("count", anvil.NbtTag.Int { v: if rec.item_count > 0 { rec.item_count } else { 1 } })
+        if rec.item_components.entries.len() > 0u64 {
+            it.push("components", anvil.NbtTag.Compound { compound: rec.item_components.clone() })
+        }
         c.push("Item", anvil.NbtTag.Compound { compound: move it })
         c.push("Age", anvil.NbtTag.Short { v: 0i16 })
         c.push("PickupDelay", anvil.NbtTag.Short { v: 10i16 })
@@ -904,12 +916,16 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
         let on_g_int: i32 = compound_int_or(ec, "OnGround", 1)
         let item_id_str: str = ""
         let item_count: i32 = 0
+        let item_components = anvil.NbtCompound.new()
         if id_str == "minecraft:item" {
             if ec.find_index("Item") is .Some(it_idx) {
                 if ec.entries[it_idx].tag is .Compound { compound: ic } {
                     item_id_str = compound_str_or(ic, "id", "")
                     let cnt: i32 = compound_int_or(ic, "count", 0)
                     item_count = if cnt > 0 { cnt } else { compound_int_or(ic, "Count", 1) }
+                    if ic.find_index("components") is .Some(at) && ic.entries[at].tag is .Compound { compound: comps } {
+                        item_components = comps.clone()
+                    }
                 }
             }
         }
@@ -932,6 +948,7 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
             on_ground: on_g_int != 0,
             item_id_str: move item_id_str,
             item_count,
+            item_components: move item_components,
             raw_compound_nbt: move raw_compound_nbt,
         })
     }
@@ -1025,38 +1042,10 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
                     let cnt: i32 = compound_int_or(ic, "count", 0)
                     let final_cnt: i32 = if cnt > 0 { cnt } else { compound_int_or(ic, "Count", 0) }
                     if slot_i >= 0 && slot_i <= 255 && item_id != "" && final_cnt > 0 {
-                        let enchants: Vec<DiskItemEnchant> = []
-                        if ic.find_index("components") is .Some(comp_idx) {
-                            if ic.entries[comp_idx].tag is .Compound { compound: comps } {
-                                if comps.find_index("minecraft:enchantments") is .Some(e_idx) {
-                                    if comps.entries[e_idx].tag is .Compound { compound: ecomp } {
-                                        if ecomp.find_index("levels") is .Some(l_idx) {
-                                            if ecomp.entries[l_idx].tag is .Compound { compound: lvls } {
-                                                for li in 0u64..lvls.entries.len() {
-                                                    let lvl: i32 = match lvls.entries[li].tag {
-                                                        .Int { v } => v,
-                                                        .Short { v } => v.to_i32(),
-                                                        .Byte { v } => v.to_i32(),
-                                                        _ => 0,
-                                                    }
-                                                    if lvl > 0 {
-                                                        enchants.push(DiskItemEnchant {
-                                                            id_str: lvls.entries[li].name.clone(),
-                                                            level: lvl,
-                                                        })
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         let entry = DiskSlotItem {
                             slot: slot_i.to_u8(),
                             item_id_str: move item_id,
                             count: final_cnt,
-                            enchants: move enchants,
                             data: anvil.NbtCompound.new(),
                         }
                         read_item_components(ic, mut entry)

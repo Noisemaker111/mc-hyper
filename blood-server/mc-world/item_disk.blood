@@ -1,23 +1,14 @@
-/// One stack of a container as its `.mca` compound holds it: enchantments, wear, repair cost and
-/// potion.
+/// One stack of a container as its `.mca` compound holds it, with its components.
 ///
 /// @derived net/minecraft/world/item/ItemStack.save
 namespace mc_world
 
-/// One persisted item enchantment entry (`minecraft:sharpness` -> level `4`).
-pub struct DiskItemEnchant {
-    pub id_str: str
-    pub level: i32
-}
-
-/// One inventory slot item stored inside a `.mca` block entity (`Items` NBT list),
-/// including optional Vanilla 1.21.1 `components."minecraft:enchantments".levels`.
+/// One inventory slot item stored inside a `.mca` block entity (`Items` NBT list).
 pub struct DiskSlotItem {
     pub slot: u8
     pub item_id_str: str
     pub count: i32
-    pub enchants: Vec<DiskItemEnchant>
-    /// Every other component the server holds, as NBT, and its printed form for change checks.
+    /// The components the server holds, as NBT, and their printed form for change checks.
     pub data: anvil.NbtCompound
     pub print: str = ""
 }
@@ -31,19 +22,7 @@ pub fn read_item_components(item: anvil.NbtCompound, mut out: DiskSlotItem) {
 
 /// @derived net/minecraft/world/item/ItemStack.save
 pub fn push_item_components(mut item: anvil.NbtCompound, it: DiskSlotItem) {
-    let comps = anvil.NbtCompound.with_capacity(4u64)
-    if it.enchants.len() > 0u64 {
-        let lvls = anvil.NbtCompound.with_capacity(it.enchants.len())
-        for ei in 0u64..it.enchants.len() {
-            if it.enchants[ei].level > 0 && it.enchants[ei].id_str != "" {
-                lvls.push(it.enchants[ei].id_str.clone(), anvil.NbtTag.Int { v: it.enchants[ei].level })
-            }
-        }
-        let ecomp = anvil.NbtCompound.with_capacity(2u64)
-        ecomp.push("levels", anvil.NbtTag.Compound { compound: move lvls })
-        ecomp.push("show_in_tooltip", anvil.NbtTag.Byte { v: 1i8 })
-        comps.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move ecomp })
-    }
+    let comps = anvil.NbtCompound.with_capacity(it.data.entries.len())
     for e in it.data.entries.view_of() {
         comps.push(e.name.clone(), e.tag.clone())
     }

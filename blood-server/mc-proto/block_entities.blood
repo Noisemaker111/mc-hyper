@@ -128,7 +128,6 @@ pub struct LiveBlockEntity {
     pub pos: mc_world.BlockPos
     pub kind: BlockEntityKind
     pub slots: Vec<ItemStack>
-    pub slot_enchants: Vec<Vec<ItemEnchantment>>
     pub burn_time: i16
     pub burn_duration: i16
     pub cook_time: i16
@@ -160,10 +159,8 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .Crafter => DISPENSER_SLOT_COUNT,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
-    let slot_enchants = Vec.with_capacity<Vec<ItemEnchantment>>(n_slots)
     for _ in 0u64..n_slots {
         slots.push(ItemStack.empty())
-        slot_enchants.push([])
     }
     let lines = Vec.with_capacity<str>(4u64)
     for _ in 0u64..4u64 {
@@ -173,7 +170,6 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         pos,
         kind,
         slots,
-        slot_enchants,
         burn_time: 0i16,
         burn_duration: 0i16,
         cook_time: 0i16,
@@ -280,17 +276,6 @@ pub fn BlockEntityStore.hydrate_from_disk(
             if sidx < be.slots.len() {
                 if parse_item_name_1211(it.item_id_str) is .Some(item_id) {
                     be.slots[sidx] = ItemStack { item_id, count: it.count, data: read_item_data(it.data, mut books) }
-                    if sidx < be.slot_enchants.len() {
-                        be.slot_enchants[sidx].clear()
-                        for ei in 0u64..it.enchants.len() {
-                            if enchantment_name_to_id(it.enchants[ei].id_str) is .Some(eid) && it.enchants[ei].level > 0 {
-                                be.slot_enchants[sidx].push(ItemEnchantment {
-                                    id: eid,
-                                    level: it.enchants[ei].level,
-                                })
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -325,23 +310,12 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
         if !st.is_empty() {
             let nm: str = item_name_1211(st.item_id)
             if nm != "air" {
-                let disk_ench: Vec<mc_world.DiskItemEnchant> = []
-                if s < be.slot_enchants.len() {
-                    for ei in 0u64..be.slot_enchants[s].len() {
-                        let e = be.slot_enchants[s][ei]
-                        disk_ench.push(mc_world.DiskItemEnchant {
-                            id_str: enchantment_id_to_name(e.id),
-                            level: e.level,
-                        })
-                    }
-                }
                 let held = anvil.NbtCompound.with_capacity(2u64)
-                push_item_data(mut held, st.data, books)
+                push_item_data(mut held, st, books)
                 items.push(mc_world.DiskSlotItem {
                     slot: s.to_u8(),
                     item_id_str: "minecraft:${nm}",
                     count: st.count,
-                    enchants: move disk_ench,
                     data: move held,
                     print: std.text.show(st.data),
                 })
@@ -378,9 +352,6 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
     }
     for it in r.items.view_of() {
         out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.print}")
-        for e in it.enchants.view_of() {
-            out.push(" ${e.id_str}=${e.level}")
-        }
     }
     out
 }

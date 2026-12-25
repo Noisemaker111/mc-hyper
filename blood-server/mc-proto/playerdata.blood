@@ -115,23 +115,12 @@ priv fn custom_name_text(json: str) -> str {
     root.str_or("text", "") catch { std.json.Bad { .. } => "" }
 }
 
-priv struct SlotState {
-    priv item: ItemStack
-    priv name: str
-    priv enchants: Vec<ItemEnchantment>
-}
-
 /// @derived net/minecraft/world/item/ItemStack.matches
-priv fn slot_print(item: ItemStack, name: str, enchants: [ItemEnchantment]) -> str {
+priv fn slot_print(item: ItemStack) -> str {
     if item.is_empty() {
         return ""
     }
-    let out = "${item.item_id} ${item.count} ${name}"
-    if item.data != (ItemData {}) { out.push(" ${std.text.show(item.data)}") }
-    for e in enchants {
-        out.push(" ${e.id}=${e.level}")
-    }
-    out
+    if item.data == (ItemData {}) { "${item.item_id} ${item.count}" } else { "${item.item_id} ${item.count} ${std.text.show(item.data)}" }
 }
 
 /// The slot number of one `Inventory` entry, or `.None` for armor and offhand.
@@ -152,63 +141,51 @@ pub fn read_item_data(comps: anvil.NbtCompound, mut books: BookStore) -> ItemDat
     if comps.find_index("minecraft:potion_contents") is .Some(at) && comps.entries[at].tag is .Compound { compound: potion } {
         data.potion = potion_by_name(pd_str(potion, "potion"))
     }
+    let json: str = pd_str(comps, "minecraft:custom_name")
+    if !json.is_empty() { data.name = books.name_id(custom_name_text(json)) }
+    let enchants: Vec<ItemEnchantment> = []
+    read_enchants(comps, "minecraft:enchantments", mut enchants)
+    read_enchants(comps, "minecraft:stored_enchantments", mut enchants)
+    set_enchants(mut data, enchants.view_of())
     read_decor_nbt(comps, mut data)
     read_book_nbt(comps, mut books, mut data)
     data
 }
 
-/// @derived net/minecraft/world/item/ItemStack.parse
-priv fn read_slot(c: anvil.NbtCompound, mut books: BookStore) -> SlotState {
-    let out = SlotState { item: ItemStack.empty(), name: "", enchants: [] }
-    let count: i64 = pd_int(c, "count") ?? 1i64
-    let .Some(item_id) = parse_item_name_1211(pd_str(c, "id")) else { return out }
-    out.item = ItemStack { item_id, count: count.to_i32() }
-    let .Some(ci) = c.find_index("components") else { return out }
-    let .Compound { compound: comps } = c.entries[ci].tag else { return out }
-    out.item.data = read_item_data(comps, mut books)
-    let json: str = pd_str(comps, "minecraft:custom_name")
-    if !json.is_empty() {
-        out.name = custom_name_text(json)
-    }
-    let kept: str = if out.item.item_id == ITEM_ENCHANTED_BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
-    let .Some(ei) = comps.find_index(kept) else { return out }
-    let .Compound { compound: ench } = comps.entries[ei].tag else { return out }
-    let .Some(li) = ench.find_index("levels") else { return out }
-    let .Compound { compound: levels } = ench.entries[li].tag else { return out }
+/// Stock writes `{levels: {...}}` and also reads the bare map of levels.
+///
+/// @derived net/minecraft/world/item/enchantment/ItemEnchantments.CODEC
+priv fn read_enchants(comps: anvil.NbtCompound, key: str, mut out: Vec<ItemEnchantment>) {
+    let .Some(at) = comps.find_index(key) else { return }
+    let .Compound { compound: ench } = comps.entries[at].tag else { return }
+    let levels: anvil.NbtCompound = if ench.find_index("levels") is .Some(li) && ench.entries[li].tag is .Compound { compound: full } { full.clone() } else { ench.clone() }
     for e in levels.entries.view_of() {
         if enchantment_name_to_id(e.name) is .Some(id) {
-            let level: i64 = pd_int(levels, e.name) ?? 0i64
-            out.enchants.push(ItemEnchantment { id, level: level.to_i32() })
+            out.push(ItemEnchantment { id, level: (pd_int(levels, e.name) ?? 0i64).to_i32() })
         }
     }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.parse
+priv fn read_slot(c: anvil.NbtCompound, mut books: BookStore) -> ItemStack {
+    let count: i64 = pd_int(c, "count") ?? 1i64
+    let .Some(item_id) = parse_item_name_1211(pd_str(c, "id")) else { return ItemStack.empty() }
+    let out: ItemStack = ItemStack { item_id, count: count.to_i32() }
+    let .Some(ci) = c.find_index("components") else { return out }
+    let .Compound { compound: comps } = c.entries[ci].tag else { return out }
+    out.data = read_item_data(comps, mut books)
     out
 }
 
 /// @derived net/minecraft/world/item/ItemStack.save
-priv fn slot_tag(slot: u64, item: ItemStack, name: str, enchants: [ItemEnchantment], books: BookStore) -> anvil.NbtTag {
+priv fn slot_tag(slot: u64, item: ItemStack, books: BookStore) -> anvil.NbtTag {
     let c = anvil.NbtCompound.with_capacity(4u64)
     c.push("Slot", anvil.NbtTag.Byte { v: slot.to_i8() })
     c.push("id", anvil.NbtTag.String { v: "minecraft:${item_name_1211(item.item_id)}" })
     c.push("count", anvil.NbtTag.Int { v: item.count })
-    if !name.is_empty() || !enchants.is_empty() || item.data != (ItemData {}) {
+    if item.data != (ItemData {}) {
         let comps = anvil.NbtCompound.with_capacity(2u64)
-        if !name.is_empty() {
-            let json = std.bytes.Bytes.with_capacity(name.len() + 2u64)
-            std.json.push_str_with(mut json, name, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
-            let text = json.to_str() catch { std.Malformed { .. } => "\"\"" }
-            comps.push("minecraft:custom_name", anvil.NbtTag.String { v: move text })
-        }
-        if !enchants.is_empty() {
-            let levels = anvil.NbtCompound.with_capacity(enchants.len())
-            for e in enchants {
-                levels.push(enchantment_id_to_name(e.id), anvil.NbtTag.Int { v: e.level })
-            }
-            let ench = anvil.NbtCompound.with_capacity(1u64)
-            ench.push("levels", anvil.NbtTag.Compound { compound: move levels })
-            let kept: str = if item.item_id == ITEM_ENCHANTED_BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
-            comps.push(kept, anvil.NbtTag.Compound { compound: move ench })
-        }
-        push_item_data(mut comps, item.data, books)
+        push_item_data(mut comps, item, books)
         c.push("components", anvil.NbtTag.Compound { compound: move comps })
     }
     anvil.NbtTag.Compound { compound: move c }
@@ -246,23 +223,15 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         if slot >= conn.hotbar.len() {
             continue
         }
-        let state = read_slot(c, mut books)
-        conn.loaded_slots[slot] = slot_print(state.item, state.name, state.enchants.view_of())
-        conn.hotbar[slot] = state.item
-        if slot < conn.item_custom_names.len() {
-            conn.item_custom_names[slot] = state.name.clone()
-        }
-        if slot < conn.item_enchants.len() {
-            conn.item_enchants[slot] = state.enchants.clone()
-        }
+        let state: ItemStack = read_slot(c, mut books)
+        conn.loaded_slots[slot] = slot_print(state)
+        conn.hotbar[slot] = state
     }
     for t in ender_list(data).view_of() {
         let .Compound { compound: c } = t else { continue }
         let slot: i64 = pd_int(c, "Slot") ?? -1i64
         if slot < 0i64 || slot.to_u64() >= conn.menu.ender.len() { continue }
-        let state = read_slot(c, mut books)
-        conn.menu.ender[slot.to_u64()] = state.item
-        conn.menu.ender_enchants[slot.to_u64()] = state.enchants.clone()
+        conn.menu.ender[slot.to_u64()] = read_slot(c, mut books)
     }
     conn.menu.ender_loaded = ender_print(conn)
     let held: i64 = pd_int(data, "SelectedItemSlot") ?? 0i64
@@ -317,17 +286,8 @@ priv fn double_list(values: [f64]) -> anvil.NbtTag {
 }
 
 /// @derived net/minecraft/world/entity/player/Inventory.getItem
-priv fn current_slot(conn: ConnState, i: u64) -> SlotState {
-    SlotState {
-        item: if i < conn.hotbar.len() { conn.hotbar[i] } else { ItemStack.empty() },
-        name: if i < conn.item_custom_names.len() { conn.item_custom_names[i].clone() } else { "" },
-        enchants: if i < conn.item_enchants.len() { conn.item_enchants[i].clone() } else { [] },
-    }
-}
-
-/// @derived net/minecraft/world/item/ItemStack.matches
-priv fn state_print(s: SlotState) -> str {
-    slot_print(s.item, s.name, s.enchants.view_of())
+priv fn current_slot(conn: ConnState, i: u64) -> ItemStack {
+    if i < conn.hotbar.len() { conn.hotbar[i] } else { ItemStack.empty() }
 }
 
 /// `entry` with its `Slot` and `count` replaced; every component stays.
@@ -371,9 +331,9 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
 
     let changed: Vec<u64> = []
     for i in 0u64..PLAYERDATA_SLOTS {
-        let unchanged = state_print(current_slot(conn, i)) == conn.loaded_slots[i]
+        let unchanged = slot_print(current_slot(conn, i)) == conn.loaded_slots[i]
         let unreadable: bool = match originals[i] {
-            .Some(.Compound { compound: c }) => read_slot(c, mut books).item.is_empty(),
+            .Some(.Compound { compound: c }) => read_slot(c, mut books).is_empty(),
             _ => false,
         }
         if unchanged || unreadable {
@@ -382,7 +342,7 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
                 used[i] = true
             }
         }
-        if !unchanged && !current_slot(conn, i).item.is_empty() {
+        if !unchanged && !current_slot(conn, i).is_empty() {
             changed.push(i)
         }
     }
@@ -393,9 +353,9 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
         // Same stack, different count.
         if is_vacated(originals.view_of(), used.view_of(), i) {
             if originals[i] is .Some(.Compound { compound: c }) {
-                let was = read_slot(c, mut books)
-                if slot_print(ItemStack { item_id: was.item.item_id, count: now.item.count }, was.name, was.enchants.view_of()) == state_print(now) {
-                    tag = .Some(retag(anvil.NbtTag.Compound { compound: c.clone() }, i, now.item.count))
+                let was: ItemStack = read_slot(c, mut books)
+                if slot_print(ItemStack { item_id: was.item_id, count: now.count, data: was.data }) == slot_print(now) {
+                    tag = .Some(retag(anvil.NbtTag.Compound { compound: c.clone() }, i, now.count))
                     used[i] = true
                 }
             }
@@ -405,8 +365,8 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
             for j in 0u64..PLAYERDATA_SLOTS {
                 if !is_vacated(originals.view_of(), used.view_of(), j) { continue }
                 if originals[j] is .Some(.Compound { compound: c }) {
-                    if state_print(read_slot(c, mut books)) == state_print(now) {
-                        tag = .Some(retag(anvil.NbtTag.Compound { compound: c.clone() }, i, now.item.count))
+                    if slot_print(read_slot(c, mut books)) == slot_print(now) {
+                        tag = .Some(retag(anvil.NbtTag.Compound { compound: c.clone() }, i, now.count))
                         used[j] = true
                         break
                     }
@@ -417,11 +377,11 @@ priv fn merge_inventory(conn: ConnState, saved: [anvil.NbtTag], mut books: BookS
             i
         } else {
             for k in 0u64..PLAYERDATA_SLOTS {
-                if out[k].is_none() && current_slot(conn, k).item.is_empty() { break k }
+                if out[k].is_none() && current_slot(conn, k).is_empty() { break k }
             } else { PLAYERDATA_SLOTS }
         }
         if dest >= PLAYERDATA_SLOTS { continue }
-        out[dest] = .Some(if tag is .Some(t) { retag(t, dest, now.item.count) } else { slot_tag(dest, now.item, now.name, now.enchants.view_of(), books) })
+        out[dest] = .Some(if tag is .Some(t) { retag(t, dest, now.count) } else { slot_tag(dest, now, books) })
     }
 
     let items: Vec<anvil.NbtTag> = []
@@ -464,7 +424,7 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
         let held = Vec.with_capacity<anvil.NbtTag>(conn.menu.ender.len())
         for i in 0u64..conn.menu.ender.len() {
             if conn.menu.ender[i].is_empty() { continue }
-            held.push(slot_tag(i, conn.menu.ender[i], "", conn.menu.ender_enchants[i].view_of(), books))
+            held.push(slot_tag(i, conn.menu.ender[i], books))
         }
         root.value.set("EnderItems", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
     }
@@ -516,7 +476,7 @@ priv fn ender_list(c: anvil.NbtCompound) -> Vec<anvil.NbtTag> {
 priv fn ender_print(conn: ConnState) -> str {
     let out = ""
     for i in 0u64..conn.menu.ender.len() {
-        out.push(slot_print(conn.menu.ender[i], "", conn.menu.ender_enchants[i].view_of()))
+        out.push(slot_print(conn.menu.ender[i]))
         out.push("\n")
     }
     out

@@ -1,5 +1,5 @@
-/// The item components a stack carries with it (wear, anvil repair cost and potion), their wire and
-/// NBT forms, and the durability, repair and brewing rules over the tables in `items_1211.blood`.
+/// The item components a stack carries with it (custom name, enchantments, wear, anvil repair cost
+/// and potion), their wire and NBT forms, and the durability, repair and brewing rules over the tables in `items_1211.blood`.
 ///
 /// @derived net/minecraft/core/component/DataComponents.register
 namespace mc_proto
@@ -36,6 +36,53 @@ pub struct ItemData {
     pub book: i32 = 0
     /// How many copies a written book is from its original.
     pub generation: i32 = 0
+    /// Custom name id in `BookStore`; 0 has none.
+    pub name: i32 = 0
+    /// Enchantments (stored ones on a book) as `(id + 1) << 16 | level`, by id; 0 ends the list.
+    pub enchants: [u32; 16] = [0u32; 16]
+}
+
+// ---- enchantments -----------------------------------------------------------------
+
+/// @derived net/minecraft/world/item/enchantment/ItemEnchantments
+pub fn enchant_list(data: ItemData) -> Vec<ItemEnchantment> {
+    let out: Vec<ItemEnchantment> = []
+    for i in 0u64..16u64 {
+        let word: u32 = data.enchants[i]
+        if word == 0u32 { break }
+        out.push(ItemEnchantment { id: (word >> 16u32).to_i32() - 1, level: (word & 0xFFFFu32).to_i32() })
+    }
+    out
+}
+
+/// @derived net/minecraft/world/item/enchantment/ItemEnchantments$Mutable.set
+pub fn set_enchants(mut data: ItemData, list: [ItemEnchantment]) {
+    let words: [u32; 16] = [0u32; 16]
+    let n: u64 = 0u64
+    for e in list {
+        if e.id < 0 || e.level <= 0 || n >= 16u64 { continue }
+        let word: u32 = ((e.id + 1).to_u32() << 16u32) | std.num.min(e.level, 255).to_u32()
+        let at: u64 = n
+        while at > 0u64 && words[at - 1u64] > word {
+            words[at] = words[at - 1u64]
+            at -= 1u64
+        }
+        words[at] = word
+        n += 1u64
+    }
+    data.enchants = words
+}
+
+/// The level of enchantment `id` on a stack, 0 without it.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getItemEnchantmentLevel
+pub fn enchant_level(data: ItemData, id: i32) -> i32 {
+    for i in 0u64..16u64 {
+        let word: u32 = data.enchants[i]
+        if word == 0u32 { break }
+        if (word >> 16u32).to_i32() - 1 == id { return (word & 0xFFFFu32).to_i32() }
+    }
+    0
 }
 
 // ---- durability -------------------------------------------------------------------
@@ -94,18 +141,8 @@ pub fn wear_held(mut conn: ConnState, points: i32, seed: i32, books: BookStore) 
     if conn.game_mode != 0 || points <= 0 { return }
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || max_damage(conn.hotbar[at].item_id) == 0 { return }
-    let unbreaking: i32 = 0
-    if at < conn.item_enchants.len() {
-        for e in conn.item_enchants[at].view_of() {
-            if enchantment_id_to_name(e.id) == "minecraft:unbreaking" { unbreaking = e.level }
-        }
-    }
     let r = JavaRandom.new(seed)
-    conn.hotbar[at] = worn_stack(conn.hotbar[at], points, unbreaking, mut r)
-    if conn.hotbar[at].is_empty() {
-        if at < conn.item_enchants.len() { conn.item_enchants[at].clear() }
-        if at < conn.item_custom_names.len() { conn.item_custom_names[at] = "" }
-    }
+    conn.hotbar[at] = worn_stack(conn.hotbar[at], points, enchant_level(conn.hotbar[at].data, ENCHANT_UNBREAKING), mut r)
     sync_hotbar_slot(mut conn, at, books)
 }
 
@@ -169,20 +206,16 @@ pub fn potion_by_name(name: str) -> i32 {
 
 // ---- wire -------------------------------------------------------------------------
 
-/// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
-pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore) {
-    write_wire_slot_full(mut out, st, "", [], books)
-}
-
-/// Writes one 1.21.1 `Slot` with the components the stack holds and the custom name and
-/// enchantments that travel beside it.
+/// Writes one 1.21.1 `Slot` with the components the stack holds.
 ///
 /// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
-pub fn write_wire_slot_full(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str, enchants: [ItemEnchantment], books: BookStore) {
+pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore) {
     if st.is_empty() {
         write_varint(mut out, 0)
         return
     }
+    let custom_name: str = books.name_of(st.data.name)
+    let enchants = enchant_list(st.data)
     let added: i32 = 0
     if custom_name != "" { added += 1 }
     if enchants.len() > 0u64 { added += 1 }
@@ -262,7 +295,26 @@ pub fn read_data_component(buf: [u8], pos: u64, component: i32, mut data: ItemDa
 // ---- NBT --------------------------------------------------------------------------
 
 /// @derived net/minecraft/world/item/ItemStack.save
-pub fn push_item_data(mut comps: anvil.NbtCompound, data: ItemData, books: BookStore) {
+pub fn push_item_data(mut comps: anvil.NbtCompound, item: ItemStack, books: BookStore) {
+    let data: ItemData = item.data
+    if data.name > 0 {
+        let name: str = books.name_of(data.name)
+        let json = std.bytes.Bytes.with_capacity(name.len() + 2u64)
+        std.json.push_str_with(mut json, name, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        let text = json.to_str() catch { std.Malformed { .. } => "\"\"" }
+        comps.push("minecraft:custom_name", anvil.NbtTag.String { v: move text })
+    }
+    let enchants = enchant_list(data)
+    if !enchants.is_empty() {
+        let levels = anvil.NbtCompound.with_capacity(enchants.len())
+        for e in enchants.view_of() {
+            levels.push(enchantment_id_to_name(e.id), anvil.NbtTag.Int { v: e.level })
+        }
+        let ench = anvil.NbtCompound.with_capacity(1u64)
+        ench.push("levels", anvil.NbtTag.Compound { compound: move levels })
+        let kept: str = if item.item_id == ITEM_ENCHANTED_BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+        comps.push(kept, anvil.NbtTag.Compound { compound: move ench })
+    }
     if data.damage > 0 { comps.push("minecraft:damage", anvil.NbtTag.Int { v: data.damage }) }
     if data.repair_cost > 0 { comps.push("minecraft:repair_cost", anvil.NbtTag.Int { v: data.repair_cost }) }
     if data.potion > 0 {

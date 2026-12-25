@@ -90,19 +90,13 @@ pub struct ConnState {
     pub client_ticks_ended: u64
     pub held_slot: i16
     pub hotbar: Vec<ItemStack>
-    pub item_custom_names: Vec<str>
     /// What `playerdata` held per inventory slot at join; empty for a player not loaded from disk.
     pub loaded_slots: Vec<str>
     /// Non-empty: this player is written back to `<dir>/<uuid>.dat`.
     pub playerdata_dir: str
-    pub item_enchants: Vec<Vec<ItemEnchantment>>
     pub craft_grid: Vec<ItemStack>
     pub station_slots: Vec<ItemStack>
-    pub station_names: Vec<str>
-    pub station_enchants: Vec<Vec<ItemEnchantment>>
     pub carried: ItemStack
-    pub carried_name: str
-    pub carried_enchants: Vec<ItemEnchantment>
     pub open_window_id: u8
     pub open_container_kind: u8
     pub open_container_pos: mc_world.BlockPos
@@ -163,22 +157,6 @@ priv fn empty_station_slots() -> Vec<ItemStack> {
     g
 }
 
-priv fn empty_string_vec(count: u64) -> Vec<str> {
-    let v = Vec.with_capacity<str>(count)
-    for _ in 0u64..count {
-        v.push("")
-    }
-    v
-}
-
-priv fn empty_enchants_vec(count: u64) -> Vec<Vec<ItemEnchantment>> {
-    let v = Vec.with_capacity<Vec<ItemEnchantment>>(count)
-    for _ in 0u64..count {
-        v.push([])
-    }
-    v
-}
-
 priv fn filled_i32_vec(count: u64, val: i32) -> Vec<i32> {
     let v = Vec.with_capacity<i32>(count)
     for _ in 0u64..count {
@@ -230,17 +208,11 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         client_ticks_ended: 0u64,
         held_slot: 0i16,
         hotbar: default_player_inventory(),
-        item_custom_names: empty_string_vec(PLAYER_INV_SLOTS),
         loaded_slots: [],
         playerdata_dir: "",
-        item_enchants: empty_enchants_vec(PLAYER_INV_SLOTS),
         craft_grid: empty_craft_grid(),
         station_slots: empty_station_slots(),
-        station_names: empty_string_vec(STATION_SLOT_COUNT),
-        station_enchants: empty_enchants_vec(STATION_SLOT_COUNT),
         carried: ItemStack.empty(),
-        carried_name: "",
-        carried_enchants: [],
         open_window_id: 0u8,
         open_container_kind: CONTAINER_NONE,
         open_container_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
@@ -773,14 +745,12 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             conn.held_slot = slot
         }
     } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
-        let (slot, stack, name, enchants) = decode_set_creative_mode_slot(payload, mut books)?
+        let (slot, stack) = decode_set_creative_mode_slot(payload, mut books)?
         // Stock drops a stack larger than its item holds.
         if conn.game_mode == 1 && slot >= 9i16 && slot <= 44i16 && (stack.is_empty() || stack.count <= item_max_stack(stack.item_id)) {
             let su: u64 = slot.to_u64()
             let at: u64 = if su >= 36u64 { su - 36u64 } else { su }
             conn.hotbar[at] = stack
-            conn.item_custom_names[at] = name.clone()
-            conn.item_enchants[at] = enchants.clone()
         }
     } else if packet_id == C2S_PLAYER_ACTION {
         let (status, p1) = read_varint(payload, 0u64)?
@@ -1242,39 +1212,15 @@ pub fn dispatch_client_actions(
                     for si in 0u64..2u64 {
                         let st = slots[actor_idx].conn.station_slots[si]
                         if !st.is_empty() {
-                            let (added, touched) = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, st)
-                            if added > 0 && touched >= 0i16 {
-                                let tu: u64 = touched.to_u64()
-                                if tu < slots[actor_idx].conn.item_custom_names.len() && slots[actor_idx].conn.station_names[si] != "" {
-                                    slots[actor_idx].conn.item_custom_names[tu] = slots[actor_idx].conn.station_names[si].clone()
-                                }
-                                if tu < slots[actor_idx].conn.item_enchants.len() && slots[actor_idx].conn.station_enchants[si].len() > 0u64 {
-                                    slots[actor_idx].conn.item_enchants[tu] = slots[actor_idx].conn.station_enchants[si].clone()
-                                }
-                            }
+                            let _ = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, st)
                             slots[actor_idx].conn.station_slots[si] = ItemStack.empty()
-                            slots[actor_idx].conn.station_names[si] = ""
-                            slots[actor_idx].conn.station_enchants[si].clear()
                         }
                     }
                     slots[actor_idx].conn.station_slots[2] = ItemStack.empty()
-                    slots[actor_idx].conn.station_names[2] = ""
-                    slots[actor_idx].conn.station_enchants[2].clear()
                     if !slots[actor_idx].conn.carried.is_empty() {
                         let cst = slots[actor_idx].conn.carried
-                        let (added, touched) = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, cst)
-                        if added > 0 && touched >= 0i16 {
-                            let tu: u64 = touched.to_u64()
-                            if tu < slots[actor_idx].conn.item_custom_names.len() && slots[actor_idx].conn.carried_name != "" {
-                                slots[actor_idx].conn.item_custom_names[tu] = slots[actor_idx].conn.carried_name.clone()
-                            }
-                            if tu < slots[actor_idx].conn.item_enchants.len() && slots[actor_idx].conn.carried_enchants.len() > 0u64 {
-                                slots[actor_idx].conn.item_enchants[tu] = slots[actor_idx].conn.carried_enchants.clone()
-                            }
-                        }
+                        let _ = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, cst)
                         slots[actor_idx].conn.carried = ItemStack.empty()
-                        slots[actor_idx].conn.carried_name = ""
-                        slots[actor_idx].conn.carried_enchants.clear()
                     }
                     if window_id != 0u8 && window_id == slots[actor_idx].conn.open_window_id {
                         slots[actor_idx].conn.open_window_id = 0u8
@@ -1291,7 +1237,7 @@ pub fn dispatch_client_actions(
                 }
             },
             ClientAction.RenameItem { name } => {
-                menu_rename(mut slots[actor_idx].conn, name, host)
+                menu_rename(mut slots[actor_idx].conn, name, mut host)
             },
             ClientAction.SelectTrade { slot } => {
                 handle_select_trade(mut slots[actor_idx].conn, slot, host)

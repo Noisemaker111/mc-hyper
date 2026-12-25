@@ -976,6 +976,12 @@ public class StockClient {
         return origin.offset(dx, -1, dz);
     }
 
+    /** The sword the anvil named and the table enchanted. */
+    static boolean made(ItemStack s) {
+        String patch = s.getComponentsPatch().toString();
+        return s.is(Items.DIAMOND_SWORD) && patch.contains("custom_name") && patch.contains("enchantments");
+    }
+
     static void playSession() throws Exception {
         command("gamemode survival " + NAME);
         command("time set 1000");
@@ -1154,6 +1160,39 @@ public class StockClient {
                 take(0);
             }
             closeWindow();
+        }
+
+        // The sword keeps its name and enchantments on the ground, in the hand again and in a chest.
+        walkTo(origin.getX() + 0.5, origin.getZ() - 3.5, 0.2158, 120);
+        int sword = -1;
+        for (int i = 36; i < 45; i++) if (made(inventory[i])) sword = i - 36;
+        check(sword >= 0, "the named, enchanted sword is in the hotbar: " + Arrays.stream(inventory).filter(i -> i.is(Items.DIAMOND_SWORD)).map(StockClient::describe).toList());
+        if (sword >= 0) {
+            String kept = describe(inventory[36 + sword]);
+            hold(sword);
+            look(-90, 0);
+            play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.DROP_ITEM, BlockPos.ZERO, Direction.DOWN));
+            pump(2500);
+            double bx = x, bz = z;
+            walkTo(bx + 2, bz, 0.2158, 40);
+            walkTo(bx + 4, bz, 0.2158, 40);
+            boolean back = until(4000, () -> Arrays.stream(inventory, 9, 45).anyMatch(i -> describe(i).equals(kept)));
+            check(back, "it is picked up unchanged: " + kept);
+            walkTo(bx, bz, 0.2158, 60);
+            beside(chest);
+            if (back && open(chest, MenuType.GENERIC_9x3)) {
+                int from = -1;
+                for (int i = window.slots.length - 36; i < window.slots.length; i++) if (made(window.slots[i])) from = i;
+                if (from >= 0) {
+                    play(new ServerboundContainerClickPacket(window.id, window.state, from, 0, ClickType.QUICK_MOVE, ItemStack.EMPTY, new Int2ObjectOpenHashMap<>()));
+                    pump(400);
+                }
+                closeWindow();
+                if (open(chest, MenuType.GENERIC_9x3)) {
+                    check(Arrays.stream(window.slots, 0, 27).anyMatch(i -> describe(i).equals(kept)), "the chest holds it unchanged");
+                    closeWindow();
+                }
+            }
         }
 
         String summoned = command("summon minecraft:villager " + (origin.getX() + 6.5) + " " + origin.getY() + " " + (origin.getZ() + 3.5)
