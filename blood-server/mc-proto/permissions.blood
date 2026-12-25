@@ -96,11 +96,11 @@ priv fn start_failure(mut out: std.bytes.Bytes, parts: i32) {
     write_i32_be(mut out, parts)
 }
 
-/// Tells a player the server knows no such command, with the line underlined for them to mend. A
-/// command they may not run is told no differently.
+/// Tells a player the server knows no such command, with the line underlined for them to mend, or, when
+/// it `understood` all of it, that the line stops short. A command they may not run is told no differently.
 ///
 /// @derived net/minecraft/commands/Commands.finishParsing
-pub fn tell_unknown_command(mut conn: ConnState, line: str) {
+pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
     let first = std.bytes.Bytes.with_capacity(64u64)
     start_failure(mut first, 1)
     nbt_str(mut first, "translate", "command.unknown.command")
@@ -119,14 +119,21 @@ pub fn tell_unknown_command(mut conn: ConnState, line: str) {
     nbt_end_compound(mut second)
     nbt_write_key(mut second, 9u8, "extra")
     second.push_byte(10u8)
-    write_i32_be(mut second, 3)
-    // Nothing of the line was understood: an empty text, which a list of compounds holds under no name.
-    nbt_str(mut second, "", "")
+    let said: u64 = if understood { line.len() } else { 0u64 }
+    write_i32_be(mut second, 2 + (if said > 10u64 { 1 } else { 0 }) + (if understood { 0 } else { 1 }))
+    // Plain words in a list of compounds stand under no name.
+    if said > 10u64 {
+        nbt_str(mut second, "", "...")
+        nbt_end_compound(mut second)
+    }
+    nbt_str(mut second, "", command_end(line, said))
     nbt_end_compound(mut second)
-    nbt_str(mut second, "text", line)
-    nbt_str(mut second, "color", "red")
-    nbt_bool(mut second, "underlined", true)
-    nbt_end_compound(mut second)
+    if !understood {
+        nbt_str(mut second, "text", line)
+        nbt_str(mut second, "color", "red")
+        nbt_bool(mut second, "underlined", true)
+        nbt_end_compound(mut second)
+    }
     nbt_str(mut second, "translate", "command.context.here")
     nbt_str(mut second, "color", "red")
     nbt_bool(mut second, "italic", true)
@@ -135,4 +142,49 @@ pub fn tell_unknown_command(mut conn: ConnState, line: str) {
     nbt_end_compound(mut second)
     write_bool(mut second, false)
     send_packet(mut conn, S2C_SYSTEM_CHAT, second.view_of())
+}
+
+/// The last ten characters of the first `said` of a line.
+///
+/// @derived net/minecraft/commands/Commands.finishParsing
+fn command_end(line: str, said: u64) -> str {
+    let from: u64 = if said > 10u64 { said - 10u64 } else { 0u64 }
+    line[from..said].clone()
+}
+
+/// Whether `head` is one of stock's commands that does nothing by itself. The names a tree starts with
+/// come first in it, each a flag byte, its children, where it leads and its name.
+///
+/// @derived com/mojang/brigadier/tree/CommandNode.getCommand
+pub fn stock_wants_more(head: str) -> bool {
+    let tree = hex_bytes(OPERATOR_COMMANDS_HEX_1211)
+    wants_more(tree.view_of(), head) catch { _ => false }
+}
+
+priv fn wants_more(tree: [u8], head: str) -> bool fails { WireError } {
+    let (_, start) = read_varint(tree, 0u64)?
+    let (names, first) = read_varint(tree, start + 1u64)?
+    let wanted = std.bytes.of_str(head)
+    let at = first
+    for _ in 0..names {
+        let (_, next) = read_varint(tree, at)?
+        at = next
+    }
+    for _ in 0..names {
+        let flags = tree[at]
+        let (children, after) = read_varint(tree, at + 1u64)?
+        at = after
+        for _ in 0..children {
+            let (_, next) = read_varint(tree, at)?
+            at = next
+        }
+        if (flags & 8u8) != 0u8 {
+            let (_, next) = read_varint(tree, at)?
+            at = next
+        }
+        let (len, text) = read_varint(tree, at)?
+        at = text + len.to_u64()
+        if tree[text..at] == wanted.view_of() { return (flags & 4u8) == 0u8 }
+    }
+    false
 }
