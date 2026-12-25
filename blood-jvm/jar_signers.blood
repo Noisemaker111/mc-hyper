@@ -1,0 +1,39 @@
+/// `Class.getSigners` for a class the VM loaded from the class path: the certificates of its signed JAR entry, as
+/// the JDK's own verifier checks them.
+namespace jvm
+
+/// The `Certificate[]` of `cname`'s JAR entry, or null when the JAR is unsigned or the class is not from one.
+/// HotSpot's loader sets this while defining the class; here the entry is verified when a class is first asked.
+/// @derived java/lang/ClassLoader.postDefineClass
+fn jar_signers(mut vm: Vm, cname: str, sp: u64, next_local_base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let .Some(loc) = vm.classpath.class_entries.lookup(cname) else { return 0u32 }
+    let archive = vm.classpath.archives.view_of()[loc.archive_idx.to_u64()]
+    if archive.is_jmod || archive.parent_archive != 0xffff_ffffu32 || !archive.path.ends_with(".jar") { return 0u32 }
+    let path = archive.path.clone()
+    let scope = gc_enter(mut vm.state.heap, [])
+    let out = try verified_certificates(mut vm, path, "$cname.class", sp, next_local_base)
+    gc_leave(mut vm.state.heap, scope)
+    out?
+}
+
+/// `new JarFile(path)` verifies by default; an entry has its certificates once it has been read to the end.
+/// @derived java/util/jar/JarEntry.getCertificates
+priv fn verified_certificates(mut vm: Vm, path: str, entry_name: str, sp: u64, next_local_base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let path_ref = vm.state.heap.alloc_string(path.clone())
+    gc_root_words(mut vm.state.heap, [path_ref.to_u64()])
+    let jar = construct_real(mut vm, "java/util/jar/JarFile", "(Ljava/lang/String;)V", [.Ref { id: path_ref }], sp, next_local_base)?
+    gc_root_words(mut vm.state.heap, [jar.to_u64()])
+    let name_ref = vm.state.heap.alloc_string(entry_name.clone())
+    gc_root_words(mut vm.state.heap, [name_ref.to_u64()])
+    let entry = jval_as_ref(invoke_receiver_dispatch(mut vm, "getJarEntry", "(Ljava/lang/String;)Ljava/util/jar/JarEntry;", [.Ref { id: jar }, .Ref { id: name_ref }], sp, next_local_base)? ?? jval_null())?
+    let certificates: u32 = 0u32
+    if entry != 0u32 {
+        gc_root_words(mut vm.state.heap, [entry.to_u64()])
+        let stream = invoke_receiver_dispatch(mut vm, "getInputStream", "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;", [.Ref { id: jar }, .Ref { id: entry }], sp, next_local_base)? ?? jval_null()
+        gc_root_words(mut vm.state.heap, [jval_as_ref(stream)?.to_u64()])
+        let _bytes = invoke_receiver_dispatch(mut vm, "readAllBytes", "()[B", [stream], sp, next_local_base)?
+        certificates = jval_as_ref(invoke_receiver_dispatch(mut vm, "getCertificates", "()[Ljava/security/cert/Certificate;", [.Ref { id: entry }], sp, next_local_base)? ?? jval_null())?
+    }
+    let _closed = invoke_receiver_dispatch(mut vm, "close", "()V", [.Ref { id: jar }], sp, next_local_base)?
+    certificates
+}

@@ -83,11 +83,13 @@ priv fn run_host_native_body(
             .Invoke { is_static, class_name: cls, method, descriptor: desc, args: call, saved: keep } => {
                 for v in keep.view_of() { saved.push(v) }
                 gc_root_words(mut vm.state.heap, keep.view_of())
+                vm.state.green.in_callback += 1u32
                 try {
                     result = host_invoke(mut vm, is_static, cls, method, desc, call.view_of(), sp, local_base)?
                 } catch {
                     err => if thrown is .None { thrown = .Some(move err) }
                 }
+                vm.state.green.in_callback -= 1u32
             }
             .Construct { class_name: cls, descriptor: desc, args: call, saved: keep } => {
                 for v in keep.view_of() { saved.push(v) }

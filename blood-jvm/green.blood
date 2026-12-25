@@ -53,6 +53,7 @@ pub struct GreenThread {
     pub roots: Vec<u32>
     pub scanned: u64
     pub native: bool
+    pub in_callback: u32
     pub thread_ref: u32
     pub thread_depth: u32
     pub frame_sp_top: u64
@@ -85,6 +86,8 @@ pub struct Green {
     pub primordial_error: Option<JvmError>
     pub fatal: Option<JvmError>
     pub switches: u64
+    /// Library callbacks the running thread is inside; saved with the thread.
+    pub in_callback: u32
     /// When a running thread was last made to give way.
     pub sliced_at: u64
     /// A host calls methods of a program that has no `main` to outlive: a call returns when its own thread does,
@@ -108,6 +111,7 @@ pub fn Green.new() -> Green {
         epoch: [0u64; 1], space: 0u64, current: 0u32, scheduling: false, next_slot: 2u32, threads: [], permits: Set.new(),
         monitors: Map.new(), clinit_owner: Map.new(), home: [], result: .None, primordial_error: .None, fatal: .None,
         switches: 0u64,
+        in_callback: 0u32,
         sliced_at: 0u64,
         embedded: false,
         linger_until: 0u64,
@@ -127,7 +131,7 @@ priv fn new_green_thread(slot: u32, thread_ref: u32) -> GreenThread {
     }
     GreenThread {
         slot, started: false, block: .Ready, notified: false, eval_stack: move eval_stack, locals_buf: move locals_buf,
-        call_stack: [], call_depth: 0u32, roots: [], scanned: 0u64, native: false, thread_ref, thread_depth: 1u32,
+        call_stack: [], call_depth: 0u32, roots: [], scanned: 0u64, native: false, in_callback: 0u32, thread_ref, thread_depth: 1u32,
         frame_sp_top: 0u64, frame_locals_top: 0u64, unwound_stack: [], profile_child_ops: 0u64, sp_top: 0u64,
         locals_top: 0u64,
     }
@@ -145,6 +149,7 @@ priv fn save_thread(mut state: VmState, slot: u32, block: Block, sp_top: u64, lo
         roots: std.mem.replace(mut state.heap.gc.roots, []),
         scanned: state.heap.gc.scanned,
         native: state.heap.gc.native,
+        in_callback: state.green.in_callback,
         thread_ref: state.main_thread_ref,
         thread_depth: state.thread_depth,
         frame_sp_top: state.frame_sp_top,
@@ -166,6 +171,7 @@ priv fn install_thread(mut state: VmState, move thread: GreenThread) {
     state.heap.gc.roots = std.mem.replace(mut thread.roots, [])
     state.heap.gc.scanned = thread.scanned
     state.heap.gc.native = thread.native
+    state.green.in_callback = thread.in_callback
     state.main_thread_ref = thread.thread_ref
     state.thread_depth = thread.thread_depth
     state.frame_sp_top = thread.frame_sp_top
@@ -194,7 +200,10 @@ priv const GREEN_SLICE_NS: u64 = 10000000u64
 /// never sees it.
 /// @derived java/lang/Thread.yield
 pub fn green_preempt(mut vm: Vm, sp: u64, locals_top: u64) needs { AotBridgeC } {
-    if vm.state.green.threads.is_empty() || vm.state.heap.gc.aot_depth != 0u32 { return }
+    // A native library stopped in a callback keeps state for this one OS thread (suspended calls, thread locals):
+    // another Java thread calling into it before the callback returns would corrupt that. A callback that blocks
+    // still switches.
+    if vm.state.green.threads.is_empty() || vm.state.heap.gc.aot_depth != 0u32 || vm.state.green.in_callback != 0u32 { return }
     let now = std.perf.now_ns()
     if now - vm.state.green.sliced_at < GREEN_SLICE_NS { return }
     vm.state.green.sliced_at = now
