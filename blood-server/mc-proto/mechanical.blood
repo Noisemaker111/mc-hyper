@@ -1,8 +1,6 @@
 /// Mechanical Redstone & Transport for MC Hyper `blood-server/` (Phase 9):
 /// - Tick-accurate Vanilla 1.21.1 Hoppers (8-tick transfer cooldown, redstone lock `enabled=false`,
 ///   pull from containers/furnaces/brewing stands/dropped items above, push into facing container)
-/// - Pistons & Sticky Pistons (12-block push/retract BFS solver with slime/honey block adhesion,
-///   obsidian/bedrock/block-entity immovability rules, and `piston_head` placement)
 /// - Dispensers & Droppers (rising redstone edge trigger: Dropper container push / item eject;
 ///   Dispenser live Arrow projectiles, Primed TNT with 80-tick fuse & explosion, water/lava buckets)
 /// - Minecart rail physics (curves, slopes, powered-rail boost & bumper launch, unpowered brake,
@@ -236,7 +234,7 @@ pub fn compute_rail_placement_state(host: WorldHost, pos: mc_world.BlockPos, is_
     }
 
     if is_powered {
-        let p: bool = compute_redstone_power_at(host, pos) > 0u8
+        let p: bool = has_signal(host, pos)
         mc_world.powered_rail_state_from(shape, p)
     } else {
         mc_world.regular_rail_state_from(shape)
@@ -247,252 +245,6 @@ pub fn compute_rail_placement_state(host: WorldHost, pos: mc_world.BlockPos, is_
 priv fn get_block_or_air_mech(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
     let r: Option<u16> = try host.get_block(pos)
     r ?? mc_world.AIR_STATE
-}
-
-// ---------------------------------------------------------------------------
-// 1. Vanilla 1.21.1 Pistons & Sticky Pistons (12-block push/retract + slime/obsidian)
-// ---------------------------------------------------------------------------
-
-/// Whether `state_id` can be pushed or pulled by a Vanilla 1.21.1 Piston.
-pub fn is_piston_movable_block(state_id: u16) -> bool {
-    if mc_world.is_air_state(state_id) || mc_world.is_fluid_state(state_id) {
-        return true
-    }
-    if state_id == mc_world.BEDROCK_1211_STATE
-        || state_id == mc_world.BEDROCK_STATE
-        || state_id == mc_world.OBSIDIAN_1211_STATE
-        || state_id == mc_world.CRYING_OBSIDIAN_STATE
-        || state_id == mc_world.END_PORTAL_STATE
-        || mc_world.is_end_portal_frame_state(state_id)
-        || state_id == mc_world.END_GATEWAY_STATE
-        || state_id == mc_world.DRAGON_EGG_STATE
-        || state_id == mc_world.ENCHANTING_TABLE_STATE
-        || mc_world.is_anvil_state(state_id)
-        || mc_world.is_piston_head_state(state_id)
-        || mc_world.is_chest_state(state_id)
-        || mc_world.is_any_furnace_state(state_id)
-        || mc_world.is_brewing_stand_state(state_id)
-        || mc_world.is_hopper_state(state_id)
-        || mc_world.is_dispenser_or_dropper_state(state_id)
-        || mc_world.is_sign_state(state_id)
-    {
-        return false
-    }
-    if mc_world.is_any_piston_state(state_id) {
-        let (_sticky, extended, _facing) = mc_world.piston_props(state_id)
-        return !extended
-    }
-    true
-}
-
-@inline(always)
-priv fn is_sticky_cube(state_id: u16) -> bool {
-    state_id == mc_world.SLIME_BLOCK_STATE || state_id == mc_world.HONEY_BLOCK_STATE
-}
-
-@inline(always)
-priv fn can_stick_together(a: u16, b: u16) -> bool {
-    if (a == mc_world.SLIME_BLOCK_STATE && b == mc_world.HONEY_BLOCK_STATE)
-        || (a == mc_world.HONEY_BLOCK_STATE && b == mc_world.SLIME_BLOCK_STATE)
-    {
-        return false
-    }
-    is_sticky_cube(a) || is_sticky_cube(b)
-}
-
-priv fn vec_has_bpos(xs: [mc_world.BlockPos], target: mc_world.BlockPos) -> bool {
-    for i in 0u64..xs.len() {
-        if xs[i] == target {
-            return true
-        }
-    }
-    false
-}
-
-/// Solves the connected set of blocks moved along `(dx, dy, dz)` starting at `start_pos`
-/// (excluding `piston_pos`), enforcing Vanilla's 12-block limit, slime/honey adhesion,
-/// and obsidian/bedrock/block-entity immovability. Returns `false` if blocked or >12 blocks.
-pub fn resolve_piston_structure(
-    host: WorldHost,
-    piston_pos: mc_world.BlockPos,
-    start_pos: mc_world.BlockPos,
-    dx: i32,
-    dy: i32,
-    dz: i32,
-    mut to_move: Vec<mc_world.BlockPos>,
-) -> bool {
-    to_move.clear()
-    let start_st: u16 = get_block_or_air_mech(host, start_pos)
-    if mc_world.is_air_state(start_st) || mc_world.is_fluid_state(start_st) {
-        return true
-    }
-    if !is_piston_movable_block(start_st) {
-        return false
-    }
-
-    let queue: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(16u64)
-    queue.push(start_pos)
-    let head: u64 = 0u64
-
-    while head < queue.len() {
-        let cur = queue[head]
-        head += 1u64
-        if cur == piston_pos {
-            return false
-        }
-        if vec_has_bpos(to_move.view_of(), cur) {
-            continue
-        }
-        let cur_st: u16 = get_block_or_air_mech(host, cur)
-        if mc_world.is_air_state(cur_st) || mc_world.is_fluid_state(cur_st) {
-            continue
-        }
-        if !is_piston_movable_block(cur_st) {
-            return false
-        }
-        if to_move.len() >= PISTON_PUSH_LIMIT {
-            return false
-        }
-        to_move.push(cur)
-
-        // Forward neighbor along motion vector must also move if non-air
-        let fwd = mc_world.BlockPos { x: cur.x + dx, y: cur.y + dy, z: cur.z + dz }
-        if fwd.y < mc_world.CHUNK_MIN_Y || fwd.y > mc_world.CHUNK_MAX_Y {
-            return false
-        }
-        if fwd == piston_pos {
-            return false
-        }
-        let fwd_st: u16 = get_block_or_air_mech(host, fwd)
-        if !mc_world.is_air_state(fwd_st) && !mc_world.is_fluid_state(fwd_st) {
-            if !is_piston_movable_block(fwd_st) {
-                return false
-            }
-            if !vec_has_bpos(to_move.view_of(), fwd) && !vec_has_bpos(queue.view_of(), fwd) {
-                queue.push(fwd)
-            }
-        }
-
-        // Slime / Honey block lateral adhesion to all 6 neighbors (except piston base)
-        if is_sticky_cube(cur_st) {
-            let nx: [i32; 6] = [1, -1, 0, 0, 0, 0]
-            let ny: [i32; 6] = [0, 0, 1, -1, 0, 0]
-            let nz: [i32; 6] = [0, 0, 0, 0, 1, -1]
-            for ni in 0u64..6u64 {
-                let nb = mc_world.BlockPos { x: cur.x + nx[ni], y: cur.y + ny[ni], z: cur.z + nz[ni] }
-                if nb == piston_pos {
-                    continue
-                }
-                let nst: u16 = get_block_or_air_mech(host, nb)
-                if !mc_world.is_air_state(nst) && !mc_world.is_fluid_state(nst) && can_stick_together(cur_st, nst) {
-                    if !is_piston_movable_block(nst) {
-                        continue // Vanilla: sticky blocks don't fail if adjacent to obsidian/bedrock on the side!
-                    }
-                    if !vec_has_bpos(to_move.view_of(), nb) && !vec_has_bpos(queue.view_of(), nb) {
-                        queue.push(nb)
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Applies the solved piston displacement (`to_move` shifted by `(dx, dy, dz)`) cleanly without
-/// overwriting unmoved blocks, recording all changed positions for `BlockUpdateS2C` broadcast.
-priv fn execute_piston_shift(
-    mut host: WorldHost,
-    to_move: [mc_world.BlockPos],
-    dx: i32,
-    dy: i32,
-    dz: i32,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let n: u64 = to_move.len()
-    if n == 0u64 {
-        return
-    }
-    let orig_states: Vec<u16> = Vec.with_capacity<u16>(n)
-    for i in 0u64..n {
-        orig_states.push(get_block_or_air_mech(host, to_move[i]))
-    }
-    // 1. Clear source positions not overwritten by another moved block
-    for i in 0u64..n {
-        let src = to_move[i]
-        let covered_by_other: bool = for j in 0u64..n {
-            if to_move[j].x + dx == src.x && to_move[j].y + dy == src.y && to_move[j].z + dz == src.z {
-                break true
-            }
-        } else { false }
-        if !covered_by_other {
-            apply_mech_block_change(mut host, src, mc_world.AIR_STATE, current_tick, mut changed)
-        }
-    }
-    // 2. Write every moved block into its destination
-    for i in 0u64..n {
-        let dst = mc_world.BlockPos { x: to_move[i].x + dx, y: to_move[i].y + dy, z: to_move[i].z + dz }
-        apply_mech_block_change(mut host, dst, orig_states[i], current_tick, mut changed)
-    }
-    host.mech.piston_moves_total += 1u64
-}
-
-priv fn apply_mech_block_change(
-    mut host: WorldHost,
-    pos: mc_world.BlockPos,
-    new_state: u16,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let res = try host.set_block(pos, new_state)
-    if res is .Ok(old_st) && old_st != new_state {
-        changed.push((pos, new_state))
-        schedule_updates_around(mut host, pos, current_tick)
-    }
-}
-
-/// Evaluates redstone power on a Piston or Sticky Piston at `pos`, extending (pushing <=12 blocks)
-/// or retracting (pulling back via Sticky Piston + slime adhesion).
-pub fn eval_piston_redstone_tick(
-    mut host: WorldHost,
-    pos: mc_world.BlockPos,
-    st: u16,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let (sticky, extended, facing) = mc_world.piston_props(st)
-    let (dx, dy, dz) = six_way_delta(facing)
-    // Check power on all faces except front facing face
-    let powered: bool = compute_redstone_power_at(host, pos) > 0u8
-    let head_pos = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
-
-    if powered && !extended {
-        let to_move: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(12u64)
-        if !resolve_piston_structure(host, pos, head_pos, dx, dy, dz, mut to_move) {
-            return
-        }
-        execute_piston_shift(mut host, to_move.view_of(), dx, dy, dz, current_tick, mut changed)
-        let head_st: u16 = mc_world.piston_head_state_from(sticky, facing)
-        let ext_st: u16 = if sticky { mc_world.sticky_piston_state(facing, true) } else { mc_world.piston_state(facing, true) }
-        apply_mech_block_change(mut host, head_pos, head_st, current_tick, mut changed)
-        apply_mech_block_change(mut host, pos, ext_st, current_tick, mut changed)
-    } else if !powered && extended {
-        let ret_st: u16 = if sticky { mc_world.sticky_piston_state(facing, false) } else { mc_world.piston_state(facing, false) }
-        apply_mech_block_change(mut host, pos, ret_st, current_tick, mut changed)
-        if mc_world.is_piston_head_state(get_block_or_air_mech(host, head_pos)) {
-            apply_mech_block_change(mut host, head_pos, mc_world.AIR_STATE, current_tick, mut changed)
-        }
-        if sticky {
-            let pull_pos = mc_world.BlockPos { x: pos.x + dx * 2, y: pos.y + dy * 2, z: pos.z + dz * 2 }
-            let pull_st: u16 = get_block_or_air_mech(host, pull_pos)
-            if !mc_world.is_air_state(pull_st) && !mc_world.is_fluid_state(pull_st) && is_piston_movable_block(pull_st) {
-                let to_pull: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(12u64)
-                if resolve_piston_structure(host, pos, pull_pos, -dx, -dy, -dz, mut to_pull) {
-                    execute_piston_shift(mut host, to_pull.view_of(), -dx, -dy, -dz, current_tick, mut changed)
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,7 +291,7 @@ pub fn try_insert_one_into_be(
                 (3u64, 4u64) // top -> ingredient slot 3
             }
         },
-        .Sign | .Lectern => return false,
+        .Sign | .Lectern | .Comparator => return false,
     }
 
     // Merge into existing partial stack first
@@ -565,26 +317,11 @@ pub fn try_insert_one_into_be(
     false
 }
 
-/// Evaluates a Dispenser or Dropper on redstone change; fires on rising edge (`!triggered && powered`).
-pub fn eval_dispenser_redstone_tick(
-    mut slots: Vec<SessionSlot>,
-    mut host: WorldHost,
-    pos: mc_world.BlockPos,
-    st: u16,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let (is_disp, facing, was_triggered) = mc_world.dispenser_props(st)
-    let powered: bool = compute_redstone_power_at(host, pos) > 0u8
-    if powered == was_triggered {
-        return
-    }
-    let next_st: u16 = if is_disp { mc_world.dispenser_state(facing, powered) } else { mc_world.dropper_state(facing, powered) }
-    apply_mech_block_change(mut host, pos, next_st, current_tick, mut changed)
-    if !powered {
-        return
-    }
-
+/// A dispenser or dropper throws one of its stacks out, four ticks after it was powered.
+///
+/// @derived net/minecraft/world/level/block/DispenserBlock.dispenseFrom
+priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, st: u16) {
+    let (is_disp, facing, _on) = mc_world.dispenser_props(st)
     let kind = if is_disp { BlockEntityKind.Dispenser } else { BlockEntityKind.Dropper }
     let be_idx: u64 = host.block_entities.ensure_at(pos, kind)
 
@@ -602,6 +339,7 @@ pub fn eval_dispenser_redstone_tick(
         }
     }
     if chosen_slot < 0 {
+        note_level_event(mut host, 1001, pos, 0)
         return
     }
 
@@ -611,9 +349,12 @@ pub fn eval_dispenser_redstone_tick(
     let one: ItemStack = ItemStack { item_id, count: 1, data: held.data }
     let (dx, dy, dz) = six_way_delta(facing)
     let front_pos = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
-    let fx: f64 = front_pos.x.to_f64() + 0.5
-    let fy: f64 = front_pos.y.to_f64() + 0.5
-    let fz: f64 = front_pos.z.to_f64() + 0.5
+    // Out of the middle of the block toward its mouth, an item a little lower.
+    let fx: f64 = pos.x.to_f64() + 0.5 + dx.to_f64() * 0.7
+    let fy: f64 = pos.y.to_f64() + 0.5 + dy.to_f64() * 0.7
+    let fz: f64 = pos.z.to_f64() + 0.5 + dz.to_f64() * 0.7
+    let low: f64 = fy - (if dy == 0 { 0.15625 } else { 0.125 })
+    let mouth: i32 = facing_of(st).to_i64().to_i32()
 
     if !is_disp {
         // Dropper: try inserting directly into container in front; otherwise eject item drop
@@ -628,9 +369,9 @@ pub fn eval_dispenser_redstone_tick(
             }
         }
         if !inserted {
-            host.drops.spawn_stack(one, fx, fy, fz)
-            host.entities_dirty = true
-            broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
+            note_drop(mut host, one, fx, low, fz)
+            note_level_event(mut host, 1000, pos, 0)
+            note_level_event(mut host, 2000, pos, mouth)
         }
     } else {
         // Dispenser special behaviors: Arrow, Primed TNT, Water/Lava Bucket, else item drop
@@ -669,7 +410,9 @@ pub fn eval_dispenser_redstone_tick(
             let front_st: u16 = get_block_or_air_mech(host, front_pos)
             if mc_world.is_air_state(front_st) {
                 let fluid_st: u16 = if item_id == ITEM_WATER_BUCKET { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
-                apply_mech_block_change(mut host, front_pos, fluid_st, current_tick, mut changed)
+                let _ = put_state(mut host, front_pos, fluid_st, 3u32)
+                note_level_event(mut host, 1000, pos, 0)
+                note_level_event(mut host, 2000, pos, mouth)
                 host.block_entities.entries[be_idx].slots[cs] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
                 host.block_entities.entries[be_idx].dirty_save = true
                 host.mark_chunk_dirty_save(pos.chunk_pos())
@@ -677,10 +420,10 @@ pub fn eval_dispenser_redstone_tick(
                 return
             }
         } else {
-            host.drops.spawn_stack(one, fx, fy, fz)
-            host.entities_dirty = true
-            broadcast_item_drop_spawn(mut slots, host.drops.last_in(host.tick_sched.dim), mut host.mob_pkt_scratch, host.books)
+            note_drop(mut host, one, fx, low, fz)
         }
+        note_level_event(mut host, if item_id == ITEM_ARROW { 1002 } else { 1000 }, pos, 0)
+        note_level_event(mut host, 2000, pos, mouth)
     }
 
     // Consume 1 item from chosen slot
@@ -715,23 +458,9 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
         if !mc_world.is_hopper_state(cur_st) {
             continue
         }
-        let (was_enabled, facing) = mc_world.hopper_props(cur_st)
-        let powered: bool = compute_redstone_power_at(host, hpos) > 0u8
-        let want_enabled: bool = !powered
-        if want_enabled != was_enabled {
-            let next_st: u16 = mc_world.hopper_state_from(want_enabled, facing)
-            if (try host.set_block(hpos, next_st)) is .Ok(_) {
-                broadcast_block_update_in_dim(mut slots, host.tick_sched.dim, hpos, next_st)
-            }
-        }
-
-        if host.block_entities.entries[i].transfer_cooldown > 0 {
-            host.block_entities.entries[i].transfer_cooldown -= 1
-            continue
-        }
-        if !want_enabled {
-            continue
-        }
+        let (enabled, facing) = mc_world.hopper_props(cur_st)
+        if host.block_entities.entries[i].transfer_cooldown > 0 { host.block_entities.entries[i].transfer_cooldown -= 1 }
+        if host.block_entities.entries[i].transfer_cooldown > 0 || !enabled { continue }
 
         let moved_any = false
 

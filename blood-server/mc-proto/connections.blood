@@ -451,8 +451,14 @@ pub fn try_use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
         }
         if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
             broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
-            host.schedule_updates_in(dim, pos)
-            settle_and_announce(mut slots, mut host, dim, [pos])
+            settle_change(mut host, dim, pos, state, next)
+            if click_sounds(state) is .Some((opened, shut)) {
+                let actor: i32 = slots[actor_idx].conn.entity_id
+                let pitch: f32 = note_roll(mut host) * 0.1f32 + 0.9f32
+                host.swap_dim(dim)
+                block_sound(mut host, pos, if was_open { shut } else { opened }, 1.0f32, pitch, actor)
+                host.swap_dim(dim)
+            }
             return true
         }
     }
@@ -468,70 +474,4 @@ priv fn look_side(yaw: f32) -> str {
     let turns: i64 = std.f64.floor(yaw.to_f64() / 90.0 + 0.5).to_i64()
     let quadrant: i64 = ((turns % 4i64) + 4i64) % 4i64
     if quadrant == 0i64 { "south" } else if quadrant == 1i64 { "west" } else if quadrant == 2i64 { "north" } else { "east" }
-}
-
-/// One cell the change at its neighbour has to be reconsidered for.
-priv struct Pending {
-    pos: mc_world.BlockPos
-    from: u64
-}
-
-/// The six neighbours of `pos`, and the wires diagonally above and below its sides.
-///
-/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateIndirectNeighbourShapes
-priv fn wake_around(host: WorldHost, dim: u8, pos: mc_world.BlockPos, mut queue: Vec<Pending>) {
-    for dir in DOWN..(EAST + 1u64) {
-        queue.push(Pending { pos: step(pos, dir), from: opposite(dir) })
-    }
-    for dir in NORTH..(EAST + 1u64) {
-        for up in DOWN..(UP + 1u64) {
-            let at: mc_world.BlockPos = step(step(pos, dir), up)
-            if kind_of(peek(host, dim, at)) == KIND_WIRE { queue.push(Pending { pos: at, from: opposite(dir) }) }
-        }
-    }
-}
-
-/// Lets every block around the changed cells take its new shape, and theirs in turn. Returns the
-/// cells that changed, in order with what they were, for the caller to announce.
-///
-/// @derived net/minecraft/world/level/Level.updateNeighbourShapes
-pub fn settle_shapes(mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) -> Vec<(mc_world.BlockPos, u16, u16)> {
-    let queue: Vec<Pending> = []
-    let changed: Vec<(mc_world.BlockPos, u16, u16)> = []
-    for i in 0u64..origins.len() { wake_around(host, dim, origins[i], mut queue) }
-    let next: u64 = 0u64
-    while next < queue.len() {
-        let at: mc_world.BlockPos = queue[next].pos
-        let from: u64 = queue[next].from
-        next += 1u64
-        let old: u16 = peek(host, dim, at)
-        let new: u16 = updated_shape(host, dim, at, old, from)
-        if new == old { continue }
-        let res = try host.set_block_in_dim(dim, at, new)
-        if res is .Ok(_) {
-            changed.push((at, new, old))
-            wake_around(host, dim, at, mut queue)
-        }
-    }
-    changed
-}
-
-/// `settle_shapes`, telling every player and rescheduling the ticks each change wakes.
-///
-/// @derived net/minecraft/world/level/Level.sendBlockUpdated
-pub fn settle_and_announce(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, origins: [mc_world.BlockPos]) {
-    let changed = settle_shapes(mut host, dim, origins)
-    for i in 0u64..changed.len() {
-        let (at, state, was) = changed[i]
-        // A block whose support went drops as if broken; the upper half of a pair drops nothing.
-        if (mc_world.is_air_state(state) || mc_world.is_fluid_state(state)) && needs_support(was) && !(worldgen.state_get_prop_1211(was, "half") is .Some(v) && v == "upper") {
-            if block_state_to_drop_item(was) is .Some(item) {
-                host.drops.spawn(item, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 0.35, at.z.to_f64() + 0.5)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
-            }
-        }
-        let upd = encode_block_update(at, state.to_i32())
-        broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
-        host.schedule_updates_in(dim, at)
-    }
 }

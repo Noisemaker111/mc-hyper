@@ -14,14 +14,11 @@ pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
     if next != state {
         if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
             broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
-            {
-                host.swap_dim(dim)
-                let lets_go: i64 = release_ticks_1211(next)
-                if lets_go > 0i64 { let _ = host.tick_sched.schedule(host.world_age + lets_go, 0i8, pos, TICK_KIND_RELEASE) }
-                schedule_updates_around(mut host, pos, host.world_age)
-                host.swap_dim(dim)
-            }
-            settle_and_announce(mut slots, mut host, dim, [pos])
+            settle_change(mut host, dim, pos, state, next)
+            let actor: i32 = slots[actor_idx].conn.entity_id
+            host.swap_dim(dim)
+            after_use(mut host, pos, state, next, actor)
+            host.swap_dim(dim)
         }
     } else if stops {
         reject_block_change(mut slots, actor_idx, pos, sequence, host)
@@ -29,11 +26,22 @@ pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
     stops
 }
 
-/// A pressed button comes back up.
+/// What a click does past changing the block: its sound, and whom else it wakes.
 ///
-/// @derived net/minecraft/world/level/block/ButtonBlock.tick
-pub fn release_button(mut host: WorldHost, pos: mc_world.BlockPos, current_tick: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) {
-    let state: u16 = get_block_or_air(host, pos)
-    if release_ticks_1211(state) == 0i64 { return }
-    apply_scheduled_block_change(mut host, pos, worldgen.state_with_prop_1211(state, "powered", "false"), current_tick, mut changed)
+/// @derived net/minecraft/world/level/block/LeverBlock.pull
+priv fn after_use(mut host: WorldHost, pos: mc_world.BlockPos, was: u16, now: u16, actor: i32) {
+    let kind: u16 = update_kind(now)
+    if kind == ACTS_LEVER {
+        update_stuck(mut host, pos, now)
+        block_sound(mut host, pos, SOUND_BLOCK_LEVER_CLICK, 0.3f32, if is_on(now, "powered") { 0.6f32 } else { 0.5f32 }, 0)
+    } else if kind == ACTS_BUTTON {
+        update_stuck(mut host, pos, was)
+        tick_later(mut host, pos, now, release_ticks_1211(now), 0i8)
+        if click_sounds(now) is .Some((on, _)) { block_sound(mut host, pos, on, 1.0f32, 1.0f32, actor) }
+    } else if kind == ACTS_COMPARATOR {
+        block_sound(mut host, pos, sound_id("block.comparator.click"), 0.3f32, if shape_prop(now, "mode") == "subtract" { 0.55f32 } else { 0.5f32 }, actor)
+        refresh_comparator(mut host, pos, now)
+    } else if kind == ACTS_NOTE {
+        play_note(mut host, pos, now)
+    }
 }

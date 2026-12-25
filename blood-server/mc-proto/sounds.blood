@@ -89,7 +89,15 @@ priv fn lid_of(menu: u8) -> Option<(i32, i32, i32)> {
     if menu == BLOCK_MENU_TRAPPED_CHEST { return .Some((BLOCK_ID_TRAPPED_CHEST, SOUND_BLOCK_CHEST_OPEN, SOUND_BLOCK_CHEST_CLOSE)) }
     if menu == BLOCK_MENU_ENDER_CHEST { return .Some((BLOCK_ID_ENDER_CHEST, SOUND_BLOCK_ENDER_CHEST_OPEN, SOUND_BLOCK_ENDER_CHEST_CLOSE)) }
     if menu == BLOCK_MENU_SHULKER_BOX { return .Some((BLOCK_ID_SHULKER_BOX, SOUND_BLOCK_SHULKER_BOX_OPEN, SOUND_BLOCK_SHULKER_BOX_CLOSE)) }
+    if menu == BLOCK_MENU_BARREL { return .Some((BLOCK_ID_BARREL, sound_id("block.barrel.open"), sound_id("block.barrel.close"))) }
     .None
+}
+
+/// How many players look into the container at `pos` of the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.getOpenCount
+pub fn lid_viewers(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    if lid_at(host.lids.view_of(), host.tick_sched.dim, pos) is .Some(at) { host.lids[at].viewers } else { 0 }
 }
 
 /// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter.incrementOpeners
@@ -126,24 +134,38 @@ pub fn step_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for i in 0u64..host.lids.len() {
         let old = host.lids[i]
         if lid_at(now.view_of(), old.dim, old.pos).is_some() { continue }
-        move_lid(mut slots, old, 0)
+        move_lid(mut slots, mut host, old, 0)
         if host.lid_voices.contains((old.dim, old.pos)) { lid_sound(mut slots, host, old, false) }
     }
     for i in 0u64..now.len() {
         let lid = now[i]
         let before: i32 = if lid_at(host.lids.view_of(), lid.dim, lid.pos) is .Some(at) { host.lids[at].viewers } else { 0 }
         if before == lid.viewers { continue }
-        move_lid(mut slots, lid, lid.viewers)
+        move_lid(mut slots, mut host, lid, lid.viewers)
         if before == 0 && voices.contains((lid.dim, lid.pos)) { lid_sound(mut slots, host, lid, true) }
     }
-    host.lids = move now
+    let was: Vec<Lid> = std.mem.replace(mut host.lids, move now)
     host.lid_voices = move voices
+    // A trapped chest gives out as much power as it has viewers.
+    for lid in was.view_of() { wake_trapped(mut host, lid) }
+    for i in 0u64..host.lids.len() {
+        let lid: Lid = host.lids[i]
+        wake_trapped(mut host, lid)
+    }
 }
 
 /// The block event that swings a lid.
 ///
 /// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.signalOpenCount
-priv fn move_lid(mut slots: Vec<SessionSlot>, lid: Lid, viewers: i32) {
+priv fn move_lid(mut slots: Vec<SessionSlot>, mut host: WorldHost, lid: Lid, viewers: i32) {
+    if lid.block == BLOCK_ID_BARREL {
+        // A barrel shows it in its state, and only the first and the last to look change it.
+        host.swap_dim(lid.dim)
+        let state: u16 = get_block_or_air(host, lid.pos)
+        if block_number(state) == BLOCK_ID_BARREL { let _ = put_state(mut host, lid.pos, with_flag(state, "open", viewers > 0), 3u32) }
+        host.swap_dim(lid.dim)
+        return
+    }
     let out = std.bytes.Bytes.with_capacity(16u64)
     out.push_u64_be(pack_block_pos_1211(lid.pos.x, lid.pos.y, lid.pos.z))
     out.push_byte(1u8)
@@ -160,4 +182,14 @@ priv fn lid_sound(mut slots: Vec<SessionSlot>, host: WorldHost, lid: Lid, openin
     let sound: i32 = if opening { open } else { close }
     let (x, y, z): (f64, f64, f64) = (lid.pos.x.to_f64() + 0.5, lid.pos.y.to_f64() + 0.5, lid.pos.z.to_f64() + 0.5)
     play_sound(mut slots, lid.dim, sound, SOURCE_BLOCKS, x, y, z, 0.5f32, 0.95f32)
+}
+
+/// @derived net/minecraft/world/level/block/entity/TrappedChestBlockEntity.signalOpenCount
+priv fn wake_trapped(mut host: WorldHost, lid: Lid) {
+    if lid.block != BLOCK_ID_TRAPPED_CHEST { return }
+    host.swap_dim(lid.dim)
+    let state: u16 = get_block_or_air(host, lid.pos)
+    update_neighbors_at(mut host, lid.pos, state, NO_SIDE)
+    update_neighbors_at(mut host, step(lid.pos, DOWN), state, NO_SIDE)
+    host.swap_dim(lid.dim)
 }

@@ -1,0 +1,168 @@
+/// What the world tells the players near a place: sounds by name, level events, block events and
+/// the drops of blocks that broke by themselves. Rules that run without the players at hand leave
+/// a note on the world, and `send_world_notes` delivers it.
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSeededSound
+namespace mc_proto
+
+/// @derived net/minecraft/sounds/SoundSource
+pub const SOURCE_RECORDS: i32 = 2
+
+priv const NOTE_SOUND: u8 = 1
+priv const NOTE_LEVEL_EVENT: u8 = 2
+priv const NOTE_BLOCK_EVENT: u8 = 3
+priv const NOTE_DROP: u8 = 4
+
+/// `a`, `b`, `c` are the sound, its source and nothing; the event, its data and nothing; or the
+/// block event's two numbers and the block.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket
+@derive(Copy, Eq, Show)
+pub struct WorldNote {
+    kind: u8
+    dim: u8
+    x: f64
+    y: f64
+    z: f64
+    a: i32
+    b: i32
+    c: i32 = 0
+    volume: f32 = 1.0f32
+    pitch: f32 = 1.0f32
+    /// The player who already knows, 0 for nobody.
+    except: i32 = 0
+}
+
+/// The registry number of a sound event, by its name without `minecraft:`; -1, which is never
+/// played, for a name stock does not have.
+///
+/// @derived net/minecraft/sounds/SoundEvents
+pub fn sound_id(name: str) -> i32 {
+    let at: i32 = 0
+    for known in SOUND_NAMES_1211.split(" ") {
+        if known == name { return at }
+        at += 1
+    }
+    -1
+}
+
+/// A sound at a point, for everyone near it but `except`.
+///
+/// @derived net/minecraft/world/level/Level.playSound
+pub fn note_sound(mut host: WorldHost, dim: u8, at: (f64, f64, f64), sound: i32, source: i32, loud: (f32, f32), except: i32) {
+    let (x, y, z) = at
+    let (volume, pitch) = loud
+    if sound < 0 { return }
+    host.updates.notes.push(WorldNote { kind: NOTE_SOUND, dim, x, y, z, a: sound, b: source, volume, pitch, except })
+}
+
+/// A sound in the middle of a block, in the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/Level.playSound
+pub fn block_sound(mut host: WorldHost, pos: mc_world.BlockPos, sound: i32, volume: f32, pitch: f32, except: i32) {
+    let dim: u8 = host.tick_sched.dim
+    note_sound(mut host, dim, (pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5), sound, SOURCE_BLOCKS, (volume, pitch), except)
+}
+
+/// @derived net/minecraft/server/level/ServerLevel.levelEvent
+pub fn note_level_event(mut host: WorldHost, event: i32, pos: mc_world.BlockPos, data: i32) {
+    host.updates.notes.push(WorldNote {
+        kind: NOTE_LEVEL_EVENT, dim: host.tick_sched.dim, x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64(), a: event, b: data,
+    })
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundBlockEventPacket
+pub fn note_block_event(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, first: i32, second: i32, state: u16) {
+    host.updates.notes.push(WorldNote {
+        kind: NOTE_BLOCK_EVENT, dim, x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64(), a: first, b: second, c: block_number(state),
+    })
+}
+
+/// A block's place in the registry.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
+pub fn block_number(state: u16) -> i32 { worldgen.state_id_to_block_idx_1211(state).to_i64().to_i32() }
+
+/// Lets a stack lie where a block was, in the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/Block.popResource
+pub fn note_drop(mut host: WorldHost, stack: ItemStack, x: f64, y: f64, z: f64) {
+    if stack.is_empty() { return }
+    let dim: u8 = host.tick_sched.dim
+    host.drops.spawn_stack(stack, x, y, z)
+    let lies = host.drops.last_in(dim)
+    host.entities_dirty = true
+    host.updates.notes.push(WorldNote { kind: NOTE_DROP, dim, x, y, z, a: lies.entity_id, b: 0 })
+}
+
+/// @derived net/minecraft/server/players/PlayerList.broadcast
+priv fn send_note(mut slots: Vec<SessionSlot>, n: WorldNote, packet_id: i32, payload: [u8], range: f64) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != n.dim { continue }
+        if n.except != 0 && slots[i].conn.entity_id == n.except { continue }
+        let dx: f64 = slots[i].conn.x - n.x
+        let dy: f64 = slots[i].conn.y - n.y
+        let dz: f64 = slots[i].conn.z - n.z
+        if dx * dx + dy * dy + dz * dz < range * range { send_packet(mut slots[i].conn, packet_id, payload) }
+    }
+}
+
+/// Tells the players what changed and what was heard since the last time. Never while a dimension
+/// is swapped in.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
+pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.updates.changed.is_empty() && host.updates.notes.is_empty() && host.updates.packets.is_empty() { return }
+    let changed: Vec<(u8, mc_world.BlockPos)> = std.mem.replace(mut host.updates.changed, [])
+    let told: Set<(u8, mc_world.BlockPos)> = Set.new<(u8, mc_world.BlockPos)>()
+    for cell in changed.view_of() {
+        if !told.insert(cell) { continue }
+        let (dim, pos) = cell
+        broadcast_block_update_in_dim(mut slots, dim, pos, peek(host, dim, pos))
+    }
+    let packets: Vec<(u8, mc_world.ChunkPos, i32, Vec<u8>)> = std.mem.replace(mut host.updates.packets, [])
+    for i in 0u64..packets.len() {
+        for s in 0u64..slots.len() {
+            if !slots[s].active || slots[s].conn.phase != ConnPhase.Play || slots[s].conn.dimension != packets[i].0 { continue }
+            // Only who has been given the chunk is told what moves in it.
+            if !vec_contains_chunk(slots[s].conn.sent_chunks.view_of(), packets[i].1) { continue }
+            send_packet(mut slots[s].conn, packets[i].2, packets[i].3.view_of())
+        }
+    }
+    let notes: Vec<WorldNote> = std.mem.replace(mut host.updates.notes, [])
+    for n in notes.view_of() {
+        if n.kind == NOTE_SOUND {
+            let heard: f64 = if n.volume > 1.0f32 { 16.0 * n.volume.to_f64() } else { 16.0 }
+            send_note(mut slots, n, S2C_SOUND, encode_sound(n.a, n.b, n.x, n.y, n.z, n.volume, n.pitch).view_of(), heard)
+        } else if n.kind == NOTE_DROP {
+            for i in 0u64..host.drops.items.len() {
+                if host.drops.items[i].entity_id != n.a { continue }
+                broadcast_item_drop_spawn(mut slots, host.drops.items[i], mut host.mob_pkt_scratch, host.books)
+                break
+            }
+        } else {
+            let at: u64 = pack_block_pos_1211(n.x.to_i64().to_i32(), n.y.to_i64().to_i32(), n.z.to_i64().to_i32())
+            let out = std.bytes.Bytes.with_capacity(20u64)
+            if n.kind == NOTE_LEVEL_EVENT {
+                write_i32_be(mut out, n.a)
+                out.push_u64_be(at)
+                write_i32_be(mut out, n.b)
+                out.push_byte(0u8)
+                send_note(mut slots, n, S2C_LEVEL_EVENT, std.bytes.Bytes.into_vec(move out).view_of(), 64.0)
+            } else {
+                out.push_u64_be(at)
+                out.push_byte(n.a.to_i64().to_u64().to_u8())
+                out.push_byte(n.b.to_i64().to_u64().to_u8())
+                write_varint(mut out, n.c)
+                send_note(mut slots, n, S2C_BLOCK_EVENT, std.bytes.Bytes.into_vec(move out).view_of(), 64.0)
+            }
+        }
+    }
+}
+
+/// A number from 0 up to 1.
+///
+/// @derived net/minecraft/util/RandomSource.nextFloat
+pub fn note_roll(mut host: WorldHost) -> f32 {
+    ((mech_next_u64(mut host.mech) >> 40u64).to_i64().to_f64() / 16777216.0).to_f32()
+}

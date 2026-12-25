@@ -330,7 +330,6 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     let hit_x: f32 = cursor_x + (clicked.x - target_pos.x).to_f32()
     let hit_z: f32 = cursor_z + (clicked.z - target_pos.z).to_f32()
     let shaped: u16 = if merged is .Some(_) { place_state } else { placed_shape(host, dim, target_pos, place_state, hit_x, hit_z) }
-    let origins: Vec<mc_world.BlockPos> = [target_pos]
     // What the placed cells held, to put back if a plugin refuses the placement.
     let replaced: Vec<(mc_world.BlockPos, u16)> = []
     if merged is .None {
@@ -341,7 +340,6 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             let set_res = try host.set_block_in_dim(dim, at, part)
             if set_res is .Ok(was) {
                 replaced.push((at, was))
-                origins.push(at)
                 broadcast_block_update(mut slots, actor_idx, at, part, sequence)
             }
         }
@@ -384,8 +382,13 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         // A listener may have changed the block it was told of.
         let now = try host.get_block_in_dim(dim, target_pos)
         broadcast_block_update(mut slots, actor_idx, target_pos, match now { .Ok(state) => state, .Err(_) => shaped }, sequence)
-        host.schedule_updates_in(dim, target_pos)
-        settle_and_announce(mut slots, mut host, dim, origins.view_of())
+        settle_change(mut host, dim, target_pos, was, shaped)
+        for (at, old) in replaced.view_of() {
+            if (try host.get_block_in_dim(dim, at)) is .Ok(part) { settle_change(mut host, dim, at, old, part) }
+        }
+        host.swap_dim(dim)
+        placed_by_hand(mut host, target_pos, shaped)
+        host.swap_dim(dim)
     } else {
         let ack = encode_ack_block_change(sequence)
         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())

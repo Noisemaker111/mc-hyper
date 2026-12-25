@@ -1,23 +1,22 @@
-/// Deterministic scheduled block-tick priority queue (`BlockTickScheduler`),
-/// real Vanilla 1.21.1 Redstone simulation (wire power `0..=15`, levers, torches,
-/// repeaters, redstone blocks, lamps, oak/iron doors), and real Overworld Fluid
-/// simulation (water/lava levels `0..=7` + falling `8`, infinite water sources,
-/// water + lava -> obsidian/cobblestone/stone).
+/// The ticks blocks and fluids have asked for, in stock's order, and how water and lava flow.
+///
+/// @derived net/minecraft/world/ticks/LevelTicks
 namespace mc_proto
 
 pub const TICK_KIND_FLUID: u8 = 1u8
-pub const TICK_KIND_REDSTONE: u8 = 2u8
-pub const TICK_KIND_RELEASE: u8 = 3u8
+pub const TICK_KIND_BLOCK: u8 = 2u8
 
-pub const WATER_FLOW_DELAY_TICKS: i64 = 5i64
-pub const LAVA_FLOW_DELAY_TICKS: i64 = 30i64
-pub const REDSTONE_WIRE_DELAY_TICKS: i64 = 1i64
-pub const REDSTONE_TORCH_DELAY_TICKS: i64 = 2i64
-pub const REDSTONE_LAMP_OFF_DELAY_TICKS: i64 = 4i64
+/// @derived net/minecraft/server/level/ServerLevel.MAX_SCHEDULED_TICKS_PER_TICK
+priv const MOST_TICKS: u64 = 65536u64
 
-pub const BLOCK_TICK_HEAP_CAP: u64 = 4096u64
-pub const BLOCK_TICK_MAX_PER_TICK: u64 = 128u64
+/// How far around the spawn entities tick with `spawnChunkRadius` at its usual 2.
+///
+/// @derived net/minecraft/server/level/ServerLevel.setDefaultSpawnPos
+priv const SPAWN_ENTITY_CHUNKS: i32 = 1
 
+/// `what` is the block, or the fluid as `fluid_type` numbers it, that asked; 0 takes any.
+///
+/// @derived net/minecraft/world/ticks/ScheduledTick
 @derive(Copy, Eq, Show)
 pub struct ScheduledBlockTick {
     pub trigger_tick: i64
@@ -26,618 +25,157 @@ pub struct ScheduledBlockTick {
     pub pos: mc_world.BlockPos
     pub kind: u8
     pub dim: u8
+    pub what: u16
 }
 
-/// Deterministic strict ordering: earliest `trigger_tick`, then lowest `priority`, then FIFO `seq`.
+/// Earliest first, then lowest `priority`, then first asked.
+///
+/// @derived net/minecraft/world/ticks/ScheduledTick.DRAIN_ORDER
 @inline(always)
-/// @derived net/minecraft/world/level/ticks/ScheduledTick.DRAIN_ORDER
 priv fn tick_is_earlier(a: ScheduledBlockTick, b: ScheduledBlockTick) -> bool {
-    if a.trigger_tick != b.trigger_tick {
-        return a.trigger_tick < b.trigger_tick
-    }
-    if a.priority != b.priority {
-        return a.priority < b.priority
-    }
+    if a.trigger_tick != b.trigger_tick { return a.trigger_tick < b.trigger_tick }
+    if a.priority != b.priority { return a.priority < b.priority }
     a.seq < b.seq
 }
 
-/// Pre-allocated binary min-heap block-tick scheduler (0 heap allocations per steady-state tick).
+/// A binary min-heap of ticks. One place waits for one tick of a kind and block at a time.
+///
+/// @derived net/minecraft/world/ticks/LevelTicks
 pub struct BlockTickScheduler {
     pub heap: Vec<ScheduledBlockTick>
-    pub due_buf: Vec<ScheduledBlockTick>
+    pub pending: Set<(u8, u8, u16, mc_world.BlockPos)>
+    /// What is still to run of the tick under way.
+    pub due: Set<(u8, u8, u16, mc_world.BlockPos)>
     pub next_seq: u64
-    pub total_executed: u64
     /// The dimension `WorldHost.swap_dim` has put in the overworld's place.
     pub dim: u8
+    /// Due, but in a chunk nobody is near; they run once somebody is.
+    pub asleep: Vec<ScheduledBlockTick>
+    /// Where the world runs: the middle chunk of each player and of the spawn, and how far around.
+    pub awake: Vec<(u8, mc_world.ChunkPos, i32)>
 }
 
-/// @derived net/minecraft/world/level/ticks/LevelTicks.<init>
+/// @derived net/minecraft/world/ticks/LevelTicks.<init>
 pub fn BlockTickScheduler.new() -> BlockTickScheduler {
     BlockTickScheduler {
-        heap: Vec.with_capacity<ScheduledBlockTick>(BLOCK_TICK_HEAP_CAP),
-        due_buf: Vec.with_capacity<ScheduledBlockTick>(BLOCK_TICK_MAX_PER_TICK),
+        heap: [],
+        pending: Set.new<(u8, u8, u16, mc_world.BlockPos)>(),
+        due: Set.new<(u8, u8, u16, mc_world.BlockPos)>(),
         next_seq: 1u64,
-        total_executed: 0u64,
         dim: 0u8,
+        asleep: [],
+        awake: [],
     }
 }
 
-/// @derived net/minecraft/world/level/ticks/LevelTicks.count
-pub fn BlockTickScheduler.len(sched: BlockTickScheduler) -> u64 {
-    sched.heap.len()
+/// @derived net/minecraft/world/ticks/LevelTicks.count
+pub fn BlockTickScheduler.len(sched: BlockTickScheduler) -> u64 { sched.heap.len() + sched.asleep.len() }
+
+/// `schedule_for` a tick that is the same whatever stands there.
+///
+/// @derived net/minecraft/world/ticks/LevelTicks.schedule
+pub fn BlockTickScheduler.schedule(mut sched: BlockTickScheduler, trigger_tick: i64, priority: i8, pos: mc_world.BlockPos, kind: u8) -> bool {
+    sched.schedule_for(trigger_tick, priority, pos, kind, 0u16)
 }
 
-/// Schedules `(pos, kind)` at `trigger_tick` with `priority` (lower runs first).
-/// The tick belongs to the dimension swapped in. Deduplicates existing pending ticks at `<= trigger_tick` for the same `(pos, kind)`.
-@budget(max_heap_allocs: 0)
-/// @derived net/minecraft/world/level/ticks/LevelTicks.schedule
-pub fn BlockTickScheduler.schedule(
-    mut sched: BlockTickScheduler,
-    trigger_tick: i64,
-    priority: i8,
-    pos: mc_world.BlockPos,
-    kind: u8,
-) -> bool {
-    let n: u64 = sched.heap.len()
-    // Deduplicate: skip if an equal-or-earlier tick for the exact same (pos, kind) is already queued.
-    for i in 0u64..n {
-        let cur = sched.heap[i]
-        if cur.pos == pos && cur.kind == kind && cur.dim == sched.dim && cur.trigger_tick <= trigger_tick {
-            return false
-        }
-    }
-    if n >= BLOCK_TICK_HEAP_CAP {
-        return false
-    }
-    let seq: u64 = sched.next_seq
+/// Asks for a tick at `trigger_tick`, in the dimension swapped in. False if one already waits.
+///
+/// @derived net/minecraft/world/ticks/LevelTicks.schedule
+pub fn BlockTickScheduler.schedule_for(mut sched: BlockTickScheduler, trigger_tick: i64, priority: i8, pos: mc_world.BlockPos, kind: u8, what: u16) -> bool {
+    if !sched.pending.insert((sched.dim, kind, what, pos)) { return false }
+    let asked = ScheduledBlockTick { trigger_tick, priority, seq: sched.next_seq, pos, kind, dim: sched.dim, what }
     sched.next_seq += 1u64
-    sched.heap.push(ScheduledBlockTick { trigger_tick, priority, seq, pos, kind, dim: sched.dim })
-
-    // Sift up
-    let idx: u64 = n
-    while idx > 0u64 {
-        let parent: u64 = (idx - 1u64) >> 1u64
-        if tick_is_earlier(sched.heap[idx], sched.heap[parent]) {
-            let tmp = sched.heap[parent]
-            sched.heap[parent] = sched.heap[idx]
-            sched.heap[idx] = tmp
-            idx = parent
-        } else {
-            break
-        }
-    }
+    sched.put_in(asked)
     true
 }
 
-/// Pops all scheduled ticks with `trigger_tick <= current_tick` (up to `BLOCK_TICK_MAX_PER_TICK`)
-/// into `sched.due_buf` in deterministic priority order with zero heap allocations.
-@budget(max_heap_allocs: 0)
-/// @derived net/minecraft/world/level/ticks/LevelTicks.tick
-pub fn BlockTickScheduler.pop_due_zero_alloc(mut sched: BlockTickScheduler, current_tick: i64) -> u64 {
-    sched.due_buf.clear()
-    let popped: u64 = 0u64
-    while popped < BLOCK_TICK_MAX_PER_TICK && sched.heap.len() > 0u64 {
-        if sched.heap[0].trigger_tick > current_tick {
-            break
-        }
-        let top = sched.heap[0]
-        sched.due_buf.push(top)
-        popped += 1u64
-
-        let last_idx: u64 = sched.heap.len() - 1u64
-        let last = sched.heap.pop() catch {
-            NotFound { .. } => break,
-        }
-        if last_idx == 0u64 {
-            break
-        }
-        sched.heap[0] = last
-        // Sift down
-        let idx: u64 = 0u64
-        let len: u64 = sched.heap.len()
-        loop {
-            let left: u64 = (idx << 1u64) + 1u64
-            if left >= len {
-                break
-            }
-            let right: u64 = left + 1u64
-            let best: u64 = if right < len && tick_is_earlier(sched.heap[right], sched.heap[left]) {
-                right
-            } else {
-                left
-            }
-            if tick_is_earlier(sched.heap[best], sched.heap[idx]) {
-                let tmp = sched.heap[idx]
-                sched.heap[idx] = sched.heap[best]
-                sched.heap[best] = tmp
-                idx = best
-            } else {
-                break
-            }
-        }
-    }
-    sched.total_executed += popped
-    popped
-}
-
-// ---------------------------------------------------------------------------
-// World Block Helpers
-// ---------------------------------------------------------------------------
-
-@inline(always)
-/// @derived net/minecraft/world/level/BlockGetter.getBlockState
-priv fn get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
-    let r: Option<u16> = try host.get_block(pos)
-    r ?? mc_world.AIR_STATE
-}
-
-@inline(always)
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isRedstoneConductor
-priv fn is_solid_conductor(st: u16) -> bool {
-    !mc_world.is_passable_state(st)
-        && !mc_world.is_chest_state(st)
-        && !mc_world.is_door_state(st)
-        && st != mc_world.REDSTONE_BLOCK_STATE
-}
-
-/// Returns `(dx, dz)` unit step for repeater facing `0=N(-Z), 1=S(+Z), 2=W(-X), 3=E(+X)`.
-/// Note: in Minecraft, a repeater's `facing` points toward its BACK (input) or FRONT:
-/// `facing=north` receives input from north (`-Z`) or south (`+Z`)? In Vanilla, a repeater's
-/// `facing` property is the direction the player faced, i.e., `facing=north` outputs NORTH (`-Z`)
-/// and reads input from SOUTH (`+Z`).
-@inline(always)
-/// @derived net/minecraft/world/level/block/DiodeBlock.updateNeighborsInFront
-priv fn repeater_front_delta(facing: u8) -> (i32, i32) {
-    match facing {
-        0u8 => (0, -1), // north
-        1u8 => (0, 1), // south
-        2u8 => (-1, 0), // west
-        _ => (1, 0), // east
+/// @derived net/minecraft/world/ticks/LevelChunkTicks.scheduleUnchecked
+priv fn BlockTickScheduler.put_in(mut sched: BlockTickScheduler, t: ScheduledBlockTick) {
+    let idx: u64 = sched.heap.len()
+    sched.heap.push(t)
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) >> 1u64
+        if !tick_is_earlier(sched.heap[idx], sched.heap[parent]) { break }
+        let tmp = sched.heap[parent]
+        sched.heap[parent] = sched.heap[idx]
+        sched.heap[idx] = tmp
+        idx = parent
     }
 }
 
-/// Direct strong redstone power emitted by block `nb_pos` (offset `(dx, dy, dz)` from target `pos`)
-/// directly toward `pos`.
+/// Whether blocks tick at `pos`; with `more` 0 whether entities do, one chunk nearer.
 ///
-/// @derived net/minecraft/world/level/SignalGetter.getSignal
-priv fn direct_power_from_neighbor(host: WorldHost, pos: mc_world.BlockPos, dx: i32, dy: i32, dz: i32) -> u8 {
-    let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
-    let st: u16 = get_block_or_air(host, nb)
-    if st == mc_world.REDSTONE_BLOCK_STATE {
-        return 15u8
-    }
-    if mc_world.is_lever_powered(st) {
-        return 15u8
-    }
-    if st == mc_world.REDSTONE_TORCH_LIT_STATE && dy != 1 {
-        // Lit redstone torch powers blocks horizontally and above it (i.e. target is NOT below torch).
-        return 15u8
-    }
-    if dy == 0 && mc_world.is_repeater_state(st) {
-        let (_delay, facing, _locked, powered) = mc_world.repeater_props(st)
-        if powered {
-            let (fx, fz) = repeater_front_delta(facing)
-            // Repeater at nb outputs to nb + (fx, 0, fz); that equals pos iff (dx + fx == 0 && dz + fz == 0).
-            if dx + fx == 0 && dz + fz == 0 {
-                return 15u8
-            }
-        }
-    }
-    0u8
-}
-
-/// Strong redstone power received by a solid block `pos` (used for torch inversion & solid conduction).
-///
-/// @derived net/minecraft/world/level/SignalGetter.getDirectSignalTo
-priv fn strong_power_into_block(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
-    let best: u8 = 0u8
-    let dirs_x: [i32; 6] = [1, -1, 0, 0, 0, 0]
-    let dirs_y: [i32; 6] = [0, 0, 1, -1, 0, 0]
-    let dirs_z: [i32; 6] = [0, 0, 0, 0, 1, -1]
-    for i in 0u64..6u64 {
-        let p: u8 = direct_power_from_neighbor(host, pos, dirs_x[i], dirs_y[i], dirs_z[i])
-        if p > best { best = p }
-    }
-    // Redstone wire sitting directly on top of a solid block weakly/strongly powers components on it
-    let above_st: u16 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
-    if mc_world.is_redstone_wire_state(above_st) {
-        let wp: u8 = mc_world.redstone_wire_power(above_st)
-        if wp > best { best = wp }
-    }
-    best
-}
-
-/// Computes total Vanilla redstone signal (`0..=15`) powering a component (`redstone_lamp`,
-/// `oak_door`, `iron_door`, `repeater` input) at `pos`.
-///
-/// @derived net/minecraft/world/level/SignalGetter.getBestNeighborSignal
-pub fn compute_redstone_power_at(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
-    let best: u8 = 0u8
-    let dirs_x: [i32; 6] = [1, -1, 0, 0, 0, 0]
-    let dirs_y: [i32; 6] = [0, 0, 1, -1, 0, 0]
-    let dirs_z: [i32; 6] = [0, 0, 0, 0, 1, -1]
-    for i in 0u64..6u64 {
-        let dx: i32 = dirs_x[i]
-        let dy: i32 = dirs_y[i]
-        let dz: i32 = dirs_z[i]
-        let dp: u8 = direct_power_from_neighbor(host, pos, dx, dy, dz)
-        if dp > best { best = dp }
-
-        let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
-        let nb_st: u16 = get_block_or_air(host, nb)
-        if mc_world.is_redstone_wire_state(nb_st) && dy >= 0 {
-            let wp: u8 = mc_world.redstone_wire_power(nb_st)
-            if wp > best { best = wp }
-        } else if is_solid_conductor(nb_st) {
-            let sp: u8 = strong_power_into_block(host, nb)
-            if sp > best { best = sp }
-        }
-    }
-    best
-}
-
-/// Computes direct non-wire incoming redstone power (`0..=15`) for a `redstone_wire` at `pos`.
-///
-/// @derived net/minecraft/world/level/block/RedStoneWireBlock.calculateTargetStrength
-priv fn compute_wire_direct_power_at(host: WorldHost, pos: mc_world.BlockPos) -> u8 {
-    let best: u8 = 0u8
-    let dirs_x: [i32; 6] = [1, -1, 0, 0, 0, 0]
-    let dirs_y: [i32; 6] = [0, 0, 1, -1, 0, 0]
-    let dirs_z: [i32; 6] = [0, 0, 0, 0, 1, -1]
-    for i in 0u64..6u64 {
-        let dx: i32 = dirs_x[i]
-        let dy: i32 = dirs_y[i]
-        let dz: i32 = dirs_z[i]
-        let dp: u8 = direct_power_from_neighbor(host, pos, dx, dy, dz)
-        if dp > best { best = dp }
-
-        let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
-        let nb_st: u16 = get_block_or_air(host, nb)
-        if is_solid_conductor(nb_st) {
-            for j in 0u64..6u64 {
-                let sp: u8 = direct_power_from_neighbor(host, nb, dirs_x[j], dirs_y[j], dirs_z[j])
-                if sp > best { best = sp }
-            }
-        }
-    }
-    best
-}
-
-/// Solves exact Vanilla redstone wire power levels (`0..=15`) across the connected wire
-/// component containing `seed_pos` in a single tick (eliminating wire self-feed decay loops).
-///
-/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updatePowerStrength
-priv fn recompute_wire_network(
-    mut host: WorldHost,
-    seed_pos: mc_world.BlockPos,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let max_nodes: u64 = 128u64
-    let nodes: Vec<mc_world.BlockPos> = Vec.with_capacity<mc_world.BlockPos>(32u64)
-    let orig_states: Vec<u16> = Vec.with_capacity<u16>(32u64)
-    let powers: Vec<u8> = Vec.with_capacity<u8>(32u64)
-    let seen: Set<mc_world.BlockPos> = Set.new<mc_world.BlockPos>()
-
-    let seed_st: u16 = get_block_or_air(host, seed_pos)
-    if !mc_world.is_redstone_wire_state(seed_st) {
-        return
-    }
-    let _ = seen.insert(seed_pos)
-    nodes.push(seed_pos)
-    orig_states.push(seed_st)
-    powers.push(compute_wire_direct_power_at(host, seed_pos))
-
-    // 1. Discover connected redstone_wire component (horizontal + +/-1Y stair steps)
-    let hx: [i32; 4] = [1, -1, 0, 0]
-    let hz: [i32; 4] = [0, 0, 1, -1]
-    let head: u64 = 0u64
-    while head < nodes.len() && nodes.len() < max_nodes {
-        let cur = nodes[head]
-        head += 1u64
-        for i in 0u64..4u64 {
-            for dy in -1i32..=1i32 {
-                let nb = mc_world.BlockPos { x: cur.x + hx[i], y: cur.y + dy, z: cur.z + hz[i] }
-                if seen.contains(nb) {
-                    continue
-                }
-                let nst: u16 = get_block_or_air(host, nb)
-                if mc_world.is_redstone_wire_state(nst) {
-                    let _ = seen.insert(nb)
-                    nodes.push(nb)
-                    orig_states.push(nst)
-                    powers.push(compute_wire_direct_power_at(host, nb))
-                    if nodes.len() >= max_nodes {
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Relax wire-to-wire propagation (`neighbor - 1`, exact Vanilla distance falloff 15..0)
-    let nn: u64 = nodes.len()
-    for _pass in 0u64..16u64 {
-        let any_improved = false
-        for i in 0u64..nn {
-            let p_i: u8 = powers[i]
-            if p_i <= 1u8 {
-                continue
-            }
-            let prop_p: u8 = p_i - 1u8
-            let pi_pos = nodes[i]
-            for j in 0u64..nn {
-                if i == j || powers[j] >= prop_p {
-                    continue
-                }
-                let pj_pos = nodes[j]
-                let dx: i32 = pi_pos.x - pj_pos.x
-                let dz: i32 = pi_pos.z - pj_pos.z
-                let dy: i32 = pi_pos.y - pj_pos.y
-                let manh_xz: i32 = (if dx < 0 { -dx } else { dx }) + (if dz < 0 { -dz } else { dz })
-                let abs_y: i32 = if dy < 0 { -dy } else { dy }
-                if manh_xz == 1 && abs_y <= 1 {
-                    powers[j] = prop_p
-                    any_improved = true
-                }
-            }
-        }
-        if !any_improved {
-            break
-        }
-    }
-
-    // 3. Apply changed wire states and notify adjacent redstone components (lamps, doors, repeaters, torches)
-    for i in 0u64..nn {
-        let want_st: u16 = mc_world.redstone_wire_with_power(orig_states[i], powers[i])
-        if want_st != orig_states[i] {
-            apply_scheduled_block_change(mut host, nodes[i], want_st, current_tick, mut changed)
-        }
-    }
-}
-
-/// Schedules redstone and fluid updates for `pos` and its immediate neighborhood whenever a
-/// block is placed, broken, or toggled (e.g. lever flip, water bucket, block break).
-///
-/// @derived net/minecraft/world/level/Level.updateNeighborsAt
-pub fn schedule_updates_around(
-    mut host: WorldHost,
-    center: mc_world.BlockPos,
-    current_tick: i64,
-) {
-    let ox: [i32; 7] = [0, 1, -1, 0, 0, 0, 0]
-    let oy: [i32; 7] = [0, 0, 0, 1, -1, 0, 0]
-    let oz: [i32; 7] = [0, 0, 0, 0, 0, 1, -1]
-
-    for i in 0u64..7u64 {
-        let p = mc_world.BlockPos { x: center.x + ox[i], y: center.y + oy[i], z: center.z + oz[i] }
-        let st: u16 = get_block_or_air(host, p)
-        if mc_world.is_water_state(st) {
-            let _ = host.tick_sched.schedule(current_tick + WATER_FLOW_DELAY_TICKS, 0i8, p, TICK_KIND_FLUID)
-        } else if mc_world.is_lava_state(st) {
-            let delay: i64 = if host.tick_sched.dim == DIM_NETHER { 10i64 } else { LAVA_FLOW_DELAY_TICKS }
-            let _ = host.tick_sched.schedule(current_tick + delay, 0i8, p, TICK_KIND_FLUID)
-        } else if mc_world.is_fire_state(st) {
-            let _ = host.tick_sched.schedule(current_tick + 1i64, 0i8, p, TICK_KIND_FIRE_CHECK)
-        } else if mc_world.is_redstone_wire_state(st)
-            || mc_world.is_door_state(st)
-            || mc_world.is_any_piston_state(st)
-            || mc_world.is_dispenser_or_dropper_state(st)
-            || mc_world.is_powered_rail_state(st)
-        {
-            let _ = host.tick_sched.schedule(current_tick + REDSTONE_WIRE_DELAY_TICKS, -1i8, p, TICK_KIND_REDSTONE)
-        } else if st == mc_world.REDSTONE_TORCH_LIT_STATE || st == mc_world.REDSTONE_TORCH_UNLIT_STATE {
-            let _ = host.tick_sched.schedule(current_tick + REDSTONE_TORCH_DELAY_TICKS, -1i8, p, TICK_KIND_REDSTONE)
-        } else if st == mc_world.REDSTONE_LAMP_LIT_STATE || st == mc_world.REDSTONE_LAMP_UNLIT_STATE {
-            let delay: i64 = if st == mc_world.REDSTONE_LAMP_UNLIT_STATE {
-                REDSTONE_WIRE_DELAY_TICKS
-            } else {
-                REDSTONE_LAMP_OFF_DELAY_TICKS
-            }
-            let _ = host.tick_sched.schedule(current_tick + delay, 0i8, p, TICK_KIND_REDSTONE)
-        } else if mc_world.is_repeater_state(st) {
-            let (d, _f, _l, _pw) = mc_world.repeater_props(st)
-            let _ = host.tick_sched.schedule(current_tick + (d.to_i64() * 2i64), -2i8, p, TICK_KIND_REDSTONE)
-        } else if is_solid_conductor(st) && i > 0u64 {
-            // Solid block next to a changed redstone source can conduct to components on its other faces
-            for j in 1u64..7u64 {
-                let p2 = mc_world.BlockPos { x: p.x + ox[j], y: p.y + oy[j], z: p.z + oz[j] }
-                let st2: u16 = get_block_or_air(host, p2)
-                if mc_world.is_redstone_wire_state(st2)
-                    || mc_world.is_door_state(st2)
-                    || mc_world.is_any_piston_state(st2)
-                    || mc_world.is_dispenser_or_dropper_state(st2)
-                    || mc_world.is_powered_rail_state(st2)
-                {
-                    let _ = host.tick_sched.schedule(current_tick + REDSTONE_WIRE_DELAY_TICKS, -1i8, p2, TICK_KIND_REDSTONE)
-                } else if st2 == mc_world.REDSTONE_TORCH_LIT_STATE || st2 == mc_world.REDSTONE_TORCH_UNLIT_STATE {
-                    let _ = host.tick_sched.schedule(current_tick + REDSTONE_TORCH_DELAY_TICKS, -1i8, p2, TICK_KIND_REDSTONE)
-                } else if st2 == mc_world.REDSTONE_LAMP_LIT_STATE || st2 == mc_world.REDSTONE_LAMP_UNLIT_STATE {
-                    let d2: i64 = if st2 == mc_world.REDSTONE_LAMP_UNLIT_STATE { REDSTONE_WIRE_DELAY_TICKS } else { REDSTONE_LAMP_OFF_DELAY_TICKS }
-                    let _ = host.tick_sched.schedule(current_tick + d2, 0i8, p2, TICK_KIND_REDSTONE)
-                } else if mc_world.is_repeater_state(st2) {
-                    let (d, _f, _l, _pw) = mc_world.repeater_props(st2)
-                    let _ = host.tick_sched.schedule(current_tick + (d.to_i64() * 2i64), -2i8, p2, TICK_KIND_REDSTONE)
-                }
-            }
-        }
-    }
-
-    // Also schedule diagonal +/-1Y redstone wire neighbors for stair-stepped redstone lines
-    let hx: [i32; 4] = [1, -1, 0, 0]
-    let hz: [i32; 4] = [0, 0, 1, -1]
-    for i in 0u64..4u64 {
-        for dy in -1i32..=1i32 {
-            if dy == 0 { continue }
-            let dp = mc_world.BlockPos { x: center.x + hx[i], y: center.y + dy, z: center.z + hz[i] }
-            if mc_world.is_redstone_wire_state(get_block_or_air(host, dp)) {
-                let _ = host.tick_sched.schedule(current_tick + REDSTONE_WIRE_DELAY_TICKS, -1i8, dp, TICK_KIND_REDSTONE)
-            }
-        }
-    }
-}
-
-/// @derived net/minecraft/world/level/Level.setBlock
-fn apply_scheduled_block_change(
-    mut host: WorldHost,
-    pos: mc_world.BlockPos,
-    new_state: u16,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let res = try host.set_block(pos, new_state)
-    if res is .Ok(old_st) && old_st != new_state {
-        changed.push((pos, new_state))
-        schedule_updates_around(mut host, pos, current_tick)
-        // Lava here, beside or below may now touch water.
-        let _ = harden_lava(mut host, pos, current_tick, mut changed)
-        for side in 0u64..5u64 {
-            let near: mc_world.BlockPos = if side < 4u64 { beside_pos(pos, side) } else { mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z } }
-            let _ = harden_lava(mut host, near, current_tick, mut changed)
-        }
-    }
-}
-
-/// Lava with water over or beside it sets at once: a source to obsidian, a flow to cobblestone.
-///
-/// @derived net/minecraft/world/level/block/LiquidBlock.shouldSpreadLiquid
-priv fn harden_lava(mut host: WorldHost, p: mc_world.BlockPos, now: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) -> bool {
-    let st: u16 = get_block_or_air(host, p)
-    if !mc_world.is_lava_state(st) { return false }
-    for side in 0u64..5u64 {
-        let nb: mc_world.BlockPos = if side < 4u64 { beside_pos(p, side) } else { mc_world.BlockPos { x: p.x, y: p.y + 1, z: p.z } }
-        if fluid_of(get_block_or_air(host, nb)).kind != FLUID_WATER { continue }
-        let formed: u16 = if st == mc_world.LAVA_STATE { mc_world.OBSIDIAN_1211_STATE } else { mc_world.COBBLESTONE_STATE }
-        apply_scheduled_block_change(mut host, p, formed, now, mut changed)
-        return true
+/// @derived net/minecraft/server/level/DistanceManager.inBlockTickingRange
+pub fn BlockTickScheduler.runs_in(sched: BlockTickScheduler, dim: u8, pos: mc_world.BlockPos, more: i32) -> bool {
+    let at: mc_world.ChunkPos = chunk_of(pos)
+    for (d, mid, far) in sched.awake.view_of() {
+        if d == dim && abs_i32(at.x - mid.x) <= far + more && abs_i32(at.z - mid.z) <= far + more { return true }
     }
     false
 }
 
-/// Evaluates one due redstone block tick at `pos`.
+/// @derived net/minecraft/core/SectionPos.blockToSectionCoord
+pub fn chunk_of(pos: mc_world.BlockPos) -> mc_world.ChunkPos {
+    mc_world.ChunkPos { x: mc_world.floor_div_16(pos.x), z: mc_world.floor_div_16(pos.z) }
+}
+
+/// Notes where the players are, and puts back what slept if that has changed. The spawn is kept
+/// going whoever is there, as far out as `spawnChunkRadius` says.
 ///
-/// @derived net/minecraft/world/level/block/DiodeBlock.tick
-priv fn eval_redstone_tick(
-    mut slots: Vec<SessionSlot>,
-    mut host: WorldHost,
-    pos: mc_world.BlockPos,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let st: u16 = get_block_or_air(host, pos)
-
-    if mc_world.is_redstone_wire_state(st) {
-        recompute_wire_network(mut host, pos, current_tick, mut changed)
-        return
+/// @derived net/minecraft/server/level/DistanceManager.runAllUpdates
+priv fn wake_ticks(slots: [SessionSlot], mut host: WorldHost) {
+    let spawn = mc_world.BlockPos { x: floor_f64_i32(host.spawn_x), y: 0, z: floor_f64_i32(host.spawn_z) }
+    let awake: Vec<(u8, mc_world.ChunkPos, i32)> = [(DIM_OVERWORLD, chunk_of(spawn), SPAWN_ENTITY_CHUNKS)]
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        let mid = mc_world.ChunkPos { x: slots[i].conn.current_chunk_x, z: slots[i].conn.current_chunk_z }
+        awake.push((slots[i].conn.dimension, mid, host.chunk_radius))
     }
+    if awake == host.tick_sched.awake { return }
+    host.tick_sched.awake = move awake
+    let asleep: Vec<ScheduledBlockTick> = std.mem.replace(mut host.tick_sched.asleep, [])
+    for t in asleep.view_of() { host.tick_sched.put_in(t) }
+}
 
-    if mc_world.is_any_piston_state(st) {
-        eval_piston_redstone_tick(mut host, pos, st, current_tick, mut changed)
-        return
-    }
-
-    if mc_world.is_dispenser_or_dropper_state(st) {
-        eval_dispenser_redstone_tick(mut slots, mut host, pos, st, current_tick, mut changed)
-        return
-    }
-
-    if mc_world.is_powered_rail_state(st) {
-        // Powered rails conduct redstone power up to 8 blocks along a contiguous line
-        let shape: u8 = mc_world.rail_shape(st)
-        let direct_p: bool = compute_redstone_power_at(host, pos) > 0u8
-        let want_lit: bool = direct_p
-        if !want_lit {
-            let (ax, az): (i32, i32) = if shape == 1u8 || shape == 2u8 || shape == 3u8 { (1, 0) } else { (0, 1) }
-            for dir_sign in 0u64..2u64 {
-                let sgn: i32 = if dir_sign == 0u64 { 1 } else { -1 }
-                for dist in 1i32..=8i32 {
-                    let np = mc_world.BlockPos { x: pos.x + ax * sgn * dist, y: pos.y, z: pos.z + az * sgn * dist }
-                    let nst: u16 = get_block_or_air(host, np)
-                    if !mc_world.is_powered_rail_state(nst) {
-                        break
-                    }
-                    if compute_redstone_power_at(host, np) > 0u8 {
-                        want_lit = true
-                        break
-                    }
-                }
-                if want_lit { break }
-            }
-        }
-        let next_st: u16 = mc_world.powered_rail_state_from(shape, want_lit)
-        if next_st != st {
-            apply_scheduled_block_change(mut host, pos, next_st, current_tick, mut changed)
-        }
-        return
-    }
-
-    if st == mc_world.REDSTONE_LAMP_LIT_STATE || st == mc_world.REDSTONE_LAMP_UNLIT_STATE {
-        let p: u8 = compute_redstone_power_at(host, pos)
-        let want_st: u16 = if p > 0u8 { mc_world.REDSTONE_LAMP_LIT_STATE } else { mc_world.REDSTONE_LAMP_UNLIT_STATE }
-        if want_st != st {
-            apply_scheduled_block_change(mut host, pos, want_st, current_tick, mut changed)
-        }
-        return
-    }
-
-    if st == mc_world.REDSTONE_TORCH_LIT_STATE || st == mc_world.REDSTONE_TORCH_UNLIT_STATE {
-        let below = mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
-        let below_powered: bool = strong_power_into_block(host, below) > 0u8
-        let want_st: u16 = if below_powered { mc_world.REDSTONE_TORCH_UNLIT_STATE } else { mc_world.REDSTONE_TORCH_LIT_STATE }
-        if want_st != st {
-            apply_scheduled_block_change(mut host, pos, want_st, current_tick, mut changed)
-        }
-        return
-    }
-
-    if mc_world.is_repeater_state(st) {
-        let (_delay, facing, locked, cur_powered) = mc_world.repeater_props(st)
-        if locked {
-            return
-        }
-        let (fx, fz) = repeater_front_delta(facing)
-        let back_pos = mc_world.BlockPos { x: pos.x - fx, y: pos.y, z: pos.z - fz }
-        let back_st: u16 = get_block_or_air(host, back_pos)
-        let in_power: u8 = if mc_world.is_redstone_wire_state(back_st) {
-            mc_world.redstone_wire_power(back_st)
+/// Takes out every tick due by `now` where the world runs, in order; from then on its place may ask again.
+///
+/// @derived net/minecraft/world/ticks/LevelTicks.collectTicks
+pub fn BlockTickScheduler.pop_due(mut sched: BlockTickScheduler, now: i64) -> Vec<ScheduledBlockTick> {
+    let out: Vec<ScheduledBlockTick> = []
+    while out.len() < MOST_TICKS && !sched.heap.is_empty() && sched.heap[0].trigger_tick <= now {
+        let top: ScheduledBlockTick = sched.heap[0]
+        if sched.runs_in(top.dim, top.pos, 1) {
+            let _ = sched.pending.remove((top.dim, top.kind, top.what, top.pos))
+            let _ = sched.due.insert((top.dim, top.kind, top.what, top.pos))
+            out.push(top)
         } else {
-            let dp: u8 = direct_power_from_neighbor(host, pos, -fx, 0, -fz)
-            if dp > 0u8 {
-                dp
-            } else if is_solid_conductor(back_st) {
-                strong_power_into_block(host, back_pos)
-            } else {
-                0u8
-            }
+            sched.asleep.push(top)
         }
-        let want_powered: bool = in_power > 0u8
-        if want_powered != cur_powered {
-            let next_st: u16 = mc_world.repeater_with_powered(st, want_powered)
-            apply_scheduled_block_change(mut host, pos, next_st, current_tick, mut changed)
+        let .Ok(last) = try sched.heap.pop() else { break }
+        let len: u64 = sched.heap.len()
+        if len == 0u64 { break }
+        sched.heap[0] = last
+        let idx: u64 = 0u64
+        loop {
+            let left: u64 = (idx << 1u64) + 1u64
+            if left >= len { break }
+            let right: u64 = left + 1u64
+            let best: u64 = if right < len && tick_is_earlier(sched.heap[right], sched.heap[left]) { right } else { left }
+            if !tick_is_earlier(sched.heap[best], sched.heap[idx]) { break }
+            let tmp = sched.heap[idx]
+            sched.heap[idx] = sched.heap[best]
+            sched.heap[best] = tmp
+            idx = best
         }
-        return
     }
+    out
+}
 
-    if mc_world.is_door_state(st) {
-        let p: u8 = compute_redstone_power_at(host, pos)
-        let want_open: bool = p > 0u8
-        let dflags = mc_world.DoorStateFlags { open: want_open, powered: want_open }
-        let next_st: u16 = mc_world.door_with_state(st, dflags)
-        if next_st != st {
-            apply_scheduled_block_change(mut host, pos, next_st, current_tick, mut changed)
-            // Sync vertical partner door half if present
-            let above = mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }
-            let above_st: u16 = get_block_or_air(host, above)
-            if mc_world.is_door_state(above_st) {
-                apply_scheduled_block_change(mut host, above, mc_world.door_with_state(above_st, dflags), current_tick, mut changed)
-            }
-            let below = mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
-            let below_st: u16 = get_block_or_air(host, below)
-            if mc_world.is_door_state(below_st) {
-                apply_scheduled_block_change(mut host, below, mc_world.door_with_state(below_st, dflags), current_tick, mut changed)
-            }
-        }
-    }
+/// @derived net/minecraft/world/level/BlockGetter.getBlockState
+@inline(always)
+priv fn get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
+    let r: Option<u16> = try host.get_block(pos)
+    r ?? mc_world.AIR_STATE
 }
 
 /// What fluid a block holds: `kind` 0 none, 1 water, 2 lava; `amount` 8 for a source or a falling
@@ -720,7 +258,7 @@ priv fn new_liquid(host: WorldHost, p: mc_world.BlockPos, kind: u8) -> Fluid {
             return Fluid { kind, amount: 8, source: true }
         }
     }
-    if fluid_of(get_block_or_air(host, mc_world.BlockPos { x: p.x, y: p.y + 1, z: p.z })).kind == kind {
+    if fluid_of(get_block_or_air(host, step(p, UP))).kind == kind {
         return Fluid { kind, amount: 8, falling: true }
     }
     let left: i32 = most - fluid_drop(host, kind)
@@ -763,19 +301,21 @@ priv fn slope_distance(host: WorldHost, p: mc_world.BlockPos, kind: u8, depth: i
     best
 }
 
-/// Puts a flow of `f` at `p`, turning to rock where water and lava meet.
+/// Puts a flow of `f` at `p`: lava falling into water sets to stone, and what stood there is
+/// washed out as a drop or burnt away.
 ///
 /// @derived net/minecraft/world/level/material/LavaFluid.spreadTo
-priv fn pour(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, down: bool, now: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) {
-    let held: Fluid = fluid_of(get_block_or_air(host, p))
-    let made: u16 = if f.kind == FLUID_LAVA && down && held.kind == FLUID_WATER {
-        mc_world.STONE_STATE
-    } else if f.kind == FLUID_WATER && held.kind == FLUID_LAVA {
-        if held.source { mc_world.OBSIDIAN_1211_STATE } else { mc_world.COBBLESTONE_STATE }
-    } else {
-        fluid_block(f)
+priv fn pour(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, down: bool) {
+    let there: u16 = get_block_or_air(host, p)
+    if f.kind == FLUID_LAVA && down && fluid_of(there).kind == FLUID_WATER {
+        let _ = put_state(mut host, p, mc_world.STONE_STATE, 3u32)
+        note_level_event(mut host, 1501, p, 0)
+        return
     }
-    apply_scheduled_block_change(mut host, p, made, now, mut changed)
+    if !mc_world.is_air_state(there) && !mc_world.is_fluid_state(there) {
+        if f.kind == FLUID_WATER { drop_resources(mut host, p, there) } else { note_level_event(mut host, 1501, p, 0) }
+    }
+    let _ = put_state(mut host, p, fluid_block(f), 3u32)
 }
 
 /// Whether what is at `p` gives way to a flow of `kind`: water only to lava from above, lava only
@@ -793,7 +333,7 @@ priv fn gives_way(host: WorldHost, p: mc_world.BlockPos, kind: u8, down: bool) -
 /// Spreads sideways, only toward the nearest drops if there are any.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.spreadToSides
-priv fn spread_sides(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, now: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) {
+priv fn spread_sides(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid) {
     if !f.falling && f.amount - fluid_drop(host, f.kind) <= 0 { return }
     let next: [Fluid; 4] = [Fluid {}; 4]
     let far: [i32; 4] = [1000; 4]
@@ -808,60 +348,96 @@ priv fn spread_sides(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, now: i
     for side in 0u64..4u64 {
         let to: mc_world.BlockPos = beside_pos(p, side)
         if next[side].kind == 0u8 || far[side] != nearest || !gives_way(host, to, f.kind, false) { continue }
-        pour(mut host, to, next[side], false, now, mut changed)
+        pour(mut host, to, next[side], false)
     }
 }
 
 /// Falls if it can, and spreads if it is a source or has nowhere to fall.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.spread
-priv fn spread_fluid(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, now: i64, mut changed: Vec<(mc_world.BlockPos, u16)>) {
+priv fn spread_fluid(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid) {
     let below = mc_world.BlockPos { x: p.x, y: p.y - 1, z: p.z }
     if below.y >= mc_world.CHUNK_MIN_Y {
         let falls: Fluid = new_liquid(host, below, f.kind)
         if falls.kind != 0u8 && gives_way(host, below, f.kind, true) {
-            pour(mut host, below, falls, true, now, mut changed)
+            pour(mut host, below, falls, true)
             let around: i32 = 0
             for side in 0u64..4u64 {
                 let n: Fluid = fluid_of(get_block_or_air(host, beside_pos(p, side)))
                 if n.kind == f.kind && n.source { around += 1 }
             }
-            if around >= 3 { spread_sides(mut host, p, f, now, mut changed) }
+            if around >= 3 { spread_sides(mut host, p, f) }
             return
         }
     }
-    if f.source || !drops_into(host, below, f.kind) { spread_sides(mut host, p, f, now, mut changed) }
+    if f.source || !drops_into(host, below, f.kind) { spread_sides(mut host, p, f) }
 }
 
-/// Evaluates one due water or lava fluid tick at `pos`.
+/// One of stock's four fluids: water or lava, still or flowing.
+///
+/// @derived net/minecraft/world/level/material/Fluids
+priv fn fluid_type(f: Fluid) -> u16 { f.kind.to_u16() * 2u16 - (if f.source { 1u16 } else { 0u16 }) }
+
+/// @derived net/minecraft/world/level/material/LavaFluid.getTickDelay
+priv fn fluid_delay(host: WorldHost, kind: u8) -> i64 {
+    if kind == FLUID_WATER { 5i64 } else if host.tick_sched.dim == DIM_NETHER { 10i64 } else { 30i64 }
+}
+
+/// Asks for the tick the fluid in `state` flows on.
+///
+/// @derived net/minecraft/world/level/LevelAccessor.scheduleTick
+priv fn tick_fluid_later(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let f: Fluid = fluid_of(state)
+    let _ = host.tick_sched.schedule_for(host.world_age + fluid_delay(host, f.kind), 0i8, pos, TICK_KIND_FLUID, fluid_type(f))
+}
+
+/// Lava with water over or beside it sets at once, a source to obsidian and a flow to
+/// cobblestone; over soul soil, blue ice beside it makes basalt. Anything else may flow.
+///
+/// @derived net/minecraft/world/level/block/LiquidBlock.shouldSpreadLiquid
+priv fn may_flow(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+    let f: Fluid = fluid_of(state)
+    if f.kind != FLUID_LAVA { return true }
+    let on_soul: bool = worldgen.state_id_to_block_name_1211(get_block_or_air(host, step(pos, DOWN))) == "minecraft:soul_soil"
+    for way in UP..(EAST + 1u64) {
+        let near: u16 = get_block_or_air(host, step(pos, way))
+        let formed: u16 = if fluid_of(near).kind == FLUID_WATER {
+            if f.source { mc_world.OBSIDIAN_1211_STATE } else { mc_world.COBBLESTONE_STATE }
+        } else if on_soul && worldgen.state_id_to_block_name_1211(near) == "minecraft:blue_ice" {
+            worldgen.block_default_state_1211("minecraft:basalt") ?? mc_world.AIR_STATE
+        } else {
+            continue
+        }
+        let _ = put_state(mut host, pos, formed, 3u32)
+        note_level_event(mut host, 1501, pos, 0)
+        return false
+    }
+    true
+}
+
+/// Water or lava at `pos` takes the level its neighbours give it and flows on.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.tick
-priv fn eval_fluid_tick(
-    mut host: WorldHost,
-    pos: mc_world.BlockPos,
-    current_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    let st: u16 = get_block_or_air(host, pos)
-    let f: Fluid = fluid_of(st)
-    if f.kind == 0u8 { return }
-
-    // Lava saved beside water sets; water does the same to the lava it touches.
-    if harden_lava(mut host, pos, current_tick, mut changed) { return }
-    if f.kind == FLUID_WATER {
-        for side in 0u64..4u64 { let _ = harden_lava(mut host, beside_pos(pos, side), current_tick, mut changed) }
-    }
-
+priv fn fluid_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let f: Fluid = fluid_of(state)
     let now: Fluid = f
-    if !f.source && mc_world.is_fluid_state(st) {
+    if !f.source {
         now = new_liquid(host, pos, f.kind)
         if now.kind == 0u8 {
-            apply_scheduled_block_change(mut host, pos, mc_world.AIR_STATE, current_tick, mut changed)
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
             return
         }
-        if now != f { apply_scheduled_block_change(mut host, pos, fluid_block(now), current_tick, mut changed) }
+        if now != f {
+            // Lava rises slowly, one time in four at its usual pace.
+            let slow: bool = f.kind == FLUID_LAVA && !f.falling && !now.falling && now.amount > f.amount && mech_next_u64(mut host.mech) % 4u64 != 0u64
+            let delay: i64 = fluid_delay(host, f.kind) * (if slow { 4i64 } else { 1i64 })
+            let block: u16 = fluid_block(now)
+            let _ = put_state(mut host, pos, block, SET_CLIENTS)
+            let _ = host.tick_sched.schedule_for(host.world_age + delay, 0i8, pos, TICK_KIND_FLUID, fluid_type(now))
+            update_neighbors_at(mut host, pos, block, NO_SIDE)
+        }
     }
-    spread_fluid(mut host, pos, now, current_tick, mut changed)
+    spread_fluid(mut host, pos, now)
 }
 
 /// Queues the fluid updates a stored chunk still had to run.
@@ -875,26 +451,18 @@ pub fn schedule_saved_fluids(mut sched: BlockTickScheduler, raw_nbt: [u8], now: 
     }
 }
 
-/// Runs one due tick in the dimension swapped in.
+/// Runs one due tick in the dimension swapped in, if what asked for it still stands there.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickBlock
-priv fn eval_block_tick(
-    mut slots: Vec<SessionSlot>,
-    mut host: WorldHost,
-    t: ScheduledBlockTick,
-    now_tick: i64,
-    mut changed: Vec<(mc_world.BlockPos, u16)>,
-) {
-    if t.kind == TICK_KIND_REDSTONE {
-        eval_redstone_tick(mut slots, mut host, t.pos, now_tick, mut changed)
-    } else if t.kind == TICK_KIND_FLUID {
-        eval_fluid_tick(mut host, t.pos, now_tick, mut changed)
-    } else if t.kind == TICK_KIND_RELEASE {
-        release_button(mut host, t.pos, now_tick, mut changed)
+priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledBlockTick) {
+    let state: u16 = get_block_or_air(host, t.pos)
+    if t.kind == TICK_KIND_FLUID {
+        let f: Fluid = fluid_of(state)
+        if f.kind != 0u8 && (t.what == 0u16 || t.what == fluid_type(f)) { fluid_tick(mut host, t.pos, state) }
     } else if t.kind == TICK_KIND_FIRE {
-        eval_fire_tick(mut slots, mut host, t.pos, now_tick, mut changed)
-    } else if t.kind == TICK_KIND_FIRE_CHECK {
-        eval_fire_check(mut host, t.pos, now_tick, mut changed)
+        eval_fire_tick(mut host, t.pos, host.world_age)
+    } else if worldgen.state_id_to_block_idx_1211(state).to_u16() == t.what {
+        if update_kind(state) == ACTS_DISPENSER { dispense(mut slots, mut host, t.pos, state) } else { block_tick(mut host, t.pos, state) }
     }
 }
 
@@ -919,39 +487,27 @@ pub fn WorldHost.swap_dim(mut host: WorldHost, dim: u8) {
     host.tick_sched.dim = if host.tick_sched.dim == dim { DIM_OVERWORLD } else { dim }
 }
 
-/// `schedule_updates_around` for a change made in `dim`.
+/// Runs every tick due at `host.world_age`, blocks before fluids, each in its own dimension.
 ///
-/// @derived net/minecraft/world/level/Level.updateNeighborsAt
-pub fn WorldHost.schedule_updates_in(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
-    host.swap_dim(dim)
-    schedule_updates_around(mut host, pos, host.world_age)
-    host.swap_dim(dim)
-}
-
-/// Steps all due redstone & fluid scheduled block ticks for `host.world_age`, each in its own
-/// dimension, and tells that dimension's nearby players what changed.
-///
-/// @derived net/minecraft/world/level/ticks/LevelTicks.tick
+/// @derived net/minecraft/world/ticks/LevelTicks.tick
 pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
-    let now_tick: i64 = host.world_age
-    let due_n: u64 = host.tick_sched.pop_due_zero_alloc(now_tick)
-    if due_n == 0u64 {
-        return 0u64
+    host.updates.in_tick = true
+    wake_ticks(slots.view_of(), mut host)
+    for dim in 0u8..3u8 {
+        host.swap_dim(dim)
+        watch_containers(mut host)
+        host.swap_dim(dim)
     }
-
-    let changed: Vec<(mc_world.BlockPos, u16)> = Vec.with_capacity< (mc_world.BlockPos, u16) >(due_n)
-    let total: u64 = 0u64
-    for i in 0u64..due_n {
-        let t = host.tick_sched.due_buf[i]
-        changed.clear()
-        host.swap_dim(t.dim)
-        eval_block_tick(mut slots, mut host, t, now_tick, mut changed)
-        host.swap_dim(t.dim)
-        for ci in 0u64..changed.len() {
-            let (bpos, new_st) = changed[ci]
-            broadcast_block_update_in_dim(mut slots, t.dim, bpos, new_st)
+    let now: i64 = host.world_age
+    let due: Vec<ScheduledBlockTick> = host.tick_sched.pop_due(now)
+    for fluids in [false, true] {
+        for t in due.view_of() {
+            if (t.kind == TICK_KIND_FLUID) != fluids { continue }
+            let _ = host.tick_sched.due.remove((t.dim, t.kind, t.what, t.pos))
+            host.swap_dim(t.dim)
+            run_tick(mut slots, mut host, t)
+            host.swap_dim(t.dim)
         }
-        total += changed.len()
     }
-    total
+    due.len()
 }

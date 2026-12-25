@@ -223,13 +223,13 @@ priv fn encode_explosion(b: Blast, blocks: [mc_world.BlockPos], decays: bool, kx
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.onExplosionHit
 pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast, blocks: [mc_world.BlockPos], yield_share: f32) {
     let r = JavaRandom.new(floor_f64_i32(b.x) * 31 + floor_f64_i32(b.z) + host.world_age.to_u64().to_u32().to_i32())
-    let gone: Vec<mc_world.BlockPos> = []
+    let gone: Vec<(mc_world.BlockPos, u16)> = []
     for at in blocks {
         let state: u16 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
         if state == mc_world.AIR_STATE { continue }
         if mc_world.is_tnt_state(state) && b.dim == DIM_OVERWORLD {
             let lit: u64 = host.mech.primed_tnt.len()
-            prime_burnt_tnt(mut slots, mut host, at)
+            prime_tnt(mut host, at)
             if host.mech.primed_tnt.len() > lit { host.mech.primed_tnt[lit].fuse_ticks = (10 + java_next_int(mut r, 20)).to_u32().to_u16().to_i16() }
         } else {
             if host.rules.is_on("doTileDrops") && roll(mut r) < yield_share && block_state_to_drop_item(state) is .Some(item) {
@@ -239,9 +239,11 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
             drop_block_contents(mut slots, mut host, b.dim, at)
         }
         let set = try host.set_block_in_dim(b.dim, at, mc_world.AIR_STATE)
-        if set is .Ok(_) { gone.push(at) }
+        if set is .Ok(_) { gone.push((at, state)) }
     }
-    settle_and_announce(mut slots, mut host, b.dim, gone.view_of())
+    host.swap_dim(b.dim)
+    for (at, was) in gone.view_of() { after_change(mut host, at, was, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS) }
+    host.swap_dim(b.dim)
 }
 
 /// Works out each queued blast, hurts what it reaches, and takes its blocks or leaves them to the

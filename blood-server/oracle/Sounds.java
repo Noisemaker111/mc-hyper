@@ -23,7 +23,7 @@ public class Sounds {
         "entity.player.hurt", "entity.player.attack.nodamage", "entity.player.attack.weak",
         "entity.player.attack.strong", "entity.player.attack.sweep", "entity.player.levelup",
     };
-    static final String[] LIDS = {"chest", "trapped_chest", "ender_chest", "shulker_box"};
+    static final String[] LIDS = {"chest", "trapped_chest", "ender_chest", "shulker_box", "barrel"};
 
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();

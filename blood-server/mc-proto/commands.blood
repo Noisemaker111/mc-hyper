@@ -490,9 +490,9 @@ priv fn give_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<S
         while left > 0 {
             let part: i32 = if left > most && most > 0 { most } else { left }
             give_item_to_slot(mut slots, tidx, ItemStack { item_id, count: part, data }, mut host)
+            show_given(mut slots, tidx, ItemStack { item_id, count: part, data }, mut host)
             left -= part
         }
-        show_given(mut slots, tidx, ItemStack { item_id, count, data }, mut host)
         return "Gave $count [${item_display_name(item_id, data)}] to ${slots[tidx].conn.username}"
     }
     let .Some(mi) = modded else { return "Unknown item '${name}'" }
@@ -604,37 +604,26 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
         for y in lo_y..(hi_y + 1) {
             for z in lo_z..(hi_z + 1) {
                 let pos = mc_world.BlockPos { x, y, z }
-                let set = try host.set_block_in_dim(dim, pos, state)
-                match set {
-                    .Ok(old) => {
-                        let filled = put_block_data(spec, state, dim, pos, mut host)
-                        if old != state || filled {
-                            // A replaced container takes its contents with it.
-                            if block_entity_kind_for_state(old) != block_entity_kind_for_state(state) {
-                                if dim == DIM_NETHER {
-                                    let _ = host.nether.block_entities.remove_at(pos)
-                                } else if dim == DIM_END {
-                                    let _ = host.the_end.block_entities.remove_at(pos)
-                                } else {
-                                    let _ = host.block_entities.remove_at(pos)
-                                }
-                            }
-                            changed += 1i64
-                            origins.push(pos)
-                            let upd = encode_block_update(pos, state.to_i32())
-                            for i in 0u64..slots.len() {
-                                if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == dim {
-                                    send_packet(mut slots[i].conn, S2C_BLOCK_UPDATE, upd.view_of())
-                                }
-                            }
-                        }
-                    },
-                    .Err(_) => return "That position is not loaded",
+                if (try host.get_block_in_dim(dim, pos)) is .Err(_) { return "That position is not loaded" }
+                host.swap_dim(dim)
+                let old: u16 = get_block_or_air(host, pos)
+                let shaped: u16 = shaped_by_neighbors(mut host, pos, state)
+                if mc_world.is_air_state(shaped) { shaped = state }
+                // A replaced container takes its contents with it.
+                if old != shaped && block_entity_kind_for_state(old) is .Some(_) { let _ = host.block_entities.remove_at(pos) }
+                let set: bool = put_state(mut host, pos, shaped, SET_CLIENTS)
+                host.swap_dim(dim)
+                let filled: bool = put_block_data(spec, shaped, dim, pos, mut host)
+                if set || filled {
+                    changed += 1i64
+                    origins.push(pos)
                 }
             }
         }
     }
-    settle_and_announce(mut slots, mut host, dim, origins.view_of())
+    host.swap_dim(dim)
+    for pos in origins.view_of() { update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE) }
+    host.swap_dim(dim)
     if changed == 0i64 { return if fill { "No blocks were filled" } else { "Could not set the block" } }
     if fill { "Successfully filled $changed block(s)" } else { "Changed the block at ${at[0u64]}, ${at[1u64]}, ${at[2u64]}" }
 }

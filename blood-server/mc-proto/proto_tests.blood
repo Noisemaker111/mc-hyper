@@ -898,12 +898,13 @@ priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridg
         }
     }
 
-    // 1. Redstone: Lever (1,101,1) -> Wire (2,101,1) -> Wire (3,101,1) -> Lamp (4,101,1) + Iron Door (3,101,2)
+    // 1. Redstone: Lever (1,101,1) -> Wire (2,101,1) -> Wire (3,101,1) -> Lamp (4,101,1), and an Iron Door (1,101,0) beside the lever, which hangs on stone
     let lever_p = mc_world.BlockPos { x: 1, y: 101, z: 1 }
     let wire1_p = mc_world.BlockPos { x: 2, y: 101, z: 1 }
     let wire2_p = mc_world.BlockPos { x: 3, y: 101, z: 1 }
     let lamp_p = mc_world.BlockPos { x: 4, y: 101, z: 1 }
-    let door_p = mc_world.BlockPos { x: 3, y: 101, z: 2 }
+    let door_p = mc_world.BlockPos { x: 1, y: 101, z: 0 }
+    let _ = host.set_block(mc_world.BlockPos { x: 1, y: 101, z: 2 }, mc_world.STONE_STATE)?
 
     let _ = host.set_block(lever_p, mc_world.LEVER_DEFAULT_STATE)?
     let _ = host.set_block(wire1_p, mc_world.REDSTONE_WIRE_DEFAULT_STATE)?
@@ -914,9 +915,7 @@ priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridg
     // Flip lever ON and step ticks
     let _ = host.set_block(lever_p, mc_world.toggle_lever_state(mc_world.LEVER_DEFAULT_STATE))?
     schedule_updates_around(mut host, lever_p, host.world_age)
-    for _ in 0u64..10u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..10u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
 
     assert mc_world.redstone_wire_power(host.get_block(wire1_p)?) == 15u8
     assert mc_world.redstone_wire_power(host.get_block(wire2_p)?) == 14u8
@@ -926,24 +925,19 @@ priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridg
     // Flip lever OFF -> lamp turns off after delay, wire returns to 0, iron door closes
     let _ = host.set_block(lever_p, mc_world.LEVER_DEFAULT_STATE)?
     schedule_updates_around(mut host, lever_p, host.world_age)
-    for _ in 0u64..12u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..12u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert mc_world.redstone_wire_power(host.get_block(wire1_p)?) == 0u8
     assert host.get_block(lamp_p)? == mc_world.REDSTONE_LAMP_UNLIT_STATE
     assert !mc_world.is_door_open(host.get_block(door_p)?)
 
-    // 2. Redstone torch inverter: powering block under lit torch turns torch unlit after 2 ticks
+    // 2. Redstone torch inverter: the block under a lit torch turning to redstone puts it out after 2 ticks
     let inv_base = mc_world.BlockPos { x: 1, y: 101, z: 5 }
     let inv_torch = mc_world.BlockPos { x: 1, y: 102, z: 5 }
-    let inv_src = mc_world.BlockPos { x: 0, y: 101, z: 5 }
     let _ = host.set_block(inv_base, mc_world.STONE_STATE)?
     let _ = host.set_block(inv_torch, mc_world.REDSTONE_TORCH_LIT_STATE)?
-    let _ = host.set_block(inv_src, mc_world.REDSTONE_BLOCK_STATE)?
-    schedule_updates_around(mut host, inv_src, host.world_age)
-    for _ in 0u64..6u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    let _ = host.set_block(inv_base, mc_world.REDSTONE_BLOCK_STATE)?
+    schedule_updates_around(mut host, inv_base, host.world_age)
+    for _ in 0u64..6u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert host.get_block(inv_torch)? == mc_world.REDSTONE_TORCH_UNLIT_STATE
 
     // 3. Water flow (level 0 -> 1 -> 2), infinite source creation, and water+lava -> obsidian & cobblestone
@@ -952,9 +946,7 @@ priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridg
     let w_n2 = mc_world.BlockPos { x: 8, y: 101, z: 5 }
     let _ = host.set_block(w_src, mc_world.WATER_STATE)?
     schedule_updates_around(mut host, w_src, host.world_age)
-    for _ in 0u64..15u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..15u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert host.get_block(w_n1)? == mc_world.WATER_STATE + 1u16
     assert host.get_block(w_n2)? == mc_world.WATER_STATE + 2u16
 
@@ -966,9 +958,7 @@ priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridg
     let _ = host.set_block(inf_b, mc_world.WATER_STATE)?
     schedule_updates_around(mut host, inf_a, host.world_age)
     schedule_updates_around(mut host, inf_b, host.world_age)
-    for _ in 0u64..15u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..15u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert host.get_block(inf_m)? == mc_world.WATER_STATE
 
     // Water + Lava source -> Obsidian (2354); Water + flowing lava -> Cobblestone (14)
@@ -979,9 +969,7 @@ priv fn run_phase5_redstone_and_fluids(mut host: WorldHost) needs { jvm.AotBridg
     let _ = host.set_block(mix_l_flow, mc_world.LAVA_STATE + 2u16)?
     let _ = host.set_block(mix_w, mc_world.WATER_STATE)?
     schedule_updates_around(mut host, mix_w, host.world_age)
-    for _ in 0u64..6u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..6u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert host.get_block(mix_l_src)? == mc_world.OBSIDIAN_1211_STATE
     assert host.get_block(mix_l_flow)? == mc_world.COBBLESTONE_STATE
 }
@@ -1048,9 +1036,7 @@ priv fn run_phase5_block_entities_and_combat(
     assert saw_bed
 
     // Tick 201 ticks -> furnace ignites, flips to lit=true (4294), and smelts 1 raw_iron into 1 iron_ingot!
-    for _ in 0u64..201u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..201u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert host.get_block(furn_pos)? == mc_world.FURNACE_MIN_STATE // lit=true
     assert host.block_entities.entries[f_idx].slots[0].count == 1
     assert host.block_entities.entries[f_idx].slots[2] == ItemStack { item_id: ITEM_IRON_INGOT, count: 1 }
@@ -1077,9 +1063,7 @@ priv fn run_phase5_block_entities_and_combat(
     assert host.mobs.find_index_by_id(cow_eid).is_some()
 
     // Advance 11 ticks past hurt_cooldown, pull cow back within reach, Hit 2 -> kills cow, drops beef+leather & XP!
-    for _ in 0u64..11u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..11u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     if host.mobs.find_index_by_id(cow_eid) is .Some(cmi) {
         let mvm = host.mobs.mobs.view_of_mut()
         mvm.x[cmi] = slots[0].conn.x + 1.5
@@ -1107,9 +1091,7 @@ priv fn run_phase5_block_entities_and_combat(
     actions.clear()
     process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
     dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
-    for _ in 0u64..55u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..55u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert slots[0].conn.food == 20
     assert slots[0].conn.hotbar[1].count == 1
     assert slots[0].conn.health > 14.0f32
@@ -1648,9 +1630,7 @@ priv fn run_phase8_end_dragon_and_enchanting(
     assert saw_boss_add && saw_dragon_spawn && crystal_spawns == 10u64
 
     // 2. Step dragon ticks -> crystal healing beam activates (SetEntityData 0x58) & dragon orbits!
-    for _ in 0u64..12u64 {
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-    }
+    for _ in 0u64..12u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
     assert host.end_boss.healing_crystal_idx >= 0
     let hidx: u64 = host.end_boss.healing_crystal_idx.to_u64()
     let target_c = host.end_boss.crystals[hidx]
@@ -1705,9 +1685,7 @@ priv fn run_phase8_end_dragon_and_enchanting(
         actions.clear()
         process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
         dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
-        for _ in 0u64..5u64 {
-            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-        }
+        for _ in 0u64..5u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         strikes += 1u64
     }
     assert !host.end_boss.dragon_alive && host.end_boss.defeated
@@ -1979,9 +1957,7 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
         host.block_entities.entries[top_i].slots[0] = ItemStack { item_id: ITEM_DIAMOND, count: 4 }
 
         // Run 20 ticks: at 8-tick cooldown, items pull into hopper and push into bottom chest!
-        for _ in 0u64..20u64 {
-            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-        }
+        for _ in 0u64..20u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         let moved_down: i32 = host.block_entities.entries[bot_i].slots[0].count
         let in_hop: i32 = host.block_entities.entries[hop_i].slots[0].count
         let left_top: i32 = host.block_entities.entries[top_i].slots[0].count
@@ -1999,9 +1975,7 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
         let _ = try host.set_block(air_pos, mc_world.AIR_STATE)
         let _ = try host.set_block(pwr_pos, mc_world.REDSTONE_BLOCK_STATE)
         schedule_updates_around(mut host, pwr_pos, host.world_age)
-        for _ in 0u64..4u64 {
-            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-        }
+        for _ in 0u64..8u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         let extended_ok: bool = (try host.get_block(sp_pos)) is .Ok(ps) && ps == mc_world.sticky_piston_state(1u8, true)
         let head_ok: bool = (try host.get_block(sl_pos)) is .Ok(hs) && mc_world.is_piston_head_state(hs)
         let pushed_slime: bool = (try host.get_block(st_pos)) is .Ok(ss) && ss == mc_world.SLIME_BLOCK_STATE
@@ -2011,9 +1985,7 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
         // Unpower sticky piston -> retracts slime block + adhered stone block!
         let _ = try host.set_block(pwr_pos, mc_world.AIR_STATE)
         schedule_updates_around(mut host, pwr_pos, host.world_age)
-        for _ in 0u64..4u64 {
-            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-        }
+        for _ in 0u64..8u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         let pulled_slime: bool = (try host.get_block(sl_pos)) is .Ok(s2) && s2 == mc_world.SLIME_BLOCK_STATE
         let pulled_stone: bool = (try host.get_block(st_pos)) is .Ok(s3) && s3 == mc_world.STONE_STATE
         assert pulled_slime && pulled_stone
@@ -2022,9 +1994,7 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
         let _ = try host.set_block(air_pos, mc_world.OBSIDIAN_1211_STATE)
         let _ = try host.set_block(pwr_pos, mc_world.REDSTONE_BLOCK_STATE)
         schedule_updates_around(mut host, pwr_pos, host.world_age)
-        for _ in 0u64..4u64 {
-            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-        }
+        for _ in 0u64..8u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         let blocked_by_obs: bool = (try host.get_block(sp_pos)) is .Ok(ps2) && ps2 == mc_world.sticky_piston_state(1u8, false)
         assert blocked_by_obs
 
@@ -2039,9 +2009,7 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
         host.block_entities.entries[drp_i].slots[0] = ItemStack { item_id: ITEM_GOLD_INGOT, count: 3 }
         let _ = try host.set_block(dpwr_pos, mc_world.REDSTONE_BLOCK_STATE)
         schedule_updates_around(mut host, dpwr_pos, host.world_age)
-        for _ in 0u64..4u64 {
-            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
-        }
+        for _ in 0u64..8u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         assert host.block_entities.entries[dch_i].slots[0] == ItemStack { item_id: ITEM_GOLD_INGOT, count: 1 }
         assert host.block_entities.entries[drp_i].slots[0].count == 2
 
@@ -2053,7 +2021,8 @@ test "Phase 9 Mechanical Redstone: Hoppers, Pistons/Sticky Pistons, Dispensers/D
         host.block_entities.entries[dsp_i].slots[0] = ItemStack { item_id: ITEM_ARROW, count: 2 }
         let _ = try host.set_block(apwr_pos, mc_world.REDSTONE_BLOCK_STATE)
         schedule_updates_around(mut host, apwr_pos, host.world_age)
-        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        // Stock fires four ticks after the power comes.
+        for _ in 0u64..6u64 { step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false) }
         assert host.mech.arrows.len() == 1u64
         assert host.block_entities.entries[dsp_i].slots[0].count == 1
 

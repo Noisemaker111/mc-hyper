@@ -1,0 +1,369 @@
+/// Changing a block the way stock does: the block that went and the block that came each have their
+/// say, then the neighbours hear of it, then they take their new shapes, in stock's order. What a
+/// neighbour does may change more blocks; those wait their turn on one stack, so nothing recurses.
+/// Everything here acts on the dimension `swap_dim` has put in the overworld's place.
+///
+/// @derived net/minecraft/world/level/redstone/CollectingNeighborUpdater
+namespace mc_proto
+
+/// Tell the neighbours.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_NEIGHBORS
+pub const SET_NEIGHBORS: u32 = 1
+/// Tell the players.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_CLIENTS
+pub const SET_CLIENTS: u32 = 2
+/// Leave the neighbours' shapes as they are.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_KNOWN_SHAPE
+pub const SET_KNOWN_SHAPE: u32 = 16
+/// Drop nothing if it falls apart.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_SUPPRESS_DROPS
+pub const SET_NO_DROPS: u32 = 32
+/// A piston is moving it.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_MOVE_BY_PISTON
+pub const SET_MOVED: u32 = 64
+
+priv const UPDATE_SHAPE: u8 = 1
+priv const UPDATE_ONE: u8 = 2
+priv const UPDATE_AROUND: u8 = 3
+
+/// Stock gives up on a chain of updates longer than this.
+///
+/// @derived net/minecraft/server/MinecraftServer.getMaxChainedNeighborUpdates
+priv const MOST_CHAINED: u64 = 1000000
+
+/// One thing still to be told. `pos` is who hears it, or for `UPDATE_AROUND` whose neighbours do.
+///
+/// @derived net/minecraft/world/level/redstone/CollectingNeighborUpdater$NeighborUpdates
+@derive(Copy, Eq, Show)
+pub struct BlockUpdate {
+    kind: u8
+    pos: mc_world.BlockPos
+    from: mc_world.BlockPos
+    /// The block that changed.
+    block: u16
+    /// The side it is on, or for `UPDATE_AROUND` the side not told.
+    side: u64
+    flags: u32 = 0
+    next: u64 = 0
+}
+
+/// @derived net/minecraft/world/level/BlockEventData
+@derive(Copy, Eq, Show)
+pub struct BlockEvent {
+    dim: u8
+    pos: mc_world.BlockPos
+    block: u64
+    first: i32
+    second: i32
+}
+
+/// What the world's blocks have under way.
+///
+/// @derived net/minecraft/server/level/ServerLevel
+pub struct UpdateState {
+    /// Cells the players have to be told of, and what else there is to see and hear.
+    pub changed: Vec<(u8, mc_world.BlockPos)>
+    pub notes: Vec<WorldNote>
+    pub packets: Vec<(u8, mc_world.ChunkPos, i32, Vec<u8>)>
+    pub events: Vec<BlockEvent>
+    pub moving: Vec<MovingPiece>
+    pub falling: Vec<FallingBlock>
+    /// When each redstone torch last went out.
+    pub burnt: Vec<(u8, mc_world.BlockPos, i64)>
+    /// Between the start of a tick and its block events.
+    pub in_tick: bool
+    stack: Vec<BlockUpdate>
+    layer: Vec<BlockUpdate>
+    running: bool
+    told: u64
+}
+
+/// @derived net/minecraft/world/level/redstone/CollectingNeighborUpdater.<init>
+pub fn UpdateState.new() -> UpdateState {
+    UpdateState {
+        changed: [],
+        notes: [],
+        packets: [],
+        events: [],
+        moving: [],
+        falling: [],
+        burnt: [],
+        in_tick: false,
+        stack: [],
+        layer: [],
+        running: false,
+        told: 0u64,
+    }
+}
+
+/// @derived net/minecraft/world/level/redstone/NeighborUpdater.UPDATE_ORDER
+priv const TOLD_ORDER: [u64; 6] = [4u64, 5u64, 0u64, 1u64, 2u64, 3u64]
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.UPDATE_SHAPE_ORDER
+priv const SHAPE_ORDER: [u64; 6] = [4u64, 5u64, 2u64, 3u64, 0u64, 1u64]
+/// @derived net/minecraft/core/Direction$Plane.HORIZONTAL
+priv const LEVEL_ORDER: [u64; 4] = [2u64, 5u64, 3u64, 4u64]
+
+/// @derived net/minecraft/world/level/redstone/CollectingNeighborUpdater.addAndRun
+priv fn tell(mut host: WorldHost, u: BlockUpdate) {
+    if host.updates.told >= MOST_CHAINED { return }
+    host.updates.told += 1u64
+    if host.updates.running {
+        host.updates.layer.push(u)
+        return
+    }
+    host.updates.stack.push(u)
+    host.updates.running = true
+    run_updates(mut host)
+    host.updates.running = false
+    host.updates.told = 0u64
+}
+
+/// @derived net/minecraft/world/level/redstone/CollectingNeighborUpdater.runUpdates
+priv fn run_updates(mut host: WorldHost) {
+    loop {
+        while !host.updates.layer.is_empty() {
+            let .Ok(late) = try host.updates.layer.pop() else { break }
+            host.updates.stack.push(late)
+        }
+        if host.updates.stack.is_empty() { return }
+        while host.updates.layer.is_empty() {
+            let top: u64 = host.updates.stack.len() - 1u64
+            let u: BlockUpdate = host.updates.stack[top]
+            let more = false
+            if u.kind == UPDATE_AROUND {
+                let at: u64 = if TOLD_ORDER[u.next] == u.side { u.next + 1u64 } else { u.next }
+                let following: u64 = at + 1u64
+                if following < 6u64 && TOLD_ORDER[following] == u.side { following += 1u64 }
+                more = following < 6u64
+                if more { host.updates.stack[top].next = following } else { let _ = try host.updates.stack.pop() }
+                if at < 6u64 { hear(mut host, step(u.pos, TOLD_ORDER[at]), u.block, u.pos) }
+            } else {
+                let _ = try host.updates.stack.pop()
+                if u.kind == UPDATE_ONE {
+                    hear(mut host, u.pos, u.block, u.from)
+                } else {
+                    let old: u16 = get_block_or_air(host, u.pos)
+                    let new: u16 = reshape(mut host, u.pos, old, u.side, u.block)
+                    become_or_break(mut host, u.pos, old, new, u.flags)
+                }
+            }
+            if !more { break }
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/redstone/NeighborUpdater.executeUpdate
+priv fn hear(mut host: WorldHost, pos: mc_world.BlockPos, block: u16, from: mc_world.BlockPos) {
+    let state: u16 = get_block_or_air(host, pos)
+    if update_kind(state) != 0u16 { neighbor_changed(mut host, pos, state, block, from) }
+}
+
+/// @derived net/minecraft/world/level/Level.neighborChanged
+pub fn update_neighbor(mut host: WorldHost, pos: mc_world.BlockPos, block: u16, from: mc_world.BlockPos) {
+    tell(mut host, BlockUpdate { kind: UPDATE_ONE, pos, from, block, side: NO_SIDE })
+}
+
+/// Tells the blocks around `pos` that `block` there changed, but not the one on side `except`.
+///
+/// @derived net/minecraft/world/level/Level.updateNeighborsAt
+pub fn update_neighbors_at(mut host: WorldHost, pos: mc_world.BlockPos, block: u16, except: u64) {
+    tell(mut host, BlockUpdate { kind: UPDATE_AROUND, pos, from: pos, block, side: except })
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateNeighbourShapes
+pub fn update_shapes_at(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags: u32) {
+    for side in SHAPE_ORDER {
+        tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: step(pos, side), from: pos, block: state, side: opposite(side), flags })
+    }
+}
+
+/// Wire also shapes the wire a step up or down past its sides.
+///
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateIndirectNeighbourShapes
+priv fn update_far_shapes(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags: u32) {
+    if update_kind(state) != ACTS_WIRE { return }
+    for side in LEVEL_ORDER {
+        if shape_prop(state, side_name(side)) == "none" { continue }
+        let near: mc_world.BlockPos = step(pos, side)
+        if update_kind(get_block_or_air(host, near)) == ACTS_WIRE { continue }
+        for way in DOWN..(UP + 1u64) {
+            let at: mc_world.BlockPos = step(near, way)
+            if update_kind(get_block_or_air(host, at)) != ACTS_WIRE { continue }
+            let from: mc_world.BlockPos = step(at, opposite(side))
+            let there: u16 = get_block_or_air(host, from)
+            tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: at, from, block: there, side: opposite(side), flags })
+        }
+    }
+}
+
+/// Comparators that read the container at `pos`, beside it or through one block.
+///
+/// @derived net/minecraft/world/level/Level.updateNeighbourForOutputSignal
+pub fn update_readers(mut host: WorldHost, pos: mc_world.BlockPos, block: u16) {
+    for side in LEVEL_ORDER {
+        let at: mc_world.BlockPos = step(pos, side)
+        let state: u16 = get_block_or_air(host, at)
+        if update_kind(state) == ACTS_COMPARATOR {
+            update_neighbor(mut host, at, block, pos)
+        } else if conducts(state) {
+            let past: mc_world.BlockPos = step(at, side)
+            if update_kind(get_block_or_air(host, past)) == ACTS_COMPARATOR { update_neighbor(mut host, past, block, pos) }
+        }
+    }
+}
+
+/// Puts `state` at `pos` and lets everything that follows from it happen. False when nothing changed.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, flags: u32) -> bool {
+    let .Ok(old) = try host.set_block(pos, state) else { return false }
+    if old == state { return false }
+    if update_facts(old) & 1024u16 != 0u16 && !same_kind(old, state) {
+        for held in host.block_entities.remove_at(pos).view_of() {
+            note_drop(mut host, held, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+        }
+    }
+    after_change(mut host, pos, old, state, flags)
+    true
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+priv fn same_kind(a: u16, b: u16) -> bool { worldgen.state_id_to_block_idx_1211(a) == worldgen.state_id_to_block_idx_1211(b) }
+
+/// All that `put_state` does once the block is in the world.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+pub fn after_change(mut host: WorldHost, pos: mc_world.BlockPos, old: u16, new: u16, flags: u32) {
+    let moved: bool = flags & SET_MOVED != 0u32
+    if old != new { on_removed(mut host, pos, old, new, moved) }
+    if !same_kind(get_block_or_air(host, pos), new) { return }
+    on_placed(mut host, pos, new, old, moved)
+    if get_block_or_air(host, pos) != new { return }
+    if flags & SET_CLIENTS != 0u32 { host.updates.changed.push((host.tick_sched.dim, pos)) }
+    if flags & SET_NEIGHBORS != 0u32 {
+        update_neighbors_at(mut host, pos, old, NO_SIDE)
+        if read_by_comparators(new) { update_readers(mut host, pos, new) }
+    }
+    if flags & SET_KNOWN_SHAPE == 0u32 {
+        let next: u32 = flags & 4294967262u32
+        update_far_shapes(mut host, pos, old, next)
+        update_shapes_at(mut host, pos, new, next)
+        update_far_shapes(mut host, pos, new, next)
+    }
+}
+
+/// `after_change` in dimension `dim` for a block its caller has already shown the players.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+pub fn settle_change(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, old: u16, new: u16) {
+    host.swap_dim(dim)
+    let first: u64 = host.updates.changed.len()
+    after_change(mut host, pos, old, new, SET_NEIGHBORS | SET_CLIENTS)
+    if host.updates.changed.len() > first && host.updates.changed[first] == (dim, pos) && get_block_or_air(host, pos) == new {
+        let _ = try host.updates.changed.remove(first)
+    }
+    host.swap_dim(dim)
+}
+
+/// Wakes what stands around `pos` as if its block had just been put there.
+///
+/// @derived net/minecraft/world/level/Level.updateNeighborsAt
+pub fn schedule_updates_around(mut host: WorldHost, pos: mc_world.BlockPos, _now: i64) {
+    after_change(mut host, pos, mc_world.AIR_STATE, get_block_or_air(host, pos), SET_NEIGHBORS | SET_CLIENTS)
+}
+
+/// @derived net/minecraft/world/level/block/Block.updateOrDestroy
+priv fn become_or_break(mut host: WorldHost, pos: mc_world.BlockPos, old: u16, new: u16, flags: u32) {
+    if new == old { return }
+    // What falls apart in water leaves the water.
+    if mc_world.is_air_state(new) || (mc_world.is_fluid_state(new) && !mc_world.is_fluid_state(old)) {
+        break_block(mut host, pos, old, flags & SET_NO_DROPS == 0u32 && falls_whole(old))
+    } else {
+        let _ = put_state(mut host, pos, new, flags & 4294967263u32)
+    }
+}
+
+/// The upper half of a pair, and a bed's other end, leave their drop to the first.
+///
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.preventDropFromBottomPart
+priv fn falls_whole(state: u16) -> bool { needs_support(state) && shape_prop(state, "half") != "upper" }
+
+/// Breaks a block nobody dug: its particles and sound, its drop, and the water it stood in stays.
+///
+/// @derived net/minecraft/world/level/Level.destroyBlock
+pub fn break_block(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, drops: bool) {
+    if !mc_world.is_fire_state(state) { note_level_event(mut host, 2001, pos, state.to_i32()) }
+    if drops { drop_resources(mut host, pos, state) }
+    let _ = put_state(mut host, pos, if mc_world.stands_in_water(state) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 3u32)
+}
+
+/// @derived net/minecraft/world/level/block/Block.dropResources
+pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    if !host.rules.is_on("doTileDrops") { return }
+    if block_state_to_drop_item(state) is .Some(item) {
+        note_drop(mut host, ItemStack { item_id: item, count: 1 }, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+    }
+}
+
+/// What a block is once all six neighbours have shaped it.
+///
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+pub fn shaped_by_neighbors(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) -> u16 {
+    let out: u16 = state
+    for side in SHAPE_ORDER { out = reshape(mut host, pos, out, side, get_block_or_air(host, step(pos, side))) }
+    out
+}
+
+/// What `state` becomes as the neighbour on `side`, now `other`, changes, and the ticks that asks for.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, side: u64, other: u16) -> u16 {
+    if mc_world.is_air_state(state) { return state }
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_FLUID {
+        if fluid_of(state).source || fluid_of(other).source { tick_fluid_later(mut host, pos, state) }
+        return state
+    }
+    if mc_world.stands_in_water(state) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+    if kind == ACTS_FIRE && mc_world.is_fire_state(state) {
+        return if fire_can_stand(host, pos) { fire_for(host, pos, mc_world.fire_age(state)) } else { mc_world.AIR_STATE }
+    }
+    if kind == ACTS_FALLING {
+        if hardened_powder(host, pos, state) is .Some(solid) { return solid }
+        tick_later(mut host, pos, state, 2i64, 0i8)
+    }
+    if kind == ACTS_OBSERVER && facing_of(state) == side && !is_on(state, "powered") { tick_later(mut host, pos, state, 2i64, 0i8) }
+    if kind == ACTS_PISTON_HEAD {
+        return if opposite(side) == facing_of(state) && !head_is_held(host, pos, state) { mc_world.AIR_STATE } else { state }
+    }
+    let next: u16 = updated_shape(host, DIM_OVERWORLD, pos, state, side)
+    if kind == ACTS_REPEATER && update_kind(next) == ACTS_REPEATER && !same_axis(side, facing_of(next)) {
+        return with_flag(next, "locked", diode_sides(host, pos, next) > 0)
+    }
+    next
+}
+
+/// Schedules a tick for the block at `pos`, unless it already waits for one.
+///
+/// @derived net/minecraft/world/level/LevelAccessor.scheduleTick
+pub fn tick_later(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, delay: i64, priority: i8) {
+    let block: u16 = worldgen.state_id_to_block_idx_1211(state).to_u16()
+    let _ = host.tick_sched.schedule_for(host.world_age + delay, priority, pos, TICK_KIND_BLOCK, block)
+}
+
+/// Whether the block at `pos` is still to be ticked in the tick now running.
+///
+/// @derived net/minecraft/world/ticks/LevelTicks.willTickThisTick
+priv fn ticks_now(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+    host.tick_sched.due.contains((host.tick_sched.dim, TICK_KIND_BLOCK, worldgen.state_id_to_block_idx_1211(state).to_u16(), pos))
+}
+
+/// @derived net/minecraft/world/ticks/LevelTicks.hasScheduledTick
+priv fn waits_for_tick(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+    host.tick_sched.pending.contains((host.tick_sched.dim, TICK_KIND_BLOCK, worldgen.state_id_to_block_idx_1211(state).to_u16(), pos))
+}
