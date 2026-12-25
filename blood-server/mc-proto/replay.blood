@@ -135,14 +135,21 @@ priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
         body.push_byte(0x16u8)
         write_varint(mut body, replay_mapped(client, eid))
         body.push_bytes(packet[at..packet.len()])
-    } else if conn.phase == ConnPhase.Play && packet.len() > 1u64 && packet[1u64] != 0u8 && (id == 0x0d || id == 0x0e || id == 0x0f) {
+    } else if conn.phase == ConnPhase.Play && packet.len() > 1u64 && (id == 0x0e || (packet[1u64] != 0u8 && (id == 0x0d || id == 0x0f))) {
         body.push_byte(packet[0u64])
         let window: i32 = packet[1u64].to_i32()
         for i in 0u64..client.recorded_windows.len() {
             if client.recorded_windows[i] == packet[1u64].to_i32() && i < client.windows.len() { window = client.windows[i] }
         }
         body.push_byte(window.to_u8())
-        body.push_bytes(packet[2u64..packet.len()])
+        let past: u64 = 2u64
+        // A click says it saw an old state of the window, so the server owes the whole window as it
+        // stands: what the recorded client guessed a click would do is no answer.
+        if id == 0x0e && (try read_varint(packet, 2u64)) is .Ok((_, at)) {
+            write_varint(mut body, 32767)
+            past = at
+        }
+        body.push_bytes(packet[past..packet.len()])
     } else {
         body.push_bytes(packet)
     }

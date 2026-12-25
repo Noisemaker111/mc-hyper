@@ -8,16 +8,19 @@ import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "no
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib";
-import type { Expected, Mark } from "./compare.ts";
+import type { Expected, Light, Mark } from "./compare.ts";
 import type { Frame } from "./facts.ts";
 import type { Round } from "./rounds.ts";
 
 export const HERE = import.meta.dir;
 export const PACK = join(HERE, "pack");
+/** What the real game was seen to do, whole: every packet of every take. Not a cache, for nothing can make it again. */
+export const RAW = process.env.TRUTH_RAW ?? join(homedir(), "truth-recordings/hyper-server");
 export const CACHE = process.env.TRUTH_CACHE ?? join(homedir(), ".cache/mc-hyper/truth");
 
-export type Session = { input: string; asked: string[]; steps: Expected[][]; join: [string, string][]; chunks: [string, string][] };
-export type Recorded = { takes: number; sessions: Session[]; saved: [string, string][] };
+export type Session = { input: string; asked: string[]; steps: Expected[][]; roaming: [string, number, number][][]; light: Light[]; join: [string, string][]; chunks: [string, string][] };
+/** `raw` is the hash of each kept trace the round was read from. */
+export type Recorded = { takes: number; raw: [string, string][]; sessions: Session[]; saved: [string, string][] };
 
 export const save = (name: string, value: unknown) => writeFileSync(join(PACK, `${name}.json.gz`), gzipSync(JSON.stringify(value), { level: 9 }));
 export const load = <T>(name: string): T => JSON.parse(gunzipSync(readFileSync(join(PACK, `${name}.json.gz`))).toString());
@@ -37,6 +40,25 @@ export function frames(all: Line[], lane: number): Frame[] {
   return all.filter((l) => l.kind === sent || l.kind === got).map((l) => ({ at: l.at, from: l.kind === sent ? "client" : "server", data: Buffer.from(l.rest, "hex") }));
 }
 
+/** Puts moments of one take on the clock of another: the client never presses a key at quite the same moment, so time is
+ * counted from the last thing it did, or, where it did not do as many things in a step, from the last command or the step's start. */
+export function onClockOf(take: { all: Line[]; marks: Mark[] }, other: { all: Line[]; marks: Mark[] }, lane: number): (at: number) => number {
+  const acts = (t: typeof take, i: number, kinds: string) => t.all.filter((l) => kinds.includes(l.kind) && l.at > t.marks[i].from && l.at <= t.marks[i].to
+    // A keep-alive answers the server's own clock.
+    && !(l.kind !== "R" && l.rest.startsWith("18"))).map((l) => l.at);
+  const from: [number, number][] = [];
+  take.marks.forEach((m, i) => {
+    from.push([m.from, other.marks[i].from]);
+    for (const kinds of [lane ? "DR" : "CR", "R"]) {
+      const a = acts(take, i, kinds), b = acts(other, i, kinds);
+      if (a.length !== b.length) continue;
+      a.forEach((at, k) => from.push([at, b[k]]));
+      break;
+    }
+  });
+  return (at) => { const a = from.findLast(([mine]) => mine <= at) ?? from[0]; return at - a[0] + a[1]; };
+}
+
 /** The steps of one client's trace in every take: each ends at its check, the last with the session.
  * Checks made at one moment are one step, and all takes are cut at the same checks. */
 export function marks(takes: Line[][], lane: number): Mark[][] {
@@ -53,7 +75,8 @@ export function marks(takes: Line[][], lane: number): Mark[][] {
     const said = cuts.map((c) => c.ends[i].rest.split("-"));
     const name = said[0].slice(0, said[0].findIndex((w, k) => said.some((o) => o[k] !== w)) >>> 0).join("-") || `step-${i + 1}`;
     cuts.forEach((c, t) => {
-      out[t].push({ name, from: from[t], to: c.ends[i].at });
+      const waits = takes[t].some((l) => l.kind === "W" && l.at >= from[t] && l.at < c.ends[i].at);
+      out[t].push({ name, from: from[t], to: c.ends[i].at, ...(waits && { waits }) });
       from[t] = c.ends[i].at;
     });
   });
@@ -62,8 +85,9 @@ export function marks(takes: Line[][], lane: number): Mark[][] {
 
 /** Stock 1.21.1 as its own launcher unpacks it; Mojang's jar is fetched once and checked, never kept in Git. */
 export async function stockFolder(): Promise<string> {
-  const dir = join(CACHE, "stock-1.21.1"), jar = join(dir, "server.jar");
-  if (existsSync(join(dir, "versions/1.21.1/server-1.21.1.jar"))) return dir;
+  const dir = join(CACHE, "stock-1.21.1"), jar = join(dir, "server.jar"), inner = join(dir, "versions/1.21.1/server-1.21.1.jar");
+  const whole = () => existsSync(inner) && createHash("sha256").update(readFileSync(inner)).digest("hex") === "c301de10f575027d13eac18c7f34409d60648cf56a35d566aa1f530ff617840a";
+  if (whole()) return dir;
   spawnSync("mkdir", ["-p", dir]);
   const sha = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
   const bytes = Buffer.from(await (await fetch(`https://piston-data.mojang.com/v1/objects/${sha}/server.jar`)).arrayBuffer());
@@ -71,7 +95,7 @@ export async function stockFolder(): Promise<string> {
   writeFileSync(jar, bytes);
   // The launcher jar carries the server and its libraries under META-INF.
   const un = spawnSync("sh", ["-c", `cd "$0" && unzip -qo server.jar 'META-INF/versions/*' 'META-INF/libraries/*' && rm -rf versions libraries && mv META-INF/versions META-INF/libraries . && rm -r META-INF`, dir]);
-  if (un.status !== 0) throw new Error(`unpacking the server jar: ${un.stderr}`);
+  if (un.status !== 0 || !whole()) throw new Error(`unpacking the server jar: ${un.stderr}`);
   return dir;
 }
 

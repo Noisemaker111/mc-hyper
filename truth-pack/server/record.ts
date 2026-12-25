@@ -1,9 +1,9 @@
 // The recorder: the one thing in this repo that boots the real Minecraft server. It plays each round
-// of rounds.ts on stock with Mojang's own client code (StockClient.java, no window), three takes at
+// of rounds.ts on stock with Mojang's own client code (StockClient.java, no window), all takes at
 // once, keeps what the takes agree on and signs the pack. Builders never run it: what it writes is
 // refused by door without the recorder's signature.
 //   bun truth-pack/server/record.ts world              the worlds every round starts from
-//   bun truth-pack/server/record.ts <round> [takes]    one round, under two minutes
+//   bun truth-pack/server/record.ts <round> [takes]    adds takes of a round until there are that many (5)
 //   bun truth-pack/server/record.ts derive             the facts again from the kept traces, no game
 //   bun truth-pack/server/record.ts sign               signs the lock over every locked file as it now is
 import { spawnSync } from "node:child_process";
@@ -11,13 +11,14 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { agree, GRACE, Timeline } from "./compare.ts";
-import { observe, saved, unordered, type Names } from "./facts.ts";
-import { CACHE, HERE, PACK, type Line, type Recorded, frames, lines, load, marks, placeWorld, save, stockFolder } from "./pack.ts";
+import { agree, agreeLight, GRACE, lightsOf, nameOf, score, Timeline, type Light, type Mark } from "./compare.ts";
+import { WHOLE, type Fact, type Facet, observe, saved, unordered, type Names } from "./facts.ts";
+import { CACHE, HERE, PACK, RAW, type Line, type Recorded, frames, lines, load, marks, onClockOf, placeWorld, save, stockFolder } from "./pack.ts";
 import { PLAYERS, PROPERTIES, ROUNDS } from "./rounds.ts";
+import { wireFacts } from "./socket.ts";
 
 const java = join(process.env.JAVA_HOME ?? "/usr", "bin/java");
-const traces = join(CACHE, "traces"), worlds = join(CACHE, "worlds");
+const traces = RAW, worlds = join(CACHE, "worlds");
 const PASSWORD = "recorder";
 const jars = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
   e.isDirectory() ? jars(join(dir, e.name)) : e.name.endsWith(".jar") ? [join(dir, e.name)] : []);
@@ -170,10 +171,11 @@ async function take(round: string, n: number, stock: string, cp: string) {
 /** Two clients' traces as one, on one clock. */
 function merge(texts: string[]): string {
   const all = texts.map(lines);
-  const zero = Math.min(...all.map((l) => Number(l.find((x) => x.kind === "T")!.rest)));
+  // `T` tells the time of day at a moment of the client's own clock, which began with its process.
+  const began = all.map((l) => { const t = l.find((x) => x.kind === "T")!; return Number(t.rest) - t.at; }), zero = Math.min(...began);
   const other: Record<string, string> = { C: "D", S: "Z", K: "L", M: "O", Q: "X" };
   return all.flatMap((list, lane) => {
-    const shift = Number(list.find((x) => x.kind === "T")!.rest) - zero;
+    const shift = began[lane] - zero;
     return list.filter((l) => l.kind !== "T" && (lane === 0 || l.kind !== "N")).map((l) => ({ ...l, at: l.at + shift, kind: lane ? (other[l.kind] ?? l.kind) : l.kind }));
   }).sort((a, b) => a.at - b.at).map((l) => `${l.at} ${l.kind} ${l.rest}`).join("\n");
 }
@@ -223,11 +225,30 @@ function input(all: Line[]): string {
   return [...played, `${all.at(-1)!.at + GRACE} E end`].join("\n");
 }
 
+/** What the takes agree on, less what stock itself does not do every time: each take in turn is scored against the others,
+ * and a feature two of them fail is chance. */
+function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, other: number) => (at: number) => number) {
+  const agreed = (takes: number[]) => agree(takes.map((t) => ({ line: new Timeline(facts[t]), marks: cut[t], on: on(t, takes[0]) })));
+  const takes = facts.map((_, t) => t), failed = new Map<string, number>();
+  for (const t of takes) {
+    const others = takes.filter((o) => o !== t), clock = on(t, others[0]);
+    for (const r of score("", agreed(others), new Timeline(facts[t].map((f) => ({ ...f, at: clock(f.at) }))))) if (!r.matched) failed.set(r.feature, (failed.get(r.feature) ?? 0) + 1);
+  }
+  return agreed(takes).map((step) => {
+    const chance = (facet: Facet) => (failed.get(nameOf("", step, facet)) ?? 0) > 1;
+    const may = new Set([...step.may, ...step.must.filter((m) => chance(m[0])).map((m) => m[1])]);
+    return { ...step, must: step.must.filter((m) => !chance(m[0])), may: [...may].sort() };
+  });
+}
+
 function derive(round: string) {
   const def = ROUNDS[round], kept = join(traces, round);
   const takes = readdirSync(kept).filter((n) => n.endsWith("-saved.json")).map((n) => n.split("-")[0]).sort();
   let names: Names = existsSync(join(PACK, "names.json.gz")) ? load("names") : {};
+  const roaming: [string, number, number][][][] = [];
   const sessions = def.sessions.map((modes, s) => {
+    const light: Light[] = [];
+    roaming.push([]);
     const all = takes.map((t) => lines(gunzipSync(readFileSync(join(kept, `${t}-${s}.trace.gz`))).toString()));
     if (!Object.keys(names).length) {
       names = Object.fromEntries(all[0].filter((l) => l.kind === "N").map((l) => { const [k, id, name] = l.rest.split(" "); return [`${k} ${id}`, name]; }));
@@ -238,28 +259,32 @@ function derive(round: string) {
     const steps = modes.map((_, lane) => {
       const cut = marks(all, lane);
       const facts = all.map((l) => {
-        const seen = observe(frames(l, lane), { names, asked: new Set(asked), chunks: def.chunks, join: def.join });
+        const seen = observe(frames(l, lane), { names, asked: new Set(asked), chunks: def.chunks, join: def.join, guesses: true });
         const replies: typeof seen = [];
         let said = "";
-        if (!lane) for (const x of l) {
+        if (!lane && def.commands) for (const x of l) {
           if (x.kind === "R") said = x.rest;
           else if (x.kind === "A") replies.push({ at: x.at, facet: "commands", key: `answer to /${said}: ${x.rest}`, value: "", event: true });
         }
         return [...seen, ...replies];
       });
       if (lane === 0) for (const facet of ["join", "chunks"] as const) {
-        const last = facts.map((f) => new Map(f.filter((x) => x.facet === facet).map((x) => [x.key, x.value])));
+        const last = facts.map((f, t) => new Map([...f.filter((x) => x.facet === facet).map((x): [string, string] => [x.key, x.value]), ...(def.socket && facet === "join" ? wireFacts(all[t]) : [])]));
         whole[facet] = [...last[0]].filter(([k, v]) => last.every((m) => m.get(k) === v)).sort();
       }
-      return agree(facts.map((f, t) => ({ line: new Timeline(f.filter((x) => x.facet !== "join" && x.facet !== "chunks")), marks: cut[t] })));
+      const far = facts.map((f) => new Map(f.filter((x) => x.facet === "roaming").map((x) => [x.key, Number(x.value)])));
+      roaming[s].push([...new Set(far.flatMap((m) => [...m.keys()]))].sort().map((k) => { const n = far.map((m) => m.get(k) ?? 0); return [k, Math.min(...n), Math.max(...n)]; }));
+      light.push(agreeLight(facts.map(lightsOf)));
+      return reliable(facts.map((f) => f.filter((x) => !WHOLE.has(x.facet))), cut, (t, other) => onClockOf({ all: all[t], marks: cut[t] }, { all: all[other], marks: cut[other] }, lane));
     });
-    return { input: input(all[0]), asked, steps, ...whole };
+    return { input: input(all[0]), asked, steps, roaming: roaming[s], light, ...whole };
   });
   const disks = takes.map((t) => JSON.parse(readFileSync(join(kept, `${t}-saved.json`), "utf8")) as Record<string, string>);
   // Kept takes may have been read before the order of attributes was known to mean nothing.
   for (const d of disks) if (d["saved-player attributes"]) d["saved-player attributes"] = unordered(d["saved-player attributes"]);
   const onDisk = Object.entries(disks[0]).filter(([k, v]) => disks.every((d) => d[k] === v)).sort() as [string, string][];
-  save(`round-${round}`, { takes: takes.length, sessions, saved: onDisk } satisfies Recorded);
+  const raw = readdirSync(kept).sort().map((n): [string, string] => [n, createHash("sha256").update(readFileSync(join(kept, n))).digest("hex")]);
+  save(`round-${round}`, { takes: takes.length, raw, sessions, saved: onDisk } satisfies Recorded);
   const count = sessions.flatMap((s) => s.steps.flat()).reduce((n, s) => n + s.must.length, 0);
   console.log(`${round}: ${takes.length} takes, ${sessions.flatMap((s) => s.steps.flat()).length} steps, ${count} facts`);
 }
@@ -288,13 +313,14 @@ else if (what === "sign") sign();
 else if (what === "derive") for (const round of count ? [count] : Object.keys(ROUNDS).filter((r) => existsSync(join(traces, r)))) derive(round);
 else if (what && ROUNDS[what]) {
   const stock = await stockFolder(), cp = client(stock);
-  // Takes a cut-short run finished are kept; a whole round is recorded afresh.
-  const dir = join(traces, what), of = join(dir, "client"), n = Number(count ?? 3);
+  // Takes once made are kept for good and more are added to them. If the script itself changed, `derive` says the takes
+  // made different checks: put the old ones away by hand.
+  const dir = join(traces, what), n = Number(count ?? 5);
   const done = (i: number) => existsSync(join(dir, `${i}-saved.json`));
   const all = Array.from({ length: n }, (_, i) => i);
-  if (all.every(done) || !existsSync(of) || readFileSync(of, "utf8") !== digest) rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  writeFileSync(of, digest);
-  await Promise.all(all.filter((i) => !done(i)).map((i) => take(what, i, stock, cp)));
+  // Now and then a cow walks out of an arrow's way: that take is played again, twice at most.
+  const played = async (i: number, more = 2): Promise<void> => take(what, i, stock, cp).catch((e) => { if (!more) throw e; console.log(`again: ${(e as Error).message}`); return played(i, more - 1); });
+  await Promise.all(all.filter((i) => !done(i)).map((i) => played(i)));
   derive(what);
 } else throw new Error(`usage: bun truth-pack/server/record.ts world | derive | sign | <round>; rounds: ${Object.keys(ROUNDS).join(" ")}`);

@@ -1,120 +1,182 @@
-// Cuts observed facts into steps and sets MC Hyper's beside what stock did every time.
+// Sets what MC Hyper did beside what stock did every time. A happening is an event, or a thing coming to a new value.
+// Each one stock's takes agree on is demanded: in its order, as many times, and at its moment.
+import { createHash } from "node:crypto";
 import type { Fact, Facet } from "./facts.ts";
 
-export type Mark = { name: string; from: number; to: number };
-/** What a step came to: the last value of everything it changed, and what happened in it. */
-export type Step = { changed: Map<string, string>; happened: Set<string>; touched: Set<string>; facets: Map<string, Facet> };
-/** One step of the pack: what every take of stock agreed on, and all that any take did. */
-export type Expected = { name: string; from: number; to: number; must: [Facet, string, string | null][]; may: string[] };
+/** A stretch of a session ending in one of the client's checks; `waits` if it waited there for what comes by chance. */
+export type Mark = { name: string; from: number; to: number; waits?: boolean };
+/** A happening all takes share: its facet, key and value (null for an event), the earliest and latest any take had it, in
+ * milliseconds from the step's start, and the fewest and most times where the takes differ in that. */
+export type Demand = [Facet, string, string | null, number, number, number?, number?];
+/** One step of the pack: what every take of stock agreed on, and the keys in which chance had a hand. */
+export type Expected = Mark & { must: Demand[]; may: string[] };
 
-/** How far from its recorded moment a thing may happen, in milliseconds. */
+/** How much longer than the recorded client the replayed one stays, in milliseconds. */
 export const GRACE = 500;
+/** What no recording can fix: a packet meets a running server up to a tick before it is looked at, stock's and ours each. */
+export const TICKS = 100;
 
-type Line = { at: number; value: string }[];
+/** Whether two values are the same; a measured one (facts.ts `about`) within what MC Hyper is allowed, or with `strict` stock's own takes. */
+export function same(a: string | null | undefined, b: string | null | undefined, strict = false): boolean {
+  if (a === b) return true;
+  if (!a?.startsWith("~") || !b?.startsWith("~")) return false;
+  const [x, limits] = a.slice(1).split("±"), y = b.slice(1).split("±")[0].split(" ").map(Number), [within, alike] = limits.split("/").map(Number);
+  const mine = x.split(" ").map(Number);
+  return mine.length === y.length && mine.every((n, i) => Math.abs(n - y[i]) <= (strict ? alike : within) + 1e-9);
+}
+
+type Happening = { at: number; value: string | null };
 export class Timeline {
-  readonly states = new Map<string, Line>();
-  readonly events = new Map<string, number[]>();
+  readonly happened = new Map<string, Happening[]>();
   readonly facets = new Map<string, Facet>();
   constructor(facts: Fact[]) {
+    const last = new Map<string, string>();
     for (const f of facts) {
       this.facets.set(f.key, f.facet);
-      if (f.event) {
-        const times = this.events.get(f.key);
-        if (times) times.push(f.at); else this.events.set(f.key, [f.at]);
+      if (!f.event) {
+        const before = last.get(f.key);
+        // What a block or its light was before, a fact says first; a slot nobody spoke of was empty.
+        if (before === undefined && /^(block|light) /.test(f.key)) { last.set(f.key, f.value); continue; }
+        if (same(before ?? (/^(window )?slot |^cursor/.test(f.key) ? "empty" : undefined), f.value)) continue;
+        last.set(f.key, f.value);
       }
-      else {
-        const line = this.states.get(f.key) ?? [];
-        if (!line.length) this.states.set(f.key, line);
-        line.push({ at: f.at, value: f.value });
-      }
+      const all = this.happened.get(f.key) ?? [];
+      if (!all.length) this.happened.set(f.key, all);
+      all.push({ at: f.at, value: f.event ? null : f.value });
     }
+    for (const all of this.happened.values()) all.sort((a, b) => a.at - b.at);
   }
-  value(key: string, at: number): string | undefined {
-    let last: string | undefined;
-    for (const e of this.states.get(key) ?? []) { if (e.at > at) break; last = e.value; }
-    return last;
-  }
-  /** Every value a key held at some moment of a stretch. */
-  held(key: string, from: number, to: number): (string | undefined)[] {
-    return [this.value(key, from), ...(this.states.get(key) ?? []).filter((e) => e.at > from && e.at <= to).map((e) => e.value)];
-  }
-  step(from: number, to: number): Step {
-    const changed = new Map<string, string>(), happened = new Set<string>(), touched = new Set<string>();
-    for (const [key, line] of this.states) {
-      if (!line.some((e) => e.at > from && e.at <= to)) continue;
-      touched.add(key);
-      // A thing first told of in this step changed only if it was told of twice, differently.
-      const after = this.value(key, to)!, first = key.startsWith("block ") ? line[0].value : undefined;
-      if ((this.value(key, from) ?? first ?? (/^(window )?slot |^cursor/.test(key) ? "empty" : undefined)) !== after) changed.set(key, after);
-    }
-    for (const [key, times] of this.events) if (times.some((t) => t > from && t <= to)) happened.add(key);
-    return { changed, happened, touched, facets: this.facets };
+  within(key: string, m: Mark): Happening[] {
+    return (this.happened.get(key) ?? []).filter((h) => h.at > m.from && h.at <= m.to);
   }
 }
 
-/** What all takes of a step agree on. Anything they do not is chance, and chance is not scored. */
-export function agree(takes: { line: Timeline; marks: Mark[] }[]): Expected[] {
+/** What all takes of a step agree on. Anything they do not is chance, and chance is not demanded. `on` puts a take's moments on
+ * the first one's clock. */
+export function agree(takes: { line: Timeline; marks: Mark[]; on: (at: number) => number }[]): Expected[] {
+  const keys = [...new Set(takes.flatMap((t) => [...t.line.happened.keys()]))].sort();
   return takes[0].marks.map((mark, i) => {
-    const steps = takes.map((t) => {
+    const marks = takes.map((t) => {
       if (t.marks[i]?.name !== mark.name) throw new Error(`the takes differ at step ${i}: ${mark.name} / ${t.marks[i]?.name}`);
-      return t.line.step(t.marks[i].from, t.marks[i].to);
+      return t.marks[i];
     });
-    const must: Expected["must"] = [];
-    for (const [key, value] of steps[0].changed) if (steps.every((s) => s.changed.get(key) === value)) must.push([steps[0].facets.get(key)!, key, value]);
-    for (const key of steps[0].happened) if (steps.every((s) => s.happened.has(key))) must.push([steps[0].facets.get(key)!, key, null]);
-    const may = new Set(steps.flatMap((s) => [...s.touched, ...s.happened]));
-    for (const [, key] of must) may.delete(key);
-    return { ...mark, must, may: [...may].sort() };
-  });
-}
-
-export type Result = { feature: string; matched: boolean; wrong: string[] };
-
-/** One result per step and facet stock had something to say about, and one for all that nobody asked for. */
-export function score(round: string, expected: Expected[], ours: Timeline, shown = 6): Result[] {
-  const out: Result[] = [];
-  const stray: string[] = [];
-  // A mob is heard at every so many blocks walked, its pushes and strolls included: stock's own takes put the
-  // same step into different steps of the round. So it has to be heard in the round, and only a mob stock never
-  // heard walking is heard too much.
-  const walks = (key: string) => /^sound entity\..+\.step( |$)/.test(key);
-  const heard = new Set(expected.flatMap((s) => [...s.must.map((m) => m[1]), ...s.may]).filter(walks));
-  expected.forEach((step, i) => {
-    const by = new Map<Facet, string[]>();
-    for (const [facet, key, value] of step.must) {
-      const wrong = by.get(facet) ?? [];
-      by.set(facet, wrong);
-      if (value === null) {
-        if (!(ours.events.get(key) ?? []).some((t) => walks(key) || (t > step.from - GRACE && t <= step.to + GRACE))) wrong.push(`missing: ${key}`);
-      } else {
-        const had = ours.held(key, step.to - GRACE, step.to + GRACE);
-        if (!had.includes(value)) wrong.push(`${key}: stock ${value}, ours ${had.at(-1) ?? "nothing"}`);
+    const must: Demand[] = [], may: string[] = [], waits = marks.some((m) => m.waits);
+    for (const key of keys) {
+      const seen = takes.map((t, n) => t.line.within(key, marks[n]).map((h) => ({ value: h.value, at: Math.round(t.on(h.at)) - mark.from })));
+      if (seen.every((s) => !s.length)) continue;
+      const facet = takes.find((t) => t.line.facets.has(key))!.line.facets.get(key)!, first = seen[0];
+      const demand = (at: number[], value: string | null, ...times: number[]) =>
+        must.push([facet, key, value, waits ? 0 : Math.min(...at), waits ? mark.to - mark.from : Math.max(...at), ...times] as Demand);
+      if (seen.every((s) => s.length === first.length && s.every((h, k) => same(first[k].value, h.value, true)))) first.forEach((h, k) => demand(seen.map((s) => s[k].at), h.value));
+      else if (seen.some((s) => !s.length)) may.push(key);
+      else if (first[0].value === null) demand(seen.flatMap((s) => s.map((h) => h.at)), null, Math.min(...seen.map((s) => s.length)), Math.max(...seen.map((s) => s.length)));
+      else {
+        // They got there by different ways: where they ended is demanded, the way is not.
+        if (seen.every((s) => same(first.at(-1)!.value, s.at(-1)!.value, true))) demand(seen.map((s) => s.at(-1)!.at), first.at(-1)!.value);
+        may.push(key);
       }
     }
-    const known = new Set([expected[i - 1], step, expected[i + 1]].flatMap((s) => (s ? [...s.must.map((m) => m[1]), ...s.may] : [])));
-    const got = ours.step(step.from, step.to);
-    for (const key of [...got.changed.keys(), ...got.happened]) {
-      if (known.has(key) || heard.has(key)) continue;
-      const facet = got.facets.get(key)!, said = `not in stock: ${key}${got.changed.has(key) ? ` = ${got.changed.get(key)}` : ""}`;
-      (by.get(facet) ?? stray).push(said);
-    }
-    for (const [facet, wrong] of by) {
-      out.push({ feature: `${round}/${step.name}${facet === "world" ? "" : `#${facet}`}`, matched: !wrong.length, wrong: wrong.slice(0, shown) });
-    }
+    return { ...mark, ...(waits && { waits }), must, may };
   });
-  out.push({ feature: `${round}/nothing-stock-does-not-do`, matched: !stray.length, wrong: stray.slice(0, shown) });
-  return out;
 }
 
-/** Whole-view facts, one feature for each kind: every chunk's blocks, its light, a registry, a saved field. */
+/** `alike` names what the feature asks for: the same asked twice is one feature, matched if it matches each time. */
+export type Result = { feature: string; matched: boolean; wrong: string[]; alike?: string };
+
+/** Told all through a session, and one feature of it. */
+const ONCE = new Set<Facet>(["time", "commands"]);
+
+export const nameOf = (round: string, step: Mark, facet: Facet) => (ONCE.has(facet) ? `${round}/${facet}` : `${round}/${step.name}${facet === "world" ? "" : `#${facet}`}`);
+
+/** One result per step and facet stock had something to say about. What stock never did counts against the step it happened in. */
+export function score(round: string, expected: Expected[], ours: Timeline, shown = 6): Result[] {
+  const by = new Map<string, { wrong: string[]; asks: string[] }>(), of: string[][] = expected.map(() => []);
+  const claimed = new Set<Happening>();
+  const say = (value: string | null) => (value === null ? "" : ` = ${value}`);
+  // Demands in the order of their moments, so that each takes the first of ours that will do.
+  const all = expected.flatMap((step, i) => step.must.map((demand) => ({ step, i, demand })));
+  for (const { step, i, demand: [facet, key, value, lo, hi, least = 1, most = 1] } of all) {
+    const feature = nameOf(round, step, facet);
+    const f = by.get(feature) ?? { wrong: [], asks: [] };
+    by.set(feature, f);
+    if (!of[i].includes(feature)) of[i].push(feature);
+    f.asks.push(`${facet} ${key}${say(value)} ${least} ${most}`);
+    const mine = ours.happened.get(key) ?? [], free = mine.filter((h) => !claimed.has(h) && same(value, h.value));
+    // A few takes show about half of how far a moment can stray, so it may stray as far again as they did.
+    const slack = TICKS + hi - lo, due = free.filter((h) => h.at >= step.from + lo - slack && h.at <= step.from + hi + slack).slice(0, most);
+    due.forEach((h) => claimed.add(h));
+    if (due.length >= least) continue;
+    const near = free.filter((h) => h.at > step.from - GRACE && h.at <= step.to + GRACE)[0];
+    f.wrong.push(due.length ? `${key}: stock ${least} times, ours ${due.length}`
+      : near ? `${key}${say(value)}: stock ${lo} to ${hi} ms into the step, ours ${near.at - step.from}`
+      : value === null ? `missing: ${key}` : `${key}: stock ${value}, ours ${mine.findLast((h) => h.at <= step.to + TICKS)?.value ?? "nothing"}`);
+  }
+  for (const [key, mine] of ours.happened) for (const h of mine) {
+    if (claimed.has(h)) continue;
+    const at = expected.findIndex((s) => h.at > s.from && h.at <= s.to);
+    if (at < 0 || expected.some((s) => h.at > s.from - TICKS && h.at <= s.to + TICKS && s.may.includes(key))) continue;
+    const facet = ours.facets.get(key)!, home = [...of.slice(0, at + 1).reverse(), ...of.slice(at + 1)].find((l) => l.length);
+    if (!home) continue;
+    const often = expected[at].must.some((m) => m[1] === key && same(m[2], h.value));
+    by.get(home.find((f) => f.endsWith(facet === "world" ? expected[at].name : facet)) ?? home[0])!.wrong.push(`${often ? "more often than stock" : "not in stock"}: ${key}${say(h.value)}`);
+  }
+  return [...by].map(([feature, { wrong, asks }]) => ({ feature, matched: !wrong.length, wrong: [...new Set(wrong)].slice(0, shown), alike: createHash("sha1").update(asks.sort().join("\n")).digest("hex") }));
+}
+
+/** The sections whose light changed in a session, with every light any take of stock saw them come to; `must` changed in every take. */
+export type Light = { must: string[]; seen: Record<string, string[]> };
+export const lightsOf = (facts: Fact[]) => {
+  const first = new Set<string>(), out = new Map<string, Set<string>>();
+  // The first told is what it was before.
+  for (const f of facts) if (f.facet === "light") { if (first.has(f.key)) out.set(f.key, (out.get(f.key) ?? new Set()).add(f.value)); first.add(f.key); }
+  return out;
+};
+export function agreeLight(takes: Map<string, Set<string>>[]): Light {
+  const seen: Light["seen"] = {};
+  for (const t of takes) for (const [k, v] of t) seen[k] = [...new Set([...(seen[k] ?? []), ...v])].sort();
+  return { must: Object.keys(seen).filter((k) => takes.every((t) => t.has(k))).sort(), seen };
+}
+/** Lava creeps at the edge of what the player sees from the moment the server is up, and light is told of whenever it is ready, so
+ * no two takes tell of all the same moments, nor of all the same sections. Every section that always changed has to, and come to a
+ * light stock showed there. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
+export function lights(round: string, { must, seen }: Light, ours: Map<string, Set<string>>, shown = 6): Result[] {
+  if (!must.length) return [];
+  const wrong = [...must.filter((k) => !seen[k].some((v) => ours.get(k)?.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.get(k) ?? [])][0] ?? "nothing"}`)];
+  return [{ feature: `${round}/light-changes`, matched: !wrong.length, wrong: wrong.slice(0, shown), alike: `light ${createHash("sha1").update(must.join("\n")).digest("hex")}` }];
+}
+
+/** How much each kind of mob went about, which is chance and yet has its measure: between half of the least and twice the most
+ * any take saw, and no faster than a quarter over. One feature. */
+export function strolls(round: string, expected: [string, number, number][], ours: Map<string, number>, shown = 6): Result[] {
+  if (!expected.length) return [];
+  const known = new Set(expected.map(([k]) => k)), wrong = [...ours.keys()].filter((k) => !known.has(k)).map((k) => `not in stock: ${k}`);
+  for (const [key, least, most] of expected) {
+    const n = ours.get(key) ?? 0, [lo, hi] = key.endsWith("at most") ? [least / 1.25, most * 1.25] : [least / 2, most * 2];
+    if (n < lo || n > hi) wrong.push(`${key}: stock ${least} to ${most}, ours ${n}`);
+  }
+  return [{ feature: `${round}/roaming`, matched: !wrong.length, wrong: wrong.slice(0, shown) }];
+}
+
+/** Whole-view facts, one feature for each kind: every chunk's blocks, its light, a registry, the saved player. */
 export function whole(round: string, expected: [string, string][], ours: (key: string) => string | undefined, shown = 6): Result[] {
   const by = new Map<string, string[]>();
   for (const [key, value] of expected) {
-    const kind = key.startsWith("saved-player") ? key.replace(" ", "-") : /^(registry|tags|configuration) /.test(key) ? key.replaceAll(" ", "-") : key.split(" ")[0];
+    const kind = /^(registry|tags|configuration) /.test(key) ? key.replaceAll(" ", "-") : key.split(" ")[0];
     const wrong = by.get(kind) ?? [];
     by.set(kind, wrong);
     const mine = ours(key);
     if (mine !== value) wrong.push(`${key}: stock ${value.slice(0, 160)}, ours ${mine?.slice(0, 160) ?? "nothing"}`);
   }
   return [...by].map(([kind, wrong]) => ({ feature: `${round}/${kind}`, matched: !wrong.length, wrong: [...(wrong.length > shown ? [`${wrong.length} differ`] : []), ...wrong.slice(0, shown)] }));
+}
+
+/** The same asked more than once is one feature, the first by name, and every time has to match. */
+export function distinct(all: Result[]): Result[] {
+  const first = new Map<string, Result>();
+  return all.filter((r) => {
+    const before = r.alike && first.get(r.alike);
+    if (!before) { if (r.alike) first.set(r.alike, r); return true; }
+    if (!r.matched) { before.matched = false; before.wrong.push(...r.wrong.map((w) => `${r.feature}: ${w}`)); }
+    return false;
+  });
 }

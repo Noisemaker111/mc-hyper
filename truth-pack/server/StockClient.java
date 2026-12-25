@@ -120,6 +120,7 @@ public class StockClient {
                     var body = new ByteArrayInputStream(frame);
                     int size = readVarInt(body);
                     byte[] rest = body.readAllBytes();
+                    if (size == 0 ? rest.length >= threshold : size < threshold) trace("P", "framing " + (size == 0 ? "a big packet comes plain" : "a small packet comes compressed"));
                     if (size == 0) {
                         frame = rest;
                     } else {
@@ -135,6 +136,7 @@ public class StockClient {
                 if (phase == Phase.LOGIN && frame.length > 1 && frame[0] == 3) {
                     var body = new ByteArrayInputStream(frame, 1, frame.length - 1);
                     threshold = readVarInt(body);
+                    trace("P", "compression " + threshold);
                 }
                 inbox.add(frame);
             }
@@ -941,6 +943,55 @@ public class StockClient {
     // ---- scenarios -------------------------------------------------------------------------
 
     static List<String> dumpLines = new ArrayList<>();
+
+    /** What the server list shows of the server, asked on a connection of its own as the real list does. */
+    static void serverList(int port) throws Exception {
+        try (var asking = new Socket("127.0.0.1", port)) {
+            var to = asking.getOutputStream();
+            var from = new BufferedInputStream(asking.getInputStream());
+            byte[][] asked = {
+                encode(HandshakeProtocols.SERVERBOUND.codec(), Unpooled.buffer(), new ClientIntentionPacket(SharedConstants.getProtocolVersion(), "127.0.0.1", port, ClientIntent.STATUS)),
+                {0}, {1, 0, 0, 0, 0, 0, 0, 4, (byte) 0xd2}};
+            for (int i = 0; i < 3; i++) {
+                to.write(varInt(asked[i].length));
+                to.write(asked[i]);
+                if (i == 0) continue;
+                var body = new ByteArrayInputStream(from.readNBytes(readVarInt(from)));
+                if (readVarInt(body) == 0) {
+                    readVarInt(body);
+                    trace("P", "status " + new String(body.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                } else trace("P", "pong " + java.util.HexFormat.of().formatHex(body.readAllBytes()));
+            }
+        }
+    }
+
+    /** A short visit for the scorer to repeat over a real connection: build, dig, use a chest, chat and walk. */
+    static void socketSession() throws Exception {
+        command("gamemode survival " + NAME);
+        command("time set 1000");
+        command("fill -14 149 -4 4 149 4 minecraft:stone");
+        command("fill -14 150 -4 4 153 4 minecraft:air");
+        command("tp " + NAME + " -9.5 150 0.5");
+        pump(500);
+        settle();
+        BlockPos o = BlockPos.containing(x, y + 0.1, z);
+        command("clear " + NAME);
+        for (String give : new String[] {"iron_shovel 1", "dirt 8", "chest 1"}) command("give " + NAME + " minecraft:" + give);
+        check(until(3000, () -> hotbarWith(Items.CHEST) >= 0), "gifts arrive");
+        place(Items.DIRT, o.offset(2, -1, 0));
+        hold(hotbarWith(Items.IRON_SHOVEL));
+        dig(o.offset(2, 0, 0), "dirt");
+        place(Items.CHEST, o.offset(2, -1, 1));
+        if (open(o.offset(2, 0, 1), MenuType.GENERIC_9x3)) {
+            move(Items.IRON_SHOVEL, 0);
+            check(window.slots[0].is(Items.IRON_SHOVEL), "a shovel goes into the chest");
+            closeWindow();
+        }
+        say("over the wire");
+        hear("over the wire");
+        walkTo(o.getX() - 1.5, o.getZ() + 0.5, 0.2158, 40);
+        check(true, "a walk");
+    }
 
     static void join(int port) throws Exception {
         socket = new Socket("127.0.0.1", port);
@@ -3073,6 +3124,7 @@ public class StockClient {
                 rconCall(2, "gamerule mobGriefing false");
                 rconCall(2, "gamerule spawnRadius 0");
             }
+            if (mode.equals("socket")) serverList(port);
             join(port);
             traceNames();
             feature(mode);
@@ -3115,6 +3167,7 @@ public class StockClient {
                 case "farm" -> farmSession();
                 case "build" -> buildSession();
                 case "sleep" -> sleepSession();
+                case "socket" -> socketSession();
                 default -> throw new IllegalArgumentException(mode);
             }
             pump(500);

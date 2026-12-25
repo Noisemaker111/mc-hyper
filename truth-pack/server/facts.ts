@@ -7,12 +7,16 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, inflateSync } from "node:zlib";
 
-export type Facet = "world" | "player" | "entities" | "effects" | "commands" | "join" | "chunks";
+export type Facet = "world" | "player" | "entities" | "effects" | "commands" | "join" | "chunks" | "motion" | "light" | "time" | "roaming";
+/** Told of a session as a whole, not of its steps. */
+export const WHOLE = new Set<Facet>(["join", "chunks", "roaming", "light"]);
 export type Fact = { at: number; facet: Facet; key: string; value: string; event: boolean };
 export type Frame = { at: number; from: "server" | "client"; data: Buffer };
 export type Names = Record<string, string>;
 
 const hash = (b: Buffer | string) => createHash("sha1").update(b).digest("hex").slice(0, 16);
+/** A measured value: `within` is how far off MC Hyper's may be, `alike` how far apart stock's own takes may lie before it is chance. */
+export const about = (numbers: number[], within: number, alike = within / 10) => `~${numbers.map((n) => Number(n.toFixed(4))).join(" ")}±${within}/${alike}`;
 const short = (b: Buffer) => (b.length <= 24 ? b.toString("hex") : `${b.length}b ${hash(b)}`);
 
 export class Reader {
@@ -61,7 +65,7 @@ export class Reader {
 
 export type Nbt = string | number | Nbt[] | { [k: string]: Nbt };
 
-function payload(r: Reader, type: number): Nbt {
+export function nbtPayload(r: Reader, type: number): Nbt {
   switch (type) {
     case 1: return r.sbyte();
     case 2: return r.short();
@@ -73,13 +77,13 @@ function payload(r: Reader, type: number): Nbt {
     case 8: return r.bytes(r.data.readUInt16BE(r.need(2))).toString("utf8");
     case 9: {
       const kind = r.byte(), n = r.int();
-      return Array.from({ length: n }, () => payload(r, kind));
+      return Array.from({ length: n }, () => nbtPayload(r, kind));
     }
     case 10: {
       const out: { [k: string]: Nbt } = {};
       for (let kind = r.byte(); kind !== 0; kind = r.byte()) {
         const name = r.bytes(r.data.readUInt16BE(r.need(2))).toString("utf8");
-        out[name] = payload(r, kind);
+        out[name] = nbtPayload(r, kind);
       }
       return out;
     }
@@ -90,13 +94,13 @@ function payload(r: Reader, type: number): Nbt {
 }
 
 /** A tag as the network sends it: a type and no name. */
-const networkNbt = (r: Reader): Nbt => { const t = r.byte(); return t === 0 ? "" : payload(r, t); };
+const networkNbt = (r: Reader): Nbt => { const t = r.byte(); return t === 0 ? "" : nbtPayload(r, t); };
 
 export function fileNbt(raw: Buffer): { [k: string]: Nbt } {
   const r = new Reader(raw[0] === 0x1f ? gunzipSync(raw) : raw);
   if (r.byte() !== 10) throw new Error("not a compound");
   r.bytes(r.data.readUInt16BE(r.need(2)));
-  return payload(r, 10) as { [k: string]: Nbt };
+  return nbtPayload(r, 10) as { [k: string]: Nbt };
 }
 
 /** The same text for the same tag, whatever order its entries came in. */
@@ -122,7 +126,7 @@ export function unordered(list: string): string {
 }
 
 /** The words of a text component; a plain string and `{text:…}` are the same words. */
-function words(v: Nbt): string {
+export function words(v: Nbt): string {
   if (Array.isArray(v)) return v.map(words).join("");
   if (typeof v !== "object") return String(v);
   const own = v.translate !== undefined ? `${v.translate}(${((v.with ?? []) as Nbt[]).map(words).join(", ")})` : String(v.text ?? "");
@@ -173,6 +177,7 @@ function itemBytes(r: Reader): { count: number; id: number; parts: string[] } {
 
 // ---- chunks ------------------------------------------------------------------------------------
 
+const DARK = Buffer.alloc(2048), OPEN = Buffer.alloc(2048, 0xff);
 type Paletted = { bits: number; palette: number[] | null; one: number; from: number };
 
 class Chunk {
@@ -242,14 +247,37 @@ class Chunk {
       ...this.entities.map((e): [string, string] => [`block-entities ${e.key}`, e.value]),
     ];
   }
+  private shown: [Buffer, Buffer][] | null = null;
+  /** Sky and block light of every section, the one under the world first. */
+  levels(): [Buffer, Buffer][] {
+    if (this.shown) return this.shown;
+    const { sky, block, noSky, skies, blocks } = Chunk.masks(this.light), n = this.sections.length + 2, out: [Buffer, Buffer][] = [];
+    for (let i = 0, s = 0, k = 0; i < n; i++) out.push([sky(i) ? skies[s++] : noSky(i) ? DARK : (null as never), block(i) ? blocks[k++] : DARK]);
+    for (let i = n - 1; i >= 0; i--) out[i][0] ??= out[i + 1] ? Buffer.concat(Array.from({ length: 16 }, () => out[i + 1][0].subarray(0, 128))) : OPEN;
+    return (this.shown = out);
+  }
+  static masks(light: Buffer) {
+    const r = new Reader(light);
+    const bits = () => { const w = list(r, () => BigInt.asUintN(64, r.long())); return (i: number) => ((w[i >> 6] ?? 0n) >> BigInt(i & 63)) & 1n; };
+    const sky = bits(), block = bits(), noSky = bits(), noBlock = bits();
+    const arrays = () => list(r, () => r.bytes(r.varint()));
+    return { sky, block, noSky, noBlock, skies: arrays(), blocks: arrays() };
+  }
+  /** The sections a light update speaks of. */
+  static sections(light: Buffer): Set<number> {
+    const m = Chunk.masks(light);
+    return new Set(Array.from({ length: 26 }, (_, i) => i).filter((i) => m.sky(i) || m.block(i) || m.noSky(i) || m.noBlock(i)));
+  }
+  relight(light: Buffer) {
+    const m = Chunk.masks(light), all = this.levels();
+    for (let i = 0, s = 0, k = 0; i < all.length; i++) {
+      if (m.sky(i)) all[i][0] = m.skies[s++]; else if (m.noSky(i)) all[i][0] = DARK;
+      if (m.block(i)) all[i][1] = m.blocks[k++]; else if (m.noBlock(i)) all[i][1] = DARK;
+    }
+  }
   /** The light a client ends up with, however the server chose to say it. */
   lit(): [string, string] {
-    const r = new Reader(this.light);
-    const bits = () => { const w = list(r, () => BigInt.asUintN(64, r.long())); return (i: number) => ((w[i >> 6] ?? 0n) >> BigInt(i & 63)) & 1n; };
-    const sky = bits(), block = bits(), noSky = bits();
-    bits();
-    const arrays = () => list(r, () => r.bytes(r.varint()));
-    const skies = arrays(), blocks = arrays();
+    const { sky, block, noSky, skies, blocks } = Chunk.masks(this.light);
     const n = this.sections.length + 2, dark = Buffer.alloc(2048), open = Buffer.alloc(2048, 0xff);
     const a = createHash("sha1"), b = createHash("sha1");
     const held: Buffer[] = [];
@@ -288,15 +316,17 @@ export const PLAY = ("bundle_delimiter add_entity add_experience_orb animate awa
 const CONFIG = ("cookie_request custom_payload disconnect finish_configuration keep_alive ping reset_chat registry_data resource_pack_pop "
   + "resource_pack_push store_cookie transfer update_enabled_features update_tags select_known_packs custom_report_details server_links").split(" ");
 
-/** Chance, clocks and bookkeeping: never facts. */
-const SILENT = new Set(("bundle_delimiter chunk_batch_finished chunk_batch_start keep_alive ping set_time move_entity_rot rotate_head "
-  + "set_entity_motion light_update block_changed_ack forget_level_chunk set_chunk_cache_center block_destruction award_stats "
+/** Bookkeeping: never facts. */
+const SILENT = new Set(("bundle_delimiter chunk_batch_finished chunk_batch_start keep_alive ping "
+  + "block_changed_ack forget_level_chunk set_chunk_cache_center block_destruction award_stats "
   + "container_set_data_ projectile_power player_look_at").split(" "));
 /** Entity kinds a session makes by playing rather than by asking. */
 const MADE = ["item", "arrow", "trident", "potion", "player", "area_effect_cloud", "falling_block", "tnt", "experience_orb", "lightning_bolt"];
 const NEAR = 16;
 
-export type Options = { names: Names; asked: Set<string>; chunks?: boolean; join?: boolean };
+/** `guesses` takes the client's own guess at what its click did: true of a recording, where stock's silence agreed
+ * with it, never of MC Hyper, which has to answer for itself. */
+export type Options = { names: Names; asked: Set<string>; chunks?: boolean; join?: boolean; guesses?: boolean };
 
 export function observe(frames: Frame[], options: Options): Fact[] {
   const { names } = options;
@@ -309,7 +339,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
   const told = new Map<string, number>();
   const touched = new Map<string, Set<string>>();
   let phase = "login", player = -1, here = [0, 0, 0], bottom = -64, now = 0;
-  let window: { id: number; size: number } | null = null;
+  let window: { id: number; size: number } | null = null, clock: { day: number; at: number } | null = null;
   const named = (kind: string, id: number) => names[`${kind} ${id}`] ?? `${kind}#${id}`;
   const state = (facet: Facet, key: string, value: string) => out.push({ at: now, facet, key, value, event: false });
   const event = (facet: Facet, key: string, value = "") => out.push({ at: now, facet, key: value ? `${key} ${value}` : key, value: "", event: true });
@@ -345,8 +375,33 @@ export function observe(frames: Frame[], options: Options): Fact[] {
     nth.set(kind, n);
     entities.set(eid, { name: n > 1 ? `${kind}#${n}` : kind, kind, at });
   };
-  const moved = (eid: number) => {
+  /** The sections light was told of apart from their chunk. Stock does so only for the edge of what the player sees. */
+  const lit = new Set<string>();
+  const shine = (c: Chunk, only: (i: number, key: string) => boolean) => c.levels().forEach(([sky, block], i) => {
+    const at = `${c.x} ${i - 1 + (bottom >> 4)} ${c.z}`;
+    if (!only(i, at)) return;
+    lit.add(at);
+    state("light", `light sky ${at}`, hash(sky));
+    state("light", `light block ${at}`, hash(block));
+  });
+  /** Where a mob strolls and when it turns its head is chance, so of that only how much and how far is told, at the end and by kind. */
+  const roaming = new Map<string, number>();
+  const roams = (kind: string, what: string, n = 1) => roaming.set(`${kind} ${what}`, (roaming.get(`${kind} ${what}`) ?? 0) + n);
+  const turned = (eid: number) => { const e = entities.get(eid); if (e) roams(e.kind, "turns"); };
+  const thrown = (eid: number, v: number[]) => {
+    const n = who(eid);
+    if (!n) return;
+    event("motion", `${n} is thrown`);
+    state("motion", `${n} speed`, about(v.map((x) => x / 8000), 0.1));
+  };
+  const moved = (eid: number, from?: number[]) => {
     const e = entities.get(eid);
+    if (e && from) {
+      roams(e.kind, "moves");
+      const far = `${e.kind} moves at most`, went = Math.hypot(e.at[0] - from[0], e.at[2] - from[2]);
+      if (went < 8) roaming.set(far, Math.max(roaming.get(far) ?? 0, went));
+    }
+    if (e && e.kind !== "player") state("motion", `${e.name} at`, about(e.at, 0.25));
     if (e?.kind === "player") state("entities", `${e.name} at`, e.at.map((v) => (Math.round(v * 10) / 10).toFixed(1)).join(" "));
   };
 
@@ -373,6 +428,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
         const x = r.int(), z = r.int(), area = `${x} ${z}`;
         const c = new Chunk(r.data, x, z, r);
         chunks.set(area, c);
+        shine(c, (_, at) => lit.has(at));
         for (const key of told.keys()) { const [, bx, , bz] = key.split(" "); if (Number(bx) >> 4 === x && Number(bz) >> 4 === z) told.delete(key); }
         for (const key of touched.get(area) ?? []) {
           const [, bx, by, bz] = key.split(" ").map(Number);
@@ -386,9 +442,14 @@ export function observe(frames: Frame[], options: Options): Fact[] {
         r.bytes(16);
         const kind = named("entity", r.varint());
         spawn(eid, kind, [r.double(), r.double(), r.double()]);
-        if (!asked.has(kind)) return void entities.delete(eid);
-        if (near(...(entities.get(eid)!.at as [number, number, number]))) event("entities", "spawned", kind);
+        // A mob nobody asked for is still told of; what it goes on to do is its own affair.
+        if (!asked.has(kind)) { nth.set(kind, nth.get(kind)! - 1); entities.delete(eid); return event("entities", "spawned", kind); }
+        const e = entities.get(eid)!;
+        if (near(...(e.at as [number, number, number]))) { event("entities", "spawned", kind); if (e.name !== kind) event("entities", "spawned", e.name); }
         moved(eid);
+        r.bytes(3); r.varint();
+        const speed = [r.short(), r.short(), r.short()];
+        if (speed.some(Boolean)) thrown(eid, speed);
         return;
       }
       case "add_experience_orb": {
@@ -397,14 +458,36 @@ export function observe(frames: Frame[], options: Options): Fact[] {
         return;
       }
       case "move_entity_pos": case "move_entity_pos_rot": {
-        const eid = r.varint(), e = entities.get(eid);
+        const eid = r.varint(), e = entities.get(eid), from = e?.at;
         if (e) e.at = e.at.map((v) => (Math.round(v * 4096) + r.short()) / 4096);
-        return moved(eid);
+        return moved(eid, from);
+      }
+      case "move_entity_rot": case "rotate_head": return turned(r.varint());
+      case "set_entity_motion": return thrown(r.varint(), [r.short(), r.short(), r.short()]);
+      case "set_time": {
+        r.long();
+        const day = Number(r.long());
+        // Below nothing the sun stands still.
+        state("time", "the sun", day < 0 ? "stands" : "moves");
+        const due = clock && clock.day + (day < 0 || clock.day < 0 ? 0 : (now - clock.at) / 50), set = due !== null && Math.abs(day - due) > 60;
+        clock = { day, at: now };
+        // Told once a second, so up to that late.
+        if (set) state("time", "the clock is set to", about([Math.abs(day)], 21, 40));
+        return;
+      }
+      case "light_update": {
+        const x = r.varint(), z = r.varint(), area = `${x} ${z}`, c = chunks.get(area);
+        if (!c) return;
+        const update = r.rest(), told = Chunk.sections(update);
+        // What it held before is said first, so that light put back is no change.
+        shine(c, (i, at) => told.has(i) && !lit.has(at));
+        c.relight(update);
+        return shine(c, (i) => told.has(i));
       }
       case "teleport_entity": {
-        const eid = r.varint(), e = entities.get(eid);
+        const eid = r.varint(), e = entities.get(eid), from = e?.at;
         if (e) e.at = [r.double(), r.double(), r.double()];
-        return moved(eid);
+        return moved(eid, from);
       }
       case "remove_entities": {
         for (const id of list(r, () => r.varint())) {
@@ -501,18 +584,26 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       case "sound": case "sound_entity": {
         const id = r.varint(), what = id === 0 ? (() => { const s = r.string(); optional(r, () => r.float()); return s; })() : named("sound", id - 1);
         const source = r.varint();
-        if (name === "sound") { const [x, y, z] = [r.int() / 8, r.int() / 8, r.int() / 8]; if (!near(x, y, z)) return; }
+        const from: number[] = [];
+        if (name === "sound") { from.push(r.int() / 8, r.int() / 8, r.int() / 8); if (!near(...(from as [number, number, number]))) return; }
         else if (!who(r.varint())) return;
         // An animal speaks up when it likes.
-        if (!what.endsWith(".ambient")) event("effects", "sound", `${what} ${source}`);
+        if (what.endsWith(".ambient")) return;
+        if (what.endsWith(".step")) return roams(what.replace(/^entity\./, "").replace(/\.step$/, ""), "steps heard");
+        event("effects", "sound", `${what} ${source}`);
+        state("effects", `sound ${what} ${source} volume and pitch`, about([r.float(), r.float()], 0.02));
+        if (from.length) state("effects", `sound ${what} ${source} from`, about(from, 0.5));
         return;
       }
       case "level_particles": {
         r.byte();
-        const [x, y, z] = [r.double(), r.double(), r.double()];
-        r.bytes(16);
-        r.int();
-        if (near(x, y, z)) event("effects", "particles", String(r.varint()));
+        const at = [r.double(), r.double(), r.double()] as [number, number, number];
+        const spread = [r.float(), r.float(), r.float(), r.float()], count = r.int();
+        if (!near(...at)) return;
+        const kind = r.varint();
+        event("effects", "particles", String(kind));
+        state("effects", `particles ${kind} at`, about(at, 0.5));
+        state("effects", `particles ${kind} count and spread`, about([count, ...spread], 0.02));
         return;
       }
       case "player_position": {
@@ -578,7 +669,17 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       }
       case "cooldown": return event("player", "cooldown", `${named("item", r.varint())} ${r.varint()}`);
       case "set_carried_item": return state("player", "held", String(r.byte()));
-      case "merchant_offers": r.varint(); return event("player", "offers", String(r.varint()));
+      case "merchant_offers": {
+        r.varint();
+        const cost = () => { const id = r.varint(), n = r.varint(); list(r, () => component(r, r.varint())); return `${named("item", id)} x${n}`; };
+        const offers = list(r, () => {
+          const first = cost(), result = itemText(r), second = r.byte() ? ` and ${cost()}` : "", out = r.byte();
+          return `${first}${second} for ${result}${out ? " sold out" : ""}, used ${r.int()} of ${r.int()}, xp ${r.int()}, special ${r.int()} x${r.float().toFixed(3)}, demand ${r.int()}`;
+        });
+        event("player", "offers", String(offers.length));
+        offers.forEach((o, i) => state("player", `offer ${i + 1}`, o));
+        return state("player", "trader", `level ${r.varint()} xp ${r.varint()} progress ${r.byte()} restocks ${r.byte()}`);
+      }
       case "update_tags": for (const [k, v] of tags(r)) state("join", `tags ${k}`, v); return;
       case "update_recipes": return state("join", "recipes", short(r.rest()));
       case "commands": return state("join", "commands", short(r.rest()));
@@ -608,9 +709,8 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       try {
         if (id === 0x1a || id === 0x1b) here = [r.double(), r.double(), r.double()];
         else if (id === 0x0f) window = null;
-        else if (id === 0x2f) state("player", "held", String(r.short()));
-        else if (id === 0x0e) {
-          // The client shows its own guess at once; a server that agrees says nothing.
+        else if (id === 0x0e && options.guesses) {
+          // The client shows its own guess at once; stock says nothing when it agrees.
           const w = r.byte();
           r.varint(); r.short(); r.byte(); r.varint();
           const guesses = list(r, () => [r.short(), itemText(r)] as const);
@@ -643,6 +743,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       event("player", `unreadable ${name}`, String((e as Error).message));
     }
   }
+  for (const [k, n] of roaming) state("roaming", k, n.toFixed(3));
   if (!options.join) return out.filter((f) => f.facet !== "join");
   return out;
 }
