@@ -20,9 +20,9 @@ The mods talk to Minecraft's own classes, extend them and rewrite them, so those
 Every score prints how much ran where, so Mojang's code cannot pass as ours. On the Fabric pack, 2026-12-25:
 
 - **Starting:** 55 processor seconds (Java: 81), nearly all in the layer. It was 77 until Blood worked out what the game keeps about each block state's shape (`blood-jvm/pack_shapes.blood`), once a shape instead of twice a state.
-- **Playing:** a third of about 7 processor seconds on the Blood engine; 4.7 s in the layer (562 calls), for one player's join and four deeds with a mod's block. The join was 2.7 s of it until the layer stopped writing what the Blood server tells a client itself; it is now 0.6 s, two thirds of that the list of commands, which is made once and kept. Most of what is left runs for the first time and pays for loading its classes.
+- **Playing:** 0.4% of the processor time is the Blood server's own, 14.2% compiled Java, 85.4% the Blood JVM on its behalf (the locked scorer's sampler, small Fabric pack). On the larger pack here, 4.7 s in the layer (562 calls), for one player's join and four deeds with a mod's block. The join was 2.7 s of it until the layer stopped writing what the Blood server tells a client itself; it is now 0.6 s, two thirds of that the list of commands, which is made once and kept. Most of what is left runs for the first time and pays for loading its classes.
 
-The share is the process's own processor time against the time the server spent inside the layer. The layer's figure is wall time, so on a busy machine it makes our share look smaller, never larger. The layer is to shrink, family by family, as the Blood engine takes over.
+The layer is to shrink, family by family, as the Blood engine takes over.
 
 ## What works and what is missing
 
