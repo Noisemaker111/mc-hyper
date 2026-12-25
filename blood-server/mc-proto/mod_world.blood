@@ -21,6 +21,10 @@ priv struct PackPlayer {
     x: f64 = 0.0
     y: f64 = 0.0
     z: f64 = 0.0
+    /// How they looked and played when it was last told.
+    told: Option<(f32, f32, bool, i32)> = .None
+    /// What of it the Blood server has taken over last: their stacks, place and menu, by the layer's own objects.
+    taken: Vec<u32> = []
 }
 
 /// A block of a mod's the Blood server wants changed, which only the mod's own code can do.
@@ -49,6 +53,9 @@ pub struct PackSide {
     refused: Set<str> = Set.new()
     /// The command list of the game and the mods, as the pack makes it for a player who is an operator and for one who is not.
     commands: Map<bool, Vec<u8>> = Map.new()
+    time: PackTime = PackTime {}
+    /// What the game of the layer keeps the world's age in.
+    clock: u32 = 0
 }
 
 /// @derived JVMS §6.5 invokevirtual
@@ -207,6 +214,9 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     let _listed = pack_call(mut host, server, "method_3846", "(Lnet/minecraft/class_3324;)V", [.Ref { id: list }])?
     // The Blood server has placed the spawn.
     let data = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(server, "field_24372"), "method_27859", "()Lnet/minecraft/class_5268;", [])?
+    host.pack.vm[0u64].pin(data)
+    host.pack.side.clock = data
+    host.pack.vm[0u64].state.image.world.first_state = worldgen.VANILLA_1211_STATE_COUNT.to_i64().to_i32()
     let _placed = pack_call(mut host, data, "method_223", "(Z)V", [.Int { v: 1i32 }])?
     let factory = host.pack.vm.view_of()[0u64].object_field(server, "field_17439")
     let progress = host.pack.hold(pack_object(mut host, factory, "create", "(I)Lnet/minecraft/class_3949;", [.Int { v: 11i32 }])?)
@@ -334,6 +344,14 @@ priv fn pack_player_at(host: WorldHost, conn_id: u64) -> Option<u64> {
     .None
 }
 
+/// @derived net/minecraft/world/entity/Entity.absMoveTo, setShiftKeyDown, net/minecraft/server/level/ServerPlayer.setGameMode
+priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let _moved = pack_call(mut host, player, "method_5641", "(DDDFF)V", [jvm.jval_double(conn.x), jvm.jval_double(conn.y), jvm.jval_double(conn.z), jvm.jval_float(conn.yaw), jvm.jval_float(conn.pitch)])?
+    let _sneaks = pack_call(mut host, player, "method_5660", "(Z)V", [.Int { v: if conn.sneaking { 1i32 } else { 0i32 } }])?
+    let mode = host.pack.static_call("net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let _plays = pack_call(mut host, player, "method_7336", "(Lnet/minecraft/class_1934;)Z", [mode])?
+}
+
 /// Tells the layer what has changed since it last ran: the blocks of its chunks, and this player's place and things.
 ///
 /// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
@@ -341,10 +359,11 @@ priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.
     pack_sync_blocks(mut host)?
     let .Some(at) = pack_player_at(host, conn.id) else { fail .Stopped { why: "${conn.username} is not in the pack's world" } }
     let player: u32 = host.pack.side.players[at].player
-    let _moved = pack_call(mut host, player, "method_5641", "(DDDFF)V", [jvm.jval_double(conn.x), jvm.jval_double(conn.y), jvm.jval_double(conn.z), jvm.jval_float(conn.yaw), jvm.jval_float(conn.pitch)])?
-    let _sneaks = pack_call(mut host, player, "method_5660", "(Z)V", [.Int { v: if conn.sneaking { 1i32 } else { 0i32 } }])?
-    let mode = host.pack.static_call("net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
-    let _plays = pack_call(mut host, player, "method_7336", "(Lnet/minecraft/class_1934;)Z", [mode])?
+    let told: (f32, f32, bool, i32) = (conn.yaw, conn.pitch, conn.sneaking, conn.game_mode)
+    let p = host.pack.side.players.view_of()
+    let stays: bool = p[at].told == .Some(told) && p[at].x == conn.x && p[at].y == conn.y && p[at].z == conn.z
+    if !stays { pack_sync_place(conn, player, mut host)? }
+    host.pack.side.players[at].told = .Some(told)
     let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
     for i in 0u64..SHARED_SLOTS {
         let st = shared_slot(conn, i)
@@ -363,6 +382,7 @@ priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.
 
 /// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
 priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let _set = pack_call(mut host, host.pack.side.clock, "method_29034", "(J)V", [.Long { v: host.world_age }])?
     let places: Vec<jvm.PackPlace> = []
     for place in host.pack.side.copies.keys_view() { places.push(place) }
     for place in places.view_of() {
@@ -382,7 +402,11 @@ priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC
             // The Blood server has let the chunk go.
             let _gone = host.pack.side.copies.remove(place)
             let _left = host.pack.vm[0u64].state.image.world.chunks.remove(place)
-            if chunk != 0u32 { host.pack.vm[0u64].unpin(chunk) }
+            if chunk != 0u32 {
+                // Its block entities stop ticking.
+                let _cleared = pack_call(mut host, chunk, "method_38289", "()V", [])?
+                host.pack.vm[0u64].unpin(chunk)
+            }
             continue
         }
         if states.is_empty() || chunk == 0u32 { continue }
@@ -438,6 +462,7 @@ priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs 
             host.pack.side.copies.insert(jvm.PackPlace { dim: p.dim, x: at.x, y: 0i32, z: at.z }, move copy)
         }
     }
+    pack_take_ticks(mut host)
     let tiles: Vec<jvm.PackPlace> = []
     for p in changed.view_of() { tiles.push(p) }
     for p in shown.view_of() { tiles.push(p) }
@@ -612,6 +637,7 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
         host.pack.side.players[at].z = z
         teleport_player_slot(mut slots, idx, x, y, z, mut host)
     }
+    host.pack.side.players[at].taken = pack_player_marks(host, player)
     let menu = host.pack.vm.view_of()[0u64].object_field(player, "field_7512")
     let own = host.pack.vm.view_of()[0u64].object_field(player, "field_7498")
     if menu != own {
@@ -621,6 +647,33 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
         slots[idx].conn.open_window_id = 0u8
         slots[idx].conn.open_container_kind = CONTAINER_NONE
     }
+}
+
+/// What there is to take over of a player's double, by the objects it holds.
+///
+/// @derived net/minecraft/world/entity/player/Inventory
+priv fn pack_player_marks(host: WorldHost, player: u32) -> Vec<u32> {
+    let vm = host.pack.vm.view_of()
+    let out: Vec<u32> = [vm[0u64].object_field(player, "field_22467"), vm[0u64].object_field(player, "field_7512")]
+    let inventory = vm[0u64].object_field(player, "field_7514")
+    for list in ["field_7547", "field_7548", "field_7544"] {
+        let held = vm[0u64].object_field(vm[0u64].object_field(inventory, list), "field_11115")
+        for stack in vm[0u64].objects_of(vm[0u64].object_field(held, "a")) {
+            let patch = vm[0u64].object_field(vm[0u64].object_field(stack, "field_49270"), "field_49655")
+            out.push(stack)
+            out.push(vm[0u64].number_of(stack, "field_8031").to_i64().to_u64().to_u32())
+            out.push(patch)
+        }
+    }
+    out
+}
+
+/// Whether the layer has changed this player since the Blood server last took them over.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.getTimesChanged
+priv fn pack_player_changed(host: WorldHost, conn_id: u64) -> bool {
+    let .Some(at) = pack_player_at(host, conn_id) else { return false }
+    pack_player_marks(host, host.pack.side.players[at].player) != host.pack.side.players[at].taken
 }
 
 /// Passes on what the layer has written for every player.
