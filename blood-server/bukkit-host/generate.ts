@@ -1,7 +1,7 @@
 // Compiles the server side of the Bukkit API in ./java against a real Paper server folder and
 // embeds the classes in ../mc-proto/bukkit_host_classes.blood. Run after editing:
 //   bun blood-server/bukkit-host/generate.ts
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { blockTable } from "./blocks";
@@ -36,10 +36,38 @@ const java = (args: string[]) => {
 const table = join(out, "table", "BlockTable.java");
 mkdirSync(join(out, "table"));
 writeFileSync(table, blockTable(java, join(paper, "cache/mojang_1.21.1.jar"), join(out, "data")));
+// `--java-classes DIR` builds the host for the JDK instead: the two natives the server provides are
+// answered by JavaHarness.java, and nothing is embedded.
+const javaOut = process.argv.indexOf("--java-classes") > 0 ? process.argv[process.argv.indexOf("--java-classes") + 1] : "";
 const sources = [...walk(join(here, "java")).sort(), table];
+if (javaOut) {
+  const patched = join(out, "patched");
+  mkdirSync(patched);
+  for (const [name, from, to] of [
+    ["Bridge.java", "static native long ask(int op, int a, int b, int c, int d, int e);",
+      "static long ask(int op, int a, int b, int c, int d, int e) { return JavaHarness.ask(op, a, b, c, d, e); }"],
+    ["Log.java", "static native void log(String line);", "static void log(String line) { JavaHarness.log(line); }"],
+  ]) {
+    const at = sources.findIndex((f) => f.endsWith(`/mchyper/${name}`));
+    const text = readFileSync(sources[at], "utf8");
+    if (!text.includes(from)) throw new Error(`${name} no longer declares ${from}`);
+    sources[at] = join(patched, name);
+    writeFileSync(sources[at], text.replace(from, to));
+  }
+  sources.push(join(here, "JavaHarness.java"));
+}
 // Stubs.java reads the compiled *Base classes, so they are built first, without Host and Events.
 const bases = join(out, "bases");
-javac(bases, sources.filter((f) => !f.endsWith("Host.java") && !f.endsWith("Events.java")));
+function harnessStub() {
+  const dir = join(out, "harness-stub");
+  mkdirSync(join(dir, "mchyper"), { recursive: true });
+  writeFileSync(join(dir, "mchyper/JavaHarness.java"),
+    "package mchyper; public final class JavaHarness { static void log(String l) {} static long ask(int o, int a, int b, int c, int d, int e) { return 0; } }");
+  javac(join(dir, "classes"), [join(dir, "mchyper/JavaHarness.java")]);
+  return join(dir, "classes");
+}
+// The two natives' stand-ins call the harness, which needs Host: stubbed for this first pass.
+javac(bases, sources.filter((f) => !/(Host|Events|Game|JavaHarness)\.java$/.test(f)), javaOut ? [harnessStub()] : []);
 const stubsOut = join(out, "stubs");
 const generated = join(out, "generated");
 mkdirSync(generated);
@@ -47,6 +75,11 @@ javac(stubsOut, [join(here, "Stubs.java")]);
 run([tool("java"), "-cp", [stubsOut, bases, ...api].join(delimiter), "Stubs", generated]);
 const classesDir = join(out, "classes");
 javac(classesDir, [...sources, ...walk(generated)]);
+if (javaOut) {
+  rmSync(javaOut, { recursive: true, force: true });
+  cpSync(classesDir, javaOut, { recursive: true });
+  process.exit(0);
+}
 
 const classes = walk(classesDir)
   .sort()

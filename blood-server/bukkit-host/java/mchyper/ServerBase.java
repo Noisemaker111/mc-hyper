@@ -175,6 +175,61 @@ public abstract class ServerBase implements Server {
     /** The folder holding the world folders: the server's own. */
     public File getWorldContainer() { return pluginsDir.getAbsoluteFile().getParentFile(); }
 
+    // Items and inventories are CraftBukkit's own, over the registries {@link Game} fills.
+    public org.bukkit.inventory.ItemFactory getItemFactory() { return org.bukkit.craftbukkit.inventory.CraftItemFactory.instance(); }
+    public org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder owner, org.bukkit.event.inventory.InventoryType type) {
+        return new org.bukkit.craftbukkit.inventory.CraftInventoryCustom(owner, type);
+    }
+    public org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder owner, org.bukkit.event.inventory.InventoryType type, Component title) {
+        return new org.bukkit.craftbukkit.inventory.CraftInventoryCustom(owner, type, title);
+    }
+    public org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder owner, org.bukkit.event.inventory.InventoryType type, String title) {
+        return new org.bukkit.craftbukkit.inventory.CraftInventoryCustom(owner, type, title);
+    }
+    public org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder owner, int size) {
+        return new org.bukkit.craftbukkit.inventory.CraftInventoryCustom(owner, size);
+    }
+    public org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder owner, int size, Component title) {
+        return new org.bukkit.craftbukkit.inventory.CraftInventoryCustom(owner, size, title);
+    }
+    public org.bukkit.inventory.Inventory createInventory(org.bukkit.inventory.InventoryHolder owner, int size, String title) {
+        return new org.bukkit.craftbukkit.inventory.CraftInventoryCustom(owner, size, title);
+    }
+
+    public <T extends org.bukkit.Keyed> org.bukkit.Registry<T> getRegistry(Class<T> type) {
+        return io.papermc.paper.registry.RegistryAccess.registryAccess().getRegistry(type);
+    }
+
+    /** As CraftServer.getTag, over the tags {@link Game} bound. */
+    @SuppressWarnings("unchecked")
+    public <T extends org.bukkit.Keyed> org.bukkit.Tag<T> getTag(String registry, org.bukkit.NamespacedKey tag, Class<T> type) {
+        var id = org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(tag);
+        var found = switch (registry) {
+            case org.bukkit.Tag.REGISTRY_BLOCKS -> {
+                var key = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.BLOCK, id);
+                yield net.minecraft.core.registries.BuiltInRegistries.BLOCK.getTag(key).isPresent()
+                        ? new org.bukkit.craftbukkit.tag.CraftBlockTag(net.minecraft.core.registries.BuiltInRegistries.BLOCK, key) : null;
+            }
+            case org.bukkit.Tag.REGISTRY_ITEMS -> {
+                var key = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.ITEM, id);
+                yield net.minecraft.core.registries.BuiltInRegistries.ITEM.getTag(key).isPresent()
+                        ? new org.bukkit.craftbukkit.tag.CraftItemTag(net.minecraft.core.registries.BuiltInRegistries.ITEM, key) : null;
+            }
+            case org.bukkit.Tag.REGISTRY_FLUIDS -> {
+                var key = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.FLUID, id);
+                yield net.minecraft.core.registries.BuiltInRegistries.FLUID.getTag(key).isPresent()
+                        ? new org.bukkit.craftbukkit.tag.CraftFluidTag(net.minecraft.core.registries.BuiltInRegistries.FLUID, key) : null;
+            }
+            case org.bukkit.Tag.REGISTRY_ENTITY_TYPES -> {
+                var key = net.minecraft.tags.TagKey.create(net.minecraft.core.registries.Registries.ENTITY_TYPE, id);
+                yield net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getTag(key).isPresent()
+                        ? new org.bukkit.craftbukkit.tag.CraftEntityTag(net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE, key) : null;
+            }
+            default -> throw Log.missing("Server.getTag(" + registry + ")");
+        };
+        return (org.bukkit.Tag<T>) found;
+    }
+
     public AsyncScheduler getAsyncScheduler() { return asyncScheduler; }
     public GlobalRegionScheduler getGlobalRegionScheduler() { return globalScheduler; }
     public Server.Spigot spigot() { return spigot; }

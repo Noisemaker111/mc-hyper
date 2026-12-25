@@ -303,6 +303,24 @@ pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { s
     host.plugin_vm.load_ops(server_dir)
     // Nobody has joined yet; a plugin may still read and change the world while it enables.
     let slots: Vec<SessionSlot> = []
+    let game: bool = for i in 0u64..host.plugins.plugins.len() {
+        if host.plugins.plugins[i].problem.is_empty() && host.plugins.plugins[i].uses_game { break true }
+    } else { false }
+    if game {
+        host.plugin_vm.report(mut out, "plugins use items or registries: filling Minecraft's registries first")
+        let ran = plugin_call(mut host, mut slots, "mchyper/Game", "boot", "()Ljava/lang/String;", [], PLUGIN_GAME_OPS)
+        let why: str = if !ran.1.is_empty() {
+            ran.1.clone()
+        } else {
+            match ran.0 {
+                .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(host.plugin_vm, id),
+                _ => "",
+            }
+        }
+        if !why.is_empty() {
+            host.plugin_vm.report(mut out, "Minecraft's registries could not be filled: ${why}")
+        }
+    }
     for i in 0u64..host.plugins.plugins.len() {
         if !host.plugins.plugins[i].problem.is_empty() {
             continue

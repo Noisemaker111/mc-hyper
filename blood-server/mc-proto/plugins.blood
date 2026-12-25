@@ -29,6 +29,8 @@ pub struct PluginInfo {
     pub loadbefore: Vec<str>
     pub provides: Vec<str>
     pub commands: Vec<PluginCommandSpec>
+    /// Its code refers to items, registries or the server's own classes, so Minecraft's registries are filled first.
+    pub uses_game: bool = false
     /// What happened when the server tried to enable it: `enabled...` or why it did not.
     pub state: str
     /// Non-empty when a real Bukkit/Paper server would refuse to load this plugin too.
@@ -273,6 +275,40 @@ pub fn parse_plugin_descriptor(raw: [u8], descriptor: str, jar_file: str) -> Plu
     info
 }
 
+/// Names in a class file's constant pool that need Minecraft's registries filled.
+///
+/// @derived net/minecraft/server/Bootstrap.bootStrap
+priv const GAME_NAMES: [str; 9] = ["org/bukkit/Material", "org/bukkit/Registry", "org/bukkit/inventory/", "org/bukkit/enchantments/",
+    "org/bukkit/potion/", "org/bukkit/Sound", "org/bukkit/Particle", "org/bukkit/Tag", "net/minecraft/"]
+
+/// @derived net/minecraft/server/Bootstrap.bootStrap
+priv fn class_names_game(bytes: [u8]) -> bool {
+    if bytes.len() < 10u64 { return false }
+    for at in 0u64..bytes.len() - 10u64 {
+        // Every name starts `org/` or `net/`.
+        let first: u8 = bytes[at]
+        if (first != 'o' && first != 'n') || bytes[at + 3u64] != '/' { continue }
+        for name in GAME_NAMES {
+            if at + name.len() > bytes.len() { continue }
+            let same: bool = for i in 0u64..name.len() {
+                if bytes[at + i] != name.byte(i) { break false }
+            } else { true }
+            if same { return true }
+        }
+    }
+    false
+}
+
+/// @derived net/minecraft/server/Bootstrap.bootStrap
+priv fn jar_uses_game(arc: jvm.JarArchive, opts: zip.Options) -> bool {
+    for i in 0u64..arc.len() {
+        if !arc.entry_path(i).ends_with(".class") { continue }
+        let read = try arc.bytes(arc.entry_path(i), opts)
+        if read is .Ok(bytes) && class_names_game(bytes.view_of()) { return true }
+    }
+    false
+}
+
 /// Opens a real plugin JAR, reads its descriptor (`paper-plugin.yml` wins over `plugin.yml`)
 /// and verifies the declared main class is present.
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.getPluginDescription
@@ -296,6 +332,8 @@ pub fn read_plugin_jar(data: [u8], jar_file: str) -> PluginInfo {
         let cls = try arc.bytes(entry, opts)
         if cls is .Err(_) {
             info.problem = "Cannot find main class `${info.main}'"
+        } else {
+            info.uses_game = jar_uses_game(arc, opts)
         }
     }
     info

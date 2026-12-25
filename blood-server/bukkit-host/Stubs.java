@@ -33,7 +33,7 @@ public final class Stubs {
                 "name, id, entity", "Player", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);
-        write(out, "HostUnsafe", "UnsafeBase", "", "", "UnsafeValues", null);
+        write(out, "HostUnsafe", "UnsafeBase", "", "", "UnsafeValues", "org.bukkit.craftbukkit.util.CraftMagicNumbers.INSTANCE");
         write(out, "HostPluginManager", "PluginManagerBase",
                 "org.bukkit.Server server, org.bukkit.command.CommandMap commands", "server, commands", "PluginManager", "real");
     }
@@ -52,7 +52,7 @@ public final class Stubs {
         }
         String pkg = name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : "mchyper";
         String simple = name.substring(name.lastIndexOf('.') + 1);
-        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic final class " + simple + " extends " + parent.getCanonicalName() + " {\n");
+        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic class " + simple + " extends " + parent.getCanonicalName() + " {\n");
         src.append("    public ").append(simple).append('(').append(params).append(") { super(").append(pass).append("); }\n");
         // Plugins look methods up with `getDeclaredMethod` on the implementation, which CraftBukkit's classes
         // declare themselves, so the ones written in the base are redeclared here.
