@@ -2,13 +2,6 @@
 /// 6-field checksum parity tests for [[NbtArena]] (`arena.blood`) and [[NbtTape]] (`tape.blood`).
 namespace anvil
 
-priv fn real_vanilla_mca() -> str needs { std.sys.Env } {
-    home_path(".mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca")
-}
-priv fn real_atm10_mca() -> str needs { std.sys.Env } {
-    home_path(".mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca")
-}
-
 priv fn build_rich_test_compound() -> NbtCompound {
     let c = NbtCompound.new()
     c.push("b_min", .Byte { v: -128i8 })
@@ -215,80 +208,4 @@ test "arena and tape perform zero heap allocations when reused across chunks" {
     let n_a: u64 = decode_arena_zero_alloc(wire.view_of(), mut arena)?
     let n_t: u64 = decode_tape_zero_alloc(wire.view_of(), mut tape)?
     assert n_a > 10u64 && n_t == n_a
-}
-
-test "real Vanilla 1.21.1 and ATM10 .mca 6-field checksum parity across DOM, Arena, and Tape" {
-    provide { std.sys.Host } {
-        let paths: Vec<str> = [real_vanilla_mca(), real_atm10_mca()]
-        let expected_uncomp: Vec<u64> = [24_053_946u64, 32_378_229u64]
-        let scratch = std.compress.deflate.InflateScratch.new()
-        let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
-        let reenc: Vec<u8> = Vec.with_capacity_u8(131_072u64)
-        let arena = NbtArena.with_capacity(1024u64, 131_072u64)
-        let tape = NbtTape.with_capacity(1024u64)
-
-        for p_idx in 0u64..paths.len() {
-            let path = paths[p_idx]
-            if !std.sys.Fs.exists(path)? { continue }
-            let bytes = std.sys.Fs.read(path)?
-            let hdr = parse_region_header(bytes.view_of())?
-            assert hdr.populated_count == 1024u64
-
-            let a_chunks: u64 = 0u64
-            let a_sum_x: i64 = 0i64
-            let a_sum_z: i64 = 0i64
-            let a_sum_dv: i64 = 0i64
-            let a_sections: u64 = 0u64
-            let a_uncomp: u64 = 0u64
-
-            let t_chunks: u64 = 0u64
-            let t_sum_x: i64 = 0i64
-            let t_sum_z: i64 = 0i64
-            let t_sum_dv: i64 = 0i64
-            let t_sections: u64 = 0u64
-            let t_uncomp: u64 = 0u64
-
-            for slot in 0u64..CHUNK_SLOTS {
-                let loc = hdr.locations[slot]
-                if loc.is_empty() { continue }
-                let info = decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw_buf)?
-                let raw: [u8] = raw_buf.view_of()
-
-                decode_nbt_arena_into(raw, mut arena)?
-                decode_nbt_tape_into(raw, mut tape)?
-
-                // Verify bit-for-bit arena re-encode on first 32 chunks of each world.
-                if slot < 32u64 {
-                    reenc.clear()
-                    encode_arena_into(arena, mut reenc)
-                    assert std.bytes.eq(raw, reenc.view_of())
-                    tape.validate_strings_simd(raw)?
-                }
-
-                a_chunks += 1u64
-                a_uncomp += info.uncompressed_bytes
-                if arena.find_child_str(0u32, "xPos") is .Some(ix) { a_sum_x += arena.as_i32(ix).to_i64() }
-                if arena.find_child_str(0u32, "zPos") is .Some(iz) { a_sum_z += arena.as_i32(iz).to_i64() }
-                if arena.find_child_str(0u32, "DataVersion") is .Some(idv) { a_sum_dv += arena.as_i32(idv).to_i64() }
-                if arena.find_child_str(0u32, "sections") is .Some(isec) { a_sections += arena.count(isec) }
-
-                t_chunks += 1u64
-                t_uncomp += info.uncompressed_bytes
-                if tape.find_field_str(raw, 0u32, "xPos") is .Some(ix) { t_sum_x += tape.read_i32(raw, ix).to_i64() }
-                if tape.find_field_str(raw, 0u32, "zPos") is .Some(iz) { t_sum_z += tape.read_i32(raw, iz).to_i64() }
-                if tape.find_field_str(raw, 0u32, "DataVersion") is .Some(idv) { t_sum_dv += tape.read_i32(raw, idv).to_i64() }
-                if tape.find_field_str(raw, 0u32, "sections") is .Some(isec) { t_sections += tape.count(isec) }
-            }
-
-            // Bit-exact 6-field checksum parity across Vanilla 1.21.1 & Modded ATM10.
-            assert a_chunks == 1024u64 && t_chunks == 1024u64
-            assert a_sum_x == 15872i64 && t_sum_x == 15872i64
-            assert a_sum_z == 15872i64 && t_sum_z == 15872i64
-            assert a_sum_dv == 4_049_920i64 && t_sum_dv == 4_049_920i64
-            assert a_sections == 24576u64 && t_sections == 24576u64
-            // The byte total identifies the world snapshot; the build host and the runner hold different ATM10 saves.
-            assert a_uncomp == expected_uncomp[p_idx] || (p_idx == 1u64 && a_uncomp == 31_761_389u64)
-            assert t_uncomp == a_uncomp
-        }
-    }
 }

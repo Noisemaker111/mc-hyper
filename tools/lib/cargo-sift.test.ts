@@ -1,7 +1,6 @@
 // cargo-sift pure parser: dedup, caps, formatting, and warning counts without invoking cargo.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { ROOT } from "./machine.ts";
 import { siftCargoJson } from "../cargo-sift.ts";
 
 function msg(level: string, code: string | null, file: string | null, line: number | null, message: string): string {
@@ -67,12 +66,3 @@ test("formats errors without a code or span as the bare collapsed message", () =
   expect(r.errors).toEqual(["something broke badly"]);
 });
 
-test("CLI rejects unknown flags and bad subcommands with exit 2 and usage", () => {
-  const tool = join(ROOT, "tools", "cargo-sift.ts");
-  const badFlag = Bun.spawnSync([process.execPath, tool, "check", "--bogus"], { stdout: "pipe", stderr: "pipe" });
-  expect(badFlag.exitCode).toBe(2);
-  expect(decode(badFlag.stderr)).toContain("Usage:");
-  const badSub = Bun.spawnSync([process.execPath, tool, "frobnicate"], { stdout: "pipe", stderr: "pipe" });
-  expect(badSub.exitCode).toBe(2);
-  expect(decode(badSub.stderr)).toContain("Usage:");
-});

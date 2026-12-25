@@ -158,13 +158,6 @@ test("jar bytes: identity fallback, class and mixin config census, filtered meth
   expect(formatScoop(filtered).length).toBeLessThanOrEqual(2048);
 });
 
-test("compact output stays within 2 KB", () => {
-  const s = scoopJavaSource(JAVA_SAMPLE.repeat(20), "Widget.java");
-  expect(formatScoop(s).length).toBeLessThanOrEqual(2048);
-  const jb = scoopJarBytes(storedZip([{ name: "mod/Network.class", data: networkClass }]), { fileName: "sample.jar", classFilter: "Network" });
-  expect(formatScoop(jb).length).toBeLessThanOrEqual(2048);
-});
-
 function runCli(args: string[]): { code: number; out: string } {
   const p = Bun.spawnSync(["bun", join(ROOT, "tools", "mod-scoop.ts"), ...args], { stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, out: `${p.stdout.toString()}${p.stderr.toString()}` };

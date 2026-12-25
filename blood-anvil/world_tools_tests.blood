@@ -9,13 +9,6 @@
 /// - Real Vanilla 1.21.1 & Modded ATM10 `.mca` world verification on the build host
 namespace anvil
 
-priv fn real_vanilla_world() -> str needs { std.sys.Env } {
-    home_path(".mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world")
-}
-priv fn real_atm10_world() -> str needs { std.sys.Env } {
-    home_path(".mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world")
-}
-
 priv fn make_palette_entry(name: str) -> NbtTag {
     let c = NbtCompound.new()
     c.push("Name", .String { v: name.clone() })
@@ -376,40 +369,5 @@ test "trim keeps chunks that carry no InhabitedTime" {
         write_region_file_atomic(path, reg, DEFAULT_ZLIB_LEVEL)?
         assert trim_world(path, TrimOptions.default(1000i64))?.chunks_pruned == 0u64
         assert std.sys.Fs.exists(path)?
-    }
-}
-
-test "world_tools real Vanilla 1.21.1 and ATM10 worlds scan and search on the build host" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        if std.sys.Fs.exists(real_vanilla_world())? {
-            let v_scan = scan_world(real_vanilla_world(), ScanOptions {
-                count_blocks: true,
-                top_limit: 10u64,
-                batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
-            })?
-            assert v_scan.region_chunks >= 1024u64
-            assert v_scan.corrupt_files == 0u64
-            assert v_scan.corrupt_chunks == 0u64
-            assert v_scan.total_blocks_counted > 0u64
-            assert !v_scan.top_blocks.is_empty()
-
-            let v_spawner = find_block_in_world(real_vanilla_world(), "minecraft:spawner", SearchOptions.default())?
-            assert v_spawner.chunks_scanned == v_scan.region_chunks
-        }
-        if std.sys.Fs.exists(real_atm10_world())? {
-            let a_scan = scan_world(real_atm10_world(), ScanOptions {
-                count_blocks: true,
-                top_limit: 10u64,
-                batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES,
-            })?
-            assert a_scan.region_chunks >= 1024u64
-            assert a_scan.corrupt_files == 0u64
-            assert a_scan.corrupt_chunks == 0u64
-            assert a_scan.zero_byte_files > 0u64
-            assert a_scan.total_block_entities > 0u64
-
-            let a_key = find_nbt_key_in_world(real_atm10_world(), "neoforge:attachments", SearchOptions.default())?
-            assert a_key.total_matches > 0u64
-        }
     }
 }

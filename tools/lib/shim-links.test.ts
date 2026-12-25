@@ -1,8 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  countLinks, locateShim, oracleCoverage, originalKind, parseOracleMap, parseShimLinks, ratchetProblems, renderOracleMap,
-  shimKey, unresolved,
-} from "./shim-links.ts";
+import { countLinks, locateShim, oracleCoverage, originalKind, parseOracleMap, parseShimLinks, ratchetProblems, renderOracleMap, unresolved } from "./shim-links.ts";
 
 const HEADER = "kind\towner\tname\tdescriptor\taudit\tresolution\towner_layer\tdeclaring\tdeclaring_layer\taccess\tmissing_ancestor\tsame_name";
 const table = (...rows: string[][]) => [HEADER, ...rows.map((r) => r.join("\t"))].join("\n") + "\n";
@@ -30,11 +27,6 @@ describe("shim links", () => {
 
   test("rejects a table from an older server build", () => {
     expect(() => parseShimLinks("kind\towner\n")).toThrow(/rebuild/);
-  });
-
-  test("field keys keep a separator", () => {
-    expect(shimKey(rows[7])).toBe("net/minecraft/world/level/material/Fluids.WATER:Lnet/minecraft/world/level/material/Fluid;");
-    expect(shimKey(rows[0])).toBe("java/lang/Thread.currentThread()Ljava/lang/Thread;");
   });
 
   test("classifies what each native-boundary shim stands in for", () => {

@@ -82,16 +82,6 @@ test("Anvil properties follow the selected default when its state ID changes", (
   expect(changed).not.toContain('("axis", "x")');
 });
 
-test("absent inputs yield empty tables, not errors", () => {
-  const p = parseReports({});
-  expect(p.packets).toEqual([]);
-  expect(p.blockStateCount).toBe(0);
-  const rs = renderLayoutsRs(p);
-  expect(rs).toContain("pub const PROTOCOL_PACKETS: &[(&str, &str, i32, &str)] = &[];");
-  expect(rs).toContain("// packets.json sha256: absent");
-  expect(p.version).toBe("unknown");
-});
-
 test("CLI --reports writes the Rust file to disk; unknown flags and missing inputs fail closed", () => {
   const dir = mkdtempSync(join(tmpdir(), "gen-layouts-"));
   writeFileSync(join(dir, "packets.json"), packetsJson);

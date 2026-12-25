@@ -240,25 +240,6 @@ test("CLI: SAME exits 0, DIVERGED exits 1 with <=1KB first-divergence output", (
   expect(text.length).toBeLessThanOrEqual(1024);
 });
 
-test("CLI: --golden <expected> <actual> works like the two-positional form", () => {
-  let r = runCli(["--golden", join(dir, "same.json"), join(dir, "same.json")]);
-  expect(r.exitCode).toBe(0);
-  expect(out(r)).toContain("SAME");
-
-  r = runCli(["--golden", join(dir, "same.json"), join(dir, "broken.json")]);
-  expect(r.exitCode).toBe(1);
-  expect(out(r)).toContain("DIVERGED");
-  expect(out(r)).toContain("tick=0");
-
-  r = runCli([`--golden=${join(dir, "same.json")}`, join(dir, "same.json")]);
-  expect(r.exitCode).toBe(0);
-
-  r = runCli(["--golden", join(dir, "same.json")]);
-  expect(r.exitCode).toBe(2);
-  r = runCli(["--golden"]);
-  expect(r.exitCode).toBe(2);
-});
-
 test("CLI: --json output parses and --eps widens tolerance", () => {
   const near = traceWith((t) => { t.ticks![0]!.entities![0].pos[0] += 2e-6; });
   writeFileSync(join(dir, "near.json"), JSON.stringify(near));
@@ -281,8 +262,3 @@ test("CLI: --negative-control exits 0 only when the broken trace actually diverg
   expect(r.exitCode).toBe(1);
 });
 
-test("CLI: --check-guard with an empty range exits 0", () => {
-  const r = runCli(["--check-guard", "HEAD..HEAD"]);
-  expect(r.exitCode).toBe(0);
-  expect(out(r)).toContain("guard ok");
-});

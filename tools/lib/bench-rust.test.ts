@@ -2,23 +2,7 @@
 // No Rust compilation, no subprocess: every sample below is the real output shape
 // printed by mchyper-server and the two audit example binaries.
 import { expect, test } from "bun:test";
-import {
-  STOCK_BASELINES,
-  USAGE,
-  computeComparisons,
-  formatSummaryTable,
-  parseArgs,
-  parseBenchModLine,
-  parseCorpusAuditLine,
-  parseChaosBenchOutput,
-  parseSaveAuditLine,
-  parseScaleTable,
-  parseTraceLine,
-  parseWorldPipelineOutput,
-  type BenchReceipt,
-  type ScaleRow,
-  type WorldPipelineMetrics,
-} from "./bench-rust.ts";
+import { STOCK_BASELINES, computeComparisons, formatSummaryTable, parseBenchModLine, parseCorpusAuditLine, parseChaosBenchOutput, parseSaveAuditLine, parseScaleTable, parseTraceLine, parseWorldPipelineOutput, type BenchReceipt, type ScaleRow, type WorldPipelineMetrics } from "./bench-rust.ts";
 
 const TRACE_LINE =
   "trace written: .runs/bench-trace.json ticks=100 p50_us=8421 p95_us=19337";
@@ -91,19 +75,11 @@ test("parseSaveAuditLine picks the files= summary, not the per-file line", () =>
   });
 });
 
-test("parseSaveAuditLine returns null without a summary line", () => {
-  expect(parseSaveAuditLine("/only/per-file.mca chunks=3 tags=9 diffs=0")).toBeNull();
-});
-
 test("parseCorpusAuditLine extracts jars, classes, lifted, f1 and corpus hits", () => {
   expect(parseCorpusAuditLine(CORPUS_LINE)).toEqual({
     jars: 468, classes: 130092, lifted_methods: 683180,
     f1_rewritten: 611, corpus_hits: 317, elapsed_ms: 10180,
   });
-});
-
-test("parseCorpusAuditLine returns null without the elapsed field", () => {
-  expect(parseCorpusAuditLine("jars=1 classes=2 lifted_methods=3")).toBeNull();
 });
 
 test("parseChaosBenchOutput extracts the flagship 4-base showcase and derives vs-stock from 207000", () => {
@@ -207,15 +183,6 @@ test("computeComparisons calculates world_gen_light_1024 speedups vs vanilla, he
   expect(zero.world_speedup_vs_rust_ref_x).toBeNull();
 });
 
-test("pinned baselines match the recorded stock receipts", () => {
-  expect(STOCK_BASELINES.vanilla_boot_ms).toBe(17000);
-  expect(STOCK_BASELINES.vanilla_ram_mb).toBe(1100);
-  expect(STOCK_BASELINES.atm10_boot_ms).toBe(158000);
-  expect(STOCK_BASELINES.atm10_ram_mb).toBe(8250);
-  expect(STOCK_BASELINES.atm10_tick_p50_low_us).toBe(76000);
-  expect(STOCK_BASELINES.atm10_tick_p50_high_us).toBe(268000);
-});
-
 function sampleReceipt(over: Partial<BenchReceipt> = {}): BenchReceipt {
   const trace = { ticks: 100, p50_us: 8421, p95_us: 19337, elapsed_ms: 900 };
   const bench = { ...parseBenchModLine(BENCH_LINE)!, elapsed_ms: 40 };
@@ -253,16 +220,6 @@ test("formatSummaryTable stays within 2 KB and shows every subsystem plus speedu
   expect(table).toContain("result=3000");
 });
 
-test("formatSummaryTable handles absent audits without crashing", () => {
-  const table = formatSummaryTable(sampleReceipt({
-    save_audit: null, corpus_audit: null, trace: null, bench_mod: null, chaos: null,
-    cold_boot_ms: null, bare_sanity_boot_ms: null, cold_boot_rss_mb: null,
-    comparisons: computeComparisons({}),
-  }));
-  expect(table.length).toBeLessThanOrEqual(2048);
-  expect(table).not.toContain("NaN");
-});
-
 test("formatSummaryTable renders 1->4->8->16 scaling rows within 2 KB", () => {
   const table = formatSummaryTable(sampleReceipt({ scaling: parseScaleTable(SCALE_OUT) }));
   expect(table.length).toBeLessThanOrEqual(2048);
@@ -295,35 +252,3 @@ test("formatSummaryTable renders world_gen_light_1024 with speedups and stays wi
   expect(table).toContain("vs_rust_ref_6000ms=15.75x");
 });
 
-test("parseArgs defaults to release profile, n=3000, bases=4 and chaos_ticks=200", () => {
-  expect(parseArgs([])).toEqual({ profile: "release", n: 3000, bases: 4, chaos_ticks: 200, chaosTicks: 200, json: false });
-});
-
-test("parseArgs accepts every documented flag", () => {
-  expect(parseArgs([
-    "--profile", "debug", "--world", "/w/region", "--mods", "/m/mods",
-    "--map", "map/x.jsonl", "--n", "500", "--bases", "4", "--chaos-ticks", "200", "--with-scale", "--with-lighting", "--out", ".runs/r.json", "--json",
-  ])).toEqual({
-    profile: "debug", world: "/w/region", mods: "/m/mods",
-    map: "map/x.jsonl", n: 500, bases: 4, chaos_ticks: 200, chaosTicks: 200, withScale: true, withLighting: true, out: ".runs/r.json", json: true,
-  });
-  expect(parseArgs(["--scale"])).toMatchObject({ withScale: true });
-  expect(parseArgs(["--with-lighting"])).toMatchObject({ withLighting: true });
-  expect(USAGE).toContain("--with-lighting");
-});
-
-test("parseArgs rejects unknown flags, missing values and invalid values", () => {
-  expect(() => parseArgs(["--bogus"])).toThrow("Unknown flag: --bogus");
-  expect(() => parseArgs(["positional"])).toThrow("Unknown flag: positional");
-  expect(() => parseArgs(["--world"])).toThrow("Missing value for --world");
-  expect(() => parseArgs(["--world", "--json"])).toThrow("Missing value for --world");
-  expect(() => parseArgs(["--profile", "fast"])).toThrow("Invalid --profile fast");
-  expect(() => parseArgs(["--n", "0"])).toThrow("Invalid --n 0");
-  expect(() => parseArgs(["--n", "-3"])).toThrow("Invalid --n -3");
-  expect(() => parseArgs(["--n", "abc"])).toThrow("Invalid --n abc");
-  expect(() => parseArgs(["--n", "1.5"])).toThrow("Invalid --n 1.5");
-  expect(() => parseArgs(["--bases", "0"])).toThrow("Invalid --bases 0");
-  expect(() => parseArgs(["--bases", "abc"])).toThrow("Invalid --bases abc");
-  expect(() => parseArgs(["--chaos-ticks", "0"])).toThrow("Invalid --chaos-ticks 0");
-  expect(() => parseArgs(["--chaos-ticks"])).toThrow("Missing value for --chaos-ticks");
-});

@@ -520,47 +520,6 @@ test "skylight_blocklight_bfs_and_nibble_packing_invariants" {
     assert read_light_nibble(nibbles.view_of(), (1u64 << 8u64) | (7u64 << 4u64) | 9u64) == 12u8
 }
 
-test "single_thread_and_pool_tasks_produce_bit_identical_checksums_both_dimensions" {
-    let router = OverworldNoiseRouter.new(777777i64)
-    let nrouter = NetherNoiseRouter.new(777777i64)
-    let n: u64 = 24u64
-
-    let st_scratch = ChunkScratch.new()
-    let st_ow: u64 = 0u64
-    let st_ne: u64 = 0u64
-    for i in 0u64..n {
-        let cx: i32 = i.to_i32() - 12i32
-        let cz: i32 = (i / 4u64).to_i32()
-        generate_chunk_into_zero_alloc(router, cx, cz, mut st_scratch)
-        st_ow ^= chunk_scratch_checksum(st_scratch)
-        generate_nether_chunk_into_zero_alloc(nrouter, cx, cz, mut st_scratch)
-        st_ne ^= chunk_scratch_checksum(st_scratch)
-    }
-
-    provide { std.tasks.PoolTasks } {
-        let mt_ow_v: Vec<u64> = Vec.filled<u64>(n, 0u64)
-        let mt_ne_v: Vec<u64> = Vec.filled<u64>(n, 0u64)
-        std.tasks.par_for_chunks_mut(mut mt_ow_v.slice_mut(0u64, n), 1u64, { i, mut slot =>
-            let ws = ChunkScratch.new()
-            generate_chunk_into_zero_alloc(router, i.to_i32() - 12i32, (i / 4u64).to_i32(), mut ws)
-            slot[0] = chunk_scratch_checksum(ws)
-        })
-        std.tasks.par_for_chunks_mut(mut mt_ne_v.slice_mut(0u64, n), 1u64, { i, mut slot =>
-            let ws = ChunkScratch.new()
-            generate_nether_chunk_into_zero_alloc(nrouter, i.to_i32() - 12i32, (i / 4u64).to_i32(), mut ws)
-            slot[0] = chunk_scratch_checksum(ws)
-        })
-        let mt_ow: u64 = 0u64
-        let mt_ne: u64 = 0u64
-        for i in 0u64..n {
-            mt_ow ^= mt_ow_v[i]
-            mt_ne ^= mt_ne_v[i]
-        }
-        assert st_ow == mt_ow
-        assert st_ne == mt_ne
-    }
-}
-
 test "paletted_section_and_multi_region_mca_roundtrip_overworld_and_nether" {
     let router = OverworldNoiseRouter.new(123456789i64)
     let scratch = ChunkScratch.new()

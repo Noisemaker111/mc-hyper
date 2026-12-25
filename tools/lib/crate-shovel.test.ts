@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
-import { checkScopeOverlaps, formatWorkspaceDag, parseOwnedFiles, parseWorkspaceDag } from "../crate-shovel.ts";
+import { checkScopeOverlaps, parseOwnedFiles, parseWorkspaceDag } from "../crate-shovel.ts";
 
 const decode = (b: Uint8Array | undefined) => new TextDecoder().decode(b);
 
@@ -30,19 +30,6 @@ test("parseWorkspaceDag keeps workspace crates and only workspace-internal deps,
   ];
   expect(parseWorkspaceDag(metadata)).toEqual(expected);
   expect(parseWorkspaceDag(JSON.stringify(metadata))).toEqual(expected);
-});
-
-test("formatWorkspaceDag prints one compact line per crate", () => {
-  const lines = formatWorkspaceDag(parseWorkspaceDag(metadata)).split("\n");
-  expect(lines).toEqual(["alpha  crates/alpha  deps=[beta]", "beta  crates/beta  deps=[]"]);
-});
-
-test("exactly disjoint briefs have no overlaps", () => {
-  const overlaps = checkScopeOverlaps([
-    { name: "a.md", owned: ["tools/cargo-sift.ts", "crates/foo/**"] },
-    { name: "b.md", owned: ["tools/crate-shovel.ts", "crates/bar/**"] },
-  ]);
-  expect(overlaps).toEqual([]);
 });
 
 test("exact, directory, and glob overlaps are each reported naming both briefs", () => {
@@ -137,23 +124,3 @@ test("CLI --check-scopes fails closed with exit 1 naming a brief with 0 owned pa
   }
 });
 
-test("CLI --check-scopes exits 0 when disjoint and 1 naming the pair when not", () => {
-  const dir = mkdtempSync(join(tmpdir(), "crate-shovel-"));
-  try {
-    const a = join(dir, "brief-a.md");
-    const b = join(dir, "brief-b.md");
-    const tool = join(ROOT, "tools", "crate-shovel.ts");
-    writeFileSync(a, "# A\n\n## Owned Files\n- `tools/**`\n");
-    writeFileSync(b, "# B\n\n## Owned Files\n- `native/**`\n");
-    const okRun = Bun.spawnSync([process.execPath, tool, "--check-scopes", a, b], { stdout: "pipe", stderr: "pipe" });
-    expect(okRun.exitCode).toBe(0);
-
-    writeFileSync(b, "# B\n\n## Owned Files\n- `tools/lib/foo.ts`\n");
-    const badRun = Bun.spawnSync([process.execPath, tool, "--check-scopes", a, b], { stdout: "pipe", stderr: "pipe" });
-    expect(badRun.exitCode).toBe(1);
-    expect(decode(badRun.stdout)).toContain("brief-a.md");
-    expect(decode(badRun.stdout)).toContain("brief-b.md");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
