@@ -286,6 +286,17 @@ pub fn try_posix_file_native(
                 state.heap.long_arrays[idx.to_u64()][1u64] = st.1.view_of()[1u64]
                 return done_void(mut state)
             }
+            if name == "init" && desc == "(Ljava/io/FileDescriptor;[I)V" {
+                // JDK 25 on Windows: `{dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow}`.
+                let st = fstat_of(read_fd_int(classes, state, jval_as_ref(args[0u64])?))
+                if st.0 < 0i64 { fail io_error(mut state, st.0) }
+                let out = jval_as_ref(args[1u64])?
+                let .IntArray { idx } = state.heap.kinds.view_of()[out.to_u64() - 1u64] else { fail .TypeMismatch { detail: "FileKey.init needs an int[]" } }
+                state.heap.int_arrays[idx.to_u64()][0u64] = st.1.view_of()[2u64].to_i32()
+                state.heap.int_arrays[idx.to_u64()][1u64] = (st.1.view_of()[1u64] >> 32i64).to_i32()
+                state.heap.int_arrays[idx.to_u64()][2u64] = (st.1.view_of()[1u64] & 4294967295i64).to_i32()
+                return done_void(mut state)
+            }
             if name == "init" && desc == "(Ljava/io/FileDescriptor;)V" {
                 let key = jval_as_ref(args[0u64])?
                 let st = fstat_of(read_fd_int(classes, state, jval_as_ref(args[1u64])?))
@@ -541,6 +552,11 @@ priv fn unix_file_system_native(
         }
         let s = state.heap.alloc_string(move resolved)
         return done(mut state, .Ref { id: s })
+    }
+    if name == "getFinalPath0" {
+        let path = string_path(state, args[1u64])?
+        let resolved = windows_final_path(classes, mut state, path.view_of())?
+        return done(mut state, resolved)
     }
     if name == "getNameMax0" { return done(mut state, if desc.ends_with("I") { jval_int(255i32) } else { jval_long(255i64) }) }
     if name == "getDriveDirectory" {

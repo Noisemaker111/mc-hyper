@@ -386,6 +386,28 @@ int64_t jvm_win_call(int32_t op, const int64_t *a, size_t na, const uint8_t *in,
             if (!wide(in, in_len, path)) return -(int64_t)ERROR_BUFFER_OVERFLOW;
             return canonical(path, out, cap);
         }
+        case 79: {  // getFinalPath0
+            WCHAR path[PATH_CHARS], final[PATH_CHARS];
+            if (!wide(in, in_len, path)) return -(int64_t)ERROR_BUFFER_OVERFLOW;
+            HANDLE file = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (file == INVALID_HANDLE_VALUE) return last();
+            DWORD chars = GetFinalPathNameByHandleW(file, final, PATH_CHARS, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            int64_t failed = chars == 0 || chars >= PATH_CHARS ? last() : 0;
+            CloseHandle(file);
+            if (failed) return failed;
+            // `\\?\C:\x` is `C:\x`, and `\\?\UNC\host\x` is `\\host\x`.
+            const WCHAR *from = final;
+            if (!wcsncmp(final, L"\\\\?\\UNC\\", 8)) {
+                final[6] = L'\\';
+                from = final + 6;
+                chars -= 6;
+            } else if (!wcsncmp(final, L"\\\\?\\", 4)) {
+                from = final + 4;
+                chars -= 4;
+            }
+            return text(from, (int)chars, out, cap);
+        }
         case 71: {  // getDriveDirectory: without the `X:`
             WCHAR directory[PATH_CHARS];
             if (!(GetLogicalDrives() & (1u << (v[0] - 1))) || !_wgetdcwd((int)v[0], directory, PATH_CHARS)) return 0;

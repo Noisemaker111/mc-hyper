@@ -229,7 +229,7 @@ pub fn try_windows_native(
     let declares = owner == "sun/nio/fs/WindowsNativeDispatcher" || owner == "sun/io/Win32ErrorMode"
         || owner == "java/lang/ProcessEnvironment" || owner == "java/lang/ProcessHandleImpl" || owner == "java/lang/ProcessImpl"
         || owner == "sun/security/provider/NativeSeedGenerator" || owner == "sun/nio/fs/RegistryFileTypeDetector"
-        || owner == "sun/net/dns/ResolverConfigurationImpl"
+        || owner == "sun/net/dns/ResolverConfigurationImpl" || owner == "sun/net/www/protocol/http/ntlm/NTLMAuthentication"
     if !declares || !on_windows(state) { return .None }
     match owner {
         "sun/nio/fs/WindowsNativeDispatcher" => windows_dispatcher_native(name, desc, args, classes, mut state)?
@@ -290,6 +290,11 @@ pub fn try_windows_native(
             let value = if n < 0i64 { jval_null() } else { java_string(mut state, out.view_of()[0u64..n.to_u64()]) }
             done(mut state, value)
         }
+        // No integrated NTLM sign-on: Java then asks its own authenticator, as with an untrusted site.
+        "sun/net/www/protocol/http/ntlm/NTLMAuthentication" => {
+            if name != "isTrustedSiteAvailable" { return .None }
+            done(mut state, jval_int(0i32))
+        }
         "sun/net/dns/ResolverConfigurationImpl" => {
             if name == "init0" { return done_void(mut state) }
             // Non-zero ends the thread that waits for address changes, which would hold every Java thread.
@@ -324,6 +329,14 @@ priv fn windows_canonical_path(mut state: VmState, path: [u8]) -> str needs { Ao
     let n = AotBridgeC.win_call(70i32, [], path, mut out.items.slice_mut(0u64, 16384u64))
     if n < 0i64 { fail java_io_error(mut state, "java/io/IOException", path, 22i32) }
     bytes_to_str(out.view_of()[0u64..n.to_u64()])
+}
+
+/// The path with links followed, as Windows names the opened file.
+/// @derived java/io/WinNTFileSystem.getFinalPath0
+priv fn windows_final_path(classes: [LoadedClass], mut state: VmState, path: [u8]) -> JvmVal needs { AotBridgeC } fails { JvmError } {
+    let out = zeroed(16384u64)
+    let n = win(classes, mut state, 79i32, [], path, mut out.items.slice_mut(0u64, 16384u64))?
+    java_string(mut state, out.view_of()[0u64..n.to_u64()])
 }
 
 /// The current directory of drive `drive` (1 is `A:`) without the drive letter, or null.
