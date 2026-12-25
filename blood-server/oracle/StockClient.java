@@ -240,6 +240,8 @@ public class StockClient {
     static float health = -1;
     /** Pushes the server gave this player, and how long it last said an item cools down. */
     static int shoved, cooldownTicks;
+    /** How long the server last said each effect lasts. */
+    static final Map<String, Integer> durations = new HashMap<>();
     static final List<String> chat = new ArrayList<>();
     static int merchantOffers = -1;
     static net.minecraft.world.item.trading.MerchantOffers offers;
@@ -494,6 +496,7 @@ public class StockClient {
             burst.add(l.getPos());
         } else if (p instanceof ClientboundUpdateMobEffectPacket e && e.getEntityId() == playerId) {
             effects.put(e.getEffect().getRegisteredName(), e.getEffectAmplifier());
+            durations.put(e.getEffect().getRegisteredName(), e.getEffectDurationTicks());
         } else if (p instanceof ClientboundRemoveMobEffectPacket r && r.entityId() == playerId) {
             effects.remove(r.effect().getRegisteredName());
         } else if (p instanceof ClientboundLevelEventPacket l && (l.getType() == 2002 || l.getType() == 2007)) {
@@ -1289,6 +1292,50 @@ public class StockClient {
         dumpLines.add("mob zombie poisoned " + healths.getOrDefault(zombie, 20f) + " " + swirls.getOrDefault(zombie, 0));
         command("difficulty peaceful");
         check(until(3000, () -> !entities.containsKey(zombie)), "peaceful takes the zombie away");
+    }
+
+    static int cloud() {
+        return entities.entrySet().stream().filter(e -> e.getValue().type() == EntityType.AREA_EFFECT_CLOUD)
+                .map(Map.Entry::getKey).findFirst().orElse(-1);
+    }
+
+    static void linger(String potion) throws Exception {
+        command("clear " + NAME);
+        pump(300);
+        use("lingering_potion[minecraft:potion_contents={potion:\"minecraft:" + potion + "\"}]", Items.LINGERING_POTION);
+        check(until(3000, () -> cloud() >= 0), "a cloud is left where it breaks");
+    }
+
+    /** A lingering potion's cloud: who it reaches, for how long, and that using it up ends it. */
+    static void lingerSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        heal();
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+        pen(px + 2, py, pz);
+        int cow = summon(EntityType.COW, px + 2.5, py, pz + 0.5);
+        if (cow < 0) return;
+        command("tp " + NAME + " " + (px + 0.5) + " " + py + " " + (pz + 0.5));
+        linger("poison");
+        int first = cloud();
+        dumpLines.add("linger cloud " + (first >= 0));
+        check(until(3000, () -> effects.containsKey("minecraft:poison") && swirls.getOrDefault(cow, 0) > 0),
+                "the cloud catches us and the cow: " + effects + " " + swirls.get(cow));
+        dumpLines.add("linger caught " + effects.containsKey("minecraft:poison") + " " + (swirls.getOrDefault(cow, 0) > 0));
+        int ticks = durations.getOrDefault("minecraft:poison", 0);
+        check(ticks > 200 && ticks <= 225, "for a quarter of the bottle's time: " + ticks);
+        dumpLines.add("linger quarter " + (ticks > 200 && ticks <= 225));
+        check(until(8000, () -> !entities.containsKey(first)), "used up, it goes");
+        dumpLines.add("linger used-up " + !entities.containsKey(first));
+        command("effect clear " + NAME);
+        heal();
+        lastBlow = 0;
+        linger("harming");
+        check(until(3000, () -> lastBlow > 0), "a harming cloud hurts");
+        dumpLines.add(String.format(Locale.ROOT, "linger harm blow %.1f", lastBlow));
+        command("tp " + NAME + " " + (px - 5.5) + " " + py + " " + (pz + 0.5));
+        command("difficulty peaceful");
     }
 
     /** The swap-hands key, until the other hand holds what `item` names. */
@@ -2419,6 +2466,7 @@ public class StockClient {
                 case "blows" -> blowsSession();
                 case "shield" -> shieldSession();
                 case "hands" -> handsSession();
+                case "linger" -> lingerSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);

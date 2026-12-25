@@ -13,7 +13,8 @@ pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
     if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[at].is_empty() { return false }
     let held: ItemStack = slots[actor_idx].conn.hotbar[at]
-    if item_name_1211(held.item_id) != "splash_potion" { return false }
+    let name: str = item_name_1211(held.item_id)
+    if name != "splash_potion" && name != "lingering_potion" { return false }
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
@@ -98,6 +99,11 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
     write_i32_be(mut ev, colour - 16777216)
     ev.push_byte(0u8)
     send_in_dim(mut slots, a.dim, S2C_LEVEL_EVENT, std.bytes.Bytes.into_vec(move ev).view_of())
+    // A lingering bottle splashes nothing: it leaves a cloud that does the work.
+    if item_name_1211(a.item_id) == "lingering_potion" {
+        if !effects.is_empty() { leave_cloud(mut slots, mut host, a, colour) }
+        return
+    }
 
     for ti in 0u64..slots.len() {
         if !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.dimension != a.dim { continue }
@@ -106,13 +112,7 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
         let .Some(near) = burst_reach(a, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, direct) else { continue }
         for e in effects.view_of() {
             if e.ticks == 1 {
-                let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
-                let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
-                if e.id == EFFECT_HEAL {
-                    heal_player(mut slots[ti].conn, amount.to_f32())
-                } else {
-                    let _ = apply_damage_to_player(mut slots, ti, amount.to_f32(), DAMAGE_TYPE_MAGIC, a.owner, "was killed by magic")
-                }
+                instant_on_player(mut slots, ti, e, near, a.owner)
             } else {
                 let ticks: i32 = (near * e.ticks.to_f64() + 0.5).to_i64().to_i32()
                 if ticks > 20 { apply_effect(mut slots, ti, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks }) }
@@ -126,32 +126,50 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
         if mi >= host.mobs.len() { break }
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] == 0u8 { continue }
-        let target: i32 = mv.id[mi]
-        let undead: bool = mob_is_undead(mv.kind[mi])
-        let .Some(near) = burst_reach(a, mv.x[mi], mv.y[mi], mv.z[mi], target == direct_eid) else { continue }
+        let .Some(near) = burst_reach(a, mv.x[mi], mv.y[mi], mv.z[mi], mv.id[mi] == direct_eid) else { continue }
         for e in effects.view_of() {
             if e.ticks != 1 {
                 let ticks: i32 = (near * e.ticks.to_f64() + 0.5).to_i64().to_i32()
                 if ticks > 20 { add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks }) }
                 continue
             }
-            // Healing harms the undead, and harming heals them.
-            let heals: bool = (e.id == EFFECT_HEAL) != undead
-            let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
-            let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
-            if !heals {
-                hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, a.owner, a.entity_id, 0.0f32, .None)
-                continue
-            }
-            let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
-            let health: f32 = host.mobs.mobs.view_of().health[mi]
-            if health >= full { continue }
-            let mv_mut = host.mobs.mobs.view_of_mut()
-            mv_mut.health[mi] = std.num.min(full, health + amount.to_f32())
-            host.entities_dirty = true
-            send_mob_data(mut slots, host, mi)
+            instant_on_mob(mut slots, mut host, mi, e, near, a.owner, a.entity_id)
         }
     }
+}
+
+/// Healing or harming done to a player at once, at `near` of its full strength.
+///
+/// @derived net/minecraft/world/effect/MobEffect.applyInstantenousEffect
+priv fn instant_on_player(mut slots: Vec<SessionSlot>, ti: u64, e: ActiveEffect, near: f64, owner: i32) {
+    let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
+    let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
+    if e.id == EFFECT_HEAL {
+        heal_player(mut slots[ti].conn, amount.to_f32())
+    } else {
+        let _ = apply_damage_to_player(mut slots, ti, amount.to_f32(), DAMAGE_TYPE_MAGIC, owner, "was killed by magic")
+    }
+}
+
+/// The same for a mob: healing harms the undead, and harming heals them.
+///
+/// @derived net/minecraft/world/effect/HealOrHarmMobEffect
+priv fn instant_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect, near: f64, owner: i32, source: i32) {
+    let target: i32 = host.mobs.mobs.view_of().id[mi]
+    let heals: bool = (e.id == EFFECT_HEAL) != mob_is_undead(host.mobs.mobs.view_of().kind[mi])
+    let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
+    let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
+    if !heals {
+        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, owner, source, 0.0f32, .None)
+        return
+    }
+    let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
+    let health: f32 = host.mobs.mobs.view_of().health[mi]
+    if health >= full { return }
+    let mv_mut = host.mobs.mobs.view_of_mut()
+    mv_mut.health[mi] = std.num.min(full, health + amount.to_f32())
+    host.entities_dirty = true
+    send_mob_data(mut slots, host, mi)
 }
 
 /// Using a potion, a bucket of milk or food starts consuming it; true when one is in hand. Food
@@ -210,5 +228,178 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
     if parse_item_name_1211(empty) is .Some(id) {
         slots[si].conn.hotbar[at] = ItemStack { item_id: id, count: 1 }
         sync_hotbar_slot(mut slots[si].conn, at, host.books)
+    }
+}
+
+priv const ENTITY_TYPE_AREA_EFFECT_CLOUD: i32 = 1
+priv const MAX_CLOUDS: u64 = 64u64
+priv const CLOUD_WAIT_TICKS: i32 = 10
+priv const CLOUD_TICKS: i32 = 600
+priv const CLOUD_RADIUS: f32 = 3.0f32
+
+/// The cloud a lingering bottle leaves where it broke.
+@derive(Copy, Eq, Show)
+pub struct AreaCloud {
+    pub entity_id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub dim: u8
+    pub radius: f32
+    pub age: i32
+    pub potion: i32
+    pub colour: i32
+    pub owner: i32
+}
+
+/// Who a cloud has just reached, and the cloud's age from which it may again.
+@derive(Copy, Eq, Show)
+pub struct CloudVictim {
+    pub cloud: i32
+    pub who: i32
+    pub until: i32
+}
+
+/// Radius (index 8, `FLOAT`), still forming (9, `BOOLEAN`) and what it is made of (10, `PARTICLE`).
+///
+/// @derived net/minecraft/world/entity/AreaEffectCloud.defineSynchedData
+priv fn cloud_data(c: AreaCloud) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, c.entity_id)
+    out.push_byte(8u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, c.radius)
+    out.push_byte(9u8)
+    write_varint(mut out, 8)
+    out.push_byte(if c.age < CLOUD_WAIT_TICKS { 1u8 } else { 0u8 })
+    out.push_byte(10u8)
+    write_varint(mut out, 17)
+    write_varint(mut out, 20) // minecraft:entity_effect
+    write_i32_be(mut out, c.colour - 16777216)
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/world/entity/projectile/ThrownPotion.makeAreaOfEffectCloud
+priv fn leave_cloud(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, colour: i32) {
+    if host.mech.clouds.len() >= MAX_CLOUDS { return }
+    let c = AreaCloud {
+        entity_id: host.mech.next_entity_id,
+        x: a.x,
+        y: a.y,
+        z: a.z,
+        dim: a.dim,
+        radius: CLOUD_RADIUS,
+        age: 0,
+        potion: a.potion,
+        colour,
+        owner: a.owner,
+    }
+    host.mech.next_entity_id += 1
+    host.mech.clouds.push(c)
+    encode_add_entity_into(mut host.mob_pkt_scratch, c.entity_id, ENTITY_TYPE_AREA_EFFECT_CLOUD, c.x, c.y, c.z, 0.0f32, 0.0f32, 0)
+    send_in_dim(mut slots, c.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c).view_of())
+}
+
+/// The clouds already over chunk `cp` of the dimension this client has just been sent.
+///
+/// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
+priv fn send_clouds_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+    for i in 0u64..host.mech.clouds.len() {
+        let c: AreaCloud = host.mech.clouds[i]
+        if c.dim != conn.dimension || entity_chunk(c.x, c.z) != cp { continue }
+        encode_add_entity_into(mut host.mob_pkt_scratch, c.entity_id, ENTITY_TYPE_AREA_EFFECT_CLOUD, c.x, c.y, c.z, 0.0f32, 0.0f32, 0)
+        send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+        send_packet(mut conn, S2C_SET_ENTITY_DATA, cloud_data(c).view_of())
+    }
+}
+
+/// Ages every cloud: it forms, shrinks, reaches who stands in it and goes.
+///
+/// @derived net/minecraft/world/entity/AreaEffectCloud.tick
+pub fn step_clouds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let ci: u64 = host.mech.clouds.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let c: AreaCloud = host.mech.clouds[ci]
+        c.age += 1
+        let gone: bool = c.age >= CLOUD_WAIT_TICKS + CLOUD_TICKS
+        if !gone && c.age >= CLOUD_WAIT_TICKS {
+            c.radius -= CLOUD_RADIUS / CLOUD_TICKS.to_f32()
+            if c.age % 5 == 0 && c.radius >= 0.5f32 { cloud_reaches(mut slots, mut host, mut c) }
+            gone = c.radius < 0.5f32
+        }
+        if !gone {
+            host.mech.clouds[ci] = c
+            if c.age >= CLOUD_WAIT_TICKS { send_in_dim(mut slots, c.dim, S2C_SET_ENTITY_DATA, cloud_data(c).view_of()) }
+            continue
+        }
+        let rem = encode_remove_entity(c.entity_id)
+        send_in_dim(mut slots, c.dim, S2C_REMOVE_ENTITIES, rem.view_of())
+        let kept: Vec<CloudVictim> = []
+        for v in host.mech.cloud_victims.view_of() {
+            if v.cloud != c.entity_id { kept.push(v) }
+        }
+        host.mech.cloud_victims = move kept
+        let last: u64 = host.mech.clouds.len() - 1u64
+        if ci != last { host.mech.clouds[ci] = host.mech.clouds[last] }
+        let _popped: AreaCloud = host.mech.clouds.pop() catch {
+            NotFound { .. } => c,
+        }
+    }
+}
+
+/// Whether the cloud takes in something `height` tall at `x`, `y`, `z` that it may reach again;
+/// if so it is noted as reached.
+///
+/// @derived net/minecraft/world/entity/AreaEffectCloud.tick
+priv fn cloud_takes(mut host: WorldHost, c: AreaCloud, who: i32, x: f64, y: f64, z: f64, height: f64) -> bool {
+    let r: f64 = c.radius.to_f64()
+    if c.radius < 0.5f32 || y >= c.y + 0.5 || y + height <= c.y { return false }
+    if (x - c.x) * (x - c.x) + (z - c.z) * (z - c.z) > r * r { return false }
+    for v in host.mech.cloud_victims.view_of() {
+        if v.cloud == c.entity_id && v.who == who && v.until > c.age { return false }
+    }
+    host.mech.cloud_victims.push(CloudVictim { cloud: c.entity_id, who, until: c.age + 20 })
+    true
+}
+
+/// A quarter of the bottle's time, or half its healing or harm, to everyone standing in the cloud;
+/// each one shrinks it.
+///
+/// @derived net/minecraft/world/entity/AreaEffectCloud.tick
+priv fn cloud_reaches(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut c: AreaCloud) {
+    let effects: Vec<ActiveEffect> = potion_effects(c.potion)
+    for ti in 0u64..slots.len() {
+        if !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.dimension != c.dim { continue }
+        if slots[ti].conn.is_dead || slots[ti].conn.game_mode == 3 { continue }
+        let tall: f64 = if slots[ti].conn.sneaking { 1.5 } else { 1.8 }
+        if !cloud_takes(mut host, c, slots[ti].conn.entity_id, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, tall) { continue }
+        for e in effects.view_of() {
+            if e.ticks == 1 {
+                instant_on_player(mut slots, ti, e, 0.5, c.owner)
+            } else {
+                apply_effect(mut slots, ti, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks / 4 })
+            }
+        }
+        c.radius -= 0.5f32
+    }
+
+    if c.dim != DIM_OVERWORLD { return }
+    let n: u64 = host.mobs.len()
+    for mi in 0u64..n {
+        if mi >= host.mobs.len() { break }
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 { continue }
+        if !cloud_takes(mut host, c, mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi], 1.4) { continue }
+        for e in effects.view_of() {
+            if e.ticks == 1 {
+                instant_on_mob(mut slots, mut host, mi, e, 0.5, c.owner, c.entity_id)
+            } else {
+                add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks / 4 })
+            }
+        }
+        c.radius -= 0.5f32
     }
 }
