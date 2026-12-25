@@ -430,3 +430,21 @@ pub fn variable_at(
     }
     if slots.len() == 1u64 { .Some(slots.view_of()[0u64]) } else { .None }
 }
+
+/// The `ordinal`th parameter of the type.
+/// @derived org/spongepowered/asm/mixin/injection/modify/LocalVariableDiscriminator
+pub fn find_param_slot_of_type(target_is_static: bool, target_sig: MethodSig, want_ty: JvmType, ordinal: i32) -> Option<u16> {
+    let slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+    let match_idx: i32 = 0i32
+    let want_ord = if ordinal < 0i32 { 0i32 } else { ordinal }
+    for p in target_sig.params.view_of() {
+        if jvm_types_equal(p, want_ty) {
+            if match_idx == want_ord {
+                return .Some(slot)
+            }
+            match_idx += 1i32
+        }
+        slot += type_slots(p)
+    }
+    .None
+}
