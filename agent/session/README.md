@@ -1,11 +1,11 @@
 # The recorded session (`agent/session`)
 
-One player session on a real NeoForge 1.21.1 server with 66 ATM10 mods, recorded once on plain Java and replayed on plain Java and with the drop-in. It is the drop-in's exit check: same outcome, and less time per replaced family, in the same session.
+One player session on a real NeoForge 1.21.1 server with 66 ATM10 mods, recorded once on plain Java and replayed on plain Java and with the drop-in. It answers two separate questions: is the outcome the same (a gate, worth no points), and how fast is the whole server process against plain Java (a real ratio, never a pass).
 
 | command | what |
 | --- | --- |
-| `bun agent/session.ts score` | builds the jar, replays both sides at the same time (2.5 to 4 minutes), prints outcome, time per family and what the engine did. Exits 1 unless every feature passes |
-| `bun agent/session.ts score --json` | one line: `{product, matched, total, features: [{id, pass}]}`. A result is kept by the hash of the drop-in's sources, the harness and the recording, so asking again is instant; `--fresh` measures again |
+| `bun agent/session.ts score` | builds the jar, replays both sides at the same time (2.5 to 4 minutes), prints speed (whole process, what it is made of, each family), the outcome gate and the work seen in Blood. Exits 1 when the gate fails or a kind of work never ran; speed never changes either |
+| `bun agent/session.ts score --json` | one line: `{product, gate: {pass, why}, matched, total, features: [{id, pass}], speed}`. `speed.server.wholeProcess` is `{plainMs, dropinMs, ratio}`; `speed.client` is `null` because no client is recorded yet. A result is kept by the hash of the drop-in's sources, the harness and the recording, so asking again is instant; `--fresh` measures again |
 | `bun agent/session.ts control`, `dropin` | one side alone against the recording |
 | `bun agent/session.ts record` | plays `script.ts` on plain Java and writes `recording/`. Only for a changed script or harness, never for a changed drop-in |
 
@@ -28,29 +28,30 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 ## What counts
 
-- `control.*`: plain Java repeats its own recording, replayed beside the drop-in each time. If it does not, the rest means nothing.
-- `packets.*`, `saved.*`, `outcome.*`: hashes with the drop-in equal the recording's.
-- `engine.*`: each engine ran, stayed on and found no difference from the game in its own sampled comparisons.
-- `faster.*`: CPU time of the whole game method the family sits in, at least 1.1x less than plain Java's in the same run: one run repeats to about 10% (with tracking switched off its row still read 0.93x). The network threads, the server thread and the whole process (compiling, garbage collection and the drop-in's own threads included) count too.
+- **Same outcome: a gate, worth no points.** Plain Java must repeat its own recording beside the drop-in, and every packet and saved record with the drop-in must hash the same. A drop-in that does nothing passes this, so passing earns nothing; failing makes the score 0.
+- **`blood-ran.*`: work the harness saw Blood do.** The harness wraps every native method of the drop-in before it loads and counts the calls during the session. The drop-in's own manifest is printed for reading and scores nothing (a mismatch it admits fails the gate).
+- **Speed: reported, never counted.** The headline is CPU time of the whole server process during the session, plain Java over drop-in, both at the same time; then its threads (from Linux, HotSpot's compilers and collector included), start-up, launch to exit, and the game method each family sits in. A family row is the calling thread only, so work moved to another thread looks free there and shows only in the whole process. One run repeats to about 10%.
 
-A drop-in with a deliberately wrong biome search (`MCHYPER_SESSION_OPTIONS=fault=climate,shadow=0/1000000000`) scores 10 of 174.
+`MCHYPER_SESSION_OPTIONS=backend=off` is the do-nothing drop-in: same outcome, **0 of 5**. A deliberately wrong biome search is `fault=climate,shadow=0/1000000000`.
 
 ## Result, 2026-12-25
 
-171 of 174 features. The outcome was identical in all three runs below. CPU ms of the last one, and the speed-up in each, plain Java and drop-in side by side on 12 threads:
+Outcome the same, 5 of 5 kinds of work seen in Blood, and **no whole-process gain**. Two runs on a shared 12-thread machine at load 15 to 19; CPU ms:
 
-| | last run | speed-up, three runs |
-| --- | --- | --- |
-| terrain | 12,296 -> 6,784 | 1.72x, 1.81x, 1.81x |
-| chunk save | 3,807 -> 2,070 | 1.94x, 1.83x, 1.84x |
-| packet compression | 1,484 -> 813 | 1.76x, 1.72x, 1.83x |
-| lighting | 1,178 -> 1,000 | 1.14x, 1.25x, 1.18x |
-| chunk load | 377 -> 324 | 1.15x, 1.11x, 1.16x |
-| biomes | 1,139 -> 1,031 | 1.05x, 1.08x, 1.11x |
-| entity tracking | 1,038 -> 945 | 1.07x, 0.96x, 1.10x: **not measurable** |
-| packet decompression (4 compressed packets) | 4.1 -> 4.0 | 1.02x, 0.84x, 1.02x: **not measurable** |
-| server thread | 60,148 -> 52,367 | 1.12x, 1.14x, 1.15x |
-| network threads | 5,827 -> 5,126 | 1.14x, 1.06x, 1.14x |
-| whole process | 141,720 -> 144,600 | 1.05x, 0.96x, 0.98x: **no gain** |
+| | plain Java | drop-in | ratio | do-nothing drop-in, own run |
+| --- | --- | --- | --- | --- |
+| **whole server process, session** | 170,440 | 170,430 | **1.00x** | 1.03x |
+| **launch to exit** | 395,009 | 431,324 | **0.92x, slower** | 0.95x |
+| server thread | 73,015 | 62,160 | 1.17x | 0.99x |
+| garbage collection | 6,270 | 8,744 | 0.72x | 1.23x |
+| terrain | 13,975 | 7,795 | 1.79x | 0.93x |
+| chunk save | 4,175 | 2,638 | 1.58x | 0.94x |
+| packet compression | 1,698 | 1,114 | 1.52x | 0.98x |
+| lighting | 1,321 | 1,094 | 1.21x | 0.98x |
+| biomes | 1,415 | 1,244 | 1.14x | 0.80x |
+| entity tracking | 1,215 | 1,099 | 1.11x | 0.91x |
+| chunk load | 431 | 431 | 1.00x | 0.97x |
 
-Biomes, chunk load and the network threads sit close enough to 1.1x that they may fail in another run. Decompression has next to nothing to do on a server. Tracking gains with many players, and this session has one. Much of the whole process is Java compiling its own code and collecting garbage in a server's first two minutes. Tracking's position hooks are not the cause: with them off (`trackPass=1`, `track=off`) it read 1.00x and 1.01x.
+Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 of 164.3 s) and 52% of start-up (112.9 of 218.4 s), more than the server thread (40% of the session). Work moved to Blood saves about 11 s on the server thread; compiling, collecting and the drop-in's own cost take it back.
+
+**Not measured:** any client, a server on its normal threads, several players, the full pack, Windows, Fabric, Forge, other versions.

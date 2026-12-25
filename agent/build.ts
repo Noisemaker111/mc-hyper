@@ -82,6 +82,7 @@ async function engine(): Promise<{ linux: string; windows: string }> {
   const onWindows = process.platform === "win32";
   const env = onWindows ? process.env : { ...process.env, LIB: windowsLibs() };
   const src = join(root, "blood-dropin");
+  await $`${blood} pkg fetch`.cwd(root).quiet(); // the disk cleaner may have taken the shared package cache
   await Promise.all([
     $`${blood} --db ${join(root, ".runs", "dropin-db")} build dropin --release --emit cdylib -o ${linux}`.cwd(src),
     $`${blood} --db ${join(root, ".runs", "dropin-win-db")} build dropin --release --emit cdylib --target x86_64-pc-windows-msvc -o ${windows}`.env(env).cwd(src),

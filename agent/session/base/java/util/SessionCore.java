@@ -124,6 +124,10 @@ public final class SessionCore {
 
     public static void meters(String[] ids, LongSupplier threadCpu) { names = ids; cpu = threadCpu; SessionHash.up = true; }
 
+    /** Entries into the drop-in's native library during the session, counted by the harness's own wrappers. */
+    private static final ConcurrentHashMap<String, java.util.concurrent.atomic.LongAdder> ENTERED = new ConcurrentHashMap<>();
+    public static void entered(String method) { if (timing) ENTERED.computeIfAbsent(method, k -> new java.util.concurrent.atomic.LongAdder()).increment(); }
+
     private static Supplier<String> missing;
 
     /** Hooks that found no method: checked when the session ends, so a renamed method cannot pass as a family without work. */
@@ -285,6 +289,7 @@ public final class SessionCore {
                 for (Meter m : METERS.values()) { ns += m.nanos[i]; calls += m.calls[i]; }
                 say("F " + names[i] + " " + calls + " " + ns);
             }
+            for (Map.Entry<String, java.util.concurrent.atomic.LongAdder> e : new TreeMap<>(ENTERED).entrySet()) say("B " + e.getKey() + " " + e.getValue().sum());
             say("E " + cpuNs + " " + net + " " + wall + " " + process);
             in.readLine();
         } catch (IOException e) { throw new UncheckedIOException(e); }

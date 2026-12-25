@@ -43,7 +43,50 @@ public final class SessionAgent implements ClassFileTransformer {
     };
     static final Set<String> todo = Collections.synchronizedSet(new TreeSet<>());
 
+    /** Listed once before the drop-in as "watch": every native method of its bridge gets a counting wrapper, so the harness, not the drop-in, says what Blood ran. */
+    static final class Watch implements ClassFileTransformer {
+        static final String PREFIX = "session$native$";
+
+        @Override public byte[] transform(Module m, ClassLoader l, String name, Class<?> was, ProtectionDomain d, byte[] bytes) {
+            if (name == null || was != null || !name.startsWith("mchyper/")) return null;
+            try {
+                ClassReader r = new ClassReader(bytes);
+                ClassWriter w = new ClassWriter(r, ClassWriter.COMPUTE_MAXS);
+                boolean[] any = {false};
+                r.accept(new ClassVisitor(Opcodes.ASM9, w) {
+                    @Override public MethodVisitor visitMethod(int access, String n, String desc, String sig, String[] ex) {
+                        if ((access & Opcodes.ACC_NATIVE) == 0) return super.visitMethod(access, n, desc, sig, ex);
+                        if ((access & Opcodes.ACC_STATIC) == 0) throw new IllegalStateException(name + "." + n + " is not static");
+                        any[0] = true;
+                        MethodVisitor v = super.visitMethod(access & ~Opcodes.ACC_NATIVE, n, desc, sig, ex);
+                        v.visitCode();
+                        v.visitLdcInsn(name.substring(name.lastIndexOf('/') + 1) + "." + n);
+                        v.visitMethodInsn(Opcodes.INVOKESTATIC, CORE, "entered", "(Ljava/lang/String;)V", false);
+                        int at = 0;
+                        for (Type t : Type.getArgumentTypes(desc)) { v.visitVarInsn(t.getOpcode(Opcodes.ILOAD), at); at += t.getSize(); }
+                        v.visitMethodInsn(Opcodes.INVOKESTATIC, name, PREFIX + n, desc, false);
+                        v.visitInsn(Type.getReturnType(desc).getOpcode(Opcodes.IRETURN));
+                        v.visitMaxs(0, 0);
+                        v.visitEnd();
+                        return super.visitMethod(access, PREFIX + n, desc, sig, ex);
+                    }
+                }, 0);
+                return any[0] ? w.toByteArray() : null;
+            } catch (Throwable t) {
+                t.printStackTrace();
+                Runtime.getRuntime().halt(98);
+                return null;
+            }
+        }
+    }
+
     public static void premain(String args, Instrumentation inst) {
+        if ("watch".equals(args)) {
+            Watch w = new Watch();
+            inst.addTransformer(w, true);
+            inst.setNativeMethodPrefix(w, Watch.PREFIX);
+            return;
+        }
         com.sun.management.ThreadMXBean t = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         String[] ids = IDS.toArray(new String[0]);
         for (String[] f : TIMED) todo.add(f[1] + "." + f[2]);

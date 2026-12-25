@@ -1,5 +1,5 @@
 // The drop-in's exit check: one recorded player session on a real 66-mod NeoForge server, replayed on plain Java and with the drop-in.
-//   bun agent/session.ts score [--json] [--fresh]   replays it on both sides at once and compares outcome and time per family;
+//   bun agent/session.ts score [--json] [--fresh]   replays it on both sides at once and compares the outcome (pass or fail) and reports speed beside it (the real ratio);
 //                                         a result is kept by the hash of everything it depends on, --fresh measures again
 //   bun agent/session.ts control          plain Java alone against the recording (`dropin`: the drop-in alone)
 //   bun agent/session.ts record           plays the scripted player once on plain Java and writes agent/session/recording
@@ -33,7 +33,10 @@ interface Result {
   saved: Record<string, { n: number; hash: string }>; // by kind of saved data
   savedEach: Record<string, string>;
   families: Family[];
-  session: { ticks: number; serverMs: number; networkMs: number; wallMs: number; processMs: number; bytes: number };
+  blood: Record<string, number>; // entries into the Blood library, counted by the harness's own wrappers around its native methods
+  session: { ticks: number; serverMs: number; networkMs: number; wallMs: number; processMs: number; bytes: number;
+    startMs: number; lifeMs: number; // CPU before the player joins, and from launch to exit
+    threads: Record<string, number>; startThreads: Record<string, number> }; // CPU ms during the session by what the thread is for; adds up to processMs
   tickMs: number[];
 }
 
@@ -91,13 +94,25 @@ async function harness(): Promise<{ base: string; agent: string; java: string }>
     await $`${join(bin, "javac")} -nowarn --patch-module java.base=${join(HERE, "base")} -d ${base} ${src.slice(2)}`.quiet();
     await $`${join(bin, "javac")} -nowarn --patch-module java.base=${base} -cp ${asm} -d ${join(dir, "classes")} ${src[0]} ${src[1]}`.quiet();
     await $`${java} -cp ${join(dir, "classes")}:${asm} PatchBase ${base}`.quiet();
-    writeFileSync(join(dir, "mf"), "Premain-Class: SessionAgent\nCan-Retransform-Classes: true\n");
+    writeFileSync(join(dir, "mf"), "Premain-Class: SessionAgent\nCan-Retransform-Classes: true\nCan-Set-Native-Method-Prefix: true\n");
     await $`${join(bin, "jar")} cfm ${agent} ${join(dir, "mf")} -C ${join(dir, "classes")} .`.quiet();
   }
   return { base, agent, java };
 }
 
 const freePort = () => new Promise<number>((done) => { const s = createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as any).port; s.close(() => done(p)); }); });
+
+const JOBS: [RegExp, string][] = [[/^C1 /, "compiling (C1)"], [/^C2 /, "compiling (C2)"], [/^(G1|GC )/, "garbage collection"], [/^Server thread/, "server thread"], [/netty/i, "network threads"], [/hyper/i, "drop-in's own threads"]];
+/** CPU ms so far of every thread of a process, HotSpot's own included, from Linux. Asked every tick into the same map: HotSpot ends idle compiler threads, and a dead thread's time is gone from /proc. */
+function threadCpu(pid: number, out = new Map<string, [job: string, ms: number]>()): Map<string, [job: string, ms: number]> {
+  let ids: string[] = [];
+  try { ids = readdirSync(`/proc/${pid}/task`); } catch { return out; }
+  for (const id of ids) try {
+    const name = readFileSync(`/proc/${pid}/task/${id}/comm`, "utf8").trim();
+    out.set(id, [JOBS.find(([re]) => re.test(name))?.[1] ?? "other threads", +readFileSync(`/proc/${pid}/task/${id}/schedstat`, "utf8").split(" ")[0] / 1e6]);
+  } catch { /* the thread just ended */ }
+  return out;
+}
 
 // ---- one replay ---------------------------------------------------------------------------------------------------------------------------
 /** Whole frames (length prefix included) out of a byte stream. */
@@ -160,8 +175,10 @@ async function run(side: string, dropin: string | undefined, input: Input | unde
   const h = await harness(), dir = serverFolder(side), port = await freePort();
   writeFileSync(join(dir, "server.properties"), PROPERTIES(port));
   const log = openSync(join(dir, "packets.log"), "w"), bodies = openSync(join(dir, "packets.bin"), "w");
-  const digest = new Digest(log, bodies), frames = new Frames(), families: Family[] = [], tickMs: number[] = [], recorded: Input = [];
+  const blood: Record<string, number> = {}, digest = new Digest(log, bodies), frames = new Frames(), families: Family[] = [], tickMs: number[] = [], recorded: Input = [];
   const given = new Map(input ?? []), last = input?.at(-1)?.[0]; // the last entry is the empty tick on which the player leaves
+  let before: Map<string, [string, number]> | undefined, startMs = 0, polling: Timer | undefined;
+  const seenCpu = new Map<string, [string, number]>(), byJob = (m: Map<string, [string, number]>) => { const out: Record<string, number> = {}; for (const [, [job, ms]] of m) out[job] = (out[job] ?? 0) + ms; return out; };
   let session: Result["session"] | undefined, game: Socket | undefined, sent = 0, seen = 0, leftAt: number | undefined, wake: (() => void) | undefined, closed = "";
 
   // The scripted player only runs while recording: it answers what the server says and adds its own moves.
@@ -191,8 +208,12 @@ async function run(side: string, dropin: string | undefined, input: Input | unde
         const p = l.split(" ");
         if (p[0] === "N") return say(`  ${side}: ${l.slice(2)} (${((performance.now() - t0) / 1000).toFixed(0)} s)`);
         if (p[0] === "F") return void families.push({ id: p[1], calls: +p[2], ms: +p[3] / 1e6 });
+        if (p[0] === "B") return void (blood[p[1]] = +p[2]);
         if (p[0] === "E") {
-          session = { ticks: tickMs.length, serverMs: +p[1] / 1e6, networkMs: +p[2] / 1e6, wallMs: +p[3] / 1e6, processMs: +p[4] / 1e6, bytes: frames.bytes };
+          const threads: Record<string, number> = {};
+          for (const [id, [job, ms]] of threadCpu(server.pid, seenCpu)) threads[job] = (threads[job] ?? 0) + ms - (before!.get(id)?.[1] ?? 0);
+          threads["threads that ended"] = +p[4] / 1e6 - Object.values(threads).reduce((a, b) => a + b, 0);
+          session = { startMs, lifeMs: 0, threads, startThreads: byJob(before!), ticks: tickMs.length, serverMs: +p[1] / 1e6, networkMs: +p[2] / 1e6, wallMs: +p[3] / 1e6, processMs: +p[4] / 1e6, bytes: frames.bytes };
           c.write("\n");
           return finish();
         }
@@ -229,6 +250,7 @@ async function run(side: string, dropin: string | undefined, input: Input | unde
           game.on("close", () => { closed ||= "closed"; wake?.(); });
           await new Promise<void>((go) => game!.once("connect", go));
         }
+        if (answer.length && !before) { before = new Map(threadCpu(server.pid, seenCpu)); startMs = [...before.values()].reduce((n, [, ms]) => n + ms, 0); }
         for (const b of answer) game!.write(b);
         sent += answer.length;
         c.write(`G ${sent}\n`);
@@ -240,15 +262,16 @@ async function run(side: string, dropin: string | undefined, input: Input | unde
     "-Xms5G", "-Xmx5G", `--patch-module=java.base=${h.base}`, "-Xshare:auto", `-Dsession.port=${control}`, "-Djava.util.concurrent.ForkJoinPool.common.parallelism=0",
     "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=9", "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=9", // no mod fetches anything
     ...(process.env.MCHYPER_SESSION_JAVA ?? "").split(" ").filter(Boolean).map((x) => x.replace("SIDE", side)), // a profiler, say
-    ...(dropin ? [`-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
+    ...(dropin ? [`-javaagent:${h.agent}=watch`, `-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
     `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui",
   ];
   const console_ = openSync(join(dir, "server.log"), "w");
   const server = Bun.spawn([h.java, ...args], { cwd: dir, stdin: "pipe", stdout: console_, stderr: console_ });
+  polling = setInterval(() => threadCpu(server.pid, seenCpu), 100);
   const died = server.exited.then((code) => { if (!session) throw new Error(`${side}: the server exited (${code}) before the session ended; see ${join(dir, "server.log")}\n${readFileSync(join(dir, "server.log"), "utf8").split("\n").slice(-12).join("\n")}`); });
-  try { await Promise.race([done, died]); await server.exited; } catch (e) { server.kill("SIGKILL"); throw e; } finally { game?.destroy(); link.close(); closeSync(console_); closeSync(log); closeSync(bodies); }
+  try { await Promise.race([done, died]); await server.exited; session!.lifeMs = Number(server.resourceUsage()!.cpuTime.total) / 1e3; } catch (e) { server.kill("SIGKILL"); throw e; } finally { clearInterval(polling); game?.destroy(); link.close(); closeSync(console_); closeSync(log); closeSync(bodies); }
   const s = readSaved(join(dir, "world"));
-  return { packets: digest.packets(), ticks: digest.ticks, ...s, families, session: session!, tickMs, input: input ?? recorded };
+  return { packets: digest.packets(), ticks: digest.ticks, ...s, families, blood, session: session!, tickMs, input: input ?? recorded };
 }
 
 // ---- what was saved ------------------------------------------------------------------------------------------------------------------------
@@ -325,12 +348,16 @@ function differences(a: Outcome, b: Outcome): string[] {
 }
 
 const table = (a: Result, b: Result, an: string, bn: string) => {
-  const row = (id: string, calls: string, x: number, y: number) => console.log(`${id.padEnd(20)} ${calls.padStart(9)} ${x.toFixed(1).padStart(11)} ${y.toFixed(1).padStart(11)} ${(x / y).toFixed(2).padStart(8)}x`);
-  console.log(`${"CPU ms".padEnd(20)} ${"calls".padStart(9)} ${an.padStart(11)} ${bn.padStart(11)} ${"speed-up".padStart(9)}`);
+  const row = (id: string, calls: string, x: number, y: number) => console.log(`${id.padEnd(28)} ${calls.padStart(9)} ${x.toFixed(1).padStart(11)} ${y.toFixed(1).padStart(11)} ${(x / y).toFixed(2).padStart(8)}x`);
+  console.log(`${"CPU ms".padEnd(28)} ${"calls".padStart(9)} ${an.padStart(11)} ${bn.padStart(11)} ${"speed-up".padStart(9)}`);
   for (const f of a.families) row(f.id, String(f.calls), f.ms, b.families.find((g) => g.id === f.id)?.ms ?? NaN);
   row("server thread", `${a.session.ticks} t`, a.session.serverMs, b.session.serverMs);
   row("network threads", "", a.session.networkMs, b.session.networkMs);
-  row("whole process", "", a.session.processMs, b.session.processMs); // with garbage collection, compiling and the drop-in's own threads
+  for (const k of new Set([...Object.keys(a.session.threads), ...Object.keys(b.session.threads)])) if (!/^(server|network) thread/.test(k)) row(k, "", a.session.threads[k] ?? 0, b.session.threads[k] ?? 0);
+  row("WHOLE PROCESS", "", a.session.processMs, b.session.processMs);
+  for (const k of new Set([...Object.keys(a.session.startThreads), ...Object.keys(b.session.startThreads)])) row(`start: ${k}`, "", a.session.startThreads[k] ?? 0, b.session.startThreads[k] ?? 0);
+  row("START, before joining", "", a.session.startMs, b.session.startMs);
+  row("launch to exit", "", a.session.lifeMs, b.session.lifeMs);
   row("wall clock", "", a.session.wallMs, b.session.wallMs);
 };
 
@@ -342,12 +369,9 @@ const outcome = (): Outcome => JSON.parse(gunzipSync(readFileSync(join(RECORDING
 interface Engine { id: string; state: string; calls: number; verified: number; mismatches: number; stockFallbacks: number }
 const engines = (side: string): Engine[] => JSON.parse(readFileSync(join(CACHE, side, "mc-hyper", "manifest.json"), "utf8")).shadow;
 
-/** Named here, not read from the run: an engine that never started, or a family nobody timed, must count as failed. */
-const ENGINES = ["chunk-load", "chunk-save", "deflate", "entity-tracking", "inflate", "lighting.increase", "nbt-load", "nbt-save", "worldgen-chunks.climate-search", "worldgen-chunks.terrain"];
+/** What must have run in Blood, and the library's entry point that does it. The harness counts the entries; what the drop-in says about itself scores nothing. */
+const BLOOD: Record<string, string> = { terrain: "TerrainNative.blocks", biomes: "ClimateTreeNative.search", lighting: "LightNative.increases", "packet-and-chunk-compression": "Native.compress", "packet-and-chunk-decompression": "Native.decompress" };
 const FAMILIES = ["packet-compress", "packet-decompress", "entity-tracking", "chunk-load", "chunk-save", "lighting", "terrain", "biomes"];
-
-/** One run repeats to about 10%: with tracking switched off its row still read 0.93x, and biomes ranged from 0.88x to 1.08x. Less is not a gain. */
-const MEASURABLE = 1.1;
 
 interface Score { at: string; load: number; plain: Result; dropin: Result; engines: Engine[]; plainDiffers: string[]; dropinDiffers: string[] }
 
@@ -358,19 +382,25 @@ function scoreKey(): string {
   return sha(files.map((f) => `${f} ${sha(readFileSync(join(ROOT, f)))}`).join("\n") + ["MCHYPER_JAR", "MCHYPER_SESSION_OPTIONS", "MCHYPER_SESSION_JAVA"].map((v) => process.env[v] ?? "").join("\0"));
 }
 
-function features(s: Score): { id: string; pass: boolean }[] {
-  const want = outcome(), out: { id: string; pass: boolean }[] = [{ id: "control.plain-java-repeats-the-recording", pass: s.plainDiffers.length === 0 }];
-  for (const [k, p] of Object.entries(want.packets)) out.push({ id: `packets.${k}`, pass: s.dropin.packets[k]?.hash === p.hash });
-  for (const [k, p] of Object.entries(want.saved)) out.push({ id: `saved.${k}`, pass: s.dropin.saved[k]?.hash === p.hash });
-  out.push({ id: "outcome.nothing-else-differs", pass: s.dropinDiffers.length === 0 });
-  for (const id of ENGINES) out.push({ id: `engine.${id}`, pass: s.engines.some((e) => e.id === id && e.state === "active" && e.calls > 0 && e.mismatches === 0) });
-  const ms = (r: Result, id: string) => r.families.find((f) => f.id === id)?.ms ?? 0;
-  const faster = (id: string, plain: number, dropin: number) => out.push({ id: `faster.${id}`, pass: dropin > 0 && plain / dropin >= MEASURABLE });
-  for (const id of FAMILIES) faster(id, ms(s.plain, id), ms(s.dropin, id));
-  faster("server-thread", s.plain.session.serverMs, s.dropin.session.serverMs);
-  faster("network-threads", s.plain.session.networkMs, s.dropin.session.networkMs);
-  faster("whole-process", s.plain.session.processMs, s.dropin.session.processMs);
-  return out;
+/** Same outcome as plain Java, or not. It is a gate and worth no points: a drop-in that does nothing passes it. */
+function gate(s: Score): { pass: boolean; why: string[] } {
+  const why = [...s.plainDiffers.map((d) => `plain Java does not repeat the recording: ${d}`), ...s.dropinDiffers.map((d) => `drop-in: ${d}`), ...s.engines.filter((e) => e.mismatches).map((e) => `${e.id}: its own check found ${e.mismatches} wrong answers`)];
+  return { pass: why.length === 0, why };
+}
+
+/** Work the harness saw Blood do. Nothing counts when the gate fails, and a drop-in that does nothing gets 0. */
+const features = (s: Score): { id: string; pass: boolean }[] => Object.entries(BLOOD).map(([id, entry]) => ({ id: `blood-ran.${id}`, pass: gate(s).pass && (s.dropin.blood[entry] ?? 0) > 0 }));
+
+/** The real ratios against plain Java, never a pass or a fail: the whole process first, then what it is made of. The client has no recording yet, and says so. */
+function speed(s: Score) {
+  const of = (plain: number, dropin: number) => ({ plainMs: Math.round(plain), dropinMs: Math.round(dropin), ratio: dropin > 0 ? +(plain / dropin).toFixed(3) : null });
+  const a = s.plain.session, b = s.dropin.session, ms = (r: Result, id: string) => r.families.find((f) => f.id === id)?.ms ?? 0;
+  return {
+    unit: "CPU ms, one run, both sides at the same time", pack: `${Object.keys(pack().mods).length} of ATM10's mods, not the full pack`,
+    server: { wholeProcess: of(a.processMs, b.processMs), launchToExit: of(a.lifeMs, b.lifeMs), beforeJoining: of(a.startMs, b.startMs), serverThread: of(a.serverMs, b.serverMs), networkThreads: of(a.networkMs, b.networkMs),
+      threads: Object.fromEntries(Object.keys({ ...a.threads, ...b.threads }).map((k) => [k, of(a.threads[k] ?? 0, b.threads[k] ?? 0)])), families: Object.fromEntries(FAMILIES.map((id) => [id, of(ms(s.plain, id), ms(s.dropin, id))])) },
+    familiesNote: "CPU of the calling thread inside the game's method; work moved to other threads shows only in wholeProcess", client: null, notMeasured: ["client", "a server on its normal threads", "full pack", "Windows", "Fabric and Forge", "other versions"],
+  };
 }
 
 /** The jar under test: built from this checkout, unless MCHYPER_JAR names another. */
@@ -408,7 +438,7 @@ if (cmd === "record") {
         return [r, differences(outcome(), r)];
       } catch (e: any) {
         broke = true;
-        return [{ packets: {}, ticks: [], saved: {}, savedEach: {}, families: [], tickMs: [], session: { ticks: 0, serverMs: 0, networkMs: 0, wallMs: 0, processMs: 0, bytes: 0 } }, [`did not finish: ${e.message}`]];
+        return [{ packets: {}, ticks: [], saved: {}, savedEach: {}, families: [], blood: {}, tickMs: [], session: { ticks: 0, serverMs: 0, networkMs: 0, wallMs: 0, processMs: 0, bytes: 0, startMs: 0, lifeMs: 0, threads: {}, startThreads: {} } }, [`did not finish: ${e.message}`]];
       }
     };
     const [[plain, plainDiffers], [dropin, dropinDiffers]] = await Promise.all([side("plain"), side("dropin", jar)]);
@@ -416,19 +446,23 @@ if (cmd === "record") {
     mkdirSync(join(CACHE, "scores"), { recursive: true });
     if (!broke) writeFileSync(kept, JSON.stringify(s)); // a crash may be the machine's: measure again next time
   }
-  const all = features(s), matched = all.filter((f) => f.pass).length;
+  const same = gate(s), all = features(s), matched = all.filter((f) => f.pass).length;
   say(`measured ${s.at} on ${cpus().length} threads at load ${s.load.toFixed(1)}, both sides at the same time`);
-  if (json) console.log(JSON.stringify({ product: "Hyper MC drop-in", matched, total: all.length, features: all }));
+  if (json) console.log(JSON.stringify({ product: "Hyper MC drop-in", gate: same, matched, total: all.length, features: all, speed: speed(s) }));
   else {
     const n = (r: Result) => Object.values(r.packets).reduce((k, p) => k + p.n, 0);
     console.log(`plain Java against the recording: ${s.plainDiffers.join("; ") || `identical, ${n(s.plain)} packets and ${Object.keys(s.plain.savedEach).length} saved records`}`);
     console.log(`drop-in against the recording:    ${s.dropinDiffers.join("; ") || `identical, ${n(s.dropin)} packets and ${Object.keys(s.dropin.savedEach).length} saved records`}\n`);
     table(s.plain, s.dropin, "plain Java", "drop-in");
-    console.log(`\n${"engine".padEnd(34)} ${"calls".padStart(9)} ${"compared".padStart(9)} ${"wrong".padStart(6)} ${"left to the game".padStart(17)}`);
+    console.log(`\n${"what the drop-in says itself".padEnd(34)} ${"calls".padStart(9)} ${"compared".padStart(9)} ${"wrong".padStart(6)} ${"left to the game".padStart(17)}`);
     for (const e of s.engines) console.log(`${e.id.padEnd(34)} ${String(e.calls).padStart(9)} ${String(e.verified).padStart(9)} ${String(e.mismatches).padStart(6)} ${String(e.stockFallbacks).padStart(17)}`);
-    console.log(`\n${matched} of ${all.length} features pass${matched < all.length ? `; not: ${all.filter((f) => !f.pass).map((f) => f.id).join(", ")}` : ""}`);
+    const w = speed(s).server.wholeProcess;
+    console.log(`\nspeed, whole server process: ${w.ratio}x plain Java (${w.plainMs} -> ${w.dropinMs} CPU ms). Client: not measured.`);
+    console.log(`same outcome as plain Java: ${same.pass ? "PASS" : `FAIL\n  ${same.why.join("\n  ")}`}`);
+    console.log(`work the harness saw Blood do: ${matched} of ${all.length}${matched < all.length ? `; not: ${all.filter((f) => !f.pass).map((f) => f.id).join(", ")}` : ""}`);
+    for (const [k, n] of Object.entries(s.dropin.blood)) console.log(`  ${k.padEnd(28)} ${String(n).padStart(9)} calls`);
   }
-  if (!json && matched < all.length) process.exitCode = 1;
+  if (!same.pass || matched < all.length) process.exitCode = 1;
 } else if (cmd === "channels") {
   // Which network channels a real client of this pack would declare: asked once of the running server, kept in channels.json.
   const dir = serverFolder("channels"), port = await freePort(), log = openSync(join(dir, "server.log"), "w"), text = () => readFileSync(join(dir, "server.log"), "utf8");
