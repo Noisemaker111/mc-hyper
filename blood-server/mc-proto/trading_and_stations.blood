@@ -135,9 +135,27 @@ priv fn refresh_merchant_output(mut conn: ConnState, host: WorldHost) {
     }
 }
 
+/// The villager says yes to a payment that buys something and no to one that does not.
+///
+/// @derived net/minecraft/world/entity/npc/AbstractVillager.notifyTradeUpdated
+priv fn answer_payment(conn: ConnState, mut host: WorldHost) {
+    if conn.station_slots[0].is_empty() && conn.station_slots[1].is_empty() { return }
+    let eid: i32 = conn.open_merchant_eid
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    let .Some(v) = host.mech.villagers.remove(eid) else { return }
+    let speaks: bool = host.world_age >= v.quiet_until
+    if speaks { v.quiet_until = host.world_age + TRADE_QUIET_TICKS }
+    host.mech.villagers.insert(eid, move v)
+    if !speaks { return }
+    let mv = host.mobs.mobs.view_of()
+    let at: (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let said: str = if conn.station_slots[2].is_empty() { "entity.villager.no" } else { "entity.villager.yes" }
+    note_sound(mut host, DIM_OVERWORLD, at, sound_id(said), SOURCE_NEUTRAL, (1.0f32, 1.0f32), 0)
+}
+
 /// Handles `SelectTradeC2S (0x2D)`: returns existing merchant inputs to player inventory,
 /// pulls matching payment stacks into slots `0..2`, computes output slot `2`, and syncs.
-pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, host: WorldHost) {
+pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, mut host: WorldHost) {
     if conn.open_window_id == 0u8 || conn.open_container_kind != CONTAINER_MERCHANT {
         return
     }
@@ -184,6 +202,7 @@ pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, host: WorldHos
         }
         refresh_merchant_output(mut conn, host)
     }
+    answer_payment(conn, mut host)
     sync_merchant_window(mut conn, conn.open_window_id, host.books)
 }
 
@@ -242,6 +261,7 @@ pub fn handle_merchant_container_click(
                     conn.carried.count += out_st.count
                 }
                 vt.trades[tidx].uses += 1
+                vt.quiet_until = host.world_age + TRADE_QUIET_TICKS
                 reward_trade(mut host, eid, mut vt, tr.xp)
                 conn.last_merchant = eid
                 traded = true
@@ -273,6 +293,7 @@ pub fn handle_merchant_container_click(
             conn.carried = nc
         }
         refresh_merchant_output(mut conn, host)
+        answer_payment(conn, mut host)
         sync_merchant_window(mut conn, pkt.window_id, host.books)
         return
     }
