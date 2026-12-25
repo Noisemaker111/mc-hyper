@@ -169,7 +169,8 @@ pub fn public_methods(classes: [LoadedClass], index: Map<str, u32>, cname: str) 
     let seen: Set<str> = Set.new()
     let interfaces: Vec<str> = []
     let is_interface = false
-    let cur_opt = find_loaded_class_idx(index, cname)
+    // An array's members are `Object`'s.
+    let cur_opt = find_loaded_class_idx(index, if cname.starts_with("[") { "java/lang/Object" } else { cname })
     if cur_opt is .Some(cid) { is_interface = (classes[cid].access_flags & ACC_INTERFACE) != 0u16 }
     while cur_opt is .Some(cid) {
         for i in 0u64..classes[cid].methods.len() {
@@ -184,7 +185,8 @@ pub fn public_methods(classes: [LoadedClass], index: Map<str, u32>, cname: str) 
         for iname in classes[cid].interface_names.view_of() { interfaces.push(iname.clone()) }
         cur_opt = match classes[cid].super_id {
             .Some(sid) => if is_interface { .None } else { .Some(sid.to_u64()) }
-            .None => .None
+            // A class directly under `Object` or `Record` can be linked without a parent index.
+            .None => if is_interface || classes[cid].super_name.is_empty() { .None } else { find_loaded_class_idx(index, classes[cid].super_name) }
         }
     }
     let at = 0u64
@@ -285,7 +287,8 @@ pub fn try_jdk_reflect_class_ext(
         let is_boot = is_primitive_class_name(cname)
             || cname.starts_with("java/")
             || cname.starts_with("javax/")
-            || cname.starts_with("jdk/")
+            // `jdk/proxy1/$$Proxy0` is generated into the loader that asked for the proxy.
+            || (cname.starts_with("jdk/") && !cname.starts_with("jdk/proxy"))
             || cname.starts_with("sun/")
             || cname.starts_with("[")
         if is_boot || state.app_class_loader_ref == 0u32 {
@@ -594,16 +597,24 @@ pub fn try_jdk_reflect_member_ext(
                         let pds = parse_method_param_descs(rm_desc)
                         let pnames: Vec<str> = Vec.with_capacity(pds.len())
                         for pd in pds.view_of() {
-                            pnames.push(format_java_class_name(field_desc_to_class_name(pd)))
+                            pnames.push(format_java_type_name(field_desc_to_class_name(pd)))
                         }
                         let plist = std.text.join(pnames, ",")
                         let owner_j = format_java_class_name(rm_owner)
-                        let s = if rm_name == "<init>" {
+                        let thrown: Vec<str> = []
+                        if find_loaded_class_idx(state.class_map, rm_owner) is .Some(cid) {
+                            if classes[cid].reflect.members.get_view("${rm_name}${rm_desc}") is .Some(attrs) {
+                                for ex in attrs.exceptions.view_of() { thrown.push(format_java_class_name(field_desc_to_class_name(ex))) }
+                            }
+                        }
+                        let throws = if thrown.len() == 0u64 { "" } else { " throws ${std.text.join(thrown, ",")}" }
+                        let head = if rm_name == "<init>" {
                             if mods.is_empty() { "${owner_j}(${plist})" } else { "${mods} ${owner_j}(${plist})" }
                         } else {
-                            let rname = format_java_class_name(field_desc_to_class_name(parse_method_return_desc(rm_desc)))
+                            let rname = format_java_type_name(field_desc_to_class_name(parse_method_return_desc(rm_desc)))
                             if mods.is_empty() { "${rname} ${owner_j}.${rm_name}(${plist})" } else { "${mods} ${rname} ${owner_j}.${rm_name}(${plist})" }
                         }
+                        let s = "$head$throws"
                         return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
                     }
                     if name == "equals" && desc == "(Ljava/lang/Object;)Z" && args.len() >= 2u64 {

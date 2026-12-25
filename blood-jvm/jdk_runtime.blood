@@ -53,7 +53,15 @@ priv fn class_protection_domain(
         let url = invoke_receiver_dispatch(mut vm, "toURL", "()Ljava/net/URL;", [uri], sp, next_local_base)? ?? jval_null()
         source = construct_real(mut vm, "java/security/CodeSource", "(Ljava/net/URL;[Ljava/security/cert/Certificate;)V", [url, jval_null()], sp, next_local_base)?
     }
-    let domain = construct_real(mut vm, "java/security/ProtectionDomain", "(Ljava/security/CodeSource;Ljava/security/PermissionCollection;)V", [.Ref { id: source }, jval_null()], sp, next_local_base)?
+    // A JDK class's domain grants everything; code prints and queries these permissions.
+    let permissions = jval_null()
+    if archive == 0xffff_ffffu32 {
+        let all = construct_real(mut vm, "java/security/AllPermission", "()V", [], sp, next_local_base)?
+        let granted = construct_real(mut vm, "java/security/Permissions", "()V", [], sp, next_local_base)?
+        let _added = invoke_receiver_dispatch(mut vm, "add", "(Ljava/security/Permission;)V", [.Ref { id: granted }, .Ref { id: all }], sp, next_local_base)?
+        permissions = .Ref { id: granted }
+    }
+    let domain = construct_real(mut vm, "java/security/ProtectionDomain", "(Ljava/security/CodeSource;Ljava/security/PermissionCollection;)V", [.Ref { id: source }, permissions], sp, next_local_base)?
     vm.state.protection_domains.insert(archive, domain)
     domain
 }

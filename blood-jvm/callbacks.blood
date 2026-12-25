@@ -209,7 +209,8 @@ priv fn try_callback_host_native_c(
                 let is_boot = is_primitive_class_name(cn)
                     || cn.starts_with("java/")
                     || cn.starts_with("javax/")
-                    || cn.starts_with("jdk/")
+                    // `jdk/proxy1/$$Proxy0` is generated into the loader that asked for the proxy.
+                    || (cn.starts_with("jdk/") && !cn.starts_with("jdk/proxy"))
                     || cn.starts_with("sun/")
                     || cn.starts_with("[")
                 if is_boot {
@@ -461,6 +462,8 @@ priv fn try_callback_host_native_d(
             }
             let pkg_slash = match last_s { .Some(p) => cname[0u64..p].clone(), .None => "" }
             let pkg_dot = pkg_slash.replace("/", ".")
+            // `Package.getAnnotation` finds `package-info` through the package's module.
+            let module = invoke_receiver_dispatch(mut vm, "getModule", "()Ljava/lang/Module;", [call_args[0u64]], sp + call_args.len(), next_local_base)? ?? jval_null()
             let mf = vm.classpath.read_class_manifest_attrs(cname)
             let pkg_cid = vm.ensure_class_loaded("java/lang/Package")?
             let vi_cid = vm.ensure_class_loaded("java/lang/Package$$VersionInfo")?
@@ -504,6 +507,9 @@ priv fn try_callback_host_native_d(
             }
             if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("versionInfo") is .Some(vslot) {
                 vm.state.heap.instances[p_idx].fields[vslot] = .Ref { id: vi_ref }
+            }
+            if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("module") is .Some(mslot) {
+                vm.state.heap.instances[p_idx].fields[mslot] = module
             }
             return .Some(.Some(.Ref { id: pkg_ref }))
         }

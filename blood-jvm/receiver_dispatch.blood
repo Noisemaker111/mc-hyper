@@ -99,6 +99,16 @@ priv fn invoke_receiver_dispatch_body(
     }
 }
 
+/// What the generic casts in `Optional.flatMap`, `or` and `orElseThrow` do with a callback's answer:
+/// null is a `NullPointerException`, another type a `ClassCastException`.
+/// @derived java/util/Optional.flatMap
+priv fn required_instance(mut vm: Vm, got: JvmVal, target: str, pc: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let r = jval_as_ref(got)?
+    if r == 0u32 { fail .NullPointer { pc } }
+    if !instance_of(mut vm, r, target)? { fail host_throw(mut vm.state.heap, "java/lang/ClassCastException", target.replace("/", ".")) }
+    got
+}
+
 /// @derived java/util/Optional
 /// Higher-order `java/util/Optional` lambda-dispatching methods (`ifPresent`,
 /// `ifPresentOrElse`, `map`, `flatMap`, `filter`, `or`, `orElseGet`, `orElseThrow(Supplier)`).
@@ -157,7 +167,7 @@ priv fn try_optional_callback_native(
         }
         let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
         let mapped = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-        return .Some(.Some(mapped))
+        return .Some(.Some(required_instance(mut vm, mapped, "java/util/Optional", pc)?))
     }
     if mname == "filter" && mdesc == "(Ljava/util/function/Predicate;)Ljava/util/Optional;" {
         vm.state.native_calls += 1u64
@@ -178,7 +188,7 @@ priv fn try_optional_callback_native(
         }
         let cb_args: Vec<JvmVal> = [call_args[1u64]]
         let res = invoke_receiver_dispatch(mut vm, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-        return .Some(.Some(res))
+        return .Some(.Some(required_instance(mut vm, res, "java/util/Optional", pc)?))
     }
     if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
         vm.state.native_calls += 1u64
@@ -201,6 +211,7 @@ priv fn try_optional_callback_native(
             let npe = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "Optional.orElseThrow supplier returned null")
             fail .UncaughtException { ref_id: npe, pc }
         }
+        let _thrown = required_instance(mut vm, ex_val, "java/lang/Throwable", pc)?
         fail .UncaughtException { ref_id: ex_ref, pc }
     }
     .None

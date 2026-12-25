@@ -44,6 +44,11 @@ const answers = (out: string, into: Map<number, string>) => {
 const expected = new Map<number, string>();
 writeFileSync(join(work, "from.txt"), "0");
 answers(must([`${jdk}/bin/java`, "-Dstdout.encoding=UTF-8", "-cp", "pack/server.jar", "JdkDiff"]), expected);
+// Java's immutable sets iterate in a different order every run: an answer Java does not repeat cannot be compared.
+const again = new Map<number, string>();
+answers(must([`${jdk}/bin/java`, "-Dstdout.encoding=UTF-8", "-cp", "pack/server.jar", "JdkDiff"]), again);
+const unstable = [...expected].filter(([i, java]) => again.get(i) !== java).map(([i]) => i);
+for (const i of unstable) expected.delete(i);
 
 const got = new Map<number, string>();
 const started = Date.now();
@@ -75,9 +80,15 @@ for (let i = 0; i < from; i++) {
   const entry = wrong.get(method) ?? wrong.set(method, { mods: mods.get(method) ?? 0, cases: [] }).get(method)!;
   entry.cases.push({ variant, java, blood: blood ?? "(no answer)" });
 }
+// JDKDIFF_SHOW=<part of a method name>: print where each of its answers first differs.
+if (process.env.JDKDIFF_SHOW) for (const [method, w] of wrong) if (method.includes(process.env.JDKDIFF_SHOW)) for (const c of w.cases) {
+  let at = 0;
+  while (c.java[at] === c.blood[at]) at++;
+  console.log(`${method} ${c.variant} @${at}\n  java  ${c.java.slice(Math.max(0, at - 80), at + 160)}\n  blood ${c.blood.slice(Math.max(0, at - 80), at + 160)}`);
+}
 const ranked = [...wrong].sort((a, b) => b[1].mods - a[1].mods || a[0].localeCompare(b[0]));
 const stopped = ranked.filter(([, w]) => w.cases.some((c) => c.blood.startsWith("VM STOPPED")));
-const clip = (s: string) => (s.length > 120 ? `${s.slice(0, 117)}...` : s).replaceAll("`", "'");
+const clip = (answer: string, s = answer.replaceAll(homedir(), "~")) => (s.length > 120 ? `${s.slice(0, 117)}...` : s).replaceAll("`", "'");
 writeFileSync(join(root, "docs/jdk-diff.md"), [
   "# Where blood-jvm answers a JDK call differently from Java",
   "",
@@ -85,6 +96,7 @@ writeFileSync(join(root, "docs/jdk-diff.md"), [
   "",
   `${from} of ${names.length} calls compared (${new Set(names.map((n) => n.slice(0, n.lastIndexOf(" #")))).size} methods from \`mod-calls.json\` and the written cases in \`tools/probe/jdk-cases.txt\`):`,
   `**${ranked.length} methods answer differently**, ${stopped.length} of them stop the VM. Ranked by the number of mods that name the method.`,
+  `${unstable.length} calls are left out because Java itself answers them differently from run to run.`,
   "",
   ...ranked.map(([method, w], i) => `${i + 1}. \`${method}\` — ${w.mods} mods; ${w.cases.length} case(s), e.g. ${w.cases[0].variant}: Java \`${clip(w.cases[0].java)}\`, blood-jvm \`${clip(w.cases[0].blood)}\``),
   "",
