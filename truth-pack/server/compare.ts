@@ -93,6 +93,7 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
   const by = new Map<string, { wrong: string[]; asks: string[] }>(), of: string[][] = expected.map(() => []);
   const claimed = new Set<Happening>();
   const say = (value: string | null) => (value === null ? "" : ` = ${value}`);
+  const had = (last: string | null | undefined, wanted: string | null) => (last === undefined ? "nothing" : same(wanted, last) ? "already, before this step" : last);
   // Demands in the order of their moments, so that each takes the first of ours that will do.
   const all = expected.flatMap((step, i) => step.must.map((demand) => ({ step, i, demand })));
   for (const { step, i, demand: [facet, key, value, lo, hi, least = 1, most = 1] } of all) {
@@ -109,7 +110,7 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
     const near = free.filter((h) => h.at > step.from - GRACE && h.at <= step.to + GRACE)[0];
     f.wrong.push(due.length ? `${key}: stock ${least} times, ours ${due.length}`
       : near ? `${key}${say(value)}: stock ${lo} to ${hi} ms into the step, ours ${near.at - step.from}`
-      : value === null ? `missing: ${key}` : `${key}: stock ${value}, ours ${mine.findLast((h) => h.at <= step.to + TICKS)?.value ?? "nothing"}`);
+      : value === null ? `missing: ${key}` : `${key}: stock ${value}, ours ${had(mine.findLast((h) => h.at <= step.to + TICKS)?.value, value)}`);
   }
   for (const [key, mine] of ours.happened) for (const h of mine) {
     if (claimed.has(h)) continue;
@@ -155,6 +156,32 @@ export function strolls(round: string, expected: [string, number, number][], our
     if (n < lo || n > hi) wrong.push(`${key}: stock ${least} to ${most}, ours ${n}`);
   }
   return [{ feature: `${round}/roaming`, matched: !wrong.length, wrong: wrong.slice(0, shown) }];
+}
+
+/** What the takes agree on, less what stock itself does not do every time: each take in turn is scored against the others,
+ * and a feature two of them fail is chance. */
+export function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, other: number) => (at: number) => number) {
+  const agreed = (takes: number[]) => agree(takes.map((t) => ({ line: new Timeline(facts[t]), marks: cut[t], on: on(t, takes[0]) })));
+  const takes = facts.map((_, t) => t), failed = new Map<string, number>();
+  for (const t of takes) {
+    const others = takes.filter((o) => o !== t), clock = on(t, others[0]);
+    for (const r of score("", agreed(others), new Timeline(facts[t].map((f) => ({ ...f, at: clock(f.at) }))))) if (!r.matched) failed.set(r.feature, (failed.get(r.feature) ?? 0) + 1);
+  }
+  return agreed(takes).map((step) => {
+    const chance = (facet: Facet) => (failed.get(nameOf("", step, facet)) ?? 0) > 1;
+    const may = new Set([...step.may, ...step.must.filter((m) => chance(m[0])).map((m) => m[1])]);
+    return { ...step, must: step.must.filter((m) => !chance(m[0])), may: [...may].sort() };
+  });
+}
+
+/** What two recordings of one script both show: another release's player, and 1.21.1's. */
+export function both(own: Expected[], other: Expected[]): Expected[] {
+  return own.map((step) => {
+    const twin = other.find((o) => o.name === step.name), theirs = new Set((twin?.must ?? []).map((m) => m[1] + "\0" + m[2]));
+    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2]));
+    const may = new Set([...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);
+    return { ...step, must, may: [...may].sort() };
+  });
 }
 
 /** Whole-view facts, one feature for each kind: every chunk's blocks, its light, a registry, the saved player. */

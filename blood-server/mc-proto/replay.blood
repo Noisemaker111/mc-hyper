@@ -15,6 +15,43 @@ priv struct ReplayEntity {
     pub kind: i32
 }
 
+/// The numbers a client's release gives the packets the replayer looks into: an `I` line's, or 1.21.1's.
+///
+/// @derived net/minecraft/network/protocol/game/GameProtocols
+@derive(Copy, Eq, Show)
+priv struct ReplayIds {
+    pub confirm: i32
+    pub alive: i32
+    pub interact: i32
+    pub attack: i32
+    pub close: i32
+    pub click: i32
+    pub button: i32
+    pub told_alive: i32
+    pub position: i32
+    pub added: i32
+    pub added_living: i32
+    pub window: i32
+    /// Where in a position its number stands, whether a click tells the state it saw, and the
+    /// length of what stands between an entity's number and its kind.
+    pub number_at: i32
+    pub click_state: i32
+    pub identity: i32
+    pub native: bool
+}
+
+priv fn replay_native_ids() -> ReplayIds {
+    ReplayIds { confirm: 0x00, alive: 0x18, interact: 0x16, attack: 255, close: 0x0f, click: 0x0e, button: 0x0d, told_alive: 0x26, position: 0x40, added: 0x01, added_living: 255, window: 0x33, number_at: 33, click_state: 1, identity: 16, native: true }
+}
+
+/// The fifteen numbers of an `I` line, in the order of the fields.
+priv fn replay_ids(rest: str) -> ReplayIds {
+    let n: Vec<i32> = []
+    for part in rest.split(" ") { n.push(replay_number(part)) }
+    if n.len() < 15u64 { return replay_native_ids() }
+    ReplayIds { confirm: n[0u64], alive: n[1u64], interact: n[2u64], attack: n[3u64], close: n[4u64], click: n[5u64], button: n[6u64], told_alive: n[7u64], position: n[8u64], added: n[9u64], added_living: n[10u64], window: n[11u64], number_at: n[12u64], click_state: n[13u64], identity: n[14u64], native: false }
+}
+
 /// What the replayer keeps between frames to answer for the recorded client.
 ///
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -36,6 +73,7 @@ priv struct ReplayClient {
     pub burst: bool
     pub burst_at: u64
     pub food: i32
+    pub ids: ReplayIds
 }
 
 /// How late the scorer lets anything be: half a second.
@@ -95,9 +133,9 @@ priv fn replay_push_hex(mut out: std.bytes.Bytes, data: [u8]) {
 }
 
 /// The entity of an add-entity body, past its uuid.
-priv fn replay_added(body: [u8]) -> Option<ReplayEntity> {
+priv fn replay_added(body: [u8], identity: i32) -> Option<ReplayEntity> {
     let .Ok((eid, at)) = (try read_varint(body, 0u64)) else { return .None }
-    let .Ok((kind, _)) = (try read_varint(body, at + 16u64)) else { return .None }
+    let .Ok((kind, _)) = (try read_varint(body, at + identity.to_i64().to_u64())) else { return .None }
     .Some(ReplayEntity { eid, kind })
 }
 
@@ -127,15 +165,18 @@ priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
     if packet.len() == 0u64 { return }
     let body = std.bytes.Bytes.with_capacity(packet.len() + 8u64)
     let id: i32 = packet[0u64].to_i32()
-    if conn.phase == ConnPhase.Play && id == 0x18 { return } // keep-alives are answered as ours arrive
-    if conn.phase == ConnPhase.Play && id == 0x00 {
-        body.push_byte(0u8)
+    let ids = client.ids
+    let playing: bool = conn.phase == ConnPhase.Play
+    if playing && id == ids.alive { return } // keep-alives are answered as ours arrive
+    if playing && id == ids.confirm && (try read_varint(packet, 1u64)) is .Ok((_, at)) {
+        body.push_byte(packet[0u64])
         write_varint(mut body, client.teleport)
-    } else if conn.phase == ConnPhase.Play && id == 0x16 && (try read_varint(packet, 1u64)) is .Ok((eid, at)) {
-        body.push_byte(0x16u8)
+        body.push_bytes(packet[at..packet.len()])
+    } else if playing && (id == ids.interact || id == ids.attack) && (try read_varint(packet, 1u64)) is .Ok((eid, at)) {
+        body.push_byte(packet[0u64])
         write_varint(mut body, replay_mapped(client, eid))
         body.push_bytes(packet[at..packet.len()])
-    } else if conn.phase == ConnPhase.Play && packet.len() > 1u64 && (id == 0x0e || (packet[1u64] != 0u8 && (id == 0x0d || id == 0x0f))) {
+    } else if playing && packet.len() > 1u64 && (id == ids.click || (packet[1u64] != 0u8 && (id == ids.button || id == ids.close))) {
         body.push_byte(packet[0u64])
         let window: i32 = packet[1u64].to_i32()
         for i in 0u64..client.recorded_windows.len() {
@@ -145,7 +186,7 @@ priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
         let past: u64 = 2u64
         // A click says it saw an old state of the window, so the server owes the whole window as it
         // stands: what the recorded client guessed a click would do is no answer.
-        if id == 0x0e && (try read_varint(packet, 2u64)) is .Ok((_, at)) {
+        if id == ids.click && ids.click_state == 1 && (try read_varint(packet, 2u64)) is .Ok((_, at)) {
             write_varint(mut body, 32767)
             past = at
         }
@@ -171,27 +212,28 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
         sent.consume(frame.consumed)
         let id: i32 = frame.packet_id
         let playing: bool = slot.conn.phase == ConnPhase.Play
-        if playing && id == 0x26 {
+        let ids = client.ids
+        if playing && id == ids.told_alive {
             let answer = std.bytes.Bytes.with_capacity(16u64)
-            answer.push_byte(0x18u8)
+            answer.push_byte(ids.alive.to_u8())
             answer.push_bytes(frame.payload.view_of())
             write_varint(mut slot.conn.rx, answer.len().to_i64().to_i32())
             slot.conn.rx.push_bytes(answer.view_of())
         }
-        if playing && id == 0x40 && (try read_varint(frame.payload.view_of(), 33u64)) is .Ok((tid, _)) { client.teleport = tid }
-        if playing && id == 0x01 && replay_added(frame.payload.view_of()) is .Some(e) { client.ours.push(e) }
-        if playing && id == 0x33 && (try read_varint(frame.payload.view_of(), 0u64)) is .Ok((wid, _)) { client.windows.push(wid) }
-        if playing && id == S2C_SET_HEALTH && (try read_f32_be(frame.payload.view_of(), 0u64)) is .Ok((health, past)) {
+        if playing && id == ids.position && (try read_varint(frame.payload.view_of(), ids.number_at.to_i64().to_u64())) is .Ok((tid, _)) { client.teleport = tid }
+        if playing && (id == ids.added || id == ids.added_living) && replay_added(frame.payload.view_of(), ids.identity) is .Some(e) { client.ours.push(e) }
+        if playing && id == ids.window && (try read_varint(frame.payload.view_of(), 0u64)) is .Ok((wid, _)) { client.windows.push(wid) }
+        if ids.native && playing && id == S2C_SET_HEALTH && (try read_f32_be(frame.payload.view_of(), 0u64)) is .Ok((health, past)) {
             if (try read_varint(frame.payload.view_of(), past)) is .Ok((food, _)) { client.food = food }
             if health < client.health { replay_hurt(mut client) }
             client.health = health
         }
-        if playing && id == S2C_LEVEL_EVENT && replay_bursts(frame.payload.view_of()) {
+        if ids.native && playing && id == S2C_LEVEL_EVENT && replay_bursts(frame.payload.view_of()) {
             client.burst = true
             client.burst_at = client.played
         }
         // A player is told of a blow its shield took by entity event 29.
-        if playing && id == S2C_ENTITY_EVENT && frame.payload.len() == 5u64 && frame.payload.view_of()[4u64] == 29u8 { replay_hurt(mut client) }
+        if ids.native && playing && id == S2C_ENTITY_EVENT && frame.payload.len() == 5u64 && frame.payload.view_of()[4u64] == 29u8 { replay_hurt(mut client) }
         out.push_str(if lane == 0u64 { "S ${tick} " } else { "Z ${tick} " })
         let head: [u8; 1] = [id.to_u8()]
         replay_push_hex(mut out, head[0u64..1u64])
@@ -208,7 +250,7 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
 /// line `G <food>` is where the first client saw its food bar fall that far and acted on it: a tick's
 /// rounding must not put the act first, so it is held back until ours has, by half a second at most. The
 /// line `B <after>` is the same for the burst of a potion it threw, seen `after` milliseconds before. A
-/// line `X` is where the second client left. The last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
+/// line `X` is where the second client left. A first line `I` gives the packet numbers of a client of another release (`ReplayIds`). The last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
 /// end as on a shutdown, so that a second trace can be played on it.
 pub fn run_replay(
     lib: refract.Library,
@@ -240,6 +282,9 @@ pub fn run_replay(
     let tick: u64 = 0u64
     let played: u64 = 0u64
     let lines = text.lines()
+    let ids = replay_native_ids()
+    // From here the scorer measures whose code runs (truth-pack/server/engines.ts).
+    std.sys.Stdio.eprintln("mchyper-blood: the replay begins")
     for li in 0u64..lines.len() {
         let line = lines[li]
         let first: u64 = line.len()
@@ -250,6 +295,10 @@ pub fn run_replay(
             }
         }
         if first + 3u64 > line.len() { continue }
+        if line.byte(first + 1u64) == 73u8 { // I
+            ids = replay_ids(line[first + 3u64..line.len()].clone())
+            continue
+        }
         let at: u64 = replay_ticks(line[0u64..first].clone())
         let kind: u8 = line.byte(first + 1u64)
         let rest = line[first + 3u64..line.len()].clone()
@@ -264,6 +313,7 @@ pub fn run_replay(
             if tick >= at { waited += 1u64 }
             step_server_tick(mut slots, mut host, 50_000_000u64, played % KEEPALIVE_INTERVAL_TICKS == 0u64)
             send_held_maps(mut slots, host.block_entities.maps)
+            let _ = pack_joins_turn(mut slots, mut host)
             played += 1u64
             if tick < end { tick += 1u64 }
             for s in 0u64..slots.len() {
@@ -278,19 +328,20 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20 })
+            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, ids: ids })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }
             let packet: Vec<u8> = replay_hex(rest)
             replay_queue(mut slots[lane].conn, clients[lane], packet.view_of())
             let _ = drive_connection(lib, mut slots, lane, local, shared, mut host, true, mut actions)
+            let _ = pack_joins_turn(mut slots, mut host)
             for s in 0u64..slots.len() { replay_drain(mut slots[s], mut clients[s], tick, s, mut out) }
         } else if kind == 83u8 || kind == 90u8 { // S, Z
             let packet: Vec<u8> = replay_hex(rest)
-            if packet.len() > 1u64 && packet[0u64] == 1u8 && replay_added(packet.view_of()[1u64..packet.len()]) is .Some(e) {
+            if packet.len() > 1u64 && (packet[0u64].to_i32() == ids.added || packet[0u64].to_i32() == ids.added_living) && replay_added(packet.view_of()[1u64..packet.len()], ids.identity) is .Some(e) {
                 clients[lane].recorded.push(e)
-            } else if packet.len() > 1u64 && packet[0u64] == 0x33u8 {
+            } else if packet.len() > 1u64 && packet[0u64].to_i32() == ids.window {
                 clients[lane].recorded_windows.push(packet[1u64].to_i32())
             }
         } else if kind == 88u8 { // X

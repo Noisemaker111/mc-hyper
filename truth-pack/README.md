@@ -4,20 +4,46 @@ What the real game did, recorded once, and the script that counts how much of it
 
 ```
 bun truth-pack/server/score.ts                   # Hyper MC server: N of M recorded features match
-bun truth-pack/server/score.ts redstone          # one round: every feature, and what differs
+bun truth-pack/server/score.ts --family redstone # the builder's quick check: one round (or a few, a,b,c) and what differs
+bun truth-pack/server/score.ts --family plugins  # the same for a whole family: vanilla, clients, versions, plugins
 bun truth-pack/server/score.ts craft/place-chest # one feature
-bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total and every feature's pass
+bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, every feature's pass and family
+bun truth-pack/server/score.ts --door-two        # Hyper MC door two: the same for servers with mods, and whose code ran
 ```
 
-Seconds, with no game, no client and no Java. It needs `bun`, `blood`, `unzip` and `xz`; the first run on a machine fetches Mojang's 1.21.1 server jar (for its data files, checked by hash) and compiles the server from nothing, a minute or two. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache.
+No game and no client runs, and no Java but the class files door two's mods need. It needs `bun`, `blood`, `unzip`, `xz` and `curl`; the first run on a machine fetches the servers, mods and plugins it plays on (each checked by hash), lets their own installers unpack them, and compiles the server from nothing, some minutes. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache.
 
-**The pack is still too small to report a percentage from.** It is one version, no mods or plugins, scripted play on quiet worlds, and it has no part builders cannot see. See [what is missing](#what-is-missing).
+**The pack is still too small to report a percentage from.** It is scripted play on quiet worlds, and it has no part builders cannot see. See [what is missing](#what-is-missing).
+
+## What is in it
+
+| Family | Recorded on | Features | Matched when added, 2026-12-25 |
+|---|---|---|---|
+| Vanilla 1.21.1 | 32 rounds with Mojang's own client code | 931 | 867 to 881, by the server's version that day |
+| Clients of other releases, joining a 1.21.1 server | 1.8.9, 1.12.2, 1.16.5, 1.18.2, 1.20.1, 1.21.4, 1.21.11, 26.4.1 | 210 | 33 |
+| Servers of other releases | the same eight, and 1.21.1 | 459 | 14, all on 1.21.1: the server refuses the other releases' folders |
+| Plugins | Paper 1.21.1 with 15 plugins | 52 | 3 |
+| Mods (door two, its own product and number) | Fabric 1.21.1 with 7 mods and with 9 and what they need, NeoForge 1.21.1 with 9 and what they need | 249 | no score yet, see below |
+
+A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The vanilla number moves by a few from run to run, because the server rolls dice of its own; `door` calls a feature lost only when it fails three times.
+
+The rounds of the last four families (`server/wide.ts`) are played by our own packet player (`server/player.ts`), not by Mojang's client, because no one client speaks to all of them. They walk through every block, item and mob the server registers, a chest, a furnace, digging, fighting, hunger, death, commands and chat, or every mod's content, or every plugin's commands, and then the same world after a restart. What a client of another release is asked for is what that release and 1.21.1 both show their own clients.
+
+## Door two
+
+The rounds with mods are door two's score, and count nowhere else. The number of matches says nothing of whose code produced them, so the scorer also measures that, from outside: while a recording is played it stops the server 200 times a second and reads each running thread's stack (`server/engines.ts`). A sample is the Blood server's only if neither compiled Java nor the Blood JVM is anywhere on that stack. Compiled Java is Mojang's classes, the mods and Java's own library together. The time a pack takes to start is not in it.
+
+**There is no door two score yet.** NeoForge packs are refused, the larger Fabric pack stops in a mod's start code, and the small one takes longer than the scorer's four minutes to install and start on the busy build machine. One earlier build of the server got through the small pack's first session: 44% of processor time in the Blood server, 9% in compiled Java and 47% in the Blood JVM on its behalf (572 samples). `door` does not run this score.
+
+The compiled mods are kept between runs in `~/.cache/mc-hyper/truth/installed`, as a host keeps them, and compiled again when the weaver or compiler changes. That folder is the builders' own, so on this point the scorer takes their word.
 
 ## For builders
 
-Pick failing features, change the server, run the round again. You cannot change what is here:
+Pick failing features, change the server, and run their rounds with `--family`. That check builds in your own checkout, so no other builder's build holds it up, and it plays the same server again without building it. With three builders at once, each with a fresh edit, on a machine at load 24, it took 11 to 12 s where the shared build took 16 to 32 s (2026-12-25); with nothing to build it takes 2 to 4 s. The first build in a new checkout takes about 50 s, once. It is not the score: a total for a part does not add up with others, because the same feature asked for in two rounds counts once in the full score.
 
-- `truth-pack/**`, `blood-server/mc-proto/replay.blood` (the driver that plays recordings into the server) and the `truthPack` block of `door.json` are locked. `door` refuses a commit that touches them unless `server/MANIFEST` lists every locked file's hash and carries the recorder's signature.
+You cannot change what is here:
+
+- `truth-pack/**`, `blood-server/mc-proto/replay.blood` (the driver that plays recordings into the server), the drop-in's [recorded session](../agent/session/README.md) and the `truthPack` block of `door.json` are locked. `door` refuses a commit that touches them unless `server/MANIFEST` lists every locked file's hash and carries the recorder's signature.
 - `door` scores every commit that touches the Blood packages beside trunk itself. If one feature trunk matches is lost, the commit is refused, even if the total went up.
 
 A recording that looks wrong is for the recorder: say so, do not work around it.
@@ -53,12 +79,15 @@ Where the recorded client waited for a blow, the replay waits for yours, as long
 
 ## What is missing
 
-- **Scope:** other versions, Fabric, NeoForge, Forge, plugins, real logins with Mojang accounts, more than two players, other seeds, and worlds with random ticks, mob spawning and weather on. Most rounds start from region files stock made.
+- **Forge:** its rounds are written and its world is made, but a take of a Forge server does not fit in the recording machine's five-minute limit. Quilt and Spigot have no rounds.
+- **Real play:** logins with Mojang accounts, Mojang's client on anything but 1.21.1, more than two players, other seeds, and worlds with random ticks, mob spawning and weather on. Most rounds start from region files stock made.
 - **A held-out part:** builders can read every recording here.
 - **A signing key builders cannot reach:** see below.
 
 ## For the recorder
 
 `server/record.ts` is the one thing that boots the real server. It keeps every packet of every take in `~/truth-recordings/hyper-server`, which is not a cache: nothing can make it again, and the pack holds each file's hash. `record.ts <round> 7` adds takes until there are seven; `record.ts derive` reads the facts from them again without the game. A pack file is only ever written by `derive`, never by hand. If a script changes, put its old takes away and record it afresh.
+
+`server/record-any.ts` does the same for the other families: `record-any.ts <round> 5` boots that round's real server five times, `derive` reads the kept traces again, and `pin` chooses the exact files of every server (`server/stacks.json`). Its traces are in `~/truth-recordings/hyper-server-wide`.
 
 `record.ts sign` has the key on the recording machine sign the list of locked files; each signature is logged there. **This does not yet keep builders out.** The key is readable by root only, but builders' accounts on the recording machine, and the build box and PC that reach it over SSH, can all become root there. It holds only once the key is made anew on a machine where no builder's account can become root. The compiler and its store also belong to the account that builds, so the scorer cannot vouch for them against that account.

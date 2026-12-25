@@ -11,6 +11,7 @@ import { deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib";
 import type { Expected, Light, Mark } from "./compare.ts";
 import type { Frame } from "./facts.ts";
 import type { Round } from "./rounds.ts";
+import type { Learned } from "./seen.ts";
 
 export const HERE = import.meta.dir;
 export const PACK = join(HERE, "pack");
@@ -22,8 +23,12 @@ export type Session = { input: string; asked: string[]; steps: Expected[][]; roa
 /** `raw` is the hash of each kept trace the round was read from. */
 export type Recorded = { takes: number; raw: [string, string][]; sessions: Session[]; saved: [string, string][] };
 
+/** A round of wide.ts: only what the player was shown, no registries or saved files. */
+export type WideRecorded = { takes: number; raw: [string, string][]; sessions: { input: string; steps: Expected[] }[]; learned?: Learned };
+
 export const save = (name: string, value: unknown) => writeFileSync(join(PACK, `${name}.json.gz`), gzipSync(JSON.stringify(value), { level: 9 }));
 export const load = <T>(name: string): T => JSON.parse(gunzipSync(readFileSync(join(PACK, `${name}.json.gz`))).toString());
+export const recordedWide = () => readdirSync(PACK).filter((n) => n.startsWith("wide-")).map((n) => n.slice(5, -8)).sort();
 export const recorded = () => readdirSync(PACK).filter((n) => n.startsWith("round-")).map((n) => n.slice(6, -8)).sort();
 
 export type Line = { at: number; kind: string; rest: string };
@@ -42,10 +47,10 @@ export function frames(all: Line[], lane: number): Frame[] {
 
 /** Puts moments of one take on the clock of another: the client never presses a key at quite the same moment, so time is
  * counted from the last thing it did, or, where it did not do as many things in a step, from the last command or the step's start. */
-export function onClockOf(take: { all: Line[]; marks: Mark[] }, other: { all: Line[]; marks: Mark[] }, lane: number): (at: number) => number {
+export function onClockOf(take: { all: Line[]; marks: Mark[] }, other: { all: Line[]; marks: Mark[] }, lane: number, alive = "18"): (at: number) => number {
   const acts = (t: typeof take, i: number, kinds: string) => t.all.filter((l) => kinds.includes(l.kind) && l.at > t.marks[i].from && l.at <= t.marks[i].to
     // A keep-alive answers the server's own clock.
-    && !(l.kind !== "R" && l.rest.startsWith("18"))).map((l) => l.at);
+    && !(l.kind !== "R" && l.rest.startsWith(alive))).map((l) => l.at);
   const from: [number, number][] = [];
   take.marks.forEach((m, i) => {
     from.push([m.from, other.marks[i].from]);

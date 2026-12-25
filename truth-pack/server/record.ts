@@ -11,8 +11,8 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { agree, agreeLight, GRACE, lightsOf, nameOf, score, Timeline, type Light, type Mark } from "./compare.ts";
-import { WHOLE, type Fact, type Facet, observe, saved, unordered, type Names } from "./facts.ts";
+import { agreeLight, GRACE, lightsOf, reliable, type Light } from "./compare.ts";
+import { WHOLE, observe, saved, unordered, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, RAW, type Line, type Recorded, frames, lines, load, marks, onClockOf, placeWorld, save, stockFolder } from "./pack.ts";
 import { PLAYERS, PROPERTIES, ROUNDS } from "./rounds.ts";
 import { wireFacts } from "./socket.ts";
@@ -223,22 +223,6 @@ function input(all: Line[]): string {
     return [];
   });
   return [...played, `${all.at(-1)!.at + GRACE} E end`].join("\n");
-}
-
-/** What the takes agree on, less what stock itself does not do every time: each take in turn is scored against the others,
- * and a feature two of them fail is chance. */
-function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, other: number) => (at: number) => number) {
-  const agreed = (takes: number[]) => agree(takes.map((t) => ({ line: new Timeline(facts[t]), marks: cut[t], on: on(t, takes[0]) })));
-  const takes = facts.map((_, t) => t), failed = new Map<string, number>();
-  for (const t of takes) {
-    const others = takes.filter((o) => o !== t), clock = on(t, others[0]);
-    for (const r of score("", agreed(others), new Timeline(facts[t].map((f) => ({ ...f, at: clock(f.at) }))))) if (!r.matched) failed.set(r.feature, (failed.get(r.feature) ?? 0) + 1);
-  }
-  return agreed(takes).map((step) => {
-    const chance = (facet: Facet) => (failed.get(nameOf("", step, facet)) ?? 0) > 1;
-    const may = new Set([...step.may, ...step.must.filter((m) => chance(m[0])).map((m) => m[1])]);
-    return { ...step, must: step.must.filter((m) => !chance(m[0])), may: [...may].sort() };
-  });
 }
 
 function derive(round: string) {

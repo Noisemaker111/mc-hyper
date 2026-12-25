@@ -9,6 +9,10 @@ One player session on a real NeoForge 1.21.1 server with 66 ATM10 mods, recorded
 | `bun agent/session.ts control`, `dropin` | one side alone against the recording |
 | `bun agent/session.ts record` | plays `script.ts` on plain Java and writes `recording/`. Only for a changed script or harness, never for a changed drop-in |
 
+One session runs on a machine at a time: a second waits for the first, and uses its result if it asked for the same. A side that crashes or derails is `finished: false` in the JSON, with no `matched` or `total`: that is a failure, but not a score.
+
+`session.ts`, `script.ts`, `pack.json`, `channels.json`, `base/`, `java/` and `recording/` are under the [truth pack](../../truth-pack/README.md)'s lock: `door` refuses a change to them without the recorder's signature. This page is not.
+
 It needs the ATM10 8.7 server's `mods` and `libraries` (`~/.mmt/packs/atm10-8.7/server`, or `MCHYPER_SESSION_MODS=<mods folder>`), checked against the hashes in `pack.json`, and about 12 GB of free memory. No mod or game file is in this repo.
 
 ## What the player does

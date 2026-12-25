@@ -1,6 +1,8 @@
 # Door two's score
 
-Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. **It is not locked, so its number is a builder's own check ([scoreboard](../scoreboard.md)), not a score.** On the Fabric pack the mods start, and the recorded player joins, places, opens, uses and removes a Waystone. NeoForge packs are refused.
+**The number to report is the locked one, `bun truth-pack/server/score.ts --door-two` ([truth pack](../truth-pack/README.md#door-two)).** What follows is the builder's own look at one small session.
+
+Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. On the Fabric pack the mods start, and the recorded player joins, places, opens, uses and removes a Waystone. NeoForge packs are refused.
 
 ```
 bun door-two/score.ts            # every recorded pack: N of M recorded features match

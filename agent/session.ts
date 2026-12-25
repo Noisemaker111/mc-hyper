@@ -411,8 +411,21 @@ async function dropinJar(): Promise<string> {
   return join(ROOT, "build", "mc-hyper.jar");
 }
 
+/** One session on a machine at a time: a second would wipe the first's folder, and four 5 GB servers slow each other into time-outs.
+ * The kernel holds the name while this process lives, however it ends. */
+let held: ReturnType<typeof createServer> | undefined;
+async function alone() {
+  for (let told = false; ; await Bun.sleep(500)) {
+    const lock = createServer();
+    if (await new Promise<boolean>((go, fail) => { lock.once("error", (e: any) => (e.code === "EADDRINUSE" ? go(false) : fail(e))); lock.listen({ path: "\0mc-hyper-dropin-session" }, () => go(true)); })) return void (held = lock.unref());
+    if (!told) say("another session is running on this machine; waiting for it to end");
+    told = true;
+  }
+}
+
 const cmd = process.argv[2];
 if (cmd === "record") {
+  await alone();
   const r = await run("record", undefined, undefined);
   mkdirSync(RECORDING, { recursive: true });
   writeFileSync(join(RECORDING, "input.json.gz"), gzipSync(JSON.stringify(r.input), { level: 9 }));
@@ -421,18 +434,20 @@ if (cmd === "record") {
   console.log(`recorded ${r.session.ticks} ticks, ${r.input.reduce((n, [, f]) => n + f.length, 0)} packets in, ${Object.values(r.packets).reduce((n, p) => n + p.n, 0)} out, ${(r.session.wallMs / 1000).toFixed(1)} s; load ${loadavg()[0].toFixed(1)}`);
   table(r, r, "plain", "plain");
 } else if (cmd === "control" || cmd === "dropin") {
+  await alone();
   const { input: _, ...r } = await run(cmd, cmd === "dropin" ? await dropinJar() : undefined, load());
   console.log(differences(outcome(), r).join("\n") || `${cmd === "dropin" ? "the drop-in" : "plain Java"} repeats the recording exactly`);
   if (cmd === "dropin") for (const e of engines(cmd)) if (e.mismatches || e.state !== "active") console.log(`${e.id}: ${e.state}, ${e.mismatches} wrong`);
   table(r, r, cmd, cmd);
 } else if (cmd === "score") {
   const json = process.argv.includes("--json"), kept = join(CACHE, "scores", `${scoreKey()}.json`);
-  let s: Score;
-  if (existsSync(kept) && !process.argv.includes("--fresh")) s = JSON.parse(readFileSync(kept, "utf8"));
+  let s: Score, broke = false;
+  const known = () => existsSync(kept) && !process.argv.includes("--fresh");
+  if (!known()) await alone();
+  if (known()) s = JSON.parse(readFileSync(kept, "utf8")); // whoever ran before us may have measured the same
   else {
     const jar = await dropinJar(), input = load(), busy = loadavg()[0];
-    // A side that derails (its answers no longer fit what the recorded player sent) or crashes has an outcome too: a wrong one.
-    let broke = false;
+    // A side that derails (its answers no longer fit what the recorded player sent) or crashes fails, and has no score.
     const side = async (name: string, jar?: string): Promise<[Result, string[]]> => {
       try {
         const { input: _, ...r } = await run(name, jar, input);
@@ -449,7 +464,10 @@ if (cmd === "record") {
   }
   const same = gate(s), all = features(s), matched = all.filter((f) => f.pass).length;
   say(`measured ${s.at} on ${cpus().length} threads at load ${s.load.toFixed(1)}, both sides at the same time`);
-  if (json) console.log(JSON.stringify({ product: "Hyper MC drop-in", gate: same, matched, total: all.length, features: all, speed: speed(s) }));
+  if (broke) {
+    const why = [...s.plainDiffers.map((d) => `plain Java: ${d}`), ...s.dropinDiffers.map((d) => `drop-in: ${d}`)];
+    console.log(json ? JSON.stringify({ product: "Hyper MC drop-in", finished: false, gate: { pass: false, why } }) : `DID NOT FINISH, so there is no score:\n  ${why.join("\n  ")}`);
+  } else if (json) console.log(JSON.stringify({ product: "Hyper MC drop-in", gate: same, matched, total: all.length, features: all, speed: speed(s) }));
   else {
     const n = (r: Result) => Object.values(r.packets).reduce((k, p) => k + p.n, 0);
     console.log(`plain Java against the recording: ${s.plainDiffers.join("; ") || `identical, ${n(s.plain)} packets and ${Object.keys(s.plain.savedEach).length} saved records`}`);
@@ -463,8 +481,9 @@ if (cmd === "record") {
     console.log(`work the harness saw Blood do: ${matched} of ${all.length}${matched < all.length ? `; not: ${all.filter((f) => !f.pass).map((f) => f.id).join(", ")}` : ""}`);
     for (const [k, n] of Object.entries(s.dropin.blood)) console.log(`  ${k.padEnd(28)} ${String(n).padStart(9)} calls`);
   }
-  if (!same.pass || matched < all.length) process.exitCode = 1;
+  if (broke || !same.pass || matched < all.length) process.exitCode = 1;
 } else if (cmd === "channels") {
+  await alone();
   // Which network channels a real client of this pack would declare: asked once of the running server, kept in channels.json.
   const dir = serverFolder("channels"), port = await freePort(), log = openSync(join(dir, "server.log"), "w"), text = () => readFileSync(join(dir, "server.log"), "utf8");
   writeFileSync(join(dir, "server.properties"), PROPERTIES(port));
