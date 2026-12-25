@@ -105,8 +105,8 @@ priv const OFFHAND_CELL: u64 = 45u64
 priv fn own_cell(at: u64) -> u64 { if at < HOTBAR_SLOTS { PLAYER_INV_SLOTS + at } else { at } }
 
 /// @derived net/minecraft/world/inventory/InventoryMenu.<init>
-priv fn own_cells(conn: ConnState) -> Vec<ItemStack> {
-    let cells = build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), 0u8)
+priv fn own_cells(conn: ConnState, books: BookStore) -> Vec<ItemStack> {
+    let cells = build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), 0u8, books.recipes)
     for i in 0u64..ARMOR_SLOTS { cells[5u64 + i] = conn.armor[i] }
     cells[OFFHAND_CELL] = conn.offhand
     cells
@@ -118,7 +118,7 @@ priv fn own_cells(conn: ConnState) -> Vec<ItemStack> {
 pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
     if slot_idx >= conn.hotbar.len() { return }
     if conn.told.own.is_empty() {
-        tell_window(mut conn, 0u8, own_cells(conn), true, books)
+        tell_window(mut conn, 0u8, own_cells(conn, books), true, books)
     } else {
         tell_cell(mut conn, 0u8, own_cell(slot_idx), conn.hotbar[slot_idx], books)
     }
@@ -141,13 +141,13 @@ pub fn slot_known(mut conn: ConnState, slot_idx: u64) {
 }
 
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
-fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) { tell_window(mut conn, 0u8, own_cells(conn), false, books) }
+fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) { tell_window(mut conn, 0u8, own_cells(conn, books), false, books) }
 
 /// The player's own window or a crafting table's: `whole` as it opens, else what has changed.
 ///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
 pub fn sync_container_window(mut conn: ConnState, window_id: u8, whole: bool, books: BookStore) {
-    let cells = if window_id == 0u8 { own_cells(conn) } else { build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), window_id, books.recipes) }
+    let cells = if window_id == 0u8 { own_cells(conn, books) } else { build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), window_id, books.recipes) }
     tell_window(mut conn, window_id, cells, whole, books)
 }
 
