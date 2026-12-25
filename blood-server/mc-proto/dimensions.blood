@@ -1229,23 +1229,46 @@ pub fn transition_player_dimension(
     let _ = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)
 }
 
-/// Counts down the wait after a dimension switch. As on stock it only runs out once the player has
-/// left the portal, so standing where they arrived does not send them back.
+/// Counts down portal cooldowns and advances Survival Nether-portal transition timers (80 ticks).
 ///
 /// @derived net/minecraft/world/entity/Entity.setAsInsidePortal
-priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, host: WorldHost) {
+/// @derived net/minecraft/world/level/block/NetherPortalBlock.getPortalTransitionTime
+priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
     for si in 0u64..slots.len() {
-        if !slots[si].active || slots[si].conn.portal_cooldown_ticks == 0u16 { continue }
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { continue }
+        let dim: u8 = slots[si].conn.dimension
         let at = mc_world.BlockPos {
             x: floor_f64_i32_d(slots[si].conn.x),
             y: floor_f64_i32_d(slots[si].conn.y),
             z: floor_f64_i32_d(slots[si].conn.z),
         }
-        let feet: u16 = get_block_dim_or(host, slots[si].conn.dimension, at, mc_world.AIR_STATE)
-        if mc_world.is_nether_portal_state(feet) {
-            slots[si].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+        let feet: u16 = get_block_dim_or(host, dim, at, mc_world.AIR_STATE)
+        let in_portal: bool = mc_world.is_nether_portal_state(feet)
+        if slots[si].conn.portal_cooldown_ticks > 0u16 {
+            slots[si].conn.portal_wait_ticks = 0u16
+            if in_portal {
+                slots[si].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+            } else {
+                slots[si].conn.portal_cooldown_ticks -= 1u16
+            }
+            continue
+        }
+        if in_portal && dim != DIM_END {
+            slots[si].conn.portal_wait_ticks += 1u16
+            let delay: u16 = if slots[si].conn.game_mode == 1 { 1u16 } else { 80u16 }
+            if slots[si].conn.portal_wait_ticks >= delay {
+                slots[si].conn.portal_wait_ticks = 0u16
+                let (target_dim, dest_x, dest_y, dest_z) = scale_nether_portal_coords(
+                    dim,
+                    slots[si].conn.x,
+                    slots[si].conn.y,
+                    slots[si].conn.z,
+                )
+                let (ax, ay, az) = ensure_arrival_nether_portal(mut host, target_dim, dest_x, dest_y, dest_z)
+                transition_player_dimension(mut slots, si, target_dim, ax, ay, az, mut host)
+            }
         } else {
-            slots[si].conn.portal_cooldown_ticks -= 1u16
+            slots[si].conn.portal_wait_ticks = 0u16
         }
     }
 }
@@ -1272,6 +1295,7 @@ pub fn check_player_portal_entry(
     let feet_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: bx, y: by, z: bz }, mc_world.AIR_STATE)
 
     if mc_world.is_nether_portal_state(feet_st) && dim != DIM_END {
+        if slots[actor_idx].conn.game_mode != 1 { return false }
         let (target_dim, dest_x, dest_y, dest_z) = scale_nether_portal_coords(
             dim,
             slots[actor_idx].conn.x,
