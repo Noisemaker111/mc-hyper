@@ -168,6 +168,8 @@ The VM builds and runs natively on Windows x86-64 with a Windows JDK 21 (`window
 
 `windows_net.c` answers the JDK's WEPoll selector natives over its own epoll emulation and takes Windows socket option numbers, so NIO and Netty clients connect; DNS configuration comes from `GetNetworkParams`.
 
-Not on Windows yet: network-interface MTU (`conformance/Net.java` passes TCP, selectors, UDP and multicast, then stops there), Unix domain sockets, subprocesses, AWT and file-watching. [docs/jvm-gaps-windows.md](../docs/jvm-gaps-windows.md) lists every Windows JDK native the client can reach that has no body (`bun tools/jvm-gaps.ts windows <JDK home> <game dir>`).
+`conformance/Net.java` runs through on Windows; its output differs from Java's only in interface names (`lo`, Java: `loopback_0`). A thread dump (`BLOOD_JVM_DUMP_EVERY`) starts with `MEM` lines: what the heap, class records, archive cache and thread stacks hold.
+
+Not on Windows yet: Unix domain sockets, subprocesses, AWT and file-watching. [docs/jvm-gaps-windows.md](../docs/jvm-gaps-windows.md) lists every Windows JDK native the client can reach that has no body (`bun tools/jvm-gaps.ts windows <JDK home> <game dir>`).
 
 No file in a Blood package may carry the Unix executable bit: Windows cannot keep it, so the package's hash never matches there.

@@ -804,7 +804,8 @@ int64_t jvm_net_interface_flags(const uint8_t *name, size_t len) {
 int64_t jvm_net_interface_mtu(const uint8_t *name, size_t len) {
     IP_ADAPTER_ADDRESSES *list = adapters();
     const IP_ADAPTER_ADDRESSES *a = adapter_named(list, name, len);
-    int64_t mtu = a ? (int32_t)a->Mtu : -L_ENOENT;
+    // Windows 10 gives the loopback adapter no limit (ULONG -1); the JDK reports its classic 1500.
+    int64_t mtu = !a ? -L_ENOENT : a->Mtu > INT32_MAX ? 1500 : (int64_t)a->Mtu;
     free(list);
     return mtu;
 }

@@ -436,10 +436,63 @@ priv fn management_native(
     .None
 }
 
+/// What the VM's own memory holds, by owner, ahead of a thread dump: `len` is what Java filled, `cap` what is
+/// allocated.
+/// @derived HotSpot GC.class_histogram
+priv fn dump_memory(vm: Vm) needs { AotBridgeC } {
+    let h = vm.state.heap
+    let fields = 0u64
+    let field_cap = 0u64
+    for i in 0u64..h.instances.len() {
+        fields += h.instances.view_of()[i].fields.len()
+        field_cap += h.instances.view_of()[i].fields.cap()
+    }
+    dump_line("MEM objects=${h.kinds.len()} free=${h.free.slots.len()} instances=${h.instances.len()} fields=$fields cap=$field_cap")
+    let bytes = 0u64
+    for i in 0u64..h.byte_arrays.len() { bytes += h.byte_arrays.view_of()[i].cap() }
+    let ints = 0u64
+    for i in 0u64..h.int_arrays.len() { ints += h.int_arrays.view_of()[i].cap() }
+    let longs = 0u64
+    for i in 0u64..h.long_arrays.len() { longs += h.long_arrays.view_of()[i].cap() }
+    let floats = 0u64
+    for i in 0u64..h.float_arrays.len() { floats += h.float_arrays.view_of()[i].cap() }
+    let chars = 0u64
+    for i in 0u64..h.char_arrays.len() { chars += h.char_arrays.view_of()[i].cap() }
+    let refs = 0u64
+    for i in 0u64..h.ref_arrays.len() { refs += h.ref_arrays.view_of()[i].cap() }
+    dump_line("MEM arrays byte=${h.byte_arrays.len()}:$bytes int=${h.int_arrays.len()}:$ints long=${h.long_arrays.len()}:$longs float=${h.float_arrays.len()}:$floats char=${h.char_arrays.len()}:$chars ref=${h.ref_arrays.len()}:$refs")
+    let text = 0u64
+    for i in 0u64..h.strings.len() { text += h.strings.view_of()[i].len() }
+    dump_line("MEM strings=${h.strings.len()}:$text builders=${h.string_builders.len()} lists=${h.array_lists.len()} maps=${h.hash_maps.len()} streams=${h.streams.len()}")
+    let code = 0u64
+    let spare = 0u64
+    let methods = 0u64
+    let constants = 0u64
+    for c in 0u64..vm.classes.len() {
+        methods += vm.classes.view_of()[c].methods.len()
+        constants += vm.classes.view_of()[c].cp_resolved.len()
+        for m in 0u64..vm.classes.view_of()[c].methods.len() {
+            code += vm.classes.view_of()[c].methods.view_of()[m].bytecode.len()
+            for k in 0u64..vm.classes.view_of()[c].methods.view_of()[m].spare_code.len() {
+                spare += vm.classes.view_of()[c].methods.view_of()[m].spare_code.view_of()[k].cap()
+            }
+        }
+    }
+    dump_line("MEM classes=${vm.classes.len()} methods=$methods constants=$constants bytecode=$code spare=$spare")
+    let archives = 0u64
+    for i in 0u64..vm.classpath.cache_blobs.len() { archives += vm.classpath.cache_blobs.view_of()[i].cap() }
+    let stacks = vm.state.eval_stack.cap() + vm.state.locals_buf.cap()
+    for i in 0u64..vm.state.green.threads.len() {
+        stacks += vm.state.green.threads.view_of()[i].eval_stack.cap() + vm.state.green.threads.view_of()[i].locals_buf.cap()
+    }
+    dump_line("MEM archives=$archives threads=${vm.state.green.threads.len()} stack_slots=$stacks")
+}
+
 /// Every Java thread's frames, innermost last, on stderr: the running one, then the suspended ones with what
 /// each waits for. `kill -3` asks for it, as on HotSpot.
 /// @derived HotSpot thread dump on SIGQUIT
 fn dump_threads(vm: Vm) needs { AotBridgeC } {
+    dump_memory(vm)
     dump_line("Full thread dump (Blood JVM): running thread ${vm.state.green.current}")
     dump_frames(vm.classes.view_of(), vm.state.call_stack.view_of())
     for i in 0u64..vm.state.green.threads.len() {
