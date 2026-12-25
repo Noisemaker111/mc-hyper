@@ -527,10 +527,14 @@ priv fn try_callback_host_native_d(
                             for er in vm.state.heap.ref_arrays.view_of()[rai.to_u64()].view_of() {
                                 elems.push(er)
                             }
+                            let enum_cid = vm.ensure_class_loaded("java/lang/Enum")?
+                            vm.link_classes()
+                            let name_slot = vm.classes.view_of()[enum_cid.to_u64()].instance_field_slots.lookup("name")
                             for er in elems.view_of() {
                                 if er != 0u32 && vm.state.heap.kinds.view_of()[er.to_u64() - 1u64] is .Instance { idx: eii } {
                                     let ecid = vm.state.heap.instances.view_of()[eii.to_u64()].class_id.to_u64()
-                                    if vm.classes.view_of()[ecid].instance_field_slots.lookup("name") is .Some(nslot) {
+                                    // `Enum.name`, by `Enum`'s own slot: an enum may declare a `name` field too.
+                                    if name_slot is .Some(nslot) && nslot < vm.classes.view_of()[ecid].instance_field_defaults.len() {
                                         let nv = vm.state.heap.instances.view_of()[eii.to_u64()].fields.view_of()[nslot]
                                         let kh = jval_hashcode(nv, vm.state.heap)
                                         hashmap_push_hashed(mut vm.state.heap.hash_maps[midx.to_u64()], nv, .Ref { id: er }, kh, true)

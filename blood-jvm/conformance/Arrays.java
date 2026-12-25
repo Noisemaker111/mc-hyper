@@ -263,6 +263,9 @@ public class Arrays {
 
     static class Gone {}
 
+    /** An enum with a `name` field of its own, as Minecraft's `Rarity` has. */
+    enum Tier { LOW("tier:low"), HIGH("tier:high"); final String name; Tier(String name) { this.name = name; } }
+
     public static void main(String[] args) throws Exception {
         typeSites();
         leaves();
@@ -321,6 +324,7 @@ public class Arrays {
         note(all + part + wide.length() + " " + (int) wide.charAt(0));
         // `ldc` of an absent class throws where it runs
         try { OUT.append(Gone.class); } catch (NoClassDefFoundError e) { OUT.append(" gone ").append(e.getMessage()); }
+        OUT.append(' ').append(Tier.valueOf("HIGH")).append(Enum.valueOf(Tier.class, "LOW").name).append(Tier.LOW.name());
         throw new RuntimeException("R:" + OUT);
     }
 }
