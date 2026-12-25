@@ -6,7 +6,7 @@ The single place for live progress and gaps. Update the affected row after each 
 
 | Area | Furthest point | Next gap |
 | --- | --- | --- |
-| Stock client play | Headless client built from stock 1.21.1 classes: everyday play passes on stock and MC Hyper, restart 625/625, stock reopens MC Hyper's save 625/625 with no load warnings, untouched world 11,216/11,232 (the rest is flowing fluids, random ticks and all-zero light) (2026-12-24, Linux build host). No graphical client has been run | A person, or an allowed graphical run, joins and looks: rendering, models and feel are unproven. Then a light engine |
+| Stock client play | Headless client built from stock 1.21.1 classes: everyday play passes on stock and MC Hyper, restart 625/625, stock reopens MC Hyper's save 625/625 with no load warnings, untouched world 11,216/11,232 (the rest is flowing fluids, random ticks and all-zero light) (2026-12-24, Linux build host). An unmodified 1.21.1 client on Java 21 joined `mchyper-blood` on a stock-generated world and drew it (2026-12-25, Xvfb, about 90 s, nothing placed or broken). Unlike the saved player, it was handed nine stacks of blocks | A person, or an allowed graphical run, joins and looks: rendering, models and feel are unproven. Then a light engine |
 | Vanilla world serving | Headless: loads, serves and saves a real 1.21.1 world | Nether and End player positions, authentication, live structure templates |
 | Items and windows | Headless, compared with stock: 3,265 window cases, 2,504 enchanting cases | Lecterns, map painting, armour and bow wear, splash effects; crafting drops ingredient enchantments and names |
 | Other client versions | Headless bots: 50 releases from 1.8.9 to 26.4.1 join | No graphical run |
@@ -31,7 +31,7 @@ All active engineering happens in Blood (`v0.0.19`). The legacy Rust server (`cr
 
 ## Graphical client on `blood-jvm` (2026-12-25, shared Linux host, Xvfb, software rendering)
 
-Run by [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper/blob/main/blood-client-runtime/README.md) with the unmodified 1.21.1 and 26.3 `client.jar`. Neither has joined this server.
+Run by [mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper/blob/main/blood-client-runtime/README.md) with the unmodified 1.21.1 and 26.3 `client.jar`. Neither has stayed joined to a server: 1.21.1 joins stock and `mchyper-blood`, then gives up before the world loads. It spends about 52 s applying the server's registries and tags (block-state shape cache, then the creative search index), past the client's own 30 s read timeout; a warm retry took as long. Stock also drops it after about 15 s.
 
 - **Reached:** the real title screen and Create New World on both, and the integrated server starts. No world was generated: 26.3 was still placing stronghold rings after about 30 minutes; the 1.21.1 run was stopped after about 6.
 - **Boot:** first menu about 700 s (1.21.1) and 376 s (26.3) at `5d5c6e311`, two clients side by side under load. Upper bounds, not a benchmark.
