@@ -1,0 +1,313 @@
+// Block collision: which blocks around a moving box can matter, answered by Blood (blood-dropin/collision.blood) from bit maps of the
+// sections, so the game reads only those. The blocks that matter still run the game's own code, mods' hooks included, in its order.
+package mchyper.bridge;
+
+import java.lang.invoke.*;
+import java.lang.ref.*;
+import java.lang.reflect.*;
+import java.nio.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import mchyper.agent.Log;
+
+public final class Collide {
+    private Collide() {}
+
+    private static final Shadow SHADOW = Shadow.of("entity-tick.block-collision");
+    /** Sections with a map at once; past that, boxes there stay stock. 1,536 bytes each. */
+    static final int SLOTS = 8192, WORDS = 192;
+    private static final Set<String> PROVED = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    /** Classes the patch must have proved before anything runs here. */
+    private static final String[] NEEDED = { "BlockCollisions", "Cursor3D", "LevelChunk", "LevelChunkSection", "PalettedContainer" };
+    private static volatile String refused;
+    private static volatile boolean ready;
+    private static Class<?> game;
+    /** The one thread that builds and reads maps: a full chunk's blocks change on its level's thread. */
+    private static volatile Thread owner;
+
+    public static void proved(String simpleName) { PROVED.add(simpleName); }
+
+    public static void refuse(String why) {
+        if (refused == null) { refused = why; Log.info("block collision stays stock: " + why); }
+    }
+
+    // ---- maps ----
+
+    private static final class Maps {
+        static final ByteBuffer BYTES = ByteBuffer.allocateDirect(SLOTS * WORDS * 8).order(ByteOrder.nativeOrder());
+        static final LongBuffer AT = BYTES.asLongBuffer();
+        static final long ADDRESS = Native.address(BYTES);
+        static final ReferenceQueue<Object> GONE = new ReferenceQueue<Object>();
+        static final Map<Reference<?>, Integer> HELD = new HashMap<Reference<?>, Integer>();
+        static final int[] FREE = new int[SLOTS];
+        static int free;
+        static { for (int i = SLOTS; i > 0; i--) FREE[free++] = i; }
+        static final ByteBuffer Q = ByteBuffer.allocateDirect(14 * 4).order(ByteOrder.nativeOrder()), OUT = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
+        static final long QA = Native.address(Q), OA = Native.address(OUT);
+    }
+
+    /** The game's members as constants the JIT folds. Initialised on the first query, when all of these classes exist. */
+    private static final class Ops {
+        static final MethodHandle X, Y, Z, W, H, D, INDEX, ADVANCE, STATE, SET_STATE, M0, SET_M0, M1, SET_M1, CHUNK, WORLD, CONTEXT, POS, SET_POS,
+            SECTIONS, MIN_Y, LEVEL, DEBUG, ONLY_AIR, STATES, SLOT, SET_SLOT, AT, AIR, LARGE, BLOCK, SHAPE, EMPTY, BLOCK_STATE;
+        static final Class<?> FULL, PROTO, AIR_BLOCK, REGION;
+        static final Object PISTON;
+
+        static {
+            try {
+                ClassLoader l = game.getClassLoader();
+                String w = "net.minecraft.world.level.";
+                Class<?> cursor = Class.forName("net.minecraft.core.Cursor3D", false, l), access = Class.forName(w + "chunk.ChunkAccess", false, l),
+                    section = Class.forName(w + "chunk.LevelChunkSection", false, l), container = Class.forName(w + "chunk.PalettedContainer", false, l),
+                    base = Class.forName(w + "block.state.BlockBehaviour$BlockStateBase", false, l),
+                    mutable = Class.forName("net.minecraft.core.BlockPos$MutableBlockPos", false, l), level = Class.forName(w + "Level", false, l),
+                    getter = Class.forName(w + "BlockGetter", false, l), pos = Class.forName("net.minecraft.core.BlockPos", false, l),
+                    context = Class.forName("net.minecraft.world.phys.shapes.CollisionContext", false, l), blocks = Class.forName(w + "block.Blocks", false, l);
+                FULL = Class.forName(w + "chunk.LevelChunk", false, l);
+                PROTO = Class.forName(w + "chunk.ProtoChunk", false, l);
+                AIR_BLOCK = Class.forName(w + "block.AirBlock", false, l);
+                Class<?> region = null;
+                try { region = Class.forName("net.minecraft.server.level.WorldGenRegion", false, l); } catch (ClassNotFoundException e) { }
+                REGION = region;
+                X = get(cursor, "originX", int.class); Y = get(cursor, "originY", int.class); Z = get(cursor, "originZ", int.class);
+                W = get(cursor, "width", int.class); H = get(cursor, "height", int.class); D = get(cursor, "depth", int.class);
+                INDEX = set(cursor, "index", int.class);
+                ADVANCE = call(cursor, "advance", boolean.class);
+                STATE = get(game, "mchyper$state", int.class); SET_STATE = set(game, "mchyper$state", int.class);
+                M0 = get(game, "mchyper$m0", long.class); SET_M0 = set(game, "mchyper$m0", long.class);
+                M1 = get(game, "mchyper$m1", long.class); SET_M1 = set(game, "mchyper$m1", long.class);
+                CHUNK = call(game, "getChunk", Object.class, int.class, int.class);
+                WORLD = get(game, "collisionGetter", Object.class);
+                CONTEXT = get(game, "context", Object.class);
+                POS = get(game, "pos", Object.class);
+                SET_POS = call(mutable, "set", Object.class, int.class, int.class, int.class);
+                SECTIONS = call(access, "getSections", Object[].class);
+                MIN_Y = call(access, "getMinBuildHeight", int.class);
+                LEVEL = get(FULL, "level", Object.class);
+                DEBUG = call(level, "isDebug", boolean.class);
+                ONLY_AIR = call(section, "hasOnlyAir", boolean.class);
+                STATES = get(section, "states", Object.class);
+                SLOT = get(container, "mchyper$slot", int.class); SET_SLOT = set(container, "mchyper$slot", int.class);
+                AT = call(container, "get", Object.class, int.class);
+                AIR = call(base, "isAir", boolean.class);
+                LARGE = call(base, "hasLargeCollisionShape", boolean.class);
+                BLOCK = call(base, "getBlock", Object.class);
+                Method shape = base.getMethod("getCollisionShape", getter, pos, context);
+                open(base);
+                shape.setAccessible(true);
+                SHAPE = MethodHandles.lookup().unreflect(shape).asType(MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+                EMPTY = call(shape.getReturnType(), "isEmpty", boolean.class);
+                BLOCK_STATE = MethodHandles.lookup().unreflect(accessible(getter.getMethod("getBlockState", pos))).asType(MethodType.methodType(Object.class, Object.class, Object.class));
+                PISTON = ((Field) accessible(blocks.getField("MOVING_PISTON"))).get(null);
+            } catch (Throwable t) { throw new ExceptionInInitializerError(t); }
+        }
+
+        private static void open(Class<?> c) throws Exception {
+            try { Class.forName("mchyper.agent.Opens").getMethod("open", Class.class, Class.class).invoke(null, c, Collide.class); }
+            catch (ClassNotFoundException java8) { /* no modules to open */ }
+        }
+
+        private static <T extends AccessibleObject & Member> T accessible(T m) throws Exception { open(m.getDeclaringClass()); m.setAccessible(true); return m; }
+
+        private static MethodHandle get(Class<?> c, String name, Class<?> type) throws Exception {
+            return MethodHandles.lookup().unreflectGetter(accessible(c.getDeclaredField(name))).asType(MethodType.methodType(type, Object.class));
+        }
+
+        private static MethodHandle set(Class<?> c, String name, Class<?> type) throws Exception {
+            return MethodHandles.lookup().unreflectSetter(accessible(c.getDeclaredField(name))).asType(MethodType.methodType(void.class, Object.class, type));
+        }
+
+        private static MethodHandle call(Class<?> c, String name, Class<?> returns, Class<?>... args) throws Exception {
+            Method m = null;
+            for (Class<?> k = c; m == null && k != null; k = k.getSuperclass()) try { m = k.getDeclaredMethod(name, args); } catch (NoSuchMethodException e) { }
+            if (m == null) m = c.getMethod(name, args);
+            List<Class<?>> all = new ArrayList<Class<?>>(Arrays.asList(args));
+            all.add(0, Object.class);
+            return MethodHandles.lookup().unreflect(accessible(m)).asType(MethodType.methodType(returns, all));
+        }
+    }
+
+    /** Which planes a state is in: bit 0 not air, bit 1 larger than its cell, bit 2 moving piston. */
+    private static int planes(Object state) throws Throwable {
+        Object block = (Object) Ops.BLOCK.invokeExact(state);
+        return ((boolean) Ops.AIR.invokeExact(state) && block.getClass() == Ops.AIR_BLOCK ? 0 : 1) | ((boolean) Ops.LARGE.invokeExact(state) ? 2 : 0) | (block == Ops.PISTON ? 4 : 0);
+    }
+
+    private static void put(int slot, int cell, int planes) {
+        int at = (slot - 1) * WORDS + (cell >> 6);
+        long bit = 1L << cell;
+        for (int p = 0; p < 3; p++, at += 64) {
+            long was = Maps.AT.get(at);
+            Maps.AT.put(at, (planes >> p & 1) != 0 ? was | bit : was & ~bit);
+        }
+    }
+
+    /** The section's map, built on its first use; 0 when all are taken. */
+    private static int slot(Object states) throws Throwable {
+        int have = (int) Ops.SLOT.invokeExact(states);
+        if (have != 0) return have;
+        synchronized (Maps.class) {
+            for (Reference<?> r; (r = Maps.GONE.poll()) != null; ) Maps.FREE[Maps.free++] = Maps.HELD.remove(r);
+            if (Maps.free == 0) return 0;
+            int slot = Maps.FREE[--Maps.free];
+            Maps.HELD.put(new PhantomReference<Object>(states, Maps.GONE), slot);
+            Object last = null;
+            int planes = 0;
+            for (int i = 0; i < 4096; i++) {
+                Object s = (Object) Ops.AT.invokeExact(states, i);
+                if (s != last) { planes = planes(s); last = s; }
+                put(slot, i, planes);
+            }
+            Ops.SET_SLOT.invokeExact(states, slot);
+            return slot;
+        }
+    }
+
+    /** Called by the container after every block it stores. */
+    public static void stored(int slot, int cell, Object state) { if (slot != 0) wrote(slot, cell, state); }
+
+    private static void wrote(int slot, int cell, Object state) {
+        try { synchronized (Maps.class) { put(slot, cell, planes(state)); } }
+        catch (Throwable t) { SHADOW.unsupported("a block write: " + t); }
+    }
+
+    // ---- the query ----
+
+    private static final int NEW = 0, BLOOD = 1, STOCK = 2;
+
+    /** Stands in for the {@code cursor.advance()} of BlockCollisions.computeNext. */
+    public static boolean advance(Object self, Object cursor) {
+        if (!ready) return stockAdvance(self, cursor);
+        try {
+            int state = (int) Ops.STATE.invokeExact(self);
+            if (state == NEW) {
+                state = SHADOW.disabled() ? STOCK : start(self, cursor);
+                Ops.SET_STATE.invokeExact(self, state);
+            }
+            if (state == STOCK) return (boolean) Ops.ADVANCE.invokeExact(cursor);
+            long m = (long) Ops.M0.invokeExact(self);
+            int bit;
+            if (m != 0) {
+                bit = Long.numberOfTrailingZeros(m);
+                Ops.SET_M0.invokeExact(self, m & m - 1);
+            } else {
+                m = (long) Ops.M1.invokeExact(self);
+                if (m == 0) return false;
+                bit = 64 + Long.numberOfTrailingZeros(m);
+                Ops.SET_M1.invokeExact(self, m & m - 1);
+            }
+            Ops.INDEX.invokeExact(cursor, bit);
+            return (boolean) Ops.ADVANCE.invokeExact(cursor);
+        } catch (RuntimeException e) { throw e; } catch (Error e) { throw e; } catch (Throwable t) { throw new IllegalStateException(t); }
+    }
+
+    private static final ClassValue<MethodHandle> PLAIN = new ClassValue<MethodHandle>() {
+        @Override protected MethodHandle computeValue(Class<?> c) {
+            try { return Ops0.advance(c); } catch (Exception e) { throw new IllegalStateException(e); }
+        }
+    };
+
+    private static final class Ops0 {
+        static MethodHandle advance(Class<?> c) throws Exception {
+            return MethodHandles.publicLookup().unreflect(c.getMethod("advance")).asType(MethodType.methodType(boolean.class, Object.class));
+        }
+    }
+
+    private static boolean stockAdvance(Object self, Object cursor) {
+        if (refused == null) synchronized (Collide.class) {
+            if (!ready && refused == null) {
+                for (String n : NEEDED) if (!PROVED.contains(n)) refuse(n + " was not proved");
+                if (refused == null) try {
+                    game = self.getClass();
+                    if (Ops.PISTON == null || Maps.ADDRESS == 0) refuse("no maps"); else ready = true;
+                } catch (Throwable t) { refuse("the game's members: " + (t.getCause() != null ? t.getCause() : t)); }
+            }
+        }
+        try { return ready ? advance(self, cursor) : (boolean) PLAIN.get(cursor.getClass()).invokeExact(cursor); }
+        catch (RuntimeException e) { throw e; } catch (Error e) { throw e; } catch (Throwable t) { throw new IllegalStateException(t); }
+    }
+
+    private static int stock() { SHADOW.fallback(); return STOCK; }
+
+    private static int start(Object self, Object cursor) throws Throwable {
+        Thread me = Thread.currentThread();
+        if (owner != me) {
+            Object world = (Object) Ops.WORLD.invokeExact(self);
+            if (world.getClass() == Ops.REGION || owner != null && owner.isAlive()) return stock();
+            owner = me;
+        }
+        int x = (int) Ops.X.invokeExact(cursor), y = (int) Ops.Y.invokeExact(cursor), z = (int) Ops.Z.invokeExact(cursor);
+        int w = (int) Ops.W.invokeExact(cursor), h = (int) Ops.H.invokeExact(cursor), d = (int) Ops.D.invokeExact(cursor);
+        if (w < 2 || h < 2 || d < 2 || w > 16 || h > 16 || d > 16 || w * h * d > 128) return stock();
+        ByteBuffer q = Maps.Q;
+        q.putInt(0, x).putInt(4, y).putInt(8, z).putInt(12, w).putInt(16, h).putInt(20, d);
+        int cx = x >> 4, cy = y >> 4, cz = z >> 4, nx = (x + w - 1 >> 4) - cx, ny = (y + h - 1 >> 4) - cy, nz = (z + d - 1 >> 4) - cz;
+        for (int k = 0; k < 2; k++) for (int i = 0; i < 2; i++) {
+            Object[] sections = null;
+            int low = 0;
+            if (k <= nz && i <= nx) {
+                Object chunk = (Object) Ops.CHUNK.invokeExact(self, (cx + i) << 4, (cz + k) << 4);
+                if (chunk != null) { // the game skips every block of a chunk that is not loaded
+                    Class<?> c = chunk.getClass();
+                    if (c == Ops.FULL) { if ((boolean) Ops.DEBUG.invokeExact((Object) Ops.LEVEL.invokeExact(chunk))) return stock(); }
+                    else if (c != Ops.PROTO) return stock();
+                    sections = (Object[]) Ops.SECTIONS.invokeExact(chunk);
+                    low = (int) Ops.MIN_Y.invokeExact(chunk) >> 4;
+                }
+            }
+            for (int j = 0; j < 2; j++) {
+                int slot = 0, s = cy + j - low;
+                if (sections != null && j <= ny && s >= 0 && s < sections.length && !(boolean) Ops.ONLY_AIR.invokeExact(sections[s])) {
+                    slot = slot((Object) Ops.STATES.invokeExact(sections[s]));
+                    if (slot == 0) return stock();
+                }
+                q.putInt((6 + j * 4 + k * 2 + i) * 4, slot);
+            }
+        }
+        Maps.OUT.putLong(0, 0).putLong(8, 0);
+        if (CollideNative.blocks(Maps.ADDRESS, (long) SLOTS * WORDS, Maps.QA, 14, Maps.OA, 2) == 0) return stock();
+        long m0 = Maps.OUT.getLong(0), m1 = Maps.OUT.getLong(8);
+        if (!hooksLeaveAirAlone(self, x, y, z, w, h, d, m0, m1)) return stock();
+        if (SHADOW.sample()) {
+            long[] live = live(self, x, y, z, w, h, d);
+            SHADOW.verified();
+            if (live[0] != m0 || live[1] != m1) {
+                SHADOW.mismatch("box at " + x + " " + y + " " + z + " size " + w + "x" + h + "x" + d + ": Blood " + Long.toHexString(m0) + "," + Long.toHexString(m1) + ", the world " + Long.toHexString(live[0]) + "," + Long.toHexString(live[1]));
+                return STOCK;
+            }
+        }
+        Ops.SET_M0.invokeExact(self, m0);
+        Ops.SET_M1.invokeExact(self, m1);
+        return BLOOD;
+    }
+
+    /** Asks the game, with this query's own entity, for the shape of one skipped block inside the box: a mod that makes air solid for it keeps the query stock. */
+    private static boolean hooksLeaveAirAlone(Object self, int x, int y, int z, int w, int h, int d, long m0, long m1) throws Throwable {
+        for (int k = 1; k < d - 1; k++) for (int j = h - 2; j > 0; j--) for (int i = 1; i < w - 1; i++) {
+            int bit = (k * h + j) * w + i;
+            if (((bit < 64 ? m0 : m1) >> bit & 1) != 0) continue;
+            Object chunk = (Object) Ops.CHUNK.invokeExact(self, x + i, z + k);
+            if (chunk == null) continue;
+            Object pos = (Object) Ops.POS.invokeExact(self);
+            Object ignored = (Object) Ops.SET_POS.invokeExact(pos, x + i, y + j, z + k);
+            Object state = (Object) Ops.BLOCK_STATE.invokeExact(chunk, pos);
+            return (boolean) Ops.EMPTY.invokeExact((Object) Ops.SHAPE.invokeExact(state, (Object) Ops.WORLD.invokeExact(self), pos, (Object) Ops.CONTEXT.invokeExact(self)));
+        }
+        return true;
+    }
+
+    /** The same answer read block by block from the world. */
+    private static long[] live(Object self, int x, int y, int z, int w, int h, int d) throws Throwable {
+        long[] out = new long[2];
+        Object pos = (Object) Ops.POS.invokeExact(self);
+        for (int k = 0, bit = 0; k < d; k++) for (int j = 0; j < h; j++) for (int i = 0; i < w; i++, bit++) {
+            int type = (i == 0 || i == w - 1 ? 1 : 0) + (j == 0 || j == h - 1 ? 1 : 0) + (k == 0 || k == d - 1 ? 1 : 0);
+            if (type == 3) continue;
+            Object chunk = (Object) Ops.CHUNK.invokeExact(self, x + i, z + k);
+            if (chunk == null) continue;
+            Object ignored = (Object) Ops.SET_POS.invokeExact(pos, x + i, y + j, z + k);
+            if ((planes((Object) Ops.BLOCK_STATE.invokeExact(chunk, pos)) >> type & 1) != 0) out[bit >> 6] |= 1L << bit;
+        }
+        return out;
+    }
+}

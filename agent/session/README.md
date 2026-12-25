@@ -54,16 +54,17 @@ Outcome the same, 5 of 5 kinds of work seen in Blood, and **no whole-process gai
 
 Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 of 164.3 s) and 52% of start-up (112.9 of 218.4 s), more than the server thread (40% of the session). Work moved to Blood saves about 11 s on the server thread; compiling, collecting and the drop-in's own cost take it back.
 
-**This replay is for the outcome, not the headline speed:** it forces one thread and a counted clock. Speed on normal threads and the real clock, with 20 players and 1,300 creatures, both sides at the same moment, 3.5 minutes: `bun tools/bench.ts ab --no-wait --target pack:<66-mod server folder> --scenario crowd --profile --b-agent build/mc-hyper.jar`. Three pairs, 2026-12-25, load 26 to 35 on 12 threads, plain Java -> drop-in:
+**This replay is for the outcome, not the headline speed:** it forces one thread and a counted clock. Speed on normal threads and the real clock, with 20 players and 1,300 creatures, both sides at the same moment, 3.5 minutes: `bun tools/bench.ts ab --no-wait --target pack:<66-mod server folder> --scenario crowd --profile --b-agent build/mc-hyper.jar`. Four pairs, 2026-12-25, load 20 to 42 on 12 threads, plain Java -> drop-in:
 
 | pair | ticks/s | whole process, CPU ms a tick | main thread, ms a tick | tracking between ticks, ms | start-up |
 |---|---:|---:|---:|---:|---:|
 | 1 | 5.38 -> 5.64 | 288 -> 256 (1.12x) | 145 -> 126 | 40.6 -> 19.2 (2.1x) | 90 -> 105 s |
 | 2 | 5.00 -> 5.13 | 279 -> 273 (1.02x) | 144 -> 134 | 40.9 -> 20.3 (2.0x) | 59 -> 68 s |
 | 3 | 4.11 -> 4.26 | 278 -> 285 (0.97x) | 143 -> 136 | 52.9 -> 24.7 (2.1x) | 79 -> 92 s |
+| 4 | 4.71 -> 4.60 | 268 -> 283 (0.95x) | 138 -> 126 | 34.0 -> 19.4 (1.8x) | 51 -> 55 s |
 
-**No whole-server gain is proved**: 0.97x to 1.12x is the noise of this machine. Tracking at half its cost repeats in all three; start-up is about 15% slower in all three. Pair 2 also carried a change since removed (mod-loading code kept off the optimising compiler: no gain). Pair 3 is the current version, where tracking installs its position hooks only once they pay: compiling fell from about 1.4x plain Java's to 1.08x (28.9 and 31.1 ms a tick). Entity ticking, over half the main thread, is untouched.
+**No whole-server gain is proved**: 0.95x to 1.12x is the noise of this machine. The main thread does less work a tick in all four (1.05x to 1.15x) and tracking costs about half (1.8x to 2.1x); start-up is 8% to 17% slower in all four. Pair 2 also carried a change since removed (mod-loading code kept off the optimising compiler: no gain). From pair 3 on, tracking installs its position hooks only once they pay: compiling fell from about 1.4x plain Java's to 1.08x (28.9 and 31.1 ms a tick) in pair 3, but was 1.34x again in pair 4 (25.7 and 34.4). Pair 4 is the current version, with block collision in Blood: 1.07 million queries, 3 left to Java, 16,794 compared and none wrong; the collision scan itself went from about 6.2 to 4.7 ms a tick (1.3x), 1% of the main thread. The rest of entity ticking, over half the main thread, is still Java.
 
-The outcome of the current version is checked in full: one replay on 2026-12-25 sent all 115,227 recorded packets, matched every tick compared (532 of 532), and saved 3,068 of 3,068 records the same.
+The outcome of the current version is checked in full: one replay on 2026-12-25 sent all 115,227 recorded packets, matched the recording exactly, and saved 3,068 of 3,068 records the same; Blood answered 57,866 block-collision queries in it, 920 compared, none wrong.
 
 **Not measured:** any client, the full pack (468 mods do not finish starting within 5 minutes on the shared machine), Windows, Fabric, Forge, other versions.

@@ -43,3 +43,33 @@ test "compress and decompress round-trip, and say when the output is too small o
     assert(decompress(true, packed.view_of()[0..n.to_u64()], mut short.items.slice_mut(0, short.len())) == TOO_SMALL)
     assert(decompress(true, [1, 2, 3, 4, 5, 6, 7], mut back.items.slice_mut(0, back.len())) == BAD_DATA)
 }
+
+test "collide: every box position agrees with the block-by-block rule" {
+    let maps: Vec<u64> = []
+    let seed: u64 = 88172645463325252
+    for i in 0u64..(8u64 * SECTION_WORDS) {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        maps.push(seed)
+    }
+    for c in 0i32..64i32 {
+        let q: Vec<i32> = [c % 16, c * 7 % 16, c * 5 % 16, 3 + c % 3, 3 + c % 4, 3 + c % 2, 1, 2, 3, 4, 5, 0, 7, 8]
+        let out: Vec<u64> = [0, 0]
+        let n = collide(maps, q, mut out.items.slice_mut(0, out.len()))
+        let want: i64 = 0
+        for z in 0i32..q[5] { for y in 0i32..q[4] { for x in 0i32..q[3] {
+            let e: u64 = (if x == 0 || x == q[3] - 1 { 1u64 } else { 0u64 }) + (if y == 0 || y == q[4] - 1 { 1u64 } else { 0u64 }) + (if z == 0 || z == q[5] - 1 { 1u64 } else { 0u64 })
+            let bx: u64 = (q[0] + x).to_u64()
+            let by: u64 = (q[1] + y).to_u64()
+            let bz: u64 = (q[2] + z).to_u64()
+            let slot: u64 = q[6 + by / 16 * 4 + bz / 16 * 2 + bx / 16].to_u64()
+            let cell: u64 = (by % 16 * 16 + bz % 16) * 16 + bx % 16
+            let hit = e < 3 && slot > 0 && (maps[(slot - 1) * SECTION_WORDS + e * 64 + cell / 64] >> (cell % 64)) & 1 == 1
+            if hit { want += 1 }
+            let bit: u64 = ((z * q[4] + y) * q[3] + x).to_u64()
+            assert(((out[bit / 64] >> (bit % 64)) & 1 == 1) == hit)
+        } } }
+        assert(n == want)
+    }
+}

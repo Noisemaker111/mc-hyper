@@ -7,6 +7,7 @@ public abstract class FamilyPatch {
     /** Every family patch, in the order they run on a class. */
     public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
         new ClimatePatch(),
+        new CollidePatch(),
         new LightPatch(),
         new NbtPatch(),
         new RidersPatch(),

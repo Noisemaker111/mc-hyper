@@ -1,0 +1,55 @@
+/// Which blocks near a moving box can matter to a collision, read from bit maps of the game's sections.
+namespace dropin
+
+/// Words of one section: three planes of 4,096 bits (not air, larger than its cell, moving piston).
+pub const SECTION_WORDS: u64 = 192
+
+/// The 16 blocks of a section's row along x, in one plane: block x, y, z is bit
+/// `(y * 16 + z) * 16 + x`, the container's own order. Slot 0 is a section with nothing in it.
+/// @derived net/minecraft/world/level/chunk/PalettedContainer$Strategy.getIndex
+@inline(always)
+priv fn plane_row(maps: [u64], slot: u64, plane: u64, row: u64) -> u64 {
+    if slot == 0 { 0 } else { (maps[(slot - 1) * SECTION_WORDS + plane * 64 + row / 4] >> (row % 4 * 16)) & 65535 }
+}
+
+/// Sets bit `(z * h + y) * w + x` of `out` for every block the game would look past its first test at, and returns how many.
+/// `q`: x, y, z of the first block, width, height, depth, then the slots of the 2 x 2 x 2 sections from there (y, z, x order).
+/// A block inside the box counts unless it is air, one on a face if its shape leaves its cell, one on an edge if it is a moving
+/// piston, one on a corner never.
+/// @derived net/minecraft/world/level/BlockCollisions.computeNext
+pub fn collide(maps: [u64], q: [i32], mut out: [u64]) -> i64 {
+    let w: u64 = q[3].to_u64()
+    let h: u64 = q[4].to_u64()
+    let d: u64 = q[5].to_u64()
+    let x0: u64 = (q[0] & 15).to_u64()
+    let y0: u64 = (q[1] & 15).to_u64()
+    let z0: u64 = (q[2] & 15).to_u64()
+    let all: u64 = (1u64 << w) - 1
+    let ends: u64 = 1u64 | (1u64 << (w - 1))
+    let total: i64 = 0
+    let bit: u64 = 0
+    for k in 0u64..d {
+        let z: u64 = z0 + k
+        for j in 0u64..h {
+            let y: u64 = y0 + j
+            let edge: u64 = (if j == 0 || j == h - 1 { 1u64 } else { 0u64 }) + (if k == 0 || k == d - 1 { 1u64 } else { 0u64 })
+            let at: u64 = 6 + y / 16 * 4 + z / 16 * 2
+            let a: u64 = q[at].to_u64()
+            let b: u64 = q[at + 1].to_u64()
+            if a + b > 0 {
+                let row: u64 = y % 16 * 16 + z % 16
+                let inner = ((plane_row(maps, a, edge, row) | (plane_row(maps, b, edge, row) << 16)) >> x0) & all & ~ends
+                let outer = if edge == 2 { 0u64 } else { ((plane_row(maps, a, edge + 1, row) | (plane_row(maps, b, edge + 1, row) << 16)) >> x0) & ends }
+                let hit = inner | outer
+                if hit != 0 {
+                    total += hit.popcount().to_i64()
+                    let s: u64 = bit % 64
+                    out[bit / 64] = out[bit / 64] | (hit << s)
+                    if s + w > 64 { out[bit / 64 + 1] = out[bit / 64 + 1] | (hit >> (64 - s)) }
+                }
+            }
+            bit += w
+        }
+    }
+    total
+}
