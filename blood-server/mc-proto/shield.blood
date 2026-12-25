@@ -42,8 +42,9 @@ pub fn raise_shield(mut conn: ConnState, offhand: bool) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     let used: ItemStack = if offhand { conn.offhand } else if at < conn.hotbar.len() { conn.hotbar[at] } else { ItemStack.empty() }
     if !is_shield(used) { return false }
+    if conn.shield_cooldown > 0 { return true }
     conn.blocking = true
-    conn.blocking_offhand = offhand
+    conn.using_offhand = offhand
     conn.draw_ticks = 0
     true
 }
@@ -67,7 +68,7 @@ pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f
     if dot >= 0.0 { return false }
     if damage >= 3.0f32 && slots[ti].conn.game_mode == 0 {
         let points: i32 = 1 + damage.to_i64().to_i32()
-        let offhand: bool = slots[ti].conn.blocking_offhand
+        let offhand: bool = slots[ti].conn.using_offhand
         let at: u64 = slots[ti].conn.held_slot.to_u64()
         let used: ItemStack = if offhand { slots[ti].conn.offhand } else { slots[ti].conn.hotbar[at] }
         let r = JavaRandom.new(slots[ti].conn.entity_id * 31 + used.data.damage)
@@ -85,6 +86,45 @@ pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f
     let heard = encode_entity_event(slots[ti].conn.entity_id, 29u8)
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, heard.view_of())
     true
+}
+
+/// Puts what the other hand holds in the main hand and the reverse, so that what acts on the held
+/// item acts on the other one; `settle_hands` puts them back and tells the client.
+///
+/// @derived net/minecraft/world/InteractionHand
+pub fn cross_hands(mut conn: ConnState) {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() { return }
+    let held: ItemStack = conn.hotbar[at]
+    conn.hotbar[at] = conn.offhand
+    conn.offhand = held
+}
+
+/// @derived net/minecraft/world/InteractionHand
+pub fn settle_hands(mut conn: ConnState, books: BookStore) {
+    cross_hands(mut conn)
+    let at: u64 = conn.held_slot.to_u64()
+    if at < conn.hotbar.len() { sync_hotbar_slot(mut conn, at, books) }
+    sync_offhand(mut conn, books)
+}
+
+/// How long an axe keeps a shield down.
+priv const SHIELD_DISABLE_TICKS: i32 = 100
+priv const S2C_COOLDOWN: i32 = 0x17
+
+/// An axe through a raised shield knocks it down for five seconds.
+///
+/// @derived net/minecraft/world/entity/player/Player.disableShield
+pub fn disable_shield(mut conn: ConnState) {
+    conn.shield_cooldown = SHIELD_DISABLE_TICKS
+    stop_using(mut conn)
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, parse_item_name_1211("shield") ?? 0)
+    write_varint(mut out, SHIELD_DISABLE_TICKS)
+    let pkt = std.bytes.Bytes.into_vec(move out)
+    send_packet(mut conn, S2C_COOLDOWN, pkt.view_of())
+    let down = encode_entity_event(conn.entity_id, 30u8)
+    send_packet(mut conn, S2C_ENTITY_EVENT, down.view_of())
 }
 
 /// The clicks of the player's own window that concern the other hand: its slot, the swap key over

@@ -444,6 +444,15 @@ pub fn handle_player_attack_entity(
         let dy: f64 = slots[ti].conn.y - ay
         let dz: f64 = slots[ti].conn.z - az
         if dx * dx + dy * dy + dz * dz <= reach_sq {
+            if shield_stops(mut slots, ti, ax, az, dmg, host.books) {
+                // Stock pushes nobody back here; an axe takes the shield down.
+                let held: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                if held < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[held].is_empty()
+                    && item_name_1211(slots[actor_idx].conn.hotbar[held].item_id).ends_with("_axe") {
+                    disable_shield(mut slots[ti].conn)
+                }
+                return
+            }
             let aname: str = slots[actor_idx].conn.username.clone()
             let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
             let _ = apply_damage_to_player(
@@ -610,6 +619,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         if slots[si].conn.hurt_cooldown > 0u8 {
             slots[si].conn.hurt_cooldown -= 1u8
         }
+        if slots[si].conn.shield_cooldown > 0 { slots[si].conn.shield_cooldown -= 1 }
     }
     step_hunger(mut slots, host)
     step_burning(mut slots, host)

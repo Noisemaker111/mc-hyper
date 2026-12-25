@@ -154,45 +154,61 @@ pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEn
     }
 }
 
-/// Using a potion or a bucket of milk starts drinking it; true when one is in hand.
+/// Using a potion, a bucket of milk or food starts consuming it; true when one is in hand. Food
+/// waits for hunger, a golden apple does not.
 ///
-/// @derived net/minecraft/world/item/PotionItem.use
-pub fn start_drink(mut conn: ConnState) -> bool {
+/// @derived net/minecraft/world/item/Item.use
+pub fn start_consume(mut conn: ConnState) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
-    let name: str = item_name_1211(conn.hotbar[at].item_id)
-    if name != "potion" && name != "milk_bucket" { return false }
+    let item: i32 = conn.hotbar[at].item_id
+    let name: str = item_name_1211(item)
+    let food: bool = food_nutrition(item) is .Some(_) && (conn.food < 20 || item == ITEM_GOLDEN_APPLE)
+    if name != "potion" && name != "milk_bucket" && !food { return false }
     conn.draw_ticks = 0
     true
 }
 
-/// Finishes the drinks that have been held long enough: the effects, or for milk their end, and
-/// the empty vessel back.
+/// Finishes what has been held long enough: a potion's effects, or for milk their end, and the
+/// empty vessel back; food fills the hunger bar.
 ///
 /// @derived net/minecraft/world/item/PotionItem.finishUsingItem
 pub fn step_drinking(mut slots: Vec<SessionSlot>, host: WorldHost) {
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.draw_ticks < DRINK_TICKS || slots[si].conn.blocking { continue }
-        let at: u64 = slots[si].conn.held_slot.to_u64()
-        if at >= slots[si].conn.hotbar.len() { continue }
-        let held: ItemStack = slots[si].conn.hotbar[at]
-        let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
-        if name != "potion" && name != "milk_bucket" { continue }
-        slots[si].conn.draw_ticks = -1
-        let done = encode_entity_event(slots[si].conn.entity_id, ENTITY_EVENT_USED_ITEM)
-        send_packet(mut slots[si].conn, S2C_ENTITY_EVENT, done.view_of())
-        if name == "milk_bucket" {
-            clear_effects(mut slots[si].conn)
-        } else {
-            for e in potion_effects(held.data.potion).view_of() {
-                apply_effect(mut slots, si, e)
-            }
+        let other: bool = slots[si].conn.using_offhand
+        if other { cross_hands(mut slots[si].conn) }
+        finish_drink(mut slots, si, host)
+        if other { settle_hands(mut slots[si].conn, host.books) }
+    }
+}
+
+/// @derived net/minecraft/world/item/PotionItem.finishUsingItem
+priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+    let at: u64 = slots[si].conn.held_slot.to_u64()
+    if at >= slots[si].conn.hotbar.len() { return }
+    let held: ItemStack = slots[si].conn.hotbar[at]
+    let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
+    let food: bool = !held.is_empty() && (food_nutrition(held.item_id) is .Some(_))
+    if name != "potion" && name != "milk_bucket" && !food { return }
+    slots[si].conn.draw_ticks = -1
+    let done = encode_entity_event(slots[si].conn.entity_id, ENTITY_EVENT_USED_ITEM)
+    send_packet(mut slots[si].conn, S2C_ENTITY_EVENT, done.view_of())
+    if food {
+        let _ = handle_player_eat_food(mut slots, si, host.books)
+        return
+    }
+    if name == "milk_bucket" {
+        clear_effects(mut slots[si].conn)
+    } else {
+        for e in potion_effects(held.data.potion).view_of() {
+            apply_effect(mut slots, si, e)
         }
-        if slots[si].conn.game_mode == 1 { continue }
-        let empty: str = if name == "milk_bucket" { "minecraft:bucket" } else { "minecraft:glass_bottle" }
-        if parse_item_name_1211(empty) is .Some(id) {
-            slots[si].conn.hotbar[at] = ItemStack { item_id: id, count: 1 }
-            sync_hotbar_slot(mut slots[si].conn, at, host.books)
-        }
+    }
+    if slots[si].conn.game_mode == 1 { return }
+    let empty: str = if name == "milk_bucket" { "minecraft:bucket" } else { "minecraft:glass_bottle" }
+    if parse_item_name_1211(empty) is .Some(id) {
+        slots[si].conn.hotbar[at] = ItemStack { item_id: id, count: 1 }
+        sync_hotbar_slot(mut slots[si].conn, at, host.books)
     }
 }

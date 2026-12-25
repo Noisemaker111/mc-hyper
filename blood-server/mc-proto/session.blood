@@ -494,6 +494,15 @@ pub fn process_conn_rx(
     }
 }
 
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItem
+priv fn uses_other_hand(conn: ConnState, action: ClientAction) -> bool {
+    match action {
+        .UseHeldItem { offhand } => offhand,
+        .PlaceBlock { offhand, .. } => offhand,
+        _ => false,
+    }
+}
+
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
 priv fn reads_held_or_view(action: ClientAction) -> bool {
     match action {
@@ -590,7 +599,12 @@ pub fn dispatch_client_actions(
     mut host: WorldHost,
 ) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let need_vis_sync = false
+    let crossed = false
     for ai in 0u64..actions.len() {
+        // An action of the other hand runs with the hands crossed; this puts the last one's back.
+        if crossed { settle_hands(mut slots[actor_idx].conn, host.books) }
+        crossed = uses_other_hand(slots[actor_idx].conn, actions[ai])
+        if crossed { cross_hands(mut slots[actor_idx].conn) }
         match actions[ai] {
             ClientAction.EnteredPlay => {
                 announce_player_join(mut slots, actor_idx)
@@ -764,7 +778,7 @@ pub fn dispatch_client_actions(
                     broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
                 }
             },
-            ClientAction.PlaceBlock { clicked, face, cursor, sequence } => {
+            ClientAction.PlaceBlock { clicked, face, cursor, sequence, offhand } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let dim: u8 = slots[actor_idx].conn.dimension
                 let existing_res = try host.get_block_in_dim(dim, clicked)
@@ -814,7 +828,7 @@ pub fn dispatch_client_actions(
                 }
 
                 // A click goes to the block first, unless the player sneaks with something in hand.
-                if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
+                if !offhand && (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
                     if use_clicked_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                 }
 
@@ -875,16 +889,25 @@ pub fn dispatch_client_actions(
                     if at < slots[actor_idx].conn.hotbar.len() { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
                     continue
                 }
-                if raise_shield(mut slots[actor_idx].conn, offhand) || offhand { continue }
+                // Crossed, the other hand's item is the held one.
+                if raise_shield(mut slots[actor_idx].conn, false) {
+                    slots[actor_idx].conn.using_offhand = offhand
+                    continue
+                }
+                slots[actor_idx].conn.using_offhand = offhand
                 if !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
-                    if !start_drink(mut slots[actor_idx].conn) && !throw_potion(mut slots, actor_idx, mut host) {
-                        let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
+                    if !start_consume(mut slots[actor_idx].conn) {
+                        let _ = throw_potion(mut slots, actor_idx, mut host)
                     }
                 }
             },
             ClientAction.ReleaseUseItem => {
                 if slots[actor_idx].conn.blocking {
                     stop_using(mut slots[actor_idx].conn)
+                } else if slots[actor_idx].conn.using_offhand {
+                    cross_hands(mut slots[actor_idx].conn)
+                    release_bow(mut slots, actor_idx, mut host)
+                    settle_hands(mut slots[actor_idx].conn, host.books)
                 } else {
                     release_bow(mut slots, actor_idx, mut host)
                 }
@@ -911,6 +934,7 @@ pub fn dispatch_client_actions(
             },
         }
     }
+    if crossed { settle_hands(mut slots[actor_idx].conn, host.books) }
     if need_vis_sync {
         let _ = sync_player_visibility_simd(mut slots, mut host)
     }

@@ -238,6 +238,8 @@ public class StockClient {
     static int inventoryState;
     static int sequence, acked;
     static float health = -1;
+    /** Pushes the server gave this player, and how long it last said an item cools down. */
+    static int shoved, cooldownTicks;
     static final List<String> chat = new ArrayList<>();
     static int merchantOffers = -1;
     static net.minecraft.world.item.trading.MerchantOffers offers;
@@ -454,6 +456,10 @@ public class StockClient {
             entities.put(a.getId(), new Tracked(a.getType(), new double[] {a.getX(), a.getY(), a.getZ()}));
         } else if (p instanceof net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket d) {
             difficulty = d.getDifficulty().getKey();
+        } else if (p instanceof net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m && m.getId() == playerId) {
+            shoved++;
+        } else if (p instanceof net.minecraft.network.protocol.game.ClientboundCooldownPacket c) {
+            cooldownTicks = c.duration();
         } else if (p instanceof ClientboundRemoveEntitiesPacket r) {
             for (int id : r.getEntityIds()) entities.remove(id);
         } else if (p instanceof ClientboundTeleportEntityPacket t) {
@@ -1329,6 +1335,86 @@ public class StockClient {
         swapHands(Items.AIR);
         check(hotbarWith(Items.SHIELD) >= 0, "swapping back puts it in the hotbar");
         dumpLines.add("shield swapped-back " + (hotbarWith(Items.SHIELD) >= 0));
+        command("difficulty peaceful");
+    }
+
+    /** Puts `count` of `item` in the other hand, the rest of the inventory emptied first. */
+    static boolean offhand(String item, net.minecraft.world.item.Item as, int count) throws Exception {
+        command("clear " + NAME);
+        pump(300);
+        command("give " + NAME + " minecraft:" + item + " " + count);
+        check(until(3000, () -> hotbarWith(as) >= 0), "given " + item);
+        int slot = hotbarWith(as);
+        if (slot < 0) return false;
+        hold(slot);
+        swapHands(as);
+        return true;
+    }
+
+    static void useOffhand() throws Exception {
+        play(new ServerboundUseItemPacket(InteractionHand.OFF_HAND, ++sequence, (float) yaw, (float) pitch));
+    }
+
+    /** What the other hand does beyond a shield: places, eats, throws, drinks and shoots. */
+    static void handsSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        heal();
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+
+        if (offhand("torch", Items.TORCH, 4)) {
+            BlockPos floor = new BlockPos(px + 1, py - 1, pz);
+            var hit = Vec3.atCenterOf(floor).add(0, 0.5, 0);
+            play(new ServerboundUseItemOnPacket(InteractionHand.OFF_HAND, new BlockHitResult(hit, Direction.UP, floor, false), ++sequence));
+            check(until(3000, () -> block(floor.above()).is(Blocks.TORCH) && inventory[45].getCount() == 3), "the other hand places a torch: " + describe(inventory[45]));
+            dumpLines.add("hand placed " + describe(block(floor.above())) + " " + inventory[45].getCount());
+        }
+
+        give("hunger 60 255");
+        check(until(20000, () -> food <= 14), "hungry: " + food);
+        command("effect clear " + NAME);
+        pump(500);
+        if (offhand("bread", Items.BREAD, 2)) {
+            look((float) yaw, 0);
+            useOffhand();
+            pump(400);
+            release();
+            pump(1500);
+            check(inventory[45].getCount() == 2, "a bite let go of early eats nothing: " + describe(inventory[45]));
+            dumpLines.add("hand stopped-early " + inventory[45].getCount());
+            int before = food;
+            useOffhand();
+            check(!until(800, () -> inventory[45].getCount() == 1), "eating takes a moment");
+            check(until(3000, () -> inventory[45].getCount() == 1 && food > before), "then fills the bar: " + before + " -> " + food);
+            release();
+            dumpLines.add("hand ate " + (food - before) + " " + inventory[45].getCount());
+        }
+
+        if (offhand("splash_potion[minecraft:potion_contents={potion:\"minecraft:weakness\"}]", Items.SPLASH_POTION, 1)) {
+            look((float) yaw, 90);
+            useOffhand();
+            check(until(3000, () -> effects.containsKey("minecraft:weakness") && inventory[45].isEmpty()), "thrown from the other hand: " + effects);
+            dumpLines.add("hand threw " + effects.containsKey("minecraft:weakness") + " " + inventory[45].isEmpty());
+        }
+
+        if (offhand("milk_bucket", Items.MILK_BUCKET, 1)) {
+            useOffhand();
+            check(until(4000, () -> effects.isEmpty() && inventory[45].is(Items.BUCKET)), "drunk from the other hand: " + describe(inventory[45]));
+            release();
+            dumpLines.add("hand drank " + effects.isEmpty() + " " + describe(inventory[45]));
+        }
+
+        if (offhand("bow", Items.BOW, 1)) {
+            command("give " + NAME + " minecraft:arrow 2");
+            check(until(3000, () -> arrows() == 2), "two arrows: " + arrows());
+            look((float) yaw, 0);
+            useOffhand();
+            pump(1500);
+            release();
+            check(until(3000, () -> arrows() == 1 && inventory[45].getDamageValue() == 1), "shot from the other hand: " + arrows() + " " + describe(inventory[45]));
+            dumpLines.add("hand shot " + arrows() + " " + inventory[45].getDamageValue());
+        }
         command("difficulty peaceful");
     }
 
@@ -2208,6 +2294,26 @@ public class StockClient {
             say("A hit you");
             hear("B felt it");
         }
+        // An axe on a raised shield.
+        command("give StockPal minecraft:shield 1");
+        command("give " + NAME + " minecraft:iron_axe 1");
+        command("effect give StockPal minecraft:instant_health 1 4");
+        check(until(3000, () -> hotbarWith(Items.IRON_AXE) >= 0), "given an axe");
+        hold(Math.max(0, hotbarWith(Items.IRON_AXE)));
+        say("A armed you");
+        hear("B is guarding");
+        pal = otherPlayer();
+        if (pal != null) {
+            walkTo(pal.getValue().at()[0], pal.getValue().at()[2] - 1.5, 0.2158, 80);
+            // The axe is at full strength again.
+            pump(1500);
+            int before = shoved;
+            raw(0x16, pal.getKey(), 1, 0);
+            pump(800);
+            dumpLines.add("duo chop pushed " + (shoved > before));
+        }
+        say("A chopped");
+        hear("B checked");
         hear("B leaves");
         check(until(8000, () -> otherPlayer() == null && !listed.containsValue("StockPal")), "a player who leaves disappears");
     }
@@ -2260,6 +2366,23 @@ public class StockClient {
         hear("A hit you");
         check(until(3000, () -> health < before), "their punch hurts: " + before + " -> " + health);
         say("B felt it");
+        hear("A armed you");
+        check(until(3000, () -> hotbarWith(Items.SHIELD) >= 0), "given a shield");
+        hold(Math.max(0, hotbarWith(Items.SHIELD)));
+        swapHands(Items.SHIELD);
+        // Facing the other player, who comes from the north.
+        look(180, 0);
+        useOffhand();
+        pump(800);
+        float guarded = health;
+        say("B is guarding");
+        hear("A chopped");
+        check(until(2000, () -> cooldownTicks == 100), "an axe knocks the shield down: " + cooldownTicks);
+        check(health >= guarded, "and hurts nothing: " + guarded + " -> " + health);
+        dumpLines.add("duo guard health-kept " + (health >= guarded));
+        dumpLines.add("duo guard cooldown " + cooldownTicks);
+        release();
+        say("B checked");
         pump(500);
         say("B leaves");
         pump(800);
@@ -2295,6 +2418,7 @@ public class StockClient {
                 case "mobs" -> mobsSession();
                 case "blows" -> blowsSession();
                 case "shield" -> shieldSession();
+                case "hands" -> handsSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);
