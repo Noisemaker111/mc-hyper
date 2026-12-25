@@ -171,16 +171,12 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         let tmp = std.r#test.TempDir.with_prefix("blood_anvil_p3_")?
         defer { let _ = try tmp.close() }
         let root: str = tmp.path()
-
-        // Create Overworld, DIM-1 (Nether), DIM1 (End), and modded `dimensions/ae2/spatial`.
         std.sys.Fs.make_dir_all(std.path.join(root, "region"))?
         std.sys.Fs.make_dir_all(std.path.join(root, "entities"))?
         std.sys.Fs.make_dir_all(std.path.join(root, "poi"))?
         std.sys.Fs.make_dir_all(std.path.join(root, "DIM-1/region"))?
         std.sys.Fs.make_dir_all(std.path.join(root, "DIM1/region"))?
         std.sys.Fs.make_dir_all(std.path.join(root, "dimensions/ae2/spatial/region"))?
-
-        // Overworld r.0.0.mca: 2 chunks (chunk (0,0) inhabited=5000 with ae2:controller, chunk (1,0) inhabited=0 unvisited)
         // Plus inject a 3-sector fragmentation gap and 1 corrupt out-of-bounds slot (slot 500)!
         let ow_reg = RegionFile.new()
         ow_reg.set_chunk(
@@ -201,11 +197,7 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         ow_frag.put_u32_be(500u64 * 4u64, (9999u32 << 8u32) | 2u32)
         let ow_path: str = std.path.join(root, "region/r.0.0.mca")
         std.sys.Fs.write_atomic(ow_path, ow_frag.view_of())?
-
-        // Overworld zero-byte .mca file (just like real ATM10 saves!).
         std.sys.Fs.write_atomic(std.path.join(root, "region/r.1.0.mca"), [])?
-
-        // Overworld sibling entities/r.0.0.mca: chunk (0,0) has zombie riding chicken, chunk (1,0) has cow.
         let ow_ent = RegionFile.new()
         ow_ent.set_chunk(
             chunk_slot(0i32, 0i32),
@@ -220,14 +212,10 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
             make_test_entity_chunk(1i32, 0i32, "minecraft:cow", 20.5, 70.0, 3.0, .None),
         )?
         write_region_file_atomic(std.path.join(root, "entities/r.0.0.mca"), ow_ent, DEFAULT_ZLIB_LEVEL)?
-
-        // Overworld sibling poi/r.0.0.mca: chunk (0,0) and chunk (1,0) both have 1 POI record.
         let ow_poi = RegionFile.new()
         ow_poi.set_chunk(chunk_slot(0i32, 0i32), 1700000010u32, COMPRESSION_ZLIB, make_test_poi_chunk())?
         ow_poi.set_chunk(chunk_slot(1i32, 0i32), 1700000011u32, COMPRESSION_ZLIB, make_test_poi_chunk())?
         write_region_file_atomic(std.path.join(root, "poi/r.0.0.mca"), ow_poi, DEFAULT_ZLIB_LEVEL)?
-
-        // Nether DIM-1/region/r.0.0.mca: chunk (0,0) inhabited=15000 with spawner.
         let neth_reg = RegionFile.new()
         neth_reg.set_chunk(
             chunk_slot(0i32, 0i32),
@@ -236,8 +224,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
             make_test_region_chunk(0i32, 0i32, 15000i64, "minecraft:spawner", .Some("minecraft:mob_spawner"), .None),
         )?
         write_region_file_atomic(std.path.join(root, "DIM-1/region/r.0.0.mca"), neth_reg, DEFAULT_ZLIB_LEVEL)?
-
-        // End DIM1/region/r.0.0.mca: chunk (0,0) inhabited=0 with end_portal_frame.
         let end_reg = RegionFile.new()
         end_reg.set_chunk(
             chunk_slot(0i32, 0i32),
@@ -246,8 +232,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
             make_test_region_chunk(0i32, 0i32, 0i64, "minecraft:end_portal_frame", .None, .None),
         )?
         write_region_file_atomic(std.path.join(root, "DIM1/region/r.0.0.mca"), end_reg, DEFAULT_ZLIB_LEVEL)?
-
-        // Modded dimension dimensions/ae2/spatial/region/r.0.0.mca: chunk (0,0) inhabited=80000 with ae2:controller.
         let mod_reg = RegionFile.new()
         mod_reg.set_chunk(
             chunk_slot(0i32, 0i32),
@@ -256,8 +240,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
             make_test_region_chunk(0i32, 0i32, 80000i64, "ae2:controller", .Some("ae2:controller"), .Some("ae2_grid_id")),
         )?
         write_region_file_atomic(std.path.join(root, "dimensions/ae2/spatial/region/r.0.0.mca"), mod_reg, DEFAULT_ZLIB_LEVEL)?
-
-        // 1) Scan entire multi-dimension world.
         let scan = scan_world(root, ScanOptions.default())?
         assert scan.dimensions.len() == 4u64
         assert scan.total_files == 7u64
@@ -277,8 +259,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         assert scan.inhabited.under_10m == 1u64
         assert scan.inhabited.under_1h == 1u64
         assert scan.inhabited.over_1h == 1u64
-
-        // 2) Zero-copy search: find-block, find-entity, find-nbt-key.
         let fb_ctrl = find_block_in_world(root, "ae2:controller", SearchOptions.default())?
         assert fb_ctrl.total_matches == 2u64
         assert fb_ctrl.matches.len() == 2u64
@@ -305,8 +285,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         assert fk.total_matches == 2u64
         assert fk.matches[0u64].x == 3i32 && fk.matches[0u64].y == 18i32 && fk.matches[0u64].z == 5i32
         assert fk.matches[0u64].preview == "quantum_link_42"
-
-        // 3) Defrag dry-run leaves file untouched; real defrag reclaims 3 sectors + repairs corrupt slot!
         let d_dry_opts = DefragOptions { dry_run: true, remove_empty_files: false, batch_budget_bytes: DEFAULT_WORLD_BATCH_BYTES }
         let d_dry = defrag_world(root, d_dry_opts)?
         assert d_dry.files_rewritten == 1u64
@@ -322,8 +300,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         assert compacted_ow.len() == ow_clean.len()
         let decoded_ow = decode_region(compacted_ow.view_of())?
         assert decoded_ow.populated_count() == 2u64
-
-        // 4) Trim dry-run + real trim with `min_inhabited_ticks = 1000` (prunes Overworld (1,0) and End (0,0),
         //    plus Overworld sibling entities/poi slot (1,0), and removes empty End region + zero-byte r.1.0.mca!).
         let t_dry_opts = TrimOptions {
             min_inhabited_ticks: 1000i64,
@@ -347,8 +323,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         // Empty End region & zero-byte r.1.0.mca should be removed!
         assert !(std.sys.Fs.exists(std.path.join(root, "DIM1/region/r.0.0.mca"))?)
         assert !(std.sys.Fs.exists(std.path.join(root, "region/r.1.0.mca"))?)
-
-        // Re-scan after trim: 0 corruptions, 0 wasted bytes, all 3 inhabited chunks intact, pruned cow & spawner gone!
         let after_scan = scan_world(root, ScanOptions.default())?
         assert after_scan.region_chunks == 3u64
         assert after_scan.entity_chunks == 1u64
@@ -362,8 +336,6 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         assert after_cow.total_matches == 0u64
         let after_ctrl = find_block_in_world(root, "ae2:controller", SearchOptions.default())?
         assert after_ctrl.total_matches == 2u64
-
-        // 5) Exercise CLI dispatcher end-to-end on the temp world.
         let scan_args: Vec<str> = ["scan", root.clone(), "--top", "5"]
         assert run_anvil_cli_args(scan_args.view_of()) == 0u8
         let fb_args: Vec<str> = ["find-block", root.clone(), "ae2:controller", "--limit", "5"]
@@ -378,6 +350,32 @@ test "world_tools multi-dimension scan, corruption audit, defrag, trim, and zero
         assert run_anvil_cli_args(trim_args.view_of()) == 0u8
         let bad_args: Vec<str> = ["not-a-command"]
         assert run_anvil_cli_args(bad_args.view_of()) == 1u8
+    }
+}
+
+test "defrag keeps chunks it cannot read, and a last sector nobody padded" {
+    let chunk = std.bytes.of_str("chunk")
+    let one = patch_region_chunk_raw(Vec.new<u8>().view_of(), 0u64, 1u32, COMPRESSION_NONE, chunk.view_of(), DEFAULT_ZLIB_LEVEL)?
+    let mca = patch_region_chunk_raw(one.view_of(), 1u64, 1u32, COMPRESSION_NONE, chunk.view_of(), DEFAULT_ZLIB_LEVEL)?
+    let short: Vec<u8> = []
+    short.push_bytes(mca[0u64..(3u64 * SECTOR_BYTES + 10u64)])
+    assert defrag_region_bytes(short.view_of()).chunks_kept == 2u64
+    mca[2u64 * SECTOR_BYTES + 4u64] = 4u8 // LZ4
+    mca[3u64 * SECTOR_BYTES + 4u64] = 130u8 // zlib in an external .mcc file
+    assert defrag_region_bytes(mca.view_of()).chunks_kept == 2u64
+}
+
+test "trim keeps chunks that carry no InhabitedTime" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_anvil_trim_")?
+        defer { let _ = try tmp.close() }
+        // An entities file named without its folder, as when run from inside `entities/`.
+        let reg = RegionFile.new()
+        reg.set_chunk(0u64, 1u32, COMPRESSION_ZLIB, make_test_entity_chunk(0i32, 0i32, "minecraft:cow", 1.0, 70.0, 1.0, .None))?
+        let path: str = std.path.join(tmp.path(), "r.0.0.mca")
+        write_region_file_atomic(path, reg, DEFAULT_ZLIB_LEVEL)?
+        assert trim_world(path, TrimOptions.default(1000i64))?.chunks_pruned == 0u64
+        assert std.sys.Fs.exists(path)?
     }
 }
 

@@ -329,7 +329,7 @@ priv fn audit_region_bytes(
         }
     }
 
-    let total_sectors: u64 = bytes.len() / SECTOR_BYTES
+    let total_sectors: u64 = (bytes.len() + SECTOR_BYTES - 1u64) / SECTOR_BYTES
     let sector_owner: Vec<i32> = Vec.filled<i32>(total_sectors, -1i32)
     let corrupt_slots: u64 = 0u64
     let minimal_sectors: u64 = 2u64
@@ -360,8 +360,9 @@ priv fn audit_region_bytes(
         let s0: u64 = sector_off.to_u64()
         let sc: u64 = sector_cnt.to_u64()
         let start: u64 = s0 * SECTOR_BYTES
+        // A server pads the last sector only on a clean close (`RegionFile.padToFullSector`).
         let cap: u64 = sc * SECTOR_BYTES
-        if start + cap > bytes.len() {
+        if start + 5u64 > bytes.len() {
             corrupt_slots += 1u64
             if issues.len() < 16u64 {
                 issues.push(move CorruptionIssue {
@@ -404,7 +405,7 @@ priv fn audit_region_bytes(
         // Validate chunk header length and compression scheme before adding to worklist.
         let length: u32 = std.bytes.load_u32_be(bytes, start)
         let len_u64: u64 = length.to_u64()
-        if len_u64 == 0u64 || len_u64 + 4u64 > cap {
+        if len_u64 == 0u64 || len_u64 + 4u64 > cap || start + 4u64 + len_u64 > bytes.len() {
             corrupt_slots += 1u64
             if issues.len() < 16u64 {
                 issues.push(move CorruptionIssue {
@@ -417,21 +418,6 @@ priv fn audit_region_bytes(
             }
             continue
         }
-        let comp: u8 = bytes[start + 4u64]
-        if comp != COMPRESSION_GZIP && comp != COMPRESSION_ZLIB && comp != COMPRESSION_NONE {
-            corrupt_slots += 1u64
-            if issues.len() < 16u64 {
-                issues.push(move CorruptionIssue {
-                    dim: dim.clone(),
-                    path: path.clone(),
-                    slot: slot.to_i64(),
-                    kind: "unsupported_compression",
-                    detail: "compression=${comp}",
-                })
-            }
-            continue
-        }
-
         for k in 0u64..sc {
             if s0 + k < total_sectors {
                 sector_owner[s0 + k] = slot.to_i32()
@@ -1682,11 +1668,14 @@ pub fn trim_region_bytes(
         } else {
             fallback_cz
         }
-        let inh: i64 = if tape.find_field_str(raw, 0u32, "InhabitedTime") is .Some(ii) {
-            if tape.entries[ii.to_u64()].tag == TAG_LONG { tape.read_i64(raw, ii) } else { 0i64 }
-        } else {
-            0i64
+        // No `InhabitedTime` (an entities or POI file, a pre-1.18 `Level` chunk): nothing says
+        // it was never visited, so it stays.
+        let found = tape.find_field_str(raw, 0u32, "InhabitedTime")
+        let .Some(ii) = found else {
+            keep_mask[item.slot] = true
+            continue
         }
+        let inh: i64 = if tape.entries[ii.to_u64()].tag == TAG_LONG { tape.read_i64(raw, ii) } else { 0i64 }
 
         let in_spawn: bool = if keep_spawn_radius >= 0i32 {
             let ax: i32 = if cx < 0i32 { -cx } else { cx }
