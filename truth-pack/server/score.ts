@@ -4,14 +4,15 @@
 //                                                     clients, plugins, vanilla), saying what differs; <name> alone does the same
 //   bun truth-pack/server/score.ts --against <commit> refuses (exit 1) if a feature that commit matched no longer does
 //   bun truth-pack/server/score.ts --door-two         door two instead: the rounds with mods, and how much of the time ran in Blood
-//   ... --json                                        one line: {product, matched, total, features: [{id, pass}]}
+//   ... --json                                        one line: {product, matched, total, features: [{id, pass}]},
+//                                                     or, when there is no score, {product, finished: false, error} and exit 1
 // No game, no client and no Java runs. For the score and for door, every server, trunk's too, is built from its sources and
 // played in this run, in a folder of this run's own: a server or a list of matches lying in a cache is nobody's word. The
 // quick check is only for its builder: it builds in the builder's own checkout, waits for nobody else's build, and plays the
 // same server again without building it.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
@@ -76,6 +77,9 @@ function sourcesOf(root: string) {
   return { list, sources, blood, key, mods };
 }
 async function compile(blood: string, root: string, store: string[], binary: string) {
+  // The packages the lock names lie beside the sources, so a folder, account or machine that is new has none; with them there it is an instant's look.
+  const packages = await run([blood, "pkg", "fetch"], root);
+  if (packages.code !== 0) throw new Error(`the server's Blood packages do not arrive (${packages.code ?? "out of time"}):\n${packages.text.slice(-3000)}`);
   const r = await run([blood, ...store, "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", binary], join(root, "blood-server/app"),
     { PATH: `${dirname(blood)}${delimiter}${process.env.PATH}` }, 280_000); // two servers from nothing on a busy machine
   // A store that belongs to another checkout builds that checkout's sources, with only a warning.
@@ -264,13 +268,14 @@ function checkout(commit: string, to: string): string | null {
 const family = (feature: string) => feature.split(/[./]/)[0].replace(/(-reopened|-other)+$/, "");
 /** What part of the goal a round is about. */
 const groupOf = (round: string) => WIDE[round]?.family ?? "vanilla 1.21.1";
+const productOf = (args: string[]) => (args.includes("--door-two") ? "Hyper MC door two" : "Hyper MC server");
 const idOf = (feature: string) => `${family(feature)}.${feature.slice(family(feature).length).replace(/^[-/]/, "")}`;
 
 async function main() {
   const args = process.argv.slice(2);
   const at = args.indexOf("--against");
   const against = at >= 0 ? args.splice(at, 2)[1] : null;
-  const json = args.includes("--json"), doorTwo = args.includes("--door-two"), named = args.filter((a) => !a.startsWith("--")).flatMap((a) => a.split(",")), one = named.length === 1 ? named[0] : undefined, product = doorTwo ? "Hyper MC door two" : "Hyper MC server";
+  const json = args.includes("--json"), doorTwo = args.includes("--door-two"), named = args.filter((a) => !a.startsWith("--")).flatMap((a) => a.split(",")), one = named.length === 1 ? named[0] : undefined, product = productOf(args);
   // With --json, stdout is the one line and nothing else.
   const say = json ? console.error : console.log;
   mkdirSync(CACHE, { recursive: true });
@@ -321,7 +326,12 @@ async function main() {
   }
 }
 
-if (isMainThread) await main();
+if (isMainThread) await main().catch((e) => {
+  console.error(e);
+  // Whoever asked for the line is told why there is no score, in a line that cannot be taken for one.
+  if (process.argv.includes("--json")) writeSync(1, `${JSON.stringify({ product: productOf(process.argv), finished: false, error: String(e?.message ?? e).slice(0, 4000) })}\n`);
+  process.exit(1);
+});
 else {
   const names = load<Names>("names");
   parentPort!.on("message", async ([r, binary, stock, from, shown]) => {

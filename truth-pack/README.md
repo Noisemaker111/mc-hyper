@@ -7,11 +7,12 @@ bun truth-pack/server/score.ts                   # Hyper MC server: N of M recor
 bun truth-pack/server/score.ts --family redstone # the builder's quick check: one round (or a few, a,b,c) and what differs
 bun truth-pack/server/score.ts --family plugins  # the same for a whole family: vanilla, clients, versions, plugins
 bun truth-pack/server/score.ts craft/place-chest # one feature
-bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, each family's count, every feature's pass
+bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, each family's count, every feature's pass;
+                                                           # with no score, {product, finished: false, error} and exit 1
 bun truth-pack/server/score.ts --door-two        # Hyper MC door two: the same for servers with mods, and whose code ran
 ```
 
-No game and no client runs, and no Java but the class files door two's mods need. It needs `bun`, `blood`, `unzip`, `xz` and `curl`; the first run on a machine fetches the servers, mods and plugins it plays on (each checked by hash), lets their own installers unpack them, and compiles the server from nothing, some minutes. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache.
+No game and no client runs, and no Java but the class files door two's mods need. It needs `bun`, `blood`, `unzip`, `xz` and `curl`; the first run on a machine fetches the servers, mods and plugins it plays on (each checked by hash), lets their own installers unpack them, fetches the Blood packages the server's lock names, and compiles the server from nothing, some minutes. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache.
 
 **The pack is still too small to report a percentage from.** It is scripted play on quiet worlds, and it has no part builders cannot see. See [what is missing](#what-is-missing).
 
