@@ -195,7 +195,7 @@ async function families(java: string, game: string, jars: string[], classes: str
   const cp = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
   // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
   const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-  const neoforge = (name: string) => (["WireFamily", "MovementFamily"].includes(name) && patched ? patched + ":" : "");
+  const neoforge = (name: string) => (["WireFamily", "MovementFamily", "SurroundingsFamily"].includes(name) && patched ? patched + ":" : "");
   const names = readdirSync(join(agent, "bench")).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
     .filter((n) => !only.length || only.includes(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);

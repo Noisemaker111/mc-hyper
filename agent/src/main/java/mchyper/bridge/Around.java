@@ -1,0 +1,69 @@
+// What creatures ask about their surroundings: the parts of patch/AroundPatch, each on only when all the game's code it stands in for is the game's own.
+package mchyper.bridge;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import mchyper.agent.Log;
+
+public final class Around {
+    private Around() {}
+
+    public static final class Part {
+        final Shadow shadow;
+        private final Set<String> proved = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+        public int needed;
+        private volatile String refused;
+        private volatile boolean ready;
+
+        Part(String id) { shadow = Shadow.of(id); }
+
+        public String id() { return shadow.id; }
+
+        public void proved(String cls) { proved.add(cls); }
+
+        public void refuse(String why) {
+            if (refused != null) return;
+            refused = why;
+            ready = false;
+            Log.info(shadow.id + " stays stock: " + why);
+        }
+
+        public boolean on() {
+            if (!ready) {
+                if (refused != null || proved.size() < needed) return false;
+                ready = true;
+                Log.info(shadow.id + ": answered by the drop-in");
+            }
+            return !shadow.disabled();
+        }
+
+        public boolean sample() { return shadow.sample(); }
+        public void verified() { shadow.verified(); }
+        public void fallback() { shadow.fallback(); }
+        public void mismatch(String why) { shadow.mismatch(why); }
+    }
+
+    public static final Part FLUID = new Part("entity-tick.fluid-check"), FIRE = new Part("entity-tick.fire-check"), PATH = new Part("entity-tick.path-hazards"),
+        OVERLAP = new Part("entity-tick.shape-overlap"), POI = new Part("entity-tick.poi-search");
+
+    /** Facts of a block state only the game's own code can give (src/game/.../HyperAround); without it both are "ask the game". */
+    public interface Looks {
+        boolean fluid(Object state);
+        boolean hazard(Object state);
+    }
+
+    public static volatile Looks looks;
+
+    /** Run by a patched class's initialiser: defines the class beside it; where that fails its parts stay stock. */
+    public static void define(java.lang.invoke.MethodHandles.Lookup in, String names) {
+        String[] n = names.split(" ");
+        String why = GameClasses.define(in, n);
+        if (why == null) return;
+        if (n[n.length - 1].equals("HyperShapes")) OVERLAP.refuse(why);
+        else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
+        else for (Part p : new Part[] { FLUID, FIRE, PATH }) p.refuse(why);
+    }
+
+    /** The game bound its tags again: what they say of a block may have changed. */
+    public static void tagsChanged() { Collide.again(); }
+}
