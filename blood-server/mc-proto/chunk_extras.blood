@@ -12,6 +12,7 @@ priv const SKULL_KEYS: str = "profile note_block_sound custom_name"
 /// spawner, beacon, structure block, end gateway, conduit, jigsaw, campfire, brushable block, pot
 priv const WHOLE: str = "9 14 20 21 25 31 32 39 40"
 
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdateTag
 priv fn client_sees(type_id: u8, key: str) -> bool {
     if type_id == 7u8 || type_id == 8u8 { return SIGN_KEYS.split(" ").contains(key) }
     if type_id == 19u8 { return BANNER_KEYS.split(" ").contains(key) }
@@ -21,6 +22,8 @@ priv fn client_sees(type_id: u8, key: str) -> bool {
 }
 
 /// The chunk's NBT as the server last read or wrote it; empty for a chunk that has none.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.read
 priv fn chunk_root(base_nbt: [u8]) -> anvil.NbtRoot {
     if base_nbt.len() > 0u64 {
         if (try anvil.decode_nbt(base_nbt)) is .Ok(root) { return move root }
@@ -28,11 +31,14 @@ priv fn chunk_root(base_nbt: [u8]) -> anvil.NbtRoot {
     anvil.NbtRoot.unnamed(anvil.NbtCompound.with_capacity(1u64))
 }
 
+/// @derived net/minecraft/world/level/chunk/LevelChunk.getBlockEntity
 priv fn cell_key(x: u8, y: i32, z: u8) -> u64 {
     ((y + 2048).to_i64().to_u64() << 8u32) | (x.to_u64() << 4u32) | z.to_u64()
 }
 
 /// A compound as the network sends it: the type byte and the body, with no root name.
+///
+/// @derived net/minecraft/network/FriendlyByteBuf.writeNbt
 priv fn network_compound(move body: anvil.NbtCompound, mut out: std.bytes.Bytes) {
     let named = anvil.encode_nbt(anvil.NbtRoot.unnamed(move body))
     out.push_byte(10u8)
@@ -41,6 +47,8 @@ priv fn network_compound(move body: anvil.NbtCompound, mut out: std.bytes.Bytes)
 
 /// The packet's block entity list: one entry per block that has one, its data taken from the
 /// chunk's NBT with the server's own changes (`live`) over it.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.write
 priv fn encode_block_entities(
     cells: [mc_world.BlockEntityCell],
     mut root: anvil.NbtRoot,
@@ -93,6 +101,8 @@ priv fn encode_block_entities(
 }
 
 /// One section's stored light array, `.None` when the chunk holds none for it.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.read
 priv fn light_index(sec: anvil.NbtCompound, key: str) -> Option<u64> {
     let .Some(at) = sec.find_index(key) else { return .None }
     let .ByteArray { items } = sec.entries[at].tag else { return .None }
@@ -104,6 +114,8 @@ priv fn light_index(sec: anvil.NbtCompound, key: str) -> Option<u64> {
 /// world stores no array for an unlit section, so below the highest stored one a missing array is
 /// sent as dark, and above it nothing is sent, which the client reads as open sky. `false` when
 /// the chunk has no usable light (generated here, or changed since it was last lit).
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.prepareSectionData
 priv fn encode_stored_light(root: anvil.NbtRoot, min_section: i32, sections: u64, mut out: std.bytes.Bytes) -> bool {
     if mc_world.compound_int_or(root.value, "isLightOn", 0) == 0 { return false }
     let .Some(sidx) = root.value.find_index("sections") else { return false }
