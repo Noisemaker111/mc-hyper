@@ -90,6 +90,25 @@ public class JdkDiffGen {
         pool(Comparator.class, "java.util.Comparator.<String>reverseOrder()");
         pool(java.util.stream.Collector.class, "java.util.stream.Collectors.toList()");
         pool(Runnable.class, "() -> {}");
+        pool(StringBuffer.class, "new StringBuffer(\"abc\")");
+        pool(WeakHashMap.class, "new WeakHashMap<>(java.util.Map.of(\"a\", 1))");
+        pool(IdentityHashMap.class, "new IdentityHashMap<>(java.util.Map.of(\"a\", 1))");
+        pool(EnumMap.class, "new EnumMap<>(java.util.Map.of(Nest.Color.GREEN, 1, Nest.Color.RED, 2))");
+        pool(Hashtable.class, "new Hashtable<>(java.util.Map.of(\"a\", 1))");
+        pool(Properties.class, "new Properties()");
+        pool(Enum.class, "Nest.Color.GREEN");
+        pool(Exception.class, "new Exception(\"m\")");
+        pool(RuntimeException.class, "new RuntimeException(\"m\")");
+        pool(java.io.IOException.class, "new java.io.IOException(\"m\")");
+        pool(java.lang.reflect.InvocationTargetException.class, "new java.lang.reflect.InvocationTargetException(new RuntimeException(\"c\"))");
+        pool(java.util.concurrent.atomic.AtomicReferenceArray.class, "new java.util.concurrent.atomic.AtomicReferenceArray<>(new Object[] {\"a\", \"b\"})");
+        pool(java.nio.charset.Charset.class, "java.nio.charset.StandardCharsets.UTF_8");
+        pool(java.nio.file.OpenOption[].class, "new java.nio.file.OpenOption[0]");
+        pool(java.nio.file.CopyOption[].class, "new java.nio.file.CopyOption[0]");
+        pool(java.nio.file.LinkOption[].class, "new java.nio.file.LinkOption[0]");
+        pool(java.nio.file.attribute.FileAttribute[].class, "new java.nio.file.attribute.FileAttribute<?>[0]");
+        pool(java.io.InputStream.class, "new java.io.ByteArrayInputStream(new byte[] {1, 2, 3})");
+        pool(java.io.OutputStream.class, "new java.io.ByteArrayOutputStream()");
     }
 
     static Class<?> Function() { return java.util.function.Function.class; }
