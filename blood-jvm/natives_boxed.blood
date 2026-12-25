@@ -182,7 +182,11 @@ priv fn try_extended_host_native_f(
         }
         if name == "compareTo" && (desc == "(Ljava/lang/String;)I" || desc == "(Ljava/lang/Object;)I") {
             let a = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-            let b = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            let other = jval_as_ref(args[1u64])?
+            if other != 0u32 && !(state.heap.kinds.view_of()[other.to_u64() - 1u64] is .StringObj { .. }) {
+                fail host_throw(mut state.heap, "java/lang/ClassCastException", "compareTo of a non-String with a String")
+            }
+            let b = heap_read_string(state.heap, other)?
             return .Some(.Some(jval_int(compare_str_lex(a, b))))
         }
         if name == "hashCode" && desc == "()I" {
@@ -217,7 +221,7 @@ priv fn try_extended_host_native_f(
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
             let start = jval_as_int(args[1u64])?
             let end = jval_as_int(args[2u64])?
-            if start < 0i32 || end < start || end.to_u64() > s.len() { fail string_index_error(mut state.heap, end, s.len()) }
+            if start < 0i32 || end < start || end.to_u64() > s.len() { return .None }
             return .Some(.Some(.Ref { id: state.heap.alloc_string(s[start.to_u64()..end.to_u64()].clone()) }))
         }
         if name == "startsWith" && desc == "(Ljava/lang/String;)Z" {
@@ -304,7 +308,7 @@ priv fn try_extended_host_native_f(
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
             let a = jval_as_int(args[1u64])?
             let b = jval_as_int(args[2u64])?
-            if a < 0i32 || b < a || b.to_u64() > s.len() { fail .ArrayIndexOutOfBounds { index: b, len: s.len() } }
+            if a < 0i32 || b < a || b.to_u64() > s.len() { return .None }
             return .Some(.Some(.Ref { id: state.heap.alloc_string(s[a.to_u64()..b.to_u64()].clone()) }))
         }
         if name == "regionMatches" && (desc == "(ILjava/lang/String;II)Z" || desc == "(ZILjava/lang/String;II)Z") {
@@ -326,7 +330,7 @@ priv fn try_extended_host_native_f(
         if name == "codePointAt" && desc == "(I)I" {
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
             let idx = jval_as_int(args[1u64])?
-            if idx < 0i32 || idx.to_u64() >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+            if idx < 0i32 || idx.to_u64() >= s.len() { return .None }
             return .Some(.Some(jval_int(s.byte(idx.to_u64()).to_i32())))
         }
         if name == "replace" && desc == "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;" {
@@ -474,6 +478,7 @@ priv fn try_extended_host_native_g(
             let dst_r = jval_as_ref(args[3u64])?
             let dbeg = jval_as_int(args[4u64])?.to_u64()
             let units = str_to_utf16_units(s)
+            if jval_as_int(args[1u64])? < 0i32 || jval_as_int(args[2u64])? < 0i32 || send < sbeg || send > units.len() { return .None }
             if dst_r != 0u32 && state.heap.kinds.view_of()[dst_r.to_u64() - 1u64] is .CharArray { idx: ci } {
                 let k = sbeg
                 let di = dbeg
@@ -508,11 +513,16 @@ priv fn try_extended_host_native_g(
             return .Some(.Some(jval_int(str_utf16_len(s).to_i32())))
         }
         if name == "charAt" && desc == "(I)C" {
-            return .Some(.Some(jval_int(str_utf16_char_at(s, jval_as_int(args[1u64])?)?)))
+            let at = jval_as_int(args[1u64])?
+            if at < 0i32 || at.to_u64() >= str_utf16_len(s) { return .None }
+            return .Some(.Some(jval_int(str_utf16_char_at(s, at)?)))
         }
         if name == "subSequence" && desc == "(II)Ljava/lang/CharSequence;" {
-            let s0 = jval_as_int(args[1u64])?.to_u64()
-            let s1 = jval_as_int(args[2u64])?.to_u64()
+            let from = jval_as_int(args[1u64])?
+            let to = jval_as_int(args[2u64])?
+            if from < 0i32 || to < from || to.to_u64() > str_utf16_len(s) { return .None }
+            let s0 = from.to_u64()
+            let s1 = to.to_u64()
             let units = str_to_utf16_units(s)
             let tb = std.text.Builder.new()
             let k = s0

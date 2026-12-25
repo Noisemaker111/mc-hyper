@@ -578,7 +578,10 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 return .Some(.Some(.Ref { id: state.unnamed_module_ref }))
             }
             if name == "getPackageName" && desc == "()Ljava/lang/String;" {
-                let path = split_hidden(cname).0
+                let element = cname.clone()
+                while element.starts_with("[") { element = field_desc_to_class_name(element[1u64..element.len()].clone()) }
+                if element != cname && is_primitive_class_name(element) { element = "java/lang/Object" }
+                let path = split_hidden(element).0
                 let last_s: Option<u64> = .None
                 for i in 0u64..path.len() {
                     if path.byte(i) == 47u8 { last_s = .Some(i) }
@@ -603,6 +606,12 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let mods = if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     let own = classes[cid].reflect.member_flags ?? classes[cid].access_flags
                     (own & 0xffdfu16).to_i32()
+                } else if cname.starts_with("[") {
+                    // An array class: its element's access, abstract and final (`Class.getModifiers`).
+                    let element = cname.clone()
+                    while element.starts_with("[") { element = field_desc_to_class_name(element[1u64..element.len()].clone()) }
+                    let own: u16 = if find_loaded_class_idx(state.class_map, element) is .Some(cid) { classes[cid].reflect.member_flags ?? classes[cid].access_flags } else { ACC_PUBLIC }
+                    ((own & (ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED)) | ACC_ABSTRACT | ACC_FINAL).to_i32()
                 } else { 1i32 }
                 return .Some(.Some(jval_int(mods)))
             }

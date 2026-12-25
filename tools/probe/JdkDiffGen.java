@@ -210,6 +210,8 @@ public class JdkDiffGen {
                 static boolean changes(Object x) { return x == null || x instanceof Boolean; }
                 static String show(Object o) {
                     if (o == null) return "null";
+                    // HotSpot lists members in no promised order.
+                    if (o instanceof Member[] m) return Arrays.stream(m).map(String::valueOf).sorted().toList().toString();
                     if (o instanceof Object[] a) return Arrays.deepToString(a);
                     if (o instanceof int[] a) return Arrays.toString(a);
                     if (o instanceof byte[] a) return Arrays.toString(a);
