@@ -1,0 +1,513 @@
+/// Mineshafts: how one spreads from its room, and what each piece digs and builds.
+namespace overworld
+
+/// The kinds of piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftRoom
+const ROOM: u8 = 0
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor
+const CORRIDOR: u8 = 1
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCrossing
+const CROSSING: u8 = 2
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftStairs
+const STAIRS: u8 = 3
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextInt
+@inline(always)
+priv fn draw(mut r: worldgen.LegacyRandomSource, bound: i32) -> i32 { r.next_int_bound(bound.to_i64().to_u32()).to_i64().to_i32() }
+
+/// The mineshaft that begins in a chunk, if one does.
+///
+/// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
+/// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.legacyProbabilityReducerWithDouble
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
+fn Land.begin_shaft(mut l: Land, cx: i32, cz: i32) -> Option<Start> {
+    let chance = large_feature_random(l.seed, cx, cz)
+    if chance.next_double() >= 0.004f32.to_f64() { return .None }
+    let choice = large_feature_random(l.seed, cx, cz)
+    let first: u64 = draw(mut choice, 2).to_i64().to_u64()
+    if l.lay_out(MINESHAFT + first, cx, cz) is .Some(s) { return .Some(move s) }
+    l.lay_out(MINESHAFT + 1u64 - first, cx, cz)
+}
+
+/// Lays out one kind of mineshaft, if the biome where it ends up has it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftStructure.generatePiecesAndAdjust
+/// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePiecesBuilder.moveBelowSeaLevel
+priv fn Land.lay_out(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let r = large_feature_random(l.seed, cx, cz)
+    let _ = r.next_double()
+    let x0: i32 = cx * 16 + 2
+    let z0: i32 = cz * 16 + 2
+    let x1: i32 = x0 + 7 + draw(mut r, 6)
+    let y1: i32 = 54 + draw(mut r, 6)
+    let z1: i32 = z0 + 7 + draw(mut r, 6)
+    let box = Box { x0, y0: 50, z0, x1, y1, z1 }
+    let s = Start { which, cx, cz, box, pieces: [Piece { kind: ROOM, box, way: 0u64, depth: 0, rails: false, spiders: false, spawner_in: .None }], doors: [] }
+    s.room_ways(mut r)
+    s.measure()
+    let b = s.box
+    let by: i32 = 0
+    if which == MINESHAFT {
+        let top: i32 = b.y1 - b.y0 + 1 - 64 + 1
+        if top < 53 { top += draw(mut r, 53 - top) }
+        by = top - b.y1
+    } else {
+        let high = l.base_height(b.x0 + (b.x1 - b.x0 + 1) / 2, b.z0 + (b.z1 - b.z0 + 1) / 2)
+        let to: i32 = if high <= 63 { 63 } else { 63 + draw(mut r, high - 63 + 1) }
+        by = to - (b.y0 + (b.y1 - b.y0 + 1) / 2)
+    }
+    s.lift(by)
+    if l.welcomes(which, cx * 16 + 8, 50 + by, cz * 16) { .Some(move s) } else { .None }
+}
+
+/// The box a new piece would have, or none if it would run into another.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.findCorridorSize
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCrossing.findCrossing
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftStairs.findStairs
+priv fn Start.room_for(s: Start, mut r: worldgen.LegacyRandomSource, kind: u8, x: i32, y: i32, z: i32, way: u64) -> Option<Box> {
+    let tries: i32 = if kind == CORRIDOR { draw(mut r, 3) + 2 } else { 1 }
+    let low: i32 = if kind == STAIRS { -5 } else { 0 }
+    let high: i32 = if kind == CROSSING && draw(mut r, 4) == 0 { 6 } else { 2 }
+    // How far it goes to either side of the line it follows.
+    let left: i32 = if kind == CROSSING { -1 } else { 0 }
+    let right: i32 = if kind == CROSSING { 3 } else { 2 }
+    while tries > 0 {
+        let long: i32 = if kind == CORRIDOR { tries * 5 - 1 } else if kind == CROSSING { 4 } else { 8 }
+        let b: Box = if way == 2u64 {
+            Box { x0: left, y0: low, z0: -long, x1: right, y1: high, z1: 0 }
+        } else if way == 3u64 {
+            Box { x0: left, y0: low, z0: 0, x1: right, y1: high, z1: long }
+        } else if way == 4u64 {
+            Box { x0: -long, y0: low, z0: left, x1: 0, y1: high, z1: right }
+        } else {
+            Box { x0: 0, y0: low, z0: left, x1: long, y1: high, z1: right }
+        }
+        let to = b.moved(x, y, z)
+        let free = true
+        for i in 0u64..s.pieces.len() { if s.pieces[i].box.meets(to) { free = false } }
+        if free { return .Some(to) }
+        tries -= 1
+    }
+    .None
+}
+
+/// Adds a piece and all that follows from it, and gives its box.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces.generateAndAddPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces.createRandomShaftPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftStairs.addChildren
+priv fn Start.spread(mut s: Start, mut r: worldgen.LegacyRandomSource, x: i32, y: i32, z: i32, way: u64, depth: i32) -> Option<Box> {
+    if depth > 8 || std.i32.abs(x - s.pieces[0u64].box.x0) > 80 || std.i32.abs(z - s.pieces[0u64].box.z0) > 80 { return .None }
+    let roll = draw(mut r, 100)
+    let kind: u8 = if roll >= 80 { CROSSING } else if roll >= 70 { STAIRS } else { CORRIDOR }
+    let .Some(box) = s.room_for(mut r, kind, x, y, z, way) else { return .None }
+    let rails: bool = kind == CORRIDOR && draw(mut r, 3) == 0
+    let spiders: bool = kind == CORRIDOR && !rails && draw(mut r, 23) == 0
+    let p = Piece { kind, box, way, depth: depth + 1, rails, spiders, spawner_in: .None }
+    s.pieces.push(p)
+    if kind == CORRIDOR {
+        s.corridor_ways(mut r, p)
+    } else if kind == CROSSING {
+        s.crossing_ways(mut r, p)
+    } else {
+        let _ = if way == 2u64 {
+            s.spread(mut r, box.x0, box.y0, box.z0 - 1, way, p.depth)
+        } else if way == 3u64 {
+            s.spread(mut r, box.x0, box.y0, box.z1 + 1, way, p.depth)
+        } else if way == 4u64 {
+            s.spread(mut r, box.x0 - 1, box.y0, box.z0, way, p.depth)
+        } else {
+            s.spread(mut r, box.x1 + 1, box.y0, box.z0, way, p.depth)
+        }
+    }
+    .Some(box)
+}
+
+/// What goes on from a corridor: from its end one way of three, and from its sides.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.addChildren
+priv fn Start.corridor_ways(mut s: Start, mut r: worldgen.LegacyRandomSource, p: Piece) {
+    let b = p.box
+    let turn = draw(mut r, 4)
+    let y: i32 = b.y0 - 1 + draw(mut r, 3)
+    let side: u64 = if turn <= 1 { 0u64 } else if turn == 2 { 1u64 } else { 2u64 }
+    let (x, z, way): (i32, i32, u64) = match p.way * 3u64 + side {
+        6u64 => (b.x0, b.z0 - 1, 2u64),
+        7u64 => (b.x0 - 1, b.z0, 4u64),
+        8u64 => (b.x1 + 1, b.z0, 5u64),
+        9u64 => (b.x0, b.z1 + 1, 3u64),
+        10u64 => (b.x0 - 1, b.z1 - 3, 4u64),
+        11u64 => (b.x1 + 1, b.z1 - 3, 5u64),
+        12u64 => (b.x0 - 1, b.z0, 4u64),
+        13u64 => (b.x0, b.z0 - 1, 2u64),
+        14u64 => (b.x0, b.z1 + 1, 3u64),
+        15u64 => (b.x1 + 1, b.z0, 5u64),
+        16u64 => (b.x1 - 3, b.z0 - 1, 2u64),
+        _ => (b.x1 - 3, b.z1 + 1, 3u64),
+    }
+    let _ = s.spread(mut r, x, y, z, way, p.depth)
+    if p.depth >= 8 { return }
+    let along_z: bool = p.way < 4u64
+    let at: i32 = (if along_z { b.z0 } else { b.x0 }) + 3
+    let end: i32 = if along_z { b.z1 } else { b.x1 }
+    while at + 3 <= end {
+        let which = draw(mut r, 5)
+        if which == 0 {
+            let _ = if along_z { s.spread(mut r, b.x0 - 1, b.y0, at, 4u64, p.depth + 1) } else { s.spread(mut r, at, b.y0, b.z0 - 1, 2u64, p.depth + 1) }
+        } else if which == 1 {
+            let _ = if along_z { s.spread(mut r, b.x1 + 1, b.y0, at, 5u64, p.depth + 1) } else { s.spread(mut r, at, b.y0, b.z1 + 1, 3u64, p.depth + 1) }
+        }
+        at += 5
+    }
+}
+
+/// What goes on from a crossing: three ways, and from an upper floor each way or not.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCrossing.addChildren
+priv fn Start.crossing_ways(mut s: Start, mut r: worldgen.LegacyRandomSource, p: Piece) {
+    let b = p.box
+    let ways: [u64; 3] = if p.way == 2u64 { [2u64, 4u64, 5u64] } else if p.way == 3u64 { [3u64, 4u64, 5u64] } else if p.way == 4u64 { [2u64, 3u64, 4u64] } else { [2u64, 3u64, 5u64] }
+    for i in 0u64..3u64 { s.out_of(mut r, b, b.y0, ways[i], p.depth) }
+    if b.y1 - b.y0 < 3 { return }
+    let upper: [u64; 4] = [2u64, 4u64, 5u64, 3u64]
+    for i in 0u64..4u64 {
+        if r.next_bits(1u32) != 0u32 { s.out_of(mut r, b, b.y0 + 4, upper[i], p.depth) }
+    }
+}
+
+/// One way out of a crossing.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCrossing.addChildren
+priv fn Start.out_of(mut s: Start, mut r: worldgen.LegacyRandomSource, b: Box, y: i32, way: u64, depth: i32) {
+    let _ = if way == 2u64 {
+        s.spread(mut r, b.x0 + 1, y, b.z0 - 1, way, depth)
+    } else if way == 3u64 {
+        s.spread(mut r, b.x0 + 1, y, b.z1 + 1, way, depth)
+    } else if way == 4u64 {
+        s.spread(mut r, b.x0 - 1, y, b.z0 + 1, way, depth)
+    } else {
+        s.spread(mut r, b.x1 + 1, y, b.z0 + 1, way, depth)
+    }
+}
+
+/// What goes out of the room: along each of its four walls, one after the other.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftRoom.addChildren
+priv fn Start.room_ways(mut s: Start, mut r: worldgen.LegacyRandomSource) {
+    let b = s.pieces[0u64].box
+    let tall: i32 = std.num.max(b.y1 - b.y0 + 1 - 4, 1)
+    for way in 2u64..6u64 {
+        let span: i32 = if way < 4u64 { b.x1 - b.x0 + 1 } else { b.z1 - b.z0 + 1 }
+        let at: i32 = 0
+        while at < span {
+            at += draw(mut r, span)
+            if at + 3 > span { break }
+            let y: i32 = b.y0 + draw(mut r, tall) + 1
+            if way == 2u64 {
+                if s.spread(mut r, b.x0 + at, y, b.z0 - 1, way, 0) is .Some(c) { s.doors.push(Box { x0: c.x0, y0: c.y0, z0: b.z0, x1: c.x1, y1: c.y1, z1: b.z0 + 1 }) }
+            } else if way == 3u64 {
+                if s.spread(mut r, b.x0 + at, y, b.z1 + 1, way, 0) is .Some(c) { s.doors.push(Box { x0: c.x0, y0: c.y0, z0: b.z1 - 1, x1: c.x1, y1: c.y1, z1: b.z1 }) }
+            } else if way == 4u64 {
+                if s.spread(mut r, b.x0 - 1, y, b.z0 + at, way, 0) is .Some(c) { s.doors.push(Box { x0: b.x0, y0: c.y0, z0: c.z0, x1: b.x0 + 1, y1: c.y1, z1: c.z1 }) }
+            } else {
+                if s.spread(mut r, b.x1 + 1, y, b.z0 + at, way, 0) is .Some(c) { s.doors.push(Box { x0: b.x1 - 1, y0: c.y0, z0: c.z0, x1: b.x1, y1: c.y1, z1: c.z1 }) }
+            }
+            at += 4
+        }
+    }
+}
+
+/// Whether a fluid touches a piece in this chunk, or the biome bars it: then this chunk gets none of it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftPiece.isInInvalidLocation
+priv fn Land.shaft_barred(l: Land, b: Box) -> bool {
+    let x0: i32 = std.num.max(b.x0 - 1, l.cx * 16)
+    let y0: i32 = std.num.max(b.y0 - 1, -63)
+    let z0: i32 = std.num.max(b.z0 - 1, l.cz * 16)
+    let x1: i32 = std.num.min(b.x1 + 1, l.cx * 16 + 15)
+    let y1: i32 = std.num.min(b.y1 + 1, 319)
+    let z1: i32 = std.num.min(b.z1 + 1, l.cz * 16 + 15)
+    if (SHAFT_BARRED >> l.biome((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2).to_u32()) & 1u64 == 1u64 { return true }
+    for y in y0..y1 + 1 {
+        for x in x0..x1 + 1 {
+            for z in z0..z1 + 1 {
+                if (y == y0 || y == y1 || x == x0 || x == x1 || z == z0 || z == z1) && l.has(x, y, z, SET_LIQUID) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Puts a block of a mineshaft down, unless one of its own stands there. `mesa` is 1 for the badlands' kind.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.placeBlock
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftPiece.canBeReplaced
+priv fn Land.shaft_block(mut l: Land, mesa: u64, at: (i32, i32, i32), state: u16) {
+    if !l.own(at) { return }
+    let old = l.block(at.0, at.1, at.2)
+    for i in 0u64..4u64 {
+        let k: u64 = mesa * 8u64 + i * 2u64
+        if old >= SHAFT_KEPT[k] && old <= SHAFT_KEPT[k + 1u64] { return }
+    }
+    l.put(at.0, at.1, at.2, state)
+    // Fences and torches look at what is beside them once the chunk is first used.
+    let fence: bool = state >= SHAFT_KEPT[6u64] && state <= SHAFT_KEPT[7u64] || state >= SHAFT_KEPT[14u64] && state <= SHAFT_KEPT[15u64]
+    if fence || state >= SHAFT_TURNED[3u64] && state <= SHAFT_TURNED[18u64] { l.settle(at.0, at.1, at.2) }
+}
+
+/// Fills a box of the world with the air of caves.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateBox
+priv fn Land.hollow(mut l: Land, mesa: u64, b: Box) {
+    for y in b.y0..b.y1 + 1 {
+        for x in std.num.max(b.x0, l.cx * 16)..std.num.min(b.x1, l.cx * 16 + 15) + 1 {
+            for z in std.num.max(b.z0, l.cz * 16)..std.num.min(b.z1, l.cz * 16 + 15) + 1 { l.shaft_block(mesa, (x, y, z), CAVE_AIR) }
+        }
+    }
+}
+
+/// Hollows a stretch of a passage: all its width, from one height and depth to another.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateBox
+priv fn Land.hollow_way(mut l: Land, mesa: u64, p: Piece, y0: i32, z0: i32, y1: i32, z1: i32) {
+    for y in y0..y1 + 1 {
+        for x in 0i32..3 {
+            for z in z0..z1 + 1 { l.shaft_block(mesa, p.at(x, y, z), CAVE_AIR) }
+        }
+    }
+}
+
+/// Digs and builds this chunk's part of a mineshaft's piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftStairs.postProcess
+fn Land.shaft_piece(mut l: Land, start: u64, piece: u64) {
+    let p = l.starts[start].pieces[piece]
+    let mesa: u64 = l.starts[start].which - MINESHAFT
+    if l.shaft_barred(p.box) { return }
+    if p.kind == ROOM {
+        l.shaft_room(mesa, start, p.box)
+    } else if p.kind == CROSSING {
+        l.shaft_crossing(mesa, p.box)
+    } else if p.kind == CORRIDOR {
+        l.shaft_corridor(mesa, start, piece, p)
+    } else {
+        l.hollow_way(mesa, p, 5, 0, 7, 1)
+        l.hollow_way(mesa, p, 0, 7, 2, 8)
+        for i in 0i32..5 { l.hollow_way(mesa, p, 5 - i - (if i < 4 { 1 } else { 0 }), 2 + i, 7 - i, 2 + i) }
+    }
+}
+
+/// The room: its floor stays, its roof is a dome.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftRoom.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.generateUpperHalfSphere
+priv fn Land.shaft_room(mut l: Land, mesa: u64, start: u64, b: Box) {
+    l.hollow(mesa, b.between(b.y0 + 1, std.num.min(b.y0 + 3, b.y1)))
+    for i in 0u64..l.starts[start].doors.len() {
+        let d = l.starts[start].doors[i]
+        l.hollow(mesa, d.between(d.y1 - 2, d.y1))
+    }
+    let wide: f32 = (b.x1 - b.x0 + 1).to_f32()
+    let tall: f32 = (b.y1 - b.y0 - 4 + 1).to_f32()
+    let long: f32 = (b.z1 - b.z0 + 1).to_f32()
+    let mx: f32 = b.x0.to_f32() + wide / 2.0f32
+    let mz: f32 = b.z0.to_f32() + long / 2.0f32
+    for y in b.y0 + 4..b.y1 + 1 {
+        let v: f32 = (y - b.y0 - 4).to_f32() / tall
+        for x in b.x0..b.x1 + 1 {
+            let u: f32 = (x.to_f32() - mx) / (wide * 0.5f32)
+            for z in b.z0..b.z1 + 1 {
+                let w: f32 = (z.to_f32() - mz) / (long * 0.5f32)
+                if u * u + v * v + w * w <= 1.05f32 { l.shaft_block(mesa, (x, y, z), CAVE_AIR) }
+            }
+        }
+    }
+}
+
+/// A crossing: hollow both ways, a pillar in each corner that has a roof, and a floor.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCrossing.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCrossing.placeSupportPillar
+priv fn Land.shaft_crossing(mut l: Land, mesa: u64, b: Box) {
+    let by_x = Box { x0: b.x0, y0: b.y0, z0: b.z0 + 1, x1: b.x1, y1: b.y1, z1: b.z1 - 1 }
+    let by_z = Box { x0: b.x0 + 1, y0: b.y0, z0: b.z0, x1: b.x1 - 1, y1: b.y1, z1: b.z1 }
+    if b.y1 - b.y0 + 1 > 3 {
+        l.hollow(mesa, by_z.between(b.y0, b.y0 + 2))
+        l.hollow(mesa, by_x.between(b.y0, b.y0 + 2))
+        l.hollow(mesa, by_z.between(b.y1 - 2, b.y1))
+        l.hollow(mesa, by_x.between(b.y1 - 2, b.y1))
+        l.hollow(mesa, Box { x0: b.x0 + 1, y0: b.y0 + 3, z0: b.z0 + 1, x1: b.x1 - 1, y1: b.y0 + 3, z1: b.z1 - 1 })
+    } else {
+        l.hollow(mesa, by_z)
+        l.hollow(mesa, by_x)
+    }
+    let planks: u16 = SHAFT_WOOD[mesa * 3u64]
+    let corners: [(i32, i32); 4] = [(b.x0 + 1, b.z0 + 1), (b.x0 + 1, b.z1 - 1), (b.x1 - 1, b.z0 + 1), (b.x1 - 1, b.z1 - 1)]
+    for i in 0u64..4u64 {
+        let (x, z) = corners[i]
+        if l.is(l.own_block((x, b.y1 + 1, z)), SET_AIR) { continue }
+        for y in b.y0..b.y1 + 1 { l.shaft_block(mesa, (x, y, z), planks) }
+    }
+    for x in b.x0..b.x1 + 1 {
+        for z in b.z0..b.z1 + 1 { l.shaft_floor(planks, (x, b.y0 - 1, z)) }
+    }
+}
+
+/// Lays a plank where the floor would not hold.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftPiece.setPlanksBlock
+priv fn Land.shaft_floor(mut l: Land, planks: u16, at: (i32, i32, i32)) {
+    if l.under_ground(at) && !l.has(at.0, at.1, at.2, SET_STURDY[1u64]) { l.put(at.0, at.1, at.2, planks) }
+}
+
+/// Where cobwebs may hang round a frame: across, along, and how likely.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.postProcess
+const WEBS: [(i32, i32, f32); 8] = [(0, -1, 0.1f32), (2, -1, 0.1f32), (0, 1, 0.1f32), (2, 1, 0.1f32), (0, -2, 0.05f32), (2, -2, 0.05f32), (0, 2, 0.05f32), (2, 2, 0.05f32)]
+
+/// A corridor: a frame every five blocks, cobwebs, carts, perhaps rails or a spider spawner.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.postProcess
+priv fn Land.shaft_corridor(mut l: Land, mesa: u64, start: u64, piece: u64, p: Piece) {
+    let long: i32 = if p.way < 4u64 { p.box.z1 - p.box.z0 } else { p.box.x1 - p.box.x0 }
+    let turned: u64 = (p.way - 2u64) * 8u64
+    let planks: u16 = SHAFT_WOOD[mesa * 3u64]
+    l.hollow_way(mesa, p, 0, 0, 1, long)
+    for x in 0i32..3 {
+        for z in 0i32..long + 1 { if l.dice.float() <= 0.8f32 { l.shaft_block(mesa, p.at(x, 2, z), CAVE_AIR) } }
+    }
+    if p.spiders {
+        for y in 0i32..2 {
+            for x in 0i32..3 {
+                for z in 0i32..long + 1 { if l.dice.float() <= 0.6f32 && l.under_ground(p.at(x, y, z)) { l.shaft_block(mesa, p.at(x, y, z), COBWEB) } }
+            }
+        }
+    }
+    // Once the spawner is in, no other chunk draws for it; its own does again if it is made anew.
+    let here = chunk_key(l.cx, l.cz)
+    let wanted: bool = p.spiders && (if p.spawner_in is .Some(k) { k == here } else { true })
+    let z: i32 = 2
+    while z < long {
+        l.shaft_frame(mesa, p, z)
+        for i in 0u64..8u64 {
+            let at = p.at(WEBS[i].0, 2, z + WEBS[i].1)
+            if l.under_ground(at) && l.dice.float() < WEBS[i].2 && l.held(at) { l.shaft_block(mesa, at, COBWEB) }
+        }
+        if l.dice.under(100) == 0 { l.shaft_cart(mesa, turned, p.at(2, 0, z - 1)) }
+        if l.dice.under(100) == 0 { l.shaft_cart(mesa, turned, p.at(0, 0, z + 1)) }
+        if wanted {
+            let at = p.at(1, 0, z - 1 + l.dice.under(3))
+            if l.own(at) && l.under_ground(at) {
+                wanted = false
+                l.starts[start].pieces[piece].spawner_in = .Some(here)
+                l.put(at.0, at.1, at.2, SPAWNER)
+                l.keep(at.0, at.1, at.2, true, 0i64, 4u32)
+            }
+        }
+        z += 5
+    }
+    for x in 0i32..3 {
+        for along in 0i32..long + 1 { l.shaft_floor(planks, p.at(x, -1, along)) }
+    }
+    l.shaft_posts(mesa, p, 2)
+    if long > 4 { l.shaft_posts(mesa, p, long - 2) }
+    if !p.rails { return }
+    for along in 0i32..long + 1 {
+        if !l.is(l.own_block(p.at(1, -1, along)), SET_FULL) { continue }
+        let chance: f32 = if l.under_ground(p.at(1, 0, along)) { 0.7f32 } else { 0.9f32 }
+        if l.dice.float() < chance { l.shaft_block(mesa, p.at(1, 0, along), SHAFT_TURNED[turned]) }
+    }
+}
+
+/// A frame across a corridor where the roof is whole: two posts and a beam, now and then only its ends.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.placeSupport
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftPiece.isSupportingBox
+priv fn Land.shaft_frame(mut l: Land, mesa: u64, p: Piece, z: i32) {
+    for x in 0i32..3 { if l.is(l.own_block(p.at(x, 3, z)), SET_AIR) { return } }
+    let turned: u64 = (p.way - 2u64) * 8u64
+    let planks: u16 = SHAFT_WOOD[mesa * 3u64]
+    for y in 0i32..2 {
+        l.shaft_block(mesa, p.at(0, y, z), SHAFT_TURNED[turned + 4u64 + mesa * 2u64])
+        l.shaft_block(mesa, p.at(2, y, z), SHAFT_TURNED[turned + 5u64 + mesa * 2u64])
+    }
+    if l.dice.under(4) == 0 {
+        l.shaft_block(mesa, p.at(0, 2, z), planks)
+        l.shaft_block(mesa, p.at(2, 2, z), planks)
+        return
+    }
+    for x in 0i32..3 { l.shaft_block(mesa, p.at(x, 2, z), planks) }
+    if l.dice.float() < 0.05f32 { l.shaft_block(mesa, p.at(1, 2, z - 1), SHAFT_TURNED[turned + 2u64]) }
+    if l.dice.float() < 0.05f32 { l.shaft_block(mesa, p.at(1, 2, z + 1), SHAFT_TURNED[turned + 3u64]) }
+}
+
+/// Whether two blocks round a place give a cobweb hold.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.hasSturdyNeighbours
+priv fn Land.held(l: Land, at: (i32, i32, i32)) -> bool {
+    let n: u64 = 0u64
+    for way in 0u64..6u64 {
+        let to: (i32, i32, i32) = (at.0 + WAYS[way].0, at.1 + WAYS[way].1, at.2 + WAYS[way].2)
+        if l.own(to) && l.has(to.0, to.1, to.2, SET_STURDY[way ^ 1u64]) { n += 1u64 }
+    }
+    n >= 2u64
+}
+
+/// A cart with a chest, on a rail of its own.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.createChest
+priv fn Land.shaft_cart(mut l: Land, mesa: u64, turned: u64, at: (i32, i32, i32)) {
+    if !l.own(at) || !l.has(at.0, at.1, at.2, SET_AIR) || l.has(at.0, at.1 - 1, at.2, SET_AIR) { return }
+    let along = l.dice.flip()
+    l.shaft_block(mesa, at, SHAFT_TURNED[turned + (if along { 0u64 } else { 1u64 })])
+    let seed = l.dice.long()
+    let .Some(s) = l.spot(at.0, at.2) else { return }
+    l.protos[s].carts.push(Cart { x: at.0, y: at.1, z: at.2, seed })
+}
+
+/// Holds up both sides of a corridor's floor where it is planked.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.placeDoubleLowerOrUpperSupport
+priv fn Land.shaft_posts(mut l: Land, mesa: u64, p: Piece, z: i32) {
+    for side in 0i32..2 {
+        let at = p.at(side * 2, -1, z)
+        if l.own_block(at) == SHAFT_WOOD[mesa * 3u64] { l.shaft_post(mesa, at.0, at.1, at.2) }
+    }
+}
+
+/// A post of logs down to the ground, or a chain up to the roof, whichever is nearer.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/MineshaftPieces$MineShaftCorridor.fillPillarDownOrChainUp
+priv fn Land.shaft_post(mut l: Land, mesa: u64, x: i32, y: i32, z: i32) {
+    let down = true
+    let up = true
+    let n: i32 = 1
+    while down || up {
+        if down {
+            let lava: bool = l.has(x, y - n, z, SET_LIQUID) && !l.has(x, y - n, z, SET_CANE_DRINK)
+            let gives: bool = l.has(x, y - n, z, SET_GIVES_WAY) && !lava
+            if !gives && l.has(x, y - n, z, SET_STURDY[1u64]) {
+                for to in y - n + 1..y { l.put(x, to, z, SHAFT_WOOD[mesa * 3u64 + 1u64]) }
+                return
+            }
+            down = n <= 20 && gives && y - n > -63
+        }
+        if up {
+            let gives = l.has(x, y + n, z, SET_GIVES_WAY)
+            if !gives && l.has(x, y + n, z, SET_HANGS) {
+                l.put(x, y + 1, z, SHAFT_WOOD[mesa * 3u64 + 2u64])
+                for to in y + 2..y + n { l.put(x, to, z, CHAIN) }
+                return
+            }
+            up = n <= 50 && gives && y + n < 319
+        }
+        n += 1
+    }
+}

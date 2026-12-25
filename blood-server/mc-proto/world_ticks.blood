@@ -465,37 +465,68 @@ pub fn keep_saved_ticks(mut sched: BlockTickScheduler, dim: u8, cp: mc_world.Chu
     sched.saved.push(move work)
 }
 
-/// Starts the chunks the world has come to run in: what generation left unsettled takes its shape
-/// from its neighbours, then the saved ticks begin to count.
+/// Starts the chunks the world has come to run in. One a player still waits for starts when the next batches
+/// have it: the game settles a chunk between two ticks, the world runs once, and then it is sent. Those round the spawn run
+/// before anybody comes.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
-priv fn start_saved(mut host: WorldHost) {
+priv fn start_saved(slots: [SessionSlot], mut host: WorldHost) needs { std.sys.Fs } {
     if host.tick_sched.saved.is_empty() { return }
     let kept: Vec<SavedWork> = []
     let all = std.mem.replace(mut host.tick_sched.saved, [])
+    let (_, spawn, far) = host.tick_sched.awake[0u64]
     for work in move all {
-        if !host.tick_sched.runs_in(work.dim, mc_world.BlockPos { x: work.at.x * 16, y: 0, z: work.at.z * 16 }, 1) {
-            kept.push(move work)
+        let runs = host.tick_sched.runs_in(work.dim, mc_world.BlockPos { x: work.at.x * 16, y: 0, z: work.at.z * 16 }, 1)
+        let by_spawn: bool = work.dim == DIM_OVERWORLD && abs_i32(work.at.x - spawn.x) <= far + 1 && abs_i32(work.at.z - spawn.z) <= far + 1
+        let waits = false
+        for i in 0u64..slots.len() {
+            if by_spawn || !slots[i].active || slots[i].conn.dimension != work.dim { continue }
+            for q in READY_AHEAD..slots[i].conn.pending_chunk_queue.len() { if slots[i].conn.pending_chunk_queue[q] == work.at { waits = true } }
+        }
+        if runs && !waits { start_work(mut host, work) } else { kept.push(move work) }
+    }
+    // The chunks loaded beside those may have brought work of their own.
+    for work in move kept { host.tick_sched.saved.push(move work) }
+}
+
+/// Starts a chunk that is about to be sent, if it has not run yet.
+///
+/// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
+pub fn start_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < host.tick_sched.saved.len() {
+        if host.tick_sched.saved[i].dim == dim && host.tick_sched.saved[i].at == cp {
+            let .Ok(work) = try host.tick_sched.saved.swap_remove(i) else { return }
+            start_work(mut host, work)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// What generation left unsettled takes its shape from its neighbours, which are there first, then the saved ticks begin to count.
+///
+/// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
+priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
+    for dx in -1i32..2 {
+        for dz in -1i32..2 { let _ = host.ensure_chunk_loaded_in_dim(work.dim, mc_world.ChunkPos { x: work.at.x + dx, z: work.at.z + dz }) }
+    }
+    host.swap_dim(work.dim)
+    for pos in work.unsettled.view_of() { settle_generated(mut host, pos) }
+    for t in work.ticks.view_of() {
+        let what: u16 = if t.fluid {
+            saved_fluid(t.what)
+        } else if worldgen.block_default_state_1211(t.what) is .Some(state) {
+            worldgen.state_id_to_block_idx_1211(state).to_u16()
+        } else {
             continue
         }
-        host.swap_dim(work.dim)
-        for pos in work.unsettled.view_of() { settle_generated(mut host, pos) }
-        for t in work.ticks.view_of() {
-            let what: u16 = if t.fluid {
-                saved_fluid(t.what)
-            } else if worldgen.block_default_state_1211(t.what) is .Some(state) {
-                worldgen.state_id_to_block_idx_1211(state).to_u16()
-            } else {
-                continue
-            }
-            let due: i64 = host.world_age + t.delay.to_i64()
-            let _ = host.tick_sched.schedule_for(due, t.priority.to_i8(), t.pos, if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }, what)
-        }
-        // None of this is to be done again when the chunk is next read.
-        if host.chunk_index.lookup(work.at) is .Some(ci) { host.chunk_cache[ci].dirty_save = true }
-        host.swap_dim(work.dim)
+        let due: i64 = host.world_age + t.delay.to_i64()
+        let _ = host.tick_sched.schedule_for(due, t.priority.to_i8(), t.pos, if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }, what)
     }
-    host.tick_sched.saved = move kept
+    // None of this is to be done again when the chunk is next read.
+    if host.chunk_index.lookup(work.at) is .Some(ci) { host.chunk_cache[ci].dirty_save = true }
+    host.swap_dim(work.dim)
 }
 
 /// @derived net/minecraft/world/level/chunk/LevelChunk.postProcessGeneration
@@ -612,10 +643,10 @@ pub fn WorldHost.swap_dim(mut host: WorldHost, dim: u8) {
 /// Runs every tick due at `host.world_age`, blocks before fluids, each in its own dimension.
 ///
 /// @derived net/minecraft/world/ticks/LevelTicks.tick
-pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 needs { std.sys.Fs } {
     host.updates.in_tick = true
     wake_ticks(slots.view_of(), mut host)
-    start_saved(mut host)
+    start_saved(slots.view_of(), mut host)
     for dim in 0u8..3u8 {
         host.swap_dim(dim)
         watch_containers(mut host)

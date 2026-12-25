@@ -168,13 +168,12 @@ pub fn OverworldGenEngine.load_structures(mut eng: OverworldGenEngine, jar_path:
 /// Each kind of structure this server places from a grid, with how many chunks it can reach.
 ///
 /// @derived net/minecraft/data/worldgen/StructureSets.bootstrap
-const PLACED: [(i32, i32, i64, i32); 11] = [
+const PLACED: [(i32, i32, i64, i32); 10] = [
     (worldgen.VILLAGE_SPACING, worldgen.VILLAGE_SEPARATION, worldgen.VILLAGE_SALT, 6),
     (worldgen.RUINED_PORTAL_SPACING, worldgen.RUINED_PORTAL_SEPARATION, worldgen.RUINED_PORTAL_SALT, 2),
     (worldgen.PILLAGER_OUTPOST_SPACING, worldgen.PILLAGER_OUTPOST_SEPARATION, worldgen.PILLAGER_OUTPOST_SALT, 5),
     (worldgen.IGLOO_SPACING, worldgen.IGLOO_SEPARATION, worldgen.IGLOO_SALT, 2),
     (worldgen.DESERT_TEMPLE_SPACING, worldgen.DESERT_TEMPLE_SEPARATION, worldgen.DESERT_TEMPLE_SALT, 1),
-    (worldgen.MINESHAFT_SPACING, worldgen.MINESHAFT_SEPARATION, worldgen.MINESHAFT_SALT, 1),
     (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 2),
     (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 2),
     (worldgen.SWAMP_HUT_SPACING, worldgen.SWAMP_HUT_SEPARATION, worldgen.SWAMP_HUT_SALT, 1),
@@ -338,7 +337,7 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     let at = eng.shape_chunk(pos)
     let biomes = eng.land.climate.chunk_biomes(pos.x, pos.z)
     worldgen.generate_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
-    eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed)
+    eng.placed_entities = structure_entities_nbt(eng.router, eng.scratch, eng.seed, eng.land.protos[at].carts)
     let dt: u64 = std.perf.now_ns() - t0
     eng.chunks_generated += 1u64
     eng.total_gen_ns += dt
@@ -1138,12 +1137,21 @@ pub fn generate_end_chunk(pos: ChunkPos, seed: u64) -> Chunk {
 /// The template entities placed in a chunk, moved to where they stand, each with an id of its own.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
-priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64) -> Vec<u8> {
-    let none: Vec<u8> = []
-    if scratch.jigsaw.placed.len() == 0u64 { return none }
-    let .Some(lib) = router.structures else { return none }
+priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64, carts: Vec<overworld.Cart>) -> Vec<u8> {
     let items: Vec<anvil.NbtTag> = []
+    for i in 0u64..carts.len() {
+        let (x, y, z): (f64, f64, f64) = (carts[i].x.to_f64() + 0.5, carts[i].y.to_f64() + 0.5, carts[i].z.to_f64() + 0.5)
+        let c = anvil.NbtCompound.with_capacity(6u64)
+        c.push("id", anvil.NbtTag.String { v: "minecraft:chest_minecart" })
+        c.push("Pos", double_triple_tag(x, y, z))
+        c.push("Rotation", float_pair_tag(0.0f32, 0.0f32))
+        c.push("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, x, y, z) })
+        c.push("LootTable", anvil.NbtTag.String { v: "minecraft:chests/abandoned_mineshaft" })
+        c.push("LootTableSeed", anvil.NbtTag.Long { v: carts[i].seed })
+        items.push(anvil.NbtTag.Compound { compound: move c })
+    }
     for i in 0u64..scratch.jigsaw.placed.len() {
+        let .Some(lib) = router.structures else { break }
         let at = scratch.jigsaw.placed[i]
         let e = lib.templates[at.template.to_u64()].entities[at.entity.to_u64()]
         let .Ok(root) = try anvil.decode_nbt(e.nbt.view_of()) else { continue }
@@ -1154,6 +1162,7 @@ priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: w
         c.set("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, at.x, at.y, at.z) })
         items.push(anvil.NbtTag.Compound { compound: move c })
     }
+    if items.len() == 0u64 { return [] }
     let top = anvil.NbtCompound.new()
     top.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
     anvil.encode_nbt(anvil.NbtRoot.unnamed(move top))

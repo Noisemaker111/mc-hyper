@@ -373,6 +373,9 @@ public final class FeatureTables {
         set("SET_KELP", "Kelp and its stem.", set(s -> s.is(Blocks.KELP) || s.is(Blocks.KELP_PLANT)));
         set("SET_KELP_TOP", "Kelp's growing end.", set(s -> s.is(Blocks.KELP)));
         set("SET_CHEST", "Chests.", set(s -> s.is(Blocks.CHEST)));
+        Set<Block> loose = tag(net.minecraft.tags.BlockTags.UNSTABLE_BOTTOM_CENTER);
+        set("SET_HANGS", "What a chain can hang from.", set(s -> !loose.contains(s.getBlock()) && !(s.getBlock() instanceof FallingBlock) && s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)));
+        set("SET_GIVES_WAY", "What the posts of structures pass through.", set(s -> s.isAir() || s.liquid() || s.is(Blocks.GLOW_LICHEN) || s.is(Blocks.SEAGRASS) || s.is(Blocks.TALL_SEAGRASS)));
         List<String> hold = new ArrayList<>(), firm = new ArrayList<>();
         for (Direction d : Direction.values()) { hold.add("" + holds(d)); firm.add("" + sturdy(d)); }
         ClimateTables.array("SET_HOLDS", "u64", "Blocks something can cling to, for each of their faces: down, up, north, south, west, east.", hold);

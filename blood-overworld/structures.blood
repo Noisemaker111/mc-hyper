@@ -1,0 +1,197 @@
+/// Where structures begin, what they are made of, and which of their pieces a chunk gets. Tables: `oracle/StructureTables.java`.
+namespace overworld
+
+/// How far from its first chunk a structure can reach, in chunks.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createReferences
+const REACH: i32 = 8
+
+/// A box of blocks, both ends in it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox
+@derive(Copy)
+pub struct Box {
+    pub x0: i32
+    pub y0: i32
+    pub z0: i32
+    pub x1: i32
+    pub y1: i32
+    pub z1: i32
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.intersects
+@inline(always)
+pub fn Box.meets(a: Box, b: Box) -> bool { a.x1 >= b.x0 && a.x0 <= b.x1 && a.z1 >= b.z0 && a.z0 <= b.z1 && a.y1 >= b.y0 && a.y0 <= b.y1 }
+
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.moved
+@inline(always)
+pub fn Box.moved(b: Box, x: i32, y: i32, z: i32) -> Box { Box { x0: b.x0 + x, y0: b.y0 + y, z0: b.z0 + z, x1: b.x1 + x, y1: b.y1 + y, z1: b.z1 + z } }
+
+/// The same box from one height to another.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.<init>
+@inline(always)
+pub fn Box.between(b: Box, y0: i32, y1: i32) -> Box { Box { x0: b.x0, y0, z0: b.z0, x1: b.x1, y1, z1: b.z1 } }
+
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.encapsulate
+pub fn Box.with(a: Box, b: Box) -> Box {
+    Box { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), z0: std.num.min(a.z0, b.z0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1), z1: std.num.max(a.z1, b.z1) }
+}
+
+/// One piece of a structure.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece
+@derive(Copy)
+pub struct Piece {
+    pub kind: u8
+    pub box: Box
+    /// The way it goes, as in `WAYS`.
+    pub way: u64
+    pub depth: i32
+    pub rails: bool
+    pub spiders: bool
+    /// The chunk its spawner went into, which is the only one that gets it.
+    pub spawner_in: Option<i64>
+}
+
+/// A structure that begins in a chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart
+pub struct Start {
+    /// Which it is, as in `STRUCTURE_NAMES`.
+    pub which: u64
+    pub cx: i32
+    pub cz: i32
+    pub box: Box
+    pub pieces: Vec<Piece>
+    /// The openings of a mineshaft's room.
+    pub doors: Vec<Box>
+}
+
+/// Works out the box round all pieces.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.createBoundingBox
+pub fn Start.measure(mut s: Start) {
+    s.box = s.pieces[0u64].box
+    for i in 1u64..s.pieces.len() { s.box = s.box.with(s.pieces[i].box) }
+}
+
+/// Moves all of it up or down.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePiecesBuilder.offsetPiecesVertically
+pub fn Start.lift(mut s: Start, by: i32) {
+    for i in 0u64..s.pieces.len() { s.pieces[i].box = s.pieces[i].box.moved(0, by, 0) }
+    for i in 0u64..s.doors.len() { s.doors[i] = s.doors[i].moved(0, by, 0) }
+    s.box = s.box.moved(0, by, 0)
+}
+
+/// Whether a structure may begin where a biome is.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.isValidBiome
+pub fn Land.welcomes(mut l: Land, which: u64, x: i32, y: i32, z: i32) -> bool {
+    (STRUCTURE_BIOMES[which] >> l.climate.at_block(x, y, z).to_u32()) & 1u64 == 1u64
+}
+
+/// The first free height over a column of ground and water, before surface and caves.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.getBaseHeight
+pub fn Land.base_height(mut l: Land, x: i32, z: i32) -> i32 {
+    l.ground.fill(mut l.climate, x >> 4, z >> 4)
+    l.ground.heights[column_of(x, z)]
+}
+
+/// Finds the structures that can reach a chunk.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
+fn Land.search(mut l: Land, cx: i32, cz: i32) {
+    for x in cx - REACH..cx + REACH + 1 {
+        for z in cz - REACH..cz + REACH + 1 {
+            // A 64 x 64 window of chunks already looked at.
+            let place: u64 = ((x & 63) * 64 + (z & 63)).to_i64().to_u64()
+            let key = chunk_key(x, z)
+            if l.searched[place] == key { continue }
+            l.searched[place] = key
+            let known = false
+            for i in 0u64..l.starts.len() { if l.starts[i].cx == x && l.starts[i].cz == z { known = true } }
+            if known { continue }
+            if l.begin_shaft(x, z) is .Some(s) { l.starts.push(move s) }
+        }
+    }
+}
+
+/// Where the game's table of a chunk's structures, of 32 places, puts one. It is gone through backwards, chunk 0, 0 first.
+///
+/// @derived it/unimi/dsi/fastutil/longs/LongOpenHashSet.add
+/// @derived it/unimi/dsi/fastutil/HashCommon.mix
+@overflow(wrap)
+priv fn turn_of(x: i32, z: i32) -> u64 {
+    if x == 0 && z == 0 { return 32u64 }
+    let h: u64 = ((z.to_i64() << 32) | (x.to_i64() & 0xffffffffi64)).cast_unsigned() * 0x9E3779B97F4A7C15u64
+    h ^= h >> 32u32
+    (h ^ (h >> 16u32)) & 31u64
+}
+
+/// Puts the parts of a step's structures that are in the chunk being decorated.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.applyBiomeDecoration
+/// @derived net/minecraft/world/level/StructureManager.startsForStructure
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart.placeInChunk
+@overflow(wrap)
+fn Land.raise(mut l: Land, step: u64, seed: i64) {
+    let here = Box { x0: l.cx * 16, y0: -63, z0: l.cz * 16, x1: l.cx * 16 + 15, y1: 319, z1: l.cz * 16 + 15 }
+    let near: Vec<u64> = []
+    for i in 0u64..l.starts.len() {
+        let s = l.starts[i]
+        if STRUCTURE_STEPS[s.which] == step && s.box.x1 >= here.x0 && s.box.x0 <= here.x1 && s.box.z1 >= here.z0 && s.box.z0 <= here.z1 { near.push(i) }
+    }
+    if near.len() == 0u64 { return }
+    for which in 0u64..STRUCTURE_STEPS.len() {
+        if STRUCTURE_STEPS[which] != step { continue }
+        let table: [Option<u64>; 33] = [.None; 33]
+        for x in l.cx - REACH..l.cx + REACH + 1 {
+            for z in l.cz - REACH..l.cz + REACH + 1 {
+                for i in 0u64..near.len() {
+                    if l.starts[near[i]].which != which || l.starts[near[i]].cx != x || l.starts[near[i]].cz != z { continue }
+                    let at = turn_of(x, z)
+                    while table[at].is_some() { at = (at + 1u64) & 31u64 }
+                    table[at] = .Some(near[i])
+                }
+            }
+        }
+        l.dice.set(seed + STRUCTURE_ORDER[which].cast_signed() + 10000i64 * step.cast_signed())
+        for back in 0u64..33u64 {
+            let .Some(i) = table[32u64 - back] else { continue }
+            for p in 0u64..l.starts[i].pieces.len() {
+                if l.starts[i].pieces[p].box.meets(here) { l.shaft_piece(i, p) }
+            }
+        }
+    }
+}
+
+/// Whether a place is in the chunk being decorated, where structures may build.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkGenerator.getWritableArea
+@inline(always)
+fn Land.own(l: Land, at: (i32, i32, i32)) -> bool { at.0 >> 4 == l.cx && at.2 >> 4 == l.cz && at.1 >= -63 && at.1 <= 319 }
+
+/// A place of a piece, which counts from its own corner and along its own way, in the world.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.getWorldPos
+@inline(always)
+pub fn Piece.at(p: Piece, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    let b = p.box
+    if p.way == 2u64 { return (b.x0 + x, b.y0 + y, b.z1 - z) }
+    if p.way == 3u64 { return (b.x0 + x, b.y0 + y, b.z0 + z) }
+    if p.way == 4u64 { return (b.x1 - z, b.y0 + y, b.z0 + x) }
+    (b.x0 + z, b.y0 + y, b.z0 + x)
+}
+
+/// Whether the block over a place was under the ground before anything was put there.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.isInterior
+fn Land.under_ground(l: Land, at: (i32, i32, i32)) -> bool { l.own((at.0, at.1 + 1, at.2)) && at.1 + 1 < l.height(FLOOR_BEFORE, at.0, at.2) }
+
+/// The block at a place, air if it is not this chunk's.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.getBlock
+fn Land.own_block(l: Land, at: (i32, i32, i32)) -> u16 { if l.own(at) { l.block(at.0, at.1, at.2) } else { 0u16 } }

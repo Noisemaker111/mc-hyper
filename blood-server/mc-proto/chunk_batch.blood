@@ -21,6 +21,7 @@ priv fn flush_next_chunk_batch(
     for i in 0u64..batch_n {
         let cp = conn.pending_chunk_queue[i]
         let ci: u64 = host.ensure_chunk_loaded_in_dim(dim, cp)
+        start_chunk(mut host, dim, cp)
         host.ensure_chunk_framed_in_dim(dim, ci, thresh)
         host.push_framed_chunk_in_dim(dim, ci, mut conn.tx)
         conn.packets_out += 1u64
@@ -47,3 +48,8 @@ priv fn flush_next_chunk_batch(
     host.chunks_streamed_total += batch_n
     batch_n
 }
+
+/// How many of the chunks a client waits for are made ready ahead: two full batches, since it may answer two in one tick.
+///
+/// @derived net/minecraft/server/network/PlayerChunkSender.sendNextChunks
+pub const READY_AHEAD: u64 = 50

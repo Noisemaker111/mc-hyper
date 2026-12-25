@@ -35,6 +35,17 @@ pub struct Keeper {
     pub mob: u32
 }
 
+/// A cart with a chest a structure left, and its loot seed.
+///
+/// @derived net/minecraft/world/entity/vehicle/MinecartChest.<init>
+@derive(Copy)
+pub struct Cart {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub seed: i64
+}
+
 /// One chunk being made.
 pub struct Proto {
     pub cx: i32
@@ -51,6 +62,7 @@ pub struct Proto {
     /// Fluids that run then: places, and whether it is lava.
     pub ticks: Vec<(u32, bool)>
     pub keepers: Vec<Keeper>
+    pub carts: Vec<Cart>
     /// Whether its own features are in, and whether it was handed out.
     grown: bool
     given: bool
@@ -64,6 +76,9 @@ pub struct Land {
     pub protos: Vec<Proto>
     /// Chunks handed out and let go since the last clearing.
     gone: Vec<i64>
+    /// The structures found so far, and which chunks were looked at for them.
+    pub starts: Vec<Start>
+    searched: Vec<i64>
     /// The sets of blocks each state is in.
     pub kinds: Vec<u64>
     pub dice: Dice
@@ -90,6 +105,8 @@ pub fn Land.new(seed: i64) -> Land {
         ground: Ground.new(seed),
         protos: [],
         gone: [],
+        starts: [],
+        searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
         kinds,
         dice: Dice.new(),
         geode_noise: GeodeNoise.new(seed),
@@ -104,7 +121,7 @@ pub fn Land.new(seed: i64) -> Land {
 
 /// @derived net/minecraft/world/level/ChunkPos.asLong
 @inline(always)
-priv fn chunk_key(cx: i32, cz: i32) -> i64 { (cx.to_i64() << 32) | (cz.to_i64() & 0xffffffffi64) }
+fn chunk_key(cx: i32, cz: i32) -> i64 { (cx.to_i64() << 32) | (cz.to_i64() & 0xffffffffi64) }
 
 /// Whether a state is in a set.
 ///
@@ -170,7 +187,7 @@ priv fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
             for x in 1u64..5u64 { present |= 1u64 << field.cells[y * 36u64 + z * 6u64 + x].to_u32() }
         }
     }
-    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], keepers: [], grown: false, given: false })
+    l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], keepers: [], carts: [], grown: false, given: false })
     l.protos.len() - 1u64
 }
 
@@ -194,6 +211,7 @@ priv fn Land.surround(mut l: Land, cx: i32, cz: i32) {
                 for dz in 0i32..3 { near[(dx * 3 + dz).to_i64().to_u64()] = l.ground_of(x + dx - 1, z + dz - 1) }
             }
             l.near = near
+            l.search(x, z)
             l.grow()
             l.protos[at].grown = true
         }
