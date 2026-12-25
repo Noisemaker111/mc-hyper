@@ -19,7 +19,7 @@ The Java half of the drop-in: real Java keeps running the game and every mod, an
 | --- | --- |
 | `bun agent/build.ts` | `build/mc-hyper.jar`: loader entry points around `mc-hyper-engine.jar`, which holds the Java 8 class files, shaded ASM 9.11.1, the rules and the Blood library |
 | `bun agent/build.ts test` | unit tests on Java 8, 17, 21, 25, each on the JDK-zlib reference backend and on the Blood library |
-| `bun agent/build.ts families LIBRARIES REGION` | each replaced family through the game's own code, plain Java against the drop-in jar: time per chunk, identical content or exit 1. Today: chunk load and save |
+| `bun agent/build.ts families LIBRARIES REGION [NAME...]` | each replaced family through the game's own code on fixed real inputs, plain Java against the drop-in jar. Exits 1 when an outcome differs or a family is not faster |
 | `bun agent/build.ts bench LIBRARIES REGION` | Blood kernels against the real game's own classes and the JDK's zlib: mismatches and time |
 | `java -jar build/mc-hyper-engine.jar discover JAR... [--out F]` | runs the rules over server jars offline (bundler and jar-in-jar included), ~3 s per version |
 | `java -jar build/mc-hyper-engine.jar track JAR` | lists the per-player tracking sweeps the tracking patch would rewrite in a server jar, with the proved formula and the accessor trees, and why other range loops stay stock |
@@ -30,6 +30,17 @@ The Java half of the drop-in: real Java keeps running the game and every mod, an
 | `bun agent/absum.ts --target T --tag TAG [--since PREFIX] [--md]` | interleaved A/B summary per variant (mean and range of TPS, main CPU, chunks/s, RTT, box load) from `results/*.jsonl` |
 | `bun agent/verdict.ts OUT_DIR...` | parity verdict of patched runs from their `out=` manifests: shadow mismatches per patch, tracking pairs skipped/checked, store state; exit 1 on any mismatch |
 | `bun agent/smoke.ts --target T [--bot DIR]` | real server per mode (stock, discover, patch) in a 2-core systemd scope on ports 26000–26299: start, bot joins, clean stop, log errors diffed against stock. Targets: `forge-1.12.2`, `forge-1.20.1` (Track 3's 31 mods), `fabric-1.21` (Fabric API, Lithium, FerriteCore, Krypton). Results in `results/agent/<target>/` |
+
+## Adding a family
+
+The families and their share of the time are in [docs/dropin-map.md](../docs/dropin-map.md). That recording holds stack samples and durations, not inputs, so it says where time goes and cannot be replayed with the drop-in; the check below is what proves an outcome.
+
+1. `agent/bench/<Name>Family.java`: runs the game's own classes on fixed real inputs (`args`: libraries folder, region file) and times it with `Meter` (CPU time of the calling thread, which decides, and wall time) and ends with `Meter.print(part, units, digest of everything the game would see)`. Get it passing on plain Java first.
+2. `patch/<Name>Patch.java` extends `FamilyPatch`, one line in `FamilyPatch.ALL`. Prove the shape on the bytes given; stay stock with a reason otherwise.
+3. `bridge/<Name>.java`: what patched game code calls. List it in `game-classes.txt`. Its `native` methods live in `bridge/<Name>Native.java`; sample against stock with `Shadow`.
+4. `blood-dropin/<name>.blood`: the kernel and its `@export("Java_mchyper_bridge_<Name>Native_...")` functions, each unit ported from game code citing it.
+
+A call into Blood costs tens of nanoseconds, so cross with whole columns, chunks or batches.
 
 ## Agent options
 

@@ -9,13 +9,12 @@ import org.objectweb.asm.commons.*;
 
 public final class Pack {
     static final String FROM = "org/objectweb/asm/", TO = "mchyper/shaded/asm/";
-    static final Set<String> HIDDEN = new HashSet<>(Arrays.asList("mchyper/bridge/HyperDeflater.class", "mchyper/bridge/HyperInflater.class",
-        "mchyper/bridge/HyperInflaterInputStream.class", "mchyper/bridge/HyperDeflaterOutputStream.class",
-        "mchyper/bridge/TrackOps.class", "mchyper/bridge/TrackStore.class", "mchyper/bridge/Track.class",
-        "mchyper/bridge/IndexedArrayList.class", "mchyper/bridge/IndexedLinkedList.class"));
+    static final Set<String> HIDDEN = new HashSet<>();
 
     public static void main(String[] a) throws Exception {
         Path jar = Paths.get(a[0]), classes = Paths.get(a[1]), resources = Paths.get(a[2]);
+        for (String l : Files.readAllLines(resources.resolve("mchyper/game-classes.txt")))
+            if (!l.isEmpty() && !l.startsWith("#")) HIDDEN.add(l.trim().replace('.', '/') + ".class");
         Remapper remapper = new Remapper() {
             @Override public String map(String name) { return name.startsWith(FROM) ? TO + name.substring(FROM.length()) : name; }
         };

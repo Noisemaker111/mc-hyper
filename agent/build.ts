@@ -133,7 +133,7 @@ async function test(jar: string) {
 }
 
 /** Times the Blood kernels against the real game's own classes. LIBRARIES is an installed NeoForge server's libraries folder, REGION a saved .mca. */
-async function bench(libraries: string, region: string, families: boolean) {
+async function bench(libraries: string, region: string, only?: string[]) {
   const jars = [...new Bun.Glob("**/*.jar").scanSync({ cwd: libraries, absolute: true, followSymlinks: true })];
   const game = jars.find((j) => /-srg\.jar$/.test(j));
   if (!game) throw new Error(`no server-*-srg.jar under ${libraries}`);
@@ -142,40 +142,54 @@ async function bench(libraries: string, region: string, families: boolean) {
   const cp = [classes, join(out, "agent-classes"), game, ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
   await $`${join(jdk(21), "bin", "javac")} -nowarn -d ${classes} -cp ${cp} ${javaFiles(join(agent, "bench"))}`.quiet();
   const java = join(jdk(21), "bin", "java"), lib = join(out, "libmchyper.so");
-  if (families) return storage(java, game, jars, classes, region);
+  if (only) return families(java, game, jars, classes, libraries, region, only);
   const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (each pair is interleaved: compare ratios, not times)`);
   await $`${java} ${open} -cp ${cp} NoiseBench ${lib}`.cwd(out); // the game's logger writes logs/ where it runs
   await $`${java} ${open} -cp ${cp} ZipBench ${lib} ${resolve(region)}`.cwd(out);
 }
 
-/** The storage family through the game's own code: plain Java, then the same with the drop-in added, alternating. Exits 1 when content differs. */
-async function storage(java: string, game: string, jars: string[], classes: string, region: string) {
-  console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (compare ratios, not times)`);
-  const game1 = [classes, game, ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
-  const rows: Record<string, { chunks: number; load: number; save: number; digest: string; bytes: number }[]> = { stock: [], dropin: [] };
-  for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"]) {
-    const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out")}`] : [];
-    const text = await $`${java} -Xmx2G ${agentArg} -cp ${game1} StorageBench ${resolve(region)}`.cwd(out).quiet().text();
-    const m = /RESULT (\d+) (\d+) (\d+) (\S+) (\d+)/.exec(text);
-    if (!m) throw new Error(`${side}: no result\n${text.slice(-1500)}`);
-    rows[side].push({ chunks: +m[1], load: +m[2], save: +m[3], digest: m[4], bytes: +m[5] });
+/**
+ * Every agent/bench/*Family.java (or only those named), run as plain Java and with the drop-in jar, alternating. Each runs the game's own
+ * code on fixed real inputs and prints `RESULT <family.part> <units> <CPU ns per unit> <wall ns per unit> <digest of everything the game would see>`.
+ * Exits 1 when a digest differs or a patched family is not faster.
+ */
+async function families(java: string, game: string, jars: string[], classes: string, libraries: string, region: string, only: string[]) {
+  const cp = [classes, game, ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
+  const names = readdirSync(join(agent, "bench")).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
+    .filter((n) => !only.length || only.includes(n));
+  if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);
+  console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (times are CPU time of the working thread; the wall ratio also counts waiting for a core)`);
+  console.log(`${"family".padEnd(36)} ${"plain Java".padStart(13)} ${"drop-in".padStart(13)} ${"speed-up".padStart(9)} ${"wall".padStart(7)}  outcome`);
+  let bad = 0;
+  for (const name of names) {
+    const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; digests: Set<string> }>();
+    for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"] as const) {
+      const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out", name)}`] : [];
+      const r = await $`${java} -Xmx3G ${agentArg} -cp ${cp} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
+      const rows = [...r.stdout.toString().matchAll(/^RESULT (\S+) (\d+) (\d+) (\d+) (\S+)$/gm)];
+      if (r.exitCode !== 0 || !rows.length) throw new Error(`${name} ${side}: exit ${r.exitCode}\n${(r.stdout.toString() + r.stderr.toString()).slice(-2500)}`);
+      for (const [, id, units, ns, wall, digest] of rows) {
+        const g = got.get(id) ?? { units: +units, stock: Infinity, dropin: Infinity, wall: { stock: Infinity, dropin: Infinity }, digests: new Set<string>() };
+        g[side] = Math.min(g[side], +ns);
+        g.wall[side] = Math.min(g.wall[side], +wall);
+        g.digests.add(digest);
+        got.set(id, g);
+      }
+    }
+    for (const [id, g] of got) {
+      const same = g.digests.size === 1, faster = g.dropin < g.stock;
+      if (!same || !faster) bad++;
+      console.log(`${id.padEnd(36)} ${(g.stock / 1000).toFixed(1).padStart(10)} us ${(g.dropin / 1000).toFixed(1).padStart(10)} us ${(g.stock / g.dropin).toFixed(2).padStart(8)}x ${(g.wall.stock / g.wall.dropin).toFixed(2).padStart(6)}x  ${same ? "identical" : "DIFFERENT"}${faster ? "" : ", NOT FASTER"} (${g.units} units)`);
+    }
   }
-  const digests = new Set([...rows.stock, ...rows.dropin].map((r) => r.digest));
-  const same = digests.size === 1 && !digests.has("CONTENT-CHANGED");
-  const best = (side: string, k: "load" | "save") => Math.min(...rows[side].map((r) => r[k])) / 1000;
-  const applied = JSON.parse(await Bun.file(join(out, "bench-out", "manifest.json")).text());
-  console.log(`family          plain Java   with drop-in   speed-up   (${rows.stock[0].chunks} real chunks, us per chunk, best of 2 alternating runs)`);
-  for (const [name, k] of [["chunk load", "load"], ["chunk save", "save"]] as const)
-    console.log(`${name.padEnd(14)} ${best("stock", k).toFixed(0).padStart(8)} us ${best("dropin", k).toFixed(0).padStart(11)} us ${(best("stock", k) / best("dropin", k)).toFixed(2).padStart(9)}x`);
-  console.log(`content after 6 rewrites: ${same ? "identical" : "DIFFERENT"}; file ${rows.stock[0].bytes} -> ${rows.dropin[0].bytes} bytes; patched calls ${JSON.stringify(applied.shadow.filter((x: { id: string }) => x.id.startsWith("chunk-")))}`);
-  if (!same) process.exit(1);
+  if (bad) process.exit(1);
 }
 
 const cmd = process.argv[2] ?? "build";
-if (!["build", "test", "bench", "families"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION | families LIBRARIES REGION`);
+if (!["build", "test", "bench", "families"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION | families LIBRARIES REGION [NAME...]`);
 if ((cmd === "bench" || cmd === "families") && process.argv.length < 5) throw new Error(cmd + " needs LIBRARIES (an installed server's libraries folder) and REGION (a .mca file)");
 const jar = await build();
 console.log(`built ${relative(root, jar)} (${statSync(jar).size} bytes)`);
 if (cmd === "test") await test(jar);
-if (cmd === "bench" || cmd === "families") await bench(process.argv[3], process.argv[4], cmd === "families");
+if (cmd === "bench" || cmd === "families") await bench(process.argv[3], process.argv[4], cmd === "families" ? process.argv.slice(5) : undefined);

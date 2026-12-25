@@ -45,7 +45,25 @@ public final class Bridge {
 
     // ---- the classes patched game code references ----
 
-    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater", "mchyper.bridge.HyperInflaterInputStream", "mchyper.bridge.HyperDeflaterOutputStream", "mchyper.bridge.TrackOps", "mchyper.bridge.TrackStore", "mchyper.bridge.Track", "mchyper.bridge.IndexedArrayList", "mchyper.bridge.IndexedLinkedList"};
+    public static final String[] HIDDEN = gameClasses();
+
+    /** mchyper/game-classes.txt: one class per line. */
+    private static String[] gameClasses() {
+        try {
+            java.io.InputStream in = mchyper.agent.Resources.open("mchyper/game-classes.txt");
+            if (in == null) throw new java.io.FileNotFoundException("mchyper/game-classes.txt");
+            java.util.List<String> names = new java.util.ArrayList<String>();
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(in, "UTF-8"));
+            try {
+                for (String l; (l = r.readLine()) != null; ) if (!l.isEmpty() && !l.startsWith("#")) names.add(l.trim());
+            } finally {
+                r.close();
+            }
+            return names.toArray(new String[0]);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("the engine jar is incomplete", e);
+        }
+    }
     private static final Class<?>[] defined = new Class<?>[HIDDEN.length];
     private static volatile String hiddenStatus = "not defined";
 

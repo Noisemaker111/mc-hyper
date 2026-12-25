@@ -1,0 +1,19 @@
+// One replaced family of game code. Add an implementation to ALL; the agent offers it every class and does the module, visibility and logging work.
+package mchyper.patch;
+
+import java.util.*;
+
+public abstract class FamilyPatch {
+    /** Every family patch, in the order they run on a class. */
+    public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
+    ));
+
+    /** Family id from docs/dropin-map.md, then what is replaced: "worldgen-chunks.aquifer". */
+    public abstract String id();
+
+    /** Cheap test, run on every class the game loads: may this class hold the code? Recognise shape, not a mod's name. */
+    public abstract boolean wants(String internalName, byte[] bytes);
+
+    /** Patched bytes, or null bytes with the reason the class stays stock. Must prove the shape on the bytes given: they already carry every mod's mixins. */
+    public abstract ZipSwap.Result apply(ClassLoader loader, String internalName, byte[] bytes);
+}

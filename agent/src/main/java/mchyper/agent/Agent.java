@@ -214,6 +214,15 @@ public final class Agent {
                 result = r.bytes;
                 patch(m.rule.id, cls, "applied", r.detail + "; shadow-verified at run time");
             }
+            for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) {
+                byte[] now = result != null ? result : bytes;
+                if (!Bridge.active() || !f.wants(name, now)) continue;
+                String cls = name.replace('/', '.');
+                if (!reads.ensure() || !visible(loader)) { patch(f.id(), cls, "skipped", "its class loader does not see the bridge"); continue; }
+                ZipSwap.Result r = f.apply(loader, name, now);
+                if (r.bytes != null) result = r.bytes;
+                patch(f.id(), cls, r.bytes != null ? "applied" : "skipped", r.detail);
+            }
             if (tracking && TrackSweep.prefilter(bytes)) {
                 byte[] t = track(loader, name, result != null ? result : bytes, reads);
                 if (t != null) result = t;
