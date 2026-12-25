@@ -78,7 +78,7 @@ priv fn pack_answer(mut host: WorldHost, q: jvm.HostRequest) -> i64 needs { std.
 /// Binary NBT with a name as the game's packets write it, without one.
 ///
 /// @derived net/minecraft/network/FriendlyByteBuf.writeNbt
-priv fn network_nbt(value: anvil.NbtCompound, mut out: std.bytes.Bytes) {
+pub fn network_nbt(value: anvil.NbtCompound, mut out: std.bytes.Bytes) {
     let raw = anvil.encode_nbt(anvil.NbtRoot { name: "", value: value.clone() })
     out.push_byte(raw[0u64])
     out.push_bytes(raw.view_of()[3u64..raw.len()])
@@ -312,17 +312,6 @@ priv fn pack_confirm(mut host: WorldHost, conn_id: u64, sent: [u8]) needs { std.
     let answer = std.bytes.Bytes.with_capacity(5u64)
     write_varint(mut answer, id)
     pack_feed(mut host, conn_id, C2S_CONFIRM_TELEPORT, answer.view_of())?
-}
-
-/// The layer's stack of an item, through the game's own packet form.
-///
-/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
-priv fn pack_stack(mut host: WorldHost, st: ItemStack) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let wire = std.bytes.Bytes.with_capacity(32u64)
-    write_wire_slot(mut wire, st, host.books)
-    let buffer = host.pack.buffer(wire.view_of())?
-    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49268")
-    host.pack.hold(host.pack.object(codec, "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: buffer }])?)
 }
 
 /// The shared slots of a player as the Blood server has them.
@@ -595,18 +584,6 @@ priv fn pack_take_entity(dim: u8, entity: u32, mut host: WorldHost) needs { std.
     if host.pack.side.refused.insert(name.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod put $name in the world, which the Blood server cannot take over yet") }
 }
 
-/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
-priv fn pack_read_stack(mut host: WorldHost, stack: u32) -> ItemStack needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let _held = host.pack.hold(stack)
-    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49268")
-    let buffer = host.pack.buffer([])?
-    let _wrote = host.pack.must(codec, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", [.Ref { id: buffer }, .Ref { id: stack }])?
-    let raw = host.pack.written(buffer)?
-    let .Ok((st, end)) = try read_wire_slot_full(raw.view_of(), 0u64, mut host.books) else { fail .Stopped { why: "a stack the Blood server cannot hold" } }
-    if end != raw.len() { fail .Stopped { why: "a stack with data the Blood server does not hold" } }
-    st
-}
-
 /// Takes over what the layer did to one player: their things, where they are and the window they have open.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer
@@ -624,7 +601,7 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
         let raw = host.pack.written(buffer)?
         let .Ok((count, p)) = try read_varint(raw.view_of(), 0u64) else { fail .Stopped { why: "an inventory that cannot be read" } }
         for _i in 0i32..count {
-            let .Ok((st, end)) = try read_wire_slot_full(raw.view_of(), p, mut host.books) else { fail .Stopped { why: "slot $slot holds something the Blood server cannot hold" } }
+            let (st, end) = pack_wire_stack(mut host, raw.view_of(), p)?
             p = end
             if slot < SHARED_SLOTS && host.pack.side.players[at].held[slot] != st {
                 host.pack.side.players[at].held[slot] = st
@@ -725,7 +702,9 @@ priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host:
 
 /// @derived none
 priv fn pack_deed(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    pack_settle_items(mut host)
     let done = try pack_do(mut slots, idx, deed, mut host)
+    pack_settle_items(mut host)
     host.pack.let_go()
     if done is .Err(.Stopped { why }) {
         host.pack.error = why.clone()
@@ -804,6 +783,7 @@ pub fn pack_command(mut slots: Vec<SessionSlot>, idx: u64, line: str, mut host: 
 /// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
 pub fn pack_join(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if !host.pack.runs() { return }
+    pack_settle_items(mut host)
     let entered = try pack_enter(mut slots[idx].conn, mut host)
     host.pack.let_go()
     if entered is .Err(.Stopped { why }) {
