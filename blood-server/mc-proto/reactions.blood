@@ -9,6 +9,10 @@ namespace mc_proto
 priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, old: u16, moved: bool) {
     let kind: u16 = update_kind(state)
     if composter_level(state) == 7 { tick_later(mut host, pos, state, 20i64, 0i8) }
+    if is_any_rail(state) {
+        if !same_kind(state, old) { rail_placed(mut host, pos, state) }
+        return
+    }
     if kind == 0u16 { return }
     let new_here: bool = !same_kind(state, old)
     if kind == ACTS_TORCH || kind == ACTS_WALL_TORCH {
@@ -37,7 +41,7 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, old: 
         }
     } else if kind == ACTS_PISTON {
         if moving_at(host, pos) is .None { check_piston(mut host, pos, state) }
-    } else if kind == ACTS_TNT || kind == ACTS_HOPPER || kind == ACTS_BULB || kind == ACTS_POWERED_RAIL {
+    } else if kind == ACTS_TNT || kind == ACTS_HOPPER || kind == ACTS_BULB {
         neighbor_changed(mut host, pos, state, state, pos)
     } else if kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND {
         tick_later(mut host, pos, state, 20i64, 0i8)
@@ -89,6 +93,10 @@ priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, new:
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.handleNeighborChanged
 priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, block: u16, from: mc_world.BlockPos) {
     let kind: u16 = update_kind(state)
+    if mc_world.is_regular_rail_state(state) {
+        rail_switch(mut host, pos, state, block)
+        return
+    }
     if kind == ACTS_WIRE {
         if supported_at(host, DIM_OVERWORLD, pos, state) {
             update_wire(mut host, pos, state)

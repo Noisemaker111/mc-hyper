@@ -207,48 +207,6 @@ pub fn facing_toward_player(yaw: f32, pitch: f32) -> u8 {
     }
 }
 
-/// Auto-shapes a rail placed at `pos` to connect straight, curved, or ascending to adjacent rails.
-pub fn compute_rail_placement_state(host: WorldHost, pos: mc_world.BlockPos, is_powered: bool) -> u16 {
-    let n_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z - 1 }))
-    let s_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z + 1 }))
-    let e_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x + 1, y: pos.y, z: pos.z }))
-    let w_same: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x - 1, y: pos.y, z: pos.z }))
-
-    let n_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z - 1 }))
-    let s_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z + 1 }))
-    let e_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x + 1, y: pos.y + 1, z: pos.z }))
-    let w_up: bool = mc_world.is_rail_state(get_block_or_air_mech(host, mc_world.BlockPos { x: pos.x - 1, y: pos.y + 1, z: pos.z }))
-
-    let shape: u8 = if e_up {
-        2u8 // ascending_east
-    } else if w_up {
-        3u8 // ascending_west
-    } else if n_up {
-        4u8 // ascending_north
-    } else if s_up {
-        5u8 // ascending_south
-    } else if !is_powered && s_same && e_same && !n_same && !w_same {
-        6u8 // south_east curve
-    } else if !is_powered && s_same && w_same && !n_same && !e_same {
-        7u8 // south_west curve
-    } else if !is_powered && n_same && w_same && !s_same && !e_same {
-        8u8 // north_west curve
-    } else if !is_powered && n_same && e_same && !s_same && !w_same {
-        9u8 // north_east curve
-    } else if (e_same || w_same) && !(n_same || s_same) {
-        1u8 // east_west
-    } else {
-        0u8 // north_south
-    }
-
-    if is_powered {
-        let p: bool = has_signal(host, pos)
-        mc_world.powered_rail_state_from(shape, p)
-    } else {
-        mc_world.regular_rail_state_from(shape)
-    }
-}
-
 @inline(always)
 priv fn get_block_or_air_mech(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
     let r: Option<u16> = try host.get_block(pos)

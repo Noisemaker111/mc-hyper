@@ -1,0 +1,200 @@
+/// How rails join: a rail put down turns to meet its neighbours, and those with an end to spare turn
+/// to meet it. Everything here reads the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/RailState
+namespace mc_proto
+
+/// A rail and the two places its ends point at, less those where no rail answers.
+///
+/// @derived net/minecraft/world/level/block/RailState
+priv struct RailEnds {
+    pos: mc_world.BlockPos
+    state: u16
+    /// Powered, detector and activator rails never curve.
+    straight: bool
+    ends: Vec<mc_world.BlockPos>
+}
+
+/// @derived net/minecraft/world/level/block/BaseRailBlock.isRail
+priv fn rail_at(host: WorldHost, pos: mc_world.BlockPos) -> bool { is_any_rail(get_block_or_air(host, pos)) }
+
+/// @derived net/minecraft/tags/BlockTags.RAILS
+pub fn is_any_rail(state: u16) -> bool {
+    mc_world.is_rail_state(state) || update_kind(state) == ACTS_POWERED_RAIL
+}
+
+/// The places a rail of `shape` leads to.
+///
+/// @derived net/minecraft/world/level/block/RailState.updateConnections
+priv fn rail_ends(pos: mc_world.BlockPos, shape: str) -> Vec<mc_world.BlockPos> {
+    let n: mc_world.BlockPos = step(pos, NORTH)
+    let s: mc_world.BlockPos = step(pos, SOUTH)
+    let w: mc_world.BlockPos = step(pos, WEST)
+    let e: mc_world.BlockPos = step(pos, EAST)
+    match shape {
+        "east_west" => [w, e],
+        "ascending_east" => [w, step(e, UP)],
+        "ascending_west" => [step(w, UP), e],
+        "ascending_north" => [step(n, UP), s],
+        "ascending_south" => [n, step(s, UP)],
+        "south_east" => [e, s],
+        "south_west" => [w, s],
+        "north_west" => [w, n],
+        "north_east" => [e, n],
+        _ => [n, s],
+    }
+}
+
+/// @derived net/minecraft/world/level/block/RailState.<init>
+priv fn rail_of(pos: mc_world.BlockPos, state: u16) -> RailEnds {
+    RailEnds { pos, state, straight: !mc_world.is_regular_rail_state(state), ends: rail_ends(pos, shape_prop(state, "shape")) }
+}
+
+/// The rail at `pos`, or a step above or below it.
+///
+/// @derived net/minecraft/world/level/block/RailState.getRail
+priv fn find_rail(host: WorldHost, pos: mc_world.BlockPos) -> Option<RailEnds> {
+    for at in [pos, step(pos, UP), step(pos, DOWN)] {
+        let state: u16 = get_block_or_air(host, at)
+        if is_any_rail(state) { return .Some(rail_of(at, state)) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/RailState.hasConnection
+priv fn leads_to(r: RailEnds, pos: mc_world.BlockPos) -> bool {
+    for i in 0u64..r.ends.len() {
+        if r.ends[i].x == pos.x && r.ends[i].z == pos.z { return true }
+    }
+    false
+}
+
+/// Keeps only the ends where a rail answers.
+///
+/// @derived net/minecraft/world/level/block/RailState.removeSoftConnections
+priv fn drop_loose_ends(host: WorldHost, mut r: RailEnds) {
+    let kept: Vec<mc_world.BlockPos> = []
+    for i in 0u64..r.ends.len() {
+        if find_rail(host, r.ends[i]) is .Some(other) && leads_to(other, r.pos) { kept.push(other.pos) }
+    }
+    r.ends = move kept
+}
+
+/// Whether the rail beside, on `side`, has an end to spare for the one at `pos`.
+///
+/// @derived net/minecraft/world/level/block/RailState.hasNeighborRail
+priv fn rail_answers(host: WorldHost, pos: mc_world.BlockPos, side: u64) -> bool {
+    let .Some(other) = find_rail(host, step(pos, side)) else { return false }
+    let r = move other
+    drop_loose_ends(host, mut r)
+    leads_to(r, pos) || r.ends.len() != 2u64
+}
+
+/// A straight rail climbs toward a rail one step up.
+///
+/// @derived net/minecraft/world/level/block/RailState.connectTo
+priv fn rail_climb(host: WorldHost, pos: mc_world.BlockPos, shape: str) -> str {
+    let out: str = shape.clone()
+    if shape == "north_south" {
+        if rail_at(host, step(step(pos, NORTH), UP)) { out = "ascending_north" }
+        if rail_at(host, step(step(pos, SOUTH), UP)) { out = "ascending_south" }
+    } else if shape == "east_west" {
+        if rail_at(host, step(step(pos, EAST), UP)) { out = "ascending_east" }
+        if rail_at(host, step(step(pos, WEST), UP)) { out = "ascending_west" }
+    }
+    out
+}
+
+/// The curve two of the four sides make, when just those two are asked for.
+///
+/// @derived net/minecraft/world/level/block/RailState.connectTo
+priv fn rail_curve(n: bool, s: bool, w: bool, e: bool) -> str {
+    if s && e && !n && !w { return "south_east" }
+    if s && w && !n && !e { return "south_west" }
+    if n && w && !s && !e { return "north_west" }
+    if n && e && !s && !w { return "north_east" }
+    ""
+}
+
+/// Turns a neighbour with an end to spare so that it meets the rail at `to`.
+///
+/// @derived net/minecraft/world/level/block/RailState.connectTo
+priv fn turn_rail(mut host: WorldHost, mut r: RailEnds, to: mc_world.BlockPos) {
+    r.ends.push(to)
+    let n: bool = leads_to(r, step(r.pos, NORTH))
+    let s: bool = leads_to(r, step(r.pos, SOUTH))
+    let w: bool = leads_to(r, step(r.pos, WEST))
+    let e: bool = leads_to(r, step(r.pos, EAST))
+    let shape: str = if w || e { "east_west" } else { "north_south" }
+    let curve: str = rail_curve(n, s, w, e)
+    if !r.straight && !curve.is_empty() { shape = move curve }
+    let next: u16 = worldgen.state_with_prop_1211(r.state, "shape", rail_climb(host, r.pos, shape))
+    let _ = put_state(mut host, r.pos, next, 3u32)
+}
+
+/// Shapes the rail at `pos` by the rails around it and turns them to meet it; returns what stands
+/// there afterwards. `fresh` for one just put down.
+///
+/// @derived net/minecraft/world/level/block/RailState.place
+priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, fresh: bool) -> u16 {
+    let was: str = shape_prop(state, "shape").clone()
+    let n: bool = rail_answers(host, pos, NORTH)
+    let s: bool = rail_answers(host, pos, SOUTH)
+    let w: bool = rail_answers(host, pos, WEST)
+    let e: bool = rail_answers(host, pos, EAST)
+    let curves: bool = mc_world.is_regular_rail_state(state)
+    let along: bool = n || s
+    let across: bool = w || e
+    let shape: str = if along && across { was.clone() } else if along { "north_south" } else if across { "east_west" } else { "" }
+    if curves {
+        let curve: str = rail_curve(n, s, w, e)
+        if !curve.is_empty() {
+            shape = move curve
+        } else if along && across {
+            // A crossing of three or four: power decides which two are joined.
+            let order: [str; 4] = if has_signal(host, pos) { ["south_east", "south_west", "north_east", "north_west"] } else { ["north_west", "north_east", "south_west", "south_east"] }
+            for pick in order {
+                let meets: bool = (if pick.starts_with("north") { n } else { s }) && (if pick.ends_with("east") { e } else { w })
+                if meets { shape = pick.clone() }
+            }
+        }
+    }
+    shape = rail_climb(host, pos, shape)
+    if shape.is_empty() { shape = move was }
+    let next: u16 = worldgen.state_with_prop_1211(state, "shape", shape)
+    if !fresh && get_block_or_air(host, pos) == next { return next }
+    let _ = put_state(mut host, pos, next, 3u32)
+    for end in rail_ends(pos, shape).view_of() {
+        let .Some(found) = find_rail(host, end) else { continue }
+        let other = move found
+        drop_loose_ends(host, mut other)
+        if leads_to(other, pos) || other.ends.len() != 2u64 { turn_rail(mut host, mut other, pos) }
+    }
+    get_block_or_air(host, pos)
+}
+
+/// A new rail joins those around it, and one that takes power looks for it.
+///
+/// @derived net/minecraft/world/level/block/BaseRailBlock.onPlace
+priv fn rail_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    let now: u16 = join_rail(mut host, pos, state, true)
+    if update_kind(now) == ACTS_POWERED_RAIL { neighbor_changed(mut host, pos, now, now, pos) }
+}
+
+/// Power changing beside a rail with three neighbours throws the switch.
+///
+/// @derived net/minecraft/world/level/block/RailBlock.updateState
+priv fn rail_switch(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, by: u16) {
+    if !gives_signals(by) { return }
+    let around: u64 = 0u64
+    for side in NORTH..(EAST + 1u64) {
+        if find_rail(host, step(pos, side)) is .Some(_) { around += 1u64 }
+    }
+    if around == 3u64 { let _ = join_rail(mut host, pos, state, false) }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isSignalSource
+priv fn gives_signals(state: u16) -> bool {
+    let kind: u16 = update_kind(state)
+    kind >= ACTS_WIRE && kind <= ACTS_POWER_BLOCK || kind == ACTS_DETECTOR || kind >= ACTS_PLATE && kind <= ACTS_LECTERN
+}
