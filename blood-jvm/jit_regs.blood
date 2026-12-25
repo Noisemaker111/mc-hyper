@@ -42,6 +42,8 @@ priv struct JitScope {
     call_pc: u64
     call_args: u64
     ret_pc: u64
+    /// The callees to compile into its calls, by call site.
+    inlines: Vec<JitInline>
 }
 
 /// The compiler's state while it emits one method.
@@ -56,8 +58,8 @@ priv struct JitRegs {
     epilogue: u64
     /// Code that reads every local kept in a register from its slot, then jumps to `rdx`.
     reload: u64
-    /// The callees to inline, by call site.
-    inlines: Vec<JitInline>
+    /// Registers the locals of the inlined scopes being emitted hold.
+    busy: Vec<u8>
     /// Where an inlined body's returns put the value, and their jumps to its end.
     ret: JitLoc
     ret_jumps: Vec<u64>
@@ -77,12 +79,14 @@ priv struct JitInline {
     code: Vec<u8>
     sites: Vec<JitSite>
     flow: JitFlow
+    /// The callees of its own calls, every one of them.
+    inner: Vec<JitInline>
 }
 
 /// An empty scope.
 /// @derived JVMS §2.6 frames
 priv fn jr_no_scope() -> JitScope {
-    JitScope { flow: JitFlow { max_stack: 0u64, max_locals: 0u64, depth: [], stack: [], locals: [], weight: [], join: [] }, homes: [], labels: [], fixes: [], clean: [], skip: [], local_base: 0u64, stack_base: 0u64, gbase: 0u64, xbase: 0u64, method: 0u64, call_pc: 0u64, call_args: 0u64, ret_pc: 0u64 }
+    JitScope { flow: JitFlow { max_stack: 0u64, max_locals: 0u64, depth: [], stack: [], locals: [], weight: [], join: [] }, homes: [], labels: [], fixes: [], clean: [], skip: [], local_base: 0u64, stack_base: 0u64, gbase: 0u64, xbase: 0u64, method: 0u64, call_pc: 0u64, call_args: 0u64, ret_pc: 0u64, inlines: [] }
 }
 
 /// @derived JVMS §2.11.1 types
@@ -298,31 +302,51 @@ priv fn jr_shift_top(mut out: Vec<u8>, bytes: i32) {
 priv fn jr_leave(mut g: JitRegs, pc: u64, live: u64, bias: i32) {
     let d = jr_depth(g, pc)
     jr_spill(mut g, pc, 0u64, live, bias, true, true)
-    if !g.outer.is_empty() {
-        let method = g.s.method
-        let local_base = g.s.local_base
-        let caller = g.outer.pop() ?? jr_no_scope()
-        let callee = std.mem.replace(mut g.s, move caller)
-        let call_pc = callee.call_pc
-        let base = jr_depth(g, call_pc) - callee.call_args
+    let levels = g.outer.len()
+    for level in 0u64..levels {
+        // The call scope `level` made: its callee is the next scope out, or the one being emitted.
+        let (call_pc, call_args, ret_pc) = if level + 1u64 < levels { (g.outer.view_of()[level + 1u64].call_pc, g.outer.view_of()[level + 1u64].call_args, g.outer.view_of()[level + 1u64].ret_pc) } else { (g.s.call_pc, g.s.call_args, g.s.ret_pc) }
+        let current = std.mem.replace(mut g.s, jr_no_scope())
+        let caller = std.mem.replace(mut g.outer[level], move current)
+        g.s = move caller
+        let base = jr_depth(g, call_pc) - call_args
         jr_spill(mut g, call_pc, 0u64, base, bias, true, true)
+        // Where the call returns, should the callee's own code run it to its return: the method's entry there, or,
+        // for an inlined caller, an exit at its next instruction.
+        let landing: u64 = 0u64
+        if level > 0u64 {
+            let over = jmp_fwd(mut g.out)
+            landing = g.out.len()
+            let to = g.epilogue
+            emit_exit(mut g.out, ret_pc, to)
+            let here = g.out.len()
+            patch_rel(mut g.out, over, here)
+        }
         jit_record(mut g.out)
-        emit(mut g.out, [0x48u8, 0x8du8, 0x0du8]) // lea rcx, [rip + where the call returns]
+        emit(mut g.out, [0x48u8, 0x8du8, 0x0du8]) // lea rcx, [rip + landing]
         let at = g.out.len()
         emit_u32(mut g.out, 0u32)
-        g.landings.push(JitFix { at, target: callee.ret_pc })
+        if level == 0u64 { g.landings.push(JitFix { at, target: ret_pc }) } else { patch_rel(mut g.out, at, landing) }
         store64(mut g.out, RCX, RAX, 0i32)
-        store64(mut g.out, LOCALS, RAX, 8i32)
-        load32(mut g.out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
-        mem(mut g.out, 0u8, false, false, 0x89u8, RCX, RAX, 16i32)
+        mem(mut g.out, 0u8, true, false, 0x8du8, RCX, LOCALS, (g.s.local_base * 16u64).to_i32()) // lea rcx, the caller's locals
+        store64(mut g.out, RCX, RAX, 8i32)
+        if level == 0u64 {
+            load32(mut g.out, RCX, CONTEXT, (CTX_METHOD * 8u64).to_i32())
+            mem(mut g.out, 0u8, false, false, 0x89u8, RCX, RAX, 16i32)
+        } else {
+            store_imm(mut g.out, false, RAX, 16i32, g.s.method.to_i32())
+        }
         store_imm(mut g.out, false, RAX, 20i32, call_pc.to_i32())
         mem(mut g.out, 0u8, true, false, 0x8du8, RCX, TOP, ((g.s.stack_base + base) * 16u64).to_i32() - bias) // lea rcx, callee stack base
         store64(mut g.out, RCX, RAX, 24i32)
         ctx_step(mut g.out, CTX_DEPTH, false)
-        let back = std.mem.replace(mut g.s, move callee)
-        g.outer.push(move back)
-        store_imm(mut g.out, true, CONTEXT, (CTX_METHOD * 8u64).to_i32(), method.to_i32())
-        mem(mut g.out, 0u8, true, false, 0x8du8, LOCALS, LOCALS, (local_base * 16u64).to_i32()) // lea rbx, callee locals
+        let mine = std.mem.replace(mut g.s, jr_no_scope())
+        let back = std.mem.replace(mut g.outer[level], move mine)
+        g.s = move back
+    }
+    if levels > 0u64 {
+        store_imm(mut g.out, true, CONTEXT, (CTX_METHOD * 8u64).to_i32(), g.s.method.to_i32())
+        mem(mut g.out, 0u8, true, false, 0x8du8, LOCALS, LOCALS, (g.s.local_base * 16u64).to_i32()) // lea rbx, callee locals
     }
     jr_shift_top(mut g.out, ((g.s.stack_base + d) * 16u64).to_i32() - bias)
     let to = g.epilogue

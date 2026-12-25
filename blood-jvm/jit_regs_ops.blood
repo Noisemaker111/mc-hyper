@@ -606,12 +606,15 @@ priv fn jr_insn(mut g: JitRegs, code: [u8], pc: u64, len: u64, site: JitSite, ha
         } else if site.kind == SITE_MATH {
             jr_math(mut g, pc, next, site.tag)
         } else if site.kind == SITE_CALL {
-            if !g.outer.is_empty() {
+            let k = jr_inline_at(g, pc)
+            if k < g.s.inlines.len() {
+                jr_inline(mut g, k, op, site, pc, next, locals)
+            } else if g.outer.is_empty() {
+                jr_call(mut g, op, site, pc, next, locals)
+            } else {
                 jr_exit(mut g, pc)
                 return false
             }
-            let k = jr_inline_at(g, pc)
-            if k < g.inlines.len() { jr_inline(mut g, k, op, site, pc, next, locals) } else { jr_call(mut g, op, site, pc, next, locals) }
         } else if site.kind == SITE_FIELD {
             jr_template(mut g, code, pc, next, if op == 0xb5u8 { 2u64 } else { 1u64 }, site, 1u8)
         } else if site.kind == SITE_STATIC {
@@ -653,8 +656,9 @@ priv fn jr_entry_stub(mut g: JitRegs, pc: u64) {
 fn jit_compile_registers(code: [u8], sites: [JitSite], move flow: JitFlow, move inlines: Vec<JitInline>) -> u32 needs { AotBridgeC } {
     let n = code.len()
     let ml = flow.max_locals
-    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), s: jr_no_scope(), outer: [], gstack: [], xstack: [], epilogue: 0u64, reload: 0u64, inlines: move inlines, ret: JitLoc { home: JR_MEMORY, base: TOP, disp: 0i32, t: JT_INT }, ret_jumps: [], landings: [], failed: false }
+    let g = JitRegs { out: Vec.with_capacity(n * 32u64 + 256u64), s: jr_no_scope(), outer: [], gstack: [], xstack: [], epilogue: 0u64, reload: 0u64, busy: [], ret: JitLoc { home: JR_MEMORY, base: TOP, disp: 0i32, t: JT_INT }, ret_jumps: [], landings: [], failed: false }
     g.s.flow = move flow
+    g.s.inlines = move inlines
     jr_allocate(code, mut g)
     emit_prologue(mut g.out)
     g.epilogue = g.out.len()

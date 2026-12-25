@@ -128,6 +128,10 @@ Register compiler, first wave (2026-12-25, OVH 8-core, load 8-12 with other jobs
 
 Second wave, inlining (same day, load 15-22): small hot callees with no calls of their own are compiled into their callers, and a method compiled before its callees were hot is compiled again. Three alternating rounds against the same trunk build: double-math loop 118-153 → 22-29 ns per iteration; `Bench` static call 22-25 → 3-6 ns, virtual 20-44 → 6-9 ns; interface calls through a lambda are not inlined (27-37 ns); field, static field and array as in the first wave. 14/14 conformance runs and 23/23 unit tests with compiling forced on the first call.
 
+Then inlining goes up to three levels (a callee's own calls are inlined when all of them can be), and only a callee whose calls are all inlinable in turn makes its caller compile again; without that check, cold calls such as `StringBuilder.append` after a loop used up both recompiles and `Bench`'s virtual call fell back to 15-21 ns. Minimum of five alternating runs, load 12-21: `Bench` interface call through a lambda 20-25 ns against 25-27 before, which is within this host's noise; other rows unchanged. 14/14 conformance runs and 23/23 unit tests with compiling forced on the first call.
+
+Counting every exit from compiled code in `Blocks.rebuildCache` shows where its 36-45 s go: about 130 million exits to the interpreter per pass, mostly returns to interpreted callers, calls that are not linked, and allocation (`new`). Cutting those is the next step; register code alone does not move it.
+
 HotSpot runs the same `rebuildCache` in 0.43-0.74 s per pass. That routine is not bound by arithmetic: the register compiler does not speed it up. 13/13 conformance programs (14 runs, a new case over NaN compares, long and double stack shuffles, saturating casts and division edges) and 23/23 unit tests match with compiling forced on the first call.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)

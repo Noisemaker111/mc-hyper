@@ -57,10 +57,18 @@ priv fn jr_patch_fixes(mut g: JitRegs) -> bool {
 /// The callee to inline at `pc`, as an index in `g.inlines`; past the end when there is none.
 /// @derived JVMS §6.5 invoke
 priv fn jr_inline_at(g: JitRegs, pc: u64) -> u64 {
-    for k in 0u64..g.inlines.len() {
-        if g.inlines.view_of()[k].pc == pc && !g.inlines.view_of()[k].code.is_empty() { return k }
+    for k in 0u64..g.s.inlines.len() {
+        if g.s.inlines.view_of()[k].pc == pc && !g.s.inlines.view_of()[k].code.is_empty() { return k }
     }
-    g.inlines.len()
+    g.s.inlines.len()
+}
+
+/// @derived Intel SDM vol. 1 (registers)
+priv fn jr_holds(v: [u8], x: u8) -> bool {
+    for y in v {
+        if y == x { return true }
+    }
+    false
 }
 
 /// Homes for the callee's locals. A parameter it never stores to keeps the register its argument is in; other
@@ -116,7 +124,8 @@ priv fn jr_inline_homes(g: JitRegs, code: [u8], f: JitFlow, pc: u64, argc: u64, 
     let gpool: [u8; 6] = [8u8, 9u8, 10u8, 11u8, 13u8, 5u8]
     for r in 0u64..20u64 {
         let home = if r < 6u64 { gpool[r] } else { JR_XMM + 2u8 + (r - 6u64).to_u8() }
-        if !g.s.homes.contains(home) && !g.gstack.contains(home) && !g.xstack.contains(home) && !taken.contains(home) { free.push(home) }
+        let root_homes = if g.outer.is_empty() { g.s.homes.view_of() } else { g.outer.view_of()[0u64].homes.view_of() }
+        if !jr_holds(root_homes, home) && !g.gstack.contains(home) && !g.xstack.contains(home) && !taken.contains(home) && !g.busy.contains(home) { free.push(home) }
     }
     for _ in 0u64..ml {
         let best: u64 = std.u64.MAX
@@ -149,12 +158,13 @@ priv fn jr_inline_homes(g: JitRegs, code: [u8], f: JitFlow, pc: u64, argc: u64, 
 priv fn jr_inline(mut g: JitRegs, k: u64, op: u8, site: JitSite, pc: u64, next: u64, locals: u64) {
     let d = jr_depth(g, pc)
     let argc = site.argc
-    let code = std.mem.take(mut g.inlines[k].code)
+    let code = std.mem.take(mut g.s.inlines[k].code)
     let empty = jr_no_scope()
-    let flow = std.mem.replace(mut g.inlines[k].flow, move empty.flow)
-    let sites = std.mem.take(mut g.inlines[k].sites)
-    let method = g.inlines.view_of()[k].method
-    let expect = g.inlines.view_of()[k].expect
+    let flow = std.mem.replace(mut g.s.inlines[k].flow, move empty.flow)
+    let sites = std.mem.take(mut g.s.inlines[k].sites)
+    let inner = std.mem.take(mut g.s.inlines[k].inner)
+    let method = g.s.inlines.view_of()[k].method
+    let expect = g.s.inlines.view_of()[k].expect
     let cml = flow.max_locals
     let cms = flow.max_stack
     let slow: Vec<u64> = []
@@ -185,21 +195,29 @@ priv fn jr_inline(mut g: JitRegs, k: u64, op: u8, site: JitSite, pc: u64, next: 
         slow.push(jcc_fwd(mut g.out, CC_E))
     }
     // Room for one more frame record and the callee's locals and stack, with the interpreter's margins.
+    // One record per inlined level, should this one become frames.
     load64(mut g.out, RAX, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
+    emit(mut g.out, [0x48u8, 0x05u8]) // add rax, levels
+    emit_u32(mut g.out, (g.outer.len() + 1u64).to_u32())
     mem(mut g.out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_ROOM * 8u64).to_i32())
-    slow.push(jcc_fwd(mut g.out, CC_AE))
-    mem(mut g.out, 0u8, true, false, 0x8du8, RAX, LOCALS, ((locals + cml) * 16u64 + 4096u64).to_i32())
+    slow.push(jcc_fwd(mut g.out, CC_A))
+    mem(mut g.out, 0u8, true, false, 0x8du8, RAX, LOCALS, ((g.s.local_base + locals + cml) * 16u64 + 4096u64).to_i32())
     mem(mut g.out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_LOCALS_END * 8u64).to_i32())
     slow.push(jcc_fwd(mut g.out, CC_A))
     mem(mut g.out, 0u8, true, false, 0x8du8, RAX, TOP, ((g.s.stack_base + d - argc + cms) * 16u64 + 128u64).to_i32())
     mem(mut g.out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_STACK_END * 8u64).to_i32())
     slow.push(jcc_fwd(mut g.out, CC_A))
     let clean_before = g.s.clean.clone()
+    let ret_before = g.ret
     // Where the value goes, and where the arguments are, in the caller's layout.
     if jr_depth(g, next) > d - argc { g.ret = jr_stack(g, next, d - argc, 0i32) }
     let args: Vec<JitLoc> = []
     for a in 0u64..argc { args.push(jr_stack(g, pc, d - argc + a, 0i32)) }
     let homes = jr_inline_homes(g, code.view_of(), flow, pc, argc, site.wide)
+    let busy_before = g.busy.len()
+    for h in homes.view_of() {
+        if h != JR_MEMORY { g.busy.push(h) }
+    }
     let gbase: u64 = 0u64
     let xbase: u64 = 0u64
     let ms = g.s.flow.max_stack
@@ -208,7 +226,7 @@ priv fn jr_inline(mut g: JitRegs, k: u64, op: u8, site: JitSite, pc: u64, next: 
     }
     let clean: Vec<bool> = []
     for _ in 0u64..cml { clean.push(false) }
-    let scope = JitScope { flow: move flow, homes: move homes, labels: [], fixes: [], clean: move clean, skip: [], local_base: g.s.local_base + locals, stack_base: g.s.stack_base + d - argc, gbase: g.s.gbase + gbase, xbase: g.s.xbase + xbase, method, call_pc: pc, call_args: argc, ret_pc: next }
+    let scope = JitScope { flow: move flow, homes: move homes, labels: [], fixes: [], clean: move clean, skip: [], local_base: g.s.local_base + locals, stack_base: g.s.stack_base + d - argc, gbase: g.s.gbase + gbase, xbase: g.s.xbase + xbase, method, call_pc: pc, call_args: argc, ret_pc: next, inlines: move inner }
     let caller = std.mem.replace(mut g.s, move scope)
     g.outer.push(move caller)
     let ret_jumps = std.mem.take(mut g.ret_jumps)
@@ -223,13 +241,15 @@ priv fn jr_inline(mut g: JitRegs, k: u64, op: u8, site: JitSite, pc: u64, next: 
     let patched = jr_patch_fixes(mut g)
     let back = g.outer.pop() ?? jr_no_scope()
     g.s = move back
+    g.busy.truncate(busy_before)
+    g.ret = ret_before
     let here = g.out.len()
     let returns = std.mem.replace(mut g.ret_jumps, move ret_jumps)
     for at in returns.view_of() { patch_rel(mut g.out, at, here) }
     let done = jmp_fwd(mut g.out)
     let call = g.out.len()
     for at in slow.view_of() { patch_rel(mut g.out, at, call) }
-    jr_call(mut g, op, site, pc, next, locals)
+    if g.outer.is_empty() { jr_call(mut g, op, site, pc, next, locals) } else { jr_exit(mut g, pc) }
     // The two ways meet with the locals as clean as before the call: the inlined body leaves the caller's alone.
     g.s.clean = clean_before
     let end = g.out.len()
