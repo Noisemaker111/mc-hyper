@@ -84,7 +84,7 @@ The score above is what counts against these gates.
 
 ## Building and testing on Linux
 
-`door` finds and runs every test a change can reach, in every package of the workspace and every tool test file. Nothing is listed or left out in `door.json`.
+Every pull request runs every test in the workspace and every tool's tests, and scores the server ([checks.yml](.github/workflows/checks.yml)).
 
 Heavy Blood (`v0.0.19`) builds and scrubbed tests run on a Linux build host. Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
 
