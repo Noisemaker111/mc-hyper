@@ -6,7 +6,8 @@ import java.util.*;
 public abstract class FamilyPatch {
     /** Every family patch, in the order they run on a class. */
     public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
-        new ClimatePatch()
+        new ClimatePatch(),
+        new LightPatch()
     ));
 
     /** Family id from docs/dropin-map.md, then what is replaced: "worldgen-chunks.aquifer". */

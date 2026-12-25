@@ -1,0 +1,293 @@
+/// The increase half of the game's light propagation (`LightEngine.propagateIncreases`) over a box of sections that Java
+/// fills on demand. Same FIFO order, same levels, same order of first writes. Read from the 1.21.1 NeoForge bytecode.
+namespace dropin
+
+/// `p`, the state Java and the kernel share. Box size in sections, queue bounds, the lowest section with sky data
+/// relative to the box, whether this is sky light, and what the kernel has counted so far.
+pub const P_NX: u64 = 0
+pub const P_NY: u64 = 1
+pub const P_NZ: u64 = 2
+pub const P_HEAD: u64 = 3
+pub const P_TAIL: u64 = 4
+pub const P_LOWEST: u64 = 5
+pub const P_SKY: u64 = 6
+pub const P_CHANGED: u64 = 7
+pub const P_AFFECTED: u64 = 8
+pub const P_DONE: u64 = 9
+
+/// Section states: not asked for yet, not storing light, loaded.
+pub const UNKNOWN: u8 = 0
+pub const MISSING: u8 = 1
+pub const LOADED: u8 = 2
+
+pub const DONE: i64 = -1
+pub const FULL: i64 = -2
+
+const FROM_EMPTY_SHAPE: u64 = 1024
+const FROM_EMISSION: u64 = 2048
+const ALL_DIRECTIONS: u64 = 1008
+
+/// The box: block coordinates are relative to its low corner.
+struct Box {
+    nx: i64
+    ny: i64
+    nz: i64
+}
+
+/// Section index, or -1 outside the box (no section there stores light).
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.storingLightForSection
+@inline(always)
+priv fn Box.section(b: Box, sx: i64, sy: i64, sz: i64) -> i64 {
+    if sx < 0 || sy < 0 || sz < 0 || sx >= b.nx || sy >= b.ny || sz >= b.nz { return -1 }
+    (sy * b.nz + sz) * b.nx + sx
+}
+
+/// A block is its index in the box, `section * 4096 + y * 256 + z * 16 + x`: light nibble `i` of the box, class byte `i`.
+/// @derived net/minecraft/world/level/chunk/DataLayer.get
+@inline(always)
+priv fn nibble(light: [u8], i: u64) -> u64 {
+    (light[i >> 1].to_u64() >> ((i & 1) << 2)) & 15
+}
+
+/// The bit position of a direction's coordinate within a block index. Directions come in the game's order
+/// (down, up, north, south, west, east), so even ones go down an axis and the opposite one flips the low bit.
+/// @derived net/minecraft/core/BlockPos.offset
+@inline(always)
+priv fn axis(d: u64) -> u64 {
+    if d < 2 { 8 } else if d < 4 { 4 } else { 0 }
+}
+
+/// The section next to `sec` in direction `d`, or -1 outside the box.
+/// @derived net/minecraft/core/BlockPos.offset
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.storingLightForSection
+priv fn neighbour(b: Box, sec: u64, d: u64) -> i64 {
+    let s = sec.to_i64()
+    let sx = s % b.nx
+    let sz = (s / b.nx) % b.nz
+    let sy = s / (b.nx * b.nz)
+    Box.section(b, if d == 4 { sx - 1 } else if d == 5 { sx + 1 } else { sx }, if d == 0 { sy - 1 } else if d == 1 { sy + 1 } else { sy }, if d == 2 { sz - 1 } else if d == 3 { sz + 1 } else { sz })
+}
+
+/// `LayerLightSectionStorage.setStoredLevel`: the nibble, the section's first change, and every section around the block.
+/// A block inside its section touches that section alone, which its first change already marked.
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.setStoredLevel
+/// @derived net/minecraft/core/SectionPos.aroundAndAtBlockPos
+@inline(always)
+priv fn store(b: Box, i: u64, level: u64, mut p: [i64], mut light: [u8], mut changed: [u8], mut order: [u32], mut seen: [u8], mut affected: [u32]) {
+    let at = i >> 1
+    let shift = (i & 1) << 2
+    light[at] = ((light[at].to_u64() & (255 - (15u64 << shift))) | (level << shift)).to_u8()
+    let sec = i >> 12
+    let x = i & 15
+    let z = (i >> 4) & 15
+    let y = (i >> 8) & 15
+    if changed[sec] != 0 && x != 0 && x != 15 && y != 0 && y != 15 && z != 0 && z != 15 { return }
+    mark(b, sec, x, y, z, mut p, mut changed, mut order, mut seen, mut affected)
+}
+
+/// @derived net/minecraft/core/SectionPos.aroundAndAtBlockPos
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.setStoredLevel
+priv fn mark(b: Box, sec: u64, x: u64, y: u64, z: u64, mut p: [i64], mut changed: [u8], mut order: [u32], mut seen: [u8], mut affected: [u32]) {
+    if changed[sec] == 0 {
+        changed[sec] = 1
+        order[p[P_CHANGED].to_u64()] = sec.to_u32()
+        p[P_CHANGED] += 1
+    }
+    let nx = b.nx.to_u64()
+    let nz = b.nz.to_u64()
+    // section coordinates one past the box on every side, so the section before its first is representable
+    let sx = sec % nx + 1
+    let sz = (sec / nx) % nz + 1
+    let sy = sec / (nx * nz) + 1
+    let ax = nx + 2
+    let az = nz + 2
+    for mx in (if x == 0 { sx - 1 } else { sx })..=(if x == 15 { sx + 1 } else { sx }) {
+        for my in (if y == 0 { sy - 1 } else { sy })..=(if y == 15 { sy + 1 } else { sy }) {
+            for mz in (if z == 0 { sz - 1 } else { sz })..=(if z == 15 { sz + 1 } else { sz }) {
+                let key = (my * az + mz) * ax + mx
+                if seen[key] == 0 {
+                    seen[key] = 1
+                    affected[p[P_AFFECTED].to_u64()] = key.to_u32()
+                    p[P_AFFECTED] += 1
+                }
+            }
+        }
+    }
+}
+
+/// `QueueEntry.increaseSkipOneDirection`, placed above the block index in a queue entry.
+/// @derived net/minecraft/world/level/lighting/LightEngine$QueueEntry.increaseSkipOneDirection
+@inline(always)
+priv fn skip_one(level: u64, empty: bool, skip: u64) -> u64 {
+    ((ALL_DIRECTIONS - (1u64 << (skip + 4))) | (if empty { FROM_EMPTY_SHAPE } else { 0 }) | level) << 40
+}
+
+/// Runs the queue until it is empty (`DONE`), a section it needs is unknown (returns its index; nothing of that entry has
+/// run), or the queue has no room left (`FULL`). An entry is a block index with the game's `QueueEntry` data from bit 40.
+/// @derived net/minecraft/world/level/lighting/LightEngine.propagateIncreases
+/// @derived net/minecraft/world/level/lighting/BlockLightEngine.propagateIncrease
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.propagateIncrease
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.countEmptySectionsBelowIfAtBorder
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.propagateFromEmptySections
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.crossedSectionEdge
+/// @derived net/minecraft/world/level/lighting/LightEngine.shapeOccludes
+pub fn propagate_increases(mut p: [i64], mut queue: [u64], state: [u8], cells: [u8], mut light: [u8], opacity: [u8], shape: [u8], occludes: [u8], shapes: u64, mut changed: [u8], mut order: [u32], mut seen: [u8], mut affected: [u32]) -> i64 {
+    let b = Box { nx: p[P_NX], ny: p[P_NY], nz: p[P_NZ] }
+    let sky = p[P_SKY] != 0
+    let lowest = p[P_LOWEST]
+    let head = p[P_HEAD].to_u64()
+    let tail = p[P_TAIL].to_u64()
+    let done: i64 = 0
+    let need: i64 = DONE
+    let cap = queue.len()
+    // The most one entry can queue: six neighbours, and in `SkyLightEngine.propagateFromEmptySections` four columns of
+    // sixteen blocks through every section of the box.
+    let room = 6 + 64 * b.ny.to_u64()
+    while head < tail {
+        if cap - tail < room {
+            if head < room {
+                need = FULL
+                break
+            }
+            let n = tail - head
+            for k in 0u64..n { queue[k] = queue[head + k] }
+            head = 0
+            tail = n
+        }
+        let e = queue[head]
+        let i = e & 1099511627775
+        let data = e >> 40
+        let level = data & 15
+        let sec = i >> 12
+        if state[sec] == UNKNOWN {
+            need = sec.to_i64()
+            break
+        }
+        let stored = nibble(light, i)
+        let emits = (data & FROM_EMISSION) != 0 && stored < level
+        if !emits && stored != level {
+            head += 1
+            done += 1
+            continue
+        }
+        let x = i & 15
+        let z = (i >> 4) & 15
+        let y = (i >> 8) & 15
+        // Everything this entry may read must be known before any of it runs. Sky light at the bottom edge of a section also
+        // fills the sections below that store nothing, in the columns it crosses into.
+        let below: i64 = 0
+        if x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15 {
+            if sky && y == 0 && (x == 0 || x == 15 || z == 0 || z == 15) {
+                let sy = (sec.to_i64()) / (b.nx * b.nz)
+                let s = sec.to_i64()
+                while true {
+                    if sy - below - 1 >= 0 {
+                        let under = s - (below + 1) * b.nx * b.nz
+                        if state[under.to_u64()] == UNKNOWN {
+                            need = under
+                            break
+                        }
+                        if state[under.to_u64()] == LOADED { break }
+                    }
+                    if sy - below - 1 < lowest { break }
+                    below += 1
+                }
+                if need != DONE { break }
+            }
+            for d in 0u64..6u64 {
+                if (data & (1u64 << (d + 4))) == 0 { continue }
+                let c = (i >> axis(d)) & 15
+                if c != (if (d & 1) == 0 { 0 } else { 15 }) { continue }
+                let ns = neighbour(b, sec, d)
+                if ns < 0 { continue }
+                if state[ns.to_u64()] == UNKNOWN {
+                    need = ns
+                    break
+                }
+                if below > 0 && d >= 2 {
+                    for k in 0i64..below {
+                        let s = ns - (k + 1) * b.nx * b.nz
+                        if s >= 0 && state[s.to_u64()] == UNKNOWN {
+                            need = s
+                            break
+                        }
+                    }
+                }
+            }
+            if need != DONE { break }
+        }
+        head += 1
+        done += 1
+        if emits { store(b, i, level, mut p, mut light, mut changed, mut order, mut seen, mut affected) }
+        for d in 0u64..6u64 {
+            if (data & (1u64 << (d + 4))) == 0 { continue }
+            let at = axis(d)
+            let c = (i >> at) & 15
+            let down = (d & 1) == 0
+            let cross = c == (if down { 0 } else { 15 })
+            let j: u64 = 0
+            if cross {
+                let ns = neighbour(b, sec, d)
+                if ns < 0 || state[ns.to_u64()] != LOADED { continue }
+                j = ns.to_u64() * 4096 + (if down { (i & 4095) + (15u64 << at) } else { (i & 4095) - (15u64 << at) })
+            } else {
+                j = if down { i - (1u64 << at) } else { i + (1u64 << at) }
+            }
+            let there = nibble(light, j)
+            if level <= there + 1 { continue }
+            let class = cells[j].to_u64()
+            let cost = opacity[class].to_u64()
+            if level <= there + cost { continue }
+            let next = level - cost
+            let from: u64 = if (data & FROM_EMPTY_SHAPE) != 0 { 0 } else { shape[cells[i].to_u64()].to_u64() }
+            let to = shape[class].to_u64()
+            if (from | to) != 0 && occludes[(from * shapes + to) * 6 + d] != 0 { continue }
+            store(b, j, next, mut p, mut light, mut changed, mut order, mut seen, mut affected)
+            let back = d ^ 1
+            if next > 1 {
+                queue[tail] = j | skip_one(next, to == 0, back)
+                tail += 1
+            }
+            if below > 0 && cross && d >= 2 {
+                let column = (j >> 12).to_i64()
+                for k in 0i64..below {
+                    let s = column + (sec.to_i64() / (b.nx * b.nz) - column / (b.nx * b.nz) - 1 - k) * b.nx * b.nz
+                    if s < 0 || state[s.to_u64()] != LOADED { continue }
+                    let base = s.to_u64() * 4096 + (j & 255)
+                    for up in 0u64..16u64 {
+                        let f = base + (15 - up) * 256
+                        store(b, f, next, mut p, mut light, mut changed, mut order, mut seen, mut affected)
+                        if next > 1 {
+                            queue[tail] = f | skip_one(next, true, back)
+                            tail += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    p[P_HEAD] = head.to_i64()
+    p[P_TAIL] = tail.to_i64()
+    p[P_DONE] += done
+    need
+}
+
+/// One section's class bytes from its packed block states: `64 / width` palette ids to a long, low bits first, none
+/// crossing a long, and each id's class from `classes`.
+/// @derived net/minecraft/util/SimpleBitStorage.get
+pub fn unpack(raw: [u64], width: u64, classes: [u8], mut cells: [u8]) {
+    let per = 64 / width
+    let mask = (1u64 << width) - 1
+    let i: u64 = 0
+    let w: u64 = 0
+    while i < cells.len() {
+        let word = raw[w]
+        let end: u64 = if cells.len() - i < per { cells.len() } else { i + per }
+        while i < end {
+            cells[i] = classes[word & mask]
+            word = word >> width
+            i += 1
+        }
+        w += 1
+    }
+}
