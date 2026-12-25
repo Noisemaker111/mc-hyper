@@ -92,20 +92,6 @@ priv fn remap_sound(t: Tables, mut d: Doc, root: u32, name: str) -> bool {
     true
 }
 
-/// Keeps the metadata every version numbers alike: the shared entity fields and item stacks.
-priv fn filter_metadata(mut d: Doc, root: u32) -> u64 {
-    let .Some(list) = d.find(root, "metadata") else { return 0 }
-    let kept: Vec<u32> = []
-    for i in 0..d.count(list) {
-        let e = d.at(list, i)
-        let is_slot = d.find(e, "value") is .Some(v) && d.n[v.to_u64()].slot
-        if d.num(e, "key") <= 7 || is_slot { kept.push(e) }
-    }
-    let n = kept.len()
-    d.n[list.to_u64()].kids = kept
-    n
-}
-
 priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) -> bool {
     if s.window_menu != MENU_CRAFTER || d.num(root, "windowId") != s.window_id { return false }
     if name == "set_slot" && d.num(root, "slot") == CRAFTER_RESULT_SLOT { return true }
@@ -251,13 +237,13 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         if d.num(root, "effectId") == 2001 { d.set_int(root, "data", t.block(d.num(root, "data"))) }
     } else if name == "spawn_entity" {
         let kind = d.num(root, "type")
-        s.entity_types.insert(d.num(root, "entityId"), kind)
+        s.note_entity(t, d.num(root, "entityId"), kind)
         d.set_int(root, "type", t.entity(kind))
         if kind.to_u64() < t.entity_names.len() && t.entity_names[kind.to_u64()] == "falling_block" {
             d.set_int(root, "objectData", t.block(d.num(root, "objectData")))
         }
     } else if name == "entity_metadata" {
-        if filter_metadata(mut d, root) == 0 { return false }
+        if !entity_data(t, mut s, mut d, root) { return false }
     } else if name == "login" || name == "respawn" {
         modern_join(t, mut s, name, mut d, root)?
     } else if name == "open_window" && named_windows(t.proto) {
@@ -363,6 +349,7 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         return
     }
     let name = r.name.clone()
+    if s.fresh >= 0 && name != "entity_metadata" && name != "bundle_delimiter" { send_starts(t, mut s) }
     // 1.13 to 1.17 name the hand, not the slot, when they edit a book.
     if name == "held_item_slot" && body.len() > r.id_len { s.held = body[r.id_len].to_u64() % 9 }
     if t.same.contains("c/$name") {
@@ -392,6 +379,11 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     let root = x.root
     // Before 1.17 a lid is told only when its viewers change.
     if low_world(t.proto) && name == "block_action" && lid_unchanged(mut s, d, root) { return }
+    if (name == "entity_effect" || name == "remove_entity_effect") && !effect_down(t, mut d, root) {
+        s.drop_packet(name)
+        return
+    }
+    if name == "spawn_entity_experience_orb" { note_orb(t, mut s, d.num(root, "entityId")) }
     if low_world(t.proto) && low_world_down(t, mut s, name, mut d, root)? { return }
     if book_down(t, mut s, name) {
         s.translated += 1
@@ -419,11 +411,6 @@ pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if answer_for_client(t, mut s, name, d, root) { return }
     s.translated += 1
-    // Before 1.20.5 effects are numbered from one, and their particle flag goes by another name.
-    if t.proto < P_1_20_6 && (name == "entity_effect" || name == "remove_entity_effect") {
-        d.set_int(root, "effectId", d.num(root, "effectId") + 1)
-        if name == "entity_effect" { d.set_int(root, "hideParticles", 0) }
-    }
     if numeric(t.proto) {
         legacy_down(t, mut s, name, mut d, root)?
         // After the first position: 1.12.2 closes whatever screen is open when it gets it.

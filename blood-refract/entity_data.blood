@@ -1,0 +1,357 @@
+/// What an entity shows of itself - its health, age, colour, size, pose - under each release's own numbers and types.
+/// Fields go by the names 1.21.1 has for them (`tables/entity_data.blood`), so one a release moved, retyped or never had
+/// is moved, converted or left out for every entity at once.
+namespace refract
+
+pub struct DataField {
+    pub name: str
+    pub kind: str
+    /// What it is before anyone sets it, in words; "-" where the game works it out.
+    pub start: str
+    pub at: i64
+}
+
+/// Until 1.19.2 a new entity told all its data; since, only what is not as it starts.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+priv const TOLD_WHOLE_BEFORE: i32 = P_1_19_3
+
+/// The numbers of the types before 1.13, and 1.8's own.
+///
+/// @derived net/minecraft/network/syncher/EntityDataSerializers.<clinit>
+priv const NUMBERED_KINDS: str = "byte int float string component item_stack boolean rotations block_pos optional_block_pos direction optional_uuid optional_block_state compound_tag"
+priv const KINDS_1_8: str = "byte short int float string item_stack block_pos rotations"
+
+/// Each entity's fields in one release, by the entity's name.
+priv fn layout(proto: i32) -> Map<str, Vec<DataField>> {
+    let out: Map<str, Vec<DataField>> = Map.new()
+    let lines = entity_layouts()
+    // A release that is not listed shares its layout with the next one that is.
+    let best: Option<u64> = .None
+    for i in 0..lines.len() {
+        let words = lines[i].split(" ")
+        let n: u64 = std.num.parse_u64(words[0]) catch { _ => 0u64 }
+        if n >= proto.to_i64().to_u64() {
+            best = .Some(i)
+            break
+        }
+    }
+    let .Some(line) = best else { return out }
+    let rows = entity_field_rows()
+    let words = lines[line].split(" ")
+    for w in 1..words.len() {
+        let pair = words[w].split("=")
+        let fields: Vec<DataField> = []
+        for id in pair[1].split(".") {
+            let row: u64 = std.num.parse_u64(id) catch { _ => 0u64 }
+            for one in rows[row].split(" ") {
+                let parts = one.split(":")
+                let name = parts[0].clone()
+                let at = fields.len().to_i64()
+                if proto == P_1_8 {
+                    // 1.8 numbers its fields itself, with gaps.
+                    let cut = name.split("@")
+                    at = std.num.parse_i64(cut[0]) catch { _ => 0i64 }
+                    name = cut[1].clone()
+                }
+                fields.push(DataField { name, kind: parts[1].clone(), start: parts[2].clone(), at })
+            }
+        }
+        out.insert(pair[0].clone(), fields)
+    }
+    out
+}
+
+/// What a kind that had no entity of its own until 1.11 was: a number in the data of the one that stood for it.
+///
+/// @derived net/minecraft/util/datafix/fixes/EntityHorseSplitFix.getNewNameAndTag
+priv fn old_kind(entity: str, field: str) -> Option<str> {
+    match "$entity ${field}" {
+        "donkey ~Horse.KIND" | "wither_skeleton ~Skeleton.KIND" => .Some("1"),
+        "mule ~Horse.KIND" | "stray ~Skeleton.KIND" => .Some("2"),
+        "zombie_horse ~Horse.KIND" => .Some("3"),
+        "skeleton_horse ~Horse.KIND" | "elder_guardian ~Guardian.FLAGS" => .Some("4"),
+        "husk ~Zombie.KIND" => .Some("6"),
+        "zombie_villager ~Zombie.KIND" => .Some("1"),
+        _ => .None,
+    }
+}
+
+/// Fits each of the server's entities to the client's: its own, or the one that stands in for it.
+pub fn Tables.load_entity_data(mut t: Tables) {
+    let server = layout(SERVER_PROTO)
+    let client = layout(t.proto)
+    t.effect_colors_now = colors_of(SERVER_PROTO)
+    t.effect_colors_then = colors_of(t.proto)
+    for kind in 0..t.entity_names.len() {
+        let name = t.entity_names[kind].clone()
+        if server.get_cloned(name) is .Some(fields) { t.data_from.insert(kind.to_i64(), fields) }
+        let own = client.get_cloned(name)
+        if own.is_none() && kind < t.entities.len() {
+            for other in 0..t.entities.len() {
+                if t.entities[other] != t.entities[kind] || other >= t.entity_names.len() { continue }
+                own = client.get_cloned(t.entity_names[other])
+                if own.is_some() { break }
+            }
+        }
+        let fields: Vec<DataField> = own ?? []
+        for i in 0..fields.len() { if old_kind(name, fields[i].name) is .Some(n) { fields[i].start = n } }
+        t.data_to.insert(kind.to_i64(), fields)
+    }
+}
+
+/// The number of a pose in a release: some were put in the middle.
+///
+/// @derived net/minecraft/world/entity/Pose.<clinit>
+priv fn pose(proto: i32, now: i64) -> i64 {
+    if proto < P_1_17 { return if now == 7 { 6 } else if now > 5 { 0 } else { now } }
+    if proto < P_1_19 { return if now > 7 { 0 } else { now } }
+    // Sitting came with 1.19.3, before roaring.
+    if proto < P_1_19_3 { return if now == 10 { 0 } else if now > 10 && now < 15 { now - 1 } else if now > 14 { 0 } else { now } }
+    if proto < P_1_20_4 && now > 14 { 0 } else { now }
+}
+
+/// The trade a villager of before 1.14 had for today's.
+///
+/// @derived net/minecraft/util/datafix/fixes/VillagerDataFix.upgradeData
+priv fn old_trade(profession: i64) -> i64 {
+    match profession {
+        6 | 9 => 1,
+        4 => 2,
+        1 | 13 | 14 => 3,
+        3 | 8 => 4,
+        11 => 5,
+        _ => 0,
+    }
+}
+
+priv fn is_number(kind: str) -> bool { kind == "byte" || kind == "short" || kind == "int" || kind == "boolean" }
+priv fn is_text(kind: str) -> bool { kind == "component" || kind == "optional_component" }
+
+/// The value at `v` as the client's type for the same field; `.None` when it cannot say it.
+priv fn data_value(t: Tables, mut d: Doc, entry: u32, from: DataField, to: DataField, v: u32) -> Option<u32> {
+    let n = d.n[v.to_u64()].i
+    if to.kind == "optional_block_state" && (from.kind == "optional_block_state" || from.kind == "block_state") || from.kind == "block_state" && to.kind == from.kind {
+        if n == 0 { return .Some(v) }
+        let state = t.block(n)
+        return .Some(d.int(if numeric(t.proto) { block_data(state) } else { state }))
+    }
+    if from.kind == "pose" && to.kind == "pose" { return .Some(d.int(pose(t.proto, n))) }
+    if from.kind == "particle" && to.kind == "particle" { return if translate_particle(t, mut d, entry, "value") { d.find(entry, "value") } else { .None } }
+    // Which painting it is goes by a number of the client's own list.
+    if from.kind == "painting_variant" { return .None }
+    if from.kind == "particles" && to.kind == "int" { return .Some(d.int(potion_color(t, d, v))) }
+    if from.kind == "particles" && to.kind == from.kind {
+        let kept: Vec<u32> = []
+        for i in 0..d.count(v) {
+            let one = d.at(v, i)
+            let held = d.object()
+            d.set(held, "value", one)
+            if translate_particle(t, mut d, held, "value") { kept.push(one) }
+        }
+        d.n[v.to_u64()].kids = kept
+        return .Some(v)
+    }
+    // Until 1.20.4 what is thrown said what it looks like only when that is not its own item.
+    if from.kind == "item_stack" && t.proto < P_1_20_6 && (from.name == "ThrowableItemProjectile.DATA_ITEM_STACK" || from.name == "Fireball.DATA_ITEM_STACK" || from.name == "EyeOfEnder.DATA_ITEM_STACK") {
+        let item = t.item_name(stack_id(d, v))
+        for own in ["snowball", "egg", "ender_pearl", "experience_bottle", "splash_potion", "fire_charge", "ender_eye"] { if own == item { return .None } }
+    }
+    if from.kind == to.kind { return .Some(v) }
+    if is_text(from.kind) && to.kind == "string" {
+        let shown = std.bytes.Bytes.new()
+        if d.n[v.to_u64()].kind != K_NULL { plain_text(d, v, mut shown) }
+        return .Some(d.text(try { shown.to_str()? } catch { std.Malformed { .. } => "" }))
+    }
+    if is_text(from.kind) && is_text(to.kind) { return .Some(v) }
+    if is_number(from.kind) && is_number(to.kind) {
+        if from.name == "AgeableMob.DATA_BABY_ID" && to.kind == "byte" { return .Some(d.int(-n)) }
+        // 1.8 counted dyes from the other end.
+        if from.name == "Wolf.DATA_COLLAR_COLOR" && t.proto == P_1_8 { return .Some(d.int(15 - n)) }
+        // Of a mob's flags only its raised arms were told.
+        if from.name == "Mob.DATA_MOB_FLAGS_ID" && to.kind == "boolean" { return .Some(d.int((n >> 2) & 1)) }
+        return .Some(d.int(n))
+    }
+    if from.kind == "villager_data" && to.kind == "int" { return .Some(d.int(old_trade(d.num(v, "villagerProfession")))) }
+    if from.kind == "cat_variant" && to.kind == "int" { return .Some(d.int(n)) }
+    if from.kind == "optional_unsigned_int" && to.kind == "int" { return .Some(d.int(if n > 0 { n - 1 } else { 0 })) }
+    .None
+}
+
+/// Each effect's colour in one release, in the order of their numbers.
+priv fn colors_of(proto: i32) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for line in effect_colors() {
+        let words = line.split(" ")
+        if number_in(words[0]).to_i64() > proto.to_i64() { break }
+        out.clear()
+        for w in 1..words.len() {
+            let pair = words[w].split("=")
+            out.push((pair[0].clone(), number_in(pair[1]).to_i64()))
+        }
+    }
+    out
+}
+
+/// The one colour of all of an entity's effects, which was all a client was told until 1.20.4.
+///
+/// @derived net/minecraft/world/item/alchemy/PotionUtils.getColor
+priv fn potion_color(t: Tables, d: Doc, list: u32) -> i64 {
+    let (r, g, b, n): (i64, i64, i64, i64) = (0, 0, 0, 0)
+    for i in 0..d.count(list) {
+        let .Some(held) = d.find(d.at(list, i), "data") else { continue }
+        let now = d.as_int(held) & 0xffffff
+        let color = now
+        for k in 0..t.effect_colors_now.len() {
+            if t.effect_colors_now[k].1 != now { continue }
+            for one in t.effect_colors_then.view_of() { if one.0 == t.effect_colors_now[k].0 { color = one.1 } }
+            break
+        }
+        r += (color >> 16) & 255
+        g += (color >> 8) & 255
+        b += color & 255
+        n += 1
+    }
+    if n == 0 { 0 } else { (r / n << 16) | (g / n << 8) | b / n }
+}
+
+/// An effect given or taken, by the client's number for it; false when it knows no such effect.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket.write
+pub fn effect_down(t: Tables, mut d: Doc, root: u32) -> bool {
+    let now = d.num(root, "effectId")
+    if now < 0 || now.to_u64() >= t.effect_colors_then.len() { return false }
+    // Until 1.20.4 the first effect was number 1.
+    if t.proto < P_1_20_6 { d.set_int(root, "effectId", now + 1) }
+    let flags = d.num(root, "flags")
+    // 1.8 is told what to hide, later ones what to show.
+    d.set_int(root, "hideParticles", if t.proto == P_1_8 { 1 - ((flags >> 1) & 1) } else { flags & 7 })
+    true
+}
+
+/// The value a field starts with.
+priv fn start_value(mut d: Doc, f: DataField) -> Option<u32> {
+    if f.start == "-" { return .None }
+    let parts = f.start.split(",")
+    .Some(match f.kind {
+        "string" => d.text(f.start),
+        "float" => d.float(number_in(f.start)),
+        "component" => d.text(""),
+        "item_stack" => {
+            let empty = d.object()
+            d.set_int(empty, "itemCount", 0)
+            d.n[empty.to_u64()].slot = true
+            empty
+        },
+        "compound_tag" => d.nbt(10u8),
+        "rotations" => {
+            let r = d.object()
+            d.set_float(r, "pitch", number_in(parts[0]))
+            d.set_float(r, "yaw", number_in(parts[1]))
+            d.set_float(r, "roll", number_in(parts[2]))
+            r
+        },
+        "block_pos" => {
+            let p = d.object()
+            for axis in ["x", "y", "z"] { d.set_int(p, axis, 0) }
+            p
+        },
+        "villager_data" => {
+            let v = d.object()
+            d.set_int(v, "villagerType", number_in(parts[0]).to_i64())
+            d.set_int(v, "villagerProfession", number_in(parts[1]).to_i64())
+            d.set_int(v, "level", number_in(parts[2]).to_i64())
+            v
+        },
+        _ => if f.start == "none" { if f.kind == "optional_block_state" || f.kind == "optional_unsigned_int" { d.int(0) } else { d.null() } } else { d.int(number_in(f.start).to_i64()) },
+    })
+}
+
+priv fn number_in(w: str) -> f64 { std.num.parse_f64(w) catch { _ => 0.0 } }
+
+/// Names a field's type the way the client's packets do.
+priv fn set_kind(t: Tables, mut d: Doc, entry: u32, kind: str) {
+    if !numeric(t.proto) {
+        d.set_str(entry, "type", kind)
+        return
+    }
+    let kinds = if t.proto == P_1_8 { KINDS_1_8.split(" ") } else { NUMBERED_KINDS.split(" ") }
+    for i in 0..kinds.len() { if kinds[i] == kind { d.set_int(entry, "type", i.to_i64()) } }
+}
+
+/// The entity's fields at both ends; a player's for the client's own.
+priv fn kind_of(t: Tables, s: Session, id: i64) -> i64 {
+    if s.entity_types.lookup(id) is .Some(kind) { return kind }
+    for i in 0..t.entity_names.len() { if t.entity_names[i] == "player" { return i.to_i64() } }
+    -1
+}
+
+/// Turns the server's data of an entity into the client's; false when nothing in it is for this client.
+pub fn entity_data(t: Tables, mut s: Session, mut d: Doc, root: u32) -> bool {
+    let id = d.num(root, "entityId")
+    let whole = s.fresh == id
+    if s.fresh >= 0 && !whole { send_starts(t, mut s) }
+    s.fresh = -1
+    let kind = kind_of(t, s, id)
+    let (.Some(from), .Some(to)) = (t.data_from.get_view(kind), t.data_to.get_view(kind)) else { return false }
+    let .Some(list) = d.find(root, "metadata") else { return false }
+    let said: Vec<Option<u32>> = []
+    for i in 0..to.len() { said.push(.None) }
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let key = d.num(e, "key")
+        let .Some(v) = d.find(e, "value") else { continue }
+        if key < 0 || key.to_u64() >= from.len() { continue }
+        for k in 0..to.len() {
+            if to[k].name != from[key.to_u64()].name { continue }
+            if data_value(t, mut d, e, from[key.to_u64()], to[k], v) is .Some(value) {
+                d.set(e, "value", value)
+                d.set_int(e, "key", to[k].at)
+                set_kind(t, mut d, e, to[k].kind)
+                said[k] = .Some(e)
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for k in 0..to.len() {
+        if said[k] is .Some(e) {
+            out.push(e)
+        } else if whole {
+            let .Some(value) = start_value(mut d, to[k]) else { continue }
+            let e = d.object()
+            d.set_int(e, "key", to[k].at)
+            set_kind(t, mut d, e, to[k].kind)
+            d.set(e, "value", value)
+            out.push(e)
+        }
+    }
+    if out.is_empty() { return false }
+    d.n[list.to_u64()].kids = out
+    true
+}
+
+/// Remembers what an entity is, and that a client of before 1.19.3 has yet to be told all it starts with.
+pub fn Session.note_entity(mut s: Session, t: Tables, id: i64, kind: i64) {
+    s.entity_types.insert(id, kind)
+    if t.proto < TOLD_WHOLE_BEFORE { s.fresh = id }
+}
+
+/// Experience orbs come in a packet of their own, which does not say what they are.
+pub fn note_orb(t: Tables, mut s: Session, id: i64) {
+    // It says so little that until 1.12 nothing of it was told at all.
+    if numeric(t.proto) { return }
+    for i in 0..t.entity_names.len() { if t.entity_names[i] == "experience_orb" { s.note_entity(t, id, i.to_i64()) } }
+}
+
+/// Tells the client how the newest entity starts, when the server had nothing to add.
+pub fn send_starts(t: Tables, mut s: Session) {
+    if s.fresh < 0 { return }
+    let d = Doc {}
+    let root = d.object()
+    d.set_int(root, "entityId", s.fresh)
+    let none = d.list()
+    d.set(root, "metadata", none)
+    if !entity_data(t, mut s, mut d, root) { return }
+    convert_slots(t, mut d, root, false)
+    emit(t.client, mut s, true, "play", "entity_metadata", d, root)
+}
