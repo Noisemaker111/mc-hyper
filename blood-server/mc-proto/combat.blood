@@ -626,11 +626,10 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             144.0 // 12 blocks
         } else if mkind == mc_tick.MOB_KIND_CREEPER {
             12.25 // 3.5 blocks
-        } else if mkind == mc_tick.MOB_KIND_ENDERMAN {
-            6.25 // 2.5 blocks (tall mob)
         } else {
-            5.29 // 2.3 blocks (zombie)
+            9.0 // `melee_reaches` says exactly
         }
+        let melee: bool = mkind != mc_tick.MOB_KIND_SKELETON && mkind != mc_tick.MOB_KIND_CREEPER
         let best_si: u64 = slots.len()
         let best_d2: f64 = range_sq
         for si in 0u64..slots.len() {
@@ -648,7 +647,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let dy: f64 = slots[si].conn.y - my
             let dz: f64 = slots[si].conn.z - mz
             let d2: f64 = dx * dx + dy * dy + dz * dz
-            if d2 <= best_d2 {
+            if d2 <= best_d2 && (!melee || melee_reaches(dx, dy, dz, mkind)) {
                 best_d2 = d2
                 best_si = si
             }
@@ -677,7 +676,62 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             if blow > 0.0f32 { mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK) }
             let mobs = host.mobs.mobs.view_of_mut()
             mobs.attack_cooldown[mi] = 20u8
+            if mobs.arms[mi] == 0u8 && mkind == mc_tick.MOB_KIND_ZOMBIE {
+                mobs.arms[mi] = 1u8
+                show_arms(mut slots, meid, false)
+            }
         }
+    }
+    step_zombie_arms(mut slots, mut host)
+}
+
+/// Whether a mob's box, 0.83 wider on every side, touches the box of a player standing `d` away.
+///
+/// @derived net/minecraft/world/entity/Mob.isWithinMeleeAttackRange
+priv fn melee_reaches(dx: f64, dy: f64, dz: f64, kind: u8) -> bool {
+    // Both are 0.6 wide; stock adds sqrt(2.04) - 0.6.
+    let side: f64 = 0.6 + 0.8282856857085701
+    let tall: f64 = if kind == mc_tick.MOB_KIND_ENDERMAN { 2.9 } else { 1.95 }
+    dx < side && -dx < side && dz < side && -dz < side && dy < tall && -dy < 1.8
+}
+
+/// @derived net/minecraft/world/entity/Mob.setAggressive
+priv fn show_arms(mut slots: Vec<SessionSlot>, eid: i32, up: bool) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(15u8)
+    write_varint(mut out, 0)
+    out.push_byte(if up { MOB_FLAG_AGGRESSIVE } else { 0u8 })
+    out.push_byte(0xffu8)
+    send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// A zombie going for a player raises its arms from the fifth tick on, while its next blow is
+/// under half a second away, and lowers them when it has nobody left to go for.
+///
+/// @derived net/minecraft/world/entity/ai/goal/ZombieAttackGoal.tick
+priv fn step_zombie_arms(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 || mv.kind[mi] != mc_tick.MOB_KIND_ZOMBIE || mv.no_ai[mi] != 0u8 { continue }
+        let was: u8 = mv.arms[mi]
+        let wait: u8 = mv.attack_cooldown[mi]
+        if was == 0u8 && wait > 0u8 { continue }
+        let quarry = false
+        for si in 0u64..slots.len() {
+            if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD { continue }
+            if slots[si].conn.game_mode == 1 || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead { continue }
+            let dx: f64 = slots[si].conn.x - mv.x[mi]
+            let dz: f64 = slots[si].conn.z - mv.z[mi]
+            if dx * dx + dz * dz < mc_tick.MOB_AGGRO_RANGE_SQ { quarry = true }
+        }
+        if was == 0u8 && !quarry { continue }
+        let going: u8 = std.num.min((was & 0x7fu8) + 1u8, mc_tick.ARMS_READY)
+        let up: bool = quarry && going == mc_tick.ARMS_READY && wait < 10u8
+        let now: u8 = if !quarry { 0u8 } else if up { going | mc_tick.ARMS_UP } else { going }
+        if was == 0u8 || up != (was >= mc_tick.ARMS_UP) { show_arms(mut slots, mv.id[mi], up) }
+        let mobs = host.mobs.mobs.view_of_mut()
+        mobs.arms[mi] = now
     }
 }
 

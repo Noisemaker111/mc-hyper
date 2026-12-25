@@ -52,8 +52,26 @@ pub const WALL_FLAG_STEP_Z: u8 = 0x08u8
 pub const WALL_FLAG_IN_WATER: u8 = 0x10u8
 pub const WALL_FLAG_HAS_GROUND: u8 = 0x20u8
 
+/// Ticks before a new mob strikes. Every other tick it picks its target one time in five, and it
+/// looks whether it has one to go for on its first tick and then only every twentieth: about one
+/// mob in five strikes at once, and most of the rest a second later.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.canUse
+@overflow(wrap)
+fn first_strike_ticks(seed: u64) -> u8 {
+    let left: u64 = seed >> 8u64
+    let misses: u8 = 0u8
+    while left % 5u64 != 0u64 && misses < 20u8 {
+        left /= 5u64
+        misses += 1u8
+    }
+    1u8 + (misses * 2u8 + 19u8) / 20u8 * 20u8
+}
+
 pub const MOB_TRACK_RANGE: i32 = 64i32
 pub const MOB_AGGRO_RANGE_SQ: f64 = 256.0 // 16 blocks
+pub const ARMS_READY: u8 = 5u8
+pub const ARMS_UP: u8 = 0x80u8
 pub const MOB_GRAVITY: f64 = 0.08
 pub const MOB_DRAG_Y: f64 = 0.98
 pub const MOB_ENTITY_ID_BASE: i32 = 100_000
@@ -194,6 +212,9 @@ pub struct Mob {
     pub attack_cooldown: u8
     /// Summoned with `NoAI`: it neither moves nor strikes.
     pub no_ai: u8
+    /// Ticks a zombie has been going for a player, up to `ARMS_READY`; `ARMS_UP` is on top while
+    /// its arms are raised, and 0 is a zombie with nobody to go for.
+    pub arms: u8
     pub fuse_ticks: u16
     pub ai_timer: u16
     pub ai_seed: u64
@@ -484,8 +505,9 @@ pub fn MobPool.spawn_full(
         mv.moved[reuse_idx] = 0u8
         mv.wall_flags[reuse_idx] = 0u8
         mv.hurt_cooldown[reuse_idx] = 0u8
-        mv.attack_cooldown[reuse_idx] = 4u8
+        mv.attack_cooldown[reuse_idx] = first_strike_ticks(ai_seed)
         mv.no_ai[reuse_idx] = 0u8
+        mv.arms[reuse_idx] = 0u8
         mv.fuse_ticks[reuse_idx] = 0u16
         mv.ai_timer[reuse_idx] = timer
         mv.ai_seed[reuse_idx] = ai_seed
@@ -526,8 +548,9 @@ pub fn MobPool.spawn_full(
             moved: 0u8,
             wall_flags: 0u8,
             hurt_cooldown: 0u8,
-            attack_cooldown: 4u8,
+            attack_cooldown: first_strike_ticks(ai_seed),
             no_ai: 0u8,
+            arms: 0u8,
             fuse_ticks: 0u16,
             ai_timer: timer,
             ai_seed,
@@ -701,7 +724,8 @@ pub fn MobPool.tick_zero_alloc(
         if in_knockback {
             vx *= 0.72
             vz *= 0.72
-        } else if hostile != 0u8 && np > 0u64 {
+        } else if hostile != 0u8 && np > 0u64 && !(kind == MOB_KIND_ZOMBIE && mv.arms[i] == 0u8 && mv.attack_cooldown[i] > 0u8) {
+            // A new zombie stands about until it has found its target.
             let best_d2: f64 = MOB_AGGRO_RANGE_SQ
             let best_dx: f64 = 0.0
             let best_dz: f64 = 0.0
@@ -741,8 +765,9 @@ pub fn MobPool.tick_zero_alloc(
                         0.105
                     }
                     let inv: f64 = speed * mv.speed_scale[i].to_f64() / dist
-                    vx = best_dx * inv
-                    vz = best_dz * inv
+                    // The ground keeps 0.546 of a walker's speed, so it takes a few steps to reach full pace.
+                    vx = vx * 0.546 + best_dx * inv * 0.454
+                    vz = vz * 0.546 + best_dz * inv * 0.454
                     if kind == MOB_KIND_CREEPER && fuse > 0u16 {
                         fuse -= 1u16
                     }
