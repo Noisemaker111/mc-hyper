@@ -4,6 +4,7 @@
 namespace mc_proto
 
 priv const ENCHANT_INFINITY: i32 = 16
+priv const ENCHANT_QUICK_CHARGE: i32 = 29
 priv const ENCHANT_POWER: i32 = 25
 priv const DAMAGE_TYPE_ARROW: i32 = 0
 /// An arrow in the air or the ground is gone after a minute.
@@ -56,6 +57,10 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
     if drawn < 0 || slots[actor_idx].conn.is_dead || at >= slots[actor_idx].conn.hotbar.len() { return }
     let bow: ItemStack = slots[actor_idx].conn.hotbar[at]
+    if is_crossbow(bow) {
+        load_crossbow(mut slots, actor_idx, drawn, mut host)
+        return
+    }
     if bow.item_id != ITEM_BOW { return }
     let t: f64 = drawn.to_f64() / 20.0
     let power: f64 = (t * t + t * 2.0) / 3.0
@@ -66,17 +71,7 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let ammo: Option<u64> = arrow_slot(slots[actor_idx].conn)
     if !creative && ammo.is_none() { return }
     let kept: bool = creative || enchant_level(bow.data, ENCHANT_INFINITY) > 0
-    if !kept {
-        if ammo == .Some(OFFHAND_ARROWS) {
-            slots[actor_idx].conn.offhand.count -= 1
-            if slots[actor_idx].conn.offhand.count <= 0 { slots[actor_idx].conn.offhand = ItemStack.empty() }
-            sync_offhand(mut slots[actor_idx].conn, host.books)
-        } else if ammo is .Some(i) {
-            slots[actor_idx].conn.hotbar[i].count -= 1
-            if slots[actor_idx].conn.hotbar[i].count <= 0 { slots[actor_idx].conn.hotbar[i] = ItemStack.empty() }
-            sync_hotbar_slot(mut slots[actor_idx].conn, i, host.books)
-        }
-    }
+    if !kept { spend_arrow(mut slots[actor_idx].conn, ammo, host.books) }
 
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
@@ -106,6 +101,82 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
         pickup: if kept { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
     })
     wear_held(mut slots[actor_idx].conn, 1, owner * 31 + drawn, host.books)
+}
+
+/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getMobArrow
+priv fn spend_arrow(mut conn: ConnState, ammo: Option<u64>, books: BookStore) {
+    if ammo == .Some(OFFHAND_ARROWS) {
+        conn.offhand.count -= 1
+        if conn.offhand.count <= 0 { conn.offhand = ItemStack.empty() }
+        sync_offhand(mut conn, books)
+    } else if ammo is .Some(i) {
+        conn.hotbar[i].count -= 1
+        if conn.hotbar[i].count <= 0 { conn.hotbar[i] = ItemStack.empty() }
+        sync_hotbar_slot(mut conn, i, books)
+    }
+}
+
+/// @derived net/minecraft/world/item/CrossbowItem
+priv fn is_crossbow(st: ItemStack) -> bool {
+    !st.is_empty() && item_name_1211(st.item_id) == "crossbow"
+}
+
+/// Using a crossbow looses what it holds at once, or else starts winding it; true when one is in
+/// hand.
+///
+/// @derived net/minecraft/world/item/CrossbowItem.use
+pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) -> bool {
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if at >= slots[actor_idx].conn.hotbar.len() || !is_crossbow(slots[actor_idx].conn.hotbar[at]) { return false }
+    let creative: bool = slots[actor_idx].conn.game_mode == 1
+    if slots[actor_idx].conn.hotbar[at].data.loaded == 0 {
+        if creative || arrow_slot(slots[actor_idx].conn) is .Some(_) { slots[actor_idx].conn.draw_ticks = 0 }
+        return true
+    }
+    slots[actor_idx].conn.hotbar[at].data.loaded = 0
+    sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+    let owner: i32 = slots[actor_idx].conn.entity_id
+    let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
+    let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
+    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 3.15
+    let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 3.15
+    let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 3.15
+    let eye: f64 = if slots[actor_idx].conn.sneaking { 1.27 } else { 1.62 }
+    shoot_arrow(mut slots, mut host, ArrowEntity {
+        entity_id: 0,
+        x: slots[actor_idx].conn.x,
+        y: slots[actor_idx].conn.y + eye - 0.1,
+        z: slots[actor_idx].conn.z,
+        vx,
+        vy,
+        vz,
+        age_ticks: 0u16,
+        active: true,
+        dim: slots[actor_idx].conn.dimension,
+        owner,
+        base: 2.0,
+        crit: true,
+        pickup: if creative { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
+    })
+    wear_held(mut slots[actor_idx].conn, 1, owner * 31 + host.mech.next_entity_id, host.books)
+    true
+}
+
+/// Letting go of a crossbow wound all the way puts an arrow in it.
+///
+/// @derived net/minecraft/world/item/CrossbowItem.releaseUsing
+priv fn load_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, mut host: WorldHost) {
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    let bow: ItemStack = slots[actor_idx].conn.hotbar[at]
+    // Twenty-five ticks, a quarter of a second less for each level of Quick Charge.
+    if bow.data.loaded > 0 || drawn < 25 - 5 * enchant_level(bow.data, ENCHANT_QUICK_CHARGE) { return }
+    let creative: bool = slots[actor_idx].conn.game_mode == 1
+    let ammo: Option<u64> = arrow_slot(slots[actor_idx].conn)
+    if !creative && ammo.is_none() { return }
+    if !creative { spend_arrow(mut slots[actor_idx].conn, ammo, host.books) }
+    slots[actor_idx].conn.hotbar[at].data.loaded = 1
+    sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
 }
 
 /// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast

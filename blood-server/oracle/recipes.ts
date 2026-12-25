@@ -402,7 +402,7 @@ for (const [name, mixes] of [["POTION", potionMixes], ["CONTAINER", containerMix
   made += array(`${name}_MIX_TO`, "u16", mixes.map((x) => x[2]), brewing);
 }
 made += `/// @derived ${brewing}\npub const POTION_NAMES: str = "${potions.join(" ")}"\n\n`;
-for (const name of ["damage", "repair_cost", "potion_contents"]) {
+for (const name of ["damage", "repair_cost", "potion_contents", "charged_projectiles"]) {
   const id = components.get(`minecraft:${name}`);
   if (id === undefined) throw new Error(`no data component ${name}`);
   made += `/// @derived net/minecraft/core/component/DataComponents.register\npub const COMPONENT_${name.toUpperCase()}: i32 = ${id}\n`;

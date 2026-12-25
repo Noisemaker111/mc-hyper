@@ -38,6 +38,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 | `shield` | Swaps a shield into the other hand, blocks a zombie with it, takes a blow from behind and one with it lowered, swaps back, on both servers |
 | `hands` | From the other hand: places a torch, lets go of a bite early and then eats it, throws a splash potion, drinks milk and shoots a bow, on both servers |
 | `linger` | Throws lingering poison beside a penned cow: the cloud reaches both, for a quarter of the bottle's time, and goes once used up; then lingering harming, on both servers |
+| `crossbow` | Lets go of a crossbow half wound, winds it, and looses the arrow it holds at a cow on the next use, on both servers |
 | `survival` | Takes a zombie's hit on easy, normal and hard, has peaceful remove it, starves under the hunger effect and is fed again on peaceful, stands in fire, burns on after leaving, is put out by water and wades into lava, on both servers |
 | `village` | MC Hyper builds a village on ground nobody has stored, then stock's server opens the saved world |
 | `light` | Clears `isLightOn` in every stored chunk so both servers must light the world themselves, and compares every section's sky and block light |
@@ -63,7 +64,7 @@ bun oracle/replay.ts mobs ./mchyper-blood       # MC Hyper's answers to that fea
 
 The `mobs` round (796 ticks, 40 s of play) replays in 0.5 s, about 2.4 s with the server's start, on the Linux build host. It compares what the player was shown about itself, what the feature summoned and the blocks around it, ignoring ids and timing. A replayed client cannot react to MC Hyper, and health between two beats can differ by a tick, so it is the loop to edit against; the live round still decides.
 
-It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks; a lingering potion's cloud is not saved.
+It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: mobs do not burn and rain does not put a player out; breaking what holds up a plant or a torch leaves it floating; mobs live in the overworld only; superflat worlds get their layers but no villages or strongholds; generated chunks and modded biomes show as plains; new ground in a server folder is built with the structure templates of its own server jar (villages checked in stock), without their mobs, at places and on terrain that are not stock's; another player's digging shows no cracks; a lingering potion's cloud is not saved; a crossbow takes only plain arrows, with Quick Charge but no Multishot, Piercing or rockets.
 
 ### Books
 

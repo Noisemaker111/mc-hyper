@@ -36,6 +36,8 @@ pub struct ItemData {
     pub book: i32 = 0
     /// How many copies a written book is from its original.
     pub generation: i32 = 0
+    /// Arrows a crossbow holds ready.
+    pub loaded: i32 = 0
     /// Custom name id in `BookStore`; 0 has none.
     pub name: i32 = 0
     /// Enchantments (stored ones on a book) as `(id + 1) << 16 | level`, by id; 0 ends the list.
@@ -222,6 +224,7 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
     if st.data.damage > 0 { added += 1 }
     if st.data.repair_cost > 0 { added += 1 }
     if st.data.potion > 0 { added += 1 }
+    if st.data.loaded > 0 { added += 1 }
     added += decor_count(st.data)
     if has_book(st.data) { added += 1 }
     write_varint(mut out, st.count)
@@ -247,6 +250,17 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
         write_varint(mut out, st.data.potion - 1)
         write_bool(mut out, false) // custom colour
         write_varint(mut out, 0) // custom effects
+    }
+    if st.data.loaded > 0 {
+        // Each projectile is a stack of its own: one plain arrow.
+        write_varint(mut out, COMPONENT_CHARGED_PROJECTILES)
+        write_varint(mut out, st.data.loaded)
+        for _ in 0i32..st.data.loaded {
+            write_varint(mut out, 1)
+            write_varint(mut out, ITEM_ARROW)
+            write_varint(mut out, 0)
+            write_varint(mut out, 0)
+        }
     }
     write_decor(mut out, st.data)
     if has_book(st.data) { write_book_component(mut out, books, st.data) }
@@ -275,6 +289,22 @@ pub fn read_data_component(buf: [u8], pos: u64, component: i32, mut data: ItemDa
         let (v, end) = read_varint(buf, pos)?
         data.repair_cost = v
         return .Some(end)
+    }
+    if component == COMPONENT_CHARGED_PROJECTILES {
+        let (n, start) = read_varint(buf, pos)?
+        if n < 0 || n > 8 { fail WireError.InvalidData }
+        let p: u64 = start
+        for _ in 0i32..n {
+            let (count, p1) = read_varint(buf, p)?
+            let (item, p2) = read_varint(buf, p1)?
+            let (added, p3) = read_varint(buf, p2)?
+            let (removed, p4) = read_varint(buf, p3)?
+            // Only plain arrows are held; anything else would come back as one.
+            if count != 1 || item != ITEM_ARROW || added != 0 || removed != 0 { fail WireError.InvalidData }
+            p = p4
+        }
+        data.loaded = n
+        return .Some(p)
     }
     if component != COMPONENT_POTION_CONTENTS { return read_decor(buf, pos, component, mut data)? }
     let (has_potion, at) = read_bool(buf, pos)?
@@ -321,6 +351,16 @@ pub fn push_item_data(mut comps: anvil.NbtCompound, item: ItemStack, books: Book
         let potion = anvil.NbtCompound.with_capacity(1u64)
         potion.push("potion", anvil.NbtTag.String { v: potion_name(data.potion) })
         comps.push("minecraft:potion_contents", anvil.NbtTag.Compound { compound: move potion })
+    }
+    if data.loaded > 0 {
+        let held: Vec<anvil.NbtTag> = []
+        for _ in 0i32..data.loaded {
+            let arrow = anvil.NbtCompound.with_capacity(2u64)
+            arrow.push("id", anvil.NbtTag.String { v: "minecraft:arrow" })
+            arrow.push("count", anvil.NbtTag.Int { v: 1 })
+            held.push(anvil.NbtTag.Compound { compound: move arrow })
+        }
+        comps.push("minecraft:charged_projectiles", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move held) })
     }
     push_decor(mut comps, data)
     if has_book(data) { push_book_nbt(mut comps, books, data) }

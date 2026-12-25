@@ -1338,6 +1338,53 @@ public class StockClient {
         command("difficulty peaceful");
     }
 
+    static void useMain() throws Exception {
+        play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, (float) pitch));
+    }
+
+    /** A crossbow: it winds, holds its arrow, looses it on the next use and is kept across it. */
+    static void crossbowSession() throws Exception {
+        stage(false);
+        command("gamerule doMobSpawning false");
+        command("difficulty normal");
+        heal();
+        int px = (int) Math.floor(x), py = (int) Math.floor(y + 0.1), pz = (int) Math.floor(z);
+        int cow = summon(EntityType.COW, px + 0.5, py, pz - 2.5);
+        if (cow < 0) return;
+        command("tp " + NAME + " " + (px + 0.5) + " " + py + " " + (pz + 0.5));
+        command("clear " + NAME);
+        pump(300);
+        command("give " + NAME + " minecraft:crossbow 1");
+        command("give " + NAME + " minecraft:arrow 4");
+        check(until(3000, () -> hotbarWith(Items.CROSSBOW) >= 0 && arrows() == 4), "a crossbow and four arrows: " + arrows());
+        int slot = hotbarWith(Items.CROSSBOW);
+        if (slot < 0) return;
+        hold(slot);
+        look(180, 90);
+        useMain();
+        pump(500);
+        release();
+        pump(500);
+        check(arrows() == 4, "let go half wound, it holds nothing: " + arrows());
+        dumpLines.add("crossbow half " + arrows() + " " + describe(inventory[36 + slot]));
+        useMain();
+        pump(1600);
+        release();
+        check(until(3000, () -> arrows() == 3), "wound, it takes an arrow: " + arrows());
+        pump(300);
+        dumpLines.add("crossbow loaded " + arrows() + " " + describe(inventory[36 + slot]));
+        // At wherever the cow stands now.
+        double[] at = entities.get(cow).at;
+        double aimX = at[0] - x, aimY = at[1] + 0.8 - (y + 1.52), aimZ = at[2] - z;
+        look((float) -Math.toDegrees(Math.atan2(aimX, aimZ)), (float) -Math.toDegrees(Math.atan2(aimY, Math.hypot(aimX, aimZ))));
+        useMain();
+        check(until(3000, () -> damaged.contains(cow)), "the next use looses it");
+        release();
+        check(until(3000, () -> inventory[36 + slot].getDamageValue() == 1), "and wears it: " + describe(inventory[36 + slot]));
+        dumpLines.add("crossbow shot " + damaged.contains(cow) + " " + describe(inventory[36 + slot]));
+        command("difficulty peaceful");
+    }
+
     /** The swap-hands key, until the other hand holds what `item` names. */
     static void swapHands(net.minecraft.world.item.Item item) throws Exception {
         play(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN));
@@ -2467,6 +2514,7 @@ public class StockClient {
                 case "shield" -> shieldSession();
                 case "hands" -> handsSession();
                 case "linger" -> lingerSession();
+                case "crossbow" -> crossbowSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);
