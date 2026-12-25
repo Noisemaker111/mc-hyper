@@ -94,6 +94,10 @@ public abstract class PlayerBase implements Player {
     public org.bukkit.WeatherType getPlayerWeather() { return null; }
     public org.bukkit.entity.Entity getVehicle() { return null; }
     public int getFoodLevel() { return (int) Bridge.ask(Bridge.PLAYER, entity, 10, 0, 0, 0); }
+    public int getLevel() { return (int) Bridge.ask(Bridge.PLAYER, entity, 12, 0, 0, 0); }
+    /** Who last hurt this player, since they last respawned. */
+    Player killer;
+    public Player getKiller() { return killer; }
     public void setHealth(double health) {
         if (health < 0 || health > getMaxHealth()) throw new IllegalArgumentException("Health must be between 0 and 20: " + health);
         Menus.tell(this, "vitals " + (float) health + " " + getFoodLevel());

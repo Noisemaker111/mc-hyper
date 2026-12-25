@@ -17,6 +17,7 @@ priv const ASK_CHUNK: i32 = 6i32
 priv const ASK_WORLD: i32 = 7i32
 priv const ASK_SLOT: i32 = 8i32
 priv const ASK_ACT: i32 = 9i32
+priv const ASK_MOB: i32 = 10i32
 
 /// Chunks plugins may have generated before the server saves and unloads them.
 priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
@@ -43,7 +44,7 @@ fn plugins_hear(host: WorldHost, event: i32) -> bool {
 /// A `double` as the reply's `long`, bit for bit.
 ///
 /// @derived java/lang/Double.doubleToRawLongBits
-priv fn double_reply(v: f64) -> i64 {
+fn double_reply(v: f64) -> i64 {
     let bits: u64 = std.f64.to_bits(v)
     if bits <= std.i64.MAX.to_u64() { bits.to_i64() } else { -((std.u64.MAX - bits).to_i64()) - 1i64 }
 }
@@ -92,6 +93,7 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 // A hit of `d`'s bits and type `c`, after resistance and armour.
                 11 => double_reply(damage_taken(slots[i].conn, std.f32.from_bits(q.d.to_u32()), q.c).to_f64()),
                 6 => slots[i].conn.game_mode.to_i64(),
+                12 => slots[i].conn.xp_level.to_i64(),
                 7 => slots[i].conn.held_slot.to_i64(),
                 8 => (if slots[i].conn.sneaking { 1i64 } else { 0i64 }),
                 _ => slots[i].conn.dimension.to_i64(),
@@ -105,6 +107,7 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
         }
         return 0i64
     }
+    if q.op == ASK_MOB { return plugin_mob(mut host, mut slots, q) }
     if q.op == ASK_ACT {
         // Plugin code wants what it asked of players done before it goes on.
         plugin_deliver(mut host, mut slots)
@@ -125,8 +128,8 @@ priv fn plugin_world(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: i32
     if what == 1i32 { return host.day_time }
     if what == 2i32 { return if host.weather_rain { 1i64 } else { 0i64 } }
     if what == 3i32 { return if host.weather_thunder { 1i64 } else { 0i64 } }
-    // The server's mobs and drops live in the overworld.
-    if what == 4i32 { return if dim == DIM_OVERWORLD { (host.mobs.mobs.len() + host.drops.items.len()).to_i64() } else { 0i64 } }
+    // The server's drops live in the overworld.
+    if what == 4i32 { return if dim == DIM_OVERWORLD { host.drops.items.len().to_i64() } else { 0i64 } }
     if what == 5i32 {
         let cp = mc_world.ChunkPos { x: a, z: b }
         let loaded: bool = if dim == DIM_NETHER {
@@ -416,6 +419,12 @@ pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { s
         host.plugin_vm.report(mut out, said)
         host.plugins.plugins[i].state = move state
     }
+    // What the enabled plugins listen to, before the first tick: a player may join and act inside it.
+    let heard = plugin_call(mut host, mut slots, "mchyper/Host", "listening", "()I", [], PLUGIN_COMMAND_OPS)
+    if heard.0 is .Some(.Int { v }) {
+        host.plugin_vm.events = v
+    }
+    plugin_watch(mut host)
     out
 }
 
@@ -568,6 +577,7 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { st
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
     if ran.0 is .Some(.Int { v }) {
         host.plugin_vm.events = v
+        plugin_watch(mut host)
     }
     plugin_flush(mut host, mut slots)
     if !ran.1.is_empty() {

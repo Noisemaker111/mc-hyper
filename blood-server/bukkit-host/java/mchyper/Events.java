@@ -41,6 +41,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.LivingEntity;
+import org.bukkit.event.entity.CreatureSpawnEvent;
+import org.bukkit.event.entity.EntitySpawnEvent;
+import org.bukkit.event.player.PlayerInteractAtEntityEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent.DamageModifier;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
@@ -67,7 +72,9 @@ public final class Events {
                 | (heard(EntityDamageEvent.getHandlerList()) ? 64 : 0)
                 | (heard(PlayerItemHeldEvent.getHandlerList()) ? 128 : 0)
                 | (heard(PlayerRespawnEvent.getHandlerList()) ? 256 : 0)
-                | (heard(EntityDeathEvent.getHandlerList()) ? 512 : 0);
+                | (heard(EntityDeathEvent.getHandlerList()) ? 512 : 0)
+                | (heard(EntitySpawnEvent.getHandlerList(), CreatureSpawnEvent.getHandlerList()) ? 1024 : 0)
+                | (heard(PlayerInteractEntityEvent.getHandlerList(), PlayerInteractAtEntityEvent.getHandlerList()) ? 2048 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -151,7 +158,35 @@ public final class Events {
     public static double damage(String name, int type, String attacker, double amount) {
         Player victim = player(name);
         String kind = kind(type);
-        DamageCause cause = switch (kind) {
+        DamageCause cause = cause(kind);
+        Map<DamageModifier, Double> parts = new EnumMap<>(DamageModifier.class);
+        Map<DamageModifier, Function<? super Double, Double>> how = new EnumMap<>(DamageModifier.class);
+        parts.put(DamageModifier.BASE, amount);
+        how.put(DamageModifier.BASE, f -> -0.0);
+        // Resistance and armour together, as the server works them.
+        Function<Double, Double> armour = f -> Double.longBitsToDouble(
+                Bridge.ask(Bridge.PLAYER, victim.getEntityId(), 11, type, Float.floatToRawIntBits(f.floatValue()), 0)) - f;
+        parts.put(DamageModifier.ARMOR, armour.apply(amount));
+        how.put(DamageModifier.ARMOR, armour);
+        // A mob behind a hit is named as `#id:kind`.
+        Entity damager = attacker.isEmpty() ? null : attacker.startsWith("#") ? mob(attacker) : switch (kind) {
+            case "player_attack" -> player(attacker);
+            // At the moment it strikes, an arrow is where its victim is.
+            case "arrow" -> new HostArrow(player(attacker), victim.getLocation());
+            default -> null;
+        };
+        EntityDamageEvent event = damager == null
+                ? new EntityDamageEvent(victim, cause, source(type), parts, how)
+                : new EntityDamageByEntityEvent(damager, victim, cause, source(type), parts, how);
+        call(event);
+        if (event.isCancelled()) return -1;
+        if (damager instanceof Player by) ((PlayerBase) victim).killer = by;
+        else if (damager instanceof HostArrow arrow) ((PlayerBase) victim).killer = (Player) arrow.getShooter();
+        return event.getFinalDamage();
+    }
+
+    private static DamageCause cause(String kind) {
+        return switch (kind) {
             case "player_attack", "mob_attack" -> DamageCause.ENTITY_ATTACK;
             case "arrow" -> DamageCause.PROJECTILE;
             case "explosion" -> DamageCause.ENTITY_EXPLOSION;
@@ -164,26 +199,70 @@ public final class Events {
             case "generic_kill" -> DamageCause.KILL;
             default -> DamageCause.CUSTOM;
         };
+    }
+
+    private static LivingEntity mob(String named) {
+        int colon = named.indexOf(':');
+        return Mobs.of(Integer.parseInt(named.substring(1, colon)), Integer.parseInt(named.substring(colon + 1)));
+    }
+
+    /** A mob has appeared; whether a listener cancelled it. {@code reason} is natural, command or plugin. */
+    public static boolean spawned(int id, int kind, int reason) {
+        CreatureSpawnEvent event = new CreatureSpawnEvent(Mobs.of(id, kind), switch (reason) {
+            case 0 -> CreatureSpawnEvent.SpawnReason.NATURAL;
+            case 1 -> CreatureSpawnEvent.SpawnReason.COMMAND;
+            default -> CreatureSpawnEvent.SpawnReason.CUSTOM;
+        });
+        call(event);
+        return event.isCancelled();
+    }
+
+    /** What is about to hurt a mob. The damage it takes, or -1 when cancelled. */
+    public static double mobDamage(int id, int kind, int type, String attacker, double amount) {
+        LivingEntity victim = Mobs.of(id, kind);
+        String what = kind(type);
         Map<DamageModifier, Double> parts = new EnumMap<>(DamageModifier.class);
         Map<DamageModifier, Function<? super Double, Double>> how = new EnumMap<>(DamageModifier.class);
         parts.put(DamageModifier.BASE, amount);
         how.put(DamageModifier.BASE, f -> -0.0);
-        // Resistance and armour together, as the server works them.
-        Function<Double, Double> armour = f -> Double.longBitsToDouble(
-                Bridge.ask(Bridge.PLAYER, victim.getEntityId(), 11, type, Float.floatToRawIntBits(f.floatValue()), 0)) - f;
-        parts.put(DamageModifier.ARMOR, armour.apply(amount));
-        how.put(DamageModifier.ARMOR, armour);
-        Entity damager = attacker.isEmpty() ? null : switch (kind) {
-            case "player_attack" -> player(attacker);
-            // At the moment it strikes, an arrow is where its victim is.
-            case "arrow" -> new HostArrow(player(attacker), victim.getLocation());
-            default -> null;
-        };
+        Player from = attacker.isEmpty() ? null : player(attacker);
+        Entity damager = from == null ? null : what.equals("arrow") ? new HostArrow(from, victim.getLocation()) : from;
         EntityDamageEvent event = damager == null
-                ? new EntityDamageEvent(victim, cause, source(type), parts, how)
-                : new EntityDamageByEntityEvent(damager, victim, cause, source(type), parts, how);
+                ? new EntityDamageEvent(victim, cause(what), source(type), parts, how)
+                : new EntityDamageByEntityEvent(damager, victim, cause(what), source(type), parts, how);
         call(event);
-        return event.isCancelled() ? -1 : event.getFinalDamage();
+        if (event.isCancelled()) return -1;
+        Mobs.handle(victim).lastDamage = event;
+        Mobs.handle(victim).killer = from;
+        return event.getFinalDamage();
+    }
+
+    /**
+     * A mob about to die, with what it would drop (each stack ends with a dot). The experience and the drops
+     * the listeners left, as {@code xp\u0001drops}.
+     */
+    public static String mobDeath(int id, int kind, int type, int xp, String drops) {
+        List<ItemStack> fall = new ArrayList<>();
+        for (String one : drops.split("\\.")) {
+            if (!one.isEmpty()) fall.add(org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftMirror(Menus.read(Menus.bytes(one))));
+        }
+        EntityDeathEvent event = new EntityDeathEvent(Mobs.of(id, kind), source(type), fall, xp);
+        call(event);
+        StringBuilder out = new StringBuilder().append(event.getDroppedExp()).append('\u0001');
+        for (ItemStack stack : event.getDrops()) {
+            if (stack != null && !stack.getType().isAir()) out.append(Menus.wire(stack)).append('.');
+        }
+        return out.toString();
+    }
+
+    /** A right click on a player ({@code target}) or a mob; whether a listener cancelled it. */
+    public static boolean interactEntity(String name, String target, int id, int kind, boolean at) {
+        Entity clicked = target.isEmpty() ? Mobs.of(id, kind) : player(target);
+        org.bukkit.event.player.PlayerInteractEntityEvent event = at
+                ? new PlayerInteractAtEntityEvent(player(name), clicked, new org.bukkit.util.Vector(), EquipmentSlot.HAND)
+                : new PlayerInteractEntityEvent(player(name), clicked, EquipmentSlot.HAND);
+        call(event);
+        return event.isCancelled();
     }
 
     private static net.minecraft.core.Holder.Reference<net.minecraft.world.damagesource.DamageType> holder(int type) {
@@ -231,6 +310,7 @@ public final class Events {
     public static void respawned(String name) {
         Player who = player(name);
         Location at = who.getLocation();
+        ((PlayerBase) who).killer = null;
         PlayerRespawnEvent event = new PlayerRespawnEvent(who, at.clone(), false);
         call(event);
         if (!event.getRespawnLocation().equals(at)) ((PlayerBase) who).move(event.getRespawnLocation());

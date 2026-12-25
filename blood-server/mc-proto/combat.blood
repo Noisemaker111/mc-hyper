@@ -221,8 +221,35 @@ priv fn clear_mob_bit_for_all_players(mut slots: Vec<SessionSlot>, mi: u64) {
     }
 }
 
-/// Hurts the mob in slot `mi`: the flash, the knockback and, when it dies, its drops and the
-/// killer's experience.
+/// A hit on a mob, waiting for the plugins' damage event.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+@derive(Copy)
+pub struct MobHit {
+    pub target_eid: i32
+    pub dmg: f32
+    pub kb_x: f64
+    pub kb_y: f64
+    pub kb_z: f64
+    pub source: i32
+    pub cause_eid: i32
+    pub direct_eid: i32
+    pub yaw: f32
+}
+
+/// Takes a mob out of the world and out of every client's view.
+///
+/// @derived net/minecraft/world/entity/Entity.discard
+pub fn remove_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32) {
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    host.mobs.discard(mi)
+    host.entities_dirty = true
+    let gone = encode_remove_entity(eid)
+    broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, gone.view_of())
+    clear_mob_bit_for_all_players(mut slots, mi)
+}
+
+/// Hurts the mob in slot `mi`, or holds the hit while plugins listen to damage or death.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 pub fn hurt_mob(
@@ -240,20 +267,36 @@ pub fn hurt_mob(
     yaw: f32,
     killer: Option<u64>,
 ) {
+    if host.mob_hits_heard {
+        host.held_mob_hits.push(MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid, yaw })
+        return
+    }
+    let _died = strike_mob(mut slots, mut host, mi, MobHit { target_eid, dmg, kb_x, kb_y, kb_z, source, cause_eid, direct_eid, yaw }, killer, true)
+}
+
+/// The flash, the knockback and, when the mob dies, its drops and the killer's experience (the caller's
+/// business when `own_loot` is false). Whether it died.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> bool {
+    let target_eid: i32 = hit.target_eid
+    let kb_x: f64 = hit.kb_x
+    let kb_y: f64 = hit.kb_y
+    let kb_z: f64 = hit.kb_z
     let mob_kind: u8 = host.mobs.mobs.view_of().kind[mi]
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
-    let left: f32 = if source == DAMAGE_TYPE_GENERIC_KILL { dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, dmg) }
+    let left: f32 = if hit.source == DAMAGE_TYPE_GENERIC_KILL { hit.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, hit.dmg) }
     let .Some(killed) = host.mobs.damage_mob(mi, left, kb_x, kb_y, kb_z) else {
-        return
+        return false
     }
     host.entities_dirty = true
     if !killed { send_mob_data(mut slots, host, mi) }
 
     // Broadcast hurt flash + DamageEvent + EntityEvent(2=hurt)
-    let dmg_ev = encode_damage_event(target_eid, source, cause_eid, direct_eid)
-    let hurt = encode_hurt_animation(target_eid, yaw)
+    let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid)
+    let hurt = encode_hurt_animation(target_eid, hit.yaw)
     let hurt_ev = encode_entity_event(target_eid, 2u8)
     broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
     broadcast_to_all_play(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
@@ -267,6 +310,7 @@ pub fn hurt_mob(
         clear_mob_bit_for_all_players(mut slots, mi)
 
         // Spawn Vanilla death loot drops + award XP
+        if !own_loot { return true }
         let (loot1, loot2, xp) = mob_death_loot(mob_kind)
         if loot1 > 0 && host.rules.is_on("doMobLoot") {
             let drop1 = host.drops.spawn(loot1, 1, mx, my + 0.3, mz)
@@ -314,6 +358,7 @@ pub fn hurt_mob(
         let mot = encode_set_entity_motion(target_eid, kb_x, kb_y, kb_z)
         broadcast_to_all_play(mut slots, S2C_SET_ENTITY_MOTION, mot.view_of())
     }
+    killed
 }
 
 /// Handles `InteractC2S (0x16)` with `action_type == 1` (melee attack) from `slots[actor_idx]`
@@ -801,7 +846,7 @@ pub fn step_night_hostile_spawning(slots: [SessionSlot], mut host: WorldHost) ->
             } else {
                 mc_tick.MOB_KIND_CREEPER
             }
-            let _ = host.mobs.spawn(kind, sx.to_f64() + 0.5, sy.to_f64(), sz.to_f64() + 0.5)
+            let _ = host.spawn_mob(kind, sx.to_f64() + 0.5, sy.to_f64(), sz.to_f64() + 0.5, 0)
             return 1u64
         }
     }

@@ -10,7 +10,7 @@ public final class Bridge {
     static final int HIGHEST = 3;
     static final int PLAYER = 4;
     static final int SPAWN = 5;
-    static final int CHUNK = 6, WORLD = 7, SLOT = 8, ACT = 9;
+    static final int CHUNK = 6, WORLD = 7, SLOT = 8, ACT = 9, MOB = 10;
 
     public static native long ask(int op, int a, int b, int c, int d, int e);
 

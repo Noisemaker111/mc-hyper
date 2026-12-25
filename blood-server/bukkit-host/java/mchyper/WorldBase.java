@@ -157,7 +157,7 @@ public abstract class WorldBase implements World {
     }
 
     /**
-     * Plugins see players. The server's mobs and dropped items are not handed to them, so while it has any, a
+     * Plugins see players and mobs. The server's dropped items are not handed to them, so while it has any, a
      * query they could answer fails instead of leaving them out.
      */
     private <T> List<T> entities(java.util.function.Predicate<Class<?>> wanted) {
@@ -168,7 +168,15 @@ public abstract class WorldBase implements World {
                 found.add(one);
             }
         }
-        if (Bridge.world(Bridge.ENTITIES, dim, 0, 0) != 0) throw Log.missing("World.getEntities over mobs and items");
+        if (dim == 0) {
+            for (org.bukkit.entity.LivingEntity mob : Mobs.all()) {
+                if (wanted.test(mob.getClass())) {
+                    @SuppressWarnings("unchecked") T one = (T) mob;
+                    found.add(one);
+                }
+            }
+        }
+        if (Bridge.world(Bridge.ENTITIES, dim, 0, 0) != 0) throw Log.missing("World.getEntities over dropped items");
         return found;
     }
 
@@ -184,6 +192,15 @@ public abstract class WorldBase implements World {
 
     public java.util.Collection<org.bukkit.entity.Entity> getEntitiesByClasses(Class<?>... types) {
         return entities(c -> java.util.Arrays.stream(types).anyMatch(t -> t.isAssignableFrom(c)));
+    }
+
+    public org.bukkit.entity.Entity spawnEntity(Location at, org.bukkit.entity.EntityType type) { return Mobs.spawn(this, at, type); }
+
+    public <T extends org.bukkit.entity.Entity> T spawn(Location at, Class<T> type) {
+        for (org.bukkit.entity.EntityType one : org.bukkit.entity.EntityType.values()) {
+            if (one.getEntityClass() == type) return type.cast(Mobs.spawn(this, at, one));
+        }
+        throw Log.missing("World.spawn " + type.getSimpleName());
     }
 
     public Location getSpawnLocation() {

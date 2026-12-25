@@ -146,6 +146,12 @@ pub linear struct WorldHost {
     pub plugin_vm: PluginRuntime
     /// Plugin log lines waiting for the server console.
     pub plugin_log: Vec<str>
+    /// Plugins listen: hits on mobs wait for their event, and new mobs are told of.
+    pub mob_hits_heard: bool
+    pub mob_spawns_heard: bool
+    pub held_mob_hits: Vec<MobHit>
+    /// New mobs' entity ids with why each appeared: 0 naturally, 1 by command, 2 by a plugin.
+    pub born_mobs: Vec<(i32, i32)>
     pub loot_chests_resolved: u64
     pub rcon_commands_executed: u64
     pub max_players: i32
@@ -323,6 +329,10 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         save_players_requested: false,
         plugin_vm: PluginRuntime.empty(),
         plugin_log: [],
+        mob_hits_heard: false,
+        mob_spawns_heard: false,
+        held_mob_hits: [],
+        born_mobs: [],
         loot_chests_resolved: 0u64,
         rcon_commands_executed: 0u64,
         max_players: 100,
@@ -657,6 +667,10 @@ pub fn WorldHost.load_or_generate(
         save_players_requested: false,
         plugin_vm: PluginRuntime.empty(),
         plugin_log: [],
+        mob_hits_heard: false,
+        mob_spawns_heard: false,
+        held_mob_hits: [],
+        born_mobs: [],
         loot_chests_resolved: 0u64,
         rcon_commands_executed: 0u64,
         max_players: 100,
@@ -1239,4 +1253,13 @@ pub fn WorldHost.release(move host: WorldHost) {
     regions.release()
     nether.release()
     the_end.release()
+}
+
+/// Spawns a mob, noting it for the plugins' spawn event; `reason` as `born_mobs` numbers it.
+///
+/// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
+pub fn WorldHost.spawn_mob(mut host: WorldHost, kind: u8, x: f64, y: f64, z: f64, reason: i32) -> i32 {
+    let eid: i32 = host.mobs.spawn(kind, x, y, z)
+    if host.mob_spawns_heard { host.born_mobs.push((eid, reason)) }
+    eid
 }

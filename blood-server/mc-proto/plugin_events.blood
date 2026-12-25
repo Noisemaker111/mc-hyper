@@ -8,6 +8,8 @@ priv const PLUGIN_EVENT_DAMAGE: i32 = 64i32
 priv const PLUGIN_EVENT_HELD: i32 = 128i32
 priv const PLUGIN_EVENT_RESPAWN: i32 = 256i32
 priv const PLUGIN_EVENT_DEATH: i32 = 512i32
+priv const PLUGIN_EVENT_SPAWN: i32 = 1024i32
+const PLUGIN_EVENT_ENTITY: i32 = 2048i32
 
 /// Whether a hit on a player has to wait for a listener: to damage, or to the death it might cause.
 ///
@@ -20,6 +22,7 @@ fn plugin_watches_damage(host: WorldHost) -> bool {
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCarriedItem
 fn plugin_player_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_mob_events(mut host, mut slots)
     for i in 0u64..slots.len() {
         if !slots[i].active || !host.plugin_vm.online.contains(slots[i].conn.username) { continue }
         slots[i].conn.damage_heard = plugin_watches_damage(host)
@@ -45,7 +48,13 @@ priv fn plugin_held_damage(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: 
         let from: u64 = for s in 0u64..slots.len() {
             if slots[s].active && slots[s].conn.entity_id == hit.attacker { break s }
         } else { slots.len() }
-        let attacker: str = if from == slots.len() { "" } else { slots[from].conn.username.clone() }
+        let attacker: str = if from < slots.len() {
+            slots[from].conn.username.clone()
+        } else if host.mobs.find_index_by_id(hit.attacker) is .Some(mi) {
+            "#${hit.attacker}:${host.mobs.mobs.view_of().kind[mi]}"
+        } else {
+            ""
+        }
         let taken: f32 = if !plugins_hear(host, PLUGIN_EVENT_DAMAGE) {
             damage_taken(slots[i].conn, hit.amount, hit.source)
         } else {
@@ -127,4 +136,184 @@ priv fn plugin_held_slot(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: u6
     let back = std.bytes.Bytes.with_capacity(1u64)
     back.push_byte(from.to_u8())
     send_packet(mut slots[i].conn, S2C_SET_HELD_ITEM, back.view_of())
+}
+
+/// `CreatureSpawnEvent`, `EntityDamageEvent` and `EntityDeathEvent` for the server's mobs, for what
+/// happened since the last tick.
+///
+/// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
+priv fn plugin_mob_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let born = std.mem.replace(mut host.born_mobs, [])
+    for one in born.view_of() {
+        let .Some(mi) = host.mobs.find_index_by_id(one.0) else { continue }
+        let args: Vec<jvm.JvmVal> = [jvm.jval_int(one.0), jvm.jval_int(host.mobs.mobs.view_of().kind[mi].to_i32()), jvm.jval_int(one.1)]
+        if plugin_fire(mut host, mut slots, "spawned", "(III)Z", args.view_of()) is .Some(.Int { v }) && v != 0i32 {
+            remove_mob(mut slots, mut host, one.0)
+        }
+    }
+    let hits = std.mem.replace(mut host.held_mob_hits, [])
+    for hit in hits.view_of() {
+        plugin_mob_hit(mut host, mut slots, hit)
+    }
+}
+
+/// Deals a held hit as the damage listeners left it, raising the death event first if it kills.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.die
+priv fn plugin_mob_hit(mut host: WorldHost, mut slots: Vec<SessionSlot>, hit: MobHit) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let .Some(first) = host.mobs.find_index_by_id(hit.target_eid) else { return }
+    // Still flashing from the last hit: nothing happens, and no event.
+    if host.mobs.mobs.view_of().hurt_cooldown[first] > 0u8 { return }
+    let kind: u8 = host.mobs.mobs.view_of().kind[first]
+    let from: u64 = for s in 0u64..slots.len() {
+        if slots[s].active && slots[s].conn.entity_id == hit.cause_eid { break s }
+    } else { slots.len() }
+    let dealt = hit
+    if plugins_hear(host, PLUGIN_EVENT_DAMAGE) {
+        let attacker: str = if from == slots.len() { "" } else { slots[from].conn.username.clone() }
+        let args: Vec<jvm.JvmVal> = [
+            jvm.jval_int(hit.target_eid),
+            jvm.jval_int(kind.to_i32()),
+            jvm.jval_int(hit.source),
+            jvm_heap_string(mut host.plugin_vm, attacker),
+            jvm.jval_double(hit.dmg.to_f64()),
+        ]
+        if plugin_fire(mut host, mut slots, "mobDamage", "(IIILjava/lang/String;D)D", args.view_of()) is .Some(.Double { bits }) {
+            dealt.dmg = std.f64.from_bits(bits).to_f32()
+        }
+        if dealt.dmg < 0.0f32 { return }
+    }
+    // A listener may have removed it.
+    let .Some(mi) = host.mobs.find_index_by_id(hit.target_eid) else { return }
+    let killer: Option<u64> = if from < slots.len() { .Some(from) } else { .None }
+    let left: f32 = if dealt.source == DAMAGE_TYPE_GENERIC_KILL { dealt.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), dealt.target_eid, dealt.dmg) }
+    if host.mobs.mobs.view_of().health[mi] > left || !plugins_hear(host, PLUGIN_EVENT_DEATH) {
+        let _died = strike_mob(mut slots, mut host, mi, dealt, killer, true)
+        return
+    }
+    plugin_mob_death(mut host, mut slots, mi, dealt, killer)
+}
+
+/// `EntityDeathEvent`: what falls and how much experience the killer gets are the listeners' to change.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropAllDeathLoot
+priv fn plugin_mob_death(mut host: WorldHost, mut slots: Vec<SessionSlot>, mi: u64, hit: MobHit, killer: Option<u64>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let x: f64 = host.mobs.mobs.view_of().x[mi]
+    let y: f64 = host.mobs.mobs.view_of().y[mi]
+    let z: f64 = host.mobs.mobs.view_of().z[mi]
+    let (loot1, loot2, xp) = mob_death_loot(kind)
+    let drops: str = ""
+    if host.rules.is_on("doMobLoot") {
+        for item in [loot1, loot2] {
+            if item <= 0 { continue }
+            let one = std.bytes.Bytes.with_capacity(16u64)
+            write_wire_slot(mut one, ItemStack { item_id: item, count: 1 }, host.books)
+            drops.push("${hex_of_bytes(one.view_of())}.")
+        }
+    }
+    let args: Vec<jvm.JvmVal> = [
+        jvm.jval_int(hit.target_eid),
+        jvm.jval_int(kind.to_i32()),
+        jvm.jval_int(hit.source),
+        jvm.jval_int(if killer is .Some(_) { xp } else { 0 }),
+        jvm_heap_string(mut host.plugin_vm, drops.clone()),
+    ]
+    let ran = plugin_fire(mut host, mut slots, "mobDeath", "(IIIILjava/lang/String;)Ljava/lang/String;", args.view_of())
+    let reply: str = match ran {
+        .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(host.plugin_vm, id)
+        _ => "$xp\u{1}$drops"
+    }
+    let parts = reply.split("\u{1}")
+    let .Some(still) = host.mobs.find_index_by_id(hit.target_eid) else { return }
+    if !strike_mob(mut slots, mut host, still, hit, killer, false) || parts.len() != 2u64 { return }
+    for stack in parts[1u64].split(".").view_of() {
+        if stack.is_empty() { continue }
+        let data = bytes_of_hex(stack)
+        let .Ok(taken) = try read_wire_slot_full(data.view_of(), 0u64, mut host.books) else {
+            host.plugin_log.push("a death listener dropped an item this server cannot read; it is lost")
+            continue
+        }
+        host.drops.spawn_stack(taken.0, x, y + 0.3, z)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    }
+    if killer is .Some(who) { award_player_xp(mut slots[who].conn, plugin_number(parts[0u64])) }
+}
+
+/// `PlayerInteractEntityEvent`, or the `At` event, for a right click on a player or a mob; whether a
+/// listener cancelled it.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleInteract
+fn plugin_interact_entity(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, target: i32, at: bool) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    plugin_sync_online(mut host, mut slots)
+    let other: u64 = for s in 0u64..slots.len() {
+        if slots[s].active && slots[s].conn.entity_id == target { break s }
+    } else { slots.len() }
+    let kind: i32 = if other < slots.len() {
+        -1
+    } else {
+        let .Some(mi) = host.mobs.find_index_by_id(target) else { return false }
+        host.mobs.mobs.view_of().kind[mi].to_i32()
+    }
+    let name: str = if other < slots.len() { slots[other].conn.username.clone() } else { "" }
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm_heap_string(mut host.plugin_vm, name),
+        jvm.jval_int(target),
+        jvm.jval_int(kind),
+        jvm.jval_int(if at { 1i32 } else { 0i32 }),
+    ]
+    plugin_fire(mut host, mut slots, "interactEntity", "(Ljava/lang/String;Ljava/lang/String;IIZ)Z", args.view_of()) is .Some(.Int { v }) && v != 0i32
+}
+
+/// What `mchyper/Mobs` asks of a mob: `field` 0 alive, 1 to 5 position and rotation, 6 health, 7 remove,
+/// 8 set health, 9 the number of mob slots, 10 the mob in slot `q.a`, 11 spawn one of kind `q.a`.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftLivingEntity.getHealth
+fn plugin_mob(mut host: WorldHost, mut slots: Vec<SessionSlot>, q: jvm.HostRequest) -> i64 {
+    if q.b == 9i32 { return host.mobs.mobs.len().to_i64() }
+    if q.b == 10i32 {
+        let i: u64 = q.a.to_u64()
+        if i >= host.mobs.mobs.len() || host.mobs.mobs.view_of().alive[i] == 0u8 { return -1i64 }
+        return host.mobs.mobs.view_of().id[i].to_i64() * 256i64 + host.mobs.mobs.view_of().kind[i].to_i64()
+    }
+    if q.b == 11i32 {
+        let eid: i32 = host.spawn_mob(q.a.to_u8(), q.c.to_f64() / 32.0, q.d.to_f64() / 32.0, q.e.to_f64() / 32.0, 2)
+        host.entities_dirty = true
+        return eid.to_i64()
+    }
+    let .Some(mi) = host.mobs.find_index_by_id(q.a) else { return 0i64 }
+    if q.b == 7i32 {
+        remove_mob(mut slots, mut host, q.a)
+        return 0i64
+    }
+    if q.b == 8i32 {
+        let health: f32 = std.f32.from_bits(q.c.to_u32())
+        if health <= 0.0f32 {
+            remove_mob(mut slots, mut host, q.a)
+        } else {
+            let held = host.mobs.mobs.view_of_mut()
+            held.health[mi] = health
+        }
+        return 0i64
+    }
+    let mv = host.mobs.mobs.view_of()
+    match q.b {
+        1 => double_reply(mv.x[mi]),
+        2 => double_reply(mv.y[mi]),
+        3 => double_reply(mv.z[mi]),
+        4 => double_reply(mv.yaw[mi].to_f64()),
+        5 => double_reply(mv.pitch[mi].to_f64()),
+        6 => double_reply(mv.health[mi].to_f64()),
+        _ => 1i64,
+    }
+}
+
+/// What the server has to hold back for listeners before the next plugin tick, so a mob spawned or hit
+/// by the very next command waits for them.
+///
+/// @derived org/bukkit/event/HandlerList.getRegisteredListeners
+fn plugin_watch(mut host: WorldHost) {
+    host.mob_hits_heard = plugin_watches_damage(host)
+    host.mob_spawns_heard = plugins_hear(host, PLUGIN_EVENT_SPAWN)
 }

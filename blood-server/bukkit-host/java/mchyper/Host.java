@@ -340,6 +340,8 @@ public final class Host {
         Menus.closed((PlayerBase) server.getPlayerExact(name), org.bukkit.event.inventory.InventoryCloseEvent.Reason.PLAYER);
     }
 
+    public static int listening() { return Events.listening(); }
+
     public static int tick() {
         // As the server raises it: once, when every plugin is enabled and before the first tick's tasks.
         if (!loadRaised) {
