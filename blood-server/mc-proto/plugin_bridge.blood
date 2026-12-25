@@ -425,7 +425,7 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
     host.plugin_vm.enabled.insert(name.clone())
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
     match plugin_call(mut host, mut slots, "mchyper/Host", "listeners", "(Ljava/lang/String;)I", args.view_of(), PLUGIN_COMMAND_OPS).0 {
-        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move and inventory events only",
+        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move, inventory, player damage, respawn and hotbar switch events only",
         _ => "enabled",
     }
 }
@@ -559,6 +559,7 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { st
     plugin_save_chunks(mut host, mut slots)
     plugin_sync_online(mut host, mut slots)
     plugin_changed_worlds(mut host, mut slots)
+    plugin_player_events(mut host, mut slots)
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
     if ran.0 is .Some(.Int { v }) {
         host.plugin_vm.events = v
@@ -623,7 +624,7 @@ pub fn plugins_have_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, la
 /// is logged.
 ///
 /// @derived org/bukkit/plugin/SimplePluginManager.callEvent
-priv fn plugin_fire(
+fn plugin_fire(
     mut host: WorldHost,
     mut slots: Vec<SessionSlot>,
     method: str,

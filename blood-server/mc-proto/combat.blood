@@ -108,8 +108,8 @@ pub fn award_player_xp(mut conn: ConnState, amount: i32) {
     send_packet(mut conn, S2C_SET_EXPERIENCE, pkt.view_of())
 }
 
-/// Applies combat/environmental damage to an alive Survival player, sending `DamageEventS2C (0x1A)`,
-/// `HurtAnimationS2C (0x24)`, `SetHealthS2C (0x5D)`, and `PlayerCombatKillS2C (0x3C)` on death.
+/// Damages an alive Survival player who is not still flashing from the last hit; true when it killed.
+/// When a plugin listens for damage the hit is held until its event has had a say.
 pub fn apply_damage_to_player(
     mut slots: Vec<SessionSlot>,
     target_idx: u64,
@@ -128,8 +128,27 @@ pub fn apply_damage_to_player(
         return false
     }
 
-    let target_eid: i32 = slots[target_idx].conn.entity_id
     slots[target_idx].conn.hurt_cooldown = 10u8
+    if slots[target_idx].conn.damage_heard {
+        slots[target_idx].conn.held_damage.push(HeldDamage { amount: damage, source: source_type_id, attacker: attacker_eid, death_reason: death_reason.clone() })
+        return false
+    }
+    take_damage(mut slots, target_idx, damage, source_type_id, attacker_eid, death_reason)
+}
+
+/// The damage itself: armour and resistance, `DamageEventS2C (0x1A)`, `HurtAnimationS2C (0x24)`,
+/// `SetHealthS2C (0x5D)`, and `PlayerCombatKillS2C (0x3C)` on death.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
+pub fn take_damage(
+    mut slots: Vec<SessionSlot>,
+    target_idx: u64,
+    damage: f32,
+    source_type_id: i32,
+    attacker_eid: i32,
+    death_reason: str,
+) -> bool {
+    let target_eid: i32 = slots[target_idx].conn.entity_id
     let resisted: i32 = std.num.min(effect_level(slots[target_idx].conn, EFFECT_RESISTANCE), 5)
     let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
     let taken: f32 = armor_absorb(slots[target_idx].conn, after, source_type_id)
@@ -362,15 +381,25 @@ pub fn handle_player_attack_entity(
                 attacker_eid,
                 "was slain by ${aname}",
             )
-            if unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
-                let flat: f64 = dx * dx + dz * dz
-                let push: f64 = if flat > 0.0001 { 0.4 / fast_sqrt_combat(flat) } else { 0.0 }
-                let motion = encode_set_entity_motion(target_eid, dx * push, 0.36, dz * push)
-                send_packet(mut slots[ti].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
+            // A held hit pushes back only once its event has let it through.
+            if unhurt && slots[ti].conn.hurt_cooldown > 0u8 && !slots[ti].conn.damage_heard {
+                knock_back(mut slots, ti, actor_idx)
             }
         }
         return
     }
+}
+
+/// Pushes a player a hit landed on away from whoever dealt it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64) {
+    let dx: f64 = slots[target_idx].conn.x - slots[from_idx].conn.x
+    let dz: f64 = slots[target_idx].conn.z - slots[from_idx].conn.z
+    let flat: f64 = dx * dx + dz * dz
+    let push: f64 = if flat > 0.0001 { 0.4 / fast_sqrt_combat(flat) } else { 0.0 }
+    let motion = encode_set_entity_motion(slots[target_idx].conn.entity_id, dx * push, 0.36, dz * push)
+    send_packet(mut slots[target_idx].conn, S2C_SET_ENTITY_MOTION, motion.view_of())
 }
 
 /// Handles eating held food (`UseItemC2S 0x39`), restoring hunger & saturation and syncing `SetHealthS2C`.

@@ -204,14 +204,18 @@ public abstract class PlayerBase implements Player {
                 new org.bukkit.event.player.PlayerTeleportEvent(this, getLocation(), to.clone(), cause);
         Bukkit.getPluginManager().callEvent(event);
         if (event.isCancelled()) return false;
-        Location end = event.getTo();
+        move(event.getTo());
+        return true;
+    }
+
+    /** {@link #teleport} without its event, as a respawn moves the player. */
+    void move(Location end) {
         int dim = end.getWorld() == null ? getWorld().getEnvironment().ordinal() : Bukkit.getWorlds().indexOf(end.getWorld());
         if (end.getWorld() != null && !end.getWorld().equals(getWorld())) {
             closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.TELEPORT);
         }
         Menus.tell(this, "teleport " + dim + " " + end.getX() + " " + end.getY() + " " + end.getZ() + " " + end.getYaw() + " " + end.getPitch());
         Bridge.ask(Bridge.ACT, 0, 0, 0, 0, 0);
-        return true;
     }
 
     public boolean teleport(org.bukkit.entity.Entity to) { return teleport(to.getLocation()); }

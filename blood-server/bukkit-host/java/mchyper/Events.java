@@ -25,6 +25,15 @@ import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import net.minecraft.core.registries.Registries;
+import org.bukkit.Location;
+import org.bukkit.craftbukkit.CraftRegistry;
+import org.bukkit.craftbukkit.damage.CraftDamageSource;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityDamageEvent.DamageCause;
+import org.bukkit.event.player.PlayerItemHeldEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 
@@ -44,7 +53,10 @@ public final class Events {
                 | (heard(BlockBreakEvent.getHandlerList()) ? 4 : 0)
                 | (heard(BlockPlaceEvent.getHandlerList()) ? 8 : 0)
                 | (heard(PlayerInteractEvent.getHandlerList()) ? 16 : 0)
-                | (heard(PlayerMoveEvent.getHandlerList()) ? 32 : 0);
+                | (heard(PlayerMoveEvent.getHandlerList()) ? 32 : 0)
+                | (heard(EntityDamageEvent.getHandlerList()) ? 64 : 0)
+                | (heard(PlayerItemHeldEvent.getHandlerList()) ? 128 : 0)
+                | (heard(PlayerRespawnEvent.getHandlerList()) ? 256 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -119,6 +131,52 @@ public final class Events {
         if (event.isCancelled()) return null;
         String said = event.getMessage();
         return said.startsWith("/") ? said.substring(1) : said;
+    }
+
+    /**
+     * What is about to hurt a player, before their armour: {@code type} is the damage type's network id and
+     * {@code attacker} the player who dealt it, if one did. The damage to deal, or -1 when cancelled.
+     */
+    public static double damage(String name, int type, String attacker, double amount) {
+        DamageType kind = ((net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry())
+                .registryOrThrow(Registries.DAMAGE_TYPE).getHolder(type).map(holder -> {
+                    var source = new net.minecraft.world.damagesource.DamageSource(holder);
+                    return new DamageType(holder.key().location().getPath(), new CraftDamageSource(source));
+                }).orElseThrow();
+        DamageCause cause = switch (kind.key()) {
+            case "player_attack", "mob_attack" -> DamageCause.ENTITY_ATTACK;
+            case "arrow" -> DamageCause.PROJECTILE;
+            case "explosion" -> DamageCause.ENTITY_EXPLOSION;
+            case "lava" -> DamageCause.LAVA;
+            case "starve" -> DamageCause.STARVATION;
+            case "magic" -> DamageCause.MAGIC;
+            case "wither" -> DamageCause.WITHER;
+            case "generic_kill" -> DamageCause.KILL;
+            default -> DamageCause.CUSTOM;
+        };
+        // An arrow has no entity here, so its shooter is not named as the damager.
+        EntityDamageEvent event = attacker.isEmpty() || !kind.key().equals("player_attack")
+                ? new EntityDamageEvent(player(name), cause, kind.source(), amount)
+                : new EntityDamageByEntityEvent(player(attacker), player(name), cause, kind.source(), amount);
+        call(event);
+        return event.isCancelled() ? -1 : event.getDamage();
+    }
+
+    private record DamageType(String key, CraftDamageSource source) {}
+
+    public static boolean held(String name, int from, int to) {
+        PlayerItemHeldEvent event = new PlayerItemHeldEvent(player(name), from, to);
+        call(event);
+        return !event.isCancelled();
+    }
+
+    /** The server has put the player at the spawn point; a listener may send them elsewhere. */
+    public static void respawned(String name) {
+        Player who = player(name);
+        Location at = who.getLocation();
+        PlayerRespawnEvent event = new PlayerRespawnEvent(who, at.clone(), false);
+        call(event);
+        if (!event.getRespawnLocation().equals(at)) ((PlayerBase) who).move(event.getRespawnLocation());
     }
 
     /** A player now stands in another dimension than when last looked. */

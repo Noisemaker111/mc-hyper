@@ -1,0 +1,79 @@
+/// The events the server raises by watching a player between ticks, and damage held for its event.
+///
+/// @derived org/bukkit/plugin/SimplePluginManager.callEvent
+namespace mc_proto
+
+// `mchyper.Events.listening()`'s bits.
+priv const PLUGIN_EVENT_DAMAGE: i32 = 64i32
+priv const PLUGIN_EVENT_HELD: i32 = 128i32
+priv const PLUGIN_EVENT_RESPAWN: i32 = 256i32
+
+/// `EntityDamageEvent` for held hits, `PlayerItemHeldEvent` and `PlayerRespawnEvent`.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCarriedItem
+fn plugin_player_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || !host.plugin_vm.online.contains(slots[i].conn.username) { continue }
+        slots[i].conn.damage_heard = plugins_hear(host, PLUGIN_EVENT_DAMAGE)
+        plugin_held_damage(mut host, mut slots, i)
+        plugin_held_slot(mut host, mut slots, i)
+        let entity: i32 = slots[i].conn.entity_id
+        if slots[i].conn.is_dead {
+            let _new = host.plugin_vm.dead.insert(entity)
+        } else if host.plugin_vm.dead.remove(entity) && plugins_hear(host, PLUGIN_EVENT_RESPAWN) {
+            let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[i].conn.username)]
+            let _void = plugin_fire(mut host, mut slots, "respawned", "(Ljava/lang/String;)V", args.view_of())
+        }
+    }
+}
+
+/// Deals what `apply_damage_to_player` held, as the listeners left it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn plugin_held_damage(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let hits = std.mem.replace(mut slots[i].conn.held_damage, [])
+    for hit in hits.view_of() {
+        if slots[i].conn.is_dead { return }
+        let from: u64 = for s in 0u64..slots.len() {
+            if slots[s].active && slots[s].conn.entity_id == hit.attacker { break s }
+        } else { slots.len() }
+        let attacker: str = if from == slots.len() { "" } else { slots[from].conn.username.clone() }
+        let args: Vec<jvm.JvmVal> = [
+            jvm_heap_string(mut host.plugin_vm, slots[i].conn.username),
+            jvm.jval_int(hit.source),
+            jvm_heap_string(mut host.plugin_vm, attacker),
+            jvm.jval_double(hit.amount.to_f64()),
+        ]
+        // Negative means a listener cancelled it.
+        let amount: f64 = match plugin_fire(mut host, mut slots, "damage", "(Ljava/lang/String;ILjava/lang/String;D)D", args.view_of()) {
+            .Some(.Double { bits }) => std.f64.from_bits(bits)
+            _ => hit.amount.to_f64()
+        }
+        if amount < 0.0 { continue }
+        let _died = take_damage(mut slots, i, amount.to_f32(), hit.source, hit.attacker, hit.death_reason.clone())
+        if hit.source == DAMAGE_TYPE_PLAYER_ATTACK && from < slots.len() { knock_back(mut slots, i, from) }
+    }
+}
+
+/// `PlayerItemHeldEvent`; a cancelled one puts the client back on the slot it left.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCarriedItem
+priv fn plugin_held_slot(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let entity: i32 = slots[i].conn.entity_id
+    let now: i16 = slots[i].conn.held_slot
+    let was = host.plugin_vm.held.lookup(entity)
+    host.plugin_vm.held.insert(entity, now)
+    let .Some(from) = was else { return }
+    if from == now || !plugins_hear(host, PLUGIN_EVENT_HELD) { return }
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[i].conn.username), jvm.jval_int(from.to_i32()), jvm.jval_int(now.to_i32())]
+    let kept: bool = match plugin_fire(mut host, mut slots, "held", "(Ljava/lang/String;II)Z", args.view_of()) {
+        .Some(.Int { v }) => v != 0i32
+        _ => true
+    }
+    if kept { return }
+    slots[i].conn.held_slot = from
+    host.plugin_vm.held.insert(entity, from)
+    let back = std.bytes.Bytes.with_capacity(1u64)
+    back.push_byte(from.to_u8())
+    send_packet(mut slots[i].conn, S2C_SET_HELD_ITEM, back.view_of())
+}

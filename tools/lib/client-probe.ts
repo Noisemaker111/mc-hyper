@@ -65,6 +65,8 @@ export type ProbeOpts = {
   testMove?: boolean;
   testChest?: boolean;
   testDim?: string;
+  /** The player to join as, instead of `ProbeBot`. */
+  name?: string;
   /** A test's own part in play: it sees every packet and may answer; the probe ends once it is `done`. */
   script?: { on(id: number, payload: Buffer, send: (id: number, payload: Buffer) => void): void; done(): boolean };
 };
@@ -616,7 +618,7 @@ async function runOneProbe(
     portBuf.writeUInt16BE(opts.port, 0);
     const hsBody = Buffer.concat([encodeVarInt(PROTOCOL_1_21_1), encodeString(opts.host), portBuf, encodeVarInt(2)]);
     conn.send(0x00, hsBody);
-    const name = clientIndex === 0 ? "ProbeBot" : `ProbeBot${clientIndex + 1}`;
+    const name = opts.name ?? (clientIndex === 0 ? "ProbeBot" : `ProbeBot${clientIndex + 1}`);
     const uuid = Buffer.alloc(16, 0);
     uuid[6] = 0x40;
     uuid[8] = 0x80;
