@@ -81,7 +81,7 @@ const startServer = (id: string, t: Target, prep: Prepared, dir: string, extraJv
 interface SwarmOpts { channelsFile?: string; adhocChannels?: string[]; packDir?: string }
 
 function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: string, count: number, speed?: number, o: SwarmOpts = {}) {
-  const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii };
+  const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii, steps: s.steps };
   const planFile = out.replace(/\.jsonl$/, ".plan.json");
   writeFileSync(planFile, JSON.stringify(plan));
   // Loader handshake and (NeoForge) channel negotiation, reusing the learned set when one is cached for this pack.
@@ -95,15 +95,19 @@ function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: s
     ...(t.loader === "neoforge" ? ["--join-gap-ms", "500"] : []),
     "--count", String(count), "--plan", planFile, "--out", out, "--view", String(VIEW)];
   const child: Child = run.spawn(`bots-${id.slice(-24)}`, argv, { cwd: ROOT, stdin: "pipe", stopLine: "stop", cpuQuotaPct: Math.round(Number(a["bot-cpus"]) * 100), memoryMaxMb: 4096, logFile: out.replace(/\.jsonl$/, ".swarm.log") });
+  const told = new Map<string, ((m: any) => void)[]>();
   // the swarm prints {"event":"spawned",...} on stdout once every bot joined; its own log lines go to stderr
   const spawned = new Promise<any>((res, rej) => {
-    child.onLine = (line) => { if (line.startsWith("{")) { try { const m = JSON.parse(line); if (m.event === "spawned") { child.onLine = null; res(m); } } catch {} } };
+    child.onLine = (line) => { if (line.startsWith("{")) { try { const m = JSON.parse(line); if (m.event === "spawned") res(m); else told.get(m.event)?.shift()?.(m); } catch {} } };
     child.exited.then(() => rej(new Error(`swarm exited before all bots spawned: ${child.describeExit()}`)));
   });
   spawned.catch(() => {});
   return {
     child, spawned,
     go: () => child.write(["go"]),
+    placed: () => child.write(["placed"]),
+    /** The next line of this event the swarm prints. */
+    next: (event: string) => new Promise<any>((res, rej) => { told.set(event, [...(told.get(event) ?? []), res]); child.exited.then(() => rej(new Error(`the bots ended before "${event}": ${child.describeExit()}`))); }),
     // The bots have nothing to save: their packets and logs never count as progress, so a swarm that ignores "stop"
     // (Super-Heavy ATM10 run, 2026-12-14: 36 silent minutes after warm-up) gets SIGTERM, then SIGKILL, 5 s apart.
     stop: async () => { await child.stop({ stallS: 5, progress: false }); },
@@ -261,7 +265,21 @@ async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: 
   }
 }
 
-interface RunOpts { leased?: boolean; t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number }
+interface RunOpts { leased?: boolean; t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number; pair?: Pair }
+
+/** Where the two sides of a pair wait for each other, so both are measured under the same load. */
+class Pair {
+  private waits = new Map<string, { n: number; all: PromiseWithResolvers<void> }>();
+  constructor(private sides: number) {}
+  meet(where: string) {
+    let w = this.waits.get(where);
+    if (!w) this.waits.set(where, w = { n: 0, all: Promise.withResolvers<void>() });
+    if (++w.n >= this.sides) w.all.resolve();
+    return w.all.promise;
+  }
+  /** A side failed: the other must not wait for it. */
+  leave() { this.sides = 1; for (const w of this.waits.values()) w.all.resolve(); }
+}
 
 /** Copies a `-javaagent` value's jar (and libmchyper.so beside it, which the agent loads from its own folder) into the
  * run dir, so rebuilding the agent mid-run cannot swap the classes under a live server (agent-atm10 lost a Super-Heavy
@@ -353,9 +371,25 @@ async function runOnce(o: RunOpts) {
     }
     const entStart = Number((await rcon.cmd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
     log(`entities after setup: ${entStart}`);
-    swarm?.go();
-    log(`warmup ${s.warmupS}s`);
-    await Promise.race([Bun.sleep(s.warmupS * 1000), server.child!.died()]);
+    let work: { before: any; after?: any } | null = null, measured: Promise<any> | null = null;
+    if (s.steps && swarm) {
+      const area = baseArea(s, s.groups[0]);
+      for (const c of forceloadCmds(area, "add")) await rcon.cmd(c);
+      await waitLoaded(server, area, log);
+      const settled = swarm.next("settled");
+      swarm.placed();
+      const at = await Promise.race([settled, server.child!.died()]);
+      log(`every bot has its chunks (${at.chunks} sent)`);
+      await o.pair?.meet("settled");
+      const warm = swarm.next("step");
+      swarm.go();
+      work = { before: await Promise.race([warm, server.child!.died()]) };
+      measured = swarm.next("step");
+    } else {
+      swarm?.go();
+      log(`warmup ${s.warmupS}s`);
+      await Promise.race([Bun.sleep(s.warmupS * 1000), server.child!.died()]);
+    }
 
     const measureS = Number(a["measure-s"] ?? s.measureS);
     const srvChild = server.child!, botsChild = swarm?.child;
@@ -367,15 +401,20 @@ async function runOnce(o: RunOpts) {
     if (o.profile) {
       const ap = await asyncProfiler();
       profFile = join(dir, "profile.collapsed");
-      prof = exec([ap.bin, "-e", "itimer", "-i", "1ms", "-d", String(measureS), "--sig", "-t", "-o", "collapsed", "-f", profFile, String(server.pid)], { allowFail: true });
+      const how = ["-e", "itimer", "-i", "1ms", "--sig", "-t"], into = ["-o", "collapsed", "-f", profFile, String(server.pid)];
+      if (measured) {
+        await exec([ap.bin, "start", ...how, String(server.pid)], { allowFail: true });
+        prof = measured.then(() => exec([ap.bin, "stop", ...into], { allowFail: true }));
+      } else prof = exec([ap.bin, ...how, "-d", String(measureS), ...into], { allowFail: true });
     }
     if (plan) actions = startActions({ server, plan, click, log });
     const windows: any[] = [];
     const loads: number[] = [];
     const wS = 10;
     let prev = c0;
-    for (let w = 0; w < measureS / wS; w++) {
-      await Promise.race([Bun.sleep(wS * 1000), srvChild.died()]);
+    measured?.then((m) => { work!.after = m; }, () => {});
+    for (let w = 0; measured ? !work!.after : w < measureS / wS; w++) {
+      await Promise.race([Bun.sleep(wS * 1000), srvChild.died(), ...(measured ? [measured] : [])]);
       const c = { srv: srvChild.cpuUs(), bots: botsChild ? botsChild.cpuUs() : 0, box: boxCpu(), wall: performance.now() };
       const wallUs = (c.wall - prev.wall) * 1000;
       const boxPct = (100 * (c.box.busy - prev.box.busy)) / (c.box.total - prev.box.total) * run.machine.cores; // in cores*100
@@ -394,6 +433,7 @@ async function runOnce(o: RunOpts) {
       const done = await Promise.race([prof.then(() => true), server.child!.died().then(() => true), Bun.sleep(60_000).then(() => false)]); // watch-run: ok (bound past the profiler's own -d duration, not a settle wait)
       if (!done) { log("  the profiler did not finish a minute past its duration; going on without a profile"); profFile = ""; }
     }
+    if (measured) await o.pair?.meet("measured"); // the side that is done keeps the load up until the other is
     if (swarm) log("stopping the bots");
     if (a.capture) {
       await rcon.cmd("function mchyper:cap_start");
@@ -476,6 +516,8 @@ async function runOnce(o: RunOpts) {
       cpu: { serverPct: +(mean(windows.map((w) => w.serverCpuPct)) ?? 0).toFixed(1), botsPct: +(mean(windows.map((w) => w.botsCpuPct)) ?? 0).toFixed(1), netIoPct, threadsPct: threadPct },
       box: { load1: summary(loads, 2), otherCpuPct: +(mean(windows.map((w) => w.otherCpuPct)) ?? 0).toFixed(1) },
       serverRssMb: Math.max(...windows.map((w) => w.serverRssMb)),
+      ...(work?.after ? { work: { steps: work.after.steps - work.before.steps, chunks: work.after.chunks - work.before.chunks, packets: work.after.packets - work.before.packets, waitingChunks: work.after.waiting,
+        seconds: +winS.toFixed(2), serverCpuMs: Math.round((prev.srv - c0.srv) / 1000) } } : {}),
       entities: { start: entStart, end: entEnd }, players: Number(players ?? NaN),
       ...(plan ? { base: { end: baseEnd, actions: actionCosts(actionEvents, inWin, plan.spec.actions.windowS) } } : {}),
       bots,
@@ -487,6 +529,7 @@ async function runOnce(o: RunOpts) {
       delete result.profile._deobf;
     }
   } catch (e) {
+    o.pair?.leave();
     // a failed or interrupted run still leaves its results file: the run line says why, with machine and job
     const m = machine();
     mkdirSync(RESULTS, { recursive: true });
@@ -618,6 +661,14 @@ function abSummary(files: string[]) {
     const parts = [...by.entries()].map(([v, rs]) => { const xs = rs.map((r) => f(r.summary)).filter((x) => typeof x === "number"); return `${v} ${mean(xs)?.toFixed(2)} ± ${stdev(xs).toFixed(2)} [${Math.min(...xs)}..${Math.max(...xs)}]`; });
     console.log(`  ${label.padEnd(14)} ${parts.join("   ")}`);
   }
+  // lock-step scenarios: the whole server's cost of the same work, or no figure at all when the work differed
+  for (let i = 0; i + 1 < runs.length; i += 2) {
+    const [x, y] = [runs[i], runs[i + 1]].map((r) => r.summary?.work);
+    if (!x || !y) continue;
+    const off = (k: string) => Math.abs(x[k] - y[k]) / Math.max(1, x[k], y[k]), bad = Object.entries({ steps: 0, chunks: 0.02, packets: 0.05 }).filter(([k, most]) => off(k) > most).map(([k]) => k); // mobs wander at random, and what they do is most of the packets
+    console.log(`\nsame work: ${bad.length ? `NO (${bad.map((k) => `${k} ${x[k]} and ${y[k]}`).join("; ")}): the totals below compare nothing` : `yes, ${x.steps} ticks; chunks ${x.chunks} and ${y.chunks}, packets ${x.packets} and ${y.packets}`}`);
+    console.log(`  whole server CPU  ${x.serverCpuMs} -> ${y.serverCpuMs} ms (${(x.serverCpuMs / y.serverCpuMs).toFixed(2)}x)\n  time taken        ${x.seconds} -> ${y.seconds} s (${(x.seconds / y.seconds).toFixed(2)}x)`);
+  }
 }
 
 /** Recomputes the profile line of a finished run from its kept capture (after a stage-rule or deobf change). */
@@ -679,7 +730,7 @@ await main(`bench-${cmd}`, needsOf, async (r) => {
     // Both sides at the same moment: on a shared machine two runs one after the other meet different loads, and that difference is larger than most changes.
     await ensureTemplate(t, s0, await prepareServer(t));
     await waitForQuietBox();
-    for (let i = 0; i < Number(a.repeat); i++) { run.check(); files.push(...await Promise.all([A, B].map((v) => runOnce({ t, s: s0, v, tag: a.tag!, profile: a.profile!, group, rep: i, leased: true })))); }
+    for (let i = 0; i < Number(a.repeat); i++) { run.check(); const pair = new Pair(2); files.push(...await Promise.all([A, B].map((v) => runOnce({ pair, t, s: s0, v, tag: a.tag!, profile: a.profile!, group, rep: i, leased: true })))); }
     abSummary(files);
   } else if (cmd === "ab-report") abSummary(positionals.slice(1));
   else if (cmd === "reprofile") await reprofile(positionals[1]);

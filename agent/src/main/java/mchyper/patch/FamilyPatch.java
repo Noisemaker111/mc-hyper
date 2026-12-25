@@ -13,6 +13,7 @@ public abstract class FamilyPatch {
         new RidersPatch(),
         new SweepPatch(),
         new TerrainPatch(),
+        new WakePatch(),
         new WirePatch()
     ));
 

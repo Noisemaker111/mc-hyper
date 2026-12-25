@@ -29,7 +29,7 @@ const { values: a } = parseArgs({
   },
 });
 
-export interface Plan { groups: { cx: number; cz: number }[]; flyY: number; speed: number; radii: number[] }
+export interface Plan { groups: { cx: number; cz: number }[]; flyY: number; speed: number; radii: number[]; steps?: { warmup: number; measure: number } }
 const plan: Plan = a.plan ? await Bun.file(a.plan).json() : { groups: [{ cx: 0, cz: 0 }], flyY: 300, speed: 0.5, radii: [32] };
 const count = Number(a.count);
 const out = a.out!;
@@ -56,6 +56,7 @@ const neoforgeChannels = channelsFile ? deserializeNfChannels(channelsFile.chann
 const adhocChannels = [...(channelsFile?.adhoc ?? []), ...String(a["adhoc-channels"]).split(",").filter(Boolean)];
 const makeBot = (i: number) => {
   const b = new Bot({ host: a.host!, port: Number(a.port), name: `${a.prefix}_${i}`, version: a.version!, forge: a.forge, neoforge: neoforgeChannels, adhocChannels, viewDistance: Number(a.view), chunksPerTick: Number(a["chunks-per-tick"]), log: i === 0 ? log : undefined });
+  if (i === 0 && plan.steps) b.o.onPlay = (name) => { if (name === "action_bar") step(); };
   b.onClose = (reason) => { if (reason !== "swarm stop") log(`${b.o.name} closed: ${reason}`); };
   b.start().catch((e) => { joinErrors++; log(`${b.o.name} connect failed: ${e.message}`); b.close(`connect failed: ${e.message}`); });
   return b;
@@ -99,7 +100,23 @@ emit({
   }),
 });
 
-let moving = false, goAt = 0;
+let moving = false, goAt = 0, placed = false;
+/** Lock-step (plan.steps): everything the bots received so far, told at the measured part's two ends. */
+let steps = 0;
+const received = () => bots.reduce((t, b) => ({ chunks: t.chunks + b.stats.chunks, packets: t.packets + b.stats.packetsIn }), { chunks: 0, packets: 0 });
+function step() {
+  if (!moving || !plan.steps) return;
+  advance(++steps);
+  if (steps === plan.steps.warmup || steps === plan.steps.warmup + plan.steps.measure) emit({ event: "step", steps, ...received(), waiting: bots.reduce((n, b) => n + b.waiting, 0) });
+}
+if (plan.steps) {
+  const settle = setInterval(() => { // nobody moves until everyone has the chunks around them
+    if (moving) return clearInterval(settle);
+    const waiting = bots.reduce((n, b) => n + (b.spawned && !b.closed ? b.waiting : 0), 0);
+    if (placed && waiting === 0) { clearInterval(settle); emit({ event: "settled", ...received() }); }
+  }, 250);
+}
+
 const parked = new Set<string>();
 const stdinLines = (async () => {
   const dec = new TextDecoder();
@@ -109,6 +126,7 @@ const stdinLines = (async () => {
     carry = lines.pop()!;
     for (const l of lines) {
       if (l.trim() === "go") { moving = true; goAt = performance.now(); log("moving"); }
+      if (l.trim() === "placed") placed = true;
       if (l.trim() === "stop") { shutdown(); }
       // scripted players (bench lived-in base): `park <name>` stops a bot's circle so the bench can /tp it to a block;
       // `click <name> <x> <y> <z> <face>` right-clicks that block face with the main hand
@@ -131,8 +149,11 @@ const mover = setInterval(() => {
   const now = performance.now();
   lag.push(now - lastTick - 50);
   lastTick = now;
-  if (!moving) return;
-  const t = (now - goAt) / 50; // ticks since go
+  if (!moving || plan.steps) return;
+  advance((now - goAt) / 50); // ticks since go
+}, 50);
+
+function advance(t: number) {
   for (let i = 0; i < bots.length; i++) {
     const b = bots[i];
     if (!b.spawned || b.closed || parked.has(b.o.name)) continue;
@@ -142,7 +163,7 @@ const mover = setInterval(() => {
     const yaw = (Math.atan2(Math.sin(th) * p.w, Math.cos(th) * p.w) * 180) / Math.PI;
     b.moveTo(x, plan.flyY, z, yaw);
   }
-}, 50);
+}
 
 // main-thread round trip: each bot asks once per second, staggered
 let pingIdx = 0;

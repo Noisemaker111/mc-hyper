@@ -90,6 +90,13 @@ export function writeDatapack(worldDir: string, s: Scenario) {
     mkdirSync(join(root, "data", "mchyper", dir), { recursive: true });
     for (const [k, v] of Object.entries(fns)) writeFileSync(join(root, "data", "mchyper", dir, `${k}.mcfunction`), v.join("\n") + "\n");
   }
+  if (s.steps) { // one small packet to the first bot each tick: the swarm's clock (tools/bot/swarm.ts)
+    for (const dir of ["function", "functions"]) {
+      writeFileSync(join(root, "data", "mchyper", dir, "step.mcfunction"), "title mhb_0 actionbar {\"text\":\"\"}\n");
+      mkdirSync(join(root, "data", "minecraft", "tags", dir), { recursive: true });
+      writeFileSync(join(root, "data", "minecraft", "tags", dir, "tick.json"), JSON.stringify({ values: ["mchyper:step"] }));
+    }
+  }
   writeFileSync(join(root, "pack.mcmeta"), JSON.stringify({ pack: { pack_format: 15, supported_formats: [15, 99], description: "mc-hyper bench" } }));
 }
 

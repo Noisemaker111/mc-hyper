@@ -419,6 +419,9 @@ export class Bot {
     else this.send("tab_complete", new Writer().varInt(tx).str("/he"));
   }
 
+  /** Chunks in view that have not arrived. */
+  get waiting() { let n = 0; for (const k of this.inRangeSince.keys()) if (!this.have.has(k)) n++; return n; }
+
   snapshot(): BotStats {
     this.stats.bytesIn = this.framer.bytesIn;
     const s = this.stats;
