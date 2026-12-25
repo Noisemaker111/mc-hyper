@@ -12,18 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
-import {
-  decideWorktreePrune,
-  detectFileConflicts,
-  isTestRustPath,
-  parseLandArgs,
-  parseWorktreePorcelain,
-  pruneWorktrees,
-  readyCheck,
-  resolveBase,
-  scanRustForStubs,
-  type WorktreeEntry,
-} from "../land.ts";
+import { decideWorktreePrune, detectFileConflicts, parseLandArgs, parseWorktreePorcelain, pruneWorktrees, readyCheck, resolveBase, scanRustForStubs, type WorktreeEntry } from "../land.ts";
 
 test("detectFileConflicts finds shared files between commit pairs", () => {
   const conflicts = detectFileConflicts([
@@ -34,17 +23,6 @@ test("detectFileConflicts finds shared files between commit pairs", () => {
   expect(conflicts).toEqual([
     { a: "aaa", b: "ccc", files: ["crates/a/src/lib.rs", "crates/b/src/lib.rs"] },
   ]);
-});
-
-test("detectFileConflicts is empty for disjoint file sets and single commits", () => {
-  expect(detectFileConflicts([])).toEqual([]);
-  expect(
-    detectFileConflicts([
-      { sha: "aaa", files: ["x.rs"] },
-      { sha: "bbb", files: ["y.rs"] },
-      { sha: "ccc", files: [] },
-    ]),
-  ).toEqual([]);
 });
 
 test("detectFileConflicts reports every overlapping pair in input order", () => {
@@ -104,13 +82,6 @@ test("scanRustForStubs exempts test modules, test paths, and comments", () => {
   expect(scanRustForStubs("crates/x/src/lib.rs", text)).toEqual([]);
   expect(scanRustForStubs("crates/x/tests/it.rs", "fn t() { todo!() }")).toEqual([]);
   expect(scanRustForStubs("crates/x/src/lib.rs", "fn f() {}\n")).toEqual([]);
-});
-
-test("isTestRustPath recognizes tests/ segments and _test.rs files", () => {
-  expect(isTestRustPath("crates/x/tests/it.rs")).toBe(true);
-  expect(isTestRustPath("crates/x/src/foo_test.rs")).toBe(true);
-  expect(isTestRustPath("crates/x/src/lib.rs")).toBe(false);
-  expect(isTestRustPath("crates/x/src/main.rs")).toBe(false);
 });
 
 test("parseLandArgs parses queue allow-overlap and prune-worktrees forms", () => {

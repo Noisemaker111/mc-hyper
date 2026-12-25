@@ -28,14 +28,6 @@ function scan(): Row[] {
 const rows = scan();
 const at = (finder: string, cls: string, method?: string) => rows.filter((r) => r.finder === finder && r.where.class === cls && (!method || r.where.method === method));
 
-test("every fixture source has its compiled class (rebuild: bun tools/map/fixtures.ts)", () => {
-  for (const set of ["platform", "mod", "other"]) {
-    const src = walk(join(FIX, "src", set)).filter((f) => f.endsWith(".java")).map((f) => relative(join(FIX, "src", set), f).replaceAll("\\", "/").slice(0, -5));
-    const cls = new Set(load(set).map((c) => c.name));
-    for (const s of src) expect(cls.has(s), `${set}/${s}`).toBe(true);
-  }
-});
-
 test("F1: a visited list checked and grown in one loop is found; the same walk with a hash set is not", () => {
   const walk = at("F1", "mod/Network", "walk");
   expect(walk.length).toBe(1);

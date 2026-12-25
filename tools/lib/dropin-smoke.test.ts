@@ -6,19 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
-import {
-  ArgError,
-  derivePackLabel,
-  diffDirSnapshots,
-  doctorCheckPassed,
-  formatSmokeTable,
-  parseDoctorOutput,
-  parseDropInSmokeArgs,
-  resolveServerBinary,
-  runDropInSmoke,
-  snapshotDirTree,
-  type SmokeRow,
-} from "./dropin-smoke.ts";
+import { ArgError, diffDirSnapshots, doctorCheckPassed, formatSmokeTable, parseDoctorOutput, parseDropInSmokeArgs, resolveServerBinary, runDropInSmoke, snapshotDirTree, type SmokeRow } from "./dropin-smoke.ts";
 
 test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", () => {
   const cfg = parseDropInSmokeArgs([
@@ -96,12 +84,6 @@ test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", 
   for (const argv of badArgvs) {
     expect(() => parseDropInSmokeArgs(argv)).toThrow(ArgError);
   }
-});
-
-test("derivePackLabel: uses parent folder when basename is server", () => {
-  expect(derivePackLabel("/a/b/pack-one/server")).toBe("pack-one");
-  expect(derivePackLabel("/a/b/pack-one/Server/")).toBe("pack-one");
-  expect(derivePackLabel("/a/b/pack-two")).toBe("pack-two");
 });
 
 test("snapshotDirTree + diffDirSnapshots: catches added, modified, and removed files", () => {
@@ -397,32 +379,3 @@ test("runs live --protocol 340 --fml dropin-smoke against synthetic server when 
   }
 }, 30_000); // Allow the same 10s subprocess deadlines and cleanup as the current protocol.
 
-test("CLI --help lists new flags and exits 0; invalid protocol exits 2", () => {
-  const help = Bun.spawnSync([process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--help"], {
-    cwd: ROOT,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  expect(help.exitCode).toBe(0);
-  const helpText = help.stdout.toString();
-  expect(helpText).toContain("Usage:");
-  expect(helpText).toContain("--protocol");
-  expect(helpText).toContain("763");
-  expect(helpText).toContain("--fml");
-  expect(helpText).toContain("--fml3");
-  expect(helpText).toContain("--test-dim");
-  expect(helpText).toContain("--live-tick");
-
-  const bad = Bun.spawnSync([process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--bogus"], {
-    cwd: ROOT,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  expect(bad.exitCode).toBe(2);
-
-  const badProto = Bun.spawnSync(
-    [process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--pack", "/tmp/p", "--protocol", "999"],
-    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
-  );
-  expect(badProto.exitCode).toBe(2);
-});

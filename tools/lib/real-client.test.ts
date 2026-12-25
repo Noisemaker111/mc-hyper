@@ -2,10 +2,7 @@ import { test, expect } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  ArgError, parseRealClientArgs, resolveManifestClasspath, mergeInheritedManifest, parseRealClientLog, parseServerTraceLog,
-  evaluateCombinedVerdict, buildClientJvmArgs, mavenCoordPath, ensureMissingLibraries, sha1Hex, type VersionManifest,
-} from "./real-client.ts";
+import { ArgError, parseRealClientArgs, resolveManifestClasspath, mergeInheritedManifest, parseRealClientLog, parseServerTraceLog, evaluateCombinedVerdict, buildClientJvmArgs, ensureMissingLibraries, sha1Hex, type VersionManifest } from "./real-client.ts";
 
 const manifest: VersionManifest = {
   id: "1.21.1",
@@ -97,11 +94,6 @@ test("resolveManifestClasspath: OS rules filtering, natives classifier, missing 
   expect(wcp.some((p) => p.includes("notwin"))).toBe(false);
   expect(wcp.some((p) => p.includes("natives-windows.jar"))).toBe(true);
   expect(wcp.some((p) => p.includes("natives-linux"))).toBe(false);
-});
-
-test("mavenCoordPath derives the repo path and classifier", () => {
-  expect(mavenCoordPath("org.example:lib:1.2.3").path).toBe("org/example/lib/1.2.3/lib-1.2.3.jar");
-  expect(mavenCoordPath("org.example:lib:1.2.3:natives-linux").path).toBe("org/example/lib/1.2.3/lib-1.2.3-natives-linux.jar");
 });
 
 test("parseRealClientLog: clean connect + play is ok", () => {

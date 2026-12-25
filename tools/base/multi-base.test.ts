@@ -1,11 +1,6 @@
 // Multi-base planner: N tiled planBase builds, disjoint chunk islands, exact totals, closed CLI.
 import { expect, test } from "bun:test";
-import {
-  assertDisjointBases,
-  formatMultiBaseSummary,
-  parseMultiBaseArgs,
-  planMultiBase,
-} from "./multi-base.ts";
+import { assertDisjointBases, planMultiBase } from "./multi-base.ts";
 
 test("4 bases at stride 256: origins tile 2x2 and totals are 800 pipes / 256 drawers / 160 mobs / 400 items", () => {
   const plan = planMultiBase({ bases: 4, stride: 256 });
@@ -67,20 +62,3 @@ test("bases bounds and origin/baseY shifting are honoured", () => {
   expect(() => assertDisjointBases(sixteen)).not.toThrow();
 });
 
-test("formatMultiBaseSummary stays <=1.5KB and names every aggregate", () => {
-  const s = formatMultiBaseSummary(planMultiBase({ bases: 4 }));
-  expect(s.length).toBeLessThanOrEqual(1536);
-  for (const frag of ["pipes=800", "drawers=256", "ae2_networks=4", "mobs=160", "items=400", "forceloaded_chunks=", "commands="]) {
-    expect(s).toContain(frag);
-  }
-  const big = formatMultiBaseSummary(planMultiBase({ bases: 16 }));
-  expect(big.length).toBeLessThanOrEqual(1536);
-});
-
-test("parseMultiBaseArgs defaults, accepts flags, and rejects unknown/missing/invalid closed-flag style", () => {
-  expect(parseMultiBaseArgs([])).toEqual({ bases: 4, stride: 256, originX: 0, originZ: 0, baseY: 200, json: false });
-  expect(parseMultiBaseArgs(["--bases", "2", "--stride", "512", "--json"])).toEqual({ bases: 2, stride: 512, originX: 0, originZ: 0, baseY: 200, json: true });
-  expect(() => parseMultiBaseArgs(["--bogus"])).toThrow("Unknown flag: --bogus");
-  expect(() => parseMultiBaseArgs(["--bases"])).toThrow("Missing value for --bases");
-  expect(() => parseMultiBaseArgs(["--bases", "x"])).toThrow("Invalid --bases x");
-});

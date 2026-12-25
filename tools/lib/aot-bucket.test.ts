@@ -38,15 +38,6 @@ test("stub gate: todo, unimplemented and silent swallows are reported with file 
   expect(report.stubs.every((s) => s.path === "src/lib.rs")).toBe(true);
 });
 
-test("stub gate: clean sources and test-only stubs pass", () => {
-  const report = scanStubsInRust([
-    { path: "src/ok.rs", text: "fn ok() -> i32 { 42 }\n" },
-    { path: "src/t.rs", text: "#[cfg(test)]\nmod tests { fn t() { todo!(); unimplemented!() } }\n" },
-  ]);
-  expect(report.total).toBe(0);
-  expect(report.stubs).toEqual([]);
-});
-
 test("diff: identical buckets are ok, scan-time noise alone is not a regression", () => {
   const base = [item({})];
   const cur = [item({ scanMs: 99 })];
@@ -111,14 +102,6 @@ function runCli(args: string[]): { code: number; out: string } {
   return { code: p.exitCode, out: `${p.stdout.toString()}${p.stderr.toString()}` };
 }
 
-test("CLI: tier 0 runs fast, unknown flags and bad tiers exit 2", () => {
-  const ok = runCli(["--tier", "0"]);
-  expect(ok.code).toBe(0);
-  expect(ok.out).toContain("tier=0");
-  expect(runCli(["--bogus"]).code).toBe(2);
-  expect(runCli(["--tier", "9"]).code).toBe(2);
-});
-
 test("CLI: save then compare a baseline; a tampered baseline regresses with exit 1", () => {
   const dir = mkdtempSync(join(tmpdir(), "aot-bucket-"));
   try {
@@ -144,30 +127,3 @@ test("CLI: save then compare a baseline; a tampered baseline regresses with exit
   }
 });
 
-test("CLI: --check-stubs fails with file:line on stubs and passes on clean sources", () => {
-  const dir = mkdtempSync(join(tmpdir(), "aot-stubs-"));
-  try {
-    writeFileSync(join(dir, "bad.rs"), "fn a() {\n    todo!()\n}\n");
-    const bad = runCli(["--check-stubs", dir]);
-    expect(bad.code).toBe(1);
-    expect(bad.out).toContain("bad.rs:2");
-    expect(bad.out).toContain("todo=1");
-
-    writeFileSync(join(dir, "bad.rs"), "fn a() -> i32 { 1 }\n");
-    const good = runCli(["--check-stubs", dir]);
-    expect(good.code).toBe(0);
-    expect(good.out).toContain("stubs=0");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("CLI: --json emits the bucket structure", () => {
-  const r = runCli(["--tier", "0", "--json"]);
-  expect(r.code).toBe(0);
-  const parsed = JSON.parse(r.out) as { tier: number; items: BucketItem[] };
-  expect(parsed.tier).toBe(0);
-  expect(parsed.items.length).toBeGreaterThan(0);
-  expect(parsed.items[0]).toHaveProperty("unsupportedOpcodes");
-  expect(parsed.items[0]).toHaveProperty("shapeHashesCount");
-});

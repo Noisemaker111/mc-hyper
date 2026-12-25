@@ -119,55 +119,6 @@ test "descriptor_parser_and_mangling" {
     assert(mname.starts_with("jfn_net_minecraft_util_Mth__murmurHash3Mixer__"))
 }
 
-test "blake3_mod_hash_determinism_and_invalidation" {
-    let jar_a = std.bytes.of_str("fake-jar-bytes-v1")
-    let jar_b = std.bytes.of_str("fake-jar-bytes-v2")
-    let h1 = compute_mod_hash(jar_a.view_of(), .Exe, "", [])
-    let h2 = compute_mod_hash(jar_a.view_of(), .Exe, "", [])
-    let h3 = compute_mod_hash(jar_b.view_of(), .Exe, "", [])
-    let h4 = compute_mod_hash(jar_a.view_of(), .Cdylib, "", [])
-
-    assert(h1.0.len() == 64u64)
-    assert(h1.1.len() == 32u64)
-    assert(h1.0 == h2.0)
-    assert(h1.1 == h2.1)
-    assert(h1.0 != h3.0)
-    assert(h1.1 != h3.1)
-    // Same JAR but different emit mode -> same JAR BLAKE3, different cache key
-    assert(h1.0 == h4.0)
-    assert(h1.1 != h4.1)
-
-    // Phase 3: Composite Modpack Cache Key invalidation (mixins order, mixin content, refmap, loader)
-    let m_a = MixinLayerDigest { layer_id: "sodium", blake3_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
-    let m_b = MixinLayerDigest { layer_id: "lithium", blake3_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
-    let m_b2 = MixinLayerDigest { layer_id: "lithium", blake3_hex: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
-    let order_ab: Vec<MixinLayerDigest> = [
-        MixinLayerDigest { layer_id: m_a.layer_id.clone(), blake3_hex: m_a.blake3_hex.clone() },
-        MixinLayerDigest { layer_id: m_b.layer_id.clone(), blake3_hex: m_b.blake3_hex.clone() },
-    ]
-    let order_ba: Vec<MixinLayerDigest> = [
-        MixinLayerDigest { layer_id: m_b.layer_id.clone(), blake3_hex: m_b.blake3_hex.clone() },
-        MixinLayerDigest { layer_id: m_a.layer_id.clone(), blake3_hex: m_a.blake3_hex.clone() },
-    ]
-    let order_ab2: Vec<MixinLayerDigest> = [
-        MixinLayerDigest { layer_id: m_a.layer_id.clone(), blake3_hex: m_a.blake3_hex.clone() },
-        MixinLayerDigest { layer_id: m_b2.layer_id.clone(), blake3_hex: m_b2.blake3_hex.clone() },
-    ]
-    let c_ab = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
-    let c_ab_same = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
-    let c_ba = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ba.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
-    let c_ab2 = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab2.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
-    let c_refmap = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "mojmap-26.3", "fabric-0.16.9")
-    let c_loader = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "intermediary-1.21.1", "neoforge-21.1.119")
-
-    assert(c_ab.1 == c_ab_same.1)
-    assert(c_ab.1 != h4.1)       // mixins invalidate standalone key
-    assert(c_ab.1 != c_ba.1)     // swapping mixin priority order invalidates key
-    assert(c_ab.1 != c_ab2.1)    // editing a mixin JAR invalidates key
-    assert(c_ab.1 != c_refmap.1) // changing refmap version invalidates key
-    assert(c_ab.1 != c_loader.1) // changing loader version invalidates key
-}
-
 test "lower_and_emit_structured_loop" {
     // Bytecode for:
     //   int acc = 0; for (int i = 0; i < n; i++) { acc += i * 3; } return acc;

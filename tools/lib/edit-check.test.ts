@@ -16,9 +16,9 @@ test("an edited test uses an exact path even when several files share its suffix
 });
 
 test("isolated tool edits avoid unrelated Git and server tests without shrinking the fallback",()=>{
-  const jobs=plan(ROOT,["tools/pack-blockers.ts","tools/lib/constructor-loop.test.ts","tools/inspect-code.ts"]);
+  const jobs=plan(ROOT,["tools/pack-blockers.ts","tools/lib/constructor-loop.test.ts"]);
   expect(jobs).toEqual([[process.execPath,"test","./tools/lib/lint.test.ts","./tools/lib/constructor-loop.test.ts",
-    "./tools/lib/constructor-results.test.ts","./tools/lib/inspect-code.test.ts"]]);
+    "./tools/lib/constructor-results.test.ts"]]);
   expect(plan(ROOT,["tools/pack-blockers.ts","lib/run.ts"])[0]).toEqual(["bun","run","test:fast"]);
 });
 

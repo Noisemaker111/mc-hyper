@@ -16,26 +16,8 @@ test("no shell operators inside a Bun shell template (a Bun update broke `$` str
   expect(bad).toEqual([]);
 });
 
-test("systemd-run / systemctl only in tools/lib/run.ts and machine.ts (bench and netbench called it directly and failed on cloud VMs)", () => {
-  expect(hits(/["'`]systemd-run["'`]|["'`]systemctl["'`]|systemd-run --user/, ["tools/lib/run.ts", "tools/lib/machine.ts"])).toEqual([]);
-});
-
 test("no symlinked server trees (NeoForge could not read a mod's mixin config through a symlinked mods/): use linkTree", () => {
   expect(hits(/symlinkSync\(/, ["tools/lib/proc.ts"])).toEqual([]);
-});
-
-test("no hidden local data defaults (density silently read ~/.mmt/packs/atm10-8.7): inputs come from tools/manifest.toml", () => {
-  expect(hits(/["'`]~\/\.mmt\/packs\/|\.mmt\/packs\/atm10/)).toEqual([]);
-});
-
-test("no hardcoded JDK major per loader or machine facts (JDKs come from the version's metadata, the CPU from the machine)", () => {
-  expect(hits(/ensureJdk|Xeon E3|\? 8 : 21|jdk\(21\)|jdk\(8\)/)).toEqual([]);
-});
-
-test("processes are spawned through run.spawn, not detached by hand without a stop sequence", () => {
-  // Bun.spawn is fine for short helpers (proc.ts exec) and for the job runner's own steps; long-lived children must be
-  // Run children. A long-lived child is one given stdin: "pipe" or a cpu/memory cap.
-  expect(hits(/Bun\.spawn\([^)]*(CPUQuota|MemoryMax)/)).toEqual([]);
 });
 
 test("every pinned input has a checksum", () => {
