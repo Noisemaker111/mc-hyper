@@ -1,0 +1,220 @@
+/// Difficulty and hunger: what the server's difficulty does to damage, monsters and food, how
+/// moving, mining and fighting use food up, and what a full or an empty stomach does.
+///
+/// @derived net/minecraft/world/food/FoodData
+namespace mc_proto
+
+pub const DIFFICULTY_PEACEFUL: u8 = 0u8
+pub const DIFFICULTY_EASY: u8 = 1u8
+pub const DIFFICULTY_NORMAL: u8 = 2u8
+pub const DIFFICULTY_HARD: u8 = 3u8
+
+/// Stock's English names, in the order of `EFFECT_NAMES`.
+priv const EFFECT_TITLES: str = "Speed|Slowness|Haste|Mining Fatigue|Strength|Instant Health|Instant Damage|Jump Boost|Nausea|Regeneration|Resistance|Fire Resistance|Water Breathing|Invisibility|Blindness|Night Vision|Hunger|Weakness|Poison|Wither|Health Boost|Absorption|Saturation|Glowing|Levitation|Luck|Bad Luck|Slow Falling|Conduit Power|Dolphin's Grace|Bad Omen|Hero of the Village|Darkness|Trial Omen|Raid Omen|Wind Charged|Weaving|Oozing|Infested"
+
+pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0B
+pub const EFFECT_HUNGER: i32 = 16
+
+/// @derived net/minecraft/world/Difficulty.byName
+pub fn difficulty_by_name(name: str) -> Option<u8> {
+    match name {
+        "peaceful" | "0" => .Some(DIFFICULTY_PEACEFUL),
+        "easy" | "1" => .Some(DIFFICULTY_EASY),
+        "normal" | "2" => .Some(DIFFICULTY_NORMAL),
+        "hard" | "3" => .Some(DIFFICULTY_HARD),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/world/Difficulty.getDisplayName
+priv fn difficulty_title(difficulty: u8) -> str {
+    if difficulty == DIFFICULTY_PEACEFUL { "Peaceful" }
+    else if difficulty == DIFFICULTY_EASY { "Easy" }
+    else if difficulty == DIFFICULTY_NORMAL { "Normal" }
+    else { "Hard" }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundChangeDifficultyPacket
+pub fn send_difficulty(mut conn: ConnState, difficulty: u8) {
+    let pkt: Vec<u8> = [difficulty, 0u8]
+    send_packet(mut conn, S2C_CHANGE_DIFFICULTY, pkt.view_of())
+}
+
+/// The commands that change how the game plays: `/gamerule`, `/difficulty` and `/effect`.
+///
+/// @derived net/minecraft/commands/Commands.<init>
+pub fn rule_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    if tokens[0] == "difficulty" { difficulty_command(tokens, mut slots, mut host) }
+    else if tokens[0] == "effect" { effect_command(actor_idx_opt, tokens, mut slots) }
+    else { gamerule_command(tokens, mut slots, mut host) }
+}
+
+/// `/difficulty [<level>]`.
+///
+/// @derived net/minecraft/server/commands/DifficultyCommand
+priv fn difficulty_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    if tokens.len() < 2u64 { return "The difficulty is ${difficulty_title(host.rules.difficulty)}" }
+    let .Some(wanted) = difficulty_by_name(tokens[1]) else { return "Unknown difficulty '${tokens[1]}'" }
+    if wanted == host.rules.difficulty { return "The difficulty did not change; it is already set to ${tokens[1]}" }
+    host.rules.difficulty = wanted
+    for si in 0u64..slots.len() {
+        if slots[si].active && slots[si].conn.phase == ConnPhase.Play { send_difficulty(mut slots[si].conn, wanted) }
+    }
+    let _saved: bool = save_game_rules(host.rules, host.world_dir)
+    "The difficulty has been set to ${difficulty_title(wanted)}"
+}
+
+/// What a hit from a monster, or an explosion, does to a player at this difficulty.
+///
+/// @derived net/minecraft/world/entity/player/Player.hurt
+pub fn scaled_damage(difficulty: u8, damage: f32) -> f32 {
+    if difficulty == DIFFICULTY_PEACEFUL { 0.0f32 }
+    else if difficulty == DIFFICULTY_EASY {
+        let halved: f32 = damage / 2.0f32 + 1.0f32
+        if halved < damage { halved } else { damage }
+    } else if difficulty == DIFFICULTY_HARD { damage * 1.5f32 }
+    else { damage }
+}
+
+/// The food a hit costs: the damage types that exert the body cost a tenth.
+///
+/// @derived net/minecraft/world/damagesource/DamageSource.getFoodExhaustion
+pub fn damage_exhaustion(source_type_id: i32) -> f32 {
+    if source_type_id == DAMAGE_TYPE_MOB_ATTACK || source_type_id == DAMAGE_TYPE_PLAYER_ATTACK
+        || source_type_id == DAMAGE_TYPE_ARROW || source_type_id == DAMAGE_TYPE_EXPLOSION {
+        0.1f32
+    } else {
+        0.0f32
+    }
+}
+
+/// @derived net/minecraft/world/entity/player/Player.causeFoodExhaustion
+pub fn add_exhaustion(mut conn: ConnState, amount: f32) {
+    if conn.game_mode != 0 { return }
+    let next: f32 = conn.exhaustion + amount
+    conn.exhaustion = if next > 40.0f32 { 40.0f32 } else { next }
+}
+
+/// Takes a position the client reports, charging the jump or the sprint it shows.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
+/// @derived net/minecraft/server/level/ServerPlayer.checkMovementStatistics
+pub fn move_player(mut conn: ConnState, x: f64, y: f64, z: f64, on_ground: bool) {
+    if conn.on_ground && !on_ground && y > conn.y {
+        add_exhaustion(mut conn, if conn.sprinting { 0.2f32 } else { 0.05f32 })
+    } else if on_ground && conn.sprinting {
+        let dx: f64 = x - conn.x
+        let dz: f64 = z - conn.z
+        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        // A teleport is not a run.
+        if flat < 10.0 { add_exhaustion(mut conn, flat.to_f32() * 0.1f32) }
+    }
+    conn.x = x
+    conn.y = y
+    conn.z = z
+    conn.on_ground = on_ground
+}
+
+/// One tick of every survival player's food: exhaustion empties saturation then food, a fed player
+/// heals, a starving one is hurt, and peaceful fills everyone back up.
+///
+/// @derived net/minecraft/world/food/FoodData.tick
+/// @derived net/minecraft/world/entity/player/Player.aiStep
+pub fn step_hunger(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    let difficulty: u8 = host.rules.difficulty
+    let regen: bool = host.rules.is_on("naturalRegeneration")
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.game_mode != 0 || slots[si].conn.is_dead {
+            continue
+        }
+        let health: f32 = slots[si].conn.health
+        let food: i32 = slots[si].conn.food
+        let had_saturation: bool = slots[si].conn.saturation > 0.0f32
+        if slots[si].conn.exhaustion > 4.0f32 {
+            slots[si].conn.exhaustion -= 4.0f32
+            if slots[si].conn.saturation > 0.0f32 {
+                let less: f32 = slots[si].conn.saturation - 1.0f32
+                slots[si].conn.saturation = if less < 0.0f32 { 0.0f32 } else { less }
+            } else if difficulty != DIFFICULTY_PEACEFUL && slots[si].conn.food > 0 {
+                slots[si].conn.food -= 1
+            }
+        }
+        let hurt: bool = slots[si].conn.health < 20.0f32
+        let starve = false
+        if regen && slots[si].conn.saturation > 0.0f32 && hurt && slots[si].conn.food >= 20 {
+            slots[si].conn.food_ticks += 1u16
+            if slots[si].conn.food_ticks >= 10u16 {
+                let spent: f32 = if slots[si].conn.saturation < 6.0f32 { slots[si].conn.saturation } else { 6.0f32 }
+                restore(mut slots[si].conn, spent / 6.0f32)
+                add_exhaustion(mut slots[si].conn, spent)
+                slots[si].conn.food_ticks = 0u16
+            }
+        } else if regen && slots[si].conn.food >= 18 && hurt {
+            slots[si].conn.food_ticks += 1u16
+            if slots[si].conn.food_ticks >= 80u16 {
+                restore(mut slots[si].conn, 1.0f32)
+                add_exhaustion(mut slots[si].conn, 6.0f32)
+                slots[si].conn.food_ticks = 0u16
+            }
+        } else if slots[si].conn.food <= 0 {
+            slots[si].conn.food_ticks += 1u16
+            if slots[si].conn.food_ticks >= 80u16 {
+                // Easy leaves half the bar, normal one point, hard nothing.
+                starve = slots[si].conn.health > 10.0f32 || difficulty == DIFFICULTY_HARD
+                    || slots[si].conn.health > 1.0f32 && difficulty == DIFFICULTY_NORMAL
+                slots[si].conn.food_ticks = 0u16
+            }
+        } else {
+            slots[si].conn.food_ticks = 0u16
+        }
+        if difficulty == DIFFICULTY_PEACEFUL && regen {
+            if host.world_age % 20 == 0 {
+                restore(mut slots[si].conn, 1.0f32)
+                if slots[si].conn.saturation < 20.0f32 { slots[si].conn.saturation += 1.0f32 }
+            }
+            if host.world_age % 10 == 0 && slots[si].conn.food < 20 { slots[si].conn.food += 1 }
+        }
+        if slots[si].conn.health != health || slots[si].conn.food != food
+            || (slots[si].conn.saturation > 0.0f32) != had_saturation {
+            let pkt = encode_set_health(slots[si].conn.health, slots[si].conn.food, slots[si].conn.saturation)
+            send_packet(mut slots[si].conn, S2C_SET_HEALTH, pkt.view_of())
+        }
+        if starve {
+            let _died: bool = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_STARVE, 0, "starved to death")
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.heal
+priv fn restore(mut conn: ConnState, amount: f32) {
+    let next: f32 = conn.health + amount
+    conn.health = if next > 20.0f32 { 20.0f32 } else { next }
+}
+
+/// `/effect give <player> <effect> [<seconds>] [<amplifier>]` and `/effect clear [<player>]`.
+///
+/// @derived net/minecraft/server/commands/EffectCommands
+priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>) -> str {
+    let usage: str = "Usage: /effect <give <player> <effect> [seconds] [amplifier]|clear [player]>"
+    if tokens.len() < 2u64 { return usage }
+    let named: str = if tokens.len() >= 3u64 { tokens[2] } else { "@s" }
+    let target: Option<u64> = if named == "@s" || named == "@p" { actor_idx_opt } else { find_player_slot_by_name(slots.view_of(), named) }
+    let .Some(who) = target else { return "No player was found" }
+    let player: str = slots[who].conn.username.clone()
+    if tokens[1] == "clear" {
+        clear_effects(mut slots[who].conn)
+        return "Removed every effect from ${player}"
+    }
+    if tokens[1] != "give" || tokens.len() < 4u64 { return usage }
+    let wanted: str = if tokens[3].starts_with("minecraft:") { tokens[3] } else { "minecraft:${tokens[3]}" }
+    let .Some(id) = effect_by_name(wanted) else { return "Unknown effect '${tokens[3]}'" }
+    let lasting: Option<u64> = try std.num.parse_u64(if tokens.len() >= 5u64 { tokens[4] } else { "30" })
+    let level: Option<u64> = try std.num.parse_u64(if tokens.len() >= 6u64 { tokens[5] } else { "0" })
+    let seconds: u64 = lasting ?? 30u64
+    let amplifier: u64 = level ?? 0u64
+    let ticks: i32 = if seconds > 1000000u64 { 20000000 } else { seconds.to_i32() * 20 }
+    apply_effect(mut slots, who, ActiveEffect { id, amplifier: std.num.min(amplifier, 255u64).to_i32(), ticks })
+    let titles = EFFECT_TITLES.split("|")
+    let title: str = titles[id.to_i64().to_u64()].clone()
+    "Applied effect ${title} to ${player}"
+}

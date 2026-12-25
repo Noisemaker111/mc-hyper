@@ -150,7 +150,7 @@ pub fn take_damage(
 ) -> bool {
     let target_eid: i32 = slots[target_idx].conn.entity_id
     let resisted: i32 = std.num.min(effect_level(slots[target_idx].conn, EFFECT_RESISTANCE), 5)
-    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
+    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL || source_type_id == DAMAGE_TYPE_STARVE { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
     let taken: f32 = armor_absorb(slots[target_idx].conn, after, source_type_id)
     wear_armor(mut slots[target_idx].conn, damage, source_type_id)
     let next_hp: f32 = slots[target_idx].conn.health - taken
@@ -158,6 +158,7 @@ pub fn take_damage(
         next_hp = 0.0f32
     }
     slots[target_idx].conn.health = next_hp
+    if taken > 0.0f32 { add_exhaustion(mut slots[target_idx].conn, damage_exhaustion(source_type_id)) }
 
     let dmg_ev = encode_damage_event(target_eid, source_type_id, attacker_eid, attacker_eid)
     let hurt = encode_hurt_animation(target_eid, 0.0f32)
@@ -182,6 +183,22 @@ pub fn take_damage(
         return true
     }
     false
+}
+
+/// Peaceful keeps no monsters.
+///
+/// @derived net/minecraft/world/entity/Mob.checkDespawn
+priv fn clear_hostile_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 || mv.hostile[mi] == 0u8 { continue }
+        let meid: i32 = mv.id[mi]
+        let _ = host.mobs.damage_mob(mi, 1000.0f32, 0.0, 0.0, 0.0)
+        let gone = encode_remove_entity(meid)
+        broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, gone.view_of())
+        clear_mob_bit_for_all_players(mut slots, mi)
+        host.entities_dirty = true
+    }
 }
 
 /// Clears dead mob slot bit `mi` from every connected Play player's `known_mobs` bitset.
@@ -468,7 +485,8 @@ pub fn handle_player_perform_respawn(
     slots[actor_idx].conn.food = 20
     slots[actor_idx].conn.saturation = 5.0f32
     slots[actor_idx].conn.hurt_cooldown = 20u8
-    slots[actor_idx].conn.regen_ticks = 0u16
+    slots[actor_idx].conn.food_ticks = 0u16
+    slots[actor_idx].conn.exhaustion = 0.0f32
     slots[actor_idx].conn.yaw = 0.0f32
     slots[actor_idx].conn.pitch = 0.0f32
 
@@ -534,37 +552,9 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         if slots[si].conn.hurt_cooldown > 0u8 {
             slots[si].conn.hurt_cooldown -= 1u8
         }
-        if slots[si].conn.game_mode != 0 || slots[si].conn.is_dead {
-            continue
-        }
-        if slots[si].conn.health < 20.0f32 && slots[si].conn.food >= 18 && host.rules.is_on("naturalRegeneration") {
-            slots[si].conn.regen_ticks += 1u16
-            let period: u16 = if slots[si].conn.food == 20 && slots[si].conn.saturation > 0.0f32 {
-                20u16
-            } else {
-                80u16
-            }
-            if slots[si].conn.regen_ticks >= period {
-                slots[si].conn.regen_ticks = 0u16
-                let nhp: f32 = slots[si].conn.health + 1.0f32
-                slots[si].conn.health = if nhp > 20.0f32 { 20.0f32 } else { nhp }
-                if slots[si].conn.saturation > 0.0f32 {
-                    let ns: f32 = slots[si].conn.saturation - 1.5f32
-                    slots[si].conn.saturation = if ns < 0.0f32 { 0.0f32 } else { ns }
-                } else if slots[si].conn.food > 0 {
-                    slots[si].conn.food -= 1
-                }
-                let hp_pkt = encode_set_health(
-                    slots[si].conn.health,
-                    slots[si].conn.food,
-                    slots[si].conn.saturation,
-                )
-                send_packet(mut slots[si].conn, S2C_SET_HEALTH, hp_pkt.view_of())
-            }
-        } else {
-            slots[si].conn.regen_ticks = 0u16
-        }
     }
+    step_hunger(mut slots, host)
+    if host.rules.difficulty == DIFFICULTY_PEACEFUL { clear_hostile_mobs(mut slots, mut host) }
 
     // 2. Hostile mob-vs-player melee & creeper explosion attacks
     let n_mobs: u64 = host.mobs.len()
@@ -623,7 +613,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
                 let _ = apply_damage_to_player(
                     mut slots,
                     best_si,
-                    10.0f32,
+                    scaled_damage(host.rules.difficulty, 10.0f32),
                     DAMAGE_TYPE_EXPLOSION,
                     meid,
                     "was blown up by Creeper",
@@ -638,7 +628,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let _ = apply_damage_to_player(
                 mut slots,
                 best_si,
-                2.0f32,
+                scaled_damage(host.rules.difficulty, 2.0f32),
                 DAMAGE_TYPE_MOB_ATTACK,
                 meid,
                 "was shot by Skeleton",
@@ -649,7 +639,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let _ = apply_damage_to_player(
                 mut slots,
                 best_si,
-                7.0f32,
+                scaled_damage(host.rules.difficulty, 7.0f32),
                 DAMAGE_TYPE_MOB_ATTACK,
                 meid,
                 "was slain by Enderman",
@@ -660,7 +650,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             let _ = apply_damage_to_player(
                 mut slots,
                 best_si,
-                3.0f32,
+                scaled_damage(host.rules.difficulty, 3.0f32),
                 DAMAGE_TYPE_MOB_ATTACK,
                 meid,
                 "was slain by Zombie",
@@ -748,7 +738,8 @@ pub fn step_night_hostile_spawning(slots: [SessionSlot], mut host: WorldHost) ->
     if (host.world_age.to_u64() % NIGHT_HOSTILE_SPAWN_INTERVAL) != 0u64 {
         return 0u64
     }
-    if overworld_sky_light_for_time(host.day_time) > 7u8 || !host.rules.is_on("doMobSpawning") {
+    if overworld_sky_light_for_time(host.day_time) > 7u8 || !host.rules.is_on("doMobSpawning")
+        || host.rules.difficulty == DIFFICULTY_PEACEFUL {
         return 0u64
     }
     if host.mobs.hostile_count() >= MAX_HOSTILE_MOBS {

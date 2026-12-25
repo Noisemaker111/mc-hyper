@@ -3,7 +3,7 @@
 // compares what the same client sees on both.
 //   bun stock-client.ts <server folder> <mchyper-blood> <mojang-named 1.21.1 jar> [suite]
 // Each suite is one round that fits under two minutes; the table in README.md says what each covers:
-// `play`, `move`, `craft`, `smith`, `books`, `gear`, `village`, `nether`, `end`, `portal`, `duo`, `rules`, `flat`, `light`.
+// `play`, `move`, `craft`, `smith`, `books`, `gear`, `survival`, `village`, `nether`, `end`, `portal`, `duo`, `rules`, `flat`, `light`.
 // The folder is a stock 1.21.1 server folder with `world`, `libraries` and `versions`; only copies
 // of it are served. The work directory is printed and keeps the logs and dumps; the copied server
 // folders are deleted when the run ends, however it ends.
@@ -323,6 +323,16 @@ async function gear() {
   compare("potion bursts and harm, MC Hyper against stock", "gear-ours.txt", "gear-stock.txt", () => 2, false, /^(burst|harm) /);
 }
 
+async function survival() {
+  await both(["survival-stock.txt"], async (kind) => {
+    const server = await start(kind, copy(`survival-${kind}`), `survival-${kind}.log`);
+    const ok = await client(server, "survival", `survival-${kind}.txt`);
+    await server.stop();
+    return ok;
+  });
+  compare("difficulty and hunger, MC Hyper against stock", "survival-ours.txt", "survival-stock.txt", () => 2, false, /^(difficulty|hit|starve|fed) /);
+}
+
 // Ground nobody has stored: MC Hyper builds a village there, then stock opens the world it saved.
 // Stock would put its own village elsewhere (the biomes differ), so only the saved one is compared.
 async function village() {
@@ -441,7 +451,7 @@ const run = {
   books: () => everyday("books"),
   nether: () => dims("nether"),
   end: () => dims("end"),
-  gear, village, light, portal, duo, rules, flat,
+  gear, survival, village, light, portal, duo, rules, flat,
 }[suite];
 if (!run) throw new Error(`no suite ${suite}`);
 await run();

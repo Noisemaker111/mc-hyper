@@ -46,17 +46,11 @@ fn complete_block_break(
         // Trigger neighbor fluid & redstone ticks
         host.schedule_updates_in(dim, pos)
         settle_and_announce(mut slots, mut host, dim, [pos])
-        if gm == 0 && host.rules.is_on("doTileDrops") {
-            let harvest_ok: bool = if enforce_harvest {
-                can_harvest_block(old_state, held_item_id)
-            } else {
-                true
-            }
-            if harvest_ok {
-                if block_state_to_drop_item(old_state) is .Some(drop_item_id) {
-                    host.drops.spawn(drop_item_id, 1, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
-                    broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
-                }
+        if gm == 0 && (!enforce_harvest || can_harvest_block(old_state, held_item_id)) {
+            add_exhaustion(mut slots[actor_idx].conn, 0.005f32)
+            if host.rules.is_on("doTileDrops") && block_state_to_drop_item(old_state) is .Some(drop_item_id) {
+                host.drops.spawn(drop_item_id, 1, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.35, pos.z.to_f64() + 0.5)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
             }
         }
     } else {

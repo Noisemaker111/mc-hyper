@@ -13,6 +13,8 @@ priv const RULES_ACTED_ON: str = "doDaylightCycle doFireTick doMobLoot doMobSpaw
 pub struct GameRules {
     pub names: Vec<str>
     pub values: Vec<str>
+    /// What `server.properties` or `/difficulty` set; a dedicated server ignores the world's own.
+    pub difficulty: u8
     /// Stock's flat generator, for which the client draws no darkness below the horizon.
     pub flat: bool
     /// The flat preset's blocks, one per height from the bottom of the world.
@@ -29,7 +31,7 @@ pub fn GameRules.new() -> GameRules {
         names.push(all_names[i].clone())
         values.push(all_values[i].clone())
     }
-    GameRules { names, values, flat: false, layers: [] }
+    GameRules { names, values, difficulty: DIFFICULTY_EASY, flat: false, layers: [] }
 }
 
 /// @derived net/minecraft/nbt/CompoundTag.getCompound
@@ -114,7 +116,7 @@ pub fn GameRules.number(rules: GameRules, name: str) -> u64 {
 /// Puts the rules into `level.dat`, keeping the previous file as stock does.
 ///
 /// @derived net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess.saveDataTag
-priv fn save_game_rules(rules: GameRules, world_dir: str) -> bool needs { std.sys.Fs } {
+fn save_game_rules(rules: GameRules, world_dir: str) -> bool needs { std.sys.Fs } {
     if world_dir == "" { return false }
     let path: str = level_dat_path(world_dir)
     let .Some(root) = read_player_nbt(path) else { return false }
@@ -124,6 +126,7 @@ priv fn save_game_rules(rules: GameRules, world_dir: str) -> bool needs { std.sy
         stored.set(rules.names[i].clone(), anvil.NbtTag.String { v: rules.values[i].clone() })
     }
     data.set("GameRules", anvil.NbtTag.Compound { compound: move stored })
+    data.set("Difficulty", anvil.NbtTag.Byte { v: rules.difficulty.to_i8() })
     root.value.set("Data", anvil.NbtTag.Compound { compound: move data })
     write_level_dat(world_dir, root)
 }

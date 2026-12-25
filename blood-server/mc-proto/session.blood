@@ -101,6 +101,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
     let login = encode_play_login_in(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8(), host.rules.flat, conn.dimension)
     send_packet(mut conn, S2C_LOGIN, login.view_of())
+    send_difficulty(mut conn, host.rules.difficulty)
     let mod_cmds = host.mods.api.collect_commands()
     if !host.plugins.plugins.is_empty() {
         let labels = host.plugins.command_labels()
@@ -330,10 +331,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (y, p2) = read_f64_be(payload, p1)?
         let (z, p3) = read_f64_be(payload, p2)?
         let (on_ground, _p4) = read_bool(payload, p3)?
-        conn.x = x
-        conn.y = y
-        conn.z = z
-        conn.on_ground = on_ground
+        move_player(mut conn, x, y, z, on_ground)
         conn.pos_dirty = true
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
@@ -344,12 +342,9 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (yaw, p4) = read_f32_be(payload, p3)?
         let (pitch, p5) = read_f32_be(payload, p4)?
         let (on_ground, _p6) = read_bool(payload, p5)?
-        conn.x = x
-        conn.y = y
-        conn.z = z
+        move_player(mut conn, x, y, z, on_ground)
         conn.yaw = yaw
         conn.pitch = pitch
-        conn.on_ground = on_ground
         conn.pos_dirty = true
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
@@ -410,6 +405,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (_entity, p1) = read_varint(payload, 0u64)?
         let (action, _p2) = read_varint(payload, p1)?
         if action == 0 || action == 1 { conn.sneaking = action == 0 }
+        if action == 3 || action == 4 { conn.sprinting = action == 3 }
     } else if packet_id == C2S_SWING_ARM {
         let (hand, _end) = read_varint(payload, 0u64)?
         actions.push(ClientAction.SwingArm { offhand: hand == 1 })

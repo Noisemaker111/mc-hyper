@@ -228,6 +228,8 @@ public class StockClient {
     static final Map<String, Integer> effects = new TreeMap<>();
     static final List<String> splashes = new ArrayList<>();
     static float lastBlow;
+    static int food = -1;
+    static String difficulty = "";
     static boolean flat;
     static long daytime;
     static boolean raining;
@@ -410,6 +412,7 @@ public class StockClient {
             // Peaceful healing can follow a blow within one pump, so the blow itself is kept.
             if (h.getHealth() < health) lastBlow = health - h.getHealth();
             health = h.getHealth();
+            food = h.getFood();
         } else if (p instanceof ClientboundDisconnectPacket d) {
             fail("play disconnect " + d.reason().getString());
         } else if (p instanceof ClientboundSystemChatPacket s) {
@@ -418,6 +421,8 @@ public class StockClient {
             c.getRoot(CommandBuildContext.simple(registries, FeatureFlags.DEFAULT_FLAGS));
         } else if (p instanceof ClientboundAddEntityPacket a) {
             entities.put(a.getId(), new Tracked(a.getType(), new double[] {a.getX(), a.getY(), a.getZ()}));
+        } else if (p instanceof net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket d) {
+            difficulty = d.getDifficulty().getKey();
         } else if (p instanceof ClientboundRemoveEntitiesPacket r) {
             for (int id : r.getEntityIds()) entities.remove(id);
         } else if (p instanceof ClientboundTeleportEntityPacket t) {
@@ -1013,6 +1018,44 @@ public class StockClient {
     }
 
     /** Armour and a bow, on a stone floor cleared around where the player joined. */
+    /** What each difficulty does to a zombie's hit, and food running out and coming back. */
+    static void survivalSession() throws Exception {
+        check(!difficulty.isEmpty(), "the client is told the difficulty when it joins");
+        BlockPos origin = stage(false);
+        command("time set 18000");
+        String at = (origin.getX() + 1.6) + " " + origin.getY() + " " + (origin.getZ() + 0.5);
+        for (String level : new String[] {"easy", "normal", "hard"}) {
+            String said = command("difficulty " + level).trim();
+            check(until(3000, () -> difficulty.equals(level)), "the difficulty becomes " + level + ": " + said);
+            dumpLines.add("difficulty " + level + " " + said);
+            give("instant_health 1 4");
+            check(until(3000, () -> health == 20), "healed to " + health);
+            command("summon minecraft:zombie " + at + " {IsBaby:0b}");
+            boolean hit = until(10000, () -> health < 20);
+            float blow = 20 - health;
+            check(hit, "a zombie hits on " + level + ": " + blow);
+            dumpLines.add("hit " + level + " " + blow);
+            command("difficulty peaceful");
+            check(until(3000, () -> entities.values().stream().noneMatch(e -> e.type() == EntityType.ZOMBIE)), "peaceful takes the zombie away");
+        }
+        command("difficulty normal");
+        give("instant_health 1 4");
+        check(until(3000, () -> health == 20), "healed to " + health);
+        give("hunger 60 255");
+        check(until(15000, () -> food == 0), "the hunger effect empties the food bar: " + food);
+        check(until(9000, () -> health < 20), "an empty stomach hurts");
+        dumpLines.add("starve " + (20 - health));
+        command("effect clear " + NAME);
+        command("difficulty peaceful");
+        check(until(5000, () -> food >= 6), "peaceful fills the food bar again: " + food);
+        dumpLines.add("fed peaceful " + (food >= 6));
+    }
+
+    static void give(String effect) throws Exception {
+        String said = command("effect give " + NAME + " minecraft:" + effect).trim();
+        check(said.startsWith("Applied effect"), "/effect answers: " + said);
+    }
+
     static void gearSession() throws Exception {
         command("gamemode survival " + NAME);
         command("clear " + NAME);
@@ -2004,6 +2047,7 @@ public class StockClient {
                 case "smith" -> smithSession();
                 case "books" -> booksSession();
                 case "gear" -> gearSession();
+                case "survival" -> survivalSession();
                 case "village" -> villageSession();
                 case "village-verify" -> villageVerify(dump);
                 case "nether" -> dimsSession(STAGES[0]);
