@@ -41,6 +41,12 @@ public final class Game {
             layers = layers.replaceFrom(RegistryLayer.WORLDGEN, data);
             var registries = layers.compositeAccess().freeze();
             CraftRegistry.setMinecraftRegistry(registries);
+            // Bukkit's and Paper's registries over the data pack's ones, as the server's registry loading
+            // fills them; the built-in ones register themselves.
+            var paper = io.papermc.paper.registry.PaperRegistryAccess.instance();
+            data.registries().forEach(entry -> {
+                if (io.papermc.paper.registry.PaperRegistries.getEntry(entry.key()) != null) register(paper, entry);
+            });
             // What Paper's command argument types parse items and blocks with.
             var context = io.papermc.paper.command.brigadier.PaperCommands.class.getDeclaredField("buildContext");
             context.setAccessible(true);
@@ -56,6 +62,11 @@ public final class Game {
         } catch (Throwable t) {
             return Host.report(t);
         }
+    }
+
+    private static <T> void register(io.papermc.paper.registry.PaperRegistryAccess paper,
+            net.minecraft.core.RegistryAccess.RegistryEntry<T> entry) {
+        paper.registerReloadableRegistry(entry.key(), entry.value());
     }
 
     /** The vanilla data pack's tags for one built-in registry. */
