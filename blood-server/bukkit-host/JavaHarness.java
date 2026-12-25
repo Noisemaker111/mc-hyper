@@ -16,6 +16,8 @@ public final class JavaHarness {
 
     public static long ask(int op, int a, int b, int c, int d, int e) {
         if (op == Bridge.HIGHEST) return 64;
+        // No items lie in the harness world: every item question, the listing too, answers "none".
+        if (op == Bridge.ITEM) return -1;
         if (op == Bridge.SPAWN) return Double.doubleToRawLongBits(a == 1 ? 65 : 0);
         return op == Bridge.CHUNK ? 1 : 0;
     }

@@ -34,6 +34,7 @@ const PLUGIN_EVENT_MOVE: i32 = 32i32
 const PLUGIN_EVENT_DROP: i32 = 16384i32
 const PLUGIN_EVENT_PICKUP: i32 = 32768i32
 const PLUGIN_EVENT_ITEM_SPAWN: i32 = 65536i32
+const PLUGIN_EVENT_GAMEMODE: i32 = 131072i32
 
 /// `interact`'s answer: leave the clicked block alone, and the held item.
 const PLUGIN_DENY_BLOCK: i32 = 1i32
@@ -99,6 +100,10 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 11 => double_reply(damage_taken(slots[i].conn, std.f32.from_bits(q.d.to_u32()), q.c).to_f64()),
                 6 => slots[i].conn.game_mode.to_i64(),
                 12 => slots[i].conn.xp_level.to_i64(),
+                13 => plugin_effect(slots[i].conn, q.c),
+                14 => double_reply(slots[i].conn.saturation.to_f64()),
+                15 => double_reply(slots[i].conn.exhaustion.to_f64()),
+                16 => (if q.c.to_u64() < slots[i].conn.effects.len() { slots[i].conn.effects[q.c.to_u64()].id.to_i64() } else { -1i64 }),
                 7 => slots[i].conn.held_slot.to_i64(),
                 8 => (if slots[i].conn.sneaking { 1i64 } else { 0i64 }),
                 _ => slots[i].conn.dimension.to_i64(),
@@ -513,7 +518,8 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
 ///
 /// @derived org/bukkit/craftbukkit/CraftServer.disablePlugins
 pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    if host.plugin_vm.enabled.is_empty() { return [] }
+    // What plugins said since the last tick goes out here too.
+    if host.plugin_vm.enabled.is_empty() { return std.mem.replace(mut host.plugin_log, []) }
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "stop", "()V", [], PLUGIN_ENABLE_OPS)
     let settled = plugin_call(mut host, mut slots, "mchyper/Host", "flush", "()V", [], PLUGIN_COMMAND_OPS)
     if !settled.1.is_empty() {
@@ -529,7 +535,11 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
     plugin_act(mut host, mut slots)
     host.plugin_vm.enabled.clear()
     host.plugin_vm.events = 0i32
-    move drained.1
+    let said = std.mem.replace(mut host.plugin_log, [])
+    for line in drained.1.view_of() {
+        said.push(line.clone())
+    }
+    move said
 }
 
 /// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.
@@ -641,6 +651,7 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { st
     plugin_sync_online(mut host, mut slots)
     plugin_changed_worlds(mut host, mut slots)
     plugin_player_events(mut host, mut slots)
+    plugin_run_commands(mut host, mut slots)
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
     if ran.0 is .Some(.Int { v }) {
         host.plugin_vm.events = v
@@ -950,4 +961,34 @@ fn handle_slash_command(
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
     }
     need_vis
+}
+
+/// Effect `id` on a player as ticks above its amplifier plus one, 0 without it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getEffect
+priv fn plugin_effect(conn: ConnState, id: i32) -> i64 {
+    for e in conn.effects.view_of() {
+        if e.id == id { return e.ticks.to_i64() * 4294967296i64 + (e.amplifier + 1).to_i64() }
+    }
+    0i64
+}
+
+/// Runs the server commands plugins had players perform since the last tick.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftPlayer.performCommand
+priv fn plugin_run_commands(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let queued = std.mem.replace(mut host.plugin_vm.queued_commands, [])
+    for one in queued.view_of() {
+        let who: u64 = for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.username == one.0 { break i }
+        } else { slots.len() }
+        if who == slots.len() { continue }
+        let cfg = ServerConfig.default()
+        cfg.max_players = host.max_players
+        let (reply, _vis) = execute_admin_command(.Some(who), "/${one.1}", cfg, mut slots, mut host)
+        if reply != "" {
+            let pkt = encode_system_chat(reply)
+            send_packet(mut slots[who].conn, S2C_SYSTEM_CHAT, pkt.view_of())
+        }
+    }
 }

@@ -218,6 +218,81 @@ public abstract class WorldBase implements World {
         return getEntities().stream().filter(e -> box.contains(e.getLocation().toVector()) && (filter == null || filter.test(e))).toList();
     }
 
+    private java.util.stream.Stream<org.bukkit.entity.Player> within(double x, double y, double z, double range) {
+        return getPlayers().stream().filter(p -> p.getLocation().toVector().distanceSquared(new org.bukkit.util.Vector(x, y, z)) <= range * range);
+    }
+
+    public void playSound(Location at, org.bukkit.Sound sound, float volume, float pitch) {
+        playSound(at, sound, org.bukkit.SoundCategory.MASTER, volume, pitch);
+    }
+    public void playSound(Location at, String sound, float volume, float pitch) {
+        playSound(at, sound, org.bukkit.SoundCategory.MASTER, volume, pitch);
+    }
+    public void playSound(Location at, org.bukkit.Sound sound, org.bukkit.SoundCategory category, float volume, float pitch) {
+        playSound(at, sound.getKey().toString(), category, volume, pitch);
+    }
+    public void playSound(Location at, String sound, org.bukkit.SoundCategory category, float volume, float pitch) {
+        within(at.getX(), at.getY(), at.getZ(), 16 * Math.max(volume, 1)).forEach(p -> p.playSound(at, sound, category, volume, pitch));
+    }
+
+    public <T> void spawnParticle(org.bukkit.Particle particle, java.util.List<org.bukkit.entity.Player> receivers,
+            org.bukkit.entity.Player source, double x, double y, double z, int count, double dx, double dy, double dz,
+            double extra, T data, boolean force) {
+        var packet = new net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket(
+                org.bukkit.craftbukkit.CraftParticle.createParticleParam(particle, data), force, x, y, z,
+                (float) dx, (float) dy, (float) dz, (float) extra, count);
+        var to = receivers != null ? receivers.stream() : within(x, y, z, force ? 512 : 32);
+        to.forEach(p -> Packets.send((PlayerBase) p, packet));
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count, double dx, double dy,
+            double dz, double extra, T data, boolean force) {
+        spawnParticle(particle, null, null, x, y, z, count, dx, dy, dz, extra, data, force);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count, double dx, double dy,
+            double dz, double extra, T data) {
+        spawnParticle(particle, x, y, z, count, dx, dy, dz, extra, data, false);
+    }
+    public void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count, double dx, double dy,
+            double dz, double extra) {
+        spawnParticle(particle, x, y, z, count, dx, dy, dz, extra, null);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count, double dx, double dy,
+            double dz, T data) {
+        spawnParticle(particle, x, y, z, count, dx, dy, dz, 1, data);
+    }
+    public void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count, double dx, double dy, double dz) {
+        spawnParticle(particle, x, y, z, count, dx, dy, dz, 1, null);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count, T data) {
+        spawnParticle(particle, x, y, z, count, 0, 0, 0, 1, data);
+    }
+    public void spawnParticle(org.bukkit.Particle particle, double x, double y, double z, int count) {
+        spawnParticle(particle, x, y, z, count, 0, 0, 0, 1, null);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, Location at, int count, double dx, double dy, double dz,
+            double extra, T data, boolean force) {
+        spawnParticle(particle, at.getX(), at.getY(), at.getZ(), count, dx, dy, dz, extra, data, force);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, Location at, int count, double dx, double dy, double dz,
+            double extra, T data) {
+        spawnParticle(particle, at, count, dx, dy, dz, extra, data, false);
+    }
+    public void spawnParticle(org.bukkit.Particle particle, Location at, int count, double dx, double dy, double dz, double extra) {
+        spawnParticle(particle, at, count, dx, dy, dz, extra, null);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, Location at, int count, double dx, double dy, double dz, T data) {
+        spawnParticle(particle, at, count, dx, dy, dz, 1, data);
+    }
+    public void spawnParticle(org.bukkit.Particle particle, Location at, int count, double dx, double dy, double dz) {
+        spawnParticle(particle, at, count, dx, dy, dz, 1, null);
+    }
+    public <T> void spawnParticle(org.bukkit.Particle particle, Location at, int count, T data) {
+        spawnParticle(particle, at, count, 0, 0, 0, 1, data);
+    }
+    public void spawnParticle(org.bukkit.Particle particle, Location at, int count) {
+        spawnParticle(particle, at, count, 0, 0, 0, 1, null);
+    }
+
     public org.bukkit.entity.Item dropItem(Location at, org.bukkit.inventory.ItemStack item) {
         return Drops.drop(this, at, item, null, false);
     }

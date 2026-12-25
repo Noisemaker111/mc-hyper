@@ -182,6 +182,8 @@ public abstract class PlayerBase implements Player {
     public void resetTitle() { Packets.send(this, new net.minecraft.network.protocol.game.ClientboundClearTitlesPacket(true)); }
 
     public void sendPlayerListHeaderAndFooter(Component header, Component footer) {
+        this.header = header;
+        this.footer = footer;
         Packets.send(this, new net.minecraft.network.protocol.game.ClientboundTabListPacket(Packets.vanilla(header), Packets.vanilla(footer)));
     }
 
@@ -276,4 +278,149 @@ public abstract class PlayerBase implements Player {
 
     public boolean isOp() { return Log.ops.contains(name); }
     public void setOp(boolean value) { throw Log.missing("Player.setOp"); }
+
+    // ---- kicking, game mode, commands --------------------------------------------------
+
+    private void act(String what) {
+        Menus.tell(this, what);
+        Bridge.ask(Bridge.ACT, 0, 0, 0, 0, 0);
+    }
+
+    private static String hex(String text) { return java.util.HexFormat.of().formatHex(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+
+    public void kickPlayer(String reason) { kick(net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(reason == null ? "" : reason)); }
+    public void kick() { kick(Component.translatable("multiplayer.disconnect.kicked")); }
+    public void kick(Component reason) { kick(reason, org.bukkit.event.player.PlayerKickEvent.Cause.PLUGIN); }
+    public void kick(Component reason, org.bukkit.event.player.PlayerKickEvent.Cause cause) {
+        Component said = reason == null ? Component.translatable("multiplayer.disconnect.kicked") : reason;
+        var event = new org.bukkit.event.player.PlayerKickEvent(this, said,
+                Component.translatable("multiplayer.player.left", Component.text(name)), cause);
+        org.bukkit.Bukkit.getPluginManager().callEvent(event);
+        if (!event.isCancelled()) act("kick " + hex(net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().serialize(event.reason())));
+    }
+
+    public void setGameMode(org.bukkit.GameMode mode) {
+        if (mode == getGameMode()) return;
+        var event = new org.bukkit.event.player.PlayerGameModeChangeEvent(this, mode,
+                org.bukkit.event.player.PlayerGameModeChangeEvent.Cause.PLUGIN, null);
+        org.bukkit.Bukkit.getPluginManager().callEvent(event);
+        @SuppressWarnings("deprecation") int value = mode.getValue();
+        if (!event.isCancelled()) act("gamemode " + value);
+    }
+
+    /** A plugin's or Bukkit's command runs now; one of the server's own runs on the next tick. */
+    public boolean performCommand(String line) {
+        if (getServer().getCommandMap().getCommand(line.split(" ", 2)[0].toLowerCase(java.util.Locale.ENGLISH)) != null) return getServer().dispatchCommand(this, line);
+        act("command " + hex(line));
+        return true;
+    }
+
+    // ---- body -----------------------------------------------------------------------------
+
+    public boolean isDead() { return getHealth() <= 0; }
+    public boolean isValid() { return isOnline(); }
+    /** This server has no vehicles, and sleeping in a bed sets no spawn point. */
+    public boolean isInsideVehicle() { return false; }
+    public Location getBedSpawnLocation() { return null; }
+    public Location getRespawnLocation() { return null; }
+    public Location getPotentialBedLocation() { return null; }
+
+    private double reply(int field) { return Double.longBitsToDouble(Bridge.ask(Bridge.PLAYER, entity, field, 0, 0, 0)); }
+    public float getSaturation() { return (float) reply(14); }
+    public float getExhaustion() { return (float) reply(15); }
+    public void setSaturation(float level) { act("hunger " + level + " " + getExhaustion()); }
+    public void setExhaustion(float level) { act("hunger " + getSaturation() + " " + level); }
+
+    public void setVelocity(org.bukkit.util.Vector velocity) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(entity,
+                new net.minecraft.world.phys.Vec3(velocity.getX(), velocity.getY(), velocity.getZ())));
+    }
+
+    public org.bukkit.inventory.EntityEquipment getEquipment() {
+        return (org.bukkit.inventory.EntityEquipment) java.lang.reflect.Proxy.newProxyInstance(PlayerBase.class.getClassLoader(),
+                new Class<?>[] {org.bukkit.inventory.EntityEquipment.class}, (self, method, args) -> {
+                    if (method.getName().equals("getHolder")) return this;
+                    if (method.getName().equals("hashCode")) return entity;
+                    if (method.getName().equals("equals")) return self == args[0];
+                    if (method.getName().equals("toString")) return "CraftEntityEquipment";
+                    java.lang.reflect.Method same;
+                    try {
+                        same = org.bukkit.inventory.PlayerInventory.class.getMethod(method.getName(), method.getParameterTypes());
+                    } catch (NoSuchMethodException none) {
+                        throw Log.missing("EntityEquipment." + method.getName());
+                    }
+                    try {
+                        return same.invoke(getInventory(), args);
+                    } catch (java.lang.reflect.InvocationTargetException failed) {
+                        throw failed.getCause();
+                    }
+                });
+    }
+
+    // ---- potion effects -------------------------------------------------------------------
+
+    private static int effectId(org.bukkit.potion.PotionEffectType type) {
+        return net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT
+                .getId(org.bukkit.craftbukkit.potion.CraftPotionEffectType.bukkitToMinecraft(type));
+    }
+
+    public boolean addPotionEffect(org.bukkit.potion.PotionEffect effect) {
+        act("effect " + effectId(effect.getType()) + " " + effect.getAmplifier() + " "
+                + (effect.getDuration() < 0 ? Integer.MAX_VALUE : effect.getDuration()));
+        return true;
+    }
+    @SuppressWarnings("deprecation")
+    public boolean addPotionEffect(org.bukkit.potion.PotionEffect effect, boolean force) {
+        if (force) removePotionEffect(effect.getType());
+        return addPotionEffect(effect);
+    }
+    public boolean addPotionEffects(java.util.Collection<org.bukkit.potion.PotionEffect> effects) {
+        for (var effect : effects) addPotionEffect(effect);
+        return true;
+    }
+    public void removePotionEffect(org.bukkit.potion.PotionEffectType type) { act("uneffect " + effectId(type)); }
+    public org.bukkit.potion.PotionEffect getPotionEffect(org.bukkit.potion.PotionEffectType type) {
+        long held = Bridge.ask(Bridge.PLAYER, entity, 13, effectId(type), 0, 0);
+        if (held == 0) return null;
+        int ticks = (int) (held >>> 32);
+        return new org.bukkit.potion.PotionEffect(type, ticks == Integer.MAX_VALUE ? -1 : ticks, (int) held - 1);
+    }
+    public boolean hasPotionEffect(org.bukkit.potion.PotionEffectType type) { return getPotionEffect(type) != null; }
+    public java.util.Collection<org.bukkit.potion.PotionEffect> getActivePotionEffects() {
+        var found = new java.util.ArrayList<org.bukkit.potion.PotionEffect>();
+        for (int at = 0; ; at++) {
+            long id = Bridge.ask(Bridge.PLAYER, entity, 16, at, 0, 0);
+            if (id < 0) return found;
+            found.add(getPotionEffect(org.bukkit.craftbukkit.potion.CraftPotionEffectType.minecraftHolderToBukkit(
+                    net.minecraft.core.registries.BuiltInRegistries.MOB_EFFECT.getHolder((int) id).orElseThrow())));
+        }
+    }
+
+    // ---- what only the client sees ----------------------------------------------------
+
+    private void stop(net.minecraft.resources.ResourceLocation sound, org.bukkit.SoundCategory category) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundStopSoundPacket(sound,
+                category == null ? null : net.minecraft.sounds.SoundSource.valueOf(category.name())));
+    }
+    public void stopSound(org.bukkit.Sound sound) { stopSound(sound.getKey().toString(), null); }
+    public void stopSound(String sound) { stopSound(sound, null); }
+    public void stopSound(org.bukkit.Sound sound, org.bukkit.SoundCategory category) { stopSound(sound.getKey().toString(), category); }
+    public void stopSound(String sound, org.bukkit.SoundCategory category) { stop(net.minecraft.resources.ResourceLocation.parse(sound), category); }
+    public void stopSound(org.bukkit.SoundCategory category) { stop(null, category); }
+    public void stopAllSounds() { stop(null, null); }
+    public void hideTitle() { clearTitle(); }
+
+    public void sendBlockChange(Location at, org.bukkit.block.data.BlockData data) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()),
+                net.minecraft.world.level.block.Block.stateById(Blocks.state(data))));
+    }
+
+    private Component header = Component.empty(), footer = Component.empty();
+    public void setPlayerListHeader(String text) { setPlayerListHeaderFooter(text, null, false); }
+    public void setPlayerListFooter(String text) { setPlayerListHeaderFooter(null, text, true); }
+    private void setPlayerListHeaderFooter(String top, String bottom, boolean foot) {
+        Component part = net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(java.util.Objects.requireNonNullElse(foot ? bottom : top, ""));
+        sendPlayerListHeaderAndFooter(foot ? header : part, foot ? part : footer);
+    }
 }

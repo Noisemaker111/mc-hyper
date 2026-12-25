@@ -380,6 +380,32 @@ priv fn floor_f64_i32_cmd(v: f64) -> i32 {
 
 /// An item argument's name and what its `potion_contents` or `enchantments` component holds.
 ///
+/// `/gamemode <mode> [player]`, which plugins hear and may refuse.
+///
+/// @derived net/minecraft/server/commands/GameModeCommand.setMode
+priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], actor_idx_opt: Option<u64>) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if tokens.len() < 2u64 { return "Usage: /gamemode <survival|creative|adventure|spectator> [player]" }
+    let .Some(gm) = parse_game_mode(tokens[1u64]) else {
+        return "Unknown game mode '${tokens[1u64]}'. Use survival, creative, adventure, or spectator."
+    }
+    let target: Option<u64> = if tokens.len() >= 3u64 { find_player_slot_by_name(slots.view_of(), tokens[2u64]) } else { actor_idx_opt }
+    let .Some(who) = target else { return "Player not found (usage: /gamemode <mode> <player>)" }
+    if plugins_hear(host, PLUGIN_EVENT_GAMEMODE) && plugin_refuses_game_mode(mut host, mut slots, who, gm) { return "" }
+    set_game_mode(mut slots, who, gm)
+    "Set ${slots[who].conn.username}'s game mode to ${game_mode_name(gm)}"
+}
+
+/// Puts a player in a game mode and tells every client.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.setGameMode
+fn set_game_mode(mut slots: Vec<SessionSlot>, who: u64, gm: i32) {
+    slots[who].conn.game_mode = gm
+    let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
+    send_packet(mut slots[who].conn, S2C_GAME_EVENT, ge.view_of())
+    let info = encode_player_info_game_mode(slots[who].conn.uuid.view_of(), gm)
+    broadcast_to_all_play(mut slots, S2C_PLAYER_INFO_UPDATE, info.view_of())
+}
+
 /// @derived net/minecraft/commands/arguments/item/ItemParser
 priv fn item_argument(token: str) -> (str, ItemData) {
     let parts = token.split("[")
@@ -907,29 +933,7 @@ pub fn execute_admin_command(
             reply = "Usage: /tp <x> <y> <z> or /tp <player> <x> <y> <z>"
         }
     } else if head == "gamemode" {
-        if tokens.len() >= 2u64 {
-            if parse_game_mode(tokens[1]) is .Some(gm) {
-                let target_opt: Option<u64> = if tokens.len() >= 3u64 {
-                    find_player_slot_by_name(slots.view_of(), tokens[2])
-                } else {
-                    actor_idx_opt
-                }
-                if target_opt is .Some(tidx) {
-                    slots[tidx].conn.game_mode = gm
-                    let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
-                    send_packet(mut slots[tidx].conn, S2C_GAME_EVENT, ge.view_of())
-                    let info = encode_player_info_game_mode(slots[tidx].conn.uuid.view_of(), gm)
-                    broadcast_to_all_play(mut slots, S2C_PLAYER_INFO_UPDATE, info.view_of())
-                    reply = "Set ${slots[tidx].conn.username}'s game mode to ${game_mode_name(gm)}"
-                } else {
-                    reply = "Player not found (usage: /gamemode <mode> <player>)"
-                }
-            } else {
-                reply = "Unknown game mode '${tokens[1]}'. Use survival, creative, adventure, or spectator."
-            }
-        } else {
-            reply = "Usage: /gamemode <survival|creative|adventure|spectator> [player]"
-        }
+        reply = gamemode_command(mut host, mut slots, tokens.view_of(), actor_idx_opt)
     } else if head == "time" {
         if tokens.len() >= 3u64 && tokens[1] == "set" {
             if parse_time_value(tokens[2]) is .Some(tv) {

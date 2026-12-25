@@ -15,7 +15,7 @@ public class PluginScan {
     record Ref(int op, String owner, String name, String desc) {}
     static final class Method {
         int access;
-        boolean stub, handler;
+        boolean stub, handler, host;
         final List<Ref> calls = new ArrayList<>();
         final List<String> news = new ArrayList<>();
     }
@@ -193,6 +193,8 @@ public class PluginScan {
         broken.put(m, false);
         boolean result = false;
         for (var r : m.calls) {
+            // Our host classes are compiled against the server jar and run Minecraft's classes from it.
+            if (m.host && starts(r.owner, INTERNAL) && !server.containsKey(r.owner)) continue;
             // Only calls the method cannot avoid choosing: static, constructors, and the server singletons.
             if (r.op == 184 || r.op == 183) {
                 if (starts(r.owner, INTERNAL) && !server.containsKey(r.owner)) result = true;
@@ -311,6 +313,7 @@ public class PluginScan {
             t.host = true;
             // What Stubs.java generates for a member MC Hyper has not built.
             for (var m : t.methods.values()) {
+                m.host = true;
                 if (m.calls.size() == 1 && m.calls.get(0).owner.equals("mchyper/Log") && m.calls.get(0).name.equals("missing")) m.stub = true;
             }
             server.put(t.name, t);

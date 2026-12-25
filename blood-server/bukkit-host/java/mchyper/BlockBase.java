@@ -92,5 +92,7 @@ public abstract class BlockBase implements Block {
         return Bridge.ask(Bridge.ITEM, world.dim | (tool + 1) << 8, 13, x, y, z) != 0;
     }
 
+    public org.bukkit.Chunk getChunk() { return world.getChunkAt(x >> 4, z >> 4, false); }
+
     public String toString() { return "CraftBlock{pos=BlockPos{x=" + x + ", y=" + y + ", z=" + z + "},type=" + getType() + '}'; }
 }

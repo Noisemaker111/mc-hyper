@@ -81,7 +81,8 @@ public final class Events {
                 | (heard(org.bukkit.event.player.PlayerDropItemEvent.getHandlerList()) ? 16384 : 0)
                 | (heard(org.bukkit.event.player.PlayerPickupItemEvent.getHandlerList(),
                         org.bukkit.event.entity.EntityPickupItemEvent.getHandlerList()) ? 32768 : 0)
-                | (heard(org.bukkit.event.entity.ItemSpawnEvent.getHandlerList()) ? 65536 : 0);
+                | (heard(org.bukkit.event.entity.ItemSpawnEvent.getHandlerList()) ? 65536 : 0)
+                | (heard(org.bukkit.event.player.PlayerGameModeChangeEvent.getHandlerList()) ? 131072 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -278,6 +279,15 @@ public final class Events {
     public static void chunk(int dim, int x, int z, boolean loaded) {
         org.bukkit.Chunk chunk = Host.server.getWorlds().get(dim).getChunkAt(x, z, false);
         call(loaded ? new org.bukkit.event.world.ChunkLoadEvent(chunk, false) : new org.bukkit.event.world.ChunkUnloadEvent(chunk));
+    }
+
+    /** The server's own command changing a game mode; whether a listener cancelled it. */
+    public static boolean gameMode(String name, int mode) {
+        @SuppressWarnings("deprecation") org.bukkit.GameMode to = org.bukkit.GameMode.getByValue(mode);
+        var event = new org.bukkit.event.player.PlayerGameModeChangeEvent(player(name), to,
+                org.bukkit.event.player.PlayerGameModeChangeEvent.Cause.COMMAND, null);
+        call(event);
+        return event.isCancelled();
     }
 
     /** A player throwing a stack from their hand; whether a listener cancelled it. */

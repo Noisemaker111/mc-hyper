@@ -159,6 +159,23 @@ fn heal_player(mut conn: ConnState, amount: f32) {
     send_packet(mut conn, S2C_SET_HEALTH, hp.view_of())
 }
 
+/// Takes one effect off a player.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.removeEffect
+fn remove_effect(mut conn: ConnState, id: i32) {
+    for i in 0u64..conn.effects.len() {
+        if conn.effects[i].id != id { continue }
+        let out = std.bytes.Bytes.with_capacity(8u64)
+        write_varint(mut out, conn.entity_id)
+        write_varint(mut out, id)
+        send_packet(mut conn, S2C_REMOVE_MOB_EFFECT, out.view_of())
+        let last: u64 = conn.effects.len() - 1u64
+        conn.effects[i] = conn.effects[last]
+        let _popped = try conn.effects.pop()
+        return
+    }
+}
+
 /// Removes every effect, as milk and death do.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.removeAllEffects
