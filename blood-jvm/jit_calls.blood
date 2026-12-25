@@ -13,7 +13,9 @@ const CTX_MISS: u64 = 1u64
 const CTX_METHOD: u64 = 3u64
 const CTX_LOCALS: u64 = 4u64
 const CTX_DEPTH: u64 = 5u64
-const CTX_MAX_DEPTH: u64 = 6u64
+/// Frame records compiled code may still write. Past them it leaves, and the call is made by the interpreter, whose
+/// own limit is the one that raises `StackOverflowError` (JVMS §2.5.2).
+const CTX_ROOM: u64 = 6u64
 const CTX_LOCALS_END: u64 = 7u64
 const CTX_STACK_END: u64 = 8u64
 const CTX_LINK: u64 = 9u64
@@ -97,7 +99,7 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     out.push(1u8)
     jit_require(mut out, CC_NE, pc, epilogue)
     load64(mut out, RAX, CONTEXT, (CTX_DEPTH * 8u64).to_i32())
-    mem(mut out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_MAX_DEPTH * 8u64).to_i32())
+    mem(mut out, 0u8, true, false, 0x3bu8, RAX, CONTEXT, (CTX_ROOM * 8u64).to_i32())
     jit_require(mut out, CC_B, pc, epilogue)
     if op == 0xb6u8 || op == 0xb9u8 {
         load32(mut out, RAX, TOP, 8i32 - receiver)
