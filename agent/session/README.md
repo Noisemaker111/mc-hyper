@@ -54,4 +54,6 @@ Outcome the same, 5 of 5 kinds of work seen in Blood, and **no whole-process gai
 
 Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 of 164.3 s) and 52% of start-up (112.9 of 218.4 s), more than the server thread (40% of the session). Work moved to Blood saves about 11 s on the server thread; compiling, collecting and the drop-in's own cost take it back.
 
-**Not measured:** any client, a server on its normal threads, several players, the full pack, Windows, Fabric, Forge, other versions.
+**This replay is for the outcome, not the headline speed:** it forces one thread and a counted clock. Speed on normal threads and the real clock, with 20 players and 1,300 creatures: `bun tools/bench.ts run --no-wait --target pack:<66-mod server folder> --scenario crowd --profile [--agent build/mc-hyper.jar]`, about 3 minutes a side. First pair, 2026-12-25, one run each on a shared machine (other load 4.7 cores beside plain Java, 6.1 beside the drop-in): **6.63 -> 4.67 ticks/s, slower**. Main thread per tick 137 -> 167 ms: entity ticking 63 -> 69 (no code of ours), entity tracking 34 -> 52. All players stand near all creatures, so tracking could skip 1.3 of 32.2 million checks and the rest paid for the bookkeeping.
+
+**Not measured:** any client, the full pack (468 mods do not finish starting within 5 minutes on the shared machine), Windows, Fabric, Forge, other versions.

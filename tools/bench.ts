@@ -31,6 +31,8 @@ import { buildBase, checkIds } from "./base/build.ts";
 import { startActions, actionCosts } from "./base/actions.ts";
 
 const RUNS = join(ROOT, ".runs", "runs");
+/** Results are committed to a public repo: no home folder in them. */
+const noHome = (text: string) => text.replaceAll(process.env.HOME + "/", "~/");
 let run!: Run;
 const log = (m: string) => run.log(m);
 
@@ -489,7 +491,7 @@ async function runOnce(o: RunOpts) {
     const m = machine();
     mkdirSync(RESULTS, { recursive: true });
     const failFile = join(RESULTS, `${id}.jsonl`);
-    writeFileSync(failFile, JSON.stringify({ ...baseMeta, status: run.stopping ? "interrupted" : "failed", cause: causeOf(e), git: gitHead(), host: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, load1: m.load1 }, job: m.job, log: run.logPath, serverLog: server?.logPath ?? null }) + "\n");
+    writeFileSync(failFile, noHome(JSON.stringify({ ...baseMeta, status: run.stopping ? "interrupted" : "failed", cause: causeOf(e), git: gitHead(), host: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, load1: m.load1 }, job: m.job, log: run.logPath, serverLog: server?.logPath ?? null })) + "\n");
     log(`wrote ${failFile} (status ${run.stopping ? "interrupted" : "failed"})`);
     throw e;
   } finally {
@@ -531,7 +533,7 @@ async function runOnce(o: RunOpts) {
   mkdirSync(RESULTS, { recursive: true });
   const outFile = join(RESULTS, `${id}.jsonl`);
   const lines = [result.meta, ...result.windows.map((w: any) => ({ type: "window", ...w })), result.summary, ...(result.profile ? [result.profile] : [])];
-  writeFileSync(outFile, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  writeFileSync(outFile, noHome(lines.map((l) => JSON.stringify(l)).join("\n")) + "\n");
   log(`wrote ${outFile}`);
   printRun(outFile);
   return outFile;

@@ -68,7 +68,7 @@ export async function detachStrace(s: Server, file: string, log: (m: string) => 
 
 export async function startServer(run: Run, o: StartOpts) {
   const port = await freePort();
-  const probe = await agentJar("probe", "mchyper.probe.Probe");
+  const probe = await agentJar("server-probe", "mchyper.probe.Probe");
   if (o.prep.mods.length) {
     mkdirSync(join(o.dir, "mods"), { recursive: true });
     for (const m of o.prep.mods) { const d = join(o.dir, "mods", basename(m)); if (!existsSync(d)) { try { linkSync(m, d); } catch { cpSync(m, d); } } }

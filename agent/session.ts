@@ -21,6 +21,7 @@ import { script } from "./session/script.ts";
 
 const ROOT = resolve(import.meta.dir, ".."), HERE = join(import.meta.dir, "session"), RECORDING = join(HERE, "recording");
 const CACHE = join(homedir(), ".cache", "mc-hyper", "dropin-session"), BUILD = join(ROOT, "build", "session");
+const RUNS = join(CACHE, "runs", createHash("sha256").update(ROOT).digest("hex").slice(0, 12)); // a run wipes its folder first: two checkouts scoring at once (a builder and HQ) must not share one
 const PLAYER = "SessionPlayer", VERSION = "1.21.1";
 const sha = (b: string | Uint8Array) => createHash("sha256").update(b).digest("hex").slice(0, 16);
 const say = (m: string) => console.error(m);
@@ -63,7 +64,7 @@ function modFolder(): string {
 }
 
 function serverFolder(side: string): string {
-  const dir = join(CACHE, side), mods = modFolder(), libraries = join(mods, "..", "libraries");
+  const dir = join(RUNS, side), mods = modFolder(), libraries = join(mods, "..", "libraries");
   if (!existsSync(join(libraries, "net/neoforged/neoforge", pack().neoforge))) throw new Error(`no NeoForge ${pack().neoforge} in ${libraries}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, "mods"), { recursive: true });
@@ -86,16 +87,16 @@ const PROPERTIES = (port: number) => Object.entries({
 async function harness(): Promise<{ base: string; agent: string; java: string }> {
   const java = jdk(21), bin = join(java, ".."), libs = join(modFolder(), "..", "libraries", "org/ow2/asm");
   const asm = ["asm", "asm-tree", "asm-commons", "asm-analysis"].map((a) => { const v = readdirSync(join(libs, a)).sort((x, y) => x.localeCompare(y, "en", { numeric: true })).at(-1)!; return join(libs, a, v, `${a}-${v}.jar`); }).join(":");
-  const src = ["java/PatchBase.java", "java/SessionAgent.java", "base/java/util/SessionCore.java", "base/java/util/SessionHash.java"].map((f) => join(HERE, f));
+  const src = ["java/PatchBase.java", "java/SessionAgent.java", "java/Relocate.java", "base/java/util/SessionCore.java", "base/java/util/SessionHash.java"].map((f) => join(HERE, f));
   const dir = join(BUILD, sha(src.map((f) => readFileSync(f, "utf8")).join("\0") + java + asm)), base = join(dir, "base"), agent = join(dir, "agent.jar");
   if (!existsSync(agent)) {
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(join(dir, "classes"), { recursive: true });
-    await $`${join(bin, "javac")} -nowarn --patch-module java.base=${join(HERE, "base")} -d ${base} ${src.slice(2)}`.quiet();
-    await $`${join(bin, "javac")} -nowarn --patch-module java.base=${base} -cp ${asm} -d ${join(dir, "classes")} ${src[0]} ${src[1]}`.quiet();
+    await $`${join(bin, "javac")} -nowarn --patch-module java.base=${join(HERE, "base")} -d ${base} ${src.slice(3)}`.quiet();
+    await $`${join(bin, "javac")} -nowarn --patch-module java.base=${base} -cp ${asm} -d ${join(dir, "classes")} ${src.slice(0, 3)}`.quiet();
     await $`${java} -cp ${join(dir, "classes")}:${asm} PatchBase ${base}`.quiet();
-    writeFileSync(join(dir, "mf"), "Premain-Class: SessionAgent\nCan-Retransform-Classes: true\nCan-Set-Native-Method-Prefix: true\n");
-    await $`${join(bin, "jar")} cfm ${agent} ${join(dir, "mf")} -C ${join(dir, "classes")} .`.quiet();
+    writeFileSync(join(dir, "mf"), "Manifest-Version: 1.0\nPremain-Class: SessionAgent\nCan-Retransform-Classes: true\nCan-Set-Native-Method-Prefix: true\n");
+    await $`${java} -cp ${join(dir, "classes")}:${asm} Relocate ${agent} ${join(dir, "mf")} ${join(dir, "classes")} ${asm.split(":")}`.quiet();
   }
   return { base, agent, java };
 }
@@ -367,7 +368,7 @@ const outcome = (): Outcome => JSON.parse(gunzipSync(readFileSync(join(RECORDING
 
 /** What the drop-in says it did: a session that matches because the engine was off proves nothing. */
 interface Engine { id: string; state: string; calls: number; verified: number; mismatches: number; stockFallbacks: number }
-const engines = (side: string): Engine[] => JSON.parse(readFileSync(join(CACHE, side, "mc-hyper", "manifest.json"), "utf8")).shadow;
+const engines = (side: string): Engine[] => JSON.parse(readFileSync(join(RUNS, side, "mc-hyper", "manifest.json"), "utf8")).shadow;
 
 /** What must have run in Blood, and the library's entry point that does it. The harness counts the entries; what the drop-in says about itself scores nothing. */
 const BLOOD: Record<string, string> = { terrain: "TerrainNative.blocks", biomes: "ClimateTreeNative.search", lighting: "LightNative.increases", "packet-and-chunk-compression": "Native.compress", "packet-and-chunk-decompression": "Native.decompress" };
@@ -442,7 +443,7 @@ if (cmd === "record") {
       }
     };
     const [[plain, plainDiffers], [dropin, dropinDiffers]] = await Promise.all([side("plain"), side("dropin", jar)]);
-    s = { at: new Date().toISOString(), load: busy, plain, dropin, engines: existsSync(join(CACHE, "dropin", "mc-hyper", "manifest.json")) ? engines("dropin") : [], plainDiffers, dropinDiffers };
+    s = { at: new Date().toISOString(), load: busy, plain, dropin, engines: existsSync(join(RUNS, "dropin", "mc-hyper", "manifest.json")) ? engines("dropin") : [], plainDiffers, dropinDiffers };
     mkdirSync(join(CACHE, "scores"), { recursive: true });
     if (!broke) writeFileSync(kept, JSON.stringify(s)); // a crash may be the machine's: measure again next time
   }

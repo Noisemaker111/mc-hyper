@@ -57,6 +57,12 @@ function oomKillsIn(cg: string): number {
   return m ? Number(m[1]) : 0;
 }
 
+/** A child's scope goes when the scope this tool runs in goes: a tool killed outright (a shell's time limit) used to leave its server running for good. */
+function boundToCaller(): string[] {
+  const own = read("/proc/self/cgroup").trim().match(/user@\d+\.service\/.*\/([^/]+\.scope)$/)?.[1];
+  return own ? ["-p", `BindsTo=${own}`, "-p", `After=${own}`, "-p", "TimeoutStopSec=10"] : [];
+}
+
 export class Child {
   readonly proc: ReturnType<typeof Bun.spawn>;
   readonly pid: number;
@@ -80,7 +86,7 @@ export class Child {
     const scoped = m.systemd && (o.cpuQuotaPct || o.memoryMaxMb);
     if (scoped) this.unit = `mchyper-${name}-${run.id}`.replace(/[^A-Za-z0-9:_.\\-]/g, "-");
     const full = scoped
-      ? ["systemd-run", "--user", "--scope", "--quiet", `--unit=${this.unit}`, ...(o.cpuQuotaPct ? ["-p", `CPUQuota=${o.cpuQuotaPct}%`] : []),
+      ? ["systemd-run", "--user", "--scope", "--quiet", `--unit=${this.unit}`, ...boundToCaller(), ...(o.cpuQuotaPct ? ["-p", `CPUQuota=${o.cpuQuotaPct}%`] : []),
         ...(o.memoryMaxMb ? ["-p", `MemoryMax=${o.memoryMaxMb}M`, "-p", "MemorySwapMax=0"] : []),
         // the first line names the scope's cgroup (systemd-run moved the process there before exec), then the command
         // replaces bash with the same pid: an event to read, where asking systemctl right after spawn races registration

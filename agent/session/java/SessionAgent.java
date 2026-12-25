@@ -119,7 +119,7 @@ public final class SessionAgent implements ClassFileTransformer {
     static boolean fits(String rule, String method) { return rule.endsWith("*") || rule.endsWith("(") ? method.startsWith(rule.replace("*", "")) : method.equals(rule); }
 
     /** ASM and the launcher's own classes load before or beside the game; the drop-in's are left as shipped. */
-    static final String[] NOT_HASHED = {"org/objectweb/asm/", "cpw/mods/bootstraplauncher/", "cpw/mods/cl/", "cpw/mods/util/", "mchyper/", "SessionAgent"};
+    static final String[] NOT_HASHED = {"session/asm/", "org/objectweb/asm/", "cpw/mods/bootstraplauncher/", "cpw/mods/cl/", "cpw/mods/util/", "mchyper/", "SessionAgent"};
 
     /** These time real waits (sockets, log files), so they keep the real clock. */
     static final String[] REAL_CLOCK = {"io/netty/", "org/apache/", "com/google/", "com/electronwill/", "it/unimi/"};
