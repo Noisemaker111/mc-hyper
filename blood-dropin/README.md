@@ -1,0 +1,17 @@
+# `blood-dropin`: the engine inside the drop-in
+
+Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/README.md). Contract: [docs/bridge.md](../docs/bridge.md).
+
+| File | What it does |
+| --- | --- |
+| `noise.blood` | `PerlinNoise` octaves at many points, four at a time. **Not called by the game yet** |
+| `tracking.blood` | which entities are in a player's tracking range |
+| `compression.blood` | deflate and inflate on whole buffers |
+| `jni.blood` | the functions Java sees |
+
+```sh
+cd blood-dropin && blood check dropin_tests.blood && blood test   # check first: blood test 0.0.19 hangs on a type error
+bun agent/build.ts bench LIBRARIES REGION                         # against the real game's classes and a saved .mca
+```
+
+A batch of 5 noise points is slower in Blood than in Java (0.85x); from about 49 it is faster. Call it only with batches.

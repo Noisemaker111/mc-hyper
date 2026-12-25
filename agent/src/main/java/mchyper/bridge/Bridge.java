@@ -57,8 +57,8 @@ public final class Bridge {
         if (defined[HIDDEN.length - 1] != null) return true;
         try {
             for (int i = 0; i < HIDDEN.length; i++) {
-                String res = "/" + HIDDEN[i].replace('.', '/') + ".bin";
-                java.io.InputStream in = Bridge.class.getResourceAsStream(res);
+                String res = HIDDEN[i].replace('.', '/') + ".bin";
+                java.io.InputStream in = mchyper.agent.Resources.open(res);
                 if (in == null) {
                     // a plain build (tests compiled against classes): the class is an ordinary .class resource
                     defined[i] = Class.forName(HIDDEN[i], false, Bridge.class.getClassLoader());

@@ -1,0 +1,149 @@
+/// Batched octave noise, bit for bit what `PerlinNoise.getValue` returns for each point (read from the 1.21.1 bytecode):
+/// the same operations in the same order, never fused, four points at a time.
+namespace dropin
+
+
+/// Doubles per octave in the `octaves` table: input factor, amplitude, value factor, xo, yo, zo.
+pub const OCTAVE: u64 = 6
+
+/// The x column of the gradient table.
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.GRADIENT
+const GX: [f64; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+/// The y column.
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.GRADIENT
+const GY: [f64; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+/// The z column.
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.GRADIENT
+const GZ: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+
+/// `Mth.floor(double)`: a saturating double-to-int cast, one less when that rounded up.
+/// @derived net/minecraft/util/Mth.floor
+@inline(always) @overflow(wrap)
+priv fn floor_int(x: f64) -> i32 {
+    let i: i32 = x.to_i32()
+    if x < i.to_f64() { i - 1 } else { i }
+}
+
+/// `Mth.lfloor(double)`.
+/// @derived net/minecraft/util/Mth.lfloor
+@inline(always) @overflow(wrap)
+priv fn floor_long(x: f64) -> i64 {
+    let i: i64 = x.to_i64()
+    if x < i.to_f64() { i - 1 } else { i }
+}
+
+/// `PerlinNoise.wrap(double)`.
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.wrap
+@inline(always)
+priv fn wrap(d: f64) -> f64 {
+    d - floor_long(d / 33554432.0 + 0.5).to_f64() * 33554432.0
+}
+
+/// @derived net/minecraft/util/Mth.smoothstep
+@inline(always)
+priv fn smoothstep(t: simd<f64, 4>) -> simd<f64, 4> {
+    t * t * t * (t * (t * std.simd.f64x4.splat(6.0) - std.simd.f64x4.splat(15.0)) + std.simd.f64x4.splat(10.0))
+}
+
+/// @derived net/minecraft/util/Mth.lerp
+@inline(always)
+priv fn lerp(t: simd<f64, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    a + t * (b - a)
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.dot
+@inline(always)
+priv fn dot(h: [u64; 4], x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) -> simd<f64, 4> {
+    let gx = std.simd.f64x4.from_array([GX[h[0] & 15], GX[h[1] & 15], GX[h[2] & 15], GX[h[3] & 15]])
+    let gy = std.simd.f64x4.from_array([GY[h[0] & 15], GY[h[1] & 15], GY[h[2] & 15], GY[h[3] & 15]])
+    let gz = std.simd.f64x4.from_array([GZ[h[0] & 15], GZ[h[1] & 15], GZ[h[2] & 15], GZ[h[3] & 15]])
+    gx * x + gy * y + gz * z
+}
+
+/// Adds one octave (`amplitude * noise * valueFactor`) at four points.
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.sampleAndLerp
+@inline(always) @overflow(wrap)
+priv fn octave4(o: [f64], p: [u8], x: [f64; 4], y: [f64; 4], z: [f64; 4], sum: simd<f64, 4>) -> simd<f64, 4>
+    requires o.len() == 6 && p.len() == 256
+{
+    let f = o[0]
+    let d: [f64; 4] = [wrap(x[0] * f) + o[3], wrap(x[1] * f) + o[3], wrap(x[2] * f) + o[3], wrap(x[3] * f) + o[3]]
+    let e: [f64; 4] = [wrap(y[0] * f) + o[4], wrap(y[1] * f) + o[4], wrap(y[2] * f) + o[4], wrap(y[3] * f) + o[4]]
+    let g: [f64; 4] = [wrap(z[0] * f) + o[5], wrap(z[1] * f) + o[5], wrap(z[2] * f) + o[5], wrap(z[3] * f) + o[5]]
+    let h0: [u64; 4] = [0, 0, 0, 0]
+    let h1: [u64; 4] = [0, 0, 0, 0]
+    let h2: [u64; 4] = [0, 0, 0, 0]
+    let h3: [u64; 4] = [0, 0, 0, 0]
+    let h4: [u64; 4] = [0, 0, 0, 0]
+    let h5: [u64; 4] = [0, 0, 0, 0]
+    let h6: [u64; 4] = [0, 0, 0, 0]
+    let h7: [u64; 4] = [0, 0, 0, 0]
+    let bx: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let by: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let bz: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..4u64 {
+        let ix = floor_int(d[i])
+        let iy = floor_int(e[i])
+        let iz = floor_int(g[i])
+        bx[i] = ix.to_f64()
+        by[i] = iy.to_f64()
+        bz[i] = iz.to_f64()
+        let a: i32 = p[(ix & 255).to_u64()].to_i32()
+        let b: i32 = p[((ix + 1) & 255).to_u64()].to_i32()
+        let aa: i32 = p[((a + iy) & 255).to_u64()].to_i32()
+        let ab: i32 = p[((a + iy + 1) & 255).to_u64()].to_i32()
+        let ba: i32 = p[((b + iy) & 255).to_u64()].to_i32()
+        let bb: i32 = p[((b + iy + 1) & 255).to_u64()].to_i32()
+        h0[i] = p[((aa + iz) & 255).to_u64()].to_u64()
+        h1[i] = p[((ba + iz) & 255).to_u64()].to_u64()
+        h2[i] = p[((ab + iz) & 255).to_u64()].to_u64()
+        h3[i] = p[((bb + iz) & 255).to_u64()].to_u64()
+        h4[i] = p[((aa + iz + 1) & 255).to_u64()].to_u64()
+        h5[i] = p[((ba + iz + 1) & 255).to_u64()].to_u64()
+        h6[i] = p[((ab + iz + 1) & 255).to_u64()].to_u64()
+        h7[i] = p[((bb + iz + 1) & 255).to_u64()].to_u64()
+    }
+    let one = std.simd.f64x4.splat(1.0)
+    let fx = std.simd.f64x4.from_array(d) - std.simd.f64x4.from_array(bx)
+    let fy = std.simd.f64x4.from_array(e) - std.simd.f64x4.from_array(by)
+    let fz = std.simd.f64x4.from_array(g) - std.simd.f64x4.from_array(bz)
+    // stock samples at `fy - 0.0`, the same double
+    let gx = fx - one
+    let gy = fy - one
+    let gz = fz - one
+    let sx = smoothstep(fx)
+    let sy = smoothstep(fy)
+    let sz = smoothstep(fz)
+    let lo = lerp(sy, lerp(sx, dot(h0, fx, fy, fz), dot(h1, gx, fy, fz)), lerp(sx, dot(h2, fx, gy, fz), dot(h3, gx, gy, fz)))
+    let hi = lerp(sy, lerp(sx, dot(h4, fx, fy, gz), dot(h5, gx, fy, gz)), lerp(sx, dot(h6, fx, gy, gz), dot(h7, gx, gy, gz)))
+    sum + std.simd.f64x4.splat(o[1]) * lerp(sz, lo, hi) * std.simd.f64x4.splat(o[2])
+}
+
+/// `out[i] = PerlinNoise.getValue(xs[i], ys[i], zs[i])` over the octaves in the table (absent ones left out, as stock skips them).
+/// `scale` multiplies every coordinate first, as `NormalNoise` does for its second noise.
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.getValue
+pub fn octaves(table: [f64], perms: [u8], scale: f64, xs: [f64], ys: [f64], zs: [f64], mut out: [f64]) {
+    let n: u64 = xs.len()
+    let count: u64 = table.len() / OCTAVE
+    let i: u64 = 0
+    while i < n {
+        let x: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let y: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let z: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let left: u64 = if n - i < 4 { n - i } else { 4 }
+        for k in 0u64..left {
+            x[k] = xs[i + k] * scale
+            y[k] = ys[i + k] * scale
+            z[k] = zs[i + k] * scale
+        }
+        let sum = std.simd.f64x4.splat(0.0)
+        for o in 0u64..count {
+            sum = octave4(table[o * OCTAVE..(o + 1) * OCTAVE], perms[o * 256..(o + 1) * 256], x, y, z, sum)
+        }
+        let r = std.simd.f64x4.to_array(sum)
+        for k in 0u64..left {
+            out[i + k] = r[k]
+        }
+        i += left
+    }
+}

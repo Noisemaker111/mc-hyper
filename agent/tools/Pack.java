@@ -1,4 +1,4 @@
-// Build-time packer for mc-hyper.jar: relocates ASM to mchyper/shaded/asm in our classes and ASM's, adds resources and the agent manifest.
+// Build-time packer for the engine jar nested in mc-hyper.jar: relocates ASM to mchyper/shaded/asm in our classes and ASM's, adds resources and the Blood library.
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -21,11 +21,7 @@ public final class Pack {
         Manifest mf = new Manifest();
         Attributes at = mf.getMainAttributes();
         at.put(Attributes.Name.MANIFEST_VERSION, "1.0");
-        at.putValue("Premain-Class", "mchyper.agent.Boot");
-        at.putValue("Agent-Class", "mchyper.agent.Boot");
         at.putValue("Main-Class", "mchyper.agent.Cli");
-        at.putValue("Can-Redefine-Classes", "false");
-        at.putValue("Can-Retransform-Classes", "true"); // tracking pass 2 puts a write barrier on an already-loaded entity class
         at.putValue("Implementation-Title", "mc-hyper");
         TreeMap<String, byte[]> entries = new TreeMap<>();
         try (Stream<Path> s = Files.walk(classes)) {
@@ -43,7 +39,8 @@ public final class Pack {
             for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator)
                 entries.put(resources.relativize(p).toString().replace('\\', '/'), Files.readAllBytes(p));
         }
-        for (int i = 3; i < a.length; i++) try (JarFile lib = new JarFile(a[i])) {
+        entries.put("mchyper/native/linux-x86_64/libmchyper.so", Files.readAllBytes(Paths.get(a[3])));
+        for (int i = 4; i < a.length; i++) try (JarFile lib = new JarFile(a[i])) {
             for (JarEntry e : Collections.list(lib.entries())) {
                 String n = e.getName();
                 if (e.isDirectory() || !n.startsWith(FROM) || !n.endsWith(".class")) continue;

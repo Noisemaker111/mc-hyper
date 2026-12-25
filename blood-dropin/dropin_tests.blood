@@ -1,0 +1,45 @@
+/// The kernels against plain scalar references. The comparison with the game's own classes runs in Java: `bun agent/build.ts test`.
+namespace dropin
+
+test "track_row: vector lanes agree with the scalar test, at the boundary and with NaN" {
+    let xs: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let rs: Vec<i32> = []
+    for i in 0u64..131u64 {
+        xs.push(if i == 7 { 0.0 / 0.0 } else { i.to_f64() * 0.5 })
+        zs.push(if i % 3 == 0 { 0.0 } else { 0.0 - i.to_f64() })
+        rs.push(if i % 5 == 0 { 2147483647 } else { 30 })
+    }
+    {
+        let row: Vec<u64> = [0, 0, 0]
+        let bits = track_row(0.0, 0.0, 48, xs, zs, rs, mut row.items.slice_mut(0, row.len()))
+        let want: i64 = 0
+        for i in 0u64..131u64 {
+            let hit = in_range(0.0 - xs[i], 0.0 - zs[i], std.num.min(rs[i], 48))
+            if hit { want += 1 }
+            assert(((row[i / 64] >> (i % 64)) & 1 == 1) == hit)
+        }
+        assert(bits == want)
+    }
+}
+
+test "track_row keeps bits already set" {
+    let row: Vec<u64> = [2]
+    assert(track_row(0.0, 0.0, 1, [0.0, 900.0], [0.0, 0.0], [1, 1], mut row.items.slice_mut(0, row.len())) == 2)
+    assert(row[0] == 3)
+}
+
+test "compress and decompress round-trip, and say when the output is too small or the input is bad" {
+    let data: Vec<u8> = []
+    for i in 0u64..20000u64 { data.push(((i * i / 7) % 251).to_u8()) }
+    let packed: Vec<u8> = Vec.filled<u8>(30000, 0)
+    let n = compress(true, 6, data, mut packed.items.slice_mut(0, packed.len()))
+    assert(n > 0)
+    let back: Vec<u8> = Vec.filled<u8>(20000, 0)
+    assert(decompress(true, packed.view_of()[0..n.to_u64()], mut back.items.slice_mut(0, back.len())) == 20000)
+    assert(back == data)
+    assert(compress(true, 6, data, mut packed.items.slice_mut(0, 10)) == TOO_SMALL)
+    let short: Vec<u8> = Vec.filled<u8>(19999, 0)
+    assert(decompress(true, packed.view_of()[0..n.to_u64()], mut short.items.slice_mut(0, short.len())) == TOO_SMALL)
+    assert(decompress(true, [1, 2, 3, 4, 5, 6, 7], mut back.items.slice_mut(0, back.len())) == BAD_DATA)
+}

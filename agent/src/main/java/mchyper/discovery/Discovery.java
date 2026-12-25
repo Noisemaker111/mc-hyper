@@ -48,7 +48,7 @@ public final class Discovery {
     }
 
     public static String builtinRules() throws IOException {
-        InputStream in = Discovery.class.getResourceAsStream("/mchyper/rules.json");
+        InputStream in = mchyper.agent.Resources.open("mchyper/rules.json");
         if (in == null) throw new FileNotFoundException("mchyper/rules.json missing from the agent jar");
         try {
             ByteArrayOutputStream b = new ByteArrayOutputStream();

@@ -56,7 +56,8 @@ Builders' notes on what works and what is missing (not checked) are in [scoreboa
 | [`blood-anvil/`](blood-anvil/README.md) | `.mca` and NBT storage |
 | [`blood-worldgen/`](blood-worldgen/README.md) | World generation from Mojang data |
 | [`blood-refract/`](blood-refract/README.md) | Other client versions on the same port |
-| `crates/`, `agent/`, `native/`, `blood-spikes/`, `blood-mc-proto/` | Stopped or reference only. Add no features here |
+| [`agent/`](agent/README.md) + [`blood-dropin/`](blood-dropin/README.md) | The drop-in: one jar for an existing Java modpack that hands hot spots to Blood. Early: it boots in a 43-mod NeoForge server, with no in-game speed-up measured yet |
+| `crates/`, `native/`, `blood-spikes/`, `blood-mc-proto/` | Stopped or reference only. Add no features here |
 
 ## Real 1:1 verification standard
 

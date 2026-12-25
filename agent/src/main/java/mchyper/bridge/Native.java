@@ -1,40 +1,56 @@
-// JNI declarations for libmchyper.so, copied verbatim from docs/bridge.md (Track 2 owns the contract; cargo test compiles this block). Loading lives in NativeLib.
+// JNI declarations for libmchyper.so, the Blood engine library (blood-dropin/jni.blood). Contract: docs/bridge.md. Loading lives in NativeLib.
 package mchyper.bridge;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 
-/** Bindings to libmchyper.so. Contract, layouts and parity rules: docs/bridge.md. */
+/** Buffers cross as (address, element count) pairs; Blood sees each as a bounds-checked slice. */
 public final class Native {
     private Native() {}
 
     /** Must equal abiVersion(), or the agent keeps the server stock. */
-    public static final int ABI = 1;
+    public static final int ABI = 2;
 
-    public static final int CPU_AVX2 = 1, CPU_FMA = 2, CPU_BMI2 = 4, CPU_AVX2_ACTIVE = 0x100;
-    public static final int FORMAT_RAW = 0, FORMAT_ZLIB = 1, FORMAT_GZIP = 2;
-    public static final int ERR_BAD_DATA = -1, ERR_SHORT_OUTPUT = -2, ERR_ARGS = -3;
-    public static final int TRACK_CIRCLE = 0, TRACK_SQUARE = 1;
+    public static final int FORMAT_RAW = 0, FORMAT_ZLIB = 1;
+    public static final int ERR_BAD_DATA = -1, ERR_SHORT_OUTPUT = -2;
 
     public static native int abiVersion();
-    public static native int cpuFeatures();
-    public static native void forceScalar(boolean on);
 
-    public static native ByteBuffer allocAligned(long bytes);
-    public static native void freeAligned(ByteBuffer buf);
-    public static native long address(ByteBuffer buf);
+    public static native int compressBound(int srcLen);
+    /** Bytes written, or ERR_SHORT_OUTPUT. */
+    public static native long compress(int format, int level, long src, long srcLen, long dst, long dstCap);
+    /** Bytes written, ERR_BAD_DATA or ERR_SHORT_OUTPUT. */
+    public static native long decompress(int format, long src, long srcLen, long dst, long dstCap);
 
-    public static native long compressorNew(int level);
-    public static native void compressorFree(long compressor);
-    public static native int compressBound(long compressor, int format, int srcLen);
-    public static native int compress(long compressor, int format, long src, int srcLen, long dst, int dstCap);
-    public static native int compressArray(long compressor, int format, byte[] src, int srcOff, int srcLen, byte[] dst, int dstOff, int dstCap);
-    public static native long decompressorNew();
-    public static native void decompressorFree(long decompressor);
-    public static native int decompress(long decompressor, int format, long src, int srcLen, long dst, int dstCap);
-    public static native int decompressArray(long decompressor, int format, byte[] src, int srcOff, int srcLen, byte[] dst, int dstOff, int dstCap);
+    /** Octave noise at n points: PerlinNoise.getValue(x * scale, y * scale, z * scale), bit for bit. */
+    public static native void octaves(long table, long tableLen, long perms, long permsLen, double scale,
+        long xs, long nx, long ys, long ny, long zs, long nz, long out, long nout);
 
-    public static native long kernelContextNew();
-    public static native void kernelContextFree(long ctx);
-    public static native int aabbQuery(long ctx, int sectionFilter, long boxes, int n, int boxStride, long queries, int m, int queryStride, long offsets, long indices, int cap);
-    public static native long trackXZ(long ctx, int shape, long players, int p, int playerStride, long entities, int e, int entityStride, long seen, long out);
+    /** ORs the in-range bit of each entity into row and returns how many bits row then holds. */
+    public static native long trackRow(double px, double pz, int range,
+        long xs, long nx, long zs, long nz, long ranges, long nr, long row, long words);
+
+    private static final MethodHandle ADDRESS = addressHandle();
+
+    private static MethodHandle addressHandle() {
+        try {
+            // Java 9+: NativeAccess exported this package to the agent's module.
+            return MethodHandles.lookup().findVirtual(Class.forName("sun.nio.ch.DirectBuffer"), "address", MethodType.methodType(long.class))
+                .asType(MethodType.methodType(long.class, ByteBuffer.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** Address of a direct buffer's memory; 0 for a heap buffer. */
+    public static long address(ByteBuffer b) {
+        if (b == null || !b.isDirect()) return 0;
+        try {
+            return (long) ADDRESS.invokeExact(b);
+        } catch (Throwable t) {
+            throw new IllegalStateException(t);
+        }
+    }
 }

@@ -24,10 +24,12 @@ public final class Track {
     }
 
     static final Kernel NATIVE = new Kernel() {
-        private long ctx;
         @Override public long track(ByteBuffer players, long pa, ByteBuffer entities, long ea, int n, int stride, ByteBuffer out, long oa) {
-            if (ctx == 0) ctx = Native.kernelContextNew();
-            return Native.trackXZ(ctx, Native.TRACK_CIRCLE, pa, 1, 4, ea, n, stride, 0, oa);
+            int words = (n + 63) >>> 6;
+            for (int i = 0; i < words; i++) out.putLong(i << 3, 0L);
+            // docs/bridge.md layout: x column, z column, then the int ranges; one player in a stride of 4
+            return Native.trackRow(players.getDouble(0), players.getDouble(32), players.getInt(64),
+                ea, n, ea + 8L * stride, n, ea + 16L * stride, n, oa, words);
         }
         @Override public boolean nativeMemory() { return true; }
     };
@@ -508,7 +510,7 @@ public final class Track {
     private static void buffers(int count, Kernel k) {
         if (eb != null && count <= stride) return;
         int st = (Math.max(count, 1024) * 3 / 2 + 3) & ~3;
-        if (eb != null && k.nativeMemory()) { Native.freeAligned(eb); Native.freeAligned(ob); }
+
         if (pb == null) { pb = alloc(80, k); pa = address(pb, k); }
         eb = alloc(20L * st, k);
         ob = alloc(8L * ((st + 63) >>> 6), k);
@@ -520,7 +522,7 @@ public final class Track {
     }
 
     private static ByteBuffer alloc(long bytes, Kernel k) {
-        ByteBuffer b = k.nativeMemory() ? Native.allocAligned(bytes) : ByteBuffer.allocateDirect((int) bytes);
+        ByteBuffer b = ByteBuffer.allocateDirect((int) bytes);
         return b.order(ByteOrder.nativeOrder());
     }
 

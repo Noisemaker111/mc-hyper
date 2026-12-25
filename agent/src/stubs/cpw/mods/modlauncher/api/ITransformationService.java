@@ -1,0 +1,1 @@
+package cpw.mods.modlauncher.api; public interface ITransformationService { String name(); void initialize(IEnvironment env); void onLoad(IEnvironment env, java.util.Set<String> others); java.util.List transformers(); }

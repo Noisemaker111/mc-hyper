@@ -1,8 +1,9 @@
-// Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test]` → build/mc-hyper.jar (Java 8 bytecode, ASM shaded to mchyper.shaded.asm).
+// Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
 import { $ } from "bun";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join, relative } from "node:path";
+import { cpus, homedir, loadavg } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { jdk as javaBin } from "../tools/lib/fetch.ts";
 
 const root = join(import.meta.dir, "..");
@@ -53,7 +54,16 @@ function fresh(dir: string) {
   mkdirSync(dir, { recursive: true });
 }
 
+/** The Blood engine library (blood-dropin/), compiled for x86-64-v3 Linux. It goes inside the jar, so the drop-in is one file. */
+async function engine(): Promise<string> {
+  const lib = join(out, "libmchyper.so");
+  const blood = Bun.which("blood") ?? join(homedir(), ".blood", "bin", "blood");
+  await $`${blood} --db ${join(homedir(), ".cache", "mc-hyper", "dropin-db")} build dropin --release --emit cdylib -o ${lib}`.cwd(join(root, "blood-dropin"));
+  return lib;
+}
+
 async function build(): Promise<string> {
+  mkdirSync(out, { recursive: true });
   const asm = await dep("asm"), tree = await dep("asm-tree"), commons = await dep("asm-commons");
   const javac = join(jdk(17), "bin", "javac"), java = join(jdk(17), "bin", "java");
   const classes = join(out, "agent-classes"), tools = join(out, "agent-tools");
@@ -64,12 +74,32 @@ async function build(): Promise<string> {
   // The module-aware transformer only loads on Java 9+.
   await $`${javac} --release 9 -encoding UTF-8 -nowarn -d ${classes} -cp ${classes}:${asm}:${tree} ${javaFiles(join(agent, "src", "java9"))}`;
   await $`${javac} -encoding UTF-8 -d ${tools} -cp ${asm}:${commons} ${join(agent, "tools", "Pack.java")}`;
+  const jar = join(out, "mc-hyper-engine.jar");
+  const lib = await engine();
+  await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${join(agent, "src", "main", "resources")} ${lib} ${asm} ${tree}`;
+  await dropin(jar);
+  return jar;
+}
+
+/** build/mc-hyper.jar, the one file a player adds: loader entry points and agent manifest around the nested engine jar. */
+async function dropin(engineJar: string): Promise<string> {
+  const stubs = join(out, "launch-stubs"), classes = join(out, "launch-classes"), src = join(agent, "src");
+  fresh(stubs);
+  fresh(classes);
+  const javac = join(jdk(17), "bin", "javac");
+  await $`${javac} --release 8 -Xlint:-options -nowarn -d ${stubs} ${javaFiles(join(src, "stubs"))}`;
+  // Boot runs on Java 8 as a -javaagent; the doors that start themselves need Java 16's Unix sockets.
+  await $`${javac} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${classes} -cp ${stubs} ${join(src, "launch", "mchyper", "launch", "Boot.java")}`;
+  await $`${javac} --release 17 -encoding UTF-8 -nowarn -d ${classes} -cp ${classes}:${stubs} ${["Attach", "FabricStart", "ModLauncherStart"].map((c) => join(src, "launch", "mchyper", "launch", `${c}.java`))}`;
+  cpSync(join(src, "launch-resources"), classes, { recursive: true });
+  copyFileSync(engineJar, join(classes, "mc-hyper-engine.jar"));
+  const mf = join(out, "mc-hyper.mf");
+  writeFileSync(mf, [
+    "Premain-Class: mchyper.launch.Boot", "Agent-Class: mchyper.launch.Boot", "Can-Retransform-Classes: true",
+    "Automatic-Module-Name: mchyper.launch", "Implementation-Title: mc-hyper", "",
+  ].join("\n"));
   const jar = join(out, "mc-hyper.jar");
-  await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${join(agent, "src", "main", "resources")} ${asm} ${tree}`;
-  // The agent loads libmchyper.so from next to its jar by default, so -javaagent:build/mc-hyper.jar alone runs native.
-  const lib = join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "release", "libmchyper.so");
-  if (existsSync(lib)) copyFileSync(lib, join(out, "libmchyper.so"));
-  else console.log("no target/release/libmchyper.so (cargo build --release -p mchyper): the agent will run compression stock");
+  await $`${join(jdk(17), "bin", "jar")} --create --file ${jar} --manifest ${mf} --date=2026-01-01T00:00:00Z -C ${classes} .`;
   return jar;
 }
 
@@ -87,25 +117,41 @@ async function test(jar: string) {
   const testAgent = join(out, "test-agent.jar");
   writeFileSync(join(out, "test-agent.mf"), "Premain-Class: mchyper.test.TestAgent\nCan-Retransform-Classes: true\n");
   await $`${join(jdk(17), "bin", "jar")} cfm ${testAgent} ${join(out, "test-agent.mf")} -C ${tests} mchyper/test/TestAgent.class`;
-  // Every JVM runs the suite on the JDK-zlib reference backend, and on libmchyper.so when it is built (cargo build --release -p mchyper).
-  const lib = join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "release", "libmchyper.so");
-  const backends = existsSync(lib) ? [[], [`-Dmchyper.native=${lib}`]] : [[]];
-  if (!existsSync(lib)) console.log(`no ${relative(root, lib)}: native backend not tested`);
+  // Every JVM runs the suite on the JDK-zlib reference backend and on the Blood library.
+  const lib = join(out, "libmchyper.so");
   let failed = 0;
-  for (const f of [8, 17, 21, 25]) {
-    for (const extra of backends) {
-      const r = await $`${join(jdk(f), "bin", "java")} ${extra} -javaagent:${testAgent} -cp ${tests}:${jar} mchyper.test.TestMain ${tests}`.nothrow();
-      if (r.exitCode !== 0) failed++;
-    }
-  }
+  const runs = [8, 17, 21, 25].flatMap((f) => [[], [`-Dmchyper.native=${lib}`, ...(f > 8 ? ["--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"] : [])]].map((extra) => ({ f, extra })));
+  await Promise.all(runs.map(async ({ f, extra }) => {
+    const r = await $`${join(jdk(f), "bin", "java")} ${extra} -javaagent:${testAgent} -cp ${tests}:${jar} mchyper.test.TestMain ${tests}`.nothrow().quiet();
+    console.log(`Java ${f} ${extra.length ? "Blood" : "reference"}: ${r.exitCode === 0 ? "ok" : "FAILED"}\n${r.stdout.toString().trim().split("\n").slice(r.exitCode === 0 ? -1 : -25).join("\n")}${r.exitCode === 0 ? "" : "\n" + r.stderr.toString().slice(-2000)}`);
+    if (r.exitCode !== 0) failed++;
+  }));
   if (failed) {
     console.error(`agent tests failed on ${failed} JVM(s)`);
     process.exit(1);
   }
 }
 
+/** Times the Blood kernels against the real game's own classes. LIBRARIES is an installed NeoForge server's libraries folder, REGION a saved .mca. */
+async function bench(libraries: string, region: string) {
+  const jars = [...new Bun.Glob("**/*.jar").scanSync({ cwd: libraries, absolute: true, followSymlinks: true })];
+  const game = jars.find((j) => /-srg\.jar$/.test(j));
+  if (!game) throw new Error(`no server-*-srg.jar under ${libraries}`);
+  const classes = join(out, "bench-classes");
+  fresh(classes);
+  const cp = [classes, join(out, "agent-classes"), game, ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
+  await $`${join(jdk(21), "bin", "javac")} -nowarn -d ${classes} -cp ${cp} ${javaFiles(join(agent, "bench"))}`.quiet();
+  const java = join(jdk(21), "bin", "java"), lib = join(out, "libmchyper.so");
+  const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses
+  console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (each pair is interleaved: compare ratios, not times)`);
+  await $`${java} ${open} -cp ${cp} NoiseBench ${lib}`.cwd(out); // the game's logger writes logs/ where it runs
+  await $`${java} ${open} -cp ${cp} ZipBench ${lib} ${resolve(region)}`.cwd(out);
+}
+
 const cmd = process.argv[2] ?? "build";
-if (cmd !== "build" && cmd !== "test") throw new Error(`unknown command ${cmd}: build | test`);
+if (!["build", "test", "bench"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION`);
+if (cmd === "bench" && process.argv.length < 5) throw new Error("bench needs LIBRARIES (an installed server's libraries folder) and REGION (a .mca file)");
 const jar = await build();
 console.log(`built ${relative(root, jar)} (${statSync(jar).size} bytes)`);
 if (cmd === "test") await test(jar);
+if (cmd === "bench") await bench(process.argv[3], process.argv[4]);

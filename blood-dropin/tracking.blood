@@ -1,0 +1,42 @@
+/// Which entities are inside each player's tracking range, with stock's exact double arithmetic
+/// (`dx * dx + dz * dz <= r * r`, 1.18 and later). Rules: docs/bridge.md.
+namespace dropin
+
+/// One player's range test against one entity.
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.updatePlayer
+@inline(always)
+priv fn in_range(dx: f64, dz: f64, range: i32) -> bool {
+    let r = range.to_f64()
+    dx * dx + dz * dz <= r * r
+}
+
+/// Sets bit `i` of `row` for every entity in range and returns how many bits `row` holds. `row` starts as the seen bits, or zero.
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.updatePlayer
+pub fn track_row(px: f64, pz: f64, pr: i32, xs: [f64], zs: [f64], ranges: [i32], mut row: [u64]) -> i64 {
+    let n: u64 = xs.len()
+    let pxv = std.simd.f64x4.splat(px)
+    let pzv = std.simd.f64x4.splat(pz)
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let end: u64 = if n - i < 64 { n } else { i + 64 }
+        let word: u64 = 0
+        let j: u64 = i
+        while j + 4 <= end {
+            let dx = pxv - std.simd.f64x4.load_slice(xs, j)
+            let dz = pzv - std.simd.f64x4.load_slice(zs, j)
+            let r = std.simd.f64x4.from_array([std.num.min(ranges[j], pr).to_f64(), std.num.min(ranges[j + 1], pr).to_f64(), std.num.min(ranges[j + 2], pr).to_f64(), std.num.min(ranges[j + 3], pr).to_f64()])
+            let hit = dx * dx + dz * dz <= r * r
+            word = word | (std.simd.boolx4.bitmask(hit).to_u64() << (j - i))
+            j += 4
+        }
+        while j < end {
+            if in_range(px - xs[j], pz - zs[j], std.num.min(ranges[j], pr)) { word = word | (1u64 << (j - i)) }
+            j += 1
+        }
+        row[i / 64] = row[i / 64] | word
+        total += row[i / 64].popcount().to_i64()
+        i = end
+    }
+    total
+}

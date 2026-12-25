@@ -1,4 +1,4 @@
-// Whole-buffer zlib backends behind HyperDeflater/HyperInflater: native libdeflate (libmchyper.so), a java.util.zip reference for tests, and a fault injector.
+// Whole-buffer zlib backends behind HyperDeflater/HyperInflater: Blood's deflate (libmchyper.so), a java.util.zip reference for tests, and a fault injector.
 package mchyper.bridge;
 
 import java.util.zip.DataFormatException;
@@ -25,39 +25,57 @@ public abstract class Backend {
     public static final long BAD_DATA = -1, TOO_SMALL = -2, TRUNCATED = -3, UNSUPPORTED = -4;
 
     /**
-     * libdeflate through Track 2's JNI (docs/bridge.md). Handles are not thread-safe, so each thread keeps its own.
-     * The contract's decompress does not report consumed input; a stream counts as ending at the buffer's end only when its
-     * Adler-32 trailer is the buffer's last four bytes, otherwise the call goes to stock (which handles trailing data exactly).
+     * Blood's deflate (blood-dropin/compression.blood). Heap arrays go through one direct buffer per thread. decompress does
+     * not report consumed input; a stream counts as ending at the buffer's end only when its Adler-32 trailer is the
+     * buffer's last four bytes, otherwise the call goes to stock (which handles trailing data exactly).
      */
     static final class NativeBackend extends Backend {
-        private final ThreadLocal<long[]> compressors = new ThreadLocal<long[]>() {
-            @Override protected long[] initialValue() { return new long[10]; }
-        };
-        private final ThreadLocal<long[]> decompressor = new ThreadLocal<long[]>() {
-            @Override protected long[] initialValue() { return new long[] {Native.decompressorNew()}; }
+        /** A thread's input and output buffers with their addresses; each grows to the largest call seen. */
+        private static final class Scratch {
+            java.nio.ByteBuffer in = java.nio.ByteBuffer.allocateDirect(1 << 16), out = java.nio.ByteBuffer.allocateDirect(1 << 16);
+            long inAt = Native.address(in), outAt = Native.address(out);
+
+            void fit(int i, int o) {
+                if (in.capacity() < i) { in = java.nio.ByteBuffer.allocateDirect(grow(i)); inAt = Native.address(in); }
+                if (out.capacity() < o) { out = java.nio.ByteBuffer.allocateDirect(grow(o)); outAt = Native.address(out); }
+            }
+
+            static int grow(int n) { return n > 1 << 29 ? n : Integer.highestOneBit(n) << 1; }
+        }
+
+        private final ThreadLocal<Scratch> scratch = new ThreadLocal<Scratch>() {
+            @Override protected Scratch initialValue() { return new Scratch(); }
         };
         private final ThreadLocal<java.util.zip.Adler32> adlers = new ThreadLocal<java.util.zip.Adler32>() {
             @Override protected java.util.zip.Adler32 initialValue() { return new java.util.zip.Adler32(); }
         };
 
-        private long compressor(int level) {
-            long[] c = compressors.get();
-            if (c[level] == 0) c[level] = Native.compressorNew(level);
-            return c[level];
+        @Override public String name() { return "blood"; }
+
+        @Override public int compressBound(int len) { return Native.compressBound(len); }
+
+        // The casts keep these calls on java.nio.Buffer, which Java 8 has and Java 9's covariant overrides hide.
+        private static void put(java.nio.ByteBuffer b, byte[] a, int off, int len) {
+            ((java.nio.Buffer) b).clear();
+            b.put(a, off, len);
         }
 
-        @Override public String name() { return "native"; }
-
-        @Override public int compressBound(int len) { return Native.compressBound(compressor(6), Native.FORMAT_ZLIB, len); }
+        private static void get(java.nio.ByteBuffer b, byte[] a, int off, int len) {
+            ((java.nio.Buffer) b).clear();
+            b.get(a, off, len);
+        }
 
         @Override public int compress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap, int level) {
-            long c = compressor(level);
-            if (c == 0) return -1;
-            int n = Native.compressArray(c, Native.FORMAT_ZLIB, in, inOff, inLen, out, outOff, outCap);
-            return n > 0 ? n : -1;
+            Scratch s = scratch.get();
+            s.fit(inLen, outCap);
+            put(s.in, in, inOff, inLen);
+            int n = (int) Native.compress(Native.FORMAT_ZLIB, level, s.inAt, inLen, s.outAt, outCap);
+            if (n <= 0) return -1;
+            get(s.out, out, outOff, n);
+            return n;
         }
 
-        private static long result(int n, int inLen) {
+        private static long result(long n, int inLen) {
             if (n >= 0) return ((long) inLen << 32) | n;
             return n == Native.ERR_SHORT_OUTPUT ? TOO_SMALL : BAD_DATA;
         }
@@ -67,10 +85,13 @@ public abstract class Backend {
         }
 
         @Override public long decompress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap) {
-            long d = decompressor.get()[0];
-            if (d == 0 || inLen < 6) return BAD_DATA;
-            int n = Native.decompressArray(d, Native.FORMAT_ZLIB, in, inOff, inLen, out, outOff, outCap);
+            if (inLen < 6) return BAD_DATA;
+            Scratch s = scratch.get();
+            s.fit(inLen, outCap);
+            put(s.in, in, inOff, inLen);
+            int n = (int) Native.decompress(Native.FORMAT_ZLIB, s.inAt, inLen, s.outAt, outCap);
             if (n >= 0) {
+                get(s.out, out, outOff, n);
                 java.util.zip.Adler32 a = adlers.get();
                 a.reset();
                 a.update(out, outOff, n);
@@ -80,10 +101,8 @@ public abstract class Backend {
         }
 
         @Override public long decompressAddress(long in, int inLen, long out, int outCap) {
-            long d = decompressor.get()[0];
-            if (d == 0 || inLen < 6) return BAD_DATA;
-            int n = Native.decompress(d, Native.FORMAT_ZLIB, in, inLen, out, outCap);
-            return n >= 0 ? ((long) inLen << 32) | n : result(n, inLen);
+            if (inLen < 6) return BAD_DATA;
+            return result(Native.decompress(Native.FORMAT_ZLIB, in, inLen, out, outCap), inLen);
         }
     }
 

@@ -14,11 +14,14 @@ public final class NativeAccess {
     public static String enable(Instrumentation inst) {
         try {
             Module self = NativeAccess.class.getModule();
+            // bridge/Native reads direct buffer addresses through sun.nio.ch.DirectBuffer.
+            inst.redefineModule(Object.class.getModule(), Collections.emptySet(),
+                Collections.singletonMap("sun.nio.ch", Collections.singleton(self)), Collections.emptyMap(), Collections.emptySet(), Collections.emptyMap());
             Method impl;
             try {
                 impl = Module.class.getDeclaredMethod("implAddEnableNativeAccess");
             } catch (NoSuchMethodException e) {
-                return "not needed on this Java";
+                return "buffer addresses readable; native access needs nothing on this Java";
             }
             Module base = Object.class.getModule();
             Map<String, Set<Module>> opens = Collections.singletonMap("java.lang", Collections.singleton(self));

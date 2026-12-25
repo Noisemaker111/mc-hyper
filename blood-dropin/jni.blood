@@ -1,0 +1,35 @@
+/// What Java calls (`mchyper.bridge.Native`). Every buffer arrives as an address and a length, which Blood sees as a
+/// bounds-checked slice; no Java object crosses.
+namespace dropin
+
+pub const ABI: i32 = 2
+
+@export("Java_mchyper_bridge_Native_abiVersion")
+pub fn abi_version(env: u64, cls: u64) -> i32 { ABI }
+
+/// Upper bound on what `compress` writes for `len` input bytes (stored blocks, headers and trailer).
+@export("Java_mchyper_bridge_Native_compressBound")
+pub fn compress_bound_c(env: u64, cls: u64, len: i32) -> i32 {
+    if len < 0 || len > 2000000000 { return -3 }
+    len + (len / 8192 + 1) * 5 + 64
+}
+
+@export("Java_mchyper_bridge_Native_octaves")
+pub fn octaves_c(env: u64, cls: u64, table: [f64], perms: [u8], scale: f64, xs: [f64], ys: [f64], zs: [f64], mut out: [f64]) {
+    octaves(table, perms, scale, xs, ys, zs, mut out)
+}
+
+@export("Java_mchyper_bridge_Native_trackRow")
+pub fn track_row_c(env: u64, cls: u64, px: f64, pz: f64, pr: i32, xs: [f64], zs: [f64], ranges: [i32], mut row: [u64]) -> i64 {
+    track_row(px, pz, pr, xs, zs, ranges, mut row)
+}
+
+@export("Java_mchyper_bridge_Native_compress")
+pub fn compress_c(env: u64, cls: u64, format: i32, level: i32, input: [u8], mut out: [u8]) -> i64 {
+    compress(format == 1, level.to_u8(), input, mut out)
+}
+
+@export("Java_mchyper_bridge_Native_decompress")
+pub fn decompress_c(env: u64, cls: u64, format: i32, input: [u8], mut out: [u8]) -> i64 {
+    decompress(format == 1, input, mut out)
+}

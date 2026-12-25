@@ -20,7 +20,7 @@ import mchyper.patch.TrackSweep;
 import mchyper.patch.ZipSwap;
 
 public final class Agent {
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
 
     /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile, mapFile, mapMode = "proven";
@@ -51,6 +51,7 @@ public final class Agent {
     public static void start(String a, Instrumentation instrumentation, File jar) throws Exception {
         args = a == null ? "" : a;
         inst = instrumentation;
+        Resources.jar = jar;
         for (String kv : args.split(",")) {
             int eq = kv.indexOf('=');
             if (eq < 0) continue;
@@ -85,6 +86,7 @@ public final class Agent {
             }
             if (Bridge.defineHidden()) Bridge.configure(backend, nativePath, jar, fault, warmup, every);
             Log.info("bridge classes: " + Bridge.hiddenStatus());
+            if (!Bridge.active() && !backend.equals("off")) Log.say("ENGINE OFF, the game runs at stock speed: " + Bridge.status() + "; bridge classes " + Bridge.hiddenStatus());
             if (!track) trackStatus = "off (track=off)";
             else if (!TrackSweep.supported()) trackStatus = "off: needs Java 15+ hidden classes, this is " + System.getProperty("java.version");
             else if (!Bridge.visibleFrom(null)) trackStatus = "off: bridge classes not defined (" + Bridge.hiddenStatus() + ")";
@@ -101,6 +103,7 @@ public final class Agent {
                 trackStatus = "on: native trackXZ range mask" + (Track.pass2 ? ", pass 2 (persistent positions and watcher bits) where proved" : ", pass 1 only")
                     + (Track.fault ? "; FAULT INJECTION track (bound shrunk to a quarter)" : "") + (fault != null && fault.contains("trackpos") ? "; FAULT INJECTION trackpos (barrier drops writes)" : "");
             }
+            if (track && !tracking) Log.say("entity tracking stays stock: " + trackStatus);
             Log.info("entity tracking: " + trackStatus);
             if (mapFile != null && !mapFile.isEmpty()) {
                 try {
