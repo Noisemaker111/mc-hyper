@@ -93,6 +93,8 @@ pub struct MechanicalState {
     pub minecarts: Vec<MinecartEntity>
     pub arrows: Vec<ArrowEntity>
     pub primed_tnt: Vec<PrimedTntEntity>
+    /// Explosions that have gone off and not yet taken effect.
+    pub blasts: Vec<Blast>
     pub next_entity_id: i32
     pub hopper_transfers_total: u64
     pub piston_moves_total: u64
@@ -114,6 +116,7 @@ pub fn MechanicalState.new(seed: u64) -> MechanicalState {
         minecarts: Vec.with_capacity<MinecartEntity>(MAX_MINECARTS),
         arrows: Vec.with_capacity<ArrowEntity>(MAX_PROJECTILES),
         primed_tnt: Vec.with_capacity<PrimedTntEntity>(MAX_PRIMED_TNT),
+        blasts: [],
         next_entity_id: MECH_ENTITY_ID_BASE,
         hopper_transfers_total: 0u64,
         piston_moves_total: 0u64,
@@ -1110,31 +1113,7 @@ pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost
         }
         t.fuse_ticks -= 1i16
         if t.fuse_ticks <= 0i16 {
-            let cx: i32 = floor_f64_i32_mech(t.x)
-            let cy: i32 = floor_f64_i32_mech(t.y)
-            let cz: i32 = floor_f64_i32_mech(t.z)
-            for dy in -2i32..=2i32 {
-                for dz in -2i32..=2i32 {
-                    for dx in -2i32..=2i32 {
-                        if dx * dx + dy * dy + dz * dz > 5 {
-                            continue
-                        }
-                        let bp = mc_world.BlockPos { x: cx + dx, y: cy + dy, z: cz + dz }
-                        let bst: u16 = get_block_or_air_mech(host, bp)
-                        if !mc_world.is_air_state(bst)
-                            && bst != mc_world.BEDROCK_1211_STATE
-                            && bst != mc_world.BEDROCK_STATE
-                            && bst != mc_world.OBSIDIAN_1211_STATE
-                            && bst != mc_world.CRYING_OBSIDIAN_STATE
-                        {
-                            if (try host.set_block(bp, mc_world.AIR_STATE)) is .Ok(_) {
-                                let upd = encode_block_update(bp, 0)
-                                broadcast_to_all_play(mut slots, S2C_BLOCK_UPDATE, upd.view_of())
-                            }
-                        }
-                    }
-                }
-            }
+            host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x: t.x, y: t.y + 0.06125, z: t.z, power: 4.0f32, source: 0 })
             let rem = encode_remove_entity(t.entity_id)
             broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
             host.mech.tnt_explosions_total += 1u64
@@ -1149,4 +1128,5 @@ pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost
             host.mech.primed_tnt[ti] = t
         }
     }
+    step_explosions(mut slots, mut host)
 }

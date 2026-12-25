@@ -27,6 +27,7 @@ fn plugin_player_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs 
     plugin_mob_events(mut host, mut slots)
     plugin_chunk_events(mut host, mut slots)
     plugin_item_events(mut host, mut slots)
+    plugin_blast_events(mut host, mut slots)
     for i in 0u64..slots.len() {
         if !slots[i].active || !host.plugin_vm.online.contains(slots[i].conn.username) { continue }
         slots[i].conn.damage_heard = plugin_watches_damage(host)
@@ -141,6 +142,62 @@ priv fn plugin_held_slot(mut host: WorldHost, mut slots: Vec<SessionSlot>, i: u6
     let back = std.bytes.Bytes.with_capacity(1u64)
     back.push_byte(from.to_u8())
     send_packet(mut slots[i].conn, S2C_SET_HELD_ITEM, back.view_of())
+}
+
+/// `EntityExplodeEvent`: the listeners strike blocks from the list, change the yield or cancel it.
+///
+/// @derived org/bukkit/craftbukkit/event/CraftEventFactory.callEntityExplodeEvent
+priv fn plugin_blast_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let held = std.mem.replace(mut host.held_blasts, [])
+    for one in held.view_of() {
+        let b: Blast = one.blast
+        let listed = std.bytes.Bytes.with_capacity(one.blocks.len() * 16u64)
+        for at in one.blocks.view_of() { listed.push_str("${at.x},${at.y},${at.z};") }
+        let kind: i32 = if host.mobs.find_index_by_id(b.source) is .Some(mi) { host.mobs.mobs.view_of().kind[mi].to_i32() } else { mc_tick.MOB_KIND_CREEPER.to_i32() }
+        let text: str = listed.to_str() catch { std.Malformed { .. } => "" }
+        let args: Vec<jvm.JvmVal> = [
+            jvm.jval_int(b.source),
+            jvm.jval_int(kind),
+            jvm.jval_int(b.dim.to_i32()),
+            jvm.jval_double(b.x),
+            jvm.jval_double(b.y),
+            jvm.jval_double(b.z),
+            jvm_heap_string(mut host.plugin_vm, text),
+            jvm.jval_double(one.yield_share.to_f64()),
+        ]
+        let said: str = match plugin_fire(mut host, mut slots, "explode", "(IIIDDDLjava/lang/String;D)Ljava/lang/String;", args.view_of()) {
+            .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(host.plugin_vm, id),
+            _ => "",
+        }
+        // The yield, then the blocks still to go; nothing for a cancelled event.
+        let parts: Vec<str> = said.split(";")
+        if parts.len() == 0u64 || parts[0u64].is_empty() { continue }
+        let share: f64 = std.num.parse_f64(parts[0u64]) catch { std.Malformed { .. } => one.yield_share.to_f64() }
+        let left: Vec<mc_world.BlockPos> = []
+        for i in 1u64..parts.len() {
+            let c: Vec<str> = parts[i].split(",")
+            if c.len() != 3u64 { continue }
+            let x: i64 = std.num.parse_i64(c[0u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            let y: i64 = std.num.parse_i64(c[1u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            let z: i64 = std.num.parse_i64(c[2u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            left.push(mc_world.BlockPos { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() })
+        }
+        // The client has already been told the whole list; put back what was spared.
+        for at in one.blocks.view_of() {
+            let spared: bool = for k in left.view_of() {
+                if k.x == at.x && k.y == at.y && k.z == at.z { break false }
+            } else { true }
+            if !spared { continue }
+            let state: u16 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
+            let upd = encode_block_update(at, state.to_i32())
+            for si in 0u64..slots.len() {
+                if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.dimension == b.dim {
+                    send_packet(mut slots[si].conn, S2C_BLOCK_UPDATE, upd.view_of())
+                }
+            }
+        }
+        destroy_blown(mut slots, mut host, b, left.view_of(), share.to_f32())
+    }
 }
 
 /// `CreatureSpawnEvent`, `EntityDamageEvent` and `EntityDeathEvent` for the server's mobs, for what
@@ -321,6 +378,7 @@ fn plugin_mob(mut host: WorldHost, mut slots: Vec<SessionSlot>, q: jvm.HostReque
 fn plugin_watch(mut host: WorldHost) {
     host.mob_hits_heard = plugin_watches_damage(host)
     host.mob_spawns_heard = plugins_hear(host, PLUGIN_EVENT_SPAWN)
+    host.explosions_heard = plugins_hear(host, PLUGIN_EVENT_EXPLODE)
 }
 
 /// Writes a sign's front lines as the player typed them, after `SignChangeEvent`; a cancelled one keeps

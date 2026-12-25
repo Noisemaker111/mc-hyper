@@ -82,7 +82,8 @@ public final class Events {
                 | (heard(org.bukkit.event.player.PlayerPickupItemEvent.getHandlerList(),
                         org.bukkit.event.entity.EntityPickupItemEvent.getHandlerList()) ? 32768 : 0)
                 | (heard(org.bukkit.event.entity.ItemSpawnEvent.getHandlerList()) ? 65536 : 0)
-                | (heard(org.bukkit.event.player.PlayerGameModeChangeEvent.getHandlerList()) ? 131072 : 0);
+                | (heard(org.bukkit.event.player.PlayerGameModeChangeEvent.getHandlerList()) ? 131072 : 0)
+                | (heard(org.bukkit.event.entity.EntityExplodeEvent.getHandlerList()) ? 262144 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -230,6 +231,46 @@ public final class Events {
         });
         call(event);
         return event.isCancelled();
+    }
+
+    /**
+     * What an explosion is about to take, each block as {@code x,y,z;}. The yield and the blocks the listeners
+     * left, or empty when cancelled. {@code source} is the creeper, or 0 for TNT.
+     */
+    public static String explode(int source, int kind, int dim, double x, double y, double z, String blocks, double yield) {
+        org.bukkit.World world = Host.server.getWorlds().get(dim);
+        org.bukkit.Location at = new org.bukkit.Location(world, x, y, z);
+        List<Block> list = new ArrayList<>();
+        for (String one : blocks.split(";")) {
+            if (one.isEmpty()) continue;
+            String[] p = one.split(",");
+            list.add(world.getBlockAt(Integer.parseInt(p[0]), Integer.parseInt(p[1]), Integer.parseInt(p[2])));
+        }
+        Entity who = source == 0 ? tnt(at) : Mobs.of(source, kind);
+        var event = new org.bukkit.event.entity.EntityExplodeEvent(who, at, list, (float) yield,
+                org.bukkit.ExplosionResult.DESTROY);
+        call(event);
+        if (event.isCancelled()) return "";
+        StringBuilder left = new StringBuilder().append(event.getYield()).append(';');
+        for (Block b : event.blockList()) left.append(b.getX()).append(',').append(b.getY()).append(',').append(b.getZ()).append(';');
+        return left.toString();
+    }
+
+    /** The TNT that has just gone off: what protection plugins ask an explosion's entity. */
+    private static Entity tnt(org.bukkit.Location at) {
+        return (Entity) java.lang.reflect.Proxy.newProxyInstance(Events.class.getClassLoader(),
+                new Class<?>[] {org.bukkit.entity.TNTPrimed.class}, (self, method, args) -> switch (method.getName()) {
+                    case "getType" -> org.bukkit.entity.EntityType.TNT;
+                    case "getLocation" -> at.clone();
+                    case "getWorld" -> at.getWorld();
+                    case "getUniqueId" -> new java.util.UUID(0x4d43487970657202L, 0);
+                    case "getEntityId" -> 0;
+                    case "getSource" -> null;
+                    case "hashCode" -> 0;
+                    case "equals" -> self == args[0];
+                    case "toString" -> "CraftTNTPrimed";
+                    default -> throw Log.missing("TNTPrimed." + method.getName());
+                });
     }
 
     /** What is about to hurt a mob. The damage it takes, or -1 when cancelled. */

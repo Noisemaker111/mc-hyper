@@ -1,0 +1,267 @@
+/// Explosions as stock works them out: rays from the centre wear against each block's resistance,
+/// whatever stands in the open takes damage and a shove, and clients are told which blocks went.
+///
+/// @derived net/minecraft/world/level/Explosion
+namespace mc_proto
+
+/// @derived net/minecraft/network/protocol/game/ClientboundExplodePacket
+priv const S2C_EXPLODE: i32 = 0x20
+/// @derived net/minecraft/world/item/enchantment/Enchantments.BLAST_PROTECTION
+const ENCHANT_BLAST_PROTECTION: i32 = 3
+
+/// One explosion waiting to happen. `source` is the creeper that burst, or 0 for TNT.
+///
+/// @derived net/minecraft/world/level/Explosion
+@derive(Copy)
+pub struct Blast {
+    pub dim: u8
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub power: f32
+    pub source: i32
+}
+
+/// A blast whose blocks are still the plugins' to strike from.
+///
+/// @derived org/bukkit/event/entity/EntityExplodeEvent
+pub struct HeldBlast {
+    pub blast: Blast
+    pub blocks: Vec<mc_world.BlockPos>
+    /// The share of destroyed blocks that drop.
+    pub yield_share: f32
+}
+
+/// @derived net/minecraft/world/level/Level.getBlockState
+priv fn blast_block(host: WorldHost, dim: u8, x: f64, y: f64, z: f64) -> u16 {
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
+}
+
+/// @derived net/minecraft/util/RandomSource.nextFloat
+priv fn roll(mut r: JavaRandom) -> f32 {
+    java_next_int(mut r, 16777216).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// The blocks the rays from the centre get through, each listed once.
+///
+/// @derived net/minecraft/world/level/Explosion.explode
+priv fn blown_blocks(host: WorldHost, b: Blast, mut r: JavaRandom) -> Vec<mc_world.BlockPos> {
+    let out: Vec<mc_world.BlockPos> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0i32..16i32 {
+        for j in 0i32..16i32 {
+            for k in 0i32..16i32 {
+                if i != 0 && i != 15 && j != 0 && j != 15 && k != 0 && k != 15 { continue }
+                let dx: f64 = i.to_f64() / 15.0 * 2.0 - 1.0
+                let dy: f64 = j.to_f64() / 15.0 * 2.0 - 1.0
+                let dz: f64 = k.to_f64() / 15.0 * 2.0 - 1.0
+                let len: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                let strength: f32 = b.power * (0.7f32 + roll(mut r) * 0.6f32)
+                let x: f64 = b.x
+                let y: f64 = b.y
+                let z: f64 = b.z
+                while strength > 0.0f32 {
+                    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+                    let state: u16 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
+                    if state != mc_world.AIR_STATE {
+                        let resists: f32 = blast_resistance_1211(state)
+                        // Water and lava, on their own or in a waterlogged block, soak up 100.
+                        if (mc_world.is_lava_state(state) || (environment_facts_1211(state) & FACT_WATER) != 0u16) && resists < 100.0f32 {
+                            resists = 100.0f32
+                        }
+                        strength -= (resists + 0.3f32) * 0.3f32
+                        if strength > 0.0f32 {
+                            let key: u64 = ((at.x + 30_000_000).to_i64().to_u64() << 38u32)
+                                | ((at.z + 30_000_000).to_i64().to_u64() << 12u32) | (at.y + 2048).to_i64().to_u64()
+                            if seen.insert(key) { out.push(at) }
+                        }
+                    }
+                    x += dx / len * 0.3
+                    y += dy / len * 0.3
+                    z += dz / len * 0.3
+                    strength -= 0.22500001f32
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether nothing solid lies between a point and the centre.
+///
+/// @derived net/minecraft/world/level/BlockGetter.clip
+priv fn open_line(host: WorldHost, b: Blast, x: f64, y: f64, z: f64) -> bool {
+    let dx: f64 = b.x - x
+    let dy: f64 = b.y - y
+    let dz: f64 = b.z - z
+    let steps: i32 = floor_f64_i32(std.f64.sqrt(dx * dx + dy * dy + dz * dz) * 4.0) + 1
+    for s in 0i32..steps {
+        let t: f64 = s.to_f64() / steps.to_f64()
+        if !mc_world.is_passable_state(blast_block(host, b.dim, x + dx * t, y + dy * t, z + dz * t)) { return false }
+    }
+    true
+}
+
+/// The share of a body the blast can see.
+///
+/// @derived net/minecraft/world/level/Explosion.getSeenPercent
+priv fn exposure(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, height: f64) -> f32 {
+    let sx: f64 = 1.0 / (width * 2.0 + 1.0)
+    let sy: f64 = 1.0 / (height * 2.0 + 1.0)
+    let shift: f64 = (1.0 - floor_f64_i32(1.0 / sx).to_f64() * sx) / 2.0
+    let hit: i32 = 0
+    let total: i32 = 0
+    let u: f64 = 0.0
+    while u <= 1.0 {
+        let v: f64 = 0.0
+        while v <= 1.0 {
+            let w: f64 = 0.0
+            while w <= 1.0 {
+                if open_line(host, b, x - width / 2.0 + width * u + shift, y + height * v, z - width / 2.0 + width * w + shift) { hit += 1 }
+                total += 1
+                w += sx
+            }
+            v += sy
+        }
+        u += sx
+    }
+    if total == 0 { 0.0f32 } else { hit.to_f32() / total.to_f32() }
+}
+
+/// What a blast does to a body: the damage, and the shove along each axis.
+///
+/// @derived net/minecraft/world/level/Explosion.explode
+priv fn felt(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, height: f64) -> Option<(f32, f64, f64, f64)> {
+    let reach: f64 = b.power.to_f64() * 2.0
+    let fx: f64 = x - b.x
+    let fy: f64 = y - b.y
+    let fz: f64 = z - b.z
+    let far: f64 = std.f64.sqrt(fx * fx + fy * fy + fz * fz) / reach
+    if far > 1.0 { return .None }
+    let ey: f64 = y + height * 0.85 - b.y
+    let len: f64 = std.f64.sqrt(fx * fx + ey * ey + fz * fz)
+    if len == 0.0 { return .None }
+    let impact: f64 = (1.0 - far) * exposure(host, b, x, y, z, width, height).to_f64()
+    let damage: f32 = floor_f64_i32((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0).to_f32()
+    .Some((damage, fx / len * impact, ey / len * impact, fz / len * impact))
+}
+
+/// Damages and shoves mobs and players, and tells each player what blew up.
+///
+/// @derived net/minecraft/world/level/Explosion.finalizeExplosion
+priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast, blocks: [mc_world.BlockPos], decays: bool) {
+    let n: u64 = if b.dim == DIM_OVERWORLD { host.mobs.len() } else { 0u64 }
+    for mi in 0u64..n {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 || mv.id[mi] == b.source { continue }
+        let eid: i32 = mv.id[mi]
+        let x: f64 = mv.x[mi]
+        let y: f64 = mv.y[mi]
+        let z: f64 = mv.z[mi]
+        let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, 0.6, 1.8) else { continue }
+        hurt_mob(mut slots, mut host, mi, eid, damage, kx, ky, kz, DAMAGE_TYPE_EXPLOSION, b.source, b.source, 0.0f32, .None)
+    }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != b.dim { continue }
+        let kx: f64 = 0.0
+        let ky: f64 = 0.0
+        let kz: f64 = 0.0
+        let mode: i32 = slots[si].conn.game_mode
+        if mode != 3 && !slots[si].conn.is_dead
+            && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, 1.8) is .Some((damage, sx, sy, sz)) {
+            let guard: i32 = 0
+            for piece in slots[si].conn.armor.view_of() {
+                if !piece.is_empty() { guard = std.num.max(guard, enchant_level(piece.data, ENCHANT_BLAST_PROTECTION)) }
+            }
+            let kept: f64 = std.num.max(0i32, 100i32 - guard * 15i32).to_f64() / 100.0
+            // A creative player is shoved unless flying, and never hurt.
+            if mode != 1 || !slots[si].conn.flying {
+                kx = sx * kept
+                ky = sy * kept
+                kz = sz * kept
+            }
+            if b.source != 0 {
+                let hard: f32 = scaled_damage(host.rules.difficulty, damage)
+                if !shield_stops(mut slots, si, b.x, b.z, hard, host.books) {
+                    let _died: bool = apply_damage_to_player(mut slots, si, hard, DAMAGE_TYPE_EXPLOSION, b.source, "was blown up by Creeper")
+                }
+            } else if !shield_stops(mut slots, si, b.x, b.z, damage, host.books) {
+                let _died: bool = apply_damage_to_player(mut slots, si, damage, DAMAGE_TYPE_EXPLOSION, 0, "blew up")
+            }
+        }
+        let pkt = encode_explosion(b, blocks, decays, kx.to_f32(), ky.to_f32(), kz.to_f32())
+        send_packet(mut slots[si].conn, S2C_EXPLODE, pkt.view_of())
+    }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundExplodePacket.write
+priv fn encode_explosion(b: Blast, blocks: [mc_world.BlockPos], decays: bool, kx: f32, ky: f32, kz: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + blocks.len() * 3u64)
+    write_f64_be(mut out, b.x)
+    write_f64_be(mut out, b.y)
+    write_f64_be(mut out, b.z)
+    write_f32_be(mut out, b.power)
+    write_varint(mut out, blocks.len().to_i64().to_i32())
+    for at in blocks {
+        for off in [at.x - floor_f64_i32(b.x), at.y - floor_f64_i32(b.y), at.z - floor_f64_i32(b.z)] {
+            out.push_byte((if off < 0 { off + 256 } else { off }).to_u32().to_u8())
+        }
+    }
+    write_f32_be(mut out, kx)
+    write_f32_be(mut out, ky)
+    write_f32_be(mut out, kz)
+    write_varint(mut out, if decays { 2 } else { 1 })
+    write_varint(mut out, PARTICLE_EXPLOSION)
+    write_varint(mut out, PARTICLE_EXPLOSION_EMITTER)
+    write_varint(mut out, SOUND_GENERIC_EXPLODE + 1)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Takes the blocks out: TNT is lit, containers spill, and the yield's share of the rest drops.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.onExplosionHit
+pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast, blocks: [mc_world.BlockPos], yield_share: f32) {
+    let r = JavaRandom.new(floor_f64_i32(b.x) * 31 + floor_f64_i32(b.z) + host.world_age.to_u64().to_u32().to_i32())
+    let gone: Vec<mc_world.BlockPos> = []
+    for at in blocks {
+        let state: u16 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
+        if state == mc_world.AIR_STATE { continue }
+        if mc_world.is_tnt_state(state) && b.dim == DIM_OVERWORLD {
+            let lit: u64 = host.mech.primed_tnt.len()
+            prime_burnt_tnt(mut slots, mut host, at)
+            if host.mech.primed_tnt.len() > lit { host.mech.primed_tnt[lit].fuse_ticks = (10 + java_next_int(mut r, 20)).to_u32().to_u16().to_i16() }
+        } else {
+            if host.rules.is_on("doTileDrops") && roll(mut r) < yield_share && block_state_to_drop_item(state) is .Some(item) {
+                host.drops.spawn(item, 1, at.x.to_f64() + 0.5, at.y.to_f64() + 0.35, at.z.to_f64() + 0.5)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
+            }
+            drop_block_contents(mut slots, mut host, b.dim, at)
+        }
+        let set = try host.set_block_in_dim(b.dim, at, mc_world.AIR_STATE)
+        if set is .Ok(_) { gone.push(at) }
+    }
+    settle_and_announce(mut slots, mut host, b.dim, gone.view_of())
+}
+
+/// Works out each queued blast, hurts what it reaches, and takes its blocks or leaves them to the
+/// plugins.
+///
+/// @derived net/minecraft/server/level/ServerLevel.explode
+pub fn step_explosions(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let due: Vec<Blast> = std.mem.replace(mut host.mech.blasts, [])
+    for b in due.view_of() {
+        let r = JavaRandom.new(floor_f64_i32(b.x * 16.0) + floor_f64_i32(b.z * 16.0) * 31 + host.world_age.to_u64().to_u32().to_i32())
+        // A creeper spares the ground with `mobGriefing` off; decay leaves one block in `power`.
+        let spares: bool = b.source != 0 && !host.rules.is_on("mobGriefing")
+        let decays: bool = host.rules.is_on(if b.source != 0 { "mobExplosionDropDecay" } else { "tntExplosionDropDecay" })
+        let blocks: Vec<mc_world.BlockPos> = if spares { [] } else { blown_blocks(host, b, mut r) }
+        let share: f32 = if decays { 1.0f32 / b.power } else { 1.0f32 }
+        blast_bodies(mut slots, mut host, b, blocks.view_of(), decays)
+        if host.explosions_heard {
+            host.held_blasts.push(HeldBlast { blast: b, blocks: move blocks, yield_share: share })
+        } else {
+            destroy_blown(mut slots, mut host, b, blocks.view_of(), share)
+        }
+    }
+}
