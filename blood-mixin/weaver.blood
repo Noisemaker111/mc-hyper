@@ -31,6 +31,7 @@ pub struct WeaveStats {
     pub mixins_applied: u64
     /// One line per injector that was not woven: its kind, and what it asked for.
     pub missed: Vec<str>
+    pub sugar: SugarState
     pub accessors_woven: u64
     pub invokers_woven: u64
     pub overwrites_woven: u64
@@ -73,6 +74,7 @@ pub fn empty_weave_stats() -> WeaveStats {
         methods_widened: 0u64,
         mixins_applied: 0u64,
         missed: [],
+        sugar: SugarState {},
         accessors_woven: 0u64,
         invokers_woven: 0u64,
         overwrites_woven: 0u64,
@@ -1005,7 +1007,8 @@ pub fn remap_code_attr(
             }
         } else if is_cp16_op(op) {
             let old_ci = read_be_u16(old_bc, pc + 1u64)
-            let new_ci = import_cp_entry(src_cf, mut dst_cf, old_ci, mixin_name, target_name)?
+            let above: Option<u16> = if op == 0xb7u8 { super_call(src_cf, mut dst_cf, old_ci)? } else { .None }
+            let new_ci = if above is .Some(ci) { ci } else { import_cp_entry(src_cf, mut dst_cf, old_ci, mixin_name, target_name)? }
             out.push(op)
             out.push(((new_ci >> 8u16) & 0xffu16).to_u8())
             out.push((new_ci & 0xffu16).to_u8())
@@ -1198,6 +1201,8 @@ priv struct BytecodePatch {
     pc: u64
     replace_len: u64
     stub: Vec<u8>
+    /// The stub ends the instruction before `pc`: a branch to `pc` lands past it.
+    after: bool = false
 }
 
 /// Apply ordered insertions (`replace_len == 0`) and instruction replacements (`replace_len > 0`)
@@ -1218,8 +1223,10 @@ priv fn apply_bytecode_patches(
     let old_bc = old_code.bytecode.view_of()
     let old_len = old_bc.len()
     let pc_map: Vec<u64> = Vec.with_capacity(old_len + 1u64)
+    let starts: Vec<u64> = Vec.with_capacity(old_len + 1u64)
     for _ in 0u64..old_len + 1u64 {
         pc_map.push(0u64)
+        starts.push(0u64)
     }
 
     let out: Vec<u8> = Vec.with_capacity(old_len + 64u64)
@@ -1227,13 +1234,17 @@ priv fn apply_bytecode_patches(
 
     let pc: u64 = 0u64
     while pc < old_len {
+        set_u64(mut starts, pc, out.len())
+        for p in patches_in {
+            if p.after && p.pc == pc { for b in p.stub.view_of() { out.push(b) } }
+        }
         let entry_new_pc = out.len()
         set_u64(mut pc_map, pc, entry_new_pc)
 
         let replaced_len: u64 = 0u64
         for pi in 0u64..patches_in.len() {
             let p = patches_in[pi]
-            if p.pc == pc {
+            if p.pc == pc && !p.after {
                 for b in p.stub.view_of() {
                     out.push(b)
                 }
@@ -1245,10 +1256,12 @@ priv fn apply_bytecode_patches(
 
         let ilen = instr_len(old_bc, pc)?
         if replaced_len > 0u64 {
+            note_replaced(mut target_cf, old_bc, pc, out.slice(entry_new_pc, out.len()))?
             let step = if replaced_len > ilen { replaced_len } else { ilen }
             let end_r = if pc + step <= old_len { pc + step } else { old_len }
             for k in 1u64..(end_r - pc) {
                 set_u64(mut pc_map, pc + k, out.len())
+                set_u64(mut starts, pc + k, out.len())
             }
             pc = end_r
             continue
@@ -1352,7 +1365,7 @@ priv fn apply_bytecode_patches(
     let new_attrs: Vec<RawAttr> = []
     for a in old_code.attrs.view_of() {
         if a.name == "LocalVariableTable" {
-            new_attrs.push(RawAttr { name_index: a.name_index, name: a.name.clone(), data: relocate_local_table(a.data.view_of(), pmap) })
+            new_attrs.push(RawAttr { name_index: a.name_index, name: a.name.clone(), data: relocate_local_table(a.data.view_of(), pmap, starts.view_of()) })
         }
         if a.name == "StackMapTable" {
             let rel = relocate_stack_map_table_shift(a.data.view_of(), pmap, .None)?
@@ -1754,7 +1767,7 @@ priv fn parse_local_variable_table(code: CodeAttr, cp: [CpEntry]) -> Vec<LvtEntr
 
 priv fn find_local_param_spec(local_params: [LocalParamSpec], param_index: u64) -> Option<u64> {
     for i in 0u64..local_params.len() {
-        if local_params[i].param_index == param_index && local_params[i].is_local {
+        if local_params[i].param_index == param_index && (local_params[i].is_local || !local_params[i].share.is_empty()) {
             return .Some(i)
         }
     }
@@ -1776,6 +1789,7 @@ priv fn resolve_local_slot(
     lp_opt: Option<LocalParamSpec>,
     fallback_ord: i32,
 ) -> Option<u16> fails { WeaveError } {
+    let scope_pc = last_scope_pc(cur_code, splice_pc)
     let min_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
     let param_end_slot: u16 = min_slot + target_sig.param_slots
 
@@ -1803,7 +1817,7 @@ priv fn resolve_local_slot(
             pslot += type_slots(p)
         }
         for e in lvt {
-            if e.slot == target_slot && e.start_pc <= splice_pc && splice_pc < e.end_pc {
+            if e.slot == target_slot && e.start_pc <= splice_pc && scope_pc < e.end_pc {
                 let ety = parse_field_type(e.desc)?
                 if jvm_types_equal(ety, want_ty) {
                     return .Some(target_slot)
@@ -1822,7 +1836,7 @@ priv fn resolve_local_slot(
     if lp_opt is .Some(lp) {
         if !lp.names.is_empty() {
             for e in lvt {
-                if e.slot >= min_slot && e.start_pc <= splice_pc && splice_pc < e.end_pc {
+                if e.slot >= min_slot && e.start_pc <= splice_pc && scope_pc < e.end_pc {
                     if lp.names.contains(e.name) {
                         let ety = parse_field_type(e.desc)?
                         if jvm_types_equal(ety, want_ty) {
@@ -1841,7 +1855,7 @@ priv fn resolve_local_slot(
         for e in lvt {
             if e.slot < min_slot { continue }
             if skip_params && e.slot < param_end_slot { continue }
-            if e.start_pc <= splice_pc && splice_pc < e.end_pc {
+            if e.start_pc <= splice_pc && scope_pc < e.end_pc {
                 let ety = parse_field_type(e.desc)?
                 if jvm_types_equal(ety, want_ty) && !matched_slots.contains(e.slot) {
                     matched_slots.push(e.slot)
@@ -1905,6 +1919,13 @@ priv fn resolve_local_slot(
     .None
 }
 
+/// No value was found for a handler's argument: pass zero or null, and say so.
+/// @derived none
+priv fn pass_nothing(mut bc: Vec<u8>, ty: JvmType, handler: str, param: u64, mut stats: WeaveStats) {
+    stats.missed.push("argument without a value, default passed: $handler argument $param")
+    emit_default_val(mut bc, ty)
+}
+
 /// Emit bytecode loading trailing handler parameters (`hsig.params[start_idx..]`),
 /// supporting `@Local` sugar, target method parameter capture, and verifier-safe defaults.
 priv fn emit_extra_handler_params(
@@ -1927,22 +1948,15 @@ priv fn emit_extra_handler_params(
         let hp = hsig.params.view_of()[pi]
         if find_local_param_spec(local_params, pi) is .Some(lpi) {
             let lp = local_params[lpi]
-            let lp_copy = LocalParamSpec {
-                param_index: lp.param_index,
-                is_local: lp.is_local,
-                ordinal: lp.ordinal,
-                index: lp.index,
-                args_only: lp.args_only,
-                names: [],
-            }
-            for nm in lp.names.view_of() { lp_copy.names.push(nm.clone()) }
-            if takes_local_ref(hsig) { stats.missed.push("@Local ref passed as null") }
-            if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(move lp_copy), 0i32)? is .Some(slot) {
+            if emit_ref_param(mut target_cf, mut bc, cur_code, lvt, target_is_static, target_sig, splice_pc, hp, lp, mut stats)? is .Some(found) {
+                if !found {
+                                        pass_nothing(mut bc, hp, target_cf.this_name, pi, mut stats)
+                }
+            } else if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(clone_local_param(lp)), 0i32)? is .Some(slot) {
                 emit_load(mut bc, hp, slot)
                 stats.locals_captured += 1u64
             } else {
-                stats.missed.push("@Local not found, default passed")
-                emit_default_val(mut bc, hp)
+                                pass_nothing(mut bc, hp, target_cf.this_name, pi, mut stats)
             }
         } else if t_cursor < target_sig.params.len() {
             let tp = target_sig.params.view_of()[t_cursor]
@@ -1950,12 +1964,12 @@ priv fn emit_extra_handler_params(
                 emit_load(mut bc, tp, t_slot)
                 emit_checkcast_if_needed(mut target_cf, mut bc, tp, hp)?
             } else {
-                emit_default_val(mut bc, hp)
+                pass_nothing(mut bc, hp, target_cf.this_name, pi, mut stats)
             }
             t_slot += type_slots(tp)
             t_cursor += 1u64
         } else {
-            emit_default_val(mut bc, hp)
+            pass_nothing(mut bc, hp, target_cf.this_name, pi, mut stats)
         }
         pi += 1u64
     }
@@ -2348,20 +2362,15 @@ priv fn build_inject_stub(
         let hp = hsig.params.view_of()[pi]
         if find_local_param_spec(local_params, pi) is .Some(lpi) {
             let lp = local_params[lpi]
-            let lp_copy = LocalParamSpec {
-                param_index: lp.param_index,
-                is_local: lp.is_local,
-                ordinal: lp.ordinal,
-                index: lp.index,
-                args_only: lp.args_only,
-                names: [],
-            }
-            for nm in lp.names.view_of() { lp_copy.names.push(nm.clone()) }
-            if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(move lp_copy), 0i32)? is .Some(slot) {
+            if emit_ref_param(mut target_cf, mut bc, cur_code, lvt, target_is_static, target_sig, splice_pc, hp, lp, mut stats)? is .Some(found) {
+                if !found {
+                    pass_nothing(mut bc, hp, "$target_name: ${handler_name}", pi, mut stats)
+                }
+            } else if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(clone_local_param(lp)), 0i32)? is .Some(slot) {
                 emit_load(mut bc, hp, slot)
                 stats.locals_captured += 1u64
             } else {
-                emit_default_val(mut bc, hp)
+                pass_nothing(mut bc, hp, "$target_name: ${handler_name}", pi, mut stats)
             }
         } else if !passed_ci && t_cursor < target_sig.params.len() {
             let tp = target_sig.params.view_of()[t_cursor]
@@ -2369,20 +2378,25 @@ priv fn build_inject_stub(
                 emit_load(mut bc, tp, t_slot)
                 emit_checkcast_if_needed(mut target_cf, mut bc, tp, hp)?
             } else {
-                emit_default_val(mut bc, hp)
+                pass_nothing(mut bc, hp, "$target_name: ${handler_name}", pi, mut stats)
             }
             t_slot += type_slots(tp)
             t_cursor += 1u64
         } else if local_capture || passed_ci {
-            if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .None, capture_ord)? is .Some(slot) {
+            let slot_found = if lvt.is_empty() {
+                resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .None, capture_ord)?
+            } else {
+                captured_local(mut target_cf, lvt, cur_code, target_is_static, target_sig, splice_pc, capture_ord, hp)?
+            }
+            if slot_found is .Some(slot) {
                 emit_load(mut bc, hp, slot)
                 stats.locals_captured += 1u64
             } else {
-                emit_default_val(mut bc, hp)
+                pass_nothing(mut bc, hp, "$target_name: ${handler_name}", pi, mut stats)
             }
             capture_ord += 1i32
         } else {
-            emit_default_val(mut bc, hp)
+            pass_nothing(mut bc, hp, "$target_name: ${handler_name}", pi, mut stats)
         }
     }
 
@@ -2649,12 +2663,15 @@ priv fn weave_inject(
                 } else if at.value == "INVOKE" || at.value == "INVOKE_ASSIGN" || at.value == "NEW" || at.value == "CONSTANT" || at.value == "JUMP" || at.value == "INVOKE_STRING" {
                     let splices = call_splice_pcs(target_cf, cur_code.bytecode.view_of(), at)?
                     for splice_at in splices.view_of() {
-                        let splice_pc: u64 = splice_at
+                        let placed = shifted(cur_code, lvt.view_of(), at, splice_at)?
+                        let splice_pc: u64 = placed.0
+                        let after = placed.1
                         if splice_pc < cur_code.bytecode.len() {
+                            let here = locals_after(lvt.view_of(), if after { splice_pc } else { 0u64 })
                             let built = build_inject_stub(
                                 mut target_cf,
                                 cur_code,
-                                lvt.view_of(),
+                                here.view_of(),
                                 splice_pc,
                                 tm_name,
                                 tm_is_static,
@@ -2675,19 +2692,23 @@ priv fn weave_inject(
                                 pc: splice_pc,
                                 replace_len: 0u64,
                                 stub: move built.0,
+                                after,
                             })
                             stats.injects_invoke_woven += 1u64
                         }
                     }
                 } else if at.value == "FIELD" {
-                    let sites = find_field_sites(target_cf, cur_code.bytecode.view_of(), at)?
+                    let sites = find_member_sites(target_cf, cur_code.bytecode.view_of(), at, true, true)?
                     for site in sites.view_of() {
-                        let splice_pc = if at.shift == "AFTER" { site.pc + site.ilen } else { site.pc }
+                        let placed = shifted(cur_code, lvt.view_of(), at, if at.shift == "AFTER" { site.pc + site.ilen } else { site.pc })?
+                        let splice_pc = placed.0
+                        let after = placed.1
                         if splice_pc < cur_code.bytecode.len() {
+                            let here = locals_after(lvt.view_of(), if after { splice_pc } else { 0u64 })
                             let built = build_inject_stub(
                                 mut target_cf,
                                 cur_code,
-                                lvt.view_of(),
+                                here.view_of(),
                                 splice_pc,
                                 tm_name,
                                 tm_is_static,
@@ -2708,6 +2729,7 @@ priv fn weave_inject(
                                 pc: splice_pc,
                                 replace_len: 0u64,
                                 stub: move built.0,
+                                after,
                             })
                             stats.injects_field_woven += 1u64
                         }
@@ -2881,10 +2903,6 @@ priv fn weave_redirect(
                     // Verify handler parameter count matches stack_args (or stack_args + target params)
                     if hsig.params.len() < stack_args.len() { continue }
                     if !jvm_types_equal(hsig.ret, csig.ret) { continue }
-                    if takes_local_ref(hsig) {
-                        stats.missed.push("redirect @Local ref")
-                        continue
-                    }
 
                     if !handler_added {
                         let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
@@ -2924,10 +2942,6 @@ priv fn weave_redirect(
                     for p in csig.params.view_of() { stack_args.push(clone_jvm_type(p)) }
                     let hsig = parse_method_descriptor(handler_desc)?
                     if hsig.params.len() < stack_args.len() || !(hsig.ret is .Ref { .. }) { continue }
-                    if takes_local_ref(hsig) {
-                        stats.missed.push("redirect @Local ref")
-                        continue
-                    }
                     if !handler_added {
                         let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
                         let hflags: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
@@ -2971,10 +2985,6 @@ priv fn weave_redirect(
                     let hsig = parse_method_descriptor(handler_desc)?
                     if hsig.params.len() < stack_args.len() { continue }
                     if !jvm_types_equal(hsig.ret, expect_ret) { continue }
-                    if takes_local_ref(hsig) {
-                        stats.missed.push("redirect @Local ref")
-                        continue
-                    }
 
                     if !handler_added {
                         let remapped_handler = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
@@ -3392,12 +3402,14 @@ priv fn weave_modify_variable(
                 // Any other point: the variable of the handler's type that is live there.
                 for spc in variable_pcs(target_cf, bc_v, spec.at)?.view_of() {
                     if spc >= bc_v.len() { continue }
-                    if variable_at(lvt.view_of(), tm_is_static, target_sig, var_ty, spc, spec.index, spec.ordinal, spec.args_only)? is .Some(slot) {
+                    let here = locals_after(lvt.view_of(), if splices_after(spec.at) { spc } else { 0u64 })
+                    if variable_at(here.view_of(), tm_is_static, target_sig, var_ty, spc, spec.index, spec.ordinal, spec.args_only)? is .Some(slot) {
                         splice_targets.push((spc, slot))
                     }
                 }
             }
 
+            if spec.at.shift == "BY" { stats.missed.push("modify_variable: shift BY ignored") }
             if splice_targets.is_empty() { stats.missed.push("modify_variable: no local of the type at ${spec.at.value}") }
             let patches: Vec<BytecodePatch> = []
             let max_extra_stack: u16 = 0u16
@@ -3428,6 +3440,7 @@ priv fn weave_modify_variable(
                     pc: st.0,
                     replace_len: 0u64,
                     stub: move built.0,
+                    after: splices_after(spec.at),
                 })
                 stats.modify_vars_woven += 1u64
             }
@@ -4015,6 +4028,7 @@ priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSi
                 owner: s.owner.clone(),
                 name: "<init>",
                 desc: s.desc.clone(),
+                taken: false,
             })
         }
     }
@@ -4357,50 +4371,40 @@ priv fn weave_modify_expression_value(
 
             for at in spec.at_points.view_of() {
                 if at.value == "INVOKE" {
-                    let sites = find_invoke_sites(target_cf, bc_v, at)?
+                    let sites = find_member_sites(target_cf, bc_v, at, false, true)?
                     for site in sites.view_of() {
                         let csig = parse_method_descriptor(site.desc)?
                         if csig.ret is .Void || !jvm_types_ref_compat(csig.ret, p0) { continue }
                         let splice_pc = site.pc + site.ilen
                         if splice_pc >= bc_v.len() { continue }
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         let built = build_modify_expr_stub(
-                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            mut target_cf, cur_code, locals_after(lvt.view_of(), splice_pc).view_of(), splice_pc,
                             tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
                             spec.local_params.view_of(), csig.ret, cur_code.max_locals, mut stats,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
-                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0 })
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, after: true })
                         stats.modify_expr_woven += 1u64
                     }
                 } else if at.value == "FIELD" {
-                    let sites = find_field_sites(target_cf, bc_v, at)?
+                    let sites = find_member_sites(target_cf, bc_v, at, true, true)?
                     for site in sites.view_of() {
                         if site.opcode != 0xb2u8 && site.opcode != 0xb4u8 { continue }
                         let fty = parse_field_type(site.desc)?
                         if !jvm_types_ref_compat(fty, p0) { continue }
                         let splice_pc = site.pc + site.ilen
                         if splice_pc >= bc_v.len() { continue }
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         let built = build_modify_expr_stub(
-                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            mut target_cf, cur_code, locals_after(lvt.view_of(), splice_pc).view_of(), splice_pc,
                             tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
                             spec.local_params.view_of(), fty, cur_code.max_locals, mut stats,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
-                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0 })
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, after: true })
                         stats.modify_expr_woven += 1u64
                     }
                 } else if at.value == "CONSTANT" {
@@ -4409,20 +4413,15 @@ priv fn weave_modify_expression_value(
                     for site in sites.view_of() {
                         let splice_pc = site.pc + site.ilen
                         if splice_pc >= bc_v.len() { continue }
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         let built = build_modify_expr_stub(
-                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            mut target_cf, cur_code, locals_after(lvt.view_of(), splice_pc).view_of(), splice_pc,
                             tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
                             spec.local_params.view_of(), p0, cur_code.max_locals, mut stats,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
-                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0 })
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, after: true })
                         stats.modify_expr_woven += 1u64
                     }
                 } else if at.value == "NEW" {
@@ -4432,20 +4431,15 @@ priv fn weave_modify_expression_value(
                         if !jvm_types_ref_compat(new_ty, p0) { continue }
                         let splice_pc = site.pc + site.ilen
                         if splice_pc >= bc_v.len() { continue }
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         let built = build_modify_expr_stub(
-                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            mut target_cf, cur_code, locals_after(lvt.view_of(), splice_pc).view_of(), splice_pc,
                             tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
                             spec.local_params.view_of(), new_ty, cur_code.max_locals, mut stats,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
-                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0 })
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, after: true })
                         stats.modify_expr_woven += 1u64
                     }
                 } else if at.value == "MIXINEXTRAS:EXPRESSION" && !spec.expressions.is_empty() {
@@ -4456,20 +4450,15 @@ priv fn weave_modify_expression_value(
                         let splice_pc = es.0
                         let expr_ty = es.1
                         if !jvm_types_ref_compat(expr_ty, p0) { continue }
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         let built = build_modify_expr_stub(
-                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            mut target_cf, cur_code, locals_after(lvt.view_of(), splice_pc).view_of(), splice_pc,
                             tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
                             spec.local_params.view_of(), expr_ty, cur_code.max_locals, mut stats,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
-                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0 })
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, after: true })
                         stats.modify_expr_woven += 1u64
                     }
                 } else {
@@ -4728,8 +4717,19 @@ priv fn weave_wrap_operation(
 
             for at in spec.at_points.view_of() {
                 if at.value == "INVOKE" {
-                    let sites = find_invoke_sites(target_cf, bc_v, at)?
+                    let sites = find_member_sites(target_cf, bc_v, at, false, true)?
                     for site in sites.view_of() {
+                        if site.taken {
+                            adapter_seq += 1u64
+                            let again = wrap_again(mut target_cf, cur_code, lvt.view_of(), site, tm_is_static, target_sig, synthetic_name, handler_desc, spec, "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}", mut stats)?
+                            let .Some(built) = again else { continue }
+                            add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
+                            if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                            if built.2 > max_min_locals { max_min_locals = built.2 }
+                            patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0 })
+                            stats.wrap_operations_woven += 1u64
+                            continue
+                        }
                         if site.name == "<init>" { continue }
                         let csig = parse_method_descriptor(site.desc)?
                         let stack_args: Vec<JvmType> = []
@@ -4745,12 +4745,7 @@ priv fn weave_wrap_operation(
                         if !args_ok { continue }
                         if !(csig.ret is .Void) && !jvm_types_ref_compat(hsig.ret, csig.ret) { continue }
 
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         let capture_this = !tm_is_static && site.opcode == 0xb7u8 && site.owner != target_cf.this_name
                         adapter_seq += 1u64
                         let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
@@ -4770,8 +4765,19 @@ priv fn weave_wrap_operation(
                         stats.wrap_operations_woven += 1u64
                     }
                 } else if at.value == "FIELD" {
-                    let sites = find_field_sites(target_cf, bc_v, at)?
+                    let sites = find_member_sites(target_cf, bc_v, at, true, true)?
                     for site in sites.view_of() {
+                        if site.taken {
+                            adapter_seq += 1u64
+                            let again = wrap_again(mut target_cf, cur_code, lvt.view_of(), site, tm_is_static, target_sig, synthetic_name, handler_desc, spec, "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}", mut stats)?
+                            let .Some(built) = again else { continue }
+                            add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
+                            if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                            if built.2 > max_min_locals { max_min_locals = built.2 }
+                            patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0 })
+                            stats.wrap_operations_woven += 1u64
+                            continue
+                        }
                         let fty = parse_field_type(site.desc)?
                         let stack_args: Vec<JvmType> = []
                         let expect_ret: JvmType = .Void
@@ -4794,12 +4800,7 @@ priv fn weave_wrap_operation(
                         if !args_ok { continue }
                         if !(expect_ret is .Void) && !jvm_types_ref_compat(hsig.ret, expect_ret) { continue }
 
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         adapter_seq += 1u64
                         let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
                         let orig_slice = bc_v[site.pc..site.pc + site.ilen]
@@ -4823,12 +4824,7 @@ priv fn weave_wrap_operation(
                         let stack_args: Vec<JvmType> = [.Ref { desc: "Ljava/lang/Object;" }]
                         if hsig.params.len() <= 1u64 || !is_operation_type(hsig.params.view_of()[1u64]) { continue }
                         if !(hsig.ret is .Boolean || hsig.ret is .Int) { continue }
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         adapter_seq += 1u64
                         let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
                         let orig_slice = bc_v[site.pc..site.pc + site.ilen]
@@ -4862,12 +4858,7 @@ priv fn weave_wrap_operation(
                         if !args_ok { continue }
                         if !jvm_types_ref_compat(hsig.ret, expect_ret) { continue }
 
-                        if !handler_added {
-                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                            handler_added = true
-                        }
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                         adapter_seq += 1u64
                         let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
                         synthesize_new_operation_adapter(mut target_cf, adapter_name, site.owner, site.desc, stack_args.view_of())?
@@ -4898,12 +4889,7 @@ priv fn weave_wrap_operation(
                         let sites = find_instanceof_sites(target_cf, bc_v, iof_at)?
                         for site in sites.view_of() {
                             let stack_args: Vec<JvmType> = [.Ref { desc: "Ljava/lang/Object;" }]
-                            if !handler_added {
-                                let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                                let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                                add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                                handler_added = true
-                            }
+                            add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                             adapter_seq += 1u64
                             let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
                             let orig_slice = bc_v[site.pc..site.pc + site.ilen]
@@ -4925,12 +4911,7 @@ priv fn weave_wrap_operation(
                         let sites = find_constant_sites(target_cf, bc_v, cspec, hsig.ret)?
                         for site in sites.view_of() {
                             let stack_args: Vec<JvmType> = []
-                            if !handler_added {
-                                let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                                let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                                add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                                handler_added = true
-                            }
+                            add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                             adapter_seq += 1u64
                             let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
                             let orig_slice = bc_v[site.pc..site.pc + site.ilen]
@@ -5163,12 +5144,7 @@ priv fn weave_wrap_with_condition(
                     } else { true }
                     if !args_ok { continue }
 
-                    if !handler_added {
-                        let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                        let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                        add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                        handler_added = true
-                    }
+                    add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
 
                     let extra_types: Vec<JvmType> = []
                     for ei in n_s..hsig.params.len() {
@@ -5307,12 +5283,7 @@ priv fn weave_modify_args_multi(
             for site in sites.view_of() {
                 let csig = parse_method_descriptor(site.desc)?
                 let n_p = csig.params.len()
-                if !handler_added {
-                    let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                    let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                    add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                    handler_added = true
-                }
+                add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                 let h_mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)? } catch { err => fail .Class { err } }
                 let obj_cls = try { cp_add_class(mut target_cf.cp, "java/lang/Object")? } catch { err => fail .Class { err } }
                 let args_cls = try { cp_add_class(mut target_cf.cp, "org/spongepowered/asm/mixin/injection/invoke/arg/Args")? } catch { err => fail .Class { err } }
@@ -5489,20 +5460,15 @@ priv fn weave_modify_constant(
                 for site in sites.view_of() {
                     let splice_pc = site.pc + site.ilen
                     if splice_pc >= bc_v.len() { continue }
-                    if !handler_added {
-                        let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                        let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                        add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                        handler_added = true
-                    }
+                    add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                     let built = build_modify_expr_stub(
-                        mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                        mut target_cf, cur_code, locals_after(lvt.view_of(), splice_pc).view_of(), splice_pc,
                         tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
                         spec.local_params.view_of(), const_ty, cur_code.max_locals, mut stats,
                     )?
                     if built.1 > max_extra_stack { max_extra_stack = built.1 }
                     if built.2 > max_min_locals { max_min_locals = built.2 }
-                    patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0 })
+                    patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, after: true })
                     stats.modify_constants_woven += 1u64
                 }
             }
@@ -5576,12 +5542,7 @@ priv fn weave_wrap_method(
                 continue
             }
 
-            if !handler_added {
-                let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                handler_added = true
-            }
+            add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
 
             // 1. Move original target body into `blood_mixin$$wm_body$N`
             wrap_seq += 1u64
@@ -5756,12 +5717,7 @@ priv fn weave_modify_receiver(
                     } else { true }
                     if !args_ok { continue }
 
-                    if !handler_added {
-                        let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
-                        let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
-                        add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
-                        handler_added = true
-                    }
+                    add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
                     let h_mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)? } catch { err => fail .Class { err } }
 
                     let bc: Vec<u8> = []
@@ -5828,7 +5784,8 @@ priv fn weave_modify_receiver(
 
 // ── Copy `@Unique` fields/methods & duck interfaces into target ─────────────
 
-priv fn copy_unique_members(
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyMethods
+priv fn copy_members(
     mixin_cf: ClassFile,
     spec: MixinClassSpec,
     mut target_cf: ClassFile,
@@ -5843,50 +5800,7 @@ priv fn copy_unique_members(
         ensure_interface_implemented(mut target_cf, mixin_cf.this_name, mut stats)?
     }
 
-    // Copy `@Unique` fields (and any non-shadow fields on non-interface mixins)
-    for f in mixin_cf.fields.view_of() {
-        let is_shadow = for sf in spec.shadow_fields.view_of() {
-            if sf.name == f.name { break true }
-        } else {
-            false
-        }
-        if is_shadow {
-            continue
-        }
-        if find_field_index(target_cf, f.name, f.descriptor) is .Some(_) {
-            continue
-        }
-        let desc = remap_descriptor(f.descriptor, mixin_cf.this_name, target_cf.this_name)
-        let nidx = try { cp_add_utf8(mut target_cf.cp, f.name)? } catch { err => fail .Class { err } }
-        let didx = try { cp_add_utf8(mut target_cf.cp, desc)? } catch { err => fail .Class { err } }
-        target_cf.fields.push(FieldInfo {
-            access_flags: f.access_flags,
-            name_index: nidx,
-            descriptor_index: didx,
-            name: f.name.clone(),
-            descriptor: move desc,
-            attrs: [],
-            annotations: [],
-        })
-        stats.unique_fields_copied += 1u64
-    }
-
-    // Copy `@Unique` methods
-    for uname in spec.unique_methods.view_of() {
-        for m in mixin_cf.methods.view_of() {
-            if m.name != uname || m.name == "<init>" || m.name == "<clinit>" {
-                continue
-            }
-            let .Some(mc) = m.code else { continue }
-            let desc = remap_descriptor(m.descriptor, mixin_cf.this_name, target_cf.this_name)
-            if find_method_index(target_cf, m.name, desc) is .Some(_) {
-                continue
-            }
-            let remapped = remap_code_attr(mixin_cf, mut target_cf, mc, mixin_cf.this_name, target_cf.this_name)?
-            add_synthesized_method(mut target_cf, m.access_flags, m.name, desc, move remapped)?
-            stats.unique_methods_copied += 1u64
-        }
-    }
+    merge_members(mixin_cf, spec, mut target_cf, mut stats)?
 }
 
 // ── Top-level Mixin Class Weaver ────────────────────────────────────────────
@@ -5917,11 +5831,11 @@ pub fn weave_mixin_into_class(
 
     let modified = false
 
-    // Copy `@Unique` fields/methods & duck interfaces before weaving methods that reference them
+    // The mixin's own members and interfaces come first: the woven handlers refer to them
     let prev_uf = stats.unique_fields_copied
     let prev_um = stats.unique_methods_copied
     let prev_if = stats.interfaces_added
-    copy_unique_members(mixin_cf, spec, mut target_cf, mut stats)?
+    copy_members(mixin_cf, spec, mut target_cf, mut stats)?
     if stats.unique_fields_copied > prev_uf || stats.unique_methods_copied > prev_um || stats.interfaces_added > prev_if {
         modified = true
     }
@@ -5943,75 +5857,51 @@ pub fn weave_mixin_into_class(
     }
     for inj in spec.injects.view_of() {
         handler_seq += 1u64
-        if weave_inject(mixin_cf, mut target_cf, inj, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_inject(mixin_cf, mut target_cf, inj, handler_seq, mut stats)?, mixin_cf, inj.handler_name, mut modified, mut stats)
     }
     for rd in spec.redirects.view_of() {
         handler_seq += 1u64
-        if weave_redirect(mixin_cf, mut target_cf, rd, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_redirect(mixin_cf, mut target_cf, rd, handler_seq, mut stats)?, mixin_cf, rd.handler_name, mut modified, mut stats)
     }
     for ma in spec.modify_args.view_of() {
         handler_seq += 1u64
-        if weave_modify_arg(mixin_cf, mut target_cf, ma, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_arg(mixin_cf, mut target_cf, ma, handler_seq, mut stats)?, mixin_cf, ma.handler_name, mut modified, mut stats)
     }
     for mv in spec.modify_vars.view_of() {
         handler_seq += 1u64
-        if weave_modify_variable(mixin_cf, mut target_cf, mv, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_variable(mixin_cf, mut target_cf, mv, handler_seq, mut stats)?, mixin_cf, mv.handler_name, mut modified, mut stats)
     }
     for mr in spec.modify_returns.view_of() {
         handler_seq += 1u64
-        if weave_modify_return_value(mixin_cf, mut target_cf, mr, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_return_value(mixin_cf, mut target_cf, mr, handler_seq, mut stats)?, mixin_cf, mr.handler_name, mut modified, mut stats)
     }
     for wo in spec.wrap_operations.view_of() {
         handler_seq += 1u64
-        if weave_wrap_operation(mixin_cf, mut target_cf, wo, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_wrap_operation(mixin_cf, mut target_cf, wo, handler_seq, mut stats)?, mixin_cf, wo.handler_name, mut modified, mut stats)
     }
     for me in spec.modify_exprs.view_of() {
         handler_seq += 1u64
-        if weave_modify_expression_value(mixin_cf, mut target_cf, me, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_expression_value(mixin_cf, mut target_cf, me, handler_seq, mut stats)?, mixin_cf, me.handler_name, mut modified, mut stats)
     }
     for wc in spec.wrap_conditions.view_of() {
         handler_seq += 1u64
-        if weave_wrap_with_condition(mixin_cf, mut target_cf, wc, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_wrap_with_condition(mixin_cf, mut target_cf, wc, handler_seq, mut stats)?, mixin_cf, wc.handler_name, mut modified, mut stats)
     }
     for mam in spec.modify_args_multi.view_of() {
         handler_seq += 1u64
-        if weave_modify_args_multi(mixin_cf, mut target_cf, mam, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_args_multi(mixin_cf, mut target_cf, mam, handler_seq, mut stats)?, mixin_cf, mam.handler_name, mut modified, mut stats)
     }
     for mc in spec.modify_constants.view_of() {
         handler_seq += 1u64
-        if weave_modify_constant(mixin_cf, mut target_cf, mc, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_constant(mixin_cf, mut target_cf, mc, handler_seq, mut stats)?, mixin_cf, mc.handler_name, mut modified, mut stats)
     }
     for wm in spec.wrap_methods.view_of() {
         handler_seq += 1u64
-        if weave_wrap_method(mixin_cf, mut target_cf, wm, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_wrap_method(mixin_cf, mut target_cf, wm, handler_seq, mut stats)?, mixin_cf, wm.handler_name, mut modified, mut stats)
     }
     for mrc in spec.modify_receivers.view_of() {
         handler_seq += 1u64
-        if weave_modify_receiver(mixin_cf, mut target_cf, mrc, handler_seq, mut stats)? {
-            modified = true
-        }
+        tell_woven(weave_modify_receiver(mixin_cf, mut target_cf, mrc, handler_seq, mut stats)?, mixin_cf, mrc.handler_name, mut modified, mut stats)
     }
 
     if modified {
@@ -6054,6 +5944,172 @@ priv fn target_class_selected(internal_name: str, prefix: str, exact_classes: [s
     prefix.is_empty() || internal_name.starts_with(prefix)
 }
 
+/// Every mod's mixins and access rules, loaded once and indexed by the class they change.
+pub struct WeavePlan {
+    pub bundles: Vec<ModWeaveBundle>
+    priv rule_idxs: Map<str, Vec<(u64, u64)>>
+    priv mixin_idxs: Map<str, Vec<(u64, u64)>>
+    priv handler_seq: u64
+    priv lambda_seq: u64
+    pub mixin_class_names: Vec<str>
+    pub stats: WeaveStats
+    pub mods_loaded: u64
+    pub configs_loaded: u64
+    pub refmaps_loaded: u64
+    pub mixin_classes_loaded: u64
+    pub access_rules_loaded: u64
+    pub errors: Vec<str>
+}
+
+/// @derived none
+priv fn index_pair(mut index: Map<str, Vec<(u64, u64)>>, name: str, at: (u64, u64)) {
+    let list = index.remove(name) ?? []
+    list.push(at)
+    index.insert(name.clone(), move list)
+}
+
+/// @derived none
+priv fn describe_meta_error(err: MetaError) -> str {
+    match err {
+        .Zip { .. } => "zip error"
+        .Class { path, .. } => "class error ($path)"
+        .Json { path, detail } => "json error ($path: $detail)"
+        .Toml { path, detail } => "toml error ($path: $detail)"
+        .Parse { path, detail, .. } => "parse error ($path: $detail)"
+        .Io { .. } => "io error"
+    }
+}
+
+/// @derived none
+priv fn describe_weave_error(err: WeaveError) -> str {
+    match err {
+        .Class { err: inner } => "class error: ${inner}"
+        .InvalidDescriptor { desc } => "bad descriptor $desc"
+        .InvalidBytecode { pc, opcode } => "bad bytecode pc=$pc op=$opcode"
+        .BranchOverflow { pc, delta } => "branch overflow pc=$pc delta=$delta"
+    }
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.prepareConfigs
+pub fn load_weave_plan(mixin_jars: [Vec<u8>], labels: [str], side: MixinSide, intermediary: bool, nested: bool, refmap_env: str) -> WeavePlan {
+    let plan = WeavePlan {
+        bundles: [],
+        rule_idxs: Map.new(),
+        mixin_idxs: Map.new(),
+        handler_seq: 0u64,
+        lambda_seq: 0u64,
+        mixin_class_names: [],
+        stats: empty_weave_stats(),
+        mods_loaded: 0u64,
+        configs_loaded: 0u64,
+        refmaps_loaded: 0u64,
+        mixin_classes_loaded: 0u64,
+        access_rules_loaded: 0u64,
+        errors: [],
+    }
+    for mi in 0u64..mixin_jars.len() {
+        let label = if mi < labels.len() { labels[mi].clone() } else { "mod_$mi" }
+        let bundle = load_jar_bundle(mixin_jars[mi].view_of(), label, side, intermediary, nested) catch {
+            err => {
+                plan.errors.push("loading mixin jar $label: ${describe_meta_error(err)}")
+                continue
+            }
+        }
+        plan.stats.refmap_remaps_applied += resolve_bundle_refmaps(mut bundle, refmap_env)
+        plan.mods_loaded += 1u64
+        plan.configs_loaded += bundle.mixin_configs.len()
+        plan.refmaps_loaded += bundle.refmaps.len()
+        plan.access_rules_loaded += bundle.access_rules.len()
+        plan.mixin_classes_loaded += bundle.mixins.len()
+        isolate_lambdas(mut bundle, mut plan.lambda_seq)
+        plan.bundles.push(move bundle)
+    }
+    plan.index_targets()
+    plan
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.getMixinsFor
+pub fn WeavePlan.index_targets(mut plan: WeavePlan) {
+    let rules: Map<str, Vec<(u64, u64)>> = Map.new()
+    let mixins: Map<str, Vec<(u64, u64)>> = Map.new()
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for b in 0u64..plan.bundles.len() {
+        let rules_v = plan.bundles.view_of()[b].access_rules.view_of()
+        for r in 0u64..rules_v.len() { index_pair(mut rules, rules_v[r].class_name, (b, r)) }
+        let mixins_v = plan.bundles.view_of()[b].mixins.view_of()
+        for m in 0u64..mixins_v.len() {
+            let name = mixins_v[m].spec.mixin_class.clone()
+            if seen.insert(name.clone()) { names.push(move name) }
+            for t in mixins_v[m].spec.target_classes.view_of() { index_pair(mut mixins, t, (b, m)) }
+        }
+    }
+    plan.rule_idxs = move rules
+    plan.mixin_idxs = move mixins
+    plan.mixin_class_names = move names
+}
+
+/// Whether a mixin or an access rule names this class.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.hasMixinsFor
+pub fn WeavePlan.affects(plan: WeavePlan, internal_name: str) -> bool {
+    plan.mixin_idxs.contains(internal_name) || plan.rule_idxs.contains(internal_name)
+}
+
+/// The mixins that change this class, in the order they apply (priority ascending).
+/// @derived org/spongepowered/asm/mixin/transformer/TargetClassContext.applyMixins
+pub fn WeavePlan.mixins_for(plan: WeavePlan, internal_name: str) -> Vec<(u64, u64)> {
+    let ordered: Vec<(i32, u64, u64)> = []
+    if plan.mixin_idxs.get_view(internal_name) is .Some(found) {
+        for pair in found.view_of() {
+            ordered.push((plan.bundles.view_of()[pair.0].mixins.view_of()[pair.1].spec.priority, pair.0, pair.1))
+        }
+    }
+    ordered.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(ordered.len())
+    for item in ordered.view_of() { out.push((item.1, item.2)) }
+    out
+}
+
+/// Weave one class. `.None` when nothing changed it; a mixin that fails is named in `plan.errors`.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinTransformer.transformClassBytes
+pub fn WeavePlan.weave_class(mut plan: WeavePlan, internal_name: str, bytes: [u8]) -> Option<Vec<u8>> {
+    let cf = parse_class(bytes) catch {
+        err => {
+            plan.errors.push("parse failed: $internal_name (${err})")
+            return .None
+        }
+    }
+    let modified = false
+    if plan.rule_idxs.get_view(internal_name) is .Some(ridxs) {
+        for pair in ridxs.view_of() {
+            if apply_access_rule(mut cf, plan.bundles.view_of()[pair.0].access_rules.view_of()[pair.1], mut plan.stats) { modified = true }
+        }
+    }
+    let ordered = plan.mixins_for(internal_name)
+    for item in ordered.view_of() {
+        let entry = plan.bundles.view_of()[item.0].mixins.view_of()[item.1]
+        let woven = try weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut plan.handler_seq, mut plan.stats)
+        match woven {
+            .Ok(ok) => if ok { modified = true }
+            .Err(err) => {
+                plan.errors.push("weave ${entry.spec.mixin_class} -> $internal_name: ${describe_weave_error(err)}")
+            }
+        }
+    }
+    if !modified { return .None }
+    finish_sugar(mut cf, mut plan.stats) catch { _ => plan.errors.push("sugar in $internal_name") }
+    plan.stats.stackmaps_synthesized += recompute_frames(mut cf, mut plan.errors)
+    let out = write_class(cf) catch {
+        err => {
+            plan.errors.push("emit failed: $internal_name (${err})")
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
 /// Weave ordered mod JAR bytes (AW/AT + refmap-remapped `@Mixin` classes) into target JAR
 /// bytes completely in memory.
 /// When `include_unmodified_targets` is true, returns ALL selected target classes (with woven
@@ -6067,226 +6123,47 @@ pub fn weave_jar_bytes_in_memory(
     refmap_env: str,
     include_unmodified_targets: bool,
 ) -> InMemoryWeaveResult fails { MetaError } {
-    let bundles: Vec<ModWeaveBundle> = []
-    let target_rule_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
-    let target_mixin_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
-    let affected_classes: Set<str> = Set.new()
-    let stats = empty_weave_stats()
-    let errors: Vec<str> = []
-
-    let mods_loaded: u64 = 0u64
-    let configs_loaded: u64 = 0u64
-    let refmaps_loaded: u64 = 0u64
-    let mixin_classes_loaded: u64 = 0u64
-    let access_rules_loaded: u64 = 0u64
-    let mixin_class_names: Vec<str> = []
-
-    for mi in 0u64..mixin_jar_bytes_list.len() {
-        let label = if mi < mixin_labels.len() { mixin_labels[mi].clone() } else { "mod_$mi" }
-        let bundle = load_mod_jar_bundle(mixin_jar_bytes_list[mi].view_of(), label, target_side(target_jar_bytes), is_intermediary(target_jar_bytes)) catch {
-            MetaError.Zip { .. } => {
-                errors.push("zip error loading mixin jar $label")
-                continue
-            }
-            MetaError.Class { path, .. } => {
-                errors.push("class error loading mixin jar $label ($path)")
-                continue
-            }
-            MetaError.Json { path, detail } => {
-                errors.push("json error loading mixin jar $label ($path: $detail)")
-                continue
-            }
-            MetaError.Toml { path, detail } => {
-                errors.push("toml error loading mixin jar $label ($path: $detail)")
-                continue
-            }
-            MetaError.Parse { path, detail, .. } => {
-                errors.push("parse error loading mixin jar $label ($path: $detail)")
-                continue
-            }
-            MetaError.Io { .. } => {
-                errors.push("io error loading mixin jar $label")
-                continue
-            }
-        }
-        let remapped_hits = resolve_bundle_refmaps(mut bundle, refmap_env)
-        stats.refmap_remaps_applied += remapped_hits
-
-        let bidx = bundles.len()
-        mods_loaded += 1u64
-        configs_loaded += bundle.mixin_configs.len()
-        refmaps_loaded += bundle.refmaps.len()
-        access_rules_loaded += bundle.access_rules.len()
-        mixin_classes_loaded += bundle.mixins.len()
-
-        let rules_v = bundle.access_rules.view_of()
-        for ridx in 0u64..rules_v.len() {
-            let cn = rules_v[ridx].class_name.clone()
-            let _ins = affected_classes.insert(cn.clone())
-            if target_rule_idxs.lookup(cn) is .Some(v) {
-                v.push((bidx, ridx))
-                target_rule_idxs.insert(move cn, move v)
-            } else {
-                let v: Vec<(u64, u64)> = [(bidx, ridx)]
-                target_rule_idxs.insert(move cn, move v)
-            }
-        }
-        let mixins_v = bundle.mixins.view_of()
-        for midx in 0u64..mixins_v.len() {
-            let mcls_name = mixins_v[midx].spec.mixin_class.clone()
-            if !mixin_class_names.contains(mcls_name) {
-                mixin_class_names.push(move mcls_name)
-            }
-            for tc in mixins_v[midx].spec.target_classes.view_of() {
-                let _ins = affected_classes.insert(tc.clone())
-                if target_mixin_idxs.lookup(tc) is .Some(v) {
-                    v.push((bidx, midx))
-                    target_mixin_idxs.insert(tc.clone(), move v)
-                } else {
-                    let v: Vec<(u64, u64)> = [(bidx, midx)]
-                    target_mixin_idxs.insert(tc.clone(), move v)
-                }
-            }
-        }
-        bundles.push(move bundle)
-    }
-
+    let plan = load_weave_plan(mixin_jar_bytes_list, mixin_labels, target_side(target_jar_bytes), is_intermediary(target_jar_bytes), true, refmap_env)
     let opts = jar_zip_options()
     let archive = try { JarArchive.open(target_jar_bytes, opts)? } catch {
         err => fail .Zip { err }
     }
-    let n_entries = archive.len()
     let scratch = JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(65_536u64)
-
     let classes_out: Vec<WovenClassBytes> = []
-    let handler_seq: u64 = 0u64
     let classes_matched: u64 = 0u64
     let classes_modified: u64 = 0u64
-    let bundles_v = bundles.view_of()
-
-    for ei in 0u64..n_entries {
+    for ei in 0u64..archive.len() {
         let ep = archive.entry_path(ei)
-        if !ep.ends_with(".class") || ep == "module-info.class" || ep.ends_with("/module-info.class") {
-            continue
-        }
+        if !ep.ends_with(".class") || ep == "module-info.class" || ep.ends_with("/module-info.class") { continue }
         let internal_name = ep[0u64..ep.len() - 6u64].clone()
-        if !target_class_selected(internal_name, prefix, exact_classes) {
-            continue
-        }
-        let is_affected = affected_classes.contains(internal_name)
-        if !is_affected && !include_unmodified_targets {
-            continue
-        }
-
+        if !target_class_selected(internal_name, prefix, exact_classes) { continue }
+        let is_affected = plan.affects(internal_name)
+        if !is_affected && !include_unmodified_targets { continue }
         buf.clear()
         let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch {
             err => fail .Zip { err }
         }
-        if !is_affected {
-            classes_out.push(WovenClassBytes {
-                internal_name: move internal_name,
-                bytes: buf.slice(0u64, buf.len()),
-                modified: false,
-            })
-            continue
-        }
-
-        classes_matched += 1u64
-        let cf = parse_class(buf.view_of()) catch {
-            err => {
-                errors.push("parse failed: $ep (${err})")
-                if include_unmodified_targets {
-                    classes_out.push(WovenClassBytes {
-                        internal_name: move internal_name,
-                        bytes: buf.slice(0u64, buf.len()),
-                        modified: false,
-                    })
-                }
-                continue
-            }
-        }
-
-        let modified = false
-        if target_rule_idxs.get_view(internal_name) is .Some(ridxs) {
-            for pair in ridxs.view_of() {
-                let rule = bundles_v[pair.0].access_rules.view_of()[pair.1]
-                if apply_access_rule(mut cf, rule, mut stats) {
-                    modified = true
-                }
-            }
-        }
-
-        if target_mixin_idxs.get_view(internal_name) is .Some(midxs) {
-            // Sort mixins targeting this class by priority ascending (SpongePowered Mixin spec)
-            let ordered: Vec<(i32, u64, u64)> = Vec.with_capacity(midxs.len())
-            for pair in midxs.view_of() {
-                let prio = bundles_v[pair.0].mixins.view_of()[pair.1].spec.priority
-                ordered.push((prio, pair.0, pair.1))
-            }
-            ordered.sort_by { a, b =>
-                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
-            }
-            for item in ordered.view_of() {
-                let entry = bundles_v[item.1].mixins.view_of()[item.2]
-                let ok = weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut handler_seq, mut stats) catch {
-                    WeaveError.Class { err } => {
-                        errors.push("weave class error: ${entry.spec.mixin_class} -> $internal_name (${err})")
-                        false
-                    }
-                    WeaveError.InvalidDescriptor { desc } => {
-                        errors.push("weave bad descriptor: ${entry.spec.mixin_class} -> $internal_name ($desc)")
-                        false
-                    }
-                    WeaveError.InvalidBytecode { pc, opcode } => {
-                        errors.push("weave bad bytecode: ${entry.spec.mixin_class} -> $internal_name (pc=$pc op=$opcode)")
-                        false
-                    }
-                    WeaveError.BranchOverflow { pc, delta } => {
-                        errors.push("weave branch overflow: ${entry.spec.mixin_class} -> $internal_name (pc=$pc delta=$delta)")
-                        false
-                    }
-                }
-                if ok {
-                    modified = true
-                }
-            }
-        }
-        if modified { stats.stackmaps_synthesized += recompute_frames(mut cf) }
-
-        if modified {
-            let out_bytes = write_class(cf) catch {
-                err => {
-                    errors.push("emit failed: $internal_name (${err})")
-                    continue
-                }
-            }
+        let woven: Option<Vec<u8>> = if is_affected { plan.weave_class(internal_name, buf.view_of()) } else { .None }
+        if is_affected { classes_matched += 1u64 }
+        if woven is .Some(bytes) {
             classes_modified += 1u64
-            classes_out.push(WovenClassBytes {
-                internal_name: move internal_name,
-                bytes: move out_bytes,
-                modified: true,
-            })
+            classes_out.push(WovenClassBytes { internal_name: move internal_name, bytes: move bytes, modified: true })
         } else if include_unmodified_targets {
-            classes_out.push(WovenClassBytes {
-                internal_name: move internal_name,
-                bytes: buf.slice(0u64, buf.len()),
-                modified: false,
-            })
+            classes_out.push(WovenClassBytes { internal_name: move internal_name, bytes: buf.slice(0u64, buf.len()), modified: false })
         }
     }
-
     InMemoryWeaveResult {
         classes: move classes_out,
-        mixin_class_names: move mixin_class_names,
-        stats: move stats,
-        mods_loaded,
-        configs_loaded,
-        refmaps_loaded,
-        mixin_classes_loaded,
-        access_rules_loaded,
+        mixin_class_names: move plan.mixin_class_names,
+        mods_loaded: plan.mods_loaded,
+        configs_loaded: plan.configs_loaded,
+        refmaps_loaded: plan.refmaps_loaded,
+        mixin_classes_loaded: plan.mixin_classes_loaded,
+        access_rules_loaded: plan.access_rules_loaded,
         classes_matched,
         classes_modified,
-        errors: move errors,
+        errors: move plan.errors,
+        stats: move plan.stats,
     }
 }

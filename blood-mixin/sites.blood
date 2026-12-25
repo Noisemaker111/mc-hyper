@@ -100,96 +100,196 @@ pub struct MemberSite {
     owner: str
     name: str
     desc: str
+    /// A handler has taken its place; `pc` is at the handler's call.
+    taken: bool
 }
 
 /// @derived org/spongepowered/asm/mixin/injection/points/BeforeInvoke
-pub fn find_invoke_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+pub fn find_invoke_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } { find_member_sites(cf, bc, at, false, false)? }
+
+/// @derived org/spongepowered/asm/mixin/injection/points/BeforeFieldAccess
+pub fn find_field_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } { find_member_sites(cf, bc, at, true, false)? }
+
+/// The calls, or the field accesses, `at` names. Mixin finds every injector's targets before it weaves any, so one a
+/// handler has taken the place of (`note_replaced`) still counts towards `ordinal`; `taken` returns those too, as the
+/// handler's call with the original's names, up to the cast of what it returns.
+/// @derived org/spongepowered/asm/mixin/injection/points/BeforeInvoke, mixin/transformer/MixinApplicatorStandard.apply
+pub fn find_member_sites(cf: ClassFile, bc: [u8], at: AtSpec, fields: bool, taken: bool) -> Vec<MemberSite> fails { WeaveError } {
     let want = parse_at_target(at.target)
     let out: Vec<MemberSite> = []
-    if want.1.is_empty() {
-        return out
-    }
+    if want.1.is_empty() { return out }
     let cp_v = cf.cp.view_of()
     let pc: u64 = 0u64
-    let match_ord: u64 = 0u64
+    let seen: u64 = 0u64
     while pc < bc.len() {
         let ilen = instr_len(bc, pc)?
+        let at_pc = pc
         let op = bc[pc]
-        if op >= 0xb6u8 && op <= 0xb9u8 {
-            if at.opcode <= 0i32 || at.opcode.to_u8() == op {
-                let cp_idx = read_be_u16(bc, pc + 1u64)
-                let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
-                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => {
-                        pc += ilen
-                        continue
-                    }
-                    err => fail .Class { err }
-                }
-                let owner_ok = want.0.is_empty() || mr.0 == want.0
-                let name_ok = mr.1 == want.1
-                let desc_ok = want.2.is_empty() || mr.2 == want.2
-                if owner_ok && name_ok && desc_ok {
-                    if at.ordinal < 0i32 || at.ordinal.to_u64() == match_ord {
-                        out.push(MemberSite {
-                            pc,
-                            ilen,
-                            opcode: op,
-                            owner: move mr.0,
-                            name: move mr.1,
-                            desc: move mr.2,
-                        })
-                    }
-                    match_ord += 1u64
-                }
+        pc += ilen
+        if op < 0xb2u8 || op > 0xb9u8 { continue }
+        let cp_idx = read_be_u16(bc, at_pc + 1u64)
+        let replaced = false
+        if op == 0xb7u8 || op == 0xb8u8 {
+            if cf.stands_for.lookup(cp_idx) is .Some(was) {
+                op = was.0
+                cp_idx = was.1
+                replaced = true
             }
         }
-        pc += ilen
+        if (op <= 0xb5u8) != fields { continue }
+        if at.opcode > 0i32 && at.opcode.to_u8() != op { continue }
+        let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
+            ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => continue
+            err => fail .Class { err }
+        }
+        if !(want.0.is_empty() || mr.0 == want.0) || mr.1 != want.1 || !(want.2.is_empty() || mr.2 == want.2) { continue }
+        if (at.ordinal < 0i32 || at.ordinal.to_u64() == seen) && (taken || !replaced) {
+            // A handler that returns another type than the call did has its cast right behind it.
+            let cast = replaced && pc < bc.len() && bc[pc] == 0xc0u8 && return_of(member_at(cf, read_be_u16(bc, at_pc + 1u64))?.2) != return_of(mr.2)
+            let len = if cast { ilen + 3u64 } else { ilen }
+            out.push(MemberSite { pc: at_pc, ilen: len, opcode: op, owner: move mr.0, name: move mr.1, desc: move mr.2, taken: replaced })
+        }
+        seen += 1u64
     }
     out
 }
 
-/// @derived org/spongepowered/asm/mixin/injection/points/BeforeFieldAccess
-pub fn find_field_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
-    let want = parse_at_target(at.target)
-    let out: Vec<MemberSite> = []
-    if want.1.is_empty() {
-        return out
-    }
-    let cp_v = cf.cp.view_of()
-    let pc: u64 = 0u64
-    let match_ord: u64 = 0u64
-    while pc < bc.len() {
-        let ilen = instr_len(bc, pc)?
-        let op = bc[pc]
-        if op >= 0xb2u8 && op <= 0xb5u8 {
-            if at.opcode <= 0i32 || at.opcode.to_u8() == op {
-                let cp_idx = read_be_u16(bc, pc + 1u64)
-                let mr = try { cp_member_ref(cp_v, cp_idx)? } catch {
-                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } => {
-                        pc += ilen
-                        continue
-                    }
-                    err => fail .Class { err }
-                }
-                let owner_ok = want.0.is_empty() || mr.0 == want.0
-                let name_ok = mr.1 == want.1
-                let desc_ok = want.2.is_empty() || mr.2 == want.2
-                if owner_ok && name_ok && desc_ok {
-                    if at.ordinal < 0i32 || at.ordinal.to_u64() == match_ord {
-                        out.push(MemberSite {
-                            pc,
-                            ilen,
-                            opcode: op,
-                            owner: move mr.0,
-                            name: move mr.1,
-                            desc: move mr.2,
-                        })
-                    }
-                    match_ord += 1u64
-                }
+/// What a method descriptor returns; a field's descriptor as it is.
+/// @derived JVMS §4.3.3 method descriptors
+priv fn return_of(desc: str) -> str {
+    let close = desc.find(")") catch { NotFound => return desc.clone() }
+    desc[close + 1u64..desc.len()].clone()
+}
+
+/// `stub` replaces the instruction at `pc`: its handler's call stands for it from now on.
+/// @derived org/spongepowered/asm/mixin/injection/struct/InjectionNodes.InjectionNode.replace
+pub fn note_replaced(mut cf: ClassFile, bc: [u8], pc: u64, stub: [u8]) fails { WeaveError } {
+    if bc[pc] < 0xb2u8 || bc[pc] > 0xb9u8 { return }
+    let idx = read_be_u16(bc, pc + 1u64)
+    let was = cf.stands_for.lookup(idx) ?? (bc[pc], idx)
+    let at: u64 = 0u64
+    while at < stub.len() {
+        if stub[at] == 0xb7u8 || stub[at] == 0xb8u8 {
+            let by = read_be_u16(stub, at + 1u64)
+            if member_at(cf, by)?.1.starts_with("blood_mixin$$") {
+                if cf.stands_for.lookup(by) is .None { cf.stands_for.insert(by, was) }
+                return
             }
         }
-        pc += ilen
+        at += instr_len(stub, at)?
+    }
+}
+
+/// Count an injector as woven, or say that nothing in its target matched it.
+/// @derived org/spongepowered/asm/mixin/injection/struct/InjectionInfo.postInject
+pub fn tell_woven(woven: bool, mixin_cf: ClassFile, handler: str, mut modified: bool, mut stats: WeaveStats) {
+    if woven { modified = true } else { stats.missed.push("${mixin_cf.this_name}.$handler") }
+}
+
+/// Whether the code goes right behind an instruction. It then belongs to the path that ran the instruction: a branch
+/// to what follows skips it, as it does when Sponge inserts it before that branch's label.
+/// @derived org/spongepowered/asm/mixin/injection/InjectionPoint.After
+pub fn splices_after(at: AtSpec) -> bool {
+    at.value == "INVOKE_ASSIGN" || at.value == "STORE" || (at.shift == "AFTER" && (at.value == "INVOKE" || at.value == "FIELD"))
+}
+
+/// Where code for `at` goes when its instruction is at `pc`, and whether it goes right behind the one before.
+/// `shift = BY` counts ASM's nodes, in which a label, a line and a frame are nodes of their own before their instruction.
+/// @derived org/spongepowered/asm/mixin/injection/InjectionPoint.Shift
+pub fn shifted(code: CodeAttr, lvt: [LvtEntry], at: AtSpec, pc: u64) -> (u64, bool) fails { WeaveError } {
+    if at.shift != "BY" { return (pc, splices_after(at)) }
+    let bc = code.bytecode.view_of()
+    let nodes: Vec<(u64, bool)> = []
+    let labels: Set<u64> = Set.new()
+    let frames: Set<u64> = Set.new()
+    let lines: Set<u64> = Set.new()
+    let identity: Vec<u64> = []
+    for i in 0u64..bc.len() + 1u64 { identity.push(i) }
+    for e in lvt {
+        let _s = labels.insert(e.start_pc)
+        let _e = labels.insert(e.end_pc)
+    }
+    for ex in code.exception_table.view_of() {
+        let _s = labels.insert(ex.start_pc.to_u64())
+        let _e = labels.insert(ex.end_pc.to_u64())
+        let _h = labels.insert(ex.handler_pc.to_u64())
+    }
+    for a in code.attrs.view_of() {
+        let raw = a.data.view_of()
+        if a.name == "LineNumberTable" {
+            for k in 0u64..read_be_u16(raw, 0u64).to_u64() { let _l = lines.insert(read_be_u16(raw, 2u64 + k * 4u64).to_u64()) }
+        } else if a.name == "StackMapTable" {
+            // Every branch target has a frame.
+            if decode_stack_map_frames(raw, identity.view_of(), []) is .Some(found) {
+                for f in found.view_of() { let _f = frames.insert(f.pc) }
+            }
+        }
+    }
+    let here = 0u64
+    let at_pc = 0u64
+    while at_pc < bc.len() {
+        if labels.contains(at_pc) || lines.contains(at_pc) || frames.contains(at_pc) { nodes.push((at_pc, true)) }
+        if lines.contains(at_pc) { nodes.push((at_pc, false)) }
+        if frames.contains(at_pc) { nodes.push((at_pc, false)) }
+        if at_pc == pc { here = nodes.len() }
+        nodes.push((at_pc, false))
+        at_pc += instr_len(bc, at_pc)?
+    }
+    let want = here.to_i64() + at.by.to_i64()
+    if want < 0i64 || want.to_u64() >= nodes.len() { return (bc.len(), false) }
+    nodes.view_of()[want.to_u64()]
+}
+
+/// Whether a frame's type is the type a handler asks for.
+/// @derived JVMS §4.7.4 verification_type_info
+priv fn held_as(cf: ClassFile, held: VerifType, want: JvmType) -> bool {
+    match want {
+        .Ref { desc } => {
+            if held.tag != 7u8 { return false }
+            let name = cp_class_name(cf.cp.view_of(), held.arg) catch { _ => return false }
+            if name.starts_with("[") { name == desc } else { "L$name;" == desc }
+        }
+        .Float => held.tag == 2u8
+        .Double => held.tag == 3u8
+        .Long => held.tag == 4u8
+        .Void => false
+        _ => held.tag == 1u8
+    }
+}
+
+/// The `nth` local after the parameters that is live at `pc`, in slot order: what `locals = CAPTURE_...` hands a
+/// handler as its `nth` extra argument. A loop's own variables have no name; the stack-map frame tells of them.
+/// @derived org/spongepowered/asm/mixin/injection/callback/CallbackInjector.Callback
+pub fn captured_local(mut cf: ClassFile, lvt: [LvtEntry], code: CodeAttr, is_static: bool, sig: MethodSig, pc: u64, nth: i32, want: JvmType) -> Option<u16> fails { WeaveError } {
+    let scope_pc = last_scope_pc(code, pc)
+    let framed = last_frame_locals(mut cf, code, is_static, sig, pc)?
+    let first_slot: u16 = if is_static { sig.param_slots } else { sig.param_slots + 1u16 }
+    let seen = 0i32
+    for slot in first_slot..code.max_locals {
+        for e in lvt {
+            if e.slot != slot || e.start_pc > pc || scope_pc >= e.end_pc { continue }
+            if seen == nth { return if jvm_types_equal(parse_field_type(e.desc)?, want) { .Some(slot) } else { .None } }
+            seen += 1i32
+            break
+        } else {
+            let held = framed.1.view_of()[slot.to_u64()]
+            if held.tag == 0u8 { continue }
+            let named = for e in lvt { if e.slot == slot && e.start_pc <= framed.0 && framed.0 < e.end_pc { break true } } else { false }
+            if named { continue } // its scope has closed since
+            if seen == nth { return if held_as(cf, held, want) { .Some(slot) } else { .None } }
+            seen += 1i32
+        }
+    }
+    .None
+}
+
+/// The locals seen from right behind the instruction before `pc`: one whose scope closes there is still held.
+/// @derived org/spongepowered/asm/util/Locals.getLocalsAt
+pub fn locals_after(lvt: [LvtEntry], pc: u64) -> Vec<LvtEntry> {
+    let out: Vec<LvtEntry> = Vec.with_capacity(lvt.len())
+    for e in lvt {
+        let end_pc = if e.end_pc == pc { pc + 1u64 } else { e.end_pc }
+        out.push(LvtEntry { start_pc: e.start_pc, end_pc, name: e.name.clone(), desc: e.desc.clone(), slot: e.slot })
     }
     out
 }
@@ -207,7 +307,7 @@ pub fn call_splice_pcs(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<u64> fails { 
     if at.value == "CONSTANT" { return constant_pcs(cf, bc, at)? }
     if at.value == "JUMP" { return jump_pcs(bc, at)? }
     if at.value == "INVOKE_STRING" { return invoke_string_pcs(cf, bc, at)? }
-    let calls = find_invoke_sites(cf, bc, at)?
+    let calls = find_member_sites(cf, bc, at, false, true)?
     for site in calls.view_of() {
         let after = site.pc + site.ilen
         if at.value == "INVOKE" {
@@ -234,9 +334,25 @@ pub fn slot_holds(lvt: [LvtEntry], slot: u16, pc: u64, ty: JvmType) -> bool fail
     false
 }
 
-/// A `LocalVariableTable` with its ranges moved by a splice.
+/// A local whose scope closes right before `pc` still holds its value there, unless a frame starts over at `pc`.
+/// @derived org/spongepowered/asm/util/Locals.getLocalsAt
+pub fn last_scope_pc(code: CodeAttr, pc: u64) -> u64 {
+    if pc == 0u64 { return pc }
+    let identity: Vec<u64> = []
+    for i in 0u64..code.bytecode.len() + 1u64 { identity.push(i) }
+    for a in code.attrs.view_of() {
+        if a.name != "StackMapTable" { continue }
+        if decode_stack_map_frames(a.data.view_of(), identity.view_of(), []) is .Some(found) {
+            for f in found.view_of() { if f.pc == pc { return pc } }
+        }
+    }
+    pc - 1u64
+}
+
+/// A `LocalVariableTable` with its ranges moved by a splice. `starts` maps where a range opens: code put right behind
+/// the store that gives the local its value already sees it.
 /// @derived org/objectweb/asm/MethodWriter.computeAllFrames
-pub fn relocate_local_table(raw: [u8], pc_map: [u64]) -> Vec<u8> {
+pub fn relocate_local_table(raw: [u8], pc_map: [u64], starts: [u64]) -> Vec<u8> {
     let out: Vec<u8> = []
     for b in raw { out.push(b) }
     if raw.len() < 2u64 { return out }
@@ -246,8 +362,8 @@ pub fn relocate_local_table(raw: [u8], pc_map: [u64]) -> Vec<u8> {
         let start = read_be_u16(raw, at).to_u64()
         let end = start + read_be_u16(raw, at + 2u64).to_u64()
         if end >= pc_map.len() { continue }
-        write_be_u16_at(mut out, at, pc_map[start].to_u16())
-        write_be_u16_at(mut out, at + 2u64, (pc_map[end] - pc_map[start]).to_u16())
+        write_be_u16_at(mut out, at, starts[start].to_u16())
+        write_be_u16_at(mut out, at + 2u64, (pc_map[end] - starts[start]).to_u16())
     }
     out
 }
@@ -256,17 +372,6 @@ pub fn relocate_local_table(raw: [u8], pc_map: [u64]) -> Vec<u8> {
 /// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.prepare
 pub fn target_side(jar: [u8]) -> MixinSide {
     if names_entry(jar, "net/minecraft/client/main/Main.class") { .Client } else { .Server }
-}
-
-/// A handler that takes MixinExtras' `LocalRef` family, which needs a generated holder to write the local back.
-/// @derived com/llamalad7/mixinextras/sugar/impl/LocalSugarApplicator
-pub fn takes_local_ref(sig: MethodSig) -> bool {
-    for p in sig.params.view_of() {
-        if p is .Ref { desc } {
-            if desc.starts_with("Lcom/llamalad7/mixinextras/sugar/ref/") { return true }
-        }
-    }
-    false
 }
 
 /// `CallbackInfo` goes with a `void` target and `CallbackInfoReturnable` with a returning one.
@@ -408,7 +513,7 @@ pub fn variable_at(
         let named = false
         for e in lvt {
             if e.slot != index.to_u16() { continue }
-            if pc >= e.start_pc && pc < e.end_pc { return .Some(e.slot) }
+            if pc >= e.start_pc && pc < e.end_pc { return if jvm_types_equal(parse_field_type(e.desc)?, ty) { .Some(e.slot) } else { .None } }
             named = true
         }
         return if named { .None } else { .Some(index.to_u16()) }

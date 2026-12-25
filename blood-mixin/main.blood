@@ -243,189 +243,43 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
             return 1u8
         }
     }
-    let side = target_side(target_raw.view_of())
-    let fabric = is_intermediary(target_raw.view_of())
-
     let t_start = std.perf.now_ns()
-
-    // 1. Load all mod bundles & build target-class index
-    let bundles: Vec<ModWeaveBundle> = []
-    let target_rule_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
-    let target_mixin_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
-    let affected_classes: Set<str> = Set.new()
-    let mod_loaded_count: u64 = 0u64
-    let config_count: u64 = 0u64
-    let refmap_count: u64 = 0u64
-    let refmap_remaps: u64 = 0u64
-    let total_mixin_classes: u64 = 0u64
-    let total_access_rules: u64 = 0u64
-
-    for mp in mod_paths.view_of() {
-        let bundle = try { load_mod_jar_file(mp, side, fabric)? } catch {
-            err => {
-                write_line("MOD_LOAD_WARN $mp: ${fmt_meta_err(err)}")?
+    let jars: Vec<Vec<u8>> = []
+    for path in mod_paths.view_of() {
+        jars.push(try { std.sys.Fs.read(path)? } catch {
+            _err => {
+                write_line("MOD_LOAD_WARN $path: cannot read it")?
                 continue
             }
-        }
-        refmap_remaps += resolve_bundle_refmaps(mut bundle, refmap_env)
-        let bidx = bundles.len()
-        mod_loaded_count += 1u64
-        config_count += bundle.mixin_configs.len()
-        refmap_count += bundle.refmaps.len()
-        total_access_rules += bundle.access_rules.len()
-        total_mixin_classes += bundle.mixins.len()
-        let rules_v = bundle.access_rules.view_of()
-        for ridx in 0u64..rules_v.len() {
-            let cn = rules_v[ridx].class_name.clone()
-            let _ins = affected_classes.insert(cn.clone())
-            if target_rule_idxs.lookup(cn) is .Some(v) {
-                v.push((bidx, ridx))
-                target_rule_idxs.insert(move cn, move v)
-            } else {
-                let v: Vec<(u64, u64)> = [(bidx, ridx)]
-                target_rule_idxs.insert(move cn, move v)
-            }
-        }
-        let mixins_v = bundle.mixins.view_of()
-        for midx in 0u64..mixins_v.len() {
-            for tc in mixins_v[midx].spec.target_classes.view_of() {
-                let _ins = affected_classes.insert(tc.clone())
-                if target_mixin_idxs.lookup(tc) is .Some(v) {
-                    v.push((bidx, midx))
-                    target_mixin_idxs.insert(tc.clone(), move v)
-                } else {
-                    let v: Vec<(u64, u64)> = [(bidx, midx)]
-                    target_mixin_idxs.insert(tc.clone(), move v)
-                }
-            }
-        }
-        bundles.push(move bundle)
+        })
     }
-    let t_mods_loaded = std.perf.now_ns()
-
-    // 2. Open target Minecraft JAR and weave every matched class
-    let opts = jar_zip_options()
-    let archive = try { JarArchive.open(target_raw.view_of(), opts)? } catch {
-        _err => {
-            write_line("TARGET_ZIP_FAIL $target_jar_path")?
+    let woven = try { weave_jar_bytes_in_memory(target_raw.view_of(), jars.view_of(), mod_paths.view_of(), "", [], refmap_env, false)? } catch {
+        err => {
+            write_line("TARGET_ZIP_FAIL $target_jar_path: ${fmt_meta_err(err)}")?
             return 1u8
         }
     }
-    let n_entries = archive.len()
-    let scratch = JarDecodeScratch.new()
-    let buf: Vec<u8> = Vec.with_capacity(65_536u64)
-
-    let stats = empty_weave_stats()
-    stats.refmap_remaps_applied = refmap_remaps
-    let handler_seq: u64 = 0u64
-    let classes_matched: u64 = 0u64
-    let classes_emitted: u64 = 0u64
+    let stats = woven.stats
+    let weave_errors = woven.errors.len()
+    for problem in woven.errors.view_of() { write_line("WEAVE_ERR $problem")? }
     let emitted_bytes: u64 = 0u64
-    let weave_errors: u64 = 0u64
-
-    let t_weave_start = std.perf.now_ns()
-    let bundles_v = bundles.view_of()
-    for ei in 0u64..n_entries {
-        let ep = archive.entry_path(ei)
-        if !ep.ends_with(".class") {
-            continue
-        }
-        let internal_name = ep[0u64..ep.len() - 6u64].clone()
-        if !affected_classes.contains(internal_name) {
-            continue
-        }
-        classes_matched += 1u64
-        buf.clear()
-        let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch {
-            _zerr => {
-                write_line("TARGET_ENTRY_FAIL $ep")?
-                weave_errors += 1u64
-                continue
-            }
-        }
-        let cf = try { parse_class(buf.view_of())? } catch {
-            err => {
-                write_line("TARGET_PARSE_FAIL $ep: ${fmt_class_err(err)}")?
-                weave_errors += 1u64
-                continue
-            }
-        }
-        let modified = false
-
-        // Apply all Access Widener / Access Transformer rules targeting this class
-        if target_rule_idxs.get_view(internal_name) is .Some(ridxs) {
-            for pair in ridxs.view_of() {
-                let rule = bundles_v[pair.0].access_rules.view_of()[pair.1]
-                if apply_access_rule(mut cf, rule, mut stats) {
-                    modified = true
-                }
-            }
-        }
-
-        // Apply all Mixin classes targeting this class in priority order
-        if target_mixin_idxs.get_view(internal_name) is .Some(midxs) {
-            let ordered: Vec<(i32, u64, u64)> = Vec.with_capacity(midxs.len())
-            for pair in midxs.view_of() {
-                let prio = bundles_v[pair.0].mixins.view_of()[pair.1].spec.priority
-                ordered.push((prio, pair.0, pair.1))
-            }
-            ordered.sort_by { a, b =>
-                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
-            }
-            for item in ordered.view_of() {
-                let entry = bundles_v[item.1].mixins.view_of()[item.2]
-                let ok = try {
-                    weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut handler_seq, mut stats)?
-                } catch {
-                    err => {
-                        write_line("WEAVE_ERR ${entry.spec.mixin_class} -> $internal_name: ${fmt_weave_err(err)}")?
-                        weave_errors += 1u64
-                        false
-                    }
-                }
-                if ok {
-                    modified = true
-                }
-            }
-        }
-        if modified { stats.stackmaps_synthesized += recompute_frames(mut cf) }
-
-        if modified {
-            let out_bytes = try { write_class(cf)? } catch {
-                err => {
-                    write_line("EMIT_ERR $internal_name: ${fmt_class_err(err)}")?
-                    weave_errors += 1u64
-                    continue
-                }
-            }
-            // Self-check: verify emitted bytes re-parse cleanly via our own JVMS §4 parser
-            let _reparse = try { parse_class(out_bytes.view_of())? } catch {
-                err => {
-                    write_line("REPARSE_ERR $internal_name: ${fmt_class_err(err)}")?
-                    weave_errors += 1u64
-                    continue
-                }
-            }
-            classes_emitted += 1u64
-            emitted_bytes += out_bytes.len()
-            if !out_dir.is_empty() {
-                write_class_file_to_dir(out_dir, internal_name, out_bytes)?
-            }
-        }
+    for c in woven.classes.view_of() {
+        emitted_bytes += c.bytes.len()
+        if !out_dir.is_empty() { write_class_file_to_dir(out_dir, c.internal_name, c.bytes)? }
     }
-    let t_done = std.perf.now_ns()
-
-    let load_ms = (t_mods_loaded - t_start).to_f64() / 1_000_000.0f64
-    let weave_ms = (t_done - t_weave_start).to_f64() / 1_000_000.0f64
-    let total_ms = (t_done - t_start).to_f64() / 1_000_000.0f64
+    if !out_dir.is_empty() {
+        let holders = holder_classes() catch { err => { write_line("WEAVE_ERR LocalRef classes: ${fmt_weave_err(err)}")?; return 1u8 } }
+        for h in holders.view_of() { write_class_file_to_dir(out_dir, h.0, h.1)? }
+    }
+    let total_ms = (std.perf.now_ns() - t_start).to_f64() / 1_000_000.0f64
 
     for miss in stats.missed.view_of() { write_line("WEAVE_MISS $miss")? }
-    write_line("WEAVE_SUMMARY target=$target_jar_path mods=$mod_loaded_count configs=$config_count refmaps=$refmap_count refmap_remaps=${stats.refmap_remaps_applied} mixin_classes=$total_mixin_classes access_rules=$total_access_rules")?
-    write_line("WEAVE_EMITTED matched_classes=$classes_matched emitted_classes=$classes_emitted emitted_bytes=$emitted_bytes stackmaps_synthesized=${stats.stackmaps_synthesized} errors=$weave_errors")?
+    write_line("WEAVE_SUMMARY target=$target_jar_path mods=${woven.mods_loaded} configs=${woven.configs_loaded} refmaps=${woven.refmaps_loaded} refmap_remaps=${stats.refmap_remaps_applied} mixin_classes=${woven.mixin_classes_loaded} access_rules=${woven.access_rules_loaded}")?
+    write_line("WEAVE_EMITTED matched_classes=${woven.classes_matched} emitted_classes=${woven.classes_modified} emitted_bytes=$emitted_bytes stackmaps_synthesized=${stats.stackmaps_synthesized} errors=$weave_errors")?
     write_line("WEAVE_ACCESS applied=${stats.access_rules_applied} classes=${stats.classes_widened} fields=${stats.fields_widened} methods=${stats.methods_widened}")?
     write_line("WEAVE_MIXINS applied=${stats.mixins_applied} inject_head=${stats.injects_head_woven} inject_return=${stats.injects_return_woven} inject_tail=${stats.injects_tail_woven} inject_invoke=${stats.injects_invoke_woven} inject_field=${stats.injects_field_woven} redirect=${stats.redirects_woven} modify_var=${stats.modify_vars_woven} modify_arg=${stats.modify_args_woven} modify_args=${stats.modify_args_multi_woven} modify_const=${stats.modify_constants_woven} modify_ret=${stats.modify_returns_woven} wrap_op=${stats.wrap_operations_woven} modify_expr=${stats.modify_expr_woven} wrap_cond=${stats.wrap_conditions_woven} wrap_method=${stats.wrap_methods_woven} modify_recv=${stats.modify_receivers_woven} locals_captured=${stats.locals_captured} overwrite=${stats.overwrites_woven} accessor=${stats.accessors_woven} invoker=${stats.invokers_woven} unique_fields=${stats.unique_fields_copied} unique_methods=${stats.unique_methods_copied} ifaces=${stats.interfaces_added}")?
     write_line("WEAVE_PHASE2_QUEUE inject_other_at=${stats.injects_other_at_queued} redirect=${stats.phase2_redirect} modify_var=${stats.phase2_modify_var} modify_arg=${stats.phase2_modify_arg} modify_const=${stats.phase2_modify_const} mixinextras=${stats.phase2_mixinextras} target_member_miss=${stats.targets_not_found}")?
-    write_line("WEAVE_TIMING mod_load=${load_ms} ms weave_and_emit=${weave_ms} ms total=${total_ms} ms")?
+    write_line("WEAVE_TIMING total=${total_ms} ms")?
     if weave_errors == 0u64 { 0u8 } else { 1u8 }
 }
 

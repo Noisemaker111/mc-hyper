@@ -1,0 +1,141 @@
+/// What Mixin does outside a target class: which mixins a config's plugin refuses, and the classes that live in a
+/// mixin package and are loaded themselves (accessor interfaces and the inner classes of mixins).
+namespace mixin
+
+/// One question `IMixinConfigPlugin.shouldApplyMixin` answers.
+pub struct PluginQuestion {
+    pub plugin: str
+    pub package: str
+    pub mixin_class: str
+    pub target: str
+}
+
+/// Every (mixin, target) pair whose config names a plugin, in config order.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinInfo.shouldApplyMixin
+pub fn WeavePlan.plugin_questions(plan: WeavePlan) -> Vec<PluginQuestion> {
+    let out: Vec<PluginQuestion> = []
+    for bundle in plan.bundles.view_of() {
+        for cfg in bundle.mixin_configs.view_of() {
+            if cfg.plugin.is_empty() { continue }
+            for m in bundle.mixins.view_of() {
+                if m.config_path != cfg.config_path { continue }
+                for t in m.spec.target_classes.view_of() {
+                    out.push(PluginQuestion {
+                        plugin: cfg.plugin.clone(),
+                        package: cfg.package.clone(),
+                        mixin_class: m.spec.mixin_class.clone(),
+                        target: t.clone(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Drop a mixin from one target, as a plugin answering false does.
+/// @derived org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.shouldApplyMixin
+pub fn WeavePlan.refuse(mut plan: WeavePlan, mixin_class: str, target: str) {
+    for b in 0u64..plan.bundles.len() {
+        for m in 0u64..plan.bundles.view_of()[b].mixins.len() {
+            if plan.bundles.view_of()[b].mixins.view_of()[m].spec.mixin_class != mixin_class { continue }
+            let kept: Vec<str> = []
+            for t in plan.bundles.view_of()[b].mixins.view_of()[m].spec.target_classes.view_of() {
+                if t != target { kept.push(t.clone()) }
+            }
+            plan.bundles[b].mixins[m].spec.target_classes = move kept
+        }
+    }
+    plan.index_targets()
+}
+
+/// The mixin `name` is, or is an inner class of.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.packageMatch
+priv fn owning_mixin(plan: WeavePlan, name: str) -> Option<(u64, u64)> {
+    for b in 0u64..plan.bundles.len() {
+        let mixins = plan.bundles.view_of()[b].mixins.view_of()
+        for m in 0u64..mixins.len() {
+            let own = mixins[m].spec.mixin_class
+            if name == own || (name.starts_with(own) && name.len() > own.len() && name.byte(own.len()) == 36u8) { return .Some((b, m)) }
+        }
+    }
+    .None
+}
+
+/// Whether `weave_owned_class` has something to say about this class.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.packageMatch
+pub fn WeavePlan.owns(plan: WeavePlan, name: str) -> bool {
+    owning_mixin(plan, name) is .Some(_)
+}
+
+/// Rewrite a class out of a mixin package so the game can load it: the static accessors and invokers of an accessor
+/// interface call the members woven into its target, and an inner class of a mixin names the target its mixin was
+/// merged into. `.None` leaves the class as it is.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinPostProcessor.processClass and InnerClassGenerator
+pub fn WeavePlan.weave_owned_class(plan: WeavePlan, name: str, bytes: [u8]) -> Option<Vec<u8>> fails { WeaveError } {
+    let .Some(at) = owning_mixin(plan, name) else { return .None }
+    let spec = plan.bundles.view_of()[at.0].mixins.view_of()[at.1].spec
+    if spec.target_classes.is_empty() { return .None }
+    let target = spec.target_classes.view_of()[0u64].clone()
+    let cf = try { parse_class(bytes)? } catch { err => fail .Class { err } }
+    if name != spec.mixin_class {
+        name_target(mut cf, spec.mixin_class, target)
+        return .Some(try { write_class(cf)? } catch { err => fail .Class { err } })
+    }
+    if !spec.is_interface { return .None }
+    let changed = false
+    for i in 0u64..cf.methods.len() {
+        let flags = cf.methods.view_of()[i].access_flags
+        if (flags & ACC_STATIC) == 0u16 { continue }
+        let method = cf.methods.view_of()[i].name.clone()
+        let desc = cf.methods.view_of()[i].descriptor.clone()
+        let generated = false
+        for a in spec.accessors.view_of() { if a.method_name == method && a.descriptor == desc { generated = true } }
+        for v in spec.invokers.view_of() { if v.method_name == method && v.descriptor == desc { generated = true } }
+        if !generated { continue }
+        let sig = parse_method_descriptor(desc)?
+        let bc: Vec<u8> = []
+        let slot: u16 = 0u16
+        for p in sig.params.view_of() {
+            emit_load(mut bc, p, slot)
+            slot += type_slots(p)
+        }
+        let mref = try { cp_add_methodref(mut cf.cp, target, method, desc)? } catch { err => fail .Class { err } }
+        bc.push(0xb8u8) // invokestatic
+        emit_u16(mut bc, mref)
+        emit_return(mut bc, sig.ret)
+        let ret_slots = type_slots(sig.ret)
+        cf.methods[i].code = .Some(CodeAttr {
+            max_stack: if slot > ret_slots { slot } else { ret_slots },
+            max_locals: slot,
+            bytecode: move bc,
+            exception_table: [],
+            attrs: [],
+        })
+        changed = true
+    }
+    if !changed { return .None }
+    .Some(try { write_class(cf)? } catch { err => fail .Class { err } })
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/InnerClassGenerator$InnerClassAdapter
+priv fn name_target(mut cf: ClassFile, mixin_class: str, target: str) {
+    let from = "L$mixin_class;"
+    let to = "L$target;"
+    for i in 1u64..cf.cp.len() {
+        let renamed: Option<str> = match cf.cp.view_of()[i] {
+            .Utf8 { text, .. } => if text == mixin_class { .Some(target.clone()) } else if text.contains(from) { .Some(text.replace(from, to)) } else { .None }
+            _ => .None
+        }
+        if renamed is .Some(text) {
+            let raw_bytes = encode_mutf8(text)
+            cf.cp[i] = .Utf8 { text: move text, raw_bytes: move raw_bytes }
+        }
+    }
+    // The target reaches these members from another package.
+    cf.access_flags = cf.access_flags | ACC_PUBLIC
+    for i in 0u64..cf.methods.len() {
+        let flags = cf.methods.view_of()[i].access_flags
+        if (flags & (ACC_PRIVATE | ACC_PUBLIC)) == 0u16 { cf.methods[i].access_flags = (flags & (0xffffu16 ^ ACC_PROTECTED)) | ACC_PUBLIC }
+    }
+}

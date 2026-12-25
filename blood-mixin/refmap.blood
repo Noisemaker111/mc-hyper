@@ -1,0 +1,632 @@
+/// SpongePowered `*.refmap.json`: what a mixin's names are called in the running game, and putting them in its specs.
+namespace mixin
+
+/// @derived org/spongepowered/asm/mixin/refmap/ReferenceMapper.readJson
+priv fn parse_str_str_object(obj_cur: std.json.Cursor) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let k = obj_cur.kind() catch { std.json.Bad { .. } => return out }
+    if !(k is .Object) {
+        return out
+    }
+    let cur = obj_cur
+    loop {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => continue }
+        let vk = f.value.kind() catch { std.json.Bad { .. } => continue }
+        if vk is .Str {
+            let val = f.value.as_str() catch { std.json.Bad { .. } => continue }
+            out.insert(move key, move val)
+        }
+    }
+    out
+}
+
+/// @derived org/spongepowered/asm/mixin/refmap/ReferenceMapper.readJson
+priv fn parse_class_map_object(obj_cur: std.json.Cursor) -> Map<str, Map<str, str>> {
+    let out: Map<str, Map<str, str>> = Map.new()
+    let k = obj_cur.kind() catch { std.json.Bad { .. } => return out }
+    if !(k is .Object) {
+        return out
+    }
+    let cur = obj_cur
+    loop {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let cls_key = f.key_str() catch { std.json.Bad { .. } => continue }
+        let norm_cls = cls_key.replace(".", "/")
+        let inner = parse_str_str_object(f.value)
+        if !inner.is_empty() {
+            out.insert(move norm_cls, move inner)
+        }
+    }
+    out
+}
+
+/// Parse a SpongePowered `*.refmap.json` file (`mappings` + `data.<env>`).
+/// @derived org/spongepowered/asm/mixin/refmap/ReferenceMapper.readJson
+pub fn parse_refmap_json(raw: [u8], path: str) -> RefmapData fails { MetaError } {
+    let root = std.json.Cursor.new(raw)
+    let rk = root.kind() catch {
+        std.json.Bad { .. } => fail .Json { path: path.clone(), detail: "invalid refmap json" }
+    }
+    if !(rk is .Object) {
+        fail .Json { path: path.clone(), detail: "refmap root must be json object" }
+    }
+    let mappings: Map<str, Map<str, str>> = Map.new()
+    if (root.opt_field("mappings") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+        mappings = parse_class_map_object(mc)
+    }
+    let env_data: Map<str, Map<str, Map<str, str>>> = Map.new()
+    if (root.opt_field("data") catch { std.json.Bad { .. } => .None }) is .Some(dc) {
+        let dk = dc.kind() catch { std.json.Bad { .. } => .Null }
+        if dk is .Object {
+            let cur = dc
+            loop {
+                let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(f) = f_opt else { break }
+                let env_key = f.key_str() catch { std.json.Bad { .. } => continue }
+                let cls_map = parse_class_map_object(f.value)
+                if !cls_map.is_empty() {
+                    env_data.insert(move env_key, move cls_map)
+                }
+            }
+        }
+    }
+    RefmapData {
+        path: path.clone(),
+        mappings: move mappings,
+        env_data: move env_data,
+    }
+}
+
+/// @derived org/spongepowered/asm/mixin/refmap/ReferenceMapper.remapWithContext
+priv fn lookup_in_class_map(cmap: Map<str, Map<str, str>>, mixin_class: str, key: str) -> Option<str> {
+    if cmap.get_view(mixin_class) is .Some(inner) {
+        if inner.lookup(key) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    let dot_cls = mixin_class.replace("/", ".")
+    if dot_cls != mixin_class {
+        if cmap.get_view(dot_cls) is .Some(inner) {
+            if inner.lookup(key) is .Some(v) {
+                return .Some(move v)
+            }
+        }
+    }
+    .None
+}
+
+/// @derived org/spongepowered/asm/mixin/refmap/IReferenceMapper.getContext
+pub struct RefmapQuery {
+    pub preferred_path: str
+    pub env: str
+}
+
+/// Look up a Mixin selector/target key in a list of loaded `RefmapData` tables.
+/// Checks `env` inside `data.<env>` first when non-empty, then falls back to `mappings`.
+/// @derived org/spongepowered/asm/mixin/refmap/ReferenceMapper.remapWithContext
+pub fn refmap_lookup(
+    refmaps: [RefmapData],
+    query: RefmapQuery,
+    mixin_class: str,
+    key: str,
+) -> Option<str> {
+    if key.is_empty() || refmaps.is_empty() {
+        return .None
+    }
+    // Pass 1: preferred refmap path declared by this mixin's config
+    if !query.preferred_path.is_empty() {
+        for rm in refmaps {
+            if rm.path == query.preferred_path {
+                if !query.env.is_empty() {
+                    if rm.env_data.get_view(query.env) is .Some(em) {
+                        if lookup_in_class_map(em, mixin_class, key) is .Some(v) {
+                            return .Some(move v)
+                        }
+                    }
+                }
+                if lookup_in_class_map(rm.mappings, mixin_class, key) is .Some(v) {
+                    return .Some(move v)
+                }
+            }
+        }
+    }
+    // Mixin reads no other refmap: a jar built for two loaders carries one whose names are the other's.
+    .None
+}
+
+/// @derived org/spongepowered/asm/mixin/injection/selectors/TargetSelector.parseAndValidate
+priv fn remap_selector_list(
+    sels: [str],
+    refmaps: [RefmapData],
+    query: RefmapQuery,
+    mixin_class: str,
+    allow_remap: bool,
+    mut remap_hits: u64,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(sels.len())
+    for s in sels {
+        if allow_remap {
+            if refmap_lookup(refmaps, query, mixin_class, s) is .Some(mapped) {
+                remap_hits += 1u64
+                if !out.contains(mapped) {
+                    out.push(move mapped)
+                }
+                continue // the name as written may be another method's here
+            }
+        }
+        if !out.contains(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// @derived org/spongepowered/asm/mixin/injection/selectors/MemberInfo.parse
+priv fn remap_at_spec(
+    at: AtSpec,
+    refmaps: [RefmapData],
+    query: RefmapQuery,
+    mixin_class: str,
+    allow_remap: bool,
+    mut remap_hits: u64,
+) -> AtSpec {
+    let target = at.target.clone()
+    if allow_remap && !target.is_empty() {
+        if refmap_lookup(refmaps, query, mixin_class, target) is .Some(mapped) {
+            remap_hits += 1u64
+            target = move mapped
+        }
+    }
+    AtSpec {
+        value: at.value.clone(),
+        target: move target,
+        ordinal: at.ordinal,
+        shift: at.shift.clone(),
+        by: at.by,
+        opcode: at.opcode,
+        args: clone_str_vec(at.args.view_of()),
+    }
+}
+
+/// Parse a refmap field entry like `"field_1361:I"` or `"Lnet/minecraft/class_1;field_1361:I"` into field name.
+/// @derived org/spongepowered/asm/mixin/injection/selectors/MemberInfo.parse
+pub fn parse_refmap_field_name(mapped: str) -> str {
+    let s = mapped.trim()
+    let after_owner: str = if s.starts_with("L") {
+        let semi_opt: Option<u64> = try { .Some(s.find(";")?) } catch { NotFound => .None }
+        if semi_opt is .Some(si) {
+            s[si + 1u64..s.len()].clone()
+        } else {
+            s
+        }
+    } else {
+        s
+    }
+    let colon_opt: Option<u64> = try { .Some(after_owner.find(":")?) } catch { NotFound => .None }
+    if colon_opt is .Some(ci) {
+        after_owner[0u64..ci].clone()
+    } else {
+        after_owner
+    }
+}
+
+/// Parse a refmap method entry like `"Lnet/minecraft/class_1;method_2(I)V"` into method name.
+/// @derived org/spongepowered/asm/mixin/injection/selectors/MemberInfo.parse
+pub fn parse_refmap_method_name(mapped: str) -> str {
+    let s = mapped.trim()
+    let after_owner: str = if s.starts_with("L") {
+        let semi_opt: Option<u64> = try { .Some(s.find(";")?) } catch { NotFound => .None }
+        if semi_opt is .Some(si) {
+            s[si + 1u64..s.len()].clone()
+        } else {
+            s
+        }
+    } else {
+        s
+    }
+    let paren_opt: Option<u64> = try { .Some(after_owner.find("(")?) } catch { NotFound => .None }
+    if paren_opt is .Some(pi) {
+        after_owner[0u64..pi].clone()
+    } else {
+        after_owner
+    }
+}
+
+/// Apply loaded refmaps onto a `MixinClassSpec`, returning `(remapped_spec, remap_hit_count)`.
+/// Keeps original names as fallback aliases where appropriate so both Intermediary/SRG
+/// and Mojang-mapped target JARs match seamlessly.
+/// @derived org/spongepowered/asm/mixin/refmap/RemappingReferenceMapper
+pub fn apply_refmap_to_spec(
+    spec: MixinClassSpec,
+    refmaps: [RefmapData],
+    preferred_path: str,
+    env: str,
+) -> (MixinClassSpec, u64) {
+    let hits: u64 = 0u64
+    let mcls = spec.mixin_class
+    let query = RefmapQuery { preferred_path: preferred_path.clone(), env: env.clone() }
+
+    // 1. Target classes
+    let targets: Vec<str> = []
+    for tc in spec.target_classes.view_of() {
+        let dot_tc = tc.replace("/", ".")
+        if refmap_lookup(refmaps, query, mcls, tc) is .Some(mapped) {
+            let norm = descriptor_to_internal_name(mapped)
+            if !norm.is_empty() && !targets.contains(norm) {
+                targets.push(move norm)
+                hits += 1u64
+            }
+        } else if refmap_lookup(refmaps, query, mcls, dot_tc) is .Some(mapped) {
+            let norm = descriptor_to_internal_name(mapped)
+            if !norm.is_empty() && !targets.contains(norm) {
+                targets.push(move norm)
+                hits += 1u64
+            }
+        }
+        if !targets.contains(tc) {
+            targets.push(tc.clone())
+        }
+    }
+
+    // 2. Injects
+    let injects: Vec<InjectSpec> = Vec.with_capacity(spec.injects.len())
+    for inj in spec.injects.view_of() {
+        let tms = remap_selector_list(inj.target_methods.view_of(), refmaps, query, mcls, inj.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(inj.at_points.len())
+        for at in inj.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, inj.remap, mut hits))
+        }
+        injects.push(InjectSpec {
+            handler_name: inj.handler_name.clone(),
+            handler_desc: inj.handler_desc.clone(),
+            is_static: inj.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            cancellable: inj.cancellable,
+            local_capture: inj.local_capture,
+            local_params: clone_local_params(inj.local_params.view_of()),
+            require: inj.require,
+            remap: inj.remap,
+        })
+    }
+
+    // 3. Overwrites
+    let overwrites: Vec<OverwriteSpec> = Vec.with_capacity(spec.overwrites.len())
+    for ov in spec.overwrites.view_of() {
+        let aliases: Vec<str> = []
+        let full_key = "${ov.method_name}${ov.descriptor}"
+        if refmap_lookup(refmaps, query, mcls, full_key) is .Some(mapped) {
+            let mn = parse_refmap_method_name(mapped)
+            if !mn.is_empty() && mn != ov.method_name {
+                aliases.push(move mn)
+                hits += 1u64
+            }
+        } else if refmap_lookup(refmaps, query, mcls, ov.method_name) is .Some(mapped) {
+            let mn = parse_refmap_method_name(mapped)
+            if !mn.is_empty() && mn != ov.method_name {
+                aliases.push(move mn)
+                hits += 1u64
+            }
+        }
+        for a in ov.aliases.view_of() {
+            if !aliases.contains(a) { aliases.push(a.clone()) }
+        }
+        overwrites.push(OverwriteSpec {
+            method_name: ov.method_name.clone(),
+            descriptor: ov.descriptor.clone(),
+            is_static: ov.is_static,
+            aliases: move aliases,
+        })
+    }
+
+    // 4. Accessors
+    let accessors: Vec<AccessorSpec> = Vec.with_capacity(spec.accessors.len())
+    for acc in spec.accessors.view_of() {
+        let tf = acc.target_field.clone()
+        if refmap_lookup(refmaps, query, mcls, acc.target_field) is .Some(mapped) {
+            let fn_name = parse_refmap_field_name(mapped)
+            if !fn_name.is_empty() {
+                tf = move fn_name
+                hits += 1u64
+            }
+        }
+        accessors.push(AccessorSpec {
+            method_name: acc.method_name.clone(),
+            descriptor: acc.descriptor.clone(),
+            target_field: move tf,
+            is_setter: acc.is_setter,
+            is_mutable: acc.is_mutable,
+            is_static: acc.is_static,
+        })
+    }
+
+    // 5. Invokers
+    let invokers: Vec<InvokerSpec> = Vec.with_capacity(spec.invokers.len())
+    for inv in spec.invokers.view_of() {
+        let tm = inv.target_method.clone()
+        let full_key = "${inv.target_method}${inv.descriptor}"
+        if refmap_lookup(refmaps, query, mcls, full_key) is .Some(mapped) {
+            let mn = parse_refmap_method_name(mapped)
+            if !mn.is_empty() {
+                tm = move mn
+                hits += 1u64
+            }
+        } else if refmap_lookup(refmaps, query, mcls, inv.target_method) is .Some(mapped) {
+            let mn = parse_refmap_method_name(mapped)
+            if !mn.is_empty() {
+                tm = move mn
+                hits += 1u64
+            }
+        }
+        invokers.push(InvokerSpec {
+            method_name: inv.method_name.clone(),
+            descriptor: inv.descriptor.clone(),
+            target_method: move tm,
+            is_static: inv.is_static,
+        })
+    }
+
+    // 6. Redirects
+    let redirects: Vec<RedirectSpec> = Vec.with_capacity(spec.redirects.len())
+    for rd in spec.redirects.view_of() {
+        let tms = remap_selector_list(rd.target_methods.view_of(), refmaps, query, mcls, rd.remap, mut hits)
+        let at = remap_at_spec(rd.at, refmaps, query, mcls, rd.remap, mut hits)
+        redirects.push(RedirectSpec {
+            handler_name: rd.handler_name.clone(),
+            handler_desc: rd.handler_desc.clone(),
+            is_static: rd.is_static,
+            target_methods: move tms,
+            at: move at,
+            local_params: clone_local_params(rd.local_params.view_of()),
+            require: rd.require,
+            remap: rd.remap,
+        })
+    }
+
+    // 7. ModifyVariables
+    let modify_vars: Vec<ModifyVariableSpec> = Vec.with_capacity(spec.modify_vars.len())
+    for mv in spec.modify_vars.view_of() {
+        let tms = remap_selector_list(mv.target_methods.view_of(), refmaps, query, mcls, mv.remap, mut hits)
+        let at = remap_at_spec(mv.at, refmaps, query, mcls, mv.remap, mut hits)
+        modify_vars.push(ModifyVariableSpec {
+            handler_name: mv.handler_name.clone(),
+            handler_desc: mv.handler_desc.clone(),
+            is_static: mv.is_static,
+            target_methods: move tms,
+            at: move at,
+            args_only: mv.args_only,
+            index: mv.index,
+            ordinal: mv.ordinal,
+            local_params: clone_local_params(mv.local_params.view_of()),
+            require: mv.require,
+            remap: mv.remap,
+        })
+    }
+
+    // 8. ModifyArg
+    let modify_args: Vec<ModifyArgSpec> = Vec.with_capacity(spec.modify_args.len())
+    for ma in spec.modify_args.view_of() {
+        let tms = remap_selector_list(ma.target_methods.view_of(), refmaps, query, mcls, ma.remap, mut hits)
+        let at = remap_at_spec(ma.at, refmaps, query, mcls, ma.remap, mut hits)
+        modify_args.push(ModifyArgSpec {
+            handler_name: ma.handler_name.clone(),
+            handler_desc: ma.handler_desc.clone(),
+            is_static: ma.is_static,
+            target_methods: move tms,
+            at: move at,
+            arg_index: ma.arg_index,
+            local_params: clone_local_params(ma.local_params.view_of()),
+            require: ma.require,
+            remap: ma.remap,
+        })
+    }
+
+    // 9. ModifyReturnValues
+    let modify_returns: Vec<ModifyReturnValueSpec> = Vec.with_capacity(spec.modify_returns.len())
+    for mr in spec.modify_returns.view_of() {
+        let tms = remap_selector_list(mr.target_methods.view_of(), refmaps, query, mcls, mr.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(mr.at_points.len())
+        for at in mr.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, mr.remap, mut hits))
+        }
+        modify_returns.push(ModifyReturnValueSpec {
+            handler_name: mr.handler_name.clone(),
+            handler_desc: mr.handler_desc.clone(),
+            is_static: mr.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(mr.local_params.view_of()),
+            require: mr.require,
+            remap: mr.remap,
+        })
+    }
+
+    // 10. WrapOperations
+    let wrap_operations: Vec<WrapOperationSpec> = Vec.with_capacity(spec.wrap_operations.len())
+    for wo in spec.wrap_operations.view_of() {
+        let tms = remap_selector_list(wo.target_methods.view_of(), refmaps, query, mcls, wo.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(wo.at_points.len())
+        for at in wo.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, wo.remap, mut hits))
+        }
+        wrap_operations.push(WrapOperationSpec {
+            handler_name: wo.handler_name.clone(),
+            handler_desc: wo.handler_desc.clone(),
+            is_static: wo.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(wo.local_params.view_of()),
+            expressions: clone_str_vec(wo.expressions.view_of()),
+            expr_defs: clone_expr_defs(wo.expr_defs.view_of()),
+            require: wo.require,
+            remap: wo.remap,
+        })
+    }
+
+    // 11. ModifyExpressionValues
+    let modify_exprs: Vec<ModifyExpressionValueSpec> = Vec.with_capacity(spec.modify_exprs.len())
+    for me in spec.modify_exprs.view_of() {
+        let tms = remap_selector_list(me.target_methods.view_of(), refmaps, query, mcls, me.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(me.at_points.len())
+        for at in me.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, me.remap, mut hits))
+        }
+        modify_exprs.push(ModifyExpressionValueSpec {
+            handler_name: me.handler_name.clone(),
+            handler_desc: me.handler_desc.clone(),
+            is_static: me.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(me.local_params.view_of()),
+            expressions: clone_str_vec(me.expressions.view_of()),
+            expr_defs: clone_expr_defs(me.expr_defs.view_of()),
+            require: me.require,
+            remap: me.remap,
+        })
+    }
+
+    // 12. WrapWithConditions
+    let wrap_conditions: Vec<WrapWithConditionSpec> = Vec.with_capacity(spec.wrap_conditions.len())
+    for wc in spec.wrap_conditions.view_of() {
+        let tms = remap_selector_list(wc.target_methods.view_of(), refmaps, query, mcls, wc.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(wc.at_points.len())
+        for at in wc.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, wc.remap, mut hits))
+        }
+        wrap_conditions.push(WrapWithConditionSpec {
+            handler_name: wc.handler_name.clone(),
+            handler_desc: wc.handler_desc.clone(),
+            is_static: wc.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(wc.local_params.view_of()),
+            expressions: clone_str_vec(wc.expressions.view_of()),
+            expr_defs: clone_expr_defs(wc.expr_defs.view_of()),
+            require: wc.require,
+            remap: wc.remap,
+        })
+    }
+
+    // 13. ModifyArgs
+    let modify_args_multi: Vec<ModifyArgsSpec> = Vec.with_capacity(spec.modify_args_multi.len())
+    for mam in spec.modify_args_multi.view_of() {
+        let tms = remap_selector_list(mam.target_methods.view_of(), refmaps, query, mcls, mam.remap, mut hits)
+        let at = remap_at_spec(mam.at, refmaps, query, mcls, mam.remap, mut hits)
+        modify_args_multi.push(ModifyArgsSpec {
+            handler_name: mam.handler_name.clone(),
+            handler_desc: mam.handler_desc.clone(),
+            is_static: mam.is_static,
+            target_methods: move tms,
+            at: move at,
+            local_params: clone_local_params(mam.local_params.view_of()),
+            require: mam.require,
+            remap: mam.remap,
+        })
+    }
+
+    // 14. ModifyConstants
+    let modify_constants: Vec<ModifyConstantSpec> = Vec.with_capacity(spec.modify_constants.len())
+    for mc in spec.modify_constants.view_of() {
+        let tms = remap_selector_list(mc.target_methods.view_of(), refmaps, query, mcls, mc.remap, mut hits)
+        let cs: Vec<ConstantSpec> = Vec.with_capacity(mc.constants.len())
+        for c in mc.constants.view_of() {
+            cs.push(clone_constant_spec(c))
+        }
+        modify_constants.push(ModifyConstantSpec {
+            handler_name: mc.handler_name.clone(),
+            handler_desc: mc.handler_desc.clone(),
+            is_static: mc.is_static,
+            target_methods: move tms,
+            constants: move cs,
+            local_params: clone_local_params(mc.local_params.view_of()),
+            require: mc.require,
+            remap: mc.remap,
+        })
+    }
+
+    // 15. WrapMethods
+    let wrap_methods: Vec<WrapMethodSpec> = Vec.with_capacity(spec.wrap_methods.len())
+    for wm in spec.wrap_methods.view_of() {
+        let tms = remap_selector_list(wm.target_methods.view_of(), refmaps, query, mcls, wm.remap, mut hits)
+        wrap_methods.push(WrapMethodSpec {
+            handler_name: wm.handler_name.clone(),
+            handler_desc: wm.handler_desc.clone(),
+            is_static: wm.is_static,
+            target_methods: move tms,
+            require: wm.require,
+            remap: wm.remap,
+        })
+    }
+
+    // 16. ModifyReceivers
+    let modify_receivers: Vec<ModifyReceiverSpec> = Vec.with_capacity(spec.modify_receivers.len())
+    for mrc in spec.modify_receivers.view_of() {
+        let tms = remap_selector_list(mrc.target_methods.view_of(), refmaps, query, mcls, mrc.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(mrc.at_points.len())
+        for at in mrc.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, mrc.remap, mut hits))
+        }
+        modify_receivers.push(ModifyReceiverSpec {
+            handler_name: mrc.handler_name.clone(),
+            handler_desc: mrc.handler_desc.clone(),
+            is_static: mrc.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(mrc.local_params.view_of()),
+            expressions: clone_str_vec(mrc.expressions.view_of()),
+            expr_defs: clone_expr_defs(mrc.expr_defs.view_of()),
+            require: mrc.require,
+            remap: mrc.remap,
+        })
+    }
+
+    let sfields: Vec<ShadowMember> = []
+    for f in spec.shadow_fields.view_of() {
+        sfields.push(ShadowMember { name: f.name.clone(), descriptor: f.descriptor.clone(), is_final: f.is_final, is_mutable: f.is_mutable })
+    }
+    let smethods: Vec<ShadowMember> = []
+    for m in spec.shadow_methods.view_of() {
+        smethods.push(ShadowMember { name: m.name.clone(), descriptor: m.descriptor.clone(), is_final: m.is_final, is_mutable: m.is_mutable })
+    }
+    let ufields: Vec<str> = []
+    for f in spec.unique_fields.view_of() { ufields.push(f.clone()) }
+    let umethods: Vec<str> = []
+    for m in spec.unique_methods.view_of() { umethods.push(m.clone()) }
+    let p2s: Vec<Phase2Hook> = []
+    for h in spec.phase2_hooks.view_of() {
+        let tms: Vec<str> = []
+        for t in h.target_methods.view_of() { tms.push(t.clone()) }
+        p2s.push(Phase2Hook { kind: h.kind, handler_name: h.handler_name.clone(), handler_desc: h.handler_desc.clone(), target_methods: move tms, at_value: h.at_value.clone() })
+    }
+
+    let out = MixinClassSpec {
+        mixin_class: spec.mixin_class.clone(),
+        target_classes: move targets,
+        priority: spec.priority,
+        is_interface: spec.is_interface,
+        shadow_fields: move sfields,
+        shadow_methods: move smethods,
+        unique_fields: move ufields,
+        unique_methods: move umethods,
+        injects: move injects,
+        overwrites: move overwrites,
+        accessors: move accessors,
+        invokers: move invokers,
+        redirects: move redirects,
+        modify_vars: move modify_vars,
+        modify_args: move modify_args,
+        modify_returns: move modify_returns,
+        wrap_operations: move wrap_operations,
+        modify_exprs: move modify_exprs,
+        wrap_conditions: move wrap_conditions,
+        modify_args_multi: move modify_args_multi,
+        modify_constants: move modify_constants,
+        wrap_methods: move wrap_methods,
+        modify_receivers: move modify_receivers,
+        phase2_hooks: move p2s,
+    }
+    (move out, hits)
+}

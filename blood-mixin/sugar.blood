@@ -1,0 +1,263 @@
+/// MixinExtras' `LocalRef` parameters: `@Share` values that live for one call of the target method, and `@Local`
+/// references that write the target's own local back. The stubs name their holders by a slot no method reaches;
+/// `finish_sugar` gives each a real one once the class is woven.
+namespace mixin
+
+/// `@Share` holders are slots from here on, one per (mixin package, share name).
+const SHARE_SLOTS: u16 = 0xfe00u16
+/// `@Local` references, one per use.
+const REF_SLOTS: u16 = 0xf000u16
+
+@derive(Eq, Show)
+pub struct SugarState {
+    shares: Vec<(str, str)> = []
+    refs: Vec<SugarRef> = []
+}
+
+@derive(Eq, Show)
+pub struct SugarRef {
+    ref_type: str
+    value_type: str
+    local: u16
+}
+
+/// The `LocalRef` family member `ty` names, or "".
+/// @derived com/llamalad7/mixinextras/sugar/impl/ref/LocalRefUtils.getInterfaceFor
+priv fn ref_interface(ty: JvmType) -> str {
+    let .Ref { desc } = ty else { return "" }
+    if !desc.starts_with("Lcom/llamalad7/mixinextras/sugar/ref/") { return "" }
+    desc[1u64..desc.len() - 1u64].clone()
+}
+
+/// @derived com/llamalad7/mixinextras/sugar/impl/ref/LocalRefUtils
+priv fn ref_impl(iface: str) -> str {
+    "${iface.replace("mixinextras/sugar/ref/", "mixinextras/sugar/impl/ref/generated/")}Impl"
+}
+
+/// What a holder's `get` and `set` carry.
+/// @derived com/llamalad7/mixinextras/sugar/impl/ref/LocalRefUtils
+priv fn ref_value(iface: str) -> str {
+    match iface[36u64..iface.len()] {
+        "LocalBooleanRef" => "Z"
+        "LocalByteRef" => "B"
+        "LocalCharRef" => "C"
+        "LocalShortRef" => "S"
+        "LocalIntRef" => "I"
+        "LocalLongRef" => "J"
+        "LocalFloatRef" => "F"
+        "LocalDoubleRef" => "D"
+        _ => "Ljava/lang/Object;"
+    }
+}
+
+/// @derived JVMS §6.5 wide
+priv fn emit_wide(mut bc: Vec<u8>, op: u8, slot: u16) {
+    bc.push(0xc4u8)
+    bc.push(op)
+    emit_u16(mut bc, slot)
+}
+
+/// @derived com/llamalad7/mixinextras/sugar/impl/ref/LocalRefUtils
+priv fn emit_new_holder(mut cf: ClassFile, mut bc: Vec<u8>, impl_name: str) fails { WeaveError } {
+    let cls = try { cp_add_class(mut cf.cp, impl_name)? } catch { err => fail .Class { err } }
+    let ctor = try { cp_add_methodref(mut cf.cp, impl_name, "<init>", "()V")? } catch { err => fail .Class { err } }
+    bc.push(0xbbu8) // new
+    emit_u16(mut bc, cls)
+    bc.push(0x59u8) // dup
+    bc.push(0xb7u8) // invokespecial
+    emit_u16(mut bc, ctor)
+}
+
+/// Load a `@Share` holder.
+/// @derived com/llamalad7/mixinextras/sugar/impl/ShareSugarApplicator
+pub fn emit_share(mut bc: Vec<u8>, ty: JvmType, key: str, mut state: SugarState) {
+    let at = state.shares.len()
+    for i in 0u64..state.shares.len() { if state.shares.view_of()[i].0 == key { at = i } }
+    if at == state.shares.len() { state.shares.push((key.clone(), ref_interface(ty))) }
+    emit_wide(mut bc, 0x19u8, SHARE_SLOTS + at.to_u16())
+}
+
+/// Wrap the local in `slot` in a holder, keep it, and load it.
+/// @derived com/llamalad7/mixinextras/sugar/impl/LocalRefSugarApplicator
+pub fn emit_local_ref(mut cf: ClassFile, mut bc: Vec<u8>, ty: JvmType, value: JvmType, slot: u16, mut state: SugarState) fails { WeaveError } {
+    let iface = ref_interface(ty)
+    let impl_name = ref_impl(iface)
+    emit_new_holder(mut cf, mut bc, impl_name)?
+    bc.push(0x59u8) // dup
+    emit_load(mut bc, value, slot)
+    let set = try { cp_add_methodref(mut cf.cp, impl_name, "set", "(${ref_value(iface)})V")? } catch { err => fail .Class { err } }
+    bc.push(0xb6u8) // invokevirtual
+    emit_u16(mut bc, set)
+    let holder = REF_SLOTS + state.refs.len().to_u16()
+    emit_wide(mut bc, 0x3au8, holder)
+    emit_wide(mut bc, 0x19u8, holder)
+    state.refs.push(SugarRef { ref_type: move iface, value_type: jvm_type_to_desc(value), local: slot })
+}
+
+/// The type a `LocalRef` parameter's local has.
+/// @derived com/llamalad7/mixinextras/sugar/impl/LocalRefSugarApplicator
+pub fn ref_local_type(ty: JvmType, generic: str) -> JvmType fails { WeaveError } {
+    let iface = ref_interface(ty)
+    let value = ref_value(iface)
+    parse_field_type(if value == "Ljava/lang/Object;" && !generic.is_empty() { generic.clone() } else { move value })?
+}
+
+/// The erased argument of `LocalRef<T>` at parameter `index` of a generic method signature, or "".
+/// @derived com/llamalad7/mixinextras/utils/GenericParamParser
+pub fn local_ref_argument(signature: str, index: u64) -> str {
+    let s = std.bytes.of_str(signature)
+    let b = s.view_of()
+    let i: u64 = 0u64
+    while i < b.len() && b[i] != 40u8 { i += 1u64 }
+    i += 1u64
+    let at: u64 = 0u64
+    while i < b.len() && b[i] != 41u8 {
+        let start = i
+        while b[i] == 91u8 { i += 1u64 }
+        if b[i] == 76u8 || b[i] == 84u8 {
+            let depth: u64 = 0u64
+            while b[i] != 59u8 || depth > 0u64 {
+                if b[i] == 60u8 { depth += 1u64 }
+                if b[i] == 62u8 { depth -= 1u64 }
+                i += 1u64
+            }
+        }
+        i += 1u64
+        if at == index {
+            let text = signature[start..i].clone()
+            let open = text.find("<") catch { NotFound => return "" }
+            return erase_argument(text[open + 1u64..text.len() - 2u64].clone())
+        }
+        at += 1u64
+    }
+    ""
+}
+
+/// @derived JVMS §4.6 type erasure
+priv fn erase_argument(arg: str) -> str {
+    let s = if arg.starts_with("+") || arg.starts_with("-") { arg[1u64..arg.len()].clone() } else { arg.clone() }
+    if s.starts_with("T") || s.starts_with("*") { return "Ljava/lang/Object;" }
+    let open = s.find("<") catch { NotFound => return s }
+    "${s[0u64..open]};"
+}
+
+/// Load a sugar parameter of the `LocalRef` family. `.None` when `lp` is not one; `false` when its local was not found.
+/// @derived com/llamalad7/mixinextras/sugar/impl/LocalRefSugarApplicator
+priv fn emit_ref_param(
+    mut cf: ClassFile, mut bc: Vec<u8>, cur_code: CodeAttr, lvt: [LvtEntry], is_static: bool, sig: MethodSig, pc: u64,
+    ty: JvmType, lp: LocalParamSpec, mut stats: WeaveStats,
+) -> Option<bool> fails { WeaveError } {
+    if ref_interface(ty).is_empty() { return .None }
+    if !lp.share.is_empty() {
+        emit_share(mut bc, ty, lp.share, mut stats.sugar)
+        return .Some(true)
+    }
+    let value = ref_local_type(ty, lp.ref_type)?
+    let .Some(slot) = resolve_local_slot(cur_code, lvt, is_static, sig, pc, value, .Some(clone_local_param(lp)), 0i32)? else { return .Some(false) }
+    emit_local_ref(mut cf, mut bc, ty, value, slot, mut stats.sugar)?
+    .Some(true)
+}
+
+/// Give this class's holders real slots: a shared one is made as the method starts, and a `@Local` reference is read
+/// back into its local after the handler returns.
+/// @derived com/llamalad7/mixinextras/sugar/impl/SugarPostProcessingExtension
+pub fn finish_sugar(mut cf: ClassFile, mut stats: WeaveStats) fails { WeaveError } {
+    if stats.sugar.shares.is_empty() && stats.sugar.refs.is_empty() { return }
+    let state = std.mem.replace(mut stats.sugar, SugarState {})
+    for mi in 0u64..cf.methods.len() {
+        let taken = std.mem.replace(mut cf.methods[mi].code, .None)
+        let .Some(code) = taken else { continue }
+        let real: Map<u64, u16> = Map.new()
+        let patches: Vec<BytecodePatch> = []
+        let head: Vec<u8> = []
+        let pc: u64 = 0u64
+        let waiting: Vec<u64> = []
+        while pc < code.bytecode.len() {
+            let op = code.bytecode.view_of()[pc]
+            let len = instr_len(code.bytecode.view_of(), pc)?
+            if op == 0xc4u8 {
+                let slot = read_be_u16(code.bytecode.view_of(), pc + 2u64)
+                if slot >= REF_SLOTS {
+                    if !real.contains(slot.to_u64()) {
+                        real.insert(slot.to_u64(), code.max_locals)
+                        if slot >= SHARE_SLOTS {
+                            emit_new_holder(mut cf, mut head, ref_impl(state.shares.view_of()[(slot - SHARE_SLOTS).to_u64()].1))?
+                            emit_wide(mut head, 0x3au8, code.max_locals)
+                        }
+                        code.max_locals += 1u16
+                    }
+                    if slot < SHARE_SLOTS && code.bytecode.view_of()[pc + 1u64] == 0x3au8 { waiting.push((slot - REF_SLOTS).to_u64()) }
+                    write_be_u16_at(mut code.bytecode, pc + 2u64, real.lookup(slot.to_u64()) ?? 0u16)
+                }
+            } else if (op == 0xb7u8 || op == 0xb8u8) && !waiting.is_empty() {
+                let callee = member_at(cf, read_be_u16(code.bytecode.view_of(), pc + 1u64))?
+                if callee.0 == cf.this_name && callee.1.starts_with("blood_mixin$$") {
+                    let back: Vec<u8> = []
+                    for w in waiting.view_of() {
+                        let r = state.refs.view_of()[w]
+                        let impl_name = ref_impl(r.ref_type)
+                        let get = try { cp_add_methodref(mut cf.cp, impl_name, "get", "()${ref_value(r.ref_type)}")? } catch { err => fail .Class { err } }
+                        emit_wide(mut back, 0x19u8, real.lookup(w + REF_SLOTS.to_u64()) ?? 0u16)
+                        back.push(0xb6u8) // invokevirtual
+                        emit_u16(mut back, get)
+                        let value = parse_field_type(r.value_type)?
+                        if value is .Ref { .. } { emit_checkcast_if_needed(mut cf, mut back, .Ref { desc: "Ljava/lang/Object;" }, value)? }
+                        emit_store(mut back, value, r.local)
+                    }
+                    waiting.clear()
+                    patches.push(BytecodePatch { pc: pc + len, replace_len: 0u64, stub: move back, after: true })
+                }
+            }
+            pc += len
+        }
+        // Ahead of everything: a `try` that covers the whole method must find the holders made.
+        if !head.is_empty() { patches.push(BytecodePatch { pc: 0u64, replace_len: 0u64, stub: move head, after: true }) }
+        if !real.is_empty() { code.max_stack += 4u16 }
+        cf.methods[mi].code = .Some(move code)
+        if !patches.is_empty() { splice_method(mut cf, mi, move patches, mut stats)? }
+    }
+}
+
+/// The holder classes the woven code makes, by name.
+/// @derived com/llamalad7/mixinextras/sugar/impl/ref/LocalRefClassGenerator.generateClass
+pub fn holder_classes() -> Vec<(str, Vec<u8>)> fails { WeaveError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for kind in ["Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double", ""] {
+        let iface = "com/llamalad7/mixinextras/sugar/ref/Local${kind}Ref"
+        let name = ref_impl(iface)
+        let value = ref_value(iface)
+        let ty = parse_field_type(value)?
+        let cf = ClassFile {
+            minor_version: 0u16, major_version: 52u16, cp: [.Empty], access_flags: ACC_PUBLIC | 0x0020u16, this_class: 0u16, super_class: 0u16,
+            this_name: name.clone(), super_name: "java/lang/Object", interfaces: [], interface_names: [iface.clone()],
+            fields: [], methods: [], attrs: [], bootstrap_methods: [], annotations: [], stands_for: Map.new(),
+        }
+        let refs = try {
+            cf.this_class = cp_add_class(mut cf.cp, name)?
+            cf.super_class = cp_add_class(mut cf.cp, "java/lang/Object")?
+            let i = cp_add_class(mut cf.cp, iface)?
+            cf.interfaces.push(i)
+            let fname = cp_add_utf8(mut cf.cp, "value")?
+            let fdesc = cp_add_utf8(mut cf.cp, value)?
+            cf.fields.push(FieldInfo { access_flags: ACC_PRIVATE, name_index: fname, descriptor_index: fdesc, name: "value", descriptor: value.clone(), attrs: [], annotations: [] })
+            let field = cp_add_fieldref(mut cf.cp, name, "value", value)?
+            (field, cp_add_methodref(mut cf.cp, "java/lang/Object", "<init>", "()V")?)
+        } catch { err => fail .Class { err } }
+        let init: Vec<u8> = [0x2au8, 0xb7u8]
+        emit_u16(mut init, refs.1)
+        init.push(0xb1u8)
+        let get: Vec<u8> = [0x2au8, 0xb4u8]
+        emit_u16(mut get, refs.0)
+        emit_return(mut get, ty)
+        let set: Vec<u8> = [0x2au8]
+        emit_load(mut set, ty, 1u16)
+        set.push(0xb5u8)
+        emit_u16(mut set, refs.0)
+        set.push(0xb1u8)
+        add_synthesized_method(mut cf, ACC_PUBLIC, "<init>", "()V", CodeAttr { max_stack: 1u16, max_locals: 1u16, bytecode: move init, exception_table: [], attrs: [] })?
+        add_synthesized_method(mut cf, ACC_PUBLIC, "get", "()$value", CodeAttr { max_stack: 2u16, max_locals: 1u16, bytecode: move get, exception_table: [], attrs: [] })?
+        add_synthesized_method(mut cf, ACC_PUBLIC, "set", "($value)V", CodeAttr { max_stack: 3u16, max_locals: 3u16, bytecode: move set, exception_table: [], attrs: [] })?
+        out.push((name.clone(), try { write_class(cf)? } catch { err => fail .Class { err } }))
+    }
+    out
+}

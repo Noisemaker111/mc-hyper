@@ -1,0 +1,266 @@
+/// The members a mixin brings to its target besides its injectors: fields, plain methods, lambda bodies, and the
+/// static and instance initializers.
+namespace mixin
+
+/// Two mixins, or a mixin and its target, both compile a `lambda$name$0`. Give each mixin's its own names before any
+/// is merged.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinPreProcessorStandard.prepareMethod
+pub fn isolate_lambdas(mut bundle: ModWeaveBundle, mut seq: u64) {
+    for m in 0u64..bundle.mixins.len() {
+        seq += 1u64
+        for i in 0u64..bundle.mixins.view_of()[m].class_file.methods.len() {
+            let old = bundle.mixins.view_of()[m].class_file.methods.view_of()[i].name.clone()
+            if (bundle.mixins.view_of()[m].class_file.methods.view_of()[i].access_flags & ACC_SYNTHETIC) == 0u16 || !old.starts_with("lambda$$") { continue }
+            let fresh = "lambda$$m$seq$$${old[7u64..old.len()]}"
+            for c in 1u64..bundle.mixins.view_of()[m].class_file.cp.len() {
+                let hit = bundle.mixins.view_of()[m].class_file.cp.view_of()[c] is .Utf8 { text, .. } && text == old
+                if hit { bundle.mixins[m].class_file.cp[c] = .Utf8 { text: fresh.clone(), raw_bytes: encode_mutf8(fresh) } }
+            }
+            bundle.mixins[m].class_file.methods[i].name = move fresh
+        }
+    }
+}
+
+/// Whether the mixin's own code calls this member by name.
+/// @derived org/spongepowered/asm/mixin/transformer/ClassInfo.findMethodInHierarchy
+priv fn calls_own(cf: ClassFile, name: str, desc: str) -> bool {
+    for i in 1u64..cf.cp.len() {
+        if !(cf.cp.view_of()[i] is .Methodref { .. }) { continue }
+        let at = member_at(cf, i.to_u16()) catch { _ => continue }
+        if at.0 == cf.this_name && at.1 == name && at.2 == desc { return true }
+    }
+    false
+}
+
+/// Whether an annotation gives the method to another step: an injector, `@Shadow`, `@Overwrite`, `@Accessor`, `@Invoker`.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyNormalMethod
+priv fn is_plain_member(m: MethodInfo) -> bool {
+    for a in m.annotations.view_of() {
+        let t = a.type_desc
+        if t.ends_with("/Unique;") || t.ends_with("/Intrinsic;") || t.ends_with("/Debug;") || t.ends_with("/SoftOverride;") || t.ends_with("/Final;") { continue }
+        if t.starts_with("Lorg/spongepowered/asm/mixin/") || t.starts_with("Lcom/llamalad7/mixinextras/") { return false }
+    }
+    true
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyMixin
+pub fn merge_members(mixin_cf: ClassFile, spec: MixinClassSpec, mut target_cf: ClassFile, mut stats: WeaveStats) fails { WeaveError } {
+    let from = mixin_cf.this_name.clone()
+    let to = target_cf.this_name.clone()
+    // An accessor interface is implemented by its target, which inherits its other members.
+    if spec.is_interface && (target_cf.access_flags & ACC_INTERFACE) == 0u16 { return }
+    for f in mixin_cf.fields.view_of() {
+        let shadowed = false
+        for sf in spec.shadow_fields.view_of() { if sf.name == f.name { shadowed = true } }
+        let desc = remap_descriptor(f.descriptor, from, to)
+        if shadowed || find_field_index(target_cf, f.name, desc) is .Some(_) { continue }
+        let nidx = try { cp_add_utf8(mut target_cf.cp, f.name)? } catch { err => fail .Class { err } }
+        let didx = try { cp_add_utf8(mut target_cf.cp, desc)? } catch { err => fail .Class { err } }
+        // Its initializer runs from a merged method, which may not write a final field.
+        target_cf.fields.push(FieldInfo {
+            access_flags: f.access_flags & (0xffffu16 ^ ACC_FINAL),
+            name_index: nidx,
+            descriptor_index: didx,
+            name: f.name.clone(),
+            descriptor: move desc,
+            attrs: [],
+            annotations: [],
+        })
+        stats.unique_fields_copied += 1u64
+    }
+    for m in mixin_cf.methods.view_of() {
+        if m.name == "<init>" || m.name == "<clinit>" { continue }
+        // A handler is merged under a name of its own; one the mixin also calls itself is needed under both.
+        let is_shadow = for sm in spec.shadow_methods.view_of() { if sm.name == m.name && sm.descriptor == m.descriptor { break true } } else { false }
+        if !is_plain_member(m) && (is_shadow || !calls_own(mixin_cf, m.name, m.descriptor)) { continue }
+        let .Some(mc) = m.code else { continue }
+        let desc = remap_descriptor(m.descriptor, from, to)
+        let own = has_annotation(m.annotations.view_of(), "Lorg/spongepowered/asm/mixin/Unique;")
+        let there = find_method_index(target_cf, m.name, desc)
+        // `@Unique` never replaces the target's own method, and a bridge is only a filler.
+        if there is .Some(_) && (own || (m.access_flags & ACC_SYNTHETIC) != 0u16) { continue }
+        let remapped = remap_code_attr(mixin_cf, mut target_cf, mc, from, to)?
+        if there is .Some(at) {
+            target_cf.methods[at].code = .Some(move remapped)
+        } else {
+            add_synthesized_method(mut target_cf, m.access_flags, m.name, desc, move remapped)?
+        }
+        stats.unique_methods_copied += 1u64
+    }
+    if spec.is_interface { return }
+    merge_static_init(mixin_cf, mut target_cf, mut stats)?
+    merge_instance_init(mixin_cf, mut target_cf, mut stats)?
+}
+
+/// `super.method()` in a mixin means the target's superclass, whatever class the mixin itself extends.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinTargetContext.transformSuperMethod
+pub fn super_call(mixin_cf: ClassFile, mut target_cf: ClassFile, index: u16) -> Option<u16> fails { WeaveError } {
+    let at = member_at(mixin_cf, index)?
+    if at.1 == "<init>" || at.0 != mixin_cf.super_name || at.0 == "java/lang/Object" { return .None }
+    let desc = remap_descriptor(at.2, mixin_cf.this_name, target_cf.this_name)
+    let above = target_cf.super_name.clone()
+    .Some(try { cp_add_methodref(mut target_cf.cp, above, at.1, desc)? } catch { err => fail .Class { err } })
+}
+
+/// The number of methods merged initializers have used up in this class.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyInitialisers
+priv fn initializer_name(cf: ClassFile, kind: str) -> str {
+    let n: u64 = 0u64
+    for m in cf.methods.view_of() { if m.name.starts_with("blood_mixin$$$kind$$") { n += 1u64 } }
+    "blood_mixin$$$kind$$$n"
+}
+
+/// The mixin's `<clinit>` runs at the end of the target's.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyClassInitialisers / mergeing of `<clinit>`
+priv fn merge_static_init(mixin_cf: ClassFile, mut target_cf: ClassFile, mut stats: WeaveStats) fails { WeaveError } {
+    let .Some(si) = find_method_index(mixin_cf, "<clinit>", "()V") else { return }
+    let .Some(code) = mixin_cf.methods.view_of()[si].code else { return }
+    let name = initializer_name(target_cf, "clinit")
+    let body = remap_code_attr(mixin_cf, mut target_cf, code, mixin_cf.this_name, target_cf.this_name)?
+    add_synthesized_method(mut target_cf, ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC, name, "()V", move body)?
+    let mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, name, "()V")? } catch { err => fail .Class { err } }
+    let call: Vec<u8> = [0xb8u8]
+    emit_u16(mut call, mref)
+    stats.unique_methods_copied += 1u64
+    let .Some(ti) = find_method_index(target_cf, "<clinit>", "()V") else {
+        call.push(0xb1u8)
+        add_synthesized_method(mut target_cf, ACC_STATIC, "<clinit>", "()V", CodeAttr { max_stack: 0u16, max_locals: 0u16, bytecode: move call, exception_table: [], attrs: [] })?
+        return
+    }
+    let .Some(cur) = target_cf.methods.view_of()[ti].code else { return }
+    let ends = find_return_pcs(cur.bytecode.view_of())?
+    let patches: Vec<BytecodePatch> = []
+    for pc in ends.view_of() { patches.push(BytecodePatch { pc, replace_len: 0u64, stub: call.slice(0u64, call.len()) }) }
+    splice_method(mut target_cf, ti, move patches, mut stats)?
+}
+
+/// The mixin's field initializers run right after each target constructor's `super(...)`.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyInitialisers, struct/Constructor
+priv fn merge_instance_init(mixin_cf: ClassFile, mut target_cf: ClassFile, mut stats: WeaveStats) fails { WeaveError } {
+    let source: Option<u64> = .None
+    for i in 0u64..mixin_cf.methods.len() { if mixin_cf.methods.view_of()[i].name == "<init>" { source = .Some(i); break } }
+    let .Some(si) = source else { return }
+    let .Some(code) = mixin_cf.methods.view_of()[si].code else { return }
+    let keep = initializer_pcs(mixin_cf, code)?
+    if keep.is_empty() { return }
+    // What is the constructor's own becomes nothing; every pc keeps its place.
+    let own = code.bytecode.slice(0u64, code.bytecode.len())
+    let pc: u64 = 0u64
+    while pc < code.bytecode.len() {
+        let len = instr_len(code.bytecode.view_of(), pc)?
+        if !keep.view_of()[pc] {
+            let ends = own.view_of()[pc] == 0xb1u8 || pc + len == own.len()
+            for i in pc..pc + len { own[i] = 0u8 }
+            if ends { own[pc] = 0xb1u8 }
+        }
+        pc += len
+    }
+    let handlers: Vec<ExceptionHandler> = []
+    for ex in code.exception_table.view_of() { handlers.push(ExceptionHandler { start_pc: ex.start_pc, end_pc: ex.end_pc, handler_pc: ex.handler_pc, catch_type: ex.catch_type }) }
+    let attrs: Vec<RawAttr> = []
+    for a in code.attrs.view_of() { attrs.push(RawAttr { name_index: a.name_index, name: a.name.clone(), data: a.data.slice(0u64, a.data.len()) }) }
+    let kept = CodeAttr { max_stack: code.max_stack, max_locals: code.max_locals, bytecode: move own, exception_table: move handlers, attrs: move attrs }
+    let body = remap_code_attr(mixin_cf, mut target_cf, kept, mixin_cf.this_name, target_cf.this_name)?
+    let name = initializer_name(target_cf, "init")
+    add_synthesized_method(mut target_cf, ACC_PRIVATE | ACC_SYNTHETIC, name, "()V", move body)?
+    stats.unique_methods_copied += 1u64
+    let mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, name, "()V")? } catch { err => fail .Class { err } }
+    for i in 0u64..target_cf.methods.len() {
+        if target_cf.methods.view_of()[i].name != "<init>" { continue }
+        let .Some(cur) = target_cf.methods.view_of()[i].code else { continue }
+        let .Some(pc) = after_super_call(target_cf, cur.bytecode.view_of())? else { continue }
+        let call: Vec<u8> = [0x2au8, 0xb7u8] // aload_0, invokespecial
+        emit_u16(mut call, mref)
+        splice_method(mut target_cf, i, [BytecodePatch { pc, replace_len: 0u64, stub: move call }], mut stats)?
+    }
+}
+
+/// Which pcs of a mixin's constructor belong to field initializers: those after the first `<init>` call on lines
+/// outside the constructor's own, which run from that call's line to its last return's; the last line counts too where
+/// it does not start with the return. Empty when it has none.
+/// @derived org/spongepowered/asm/mixin/injection/struct/Constructor.getRange, mixin/transformer/struct/InsnRange.apply
+priv fn initializer_pcs(cf: ClassFile, code: CodeAttr) -> Vec<bool> fails { WeaveError } {
+    let bc = code.bytecode.view_of()
+    let line_at: Map<u64, u64> = Map.new()
+    for attr in code.attrs.view_of() {
+        if attr.name != "LineNumberTable" { continue }
+        let info = attr.data.view_of()
+        for k in 0u64..read_be_u16(info, 0u64).to_u64() { line_at.insert(read_be_u16(info, 2u64 + k * 4u64).to_u64(), read_be_u16(info, 4u64 + k * 4u64).to_u64()) }
+    }
+    let line: u64 = 0u64
+    let first: u64 = 0u64
+    let last: u64 = 0u64
+    let marker: Option<u64> = .None
+    let fresh = false
+    let pc: u64 = 0u64
+    while pc < bc.len() {
+        if line_at.lookup(pc) is .Some(l) { line = l; fresh = true }
+        let op = bc[pc]
+        if op == 0xb7u8 && marker is .None && member_at(cf, read_be_u16(bc, pc + 1u64))?.1 == "<init>" {
+            marker = .Some(pc)
+            first = line
+        } else if op == 0xb5u8 {
+            fresh = false
+        } else if op == 0xb1u8 {
+            last = if fresh { line } else { first }
+        }
+        pc += instr_len(bc, pc)?
+    }
+    let .Some(start) = marker else { return [] }
+    if first == 0u64 || last < first { return [] }
+    let keep: Vec<bool> = []
+    for _ in 0u64..bc.len() { keep.push(false) }
+    let inside = false
+    let any = false
+    pc = start
+    while pc < bc.len() {
+        if pc != start && line_at.lookup(pc) is .Some(l) { inside = l < first || l > last || (l == last && bc[pc] != 0xb1u8) }
+        if inside && bc[pc] != 0xb1u8 {
+            keep[pc] = true
+            any = true
+        }
+        pc += instr_len(bc, pc)?
+    }
+    if any { keep } else { [] }
+}
+
+/// The pc after a constructor's `super(...)`; `.None` when it calls `this(...)` instead.
+/// @derived org/spongepowered/asm/mixin/transformer/struct/Constructor.findDelegateInitNode
+priv fn after_super_call(cf: ClassFile, bc: [u8]) -> Option<u64> fails { WeaveError } {
+    let open: u64 = 0u64
+    let pc: u64 = 0u64
+    while pc < bc.len() {
+        let op = bc[pc]
+        if op == 0xbbu8 { open += 1u64 }
+        if op == 0xb7u8 {
+            let at = member_at(cf, read_be_u16(bc, pc + 1u64))?
+            if at.1 == "<init>" {
+                if open == 0u64 { return if at.0 == cf.this_name { .None } else { .Some(pc + 3u64) } }
+                open -= 1u64
+            }
+        }
+        pc += instr_len(bc, pc)?
+    }
+    .None
+}
+
+/// @derived org/objectweb/asm/tree/InsnList.insertBefore
+priv fn splice_method(mut cf: ClassFile, at: u64, move patches: Vec<BytecodePatch>, mut stats: WeaveStats) fails { WeaveError } {
+    let code = std.mem.replace(mut cf.methods[at].code, .None)
+    let .Some(cur) = code else { return }
+    let locals = cur.max_locals
+    let flags = cf.methods.view_of()[at].access_flags
+    let is_init = cf.methods.view_of()[at].name == "<init>"
+    let sig = parse_method_descriptor(cf.methods.view_of()[at].descriptor.clone())?
+    let spliced = apply_bytecode_patches(mut cf, (flags & ACC_STATIC) != 0u16, is_init, sig, cur, patches.view_of(), 1u16, locals, mut stats)?
+    cf.methods[at].code = .Some(move spliced)
+}
+
+/// Give the target an injector's handler under its own name, once.
+/// @derived org/spongepowered/asm/mixin/injection/struct/InjectionInfo.addMethod
+priv fn add_handler(mixin_cf: ClassFile, mut target_cf: ClassFile, code: CodeAttr, is_static: bool, name: str, desc: str, mut added: bool) fails { WeaveError } {
+    if added { return }
+    let body = remap_code_attr(mixin_cf, mut target_cf, code, mixin_cf.this_name, target_cf.this_name)?
+    add_synthesized_method(mut target_cf, ACC_PRIVATE | ACC_SYNTHETIC | if is_static { ACC_STATIC } else { 0u16 }, name, desc, move body)?
+    added = true
+}

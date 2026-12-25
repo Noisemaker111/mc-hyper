@@ -222,6 +222,22 @@ priv fn by_slot(entries: [VerifType], slots: u64) -> Vec<VerifType> {
     out
 }
 
+/// The locals, by slot, of the last frame the method has at or before `pc`, and that frame's pc.
+/// @derived org/spongepowered/asm/util/Locals.getLocalsAt
+pub fn last_frame_locals(mut cf: ClassFile, code: CodeAttr, is_static: bool, sig: MethodSig, pc: u64) -> (u64, Vec<VerifType>) fails { WeaveError } {
+    let identity: Vec<u64> = []
+    for i in 0u64..code.bytecode.len() + 1u64 { identity.push(i) }
+    let entry = initial_method_locals(mut cf, is_static, false, sig)?
+    for a in code.attrs.view_of() {
+        if a.name != "StackMapTable" { continue }
+        let .Some(found) = decode_stack_map_frames(a.data.view_of(), identity.view_of(), entry.view_of()) else { continue }
+        let last: Option<u64> = .None
+        for i in 0u64..found.len() { if found.view_of()[i].pc <= pc { last = .Some(i) } }
+        if last is .Some(i) { return (found.view_of()[i].pc, by_slot(found.view_of()[i].locals.view_of(), code.max_locals.to_u64())) }
+    }
+    (0u64, by_slot(entry.view_of(), code.max_locals.to_u64()))
+}
+
 /// What holds on both paths. `named` is the type the method's own frame gave this place.
 /// @derived org/objectweb/asm/MethodWriter.computeAllFrames
 priv fn merge_types(a: VerifType, b: VerifType, named: Option<VerifType>, fallback: VerifType) -> VerifType {
@@ -778,7 +794,7 @@ priv fn set_slot_byte(mut b: Vec<u8>, i: u64, v: u8) {
 
 /// Compute the stack maps of every method in a woven class. A method this cannot follow keeps the one it has.
 /// @derived org/objectweb/asm/ClassWriter.COMPUTE_FRAMES
-pub fn recompute_frames(mut cf: ClassFile) -> u64 {
+pub fn recompute_frames(mut cf: ClassFile, mut failed: Vec<str>) -> u64 {
     // Class files before Java 6 are verified without stack maps.
     if cf.major_version < 50u16 { return 0u64 }
     let written = 0u64
@@ -790,7 +806,10 @@ pub fn recompute_frames(mut cf: ClassFile) -> u64 {
             let fresh: Option<CodeAttr> = try {
                 .Some(framed_code(mut cf, code, is_static, taken.name == "<init>", taken.descriptor)?)
             } catch {
-                _ => .None
+                err => {
+                    failed.push("no stack map for ${cf.this_name}.${taken.name}${taken.descriptor}: ${describe_weave_error(err)}")
+                    .None
+                }
             }
             if fresh is .Some(next) {
                 taken.code = .Some(move next)

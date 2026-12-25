@@ -1,0 +1,76 @@
+/// A `@WrapOperation` of a call that another mixin has wrapped or redirected already: the later handler goes round the
+/// earlier one, whose call is what its `Operation` runs.
+namespace mixin
+
+/// What takes the place of the earlier handler's call at `site`, with the stack and locals it needs. `.None` when the
+/// earlier handler was also given locals or the target's own parameters, or the types do not fit.
+/// @derived com/llamalad7/mixinextras/injector/wrapoperation/WrapOperationInjector.inject
+priv fn wrap_again(
+    mut target_cf: ClassFile, code: CodeAttr, lvt: [LvtEntry], site: MemberSite, target_is_static: bool, target_sig: MethodSig,
+    handler_name: str, handler_desc: str, spec: WrapOperationSpec, adapter_name: str, mut stats: WeaveStats,
+) -> Option<(Vec<u8>, u16, u16)> fails { WeaveError } {
+    let bc = code.bytecode.view_of()
+    let earlier_idx = read_be_u16(bc, site.pc + 1u64)
+    let earlier = parse_method_descriptor(member_at(target_cf, earlier_idx)?.2)?
+    let original = parse_method_descriptor(if site.opcode >= 0xb6u8 { site.desc.clone() } else { "()V" })?
+    let ret: JvmType = if site.opcode >= 0xb6u8 { clone_jvm_type(original.ret) } else if site.opcode == 0xb2u8 || site.opcode == 0xb4u8 { parse_field_type(site.desc)? } else { .Void }
+    let taken = if site.opcode >= 0xb6u8 { original.params.len() } else if site.opcode == 0xb3u8 || site.opcode == 0xb5u8 { 1u64 } else { 0u64 }
+    let n = taken + if site.opcode == 0xb8u8 || site.opcode == 0xb2u8 || site.opcode == 0xb3u8 { 0u64 } else { 1u64 }
+    let bound = earlier.params.len() > n && is_operation_type(earlier.params.view_of()[n])
+    if earlier.params.len() != n + if bound { 1u64 } else { 0u64 } { return .None }
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.len() <= n || !is_operation_type(hsig.params.view_of()[n]) { return .None }
+    let args: Vec<JvmType> = []
+    for i in 0u64..n {
+        args.push(clone_jvm_type(earlier.params.view_of()[i]))
+        if !jvm_types_ref_compat(args.view_of()[i], hsig.params.view_of()[i]) { return .None }
+    }
+    if !(ret is .Void) && !jvm_types_ref_compat(hsig.ret, ret) { return .None }
+
+    // The earlier handler's call again, its arguments from an array, with the `Operation` it was given.
+    let on_this = bc[site.pc] == 0xb7u8
+    let operation: Vec<u8> = []
+    let operation_on_this = false
+    if bound {
+        if site.pc < 5u64 || bc[site.pc - 5u64] != 0xbau8 { return .None }
+        let indy = read_be_u16(bc, site.pc - 4u64)
+        let .InvokeDynamic { name_and_type_index, .. } = target_cf.cp.view_of()[indy.to_u64()] else { return .None }
+        let shape = try { cp_name_and_type(target_cf.cp.view_of(), name_and_type_index)? } catch { err => fail .Class { err } }
+        operation_on_this = !shape.1.starts_with("()")
+        if operation_on_this { operation.push(0x2au8) }
+        operation.push(0xbau8)
+        emit_u16(mut operation, indy)
+        emit_u16(mut operation, 0u16)
+    }
+    let with_this = on_this || operation_on_this
+    let body: Vec<u8> = []
+    if on_this { body.push(0x2au8) }
+    for i in 0u64..n {
+        emit_load(mut body, .Ref { desc: "[Ljava/lang/Object;" }, if with_this { 1u16 } else { 0u16 })
+        emit_int_const(mut target_cf, mut body, i.to_i32())?
+        body.push(0x32u8) // aaload
+        emit_unbox_or_cast(mut target_cf, mut body, args.view_of()[i])?
+    }
+    for b in operation.view_of() { body.push(b) }
+    body.push(bc[site.pc])
+    emit_u16(mut body, earlier_idx)
+    emit_box_primitive(mut target_cf, mut body, earlier.ret)?
+    body.push(0xb0u8) // areturn
+    let flags = ACC_PRIVATE | ACC_SYNTHETIC | if with_this { 0u16 } else { ACC_STATIC }
+    let desc = "([Ljava/lang/Object;)Ljava/lang/Object;"
+    add_synthesized_method(mut target_cf, flags, adapter_name, desc, CodeAttr { max_stack: earlier.param_slots + 8u16, max_locals: 2u16, bytecode: move body, exception_table: [], attrs: [] })?
+    let indy = add_operation_indy(mut target_cf, adapter_name, desc, with_this)?
+    let built = build_wrap_operation_stub(
+        mut target_cf, code, lvt, site.pc, target_is_static, target_sig, handler_name, handler_desc, spec.is_static,
+        spec.local_params.view_of(), args.view_of(), ret, indy, with_this, code.max_locals, mut stats,
+    )?
+    let stub: Vec<u8> = []
+    if bound { stub.push(0x57u8) } // the earlier `Operation`
+    for b in built.0.view_of() { stub.push(b) }
+    // The `this` pushed for the earlier handler lies under the result.
+    if on_this {
+        let drop: Vec<u8> = if ret is .Void { [0x57u8] } else if type_slots(ret) == 2u16 { [0x5du8, 0x58u8, 0x57u8] } else { [0x5fu8, 0x57u8] }
+        for b in drop.view_of() { stub.push(b) }
+    }
+    .Some((move stub, built.1, built.2))
+}
