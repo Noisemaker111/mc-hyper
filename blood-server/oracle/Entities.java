@@ -1,6 +1,6 @@
 // Writes ../mc-world/entities_1211.blood: what a client is told of every kind of entity when it comes into
 // view, as each kind's own class gives it for a `/summon` with tags.
-//   java -cp <mojang-named 1.21.1 jar>:<its data jar>:<server libraries> Entities.java <out.blood>
+//   java -cp <mojang-named 1.21.1 jar>:<the server jar's own bundled libraries>:<a folder of its data/ and assets/> Entities.java <out.blood>
 import com.mojang.serialization.Lifecycle;
 import io.netty.buffer.Unpooled;
 import java.lang.reflect.Field;
@@ -41,6 +41,21 @@ public class Entities {
             for (var v : com.google.gson.JsonParser.parseReader(in).getAsJsonObject().getAsJsonArray("values"))
                 if (v.getAsString().startsWith("#")) tagged(packs, v.getAsString().substring(v.getAsString().indexOf(':') + 1), into); else into.add(v.getAsString());
         }
+    }
+
+    /** How a mob looks about: `reach:chance:rank` of its glance at players and the rank of its look around, -1 for none. */
+    static String looks(Entity e) throws Exception {
+        if (!(e instanceof Mob m)) return "-";
+        Field goals = Mob.class.getDeclaredField("goalSelector"), at = net.minecraft.world.entity.ai.goal.LookAtPlayerGoal.class.getDeclaredField("lookAtType"),
+            reach = net.minecraft.world.entity.ai.goal.LookAtPlayerGoal.class.getDeclaredField("lookDistance"), chance = net.minecraft.world.entity.ai.goal.LookAtPlayerGoal.class.getDeclaredField("probability");
+        for (Field f : List.of(goals, at, reach, chance)) f.setAccessible(true);
+        String glance = "0:0:-1";
+        int around = -1;
+        for (var g : ((net.minecraft.world.entity.ai.goal.GoalSelector) goals.get(m)).getAvailableGoals()) {
+            if (g.getGoal() instanceof net.minecraft.world.entity.ai.goal.LookAtPlayerGoal l && at.get(l) == net.minecraft.world.entity.player.Player.class) glance = reach.get(l) + ":" + chance.get(l) + ":" + g.getPriority();
+            if (g.getGoal() instanceof net.minecraft.world.entity.ai.goal.RandomLookAroundGoal) around = g.getPriority();
+        }
+        return glance + ":" + around;
     }
 
     public static void main(String[] args) throws Exception {
@@ -99,7 +114,7 @@ public class Entities {
                 int extra = 0;
                 if (e.getAddEntityPacket(new ServerEntity(level, e, 1, false, p -> {})) instanceof ClientboundAddEntityPacket p) extra = p.getData();
                 String nature = (e instanceof LivingEntity ? "l" : "") + (e instanceof Mob ? "m" : "") + (undead.contains(EntityType.getKey(type).toString()) ? "u" : "") + (e.isNoGravity() ? "f" : "") + (type.fireImmune() ? "i" : "");
-                rows.add(name + " " + (nature.isEmpty() ? "-" : nature) + " " + type.getWidth() + " " + type.getHeight() + " " + type.clientTrackingRange() + " " + type.updateInterval() + " " + extra + " " + (told.isEmpty() ? "-" : told) + " " + (raw.length == 0 ? "-" : HexFormat.of().formatHex(raw)));
+                rows.add(name + " " + (nature.isEmpty() ? "-" : nature) + " " + type.getWidth() + " " + type.getHeight() + " " + type.clientTrackingRange() + " " + type.updateInterval() + " " + extra + " " + (told.isEmpty() ? "-" : told) + " " + (raw.length == 0 ? "-" : HexFormat.of().formatHex(raw)) + " " + type.getDimensions().eyeHeight() + " " + looks(e));
             } catch (Throwable t) {
                 StackTraceElement at = t.getStackTrace().length > 0 ? t.getStackTrace()[0] : null;
                 failed.add(name + ": " + t + " at " + at + (t.getStackTrace().length > 2 ? " < " + t.getStackTrace()[1] + " < " + t.getStackTrace()[2] : ""));
@@ -112,9 +127,10 @@ public class Entities {
                 namespace mc_world
 
                 /// Every kind of entity in the order of its number: `name nature width height range interval data
-                /// attributes values`, or the name alone for one no command makes or no client sees. Nature: `l` living, `m` a mob,
+                /// attributes values eyes looks`, or the name alone for one no command makes or no client sees. Nature: `l` living, `m` a mob,
                 /// `u` undead, `f` floats, `i` fire does nothing to it. `attributes` is `number:value,...` and `values` the
-                /// entity data a client is told, in hex.
+                /// entity data a client is told, in hex. `eyes` is how high they are, and `looks` how a mob looks about:
+                /// `reach:chance:rank` of its glance at players, then the rank of its look around, -1 for none.
                 ///
                 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
                 pub const ENTITY_KINDS_1211: str = "%s"

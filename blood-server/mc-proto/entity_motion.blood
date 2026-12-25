@@ -249,6 +249,12 @@ priv fn mob_now(host: WorldHost, mi: u64) -> Moving {
     }
 }
 
+/// @derived net/minecraft/world/entity/LivingEntity.getYHeadRot
+priv fn head_of(host: WorldHost, mi: u64) -> f32 {
+    let mv = host.mobs.mobs.view_of()
+    if mi < host.mech.gazes.len() && host.mech.gazes[mi].id == mv.id[mi] { host.mech.gazes[mi].head } else { mv.yaw[mi] }
+}
+
 /// @derived net/minecraft/world/entity/EntityType.trackDeltas
 priv fn tells_its_speed(name: str) -> bool {
     match name {
@@ -279,10 +285,11 @@ pub fn look_at_mob(mut host: WorldHost, mi: u64, threshold: i32) {
     let told: Vec<(i32, Vec<u8>)> = []
     let looks: bool = t.ticks % t.interval == 0 || t.impulse
     track(mut t, now, false, mut told)
-    let head: i32 = quantize_angle(now.yaw).to_i32()
+    let way: f32 = head_of(host, mi)
+    let head: i32 = quantize_angle(way).to_i32()
     if looks && head != t.head {
         t.head = head
-        told.push((S2C_ROTATE_HEAD, encode_rotate_head(id, now.yaw)))
+        told.push((S2C_ROTATE_HEAD, encode_rotate_head(id, way)))
     }
     host.mech.mob_seen[mi] = t
     for (kind, words) in told.view_of() { encode_frame(mut host.mob_move_frames, kind, words.view_of(), threshold) }

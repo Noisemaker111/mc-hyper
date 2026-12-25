@@ -1,0 +1,185 @@
+/// Where a mob looks: at a player close by, about itself, at whoever it hunts, and along its way.
+/// How often and how far is each kind's own, read from the game (`entity_field` 9 and 10).
+/// Not built: a glance is not stopped by what stands between.
+namespace mc_proto
+
+/// The head of the mob in one slot of the pool.
+///
+/// @derived net/minecraft/world/entity/ai/control/LookControl
+/// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal
+/// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal
+@derive(Copy)
+pub struct Gaze {
+    pub id: i32 = 0
+    pub head: f32 = 0.0f32
+    pub body: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    /// Ticks the glance has left, whether it is at a player, and the way of a look around.
+    pub left: i32 = 0
+    pub at_player: bool = false
+    pub way: f64 = 0.0
+    pub steady: f32 = 0.0f32
+    pub steady_for: i32 = 0
+    pub seed: u64 = 1u64
+    pub reach: f64 = 0.0
+    pub chance: f32 = 0.0f32
+    pub rank: i32 = -1
+    pub around: i32 = -1
+    pub eyes: f64 = 0.0
+}
+
+/// How far a head turns in a tick, how far it tilts, and how far it may stand off the body.
+///
+/// @derived net/minecraft/world/entity/Mob.getHeadRotSpeed
+/// @derived net/minecraft/world/entity/Mob.getMaxHeadXRot
+/// @derived net/minecraft/world/entity/Mob.getMaxHeadYRot
+priv const HEAD_TURN: f32 = 10.0f32
+priv const HEAD_TILT: f32 = 40.0f32
+priv const HEAD_OFF_BODY: f32 = 75.0f32
+
+/// The chance a look around begins, tried every other tick.
+///
+/// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.canUse
+priv const LOOK_AROUND_CHANCE: f32 = 0.02f32
+
+/// @derived net/minecraft/util/RandomSource.nextFloat
+@overflow(wrap)
+priv fn gaze_roll(mut g: Gaze) -> f32 {
+    g.seed ^= g.seed << 13u64
+    g.seed ^= g.seed >> 7u64
+    g.seed ^= g.seed << 17u64
+    (g.seed >> 40u64).to_i64().to_f32() / 16777216.0f32
+}
+
+/// @derived net/minecraft/util/Mth.wrapDegrees
+priv fn wrap_degrees(d: f32) -> f32 {
+    let turns: f64 = std.f64.floor((d.to_f64() + 180.0) / 360.0)
+    (d.to_f64() - turns * 360.0).to_f32()
+}
+
+/// `from` turned towards `to`, by `most` degrees at the most.
+///
+/// @derived net/minecraft/util/Mth.approachDegrees
+priv fn turned_towards(from: f32, to: f32, most: f32) -> f32 {
+    // @derived net/minecraft/util/Mth.approachDegrees
+    from + std.num.clamp(wrap_degrees(to - from), 0.0f32 - most, most)
+}
+
+/// `from`, brought to within `most` degrees of `to`.
+///
+/// @derived net/minecraft/util/Mth.rotateIfNecessary
+priv fn kept_within(from: f32, to: f32, most: f32) -> f32 {
+    // @derived net/minecraft/util/Mth.rotateIfNecessary
+    to - std.num.clamp(wrap_degrees(to - from), 0.0f32 - most, most)
+}
+
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+priv fn new_gaze(id: i32, kind: u8, yaw: f32, pitch: f32, world_seed: u64) -> Gaze {
+    let number: i32 = mc_tick.mob_kind_entity_type(kind)
+    let looks = mc_world.entity_field(number, 10u64).split(":")
+    let known: bool = looks.len() == 4u64
+    let g = Gaze {
+        id, head: yaw, body: yaw, pitch, steady: yaw,
+        seed: (world_seed ^ id.to_i64().to_u64() << 20u64) | 1u64,
+        reach: if known { row_number(looks[0]) } else { 0.0 },
+        chance: if known { row_number(looks[1]).to_f32() } else { 0.0f32 },
+        rank: if known { row_number(looks[2]).to_i64().to_i32() } else { -1 },
+        around: if known { row_number(looks[3]).to_i64().to_i32() } else { -1 },
+        eyes: row_number(mc_world.entity_field(number, 9u64)),
+    }
+    for _ in 0u64..4u64 { let _ = gaze_roll(mut g) }
+    g
+}
+
+/// The nearest player within `reach` of a mob's place, wherever they look.
+///
+/// @derived net/minecraft/world/level/EntityGetter.getNearestPlayer
+priv fn player_near(slots: [SessionSlot], x: f64, y: f64, z: f64, reach: f64) -> Option<(f64, f64, f64)> {
+    let best: Option<(f64, f64, f64)> = .None
+    let least: f64 = reach * reach
+    for s in slots {
+        if !s.active || s.conn.phase != ConnPhase.Play || s.conn.dimension != DIM_OVERWORLD || s.conn.game_mode == 3 || s.conn.is_dead { continue }
+        let d2: f64 = (s.conn.x - x) * (s.conn.x - x) + (s.conn.y - y) * (s.conn.y - y) + (s.conn.z - z) * (s.conn.z - z)
+        if d2 > least { continue }
+        least = d2
+        best = .Some((s.conn.x, s.conn.y + (if s.conn.sneaking { 1.27 } else { 1.62 }), s.conn.z))
+    }
+    best
+}
+
+/// One tick of every thinking mob's head.
+///
+/// @derived net/minecraft/world/entity/Mob.serverAiStep
+pub fn step_gazes(slots: [SessionSlot], mut host: WorldHost) {
+    while host.mech.gazes.len() < host.mobs.len() { host.mech.gazes.push(Gaze {}) }
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] != 0u8 { continue }
+        let g: Gaze = host.mech.gazes[mi]
+        if g.id != mv.id[mi] { g = new_gaze(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.pitch[mi], host.seed) }
+        let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+        let walks: bool = mv.ai_timer[mi] > 0u16
+        let hunts: bool = mv.engaged[mi] == mc_tick.MOB_HUNTING
+        let yaw: f32 = mv.yaw[mi]
+        let wants: Option<(f64, f64, f64)> = .None
+        if g.left > 0 {
+            g.left -= 1
+            // Setting off ends a look around; a glance goes on while the player stays near.
+            if g.at_player { wants = player_near(slots, x, y, z, g.reach) } else if !walks { wants = .Some((x + std.f64.cos(g.way), y + g.eyes, z + std.f64.sin(g.way))) }
+            if wants is .None { g.left = 0 }
+        }
+        if hunts {
+            wants = player_near(slots, x, y, z, 40.0)
+            g.left = 0
+        } else if (host.world_age + mv.id[mi].to_i64()) % 2i64 == 0i64 {
+            if g.rank >= 0 && (g.left == 0 || !g.at_player && g.rank < g.around) && gaze_roll(mut g) < g.chance && player_near(slots, x, y, z, g.reach) is .Some(near) {
+                g.at_player = true
+                g.left = 40 + (gaze_roll(mut g) * 40.0f32).to_i64().to_i32()
+                wants = .Some(near)
+            }
+            if g.around >= 0 && g.left == 0 && !walks && gaze_roll(mut g) < LOOK_AROUND_CHANCE {
+                g.at_player = false
+                g.left = 20 + (gaze_roll(mut g) * 20.0f32).to_i64().to_i32()
+                g.way = 6.283185307179586 * gaze_roll(mut g).to_f64()
+                wants = .Some((x + std.f64.cos(g.way), y + g.eyes, z + std.f64.sin(g.way)))
+            }
+        }
+        g.pitch = 0.0f32
+        let was: f32 = mv.pitch[mi]
+        if wants is .Some((tx, ty, tz)) {
+            let (dx, dy, dz): (f64, f64, f64) = (tx - x, ty - (y + g.eyes), tz - z)
+            let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+            g.head = turned_towards(g.head, (std.f64.atan2(0.0 - dx, dz) * (180.0 / std.f64.PI)).to_f32(), if hunts { 30.0f32 } else { HEAD_TURN })
+            g.pitch = turned_towards(was, (0.0 - std.f64.atan2(dy, flat) * (180.0 / std.f64.PI)).to_f32(), HEAD_TILT)
+        } else {
+            g.head = turned_towards(g.head, g.body, HEAD_TURN)
+        }
+        turn_body(mut g, yaw, walks || hunts)
+        host.mech.gazes[mi] = g
+        let mv_set = host.mobs.mobs.view_of_mut()
+        mv_set.pitch[mi] = g.pitch
+    }
+}
+
+/// The body follows its way while the mob goes, and otherwise the head, once that has long been still.
+///
+/// @derived net/minecraft/world/entity/ai/control/BodyRotationControl.clientTick
+priv fn turn_body(mut g: Gaze, yaw: f32, goes: bool) {
+    if goes {
+        g.body = yaw
+        g.head = kept_within(g.head, g.body, HEAD_OFF_BODY)
+        g.steady = g.head
+        g.steady_for = 0
+        return
+    }
+    if std.num.max(g.head - g.steady, g.steady - g.head) > 15.0f32 {
+        g.steady_for = 0
+        g.steady = g.head
+        g.body = kept_within(g.body, g.head, HEAD_OFF_BODY)
+        return
+    }
+    g.steady_for += 1
+    if g.steady_for <= 10 { return }
+    let part: f32 = std.num.min((g.steady_for - 10).to_f32() / 10.0f32, 1.0f32)
+    g.body = kept_within(g.body, g.head, HEAD_OFF_BODY * (1.0f32 - part))
+}
