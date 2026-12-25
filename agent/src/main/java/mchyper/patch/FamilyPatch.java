@@ -9,6 +9,7 @@ public abstract class FamilyPatch {
         new ClimatePatch(),
         new LightPatch(),
         new NbtPatch(),
+        new RidersPatch(),
         new TerrainPatch()
     ));
 

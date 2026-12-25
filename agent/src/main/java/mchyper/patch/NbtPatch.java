@@ -22,7 +22,7 @@ public final class NbtPatch extends FamilyPatch {
         return contains(bytes, "java/util/zip/GZIPOutputStream") && contains(bytes, "java/util/zip/GZIPInputStream") && contains(bytes, "(Ljava/io/DataInput;");
     }
 
-    private static boolean contains(byte[] b, String text) {
+    static boolean contains(byte[] b, String text) {
         next:
         for (int i = 0; i <= b.length - text.length(); i++) {
             for (int j = 0; j < text.length(); j++) if (b[i + j] != (byte) text.charAt(j)) continue next;

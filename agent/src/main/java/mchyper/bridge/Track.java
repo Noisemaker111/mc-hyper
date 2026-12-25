@@ -46,6 +46,8 @@ public final class Track {
     public static volatile int minEntries = 512;
     /** After this many masked sweeps a site whose loop called the update for fewer than 1/SPARSE_RATIO of its entries goes stock. */
     static final long SPARSE_AFTER = 64, SPARSE_RATIO = 8;
+    /** When most pairs stay (players standing among the entities) the bookkeeping costs more than the few skips save: after a window that skipped under 1/PAYS of its pairs, sweeps run stock for REST sweeps, then one window tries again. */
+    static final long WINDOW = 128, PAYS = 3, REST = 4096;
     /** Fault injection: shrink the bound to a quarter, a deliberately wrong mask the shadow must catch. */
     public static volatile boolean fault;
     /** Builds the accessors for a site once its tracker class is loaded; installed by the agent (mchyper.patch.TrackSweep). */
@@ -95,6 +97,7 @@ public final class Track {
         Class<?> tracker;
         Object lookup;                      // the sweep class's own full-privilege Lookup, for defining the accessors in its nest
         final Shadow shadow;
+        long windowPairs, windowSkipped, rest, rested;
         long sweeps, masks, small, fallbacks, pairs, skipped, called, checked, gatherNs, kernelNs, entries;
         /** The loop calls the update for too few of its entries for a whole-collection mask to pay (a conditional body, such as
          *  "entities in this chunk"): the site runs stock from then on. */
@@ -339,6 +342,13 @@ public final class Track {
         }
         int count = coll instanceof Collection ? ((Collection<?>) coll).size() : Integer.MAX_VALUE;
         if (count < minEntries) { s.small++; return; }
+        if (s.rest > 0) { s.rest--; s.rested++; return; }
+        if (s.masks % WINDOW == 0) {
+            long pairs = s.pairs - s.windowPairs, skips = s.skipped - s.windowSkipped;
+            s.windowPairs = s.pairs;
+            s.windowSkipped = s.skipped;
+            if (pairs > 0 && skips * PAYS < pairs) { s.masks++; s.rest = REST; return; }
+        }
         TrackOps ops = s.ops;
         long t0 = System.nanoTime();
         try {
@@ -564,7 +574,7 @@ public final class Track {
         List<Object> out = new ArrayList<Object>();
         for (Site s : sites) {
             out.add(Json.map("sweep", s.outer, "tracker", s.t.replace('/', '.') + "." + s.u + s.udesc, "state", s.shadow.disabled() ? "disabled by shadow" : s.state,
-                "detail", s.detail, "sweeps", s.sweeps, "maskedSweeps", s.masks, "smallSweeps", s.small, "fallbackSweeps", s.fallbacks,
+                "detail", s.detail, "sweeps", s.sweeps, "maskedSweeps", s.masks, "smallSweeps", s.small, "restedSweeps", s.rested, "fallbackSweeps", s.fallbacks,
                 "pairs", s.pairs, "skippedPairs", s.skipped, "stockPairs", s.called, "shadowCheckedPairs", s.checked, "residual", s.residual, "residualPairs", s.far,
                 "gatherNanos", s.gatherNs, "kernelNanos", s.kernelNs, "pass2", s.p2state));
         }

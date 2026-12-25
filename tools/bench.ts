@@ -2,7 +2,7 @@
 //   bun tools/bench.ts run --target vanilla-1.21.1 --scenario heavy [--agent mc-hyper.jar] [--jvm-arg X]... [--profile] [--tag T]
 //   bun tools/bench.ts run --target pack:~/.mmt/packs/<pack>/server --scenario load   (any installed pack folder, as chunks.ts runs one)
 //   bun tools/bench.ts run --target pack:<name>=<server-files zip url> --scenario heavy   (downloaded/installed once)
-//   bun tools/bench.ts ab --target T --scenario S --repeat 3 [--a-agent J] [--b-agent J] [--b-jvm-arg X]...  (interleaved A,B,A,B…)
+//   bun tools/bench.ts ab --target T --scenario S --repeat 3 [--a-agent J] [--b-agent J] [--b-jvm-arg X]...  (both sides at the same moment, so they share the machine's load)
 //   bun tools/bench.ts report [results/<file>.jsonl] [--vs results/<other>.jsonl]
 //   bun tools/bench.ts template --target T --scenario S        (pregenerate the world all runs of that layout copy)
 //   bun tools/bench.ts run --target pack:atm10-8.7 --scenario lived-in [--base pipes=4000,drawers=1700,...]
@@ -261,7 +261,7 @@ async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: 
   }
 }
 
-interface RunOpts { t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number }
+interface RunOpts { leased?: boolean; t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number }
 
 /** Copies a `-javaagent` value's jar (and libmchyper.so beside it, which the agent loads from its own folder) into the
  * run dir, so rebuilding the agent mid-run cannot swap the classes under a live server (agent-atm10 lost a Super-Heavy
@@ -295,7 +295,7 @@ async function runOnce(o: RunOpts) {
   checkBaseIds(t, prep, plan);
   const tmpl = await ensureTemplate(t, s, prep);
   const baseBuilt = plan ? JSON.parse(readFileSync(join(tmpl, "base.json"), "utf8")) : null;
-  await waitForQuietBox();
+  if (!o.leased) await waitForQuietBox();
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
   const id = `${stamp}-${t.id}-${s.id}-${v.name}${o.profile ? "-prof" : ""}`;
   const dir = serverDirFor(id);
@@ -676,8 +676,10 @@ await main(`bench-${cmd}`, needsOf, async (r) => {
     const A: Variant = { name: a["a-name"]!, agent: a["a-agent"], jvmArgs: a["a-jvm-arg"]! };
     const B: Variant = { name: a["b-name"]!, agent: a["b-agent"], jvmArgs: a["b-jvm-arg"]! };
     const files: string[] = [];
-    for (let i = 0; i < Number(a.repeat); i++)
-      for (const v of i % 2 ? [B, A] : [A, B]) { run.check(); files.push(await runOnce({ t, s: s0, v, tag: a.tag!, profile: false, group, rep: i })); }
+    // Both sides at the same moment: on a shared machine two runs one after the other meet different loads, and that difference is larger than most changes.
+    await ensureTemplate(t, s0, await prepareServer(t));
+    await waitForQuietBox();
+    for (let i = 0; i < Number(a.repeat); i++) { run.check(); files.push(...await Promise.all([A, B].map((v) => runOnce({ t, s: s0, v, tag: a.tag!, profile: a.profile!, group, rep: i, leased: true })))); }
     abSummary(files);
   } else if (cmd === "ab-report") abSummary(positionals.slice(1));
   else if (cmd === "reprofile") await reprofile(positionals[1]);
