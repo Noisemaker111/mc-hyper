@@ -1,0 +1,327 @@
+package mchyper;
+
+import io.netty.buffer.Unpooled;
+import io.papermc.paper.adventure.PaperAdventure;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.world.entity.player.Inventory;
+import org.bukkit.craftbukkit.CraftRegistry;
+import org.bukkit.craftbukkit.entity.CraftHumanEntity;
+import org.bukkit.craftbukkit.inventory.CraftContainer;
+import org.bukkit.craftbukkit.inventory.CraftInventory;
+import org.bukkit.craftbukkit.inventory.CraftInventoryCustom;
+import org.bukkit.craftbukkit.inventory.CraftInventoryPlayer;
+import org.bukkit.craftbukkit.inventory.CraftItemStack;
+import org.bukkit.entity.HumanEntity;
+import org.bukkit.event.Event;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryAction;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.inventory.InventoryView;
+import org.bukkit.inventory.ItemStack;
+
+/**
+ * The windows plugins open and the player inventory they read and write. The server owns the player's
+ * items and frames the packets; the items themselves are Minecraft's own, encoded by its stream codec.
+ * A line to the server is U+0002, player, U+0001, what to do.
+ */
+public final class Menus {
+    /** The window each player has open. */
+    private static final Map<PlayerBase, View> open = new LinkedHashMap<>();
+    /** The inventories read during this call into the VM; {@link #flush} sends back what changed. */
+    private static final Map<PlayerBase, Items> read = new LinkedHashMap<>();
+
+    private static final int SLOTS = 41;
+
+    private static void tell(PlayerBase player, String what) {
+        Log.log("\u0002" + player.getName() + "\u0001" + what);
+    }
+
+    private static RegistryFriendlyByteBuf buffer() {
+        return new RegistryFriendlyByteBuf(Unpooled.buffer(), (net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry());
+    }
+
+    private static String hex(RegistryFriendlyByteBuf buf) {
+        StringBuilder out = new StringBuilder(buf.readableBytes() * 2);
+        for (int i = 0; i < buf.readableBytes(); i++) {
+            int b = buf.getByte(i) & 0xff;
+            out.append(Character.forDigit(b >> 4, 16)).append(Character.forDigit(b & 15, 16));
+        }
+        return out.toString();
+    }
+
+    private static String hex(net.minecraft.world.item.ItemStack item) {
+        RegistryFriendlyByteBuf buf = buffer();
+        net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.encode(buf, item);
+        return hex(buf);
+    }
+
+    // ---- the player's own items ----------------------------------------------------------
+
+    /** Bukkit's view of the player's items, as the server holds them when first read in this call. */
+    static synchronized Items inventory(PlayerBase player) {
+        Items items = read.get(player);
+        if (items == null) {
+            items = new Items(player);
+            read.put(player, items);
+        }
+        return items;
+    }
+
+    static final class Items extends CraftInventoryPlayer {
+        private final PlayerBase player;
+        private final net.minecraft.world.item.ItemStack[] were = new net.minecraft.world.item.ItemStack[SLOTS];
+
+        Items(PlayerBase player) {
+            super(new Inventory(null));
+            this.player = player;
+            Inventory held = (Inventory) getInventory();
+            held.selected = (int) Bridge.ask(Bridge.PLAYER, player.getEntityId(), 7, 0, 0, 0);
+            for (int slot = 0; slot < SLOTS; slot++) {
+                net.minecraft.world.item.ItemStack item = fetch(player.getEntityId(), slot);
+                held.setItem(slot, item);
+                were[slot] = item.copy();
+            }
+        }
+
+        private static net.minecraft.world.item.ItemStack fetch(int entity, int slot) {
+            int length = (int) Bridge.ask(Bridge.SLOT, entity, slot, -1, 0, 0);
+            if (length <= 0) return net.minecraft.world.item.ItemStack.EMPTY;
+            RegistryFriendlyByteBuf buf = buffer();
+            for (int at = 0; at < length; at += 7) {
+                long chunk = Bridge.ask(Bridge.SLOT, entity, slot, at, 0, 0);
+                for (int i = 0; i < 7 && at + i < length; i++) buf.writeByte((int) (chunk >>> (8 * (6 - i))));
+            }
+            return net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(buf);
+        }
+
+        private void send() {
+            Inventory held = (Inventory) getInventory();
+            for (int slot = 0; slot < SLOTS; slot++) {
+                net.minecraft.world.item.ItemStack now = held.getItem(slot);
+                if (net.minecraft.world.item.ItemStack.matches(were[slot], now)) continue;
+                were[slot] = now.copy();
+                tell(player, "slot " + slot + " " + hex(now));
+            }
+        }
+
+        @Override public HumanEntity getHolder() { return player; }
+        @Override public void setItem(int slot, ItemStack item) {
+            ((Inventory) getInventory()).setItem(slot, CraftItemStack.asNMSCopy(item));
+        }
+        @Override public void setHeldItemSlot(int slot) { throw Log.missing("PlayerInventory.setHeldItemSlot"); }
+    }
+
+    // ---- windows -------------------------------------------------------------------------
+
+    static InventoryView current(PlayerBase player) {
+        View view = open.get(player);
+        if (view != null) return view;
+        // With no window open a player looks at their own inventory and its crafting grid.
+        return new View(player, new CraftInventoryCustom(null, InventoryType.CRAFTING));
+    }
+
+    static InventoryView open(PlayerBase player, org.bukkit.inventory.Inventory top) {
+        net.minecraft.world.inventory.MenuType<?> menu = CraftContainer.getNotchInventoryType(top);
+        if (menu == null) throw Log.missing("HumanEntity.openInventory of " + top.getType());
+        if (open.containsKey(player)) closed(player, InventoryCloseEvent.Reason.OPEN_NEW);
+        View view = new View(player, top);
+        InventoryOpenEvent event = new InventoryOpenEvent(view);
+        call(event);
+        if (event.isCancelled()) return null;
+        open.put(player, view);
+        ((CraftInventory) top).getInventory().onOpen((CraftHumanEntity) player);
+        RegistryFriendlyByteBuf title = buffer();
+        ComponentSerialization.TRUSTED_STREAM_CODEC.encode(title, PaperAdventure.asVanilla(view.title()));
+        view.sent = view.items();
+        tell(player, "open " + BuiltInRegistries.MENU.getId(menu) + " " + view.sent.size() + " " + hex(title) + " " + encode(view.sent));
+        return view;
+    }
+
+    private static String encode(List<net.minecraft.world.item.ItemStack> items) {
+        StringBuilder out = new StringBuilder();
+        for (net.minecraft.world.item.ItemStack item : items) out.append(hex(item));
+        return out.toString();
+    }
+
+    /** The plugin, or the server for it, closes the window. */
+    static void close(PlayerBase player, InventoryCloseEvent.Reason reason) {
+        if (!open.containsKey(player)) return;
+        closed(player, reason);
+        tell(player, "close");
+    }
+
+    /** The window is gone: raise the close event and forget it. */
+    static void closed(PlayerBase player, InventoryCloseEvent.Reason reason) {
+        View view = open.remove(player);
+        if (view == null) return;
+        ((CraftInventory) view.top).getInventory().onClose((CraftHumanEntity) player);
+        call(new InventoryCloseEvent(view, reason));
+    }
+
+    /** A player left. */
+    static void forget(PlayerBase player) {
+        closed(player, InventoryCloseEvent.Reason.DISCONNECT);
+        read.remove(player);
+    }
+
+    /** Sends the server what plugins changed in open windows and inventories since the last call. */
+    static synchronized void flush() {
+        for (Items items : read.values()) items.send();
+        read.clear();
+        for (Map.Entry<PlayerBase, View> entry : open.entrySet()) {
+            View view = entry.getValue();
+            List<net.minecraft.world.item.ItemStack> now = view.items();
+            boolean same = now.size() == view.sent.size();
+            for (int i = 0; same && i < now.size(); i++) same = net.minecraft.world.item.ItemStack.matches(now.get(i), view.sent.get(i));
+            if (same) continue;
+            view.sent = now;
+            tell(entry.getKey(), "items " + now.size() + " " + encode(now));
+        }
+    }
+
+    private static void call(Event event) {
+        try {
+            org.bukkit.Bukkit.getPluginManager().callEvent(event);
+        } catch (Throwable t) {
+            Log.report(t);
+        }
+    }
+
+    /**
+     * One click in the player's open plugin window, numbered as the protocol does. 1 when a listener
+     * cancelled it, 0 when it may happen, -1 when no window is open.
+     */
+    static int click(PlayerBase player, int slot, int button, int mode, boolean creative) {
+        View view = open.get(player);
+        if (view == null) return -1;
+        // Drags only spread the cursor, which holds nothing while items cannot leave a window.
+        if (mode == 5) return 1;
+        boolean outside = slot < 0;
+        ItemStack at = outside ? null : view.getItem(slot);
+        boolean empty = at == null || at.getType().isAir();
+        ClickType click;
+        InventoryAction action;
+        switch (mode) {
+            case 0 -> {
+                click = button == 0 ? ClickType.LEFT : ClickType.RIGHT;
+                if (slot == -999) click = button == 0 ? ClickType.WINDOW_BORDER_LEFT : ClickType.WINDOW_BORDER_RIGHT;
+                action = empty ? InventoryAction.NOTHING : button == 0 ? InventoryAction.PICKUP_ALL : InventoryAction.PICKUP_HALF;
+            }
+            case 1 -> {
+                click = button == 0 ? ClickType.SHIFT_LEFT : ClickType.SHIFT_RIGHT;
+                action = empty ? InventoryAction.NOTHING : InventoryAction.MOVE_TO_OTHER_INVENTORY;
+            }
+            case 2 -> {
+                click = button == 40 ? ClickType.SWAP_OFFHAND : ClickType.NUMBER_KEY;
+                action = InventoryAction.HOTBAR_SWAP;
+            }
+            case 3 -> {
+                click = ClickType.MIDDLE;
+                action = !empty && creative ? InventoryAction.CLONE_STACK : InventoryAction.NOTHING;
+            }
+            case 4 -> {
+                click = button == 0 ? ClickType.DROP : ClickType.CONTROL_DROP;
+                action = empty ? InventoryAction.NOTHING : button == 0 ? InventoryAction.DROP_ONE_SLOT : InventoryAction.DROP_ALL_SLOT;
+            }
+            default -> {
+                click = ClickType.DOUBLE_CLICK;
+                action = InventoryAction.NOTHING;
+            }
+        }
+        InventoryType.SlotType type = outside ? InventoryType.SlotType.OUTSIDE : view.getSlotType(slot);
+        InventoryClickEvent event = click == ClickType.NUMBER_KEY
+                ? new InventoryClickEvent(view, type, slot, click, action, button)
+                : new InventoryClickEvent(view, type, slot, click, action);
+        call(event);
+        return event.isCancelled() || action == InventoryAction.NOTHING ? 1 : 0;
+    }
+
+    /** A window: the plugin's inventory on top, the player's main slots and hotbar below. */
+    static final class View implements InventoryView {
+        final PlayerBase player;
+        final org.bukkit.inventory.Inventory top;
+        List<net.minecraft.world.item.ItemStack> sent = new ArrayList<>();
+
+        View(PlayerBase player, org.bukkit.inventory.Inventory top) {
+            this.player = player;
+            this.top = top;
+        }
+
+        List<net.minecraft.world.item.ItemStack> items() {
+            net.minecraft.world.Container held = ((CraftInventory) top).getInventory();
+            List<net.minecraft.world.item.ItemStack> out = new ArrayList<>(held.getContainerSize());
+            for (int i = 0; i < held.getContainerSize(); i++) out.add(held.getItem(i).copy());
+            return out;
+        }
+
+        public org.bukkit.inventory.Inventory getTopInventory() { return top; }
+        public org.bukkit.inventory.Inventory getBottomInventory() { return inventory(player); }
+        public HumanEntity getPlayer() { return player; }
+        public InventoryType getType() { return top.getType(); }
+
+        public org.bukkit.inventory.Inventory getInventory(int raw) {
+            if (raw < 0 || raw >= countSlots()) return null;
+            return raw < top.getSize() ? top : getBottomInventory();
+        }
+
+        public int convertSlot(int raw) {
+            if (raw < top.getSize()) return raw;
+            int below = raw - top.getSize();
+            return below < 27 ? below + 9 : below - 27;
+        }
+
+        public ItemStack getItem(int raw) {
+            org.bukkit.inventory.Inventory in = getInventory(raw);
+            return in == null ? null : in.getItem(convertSlot(raw));
+        }
+
+        public void setItem(int raw, ItemStack item) {
+            org.bukkit.inventory.Inventory in = getInventory(raw);
+            if (in != null) in.setItem(convertSlot(raw), item);
+        }
+
+        public InventoryType.SlotType getSlotType(int raw) {
+            if (raw < 0) return InventoryType.SlotType.OUTSIDE;
+            return raw - top.getSize() >= 27 ? InventoryType.SlotType.QUICKBAR : InventoryType.SlotType.CONTAINER;
+        }
+
+        public void setCursor(ItemStack item) { throw Log.missing("InventoryView.setCursor"); }
+        public ItemStack getCursor() { return new ItemStack(org.bukkit.Material.AIR); }
+        public void close() { Menus.close(player, InventoryCloseEvent.Reason.PLUGIN); }
+        public int countSlots() { return top.getSize() + 36; }
+        public boolean setProperty(InventoryView.Property property, int value) { throw Log.missing("InventoryView.setProperty"); }
+
+        @Override public net.kyori.adventure.text.Component title() {
+            return top instanceof CraftInventoryCustom custom ? titled(custom) : top.getType().defaultTitle();
+        }
+
+        private static net.kyori.adventure.text.Component titled(CraftInventoryCustom custom) {
+            try {
+                Object held = ((CraftInventory) custom).getInventory();
+                java.lang.reflect.Method title = held.getClass().getMethod("title");
+                title.setAccessible(true);
+                return (net.kyori.adventure.text.Component) title.invoke(held);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        public String getTitle() {
+            return net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().serialize(title());
+        }
+
+        public String getOriginalTitle() { return getTitle(); }
+        public void setTitle(String title) { throw Log.missing("InventoryView.setTitle"); }
+    }
+}

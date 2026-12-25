@@ -27,6 +27,8 @@ import org.bukkit.craftbukkit.CraftRegistry;
  */
 public final class Game {
     /** The steps of the server's start that fill its registries, in its order. "" or why not. */
+    static boolean booted;
+
     public static String boot() {
         try {
             SharedConstants.tryDetectVersion();
@@ -49,6 +51,7 @@ public final class Game {
             bind(BuiltInRegistries.FLUID, files);
             bind(BuiltInRegistries.ENTITY_TYPE, files);
             bind(BuiltInRegistries.GAME_EVENT, files);
+            booted = true;
             return "";
         } catch (Throwable t) {
             return Host.report(t);

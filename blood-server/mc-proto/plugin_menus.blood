@@ -1,0 +1,175 @@
+/// The windows plugins open and the inventory slots they read and write. The plugin VM encodes items with
+/// Minecraft's own codec; the server frames them, keeps the player's slots and raises the click and close events.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
+namespace mc_proto
+
+/// An open window a plugin made.
+pub const CONTAINER_PLUGIN: u8 = 14u8
+
+/// Shows the open plugin window: its items as the VM encoded them, then the player's own 36 slots.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
+pub fn send_plugin_window(mut conn: ConnState, books: BookStore) {
+    conn.inv_state_id += 1
+    let out = std.bytes.Bytes.with_capacity(conn.menu.plugin_items.len() + 320u64)
+    out.push_byte(conn.open_window_id)
+    write_varint(mut out, conn.inv_state_id)
+    write_varint(mut out, conn.menu.plugin_size + 36)
+    out.push_bytes(conn.menu.plugin_items.view_of())
+    // Main storage, then the hotbar.
+    for i in 0u64..PLAYER_INV_SLOTS {
+        write_wire_slot(mut out, conn.hotbar[(i + HOTBAR_SLOTS) % PLAYER_INV_SLOTS], books)
+    }
+    // Nothing leaves a plugin window onto the cursor yet.
+    write_wire_slot(mut out, ItemStack.empty(), books)
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, out.view_of())
+}
+
+/// Bukkit's player inventory slot: the hotbar and main storage, the armour from the feet up, the off hand.
+/// This server has no off hand, so that slot reads empty.
+///
+/// @derived org/bukkit/craftbukkit/inventory/CraftInventoryPlayer.setItem
+priv fn plugin_slot(conn: ConnState, slot: u64) -> ItemStack {
+    if slot < PLAYER_INV_SLOTS {
+        conn.hotbar[slot]
+    } else if slot < PLAYER_INV_SLOTS + ARMOR_SLOTS {
+        conn.armor[PLAYER_INV_SLOTS + ARMOR_SLOTS - 1u64 - slot]
+    } else {
+        ItemStack.empty()
+    }
+}
+
+/// One player slot as its wire bytes, seven to a reply: `offset` -1 answers the length.
+///
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+fn plugin_slot_bytes(conn: ConnState, slot: i32, offset: i32, books: BookStore) -> i64 {
+    if slot < 0i32 || conn.hotbar.len() < PLAYER_INV_SLOTS { return 0i64 }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_wire_slot(mut out, plugin_slot(conn, slot.to_u64()), books)
+    if offset < 0i32 { return out.len().to_i64() }
+    let bytes = out.view_of()
+    let packed: i64 = 0i64
+    for i in 0u64..7u64 {
+        let at: u64 = offset.to_u64() + i
+        packed = packed * 256i64 + (if at < bytes.len() { bytes[at].to_i64() } else { 0i64 })
+    }
+    packed
+}
+
+/// A stack a plugin put in a player's slot. Only one the server holds exactly is taken; any other data
+/// would be lost, so the slot is left as it was and the log says so.
+///
+/// @derived org/bukkit/craftbukkit/inventory/CraftInventoryPlayer.setItem
+priv fn plugin_set_slot(mut host: WorldHost, mut slots: Vec<SessionSlot>, at: u64, slot: u64, data: [u8]) {
+    let name: str = slots[at].conn.username.clone()
+    let read = try read_wire_slot_full(data, 0u64, mut host.books)
+    let .Ok(taken) = read else {
+        host.plugin_log.push("plugin gave $name an item this server cannot read; slot $slot is unchanged")
+        return
+    }
+    let again = std.bytes.Bytes.with_capacity(data.len())
+    write_wire_slot(mut again, taken.0, host.books)
+    if again.len() != data.len() {
+        host.plugin_log.push("plugin gave $name an item with data this server cannot hold yet (lore, custom model data and the like); slot $slot is unchanged")
+    } else if slot < PLAYER_INV_SLOTS {
+        slots[at].conn.hotbar[slot] = taken.0
+    } else if slot < PLAYER_INV_SLOTS + ARMOR_SLOTS {
+        slots[at].conn.armor[PLAYER_INV_SLOTS + ARMOR_SLOTS - 1u64 - slot] = taken.0
+    } else {
+        host.plugin_log.push("plugin gave $name an off-hand item, which this server does not have yet")
+    }
+    // The client shows what the server holds, also when the stack was refused.
+    if slots[at].conn.open_window_id == 0u8 {
+        sync_container_window(mut slots[at].conn, 0u8, host.books)
+    } else {
+        sync_inventory(mut slots[at].conn, host)
+    }
+}
+
+/// Does what the VM asked for one player: `open`, `items`, `close` or `slot` (`mchyper/Menus`).
+///
+/// @derived net/minecraft/server/level/ServerPlayer.openMenu
+fn plugin_action(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str) {
+    let found: u64 = for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.username == name { break i }
+    } else { slots.len() }
+    if found == slots.len() { return }
+    let words = what.split(" ")
+    if words.len() == 5u64 && words[0u64] == "open" {
+        let kind: i32 = plugin_number(words[1u64])
+        let size: i32 = plugin_number(words[2u64])
+        // A station still open hands its inputs back first.
+        close_menu(mut slots[found].conn)
+        let wid: u8 = next_window(mut slots[found].conn)
+        slots[found].conn.open_window_id = wid
+        slots[found].conn.open_container_kind = CONTAINER_PLUGIN
+        slots[found].conn.menu.plugin_size = size
+        slots[found].conn.menu.plugin_items = bytes_of_hex(words[4u64])
+        let open = std.bytes.Bytes.with_capacity(64u64)
+        write_varint(mut open, wid.to_i32())
+        write_varint(mut open, kind)
+        open.push_bytes(bytes_of_hex(words[3u64]).view_of())
+        send_packet(mut slots[found].conn, S2C_OPEN_SCREEN, open.view_of())
+        send_plugin_window(mut slots[found].conn, host.books)
+    } else if words.len() == 3u64 && words[0u64] == "slot" {
+        let data = bytes_of_hex(words[2u64])
+        plugin_set_slot(mut host, mut slots, found, plugin_number(words[1u64]).to_u64(), data.view_of())
+    } else if slots[found].conn.open_container_kind != CONTAINER_PLUGIN {
+        return
+    } else if words.len() == 3u64 && words[0u64] == "items" {
+        slots[found].conn.menu.plugin_size = plugin_number(words[1u64])
+        slots[found].conn.menu.plugin_items = bytes_of_hex(words[2u64])
+        send_plugin_window(mut slots[found].conn, host.books)
+    } else if what == "close" {
+        let wid: u8 = slots[found].conn.open_window_id
+        send_packet(mut slots[found].conn, S2C_CONTAINER_CLOSE, [wid])
+        slots[found].conn.open_window_id = 0u8
+        slots[found].conn.open_container_kind = CONTAINER_NONE
+        sync_container_window(mut slots[found].conn, 0u8, host.books)
+    }
+}
+
+/// @derived java/lang/Integer.parseInt
+priv fn plugin_number(word: str) -> i32 {
+    let parsed: Option<i64> = try std.num.parse_i64(word)
+    (parsed ?? 0i64).to_i32()
+}
+
+/// A click in a plugin's window. The client has already moved what it shows, so the window is sent again.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
+fn plugin_click(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let wid: u8 = slots[actor_idx].conn.open_window_id
+    plugin_sync_online(mut host, mut slots)
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+        jvm.jval_int(pkt.slot.to_i32()),
+        jvm.jval_int(pkt.button.to_i32()),
+        jvm.jval_int(pkt.mode),
+        jvm.jval_int(if slots[actor_idx].conn.game_mode == 1 { 1i32 } else { 0i32 }),
+    ]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "click", "(Ljava/lang/String;IIII)I", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() {
+        host.plugin_log.push("plugin click event failed: ${ran.1}")
+    }
+    // A listener may have closed the window or opened another one.
+    if slots[actor_idx].conn.open_window_id != wid || slots[actor_idx].conn.open_container_kind != CONTAINER_PLUGIN { return }
+    if ran.0 is .Some(.Int { v }) && v == 0i32 {
+        host.plugin_log.push("a click in a plugin window was not cancelled, but moving items out of one is not built yet: it was undone")
+    }
+    send_plugin_window(mut slots[actor_idx].conn, host.books)
+}
+
+/// The client closed its plugin window.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClose
+fn plugin_window_closed(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username)]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", "closedWindow", "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() {
+        host.plugin_log.push("plugin close event failed: ${ran.1}")
+    }
+}

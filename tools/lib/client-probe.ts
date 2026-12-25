@@ -65,6 +65,8 @@ export type ProbeOpts = {
   testMove?: boolean;
   testChest?: boolean;
   testDim?: string;
+  /** A test's own part in play: it sees every packet and may answer; the probe ends once it is `done`. */
+  script?: { on(id: number, payload: Buffer, send: (id: number, payload: Buffer) => void): void; done(): boolean };
 };
 
 export type ProbeResult = {
@@ -836,8 +838,9 @@ async function runOneProbe(
       if (opts.testDim && dimSent && dimRespawnSeen && dimCenterChunkSeen && dimPosSyncSeen && dimChatSeen) {
         dimOk = true;
       }
+      opts.script?.on(p.id, p.payload, (id, payload) => conn.send(id, payload));
       advancePlay();
-      if (playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed && moveOk && chestOk && dimOk && cmdReplies.length >= cmds.length) {
+      if ((opts.script?.done() ?? true) && playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed && moveOk && chestOk && dimOk && cmdReplies.length >= cmds.length) {
         checkExpectations();
         return {
           ...base,

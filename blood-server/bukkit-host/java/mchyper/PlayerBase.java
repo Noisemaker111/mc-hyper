@@ -68,6 +68,18 @@ public abstract class PlayerBase implements Player {
     public void sendMessage(UUID sender, String message) { Log.send(name, message); }
     public void sendMessage(UUID sender, String... messages) { sendMessage(messages); }
 
+    public org.bukkit.inventory.PlayerInventory getInventory() { return Menus.inventory(this); }
+    public org.bukkit.inventory.InventoryView openInventory(org.bukkit.inventory.Inventory inventory) { return Menus.open(this, inventory); }
+    public org.bukkit.inventory.InventoryView getOpenInventory() { return Menus.current(this); }
+    public void closeInventory() { closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.PLUGIN); }
+    public void closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason reason) { Menus.close(this, reason); }
+    public org.bukkit.inventory.ItemStack getItemInHand() { return getInventory().getItemInMainHand(); }
+    public void setItemInHand(org.bukkit.inventory.ItemStack item) { getInventory().setItemInMainHand(item); }
+    /** Nothing leaves a plugin window onto the cursor yet. */
+    public org.bukkit.inventory.ItemStack getItemOnCursor() { return new org.bukkit.inventory.ItemStack(org.bukkit.Material.AIR); }
+    /** The server sends every change a plugin makes. */
+    public void updateInventory() { }
+
     public boolean isOp() { return Log.ops.contains(name); }
     public void setOp(boolean value) { throw Log.missing("Player.setOp"); }
 }

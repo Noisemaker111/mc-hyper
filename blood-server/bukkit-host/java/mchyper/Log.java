@@ -19,6 +19,18 @@ public final class Log {
         return new UnsupportedOperationException("MC Hyper does not implement " + method + " yet");
     }
 
+    /** A throwable as the server log shows it; answers its root cause in one line. */
+    static String report(Throwable t) {
+        while (t.getCause() != null && t.getCause() != t) {
+            log("  " + t);
+            t = t.getCause();
+        }
+        log("  " + t);
+        StackTraceElement[] frames = t.getStackTrace();
+        for (int i = 0; i < frames.length && i < 16; i++) log("    at " + frames[i]);
+        return t.toString();
+    }
+
     /** The server's log, as Paper routes java.util.logging: one "[level/logger] message" line per record. */
     static void install() {
         java.util.logging.Logger root = java.util.logging.Logger.getLogger("");

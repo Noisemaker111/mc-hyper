@@ -65,8 +65,11 @@ public final class Events {
 
     private static Block block(int dim, int x, int y, int z) { return Host.server.getWorlds().get(dim).getBlockAt(x, y, z); }
 
-    private static ItemStack item(String key, int count) {
-        return key.isEmpty() ? null : new Item(Material.matchMaterial(key), count);
+    /** The held stack an event hands a plugin: the real one once the item registry is filled. */
+    private static ItemStack item(String name, String key, int count) {
+        if (key.isEmpty()) return null;
+        if (Game.booted) return player(name).getInventory().getItemInMainHand();
+        return new Item(Material.matchMaterial(key), count);
     }
 
     /**
@@ -129,7 +132,7 @@ public final class Events {
             int replaced, String key, int count) {
         Block placed = block(dim, x, y, z);
         BlockPlaceEvent event = new BlockPlaceEvent(placed, Blocks.snapshot((BlockBase) placed, replaced),
-                block(dim, againstX, againstY, againstZ), item(key, count), player(name), true, EquipmentSlot.HAND);
+                block(dim, againstX, againstY, againstZ), item(name, key, count), player(name), true, EquipmentSlot.HAND);
         call(event);
         return !event.isCancelled() && event.canBuild();
     }
@@ -142,7 +145,7 @@ public final class Events {
         Action what = action == 0 ? Action.LEFT_CLICK_BLOCK : action == 1 ? Action.RIGHT_CLICK_BLOCK : Action.RIGHT_CLICK_AIR;
         BlockFace[] faces = {BlockFace.DOWN, BlockFace.UP, BlockFace.NORTH, BlockFace.SOUTH, BlockFace.WEST, BlockFace.EAST};
         boolean air = what == Action.RIGHT_CLICK_AIR;
-        PlayerInteractEvent event = new PlayerInteractEvent(player(name), what, item(key, count),
+        PlayerInteractEvent event = new PlayerInteractEvent(player(name), what, item(name, key, count),
                 air ? null : block(dim, x, y, z), air ? BlockFace.SOUTH : faces[face], EquipmentSlot.HAND);
         call(event);
         return (!air && event.useInteractedBlock() == Event.Result.DENY ? 1 : 0)

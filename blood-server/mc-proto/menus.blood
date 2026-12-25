@@ -25,6 +25,9 @@ pub struct MenuState {
     /// The player's ender chest, and its print as loaded from `playerdata`.
     pub ender: Vec<ItemStack> = []
     pub ender_loaded: str = ""
+    /// A plugin window's slot count, and its items as they go on the wire.
+    pub plugin_size: i32 = 0
+    pub plugin_items: Vec<u8> = []
 }
 
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.<init>
@@ -923,7 +926,7 @@ priv fn ensure_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], ki
 }
 
 /// @derived net/minecraft/server/level/ServerPlayer.nextContainerCounter
-priv fn next_window(mut conn: ConnState) -> u8 {
+fn next_window(mut conn: ConnState) -> u8 {
     let wid: u8 = conn.next_window_id
     conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
     wid
@@ -1003,6 +1006,8 @@ pub fn open_block_menu(
 pub fn sync_inventory(mut conn: ConnState, host: WorldHost) {
     if conn.open_window_id == 0u8 {
         sync_all_hotbar_slots(mut conn, host.books)
+    } else if conn.open_container_kind == CONTAINER_PLUGIN {
+        send_plugin_window(mut conn, host.books)
     } else if conn.open_container_kind == CONTAINER_CRAFTING_TABLE {
         let wid: u8 = conn.open_window_id
         sync_container_window(mut conn, wid, host.books)
@@ -1082,6 +1087,41 @@ pub fn menu_button(mut conn: ConnState, button: u8, host: WorldHost) {
     if conn.menu.inputs[0].is_empty() || button.to_u64() >= stonecuts_of(conn.menu.inputs[0].item_id).len() { return }
     conn.menu.pick = button.to_i32()
     send_window(mut conn, host)
+}
+
+/// The client closed a window: anything left in its crafting grid, trade slots or cursor goes back to the
+/// inventory.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClose
+pub fn close_window(mut conn: ConnState, window_id: u8, books: BookStore) {
+    if window_id == 0u8 || window_id == conn.open_window_id {
+        close_menu(mut conn)
+        for gi in 0u64..conn.craft_grid.len() {
+            let st = conn.craft_grid[gi]
+            if !st.is_empty() {
+                let _ = hotbar_add_stack(mut conn.hotbar, st)
+                conn.craft_grid[gi] = ItemStack.empty()
+            }
+        }
+        for si in 0u64..2u64 {
+            let st = conn.station_slots[si]
+            if !st.is_empty() {
+                let _ = hotbar_add_stack(mut conn.hotbar, st)
+                conn.station_slots[si] = ItemStack.empty()
+            }
+        }
+        conn.station_slots[2] = ItemStack.empty()
+        if !conn.carried.is_empty() {
+            let cst = conn.carried
+            let _ = hotbar_add_stack(mut conn.hotbar, cst)
+            conn.carried = ItemStack.empty()
+        }
+        if window_id != 0u8 && window_id == conn.open_window_id {
+            conn.open_window_id = 0u8
+            conn.open_container_kind = CONTAINER_NONE
+        }
+        sync_container_window(mut conn, 0u8, books)
+    }
 }
 
 /// Hands a closing station's inputs back to the player.

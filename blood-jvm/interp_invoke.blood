@@ -387,7 +387,7 @@ priv fn invoke_member(
                 _ => {
                     let recv_cls = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), recv_ref)
                     vm.state.unwound_stack.clear()
-                    fail .MethodNotFound { class_name: move recv_cls, name: move mname, descriptor: move mdesc }
+                    fail missing_method(mut vm, move recv_cls, move mname, move mdesc, pc)
                 }
             }
         } else {
@@ -423,11 +423,22 @@ priv fn invoke_member(
             }
             // Say which class was searched and what it links to, so a broken hierarchy shows.
             let searched = class_chain(vm, target_cid)
-            fail .MethodNotFound { class_name: "$owner (searched$searched)", name: move mname, descriptor: move mdesc }
+            fail missing_method(mut vm, "$owner (searched$searched)", move mname, move mdesc, pc)
         }
         // Loading constraints come with resolving a constant-pool reference. A `MemberName` is already resolved.
         if symbolic { constrain_signature(mut vm, vm.classes.view_of()[cidx].class_id, resolved_slow.0, mdesc)? }
         .Some((resolved_slow.0, resolved_slow.1, target_cid))
+}
+
+/// A method nothing has. In a program's own classes that is Java's `NoSuchMethodError`, which code probing
+/// for one server version or another catches; a JDK method the VM lacks stays fatal, so the gap shows.
+/// @derived JVMS §5.4.3.3
+priv fn missing_method(mut vm: Vm, move class_name: str, move mname: str, move mdesc: str, pc: u64) -> JvmError {
+    if class_name.starts_with("java/") || class_name.starts_with("jdk/") || class_name.starts_with("sun/") {
+        return .MethodNotFound { class_name, name: mname, descriptor: mdesc }
+    }
+    let message: str = "$class_name.$mname$mdesc"
+    .UncaughtException { ref_id: vm.state.heap.alloc_host_exception("java/lang/NoSuchMethodError", move message), pc }
 }
 
 /// `--profile-ops`: which host bodies run, and how often.

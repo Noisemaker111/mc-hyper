@@ -829,6 +829,8 @@ pub fn dispatch_client_actions(
                         menu_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_MERCHANT {
                         handle_merchant_container_click(mut slots[actor_idx].conn, pkt, mut host)
+                    } else if ckind == CONTAINER_PLUGIN {
+                        plugin_click(mut host, mut slots, actor_idx, pkt)
                     }
                 }
             },
@@ -841,35 +843,10 @@ pub fn dispatch_client_actions(
                 }
             },
             ClientAction.ContainerClose { window_id } => {
-                // Return any items remaining in crafting grid, merchant slots, or cursor back into inventory
-                if window_id == 0u8 || window_id == slots[actor_idx].conn.open_window_id {
-                    close_menu(mut slots[actor_idx].conn)
-                    for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
-                        let st = slots[actor_idx].conn.craft_grid[gi]
-                        if !st.is_empty() {
-                            let _ = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, st)
-                            slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
-                        }
-                    }
-                    for si in 0u64..2u64 {
-                        let st = slots[actor_idx].conn.station_slots[si]
-                        if !st.is_empty() {
-                            let _ = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, st)
-                            slots[actor_idx].conn.station_slots[si] = ItemStack.empty()
-                        }
-                    }
-                    slots[actor_idx].conn.station_slots[2] = ItemStack.empty()
-                    if !slots[actor_idx].conn.carried.is_empty() {
-                        let cst = slots[actor_idx].conn.carried
-                        let _ = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, cst)
-                        slots[actor_idx].conn.carried = ItemStack.empty()
-                    }
-                    if window_id != 0u8 && window_id == slots[actor_idx].conn.open_window_id {
-                        slots[actor_idx].conn.open_window_id = 0u8
-                        slots[actor_idx].conn.open_container_kind = CONTAINER_NONE
-                    }
-                    sync_container_window(mut slots[actor_idx].conn, 0u8, host.books)
+                if window_id == slots[actor_idx].conn.open_window_id && slots[actor_idx].conn.open_container_kind == CONTAINER_PLUGIN {
+                    plugin_window_closed(mut host, mut slots, actor_idx)
                 }
+                close_window(mut slots[actor_idx].conn, window_id, host.books)
             },
             ClientAction.InteractEntity { pkt } => {
                 if pkt.action_type == 1 {

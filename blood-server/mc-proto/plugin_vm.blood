@@ -50,12 +50,14 @@ pub struct PluginRuntime {
     /// The region file last asked about, and which of its chunks it holds.
     pub region_path: str
     pub region_chunks: Vec<bool>
+    /// What plugins asked of players' screens and slots, waiting to be done.
+    pub actions: Vec<PluginMessage>
     priv event_cursor: u64
 }
 
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
 pub fn PluginRuntime.empty() -> PluginRuntime {
-    PluginRuntime { vm: [jvm.Vm.new()], started: false, enabled: Set.new(), online: [], events: 0i32, places: Map.new(), unsaved: 0u64, region_path: "", region_chunks: [], event_cursor: 0u64 }
+    PluginRuntime { vm: [jvm.Vm.new()], started: false, enabled: Set.new(), online: [], events: 0i32, places: Map.new(), unsaved: 0u64, region_path: "", region_chunks: [], actions: [], event_cursor: 0u64 }
 }
 
 /// Eight big-endian bytes as a Java `long` (two's complement).
@@ -71,7 +73,7 @@ fn java_long(bytes: [u8], at: u64) -> i64 {
 }
 
 /// @derived java/lang/ClassLoader.defineClass
-priv fn bytes_of_hex(hex: str) -> Vec<u8> {
+fn bytes_of_hex(hex: str) -> Vec<u8> {
     let raw = std.bytes.of_str(hex)
     let out: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
     let i: u64 = 0u64
@@ -196,7 +198,13 @@ pub fn PluginRuntime.drain(mut rt: PluginRuntime) -> (Vec<PluginMessage>, Vec<st
     let total = rt.vm[0u64].state.world.event_log.len()
     for i in rt.event_cursor..total {
         let line = rt.vm[0u64].state.world.event_log[i].clone()
-        if line.starts_with("\u{1}") {
+        if line.starts_with("\u{2}") {
+            let rest: str = line[1u64..line.len()].clone()
+            let cut: u64 = rest.find("\u{1}") catch { NotFound => rest.len() }
+            if cut < rest.len() {
+                rt.actions.push(PluginMessage { target: rest[0u64..cut].clone(), text: rest[cut + 1u64..rest.len()].clone() })
+            }
+        } else if line.starts_with("\u{1}") {
             let rest: str = line[1u64..line.len()].clone()
             let cut: u64 = rest.find("\u{1}") catch { NotFound => rest.len() }
             if cut < rest.len() {

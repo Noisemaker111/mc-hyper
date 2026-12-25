@@ -233,6 +233,7 @@ public final class Host {
         Player player = server.getPlayerExact(name);
         event(new PlayerQuitEvent(player, Component.translatable("multiplayer.player.left", NamedTextColor.YELLOW, player.name()),
                 PlayerQuitEvent.QuitReason.DISCONNECTED));
+        if (Game.booted) Menus.forget((PlayerBase) player);
         server.online.remove(player);
     }
 
@@ -282,21 +283,26 @@ public final class Host {
     }
 
     /** Runs what is due and answers {@link Events#listening()}, which the server asks events by. */
+    public static void flush() {
+        if (Game.booted) Menus.flush();
+    }
+
+    /** A click in the player's plugin window; see {@link Menus#click}. */
+    public static int click(String name, int slot, int button, int mode, int creative) {
+        return Menus.click((PlayerBase) server.getPlayerExact(name), slot, button, mode, creative != 0);
+    }
+
+    /** The client closed the plugin window it had open. */
+    public static void closedWindow(String name) {
+        Menus.closed((PlayerBase) server.getPlayerExact(name), org.bukkit.event.inventory.InventoryCloseEvent.Reason.PLAYER);
+    }
+
     public static int tick() {
         ((SchedulerBase) server.getScheduler()).tick();
         return Events.listening();
     }
 
-    static String report(Throwable t) {
-        while (t.getCause() != null && t.getCause() != t) {
-            Log.log("  " + t);
-            t = t.getCause();
-        }
-        Log.log("  " + t);
-        StackTraceElement[] frames = t.getStackTrace();
-        for (int i = 0; i < frames.length && i < 16; i++) Log.log("    at " + frames[i]);
-        return t.toString();
-    }
+    static String report(Throwable t) { return Log.report(t); }
 
     private static final class Dependencies implements DependencyContext {
         public boolean isTransitiveDependency(PluginMeta plugin, PluginMeta dependency) { return false; }

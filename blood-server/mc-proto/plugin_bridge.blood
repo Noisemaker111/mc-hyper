@@ -15,6 +15,7 @@ priv const ASK_PLAYER: i32 = 4i32
 priv const ASK_SPAWN: i32 = 5i32
 priv const ASK_CHUNK: i32 = 6i32
 priv const ASK_WORLD: i32 = 7i32
+priv const ASK_SLOT: i32 = 8i32
 
 /// Chunks plugins may have generated before the server saves and unloads them.
 priv const PLUGIN_UNSAVED_CHUNKS: u64 = 256u64
@@ -86,8 +87,15 @@ priv fn serve_plugin_request(mut host: WorldHost, mut slots: Vec<SessionSlot>, q
                 3 => double_reply(slots[i].conn.yaw.to_f64()),
                 4 => double_reply(slots[i].conn.pitch.to_f64()),
                 6 => slots[i].conn.game_mode.to_i64(),
+                7 => slots[i].conn.held_slot.to_i64(),
                 _ => slots[i].conn.dimension.to_i64(),
             }
+        }
+        return 0i64
+    }
+    if q.op == ASK_SLOT {
+        for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.entity_id == q.a { return plugin_slot_bytes(slots[i].conn, q.b, q.c, host.books) }
         }
         return 0i64
     }
@@ -256,7 +264,7 @@ priv fn plugin_set_block(
 /// One static call into the VM, answering what it asks until it returns.
 ///
 /// @derived java/lang/reflect/Method.invoke
-priv fn plugin_call(
+fn plugin_call(
     mut host: WorldHost,
     mut slots: Vec<SessionSlot>,
     class: str,
@@ -277,13 +285,26 @@ priv fn plugin_call(
 /// Delivers what plugins said since the last call; console lines go to the server log.
 ///
 /// @derived org/bukkit/command/CommandSender.sendMessage
-priv fn plugin_flush(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+fn plugin_flush(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let settled = plugin_call(mut host, mut slots, "mchyper/Host", "flush", "()V", [], PLUGIN_COMMAND_OPS)
+    if !settled.1.is_empty() {
+        host.plugin_log.push("sending plugins' inventory changes failed: ${settled.1}")
+    }
     let said = host.plugin_vm.drain()
     for text in deliver_plugin_messages(said.0.view_of(), "", mut slots).view_of() {
         host.plugin_log.push(text.clone())
     }
     for log in said.1.view_of() {
         host.plugin_log.push(log.clone())
+    }
+    plugin_act(mut host, mut slots)
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.openMenu
+priv fn plugin_act(mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+    let asked = std.mem.replace(mut host.plugin_vm.actions, [])
+    for action in asked.view_of() {
+        plugin_action(mut host, mut slots, action.target.clone(), action.text.clone())
     }
 }
 
@@ -388,7 +409,7 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
     host.plugin_vm.enabled.insert(name.clone())
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
     match plugin_call(mut host, mut slots, "mchyper/Host", "listeners", "(Ljava/lang/String;)I", args.view_of(), PLUGIN_COMMAND_OPS).0 {
-        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact and move events only",
+        .Some(.Int { v }) if v > 0 => "enabled; its ${v} event listener(s) hear join, quit, chat, command, block break and place, interact, move and inventory events only",
         _ => "enabled",
     }
 }
@@ -414,7 +435,7 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
 /// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.
 ///
 /// @derived org/bukkit/event/player/PlayerJoinEvent, org/bukkit/event/player/PlayerQuitEvent
-priv fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let online = plugin_online(slots)
     let names: Vec<str> = []
     for player in online.view_of() {
@@ -526,6 +547,7 @@ pub fn plugins_dispatch(mut host: WorldHost, mut slots: Vec<SessionSlot>, sender
     plugin_sync_online(mut host, mut slots)
     let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, sender), jvm_heap_string(mut host.plugin_vm, line)]
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "dispatch", "(Ljava/lang/String;Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
     let drained = host.plugin_vm.drain()
     if !ran.1.is_empty() {
         drained.0.push(PluginMessage { target: sender.clone(), text: "An internal error occurred while attempting to perform this command" })
