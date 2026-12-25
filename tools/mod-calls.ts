@@ -12,10 +12,11 @@ import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { ACC_NATIVE, parseClass, zipEntries } from "./lib/jvm-gaps-class";
 import { hostBodies, matcher } from "./lib/jvm-gaps-host";
 
-interface Scan { refs: string[]; natives: number; classes: number }
+/** `boot` is each `invokedynamic` or dynamic-constant bootstrap method a jar's classes hold a handle to. */
+interface Scan { refs: string[]; boot: string[]; natives: number; classes: number }
 
 /** Every `owner name desc` method a jar's constant pools name in the JDK's packages. */
-function scan(buf: Buffer, out: { refs: Set<string>; natives: number; classes: number }) {
+function scan(buf: Buffer, out: { refs: Set<string>; boot: Set<string>; natives: number; classes: number }) {
   for (const e of zipEntries(buf)) {
     if (e.name.endsWith(".jar")) scan(e.data(), out);
     else if (e.name.endsWith(".class") && !e.name.endsWith("module-info.class")) {
@@ -23,6 +24,16 @@ function scan(buf: Buffer, out: { refs: Set<string>; natives: number; classes: n
       out.classes++;
       out.natives += k.methods.filter((m) => m.flags & ACC_NATIVE).length;
       for (const c of k.cp) {
+        if (Array.isArray(c) && c[0] === 17) out.boot.add("dynamic constant");
+        // A method handle on a method named like a bootstrap: its owner is what links the call site.
+        if (Array.isArray(c) && c[0] === 15) {
+          const member = k.cp[c[2]];
+          if (Array.isArray(member) && (member[0] === 10 || member[0] === 11)) {
+            const owner = k.cp[k.cp[member[1]][1]] as string;
+            const name = k.cp[k.cp[member[2]][1]] as string;
+            if (/^java\/lang\/(invoke|runtime)\//.test(owner) || /bootstrap|metafactory/i.test(name)) out.boot.add(`${owner} ${name}`);
+          }
+        }
         if (!Array.isArray(c) || (c[0] !== 10 && c[0] !== 11)) continue;
         const owner = k.cp[k.cp[c[1]][1]] as string;
         if (!/^(java|javax|jdk|sun)\//.test(owner)) continue;
@@ -35,10 +46,10 @@ function scan(buf: Buffer, out: { refs: Set<string>; natives: number; classes: n
 
 if (!isMainThread) {
   parentPort!.on("message", (jar: string) => {
-    const out = { refs: new Set<string>(), natives: 0, classes: 0 };
+    const out = { refs: new Set<string>(), boot: new Set<string>(), natives: 0, classes: 0 };
     try {
       scan(readFileSync(jar), out);
-      parentPort!.postMessage({ refs: [...out.refs], natives: out.natives, classes: out.classes } satisfies Scan);
+      parentPort!.postMessage({ refs: [...out.refs], boot: [...out.boot], natives: out.natives, classes: out.classes } satisfies Scan);
     } catch (error) {
       parentPort!.postMessage({ error: `${jar}: ${(error as Error).message}` });
     }
@@ -108,7 +119,11 @@ async function main() {
     const c = a.method.split(" ")[0];
     byClass.set(c, (byClass.get(c) ?? 0) + a.mods);
   }
-  const report = { mods: scans.length, unreadable: unreadable.sort(), jniMods: scans.filter((s) => s.natives).length, answered };
+  const linkers = new Map<string, number>();
+  for (const s of scans) for (const b of s.boot) linkers.set(b, (linkers.get(b) ?? 0) + 1);
+  const bootstraps = [...linkers].filter(([method]) => method === "dynamic constant" || /^java\/lang\/(invoke|runtime)\//.test(method))
+    .sort((a, b) => b[1] - a[1]).map(([method, mods]) => ({ method, mods }));
+  const report = { bootstraps, mods: scans.length, unreadable: unreadable.sort(), jniMods: scans.filter((s) => s.natives).length, answered };
   writeFileSync(join(root, "docs/mod-calls.json"), JSON.stringify(report, null, 1) + "\n");
   writeFileSync(join(root, "docs/mod-calls.md"), [
     "# What mods call that blood-jvm answers itself",
@@ -119,6 +134,10 @@ async function main() {
     "that a host body answers instead of the JDK's bytecode. A wrong answer in one reaches every mod that makes the call;",
     "`bun tools/jdk-diff.ts` asks real Java and blood-jvm and lists the answers that differ.",
     `${report.jniMods} mods declare native (JNI) methods, which blood-jvm cannot run.`,
+    "",
+    "## What links `invokedynamic` and dynamic constants",
+    "",
+    ...bootstraps.slice(0, 20).map((b) => `- \`${b.method}\` ${b.mods} mods`),
     "",
     "## By class (mod-and-method pairs)",
     "",
