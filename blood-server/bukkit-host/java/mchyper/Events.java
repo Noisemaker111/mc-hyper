@@ -74,7 +74,10 @@ public final class Events {
                 | (heard(PlayerRespawnEvent.getHandlerList()) ? 256 : 0)
                 | (heard(EntityDeathEvent.getHandlerList()) ? 512 : 0)
                 | (heard(EntitySpawnEvent.getHandlerList(), CreatureSpawnEvent.getHandlerList()) ? 1024 : 0)
-                | (heard(PlayerInteractEntityEvent.getHandlerList(), PlayerInteractAtEntityEvent.getHandlerList()) ? 2048 : 0);
+                | (heard(PlayerInteractEntityEvent.getHandlerList(), PlayerInteractAtEntityEvent.getHandlerList()) ? 2048 : 0)
+                | (heard(org.bukkit.event.block.SignChangeEvent.getHandlerList()) ? 4096 : 0)
+                | (heard(org.bukkit.event.world.ChunkLoadEvent.getHandlerList(),
+                        org.bukkit.event.world.ChunkUnloadEvent.getHandlerList()) ? 8192 : 0);
     }
 
     private static boolean heard(HandlerList... lists) {
@@ -253,6 +256,24 @@ public final class Events {
             if (stack != null && !stack.getType().isAir()) out.append(Menus.wire(stack)).append('.');
         }
         return out.toString();
+    }
+
+    /** A sign's text about to change: the lines to keep, joined by {@code \u0001}, or null when cancelled. */
+    public static String sign(String name, int dim, int x, int y, int z, String lines, int front) {
+        LegacyComponentSerializer legacy = LegacyComponentSerializer.legacySection();
+        List<Component> typed = new ArrayList<>();
+        for (String line : lines.split("\u0001", -1)) typed.add(legacy.deserialize(line));
+        org.bukkit.event.block.SignChangeEvent event = new org.bukkit.event.block.SignChangeEvent(block(dim, x, y, z),
+                player(name), typed, front != 0 ? org.bukkit.block.sign.Side.FRONT : org.bukkit.block.sign.Side.BACK);
+        call(event);
+        if (event.isCancelled()) return null;
+        return event.lines().stream().map(line -> line == null ? "" : legacy.serialize(line)).collect(Collectors.joining("\u0001"));
+    }
+
+    /** A chunk the server now holds, or no longer does. */
+    public static void chunk(int dim, int x, int z, boolean loaded) {
+        org.bukkit.Chunk chunk = Host.server.getWorlds().get(dim).getChunkAt(x, z, false);
+        call(loaded ? new org.bukkit.event.world.ChunkLoadEvent(chunk, false) : new org.bukkit.event.world.ChunkUnloadEvent(chunk));
     }
 
     /** A right click on a player ({@code target}) or a mob; whether a listener cancelled it. */

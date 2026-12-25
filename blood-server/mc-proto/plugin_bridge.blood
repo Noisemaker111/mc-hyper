@@ -414,7 +414,6 @@ pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { s
     let jar_dir = host.plugins.dir.clone()
     let world_dir = host.world_dir.clone()
     let boot_error = host.plugin_vm.boot(server_dir, jar_dir, world_dir, host.seed.to_i64())
-    host.plugin_vm.started = true
     if !boot_error.is_empty() {
         host.plugin_vm.report(mut out, "plugins cannot run: ${boot_error}")
         for i in 0u64..host.plugins.plugins.len() {
@@ -422,6 +421,7 @@ pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { s
         }
         return out
     }
+    host.plugin_vm.started = true
     host.plugin_vm.load_ops(server_dir)
     // Nobody has joined yet; a plugin may still read and change the world while it enables.
     let slots: Vec<SessionSlot> = []
@@ -526,6 +526,8 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
 ///
 /// @derived org/bukkit/event/player/PlayerJoinEvent, org/bukkit/event/player/PlayerQuitEvent
 fn plugin_sync_online(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    // A VM that never booted has no players to tell.
+    if !host.plugin_vm.started { return }
     let online = plugin_online(slots)
     let names: Vec<str> = []
     // The players already known who are still on the connection they were known by.

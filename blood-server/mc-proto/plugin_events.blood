@@ -9,6 +9,8 @@ priv const PLUGIN_EVENT_HELD: i32 = 128i32
 priv const PLUGIN_EVENT_RESPAWN: i32 = 256i32
 priv const PLUGIN_EVENT_DEATH: i32 = 512i32
 priv const PLUGIN_EVENT_SPAWN: i32 = 1024i32
+priv const PLUGIN_EVENT_SIGN: i32 = 4096i32
+priv const PLUGIN_EVENT_CHUNK: i32 = 8192i32
 const PLUGIN_EVENT_ENTITY: i32 = 2048i32
 
 /// Whether a hit on a player has to wait for a listener: to damage, or to the death it might cause.
@@ -23,6 +25,7 @@ fn plugin_watches_damage(host: WorldHost) -> bool {
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCarriedItem
 fn plugin_player_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     plugin_mob_events(mut host, mut slots)
+    plugin_chunk_events(mut host, mut slots)
     for i in 0u64..slots.len() {
         if !slots[i].active || !host.plugin_vm.online.contains(slots[i].conn.username) { continue }
         slots[i].conn.damage_heard = plugin_watches_damage(host)
@@ -317,4 +320,83 @@ fn plugin_mob(mut host: WorldHost, mut slots: Vec<SessionSlot>, q: jvm.HostReque
 fn plugin_watch(mut host: WorldHost) {
     host.mob_hits_heard = plugin_watches_damage(host)
     host.mob_spawns_heard = plugins_hear(host, PLUGIN_EVENT_SPAWN)
+}
+
+/// Writes a sign's front lines as the player typed them, after `SignChangeEvent`; a cancelled one keeps
+/// the old text.
+///
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.updateSignText
+fn plugin_write_sign(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, be_idx: u64, pos: mc_world.BlockPos, is_front: bool, typed: [str]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let lines: Vec<str> = []
+    for li in 0u64..4u64 {
+        lines.push(if li < typed.len() { typed[li].clone() } else { "" })
+    }
+    if plugins_hear(host, PLUGIN_EVENT_SIGN) {
+        plugin_sync_online(mut host, mut slots)
+        let args: Vec<jvm.JvmVal> = [
+            jvm_heap_string(mut host.plugin_vm, slots[actor_idx].conn.username),
+            jvm.jval_int(slots[actor_idx].conn.dimension.to_i32()),
+            jvm.jval_int(pos.x),
+            jvm.jval_int(pos.y),
+            jvm.jval_int(pos.z),
+            jvm_heap_string(mut host.plugin_vm, "${lines[0u64]}\u{1}${lines[1u64]}\u{1}${lines[2u64]}\u{1}${lines[3u64]}"),
+            jvm.jval_int(if is_front { 1 } else { 0 }),
+        ]
+        let ran = plugin_fire(mut host, mut slots, "sign", "(Ljava/lang/String;IIIILjava/lang/String;I)Ljava/lang/String;", args.view_of())
+        if ran is .Some(.Ref { id }) {
+            // Null is a cancelled change.
+            if id == 0u32 { return }
+            let reply: str = heap_string_or_empty(host.plugin_vm, id)
+            let said = reply.split("\u{1}")
+            if said.len() == 4u64 { lines = move said }
+        }
+    }
+    for li in 0u64..4u64 {
+        host.block_entities.entries[be_idx].front_lines[li] = lines[li].clone()
+    }
+}
+
+/// A loaded chunk as one number: its dimension, then its x and z counted from far enough west and north.
+///
+/// @derived net/minecraft/world/level/ChunkPos.asLong
+priv fn plugin_chunk_key(dim: u8, x: i32, z: i32) -> u64 {
+    dim.to_u64() * 1152921504606846976u64 + (x + 134217728).to_u64() * 268435456u64 + (z + 134217728).to_u64()
+}
+
+/// `ChunkLoadEvent` and `ChunkUnloadEvent` for what came and went since the last tick. The chunks already
+/// there when a listener is first seen raise nothing.
+///
+/// @derived net/minecraft/server/level/ChunkMap.updateChunkScheduling
+priv fn plugin_chunk_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if !plugins_hear(host, PLUGIN_EVENT_CHUNK) { return }
+    let keys: Vec<u64> = []
+    for i in 0u64..host.chunk_cache.len() {
+        keys.push(plugin_chunk_key(DIM_OVERWORLD, host.chunk_cache[i].cx, host.chunk_cache[i].cz))
+    }
+    for i in 0u64..host.nether.chunk_cache.len() {
+        keys.push(plugin_chunk_key(DIM_NETHER, host.nether.chunk_cache[i].cx, host.nether.chunk_cache[i].cz))
+    }
+    for i in 0u64..host.the_end.chunk_cache.len() {
+        keys.push(plugin_chunk_key(DIM_END, host.the_end.chunk_cache[i].cx, host.the_end.chunk_cache[i].cz))
+    }
+    let now: Set<u64> = Set.new()
+    let changed: Vec<(u64, i32)> = []
+    for key in keys.view_of() {
+        let _new = now.insert(key)
+        if host.plugin_vm.chunks_known && !host.plugin_vm.seen_chunks.contains(key) { changed.push((key, 1)) }
+    }
+    for key in host.plugin_vm.seen_chunks.items_view() {
+        if !now.contains(key) { changed.push((key, 0)) }
+    }
+    host.plugin_vm.seen_chunks = move now
+    host.plugin_vm.chunks_known = true
+    for one in changed.view_of() {
+        let args: Vec<jvm.JvmVal> = [
+            jvm.jval_int((one.0 / 1152921504606846976u64).to_i32()),
+            jvm.jval_int(((one.0 / 268435456u64) % 4294967296u64).to_i64().to_i32() - 134217728),
+            jvm.jval_int((one.0 % 268435456u64).to_i64().to_i32() - 134217728),
+            jvm.jval_int(one.1),
+        ]
+        let _void = plugin_fire(mut host, mut slots, "chunk", "(IIIZ)V", args.view_of())
+    }
 }
