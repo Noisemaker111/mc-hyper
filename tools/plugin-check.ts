@@ -68,7 +68,8 @@ try {
   rcon.close();
   const code = await child.exited;
   if (code !== 0) throw new Error(`server stopped with ${code}`);
-  const failed = log.split("\n").find((line) => /plugin (join|quit) event for .* failed|Could not pass event/.test(line));
+  if (!log.includes("[info/Vault] Disabling Vault v1.7.3-b131")) throw new Error("Vault was not disabled at stop");
+  const failed = log.split("\n").find((line) => /plugin (join|quit) event for .* failed|Could not pass event|disabling plugins failed/.test(line));
   if (failed) throw new Error(failed);
   console.log(`ok: published Vault 1.7.3 enabled and answered vault-info like Paper, a joined non-op got Welcome Message's greeting and was refused (server ready in ${readyS} s)`);
 } catch (error) {

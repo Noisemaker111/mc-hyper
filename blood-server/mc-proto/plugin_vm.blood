@@ -356,6 +356,24 @@ pub fn PluginRuntime.is_enabled(rt: PluginRuntime, plugin: str) -> bool {
     rt.enabled.contains(plugin)
 }
 
+/// Disables every enabled plugin, so each `onDisable` can save what it holds; returns what to log.
+///
+/// @derived org/bukkit/craftbukkit/CraftServer.disablePlugins
+pub fn PluginRuntime.stop(mut rt: PluginRuntime) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if rt.enabled.is_empty() { return [] }
+    let args: Vec<jvm.JvmVal> = []
+    let ran = rt.call("stop", "()V", args.view_of(), PLUGIN_ENABLE_OPS)
+    let drained = rt.drain()
+    for message in drained.0.view_of() {
+        drained.1.push(message.text.clone())
+    }
+    if !ran.1.is_empty() {
+        drained.1.push("disabling plugins failed: ${ran.1}")
+    }
+    rt.enabled.clear()
+    move drained.1
+}
+
 /// Whether an enabled plugin's VM answers to this command label: `plugin.yml` commands, ones a plugin
 /// registered on the command map while running, and Bukkit's own.
 ///

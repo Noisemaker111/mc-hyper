@@ -21,7 +21,9 @@ import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.server.PluginEnableEvent;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.SimplePluginManager;
@@ -145,6 +147,25 @@ public final class Host {
         } catch (CommandException e) {
             from.sendMessage("§cAn internal error occurred while attempting to perform this command");
             server.getLogger().log(java.util.logging.Level.SEVERE, e.getMessage(), e.getCause());
+        }
+    }
+
+    /** As `CraftServer.disablePlugins`, last loaded first; each one's tasks, services and listeners go with it. */
+    public static void stop() {
+        Plugin[] plugins = manager.getPlugins();
+        for (int i = plugins.length - 1; i >= 0; i--) {
+            JavaPlugin plugin = (JavaPlugin) plugins[i];
+            if (!plugin.isEnabled()) continue;
+            try {
+                manager.callEvent(new PluginDisableEvent(plugin));
+                plugin.getLogger().info("Disabling " + plugin.getPluginMeta().getDisplayName());
+                plugin.setEnabled(false);
+            } catch (Throwable t) {
+                report(t);
+            }
+            server.getScheduler().cancelTasks(plugin);
+            server.getServicesManager().unregisterAll(plugin);
+            HandlerList.unregisterAll(plugin);
         }
     }
 
