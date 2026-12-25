@@ -104,7 +104,9 @@ Bytecode is no longer copied on every call (2026-12-24, OVH, load 13+): the firs
 
 Compiled type checks (`checkcast`/`instanceof`) followed: 13/13 conformance and 23/23 unit tests compiling from the first call.
 
-Vanilla 1.21.1 boot, compiled calls and type checks against compiled code off, side by side on one host (load 15–20), CPU seconds: advancements loaded 171 vs 281; `Preparing level` 226 vs 391 (8m14 vs 13m06 wall). The compiled run was stopped at 20 minutes (648 CPU s) still preparing the world, with no `Done`. Sampling that phase, 81% of exits from compiled code were one `Math.max(long, long)` call in the biome search; `Math` `max`/`min`/`abs`/`sqrt` now run in place (13/13, 23/23), not yet timed on a boot.
+Vanilla 1.21.1 boot, compiled calls and type checks against compiled code off, side by side on one host (load 15–20), CPU seconds: advancements loaded 171 vs 281; `Preparing level` 226 vs 391 (8m14 vs 13m06 wall). The compiled run was stopped at 20 minutes (648 CPU s) still preparing the world, with no `Done`. Sampling that phase, 81% of exits from compiled code were one `Math.max(long, long)` call in the biome search; `Math` `max`/`min`/`abs`/`sqrt` now run in place (13/13, 23/23). The next boot (another load, 9–15) reached `Preparing level` at 3m05 (158 CPU s) and, for the first time, `Preparing start region` at 18m47 (702 CPU s), then 2% of spawn when stopped at 20 minutes. No `Done`.
+
+How far threads alone can go: stock HotSpot on the same server and host (load ~15, one run each) took 49.6 s from launch to `Done` on 8 CPUs (72 CPU s) and 95.9 s pinned to 1 CPU (62.5 CPU s), about 2x from cores. The busy host may understate it.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
 
