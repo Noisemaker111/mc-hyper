@@ -405,6 +405,68 @@ priv fn jit_flow_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64, mut fi
     true
 }
 
+/// The int, long, float or double local a load reads, as `(type, index)`; type 4 for any other instruction.
+/// @derived JVMS §6.5.iload
+priv fn jit_loaded(code: [u8], pc: u64) -> (u8, u64) {
+    let op = code[pc]
+    if op >= 0x15u8 && op <= 0x18u8 { return (op - 0x15u8, code[pc + 1u64].to_u64()) }
+    if op >= 0x1au8 && op <= 0x29u8 { return ((op - 0x1au8) / 4u8, ((op - 0x1au8) % 4u8).to_u64()) }
+    (4u8, 0u64)
+}
+
+/// The x86 opcode of `add` `sub` `mul` `and` `or` `xor` on operands of type `of` (0 int, 1 long, 2 float,
+/// 3 double), or 0 when `op` is none of these on that type.
+/// @derived JVMS §6.5.iadd; Intel SDM vol. 2
+priv fn jit_fusable(op: u8, of: u8) -> u8 {
+    if op >= 0x60u8 && op <= 0x6bu8 && (op - 0x60u8) % 4u8 == of {
+        let which = (op - 0x60u8) / 4u8
+        return if of < 2u8 { if which == 0u8 { 0x03u8 } else if which == 1u8 { 0x2bu8 } else { 0xafu8 } } else if which == 0u8 { 0x58u8 } else if which == 1u8 { 0x5cu8 } else { 0x59u8 }
+    }
+    if op >= 0x7eu8 && op <= 0x83u8 && of < 2u8 && (op - 0x7eu8) % 2u8 == of {
+        return if op < 0x80u8 { 0x23u8 } else if op < 0x82u8 { 0x0bu8 } else { 0x33u8 }
+    }
+    0u8
+}
+
+/// A load of a local, or two, followed by arithmetic that consumes them: the arithmetic reads the locals
+/// directly and jumps past the instructions it covered. Those are still compiled after it, for a branch or a
+/// resume that lands on one. False when `pc` starts no such run.
+/// @derived JVMS §6.5.iadd; Intel SDM vol. 2
+priv fn jit_fused(mut out: Vec<u8>, code: [u8], pc: u64, mut fixes: Vec<JitFix>) -> bool {
+    let (of, first) = jit_loaded(code, pc)
+    if of == 4u8 { return false }
+    let at = pc + jit_insn_len(code, pc)
+    if at >= code.len() { return false }
+    let (other, second) = jit_loaded(code, at)
+    let both = other == of
+    let math = if both { at + jit_insn_len(code, at) } else { at }
+    if math + 1u64 >= code.len() { return false }
+    let opcode = jit_fusable(code[math], of)
+    if opcode == 0u8 { return false }
+    let wide = of == 1u8
+    let fp = of >= 2u8
+    let prefix = if of == 3u8 { 0xf2u8 } else { 0xf3u8 }
+    let right = ((if both { second } else { first }) * 16u64 + 8u64).to_i32()
+    let base = if both { LOCALS } else { TOP }
+    let left = if both { (first * 16u64 + 8u64).to_i32() } else { -8i32 }
+    let to = if both { 8i32 } else { -8i32 }
+    if fp {
+        mem(mut out, prefix, false, true, 0x10u8, 0u8, base, left)
+        mem(mut out, prefix, false, true, opcode, 0u8, LOCALS, right)
+        mem(mut out, prefix, false, true, 0x11u8, 0u8, TOP, to)
+    } else {
+        mem(mut out, 0u8, wide, false, 0x8bu8, RAX, base, left)
+        mem(mut out, 0u8, wide, opcode == 0xafu8, opcode, RAX, LOCALS, right)
+        store64(mut out, RAX, TOP, to)
+    }
+    if both {
+        store_imm(mut out, true, TOP, 0i32, of.to_i32())
+        bump(mut out, 1i32)
+    }
+    fixes.push(JitFix { at: jmp_fwd(mut out), target: math + 1u64 })
+    true
+}
+
 /// An entry that would run one instruction and leave again is not worth taking from the interpreter. Compiled
 /// code still resumes there after a miss or a link, so the offset stays, marked `JIT_RESUME_ONLY`.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
@@ -451,7 +513,7 @@ fn jit_compile(code: [u8], sites: [JitSite], locals: u64) -> u32 needs { AotBrid
             jit_site_op(mut out, op, sites[next_site], locals, epilogue)
             entries[pc] = at.to_u32()
             next_site += 1u64
-        } else if jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes) || jit_heap_op(mut out, code, pc, epilogue) {
+        } else if jit_fused(mut out, code, pc, mut fixes) || jit_move_op(mut out, code, pc) || jit_math_op(mut out, code, pc, epilogue) || jit_flow_op(mut out, code, pc, epilogue, mut fixes) || jit_heap_op(mut out, code, pc, epilogue) {
             entries[pc] = at.to_u32()
         } else {
             emit_exit(mut out, pc, epilogue)

@@ -112,6 +112,8 @@ A sampled profile of world preparation after these fixes (bj with symbols, one b
 
 First change for that: compiled code copies a 16-byte value as two 8-byte halves, so it no longer stalls reading what it just wrote in two pieces. `Bench`, five alternating rounds, median ns/op before → after: static call 26 → 22, virtual 25 → 26, interface 39 → 36, field 13 → 11, static field 12 → 9, array 16 → 13. 13/13 conformance, 23/23 unit tests. Its boot (one run, load ~10–14) reached `Preparing level` at 190 CPU s and `Preparing start region` at 605 CPU s (15m11): 415 CPU s of world preparation against 490 for the previous build. Still no `Done` in 20 minutes.
 
+Then arithmetic reads locals directly (`load; load; op` no longer copies both onto the operand stack first): a double-math loop with small calls (five alternating rounds) went from a median 144 to 133 ns per iteration; `Bench` showed no change beyond its noise. 13/13 conformance (with a new case over every type and operation), 23/23 unit tests. Peephole steps like this are worth percents; getting near HotSpot needs values kept in registers across instructions and inlined calls, which is not started.
+
 How far threads alone can go: stock HotSpot on the same server and host (load ~15, one run each) took 49.6 s from launch to `Done` on 8 CPUs (72 CPU s) and 95.9 s pinned to 1 CPU (62.5 CPU s), about 2x from cores. The busy host may understate it.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)

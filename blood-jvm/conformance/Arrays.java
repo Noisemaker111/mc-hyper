@@ -95,7 +95,24 @@ public class Arrays {
                 + Double.doubleToRawLongBits(Math.sqrt(real)) + StrictMath.max(x, -y);
         }
         note(math);
+        note(mix());
         note(thrown(() -> cast(mixed, 3000)) + thrown(() -> cast(new Object[] {new T1(), null}, 3000)));
+    }
+
+    // Arithmetic straight from two locals, or one and the stack, for every type it is done for.
+    static long mix() {
+        long out = 0;
+        int i = 7, j = -3; long x = 1L << 40, y = -99999999999L; float p = 1.5f, q = -0.0f; double u = 1e-3, v = 3e300;
+        for (int k = 0; k < 30000; k++) {
+            int a = i + j, b = i - j, c = i * j, d = i & j, e = i | j, f = i ^ j;
+            long g = x + y, h = x - y, m = x * y, n = x & y, o = x | y, r = x ^ y;
+            float s = p + q, t = p - q, w = p * q; double z = u + v, za = u - v, zb = u * v;
+            out = out * 31 + a + b + c + d + e + f + g + h + m + n + o + r + Float.floatToRawIntBits(s) + Float.floatToRawIntBits(t)
+                + Float.floatToRawIntBits(w) + Double.doubleToRawLongBits(z) + Double.doubleToRawLongBits(za) + Double.doubleToRawLongBits(zb)
+                + (i + k) * (j - k) + (x + k) + (long) ((p + k) * (u - k));
+            i += a ^ k; j -= c; x += g | 1; y ^= m; p = w + k; q = s; u = za + k; v = zb * u;
+        }
+        return out;
     }
 
     interface Odd {}
