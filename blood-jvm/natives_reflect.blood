@@ -642,10 +642,13 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let ex = state.heap.alloc_host_exception("java/lang/NoSuchFieldException", move fname)
                 fail .UncaughtException { ref_id: ex, pc: 0u64 }
             }
-            if name == "getDeclaredFields" && desc == "()[Ljava/lang/reflect/Field;" {
+            // `getDeclaredFields0(publicOnly)` is what code reaches through a method handle on the private native.
+            if (name == "getDeclaredFields" && desc == "()[Ljava/lang/reflect/Field;") || (name == "getDeclaredFields0" && desc == "(Z)[Ljava/lang/reflect/Field;") {
+                let public_only = args.len() > 1u64 && jval_as_int(args[1u64])? != 0i32
                 let refs: Vec<u32> = []
                 if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for fm in classes[cid].fields_meta.view_of() {
+                        if public_only && (fm.access_flags & ACC_PUBLIC) == 0u16 { continue }
                         let is_st = (fm.access_flags & ACC_STATIC) != 0u16
                         let fid = state.heap.alloc_reflect_field(
                             cname.clone(),
@@ -723,11 +726,13 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 let ex = state.heap.alloc_host_exception("java/lang/NoSuchMethodException", "${cname}.<init>${param_prefix}V")
                 fail .UncaughtException { ref_id: ex, pc: 0u64 }
             }
-            if (name == "getDeclaredConstructors" || name == "getConstructors") && desc == "()[Ljava/lang/reflect/Constructor;" {
+            if ((name == "getDeclaredConstructors" || name == "getConstructors") && desc == "()[Ljava/lang/reflect/Constructor;")
+                || (name == "getDeclaredConstructors0" && desc == "(Z)[Ljava/lang/reflect/Constructor;") {
+                let public_only = args.len() > 1u64 && jval_as_int(args[1u64])? != 0i32
                 let refs: Vec<u32> = []
                 if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for m in classes[cid].methods.view_of() {
-                        if m.name == "<init>" {
+                        if m.name == "<init>" && !(public_only && (m.access_flags & ACC_PUBLIC) == 0u16) {
                             let mid = state.heap.alloc_reflect_method(
                                 cname.clone(),
                                 "<init>",
@@ -741,11 +746,13 @@ priv fn try_phase3_stream_and_reflect_native_b(
                 }
                 return .Some(.Some(.Ref { id: state.heap.alloc_ref_array("[Ljava/lang/reflect/Constructor;", move refs) }))
             }
-            if name == "getDeclaredMethods" && desc == "()[Ljava/lang/reflect/Method;" {
+            // `getDeclaredMethods0(publicOnly)` is what code reaches through a method handle on the private native.
+            if (name == "getDeclaredMethods" && desc == "()[Ljava/lang/reflect/Method;") || (name == "getDeclaredMethods0" && desc == "(Z)[Ljava/lang/reflect/Method;") {
+                let public_only = args.len() > 1u64 && jval_as_int(args[1u64])? != 0i32
                 let refs: Vec<u32> = []
                 if find_loaded_class_idx(state.class_map, cname) is .Some(cid) {
                     for m in classes[cid].methods.view_of() {
-                        if m.name == "<init>" || m.name == "<clinit>" { continue }
+                        if m.name == "<init>" || m.name == "<clinit>" || (public_only && (m.access_flags & ACC_PUBLIC) == 0u16) { continue }
                         let is_st = (m.access_flags & ACC_STATIC) != 0u16
                         let mid = state.heap.alloc_reflect_method(
                             cname.clone(),
@@ -894,7 +901,9 @@ priv fn try_phase3_stream_and_reflect_native_c(
                     let rm_desc = state.heap.reflect_methods.view_of()[rmi.to_u64()].desc.clone()
                     let rm_flags = state.heap.reflect_methods.view_of()[rmi.to_u64()].access_flags
                     if name == "getName" && desc == "()Ljava/lang/String;" {
-                        return .Some(.Some(.Ref { id: state.heap.intern_string(move rm_name) }))
+                        // A constructor's name is its class's.
+                        let shown: str = if rm_name == "<init>" { format_java_class_name(plain_name(rm_owner)) } else { move rm_name }
+                        return .Some(.Some(.Ref { id: state.heap.intern_string(move shown) }))
                     }
                     if name == "getModifiers" && desc == "()I" {
                         return .Some(.Some(jval_int(rm_flags.to_i32())))

@@ -111,6 +111,8 @@ public class Handles {
         members.add(Box.class.getDeclaredField("v")); members.add(Box.class.getDeclaredField("v"));
         members.add(Box.class.getDeclaredConstructor(int.class)); members.add(Box.class.getDeclaredConstructor(int.class));
         out.append(' ').append(members.size());
+        java.lang.reflect.Member made = Box.class.getDeclaredConstructor(int.class);
+        out.append(' ').append(made.getName());
         throw new RuntimeException(out.toString());
     }
 
