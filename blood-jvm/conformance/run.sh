@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java, Generics.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every 500 safepoints.
 # The cases run side by side, so the suite costs about as long as its slowest one.
 # usage: conformance/run.sh <blood-jvm binary> <JDK 21 home>
@@ -44,6 +44,7 @@ run Stacks Stacks
 run Services Services
 run Arrays Arrays
 run Handles Handles
+run Generics Generics
 run Gc Gc
 run Files Files
 run Gc "Gc --gc-stress" --gc-stress 500

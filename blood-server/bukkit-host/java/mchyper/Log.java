@@ -14,7 +14,7 @@ public final class Log {
     }
 
     /** An API call a plugin made that MC Hyper does not serve yet: fail loudly, by name. */
-    static UnsupportedOperationException missing(String method) {
+    public static UnsupportedOperationException missing(String method) {
         log("[severe/MC Hyper] not implemented: " + method);
         return new UnsupportedOperationException("MC Hyper does not implement " + method + " yet");
     }

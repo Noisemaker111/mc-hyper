@@ -547,6 +547,10 @@ priv fn annotated_types_body(
     sp: u64,
     base: u64,
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // `Class.getAnnotatedSuperclass` has no superclass to describe for these.
+    if target.is_class && mname == "getAnnotatedSuperclass" && !has_superclass(mut vm, target.owner)? {
+        return .Some(.Some(jval_null()))
+    }
     let raw = attr_array(mut vm, target.owner, member, .TypeAnnotations)?
     hold(mut vm, raw)
     let pool = constant_pool(mut vm, target.owner, sp, base)?
@@ -586,6 +590,14 @@ priv fn annotated_types_body(
         "${head}Ljava/lang/reflect/AnnotatedElement;Ljava/lang/Class;Ljava/lang/reflect/Type;Lsun/reflect/annotation/TypeAnnotation$$TypeAnnotationTarget;)Ljava/lang/reflect/AnnotatedType;"
     }
     .Some(.Some(static_call(mut vm, type_parser_class(), method, shape, args.view_of(), sp, base)?))
+}
+
+/// Not `Object`, an interface, an array or a primitive.
+/// @derived java/lang/Class.getAnnotatedSuperclass
+priv fn has_superclass(mut vm: Vm, name: str) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if name == "java/lang/Object" || name.starts_with("[") || is_primitive_class_name(name) { return false }
+    let cid = vm.ensure_class_loaded(name.clone())?
+    (vm.classes.view_of()[cid.to_u64()].access_flags & ACC_INTERFACE) == 0u16
 }
 
 /// A generic-type query on a field or method mirror, answered as a bytecode call to it would be.

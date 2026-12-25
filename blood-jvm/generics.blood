@@ -54,9 +54,9 @@ pub fn try_generic_reflection(
     .Some(invoke_receiver_dispatch(mut vm, getter, desc, [repository], sp, next_local_base)?)
 }
 
-/// `Field.getGenericType`, `Method.getGenericReturnType` and `getGenericParameterTypes` of a member with a
-/// `Signature`, parsed by the JDK. `.None` for a member without one, and for a method declaring its own type
-/// variables (no method scope yet: it still answers with the erased types).
+/// `Field.getGenericType`, and `getTypeParameters`, `getGenericReturnType` and `getGenericParameterTypes` of a
+/// method or constructor, parsed by the JDK from the member's `Signature` in the scope HotSpot gives it. `.None`
+/// for a member without one (the erased types are the answer).
 /// @derived java/lang/reflect/Method.getGenericReturnType
 pub fn try_member_generics(
     mname: str,
@@ -67,6 +67,14 @@ pub fn try_member_generics(
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let at = jval_as_ref(mirror)?
     if at == 0u32 { return .None }
+    // As `Executable` answers: the generic types when the `Signature` covers every parameter, else the erased.
+    // Named `-parameters` data, which would let HotSpot splice synthetic ones back in, is not consulted.
+    if mname == "getAllGenericParameterTypes" {
+        let .Some(erased) = invoke_receiver_dispatch(mut vm, "getParameterTypes", "()[Ljava/lang/Class;", [mirror], sp, next_local_base)? else { return .None }
+        let .Some(.Some(generic)) = try_member_generics("getGenericParameterTypes", mirror, mut vm, sp, next_local_base)? else { return .Some(.Some(erased)) }
+        let same = ref_array_len(vm.state.heap, generic) == ref_array_len(vm.state.heap, erased)
+        return .Some(.Some(if same { generic } else { erased }))
+    }
     let (owner, key, repository_class, getter, desc) = match vm.state.heap.kinds.view_of()[at.to_u64() - 1u64] {
         .ReflectFieldObj { idx } => {
             if mname != "getGenericType" { return .None }
@@ -76,10 +84,12 @@ pub fn try_member_generics(
         .ReflectMethodObj { idx } => {
             let m = vm.state.heap.reflect_methods.view_of()[idx.to_u64()]
             let repo = if m.name == "<init>" { "sun/reflect/generics/repository/ConstructorRepository" } else { "sun/reflect/generics/repository/MethodRepository" }
-            if mname == "getGenericReturnType" {
+            if mname == "getGenericReturnType" && m.name != "<init>" {
                 (m.owner.clone(), "${m.name}${m.desc}", repo, "getReturnType", "()Ljava/lang/reflect/Type;")
             } else if mname == "getGenericParameterTypes" {
                 (m.owner.clone(), "${m.name}${m.desc}", repo, "getParameterTypes", "()[Ljava/lang/reflect/Type;")
+            } else if mname == "getTypeParameters" {
+                (m.owner.clone(), "${m.name}${m.desc}", repo, "getTypeParameters", "()[Ljava/lang/reflect/TypeVariable;")
             } else {
                 return .None
             }
@@ -91,15 +101,33 @@ pub fn try_member_generics(
         .Some(attrs) => attrs.signature.clone()
         .None => ""
     }
-    if signature.is_empty() || signature.starts_with("<") { return .None }
-    let class_val: JvmVal = .Ref { id: vm.state.heap.alloc_class_obj(owner.clone()) }
-    let scope = call_java_static(mut vm, "sun/reflect/generics/scope/ClassScope", "make", "(Ljava/lang/Class;)Lsun/reflect/generics/scope/ClassScope;", [class_val], sp, next_local_base)?
-    let factory = call_java_static(mut vm, "sun/reflect/generics/factory/CoreReflectionFactory", "make", "(Ljava/lang/reflect/GenericDeclaration;Lsun/reflect/generics/scope/Scope;)Lsun/reflect/generics/factory/CoreReflectionFactory;", [class_val, scope], sp, next_local_base)?
+    // Only a signature that declares type variables has any to list.
+    if mname == "getTypeParameters" && !signature.starts_with("<") {
+        return .Some(.Some(.Ref { id: vm.state.heap.alloc_ref_array(array_return(desc), []) }))
+    }
+    if signature.is_empty() { return .None }
+    let (scope_class, scope_of, declaration): (str, str, JvmVal) = if repository_class.ends_with("FieldRepository") {
+        ("sun/reflect/generics/scope/ClassScope", "java/lang/Class", .Ref { id: vm.state.heap.alloc_class_obj(owner.clone()) })
+    } else if repository_class.ends_with("ConstructorRepository") {
+        ("sun/reflect/generics/scope/ConstructorScope", "java/lang/reflect/Constructor", mirror)
+    } else {
+        ("sun/reflect/generics/scope/MethodScope", "java/lang/reflect/Method", mirror)
+    }
+    let scope = call_java_static(mut vm, scope_class, "make", "(L$scope_of;)L$scope_class;", [declaration], sp, next_local_base)?
+    let factory = call_java_static(mut vm, "sun/reflect/generics/factory/CoreReflectionFactory", "make", "(Ljava/lang/reflect/GenericDeclaration;Lsun/reflect/generics/scope/Scope;)Lsun/reflect/generics/factory/CoreReflectionFactory;", [declaration, scope], sp, next_local_base)?
     let text: JvmVal = .Ref { id: vm.state.heap.alloc_string(move signature) }
     let make = "(Ljava/lang/String;Lsun/reflect/generics/factory/GenericsFactory;)L$repository_class;"
     let repository = call_java_static(mut vm, repository_class, "make", make, [text, factory], sp, next_local_base)?
     vm.state.native_calls += 1u64
     .Some(invoke_receiver_dispatch(mut vm, getter, desc, [repository], sp, next_local_base)?)
+}
+
+/// @derived java/lang/reflect/Executable.getAllGenericParameterTypes
+priv fn ref_array_len(heap: JvmHeap, value: JvmVal) -> u64 {
+    let .Ref { id } = value else { return 0u64 }
+    if id == 0u32 { return 0u64 }
+    let .RefArray { idx } = heap.kinds.view_of()[id.to_u64() - 1u64] else { return 0u64 }
+    heap.ref_arrays.view_of()[idx.to_u64()].len()
 }
 
 /// @derived JVMS §6.5.invokestatic

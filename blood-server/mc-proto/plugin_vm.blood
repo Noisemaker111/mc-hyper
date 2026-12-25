@@ -356,6 +356,19 @@ pub fn PluginRuntime.is_enabled(rt: PluginRuntime, plugin: str) -> bool {
     rt.enabled.contains(plugin)
 }
 
+/// Whether an enabled plugin's VM answers to this command label: `plugin.yml` commands, ones a plugin
+/// registered on the command map while running, and Bukkit's own.
+///
+/// @derived org/bukkit/command/SimpleCommandMap.getCommand
+pub fn PluginRuntime.has_command(mut rt: PluginRuntime, label: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if rt.enabled.is_empty() { return false }
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, label)]
+    match rt.call("knows", "(Ljava/lang/String;)Z", args.view_of(), PLUGIN_COMMAND_OPS).0 {
+        .Some(.Int { v }) => v != 0i32
+        _ => false
+    }
+}
+
 /// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.
 ///
 /// @derived org/bukkit/event/player/PlayerJoinEvent, org/bukkit/event/player/PlayerQuitEvent

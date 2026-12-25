@@ -63,8 +63,28 @@ public class Services {
         }
     }
 
+    /** A generic class local to a constructor, as injectors' type tokens are: its type resolves outwards. */
+    public static class Scoped<T> {
+        final String found;
+
+        public Scoped(String name) {
+            class Local extends java.util.ArrayList<T> {
+            }
+            found = Local.class.getGenericSuperclass().getTypeName() + " "
+                    + Local.class.getEnclosingConstructor().getParameterCount();
+        }
+    }
+
+    static <E extends Comparable<E>> java.util.List<E> sorted(E first) {
+        return new java.util.ArrayList<>(java.util.List.of(first));
+    }
+
     public static void main(String[] args) throws Exception {
-        LOG.append(ownResource()).append(',');
+        var sorted = Services.class.getDeclaredMethod("sorted", Comparable.class);
+        LOG.append(sorted.getTypeParameters()[0].getBounds()[0].getTypeName()).append(' ')
+                .append(sorted.getGenericReturnType().getTypeName()).append(' ')
+                .append(sorted.getAnnotatedParameterTypes()[0].getType().getTypeName()).append(',');
+        LOG.append(ownResource()).append(',').append(new Scoped<String>("x").found).append(',');
         var providers = ServiceLoader.load(Named.class, Services.class.getClassLoader()).iterator();
         while (providers.hasNext()) {
             try {

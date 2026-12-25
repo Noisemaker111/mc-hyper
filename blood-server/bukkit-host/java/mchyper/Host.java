@@ -11,6 +11,7 @@ import java.util.jar.JarFile;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
+import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.command.CommandException;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginCommandYamlParser;
@@ -23,6 +24,7 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
+import org.bukkit.plugin.SimplePluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.java.PluginClassLoader;
 
@@ -31,14 +33,14 @@ import org.bukkit.plugin.java.PluginClassLoader;
  * events and permissions are the server folder's own Paper classes; this is only the server side.
  */
 public final class Host {
-    private static HostServer server;
+    private static ServerBase server;
     private static HostPluginManager manager;
     private static File pluginsDir;
 
     public static void start(String pluginsFolder) throws ReflectiveOperationException {
         Log.install();
         pluginsDir = new File(pluginsFolder);
-        server = new HostServer(pluginsDir);
+        server = new CraftServer(pluginsDir);
         // Bukkit.setServer also asks the server jar to describe its build; MC Hyper is not that build.
         Field field = Bukkit.class.getDeclaredField("server");
         field.setAccessible(true);
@@ -47,7 +49,12 @@ public final class Host {
         server.scheduler = new HostScheduler();
         server.commandMap = new SimpleCommandMap(server, new HashMap<>());
         manager = new HostPluginManager(server, server.commandMap);
-        server.pluginManager = manager;
+        // As CraftServer wires it: plugins cast to SimplePluginManager, which hands every call on.
+        SimplePluginManager bukkit = new SimplePluginManager(server, server.commandMap);
+        bukkit.paperPluginManager = manager;
+        server.pluginManager = bukkit;
+        server.asyncScheduler = new Regions.Async((SchedulerBase) server.scheduler);
+        server.globalScheduler = new Regions.Global((SchedulerBase) server.scheduler);
         server.console = new HostConsole();
     }
 
@@ -123,6 +130,11 @@ public final class Host {
         } catch (Throwable t) {
             report(t);
         }
+    }
+
+    /** Whether the command map answers to this label; plugins also register commands there at run time. */
+    public static boolean knows(String label) {
+        return server.commandMap.getCommand(label.toLowerCase(Locale.ENGLISH)) != null;
     }
 
     /** "" sender means the console. */

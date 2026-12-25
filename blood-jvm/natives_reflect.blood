@@ -504,7 +504,8 @@ priv fn try_phase3_stream_and_reflect_native_b(
             let cname: str = match state.heap.kinds.view_of()[cr.to_u64() - 1u64] {
                 .ClassObj { idx: cidx } => state.heap.class_objs.view_of()[cidx.to_u64()].clone()
                 .StringObj { idx: sidx } => state.heap.strings.view_of()[sidx.to_u64()].clone()
-                _ => fail .TypeMismatch { detail: "Class method on non-Class" }
+                // A static helper such as `arrayContentsEq` takes other objects; its bytecode runs.
+                _ => return .None
             }
             if name == "getName" && desc == "()Ljava/lang/String;" {
                 return .Some(.Some(.Ref { id: state.heap.intern_string(format_java_class_name(cname)) }))
@@ -791,6 +792,11 @@ priv fn try_phase3_stream_and_reflect_native_c(
             if fref != 0u32 {
                 if state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
                     state.native_calls += 1u64
+                    // `ReflectionFactory` hands callers their own copy, not yet accessible.
+                    if name == "copy" && args.len() == 1u64 {
+                        let of = state.heap.reflect_fields.view_of()[rfi.to_u64()].clone()
+                        return .Some(.Some(.Ref { id: state.heap.alloc_reflect_field(of.owner.clone(), of.name.clone(), of.desc.clone(), of.is_static, of.access_flags) }))
+                    }
                     if name == "setAccessible" && desc == "(Z)V" {
                         state.heap.reflect_fields[rfi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
                         return .Some(.None)
@@ -877,6 +883,11 @@ priv fn try_phase3_stream_and_reflect_native_c(
             if mref != 0u32 {
                 if state.heap.kinds.view_of()[mref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
                     state.native_calls += 1u64
+                    // `ReflectionFactory` hands callers their own copy, not yet accessible.
+                    if name == "copy" && args.len() == 1u64 {
+                        let of = state.heap.reflect_methods.view_of()[rmi.to_u64()].clone()
+                        return .Some(.Some(.Ref { id: state.heap.alloc_reflect_method(of.owner.clone(), of.name.clone(), of.desc.clone(), of.is_static, of.access_flags) }))
+                    }
                     if name == "setAccessible" && desc == "(Z)V" {
                         state.heap.reflect_methods[rmi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
                         return .Some(.None)

@@ -17,7 +17,9 @@ import java.util.stream.Collectors;
 public final class Stubs {
     public static void main(String[] args) throws Exception {
         Path out = Path.of(args[0]);
-        write(out, "HostServer", "ServerBase", "java.io.File pluginsDir", "pluginsDir", "Server", null);
+        // Libraries read the CraftBukkit package and version out of the server class's name, so it
+        // carries CraftServer's.
+        write(out, "org.bukkit.craftbukkit.CraftServer", "ServerBase", "java.io.File pluginsDir", "pluginsDir", "Server", null);
         write(out, "HostPlayer", "PlayerBase", "String name, java.util.UUID id", "name, id", "Player", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);
@@ -38,8 +40,19 @@ public final class Stubs {
             // Covariant redeclarations: override with the narrowest return type.
             if (seen == null || seen.getReturnType().isAssignableFrom(m.getReturnType())) open.put(key, m);
         }
-        StringBuilder src = new StringBuilder("package mchyper;\n\n@SuppressWarnings(\"all\")\nfinal class " + name + " extends " + base + " {\n");
-        src.append("    ").append(name).append('(').append(params).append(") { super(").append(pass).append("); }\n");
+        String pkg = name.contains(".") ? name.substring(0, name.lastIndexOf('.')) : "mchyper";
+        String simple = name.substring(name.lastIndexOf('.') + 1);
+        StringBuilder src = new StringBuilder("package " + pkg + ";\n\n@SuppressWarnings(\"all\")\npublic final class " + simple + " extends mchyper." + base + " {\n");
+        src.append("    public ").append(simple).append('(').append(params).append(") { super(").append(pass).append("); }\n");
+        // Plugins look methods up with `getDeclaredMethod` on the implementation, which CraftBukkit's classes
+        // declare themselves, so the ones written in the base are redeclared here.
+        Map<String, Method> own = new LinkedHashMap<>();
+        for (Method m : methods) {
+            if (m.getDeclaringClass() != parent || m.isBridge() || Modifier.isAbstract(m.getModifiers())
+                    || Modifier.isStatic(m.getModifiers()) || Modifier.isFinal(m.getModifiers())) continue;
+            own.put(m.getName() + "(" + params(m) + ")", m);
+        }
+        for (Method m : own.values()) open.putIfAbsent(m.getName() + "(" + params(m) + ")", m);
         for (Method m : open.values()) {
             Class<?>[] types = m.getParameterTypes();
             StringBuilder decl = new StringBuilder();
@@ -53,8 +66,11 @@ public final class Stubs {
             Class<?>[] thrown = m.getExceptionTypes();
             for (int i = 0; i < thrown.length; i++) src.append(i == 0 ? " throws " : ", ").append(thrown[i].getCanonicalName());
             src.append(" { ");
-            if (forward == null) {
-                src.append("throw Log.missing(\"").append(api).append('.').append(m.getName()).append("\");");
+            if (!Modifier.isAbstract(m.getModifiers())) {
+                if (m.getReturnType() != void.class) src.append("return ");
+                src.append("super.").append(m.getName()).append('(').append(use).append(");");
+            } else if (forward == null) {
+                src.append("throw mchyper.Log.missing(\"").append(api).append('.').append(m.getName()).append("\");");
             } else {
                 if (m.getReturnType() != void.class) src.append("return ");
                 src.append(forward).append('.').append(m.getName()).append('(').append(use).append(");");
@@ -62,7 +78,7 @@ public final class Stubs {
             src.append(" }\n");
         }
         src.append("}\n");
-        Files.writeString(out.resolve(name + ".java"), src.toString());
+        Files.writeString(out.resolve(simple + ".java"), src.toString());
     }
 
     static String params(Method m) {

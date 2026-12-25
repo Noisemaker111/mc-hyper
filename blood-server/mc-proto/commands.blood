@@ -1023,6 +1023,8 @@ pub fn execute_admin_command(
         }
         let mod_res = execute_mod_registered_command(mut host.mods.vm, mut host.mods.api, head, rest_args, mut host.mods.hook_errors)
         reply = mod_res ?? "Executed /${head}"
+    } else if host.plugin_vm.has_command(head) {
+        reply = dispatch_plugin_line(clean, actor_idx_opt, mut slots, mut host)
     } else {
         let tps_line = host.metrics.format_tps_report(
             online,
@@ -1055,6 +1057,18 @@ priv fn run_plugin_command(
     if !host.plugin_vm.is_enabled(name) {
         return "Cannot execute command '${label}' in plugin ${name} v${version} - plugin is disabled."
     }
+    dispatch_plugin_line(line, actor_idx, mut slots, mut host)
+}
+
+/// Sends a command line to the plugin VM's command map as this sender.
+///
+/// @derived org/bukkit/command/SimpleCommandMap.dispatch
+priv fn dispatch_plugin_line(
+    line: str,
+    actor_idx: Option<u64>,
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let sender: str = match actor_idx {
         .Some(i) => slots[i].conn.username.clone(),
         .None => "",

@@ -1,5 +1,7 @@
 package mchyper;
 
+import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
+import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -21,7 +23,7 @@ import org.bukkit.plugin.ServicesManager;
 import org.bukkit.plugin.SimpleServicesManager;
 import org.bukkit.scheduler.BukkitScheduler;
 
-/** What MC Hyper serves of {@code org.bukkit.Server}; {@code HostServer} stubs the rest. */
+/** What MC Hyper serves of {@code org.bukkit.Server}; {@code CraftServer} stubs the rest. */
 public abstract class ServerBase implements Server {
     final ArrayList<Player> online = new ArrayList<>();
     private final Logger logger = Logger.getLogger("Minecraft");
@@ -32,14 +34,25 @@ public abstract class ServerBase implements Server {
     ConsoleCommandSender console;
     BukkitScheduler scheduler;
     UnsafeValues unsafe;
+    AsyncScheduler asyncScheduler;
+    GlobalRegionScheduler globalScheduler;
+    private final Server.Spigot spigot = new Server.Spigot() {
+        public YamlConfiguration getConfig() { return yaml("spigot.yml"); }
+        public YamlConfiguration getSpigotConfig() { return yaml("spigot.yml"); }
+        public YamlConfiguration getBukkitConfig() { return yaml("bukkit.yml"); }
+        public YamlConfiguration getPaperConfig() { return yaml("config/paper-global.yml"); }
+    };
 
     protected ServerBase(File pluginsDir) { this.pluginsDir = pluginsDir; }
 
+    private YamlConfiguration yaml(String path) {
+        return YamlConfiguration.loadConfiguration(new File(pluginsDir.getAbsoluteFile().getParentFile(), path));
+    }
+
     /** `messages.no-permission` of the server folder's paper-global.yml, else Paper's default. */
     public Component permissionMessage() {
-        File config = new File(pluginsDir.getAbsoluteFile().getParentFile(), "config/paper-global.yml");
         String fallback = "<red>I'm sorry, but you do not have permission to perform this command. Please contact the server administrators if you believe that this is in error.";
-        return MiniMessage.miniMessage().deserialize(YamlConfiguration.loadConfiguration(config).getString("messages.no-permission", fallback));
+        return MiniMessage.miniMessage().deserialize(yaml("config/paper-global.yml").getString("messages.no-permission", fallback));
     }
 
     public String getName() { return "MC Hyper"; }
@@ -60,6 +73,9 @@ public abstract class ServerBase implements Server {
     public ConsoleCommandSender getConsoleSender() { return console; }
     public SimpleCommandMap getCommandMap() { return commandMap; }
     public Collection<? extends Player> getOnlinePlayers() { return online; }
+    public AsyncScheduler getAsyncScheduler() { return asyncScheduler; }
+    public GlobalRegionScheduler getGlobalRegionScheduler() { return globalScheduler; }
+    public Server.Spigot spigot() { return spigot; }
 
     public Player getPlayerExact(String name) {
         for (Player p : online) if (p.getName().equalsIgnoreCase(name)) return p;

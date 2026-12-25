@@ -52,6 +52,9 @@ try {
     "[Vault] Permission: SuperPerms [SuperPerms]", "[Vault] Chat: None [null]"];
   if (said !== expected.join("\n") && said !== expected.join("")) throw new Error(`vault-info said ${JSON.stringify(said)}`);
   if (!log.includes("[info/Vault] Enabled Version 1.7.3-b131")) throw new Error("Vault did not log that it enabled");
+  // Not a plugin.yml command: Bukkit's own, found in the command map the way runtime-registered ones are.
+  const about = await rcon.cmd("version Vault");
+  if (!about.includes("1.7.3-b131") || !about.includes("Vault is a Permissions")) throw new Error(`version Vault said ${JSON.stringify(about)}`);
   // Two commands: the welcome can arrive while the first one's reply is awaited.
   const joined = await runProbe(parseArgs(["--host", "127.0.0.1", "--port", String(port), "--mode", "play",
     "--protocol", "767", "--cmd", "vault-info", "--cmd", "vault-info", "--timeout-ms", "30000"]));
