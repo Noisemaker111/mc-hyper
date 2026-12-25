@@ -158,6 +158,19 @@ priv fn jit_call(mut out: Vec<u8>, op: u8, site: JitSite, locals: u64, epilogue:
     if site.argc > 1u64 { bump(mut out, 1i32 - site.argc.to_i32()) }
     done.push(jmp_fwd(mut out))
     patch_rel(mut out, ordinary, out.len())
+    // A value way (`jit_link_value`): a box's value from its directory entry, in the receiver's place.
+    if site.tag != 0i32 && site.argc == 1u64 {
+        mem(mut out, 0u8, true, false, 0x83u8, 7u8, RDX, 0i32) // cmp qword entry, JIT_VALUE_WAY
+        out.push(JIT_VALUE_WAY.to_u8())
+        let other = jcc_fwd(mut out, CC_NE)
+        load32(mut out, RAX, TOP, 8i32 - receiver)
+        emit(mut out, [0x89u8, 0xc1u8, 0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // mov ecx, eax; shl rcx, 4
+        emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8, 0x48u8, 0x8bu8, 0x01u8]) // add rcx, [r15 + 16]; mov rax, [rcx]
+        store64(mut out, RAX, TOP, 8i32 - receiver)
+        store_imm(mut out, true, TOP, 0i32 - receiver, site.tag - 1i32)
+        done.push(jmp_fwd(mut out))
+        patch_rel(mut out, other, out.len())
+    }
     // Room in both arenas, with the interpreter's own margins.
     load32(mut out, RAX, RDX, 16i32)
     emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8]) // shl rax, 4

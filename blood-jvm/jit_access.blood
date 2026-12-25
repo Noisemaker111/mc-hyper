@@ -14,6 +14,20 @@ priv const JIT_BYTES: u32 = 6u32
 priv const JIT_CHARS: u32 = 7u32
 priv const JIT_SHORTS: u32 = 8u32
 priv const JIT_REFS: u32 = 9u32
+/// An object without fields entered with a word (`jvm_jit_ref_i64`, `jit_bridge.c`): kind `JIT_FIELDS`, length 0.
+priv const JIT_WORD: u32 = 0x80u32
+/// Classes of the VM's own objects in the directory, above any loaded class: boxes (their value the entry's word)
+/// and strings (word 0: `String.<init>` rewrites a string in place, so nothing about its text is kept).
+priv const JIT_VM_CLASS: u32 = 0xffff00u32
+priv const JIT_BOX_INT: u32 = 0xffff01u32
+priv const JIT_BOX_SHORT: u32 = 0xffff02u32
+priv const JIT_BOX_BYTE: u32 = 0xffff03u32
+priv const JIT_BOX_CHAR: u32 = 0xffff04u32
+priv const JIT_BOX_BOOL: u32 = 0xffff05u32
+priv const JIT_BOX_LONG: u32 = 0xffff06u32
+priv const JIT_VM_STRING: u32 = 0xffff07u32
+priv const JIT_BOX_FLOAT: u32 = 0xffff08u32
+priv const JIT_BOX_DOUBLE: u32 = 0xffff09u32
 
 /// With the reference's id in `eax`: `rcx` = its directory entry, or report the miss and leave at `pc`. `cc` is the
 /// condition on the kind that passes (an empty entry's kind is 0, a null's entry is always empty).
@@ -137,7 +151,43 @@ priv fn jit_register(mut vm: Vm, table: u64, id: u32) -> bool needs { AotBridgeC
         .CharArray { idx } => { AotBridgeC.jit_ref_u16(table, id, JIT_CHARS, vm.state.heap.char_arrays.view_of()[idx.to_u64()].view_of()) }
         .ShortArray { idx } => { AotBridgeC.jit_ref_i16(table, id, JIT_SHORTS, vm.state.heap.short_arrays.view_of()[idx.to_u64()].view_of()) }
         .RefArray { idx } => { AotBridgeC.jit_ref_u32(table, id, JIT_REFS, vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()) }
+        .BoxedInt { value } => { jit_register_word(table, id, JIT_BOX_INT, std.i32.cast_unsigned(value).to_u64()) }
+        .BoxedShort { value } => { jit_register_word(table, id, JIT_BOX_SHORT, std.i32.cast_unsigned(value.to_i32()).to_u64()) }
+        .BoxedByte { value } => { jit_register_word(table, id, JIT_BOX_BYTE, std.i32.cast_unsigned(value.to_i32()).to_u64()) }
+        .BoxedChar { value } => { jit_register_word(table, id, JIT_BOX_CHAR, value.to_u64()) }
+        .BoxedBool { value } => { jit_register_word(table, id, JIT_BOX_BOOL, if value { 1u64 } else { 0u64 }) }
+        .BoxedLong { value } => { jit_register_word(table, id, JIT_BOX_LONG, std.i64.cast_unsigned(value)) }
+        .StringObj { .. } => { jit_register_word(table, id, JIT_VM_STRING, 0u64) }
+        .BoxedFloat { bits } => { jit_register_word(table, id, JIT_BOX_FLOAT, bits.to_u64()) }
+        .BoxedDouble { bits } => { jit_register_word(table, id, JIT_BOX_DOUBLE, bits) }
         _ => { return false }
     }
     true
+}
+
+/// Enter a box or string under its VM class with `word`, a box's value as an `int` (zero-extended), `long`, or the
+/// bits of a `float` (zero-extended) or `double`.
+/// @derived JVMS §2.5.3; java/lang/Integer.value
+priv fn jit_register_word(table: u64, id: u32, cls: u32, word: u64) needs { AotBridgeC } {
+    let one: Vec<i64> = [std.u64.cast_signed(word)]
+    AotBridgeC.jit_ref_i64(table, id, JIT_WORD | (cls << 8u32), one.view_of())
+}
+
+/// The class compiled code sees for `id` in the directory (`jit_register`): an instance's class, a VM class for
+/// boxes and strings, `JIT_VM_CLASS` for anything else.
+/// @derived JVMS §2.5.3
+priv fn jit_object_class(heap: JvmHeap, id: u32) -> u32 {
+    match heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .Instance { idx } => heap.instances.view_of()[idx.to_u64()].class_id
+        .BoxedInt { .. } => JIT_BOX_INT
+        .BoxedShort { .. } => JIT_BOX_SHORT
+        .BoxedByte { .. } => JIT_BOX_BYTE
+        .BoxedChar { .. } => JIT_BOX_CHAR
+        .BoxedBool { .. } => JIT_BOX_BOOL
+        .BoxedLong { .. } => JIT_BOX_LONG
+        .StringObj { .. } => JIT_VM_STRING
+        .BoxedFloat { .. } => JIT_BOX_FLOAT
+        .BoxedDouble { .. } => JIT_BOX_DOUBLE
+        _ => JIT_VM_CLASS
+    }
 }

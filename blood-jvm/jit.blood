@@ -101,10 +101,11 @@ priv fn jit_sites(mut vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> needs { AotB
                     if math != 0i32 {
                         site.kind = SITE_MATH
                         site.tag = math
-                    } else if (known != LEAF_SITE || jit_leaf_calls(site_get(vm.state, cidx, idx).cid)) && argc <= 60u64 {
+                    } else if (known != LEAF_SITE || jit_leaf_calls(site_get(vm.state, cidx, idx).cid) || (receivers == 1u64 && jit_value_call("$name$descriptor") != 0i32)) && argc <= 60u64 {
                         site.kind = SITE_CALL
                         site.argc = argc
                         site.wide = jit_wide_mask(descriptor, receivers)
+                        if receivers == 1u64 { site.tag = jit_value_call("$name$descriptor") }
                     }
                 }
             }
@@ -314,10 +315,11 @@ priv fn jit_set_cell(cell: u64, word: u64, value: u64) -> bool needs { AotBridge
 /// Give a type site the answer the interpreter remembers for `id`'s class.
 /// @derived JVMS §6.5.instanceof
 priv fn jit_link_type(state: VmState, cell: u64, is_test: bool, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
-    let .Instance { idx: at } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    let cls = jit_object_class(state.heap, id)
+    if cls == JIT_VM_CLASS { return false }
     let .Some(answer) = known_type_answer(state, cidx, idx, id) else { return false }
     if !is_test && !answer { return false }
-    let key = state.heap.instances.view_of()[at.to_u64()].class_id.to_u64() + 1u64
+    let key = cls.to_u64() + 1u64
     for way in 0u64..TYPE_WAYS {
         let held = AotBridgeC.jit_peek(cell + way * 8u64) & 0xffffffffu64
         if held == key { return false }
@@ -345,6 +347,11 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     if site.kind == SITE_TYPE {
         let .Ref { id } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
         return id != 0u32 && jit_link_type(vm.state, site.cell, op == 0xc1u8, cidx, idx, id)
+    }
+    if site.kind == SITE_CALL && site.tag != 0i32 && (op == 0xb6u8 || op == 0xb9u8) && sp >= site.argc {
+        if vm.state.eval_stack.view_of()[sp - site.argc] is .Ref { id } {
+            if id != 0u32 && jit_link_value(vm, site, cidx, idx, id) { return true }
+        }
     }
     let cache = site_get(vm.state, cidx, idx)
     if cache.key == 0u32 { return false }

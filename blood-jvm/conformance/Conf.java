@@ -49,6 +49,38 @@ public class Conf {
   // Calls the interpreter answers itself, which compiled code calls or runs in place, at warm sites.
   enum Shade { DARK, LIGHT }
   static final class HashKey { final int k; HashKey(int k) { this.k = k; } public int hashCode() { return k * 7; } public boolean equals(Object o) { return o instanceof HashKey other && other.k == k; } }
+  static int hashOf(Object o) { return o.hashCode(); }
+  static int intOf(Number n) { return n.intValue(); }
+  /** Boxes and strings at warm sites: values, hash codes, casts and tests, several box classes through one site. */
+  static String boxCalls() {
+    StringBuilder b = new StringBuilder();
+    Object[] mixed = {Integer.valueOf(-7), Short.valueOf((short) -300), Byte.valueOf((byte) -5), Character.valueOf('\uffee'),
+        Boolean.TRUE, Boolean.FALSE, Long.valueOf(-(1L << 40) - 3), Integer.valueOf(1 << 30), "str", Double.valueOf(2.5), Float.valueOf(-0.75f), Double.valueOf(Double.NaN), new Object[0]};
+    for (int round = 0; round < 4; round++) {
+      long sum = 0;
+      for (Object o : mixed) {
+        if (!(o instanceof Object[])) sum = sum * 31 + hashOf(o);
+        if (o instanceof Integer) sum += ((Integer) o).intValue() + ((Integer) o).hashCode();
+        if (o instanceof Number) sum += intOf((Number) o);
+        if (o instanceof Comparable) sum += 3;
+        if (o instanceof String) sum += ((String) o).length();
+        if (o instanceof Short) sum += ((Short) o).shortValue();
+        if (o instanceof Byte) sum += ((Byte) o).byteValue();
+        if (o instanceof Character) sum += ((Character) o).charValue();
+        if (o instanceof Boolean) sum += ((Boolean) o).booleanValue() ? 11 : 13;
+        if (o instanceof Long) sum += ((Long) o).longValue() + ((Long) o).hashCode();
+        if (o instanceof Double) sum += (long) (((Double) o).doubleValue() * 4) + (long) ((Number) o).floatValue();
+      }
+      b.append(sum).append(',');
+    }
+    java.util.HashMap<Integer, String> m = new java.util.HashMap<>();
+    for (int i = -200; i < 200; i += 3) m.put(i, "v" + i);
+    int hits = 0;
+    for (int i = -200; i < 200; i++) if (m.get(i) != null) hits++;
+    b.append(hits).append(',').append(m.get(-200)).append(',').append(m.get(199));
+    try { Object o = "x"; b.append(((Integer) o).intValue()); } catch (ClassCastException e) { b.append(",cce"); }
+    return b.toString();
+  }
   static String leafCalls() {
     double[] ds = { 0.5, -0.5, 2.5, -2.5, 0.49999999999999994, -0.49999999999999994, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 1e19, -1e19, 9.223372036854775807E18, -9.223372036854775808E18, 4503599627370497.0, -4503599627370497.0, -0.0, 1.5, -1.5, 123456.75 };
     long rounds = 0; int same = 0, equal = 0, nulls = 0, mixed = 0;
@@ -69,6 +101,7 @@ public class Conf {
   public static void main(String[] args) throws Exception {
     StringBuilder r=new StringBuilder("R:");
     r.append(leafCalls()).append('|');
+    r.append(boxCalls()).append('|');
     var ref = new java.util.concurrent.atomic.AtomicReference<String>();
     ref.setPlain("a"); ref.setRelease(ref.getPlain() + "b"); ref.setOpaque(ref.getAcquire() + "c");
     r.append(ref.getOpaque()).append(ref.compareAndExchange("x", "y")).append(ref.weakCompareAndSetVolatile(ref.get(), "z")).append(ref.get()).append('|');

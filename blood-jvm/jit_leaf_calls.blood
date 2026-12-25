@@ -49,3 +49,52 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
     jit_put_compiled_way(vm, site.cell, way, receiver_class, compiled - 1u64)
     true
 }
+
+/// A call way whose entry is this answers with the receiver's directory word (`jit_call`, `jit_calls.blood`): a
+/// box's value.
+const JIT_VALUE_WAY: u64 = 2u64
+
+/// A call whose answer for a box receiver is its value: 1 + the value's tag (`int`, `short`, `byte`, `char` and
+/// `boolean` 1, `long` 2, `float` 3, `double` 4), 0 for others. `jit_link_value` checks the receiver's class.
+/// @derived java/lang/Integer, java/lang/Short, java/lang/Byte, java/lang/Character, java/lang/Boolean, java/lang/Long
+priv fn jit_value_call(key: str) -> i32 {
+    if key == "longValue()J" { return 2i32 }
+    if key == "floatValue()F" { return 3i32 }
+    if key == "doubleValue()D" { return 4i32 }
+    if key == "intValue()I" || key == "hashCode()I" || key == "shortValue()S" || key == "byteValue()B" || key == "charValue()C" || key == "booleanValue()Z" { return 1i32 }
+    0i32
+}
+
+/// The call at `site` on box `id` answers with the box's value (`Integer.intValue`/`hashCode`, `Short`, `Byte` and
+/// `Character` alike, `Boolean.booleanValue`, `Long.longValue`, `Float.floatValue`, `Double.doubleValue`): link a value way for its class. False for any
+/// other receiver or method.
+/// @derived java/lang/Integer.hashCode, java/lang/Short.hashCode, java/lang/Byte.hashCode, java/lang/Character.hashCode
+priv fn jit_link_value(vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
+    let .MemberRef { name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let key = "$name$descriptor"
+    let cls = jit_object_class(vm.state.heap, id)
+    let ok = if cls == JIT_BOX_INT {
+        key == "intValue()I" || key == "hashCode()I"
+    } else if cls == JIT_BOX_SHORT {
+        key == "shortValue()S" || key == "intValue()I" || key == "hashCode()I"
+    } else if cls == JIT_BOX_BYTE {
+        key == "byteValue()B" || key == "intValue()I" || key == "hashCode()I"
+    } else if cls == JIT_BOX_CHAR {
+        key == "charValue()C" || key == "hashCode()I"
+    } else if cls == JIT_BOX_BOOL {
+        key == "booleanValue()Z"
+    } else if cls == JIT_BOX_LONG {
+        key == "longValue()J"
+    } else if cls == JIT_BOX_FLOAT {
+        key == "floatValue()F"
+    } else if cls == JIT_BOX_DOUBLE {
+        key == "doubleValue()D"
+    } else {
+        false
+    }
+    if !ok { return false }
+    let way = jit_free_way(site.cell, 0xb6u8, cls)
+    if way > CALL_WAYS { return false }
+    jit_put_way(vm, site.cell, way, JIT_VALUE_WAY, cls.to_u64(), 0u64)
+    true
+}

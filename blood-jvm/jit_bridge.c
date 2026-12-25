@@ -122,7 +122,19 @@ void jvm_jit_ref_values(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls
     void jvm_jit_ref_##name(uint64_t table, uint32_t id, uint32_t kind, const void *data, size_t len) { \
         refer(table, id, kind, 0, data, len); \
     }
-REF(i8) REF(u16) REF(i16) REF(i32) REF(u32) REF(i64) REF(f32) REF(f64)
+REF(i8) REF(u16) REF(i16) REF(i32) REF(u32) REF(f32) REF(f64)
+
+/* Kind JIT_WORD (`jit_access.blood`) with a class in the bits above: an object without fields (a box, a string)
+ * whose entry holds `data[0]` (a box's value) in place of a pointer, length 0, so field access still leaves. */
+#define JIT_WORD 0x80u
+void jvm_jit_ref_i64(uint64_t table, uint32_t id, uint32_t kind, const void *data, size_t len) {
+    if ((kind & 0xffu) != JIT_WORD) {
+        refer(table, id, kind, 0, data, len);
+        return;
+    }
+    if (len == 0) return;
+    refer(table, id, 1u, kind >> 8, (const void *)(uintptr_t)*(const uint64_t *)data, 0);
+}
 
 uint64_t jvm_jit_addr(const uint8_t *values, size_t count) {
     (void)count;

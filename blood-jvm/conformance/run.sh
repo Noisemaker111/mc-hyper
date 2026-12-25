@@ -21,7 +21,8 @@ check() { # <class> <label> [run-pack flags]
         typed | "$jdk/bin/java" -Dstderr.encoding=UTF-8 -cp "$work/pack/server.jar" "$class" 2>&1 >/dev/null \
             | sed -n 's/^Exception in thread "main" java.lang.RuntimeException: \(R:.*\)$/\1/p' > "$work/expected" || true
     fi
-    typed | BLOOD_JVM_JIT_AFTER=1 "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
+    # A case that runs past 60 s is a mismatch (a hang), so the suite always ends.
+    typed | BLOOD_JVM_JIT_AFTER=1 timeout 60 "$bin" run-pack --pack "$work/pack" --entry "$class" --jmods "$jdk/jmods" --aot-cache "$work/aot" --no-weave "$@" > "$work/out" || true
     sed -n 's/^PACK_BLOCKER .*RuntimeException: \(R:.*\) at pc=[0-9]*)$/\1/p' "$work/out" > "$work/got"
     if [ -s "$work/expected" ] && cmp -s "$work/expected" "$work/got"; then
         echo "conformance $label: match"
