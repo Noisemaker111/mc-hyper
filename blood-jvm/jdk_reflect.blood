@@ -507,7 +507,7 @@ pub fn try_jdk_reflect_member_ext(
                     }
                     if name == "hashCode" && desc == "()I" {
                         state.native_calls += 1u64
-                        return .Some(.Some(jval_int(java_string_hash(rf.owner) ^ java_string_hash(rf.name))))
+                        return .Some(.Some(jval_int(java_string_hash(rf.owner.replace("/", ".")) ^ java_string_hash(rf.name))))
                     }
                 }
             }
@@ -613,7 +613,9 @@ pub fn try_jdk_reflect_member_ext(
                     }
                     if name == "hashCode" && desc == "()I" {
                         state.native_calls += 1u64
-                        return .Some(.Some(jval_int(java_string_hash(rm_owner) ^ java_string_hash(rm_name))))
+                        // Java hashes the dotted class name, and a constructor's hash is that alone.
+                        let owner_hash = java_string_hash(rm_owner.replace("/", "."))
+                        return .Some(.Some(jval_int(if rm_name == "<init>" { owner_hash } else { owner_hash ^ java_string_hash(rm_name) })))
                     }
                 }
             }
