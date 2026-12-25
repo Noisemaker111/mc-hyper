@@ -68,6 +68,8 @@ public final class Host {
         server.unsafe = new HostUnsafe();
         server.scheduler = new HostScheduler();
         server.commandMap = new SimpleCommandMap(server, new HashMap<>());
+        ((CraftServer) server).commandMap = server.commandMap;
+        paperDefaults();
         manager = new HostPluginManager(server, server.commandMap);
         // As CraftServer wires it: plugins cast to SimplePluginManager, which hands every call on.
         SimplePluginManager bukkit = new SimplePluginManager(server, server.commandMap);
@@ -80,6 +82,7 @@ public final class Host {
         Blocks.data = CraftBlockData::new;
         Blocks.chunks = (world, at) -> new org.bukkit.craftbukkit.CraftChunk(world, at[0], at[1]);
         Blocks.snapshots = CraftBlockState::new;
+        OfflineBase.make = HostOfflinePlayer::new;
         File folder = pluginsDir.getAbsoluteFile().getParentFile();
         String[] names = {level, level + "_nether", level + "_the_end"};
         for (int dim = 0; dim < names.length; dim++) {
@@ -101,6 +104,29 @@ public final class Host {
         Field impl = type.getDeclaredField("impl");
         impl.setAccessible(true);
         impl.set(null, make.newInstance(plugins.toPath(), plugins.toPath().resolve("update")));
+    }
+
+    /** Plugins read Paper's global settings; `config/paper-global.yml` is not loaded, so they are Paper's defaults. */
+    private static void paperDefaults() throws ReflectiveOperationException {
+        Class<?> type = Class.forName("io.papermc.paper.configuration.GlobalConfiguration");
+        java.lang.reflect.Method set = type.getDeclaredMethod("set", type);
+        set.setAccessible(true);
+        Object config = type.getConstructor().newInstance();
+        sections(config);
+        set.invoke(null, config);
+    }
+
+    /** The loader makes each section as it reads the file; here each is made with its defaults. */
+    private static void sections(Object part) throws ReflectiveOperationException {
+        for (Field field : part.getClass().getFields()) {
+            Class<?> type = field.getType();
+            if (type.getEnclosingClass() != part.getClass() || field.get(part) != null || type.isEnum() || type.isRecord()) continue;
+            Constructor<?> make = type.getDeclaredConstructors()[0];
+            make.setAccessible(true);
+            Object section = make.getParameterCount() == 0 ? make.newInstance() : make.newInstance(part);
+            sections(section);
+            field.set(part, section);
+        }
     }
 
     public static void op(String name) { Log.ops.add(name); }
@@ -234,7 +260,10 @@ public final class Host {
         Player player = server.getPlayerExact(name);
         event(new PlayerQuitEvent(player, Component.translatable("multiplayer.player.left", NamedTextColor.YELLOW, player.name()),
                 PlayerQuitEvent.QuitReason.DISCONNECTED));
-        if (Game.booted) Menus.forget((PlayerBase) player);
+        if (Game.booted) {
+            Menus.forget((PlayerBase) player);
+            Bars.forget((PlayerBase) player);
+        }
         server.online.remove(player);
     }
 

@@ -264,6 +264,50 @@ public abstract class ServerBase implements Server {
     public GlobalRegionScheduler getGlobalRegionScheduler() { return globalScheduler; }
     public Server.Spigot spigot() { return spigot; }
 
+    public org.bukkit.OfflinePlayer getOfflinePlayer(String name) {
+        Player online = getPlayerExact(name);
+        if (online != null) return online;
+        var entry = OfflineBase.cached(pluginsDir.getAbsoluteFile().getParentFile(), name, null);
+        if (entry != null) return OfflineBase.make.apply(UUID.fromString(entry.get("uuid").getAsString()), entry.get("name").getAsString());
+        // As CraftServer when no profile is found for the name.
+        return OfflineBase.make.apply(UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8)), name);
+    }
+
+    public org.bukkit.OfflinePlayer getOfflinePlayerIfCached(String name) {
+        return OfflineBase.cached(pluginsDir.getAbsoluteFile().getParentFile(), name, null) == null ? getPlayerExact(name) : getOfflinePlayer(name);
+    }
+
+    public org.bukkit.OfflinePlayer getOfflinePlayer(UUID id) {
+        Player online = getPlayer(id);
+        if (online != null) return online;
+        var entry = OfflineBase.cached(pluginsDir.getAbsoluteFile().getParentFile(), null, id);
+        return OfflineBase.make.apply(id, entry == null ? null : entry.get("name").getAsString());
+    }
+
+    public org.bukkit.OfflinePlayer[] getOfflinePlayers() {
+        java.util.Set<org.bukkit.OfflinePlayer> all = new java.util.LinkedHashSet<>(online);
+        String[] files = new java.io.File(worlds.get(0).getWorldFolder(), "playerdata").list();
+        if (files != null) {
+            for (String file : files) {
+                if (file.endsWith(".dat")) all.add(getOfflinePlayer(UUID.fromString(file.substring(0, file.length() - 4))));
+            }
+        }
+        return all.toArray(new org.bukkit.OfflinePlayer[0]);
+    }
+
+    public org.bukkit.boss.BossBar createBossBar(String title, org.bukkit.boss.BarColor color, org.bukkit.boss.BarStyle style,
+            org.bukkit.boss.BarFlag... flags) {
+        return Bars.create(title, color, style, flags);
+    }
+
+    /** One rolling window of recent ticks, given for each of Paper's three averaging spans. */
+    public double[] getTPS() {
+        double tps = Bridge.world(Bridge.TPS, 0, 0, 0) / 10.0;
+        return new double[] {tps, tps, tps};
+    }
+
+    public double getAverageTickTime() { return Bridge.world(Bridge.TICK_TIME, 0, 0, 0) / 1000.0; }
+
     public Player getPlayerExact(String name) {
         for (Player p : online) if (p.getName().equalsIgnoreCase(name)) return p;
         return null;

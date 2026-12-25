@@ -32,6 +32,7 @@ public final class Stubs {
         write(out, "HostPlayer", "org.bukkit.craftbukkit.entity.CraftHumanEntity", "String name, java.util.UUID id, Integer entity",
                 "name, id, entity", "Player", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
+        write(out, "HostOfflinePlayer", "OfflineBase", "java.util.UUID id, String name", "id, name", "OfflinePlayer", null);
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);
         write(out, "HostUnsafe", "UnsafeBase", "", "", "UnsafeValues", "org.bukkit.craftbukkit.util.CraftMagicNumbers.INSTANCE");
         write(out, "HostPluginManager", "PluginManagerBase",
@@ -115,10 +116,24 @@ public final class Stubs {
                     public CraftBlockState(org.bukkit.World world, net.minecraft.core.BlockPos at, STATE data) {
                         // Item metadata makes states that stand nowhere.
                         super(world == null ? null : (mchyper.BlockBase) world.getBlockAt(at.getX(), at.getY(), at.getZ()), IDdata));
+                        if (world == null) unplaced(at.getX(), at.getY(), at.getZ());
                     }
                     public net.minecraft.core.BlockPos getPosition() { return new net.minecraft.core.BlockPos(getX(), getY(), getZ()); }
                     public STATE getHandle() { return net.minecraft.world.level.block.Block.stateById(getStateId()); }
+                    // The fields CraftBukkit's block entity states read.
+                    protected STATE data;
+                    protected org.bukkit.craftbukkit.CraftWorld world;
+                    { changed(); }
+                    @Override protected void changed() {
+                        if (!mchyper.Game.booted) return;
+                        data = net.minecraft.world.level.block.Block.stateById(getStateId());
+                        world = getBlock() == null ? null : (org.bukkit.craftbukkit.CraftWorld) getBlock().getWorld();
+                    }
+                    // No Minecraft level stands behind a world here; block entity states then use the server's registries.
+                    public net.minecraft.world.level.LevelAccessor getWorldHandle() { return null; }
                     """.replace("STATE", state).replace("ID", id);
+            // Plugins read the command map out of the server class itself.
+            case "org.bukkit.craftbukkit.CraftServer" -> "    public org.bukkit.command.SimpleCommandMap commandMap;\n";
             default -> "";
         };
     }

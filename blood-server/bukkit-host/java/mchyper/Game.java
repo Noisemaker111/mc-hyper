@@ -27,7 +27,7 @@ import org.bukkit.craftbukkit.CraftRegistry;
  */
 public final class Game {
     /** The steps of the server's start that fill its registries, in its order. "" or why not. */
-    static boolean booted;
+    public static boolean booted;
 
     public static String boot() {
         try {

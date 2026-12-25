@@ -21,7 +21,17 @@ public abstract class PlayerBase implements Player {
         this.name = name;
         this.id = id;
         this.entity = entity;
+        // Asked at login, before the server has written this player's file.
+        playedBefore = OfflineBase.data(id).exists();
     }
+
+    private final boolean playedBefore;
+    public boolean hasPlayedBefore() { return playedBefore; }
+    public org.bukkit.entity.EntityType getType() { return org.bukkit.entity.EntityType.PLAYER; }
+    /** No plugin can hide a player here. */
+    public boolean canSee(Player other) { return true; }
+    public void showBossBar(net.kyori.adventure.bossbar.BossBar bar) { Bars.show(this, bar); }
+    public void hideBossBar(net.kyori.adventure.bossbar.BossBar bar) { Bars.hide(this, bar); }
 
     private double where(int field) { return Double.longBitsToDouble(Bridge.ask(Bridge.PLAYER, entity, field, 0, 0, 0)); }
 
