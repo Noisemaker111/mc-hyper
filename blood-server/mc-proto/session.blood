@@ -542,7 +542,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
-    let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8())
+    let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8(), host.rules.flat)
     send_packet(mut conn, S2C_LOGIN, login.view_of())
     let mod_cmds = host.mods.api.collect_commands()
     if !host.plugins.plugins.is_empty() {
@@ -583,7 +583,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
 
     // 4. SetTimeS2C (0x64) + Weather state (GameEvent 0x22)
-    let time_pkt = encode_set_time(host.world_age, host.day_time)
+    let time_pkt = host.time_packet()
     send_packet(mut conn, S2C_SET_TIME, time_pkt.view_of())
     if host.weather_rain {
         let rain_ev = encode_game_event(GAME_EVENT_BEGIN_RAINING, 0.0f32)
@@ -1826,7 +1826,7 @@ pub fn step_server_tick(
     let t0: u64 = std.perf.now_ns()
 
     host.world_age += 1i64
-    host.day_time = (host.day_time + 1i64) % 24_000i64
+    host.advance_day_time()
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
 
     for si in 0u64..slots.len() {
@@ -1854,7 +1854,7 @@ pub fn step_server_tick(
     step_item_drops(mut slots, mut host)
 
     if (host.world_age.to_u64() % TIME_SYNC_INTERVAL_TICKS) == 0u64 {
-        let tpkt = encode_set_time(host.world_age, host.day_time)
+        let tpkt = host.time_packet()
         broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
     }
 

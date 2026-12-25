@@ -5,7 +5,8 @@
 // Suites, each a few minutes: `play` (default) as above; `light` serves copies with `isLightOn`
 // cleared, so both servers have to light every chunk themselves, and compares what arrives; `dims`
 // builds in the Nether and the End and lights a portal, then restarts and reopens in stock; `duo`
-// puts two clients on one server at once and has each check what it sees of the other.
+// puts two clients on one server at once and has each check what it sees of the other; `rules`
+// has stock generate a superflat world and checks the login, `/tp`, gamerules and death on both.
 // The folder is a stock 1.21.1 server folder with `world`, `libraries` and `versions`; only copies
 // of it are served. The work directory is printed and keeps the logs and dumps; the copied server
 // folders are deleted when the run ends, however it ends.
@@ -46,15 +47,16 @@ const freePort = () => {
   return port;
 };
 
-function copy(name: string, world = join(folder, "world")): string {
+function copy(name: string, world = join(folder, "world"), extra: Record<string, string> = {}): string {
   const dir = join(work, name);
   copies.push(dir);
   cpSync(folder, dir, { recursive: true, filter: (p) => p !== join(folder, "world") });
-  cpSync(world, join(dir, "world"), { recursive: true });
+  if (world) cpSync(world, join(dir, "world"), { recursive: true });
   const set: Record<string, string> = {
     "view-distance": "5", "simulation-distance": "5", difficulty: "peaceful", gamemode: "survival",
     "spawn-protection": "0", "online-mode": "false", "enable-rcon": "true", "rcon.password": PASSWORD,
     "server-ip": "127.0.0.1", "broadcast-rcon-to-ops": "false", "enforce-secure-profile": "false",
+    ...extra,
   };
   const file = join(dir, "server.properties");
   const lines = readFileSync(file, "utf8").split("\n").filter((l) => !(l.split("=")[0] in set) && !/^(server-port|rcon\.port)=/.test(l));
@@ -285,7 +287,18 @@ async function duo() {
   }
 }
 
-const run = { play, light, dims, duo }[suite];
+async function rules() {
+  const flat = copy("flat-stock", "", { "level-type": "minecraft\\:flat" });
+  let server = await start("stock", flat, "flat-stock.log");
+  client(server, "rules", "rules-stock.txt");
+  await server.stop();
+  server = await start("ours", copy("flat-ours", join(flat, "world")), "flat-ours.log");
+  client(server, "rules", "rules-ours.txt");
+  await server.stop();
+  compare("login to a superflat world, MC Hyper against stock", "rules-ours.txt", "rules-stock.txt", () => 3, false, /^login /);
+}
+
+const run = { play, light, dims, duo, rules }[suite];
 if (!run) throw new Error(`no suite ${suite}`);
 await run();
 console.log(failed ? "\nSTOCK-CLIENT: differences or failures above" : "\nSTOCK-CLIENT: all equal");

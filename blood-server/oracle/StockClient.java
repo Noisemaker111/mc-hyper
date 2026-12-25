@@ -222,6 +222,8 @@ public class StockClient {
     static final Set<Integer> swung = new HashSet<>(), crouching = new HashSet<>();
     static final Map<Integer, ItemStack> holding = new HashMap<>();
     static final Set<BlockPos> burst = new HashSet<>();
+    static boolean flat;
+    static long daytime;
 
     static final class Window {
         int id, state;
@@ -360,6 +362,7 @@ public class StockClient {
         if (p instanceof ClientboundBundlePacket) return;
         if (p instanceof ClientboundLoginPacket l) {
             playerId = l.playerId();
+            flat = l.commonPlayerSpawnInfo().isFlat();
             dimension = l.commonPlayerSpawnInfo().dimensionType().value();
         } else if (p instanceof ClientboundRespawnPacket r) {
             dimension = r.commonPlayerSpawnInfo().dimensionType().value();
@@ -388,8 +391,8 @@ public class StockClient {
             x = rel.contains(RelativeMovement.X) ? x + m.getX() : m.getX();
             y = rel.contains(RelativeMovement.Y) ? y + m.getY() : m.getY();
             z = rel.contains(RelativeMovement.Z) ? z + m.getZ() : m.getZ();
-            yaw = m.getYRot();
-            pitch = m.getXRot();
+            yaw = rel.contains(RelativeMovement.Y_ROT) ? yaw + m.getYRot() : m.getYRot();
+            pitch = rel.contains(RelativeMovement.X_ROT) ? pitch + m.getXRot() : m.getXRot();
             if (positioned) corrections++;
             positioned = true;
             play(new ServerboundAcceptTeleportationPacket(m.getId()));
@@ -426,6 +429,8 @@ public class StockClient {
             for (var entry : u.newEntries()) listed.put(entry.profileId(), entry.profile().getName());
         } else if (p instanceof ClientboundPlayerInfoRemovePacket r) {
             r.profileIds().forEach(listed::remove);
+        } else if (p instanceof ClientboundSetTimePacket t) {
+            daytime = t.getDayTime();
         } else if (p instanceof ClientboundSetEquipmentPacket q) {
             for (var pair : q.getSlots())
                 if (pair.getFirst() == net.minecraft.world.entity.EquipmentSlot.MAINHAND) holding.put(q.getEntity(), pair.getSecond());
@@ -1209,6 +1214,60 @@ public class StockClient {
         }
     }
 
+    // ---- commands and game rules -------------------------------------------------------------
+
+    static void die() throws Exception {
+        command("kill " + NAME);
+        check(until(5000, () -> health <= 0), "/kill kills");
+        pump(500);
+    }
+
+    static void respawn() throws Exception {
+        positioned = false;
+        play(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
+        check(until(15000, () -> positioned && health > 0), "respawn");
+        pump(1500);
+    }
+
+    static void rulesSession() throws Exception {
+        dumpLines.add("login flat " + flat);
+        System.out.println("     login flat " + flat);
+        command("gamemode survival " + NAME);
+        pump(500);
+        String at = String.format(Locale.ROOT, "%.1f %.1f %.1f", Math.floor(x) + 0.5, y, Math.floor(z) + 0.5);
+        command("tp " + NAME + " " + at + " 90 30");
+        check(until(5000, () -> Math.abs(yaw - 90) < 0.5 && Math.abs(pitch - 30) < 0.5), "/tp turns the player: " + yaw + " " + pitch);
+        command("tp " + NAME + " " + at);
+        pump(500);
+        check(Math.abs(yaw - 90) < 0.5 && Math.abs(pitch - 30) < 0.5, "/tp without a rotation keeps it: " + yaw + " " + pitch);
+        for (String rule : new String[] {"doFireTick false", "mobGriefing false", "playersSleepingPercentage 50"}) {
+            String reply = command("gamerule " + rule);
+            String name = rule.split(" ")[0];
+            check(reply.contains(name) && command("gamerule " + name).contains(rule.split(" ")[1]), "gamerule " + rule + " is kept: " + reply);
+        }
+        command("gamerule doDaylightCycle false");
+        check(until(3000, () -> daytime < 0), "a stopped clock is told as stopped: " + daytime);
+        command("gamerule doDaylightCycle true");
+        check(until(3000, () -> daytime >= 0), "and started again: " + daytime);
+        command("gamerule keepInventory true");
+        command("clear " + NAME);
+        command("give " + NAME + " minecraft:diamond 3");
+        pump(500);
+        die();
+        respawn();
+        check(count(Items.DIAMOND) == 3, "keepInventory keeps the diamonds: " + count(Items.DIAMOND));
+        command("gamerule keepInventory false");
+        // Die away from the spawn point, or the drops are underfoot again on respawn.
+        command("tp " + NAME + " " + String.format(Locale.ROOT, "%.1f %.1f %.1f", Math.floor(x) + 12.5, y, Math.floor(z) + 0.5));
+        pump(1500);
+        long before = entities.values().stream().filter(e -> e.type() == EntityType.ITEM).count();
+        die();
+        check(until(3000, () -> entities.values().stream().filter(e -> e.type() == EntityType.ITEM).count() > before),
+                "without it they fall where the player died");
+        respawn();
+        check(count(Items.DIAMOND) == 0 || until(3000, () -> count(Items.DIAMOND) == 0), "and are gone from the inventory: " + count(Items.DIAMOND));
+    }
+
     /** Rejoin and print what the world holds where the play session left things. */
     static void verifySession(Path dump) throws Exception {
         BlockPos origin = null;
@@ -1500,6 +1559,7 @@ public class StockClient {
                 case "play" -> playSession();
                 case "dims" -> dimsSession();
                 case "verify-dims" -> verifyDims(dump);
+                case "rules" -> rulesSession();
                 case "duo-a" -> duoA();
                 case "duo-b" -> duoB();
                 case "verify" -> verifySession(dump);

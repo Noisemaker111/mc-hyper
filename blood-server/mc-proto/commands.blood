@@ -527,19 +527,38 @@ priv fn set_blocks_command(tokens: [str], fill: bool, dim: u8, mut slots: Vec<Se
     "Changed ${changed} block(s)"
 }
 
-/// `/gamerule randomTickSpeed [value]`.
+/// `/tp ... <yaw> <pitch>`: faces the target that way, and leaves the position arguments.
 ///
-/// @derived net/minecraft/server/commands/GameRuleCommand.register
-priv fn gamerule_command(tokens: [str], mut host: WorldHost) -> str {
-    if tokens.len() < 2u64 || (tokens[1] != "randomTickSpeed" && tokens[1] != "randomtickspeed") {
-        return "Usage: /gamerule randomTickSpeed [value]"
-    }
-    if tokens.len() < 3u64 { return "Gamerule randomTickSpeed is currently set to: ${host.random_ticks.random_tick_speed}" }
-    let parsed: Option<u64> = try std.num.parse_u64(tokens[2])
-    let .Some(v) = parsed else { return "Invalid integer '${tokens[2]}' for randomTickSpeed" }
-    let clamped: u32 = if v > 4096u64 { 4096u32 } else { v.to_u32() }
-    host.random_ticks.random_tick_speed = clamped
-    "Gamerule randomTickSpeed is now set to: ${clamped}"
+/// @derived net/minecraft/server/commands/TeleportCommand.teleportToPos
+priv fn turn_for_tp(move tokens: Vec<str>, actor_idx_opt: Option<u64>, mut slots: Vec<SessionSlot>) -> Vec<str> {
+    if tokens.len() < 6u64 || tokens.len() > 7u64 || tokens[0] != "tp" { return move tokens }
+    let target: Option<u64> = if tokens.len() == 7u64 { find_player_slot_by_name(slots.view_of(), tokens[1]) } else { actor_idx_opt }
+    let .Some(who) = target else { return move tokens }
+    let yaw = try std.num.parse_f64(tokens[tokens.len() - 2u64])
+    let pitch = try std.num.parse_f64(tokens[tokens.len() - 1u64])
+    let .Ok(turn) = yaw else { return move tokens }
+    let .Ok(tilt) = pitch else { return move tokens }
+    slots[who].conn.yaw = turn.to_f32()
+    slots[who].conn.pitch = tilt.to_f32()
+    slots[who].conn.pos_dirty = true
+    let position: Vec<str> = []
+    for i in 0u64..tokens.len() - 2u64 { position.push(tokens[i].clone()) }
+    move position
+}
+
+/// @derived net/minecraft/server/commands/KillCommand.register
+priv fn clear_or_kill(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, books: BookStore) -> str {
+    if tokens[0] != "kill" { return clear_command(actor_idx_opt, tokens, mut slots, books) }
+    let target: Option<u64> = if tokens.len() >= 2u64 { find_player_slot_by_name(slots.view_of(), tokens[1]) } else { actor_idx_opt }
+    let .Some(who) = target else { return "No player was found" }
+    // `/kill` works in any game mode and through the pause after a hit.
+    let mode: i32 = slots[who].conn.game_mode
+    slots[who].conn.game_mode = 0
+    slots[who].conn.hurt_cooldown = 0u8
+    let name: str = slots[who].conn.username.clone()
+    let _died: bool = apply_damage_to_player(mut slots, who, 1.0e9f32, DAMAGE_TYPE_GENERIC_KILL, 0, "was killed")
+    slots[who].conn.game_mode = mode
+    "Killed ${name}"
 }
 
 /// `/clear [player]`: empties a player's inventory.
@@ -606,7 +625,7 @@ pub fn execute_admin_command(
     mut host: WorldHost,
 ) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let clean: str = without_slash(raw_cmd.trim())
-    let tokens = split_cmd_tokens(clean)
+    let tokens = turn_for_tp(split_cmd_tokens(clean), actor_idx_opt, mut slots)
     if tokens.len() == 0u64 {
         return ("", false)
     }
@@ -852,7 +871,7 @@ pub fn execute_admin_command(
         if tokens.len() >= 3u64 && tokens[1] == "set" {
             if parse_time_value(tokens[2]) is .Some(tv) {
                 host.day_time = tv % 24_000i64
-                let tpkt = encode_set_time(host.world_age, host.day_time)
+                let tpkt = host.time_packet()
                 broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
                 reply = "Set the time to ${host.day_time}"
             } else {
@@ -865,7 +884,7 @@ pub fn execute_admin_command(
             }
             host.day_time = (host.day_time + delta) % 24_000i64
             if host.day_time < 0i64 { host.day_time += 24_000i64 }
-            let tpkt = encode_set_time(host.world_age, host.day_time)
+            let tpkt = host.time_packet()
             broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
             reply = "Set the time to ${host.day_time}"
         } else if tokens.len() >= 2u64 && tokens[1] == "query" {
@@ -912,9 +931,9 @@ pub fn execute_admin_command(
     } else if head == "xp" || head == "experience" {
         reply = experience_command(tokens.view_of(), mut slots)
     } else if head == "gamerule" {
-        reply = gamerule_command(tokens.view_of(), mut host)
-    } else if head == "clear" {
-        reply = clear_command(actor_idx_opt, tokens.view_of(), mut slots, host.books)
+        reply = gamerule_command(tokens.view_of(), mut slots, mut host)
+    } else if head == "clear" || head == "kill" {
+        reply = clear_or_kill(actor_idx_opt, tokens.view_of(), mut slots, host.books)
     } else if head == "give" {
         if tokens.len() >= 2u64 {
             let target_opt: Option<u64> = actor_idx_opt

@@ -1,0 +1,139 @@
+/// The world's game rules: read from `level.dat`, applied where MC Hyper acts on them, and written
+/// back. Also the one other setting `level.dat` gives a client: whether the overworld is flat.
+namespace mc_proto
+
+/// Every 1.21.1 rule and its default, as a stock `level.dat` spells them.
+///
+/// @derived net/minecraft/world/level/GameRules.<clinit>
+priv const RULE_NAMES: str = "announceAdvancements blockExplosionDropDecay commandBlockOutput commandModificationBlockLimit disableElytraMovementCheck disableRaids doDaylightCycle doEntityDrops doFireTick doImmediateRespawn doInsomnia doLimitedCrafting doMobLoot doMobSpawning doPatrolSpawning doTileDrops doTraderSpawning doVinesSpread doWardenSpawning doWeatherCycle drowningDamage enderPearlsVanishOnDeath fallDamage fireDamage forgiveDeadPlayers freezeDamage globalSoundEvents keepInventory lavaSourceConversion logAdminCommands maxCommandChainLength maxCommandForkCount maxEntityCramming mobExplosionDropDecay mobGriefing naturalRegeneration playersNetherPortalCreativeDelay playersNetherPortalDefaultDelay playersSleepingPercentage projectilesCanBreakBlocks randomTickSpeed reducedDebugInfo sendCommandFeedback showDeathMessages snowAccumulationHeight spawnChunkRadius spawnRadius spectatorsGenerateChunks tntExplosionDropDecay universalAnger waterSourceConversion"
+priv const RULE_DEFAULTS: str = "true true true 32768 false false true true true false true false true true true true true true true true true true true true true true true false false true 65536 65536 24 true true true 1 80 100 true 3 false true true 1 2 10 true false false true"
+/// The rules the server acts on. The rest are kept and saved, and change nothing yet.
+priv const RULES_ACTED_ON: str = "doDaylightCycle doMobLoot doMobSpawning doTileDrops doWeatherCycle keepInventory naturalRegeneration randomTickSpeed"
+
+pub struct GameRules {
+    pub names: Vec<str>
+    pub values: Vec<str>
+    /// Stock's flat generator, for which the client draws no darkness below the horizon.
+    pub flat: bool
+}
+
+/// @derived net/minecraft/world/level/GameRules.<init>
+pub fn GameRules.new() -> GameRules {
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let all_names = RULE_NAMES.split(" ")
+    let all_values = RULE_DEFAULTS.split(" ")
+    for i in 0u64..all_names.len() {
+        names.push(all_names[i].clone())
+        values.push(all_values[i].clone())
+    }
+    GameRules { names, values, flat: false }
+}
+
+priv fn compound_at(c: anvil.NbtCompound, key: str) -> anvil.NbtCompound {
+    let .Some(i) = c.find_index(key) else { return anvil.NbtCompound.new() }
+    let .Compound { compound } = c.entries[i].tag else { return anvil.NbtCompound.new() }
+    compound.clone()
+}
+
+/// The rules and flatness a world folder was saved with; stock's defaults where it says nothing.
+///
+/// @derived net/minecraft/world/level/GameRules.loadFromTag
+pub fn GameRules.load(world_dir: str) -> GameRules needs { std.sys.Fs } {
+    let rules = GameRules.new()
+    if world_dir == "" { return move rules }
+    let .Some(root) = read_player_nbt(level_dat_path(world_dir)) else { return move rules }
+    let data = compound_at(root.value, "Data")
+    let stored = compound_at(data, "GameRules")
+    for i in 0u64..rules.names.len() {
+        let kept: str = mc_world.compound_str_or(stored, rules.names[i], rules.values[i])
+        rules.values[i] = kept
+    }
+    let generator = compound_at(compound_at(compound_at(compound_at(data, "WorldGenSettings"), "dimensions"), "minecraft:overworld"), "generator")
+    rules.flat = mc_world.compound_str_or(generator, "type", "") == "minecraft:flat"
+    move rules
+}
+
+priv fn GameRules.index(rules: GameRules, name: str) -> Option<u64> {
+    for i in 0u64..rules.names.len() {
+        if rules.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/GameRules.getBoolean
+pub fn GameRules.is_on(rules: GameRules, name: str) -> bool {
+    let .Some(i) = rules.index(name) else { return false }
+    rules.values[i] == "true"
+}
+
+/// @derived net/minecraft/world/level/GameRules.getInt
+pub fn GameRules.number(rules: GameRules, name: str) -> u64 {
+    let .Some(i) = rules.index(name) else { return 0u64 }
+    let parsed: Option<u64> = try std.num.parse_u64(rules.values[i])
+    parsed ?? 0u64
+}
+
+/// Puts the rules into `level.dat`, keeping the previous file as stock does.
+///
+/// @derived net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess.saveDataTag
+priv fn save_game_rules(rules: GameRules, world_dir: str) -> bool needs { std.sys.Fs } {
+    if world_dir == "" { return false }
+    let path: str = level_dat_path(world_dir)
+    let .Some(root) = read_player_nbt(path) else { return false }
+    let data = compound_at(root.value, "Data")
+    let stored = compound_at(data, "GameRules")
+    for i in 0u64..rules.names.len() {
+        stored.set(rules.names[i].clone(), anvil.NbtTag.String { v: rules.values[i].clone() })
+    }
+    data.set("GameRules", anvil.NbtTag.Compound { compound: move stored })
+    root.value.set("Data", anvil.NbtTag.Compound { compound: move data })
+    let raw = anvil.encode_nbt(root)
+    let packed = std.compress.gzip.compress(raw.view_of())
+    if (try std.sys.Fs.read(path)) is .Ok(previous) {
+        let old = try std.sys.Fs.write(std.path.join(world_dir, "level.dat_old"), previous)
+        let _backed = old.is_ok()
+    }
+    let wrote = try std.sys.Fs.write_atomic(path, packed.view_of())
+    wrote.is_ok()
+}
+
+/// `/gamerule <rule> [value]`.
+///
+/// @derived net/minecraft/server/commands/GameRuleCommand.register
+pub fn gamerule_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
+    if tokens.len() < 2u64 { return "Usage: /gamerule <rule> [value]" }
+    let .Some(i) = host.rules.index(tokens[1]) else { return "Unknown gamerule '${tokens[1]}'" }
+    let name: str = host.rules.names[i].clone()
+    if tokens.len() < 3u64 { return "Gamerule ${name} is currently set to: ${host.rules.values[i]}" }
+    let value: str = tokens[2].clone()
+    let boolean: bool = host.rules.values[i] == "true" || host.rules.values[i] == "false"
+    let number: Option<u64> = try std.num.parse_u64(value)
+    if boolean && value != "true" && value != "false" { return "Invalid boolean '${value}' for ${name}" }
+    if !boolean && number.is_none() { return "Invalid integer '${value}' for ${name}" }
+    host.rules.values[i] = value.clone()
+    if name == "randomTickSpeed" {
+        let speed: u64 = number ?? 0u64
+        host.random_ticks.random_tick_speed = if speed > 4096u64 { 4096u32 } else { speed.to_u32() }
+    }
+    if name == "doDaylightCycle" { broadcast_to_all_play(mut slots, S2C_SET_TIME, host.time_packet().view_of()) }
+    let _saved: bool = save_game_rules(host.rules, host.world_dir)
+    let acted: bool = " ${RULES_ACTED_ON} ".contains(" ${name} ")
+    let note: str = if acted { "" } else { " (MC Hyper keeps it, but does not act on it yet)" }
+    "Gamerule ${name} is now set to: ${value}${note}"
+}
+
+/// The time of day moves only while `doDaylightCycle` is on.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickTime
+pub fn WorldHost.advance_day_time(mut host: WorldHost) {
+    if host.rules.is_on("doDaylightCycle") { host.day_time = (host.day_time + 1i64) % 24_000i64 }
+}
+
+/// `SetTime`, where a frozen clock is told to the client as a negative time of day.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSetTimePacket.<init>
+pub fn WorldHost.time_packet(host: WorldHost) -> Vec<u8> {
+    let frozen: i64 = if host.day_time == 0i64 { -1i64 } else { 0i64 - host.day_time }
+    encode_set_time(host.world_age, if host.rules.is_on("doDaylightCycle") { host.day_time } else { frozen })
+}

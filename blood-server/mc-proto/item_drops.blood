@@ -39,10 +39,37 @@ pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem,
     }
 }
 
+/// Unless `keepInventory` is on, a dead player's stacks fall where they died.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.dropAll
+priv fn drop_the_dead(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.rules.is_on("keepInventory") { return }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || !slots[si].conn.is_dead { continue }
+        let dim: u8 = slots[si].conn.dimension
+        let fell = false
+        for i in 0u64..slots[si].conn.hotbar.len() {
+            let st = slots[si].conn.hotbar[i]
+            if st.is_empty() { continue }
+            slots[si].conn.hotbar[i] = ItemStack.empty()
+            host.drops.spawn_stack(st, slots[si].conn.x, slots[si].conn.y + 0.5, slots[si].conn.z)
+            // Two seconds before anyone can take it, as `Player.drop` sets.
+            host.drops.items[host.drops.items.len() - 1u64].pickup_delay = 40u16
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch)
+            fell = true
+        }
+        if fell {
+            host.entities_dirty = true
+            sync_inventory(mut slots[si].conn, host)
+        }
+    }
+}
+
 /// Steps dropped item gravity and picks items up into a nearby player's inventory.
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.tick
 priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    drop_the_dead(mut slots, mut host)
     if host.drops.items.len() == 0u64 {
         return
     }
@@ -70,7 +97,7 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS
         if !remove_drop && drop.pickup_delay == 0u16 {
             for si in 0u64..slots.len() {
-                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != drop.dimension {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead || slots[si].conn.dimension != drop.dimension {
                     continue
                 }
                 let dx: f64 = slots[si].conn.x - drop.x
