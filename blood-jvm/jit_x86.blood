@@ -73,11 +73,18 @@ priv fn load64(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u
 /// @derived Intel SDM vol. 2 (instruction encoding)
 priv fn store64(mut out: Vec<u8>, reg: u8, base: u8, disp: i32) { mem(mut out, 0u8, true, false, 0x89u8, reg, base, disp) }
 
-/// A whole 16-byte value through `xmm` register `x`.
+/// A whole 16-byte value through `xmm` register `x`, as its two halves: templates write the tag and the payload
+/// eight bytes at a time, and one 16-byte load across two such stores stalls until both reach the cache.
 /// @derived Intel SDM vol. 2 (instruction encoding)
-priv fn value_load(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, true, 0x10u8, x, base, disp) }
+priv fn value_load(mut out: Vec<u8>, x: u8, base: u8, disp: i32) {
+    mem(mut out, 0xf3u8, false, true, 0x7eu8, x, base, disp) // movq
+    mem(mut out, 0u8, false, true, 0x16u8, x, base, disp + 8i32) // movhps
+}
 /// @derived Intel SDM vol. 2 (instruction encoding)
-priv fn value_store(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0u8, false, true, 0x11u8, x, base, disp) }
+priv fn value_store(mut out: Vec<u8>, x: u8, base: u8, disp: i32) {
+    mem(mut out, 0x66u8, false, true, 0xd6u8, x, base, disp) // movq
+    mem(mut out, 0u8, false, true, 0x17u8, x, base, disp + 8i32) // movhps
+}
 
 /// `mov dword/qword [base + disp], imm`.
 /// @derived Intel SDM vol. 2 (instruction encoding)

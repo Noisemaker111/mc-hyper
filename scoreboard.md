@@ -108,6 +108,10 @@ Vanilla 1.21.1 boot, compiled calls and type checks against compiled code off, s
 
 Fix after that boot: compiled code that paused for a reference or link could not resume at an instruction whose native run was short, so every such pause threw the whole compiled stack back to the interpreter (every call of the biome search's distance lambda did). Those entries are now resume-only instead of dropped (13/13, 23/23). Its boot (load 12–14, one run) reached `Preparing level` at 188 CPU s and `Preparing start region` at 678 CPU s (16m10), against 158 and 702 for the boot before the fix: 490 vs 544 CPU s in world preparation, within what load differences can explain. Still no `Done` in 20 minutes.
 
+A sampled profile of world preparation after these fixes (bj with symbols, one boot, about 26,600 samples): 80% in compiled code itself, 5.5% filling the reference table, about 14% in the rest of the VM. Exits are no longer the main cost; the code the templates emit is.
+
+First change for that: compiled code copies a 16-byte value as two 8-byte halves, so it no longer stalls reading what it just wrote in two pieces. `Bench`, five alternating rounds, median ns/op before → after: static call 26 → 22, virtual 25 → 26, interface 39 → 36, field 13 → 11, static field 12 → 9, array 16 → 13. 13/13 conformance, 23/23 unit tests; not yet timed on a boot.
+
 How far threads alone can go: stock HotSpot on the same server and host (load ~15, one run each) took 49.6 s from launch to `Done` on 8 CPUs (72 CPU s) and 95.9 s pinned to 1 CPU (62.5 CPU s), about 2x from cores. The busy host may understate it.
 
 ## Blood JVM call-site JDK methods (2026-12-25, Contabo 12-core, release builds, one run each)
