@@ -194,51 +194,6 @@ test "playerdata_keeps_what_the_server_does_not_change" {
     }
 }
 
-/// The published Vault 1.7.3 jar in a real Paper 1.21.1 folder, installed by `bun tools/fetch-paper.ts`.
-/// The expected lines are what that Paper server prints for `vault-info`.
-priv fn run_vault(paper: str, server: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { std.sys.IoError } {
-    // The server's jars are read where they are; only the plugin folder is a disposable copy.
-    let plugins = std.path.join(server, "plugins")
-    std.sys.Fs.make_dir_all(plugins)?
-    let jar = std.sys.Fs.read(std.path.join(paper, "plugins/Vault.jar"))?
-    std.sys.Fs.write(std.path.join(plugins, "Vault.jar"), jar)?
-
-    let host = PluginHost.load_dir(plugins)
-    let rt = PluginRuntime.empty()
-    let started = rt.start(mut host, paper)
-    for line in started.view_of() {
-        std.sys.Stdio.eprintln(line)
-    }
-    assert(rt.is_enabled("Vault"))
-    assert(started.contains("[info/Vault] Enabled Version 1.7.3-b131"))
-
-    let online: Vec<(str, Vec<u8>)> = [("Steve", offline_player_uuid("Steve"))]
-    let console = rt.dispatch("", "vault-info", online.view_of())
-    let said: Vec<str> = []
-    for m in console.0.view_of() {
-        said.push(m.text.clone())
-    }
-    assert(std.text.join(said, "|") == "[Vault] Vault v1.7.3-b131 Information|[Vault] Economy: None [null]|[Vault] Permission: SuperPerms [SuperPerms]|[Vault] Chat: None [null]")
-    // vault.admin defaults to op, and Steve is not one.
-    let refused = rt.dispatch("Steve", "vault-info", online.view_of())
-    assert(refused.0.len() == 1u64 && refused.0[0u64].target == "Steve" && refused.0[0u64].text.contains("do not have permission"))
-    let _ticked = rt.tick(online.view_of())
-}
-
-test "a_real_plugin_enables_and_runs_its_command_on_the_blood_vm" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
-        let home: str = std.sys.Env.var("HOME") ?? ""
-        let paper: str = std.sys.Env.var("MC_PAPER_1211_DIR") ?? std.path.join(home, ".mmt/mc-hyper/paper/1.21.1")
-        // Fails here without the Paper folder: run `bun tools/fetch-paper.ts`.
-        let _installed = std.sys.Fs.read(std.path.join(paper, "plugins/Vault.jar"))?
-        let tmp = std.r#test.TempDir.with_prefix("mchyper-plugin-")?
-        let server: str = tmp.path().clone()
-        let outcome: Option<()> = try run_vault(paper, server)
-        tmp.close()?
-        assert(outcome.is_some())
-    }
-}
-
 test "saving_entities_keeps_what_an_unloaded_chunk_already_holds" {
     provide { std.sys.Host } {
     provide { std.sys.MemFs } {

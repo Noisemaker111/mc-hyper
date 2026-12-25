@@ -3,7 +3,7 @@
 MC Hyper is a Minecraft: Java Edition **server** written in [Blood](https://github.com/anomalyco/blood). The goal is to drop it onto an existing Vanilla, modded or plugin server folder, run the same unmodified JARs, configs and worlds faster with no JVM, and leave the world readable by stock Minecraft.
 
 > [!IMPORTANT]
-> **Early work. No modpack and no published plugin is playable yet, and no graphical Minecraft client has joined it.**
+> **Early work. No modpack or plugin server is playable yet, and no graphical Minecraft client has joined it.**
 
 ## The repositories
 
@@ -20,8 +20,8 @@ Live progress and every open gap are in **[scoreboard.md](scoreboard.md)**, the 
 | For a player | State |
 | --- | --- |
 | **Works with a stock client** | Nothing yet. No graphical client has been run against this server |
-| **Works in headless tests only** | A NeoForge 1.21.1 server with one to sixteen of ATM10's mods on `blood-jvm`: starts in 4 to 6 minutes, ticks at 20 TPS idle with up to four mods (much slower while a player joins), takes a protocol bot and stops cleanly; Serving and saving a Vanilla 1.21.1 world (stock server reads the players back); containers, crafting, anvil, enchanting, brewing, books and cartography compared with stock; releases 1.8.9 to 26.4.1 joining one port as bots, trading with villagers ([blood-refract](blood-refract/README.md)); a small test plugin answering its command. The unmodified 1.21.1 `server.jar` on `blood-jvm` opens its port and starts loading its world, but has never printed `Done` or answered a ping |
-| **Not working or not built** | A full modpack (ATM10 cut to sixteen mods ticks in a headless run; no Fabric or Forge pack reaches a server tick), published plugin commands, structures from Mojang templates on the live server, stock-client parity, any gameplay speed comparison |
+| **Works in headless tests only** | A NeoForge 1.21.1 server with one to sixteen of ATM10's mods on `blood-jvm`: starts in 4 to 6 minutes, ticks at 20 TPS idle with up to four mods (much slower while a player joins), takes a protocol bot and stops cleanly; Serving and saving a Vanilla 1.21.1 world (stock server reads the players back); containers, crafting, anvil, enchanting, brewing, books and cartography compared with stock; releases 1.8.9 to 26.4.1 joining one port as bots, trading with villagers ([blood-refract](blood-refract/README.md)); the published Vault plugin enabling and answering `vault-info` like Paper. The unmodified 1.21.1 `server.jar` on `blood-jvm` opens its port and starts loading its world, but has never printed `Done` or answered a ping |
+| **Not working or not built** | A full modpack (ATM10 cut to sixteen mods ticks in a headless run; no Fabric or Forge pack reaches a server tick), plugin events and most of the plugin API, structures from Mojang templates on the live server, stock-client parity, any gameplay speed comparison |
 
 ## Layout
 

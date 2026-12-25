@@ -27,34 +27,18 @@ A book and quill is written and signed (`edit_book`), a written book opens when 
 
 ### Plugins
 
-Real `plugin.yml` / `paper-plugin.yml` are read and ordered by dependencies, and each plugin's `onEnable` runs on the pure-Blood JVM (`blood-jvm`), with JDK classes from the installed JDK's `jmods/` and the folder's `libraries/`. Commands call the plugin's `onCommand` from chat and RCON. `/plugins` shows what happened to each.
+Plugins run on the **real Paper API and server jars** in the folder's `libraries/` and `versions/`, so the folder has to be a Paper 1.21.1 server that has been started once (a folder without the Paper API says so and runs no plugin). Only the running-server side is MC Hyper's (`bukkit-host/`): the server, players, console, scheduler, commands and permissions. `plugin.yml` is read by Paper's own classes, each plugin's `onEnable` runs on the pure-Blood JVM (`blood-jvm`) with JDK classes from an installed JDK 21's `jmods/`, and commands run from chat and RCON. `/plugins` shows what happened to each.
 
-The Bukkit API it offers is small (`bukkit-host/java`): `JavaPlugin`, logger, data folder, commands with permissions and `ops.json`, `sendMessage`, online players. There are no config files, scheduler, `ChatColor`, worlds, inventories or delivered events, and the VM does not call an object's own `toString()` when joining strings, so most plugins do not work yet. It needs an installed JDK.
+Not built: events are not delivered, `onDisable` does not run at stop, and there are no worlds, blocks, entities or inventories. A server call MC Hyper has not built throws `UnsupportedOperationException` and logs `[severe/MC Hyper] not implemented: <Class.method>`, so the log names what a plugin needs.
 
-Tried with 19 tiny published Paper plugins and 7 popular ones. **No published plugin's command completes yet.**
+The published Vault 1.7.3 is the one plugin tried on this host: it enables, and `vault-info` answers as on Paper. Check it against the built server:
 
-| Plugin | Result |
-|---|---|
-| CoinFlip, SimplePing, PingStats, AXPortableBlocks, JustHeal, HealPlugin, IHateWater | `onEnable` runs; commands or event behaviour need scheduler, player, world or event APIs that are missing |
-| EssentialsX 2.22.1 | stopped at `Logger.setParent` when the VM had a stand-in logger; `java.util.logging` is the JDK's own now and this has not been retried. EssentialsXSpawn depends on it |
-| LuckPerms 5.5.95 | its jar-in-jar loader |
-| Chunky 1.4.40 | `JavaPlugin.getConfig` |
-| FancyNpcs, FancyHolograms | `Iterator.remove` missing in the VM |
-| ViaVersion | `putfield on non-instance` in the VM |
+```sh
+bun tools/fetch-paper.ts                                  # Paper 1.21.1 and Vault, once
+JAVA_HOME=<jdk 21> bun tools/plugin-check.ts              # start the server, run vault-info
+```
 
-The other tiny ones stop at `saveDefaultConfig`/`getConfig`, Adventure or Paper classes, or a missing Kotlin runtime.
-
-A plugin compiled against the host API enables and answers its command (`drop_in_tests.blood`). Regenerate `mc-proto/bukkit_host_classes.blood` after editing the Java with `bun blood-server/bukkit-host/generate.ts`.
-
-### Mod compilation
-
-Each jar (nested jars included) is split into native units of at most 4 MB of classfiles. Units are built one at a time and cached in `<cache>/<key>/`, so memory follows the unit size, not the pack size, and an interrupted run resumes. Up to 16 MB of pending classes builds during boot; more than that starts a low-priority background `mchyper-blood --compile-mods` (log in `<cache>/compile.log`) and the server starts with the units it has. Units with hooks or entrypoints load at boot (every unit if there are at most 8), others on first use. A unit whose compiler was killed is recorded as failed and not retried until its directory is deleted. To compile a pack ahead of time: `blood-mod-aot compile-pack <mods-dir> --cache <dir>`.
-
-ATM10 8.7 (468 JARs, 539 units) used to run out of memory at 27 GB. On Linux build host, capped at 2 GB, the server is now ready in about 20 seconds, peaks near 430 MB with its background compiler just started, and a protocol bot joins and walks the existing world, which stays unchanged. The largest unit measured so far peaked near 1.9 GB while compiling. **The whole pack has not finished compiling, no ATM10 native code has been run in a world, and modpack gameplay does not work.**
-
-### Not generated yet
-
-The live server does not load Mojang's structure templates, so **Trial Chambers do not generate**, although `/locate structure trial_chamber` still names a position. `blood-worldgen` assembles them when run on its own.
+Regenerate `mc-proto/bukkit_host_classes.blood` after editing the Java with `bun blood-server/bukkit-host/generate.ts`.
 
 ## Workspace Layout
 
@@ -99,7 +83,7 @@ The live server does not load Mojang's structure templates, so **Trial Chambers 
   - `dimensions.blood` — multi-dimension storage (`DimWorld` for Nether `DIM-1/region/*.mca` and The End `DIM1/region/*.mca`), Obsidian Nether Portal frame detection & `flint_and_steel` ignition, `1:8` Overworld↔Nether coordinate scaling & safe arrival portal generation, 12-frame End Portal `ender_eye` activation & iconic `5x5` obsidian arrival platform at `(100, 48, 0)`, `/dim <overworld|nether|end>`, and clean zero-disconnect Protocol 767 `Respawn (0x47)` + `GameEvent (13)` + `ChunkBatch` transitions.
   - `world_host.blood` — owns DPOR-verified `mc_world.WorldRegions` buckets, O(1) `ChunkPos` index, real `level.dat`, `entities/r.*.mca`, and `block_entities` hydration on boot and dynamic chunk loads (`ensure_chunk_loaded`), `BlockTickScheduler`, `BlockEntityStore`, clean unviewed chunk unloading (`unload_unviewed_clean_chunks`), real 3D chunk block collision probing (`probe_mob_terrain`), lazy-invalidated cached zlib-framed `ChunkData` packets, `@derive(std.SoA)` `mc_tick.MobPool` + zero-alloc SIMD AOI scratch, `ItemDropPool`, world time/weather state, and 20-tick rolling MSPT/TPS telemetry.
   - `session.blood` — per-connection 1.21.1 state machine with `KnownPacks` negotiation, `ChunkBatchStart`/`ChunkBatchFinished` + `ChunkBatchReceived` (`0x08`) pacing, `ConfirmTeleport` (`0x00`), `KeepAlive` (`0x18`), `ClientTickEnd` (`0x09`), `ContainerClick` (`0x0E`) & `ContainerClose` (`0x0F`) 2×2/3×3 crafting, right-click `crafting_table` `OpenScreen` (`0x33`), timed survival digging (`PlayerAction 0x24`), player/mob AABB placement checks, dynamic chunk streaming, chat & slash commands, smooth `SetTime` progression, and real block-colliding SoA mob AI + O(1) bitset-diffed SIMD AOI broadcasting.
-  - `drop_in.blood`, `plugins.blood`, `plugin_vm.blood` & `playerdata.blood` — existing-server-folder discovery and safety checks (`--pack`), Bukkit/Spigot/Paper plugin discovery, ordering and execution, and vanilla `playerdata` load/save (`drop_in_tests.blood`). `item_ids_1211.blood` is the real 1.21.1 item registry.
+  - `drop_in.blood`, `plugins.blood`, `plugin_vm.blood` & `playerdata.blood` — existing-server-folder discovery and safety checks (`--pack`), plugin discovery, ordering and execution on the real Paper jars (`tools/plugin-check.ts`), and vanilla `playerdata` load/save (`drop_in_tests.blood`). `item_ids_1211.blood` is the real 1.21.1 item registry.
   - `server.blood` — non-blocking 20 TPS TCP event loop on `std.sys.Poll` + `std.sys.Signals` with `EINTR` retry and graceful linear handle cleanup.
   - `proto_tests.blood` — pure-Blood unit & multiplayer integration tests covering streaming across regions, gameplay loop, hotbar/craft/drops, persistence, and SoA mob AOI.
 - `app/` (`package mchyper_blood`, binary entry `mchyper_blood.main`) — unified `mchyper-blood` server binary (`--host`, `--port`, `--rcon-port`, `--rcon-password`, `--radius`, `--compress`, `--max-players`, `--seed`, `--motd`, `--pack <server dir>`, `--write-world`, `--world <dir>`, `--mods-dir <dir>`, `--aot-cache <dir>`, `--target-jar <jar>`, `--autosave-ticks <n>`, `--mobs <n>`, `--mob-spread <r>`). Supports real `.mca` world loading via `blood-anvil`, live Zero-JVM modpack weaving/AOT execution (`blood-mixin` + `blood-mod-aot` + `blood-jvm`), dynamic exploration streaming, `/save-all`, periodic autosave, live RCON `/stop`, and atomic `SIGTERM` flush.
