@@ -424,9 +424,10 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     true
 }
 
-/// Steps survival player hurt cooldowns, natural hunger regeneration, and hostile mob-vs-player attacks.
-pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    // 1. Player hurt cooldowns & survival hunger regen
+/// How long yet a player just hurt, or whose shield was knocked down, stays so.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.tick
+pub fn step_hurt_cooldowns(mut slots: Vec<SessionSlot>) {
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play {
             continue
@@ -436,6 +437,10 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         }
         if slots[si].conn.shield_cooldown > 0 { slots[si].conn.shield_cooldown -= 1 }
     }
+}
+
+/// Hunger, fire and surroundings of every player and mob.
+pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     step_hunger(mut slots, host)
     step_burning(mut slots, host)
     step_environment(mut slots, host)
@@ -443,15 +448,19 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     step_mob_effects(mut slots, mut host)
     step_mob_environment(mut slots, mut host)
     step_mob_life(mut slots, mut host)
+}
 
-    // 2. Hostile mob-vs-player melee & creeper explosion attacks
+/// Monsters strike whoever is in reach from where they stand, before they take their next step.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.checkAndPerformAttack
+pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let n_mobs: u64 = host.mobs.len()
     if n_mobs == 0u64 {
         return
     }
     for mi in 0u64..n_mobs {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.hostile[mi] == 0u8 || mv.engaged[mi] != mc_tick.MOB_HUNTING || mv.attack_cooldown[mi] > 0u8 {
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.hostile[mi] == 0u8 || mv.engaged[mi] < mc_tick.MOB_HUNTING || mv.attack_cooldown[mi] > 0u8 {
             continue
         }
         let mx: f64 = mv.x[mi]

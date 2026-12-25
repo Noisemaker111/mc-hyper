@@ -1,6 +1,5 @@
 /// Carries every mob where its mind and its knocks send it, box against box among the real blocks,
 /// and keeps bodies from standing in one another.
-/// Not built: a mob in the air steers as well as on the ground.
 namespace mc_proto
 
 /// @derived net/minecraft/world/entity/LivingEntity.getJumpPower
@@ -9,6 +8,29 @@ priv const MOB_LEAP: f64 = 0.41999998688697815
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.travel
 priv const RESTING_FALL: f64 = (0.0 - 0.08) * 0.9800000190734863
+
+/// How much of a mob's own way counts in a tick, and how well it steers off the ground.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+priv const WILL: f64 = 0.9800000190734863
+/// @derived net/minecraft/world/entity/LivingEntity.getFlyingSpeed
+priv const OFF_GROUND_GRIP: f64 = 0.019999999552965164
+
+/// How fast the mob in slot `mi` is by nature and by what it carries.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getSpeed
+fn walking_speed(mut host: WorldHost, mi: u64) -> f64 {
+    let mv = host.mobs.mobs.view_of_mut()
+    if mv.own_speed[mi] == 0.0f32 {
+        mv.own_speed[mi] = row_number((attribute_row(LIVING_ATTRIBUTES_1211, mc_tick.mob_kind_name(mv.kind[mi])) ?? "0.7 20 0").split(" ")[0]).to_f32()
+    }
+    mv.own_speed[mi].to_f64() * mv.speed_scale[mi].to_f64()
+}
+
+/// The pace a mob settles at on plain ground, in blocks a tick, going `pace` times its own speed.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.travel
+fn settled_pace(speed: f64, pace: f64) -> f64 { speed * pace * speed * pace * WILL / 0.454 }
 
 /// What each of two overlapping bodies gets from a push.
 ///
@@ -29,11 +51,22 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
         let feet: mc_world.BlockPos = falling_place(x, y, z)
         if host.chunk_index.lookup(feet.chunk_pos()).is_none() { continue }
         let kind: u8 = mv.kind[mi]
-        let steers: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_STEERS != 0u8
+        let steers: bool = mv.way_x[mi] != 0.0 || mv.way_z[mi] != 0.0
         let grounded: bool = mv.on_ground[mi] != 0u8
-        let wet: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+        // One that has just come into the world has not felt the water yet.
+        let wet: bool = (if mv.lived[mi] == 1u32 { water_about(host, x, y, z) } else { mv.wall_flags[mi] }) & mc_tick.WALL_FLAG_IN_WATER != 0u8
         let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
         for axis in 0u64..3u64 { if std.f64.abs(v[axis]) < 0.003 { v[axis] = 0.0 } }
+        let under: u16 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
+        if steers {
+            let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
+            let speed: f64 = walking_speed(mut host, mi)
+            let pace: f64 = std.f64.sqrt(way_x * way_x + way_z * way_z)
+            let slick: f64 = ground_friction(under)
+            let grip: f64 = if grounded && !wet { speed * pace * (0.21600002 / (slick * slick * slick)) } else { OFF_GROUND_GRIP }
+            v[0u64] += way_x * speed * WILL * grip
+            v[2u64] += way_z * speed * WILL * grip
+        }
         let way: [f64; 3] = v
         let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
         let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, way, grounded)
@@ -49,19 +82,14 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
         }
         let bumped: bool = std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 || std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5
         let lands: bool = got[1u64] != way[1u64] && way[1u64] < 0.0
-        let under: u16 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
         let flags: u8 = 0u8
-        if !steers {
-            if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
-            if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
-        }
+        if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
+        if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
         if got[1u64] != way[1u64] { v[1u64] = if lands { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
         let inside: u16 = peek(host, DIM_OVERWORLD, feet)
         let keep: f64 = if wet { 0.800000011920929 } else if mc_world.is_lava_state(inside) { 0.5 } else if grounded { ground_friction(under) * 0.91 } else { 0.91 }
-        if !steers {
-            v[0u64] *= keep
-            v[2u64] *= keep
-        }
+        v[0u64] *= keep
+        v[2u64] *= keep
         v[1u64] = if wet { v[1u64] * 0.800000011920929 - 0.005 } else if mc_world.is_lava_state(inside) { v[1u64] * 0.5 - 0.02 } else { (v[1u64] - 0.08) * 0.9800000190734863 }
         // Wings slow a hen's or a parrot's fall.
         if !lands && v[1u64] < 0.0 && !wet && (kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_PARROT) { v[1u64] *= 0.6 }
@@ -75,7 +103,6 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
             }
         }
         let (nx, ny, nz): (f64, f64, f64) = (x + got[0u64], y + got[1u64], z + got[2u64])
-        if steers { flags |= mc_tick.WALL_FLAG_STEERS }
         flags |= water_about(host, nx, ny, nz)
         let mv_set = host.mobs.mobs.view_of_mut()
         if grounded || wet { mv_set.walked[mi] += (0.6 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64])).to_f32() }
@@ -126,22 +153,73 @@ priv struct Shoved {
     tall: f64
 }
 
+/// What each of two bodies this far apart gets when one pushes the other; nothing for two in the
+/// very same place.
+///
+/// @derived net/minecraft/world/entity/Entity.push
+priv fn shove_apart(dx: f64, dz: f64) -> Option<(f64, f64)> {
+    let far: f64 = std.num.max(abs_f64(dx), abs_f64(dz))
+    if far < 0.009999999776482582 { return .None }
+    let root: f64 = std.f64.sqrt(far)
+    let push: f64 = JOSTLE / root * std.num.min(1.0 / root, 1.0)
+    .Some((dx * push, dz * push))
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.isPushable
+priv fn pushable_mob(host: WorldHost, mi: u64) -> Option<Shoved> {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return .None }
+    .Some(Shoved { at: mi, player: false, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], half: mob_width(mv.kind[mi]) / 2.0, tall: mob_height(mv.kind[mi]) })
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.isPushable
+priv fn pushable_player(slots: [SessionSlot], si: u64, dim: u8) -> Option<Shoved> {
+    let c = slots[si].conn
+    if !slots[si].active || c.phase != ConnPhase.Play || c.dimension != dim || c.game_mode == 3 || c.is_dead { return .None }
+    .Some(Shoved { at: si, player: true, x: c.x, y: c.y, z: c.z, half: 0.3, tall: if c.sneaking { 1.5 } else { 1.8 } })
+}
+
+/// The player in slot `si` pushes whoever is where their speed has just taken them.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.pushEntities
+pub fn player_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, went: [f64; 3]) {
+    let dim: u8 = slots[si].conn.dimension
+    let .Some(me) = pushable_player(slots.view_of(), si, dim) else { return }
+    me.x += went[0u64]
+    me.y += went[1u64]
+    me.z += went[2u64]
+    let others: Vec<Shoved> = []
+    if dim == DIM_OVERWORLD {
+        for mi in 0u64..host.mobs.len() {
+            let mv = host.mobs.mobs.view_of()
+            // No body is wider than sixteen blocks.
+            if abs_f64(mv.x[mi] - me.x) > 9.0 || abs_f64(mv.z[mi] - me.z) > 9.0 { continue }
+            if pushable_mob(host, mi) is .Some(b) { others.push(b) }
+        }
+    }
+    for oi in 0u64..slots.len() {
+        if oi != si && pushable_player(slots.view_of(), oi, dim) is .Some(b) { others.push(b) }
+    }
+    for b in others.view_of() {
+        let (dx, dz): (f64, f64) = (b.x - me.x, b.z - me.z)
+        if abs_f64(dx) >= me.half + b.half || abs_f64(dz) >= me.half + b.half || me.y >= b.y + b.tall || b.y >= me.y + me.tall { continue }
+        let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
+        pushed(mut slots, mut host, me, 0.0 - px, 0.0 - pz)
+        pushed(mut slots, mut host, b, px, pz)
+    }
+}
+
 /// Bodies that overlap push each other apart; too many in one place hurt.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.pushEntities
-/// @derived net/minecraft/server/level/ServerPlayer.pushEntities
 pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let bodies: Vec<Shoved> = []
     for mi in 0u64..host.mobs.len() {
-        let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { continue }
-        bodies.push(Shoved { at: mi, player: false, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], half: mob_width(mv.kind[mi]) / 2.0, tall: mob_height(mv.kind[mi]) })
+        if pushable_mob(host, mi) is .Some(b) { bodies.push(b) }
     }
     if bodies.is_empty() { return }
     for si in 0u64..slots.len() {
-        let c = slots[si].conn
-        if !slots[si].active || c.phase != ConnPhase.Play || c.dimension != DIM_OVERWORLD || c.game_mode == 3 || c.is_dead { continue }
-        bodies.push(Shoved { at: si, player: true, x: c.x, y: c.y, z: c.z, half: 0.3, tall: if c.sneaking { 1.5 } else { 1.8 } })
+        if pushable_player(slots.view_of(), si, DIM_OVERWORLD) is .Some(b) { bodies.push(b) }
     }
     // From west to east: the place in 1/256 blocks above, the body's number below.
     let order: Vec<u64> = Vec.with_capacity<u64>(bodies.len())
@@ -161,13 +239,11 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if a.player && b.player || abs_f64(dx) >= a.half + b.half || abs_f64(dz) >= a.half + b.half || a.y >= b.y + b.tall || b.y >= a.y + a.tall { continue }
             crowds[i] += 1
             crowds[j] += 1
-            let far: f64 = std.num.max(abs_f64(dx), abs_f64(dz))
-            if far < 0.009999999776482582 { continue }
-            let root: f64 = std.f64.sqrt(far)
-            // Every mob pushes once a tick, so two mobs push each other twice; a player pushes nobody.
-            let push: f64 = JOSTLE * (if a.player || b.player { 1.0 } else { 2.0 }) / root * std.num.min(1.0 / root, 1.0)
-            pushed(mut slots, mut host, a, 0.0 - dx * push, 0.0 - dz * push)
-            pushed(mut slots, mut host, b, dx * push, dz * push)
+            let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
+            // Every mob pushes once a tick, so two mobs push each other twice; a player's own push is `player_shoves`.
+            let times: f64 = if a.player || b.player { 1.0 } else { 2.0 }
+            pushed(mut slots, mut host, a, 0.0 - px * times, 0.0 - pz * times)
+            pushed(mut slots, mut host, b, px * times, pz * times)
         }
     }
     let most: i32 = host.rules.number("maxEntityCramming").to_i64().to_i32()
@@ -181,7 +257,7 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
 }
 
-/// One body gives way. A mob on a stroll keeps its line.
+/// One body gives way.
 ///
 /// @derived net/minecraft/world/entity/Entity.push
 priv fn pushed(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Shoved, vx: f64, vz: f64) {
@@ -192,7 +268,6 @@ priv fn pushed(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Shoved, vx: 
         return
     }
     let mv = host.mobs.mobs.view_of_mut()
-    if mv.ai_timer[b.at] > 0u16 { return }
     mv.vx[b.at] += vx
     mv.vz[b.at] += vz
     if b.at < host.mech.mob_seen.len() { host.mech.mob_seen[b.at].impulse = true }

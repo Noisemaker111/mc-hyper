@@ -32,7 +32,7 @@ The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed w
 A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score.
 
 - **Hyper MC drop-in:** no verified score yet
-- **Hyper MC server:** 871 of 931 recorded features match (2026-12-25; `bun truth-pack/server/score.ts` prints it in seconds). The same server scored 1418 of 1424 before the [truth pack](truth-pack/README.md) was made exact and rid of padding. Vanilla 1.21.1 only: the pack is [still too small](truth-pack/README.md#what-is-missing)
+- **Hyper MC server:** 881 of 931 recorded features match (2026-12-25; `bun truth-pack/server/score.ts` prints it in seconds). The same server scored 1418 of 1424 before the [truth pack](truth-pack/README.md) was made exact and rid of padding. Vanilla 1.21.1 only: the pack is [still too small](truth-pack/README.md#what-is-missing)
 - **Hyper MC door two:** no locked scorer yet ([door-two](door-two/README.md))
 - **Hyper MC client:** no verified score yet
 

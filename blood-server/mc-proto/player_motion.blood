@@ -101,17 +101,23 @@ pub fn look_at_players(mut slots: Vec<SessionSlot>) {
     }
 }
 
-/// One tick of every player's speed among the blocks. Where they are stays the client's word.
+/// One tick of every player's speed among the blocks, and of the shove they give whoever is where
+/// it takes them. Where they are stays the client's word.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.tick
-pub fn step_player_speeds(mut slots: Vec<SessionSlot>, host: WorldHost) {
+pub fn step_player_speeds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.phase == ConnPhase.Play { travel(mut slots[si].conn, host) }
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        let went: [f64; 3] = travel(mut slots[si].conn, host)
+        player_shoves(mut slots, mut host, si, went)
     }
 }
 
+/// Changes the player's speed and says how far it took them.
+///
 /// @derived net/minecraft/world/entity/LivingEntity.travel
-priv fn travel(mut conn: ConnState, host: WorldHost) {
+priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
+    let went: [f64; 3] = conn.speed
     let v: [f64; 3] = conn.speed
     for axis in 0u64..3u64 { if std.f64.abs(v[axis]) < 0.003 { v[axis] = 0.0 } }
     let feet: mc_world.BlockPos = falling_place(conn.x, conn.y, conn.z)
@@ -136,8 +142,12 @@ priv fn travel(mut conn: ConnState, host: WorldHost) {
         let way: [f64; 3] = v
         let web: str = worldgen.state_id_to_block_name_1211(inside)
         let caught: bool = !flies && (web == "minecraft:cobweb" || web == "minecraft:powder_snow" || web == "minecraft:sweet_berry_bush")
-        if caught { v = [0.0; 3] } else {
+        if caught {
+            v = [0.0; 3]
+            went = v
+        } else {
             let got: [f64; 3] = moved_among(host, conn.dimension, player_box(conn), way, grounded)
+            went = got
             conn.on_ground = got[1u64] != way[1u64] && way[1u64] < 0.0
             if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
             if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
@@ -161,6 +171,7 @@ priv fn travel(mut conn: ConnState, host: WorldHost) {
     }
     if flies { v[1u64] = before * 0.6 }
     conn.speed = v
+    went
 }
 
 /// Wings: gravity turns into speed along the gaze.

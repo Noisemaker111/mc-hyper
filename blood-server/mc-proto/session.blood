@@ -1085,7 +1085,7 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
 /// What every mob makes up its mind to and where that takes it, once clients have been told how it was.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickNonPassenger
-priv fn think_and_move(slots: [SessionSlot], mut host: WorldHost) {
+priv fn think_and_move(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     // Stock mobs never target a creative, spectating or dead player.
     let tx: Vec<f64> = []
     let ty: Vec<f64> = []
@@ -1105,9 +1105,10 @@ priv fn think_and_move(slots: [SessionSlot], mut host: WorldHost) {
             host.seed,
             true,
         )
-        let moved: u64 = move_mobs(mut host)
+        strike_from_mobs(mut slots, mut host)
         start_strolls(mut host)
-        step_gazes(slots, mut host)
+        let moved: u64 = move_mobs(mut host)
+        step_gazes(slots.view_of(), mut host)
         moved
     } else {
         0u64
@@ -1147,7 +1148,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     let n_play: u64 = play_indices.len()
 
     if n_play == 0u64 {
-        think_and_move(slots.view_of(), mut host)
+        think_and_move(mut slots, mut host)
         host.metrics.last_mob_visible_pairs = 0u64
         return 0u64
     }
@@ -1306,7 +1307,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
         }
     }
 
-    think_and_move(slots.view_of(), mut host)
+    think_and_move(mut slots, mut host)
     vis_pairs
 }
 
@@ -1336,6 +1337,7 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     step_moving_pieces(mut host)
     step_mechanical_entities(mut slots, mut host)
     step_end_dragon_tick(mut slots, mut host)
+    step_hurt_cooldowns(mut slots)
     let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
     step_combat_and_hunger(mut slots, mut host)
     step_sleep(mut slots, mut host)
@@ -1365,11 +1367,12 @@ pub fn step_server_tick(
     } else {
         // `/tick freeze` stops the world, not the players, and what is made meanwhile still shows.
         step_portal_cooldowns(mut slots, mut host)
+        step_hurt_cooldowns(mut slots)
         let _seen: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
         step_combat_and_hunger(mut slots, mut host)
     }
 
-    step_player_speeds(mut slots, host)
+    step_player_speeds(mut slots, mut host)
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_advancements(mut slots, mut host)
     step_player_looks(mut slots, host.books)
