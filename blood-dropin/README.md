@@ -16,6 +16,10 @@ cd blood-dropin && blood check dropin_tests.blood && blood test   # check first:
 bun agent/build.ts bench LIBRARIES REGION                         # against the real game's classes and a saved .mca
 ```
 
+## Windows library
+
+`bun agent/build.ts` on Linux also cross-builds `mchyper.dll` (`blood build dropin --emit cdylib --target x86_64-pc-windows-msvc`). Blood 0.0.19 compiles and links it with `lld-link`, but the import libraries are not Blood's: Microsoft's C runtime comes from the cargo-xwin cache (`cargo-xwin cache xwin --xwin-arch x86_64`, once per machine) and `kernel32`, `ws2_32`, `synchronization`, `bcrypt` from there or from mingw-w64. A missing one fails the build by name. The DLL needs `VCRUNTIME140.dll`, which the JDK ships. The unit tests pass with it on Windows Temurin 21 under Wine (36 of 36); it has not run on real Windows.
+
 NBT parsing and writing have no kernel here: the game's tags must stay Java objects, so that family is Java glue ([agent/README.md](../agent/README.md#replaced-families)).
 
 Ore veins and event dispatch have no kernel here ([why](../agent/README.md#replaced-families)).

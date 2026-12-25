@@ -1,6 +1,6 @@
 // Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
 import { $ } from "bun";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { cpus, homedir, loadavg } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -54,12 +54,39 @@ function fresh(dir: string) {
   mkdirSync(dir, { recursive: true });
 }
 
-/** The Blood engine library (blood-dropin/), compiled for x86-64-v3 Linux. It goes inside the jar, so the drop-in is one file. */
-async function engine(): Promise<string> {
-  const lib = join(out, "libmchyper.so");
+/**
+ * The folder of import libraries lld-link needs to make a Windows DLL on Linux: Microsoft's C runtime from the cargo-xwin cache,
+ * and Windows' own system libraries from that cache or mingw-w64. On Windows itself the MSVC environment already provides LIB.
+ */
+function windowsLibs(): string {
+  const sdk = join(homedir(), ".cache", "cargo-xwin", "xwin");
+  const ms = ["crt/lib/x86_64", "sdk/lib/um/x86_64", "sdk/lib/ucrt/x86_64", "unpack/ucrt.msi/lib/ucrt/x64", "unpack/Win11SDK_10.0.26100_store_libs.msi/lib/um/x64"].map((d) => join(sdk, d));
+  const dir = join(out, "winlib");
+  fresh(dir);
+  const missing: string[] = [];
+  const add = (name: string, extra: string[] = []) => {
+    const found = [...ms.map((d) => join(d, `${name}.lib`)), ...extra].find((p) => existsSync(p));
+    if (found) symlinkSync(found, join(dir, `${name}.lib`));
+    else missing.push(`${name}.lib`);
+  };
+  for (const n of ["msvcrt", "vcruntime", "ucrt", "oldnames", "legacy_stdio_definitions", "legacy_stdio_wide_specifiers"]) add(n);
+  for (const n of ["kernel32", "bcrypt", "ws2_32", "synchronization"]) add(n, [`/usr/x86_64-w64-mingw32/lib/lib${n}.a`]);
+  if (missing.length) throw new Error(`cannot build the Windows library, missing ${missing.join(", ")}. Get Microsoft's with \`cargo-xwin cache xwin --xwin-arch x86_64\` and Windows' with the mingw-w64 package.`);
+  return dir;
+}
+
+/** The Blood engine library (blood-dropin/) for x86-64-v3 Linux and Windows. Both go inside the jar, so the drop-in is one file. */
+async function engine(): Promise<{ linux: string; windows: string }> {
+  const linux = join(out, "libmchyper.so"), windows = join(out, "mchyper.dll");
   const blood = Bun.which("blood") ?? join(homedir(), ".blood", "bin", "blood");
-  await $`${blood} --db ${join(root, ".runs", "dropin-db")} build dropin --release --emit cdylib -o ${lib}`.cwd(join(root, "blood-dropin"));
-  return lib;
+  const onWindows = process.platform === "win32";
+  const env = onWindows ? process.env : { ...process.env, LIB: windowsLibs() };
+  const src = join(root, "blood-dropin");
+  await Promise.all([
+    $`${blood} --db ${join(root, ".runs", "dropin-db")} build dropin --release --emit cdylib -o ${linux}`.cwd(src),
+    $`${blood} --db ${join(root, ".runs", "dropin-win-db")} build dropin --release --emit cdylib --target x86_64-pc-windows-msvc -o ${windows}`.env(env).cwd(src),
+  ]);
+  return { linux, windows };
 }
 
 async function build(): Promise<string> {
@@ -76,7 +103,7 @@ async function build(): Promise<string> {
   await $`${javac} -encoding UTF-8 -d ${tools} -cp ${asm}:${commons} ${join(agent, "tools", "Pack.java")}`;
   const jar = join(out, "mc-hyper-engine.jar");
   const lib = await engine();
-  await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${join(agent, "src", "main", "resources")} ${lib} ${asm} ${tree}`;
+  await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${join(agent, "src", "main", "resources")} ${lib.linux} ${lib.windows} ${asm} ${tree}`;
   await dropin(jar);
   return jar;
 }
@@ -90,7 +117,7 @@ async function dropin(engineJar: string): Promise<string> {
   await $`${javac} --release 8 -Xlint:-options -nowarn -d ${stubs} ${javaFiles(join(src, "stubs"))}`;
   // Boot runs on Java 8 as a -javaagent; the doors that start themselves need Java 16's Unix sockets.
   await $`${javac} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${classes} -cp ${stubs} ${join(src, "launch", "mchyper", "launch", "Boot.java")}`;
-  await $`${javac} --release 17 -encoding UTF-8 -nowarn -d ${classes} -cp ${classes}:${stubs} ${["Attach", "FabricStart", "ModLauncherStart"].map((c) => join(src, "launch", "mchyper", "launch", `${c}.java`))}`;
+  await $`${javac} --release 17 -encoding UTF-8 -nowarn -d ${classes} -cp ${classes}:${stubs} ${["Attach", "AttachFrom", "FabricStart", "ModLauncherStart"].map((c) => join(src, "launch", "mchyper", "launch", `${c}.java`))}`;
   cpSync(join(src, "launch-resources"), classes, { recursive: true });
   copyFileSync(engineJar, join(classes, "mc-hyper-engine.jar"));
   const mf = join(out, "mc-hyper.mf");

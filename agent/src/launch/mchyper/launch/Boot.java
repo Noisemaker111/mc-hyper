@@ -21,6 +21,7 @@ public final class Boot {
     private static void boot(String args, Instrumentation inst) {
         if (System.getProperty(RUNNING) != null) return;
         try {
+            if (System.getProperty("os.name").startsWith("Windows")) sweep();
             File jar = File.createTempFile("mc-hyper-engine-", ".jar");
             jar.deleteOnExit();
             InputStream in = Boot.class.getResourceAsStream("/mc-hyper-engine.jar");
@@ -34,6 +35,16 @@ public final class Boot {
             Throwable why = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
             System.err.println("[mc-hyper] NOT RUNNING, the game runs at stock speed: " + why);
             why.printStackTrace();
+        }
+    }
+
+    /** Windows keeps the jar on the boot class path locked, so deleteOnExit cannot remove it: day-old ones go here instead. */
+    private static void sweep() {
+        File[] old = new File(System.getProperty("java.io.tmpdir")).listFiles();
+        if (old == null) return;
+        for (File f : old) {
+            String n = f.getName();
+            if (n.startsWith("mc-hyper-engine-") && n.endsWith(".jar") && System.currentTimeMillis() - f.lastModified() > 86_400_000L) f.delete();
         }
     }
 

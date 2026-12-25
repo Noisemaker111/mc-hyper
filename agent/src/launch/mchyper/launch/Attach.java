@@ -1,4 +1,4 @@
-// Loads an agent jar into this JVM over HotSpot's own attach socket (the protocol `jcmd` speaks), so no launch argument and no second JVM is needed. Linux, Java 16+.
+// Loads an agent jar into this JVM, so no launch argument is needed. Java 16+. Linux speaks HotSpot's attach socket (the protocol `jcmd` speaks) itself. Windows has no socket: its attach is a named pipe plus a thread injected into the target, which only the JDK's own jdk.attach can do, and a JVM may not use that on itself by default, so a short-lived second JVM does it.
 package mchyper.launch;
 
 import java.io.ByteArrayOutputStream;
@@ -11,6 +11,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 
 final class Attach {
     private Attach() {}
@@ -34,6 +35,10 @@ final class Attach {
 
     static void load(File jar) throws Exception {
         long pid = ProcessHandle.current().pid();
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            fromSecondJvm(pid, jar);
+            return;
+        }
         Path socket = Path.of(System.getProperty("java.io.tmpdir"), ".java_pid" + pid);
         if (!Files.exists(socket)) socket = Path.of("/tmp/.java_pid" + pid);
         if (!Files.exists(socket)) {
@@ -55,6 +60,24 @@ final class Attach {
             while (c.read(b) >= 0) { reply.write(b.array(), 0, b.position()); b.clear(); }
             String r = reply.toString("UTF-8").trim();
             if (!r.startsWith("0")) throw new IllegalStateException("the JVM refused the agent: " + r);
+        }
+    }
+
+    private static void fromSecondJvm(long pid, File jar) throws Exception {
+        Path java = Path.of(System.getProperty("java.home"), "bin", "java.exe");
+        File log = File.createTempFile("mc-hyper-attach-", ".log");
+        try {
+            ProcessBuilder b = new ProcessBuilder(java.toString(), "-Xmx64m", "-cp", jar.getAbsolutePath(), "mchyper.launch.AttachFrom",
+                Long.toString(pid), jar.getAbsolutePath()).redirectErrorStream(true).redirectOutput(log);
+            b.environment().remove("JAVA_TOOL_OPTIONS");
+            Process p = b.start();
+            if (!p.waitFor(60, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                throw new IllegalStateException("the attaching JVM did not finish in 60 s");
+            }
+            if (p.exitValue() != 0) throw new IllegalStateException("the attaching JVM failed: " + Files.readString(log.toPath()).trim());
+        } finally {
+            log.delete();
         }
     }
 }

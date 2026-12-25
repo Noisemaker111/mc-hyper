@@ -4,12 +4,24 @@ The Java half of the drop-in: real Java keeps running the game and every mod, an
 
 **Install:** put `mc-hyper.jar` in `mods/`. It starts itself through ModLauncher (Forge 1.13+, NeoForge) or Fabric's `preLaunch` by loading itself as an agent, and prints `[mc-hyper] started from ...`. When it cannot run it prints `NOT RUNNING` or `ENGINE OFF`.
 
-| Door | State |
-| --- | --- |
-| NeoForge 21.1.268, Java 21, 43 ATM10 mods, `mods/` folder | **Booted once** (2026-12-25): started, patched `ChunkMap`, generated chunks, saved and stopped. No player joined, so no patched call has run in a game yet |
-| Fabric, Quilt, Forge 1.13 to 1.20.1 in `mods/` | written, not run in a real loader |
-| `-javaagent:mc-hyper.jar` | starts on Java 8, 17, 21 and 25; the only way on Java below 16, Forge 1.12 and Paper |
-| Windows, macOS, ARM | no engine library; the game stays stock |
+### What has been run
+
+Headless servers, the jar in `mods/` unless said, no player joined, so no patched call has run in a game yet (2026-12-25).
+
+| Loader | Game | Java | OS | Started | Patches applied |
+| --- | --- | --- | --- | --- | --- |
+| NeoForge 21.1.268, 43 ATM10 mods | 1.21.1 | 21 | Linux x86-64 | yes; saved and stopped | entity tracking (`ChunkMap`) |
+| Fabric Loader 0.20.1, Fabric API, Lithium | 1.21.1 | 21 | Linux x86-64 | yes, `started from Fabric`; reached `Done`, stopped | biome search, chunk compression, NBT streams, entity tracking. No lighting (runtime names are intermediary) |
+| Forge 47.4.32, FerriteCore | 1.20.1 | 17 | Linux x86-64 | yes, `started from ModLauncher`; reached `Done`, stopped | biome search, chunk compression, NBT streams, entity tracking. Lighting stays stock (not the 1.21.1 code it was ported from) |
+| Fabric Loader 0.20.1, Fabric API, Lithium | 1.21.1 | 21 (Windows Temurin) | **Wine 9 on Linux, not real Windows** | yes, `mchyper.dll` loaded and `started from Fabric`; never reached `Done` in 270 s | biome search (partly: the classes loaded by then), chunk compression |
+| Real Windows, any loader | | | | not run | |
+| Quilt, Forge 1.13 to 1.19 | | | | not run | |
+| `-javaagent:mc-hyper.jar`, no loader | | 8, 17, 21, 25 | Linux x86-64 | unit tests only | |
+| macOS, ARM | | | | no engine library; the game stays stock | |
+
+A loader door needs Java 16 or newer; below that, and on Forge 1.12 and Paper, use `-javaagent`. Linux attaches over HotSpot's socket from inside the JVM. Windows has no socket, so the jar starts a short-lived second JVM that attaches back with the JDK's `jdk.attach` module; a runtime without that module prints `NOT RUNNING`.
+
+**Running the Windows jar under Wine** needs two workarounds for Wine gaps (its Java crashes listing network adapters): put `SunMSCAPI` first in the Windows JDK's `conf/security/java.security`, and pass `-Dio.netty.machineId=00:11:22:33:44:55:66:77`.
 
 `-javaagent:mc-hyper.jar[=options]` finds the server's hot code by bytecode structure as classes load, writes what it found to a manifest, and patches only what a rule proved and the shadow check keeps confirming. Anything unsure stays stock.
 
@@ -17,7 +29,7 @@ The Java half of the drop-in: real Java keeps running the game and every mod, an
 
 | command | what |
 | --- | --- |
-| `bun agent/build.ts` | `build/mc-hyper.jar`: loader entry points around `mc-hyper-engine.jar`, which holds the Java 8 class files, shaded ASM 9.11.1, the rules and the Blood library |
+| `bun agent/build.ts` | `build/mc-hyper.jar`: loader entry points around `mc-hyper-engine.jar`, which holds the Java 8 class files, shaded ASM 9.11.1, the rules and the Blood library for Linux and Windows x86-64 (cross-built; [what it needs](../blood-dropin/README.md#windows-library)) |
 | `bun agent/build.ts test` | unit tests on Java 8, 17, 21, 25, each on the JDK-zlib reference backend and on the Blood library |
 | `bun agent/build.ts families LIBRARIES REGION [NAME...]` | each replaced family through the game's own code on fixed real inputs, plain Java against the drop-in jar. Exits 1 when an outcome differs or a family is not faster |
 | `bun agent/build.ts bench LIBRARIES REGION` | Blood kernels against the real game's own classes and the JDK's zlib: mismatches and time |

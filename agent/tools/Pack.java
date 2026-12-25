@@ -40,7 +40,8 @@ public final class Pack {
                 entries.put(resources.relativize(p).toString().replace('\\', '/'), Files.readAllBytes(p));
         }
         entries.put("mchyper/native/linux-x86_64/libmchyper.so", Files.readAllBytes(Paths.get(a[3])));
-        for (int i = 4; i < a.length; i++) try (JarFile lib = new JarFile(a[i])) {
+        entries.put("mchyper/native/windows-x86_64/mchyper.dll", Files.readAllBytes(Paths.get(a[4])));
+        for (int i = 5; i < a.length; i++) try (JarFile lib = new JarFile(a[i])) {
             for (JarEntry e : Collections.list(lib.entries())) {
                 String n = e.getName();
                 if (e.isDirectory() || !n.startsWith(FROM) || !n.endsWith(".class")) continue;

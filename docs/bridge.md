@@ -2,7 +2,7 @@
 
 The library is Blood ([`blood-dropin/`](../blood-dropin/README.md)); the Java side is [`agent/`](../agent/README.md). `Native.java` and `blood-dropin/jni.blood` must declare the same functions. `bun agent/build.ts test` runs the Java suite on the library under Java 8, 17, 21 and 25.
 
-- **Loading:** the library ships inside the jar for Linux x86-64-v3 and is written to a temporary file. `Native.abiVersion()` must equal `Native.ABI` (2). Any other machine, an older CPU or a mismatch leaves the game stock and says so on the console.
+- **Loading:** the library ships inside the jar for Linux (`libmchyper.so`) and Windows (`mchyper.dll`) x86-64-v3 and is written to a temporary file. The CPU is checked first (Linux: `/proc/cpuinfo`; Windows: HotSpot's `UseAVX`, `UseFMA`, `UseBMI2Instructions`). `Native.abiVersion()` must equal `Native.ABI` (2). Any other machine, an older CPU or a mismatch leaves the game stock and says so on the console.
 - **Memory:** every buffer crosses as an address and an element count, which Blood sees as a bounds-checked slice. No Java object crosses and Blood never calls back into the JVM. Addresses are trusted: Java passes only direct buffers it holds. Heap arrays are copied through one direct buffer per thread.
 - **State:** the library keeps none, so there are no handles and any thread may call anything.
 
