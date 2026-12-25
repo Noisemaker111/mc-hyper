@@ -122,3 +122,83 @@ test "class_facts: a class file's names, superclass and foreign writes" {
     b[85] = 9
     assert(class_facts(b) == SEEN | ZIP | WRITES | (18u64 << 8))
 }
+
+/// The game's rule for one entity, as `updatePlayer`, `isChunkTracked` and `isWithinDistance` say it.
+fn sees(px: f64, pz: f64, reach: i32, vx: i32, vz: i32, view: i32, x: f64, z: f64, range: i32, cx: i32, cz: i32, waiting: bool) -> bool {
+    let r = std.num.min(range, reach).to_f64()
+    let dx = px - x
+    let dz = pz - z
+    if !(dx * dx + dz * dz <= r * r) || view < 0 { return false }
+    let ax = std.num.max(0, (cx - vx).abs() - 1)
+    let az = std.num.max(0, (cz - vz).abs() - 1)
+    let long = std.num.max(0, std.num.max(ax, az) - 1)
+    let short = std.num.min(ax, az)
+    long * long + short * short < view * view && !waiting
+}
+
+test "sweep_row marks exactly the entities whose visibility changes" {
+    let seed: u64 = 7
+    let round: i32 = 0
+    while round < 60 {
+        let n: u64 = 192
+        let stride: u64 = 256
+        let cols: Vec<f64> = Vec.new()
+        let k: u64 = 0
+        while k < stride * 5 { cols.push(0.0 / 0.0); k += 1 }
+        let ranges: Vec<i32> = Vec.new()
+        let view = (round % 7) * 2 - 1
+        let px = 8.0 - (round * 37).to_f64()
+        let pz = (round * 53).to_f64() - 700.0
+        let vx = (px / 16.0).floor().to_i32()
+        let vz = (pz / 16.0).floor().to_i32()
+        let pending: Vec<i64> = Vec.new()
+        if round % 3 != 0 {
+            let q: i32 = 0
+            while q < 40 { pending.push((vx + q % 9 - 4).to_i64() & 4294967295 | (vz + q / 9 - 2).to_i64() << 32); q += 1 }
+        }
+        let seen: [u64; 3] = [seed, seed ^ (seed << 9), 0]
+        let force: [u64; 3] = [1, 0, 1u64 << 63]
+        let i: u64 = 0
+        while i < n {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            let x = px + ((seed >> 40) % 40000).to_f64() / 100.0 - 200.0
+            let z = pz + ((seed >> 20) % 40000).to_f64() / 100.0 - 200.0
+            let r = 32 + 16 * ((seed >> 10) % 9).to_i32()
+            ranges.push(r)
+            if i % 17 != 3 {
+                cols[i] = x
+                cols[stride + i] = z
+                cols[stride * 2 + i] = r.to_f64()
+                cols[stride * 3 + i] = (x / 16.0).floor()
+                cols[stride * 4 + i] = (z / 16.0).floor()
+            }
+            i += 1
+        }
+        let mark: [u64; 64] = [18446744073709551615u64; 64]
+        let need: [u64; 3] = [9, 9, 9]
+        let reach = std.num.max(2, view) * 16
+        let got = sweep_row(px, pz, reach.to_f64(), vx, vz, view, cols.items.slice(0, cols.len()), stride, seen, force, pending.items.slice(0, pending.len()), mut mark, mut need)
+        let count: i64 = 0
+        i = 0
+        while i < n {
+            let want = false
+            if i % 17 != 3 {
+                let cx = cols[stride * 3 + i].to_i32()
+                let cz = cols[stride * 4 + i].to_i32()
+                let waiting = false
+                let q: u64 = 0
+                while q < pending.len() { if pending[q] == (cx.to_i64() & 4294967295 | cz.to_i64() << 32) { waiting = true }; q += 1 }
+                want = sees(px, pz, reach, vx, vz, view, cols[i], cols[stride + i], ranges[i], cx, cz, waiting)
+            }
+            let bit = 1u64 << (i % 64)
+            let expect = want != (seen[i / 64] & bit != 0) || force[i / 64] & bit != 0
+            assert((need[i / 64] & bit != 0) == expect)
+            if expect { count += 1 }
+            i += 1
+        }
+        assert(got == count)
+        round += 1
+    }
+}

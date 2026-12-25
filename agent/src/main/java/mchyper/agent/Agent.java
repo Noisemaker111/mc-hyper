@@ -238,7 +238,7 @@ public final class Agent {
                     if (m != null) result = m;
                 }
             }
-            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, result != null ? result : bytes, facts);
+            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, result != null ? result : bytes, result != null ? 0 : facts); // facts hold places in the bytes they were read from
             return result;
         } catch (Throwable t) {
             Log.info("transform " + name + " failed, left stock: " + t);

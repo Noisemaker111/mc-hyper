@@ -1,0 +1,76 @@
+/// One player's whole tracking sweep: which tracked entities that player starts or stops seeing now. The game asks this of every
+/// entity each time a player moves, and nearly always the answer is "no change"; only the entities marked here go on to its own code.
+namespace dropin
+
+/// `Math.min` in four lanes, for numbers that are never NaN or -0.0 here (ranges and chunk distances).
+/// @derived java/lang/Math.min
+@inline(always)
+priv fn lower(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { vs(0.0) - std.simd.f64x4.max(vs(0.0) - a, vs(0.0) - b) }
+
+/// Marks entity `i` in `need` when what the player should see differs from `seen`, or `force` says the game must decide. Answers how many.
+///
+/// `cols` is five columns of `stride` doubles: x, z, tracking range in blocks, chunk x, chunk z; a NaN x is an empty row. The player
+/// stands at (px, pz), sees `reach` blocks far at most, and has the chunks within `view` of chunk (vx, vz), none when `view` is
+/// negative, except the `pending` ones (packed as the game packs them: x low, z high) that are not sent yet.
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.updatePlayer
+/// @derived net/minecraft/server/level/ChunkMap.isChunkTracked
+/// @derived net/minecraft/server/level/ChunkTrackingView.isWithinDistance
+pub fn sweep_row(px: f64, pz: f64, reach: f64, vx: i32, vz: i32, view: i32, cols: [f64], stride: u64, seen: [u64], force: [u64], pending: [i64], mut mark: [u64], mut need: [u64]) -> i64 {
+    let side: i64 = view.to_i64() * 2 + 3
+    let west: i64 = vx.to_i64() - view.to_i64() - 1
+    let north: i64 = vz.to_i64() - view.to_i64() - 1
+    let waits = pending.len() > 0 && view >= 0
+    if waits {
+        let words = ((side * side + 63) / 64).to_u64()
+        let w: u64 = 0
+        while w < words { mark[w] = 0; w += 1 }
+        let k: u64 = 0
+        while k < pending.len() {
+            let x = ((pending[k] << 32) >> 32) - west
+            let z = (pending[k] >> 32) - north
+            if x >= 0 && z >= 0 && x < side && z < side {
+                let at = (z * side + x).to_u64()
+                mark[at / 64] = mark[at / 64] | (1u64 << (at % 64))
+            }
+            k += 1
+        }
+    }
+    let one = vs(1.0)
+    let zero = vs(0.0)
+    let limit = vs(view.to_f64() * view.to_f64())
+    let total: i64 = 0
+    let w: u64 = 0
+    while w < seen.len() {
+        let want: u64 = 0
+        let from = w * 64
+        let j: u64 = 0
+        while j < 64 && view >= 0 {
+            let i = from + j
+            let dx = vs(px) - std.simd.f64x4.load_slice(cols, i)
+            let dz = vs(pz) - std.simd.f64x4.load_slice(cols, stride + i)
+            let r = lower(std.simd.f64x4.load_slice(cols, stride * 2 + i), vs(reach))
+            let near = std.simd.boolx4.bitmask(dx * dx + dz * dz <= r * r).to_u64()
+            if near != 0 {
+                let ax = std.simd.f64x4.max(zero, std.simd.f64x4.abs(std.simd.f64x4.load_slice(cols, stride * 3 + i) - vs(vx.to_f64())) - one)
+                let az = std.simd.f64x4.max(zero, std.simd.f64x4.abs(std.simd.f64x4.load_slice(cols, stride * 4 + i) - vs(vz.to_f64())) - one)
+                let long = std.simd.f64x4.max(zero, std.simd.f64x4.max(ax, az) - one)
+                let short = lower(ax, az)
+                want = want | ((near & std.simd.boolx4.bitmask(short * short + long * long < limit).to_u64()) << j)
+            }
+            j += 4
+        }
+        if waits {
+            let left = want
+            while left != 0 {
+                let i = from + left.trailing_zeros()
+                let at = ((cols[stride * 4 + i].to_i64() - north) * side + cols[stride * 3 + i].to_i64() - west).to_u64()
+                if mark[at / 64] & (1u64 << (at % 64)) != 0 { want = want & ~(1u64 << (i - from)) }
+                left = left & (left - 1)
+            }
+        }
+        need[w] = (want ^ seen[w]) | force[w]
+        total += need[w].popcount().to_i64()
+        w += 1
+    }
+    total
+}

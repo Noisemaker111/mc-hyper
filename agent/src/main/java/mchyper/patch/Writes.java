@@ -91,7 +91,7 @@ public final class Writes {
         }
     }
 
-    private static void stop(String why) { mchyper.bridge.TrackStore.stopFor(why); }
+    private static void stop(String why) { mchyper.bridge.TrackStore.stopFor(why); mchyper.bridge.Sweeps.refuse(why); }
 
     /** Whether c is a strict subclass of p by the superclass names seen (one loader's namespace). */
     static boolean sub(String c, String p) {

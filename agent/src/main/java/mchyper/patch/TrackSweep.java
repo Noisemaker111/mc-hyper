@@ -209,6 +209,7 @@ public final class TrackSweep implements Opcodes {
         AbstractInsnNode p = Sym.real(iter.getNext());
         if (p == null || p.getOpcode() != ASTORE) return null;
         int it = ((VarInsnNode) p).var;
+        p = SweepPatch.skip(p);
         LabelNode top = null;
         for (AbstractInsnNode q = p.getNext(); q != null && q.getOpcode() < 0; q = q.getNext()) if (q instanceof LabelNode) top = (LabelNode) q;
         p = Sym.real(p.getNext());

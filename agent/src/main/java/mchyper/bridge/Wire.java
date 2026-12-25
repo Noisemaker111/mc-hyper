@@ -32,19 +32,9 @@ public final class Wire {
 
     /** Run by the patched unpacker's class initialiser: defines the batch classes in its package and loader. */
     public static boolean define(MethodHandles.Lookup in) {
-        try {
-            for (String n : new String[] { "HyperWireDone", "HyperWire" }) {
-                java.io.InputStream s = mchyper.agent.Resources.open("mchyper/game/" + n + ".bin");
-                java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
-                byte[] b = new byte[8192];
-                try { for (int k; (k = s.read(b)) > 0; ) o.write(b, 0, k); } finally { s.close(); }
-                MethodHandles.Lookup.class.getMethod("defineClass", byte[].class).invoke(in, (Object) o.toByteArray());
-            }
-            return true;
-        } catch (Throwable t) {
-            refuse("defining the batch classes: " + (t.getCause() != null ? t.getCause() : t));
-            return false;
-        }
+        String why = GameClasses.define(in, "HyperWireDone", "HyperWire");
+        if (why != null) refuse(why);
+        return why == null;
     }
 
     public static boolean on() {

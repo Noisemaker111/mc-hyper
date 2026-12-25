@@ -80,6 +80,7 @@ public final class TrackStore {
      * re-read before the next sweep uses it, and a masked sweep running now on the game thread runs stock from here on.
      */
     public static void inPlace() {
+        Sweeps.changedSomewhere();
         if (!on) return;
         try {
             dirty = true;

@@ -11,6 +11,7 @@ public abstract class FamilyPatch {
         new LightPatch(),
         new NbtPatch(),
         new RidersPatch(),
+        new SweepPatch(),
         new TerrainPatch(),
         new WirePatch()
     ));

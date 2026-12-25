@@ -10,9 +10,13 @@ import java.util.function.Consumer;
  * remove (AbstractCollection routes addAll, removeAll, retainAll and removeIf through them), and each one that changed the set
  * is reported to {@link TrackStore}, which keeps one bit per (player key, entry) in step.
  */
-final class SeenSet<E> extends AbstractSet<E> {
+public final class SeenSet<E> extends AbstractSet<E> {
     final Set<E> d;
     int slot = -1;               // the owning entry's slot in the tracking store, or -1 (bound by TrackStore.bind)
+
+    /** The level's sweep that keeps bits of this set (HyperSweep), told instead of the store, and this set's row there. */
+    public Sweeps.Watch watch;
+    public int row;
 
     SeenSet(Set<E> d) { this.d = d; }
 
@@ -20,7 +24,7 @@ final class SeenSet<E> extends AbstractSet<E> {
         // already present by the watcher bit (kept equal to contains, checked on sampled sweeps): add would change nothing
         if (slot >= 0 && TrackStore.present(this, e)) return false;
         boolean r = d.add(e);
-        if (r) TrackStore.seenChanged(this, e, true);
+        if (r) changed(e, true);
         return r;
     }
 
@@ -28,14 +32,20 @@ final class SeenSet<E> extends AbstractSet<E> {
         // absent by the watcher bit (kept equal to contains, checked on sampled sweeps): remove would change nothing
         if (slot >= 0 && TrackStore.absent(this, o)) return false;
         boolean r = d.remove(o);
-        if (r) TrackStore.seenChanged(this, o, false);
+        if (r) changed(o, false);
         return r;
     }
 
     @Override public void clear() {
         if (d.isEmpty()) return;
         d.clear();
-        TrackStore.seenCleared(this);
+        if (watch != null) watch.cleared(this);
+        else TrackStore.seenCleared(this);
+    }
+
+    private void changed(Object key, boolean added) {
+        if (watch != null) watch.changed(this, key, added);
+        else TrackStore.seenChanged(this, key, added);
     }
 
     @Override public Iterator<E> iterator() {
@@ -46,7 +56,7 @@ final class SeenSet<E> extends AbstractSet<E> {
             @Override public E next() { return last = it.next(); }
             @Override public void remove() {
                 it.remove();
-                TrackStore.seenChanged(SeenSet.this, last, false);
+                changed(last, false);
             }
         };
     }

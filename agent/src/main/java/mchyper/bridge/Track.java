@@ -165,6 +165,7 @@ public final class Track {
         cur = null;
         Site s = sites[id];
         if (s.lookup == null) s.lookup = lookup;
+        if (s.t.equals(Sweeps.TRACKER) && Sweeps.on()) return; // the loop already gets only the entries that change
         s.sweeps++;
         if (shadowSweep && last == s && !s.shadow.disabled()) s.shadow.verified(); // the previous sampled sweep passed
         last = null;

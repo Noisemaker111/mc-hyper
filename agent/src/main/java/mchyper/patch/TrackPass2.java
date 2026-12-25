@@ -196,20 +196,9 @@ public final class TrackPass2 implements Opcodes {
                     try {
                         ClassNode cn = new ClassNode();
                         new ClassReader(bytes).accept(cn, 0);
-                        int n = 0, kept = 0;
-                        for (MethodNode m : cn.methods) {
-                            boolean ctor = m.name.equals("<init>") && !storesThis(m);
-                            for (AbstractInsnNode q = m.instructions.getFirst(); q != null; q = q.getNext()) {
-                                if (q.getOpcode() != PUTFIELD) continue;
-                                FieldInsnNode f = (FieldInsnNode) q;
-                                if (!f.owner.equals(p) || !fields.contains(f.name)) continue;
-                                if (ctor && ownStore(q)) { kept++; continue; }
-                                m.instructions.insertBefore(q, new MethodInsnNode(INVOKESTATIC, STORE, "inPlace", "()V", false));
-                                n++;
-                            }
-                        }
-                        result[0] = n + " in-place write(s) of " + p.replace('/', '.') + "." + s0(fields) + " barriered (" + kept + " constructor store(s) into the new object left alone)";
-                        if (n == 0) return null;
+                        int[] n = inPlaceCalls(cn, p, fields);
+                        result[0] = n[0] + " in-place write(s) of " + p.replace('/', '.') + "." + s0(fields) + " barriered (" + n[1] + " constructor store(s) into the new object left alone)";
+                        if (n[0] == 0) return null;
                         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
                         cn.accept(cw);
                         return cw.toByteArray();
@@ -229,6 +218,23 @@ public final class TrackPass2 implements Opcodes {
             barriers.put(key(posClass.getClassLoader(), p), result[0]);
         }
         return result[0];
+    }
+
+    /** Puts the in-place call before every write of the fields but a constructor's into its own object; {calls put in, stores left alone}. */
+    static int[] inPlaceCalls(ClassNode cn, String owner, Set<String> fields) {
+        int n = 0, kept = 0;
+        for (MethodNode m : cn.methods) {
+            boolean ctor = m.name.equals("<init>") && !storesThis(m);
+            for (AbstractInsnNode q = m.instructions.getFirst(); q != null; q = q.getNext()) {
+                if (q.getOpcode() != PUTFIELD) continue;
+                FieldInsnNode f = (FieldInsnNode) q;
+                if (!f.owner.equals(owner) || !fields.contains(f.name)) continue;
+                if (ctor && ownStore(q)) { kept++; continue; }
+                m.instructions.insertBefore(q, new MethodInsnNode(INVOKESTATIC, STORE, "inPlace", "()V", false));
+                n++;
+            }
+        }
+        return new int[] {n, kept};
     }
 
     private static String s0(Set<String> f) { return new TreeSet<String>(f).toString(); }
