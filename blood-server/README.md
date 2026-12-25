@@ -34,7 +34,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 The comparisons print every line that differs. Flowing fluids, fire and random ticks make a few world sections differ between any two runs, so read the list rather than the exit code alone.
 
-It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen).
+It draws nothing, so rendering, models and input feel are not covered here ([scoreboard](../scoreboard.md) records what has been seen on screen). Known gaps: fluids, redstone and random ticks run only in the overworld; items lying in the Nether or End are not saved; generated chunks and modded biomes show as plains; another player's digging shows no cracks.
 
 ### Books
 
