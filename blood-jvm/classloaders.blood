@@ -226,9 +226,12 @@ pub fn is_hidden_handle(handle: str) -> bool {
 
 /// @derived JEP 371 hidden classes
 priv const HIDDEN_NESTMATE: i32 = 1i32
+/// @derived java/lang/invoke/MethodHandleNatives$Constants.HIDDEN_CLASS
+priv const HIDDEN_CLASS: i32 = 2i32
 
-/// `ClassLoader.defineClass0`: the class joins the lookup class's loader and domain under a name no constant
-/// pool can spell, and keeps its class data.
+/// `ClassLoader.defineClass0`, behind every `MethodHandles.Lookup` definition: the class joins the lookup
+/// class's loader and domain and keeps its class data. A hidden one takes a name no constant pool can spell;
+/// any other keeps its own and can be found by it.
 /// @derived java/lang/ClassLoader.defineClass0
 pub fn define_hidden_class(mut vm: Vm, args: [JvmVal], sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     // (loader, lookup, name, b, off, len, pd, initialize, flags, classData)
@@ -244,13 +247,18 @@ pub fn define_hidden_class(mut vm: Vm, args: [JvmVal], sp: u64, next_local_base:
         err => fail .ClassFormat { err }
     }
     let spelled = cf.this_name.clone()
-    let handle = "$spelled/0x${vm.classes.len()}"
-    cf.this_name = handle.clone()
+    let hidden = (jval_as_int(args[8u64])? & HIDDEN_CLASS) != 0i32
+    if !hidden && initiated_class(vm, loader, spelled) is .Some(_) {
+        let ex = vm.state.heap.alloc_host_exception("java/lang/LinkageError", "duplicate class definition: $spelled")
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
+    let handle = if hidden { "$spelled/0x${vm.classes.len()}" } else { new_handle(vm, spelled) }
+    if hidden { cf.this_name = handle.clone() }
     let super_handle = supertype_handle(mut vm, loader, cf.super_name)?
     let interface_handles: Vec<str> = []
     for i in cf.interface_names.view_of() { interface_handles.push(supertype_handle(mut vm, loader, i)?) }
     let cid = vm.load_class_as(cf, handle.clone(), move super_handle, move interface_handles)?
-    rename_self_references(mut vm, cid.to_u64(), spelled, handle)
+    if hidden { rename_self_references(mut vm, cid.to_u64(), spelled, handle) }
     vm.link_single_class(cid)
     vm.needs_link = false
     if loader != 0u32 {
@@ -260,6 +268,10 @@ pub fn define_hidden_class(mut vm: Vm, args: [JvmVal], sp: u64, next_local_base:
     let domain = jval_as_ref(args[6u64])?
     if domain != 0u32 { vm.state.class_domain_of.insert(cid, domain) }
     if (jval_as_int(args[8u64])? & HIDDEN_NESTMATE) != 0i32 { vm.state.nest_hosts.insert(cid, host_cid) }
+    if !hidden {
+        record_initiated(mut vm, loader, spelled, cid)?
+        vm.classpath.loaded_order.push(spelled.clone())
+    }
     let data = jval_as_ref(args[9u64])?
     if data != 0u32 { vm.state.class_data.insert(cid, data) }
     vm.classpath.defined += 1u64

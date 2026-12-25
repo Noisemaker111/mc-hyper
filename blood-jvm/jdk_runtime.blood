@@ -279,8 +279,12 @@ priv fn try_callback_host_native_a(
             let binary = heap_read_string(vm.state.heap, jval_as_ref(call_args[1u64])?)?
             if !binary.contains("/") && !binary.starts_with("[") {
                 let cname = binary.replace(".", "/")
-                if boot_class(vm, cname) is .Some(cid) && vm.classpath.class_entries.lookup(cname) is .Some(loc)
-                    && !vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod {
+                // A class defined at run time (`Lookup.defineClass`) is on no class path: only the VM has it.
+                let application: bool = match vm.classpath.class_entries.lookup(cname) {
+                    .Some(loc) => !vm.classpath.archives.view_of()[loc.archive_idx.to_u64()].is_jmod,
+                    .None => true,
+                }
+                if application && boot_class(vm, cname) is .Some(cid) {
                     let handle = vm.classes.view_of()[cid.to_u64()].handle.clone()
                     return .Some(.Some(.Ref { id: vm.state.heap.alloc_class_obj(move handle) }))
                 }

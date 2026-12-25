@@ -430,6 +430,20 @@ pub fn jval_equals(a: JvmVal, b: JvmVal, heap: JvmHeap) -> bool {
     }
 }
 
+/// `System.identityHashCode` of a heap id: scattered as HotSpot's are. Consecutive ids used as hashes
+/// make maps keyed on several objects collide wholesale (Minecraft's block state tables are).
+/// @derived MurmurHash3 fmix32
+pub fn identity_hash(id: u32) -> i32 {
+    if id == 0u32 { return 0i32 }
+    let h = id
+    h ^= h >> 16u32
+    h = std.u32.wrapping_mul(h, 0x85eb_ca6bu32)
+    h ^= h >> 13u32
+    h = std.u32.wrapping_mul(h, 0xc2b2_ae35u32)
+    h ^= h >> 16u32
+    (h & 0x7fff_ffffu32).to_i32()
+}
+
 pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
     match v {
         .Int { v: x } => x
@@ -459,7 +473,7 @@ pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
                 .OptionalObj { idx: oidx } => jval_hashcode(heap.optionals.view_of()[oidx.to_u64()], heap)
                 .ClassObj { idx: cidx } => java_string_hash(heap.class_objs.view_of()[cidx.to_u64()])
                 .PathObj { idx: pidx } => java_string_hash(nio_normalize_path(heap.paths.view_of()[pidx.to_u64()]))
-                _ => id.to_i32()
+                _ => identity_hash(id)
             }
         }
     }

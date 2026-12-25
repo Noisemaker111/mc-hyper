@@ -551,6 +551,16 @@ pub fn serve_live_20tps_with_rcon(
             let interval_ns: u64 = tick_now - last_tick_ns
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
+            if host.plugin_vm.started {
+                let said = host.plugin_vm.tick(plugin_online(slots).view_of())
+                // What a scheduled task says to the console goes to the server log.
+                for text in deliver_plugin_messages(said.0.view_of(), "", mut slots).view_of() {
+                    host.plugin_log.push(text.clone())
+                }
+                for log in said.1.view_of() {
+                    host.plugin_log.push(log.clone())
+                }
+            }
             send_held_maps(mut slots, host.block_entities.maps)
             flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
             let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64

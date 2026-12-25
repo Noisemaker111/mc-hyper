@@ -295,6 +295,8 @@ int64_t jvm_posix_id(int32_t which) {
         case 1: return geteuid();
         case 2: return getgid();
         case 4: return getpid();
+        // `java.io.Console.ttyStatus`: which of stdin, stdout and stderr are terminals.
+        case 5: return (isatty(0) ? 1 : 0) | (isatty(1) ? 2 : 0) | (isatty(2) ? 4 : 0);
         default: return getegid();
     }
 }

@@ -1059,28 +1059,36 @@ priv fn run_plugin_command(
     if !host.plugin_vm.is_enabled(name) {
         return "Cannot execute command '${label}' in plugin ${name} v${version} - plugin is disabled."
     }
-    let args: Vec<str> = []
-    for i in 1u64..words.len() {
-        if !words[i].is_empty() {
-            args.push(words[i].clone())
-        }
-    }
     let sender: str = match actor_idx {
         .Some(i) => slots[i].conn.username.clone(),
         .None => "",
     }
+    let said = host.plugin_vm.dispatch(sender, line, plugin_online(slots).view_of())
+    for log in said.1.view_of() {
+        host.plugin_log.push(log.clone())
+    }
+    std.text.join(deliver_plugin_messages(said.0.view_of(), sender, mut slots), "\n")
+}
+
+/// The joined players as the plugin VM sees them.
+///
+/// @derived org/bukkit/Server.getOnlinePlayers
+pub fn plugin_online(slots: Vec<SessionSlot>) -> Vec<(str, Vec<u8>)> {
     let online: Vec<(str, Vec<u8>)> = []
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
             online.push((slots[i].conn.username.clone(), slots[i].conn.uuid.clone()))
         }
     }
-    let said = host.plugin_vm.dispatch(name, found.command, sender, label, args.view_of(), online.view_of())
-    for log in said.1.view_of() {
-        host.plugin_log.push(log.clone())
-    }
+    online
+}
+
+/// Sends plugin messages to their players and returns the lines for `sender`.
+///
+/// @derived org/bukkit/command/CommandSender.sendMessage
+pub fn deliver_plugin_messages(messages: [PluginMessage], sender: str, mut slots: Vec<SessionSlot>) -> Vec<str> {
     let reply: Vec<str> = []
-    for m in said.0.view_of() {
+    for m in messages {
         if m.target == sender && m.target != "*" {
             reply.push(m.text.clone())
             continue
@@ -1091,11 +1099,11 @@ priv fn run_plugin_command(
                 send_packet(mut slots[i].conn, S2C_SYSTEM_CHAT, pkt.view_of())
             }
         }
-        if m.target == "*" && actor_idx.is_none() {
+        if m.target == "*" && sender.is_empty() {
             reply.push(m.text.clone())
         }
     }
-    std.text.join(reply, "\n")
+    reply
 }
 
 /// `/xp set|add <player> <levels> levels`.

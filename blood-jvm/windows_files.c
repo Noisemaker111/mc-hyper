@@ -505,9 +505,9 @@ int64_t jvm_posix_strerror(int32_t err, uint8_t *out, size_t cap) {
     return (int64_t)n;
 }
 
-// Windows has no numeric user or group ids.
+// Windows has no numeric user or group ids; `which` 5 asks which standard streams are consoles.
 int64_t jvm_posix_id(int32_t which) {
-    (void)which;
+    if (which == 5) return (_isatty(0) ? 1 : 0) | (_isatty(1) ? 2 : 0) | (_isatty(2) ? 4 : 0);
     return -L_ENOSYS;
 }
 

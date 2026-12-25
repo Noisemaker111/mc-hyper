@@ -260,6 +260,7 @@ pub fn try_posix_file_native(
         "java/io/FileOutputStream" => file_output_native(name, desc, args, classes, mut state)?
         "java/io/RandomAccessFile" => random_access_native(name, desc, args, classes, mut state)?
         "java/io/FileDescriptor" => descriptor_native(name, args, classes, mut state)?
+        "java/io/Console" => console_native(name, desc, mut state)?
         "java/io/UnixFileSystem" => unix_file_system_native(name, desc, args, classes, mut state)?
         "java/io/WinNTFileSystem" => unix_file_system_native(name, desc, args, classes, mut state)?
         "sun/nio/fs/UnixNativeDispatcher" => dispatcher_native(name, desc, args, classes, mut state)?
@@ -668,6 +669,14 @@ priv fn read_directory(path: [u8]) -> Vec<str> needs { AotBridgeC } fails { DirE
     }
     let _c = AotBridgeC.posix_closedir(dir)
     out
+}
+
+/// @derived java/io/Console.ttyStatus, java/io/Console.istty
+priv fn console_native(name: str, desc: str, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    let ttys = AotBridgeC.posix_id(5i32).to_i32()
+    if name == "ttyStatus" && desc == "()I" { return done(mut state, jval_int(ttys)) }
+    if name == "istty" && desc == "()Z" { return done(mut state, jval_int(if (ttys & 3i32) == 3i32 { 1i32 } else { 0i32 })) }
+    .None
 }
 
 /// @derived sun/nio/fs/LinuxNativeDispatcher

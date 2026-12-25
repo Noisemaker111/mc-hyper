@@ -62,13 +62,6 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
         return 1u8
     }
 
-    // Modules and classes answer `getClassLoader` with this; asked before the first `getSystemClassLoader`
-    // call they answered null, the bootstrap loader, and lost the application's resources.
-    if vm.classpath.class_entries.contains("java/lang/ClassLoader") {
-        let loader = try vm.invoke_static("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", [])
-        if loader is .Ok(.Some(.Ref { id })) { vm.state.app_class_loader_ref = id }
-    }
-
     // 5. Allocate Java `String[]` from discovered program args & invoke `<entry>.main(String[])`
     let main_argv = if opts.program_args.is_empty() { spec.program_args.view_of() } else { opts.program_args.view_of() }
     let arg_refs: Vec<u32> = Vec.with_capacity(main_argv.len())
@@ -245,7 +238,11 @@ pub fn boot_jdk(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { J
     }
     if !vm.classpath.class_entries.contains("jdk/internal/module/ModuleBootstrap") { return }
     let _layer = ensure_boot_layer(mut vm, 0u64, 0u64)?
-    let _loader = vm.invoke_static("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", [])?
+    // Modules and classes answer `getClassLoader` with this; asked before it is recorded they answered null,
+    // the bootstrap loader, and lost the application's resources.
+    if vm.invoke_static("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", [])? is .Some(.Ref { id }) {
+        vm.state.app_class_loader_ref = id
+    }
 }
 
 /// A VM for the commands that load loose classes or one jar: the installed JDK is on its class path and started,
