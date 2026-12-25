@@ -1,0 +1,163 @@
+/// What the server makes heard and seen beside the blocks themselves: sounds, the pickup of an item,
+/// and the lids of chests as players look in and leave.
+namespace mc_proto
+
+pub const S2C_SOUND: i32 = 0x68
+pub const S2C_TAKE_ITEM_ENTITY: i32 = 0x6f
+/// `SoundSource` ordinals.
+pub const SOURCE_BLOCKS: i32 = 4
+pub const SOURCE_PLAYERS: i32 = 7
+
+/// How many players look into the lidded block at `pos`.
+///
+/// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter
+pub struct Lid {
+    pub dim: u8
+    pub pos: mc_world.BlockPos
+    /// The registry id of the block, as its event names it.
+    pub block: i32
+    pub viewers: i32
+}
+
+/// `ClientboundSoundPacket` for a sound of the registry.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket.write
+pub fn encode_sound(sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, sound + 1)
+    write_varint(mut out, source)
+    write_i32_be(mut out, (x * 8.0).to_i64().to_i32())
+    write_i32_be(mut out, (y * 8.0).to_i64().to_i32())
+    write_i32_be(mut out, (z * 8.0).to_i64().to_i32())
+    write_f32_be(mut out, volume)
+    write_f32_be(mut out, pitch)
+    write_i64_be(mut out, 0i64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Sends `packet` to the players of `dim` within `reach` blocks of the point.
+///
+/// @derived net/minecraft/server/players/PlayerList.broadcast
+priv fn send_near(mut slots: Vec<SessionSlot>, dim: u8, x: f64, z: f64, reach: f64, id: i32, packet: [u8]) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { continue }
+        let dx: f64 = slots[i].conn.x - x
+        let dz: f64 = slots[i].conn.z - z
+        if dx * dx + dz * dz <= reach * reach { send_packet(mut slots[i].conn, id, packet) }
+    }
+}
+
+/// A sound at a point, heard by whoever is close enough.
+///
+/// @derived net/minecraft/server/level/ServerLevel.playSeededSound
+pub fn play_sound(mut slots: Vec<SessionSlot>, dim: u8, sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+    let loud: f64 = if volume > 1.0f32 { volume.to_f64() } else { 1.0 }
+    send_near(mut slots, dim, x, z, 16.0 * loud, S2C_SOUND, encode_sound(sound, source, x, y, z, volume, pitch).view_of())
+}
+
+/// The item flying into whoever took it; their client makes the pop.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.take
+pub fn show_pickup(mut slots: Vec<SessionSlot>, who: u64, item_entity: i32, count: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, item_entity)
+    write_varint(mut out, slots[who].conn.entity_id)
+    write_varint(mut out, count)
+    let (dim, x, z): (u8, f64, f64) = (slots[who].conn.dimension, slots[who].conn.x, slots[who].conn.z)
+    send_near(mut slots, dim, x, z, 64.0, S2C_TAKE_ITEM_ENTITY, out.view_of())
+}
+
+/// The pop `/give` makes, and the item that shows for one tick at the player's feet.
+///
+/// @derived net/minecraft/server/commands/GiveCommand.giveItem
+pub fn show_given(mut slots: Vec<SessionSlot>, who: u64, stack: ItemStack, mut host: WorldHost) {
+    let (dim, x, y, z): (u8, f64, f64, f64) = (slots[who].conn.dimension, slots[who].conn.x, slots[who].conn.y, slots[who].conn.z)
+    host.drops.spawn_stack(ItemStack { item_id: stack.item_id, count: 1, data: stack.data }, x, y + 1.32, z)
+    // Only for show: it is never in the world to be picked up.
+    let shown = host.drops.last_in(dim)
+    let _popped = try host.drops.items.pop()
+    broadcast_item_drop_spawn(mut slots, shown, mut host.mob_pkt_scratch, host.books)
+    send_near(mut slots, dim, x, z, 64.0, S2C_REMOVE_ENTITIES, encode_remove_entity(shown.entity_id).view_of())
+    play_sound(mut slots, dim, SOUND_ENTITY_ITEM_PICKUP, SOURCE_PLAYERS, x, y, z, 0.2f32, 2.0f32)
+}
+
+/// The lid a block has, as its registry id and its opening and closing sounds.
+///
+/// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.playSound
+priv fn lid_of(menu: u8) -> Option<(i32, i32, i32)> {
+    if menu == BLOCK_MENU_CHEST { return .Some((BLOCK_ID_CHEST, SOUND_BLOCK_CHEST_OPEN, SOUND_BLOCK_CHEST_CLOSE)) }
+    if menu == BLOCK_MENU_TRAPPED_CHEST { return .Some((BLOCK_ID_TRAPPED_CHEST, SOUND_BLOCK_CHEST_OPEN, SOUND_BLOCK_CHEST_CLOSE)) }
+    if menu == BLOCK_MENU_ENDER_CHEST { return .Some((BLOCK_ID_ENDER_CHEST, SOUND_BLOCK_ENDER_CHEST_OPEN, SOUND_BLOCK_ENDER_CHEST_CLOSE)) }
+    if menu == BLOCK_MENU_SHULKER_BOX { return .Some((BLOCK_ID_SHULKER_BOX, SOUND_BLOCK_SHULKER_BOX_OPEN, SOUND_BLOCK_SHULKER_BOX_CLOSE)) }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter.incrementOpeners
+priv fn lid_at(lids: [Lid], dim: u8, pos: mc_world.BlockPos) -> Option<u64> {
+    for i in 0u64..lids.len() {
+        if lids[i].dim == dim && lids[i].pos == pos { return .Some(i) }
+    }
+    .None
+}
+
+/// Moves every lid to match who looks into it now, however their window was closed.
+///
+/// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter.recheckOpeners
+pub fn step_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let now: Vec<Lid> = []
+    // The first block of each open container, which is where its one sound comes from.
+    let voices: Vec<(u8, mc_world.BlockPos)> = []
+    for s in 0u64..slots.len() {
+        if !slots[s].active || slots[s].conn.phase != ConnPhase.Play || slots[s].conn.open_window_id == 0u8 { continue }
+        if slots[s].conn.open_container_kind != CONTAINER_STORAGE || slots[s].conn.game_mode == 3 { continue }
+        let .Some((block, _, _)) = lid_of(slots[s].conn.menu.block) else { continue }
+        let dim: u8 = slots[s].conn.dimension
+        let parts = open_parts(slots[s].conn, host)
+        for p in 0u64..parts.len() {
+            if lid_at(now.view_of(), dim, parts[p]) is .Some(at) {
+                now[at].viewers += 1
+            } else {
+                now.push(Lid { dim, pos: parts[p], block, viewers: 1 })
+                if p == 0u64 { voices.push((dim, parts[p])) }
+            }
+        }
+    }
+    if now.is_empty() && host.lids.is_empty() { return }
+    for i in 0u64..host.lids.len() {
+        let old = host.lids[i]
+        if lid_at(now.view_of(), old.dim, old.pos).is_some() { continue }
+        move_lid(mut slots, old, 0)
+        if host.lid_voices.contains((old.dim, old.pos)) { lid_sound(mut slots, host, old, false) }
+    }
+    for i in 0u64..now.len() {
+        let lid = now[i]
+        let before: i32 = if lid_at(host.lids.view_of(), lid.dim, lid.pos) is .Some(at) { host.lids[at].viewers } else { 0 }
+        if before == lid.viewers { continue }
+        move_lid(mut slots, lid, lid.viewers)
+        if before == 0 && voices.contains((lid.dim, lid.pos)) { lid_sound(mut slots, host, lid, true) }
+    }
+    host.lids = move now
+    host.lid_voices = move voices
+}
+
+/// The block event that swings a lid.
+///
+/// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.signalOpenCount
+priv fn move_lid(mut slots: Vec<SessionSlot>, lid: Lid, viewers: i32) {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u64_be(pack_block_pos_1211(lid.pos.x, lid.pos.y, lid.pos.z))
+    out.push_byte(1u8)
+    out.push_byte(viewers.to_i64().to_u64().to_u8())
+    write_varint(mut out, lid.block)
+    send_near(mut slots, lid.dim, lid.pos.x.to_f64(), lid.pos.z.to_f64(), 64.0, S2C_BLOCK_EVENT, out.view_of())
+}
+
+/// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.playSound
+priv fn lid_sound(mut slots: Vec<SessionSlot>, host: WorldHost, lid: Lid, opening: bool) {
+    let menu: u8 = block_menu(block_at(host, lid.dim, lid.pos))
+    // A broken chest has no lid left to hear.
+    let .Some((_, open, close)) = lid_of(menu) else { return }
+    let sound: i32 = if opening { open } else { close }
+    let (x, y, z): (f64, f64, f64) = (lid.pos.x.to_f64() + 0.5, lid.pos.y.to_f64() + 0.5, lid.pos.z.to_f64() + 0.5)
+    play_sound(mut slots, lid.dim, sound, SOURCE_BLOCKS, x, y, z, 0.5f32, 0.95f32)
+}

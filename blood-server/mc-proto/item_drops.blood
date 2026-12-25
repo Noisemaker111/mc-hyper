@@ -32,7 +32,7 @@ priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: st
 priv fn send_drops_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
     for i in 0u64..host.drops.items.len() {
         let drop = host.drops.items[i]
-        if drop.dimension != conn.dimension || entity_chunk(drop.x, drop.z) != cp { continue }
+        if drop.dimension != conn.dimension || entity_chunk(drop.x, drop.z) != cp || burns_up(mut host, drop) { continue }
         send_item_entity(mut conn, drop, mut host.mob_pkt_scratch, host.books)
     }
     send_arrows_in(mut conn, mut host, cp)
@@ -105,6 +105,18 @@ pub fn drop_at_death(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     sync_inventory(mut slots[si].conn, host)
 }
 
+/// Lava and fire destroy what lies in them, unless it is netherite.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.hurt
+priv fn burns_up(mut host: WorldHost, drop: DroppedItem) -> bool {
+    let cell = mc_world.BlockPos { x: floor_f64_i32(drop.x), y: floor_f64_i32(drop.y), z: floor_f64_i32(drop.z) }
+    let at = try host.get_block_in_dim(drop.dimension, cell)
+    let .Ok(state) = at else { return false }
+    if !mc_world.is_lava_state(state) && !mc_world.is_fire_state(state) { return false }
+    let name: str = item_name_1211(drop.item_id)
+    !name.starts_with("netherite_") && name != "ancient_debris"
+}
+
 /// Steps dropped item gravity and picks items up into a nearby player's inventory.
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.tick
@@ -134,7 +146,8 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             drop.vy = 0.0
         }
 
-        let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS
+        let burnt: bool = under is .Ok(_) && burns_up(mut host, drop)
+        let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS || burnt
         if !remove_drop && drop.pickup_delay == 0u16 {
             for si in 0u64..slots.len() {
                 if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead || slots[si].conn.dimension != drop.dimension {
@@ -157,6 +170,7 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                     }
                     let (added, _touched) = hotbar_add_stack(mut slots[si].conn.hotbar, stack)
                     if added > 0 {
+                        show_pickup(mut slots, si, drop.entity_id, added)
                         sync_inventory(mut slots[si].conn, host)
                         remove_drop = true
                         break

@@ -1008,7 +1008,8 @@ priv fn compound_short_or(c: anvil.NbtCompound, key: str, fallback: i16) -> i16 
 priv fn extract_sign_line_text(raw: str) -> str {
     let s: str = raw.trim()
     if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2u64 {
-        return s[1u64..(s.len() - 1u64)].clone()
+        let quoted: str = s[1u64..(s.len() - 1u64)].clone()
+        return quoted.replace("\\\"", "\"").replace("\\\\", "\\")
     }
     if s.starts_with("{") {
         let marker = "\"text\":\""
@@ -1169,8 +1170,16 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
         let msgs: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(4u64)
         for i in 0u64..4u64 {
             let line: str = if i < be.front_lines.len() { be.front_lines[i].clone() } else { "" }
-            msgs.push(anvil.NbtTag.String { v: "{\"text\":\"${line}\"}" })
+            msgs.push(anvil.NbtTag.String { v: "\"${line.replace("\\", "\\\\").replace("\"", "\\\"")}\"" })
         }
+        let blank: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(4u64)
+        for _ in 0u64..4u64 { blank.push(anvil.NbtTag.String { v: "\"\"" }) }
+        let back = anvil.NbtCompound.with_capacity(3u64)
+        back.push("color", anvil.NbtTag.String { v: "black" })
+        back.push("has_glowing_text", anvil.NbtTag.Byte { v: 0i8 })
+        back.push("messages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move blank) })
+        c.push("back_text", anvil.NbtTag.Compound { compound: move back })
+        c.push("is_waxed", anvil.NbtTag.Byte { v: 0i8 })
         let ft = anvil.NbtCompound.with_capacity(3u64)
         ft.push("color", anvil.NbtTag.String { v: "black" })
         ft.push("has_glowing_text", anvil.NbtTag.Byte { v: 0i8 })

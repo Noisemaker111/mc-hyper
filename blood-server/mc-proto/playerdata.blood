@@ -548,6 +548,8 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
     rot.push(anvil.NbtTag.Float { v: conn.pitch })
     root.value.set("Rotation", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move rot) })
 
+    stamp_stock_tags(mut root.value, conn)
+
     let raw = anvil.encode_nbt(root)
     let packed = std.compress.gzip.compress(raw.view_of())
     let mk = try std.sys.Fs.make_dir_all(dir)
@@ -560,6 +562,90 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
     }
     let wrote = try std.sys.Fs.write_atomic(path, packed.view_of())
     wrote.is_ok()
+}
+
+/// The tags stock writes for every player. What the server does not model keeps the file's value,
+/// and starts at stock's own for a new one.
+///
+/// @derived net/minecraft/world/entity/player/Player.addAdditionalSaveData
+priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
+    data.set("OnGround", anvil.NbtTag.Byte { v: if conn.on_ground { 1i8 } else { 0i8 } })
+    data.set("FallFlying", anvil.NbtTag.Byte { v: if conn.gliding { 1i8 } else { 0i8 } })
+    data.set("abilities", abilities_tag(data, conn.game_mode))
+    keep_or(mut data, "AbsorptionAmount", anvil.NbtTag.Float { v: 0.0f32 })
+    keep_or(mut data, "DeathTime", anvil.NbtTag.Short { v: 0i16 })
+    keep_or(mut data, "HurtTime", anvil.NbtTag.Short { v: 0i16 })
+    keep_or(mut data, "HurtByTimestamp", anvil.NbtTag.Int { v: 0 })
+    keep_or(mut data, "Invulnerable", anvil.NbtTag.Byte { v: 0i8 })
+    keep_or(mut data, "PortalCooldown", anvil.NbtTag.Int { v: 0 })
+    keep_or(mut data, "SleepTimer", anvil.NbtTag.Short { v: 0i16 })
+    keep_or(mut data, "Score", anvil.NbtTag.Int { v: 0 })
+    keep_or(mut data, "current_impulse_context_reset_grace_time", anvil.NbtTag.Int { v: 0 })
+    keep_or(mut data, "ignore_fall_damage_from_current_explosion", anvil.NbtTag.Byte { v: 0i8 })
+    keep_or(mut data, "seenCredits", anvil.NbtTag.Byte { v: 0i8 })
+    keep_or(mut data, "spawn_extra_particles_on_fall", anvil.NbtTag.Byte { v: 0i8 })
+    let brain = anvil.NbtCompound.with_capacity(1u64)
+    brain.push("memories", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })
+    keep_or(mut data, "Brain", anvil.NbtTag.Compound { compound: move brain })
+    keep_or(mut data, "attributes", attributes_tag(conn))
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.put
+priv fn keep_or(mut data: anvil.NbtCompound, key: str, move fresh: anvil.NbtTag) {
+    if !data.contains(key) { data.set(key.clone(), move fresh) }
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.putBoolean
+priv fn byte_flag(on: bool) -> anvil.NbtTag { anvil.NbtTag.Byte { v: if on { 1i8 } else { 0i8 } } }
+
+/// What the game mode lets a player do; whether they are flying is kept from the file.
+///
+/// @derived net/minecraft/world/level/GameType.updatePlayerAbilities
+priv fn abilities_tag(data: anvil.NbtCompound, mode: i32) -> anvil.NbtTag {
+    let flew: bool = data.find_index("abilities") is .Some(at) && data.entries[at].tag is .Compound { compound: was } && pd_int(was, "flying") == .Some(1i64)
+    let creative: bool = mode == 1
+    let spectator: bool = mode == 3
+    let c = anvil.NbtCompound.with_capacity(7u64)
+    c.push("flying", byte_flag(spectator || creative && flew))
+    c.push("instabuild", byte_flag(creative))
+    c.push("invulnerable", byte_flag(creative || spectator))
+    c.push("mayBuild", byte_flag(mode != 2 && !spectator))
+    c.push("mayfly", byte_flag(creative || spectator))
+    c.push("flySpeed", anvil.NbtTag.Float { v: 0.05f32 })
+    c.push("walkSpeed", anvil.NbtTag.Float { v: 0.1f32 })
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// The base values of the attributes stock has asked a player for; the two of an attack only once
+/// they carry something that changes them.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap.save
+priv fn attributes_tag(conn: ConnState) -> anvil.NbtTag {
+    let armed: bool = false
+    for i in 0u64..conn.hotbar.len() {
+        if conn.hotbar[i].is_empty() { continue }
+        let name: str = item_name_1211(conn.hotbar[i].item_id)
+        if name.ends_with("_sword") || name.ends_with("_axe") || name.ends_with("_pickaxe") || name.ends_with("_shovel")
+            || name.ends_with("_hoe") || name == "trident" || name == "mace" {
+            armed = true
+        }
+    }
+    let items: Vec<anvil.NbtTag> = []
+    if armed { items.push(attribute_tag("generic.attack_speed", 4.0)) }
+    items.push(attribute_tag("generic.movement_speed", 0.1f32.to_f64()))
+    items.push(attribute_tag("generic.oxygen_bonus", 0.0))
+    items.push(attribute_tag("player.block_interaction_range", 4.5))
+    items.push(attribute_tag("player.entity_interaction_range", 3.0))
+    if armed { items.push(attribute_tag("generic.attack_damage", 1.0)) }
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) }
+}
+
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeInstance.save
+priv fn attribute_tag(name: str, base: f64) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(2u64)
+    c.push("id", anvil.NbtTag.String { v: "minecraft:$name" })
+    c.push("base", anvil.NbtTag.Double { v: base })
+    anvil.NbtTag.Compound { compound: move c }
 }
 
 /// @derived net/minecraft/world/entity/player/Player.readAdditionalSaveData
