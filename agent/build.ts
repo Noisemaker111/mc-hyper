@@ -151,7 +151,7 @@ async function bench(libraries: string, region: string, only?: string[]) {
 
 /**
  * Every agent/bench/*Family.java (or only those named), run as plain Java and with the drop-in jar, alternating. Each runs the game's own
- * code on fixed real inputs and prints `RESULT <family.part> <units> <CPU ns per unit> <wall ns per unit> <digest of everything the game would see>`.
+ * code on fixed real inputs and prints `RESULT <family.part> <units> <CPU ns per unit> <wall ns per unit> <digest of everything the game would see> <heap bytes per unit>`.
  * Exits 1 when a digest differs or a patched family is not faster.
  */
 async function families(java: string, game: string, jars: string[], classes: string, libraries: string, region: string, only: string[]) {
@@ -164,16 +164,18 @@ async function families(java: string, game: string, jars: string[], classes: str
   console.log(`${"family".padEnd(36)} ${"plain Java".padStart(13)} ${"drop-in".padStart(13)} ${"speed-up".padStart(9)} ${"wall".padStart(7)}  outcome`);
   let bad = 0;
   for (const name of names) {
-    const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; digests: Set<string> }>();
+    const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; alloc: { stock: number; dropin: number }; digests: Set<string> }>();
     for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"] as const) {
       const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out", name)}`] : [];
       const r = await $`${java} -Xmx3G ${agentArg} -cp ${cp} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
-      const rows = [...r.stdout.toString().matchAll(/^RESULT (\S+) (\d+) (\d+) (\d+) (\S+)$/gm)];
+      const rows = [...r.stdout.toString().matchAll(/^RESULT (\S+) (\d+) (\d+) (\d+) (\S+) (\d+)$/gm)];
       if (r.exitCode !== 0 || !rows.length) throw new Error(`${name} ${side}: exit ${r.exitCode}\n${(r.stdout.toString() + r.stderr.toString()).slice(-2500)}`);
-      for (const [, id, units, ns, wall, digest] of rows) {
-        const g = got.get(id) ?? { units: +units, stock: Infinity, dropin: Infinity, wall: { stock: Infinity, dropin: Infinity }, digests: new Set<string>() };
+      if (round === 0) for (const [, w] of r.stdout.toString().matchAll(/^WIRE (.*)$/gm)) console.log(`  ${name} ${side}: average frame ${w} packet bytes`);
+      for (const [, id, units, ns, wall, digest, alloc] of rows) {
+        const g = got.get(id) ?? { units: +units, stock: Infinity, dropin: Infinity, wall: { stock: Infinity, dropin: Infinity }, alloc: { stock: Infinity, dropin: Infinity }, digests: new Set<string>() };
         g[side] = Math.min(g[side], +ns);
         g.wall[side] = Math.min(g.wall[side], +wall);
+        g.alloc[side] = Math.min(g.alloc[side], +alloc);
         g.digests.add(digest);
         got.set(id, g);
       }
@@ -181,7 +183,7 @@ async function families(java: string, game: string, jars: string[], classes: str
     for (const [id, g] of got) {
       const same = g.digests.size === 1, faster = g.dropin < g.stock;
       if (!same || !faster) bad++;
-      console.log(`${id.padEnd(36)} ${(g.stock / 1000).toFixed(1).padStart(10)} us ${(g.dropin / 1000).toFixed(1).padStart(10)} us ${(g.stock / g.dropin).toFixed(2).padStart(8)}x ${(g.wall.stock / g.wall.dropin).toFixed(2).padStart(6)}x  ${same ? "identical" : "DIFFERENT"}${faster ? "" : ", NOT FASTER"} (${g.units} units)`);
+      console.log(`${id.padEnd(36)} ${(g.stock / 1000).toFixed(1).padStart(10)} us ${(g.dropin / 1000).toFixed(1).padStart(10)} us ${(g.stock / g.dropin).toFixed(2).padStart(8)}x ${(g.wall.stock / g.wall.dropin).toFixed(2).padStart(6)}x  ${same ? "identical" : "DIFFERENT"}${faster ? "" : ", NOT FASTER"} (${g.units} units, ${g.alloc.stock} -> ${g.alloc.dropin} B allocated/unit)`);
     }
   }
   if (bad) process.exit(1);

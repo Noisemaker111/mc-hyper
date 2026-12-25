@@ -17,6 +17,9 @@ public final class NativeAccess {
             // bridge/Native reads direct buffer addresses through sun.nio.ch.DirectBuffer.
             inst.redefineModule(Object.class.getModule(), Collections.emptySet(),
                 Collections.singletonMap("sun.nio.ch", Collections.singleton(self)), Collections.emptyMap(), Collections.emptySet(), Collections.emptyMap());
+            // bridge/NbtStreams looks behind a DataInputStream to the chunk it reads (FilterInputStream.in).
+            inst.redefineModule(Object.class.getModule(), Collections.emptySet(), Collections.emptyMap(),
+                Collections.singletonMap("java.io", Collections.singleton(self)), Collections.emptySet(), Collections.emptyMap());
             Method impl;
             try {
                 impl = Module.class.getDeclaredMethod("implAddEnableNativeAccess");

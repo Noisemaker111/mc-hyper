@@ -22,22 +22,25 @@ public abstract class Backend {
     /** Same as {@link #decompress} on direct-buffer addresses; UNSUPPORTED when the backend has no address form. */
     public long decompressAddress(long in, int inLen, long out, int outCap) { return UNSUPPORTED; }
 
-    /** The whole content of the zlib stream in in[0, len), or null when stock must take it (bad data, or more than 64 MB). */
-    public byte[] inflateAll(byte[] in, int len) {
-        for (long cap = Math.max(1L << 16, len * 8L); cap <= 1L << 26; cap *= 4) {
-            byte[] out = new byte[(int) cap];
-            long r = decompress(in, 0, len, out, 0, out.length);
-            if (r >= 0) return java.util.Arrays.copyOf(out, (int) r);
-            if (r != TOO_SMALL) return null;
+    /**
+     * The whole content of the zlib stream in in[0, len) into out[0], which is replaced when it is too small. Returns the
+     * content's length, or -1 when stock must take it (bad data, or more than 64 MB).
+     */
+    public int inflateInto(byte[] in, int len, byte[][] out) {
+        for (long cap = Math.max(out[0].length, Math.max(1L << 16, len * 8L)); cap <= 1L << 26; cap *= 4) {
+            if (out[0].length < cap) out[0] = new byte[(int) cap];
+            long r = decompress(in, 0, len, out[0], 0, out[0].length);
+            if (r >= 0) return (int) r;
+            if (r != TOO_SMALL) return -1;
         }
-        return null;
+        return -1;
     }
 
-    /** in[0, len) as one zlib stream at the JDK's default level, or null. */
-    public byte[] deflateAll(byte[] in, int len) {
-        byte[] out = new byte[compressBound(len)];
-        int n = compress(in, 0, len, out, 0, out.length, 6);
-        return n > 0 ? java.util.Arrays.copyOf(out, n) : null;
+    /** in[0, len) as one zlib stream at the JDK's default level into out[0], replaced when too small. Returns its length, or -1. */
+    public int deflateInto(byte[] in, int len, byte[][] out) {
+        int cap = compressBound(len);
+        if (out[0].length < cap) out[0] = new byte[cap];
+        return compress(in, 0, len, out[0], 0, out[0].length, 6);
     }
 
     public static final long BAD_DATA = -1, TOO_SMALL = -2, TRUNCATED = -3, UNSUPPORTED = -4;
@@ -118,34 +121,34 @@ public abstract class Backend {
             return result(n, inLen);
         }
 
-        // Straight from the direct buffer into an array of the right size.
-        @Override public byte[] inflateAll(byte[] in, int len) {
-            if (len < 6) return null;
+        // Straight from the direct buffer into the caller's array.
+        @Override public int inflateInto(byte[] in, int len, byte[][] out) {
+            if (len < 6) return -1;
             Scratch s = scratch.get();
             s.fit(len, (int) Math.min(1L << 26, Math.max(1L << 16, len * 8L)));
             put(s.in, in, 0, len);
             while (true) {
                 long n = Native.decompress(Native.FORMAT_ZLIB, s.inAt, len, s.outAt, s.out.capacity());
                 if (n >= 0) {
-                    byte[] out = new byte[(int) n];
-                    get(s.out, out, 0, out.length);
-                    return out;
+                    if (out[0].length < n) out[0] = new byte[Scratch.grow((int) n)];
+                    get(s.out, out[0], 0, (int) n);
+                    return (int) n;
                 }
-                if (n != Native.ERR_SHORT_OUTPUT || s.out.capacity() >= 1 << 26) return null;
+                if (n != Native.ERR_SHORT_OUTPUT || s.out.capacity() >= 1 << 26) return -1;
                 s.fit(len, s.out.capacity() * 2 + 1 > 1 << 26 ? 1 << 26 : s.out.capacity() * 2 + 1);
             }
         }
 
-        @Override public byte[] deflateAll(byte[] in, int len) {
+        @Override public int deflateInto(byte[] in, int len, byte[][] out) {
             Scratch s = scratch.get();
             int cap = compressBound(len);
             s.fit(len, cap);
             put(s.in, in, 0, len);
             long n = Native.compress(Native.FORMAT_ZLIB, 6, s.inAt, len, s.outAt, cap);
-            if (n <= 0) return null;
-            byte[] out = new byte[(int) n];
-            get(s.out, out, 0, out.length);
-            return out;
+            if (n <= 0) return -1;
+            if (out[0].length < n) out[0] = new byte[Scratch.grow((int) n)];
+            get(s.out, out[0], 0, (int) n);
+            return (int) n;
         }
 
         @Override public long decompressAddress(long in, int inLen, long out, int outCap) {

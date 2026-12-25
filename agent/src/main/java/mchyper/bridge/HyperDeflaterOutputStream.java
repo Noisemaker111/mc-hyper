@@ -15,7 +15,9 @@ public class HyperDeflaterOutputStream extends DeflaterOutputStream {
     /** The game's own limit on a chunk is far below this; anything larger streams through stock rather than sitting in memory. */
     private static final int LIMIT = 1 << 26;
 
-    private byte[] held = new byte[1 << 15];
+    private static final Spare HELD = new Spare(), PACKED = new Spare();
+
+    private byte[] held = HELD.take(1 << 15);
     private int n;
     private boolean stock, finished, closed;
 
@@ -53,18 +55,22 @@ public class HyperDeflaterOutputStream extends DeflaterOutputStream {
         if (finished) return;
         if (!stock) {
             long t0 = System.nanoTime();
-            byte[] z = SHADOW.disabled() ? null : Bridge.backend().deflateAll(held, n);
+            byte[][] to = {PACKED.take(0)};
+            int size = SHADOW.disabled() ? -1 : Bridge.backend().deflateInto(held, n, to);
+            byte[] z = size > 0 ? to[0] : null;
             if (z != null) {
-                SHADOW.work(n, z.length, System.nanoTime() - t0);
+                SHADOW.work(n, size, System.nanoTime() - t0);
                 if (SHADOW.sample()) {
-                    if (HyperDeflaterOutputStream.inflatesTo(z, held, n)) SHADOW.verified();
+                    if (HyperDeflaterOutputStream.inflatesTo(z, size, held, n)) SHADOW.verified();
                     else { SHADOW.mismatch("a chunk of " + n + " bytes did not inflate back to what was written"); z = null; }
                 }
             } else SHADOW.fallback();
             if (z != null) {
                 finished = true;
+                HELD.give(held);
                 held = null;
-                out.write(z, 0, z.length);
+                out.write(z, 0, size);
+                PACKED.give(z);
                 return;
             }
             toStock();
@@ -73,10 +79,10 @@ public class HyperDeflaterOutputStream extends DeflaterOutputStream {
         super.finish();
     }
 
-    private static boolean inflatesTo(byte[] z, byte[] want, int n) {
+    private static boolean inflatesTo(byte[] z, int size, byte[] want, int n) {
         java.util.zip.Inflater f = new java.util.zip.Inflater();
         try {
-            f.setInput(z);
+            f.setInput(z, 0, size);
             byte[] got = new byte[n + 1];
             int k = 0;
             for (int m; k < got.length && (m = f.inflate(got, k, got.length - k)) > 0; ) k += m;
