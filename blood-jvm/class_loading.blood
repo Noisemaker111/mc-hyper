@@ -459,7 +459,7 @@ priv fn invoke_static_body(mut vm: Vm, class_name: str, method_name: str, descri
     if vm.state.green.request is .Some(_) {
         fail .TypeMismatch { detail: "a static call into a VM waiting for its host's answer" }
     }
-    if vm.state.green.scheduling {
+    if vm.state.green.scheduling || vm.state.green.unanswered {
         return exec_frame(mut vm, resolved.0, resolved.1, 0u64, 0u64)?
     }
     green_run(mut vm, resolved.0, resolved.1)?
@@ -522,7 +522,7 @@ priv fn invoke_instance_body(mut vm: Vm, obj_ref: u32, method_name: str, descrip
     call_args.push(.Ref { id: obj_ref })
     for a in args { call_args.push(a) }
     // A call the host answers questions for runs as a thread that can be stopped.
-    if vm.state.green.embedded && !vm.state.green.scheduling && vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx } {
+    if vm.state.green.embedded && !vm.state.green.scheduling && !vm.state.green.unanswered && vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx } {
         if vm.state.green.request is .Some(_) { fail .TypeMismatch { detail: "$method_name: a call into a VM waiting for its host's answer" } }
         let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
         let .Some(resolved) = resolve_method_walk_vm(mut vm, cid, "$method_name$descriptor")? else {
