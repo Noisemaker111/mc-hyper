@@ -2,12 +2,13 @@
 //   bun truth-pack/server/score.ts                    N of M recorded features match
 //   bun truth-pack/server/score.ts <round|feature>    the same for one, saying what differs
 //   bun truth-pack/server/score.ts --against <commit> refuses (exit 1) if a feature that commit matched no longer does
+//   ... --json                                        one line: {product, matched, total, features: [{id, pass}]}
 // No game, no client and no Java runs. Built servers are kept by the hash of their sources.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { score, Timeline, whole, type Result } from "./compare.ts";
 import { observe, saved, type Fact, type Names } from "./facts.ts";
@@ -53,7 +54,11 @@ async function build(root: string): Promise<{ binary: string; key: string }> {
   const list = (cwd: string) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd, encoding: "utf8", maxBuffer: 1 << 28 })
     .stdout.split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(cwd, f))).sort();
   const sources = new Map(list(root).map((f) => [f, readFileSync(join(root, f))]));
-  const blood = join(homedir(), ".blood/bin/blood"), real = realpathSync(join(homedir(), ".blood/default/blood")), compiler = statSync(real);
+  const exe = process.platform === "win32" ? "blood.exe" : "blood", home = join(homedir(), ".blood");
+  const blood = [join(home, "bin", exe), Bun.which("blood")].find((f) => f && existsSync(f));
+  if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
+  // `bin/blood` may be a launcher; the compiler behind it is what a build depends on.
+  const real = realpathSync([join(home, "default", exe), blood].find((f) => existsSync(f))!), compiler = statSync(real);
   const key = sha(`${real} ${compiler.size} ${compiler.mtimeMs}`, ...[...sources].flatMap(([f, text]) => [f, "\0", text]));
   const bin = join(CACHE, "servers"), binary = join(bin, key);
   if (existsSync(binary)) return { binary, key };
@@ -70,7 +75,7 @@ async function build(root: string): Promise<{ binary: string; key: string }> {
       writeFileSync(to, text);
     }
     const r = await run([blood, "--db", join(dir, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", made], join(src, "blood-server/app"),
-      { PATH: `${join(homedir(), ".blood/bin")}:${process.env.PATH}` });
+      { PATH: `${dirname(blood)}${delimiter}${process.env.PATH}` });
     // A store that belongs to another checkout builds that checkout's sources, with only a warning.
     if (r.code !== 0 || !existsSync(made) || r.text.includes("belongs to workspace")) throw new Error(`the server does not build:\n${r.text.slice(-3000)}`);
     renameSync(made, binary);
@@ -179,32 +184,39 @@ async function matchedAt(commit: string): Promise<Set<string>> {
   }
 }
 
+/** `<round>.<feature>`: a round's reopened and second-player halves belong to the round. */
+const family = (feature: string) => feature.split(/[./]/)[0].replace(/(-reopened|-other)+$/, "");
+const idOf = (feature: string) => `${family(feature)}.${feature.slice(family(feature).length).replace(/^[-/]/, "")}`;
+
 async function main() {
   const args = process.argv.slice(2);
   const at = args.indexOf("--against");
   const against = at >= 0 ? args.splice(at, 2)[1] : null;
-  const one = args[0];
+  const json = args.includes("--json"), one = args.find((a) => a !== "--json");
+  // With --json, stdout is the one line and nothing else.
+  const say = json ? console.error : console.log;
   mkdirSync(CACHE, { recursive: true });
-  const rounds = recorded().filter((r) => !one || r === one.split("/")[0].replace(/(-reopened|-other)+$/, ""));
+  const rounds = recorded().filter((r) => !one || r === family(one));
   if (!rounds.length) throw new Error(`no recorded round ${one}; recorded: ${recorded().join(" ")}`);
   const all = await results(ROOT, rounds, one ? 1000 : 6);
-  const shown = one?.includes("/") ? all.filter((r) => r.feature === one) : all;
-  if (one) for (const r of shown) console.log(`${r.matched ? "match " : "DIFFER"} ${r.feature}${r.wrong.map((w) => `\n         ${w}`).join("")}`);
+  const shown = one && /[./]/.test(one) ? all.filter((r) => r.feature === one || idOf(r.feature) === one) : all;
+  if (one) for (const r of shown) say(`${r.matched ? "match " : "DIFFER"} ${r.feature}${r.wrong.map((w) => `\n         ${w}`).join("")}`);
   else {
     const by = new Map<string, [number, number]>();
-    for (const r of all) { const k = r.feature.split("/")[0].replace(/(-reopened|-other)+$/, ""), n = by.get(k) ?? [0, 0]; by.set(k, [n[0] + Number(r.matched), n[1] + 1]); }
-    console.log([...by].map(([k, [n, m]]) => `${k} ${n}/${m}`).join("  "));
+    for (const r of all) { const k = family(r.feature), n = by.get(k) ?? [0, 0]; by.set(k, [n[0] + Number(r.matched), n[1] + 1]); }
+    say([...by].map(([k, [n, m]]) => `${k} ${n}/${m}`).join("  "));
   }
-  console.log(`Hyper MC server: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match`);
+  if (json) console.log(JSON.stringify({ product: "Hyper MC server", matched: shown.filter((r) => r.matched).length, total: shown.length, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
+  else say(`Hyper MC server: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match`);
   if (against) {
     const before = await matchedAt(against), now = new Map(all.map((r) => [r.feature, r]));
     const lost = [...before].filter((f) => !now.get(f)?.matched);
-    for (const f of lost) console.log(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
+    for (const f of lost) say(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
     if (lost.length) {
-      console.log(`REFUSED: ${lost.length} feature(s) matched at ${against.slice(0, 9)} and no longer do. The score cannot drop.`);
+      say(`REFUSED: ${lost.length} feature(s) matched at ${against.slice(0, 9)} and no longer do. The score cannot drop.`);
       process.exit(1);
     }
-    console.log(`none of the ${before.size} features matched at ${against.slice(0, 9)} was lost`);
+    say(`none of the ${before.size} features matched at ${against.slice(0, 9)} was lost`);
   }
 }
 

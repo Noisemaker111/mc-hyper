@@ -6,6 +6,7 @@ What the real game did, recorded once, and the script that counts how much of it
 bun truth-pack/server/score.ts                   # Hyper MC server: N of M recorded features match
 bun truth-pack/server/score.ts redstone          # one round: every feature, and what differs
 bun truth-pack/server/score.ts craft/place-chest # one feature
+bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total and every feature's pass
 ```
 
 Seconds, with no game, no client and no Java. It needs `bun`, `blood`, `unzip` and `xz`; the first run on a machine fetches Mojang's 1.21.1 server jar (for its data files, checked by SHA-1) and compiles the server from nothing, about a minute. Later runs rebuild only what changed.
