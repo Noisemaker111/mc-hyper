@@ -404,9 +404,17 @@ priv fn gamemode_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, token
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.setGameMode
 fn set_game_mode(mut slots: Vec<SessionSlot>, who: u64, gm: i32) {
+    let old_gm: i32 = slots[who].conn.game_mode
     slots[who].conn.game_mode = gm
+    if gm != 1 && gm != 3 { slots[who].conn.flying = false }
     let ge = encode_game_event(GAME_EVENT_CHANGE_GAME_MODE, gm.to_f32())
     send_packet(mut slots[who].conn, S2C_GAME_EVENT, ge.view_of())
+    let abil = encode_player_abilities(gm, slots[who].conn.flying)
+    send_packet(mut slots[who].conn, S2C_PLAYER_ABILITIES, abil.view_of())
+    if (old_gm == 1) != (gm == 1) {
+        let reach = encode_creative_reach_attributes(slots[who].conn.entity_id, gm == 1)
+        send_packet(mut slots[who].conn, S2C_UPDATE_ATTRIBUTES, reach.view_of())
+    }
     let info = encode_player_info_game_mode(slots[who].conn.uuid.view_of(), gm)
     broadcast_to_all_play(mut slots, S2C_PLAYER_INFO_UPDATE, info.view_of())
 }

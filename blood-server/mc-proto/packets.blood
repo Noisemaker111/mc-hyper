@@ -58,6 +58,7 @@ pub const S2C_LOGIN: i32 = 0x2b
 pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
 pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
 pub const S2C_OPEN_SCREEN: i32 = 0x33
+pub const S2C_PLAYER_ABILITIES: i32 = 0x38
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_PLAYER_INFO_REMOVE: i32 = 0x3d
 pub const S2C_PLAYER_INFO_UPDATE: i32 = 0x3e
@@ -75,6 +76,7 @@ pub const S2C_SET_HEALTH: i32 = 0x5d
 pub const S2C_SET_TIME: i32 = 0x64
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
+pub const S2C_UPDATE_ATTRIBUTES: i32 = 0x75
 
 // OpenScreenS2C window types (1.21.1)
 pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
@@ -1431,4 +1433,22 @@ pub fn decode_sign_update(payload: [u8]) -> SignUpdatePacket fails { WireError }
         is_front,
         lines,
     }
+}
+
+/// Encodes `PlayerAbilitiesS2C` (`0x38`) for Vanilla 1.21.1.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerAbilitiesPacket.write
+pub fn encode_player_abilities(game_mode: i32, flying: bool) -> Vec<u8> {
+    let flags: u8 = if game_mode == 1 {
+        0x01u8 | 0x04u8 | 0x08u8 | (if flying { 0x02u8 } else { 0u8 })
+    } else if game_mode == 3 {
+        0x01u8 | 0x02u8 | 0x04u8
+    } else {
+        0u8
+    }
+    let out = std.bytes.Bytes.with_capacity(9u64)
+    out.push_byte(flags)
+    write_f32_be(mut out, 0.05f32)
+    write_f32_be(mut out, 0.1f32)
+    std.bytes.Bytes.into_vec(move out)
 }

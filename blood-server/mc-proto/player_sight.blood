@@ -9,7 +9,7 @@ pub const S2C_SET_EQUIPMENT: i32 = 0x5b
 /// Sends to everyone who has entity `eid` in view. A player is never in their own view.
 ///
 /// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast
-priv fn send_to_watchers(mut slots: Vec<SessionSlot>, eid: i32, packet_id: i32, payload: [u8]) {
+pub fn send_to_watchers(mut slots: Vec<SessionSlot>, eid: i32, packet_id: i32, payload: [u8]) {
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play && vec_contains_i32(slots[i].conn.known_peers.view_of(), eid) {
             send_packet(mut slots[i].conn, packet_id, payload)
@@ -71,21 +71,95 @@ priv fn equipment_packet(conn: ConnState, books: BookStore) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// The shared-flags byte, which fire and sneaking set, and the pose sneaking changes.
+/// Encodes `UpdateAttributesS2C` (`0x75`) for one attribute with zero or one modifier.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAttributesPacket.write
+pub fn encode_update_attribute_single(
+    entity_id: i32,
+    attr_id: i32,
+    base: f64,
+    has_mod: bool,
+    mod_id: str,
+    mod_amount: f64,
+    mod_op: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    write_varint(mut out, entity_id)
+    write_varint(mut out, 1)
+    write_varint(mut out, attr_id)
+    write_f64_be(mut out, base)
+    if has_mod {
+        write_varint(mut out, 1)
+        write_string(mut out, mod_id)
+        write_f64_be(mut out, mod_amount)
+        out.push_byte(mod_op)
+    } else {
+        write_varint(mut out, 0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `UpdateAttributesS2C` (`0x75`) for creative block & entity interaction range modifiers.
+///
+/// @derived net/minecraft/world/entity/player/Player.onUpdateAbilities
+pub fn encode_creative_reach_attributes(entity_id: i32, creative: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    write_varint(mut out, entity_id)
+    write_varint(mut out, 2)
+    // attribute 6 = minecraft:player.block_interaction_range (base 4.5, creative +0.5 ADD_VALUE)
+    write_varint(mut out, 6)
+    write_f64_be(mut out, 4.5)
+    if creative {
+        write_varint(mut out, 1)
+        write_string(mut out, "minecraft:creative_mode_block_range")
+        write_f64_be(mut out, 0.5)
+        out.push_byte(0u8)
+    } else {
+        write_varint(mut out, 0)
+    }
+    // attribute 9 = minecraft:player.entity_interaction_range (base 3.0, creative +2.0 ADD_VALUE)
+    write_varint(mut out, 9)
+    write_f64_be(mut out, 3.0)
+    if creative {
+        write_varint(mut out, 1)
+        write_string(mut out, "minecraft:creative_mode_entity_range")
+        write_f64_be(mut out, 2.0)
+        out.push_byte(0u8)
+    } else {
+        write_varint(mut out, 0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes only the changed entries of a player's shared flags (`0`), living hand flags (`8`), and pose (`6`).
 ///
 /// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
-priv fn pose_packet(eid: i32, sneaking: bool, burning: bool, using: u8) -> Vec<u8> {
+priv fn dirty_entity_data_packet(
+    eid: i32,
+    send_flags: bool,
+    flags: u8,
+    send_using: bool,
+    using: u8,
+    send_pose: bool,
+    pose: i32,
+) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
     write_varint(mut out, eid)
-    out.push_byte(0u8)
-    write_varint(mut out, 0)
-    out.push_byte((if sneaking { 2u8 } else { 0u8 }) | (if burning { 1u8 } else { 0u8 }))
-    out.push_byte(8u8)
-    write_varint(mut out, 0)
-    out.push_byte(using)
-    out.push_byte(6u8)
-    write_varint(mut out, 21)
-    write_varint(mut out, if sneaking { 5 } else { 0 })
+    if send_flags {
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(flags)
+    }
+    if send_using {
+        out.push_byte(8u8)
+        write_varint(mut out, 0)
+        out.push_byte(using)
+    }
+    if send_pose {
+        out.push_byte(6u8)
+        write_varint(mut out, 21)
+        write_varint(mut out, pose)
+    }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -116,17 +190,50 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         }
         let sneaking: bool = slots[i].conn.sneaking
         let burning: bool = slots[i].conn.fire_ticks > 0
+        let sprinting: bool = slots[i].conn.sprinting
         // The living-entity flags: a hand in use, and whether it is the other one.
         let using: u8 = if !slots[i].conn.blocking { 0u8 } else if slots[i].conn.using_offhand { 3u8 } else { 1u8 }
-        if sneaking != slots[i].conn.shown_sneaking || burning != slots[i].conn.shown_burning || using != slots[i].conn.shown_using {
-            slots[i].conn.shown_using = using
-            let lit: bool = burning != slots[i].conn.shown_burning
+        let sneak_changed: bool = sneaking != slots[i].conn.shown_sneaking
+        let burn_changed: bool = burning != slots[i].conn.shown_burning
+        let sprint_changed: bool = sprinting != slots[i].conn.shown_sprinting
+        let using_changed: bool = using != slots[i].conn.shown_using
+        if sneak_changed || burn_changed || sprint_changed || using_changed {
             slots[i].conn.shown_sneaking = sneaking
             slots[i].conn.shown_burning = burning
-            let pkt = pose_packet(eid, sneaking, burning, using)
+            slots[i].conn.shown_sprinting = sprinting
+            slots[i].conn.shown_using = using
+            let flags: u8 = (if burning { 1u8 } else { 0u8 })
+                | (if sneaking { 2u8 } else { 0u8 })
+                | (if sprinting { 8u8 } else { 0u8 })
+            let pose: i32 = if sneaking { 5 } else { 0 }
+            let pkt = dirty_entity_data_packet(
+                eid,
+                sneak_changed || burn_changed || sprint_changed,
+                flags,
+                using_changed,
+                using,
+                sneak_changed,
+                pose,
+            )
             send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, pkt.view_of())
-            // A player draws their own flames from the same flags.
-            if lit { send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, pkt.view_of()) }
+            // A player draws their own flames and sprint state from the shared flags byte.
+            if burn_changed || sprint_changed {
+                let own_flags = dirty_entity_data_packet(eid, true, flags, false, 0u8, false, 0)
+                send_packet(mut slots[i].conn, S2C_SET_ENTITY_DATA, own_flags.view_of())
+            }
+            if sprint_changed {
+                let attr_pkt = encode_update_attribute_single(
+                    eid,
+                    21,
+                    0.1,
+                    sprinting,
+                    "minecraft:sprinting",
+                    (0.3f32).to_f64(),
+                    2u8,
+                )
+                send_packet(mut slots[i].conn, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
+                send_to_watchers(mut slots, eid, S2C_UPDATE_ATTRIBUTES, attr_pkt.view_of())
+            }
         }
     }
 }
@@ -142,8 +249,20 @@ pub fn show_player_look(mut slots: Vec<SessionSlot>, viewer: u64, target: u64, b
         let pkt = equipment_packet(slots[target].conn, books)
         send_packet(mut slots[viewer].conn, S2C_SET_EQUIPMENT, pkt.view_of())
     }
-    if slots[target].conn.sneaking || slots[target].conn.shown_burning || slots[target].conn.shown_using != 0u8 {
-        let pkt = pose_packet(slots[target].conn.entity_id, slots[target].conn.sneaking, slots[target].conn.shown_burning, slots[target].conn.shown_using)
+    if slots[target].conn.sneaking || slots[target].conn.shown_burning || slots[target].conn.shown_sprinting || slots[target].conn.shown_using != 0u8 {
+        let flags: u8 = (if slots[target].conn.shown_burning { 1u8 } else { 0u8 })
+            | (if slots[target].conn.sneaking { 2u8 } else { 0u8 })
+            | (if slots[target].conn.shown_sprinting { 8u8 } else { 0u8 })
+        let pose: i32 = if slots[target].conn.sneaking { 5 } else { 0 }
+        let pkt = dirty_entity_data_packet(
+            slots[target].conn.entity_id,
+            true,
+            flags,
+            slots[target].conn.shown_using != 0u8,
+            slots[target].conn.shown_using,
+            slots[target].conn.sneaking,
+            pose,
+        )
         send_packet(mut slots[viewer].conn, S2C_SET_ENTITY_DATA, pkt.view_of())
     }
 }

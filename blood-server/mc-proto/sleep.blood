@@ -1,0 +1,370 @@
+/// Vanilla 1.21.1 bed sleeping, night skipping, stand-up positioning, and action-bar/advancement
+/// notifications (`BedBlock`, `ServerPlayer.startSleepInBed` / `stopSleepInBed`, `SleepStatus`).
+namespace mc_proto
+
+pub const S2C_SET_ACTION_BAR_TEXT: i32 = 0x4c
+
+/// Encodes `SystemChatS2C` (`0x6c`) with a translatable component and `overlay = false`.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSystemChatPacket.write
+pub fn encode_system_translated(key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 20u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", key)
+    nbt_end_compound(mut out)
+    write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SystemChatS2C` (`0x6c`) for an advancement task announcement:
+/// `chat.type.advancement.task(player_name, chat.square_brackets(title_key))`.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.award
+pub fn encode_advancement_chat(player_name: str, title_key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(player_name.len() + title_key.len() + 96u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", "chat.type.advancement.task")
+    nbt_write_key(mut out, 9u8, "with")
+    out.push_byte(10u8)
+    write_i32_be(mut out, 2)
+    // arg 0: { text: player_name }
+    nbt_str(mut out, "text", player_name)
+    nbt_end_compound(mut out)
+    // arg 1: { translate: "chat.square_brackets", with: [ { translate: title_key } ] }
+    nbt_str(mut out, "translate", "chat.square_brackets")
+    nbt_write_key(mut out, 9u8, "with")
+    out.push_byte(10u8)
+    write_i32_be(mut out, 1)
+    nbt_str(mut out, "translate", title_key)
+    nbt_end_compound(mut out)
+    nbt_end_compound(mut out)
+    nbt_end_compound(mut out)
+    write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SystemChatS2C` (`0x6c`) with a translatable component and `overlay = true` (above hotbar).
+///
+/// @derived net/minecraft/server/level/ServerPlayer.displayClientMessage
+pub fn encode_overlay_translated(key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 20u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", key)
+    nbt_end_compound(mut out)
+    write_bool(mut out, true)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SystemChatS2C` (`0x6c`) with `overlay = true` for `sleep.players_sleeping(sleeping, needed)`.
+///
+/// @derived net/minecraft/server/level/ServerLevel.announceSleepStatus
+priv fn encode_action_bar_sleeping(sleeping: i32, needed: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "translate", "sleep.players_sleeping")
+    nbt_write_key(mut out, 9u8, "with")
+    out.push_byte(8u8)
+    write_i32_be(mut out, 2)
+    let s1: str = "$sleeping"
+    let s2: str = "$needed"
+    out.push_u16_be(s1.len().to_u16())
+    out.push_str(s1)
+    out.push_u16_be(s2.len().to_u16())
+    out.push_str(s2)
+    nbt_end_compound(mut out)
+    write_bool(mut out, true)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetEntityDataS2C` (`0x58`) for player pose (`6`) and sleeping bed pos (`14`).
+///
+/// @derived net/minecraft/world/entity/LivingEntity.startSleeping
+priv fn encode_sleep_entity_data(eid: i32, sleeping: bool, head_pos: mc_world.BlockPos) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    write_varint(mut out, eid)
+    // Entry 6: DATA_POSE (serializer 21 = POSE: 0 = STANDING, 2 = SLEEPING)
+    out.push_byte(6u8)
+    write_varint(mut out, 21)
+    write_varint(mut out, if sleeping { 2 } else { 0 })
+    // Entry 14: SLEEPING_POS_ID (serializer 11 = OPTIONAL_BLOCK_POS)
+    out.push_byte(14u8)
+    write_varint(mut out, 11)
+    if sleeping {
+        write_bool(mut out, true)
+        out.push_u64_be(pack_block_pos_1211(head_pos.x, head_pos.y, head_pos.z))
+    } else {
+        write_bool(mut out, false)
+    }
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Sends `AnimateS2C` (`0x03`) to the actor and every watcher.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.swing
+pub fn send_animate_self_and_watchers(mut slots: Vec<SessionSlot>, actor_idx: u64, anim: u8) {
+    let eid: i32 = slots[actor_idx].conn.entity_id
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, eid)
+    out.push_byte(anim)
+    let pkt = std.bytes.Bytes.into_vec(move out)
+    send_packet(mut slots[actor_idx].conn, S2C_ANIMATE, pkt.view_of())
+    send_to_watchers(mut slots, eid, S2C_ANIMATE, pkt.view_of())
+}
+
+/// @derived net/minecraft/core/Direction.getStepX
+priv fn facing_dx_dz(facing: str) -> (i32, i32) {
+    if facing == "north" {
+        (0, -1)
+    } else if facing == "south" {
+        (0, 1)
+    } else if facing == "west" {
+        (-1, 0)
+    } else {
+        (1, 0)
+    }
+}
+
+/// Whether the Overworld is currently in a sleepable night or thunderstorm.
+///
+/// @derived net/minecraft/world/level/Level.isDay
+priv fn can_sleep_now(host: WorldHost) -> bool {
+    if host.weather_thunder { return true }
+    let t: i64 = ((host.day_time % 24000i64) + 24000i64) % 24000i64
+    if host.weather_rain {
+        t >= 12010i64 && t <= 23991i64
+    } else {
+        t >= 12542i64 && t <= 23459i64
+    }
+}
+
+/// Counts active Play Overworld players and how many are currently sleeping.
+///
+/// @derived net/minecraft/server/players/SleepStatus.update
+priv fn count_overworld_sleepers(slots: [SessionSlot]) -> (i32, i32) {
+    let total: i32 = 0
+    let sleeping: i32 = 0
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        if slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 { continue }
+        total += 1
+        if slots[i].conn.sleeping { sleeping += 1 }
+    }
+    (sleeping, total)
+}
+
+/// Announces current sleep status to every Overworld player via the action bar.
+///
+/// @derived net/minecraft/server/level/ServerLevel.announceSleepStatus
+priv fn announce_sleep_status(mut slots: Vec<SessionSlot>) {
+    let (sleeping, total) = count_overworld_sleepers(slots.view_of())
+    let needed: i32 = if total <= 0 { 1 } else { total }
+    let pkt = if sleeping >= needed {
+        encode_overlay_translated("sleep.skipping_night")
+    } else {
+        encode_action_bar_sleeping(sleeping, needed)
+    }
+    send_in_dim(mut slots, DIM_OVERWORLD, S2C_SYSTEM_CHAT, pkt.view_of())
+}
+
+/// Sets `occupied` on both halves of a bed and broadcasts both `BlockUpdate`s.
+///
+/// @derived net/minecraft/world/level/block/BedBlock.setBedOccupied
+priv fn set_bed_occupied(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, head_pos: mc_world.BlockPos, occupied: bool) {
+    let head_state: u16 = host.get_block_in_dim(dim, head_pos) catch { _ => mc_world.AIR_STATE }
+    if kind_of(head_state) != KIND_BED { return }
+    let occ: str = if occupied { "true" } else { "false" }
+    let next_head: u16 = shape_with(head_state, "occupied", occ)
+    if (try host.set_block_in_dim(dim, head_pos, next_head)) is .Ok(_) {
+        broadcast_block_update_in_dim(mut slots, dim, head_pos, next_head)
+    }
+    let (dx, dz) = facing_dx_dz(shape_prop(head_state, "facing"))
+    let foot_pos = mc_world.BlockPos { x: head_pos.x - dx, y: head_pos.y, z: head_pos.z - dz }
+    let foot_state: u16 = host.get_block_in_dim(dim, foot_pos) catch { _ => mc_world.AIR_STATE }
+    if kind_of(foot_state) == KIND_BED {
+        let next_foot: u16 = shape_with(foot_state, "occupied", occ)
+        if (try host.set_block_in_dim(dim, foot_pos, next_foot)) is .Ok(_) {
+            broadcast_block_update_in_dim(mut slots, dim, foot_pos, next_foot)
+        }
+    }
+}
+
+/// Finds the Vanilla 1.21.1 stand-up position around a bed head.
+///
+/// @derived net/minecraft/world/level/block/BedBlock.findStandUpPosition
+priv fn find_bed_stand_up(host: WorldHost, dim: u8, head_pos: mc_world.BlockPos) -> (f64, f64, f64) {
+    let head_state: u16 = host.get_block_in_dim(dim, head_pos) catch { _ => mc_world.AIR_STATE }
+    let (bdx, bdz): (i32, i32) = if kind_of(head_state) == KIND_BED {
+        facing_dx_dz(shape_prop(head_state, "facing"))
+    } else {
+        (1i32, 0i32)
+    }
+    // Counter-clockwise of bed direction: (bdz, -bdx)
+    let sdx: i32 = bdz
+    let sdz: i32 = 0 - bdx
+    let offsets: [(i32, i32); 10] = [
+        (sdx, sdz),
+        (sdx - bdx, sdz - bdz),
+        (sdx - bdx * 2, sdz - bdz * 2),
+        (0 - bdx * 2, 0 - bdz * 2),
+        (0 - sdx - bdx * 2, 0 - sdz - bdz * 2),
+        (0 - sdx - bdx, 0 - sdz - bdz),
+        (0 - sdx, 0 - sdz),
+        (0 - sdx + bdx, 0 - sdz + bdz),
+        (bdx, bdz),
+        (sdx + bdx, sdz + bdz),
+    ]
+    for i in 0u64..10u64 {
+        let (ox, oz) = offsets[i]
+        let cx: i32 = head_pos.x + ox
+        let cy: i32 = head_pos.y
+        let cz: i32 = head_pos.z + oz
+        let feet: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: cx, y: cy, z: cz }) catch { _ => mc_world.AIR_STATE }
+        let head: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: cx, y: cy + 1, z: cz }) catch { _ => mc_world.AIR_STATE }
+        let floor: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: cx, y: cy - 1, z: cz }) catch { _ => mc_world.AIR_STATE }
+        if mc_world.is_passable_state(feet) && mc_world.is_passable_state(head) && !mc_world.is_passable_state(floor) {
+            return (cx.to_f64() + 0.5, cy.to_f64(), cz.to_f64() + 0.5)
+        }
+    }
+    (head_pos.x.to_f64() + 0.5, head_pos.y.to_f64() + 1.0, head_pos.z.to_f64() + 0.5)
+}
+
+/// Handles right-clicking a bed block (`BedBlock.useWithoutItem`).
+///
+/// @derived net/minecraft/world/level/block/BedBlock.useWithoutItem
+pub fn try_use_bed(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    state: u16,
+    sequence: i32,
+    mut host: WorldHost,
+) -> bool {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    send_animate_self_and_watchers(mut slots, actor_idx, 0u8)
+    if dim != DIM_OVERWORLD { return true }
+
+    let (dx, dz) = facing_dx_dz(shape_prop(state, "facing"))
+    let head_pos: mc_world.BlockPos = if shape_prop(state, "part") == "foot" {
+        mc_world.BlockPos { x: pos.x + dx, y: pos.y, z: pos.z + dz }
+    } else {
+        pos
+    }
+
+    // Set spawn point to bed head if changed
+    let spawn_changed: bool = match slots[actor_idx].conn.respawn_pos {
+        .Some(prev) => prev != head_pos || slots[actor_idx].conn.respawn_dim != dim,
+        .None => true,
+    }
+    if spawn_changed {
+        slots[actor_idx].conn.respawn_pos = .Some(head_pos)
+        slots[actor_idx].conn.respawn_dim = dim
+        let msg = encode_system_translated("block.minecraft.set_spawn")
+        send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, msg.view_of())
+    }
+
+    if !can_sleep_now(host) {
+        let bar = encode_overlay_translated("block.minecraft.bed.no_sleep")
+        send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, bar.view_of())
+        return true
+    }
+
+    set_bed_occupied(mut slots, mut host, dim, head_pos, true)
+    slots[actor_idx].conn.sleeping = true
+    slots[actor_idx].conn.sleep_pos = head_pos
+    slots[actor_idx].conn.sleep_ticks = 0
+    let eid: i32 = slots[actor_idx].conn.entity_id
+    let meta = encode_sleep_entity_data(eid, true, head_pos)
+    send_packet(mut slots[actor_idx].conn, S2C_SET_ENTITY_DATA, meta.view_of())
+    send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, meta.view_of())
+
+    if !slots[actor_idx].conn.slept_advancement {
+        slots[actor_idx].conn.slept_advancement = true
+        let adv = encode_advancement_chat(slots[actor_idx].conn.username.clone(), "advancements.adventure.sleep_in_bed.title")
+        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, adv.view_of())
+    }
+    announce_sleep_status(mut slots)
+    true
+}
+
+/// Wakes a sleeping player, clears the bed's occupied flag, and moves them to the stand-up spot.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.stopSleepInBed
+pub fn wake_player(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
+    if !slots[si].conn.sleeping { return }
+    let dim: u8 = slots[si].conn.dimension
+    let head_pos: mc_world.BlockPos = slots[si].conn.sleep_pos
+    set_bed_occupied(mut slots, mut host, dim, head_pos, false)
+    slots[si].conn.sleeping = false
+    slots[si].conn.sleep_ticks = 0
+    let eid: i32 = slots[si].conn.entity_id
+    let meta = encode_sleep_entity_data(eid, false, head_pos)
+    send_packet(mut slots[si].conn, S2C_SET_ENTITY_DATA, meta.view_of())
+    send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, meta.view_of())
+    send_animate_self_and_watchers(mut slots, si, 2u8)
+
+    let (wx, wy, wz) = find_bed_stand_up(host, dim, head_pos)
+    slots[si].conn.x = wx
+    slots[si].conn.y = wy
+    slots[si].conn.z = wz
+    slots[si].conn.teleport_id += 1
+    let tid: i32 = slots[si].conn.teleport_id
+    let tp = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut tp, wx)
+    write_f64_be(mut tp, wy)
+    write_f64_be(mut tp, wz)
+    write_f32_be(mut tp, slots[si].conn.yaw)
+    write_f32_be(mut tp, slots[si].conn.pitch)
+    tp.push_byte(0u8)
+    write_varint(mut tp, tid)
+    send_packet(mut slots[si].conn, S2C_SYNC_PLAYER_POS, tp.view_of())
+}
+
+/// Handles `PlayerCommand(STOP_SLEEPING)` when a player leaves bed early.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handlePlayerCommand
+pub fn stop_sleeping_early(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) {
+    if !slots[actor_idx].conn.sleeping { return }
+    wake_player(mut slots, actor_idx, mut host)
+    announce_sleep_status(mut slots)
+}
+
+/// Advances sleeping players each server tick and skips the night after 100 sleep ticks.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tick
+pub fn step_sleep(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let total: i32 = 0
+    let deep: i32 = 0
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        if slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 { continue }
+        total += 1
+        if slots[i].conn.sleeping {
+            slots[i].conn.sleep_ticks += 1
+            if slots[i].conn.sleep_ticks >= 100 { deep += 1 }
+        }
+    }
+    if total > 0 && deep >= total {
+        let rem: i64 = ((host.day_time % 24000i64) + 24000i64) % 24000i64
+        host.day_time += 24000i64 - rem
+        if host.weather_rain || host.weather_thunder {
+            host.weather_rain = false
+            host.weather_thunder = false
+            let end_rain = encode_game_event(GAME_EVENT_END_RAINING, 0.0f32)
+            let rain_lvl = encode_game_event(GAME_EVENT_RAIN_LEVEL, 0.0f32)
+            let thunder_lvl = encode_game_event(GAME_EVENT_THUNDER_LEVEL, 0.0f32)
+            broadcast_to_all_play(mut slots, S2C_GAME_EVENT, end_rain.view_of())
+            broadcast_to_all_play(mut slots, S2C_GAME_EVENT, rain_lvl.view_of())
+            broadcast_to_all_play(mut slots, S2C_GAME_EVENT, thunder_lvl.view_of())
+        }
+        let tpkt = host.time_packet()
+        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+        for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.sleeping {
+                wake_player(mut slots, i, mut host)
+            }
+        }
+    }
+}

@@ -432,6 +432,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (_entity, p1) = read_varint(payload, 0u64)?
         let (action, _p2) = read_varint(payload, p1)?
         if action == 0 || action == 1 { conn.sneaking = action == 0 }
+        if action == 2 { actions.push(ClientAction.StopSleeping) }
         if action == 3 || action == 4 { conn.sprinting = action == 3 }
         if action == 8 { conn.gliding = !conn.armor[1].is_empty() && item_name_1211(conn.armor[1].item_id) == "elytra" }
     } else if packet_id == C2S_SWING_ARM {
@@ -943,6 +944,9 @@ pub fn dispatch_client_actions(
                 handle_player_perform_respawn(mut slots, actor_idx, mut host)
                 need_vis_sync = true
             },
+            ClientAction.StopSleeping => {
+                stop_sleeping_early(mut slots, actor_idx, mut host)
+            },
             ClientAction.UpdateSign { pkt } => {
                 let be_idx: u64 = host.block_entities.ensure_at(pkt.pos, BlockEntityKind.Sign)
                 plugin_write_sign(mut host, mut slots, actor_idx, be_idx, pkt.pos, pkt.is_front, pkt.lines.view_of())
@@ -1425,6 +1429,7 @@ pub fn step_server_tick(
     step_mechanical_entities(mut slots, mut host)
     step_end_dragon_tick(mut slots, mut host)
     step_combat_and_hunger(mut slots, mut host)
+    step_sleep(mut slots, mut host)
     let night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
     if night_spawned > 0u64 {
         host.entities_dirty = true
