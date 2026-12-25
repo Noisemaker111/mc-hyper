@@ -281,8 +281,16 @@ priv fn check_chunk_crossing(conn: ConnState, mut actions: Vec<ClientAction>) {
 /// A move sent before the client heard of a teleport says where the player was, not where they are.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
-priv fn moved_before_teleport(conn: ConnState) -> bool {
-    conn.teleport_id > 1 && conn.confirmed_teleport != conn.teleport_id
+priv fn moved_before_teleport(mut conn: ConnState, x: f64, y: f64, z: f64) -> bool {
+    if conn.teleport_id <= 1 || conn.confirmed_teleport == conn.teleport_id { return false }
+    let dx: f64 = x - conn.x
+    let dy: f64 = y - conn.y
+    let dz: f64 = z - conn.z
+    if dx * dx + dy * dy + dz * dz <= 4.0 {
+        conn.confirmed_teleport = conn.teleport_id
+        return false
+    }
+    true
 }
 
 priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut books: BookStore) fails { WireError } {
@@ -350,7 +358,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (y, p2) = read_f64_be(payload, p1)?
         let (z, p3) = read_f64_be(payload, p2)?
         let (on_ground, _p4) = read_bool(payload, p3)?
-        if moved_before_teleport(conn) { return }
+        if moved_before_teleport(mut conn, x, y, z) { return }
         move_player(mut conn, x, y, z, on_ground)
         conn.pos_dirty = true
         check_chunk_crossing(conn, mut actions)
@@ -362,7 +370,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (yaw, p4) = read_f32_be(payload, p3)?
         let (pitch, p5) = read_f32_be(payload, p4)?
         let (on_ground, _p6) = read_bool(payload, p5)?
-        if moved_before_teleport(conn) { return }
+        if moved_before_teleport(mut conn, x, y, z) { return }
         move_player(mut conn, x, y, z, on_ground)
         conn.yaw = yaw
         conn.pitch = pitch
