@@ -130,7 +130,9 @@ pub fn apply_damage_to_player(
 
     let target_eid: i32 = slots[target_idx].conn.entity_id
     slots[target_idx].conn.hurt_cooldown = 10u8
-    let taken: f32 = armor_absorb(slots[target_idx].conn, damage, source_type_id)
+    let resisted: i32 = std.num.min(effect_level(slots[target_idx].conn, EFFECT_RESISTANCE), 5)
+    let after: f32 = if source_type_id == DAMAGE_TYPE_GENERIC_KILL { damage } else { damage * (1.0f32 - resisted.to_f32() / 5.0f32) }
+    let taken: f32 = armor_absorb(slots[target_idx].conn, after, source_type_id)
     wear_armor(mut slots[target_idx].conn, damage, source_type_id)
     let next_hp: f32 = slots[target_idx].conn.health - taken
     if next_hp < 0.0f32 {
@@ -294,7 +296,10 @@ pub fn handle_player_attack_entity(
     } else {
         0
     }
-    let dmg: f32 = weapon_melee_damage(held_id)
+    let strength: i32 = effect_level(slots[actor_idx].conn, EFFECT_STRENGTH)
+    let weakness: i32 = effect_level(slots[actor_idx].conn, EFFECT_WEAKNESS)
+    let dmg: f32 = weapon_melee_damage(held_id) + (3 * strength - 4 * weakness).to_f32()
+    if dmg < 0.0f32 { dmg = 0.0f32 }
     // Apply Sharpness enchantment bonus (`+0.5 * level + 0.5`, exact Vanilla 1.21.1 formula)
     if hs < slots[actor_idx].conn.hotbar.len() {
         let level: i32 = enchant_level(slots[actor_idx].conn.hotbar[hs].data, ENCHANT_SHARPNESS)

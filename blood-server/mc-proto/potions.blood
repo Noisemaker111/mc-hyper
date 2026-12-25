@@ -1,0 +1,182 @@
+/// Potions in use: a splash potion thrown and burst, and a potion or a bucket of milk drunk.
+///
+/// @derived net/minecraft/world/entity/projectile/ThrownPotion.onHit
+namespace mc_proto
+
+priv const ENTITY_TYPE_THROWN_POTION: i32 = 82
+/// A drink takes this long.
+priv const DRINK_TICKS: i32 = 32
+priv const ENTITY_EVENT_USED_ITEM: u8 = 9u8
+
+/// @derived net/minecraft/world/item/ThrowablePotionItem.use
+pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) -> bool {
+    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+    if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[at].is_empty() { return false }
+    let held: ItemStack = slots[actor_idx].conn.hotbar[at]
+    if item_name_1211(held.item_id) != "splash_potion" { return false }
+    let owner: i32 = slots[actor_idx].conn.entity_id
+    let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
+    let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
+    // A thrown potion leaves twenty degrees above the eye's line.
+    let dx: f64 = -std.f64.sin(yaw) * std.f64.cos(pitch)
+    let dy: f64 = -std.f64.sin(pitch - 20.0 * DEG)
+    let dz: f64 = std.f64.cos(yaw) * std.f64.cos(pitch)
+    let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let r = JavaRandom.new(owner * 31 + host.mech.next_entity_id)
+    let vx: f64 = (dx / long + spread(mut r)) * 0.5
+    let vy: f64 = (dy / long + spread(mut r)) * 0.5
+    let vz: f64 = (dz / long + spread(mut r)) * 0.5
+    shoot_arrow(mut slots, mut host, ArrowEntity {
+        entity_id: 0,
+        x: slots[actor_idx].conn.x,
+        y: slots[actor_idx].conn.y + 1.52,
+        z: slots[actor_idx].conn.z,
+        vx,
+        vy,
+        vz,
+        age_ticks: 0u16,
+        active: true,
+        dim: slots[actor_idx].conn.dimension,
+        owner,
+        pickup: 0u8,
+        potion: held.data.potion,
+        item_id: held.item_id,
+    })
+    if slots[actor_idx].conn.game_mode != 1 {
+        slots[actor_idx].conn.hotbar[at].count -= 1
+        if slots[actor_idx].conn.hotbar[at].count <= 0 { slots[actor_idx].conn.hotbar[at] = ItemStack.empty() }
+        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+    }
+    true
+}
+
+/// The colour a burst takes from its effect.
+///
+/// @derived net/minecraft/world/effect/MobEffects
+priv fn effect_colour(id: i32) -> i32 {
+    match id {
+        0 => 0x33EBFF,
+        1 => 0x8BAFE0,
+        4 => 0xFFC700,
+        5 => 0xF82423,
+        6 => 0xA9656A,
+        7 => 0xFDFF84,
+        9 => 0xCD5CAB,
+        10 => 0x9146F0,
+        11 => 0xFF9900,
+        12 => 0x98DAC0,
+        13 => 0xF6F6F6,
+        15 => 0xC2FF66,
+        17 => 0x484D48,
+        18 => 0x87A363,
+        19 => 0x736156,
+        _ => 0x385DC6,
+    }
+}
+
+/// How much of the burst reaches something standing at `x`, `y`, `z`; nothing past four blocks.
+///
+/// @derived net/minecraft/world/entity/projectile/ThrownPotion.applySplash
+priv fn burst_reach(a: ArrowEntity, x: f64, y: f64, z: f64, direct: bool) -> Option<f64> {
+    if std.f64.abs(x - a.x) > 4.55 || std.f64.abs(z - a.z) > 4.55 || y + 1.8 < a.y - 2.0 || y > a.y + 2.25 { return .None }
+    let d2: f64 = (x - a.x) * (x - a.x) + (y - a.y) * (y - a.y) + (z - a.z) * (z - a.z)
+    if d2 >= 16.0 { return .None }
+    .Some(if direct { 1.0 } else { 1.0 - std.f64.sqrt(d2) / 4.0 })
+}
+
+/// The bottle breaks: its effects reach every player around it, the instant ones mobs too.
+///
+/// @derived net/minecraft/world/entity/projectile/ThrownPotion.applySplash
+pub fn burst_potion(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, direct_eid: i32) {
+    let effects: Vec<ActiveEffect> = potion_effects(a.potion)
+    let instant: bool = !effects.is_empty() && effects[0].ticks == 1
+    let colour: i32 = if effects.is_empty() { 0x385DC6 } else { effect_colour(effects[0].id) }
+    let ev = std.bytes.Bytes.with_capacity(20u64)
+    write_i32_be(mut ev, if instant { 2007 } else { 2002 })
+    ev.push_u64_be(pack_block_pos_1211(floor_f64_i32(a.x), floor_f64_i32(a.y), floor_f64_i32(a.z)))
+    // Opaque: the alpha byte is set, as stock sends it.
+    write_i32_be(mut ev, colour - 16777216)
+    ev.push_byte(0u8)
+    send_in_dim(mut slots, a.dim, S2C_LEVEL_EVENT, std.bytes.Bytes.into_vec(move ev).view_of())
+
+    for ti in 0u64..slots.len() {
+        if !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.dimension != a.dim { continue }
+        if slots[ti].conn.is_dead || slots[ti].conn.game_mode == 3 { continue }
+        let direct: bool = slots[ti].conn.entity_id == direct_eid
+        let .Some(near) = burst_reach(a, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, direct) else { continue }
+        for e in effects.view_of() {
+            if e.ticks == 1 {
+                let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
+                let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
+                if e.id == EFFECT_HEAL {
+                    heal_player(mut slots[ti].conn, amount.to_f32())
+                } else {
+                    let _ = apply_damage_to_player(mut slots, ti, amount.to_f32(), DAMAGE_TYPE_MAGIC, a.owner, "was killed by magic")
+                }
+            } else {
+                let ticks: i32 = (near * e.ticks.to_f64() + 0.5).to_i64().to_i32()
+                if ticks > 20 { apply_effect(mut slots, ti, ActiveEffect { id: e.id, amplifier: e.amplifier, ticks }) }
+            }
+        }
+    }
+
+    if !instant || a.dim != DIM_OVERWORLD { return }
+    let e: ActiveEffect = effects[0]
+    let n: u64 = host.mobs.len()
+    for mi in 0u64..n {
+        if mi >= host.mobs.len() { break }
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == 0u8 { continue }
+        let target: i32 = mv.id[mi]
+        // Healing harms the undead, and harming heals them.
+        let undead: bool = mv.kind[mi] == 3u8 || mv.kind[mi] == 4u8
+        if (e.id == EFFECT_HEAL) != undead { continue }
+        let .Some(near) = burst_reach(a, mv.x[mi], mv.y[mi], mv.z[mi], target == direct_eid) else { continue }
+        let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
+        let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
+        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, a.owner, a.entity_id, 0.0f32, .None)
+    }
+}
+
+/// Using a potion or a bucket of milk starts drinking it; true when one is in hand.
+///
+/// @derived net/minecraft/world/item/PotionItem.use
+pub fn start_drink(mut conn: ConnState) -> bool {
+    let at: u64 = conn.held_slot.to_u64()
+    if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
+    let name: str = item_name_1211(conn.hotbar[at].item_id)
+    if name != "potion" && name != "milk_bucket" { return false }
+    conn.draw_ticks = 0
+    true
+}
+
+/// Finishes the drinks that have been held long enough: the effects, or for milk their end, and
+/// the empty vessel back.
+///
+/// @derived net/minecraft/world/item/PotionItem.finishUsingItem
+pub fn step_drinking(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.draw_ticks < DRINK_TICKS { continue }
+        let at: u64 = slots[si].conn.held_slot.to_u64()
+        if at >= slots[si].conn.hotbar.len() { continue }
+        let held: ItemStack = slots[si].conn.hotbar[at]
+        let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
+        if name != "potion" && name != "milk_bucket" { continue }
+        slots[si].conn.draw_ticks = -1
+        let done = encode_entity_event(slots[si].conn.entity_id, ENTITY_EVENT_USED_ITEM)
+        send_packet(mut slots[si].conn, S2C_ENTITY_EVENT, done.view_of())
+        if name == "milk_bucket" {
+            clear_effects(mut slots[si].conn)
+        } else {
+            for e in potion_effects(held.data.potion).view_of() {
+                apply_effect(mut slots, si, e)
+            }
+        }
+        if slots[si].conn.game_mode == 1 { continue }
+        let empty: str = if name == "milk_bucket" { "minecraft:bucket" } else { "minecraft:glass_bottle" }
+        if parse_item_name_1211(empty) is .Some(id) {
+            slots[si].conn.hotbar[at] = ItemStack { item_id: id, count: 1 }
+            sync_hotbar_slot(mut slots[si].conn, at, host.books)
+        }
+    }
+}

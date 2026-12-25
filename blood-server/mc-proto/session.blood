@@ -143,6 +143,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let time_pkt = host.time_packet()
     send_packet(mut conn, S2C_SET_TIME, time_pkt.view_of())
     send_weather(mut conn, host)
+    send_effects(mut conn)
 
     // 5. GameEventS2C(13 = StartWaitingForLevelChunks) (0x22)
     let ge = encode_game_event(GAME_EVENT_START_WAITING_CHUNKS, 0.0f32)
@@ -891,7 +892,9 @@ pub fn dispatch_client_actions(
                     continue
                 }
                 if !equip_held(mut slots[actor_idx].conn, host.books) && !start_draw(mut slots[actor_idx].conn) && !open_held_book(mut slots[actor_idx].conn) {
-                    let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
+                    if !start_drink(mut slots[actor_idx].conn) && !throw_potion(mut slots, actor_idx, mut host) {
+                        let _ = handle_player_eat_food(mut slots, actor_idx, host.books)
+                    }
                 }
             },
             ClientAction.ReleaseUseItem => release_bow(mut slots, actor_idx, mut host),

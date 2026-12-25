@@ -262,6 +262,7 @@ async function gear() {
     await client(server, "gear", `gear-${kind}.txt`);
     await server.stop();
   }));
+  compare("potion bursts and harm, MC Hyper against stock", "gear-ours.txt", "gear-stock.txt", () => 2, false, /^(burst|harm) /);
 }
 
 async function dims() {

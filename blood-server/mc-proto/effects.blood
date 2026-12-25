@@ -1,0 +1,246 @@
+/// Status effects: what each potion gives, how a player carries it, and what it does each tick.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance.tick
+namespace mc_proto
+
+/// One effect on a player; `id` is the `minecraft:mob_effect` registry index.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance
+@derive(Copy, Eq, Show)
+pub struct ActiveEffect {
+    pub id: i32
+    pub amplifier: i32
+    pub ticks: i32
+}
+
+pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
+pub const S2C_REMOVE_MOB_EFFECT: i32 = 0x43
+const EFFECT_STRENGTH: i32 = 4
+const EFFECT_HEAL: i32 = 5
+priv const EFFECT_HARM: i32 = 6
+priv const EFFECT_REGENERATION: i32 = 9
+const EFFECT_RESISTANCE: i32 = 10
+const EFFECT_WEAKNESS: i32 = 17
+priv const EFFECT_POISON: i32 = 18
+priv const EFFECT_WITHER: i32 = 19
+const DAMAGE_TYPE_MAGIC: i32 = 25
+const DAMAGE_TYPE_WITHER: i32 = 45
+
+
+/// @derived net/minecraft/world/effect/MobEffect
+priv fn effect_name(id: i32) -> str {
+    let names = EFFECT_NAMES.split(" ")
+    if id < 0 || id.to_i64().to_u64() >= names.len() { return "" }
+    "minecraft:${names[id.to_i64().to_u64()]}"
+}
+
+/// @derived net/minecraft/world/effect/MobEffect
+priv fn effect_by_name(name: str) -> Option<i32> {
+    let names = EFFECT_NAMES.split(" ")
+    for i in 0u64..names.len() {
+        if name == "minecraft:${names[i]}" { return .Some(i.to_u32().to_i32()) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/item/alchemy/Potions
+priv fn add_row(mut out: Vec<ActiveEffect>, id: i32, amplifier: i32, ticks: i32) { out.push(ActiveEffect { id, amplifier, ticks }) }
+
+/// The effects of potion `potion` (registry index plus one, as a stack holds it). An instant one
+/// lasts one tick.
+///
+/// @derived net/minecraft/world/item/alchemy/Potions
+pub fn potion_effects(potion: i32) -> Vec<ActiveEffect> {
+    let out: Vec<ActiveEffect> = []
+    let full: str = potion_name(potion)
+    if full.is_empty() { return out }
+    let name: str = full["minecraft:".len()..full.len()].clone()
+    let long: bool = name.starts_with("long_")
+    let strong: bool = name.starts_with("strong_")
+    let base: str = if long { name["long_".len()..name.len()].clone() } else if strong { name["strong_".len()..name.len()].clone() } else { name }
+    let level: i32 = if strong { 1 } else { 0 }
+    if base == "night_vision" || base == "invisibility" || base == "fire_resistance" || base == "water_breathing" {
+        let id: i32 = if base == "night_vision" { 15 } else if base == "invisibility" { 13 } else if base == "fire_resistance" { 11 } else { 12 }
+        add_row(mut out, id, 0, if long { 9600 } else { 3600 })
+    } else if base == "swiftness" || base == "strength" || base == "leaping" {
+        let id: i32 = if base == "swiftness" { 0 } else if base == "strength" { EFFECT_STRENGTH } else { 7 }
+        add_row(mut out, id, level, if long { 9600 } else if strong { 1800 } else { 3600 })
+    } else if base == "slowness" {
+        add_row(mut out, 1, if strong { 3 } else { 0 }, if long { 4800 } else if strong { 400 } else { 1800 })
+    } else if base == "turtle_master" {
+        let ticks: i32 = if long { 800 } else { 400 }
+        add_row(mut out, 1, if strong { 5 } else { 3 }, ticks)
+        add_row(mut out, EFFECT_RESISTANCE, if strong { 3 } else { 2 }, ticks)
+    } else if base == "healing" || base == "harming" {
+        add_row(mut out, if base == "healing" { EFFECT_HEAL } else { EFFECT_HARM }, level, 1)
+    } else if base == "poison" || base == "regeneration" {
+        let id: i32 = if base == "poison" { EFFECT_POISON } else { EFFECT_REGENERATION }
+        add_row(mut out, id, level, if long { 1800 } else if strong { if id == EFFECT_POISON { 432 } else { 450 } } else { 900 })
+    } else if base == "weakness" {
+        add_row(mut out, EFFECT_WEAKNESS, 0, if long { 4800 } else { 1800 })
+    } else if base == "slow_falling" {
+        add_row(mut out, 27, 0, if long { 4800 } else { 1800 })
+    } else if base == "luck" {
+        add_row(mut out, 25, 0, 6000)
+    } else if base == "wind_charged" {
+        add_row(mut out, 35, 0, 3600)
+    } else if base == "weaving" {
+        add_row(mut out, 36, 0, 3600)
+    } else if base == "oozing" {
+        add_row(mut out, 37, 0, 3600)
+    } else if base == "infested" {
+        add_row(mut out, 38, 0, 3600)
+    }
+    out
+}
+
+/// The amplifier plus one of effect `id` on a player, 0 without it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getEffect
+pub fn effect_level(conn: ConnState, id: i32) -> i32 {
+    for e in conn.effects.view_of() {
+        if e.id == id { return e.amplifier + 1 }
+    }
+    0
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket.write
+priv fn effect_packet(entity_id: i32, e: ActiveEffect) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, entity_id)
+    write_varint(mut out, e.id)
+    write_varint(mut out, e.amplifier)
+    write_varint(mut out, e.ticks)
+    out.push_byte(6u8) // particles and icon
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Every effect the player carries, sent as they join.
+///
+/// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
+pub fn send_effects(mut conn: ConnState) {
+    for i in 0u64..conn.effects.len() {
+        let pkt = effect_packet(conn.entity_id, conn.effects[i])
+        send_packet(mut conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
+    }
+}
+
+/// Gives a player an effect, or restores health at once for an instant one. A weaker or shorter
+/// effect of the same kind changes nothing.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.addEffect
+pub fn apply_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
+    if e.id == EFFECT_HEAL {
+        heal_player(mut slots[target].conn, (4 << e.amplifier).to_f32())
+        return
+    }
+    if e.id == EFFECT_HARM {
+        let _ = apply_damage_to_player(mut slots, target, (6 << e.amplifier).to_f32(), DAMAGE_TYPE_MAGIC, 0, "was killed by magic")
+        return
+    }
+    let found = false
+    for i in 0u64..slots[target].conn.effects.len() {
+        let have: ActiveEffect = slots[target].conn.effects[i]
+        if have.id != e.id { continue }
+        if e.amplifier < have.amplifier || e.amplifier == have.amplifier && e.ticks <= have.ticks { return }
+        slots[target].conn.effects[i] = e
+        found = true
+    }
+    if !found { slots[target].conn.effects.push(e) }
+    let pkt = effect_packet(slots[target].conn.entity_id, e)
+    send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.heal
+fn heal_player(mut conn: ConnState, amount: f32) {
+    if conn.is_dead || conn.health >= 20.0f32 { return }
+    conn.health = if conn.health + amount > 20.0f32 { 20.0f32 } else { conn.health + amount }
+    let hp = encode_set_health(conn.health, conn.food, conn.saturation)
+    send_packet(mut conn, S2C_SET_HEALTH, hp.view_of())
+}
+
+/// Removes every effect, as milk and death do.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.removeAllEffects
+pub fn clear_effects(mut conn: ConnState) {
+    for i in 0u64..conn.effects.len() {
+        let out = std.bytes.Bytes.with_capacity(8u64)
+        write_varint(mut out, conn.entity_id)
+        write_varint(mut out, conn.effects[i].id)
+        let pkt = std.bytes.Bytes.into_vec(move out)
+        send_packet(mut conn, S2C_REMOVE_MOB_EFFECT, pkt.view_of())
+    }
+    conn.effects.clear()
+}
+
+/// Counts every effect down, heals and harms on their beats, and drops the ones that run out.
+///
+/// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
+pub fn step_effects(mut slots: Vec<SessionSlot>) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.effects.is_empty() { continue }
+        if slots[si].conn.is_dead {
+            slots[si].conn.effects.clear()
+            continue
+        }
+        let i: u64 = slots[si].conn.effects.len()
+        while i > 0u64 {
+            i -= 1u64
+            if i >= slots[si].conn.effects.len() { continue }
+            let e: ActiveEffect = slots[si].conn.effects[i]
+            let shift: i32 = std.num.min(e.amplifier, 5)
+            if e.id == EFFECT_REGENERATION && e.ticks % std.num.max(1, 50 >> shift) == 0 { heal_player(mut slots[si].conn, 1.0f32) }
+            if e.id == EFFECT_POISON && e.ticks % std.num.max(1, 25 >> shift) == 0 && slots[si].conn.health > 1.0f32 {
+                let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_MAGIC, 0, "was killed by magic")
+            }
+            if e.id == EFFECT_WITHER && e.ticks % std.num.max(1, 40 >> shift) == 0 {
+                let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_WITHER, 0, "withered away")
+            }
+            if i >= slots[si].conn.effects.len() { continue }
+            slots[si].conn.effects[i].ticks -= 1
+            if slots[si].conn.effects[i].ticks <= 0 {
+                let out = std.bytes.Bytes.with_capacity(8u64)
+                write_varint(mut out, slots[si].conn.entity_id)
+                write_varint(mut out, e.id)
+                let pkt = std.bytes.Bytes.into_vec(move out)
+                send_packet(mut slots[si].conn, S2C_REMOVE_MOB_EFFECT, pkt.view_of())
+                let last: u64 = slots[si].conn.effects.len() - 1u64
+                if i != last { slots[si].conn.effects[i] = slots[si].conn.effects[last] }
+                let _gone: ActiveEffect = slots[si].conn.effects.pop() catch {
+                    NotFound { .. } => e,
+                }
+            }
+        }
+    }
+}
+
+/// `active_effects` of a player's file.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.readAdditionalSaveData
+pub fn read_effects(data: anvil.NbtCompound, mut out: Vec<ActiveEffect>) {
+    out.clear()
+    let .Some(at) = data.find_index("active_effects") else { return }
+    let .List { list } = data.entries[at].tag else { return }
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        if effect_by_name(pd_str(c, "id")) is .Some(id) {
+            out.push(ActiveEffect { id, amplifier: (pd_int(c, "amplifier") ?? 0i64).to_i32(), ticks: (pd_int(c, "duration") ?? 0i64).to_i32() })
+        }
+    }
+}
+
+/// @derived net/minecraft/world/effect/MobEffectInstance.save
+pub fn effects_tag(effects: [ActiveEffect]) -> anvil.NbtTag {
+    let items: Vec<anvil.NbtTag> = []
+    for e in effects {
+        let c = anvil.NbtCompound.with_capacity(6u64)
+        c.push("id", anvil.NbtTag.String { v: effect_name(e.id) })
+        c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() })
+        c.push("duration", anvil.NbtTag.Int { v: e.ticks })
+        c.push("ambient", anvil.NbtTag.Byte { v: 0i8 })
+        c.push("show_particles", anvil.NbtTag.Byte { v: 1i8 })
+        c.push("show_icon", anvil.NbtTag.Byte { v: 1i8 })
+        items.push(anvil.NbtTag.Compound { compound: move c })
+    }
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) }
+}

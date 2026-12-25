@@ -116,8 +116,19 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
     arrow.entity_id = host.mech.next_entity_id
     host.mech.next_entity_id += 1
     host.mech.arrows.push(arrow)
-    encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, ENTITY_TYPE_ARROW, arrow.x, arrow.y, arrow.z, 0.0f32, 0.0f32, arrow.owner)
+    let kind: i32 = if arrow.potion > 0 { ENTITY_TYPE_THROWN_POTION } else { ENTITY_TYPE_ARROW }
+    encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, kind, arrow.x, arrow.y, arrow.z, 0.0f32, 0.0f32, arrow.owner)
     send_in_dim(mut slots, arrow.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    if arrow.potion > 0 {
+        // Which bottle it looks like (index 8, `ITEM_STACK`).
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        write_varint(mut out, arrow.entity_id)
+        out.push_byte(8u8)
+        write_varint(mut out, 7)
+        write_wire_slot(mut out, ItemStack { item_id: arrow.item_id, count: 1, data: ItemData { potion: arrow.potion } }, host.books)
+        out.push_byte(0xffu8)
+        send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+    }
     let motion = encode_set_entity_motion(arrow.entity_id, arrow.vx, arrow.vy, arrow.vz)
     send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_MOTION, motion.view_of())
 }
@@ -129,10 +140,11 @@ priv fn open_air(host: WorldHost, x: f64, y: f64, z: f64) -> bool {
     mc_world.is_passable_state(state ?? mc_world.AIR_STATE)
 }
 
-/// The arrow's hit on the first mob or player its tip is inside.
+/// The arrow's hit on the first mob or player its tip is inside; `from` is the arrow as the tick
+/// began, where a bottle bursts.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
-priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) -> bool {
+priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, from: ArrowEntity) -> bool {
     let speed: f64 = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
     let exact: f64 = speed * a.base
     let points: i32 = exact.to_i64().to_i32()
@@ -155,6 +167,10 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             }
         }
         if found is .Some(mi) {
+            if a.potion > 0 {
+                burst_potion(mut slots, mut host, from, host.mobs.mobs.view_of().id[mi])
+                return true
+            }
             let killer: Option<u64> = .None
             for si in 0u64..slots.len() {
                 if slots[si].active && slots[si].conn.entity_id == a.owner { killer = .Some(si) }
@@ -176,6 +192,10 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         if slots[ti].conn.entity_id == a.owner && a.age_ticks <= 5u16 { continue }
         if std.f64.abs(slots[ti].conn.x - a.x) > 0.6 || std.f64.abs(slots[ti].conn.z - a.z) > 0.6 { continue }
         if a.y < slots[ti].conn.y - 0.3 || a.y > slots[ti].conn.y + 2.1 { continue }
+        if a.potion > 0 {
+            burst_potion(mut slots, mut host, from, slots[ti].conn.entity_id)
+            return true
+        }
         let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
         let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
         let _ = apply_damage_to_player(mut slots, ti, points.to_f32(), DAMAGE_TYPE_ARROW, a.owner, death)
@@ -227,11 +247,16 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     let sx: f64 = a.vx / parts.to_f64()
     let sy: f64 = a.vy / parts.to_f64()
     let sz: f64 = a.vz / parts.to_f64()
+    let from: ArrowEntity = a
     for _ in 0i64..parts {
         let nx: f64 = a.x + sx
         let ny: f64 = a.y + sy
         let nz: f64 = a.z + sz
         if !open_air(host, nx, ny, nz) {
+            if a.potion > 0 {
+                burst_potion(mut slots, mut host, from, 0)
+                return true
+            }
             a.stuck = true
             a.age_ticks = 0u16
             a.in_x = floor_f64_i32(nx)
@@ -249,7 +274,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         a.x = nx
         a.y = ny
         a.z = nz
-        if hit_living(mut slots, mut host, a) { return true }
+        if hit_living(mut slots, mut host, a, from) { return true }
     }
     let drag: f64 = 0.99
     a.vx *= drag

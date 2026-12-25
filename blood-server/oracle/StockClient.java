@@ -224,6 +224,10 @@ public class StockClient {
     static final Map<Integer, ItemStack> holding = new HashMap<>();
     static final Set<BlockPos> burst = new HashSet<>();
     static final Set<Integer> damaged = new HashSet<>();
+    /** Our own status effects, by name, as `amplifier`; and the potion bursts told to us. */
+    static final Map<String, Integer> effects = new TreeMap<>();
+    static final List<String> splashes = new ArrayList<>();
+    static float lastBlow;
     static boolean flat;
     static long daytime;
     static boolean raining;
@@ -403,6 +407,8 @@ public class StockClient {
             play(new ServerboundAcceptTeleportationPacket(m.getId()));
             play(new ServerboundMovePlayerPacket.PosRot(x, y, z, yaw, pitch, false));
         } else if (p instanceof ClientboundSetHealthPacket h) {
+            // Peaceful healing can follow a blow within one pump, so the blow itself is kept.
+            if (h.getHealth() < health) lastBlow = health - h.getHealth();
             health = h.getHealth();
         } else if (p instanceof ClientboundDisconnectPacket d) {
             fail("play disconnect " + d.reason().getString());
@@ -444,6 +450,12 @@ public class StockClient {
                 if (pair.getFirst() == net.minecraft.world.entity.EquipmentSlot.MAINHAND) holding.put(q.getEntity(), pair.getSecond());
         } else if (p instanceof ClientboundLevelEventPacket l && l.getType() == 2001) {
             burst.add(l.getPos());
+        } else if (p instanceof ClientboundUpdateMobEffectPacket e && e.getEntityId() == playerId) {
+            effects.put(e.getEffect().getRegisteredName(), e.getEffectAmplifier());
+        } else if (p instanceof ClientboundRemoveMobEffectPacket r && r.entityId() == playerId) {
+            effects.remove(r.effect().getRegisteredName());
+        } else if (p instanceof ClientboundLevelEventPacket l && (l.getType() == 2002 || l.getType() == 2007)) {
+            splashes.add(l.getType() + ":" + Integer.toHexString(l.getData()));
         } else if (p instanceof ClientboundDamageEventPacket d) {
             damaged.add(d.entityId());
         } else if (p instanceof ClientboundAnimatePacket a) {
@@ -1024,10 +1036,10 @@ public class StockClient {
             play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, 0));
             check(until(3000, () -> inventory[6].is(Items.IRON_CHESTPLATE) && inventory[36 + heldSlot].isEmpty()), "using it puts it on");
             pump(1000);
-            float whole = health;
+            lastBlow = 0;
             command("damage " + NAME + " 10 minecraft:mob_attack");
-            check(until(3000, () -> health < whole), "the blow lands");
-            check(Math.abs(whole - health - 9.52f) < 0.01f, "the plate takes its share: " + whole + " -> " + health);
+            check(until(3000, () -> lastBlow > 0), "the blow lands");
+            check(Math.abs(lastBlow - 9.52f) < 0.01f, "the plate takes its share: " + lastBlow);
             check(until(3000, () -> inventory[6].getDamageValue() == 2), "the plate wears: " + describe(inventory[6]));
         }
 
@@ -1065,6 +1077,47 @@ public class StockClient {
                 check(arrows() == 7, "an arrow in a cow does not come back: " + arrows());
             }
         }
+        potions();
+    }
+
+    /** Drinks or throws whatever potion `item` names, from the hotbar, looking at our feet. */
+    static boolean use(String item, net.minecraft.world.item.Item as) throws Exception {
+        command("give " + NAME + " minecraft:" + item + " 1");
+        check(until(3000, () -> hotbarWith(as) >= 0), "given " + item);
+        int slot = hotbarWith(as);
+        if (slot < 0) return false;
+        hold(slot);
+        look((float) yaw, 90);
+        play(new ServerboundUseItemPacket(InteractionHand.MAIN_HAND, ++sequence, (float) yaw, (float) pitch));
+        return true;
+    }
+
+    static void potions() throws Exception {
+        command("clear " + NAME);
+        pump(2000);
+        lastBlow = 0;
+        if (use("splash_potion[minecraft:potion_contents={potion:\"minecraft:harming\"}]", Items.SPLASH_POTION)) {
+            check(until(3000, () -> lastBlow > 0), "a splash of harming hurts");
+            check(lastBlow == 5, "by what reaches from where the bottle broke: " + lastBlow);
+            dumpLines.add("harm " + lastBlow);
+            check(splashes.size() == 1, "the burst is told: " + splashes);
+            check(inventory[36 + heldSlot].isEmpty(), "the bottle is thrown");
+        }
+        if (use("splash_potion[minecraft:potion_contents={potion:\"minecraft:swiftness\"}]", Items.SPLASH_POTION)) {
+            check(until(3000, () -> effects.containsKey("minecraft:speed")), "a splash of swiftness quickens: " + effects);
+        }
+        if (use("potion[minecraft:potion_contents={potion:\"minecraft:strong_regeneration\"}]", Items.POTION)) {
+            check(!until(800, () -> effects.containsKey("minecraft:regeneration")), "drinking takes a moment");
+            check(until(3000, () -> effects.getOrDefault("minecraft:regeneration", -1) == 1), "drunk, it heals over time: " + effects);
+            check(until(2000, () -> inventory[36 + heldSlot].is(Items.GLASS_BOTTLE)), "the bottle is left: " + describe(inventory[36 + heldSlot]));
+        }
+        command("clear " + NAME);
+        pump(300);
+        if (use("milk_bucket", Items.MILK_BUCKET)) {
+            check(until(3000, () -> effects.isEmpty()), "milk ends every effect: " + effects);
+            check(until(2000, () -> inventory[36 + heldSlot].is(Items.BUCKET)), "the bucket is left: " + describe(inventory[36 + heldSlot]));
+        }
+        for (String burst : splashes) dumpLines.add("burst " + burst);
     }
 
     static void playSession() throws Exception {
