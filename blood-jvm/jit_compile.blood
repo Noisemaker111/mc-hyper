@@ -405,11 +405,14 @@ priv fn jit_flow_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64, mut fi
     true
 }
 
-/// An entry that would run one instruction and leave again is not worth taking.
+/// An entry that would run one instruction and leave again is not worth taking from the interpreter. Compiled
+/// code still resumes there after a miss or a link, so the offset stays, marked `JIT_RESUME_ONLY`.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_drop_short_entries(starts: [u64], mut entries: Vec<u32>) {
     for i in 0u64..starts.len() {
-        if i + 1u64 == starts.len() || entries.view_of()[starts[i + 1u64]] == JIT_NOT_NATIVE { entries[starts[i]] = JIT_NOT_NATIVE }
+        let short = i + 1u64 == starts.len() || entries.view_of()[starts[i + 1u64]] == JIT_NOT_NATIVE
+        let at = entries.view_of()[starts[i]]
+        if short && at != JIT_NOT_NATIVE { entries[starts[i]] = at | JIT_RESUME_ONLY }
     }
 }
 

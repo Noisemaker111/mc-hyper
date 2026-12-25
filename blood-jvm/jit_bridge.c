@@ -152,7 +152,11 @@ uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, 
                      uint64_t *context, size_t words) {
     (void)words;
     jit_method *m = method_of(handle);
-    if (pc >= m->count || m->offsets[pc] == JIT_NONE) return (uint64_t)pc << 32 | sp;
+    /* The top bit of an offset marks an entry only a resume takes, which the top bit of `pc` asks for. */
+    uint32_t resume = pc >> 31;
+    pc &= 0x7fffffffu;
+    uint32_t offset = pc < m->count ? m->offsets[pc] : JIT_NONE;
+    if (offset == JIT_NONE || (offset >> 31 && !resume)) return (uint64_t)pc << 32 | sp;
     jit_table *t = (jit_table *)(uintptr_t)table;
     if (t->epoch != epoch) {
         memset(t->refs, 0, sizeof t->refs);
@@ -160,7 +164,7 @@ uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, 
     }
     context[2] = (uint64_t)(uintptr_t)t->refs;
     uint8_t *base = (uint8_t *)(uintptr_t)stack;
-    return ((jit_entry)(void *)m->code)((void *)(uintptr_t)context[4], m->code + m->offsets[pc], base,
+    return ((jit_entry)(void *)m->code)((void *)(uintptr_t)context[4], m->code + (offset & 0x7fffffffu), base,
                                         base + sp * 16, context);
 }
 #else

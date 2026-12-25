@@ -257,11 +257,12 @@ priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top
     vm.state.jit_context[CTX_STACK_END] = jit.stack + vm.state.eval_stack.len() * 16u64
     let handle = jit.handle
     let missed_at: u64 = 0xffffffffffffffffu64
+    let resume: u32 = 0u32
     loop {
         vm.state.jit_context[CTX_MISS] = 0u64
         vm.state.jit_context[CTX_LINK] = 0u64
         let words = vm.state.jit_context.len()
-        let at = AotBridgeC.jit_run(handle, pc.to_u32(), jit.stack, sp, vm.state.jit_table, vm.state.heap.gc.collections + 1u64, mut vm.state.jit_context.items.slice_mut(0u64, words))
+        let at = AotBridgeC.jit_run(handle, pc.to_u32() | resume, jit.stack, sp, vm.state.jit_table, vm.state.heap.gc.collections + 1u64, mut vm.state.jit_context.items.slice_mut(0u64, words))
         pc = at >> 32u64
         sp = at & 0xffffffffu64
         let miss = vm.state.jit_context.view_of()[CTX_MISS]
@@ -274,6 +275,7 @@ priv fn jit_step(mut vm: Vm, jit: JitFrame, mut pc: u64, mut sp: u64, locals_top
             break
         }
         handle = vm.state.jit_methods.view_of()[vm.state.jit_context.view_of()[CTX_METHOD]].handle
+        resume = JIT_RESUME_ONLY
     }
     if vm.state.jit_context.view_of()[CTX_DEPTH] != 0u64 { return true }
     jit_spent(mut vm, sp, locals_top)?
