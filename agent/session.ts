@@ -385,7 +385,7 @@ const engines = (side: string): Engine[] => JSON.parse(readFileSync(join(RUNS, s
 const BLOOD: Record<Work, string[]> = {
   terrain: ["TerrainNative.blocks"], biomes: ["ClimateTreeNative.search"], lighting: ["LightNative.increases"], "packet-and-chunk-compression": ["Native.compress"], "packet-and-chunk-decompression": ["Native.decompress"],
   "who-sees-whom": ["SweepNative.need"], "packets-in-batches": ["WireNative.frames"], movement: ["MoveNative.step", "MoveNative.standsOn"], "block-collision": ["CollideNative.blocks"],
-  "entity-search": ["NearNative.find"], "path-search": ["PathNative.find"], surroundings: ["AroundNative.look", "AroundNative.inPlane"],
+  "entity-search": ["NearNative.find"], "path-search": ["PathNative.find"], surroundings: ["AroundNative.look", "AroundNative.inPlane"], "spawning-and-random-ticks": ["TickNative.run"],
 };
 const FAMILIES = ["packet-compress", "packet-decompress", "entity-tracking", "chunk-load", "chunk-save", "lighting", "terrain", "biomes"];
 

@@ -7,7 +7,7 @@ const position = (x: number, y: number, z: number) => BigInt.asIntN(64, (BigInt(
 let sequence = 1000;
 
 /** Work the drop-in does in Blood (session.ts `BLOOD`). */
-export type Work = "terrain" | "biomes" | "lighting" | "packet-and-chunk-compression" | "packet-and-chunk-decompression" | "who-sees-whom" | "packets-in-batches" | "movement" | "block-collision" | "entity-search" | "path-search" | "surroundings";
+export type Work = "terrain" | "biomes" | "lighting" | "packet-and-chunk-compression" | "packet-and-chunk-decompression" | "who-sees-whom" | "packets-in-batches" | "movement" | "block-collision" | "entity-search" | "path-search" | "surroundings" | "spawning-and-random-ticks";
 export interface Session {
   what: string;
   players: number;
@@ -15,7 +15,7 @@ export interface Session {
   paired?: true;
   /** server.properties of its own. */
   properties?: Record<string, string | number | boolean>;
-  /** What has to run in Blood in it. */
+  /** What has to run in Blood in it: the work it was made to load, not everything that happens to run. */
   blood: Work[];
   script: (bots: Bot[], step: number) => "stop" | void;
 }
@@ -213,11 +213,11 @@ function base([bot]: Bot[], step: number): "stop" | void {
   if (step === 290) return "stop";
 }
 
-const EVERYTHING: Work[] = ["terrain", "biomes", "lighting", "packet-and-chunk-compression", "packet-and-chunk-decompression", "who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search", "surroundings"];
+const EVERYTHING: Work[] = ["terrain", "biomes", "lighting", "packet-and-chunk-compression", "packet-and-chunk-decompression", "who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search", "surroundings", "spawning-and-random-ticks"];
 export const SESSIONS: Record<string, Session> = {
   journey: { what: "one player builds, flies over new land, comes back and enters the Nether", players: 1, paired: true, blood: EVERYTHING, script: journey },
-  night: { what: "a night in the open: monsters spawn, crops grow, leaves decay, fire spreads, in 289 chunks", players: 1, properties: { "view-distance": 8, "simulation-distance": 8 }, blood: [], script: night },
-  crowd: { what: "six players among 480 creatures in a village: hunting, fleeing, working, and a save in the middle", players: 6, blood: [], script: crowd },
-  base: { what: "a base at work: powered machines, furnaces, shafts, pipes, item storage, hoppers and redstone", players: 1, blood: [], script: base },
-  rough: { what: "creatures in water, lava, cobweb and boats, on ice and slime, with the ground changing under them", players: 1, blood: [], script: rough },
+  night: { what: "a night in the open: monsters spawn, crops grow, leaves decay, fire spreads, in 289 chunks", players: 1, properties: { "view-distance": 8, "simulation-distance": 8 }, blood: ["spawning-and-random-ticks", "lighting", "path-search", "surroundings"], script: night },
+  crowd: { what: "six players among 480 creatures in a village: hunting, fleeing, working, and a save in the middle", players: 6, blood: ["who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search"], script: crowd },
+  base: { what: "a base at work: powered machines, furnaces, shafts, pipes, item storage, hoppers and redstone", players: 1, blood: ["entity-search", "packets-in-batches", "packet-and-chunk-compression"], script: base },
+  rough: { what: "creatures in water, lava, cobweb and boats, on ice and slime, with the ground changing under them", players: 1, blood: ["movement", "block-collision", "path-search", "surroundings"], script: rough },
 };
