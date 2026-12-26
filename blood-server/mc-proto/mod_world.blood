@@ -719,12 +719,12 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
         host.pack.side.players[at].x = x
         host.pack.side.players[at].y = y
         host.pack.side.players[at].z = z
-        // On the way with what carries them the client needs no telling.
-        if rides && slots[idx].conn.rides {
-            slots[idx].conn.x = x
-            slots[idx].conn.y = y
-            slots[idx].conn.z = z
-        } else { teleport_player_slot(mut slots, idx, x, y, z, mut host) }
+        // Getting off or being carried along moves the client by itself; when it is to be told, the layer writes so.
+        slots[idx].conn.x = x
+        slots[idx].conn.y = y
+        slots[idx].conn.z = z
+        let (cx, cz): (i32, i32) = (mc_world.floor_div_16(floor_f64_i32_cmd(x)), mc_world.floor_div_16(floor_f64_i32_cmd(z)))
+        if cx != slots[idx].conn.current_chunk_x || cz != slots[idx].conn.current_chunk_z { stream_chunks_for_player(mut slots, idx, cx, cz, mut host) }
     }
     slots[idx].conn.rides = rides
     host.pack.side.players[at].taken = pack_player_marks(host, player)
@@ -839,7 +839,12 @@ priv fn pack_pass_packets(mut slots: Vec<SessionSlot>, mut host: WorldHost) need
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || pack_player_at(host, slots[i].conn.id).is_none() { continue }
         let .Some(join) = host.pack.join_of(slots[i].conn.id) else { continue }
         for p in host.pack.drain(join)?.view_of() {
-            if p.packet_id == S2C_SYNC_PLAYER_POS { pack_confirm(mut host, slots[i].conn.id, p.payload.view_of())? } else { send_packet(mut slots[i].conn, p.packet_id, p.payload.view_of()) }
+            if p.packet_id == S2C_SYNC_PLAYER_POS {
+                pack_confirm(mut host, slots[i].conn.id, p.payload.view_of())?
+                // Told under the Blood server's own number, which the client's answer comes back with.
+                let (x, y, z): (f64, f64, f64) = (slots[i].conn.x, slots[i].conn.y, slots[i].conn.z)
+                teleport_player_slot(mut slots, i, x, y, z, mut host)
+            } else { send_packet(mut slots[i].conn, p.packet_id, p.payload.view_of()) }
         }
     }
 }
