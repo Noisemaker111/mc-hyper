@@ -38,10 +38,9 @@ priv fn copy_leaf_id(owner: str, name: str, desc: str) -> u32 {
 /// `length` elements of `src`, the rest `zero`.
 /// @derived java/util/Arrays.copyOf
 priv fn resized<T: std.Copy + std.Storable + std.Clone>(src: [T], length: u64, zero: T) -> Vec<T> {
-    let out: Vec<T> = Vec.with_capacity(length)
-    let kept = std.num.min(length, src.len())
-    for k in 0u64..kept { out.push(src[k].clone()) }
-    for _ in kept..length { out.push(zero.clone()) }
+    if length <= src.len() { return std.slice.to_vec(src[0u64..length]) }
+    let out: Vec<T> = Vec.filled(length, zero.clone())
+    std.slice.copy_from(mut out[0u64..src.len()], src)
     out
 }
 
@@ -88,8 +87,8 @@ priv fn copy_array(mut heap: JvmHeap, r: u32, length: Option<u64>) -> Option<u32
         .RefArray { idx } => {
             let n = length ?? heap.ref_arrays.view_of()[idx.to_u64()].len()
             let out = resized(heap.ref_arrays.view_of()[idx.to_u64()].view_of(), n, 0u32)
-            let class_name = heap.array_class_of(r)
-            .Some(heap.alloc_ref_array(class_name, move out))
+            let class_id = heap.ref_array_classes.view_of()[idx.to_u64()]
+            .Some(heap.new_ref_array(class_id, move out))
         }
         _ => .None
     }

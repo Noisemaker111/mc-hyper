@@ -362,13 +362,7 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
             // Out of range (a negative wraps far past the end): the JDK's own constructor throws.
             if off > chars.len() || cnt > chars.len() - off { return .None }
             let end = if off + cnt <= chars.len() { off + cnt } else { chars.len() }
-            let tb = std.text.Builder.new()
-            let k = off
-            while k < end {
-                let _n = tb.push_scalar(chars[k].to_u32())
-                k += 1u64
-            }
-            state.heap.set_string(sidx, tb.finish())
+            state.heap.set_string(sidx, units_text(chars[off..end]))
         }
         return .Some(.None)
     }
@@ -423,19 +417,6 @@ priv fn try_string_init_native(desc: str, args: [JvmVal], mut state: VmState) ->
 }
 
 /// @derived java/util/zip/CRC32.updateBytes0
-priv fn crc32_update_bytes(init_crc: u32, data: [u8]) -> u32 {
-    let crc = init_crc ^ 0xffff_ffffu32
-    for b in data {
-        crc = crc ^ b.to_u32()
-        for _ in 0u32..8u32 {
-            let mask = std.u32.wrapping_sub(0u32, crc & 1u32)
-            crc = (crc >> 1u32) ^ (0xedb8_8320u32 & mask)
-        }
-    }
-    crc ^ 0xffff_ffffu32
-}
-
-/// @derived java/util/zip/CRC32.updateBytes0
 priv fn try_zip_jni_native(
     owner: str,
     name: str,
@@ -449,7 +430,7 @@ priv fn try_zip_jni_native(
             let crc = jval_as_int(args[0u64])?.to_u32()
             let b = (jval_as_int(args[1u64])? & 0xffi32).to_u8()
             let one: Vec<u8> = [b]
-            return .Some(.Some(jval_int(crc32_update_bytes(crc, one.view_of()).to_i32())))
+            return .Some(.Some(jval_int(std.hash.crc32_from(crc, one.view_of()).to_i32())))
         }
         if (name == "updateBytes0" || name == "updateBytes") && desc == "(I[BII)I" {
             state.native_calls += 1u64
@@ -461,12 +442,8 @@ priv fn try_zip_jni_native(
                 let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
                 let end = if off + ln <= src.len() { off + ln } else { src.len() }
                 let buf: Vec<u8> = Vec.with_capacity(if end > off { end - off } else { 0u64 })
-                let i = off
-                while i < end {
-                    buf.push(src[i].to_u8())
-                    i += 1u64
-                }
-                return .Some(.Some(jval_int(crc32_update_bytes(crc, buf.view_of()).to_i32())))
+                if end > off { for b in src[off..end] { buf.push(b.to_u8()) } }
+                return .Some(.Some(jval_int(std.hash.crc32_from(crc, buf.view_of()).to_i32())))
             }
             return .Some(.Some(jval_int(crc.to_i32())))
         }
@@ -490,11 +467,7 @@ priv fn try_zip_jni_native(
                 let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
                 let end = if off + ln <= src.len() { off + ln } else { src.len() }
                 let buf: Vec<u8> = Vec.with_capacity(if end > off { end - off } else { 0u64 })
-                let i = off
-                while i < end {
-                    buf.push(src[i].to_u8())
-                    i += 1u64
-                }
+                if end > off { for b in src[off..end] { buf.push(b.to_u8()) } }
                 return .Some(.Some(jval_int(std.compress.deflate.adler32_from(ad, buf.view_of()).to_i32())))
             }
             return .Some(.Some(jval_int(ad.to_i32())))

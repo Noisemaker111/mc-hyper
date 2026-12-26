@@ -153,6 +153,28 @@ pub fn ascii_units(src: [u16]) -> Option<str> {
     .Some(text.finish())
 }
 
+/// UTF-16 units as text, a surrogate pair as its one character.
+/// @derived java/lang/StringUTF16.getChar
+pub fn units_text(src: [u16]) -> str {
+    let text = std.text.Builder.with_capacity(src.len())
+    let high: u32 = 0u32
+    for unit in src {
+        let u = unit.to_u32()
+        if high != 0u32 {
+            let first = high
+            high = 0u32
+            if u >= 0xdc00u32 && u < 0xe000u32 {
+                let _n = text.push_scalar(0x10000u32 + ((first - 0xd800u32) << 10u32) + (u - 0xdc00u32))
+                continue
+            }
+            let _n = text.push_scalar(first)
+        }
+        if u >= 0xd800u32 && u < 0xdc00u32 { high = u } else { let _n = text.push_scalar(u) }
+    }
+    if high != 0u32 { let _n = text.push_scalar(high) }
+    text.finish()
+}
+
 /// The first `count` characters of a `String`-style `byte[]`: LATIN1 (coder 0) or little-endian UTF16 (1).
 /// @derived java/lang/StringUTF16.getChar
 pub fn decode_java_bytes(src: [i8], coder: i32, count: u64) -> str {
@@ -570,14 +592,23 @@ pub fn JvmHeap.alloc_short_array(mut h: JvmHeap, move data: Vec<i16>) -> u32 {
 /// A reference array of class `array_class` (`[Ljava/lang/String;`, `[[I`).
 /// @derived JVMS §2.4 array types
 pub fn JvmHeap.alloc_ref_array(mut h: JvmHeap, array_class: str, move data: Vec<u32>) -> u32 {
-    let class_id: u32 = if h.array_class_ids.lookup(array_class) is .Some(known) {
-        known
-    } else {
-        let fresh = h.array_class_names.len().to_u32()
-        h.array_class_names.push(array_class.clone())
-        h.array_class_ids.insert(array_class.clone(), fresh)
-        fresh
-    }
+    let class_id = h.array_class_id(array_class)
+    h.new_ref_array(class_id, move data)
+}
+
+/// The place of `array_class` in `array_class_names`.
+/// @derived JVMS §2.4 array types
+pub fn JvmHeap.array_class_id(mut h: JvmHeap, array_class: str) -> u32 {
+    if h.array_class_ids.lookup(array_class) is .Some(known) { return known }
+    let fresh = h.array_class_names.len().to_u32()
+    h.array_class_names.push(array_class.clone())
+    h.array_class_ids.insert(array_class.clone(), fresh)
+    fresh
+}
+
+/// A reference array of class `array_class_names[class_id]`.
+/// @derived JVMS §2.4 array types
+pub fn JvmHeap.new_ref_array(mut h: JvmHeap, class_id: u32, move data: Vec<u32>) -> u32 {
     let idx = arena_put(mut h.ref_arrays, mut h.free.ref_arrays, move data)
     if idx.to_u64() == h.ref_array_classes.len() { h.ref_array_classes.push(class_id) } else { h.ref_array_classes[idx.to_u64()] = class_id }
     h.new_object(.RefArray { idx })

@@ -23,6 +23,7 @@ pub extern service AotBridgeC {
     fn jit_return_at(handle: u32, pc: u32) -> u64 = "jvm_jit_return_at";
     // The arenas cross as addresses: a `mut [JvmVal]` would have every tag re-checked after each call.
     fn jit_addr(values: [JvmVal]) -> u64 = "jvm_jit_addr";
+    fn jit_bytes_addr(bytes: [i8]) -> u64 = "jvm_jit_addr";
     fn jit_words_addr(words: [u64]) -> u64 = "jvm_jit_addr";
     fn jit_run(handle: u32, pc: u32, stack: u64, sp: u64, table: u64, mut context: [u64]) -> u64 = "jvm_jit_run";
     fn jit_table() -> u64 = "jvm_jit_table";
@@ -80,9 +81,13 @@ pub extern service AotBridgeC {
     fn mem_read(address: u64, mut to: [u8]) = "jvm_aot_mem_read";
     // `Deflater` and `Inflater` (`zlib_bridge.c`): negative results are zlib's error codes.
     fn zlib_deflate_init(level: i32, strategy: i32, nowrap: i32) -> i64 = "jvm_zlib_deflate_init";
-    fn zlib_deflate(id: i64, input: [u8], mut buf: [u8], flush: i32, params: i32, mut out: [i64]) -> i32 = "jvm_zlib_deflate";
+    // The buffers cross as addresses: they are Java arrays or off-heap memory, and are not copied.
+    fn zlib_deflate(id: i64, input: u64, input_len: u64, buf: u64, buf_len: u64, flush: i32, params: i32, mut out: [i64]) -> i32 = "jvm_zlib_deflate";
+    fn zlib_deflate_bytes(id: i64, input: [u8], mut buf: [u8], flush: i32, params: i32, mut out: [i64]) -> i32 = "jvm_zlib_deflate";
+    fn zlib_inflate_bytes(id: i64, input: [u8], mut buf: [u8], mut out: [i64]) -> i32 = "jvm_zlib_inflate";
     fn zlib_inflate_init(nowrap: i32) -> i64 = "jvm_zlib_inflate_init";
-    fn zlib_inflate(id: i64, input: [u8], mut buf: [u8], mut out: [i64]) -> i32 = "jvm_zlib_inflate";
+    fn zlib_inflate(id: i64, input: u64, input_len: u64, buf: u64, buf_len: u64, mut out: [i64]) -> i32 = "jvm_zlib_inflate";
+    fn zlib_message(id: i64, mut out: [u8]) -> i64 = "jvm_zlib_message";
     fn zlib_dictionary(id: i64, dict: [u8]) -> i32 = "jvm_zlib_dictionary";
     fn zlib_adler(id: i64) -> i64 = "jvm_zlib_adler";
     fn zlib_reset(id: i64) -> i32 = "jvm_zlib_reset";

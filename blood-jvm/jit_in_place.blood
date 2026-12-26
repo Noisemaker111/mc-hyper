@@ -64,11 +64,12 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
             let .Some(resolved) = vm.state.array_sites.lookup((cidx << 32u64) | idx) else { return false }
             array_class = move resolved
         }
-        let id = jit_blank_array(mut vm.state.heap, b1, array_class.clone(), count.to_u64())
+        let class_id = if op == 0xbdu8 { vm.state.heap.array_class_id(array_class) } else { NO_ARRAY_CLASS }
+        let id = jit_blank_array(mut vm.state.heap, b1, class_id, count.to_u64())
         if id == 0u32 { return false }
         vm.state.eval_stack[sp - 1u64] = .Ref { id }
         jit_register(mut vm, vm.state.jit_table, id)
-        jit_array_pool_refill(mut vm, m, pc, b1, array_class, count)
+        jit_array_pool_refill(mut vm, m, pc, b1, class_id, count)
         pc += if op == 0xbcu8 { 2u64 } else { 3u64 }
         return true
     }
@@ -335,13 +336,15 @@ priv fn jit_pool_refill(mut vm: Vm, m: u64, pc: u64, cid: u32) needs { AotBridge
     vm.state.jit_pools[k][0u64] = .Int { v: n.to_i32() }
 }
 
-/// An array of `n` zeros: of class `array_class` for references, else of the `newarray` type `atype`.
+/// `jit_blank_array` of a primitive type.
+const NO_ARRAY_CLASS: u32 = 0xffffffffu32
+
+/// An array of `n` zeros: of class `array_class_names[class_id]` for references, else of the `newarray` type `atype`.
 /// @derived JVMS §6.5.newarray, §6.5.anewarray, §2.4 default values
-priv fn jit_blank_array(mut heap: JvmHeap, atype: u8, move array_class: str, n: u64) -> u32 {
-    if array_class.is_empty() { return new_primitive_array(mut heap, atype, n) }
-    let data: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0u64..n { data.push(0u32) }
-    heap.alloc_ref_array(array_class, move data)
+priv fn jit_blank_array(mut heap: JvmHeap, atype: u8, class_id: u32, n: u64) -> u32 {
+    if class_id == NO_ARRAY_CLASS { return new_primitive_array(mut heap, atype, n) }
+    let data: Vec<u32> = Vec.filled(n, 0u32)
+    heap.new_ref_array(class_id, move data)
 }
 
 /// Elements a pool's arrays hold between them at most, so long arrays are not made ahead in bulk.
@@ -352,7 +355,7 @@ const JIT_POOL_ELEMENTS: u64 = 4096u64
 /// each time; after another length the pool only remembers the new one, so a site of varying lengths makes none
 /// ahead.
 /// @derived JVMS §6.5.newarray, §2.5.3 heap
-priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, move array_class: str, count: i32) needs { AotBridgeC } {
+priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, class_id: u32, count: i32) needs { AotBridgeC } {
     let k: u64 = 0xffffffffffffffffu64
     for s in vm.state.jit_methods.view_of()[m].sites.view_of() {
         if s.pc == pc && s.kind == SITE_ARRAY { k = s.bits }
@@ -370,7 +373,7 @@ priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, move array
     if left != 0i32 { return }
     let n = std.num.min(std.num.min(size.to_u64(), JIT_POOL_MAX), JIT_POOL_ELEMENTS / (count.to_u64() + 1u64))
     for i in 0u64..n {
-        let id = jit_blank_array(mut vm.state.heap, atype, array_class.clone(), count.to_u64())
+        let id = jit_blank_array(mut vm.state.heap, atype, class_id, count.to_u64())
         if id == 0u32 { return }
         jit_register(mut vm, vm.state.jit_table, id)
         vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }
