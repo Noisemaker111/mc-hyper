@@ -342,6 +342,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     if plain(name) {
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "login" || name == "respawn" {
+        s.looks = Map.new()
         send_world(t, mut s, mut d, name, root)
     } else if name == "map" {
         old_map_colors(t.proto, mut d, root)
@@ -351,17 +352,20 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         d.set_int(root, "trackingPosition", 0)
         emit(t.client, mut s, true, "play", "map", d, root)
     } else if name == "map_chunk" {
+        chunk_looks(t, mut s, mut d, root)?
         let chunk = legacy_chunk(t, mut d, root, low_first(s), s.dimension == "minecraft:overworld")?
         emit(t.client, mut s, true, "play", "map_chunk", d, chunk)
-        chunk_signs(t, mut s, mut d, root)
+        chunk_block_entities(t, mut s, mut d, root)
     } else if name == "explosion" {
         // Only a destroying blast lists blocks the old game should remove; a wind burst just pushes.
         let interaction = d.num(root, "block_interaction_type")
         if d.find(root, "affectedBlockOffsets") is .Some(list) && interaction != 1 && interaction != 2 { d.clear(list) }
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "block_change" {
-        d.set_int(root, "type", t.block(d.num(root, "type")))
+        let state = d.num(root, "type")
+        d.set_int(root, "type", t.block(state))
         emit(t.client, mut s, true, "play", name, d, root)
+        if d.find(root, "location") is .Some(at) { changed_look(t, mut s, mut d, d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), state) }
     } else if name == "multi_block_change" {
         column_records(t, mut s, mut d, root)
     } else if name == "world_event" {
@@ -378,6 +382,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         let .Some(at) = d.find(root, "location") else { return }
         let data = d.find(root, "nbtData")
         sign_told(t, mut s, mut d, d.num(root, "action"), d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), data)
+        look_told(t, mut s, mut d, d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), data)
     } else if name == "game_state_change" {
         if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {
             keep_number(mut d, root, "reason")

@@ -185,7 +185,7 @@ priv fn block_entity_update(t: Tables, mut s: Session, mut d: Doc, root: u32) {
 }
 
 /// Tells a client before 1.13 what a sign reads: 1.8 to 1.9.2 by the sign's own packet, later ones by
-/// the block entity's. Of the block entities only signs are told to these releases so far.
+/// the block entity's. Beds, banners and heads are `old_looks.blood`'s.
 ///
 /// @derived net/minecraft/world/level/block/entity/SignBlockEntity.getUpdatePacket
 pub fn sign_told(t: Tables, mut s: Session, mut d: Doc, kind: i64, x: i64, y: i64, z: i64, data: Option<u32>) {
@@ -217,8 +217,9 @@ pub fn sign_told(t: Tables, mut s: Session, mut d: Doc, kind: i64, x: i64, y: i6
     }
 }
 
-/// The signs of a chunk, told after it to the releases whose chunk is written without them.
-pub fn chunk_signs(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+/// The signs, beds, banners and heads of a chunk, told after it to the releases whose chunk is written
+/// without block entities.
+pub fn chunk_block_entities(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let .Some(list) = d.find(root, "blockEntities") else { return }
     let x = d.num(root, "x") * 16
     let z = d.num(root, "z") * 16
@@ -229,6 +230,7 @@ pub fn chunk_signs(t: Tables, mut s: Session, mut d: Doc, root: u32) {
         let dz = if d.find(packed, "z") is .Some(v) { d.as_int(v) } else { 0 }
         let data = d.find(e, "nbtData")
         sign_told(t, mut s, mut d, d.num(e, "type"), x + dx, d.num(e, "y") + low_lift(s), z + dz, data)
+        look_told(t, mut s, mut d, x + dx, d.num(e, "y") + low_lift(s), z + dz, data)
     }
 }
 
@@ -319,6 +321,13 @@ pub fn column_records(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     d.set_int(root, "chunkZ", d.num(at, "z"))
     d.set(root, "records", records)
     emit(t.client, mut s, true, "play", "multi_block_change", d, root)
+    if t.proto >= P_1_13 { return }
+    for i in 0..d.count(list) {
+        let v = d.as_int(d.at(list, i))
+        let x = d.num(at, "x") * 16 + ((v >> 8) & 15)
+        let z = d.num(at, "z") * 16 + ((v >> 4) & 15)
+        changed_look(t, mut s, mut d, x, base + (v & 15), z, v >> 12)
+    }
 }
 
 /// Moves a packet's heights, and handles the ones shaped by the old world; true when done with it.

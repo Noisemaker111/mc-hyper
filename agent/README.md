@@ -151,3 +151,11 @@ A rule never names a Minecraft or mod class, method or field. It names JDK and l
 Conditions: `extends`, `implements`, `news` (constructs), `calls` (all of, `owner.name` or `owner.name(desc)`), `callsAny`, `uses` (calls into or constructs `{rule}`), `fields {desc, static, final, count}`, `method {...}`, `ints`/`longs` (constants used anywhere), `anyOf [cond...]`, `not cond`, `interface`. `method` matches methods by `desc`, `descContains`, `returns`, `params` (multiset), `paramCount`, `static`, `ctor`, `calls`, `callsAny`, `news`, `loop` (has a backward jump), `clockCalls` (static `()J` calls), `dcmp`, `dmul`, `darith`, `ownDoubleReads`, `ints`, `longs`, `maxInstructions` (minimums unless noted), `count` (how many methods must match, `[min, max]`), `label` (recorded in the manifest), `why` (manifest text).
 
 A new rule is done when `discover` finds it on 1.12.2, 1.19.2, 1.20.4, 1.21, 1.21.10 and 26.1.2 jars and `check.ts` grades every result ok (add the official name to `EXPECTED` in `check.ts`).
+
+## What a pack's mods switch off
+
+A family stays the game's own when a mod changed code it stands in for. To see which and why, without starting the pack for each try:
+
+1. Start the pack once with the agent option `dump=wanted`. Every class a family looks at, with every mod's changes in it, is saved to `OUT/classes`.
+2. `java -javaagent:build/mc-hyper.jar=out=DIR agent/tools/Judge.java OUT/classes SERVER_FOLDER` hands those classes to the real agent again, in seconds. `DIR/mc-hyper.log` names each hook in the way.
+3. Read the hook's code. If it cannot change Blood's answer, or Blood asks the game where it could, add it to `known-hooks.txt` with the reason.
