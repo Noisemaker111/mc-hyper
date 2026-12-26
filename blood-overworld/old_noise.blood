@@ -1,0 +1,284 @@
+/// Randoms and noises seeded the way worlds were before 1.18, which the Nether and the End still are.
+namespace overworld
+
+/// A random for each name and place, all from one number.
+///
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource$LegacyPositionalRandomFactory
+@derive(Copy)
+pub struct OldRandoms { seed: i64 }
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.forkPositional
+pub fn OldRandoms.of(mut r: worldgen.LegacyRandomSource) -> OldRandoms { OldRandoms { seed: r.next_long() } }
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource$LegacyPositionalRandomFactory.at
+@inline(always)
+pub fn OldRandoms.at(o: OldRandoms, x: i32, y: i32, z: i32) -> worldgen.LegacyRandomSource { worldgen.LegacyRandomSource.from_seed(worldgen.mth_get_seed(x, y, z) ^ o.seed) }
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource$LegacyPositionalRandomFactory.fromHashOf
+@overflow(wrap)
+pub fn OldRandoms.named(o: OldRandoms, name: str) -> worldgen.LegacyRandomSource {
+    let hash: i32 = 0
+    for i in 0u64..name.len() { hash = hash * 31 + name.byte(i).to_i32() }
+    worldgen.LegacyRandomSource.from_seed(hash.to_i64() ^ o.seed)
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.<init>
+fn old_octave(mut r: worldgen.LegacyRandomSource) -> worldgen.ImprovedNoise {
+    let s = simplex(mut r)
+    worldgen.ImprovedNoise { p: s.p.clone(), xo: s.xo, yo: s.yo, zo: s.zo }
+}
+
+/// @derived net/minecraft/util/RandomSource.consumeCount
+pub fn skip(mut r: worldgen.LegacyRandomSource, count: i32) {
+    for _ in 0..count { let _ = r.next_int() }
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.wrap
+@inline(always)
+priv fn wrapped(v: f64) -> f64 { v - std.f64.floor(v / 33554432.0 + 0.5) * 33554432.0 }
+
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.noiseLevels
+struct OldOctave {
+    noise: worldgen.ImprovedNoise
+    input: f64
+    amplitude: f64
+    value: f64
+}
+
+/// Two stacks of octaves, one a little out of step with the other.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/NormalNoise
+pub struct OldNoise {
+    first: Vec<OldOctave>
+    second: Vec<OldOctave>
+    factor: f64
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.<init>
+priv fn old_perlin(mut r: worldgen.LegacyRandomSource, first: i32, amplitudes: [f64]) -> Vec<OldOctave> {
+    let octaves = OldRandoms.of(mut r)
+    let out: Vec<OldOctave> = []
+    let count: i32 = amplitudes.len().to_i64().to_i32()
+    let input: f64 = power_of_two(first)
+    let value: f64 = power_of_two(count - 1) / (power_of_two(count) - 1.0)
+    for i in 0u64..amplitudes.len() {
+        if amplitudes[i] != 0.0 {
+            let own = octaves.named("octave_${first + i.to_i64().to_i32()}")
+            out.push(OldOctave { noise: old_octave(mut own), input, amplitude: amplitudes[i], value })
+        }
+        input *= 2.0
+        value /= 2.0
+    }
+    out
+}
+
+/// The two octaves of a climate, 7 and 6 below the first: the game makes the ones above them too and throws them away.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.createLegacyForLegacyNetherBiome
+priv fn climate_perlin(mut r: worldgen.LegacyRandomSource) -> Vec<OldOctave> {
+    let _ = old_octave(mut r)
+    skip(mut r, 262 * 5)
+    let fine = old_octave(mut r)
+    let broad = old_octave(mut r)
+    [OldOctave { noise: move broad, input: 0.0078125, amplitude: 1.0, value: 2.0 / 3.0 }, OldOctave { noise: move fine, input: 0.015625, amplitude: 1.0, value: 1.0 / 3.0 }]
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.<init>
+pub fn OldNoise.new(o: OldRandoms, name: str, first: i32, amplitudes: [f64]) -> OldNoise {
+    let r = o.named(name)
+    let least: u64 = amplitudes.len()
+    let most: u64 = 0u64
+    for i in 0u64..amplitudes.len() {
+        if amplitudes[i] != 0.0 {
+            if least == amplitudes.len() { least = i }
+            most = i
+        }
+    }
+    OldNoise {
+        first: old_perlin(mut r, first, amplitudes),
+        second: old_perlin(mut r, first, amplitudes),
+        factor: 0.16666666666666666 / (0.1 * (1.0 + 1.0 / (most - least + 1u64).to_f64())),
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.createLegacyNetherBiome
+pub fn OldNoise.climate(seed: i64) -> OldNoise {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    OldNoise { first: climate_perlin(mut r), second: climate_perlin(mut r), factor: 0.16666666666666666 / (0.1 * (1.0 + 1.0 / 2.0)) }
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise.getValue
+priv fn stacked(octaves: Vec<OldOctave>, x: f64, z: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0u64..octaves.len() {
+        let input: f64 = octaves[i].input
+        sum += octaves[i].amplitude * octaves[i].noise.noise(wrapped(x * input), 0.0, wrapped(z * input)) * octaves[i].value
+    }
+    sum
+}
+
+/// The noise at height 0.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.getValue
+pub fn OldNoise.at(n: OldNoise, x: f64, z: f64) -> f64 { (stacked(n.first, x, z) + stacked(n.second, x * 1.0181268882175227, z * 1.0181268882175227)) * n.factor }
+
+/// The gradients of `ImprovedNoise`, four numbers each.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.GRADIENT
+const SLOPES: [f64; 64] = [
+    1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0,
+    0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0,
+]
+
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.gradDot
+@inline(always)
+priv fn sloped(hash: i32, x: f64, y: f64, z: f64) -> f64 {
+    let at: u64 = (hash & 15).to_i64().to_u64() * 4u64
+    SLOPES[at] * x + SLOPES[at + 1u64] * y + SLOPES[at + 2u64] * z
+}
+
+/// @derived net/minecraft/util/Mth.lerp
+@inline(always)
+priv fn between_two(t: f64, a: f64, b: f64) -> f64 { a + t * (b - a) }
+
+/// @derived net/minecraft/util/Mth.smoothstep
+@inline(always)
+priv fn eased(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.p
+@inline(always)
+priv fn shuffled(p: [u8], i: i32) -> i32 { p[(i & 255).to_i64().to_u64()].to_i32() }
+
+/// Adds one octave at every height of a column to `sums`, over `f`. Its heights are `up` apart from 0 and smeared into steps of `step`; `most` is the
+/// height the smearing may reach. What the column shares is worked out once.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.noise
+/// @derived net/minecraft/world/level/levelgen/synth/ImprovedNoise.sampleAndLerp
+priv fn add_smeared(n: worldgen.ImprovedNoise, x: f64, z: f64, heights: [f64; 33], count: u64, step: f64, f: f64, mut sums: [f64; 33]) {
+    let p: [u8] = n.p.view_of()
+    let dx: f64 = wrapped(x * f) + n.xo
+    let dz: f64 = wrapped(z * f) + n.zo
+    let lx: f64 = std.f64.floor(dx)
+    let lz: f64 = std.f64.floor(dz)
+    let ix: i32 = lx.to_i32()
+    let iz: i32 = lz.to_i32()
+    let fx: f64 = dx - lx
+    let fz: f64 = dz - lz
+    let a: i32 = shuffled(p, ix)
+    let b: i32 = shuffled(p, ix + 1)
+    let u: f64 = eased(fx)
+    let w: f64 = eased(fz)
+    let tall: f64 = step * f
+    let at: i32 = std.i32.MIN
+    let h: [i32; 8] = [0; 8]
+    for i in 0u64..count {
+        let most: f64 = heights[i] * f
+        let dy: f64 = wrapped(most) + n.yo
+        let ly: f64 = std.f64.floor(dy)
+        let iy: i32 = ly.to_i32()
+        let whole: f64 = dy - ly
+        let top: f64 = if most >= 0.0 && most < whole { most } else { whole }
+        let fy: f64 = whole - std.f64.floor(top / tall + 1.0000000116860974e-7) * tall
+        if iy != at {
+            at = iy
+            let aa: i32 = shuffled(p, a + iy) + iz
+            let ab: i32 = shuffled(p, a + iy + 1) + iz
+            let ba: i32 = shuffled(p, b + iy) + iz
+            let bb: i32 = shuffled(p, b + iy + 1) + iz
+            h = [shuffled(p, aa), shuffled(p, ba), shuffled(p, ab), shuffled(p, bb), shuffled(p, aa + 1), shuffled(p, ba + 1), shuffled(p, ab + 1), shuffled(p, bb + 1)]
+        }
+        let v: f64 = eased(whole)
+        let near_low: f64 = between_two(u, sloped(h[0], fx, fy, fz), sloped(h[1], fx - 1.0, fy, fz))
+        let near_high: f64 = between_two(u, sloped(h[2], fx, fy - 1.0, fz), sloped(h[3], fx - 1.0, fy - 1.0, fz))
+        let far_low: f64 = between_two(u, sloped(h[4], fx, fy, fz - 1.0), sloped(h[5], fx - 1.0, fy, fz - 1.0))
+        let far_high: f64 = between_two(u, sloped(h[6], fx, fy - 1.0, fz - 1.0), sloped(h[7], fx - 1.0, fy - 1.0, fz - 1.0))
+        sums[i] += between_two(w, between_two(v, near_low, near_high), between_two(v, far_low, far_high)) / f
+    }
+}
+
+/// The old terrain noise: two noises and a third that goes between them.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/BlendedNoise
+pub struct OldTerrain {
+    low: Vec<worldgen.ImprovedNoise>
+    high: Vec<worldgen.ImprovedNoise>
+    main: Vec<worldgen.ImprovedNoise>
+    across: f64
+    up: f64
+    across_factor: f64
+    up_factor: f64
+    smear: f64
+}
+
+/// @derived net/minecraft/world/level/levelgen/synth/BlendedNoise.<init>
+pub fn OldTerrain.new(seed: i64, xz_scale: f64, y_scale: f64, xz_factor: f64, y_factor: f64, smear: f64) -> OldTerrain {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    let low: Vec<worldgen.ImprovedNoise> = []
+    let high: Vec<worldgen.ImprovedNoise> = []
+    let main: Vec<worldgen.ImprovedNoise> = []
+    for _ in 0..16 { low.push(old_octave(mut r)) }
+    for _ in 0..16 { high.push(old_octave(mut r)) }
+    for _ in 0..8 { main.push(old_octave(mut r)) }
+    OldTerrain { low: move low, high: move high, main: move main, across: 684.412 * xz_scale, up: 684.412 * y_scale, across_factor: xz_factor, up_factor: y_factor, smear }
+}
+
+/// The noise up one column, at `count` heights `apart` blocks from each other, from 0.
+///
+/// @derived net/minecraft/world/level/levelgen/synth/BlendedNoise.compute
+pub fn OldTerrain.column(t: OldTerrain, bx: i32, bz: i32, apart: i32, count: u64) -> [f64; 33] {
+    let x: f64 = bx.to_f64() * t.across
+    let z: f64 = bz.to_f64() * t.across
+    let heights: [f64; 33] = [0.0; 33]
+    let main_heights: [f64; 33] = [0.0; 33]
+    for i in 0u64..count {
+        heights[i] = (i.to_i64().to_i32() * apart).to_f64() * t.up
+        main_heights[i] = heights[i] / t.up_factor
+    }
+    let step: f64 = t.up * t.smear
+    let part: [f64; 33] = [0.0; 33]
+    let f: f64 = 1.0
+    for i in 0u64..8u64 {
+        add_smeared(t.main[i], x / t.across_factor, z / t.across_factor, main_heights, count, step / t.up_factor, f, mut part)
+        f /= 2.0
+    }
+    let any_low = false
+    let any_high = false
+    for i in 0u64..count {
+        part[i] = (part[i] / 10.0 + 1.0) / 2.0
+        if part[i] < 1.0 { any_low = true }
+        if part[i] > 0.0 { any_high = true }
+    }
+    let low: [f64; 33] = [0.0; 33]
+    let high: [f64; 33] = [0.0; 33]
+    f = 1.0
+    for i in 0u64..16u64 {
+        if any_low { add_smeared(t.low[i], x, z, heights, count, step, f, mut low) }
+        if any_high { add_smeared(t.high[i], x, z, heights, count, step, f, mut high) }
+        f /= 2.0
+    }
+    let out: [f64; 33] = [0.0; 33]
+    for i in 0u64..count {
+        let a: f64 = low[i] / 512.0
+        let b: f64 = high[i] / 512.0
+        out[i] = (if part[i] < 0.0 { a } else if part[i] > 1.0 { b } else { between_two(part[i], a, b) }) / 128.0
+    }
+    out
+}
+
+/// How far a height is between two, as a number from `a` to `b`.
+///
+/// @derived net/minecraft/util/Mth.clampedMap
+fn height_part(y: i32, from: i32, to: i32, a: f64, b: f64) -> f64 {
+    let t: f64 = (y - from).to_f64() / (to - from).to_f64()
+    if t < 0.0 { a } else if t > 1.0 { b } else { between_two(t, a, b) }
+}
+
+/// A block's density out of the eight corners of its cell. A corner's `x` is bit 0 of its place, `y` bit 1, `z` bit 2.
+///
+/// @derived net/minecraft/util/Mth.lerp3
+@inline(always)
+fn inside_cell(c: [f64; 8], tx: f64, ty: f64, tz: f64) -> f64 {
+    let near: f64 = between_two(ty, between_two(tx, c[0], c[1]), between_two(tx, c[2], c[3]))
+    let far: f64 = between_two(ty, between_two(tx, c[4], c[5]), between_two(tx, c[6], c[7]))
+    between_two(tz, near, far)
+}

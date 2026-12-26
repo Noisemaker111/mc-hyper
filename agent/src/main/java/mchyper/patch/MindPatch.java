@@ -131,7 +131,7 @@ public final class MindPatch extends FamilyPatch implements Opcodes {
         instead(Hooks.method(c, "forgetOutdatedMemories", "()V"), "forget", 0);
         instead(Hooks.method(c, "startEachNonRunningBehavior", "(" + LEVEL + LIVING + ")V"), "start", 2);
         instead(Hooks.method(c, "tickEachRunningBehavior", "(" + LEVEL + LIVING + ")V"), "tick", 2);
-        AroundPatch.define(c, "HyperMind$1 HyperMind$Plan HyperMind$Answer HyperMind$Needs HyperMind", null);
+        AroundPatch.define(c, "HyperMind", null);
         return "Blood says which behaviours could start; shadow-verified at run time";
     }
 

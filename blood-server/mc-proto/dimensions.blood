@@ -73,6 +73,8 @@ pub linear struct DimWorld {
     pub block_entities: BlockEntityStore
     /// Chunks whose `entities/r.x.z.mca` record has been read.
     pub entities_loaded: Set<mc_world.ChunkPos>
+    /// What new chunks were made with living in them, until it is saved: nothing here brings it to life yet.
+    pub placed: Map<mc_world.ChunkPos, Vec<u8>>
     pub disk_chunks_loaded: u64
     pub gen_chunks_loaded: u64
     pub chunks_saved_total: u64
@@ -87,6 +89,7 @@ pub fn DimWorld.new(dim: u8) -> DimWorld {
         chunk_index: Map.new<mc_world.ChunkPos, u64>(),
         block_entities: BlockEntityStore.new(),
         entities_loaded: Set.new<mc_world.ChunkPos>(),
+        placed: Map.new<mc_world.ChunkPos, Vec<u8>>(),
         disk_chunks_loaded: 0u64,
         gen_chunks_loaded: 0u64,
         chunks_saved_total: 0u64,
@@ -100,15 +103,12 @@ pub fn DimWorld.release(move dw: DimWorld) {
 }
 
 /// Ensures chunk `cp` is loaded in `dw`, reading real `<world_dir>/DIM-1/region/*.mca` or
-/// `<world_dir>/DIM1/region/*.mca` via `blood-anvil` when present, or generating authentic
-/// 5-biome pre-lit Nether (`nether_gen`) / 5-biome pre-lit End (`end_gen`) terrain on demand.
+/// `<world_dir>/DIM1/region/*.mca` via `blood-anvil` when present, or making it with `gen`. Also says whether it was made.
 pub fn DimWorld.ensure_chunk_loaded(
     mut dw: DimWorld,
     world_dir: str,
-    _seed: u64,
     cp: mc_world.ChunkPos,
-    mut nether_gen: mc_world.NetherGenEngine,
-    mut end_gen: mc_world.EndGenEngine,
+    mut gen: mc_world.FarGenEngine,
     mut books: BookStore,
 ) -> (u64, bool) needs { std.sys.Fs } {
     if dw.chunk_index.lookup(cp) is .Some(existing) {
@@ -167,25 +167,15 @@ pub fn DimWorld.ensure_chunk_loaded(
         },
         .None => {
             dw.gen_chunks_loaded += 1u64
-            if dw.dim == DIM_NETHER {
-                // Phase 7/11: real 5-biome pre-lit Nether (`DIM-1`) terrain + Fortress/Bastion loot chests via `blood-worldgen`!
-                let (wg_chunk, wg_nbt) = nether_gen.generate_chunk(cp)
-                if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
-                }
-                disk_nbt = move wg_nbt
-                used_wg = true
-                move wg_chunk
-            } else {
-                // Phase 8/9: real 5-biome pre-lit The End (`DIM1`) terrain + End City loot chests via `blood-worldgen`!
-                let (wg_chunk, wg_nbt) = end_gen.generate_chunk(cp)
-                if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
-                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
-                }
-                disk_nbt = move wg_nbt
-                used_wg = true
-                move wg_chunk
+            gen.make_ready()
+            let (made, nbt) = gen.generate_chunk(cp)
+            if (try mc_world.decode_chunk_block_entities_nbt(nbt.view_of())) is .Ok(bes) {
+                let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
             }
+            if !gen.placed_entities.is_empty() { dw.placed.insert(cp, gen.placed_entities.clone()) }
+            disk_nbt = move nbt
+            used_wg = true
+            move made
         },
     }
 
@@ -1043,7 +1033,7 @@ pub fn ensure_end_spawn_platform(mut host: WorldHost) -> (f64, f64, f64) needs {
     for lx in 98i32..=102i32 {
         for lz in -2i32..=2i32 {
             set_block_dim_best_effort(mut host, DIM_END, mc_world.BlockPos { x: lx, y: 48, z: lz }, mc_world.OBSIDIAN_1211_STATE)
-            for ly in 49i32..=52i32 {
+            for ly in 49i32..=51i32 {
                 set_block_dim_best_effort(mut host, DIM_END, mc_world.BlockPos { x: lx, y: ly, z: lz }, mc_world.AIR_STATE)
             }
         }
@@ -1169,6 +1159,8 @@ pub fn transition_player_dimension(
     let center = encode_set_center_chunk(target_cx, target_cz)
     send_packet(mut slots[actor_idx].conn, S2C_SET_CENTER_CHUNK, center.view_of())
 
+    // The fight puts the way out in the ground, so it comes before the ground is sent.
+    if target_dim == DIM_END { ensure_end_dragon_fight_initialized(mut host) }
     host.load_unsent_corners(target_dim, target_cx, target_cz)
     let coords = collect_tracked_chunk_coords(target_cx, target_cz, host.chunk_radius)
     for i in 0u64..coords.len() {
@@ -1187,11 +1179,8 @@ pub fn transition_player_dimension(
     write_varint(mut pos_buf, tid)
     send_packet(mut slots[actor_idx].conn, S2C_SYNC_PLAYER_POS, pos_buf.view_of())
 
-    // 7b. Entering The End: initialize Ender Dragon fight (if not already defeated) & sync boss bar + crystals
-    if target_dim == DIM_END {
-        ensure_end_dragon_fight_initialized(mut host)
-        sync_end_boss_to_player(mut slots[actor_idx].conn, host)
-    }
+    // 7b. Entering The End: sync boss bar + crystals
+    if target_dim == DIM_END { sync_end_boss_to_player(mut slots[actor_idx].conn, host) }
 
     // 8. Reclaim clean unviewed chunks across all 3 dimensions
     let _ = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)

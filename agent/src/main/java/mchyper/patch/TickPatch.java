@@ -107,7 +107,7 @@ public final class TickPatch extends FamilyPatch implements Opcodes {
             l.add(new JumpInsnNode(IFEQ, go));
             l.add(new InsnNode(RETURN));
             AroundPatch.first(m, l, go);
-            AroundPatch.define(c, "HyperTick$Fill HyperTick$1 HyperTick", null);
+            AroundPatch.define(c, "HyperTick", null);
             return "Blood walks the ticking chunks, rolls spawns and picks blocks; shadow-verified at run time";
         }
         if (name.equals(CONTAINER)) return container(c);
