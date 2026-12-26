@@ -14,8 +14,8 @@ public final class Collide {
     private Collide() {}
 
     private static final Shadow SHADOW = Shadow.of("entity-tick.block-collision");
-    /** Sections with a map at once; past that, boxes there stay stock. 2,560 bytes each. */
-    static final int SLOTS = 8192, WORDS = 320;
+    /** Sections with a map at once; past that, boxes there stay stock. 3,584 bytes each. */
+    static final int SLOTS = 8192, WORDS = 448;
     private static final Set<String> PROVED = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     /** Classes the patch must have proved before anything runs here. */
     private static final String[] NEEDED = { "net.minecraft.world.level.BlockCollisions", "net.minecraft.core.Cursor3D", "net.minecraft.world.level.chunk.LevelChunk", "net.minecraft.world.level.chunk.LevelChunkSection", "net.minecraft.world.level.chunk.PalettedContainer" };
@@ -147,18 +147,19 @@ public final class Collide {
         }
     };
 
-    /** Which planes a state is in: bit 0 not air, bit 1 larger than its cell, bit 2 moving piston, bit 3 a whole cube, bit 4 a shape only the game can say. A liquid is in neither of the last two: it stops only what can stand on it, and that is asked of the mover. */
+    /** Which planes a state is in: bit 0 not air, bit 1 larger than its cell, bit 2 moving piston, bit 3 a whole cube, bit 4 a shape only the game can say. A liquid is in neither of the last two: it stops only what can stand on it, and that is asked of the mover. Bit 5 holds a fluid, bit 6 worries a path beside it. */
     private static int planes(Object state) throws Throwable {
         Object block = (Object) Ops.BLOCK.invokeExact(state);
         int own = PLAIN_SHAPE.get(block.getClass());
         boolean solid = own != 0 && own != 4 && (boolean) Ops.SOLID.invokeExact(block);
-        return (own == 0 || solid && own != 3 ? 16 : solid ? 8 : 0) | ((boolean) Ops.AIR.invokeExact(state) && block.getClass() == Ops.AIR_BLOCK ? 0 : 1) | ((boolean) Ops.LARGE.invokeExact(state) ? 2 : 0) | (block == Ops.PISTON ? 4 : 0);
+        Around.Looks looks = Around.looks;
+        return (looks == null || looks.fluid(state) ? 32 : 0) | (looks == null || looks.hazard(state) ? 64 : 0) | (own == 0 || solid && own != 3 ? 16 : solid ? 8 : 0) | ((boolean) Ops.AIR.invokeExact(state) && block.getClass() == Ops.AIR_BLOCK ? 0 : 1) | ((boolean) Ops.LARGE.invokeExact(state) ? 2 : 0) | (block == Ops.PISTON ? 4 : 0);
     }
 
     private static void put(int slot, int cell, int planes) {
         int at = (slot - 1) * WORDS + (cell >> 6);
         long bit = 1L << cell;
-        for (int p = 0; p < 5; p++, at += 64) {
+        for (int p = 0; p < 7; p++, at += 64) {
             long was = Maps.AT.get(at);
             Maps.AT.put(at, (planes >> p & 1) != 0 ? was | bit : was & ~bit);
         }
@@ -172,17 +173,34 @@ public final class Collide {
             for (Reference<?> r; (r = Maps.GONE.poll()) != null; ) Maps.FREE[Maps.free++] = Maps.HELD.remove(r);
             if (Maps.free == 0) return 0;
             int slot = Maps.FREE[--Maps.free];
-            Maps.HELD.put(new PhantomReference<Object>(states, Maps.GONE), slot);
-            Object last = null;
-            int planes = 0;
-            for (int i = 0; i < 4096; i++) {
-                Object s = (Object) Ops.AT.invokeExact(states, i);
-                if (s != last) { planes = planes(s); last = s; }
-                put(slot, i, planes);
-            }
+            Maps.HELD.put(new WeakReference<Object>(states, Maps.GONE), slot);
+            fill(states, slot);
             Ops.SET_SLOT.invokeExact(states, slot);
             return slot;
         }
+    }
+
+    private static void fill(Object states, int slot) throws Throwable {
+        Object last = null;
+        int planes = 0;
+        for (int i = 0; i < 4096; i++) {
+            Object s = (Object) Ops.AT.invokeExact(states, i);
+            if (s != last) { planes = planes(s); last = s; }
+            put(slot, i, planes);
+        }
+    }
+
+    /** Fills every map again: what the game says of a block may have changed. */
+    static void again() {
+        if (!ready) return;
+        try {
+            synchronized (Maps.class) {
+                for (Map.Entry<Reference<?>, Integer> h : Maps.HELD.entrySet()) {
+                    Object states = h.getKey().get();
+                    if (states != null && (int) Ops.SLOT.invokeExact(states) == h.getValue()) fill(states, h.getValue());
+                }
+            }
+        } catch (Throwable t) { SHADOW.unsupported("filling the maps again: " + t); }
     }
 
     /** Called by the container after every block it stores. */

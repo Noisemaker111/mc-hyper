@@ -39,12 +39,12 @@ public final class HyperMove implements Moves.Solids {
     }
 
     private static final int FOUND = 1152;
-    private static final ByteBuffer AT = Moves.room(44), Q = Moves.room(80), OUT = Moves.room(40), CUBES = Moves.room(FOUND * 4);
-    private static final long ATA = Moves.address(AT), QA = Moves.address(Q), OUTA = Moves.address(OUT), CUBESA = Moves.address(CUBES);
+    static final ByteBuffer AT = Moves.room(44), Q = Moves.room(80), OUT = Moves.room(40), CUBES = Moves.room(FOUND * 4);
+    static final long ATA = Moves.address(AT), QA = Moves.address(Q), OUTA = Moves.address(OUT), CUBESA = Moves.address(CUBES);
 
     /** The chunks of the last {@link #sections}, by z, x. */
-    private static final BlockGetter[] CHUNKS = new BlockGetter[4];
-    private static final BlockPos.MutableBlockPos POS = new BlockPos.MutableBlockPos();
+    static final BlockGetter[] CHUNKS = new BlockGetter[4];
+    static final BlockPos.MutableBlockPos POS = new BlockPos.MutableBlockPos();
 
     /** Run by the patched Entity's class initialiser. */
     static void start() { Moves.solids = new HyperMove(); }
@@ -84,12 +84,16 @@ public final class HyperMove implements Moves.Solids {
 
     // ---- blocks ----
 
-    private static int floor(double v) { int i = (int) v; return v < i ? i - 1 : i; }
+    static int floor(double v) { int i = (int) v; return v < i ? i - 1 : i; }
 
     /** Finds the maps of the sections a box can touch blocks of; false when the game must answer. */
-    private static boolean sections(Level l, double ax, double ay, double az, double bx, double by, double bz) {
-        int sx = floor(ax - 1e-7) - 1 >> 4, sy = floor(ay - 1e-7) - 1 >> 4, sz = floor(az - 1e-7) - 1 >> 4,
-            nx = (floor(bx + 1e-7) + 1 >> 4) - sx, ny = (floor(by + 1e-7) + 1 >> 4) - sy, nz = (floor(bz + 1e-7) + 1 >> 4) - sz;
+    private static boolean sections(CollisionGetter l, double ax, double ay, double az, double bx, double by, double bz) {
+        return blocks(l, floor(ax - 1e-7) - 1, floor(ay - 1e-7) - 1, floor(az - 1e-7) - 1, floor(bx + 1e-7) + 1, floor(by + 1e-7) + 1, floor(bz + 1e-7) + 1);
+    }
+
+    /** The same for the blocks from a to b, both in it. */
+    static boolean blocks(CollisionGetter l, int ax, int ay, int az, int bx, int by, int bz) {
+        int sx = ax >> 4, sy = ay >> 4, sz = az >> 4, nx = (bx >> 4) - sx, ny = (by >> 4) - sy, nz = (bz >> 4) - sz;
         if (nx > 1 || ny > 1 || nz > 1 || nx < 0 || ny < 0 || nz < 0) return false;
         AT.putInt(0, sx).putInt(4, sy).putInt(8, sz);
         for (int k = 0; k < 2; k++) for (int i = 0; i < 2; i++) {
