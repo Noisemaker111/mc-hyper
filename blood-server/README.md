@@ -11,7 +11,7 @@ Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood 
 | Vanilla 1.21.1 | The world and players' `playerdata/<uuid>.dat` are served **and saved**. Stock 1.21.1 was checked to read the result back (see below). |
 | World from another version (e.g. Forge 1.20.1), no `eula=true`, unreadable `level.dat` | Refused with exit code 2; nothing is written. |
 | `mods/` has JARs, Fabric 1.21.1 | The mods start inside the server and clients join through them; what they add to the world does not work yet ([door two](../door-two/README.md)). Needs a JDK 21 in `JAVA_HOME` for its class files. The world is **read-only** unless `--write-world`. The first start weaves and compiles the pack. |
-| `mods/` has JARs, any other loader | **Refused**, nothing written. `blood-jvm run-pack --pack <dir>` runs the folder's own modded server ([blood-jvm](../blood-jvm/README.md)). |
+| `mods/` has JARs, a loader other than Fabric or NeoForge | **Refused**, nothing written. `blood-jvm run-pack --pack <dir>` runs the folder's own modded server ([blood-jvm](../blood-jvm/README.md)). |
 | Paper/Spigot with `world_nether` / `world_the_end` folders | World is **read-only** (split dimensions are not read yet). |
 | `plugins/` has JARs | Each plugin's bytecode is run: see **Plugins** below. |
 | `online-mode=true` (the default) or `white-list=true` | Neither is enforced, so the server listens on `127.0.0.1` only. `--host` overrides. |

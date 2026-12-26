@@ -231,8 +231,16 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     pack_event(mut host, "SERVER_STARTED", "onServerStarted", server)?
 }
 
-/// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents
+/// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents, net/neoforged/neoforge/server/ServerLifecycleHooks
 priv fn pack_event(mut host: WorldHost, event: str, method: str, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.pack.neoforge {
+        // The server's own configs are opened and the mods told, as `DedicatedServer.initServer` and `runServer` do.
+        let hooks: str = "net/neoforged/neoforge/server/ServerLifecycleHooks"
+        host.pack.game_class(hooks)?
+        let steps: Vec<str> = if event == "SERVER_STARTING" { ["handleServerAboutToStart", "handleServerStarting"] } else { ["handleServerStarted"] }
+        for step in steps { let _told = host.pack.static_call(hooks, step, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])? }
+        return
+    }
     let owner: str = "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents"
     if (try host.pack.game_class(owner)) is .Err(_) { return }
     let all = pack_object(mut host, host.pack.vm.view_of()[0u64].static_object(owner, event), "invoker", "()Ljava/lang/Object;", [])?

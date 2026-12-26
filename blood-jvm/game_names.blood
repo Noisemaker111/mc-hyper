@@ -1,0 +1,40 @@
+/// The game's names as the pack runs it. The program around an embedded VM (door two's mod layer) asks for the game's
+/// classes, methods and fields by one set of names; a pack that runs the game under another set (NeoForge: Mojang's,
+/// where Fabric has intermediary) gets each question renamed at the VM's door, from a table made of the two real mapping
+/// files (`tools/game-names.ts`). With no table nothing changes.
+namespace jvm
+
+/// Loads the table: one `from to` pair a line.
+/// @derived none
+pub fn Vm.use_game_names(mut vm: Vm, table: str) {
+    for line in table.lines() {
+        let at = line.find(" ") catch { _ => continue }
+        vm.state.image.names.insert(line[0u64..at].clone(), line[at + 1u64..line.len()].clone())
+    }
+}
+
+/// A class, method or field name as the pack's game has it.
+/// @derived none
+pub fn game_name(vm: Vm, name: str) -> str {
+    if vm.state.image.names.is_empty() { return name.clone() }
+    vm.state.image.names.lookup(name) ?? name.clone()
+}
+
+/// A descriptor with the game's classes renamed.
+/// @derived JVMS §4.3.3
+pub fn game_descriptor(vm: Vm, descriptor: str) -> str {
+    if vm.state.image.names.is_empty() { return descriptor.clone() }
+    let out = ""
+    let from: u64 = 0u64
+    loop (at: u64 = 0u64) {
+        let found = descriptor.find_from("Lnet/minecraft/", at) catch { _ => break }
+        let end = descriptor.find_from(";", found) catch { _ => break }
+        out.push(descriptor[from..found + 1u64])
+        let named = descriptor[found + 1u64..end].clone()
+        out.push(game_name(vm, named))
+        from = end
+        continue(end)
+    }
+    out.push(descriptor[from..descriptor.len()])
+    out
+}
