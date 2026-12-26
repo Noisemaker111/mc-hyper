@@ -103,13 +103,6 @@ pub fn ModPack.state_number(mut pack: ModPack, state: u32) -> i32 needs { std.sy
     if pack.static_call("net/minecraft/class_2248", "method_9507", "(Lnet/minecraft/class_2680;)I", [.Ref { id: state }])? is .Some(.Int { v }) { v } else { 0i32 }
 }
 
-/// What the pack's states are asked with.
-priv struct StatesAsked {
-    nowhere: jvm.JvmVal
-    origin: jvm.JvmVal
-    ask: Asked
-}
-
 /// One of the game's own blocks a mod gave more states: which are new, among all it has there from `first` on.
 priv struct AddedStates {
     name: str
@@ -120,15 +113,10 @@ priv struct AddedStates {
     new: Vec<u64>
 }
 
-/// The light and the facts of one state, after those read before.
-///
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission, getLightBlock
-priv fn ModPack.read_block_state(mut pack: ModPack, mut asked: StatesAsked, block: u32, all: u32, at: i32, mut out: PackContent) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let state = pack.object(all, "get", "(I)Ljava/lang/Object;", [.Int { v: at }])?
-    let gives = pack.number(state, "method_26213", "()I", [])?
-    let stops = pack.number(state, "method_26193", "(Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;)I", [asked.nowhere, asked.origin])?
-    out.blocks.light.push((gives & 15i32).to_i64().to_u64() | ((stops & 15i32).to_i64().to_u64() << 4u64))
-    pack.read_state(mut asked.ask, block, state, mut out.facts)?
+/// @derived java/util/Collection.toArray
+priv fn ModPack.listed(mut pack: ModPack, list: u32) -> Vec<u32> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let array = pack.hold(pack.object(list, "toArray", "()[Ljava/lang/Object;", [])?)
+    pack.vm.view_of()[0u64].objects_of(array)
 }
 
 /// Every block and item after the game's own.
@@ -139,11 +127,7 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
     let names = intermediary_names()
     let blocks = pack.vm.view_of()[0u64].static_object(names.registries, names.blocks)
     let items = pack.vm.view_of()[0u64].static_object(names.registries, names.items)
-    pack.game_class("net/minecraft/class_2682")?
-    let nowhere: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2682", "field_12294") }
-    let origin: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2338", "field_10980") }
     let ask = pack.questions()?
-    let asked = StatesAsked { nowhere, origin, ask }
     // `next` is the next state's number here, `there` in the pack. A mod may have given one of the game's own blocks more
     // states: the ones the game knows keep their numbers, and what is new goes after every block of the mods.
     let next: u32 = 0u32
@@ -192,18 +176,21 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let plain: u32 = pack.state_number(pack.object(block, "method_9564", "()Lnet/minecraft/class_2680;", [])?)?.to_i64().to_u64().to_u32()
         let count: u32 = states.len().to_u32()
         if plain < first || plain >= first + count { fail .Stopped { why: "$name: its own state $plain is not one of $first to ${first + count}" } }
-        for i in 0u32..count {
-            pack.read_block_state(mut asked, block, all, i.to_i32(), mut out)?
-            if moved { sent.push(there + i) }
-        }
+        let before: u64 = pack.held_now.len()
+        pack.read_states(mut ask, block, pack.listed(all)?.view_of(), mut out.blocks.light, mut out.facts)?
+        pack.let_go_after(before)
+        if moved { for i in 0u32..count { sent.push(there + i) } }
         out.blocks.add(mc_world.ModBlock { name, first: next, plain: (plain - first).to_u64(), states: move states })
         next += count
         there += count
     }
     for a in added {
         let states: Vec<str> = []
+        let objects: Vec<u32> = []
+        let all = pack.listed(a.all)?
+        for i in a.new { objects.push(all[i]) }
+        pack.read_states(mut ask, a.block, objects.view_of(), mut out.blocks.light, mut out.facts)?
         for i in a.new {
-            pack.read_block_state(mut asked, a.block, a.all, i.to_u32().to_i32(), mut out)?
             states.push(a.states[i].clone())
             sent.push(a.first + i.to_u32())
         }
@@ -211,6 +198,7 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         out.blocks.add(mc_world.ModBlock { name: a.name.clone(), first: next, plain: 0u64, states: move states })
         next += count
     }
+    ask.close(mut pack)
     if moved {
         let own: Vec<u32> = Vec.filled<u32>(sent.len(), 0u32)
         for i in 0u64..sent.len() { own[sent[i].to_u64()] = i.to_u32() }
