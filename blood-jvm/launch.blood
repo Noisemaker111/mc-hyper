@@ -248,14 +248,14 @@ pub fn Vm.set_number_field(mut vm: Vm, obj: u32, field: str, value: i32) { set_f
 /// @derived JVMS §6.5 getfield
 pub fn Vm.long_of(vm: Vm, obj: u32, field: str) -> i64 {
     let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, game_name(vm, field)) else { return 0i64 }
-    if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Long { v } { v } else { 0i64 }
+    if vm.state.heap.fields_of(at.0)[at.1] is .Long { v } { v } else { 0i64 }
 }
 
 /// A `double` field of `obj`, 0 when there is none.
 /// @derived JVMS §6.5 getfield
 pub fn Vm.decimal_of(vm: Vm, obj: u32, field: str) -> f64 {
     let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, game_name(vm, field)) else { return 0.0 }
-    if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Double { bits } { std.f64.from_bits(bits) } else { 0.0 }
+    if vm.state.heap.fields_of(at.0)[at.1] is .Double { bits } { std.f64.from_bits(bits) } else { 0.0 }
 }
 
 /// The number a field of `obj` holds, 0 when there is none.
@@ -488,7 +488,7 @@ fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> s
                 let inst = heap.instances.view_of()[ii.to_u64()]
                 let cname = if inst.class_id.to_u64() < classes.len() { classes[inst.class_id.to_u64()].name.clone() } else { "Instance" }
                 let msg: str = if classes[inst.class_id.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(slot) {
-                    match inst.fields.view_of()[slot] {
+                    match heap.fields_of(ii.to_u64())[slot] {
                         .Ref { id: sr } if sr != 0u32 => (try heap_read_string(heap, sr)).ok() ?? ""
                         _ => ""
                     }
@@ -513,7 +513,7 @@ fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> s
                 let inst = heap.instances.view_of()[ii.to_u64()]
                 if inst.class_id.to_u64() < classes.len() {
                     if classes[inst.class_id.to_u64()].instance_field_slots.lookup("cause") is .Some(cslot) {
-                        match inst.fields.view_of()[cslot] {
+                        match heap.fields_of(ii.to_u64())[cslot] {
                             .Ref { id: cr } if cr != 0u32 && cr != cur => cr
                             _ => 0u32
                         }

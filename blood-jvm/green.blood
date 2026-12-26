@@ -233,7 +233,7 @@ pub fn green_spawn(mut vm: Vm, thread: u32) {
 /// @derived java/lang/Thread.interrupted
 priv fn green_interrupted(vm: Vm, thread: u32) -> bool {
     if instance_slot(vm, thread, "interrupted") is .Some(at) {
-        return vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] == jval_int(1i32)
+        return vm.state.heap.fields_of(at.0)[at.1] == jval_int(1i32)
     }
     false
 }
@@ -241,7 +241,7 @@ priv fn green_interrupted(vm: Vm, thread: u32) -> bool {
 /// @derived java/lang/Thread.interrupted
 priv fn clear_interrupted(mut vm: Vm, thread: u32) {
     if instance_slot(vm, thread, "interrupted") is .Some(at) {
-        vm.state.heap.instances[at.0].fields[at.1] = jval_int(0i32)
+        vm.state.heap.set_field(at.0, at.1, jval_int(0i32))
     }
 }
 
@@ -598,6 +598,27 @@ pub fn monitor_exit(mut state: VmState, key: u64) fails { JvmError } {
         state.green.monitors.insert(key, MonitorState { owner: me, count: held.count - 1u32 })
     }
     state.monitor_exits += 1u64
+}
+
+/// Take (`enter`) or give back the monitor when that neither waits nor throws. False when it would, nothing changed.
+/// @derived JVMS §6.5.monitorenter, §6.5.monitorexit
+pub fn monitor_at_once(mut state: VmState, enter: bool, key: u64) -> bool {
+    let me = state.green.current
+    let held = state.green.monitors.lookup(key) ?? MonitorState { owner: me, count: 0u32 }
+    if enter {
+        if held.owner != me && me != 0u32 { return false }
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count + 1u32 })
+        state.monitor_enters += 1u64
+        return true
+    }
+    if held.owner != me || held.count == 0u32 { return false }
+    if held.count == 1u32 {
+        let _freed = state.green.monitors.remove(key)
+    } else {
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count - 1u32 })
+    }
+    state.monitor_exits += 1u64
+    true
 }
 
 /// @derived java/lang/Thread.holdsLock

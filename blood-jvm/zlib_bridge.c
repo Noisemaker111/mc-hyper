@@ -90,6 +90,15 @@ int32_t jvm_zlib_inflate(int64_t id, const uint8_t *in, size_t in_len, uint8_t *
     return rc == Z_DATA_ERROR ? Z_DATA_ERROR : 0;
 }
 
+// What zlib says went wrong with stream `id`: the bytes written to `out`, 0 when it says nothing.
+int64_t jvm_zlib_message(int64_t id, uint8_t *out, size_t cap) {
+    z_stream *z = stream_of(id);
+    size_t n = z && z->msg ? strlen(z->msg) : 0;
+    if (n > cap) n = cap;
+    if (n) memcpy(out, z->msg, n);
+    return (int64_t)n;
+}
+
 // `out` receives: input consumed, output produced, finished, still needs new parameters.
 int32_t jvm_zlib_deflate(int64_t id, const uint8_t *in, size_t in_len, uint8_t *buf, size_t cap,
                          int32_t flush, int32_t params, int64_t *out, size_t n) {
