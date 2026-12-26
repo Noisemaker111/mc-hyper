@@ -60,16 +60,8 @@ fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], a
     let found = match players_named(slots, tokens[1u64], actor, host) { .Ok(w) => w, .Err(why) => return why }
     let reply: str = ""
     for who in found.view_of() {
-        let id: str = dashed_uuid(slots[who].conn.uuid.view_of())
         let name: str = slots[who].conn.username.clone()
-        let kept: Vec<Operator> = []
-        for op in host.operators.view_of() {
-            if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level }) }
-        }
-        let was: bool = kept.len() < host.operators.len()
-        if was == making { continue }
-        if making { kept.push(Operator { name: name.clone(), uuid: id.clone(), level: 4u8 }) }
-        host.operators = move kept
+        if !record_operator(mut host, slots[who].conn, making) { continue }
         send_permission_level(mut slots[who].conn, host)
         if !host.pack.runs() { send_command_tree(mut slots[who].conn, host) }
         plugin_operator(mut host, mut slots, name.clone(), making)
@@ -80,16 +72,38 @@ fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], a
     reply
 }
 
+/// Puts the player on the operator list or takes them off it; `false` when they stood so already.
+///
+/// @derived net/minecraft/server/players/PlayerList.op
+fn record_operator(mut host: WorldHost, conn: ConnState, making: bool) -> bool {
+    let id: str = dashed_uuid(conn.uuid.view_of())
+    let kept: Vec<Operator> = []
+    for op in host.operators.view_of() {
+        if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level }) }
+    }
+    if (kept.len() < host.operators.len()) == making { return false }
+    if making { kept.push(Operator { name: conn.username.clone(), uuid: id, level: 4u8 }) }
+    host.operators = move kept
+    true
+}
+
 /// @derived net/minecraft/server/players/StoredUserList.save
 fn write_operators(host: WorldHost) needs { std.sys.Fs, std.sys.Stdio } {
-    if host.ops_file.is_empty() { return }
+    if !save_operators(host) { std.sys.Stdio.eprintln("mchyper-blood: CANNOT SAVE ${host.ops_file}") }
+}
+
+/// `false` when the file could not be written.
+///
+/// @derived net/minecraft/server/players/StoredUserList.save
+fn save_operators(host: WorldHost) -> bool needs { std.sys.Fs } {
+    if host.ops_file.is_empty() { return true }
     let rows: Vec<str> = []
     for op in host.operators.view_of() {
         rows.push("  {\n    \"uuid\": \"${op.uuid}\",\n    \"name\": \"${op.name}\",\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": false\n  }")
     }
     let text: str = "[\n${std.text.join(rows, ",\n")}\n]"
     let wrote = try std.sys.Fs.write(host.ops_file, std.bytes.of_str(text))
-    if wrote is .Err(_) { std.sys.Stdio.eprintln("mchyper-blood: CANNOT SAVE ${host.ops_file}") }
+    wrote is .Ok(_)
 }
 
 /// A profile's id as `ops.json` writes it.

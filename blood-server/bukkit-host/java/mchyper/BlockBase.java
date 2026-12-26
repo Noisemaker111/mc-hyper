@@ -61,6 +61,10 @@ public abstract class BlockBase implements Block {
     private long light() { return Bridge.ask(Bridge.WORLD, 18, world.dim, x, y, z); }
     public byte getLightFromBlocks() { return (byte) light(); }
     public byte getLightFromSky() { return (byte) (light() >>> 8); }
+    public boolean isPassable() {
+        return ((org.bukkit.craftbukkit.block.data.CraftBlockData) getBlockData()).getState()
+                .getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, net.minecraft.core.BlockPos.ZERO).isEmpty();
+    }
     public org.bukkit.SoundGroup getBlockSoundGroup() {
         return org.bukkit.craftbukkit.CraftSoundGroup.getSoundGroup(
                 ((org.bukkit.craftbukkit.block.data.CraftBlockData) getBlockData()).getState().getSoundType());
