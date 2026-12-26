@@ -114,27 +114,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_difficulty(mut conn, host.rules.difficulty)
     send_own_abilities(mut conn)
     send_permission_level(mut conn, host)
-    let mod_cmds = host.mods.api.collect_commands()
-    if !host.plugins.plugins.is_empty() {
-        let labels = host.plugins.command_labels()
-        labels.push("plugins")
-        labels.push("pl")
-        for label in labels.view_of() {
-            mod_cmds.push(ModRegisteredCommand {
-                literal: label.clone(),
-                mod_id: "bukkit",
-                description: "",
-                static_reply: "",
-                has_vm_callback: false,
-                calls: 0u64,
-            })
-        }
-    }
-    // A pack's own list holds what its mods add (`pack_enter`).
-    if !host.pack.runs() {
-        let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
-        send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
-    }
+    send_command_tree(mut conn, host)
     send_recipes(mut conn, host.books.recipes)
     send_scoreboard(mut conn, host.scores)
 
@@ -1260,7 +1240,7 @@ pub fn step_server_tick(
     mut host: WorldHost,
     interval_ns: u64,
     send_keepalive: bool,
-) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let t0: u64 = std.perf.now_ns()
 
     for i in 0u64..slots.len() { slots[i].relay.tick() }
@@ -1308,4 +1288,34 @@ pub fn step_server_tick(
     let _mod_end_ticks: u64 = host.mods.fire_world_tick_end(host.world_age)
     let work_ns: u64 = std.perf.now_ns() - t0
     host.metrics.record(work_ns, interval_ns, visible_pairs)
+    // Paper runs its scheduler inside the server's tick, so whatever drives the server ticks the plugins too.
+    plugins_tick(mut host, mut slots)
+}
+
+/// The commands the client may complete, as this player may run them. A pack's own list holds what
+/// its mods add (`pack_enter`).
+///
+/// @derived net/minecraft/commands/Commands.sendCommands
+fn send_command_tree(mut conn: ConnState, host: WorldHost) {
+    let mod_cmds = host.mods.api.collect_commands()
+    if !host.plugins.plugins.is_empty() {
+        let labels = host.plugins.command_labels()
+        labels.push("plugins")
+        labels.push("pl")
+        for label in labels.view_of() {
+            mod_cmds.push(ModRegisteredCommand {
+                literal: label.clone(),
+                mod_id: "bukkit",
+                description: "",
+                static_reply: "",
+                has_vm_callback: false,
+                calls: 0u64,
+            })
+        }
+    }
+    // A pack's own list holds what its mods add (`pack_enter`).
+    if !host.pack.runs() {
+        let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
+        send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
+    }
 }

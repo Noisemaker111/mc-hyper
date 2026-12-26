@@ -28,6 +28,10 @@ pub const INTRINSIC_AES_BLOCK: u8 = 17u8
 pub const INTRINSIC_COUNTER_CRYPT: u8 = 18u8
 pub const INTRINSIC_MULTIPLY: u8 = 19u8
 
+/// `builder_intrinsics.blood`.
+pub const INTRINSIC_BUFFER_APPEND_CHAR: u8 = 20u8
+pub const INTRINSIC_APPEND_CHARS: u8 = 21u8
+
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
     if name == "implCompress0" && desc == "([BI)V" {
@@ -58,6 +62,8 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
     if class_name == "com/sun/crypto/provider/GHASH" && name == "processBlocks" && desc == "([BII[J[J)V" { return INTRINSIC_GHASH }
     if class_name == "com/sun/crypto/provider/AESCrypt" && name == "implEncryptBlock" && desc == "([BI[BI)V" { return INTRINSIC_AES_BLOCK }
     if class_name == "com/sun/crypto/provider/CounterMode" && name == "implCrypt" && desc == "([BII[BI)I" { return INTRINSIC_COUNTER_CRYPT }
+    if class_name == "java/lang/StringBuffer" && name == "append" && desc == "(C)Ljava/lang/StringBuffer;" { return INTRINSIC_BUFFER_APPEND_CHAR }
+    if class_name == "java/lang/AbstractStringBuilder" && name == "appendChars" && desc == "(Ljava/lang/String;II)V" { return INTRINSIC_APPEND_CHARS }
     INTRINSIC_NONE
 }
 
@@ -74,6 +80,8 @@ pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmSta
         state.native_calls += 1u64
         return .Some(.Some(jval_int(jval_hashcode(a0, state.heap))))
     }
+    if id == INTRINSIC_BUFFER_APPEND_CHAR { return buffer_append_char(base, mut state) }
+    if id == INTRINSIC_APPEND_CHARS { return builder_append_chars(base, mut state) }
     let a1 = state.locals_buf.view_of()[base + 1u64]
     if id >= INTRINSIC_GHASH { return run_crypto_intrinsic(id, classes, base, mut state) }
     if id >= INTRINSIC_ZIP_NORMALIZE {

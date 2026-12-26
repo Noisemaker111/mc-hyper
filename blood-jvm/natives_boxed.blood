@@ -158,7 +158,7 @@ priv fn try_extended_host_native_f(
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
 
     // ── Extended java/lang/String ──
-    if owner == "java/lang/String" && !string_needs_jdk(name, args, state.heap) {
+    if owner == "java/lang/String" && !string_needs_jdk(name, args, mut state.heap) {
         state.native_calls += 1u64
         if name == "<init>" {
             if try_string_init_native(desc, args, mut state)? is .Some(res) {
@@ -341,11 +341,17 @@ priv fn try_extended_host_native_f(
         }
         if name == "toLowerCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-            return .Some(.Some(.Ref { id: state.heap.alloc_string(ascii_to_lower(s)) }))
+            // One with nothing to change is itself (java/lang/StringLatin1.toLowerCase).
+            let changed = ascii_to_lower(s)
+            if changed == s { return .Some(.Some(args[0u64])) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move changed) }))
         }
         if name == "toUpperCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-            return .Some(.Some(.Ref { id: state.heap.alloc_string(ascii_to_upper(s)) }))
+            // One with nothing to change is itself (java/lang/StringLatin1.toUpperCase).
+            let changed = ascii_to_upper(s)
+            if changed == s { return .Some(.Some(args[0u64])) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move changed) }))
         }
         if name == "trim" && desc == "()Ljava/lang/String;" {
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
@@ -417,7 +423,7 @@ priv fn try_extended_host_native_g(
 ) -> Option<Option<JvmVal>> needs { std.sys.Fs } fails { JvmError } {
 
     // ── Extended java/lang/String ──
-    if owner == "java/lang/String" && !string_needs_jdk(name, args, state.heap) {
+    if owner == "java/lang/String" && !string_needs_jdk(name, args, mut state.heap) {
         if (name == "newStringNoRepl" || name == "newStringNoRepl1") && desc == "([BLjava/nio/charset/Charset;)Ljava/lang/String;" {
             let br = jval_as_ref(args[0u64])?
             if br == 0u32 { fail .NullPointer { pc: 0u64 } }

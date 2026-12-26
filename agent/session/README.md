@@ -87,7 +87,7 @@ Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 
 | 9 | 6.40 -> 7.81 | 319 -> 233 (1.37x) | 143 -> 118 | 30.3 -> 3.3 (9.3x) | 44 -> 47 s |
 | 10 | 4.83 -> 4.88 | 270 -> 258 (1.05x) | 126 -> 120 | 28.5 -> 5.2 (5.5x) | 80 -> 82 s |
 
-**The fair comparison: both sides now do the same work** (pairs 12 to 14, 18, 21 to 26). Pairs 1 to 10 ran for a fixed time, so the faster side sent more chunks. Now the area is loaded first, both servers wait for each other, the 20 bots take one step per server tick, and 300 ticks are measured after 60 to warm up. `bench.ts` prints "same work: yes" only if steps are equal, chunks are within 2% and packets within 5%; otherwise its totals are not a result.
+**The fair comparison: both sides now do the same work** (pairs 12 to 14, 18, 21 to 27). Pairs 1 to 10 ran for a fixed time, so the faster side sent more chunks. Now the area is loaded first, both servers wait for each other, the 20 bots take one step per server tick, and 300 ticks are measured after 60 to warm up. `bench.ts` prints "same work: yes" only if steps are equal, chunks are within 2% and packets within 5%; otherwise its totals are not a result.
 
 | pair | load | chunks sent | packets sent | whole server CPU, ms | time for the 300 ticks | main thread, ms a tick | network threads, ms a tick | start-up |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -102,6 +102,9 @@ Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 
 | **24, the same** | 23 / 24 | 5,054 / 5,106 | 3.73 / 3.67 M | 68,664 -> 39,070 (**1.76x**) | 48.1 -> 32.6 s (**1.47x**) | 121.7 -> 78.6 | | 81 -> 87 s |
 | **25, with the chunk tick in Blood, profiled** | 27 / 28 | 5,198 / 5,106 | 3.62 / 3.52 M | 74,210 -> 37,859 (**1.96x**) | 65.0 -> 52.6 s (**1.24x**) | 129.5 -> 81.3 | | 52 -> 54 s |
 | **26, the same** | 17 / 15 | 5,083 / 5,060 | 3.98 / 4.14 M | 70,830 -> 42,842 (**1.65x**) | 54.6 -> 26.2 s (**2.09x**) | 124.0 -> 78.7 | | 66 -> 70 s |
+| **27, with creatures' brains in Blood, profiled** | 15 | 5,060 / 5,060 | 3.96 / 4.00 M | 76,439 -> 44,887 (**1.70x**) | 45.1 -> 28.4 s (**1.59x**) | | | |
+
+**Pair 27 has creatures' brains in Blood** (`entity-tick.brain`). In its profile `Brain.tick` takes 2.3x less than plain Java's (4,529 -> 1,987 ms of samples) and 1.55x less than in pair 25, about 3% of the drop-in's whole process. 91,746 brain ticks, 1,449 compared whole, none wrong. The whole-server ratio is again within the spread between pairs.
 
 **Pairs 25 and 26 have the whole chunk tick in Blood** (`chunk-tick.walk`: natural spawning, random block ticks, weather draws). On CPU they read the same as the pairs before, within the spread between pairs; no extra whole-server gain is shown. The time ratios (1.24x and 2.09x) are far apart because other work on the machine came and went during both, so neither is a result to quote alone. In pair 25's profile the chunk tick itself takes 1.28x less than plain Java's (8.4 -> 6.6 ms a tick; `tick-map.py` shows 5.9 -> 5.3 because it files part of plain Java's under tickets). That is about 1% of plain Java's whole process. It was 11.6% of the drop-in's main thread in the version before and is 8.5% now; what is left is mostly spawns that do happen, counting creatures for the spawn limits, and the blocks' own ticks. No comparison in either pair was wrong. The locked replay: outcome identical, 5 of 5, whole process 0.99x (one player, one thread), so nothing gained there.
 

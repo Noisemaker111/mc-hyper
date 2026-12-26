@@ -39,6 +39,7 @@ pub const LEAF_BYTES_HASH: u32 = 29u32
 pub const LEAF_SUBSTRING_FROM: u32 = 30u32
 pub const LEAF_SHORT_REVERSE: u32 = 31u32
 pub const LEAF_OBJECTS_HASH: u32 = 32u32
+pub const LEAF_STRING_VALUE: u32 = 33u32
 /// `String` constructors with a host body (`try_string_init_native`): the first of `STRING_INITS`, in its order.
 pub const LEAF_STRING_INIT: u32 = 100u32
 const STRING_INITS: [str; 7] = ["(Ljava/lang/StringBuilder;)V", "([CII)V", "([C)V", "([BB)V", "(Ljava/lang/String;)V", "(Ljava/lang/StringBuffer;)V", "(Ljava/lang/AbstractStringBuilder;Ljava/lang/Void;)V"]
@@ -73,6 +74,7 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
         if name == "substring" && desc == "(I)Ljava/lang/String;" { return LEAF_SUBSTRING_FROM }
         if name == "compareTo" && desc == "(Ljava/lang/String;)I" { return LEAF_COMPARE_TO }
         if name == "getBytes" && desc == "([BIB)V" { return LEAF_STRING_GET_BYTES }
+        if name == "value" && desc == "()[B" { return LEAF_STRING_VALUE }
         if name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" { return LEAF_STRING_VALUE_OF }
         if name == "<init>" {
             for i in 0u64..STRING_INITS.len() { if desc == STRING_INITS[i] { return LEAF_STRING_INIT + i.to_u32() } }
@@ -146,6 +148,13 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
     if id >= LEAF_CAS_INT { return run_unsafe_leaf(id, op, at, mut vm)? }
     let a0 = vm.state.eval_stack.view_of()[at]
     if (id >= LEAF_STRING_GET_BYTES && id <= LEAF_COMPARE_TO) || id == LEAF_SUBSTRING_FROM { return run_string_leaf(id, at, a0, mut vm.state) }
+    if id == LEAF_STRING_VALUE {
+        let r = leaf_ref(a0)
+        if r == 0u32 { return LEAF_MISS }
+        let .Some(bytes) = host_value_field(mut vm.state, r, "value") else { return LEAF_MISS }
+        vm.state.eval_stack[at] = bytes
+        return LEAF_VALUE
+    }
     if id == LEAF_BYTES_HASH {
         let r = leaf_ref(a0)
         let hash: i32 = 0i32
