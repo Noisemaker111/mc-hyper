@@ -64,21 +64,25 @@ pub fn PackContent.shown(pack: PackContent, st: ItemStack) -> str {
     item_display_name(st.item_id, st.data)
 }
 
-/// `[Block{a:b}[x=y,z=w], Block{a:b}[x=y,z=v]]`, how Java prints a block's states, as `x=y,z=w` each.
+/// `[Block{a:b}[x=y,z=w], Block{a:b}[x=y,z=v]]`, how Java prints a block's states: each state is whatever its block prints
+/// itself as (`owner`; a mod may print its block another way, AE2's is `BuddingCertusQuartzBlock[flawless_budding_quartz]`),
+/// then its properties in brackets when it has any. Each state's properties as `x=y,z=w`, or nothing.
 ///
 /// @derived net/minecraft/world/level/block/state/StateHolder.toString
-priv fn printed_states(text: str) -> Vec<str> {
+priv fn printed_states(text: str, owner: str) -> Vec<str> {
     let out: Vec<str> = []
-    for part in text.split("Block{") {
-        let end: u64 = part.find("}") catch { NotFound => continue }
-        let from: u64 = part.find("}[") catch { NotFound => part.len() }
-        if from != end {
+    let first: bool = true
+    for part in text.split(owner) {
+        if first {
+            first = false
+            continue
+        }
+        if !part.starts_with("[") {
             out.push("")
             continue
         }
-        let rest: str = part[end + 2u64..part.len()].clone()
-        let to: u64 = rest.find("]") catch { NotFound => rest.len() }
-        out.push(rest[0u64..to].clone())
+        let end: u64 = part.find("]") catch { NotFound => part.len() }
+        out.push(part[1u64..end].clone())
     }
     out
 }
@@ -117,7 +121,9 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let key = pack.object(blocks, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: block }])?
         let name = pack.text(key, "toString")?
         let all = pack.object(pack.object(block, "method_9595", "()Lnet/minecraft/class_2689;", [])?, "method_11662", "()Lcom/google/common/collect/ImmutableList;", [])?
-        let states = printed_states(pack.text(all, "toString")?)
+        let listed = pack.text(all, "toString")?
+        let states = printed_states(listed, pack.text(block, "toString")?)
+        if states.is_empty() { fail .Stopped { why: "$name: the game lists no states for it; Java printed ${listed}" } }
         let plain = pack.state_number(pack.object(block, "method_9564", "()Lnet/minecraft/class_2680;", [])?)?
         for i in 0u64..states.len() {
             let state = pack.object(all, "get", "(I)Ljava/lang/Object;", [.Int { v: i.to_i64().to_i32() }])?
@@ -146,10 +152,14 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
 }
 
 test "Java's list of a block's states is read apart" {
-    let states = printed_states("[Block{waystones:waystone}[facing=north,half=upper], Block{waystones:waystone}[facing=north,half=lower]]")
+    let states = printed_states("[Block{waystones:waystone}[facing=north,half=upper], Block{waystones:waystone}[facing=north,half=lower]]", "Block{waystones:waystone}")
     assert states.len() == 2u64
     assert states[1u64] == "facing=north,half=lower"
-    assert printed_states("[Block{a:plain}]").len() == 1u64
+    assert printed_states("[Block{a:plain}]", "Block{a:plain}").len() == 1u64
+    let odd = printed_states("[Quartz[flawless_budding_quartz]]", "Quartz[flawless_budding_quartz]")
+    assert odd.len() == 1u64 && odd[0u64] == ""
+    let odd_props = printed_states("[Quartz[a], Quartz[a][age=0], Quartz[a][age=1]]", "Quartz[a]")
+    assert odd_props.len() == 3u64 && odd_props[0u64] == "" && odd_props[2u64] == "age=1"
 }
 
 /// Every tag of the pack, as its server sends them to a client.

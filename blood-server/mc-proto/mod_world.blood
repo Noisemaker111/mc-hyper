@@ -203,7 +203,10 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     host.books.pack.tags = host.pack.read_tags()?
     let (packet, ends) = host.pack.read_recipes()?
     let read = try RecipeBook.read(packet.view_of(), ends.view_of(), mut host.books)
-    let .Ok(recipes) = read else { fail .Stopped { why: "the pack's recipes cannot be read" } }
+    let recipes = match read {
+        .Ok(r) => r,
+        .Err(e) => fail .Stopped { why: "the pack's recipes cannot be read: ${e} (${ends.len()} recipes, ${packet.len()} bytes)" },
+    }
     if !recipes.coded.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: ${recipes.coded.len()} recipes are of mods' own kinds and do not craft yet: ${std.text.join(recipes.coded, " ")}") }
     host.use_recipes(move recipes)
     host.pack.let_go()
