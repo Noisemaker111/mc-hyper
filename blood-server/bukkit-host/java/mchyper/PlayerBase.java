@@ -125,12 +125,19 @@ public abstract class PlayerBase implements Player {
     public void sendMessage(String message) {
         // CraftPlayer.sendRawMessage: the text's colour codes become components, a message a line.
         for (net.minecraft.network.chat.Component line : org.bukkit.craftbukkit.util.CraftChatMessage.fromString(message)) {
-            Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSystemChatPacket(line, false));
+            system(line);
         }
     }
     public void sendMessage(String... messages) { for (String m : messages) sendMessage(m); }
     public void sendMessage(UUID sender, String message) { sendMessage(message); }
     public void sendMessage(UUID sender, String... messages) { sendMessage(messages); }
+    /** CraftPlayer.sendMessage: an Adventure message goes out as it was built. */
+    @Override public void sendMessage(net.kyori.adventure.identity.Identity from, Component message, net.kyori.adventure.audience.MessageType type) {
+        system(Packets.vanilla(message));
+    }
+    private void system(net.minecraft.network.chat.Component line) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSystemChatPacket(line, false));
+    }
 
     public org.bukkit.inventory.PlayerInventory getInventory() { return Menus.inventory(this); }
     public org.bukkit.inventory.InventoryView openInventory(org.bukkit.inventory.Inventory inventory) { return Menus.open(this, inventory); }
@@ -234,10 +241,10 @@ public abstract class PlayerBase implements Player {
 
     private final Player.Spigot spigot = new Player.Spigot() {
         @Override public void sendMessage(net.md_5.bungee.api.chat.BaseComponent component) {
-            PlayerBase.this.sendMessage(component.toLegacyText());
+            sendMessage(new net.md_5.bungee.api.chat.BaseComponent[] {component});
         }
         @Override public void sendMessage(net.md_5.bungee.api.chat.BaseComponent... components) {
-            PlayerBase.this.sendMessage(net.md_5.bungee.api.chat.BaseComponent.toLegacyText(components));
+            system(org.bukkit.craftbukkit.util.CraftChatMessage.fromJSON(net.md_5.bungee.chat.ComponentSerializer.toString(components)));
         }
         @Override public void sendMessage(net.md_5.bungee.api.ChatMessageType where, net.md_5.bungee.api.chat.BaseComponent... components) {
             if (where == net.md_5.bungee.api.ChatMessageType.ACTION_BAR) sendActionBar(components);
