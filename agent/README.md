@@ -153,6 +153,16 @@ Conditions: `extends`, `implements`, `news` (constructs), `calls` (all of, `owne
 
 A new rule is done when `discover` finds it on 1.12.2, 1.19.2, 1.20.4, 1.21, 1.21.10 and 26.1.2 jars and `check.ts` grades every result ok (add the official name to `EXPECTED` in `check.ts`).
 
+## What is left on ATM10
+
+Profiles of 2026-12-26 (218 mods), read before building anything new for that pack. CPU ms, plain Java then the drop-in.
+
+- **Measure after about 300 ticks.** Compiling takes 400 to 500 ms a tick at first and 1 to 25 once warm, on both sides; a ratio from the first 200 ticks mostly measures the compiler.
+- **1,312 creatures, main thread, a tick (168 then 94):** the game's code 129 then 58, mods 24 then 19, NeoForge 10 then 9, Blood 0 then 8. With all of the game's code free the limit would be about 4.8x. What is left of it is thin: a creature's whole travel step 25 (collisions 9), goals 10, brains 9, fluids and air 10, event handlers 21, nearly all of that mods' own work.
+- **A creature standing still cannot be answered from memory:** Relics, Artifacts and Ars Nouveau look at what it wears inside every step (block shape, friction, gravity).
+- **Event handlers cannot be skipped by kind of creature:** handlers that ask for one class ask for `LivingEntity`, which they all are; about 0.1% could be skipped.
+- **New land, a chunk (234 then 168 sampled):** compiler and collector 82 then 68, server thread 43 then 28, terrain 28 then 12, features 24 then 22 (ores 5, the rest hundreds of small ones), structures 13 then 12, surface 13 then 11. The terrain maths still in Java outside the fill (structure heights, biomes, surface) is 14 in all; a height query is 7.5, but its set-up holds mods' hooks and stays, so Blood would save about 3.
+
 ## What a pack's mods switch off
 
 A family stays the game's own when a mod changed code it stands in for. To see which and why, without starting the pack for each try:
