@@ -119,11 +119,36 @@ priv fn has_tickers(host: WorldHost, level: u32) -> bool {
 ///
 /// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents
 priv fn pack_tick_event(mut host: WorldHost, event: str, method: str, descriptor: str, of: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.pack.neoforge { return pack_neoforge_tick_event(mut host, event, of)? }
     let vm = host.pack.vm.view_of()
     let heard = vm[0u64].static_object("net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents", event)
     if heard == 0u32 || vm[0u64].objects_of(vm[0u64].object_field(heard, "handlers")).is_empty() { return }
     let all = pack_object(mut host, heard, "invoker", "()Ljava/lang/Object;", [])?
     let _told = pack_call(mut host, all, method, descriptor, [.Ref { id: of }])?
+}
+
+/// NeoForge's own tick events, posted on the pack's event bus, which is where its mods listen.
+///
+/// @derived net/neoforged/neoforge/event/tick/ServerTickEvent, net/neoforged/neoforge/event/tick/LevelTickEvent
+priv fn pack_neoforge_tick_event(mut host: WorldHost, event: str, of: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let server = event.ends_with("SERVER_TICK")
+    let kind: str = if server { "ServerTickEvent" } else { "LevelTickEvent" }
+    let when: str = if event.starts_with("START") { "Pre" } else { "Post" }
+    let class_name: str = "net/neoforged/neoforge/event/tick/$kind$$$when"
+    if host.pack.side.has_time == 0u32 {
+        let loaded = try host.pack.vm[0u64].load_class(build_has_time_class())
+        if loaded is .Err(e) { fail .Stopped { why: "the tick's time left: ${host.pack.vm.view_of()[0u64].failure(e)}" } }
+        let made = try host.pack.vm[0u64].new_instance(HAS_TIME_CLASS, "()V", [])
+        if made is .Err(e) { fail .Stopped { why: "the tick's time left: ${host.pack.vm.view_of()[0u64].failure(e)}" } }
+        host.pack.side.has_time = made.unwrap_or(0u32)
+    }
+    let bus_owner: str = "net/neoforged/neoforge/common/NeoForge"
+    host.pack.game_class(bus_owner)?
+    let bus = host.pack.vm.view_of()[0u64].static_object(bus_owner, "EVENT_BUS")
+    let target = if server { "Lnet/minecraft/server/MinecraftServer;" } else { "Lnet/minecraft/class_1937;" }
+    let pinned: Vec<u32> = []
+    let made = host.pack.make(mut pinned, class_name, "(Ljava/util/function/BooleanSupplier;${target})V", [.Ref { id: host.pack.side.has_time }, .Ref { id: of }])?
+    let _told = pack_call(mut host, bus, "post", "(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;", [.Ref { id: made }])?
 }
 
 /// @derived net/minecraft/server/level/ServerLevel.tickBlock

@@ -56,6 +56,8 @@ pub struct PackSide {
     time: PackTime = PackTime {}
     /// What the game of the layer keeps the world's age in.
     clock: u32 = 0
+    /// The answer to "is there time left in this tick" the events carry (`build_has_time_class`).
+    has_time: u32 = 0
 }
 
 /// @derived JVMS §6.5 invokevirtual
@@ -257,6 +259,13 @@ pub fn pack_open_world(mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.S
     let made = try pack_levels(mut host)
     host.pack.let_go()
     if made is .Err(.Stopped { why }) { return why.clone() }
+    // The VM answers for the program in the game's world; a native with nothing to bind to would leave the mods in an empty one.
+    // Each class is asked of the pack's own loader, so one the pack does not have is said so here, and one it has is bound.
+    for owner in jvm.bound_owners() {
+        if (try host.pack.game_class(owner)) is .Err(.Stopped { why }) { return "the VM's natives have no class to bind to: $why" }
+    }
+    let unbound = host.pack.vm.view_of()[0u64].unbound_natives()
+    if !unbound.is_empty() { return "natives with nothing to bind to: ${std.text.join(unbound, "; ")}" }
     host.pack.boot_ns += host.pack.layer_ns
     host.pack.layer_ns = 0u64
     host.pack.layer_calls = 0u64

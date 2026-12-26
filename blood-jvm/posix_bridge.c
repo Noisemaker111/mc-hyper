@@ -458,6 +458,47 @@ int64_t jvm_win_call(int32_t op, const int64_t *args, size_t na, const uint8_t *
     return -ENOSYS;
 }
 
+/* Has this process's memory in huge pages: a Java heap is read all over, and small pages miss the TLB nearly every
+ * time. glibc asks the kernel for them only when told so before it starts, so the program starts again once, as the
+ * same process; the setting is gone from the environment by the time anything reads that. */
+void jvm_posix_huge_heap(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    static const char name[] = "GLIBC_TUNABLES", want[] = "glibc.malloc.hugetlb=1";
+    const char *have = getenv(name);
+    if (have != NULL) {
+        if (strcmp(have, want) == 0) unsetenv(name);
+        return;
+    }
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t len = 0, room = 65536;
+    char *line = malloc(room + 1), **args = NULL;
+    for (ssize_t n; line != NULL && (n = read(fd, line + len, room - len)) > 0;) {
+        len += (size_t)n;
+        if (len < room) continue;
+        char *more = realloc(line, (room *= 2) + 1);
+        if (more == NULL) { free(line); }
+        line = more;
+    }
+    close(fd);
+    if (line == NULL) return;
+    line[len] = 0;
+    size_t count = 0;
+    for (size_t i = 0; i < len; i++) count += line[i] == 0;
+    args = calloc(count + 1, sizeof(char *));
+    if (args != NULL && count != 0 && setenv(name, want, 1) == 0) {
+        size_t k = 0;
+        for (size_t i = 0; i < len && k < count; i += strlen(line + i) + 1) args[k++] = line + i;
+        const struct itimerval still = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_PROF, &still, NULL); /* the sampler's (`sampler.c`) would outlive its handler */
+        execv("/proc/self/exe", args);
+        unsetenv(name); /* still here: go on as before */
+    }
+    free(args);
+    free(line);
+#endif
+}
+
 /* A copy of this process that finishes one piece of work on its own (`saved_start.blood`): 1 here, 0 in the copy, -1
  * when there is none. The copy is nobody's child, holds none of the caller's sockets or output, so nobody waits for
  * it, and is stopped if it is not done in two minutes. Only the calling thread is in it. */

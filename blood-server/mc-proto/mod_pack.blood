@@ -99,6 +99,9 @@ pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.
     let spec = jvm.discover_pack(dir, "")
     if spec.jmod_files.is_empty() { return "no JDK class files found (set JAVA_HOME; its jmods/ supply Java's own classes)" }
     pack.vm.push(jvm.embed_pack(spec, cache))
+    // The VM binds its natives by the game's names as they load, so the table is in before anything runs.
+    pack.neoforge = spec.loader is .NeoForge
+    if pack.neoforge { pack.vm[0u64].use_game_names(MOJANG_NAMES) }
     let why = pack.vm[0u64].boot_pack(spec)
     pack.boot_ns = std.perf.now_ns() - t0
     if !why.is_empty() {
@@ -109,9 +112,7 @@ pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.
     // game loads them, and the VM counts those that came out different from the jar's.
     pack.woven = if spec.loader is .NeoForge { pack.vm.view_of()[0u64].state.transformed_classes } else { pack.vm.view_of()[0u64].state.image.woven_classes() }
     // The layer asks for the game by Fabric's names; NeoForge runs it under Mojang's.
-    pack.neoforge = spec.loader is .NeoForge
     if pack.neoforge {
-        pack.vm[0u64].use_game_names(MOJANG_NAMES)
         pack.count_neoforge_mods()
     } else {
         pack.count_fabric_mods()

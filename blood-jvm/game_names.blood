@@ -4,20 +4,54 @@
 /// files (`tools/game-names.ts`). With no table nothing changes.
 namespace jvm
 
-/// Loads the table: one `from to` pair a line.
+/// Loads the table: `from to` pairs, and `M name descriptor from` for the methods the VM binds by what the game calls them.
 /// @derived none
 pub fn Vm.use_game_names(mut vm: Vm, table: str) {
     for line in table.lines() {
-        let at = line.find(" ") catch { _ => continue }
-        vm.state.image.names.insert(line[0u64..at].clone(), line[at + 1u64..line.len()].clone())
+        let parts = line.split(" ")
+        if parts.len() == 4u64 && parts[0u64] == "M" {
+            vm.state.image.back.insert("${parts[1u64]}${parts[2u64]}", parts[3u64].clone())
+        } else if parts.len() == 2u64 {
+            vm.state.image.names.insert(parts[0u64].clone(), parts[1u64].clone())
+            if parts[0u64].starts_with("net/minecraft/") { vm.state.image.back.insert(parts[1u64].clone(), parts[0u64].clone()) }
+        }
     }
 }
 
 /// A class, method or field name as the pack's game has it.
 /// @derived none
-pub fn game_name(vm: Vm, name: str) -> str {
-    if vm.state.image.names.is_empty() { return name.clone() }
-    vm.state.image.names.lookup(name) ?? name.clone()
+pub fn game_name(vm: Vm, name: str) -> str { named_in_game(vm.state, name) }
+
+/// @derived none
+pub fn named_in_game(state: VmState, name: str) -> str {
+    if state.image.names.is_empty() { return name.clone() }
+    // A method kept under another name for the program's code to call (`keep_own_code`).
+    if name.starts_with(OWN_CODE) { return "$OWN_CODE${named_in_game(state, name[OWN_CODE.len()..name.len()].clone())}" }
+    state.image.names.lookup(name) ?? name.clone()
+}
+
+/// A class of the game as the program's own code spells it (what `game_name` turned into the pack's).
+/// @derived none
+pub fn layer_class(state: VmState, name: str) -> str {
+    if state.image.back.is_empty() { return name.clone() }
+    state.image.back.lookup(name) ?? name.clone()
+}
+
+/// A method of the game as the program's own code spells it, by the name and descriptor the pack's game gives it.
+/// @derived none
+pub fn layer_method(state: VmState, name: str, descriptor: str) -> str {
+    if state.image.back.is_empty() { return name.clone() }
+    state.image.back.lookup("$name$descriptor") ?? name.clone()
+}
+
+/// A method key (`name` and `descriptor` in one) with the game's classes and the name renamed.
+/// @derived none
+pub fn game_key(vm: Vm, key: str) -> str {
+    if vm.state.image.names.is_empty() { return key.clone() }
+    let at = key.find("(") catch { _ => return key.clone() }
+    let name = key[0u64..at].clone()
+    let rest = key[at..key.len()].clone()
+    "${game_name(vm, name)}${game_descriptor(vm, rest)}"
 }
 
 /// A descriptor with the game's classes renamed.

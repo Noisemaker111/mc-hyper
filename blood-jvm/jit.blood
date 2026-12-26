@@ -132,6 +132,8 @@ priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
             site.kind = SITE_NEW
         } else if op == 0xbcu8 || op == 0xbdu8 {
             site.kind = SITE_ARRAY
+            // `newarray` names one of eight types, from `T_BOOLEAN` (4) on.
+            if op == 0xbcu8 { site.tag = code.view_of()[pc + 1u64].to_i32() - 3i32 }
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
             if known != POLY_SITE || jit_polymorphic_call(pool[idx]) {
@@ -175,6 +177,17 @@ priv fn jit_polymorphic_call(member: ResolvedCp) -> bool {
     kind == POLY_ACCESS || kind == POLY_LINK_STATIC
 }
 
+/// Shelves with nothing on them yet.
+/// @derived JVMS §6.5.newarray
+priv fn jit_empty_shelves() -> Vec<JvmVal> {
+    let shelves: Vec<JvmVal> = Vec.filled(SHELF_TYPES * SHELF_LENGTHS * SHELF_VALUES, jval_null())
+    for i in 0u64..SHELF_TYPES * SHELF_LENGTHS {
+        shelves[i * SHELF_VALUES] = .Int { v: 0i32 }
+        shelves[i * SHELF_VALUES + 1u64] = .Int { v: 2i32 }
+    }
+    shelves
+}
+
 /// Give an allocation site an empty pool: its cell is the pool's address, `bits` its index in `jit_pools`. Pool values
 /// stay where they are, since a pool never grows.
 /// @derived JVMS §6.5.new
@@ -187,6 +200,10 @@ priv fn jit_pool_site(mut state: VmState, site: JitSite) -> JitSite needs { AotB
     let made = site
     made.bits = state.jit_pools.len()
     made.cell = AotBridgeC.jit_addr(values.view_of())
+    if site.tag > 0i32 {
+        if state.jit_shelves.is_empty() { state.jit_shelves = jit_empty_shelves() }
+        made.wide = AotBridgeC.jit_addr(state.jit_shelves.view_of()) + (site.tag - 1i32).to_u64() * SHELF_LENGTHS * SHELF_VALUES * 16u64
+    }
     state.jit_pools.push(move values)
     made
 }
