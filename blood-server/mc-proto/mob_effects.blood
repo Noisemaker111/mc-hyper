@@ -164,6 +164,15 @@ pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
 ///
 /// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
 pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for (eid, most, wait) in std.mem.replace(mut host.mech.health_due, []) {
+        if wait > 0 {
+            host.mech.health_due.push((eid, most, wait - 1))
+        } else if host.mobs.find_index_by_id(eid) is .Some(mi) && host.mobs.mobs.view_of().health[mi] > most {
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.health[mi] = most
+            send_mob_data(mut slots, host, mi)
+        }
+    }
     let due = std.mem.replace(mut host.mech.swirls_due, [])
     for eid in due.view_of() {
         let out = std.bytes.Bytes.with_capacity(32u64)

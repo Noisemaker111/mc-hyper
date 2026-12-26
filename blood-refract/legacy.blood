@@ -212,6 +212,13 @@ pub fn window(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     emit(t.client, mut s, true, "play", "open_window", d, root)
 }
 
+/// @derived net/minecraft/sounds/SoundEvents.CHEST_CLOSE
+priv const SOUND_CHEST_CLOSE: i64 = 300
+/// @derived net/minecraft/sounds/SoundEvents.ENDER_CHEST_CLOSE
+priv const SOUND_ENDER_CHEST_CLOSE: i64 = 466
+/// How long a lid takes from wide open to half shut.
+priv const CHEST_LID_TICKS: u32 = 5u32
+
 /// The numeric block an event of a 1.21.1 block belongs to, or 0 where the old game has no such block.
 priv fn legacy_event_block(registry: i64) -> i64 {
     if registry == 102 { return 25 } // note block
@@ -371,7 +378,10 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "sound_effect" {
         let .Some(holder) = d.find(root, "sound") else { return }
         let wire = name.clone()
+        let shuts = false
         if d.find(holder, "soundId") is .Some(id) {
+            // Up to 1.12.2 a chest sounds shut when its lid is half way down, five ticks on.
+            shuts = d.as_int(id) == SOUND_CHEST_CLOSE || d.as_int(id) == SOUND_ENDER_CHEST_CLOSE
             let sound = t.sound(d.as_int(id))
             if sound < 0 { s.drop_packet(name); return }
             d.set_int(root, "soundId", sound)
@@ -379,7 +389,15 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
             wire = "named_sound_effect"
             d.set_str(root, "soundName", d.string(event, "resource"))
         } else { return }
+        let ahead = std.mem.replace(mut s.to_client, std.bytes.Bytes.new())
         emit(t.client, mut s, true, "play", wire, d, root)
+        if shuts {
+            let frame = std.mem.replace(mut s.to_client, ahead)
+            s.late.push((CHEST_LID_TICKS, std.bytes.Bytes.into_vec(move frame)))
+        } else {
+            let sent = std.mem.replace(mut s.to_client, ahead)
+            s.to_client.push_bytes(sent.view_of())
+        }
     } else if name == "spawn_entity" {
         spawn(t, mut s, mut d, root)
     } else if name == "entity_metadata" {
