@@ -106,10 +106,15 @@ priv fn pose_packet(conn: ConnState, flagged: bool, posed: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// The clink of putting on a piece of armour, by what it is made of.
+/// The first release to send the clink of armour to its wearer too (1.19.4); before it their own game made it.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.onEquipItem
-priv fn equip_sound(mut slots: Vec<SessionSlot>, si: u64, worn: ItemStack) {
+priv const CLINK_TOLD_SINCE: i32 = 3337
+
+/// The clink of putting on a piece of armour, by what it is made of. `told` is whether its wearer hears it from here.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.onEquipItem
+priv fn equip_sound(mut slots: Vec<SessionSlot>, si: u64, worn: ItemStack, told: bool) {
     if worn.is_empty() { return }
     let name: str = item_name_1211(worn.item_id)
     let made: str = if name == "elytra" { "elytra" }
@@ -121,7 +126,8 @@ priv fn equip_sound(mut slots: Vec<SessionSlot>, si: u64, worn: ItemStack) {
         else if name.starts_with("netherite_") { "netherite" }
         else if name.starts_with("turtle_") { "turtle" }
         else { "generic" }
-    sound_at_player(mut slots, si, "item.armor.equip_$made", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+    let (dim, x, y, z, eid) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
+    play_named(mut slots, dim, "item.armor.equip_$made", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, if told { 0 } else { eid })
 }
 
 /// Tells everyone, the player themselves too, when their flags or pose have changed.
@@ -141,14 +147,15 @@ pub fn tell_stance(mut slots: Vec<SessionSlot>, i: u64) {
 /// Tells watchers when a player's held item or stance changes.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates
-pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
+pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore, begun_in: i32) {
+    let told: bool = begun_in >= CLINK_TOLD_SINCE
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
         let eid: i32 = slots[i].conn.entity_id
         let held: ItemStack = held_stack(slots[i].conn)
         // Hands that only changed places were told by the swap itself.
         if held != slots[i].conn.shown_held && held == slots[i].conn.shown_offhand && slots[i].conn.offhand == slots[i].conn.shown_held {
-            if is_shield(slots[i].conn.offhand) { equip_sound(mut slots, i, slots[i].conn.offhand) }
+            if is_shield(slots[i].conn.offhand) { equip_sound(mut slots, i, slots[i].conn.offhand, told) }
             slots[i].conn.shown_held = held
             slots[i].conn.shown_offhand = slots[i].conn.offhand
         }
@@ -162,7 +169,7 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         let settled: bool = slots[i].conn.lived > 1i64
         let other: ItemStack = slots[i].conn.offhand
         if other != slots[i].conn.shown_offhand {
-            if settled && is_shield(other) && other.item_id != slots[i].conn.shown_offhand.item_id { equip_sound(mut slots, i, other) }
+            if settled && is_shield(other) && other.item_id != slots[i].conn.shown_offhand.item_id { equip_sound(mut slots, i, other, told) }
             slots[i].conn.shown_offhand = other
             eq_slots.push(1u8)
             eq_stacks.push(other)
@@ -170,7 +177,7 @@ pub fn step_player_looks(mut slots: Vec<SessionSlot>, books: BookStore) {
         for a in 0u64..ARMOR_SLOTS {
             let piece: ItemStack = slots[i].conn.armor[a]
             if piece == slots[i].conn.shown_armor[a] { continue }
-            if settled && piece.item_id != slots[i].conn.shown_armor[a].item_id { equip_sound(mut slots, i, piece) }
+            if settled && piece.item_id != slots[i].conn.shown_armor[a].item_id { equip_sound(mut slots, i, piece, told) }
             slots[i].conn.shown_armor[a] = piece
             if !slots[i].conn.told.own.is_empty() { tell_cell(mut slots[i].conn, 0u8, 5u64 + a, piece, books) }
             eq_slots.push((5u64 - a).to_u8())
