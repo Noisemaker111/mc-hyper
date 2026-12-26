@@ -518,6 +518,7 @@ public final class Terrain {
         if (c.equals(P + "DensityFunctions$BeardifierMarker")) return false;
         if (!c.equals(P + "Beardifier")) throw new Unsupported("unknown structure density " + c);
         if (!((Iterator<?>) field(beard, "pieceIterator")).hasNext() && !((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return false;
+        if (beard instanceof Beard) return near(w, beard, (Beard) beard, b, at, x0, y0, z0);
         ClassLoader l = beard.getClass().getClassLoader();
         Constructor<?> k = Class.forName(P + "DensityFunction$SinglePointContext", false, l).getDeclaredConstructor(int.class, int.class, int.class);
         k.setAccessible(true);
@@ -526,6 +527,45 @@ public final class Terrain {
         for (int cx = 0; cx < w.cellsXZ; cx++) for (int cz = 0; cz < w.cellsXZ; cz++) for (int cy = w.cellsY - 1; cy >= 0; cy--)
             for (int y = w.cellH - 1; y >= 0; y--) for (int x = 0; x < w.cellW; x++) for (int z = 0; z < w.cellW; z++, at += 8)
                 b.putDouble(at, (double) compute.invokeExact(beard, (Object) point.invokeExact(x0 + cx * w.cellW + x, y0 + cy * w.cellH + y, z0 + cz * w.cellW + z)));
+        return true;
+    }
+
+    /** How far a piece's or a junction's formula reaches: beyond it the game's answer is exactly 0 (patch/BeardPatch pins the code that says so). */
+    private static final int REACH = 12;
+
+    /** The same for a formula known to be the game's: only blocks within reach of a piece or a junction are asked, in the same order. */
+    private static boolean near(World w, Object beard, Beard ask, ByteBuffer b, int at, int x0, int y0, int z0) throws Exception {
+        int high = w.cellsY * w.cellH, blocks = 256 * high, any = 0;
+        long[] in = new long[(blocks + 63) >> 6];
+        for (String list : new String[]{"pieceIterator", "junctionIterator"}) {
+            ListIterator<?> it = (ListIterator<?>) field(beard, list);
+            int n = 0;
+            for (; it.hasNext(); n++) {
+                Object o = it.next();
+                int ax, ay, az, bx, by, bz;
+                if (list.equals("pieceIterator")) {
+                    Object box = field(o, "box");
+                    ax = integer(box, "minX"); ay = integer(box, "minY"); az = integer(box, "minZ"); bx = integer(box, "maxX"); by = integer(box, "maxY"); bz = integer(box, "maxZ");
+                    int ground = ay + integer(o, "groundLevelDelta");
+                    ay = Math.min(ay, ground); by = Math.max(by, ground);
+                } else {
+                    ax = bx = integer(o, "sourceX"); ay = by = integer(o, "sourceGroundY"); az = bz = integer(o, "sourceZ");
+                }
+                ax = Math.max(ax - REACH - x0, 0); az = Math.max(az - REACH - z0, 0); ay = Math.max(ay - REACH - y0, 0);
+                bx = Math.min(bx + REACH - x0, 15); bz = Math.min(bz + REACH - z0, 15); by = Math.min(by + REACH - y0, high - 1);
+                for (int x = ax; x <= bx; x++) for (int z = az; z <= bz; z++) for (int y = ay; y <= by; y++) {
+                    int i = (((x / w.cellW * w.cellsXZ + z / w.cellW) * w.cellsY + w.cellsY - 1 - y / w.cellH) * w.cellH + w.cellH - 1 - y % w.cellH) * w.cellW * w.cellW + x % w.cellW * w.cellW + z % w.cellW;
+                    in[i >> 6] |= 1L << i;
+                    any = 1;
+                }
+            }
+            while (n-- > 0) it.previous();      // the game's own calls start at the front
+        }
+        if (any == 0) return false;
+        int i = 0;
+        for (int cx = 0; cx < w.cellsXZ; cx++) for (int cz = 0; cz < w.cellsXZ; cz++) for (int cy = w.cellsY - 1; cy >= 0; cy--)
+            for (int y = w.cellH - 1; y >= 0; y--) for (int x = 0; x < w.cellW; x++) for (int z = 0; z < w.cellW; z++, i++, at += 8)
+                b.putDouble(at, (in[i >> 6] >>> i & 1) == 0 ? 0.0 : ask.mchyper$at(x0 + cx * w.cellW + x, y0 + cy * w.cellH + y, z0 + cz * w.cellW + z));
         return true;
     }
 }

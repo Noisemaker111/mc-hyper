@@ -22,6 +22,7 @@ public abstract class FamilyPatch {
         new SidePatch(), // after LanePatch, which moves other steps of the same class
         new SweepPatch(),
         new TerrainPatch(),
+        new BeardPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new WakePatch(),
         new WirePatch(),
