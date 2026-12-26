@@ -14,7 +14,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { arch, availableParallelism, homedir, platform, tmpdir } from "node:os";
+import { arch, availableParallelism, homedir, platform, setPriority, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { distinct, lights, lightsOf, score, strolls, Timeline, whole, type Result } from "./compare.ts";
@@ -61,6 +61,8 @@ function sweep() {
 function run(cmd: string[], cwd: string, env: Record<string, string> = {}, patience = 110_000): Promise<{ code: number | null; text: string }> {
   return new Promise((done) => {
     const p = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, ...env }, timeout: patience, killSignal: cmd[1]?.endsWith("engines.ts") ? "SIGTERM" : "SIGKILL" }); // the sampler takes its server with it
+    // A recording is played on its own clock, so it can stand back for the one played in real time.
+    try { if (p.pid) setPriority(p.pid, 10); } catch { /* it has ended already */ }
     let text = "";
     p.stdout.on("data", (d) => (text += d));
     p.stderr.on("data", (d) => (text += d));
@@ -264,18 +266,22 @@ async function playWide(round: string, binary: string, shown: number, engines: R
   }
 }
 
-/** Plays rounds into one server, all of a machine's cores at it. */
+/** Plays rounds into one server, all of a machine's cores at it but for two while a round is played in real time. */
 async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}): Promise<Result[]> {
   const out = new Map<string, Result[]>();
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
   const queue = [...rounds].sort((a, b) => size(b) - size(a) || 0);
-  await Promise.all(Array.from({ length: Math.min(availableParallelism(), 12, rounds.length) }, () => new Promise<void>((done, fail) => {
+  const live = new Set(rounds.filter((r) => ROUNDS[r]?.socket)), workers = Math.min(availableParallelism(), 12, rounds.length);
+  let quiet = () => {};
+  const played = new Promise<void>((done) => { quiet = done; });
+  if (!live.size) quiet();
+  await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((done, fail) => {
     const worker = new Worker(new URL(import.meta.url));
     const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown]); else worker.terminate().then(() => done()); };
     worker.on("error", fail);
-    worker.on("message", ([r, got, spent]: [string, Result[], Record<string, Engines>]) => { out.set(r, got); Object.assign(engines, spent); next(); });
-    next();
+    worker.on("message", ([r, got, spent]: [string, Result[], Record<string, Engines>]) => { out.set(r, got); Object.assign(engines, spent); if (live.delete(r) && !live.size) quiet(); next(); });
+    if (i > 1 && i >= workers - 2) played.then(next); else next();
   })));
   return rounds.flatMap((r) => out.get(r)!);
 }
