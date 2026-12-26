@@ -147,7 +147,7 @@ public final class Lanes {
     }
 
     /** Whether the game's own queue runs this call; Paper and mods with a scheduler of their own already spread the steps. */
-    private static boolean queued() {
+    static boolean queued() {
         for (StackTraceElement e : Thread.currentThread().getStackTrace()) if (e.getClassName().equals("net.minecraft.util.thread.ProcessorMailbox")) return true;
         return false;
     }

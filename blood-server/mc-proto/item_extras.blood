@@ -146,6 +146,14 @@ priv fn text_saved(parts: [(i32, Vec<u8>)]) -> anvil.NbtCompound {
 priv fn text_wire(saved: anvil.NbtCompound) -> (Vec<u8>, i32) {
     let out = std.bytes.Bytes.with_capacity(64u64)
     let count: i32 = 0
+    // Component 0, sent as nameless NBT: the compound's tag, then its entries.
+    if saved.find_index("minecraft:custom_data") is .Some(at) && saved.entries[at].tag is .Compound { compound: held } {
+        let named = anvil.encode_nbt(anvil.NbtRoot { name: "", value: held.clone() })
+        write_varint(mut out, 0)
+        out.push_byte(10u8)
+        out.push_bytes(named.view_of()[3u64..named.len()])
+        count += 1
+    }
     if saved.find_index("minecraft:custom_name") is .Some(at) && saved.entries[at].tag is .String { v } {
         if component_wire(v) is .Some(wire) {
             write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)

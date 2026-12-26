@@ -32,6 +32,9 @@ priv fn component(d: Doc, stack: u32, want: str) -> Option<u32> {
     .None
 }
 
+/// The old games' `tallgrass`.
+priv const TALL_GRASS: i64 = 31
+
 /// The old games' `filled_map`.
 priv const FILLED_MAP: i64 = 358
 
@@ -138,8 +141,10 @@ priv fn slot_to_client(t: Tables, mut d: Doc, stack: u32) {
             d.set_int(stack, "blockId", -1)
             return
         }
-        let id = mapped >> 16
-        let meta = mapped & 0xffff
+        // What the server keeps as a dead bush and marks is the old game's shrub, tall grass 0.
+        let shrub: bool = component(d, held, "custom_data") is .Some(v) && d.find(v, "shrub") is .Some(_)
+        let id = if shrub { TALL_GRASS } else { mapped >> 16 }
+        let meta = if shrub { 0i64 } else { mapped & 0xffff }
         d.set_int(stack, "blockId", id)
         d.set_int(stack, "itemCount", if count > 127 { 127 } else { count })
         // Before the flattening a map's id is its item damage.

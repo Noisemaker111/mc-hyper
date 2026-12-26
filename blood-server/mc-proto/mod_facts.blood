@@ -32,6 +32,8 @@ pub struct ModFacts {
     /// Where each shape's boxes start in `boxes`, and where the last one ends.
     first: Vec<u64> = []
     boxes: Vec<Box> = []
+    /// By state, from the first a newer release added: every face holds what is put against it, as stone's do.
+    pub whole: Vec<bool> = []
 }
 
 /// What is worked out of a shape, by its object: thousands of states share a few hundred.
@@ -68,7 +70,13 @@ priv fn ModFacts.add_shape(mut facts: ModFacts, boxes: [Box]) -> u64 {
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
-pub fn state_links(mods: ModFacts, state: u32) -> u64 { if mods.of(state) is .Some(f) { f.links } else { vanilla_shape_facts(state) } }
+pub fn state_links(mods: ModFacts, state: u32) -> u64 {
+    let newer: u64 = state.to_u64()
+    if newer >= worldgen.VANILLA_1211_STATE_COUNT && newer - worldgen.VANILLA_1211_STATE_COUNT < mods.whole.len() && mods.whole[newer - worldgen.VANILLA_1211_STATE_COUNT] {
+        return vanilla_shape_facts(mc_world.STONE_STATE)
+    }
+    if mods.of(state) is .Some(f) { f.links } else { vanilla_shape_facts(state) }
+}
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getPistonPushReaction
 pub fn state_acts(mods: ModFacts, state: u32) -> u16 { if mods.of(state) is .Some(f) { f.acts } else { update_facts(state) } }

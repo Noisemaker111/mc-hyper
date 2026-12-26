@@ -13,7 +13,7 @@ import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
-public final class Shared implements Lanes.Judge {
+public final class Shared implements Lanes.Judge, mchyper.bridge.Side.Judge {
     static final String GEN = "net/minecraft/world/level/levelgen/", GENERATOR = GEN + "NoiseBasedChunkGenerator";
     private static final String TASKS = "net/minecraft/world/level/chunk/status/ChunkStatusTasks", SYSTEM = GEN + "SurfaceSystem", RULES = GEN + "SurfaceRules", CARVER = GEN + "carver/";
     private static final String[] LIBRARIES = { "java/", "javax/", "jdk/", "sun/", "com/sun/", "it/unimi/", "com/google/", "org/apache/", "com/mojang/", "org/spongepowered/", "com/llamalad7/", "org/slf4j/", "org/joml/", "kotlin/", "mchyper/" },
@@ -63,6 +63,116 @@ public final class Shared implements Lanes.Judge {
     }
 
     static boolean family(String name) { return name.equals(TASKS) || name.equals(GENERATOR) || name.equals(SYSTEM) || name.startsWith(RULES) || name.startsWith(CARVER); }
+
+    // ------------------------------------------------------------------ features side by side (bridge/Side)
+
+    private static final String FEATURE = GEN + "feature/", REGION = "net/minecraft/server/level/WorldGenRegion", CHUNKS = "net/minecraft/world/level/chunk/ChunkGenerator", SETTINGS = "net/minecraft/world/level/biome/BiomeGenerationSettings";
+
+    /** Classes every feature goes through, or that hold a feature's rules. */
+    static boolean side(String name) {
+        return name.startsWith(FEATURE) || name.startsWith(GEN + "placement/") || name.startsWith(GEN + "blockpredicates/") || name.startsWith(GEN + "heightproviders/") || name.startsWith("net/minecraft/util/valueproviders/")
+            || name.equals(REGION) || name.equals(CHUNKS) || name.equals(SETTINGS) || name.equals(TASKS);
+    }
+
+    /** The game's features that were read (1.21.1): each keeps everything it changes in its own call or in the chunks it may write. Not among them: trees and big plants, whatever builds from a template, spawners and loot. */
+    private static final Set<String> BESIDE = new HashSet<String>(Arrays.asList("OreFeature", "ScatteredOreFeature", "RandomPatchFeature", "RandomSelectorFeature", "SimpleRandomSelectorFeature", "RandomBooleanSelectorFeature", "SimpleBlockFeature",
+        "BlockColumnFeature", "GeodeFeature", "DiskFeature", "SpringFeature", "MultifaceGrowthFeature", "SculkPatchFeature", "DripstoneClusterFeature", "LargeDripstoneFeature", "PointedDripstoneFeature", "VegetationPatchFeature",
+        "WaterloggedVegetationPatchFeature", "SnowAndFreezeFeature", "KelpFeature", "SeagrassFeature", "SeaPickleFeature", "BambooFeature", "UnderwaterMagmaFeature", "VinesFeature", "BlueIceFeature", "BasaltColumnsFeature", "BasaltPillarFeature",
+        "DeltaFeature", "GlowstoneFeature", "ReplaceBlobsFeature", "NetherForestVegetationFeature", "TwistingVinesFeature", "WeepingVinesFeature", "BlockPileFeature", "BlockBlobFeature", "FillLayerFeature", "ReplaceBlockFeature", "NoOpFeature"));
+
+    @Override public String around(ClassLoader loader) throws Exception {
+        this.loader = loader;
+        Walk w = new Walk(loader, new HashSet<String>());
+        w.wide = true;
+        w.from(TASKS, "mchyper$side$generateFeatures");
+        w.from(TASKS, "mchyper$side$initializeLight");
+        w.from(TASKS, "mchyper$side$generateSpawn");
+        w.from(CHUNKS, "applyBiomeDecoration");
+        w.from(CHUNKS, "getBiomeGenerationSettings");
+        w.from(FEATURE + "Feature", "place");
+        w.from(FEATURE + "ConfiguredFeature", "place");
+        String placed = GEN + "placement/PlacedFeature"; // what a mod adds to set one up runs before any chunk
+        for (String m : new String[] { "place", "placeWithBiomeCheck", "placeWithContext", "mchyper$own$placeWithContext" }) w.from(placed, m);
+        w.from(FEATURE + "ConfiguredFeature", "mchyper$own$place");
+        for (String k : KEPT.keySet()) if (side(k) && !k.equals(TASKS) && !k.equals(CHUNKS) && !k.equals(placed) && !k.startsWith(FEATURE)) w.whole(k, true);
+        return w.run();
+    }
+
+    private volatile ClassLoader loader;
+    private final Map<Class<?>, String> features = new ConcurrentHashMap<Class<?>, String>();
+
+    @Override public String alone(Object placed) throws Exception {
+        Set<Object> met = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+        if (placed.getClass().getName().endsWith(".PlacedFeature")) {
+            for (Object m : (List<?>) call(placed, "placement")) { String why = foreign(m, met); if (why != null) return why + " in where a feature is placed"; }
+            return null;
+        }
+        Object feature = call(placed, "feature");
+        Class<?> k = feature.getClass();
+        String why = features.get(k);
+        if (why == null) {
+            String name = k.getName().replace('.', '/');
+            if (!name.startsWith(FEATURE) || !BESIDE.contains(name.substring(FEATURE.length()))) why = k.getName();
+            else {
+                Walk w = new Walk(loader, new HashSet<String>());
+                w.wide = true;
+                w.whole(name, true);
+                why = w.run();
+                why = why == null ? "" : k.getName() + ": " + why;
+            }
+            features.put(k, why);
+        }
+        if (!why.isEmpty()) return why;
+        why = foreign(call(placed, "config"), met);
+        return why == null ? null : why + " in a " + k.getSimpleName();
+    }
+
+    private static final Set<String> ENDS = new HashSet<String>(Arrays.asList("net.minecraft.core.Holder", "net.minecraft.core.HolderSet", "net.minecraft.core.Registry", "net.minecraft.world.level.block.Block", "net.minecraft.world.level.block.state.StateHolder",
+        "net.minecraft.world.level.material.Fluid", "net.minecraft.resources.ResourceKey", "net.minecraft.resources.ResourceLocation", "net.minecraft.tags.TagKey", "net.minecraft.world.level.block.state.properties.Property",
+        "net.minecraft.world.entity.EntityType", "net.minecraft.world.item.Item", "com.mojang.serialization.Codec", "com.mojang.serialization.MapCodec"));
+
+    private static boolean ends(Class<?> c) {
+        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+            if (ENDS.contains(k.getName())) return true;
+            for (Class<?> i : k.getInterfaces()) if (ends(i)) return true;
+        }
+        return false;
+    }
+
+    /** The first thing in a feature's rules that is not the game's own code; a feature held inside is asked by itself when its turn comes. */
+    private static String foreign(Object root, Set<Object> met) throws Exception {
+        Deque<Object> todo = new ArrayDeque<Object>();
+        if (root != null) todo.add(root);
+        while (!todo.isEmpty()) {
+            Object o = todo.pop();
+            if (!met.add(o)) continue;
+            if (met.size() > 20000) return "too much to read";
+            Class<?> c = o.getClass();
+            if (o instanceof Enum || ends(c) || c.isArray() && c.getComponentType().isPrimitive()) continue;
+            if (o instanceof Object[]) { todo.addAll(Walk.real((Object[]) o)); continue; }
+            if (o instanceof Collection) { todo.addAll(Walk.real(((Collection<?>) o).toArray())); continue; }
+            if (o instanceof Map) { todo.addAll(Walk.real(((Map<?, ?>) o).values().toArray())); todo.addAll(Walk.real(((Map<?, ?>) o).keySet().toArray())); continue; }
+            String n = c.getName();
+            if (o instanceof Optional) { if (((Optional<?>) o).isPresent()) todo.add(((Optional<?>) o).get()); continue; }
+            if (n.startsWith("java.")) continue;
+            if (!n.startsWith("net.minecraft.") && !n.startsWith("com.mojang.") && !n.startsWith("it.unimi.") && !n.startsWith("com.google.")) return n;
+            if (n.contains("$$Lambda")) continue;
+            if (n.equals("net.minecraft.world.level.levelgen.heightproviders.UniformHeight")) quiet(o);
+            if (n.startsWith("it.unimi.") || n.startsWith("com.google.")) continue;
+            for (Field f : Walk.fields(c)) { Object v = f.get(o); if (v != null) todo.add(v); }
+        }
+        return null;
+    }
+
+    /** The game keeps which wrong heights it warned about in a set that two threads must not change at once. */
+    private static void quiet(Object height) throws Exception {
+        Field f = height.getClass().getDeclaredField("warnedFor");
+        f.setAccessible(true);
+        Object set = f.get(height);
+        if (set.getClass().getName().contains("Synchronized")) return;
+        ClassLoader l = height.getClass().getClassLoader();
+        f.set(height, Class.forName("it.unimi.dsi.fastutil.longs.LongSets", true, l).getMethod("synchronize", Class.forName("it.unimi.dsi.fastutil.longs.LongSet", true, l)).invoke(null, set));
+    }
 
     static void keep(String name, byte[] bytes) { KEPT.put(name, bytes); }
 
@@ -133,6 +243,7 @@ public final class Shared implements Lanes.Judge {
 
     private static final class Walk {
         final ClassLoader loader;
+        boolean wide; // the code may look at and write the chunks around: their turns are kept (bridge/Side)
         final Set<String> lock, seen = new HashSet<String>(), made = new HashSet<String>();
         final Map<String, ClassNode> nodes = new HashMap<String, ClassNode>();
         final Deque<Object[]> next = new ArrayDeque<Object[]>();
@@ -150,7 +261,7 @@ public final class Shared implements Lanes.Judge {
             return n;
         }
 
-        boolean ours(String owner) { return !owner.startsWith("[") && (family(owner) || !starts(owner, LIBRARIES) && !starts(owner, GAME)); }
+        boolean ours(String owner) { return !owner.startsWith("[") && (family(owner) || wide && side(owner) || !starts(owner, LIBRARIES) && !starts(owner, GAME)); }
 
         void from(String cls, String method) {
             ClassNode c = node(cls);
@@ -242,14 +353,14 @@ public final class Shared implements Lanes.Judge {
                     MethodInsnNode x = (MethodInsnNode) i;
                     if (ours(x.owner)) called(x.owner, x.name, x.desc);
                     if (starts(x.owner, new String[] { "java/util/", "it/unimi/" }) && CHANGES.contains(x.name)) changes = true;
-                    if (!stock && beside(x)) bad.add(at + " looks beside its chunk (" + x.owner.substring(x.owner.lastIndexOf('/') + 1) + "." + x.name + ") " + ShapeHash.ofMethod(bytes(c.name), m.name, m.desc));
-                    if (!stock && x.name.startsWith("setBlock") && !x.owner.contains("/chunk/")) bad.add(at + " may write beside its chunk (" + x.owner + "." + x.name + ")");
+                    if (!stock && !wide && beside(x)) bad.add(at + " looks beside its chunk (" + x.owner.substring(x.owner.lastIndexOf('/') + 1) + "." + x.name + ") " + ShapeHash.ofMethod(bytes(c.name), m.name, m.desc));
+                    if (!stock && !wide && x.name.startsWith("setBlock") && !x.owner.contains("/chunk/")) bad.add(at + " may write beside its chunk (" + x.owner + "." + x.name + ")");
                 } else if (i instanceof InvokeDynamicInsnNode) {
                     for (Object a : ((InvokeDynamicInsnNode) i).bsmArgs) if (a instanceof Handle && ours(((Handle) a).getOwner())) called(((Handle) a).getOwner(), ((Handle) a).getName(), ((Handle) a).getDesc());
                 } else if (i instanceof FieldInsnNode && !stock) {
                     FieldInsnNode f = (FieldInsnNode) i;
                     boolean put = f.getOpcode() == Opcodes.PUTFIELD || f.getOpcode() == Opcodes.PUTSTATIC, fixed = f.getOpcode() == Opcodes.GETSTATIC || f.getOpcode() == Opcodes.PUTSTATIC;
-                    if (put && !once) { if (fixed) bad.add(at + " writes " + f.owner + "." + f.name); else if (!f.owner.startsWith(RULES)) unless.put(f.owner + " " + at + f.name, at + " writes " + f.owner + "." + f.name); }
+                    if (put && !once) { String what = at + " writes " + f.owner + "." + f.name + " " + ShapeHash.ofMethod(bytes(c.name), m.name, m.desc); if (fixed) bad.add(what); else if (!f.owner.startsWith(RULES)) unless.put(f.owner + " " + what, what); }
                     if (!put && container(f.desc)) held.add(f);
                     if (!put && fixed && f.desc.equals("Ljava/lang/ThreadLocal;")) perThread(f.owner);
                     else if (!put && fixed && f.desc.startsWith("L")) kept.add(f.desc.substring(1, f.desc.length() - 1));
@@ -257,7 +368,7 @@ public final class Shared implements Lanes.Judge {
                 }
             }
             if (changes && !once && (m.access & Opcodes.ACC_SYNCHRONIZED) == 0) for (FieldInsnNode f : held) {
-                String what = at + " changes " + f.owner + "." + f.name;
+                String what = at + " changes " + f.owner + "." + f.name + " " + ShapeHash.ofMethod(bytes(c.name), m.name, m.desc);
                 if (f.getOpcode() == Opcodes.GETSTATIC) bad.add(what);
                 else if (f.owner.equals(SYSTEM) && f.desc.equals("Ljava/util/Map;")) lock.add(f.name);
                 else if (!f.owner.startsWith(RULES)) unless.put(f.owner + " " + what, what);

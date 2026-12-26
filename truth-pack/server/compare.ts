@@ -217,9 +217,27 @@ export function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, othe
   for (;;) {
     const unmet = new Set<Demand>(), allowed = pack.map(() => new Set<string>());
     for (const line of lines) score("", pack, line, 0, (step, key, demand) => { allowed[step].add(key); if (demand) unmet.add(demand); });
-    if (!allowed.some((a) => a.size)) return pack;
+    if (!allowed.some((a) => a.size)) return pickedUpSooner(pack, facts, cut);
     pack = pack.map((step, i) => ({ ...step, must: step.must.filter((m) => !unmet.has(m)), may: [...new Set([...step.may, ...allowed[i]])].sort() }));
   }
+}
+
+/** A dug block may hop to the player and be picked up half a second later, by chance. The replay keeps the first take's clock: where
+ * the take that shows it was through the step before sooner, on that clock it would have fallen within that step, so it is allowed
+ * there too, with what changed at the same moment. Only a pickup most takes do not have in those two steps is chance. */
+function pickedUpSooner(pack: Expected[], facts: Fact[][], cut: Mark[][]): Expected[] {
+  return pack.map((step, i) => {
+    const next = pack[i + 1];
+    if (!next || cut.some((c) => c[i].waits)) return step;
+    const may = new Set(step.may), chance = new Set(next.may), long = cut[0][i].to - cut[0][i].from;
+    const rare = (key: string) => facts.filter((all, t) => all.some((f) => f.key === key && f.at > cut[t][i].from && f.at <= cut[t][i + 1].to)).length * 2 < facts.length;
+    for (const [t, c] of cut.entries()) {
+      const ahead = c[i].to + long - (c[i].to - c[i].from);
+      for (const up of facts[t]) if (up.key.startsWith("you takes ") && up.at > c[i].to && up.at <= ahead && chance.has(up.key) && rare(up.key))
+        for (const f of facts[t]) if (f.at === up.at && chance.has(f.key)) may.add(f.key);
+    }
+    return { ...step, may: [...may].sort() };
+  });
 }
 
 /** The sound of reaching every fifth level, told only by the level; the second is its name before 1.9. */
