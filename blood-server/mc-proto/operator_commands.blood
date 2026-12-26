@@ -4,7 +4,7 @@ namespace mc_proto
 /// The profiles a target names: online players, or one who is not here by the id they would join with.
 ///
 /// @derived net/minecraft/commands/arguments/GameProfileArgument.getGameProfiles
-priv fn profiles_named(actor: Option<u64>, target: str, offline: bool, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<Operator>, str> {
+priv fn profiles_named(actor: Option<u64>, target: str, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<Operator>, str> {
     let found: Vec<Operator> = []
     if target.starts_with("@") {
         let picked = match players_named(slots, target, actor, host) { .Ok(w) => w, .Err(why) => return .Err(why) }
@@ -22,7 +22,7 @@ priv fn profiles_named(actor: Option<u64>, target: str, offline: bool, slots: Ve
         found.push(op.clone())
         return .Ok(move found)
     }
-    if !offline { return .Err(refused("argument.player.unknown", [])) }
+    if !host.operators.offline { return .Err(refused("argument.player.unknown", [])) }
     found.push(Operator { name: target.clone(), uuid: dashed_uuid(offline_player_uuid(target).view_of()), level: 0u8 })
     .Ok(move found)
 }
@@ -30,10 +30,10 @@ priv fn profiles_named(actor: Option<u64>, target: str, offline: bool, slots: Ve
 /// `/op <player>` and `/deop <player>`.
 ///
 /// @derived net/minecraft/server/commands/DeOpCommands.deopPlayers
-pub fn operator_command(actor: Option<u64>, tokens: [str], offline: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn operator_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let giving: bool = tokens[0u64] == "op"
     let key: str = if giving { "commands.op" } else { "commands.deop" }
-    let named = match profiles_named(actor, tokens[1u64], offline, slots, host) { .Ok(w) => w, .Err(why) => return why }
+    let named = match profiles_named(actor, tokens[1u64], slots, host) { .Ok(w) => w, .Err(why) => return why }
     let reply: str = ""
     for one in named.view_of() {
         let kept: Vec<Operator> = []

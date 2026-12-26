@@ -18,6 +18,8 @@ pub struct Operators {
     pub entries: Vec<Operator> = []
     pub file: str = ""
     pub given: u8 = 4u8
+    /// Whether players join by the id their name gives, so one who is not here can be named.
+    pub offline: bool = false
 }
 
 /// The commands that need an operator, by the level each asks for. `tps`, `mods`, `dim`, `craft` and
@@ -48,7 +50,9 @@ pub fn command_level(head: str) -> Option<u8> {
 fn read_operators(server_dir: str) -> Operators needs { std.sys.Fs } {
     let found = Operators { file: std.path.join(server_dir, "ops.json") }
     let props: Option<str> = try std.sys.Fs.read_text(std.path.join(server_dir, "server.properties"))
-    found.given = prop_int(parse_properties(props ?? ""), "op-permission-level", 4i64, 0i64, 4i64).to_u64().to_u8()
+    let set = parse_properties(props ?? "")
+    found.given = prop_int(set, "op-permission-level", 4i64, 0i64, 4i64).to_u64().to_u8()
+    found.offline = prop(set, "online-mode", "true") == "false"
     let read = try std.sys.Fs.read(found.file)
     let .Ok(raw) = read else { return move found }
     let arr = std.json.Cursor.new(raw.view_of())
@@ -155,7 +159,7 @@ priv fn start_failure(mut out: std.bytes.Bytes, parts: i32) {
 }
 
 /// Tells a player the server knows no such command, with the line underlined for them to mend, or, when
-/// it `understood` all of it, that the line stops short. A command they may not run is told no differently.
+/// it `understood` all of it, that the line stops short. Paper says both in one message. A command they may not run is told no differently.
 ///
 /// @derived net/minecraft/commands/Commands.finishParsing
 pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
@@ -164,11 +168,17 @@ pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
     nbt_str(mut first, "translate", "command.unknown.command")
     nbt_end_compound(mut first)
     nbt_end_compound(mut first)
-    write_bool(mut first, false)
-    send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
-
     let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 192u64)
-    start_failure(mut second, 1)
+    start_failure(mut second, if conn.plugin_server { 3 } else { 1 })
+    if conn.plugin_server {
+        nbt_str(mut second, "translate", "command.unknown.command")
+        nbt_end_compound(mut second)
+        nbt_str(mut second, "text", "\n")
+        nbt_end_compound(mut second)
+    } else {
+        write_bool(mut first, false)
+        send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
+    }
     nbt_str(mut second, "text", "")
     nbt_str(mut second, "color", "gray")
     nbt_start_compound(mut second, "clickEvent")
