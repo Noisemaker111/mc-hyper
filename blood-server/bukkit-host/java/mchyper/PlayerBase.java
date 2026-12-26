@@ -591,6 +591,36 @@ public abstract class PlayerBase implements Player {
             io.papermc.paper.entity.TeleportFlag... flags) {
         return teleport(to, cause);
     }
+    /** Wear on a stack this player uses: Unbreaking spares it as for tools and armour, and it breaks when spent. */
+    @SuppressWarnings("deprecation")
+    public org.bukkit.inventory.ItemStack damageItemStack(org.bukkit.inventory.ItemStack stack, int amount) {
+        int most = stack == null ? 0 : stack.getType().getMaxDurability();
+        if (most == 0 || amount <= 0 || creative()) return stack;
+        if (!(stack.getItemMeta() instanceof org.bukkit.inventory.meta.Damageable meta) || meta.isUnbreakable()) return stack;
+        int unbreaking = stack.getEnchantmentLevel(org.bukkit.enchantments.Enchantment.UNBREAKING);
+        String name = stack.getType().name();
+        boolean armour = name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE") || name.endsWith("_LEGGINGS") || name.endsWith("_BOOTS");
+        var random = java.util.concurrent.ThreadLocalRandom.current();
+        int lost = 0;
+        for (int i = 0; i < amount; i++) {
+            if (unbreaking == 0 || (armour && random.nextFloat() < 0.6f) || random.nextInt(unbreaking + 1) == 0) lost++;
+        }
+        var event = new org.bukkit.event.player.PlayerItemDamageEvent(this, stack, lost, amount);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled() || event.getDamage() <= 0) return stack;
+        int now = meta.getDamage() + event.getDamage();
+        if (now < most) {
+            meta.setDamage(now);
+            stack.setItemMeta(meta);
+        } else {
+            Bukkit.getPluginManager().callEvent(new org.bukkit.event.player.PlayerItemBreakEvent(this, stack));
+            meta.setDamage(0);
+            stack.setItemMeta(meta);
+            stack.setAmount(stack.getAmount() - 1);
+        }
+        return stack;
+    }
+
     public void setRotation(float yaw, float pitch) {
         Location at = getLocation();
         at.setYaw(yaw);
