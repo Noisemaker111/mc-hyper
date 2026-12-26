@@ -1360,6 +1360,11 @@ pub fn step_server_tick(
 ) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let t0: u64 = std.perf.now_ns()
 
+    // Counted in the server's own ticks, before the world takes its own.
+    if (host.metrics.total_ticks + 1u64) % TIME_SYNC_INTERVAL_TICKS == 0u64 {
+        let tpkt = host.time_packet()
+        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+    }
     look_at_players(mut slots)
     step_player_data(mut slots)
     step_player_feet(mut slots, host)
@@ -1385,11 +1390,6 @@ pub fn step_server_tick(
     step_lids(mut slots, mut host)
     tell_edge_light(mut slots, mut host)
     send_world_notes(mut slots, mut host)
-
-    if (host.world_age.to_u64() % TIME_SYNC_INTERVAL_TICKS) == 0u64 {
-        let tpkt = host.time_packet()
-        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
-    }
 
     if send_keepalive {
         let ka_id: i64 = PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64
