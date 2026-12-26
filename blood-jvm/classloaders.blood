@@ -58,7 +58,8 @@ priv fn is_mixin_handler_name(name: str) -> bool {
 /// transformers changed rather than assuming it.
 /// @derived cpw/mods/modlauncher/ClassTransformer
 priv fn count_transformed(mut vm: Vm, name: str, bytes: [u8], cf: ClassFile, cid: u32) needs { std.sys.Fs } {
-    if vm.classpath.read_class_bytes(name) is .Some(found) {
+    let own = vm.classpath.read_class_bytes(name)
+    if own is .Some(found) {
         if found.0.view_of().len() != bytes.len() {
             vm.state.transformed_classes += 1u64
         } else {
@@ -74,7 +75,9 @@ priv fn count_transformed(mut vm: Vm, name: str, bytes: [u8], cf: ClassFile, cid
     }
     if !has_mixin_members(cf) { return }
     vm.state.mixin_classes += 1u64
-    let _new = vm.state.mixed_classes.insert(cid)
+    // Without the pack's own copy to compare, anything in it may be a mixin's.
+    let changes: Vec<str> = if own is .Some(found) { try { code_changes(vm, cid, parse_class(found.0.view_of())?, cf)? } catch { _ => [name.clone()] } } else { [name.clone()] }
+    if !changes.is_empty() { vm.state.mixed_classes.insert(cid, move changes) }
 }
 
 /// The class bytes `defineClass1` takes from a `byte[]`, or `defineClass2` from a direct `ByteBuffer`.
