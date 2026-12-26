@@ -1,6 +1,6 @@
 // Generates ../tables/*.blood from PrismarineJS/minecraft-data (MIT). Run: bun install && bun generate.ts
 // Output is data only: packet schemas, registry id maps, registry codecs, legacy (1.12.2) maps.
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
@@ -407,6 +407,10 @@ function nameMap(from: string, to: string, kind: keyof typeof REPORT, key = (n: 
   });
 }
 
+const MOVED_SOUNDS: Record<string, string> = {
+  "block.chest.open": "random.chestopen", "block.chest.close": "random.chestclosed",
+  "block.ender_chest.open": "random.chestopen", "block.ender_chest.close": "random.chestclosed",
+};
 // 1.8 names sounds only in its assets, and plays them by that name.
 const oldSounds: string[] = [];
 // A sound the client calls something else is the event that plays the most of the same files.
@@ -418,6 +422,9 @@ async function soundMap(to: string): Promise<number[]> {
   const server = registry(SERVER, "sound");
   return path.map((id, from) => {
     if (id >= 0) return id;
+    // 1.9 moved these recordings to new files as it renamed them, so no file says they are the same.
+    const known = to === "1.8.9" ? MOVED_SOUNDS[server[from]] : undefined;
+    if (known) return names.indexOf(known);
     const files = here.get(server[from]) ?? new Set<string>();
     const words = tokens(server[from].replaceAll(".", "_"));
     let best = -1, score = 0;
@@ -609,6 +616,8 @@ const extras = (list: "blocksArray" | "itemsArray", own: "blocksByName" | "items
   return [...found.values()];
 };
 const newerBlocks = extras("blocksArray", "blocksByName"), newerItems = extras("itemsArray", "itemsByName");
+// Block entity types go the same way; the server's own table of them says their order.
+const newerBlockEntities = /NEWER_BLOCK_ENTITIES: str = "([^"]*)"/.exec(readFileSync(new URL("../../blood-server/mc-world/newer_block_entities.blood", import.meta.url), "utf8"))![1].split(" ");
 const FIRST_STATE = Math.max(...server.blocksArray.map((b: any) => b.maxStateId)) + 1;
 const FIRST_ITEM = Math.max(...server.itemsArray.map((e: any) => e.id)) + 1;
 function carryBlocks(table: number[], to: string) {
@@ -665,7 +674,8 @@ for (const v of CLIENTS) {
     newerItems.forEach(({ entry }, i) => { const theirs = dst.itemsByName[entry.name]?.id; if (theirs !== undefined) back[theirs] = FIRST_ITEM + i; });
     table("R", back);
     table("P", nameMap(SERVER, v, "particle"));
-    table("T", nameMap(SERVER, v, "block_entity"));
+    const types = registry(v, "block_entity");
+    table("T", [...nameMap(SERVER, v, "block_entity"), ...newerBlockEntities.map((n) => types.indexOf(n))]);
     // Before 1.19 mobs (armour stands included) have their own spawn packet.
     if (proto(v) < 759) {
       const living = (e: any) => e.name === "armor_stand" || e.name !== "evoker_fangs" && (e.category === "Hostile mobs" || e.category === "Passive mobs");

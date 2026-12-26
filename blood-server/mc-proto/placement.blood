@@ -12,6 +12,11 @@ pub struct PlacedBlock {
     pub state: u16
 }
 
+/// `DataVersion` of the first release that wrote one; 1.8's worlds have none.
+///
+/// @derived net/minecraft/world/item/ItemBlock.onItemUse
+priv const FIRST_VERSIONED: i32 = 100
+
 /// The recorded row of one item, `<supports> <runs...>`; empty when it places nothing. Found by
 /// scanning the recording, which a click a player makes can easily afford.
 ///
@@ -393,9 +398,11 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         broadcast_block_update(mut slots, actor_idx, target_pos, placed_state, sequence)
         tell_block_entity(mut slots, mut host, dim, target_pos)
         if !mc_world.is_air_state(placed_state) && !mc_world.is_fluid_state(placed_state) {
+            // Before 1.9 the placer's own game made no noise of it, so they are told too.
+            let deaf: u64 = if host.begun_in < FIRST_VERSIONED { slots.len() } else { actor_idx }
             play_sound_except(
                 mut slots,
-                actor_idx,
+                deaf,
                 dim,
                 block_place_sound(placed_state),
                 SOURCE_BLOCKS,

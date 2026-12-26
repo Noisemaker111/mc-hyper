@@ -536,6 +536,11 @@ priv fn reads_held_or_view(action: ClientAction) -> bool {
     }
 }
 
+/// `DataVersion` of 1.17.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.drop
+priv const DROP_KNOWN_SINCE: i32 = 2724
+
 /// Broadcasts `PlayerInfoUpdate` between a newcomer in `slots[actor_idx]` and all other Play players.
 priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
     let actor_eid: i32 = slots[actor_idx].conn.entity_id
@@ -571,8 +576,7 @@ priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
 
 /// Broadcasts a block mutation (`BlockUpdate` 0x09) to all Play players in the same dimension within tracking range.
 fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u16, sequence: i32) {
-    let ack = encode_ack_block_change(sequence)
-    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    acknowledge(mut slots[actor_idx].conn, sequence)
 
     let dim: u8 = slots[actor_idx].conn.dimension
     let upd = encode_block_update(pos, new_state.to_i32())
@@ -664,115 +668,11 @@ pub fn dispatch_client_actions(
                 let all = players_in_play(slots)
                 say_line(mut slots, .Some(actor_idx), all.view_of(), CHAT_SAID, msg, "")
             },
-            ClientAction.StartDig { pos, sequence } => {
-                let gm: i32 = slots[actor_idx].conn.game_mode
-                let dim: u8 = slots[actor_idx].conn.dimension
-                let reach_ok: bool = is_within_reach(
-                    slots[actor_idx].conn.x,
-                    slots[actor_idx].conn.y,
-                    slots[actor_idx].conn.z,
-                    pos,
-                    gm,
-                )
-                if !reach_ok {
-                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
-                    continue
-                }
-                let prev_res = try host.get_block_in_dim(dim, pos)
-                let .Ok(prev_state) = prev_res else {
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    continue
-                }
-                if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 0i32, pos, slots[actor_idx].conn.clicked_face) & PLUGIN_DENY_BLOCK) != 0i32 {
-                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
-                    continue
-                }
-                if gm == 1 {
-                    // Creative mode: instant break on StartDig
-                    complete_block_break(mut slots, actor_idx, pos, sequence, 0, false, mut host)
-                } else {
-                    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-                    let held_id: i32 = if hs < slots[actor_idx].conn.hotbar.len() {
-                        slots[actor_idx].conn.hotbar[hs].item_id
-                    } else {
-                        0
-                    }
-                    let expected: i64 = vanilla_break_ticks(host.books.pack.facts, prev_state, held_id)
-                    if expected < 0i64 {
-                        // Unbreakable (bedrock)
-                        slots[actor_idx].conn.dig_active = false
-                        reject_block_change(mut slots, actor_idx, pos, sequence, host)
-                    } else if expected == 0i64 {
-                        // Instant-break survival block (torch, grass, flower)
-                        slots[actor_idx].conn.dig_active = false
-                        complete_block_break(mut slots, actor_idx, pos, sequence, held_id, true, mut host)
-                    } else {
-                        // Begin timed survival digging; await FinishDig (status=2)
-                        slots[actor_idx].conn.dig_active = true
-                        slots[actor_idx].conn.dig_pos = pos
-                        slots[actor_idx].conn.dig_start_tick = host.world_age
-                        slots[actor_idx].conn.dig_expected_ticks = expected
-                        let ack = encode_ack_block_change(sequence)
-                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    }
-                }
-            },
-            ClientAction.AbortDig { sequence } => {
-                slots[actor_idx].conn.dig_active = false
-                let ack = encode_ack_block_change(sequence)
-                send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-            },
-            ClientAction.FinishDig { pos, sequence } => {
-                let gm: i32 = slots[actor_idx].conn.game_mode
-                let dim: u8 = slots[actor_idx].conn.dimension
-                let reach_ok: bool = is_within_reach(
-                    slots[actor_idx].conn.x,
-                    slots[actor_idx].conn.y,
-                    slots[actor_idx].conn.z,
-                    pos,
-                    gm,
-                )
-                if !reach_ok {
-                    slots[actor_idx].conn.dig_active = false
-                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
-                    continue
-                }
-                let prev_res = try host.get_block_in_dim(dim, pos)
-                let .Ok(prev_state) = prev_res else {
-                    slots[actor_idx].conn.dig_active = false
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    continue
-                }
-                if gm == 0 && (prev_state == mc_world.BEDROCK_1211_STATE || prev_state == mc_world.BEDROCK_STATE) {
-                    slots[actor_idx].conn.dig_active = false
-                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
-                    continue
-                }
-                let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-                let held_id: i32 = if hs < slots[actor_idx].conn.hotbar.len() {
-                    slots[actor_idx].conn.hotbar[hs].item_id
-                } else {
-                    0
-                }
-                let had_start_dig: bool = slots[actor_idx].conn.dig_active && slots[actor_idx].conn.dig_pos == pos
-                if gm == 0 && had_start_dig {
-                    let elapsed: i64 = host.world_age - slots[actor_idx].conn.dig_start_tick
-                    let expected: i64 = slots[actor_idx].conn.dig_expected_ticks
-                    slots[actor_idx].conn.dig_active = false
-                    if !survival_dig_timing_ok(elapsed, expected) {
-                        reject_block_change(mut slots, actor_idx, pos, sequence, host)
-                        continue
-                    }
-                } else {
-                    slots[actor_idx].conn.dig_active = false
-                }
-                let enforce_harvest: bool = gm == 0 && (had_start_dig || (held_id >= ITEM_WOODEN_SWORD && held_id <= ITEM_DIAMOND_AXE))
-                complete_block_break(mut slots, actor_idx, pos, sequence, held_id, enforce_harvest, mut host)
-            },
+            ClientAction.StartDig { pos, sequence } => start_dig(mut slots, actor_idx, pos, sequence, mut host),
+            ClientAction.AbortDig { sequence } => stop_dig(mut slots, actor_idx, sequence),
+            ClientAction.FinishDig { pos, sequence } => finish_dig(mut slots, actor_idx, pos, sequence, mut host),
             ClientAction.SwingArm { offhand } => {
-                broadcast_swing(mut slots, actor_idx, offhand)
+                swing_arm(mut slots, actor_idx, offhand, false)
                 slots[actor_idx].conn.attack_ticks = 0
             },
             ClientAction.DropHeldItem { drop_all } => {
@@ -784,7 +684,9 @@ pub fn dispatch_client_actions(
                     if slots[actor_idx].conn.hotbar[hs].count <= 0 {
                         slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
                     }
-                    slot_known(mut slots[actor_idx].conn, hs)
+                    // Before 1.17 the server did not count what a client dropped as known to it, and told the slot again.
+                    if host.begun_in >= DROP_KNOWN_SINCE { slot_known(mut slots[actor_idx].conn, hs) }
+                    else { sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books) }
                     throw_item(mut slots, actor_idx, ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data }, hs, mut host)
                 }
             },
@@ -1370,6 +1272,7 @@ pub fn step_server_tick(
     look_at_players(mut slots)
     step_player_data(mut slots)
     step_player_feet(mut slots, host)
+    step_digging(mut slots, mut host)
     host.ticking = host.tick_rate.next()
     if host.ticking {
         step_running_world(mut slots, mut host)
@@ -1385,7 +1288,7 @@ pub fn step_server_tick(
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_advancements(mut slots, mut host)
     step_xp(mut slots)
-    step_player_looks(mut slots, host.books, host.world_release)
+    step_player_looks(mut slots, host.books, host.begun_in)
     step_item_drops(mut slots, mut host)
     step_orbs(mut slots, mut host)
     step_level_rings(mut slots)

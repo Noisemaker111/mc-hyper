@@ -8,6 +8,15 @@ import net.minecraft.world.phys.AABB;
 public abstract class Level implements CollisionGetter {
     public Object mchyper$solids;
     public final boolean isClientSide = hashCode() == 0;
+    public int randValue;
+    public final net.minecraft.util.RandomSource random = null;
+    public boolean isRaining() { return false; }
+    public boolean isThundering() { return false; }
+    public int getMaxBuildHeight() { return 0; }
+    public GameRules getGameRules() { return null; }
+    public long getGameTime() { return 0; }
+    public net.minecraft.world.level.storage.LevelData getLevelData() { return null; }
+    public net.minecraft.util.profiling.ProfilerFiller getProfiler() { return null; }
     public final boolean isDebug() { return false; }
     public net.minecraft.world.level.chunk.ChunkSource getChunkSource() { return null; }
     public net.minecraft.world.level.chunk.LevelChunk getChunk(int x, int z) { return null; }

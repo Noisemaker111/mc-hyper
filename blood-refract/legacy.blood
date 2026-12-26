@@ -68,7 +68,7 @@ priv fn send_world(t: Tables, mut s: Session, mut d: Doc, name: str, root: u32) 
 
 pub fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     let kind = d.num(root, "type")
-    s.entity_types.insert(d.num(root, "entityId"), kind)
+    s.note_entity(t, d.num(root, "entityId"), kind)
     let name = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
     let none = d.list()
     d.set(root, "metadata", none)
@@ -105,41 +105,6 @@ pub fn spawn(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     d.set_int(root, "type", mob)
     if d.find(root, "objectUUID") is .Some(u) { d.set(root, "entityUUID", u) }
     emit(t.client, mut s, true, "play", "spawn_entity_living", d, root)
-}
-
-/// A 1.12.2 metadata list holding what carries over: the shared flags and a dropped item's stack.
-priv fn metadata(t: Tables, mut s: Session, mut d: Doc, root: u32) {
-    let .Some(list) = d.find(root, "metadata") else { return }
-    let kind = s.entity_types.lookup(d.num(root, "entityId")) ?? -1
-    let name = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
-    let out: Vec<u32> = []
-    for i in 0..d.count(list) {
-        let e = d.at(list, i)
-        let key = d.num(e, "key")
-        let .Some(v) = d.find(e, "value") else { continue }
-        if key == 2 && d.n[v.to_u64()].kind != K_NULL {
-            // The custom name, which 1.12.2 holds as a plain string.
-            let shown = std.bytes.Bytes.new()
-            plain_text(d, v, mut shown)
-            d.set_str(e, "value", try { shown.to_str()? } catch { std.Malformed { .. } => "" })
-            d.set_int(e, "type", 3)
-            out.push(e)
-        } else if key == 3 {
-            d.set_int(e, "type", 6)
-            out.push(e)
-        } else if d.n[v.to_u64()].slot && name == "item" {
-            d.set_int(e, "key", 6)
-            d.set_int(e, "type", 5)
-            out.push(e)
-        } else if key == 0 {
-            d.set_int(e, "type", 0)
-            out.push(e)
-        }
-    }
-    if out.is_empty() { return }
-    d.n[list.to_u64()].kids = out
-    convert_slots(t, mut d, root, false)
-    emit(t.client, mut s, true, "play", "entity_metadata", d, root)
 }
 
 pub fn equipment(t: Tables, mut s: Session, mut d: Doc, root: u32) {
@@ -384,6 +349,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "map_chunk" {
         let chunk = legacy_chunk(t, mut d, root, low_first(s), s.dimension == "minecraft:overworld")?
         emit(t.client, mut s, true, "play", "map_chunk", d, chunk)
+        chunk_signs(t, mut s, mut d, root)
     } else if name == "explosion" {
         // Only a destroying blast lists blocks the old game should remove; a wind burst just pushes.
         let interaction = d.num(root, "block_interaction_type")
@@ -404,7 +370,10 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         d.set_int(root, "blockId", block)
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "tile_entity_data" {
-        s.drop_packet(name)
+        // The server has already put the place at this client's height.
+        let .Some(at) = d.find(root, "location") else { return }
+        let data = d.find(root, "nbtData")
+        sign_told(t, mut s, mut d, d.num(root, "action"), d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), data)
     } else if name == "game_state_change" {
         if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {
             keep_number(mut d, root, "reason")
@@ -436,7 +405,9 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "spawn_entity" {
         spawn(t, mut s, mut d, root)
     } else if name == "entity_metadata" {
-        metadata(t, mut s, mut d, root)
+        if !entity_data(t, mut s, mut d, root) { return }
+        convert_slots(t, mut d, root, false)
+        emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "entity_equipment" {
         equipment(t, mut s, mut d, root)
     } else if name == "player_info" || name == "player_remove" {

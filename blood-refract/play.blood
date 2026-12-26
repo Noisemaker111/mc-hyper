@@ -108,11 +108,88 @@ priv fn camel_attribute(name: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
+/// 1.8 told a client of only the attributes it watched, health and speed; false when none is left to tell.
+///
+/// @derived net/minecraft/entity/SharedMonsterAttributes.<clinit>
+priv fn watched_18(mut d: Doc, root: u32) -> bool {
+    let .Some(list) = d.find(root, "properties") else { return false }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let name: str = d.string(e, "key")
+        if name == "generic.maxHealth" || name == "generic.movementSpeed" { kept.push(e) }
+    }
+    let some = !kept.is_empty()
+    d.n[list.to_u64()].kids = kept
+    some
+}
+
+/// The attributes 1.21 added, which later releases name without the kind of thing that has them.
+priv const BARE_ATTRIBUTES: str = " burning_time explosion_knockback_resistance mining_efficiency movement_efficiency oxygen_bonus sneaking_speed submerged_mining_speed sweeping_damage_ratio water_movement_efficiency "
+
+/// Attributes for a client that knows them by number: 1.20.6 has none of 1.21's, and 1.21.2 renamed those.
+priv fn newer_attributes(proto: i32, mut d: Doc, list: u32) {
+    if proto == P_1_21_1 { return }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let name: str = d.string(e, "key")
+        let dot: u64 = 0
+        for k in 0..name.len() {
+            if name.byte(k) == 46u8 { dot = k + 1 }
+        }
+        let bare: str = name[dot..name.len()].clone()
+        if BARE_ATTRIBUTES.contains(" $bare ") {
+            if proto < P_1_21_1 { continue }
+            d.set_str(e, "key", bare)
+        }
+        kept.push(e)
+    }
+    d.n[list.to_u64()].kids = kept
+}
+
+/// Argument kinds newer than the client's are told as the nearest it has, and 26.4 names the old ones anew.
+priv fn commands_down(t: Tables, mut d: Doc, root: u32) {
+    let .Some(nodes) = d.find(root, "nodes") else { return }
+    for i in 0..d.count(nodes) {
+        let .Some(extra) = d.find(d.at(nodes, i), "extraNodeData") else { continue }
+        if d.find(extra, "parser").is_none() { continue }
+        let was: str = d.string(extra, "parser")
+        let now: str = if t.proto >= P_26_4 {
+            renamed_parser(d, extra, was)
+        } else if was == "minecraft:style" && t.proto < P_1_20_4 {
+            "minecraft:component"
+        } else if was == "minecraft:item_slots" && t.proto < P_1_20_6 {
+            "minecraft:item_slot"
+        } else if (was == "minecraft:loot_table" || was == "minecraft:loot_predicate" || was == "minecraft:loot_modifier") && t.proto < P_1_20_6 {
+            "minecraft:resource_location"
+        } else {
+            was.clone()
+        }
+        if now != was { d.set_str(extra, "parser", now) }
+    }
+}
+
+priv fn renamed_parser(d: Doc, extra: u32, was: str) -> str {
+    if was == "brigadier:string" {
+        let form: str = d.string(extra, "properties")
+        return if form == "GREEDY_PHRASE" { "minecraft:greedy_string" } else if form == "QUOTABLE_PHRASE" { "minecraft:quoted_string" } else { "minecraft:word" }
+    }
+    if was.starts_with("brigadier:") { return "minecraft:${was[10..was.len()]}" }
+    if was == "minecraft:color" { return "minecraft:team_color" }
+    if was == "minecraft:resource_key" { return "minecraft:resource" }
+    if was == "minecraft:resource_or_tag_key" { return "minecraft:resource_or_tag" }
+    was.clone()
+}
+
 /// Attributes as a client before 1.20.5 reads them: named by words, not numbers. The server's modifiers are
 /// told in the value itself, since these clients know theirs by numbers this server does not have.
 priv fn attributes_down(t: Tables, mut d: Doc, root: u32) {
     let .Some(list) = d.find(root, "properties") else { return }
-    if t.proto >= 766 { return }
+    if t.proto >= P_1_20_6 {
+        newer_attributes(t.proto, mut d, list)
+        return
+    }
     for i in 0..d.count(list) {
         let e = d.at(list, i)
         let .Some(key) = d.find(e, "key") else { continue }
@@ -139,60 +216,6 @@ priv fn attributes_down(t: Tables, mut d: Doc, root: u32) {
         }
         d.set_float(e, "value", added * scale * times)
     }
-}
-
-/// The colour a client before 1.20.5 draws for the particles of the effects on a creature.
-priv fn effect_colour(d: Doc, list: u32) -> i64 {
-    let r: i64 = 0
-    let g: i64 = 0
-    let b: i64 = 0
-    let n: i64 = 0
-    for i in 0..d.count(list) {
-        let one = d.at(list, i)
-        if d.find(one, "data") is .Some(c) {
-            let colour = d.as_int(c)
-            r += (colour >> 16) & 0xff
-            g += (colour >> 8) & 0xff
-            b += colour & 0xff
-            n += 1
-        }
-    }
-    if n == 0 { 0 } else { ((r / n) << 16) | ((g / n) << 8) | (b / n) }
-}
-
-/// Keeps the metadata this client numbers as the server does: what every entity and living thing has, a
-/// mob's flags, a thing's first own field, and item stacks. 1.17 added a field of its own seventh.
-priv fn filter_metadata(t: Tables, mut d: Doc, root: u32) -> u64 {
-    let .Some(list) = d.find(root, "metadata") else { return 0 }
-    let kept: Vec<u32> = []
-    for i in 0..d.count(list) {
-        let e = d.at(list, i)
-        let is_slot = d.find(e, "value") is .Some(v) && d.n[v.to_u64()].slot
-        let key = d.num(e, "key")
-        // Releases before 1.16 are told only the fields every entity has.
-        if !is_slot && (key > 16 || t.proto < P_1_16 && key > 7) { continue }
-        if key == 10 && d.find(e, "value") is .Some(v) {
-            if t.proto < 766 {
-                let colour = effect_colour(d, v)
-                d.set_int(e, "value", colour)
-                d.set_str(e, "type", "int")
-            } else {
-                for k in 0..d.count(v) {
-                    let holder = d.object()
-                    d.set(holder, "particle", d.at(v, k))
-                    let _ = translate_particle(t, mut d, holder, "particle")
-                }
-            }
-        }
-        if t.proto >= P_1_16 && t.proto < 755 && key >= 7 {
-            if key == 7 { continue }
-            d.set_int(e, "key", key - 1)
-        }
-        kept.push(e)
-    }
-    let n = kept.len()
-    d.n[list.to_u64()].kids = kept
-    n
 }
 
 priv fn drop_crafter_result(mut s: Session, mut d: Doc, name: str, root: u32) -> bool {
@@ -254,6 +277,7 @@ priv fn remap_block_entities(t: Tables, mut d: Doc, root: u32) {
         let e = d.at(list, i)
         let to = t.block_entity(d.num(e, "type"))
         if d.find(e, "nbtData") is .Some(n) {
+            old_defaults(t, mut d, d.num(e, "type"), n)
             let data = block_data_down(t, mut d, n)
             d.set(e, "nbtData", data)
         }
@@ -326,7 +350,10 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         remap_block_entities(t, mut d, root)
     } else if name == "tile_entity_data" {
         if d.find(root, "nbtData") is .Some(n) {
-            let data = block_data_down(t, mut d, n)
+            old_defaults(t, mut d, d.num(root, "action"), n)
+            // Until 1.20.4 one with nothing to say was sent without a compound.
+            let empty: bool = t.proto < P_1_20_6 && d.count(n) == 0
+            let data = if empty { d.null() } else { block_data_down(t, mut d, n) }
             d.set(root, "nbtData", data)
         }
         let to = t.block_entity(d.num(root, "action"))
@@ -346,13 +373,13 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
         if d.num(root, "effectId") == 2001 { d.set_int(root, "data", t.block(d.num(root, "data"))) }
     } else if name == "spawn_entity" {
         let kind = d.num(root, "type")
-        s.entity_types.insert(d.num(root, "entityId"), kind)
+        s.note_entity(t, d.num(root, "entityId"), kind)
         d.set_int(root, "type", t.entity(kind))
         if kind.to_u64() < t.entity_names.len() && t.entity_names[kind.to_u64()] == "falling_block" {
             d.set_int(root, "objectData", t.block(d.num(root, "objectData")))
         }
     } else if name == "entity_metadata" {
-        if filter_metadata(t, mut d, root) == 0 { return false }
+        if !entity_data(t, mut s, mut d, root) { return false }
     } else if name == "login" || name == "respawn" {
         modern_join(t, mut s, name, mut d, root)?
     } else if name == "open_window" && named_windows(t.proto) {
@@ -485,6 +512,7 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         return
     }
     let name = r.name.clone()
+    if s.fresh >= 0 && name != "entity_metadata" && name != "bundle_delimiter" { send_starts(t, mut s) }
     // 1.13 to 1.17 name the hand, not the slot, when they edit a book.
     if name == "held_item_slot" && body.len() > r.id_len { s.held = body[r.id_len].to_u64() % 9 }
     if t.same.contains("c/$name") {
@@ -514,6 +542,22 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     let root = x.root
     // Before 1.17 a lid is told only when its viewers change.
     if low_world(t.proto) && name == "block_action" && lid_unchanged(mut s, d, root) { return }
+    if name == "entity_effect" { s.effect_levels.insert(d.num(root, "entityId") * 256 + d.num(root, "effectId"), d.num(root, "amplifier")) }
+    if (name == "entity_effect" || name == "remove_entity_effect") && !effect_down(t, mut d, root) {
+        s.drop_packet(name)
+        return
+    }
+    if name == "damage_event" {
+        let kind = d.num(root, "sourceTypeId")
+        if kind < 0 || kind.to_u64() >= s.damage_map.len() || s.damage_map[kind.to_u64()] < 0 {
+            s.drop_packet(name)
+            return
+        }
+        d.set_int(root, "sourceTypeId", s.damage_map[kind.to_u64()].to_i64())
+    }
+    // The puff of a dead mob was the client's own doing until 1.17.
+    if name == "entity_status" && t.proto < P_1_17 && d.num(root, "entityStatus") == 60 { return }
+    if name == "spawn_entity_experience_orb" { note_orb(t, mut s, d.num(root, "entityId")) }
     if low_world(t.proto) && low_world_down(t, mut s, name, mut d, root)? { return }
     if book_down(t, mut s, name) {
         s.translated += 1
@@ -524,17 +568,16 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         s.translated += 1
         return
     }
-    if name == "damage_event" || name == "entity_update_attributes" {
-        // Releases before 1.19.4 have no packet for a blow's kind.
-        if t.client.packet_by_name("play", "c", name).is_some() {
-            if name == "entity_update_attributes" { attributes_down(t, mut d, root) }
-            emit(t.client, mut s, true, "play", name, d, root)
-            s.translated += 1
-        } else {
-            s.drop_packet(name)
-        }
+    if name == "entity_update_attributes" {
+        // 1.8 knows the attributes' packet by another name.
+        let to: str = if t.proto == P_1_8 { "update_attributes" } else { name.clone() }
+        attributes_down(t, mut d, root)
+        if t.proto == P_1_8 && !watched_18(mut d, root) { return }
+        emit(t.client, mut s, true, "play", to, d, root)
+        s.translated += 1
         return
     }
+    if name == "declare_commands" { commands_down(t, mut d, root) }
     if translate_play_recipes(t, mut s, name, mut d, root) { return }
     if name == "world_particles" {
         if translate_particle(t, mut d, root, "particle") {
@@ -552,11 +595,6 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if answer_for_client(t, mut s, name, d, root) { return }
     s.translated += 1
-    // Before 1.20.5 effects are numbered from one, and their particle flag goes by another name.
-    if t.proto < P_1_20_6 && (name == "entity_effect" || name == "remove_entity_effect") {
-        d.set_int(root, "effectId", d.num(root, "effectId") + 1)
-        if name == "entity_effect" { d.set_int(root, "hideParticles", 0) }
-    }
     if numeric(t.proto) {
         legacy_down(t, mut s, name, mut d, root)?
         // After the first position: 1.12.2 closes whatever screen is open when it gets it.

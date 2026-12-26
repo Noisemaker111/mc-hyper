@@ -189,7 +189,7 @@ pub fn DimWorld.ensure_chunk_loaded(
         },
     }
 
-    let wire_payload = encode_chunk_from_world_for_dim(chunk, dw.dim, disk_nbt.view_of())
+    let wire_payload = encode_chunk_from_world_for_dim(chunk, dw.dim, disk_nbt.view_of(), books.pack.blocks)
 
     let bucket_opt = dw.regions.share_bucket(rp)
     match bucket_opt {
@@ -279,7 +279,7 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore,
         r.encode_chunk_wire_for_dim(cp, min_y, max_y, start_si, sec_cnt)
     }
     let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-        r.block_entity_cells(cp)
+        r.block_entity_cells(cp, books.pack.blocks)
     }
     bucket.release()
     if encoded is .Some((sections, hm)) {
@@ -293,6 +293,7 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore,
             dw.chunk_cache[idx].base_nbt_bytes.view_of(),
             live.view_of(),
             light,
+            books.pack.blocks,
         )
         dw.chunk_cache[idx].framed_chunk.clear()
         dw.chunk_cache[idx].framed_threshold = -2
@@ -433,7 +434,7 @@ pub fn DimWorld.save_dirty_chunks(
                     r.encode_chunk_anvil_nbt_for_dim(cp, min_y, max_y, start_si, sec_cnt, last_update, books.pack.blocks)
                 }
                 let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                    r.block_entity_cells(cp)
+                    r.block_entity_cells(cp, books.pack.blocks)
                 }
                 bucket.release()
                 let .Some(root) = root_opt else {
@@ -1115,6 +1116,7 @@ pub fn transition_player_dimension(
     slots[actor_idx].conn.pending_chunk_queue.clear()
     slots[actor_idx].conn.unacked_chunk_batches = 0u64
     slots[actor_idx].conn.dig_active = false
+    slots[actor_idx].conn.dig_owed = .None
     if slots[actor_idx].conn.open_window_id != 0u8 {
         slots[actor_idx].conn.open_window_id = 0u8
         slots[actor_idx].conn.open_container_kind = CONTAINER_NONE

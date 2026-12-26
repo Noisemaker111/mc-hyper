@@ -173,8 +173,8 @@ pub linear struct WorldHost {
     pub plugins: PluginHost
     /// Drop-in safety: keep edits in memory and never write the world folder.
     pub world_read_only: bool
-    /// The world was begun before 1.18, when the ground stopped at 0.
-    pub low_ground: bool = false
+    /// The release the world was begun in. Before 1.18 the ground stopped at 0, and before 1.17 commands had other words.
+    pub begun_in: i32 = DROP_IN_DATA_VERSION
     /// Drop-in safety: joining a real server must not mint the standalone starter blocks.
     /// Drop-in mode: `<world>/playerdata`, else `""` (standalone starter inventory).
     pub playerdata_dir: str
@@ -187,8 +187,6 @@ pub linear struct WorldHost {
     pub local_only: bool = false
     /// Stock's advancements, read from the table when the first is judged.
     pub advancements: Vec<Advancement> = []
-    /// The release the folder's world was begun in, whose commands and words the server keeps.
-    pub world_release: i32 = 3955
     /// Seconds since 1970, as the tick began.
     pub wall_s: i64 = 0i64
     /// Set by `/save-all`; the server loop then writes every joined player's file.
@@ -336,7 +334,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             spawn_surface_y = if sy <= mc_world.CHUNK_MIN_Y { 64i32 } else { sy }
         }
         let no_nbt: Vec<u8> = []
-        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of())
+        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of(), mc_world.ModBlocks {})
         let stored_light: bool = false
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
@@ -481,7 +479,7 @@ pub fn WorldHost.load_or_generate(
     }
     // A folder of a newer release has that release's blocks and items; a pack of mods brings its own.
     if pack.blocks.blocks.is_empty() && pack.items.is_empty() {
-        if read_level(world_dir) is .Some(level) && begun_release(level) > DROP_IN_DATA_VERSION { pack = newer_content() }
+        if read_level(world_dir) is .Some(level) && begun_in(level) > DROP_IN_DATA_VERSION { pack = newer_content(begun_in(level)) }
     }
     let light_props = mc_world.LightProps.new()
     light_props.add_mods(pack.blocks)
@@ -495,8 +493,7 @@ pub fn WorldHost.load_or_generate(
     let init_world_age: i64 = 0i64
     let init_day_time: i64 = 1000i64
     let init_day_count: i64 = 0i64
-    let low_ground = false
-    let world_release: i32 = DROP_IN_DATA_VERSION
+    let begun: i32 = DROP_IN_DATA_VERSION
     let effective_seed: i64 = seed.to_i64()
 
     let lpath: str = level_dat_path(world_dir)
@@ -505,8 +502,7 @@ pub fn WorldHost.load_or_generate(
     }
     if has_ld {
         if read_level(world_dir) is .Some(level) {
-            low_ground = begun_low(level)
-            world_release = begun_release(level)
+            begun = begun_in(level)
             let parsed_ld = try mc_world.level_info(level)
             if parsed_ld is .Ok(info) {
                 spawn_block_x = info.spawn_x
@@ -707,7 +703,7 @@ pub fn WorldHost.load_or_generate(
             }
         }
 
-        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of(), books.pack.blocks)
         let stored_light: bool = has_stored_light(from_disk, disk_nbt.view_of())
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
@@ -801,8 +797,7 @@ pub fn WorldHost.load_or_generate(
         mods: ModRuntimeHost.empty(),
         pack: ModPack.empty(),
         plugins: PluginHost.empty(),
-        low_ground,
-        world_release,
+        begun_in: begun,
         world_read_only: false,
         playerdata_dir: "",
         save_players_requested: false,
@@ -934,7 +929,7 @@ pub fn WorldHost.ensure_chunk_loaded(
         },
     }
 
-    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of(), host.books.pack.blocks)
 
     // Insert chunk into existing RegionBucket or create a new RegionBucket dynamically.
     let bucket_opt = host.regions.share_bucket(rp)
@@ -1390,7 +1385,7 @@ pub fn WorldHost.save_dirty_chunks(
                     }
                     // Generated ground has chests, beds and bells with no record yet.
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.block_entity_cells(cp)
+                        r.block_entity_cells(cp, host.books.pack.blocks)
                     }
                     bucket.release()
                     let hm_longs: Vec<u64> = hm_opt ?? []
@@ -1414,7 +1409,7 @@ pub fn WorldHost.save_dirty_chunks(
                         r.encode_chunk_anvil_nbt(cp, last_update, host.books.pack.blocks)
                     }
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.block_entity_cells(cp)
+                        r.block_entity_cells(cp, host.books.pack.blocks)
                     }
                     bucket.release()
                     let .Some(root) = root_opt else {

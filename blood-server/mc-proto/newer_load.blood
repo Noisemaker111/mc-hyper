@@ -11,9 +11,7 @@ priv fn small(text: str) -> u64 {
     }
 }
 
-/// The releases that renamed the chain `iron_chain` (1.21.9), and that turned a standing sign, a hanging sign and
-/// a banner to face south by default (26.1).
-const CHAIN_RENAMED_SINCE: i32 = 4554
+/// The release that turned a standing sign, a hanging sign and a banner to face south by default (26.1).
 const TURNED_SOUTH_SINCE: i32 = 4786
 
 /// A block as `/setblock` or `/fill` writes it, with the turn its release gives it when the words name none. The
@@ -31,16 +29,20 @@ priv fn turned(spec: str, release: i32) -> str {
     "$name[rotation=$turn$others${spec[data_at..spec.len()]}"
 }
 
-/// A command for a folder of a release newer than 1.21.1, in 1.21.1's words.
+/// A command, in today's words, for a folder of a release newer than 1.21.1.
 ///
 /// @derived net/minecraft/util/datafix/DataFixers.addFixers
-pub fn newer_command(release: i32, mut words: Vec<str>) {
-    if release <= DROP_IN_DATA_VERSION { return }
+pub fn turned_line(line: str, release: i32) -> str {
+    if release <= DROP_IN_DATA_VERSION { return line.clone() }
+    let words: Vec<str> = []
+    for one in split_outside(line, ' ') { if !one.is_empty() { words.push(one.clone()) } }
+    if words.is_empty() { return line.clone() }
     let block_at: u64 = if words[0u64] == "setblock" { 4u64 } else if words[0u64] == "fill" { 7u64 } else { words.len() }
-    if block_at < words.len() { words[block_at] = turned(words[block_at].clone(), release) }
-    if release >= CHAIN_RENAMED_SINCE {
-        for i in 0..words.len() { words[i] = words[i].replace("iron_chain", "chain") }
-    }
+    if block_at >= words.len() { return line.clone() }
+    words[block_at] = turned(words[block_at].clone(), release)
+    let out: str = ""
+    for one in words.view_of() { out.push("${if out.is_empty() { "" } else { " " }}$one") }
+    out
 }
 
 /// Every state's properties, the last one changing fastest.
@@ -63,8 +65,14 @@ priv fn states_of(written: str) -> Vec<str> {
 }
 
 /// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
-pub fn newer_content() -> PackContent {
+pub fn newer_content(release: i32) -> PackContent {
     let out = PackContent {}
+    out.blocks.release = release
+    let tiles: Map<str, u8> = Map.new()
+    for row in mc_world.NEWER_BLOCK_ENTITY_OF.split(" ") {
+        let part = row.split(":")
+        tiles.insert(part[0u64].clone(), small(part[1u64]).to_u8())
+    }
     let first: u64 = worldgen.VANILLA_1211_STATE_COUNT
     for row in NEWER_BLOCKS.split(" ") {
         let part = row.split(":")
@@ -72,7 +80,7 @@ pub fn newer_content() -> PackContent {
         let count: u64 = states.len()
         let light: u64 = small(part[2u64]) | (small(part[3u64]) << 4u64)
         for _ in 0u64..count { out.blocks.light.push(light) }
-        out.blocks.blocks.push(mc_world.ModBlock { name: "minecraft:${part[0u64]}", first: first.to_u16(), plain: small(part[1u64]), states: move states })
+        out.blocks.blocks.push(mc_world.ModBlock { name: "minecraft:${part[0u64]}", first: first.to_u16(), plain: small(part[1u64]), states: move states, tile: tiles.lookup(part[0u64]) ?? mc_world.NO_BLOCK_ENTITY })
         first += count
     }
     for row in NEWER_ITEMS.split("|") {

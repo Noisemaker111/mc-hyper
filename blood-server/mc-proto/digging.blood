@@ -1,0 +1,234 @@
+/// Digging: how fast a player digs a block, the cracks everyone else sees meanwhile, and when it breaks.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode
+namespace mc_proto
+
+/// @derived net/minecraft/network/protocol/game/GamePacketTypes.CLIENTBOUND_BLOCK_DESTRUCTION
+pub const S2C_BLOCK_DESTRUCTION: i32 = 0x06
+
+/// How hard a state is; below 0 when nothing digs it.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getDestroySpeed
+pub fn block_hardness(mods: ModFacts, state: u16) -> f32 { if mods.of(state) is .Some(f) { f.hardness } else { hardness_1211(state) } }
+
+/// How fast `item` digs `state`, and whether the state drops for it. A mod's block says which of the
+/// game's kinds of tool it wants and the least of them; the tool's own speed is what it digs stone,
+/// logs or dirt at.
+///
+/// @derived net/minecraft/world/item/component/Tool.getMiningSpeed
+priv fn digs(mods: ModFacts, state: u16, item: i32) -> (f32, bool) {
+    let .Some(f) = mods.of(state) else { return digs_1211(state, item) }
+    let like: str = match f.tool {
+        1u8 => "minecraft:stone",
+        2u8 => "minecraft:oak_log",
+        3u8 => "minecraft:dirt",
+        _ => return (1.0f32, f.tier == 0u8),
+    }
+    let (speed, _) = digs_1211(worldgen.block_default_state_1211(like) ?? mc_world.AIR_STATE, item)
+    // What a pickaxe of each tier is the first to dig: stone, iron ore, diamond ore, obsidian.
+    let firsts: [str; 4] = ["minecraft:stone", "minecraft:iron_ore", "minecraft:diamond_ore", "minecraft:obsidian"]
+    let name: str = item_name_1211(item)
+    let right: bool = speed > 1.0f32 && !name.ends_with("_sword")
+    let made: str = if name.contains("_") { name[0u64..name.find("_") catch { NotFound => 0u64 }].clone() } else { "" }
+    let pick: i32 = item_id_1211("${made}_pickaxe") ?? 0
+    let able: bool = f.tier == 0u8 || right && digs_1211(worldgen.block_default_state_1211(firsts[std.num.min(f.tier.to_u64(), 4u64) - 1u64]) ?? mc_world.AIR_STATE, pick).1
+    (if right { speed } else { 1.0f32 }, able)
+}
+
+/// Whether `state` drops for `item`.
+///
+/// @derived net/minecraft/world/entity/player/Player.hasCorrectToolForDrops
+pub fn can_harvest_block(mods: ModFacts, state: u16, item: i32) -> bool { digs(mods, state, item).1 }
+
+/// How much of `state` the player digs away in a tick, 1 being all of it.
+///
+/// @derived net/minecraft/world/entity/player/Player.getDestroySpeed
+priv fn dig_step(host: WorldHost, conn: ConnState, state: u16) -> f32 {
+    let hard: f32 = block_hardness(host.books.pack.facts, state)
+    if hard < 0.0f32 { return 0.0f32 }
+    let held: ItemStack = held_stack(conn)
+    let (speed, able) = digs(host.books.pack.facts, state, held.item_id)
+    if speed > 1.0f32 && enchantment_name_to_id("efficiency") is .Some(id) {
+        let level: i32 = enchant_level(held.data, id)
+        if level > 0 { speed += (level * level + 1).to_f32() }
+    }
+    let fast: i32 = std.num.max(effect_level(conn, EFFECT_HASTE), effect_level(conn, EFFECT_CONDUIT_POWER))
+    if fast > 0 { speed *= 1.0f32 + fast.to_f32() * 0.2f32 }
+    match effect_level(conn, EFFECT_MINING_FATIGUE) {
+        0 => {},
+        1 => { speed *= 0.3f32 },
+        2 => { speed *= 0.09f32 },
+        3 => { speed *= 0.0027f32 },
+        _ => { speed *= 0.00081f32 },
+    }
+    if eyes_in_water(host, conn, conn.y + (if conn.sneaking { 1.27 } else { 1.62 })) {
+        let helmet: ItemStack = conn.armor[0u64]
+        let used: bool = !helmet.is_empty() && enchantment_name_to_id("aqua_affinity") is .Some(id) && enchant_level(helmet.data, id) > 0
+        if !used { speed *= 0.2f32 }
+    }
+    if !conn.on_ground { speed /= 5.0f32 }
+    if hard == 0.0f32 { return 1.0f32 }
+    speed / hard / (if able { 30.0f32 } else { 100.0f32 })
+}
+
+/// Shows the cracks of a block to everyone near it but the one who digs; `stage` -1 takes them away.
+///
+/// @derived net/minecraft/server/level/ServerLevel.destroyBlockProgress
+priv fn show_cracks(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, stage: i32) {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, slots[idx].conn.entity_id)
+    out.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+    out.push_byte((stage & 255).to_u8())
+    let pkt = std.bytes.Bytes.into_vec(move out)
+    let dim: u8 = slots[idx].conn.dimension
+    for i in 0u64..slots.len() {
+        if i == idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { continue }
+        let dx: f64 = pos.x.to_f64() - slots[i].conn.x
+        let dy: f64 = pos.y.to_f64() - slots[i].conn.y
+        let dz: f64 = pos.z.to_f64() - slots[i].conn.z
+        if dx * dx + dy * dy + dz * dz < 1024.0 { send_packet(mut slots[i].conn, S2C_BLOCK_DESTRUCTION, pkt.view_of()) }
+    }
+}
+
+/// How far the block at `pos` is dug since tick `since`; new cracks are shown.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.incrementDestroyProgress
+priv fn dig_further(mut slots: Vec<SessionSlot>, idx: u64, host: WorldHost, state: u16, pos: mc_world.BlockPos, since: i64) -> f32 {
+    let far: f32 = dig_step(host, slots[idx].conn, state) * (slots[idx].conn.lived - since + 1i64).to_f32()
+    let stage: i32 = (far * 10.0f32).to_i32()
+    if stage != slots[idx].conn.dig_shown {
+        show_cracks(mut slots, idx, pos, stage)
+        slots[idx].conn.dig_shown = stage
+    }
+    far
+}
+
+/// A tick of every player's digging. A block let go of too soon breaks here, once it would have.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.tick
+pub fn step_digging(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    for idx in 0u64..slots.len() {
+        if !slots[idx].active || slots[idx].conn.phase != ConnPhase.Play { continue }
+        let dim: u8 = slots[idx].conn.dimension
+        if slots[idx].conn.dig_owed is .Some(pos) {
+            let state: u16 = host.get_block_in_dim(dim, pos) catch { _ => mc_world.AIR_STATE }
+            if mc_world.is_air_state(state) {
+                slots[idx].conn.dig_owed = .None
+            } else if dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_owed_since) >= 1.0f32 {
+                slots[idx].conn.dig_owed = .None
+                dig_out(mut slots, idx, pos, NO_SEQUENCE, mut host)
+            }
+        } else if slots[idx].conn.dig_active {
+            let pos: mc_world.BlockPos = slots[idx].conn.dig_pos
+            let state: u16 = host.get_block_in_dim(dim, pos) catch { _ => mc_world.AIR_STATE }
+            if mc_world.is_air_state(state) {
+                show_cracks(mut slots, idx, pos, -1)
+                slots[idx].conn.dig_shown = -1
+                slots[idx].conn.dig_active = false
+            } else {
+                let _ = dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_start_tick)
+            }
+        }
+    }
+}
+
+/// Breaks the block, unless what is in a creative hand is a weapon or the player may only look.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.destroyBlock
+priv fn dig_out(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequence: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let mode: i32 = slots[idx].conn.game_mode
+    let held: ItemStack = held_stack(slots[idx].conn)
+    let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
+    if mode > 1 || mode == 1 && (name.ends_with("_sword") || name == "trident" || name == "mace" || name == "debug_stick") {
+        reject_block_change(mut slots, idx, pos, sequence, host)
+        return
+    }
+    complete_block_break(mut slots, idx, pos, sequence, if mode == 1 { 0 } else { held.item_id }, mode == 0, mut host)
+}
+
+/// The left button went down on a block: a creative player or a soft block breaks it there and then.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.handleBlockBreakAction
+fn start_dig(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequence: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let mode: i32 = slots[idx].conn.game_mode
+    if !is_within_reach(slots[idx].conn.x, slots[idx].conn.y, slots[idx].conn.z, pos, mode) || mode > 1 {
+        reject_block_change(mut slots, idx, pos, sequence, host)
+        return
+    }
+    let .Ok(state) = try host.get_block_in_dim(slots[idx].conn.dimension, pos) else {
+        acknowledge(mut slots[idx].conn, sequence)
+        return
+    }
+    if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, idx, 0i32, pos, slots[idx].conn.clicked_face) & PLUGIN_DENY_BLOCK) != 0i32 {
+        reject_block_change(mut slots, idx, pos, sequence, host)
+        return
+    }
+    if mode == 1 {
+        dig_out(mut slots, idx, pos, sequence, mut host)
+        return
+    }
+    slots[idx].conn.dig_start_tick = slots[idx].conn.lived
+    let air: bool = mc_world.is_air_state(state)
+    let far: f32 = if air { 1.0f32 } else { dig_step(host, slots[idx].conn, state) }
+    if !air && far >= 1.0f32 {
+        dig_out(mut slots, idx, pos, sequence, mut host)
+        return
+    }
+    if slots[idx].conn.dig_active {
+        let last: mc_world.BlockPos = slots[idx].conn.dig_pos
+        reject_block_change(mut slots, idx, last, NO_SEQUENCE, host)
+    }
+    slots[idx].conn.dig_active = true
+    slots[idx].conn.dig_pos = pos
+    slots[idx].conn.dig_shown = (far * 10.0f32).to_i32()
+    show_cracks(mut slots, idx, pos, slots[idx].conn.dig_shown)
+    acknowledge(mut slots[idx].conn, sequence)
+}
+
+/// The client says the block is through. It is, from seven tenths of the way; before that it breaks
+/// when it would have.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.handleBlockBreakAction
+fn finish_dig(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequence: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !is_within_reach(slots[idx].conn.x, slots[idx].conn.y, slots[idx].conn.z, pos, slots[idx].conn.game_mode) {
+        reject_block_change(mut slots, idx, pos, sequence, host)
+        return
+    }
+    let state: u16 = host.get_block_in_dim(slots[idx].conn.dimension, pos) catch { _ => mc_world.AIR_STATE }
+    if pos == slots[idx].conn.dig_pos && !mc_world.is_air_state(state) {
+        let since: i64 = slots[idx].conn.dig_start_tick
+        if dig_step(host, slots[idx].conn, state) * (slots[idx].conn.lived - since + 1i64).to_f32() >= 0.7f32 {
+            slots[idx].conn.dig_active = false
+            show_cracks(mut slots, idx, pos, -1)
+            dig_out(mut slots, idx, pos, sequence, mut host)
+            return
+        }
+        if slots[idx].conn.dig_owed.is_none() {
+            slots[idx].conn.dig_active = false
+            slots[idx].conn.dig_owed = .Some(pos)
+            slots[idx].conn.dig_owed_since = since
+        }
+    }
+    acknowledge(mut slots[idx].conn, sequence)
+}
+
+/// The button came up again before the block broke.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.handleBlockBreakAction
+fn stop_dig(mut slots: Vec<SessionSlot>, idx: u64, sequence: i32) {
+    slots[idx].conn.dig_active = false
+    show_cracks(mut slots, idx, slots[idx].conn.dig_pos, -1)
+    acknowledge(mut slots[idx].conn, sequence)
+}
+
+/// For a change the client did not ask for, which it is not told it was right about.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.ackBlockChangesUpTo
+pub const NO_SEQUENCE: i32 = -1
+
+/// @derived net/minecraft/network/protocol/game/ClientboundBlockChangedAckPacket
+fn acknowledge(mut conn: ConnState, sequence: i32) {
+    if sequence == NO_SEQUENCE { return }
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+}
