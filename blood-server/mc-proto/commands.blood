@@ -329,6 +329,8 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 let shaped: u32 = shaped_by_neighbors(mut host, pos, state)
                 // What has nothing to hold it is put there all the same.
                 if mc_world.is_air_state(shaped) || mc_world.is_fluid_state(shaped) { shaped = state }
+                // What the command writes out stays as written, whatever its neighbours would make of it.
+                shaped = as_written(host.books.pack.blocks, shaped, block)
                 // Before 1.13 two chests side by side were one, however they were put there.
                 if host.begun_in < NAMED_SINCE && is_pairing_chest(shaped) {
                     shaped = chest_placement(host, dim, pos, shaped)
@@ -802,4 +804,20 @@ pub fn deliver_plugin_messages(messages: [PluginMessage], mut slots: Vec<Session
         }
     }
     console
+}
+
+/// `state` with the properties `spec` writes out put back into it.
+///
+/// @derived net/minecraft/commands/arguments/blocks/BlockInput.place
+priv fn as_written(names: mc_world.ModBlocks, state: u32, spec: str) -> u32 {
+    let cut: u64 = spec.find("[") catch { NotFound => return state }
+    let end: u64 = spec.find("]") catch { NotFound => return state }
+    let name: str = names.name_of(state)
+    let meant: str = spec[0u64..cut].trim().clone()
+    if cut + 1u64 >= end || name != meant && name != "minecraft:$meant" { return state }
+    let props = names.props_of(state)
+    for written in mc_world.listed_props(spec[cut + 1u64..end].clone()).view_of() {
+        for i in 0u64..props.len() { if props[i].key == written.key { props[i].value = written.value.clone() } }
+    }
+    names.state_named(name, props.view_of()) ?? state
 }
