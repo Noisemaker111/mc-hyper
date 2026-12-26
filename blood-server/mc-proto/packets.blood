@@ -97,6 +97,7 @@ pub const WINDOW_TYPE_SMOKER: i32 = 22
 
 // Exact 1.21.1 minecraft:data_component_type protocol IDs
 pub const DATA_COMPONENT_CUSTOM_NAME: i32 = 5
+pub const DATA_COMPONENT_LORE: i32 = 7
 pub const DATA_COMPONENT_ENCHANTMENTS: i32 = 9
 pub const DATA_COMPONENT_STORED_ENCHANTMENTS: i32 = 23
 
@@ -891,6 +892,16 @@ pub struct ItemEnchantment {
     pub level: i32
 }
 
+/// The four-byte count before an array's or a list's elements.
+///
+/// @derived net/minecraft/nbt/ListTag$1.load
+priv fn read_array_count(buf: [u8], pos: u64) -> (u64, u64) fails { WireError } {
+    if pos + 4u64 > buf.len() { fail WireError.Truncated }
+    let count: u64 = (buf[pos].to_u64() << 24u64) | (buf[pos + 1u64].to_u64() << 16u64) | (buf[pos + 2u64].to_u64() << 8u64) | buf[pos + 3u64].to_u64()
+    if count > 2147483647u64 { fail WireError.InvalidData }
+    (count, pos + 4u64)
+}
+
 pub fn skip_anon_nbt_tag(buf: [u8], pos: u64, tag_id: u8) -> u64 fails { WireError } {
     if tag_id == 0u8 { return pos }
     if tag_id == 1u8 {
@@ -913,6 +924,22 @@ pub fn skip_anon_nbt_tag(buf: [u8], pos: u64, tag_id: u8) -> u64 fails { WireErr
         let (slen, p1) = read_u16_be(buf, pos)?
         if p1 + slen.to_u64() > buf.len() { fail WireError.Truncated }
         return p1 + slen.to_u64()
+    }
+    // Byte, int and long arrays: a count, then that many of one, four or eight bytes.
+    if tag_id == 7u8 || tag_id == 11u8 || tag_id == 12u8 {
+        let (count, start) = read_array_count(buf, pos)?
+        let width: u64 = if tag_id == 7u8 { 1u64 } else if tag_id == 11u8 { 4u64 } else { 8u64 }
+        if count > (buf.len() - start) / width { fail WireError.Truncated }
+        return start + count * width
+    }
+    if tag_id == 9u8 {
+        let (each, after) = read_u8(buf, pos)?
+        let (count, start) = read_array_count(buf, after)?
+        // Every element takes a byte at least, so a longer count is cut short.
+        if count > buf.len() - start || (each == 0u8 && count > 0u64) { fail WireError.Truncated }
+        let p: u64 = start
+        for _ in 0u64..count { p = skip_anon_nbt_tag(buf, p, each)? }
+        return p
     }
     if tag_id == 10u8 {
         let p: u64 = pos

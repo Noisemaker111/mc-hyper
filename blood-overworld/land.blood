@@ -19,6 +19,17 @@ pub const FLOOR_BEFORE: u64 = 4
 /// @derived net/minecraft/world/level/levelgen/Heightmap$Types
 pub const SURFACE_BEFORE: u64 = 5
 
+/// The worlds land can be of.
+///
+/// @derived net/minecraft/world/level/dimension/LevelStem.OVERWORLD
+pub const OVERWORLD: u64 = 0
+
+/// @derived net/minecraft/world/level/dimension/LevelStem.NETHER
+pub const NETHER: u64 = 1
+
+/// @derived net/minecraft/world/level/dimension/LevelStem.END
+pub const END: u64 = 2
+
 /// How many unfinished chunks are kept before all are let go and made again when asked for.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.processUnloads
@@ -103,8 +114,15 @@ pub struct Proto {
 /// One world's land.
 pub struct Land {
     pub seed: i64
+    /// Which world it is, and its lowest and highest block.
+    pub world: u64
+    low: i32
+    high: i32
     pub climate: Climate
     pub ground: Ground
+    /// The ground of the Nether or of the End, when it is one of those.
+    nether: Vec<NetherGround>
+    end: Vec<EndGround>
     pub protos: Vec<Proto>
     /// Chunks handed out and let go since the last clearing.
     gone: Vec<i64>
@@ -113,6 +131,8 @@ pub struct Land {
     searched: Vec<i64>
     /// The bare heights of chunks structures asked about, a window of 32 x 32.
     height_keys: Vec<i64>
+    /// The chunk of the Nether or the End whose bare ground is at hand.
+    bare_of: i64
     known_heights: Vec<i32>
     joints: Joints
     /// The sets of blocks each state is in, two words a state.
@@ -150,25 +170,39 @@ pub fn Land.take_made(mut l: Land) -> i32 {
 }
 
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.<init>
-pub fn Land.new(seed: i64) -> Land {
-    let kinds: Vec<u64> = Vec.with_capacity<u64>(STATES * 2u64)
+pub fn Land.new(seed: i64) -> Land { Land.of_world(seed, OVERWORLD) }
+
+/// The land of any of the three worlds.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.<init>
+pub fn Land.of_world(seed: i64, world: u64) -> Land {
+    let kinds: Vec<u64> = Vec.with_capacity<u64>(STATES * 3u64)
     for i in 0u64..STATE_RUNS.len() / 2u64 {
         let of: u64 = STATE_RUNS[i * 2u64 + 1u64].to_u64()
         for _ in 0u16..STATE_RUNS[i * 2u64] {
-            kinds.push(STATE_KINDS[of * 2u64])
-            kinds.push(STATE_KINDS[of * 2u64 + 1u64])
+            for word in 0u64..3u64 { kinds.push(STATE_KINDS[of * 3u64 + word]) }
         }
     }
     let picks: Vec<PickNoise> = []
     for i in 0u64..PICK_OCTAVES.len() { picks.push(PickNoise.new(2345i64, PICK_OCTAVES[i])) }
+    let nether: Vec<NetherGround> = []
+    let end: Vec<EndGround> = []
+    if world == NETHER { nether.push(NetherGround.new(seed)) }
+    if world == END { end.push(EndGround.new(seed)) }
     Land {
         seed,
+        world,
+        low: if world == OVERWORLD { -64 } else { 0 },
+        high: if world == OVERWORLD { 319 } else { 255 },
+        nether: move nether,
+        end: move end,
         climate: Climate.new(seed),
         ground: Ground.new(seed),
         protos: [],
         gone: [],
         starts: [],
         searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
+        bare_of: 9223372036854775807i64,
         height_keys: Vec.filled<i64>(1024u64, 9223372036854775807i64),
         known_heights: Vec.filled<i32>(262144u64, 0),
         joints: Joints.new(),
@@ -197,7 +231,7 @@ fn chunk_key(cx: i32, cz: i32) -> i64 { (cx.to_i64() << 32) | (cz.to_i64() & 0xf
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
 @inline(always)
-pub fn Land.is(l: Land, state: u16, set: u64) -> bool { (l.kinds[state.to_u64() * 2u64 + (set >> 6u32)] >> (set & 63u64).to_u32()) & 1u64 == 1u64 }
+pub fn Land.is(l: Land, state: u16, set: u64) -> bool { (l.kinds[state.to_u64() * 3u64 + (set >> 6u32)] >> (set & 63u64).to_u32()) & 1u64 == 1u64 }
 
 /// Whether a height map counts a block, given the sets it is in.
 ///
@@ -214,9 +248,9 @@ priv fn counts(map: u64, kinds: u64) -> bool {
 /// The next place at or under `y` a height map counts, plus one.
 ///
 /// @derived net/minecraft/world/level/levelgen/Heightmap.primeHeightmaps
-fn top_of(blocks: Vec<u16>, kinds: Vec<u64>, map: u64, at: u64, y: i32) -> i32 {
+fn top_of(blocks: Vec<u16>, kinds: Vec<u64>, map: u64, at: u64, y: i32, low: i32) -> i32 {
     let top: i32 = y
-    while top >= -64 && !counts(map, kinds[blocks[block_place(at, top)].to_u64() * 2u64]) { top -= 1 }
+    while top >= low && !counts(map, kinds[blocks[block_place(at, top)].to_u64() * 3u64]) { top -= 1 }
     top + 1
 }
 
@@ -235,6 +269,7 @@ priv fn Land.find(l: Land, cx: i32, cz: i32) -> Option<u64> {
 /// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateCarvers
 fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
     if l.find(cx, cz) is .Some(at) { return at }
+    if l.world != OVERWORLD { return l.other_ground(cx, cz) }
     l.search(cx, cz)
     let _ = l.make_room(cx, cz)
     let field = l.climate.field(cx, cz)
@@ -245,8 +280,8 @@ fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
     let maps: Vec<i32> = Vec.filled<i32>(1536u64, -64)
     for i in 0u64..256u64 {
         let top: i32 = l.ground.heights[i]
-        let blocking: i32 = top_of(l.ground.blocks, l.kinds, BLOCKING, i, top - 1)
-        let floor: i32 = top_of(l.ground.blocks, l.kinds, FLOOR, i, blocking - 1)
+        let blocking: i32 = top_of(l.ground.blocks, l.kinds, BLOCKING, i, top - 1, -64)
+        let floor: i32 = top_of(l.ground.blocks, l.kinds, FLOOR, i, blocking - 1, -64)
         maps[i] = floor
         maps[256u64 + i] = top
         maps[512u64 + i] = blocking
@@ -261,6 +296,41 @@ fn Land.ground_of(mut l: Land, cx: i32, cz: i32) -> u64 {
         }
     }
     l.protos.push(Proto { cx, cz, blocks: l.ground.blocks.clone(), maps, field, present, unsettled: l.ground.unsettled.clone(), ticks: [], asked: [], keepers: [], carts: [], dwellers: [], fittings: [], grown: false, given: false })
+    l.protos.len() - 1u64
+}
+
+/// `ground_of` for the Nether and the End.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateCarvers
+priv fn Land.other_ground(mut l: Land, cx: i32, cz: i32) -> u64 {
+    let field = BiomeField { x: cx * 4 - 1, z: cz * 4 - 1, cells: Vec.filled<u8>(3456u64, 0u8) }
+    let blocks: Vec<u16> = Vec.filled<u16>(98304u64, 0u16)
+    let unsettled: Vec<u32> = []
+    l.search(cx, cz)
+    let roomy = l.make_room(cx, cz)
+    l.bare_of = 9223372036854775807i64
+    // These worlds begin at y 0, 64 layers up from where the overworld does, and their biomes are the same all the way up.
+    if l.world == NETHER {
+        l.nether[0].fill(cx, cz, l.ground.room.view_of()[0u64..if roomy { 98304u64 } else { 0u64 }])
+        l.ground.roomy = false
+        l.nether[0].build_surface()
+        l.nether[0].carve()
+        for i in 0u64..32768u64 { blocks[16384u64 + i] = l.nether[0].blocks[i] }
+        for i in 0u64..3456u64 { field.cells[i] = l.nether[0].biomes[i % 36u64] }
+        for i in 0u64..l.nether[0].unsettled.len() { unsettled.push(l.nether[0].unsettled[i] + 16384u32) }
+    } else {
+        l.end[0].fill(cx, cz)
+        for i in 0u64..32768u64 { blocks[16384u64 + i] = l.end[0].blocks[i] }
+        let round: [u8; 9] = [0u8; 9]
+        for i in 0i32..9 { round[i.to_i64().to_u64()] = l.end[0].biome_at(cx + i % 3 - 1, cz + i / 3 - 1) }
+        for i in 0u64..3456u64 { field.cells[i] = round[(i / 6u64 % 6u64 + 3u64) / 4u64 * 3u64 + (i % 6u64 + 3u64) / 4u64] }
+    }
+    let present: u64 = 0u64
+    for z in 1u64..5u64 { for x in 1u64..5u64 { present |= 1u64 << field.cells[z * 6u64 + x].to_u32() } }
+    let maps: Vec<i32> = Vec.with_capacity<i32>(1536u64)
+    let order: [u64; 6] = [FLOOR, SURFACE, BLOCKING, BLOCKING + 1u64, FLOOR, SURFACE]
+    for m in 0u64..6u64 { for i in 0u64..256u64 { maps.push(top_of(blocks, l.kinds, order[m], i, 127, 0)) } }
+    l.protos.push(Proto { cx, cz, blocks: move blocks, maps: move maps, field: move field, present, unsettled: move unsettled, ticks: [], asked: [], keepers: [], carts: [], dwellers: [], fittings: [], grown: false, given: false })
     l.protos.len() - 1u64
 }
 
@@ -349,7 +419,7 @@ fn column_of(x: i32, z: i32) -> u64 { ((z & 15) * 16 + (x & 15)).to_i64().to_u64
 /// @derived net/minecraft/server/level/WorldGenRegion.getBlockState
 @inline(always)
 pub fn Land.block(l: Land, x: i32, y: i32, z: i32) -> u16 {
-    if y < -64 || y > 319 { return VOID_AIR }
+    if y < l.low || y > l.high { return VOID_AIR }
     let .Some(s) = l.spot(x, z) else { return VOID_AIR }
     l.protos[s].blocks[block_place(column_of(x, z), y)]
 }
@@ -363,8 +433,42 @@ pub fn Land.has(l: Land, x: i32, y: i32, z: i32, set: u64) -> bool { l.is(l.bloc
 /// @derived net/minecraft/server/level/WorldGenRegion.getHeight
 @inline(always)
 pub fn Land.height(l: Land, map: u64, x: i32, z: i32) -> i32 {
-    let .Some(s) = l.spot(x, z) else { return -64 }
+    let .Some(s) = l.spot(x, z) else { return l.low }
     l.protos[s].maps[map * 256u64 + column_of(x, z)]
+}
+
+/// The biomes of a chunk of the Nether or the End, one for each 4 x 4 columns, `z` then `x`.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.fillBiomesFromNoise
+pub fn Land.column_biomes(l: Land, cx: i32, cz: i32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0i32..16 { out[i.to_i64().to_u64()] = if l.world == NETHER { l.nether[0].biome_at(cx * 4 + i % 4, cz * 4 + i / 4) } else { l.end[0].biome_at(cx, cz) } }
+    out
+}
+
+/// The nearest place with a biome of this world, looked for as far as the game does.
+///
+/// @derived net/minecraft/world/level/biome/BiomeSource.findClosestBiome3d
+/// @derived net/minecraft/core/BlockPos.spiralAround
+pub fn Land.locate_biome(mut l: Land, name: str, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    if l.world == OVERWORLD { return l.climate.locate(name, x, y, z) }
+    let names = if l.world == NETHER { NETHER_BIOMES } else { END_BIOMES }
+    let want: u64 = for i in 0u64..names.len() { if names[i] == name { break i } } else { return .None }
+    let east: [i32; 4] = [1, 0, -1, 0]
+    let south: [i32; 4] = [0, 1, 0, -1]
+    let (px, pz): (i32, i32) = (0, 0)
+    for leg in 0u64..=800u64 {
+        for step in 0u64..=leg / 2u64 {
+            let (bx, bz): (i32, i32) = (x + px * 32, z + pz * 32)
+            let here: u8 = if l.world == NETHER { l.nether[0].biome_at(bx >> 2, bz >> 2) } else { l.end[0].biome_at(bx >> 4, bz >> 4) }
+            if here.to_u64() == want { return .Some((bx, y, bz)) }
+            // The last leg stops one short.
+            if leg == 800u64 && step + 1u64 == 400u64 { return .None }
+            px += east[leg % 4u64]
+            pz += south[leg % 4u64]
+        }
+    }
+    .None
 }
 
 /// The biome of a block, as a place in `BIOME_NAMES`.
@@ -382,19 +486,19 @@ pub fn Land.biome(l: Land, x: i32, y: i32, z: i32) -> u8 {
 /// @derived net/minecraft/world/level/levelgen/Heightmap.update
 pub fn Land.put(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
     let .Some(s) = l.spot(x, z) else { return }
-    if y < -64 || y > 319 { return }
+    if y < l.low || y > l.high { return }
     let column = column_of(x, z)
     let place = block_place(column, y)
     let old: u16 = l.protos[s].blocks[place]
     l.protos[s].blocks[place] = state
-    let kinds: u64 = l.kinds[state.to_u64() * 2u64]
+    let kinds: u64 = l.kinds[state.to_u64() * 3u64]
     for map in 0u64..4u64 {
         let top: i32 = l.protos[s].maps[map * 256u64 + column]
         if y <= top - 2 { continue }
         if counts(map, kinds) {
             if y >= top { l.protos[s].maps[map * 256u64 + column] = y + 1 }
         } else if y == top - 1 {
-            let lower = top_of(l.protos[s].blocks, l.kinds, map, column, y - 1)
+            let lower = top_of(l.protos[s].blocks, l.kinds, map, column, y - 1, l.low)
             l.protos[s].maps[map * 256u64 + column] = lower
         }
     }
@@ -425,7 +529,7 @@ pub fn Land.put_safe(mut l: Land, x: i32, y: i32, z: i32, state: u16) {
 /// @derived net/minecraft/world/level/chunk/ProtoChunk.markPosForPostprocessing
 pub fn Land.settle(mut l: Land, x: i32, y: i32, z: i32) {
     let .Some(s) = l.spot(x, z) else { return }
-    if y < -64 || y > 319 { return }
+    if y < l.low || y > l.high { return }
     l.protos[s].unsettled.push(block_place(column_of(x, z), y).to_u32())
 }
 
@@ -454,7 +558,7 @@ pub fn Land.look_again(mut l: Land, x: i32, y: i32, z: i32, state: u16) { l.ask(
 /// @derived net/minecraft/world/ticks/ProtoChunkTicks.schedule
 priv fn Land.ask(mut l: Land, x: i32, y: i32, z: i32, fluid: bool, state: u16) {
     let .Some(s) = l.spot(x, z) else { return }
-    if y < -64 || y > 319 { return }
+    if y < l.low || y > l.high { return }
     let place = block_place(column_of(x, z), y)
     let bit: u64 = if fluid { place + 98304u64 } else { place }
     if l.protos[s].asked.len() == 0u64 { l.protos[s].asked = Vec.filled<u64>(3072u64, 0u64) }
