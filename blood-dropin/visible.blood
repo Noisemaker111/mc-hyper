@@ -1,0 +1,47 @@
+/// Which entities cannot be on screen: every entity's box against the camera's six planes in one call a frame.
+namespace dropin
+
+/// One bit a row, 16 rows to an int of `out`: set when the row's box, made `grow` wider on every side, lies wholly behind one of `planes`
+/// (four numbers each: a x + b y + c z + d is negative behind it, about the camera at `cx`, `cy`, `cz`). `boxes` is laid out as in near.blood.
+/// An empty row (NaN) and an endless box are never set. Answers how many blocks it looked at.
+/// @derived net/minecraft/client/renderer/culling/Frustum.cubeInFrustum
+/// @derived org/joml/FrustumIntersection.testAab
+pub fn hidden_boxes(boxes: [f64], planes: [f64], cx: f64, cy: f64, cz: f64, grow: f64, mut out: [i32]) -> i64 {
+    let blocks: u64 = boxes.len() / 96
+    // for each plane: the columns of the corner furthest in front of it, and how far behind the world's origin that corner may be
+    let from: [u64; 18] = [0; 18]
+    let least: [f64; 6] = [0.0; 6]
+    for p in 0u64..6u64 {
+        let reach: f64 = 0.0
+        for k in 0u64..3u64 {
+            let n = planes[p * 4 + k]
+            from[p * 3 + k] = if n < 0.0 { k * 16 } else { k * 16 + 48 }
+            reach += if n < 0.0 { 0.0 - n } else { n }
+        }
+        least[p] = planes[p * 4] * cx + planes[p * 4 + 1] * cy + planes[p * 4 + 2] * cz - planes[p * 4 + 3] - reach * grow
+    }
+    let b: u64 = 0
+    while b < blocks {
+        let hidden: u64 = 0
+        let j: u64 = 0
+        while j < 16 {
+            let at = b * 96 + j
+            let low = std.simd.f64x4.load_slice(boxes, at)
+            let there: u64 = std.simd.boolx4.bitmask(low <= low).to_u64() // rows fill from the front, and most blocks are one short row
+            let behind: u64 = 0
+            let p: u64 = 0
+            while p < 6 && behind != there {
+                let x = std.simd.f64x4.load_slice(boxes, at + from[p * 3]) * vs(planes[p * 4])
+                let y = std.simd.f64x4.load_slice(boxes, at + from[p * 3 + 1]) * vs(planes[p * 4 + 1])
+                let z = std.simd.f64x4.load_slice(boxes, at + from[p * 3 + 2]) * vs(planes[p * 4 + 2])
+                behind = behind | std.simd.boolx4.bitmask(x + y + z < vs(least[p])).to_u64()
+                p += 1
+            }
+            hidden = hidden | (behind << j)
+            j += 4
+        }
+        out[b] = hidden.to_i32()
+        b += 1
+    }
+    blocks.to_i64()
+}

@@ -25,7 +25,7 @@ public final class FleePatch extends FamilyPatch implements Opcodes {
 
     @Override public String id() { return Nears.FLEE.id(); }
 
-    @Override public int needs() { return Classes.RULES; }
+    @Override public long needs() { return Classes.RULES; }
 
     @Override public boolean leansOn(String name) { return SHAPES.containsKey(name); }
 

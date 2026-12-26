@@ -9,6 +9,8 @@ pub const CLIMATE: u64 = 16
 pub const WRITES: u64 = 32
 pub const RULES: u64 = 64
 pub const STREAMS: u64 = 128
+/// Bit 40, above the superclass's offset.
+pub const PLACES: u64 = 1099511627776
 
 /// `java/util/zip/`
 priv const T_JAVA_UTIL_ZIP: [u8; 14] = [106, 97, 118, 97, 47, 117, 116, 105, 108, 47, 122, 105, 112, 47]
@@ -63,6 +65,17 @@ priv fn ends(b: [u8], at: u64, text: [u8]) -> bool {
     true
 }
 
+/// Whether the UTF8 entry at `at`, a method's descriptor, ends its arguments with three ints and answers an int or an object.
+priv fn of_a_place(b: [u8], at: u64) -> bool {
+    let end: u64 = at + 2 + u2(b, at)
+    let i: u64 = at + 3
+    while i + 4 < end {
+        if b[i + 3] == 41 { return b[i] == 73 && b[i + 1] == 73 && b[i + 2] == 73 && (b[i + 4] == 73 || b[i + 4] == 76) }
+        i += 1
+    }
+    false
+}
+
 /// `(Lone/object/Type;)V`
 priv fn takes_one_object(b: [u8], at: u64) -> bool {
     let n: u64 = u2(b, at)
@@ -95,6 +108,7 @@ pub fn class_facts(b: [u8]) -> u64 {
             else if c == 110 { if utf(b, p + 1, T_NEXT, true) { next = true } }
             else if c == 102 { if utf(b, p + 1, T_FLAT_MAP, true) { flat_map = true } }
             else if c == 40 {
+                if of_a_place(b, p + 1) { flags = flags | PLACES }
                 if ends(b, p + 1, T_MAKES_RULE) { flags = flags | RULES }
                 if utf(b, p + 1, T_RETURNS_ITERABLE, true) { iterable = true }
                 else if utf(b, p + 1, T_TAKES_LONGS, false) || utf(b, p + 1, T_LONG_TO_LONG, false) { flags = flags | CLIMATE }

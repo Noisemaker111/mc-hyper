@@ -9,6 +9,7 @@ public abstract class Entity {
     public Object mchyper$near;
     public Object mchyper$look;
     public int mchyper$seatRow;
+    public boolean noCulling;
     public final net.minecraft.world.phys.Vec3 mchyper$collide(net.minecraft.world.phys.Vec3 v) { return null; }
     public net.minecraft.world.level.Level level() { return null; }
     public final net.minecraft.world.phys.AABB getBoundingBox() { return null; }
