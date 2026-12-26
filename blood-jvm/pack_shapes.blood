@@ -7,11 +7,44 @@ const SHAPE_CACHE: str = "net/minecraft/class_4970$$class_4971$$class_3752"
 const GAME_BLOCK: str = "net/minecraft/class_2248"
 const SHAPES: str = "net/minecraft/class_259"
 const IS_FULL: str = "method_9614"
+/// `Shapes.join`, `joinUnoptimized` and `joinIsNotEmpty`, and `VoxelShape.optimize`.
+const JOIN: str = "method_1072"
+const JOIN_ONLY: str = "method_1082"
+const JOIN_ANY: str = "method_1074"
+const OPTIMIZE: str = "method_1097"
+const ANY_SHAPE: str = "net/minecraft/class_265"
+const CELLS: str = "net/minecraft/class_244"
+const EVEN_SHAPE: str = "net/minecraft/class_249"
+const LISTED_SHAPE: str = "net/minecraft/class_245"
+const EVEN_PLANES: str = "net/minecraft/class_246"
+const PLANE_LIST: str = "it/unimi/dsi/fastutil/doubles/DoubleArrayList"
 const SHAPE_ARG: str = "(Lnet/minecraft/class_265;)Z"
 /// A level with nothing in it and the place 0 0 0: what a state is asked about with no world around it.
 const NOWHERE: str = "Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;"
 /// Shapes kept before starting afresh: more than any pack's blocks have, so only shapes made on the fly get here.
 const MOST_SHAPES: u64 = 16384u64
+
+/// What a class of the game's shapes is to the reader (`solid_of`).
+@derive(Copy)
+enum ShapeKind {
+    /// Not one it reads, or a mod has changed it.
+    Other
+    Listed
+    Even
+    Slice
+    Cells
+    Part
+    EvenPlanes
+    MovedPlanes
+    PlaneList
+    TwoLists
+}
+
+/// A class of the game's shapes, with the places of the fields its kind reads, in the order `shape_fields` names them.
+struct ShapeClass {
+    kind: ShapeKind
+    at: Vec<u64>
+}
 
 pub struct PackShapes {
     /// Whether a shape fills its block.
@@ -24,13 +57,25 @@ pub struct PackShapes {
     sturdy: Map<u32, u32>
     /// What is kept from collection for the above.
     held: Vec<u32>
+    /// Shapes that answer for every other shape like them, by `solid_mark`; mods make the same shape again for each state.
+    alike: Map<u64, Vec<Solid>>
+    /// The same shapes by object.
+    known: Set<u32>
+    classes: Map<u32, ShapeClass>
+    /// The game's own operators, each with what it says (`op_says`).
+    ops: Map<u32, u8>
+    /// The game's empty shape and its whole block.
+    ends: Vec<Solid>
 }
 
 /// @derived none
-pub fn PackShapes.none() -> PackShapes { PackShapes { full: Map.new(), large: Map.new(), faces: Map.new(), sturdy: Map.new(), held: [] } }
+pub fn PackShapes.none() -> PackShapes { PackShapes { full: Map.new(), large: Map.new(), faces: Map.new(), sturdy: Map.new(), held: [], alike: Map.new(), known: Set.new(), classes: Map.new(), ops: Map.new(), ends: [] } }
 
 /// @derived none
-priv fn shapes_answer(owner: str, name: str) -> bool { owner == SHAPE_CACHE && name == "<init>" || owner == GAME_BLOCK && name == IS_FULL }
+priv fn shapes_answer(owner: str, name: str) -> bool { owner == SHAPE_CACHE && name == "<init>" || owner == GAME_BLOCK && name == IS_FULL || owner == SHAPES && (name == JOIN || name == JOIN_ONLY || name == JOIN_ANY) || owner == ANY_SHAPE && name == OPTIMIZE }
+
+/// @derived none
+priv fn shape_owner(owner: str) -> bool { owner == SHAPE_CACHE || owner == GAME_BLOCK || owner == SHAPES || owner == ANY_SHAPE }
 
 /// Whether a mod's hook is called from this method.
 /// @derived JVMS §6.5 invokestatic, invokevirtual
@@ -40,7 +85,7 @@ priv fn calls_a_hook(c: LoadedClass, i: u64) -> bool {
     while pc < code.len() {
         if code[pc] >= 0xb6u8 && code[pc] <= 0xb9u8 {
             let at: u64 = code[pc + 1u64].to_u64() << 8u64 | code[pc + 2u64].to_u64()
-            if c.cp_resolved[at] is .MemberRef { name, .. } && name.starts_with("blood_mixin$$") { return true }
+            if c.cp_resolved[at] is .MemberRef { name, .. } && (name.starts_with("blood_mixin$$") || is_mixin_handler_name(name)) { return true }
         }
         let n = jit_insn_len(code, pc)
         if n == 0u64 { return true }
@@ -57,6 +102,295 @@ priv fn takes_shapes(vm: Vm, c: LoadedClass, i: u64) -> bool {
     true
 }
 
+/// Whether a mod has changed any code of this class. False when it is not loaded.
+/// @derived org/spongepowered/asm/mixin/transformer/meta/MixinMerged
+priv fn changed_by_mod(vm: Vm, name: str) -> bool {
+    if vm.state.image.classes.lookup(name) is .Some(k) && k.flags == IMAGE_WOVEN { return true }
+    vm.state.class_map.lookup(name) is .Some(cid) && vm.state.mixed_classes.contains(cid)
+}
+
+/// The fields `solid_of` reads of each kind of class, in the game's Fabric names.
+/// @derived net/minecraft/world/phys/shapes
+priv fn shape_fields(name: str) -> (ShapeKind, str) {
+    match name {
+        "net/minecraft/class_245" => (.Listed, "field_1401 field_1361 field_1362 field_1363")
+        "net/minecraft/class_249" => (.Even, "field_1401")
+        "net/minecraft/class_263" => (.Slice, "field_1401 field_1397 field_1396")
+        "net/minecraft/class_244" => (.Cells, "field_1374 field_1373 field_1372 field_1359 field_1358 field_1357 field_1356 field_1355 field_1354 field_1360")
+        "net/minecraft/class_262" => (.Part, "field_1374 field_1373 field_1372 field_1393 field_1392 field_1391 field_1390 field_1389 field_1388 field_1394")
+        "net/minecraft/class_246" => (.EvenPlanes, "field_1365")
+        "net/minecraft/class_261" => (.MovedPlanes, "field_1387 field_1386")
+        "it/unimi/dsi/fastutil/doubles/DoubleArrayList" => (.PlaneList, "a size")
+        "net/minecraft/class_257" => (.TwoLists, "field_1381 field_1379")
+        _ => (.Other, "")
+    }
+}
+
+/// The kind of an object of the game's shapes and what its fields hold.
+/// @derived JVMS §6.5 getfield
+priv fn shape_part(mut vm: Vm, id: u32) -> Option<(ShapeKind, Vec<JvmVal>)> {
+    if id == 0u32 { return .None }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return .None }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+    if vm.state.image.shapes.classes.get_view(cid) is .None {
+        let name = vm.classes.view_of()[cid.to_u64()].name.clone()
+        let (kind, fields) = shape_fields(layer_class(vm.state, name))
+        let at: Vec<u64> = []
+        let whole = !changed_by_mod(vm, name)
+        for f in std.text.split(fields, " ") { if vm.classes.view_of()[cid.to_u64()].instance_field_slots.lookup(game_name(vm, f)) is .Some(slot) { at.push(slot) } else { whole = false } }
+        vm.state.image.shapes.classes.insert(cid, if whole { ShapeClass { kind, at } } else { ShapeClass { kind: .Other, at: [] } })
+    }
+    let held: Vec<JvmVal> = []
+    let .Some(c) = vm.state.image.shapes.classes.get_view(cid) else { return .None }
+    let values = vm.state.heap.fields_of(idx.to_u64())
+    for slot in c.at { held.push(values[slot]) }
+    .Some((c.kind, held))
+}
+
+/// @derived none
+priv fn number_at(values: Vec<JvmVal>, i: u64) -> i32 { if values.view_of()[i] is .Int { v } { v } else { 0i32 } }
+
+/// @derived none
+priv fn object_at(values: Vec<JvmVal>, i: u64) -> u32 { if values.view_of()[i] is .Ref { id } { id } else { 0u32 } }
+
+/// The planes a list of the game's holds and whether they cut a block evenly.
+/// @derived it/unimi/dsi/fastutil/doubles/DoubleList.getDouble
+priv fn planes_of(mut vm: Vm, list: u32) -> Option<(Vec<f64>, bool)> {
+    let (kind, held) = shape_part(mut vm, list)?
+    let out: Vec<f64> = []
+    match kind {
+        .EvenPlanes => {
+            let parts = number_at(held, 0u64).to_i64()
+            for i in 0i64..=parts { out.push(i.to_f64() / parts.to_f64()) }
+            return .Some((out, true))
+        }
+        .MovedPlanes => {
+            let .Double { bits } = held.view_of()[1u64] else { return .None }
+            let (own, _even) = planes_of(mut vm, object_at(held, 0u64))?
+            for v in own { out.push(v + std.f64.from_bits(bits)) }
+        }
+        .TwoLists => {
+            let (lower, _even) = planes_of(mut vm, object_at(held, 0u64))?
+            let (upper, _even_too) = planes_of(mut vm, object_at(held, 1u64))?
+            for v in lower { out.push(v) }
+            for v in upper { out.push(v) }
+        }
+        .PlaneList => {
+            let array = object_at(held, 0u64)
+            if array == 0u32 { return .None }
+            let .DoubleArray { idx } = vm.state.heap.kinds.view_of()[array.to_u64() - 1u64] else { return .None }
+            for v in vm.state.heap.double_arrays.view_of()[idx.to_u64()].view_of()[0u64..number_at(held, 1u64).to_u64()] { out.push(v) }
+        }
+        _ => return .None
+    }
+    .Some((out, false))
+}
+
+/// A shape's cells: how many along each axis, which are full, and the first and last full one.
+struct ShapeCells {
+    size: [u64; 3]
+    full: Vec<bool>
+    low: [i32; 3]
+    high: [i32; 3]
+    part: bool
+}
+
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape, SubShape
+priv fn cells_of(mut vm: Vm, id: u32) -> Option<ShapeCells> {
+    let (kind, held) = shape_part(mut vm, id)?
+    if kind is .Other { return .None }
+    if held.len() != 10u64 { return .None }
+    let size: [u64; 3] = [number_at(held, 0u64).to_u64(), number_at(held, 1u64).to_u64(), number_at(held, 2u64).to_u64()]
+    let from: [i32; 3] = [number_at(held, 4u64), number_at(held, 5u64), number_at(held, 6u64)]
+    let to: [i32; 3] = [number_at(held, 7u64), number_at(held, 8u64), number_at(held, 9u64)]
+    let count = size[0u64] * size[1u64] * size[2u64]
+    let full: Vec<bool> = Vec.with_capacity(count)
+    if kind is .Part {
+        let whole = cells_of(mut vm, object_at(held, 3u64))?
+        for x in 0u64..size[0u64] {
+            for y in 0u64..size[1u64] {
+                for z in 0u64..size[2u64] { full.push(whole.full.view_of()[((x + from[0u64].to_u64()) * whole.size[1u64] + y + from[1u64].to_u64()) * whole.size[2u64] + z + from[2u64].to_u64()]) }
+            }
+        }
+        let low: [i32; 3] = [0i32; 3]
+        let high: [i32; 3] = [0i32; 3]
+        for k in 0u64..3u64 {
+            low[k] = std.num.min(std.num.max(whole.low[k], from[k]), to[k]) - from[k]
+            high[k] = std.num.min(std.num.max(whole.high[k], from[k]), to[k]) - from[k]
+        }
+        return .Some(ShapeCells { size, full, low, high, part: true })
+    }
+    let bits = ref_field(vm, object_at(held, 3u64), "words")
+    if bits == 0u32 { return .None }
+    let .LongArray { idx } = vm.state.heap.kinds.view_of()[bits.to_u64() - 1u64] else { return .None }
+    let words = vm.state.heap.long_arrays.view_of()[idx.to_u64()].view_of()
+    for i in 0u64..count { full.push(i / 64u64 < words.len() && words[i / 64u64] >> (i % 64u64).to_i64() & 1i64 == 1i64) }
+    .Some(ShapeCells { size, full, low: from, high: to, part: false })
+}
+
+/// A shape read out of the game's objects, or none when it is of a mod's making.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.getCoords
+priv fn solid_of(mut vm: Vm, id: u32) -> Option<Solid> {
+    let (kind, held) = shape_part(mut vm, id)?
+    if kind is .Other { return .None }
+    let cells = cells_of(mut vm, object_at(held, 0u64))?
+    let planes: [Vec<f64>; 3] = [[], [], []]
+    let even: [bool; 3] = [true; 3]
+    let cube = false
+    match kind {
+        .Even => {
+            cube = true
+            for k in 0u64..3u64 { for i in 0u64..=cells.size[k] { planes[k].push(i.to_f64() / cells.size[k].to_f64()) } }
+        }
+        .Listed => {
+            for k in 0u64..3u64 {
+                let (own, evenly) = planes_of(mut vm, object_at(held, k + 1u64))?
+                planes[k] = own
+                even[k] = evenly
+            }
+        }
+        .Slice => {
+            let whole = solid_of(mut vm, object_at(held, 1u64))?
+            let across = number_field(vm, object_at(held, 2u64), "ordinal").to_u64()
+            for k in 0u64..3u64 {
+                if k == across { planes[k] = [0.0, 1.0] } else {
+                    planes[k] = whole.planes[k].clone()
+                    even[k] = whole.even[k]
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(Solid { size: cells.size, planes, even, full: cells.full, low: cells.low, high: cells.high, part: cells.part, cube, id })
+}
+
+/// A new object of a loaded class, its fields as they start.
+/// @derived JVMS §6.5 new
+priv fn blank_object(mut vm: Vm, name: str, sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let of = game_name(vm, name)
+    let .Some(cid) = vm.state.class_map.lookup(of) else { fail image_error("$of is not loaded") }
+    ensure_class_init(mut vm, cid, sp, base)?
+    let fields: Vec<JvmVal> = []
+    for d in vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of() { fields.push(d) }
+    vm.state.heap.new_instance(cid, fields.view_of())
+}
+
+/// The game's own objects for a shape made here.
+/// @derived net/minecraft/world/phys/shapes/ArrayVoxelShape, CubeVoxelShape, BitSetDiscreteVoxelShape.join
+priv fn shape_object(mut vm: Vm, s: Solid, sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if s.id != 0u32 { return s.id }
+    let words: Vec<i64> = Vec.with_capacity((s.full.len() + 63u64) / 64u64)
+    for _ in 0u64..(s.full.len() + 63u64) / 64u64 { words.push(0i64) }
+    let used: i32 = 0i32
+    for i in 0u64..s.full.len() {
+        if s.full.view_of()[i] {
+            words[i / 64u64] = words.view_of()[i / 64u64] | 1i64 << (i % 64u64).to_i64()
+            used = (i / 64u64).to_i32() + 1i32
+        }
+    }
+    let bits = blank_object(mut vm, "java/util/BitSet", sp, base)?
+    let array = vm.state.heap.alloc_long_array(move words)
+    vm.set_object_field(bits, "words", array)
+    vm.set_number_field(bits, "wordsInUse", used)
+    vm.set_number_field(bits, "sizeIsSticky", 1i32)
+    let cells = blank_object(mut vm, CELLS, sp, base)?
+    vm.set_object_field(cells, "field_1359", bits)
+    for (field, v) in [("field_1374", s.size[0u64].to_i32()), ("field_1373", s.size[1u64].to_i32()), ("field_1372", s.size[2u64].to_i32()), ("field_1358", s.low[0u64]), ("field_1357", s.low[1u64]), ("field_1356", s.low[2u64]), ("field_1355", s.high[0u64]), ("field_1354", s.high[1u64]), ("field_1360", s.high[2u64])] { vm.set_number_field(cells, field, v) }
+    let shape = blank_object(mut vm, if s.cube { EVEN_SHAPE } else { LISTED_SHAPE }, sp, base)?
+    vm.set_object_field(shape, "field_1401", cells)
+    if s.cube { return shape }
+    let lists: [str; 3] = ["field_1361", "field_1362", "field_1363"]
+    for k in 0u64..3u64 {
+        let list = blank_object(mut vm, if s.even[k] { EVEN_PLANES } else { PLANE_LIST }, sp, base)?
+        if s.even[k] { vm.set_number_field(list, "field_1365", s.size[k].to_i32()) } else {
+            let data = vm.state.heap.alloc_double_array(s.planes[k].clone())
+            vm.set_object_field(list, "a", data)
+            vm.set_number_field(list, "size", s.planes[k].len().to_i32())
+        }
+        vm.set_object_field(shape, lists[k], list)
+    }
+    shape
+}
+
+/// Whether the game's shapes are joined here: once every class of it that joins them is loaded and as Mojang wrote it.
+/// Learns the game's operators and its two fixed shapes the first time.
+/// @derived net/minecraft/world/phys/shapes/BooleanOp
+priv fn joins_here(mut vm: Vm, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.image.shapes.ends.len() == 2u64 { return true }
+    // The game's own code loads them with its first joins.
+    for name in [SHAPES, ANY_SHAPE, CELLS, EVEN_SHAPE, LISTED_SHAPE, EVEN_PLANES, "net/minecraft/class_251", "net/minecraft/class_247", "net/minecraft/class_248", "net/minecraft/class_250", "net/minecraft/class_254", "net/minecraft/class_257"] {
+        let own = game_name(vm, name)
+        if vm.state.class_map.lookup(own) is .None || changed_by_mod(vm, own) { return false }
+    }
+    let (nothing, block) = (vm.static_object(SHAPES, "field_1384"), vm.static_object(SHAPES, "field_1385"))
+    let ends: Vec<Solid> = []
+    for id in [nothing, block] {
+        let .Some(s) = solid_of(mut vm, id) else { return false }
+        ends.push(s)
+    }
+    for field in std.text.split("field_16897 field_16885 field_16893 field_16894 field_16886 field_16898 field_16892 field_16888 field_16896 field_16890 field_16887 field_16889 field_16891 field_16899 field_1366 field_16895", " ") {
+        let op = vm.static_object("net/minecraft/class_247", field)
+        if op == 0u32 { return false }
+        let says: u8 = 0u8
+        for i in 0i32..4i32 { if jval_as_int(call_on(mut vm, op, "apply", "(ZZ)Z", [jval_int(i / 2i32), jval_int(i % 2i32)], sp, base)?)? != 0i32 { says |= 1u8 << i.to_u8() } }
+        vm.state.image.shapes.ops.insert(op, says)
+    }
+    vm.state.image.shapes.ends = ends
+    true
+}
+
+/// `Shapes.join`, `joinUnoptimized` or `joinIsNotEmpty`, or `VoxelShape.optimize`; none when the game's own code has to.
+/// @derived net/minecraft/world/phys/shapes/Shapes
+priv fn joined_here(mut vm: Vm, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !joins_here(mut vm, sp, base)? { return .None }
+    let .Some(a) = solid_of(mut vm, jval_as_ref(args[0u64])?) else { return .None }
+    let nothing = vm.state.image.shapes.ends.view_of()[0u64].clone()
+    let block = vm.state.image.shapes.ends.view_of()[1u64].clone()
+    if name == OPTIMIZE {
+        let .Some(made) = optimized(a, nothing, block) else { return .None }
+        return .Some(.Ref { id: shape_object(mut vm, made, sp, base)? })
+    }
+    let .Some(op) = vm.state.image.shapes.ops.lookup(jval_as_ref(args[2u64])?) else { return .None }
+    let .Some(b) = solid_of(mut vm, jval_as_ref(args[1u64])?) else { return .None }
+    if name == JOIN_ANY {
+        let .Some(any) = joined_has_any(a, b, op) else { return .None }
+        return .Some(jval_int(if any { 1i32 } else { 0i32 }))
+    }
+    let .Some(made) = join_solids(a, b, op, nothing) else { return .None }
+    if name == JOIN {
+        let .Some(tidy) = optimized(made, nothing, block) else { return .None }
+        made = tidy
+    }
+    .Some(.Ref { id: shape_object(mut vm, made, sp, base)? })
+}
+
+/// The shape whose answers are this one's: the first seen that is the same, or itself when it is of a mod's making.
+/// @derived none
+priv fn first_alike(mut vm: Vm, shape: u32) -> u32 {
+    if vm.state.image.shapes.known.contains(shape) || vm.state.image.shapes.ends.is_empty() { return shape }
+    let .Some(s) = solid_of(mut vm, shape) else { return shape }
+    let mark = solid_mark(s)
+    if vm.state.image.shapes.alike.get_view(mark) is .Some(list) { for other in list.view_of() { if same_solid(s, other) { return other.id } } }
+    start_afresh(mut vm)
+    hold_shape(mut vm, shape)
+    let list: Vec<Solid> = [s]
+    if vm.state.image.shapes.alike.remove(mark) is .Some(before) { for i in 0u64..before.len() { list.push(before.view_of()[i].clone()) } }
+    vm.state.image.shapes.alike.insert(mark, list)
+    vm.state.image.shapes.known.insert(shape)
+    shape
+}
+
+/// Forget every answer once there are more than any pack's blocks have.
+/// @derived none
+priv fn start_afresh(mut vm: Vm) {
+    if vm.state.image.shapes.held.len() <= MOST_SHAPES { return }
+    let old = std.mem.replace(mut vm.state.image.shapes, PackShapes.none())
+    for id in old.held.view_of() { vm.unpin(id) }
+    vm.state.image.shapes.ops = old.ops
+    vm.state.image.shapes.ends = old.ends
+    vm.state.image.shapes.classes = old.classes
+}
+
 /// @derived JNI NewGlobalRef
 priv fn hold_shape(mut vm: Vm, id: u32) {
     vm.pin(id)
@@ -69,20 +403,23 @@ priv fn static_yes(mut vm: Vm, class_name: str, key: str, args: [JvmVal], sp: u6
 }
 
 /// @derived net/minecraft/world/level/block/Block.isShapeFullBlock
-priv fn fills_block(mut vm: Vm, shape: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn fills_block(mut vm: Vm, asked: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let ready = joins_here(mut vm, sp, base)?
+    let shape = first_alike(mut vm, asked)
     if vm.state.image.shapes.full.lookup(shape) is .Some(known) { return known }
-    if vm.state.image.shapes.held.len() > MOST_SHAPES {
-        let old = std.mem.replace(mut vm.state.image.shapes, PackShapes.none())
-        for id in old.held.view_of() { vm.unpin(id) }
-    }
+    start_afresh(mut vm)
     hold_shape(mut vm, shape)
-    let whole = static_yes(mut vm, GAME_BLOCK, "$OWN_CODE$IS_FULL$SHAPE_ARG", [.Ref { id: shape }], sp, base)?
+    // Not the same as a whole block, or it is one.
+    let same: Option<bool> = .None
+    if ready && solid_of(mut vm, shape) is .Some(s) { same = joined_has_any(vm.state.image.shapes.ends.view_of()[1u64], s, 6u8) }
+    let whole = if same is .Some(differs) { !differs } else { static_yes(mut vm, GAME_BLOCK, "$OWN_CODE$IS_FULL$SHAPE_ARG", [.Ref { id: shape }], sp, base)? }
     vm.state.image.shapes.full.insert(shape, whole)
     whole
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase$Cache.isCollisionShapeLarge
-priv fn leaves_block(mut vm: Vm, shape: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn leaves_block(mut vm: Vm, asked: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let shape = first_alike(mut vm, asked)
     if vm.state.image.shapes.large.lookup(shape) is .Some(known) { return known }
     let axes = call_static(mut vm, "net/minecraft/class_2350$$class_2351", "values()[Lnet/minecraft/class_2350$$class_2351;", [], sp, base)?
     let out: bool = false
@@ -97,7 +434,8 @@ priv fn leaves_block(mut vm: Vm, shape: u32, sp: u64, base: u64) -> bool needs {
 }
 
 /// @derived net/minecraft/world/phys/shapes/Shapes.getFaceShape
-priv fn faces_of(mut vm: Vm, shape: u32, directions: [u32], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn faces_of(mut vm: Vm, asked: u32, directions: [u32], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let shape = first_alike(mut vm, asked)
     if vm.state.image.shapes.faces.lookup(shape) is .Some(known) { return known }
     let all: Vec<u32> = []
     for d in directions { all.push(call_static(mut vm, SHAPES, "method_16344(Lnet/minecraft/class_265;Lnet/minecraft/class_2350;)Lnet/minecraft/class_265;", [.Ref { id: shape }, .Ref { id: d }], sp, base)?) }
@@ -112,7 +450,8 @@ priv fn faces_of(mut vm: Vm, shape: u32, directions: [u32], sp: u64, base: u64) 
 priv fn sturdy_of(mut vm: Vm, state: u32, directions: [u32], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let empty: JvmVal = .Ref { id: vm.static_object("net/minecraft/class_2682", "field_12294") }
     let origin: JvmVal = .Ref { id: vm.static_object("net/minecraft/class_2338", "field_10980") }
-    let shape = jval_as_ref(call_on(mut vm, state, "method_26222", "($NOWHERE)Lnet/minecraft/class_265;", [empty, origin], sp, base)?)?
+    let asked = jval_as_ref(call_on(mut vm, state, "method_26222", "($NOWHERE)Lnet/minecraft/class_265;", [empty, origin], sp, base)?)?
+    let shape = first_alike(mut vm, asked)
     if vm.state.image.shapes.sturdy.lookup(shape) is .Some(known) { return known }
     let kinds = call_static(mut vm, "net/minecraft/class_5431", "values()[Lnet/minecraft/class_5431;", [], sp, base)?
     let carries: Vec<i8> = []
@@ -169,16 +508,24 @@ priv fn fill_shape_cache(mut vm: Vm, cache: u32, state: u32, sp: u64, base: u64)
 priv fn try_shape_native(mut vm: Vm, game_owner: str, game_name_of: str, descriptor: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.state.image.hands_over { return .None }
     let owner = layer_class(vm.state, game_owner)
-    if !shapes_answer(owner, layer_method(vm.state, game_name_of, descriptor)) { return .None }
+    if !shape_owner(owner) { return .None }
+    let name = layer_method(vm.state, game_name_of, descriptor)
+    if !shapes_answer(owner, name) { return .None }
     let scope = gc_enter(mut vm.state.heap, args)
-    let done = try shape_answer(mut vm, owner, args, sp, base)
+    let done = try shape_answer(mut vm, owner, name, args, sp, base)
     gc_leave(mut vm.state.heap, scope)
     .Some(done?)
 }
 
 /// @derived none
-priv fn shape_answer(mut vm: Vm, owner: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn shape_answer(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if owner == GAME_BLOCK { return .Some(jval_int(if fills_block(mut vm, jval_as_ref(args[0u64])?, sp, base)? { 1i32 } else { 0i32 })) }
+    if owner == SHAPES || owner == ANY_SHAPE {
+        if joined_here(mut vm, name, args, sp, base)? is .Some(said) { return .Some(said) }
+        let shape = "Lnet/minecraft/class_265;"
+        if owner == ANY_SHAPE { return .Some(call_on(mut vm, jval_as_ref(args[0u64])?, "$OWN_CODE$name", "()$shape", [], sp, base)?) }
+        return run_static(mut vm, SHAPES, "$OWN_CODE$name($shape${shape}Lnet/minecraft/class_247;)${if name == JOIN_ANY { "Z" } else { shape }}", args, sp, base)?
+    }
     let cache = jval_as_ref(args[0u64])?
     if !fill_shape_cache(mut vm, cache, jval_as_ref(args[1u64])?, sp, base)? { let _said = call_on(mut vm, cache, "$OWN_CODE<init>", game_descriptor(vm, "(Lnet/minecraft/class_2680;)V"), [args[1u64]], sp, base)? }
     .None

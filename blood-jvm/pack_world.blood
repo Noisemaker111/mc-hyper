@@ -94,7 +94,7 @@ priv fn ask_program(mut vm: Vm, request: HostRequest, sp: u64, locals_top: u64) 
 /// @derived JVMS §6.5 invokestatic
 priv fn run_static(mut vm: Vm, program_class: str, program_key: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let class_name = game_name(vm, program_class)
-    let key = game_key(vm, program_key)
+    let key = known_key(mut vm, program_key)
     let .Some(cid) = vm.state.class_map.lookup(class_name) else { fail image_error("$class_name is not loaded") }
     ensure_class_init(mut vm, cid, sp, base)?
     let .Some(at) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else { fail image_error("$class_name has no $key") }
@@ -117,7 +117,7 @@ priv fn call_static(mut vm: Vm, class_name: str, key: str, args: [JvmVal], sp: u
 priv fn call_on(mut vm: Vm, obj: u32, name: str, desc: str, args: [JvmVal], sp: u64, base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let all: Vec<JvmVal> = [.Ref { id: obj }]
     for a in args { all.push(a) }
-    let said = invoke_receiver_dispatch(mut vm, game_name(vm, name), game_descriptor(vm, desc), all.view_of(), sp, base)? ?? jval_null()
+    let said = invoke_receiver_dispatch(mut vm, game_name(vm, name), known_descriptor(mut vm, desc), all.view_of(), sp, base)? ?? jval_null()
     if said is .Ref { id } && id != 0u32 { vm.state.heap.gc.roots.push(id) }
     said
 }

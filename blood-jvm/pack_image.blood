@@ -44,6 +44,8 @@ pub struct PackImage {
     pub names: Map<str, str>
     /// The same table the other way: the pack's class and method names as the program spells them.
     pub back: Map<str, str>
+    /// Method keys and descriptors already renamed: the program asks by the same few hundred over and over.
+    said: Map<str, str>
     pub dir: str
     armed: bool
     building: bool
@@ -57,7 +59,7 @@ pub struct PackImage {
 /// @derived none
 pub fn PackImage.off() -> PackImage {
     PackImage {
-        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), shapes: PackShapes.none(), cache_root: "", loader: "", names: Map.new(), back: Map.new(), dir: "", armed: false, building: false, ready: false,
+        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), shapes: PackShapes.none(), cache_root: "", loader: "", names: Map.new(), back: Map.new(), said: Map.new(), dir: "", armed: false, building: false, ready: false,
         classes: Map.new(), bytes: [], native: NativeImage.off(),
     }
 }
@@ -89,7 +91,7 @@ priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let c = cid.to_u64()
     // What this class is called in the program's own code (Fabric's names), whichever loader's names the pack runs under.
     let owner = layer_class(vm.state, vm.classes.view_of()[c].name.clone())
-    let shapes = owner == SHAPE_CACHE || owner == GAME_BLOCK
+    let shapes = shape_owner(owner)
     let world = shapes || world_owner(owner)
     if !world && !image_owner(owner) || ((world || owner == GAME_SERVER) && !vm.state.image.hands_over) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
