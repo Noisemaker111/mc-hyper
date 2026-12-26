@@ -392,7 +392,7 @@ public abstract class WorldBase implements World {
     public <T> void playEffect(Location at, org.bukkit.Effect effect, T data) { playEffect(at, effect, data, 64); }
     public <T> void playEffect(Location at, org.bukkit.Effect effect, T data, int radius) {
         if (data != null) {
-            if (effect.getData() == null || !effect.getData().isAssignableFrom(data.getClass())) {
+            if (effect.getData() == null || !effect.isApplicable(data)) {
                 throw new IllegalArgumentException("Wrong kind of data for the " + effect + " effect");
             }
         }
