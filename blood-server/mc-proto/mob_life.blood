@@ -256,13 +256,16 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 ///
 /// @derived net/minecraft/world/entity/Entity.move
 priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let seen = host.mobs.mobs.view_of()
+    if seen.walked[mi] <= seen.next_step[mi] { return }
+    let down: bool = seen.on_ground[mi] != 0u8
+    if !down && !mob_is_wet(host, mi) { return }
     let mv = host.mobs.mobs.view_of_mut()
-    if mv.walked[mi] <= mv.next_step[mi] { return }
     mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32
     if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
     let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
-    if mv.on_ground[mi] == 0u8 {
-        if mob_is_wet(host, mi) { play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0) }
+    if !down {
+        play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0)
         return
     }
     if mob_step(kind) is .Some((name, loud)) {
