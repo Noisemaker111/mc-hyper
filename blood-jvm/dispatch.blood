@@ -414,12 +414,21 @@ priv fn host_value_field(mut state: VmState, obj_ref: u32, fname: str) -> Option
         .StringObj { idx } => {
             if fname == "hash" || fname == "hashIsZero" { return .Some(jval_int(0i32)) }
             if fname != "value" && fname != "coder" { return .None }
+            if fname == "value" && state.heap.string_value_refs.lookup(idx) is .Some(r) { return .Some(.Ref { id: r }) }
+            if state.heap.str_info(idx).ascii {
+                if fname == "coder" { return .Some(jval_int(0i32)) }
+                let n = state.heap.str_info(idx).units.to_u64()
+                let plain: Vec<i8> = Vec.with_capacity(n)
+                for k in 0u64..n { plain.push(state.heap.strings.view_of()[idx.to_u64()].byte(k).to_i8()) }
+                let r = state.heap.alloc_byte_array(move plain)
+                state.heap.string_value_refs.insert(idx, r)
+                return .Some(.Ref { id: r })
+            }
             let units = str_to_utf16_units(state.heap.strings.view_of()[idx.to_u64()])
             let latin1 = for u in units.view_of() {
                 if u > 255u16 { break false }
             } else { true }
             if fname == "coder" { return .Some(jval_int(if latin1 { 0i32 } else { 1i32 })) }
-            if state.heap.string_value_refs.lookup(idx) is .Some(r) { return .Some(.Ref { id: r }) }
             let bytes: Vec<i8> = Vec.with_capacity(if latin1 { units.len() } else { units.len() * 2u64 })
             for u in units.view_of() {
                 bytes.push(byte_to_i8(u & 0xffu16))

@@ -1,0 +1,58 @@
+/// The two `StringBuffer`/`AbstractStringBuilder` bodies that text-heavy start-up code spends its calls in
+/// (`intrinsics.blood` tags them). Each does what its bytecode does for LATIN1 text with room for it; growing,
+/// widening, and a buffer another thread has locked are left to the bytecode.
+namespace jvm
+
+/// The builder in local `base`: its instance, layout, characters' array, and count; LATIN1 only.
+/// @derived java/lang/AbstractStringBuilder
+priv fn latin1_builder(state: VmState, base: u64) -> Option<(u64, BuilderLayout, u64, u64)> {
+    let r = arg_ref(state.locals_buf.view_of()[base])
+    if r == 0u32 { return .None }
+    let .Instance { idx } = state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
+    let at = idx.to_u64()
+    let .Some(layout) = state.heap.builder_layouts.lookup(state.heap.instances.view_of()[at].class_id) else { return .None }
+    let fields = state.heap.instances.view_of()[at].fields.view_of()
+    if arg_int(fields[layout.coder]) != 0i32 { return .None }
+    let value = arg_ref(fields[layout.value])
+    let count = arg_int(fields[layout.count])
+    if value == 0u32 || count < 0i32 { return .None }
+    let .ByteArray { idx: bytes } = state.heap.kinds.view_of()[value.to_u64() - 1u64] else { return .None }
+    .Some((at, layout, bytes.to_u64(), count.to_u64()))
+}
+
+/// `StringBuffer.append(char)`: synchronized, so only while no other thread is inside the buffer.
+/// @derived java/lang/StringBuffer.append
+priv fn buffer_append_char(base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let c = arg_int(state.locals_buf.view_of()[base + 1u64])
+    if c < 0i32 || c > 255i32 { return .None }
+    let .Some(b) = latin1_builder(state, base) else { return .None }
+    let (at, layout, bytes, count) = b
+    let .Some(cache) = layout.cache else { return .None }
+    if count >= state.heap.byte_arrays.view_of()[bytes].len() { return .None }
+    let this = state.locals_buf.view_of()[base]
+    if state.green.monitors.lookup(arg_ref(this).to_u64()) is .Some(held) && held.owner != state.green.current { return .None }
+    state.heap.instances[at].fields[cache] = jval_null()
+    state.heap.byte_arrays[bytes][count] = byte_to_i8(c.to_u32().to_u16())
+    state.heap.instances[at].fields[layout.count] = jval_int(count.to_i32() + 1i32)
+    .Some(.Some(this))
+}
+
+/// `AbstractStringBuilder.appendChars(String, int, int)`: the caller has made room and sets nothing else.
+/// @derived java/lang/AbstractStringBuilder.appendChars
+priv fn builder_append_chars(base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let text = arg_ref(state.locals_buf.view_of()[base + 1u64])
+    let from = arg_int(state.locals_buf.view_of()[base + 2u64])
+    let to = arg_int(state.locals_buf.view_of()[base + 3u64])
+    if text == 0u32 || from < 0i32 || to < from { return .None }
+    let .StringObj { idx } = state.heap.kinds.view_of()[text.to_u64() - 1u64] else { return .None }
+    let .Some(b) = latin1_builder(state, base) else { return .None }
+    let (at, layout, bytes, count) = b
+    let info = state.heap.str_info(idx)
+    let n = (to - from).to_u64()
+    if !info.ascii || to.to_u32() > info.units || count + n > state.heap.byte_arrays.view_of()[bytes].len() { return .None }
+    for k in 0u64..n {
+        state.heap.byte_arrays[bytes][count + k] = state.heap.strings.view_of()[idx.to_u64()].byte(from.to_u64() + k).to_i8()
+    }
+    state.heap.instances[at].fields[layout.count] = jval_int((count + n).to_i32())
+    .Some(.None)
+}
