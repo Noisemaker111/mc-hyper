@@ -14,7 +14,6 @@ pub const LEAF_IS_PRIMITIVE: u32 = 46u32
 pub const LEAF_IS_ARRAY: u32 = 47u32
 pub const LEAF_IS_INTERFACE: u32 = 48u32
 pub const LEAF_GET_CLASS: u32 = 49u32
-pub const LEAF_REFERS_TO: u32 = 50u32
 pub const LEAF_VM_READY: u32 = 51u32
 /// `getByte(Object, long)` and `getShort(Object, long)`: what `String` and `ByteBuffer` code reads bytes with.
 pub const LEAF_GET_BYTE: u32 = 52u32
@@ -54,7 +53,6 @@ priv fn unsafe_leaf_id(owner: str, name: str, desc: str) -> u32 {
         if name == "getInt" { return LEAF_FIELD_INT }
         return LEAF_NONE
     }
-    if owner == "java/lang/ref/Reference" && name == "refersTo0" && desc == "(Ljava/lang/Object;)Z" { return LEAF_REFERS_TO }
     if owner == "jdk/internal/misc/VM" && desc == "()Z" && (name == "isBooted" || name == "isModuleSystemInited") { return LEAF_VM_READY }
     LEAF_NONE
 }
@@ -118,15 +116,6 @@ priv fn run_unsafe_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { Aot
         return LEAF_VALUE
     }
     let a1 = vm.state.eval_stack.view_of()[at + 1u64]
-    if id == LEAF_REFERS_TO {
-        let .Instance { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
-        let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
-        if cid >= vm.classes.len() { return LEAF_MISS }
-        let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup("referent") else { return LEAF_MISS }
-        let cur = jval_as_ref(vm.state.heap.fields_of(idx.to_u64())[slot])?
-        vm.state.eval_stack[at] = jval_int(if cur == jval_as_ref(a1)? { 1i32 } else { 0i32 })
-        return LEAF_VALUE
-    }
     // `Unsafe`: the operands after the receiver are the object, its offset and the values.
     let obj = jval_as_ref(a1)?
     let off = jval_as_long(vm.state.eval_stack.view_of()[at + 2u64])?

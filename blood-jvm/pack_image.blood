@@ -131,11 +131,31 @@ priv fn new_bytes(mut vm: Vm, bytes: [u8]) -> u32 {
 /// @derived none
 priv fn image_error(detail: str) -> JvmError { .TypeMismatch { detail: "pack image: $detail" } }
 
+/// The program's thread becomes the server's: its name, and on NeoForge the group by which mods know which side they run on.
+/// @derived net/minecraft/server/MinecraftServer.spin, net/neoforged/fml/util/thread/SidedThreadGroups.SERVER
+priv fn name_server_thread(mut vm: Vm, sp: u64, base: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let thread = vm.state.main_thread_ref
+    let name = vm.state.heap.alloc_string("Server thread")
+    let _named = invoke_receiver_dispatch(mut vm, "setName", "(Ljava/lang/String;)V", [.Ref { id: thread }, .Ref { id: name }], sp, base)?
+    if vm.state.image.back.is_empty() { return }
+    let loader = invoke_receiver_dispatch(mut vm, "getContextClassLoader", "()Ljava/lang/ClassLoader;", [.Ref { id: thread }], sp, base)?
+    let groups: str = "net/neoforged/fml/util/thread/SidedThreadGroups"
+    let text = vm.state.heap.alloc_string(groups.replace("/", "."))
+    let _loaded = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [loader ?? jval_null(), .Ref { id: text }], sp, base)?
+    vm.init_class(groups)?
+    let group = vm.static_object(groups, "SERVER")
+    if group == 0u32 { fail image_error("NeoForge has no thread group for the server") }
+    // JDK 17 keeps the group on the Thread itself.
+    let holder = vm.object_field(thread, "holder")
+    vm.set_object_field(if holder == 0u32 { thread } else { holder }, "group", group)
+}
+
 /// @derived net/fabricmc/loader/impl/launch/knot/KnotClassDelegate.getPostMixinClassByteArray
 priv fn try_image_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.state.image.on || !image_owner(owner) { return .None }
     if owner == GAME_SERVER {
         if !vm.state.image.hands_over { return .None }
+        name_server_thread(mut vm, sp, base)?
         let made = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [args[0u64], .Ref { id: vm.state.main_thread_ref }], sp, base)?
         let server = jval_as_ref(made ?? jval_null())?
         vm.pin(server)

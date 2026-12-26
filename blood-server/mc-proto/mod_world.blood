@@ -60,6 +60,8 @@ pub struct PackSide {
     /// The command list of the game and the mods, as the pack makes it for a player who is an operator and for one who is not.
     commands: Map<bool, Vec<u8>> = Map.new()
     time: PackTime = PackTime {}
+    /// Every fluid's name, by its number.
+    fluids: Vec<str> = []
     /// What the game of the layer keeps the world's age in.
     clock: u32 = 0
     /// The answer to "is there time left in this tick" the events carry (`build_has_time_class`).
@@ -229,6 +231,13 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     let data = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(server, "field_24372"), "method_27859", "()Lnet/minecraft/class_5268;", [])?
     host.pack.vm[0u64].pin(data)
     host.pack.side.clock = data
+    let fluids = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41173")
+    for i in 0i32..host.pack.number(fluids, "method_10204", "()I", [])? {
+        let fluid = pack_object(mut host, fluids, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: i }])?
+        let key = pack_object(mut host, fluids, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: fluid }])?
+        let text = pack_object(mut host, key, "toString", "()Ljava/lang/String;", [])?
+        host.pack.side.fluids.push(host.pack.vm.view_of()[0u64].text_of(text))
+    }
     host.pack.vm[0u64].state.image.world.first_state = worldgen.VANILLA_1211_STATE_COUNT.to_i64().to_i32()
     let _placed = pack_call(mut host, data, "method_223", "(Z)V", [.Int { v: 1i32 }])?
     let factory = host.pack.vm.view_of()[0u64].object_field(server, "field_17439")
@@ -431,6 +440,8 @@ priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC
             if chunk != 0u32 {
                 // Its block entities stop ticking.
                 let _cleared = pack_call(mut host, chunk, "method_38289", "()V", [])?
+                let source = pack_object(mut host, host.pack.side.levels[dim.to_u64()], "method_14178", "()Lnet/minecraft/class_3215;", [])?
+                let _forgot = pack_call(mut host, source, "method_20587", "()V", [])?
                 host.pack.vm[0u64].unpin(chunk)
             }
             continue
