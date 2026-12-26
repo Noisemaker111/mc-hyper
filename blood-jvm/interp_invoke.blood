@@ -81,6 +81,8 @@ priv fn exec_invoke_op(
         let .Some(found) = polymorphic_call(mut vm, cidx, method_idx, idx, site.cid, arg_count, step_len, base_sp, next_local_base, mut pc, mut sp, mut local_ops)? else { return .None }
         arg_count = found.2
         (found.0, found.1)
+    } else if run_site_route(mut vm, cidx, method_idx, op, idx, base_sp, next_local_base, step_len, mut pc, mut sp)? {
+        return .None
     } else {
         let .Some(found) = resolve_invoke(mut vm, cidx, method_idx, code, op, base_sp, next_local_base, mut pc, mut sp, mut local_ops, mut arg_count)? else { return .None }
         found
@@ -130,49 +132,13 @@ priv fn call_from_stack(
     let resolved = (target_cid, target_midx)
         copy_args(mut vm.state, sp, arg_count, next_local_base)
 
-        let res = try {
-            exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)?
-        } catch {
-            JvmError.UncaughtException { ref_id, pc: _epc } => {
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    ref_id,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                    sp += 1u64
-                    pc = hpc
-                    return
-                }
-                fail .UncaughtException { ref_id, pc }
+        let ran = try exec_frame(mut vm, resolved.0, resolved.1, sp, next_local_base)
+        let res = match ran {
+            .Ok(v) => v
+            .Err(thrown) => {
+                land_throw(mut vm, cidx, method_idx, base_sp, mut pc, mut sp, thrown.clone())?
+                return
             }
-            JvmError.NullPointer { pc: _epc } => {
-                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    npe_ref,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                    sp += 1u64
-                    pc = hpc
-                    return
-                }
-                fail .NullPointer { pc }
-            }
-            err => fail err
         }
         if res is .Some(rv) {
             vm.state.eval_stack[sp] = rv
@@ -264,8 +230,12 @@ priv fn resolve_invoke(
         arg_count = found.2
         return .Some((found.0, found.1))
     }
+    vm.state.host_answered = 0u32
     let found = invoke_member(mut vm, cidx, method_idx, op, base_sp, next_local_base, move owner, move mname, move mdesc, move mkey, true, step_len, mut pc, mut sp, mut local_ops)?
-    let .Some(target) = found else { return .None }
+    let .Some(target) = found else {
+        keep_route(mut vm, cidx, idx, op)
+        return .None
+    }
     let .MemberRef { descriptor: again, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
     }
@@ -318,6 +288,7 @@ priv fn invoke_member(
     let heap_done = try intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
     gc_leave(mut vm.state.heap, scope)
     if heap_done? {
+        vm.state.host_answered = 0u32
         if vm.state.profile_ops || vm.state.jit_census_on { count_host_call(mut vm.state, "heap", owner, mname, mdesc) }
         return .None
     }
@@ -620,49 +591,13 @@ priv fn intercept_heap_invoke(
             for ai in 0u64..arg_count {
                 hm_args.push(vm.state.eval_stack.view_of()[sp + ai])
             }
-            let hm_res = try {
-                try_hashmap_vm_method(mut vm, midx.to_u64(), mname, mdesc, hm_args.view_of(), sp + arg_count, next_local_base)?
-            } catch {
-                JvmError.UncaughtException { ref_id, pc: _epc } => {
-                    let hpc_opt = find_exception_handler(
-                        vm.classes.view_of(),
-                        vm.classes.view_of()[cidx],
-                        vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                        pc,
-                        ref_id,
-                        vm.state,
-                    )
-                    if hpc_opt is .Some(hpc) {
-                        vm.state.unwound_stack.clear()
-                        sp = base_sp
-                        vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                        sp += 1u64
-                        pc = hpc
-                        return true
-                    }
-                    fail .UncaughtException { ref_id, pc }
+            let ran = try try_hashmap_vm_method(mut vm, midx.to_u64(), mname, mdesc, hm_args.view_of(), sp + arg_count, next_local_base)
+            let hm_res = match ran {
+                .Ok(v) => v
+                .Err(thrown) => {
+                    land_throw(mut vm, cidx, method_idx, base_sp, mut pc, mut sp, thrown.clone())?
+                    return true
                 }
-                JvmError.NullPointer { pc: _epc } => {
-                    let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                    let hpc_opt = find_exception_handler(
-                        vm.classes.view_of(),
-                        vm.classes.view_of()[cidx],
-                        vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                        pc,
-                        npe_ref,
-                        vm.state,
-                    )
-                    if hpc_opt is .Some(hpc) {
-                        vm.state.unwound_stack.clear()
-                        sp = base_sp
-                        vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                        sp += 1u64
-                        pc = hpc
-                        return true
-                    }
-                    fail .NullPointer { pc }
-                }
-                err => fail err
             }
             if hm_res is .Some(ret_opt) {
                 if ret_opt is .Some(rv) {
@@ -679,49 +614,13 @@ priv fn intercept_heap_invoke(
         for ai in 0u64..arg_count {
             opt_args.push(vm.state.eval_stack.view_of()[sp + ai])
         }
-        let opt_res = try {
-            try_optional_callback_native(mname, mdesc, opt_args.view_of(), mut vm, sp, next_local_base, pc)?
-        } catch {
-            JvmError.UncaughtException { ref_id, pc: _epc } => {
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    ref_id,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .UncaughtException { ref_id, pc }
+        let ran = try try_optional_callback_native(mname, mdesc, opt_args.view_of(), mut vm, sp, next_local_base, pc)
+        let opt_res = match ran {
+            .Ok(v) => v
+            .Err(thrown) => {
+                land_throw(mut vm, cidx, method_idx, base_sp, mut pc, mut sp, thrown.clone())?
+                return true
             }
-            JvmError.NullPointer { pc: _epc } => {
-                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    npe_ref,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .NullPointer { pc }
-            }
-            err => fail err
         }
         if opt_res is .Some(ret_opt) {
             if ret_opt is .Some(rv) {
@@ -762,51 +661,16 @@ priv fn intercept_jdk_invoke(
         for ai in 0u64..arg_count {
             cb_call_args.push(vm.state.eval_stack.view_of()[sp + ai])
         }
-        let cb_res = try {
-            try_callback_host_native(owner, mname, mdesc, has_receiver, cb_call_args.view_of(), mut vm, sp, next_local_base)?
-        } catch {
-            JvmError.UncaughtException { ref_id, pc: _epc } => {
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    ref_id,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .UncaughtException { ref_id, pc }
+        let ran = try try_callback_host_native(owner, mname, mdesc, has_receiver, cb_call_args.view_of(), mut vm, sp, next_local_base)
+        let cb_res = match ran {
+            .Ok(v) => v
+            .Err(thrown) => {
+                land_throw(mut vm, cidx, method_idx, base_sp, mut pc, mut sp, thrown.clone())?
+                return true
             }
-            JvmError.NullPointer { pc: _epc } => {
-                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    npe_ref,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .NullPointer { pc }
-            }
-            err => fail err
         }
         if cb_res is .Some(ret_opt) {
+            vm.state.host_answered = callback_route(owner, mname)
             if ret_opt is .Some(rv) {
                 vm.state.eval_stack[sp] = rv
                 sp += 1u64
@@ -835,49 +699,13 @@ priv fn intercept_jdk_invoke(
     let native_res: Option<Option<JvmVal>> = if skip_obj_virtual_shim {
         .None
     } else {
-        try {
-            try_host_native(owner, mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)?
-        } catch {
-            JvmError.UncaughtException { ref_id, pc: _epc } => {
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    ref_id,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: ref_id }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .UncaughtException { ref_id, pc }
+        let ran = try try_host_native(owner, mname, mdesc, call_args, vm.classes.view_of(), mut vm.state)
+        match ran {
+            .Ok(v) => v
+            .Err(thrown) => {
+                land_throw(mut vm, cidx, method_idx, base_sp, mut pc, mut sp, thrown.clone())?
+                return true
             }
-            JvmError.NullPointer { pc: _epc } => {
-                let npe_ref = vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
-                let hpc_opt = find_exception_handler(
-                    vm.classes.view_of(),
-                    vm.classes.view_of()[cidx],
-                    vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.view_of(),
-                    pc,
-                    npe_ref,
-                    vm.state,
-                )
-                if hpc_opt is .Some(hpc) {
-                    vm.state.unwound_stack.clear()
-                    sp = base_sp
-                    vm.state.eval_stack[sp] = .Ref { id: npe_ref }
-                    sp += 1u64
-                    pc = hpc
-                    return true
-                }
-                fail .NullPointer { pc }
-            }
-            err => fail err
         }
     }
     if native_res is .Some(ret_opt) {

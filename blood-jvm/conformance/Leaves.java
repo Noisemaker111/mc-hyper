@@ -242,6 +242,43 @@ public class Leaves {
         see(t); see(at.get());
     }
 
+    static Object make(int i) { return i % 3 == 0 ? "s" + i % 7 : i % 3 == 1 ? Integer.valueOf(i % 5) : Long.valueOf(i % 5); }
+
+    @SuppressWarnings("unchecked")
+    static void hosts() throws Exception {
+        StringBuffer shared = new StringBuffer();
+        for (int i = 0; i < 400; i++) {
+            shared.append((char) (i % 90 == 89 ? 0x4e2d : 'a' + i % 26));
+            if (i % 50 == 0) { see(shared.toString()); shared.setLength(i % 100); }
+            see(shared.length());
+        }
+        StringBuffer raced = new StringBuffer();
+        Thread[] ts = new Thread[4];
+        for (int t = 0; t < 4; t++) { ts[t] = new Thread(() -> { for (int i = 0; i < 200; i++) { synchronized (raced) { raced.append('<'); if (i % 20 == 0) Thread.yield(); raced.append('>'); } } }); ts[t].start(); }
+        for (Thread t : ts) t.join();
+        see(raced.toString());
+        String[] words = {"Plain", "plain", "", "ÉTÉ", "x中y", "UPPER_1", "a b"};
+        for (int i = 0; i < 70; i++) {
+            String w = words[i % 7], v = words[i * 3 % 7];
+            see(w.toLowerCase(java.util.Locale.ROOT)); see(w.toUpperCase(java.util.Locale.ROOT)); see(w.toLowerCase(java.util.Locale.ROOT) == w ? 1 : 0);
+            see(((Comparable<Object>) (Object) w).compareTo(v)); see(w.compareToIgnoreCase(v)); see(w.equalsIgnoreCase(v) ? 1 : 0);
+            CharSequence c = i % 2 == 0 ? w : new StringBuilder(w);
+            see(c.toString()); see(c.length() > 1 ? c.subSequence(1, c.length()).toString() : "-");
+            see(w.replace('a', 'b')); see(w.concat(v)); see(w.replaceFirst("[a-z]", "#")); see(w.strip().isBlank() ? 1 : 0);
+            see(new StringBuilder("<").append((CharSequence) w, 0, w.length()).append(v, 0, v.length() / 2).append('é').append((CharSequence) v, 0, v.length()));
+            Object a = make(i), b = make(i + 3);
+            see(Integer.signum(((Comparable<Object>) a).compareTo(b))); see(a.toString());
+            see(java.util.Optional.ofNullable(i % 4 == 0 ? null : w).orElse("none")); see(Boolean.valueOf(i % 2 == 0) == Boolean.TRUE ? 1 : 0);
+            try { see(Integer.parseInt(i % 5 == 0 ? w : "" + i)); } catch (NumberFormatException e) { see(e.getMessage()); }
+            try { see(w.charAt(i % 9)); see(((Comparable<Object>) (Object) w).compareTo(i % 6 == 0 ? null : (Object) v)); } catch (IndexOutOfBoundsException | NullPointerException e) { see(e.getClass().getName()); }
+            try { see(((Comparable<Object>) a).compareTo(make(i + 1))); } catch (ClassCastException e) { see("cast"); }
+        }
+        for (int n = 0; n < 3; n++) for (var m : Comparable.class.getMethods()) { see(m.getName()); see(m.getParameterCount()); see(m.getParameterTypes()[0].getName()); see(m.getDeclaringClass()); see(m.getReturnType().isPrimitive() ? 1 : 0); }
+        Class<?>[] kinds = {String.class, Leaves.class, int.class, Object[].class, List.class, ArrayList.class};
+        for (var k : kinds) for (var o : kinds) see(k.isAssignableFrom(o) ? 1 : 0);
+        for (var k : kinds) see(k.getClassLoader() == null ? 0 : 1);
+    }
+
     static void threads() throws Exception {
         String[] names = new String[4];
         Thread[] ts = new Thread[4];
@@ -270,6 +307,7 @@ public class Leaves {
             edges(); out.append(sum).append(' ');
             copies(); out.append(sum).append(' ');
             swaps(); out.append(sum).append(' ');
+            hosts(); out.append(sum).append(' ');
             threads(); out.append(sum).append('|');
         }
         throw new RuntimeException(out.toString());

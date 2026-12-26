@@ -90,7 +90,7 @@ const kin = (a: string, b: string) => a === b || `${a}>${b}` in GREW || `${b}>${
 
 /** What order and type cannot tell: `entity index` of a release is 1.21.1's field of that name, or one of its own (`~`). */
 const TOLD: Record<string, Record<string, string>> = {
-  "1.13.2": { "ocelot 13": "~Ocelot.TYPE" },
+  "1.13.2": { "ocelot 13": "~Ocelot.TYPE", "skeleton 12": "~AbstractSkeleton.SWINGING_ARMS", "evoker 12": "~AbstractIllager.FLAGS" },
   "1.10.2": { "horse 13": "AbstractHorse.DATA_ID_FLAGS", "horse 14": "~Horse.KIND", "horse 15": "Horse.DATA_ID_TYPE_VARIANT", "horse 16": "~Horse.OWNER", "horse 17": "~Horse.ARMOR", "guardian 12": "~Guardian.FLAGS", "skeleton 12": "~Skeleton.KIND", "zombie 13": "~Zombie.KIND" },
   "1.8.9": {
     "arrow 16": "AbstractArrow.ID_FLAGS", "wolf 16": "TamableAnimal.DATA_FLAGS_ID", "ocelot 17": "~TamableAnimal.OWNER", "wolf 18": "Wolf.DATA_HEALTH_ID:float", "wolf 19": "Wolf.DATA_INTERESTED_ID", "wolf 20": "Wolf.DATA_COLLAR_COLOR",

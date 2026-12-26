@@ -1,0 +1,31 @@
+/// Which of a creature's behaviours could start now: each says which memories it needs held and which not, so most attempts can be ruled out
+/// without touching the behaviour. The rows of a brain are in the order the game tries them.
+namespace dropin
+
+/// Numbers a row: memories needed (two words), memories that must not be held (two words), the activity's bit, the row's group.
+pub const MIND_ROW: u64 = 6
+
+/// The rows from `from` on that belong to an active activity, or to the group the walk is already in, and whose memories are as they need to
+/// be, as bits of `out`; answers how many. `held` is the brain's memories, a bit each. A group is one activity at one priority: the game asks
+/// whether it is active once, as it enters it.
+/// @derived net/minecraft/world/entity/ai/Brain.startEachNonRunningBehavior
+/// @derived net/minecraft/world/entity/ai/Brain.checkMemory
+/// @derived net/minecraft/world/entity/ai/behavior/Behavior.hasRequiredMemories
+/// @derived net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder$PureMemory$1.tryTrigger
+pub fn mind_ready(rows: [u64], held0: u64, held1: u64, active: u64, inside: i64, from: u64, mut out: [u64]) -> u64 {
+    let n = rows.len() / MIND_ROW
+    let words = out.len()
+    for w in 0u64..words { out[w] = 0 }
+    let found: u64 = 0
+    let i = from
+    while i < n {
+        let r = i * MIND_ROW
+        let bad = (rows[r] & ~held0) | (rows[r + 1] & ~held1) | (rows[r + 2] & held0) | (rows[r + 3] & held1)
+        if bad == 0 && (rows[r + 4] & active != 0 || rows[r + 5].to_i64() == inside) {
+            out[i / 64] = out[i / 64] | (1u64 << (i % 64))
+            found += 1
+        }
+        i += 1
+    }
+    found
+}

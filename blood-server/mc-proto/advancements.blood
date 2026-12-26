@@ -98,10 +98,16 @@ priv fn whole_number(text: str) -> i32 {
     (v ?? 0i64).to_i32()
 }
 
+/// The data version of 1.12, whose advancements took the place of achievements.
+///
+/// @derived net/minecraft/util/datafix/fixes/AdvancementsFix
+priv const ADVANCEMENTS_SINCE: i32 = 1139
+
 /// Judges what every player did or came to hold since the last tick.
 ///
 /// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger.trigger
 pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.begun_in < ADVANCEMENTS_SINCE { return }
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
         let held: Vec<i32> = []
@@ -175,7 +181,7 @@ priv fn award(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, ai: u64, ci
     slots[si].conn.progress[at].done = true
     give_points(mut slots[si].conn, host.advancements[ai].experience)
     if host.advancements[ai].announced && host.rules.is_on("announceAdvancements") {
-        let chat = encode_advancement_chat(slots[si].conn.username, host.advancements[ai].title, host.advancements[ai].frame)
+        let chat = encode_advancement_chat(slots[si].conn.username, host.advancements[ai].title, host.advancements[ai].frame, host.begun_in)
         broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat.view_of())
     }
     true
@@ -192,7 +198,7 @@ priv fn has_met(p: Progress, name: str) -> bool {
 /// `<name> has made the advancement [<title>]`, in the words of its frame.
 ///
 /// @derived net/minecraft/advancements/AdvancementType.createAnnouncement
-priv fn encode_advancement_chat(player: str, title: str, frame: str) -> Vec<u8> {
+priv fn encode_advancement_chat(player: str, title: str, frame: str, release: i32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(player.len() + title.len() + 96u64)
     nbt_start_root(mut out)
     nbt_str(mut out, "translate", "chat.type.advancement.$frame")
@@ -201,7 +207,19 @@ priv fn encode_advancement_chat(player: str, title: str, frame: str) -> Vec<u8> 
     write_i32_be(mut out, 2)
     nbt_str(mut out, "text", player)
     nbt_end_compound(mut out)
-    nbt_worded(mut out, "chat.square_brackets", ["#$title"])
+    if release >= NAMED_SINCE {
+        nbt_worded(mut out, "chat.square_brackets", ["#$title"])
+    } else {
+        // Until 1.13 the brackets were texts of their own.
+        nbt_str(mut out, "text", "[")
+        nbt_write_key(mut out, 9u8, "extra")
+        out.push_byte(10u8)
+        write_i32_be(mut out, 2)
+        nbt_str(mut out, "translate", title)
+        nbt_end_compound(mut out)
+        nbt_str(mut out, "text", "]")
+        nbt_end_compound(mut out)
+    }
     nbt_end_compound(mut out)
     nbt_end_compound(mut out)
     write_bool(mut out, false)

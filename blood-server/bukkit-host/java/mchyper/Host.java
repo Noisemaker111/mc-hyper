@@ -69,6 +69,7 @@ public final class Host {
         server.scheduler = new HostScheduler();
         server.commandMap = new SimpleCommandMap(server, new HashMap<>());
         ((CraftServer) server).commandMap = server.commandMap;
+        server.commandMap.register("bukkit", new PluginsCommand());
         paperDefaults();
         manager = new HostPluginManager(server, server.commandMap);
         // As CraftServer wires it: plugins cast to SimplePluginManager, which hands every call on.
@@ -93,11 +94,14 @@ public final class Host {
     }
 
     /**
-     * What Paper's plugin loading asks for the plugin folder, set up as `PluginInitializerManager.load` does.
-     * Spigot-named plugins are not remapped yet, so its remapper stays off.
+     * Spigot-named plugins are not remapped yet, so Paper's remapper stays off. Paper reads this once, so it is set
+     * before anything of its runs: at Minecraft's own start, or here without one.
      */
+    static void noRemapper() { System.setProperty("paper.disablePluginRemapping", "true"); }
+
+    /** What Paper's plugin loading asks for the plugin folder, set up as `PluginInitializerManager.load` does. */
     private static void initializer(File plugins) throws ReflectiveOperationException {
-        System.setProperty("paper.disablePluginRemapping", "true");
+        noRemapper();
         Class<?> type = Class.forName("io.papermc.paper.plugin.PluginInitializerManager");
         Constructor<?> make = type.getDeclaredConstructor(java.nio.file.Path.class, java.nio.file.Path.class);
         make.setAccessible(true);
@@ -129,7 +133,63 @@ public final class Host {
         }
     }
 
-    public static void op(String name) { Log.ops.add(name); }
+    public static void op(String name) { operator(name, true); }
+    public static void deop(String name) { operator(name, false); }
+
+    /** CraftHumanEntity.setOp: an online player's permissions are worked out again. */
+    private static void operator(String name, boolean is) {
+        if (is) Log.ops.add(name);
+        else Log.ops.remove(name);
+        Player online = server == null ? null : server.getPlayerExact(name);
+        if (online != null) online.recalculatePermissions();
+    }
+
+    /** `/plugins`, in the words and components of Paper's own command, whose formatting is used as it is. */
+    private static final class PluginsCommand extends org.bukkit.command.Command {
+        PluginsCommand() {
+            super("plugins", "Gets a list of plugins running on the server", "/plugins", List.of("pl"));
+            setPermission("bukkit.command.plugins");
+        }
+
+        @Override public boolean execute(CommandSender sender, String label, String[] args) {
+            if (!testPermission(sender)) return true;
+            java.util.TreeMap<String, Object> paper = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            java.util.TreeMap<String, Object> bukkit = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            for (org.bukkit.plugin.Plugin plugin : manager.getPlugins()) {
+                PluginMeta meta = plugin.getPluginMeta();
+                (meta instanceof PaperPluginMeta ? paper : bukkit).put(meta.getDisplayName(), provider(plugin));
+            }
+            try {
+                Class<?> command = Class.forName("io.papermc.paper.command.PaperPluginsCommand");
+                java.lang.reflect.Method format = command.getDeclaredMethod("formatProviders", java.util.TreeMap.class);
+                format.setAccessible(true);
+                sender.sendMessage(Component.text("Server Plugins (%s):".formatted(paper.size() + bukkit.size()), NamedTextColor.WHITE));
+                for (var section : java.util.Map.of("PAPER_HEADER", paper, "BUKKIT_HEADER", bukkit).entrySet().stream()
+                        .sorted(java.util.Comparator.comparing((java.util.Map.Entry<String, java.util.TreeMap<String, Object>> e) -> e.getKey()).reversed()).toList()) {
+                    if (section.getValue().isEmpty()) continue;
+                    Field header = command.getDeclaredField(section.getKey());
+                    header.setAccessible(true);
+                    sender.sendMessage((Component) header.get(null));
+                    for (Object line : (List<?>) format.invoke(null, section.getValue())) sender.sendMessage((Component) line);
+                }
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+            return true;
+        }
+
+        /** What Paper's formatting asks of a provider: the plugin's description and whether it started. */
+        private static Object provider(org.bukkit.plugin.Plugin plugin) {
+            return java.lang.reflect.Proxy.newProxyInstance(Host.class.getClassLoader(),
+                    new Class<?>[] {io.papermc.paper.plugin.provider.PluginProvider.class, io.papermc.paper.plugin.provider.ProviderStatusHolder.class},
+                    (self, method, args) -> switch (method.getName()) {
+                        case "getMeta" -> plugin.getPluginMeta();
+                        case "getLastProvidedStatus" -> plugin.isEnabled()
+                                ? io.papermc.paper.plugin.provider.ProviderStatus.INITIALIZED : io.papermc.paper.plugin.provider.ProviderStatus.ERRORED;
+                        default -> null;
+                    });
+        }
+    }
 
     /** Constructs the plugin with Paper's class loader and runs onLoad. "" or why not. */
     public static String load(String jarPath) {

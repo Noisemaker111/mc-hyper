@@ -124,6 +124,36 @@ priv fn watched_18(mut d: Doc, root: u32) -> bool {
     some
 }
 
+/// Before 1.17 one packet told of a fight's start, its end and a death; 1.8's server never sent it.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerCombatKillPacket
+priv fn combat_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) {
+    if t.proto == P_1_8 {
+        s.drop_packet(name)
+        return
+    }
+    d.set_int(root, "event", match name { "enter_combat_event" => 0, "end_combat_event" => 1, _ => 2 })
+    // The newer packets no longer name the killer.
+    d.set_int(root, "entityId", -1)
+    emit(t.client, mut s, true, "play", "combat_event", d, root)
+    s.translated += 1
+}
+
+/// The entity event a blow was shown by, which told what had hurt.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn hurt_event(proto: i32, damage: str) -> i64 {
+    if proto == P_1_8 { return 2 }
+    match damage.replace("minecraft:", "") {
+        "thorns" => 33,
+        "drown" => 36,
+        "in_fire" | "on_fire" | "campfire" | "lava" | "hot_floor" | "fireball" | "unattributed_fireball" => 37,
+        "sweet_berry_bush" if proto >= P_1_14 => 44,
+        "freeze" if proto >= P_1_17 => 57,
+        _ => 2,
+    }
+}
+
 /// The attributes 1.21 added, which later releases name without the kind of thing that has them.
 priv const BARE_ATTRIBUTES: str = " burning_time explosion_knockback_resistance mining_efficiency movement_efficiency oxygen_bonus sneaking_speed submerged_mining_speed sweeping_damage_ratio water_movement_efficiency "
 
@@ -397,7 +427,11 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
             d.set(root, "windowTitle", title)
         }
     } else if name == "set_slot" || name == "window_items" || name == "craft_progress_bar" {
-        if name != "craft_progress_bar" { s.state_id = d.num(root, "stateId") }
+        if name != "craft_progress_bar" {
+            s.state_id = d.num(root, "stateId")
+            let window = d.num(root, "windowId")
+            if !(display_protocol(t.proto) && name == "set_slot" && (window < 0 || window >= 254)) { s.seen_state = s.state_id }
+        }
         if !pad_down(mut s, mut d, name, root) { return false }
         if json_text(t.proto) && drop_crafter_result(mut s, mut d, name, root) { return false }
     } else if name == "sound_effect" || name == "entity_sound_effect" {
@@ -515,6 +549,8 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     if s.fresh >= 0 && name != "entity_metadata" && name != "bundle_delimiter" { send_starts(t, mut s) }
     // 1.13 to 1.17 name the hand, not the slot, when they edit a book.
     if name == "held_item_slot" && body.len() > r.id_len { s.held = body[r.id_len].to_u64() % 9 }
+    // The puff of a dead mob was the client's own doing until 1.17.
+    if name == "entity_status" && t.proto < P_1_17 && body.len() > r.id_len + 4 && body[r.id_len + 4] == 60u8 { return }
     if t.same.contains("c/$name") {
         let .Some(at) = t.client.packet_by_name("play", "c", name) else { return }
         let out = std.bytes.Bytes.with_capacity(body.len() + 2)
@@ -547,6 +583,30 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         s.drop_packet(name)
         return
     }
+    // `/kill` had no damage of its own before 1.19.4: it dropped the victim out of the world.
+    if t.proto < P_1_19_4 && (name == "system_chat" || name == "death_combat_event") {
+        for i in 0..d.n.len() {
+            if d.n[i].s == "death.attack.genericKill" { d.n[i].s = "death.attack.outOfWorld" }
+        }
+    }
+    if t.proto < P_1_17 && name.ends_with("_combat_event") {
+        combat_down(t, mut s, name, mut d, root)
+        return
+    }
+    // Before 1.19.4 a hurt was told as an event of the entity.
+    if name == "damage_event" && t.proto < P_1_19_4 {
+        let out = d.object()
+        d.set_int(out, "entityId", d.num(root, "entityId"))
+        let kind = d.num(root, "sourceTypeId")
+        let by: str = if kind >= 0 && kind.to_u64() < s.server_damages.len() { s.server_damages[kind.to_u64()].clone() } else { "" }
+        let event: i64 = hurt_event(t.proto, by)
+        // `/kill` tells these clients only of the player's own hurt: a mob's death event says the rest.
+        if by == "minecraft:generic_kill" && d.num(root, "entityId") != s.own_entity { return }
+        d.set_int(out, "entityStatus", event)
+        emit(t.client, mut s, true, "play", "entity_status", d, out)
+        s.translated += 1
+        return
+    }
     if name == "damage_event" {
         let kind = d.num(root, "sourceTypeId")
         if kind < 0 || kind.to_u64() >= s.damage_map.len() || s.damage_map[kind.to_u64()] < 0 {
@@ -555,8 +615,6 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         }
         d.set_int(root, "sourceTypeId", s.damage_map[kind.to_u64()].to_i64())
     }
-    // The puff of a dead mob was the client's own doing until 1.17.
-    if name == "entity_status" && t.proto < P_1_17 && d.num(root, "entityStatus") == 60 { return }
     if name == "spawn_entity_experience_orb" { note_orb(t, mut s, d.num(root, "entityId")) }
     if low_world(t.proto) && low_world_down(t, mut s, name, mut d, root)? { return }
     if book_down(t, mut s, name) {
@@ -577,6 +635,7 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         s.translated += 1
         return
     }
+    if name == "login" { s.own_entity = d.num(root, "entityId") }
     if name == "declare_commands" { commands_down(t, mut d, root) }
     if translate_play_recipes(t, mut s, name, mut d, root) { return }
     if name == "world_particles" {
@@ -667,6 +726,8 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if book_up(t, mut s, name, mut d, root) { return }
     if station_up(t, mut s, name, d, root) { return }
+    // A click from the newest state the client was shown has missed nothing.
+    if display_protocol(t.proto) && name == "window_click" && d.num(root, "stateId") == s.seen_state { d.set_int(root, "stateId", s.state_id) }
     if newer_up(t, mut s, name, mut d, root) { return }
     if low_world(t.proto) {
         if name == "window_click" {

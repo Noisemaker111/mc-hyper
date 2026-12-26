@@ -276,7 +276,7 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
     let found = match entities_named(slots, if tokens.len() >= 2u64 { tokens[1].clone() } else { "@s" }, asker, host) { .Ok(f) => f, .Err(why) => return why }
     for p in found.view_of() {
         match p.among {
-            .Players => kill_player(mut slots, p.id.to_i64().to_u64()),
+            .Players => kill_player(mut slots, p.id.to_i64().to_u64(), if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL }),
             .Mobs => {
                 let .Some(mi) = host.mobs.find_index_by_id(p.id) else { continue }
                 // A stand has no death to die.
@@ -312,13 +312,18 @@ priv fn drop_from<T>(mut slots: Vec<SessionSlot>, mut pool: Vec<T>, id: i32, num
     }
 }
 
+/// `DataVersion` of 1.20: before it whoever was killed fell out of the world.
+///
+/// @derived net/minecraft/world/damagesource/DamageTypes.GENERIC_KILL
+priv const KILLED_SINCE: i32 = 3463
+
 /// `/kill` works in any game mode and through the pause after a hit.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.kill
-priv fn kill_player(mut slots: Vec<SessionSlot>, who: u64) {
+priv fn kill_player(mut slots: Vec<SessionSlot>, who: u64, kind: i32) {
     let mode: i32 = slots[who].conn.game_mode
     slots[who].conn.game_mode = 0
     slots[who].conn.hurt_cooldown = 0u8
-    let _died: bool = apply_damage_to_player(mut slots, who, 1.0e9f32, DAMAGE_TYPE_GENERIC_KILL, 0, "was killed")
+    let _died: bool = apply_damage_to_player(mut slots, who, 1.0e9f32, kind, 0, "was killed")
     slots[who].conn.game_mode = mode
 }

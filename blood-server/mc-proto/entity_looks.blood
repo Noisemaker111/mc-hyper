@@ -48,6 +48,40 @@ priv fn read_stacks(tags: anvil.NbtCompound, key: str, mut books: BookStore) -> 
     out
 }
 
+/// The data version of 1.9, whose arrows can be tipped, and of 1.13, from which an arrow tipped with nothing has no colour.
+///
+/// @derived net/minecraft/world/entity/projectile/Arrow.updateColor
+priv const TIPPED_SINCE: i32 = 169
+priv const UNTIPPED_PLAIN_SINCE: i32 = 1451
+
+/// The colour of a potion of nothing, which every arrow read from its tags had between those two.
+///
+/// @derived net/minecraft/world/item/alchemy/PotionContents.BASE_POTION_COLOR
+priv const WATER_COLOR: i32 = 3694022
+
+/// What a release before this one made of an arrow's tags.
+///
+/// @derived net/minecraft/world/entity/projectile/Arrow.readAdditionalSaveData
+pub fn old_arrow_look(mut look: EntityLook, tags: anvil.NbtCompound, release: i32) {
+    if release < TIPPED_SINCE || release >= UNTIPPED_PLAIN_SINCE { return }
+    if tags.contains("Color") || tags.contains("Potion") || tags.contains("CustomPotionEffects") { return }
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    say_int(mut out, 10u8, WATER_COLOR, -1)
+    for b in out.view_of() { look.values.push(b) }
+}
+
+/// The data version of 1.16.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.readAdditionalSaveData
+priv const DIRECTION_NEEDLESS_SINCE: i32 = 2566
+
+/// Until 1.16 a fireball read from tags that do not say which way it flies was gone at once.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.readAdditionalSaveData
+pub fn lost_without_direction(kind: str, tags: anvil.NbtCompound, release: i32) -> bool {
+    release < DIRECTION_NEEDLESS_SINCE && !tags.contains("direction") && (kind == "wither_skull" || kind.ends_with("fireball"))
+}
+
 /// What `tags` say of the look of a `kind`.
 ///
 /// @derived net/minecraft/world/entity/Entity.load

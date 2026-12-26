@@ -481,6 +481,21 @@ function numericItems(to: string, blocks: number[]) {
   // one: 1.12's `stone_stairs` is today's `cobblestone_stairs`, its `pumpkin` today's `carved_pumpkin`.
   const claimed = new Set(byFlat.values());
   for (const e of old.itemsArray) if (!byFlat.has(e.name) && !claimed.has(e.id * 65536)) byFlat.set(e.name, e.id * 65536);
+  // What the game's own upgrader makes of each old name and data value, turned round, outranks the flattening's
+  // block table: a bed or a sign was never its block. Of several old things with one new name, the one spelled like it
+  // goes first, then the first listed.
+  const upgraded = new Set<string>();
+  const table = readFileSync(new URL("../../blood-server/mc-proto/old_names.blood", import.meta.url), "utf8");
+  const rows = new RegExp(`ITEMS_1_${to === "1.8.9" ? 8 : 12}: str = "(.*)"`).exec(table)![1].split("|").map((row) => /^(\w+)\.(\d+)=(\w+);(.*)/.exec(row)!);
+  // A damage shown no differently is no thing of its own.
+  const plain = new Map(rows.filter((m) => m[2] === "0").map((m) => [m[1], m[4]]));
+  const spelled = ([, name, , now]: string[]) => (name?.replaceAll("_", "") === now?.replaceAll("_", "") ? 0 : 1);
+  for (const [, name, damage, now, shown] of rows.sort((a, b) => spelled(a) - spelled(b))) {
+    const was: any = old.itemsByName[name] ?? old.blocksByName[name];
+    if (!was || upgraded.has(now) || (damage !== "0" && shown === plain.get(name))) continue;
+    upgraded.add(now);
+    byFlat.set(now, was.id * 65536 + Number(damage));
+  }
   const out: number[] = [];
   const custom: { id: number; name: string; display: string; base: number; key: number; block: boolean }[] = [];
   const have = src.itemsArray.filter((e: any) => e.id && byFlat.has(e.name));
