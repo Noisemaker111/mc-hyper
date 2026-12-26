@@ -167,15 +167,21 @@ priv fn show_aggressive(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, on: bool
 /// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
 priv const FIRST_TICK_TOLD_AT: u32 = 2u32
 
+/// The data version of 1.21.11, whose allays may have a double from the start; in 1.21.4 they still
+/// said so on their first tick. The releases between were not looked at.
+///
+/// @derived net/minecraft/world/entity/animal/allay/Allay.defineSynchedData
+pub const ALLAY_READY_SINCE: i32 = 4671
+
 /// What some kinds change of themselves on their first tick: an allay may have a double, a bat lets go
 /// of the ceiling, and a fireball burns.
 ///
 /// @derived net/minecraft/world/entity/animal/allay/Allay.updateDuplicationCooldown
 /// @derived net/minecraft/world/entity/ambient/Bat.readAdditionalSaveData
 /// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.tick
-priv fn tell_first_tick(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, name: str) {
+priv fn tell_first_tick(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, name: str, begun_in: i32) {
     let (index, serializer, value): (u8, i32, u8) = match name {
-        "allay" => (17u8, 8, 1u8),
+        "allay" if begun_in < ALLAY_READY_SINCE => (17u8, 8, 1u8),
         "bat" => (16u8, 0, 0u8),
         "fireball" | "small_fireball" => (0u8, 0, 1u8),
         _ => return,
@@ -219,7 +225,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             remove_mob_at(mut slots, mut host, mi)
             continue
         }
-        if mv.lived[mi] == FIRST_TICK_TOLD_AT { tell_first_tick(mut slots, mi, eid, mc_tick.mob_kind_name(kind)) }
+        if mv.lived[mi] == FIRST_TICK_TOLD_AT { tell_first_tick(mut slots, mi, eid, mc_tick.mob_kind_name(kind), host.begun_in) }
         if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
             // A bolt and a set of fangs are over by themselves; a spawner given nothing to leave is done at once.
             if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" || mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }

@@ -81,6 +81,9 @@ public final class Moves {
 
     public static long mapWords() { return (long) Collide.SLOTS * Collide.WORDS; }
 
+    /** By map slot: goes up whenever a block of it became or stopped being air, a fluid, or one that acts on a body inside it. */
+    public static final int[] changed = Collide.CHANGED;
+
     public static int build(Object states) { return Collide.build(states); }
 
     public static boolean sample() { return SHADOW.sample(); }
