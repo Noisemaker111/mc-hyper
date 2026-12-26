@@ -122,9 +122,14 @@ public abstract class PlayerBase implements Player {
     public Server getServer() { return Bukkit.getServer(); }
     public boolean isOnline() { return true; }
     public Player getPlayer() { return this; }
-    public void sendMessage(String message) { Log.send(name, message); }
-    public void sendMessage(String... messages) { for (String m : messages) Log.send(name, m); }
-    public void sendMessage(UUID sender, String message) { Log.send(name, message); }
+    public void sendMessage(String message) {
+        // CraftPlayer.sendRawMessage: the text's colour codes become components, a message a line.
+        for (net.minecraft.network.chat.Component line : org.bukkit.craftbukkit.util.CraftChatMessage.fromString(message)) {
+            Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSystemChatPacket(line, false));
+        }
+    }
+    public void sendMessage(String... messages) { for (String m : messages) sendMessage(m); }
+    public void sendMessage(UUID sender, String message) { sendMessage(message); }
     public void sendMessage(UUID sender, String... messages) { sendMessage(messages); }
 
     public org.bukkit.inventory.PlayerInventory getInventory() { return Menus.inventory(this); }

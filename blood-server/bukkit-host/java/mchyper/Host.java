@@ -132,7 +132,16 @@ public final class Host {
         }
     }
 
-    public static void op(String name) { Log.ops.add(name); }
+    public static void op(String name) { operator(name, true); }
+    public static void deop(String name) { operator(name, false); }
+
+    /** CraftHumanEntity.setOp: an online player's permissions are worked out again. */
+    private static void operator(String name, boolean is) {
+        if (is) Log.ops.add(name);
+        else Log.ops.remove(name);
+        Player online = server == null ? null : server.getPlayerExact(name);
+        if (online != null) online.recalculatePermissions();
+    }
 
     /** Constructs the plugin with Paper's class loader and runs onLoad. "" or why not. */
     public static String load(String jarPath) {

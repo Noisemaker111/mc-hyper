@@ -745,6 +745,17 @@ fn plugin_fire(
     ran.0
 }
 
+/// Tells the plugins' `isOp` that a player was made an operator, or no longer is one.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftHumanEntity.setOp
+fn plugin_operator(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, making: bool) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.enabled.is_empty() { return }
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", if making { "op" } else { "deop" }, "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() { host.plugin_log.push("telling plugins about ${name}'s operator change failed: ${ran.1}") }
+}
+
 /// The chat events; the VM sends the message to whoever the listeners left as viewers.
 ///
 /// @derived io/papermc/paper/adventure/ChatProcessor.process
