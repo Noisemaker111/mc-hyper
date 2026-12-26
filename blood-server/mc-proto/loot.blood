@@ -437,8 +437,9 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
 /// @derived net/minecraft/world/level/storage/loot/predicates/LootItemCondition.test
 priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
     if c.kind()? is .Str {
-        let id: str = plain_name(c.as_str()?)
-        let .Some(raw) = data.files.get_view("minecraft:predicate/$id") else {
+        let id: str = c.as_str()?
+        let cut: u64 = id.find(":") catch { NotFound => return false }
+        let .Some(raw) = data.files.get_view("${id[0u64..cut]}:predicate/${id[cut + 1u64..id.len()]}") else {
             ctx.unbuilt.push("predicate $id")
             return false
         }
@@ -938,7 +939,8 @@ pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: Ite
     if !host.loot.has_blocks {
         return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
     }
-    let name: str = plain_name(worldgen.state_id_to_block_name_1211(state))
+    // A block newer than 1.21.1 is named by its pack, not by the game's own list.
+    let name: str = plain_name(if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { worldgen.state_id_to_block_name_1211(state) } else { host.books.pack.blocks.name_of(state) })
     let table: str = table_of_any(host.loot, "blocks/$name")
     if !host.loot.files.contains(table_file(table)) {
         // On a wall it drops like the one on the ground; the rest without a table drop nothing.
