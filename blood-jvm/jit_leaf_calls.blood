@@ -2,7 +2,8 @@
 /// site is a leaf one, compiled code would otherwise leave at it every time. Its way goes to the method the call
 /// selects, compiled; a call that selects the native identity `hashCode` (`Object.hashCode`,
 /// `System.identityHashCode`) gets a way to a stub that answers it (`STUB_IDENTITY`, `jit_native.blood`).
-/// Bodies over strings, boxes and arrays stay leaves: their receivers are not instances compiled code can see.
+/// `System.arraycopy` and `Unsafe`'s compare-and-set go to stubs too.
+/// Bodies that make objects stay leaves.
 namespace jvm
 
 /// Leaf bodies whose method compiled code calls instead.
@@ -12,7 +13,7 @@ priv fn jit_leaf_calls(leaf: u32) -> bool {
         || leaf == LEAF_REQUIRE_NON_NULL || leaf == LEAF_IDENTITY_HASH || leaf == LEAF_ROTATE_LEFT || leaf == LEAF_BYTE_UNSIGNED
         || leaf == LEAF_SHORT_REVERSE || leaf == LEAF_MIN_INT || leaf == LEAF_MAX_INT || leaf == LEAF_FLOOR_MOD
         || leaf == LEAF_CHECK_INDEX || leaf == LEAF_CHECK_FROM_TO || leaf == LEAF_CHECK_FROM_SIZE || leaf == LEAF_TABLE_SIZE_FOR
-        || leaf == LEAF_CURRENT_THREAD
+        || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF
 }
 
 /// Link the leaf call site at `site` for the operands below `sp`: the method it selects for an instance receiver
@@ -26,6 +27,7 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
         if vm.state.main_thread_ref == 0u32 { return false }
         return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_THREAD))
     }
+    if leaf == LEAF_ARRAYCOPY { return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_ARRAYCOPY)) }
     let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
     let key = "$name$descriptor"
     let receiver_class: u32 = 0u32
@@ -44,6 +46,10 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
     let key_class = jit_instance_key(receiver_class)
     let way = jit_free_way(vm, site, op, key_class)
     if way > CALL_WAYS { return false }
+    if leaf >= LEAF_CAS_INT && leaf <= LEAF_CAS_REF {
+        jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_CAS_INT + (leaf - LEAF_CAS_INT).to_u64()), key_class.to_u64())
+        return true
+    }
     let owner_name = vm.classes.view_of()[target.0.to_u64()].name.clone()
     if (owner_name == "java/lang/Object" && key == "hashCode()I") || (owner_name == "java/lang/System" && key == "identityHashCode(Ljava/lang/Object;)I") {
         jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_IDENTITY), key_class.to_u64())
@@ -78,6 +84,10 @@ const STRING_IS_LATIN1: i32 = 6i32
 const STRING_CODE_POINT_AT: i32 = 7i32
 const STRING_EQUALS: i32 = 8i32
 const STRING_GET_BYTES: i32 = 9i32
+const STRING_STARTS_WITH: i32 = 10i32
+const STRING_ENDS_WITH: i32 = 11i32
+const STRING_INDEX_OF: i32 = 12i32
+const STRING_INDEX_OF_FROM: i32 = 13i32
 
 /// The string call `key` may be, one of the numbers above, or 0.
 /// @derived java/lang/String, java/lang/CharSequence
@@ -91,6 +101,10 @@ priv fn jit_string_call(key: str) -> i32 {
     if key == "codePointAt(I)I" { return STRING_CODE_POINT_AT }
     if key == "equals(Ljava/lang/Object;)Z" { return STRING_EQUALS }
     if key == "getBytes([BIB)V" { return STRING_GET_BYTES }
+    if key == "startsWith(Ljava/lang/String;)Z" { return STRING_STARTS_WITH }
+    if key == "endsWith(Ljava/lang/String;)Z" { return STRING_ENDS_WITH }
+    if key == "indexOf(I)I" { return STRING_INDEX_OF }
+    if key == "indexOf(II)I" { return STRING_INDEX_OF_FROM }
     0i32
 }
 

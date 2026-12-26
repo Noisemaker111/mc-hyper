@@ -127,17 +127,6 @@ priv fn show_hearts(mut slots: Vec<SessionSlot>, mi: u64, eid: i32) {
     send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, hearts.view_of())
 }
 
-/// The arm swings for the player too: this swing is the server's own idea.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.swing
-priv fn swing_for_all(mut slots: Vec<SessionSlot>, si: u64, offhand: bool) {
-    let out = std.bytes.Bytes.with_capacity(8u64)
-    write_varint(mut out, slots[si].conn.entity_id)
-    out.push_byte(if offhand { 3u8 } else { 0u8 })
-    send_packet(mut slots[si].conn, S2C_ANIMATE, out.view_of())
-    broadcast_swing(mut slots, si, offhand)
-}
-
 /// A held bucket is filled from a cow.
 ///
 /// @derived net/minecraft/world/entity/animal/Cow.mobInteract
@@ -204,7 +193,7 @@ priv fn use_held_on(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool
         if age < 0 || mv.coat[mi] & COAT_SHORN != 0u8 { return true }
         shear(mut slots, mut host, mi)
         wear_held(mut slots[si].conn, 1, world_roll(mut host, 1000000u64), host.books)
-        swing_for_all(mut slots, si, offhand)
+        swing_arm(mut slots, si, offhand, true)
         return true
     }
     if eats(kind, item) {
@@ -213,7 +202,7 @@ priv fn use_held_on(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool
             mv.fed_by[mi] = own
             spend_held(mut slots[si].conn, host.books)
             show_hearts(mut slots, mi, eid)
-            swing_for_all(mut slots, si, offhand)
+            swing_arm(mut slots, si, offhand, true)
             return true
         }
         if age < 0 {

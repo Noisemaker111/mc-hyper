@@ -61,39 +61,6 @@ priv fn step_entity(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
     emit(t.client, mut s, true, "play", "entity_teleport", d, root)
 }
 
-/// The entity fields 1.8 numbers: the shared flags, the custom name and a dropped item's stack.
-priv fn metadata_18(t: Tables, mut s: Session, mut d: Doc, root: u32) {
-    let .Some(list) = d.find(root, "metadata") else { return }
-    let kind = s.entity_types.lookup(d.num(root, "entityId")) ?? -1
-    let entity = if kind >= 0 && kind.to_u64() < t.entity_names.len() { t.entity_names[kind.to_u64()].clone() } else { "" }
-    let out: Vec<u32> = []
-    for i in 0..d.count(list) {
-        let e = d.at(list, i)
-        let key = d.num(e, "key")
-        let .Some(v) = d.find(e, "value") else { continue }
-        if key == 0 {
-            d.set_int(e, "type", 0)
-        } else if key == 2 && d.n[v.to_u64()].kind != K_NULL {
-            let shown = std.bytes.Bytes.new()
-            plain_text(d, v, mut shown)
-            d.set_str(e, "value", try { shown.to_str()? } catch { std.Malformed { .. } => "" })
-            d.set_int(e, "type", 4)
-        } else if key == 3 {
-            d.set_int(e, "type", 0)
-        } else if d.n[v.to_u64()].slot && entity == "item" {
-            d.set_int(e, "key", 10)
-            d.set_int(e, "type", 5)
-        } else {
-            continue
-        }
-        out.push(e)
-    }
-    if out.is_empty() { return }
-    d.n[list.to_u64()].kids = out
-    convert_slots(t, mut d, root, false)
-    emit(t.client, mut s, true, "play", "entity_metadata", d, root)
-}
-
 /// The 1.8 column: every section's block ids, then their block light, sky light and the biomes.
 priv fn column_18(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
     let .Some(raw) = d.find(root, "chunkData") else { fail Bad.Schema }
@@ -212,9 +179,6 @@ pub fn protocol_18_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: 
                 emit(t.client, mut s, true, "play", "entity_equipment", d, out)
             }
         }
-        return true
-    } else if name == "entity_metadata" {
-        metadata_18(t, mut s, mut d, root)
         return true
     } else if name == "set_slot" {
         // Slot 45 of the player's window is the off hand.
