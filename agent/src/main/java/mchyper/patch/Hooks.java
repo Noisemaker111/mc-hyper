@@ -89,6 +89,12 @@ final class Hooks {
         return i == want.size() ? all.toString() : name + " lost code of the game's";
     }
 
+    /** The same for a method whose hash is not the game's own, with the game's copy taken from the loader. */
+    static String check(ClassLoader loader, byte[] nowBytes, ClassNode now, String name, String desc) {
+        byte[] jar = original(loader, now.name);
+        return jar == null ? "the game's own copy is not given out" : check(nowBytes, now, node(jar), name, desc, false);
+    }
+
     private static String accept(byte[] bytes, MethodNode hook, String mixin, String target) {
         String id = mixin + " " + target + " " + ShapeHash.ofMethod(bytes, hook.name, hook.desc);
         return KNOWN.contains(id) ? "" : "a mod's hook not known to be harmless: " + id;

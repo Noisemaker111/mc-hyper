@@ -143,8 +143,16 @@ public final class HyperMove implements Moves.Solids {
             if (shape(l, who, cx, cy, cz) != Shapes.block()) return false;
             solid |= cx == ax && cy == ay && cz == az;
         }
-        if (solid) return true;
-        VoxelShape s = shape(l, who, ax, ay, az);
+        if (!solid) {
+            VoxelShape s = shape(l, who, ax, ay, az);
+            if (s != null && !s.isEmpty()) return false;
+        }
+        // a mod can make air carry its wearer: every block of air below the feet then does, and one of them tells
+        int under = floor(e.getBoundingBox().minY + 1e-5) - 1;
+        if (under == ay || under >> 4 < AT.getInt(4)) return true;
+        BlockGetter c = CHUNKS[((az >> 4) - AT.getInt(8)) * 2 + (ax >> 4) - AT.getInt(0)];
+        if (c == null || !c.getBlockState(POS.set(ax, under, az)).isAir()) return true;
+        VoxelShape s = shape(l, who, ax, under, az);
         return s == null || s.isEmpty();
     }
 
@@ -154,6 +162,7 @@ public final class HyperMove implements Moves.Solids {
     static Vec3 collide(Entity e, Vec3 v) {
         Level l = e.level();
         if (l.isClientSide || l.isDebug() || !Moves.on(BlockCollisions.class)) return null;
+        if (Moves.players && e instanceof net.minecraft.world.entity.player.Player) { Moves.fallback(); return null; }
         double x = v.x, y = v.y, z = v.z;
         if (x * x + y * y + z * z == 0.0) return v;
         AABB b = e.getBoundingBox();
