@@ -324,7 +324,7 @@ function farm(bots: Bot[], step: number): "stop" | void {
 
 /** Four players who each explore new land of their own, far apart: four fronts of terrain, structures and light at once, then two of them meet on a third's land. */
 function apart(bots: Bot[], step: number): "stop" | void {
-  const command = say(bots[0]), Y = 190, FAR = 1500, START = 25, FLY = 64, MEET = START + FLY;
+  const command = say(bots[0]), Y = 190, FAR = 1500, START = 25, FLY = 40, MEET = START + FLY;
   const from = [[-FAR, -FAR], [FAR, -FAR], [-FAR, FAR], [FAR, FAR]], way = [[1, 0], [0, 1], [-1, 0], [0.7, -0.7]];
   if (step === 0) for (const [i, b] of bots.entries()) { b.send("abilities", new Writer().u8(2)); command(`tp ${b.o.name} ${from[i][0]}.5 ${Y} ${from[i][1]}.5`); }
   if (step === 12) for (const b of bots) b.send("abilities", new Writer().u8(2));
