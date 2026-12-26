@@ -38,6 +38,25 @@ pub fn pack_wire_stack(mut host: WorldHost, raw: [u8], pos: u64) -> (ItemStack, 
     }
 }
 
+/// The pack's recipes, with the pack saying how long its own data on their items is.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.STREAM_CODEC
+pub fn pack_recipe_book(mut host: WorldHost, packet: [u8], ends: [u64]) -> RecipeBook needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { WireError } {
+    let book = RecipeBook.open(packet)?
+    loop {
+        host.books.extras.measuring = true
+        let asked = book.read_on(packet, ends, mut host.books)
+        host.books.extras.measuring = false
+        let .Some((at, component)) = asked else { break }
+        let end = try pack_component_end(mut host, packet[0u64..book.next_end(ends)], at, component)
+        host.pack.let_go()
+        if end is .Ok(told) { host.books.extras.ends.insert(at, told) } else { book.pass_over(ends) }
+    }
+    host.books.extras.ends.clear()
+    book.close(packet)?
+    book
+}
+
 /// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
 pub fn pack_read_stack(mut host: WorldHost, stack: u32) -> ItemStack needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let _held = host.pack.hold(stack)

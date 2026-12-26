@@ -167,9 +167,9 @@ pub fn ChunkSection.clear_dirty_mesh(mut s: ChunkSection) {
 /// - `i16_be` `non_air_count`
 /// - `PalettedContainer` block states
 /// - `PalettedContainer` biomes
-pub fn ChunkSection.encode_wire_into(s: ChunkSection, global_bits: u8, mut out: std.bytes.Bytes) {
+pub fn ChunkSection.encode_wire_into(s: ChunkSection, global_bits: u8, numbers: [u32], mut out: std.bytes.Bytes) {
     out.push_u16_be(s.non_air_count)
-    s.blocks.encode_wire_into(global_bits, mut out)
+    s.blocks.encode_wire_into(global_bits, numbers, mut out)
     encode_biomes_into(s, mut out)
 }
 
@@ -309,17 +309,17 @@ pub fn Chunk.clear_dirty_mesh(mut c: Chunk) {
 }
 
 /// Encodes all 24 sections into the exact byte buffer expected by MC 1.21.1 Overworld chunk packets.
-pub fn Chunk.encode_wire_data(c: Chunk, global_bits: u8) -> Vec<u8> {
-    c.encode_wire_data_range(global_bits, 0u64, c.sections.len())
+pub fn Chunk.encode_wire_data(c: Chunk, global_bits: u8, numbers: [u32]) -> Vec<u8> {
+    c.encode_wire_data_range(global_bits, numbers, 0u64, c.sections.len())
 }
 
 /// Encodes `count` sections starting at `start_si` (e.g. `0..24` for Overworld, `4..20` for
 /// 16-section Nether `DIM-1` and The End `DIM1` covering `Y = 0..=255`).
-pub fn Chunk.encode_wire_data_range(c: Chunk, global_bits: u8, start_si: u64, count: u64) -> Vec<u8> {
+pub fn Chunk.encode_wire_data_range(c: Chunk, global_bits: u8, numbers: [u32], start_si: u64, count: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4096u64)
     let end_si: u64 = if start_si + count > c.sections.len() { c.sections.len() } else { start_si + count }
     for si in start_si..end_si {
-        c.sections[si].encode_wire_into(global_bits, mut out)
+        c.sections[si].encode_wire_into(global_bits, numbers, mut out)
     }
     std.bytes.Bytes.into_vec(move out)
 }

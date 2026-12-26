@@ -103,6 +103,22 @@ pub fn ModPack.state_number(mut pack: ModPack, state: u32) -> i32 needs { std.sy
     if pack.static_call("net/minecraft/class_2248", "method_9507", "(Lnet/minecraft/class_2680;)I", [.Ref { id: state }])? is .Some(.Int { v }) { v } else { 0i32 }
 }
 
+/// One of the game's own blocks a mod gave more states: which are new, among all it has there from `first` on.
+priv struct AddedStates {
+    name: str
+    block: u32
+    all: u32
+    first: u32
+    states: Vec<str>
+    new: Vec<u64>
+}
+
+/// @derived java/util/Collection.toArray
+priv fn ModPack.listed(mut pack: ModPack, list: u32) -> Vec<u32> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let array = pack.hold(pack.object(list, "toArray", "()[Ljava/lang/Object;", [])?)
+    pack.vm.view_of()[0u64].objects_of(array)
+}
+
 /// Every block and item after the game's own.
 ///
 /// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
@@ -111,11 +127,42 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
     let names = intermediary_names()
     let blocks = pack.vm.view_of()[0u64].static_object(names.registries, names.blocks)
     let items = pack.vm.view_of()[0u64].static_object(names.registries, names.items)
-    pack.game_class("net/minecraft/class_2682")?
-    let nowhere: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2682", "field_12294") }
-    let origin: jvm.JvmVal = .Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_2338", "field_10980") }
     let ask = pack.questions()?
-    let next: i32 = worldgen.VANILLA_1211_STATE_COUNT.to_i64().to_i32()
+    // `next` is the next state's number here, `there` in the pack. A mod may have given one of the game's own blocks more
+    // states: the ones the game knows keep their numbers, and what is new goes after every block of the mods.
+    let next: u32 = 0u32
+    let there: u32 = 0u32
+    let sent: Vec<u32> = []
+    let added: Vec<AddedStates> = []
+    for id in 0i32..VANILLA_BLOCKS {
+        let name: str = mc_world.state_name(next)
+        let end: u32 = next
+        while end.to_u64() < worldgen.VANILLA_1211_STATE_COUNT && mc_world.state_name(end) == name { end += 1u32 }
+        let count: u32 = end - next
+        let block = pack.object(blocks, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
+        let all = pack.object(pack.object(block, "method_9595", "()Lnet/minecraft/class_2689;", [])?, "method_11662", "()Lcom/google/common/collect/ImmutableList;", [])?
+        let has: u32 = pack.number(all, "size", "()I", [])?.to_i64().to_u64().to_u32()
+        if has == count {
+            for i in 0u32..count { sent.push(there + i) }
+        } else {
+            let states = printed_states(pack.text(all, "toString")?, pack.text(block, "toString")?)
+            let plain: u64 = (pack.state_number(pack.object(block, "method_9564", "()Lnet/minecraft/class_2680;", [])?)?.to_i64().to_u64() - there.to_u64())
+            if states.len() != has.to_u64() || plain >= states.len() { fail .Stopped { why: "$name: the pack has $has states of it and lists ${states.len()}" } }
+            let known: Vec<bool> = Vec.filled<bool>(states.len(), false)
+            for s in next..end {
+                let mine = mc_world.state_props(s)
+                let at: u64 = for i in 0u64..states.len() { if !known[i] && mc_world.same_but_more(mine.view_of(), states[i], states[plain]) { break i } } else { fail .Stopped { why: "$name: a mod took a state of the game's away" } }
+                known[at] = true
+                sent.push(there + at.to_u32())
+            }
+            let new: Vec<u64> = []
+            for i in 0u64..states.len() { if !known[i] { new.push(i) } }
+            added.push(AddedStates { name, block, all: pack.hold(all), first: there, states: move states, new: move new })
+        }
+        next = end
+        there += has
+    }
+    let moved: bool = there != next
     for id in VANILLA_BLOCKS..pack.blocks {
         let block = pack.object(blocks, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
         let key = pack.object(blocks, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: block }])?
@@ -124,19 +171,39 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let listed = pack.text(all, "toString")?
         let states = printed_states(listed, pack.text(block, "toString")?)
         if states.is_empty() { fail .Stopped { why: "$name: the game lists no states for it; Java printed ${listed}" } }
-        let plain = pack.state_number(pack.object(block, "method_9564", "()Lnet/minecraft/class_2680;", [])?)?
-        for i in 0u64..states.len() {
-            let state = pack.object(all, "get", "(I)Ljava/lang/Object;", [.Int { v: i.to_i64().to_i32() }])?
-            if i == 0u64 && pack.state_number(state)? != next { fail .Stopped { why: "$name does not start at state $next: a mod gave one of the game's own blocks more states" } }
-            let gives = pack.number(state, "method_26213", "()I", [])?
-            let stops = pack.number(state, "method_26193", "(Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;)I", [nowhere, origin])?
-            out.blocks.light.push((gives & 15i32).to_i64().to_u64() | ((stops & 15i32).to_i64().to_u64() << 4u64))
-            pack.read_state(mut ask, block, state, mut out.facts)?
+        let first: u32 = pack.state_number(pack.object(all, "get", "(I)Ljava/lang/Object;", [.Int { v: 0i32 }])?)?.to_i64().to_u64().to_u32()
+        if first != there { fail .Stopped { why: "$name starts at state $first of the pack, and the blocks before it end at $there" } }
+        let plain: u32 = pack.state_number(pack.object(block, "method_9564", "()Lnet/minecraft/class_2680;", [])?)?.to_i64().to_u64().to_u32()
+        let count: u32 = states.len().to_u32()
+        if plain < first || plain >= first + count { fail .Stopped { why: "$name: its own state $plain is not one of $first to ${first + count}" } }
+        let before: u64 = pack.held_now.len()
+        pack.read_states(mut ask, block, pack.listed(all)?.view_of(), mut out.blocks.light, mut out.facts)?
+        pack.let_go_after(before)
+        if moved { for i in 0u32..count { sent.push(there + i) } }
+        out.blocks.add(mc_world.ModBlock { name, first: next, plain: (plain - first).to_u64(), states: move states })
+        next += count
+        there += count
+    }
+    for a in added {
+        let states: Vec<str> = []
+        let objects: Vec<u32> = []
+        let all = pack.listed(a.all)?
+        for i in a.new { objects.push(all[i]) }
+        pack.read_states(mut ask, a.block, objects.view_of(), mut out.blocks.light, mut out.facts)?
+        for i in a.new {
+            states.push(a.states[i].clone())
+            sent.push(a.first + i.to_u32())
         }
-        let first = next
-        next += states.len().to_i64().to_i32()
-        if plain < first || plain >= next { fail .Stopped { why: "$name: its own state $plain is not one of $first to $next" } }
-        out.blocks.add(mc_world.ModBlock { name, first: first.to_i64().to_u64().to_u32(), plain: (plain - first).to_i64().to_u64(), states: move states })
+        let count: u32 = states.len().to_u32()
+        out.blocks.add(mc_world.ModBlock { name: a.name.clone(), first: next, plain: 0u64, states: move states })
+        next += count
+    }
+    ask.close(mut pack)
+    if moved {
+        let own: Vec<u32> = Vec.filled<u32>(sent.len(), 0u32)
+        for i in 0u64..sent.len() { own[sent[i].to_u64()] = i.to_u32() }
+        out.blocks.sent = move sent
+        out.blocks.own = move own
     }
     for id in VANILLA_ITEMS..pack.items {
         let item = pack.object(items, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?

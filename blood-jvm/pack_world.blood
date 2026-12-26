@@ -47,6 +47,8 @@ pub struct AskedTick {
 pub struct PackWorld {
     /// The levels made for the pack, by the program's own dimension numbers.
     pub levels: Vec<u32>
+    /// The keys of the worlds the program runs, in its order; `levels` has 0 where the level is not made yet.
+    pub dimensions: Vec<u32>
     /// The chunks made so far; `y` is 0.
     pub chunks: Map<PackPlace, u32>
     pub answer: Vec<u8>
@@ -72,7 +74,7 @@ pub struct PackWorld {
 }
 
 /// @derived none
-pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], joined: [], heard: Set.new(), muted: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
+pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], dimensions: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], joined: [], heard: Set.new(), muted: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
 
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
@@ -145,23 +147,36 @@ priv fn number_field(vm: Vm, obj: u32, name: str) -> i32 {
     if vm.state.heap.fields_of(at.0)[at.1] is .Int { v } { v } else { 0i32 }
 }
 
-/// The dimension a level stands for.
+/// The dimension a level stands for, or -1 when it is a mod's own world, which the program does not run. A level is known by
+/// its key from the moment it is made: mods hear of each one before the next exists.
 /// @derived net/minecraft/world/level/Level.dimension
-priv fn level_number(vm: Vm, level: u32) -> i32 fails { JvmError } {
+priv fn level_number(mut vm: Vm, level: u32) -> i32 {
     for i in 0u64..vm.state.image.world.levels.len() { if vm.state.image.world.levels.view_of()[i] == level { return i.to_i64().to_i32() } }
-    fail image_error("a mod uses a level the Blood server does not have")
+    let key = ref_field(vm, level, "field_25176")
+    for i in 0u64..vm.state.image.world.dimensions.len() {
+        if vm.state.image.world.dimensions.view_of()[i] == key {
+            vm.pin(level)
+            vm.state.image.world.levels[i] = level
+            return i.to_i64().to_i32()
+        }
+    }
+    -1i32
 }
 
 /// @derived net/minecraft/core/BlockPos
-priv fn place_of(vm: Vm, level: u32, pos: u32) -> PackPlace fails { JvmError } {
-    PackPlace { dim: level_number(vm, level)?, x: number_field(vm, pos, "field_11175"), y: number_field(vm, pos, "field_11174"), z: number_field(vm, pos, "field_11173") }
+priv fn place_of(mut vm: Vm, level: u32, pos: u32) -> PackPlace {
+    PackPlace { dim: level_number(mut vm, level), x: number_field(vm, pos, "field_11175"), y: number_field(vm, pos, "field_11174"), z: number_field(vm, pos, "field_11173") }
 }
 
 /// The chunk at `x`, `z`, made from the program's blocks the first time; 0 when it has none there.
 /// @derived net/minecraft/world/level/chunk/LevelChunk.replaceWithPacketData
 priv fn mirrored_chunk(mut vm: Vm, level: u32, x: i32, z: i32, required: bool, sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let at = PackPlace { dim: level_number(vm, level)?, x, y: 0i32, z }
+    let at = PackPlace { dim: level_number(mut vm, level), x, y: 0i32, z }
     if vm.state.image.world.chunks.lookup(at) is .Some(have) { return have }
+    if at.dim < 0i32 {
+        if required { fail image_error("a mod needs chunk $x $z of its own world, which the Blood server does not run yet") }
+        return 0u32
+    }
     let known = ask_program(mut vm, HostRequest { op: HOST_CHUNK, a: at.dim, b: x, c: z, d: if required { 1i32 } else { 0i32 }, e: 0i32 }, sp, base)?
     // Another thread may have asked for it too.
     if vm.state.image.world.chunks.lookup(at) is .Some(have) { return have }
@@ -216,9 +231,9 @@ priv fn state_number_at(mut vm: Vm, chunk: u32, pos: JvmVal, sp: u64, base: u64)
 
 /// Whether the program runs the chunk named by its packed number, its `ChunkPos` or a block in it.
 /// @derived net/minecraft/server/level/ServerLevel.isPositionTickingWithEntitiesLoaded, ServerChunkCache.isPositionTicking
-priv fn chunk_runs(vm: Vm, owner: str, this: u32, named: JvmVal) -> bool fails { JvmError } {
+priv fn chunk_runs(mut vm: Vm, owner: str, this: u32, named: JvmVal) -> bool fails { JvmError } {
     let level = if owner == CHUNK_SOURCE { ref_field(vm, this, "field_13945") } else { this }
-    let dim = level_number(vm, level)?
+    let dim = level_number(mut vm, level)
     let (x, z): (i32, i32) = match named {
         .Long { v } => ((v << 32i64 >> 32i64).to_i32(), (v >> 32i64).to_i32())
         .Ref { id } => if layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), id)) == "net/minecraft/class_1923" { (number_field(vm, id, "field_9181"), number_field(vm, id, "field_9180")) } else { (number_field(vm, id, "field_11175") >> 4, number_field(vm, id, "field_11173") >> 4) }
@@ -247,7 +262,7 @@ priv fn asks_tick(mut vm: Vm, list: u32, name: str, args: [JvmVal], sp: u64, bas
         number = state_number(mut vm, plain, sp, base)?
         if number < vm.state.image.world.first_state { return answer }
     }
-    let at = place_of(vm, level, if asks { ref_field(vm, tick, "comp_253") } else { tick })?
+    let at = place_of(mut vm, level, if asks { ref_field(vm, tick, "comp_253") } else { tick })
     if !asks { return .Some(jval_int(if name == "method_8674" && vm.state.image.world.waiting.contains((at, number)) { 1i32 } else { 0i32 })) }
     if !vm.state.image.world.waiting.insert((at, number)) { return .None }
     vm.state.image.world.asked.push(AskedTick { at, block: number, due: vm.long_of(tick, "comp_254"), priority: number_field(vm, ref_field(vm, tick, "comp_255"), "field_9308") })
@@ -275,9 +290,9 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     }
     // Only chunks the program runs are ticked; `isTicking` says which of the block entities in them are.
     if name == "method_39425" { return .Some(.Some(jval_int(if vm.state.image.world.running.is_empty() { 0i32 } else { 1i32 }))) }
-    if name == "method_37114" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" { return .Some(.Some(jval_int(if chunk_runs(vm, owner, this, args[1u64])? { 1i32 } else { 0i32 }))) }
+    if name == "method_37114" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" { return .Some(.Some(jval_int(if chunk_runs(mut vm, owner, this, args[1u64])? { 1i32 } else { 0i32 }))) }
     if owner == LEVEL_CHUNK {
-        let at = place_of(vm, ref_field(vm, this, "field_12858"), jval_as_ref(args[1u64])?)?
+        let at = place_of(mut vm, ref_field(vm, this, "field_12858"), jval_as_ref(args[1u64])?)
         if !vm.state.image.world.running.contains(PackPlace { dim: at.dim, x: at.x >> 4, y: 0i32, z: at.z >> 4 }) { return .Some(.Some(jval_int(0i32))) }
         let scope = gc_enter(mut vm.state.heap, args)
         let known = try state_number_at(mut vm, this, args[1u64], sp, base)
@@ -293,8 +308,8 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     if owner == CHUNK_SOURCE {
         let level = ref_field(vm, this, "field_13945")
         if name == "method_14128" {
-            let at = place_of(vm, level, jval_as_ref(args[1u64])?)?
-            vm.state.image.world.shown.push(at)
+            let at = place_of(mut vm, level, jval_as_ref(args[1u64])?)
+            if at.dim >= 0i32 { vm.state.image.world.shown.push(at) }
             return .Some(.None)
         }
         let scope = gc_enter(mut vm.state.heap, args)
@@ -312,7 +327,8 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     }
     if name == ADD_ENTITY {
         let entity = jval_as_ref(args[1u64])?
-        let dim = level_number(vm, this)?
+        let dim = level_number(mut vm, this)
+        if dim < 0i32 { fail image_error("a mod adds an entity to its own world, which the Blood server does not run yet") }
         let kind = layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), entity))
         if kind != "net/minecraft/class_1542" && kind != "net/minecraft/class_1303" {
             // Any but an item and an orb, which the program has its own of, lives here.
@@ -327,7 +343,9 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
         vm.state.image.world.spawned.push((dim, entity))
         return .Some(.Some(jval_int(1i32)))
     }
-    let at = place_of(vm, this, jval_as_ref(args[1u64])?)?
+    let at = place_of(mut vm, this, jval_as_ref(args[1u64])?)
+    // A mod's own world has no chunk the program could show or save.
+    if at.dim < 0i32 { return .Some(.None) }
     if name == "method_8524" { vm.state.image.world.touched.push(at) } else { vm.state.image.world.changed.push(at) }
     .Some(.None)
 }
@@ -356,7 +374,8 @@ pub fn bound_owners() -> Vec<str> {
 }
 
 /// The natives of the program's world and shape tie that found nothing to bind to once their classes are loaded: the loaded
-/// class has no such method under the pack's names.
+/// class has no such method under the pack's names. A method about shapes that a mod has changed is there, and left to the
+/// game (`takes_shapes`).
 /// @derived JNI RegisterNatives
 pub fn Vm.unbound_natives(vm: Vm) -> Vec<str> {
     let out: Vec<str> = []
@@ -368,7 +387,7 @@ pub fn Vm.unbound_natives(vm: Vm) -> Vec<str> {
         let .Some(cid) = vm.state.class_map.lookup(game) else { continue }
         let found = false
         for m in vm.classes.view_of()[cid.to_u64()].methods.view_of() {
-            if layer_method(vm.state, m.name, m.descriptor) == name && (m.access_flags & ACC_NATIVE) != 0u16 { found = true }
+            if layer_method(vm.state, m.name, m.descriptor) == name && ((m.access_flags & ACC_NATIVE) != 0u16 || shape_owner(owner)) { found = true }
         }
         if !found { out.push("$game has no method of its answers to $name") }
     }
