@@ -29,7 +29,7 @@ The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed w
 
 ## Score
 
-A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score. The queue that merges a change writes each number below from its own run of the scorer; nobody types one. It runs on builder machines and is not independently audited.
+A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score. The queue that merges a change writes each number below from its own run of the scorer; nobody types one. It runs on GitHub's machines and is not independently audited.
 
 - **Hyper MC drop-in:** no verified score yet
 - **Hyper MC server:** [![recorded features matched](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Noisemaker111/mc-hyper/score/badge.json)](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md). The pack is [still too small](truth-pack/README.md#what-is-missing), and the last three families are [just recorded](truth-pack/README.md#what-is-in-it). A world of another release that already holds chests, mobs or players opens read-only, because those are not converted yet

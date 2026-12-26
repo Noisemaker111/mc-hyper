@@ -65,3 +65,46 @@ jobs:
         run: |
           bash .github/blood-tests.sh ${{ matrix.job }}
           rm -rf ~/.cache/blood/objs # a second copy of what .blood holds
+  score: # what the queue's scorer builds and plays with, so the queue compiles only the change itself
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: hyper-v1
+          persist-credentials: false
+      - run: echo "trunk=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4 # the games the recordings are played with: the same until the recordings change
+        with:
+          path: |
+            ~/.cache/mc-hyper/truth/files
+            ~/.cache/mc-hyper/truth/folders
+            ~/.cache/mc-hyper/truth/stock-1.21.1
+            ~/.mmt
+          key: score-files-${{ hashFiles('truth-pack/server/**') }}
+          restore-keys: score-files-
+      - id: kept
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mc-hyper/truth/build
+          key: score-build-${{ env.trunk }} # made from nothing each time, like the others
+      - if: steps.kept.outputs.cache-hit != 'true'
+        name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: steps.kept.outputs.cache-hit != 'true'
+        name: Trunk's server, and the games it is played with
+        run: |
+          bun truth-pack/server/score.ts --against HEAD
+      - if: steps.kept.outputs.cache-hit != 'true'
+        name: Trunk's server again, in the folder the scorer keeps for trunk
+        # It builds there only when the change differs from trunk. Both at once from nothing took 234 of the scorer's 285 s.
+        run: |
+          echo "// not trunk" >> blood-server/mc-proto/session.blood
+          bun truth-pack/server/score.ts --against HEAD flat
