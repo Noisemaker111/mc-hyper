@@ -1,0 +1,400 @@
+/// What NeoForge reads out of every class of every mod at each start: its name, parents and annotations. NeoForge walks
+/// the jar as a file system and reads each class twice, once for that and once to look for a signature: for 160,000
+/// classes, a minute and a half on one core. Here the jar is read once, and NeoForge's own visitor is given each class
+/// cut down to what it looks at, in the order it would have met them. A jar out of the ordinary goes NeoForge's way.
+namespace jvm
+
+const MOD_SCANNER: str = "net/neoforged/fml/loading/modscan/Scanner"
+priv const OPEN_SCAN: str = "blood$$openScan"
+priv const NEXT_CLASS: str = "blood$$nextClass"
+priv const CLASS_VISITOR: str = "net/neoforged/fml/loading/modscan/ModClassVisitor"
+priv const CLASS_READER: str = "org/objectweb/asm/ClassReader"
+priv const MOD_FILE: str = "net/neoforged/fml/loading/moddiscovery/ModFile"
+priv const JAR_STATUS: str = "cpw/mods/jarhandling/SecureJar$$Status"
+/// The newest class files every ASM a NeoForge for 1.21 comes with reads: Java 21's.
+priv const NEWEST_SCANNED: u64 = 65u64
+
+/// The classes of one jar still to be handed out.
+@derive(bind.Pack)
+pub struct ModScan {
+    classes: Vec<Vec<u8>>
+    at: u64
+}
+
+/// Puts the loop over `blood$nextClass` into `Scanner.scan`, before the walk it does itself, which stays for the jars
+/// `blood$openScan` turns down. A NeoForge that has the method another way keeps its own.
+/// @derived net/neoforged/fml/loading/modscan/Scanner.scan and fileVisitor
+priv fn write_mod_scan(mut class: LoadedClass) {
+    let .Some(i) = class.method_map.lookup("scan()Lnet/neoforged/neoforgespi/language/ModFileScanData;") else { return }
+    let old = class.methods.view_of()[i].bytecode.clone()
+    // `new ModFileScanData` in slot 1, `addModFileInfo`, then from 19 `fileToScan.scanFile(..)` and `return`.
+    if old.len() != 35u64 || old[7u64] != 0x4cu8 || old[16u64] != 0xb6u8 || old[19u64] != 0x2au8 || old[20u64] != 0xb4u8 || old[30u64] != 0xb6u8 || old[33u64] != 0x2bu8 || old[34u64] != 0xb0u8 { return }
+    if class.cp_resolved.len() + 16u64 > 65_535u64 { return }
+    let data = "net/neoforged/neoforgespi/language/ModFileScanData"
+    let code: Vec<u8> = []
+    for k in 0u64..19u64 { code.push(old[k]) }
+    code.push(0x2au8)
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, MOD_SCANNER, OPEN_SCAN, "(Ljava/lang/Object;)I"))
+    // `istore_2; iload_2; iflt <NeoForge's walk>`
+    for b in [0x3du8, 0x1cu8, 0x9bu8, 0u8, 0u8] { code.push(b) }
+    let refused = code.len() - 3u64
+    let top = code.len()
+    code.push(0x1cu8)
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, MOD_SCANNER, NEXT_CLASS, "(I)[B"))
+    // `astore_3; aload_3; ifnull <done>`
+    for b in [0x4eu8, 0x2du8, 0xc6u8, 0u8, 0u8] { code.push(b) }
+    let done = code.len() - 3u64
+    class.cp_resolved.push(.ClassRef { name: CLASS_VISITOR.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    code.push(0x59u8)
+    put_pooled(mut code, 0xb7u8, pool_member(mut class, CLASS_VISITOR, "<init>", "()V"))
+    for b in [0x3au8, 4u8] { code.push(b) }
+    class.cp_resolved.push(.ClassRef { name: CLASS_READER.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    for b in [0x59u8, 0x2du8] { code.push(b) }
+    put_pooled(mut code, 0xb7u8, pool_member(mut class, CLASS_READER, "<init>", "([B)V"))
+    for b in [0x19u8, 4u8, 0x06u8] { code.push(b) }
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, CLASS_READER, "accept", "(Lorg/objectweb/asm/ClassVisitor;I)V"))
+    for b in [0x19u8, 4u8, 0x2bu8] { code.push(b) }
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, data, "getClasses", "()Ljava/util/Set;"))
+    code.push(0x2bu8)
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, data, "getAnnotations", "()Ljava/util/Set;"))
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, CLASS_VISITOR, "buildData", "(Ljava/util/Set;Ljava/util/Set;)V"))
+    put_pooled(mut code, 0xa7u8, (65536u64 - (code.len() - top)).to_u16())
+    let after = code.len()
+    // Not signed: `fileToScan.setSecurityStatus(UNVERIFIED)`, what looking at every class comes to.
+    for k in 19u64..23u64 { code.push(old[k]) }
+    put_pooled(mut code, 0xb2u8, pool_member(mut class, JAR_STATUS, "UNVERIFIED", "Lcpw/mods/jarhandling/SecureJar$$Status;"))
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, MOD_FILE, "setSecurityStatus", "(Lcpw/mods/jarhandling/SecureJar$$Status;)V"))
+    for b in [0x2bu8, 0xb0u8] { code.push(b) }
+    let own = code.len()
+    for k in 19u64..35u64 { code.push(old[k]) }
+    code[done + 1u64] = ((after - done) >> 8u64).to_u8()
+    code[done + 2u64] = ((after - done) & 0xffu64).to_u8()
+    code[refused + 1u64] = ((own - refused) >> 8u64).to_u8()
+    code[refused + 2u64] = ((own - refused) & 0xffu64).to_u8()
+    class.methods[i].bytecode = move code
+    class.methods[i].max_stack = std.num.max(class.methods.view_of()[i].max_stack, 4u16)
+    class.methods[i].max_locals = 5u16
+    for (name, desc) in [(OPEN_SCAN, "(Ljava/lang/Object;)I"), (NEXT_CLASS, "(I)[B")] {
+        let key = "$name$desc"
+        class.method_map.insert(key.clone(), class.methods.len())
+        class.methods.push(LoadedMethod {
+            name: name.clone(), descriptor: desc.clone(), full_key: "$MOD_SCANNER.$key", access_flags: ACC_NATIVE | ACC_STATIC, has_code: false,
+            max_stack: 0u16, max_locals: 1u16, bytecode: [], spare_code: [], exception_table: [], intrinsic: 0u8, jit: 0u32, calls: 0u32, locks_itself: false,
+        })
+    }
+}
+
+/// @derived net/neoforged/fml/loading/modscan/Scanner.scan
+priv fn try_scan_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != MOD_SCANNER { return .None }
+    if name == OPEN_SCAN {
+        let .Some(raw) = plain_jar(mut vm, jval_as_ref(args[0u64])?, sp, base)? else { return .Some(.Some(jval_int(-1i32))) }
+        let .Some(classes) = cut_jar(raw.view_of()) else { return .Some(.Some(jval_int(-1i32))) }
+        vm.state.mod_scans.push(ModScan { classes: move classes, at: 0u64 })
+        return .Some(.Some(jval_int((vm.state.mod_scans.len() - 1u64).to_i32())))
+    }
+    if name != NEXT_CLASS { return .None }
+    let k = jval_as_int(args[0u64])?.to_u64()
+    let at = vm.state.mod_scans.view_of()[k].at
+    if at == vm.state.mod_scans.view_of()[k].classes.len() {
+        vm.state.mod_scans[k] = ModScan { classes: [], at: 0u64 }
+        return .Some(.Some(jval_null()))
+    }
+    let bytes = std.mem.take(mut vm.state.mod_scans[k].classes[at])
+    vm.state.mod_scans[k].at = at + 1u64
+    .Some(.Some(.Ref { id: new_bytes(mut vm, bytes.view_of()) }))
+}
+
+/// The bytes of the jar `scanner` is for, when the mod is that one jar and nothing hides part of it.
+/// @derived cpw/mods/niofs/union/UnionFileSystem.newDirStream
+priv fn plain_jar(mut vm: Vm, scanner: u32, sp: u64, base: u64) -> Option<Vec<u8>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let file = ref_field(vm, scanner, "fileToScan")
+    if file == 0u32 { return .None }
+    let .Some(.Ref { id: jar }) = call_getter(mut vm, file, "getSecureJar", sp, base)? else { return .None }
+    let .Some(.Ref { id: root }) = call_getter(mut vm, jar, "getRootPath", sp, base)? else { return .None }
+    let .Some(.Ref { id: files }) = call_getter(mut vm, root, "getFileSystem", sp, base)? else { return .None }
+    if files == 0u32 || !is_a(vm, files, "cpw/mods/niofs/union/UnionFileSystem") || ref_field(vm, files, "pathFilter") != 0u32 { return .None }
+    let paths = ref_field(vm, files, "basepaths")
+    if paths == 0u32 { return .None }
+    let .Some(.Int { v: count }) = invoke_receiver_dispatch(mut vm, "size", "()I", [.Ref { id: paths }], sp, base)? else { return .None }
+    if count != 1i32 { return .None }
+    let .Some(.Ref { id: path }) = invoke_receiver_dispatch(mut vm, "get", "(I)Ljava/lang/Object;", [.Ref { id: paths }, jval_int(0i32)], sp, base)? else { return .None }
+    if path == 0u32 { return .None }
+    if is_a(vm, path, "sun/nio/fs/UnixPath") || is_a(vm, path, "sun/nio/fs/WindowsPath") {
+        let .Some(.Ref { id: text }) = invoke_receiver_dispatch(mut vm, "toString", "()Ljava/lang/String;", [.Ref { id: path }], sp, base)? else { return .None }
+        let .StringObj { idx: held } = vm.state.heap.kinds.view_of()[text.to_u64() - 1u64] else { return .None }
+        let name = vm.state.heap.strings.view_of()[held.to_u64()].clone()
+        let .Ok(raw) = try std.sys.Fs.read(name) else { return .None }
+        return .Some(move raw)
+    }
+    // A jar inside a jar.
+    let .Some(reader) = vm.try_ensure_class_loaded("java/nio/file/Files")? else { return .None }
+    let .Some(read) = vm.classes.view_of()[reader.to_u64()].method_map.lookup("readAllBytes(Ljava/nio/file/Path;)[B") else { return .None }
+    vm.state.locals_buf[base] = .Ref { id: path }
+    let .Some(.Ref { id: bytes }) = exec_frame(mut vm, reader, read, sp, base)? else { return .None }
+    let .ByteArray { idx } = vm.state.heap.kinds.view_of()[bytes.to_u64() - 1u64] else { return .None }
+    let held = vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+    let raw: Vec<u8> = Vec.filled(held.len(), 0u8)
+    AotBridgeC.mem_read(AotBridgeC.jit_bytes_addr(held), mut raw.items.slice_mut(0u64, held.len()))
+    .Some(move raw)
+}
+
+/// @derived none
+priv fn is_a(vm: Vm, id: u32, name: str) -> bool {
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+    vm.classes.view_of()[vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()].name == name
+}
+
+/// Every class of a jar, cut down, in the order a walk of it as a file system meets them. `.None`: it is signed, or
+/// something in it is out of the ordinary.
+/// @derived jdk/nio/zipfs/ZipFileSystem.initCEN
+priv fn cut_jar(raw: [u8]) -> Option<Vec<Vec<u8>>> {
+    let .Ok(dir) = try scan_zip_central_dir(raw) else { return .None }
+    if dir.0 { return .None }
+    let entries = dir.1.view_of()
+    let .Some(order) = walked_classes(entries) else { return .None }
+    // NeoForge calls a jar without classes invalid.
+    if order.is_empty() { return .None }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(order.len())
+    for k in order.view_of() {
+        let .Ok(code) = try extract_zip_entry(raw, entries[k], false) else { return .None }
+        let .Some(cut) = cut_class(code.view_of()) else { return .None }
+        out.push(move cut)
+    }
+    .Some(move out)
+}
+
+const NO_NODE: u64 = 0xffffffffffffffffu64
+
+/// A file or directory of a jar: `child` is its first, `sibling` the next beside it.
+priv struct JarNode {
+    path: str
+    is_dir: bool
+    entry: u64
+    child: u64
+    sibling: u64
+}
+
+/// The entries that are classes, by number, as a walk meets them: the JDK links each entry in front of those before it.
+/// @derived jdk/nio/zipfs/ZipFileSystem.buildNodeTree, makeParentDirs, java/nio/file/FileTreeWalker
+priv fn walked_classes(entries: [ZipEntryRef]) -> Option<Vec<u64>> {
+    let nodes: Vec<JarNode> = []
+    let known: Map<str, u64> = Map.new()
+    for i in 0u64..entries.len() {
+        let is_dir = entries[i].path.ends_with("/")
+        let parts = entries[i].path.split("/")
+        let path = if is_dir { std.text.join(parts.slice(0u64, parts.len() - 1u64), "/") } else { entries[i].path.clone() }
+        if path.is_empty() || path.starts_with("/") || path.contains("//") || path.contains("\\") || path.starts_with("./") || path.starts_with("../") || path.contains("/./") || path.contains("/../") || path.ends_with("/.") || path.ends_with("/..") || path == "." || path == ".." { return .None }
+        if path.starts_with("META-INF/") && (path.ends_with(".SF") || path.ends_with(".sf")) { return .None }
+        if is_dir && path.ends_with(".class") { return .None }
+        let node = JarNode { path: path.clone(), is_dir, entry: i, child: NO_NODE, sibling: NO_NODE }
+        if known.lookup(path) is .Some(at) { nodes[at] = move node } else {
+            known.insert(move path, nodes.len())
+            nodes.push(move node)
+        }
+    }
+    let top = NO_NODE
+    for k in 0u64..nodes.len() {
+        let node = k
+        loop {
+            let parts = nodes.view_of()[node].path.split("/")
+            if parts.len() == 1u64 {
+                nodes[node].sibling = top
+                top = node
+                break
+            }
+            let parent = std.text.join(parts.slice(0u64, parts.len() - 1u64), "/")
+            if known.lookup(parent) is .Some(at) {
+                if !nodes.view_of()[at].is_dir { return .None }
+                nodes[node].sibling = nodes.view_of()[at].child
+                nodes[at].child = node
+                break
+            }
+            if parent.ends_with(".class") { return .None }
+            let made = nodes.len()
+            nodes.push(JarNode { path: parent.clone(), is_dir: true, entry: NO_NODE, child: node, sibling: NO_NODE })
+            known.insert(parent, made)
+            node = made
+        }
+    }
+    let order: Vec<u64> = []
+    let waiting: Vec<u64> = [top]
+    loop {
+        let .Ok(node) = try waiting.pop() else { break }
+        if node == NO_NODE { continue }
+        waiting.push(nodes.view_of()[node].sibling)
+        if nodes.view_of()[node].is_dir { waiting.push(nodes.view_of()[node].child) } else if nodes.view_of()[node].path.ends_with(".class") { order.push(nodes.view_of()[node].entry) }
+    }
+    .Some(move order)
+}
+
+/// A class file being cut. `at` runs through it; `bad` once it has run past the end.
+priv struct ClassCut {
+    at: u64
+    bad: bool
+}
+
+/// @derived JVMS §4
+priv fn ClassCut.short(mut c: ClassCut, code: [u8]) -> u64 {
+    if c.at + 2u64 > code.len() {
+        c.bad = true
+        return 0u64
+    }
+    c.at += 2u64
+    (code[c.at - 2u64].to_u64() << 8u64) | code[c.at - 1u64].to_u64()
+}
+
+/// Steps over an attribute, its name read, and gives where it ends.
+/// @derived JVMS §4.7
+priv fn ClassCut.attribute(mut c: ClassCut, code: [u8]) -> u64 {
+    let high = c.short(code)
+    let n = (high << 16u64) | c.short(code)
+    if c.at + n > code.len() { c.bad = true } else { c.at += n }
+    c.at
+}
+
+/// Whether the constant at `at` is the text `want`.
+/// @derived JVMS §4.4.7
+priv fn is_text(code: [u8], at: u64, want: str) -> bool {
+    if at + 3u64 + want.len() > code.len() || code[at] != 1u8 || code[at + 1u64] != 0u8 || code[at + 2u64].to_u64() != want.len() { return false }
+    for i in 0u64..want.len() { if code[at + 3u64 + i] != want.byte(i) { return false } }
+    true
+}
+
+/// @derived JVMS §4 (numbers are big-endian)
+priv fn put_short(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 8u64).to_u8())
+    out.push((v & 0xffu64).to_u8())
+}
+
+/// The class file `code` with its name, parents, annotations and annotated fields and methods, and nothing else: all that
+/// `ModClassVisitor` looks at. `.None` when it is newer than ASM may read, or not well formed.
+/// @derived JVMS §4.1; net/neoforged/fml/loading/modscan/ModClassVisitor
+priv fn cut_class(code: [u8]) -> Option<Vec<u8>> {
+    if code.len() < 24u64 || code[0u64] != 0xcau8 || code[1u64] != 0xfeu8 || code[2u64] != 0xbau8 || code[3u64] != 0xbeu8 { return .None }
+    let c = ClassCut { at: 6u64, bad: false }
+    if c.short(code) > NEWEST_SCANNED { return .None }
+    let count = c.short(code)
+    let pool: Vec<u64> = Vec.filled(count + 1u64, 0u64)
+    let calls_bootstraps = false
+    let i: u64 = 1u64
+    while i < count {
+        if c.at + 3u64 > code.len() { return .None }
+        pool[i] = c.at
+        let tag = code[c.at]
+        if tag == 17u8 || tag == 18u8 { calls_bootstraps = true }
+        let size: u64 = match tag {
+            1u8 => 3u64 + ((code[c.at + 1u64].to_u64() << 8u64) | code[c.at + 2u64].to_u64())
+            3u8 | 4u8 | 9u8 | 10u8 | 11u8 | 12u8 | 17u8 | 18u8 => 5u64
+            5u8 | 6u8 => 9u64
+            7u8 | 8u8 | 16u8 | 19u8 | 20u8 => 3u64
+            15u8 => 4u64
+            _ => return .None
+        }
+        c.at += size
+        i += if tag == 5u8 || tag == 6u8 { 2u64 } else { 1u64 }
+    }
+    let flags_at = c.at
+    c.at += 2u64
+    let this_class = c.short(code)
+    let parent = c.short(code)
+    let parents: Vec<u64> = [this_class, parent]
+    let interfaces = c.short(code)
+    for _ in 0u64..interfaces { parents.push(c.short(code)) }
+    if c.bad { return .None }
+    let members_at = c.at
+    // The annotated fields, then methods, each as it will be written, and how many.
+    let members: Vec<u8> = []
+    let noted = false
+    for _ in 0u64..2u64 {
+        let n = c.short(code)
+        let count_at = members.len()
+        put_short(mut members, 0u64)
+        let kept: u64 = 0u64
+        for _ in 0u64..n {
+            let from = c.at
+            c.at += 6u64
+            let attributes = c.short(code)
+            if c.bad { return .None }
+            let head = members.len()
+            let notes: u64 = 0u64
+            for _ in 0u64..attributes {
+                let start = c.at
+                let name = c.short(code)
+                let end = c.attribute(code)
+                if c.bad || name >= count { return .None }
+                if !is_note(code, pool.view_of()[name]) { continue }
+                if notes == 0u64 {
+                    for b in code[from..from + 6u64] { members.push(b) }
+                    put_short(mut members, 0u64)
+                }
+                notes += 1u64
+                for b in code[start..end] { members.push(b) }
+            }
+            if notes == 0u64 { continue }
+            members[head + 7u64] = notes.to_u8()
+            kept += 1u64
+        }
+        members[count_at] = (kept >> 8u64).to_u8()
+        members[count_at + 1u64] = (kept & 0xffu64).to_u8()
+        if kept != 0u64 { noted = true }
+    }
+    let own: Vec<u8> = []
+    let attributes: u64 = 0u64
+    let bootstraps: Option<(u64, u64)> = .None
+    let listed = c.short(code)
+    for _ in 0u64..listed {
+        let start = c.at
+        let name = c.short(code)
+        let end = c.attribute(code)
+        if c.bad || name >= count { return .None }
+        if is_note(code, pool.view_of()[name]) {
+            noted = true
+            attributes += 1u64
+            for b in code[start..end] { own.push(b) }
+        } else if is_text(code, pool.view_of()[name], "BootstrapMethods") { bootstraps = .Some((start, end)) }
+    }
+    if c.bad { return .None }
+    let out: Vec<u8> = []
+    if noted {
+        for b in code[0u64..members_at] { out.push(b) }
+        for b in members.view_of() { out.push(b) }
+        // ASM looks for these as soon as the constants say something uses them.
+        if calls_bootstraps {
+            let .Some(span) = bootstraps else { return .None }
+            attributes += 1u64
+            for b in code[span.0..span.1] { own.push(b) }
+        }
+        put_short(mut out, attributes)
+        for b in own.view_of() { out.push(b) }
+        return .Some(move out)
+    }
+    // Nothing annotated: the names alone.
+    for b in code[0u64..8u64] { out.push(b) }
+    put_short(mut out, parents.len() * 2u64 + 1u64)
+    for k in 0u64..parents.len() {
+        // Only `Object` and a module's description have no parent: the constant is there and nothing names it.
+        let at = parents.view_of()[k]
+        let named = if at == 0u64 && k == 1u64 { this_class } else { at }
+        if named >= count || code[pool.view_of()[named]] != 7u8 { return .None }
+        let text_at = pool.view_of()[named] + 1u64
+        let text = pool.view_of()[std.num.min(count, (code[text_at].to_u64() << 8u64) | code[text_at + 1u64].to_u64())]
+        if text == 0u64 || code[text] != 1u8 { return .None }
+        out.push(7u8)
+        put_short(mut out, k * 2u64 + 2u64)
+        for b in code[text..text + 3u64 + ((code[text + 1u64].to_u64() << 8u64) | code[text + 2u64].to_u64())] { out.push(b) }
+    }
+    for b in code[flags_at..flags_at + 2u64] { out.push(b) }
+    put_short(mut out, 1u64)
+    put_short(mut out, if parent == 0u64 { 0u64 } else { 3u64 })
+    put_short(mut out, parents.len() - 2u64)
+    for k in 2u64..parents.len() { put_short(mut out, k * 2u64 + 1u64) }
+    // No fields, methods or attributes.
+    for _ in 0u64..6u64 { out.push(0u8) }
+    .Some(move out)
+}
+
+/// @derived JVMS §4.7.16, §4.7.17
+priv fn is_note(code: [u8], at: u64) -> bool { is_text(code, at, "RuntimeVisibleAnnotations") || is_text(code, at, "RuntimeInvisibleAnnotations") }

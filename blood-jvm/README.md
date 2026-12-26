@@ -97,6 +97,8 @@ Not collected yet: classes are never unloaded, `WeakReference`/`SoftReference`/`
 
 `sh bench/blocks-cache.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` times the real block state cache (`Blocks` init and `rebuildCache`, without the rest of the boot) on HotSpot and on `blood-jvm` in under two minutes: CPU seconds per window of states, so a run cut short still compares. Run it for two builds at once on one host, several rounds.
 
+Run `sh conformance/mod-scan.sh <blood-jvm> <JDK 21 home> <NeoForge server folder>` after a change to `mod_scan.blood`: NeoForge's own scanner goes over every mod of the folder on HotSpot and here, and what it finds must be the same, in order.
+
 Run `sh conformance/vanilla-group.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` to check all 48 inverses in the actual `OctahedralGroup` against HotSpot. The test reads the original bundled game and dependency JARs. See the [scoreboard](../scoreboard.md) for headless pack startup measurements.
 
 ## Verified Measurements (Linux build host, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)
