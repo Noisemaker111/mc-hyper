@@ -1,0 +1,118 @@
+/// Which module reads which. Java works this out by going over every module, all it reads and all those pass on, until
+/// nothing is added. In a modpack every mod is an automatic module that reads and passes on every other, so that is the
+/// cube of the number of mods: two minutes for 468. The same answer is found here with a bit for each pair.
+namespace jvm
+
+const MODULE_RESOLVER: str = "java/lang/module/Resolver"
+/// The method the end of `Resolver.makeGraph` calls in place of its loop.
+priv const CLOSE_READS: str = "blood$$closeReads"
+priv const TWO_MAPS: str = "(Ljava/util/Map;Ljava/util/Map;)V"
+
+/// Puts a call in place of the loop that ends `makeGraph`. A Java release that has it another way keeps its own.
+/// @derived java/lang/module/Resolver.makeGraph
+priv fn write_graph_tail(mut class: LoadedClass) {
+    let found: Option<(u64, u64)> = .None
+    for i in 0u64..class.methods.len() {
+        if class.methods.view_of()[i].name != "makeGraph" { continue }
+        let code = class.methods.view_of()[i].bytecode.view_of()
+        let n = code.len()
+        // `iload 6; ifne <loop>; aload_3; areturn`: g1 is in slot 3, g2 in 4 and `changed` in 6.
+        if n < 16u64 || code[n - 7u64] != 0x15u8 || code[n - 6u64] != 6u8 || code[n - 5u64] != 0x9au8 || code[n - 2u64] != 0x2du8 || code[n - 1u64] != 0xb0u8 { continue }
+        let back: u64 = 65536u64 - read_be_u16(code, n - 4u64)
+        if back + 16u64 > n { continue }
+        let at = n - 5u64 - back
+        // The loop starts with `iconst_0; istore 6; aload_3; invokeinterface`.
+        if code[at] == 0x03u8 && code[at + 1u64] == 0x36u8 && code[at + 2u64] == 6u8 && code[at + 3u64] == 0x2du8 && code[at + 4u64] == 0xb9u8 { found = .Some((i, at)) }
+    }
+    let .Some((i, at)) = found else { return }
+    let owner = class.name.clone()
+    let call: Vec<u8> = [0x2du8, 0x19u8, 4u8]
+    put_pooled(mut call, 0xb8u8, pool_member(mut class, owner, CLOSE_READS, TWO_MAPS))
+    call.push(0x2du8)
+    call.push(0xb0u8)
+    for k in 0u64..call.len() { class.methods[i].bytecode[at + k] = call[k] }
+    let key = "$CLOSE_READS$TWO_MAPS"
+    class.method_map.insert(key.clone(), class.methods.len())
+    class.methods.push(LoadedMethod {
+        name: CLOSE_READS.clone(), descriptor: TWO_MAPS.clone(), full_key: "$owner.$key", access_flags: ACC_NATIVE | ACC_STATIC, has_code: false,
+        max_stack: 0u16, max_locals: 2u16, bytecode: [], spare_code: [], exception_table: [], intrinsic: 0u8, jit: 0u32, calls: 0u32,
+    })
+}
+
+/// The keys and values of a `HashMap`, in its own order.
+/// @derived java/util/HashMap$HashIterator.nextNode
+priv fn map_pairs(vm: Vm, map: u32) -> Vec<(u32, u32)> fails { JvmError } {
+    let out: Vec<(u32, u32)> = []
+    let table = ref_field(vm, map, "table")
+    if table == 0u32 {
+        if number_field(vm, map, "size") != 0i32 { fail .TypeMismatch { detail: "a map of modules that is no HashMap" } }
+        return out
+    }
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[table.to_u64() - 1u64] else { fail .TypeMismatch { detail: "a map of modules without a table" } }
+    for first in vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of() {
+        let node = first
+        while node != 0u32 {
+            out.push((ref_field(vm, node, "key"), ref_field(vm, node, "value")))
+            node = ref_field(vm, node, "next")
+        }
+    }
+    out
+}
+
+/// A module's number, given when it is first met. Within one resolution a module is one object.
+/// @derived none
+priv fn module_number(mut numbers: Map<u32, u64>, mut modules: Vec<u32>, module: u32) -> u64 {
+    if numbers.lookup(module) is .Some(n) { return n }
+    let n = modules.len()
+    numbers.insert(module, n)
+    modules.push(module)
+    n
+}
+
+/// Adds to each set of `reads` all that what it holds passes on (`passes`), and what that passes on in turn.
+/// @derived java/lang/module/Resolver.makeGraph
+priv fn try_module_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != MODULE_RESOLVER || name != CLOSE_READS { return .None }
+    let numbers: Map<u32, u64> = Map.new()
+    let modules: Vec<u32> = []
+    let sets: Vec<(u32, Vec<u64>)> = []
+    for (_, set) in map_pairs(vm, jval_as_ref(args[0u64])?)?.view_of() {
+        let held: Vec<u64> = []
+        for (m, _) in map_pairs(vm, ref_field(vm, set, "map"))?.view_of() { held.push(module_number(mut numbers, mut modules, m)) }
+        sets.push((set, move held))
+    }
+    let passed: Vec<(u64, Vec<u64>)> = []
+    for (from, set) in map_pairs(vm, jval_as_ref(args[1u64])?)?.view_of() {
+        let held: Vec<u64> = []
+        for (m, _) in map_pairs(vm, ref_field(vm, set, "map"))?.view_of() { held.push(module_number(mut numbers, mut modules, m)) }
+        passed.push((module_number(mut numbers, mut modules, from), move held))
+    }
+    let words: u64 = (modules.len() + 63u64) / 64u64
+    let passes: Vec<u64> = Vec.filled(words * modules.len(), 0u64)
+    for (from, held) in passed.view_of() { for m in held.view_of() { passes[from * words + m / 64u64] = passes[from * words + m / 64u64] | 1u64 << (m % 64u64) } }
+    let added: Vec<(u32, u32)> = []
+    for (set, held) in sets.view_of() {
+        let seen: Vec<u64> = Vec.filled(words, 0u64)
+        let queue: Vec<u64> = held.clone()
+        for m in held.view_of() { seen[m / 64u64] = seen[m / 64u64] | 1u64 << (m % 64u64) }
+        let at: u64 = 0u64
+        while at < queue.len() {
+            let row = queue[at] * words
+            at += 1u64
+            for w in 0u64..words {
+                let fresh: u64 = passes.view_of()[row + w] & (seen[w] ^ 18446744073709551615u64)
+                if fresh == 0u64 { continue }
+                seen[w] = seen[w] | fresh
+                for b in 0u64..64u64 {
+                    if fresh >> b & 1u64 == 0u64 { continue }
+                    queue.push(w * 64u64 + b)
+                    added.push((set, modules[w * 64u64 + b]))
+                }
+            }
+        }
+    }
+    let scope = gc_enter(mut vm.state.heap, args)
+    for (set, module) in added.view_of() { let _new = invoke_receiver_dispatch(mut vm, "add", "(Ljava/lang/Object;)Z", [.Ref { id: set }, .Ref { id: module }], sp, base)? }
+    gc_leave(mut vm.state.heap, scope)
+    .Some(.None)
+}
