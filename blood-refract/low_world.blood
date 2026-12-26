@@ -184,6 +184,54 @@ priv fn block_entity_update(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     }
 }
 
+/// Tells a client before 1.13 what a sign reads: 1.8 to 1.9.2 by the sign's own packet, later ones by
+/// the block entity's. Of the block entities only signs are told to these releases so far.
+///
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.getUpdatePacket
+pub fn sign_told(t: Tables, mut s: Session, mut d: Doc, kind: i64, x: i64, y: i64, z: i64, data: Option<u32>) {
+    if y < 0 || y > 255 || kind < 0 || kind.to_u64() >= t.block_entity_names.len() || t.block_entity_names[kind.to_u64()] != "sign" { return }
+    let .Some(nbt) = data else { return }
+    let _ = block_data_down(t, mut d, nbt)
+    let out = d.object()
+    let at = d.object()
+    d.set_int(at, "x", x)
+    d.set_int(at, "y", y)
+    d.set_int(at, "z", z)
+    d.set(out, "location", at)
+    if t.client.packet_by_name("play", "c", "update_sign").is_some() {
+        let lines = ["Text1", "Text2", "Text3", "Text4"]
+        let fields = ["text1", "text2", "text3", "text4"]
+        for i in 0..4 {
+            let line: str = if d.find(nbt, lines[i]) is .Some(_) { d.string(nbt, lines[i]) } else { "{\"text\":\"\"}" }
+            d.set_str(out, fields[i], line)
+        }
+        emit(t.client, mut s, true, "play", "update_sign", d, out)
+    } else {
+        d.nbt_str(nbt, "id", "minecraft:sign")
+        d.nbt_int(nbt, "x", 3u8, x)
+        d.nbt_int(nbt, "y", 3u8, y)
+        d.nbt_int(nbt, "z", 3u8, z)
+        d.set_int(out, "action", update_action("sign"))
+        d.set(out, "nbtData", nbt)
+        emit(t.client, mut s, true, "play", "tile_entity_data", d, out)
+    }
+}
+
+/// The signs of a chunk, told after it to the releases whose chunk is written without them.
+pub fn chunk_signs(t: Tables, mut s: Session, mut d: Doc, root: u32) {
+    let .Some(list) = d.find(root, "blockEntities") else { return }
+    let x = d.num(root, "x") * 16
+    let z = d.num(root, "z") * 16
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let packed = d.find(e, "_") ?? e
+        let dx = if d.find(packed, "x") is .Some(v) { d.as_int(v) } else { 0 }
+        let dz = if d.find(packed, "z") is .Some(v) { d.as_int(v) } else { 0 }
+        let data = d.find(e, "nbtData")
+        sign_told(t, mut s, mut d, d.num(e, "type"), x + dx, d.num(e, "y") + low_lift(s), z + dz, data)
+    }
+}
+
 /// The chunk before 1.18: sections and biomes as each release lays them out, and from 1.14 light on
 /// its own. Before 1.17 it is sixteen sections of the lifted world; 1.17 holds the server's 24.
 pub fn column(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {

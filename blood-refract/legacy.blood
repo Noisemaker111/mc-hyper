@@ -351,6 +351,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "map_chunk" {
         let chunk = legacy_chunk(t, mut d, root, low_first(s), s.dimension == "minecraft:overworld")?
         emit(t.client, mut s, true, "play", "map_chunk", d, chunk)
+        chunk_signs(t, mut s, mut d, root)
     } else if name == "explosion" {
         // Only a destroying blast lists blocks the old game should remove; a wind burst just pushes.
         let interaction = d.num(root, "block_interaction_type")
@@ -371,7 +372,10 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         d.set_int(root, "blockId", block)
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "tile_entity_data" {
-        s.drop_packet(name)
+        // The server has already put the place at this client's height.
+        let .Some(at) = d.find(root, "location") else { return }
+        let data = d.find(root, "nbtData")
+        sign_told(t, mut s, mut d, d.num(root, "action"), d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), data)
     } else if name == "game_state_change" {
         if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {
             keep_number(mut d, root, "reason")

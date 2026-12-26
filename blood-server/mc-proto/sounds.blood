@@ -21,6 +21,8 @@ pub struct Lid {
     pub viewers: i32 = 0
     /// Whether the container's one sound comes from here.
     pub voice: bool = false
+    /// The tick its closing is heard, for a release that waited for the lid to fall; 0 when none is due.
+    pub shuts_at: i64 = 0i64
     /// The tick that counts the viewers again, 0 when none is due, and whether the lid is to be told of.
     pub recheck: i64 = 0
     pub swings: bool = false
@@ -192,11 +194,21 @@ pub fn step_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let lid: Lid = host.lids[i]
         if was.viewers == 0 || lid.viewers == 0 {
             if lid.block == BLOCK_ID_BARREL { open_barrel(mut host, lid) }
-            if lid.voice { lid_sound(mut slots, host, lid, was.viewers == 0) }
+            // In 1.8 the thud came when the falling lid passed halfway.
+            host.lids[i].shuts_at = 0i64
+            if lid.voice && lid.viewers == 0 && host.begun_in < LID_THUDS_AT_ONCE_SINCE { host.lids[i].shuts_at = host.world_age + LID_FALL_TICKS }
+            else if lid.voice { lid_sound(mut slots, host, lid, was.viewers == 0) }
         }
         wake_trapped(mut host, lid)
     }
 }
+
+/// `DataVersion` of the first release that wrote one; 1.8's worlds have none.
+///
+/// @derived net/minecraft/tileentity/TileEntityChest.update
+priv const LID_THUDS_AT_ONCE_SINCE: i32 = 100
+/// A lid falls a tenth of its way each tick.
+priv const LID_FALL_TICKS: i64 = 5i64
 
 /// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter.CHECK_TICK_DELAY
 priv const LID_RECHECK_TICKS: i64 = 5i64
@@ -224,7 +236,11 @@ pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_near(mut slots, lid.dim, lid.pos.x.to_f64(), lid.pos.z.to_f64(), 64.0, S2C_BLOCK_EVENT, out.view_of())
         }
         lid.swings = false
-        if lid.viewers > 0 || lid.recheck != 0i64 { kept.push(lid) }
+        if lid.shuts_at != 0i64 && lid.shuts_at <= host.world_age {
+            lid_sound(mut slots, host, lid, false)
+            lid.shuts_at = 0i64
+        }
+        if lid.viewers > 0 || lid.recheck != 0i64 || lid.shuts_at != 0i64 { kept.push(lid) }
     }
     host.lids = move kept
 }
