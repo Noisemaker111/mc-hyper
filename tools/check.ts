@@ -1,8 +1,7 @@
 #!/usr/bin/env bun
 // Command: `bun run check` — the fast tool tests and the Rust runtime edit check in
 // parallel, each streamed with its name and timed. By hand only: a landing
-// (`door`) runs the ones its change reaches, and nothing runs after it. Pack runs and
-// desktop sessions are release or manual gates.
+// (`door`) runs the ones its change reaches, and nothing runs after it.
 import { runSteps, type Step } from "./lib/check-steps.ts";
 
 const STEPS: Step[] = [
