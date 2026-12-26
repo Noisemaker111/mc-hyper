@@ -34,6 +34,8 @@ public abstract class OfflineBase implements OfflinePlayer {
     public boolean isConnected() { return isOnline(); }
     public Player getPlayer() { return Bukkit.getPlayer(id); }
     public boolean hasPlayedBefore() { return data(id).exists(); }
+    /** When the server last saved the player; 0 for one it never saw. */
+    public long getLastPlayed() { return data(id).lastModified(); }
     public boolean isOp() { return name != null && Log.ops.contains(name); }
     public com.destroystokyo.paper.profile.PlayerProfile getPlayerProfile() { return Bukkit.createProfile(id, name); }
 
