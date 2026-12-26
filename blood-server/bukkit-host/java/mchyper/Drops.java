@@ -25,6 +25,11 @@ final class Drops {
     /** One object per item on the ground, as plugins keep them in maps. */
     private static final Map<Integer, Item> seen = new HashMap<>();
 
+    /** What plugins hang on a dropped item, as CraftBukkit keeps it. */
+    private static final org.bukkit.metadata.MetadataStoreBase<Item> metadata = new org.bukkit.metadata.MetadataStoreBase<>() {
+        protected String disambiguate(Item item, String key) { return item.getUniqueId() + ":" + key; }
+    };
+
     static Item of(int id) {
         return seen.computeIfAbsent(id, i -> (Item) Proxy.newProxyInstance(Drops.class.getClassLoader(),
                 new Class<?>[] {Item.class}, new Drop(i)));
@@ -112,6 +117,10 @@ final class Drops {
         public void setPickupDelay(int delay) { ask(id, 8, delay, 0, 0); }
         public int getTicksLived() { return (int) get(6); }
         public void remove() { get(7); }
+        public void setMetadata(String key, org.bukkit.metadata.MetadataValue value) { metadata.setMetadata((Item) seen.get(id), key, value); }
+        public List<org.bukkit.metadata.MetadataValue> getMetadata(String key) { return metadata.getMetadata((Item) seen.get(id), key); }
+        public boolean hasMetadata(String key) { return metadata.hasMetadata((Item) seen.get(id), key); }
+        public void removeMetadata(String key, org.bukkit.plugin.Plugin plugin) { metadata.removeMetadata((Item) seen.get(id), key, plugin); }
         public ItemStack getItemStack() {
             return org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitCopy(Menus.stack(Menus.fetch(Bridge.ITEM, id, 9)));
         }

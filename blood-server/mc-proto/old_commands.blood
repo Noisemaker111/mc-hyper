@@ -54,7 +54,7 @@ priv fn numbered_item(was: str, data: str) -> str {
 priv fn numbered_block(was: str, data: str, books: BookStore) -> str {
     let value: Option<u64> = try std.num.parse_u64(data)
     if value.is_none() && data != "" && data != "-1" && data != "*" && data != "default" { return "${was}[$data]" }
-    let .Some(state) = mc_world.numbered_block_state(bare_name(was), value ?? 0u64) else { return was.clone() }
+    let .Some(state) = mc_world.numbered_block_state(bare_name(was), mc_world.placed_data(bare_name(was), value ?? 0u64)) else { return was.clone() }
     let props: str = ""
     for p in books.pack.blocks.props_of(state) { props.push("${if props.is_empty() { "" } else { "," }}${p.key}=${p.value}") }
     "${books.pack.blocks.name_of(state)}${if props.is_empty() { "" } else { "[$props]" }}"
@@ -232,6 +232,9 @@ priv fn renamed_line(line: str, begun_in: i32) -> str {
                 word = one.clone()
             } else if turned && (one == "true" || one == "false") {
                 word = if one == "true" { "false" } else { "true" }
+            } else if kind == "block" && bare_name(one) == "structure_block" && begun_in < ITEM_COMMAND_SINCE {
+                // It starts out loading since 1.17, and saved before.
+                word = "structure_block[mode=save]"
             } else if kind != "" && renamed_here(kind, one, begun_in) is .Some(now) {
                 turned = kind == "rule" && now.starts_with("!")
                 word = if turned { now[1u64..now.len()].clone() } else { now }

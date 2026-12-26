@@ -51,7 +51,7 @@ priv fn read_stacks(tags: anvil.NbtCompound, key: str, mut books: BookStore) -> 
 /// The data version of 1.9, whose arrows can be tipped, and of 1.13, from which an arrow tipped with nothing has no colour.
 ///
 /// @derived net/minecraft/world/entity/projectile/Arrow.updateColor
-priv const TIPPED_SINCE: i32 = 169
+pub const TIPPED_SINCE: i32 = 169
 priv const UNTIPPED_PLAIN_SINCE: i32 = 1451
 
 /// The colour of a potion of nothing, which every arrow read from its tags had between those two.
@@ -68,6 +68,31 @@ pub fn old_arrow_look(mut look: EntityLook, tags: anvil.NbtCompound, release: i3
     let out = std.bytes.Bytes.with_capacity(6u64)
     say_int(mut out, 10u8, WATER_COLOR, -1)
     for b in out.view_of() { look.values.push(b) }
+}
+
+/// The data versions of 1.17, 1.19, 1.21.2 and 1.21.5.
+///
+/// @derived net/minecraft/world/entity/monster/Shulker.readAdditionalSaveData
+priv const SHULKER_PLAIN_SINCE: i32 = 2724
+priv const CAT_NAMED_SINCE: i32 = 3105
+priv const VILLAGER_SAID_SINCE: i32 = 4080
+
+/// What a release before this one made of tags that leave something out: number nought of its list, where it now keeps what it was born with.
+///
+/// @derived net/minecraft/world/entity/animal/Cat.readAdditionalSaveData
+/// @derived net/minecraft/world/entity/monster/Shulker.readAdditionalSaveData
+/// @derived net/minecraft/world/entity/npc/Villager.readAdditionalSaveData
+pub fn old_look(mut look: EntityLook, kind: str, tags: anvil.NbtCompound, release: i32) {
+    let said: [u8] = match kind {
+        "cat" if release < CAT_NAMED_SINCE && !tags.contains("CatType") => [19u8, 22u8, 0u8],
+        "shulker" if release < SHULKER_PLAIN_SINCE && !tags.contains("Color") => [18u8, 0u8, 0u8],
+        // For these releases what was read was never the same as what it was born with.
+        "villager" if release >= VILLAGER_SAID_SINCE && release < OWN_STARTS_SINCE && !tags.contains("VillagerData") => [18u8, 19u8, 2u8, 0u8, 1u8],
+        // Until 1.9 only a stand could be told to float, by a flag of its own.
+        "armor_stand" if release < TIPPED_SINCE && tag_is_on(tags, "NoGravity") => [15u8, 0u8, 2u8],
+        _ => return,
+    }
+    for b in said { look.values.push(b) }
 }
 
 /// The data version of 1.16.
@@ -184,6 +209,8 @@ pub fn write_kind_values(mut out: std.bytes.Bytes, kind: u8, release: i32) {
         "dolphin" | "goat" => OWN_STARTS_SINCE,
         _ => 0,
     }
+    // A rocket read from tags without its item had none until 1.13.
+    if release < UNTIPPED_PLAIN_SINCE && mc_tick.mob_kind_name(kind) == "firework_rocket" { return }
     if since > 0 && release >= since { return }
     let told: str = mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 8u64)
     if told == "-" { return }

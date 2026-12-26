@@ -42,8 +42,8 @@ const CTX_STACK_LIMIT: u64 = 20u64
 /// The addresses of the shared stubs, `STUB_WAYS` first (`jit_native.blood`).
 const CTX_STUBS: u64 = 21u64
 /// The `Thread` this stack of compiled code runs.
-const CTX_THREAD: u64 = 49u64
-const CTX_RECORDS: u64 = 50u64
+const CTX_THREAD: u64 = 53u64
+const CTX_RECORDS: u64 = 54u64
 const CTX_FRAMES: u64 = 256u64
 /// Compiled code's stack ends the context: room for `CTX_FRAMES` return addresses and a signal handler's frame.
 const CTX_STACK_WORDS: u64 = 32768u64
@@ -75,6 +75,9 @@ const SITE_NEW: u8 = 7u8
 const SITE_ARRAY: u8 = 8u8
 /// `Class.cast`, answered from the casts it has passed (`jit_cast`).
 const SITE_CAST: u8 = 9u8
+/// An `invokedynamic` that makes a lambda (`jit_lambda`): a pool like a `new`'s when it captures values, else a cell
+/// with its one object.
+const SITE_LAMBDA: u8 = 10u8
 /// A pool's values: the count of blank objects left, the next refill, the length its arrays have (-1 before the
 /// first), then their references.
 const JIT_POOL_LENGTH: u64 = 2u64
@@ -441,6 +444,33 @@ priv fn jit_new(mut out: Vec<u8>, site: JitSite, epilogue: u64) {
     bump(mut out, 1i32)
 }
 
+/// A lambda in its captured values' place: a blank object from the site's pool, whose field `k` takes value `k`
+/// (`lambda_sites.blood`), or the one object of a site that captures none. Leaves until the site has run the ordinary
+/// way, and when the pool is empty (`jit_in_place`).
+/// @derived java/lang/invoke/InnerClassLambdaMetafactory, JVMS §6.5.invokedynamic; Intel SDM vol. 2
+priv fn jit_lambda(mut out: Vec<u8>, site: JitSite, epilogue: u64) {
+    let n = site.argc.to_i32()
+    mov_imm64(mut out, RDX, site.cell)
+    if n == 0i32 {
+        load32(mut out, RAX, RDX, 0i32)
+        emit(mut out, [0x85u8, 0xc0u8]) // test eax, eax
+        jit_require(mut out, CC_NE, site.pc, epilogue)
+    } else {
+        jit_pool_take(mut out, site.pc, epilogue)
+        rr(mut out, 0u8, false, false, 0x8bu8, RCX, RAX)
+        emit(mut out, [0x48u8, 0xc1u8, 0xe1u8, 0x04u8]) // shl rcx, 4
+        emit(mut out, [0x49u8, 0x03u8, 0x4fu8, 0x10u8]) // add rcx, [r15 + 16]: its entry
+        emit(mut out, [0x48u8, 0x8bu8, 0x09u8]) // mov rcx, [rcx]: its fields, whose tags its class gave them
+        for k in 0i32..n {
+            load64(mut out, RDX, TOP, (k - n) * 16i32 + 8i32)
+            store64(mut out, RDX, RCX, k * 16i32 + 8i32)
+        }
+    }
+    store_imm(mut out, true, TOP, -16i32 * n, 4i32)
+    store64(mut out, RAX, TOP, 8i32 - 16i32 * n)
+    if n != 1i32 { bump(mut out, 1i32 - n) }
+}
+
 /// `newarray`/`anewarray` in the length's place: a short primitive array from the shelf of its type and length, any
 /// other from the site's pool (`jit_array_pool_refill`), leaving when that is empty or holds arrays of another
 /// length. A negative length is never one a pool holds.
@@ -493,6 +523,8 @@ priv fn jit_site_op(mut out: Vec<u8>, op: u8, site: JitSite, epilogue: u64) {
         jit_new(mut out, site, epilogue)
     } else if site.kind == SITE_ARRAY {
         jit_new_array(mut out, site, epilogue)
+    } else if site.kind == SITE_LAMBDA {
+        jit_lambda(mut out, site, epilogue)
     } else if site.kind == SITE_CAST {
         jit_cast(mut out, site, epilogue)
     } else {

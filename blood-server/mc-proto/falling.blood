@@ -41,6 +41,19 @@ priv fn tell_falling(mut slots: Vec<SessionSlot>, id: i32, kind: i32, words: [u8
     }
 }
 
+/// Nobody sees the falling block `id` any more.
+///
+/// @derived net/minecraft/server/level/ChunkMap.removeEntity
+pub fn forget_falling(mut slots: Vec<SessionSlot>, id: i32) {
+    for i in 0u64..slots.len() {
+        for k in 0u64..slots[i].conn.falling_seen.len() {
+            if slots[i].conn.falling_seen[k] != id { continue }
+            let _ = try slots[i].conn.falling_seen.swap_remove(k)
+            break
+        }
+    }
+}
+
 /// What a client is told of a falling block it has not seen before.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
@@ -158,13 +171,7 @@ pub fn step_falling_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.mech.falling.push(still)
         } else {
             tell_falling(mut slots, was.entity_id, S2C_REMOVE_ENTITIES, encode_remove_entity(was.entity_id).view_of())
-            for i in 0u64..slots.len() {
-                for k in 0u64..slots[i].conn.falling_seen.len() {
-                    if slots[i].conn.falling_seen[k] != was.entity_id { continue }
-                    let _ = try slots[i].conn.falling_seen.swap_remove(k)
-                    break
-                }
-            }
+            forget_falling(mut slots, was.entity_id)
         }
         host.swap_dim(was.dim)
     }

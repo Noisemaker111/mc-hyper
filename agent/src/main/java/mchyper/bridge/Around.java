@@ -71,10 +71,11 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperFlee")) Nears.FLEE.refuse(why);
         else if (n[n.length - 1].equals("HyperMind")) Minds.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperRecipes")) Recipes.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }
 
     /** The game bound its tags again: what they say of a block may have changed. */
-    public static void tagsChanged() { Looks l = looks; if (l != null) l.forget(); Collide.again(); Ticks.again(); }
+    public static void tagsChanged() { Looks l = looks; if (l != null) l.forget(); Collide.again(); Ticks.again(); Recipes.tags++; }
 }

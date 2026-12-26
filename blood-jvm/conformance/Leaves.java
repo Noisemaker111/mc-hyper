@@ -279,6 +279,57 @@ public class Leaves {
         for (var k : kinds) see(k.getClassLoader() == null ? 0 : 1);
     }
 
+    public static int counted = 41;
+    public static final int FIXED = -9;
+    static final int[] LATE = {0};
+    static class Late { static { LATE[0]++; } public static int value = 77; }
+    volatile Object slot = "first";
+
+    /** Hashes, equality and `Optional` at sites that see every kind of box, classes, text and null; reflected fields; `sun.misc.Unsafe`. */
+    static void kinds() throws Exception {
+        Object[] all = {true, false, 1L, -1L, 1L << 40, 7, (short) 7, (byte) 7, 'c', 1.5, 1.5f, Double.NaN, 0.0, -0.0, "seven", "s\u00e9ven", String.class, int.class, Leaves.class, List.of(1), null, true, 7, 1L, "seven", String.class};
+        for (Object a : all) {
+            if (a != null && !(a instanceof Class)) see(a.hashCode());
+            if (a instanceof Class) see(a.hashCode() == System.identityHashCode(a) ? 1 : 0);
+            for (Object b : all) { see(a != null && a.equals(b) ? 1 : 0); see(Objects.equals(a, b) ? 1 : 0); }
+            see(String.valueOf(a).length()); see(a instanceof String && a.toString() == a && Objects.toString(a) == a ? 1 : 0); see(a == null ? "" : a.toString());
+            java.util.Optional<Object> o = java.util.Optional.ofNullable(a);
+            see(o.isPresent() ? 1 : 0); see(o.isEmpty() ? 1 : 0); see(String.valueOf(o.orElse("none"))); see(o.map(x -> x.toString()).orElseGet(() -> "made"));
+            see(o.filter(x -> x instanceof Number).isPresent() ? 1 : 0); see(o.toString()); see(o.equals(java.util.Optional.ofNullable(a)) ? 1 : 0); see(o.stream().count());
+            see(o.flatMap(x -> java.util.Optional.of("in" + x)).or(() -> java.util.Optional.of("or")).get());
+            if (!(a instanceof Class)) see(o.hashCode());
+            int[] n = {0}; o.ifPresent(x -> n[0]++); o.ifPresentOrElse(x -> n[0] += 10, () -> n[0] += 100); see(n[0]);
+            try { see(o.orElseThrow().toString()); } catch (java.util.NoSuchElementException e) { see(e.getMessage()); }
+            try { see(o.orElseThrow(IllegalStateException::new).toString()); } catch (IllegalStateException e) { see("state"); }
+        }
+        see(java.util.Optional.empty() == java.util.Optional.ofNullable(null) ? 1 : 0);
+        try { java.util.Optional.of(null); } catch (NullPointerException e) { see("null"); }
+        for (int i = 0; i < 5; i++) for (var f : Leaves.class.getFields()) {
+            see(f.getName()); see(f.getType() == int.class ? 1 : 0);
+            if (f.getType() == int.class) see(f.getInt(null));
+            counted++;
+        }
+        for (int i = 0; i < 3; i++) see(Late.class.getField("value").getInt(null) + LATE[0]);
+        try { see(Leaves.class.getDeclaredField("sum").getInt(null)); } catch (IllegalArgumentException e) { see("kind"); }
+        var got = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        got.setAccessible(true);
+        var u = (sun.misc.Unsafe) got.get(null);
+        long at = u.objectFieldOffset(Leaves.class.getDeclaredField("slot"));
+        Leaves me = new Leaves();
+        VarHandle h = MethodHandles.lookup().findVarHandle(Leaves.class, "slot", Object.class);
+        VarHandle each = MethodHandles.arrayElementVarHandle(Object[].class);
+        Object[] cells = new Object[4];
+        for (int i = 0; i < 6; i++) {
+            see(u.compareAndSwapObject(me, at, "first", "second") ? 1 : 0); see(u.getObjectVolatile(me, at));
+            see(u.getAndSetObject(me, at, i % 2 == 0 ? "first" : null)); u.putOrderedObject(me, at, "first"); see(me.slot);
+            h.setVolatile(me, "v" + i); see(h.getVolatile(me)); see(h.compareAndSet(me, me.slot, "first") ? 1 : 0);
+            each.setVolatile(cells, i % 4, "e" + i); see(each.getVolatile(cells, i % 4)); see(each.getVolatile(cells, 3));
+            try { each.getVolatile(cells, 4); } catch (IndexOutOfBoundsException e) { see("bounds"); }
+            long[] longs = new long[5]; java.util.Arrays.fill(longs, i); java.util.Arrays.fill(longs, 1, 3, 9L); see(java.util.Arrays.hashCode(longs));
+            Object[] refs = new String[3]; java.util.Arrays.fill(refs, "x" + i); see(refs[2]);
+        }
+    }
+
     static void threads() throws Exception {
         String[] names = new String[4];
         Thread[] ts = new Thread[4];
@@ -308,7 +359,8 @@ public class Leaves {
             copies(); out.append(sum).append(' ');
             swaps(); out.append(sum).append(' ');
             hosts(); out.append(sum).append(' ');
-            threads(); out.append(sum).append('|');
+            threads(); out.append(sum).append(' ');
+            kinds(); out.append(sum).append('|');
         }
         throw new RuntimeException(out.toString());
     }

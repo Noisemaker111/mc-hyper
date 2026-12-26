@@ -38,22 +38,10 @@ priv fn light_sections_in(host: WorldHost, dim: u8, cp: mc_world.ChunkPos, low: 
     got
 }
 
-/// The light to send with the chunk at `idx` of `dim`; empty when its wire copy is current. The
-/// eight chunks around it are loaded first, as stock lights a chunk only among its neighbours.
+/// Chunk `cp` lit among its eight neighbours.
 ///
 /// @derived net/minecraft/server/level/ThreadedLevelLightEngine.lightChunk
-pub fn WorldHost.light_for_send(mut host: WorldHost, dim: u8, idx: u64) -> Vec<u8> needs { std.sys.Fs } {
-    let stale: Option<mc_world.ChunkPos> = if dim == DIM_NETHER {
-        stale_at(host.nether.chunk_cache.view_of(), idx)
-    } else if dim == DIM_END {
-        stale_at(host.the_end.chunk_cache.view_of(), idx)
-    } else {
-        stale_at(host.chunk_cache.view_of(), idx)
-    }
-    let .Some(cp) = stale else {
-        let none: Vec<u8> = []
-        return none
-    }
+priv fn light_volume(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> mc_world.LightVolume needs { std.sys.Fs } {
     let around: Vec<Vec<mc_world.LightSection>> = []
     let min_section: i32 = mc_world.floor_div_16(dim_min_y(dim))
     let top: i32 = min_section - 1
@@ -70,7 +58,6 @@ pub fn WorldHost.light_for_send(mut host: WorldHost, dim: u8, idx: u64) -> Vec<u
         }
         around.push(move sections)
     }
-    let total: u64 = dim_section_count(dim) + 2u64
     let ceiling: i32 = min_section + dim_section_count(dim).to_i64().to_i32() + 1
     let volume = mc_world.LightVolume.new(min_section - 1, if top > ceiling { ceiling } else { top })
     for n in 0u64..around.len() {
@@ -78,8 +65,45 @@ pub fn WorldHost.light_for_send(mut host: WorldHost, dim: u8, idx: u64) -> Vec<u
             volume.set_section(n % 3u64, n / 3u64, around[n][i].y, around[n][i].states.view_of())
         }
     }
+    volume.run(host.light_props, dim == DIM_OVERWORLD)
+    volume
+}
+
+/// The light blocks give at `pos` and the light the sky gives there, before night dims it.
+///
+/// @derived net/minecraft/world/level/BlockAndTintGetter.getBrightness
+pub fn WorldHost.light_at(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> (u8, u8) needs { std.sys.Fs } {
+    let volume = light_volume(mut host, dim, pos.chunk_pos())
+    let s: i32 = mc_world.floor_div_16(pos.y) - volume.base_section
+    // Above all that was lit is open air; below it, nothing.
+    if s < 0 { return (0u8, 0u8) }
+    if s.to_i64().to_u64() >= volume.sections { return (0u8, if dim == DIM_OVERWORLD { 15u8 } else { 0u8 }) }
+    let x: u64 = (pos.x & 15).to_i64().to_u64()
+    let y: u64 = (pos.y & 15).to_i64().to_u64()
+    let z: u64 = (pos.z & 15).to_i64().to_u64()
+    let at: u64 = s.to_i64().to_u64()
+    (volume.level(at, x, y, z, false), volume.level(at, x, y, z, true))
+}
+
+/// The light to send with the chunk at `idx` of `dim`; empty when its wire copy is current. The
+/// eight chunks around it are loaded first, as stock lights a chunk only among its neighbours.
+///
+/// @derived net/minecraft/server/level/ThreadedLevelLightEngine.lightChunk
+pub fn WorldHost.light_for_send(mut host: WorldHost, dim: u8, idx: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let stale: Option<mc_world.ChunkPos> = if dim == DIM_NETHER {
+        stale_at(host.nether.chunk_cache.view_of(), idx)
+    } else if dim == DIM_END {
+        stale_at(host.the_end.chunk_cache.view_of(), idx)
+    } else {
+        stale_at(host.chunk_cache.view_of(), idx)
+    }
+    let .Some(cp) = stale else {
+        let none: Vec<u8> = []
+        return none
+    }
+    let volume = light_volume(mut host, dim, cp)
+    let total: u64 = dim_section_count(dim) + 2u64
     let has_sky: bool = dim == DIM_OVERWORLD
-    volume.run(host.light_props, has_sky)
     encode_volume_light(volume, total, has_sky)
 }
 

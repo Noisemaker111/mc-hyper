@@ -35,4 +35,7 @@ public abstract class ChunkBase implements Chunk {
     public boolean equals(Object other) { return other instanceof ChunkBase c && c.world == world && c.x == x && c.z == z; }
     public int hashCode() { return 31 * x + z; }
     public String toString() { return "CraftChunk{x=" + x + ",z=" + z + '}'; }
+
+
+    public boolean isLoaded() { return getWorld().isChunkLoaded(getX(), getZ()); }
 }

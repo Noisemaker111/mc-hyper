@@ -339,6 +339,27 @@ priv fn try_extended_host_native_f(
             let to = heap_read_string(state.heap, jval_as_ref(args[2u64])?)?
             return .Some(.Some(.Ref { id: state.heap.alloc_string(s.replace(from, to)) }))
         }
+        if (name == "replaceFirst" || name == "replaceAll") && desc == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" {
+            let (text, find, put) = (jval_as_ref(args[0u64])?, jval_as_ref(args[1u64])?, jval_as_ref(args[2u64])?)
+            if text == 0u32 || find == 0u32 || put == 0u32 { return .None }
+            let s = heap_read_string(state.heap, text)?
+            let to = heap_read_string(state.heap, put)?
+            if to.contains("\\") || to.contains("$$") { return .None }
+            let .Some(places) = plain_matches(s, heap_read_string(state.heap, find)?, name == "replaceFirst") else { return .None }
+            // One with nothing to change is itself (java/util/regex/Matcher.replaceFirst).
+            if places.is_empty() { return .Some(.Some(args[0u64])) }
+            let wide = heap_read_string(state.heap, find)?.len()
+            let out = std.bytes.Bytes.with_capacity(s.len() + to.len() * places.len())
+            let from: u64 = 0u64
+            for at in places.view_of() {
+                out.push_str(s[from..at])
+                out.push_str(to)
+                from = at + wide
+            }
+            out.push_str(s[from..s.len()])
+            let res = out.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move res) }))
+        }
         if name == "toLowerCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
             let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
             // One with nothing to change is itself (java/lang/StringLatin1.toLowerCase).
@@ -852,4 +873,35 @@ priv fn try_extended_host_native_h(
         }
     }
     .None
+}
+
+/// Where a pattern of plain characters and dots matches, left to right without overlap; only the first place when `one`.
+/// `.None` for any other pattern or for text outside ASCII, which the game's own `Pattern` reads.
+/// @derived java/util/regex/Pattern.compile, java/util/regex/Matcher.find
+priv fn plain_matches(text: str, pattern: str, one: bool) -> Option<Vec<u64>> {
+    let n = pattern.len()
+    if n == 0u64 { return .None }
+    for i in 0u64..n {
+        let c = pattern.byte(i)
+        // \\ ^ $ | ? * + ( ) [ ] { }
+        if c >= 128u8 || c == 0x5cu8 || c == 0x5eu8 || c == 0x24u8 || c == 0x7cu8 || c == 0x3fu8 || (c >= 0x28u8 && c <= 0x2bu8) || c == 0x5bu8 || c == 0x5du8 || c == 0x7bu8 || c == 0x7du8 { return .None }
+    }
+    for i in 0u64..text.len() { if text.byte(i) >= 128u8 { return .None } }
+    let places: Vec<u64> = []
+    let at: u64 = 0u64
+    while at + n <= text.len() {
+        let fits = for i in 0u64..n {
+            let (want, have) = (pattern.byte(i), text.byte(at + i))
+            // A dot is any character but the end of a line.
+            if want == 0x2eu8 { if have == 10u8 || have == 13u8 { break false } } else if want != have { break false }
+        } else { true }
+        if !fits {
+            at += 1u64
+            continue
+        }
+        places.push(at)
+        if one { break }
+        at += n
+    }
+    .Some(places)
 }

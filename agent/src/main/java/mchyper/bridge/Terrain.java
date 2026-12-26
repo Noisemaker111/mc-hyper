@@ -82,7 +82,10 @@ public final class Terrain {
 
     private static final String P = "net.minecraft.world.level.levelgen.";
 
-    private static final class World {
+    static final class World {
+        /** The first chunk's NoiseChunk, until Heights has read its size; and what answers height queries. */
+        Object first;
+        volatile Heights heights;
         TerrainGraph.Program program;
         Object[] interps;                   // the game function behind each interpolator
         int cellW, cellH, cellsY, cellsXZ, minCellY;
@@ -97,9 +100,11 @@ public final class Terrain {
         long centreLo, centreHi;
     }
 
-    private static final Map<Object, Object> WORLDS = Collections.synchronizedMap(new WeakHashMap<Object, Object>());
+    static final Map<Object, Object> WORLDS = Collections.synchronizedMap(new WeakHashMap<Object, Object>());
 
-    private static final class Scratch {
+    static final class Scratch {
+        /** No fluid level is known yet. */
+        boolean fresh;
         ByteBuffer b;
         long at;
         Mem centre, status, q, g, columns, levels, keep;
@@ -175,6 +180,8 @@ public final class Terrain {
             } catch (Exception e) { throw new Unsupported("no empty blender: " + e); }
         }
     };
+
+    static Object emptyBlender(Class<?> c) { return EMPTY.get(c); }
 
     private static World build(Object noise, Object generator, Object random, int minCellY, int cellCountY) throws Throwable {
         long t0 = System.nanoTime();
@@ -262,6 +269,7 @@ public final class Terrain {
             w.offsets = (int[][]) constant(aq.getClass(), "SURFACE_SAMPLING_OFFSETS_IN_CHUNKS");
         }
         w.flagMem = Mem.of(w.flags);
+        w.first = noise;
         Log.say("terrain runs on Blood for this world: " + w.program.nodeCount + " density nodes checked against the game, " + w.program.instructions
             + " instructions, aquifer " + (w.aquifer ? "on" : "off") + ", ore veins " + (veins ? "on" : "off") + ", " + (System.nanoTime() - t0) / 1000000 + " ms");
         return w;
@@ -314,7 +322,7 @@ public final class Terrain {
         }
     };
 
-    private static Object field(Object o, String name) {
+    static Object field(Object o, String name) {
         Field f = FIELDS.get(o.getClass()).get(name);
         if (f == null) throw new Unsupported("cannot read " + o.getClass().getName() + "." + name);
         try { return f.get(o); } catch (IllegalAccessException e) { throw new Unsupported(name + ": " + e); }
@@ -400,6 +408,53 @@ public final class Terrain {
 
     private static final int UNKNOWN = Integer.MIN_VALUE, WANTED = UNKNOWN + 1;
 
+    /**
+     * Fills in the fluid levels that blocks of the given densities ask for and are not known yet; returns how many the aquifer has.
+     * The game's own method decides each level. `s.g` says where the blocks are; `below` is the y under the world.
+     */
+    static int levels(World w, Object noise, Object aq, Scratch s, int below, long de, int blocks, long ki, int cells, long m, long wi, boolean live) throws Throwable {
+        int gx = integer(aq, "minGridX"), gy = integer(aq, "minGridY"), gz = integer(aq, "minGridZ"), sx = integer(aq, "gridSizeX"), sz = integer(aq, "gridSizeZ");
+        int slots = ((long[]) field(aq, "aquiferLocationCache")).length;
+        if (s.slots < slots) { s.centre = new Mem(slots * 3, 4); s.status = new Mem(slots * 2, 4); s.slots = slots; }
+        if (s.q == null) s.q = new Mem(6, 4);
+        int[] q = {gx, gy, gz, sx, sz, below};
+        for (int i = 0; i < 6; i++) s.q.b.putInt(i * 4, q[i]);
+        if (s.fresh) for (int i = 0; i < slots; i++) { s.status.b.putInt(i * 8, UNKNOWN); s.status.b.putInt(i * 8 + 4, 0); }
+        s.fresh = false;
+        int want = (int) TerrainNative.done(TerrainNative.wants(s.g.at, 16, s.q.at, 6, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n, de, blocks, ki, cells, s.status.at, slots * 2L));
+        if (want == 0) return slots;
+        int[] wanted = new int[want];
+        int k = 0;
+        Object factory = field(aq, "positionalRandomFactory");
+        Class<?> blockClass = Class.forName("net.minecraft.world.level.block.Blocks", false, w.states[0].getClass().getClassLoader());
+        for (int i = 0; i < slots; i++) if (s.status.b.getInt(i * 8) == WANTED) {
+            wanted[k++] = i;
+            int cx = gx + i % sx, cz = gz + i / sx % sz, cy = gy + i / (sx * sz);
+            // the centre stock draws for this grid cell, in stock's order
+            Object r = (Object) w.centreAt.invokeExact(factory, cx, cy, cz);
+            int x = cx * 16 + (int) w.nextInt.invokeExact(r, 10), y = cy * 12 + (int) w.nextInt.invokeExact(r, 9), z = cz * 16 + (int) w.nextInt.invokeExact(r, 10);
+            s.centre.b.putInt(i * 12, x); s.centre.b.putInt(i * 12 + 4, y); s.centre.b.putInt(i * 12 + 8, z);
+        }
+        if (w.program.surface != null) surfaces(w, noise, s, wanted, k, m, wi, live);
+        for (int i : wanted) {
+            int x = s.centre.b.getInt(i * 12), y = s.centre.b.getInt(i * 12 + 4), z = s.centre.b.getInt(i * 12 + 8);
+            // the game's own method decides the level, and keeps it for the carvers
+            Object st = (Object) w.status.invokeExact(aq, (long) w.pack.invokeExact(x, y, z));
+            s.status.b.putInt(i * 8, w.level.getInt(st));
+            s.status.b.putInt(i * 8 + 4, state(w, w.type.get(st), blockClass));
+        }
+        return slots;
+    }
+
+    /** A structure's height query (bridge/Heights): the answer, or null for the game's own code, whose answer then goes through {@link #seenHeight}. */
+    @SuppressWarnings("unchecked") public static OptionalInt height(Object generator, Object accessor, Object random, int x, int z, Object want) {
+        return Heights.ask(generator, accessor, random, x, z, (java.util.function.Predicate<Object>) want);
+    }
+
+    public static OptionalInt seenHeight(OptionalInt game, int x, int z) { return Heights.seen(game, x, z); }
+
+    public static void refuseHeights(String why) { Heights.refuse(why); }
+
     private static byte[] fill(World w, Object noise, boolean check, boolean live) throws Throwable {
         TerrainGraph.Program p = w.program;
         int blocks = 256 * w.cellsY * w.cellH, side = 5, nxz = w.cellsXZ + 1, ny = w.cellsY + 1;
@@ -424,40 +479,9 @@ public final class Terrain {
         TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
             p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 2, p.sure.at, 2, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells));
         if (check) corners(w, s.b, (int) (co - Native.address(s.b)), x0, y0, z0);
-        int slots = 0;
         if (s.q == null) s.q = new Mem(6, 4);
-        if (w.aquifer) {
-            Object aq = field(noise, "aquifer");
-            int gx = integer(aq, "minGridX"), gy = integer(aq, "minGridY"), gz = integer(aq, "minGridZ"), sx = integer(aq, "gridSizeX"), sz = integer(aq, "gridSizeZ");
-            slots = ((long[]) field(aq, "aquiferLocationCache")).length;
-            if (s.slots < slots) { s.centre = new Mem(slots * 3, 4); s.status = new Mem(slots * 2, 4); s.slots = slots; }
-            int[] q = {gx, gy, gz, sx, sz, y0 - 1};
-            for (int i = 0; i < 6; i++) s.q.b.putInt(i * 4, q[i]);
-            for (int i = 0; i < slots; i++) { s.status.b.putInt(i * 8, UNKNOWN); s.status.b.putInt(i * 8 + 4, 0); }
-            int want = (int) TerrainNative.done(TerrainNative.wants(s.g.at, 16, s.q.at, 6, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n, de, blocks, ki, cells, s.status.at, slots * 2L));
-            if (want > 0) {
-                int[] wanted = new int[want];
-                int k = 0;
-                Object factory = field(aq, "positionalRandomFactory");
-                Class<?> blockClass = Class.forName("net.minecraft.world.level.block.Blocks", false, w.states[0].getClass().getClassLoader());
-                for (int i = 0; i < slots; i++) if (s.status.b.getInt(i * 8) == WANTED) {
-                    wanted[k++] = i;
-                    int cx = gx + i % sx, cz = gz + i / sx % sz, cy = gy + i / (sx * sz);
-                    // the centre stock draws for this grid cell, in stock's order
-                    Object r = (Object) w.centreAt.invokeExact(factory, cx, cy, cz);
-                    int x = cx * 16 + (int) w.nextInt.invokeExact(r, 10), y = cy * 12 + (int) w.nextInt.invokeExact(r, 9), z = cz * 16 + (int) w.nextInt.invokeExact(r, 10);
-                    s.centre.b.putInt(i * 12, x); s.centre.b.putInt(i * 12 + 4, y); s.centre.b.putInt(i * 12 + 8, z);
-                }
-                if (p.surface != null) surfaces(w, noise, s, wanted, k, m, wi, live);
-                for (int i : wanted) {
-                    int x = s.centre.b.getInt(i * 12), y = s.centre.b.getInt(i * 12 + 4), z = s.centre.b.getInt(i * 12 + 8);
-                    // the game's own method decides the level, and keeps it for the carvers
-                    Object st = (Object) w.status.invokeExact(aq, (long) w.pack.invokeExact(x, y, z));
-                    s.status.b.putInt(i * 8, w.level.getInt(st));
-                    s.status.b.putInt(i * 8 + 4, state(w, w.type.get(st), blockClass));
-                }
-            }
-        }
+        s.fresh = true;
+        int slots = w.aquifer ? levels(w, noise, field(noise, "aquifer"), s, y0 - 1, de, blocks, ki, cells, m, wi, live) : 0;
         TerrainNative.done(TerrainNative.blocks(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
             p.sp.at, p.sp.n, p.sf.at, p.sf.n, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells, p.result[0], s.q.at, w.aquifer ? 6 : 0, y0 - 1,
             s.centre == null ? s.q.at : s.centre.at, slots * 3L, s.status == null ? s.q.at : s.status.at, slots * 2L, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n,

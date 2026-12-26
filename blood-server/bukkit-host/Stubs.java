@@ -134,6 +134,11 @@ public final class Stubs {
                     public net.minecraft.world.level.LevelAccessor getWorldHandle() { return null; }
                     """.replace("STATE", state).replace("ID", id);
             // Plugins read the command map out of the server class itself.
+            case "org.bukkit.craftbukkit.CraftWorld" -> "    public net.minecraft.server.level.ServerLevel getHandle() { return mchyper.HostLevel.of(this); }\n";
+            case "org.bukkit.craftbukkit.block.CraftBlock" -> """
+                    public org.bukkit.craftbukkit.CraftWorld getCraftWorld() { return (org.bukkit.craftbukkit.CraftWorld) getWorld(); }
+                    public net.minecraft.core.BlockPos getPosition() { return new net.minecraft.core.BlockPos(getX(), getY(), getZ()); }
+                    """;
             case "org.bukkit.craftbukkit.CraftServer" -> "    public org.bukkit.command.SimpleCommandMap commandMap;\n";
             default -> "";
         };

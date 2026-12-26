@@ -15,10 +15,18 @@ pub struct ModBlock {
 
 pub struct ModBlocks {
     pub blocks: Vec<ModBlock> = []
+    /// Where in `blocks` each name is.
+    named: Map<str, u64> = Map.new()
     /// Light emission and opacity by state, `emission | opacity << 4`, from the first state a mod added.
     pub light: Vec<u64> = []
     /// The data version of the later release whose blocks these are; 0 for a pack's.
     pub release: i32 = 0
+}
+
+/// @derived net/minecraft/core/MappedRegistry.register
+pub fn ModBlocks.add(mut names: ModBlocks, move block: ModBlock) {
+    names.named.insert(block.name.clone(), names.blocks.len())
+    names.blocks.push(move block)
 }
 
 /// The block a state belongs to.
@@ -81,7 +89,7 @@ pub fn ModBlocks.props_of(names: ModBlocks, state: u32) -> Vec<worldgen.BlockPro
 /// @derived net/minecraft/nbt/NbtUtils.readBlockState
 pub fn ModBlocks.state_named(names: ModBlocks, name: str, props: [worldgen.BlockPropKV]) -> Option<u32> {
     if block_default_state(name) is .Some(_) { return .Some(worldgen.resolve_block_state_1211(name, props).to_u32()) }
-    let b: u64 = for i in 0u64..names.blocks.len() { if names.blocks[i].name == name { break i } } else { return .None }
+    let .Some(b) = names.named.lookup(name) else { return .None }
     let plain: u64 = names.blocks[b].plain
     if props.is_empty() { return .Some(names.blocks[b].first + plain.to_u32()) }
     let want: Vec<worldgen.BlockPropKV> = listed_props(names.blocks[b].states[plain])
@@ -117,7 +125,8 @@ pub fn LightProps.add_mods(mut p: LightProps, names: ModBlocks) {
 }
 
 test "a pack's blocks are named, stored and read back like the game's" {
-    let names = ModBlocks { blocks: [ModBlock { name: "waystones:waystone", first: 26684u32, plain: 1u64, states: ["facing=north,half=upper", "facing=north,half=lower", "facing=south,half=upper", "facing=south,half=lower"] }] }
+    let names = ModBlocks {}
+    names.add(ModBlock { name: "waystones:waystone", first: 26684u32, plain: 1u64, states: ["facing=north,half=upper", "facing=north,half=lower", "facing=south,half=upper", "facing=south,half=lower"] })
     assert names.state_written("waystones:waystone") == .Some(26685u32)
     assert names.state_written("waystones:waystone[facing=south]") == .Some(26687u32)
     assert names.state_written("minecraft:stone") == .Some(1u32)

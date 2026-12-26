@@ -187,6 +187,19 @@ priv fn award(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, ai: u64, ci
     true
 }
 
+/// Keeps how far a player is with an advancement of the mods', which their own code judges. A finished one gives its
+/// experience, if only none, and what that comes to is told.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.award
+pub fn note_progress(mut conn: ConnState, id: str, met: [str], done: bool, now: i64) {
+    let at: u64 = for i in 0u64..conn.progress.len() { if conn.progress[i].id == id { break i } } else { conn.progress.len() }
+    if at == conn.progress.len() { conn.progress.push(Progress { id: id.clone(), done: false, met: [] }) }
+    for name in met { if !has_met(conn.progress[at], name) { conn.progress[at].met.push((name.clone(), stamp(now))) } }
+    if done && !conn.progress[at].done { conn.xp_untold = true }
+    conn.progress[at].done = done
+    conn.progress_unsaved = true
+}
+
 /// @derived net/minecraft/advancements/AdvancementProgress.getCriterion
 priv fn has_met(p: Progress, name: str) -> bool {
     for i in 0u64..p.met.len() {
