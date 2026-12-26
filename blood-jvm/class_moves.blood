@@ -1,0 +1,629 @@
+/// A class file with the packages it names moved elsewhere, as `jar-relocator` does it through ASM. The text of a class
+/// is in its constants, so only those change: a moved name is added as a new constant and what named the old one is
+/// pointed at it. The instructions stay byte for byte.
+namespace jvm
+
+/// One package that moves: `from` and `to` with `/`, `dotted_from` and `dotted_to` with `.`.
+pub struct PackageMove {
+    from: Vec<u8>
+    to: Vec<u8>
+    dotted_from: Vec<u8>
+    dotted_to: Vec<u8>
+}
+
+/// A move between two packages. `.None`: a name the library's regular expressions would read as more than text.
+/// @derived me/lucko/jarrelocator/Relocation.<init>
+pub fn PackageMove.of(from: str, to: str) -> Option<PackageMove> {
+    if from.is_empty() { return .None }
+    for name in [from.clone(), to.clone()] {
+        for b in std.bytes.of_str(name).view_of() {
+            let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '/'
+            if !plain { return .None }
+        }
+    }
+    .Some(PackageMove { from: std.bytes.of_str(from.replace(".", "/")), to: std.bytes.of_str(to.replace(".", "/")), dotted_from: std.bytes.of_str(from.replace("/", ".")), dotted_to: std.bytes.of_str(to.replace("/", ".")) })
+}
+
+/// Whether `text` has `want` at `at`.
+/// @derived java/lang/String.startsWith
+priv fn text_at(text: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len() > text.len() { return false }
+    for i in 0u64..want.len() { if text[at + i] != want[i] { return false } }
+    true
+}
+
+/// @derived none
+priv fn add_bytes(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+/// Whether a regular expression's `.` stops somewhere in `text` (modified UTF-8).
+/// @derived java/util/regex/Pattern.DOT
+priv fn has_line_end(text: [u8]) -> bool {
+    for i in 0u64..text.len() {
+        let b = text[i]
+        if b == '\n' || b == '\r' { return true }
+        if b == 0xc2u8 && i + 1u64 < text.len() && text[i + 1u64] == 0x85u8 { return true }
+        if b == 0xe2u8 && i + 2u64 < text.len() && text[i + 1u64] == 0x80u8 && (text[i + 2u64] == 0xa8u8 || text[i + 2u64] == 0xa9u8) { return true }
+    }
+    false
+}
+
+/// Where the part of `text` that `META-INF/versions/<n>/` does not cover starts; 0 when it does not start so.
+/// @derived me/lucko/jarrelocator/RelocatingRemapper.VERSION_PATTERN
+priv fn after_version(text: [u8]) -> u64 {
+    let head = "META-INF/versions/"
+    if text.len() <= head.len() || text[0u64] != 'M' { return 0u64 }
+    for i in 0u64..head.len() { if text[i] != head.byte(i) { return 0u64 } }
+    let at = head.len()
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' { at += 1u64 }
+    if at == head.len() || at == text.len() || text[at] != '/' || has_line_end(text[at..text.len()]) { return 0u64 }
+    at + 1u64
+}
+
+/// The text a name or a string constant (`value`) becomes, or `.None` when no move is for it.
+/// @derived me/lucko/jarrelocator/RelocatingRemapper.relocate, Relocation.canRelocatePath, canRelocateClass
+pub fn moved_text(text: [u8], value: bool, moves: [PackageMove]) -> Option<Vec<u8>> {
+    let head = (0u64, 0u64)
+    let from = 0u64
+    let to = text.len()
+    if value && text.len() >= 3u64 && text[text.len() - 1u64] == ';' {
+        let at = 0u64
+        while text[at] == '[' { at += 1u64 }
+        if text[at] == 'L' && at + 2u64 < text.len() && !has_line_end(text[at + 1u64..text.len() - 1u64]) {
+            head = (0u64, at + 1u64)
+            from = at + 1u64
+            to = text.len() - 1u64
+        }
+    }
+    let version = after_version(text[from..to])
+    if version != 0u64 {
+        // The library puts this where the `[L` was, and keeps the `;`.
+        head = (from, from + version)
+        from += version
+    }
+    let body = text[from..to]
+    let slashed = for b in body { if b == '/' { break true } } else { false }
+    for move_of in moves {
+        let old = move_of.from.view_of()
+        if value && !slashed {
+            // Every `.` stands for a `/`, so the name ends in `/class`, never in `.class`.
+            let start = if dotted_at(body, 0u64, old) { 0u64 } else if body.len() != 0u64 && body[0u64] == '.' && dotted_at(body, 1u64, old) { 1u64 } else { std.u64.MAX }
+            if start != std.u64.MAX { return .Some(put_moved(text, head, body, start, old.len(), move_of.dotted_to.view_of(), to)) }
+        }
+        let named = if body.len() >= 6u64 && text_at(body, body.len() - 6u64, [46u8, 99u8, 108u8, 97u8, 115u8, 115u8]) { body[0u64..body.len() - 6u64] } else { body }
+        let start = if text_at(named, 0u64, old) { 0u64 } else if named.len() != 0u64 && named[0u64] == '/' && text_at(named, 1u64, old) { 1u64 } else { std.u64.MAX }
+        if start != std.u64.MAX { return .Some(put_moved(text, head, body, start, old.len(), move_of.to.view_of(), to)) }
+    }
+    .None
+}
+
+/// Whether the dotted text at `at` is the package `old`, written with `/`.
+/// @derived me/lucko/jarrelocator/Relocation.canRelocateClass
+priv fn dotted_at(body: [u8], at: u64, old: [u8]) -> bool {
+    if at + old.len() > body.len() { return false }
+    for i in 0u64..old.len() { if body[at + i] != (if old[i] == '/' { 46u8 } else { old[i] }) { return false } }
+    true
+}
+
+/// @derived java/lang/String.replaceFirst
+priv fn put_moved(text: [u8], head: (u64, u64), body: [u8], start: u64, old: u64, new: [u8], to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() + new.len())
+    add_bytes(mut out, text[head.0..head.1])
+    add_bytes(mut out, body[0u64..start])
+    add_bytes(mut out, new)
+    add_bytes(mut out, body[start + old..body.len()])
+    add_bytes(mut out, text[to..text.len()])
+    out
+}
+
+/// @derived org/objectweb/asm/commons/Remapper.map
+pub fn moved_name(name: [u8], moves: [PackageMove]) -> Vec<u8> {
+    if moved_text(name, false, moves) is .Some(moved) { return move moved }
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    add_bytes(mut out, name)
+    out
+}
+
+/// @derived org/objectweb/asm/commons/Remapper.mapDesc, mapMethodDesc
+priv fn moved_desc(desc: [u8], moves: [PackageMove]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(desc.len() + 32u64)
+    let at = 0u64
+    while at < desc.len() {
+        out.push(desc[at])
+        at += 1u64
+        if desc[at - 1u64] != 'L' { continue }
+        let end = at
+        while end < desc.len() && desc[end] != ';' { end += 1u64 }
+        if end == desc.len() { return .None }
+        let moved = moved_name(desc[at..end], moves)
+        add_bytes(mut out, moved.view_of())
+        out.push(';')
+        at = end + 1u64
+    }
+    .Some(move out)
+}
+
+/// The name in a class constant, which for an array is a descriptor.
+/// @derived org/objectweb/asm/commons/Remapper.mapType
+priv fn moved_class(name: [u8], moves: [PackageMove]) -> Option<Vec<u8>> {
+    if name.len() != 0u64 && name[0u64] == '[' { moved_desc(name, moves) } else { .Some(moved_name(name, moves)) }
+}
+
+/// A generic signature.
+/// @derived JVMS §4.7.9.1; org/objectweb/asm/commons/SignatureRemapper
+priv fn moved_signature(text: [u8], moves: [PackageMove]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 64u64)
+    let at = 0u64
+    let n = text.len()
+    // Type parameters: a name, then bounds, each behind a `:`.
+    if n != 0u64 && text[0u64] == '<' {
+        out.push('<')
+        at = 1u64
+        while at < n && text[at] != '>' {
+            while at < n && text[at] != ':' {
+                out.push(text[at])
+                at += 1u64
+            }
+            while at < n && text[at] == ':' {
+                out.push(':')
+                at += 1u64
+                if at < n && text[at] != ':' && (text[at] == 'L' || text[at] == 'T' || text[at] == '[') { at = put_type_signature(mut out, text, at, moves)? }
+            }
+        }
+        if at == n { return .None }
+        out.push('>')
+        at += 1u64
+    }
+    while at < n {
+        let b = text[at]
+        if b == '(' || b == ')' || b == '^' {
+            out.push(b)
+            at += 1u64
+        } else { at = put_type_signature(mut out, text, at, moves)? }
+    }
+    .Some(move out)
+}
+
+/// Writes the type at `at` and gives where it ends.
+/// @derived org/objectweb/asm/signature/SignatureReader.parseType
+priv fn put_type_signature(mut out: Vec<u8>, text: [u8], start: u64, moves: [PackageMove]) -> Option<u64> {
+    let at = start
+    let n = text.len()
+    while at < n && text[at] == '[' {
+        out.push('[')
+        at += 1u64
+    }
+    if at >= n { return .None }
+    let kind = text[at]
+    out.push(kind)
+    at += 1u64
+    if kind == 'T' {
+        while at < n && text[at] != ';' {
+            out.push(text[at])
+            at += 1u64
+        }
+        if at == n { return .None }
+        out.push(';')
+        return .Some(at + 1u64)
+    }
+    if kind != 'L' { return .Some(at) }
+    // The class's name so far, with a `$` before each class inside another.
+    let class: Vec<u8> = []
+    let inner = false
+    loop {
+        let from = at
+        while at < n && text[at] != ';' && text[at] != '<' && text[at] != '.' { at += 1u64 }
+        if at == n { return .None }
+        if inner {
+            let outer = moved_name(class.view_of(), moves)
+            outer.push('$')
+            class.push('$')
+            add_bytes(mut class, text[from..at])
+            let moved = moved_name(class.view_of(), moves)
+            let cut = if text_at(moved.view_of(), 0u64, outer.view_of()) { outer.len() } else { last_of(moved.view_of(), '$') + 1u64 }
+            add_bytes(mut out, moved.view_of()[cut..moved.len()])
+        } else {
+            add_bytes(mut class, text[from..at])
+            let moved = moved_name(class.view_of(), moves)
+            add_bytes(mut out, moved.view_of())
+        }
+        if text[at] == '<' {
+            out.push('<')
+            at += 1u64
+            while at < n && text[at] != '>' {
+                if text[at] == '*' {
+                    out.push('*')
+                    at += 1u64
+                    continue
+                }
+                if text[at] == '+' || text[at] == '-' {
+                    out.push(text[at])
+                    at += 1u64
+                }
+                at = put_type_signature(mut out, text, at, moves)?
+            }
+            if at + 1u64 >= n { return .None }
+            out.push('>')
+            at += 1u64
+        }
+        out.push(text[at])
+        at += 1u64
+        if text[at - 1u64] == ';' { return .Some(at) }
+        if text[at - 1u64] != '.' { return .None }
+        inner = true
+    }
+}
+
+/// Where `b` is last in `text`; -1 (wrapping, so one more is 0) when it is not there.
+/// @derived java/lang/String.lastIndexOf
+@overflow(wrap)
+priv fn last_of(text: [u8], b: u8) -> u64 {
+    let at = text.len()
+    while at > 0u64 {
+        at -= 1u64
+        if text[at] == b { return at }
+    }
+    std.u64.MAX
+}
+
+/// What a constant's text is there for, which decides how it moves.
+@derive(Copy, Eq)
+priv enum TextRole { Class, Desc, Signature, Value }
+
+/// A class file being changed: `code` is a copy whose references are overwritten, `added` the constants that follow its own.
+priv struct ClassMove {
+    code: Vec<u8>
+    /// Where each constant starts, by number.
+    pool: Vec<u64>
+    count: u64
+    added: Vec<u8>
+    next: u64
+    known: Map<u64, u16>
+    /// The text each class constant named before it moved.
+    names: Map<u64, u16>
+    /// Runs through the file; `bad` once it does not read as a class.
+    at: u64
+    bad: bool
+}
+
+/// @derived JVMS §4
+priv fn ClassMove.short(mut c: ClassMove) -> u64 {
+    if c.at + 2u64 > c.code.len() {
+        c.bad = true
+        return 0u64
+    }
+    c.at += 2u64
+    (c.code.view_of()[c.at - 2u64].to_u64() << 8u64) | c.code.view_of()[c.at - 1u64].to_u64()
+}
+
+/// Where the text constant `index` starts and ends.
+/// @derived JVMS §4.4.7
+priv fn ClassMove.text(mut c: ClassMove, index: u64) -> (u64, u64) {
+    if index == 0u64 || index >= c.count || c.code.view_of()[c.pool.view_of()[index]] != 1u8 {
+        c.bad = true
+        return (0u64, 0u64)
+    }
+    let at = c.pool.view_of()[index]
+    let n = (c.code.view_of()[at + 1u64].to_u64() << 8u64) | c.code.view_of()[at + 2u64].to_u64()
+    (at + 3u64, at + 3u64 + n)
+}
+
+/// @derived none
+priv fn ClassMove.is(mut c: ClassMove, index: u64, want: str) -> bool {
+    let span = c.text(index)
+    if span.1 - span.0 != want.len() { return false }
+    for i in 0u64..want.len() { if c.code.view_of()[span.0 + i] != want.byte(i) { return false } }
+    true
+}
+
+/// Adds a text constant and gives its number.
+/// @derived JVMS §4.4.7
+priv fn ClassMove.add(mut c: ClassMove, text: [u8]) -> u16 {
+    if text.len() > 65535u64 || c.next >= 65535u64 {
+        c.bad = true
+        return 0u16
+    }
+    c.added.push(1u8)
+    put_short(mut c.added, text.len())
+    add_bytes(mut c.added, text)
+    c.next += 1u64
+    (c.next - 1u64).to_u16()
+}
+
+/// @derived none
+priv fn ClassMove.point(mut c: ClassMove, at: u64, index: u16) {
+    c.code[at] = (index >> 8u16).to_u8()
+    c.code[at + 1u64] = (index & 0xffu16).to_u8()
+}
+
+/// The two bytes at `at` name a text constant of this role: point them at what it becomes.
+/// @derived org/objectweb/asm/commons/Remapper
+priv fn ClassMove.moved_ref(mut c: ClassMove, at: u64, role: TextRole, moves: [PackageMove]) {
+    if at + 2u64 > c.code.len() {
+        c.bad = true
+        return
+    }
+    let index = (c.code.view_of()[at].to_u64() << 8u64) | c.code.view_of()[at + 1u64].to_u64()
+    let key = index * 4u64 + (match role { .Class => 0u64, .Desc => 1u64, .Signature => 2u64, .Value => 3u64 })
+    if c.known.lookup(key) is .Some(new) {
+        c.point(at, new)
+        return
+    }
+    let span = c.text(index)
+    if c.bad { return }
+    let text = c.code.view_of()[span.0..span.1]
+    let changed: Option<Vec<u8>> = match role {
+        .Class => moved_class(text, moves)
+        .Desc => moved_desc(text, moves)
+        .Signature => moved_signature(text, moves)
+        .Value => {
+            let moved = moved_text(text, true, moves)
+            if moved is .None {
+                c.known.insert(key, index.to_u16())
+                return
+            }
+            moved
+        }
+    }
+    let .Some(new) = changed else {
+        c.bad = true
+        return
+    }
+    let number = if std.slice.eq(new.view_of(), text) { index.to_u16() } else { c.add(new.view_of()) }
+    c.known.insert(key, number)
+    c.point(at, number)
+}
+
+/// An annotation's value.
+/// @derived JVMS §4.7.16.1; org/objectweb/asm/commons/AnnotationRemapper
+priv fn ClassMove.value(mut c: ClassMove, moves: [PackageMove]) {
+    if c.at >= c.code.len() {
+        c.bad = true
+        return
+    }
+    let tag = c.code.view_of()[c.at]
+    c.at += 1u64
+    if tag == 'e' {
+        c.moved_ref(c.at, .Desc, moves)
+        c.at += 4u64
+    } else if tag == 'c' {
+        c.moved_ref(c.at, .Desc, moves)
+        c.at += 2u64
+    } else if tag == 's' {
+        c.moved_ref(c.at, .Value, moves)
+        c.at += 2u64
+    } else if tag == '@' {
+        c.annotation(moves)
+    } else if tag == '[' {
+        let n = c.short()
+        for _ in 0u64..n { if !c.bad { c.value(moves) } }
+    } else { c.at += 2u64 }
+}
+
+/// @derived JVMS §4.7.16
+priv fn ClassMove.annotation(mut c: ClassMove, moves: [PackageMove]) {
+    c.moved_ref(c.at, .Desc, moves)
+    c.at += 2u64
+    let pairs = c.short()
+    for _ in 0u64..pairs {
+        if c.bad { return }
+        c.at += 2u64
+        c.value(moves)
+    }
+}
+
+/// @derived JVMS §4.7.20
+priv fn ClassMove.type_annotation(mut c: ClassMove, moves: [PackageMove]) {
+    if c.at >= c.code.len() {
+        c.bad = true
+        return
+    }
+    let target = c.code.view_of()[c.at]
+    c.at += 1u64
+    let skipped: u64 = match target {
+        0x00u8 | 0x01u8 | 0x16u8 => 1u64
+        0x10u8 | 0x11u8 | 0x12u8 | 0x17u8 | 0x42u8 | 0x43u8 | 0x44u8 | 0x45u8 | 0x46u8 => 2u64
+        0x13u8 | 0x14u8 | 0x15u8 => 0u64
+        0x40u8 | 0x41u8 => {
+            let n = c.short()
+            n * 6u64
+        }
+        0x47u8 | 0x48u8 | 0x49u8 | 0x4au8 | 0x4bu8 => 3u64
+        _ => {
+            c.bad = true
+            0u64
+        }
+    }
+    c.at += skipped
+    if c.at >= c.code.len() {
+        c.bad = true
+        return
+    }
+    c.at += 1u64 + c.code.view_of()[c.at].to_u64() * 2u64
+    c.annotation(moves)
+}
+
+/// A class's simple name, when it moved to another one.
+/// @derived org/objectweb/asm/commons/Remapper.mapInnerClassName
+priv fn moved_simple_name(name: [u8], simple: [u8], moves: [PackageMove]) -> Option<Vec<u8>> {
+    let .Some(new) = moved_text(name, false, moves) else { return .None }
+    let moved = new.view_of()
+    let (a, b) = (last_of(name, '/'), last_of(moved, '/'))
+    if a != std.u64.MAX && b != std.u64.MAX && std.slice.eq(name[a..name.len()], moved[b..moved.len()]) { return .None }
+    let dollar = last_of(moved, '$')
+    if dollar == std.u64.MAX { return .None }
+    let at = dollar + 1u64
+    while at < moved.len() && moved[at] >= '0' && moved[at] <= '9' { at += 1u64 }
+    if std.slice.eq(moved[at..moved.len()], simple) { return .None }
+    let out: Vec<u8> = []
+    add_bytes(mut out, moved[at..moved.len()])
+    .Some(move out)
+}
+
+/// The attributes at `at`.
+/// @derived JVMS §4.7
+priv fn ClassMove.attributes(mut c: ClassMove, folder: [u8], moves: [PackageMove]) {
+    let n = c.short()
+    for _ in 0u64..n {
+        let name = c.short()
+        let high = c.short()
+        let size = (high << 16u64) | c.short()
+        let end = c.at + size
+        if c.bad || end > c.code.len() {
+            c.bad = true
+            return
+        }
+        if c.is(name, "Code") {
+            c.at += 4u64
+            let upper = c.short() << 16u64
+            let length = upper | c.short()
+            c.at += length
+            let handlers = c.short()
+            c.at += handlers * 8u64
+            c.attributes(folder, moves)
+        } else if c.is(name, "Signature") {
+            c.moved_ref(c.at, .Signature, moves)
+        } else if c.is(name, "LocalVariableTable") || c.is(name, "LocalVariableTypeTable") {
+            let role: TextRole = if c.is(name, "LocalVariableTable") { .Desc } else { .Signature }
+            let rows = c.short()
+            for r in 0u64..rows { c.moved_ref(c.at + r * 10u64 + 6u64, role, moves) }
+        } else if c.is(name, "RuntimeVisibleAnnotations") || c.is(name, "RuntimeInvisibleAnnotations") {
+            let notes = c.short()
+            for _ in 0u64..notes { if !c.bad { c.annotation(moves) } }
+        } else if c.is(name, "RuntimeVisibleParameterAnnotations") || c.is(name, "RuntimeInvisibleParameterAnnotations") {
+            let parameters: u64 = if c.at < c.code.len() { c.code.view_of()[c.at].to_u64() } else { 0u64 }
+            c.at += 1u64
+            for _ in 0u64..parameters {
+                let notes = c.short()
+                for _ in 0u64..notes { if !c.bad { c.annotation(moves) } }
+            }
+        } else if c.is(name, "RuntimeVisibleTypeAnnotations") || c.is(name, "RuntimeInvisibleTypeAnnotations") {
+            let notes = c.short()
+            for _ in 0u64..notes { if !c.bad { c.type_annotation(moves) } }
+        } else if c.is(name, "AnnotationDefault") {
+            c.value(moves)
+        } else if c.is(name, "Record") {
+            let parts = c.short()
+            for _ in 0u64..parts {
+                if c.bad { return }
+                c.moved_ref(c.at + 2u64, .Desc, moves)
+                c.at += 4u64
+                c.attributes(folder, moves)
+            }
+        } else if c.is(name, "SourceFile") {
+            // The library moves the source's path and keeps its last part.
+            let span = c.text(c.short())
+            if c.bad { return }
+            let path: Vec<u8> = []
+            add_bytes(mut path, folder)
+            add_bytes(mut path, c.code.view_of()[span.0..span.1])
+            let moved = moved_name(path.view_of(), moves)
+            let from = last_of(moved.view_of(), '/')
+            let file = moved.view_of()[(if from == std.u64.MAX { 0u64 } else { from + 1u64 })..moved.len()]
+            if !std.slice.eq(file, c.code.view_of()[span.0..span.1]) {
+                let new = c.add(file)
+                c.point(end - 2u64, new)
+            }
+        } else if c.is(name, "InnerClasses") {
+            let rows = c.short()
+            for r in 0u64..rows {
+                let row = c.at + r * 8u64
+                if row + 8u64 > end {
+                    c.bad = true
+                    return
+                }
+                let class = read_be_u16(c.code.view_of(), row)
+                let simple = read_be_u16(c.code.view_of(), row + 4u64)
+                if simple == 0u64 || class == 0u64 || class >= c.count { continue }
+                // The class constant itself may name its new text by now: the old one is asked for.
+                let was = c.class_text(class)
+                let held = c.text(simple)
+                if c.bad { return }
+                if moved_simple_name(was.view_of(), c.code.view_of()[held.0..held.1], moves) is .Some(new) {
+                    let number = c.add(new.view_of())
+                    c.point(row + 4u64, number)
+                }
+            }
+        }
+        if c.bad { return }
+        c.at = end
+    }
+}
+
+/// The name class constant `index` had.
+/// @derived JVMS §4.4.1
+priv fn ClassMove.class_text(mut c: ClassMove, index: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held = c.names.lookup(index) ?? 0u16
+    let span = c.text(held.to_u64())
+    if !c.bad { add_bytes(mut out, c.code.view_of()[span.0..span.1]) }
+    out
+}
+
+/// The class file `code`, which lies in `folder` of its jar, with its packages moved. `.None` when it is not one this
+/// reads, or grows past what a class may hold.
+/// @derived me/lucko/jarrelocator/JarRelocatorTask.processClass, RelocatingClassVisitor
+pub fn moved_class_file(code: [u8], folder: [u8], moves: [PackageMove]) -> Option<Vec<u8>> {
+    if code.len() < 24u64 || code[0u64] != 0xcau8 || code[1u64] != 0xfeu8 || code[2u64] != 0xbau8 || code[3u64] != 0xbeu8 { return .None }
+    let copy: Vec<u8> = Vec.with_capacity(code.len())
+    add_bytes(mut copy, code)
+    let c = ClassMove { code: move copy, pool: [], count: 0u64, added: [], next: 0u64, known: Map.new(), names: Map.new(), at: 6u64, bad: false }
+    // What the library's ASM reads.
+    if c.short() > NEWEST_SCANNED + 3u64 { return .None }
+    c.count = c.short()
+    c.next = c.count
+    c.pool = Vec.filled(c.count + 1u64, 0u64)
+    let i: u64 = 1u64
+    while i < c.count {
+        if c.at + 3u64 > code.len() { return .None }
+        c.pool[i] = c.at
+        let tag = code[c.at]
+        let size: u64 = match tag {
+            1u8 => 3u64 + ((code[c.at + 1u64].to_u64() << 8u64) | code[c.at + 2u64].to_u64())
+            3u8 | 4u8 | 9u8 | 10u8 | 11u8 | 12u8 | 17u8 | 18u8 => 5u64
+            5u8 | 6u8 => 9u64
+            7u8 | 8u8 | 16u8 | 19u8 | 20u8 => 3u64
+            15u8 => 4u64
+            _ => return .None
+        }
+        c.at += size
+        i += if tag == 5u8 || tag == 6u8 { 2u64 } else { 1u64 }
+    }
+    let pool_end = c.at
+    if pool_end + 8u64 > code.len() { return .None }
+    for k in 1u64..c.count {
+        let at = c.pool.view_of()[k]
+        if at == 0u64 { continue }
+        match code[at] {
+            7u8 => {
+                c.names.insert(k, read_be_u16(code, at + 1u64).to_u16())
+                c.moved_ref(at + 1u64, .Class, moves)
+            }
+            8u8 => c.moved_ref(at + 1u64, .Value, moves)
+            12u8 => c.moved_ref(at + 3u64, .Desc, moves)
+            16u8 => c.moved_ref(at + 1u64, .Desc, moves)
+            _ => {}
+        }
+        if c.bad { return .None }
+    }
+    c.at = pool_end + 6u64
+    let interfaces = c.short()
+    c.at += interfaces * 2u64
+    for _ in 0u64..2u64 {
+        let members = c.short()
+        for _ in 0u64..members {
+            if c.bad { return .None }
+            c.moved_ref(c.at + 4u64, .Desc, moves)
+            c.at += 6u64
+            c.attributes(folder, moves)
+        }
+    }
+    c.attributes(folder, moves)
+    if c.bad || c.at != code.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(code.len() + c.added.len())
+    add_bytes(mut out, c.code.view_of()[0u64..8u64])
+    put_short(mut out, c.next)
+    add_bytes(mut out, c.code.view_of()[10u64..pool_end])
+    add_bytes(mut out, c.added.view_of())
+    add_bytes(mut out, c.code.view_of()[pool_end..code.len()])
+    .Some(move out)
+}

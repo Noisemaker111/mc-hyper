@@ -109,6 +109,9 @@ pub struct Green {
     /// A host with time to spare says until when a finished call's ready threads may go on, on `std.perf.now_ns`.
     /// A thread of a real JVM runs beside the call; one of these only gets what the host has left over.
     pub idle_until: u64
+    /// How far Java's clocks are ahead of the machine's. A host that plays a recorded session goes through its hours in
+    /// minutes, and what plugins time by the clock has to come out as it did in the session.
+    pub ahead: u64
     /// The question the VM has stopped for, until `green_resume` answers it.
     pub request: Option<HostRequest>
     pub reply: i64
@@ -132,7 +135,7 @@ pub fn Green.new() -> Green {
         late_starts: false,
         unanswered: false,
         linger_until: 0u64,
-        idle_until: 0u64,
+        idle_until: 0u64, ahead: 0u64,
         request: .None,
         reply: 0i64, answering: false,
         scope: .None,
@@ -219,6 +222,10 @@ priv const GREEN_SLICE_NS: u64 = 10000000u64
 /// (`ForkJoinPool.awaitWork`, `Phaser`), which costs less than one switch; a loop with no end still lets the others run.
 priv const GREEN_SPINS: u32 = 512u32
 
+/// What `System.nanoTime` answers, and what sleeping threads are woken by.
+/// @derived java/lang/System.nanoTime
+pub fn java_now(state: VmState) -> u64 { std.perf.now_ns() + state.green.ahead }
+
 /// At a loop checkpoint: give way if this thread's slice is over. Without it a thread spinning on another's write
 /// never sees it.
 /// @derived java/lang/Thread.yield
@@ -270,7 +277,8 @@ priv fn green_runnable(vm: Vm, i: u64, now: u64) -> bool needs { AotBridgeC } {
         .Monitor { monitor } => !vm.state.green.monitors.contains(monitor)
         .ClassInit { cidx } => vm.state.class_init_state.view_of()[cidx] != .Initializing
         .Host => vm.state.green.request is .None
-        .Io { fd, events, until } => AotBridgeC.net_poll(fd, events, 0i32) != 0i64 || (until != 0u64 && now >= until)
+        // The other end of a connection keeps the machine's time.
+        .Io { fd, events, until } => AotBridgeC.net_poll(fd, events, 0i32) != 0i64 || (until != 0u64 && now - vm.state.green.ahead >= until)
     }
 }
 
@@ -309,14 +317,15 @@ priv fn waiting_call(vm: Vm) -> str {
 /// The next thread to run: the longest suspended runnable one. `.None` when the program is over.
 /// @derived java/lang/Runtime shutdown sequence
 priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmError } {
-    let since = std.perf.now_ns()
+    let ahead = vm.state.green.ahead
+    let since = java_now(vm.state)
     loop {
         // Only the host can go on.
         if vm.state.green.request is .Some(_) { return .None }
-        let now = std.perf.now_ns()
+        let now = java_now(vm.state)
         if vm.state.green.embedded && !(for t in vm.state.green.threads.view_of() { if t.slot == 1u32 { break true } } else { false }) {
             // The call is done: what is ready gets a short turn, and nothing is waited for.
-            if now >= vm.state.green.linger_until { return .None }
+            if now - ahead >= vm.state.green.linger_until { return .None }
             for i in 0u64..vm.state.green.threads.len() {
                 if !green_late(vm.state.green, i) && green_runnable(vm, i, now) { return .Some(i) }
             }
@@ -338,7 +347,7 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
                 .Wait { until, .. } => until
                 .Io { fd, events, until } => {
                     watched.push((fd.to_i64() << 16i64) | events.to_i64())
-                    until
+                    if until == 0u64 { 0u64 } else { until + ahead }
                 }
                 _ => 0u64
             }
@@ -680,7 +689,7 @@ priv fn green_wait(mut vm: Vm, key: u64, millis: i64, sp: u64, locals_top: u64) 
     if me == 0u32 { return }
     if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
     let _freed = vm.state.green.monitors.remove(key)
-    let until = if millis > 0i64 { std.perf.now_ns() + millis.to_u64() * 1000000u64 } else { 0u64 }
+    let until = if millis > 0i64 { java_now(vm.state) + millis.to_u64() * 1000000u64 } else { 0u64 }
     green_block(mut vm, .Wait { monitor: key, until }, sp, locals_top)
     while vm.state.green.monitors.contains(key) {
         green_block(mut vm, .Monitor { monitor: key }, sp, locals_top)
@@ -703,13 +712,13 @@ pub fn try_green_native(
     // Wall time, on the same clock `parkUntil` deadlines are compared against.
     if owner == "java/lang/System" && name == "currentTimeMillis" {
         vm.state.native_calls += 1u64
-        return .Some(.Some(jval_long(AotBridgeC.green_wall_ms())))
+        return .Some(.Some(jval_long(AotBridgeC.green_wall_ms() + (vm.state.green.ahead / 1000000u64).to_i64())))
     }
     // `java/time/Clock::currentInstant` reads this: nanoseconds past `offset` seconds, -1 when too far to fit.
     if owner == "jdk/internal/misc/VM" && name == "getNanoTimeAdjustment" {
         vm.state.native_calls += 1u64
         let offset = jval_as_long(args[0u64])?
-        let now = AotBridgeC.green_wall_ns()
+        let now = AotBridgeC.green_wall_ns() + vm.state.green.ahead.to_i64()
         let apart = now / 1000000000i64 - offset
         let fits = apart < 4294967295i64 && apart > -4294967295i64
         return .Some(.Some(jval_long(if fits { now - offset * 1000000000i64 } else { -1i64 })))
@@ -728,11 +737,11 @@ pub fn try_green_native(
         let absolute = jval_as_int(args[1u64])? != 0i32
         let time = jval_as_long(args[2u64])?
         let until: u64 = if absolute {
-            let ahead = time - AotBridgeC.green_wall_ms()
+            let ahead = time - AotBridgeC.green_wall_ms() - (vm.state.green.ahead / 1000000u64).to_i64()
             if ahead <= 0i64 { return .Some(.None) }
-            std.perf.now_ns() + ahead.to_u64() * 1000000u64
+            java_now(vm.state) + ahead.to_u64() * 1000000u64
         } else if time > 0i64 {
-            std.perf.now_ns() + time.to_u64()
+            java_now(vm.state) + time.to_u64()
         } else if time == 0i64 {
             0u64
         } else {
@@ -756,7 +765,7 @@ pub fn try_green_native(
         } else if vm.state.green.current == 0u32 {
             AotBridgeC.green_idle_ns(nanos.to_u64())
         } else {
-            green_block(mut vm, .Sleep { until: std.perf.now_ns() + nanos.to_u64() }, sp, locals_top)
+            green_block(mut vm, .Sleep { until: java_now(vm.state) + nanos.to_u64() }, sp, locals_top)
         }
         if green_interrupted(vm, vm.state.main_thread_ref) { throw_interrupted(mut vm)? }
         return .Some(.None)

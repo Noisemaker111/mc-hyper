@@ -40,7 +40,7 @@ priv fn mapped_path(maps: str, address: u64) -> str {
     ""
 }
 
-const START_MAGIC: str = "mc-hyper start 1"
+const START_MAGIC: str = "mc-hyper start 2"
 
 @derive(bind.Pack)
 priv struct StartFile {
@@ -257,9 +257,139 @@ pub fn start_keep(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs,
     bind.Pack.pack(START_MAGIC, mut out)
     bind.Pack.pack(facts, mut out)
     bind.Pack.pack(vm.classes, mut out)
+    // Most of it is what objects hold; that is written whole after the rest.
+    let plain = PlainHeap {
+        pages: std.mem.replace(mut vm.state.heap.fields.pages, []),
+        bytes: std.mem.replace(mut vm.state.heap.byte_arrays, []),
+        refs: std.mem.replace(mut vm.state.heap.ref_arrays, []),
+    }
     bind.Pack.pack(vm.state, mut out)
+    plain.written(mut out)
+    let PlainHeap { pages, bytes, refs } = move plain
+    vm.state.heap.fields.pages = move pages
+    vm.state.heap.byte_arrays = move bytes
+    vm.state.heap.ref_arrays = move refs
     std.sys.Fs.write_atomic(path, out.view_of()) catch { std.sys.IoError { .. } => return "$path cannot be written" }
     ""
+}
+
+/// The parts of the heap that are only numbers.
+priv struct PlainHeap {
+    pages: Vec<Vec<JvmVal>>
+    bytes: Vec<Vec<i8>>
+    refs: Vec<Vec<u32>>
+}
+
+/// How many pages, byte arrays and reference arrays there are and the length of each, then all they hold: a page as the
+/// kind of each value, the low half of each, and the high half of those that have one.
+/// @derived none
+priv fn PlainHeap.written(p: PlainHeap, mut out: buf<u8>) needs { AotBridgeC } {
+    let sizes: Vec<u32> = [p.pages.len().to_u32(), p.bytes.len().to_u32(), p.refs.len().to_u32()]
+    for v in p.pages.view_of() { sizes.push(v.len().to_u32()) }
+    for v in p.bytes.view_of() { sizes.push(v.len().to_u32()) }
+    for v in p.refs.view_of() { sizes.push(v.len().to_u32()) }
+    bind.Pack.pack(sizes, mut out)
+    for v in p.pages.view_of() {
+        let kinds: Vec<u8> = Vec.with_capacity(v.len())
+        let low: Vec<u32> = Vec.with_capacity(v.len())
+        let high: Vec<u32> = []
+        for value in v.view_of() {
+            let (kind, bits): (u8, u64) = match value {
+                .Int { v } => (0u8, std.i32.cast_unsigned(v).to_u64())
+                .Long { v } => (1u8, std.i64.cast_unsigned(v))
+                .Float { bits } => (2u8, bits.to_u64())
+                .Double { bits } => (3u8, bits)
+                .Ref { id } => (4u8, id.to_u64())
+            }
+            kinds.push(kind)
+            low.push((bits & 0xffffffffu64).to_u32())
+            if kind == 1u8 || kind == 3u8 { high.push((bits >> 32u64).to_u32()) }
+        }
+        put_raw(mut out, kinds.view_of())
+        put_ids(mut out, low.view_of())
+        put_ids(mut out, high.view_of())
+    }
+    for v in p.bytes.view_of() {
+        if v.is_empty() { continue }
+        let room = zeroed(v.len())
+        AotBridgeC.mem_copy(AotBridgeC.jit_bytes_addr(v.view_of()), AotBridgeC.jit_text_addr(room.view_of()), v.len())
+        put_raw(mut out, room.view_of())
+    }
+    for v in p.refs.view_of() { put_ids(mut out, v.view_of()) }
+}
+
+/// @derived none
+priv fn put_raw(mut out: buf<u8>, bytes: [u8]) {
+    let used = out.len()
+    out.reserve(bytes.len())
+    out.copy_from_slice(used, bytes, 0u64, bytes.len())
+}
+
+/// @derived none
+priv fn put_ids(mut out: buf<u8>, ids: [u32]) needs { AotBridgeC } {
+    if ids.len() == 0u64 { return }
+    let room = zeroed(ids.len() * 4u64)
+    AotBridgeC.mem_copy(AotBridgeC.jit_ids_addr(ids), AotBridgeC.jit_text_addr(room.view_of()), ids.len() * 4u64)
+    put_raw(mut out, room.view_of())
+}
+
+/// `n` numbers from `at` on, which moves past them.
+/// @derived none
+priv fn take_ids(held: [u8], mut at: u64, n: u64) -> Vec<u32> needs { AotBridgeC } fails { Malformed } {
+    if n * 4u64 > held.len() - at { fail Malformed { at } }
+    let v = Vec.filled<u32>(n, 0u32)
+    if n != 0u64 { AotBridgeC.mem_copy(AotBridgeC.jit_text_addr(held[at..held.len()]), AotBridgeC.jit_ids_addr(v.view_of()), n * 4u64) }
+    at += n * 4u64
+    move v
+}
+
+/// What `written` wrote.
+/// @derived none
+priv fn plain_heap(held: [u8], mut r: bind.Reader) -> PlainHeap needs { AotBridgeC } fails { Malformed } {
+    let sizes: Vec<u32> = bind.Pack.unpack(held, mut r)?
+    let n = sizes.view_of()
+    if n.len() < 3u64 || n.len() != 3u64 + n[0u64].to_u64() + n[1u64].to_u64() + n[2u64].to_u64() { fail Malformed { at: r.at } }
+    let first_bytes = 3u64 + n[0u64].to_u64()
+    let first_refs = first_bytes + n[1u64].to_u64()
+    let p = PlainHeap { pages: Vec.with_capacity(n[0u64].to_u64()), bytes: Vec.with_capacity(n[1u64].to_u64()), refs: Vec.with_capacity(n[2u64].to_u64()) }
+    let at = r.at
+    for i in 3u64..first_bytes {
+        let count = n[i].to_u64()
+        if count > held.len() - at { fail Malformed { at } }
+        let kinds = held[at..at + count]
+        at += count
+        let low = take_ids(held, mut at, count)?
+        let wide: u64 = 0u64
+        for k in kinds { if k == 1u8 || k == 3u8 { wide += 1u64 } }
+        let high = take_ids(held, mut at, wide)?
+        let page: Vec<JvmVal> = Vec.with_capacity(count)
+        let next: u64 = 0u64
+        for k in 0u64..count {
+            let bits = low.view_of()[k]
+            if kinds[k] == 4u8 {
+                page.push(.Ref { id: bits })
+            } else if kinds[k] == 0u8 {
+                page.push(.Int { v: std.u32.cast_signed(bits) })
+            } else if kinds[k] == 2u8 {
+                page.push(.Float { bits })
+            } else {
+                let whole = (high.view_of()[next].to_u64() << 32u64) | bits.to_u64()
+                next += 1u64
+                page.push(if kinds[k] == 1u8 { .Long { v: std.u64.cast_signed(whole) } } else { .Double { bits: whole } })
+            }
+        }
+        p.pages.push(move page)
+    }
+    for i in first_bytes..first_refs {
+        let count = n[i].to_u64()
+        if count > held.len() - at { fail Malformed { at } }
+        let v = Vec.filled<i8>(count, 0i8)
+        if count != 0u64 { AotBridgeC.mem_copy(AotBridgeC.jit_text_addr(held[at..held.len()]), AotBridgeC.jit_bytes_addr(v.view_of()), count) }
+        at += count
+        p.bytes.push(move v)
+    }
+    for i in first_refs..n.len() { p.refs.push(take_ids(held, mut at, n[i].to_u64())?) }
+    move p
 }
 
 /// The strings and byte arrays that name the folder the program started in.
@@ -339,12 +469,16 @@ pub fn start_wake(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs,
 }
 
 /// @derived none
-priv fn read_start(bytes: [u8], mut r: bind.Reader) -> (StartFacts, Vec<LoadedClass>, VmState) fails { Malformed } {
+priv fn read_start(bytes: [u8], mut r: bind.Reader) -> (StartFacts, Vec<LoadedClass>, VmState) needs { AotBridgeC } fails { Malformed } {
     let magic: str = bind.Pack.unpack(bytes, mut r)?
     if magic != START_MAGIC { fail Malformed { at: 0u64 } }
     let facts: StartFacts = bind.Pack.unpack(bytes, mut r)?
     let classes: Vec<LoadedClass> = bind.Pack.unpack(bytes, mut r)?
     let state: VmState = bind.Pack.unpack(bytes, mut r)?
+    let PlainHeap { pages, bytes: arrays, refs } = plain_heap(bytes, mut r)?
+    state.heap.fields.pages = move pages
+    state.heap.byte_arrays = move arrays
+    state.heap.ref_arrays = move refs
     (move facts, move classes, move state)
 }
 
