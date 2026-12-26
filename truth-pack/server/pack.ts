@@ -2,14 +2,14 @@
 // client sent, D one the second did, S and Z what their server sent them, R a command, A its reply,
 // K the end of a step, M where joining ended, W where the client began to wait for a mob's blow
 // B where it saw its potion had burst, Q where a client left (X the second one), and F from when a blow counted, G the food bar it saw fall and acted on.
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib";
 import type { Expected, Light, Mark } from "./compare.ts";
 import type { Frame } from "./facts.ts";
+import { unzip } from "./files.ts";
 import type { Round } from "./rounds.ts";
 import type { Learned } from "./seen.ts";
 
@@ -93,14 +93,15 @@ export async function stockFolder(): Promise<string> {
   const dir = join(CACHE, "stock-1.21.1"), jar = join(dir, "server.jar"), inner = join(dir, "versions/1.21.1/server-1.21.1.jar");
   const whole = () => existsSync(inner) && createHash("sha256").update(readFileSync(inner)).digest("hex") === "c301de10f575027d13eac18c7f34409d60648cf56a35d566aa1f530ff617840a";
   if (whole()) return dir;
-  spawnSync("mkdir", ["-p", dir]);
+  mkdirSync(dir, { recursive: true });
   const sha = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
   const bytes = Buffer.from(await (await fetch(`https://piston-data.mojang.com/v1/objects/${sha}/server.jar`)).arrayBuffer());
   if (createHash("sha1").update(bytes).digest("hex") !== sha) throw new Error("Mojang's server jar did not arrive whole");
   writeFileSync(jar, bytes);
   // The launcher jar carries the server and its libraries under META-INF.
-  const un = spawnSync("sh", ["-c", `cd "$0" && unzip -qo server.jar 'META-INF/versions/*' 'META-INF/libraries/*' && rm -rf versions libraries && mv META-INF/versions META-INF/libraries . && rm -r META-INF`, dir]);
-  if (un.status !== 0 || !whole()) throw new Error(`unpacking the server jar: ${un.stderr}`);
+  for (const name of ["versions", "libraries"]) rmSync(join(dir, name), { recursive: true, force: true });
+  unzip(bytes, dir, (name) => /^META-INF\/((versions|libraries)\/.+)/.exec(name)?.[1]);
+  if (!whole()) throw new Error("the server in Mojang's jar is not the one that was recorded");
   return dir;
 }
 
