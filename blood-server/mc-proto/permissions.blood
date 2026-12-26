@@ -146,16 +146,24 @@ priv const SLASH_LEFT_OUT_SINCE: i32 = 3105
 ///
 /// @derived net/minecraft/commands/Commands.finishParsing
 pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
-    let first = std.bytes.Bytes.with_capacity(64u64)
-    start_failure(mut first, 1)
-    nbt_str(mut first, "translate", "command.unknown.command")
-    nbt_end_compound(mut first)
-    nbt_end_compound(mut first)
-    write_bool(mut first, false)
-    send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
-
-    let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 192u64)
-    start_failure(mut second, 1)
+    // Vanilla says it in two messages; Paper joins them into one with a line break.
+    let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 256u64)
+    if conn.paper {
+        start_failure(mut second, 3)
+        nbt_str(mut second, "translate", "command.unknown.command")
+        nbt_end_compound(mut second)
+        nbt_str(mut second, "", "\n")
+        nbt_end_compound(mut second)
+    } else {
+        let first = std.bytes.Bytes.with_capacity(64u64)
+        start_failure(mut first, 1)
+        nbt_str(mut first, "translate", "command.unknown.command")
+        nbt_end_compound(mut first)
+        nbt_end_compound(mut first)
+        write_bool(mut first, false)
+        send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
+        start_failure(mut second, 1)
+    }
     nbt_str(mut second, "text", "")
     nbt_str(mut second, "color", "gray")
     nbt_start_compound(mut second, "clickEvent")

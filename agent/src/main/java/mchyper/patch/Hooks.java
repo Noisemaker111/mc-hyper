@@ -81,18 +81,48 @@ final class Hooks {
         }
         int i = 0;
         StringBuilder all = new StringBuilder();
-        for (AbstractInsnNode x : got) {
+        for (int k = 0; k < got.size(); k++) {
+            AbstractInsnNode x = got.get(k);
             if (i < want.size() && same(want.get(i), x)) { i++; continue; }
+            MethodNode wrap = i < want.size() && k + 1 < got.size() ? wrapper(now, want.get(i), x, got.get(k + 1)) : null;
+            if (wrap != null) {
+                String why = runs ? "" : accept(nowBytes, wrap, mixinOf(wrap), name);
+                if (!why.isEmpty()) all.append(all.length() > 0 ? "; " : "").append(why);
+                i++;
+                k++;
+                continue;
+            }
             String why = extra(nowBytes, now, stock, a, x, name, runs);
             if (!why.isEmpty()) all.append(all.length() > 0 ? "; " : "").append(why);
         }
         return i == want.size() ? all.toString() : name + " lost code of the game's";
     }
 
-    /** The same for a method whose hash is not the game's own, with the game's copy taken from the loader. */
-    static String check(ClassLoader loader, byte[] nowBytes, ClassNode now, String name, String desc) {
-        byte[] jar = original(loader, now.name);
-        return jar == null ? "the game's own copy is not given out" : check(nowBytes, now, node(jar), name, desc, false);
+    /**
+     * "" when a method is the code Blood was ported from, whose hash is one of {@code pins}: as it is, or, in this game's own copy, plus accepted hooks.
+     * A class a mod made longer writes some constants another way, which changes the hash and nothing else. Else what is in the way.
+     */
+    static String pinned(ClassLoader loader, byte[] now, String cls, String name, String desc, Collection<String> pins) {
+        String is = ShapeHash.ofMethod(now, name, desc);
+        if (is != null && pins.contains(is)) return "";
+        String other = name + " is not the code it was ported from (" + is + ")";
+        byte[] jar = is == null ? null : original(loader, cls);
+        if (jar == null || !pins.contains(String.valueOf(ShapeHash.ofMethod(jar, name, desc)))) return other;
+        String why = check(now, node(now), node(jar), name, desc, false);
+        return why.isEmpty() ? "" : other + ": " + why;
+    }
+
+    static String pinned(ClassLoader loader, byte[] now, String cls, String name, String desc, String pin) { return pinned(loader, now, cls, name, desc, Collections.singleton(pin)); }
+
+    /** The static hook a call of the game's was sent through ({@code x} makes the call it may still do, {@code then} asks the hook), or null. */
+    private static MethodNode wrapper(ClassNode now, AbstractInsnNode want, AbstractInsnNode x, AbstractInsnNode then) {
+        if (!(want instanceof MethodInsnNode) || want.getOpcode() == Opcodes.INVOKESPECIAL || !(x instanceof InvokeDynamicInsnNode) || then.getOpcode() != Opcodes.INVOKESTATIC) return null;
+        String operation = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;";
+        MethodInsnNode w = (MethodInsnNode) want, m = (MethodInsnNode) then;
+        String takes = "(" + (w.getOpcode() == Opcodes.INVOKESTATIC ? "" : "L" + w.owner + ";") + w.desc.substring(1);
+        if (!((InvokeDynamicInsnNode) x).desc.equals("()" + operation) || !m.owner.equals(now.name) || !m.desc.equals(takes.replace(")", operation + ")"))) return null;
+        MethodNode hook = method(now, m.name, m.desc);
+        return hook != null && mixinOf(hook) != null ? hook : null;
     }
 
     private static String accept(byte[] bytes, MethodNode hook, String mixin, String target) {

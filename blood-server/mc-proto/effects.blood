@@ -106,13 +106,13 @@ pub fn effect_level(conn: ConnState, id: i32) -> i32 {
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket.write
-priv fn effect_packet(entity_id: i32, e: ActiveEffect) -> Vec<u8> {
+priv fn effect_packet(entity_id: i32, e: ActiveEffect, fades_in: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
     write_varint(mut out, entity_id)
     write_varint(mut out, e.id)
     write_varint(mut out, e.amplifier)
     write_varint(mut out, e.ticks)
-    out.push_byte(6u8) // particles and icon
+    out.push_byte(if fades_in { 14u8 } else { 6u8 }) // particles and icon, and whether it is new
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -121,7 +121,7 @@ priv fn effect_packet(entity_id: i32, e: ActiveEffect) -> Vec<u8> {
 /// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
 pub fn send_effects(mut conn: ConnState) {
     for i in 0u64..conn.effects.len() {
-        let pkt = effect_packet(conn.entity_id, conn.effects[i])
+        let pkt = effect_packet(conn.entity_id, conn.effects[i], false)
         send_packet(mut conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
     }
 }
@@ -156,7 +156,7 @@ pub fn carry_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
         found = true
     }
     if !found { slots[target].conn.effects.push(e) }
-    let pkt = effect_packet(slots[target].conn.entity_id, e)
+    let pkt = effect_packet(slots[target].conn.entity_id, e, !found)
     send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
 }
 
@@ -200,6 +200,11 @@ pub fn clear_effects(mut conn: ConnState) {
     conn.effects.clear()
 }
 
+/// How often the time left of a long effect is told again.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tickEffects
+priv const EFFECT_TOLD_EVERY: i32 = 600
+
 /// Counts every effect down, heals and harms on their beats, and drops the ones that run out.
 ///
 /// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
@@ -239,6 +244,9 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
                 let _gone: ActiveEffect = slots[si].conn.effects.pop() catch {
                     NotFound { .. } => e,
                 }
+            } else if slots[si].conn.effects[i].ticks % EFFECT_TOLD_EVERY == 0 {
+                let pkt = effect_packet(slots[si].conn.entity_id, slots[si].conn.effects[i], false)
+                send_packet(mut slots[si].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
             }
         }
     }

@@ -459,6 +459,18 @@ priv fn save_entities_in(
                 }
             }
 
+            if !had && existing.is_empty() && dim != DIM_OVERWORLD {
+                let made = if dim == DIM_NETHER { host.nether.placed.lookup(cp) } else { host.the_end.placed.lookup(cp) }
+                if made is .Some(nbt) {
+                    existing.push_bytes(nbt.view_of())
+                    had = true
+                }
+            }
+            if dim == DIM_END && had {
+                let broken = host.end_boss.broken_crystals(cp)
+                if !broken.is_empty() { existing = mc_world.without_entities(existing.view_of(), "minecraft:end_crystal", broken.view_of()) }
+            }
+
             // Skip completely empty chunks that never existed on disk
             if !had && recs.len() == 0u64 {
                 continue
@@ -482,6 +494,10 @@ priv fn save_entities_in(
         if written {
             std.sys.Fs.write_atomic(path, mca.view_of()) catch {
                 std.sys.IoError { .. } => fail .Io,
+            }
+            for cp in touched.view_of() {
+                if cp.region_pos() != rp { continue }
+                if dim == DIM_NETHER { let _ = host.nether.placed.remove(cp) } else if dim == DIM_END { let _ = host.the_end.placed.remove(cp) }
             }
         }
     }

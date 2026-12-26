@@ -114,24 +114,28 @@ pub fn show_pickup(mut slots: Vec<SessionSlot>, who: u64, item_entity: i32, coun
     send_near(mut slots, dim, x, z, 64.0, S2C_TAKE_ITEM_ENTITY, out.view_of())
 }
 
-/// The pop `/give` makes, and the item that shows for one tick at the player's feet.
+/// The pop `/give` makes, and the item that shows at the player's feet until the world next ticks.
 ///
 /// @derived net/minecraft/server/commands/GiveCommand.giveItem
+/// @derived net/minecraft/world/entity/item/ItemEntity.makeFakeItem
 pub fn show_given(mut slots: Vec<SessionSlot>, who: u64, stack: ItemStack, mut host: WorldHost) {
     let (dim, x, y, z): (u8, f64, f64, f64) = (slots[who].conn.dimension, slots[who].conn.x, slots[who].conn.y, slots[who].conn.z)
     host.drops.spawn_stack(mut host.mobs.next_entity_id, ItemStack { item_id: stack.item_id, count: 1, data: stack.data }, x, y + 1.32, z)
-    // Only for show: it is never in the world to be picked up.
-    let shown = host.drops.last_in(dim)
-    let _popped = try host.drops.items.pop()
+    let last: u64 = host.drops.items.len() - 1u64
     let (vx, vy, vz) = thrown_from(slots[who].conn.yaw, slots[who].conn.pitch, mut host.drops.dice)
-    shown.vx = vx
-    shown.vy = vy
-    shown.vz = vz
-    broadcast_item_drop_spawn(mut slots, shown, mut host.mob_pkt_scratch, host.books)
-    let seen: Tracked = Tracked.of(shown.entity_id, drop_now(shown), ITEM_LOOK_TICKS)
-    look_and_tell(mut slots, dim, mut seen, drop_now(shown))
-    send_near(mut slots, dim, x, z, 64.0, S2C_REMOVE_ENTITIES, encode_remove_entity(shown.entity_id).view_of())
-    play_sound(mut slots, dim, SOUND_ENTITY_ITEM_PICKUP, SOURCE_PLAYERS, x, y, z, 0.2f32, 2.0f32)
+    host.drops.items[last].dimension = dim
+    host.drops.items[last].vx = vx
+    host.drops.items[last].vy = vy
+    host.drops.items[last].vz = vz
+    // Only for show: nobody can pick it up, and it is at the end of its days.
+    host.drops.items[last].pickup_delay = NEVER_PICKED_UP
+    host.drops.items[last].age_ticks = ITEM_DROP_LIFETIME_TICKS - 1
+    host.drops.items[last].restacked = true
+    broadcast_item_drop_spawn(mut slots, host.drops.items[last], mut host.mob_pkt_scratch, host.books)
+    // The pitch is the player's own roll, not the item's.
+    let r = JavaRandom.new(slots[who].conn.entity_id * 31 + host.drops.items[last].entity_id)
+    let pitch: f64 = ((next_float(mut r) - next_float(mut r)).to_f64() * 0.7 + 1.0) * 2.0
+    play_sound(mut slots, dim, SOUND_ENTITY_ITEM_PICKUP, SOURCE_PLAYERS, x, y, z, 0.2f32, pitch.to_f32())
 }
 
 /// The lid a block has, as its registry id and its opening and closing sounds.

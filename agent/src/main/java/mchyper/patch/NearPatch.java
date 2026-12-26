@@ -4,7 +4,6 @@ package mchyper.patch;
 
 import java.util.*;
 import mchyper.bridge.*;
-import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
@@ -33,8 +32,8 @@ public final class NearPatch extends FamilyPatch implements Opcodes {
         try {
             for (String one : SHAPES.get(name).split(";;")) {
                 String[] p = one.split(" ");
-                String is = ShapeHash.ofMethod(in, p[0], p[1]);
-                if (!p[2].equals(is)) throw new Exception(p[0] + " is not the code the search was ported from (" + is + ")");
+                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
             }
             ClassNode c = Hooks.node(in);
             String how = name.equals(STORE) ? store(c) : name.equals(SECTION) ? section(c) : name.equals(ENTITY) ? entity(c) : "";
@@ -93,7 +92,7 @@ public final class NearPatch extends FamilyPatch implements Opcodes {
         l.add(new VarInsnNode(LLOAD, 1));
         l.add(new MethodInsnNode(INVOKESTATIC, BRIDGE, "gone", "(" + OBJ + "J)V", false));
         gone.instructions.insert(l);
-        AroundPatch.define(c, "HyperNear$Seat HyperNear$Mask HyperNear", null);
+        AroundPatch.define(c, "HyperKinds HyperNear", null);
         return "a search for the entities in a box is one Blood call; shadow-verified at run time";
     }
 

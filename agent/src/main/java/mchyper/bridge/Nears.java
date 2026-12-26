@@ -4,7 +4,7 @@ package mchyper.bridge;
 public final class Nears {
     private Nears() {}
 
-    public static final Around.Part PART = new Around.Part("entity-tick.nearby-search");
+    public static final Around.Part PART = new Around.Part("entity-tick.nearby-search"), FLEE = new Around.Part("entity-tick.flee-search");
 
     /** Told by the patched game of every change of what a search reads. */
     public interface Watch {
