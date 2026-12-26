@@ -1,5 +1,5 @@
 /// Java frames. A plain bytecode call pushes one and the opcode loop carries on in the callee; natives, intrinsics,
-/// `synchronized` methods, AOT code and calls from the VM go through `exec_frame`, which recurses.
+/// `synchronized` methods that do not lock for themselves (`own_locks.blood`), AOT code and calls from the VM go through `exec_frame`, which recurses.
 namespace jvm
 
 /// Java frames the loop will stack before `StackOverflowError`. They take no native stack, so this is what ends
@@ -57,7 +57,7 @@ priv fn copy_args(mut state: VmState, sp: u64, arg_count: u64, next_local_base: 
 priv fn runs_inline(vm: Vm, cid: u32, midx: u64) -> bool {
     let c = cid.to_u64()
     vm.classes.view_of()[c].methods.view_of()[midx].has_code
-        && (vm.classes.view_of()[c].methods.view_of()[midx].access_flags & ACC_SYNCHRONIZED) == 0u16
+        && ((vm.classes.view_of()[c].methods.view_of()[midx].access_flags & ACC_SYNCHRONIZED) == 0u16 || vm.classes.view_of()[c].methods.view_of()[midx].locks_itself)
         && vm.classes.view_of()[c].methods.view_of()[midx].intrinsic == INTRINSIC_NONE
         && vm.state.aot.method_index.is_empty()
         && !vm.state.profile_ops
