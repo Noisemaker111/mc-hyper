@@ -221,6 +221,11 @@ pub fn ModPack.written(mut pack: ModPack, buffer: u32) -> Vec<u8> needs { std.sy
     pack.vm.view_of()[0u64].bytes_of(bytes)
 }
 
+/// `Level.OVERWORLD`, `NETHER` and `END`, in the order the Blood server counts its worlds.
+///
+/// @derived net/minecraft/world/level/Level
+priv const LEVEL_KEYS: [str; 3] = ["field_25179", "field_25180", "field_25181"]
+
 /// Makes the levels the mods work in, on the Blood world, and tells the mods the server has started.
 ///
 /// @derived net/minecraft/server/dedicated/DedicatedServer.initServer, net/minecraft/server/MinecraftServer.loadLevel
@@ -230,11 +235,12 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     host.books.pack.tags = host.pack.read_tags()?
     host.pack.let_go()
     pack_number_entities(mut host)?
-    pack_event(mut host, "SERVER_STARTING", "onServerStarting", server)?
+    if !host.pack.neoforge { pack_event(mut host, "SERVER_STARTING", "ServerStarting", server)? }
     let registries = host.pack.vm.view_of()[0u64].object_field(server, "field_25132")
     let files = host.pack.vm.view_of()[0u64].object_field(server, "field_24371")
     let list = host.pack.temporary("net/minecraft/class_3174", "(Lnet/minecraft/class_3176;Lnet/minecraft/class_7780;Lnet/minecraft/class_29;)V", [.Ref { id: server }, .Ref { id: registries }, .Ref { id: files }])?
     let _listed = pack_call(mut host, server, "method_3846", "(Lnet/minecraft/class_3324;)V", [.Ref { id: list }])?
+    if host.pack.neoforge { pack_hook(mut host, "handleServerAboutToStart", server)? }
     // The Blood server has placed the spawn.
     let data = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(server, "field_24372"), "method_27859", "()Lnet/minecraft/class_5268;", [])?
     host.pack.vm[0u64].pin(data)
@@ -250,15 +256,22 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     let _placed = pack_call(mut host, data, "method_223", "(Z)V", [.Int { v: 1i32 }])?
     let factory = host.pack.vm.view_of()[0u64].object_field(server, "field_17439")
     let progress = host.pack.hold(pack_object(mut host, factory, "create", "(I)Lnet/minecraft/class_3949;", [.Int { v: 11i32 }])?)
-    let _made = pack_call(mut host, server, "method_3786", "(Lnet/minecraft/class_3949;)V", [.Ref { id: progress }])?
-    for key in ["field_25179", "field_25180", "field_25181"] {
+    for key in LEVEL_KEYS {
         let named = host.pack.vm.view_of()[0u64].static_object(LEVEL, key)
+        host.pack.vm[0u64].state.image.world.dimensions.push(named)
+        host.pack.vm[0u64].state.image.world.levels.push(0u32)
+    }
+    let _made = pack_call(mut host, server, "method_3786", "(Lnet/minecraft/class_3949;)V", [.Ref { id: progress }])?
+    for i in 0u64..LEVEL_KEYS.len() {
+        let named = host.pack.vm.view_of()[0u64].state.image.world.dimensions.view_of()[i]
         let level = pack_object(mut host, server, "method_3847", "(Lnet/minecraft/class_5321;)Lnet/minecraft/class_3218;", [.Ref { id: named }])?
         host.pack.vm[0u64].pin(level)
         host.pack.side.levels.push(level)
-        host.pack.vm[0u64].state.image.world.levels.push(level)
+        host.pack.vm[0u64].state.image.world.levels[i] = level
     }
-    pack_event(mut host, "SERVER_STARTED", "onServerStarted", server)?
+    // NeoForge tells its mods the server is starting once the levels are there: they open what they keep in them.
+    if host.pack.neoforge { pack_event(mut host, "SERVER_STARTING", "ServerStarting", server)? }
+    pack_event(mut host, "SERVER_STARTED", "ServerStarted", server)?
     // As a client is first sent them: with the mods' settings read, and what the mods change of the recipes at a start.
     let (packet, ends) = host.pack.read_recipes()?
     let read = try pack_recipe_book(mut host, packet.view_of(), ends.view_of())
@@ -272,20 +285,22 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     host.use_recipes(move recipes)
 }
 
-/// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents, net/neoforged/neoforge/server/ServerLifecycleHooks
+/// @derived net/neoforged/neoforge/server/ServerLifecycleHooks
+priv fn pack_hook(mut host: WorldHost, step: str, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let hooks: str = "net/neoforged/neoforge/server/ServerLifecycleHooks"
+    host.pack.game_class(hooks)?
+    let _told = host.pack.static_call(hooks, step, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
+}
+
+/// Tells the mods of `event`, which both loaders name alike: `onServerStopped`, `handleServerStopped`.
+///
+/// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents
 priv fn pack_event(mut host: WorldHost, event: str, method: str, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    if host.pack.neoforge {
-        // The server's own configs are opened and the mods told, as `DedicatedServer.initServer` and `runServer` do.
-        let hooks: str = "net/neoforged/neoforge/server/ServerLifecycleHooks"
-        host.pack.game_class(hooks)?
-        let steps: Vec<str> = if event == "SERVER_STARTING" { ["handleServerAboutToStart", "handleServerStarting"] } else { ["handleServerStarted"] }
-        for step in steps { let _told = host.pack.static_call(hooks, step, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])? }
-        return
-    }
+    if host.pack.neoforge { return pack_hook(mut host, "handle$method", server)? }
     let owner: str = "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents"
     if (try host.pack.game_class(owner)) is .Err(_) { return }
     let all = pack_object(mut host, host.pack.vm.view_of()[0u64].static_object(owner, event), "invoker", "()Ljava/lang/Object;", [])?
-    let _told = pack_call(mut host, all, method, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
+    let _told = pack_call(mut host, all, "on$method", "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
 }
 
 /// Starts the mods' side of the world. "" or what stopped it.
@@ -1061,16 +1076,16 @@ pub fn pack_save(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.Aot
     if (try pack_save_data(mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: the mods could not save what they keep: $why") }
 }
 
-/// Ends the mods' side of the world: its players leave, the mods hear the server stop and save what they keep.
+/// Ends the mods' side of the world: the mods hear the server stop, its players leave and the mods save what they keep.
 ///
 /// @derived net/minecraft/server/MinecraftServer.stopServer
 pub fn pack_stop(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if host.pack.side.levels.is_empty() { return }
     let server = host.pack.vm.view_of()[0u64].state.image.server
+    if (try pack_event(mut host, "SERVER_STOPPING", "ServerStopping", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed as the server stopped: $why") }
     let left: Vec<u64> = []
     for p in host.pack.side.players.view_of() { left.push(p.conn_id) }
     for id in left { pack_leave(id, mut host) }
-    if (try pack_event(mut host, "SERVER_STOPPING", "onServerStopping", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed as the server stopped: $why") }
     pack_save(mut host)
-    if (try pack_event(mut host, "SERVER_STOPPED", "onServerStopped", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed after the server stopped: $why") }
+    if (try pack_event(mut host, "SERVER_STOPPED", "ServerStopped", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed after the server stopped: $why") }
 }
