@@ -41,6 +41,21 @@ pub fn object_type(called: str) -> Option<Object> {
     .None
 }
 
+/// Until 1.13 a name in square brackets was three texts in a row; the words for it came after.
+///
+/// @derived net/minecraft/network/chat/ComponentUtils.wrapInSquareBrackets
+priv fn plain_brackets(mut d: Doc, id: u32) {
+    for i in 0..d.count(id) { plain_brackets(mut d, d.at(id, i)) }
+    let .Some(key) = d.find(id, "translate") else { return }
+    let .Some(within) = d.find(id, "with") else { return }
+    if d.string(id, "translate") != "chat.square_brackets" { return }
+    d.n[key.to_u64()].name = "text"
+    d.n[key.to_u64()].s = "["
+    d.n[within.to_u64()].name = "extra"
+    let end = d.text("]")
+    d.push(within, end)
+}
+
 pub fn text_message(t: Tables, mut s: Session, json: str, position: i64) {
     let d = Doc {}
     let out = d.object()
@@ -437,6 +452,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         window(t, mut s, mut d, root)
     } else if name == "system_chat" {
         if d.find(root, "content") is .Some(c) {
+            plain_brackets(mut d, c)
             text_message(t, mut s, json_component(d, c), if d.num(root, "isActionBar") == 1 { 2 } else { 1 })
         }
     } else if name == "player_chat" || name == "profileless_chat" {

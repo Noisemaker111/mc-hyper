@@ -136,6 +136,11 @@ priv fn start_failure(mut out: std.bytes.Bytes, parts: i32) {
     write_i32_be(mut out, parts)
 }
 
+/// `DataVersion` of 1.19.
+///
+/// @derived net/minecraft/network/protocol/game/ServerboundChatCommandPacket
+priv const SLASH_LEFT_OUT_SINCE: i32 = 3105
+
 /// Tells a player the server knows no such command, with the line underlined for them to mend, or, when
 /// it `understood` all of it, that the line stops short. A command they may not run is told no differently.
 ///
@@ -159,14 +164,16 @@ pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
     nbt_end_compound(mut second)
     nbt_write_key(mut second, 9u8, "extra")
     second.push_byte(10u8)
-    let said: u64 = if understood { line.len() } else { 0u64 }
+    // Until 1.19 the slash was sent with the line, and counted among what was understood.
+    let typed: str = if conn.begun_in < SLASH_LEFT_OUT_SINCE { "/$line" } else { line.clone() }
+    let said: u64 = if understood { typed.len() } else { typed.len() - line.len() }
     write_i32_be(mut second, 2 + (if said > 10u64 { 1 } else { 0 }) + (if understood { 0 } else { 1 }))
     // Plain words in a list of compounds stand under no name.
     if said > 10u64 {
         nbt_str(mut second, "", "...")
         nbt_end_compound(mut second)
     }
-    nbt_str(mut second, "", command_end(line, said))
+    nbt_str(mut second, "", command_end(typed, said))
     nbt_end_compound(mut second)
     if !understood {
         nbt_str(mut second, "text", line)
