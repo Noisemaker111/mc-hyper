@@ -84,7 +84,7 @@ The score above is what counts against these gates.
 
 ## Building and testing on Linux
 
-Every pull request runs every test in the workspace and every tool's tests, and scores the server ([checks.yml](.github/workflows/checks.yml)).
+Every pull request runs every test in the workspace and every tool's tests ([checks.yml](.github/workflows/checks.yml)); the queue then scores the server once for everything that is green and merges it ([queue.yml](.github/workflows/queue.yml)).
 
 Heavy Blood (`v0.0.19`) builds and scrubbed tests run on a Linux build host. Always run type-checking, explicit-file lint, and scrubbed release tests before landing:
 
