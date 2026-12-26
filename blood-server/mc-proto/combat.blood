@@ -46,10 +46,24 @@ fn xp_for_level(level: i32) -> i32 {
 
 /// Awards `amount` XP points to `conn`, updating level & progress bar and sending `SetExperienceS2C (0x5C)`.
 pub fn award_player_xp(mut conn: ConnState, amount: i32) {
-    if amount <= 0 {
-        return
-    }
+    if amount <= 0 { return }
     give_points(mut conn, amount)
+    tell_xp(mut conn)
+}
+
+/// Tells a new body its experience on its first tick, and one that finished an advancement again.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.doTick
+pub fn step_xp(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !slots[i].conn.xp_untold { continue }
+        slots[i].conn.xp_untold = false
+        tell_xp(mut slots[i].conn)
+    }
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundSetExperiencePacket.write
+pub fn tell_xp(mut conn: ConnState) {
     let pkt = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
     send_packet(mut conn, S2C_SET_EXPERIENCE, pkt.view_of())
 }

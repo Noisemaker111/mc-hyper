@@ -1,11 +1,87 @@
 /// Sand, gravel, concrete powder, anvils and the dragon egg: with nothing under them they leave
 /// their place as an entity and become a block again where they land.
-/// Not built: a falling anvil hurts nobody, and one still in the air is not saved.
+/// Not built: a falling anvil hurts nobody.
 ///
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity
 namespace mc_proto
 
 priv const ENTITY_TYPE_FALLING_BLOCK: i32 = 40
+
+/// Shows each client the falling blocks that have come near enough and takes away those that have not
+/// stayed so.
+///
+/// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.updatePlayer
+priv fn track_falling(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    if host.mech.falling.is_empty() { return }
+    let far: f64 = std.num.min(160.0, (host.chunk_radius * 16).to_f64())
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        for f in host.mech.falling.view_of() {
+            let dx: f64 = slots[i].conn.x - f.x
+            let dz: f64 = slots[i].conn.z - f.z
+            let near: bool = f.dim == slots[i].conn.dimension && dx * dx + dz * dz <= far * far && vec_contains_chunk(slots[i].conn.sent_chunks.view_of(), entity_chunk(f.x, f.z))
+            let known: Option<u64> = for k in 0u64..slots[i].conn.falling_seen.len() { if slots[i].conn.falling_seen[k] == f.entity_id { break .Some(k) } } else { .None }
+            if near && known is .None {
+                slots[i].conn.falling_seen.push(f.entity_id)
+                for (kind, words) in falling_shown(f).view_of() { send_packet(mut slots[i].conn, kind, words.view_of()) }
+            } else if !near && known is .Some(k) {
+                let _ = try slots[i].conn.falling_seen.swap_remove(k)
+                if f.dim == slots[i].conn.dimension { send_packet(mut slots[i].conn, S2C_REMOVE_ENTITIES, encode_remove_entity(f.entity_id).view_of()) }
+            }
+        }
+    }
+}
+
+/// Tells those who see the falling block `id` something of it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.broadcastAndSend
+priv fn tell_falling(mut slots: Vec<SessionSlot>, id: i32, kind: i32, words: [u8]) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.falling_seen.contains(id) { send_packet(mut slots[i].conn, kind, words) }
+    }
+}
+
+/// What a client is told of a falling block it has not seen before.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+priv fn falling_shown(f: FallingBlock) -> Vec<(i32, Vec<u8>)> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    encode_add_entity_into(mut out, f.entity_id, ENTITY_TYPE_FALLING_BLOCK, f.x, f.y, f.z, 0.0f32, 0.0f32, f.state.to_i32())
+    aim_added(mut out, 0.0, f.vy, 0.0)
+    // Where it started (index 8, `BLOCK_POS`), which decides how it is drawn.
+    let from = falling_in(f)
+    let data = std.bytes.Bytes.with_capacity(20u64)
+    write_varint(mut data, f.entity_id)
+    data.push_byte(8u8)
+    write_varint(mut data, 10)
+    data.push_u64_be(pack_block_pos_1211(from.x, from.y, from.z))
+    data.push_byte(0xffu8)
+    [
+        (S2C_ADD_ENTITY, std.bytes.Bytes.into_vec(move out)),
+        (S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move data)),
+        (S2C_SET_ENTITY_MOTION, encode_set_entity_motion(f.entity_id, 0.0, f.vy, 0.0)),
+    ]
+}
+
+/// A falling block as the folder kept it; none for a block neither the game nor the pack has.
+///
+/// @derived net/minecraft/world/entity/item/FallingBlockEntity.readAdditionalSaveData
+priv fn falling_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32, dim: u8, names: mc_world.ModBlocks) -> Option<FallingBlock> {
+    let .Some(at) = tags.find_index("BlockState") else { return .None }
+    let .Some(state) = mc_world.palette_tag_state(tags.entries[at].tag, names) else { return .None }
+    .Some(FallingBlock { entity_id: id, dim, x: e.x, y: e.y, z: e.z, vy: e.vy, state, time: (pd_int(tags, "Time") ?? 0i64).to_i32() })
+}
+
+/// @derived net/minecraft/world/entity/item/FallingBlockEntity.addAdditionalSaveData
+priv fn falling_tags(f: FallingBlock, names: mc_world.ModBlocks) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.with_capacity(6u64)
+    out.push("BlockState", mc_world.make_palette_entry_tag_for_state(f.state, names))
+    out.push("Time", anvil.NbtTag.Int { v: f.time })
+    out.push("DropItem", anvil.NbtTag.Byte { v: 1i8 })
+    out.push("HurtEntities", anvil.NbtTag.Byte { v: if worldgen.state_id_to_block_name_1211(f.state).ends_with("anvil") { 1i8 } else { 0i8 } })
+    out.push("CancelDrop", anvil.NbtTag.Byte { v: 0i8 })
+    out
+}
 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity
 @derive(Copy, Eq, Show)
@@ -51,19 +127,7 @@ pub fn let_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
     let dim: u8 = host.tick_sched.dim
     let fall = FallingBlock { entity_id: id, dim, x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5, state }
     let _ = put_state(mut host, pos, if mc_world.stands_in_water(state) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 3u32)
-    host.updates.falling.push(fall)
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    encode_add_entity_into(mut out, id, ENTITY_TYPE_FALLING_BLOCK, fall.x, fall.y, fall.z, 0.0f32, 0.0f32, state.to_i32())
-    host.updates.packets.push((dim, chunk_of(pos), S2C_ADD_ENTITY, std.bytes.Bytes.into_vec(move out)))
-    // Where it started (index 8, `BLOCK_POS`), which decides how it is drawn.
-    let data = std.bytes.Bytes.with_capacity(20u64)
-    write_varint(mut data, id)
-    data.push_byte(8u8)
-    write_varint(mut data, 10)
-    data.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
-    data.push_byte(0xffu8)
-    host.updates.packets.push((dim, chunk_of(pos), S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move data)))
-    host.updates.packets.push((dim, chunk_of(pos), S2C_SET_ENTITY_MOTION, encode_set_entity_motion(id, 0.0, 0.0, 0.0)))
+    host.mech.falling.push(fall)
 }
 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity
@@ -75,24 +139,32 @@ priv fn falling_in(f: FallingBlock) -> mc_world.BlockPos {
 }
 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity.tick
-pub fn step_falling_blocks(mut host: WorldHost) {
-    if host.updates.falling.is_empty() { return }
-    let all: Vec<FallingBlock> = std.mem.replace(mut host.updates.falling, [])
+pub fn step_falling_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    track_falling(mut slots, host)
+    if host.mech.falling.is_empty() { return }
+    let all: Vec<FallingBlock> = std.mem.replace(mut host.mech.falling, [])
     for was in all.view_of() {
         if !host.tick_sched.runs_in(was.dim, falling_in(was), 0) {
-            host.updates.falling.push(was)
+            host.mech.falling.push(was)
             continue
         }
         let f: FallingBlock = was
         if f.seen.id == 0 { f.seen = Tracked.of(f.entity_id, falling_now(f), 20) }
         let told: Vec<(i32, Vec<u8>)> = []
         track(mut f.seen, falling_now(f), false, mut told)
-        for t in told { host.updates.packets.push((f.dim, chunk_of(falling_in(f)), t.0, t.1.clone())) }
+        for t in told { tell_falling(mut slots, f.entity_id, t.0, t.1.view_of()) }
         host.swap_dim(was.dim)
         if fall_on(mut host, f) is .Some(still) {
-            host.updates.falling.push(still)
+            host.mech.falling.push(still)
         } else {
-            host.updates.packets.push((was.dim, chunk_of(falling_in(was)), S2C_REMOVE_ENTITIES, encode_remove_entity(was.entity_id)))
+            tell_falling(mut slots, was.entity_id, S2C_REMOVE_ENTITIES, encode_remove_entity(was.entity_id).view_of())
+            for i in 0u64..slots.len() {
+                for k in 0u64..slots[i].conn.falling_seen.len() {
+                    if slots[i].conn.falling_seen[k] != was.entity_id { continue }
+                    let _ = try slots[i].conn.falling_seen.swap_remove(k)
+                    break
+                }
+            }
         }
         host.swap_dim(was.dim)
     }
