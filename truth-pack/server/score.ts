@@ -4,7 +4,6 @@
 //                                                     clients, plugins, vanilla), saying what differs; <name> alone does the same
 //   bun truth-pack/server/score.ts --against <commit> refuses (exit 1) if a feature that commit matched no longer does
 //   bun truth-pack/server/score.ts --door-two         door two instead: the rounds with mods, and how much of the time ran in Blood
-//   bun truth-pack/server/score.ts --record           writes the whole score down: server-score.json, and README.md and scoreboard.md from it
 //   ... --json                                        one line: {product, matched, total, features: [{id, pass}]},
 //                                                     or, when there is no score, {product, finished: false, error} and exit 1
 // No game, no client and no Java runs. For the score and for door, every server, trunk's too, is built from its sources and
@@ -22,7 +21,6 @@ import type { Engines } from "./engines.ts";
 import { EXE, link, untar } from "./files.ts";
 import { WHOLE, observe, saved, type Fact, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, frames, lines, load, placeWorld, recorded, recordedWide, stockFolder, type Recorded, type WideRecorded } from "./pack.ts";
-import { publish } from "./published.ts";
 import { PROPERTIES, ROUNDS } from "./rounds.ts";
 import { folder, javaFor, stacks } from "./folders.ts";
 import { observeAny } from "./seen.ts";
@@ -317,10 +315,6 @@ async function main() {
   const say = json ? console.error : console.log;
   mkdirSync(CACHE, { recursive: true });
   sweep();
-  const record = args.includes("--record");
-  if (record && (named.length || doorTwo)) throw new Error("only the whole server score is written down");
-  const git = (...args: string[]) => spawnSync("git", [...args, "--", "blood-*", "workspace.blood", "package.lock"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
-  if (record && git("status", "--porcelain")) throw new Error("commit the server first: a score is written down for a revision");
   // Door two is its own product with its own number: a round with mods counts there and nowhere else.
   const rounds = [...recorded(), ...recordedWide()].filter((r) => (WIDE[r]?.family === "mods") === doorTwo && (!named.length || named.some((n) => r === family(n) || (n === "vanilla" ? !WIDE[r] : WIDE[r]?.family === n)))), engines: Record<string, Engines> = {};
   if (!rounds.length) throw new Error(`no recorded round or family ${named.join(" ")}; recorded: ${[...recorded(), ...recordedWide()].join(" ")}`);
@@ -336,7 +330,7 @@ async function main() {
   let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
   // Late among all the others may be this machine; late by itself is the server, and counts.
   const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
-  if (record && late.length) {
+  if (!named.length && !doorTwo && late.length) {
     const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], 6)); return out; });
     all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
   }
@@ -362,13 +356,6 @@ async function main() {
   for (const r of shown) { const f = (families[groupOf(family(r.feature))] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(r.matched); }
   if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
   else say(`${product}: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match${named.length ? " (a quick check of a part, not the score)" : ""}`);
-  if (record) {
-    publish({ matched: shown.filter((r) => r.matched).length, total: shown.length, families, 
-      // The commit that last changed the server, the driver that plays it the recordings aside, and the recordings.
-      revision: spawnSync("git", ["log", "-1", "--abbrev=9", "--format=%h", "--", "blood-*", "workspace.blood", "package.lock", `:!${DRIVER}`], { cwd: ROOT, encoding: "utf8" }).stdout.trim(), pack: sha(...readdirSync(PACK).sort().flatMap((f) => [f, readFileSync(join(PACK, f))])).slice(0, 8),
-       machine: `${platform()} ${arch()}, ${availableParallelism()} threads`, at: new Date().toISOString() });
-    say("written down: server-score.json, README.md, scoreboard.md");
-  }
   if (against) {
     // The same server matches the same. Of another, only rounds with something wrong now can show a loss.
     const now = new Map(all.map((r) => [r.feature, r])), same = !trunk || trunk.key === server.key;

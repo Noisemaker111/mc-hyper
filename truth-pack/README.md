@@ -9,13 +9,12 @@ bun truth-pack/server/score.ts --family plugins  # the same for a whole family: 
 bun truth-pack/server/score.ts craft/place-chest # one feature
 bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, each family's count, every feature's pass;
                                                            # with no score, {product, finished: false, error} and exit 1
-bun truth-pack/server/score.ts --record          # the whole score, written down in server-score.json, the front README and the scoreboard
 bun truth-pack/server/score.ts --door-two        # Hyper MC door two: the same for servers with mods, and whose code ran
 ```
 
 No game and no client runs, and no Java but the class files door two's mods need. It runs on Linux and Windows and gives the same score on both. It needs `bun`, `blood`, `git`, `curl` and a `tar` that knows xz (Windows has one); the first run on a machine fetches the servers, mods and plugins it plays on (each checked by hash), lets their own installers unpack them, fetches the Blood packages the server's lock names, and compiles the server from nothing, some minutes. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache. Trunk has a build folder of its own, so it is compiled once when trunk changes, and never twice at a time. Each part of the work says its name and how long it took, and a run that fails or passes 285 seconds says which part it was in.
 
-`score.ts --record` writes the whole score to [`server-score.json`](../server-score.json) with the server's commit, the recordings, the machine and the time, and writes the sentences in the front README and the scoreboard from it; a test fails if either says anything else. A round that ran out of time is played once more by itself, and then counts as it is.
+The merge queue runs the whole score for every change and publishes its own result on the [`score` branch](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md); nobody types one. A round that ran out of time among the others is played once more by itself, and then counts as it is.
 
 **The pack is still too small to report a percentage from.** It is scripted play on quiet worlds, and it has no part builders cannot see. See [what is missing](#what-is-missing).
 
