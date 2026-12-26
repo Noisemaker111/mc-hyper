@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Handles.java, Generics.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Leaves.java, Handles.java, Generics.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every 500 safepoints. Every method is compiled on its first call
 # (`BLOOD_JVM_JIT_AFTER=1`), so compiled code runs every case.
 # The cases run side by side, so the suite costs about as long as its slowest one.
@@ -45,6 +45,7 @@ run Net Net
 run Stacks Stacks
 run Services Services
 run Arrays Arrays
+run Leaves Leaves
 run Handles Handles
 run Generics Generics
 run Gc Gc
