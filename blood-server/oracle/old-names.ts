@@ -17,7 +17,12 @@ const lang = (release: string) => {
   return new Map(text.split(/\r?\n/).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const));
 };
 const langs = RELEASES.map(lang);
-const items = RELEASES.map((r) => new Map<string, any>([...data(r).blocksArray, ...data(r).itemsArray].map((i: any) => [i.name, i])));
+// Many things are both a block and an item, and each list knows something the other lacks.
+const items = RELEASES.map((r) => {
+  const by = new Map<string, any>(data(r).itemsArray.map((i: any) => [i.name, i]));
+  for (const block of data(r).blocksArray) by.set(block.name, { ...by.get(block.name), name: block.name, block, own: by.get(block.name) });
+  return by;
+});
 const mobs = new Set<string>();
 for (const [i, r] of RELEASES.entries()) {
   for (const k of langs[i].keys()) if (/^entity\.[A-Z]\w*\.name$/.test(k)) mobs.add(k.split(".")[1]);
@@ -39,10 +44,32 @@ for (const line of java.stdout.split("\n")) {
   if (w[0] === "failed") console.log(line.slice(0, 200));
 }
 
+/** Where the game words a plain one by what it holds or is made of, which no list says: the language file's key. */
+const PLAIN_KEY: Record<string, string[]> = {
+  sapling: ["tile.sapling.oak.name"], lit_pumpkin: ["tile.litpumpkin.name"], boat: ["item.boat.oak.name"], bed: ["item.bed.white.name"],
+  banner: ["item.banner.black.name"], spawn_egg: ["item.monsterPlacer.name"], stained_hardened_clay: ["tile.clayHardenedStained.white.name"],
+  silver_glazed_terracotta: ["tile.glazedTerracottaSilver.name"], potion: ["potion.effect.empty", "item.emptyPotion.name"],
+  splash_potion: ["splash_potion.effect.empty"], lingering_potion: ["lingering_potion.effect.empty"], tipped_arrow: ["tipped_arrow.effect.empty"],
+};
+
 /** `name.damage=new;Display;unlocalized` for every data value that is a thing of its own. */
 const itemTable = (i: number) => [...items[i].values()].flatMap((it: any) => {
   const reverse = new Map([...langs[i]].filter(([k]) => /^(tile|item)\..*\.name$/.test(k)).map(([k, v]) => [v, k.slice(0, -5)]));
-  const kinds: [number, string][] = it.variations?.length ? it.variations.map((v: any) => [v.metadata, v.displayName]) : [[0, it.displayName]];
+  // Only what names a block or item: a mode or a setting is worded in the same file.
+  const named = new Set([...langs[i]].filter(([k]) => /^(tile|item)\..*\.name$/.test(k)).map(([, v]) => v));
+  const named_ending = (name: string) => name.split(" ").map((_, at, words) => words.slice(at).join(" ")).find((n) => named.has(n)) ?? name;
+  // Some variations are only states ("Pores on all sides"), which no release had a name for.
+  const variations = (it.own?.variations ?? it.block?.variations ?? it.variations)?.filter((v: any) => named.has(v.displayName));
+  // The name the release's language file has: newer data's first, for the older lists carry a few it never used.
+  const spoken = /^record_/.test(it.name) ? langs[i].get("item.record.name")
+    : [items[1].get(it.name)?.block?.displayName, it.block?.displayName, it.own?.displayName, it.displayName].find((n) => n && named.has(n))
+      // A kind the release did not tell apart goes by the last word of ours: "Stone Button" was a "Button".
+      ?? named_ending(it.block?.displayName ?? it.displayName);
+  const kinds: [number, string][] = (variations ?? []).map((v: any) => [v.metadata, v.displayName]);
+  // Its plain damage is a thing of its own even where only other values are listed.
+  if (!kinds.some(([damage]) => damage === 0)) kinds.unshift([0, spoken]);
+  const own = PLAIN_KEY[it.name]?.map((k) => langs[i].get(k)).find((n) => n);
+  if (own) kinds[kinds.findIndex(([damage]) => damage === 0)] = [0, own];
   return kinds.map(([damage, shown]) => `${it.name}.${damage}=${modern.get(`${it.name} ${damage}`) ?? it.name};${shown};${reverse.get(shown) ?? `item.${it.name}`}`);
 }).join("|");
 /** `new=Display` of every mob and thing, as the release's console named it. */

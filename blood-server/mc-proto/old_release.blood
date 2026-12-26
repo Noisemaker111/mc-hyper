@@ -103,6 +103,21 @@ priv fn joined(tokens: [str], from: u64) -> str {
     out
 }
 
+/// The number 1.8 gave a slot's name, which its console answered with.
+///
+/// @derived net/minecraft/command/CommandReplaceItem
+priv fn slot_number(slot: str) -> str {
+    let dot: u64 = slot.find(".") catch { NotFound => return slot.clone() }
+    let part: str = slot[0u64..dot].clone()
+    let rest: str = slot[dot + 1u64..slot.len()].clone()
+    if part == "armor" {
+        return if rest == "head" { "103" } else if rest == "chest" { "102" } else if rest == "legs" { "101" } else { "100" }
+    }
+    let base: u64 = if part == "inventory" { 9u64 } else if part == "enderchest" { 200u64 } else if part == "villager" { 300u64 } else { 0u64 }
+    let at: u64 = std.num.parse_u64(rest) catch { _ => return rest.clone() }
+    "${base + at}"
+}
+
 /// A command of a release before 1.13 in 1.21.1's words. `.None` when it reads the same in both.
 priv fn numbered_command(release: i32, t: [str]) -> Option<Rewritten> {
     let n: u64 = t.len()
@@ -133,7 +148,7 @@ priv fn numbered_command(release: i32, t: [str]) -> Option<Rewritten> {
         let (item, shown) = old_item(release, t[at + 1u64], damage)
         let place: str = if block { "block ${t[2u64]} ${t[3u64]} ${t[4u64]}" } else { "entity ${t[2u64]}" }
         let dot: u64 = slot.find(".") catch { NotFound => 0u64 }
-        let told: str = if early { slot[dot + 1u64..slot.len()].clone() } else { t[at].clone() }
+        let told: str = if early { slot_number(slot) } else { t[at].clone() }
         return .Some(Rewritten { line: "item replace $place $slot with minecraft:$item $count", key: "commands.replaceitem.success", args: [told, count, "[$shown]"] })
     }
     if head == "summon" && n >= 2u64 {
