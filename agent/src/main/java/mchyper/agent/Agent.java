@@ -93,7 +93,9 @@ public final class Agent {
             Log.info("bridge classes: " + Bridge.hiddenStatus());
             if (!Bridge.active() && !backend.equals("off")) Log.say("ENGINE OFF, the game runs at stock speed: " + Bridge.status() + "; bridge classes " + Bridge.hiddenStatus());
             if (Bridge.active() && fault == null) mchyper.bridge.Warm.start();
-            mchyper.bridge.Lanes.judge = new mchyper.patch.Shared();
+            mchyper.patch.Shared reads = new mchyper.patch.Shared();
+            mchyper.bridge.Lanes.judge = reads;
+            mchyper.bridge.Side.judge = reads;
             Log.info("huge pages: " + (pages ? mchyper.bridge.Pages.start() : "off (pages=off)"));
             if (!track) trackStatus = "off (track=off)";
             else if (!TrackSweep.supported()) trackStatus = "off: needs Java 15+ hidden classes, this is " + System.getProperty("java.version");

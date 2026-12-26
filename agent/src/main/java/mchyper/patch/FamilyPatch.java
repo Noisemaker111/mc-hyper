@@ -19,6 +19,7 @@ public abstract class FamilyPatch {
         new NbtPatch(),
         new RecipePatch(),
         new RidersPatch(),
+        new SidePatch(), // after LanePatch, which moves other steps of the same class
         new SweepPatch(),
         new TerrainPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
