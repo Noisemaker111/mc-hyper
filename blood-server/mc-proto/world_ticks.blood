@@ -518,15 +518,19 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
     host.swap_dim(work.dim)
     for pos in work.unsettled.view_of() { settle_generated(mut host, pos) }
     for t in work.ticks.view_of() {
+        let kind: u8 = if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }
         let what: u16 = if t.fluid {
             saved_fluid(t.what)
         } else if worldgen.block_default_state_1211(t.what) is .Some(state) {
             worldgen.state_id_to_block_idx_1211(state).to_u16()
+        } else if pack_tick_block(host, t.what) is .Some(plain) {
+            kind = TICK_KIND_PACK
+            plain
         } else {
             continue
         }
         let due: i64 = host.world_age + t.delay.to_i64()
-        let _ = host.tick_sched.schedule_for(due, t.priority.to_i8(), t.pos, if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }, what)
+        let _ = host.tick_sched.schedule_for(due, t.priority.to_i8(), t.pos, kind, what)
     }
     // None of this is to be done again when the chunk is next read.
     if host.chunk_index.lookup(work.at) is .Some(ci) { host.chunk_cache[ci].dirty_save = true }
@@ -562,8 +566,11 @@ pub fn WorldHost.ticks_to_save(host: WorldHost, cp: mc_world.ChunkPos) -> Option
     let out: Vec<mc_world.SavedTick> = []
     for t in found.view_of() {
         let fluid: bool = t.kind == TICK_KIND_FLUID
-        if !fluid && t.kind != TICK_KIND_BLOCK { continue }
-        let what: str = if !fluid {
+        if !fluid && t.kind != TICK_KIND_BLOCK && t.kind != TICK_KIND_PACK { continue }
+        let what: str = if t.kind == TICK_KIND_PACK {
+            let .Some(name) = pack_tick_name(host, t) else { continue }
+            name
+        } else if !fluid {
             // A tick whose block has gone does nothing when it comes.
             let there: u16 = get_block_or_air(host, t.pos)
             if worldgen.state_id_to_block_idx_1211(there).to_u16() != t.what { continue }
@@ -618,6 +625,8 @@ priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledB
         if f.kind != 0u8 && (t.what == 0u16 || t.what == fluid_type(f)) { fluid_tick(mut host, t.pos, state) }
     } else if t.kind == TICK_KIND_FIRE {
         eval_fire_tick(mut host, t.pos, host.world_age)
+    } else if t.kind == TICK_KIND_PACK {
+        pack_tick_due(mut host, t.pos, t.what)
     } else if worldgen.state_id_to_block_idx_1211(state).to_u16() == t.what {
         if update_kind(state) == ACTS_DISPENSER { dispense(mut slots, mut host, t.pos, state) } else { block_tick(mut host, t.pos, state) }
     }

@@ -18,6 +18,8 @@ const GAME_CONNECTION: str = "net/minecraft/class_2535"
 const SEND_PACKET: str = "method_36942"
 const SEND_PACKET_TYPE: str = "(Lnet/minecraft/class_2596;Lnet/minecraft/class_7648;Z)V"
 const OWN_CODE: str = "blood$$"
+/// `LevelTicks`, where blocks and fluids ask to be ticked.
+const TICK_LIST: str = "net/minecraft/class_6757"
 
 @derive(Copy, Eq, Hash, Show)
 pub struct PackPlace {
@@ -25,6 +27,15 @@ pub struct PackPlace {
     pub x: i32
     pub y: i32
     pub z: i32
+}
+
+/// A tick a mod's block asked for: the world's age it is due at, and the block by the number of its plain state.
+@derive(Copy, Eq, Show)
+pub struct AskedTick {
+    pub at: PackPlace
+    pub block: i32
+    pub due: i64
+    pub priority: i32
 }
 
 pub struct PackWorld {
@@ -41,16 +52,25 @@ pub struct PackWorld {
     pub spawned: Vec<(i32, u32)>
     /// While this names any, only packets of these classes are written: the program tells the client the rest itself.
     pub heard: Set<str>
+    /// The number of the first block state a mod added. The program runs the game's own blocks, so only later ones tick here.
+    pub first_state: i32
+    /// The chunks that run now, `y` 0.
+    pub running: Set<PackPlace>
+    /// Ticks asked for since the program last looked, and all that have not come yet.
+    pub asked: Vec<AskedTick>
+    pub waiting: Set<(PackPlace, i32)>
 }
 
 /// @derived none
-pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], heard: Set.new() } }
+pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], heard: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
 
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
 priv fn world_answers(owner: str, name: str) -> bool {
     if owner == CHUNK_SOURCE { return name == "method_12121" || name == "method_21730" || name == "method_12123" || name == "method_14128" }
-    if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" }
+    if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" || name == "method_39425" }
+    if owner == LEVEL_CHUNK { return name == "method_31724" }
+    if owner == TICK_LIST { return name == "method_39363" || name == "method_8674" || name == "method_8677" }
     if owner == ANY_LEVEL { return name == "method_8524" }
     if owner == PLAYER_LIST { return name == "method_14577" }
     if owner == GAME_CONNECTION { return name == SEND_PACKET }
@@ -58,7 +78,7 @@ priv fn world_answers(owner: str, name: str) -> bool {
 }
 
 /// @derived none
-priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION }
+priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == LEVEL_CHUNK || owner == TICK_LIST || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION }
 
 /// Stop for the program's answer.
 /// @derived mchyper/Bridge.ask
@@ -168,6 +188,36 @@ priv fn mirrored_chunk(mut vm: Vm, level: u32, x: i32, z: i32, required: bool, s
     chunk
 }
 
+/// @derived net/minecraft/world/level/block/Block.getId
+priv fn state_number(mut vm: Vm, state: JvmVal, sp: u64, base: u64) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if run_static(mut vm, "net/minecraft/class_2248", "method_9507(Lnet/minecraft/class_2680;)I", [state], sp, base)? is .Some(.Int { v }) { v } else { 0i32 }
+}
+
+/// @derived net/minecraft/world/level/chunk/LevelChunk.getBlockState
+priv fn state_number_at(mut vm: Vm, chunk: u32, pos: JvmVal, sp: u64, base: u64) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let state = call_on(mut vm, chunk, "method_8320", "(Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [pos], sp, base)?
+    state_number(mut vm, state, sp, base)?
+}
+
+/// A tick asked for, or whether one waits. The game's own blocks and fluids ask the program's scheduler themselves once the
+/// program has taken over what was set, so what they ask here is not kept.
+/// @derived net/minecraft/world/ticks/LevelTicks.schedule, hasScheduledTick
+priv fn asks_tick(mut vm: Vm, list: u32, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let asks = name == "method_39363"
+    let answer: Option<JvmVal> = if asks { .None } else { .Some(jval_int(0i32)) }
+    let level: u32 = for l in vm.state.image.world.levels.view_of() { if ref_field(vm, l, "field_13949") == list { break l } } else { return answer }
+    let tick = jval_as_ref(args[1u64])?
+    let block = if asks { ref_field(vm, tick, "comp_252") } else { jval_as_ref(args[2u64])? }
+    let plain = call_on(mut vm, block, "method_9564", "()Lnet/minecraft/class_2680;", [], sp, base)?
+    let number = state_number(mut vm, plain, sp, base)?
+    if number < vm.state.image.world.first_state { return answer }
+    let at = place_of(vm, level, if asks { ref_field(vm, tick, "comp_253") } else { tick })?
+    if !asks { return .Some(jval_int(if name == "method_8674" && vm.state.image.world.waiting.contains((at, number)) { 1i32 } else { 0i32 })) }
+    if !vm.state.image.world.waiting.insert((at, number)) { return .None }
+    vm.state.image.world.asked.push(AskedTick { at, block: number, due: vm.long_of(tick, "comp_254"), priority: number_field(vm, ref_field(vm, tick, "comp_255"), "field_9308") })
+    .None
+}
+
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk, ServerLevel.onBlockStateChange, ServerLevel.addEntity
 priv fn try_world_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.state.image.hands_over || !world_owner(owner) || !world_answers(owner, name) { return .None }
@@ -179,6 +229,22 @@ priv fn try_world_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: 
             let _sent = call_on(mut vm, this, "$OWN_CODE$SEND_PACKET", SEND_PACKET_TYPE, [args[1u64], args[2u64], args[3u64]], sp, base)?
         }
         return .Some(.None)
+    }
+    // Only chunks the program runs are ticked; `isTicking` says which of the block entities in them are.
+    if name == "method_39425" { return .Some(.Some(jval_int(if vm.state.image.world.running.is_empty() { 0i32 } else { 1i32 }))) }
+    if owner == LEVEL_CHUNK {
+        let at = place_of(vm, ref_field(vm, this, "field_12858"), jval_as_ref(args[1u64])?)?
+        if !vm.state.image.world.running.contains(PackPlace { dim: at.dim, x: at.x >> 4, y: 0i32, z: at.z >> 4 }) { return .Some(.Some(jval_int(0i32))) }
+        let scope = gc_enter(mut vm.state.heap, args)
+        let known = try state_number_at(mut vm, this, args[1u64], sp, base)
+        gc_leave(mut vm.state.heap, scope)
+        return .Some(.Some(jval_int(if known? >= vm.state.image.world.first_state { 1i32 } else { 0i32 })))
+    }
+    if owner == TICK_LIST {
+        let scope = gc_enter(mut vm.state.heap, args)
+        let answer = try asks_tick(mut vm, this, name, args, sp, base)
+        gc_leave(mut vm.state.heap, scope)
+        return .Some(answer?)
     }
     if owner == CHUNK_SOURCE {
         let level = ref_field(vm, this, "field_13945")

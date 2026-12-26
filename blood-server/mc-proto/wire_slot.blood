@@ -37,6 +37,7 @@ priv fn read_name_tag(buf: [u8], pos: u64, tag_id: u8) -> str fails { WireError 
 pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemStack, u64) fails { WireError } {
     let data = ItemData {}
     let enchants: Vec<ItemEnchantment> = []
+    let extras: Vec<(i32, Vec<u8>)> = []
     let (count, p1) = read_varint(buf, pos)?
     if count < 0 {
         fail WireError.InvalidData
@@ -54,6 +55,7 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
         fail WireError.InvalidData
     }
     for _ in 0i32..add_c {
+        let from: u64 = cur
         let (comp_id, np1) = read_varint(buf, cur)?
         if comp_id == DATA_COMPONENT_CUSTOM_NAME {
             let (root_tag, np2) = read_u8(buf, np1)?
@@ -76,6 +78,11 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
             cur = end
         } else if read_data_component(buf, np1, comp_id, mut data)? is .Some(end) {
             cur = end
+        } else if books.extras.end_of(buf, from, np1, comp_id) is .Some(end) {
+            extras.push((comp_id, buf[from..end].to_vec()))
+            cur = end
+        } else if books.extras.measuring {
+            fail WireError.InvalidData
         } else {
             // Best-effort skip unknown scalar component if ever sent
             let (_v, np2) = read_varint(buf, np1)?
@@ -87,5 +94,6 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
         cur = np1
     }
     set_enchants(mut data, enchants.view_of())
+    data.extra = books.extras.sent(mut extras)
     (books.pack.stack(item_id, count, data), cur)
 }
