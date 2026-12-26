@@ -4,7 +4,6 @@ package mchyper.patch;
 
 import java.util.*;
 import mchyper.bridge.Wire;
-import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
@@ -29,15 +28,16 @@ public final class WirePatch extends FamilyPatch {
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
         String simple = name.substring(name.lastIndexOf('/') + 1);
         String[] p = SHAPES.get(name).split(" ");
-        if (!Arrays.asList(p).subList(2, p.length).contains(ShapeHash.ofMethod(in, p[0], p[1]))) {
-            String why = simple + "." + p[0] + " is not the code the batch was ported from";
+        String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p).subList(2, p.length));
+        if (!why.isEmpty()) {
+            why = simple + ": " + why;
             if (!simple.equals("GenericPacketSplitter")) Wire.refuse(why); // an unproved splitter only keeps its own connections stock
             return new ZipSwap.Result(null, why);
         }
         ClassNode c = Hooks.node(in);
         for (MethodNode m : c.methods) // a mod's own write or flush would be skipped
             if (m.name.equals("write") || m.name.equals("flush") || m.name.equals("close") || m.name.equals("disconnect") || m.name.equals("handlerRemoved") || name.equals(UNPACKER) && m.name.equals("<clinit>")) {
-                String why = simple + " declares " + m.name;
+                why = simple + " declares " + m.name;
                 if (!simple.equals("GenericPacketSplitter")) Wire.refuse(why);
                 return new ZipSwap.Result(null, why);
             }
