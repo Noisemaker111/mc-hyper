@@ -51,6 +51,8 @@ pub struct ScoreBoard {
     pub teams: Option<anvil.NbtTag> = .None
     /// The file was there and could not be read: never write over it.
     pub unreadable: bool = false
+    /// From 1.13 to 1.20.2 a new score was shown at 0 before it was set.
+    pub from_nought: bool = false
 }
 
 /// One packet, by its number.
@@ -220,6 +222,11 @@ priv fn ScoreBoard.show(mut board: ScoreBoard, slot: i32, name: str, mut out: Ve
     if known { out.push(display_packet(slot, name)) } else { board.start_packets(name, mut out) }
 }
 
+/// `DataVersion` of 1.20.3, which made a score and set it in one.
+///
+/// @derived net/minecraft/world/scores/ScoreAccess
+pub const SCORES_SET_WHOLE_SINCE: i32 = 3698
+
 /// The score of a holder, made at 0 when there is none, set to `value`.
 ///
 /// @derived net/minecraft/world/scores/ScoreAccess.set
@@ -230,7 +237,9 @@ priv fn ScoreBoard.put(mut board: ScoreBoard, holder: str, objective: str, value
         .None => {
             fresh = true
             board.scores.push(HeldScore { holder: holder.clone(), objective: objective.clone() })
-            board.scores.len() - 1u64
+            let made: u64 = board.scores.len() - 1u64
+            if board.from_nought && value != 0 && board.is_shown(objective) { out.push(score_packet(board.scores[made])) }
+            made
         },
     }
     if !fresh && board.scores[at].value == value { return }

@@ -1,0 +1,123 @@
+/// A `synchronized` method with its lock in its own code: `monitorenter` first, `monitorexit` before every return and
+/// in a handler for whatever leaves it otherwise, as `javac` writes a `synchronized` block. Calls to it are then plain
+/// bytecode calls, which push no native frame and which compiled code makes itself.
+namespace jvm
+
+/// Past this a branch may no longer reach.
+/// @derived JVMS §4.7.3 Code
+priv const OWN_LOCK_CODE: u64 = 32_000u64
+
+/// @derived JVMS §2.11.10 synchronization
+priv fn write_own_locks(mut class: LoadedClass) {
+    for i in 0u64..class.methods.len() {
+        let flags = class.methods.view_of()[i].access_flags
+        if (flags & ACC_SYNCHRONIZED) == 0u16 || !class.methods.view_of()[i].has_code { continue }
+        let kept = class.methods.view_of()[i].max_locals
+        if kept >= 255u16 { continue }
+        let enter: Vec<u8> = []
+        if (flags & ACC_STATIC) != 0u16 {
+            // A later class of the same name is not what its name finds: the call locks for that one.
+            if class.handle != class.name || class.cp_resolved.len() >= 65_535u64 { continue }
+            put_pooled(mut enter, 0x13u8, class.cp_resolved.len().to_u16())
+        } else {
+            enter.push(0x2au8)
+        }
+        for b in [0x59u8, 0x3au8, kept.to_u8(), 0xc2u8] { enter.push(b) }
+        let .Some(body) = locked_body(class.methods.view_of()[i], enter.view_of()) else { continue }
+        if (flags & ACC_STATIC) != 0u16 { class.cp_resolved.push(.ClassRef { name: class.name.clone() }) }
+        class.methods[i].bytecode = move body.0
+        class.methods[i].exception_table = move body.1
+        class.methods[i].max_locals = kept + 1u16
+        class.methods[i].max_stack = std.num.max(class.methods.view_of()[i].max_stack + 1u16, 2u16)
+        class.methods[i].locks_itself = true
+    }
+}
+
+/// @derived JVMS §4.10.1 (offsets are signed and big-endian)
+priv fn put_wide(mut out: Vec<u8>, at: u64, v: i32) {
+    let bits = std.i32.cast_unsigned(v)
+    out[at] = (bits >> 24u32).to_u8()
+    out[at + 1u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+    out[at + 3u64] = (bits & 0xffu32).to_u8()
+}
+
+/// Where the branch of `old` bytes from `pc` lands in the new code, from the branch's own new place.
+/// @derived JVMS §6.5.goto
+priv fn moved_by(at: [u64], pc: u64, old: i32) -> Option<i32> {
+    let to = pc.to_i64() + old.to_i64()
+    if to < 0i64 || to >= at.len().to_i64() { return .None }
+    .Some((at[to.to_u64()].to_i64() - at[pc].to_i64()).to_i32())
+}
+
+/// The code of `m` after `enter`, giving the lock back wherever it leaves, and its handlers. `.None`: left as it is.
+/// @derived JVMS §3.14 synchronization, §6.5 instructions
+priv fn locked_body(m: LoadedMethod, enter: [u8]) -> Option<(Vec<u8>, Vec<ExceptionHandler>)> {
+    let code = m.bytecode.view_of()
+    let lock = m.max_locals.to_u8()
+    let n = code.len()
+    if n > OWN_LOCK_CODE { return .None }
+    let out: Vec<u8> = []
+    for b in enter { out.push(b) }
+    // Where each old instruction went.
+    let at: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    let pc: u64 = 0u64
+    while pc < n {
+        let op = code[pc]
+        let len = jit_insn_len(code, pc)
+        if len == 0u64 || pc + len > n { return .None }
+        at[pc] = out.len()
+        if op >= 0xacu8 && op <= 0xb1u8 { for b in [0x19u8, lock, 0xc3u8] { out.push(b) } }
+        out.push(op)
+        if op == 0xaau8 || op == 0xabu8 {
+            while out.len() % 4u64 != 0u64 { out.push(0u8) }
+            for k in (pc + 4u64) / 4u64 * 4u64..pc + len { out.push(code[k]) }
+        } else {
+            for k in pc + 1u64..pc + len { out.push(code[k]) }
+        }
+        pc += len
+    }
+    at[n] = out.len()
+    if out.len() > OWN_LOCK_CODE { return .None }
+    pc = 0u64
+    while pc < n {
+        let op = code[pc]
+        let to = at.view_of()[pc]
+        if (op >= 0x99u8 && op <= 0xa8u8) || op == 0xc6u8 || op == 0xc7u8 {
+            let bits = read_be_u16(code, pc + 1u64).to_i32()
+            let .Some(by) = moved_by(at.view_of(), pc, if bits > 32767i32 { bits - 65536i32 } else { bits }) else { return .None }
+            let low = std.i32.cast_unsigned(by)
+            out[to + 1u64] = ((low >> 8u32) & 0xffu32).to_u8()
+            out[to + 2u64] = (low & 0xffu32).to_u8()
+        } else if op == 0xc8u8 || op == 0xc9u8 {
+            let .Some(by) = moved_by(at.view_of(), pc, read_be_i32(code, pc + 1u64)) else { return .None }
+            put_wide(mut out, to + 1u64, by)
+        } else if op == 0xaau8 || op == 0xabu8 {
+            let from = (pc + 4u64) / 4u64 * 4u64
+            let into = (to + 4u64) / 4u64 * 4u64
+            // The default, then every fourth byte (`tableswitch`) or the second of each pair.
+            let (first, step): (u64, u64) = if op == 0xaau8 { (12u64, 4u64) } else { (12u64, 8u64) }
+            let .Some(other) = moved_by(at.view_of(), pc, read_be_i32(code, from)) else { return .None }
+            put_wide(mut out, into, other)
+            let k = first
+            while from + k < pc + jit_insn_len(code, pc) {
+                let .Some(by) = moved_by(at.view_of(), pc, read_be_i32(code, from + k)) else { return .None }
+                put_wide(mut out, into + k, by)
+                k += step
+            }
+        }
+        pc += jit_insn_len(code, pc)
+    }
+    let handlers: Vec<ExceptionHandler> = []
+    for h in m.exception_table.view_of() {
+        if h.start_pc.to_u64() > n || h.end_pc.to_u64() > n || h.handler_pc.to_u64() >= n { return .None }
+        handlers.push(ExceptionHandler {
+            start_pc: at.view_of()[h.start_pc.to_u64()].to_u16(), end_pc: at.view_of()[h.end_pc.to_u64()].to_u16(),
+            handler_pc: at.view_of()[h.handler_pc.to_u64()].to_u16(), catch_type: h.catch_type,
+        })
+    }
+    let last = out.len().to_u16()
+    handlers.push(ExceptionHandler { start_pc: enter.len().to_u16(), end_pc: last, handler_pc: last, catch_type: 0u16 })
+    for b in [0x19u8, lock, 0xc3u8, 0xbfu8] { out.push(b) }
+    .Some((move out, move handlers))
+}

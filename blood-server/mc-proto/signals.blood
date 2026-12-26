@@ -61,7 +61,8 @@ const ACTS_PATH: u16 = 52
 const ACTS_SCAFFOLDING: u16 = 53
 
 /// @derived net/minecraft/world/level/block/Block.BLOCK_STATE_REGISTRY
-pub fn update_facts(state: u16) -> u16 {
+pub fn update_facts(number: u32) -> u16 {
+    let state: u16 = mc_world.vanilla_state(number)
     let lo: u64 = 0u64
     let hi: u64 = UPDATE_RUN_START.len()
     while lo + 1u64 < hi {
@@ -74,21 +75,21 @@ pub fn update_facts(state: u16) -> u16 {
 /// Which of the classes above `state` is, 0 for a block that answers nothing.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getBlock
-pub fn update_kind(state: u16) -> u16 { if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { update_facts(state) & 63u16 } else { 0u16 } }
+pub fn update_kind(state: u32) -> u16 { if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { update_facts(state) & 63u16 } else { 0u16 } }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.hasAnalogOutputSignal
-priv fn read_by_comparators(host: WorldHost, state: u16) -> bool { state_acts(host.books.pack.facts, state) & 2048u16 != 0u16 }
+priv fn read_by_comparators(host: WorldHost, state: u32) -> bool { state_acts(host.books.pack.facts, state) & 2048u16 != 0u16 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canBeReplaced
-priv fn gives_place(host: WorldHost, state: u16) -> bool { state_acts(host.books.pack.facts, state) & 4096u16 != 0u16 }
+priv fn gives_place(host: WorldHost, state: u32) -> bool { state_acts(host.books.pack.facts, state) & 4096u16 != 0u16 }
 
 /// The sounds a door, trapdoor, gate, button or plate makes going on and off.
 ///
 /// @derived net/minecraft/world/level/block/state/properties/BlockSetType
-pub fn click_sounds(state: u16) -> Option<(i32, i32)> {
-    let block: u64 = worldgen.state_id_to_block_idx_1211(state)
+pub fn click_sounds(state: u32) -> Option<(i32, i32)> {
+    let block: u64 = mc_world.state_block_idx(state)
     for i in 0u64..CLICK_FIRST.len() {
-        if worldgen.state_id_to_block_idx_1211(CLICK_FIRST[i]) == block { return .Some((CLICK_ON[i], CLICK_OFF[i])) }
+        if mc_world.state_block_idx(CLICK_FIRST[i].to_u32()) == block { return .Some((CLICK_ON[i], CLICK_OFF[i])) }
     }
     .None
 }
@@ -104,13 +105,13 @@ priv fn way_name(way: u64) -> str {
 }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValue
-priv fn facing_of(state: u16) -> u64 { way_of(shape_prop(state, "facing")) }
+priv fn facing_of(state: u32) -> u64 { way_of(shape_prop(state, "facing")) }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValue
-priv fn is_on(state: u16, key: str) -> bool { shape_prop(state, key) == "true" }
+priv fn is_on(state: u32, key: str) -> bool { shape_prop(state, key) == "true" }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValue
-priv fn number_prop(state: u16, key: str) -> i32 {
+priv fn number_prop(state: u32, key: str) -> i32 {
     (std.num.parse_i64(shape_prop(state, key)) catch {
         std.Malformed { .. } => 0i64,
         std.Overflow { .. } => 0i64,
@@ -120,7 +121,7 @@ priv fn number_prop(state: u16, key: str) -> i32 {
 /// The way out of the block a lever or button is stuck to.
 ///
 /// @derived net/minecraft/world/level/block/FaceAttachedHorizontalDirectionalBlock.getConnectedDirection
-priv fn stuck_way(state: u16) -> u64 {
+priv fn stuck_way(state: u32) -> u64 {
     let face: str = shape_prop(state, "face")
     if face == "ceiling" { DOWN } else if face == "floor" { UP } else { facing_of(state) }
 }
@@ -129,7 +130,7 @@ priv fn stuck_way(state: u16) -> u64 {
 /// wire working out its own strength does not count other wires.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getSignal
-priv fn weak_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16, way: u64, wires: bool) -> i32 {
+priv fn weak_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32, way: u64, wires: bool) -> i32 {
     let kind: u16 = update_kind(state)
     if kind == 0u16 || kind >= ACTS_FLUID { return 0 }
     if kind == ACTS_POWER_BLOCK { return 15 }
@@ -137,7 +138,7 @@ priv fn weak_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16, way: u6
         if !wires || way == DOWN { return 0 }
         let power: i32 = mc_world.redstone_wire_power(state).to_i32()
         if power == 0 || way == UP { return power }
-        let joined: u16 = wire_connections(host, DIM_OVERWORLD, pos, state)
+        let joined: u32 = wire_connections(host, DIM_OVERWORLD, pos, state)
         return if shape_prop(joined, side_name(opposite(way))) == "none" { 0 } else { power }
     }
     if kind == ACTS_LEVER || kind == ACTS_BUTTON || kind == ACTS_PLATE || kind == ACTS_DETECTOR || kind == ACTS_HOOK || kind == ACTS_ROD || kind == ACTS_LECTERN {
@@ -156,7 +157,7 @@ priv fn weak_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16, way: u6
 /// What it gives strongly: enough to go through a solid block.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getDirectSignal
-priv fn strong_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16, way: u64, wires: bool) -> i32 {
+priv fn strong_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32, way: u64, wires: bool) -> i32 {
     let kind: u16 = update_kind(state)
     let goes: bool = if kind == ACTS_WIRE || kind == ACTS_REPEATER || kind == ACTS_COMPARATOR || kind == ACTS_OBSERVER {
         true
@@ -190,7 +191,7 @@ priv fn strong_signal_into(host: WorldHost, pos: mc_world.BlockPos, wires: bool)
 ///
 /// @derived net/minecraft/world/level/SignalGetter.getSignal
 priv fn signal_from(host: WorldHost, pos: mc_world.BlockPos, way: u64, wires: bool) -> i32 {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     if mc_world.is_air_state(state) { return 0 }
     let own: i32 = weak_signal(host, pos, state, way, wires)
     if own < 15 && conducts(host, state) { std.num.max(own, strong_signal_into(host, pos, wires)) } else { own }
@@ -220,7 +221,7 @@ pub fn has_signal(host: WorldHost, pos: mc_world.BlockPos) -> bool {
 ///
 /// @derived net/minecraft/world/level/SignalGetter.getControlInputSignal
 priv fn side_signal(host: WorldHost, pos: mc_world.BlockPos, way: u64, diodes_only: bool) -> i32 {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     let kind: u16 = update_kind(state)
     if kind == ACTS_REPEATER || kind == ACTS_COMPARATOR { return strong_signal(host, pos, state, way, true) }
     if diodes_only { return 0 }
@@ -230,7 +231,7 @@ priv fn side_signal(host: WorldHost, pos: mc_world.BlockPos, way: u64, diodes_on
 }
 
 /// @derived net/minecraft/world/level/block/DiodeBlock.getAlternateSignal
-priv fn diode_sides(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i32 {
+priv fn diode_sides(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
     let facing: u64 = facing_of(state)
     let only: bool = update_kind(state) == ACTS_REPEATER
     let one: u64 = clockwise(facing)
@@ -239,12 +240,12 @@ priv fn diode_sides(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i32 
 }
 
 /// @derived net/minecraft/world/level/block/DiodeBlock.getInputSignal
-priv fn diode_back(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i32 {
+priv fn diode_back(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
     let facing: u64 = facing_of(state)
     let back: mc_world.BlockPos = step(pos, facing)
     let got: i32 = signal_from(host, back, facing, true)
     if got >= 15 { return got }
-    let there: u16 = get_block_or_air(host, back)
+    let there: u32 = get_block_or_air(host, back)
     if update_kind(there) == ACTS_WIRE { std.num.max(got, mc_world.redstone_wire_power(there).to_i32()) } else { got }
 }
 
@@ -259,7 +260,7 @@ priv fn wire_target(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
     let roofed: bool = conducts(host, get_block_or_air(host, step(pos, UP)))
     for way in NORTH..(EAST + 1u64) {
         let at: mc_world.BlockPos = step(pos, way)
-        let beside: u16 = get_block_or_air(host, at)
+        let beside: u32 = get_block_or_air(host, at)
         along = std.num.max(along, wire_level(beside))
         if conducts(host, beside) {
             if !roofed { along = std.num.max(along, wire_level(get_block_or_air(host, step(at, UP)))) }
@@ -271,6 +272,6 @@ priv fn wire_target(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 }
 
 /// @derived net/minecraft/world/level/block/RedStoneWireBlock.getWireSignal
-priv fn wire_level(state: u16) -> i32 {
+priv fn wire_level(state: u32) -> i32 {
     if update_kind(state) == ACTS_WIRE { mc_world.redstone_wire_power(state).to_i32() } else { 0 }
 }

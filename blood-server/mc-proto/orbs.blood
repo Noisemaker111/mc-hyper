@@ -112,7 +112,7 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             continue
         }
         host.swap_dim(dim)
-        move_orb(slots, host, mut o)
+        move_orb(slots, mut host, mut o)
         host.swap_dim(dim)
         o.age += 1
         if touch_orb(mut slots, mut host, o) { o.count -= 1 }
@@ -175,8 +175,19 @@ priv fn against_wall(from: f64, by: f64) -> f64 {
 }
 
 /// @derived net/minecraft/world/entity/ExperienceOrb.tick
-priv fn move_orb(slots: Vec<SessionSlot>, host: WorldHost, mut o: ExperienceOrb) {
+priv fn move_orb(slots: Vec<SessionSlot>, mut host: WorldHost, mut o: ExperienceOrb) {
     o.vy -= 0.03
+    // Inside a block it is pushed out, and nothing holds it on the way.
+    let stuck: bool = !solids_in(host, o.dim, shrunk(box_at(o.x, o.y, o.z, ORB_HALF_WIDE, 0.5))).is_empty()
+    if stuck {
+        // Its own random, as stock's entity has: the world's draws are not to move for it.
+        let own: JavaRandom = JavaRandom.new(o.entity_id * 31 + o.age)
+        let force: f64 = (next_float(mut own) * 0.2f32 + 0.1f32).to_f64()
+        let out: [f64; 3] = push_out(host, o.dim, [o.x, o.y + 0.25, o.z], [o.vx, o.vy, o.vz], force)
+        o.vx = out[0u64]
+        o.vy = out[1u64]
+        o.vz = out[2u64]
+    }
     let near: f64 = 64.0
     let pull: (f64, f64, f64) = (0.0, 0.0, 0.0)
     for si in 0u64..slots.len() {
@@ -196,6 +207,15 @@ priv fn move_orb(slots: Vec<SessionSlot>, host: WorldHost, mut o: ExperienceOrb)
     o.vx += px
     o.vy += py
     o.vz += pz
+    if stuck {
+        o.x += o.vx
+        o.y += o.vy
+        o.z += o.vz
+        o.vx *= 0.98
+        o.vy *= 0.98
+        o.vz *= 0.98
+        return
+    }
     let (go_x, go_z): (f64, f64) = (o.vx, o.vz)
     let side_x: f64 = if go_x < 0.0 { -ORB_HALF_WIDE } else { ORB_HALF_WIDE }
     if orb_side_clear(host, o.x + go_x + side_x, o.y, o.z, false) { o.x += go_x } else {

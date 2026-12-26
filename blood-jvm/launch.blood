@@ -113,7 +113,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let exec_ms = (std.perf.now_ns() - t_exec0).to_f64() / 1_000_000.0f64
     let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1_000_000.0f64
 
-    write_line("PACK_WOVEN transformed=${vm.state.transformed_classes} generated=${vm.state.generated_classes} mixin_classes=${vm.state.mixin_classes} mixin_handler_calls=${vm.state.woven_handlers_run} same_name=${vm.state.shadowed_classes}")?
+    write_line("PACK_WOVEN transformed=${vm.state.transformed_classes} generated=${vm.state.generated_classes} mixin_classes=${vm.state.mixin_classes} same_name=${vm.state.shadowed_classes}")?
     write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod},defined=${vm.classpath.defined}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
     let gc = vm.state.heap.gc
     write_line("PACK_JIT methods=${vm.state.jit_methods.len()} registers=${vm.state.jit_registers} inlined_calls=${vm.state.jit_inlined} recompiled=${vm.state.jit_recompiled}")?
@@ -239,28 +239,28 @@ pub fn Vm.boot_pack(mut vm: Vm, spec: PackSpec) -> str needs { std.sys.Fs, AotBr
 pub fn Vm.failure(vm: Vm, err: JvmError) -> str { pack_failure(vm, err) }
 
 /// @derived JVMS §6.5 putfield
-pub fn Vm.set_object_field(mut vm: Vm, obj: u32, field: str, value: u32) { set_field(mut vm.state, vm.classes.view_of(), obj, field, .Ref { id: value }) }
+pub fn Vm.set_object_field(mut vm: Vm, obj: u32, field: str, value: u32) { set_field(mut vm.state, vm.classes.view_of(), obj, game_name(vm, field), .Ref { id: value }) }
 
 /// @derived JVMS §6.5 putfield
-pub fn Vm.set_number_field(mut vm: Vm, obj: u32, field: str, value: i32) { set_field(mut vm.state, vm.classes.view_of(), obj, field, jval_int(value)) }
+pub fn Vm.set_number_field(mut vm: Vm, obj: u32, field: str, value: i32) { set_field(mut vm.state, vm.classes.view_of(), obj, game_name(vm, field), jval_int(value)) }
 
 /// A `long` field of `obj`, 0 when there is none.
 /// @derived JVMS §6.5 getfield
 pub fn Vm.long_of(vm: Vm, obj: u32, field: str) -> i64 {
-    let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, field) else { return 0i64 }
-    if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Long { v } { v } else { 0i64 }
+    let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, game_name(vm, field)) else { return 0i64 }
+    if vm.state.heap.fields_of(at.0)[at.1] is .Long { v } { v } else { 0i64 }
 }
 
 /// A `double` field of `obj`, 0 when there is none.
 /// @derived JVMS §6.5 getfield
 pub fn Vm.decimal_of(vm: Vm, obj: u32, field: str) -> f64 {
-    let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, field) else { return 0.0 }
-    if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Double { bits } { std.f64.from_bits(bits) } else { 0.0 }
+    let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, game_name(vm, field)) else { return 0.0 }
+    if vm.state.heap.fields_of(at.0)[at.1] is .Double { bits } { std.f64.from_bits(bits) } else { 0.0 }
 }
 
 /// The number a field of `obj` holds, 0 when there is none.
 /// @derived JVMS §6.5 getfield
-pub fn Vm.number_of(vm: Vm, obj: u32, field: str) -> i32 { number_field(vm, obj, field) }
+pub fn Vm.number_of(vm: Vm, obj: u32, field: str) -> i32 { number_field(vm, obj, game_name(vm, field)) }
 
 /// @derived JVMS §6.5 newarray
 pub fn Vm.byte_array(mut vm: Vm, bytes: [u8]) -> u32 { new_bytes(mut vm, bytes) }
@@ -280,10 +280,26 @@ pub fn Vm.objects_of(vm: Vm, array: u32) -> Vec<u32> {
 /// @derived java/lang/String
 pub fn Vm.text_of(vm: Vm, text: u32) -> str { try { heap_read_string(vm.state.heap, text)? } catch { _ => "" } }
 
+/// Where an exception was thrown, by its own trace.
+/// @derived java/lang/Throwable.getStackTrace
+priv fn thrown_at(vm: Vm, ex: u32) -> str {
+    let out = ""
+    for frame in vm.objects_of(vm.object_field(ex, "stackTrace")) {
+        if out.len() > 700u64 { break }
+        out.push(" < ${vm.text_of(vm.object_field(frame, "declaringClass"))}.${vm.text_of(vm.object_field(frame, "methodName"))}:${vm.number_of(frame, "lineNumber")}")
+    }
+    out
+}
+
 /// @derived JVMS §2.10
 priv fn pack_failure(vm: Vm, err: JvmError) -> str {
     let what = match err {
-        .UncaughtException { ref_id, .. } => fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+        .UncaughtException { ref_id, .. } => {
+            let said = fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+            // The game keeps what went wrong in its crash report.
+            let cause = vm.object_field(vm.object_field(ref_id, "field_1119"), "field_1093")
+            if cause == 0u32 { said } else { "$said [reports: ${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), cause)}${thrown_at(vm, cause)}]" }
+        }
         other => fmt_jvm_err(other)
     }
     let at = std.text.join(vm.state.unwound_stack.slice(0u64, std.num.min(6u64, vm.state.unwound_stack.len())), " < ")
@@ -293,14 +309,21 @@ priv fn pack_failure(vm: Vm, err: JvmError) -> str {
 /// The object a static field of a loaded class holds, 0 when there is none.
 /// @derived JVMS §6.5 getstatic
 pub fn Vm.static_object(vm: Vm, class_name: str, field: str) -> u32 {
-    let .Some(cid) = vm.state.class_map.lookup(class_name) else { return 0u32 }
-    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup(field) else { return 0u32 }
+    let .Some(cid) = vm.state.class_map.lookup(game_name(vm, class_name)) else { return 0u32 }
+    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].static_field_slots.lookup(game_name(vm, field)) else { return 0u32 }
     if vm.state.statics.view_of()[cid.to_u64()].view_of()[slot] is .Ref { id } { id } else { 0u32 }
+}
+
+/// The class a `java.lang.Class` object stands for, by the name the VM holds it under; "" for anything else.
+/// @derived java/lang/Class
+pub fn Vm.class_handle(vm: Vm, mirror: u32) -> str {
+    if mirror == 0u32 { return "" }
+    if vm.state.heap.kinds.view_of()[mirror.to_u64() - 1u64] is .ClassObj { idx } { vm.state.heap.class_objs.view_of()[idx.to_u64()].clone() } else { "" }
 }
 
 /// The object a field of `obj` holds, 0 when there is none.
 /// @derived JVMS §6.5 getfield
-pub fn Vm.object_field(vm: Vm, obj: u32, field: str) -> u32 { ref_field(vm, obj, field) }
+pub fn Vm.object_field(vm: Vm, obj: u32, field: str) -> u32 { ref_field(vm, obj, game_name(vm, field)) }
 
 /// @derived net/minecraft/CrashReport.saveToFile: a server's reports land in `crash-reports/`
 priv fn count_crash_reports(pack_dir: str) -> u64 needs { std.sys.Fs } {
@@ -481,7 +504,7 @@ fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> s
                 let inst = heap.instances.view_of()[ii.to_u64()]
                 let cname = if inst.class_id.to_u64() < classes.len() { classes[inst.class_id.to_u64()].name.clone() } else { "Instance" }
                 let msg: str = if classes[inst.class_id.to_u64()].instance_field_slots.lookup("detailMessage") is .Some(slot) {
-                    match inst.fields.view_of()[slot] {
+                    match heap.fields_of(ii.to_u64())[slot] {
                         .Ref { id: sr } if sr != 0u32 => (try heap_read_string(heap, sr)).ok() ?? ""
                         _ => ""
                     }
@@ -506,7 +529,7 @@ fn fmt_exception_detail(heap: JvmHeap, classes: [LoadedClass], ref_id: u32) -> s
                 let inst = heap.instances.view_of()[ii.to_u64()]
                 if inst.class_id.to_u64() < classes.len() {
                     if classes[inst.class_id.to_u64()].instance_field_slots.lookup("cause") is .Some(cslot) {
-                        match inst.fields.view_of()[cslot] {
+                        match heap.fields_of(ii.to_u64())[cslot] {
                             .Ref { id: cr } if cr != 0u32 && cr != cur => cr
                             _ => 0u32
                         }

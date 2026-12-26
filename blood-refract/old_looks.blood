@@ -1,0 +1,171 @@
+/// Before 1.13 a bed's colour, a banner's colour and a head's kind are not in the block's id: each
+/// is told as a block entity, which is worked out from the server's block state.
+namespace refract
+
+/// First state of each in 1.21.1: 16 colours of bed at 16 states, seven heads at 32 standing and 8
+/// on a wall, 16 colours of banner at 16 standing and then 4 on a wall.
+priv const BEDS: i64 = 1688
+priv const HEADS: i64 = 8827
+priv const BANNERS: i64 = 10759
+priv const WALL_BANNERS: i64 = 11015
+/// 1.12 gave beds their colours.
+priv const BED_COLOURS_SINCE: i32 = 335
+
+/// The server's banner patterns and the short names these releases know them by.
+///
+/// @derived net/minecraft/tileentity/TileEntityBanner$EnumBannerPattern.<clinit>
+priv const PATTERNS: str = "base b square_bottom_left bl square_bottom_right br square_top_left tl square_top_right tr stripe_bottom bs stripe_top ts stripe_left ls stripe_right rs stripe_center cs stripe_middle ms stripe_downright drs stripe_downleft dls small_stripes ss cross cr straight_cross sc triangle_bottom bt triangle_top tt triangles_bottom bts triangles_top tts diagonal_left ld diagonal_up_right rd diagonal_up_left lud diagonal_right rud circle mc rhombus mr half_vertical vh half_horizontal hh half_vertical_right vhr half_horizontal_bottom hhb border bo curly_border cbo creeper cre gradient gra gradient_up gru bricks bri skull sku flower flo mojang moj"
+/// Dyes in the server's order; these releases number them from the other end.
+priv const DYE_NAMES: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
+
+pub fn has_look(state: i64) -> bool {
+    state >= BEDS && state < BEDS + 256 || state >= HEADS && state < HEADS + 280 || state >= BANNERS && state < WALL_BANNERS + 64
+}
+
+priv fn place_key(x: i64, y: i64, z: i64) -> i64 {
+    ((x & 0x3ffffff) << 38) | ((z & 0x3ffffff) << 12) | (y & 0xfff)
+}
+
+/// Remembers what stands at a place, for the block entity data that follows without it.
+priv fn note_look(mut s: Session, x: i64, y: i64, z: i64, state: i64) {
+    let key = place_key(x, y, z)
+    if has_look(state) { let _ = s.looks.insert(key, state) } else { let _ = s.looks.remove(key) }
+}
+
+/// A block was changed to `state`.
+pub fn changed_look(t: Tables, mut s: Session, mut d: Doc, x: i64, y: i64, z: i64, state: i64) {
+    note_look(mut s, x, y, z, state)
+    look_told(t, mut s, mut d, x, y, z, .None)
+}
+
+/// The states under a chunk's block entities, read before the chunk is rewritten.
+pub fn chunk_looks(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad } {
+    let .Some(list) = d.find(root, "blockEntities") else { return }
+    let .Some(raw) = d.find(root, "chunkData") else { return }
+    let wanted: Vec<u64> = []
+    for i in 0..d.count(list) {
+        let kind = d.num(d.at(list, i), "type")
+        if kind < 0 || kind.to_u64() >= t.block_entity_names.len() { continue }
+        let name: str = t.block_entity_names[kind.to_u64()].clone()
+        if name == "bed" || name == "banner" || name == "skull" { wanted.push(i) }
+    }
+    if wanted.is_empty() { return }
+    let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
+    let floor: i64 = if sections.states.len() == 24 { -64 } else { 0 }
+    let x = d.num(root, "x") * 16
+    let z = d.num(root, "z") * 16
+    for w in 0..wanted.len() {
+        let e = d.at(list, wanted[w])
+        let packed = d.find(e, "_") ?? e
+        let dx = if d.find(packed, "x") is .Some(v) { d.as_int(v) } else { 0 }
+        let dz = if d.find(packed, "z") is .Some(v) { d.as_int(v) } else { 0 }
+        let y = d.num(e, "y")
+        if y < floor || ((y - floor) / 16).to_u64() >= sections.states.len() { continue }
+        let state = sections.states[((y - floor) / 16).to_u64()][(((y - floor) % 16) * 256 + dz * 16 + dx).to_u64()]
+        note_look(mut s, x + dx, y + low_lift(s), z + dz, state.to_i64())
+    }
+}
+
+/// Sends the block entity of the bed, banner or head at a place; `data` is what the server says of it.
+///
+/// @derived net/minecraft/tileentity/TileEntityBanner.writeToNBT
+/// @derived net/minecraft/tileentity/TileEntitySkull.writeToNBT
+/// @derived net/minecraft/tileentity/TileEntityBed.writeToNBT
+pub fn look_told(t: Tables, mut s: Session, mut d: Doc, x: i64, y: i64, z: i64, data: Option<u32>) {
+    if y < 0 || y > 255 { return }
+    let .Some(state) = s.looks.lookup(place_key(x, y, z)) else { return }
+    let nbt = d.nbt(10u8)
+    let action: i64 = 0
+    if state < BEDS + 256 {
+        if t.proto < BED_COLOURS_SINCE { return }
+        d.nbt_str(nbt, "id", "minecraft:bed")
+        d.nbt_int(nbt, "color", 3u8, (state - BEDS) / 16)
+        action = 11
+    } else if state < HEADS + 280 {
+        let kind = (state - HEADS) / 40
+        // No release this old has a piglin's head, and 1.8 has no dragon's.
+        if kind > 5 || kind == 5 && t.proto == P_1_8 { return }
+        let turn = (state - HEADS) % 40
+        d.nbt_str(nbt, "id", "minecraft:skull")
+        d.nbt_int(nbt, "SkullType", 1u8, kind)
+        d.nbt_int(nbt, "Rot", 1u8, if turn < 32 { turn % 16 } else { 0 })
+        if data is .Some(n) && d.find(n, "profile") is .Some(profile) { owner(mut d, nbt, profile) }
+        action = 4
+    } else {
+        let colour = if state < WALL_BANNERS { (state - BANNERS) / 16 } else { (state - WALL_BANNERS) / 4 }
+        d.nbt_str(nbt, "id", "minecraft:banner")
+        d.nbt_int(nbt, "Base", 3u8, 15 - colour)
+        let layers = d.nbt(9u8)
+        if data is .Some(n) && d.find(n, "patterns") is .Some(list) {
+            for i in 0..d.count(list) { banner_layer(mut d, layers, d.at(list, i)) }
+        }
+        d.set(nbt, "Patterns", layers)
+        action = 6
+    }
+    d.nbt_int(nbt, "x", 3u8, x)
+    d.nbt_int(nbt, "y", 3u8, y)
+    d.nbt_int(nbt, "z", 3u8, z)
+    let out = d.object()
+    let at = d.object()
+    d.set_int(at, "x", x)
+    d.set_int(at, "y", y)
+    d.set_int(at, "z", z)
+    d.set(out, "location", at)
+    d.set_int(out, "action", action)
+    d.set(out, "nbtData", nbt)
+    emit(t.client, mut s, true, "play", "tile_entity_data", d, out)
+}
+
+priv fn banner_layer(mut d: Doc, layers: u32, layer: u32) {
+    if d.find(layer, "pattern").is_none() || d.find(layer, "color").is_none() { return }
+    let pattern: str = d.string(layer, "pattern")
+    let dye: str = d.string(layer, "color")
+    let short: str = if pattern.starts_with("minecraft:") { pattern["minecraft:".len()..pattern.len()].clone() } else { pattern }
+    let names = PATTERNS.split(" ")
+    let dyes = DYE_NAMES.split(" ")
+    for i in 0..names.len() / 2 {
+        if names[i * 2] != short { continue }
+        for c in 0..dyes.len() {
+            if dyes[c] != dye { continue }
+            let e = d.nbt(10u8)
+            d.nbt_str(e, "Pattern", names[i * 2 + 1])
+            d.nbt_int(e, "Color", 3u8, 15 - c.to_i64())
+            d.push(layers, e)
+        }
+    }
+}
+
+/// A head's owner, with the skin its properties carry.
+///
+/// @derived net/minecraft/nbt/NBTUtil.writeGameProfile
+priv fn owner(mut d: Doc, nbt: u32, profile: u32) {
+    let out = d.nbt(10u8)
+    if d.find(profile, "name") is .Some(_) { d.nbt_str(out, "Name", d.string(profile, "name")) }
+    if d.find(profile, "id") is .Some(id) && d.count(id) == 4 { d.nbt_str(out, "Id", uuid_text(d, id)) }
+    if d.find(profile, "properties") is .Some(list) {
+        let all = d.nbt(10u8)
+        for i in 0..d.count(list) {
+            let p = d.at(list, i)
+            if d.string(p, "name") != "textures" { continue }
+            let textures = d.nbt(9u8)
+            let e = d.nbt(10u8)
+            d.nbt_str(e, "Value", d.string(p, "value"))
+            if d.find(p, "signature") is .Some(_) { d.nbt_str(e, "Signature", d.string(p, "signature")) }
+            d.push(textures, e)
+            d.set(all, "textures", textures)
+        }
+        d.set(out, "Properties", all)
+    }
+    d.set(nbt, "Owner", out)
+}
+
+priv fn uuid_text(d: Doc, id: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for n in 0..32u64 {
+        if n == 8 || n == 12 || n == 16 || n == 20 { out.push_byte('-') }
+        let word = d.as_int(d.at(id, n / 8)) & 0xffffffff
+        out.push_byte(digits.byte(((word >> (28 - (n % 8).to_i64() * 4)) & 15).to_u64()))
+    }
+    try { out.to_str()?.clone() } catch { std.Malformed { .. } => "" }
+}

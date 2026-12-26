@@ -13,7 +13,7 @@ namespace mc_proto
 pub struct MovingPiece {
     dim: u8
     pos: mc_world.BlockPos
-    state: u16
+    state: u32
     facing: u64
     extending: bool
     /// The piston's own head or base, not a block it moves.
@@ -29,7 +29,7 @@ priv const PUSH_BLOCK: u16 = 2
 priv const PUSH_ONLY: u16 = 4
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getPistonPushReaction
-priv fn push_reaction(host: WorldHost, state: u16) -> u16 { (state_acts(host.books.pack.facts, state) >> 6u16) & 7u16 }
+priv fn push_reaction(host: WorldHost, state: u32) -> u16 { (state_acts(host.books.pack.facts, state) >> 6u16) & 7u16 }
 
 /// @derived net/minecraft/world/level/Level.getBlockEntity
 priv fn moving_at(host: WorldHost, pos: mc_world.BlockPos) -> Option<u64> {
@@ -40,26 +40,26 @@ priv fn moving_at(host: WorldHost, pos: mc_world.BlockPos) -> Option<u64> {
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.isSticky
-priv fn is_sticky_piston(state: u16) -> bool { worldgen.state_id_to_block_name_1211(state) == "minecraft:sticky_piston" }
+priv fn is_sticky_piston(state: u32) -> bool { mc_world.state_name(state) == "minecraft:sticky_piston" }
 
 /// The `moving_piston` or `piston_head` of a piston facing `facing`.
 ///
 /// @derived net/minecraft/world/level/block/piston/PistonHeadBlock
-priv fn piston_part(name: str, facing: u64, sticky: bool) -> u16 {
-    let plain: u16 = worldgen.block_default_state_1211(name) ?? mc_world.AIR_STATE
+priv fn piston_part(name: str, facing: u64, sticky: bool) -> u32 {
+    let plain: u32 = mc_world.block_default_state(name) ?? mc_world.AIR_STATE
     shape_with(shape_with(plain, "facing", way_name(facing)), "type", if sticky { "sticky" } else { "normal" })
 }
 
 /// Whether `base` is the extended piston the head `head` belongs to.
 ///
 /// @derived net/minecraft/world/level/block/piston/PistonHeadBlock.isFittingBase
-priv fn fits_base(head: u16, base: u16) -> bool {
+priv fn fits_base(head: u32, base: u32) -> bool {
     update_kind(base) == ACTS_PISTON && is_sticky_piston(base) == (shape_prop(head, "type") == "sticky") && is_on(base, "extended") && facing_of(base) == facing_of(head)
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonHeadBlock.canSurvive
-priv fn head_is_held(host: WorldHost, pos: mc_world.BlockPos, head: u16) -> bool {
-    let base: u16 = get_block_or_air(host, step(pos, opposite(facing_of(head))))
+priv fn head_is_held(host: WorldHost, pos: mc_world.BlockPos, head: u32) -> bool {
+    let base: u32 = get_block_or_air(host, step(pos, opposite(facing_of(head))))
     fits_base(head, base) || update_kind(base) == ACTS_MOVING && facing_of(base) == facing_of(head)
 }
 
@@ -79,7 +79,7 @@ priv fn piston_is_powered(host: WorldHost, pos: mc_world.BlockPos, facing: u64) 
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.checkIfExtend
-priv fn check_piston(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn check_piston(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let facing: u64 = facing_of(state)
     let powered: bool = piston_is_powered(host, pos, facing)
     let extended: bool = is_on(state, "extended")
@@ -96,19 +96,19 @@ priv fn check_piston(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
         }
     }
     let event = BlockEvent {
-        dim: host.tick_sched.dim, pos, block: worldgen.state_id_to_block_idx_1211(state), first: what, second: facing.to_i64().to_i32(),
+        dim: host.tick_sched.dim, pos, block: mc_world.state_block_idx(state), first: what, second: facing.to_i64().to_i32(),
     }
     if !host.updates.events.contains(event) { host.updates.events.push(event) }
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.isPushable
-priv fn can_push(host: WorldHost, state: u16, pos: mc_world.BlockPos, way: u64, breaks_too: bool, facing: u64) -> bool {
+priv fn can_push(host: WorldHost, state: u32, pos: mc_world.BlockPos, way: u64, breaks_too: bool, facing: u64) -> bool {
     if pos.y < mc_world.CHUNK_MIN_Y || pos.y > mc_world.CHUNK_MAX_Y { return false }
     if mc_world.is_air_state(state) { return true }
     if way == DOWN && pos.y == mc_world.CHUNK_MIN_Y || way == UP && pos.y == mc_world.CHUNK_MAX_Y { return false }
     let facts: u16 = state_acts(host.books.pack.facts, state)
     if update_kind(state) == ACTS_PISTON { return !is_on(state, "extended") }
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+    let name: str = mc_world.state_name(state)
     if name == "minecraft:obsidian" || name == "minecraft:crying_obsidian" || name == "minecraft:respawn_anchor" || name == "minecraft:reinforced_deepslate" { return false }
     if facts & 512u16 != 0u16 { return false }
     let reaction: u16 = push_reaction(host, state)
@@ -133,7 +133,7 @@ priv struct Push {
 priv fn resolve_push(host: WorldHost, mut push: Push, extending: bool) -> bool {
     let start: mc_world.BlockPos = step(push.pos, push.facing)
     if !extending { start = step(start, push.facing) }
-    let state: u16 = get_block_or_air(host, start)
+    let state: u32 = get_block_or_air(host, start)
     if !can_push(host, state, start, push.way, false, push.facing) {
         if !extending || push_reaction(host, state) != PUSH_DESTROY { return false }
         push.breaks.push(start)
@@ -149,14 +149,14 @@ priv fn resolve_push(host: WorldHost, mut push: Push, extending: bool) -> bool {
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.isSticky
-priv fn is_sticky(state: u16) -> bool { state == mc_world.SLIME_BLOCK_STATE || state == mc_world.HONEY_BLOCK_STATE }
+priv fn is_sticky(state: u32) -> bool { state == mc_world.SLIME_BLOCK_STATE || state == mc_world.HONEY_BLOCK_STATE }
 
 /// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.canStickToEachOther
-priv fn sticks(a: u16, b: u16) -> bool { (is_sticky(a) || is_sticky(b)) && !(is_sticky(a) && is_sticky(b) && a != b) }
+priv fn sticks(a: u32, b: u32) -> bool { (is_sticky(a) || is_sticky(b)) && !(is_sticky(a) && is_sticky(b) && a != b) }
 
 /// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.addBlockLine
 priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, toward: u64) -> bool {
-    let state: u16 = get_block_or_air(host, start)
+    let state: u32 = get_block_or_air(host, start)
     if mc_world.is_air_state(state) || !can_push(host, state, start, push.way, false, toward) || start == push.pos || push.moves.contains(start) { return true }
     if push.moves.len() + 1u64 > PISTON_PUSH_LIMIT { return false }
     // What sticks along behind it comes too.
@@ -164,7 +164,7 @@ priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, towa
     let line: Vec<mc_world.BlockPos> = [start]
     while is_sticky(state) {
         let at: mc_world.BlockPos = step(line[line.len() - 1u64], back)
-        let before: u16 = state
+        let before: u32 = state
         state = get_block_or_air(host, at)
         if mc_world.is_air_state(state) || !sticks(before, state) || !can_push(host, state, at, push.way, false, back) || at == push.pos { break }
         line.push(at)
@@ -191,7 +191,7 @@ priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, towa
             }
             return true
         }
-        let ahead: u16 = get_block_or_air(host, at)
+        let ahead: u32 = get_block_or_air(host, at)
         if mc_world.is_air_state(ahead) { return true }
         if !can_push(host, ahead, at, push.way, true, push.way) || at == push.pos { return false }
         if push_reaction(host, ahead) == PUSH_DESTROY {
@@ -206,7 +206,7 @@ priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, towa
 
 /// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.addBranchingBlocks
 priv fn add_branches(host: WorldHost, mut push: Push, pos: mc_world.BlockPos) -> bool {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     for way in DOWN..(EAST + 1u64) {
         if same_axis(way, push.way) { continue }
         let at: mc_world.BlockPos = step(pos, way)
@@ -224,8 +224,8 @@ pub fn run_block_events(mut host: WorldHost) {
         let e: BlockEvent = host.updates.events[next]
         next += 1u64
         host.swap_dim(e.dim)
-        let state: u16 = get_block_or_air(host, e.pos)
-        if worldgen.state_id_to_block_idx_1211(state) == e.block && piston_event(mut host, e.pos, state, e.first, e.second) {
+        let state: u32 = get_block_or_air(host, e.pos)
+        if mc_world.state_block_idx(state) == e.block && piston_event(mut host, e.pos, state, e.first, e.second) {
             note_block_event(mut host, e.dim, e.pos, e.first, e.second, state)
         }
         host.swap_dim(e.dim)
@@ -234,10 +234,10 @@ pub fn run_block_events(mut host: WorldHost) {
 }
 
 /// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.triggerEvent
-priv fn piston_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, what: i32, second: i32) -> bool {
+priv fn piston_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, what: i32, second: i32) -> bool {
     let facing: u64 = facing_of(state)
     let sticky: bool = is_sticky_piston(state)
-    let out: u16 = with_flag(state, "extended", true)
+    let out: u32 = with_flag(state, "extended", true)
     let powered: bool = piston_is_powered(host, pos, facing)
     if powered && what != 0 {
         let _ = put_state(mut host, pos, out, SET_CLIENTS)
@@ -253,14 +253,14 @@ priv fn piston_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, wh
     }
     let front: mc_world.BlockPos = step(pos, facing)
     finish_piece(mut host, front)
-    let part: u16 = piston_part("minecraft:moving_piston", facing, sticky)
+    let part: u32 = piston_part("minecraft:moving_piston", facing, sticky)
     let _ = put_state(mut host, pos, part, SET_KNOWN_SHAPE | 4u32)
-    let turned: u16 = shape_with(with_flag(state, "extended", false), "facing", way_name(second.to_i64().to_u64()))
+    let turned: u32 = shape_with(with_flag(state, "extended", false), "facing", way_name(second.to_i64().to_u64()))
     host.updates.moving.push(MovingPiece { dim: host.tick_sched.dim, pos, state: turned, facing, extending: false, source: true })
     update_neighbors_at(mut host, pos, part, NO_SIDE)
     update_shapes_at(mut host, pos, part, SET_CLIENTS)
     let far: mc_world.BlockPos = step(front, facing)
-    let pulled: u16 = get_block_or_air(host, far)
+    let pulled: u32 = get_block_or_air(host, far)
     let dropped = false
     if sticky && moving_at(host, far) is .Some(i) && host.updates.moving[i].facing == facing && host.updates.moving[i].extending {
         finish_piece(mut host, far)
@@ -280,7 +280,7 @@ priv fn piston_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, wh
 }
 
 /// @derived net/minecraft/world/level/Level.removeBlock
-priv fn fluid_left(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
+priv fn fluid_left(host: WorldHost, pos: mc_world.BlockPos) -> u32 {
     if mc_world.stands_in_water(get_block_or_air(host, pos)) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }
 }
 
@@ -294,20 +294,20 @@ priv fn move_blocks(mut host: WorldHost, pos: mc_world.BlockPos, facing: u64, st
     let push = Push { pos, facing, way, moves: [], breaks: [] }
     if !resolve_push(host, mut push, extending) { return false }
     let dim: u8 = host.tick_sched.dim
-    let states: Vec<u16> = []
+    let states: Vec<u32> = []
     for at in push.moves.view_of() { states.push(get_block_or_air(host, at)) }
-    let broken: Vec<u16> = []
+    let broken: Vec<u32> = []
     let nb: u64 = push.breaks.len()
     for k in 0u64..nb {
         let at: mc_world.BlockPos = push.breaks[nb - 1u64 - k]
-        let state: u16 = get_block_or_air(host, at)
+        let state: u32 = get_block_or_air(host, at)
         drop_resources(mut host, at, state)
         let _ = put_state(mut host, at, mc_world.AIR_STATE, SET_CLIENTS | SET_KNOWN_SHAPE)
         broken.push(state)
     }
     let taken: Vec<mc_world.BlockPos> = []
     let nm: u64 = push.moves.len()
-    let body: u16 = piston_part("minecraft:moving_piston", facing, false)
+    let body: u32 = piston_part("minecraft:moving_piston", facing, false)
     for k in 0u64..nm {
         let from: u64 = nm - 1u64 - k
         let to: mc_world.BlockPos = step(push.moves[from], way)
@@ -349,7 +349,7 @@ priv fn finish_piece(mut host: WorldHost, pos: mc_world.BlockPos) {
     if piece.before >= 1.0f32 { return }
     let _ = try host.updates.moving.remove(i)
     if update_kind(get_block_or_air(host, pos)) != ACTS_MOVING { return }
-    let state: u16 = if piece.source { mc_world.AIR_STATE } else { shaped_by_neighbors(mut host, pos, piece.state) }
+    let state: u32 = if piece.source { mc_world.AIR_STATE } else { shaped_by_neighbors(mut host, pos, piece.state) }
     let _ = put_state(mut host, pos, state, 3u32)
     update_neighbor(mut host, pos, state, pos)
 }
@@ -380,7 +380,7 @@ pub fn step_moving_pieces(mut host: WorldHost) {
 /// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
 priv fn land_piece(mut host: WorldHost, piece: MovingPiece) {
     if update_kind(get_block_or_air(host, piece.pos)) != ACTS_MOVING { return }
-    let state: u16 = shaped_by_neighbors(mut host, piece.pos, piece.state)
+    let state: u32 = shaped_by_neighbors(mut host, piece.pos, piece.state)
     if mc_world.is_air_state(state) {
         let _ = put_state(mut host, piece.pos, piece.state, SET_MOVED | SET_KNOWN_SHAPE | 4u32)
         become_or_break(mut host, piece.pos, piece.state, state, 3u32)

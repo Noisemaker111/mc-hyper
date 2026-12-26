@@ -1,0 +1,94 @@
+/// The game's names as the pack runs it. The program around an embedded VM (door two's mod layer) asks for the game's
+/// classes, methods and fields by one set of names; a pack that runs the game under another set (NeoForge: Mojang's,
+/// where Fabric has intermediary) gets each question renamed at the VM's door, from a table made of the two real mapping
+/// files (`tools/game-names.ts`). With no table nothing changes.
+namespace jvm
+
+/// Loads the table: `from to` pairs, and `M name descriptor from` for the methods the VM binds by what the game calls them.
+/// @derived none
+pub fn Vm.use_game_names(mut vm: Vm, table: str) {
+    for line in table.lines() {
+        let parts = line.split(" ")
+        if parts.len() == 4u64 && parts[0u64] == "M" {
+            vm.state.image.back.insert("${parts[1u64]}${parts[2u64]}", parts[3u64].clone())
+        } else if parts.len() == 2u64 {
+            vm.state.image.names.insert(parts[0u64].clone(), parts[1u64].clone())
+            if parts[0u64].starts_with("net/minecraft/") { vm.state.image.back.insert(parts[1u64].clone(), parts[0u64].clone()) }
+        }
+    }
+}
+
+/// A class, method or field name as the pack's game has it.
+/// @derived none
+pub fn game_name(vm: Vm, name: str) -> str { named_in_game(vm.state, name) }
+
+/// @derived none
+pub fn named_in_game(state: VmState, name: str) -> str {
+    if state.image.names.is_empty() { return name.clone() }
+    // A method kept under another name for the program's code to call (`keep_own_code`).
+    if name.starts_with(OWN_CODE) { return "$OWN_CODE${named_in_game(state, name[OWN_CODE.len()..name.len()].clone())}" }
+    state.image.names.lookup(name) ?? name.clone()
+}
+
+/// A class of the game as the program's own code spells it (what `game_name` turned into the pack's).
+/// @derived none
+pub fn layer_class(state: VmState, name: str) -> str {
+    if state.image.back.is_empty() { return name.clone() }
+    state.image.back.lookup(name) ?? name.clone()
+}
+
+/// A method of the game as the program's own code spells it, by the name and descriptor the pack's game gives it.
+/// @derived none
+pub fn layer_method(state: VmState, name: str, descriptor: str) -> str {
+    if state.image.back.is_empty() { return name.clone() }
+    state.image.back.lookup("$name$descriptor") ?? name.clone()
+}
+
+/// A method key (`name` and `descriptor` in one) with the game's classes and the name renamed.
+/// @derived none
+pub fn game_key(vm: Vm, key: str) -> str {
+    if vm.state.image.names.is_empty() { return key.clone() }
+    let at = key.find("(") catch { _ => return key.clone() }
+    let name = key[0u64..at].clone()
+    let rest = key[at..key.len()].clone()
+    "${game_name(vm, name)}${game_descriptor(vm, rest)}"
+}
+
+/// A descriptor with the game's classes renamed.
+/// @derived JVMS §4.3.3
+pub fn game_descriptor(vm: Vm, descriptor: str) -> str {
+    if vm.state.image.names.is_empty() { return descriptor.clone() }
+    let out = ""
+    let from: u64 = 0u64
+    loop (at: u64 = 0u64) {
+        let found = descriptor.find_from("Lnet/minecraft/", at) catch { _ => break }
+        let end = descriptor.find_from(";", found) catch { _ => break }
+        out.push(descriptor[from..found + 1u64])
+        let named = descriptor[found + 1u64..end].clone()
+        out.push(game_name(vm, named))
+        from = end
+        continue(end)
+    }
+    out.push(descriptor[from..descriptor.len()])
+    out
+}
+
+/// `game_descriptor`, worked out once for each descriptor.
+/// @derived JVMS §4.3.3
+priv fn known_descriptor(mut vm: Vm, descriptor: str) -> str {
+    if vm.state.image.names.is_empty() { return descriptor.clone() }
+    if vm.state.image.said.lookup(descriptor) is .Some(before) { return before }
+    let said = game_descriptor(vm, descriptor)
+    vm.state.image.said.insert(descriptor.clone(), said.clone())
+    said
+}
+
+/// `game_key`, worked out once for each key.
+/// @derived none
+priv fn known_key(mut vm: Vm, key: str) -> str {
+    if vm.state.image.names.is_empty() { return key.clone() }
+    if vm.state.image.said.lookup(key) is .Some(before) { return before }
+    let said = game_key(vm, key)
+    vm.state.image.said.insert(key.clone(), said.clone())
+    said
+}

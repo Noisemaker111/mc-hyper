@@ -21,153 +21,173 @@ pub const MAX_INDIRECT_BITS: u8 = 8u8
 pub const MAX_INDIRECT_PALETTE: u64 = 256u64
 pub const DIRECT_BITS: u8 = 15u8
 
-/// A direct section holding a state past 32767, as a pack's blocks have, takes a sixteenth bit. Either width puts
-/// four states in a word.
+/// The bits a direct section needs for `state`: the game's fifteen, and one more for each doubling past that. Entries
+/// never cross a word, so three 17-bit states, or four of 15 or 16, fill one.
 ///
 /// @derived net/minecraft/world/level/chunk/Strategy.globalPaletteBitsInMemory
-priv fn direct_bits_for(state: u16) -> u8 { if state > 32767u16 { 16u8 } else { DIRECT_BITS } }
+priv fn direct_bits_for(state: u32) -> u8 {
+    let bits: u8 = DIRECT_BITS
+    while bits < 32u8 && (state >> bits.to_u32()) != 0u32 { bits += 1u8 }
+    bits
+}
+
+/// The bits a client reads a direct section with: the log of how many block states its registry holds, rounded up.
+///
+/// @derived net/minecraft/util/Mth.ceillog2
+pub fn global_bits_for(states: u64) -> u8 {
+    let bits: u8 = DIRECT_BITS
+    while bits < 32u8 && (1u64 << bits.to_u64()) < states { bits += 1u8 }
+    bits
+}
+
+/// What the game's own tables answer for a state: its number, or `FOREIGN_STATE` for any block the game does not have.
+/// Code that knows only the game's blocks takes this, so a pack's block of any number reads there as one no table has
+/// an entry for; code that has to tell a pack's blocks apart keeps the whole number.
+pub const FOREIGN_STATE: u16 = 26684u16
+
+pub fn vanilla_state(state: u32) -> u16 { if state < 26684u32 { state.to_u16() } else { FOREIGN_STATE } }
 
 /// Common Minecraft 1.21.1 global block state IDs.
-pub const AIR_STATE: u16 = 0u16
-pub const STONE_STATE: u16 = 1u16
-pub const GRASS_BLOCK_STATE: u16 = 9u16
-pub const DIRT_STATE: u16 = 10u16
-pub const COBBLESTONE_STATE: u16 = 14u16
-pub const OAK_PLANKS_STATE: u16 = 15u16
-pub const OAK_SAPLING_MIN_STATE: u16 = 25u16
-pub const OAK_SAPLING_MAX_STATE: u16 = 26u16
-pub const SPRUCE_SAPLING_MIN_STATE: u16 = 27u16
-pub const SPRUCE_SAPLING_MAX_STATE: u16 = 28u16
-pub const BIRCH_SAPLING_MIN_STATE: u16 = 29u16
-pub const BIRCH_SAPLING_MAX_STATE: u16 = 30u16
-pub const BEDROCK_1211_STATE: u16 = 79u16
-pub const WATER_STATE: u16 = 80u16
-pub const BEDROCK_STATE: u16 = 85u16
-pub const LAVA_STATE: u16 = 96u16
-pub const IRON_ORE_STATE: u16 = 112u16
-pub const SAND_STATE: u16 = 112u16
-pub const IRON_ORE_1211_STATE: u16 = 125u16
-pub const OAK_LOG_STATE: u16 = 131u16
-pub const SPRUCE_LOG_STATE: u16 = 134u16
-pub const BIRCH_LOG_STATE: u16 = 137u16
-pub const OAK_LEAVES_MIN_STATE: u16 = 237u16
-pub const OAK_LEAVES_STATE: u16 = 264u16
-pub const SPRUCE_LEAVES_MIN_STATE: u16 = 265u16
-pub const SPRUCE_LEAVES_STATE: u16 = 292u16
-pub const BIRCH_LEAVES_MIN_STATE: u16 = 293u16
-pub const BIRCH_LEAVES_STATE: u16 = 320u16
-pub const DISPENSER_MIN_STATE: u16 = 523u16
-pub const DISPENSER_DEFAULT_STATE: u16 = 524u16
-pub const DISPENSER_MAX_STATE: u16 = 534u16
-pub const POWERED_RAIL_MIN_STATE: u16 = 1944u16
-pub const POWERED_RAIL_DEFAULT_STATE: u16 = 1957u16
-pub const POWERED_RAIL_MAX_STATE: u16 = 1967u16
-pub const DETECTOR_RAIL_MIN_STATE: u16 = 1968u16
-pub const DETECTOR_RAIL_DEFAULT_STATE: u16 = 1981u16
-pub const DETECTOR_RAIL_MAX_STATE: u16 = 1991u16
-pub const STICKY_PISTON_MIN_STATE: u16 = 1992u16
-pub const STICKY_PISTON_DEFAULT_STATE: u16 = 1998u16
-pub const STICKY_PISTON_MAX_STATE: u16 = 2003u16
-pub const PISTON_MIN_STATE: u16 = 2011u16
-pub const PISTON_DEFAULT_STATE: u16 = 2017u16
-pub const PISTON_MAX_STATE: u16 = 2022u16
-pub const PISTON_HEAD_MIN_STATE: u16 = 2023u16
-pub const PISTON_HEAD_DEFAULT_STATE: u16 = 2025u16
-pub const PISTON_HEAD_MAX_STATE: u16 = 2046u16
-pub const TNT_UNSTABLE_STATE: u16 = 2094u16
-pub const TNT_STATE: u16 = 2095u16
-pub const CHEST_STATE: u16 = 2345u16
-pub const BOOKSHELF_STATE: u16 = 2096u16
-pub const OBSIDIAN_1211_STATE: u16 = 2354u16
-pub const TORCH_1211_STATE: u16 = 2355u16
-pub const WALL_TORCH_1211_STATE: u16 = 2356u16
-pub const CHEST_MIN_STATE: u16 = 2954u16
-pub const CHEST_DEFAULT_STATE: u16 = 2955u16
-pub const CHEST_MAX_STATE: u16 = 2977u16
-pub const REDSTONE_WIRE_MIN_STATE: u16 = 2978u16
-pub const REDSTONE_WIRE_DEFAULT_STATE: u16 = 4138u16
-pub const REDSTONE_WIRE_MAX_STATE: u16 = 4273u16
-pub const WHEAT_MIN_STATE: u16 = 4278u16
-pub const WHEAT_MAX_STATE: u16 = 4285u16
-pub const FARMLAND_MIN_STATE: u16 = 4286u16
-pub const FARMLAND_MAX_STATE: u16 = 4293u16
-pub const FURNACE_MIN_STATE: u16 = 4294u16
-pub const FURNACE_DEFAULT_STATE: u16 = 4295u16
-pub const FURNACE_MAX_STATE: u16 = 4301u16
-pub const OAK_SIGN_MIN_STATE: u16 = 4302u16
-pub const OAK_SIGN_DEFAULT_STATE: u16 = 4303u16
-pub const OAK_SIGN_MAX_STATE: u16 = 4333u16
-pub const OAK_DOOR_MIN_STATE: u16 = 4590u16
-pub const OAK_DOOR_DEFAULT_STATE: u16 = 4601u16
-pub const OAK_DOOR_MAX_STATE: u16 = 4653u16
-pub const RAIL_MIN_STATE: u16 = 4662u16
-pub const RAIL_DEFAULT_STATE: u16 = 4663u16
-pub const RAIL_MAX_STATE: u16 = 4681u16
-pub const OAK_WALL_SIGN_MIN_STATE: u16 = 4762u16
-pub const OAK_WALL_SIGN_MAX_STATE: u16 = 4769u16
-pub const LEVER_MIN_STATE: u16 = 5626u16
-pub const LEVER_DEFAULT_STATE: u16 = 5635u16
-pub const LEVER_MAX_STATE: u16 = 5649u16
-pub const IRON_DOOR_MIN_STATE: u16 = 5652u16
-pub const IRON_DOOR_DEFAULT_STATE: u16 = 5663u16
-pub const IRON_DOOR_MAX_STATE: u16 = 5715u16
-pub const REDSTONE_TORCH_LIT_STATE: u16 = 5738u16
-pub const REDSTONE_TORCH_UNLIT_STATE: u16 = 5739u16
-pub const ICE_STATE: u16 = 5780u16
-pub const NETHERRACK_1211_STATE: u16 = 5849u16
-pub const SOUL_SAND_1211_STATE: u16 = 5850u16
-pub const BASALT_1211_STATE: u16 = 5853u16
-pub const GLOWSTONE_1211_STATE: u16 = 5863u16
-pub const NETHER_PORTAL_X_STATE: u16 = 5864u16
-pub const NETHER_PORTAL_Z_STATE: u16 = 5865u16
-pub const REPEATER_MIN_STATE: u16 = 5881u16
-pub const REPEATER_DEFAULT_STATE: u16 = 5884u16
-pub const REPEATER_MAX_STATE: u16 = 5944u16
-pub const MYCELIUM_SNOWY_STATE: u16 = 7269u16
-pub const MYCELIUM_STATE: u16 = 7270u16
-pub const ENCHANTING_TABLE_STATE: u16 = 7389u16
-pub const BREWING_STAND_MIN_STATE: u16 = 7390u16
-pub const BREWING_STAND_DEFAULT_STATE: u16 = 7397u16
-pub const BREWING_STAND_MAX_STATE: u16 = 7397u16
-pub const END_PORTAL_STATE: u16 = 7406u16
-pub const END_PORTAL_FRAME_MIN_STATE: u16 = 7407u16
-pub const END_PORTAL_FRAME_DEFAULT_STATE: u16 = 7411u16
-pub const END_PORTAL_FRAME_MAX_STATE: u16 = 7414u16
-pub const END_STONE_1211_STATE: u16 = 7415u16
-pub const DRAGON_EGG_STATE: u16 = 7416u16
-pub const END_GATEWAY_STATE: u16 = 12514u16
-pub const REDSTONE_LAMP_LIT_STATE: u16 = 7417u16
-pub const REDSTONE_LAMP_UNLIT_STATE: u16 = 7418u16
-pub const CARROTS_MIN_STATE: u16 = 8595u16
-pub const CARROTS_MAX_STATE: u16 = 8602u16
-pub const POTATOES_MIN_STATE: u16 = 8603u16
-pub const POTATOES_MAX_STATE: u16 = 8610u16
-pub const ANVIL_MIN_STATE: u16 = 9107u16
-pub const ANVIL_DEFAULT_STATE: u16 = 9107u16
-pub const ANVIL_MAX_STATE: u16 = 9118u16
-pub const REDSTONE_BLOCK_STATE: u16 = 9223u16
-pub const HOPPER_MIN_STATE: u16 = 9225u16
-pub const HOPPER_DEFAULT_STATE: u16 = 9225u16
-pub const HOPPER_MAX_STATE: u16 = 9234u16
-pub const DROPPER_MIN_STATE: u16 = 9344u16
-pub const DROPPER_DEFAULT_STATE: u16 = 9345u16
-pub const DROPPER_MAX_STATE: u16 = 9355u16
-pub const SLIME_BLOCK_STATE: u16 = 10364u16
-pub const BEETROOTS_MIN_STATE: u16 = 12509u16
-pub const BEETROOTS_MAX_STATE: u16 = 12512u16
-pub const VOID_AIR_STATE: u16 = 12958u16
-pub const CAVE_AIR_STATE: u16 = 12959u16
-pub const SMOKER_MIN_STATE: u16 = 18420u16
-pub const SMOKER_DEFAULT_STATE: u16 = 18421u16
-pub const SMOKER_MAX_STATE: u16 = 18427u16
-pub const BLAST_FURNACE_MIN_STATE: u16 = 18428u16
-pub const BLAST_FURNACE_DEFAULT_STATE: u16 = 18429u16
-pub const BLAST_FURNACE_MAX_STATE: u16 = 18435u16
-pub const HONEY_BLOCK_STATE: u16 = 19445u16
-pub const CRYING_OBSIDIAN_STATE: u16 = 19449u16
-pub const BLACKSTONE_1211_STATE: u16 = 19460u16
-pub const DEEPSLATE_STATE: u16 = 23456u16
-pub const DEEPSLATE_1211_STATE: u16 = 24905u16
+pub const AIR_STATE: u32 = 0u32
+pub const STONE_STATE: u32 = 1u32
+pub const GRASS_BLOCK_STATE: u32 = 9u32
+pub const DIRT_STATE: u32 = 10u32
+pub const COBBLESTONE_STATE: u32 = 14u32
+pub const OAK_PLANKS_STATE: u32 = 15u32
+pub const OAK_SAPLING_MIN_STATE: u32 = 25u32
+pub const OAK_SAPLING_MAX_STATE: u32 = 26u32
+pub const SPRUCE_SAPLING_MIN_STATE: u32 = 27u32
+pub const SPRUCE_SAPLING_MAX_STATE: u32 = 28u32
+pub const BIRCH_SAPLING_MIN_STATE: u32 = 29u32
+pub const BIRCH_SAPLING_MAX_STATE: u32 = 30u32
+pub const BEDROCK_1211_STATE: u32 = 79u32
+pub const WATER_STATE: u32 = 80u32
+pub const BEDROCK_STATE: u32 = 85u32
+pub const LAVA_STATE: u32 = 96u32
+pub const IRON_ORE_STATE: u32 = 112u32
+pub const SAND_STATE: u32 = 112u32
+pub const IRON_ORE_1211_STATE: u32 = 125u32
+pub const OAK_LOG_STATE: u32 = 131u32
+pub const SPRUCE_LOG_STATE: u32 = 134u32
+pub const BIRCH_LOG_STATE: u32 = 137u32
+pub const OAK_LEAVES_MIN_STATE: u32 = 237u32
+pub const OAK_LEAVES_STATE: u32 = 264u32
+pub const SPRUCE_LEAVES_MIN_STATE: u32 = 265u32
+pub const SPRUCE_LEAVES_STATE: u32 = 292u32
+pub const BIRCH_LEAVES_MIN_STATE: u32 = 293u32
+pub const BIRCH_LEAVES_STATE: u32 = 320u32
+pub const DISPENSER_MIN_STATE: u32 = 523u32
+pub const DISPENSER_DEFAULT_STATE: u32 = 524u32
+pub const DISPENSER_MAX_STATE: u32 = 534u32
+pub const POWERED_RAIL_MIN_STATE: u32 = 1944u32
+pub const POWERED_RAIL_DEFAULT_STATE: u32 = 1957u32
+pub const POWERED_RAIL_MAX_STATE: u32 = 1967u32
+pub const DETECTOR_RAIL_MIN_STATE: u32 = 1968u32
+pub const DETECTOR_RAIL_DEFAULT_STATE: u32 = 1981u32
+pub const DETECTOR_RAIL_MAX_STATE: u32 = 1991u32
+pub const STICKY_PISTON_MIN_STATE: u32 = 1992u32
+pub const STICKY_PISTON_DEFAULT_STATE: u32 = 1998u32
+pub const STICKY_PISTON_MAX_STATE: u32 = 2003u32
+pub const PISTON_MIN_STATE: u32 = 2011u32
+pub const PISTON_DEFAULT_STATE: u32 = 2017u32
+pub const PISTON_MAX_STATE: u32 = 2022u32
+pub const PISTON_HEAD_MIN_STATE: u32 = 2023u32
+pub const PISTON_HEAD_DEFAULT_STATE: u32 = 2025u32
+pub const PISTON_HEAD_MAX_STATE: u32 = 2046u32
+pub const TNT_UNSTABLE_STATE: u32 = 2094u32
+pub const TNT_STATE: u32 = 2095u32
+pub const CHEST_STATE: u32 = 2345u32
+pub const BOOKSHELF_STATE: u32 = 2096u32
+pub const OBSIDIAN_1211_STATE: u32 = 2354u32
+pub const TORCH_1211_STATE: u32 = 2355u32
+pub const WALL_TORCH_1211_STATE: u32 = 2356u32
+pub const CHEST_MIN_STATE: u32 = 2954u32
+pub const CHEST_DEFAULT_STATE: u32 = 2955u32
+pub const CHEST_MAX_STATE: u32 = 2977u32
+pub const REDSTONE_WIRE_MIN_STATE: u32 = 2978u32
+pub const REDSTONE_WIRE_DEFAULT_STATE: u32 = 4138u32
+pub const REDSTONE_WIRE_MAX_STATE: u32 = 4273u32
+pub const WHEAT_MIN_STATE: u32 = 4278u32
+pub const WHEAT_MAX_STATE: u32 = 4285u32
+pub const FARMLAND_MIN_STATE: u32 = 4286u32
+pub const FARMLAND_MAX_STATE: u32 = 4293u32
+pub const FURNACE_MIN_STATE: u32 = 4294u32
+pub const FURNACE_DEFAULT_STATE: u32 = 4295u32
+pub const FURNACE_MAX_STATE: u32 = 4301u32
+pub const OAK_SIGN_MIN_STATE: u32 = 4302u32
+pub const OAK_SIGN_DEFAULT_STATE: u32 = 4303u32
+pub const OAK_SIGN_MAX_STATE: u32 = 4333u32
+pub const OAK_DOOR_MIN_STATE: u32 = 4590u32
+pub const OAK_DOOR_DEFAULT_STATE: u32 = 4601u32
+pub const OAK_DOOR_MAX_STATE: u32 = 4653u32
+pub const RAIL_MIN_STATE: u32 = 4662u32
+pub const RAIL_DEFAULT_STATE: u32 = 4663u32
+pub const RAIL_MAX_STATE: u32 = 4681u32
+pub const OAK_WALL_SIGN_MIN_STATE: u32 = 4762u32
+pub const OAK_WALL_SIGN_MAX_STATE: u32 = 4769u32
+pub const LEVER_MIN_STATE: u32 = 5626u32
+pub const LEVER_DEFAULT_STATE: u32 = 5635u32
+pub const LEVER_MAX_STATE: u32 = 5649u32
+pub const IRON_DOOR_MIN_STATE: u32 = 5652u32
+pub const IRON_DOOR_DEFAULT_STATE: u32 = 5663u32
+pub const IRON_DOOR_MAX_STATE: u32 = 5715u32
+pub const REDSTONE_TORCH_LIT_STATE: u32 = 5738u32
+pub const REDSTONE_TORCH_UNLIT_STATE: u32 = 5739u32
+pub const ICE_STATE: u32 = 5780u32
+pub const NETHERRACK_1211_STATE: u32 = 5849u32
+pub const SOUL_SAND_1211_STATE: u32 = 5850u32
+pub const BASALT_1211_STATE: u32 = 5853u32
+pub const GLOWSTONE_1211_STATE: u32 = 5863u32
+pub const NETHER_PORTAL_X_STATE: u32 = 5864u32
+pub const NETHER_PORTAL_Z_STATE: u32 = 5865u32
+pub const REPEATER_MIN_STATE: u32 = 5881u32
+pub const REPEATER_DEFAULT_STATE: u32 = 5884u32
+pub const REPEATER_MAX_STATE: u32 = 5944u32
+pub const MYCELIUM_SNOWY_STATE: u32 = 7269u32
+pub const MYCELIUM_STATE: u32 = 7270u32
+pub const ENCHANTING_TABLE_STATE: u32 = 7389u32
+pub const BREWING_STAND_MIN_STATE: u32 = 7390u32
+pub const BREWING_STAND_DEFAULT_STATE: u32 = 7397u32
+pub const BREWING_STAND_MAX_STATE: u32 = 7397u32
+pub const END_PORTAL_STATE: u32 = 7406u32
+pub const END_PORTAL_FRAME_MIN_STATE: u32 = 7407u32
+pub const END_PORTAL_FRAME_DEFAULT_STATE: u32 = 7411u32
+pub const END_PORTAL_FRAME_MAX_STATE: u32 = 7414u32
+pub const END_STONE_1211_STATE: u32 = 7415u32
+pub const DRAGON_EGG_STATE: u32 = 7416u32
+pub const END_GATEWAY_STATE: u32 = 12514u32
+pub const REDSTONE_LAMP_LIT_STATE: u32 = 7417u32
+pub const REDSTONE_LAMP_UNLIT_STATE: u32 = 7418u32
+pub const CARROTS_MIN_STATE: u32 = 8595u32
+pub const CARROTS_MAX_STATE: u32 = 8602u32
+pub const POTATOES_MIN_STATE: u32 = 8603u32
+pub const POTATOES_MAX_STATE: u32 = 8610u32
+pub const ANVIL_MIN_STATE: u32 = 9107u32
+pub const ANVIL_DEFAULT_STATE: u32 = 9107u32
+pub const ANVIL_MAX_STATE: u32 = 9118u32
+pub const REDSTONE_BLOCK_STATE: u32 = 9223u32
+pub const HOPPER_MIN_STATE: u32 = 9225u32
+pub const HOPPER_DEFAULT_STATE: u32 = 9225u32
+pub const HOPPER_MAX_STATE: u32 = 9234u32
+pub const DROPPER_MIN_STATE: u32 = 9344u32
+pub const DROPPER_DEFAULT_STATE: u32 = 9345u32
+pub const DROPPER_MAX_STATE: u32 = 9355u32
+pub const SLIME_BLOCK_STATE: u32 = 10364u32
+pub const BEETROOTS_MIN_STATE: u32 = 12509u32
+pub const BEETROOTS_MAX_STATE: u32 = 12512u32
+pub const VOID_AIR_STATE: u32 = 12958u32
+pub const CAVE_AIR_STATE: u32 = 12959u32
+pub const SMOKER_MIN_STATE: u32 = 18420u32
+pub const SMOKER_DEFAULT_STATE: u32 = 18421u32
+pub const SMOKER_MAX_STATE: u32 = 18427u32
+pub const BLAST_FURNACE_MIN_STATE: u32 = 18428u32
+pub const BLAST_FURNACE_DEFAULT_STATE: u32 = 18429u32
+pub const BLAST_FURNACE_MAX_STATE: u32 = 18435u32
+pub const HONEY_BLOCK_STATE: u32 = 19445u32
+pub const CRYING_OBSIDIAN_STATE: u32 = 19449u32
+pub const BLACKSTONE_1211_STATE: u32 = 19460u32
+pub const DEEPSLATE_STATE: u32 = 23456u32
+pub const DEEPSLATE_1211_STATE: u32 = 24905u32
 pub const SEA_LEVEL: i32 = 62i32
 
 @derive(Copy, Eq, Show)
@@ -191,132 +211,132 @@ pub enum PaletteMode {
 
 /// Whether `state_id` is one of Minecraft's three air block states.
 @inline(always)
-pub fn is_air_state(state_id: u16) -> bool {
+pub fn is_air_state(state_id: u32) -> bool {
     state_id == AIR_STATE || state_id == CAVE_AIR_STATE || state_id == VOID_AIR_STATE
 }
 
 /// Whether `state_id` is a water block (`80..=95`, level `0..=15`).
 @inline(always)
-pub fn is_water_state(state_id: u16) -> bool {
-    state_id >= 80u16 && state_id <= 95u16
+pub fn is_water_state(state_id: u32) -> bool {
+    state_id >= 80u32 && state_id <= 95u32
 }
 
 /// Whether `state_id` is a lava block (`96..=111`, level `0..=15`).
 @inline(always)
-pub fn is_lava_state(state_id: u16) -> bool {
-    state_id >= 96u16 && state_id <= 111u16
+pub fn is_lava_state(state_id: u32) -> bool {
+    state_id >= 96u32 && state_id <= 111u32
 }
 
 /// Whether `state_id` is a fluid (`minecraft:water` 80..=95 or `minecraft:lava` 96..=111).
 @inline(always)
-pub fn is_fluid_state(state_id: u16) -> bool {
-    state_id >= 80u16 && state_id <= 111u16
+pub fn is_fluid_state(state_id: u32) -> bool {
+    state_id >= 80u32 && state_id <= 111u32
 }
 
 /// Whether `state_id` is a Vanilla `minecraft:redstone_wire` block (`2978..=4273`).
 @inline(always)
-pub fn is_redstone_wire_state(state_id: u16) -> bool {
+pub fn is_redstone_wire_state(state_id: u32) -> bool {
     state_id >= REDSTONE_WIRE_MIN_STATE && state_id <= REDSTONE_WIRE_MAX_STATE
 }
 
 /// Extracts power level `0..=15` from any `minecraft:redstone_wire` state ID.
 @inline(always)
-pub fn redstone_wire_power(state_id: u16) -> u8 {
+pub fn redstone_wire_power(state_id: u32) -> u8 {
     if !is_redstone_wire_state(state_id) {
         return 0u8
     }
-    (((state_id - REDSTONE_WIRE_MIN_STATE) / 9u16) % 16u16).to_u8()
+    (((state_id - REDSTONE_WIRE_MIN_STATE) / 9u32) % 16u32).to_u8()
 }
 
 /// Returns `state_id` with its redstone wire power updated to `power` (`0..=15`), preserving wire shape.
 @inline(always)
-pub fn redstone_wire_with_power(state_id: u16, power: u8) -> u16 {
+pub fn redstone_wire_with_power(state_id: u32, power: u8) -> u32 {
     if !is_redstone_wire_state(state_id) {
         return state_id
     }
-    let p: u16 = if power > 15u8 { 15u16 } else { power.to_u16() }
-    let cur: u16 = redstone_wire_power(state_id).to_u16()
-    state_id - cur * 9u16 + p * 9u16
+    let p: u32 = if power > 15u8 { 15u32 } else { power.to_u32() }
+    let cur: u32 = redstone_wire_power(state_id).to_u32()
+    state_id - cur * 9u32 + p * 9u32
 }
 
 /// Whether `state_id` is a `minecraft:lever` (`5626..=5649`). Even = powered, odd = unpowered.
 @inline(always)
-pub fn is_lever_state(state_id: u16) -> bool {
+pub fn is_lever_state(state_id: u32) -> bool {
     state_id >= LEVER_MIN_STATE && state_id <= LEVER_MAX_STATE
 }
 
 @inline(always)
-pub fn is_lever_powered(state_id: u16) -> bool {
-    is_lever_state(state_id) && ((state_id - LEVER_MIN_STATE) & 1u16) == 0u16
+pub fn is_lever_powered(state_id: u32) -> bool {
+    is_lever_state(state_id) && ((state_id - LEVER_MIN_STATE) & 1u32) == 0u32
 }
 
 @inline(always)
-pub fn toggle_lever_state(state_id: u16) -> u16 {
+pub fn toggle_lever_state(state_id: u32) -> u32 {
     if !is_lever_state(state_id) {
         return state_id
     }
-    if is_lever_powered(state_id) { state_id + 1u16 } else { state_id - 1u16 }
+    if is_lever_powered(state_id) { state_id + 1u32 } else { state_id - 1u32 }
 }
 
 /// Whether `state_id` is a `minecraft:repeater` (`5881..=5944`).
 @inline(always)
-pub fn is_repeater_state(state_id: u16) -> bool {
+pub fn is_repeater_state(state_id: u32) -> bool {
     state_id >= REPEATER_MIN_STATE && state_id <= REPEATER_MAX_STATE
 }
 
 /// Returns `(delay_1_to_4, facing_0n_1s_2w_3e, locked, powered)` for any `minecraft:repeater` state.
 @inline(always)
-pub fn repeater_props(state_id: u16) -> (u8, u8, bool, bool) {
-    let off: u16 = state_id - REPEATER_MIN_STATE
-    let delay: u8 = ((off / 16u16) + 1u16).to_u8()
-    let facing: u8 = ((off / 4u16) % 4u16).to_u8()
-    let locked: bool = ((off / 2u16) & 1u16) == 0u16
-    let powered: bool = (off & 1u16) == 0u16
+pub fn repeater_props(state_id: u32) -> (u8, u8, bool, bool) {
+    let off: u32 = state_id - REPEATER_MIN_STATE
+    let delay: u8 = ((off / 16u32) + 1u32).to_u8()
+    let facing: u8 = ((off / 4u32) % 4u32).to_u8()
+    let locked: bool = ((off / 2u32) & 1u32) == 0u32
+    let powered: bool = (off & 1u32) == 0u32
     (delay, facing, locked, powered)
 }
 
 @inline(always)
-pub fn repeater_with_powered(state_id: u16, powered: bool) -> u16 {
+pub fn repeater_with_powered(state_id: u32, powered: bool) -> u32 {
     if !is_repeater_state(state_id) {
         return state_id
     }
-    let off: u16 = state_id - REPEATER_MIN_STATE
-    let base: u16 = off & 0xFFFEu16
-    REPEATER_MIN_STATE + base + (if powered { 0u16 } else { 1u16 })
+    let off: u32 = state_id - REPEATER_MIN_STATE
+    let base: u32 = off & 0xFFFEu32
+    REPEATER_MIN_STATE + base + (if powered { 0u32 } else { 1u32 })
 }
 
 @inline(always)
-pub fn repeater_cycle_delay(state_id: u16) -> u16 {
+pub fn repeater_cycle_delay(state_id: u32) -> u32 {
     if !is_repeater_state(state_id) {
         return state_id
     }
-    let off: u16 = state_id - REPEATER_MIN_STATE
-    let cur_d: u16 = off / 16u16
-    let next_d: u16 = (cur_d + 1u16) % 4u16
-    REPEATER_MIN_STATE + next_d * 16u16 + (off % 16u16)
+    let off: u32 = state_id - REPEATER_MIN_STATE
+    let cur_d: u32 = off / 16u32
+    let next_d: u32 = (cur_d + 1u32) % 4u32
+    REPEATER_MIN_STATE + next_d * 16u32 + (off % 16u32)
 }
 
 @inline(always)
-pub fn is_oak_door_state(state_id: u16) -> bool {
+pub fn is_oak_door_state(state_id: u32) -> bool {
     state_id >= OAK_DOOR_MIN_STATE && state_id <= OAK_DOOR_MAX_STATE
 }
 
 @inline(always)
-pub fn is_iron_door_state(state_id: u16) -> bool {
+pub fn is_iron_door_state(state_id: u32) -> bool {
     state_id >= IRON_DOOR_MIN_STATE && state_id <= IRON_DOOR_MAX_STATE
 }
 
 @inline(always)
-pub fn is_door_state(state_id: u16) -> bool {
+pub fn is_door_state(state_id: u32) -> bool {
     is_oak_door_state(state_id) || is_iron_door_state(state_id)
 }
 
 @inline(always)
-pub fn is_door_open(state_id: u16) -> bool {
+pub fn is_door_open(state_id: u32) -> bool {
     if is_oak_door_state(state_id) {
-        ((state_id - OAK_DOOR_MIN_STATE) & 2u16) == 0u16
+        ((state_id - OAK_DOOR_MIN_STATE) & 2u32) == 0u32
     } else if is_iron_door_state(state_id) {
-        ((state_id - IRON_DOOR_MIN_STATE) & 2u16) == 0u16
+        ((state_id - IRON_DOOR_MIN_STATE) & 2u32) == 0u32
     } else {
         false
     }
@@ -329,49 +349,49 @@ pub struct DoorStateFlags {
 }
 
 @inline(always)
-pub fn door_with_state(state_id: u16, flags: DoorStateFlags) -> u16 {
-    let base_id: u16 = if is_oak_door_state(state_id) {
+pub fn door_with_state(state_id: u32, flags: DoorStateFlags) -> u32 {
+    let base_id: u32 = if is_oak_door_state(state_id) {
         OAK_DOOR_MIN_STATE
     } else if is_iron_door_state(state_id) {
         IRON_DOOR_MIN_STATE
     } else {
         return state_id
     }
-    let off: u16 = state_id - base_id
-    let cleared: u16 = off & 0xFFFCu16
-    let o_bit: u16 = if flags.open { 0u16 } else { 2u16 }
-    let p_bit: u16 = if flags.powered { 0u16 } else { 1u16 }
+    let off: u32 = state_id - base_id
+    let cleared: u32 = off & 0xFFFCu32
+    let o_bit: u32 = if flags.open { 0u32 } else { 2u32 }
+    let p_bit: u32 = if flags.powered { 0u32 } else { 1u32 }
     base_id + cleared + o_bit + p_bit
 }
 
 @inline(always)
-pub fn is_chest_state(state_id: u16) -> bool {
+pub fn is_chest_state(state_id: u32) -> bool {
     state_id >= CHEST_MIN_STATE && state_id <= CHEST_MAX_STATE
 }
 
 @inline(always)
-pub fn is_furnace_state(state_id: u16) -> bool {
+pub fn is_furnace_state(state_id: u32) -> bool {
     state_id >= FURNACE_MIN_STATE && state_id <= FURNACE_MAX_STATE
 }
 
 @inline(always)
-pub fn is_blast_furnace_state(state_id: u16) -> bool {
+pub fn is_blast_furnace_state(state_id: u32) -> bool {
     state_id >= BLAST_FURNACE_MIN_STATE && state_id <= BLAST_FURNACE_MAX_STATE
 }
 
 @inline(always)
-pub fn is_smoker_state(state_id: u16) -> bool {
+pub fn is_smoker_state(state_id: u32) -> bool {
     state_id >= SMOKER_MIN_STATE && state_id <= SMOKER_MAX_STATE
 }
 
 @inline(always)
-pub fn is_any_furnace_state(state_id: u16) -> bool {
+pub fn is_any_furnace_state(state_id: u32) -> bool {
     is_furnace_state(state_id) || is_blast_furnace_state(state_id) || is_smoker_state(state_id)
 }
 
 @inline(always)
-pub fn furnace_with_lit(state_id: u16, lit: bool) -> u16 {
-    let min_id: u16 = if is_furnace_state(state_id) {
+pub fn furnace_with_lit(state_id: u32, lit: bool) -> u32 {
+    let min_id: u32 = if is_furnace_state(state_id) {
         FURNACE_MIN_STATE
     } else if is_blast_furnace_state(state_id) {
         BLAST_FURNACE_MIN_STATE
@@ -380,42 +400,42 @@ pub fn furnace_with_lit(state_id: u16, lit: bool) -> u16 {
     } else {
         return state_id
     }
-    let off: u16 = (state_id - min_id) & 0xFFFEu16
-    min_id + off + (if lit { 0u16 } else { 1u16 })
+    let off: u32 = (state_id - min_id) & 0xFFFEu32
+    min_id + off + (if lit { 0u32 } else { 1u32 })
 }
 
 @inline(always)
-pub fn is_sign_state(state_id: u16) -> bool {
+pub fn is_sign_state(state_id: u32) -> bool {
     (state_id >= OAK_SIGN_MIN_STATE && state_id <= OAK_SIGN_MAX_STATE)
         || (state_id >= OAK_WALL_SIGN_MIN_STATE && state_id <= OAK_WALL_SIGN_MAX_STATE)
 }
 
 @inline(always)
-pub fn is_nether_portal_state(state_id: u16) -> bool {
+pub fn is_nether_portal_state(state_id: u32) -> bool {
     state_id == NETHER_PORTAL_X_STATE || state_id == NETHER_PORTAL_Z_STATE
 }
 
 @inline(always)
-pub fn is_end_portal_state(state_id: u16) -> bool {
+pub fn is_end_portal_state(state_id: u32) -> bool {
     state_id == END_PORTAL_STATE
 }
 
 @inline(always)
-pub fn is_end_portal_frame_state(state_id: u16) -> bool {
+pub fn is_end_portal_frame_state(state_id: u32) -> bool {
     state_id >= END_PORTAL_FRAME_MIN_STATE && state_id <= END_PORTAL_FRAME_MAX_STATE
 }
 
 @inline(always)
-pub fn end_portal_frame_has_eye(state_id: u16) -> bool {
-    state_id >= END_PORTAL_FRAME_MIN_STATE && state_id <= (END_PORTAL_FRAME_MIN_STATE + 3u16)
+pub fn end_portal_frame_has_eye(state_id: u32) -> bool {
+    state_id >= END_PORTAL_FRAME_MIN_STATE && state_id <= (END_PORTAL_FRAME_MIN_STATE + 3u32)
 }
 
 @inline(always)
-pub fn end_portal_frame_with_eye(state_id: u16, has_eye: bool) -> u16 {
+pub fn end_portal_frame_with_eye(state_id: u32, has_eye: bool) -> u32 {
     if !is_end_portal_frame_state(state_id) {
         return state_id
     }
-    let facing: u16 = (state_id - END_PORTAL_FRAME_MIN_STATE) & 3u16
+    let facing: u32 = (state_id - END_PORTAL_FRAME_MIN_STATE) & 3u32
     if has_eye {
         END_PORTAL_FRAME_MIN_STATE + facing
     } else {
@@ -425,7 +445,7 @@ pub fn end_portal_frame_with_eye(state_id: u16, has_eye: bool) -> u16 {
 
 /// Vanilla 1.21.1 block light emission (`0..=15`) for night hostile mob spawning checks.
 @inline(always)
-pub fn block_light_emission(state_id: u16) -> u8 {
+pub fn block_light_emission(state_id: u32) -> u8 {
     if state_id == REDSTONE_LAMP_LIT_STATE
         || is_lava_state(state_id)
         || state_id == GLOWSTONE_1211_STATE
@@ -441,11 +461,11 @@ pub fn block_light_emission(state_id: u16) -> u8 {
     }
     if is_any_furnace_state(state_id) {
         let lit: bool = if is_furnace_state(state_id) {
-            ((state_id - FURNACE_MIN_STATE) & 1u16) == 0u16
+            ((state_id - FURNACE_MIN_STATE) & 1u32) == 0u32
         } else if is_blast_furnace_state(state_id) {
-            ((state_id - BLAST_FURNACE_MIN_STATE) & 1u16) == 0u16
+            ((state_id - BLAST_FURNACE_MIN_STATE) & 1u32) == 0u32
         } else {
-            ((state_id - SMOKER_MIN_STATE) & 1u16) == 0u16
+            ((state_id - SMOKER_MIN_STATE) & 1u32) == 0u32
         }
         if lit { return 13u8 }
     }
@@ -456,7 +476,7 @@ pub fn block_light_emission(state_id: u16) -> u8 {
 }
 
 @inline(always)
-pub fn is_crop_state(state_id: u16) -> bool {
+pub fn is_crop_state(state_id: u32) -> bool {
     (state_id >= WHEAT_MIN_STATE && state_id <= WHEAT_MAX_STATE)
         || (state_id >= CARROTS_MIN_STATE && state_id <= CARROTS_MAX_STATE)
         || (state_id >= POTATOES_MIN_STATE && state_id <= POTATOES_MAX_STATE)
@@ -464,221 +484,221 @@ pub fn is_crop_state(state_id: u16) -> bool {
 }
 
 @inline(always)
-pub fn is_sapling_state(state_id: u16) -> bool {
+pub fn is_sapling_state(state_id: u32) -> bool {
     state_id >= OAK_SAPLING_MIN_STATE && state_id <= BIRCH_SAPLING_MAX_STATE
 }
 
 @inline(always)
-pub fn is_farmland_state(state_id: u16) -> bool {
+pub fn is_farmland_state(state_id: u32) -> bool {
     state_id >= FARMLAND_MIN_STATE && state_id <= FARMLAND_MAX_STATE
 }
 
 @inline(always)
-pub fn is_log_state(state_id: u16) -> bool {
-    state_id >= 130u16 && state_id <= 162u16
+pub fn is_log_state(state_id: u32) -> bool {
+    state_id >= 130u32 && state_id <= 162u32
 }
 
 @inline(always)
-pub fn is_leaves_state(state_id: u16) -> bool {
+pub fn is_leaves_state(state_id: u32) -> bool {
     state_id >= OAK_LEAVES_MIN_STATE && state_id <= BIRCH_LEAVES_STATE
 }
 
 /// Whether a leaf block state has `persistent=true` (player-placed leaves do not decay).
 @inline(always)
-pub fn is_leaves_persistent(state_id: u16) -> bool {
+pub fn is_leaves_persistent(state_id: u32) -> bool {
     if !is_leaves_state(state_id) {
         return true
     }
-    let off: u16 = (state_id - OAK_LEAVES_MIN_STATE) % 28u16
-    (off & 2u16) == 0u16
+    let off: u32 = (state_id - OAK_LEAVES_MIN_STATE) % 28u32
+    (off & 2u32) == 0u32
 }
 
 @inline(always)
-pub fn is_anvil_state(state_id: u16) -> bool {
+pub fn is_anvil_state(state_id: u32) -> bool {
     state_id >= ANVIL_MIN_STATE && state_id <= ANVIL_MAX_STATE
 }
 
 @inline(always)
-pub fn is_brewing_stand_state(state_id: u16) -> bool {
+pub fn is_brewing_stand_state(state_id: u32) -> bool {
     state_id >= BREWING_STAND_MIN_STATE && state_id <= BREWING_STAND_MAX_STATE
 }
 
 /// Hopper facing index: `0=down, 1=north, 2=south, 3=west, 4=east`.
 @inline(always)
-pub fn is_hopper_state(state_id: u16) -> bool {
+pub fn is_hopper_state(state_id: u32) -> bool {
     state_id >= HOPPER_MIN_STATE && state_id <= HOPPER_MAX_STATE
 }
 
 @inline(always)
-pub fn hopper_props(state_id: u16) -> (bool, u8) {
+pub fn hopper_props(state_id: u32) -> (bool, u8) {
     if !is_hopper_state(state_id) {
         return (true, 0u8)
     }
-    let off: u16 = state_id - HOPPER_MIN_STATE
-    (off < 5u16, (off % 5u16).to_u8())
+    let off: u32 = state_id - HOPPER_MIN_STATE
+    (off < 5u32, (off % 5u32).to_u8())
 }
 
 @inline(always)
-pub fn hopper_state_from(enabled: bool, facing: u8) -> u16 {
-    let f: u16 = if facing > 4u8 { 0u16 } else { facing.to_u16() }
-    HOPPER_MIN_STATE + (if enabled { 0u16 } else { 5u16 }) + f
+pub fn hopper_state_from(enabled: bool, facing: u8) -> u32 {
+    let f: u32 = if facing > 4u8 { 0u32 } else { facing.to_u32() }
+    HOPPER_MIN_STATE + (if enabled { 0u32 } else { 5u32 }) + f
 }
 
 /// Piston / Sticky Piston facing index: `0=north, 1=east, 2=south, 3=west, 4=up, 5=down`.
 @inline(always)
-pub fn is_piston_state(state_id: u16) -> bool {
+pub fn is_piston_state(state_id: u32) -> bool {
     state_id >= PISTON_MIN_STATE && state_id <= PISTON_MAX_STATE
 }
 
 @inline(always)
-pub fn is_sticky_piston_state(state_id: u16) -> bool {
+pub fn is_sticky_piston_state(state_id: u32) -> bool {
     state_id >= STICKY_PISTON_MIN_STATE && state_id <= STICKY_PISTON_MAX_STATE
 }
 
 @inline(always)
-pub fn is_any_piston_state(state_id: u16) -> bool {
+pub fn is_any_piston_state(state_id: u32) -> bool {
     is_piston_state(state_id) || is_sticky_piston_state(state_id)
 }
 
 @inline(always)
-pub fn piston_props(state_id: u16) -> (bool, bool, u8) {
+pub fn piston_props(state_id: u32) -> (bool, bool, u8) {
     if is_sticky_piston_state(state_id) {
-        let off: u16 = state_id - STICKY_PISTON_MIN_STATE
-        (true, off < 6u16, (off % 6u16).to_u8())
+        let off: u32 = state_id - STICKY_PISTON_MIN_STATE
+        (true, off < 6u32, (off % 6u32).to_u8())
     } else if is_piston_state(state_id) {
-        let off: u16 = state_id - PISTON_MIN_STATE
-        (false, off < 6u16, (off % 6u16).to_u8())
+        let off: u32 = state_id - PISTON_MIN_STATE
+        (false, off < 6u32, (off % 6u32).to_u8())
     } else {
         (false, false, 0u8)
     }
 }
 
 @inline(always)
-pub fn piston_state(facing: u8, extended: bool) -> u16 {
-    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
-    PISTON_MIN_STATE + (if extended { 0u16 } else { 6u16 }) + f
+pub fn piston_state(facing: u8, extended: bool) -> u32 {
+    let f: u32 = if facing > 5u8 { 0u32 } else { facing.to_u32() }
+    PISTON_MIN_STATE + (if extended { 0u32 } else { 6u32 }) + f
 }
 
 @inline(always)
-pub fn sticky_piston_state(facing: u8, extended: bool) -> u16 {
-    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
-    STICKY_PISTON_MIN_STATE + (if extended { 0u16 } else { 6u16 }) + f
+pub fn sticky_piston_state(facing: u8, extended: bool) -> u32 {
+    let f: u32 = if facing > 5u8 { 0u32 } else { facing.to_u32() }
+    STICKY_PISTON_MIN_STATE + (if extended { 0u32 } else { 6u32 }) + f
 }
 
 @inline(always)
-pub fn is_piston_head_state(state_id: u16) -> bool {
+pub fn is_piston_head_state(state_id: u32) -> bool {
     state_id >= PISTON_HEAD_MIN_STATE && state_id <= PISTON_HEAD_MAX_STATE
 }
 
 @inline(always)
-pub fn piston_head_state_from(sticky: bool, facing: u8) -> u16 {
-    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
+pub fn piston_head_state_from(sticky: bool, facing: u8) -> u32 {
+    let f: u32 = if facing > 5u8 { 0u32 } else { facing.to_u32() }
     // Each facing has 4 states: +0 normal/short=true, +1 sticky/short=true, +2 normal/short=false, +3 sticky/short=false
-    PISTON_HEAD_MIN_STATE + f * 4u16 + (if sticky { 3u16 } else { 2u16 })
+    PISTON_HEAD_MIN_STATE + f * 4u32 + (if sticky { 3u32 } else { 2u32 })
 }
 
 /// Dispenser / Dropper facing index: `0=north, 1=east, 2=south, 3=west, 4=up, 5=down`.
 @inline(always)
-pub fn is_dispenser_state(state_id: u16) -> bool {
+pub fn is_dispenser_state(state_id: u32) -> bool {
     state_id >= DISPENSER_MIN_STATE && state_id <= DISPENSER_MAX_STATE
 }
 
 @inline(always)
-pub fn is_dropper_state(state_id: u16) -> bool {
+pub fn is_dropper_state(state_id: u32) -> bool {
     state_id >= DROPPER_MIN_STATE && state_id <= DROPPER_MAX_STATE
 }
 
 @inline(always)
-pub fn is_dispenser_or_dropper_state(state_id: u16) -> bool {
+pub fn is_dispenser_or_dropper_state(state_id: u32) -> bool {
     is_dispenser_state(state_id) || is_dropper_state(state_id)
 }
 
 @inline(always)
-pub fn dispenser_props(state_id: u16) -> (bool, u8, bool) {
+pub fn dispenser_props(state_id: u32) -> (bool, u8, bool) {
     if is_dispenser_state(state_id) {
-        let off: u16 = state_id - DISPENSER_MIN_STATE
-        (true, (off / 2u16).to_u8(), (off & 1u16) == 0u16)
+        let off: u32 = state_id - DISPENSER_MIN_STATE
+        (true, (off / 2u32).to_u8(), (off & 1u32) == 0u32)
     } else if is_dropper_state(state_id) {
-        let off: u16 = state_id - DROPPER_MIN_STATE
-        (false, (off / 2u16).to_u8(), (off & 1u16) == 0u16)
+        let off: u32 = state_id - DROPPER_MIN_STATE
+        (false, (off / 2u32).to_u8(), (off & 1u32) == 0u32)
     } else {
         (false, 0u8, false)
     }
 }
 
 @inline(always)
-pub fn dispenser_state(facing: u8, triggered: bool) -> u16 {
-    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
-    DISPENSER_MIN_STATE + f * 2u16 + (if triggered { 0u16 } else { 1u16 })
+pub fn dispenser_state(facing: u8, triggered: bool) -> u32 {
+    let f: u32 = if facing > 5u8 { 0u32 } else { facing.to_u32() }
+    DISPENSER_MIN_STATE + f * 2u32 + (if triggered { 0u32 } else { 1u32 })
 }
 
 @inline(always)
-pub fn dropper_state(facing: u8, triggered: bool) -> u16 {
-    let f: u16 = if facing > 5u8 { 0u16 } else { facing.to_u16() }
-    DROPPER_MIN_STATE + f * 2u16 + (if triggered { 0u16 } else { 1u16 })
+pub fn dropper_state(facing: u8, triggered: bool) -> u32 {
+    let f: u32 = if facing > 5u8 { 0u32 } else { facing.to_u32() }
+    DROPPER_MIN_STATE + f * 2u32 + (if triggered { 0u32 } else { 1u32 })
 }
 
 /// Rail shape indices:
 /// `0=north_south, 1=east_west, 2=ascending_east, 3=ascending_west, 4=ascending_north, 5=ascending_south`,
 /// plus curves for regular rail: `6=south_east, 7=south_west, 8=north_west, 9=north_east`.
 @inline(always)
-pub fn is_regular_rail_state(state_id: u16) -> bool {
+pub fn is_regular_rail_state(state_id: u32) -> bool {
     state_id >= RAIL_MIN_STATE && state_id <= RAIL_MAX_STATE
 }
 
 @inline(always)
-pub fn is_powered_rail_state(state_id: u16) -> bool {
+pub fn is_powered_rail_state(state_id: u32) -> bool {
     state_id >= POWERED_RAIL_MIN_STATE && state_id <= POWERED_RAIL_MAX_STATE
 }
 
 @inline(always)
-pub fn is_detector_rail_state(state_id: u16) -> bool {
+pub fn is_detector_rail_state(state_id: u32) -> bool {
     state_id >= DETECTOR_RAIL_MIN_STATE && state_id <= DETECTOR_RAIL_MAX_STATE
 }
 
 @inline(always)
-pub fn is_rail_state(state_id: u16) -> bool {
+pub fn is_rail_state(state_id: u32) -> bool {
     is_regular_rail_state(state_id) || is_powered_rail_state(state_id) || is_detector_rail_state(state_id)
 }
 
 @inline(always)
-pub fn rail_shape(state_id: u16) -> u8 {
+pub fn rail_shape(state_id: u32) -> u8 {
     if is_regular_rail_state(state_id) {
-        ((state_id - RAIL_MIN_STATE) / 2u16).to_u8()
+        ((state_id - RAIL_MIN_STATE) / 2u32).to_u8()
     } else if is_powered_rail_state(state_id) {
-        (((state_id - POWERED_RAIL_MIN_STATE) % 12u16) / 2u16).to_u8()
+        (((state_id - POWERED_RAIL_MIN_STATE) % 12u32) / 2u32).to_u8()
     } else if is_detector_rail_state(state_id) {
-        (((state_id - DETECTOR_RAIL_MIN_STATE) % 12u16) / 2u16).to_u8()
+        (((state_id - DETECTOR_RAIL_MIN_STATE) % 12u32) / 2u32).to_u8()
     } else {
         0u8
     }
 }
 
 @inline(always)
-pub fn is_powered_rail_lit(state_id: u16) -> bool {
-    is_powered_rail_state(state_id) && (state_id - POWERED_RAIL_MIN_STATE) < 12u16
+pub fn is_powered_rail_lit(state_id: u32) -> bool {
+    is_powered_rail_state(state_id) && (state_id - POWERED_RAIL_MIN_STATE) < 12u32
 }
 
 @inline(always)
-pub fn regular_rail_state_from(shape: u8) -> u16 {
-    let s: u16 = if shape > 9u8 { 0u16 } else { shape.to_u16() }
-    RAIL_MIN_STATE + s * 2u16 + 1u16 // waterlogged=false
+pub fn regular_rail_state_from(shape: u8) -> u32 {
+    let s: u32 = if shape > 9u8 { 0u32 } else { shape.to_u32() }
+    RAIL_MIN_STATE + s * 2u32 + 1u32 // waterlogged=false
 }
 
 @inline(always)
-pub fn powered_rail_state_from(shape: u8, powered: bool) -> u16 {
-    let s: u16 = if shape > 5u8 { 0u16 } else { shape.to_u16() }
-    POWERED_RAIL_MIN_STATE + (if powered { 0u16 } else { 12u16 }) + s * 2u16 + 1u16
+pub fn powered_rail_state_from(shape: u8, powered: bool) -> u32 {
+    let s: u32 = if shape > 5u8 { 0u32 } else { shape.to_u32() }
+    POWERED_RAIL_MIN_STATE + (if powered { 0u32 } else { 12u32 }) + s * 2u32 + 1u32
 }
 
 @inline(always)
-pub fn is_tnt_state(state_id: u16) -> bool {
+pub fn is_tnt_state(state_id: u32) -> bool {
     state_id == TNT_UNSTABLE_STATE || state_id == TNT_STATE
 }
 
 /// Whether `state_id` participates in Vanilla random block ticks (O(1) fast filter).
 @inline(always)
-pub fn is_random_tickable_state(state_id: u16) -> bool {
+pub fn is_random_tickable_state(state_id: u32) -> bool {
     state_id == GRASS_BLOCK_STATE
         || state_id == MYCELIUM_STATE
         || state_id == ICE_STATE
@@ -697,17 +717,17 @@ pub fn is_random_tickable_state(state_id: u16) -> bool {
 /// solid cube, not leaves, plants, melon stems or glass) or a full block of water.
 ///
 /// @derived net/minecraft/world/level/block/SpreadingSnowyDirtBlock.canBeGrass
-pub fn is_opaque_for_grass(state_id: u16) -> bool {
+pub fn is_opaque_for_grass(state_id: u32) -> bool {
     // Water level 0 (source) and 8..15 (falling) fill the block.
-    state_id == 80u16 || (state_id >= 88u16 && state_id <= 95u16)
-        || worldgen.state_light_opacity_1211(state_id) >= 15u8
+    state_id == 80u32 || (state_id >= 88u32 && state_id <= 95u32)
+        || state_opacity(state_id) >= 15u8
 }
 
 /// Whether `state_id` is non-solid/passable for mob movement & collision
 /// (air, water/lava, portals, crops, saplings, short/tall grass, ferns, flowers, torch,
 /// redstone dust/torch/lever/repeater, open doors, signs, snow layer, vines, seagrass, kelp).
 @inline(always)
-pub fn is_passable_state(state_id: u16) -> bool {
+pub fn is_passable_state(state_id: u32) -> bool {
     is_air_state(state_id)
         || is_fire_state(state_id)
         || state_id == SOUL_FIRE_STATE
@@ -724,17 +744,17 @@ pub fn is_passable_state(state_id: u16) -> bool {
         || is_door_open(state_id)
         || state_id == REDSTONE_TORCH_LIT_STATE
         || state_id == REDSTONE_TORCH_UNLIT_STATE
-        || state_id == 2005u16 // short_grass
-        || state_id == 2006u16 // fern
-        || state_id == 2008u16 // seagrass
-        || (state_id >= 2075u16 && state_id <= 2090u16) // flowers
+        || state_id == 2005u32 // short_grass
+        || state_id == 2006u32 // fern
+        || state_id == 2008u32 // seagrass
+        || (state_id >= 2075u32 && state_id <= 2090u32) // flowers
         || state_id == TORCH_1211_STATE
         || state_id == WALL_TORCH_1211_STATE
-        || state_id == 5772u16 // snow layer
-        || state_id == 5799u16 // sugar_cane
-        || state_id == 6868u16 // vine
-        || state_id == 10756u16 // tall_grass
-        || state_id == 12760u16 // kelp
+        || state_id == 5772u32 // snow layer
+        || state_id == 5799u32 // sugar_cane
+        || state_id == 6868u32 // vine
+        || state_id == 10756u32 // tall_grass
+        || state_id == 12760u32 // kelp
 }
 
 /// Packs local section coordinates `(x, y, z)` in `0..16` into `0..4096` (`(y << 8) | (z << 4) | x`).
@@ -790,7 +810,7 @@ pub fn packed_long_count(bits_per_entry: u8) -> u64 {
 }
 
 /// Packs 4,096 entries into non-spanning 64-bit words at `bits_per_entry`.
-pub fn pack_non_spanning(entries: [u16], bits_per_entry: u8) -> Vec<u64> requires entries.len() == SECTION_VOLUME {
+pub fn pack_non_spanning(entries: [u32], bits_per_entry: u8) -> Vec<u64> requires entries.len() == SECTION_VOLUME {
     if bits_per_entry == 0u8 {
         return []
     }
@@ -817,11 +837,11 @@ pub fn unpack_non_spanning_into(
     bits_per_entry: u8,
     words: [u64],
     max_value: u64,
-    mut out: [u16],
+    mut out: [u32],
 ) fails { WorldError } requires out.len() == SECTION_VOLUME {
     if bits_per_entry == 0u8 {
         for pos in 0u64..SECTION_VOLUME {
-            out[pos] = 0u16
+            out[pos] = 0u32
         }
         return
     }
@@ -842,7 +862,7 @@ pub fn unpack_non_spanning_into(
         if val >= max_value {
             fail .InvalidPaletteIndex
         }
-        out[pos] = val.to_u16()
+        out[pos] = val.to_u32()
     }
 }
 
@@ -865,13 +885,13 @@ pub fn write_var_int(mut out: std.bytes.Bytes, value: i32) {
 /// Minecraft 1.21.1 `PalettedContainer<BlockState>` storing real non-spanning packed 64-bit words.
 pub struct BlockPalette {
     pub mode: PaletteMode
-    pub single_state: u16
+    pub single_state: u32
     pub bits_per_entry: u8
-    pub palette: Vec<u16>
+    pub palette: Vec<u32>
     pub data: Vec<u64>
 }
 
-pub fn BlockPalette.new_single(state_id: u16) -> BlockPalette {
+pub fn BlockPalette.new_single(state_id: u32) -> BlockPalette {
     BlockPalette {
         mode: .SingleValue,
         single_state: state_id,
@@ -883,8 +903,8 @@ pub fn BlockPalette.new_single(state_id: u16) -> BlockPalette {
 
 /// Builds a `BlockPalette` from an already-unpacked 4,096-entry array of global block state IDs,
 /// automatically choosing `SingleValue`, `Indirect` (`4..=8` bits), or `Direct` (`15` bits).
-pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.len() == SECTION_VOLUME {
-    let first: u16 = states[0]
+pub fn BlockPalette.from_states(states: [u32]) -> BlockPalette requires states.len() == SECTION_VOLUME {
+    let first: u32 = states[0]
     let uniform: bool = for i in 1u64..SECTION_VOLUME {
         if states[i] != first { break false }
     } else { true }
@@ -892,12 +912,12 @@ pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.l
         return BlockPalette.new_single(first)
     }
 
-    let pal: Vec<u16> = Vec.with_capacity<u16>(16u64)
-    let id_to_slot: Map<u16, u16> = Map.new()
-    let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let pal: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let id_to_slot: Map<u32, u32> = Map.new()
+    let indices: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
 
     let use_direct: bool = for i in 0u64..SECTION_VOLUME {
-        let s: u16 = states[i]
+        let s: u32 = states[i]
         if id_to_slot.lookup(s) is .Some(slot) {
             indices.push(slot)
         } else {
@@ -906,19 +926,19 @@ pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.l
                 break true
             }
             pal.push(s)
-            id_to_slot.insert(s, next_slot.to_u16())
-            indices.push(next_slot.to_u16())
+            id_to_slot.insert(s, next_slot.to_u32())
+            indices.push(next_slot.to_u32())
         }
     } else { false }
 
     if use_direct {
-        let widest: u16 = 0u16
+        let widest: u32 = 0u32
         for s in states { widest = std.num.max(widest, s) }
         let bits: u8 = direct_bits_for(widest)
         let words = pack_non_spanning(states, bits)
         return BlockPalette {
             mode: .Direct,
-            single_state: 0u16,
+            single_state: 0u32,
             bits_per_entry: bits,
             palette: [],
             data: words,
@@ -929,7 +949,7 @@ pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.l
     let words = pack_non_spanning(indices.view_of(), bpe)
     BlockPalette {
         mode: .Indirect,
-        single_state: 0u16,
+        single_state: 0u32,
         bits_per_entry: bpe,
         palette: pal,
         data: words,
@@ -937,17 +957,17 @@ pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.l
 }
 
 @inline
-priv fn read_packed_slot(words: [u64], bits_per_entry: u8, idx: u64) -> u16 {
+priv fn read_packed_slot(words: [u64], bits_per_entry: u8, idx: u64) -> u32 {
     let bpe: u64 = bits_per_entry.to_u64()
     let epl: u64 = 64u64 / bpe
     let word: u64 = words[idx / epl]
     let shift: u64 = (idx % epl) * bpe
     let mask: u64 = (1u64 << bpe) - 1u64
-    ((word >> shift) & mask).to_u16()
+    ((word >> shift) & mask).to_u32()
 }
 
 @inline
-priv fn write_packed_slot(mut words: [u64], bits_per_entry: u8, idx: u64, value: u16) {
+priv fn write_packed_slot(mut words: [u64], bits_per_entry: u8, idx: u64, value: u32) {
     let bpe: u64 = bits_per_entry.to_u64()
     let epl: u64 = 64u64 / bpe
     let word_idx: u64 = idx / epl
@@ -958,7 +978,7 @@ priv fn write_packed_slot(mut words: [u64], bits_per_entry: u8, idx: u64, value:
 }
 
 /// Returns the global 1.21.1 block state ID at local index `idx` (`0..4096`).
-pub fn BlockPalette.get(p: BlockPalette, idx: u64) -> u16 requires idx < SECTION_VOLUME {
+pub fn BlockPalette.get(p: BlockPalette, idx: u64) -> u32 requires idx < SECTION_VOLUME {
     match p.mode {
         .SingleValue => p.single_state,
         .Indirect => {
@@ -970,10 +990,10 @@ pub fn BlockPalette.get(p: BlockPalette, idx: u64) -> u16 requires idx < SECTION
 }
 
 /// Unpacks all 4,096 global block state IDs into caller-provided `out` with zero heap allocations.
-pub fn BlockPalette.unpack_into(p: BlockPalette, mut out: [u16]) requires out.len() == SECTION_VOLUME {
+pub fn BlockPalette.unpack_into(p: BlockPalette, mut out: [u32]) requires out.len() == SECTION_VOLUME {
     match p.mode {
         .SingleValue => {
-            let s: u16 = p.single_state
+            let s: u32 = p.single_state
             for i in 0u64..SECTION_VOLUME {
                 out[i] = s
             }
@@ -1031,7 +1051,7 @@ pub fn BlockPalette.unpack_into(p: BlockPalette, mut out: [u16]) requires out.le
                 let w: u64 = words[wi]
                 let k: u64 = 0u64
                 while k < epl && pos < SECTION_VOLUME {
-                    out[pos] = ((w >> (k * bpe)) & mask).to_u16()
+                    out[pos] = ((w >> (k * bpe)) & mask).to_u32()
                     pos += 1u64
                     k += 1u64
                 }
@@ -1041,7 +1061,7 @@ pub fn BlockPalette.unpack_into(p: BlockPalette, mut out: [u16]) requires out.le
 }
 
 priv fn repacked_indirect_words(old_words: [u64], old_bpe: u8, new_bpe: u8) -> Vec<u64> {
-    let entries: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let entries: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     let obpe: u64 = old_bpe.to_u64()
     let oepl: u64 = 64u64 / obpe
     let omask: u64 = (1u64 << obpe) - 1u64
@@ -1051,7 +1071,7 @@ priv fn repacked_indirect_words(old_words: [u64], old_bpe: u8, new_bpe: u8) -> V
         let w: u64 = old_words[wi]
         let k: u64 = 0u64
         while k < oepl && pos < SECTION_VOLUME {
-            entries.push(((w >> (k * obpe)) & omask).to_u16())
+            entries.push(((w >> (k * obpe)) & omask).to_u32())
             pos += 1u64
             k += 1u64
         }
@@ -1060,12 +1080,12 @@ priv fn repacked_indirect_words(old_words: [u64], old_bpe: u8, new_bpe: u8) -> V
 }
 
 priv fn promote_indirect_to_direct(mut p: BlockPalette) {
-    let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let states: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     for _ in 0u64..SECTION_VOLUME {
-        states.push(0u16)
+        states.push(0u32)
     }
     p.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
-    let widest: u16 = 0u16
+    let widest: u32 = 0u32
     for s in states.view_of() { widest = std.num.max(widest, s) }
     let bits: u8 = direct_bits_for(widest)
     p.data = pack_non_spanning(states.view_of(), bits)
@@ -1074,10 +1094,11 @@ priv fn promote_indirect_to_direct(mut p: BlockPalette) {
     p.mode = .Direct
 }
 
-priv fn write_direct(mut p: BlockPalette, idx: u64, state: u16) {
-    if direct_bits_for(state) > p.bits_per_entry {
-        p.data = repacked_indirect_words(p.data.view_of(), p.bits_per_entry, 16u8)
-        p.bits_per_entry = 16u8
+priv fn write_direct(mut p: BlockPalette, idx: u64, state: u32) {
+    let need: u8 = direct_bits_for(state)
+    if need > p.bits_per_entry {
+        p.data = repacked_indirect_words(p.data.view_of(), p.bits_per_entry, need)
+        p.bits_per_entry = need
     }
     let dlen: u64 = p.data.len()
     write_packed_slot(mut p.data.slice_mut(0u64, dlen), p.bits_per_entry, idx, state)
@@ -1085,10 +1106,10 @@ priv fn write_direct(mut p: BlockPalette, idx: u64, state: u16) {
 
 /// Sets the block state ID at local index `idx` (`0..4096`), returning the previous state ID.
 /// Automatically upgrades `SingleValue -> Indirect(4..=8) -> Direct(15)` as distinct states grow.
-pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 requires idx < SECTION_VOLUME {
+pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u32) -> u32 requires idx < SECTION_VOLUME {
     match p.mode {
         .SingleValue => {
-            let old: u16 = p.single_state
+            let old: u32 = p.single_state
             if old == state_id {
                 return old
             }
@@ -1102,12 +1123,12 @@ pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 req
             for _ in 0u64..n_words {
                 p.data.push(0u64)
             }
-            write_packed_slot(mut p.data.slice_mut(0u64, n_words), MIN_INDIRECT_BITS, idx, 1u16)
+            write_packed_slot(mut p.data.slice_mut(0u64, n_words), MIN_INDIRECT_BITS, idx, 1u32)
             old
         },
         .Indirect => {
             let old_slot: u64 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx).to_u64()
-            let old_state: u16 = p.palette[old_slot]
+            let old_state: u32 = p.palette[old_slot]
             if old_state == state_id {
                 return old_state
             }
@@ -1118,7 +1139,7 @@ pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 req
 
             if found_slot < pal_len {
                 let dlen: u64 = p.data.len()
-                write_packed_slot(mut p.data.slice_mut(0u64, dlen), p.bits_per_entry, idx, found_slot.to_u16())
+                write_packed_slot(mut p.data.slice_mut(0u64, dlen), p.bits_per_entry, idx, found_slot.to_u32())
                 return old_state
             }
 
@@ -1128,7 +1149,7 @@ pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 req
                 return old_state
             }
 
-            let new_slot: u16 = pal_len.to_u16()
+            let new_slot: u32 = pal_len.to_u32()
             p.palette.push(state_id)
             let need_bpe: u8 = bits_per_entry_for_palette(p.palette.len())
             if need_bpe > p.bits_per_entry {
@@ -1140,7 +1161,7 @@ pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 req
             old_state
         },
         .Direct => {
-            let old_state: u16 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx)
+            let old_state: u32 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx)
             if old_state != state_id { write_direct(mut p, idx, state_id) }
             old_state
         },
@@ -1153,9 +1174,9 @@ pub fn BlockPalette.compact(mut p: BlockPalette) {
     if p.mode is .SingleValue {
         return
     }
-    let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let states: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     for _ in 0u64..SECTION_VOLUME {
-        states.push(0u16)
+        states.push(0u32)
     }
     p.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
     let rebuilt = BlockPalette.from_states(states.view_of())
@@ -1169,8 +1190,9 @@ pub fn BlockPalette.compact(mut p: BlockPalette) {
 /// Encodes `BlockPalette` in the exact Minecraft 1.21.1 Chunk Data packet wire format:
 /// - `SingleValue`: `u8(0)`, `VarInt(state_id)`, `VarInt(0)`
 /// - `Indirect`: `u8(4..=8)`, `VarInt(palette.len)`, `VarInt(state_id)...`, `VarInt(data.len)`, `u64_be...`
-/// - `Direct`: `u8(15)`, `VarInt(data.len)`, `u64_be...`
-pub fn BlockPalette.encode_wire_into(p: BlockPalette, mut out: std.bytes.Bytes) {
+/// - `Direct`: `u8(global_bits)`, `VarInt(data.len)`, `u64_be...`, where `global_bits` is what the client's registry of
+///   block states makes of its size (`global_bits_for`), however wide this section holds its own.
+pub fn BlockPalette.encode_wire_into(p: BlockPalette, global_bits: u8, mut out: std.bytes.Bytes) {
     match p.mode {
         .SingleValue => {
             out.push_byte(0u8)
@@ -1189,19 +1211,42 @@ pub fn BlockPalette.encode_wire_into(p: BlockPalette, mut out: std.bytes.Bytes) 
             }
         },
         .Direct => {
-            out.push_byte(p.bits_per_entry)
-            write_var_int(mut out, p.data.len().to_i32())
-            for i in 0u64..p.data.len() {
-                out.push_u64_be(p.data[i])
+            assert p.bits_per_entry <= global_bits
+            let words: Vec<u64> = if p.bits_per_entry == global_bits { [] } else { repacked_indirect_words(p.data.view_of(), p.bits_per_entry, global_bits) }
+            let sent = if p.bits_per_entry == global_bits { p.data.view_of() } else { words.view_of() }
+            out.push_byte(global_bits)
+            write_var_int(mut out, sent.len().to_i32())
+            for i in 0u64..sent.len() {
+                out.push_u64_be(sent[i])
             }
         },
     }
 }
 
 test "a direct section keeps states past the fifteenth bit" {
-    let states: Vec<u16> = []
-    for i in 0u64..SECTION_VOLUME { states.push((i % 300u64).to_u16()) }
+    let states: Vec<u32> = []
+    for i in 0u64..SECTION_VOLUME { states.push((i % 300u64).to_u32()) }
     let p = BlockPalette.from_states(states.view_of())
-    let _ = p.set(5u64, 33739u16)
-    assert p.get(5u64) == 33739u16 && p.get(299u64) == 299u16 && p.bits_per_entry == 16u8
+    let _ = p.set(5u64, 33739u32)
+    assert p.get(5u64) == 33739u32 && p.get(299u64) == 299u32 && p.bits_per_entry == 16u8
+    let _ = p.set(7u64, 93472u32)
+    assert p.get(7u64) == 93472u32 && p.get(5u64) == 33739u32 && p.get(299u64) == 299u32 && p.bits_per_entry == 17u8
+    assert p.data.len() == packed_long_count(17u8)
+}
+
+test "a direct section goes out at the width the client's registry makes of its size" {
+    let states: Vec<u32> = []
+    for i in 0u64..SECTION_VOLUME { states.push((i % 300u64).to_u32()) }
+    let p = BlockPalette.from_states(states.view_of())
+    let _ = p.set(5u64, 26683u32)
+    assert global_bits_for(26684u64) == 15u8 && global_bits_for(93473u64) == 17u8 && global_bits_for(65536u64) == 16u8 && global_bits_for(65537u64) == 17u8
+    let out = std.bytes.Bytes.new()
+    p.encode_wire_into(17u8, mut out)
+    let wide = BlockPalette { mode: .Direct, single_state: 0u32, bits_per_entry: 17u8, palette: [], data: pack_non_spanning(states.view_of(), 17u8) }
+    let want = std.bytes.Bytes.new()
+    states[5u64] = 26683u32
+    let wide2 = BlockPalette { mode: .Direct, single_state: 0u32, bits_per_entry: 17u8, palette: [], data: pack_non_spanning(states.view_of(), 17u8) }
+    wide2.encode_wire_into(17u8, mut want)
+    assert out.view_of() == want.view_of()
+    assert wide.bits_per_entry == 17u8
 }

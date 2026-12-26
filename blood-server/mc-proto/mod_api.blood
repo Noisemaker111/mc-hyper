@@ -78,7 +78,7 @@ pub struct ModRegisteredItem {
 pub struct ModRegisteredBlock {
     pub id: str
     pub mod_id: str
-    pub block_state_id: u16
+    pub block_state_id: u32
     pub hardness: f32
     pub display_name: str
 }
@@ -106,7 +106,7 @@ pub struct ModApiHost {
     pub commands_by_literal: Map<str, ModRegisteredCommand>
     pub command_order: Vec<str>
     pub next_custom_item_id: i32
-    pub next_custom_block_state: u16
+    pub next_custom_block_state: u32
     pub server_obj_ref: u32
     pub world_obj_ref: u32
     pub dispatcher_obj_ref: u32
@@ -146,7 +146,7 @@ pub fn ModApiHost.new(config_dir: str) -> ModApiHost {
         commands_by_literal: Map.new(),
         command_order: [],
         next_custom_item_id: 20_000,
-        next_custom_block_state: 30_000u16,
+        next_custom_block_state: 30_000u32,
         server_obj_ref: 0u32,
         world_obj_ref: 0u32,
         dispatcher_obj_ref: 0u32,
@@ -295,8 +295,8 @@ pub fn ModApiHost.register_block(
             display_name: ex.display_name.clone(),
         }
     }
-    let st_id: u16 = api.next_custom_block_state
-    api.next_custom_block_state += 1u16
+    let st_id: u32 = api.next_custom_block_state
+    api.next_custom_block_state += 1u32
     let dname: str = if display_name.is_empty() { full_id.clone() } else { display_name.clone() }
     let entry = ModRegisteredBlock {
         id: full_id.clone(),
@@ -653,6 +653,24 @@ priv fn build_static_getter_ref_code(fieldref: u16) -> Vec<u8> {
     bc.push(OP_ARETURN)
     bc
 }
+
+/// A `BooleanSupplier` that says yes: how much time a tick has left, for the events that carry it, when the Blood server
+/// owns the clock and ticks are never short of time.
+///
+/// @derived net/minecraft/server/MinecraftServer.haveTime
+pub fn build_has_time_class() -> jvm.ClassFile {
+    let b = JvmClassBuilder.new(HAS_TIME_CLASS, "java/lang/Object", jvm.ACC_PUBLIC)
+    b.interface_names.push("java/util/function/BooleanSupplier")
+    let init = b.add_methodref("java/lang/Object", "<init>", "()V")
+    let ctor: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut ctor, OP_INVOKESPECIAL, init)
+    ctor.push(OP_RETURN)
+    b.add_method(jvm.ACC_PUBLIC, "<init>", "()V", 1u16, 1u16, ctor)
+    b.add_method(jvm.ACC_PUBLIC, "getAsBoolean", "()Z", 1u16, 1u16, [OP_ICONST_1, OP_IRETURN])
+    b.build()
+}
+
+pub const HAS_TIME_CLASS: str = "mchyper/HasTime"
 
 priv fn build_marker_interface(name: str) -> jvm.ClassFile {
     let b = JvmClassBuilder.new(name, "java/lang/Object", jvm.ACC_PUBLIC | jvm.ACC_INTERFACE | jvm.ACC_ABSTRACT)
@@ -1485,15 +1503,15 @@ priv fn update_vm_server_ticks(mut vm: jvm.Vm, api: ModApiHost, world_age: i64) 
     let t_i32 = (world_age & 0x7FFF_FFFFi64).to_i32()
     if api.server_obj_ref != 0u32 {
         if vm.state.heap.kinds.view_of()[api.server_obj_ref.to_u64() - 1u64] is .Instance { idx: ii } {
-            if vm.state.heap.instances[ii.to_u64()].fields.len() > 0u64 {
-                vm.state.heap.instances[ii.to_u64()].fields[0u64] = jvm.jval_int(t_i32)
+            if vm.state.heap.fields_of(ii.to_u64()).len() > 0u64 {
+                vm.state.heap.set_field(ii.to_u64(), 0u64, jvm.jval_int(t_i32))
             }
         }
     }
     if api.world_obj_ref != 0u32 {
         if vm.state.heap.kinds.view_of()[api.world_obj_ref.to_u64() - 1u64] is .Instance { idx: ii } {
-            if vm.state.heap.instances[ii.to_u64()].fields.len() > 1u64 {
-                vm.state.heap.instances[ii.to_u64()].fields[1u64] = jvm.jval_int(t_i32)
+            if vm.state.heap.fields_of(ii.to_u64()).len() > 1u64 {
+                vm.state.heap.set_field(ii.to_u64(), 1u64, jvm.jval_int(t_i32))
             }
         }
     }

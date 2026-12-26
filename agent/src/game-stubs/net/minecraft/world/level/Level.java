@@ -8,6 +8,15 @@ import net.minecraft.world.phys.AABB;
 public abstract class Level implements CollisionGetter {
     public Object mchyper$solids;
     public final boolean isClientSide = hashCode() == 0;
+    public int randValue;
+    public final net.minecraft.util.RandomSource random = null;
+    public boolean isRaining() { return false; }
+    public boolean isThundering() { return false; }
+    public int getMaxBuildHeight() { return 0; }
+    public GameRules getGameRules() { return null; }
+    public long getGameTime() { return 0; }
+    public net.minecraft.world.level.storage.LevelData getLevelData() { return null; }
+    public net.minecraft.util.profiling.ProfilerFiller getProfiler() { return null; }
     public final boolean isDebug() { return false; }
     public net.minecraft.world.level.chunk.ChunkSource getChunkSource() { return null; }
     public net.minecraft.world.level.chunk.LevelChunk getChunk(int x, int z) { return null; }
@@ -16,5 +25,7 @@ public abstract class Level implements CollisionGetter {
     public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return null; }
     public java.util.stream.Stream<net.minecraft.world.level.block.state.BlockState> getBlockStatesIfLoaded(AABB b) { return null; }
     public java.util.Collection<?> getPartEntities() { return null; }
+    public <T extends Entity> java.util.List<T> getEntitiesOfClass(Class<T> c, AABB b, java.util.function.Predicate<? super T> p) { return null; }
+    public <T extends Entity> java.util.List<T> getEntities(net.minecraft.world.level.entity.EntityTypeTest<Entity, T> t, AABB b, java.util.function.Predicate<? super T> p) { return null; }
     public java.util.Optional<net.minecraft.core.BlockPos> findSupportingBlock(Entity e, AABB b) { return null; }
 }

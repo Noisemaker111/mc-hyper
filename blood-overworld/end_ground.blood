@@ -1,0 +1,119 @@
+/// The End's ground as stock makes it: islands of end stone and their biomes. 128 high from y 0.
+namespace overworld
+
+/// @derived net/minecraft/world/level/block/Blocks.END_STONE
+const END_STONE: u16 = 7415
+
+/// @derived net/minecraft/world/level/biome/TheEndBiomeSource.create
+pub const END_BIOMES: [str; 5] = ["minecraft:the_end", "minecraft:end_highlands", "minecraft:end_midlands", "minecraft:small_end_islands", "minecraft:end_barrens"]
+
+/// One world's End, and the last chunk made of it.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.end
+pub struct EndGround {
+    pub seed: i64
+    terrain: OldTerrain
+    islands: worldgen.EndSimplexNoise
+    corners: Vec<f64>
+    pub cx: i32
+    pub cz: i32
+    /// The chunk's one biome, by its place in `END_BIOMES`.
+    pub biome: u8
+    /// Block states: `y` then `z` then `x`.
+    pub blocks: Vec<u16>
+}
+
+/// @derived net/minecraft/world/level/levelgen/DensityFunctions$EndIslandDensityFunction.<init>
+pub fn EndGround.new(seed: i64) -> EndGround {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    skip(mut r, 17292)
+    EndGround {
+        seed,
+        terrain: OldTerrain.new(seed, 0.25, 0.25, 80.0, 160.0, 4.0),
+        islands: simplex(mut r),
+        corners: Vec.filled<f64>(297u64, 0.0),
+        cx: 0,
+        cz: 0,
+        biome: 0u8,
+        blocks: Vec.filled<u16>(32768u64, 0u16),
+    }
+}
+
+/// How much island there is, by coordinates of eight blocks.
+///
+/// @derived net/minecraft/world/level/levelgen/DensityFunctions$EndIslandDensityFunction.getHeightValue
+/// @derived net/minecraft/world/level/levelgen/DensityFunctions$EndIslandDensityFunction.compute
+@overflow(wrap)
+pub fn EndGround.island(g: EndGround, x: i32, z: i32) -> f64 {
+    let hx: i32 = x / 2
+    let hz: i32 = z / 2
+    let ox: i32 = x % 2
+    let oz: i32 = z % 2
+    let best: f32 = 100.0f32 - std.f64.sqrt((x * x + z * z).to_f32().to_f64()).to_f32() * 8.0f32
+    best = if best < -100.0f32 { -100.0f32 } else if best > 80.0f32 { 80.0f32 } else { best }
+    for dx in -12i32..13 {
+        for dz in -12i32..13 {
+            let ix: i64 = (hx + dx).to_i64()
+            let iz: i64 = (hz + dz).to_i64()
+            if ix * ix + iz * iz <= 4096i64 { continue }
+            if g.islands.get_value_2d(ix.to_f64(), iz.to_f64()) >= (-0.9f32).to_f64() { continue }
+            let mixed: f32 = std.i64.abs(ix).to_f32() * 3439.0f32 + std.i64.abs(iz).to_f32() * 147.0f32
+            let slope: f32 = (mixed.to_i64() % 13i64).to_f32() + 9.0f32
+            let ax: f32 = (ox - dx * 2).to_f32()
+            let az: f32 = (oz - dz * 2).to_f32()
+            let v: f32 = 100.0f32 - std.f64.sqrt((ax * ax + az * az).to_f64()).to_f32() * slope
+            v = if v < -100.0f32 { -100.0f32 } else if v > 80.0f32 { 80.0f32 } else { v }
+            if v > best { best = v }
+        }
+    }
+    (best.to_f64() - 8.0) / 128.0
+}
+
+/// The biome of a whole chunk.
+///
+/// @derived net/minecraft/world/level/biome/TheEndBiomeSource.getNoiseBiome
+pub fn EndGround.biome_at(g: EndGround, cx: i32, cz: i32) -> u8 {
+    if cx.to_i64() * cx.to_i64() + cz.to_i64() * cz.to_i64() <= 4096i64 { return 0u8 }
+    let v: f64 = g.island(cx * 2 + 1, cz * 2 + 1)
+    if v > 0.25 { 1u8 } else if v >= -0.0625 { 2u8 } else if v < -0.21875 { 3u8 } else { 4u8 }
+}
+
+/// Makes a chunk's biome and end stone.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.slideEnd
+pub fn EndGround.fill(mut g: EndGround, cx: i32, cz: i32) {
+    g.cx = cx
+    g.cz = cz
+    g.biome = g.biome_at(cx, cz)
+    for column in 0u64..9u64 {
+        let px: i32 = (column % 3u64).to_i64().to_i32()
+        let pz: i32 = (column / 3u64).to_i64().to_i32()
+        let island = g.island(cx * 2 + px, cz * 2 + pz)
+        let noise = g.terrain.column(cx * 16 + px * 8, cz * 16 + pz * 8, 4, 33u64)
+        for level in 0u64..33u64 {
+            let y: i32 = level.to_i64().to_i32() * 4
+            let shape: f64 = island + noise[level]
+            let top: f64 = height_part(y, 56, 312, 1.0, 0.0) * (shape + 23.4375) - 23.4375
+            g.corners[level * 9u64 + column] = height_part(y, 4, 32, 0.0, 1.0) * (top + 0.234375) - 0.234375
+        }
+    }
+    for cell in 0u64..128u64 {
+        let x0: u64 = cell & 1u64
+        let z0: u64 = (cell >> 1u32) & 1u64
+        let y0: u64 = cell >> 2u32
+        let c: [f64; 8] = [0.0; 8]
+        let open = true
+        for i in 0u64..8u64 {
+            c[i] = g.corners[((y0 + ((i >> 1u32) & 1u64)) * 3u64 + z0 + (i >> 2u32)) * 3u64 + x0 + (i & 1u64)]
+            if c[i] > 0.0 { open = false }
+        }
+        for i in 0u64..256u64 {
+            let x: u64 = i & 7u64
+            let z: u64 = (i >> 3u32) & 7u64
+            let y: u64 = i >> 6u32
+            let solid: bool = !open && inside_cell(c, x.to_f64() / 8.0, y.to_f64() / 4.0, z.to_f64() / 8.0) > 0.0
+            g.blocks[(y0 * 4u64 + y) * 256u64 + (z0 * 8u64 + z) * 16u64 + x0 * 8u64 + x] = if solid { END_STONE } else { 0u16 }
+        }
+    }
+}

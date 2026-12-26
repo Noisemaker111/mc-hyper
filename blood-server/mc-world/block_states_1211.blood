@@ -1212,7 +1212,12 @@ priv fn lookup_mc_z(suffix: str) -> Option<u16> {
 }
 
 /// Exact zero-allocation lookup of a Vanilla 1.21.1 block name -> default numeric block state ID.
-pub fn vanilla_block_name_to_state_id(name: str) -> Option<u16> {
+pub fn vanilla_block_name_to_state_id(name: str) -> Option<u32> {
+    let .Some(state) = lookup_vanilla_default(name) else { return .None }
+    .Some(state.to_u32())
+}
+
+priv fn lookup_vanilla_default(name: str) -> Option<u16> {
     if !name.starts_with("minecraft:") || name.len() <= 10u64 {
         return .None
     }
@@ -2318,7 +2323,7 @@ pub fn vanilla_state_id_to_block_name(state_id: u16) -> Option<str> {
 /// Known Vanilla 1.21.1 blocks map to their exact default state ID; `minecraft:state_<N>`
 /// round-trips directly; unknown modded blocks map to `STONE_STATE` for wire rendering
 /// while their exact original NBT palette entry is preserved on disk round-trip.
-pub fn block_name_to_wire_state_1211(name: str) -> u16 {
+pub fn block_name_to_wire_state_1211(name: str) -> u32 {
     if vanilla_block_name_to_state_id(name) is .Some(id) {
         return id
     }
@@ -2328,16 +2333,16 @@ pub fn block_name_to_wire_state_1211(name: str) -> u16 {
             std.Malformed { .. } => return STONE_STATE,
             std.Overflow { .. } => return STONE_STATE,
         }
-        if parsed <= 65535u64 {
-            return parsed.to_u16()
+        if parsed <= 4294967295u64 {
+            return parsed.to_u32()
         }
     }
     STONE_STATE
 }
 
 /// Maps a 1.21.1 wire state ID back to its canonical Anvil block name.
-pub fn wire_state_to_block_name_1211(state_id: u16) -> str {
-    if vanilla_state_id_to_block_name(state_id) is .Some(name) {
+pub fn wire_state_to_block_name_1211(state_id: u32) -> str {
+    if state_id.to_u64() < worldgen.VANILLA_1211_STATE_COUNT && vanilla_state_id_to_block_name(state_id.to_u16()) is .Some(name) {
         return name
     }
     "minecraft:state_${state_id}"

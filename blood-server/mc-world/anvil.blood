@@ -24,26 +24,26 @@ priv const TAG_LIST: u8 = 9u8
 priv const TAG_COMPOUND: u8 = 10u8
 priv const TAG_LONG_ARRAY: u8 = 12u8
 
-/// Maps a global 1.21.1 block state ID to its Anvil NBT block name (lossless for all `u16` IDs).
-pub fn state_id_to_nbt_name(state_id: u16) -> str {
+/// Maps a global 1.21.1 block state ID to its Anvil NBT block name (lossless for all `u32` IDs).
+pub fn state_id_to_nbt_name(state_id: u32) -> str {
     match state_id {
-        0u16 => "minecraft:air",
-        1u16 => "minecraft:stone",
-        9u16 => "minecraft:grass_block",
-        10u16 => "minecraft:dirt",
-        15u16 => "minecraft:oak_planks",
-        85u16 => "minecraft:bedrock",
-        112u16 => "minecraft:iron_ore",
-        2345u16 => "minecraft:chest",
-        12958u16 => "minecraft:void_air",
-        12959u16 => "minecraft:cave_air",
-        23456u16 => "minecraft:deepslate",
+        0u32 => "minecraft:air",
+        1u32 => "minecraft:stone",
+        9u32 => "minecraft:grass_block",
+        10u32 => "minecraft:dirt",
+        15u32 => "minecraft:oak_planks",
+        85u32 => "minecraft:bedrock",
+        112u32 => "minecraft:iron_ore",
+        2345u32 => "minecraft:chest",
+        12958u32 => "minecraft:void_air",
+        12959u32 => "minecraft:cave_air",
+        23456u32 => "minecraft:deepslate",
         _ => "minecraft:state_${state_id}",
     }
 }
 
 /// Maps an Anvil NBT block name back to its global 1.21.1 block state ID.
-pub fn nbt_name_to_state_id(name: str) -> u16 fails { WorldError } {
+pub fn nbt_name_to_state_id(name: str) -> u32 fails { WorldError } {
     if name == "minecraft:air" { return AIR_STATE }
     if name == "minecraft:stone" { return STONE_STATE }
     if name == "minecraft:grass_block" { return GRASS_BLOCK_STATE }
@@ -61,10 +61,10 @@ pub fn nbt_name_to_state_id(name: str) -> u16 fails { WorldError } {
             std.Malformed { .. } => fail .InvalidNbt,
             std.Overflow { .. } => fail .InvalidNbt,
         }
-        if parsed > 65535u64 {
+        if parsed > 4294967295u64 {
             fail .InvalidNbt
         }
-        return parsed.to_u16()
+        return parsed.to_u32()
     }
     fail .InvalidNbt
 }
@@ -133,21 +133,21 @@ pub fn encode_section_nbt_payload(s: ChunkSection, mut out: std.bytes.Bytes) {
         .Direct => {
             // Anvil NBT always stores an explicit `palette` list + `data` LongArray,
             // even when a section has >256 unique states.
-            let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+            let states: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
             for _ in 0u64..SECTION_VOLUME {
-                states.push(0u16)
+                states.push(0u32)
             }
             s.blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
 
-            let pal: Vec<u16> = []
-            let id_to_slot: Map<u16, u16> = Map.new()
-            let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+            let pal: Vec<u32> = []
+            let id_to_slot: Map<u32, u32> = Map.new()
+            let indices: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
             for i in 0u64..SECTION_VOLUME {
-                let st: u16 = states[i]
+                let st: u32 = states[i]
                 if id_to_slot.lookup(st) is .Some(slot) {
                     indices.push(slot)
                 } else {
-                    let next_slot: u16 = pal.len().to_u16()
+                    let next_slot: u32 = pal.len().to_u32()
                     pal.push(st)
                     id_to_slot.insert(st, next_slot)
                     indices.push(next_slot)
@@ -299,7 +299,7 @@ priv fn skip_nbt_payload(bytes: [u8], mut r: NbtReader, tag: u8, depth: u32) fai
     }
 }
 
-priv fn decode_palette_entry_compound(bytes: [u8], mut r: NbtReader) -> u16 fails { WorldError } {
+priv fn decode_palette_entry_compound(bytes: [u8], mut r: NbtReader) -> u32 fails { WorldError } {
     let found_name: Option<str> = .None
     loop {
         let tag: u8 = read_u8(bytes, mut r)?
@@ -315,8 +315,8 @@ priv fn decode_palette_entry_compound(bytes: [u8], mut r: NbtReader) -> u16 fail
     nbt_name_to_state_id(name)?
 }
 
-priv fn decode_block_states_compound(bytes: [u8], mut r: NbtReader) -> (Vec<u16>, Vec<u64>) fails { WorldError } {
-    let palette: Vec<u16> = []
+priv fn decode_block_states_compound(bytes: [u8], mut r: NbtReader) -> (Vec<u32>, Vec<u64>) fails { WorldError } {
+    let palette: Vec<u32> = []
     let data: Vec<u64> = []
     loop {
         let tag: u8 = read_u8(bytes, mut r)?
@@ -349,7 +349,7 @@ priv fn decode_section_nbt_payload(bytes: [u8], mut r: NbtReader) -> ChunkSectio
     let has_y: bool = false
     let sy: i8 = 0i8
     let has_blocks: bool = false
-    let palette: Vec<u16> = []
+    let palette: Vec<u32> = []
     let data: Vec<u64> = []
 
     loop {
@@ -376,12 +376,12 @@ priv fn decode_section_nbt_payload(bytes: [u8], mut r: NbtReader) -> ChunkSectio
         return ChunkSection.new_filled(sy, palette[0])
     }
     let bpe: u8 = nbt_bits_per_entry_for_palette(palette.len())
-    let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     for _ in 0u64..SECTION_VOLUME {
-        indices.push(0u16)
+        indices.push(0u32)
     }
     unpack_non_spanning_into(bpe, data.view_of(), palette.len(), mut indices.slice_mut(0u64, SECTION_VOLUME))?
-    let states: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let states: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     for i in 0u64..SECTION_VOLUME {
         states.push(palette[indices[i].to_u64()])
     }

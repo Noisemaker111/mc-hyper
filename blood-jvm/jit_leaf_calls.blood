@@ -2,7 +2,7 @@
 /// site is a leaf one, compiled code would otherwise leave at it every time. Its way goes to the method the call
 /// selects, compiled; a call that selects the native identity `hashCode` (`Object.hashCode`,
 /// `System.identityHashCode`) gets a way to a stub that answers it (`STUB_IDENTITY`, `jit_native.blood`).
-/// `System.arraycopy` and `Unsafe`'s compare-and-set go to stubs too.
+/// `System.arraycopy` and `Unsafe`'s compare-and-set and ordered references go to stubs too.
 /// Bodies that make objects stay leaves.
 namespace jvm
 
@@ -13,7 +13,8 @@ priv fn jit_leaf_calls(leaf: u32) -> bool {
         || leaf == LEAF_REQUIRE_NON_NULL || leaf == LEAF_IDENTITY_HASH || leaf == LEAF_ROTATE_LEFT || leaf == LEAF_BYTE_UNSIGNED
         || leaf == LEAF_SHORT_REVERSE || leaf == LEAF_MIN_INT || leaf == LEAF_MAX_INT || leaf == LEAF_FLOOR_MOD
         || leaf == LEAF_CHECK_INDEX || leaf == LEAF_CHECK_FROM_TO || leaf == LEAF_CHECK_FROM_SIZE || leaf == LEAF_TABLE_SIZE_FOR
-        || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF
+        || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF || leaf == LEAF_COPY_BYTES
+        || leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED || leaf == LEAF_GET_FIELD || leaf == LEAF_STRING_VALUE_OF
 }
 
 /// Link the leaf call site at `site` for the operands below `sp`: the method it selects for an instance receiver
@@ -48,6 +49,12 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
     if way > CALL_WAYS { return false }
     if leaf >= LEAF_CAS_INT && leaf <= LEAF_CAS_REF {
         jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_CAS_INT + (leaf - LEAF_CAS_INT).to_u64()), key_class.to_u64())
+        return true
+    }
+    if leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED || leaf == LEAF_GET_FIELD {
+        // `int` and `long` writes share the leaf; only a reference's has a stub.
+        if leaf == LEAF_PUT_ORDERED && !name.starts_with("putReference") { return false }
+        jit_put_way(vm, site.cell, way, jit_stub(vm, if leaf == LEAF_PUT_ORDERED { STUB_PUT_REF } else { STUB_GET_REF }), key_class.to_u64())
         return true
     }
     let owner_name = vm.classes.view_of()[target.0.to_u64()].name.clone()
@@ -88,6 +95,8 @@ const STRING_STARTS_WITH: i32 = 10i32
 const STRING_ENDS_WITH: i32 = 11i32
 const STRING_INDEX_OF: i32 = 12i32
 const STRING_INDEX_OF_FROM: i32 = 13i32
+/// Any ASCII string is its own `toString` (`STUB_SELF`).
+const STRING_SELF: i32 = 14i32
 
 /// The string call `key` may be, one of the numbers above, or 0.
 /// @derived java/lang/String, java/lang/CharSequence
@@ -105,6 +114,7 @@ priv fn jit_string_call(key: str) -> i32 {
     if key == "endsWith(Ljava/lang/String;)Z" { return STRING_ENDS_WITH }
     if key == "indexOf(I)I" { return STRING_INDEX_OF }
     if key == "indexOf(II)I" { return STRING_INDEX_OF_FROM }
+    if key == "toString()Ljava/lang/String;" { return STRING_SELF }
     0i32
 }
 
@@ -126,7 +136,7 @@ priv fn jit_value_call(key: str) -> i32 {
 
 /// The call at `site` on string `id` answers from its text (`jit_string_call`), or on box `id` answers with the box's value (`Integer.intValue`/`hashCode`, `Short`, `Byte` and
 /// `Character` alike, `Boolean.booleanValue`, `Long.longValue`, `Float.floatValue`, `Double.doubleValue`): link a value way for its class. False for any
-/// other receiver or method.
+/// other receiver or method. A `Class` answers `hashCode` and `equals` by identity, as a box does by value.
 /// @derived java/lang/Integer.hashCode, java/lang/Short.hashCode, java/lang/Byte.hashCode, java/lang/Character.hashCode
 priv fn jit_link_value(mut vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
     let .MemberRef { name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
@@ -140,10 +150,16 @@ priv fn jit_link_value(mut vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) 
         let way = jit_free_way(vm, site, 0xb6u8, key_text)
         let .StringObj { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
         if way > CALL_WAYS || !vm.state.heap.str_info(idx).ascii { return false }
-        jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_STRING + call.to_u32().to_u64()), key_text.to_u64())
+        jit_put_way(vm, site.cell, way, jit_stub(vm, if call == STRING_SELF { STUB_SELF } else { STUB_STRING + call.to_u32().to_u64() }), key_text.to_u64())
         return true
     }
-    let ok = if cls == JIT_BOX_INT {
+    let equals = key == "equals(Ljava/lang/Object;)Z"
+    // A `float` or `double` has several NaNs that are equal.
+    let ok = if equals {
+        cls >= JIT_BOX_INT && cls <= JIT_BOX_LONG || cls == JIT_VM_MIRROR
+    } else if cls == JIT_VM_MIRROR {
+        key == "hashCode()I"
+    } else if cls == JIT_BOX_INT {
         key == "intValue()I" || key == "hashCode()I"
     } else if cls == JIT_BOX_SHORT {
         key == "shortValue()S" || key == "intValue()I" || key == "hashCode()I"
@@ -152,9 +168,9 @@ priv fn jit_link_value(mut vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) 
     } else if cls == JIT_BOX_CHAR {
         key == "charValue()C" || key == "hashCode()I"
     } else if cls == JIT_BOX_BOOL {
-        key == "booleanValue()Z"
+        key == "booleanValue()Z" || key == "hashCode()I"
     } else if cls == JIT_BOX_LONG {
-        key == "longValue()J"
+        key == "longValue()J" || key == "hashCode()I"
     } else if cls == JIT_BOX_FLOAT {
         key == "floatValue()F"
     } else if cls == JIT_BOX_DOUBLE {
@@ -166,7 +182,8 @@ priv fn jit_link_value(mut vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) 
     let key_box = jit_instance_key(cls)
     let way = jit_free_way(vm, site, 0xb6u8, key_box)
     if way > CALL_WAYS { return false }
-    let stub = if cls == JIT_BOX_FLOAT || cls == JIT_BOX_DOUBLE { STUB_VALUE_X } else { STUB_VALUE }
+    let hash = key == "hashCode()I"
+    let stub = if equals { STUB_SAME } else if cls == JIT_VM_MIRROR { STUB_IDENTITY } else if hash && cls == JIT_BOX_BOOL { STUB_HASH_BOOL } else if hash && cls == JIT_BOX_LONG { STUB_HASH_LONG } else if cls == JIT_BOX_FLOAT || cls == JIT_BOX_DOUBLE { STUB_VALUE_X } else { STUB_VALUE }
     jit_put_way(vm, site.cell, way, jit_stub(vm, stub), key_box.to_u64())
     true
 }

@@ -8,14 +8,14 @@ namespace mc_proto
 /// Changes the clicked block as stock would; true when the click stops at it.
 ///
 /// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
-pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+pub fn use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, sequence: i32, mut host: WorldHost) -> bool {
     if composter_level(state) == 8 {
         empty_composter(mut slots, actor_idx, pos, state, sequence, mut host)
         return true
     }
-    let (next, stops) = use_result_1211(state)
+    let (next, stops) = vanilla_use_result(state)
     let dim: u8 = slots[actor_idx].conn.dimension
-    let slice: bool = worldgen.state_get_prop_1211(state, "bites") is .Some(_)
+    let slice: bool = mc_world.state_prop(state, "bites") is .Some(_)
     // The full leave the cake alone, except in creative.
     if slice && slots[actor_idx].conn.game_mode != 1 && slots[actor_idx].conn.food >= 20 { return false }
     if next != state {
@@ -53,14 +53,14 @@ priv fn eat_slice(mut conn: ConnState) {
 /// What a click does past changing the block: its sound, and whom else it wakes.
 ///
 /// @derived net/minecraft/world/level/block/LeverBlock.pull
-priv fn after_use(mut host: WorldHost, pos: mc_world.BlockPos, was: u16, now: u16, actor: i32) {
+priv fn after_use(mut host: WorldHost, pos: mc_world.BlockPos, was: u32, now: u32, actor: i32) {
     let kind: u16 = update_kind(now)
     if kind == ACTS_LEVER {
         update_stuck(mut host, pos, now)
         block_sound(mut host, pos, SOUND_BLOCK_LEVER_CLICK, 0.3f32, if is_on(now, "powered") { 0.6f32 } else { 0.5f32 }, 0)
     } else if kind == ACTS_BUTTON {
         update_stuck(mut host, pos, was)
-        tick_later(mut host, pos, now, release_ticks_1211(now), 0i8)
+        tick_later(mut host, pos, now, vanilla_release_ticks(now), 0i8)
         if click_sounds(now) is .Some((on, _)) { block_sound(mut host, pos, on, 1.0f32, 1.0f32, actor) }
     } else if kind == ACTS_COMPARATOR {
         block_sound(mut host, pos, sound_id("block.comparator.click"), 0.3f32, if shape_prop(now, "mode") == "subtract" { 0.55f32 } else { 0.5f32 }, actor)

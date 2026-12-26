@@ -72,10 +72,31 @@ pub fn step_player_data(mut slots: Vec<SessionSlot>) {
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
         slots[i].conn.lived += 1i64
+        slots[i].conn.acts = !slots[i].conn.lives_by_moves || slots[i].conn.moves_due > 0
+        slots[i].conn.moves_due = std.num.max(slots[i].conn.moves_due - 1, 0)
+        if slots[i].conn.acts && slots[i].conn.health_untold {
+            slots[i].conn.health_untold = false
+            let told = encode_set_health(slots[i].conn.health, slots[i].conn.food, slots[i].conn.saturation)
+            send_packet(mut slots[i].conn, S2C_SET_HEALTH, told.view_of())
+        }
         step_arm(mut slots[i].conn)
         tell_body(mut slots, i)
         if slots[i].conn.lived % 2i64 == 0i64 { step_player_attributes(mut slots, i) }
         if slots[i].conn.lived % 20i64 == 0i64 { check_combat(mut slots[i].conn) }
+    }
+}
+
+/// Settles which swirls each player has, at the end of their tick; clients hear of them in the next.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateDirtyEffects
+pub fn settle_swirls(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !slots[i].conn.acts { continue }
+        slots[i].conn.due_swirls.clear()
+        for k in 0u64..slots[i].conn.effects.len() {
+            let id: i32 = slots[i].conn.effects[k].id
+            if id != EFFECT_HEAL && id != EFFECT_HARM { slots[i].conn.due_swirls.push(id) }
+        }
     }
 }
 
@@ -109,8 +130,7 @@ pub fn tell_body(mut slots: Vec<SessionSlot>, i: u64) {
             slots[i].conn.arrow_ticks = arrow_falls_after(slots[i].conn.arrows)
         }
     }
-    let swirls: Vec<i32> = []
-    for e in slots[i].conn.effects.view_of() { if e.id != EFFECT_HEAL && e.id != EFFECT_HARM { swirls.push(e.id) } }
+    let swirls: Vec<i32> = slots[i].conn.due_swirls.clone()
     if swirls != slots[i].conn.shown_swirls {
         let shown: Vec<ActiveEffect> = []
         for id in swirls.view_of() { shown.push(ActiveEffect { id, amplifier: 0, ticks: 1 }) }

@@ -23,7 +23,7 @@ import mchyper.patch.ZipSwap;
 public final class Agent {
     public static final String VERSION = "0.2.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS (fault also takes trackpos) */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS or dump=wanted, every class a family looks at (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile, mapFile, mapMode = "proven";
     static boolean mapVerifyJar = true;
     static ServerMap serverMap;
@@ -39,6 +39,9 @@ public final class Agent {
     static volatile boolean tracking;
     /** Why entity tracking is or is not patched this run; null until decided. */
     static String trackStatus = "off (discover mode)";
+
+    /** Ask Linux for huge pages. */
+    static boolean pages = true;
 
     static Discovery discovery;
     static Instrumentation inst;
@@ -69,6 +72,7 @@ public final class Agent {
             else if (k.equals("deflateMin")) Bridge.minDeflate = Integer.parseInt(v);
             else if (k.equals("track")) track = !v.equals("off");
             else if (k.equals("trackMin")) trackMin = Integer.parseInt(v);
+            else if (k.equals("pages")) pages = !v.equals("off");
             else if (k.equals("trackPass")) trackPass = Integer.parseInt(v);
             else if (k.equals("dump")) { for (String c : v.split("\\+")) if (!c.isEmpty()) dump.add(c.replace('.', '/')); }
             else if (k.equals("trackFastAdd")) mchyper.bridge.TrackStore.fastAddOff = v.equals("off");
@@ -89,6 +93,8 @@ public final class Agent {
             Log.info("bridge classes: " + Bridge.hiddenStatus());
             if (!Bridge.active() && !backend.equals("off")) Log.say("ENGINE OFF, the game runs at stock speed: " + Bridge.status() + "; bridge classes " + Bridge.hiddenStatus());
             if (Bridge.active() && fault == null) mchyper.bridge.Warm.start();
+            mchyper.bridge.Lanes.judge = new mchyper.patch.Shared();
+            Log.info("huge pages: " + (pages ? mchyper.bridge.Pages.start() : "off (pages=off)"));
             if (!track) trackStatus = "off (track=off)";
             else if (!TrackSweep.supported()) trackStatus = "off: needs Java 15+ hidden classes, this is " + System.getProperty("java.version");
             else if (!Bridge.visibleFrom(null)) trackStatus = "off: bridge classes not defined (" + Bridge.hiddenStatus() + ")";
@@ -127,6 +133,7 @@ public final class Agent {
                 while (true) {
                     try {
                         Thread.sleep(5000);
+                        mchyper.bridge.Pages.again();
                         if (mode.equals("patch") || written != discovery.version() + patches.size()) writeManifest("running");
                     } catch (InterruptedException e) {
                         return;
@@ -192,7 +199,7 @@ public final class Agent {
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
         try {
-            if (!dump.isEmpty() && dump.contains(name)) dumpClass(loader, name, bytes);
+            if (!dump.isEmpty() && (dump.contains(name) || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);
             boolean patching = mode.equals("patch");
             byte[] result = null;
             if (patching && TrackSweep.wanted(name)) {
@@ -220,10 +227,11 @@ public final class Agent {
             }
             for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) {
                 byte[] now = result != null ? result : bytes;
-                if (!Bridge.active() || !Classes.may(facts, f.needs()) || !f.wants(name, now)) continue;
+                if (!Bridge.active() || !f.leansOn(name) && !(Classes.may(facts, f.needs()) && f.wants(name, now))) continue;
                 String cls = name.replace('/', '.');
                 if (!reads.ensure() || !visible(loader)) { patch(f.id(), cls, "skipped", "its class loader does not see the bridge"); continue; }
                 ZipSwap.Result r = f.apply(loader, name, now);
+                if (r == null) continue; // nothing of this family in it
                 if (r.bytes != null) result = r.bytes;
                 patch(f.id(), cls, r.bytes != null ? "applied" : "skipped", r.detail);
             }
@@ -261,6 +269,11 @@ public final class Agent {
         for (String s : out.skipped) patch("server-map.F1", cls, "skipped", s);
         for (String a : out.applied) patch("server-map.F1", cls, "applied", a + "; shadow-verified at run time");
         return out.bytes;
+    }
+
+    private static boolean wanted(String name, byte[] bytes) {
+        for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) if (f.leansOn(name) || f.needs() < 0 && f.wants(name, bytes)) return true;
+        return false;
     }
 
     /** Writes a class's defined bytes (out/classes/NAME.class; a second loader's copy gets @loader appended) for offline facts and tests. */
@@ -312,6 +325,7 @@ public final class Agent {
                 "written", iso.format(new Date()), "uptimeSeconds", (System.currentTimeMillis() - started) / 1000));
             if (mode.equals("patch")) {
                 m.put("compressionBackend", Bridge.status());
+                m.put("hugePages", mchyper.bridge.Pages.status());
                 m.put("entityTracking", Json.map("status", trackStatus, "sweeps", tracking ? Track.report() : new ArrayList<Object>(),
                     "writeIndex", tracking && Track.pass2 ? mchyper.patch.Writes.report() : "off"));
                 m.put("serverMap", Json.map("status", serverMapStatus));

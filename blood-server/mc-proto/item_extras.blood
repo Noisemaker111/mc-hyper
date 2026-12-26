@@ -57,7 +57,8 @@ pub fn ItemExtras.sent(mut extras: ItemExtras, mut parts: Vec<(i32, Vec<u8>)>) -
         if !extras.parts.contains(parts[i].1) { extras.parts.push(parts[i].1.clone()) }
     }
     let key: str = "sent ${hex_of_bytes(wire.view_of())}"
-    extras.keep(key, ItemExtra { saved: anvil.NbtCompound.new(), wire: move wire, count: parts.len().to_i64().to_i32() })
+    let saved = text_saved(parts.view_of())
+    extras.keep(key, ItemExtra { saved: move saved, wire: move wire, count: parts.len().to_i64().to_i32() })
 }
 
 /// The id of what a saved stack holds beside what `ItemData` does; 0 for nothing.
@@ -67,12 +68,14 @@ pub fn ItemExtras.stored(mut extras: ItemExtras, comps: anvil.NbtCompound) -> i3
     let held = HELD_COMPONENTS.split(" ")
     let saved = anvil.NbtCompound.new()
     for e in comps.entries.view_of() {
-        let known: bool = e.name.starts_with("minecraft:") && held.contains(e.name[10u64..e.name.len()])
+        let styled: bool = e.name == "minecraft:custom_name" && e.tag is .String { v } && !is_plain_component(v)
+        let known: bool = !styled && e.name.starts_with("minecraft:") && held.contains(e.name[10u64..e.name.len()])
         if !known { saved.push(e.name.clone(), e.tag.clone()) }
     }
     if saved.entries.is_empty() { return 0 }
     let key: str = "saved ${hex_of_bytes(anvil.encode_nbt(anvil.NbtRoot { name: "", value: saved.clone() }).view_of())}"
-    extras.keep(key, ItemExtra { saved: move saved, wire: [], count: 0 })
+    let (wire, count) = text_wire(saved)
+    extras.keep(key, ItemExtra { saved: move saved, wire: move wire, count })
 }
 
 /// `id` is sent as `other` is: they are one content, `id` from now on.
@@ -103,4 +106,62 @@ pub fn ItemExtras.end_of(mut extras: ItemExtras, buf: [u8], from: u64, at: u64, 
         if part.len() > longest && end <= buf.len() && buf[from..end] == part.view_of() { longest = part.len() }
     }
     if longest == 0u64 { .None } else { .Some(from + longest) }
+}
+
+/// The saved form of the names and lore among components as sent: their text as JSON.
+///
+/// @derived net/minecraft/world/item/component/ItemLore.CODEC
+priv fn text_saved(parts: [(i32, Vec<u8>)]) -> anvil.NbtCompound {
+    let saved = anvil.NbtCompound.new()
+    for i in 0u64..parts.len() {
+        let id: i32 = parts[i].0
+        if id != DATA_COMPONENT_CUSTOM_NAME && id != DATA_COMPONENT_LORE { continue }
+        let bytes = parts[i].1.view_of()
+        let lines: Vec<anvil.NbtTag> = []
+        // Past the component's number, and for lore past how many lines it has.
+        let at: u64 = 1u64
+        if id == DATA_COMPONENT_LORE {
+            let counted = try read_varint(bytes, at)
+            let .Ok((_count, after)) = counted else { continue }
+            at = after
+        }
+        while at < bytes.len() {
+            let read = try wire_json(bytes, at)
+            let .Ok((text, end)) = read else { break }
+            lines.push(anvil.NbtTag.String { v: move text })
+            at = end
+        }
+        if id == DATA_COMPONENT_LORE {
+            saved.push("minecraft:lore", anvil.NbtTag.List { list: anvil.NbtList.new(if lines.is_empty() { anvil.TAG_END } else { anvil.TAG_STRING }, move lines) })
+        } else if !lines.is_empty() {
+            saved.push("minecraft:custom_name", lines[0u64].clone())
+        }
+    }
+    saved
+}
+
+/// The names and lore of a saved stack as they are sent, and how many components that is.
+///
+/// @derived net/minecraft/world/item/component/ItemLore.STREAM_CODEC
+priv fn text_wire(saved: anvil.NbtCompound) -> (Vec<u8>, i32) {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let count: i32 = 0
+    if saved.find_index("minecraft:custom_name") is .Some(at) && saved.entries[at].tag is .String { v } {
+        if component_wire(v) is .Some(wire) {
+            write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)
+            out.push_bytes(wire.view_of())
+            count += 1
+        }
+    }
+    if saved.find_index("minecraft:lore") is .Some(at) && saved.entries[at].tag is .List { list } {
+        write_varint(mut out, DATA_COMPONENT_LORE)
+        write_varint(mut out, list.items.len().to_i64().to_i32())
+        for i in 0u64..list.items.len() {
+            let text: str = if list.items[i] is .String { v } { v.clone() } else { "\"\"" }
+            let wire = component_wire(text) ?? component_wire("\"\"") ?? []
+            out.push_bytes(wire.view_of())
+        }
+        count += 1
+    }
+    (std.bytes.Bytes.into_vec(move out), count)
 }

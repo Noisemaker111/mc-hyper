@@ -1,0 +1,298 @@
+/// The chunk tick: which chunks tick, in what order, where a creature tries to spawn and which blocks are picked at random. One call walks
+/// on until the game's own code is needed, says why, and is called again to go on from there. It draws from the game's own random numbers,
+/// one for one, so everything after it draws the same as it would have.
+namespace dropin
+
+/// A chunk's row: x, z, flags, sections, which sections tick (two words), its lowest section, a spare; then a code a section, then a height a column.
+pub const TICK_ROW: u64 = 208
+priv const CODES: u64 = 8
+priv const HEIGHTS: u64 = 72
+
+/// Why the walk stopped. TICKS_BUILD wants a section's map; TICKS_CHUNK is a chunk to tick the game's way, whole.
+pub const TICKS_DONE: i64 = 1
+pub const TICKS_SPAWN: i64 = 2
+pub const TICKS_WEATHER: i64 = 3
+pub const TICKS_BLOCK: i64 = 4
+pub const TICKS_CHUNK: i64 = 5
+pub const TICKS_BUILD: i64 = 6
+/// A mod may count this chunk as near a player though none is.
+pub const TICKS_ASK: i64 = 7
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
+priv fn draw(seed: u64) -> u64 { (seed.wrapping_mul(25214903917u64) + 11) & 281474976710655u64 }
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextInt
+priv fn below(mut seed: u64, n: i64) -> i64 {
+    seed = draw(seed)
+    let r: i64 = (seed >> 17).to_i64()
+    if n & (n - 1) == 0 { return (n * r) >> 31 }
+    let m = r % n
+    while r - m + n - 1 > 2147483647 {
+        seed = draw(seed)
+        r = (seed >> 17).to_i64()
+        m = r % n
+    }
+    m
+}
+
+/// @derived net/minecraft/util/Util.shuffle
+priv fn shuffle(mut order: [i32], n: u64, mut seed: u64) {
+    let i = n
+    while i > 1 {
+        let j: u64 = below(mut seed, i.to_i64()).to_u64()
+        let was = order[i - 1]
+        order[i - 1] = order[j]
+        order[j] = was
+        i -= 1
+    }
+}
+
+/// Whether a player who counts for spawning is within 128 blocks of the chunk's middle; with `cap` at 0 or more, one who has room for another creature of that kind.
+/// @derived net/minecraft/server/level/ChunkMap.playerIsCloseEnoughForSpawning
+/// @derived net/minecraft/world/level/LocalMobCapCalculator.canSpawn
+priv fn player_near(d: [f64], caps: [i32], players: u64, kinds: u64, x: i64, z: i64, kind: i64) -> bool {
+    let cx: f64 = (x * 16 + 8).to_f64()
+    let cz: f64 = (z * 16 + 8).to_f64()
+    let p: u64 = 0
+    while p < players {
+        let dx = cx - d[4 + p * 2]
+        let dz = cz - d[5 + p * 2]
+        if dx * dx + dz * dz < 16384.0 { // a spectator's place is NaN
+            if kind < 0 { return true }
+            let k: u64 = kind.to_u64()
+            let at = kinds * 2 + p * (kinds + 1)
+            if caps[at] == 0 || caps[at + 1 + k] < caps[k * 2 + 1] { return true }
+        }
+        p += 1
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/border/WorldBorder.isWithinBounds
+priv fn in_border(d: [f64], x: i64, z: i64) -> bool {
+    let ax: f64 = (x * 16).to_f64()
+    let az: f64 = (z * 16).to_f64()
+    ax >= d[0] && ax < d[1] && az >= d[2] && az < d[3] && ax + 15.0 >= d[0] && ax + 15.0 < d[1] && az + 15.0 >= d[2] && az + 15.0 < d[3]
+}
+
+/// What is known of one cell: bit 0 it surely conducts redstone, bit 1 it or its fluid ticks at random. 4 when only the game can say, 8 when its map is still to be built.
+priv fn cell(maps: [u64], code: i32, x: u64, y: u64, z: u64) -> u64 {
+    if code == 0 { return 8 }
+    if code < 0 { return (0 - code - 1).to_u64() }
+    let c = (y * 16 + z) * 16 + x
+    let at = (code.to_u64() - 1) * 128 + c / 64
+    ((maps[at] >> (c % 64)) & 1) | (((maps[at + 64] >> (c % 64)) & 1) << 1)
+}
+
+/// `s`: 0 place in the order, 1 step (5 shuffle first, 0 a new chunk, 1 spawning, 2 its tick starts, 3 weather, 4 its blocks), 2 kind of creature or draw of weather,
+/// 3 section, 4 pick, 5 the level's random seed, 6 its block picker, 7 to 10 what the stop is about, then what holds for the whole tick: 11 chunks, 12 picks a section,
+/// 13 a thunderstorm, 14 the level's floor, 15 its ceiling, 16 kinds, 17 players. `d`: the border (low x, high x, low z, high z), then x and z a player.
+/// `caps`: two a kind (whether it may spawn at all now, the most near one player), then a player's row (whether it is counted, its number of each kind).
+/// @derived net/minecraft/server/level/ServerChunkCache.tickChunks
+/// @derived net/minecraft/world/level/NaturalSpawner.spawnForChunk
+/// @derived net/minecraft/world/level/NaturalSpawner.spawnCategoryForChunk
+/// @derived net/minecraft/world/level/NaturalSpawner.getRandomPosWithin
+/// @derived net/minecraft/world/level/NaturalSpawner.spawnCategoryForPosition
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+/// @derived net/minecraft/world/level/Level.getBlockRandomPos
+pub fn tick_chunks(rows: [i32], maps: [u64], mut order: [i32], mut s: [i64], d: [f64], caps: [i32], mut ticked: [u8]) -> i64 {
+    let n: u64 = s[11].to_u64()
+    let speed = s[12]
+    let floor = s[14]
+    let kinds: u64 = s[16].to_u64()
+    let players: u64 = s[17].to_u64()
+    let seed: u64 = s[5].to_u64()
+    let pick: u64 = s[6].to_u64()
+    let i: u64 = s[0].to_u64()
+    let step = s[1]
+    let k: u64 = s[2].to_u64()
+    let sec: u64 = s[3].to_u64()
+    let roll = s[4]
+    let why: i64 = 0
+    if step == 5 {
+        shuffle(mut order, n, mut seed)
+        step = 0
+    }
+    while why == 0 {
+        if i >= n {
+            why = TICKS_DONE
+            break
+        }
+        let r: u64 = order[i].to_u64() * TICK_ROW
+        let x: i64 = rows[r].to_i64()
+        let z: i64 = rows[r + 1].to_i64()
+        let flags = rows[r + 2]
+        let low: i64 = rows[r + 6].to_i64()
+        if step == 0 {
+            // flags: 1 creatures may spawn, 2 a player's spawning reach covers it, 4 kept ticking, 8 its blocks tick, 16 ticks the game's way, 32 a mod counts it as near, 64 a mod is still to be asked
+            let on = flags & 4 != 0 || (flags & 1 != 0 && (flags & 32 != 0 || (flags & 2 != 0 && player_near(d, caps, players, kinds, x, z, -1))))
+            if !on && flags & 65 == 65 {
+                why = TICKS_ASK
+                break
+            }
+            ticked[i] = if on { 1 } else { 0 }
+            if !on {
+                i += 1
+                continue
+            }
+            k = 0
+            step = if kinds > 0 && in_border(d, x, z) { 1 } else { 2 }
+        }
+        if step == 1 {
+            while k < kinds {
+                if caps[k * 2] == 0 || flags & 2 == 0 || !player_near(d, caps, players, kinds, x, z, k.to_i64()) {
+                    k += 1
+                    continue
+                }
+                let before = seed
+                let bx: u64 = below(mut seed, 16).to_u64()
+                let bz: u64 = below(mut seed, 16).to_u64()
+                let c = bz * 16 + bx
+                let height: i64 = ((rows[r + HEIGHTS + c / 2] >> (c % 2 * 16).to_i32()) & 65535).to_i64() + low * 16
+                let y = below(mut seed, height - floor + 1) + floor
+                if y >= floor + 1 {
+                    let at = (y >> 4) - low
+                    // mods look at the lowest and highest blocks before the game does
+                    let known: u64 = if y <= floor + 1 || y >= s[15] - 1 || at < 0 || at >= rows[r + 3].to_i64() { 4 } else { cell(maps, rows[r + CODES + at.to_u64()], bx, (y & 15).to_u64(), bz) }
+                    if known & 1 == 0 {
+                        seed = before
+                        if known == 8 {
+                            s[10] = at
+                            why = TICKS_BUILD
+                            break
+                        }
+                        s[10] = k.to_i64()
+                        k += 1
+                        why = TICKS_SPAWN
+                        break
+                    }
+                }
+                k += 1
+            }
+            if why != 0 { break }
+            step = 2
+        }
+        if step == 2 {
+            if flags & 8 == 0 {
+                i += 1
+                step = 0
+                continue
+            }
+            let before = seed
+            if flags & 16 != 0 || (s[13] != 0 && below(mut seed, 100000) == 0) {
+                seed = before
+                i += 1
+                step = 0
+                why = TICKS_CHUNK
+                break
+            }
+            k = 0
+            step = 3
+        }
+        if step == 3 {
+            while k.to_i64() < speed {
+                k += 1
+                if below(mut seed, 48) == 0 {
+                    pick = (pick * 3 + 1013904223) & 4294967295
+                    s[7] = x * 16 + ((pick >> 2) & 15).to_i64()
+                    s[8] = ((pick >> 18) & 15).to_i64()
+                    s[9] = z * 16 + ((pick >> 10) & 15).to_i64()
+                    why = TICKS_WEATHER
+                    break
+                }
+            }
+            if why != 0 { break }
+            sec = 0
+            roll = 0
+            step = 4
+        }
+        // the blocks of the sections that hold one that ticks
+        let sections: u64 = if speed > 0 { rows[r + 3].to_u64() } else { 0 }
+        while sec < sections {
+            // asked once, before its picks: the tick of its last such block does not end them
+            if roll == 0 && (rows[r + 4 + sec / 32] >> (sec % 32).to_i32()) & 1 == 0 {
+                sec += 1
+                roll = 0
+                continue
+            }
+            let code = rows[r + CODES + sec]
+            if code == 0 {
+                s[10] = sec.to_i64()
+                why = TICKS_BUILD
+                break
+            }
+            while roll < speed {
+                roll += 1
+                pick = (pick * 3 + 1013904223) & 4294967295
+                let bx = (pick >> 2) & 15
+                let by = (pick >> 18) & 15
+                let bz = (pick >> 10) & 15
+                if cell(maps, code, bx, by, bz) & 6 != 0 {
+                    s[7] = x * 16 + bx.to_i64()
+                    s[8] = (low + sec.to_i64()) * 16 + by.to_i64()
+                    s[9] = z * 16 + bz.to_i64()
+                    s[10] = sec.to_i64()
+                    why = TICKS_BLOCK
+                    break
+                }
+            }
+            if why != 0 { break }
+            sec += 1
+            roll = 0
+        }
+        if why == 0 {
+            i += 1
+            step = 0
+        }
+    }
+    s[0] = i.to_i64()
+    s[1] = step
+    s[2] = k.to_i64()
+    s[3] = sec.to_i64()
+    s[4] = roll
+    s[5] = seed.to_i64()
+    s[6] = pick.to_i64()
+    why
+}
+
+/// A section's map from its packed palette ids: 64 words of what surely conducts, 64 of what ticks. `kinds` says both of every id.
+pub fn tick_map(raw: [u64], width: u64, kinds: [u8], mut out: [u64]) {
+    let each = 64 / width
+    let mask: u64 = (1u64 << width) - 1
+    let last: u64 = 18446744073709551615 // what the last word of ids came to: most repeat
+    let la: u64 = 0
+    let lb: u64 = 0
+    let c: u64 = 0
+    let w: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    while c < 4096 {
+        let v = raw[w]
+        if w == 0 || v != last {
+            last = v
+            la = 0
+            lb = 0
+            let j: u64 = 0
+            while j < each {
+                let k: u64 = kinds[v & mask].to_u64()
+                v = v >> width
+                la = la | ((k & 1) << j)
+                lb = lb | (((k >> 1) & 1) << j)
+                j += 1
+            }
+        }
+        w += 1
+        let at = c % 64
+        a = a | (la << at)
+        b = b | (lb << at)
+        c += each
+        if c / 64 > (c - each) / 64 || c >= 4096 {
+            let o = (c - each) / 64
+            out[o] = a
+            out[o + 64] = b
+            let over = c % 64
+            a = if over > 0 { la >> (each - over) } else { 0 }
+            b = if over > 0 { lb >> (each - over) } else { 0 }
+        }
+    }
+}

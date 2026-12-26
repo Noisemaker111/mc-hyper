@@ -101,13 +101,14 @@ public class EntityData {
             }
             for (var c : classes.values()) {
                 String owner = c.thisClass().asInternalName(), last = null;
-                boolean defined = false;
+                int defined = 0;
                 for (var e : method(c, "<clinit>").map(EntityData::code).orElse(List.of())) {
                     if (e instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC && numbers.containsKey(f.owner().asInternalName() + "." + f.name().stringValue())) last = f.owner().asInternalName() + "." + f.name().stringValue();
-                    else if (e instanceof InvokeInstruction i && i.owner().asInternalName().equals(define[0]) && i.type().stringValue().equals(define[1])) defined = true;
-                    else if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTSTATIC && defined) {
-                        fields.computeIfAbsent(owner, k -> new ArrayList<>()).add(new Field(owner, f.name().stringValue(), numbers.get(last), new String[] {"?"}));
-                        defined = false;
+                    else if (e instanceof InvokeInstruction i && i.owner().asInternalName().equals(define[0]) && i.type().stringValue().equals(define[1])) defined++;
+                    else if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTSTATIC && defined > 0) {
+                        // Until 1.13 a boat's two paddles were one array.
+                        for (int n = 0; n < defined; n++) fields.computeIfAbsent(owner, k -> new ArrayList<>()).add(new Field(owner, f.name().stringValue() + (n == 0 ? "" : "_" + n), numbers.get(last), new String[] {"?"}));
+                        defined = 0;
                     }
                 }
             }
@@ -191,6 +192,9 @@ public class EntityData {
                     for (var e : code(m)) {
                         if (e instanceof ConstantInstruction k && k.constantValue() instanceof ClassDesc d) made = d.descriptorString().replaceAll("^L|;$", "");
                         else if (e instanceof ConstantInstruction k && k.constantValue() instanceof String s) name = name == null ? s : name;
+                        // The minecarts are named by what they carry: `addMapping(EntityMinecartChest.class, Type.CHEST.getName(), 43)`.
+                        else if (e instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC && made != null && name == null) name = lastWord(f);
+                        else if (e instanceof InvokeInstruction i && made != null && i.opcode() == Opcode.INVOKEVIRTUAL) continue;
                         else if (e instanceof InvokeInstruction i) {
                             if (i.type().stringValue().contains("Ljava/lang/Class;") && i.type().stringValue().contains("Ljava/lang/String;") && made != null && name != null && (root != null ? under(made, root) : entity(made, literal))) found.putIfAbsent(name, made);
                             made = name = null;
@@ -253,6 +257,17 @@ public class EntityData {
     static boolean entity(String c, Map<String, TreeMap<Integer, String>> literal) {
         for (; classes.containsKey(c); c = above(classes.get(c))) if (literal.getOrDefault(c, new TreeMap<>()).containsKey(0)) return true;
         return false;
+    }
+
+    /** The last text an enum's constant is made with. */
+    static String lastWord(FieldInstruction of) {
+        var c = classes.get(of.owner().asInternalName());
+        String word = null;
+        if (c != null) for (var e : method(c, "<clinit>").map(EntityData::code).orElse(List.of())) {
+            if (e instanceof ConstantInstruction k && k.constantValue() instanceof String s) word = s;
+            else if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTSTATIC && f.name().equalsString(of.name().stringValue())) return word;
+        }
+        return null;
     }
 
     /** The class a factory method of the entity types makes. */

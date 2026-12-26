@@ -213,6 +213,12 @@ export const reportBlocks = (s: Stock): Record<string, ReportBlock> => JSON.pars
 
 /** Mojang's block report in minecraft-data's shape: state ids count through the properties in the
  *  order listed, the last one fastest. */
+/** How many ids from the block's first until `property` first changes. */
+function turnsAt(block: ReportBlock, property: string): number {
+  const states = [...block.states].sort((a, b) => a.id - b.id), first = (states[0] as any).properties[property];
+  return states.findIndex((s: any) => s.properties[property] !== first);
+}
+
 export function reportedBlocks(report: Record<string, ReportBlock>, names: string[]) {
   const blocksArray = names.map((name, id) => {
     const block = report[`minecraft:${name}`];
@@ -221,7 +227,10 @@ export function reportedBlocks(report: Record<string, ReportBlock>, names: strin
     return {
       id, name, minStateId: Math.min(...ids), maxStateId: Math.max(...ids),
       defaultState: block.states.find((s) => s.default)!.id,
-      states: Object.entries(block.properties ?? {}).map(([name, values]) => ({ name, values, num_values: values.length })),
+      // A report may list properties in another order than it numbers states by (26.x's chest): the ids say which
+      // turns fastest, the one that first differs from the first state soonest.
+      states: Object.entries(block.properties ?? {}).map(([name, values]) => ({ name, values, num_values: values.length, turns: turnsAt(block, name) }))
+        .sort((a, b) => b.turns - a.turns).map(({ turns, ...property }) => property),
     };
   });
   return { blocksArray, blocksByName: Object.fromEntries(blocksArray.map((b) => [b.name, b])) };

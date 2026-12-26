@@ -30,7 +30,7 @@ pub fn LightProps.new() -> LightProps {
 /// Whether swapping one state for the other can change any light.
 ///
 /// @derived net/minecraft/world/level/lighting/LightEngine.hasDifferentLightProperties
-pub fn LightProps.differ(p: LightProps, a: u16, b: u16) -> bool {
+pub fn LightProps.differ(p: LightProps, a: u32, b: u32) -> bool {
     p.table[a.to_u64()] != p.table[b.to_u64()]
 }
 
@@ -41,7 +41,7 @@ pub struct LightVolume {
     pub base_section: i32
     /// Sections held.
     pub sections: u64
-    states: Vec<u16>
+    states: Vec<u32>
     sky: Vec<u8>
     block: Vec<u8>
     queue: Vec<u32>
@@ -56,7 +56,7 @@ pub fn LightVolume.new(base_section: i32, top_section: i32) -> LightVolume {
     LightVolume {
         base_section,
         sections,
-        states: Vec.filled<u16>(cells, 0u16),
+        states: Vec.filled<u32>(cells, 0u32),
         sky: Vec.filled<u8>(cells, 0u8),
         block: Vec.filled<u8>(cells, 0u8),
         queue: [],
@@ -66,7 +66,7 @@ pub fn LightVolume.new(base_section: i32, top_section: i32) -> LightVolume {
 /// Puts one section's 4096 states at chunk `(dx, dz)` of the 3x3, both `0..3`.
 ///
 /// @derived net/minecraft/world/level/chunk/LevelChunkSection.getBlockState
-pub fn LightVolume.set_section(mut v: LightVolume, dx: u64, dz: u64, section_y: i32, states: [u16]) {
+pub fn LightVolume.set_section(mut v: LightVolume, dx: u64, dz: u64, section_y: i32, states: [u32]) {
     if section_y < v.base_section { return }
     let s: u64 = (section_y - v.base_section).to_i64().to_u64()
     if s >= v.sections { return }
@@ -100,7 +100,7 @@ priv fn queued(x: u64, y: u64, z: u64) -> u32 { ((y << 12u32) | (z << 6u32) | x)
 /// Carries the queued light outwards: each step costs the block entered its light block, at least 1.
 ///
 /// @derived net/minecraft/world/level/lighting/BlockLightEngine.propagateIncrease
-priv fn spread(mut light: Vec<u8>, states: [u16], props: [u64], mut queue: Vec<u32>, height: u64) {
+priv fn spread(mut light: Vec<u8>, states: [u32], props: [u64], mut queue: Vec<u32>, height: u64) {
     let head: u64 = 0u64
     while head < queue.len() {
         let at: u64 = queue[head].to_u64()
@@ -211,6 +211,14 @@ pub fn LightVolume.run(mut v: LightVolume, p: LightProps, has_sky: bool) {
     spread(mut v.block, v.states.view_of(), p.table.view_of(), mut v.queue, height)
 }
 
+/// The light at `(x, y, z)` of the middle chunk's section `s`, all below 16.
+///
+/// @derived net/minecraft/world/level/lighting/LayerLightEngine.getLightValue
+pub fn LightVolume.level(v: LightVolume, s: u64, x: u64, y: u64, z: u64, sky: bool) -> u8 {
+    let at: u64 = (s * 16u64 + y) * LIGHT_AREA + (16u64 + z) * LIGHT_SPAN + 16u64 + x
+    if sky { v.sky[at] } else { v.block[at] }
+}
+
 /// The middle chunk's 2048-byte nibble array for held section `s`; empty when the section is dark.
 ///
 /// @derived net/minecraft/world/level/chunk/DataLayer.set
@@ -269,7 +277,7 @@ pub struct LightMove {
     pub x: u64
     pub y: u64
     pub z: u64
-    pub was: u16
+    pub was: u32
 }
 
 /// Puts back what stood at each place before, the last change first.

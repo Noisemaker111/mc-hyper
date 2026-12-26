@@ -16,7 +16,7 @@ import net.minecraft.world.level.levelgen.structure.structures.JigsawStructure;
 
 /**
  * Writes jigsaws_1211.blood for `StructureTables`: the structures put together from pools of pieces, the pools, the pieces, and what
- * their blocks go through. The nether's are left out.
+ * their blocks go through.
  */
 final class JigsawTables {
     static final List<String> pools = new ArrayList<>(), templates = new ArrayList<>(), features = new ArrayList<>();
@@ -31,7 +31,7 @@ final class JigsawTables {
     /** The placed features pieces are, by name; `FeatureTables` writes where each is. */
     static List<String> features(HolderLookup.Provider all) {
         TreeSet<String> s = new TreeSet<>();
-        all.lookupOrThrow(Registries.TEMPLATE_POOL).listElements().filter(h -> !name(h.key()).startsWith("bastion")).forEach(h -> {
+        all.lookupOrThrow(Registries.TEMPLATE_POOL).listElements().forEach(h -> {
             for (var p : (List<?>) get(h.value(), "rawTemplates")) { Object e = ((com.mojang.datafixers.util.Pair<?, ?>) p).getFirst(); if (e instanceof FeaturePoolElement) s.add(name(((Holder<?>) get(e, "feature")).unwrapKey().get())); }
         });
         return List.copyOf(s);
@@ -82,7 +82,8 @@ final class JigsawTables {
             case "RuleProcessor" -> {
                 List<?> rules = (List<?>) get(p, "rules"); l.add(1); l.add(rules.size());
                 for (Object r : rules) {
-                    if (!get(r, "posPredicate").getClass().getSimpleName().equals("PosAlwaysTrueTest")) throw new IllegalStateException("rule by place");
+                    Object by = get(r, "posPredicate"); boolean anywhere = by.getClass().getSimpleName().equals("PosAlwaysTrueTest");
+                    if (!anywhere && (!by.getClass().getSimpleName().equals("AxisAlignedLinearPosTest") || get(by, "axis") != Direction.Axis.Y)) throw new IllegalStateException("rule by " + by);
                     int at = l.size(); l.add(0);
                     test(l, get(r, "inputPredicate")); test(l, get(r, "locPredicate"));
                     l.add(Block.getId((BlockState) get(r, "outputState")));
@@ -92,6 +93,7 @@ final class JigsawTables {
                         case "AppendLoot" -> l.add(PieceSteps.loot((ResourceKey<net.minecraft.world.level.storage.loot.LootTable>) get(m, "lootTable")));
                         default -> throw new IllegalStateException(m.toString());
                     }
+                    if (!anywhere) for (String f : new String[]{"minChance", "maxChance", "minDist", "maxDist"}) l.add(get(by, f) instanceof Float x ? Float.floatToIntBits(x) : (Integer) get(by, f));
                     l.set(at, l.size() - at);
                 }
             }
@@ -170,7 +172,7 @@ final class JigsawTables {
     static void write(Path to, HolderLookup.Provider all, List<String> names, Map<String, Structure> byFile) throws Exception {
         int mark = ClimateTables.out.length(); features.addAll(features(all));
         TreeMap<String, StructureTemplatePool> known = new TreeMap<>();
-        all.lookupOrThrow(Registries.TEMPLATE_POOL).listElements().filter(h -> !name(h.key()).startsWith("bastion")).forEach(h -> known.put(name(h.key()), h.value()));
+        all.lookupOrThrow(Registries.TEMPLATE_POOL).listElements().forEach(h -> known.put(name(h.key()), h.value()));
         pools.addAll(known.keySet());
         List<Integer> rows = new ArrayList<>(), entries = new ArrayList<>(), built = new ArrayList<>(); List<String> anchors = new ArrayList<>();
         for (int i = 0; i < names.size(); i++) {
@@ -215,7 +217,7 @@ final class JigsawTables {
         ClimateTables.array("PART_LISTS", "i32", "The pieces that go at one place.", said(listed));
         ClimateTables.array("PART_TEMPLATES", "str", "The templates of the pieces.", quoted(templates));
         ClimateTables.source = "levelgen/structure/templatesystem/StructureProcessorList";
-        ClimateTables.array("WEAR", "i32", "What the blocks of pieces go through: how many steps, and each after its length. 0 rots: what stays, as the bits of a float, and the states it is for. 1 changes by rules: how many, and each after its length: a chance and the states it is for, a chance and those it is put on, what it becomes, and its loot or -1. 2 keeps states that are there. 3 does the step after it for so many blocks. States are a count of runs and the ends of each; a chance is the bits of a float, -1 for none drawn.", said(wear));
+        ClimateTables.array("WEAR", "i32", "What the blocks of pieces go through: how many steps, and each after its length. 0 rots: what stays, as the bits of a float, and the states it is for. 1 changes by rules: how many, and each after its length: a chance and the states it is for, a chance and those it is put on, what it becomes, its loot or -1, and for one that hangs on the height over the structure's foot its least and most chance and the heights of those. 2 keeps states that are there. 3 does the step after it for so many blocks. States are a count of runs and the ends of each; a chance is the bits of a float, -1 for none drawn.", said(wear));
         ClimateTables.source = "block/JigsawBlock";
         ClimateTables.array("JIGSAW_FACES", "u8", "The way each state of a jigsaw block faces, and the way its top is.", faces);
         Files.writeString(to, ClimateTables.out.substring(mark).stripTrailing() + "\n");

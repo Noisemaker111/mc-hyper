@@ -6,11 +6,11 @@ namespace mc_proto
 pub const CONTAINER_LECTERN: u8 = 13u8
 priv const MENU_TYPE_LECTERN: i32 = 17
 /// The sixteen states run facing, then `has_book` (true first), then `powered`.
-priv const LECTERN_FIRST: u16 = 18450u16
-priv const LECTERN_LAST: u16 = 18465u16
+priv const LECTERN_FIRST: u32 = 18450u32
+priv const LECTERN_LAST: u32 = 18465u32
 
 /// @derived net/minecraft/world/level/block/LecternBlock.createBlockStateDefinition
-priv fn is_lectern(state: u16) -> bool { state >= LECTERN_FIRST && state <= LECTERN_LAST }
+priv fn is_lectern(state: u32) -> bool { state >= LECTERN_FIRST && state <= LECTERN_LAST }
 
 /// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.getPageCount
 priv fn page_count(books: BookStore, book: ItemStack) -> i32 { content(books, book.data).pages.len().to_u32().to_i32() }
@@ -18,9 +18,9 @@ priv fn page_count(books: BookStore, book: ItemStack) -> i32 { content(books, bo
 /// Puts the held book on an empty lectern, or opens the one that lies there.
 ///
 /// @derived net/minecraft/world/item/WrittenBookItem.useOn
-pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, sequence: i32, mut host: WorldHost) -> bool {
     if !is_lectern(state) { return false }
-    if (state - LECTERN_FIRST) % 4u16 < 2u16 {
+    if (state - LECTERN_FIRST) % 4u32 < 2u32 {
         open_lectern(mut slots, actor_idx, pos, sequence, mut host)
         return true
     }
@@ -32,7 +32,7 @@ pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bl
     if name != "writable_book" && name != "written_book" { return false }
 
     let dim: u8 = slots[actor_idx].conn.dimension
-    let next: u16 = worldgen.state_with_prop_1211(state, "has_book", "true")
+    let next: u32 = mc_world.state_with_prop(state, "has_book", "true")
     if (try host.set_block_in_dim(dim, pos, next)) is .Err(_) { return true }
     host.swap_dim(dim)
     let at: u64 = host.block_entities.ensure_at(pos, BlockEntityKind.Lectern)
@@ -87,7 +87,7 @@ priv fn send_lectern(mut conn: ConnState, mut host: WorldHost) {
 ///
 /// @derived net/minecraft/world/level/block/LecternBlock.signalPageChange
 priv fn turn_page(mut host: WorldHost, pos: mc_world.BlockPos) {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     if !is_lectern(state) { return }
     let _ = put_state(mut host, pos, with_flag(state, "powered", true), 3u32)
     update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
@@ -98,7 +98,7 @@ priv fn turn_page(mut host: WorldHost, pos: mc_world.BlockPos) {
 /// The end of a turned page's pulse.
 ///
 /// @derived net/minecraft/world/level/block/LecternBlock.tick
-pub fn lectern_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn lectern_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let _ = put_state(mut host, pos, with_flag(state, "powered", false), 3u32)
     update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
 }
@@ -132,8 +132,8 @@ pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, m
     host.swap_dim(dim)
     host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
     if !taken.is_empty() {
-        let state: u16 = if (try host.get_block_in_dim(dim, pos)) is .Ok(s) { s } else { 0u16 }
-        let next: u16 = worldgen.state_with_prop_1211(state, "has_book", "false")
+        let state: u32 = if (try host.get_block_in_dim(dim, pos)) is .Ok(s) { s } else { 0u32 }
+        let next: u32 = mc_world.state_with_prop(state, "has_book", "false")
         if is_lectern(state) && (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) { broadcast_block_update_in_dim(mut slots, dim, pos, next) }
         let (added, _) = hotbar_add_stack(mut slots[actor_idx].conn.hotbar, taken)
         if added == 0 {

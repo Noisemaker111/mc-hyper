@@ -10,15 +10,22 @@ public abstract class FamilyPatch {
         new AroundPatch(),
         new ClimatePatch(),
         new CollidePatch(),
+        new LanePatch(),
         new LightPatch(),
+        new MindPatch(),
         new MovePatch(),
         new NearPatch(), // after MovePatch, which checks and marks a section's add and remove
         new NbtPatch(),
+        new RecipePatch(),
         new RidersPatch(),
         new SweepPatch(),
         new TerrainPatch(),
+        new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new WakePatch(),
-        new WirePatch()
+        new WirePatch(),
+        new EventPatch(),
+        new FleePatch(), // late: it adds a call beside a rule, and the others compare whole methods
+        new StreamPatch() // last, for the same reason: it changes a call inside them
     ));
 
     /** Family id from docs/dropin-map.md, then what is replaced: "worldgen-chunks.aquifer". */
@@ -30,6 +37,9 @@ public abstract class FamilyPatch {
     /** The {@link mchyper.bridge.Classes} fact a class must have before {@link #wants} is asked; every class has {@code -1}. */
     public int needs() { return -1; }
 
-    /** Patched bytes, or null bytes with the reason the class stays stock. Must prove the shape on the bytes given: they already carry every mod's mixins. */
+    /** Whether this class is offered whatever its facts: one whose code the family leans on. */
+    public boolean leansOn(String internalName) { return false; }
+
+    /** Patched bytes, or null bytes with the reason the class stays stock, or null when the class turns out to hold nothing for it. Must prove the shape on the bytes given: they already carry every mod's mixins. */
     public abstract ZipSwap.Result apply(ClassLoader loader, String internalName, byte[] bytes);
 }

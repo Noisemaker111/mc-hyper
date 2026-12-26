@@ -31,6 +31,41 @@ priv fn read_name_tag(buf: [u8], pos: u64, tag_id: u8) -> str fails { WireError 
     text.to_str() catch { std.Malformed { .. } => "" }
 }
 
+/// Where a custom name, one text component, or lore, a counted list of them, ends.
+///
+/// @derived net/minecraft/world/item/component/ItemLore.STREAM_CODEC
+priv fn text_end(buf: [u8], pos: u64, component: i32) -> u64 fails { WireError } {
+    let lines: i32 = 1
+    let at: u64 = pos
+    if component == DATA_COMPONENT_LORE {
+        let (count, after) = read_varint(buf, pos)?
+        if count < 0 || count > 256 { fail WireError.InvalidData }
+        lines = count
+        at = after
+    }
+    for _ in 0i32..lines {
+        let (tag, payload) = read_u8(buf, at)?
+        at = skip_anon_nbt_tag(buf, payload, tag)?
+    }
+    at
+}
+
+/// A string, or a compound holding `text` and nothing else.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
+priv fn is_bare_name(buf: [u8], pos: u64) -> bool fails { WireError } {
+    let (tag, at) = read_u8(buf, pos)?
+    if tag == 8u8 { return true }
+    if tag != 10u8 { return false }
+    let (first, name) = read_u8(buf, at)?
+    if first != 8u8 { return false }
+    let (length, start) = read_u16_be(buf, name)?
+    if length != 4u16 || start + 4u64 > buf.len() { return false }
+    if !(buf[start] == 't' && buf[start + 1u64] == 'e' && buf[start + 2u64] == 'x' && buf[start + 3u64] == 't') { return false }
+    let (next, _after) = read_u8(buf, skip_anon_nbt_tag(buf, start + 4u64, 8u8)?)?
+    next == 0u8
+}
+
 /// Reads one 1.21.1 `Slot` with the components this server holds.
 ///
 /// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
@@ -57,10 +92,15 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
     for _ in 0i32..add_c {
         let from: u64 = cur
         let (comp_id, np1) = read_varint(buf, cur)?
-        if comp_id == DATA_COMPONENT_CUSTOM_NAME {
-            let (root_tag, np2) = read_u8(buf, np1)?
-            cur = skip_anon_nbt_tag(buf, np2, root_tag)?
-            data.name = books.name_id(read_name_tag(buf, np2, root_tag)?)
+        if comp_id == DATA_COMPONENT_CUSTOM_NAME || comp_id == DATA_COMPONENT_LORE {
+            cur = text_end(buf, np1, comp_id)?
+            // A name of bare words is held as words; a styled one, and lore, are kept whole.
+            if comp_id == DATA_COMPONENT_CUSTOM_NAME && is_bare_name(buf, np1)? {
+                let (root_tag, np2) = read_u8(buf, np1)?
+                data.name = books.name_id(read_name_tag(buf, np2, root_tag)?)
+            } else {
+                extras.push((comp_id, buf[from..cur].to_vec()))
+            }
         } else if comp_id == DATA_COMPONENT_ENCHANTMENTS || comp_id == DATA_COMPONENT_STORED_ENCHANTMENTS {
             let (ecnt, ep) = read_varint(buf, np1)?
             if ecnt < 0 || ecnt > 64 {

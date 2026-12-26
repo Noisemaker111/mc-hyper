@@ -38,6 +38,7 @@ public final class Around {
         }
 
         public boolean sample() { return shadow.sample(); }
+        public void count() { shadow.count(); }
         public void verified() { shadow.verified(); }
         public void fallback() { shadow.fallback(); }
         public void mismatch(String why) { shadow.mismatch(why); }
@@ -62,15 +63,19 @@ public final class Around {
     /** Run by a patched class's initialiser: defines the class beside it; where that fails its parts stay stock. */
     public static void define(java.lang.invoke.MethodHandles.Lookup in, String names) {
         String[] n = names.split(" ");
-        String why = GameClasses.define(in, n);
+        String why = GameClasses.all(in, n);
         if (why == null) return;
         if (n[n.length - 1].equals("HyperShapes")) OVERLAP.refuse(why);
         else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
         else if (n[n.length - 1].equals("HyperPath")) SEARCH.refuse(why);
         else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperFlee")) Nears.FLEE.refuse(why);
+        else if (n[n.length - 1].equals("HyperMind")) Minds.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperRecipes")) Recipes.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }
 
     /** The game bound its tags again: what they say of a block may have changed. */
-    public static void tagsChanged() { Looks l = looks; if (l != null) l.forget(); Collide.again(); }
+    public static void tagsChanged() { Looks l = looks; if (l != null) l.forget(); Collide.again(); Ticks.again(); Recipes.tags++; }
 }

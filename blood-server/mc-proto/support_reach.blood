@@ -14,15 +14,15 @@ priv const REACH_SCAFFOLDING: u8 = 5
 priv const REACH_STEM: u8 = 6
 
 /// @derived net/minecraft/world/level/block/Blocks
-priv fn reach_name(state: u16) -> str { worldgen.state_id_to_block_name_1211(state) }
+priv fn reach_name(state: u32) -> str { mc_world.state_name(state) }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValue
-priv fn reach_prop(state: u16, key: str) -> str { worldgen.state_get_prop_1211(state, key) ?? "" }
+priv fn reach_prop(state: u32, key: str) -> str { mc_world.state_prop(state, key) ?? "" }
 
 /// Which of these rules `state` follows, if any.
 ///
 /// @derived net/minecraft/world/level/block/Blocks
-pub fn reach_kind(state: u16) -> u8 {
+pub fn reach_kind(state: u32) -> u8 {
     let name: str = reach_name(state)
     if name == "minecraft:sugar_cane" { return REACH_CANE }
     if name == "minecraft:chorus_plant" { return REACH_CHORUS_PLANT }
@@ -37,7 +37,7 @@ pub fn reach_kind(state: u16) -> u8 {
 pub fn is_scaffolding_item(item: i32) -> bool { parse_item_name_1211("scaffolding") is .Some(id) && id == item }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
-priv fn holds_water(state: u16) -> bool {
+priv fn holds_water(state: u32) -> bool {
     let name: str = reach_name(state)
     name == "minecraft:water" || name == "minecraft:frosted_ice" || name == "minecraft:bubble_column"
         || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" || name == "minecraft:kelp"
@@ -47,7 +47,7 @@ priv fn holds_water(state: u16) -> bool {
 /// The `dirt` and `sand` block tags.
 ///
 /// @derived net/minecraft/tags/BlockTags.DIRT
-priv fn cane_soil(state: u16) -> bool {
+priv fn cane_soil(state: u32) -> bool {
     let name: str = reach_name(state)
     name == "minecraft:dirt" || name == "minecraft:grass_block" || name == "minecraft:podzol"
         || name == "minecraft:coarse_dirt" || name == "minecraft:mycelium" || name == "minecraft:rooted_dirt"
@@ -58,7 +58,7 @@ priv fn cane_soil(state: u16) -> bool {
 /// @derived net/minecraft/world/level/block/SugarCaneBlock.canSurvive
 priv fn cane_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool {
     let under: mc_world.BlockPos = step(pos, 0u64)
-    let soil: u16 = peek(host, dim, under)
+    let soil: u32 = peek(host, dim, under)
     if reach_kind(soil) == REACH_CANE { return true }
     if !cane_soil(soil) { return false }
     for side in 2u64..6u64 {
@@ -82,13 +82,13 @@ priv fn stem_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool 
 }
 
 /// @derived net/minecraft/world/level/block/ChorusPlantBlock.canSurvive
-priv fn chorus_base(state: u16) -> bool {
+priv fn chorus_base(state: u32) -> bool {
     reach_kind(state) == REACH_CHORUS_PLANT || reach_name(state) == "minecraft:end_stone"
 }
 
 /// @derived net/minecraft/world/level/block/ChorusPlantBlock.canSurvive
 priv fn chorus_plant_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool {
-    let below: u16 = peek(host, dim, step(pos, 0u64))
+    let below: u32 = peek(host, dim, step(pos, 0u64))
     let boxed: bool = !mc_world.is_air_state(peek(host, dim, step(pos, 1u64))) && !mc_world.is_air_state(below)
     for side in 2u64..6u64 {
         let beside: mc_world.BlockPos = step(pos, side)
@@ -101,33 +101,33 @@ priv fn chorus_plant_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) 
 
 /// @derived net/minecraft/world/level/block/ChorusFlowerBlock.canSurvive
 priv fn chorus_flower_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool {
-    let below: u16 = peek(host, dim, step(pos, 0u64))
+    let below: u32 = peek(host, dim, step(pos, 0u64))
     if chorus_base(below) { return true }
     if !mc_world.is_air_state(below) { return false }
     let stems: u64 = 0u64
     for side in 2u64..6u64 {
-        let beside: u16 = peek(host, dim, step(pos, side))
+        let beside: u32 = peek(host, dim, step(pos, side))
         if reach_kind(beside) == REACH_CHORUS_PLANT { stems += 1u64 } else if !mc_world.is_air_state(beside) { return false }
     }
     stems == 1u64
 }
 
 /// @derived net/minecraft/world/level/block/ChorusPlantBlock.getStateWithConnections
-priv fn chorus_connections(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> u16 {
+priv fn chorus_connections(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> u32 {
     let names: [str; 6] = ["down", "up", "north", "south", "west", "east"]
-    let out: u16 = state
+    let out: u32 = state
     for side in 0u64..6u64 {
-        let other: u16 = peek(host, dim, step(pos, side))
+        let other: u32 = peek(host, dim, step(pos, side))
         let kind: u8 = reach_kind(other)
         let joins: bool = kind == REACH_CHORUS_PLANT || kind == REACH_CHORUS_FLOWER
             || side == 0u64 && reach_name(other) == "minecraft:end_stone"
-        out = worldgen.state_with_prop_1211(out, names[side], if joins { "true" } else { "false" })
+        out = mc_world.state_with_prop(out, names[side], if joins { "true" } else { "false" })
     }
     out
 }
 
 /// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isPointedDripstoneWithDirection
-priv fn drips(state: u16, way: str) -> bool { reach_kind(state) == REACH_DRIPSTONE && reach_prop(state, "vertical_direction") == way }
+priv fn drips(state: u32, way: str) -> bool { reach_kind(state) == REACH_DRIPSTONE && reach_prop(state, "vertical_direction") == way }
 
 /// The side a dripstone with this tip hangs from or stands on.
 ///
@@ -137,7 +137,7 @@ priv fn dripstone_root(way: str) -> u64 { if way == "up" { 0u64 } else { 1u64 } 
 /// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isValidPointedDripstonePlacement
 priv fn dripstone_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, way: str) -> bool {
     let root: u64 = dripstone_root(way)
-    let other: u16 = peek(host, dim, step(pos, root))
+    let other: u32 = peek(host, dim, step(pos, root))
     sturdy(host, other, root ^ 1u64) || drips(other, way)
 }
 
@@ -145,7 +145,7 @@ priv fn dripstone_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, way
 priv fn drip_thickness(host: WorldHost, dim: u8, pos: mc_world.BlockPos, way: str, merge: bool) -> str {
     let tip: u64 = dripstone_root(way) ^ 1u64
     let back: str = if way == "up" { "down" } else { "up" }
-    let ahead: u16 = peek(host, dim, step(pos, tip))
+    let ahead: u32 = peek(host, dim, step(pos, tip))
     if drips(ahead, back) { return if !merge && reach_prop(ahead, "thickness") != "tip_merge" { "tip" } else { "tip_merge" } }
     if !drips(ahead, way) { return "tip" }
     let theirs: str = reach_prop(ahead, "thickness")
@@ -157,7 +157,7 @@ priv fn drip_thickness(host: WorldHost, dim: u8, pos: mc_world.BlockPos, way: st
 ///
 /// @derived net/minecraft/world/level/block/ScaffoldingBlock.getDistance
 priv fn scaffold_distance(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u64 {
-    let below: u16 = peek(host, dim, step(pos, 0u64))
+    let below: u32 = peek(host, dim, step(pos, 0u64))
     let best: u64 = 7u64
     if reach_kind(below) == REACH_SCAFFOLDING {
         best = std.num.parse_u64(reach_prop(below, "distance")) catch { std.Malformed { .. } => 7u64, std.Overflow { .. } => 7u64 }
@@ -165,7 +165,7 @@ priv fn scaffold_distance(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u
         return 0u64
     }
     for side in 2u64..6u64 {
-        let other: u16 = peek(host, dim, step(pos, side))
+        let other: u32 = peek(host, dim, step(pos, side))
         if reach_kind(other) != REACH_SCAFFOLDING { continue }
         let theirs: u64 = std.num.parse_u64(reach_prop(other, "distance")) catch { std.Malformed { .. } => 7u64, std.Overflow { .. } => 7u64 }
         best = std.num.min(best, theirs + 1u64)
@@ -174,19 +174,19 @@ priv fn scaffold_distance(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u
 }
 
 /// @derived net/minecraft/world/level/block/ScaffoldingBlock.getStateForPlacement
-priv fn scaffold_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, distance: u64) -> u16 {
+priv fn scaffold_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, distance: u64) -> u32 {
     let bottom: bool = distance > 0u64 && reach_kind(peek(host, dim, step(pos, 0u64))) != REACH_SCAFFOLDING
-    let far: u16 = worldgen.state_with_prop_1211(state, "distance", "$distance")
-    worldgen.state_with_prop_1211(far, "bottom", if bottom { "true" } else { "false" })
+    let far: u32 = mc_world.state_with_prop(state, "distance", "$distance")
+    mc_world.state_with_prop(far, "bottom", if bottom { "true" } else { "false" })
 }
 
 /// Scaffolding measures how far it is from what holds it: too far, it falls apart, and what was
 /// always too far falls.
 ///
 /// @derived net/minecraft/world/level/block/ScaffoldingBlock.tick
-pub fn settle_scaffolding(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn settle_scaffolding(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let far: u64 = scaffold_distance(host, DIM_OVERWORLD, pos)
-    let next: u16 = scaffold_form(host, DIM_OVERWORLD, pos, state, far)
+    let next: u32 = scaffold_form(host, DIM_OVERWORLD, pos, state, far)
     if far == 7u64 {
         if reach_prop(state, "distance") == "7" { let_fall(mut host, pos, next) } else { break_block(mut host, pos, next, true) }
     } else if next != state {
@@ -200,7 +200,7 @@ pub fn settle_scaffolding(mut host: WorldHost, pos: mc_world.BlockPos, state: u1
 pub fn drop_stalactite(mut host: WorldHost, pos: mc_world.BlockPos) {
     let at: mc_world.BlockPos = pos
     loop {
-        let state: u16 = get_block_or_air(host, at)
+        let state: u32 = get_block_or_air(host, at)
         if !drips(state, "down") { return }
         let_fall(mut host, at, state)
         let thick: str = reach_prop(state, "thickness")
@@ -212,7 +212,7 @@ pub fn drop_stalactite(mut host: WorldHost, pos: mc_world.BlockPos) {
 /// Whether `state` can stay at `pos`, for the blocks above; `.None` for every other block.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
-pub fn reach_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> Option<bool> {
+pub fn reach_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> Option<bool> {
     let kind: u8 = reach_kind(state)
     if kind == REACH_NONE { return .None }
     .Some(if kind == REACH_CANE {
@@ -233,16 +233,16 @@ pub fn reach_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u
 /// What one of these blocks becomes when a neighbour changes; `.None` while it stays as it is.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
-pub fn reach_update(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> Option<u16> {
+pub fn reach_update(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> Option<u32> {
     let .Some(stays) = reach_survives(host, dim, pos, state) else { return .None }
     let kind: u8 = reach_kind(state)
-    let next: u16 = if !stays {
+    let next: u32 = if !stays {
         if reach_prop(state, "waterlogged") == "true" { mc_world.WATER_STATE } else { mc_world.AIR_STATE }
     } else if kind == REACH_CHORUS_PLANT {
         chorus_connections(host, dim, pos, state)
     } else if kind == REACH_DRIPSTONE {
         let way: str = reach_prop(state, "vertical_direction")
-        worldgen.state_with_prop_1211(state, "thickness", drip_thickness(host, dim, pos, way, reach_prop(state, "thickness") == "tip_merge"))
+        mc_world.state_with_prop(state, "thickness", drip_thickness(host, dim, pos, way, reach_prop(state, "thickness") == "tip_merge"))
     } else if kind == REACH_SCAFFOLDING {
         scaffold_form(host, dim, pos, state, scaffold_distance(host, dim, pos))
     } else {
@@ -259,7 +259,7 @@ pub fn reach_blocks(host: WorldHost, dim: u8, pos: mc_world.BlockPos, item: i32,
     let names: [str; 5] = ["sugar_cane", "chorus_plant", "chorus_flower", "pointed_dripstone", "scaffolding"]
     for i in 0u64..5u64 {
         if parse_item_name_1211(names[i]) is .Some(id) && id == item {
-            let state: u16 = worldgen.block_default_state_1211("minecraft:${names[i]}") ?? mc_world.AIR_STATE
+            let state: u32 = mc_world.block_default_state("minecraft:${names[i]}") ?? mc_world.AIR_STATE
             return .Some([PlacedBlock { dx: 0i32, dy: 0i32, dz: 0i32, state: reach_form(host, dim, pos, state, pitch) }])
         }
     }
@@ -267,7 +267,7 @@ pub fn reach_blocks(host: WorldHost, dim: u8, pos: mc_world.BlockPos, item: i32,
 }
 
 /// @derived net/minecraft/world/level/block/PointedDripstoneBlock.getStateForPlacement
-priv fn reach_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, pitch: f32) -> u16 {
+priv fn reach_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, pitch: f32) -> u32 {
     let kind: u8 = reach_kind(state)
     if kind == REACH_CHORUS_PLANT { return chorus_connections(host, dim, pos, state) }
     if kind == REACH_SCAFFOLDING { return scaffold_form(host, dim, pos, state, scaffold_distance(host, dim, pos)) }
@@ -276,8 +276,8 @@ priv fn reach_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16,
     // that one has nothing to hold it.
     let wanted: str = if pitch < 0.0 { "down" } else { "up" }
     let way: str = if dripstone_survives(host, dim, pos, wanted) { wanted } else if wanted == "up" { "down" } else { "up" }
-    let turned: u16 = worldgen.state_with_prop_1211(state, "vertical_direction", way)
-    worldgen.state_with_prop_1211(turned, "thickness", drip_thickness(host, dim, pos, way, true))
+    let turned: u32 = mc_world.state_with_prop(state, "vertical_direction", way)
+    mc_world.state_with_prop(turned, "thickness", drip_thickness(host, dim, pos, way, true))
 }
 
 /// Scaffolding used on scaffolding goes on the end of it: up, or the way the player faces when
@@ -291,7 +291,7 @@ pub fn scaffold_end(host: WorldHost, dim: u8, from: mc_world.BlockPos, face: i32
     let at: mc_world.BlockPos = step(from, way)
     let along: u64 = 0u64
     while along < 7u64 && at.y < 320i32 {
-        let state: u16 = peek(host, dim, at)
+        let state: u32 = peek(host, dim, at)
         if reach_kind(state) != REACH_SCAFFOLDING {
             return if is_replaceable_state(state) { .Some(at) } else { .None }
         }

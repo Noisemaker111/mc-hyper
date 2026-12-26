@@ -23,10 +23,13 @@ public abstract class PlayerBase implements Player {
         this.entity = entity;
         // Asked at login, before the server has written this player's file.
         playedBefore = OfflineBase.data(id).exists();
+        lastPlayed = OfflineBase.data(id).lastModified();
     }
 
     private final boolean playedBefore;
+    private final long lastPlayed;
     public boolean hasPlayedBefore() { return playedBefore; }
+    public long getLastPlayed() { return lastPlayed; }
     /** The {@code BukkitValues} the server held when the player joined; they are gone from it once they leave. */
     byte[] stored;
     /** The scoreboard shown when it is not the main one. */
@@ -122,10 +125,22 @@ public abstract class PlayerBase implements Player {
     public Server getServer() { return Bukkit.getServer(); }
     public boolean isOnline() { return true; }
     public Player getPlayer() { return this; }
-    public void sendMessage(String message) { Log.send(name, message); }
-    public void sendMessage(String... messages) { for (String m : messages) Log.send(name, m); }
-    public void sendMessage(UUID sender, String message) { Log.send(name, message); }
+    public void sendMessage(String message) {
+        // CraftPlayer.sendRawMessage: the text's colour codes become components, a message a line.
+        for (net.minecraft.network.chat.Component line : org.bukkit.craftbukkit.util.CraftChatMessage.fromString(message)) {
+            system(line);
+        }
+    }
+    public void sendMessage(String... messages) { for (String m : messages) sendMessage(m); }
+    public void sendMessage(UUID sender, String message) { sendMessage(message); }
     public void sendMessage(UUID sender, String... messages) { sendMessage(messages); }
+    /** CraftPlayer.sendMessage: an Adventure message goes out as it was built. */
+    @Override public void sendMessage(net.kyori.adventure.identity.Identity from, Component message, net.kyori.adventure.audience.MessageType type) {
+        system(Packets.vanilla(message));
+    }
+    private void system(net.minecraft.network.chat.Component line) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundSystemChatPacket(line, false));
+    }
 
     public org.bukkit.inventory.PlayerInventory getInventory() { return Menus.inventory(this); }
     public org.bukkit.inventory.InventoryView openInventory(org.bukkit.inventory.Inventory inventory) { return Menus.open(this, inventory); }
@@ -229,10 +244,10 @@ public abstract class PlayerBase implements Player {
 
     private final Player.Spigot spigot = new Player.Spigot() {
         @Override public void sendMessage(net.md_5.bungee.api.chat.BaseComponent component) {
-            PlayerBase.this.sendMessage(component.toLegacyText());
+            sendMessage(new net.md_5.bungee.api.chat.BaseComponent[] {component});
         }
         @Override public void sendMessage(net.md_5.bungee.api.chat.BaseComponent... components) {
-            PlayerBase.this.sendMessage(net.md_5.bungee.api.chat.BaseComponent.toLegacyText(components));
+            system(org.bukkit.craftbukkit.util.CraftChatMessage.fromJSON(net.md_5.bungee.chat.ComponentSerializer.toString(components)));
         }
         @Override public void sendMessage(net.md_5.bungee.api.ChatMessageType where, net.md_5.bungee.api.chat.BaseComponent... components) {
             if (where == net.md_5.bungee.api.ChatMessageType.ACTION_BAR) sendActionBar(components);
@@ -243,8 +258,27 @@ public abstract class PlayerBase implements Player {
 
     // ---- where the player is -------------------------------------------------------------
 
+    private org.bukkit.craftbukkit.attribute.CraftAttributeMap attributes;
+    /** Stock's player attributes in Paper's own classes. What a plugin changes is read back, not yet played. */
+    public org.bukkit.attribute.AttributeInstance getAttribute(org.bukkit.attribute.Attribute attribute) {
+        if (attributes == null) {
+            attributes = new org.bukkit.craftbukkit.attribute.CraftAttributeMap(new net.minecraft.world.entity.ai.attributes.AttributeMap(
+                    net.minecraft.world.entity.player.Player.createAttributes().build()));
+        }
+        Log.once("a plugin's changes to player attributes are kept for plugins but not applied to play");
+        return attributes.getAttribute(attribute);
+    }
+    public boolean isSprinting() { return Bridge.ask(Bridge.PLAYER, entity, 21, 0, 0, 0) != 0; }
+    public boolean isGliding() { return Bridge.ask(Bridge.PLAYER, entity, 22, 0, 0, 0) != 0; }
+    public boolean isSwimming() { return Bridge.ask(Bridge.PLAYER, entity, 23, 0, 0, 0) != 0; }
     public boolean isSneaking() { return Bridge.ask(Bridge.PLAYER, entity, 8, 0, 0, 0) != 0; }
     public double getEyeHeight() { return isSneaking() ? 1.27 : 1.62; }
+    public double getEyeHeight(boolean ignorePose) { return ignorePose ? 1.62 : getEyeHeight(); }
+    public org.bukkit.util.BoundingBox getBoundingBox() {
+        Location at = getLocation();
+        double tall = isGliding() || isSwimming() ? 0.6 : isSneaking() ? 1.5 : 1.8;
+        return new org.bukkit.util.BoundingBox(at.getX() - 0.3, at.getY(), at.getZ() - 0.3, at.getX() + 0.3, at.getY() + tall, at.getZ() + 0.3);
+    }
     public Location getEyeLocation() { return getLocation().add(0, getEyeHeight(), 0); }
 
     public boolean teleport(Location to) {
@@ -279,7 +313,13 @@ public abstract class PlayerBase implements Player {
     }
 
     public boolean isOp() { return Log.ops.contains(name); }
-    public void setOp(boolean value) { throw Log.missing("Player.setOp"); }
+    public void setOp(boolean value) {
+        if (value == isOp()) return;
+        if (value) Log.ops.add(name);
+        else Log.ops.remove(name);
+        recalculatePermissions();
+        act("op " + (value ? 1 : 0));
+    }
 
     // ---- kicking, game mode, commands --------------------------------------------------
 
@@ -554,4 +594,122 @@ public abstract class PlayerBase implements Player {
 
     /** The server does not keep connections' addresses, so plugins see none. */
     public java.net.InetSocketAddress getAddress() { return null; }
+
+
+    public boolean teleport(org.bukkit.entity.Entity to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        return teleport(to.getLocation(), cause);
+    }
+    public boolean teleport(Location to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+            io.papermc.paper.entity.TeleportFlag... flags) {
+        return teleport(to, cause);
+    }
+    /** Wear on a stack this player uses: Unbreaking spares it as for tools and armour, and it breaks when spent. */
+    @SuppressWarnings("deprecation")
+    public org.bukkit.inventory.ItemStack damageItemStack(org.bukkit.inventory.ItemStack stack, int amount) {
+        Menus.refresh(this);
+        int most = stack == null ? 0 : stack.getType().getMaxDurability();
+        if (most == 0 || amount <= 0 || creative()) return stack;
+        if (!(stack.getItemMeta() instanceof org.bukkit.inventory.meta.Damageable meta) || meta.isUnbreakable()) return stack;
+        int unbreaking = stack.getEnchantmentLevel(org.bukkit.enchantments.Enchantment.UNBREAKING);
+        String name = stack.getType().name();
+        boolean armour = name.endsWith("_HELMET") || name.endsWith("_CHESTPLATE") || name.endsWith("_LEGGINGS") || name.endsWith("_BOOTS");
+        var random = java.util.concurrent.ThreadLocalRandom.current();
+        int lost = 0;
+        for (int i = 0; i < amount; i++) {
+            if (unbreaking == 0 || (armour && random.nextFloat() < 0.6f) || random.nextInt(unbreaking + 1) == 0) lost++;
+        }
+        var event = new org.bukkit.event.player.PlayerItemDamageEvent(this, stack, lost, amount);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled() || event.getDamage() <= 0) return stack;
+        int now = meta.getDamage() + event.getDamage();
+        if (now < most) {
+            meta.setDamage(now);
+            stack.setItemMeta(meta);
+        } else {
+            Bukkit.getPluginManager().callEvent(new org.bukkit.event.player.PlayerItemBreakEvent(this, stack));
+            meta.setDamage(0);
+            stack.setItemMeta(meta);
+            stack.setAmount(stack.getAmount() - 1);
+        }
+        return stack;
+    }
+
+    // The server counts nothing itself yet, so a stats file holds what plugins added and reading one stays refused.
+    public void incrementStatistic(org.bukkit.Statistic what) { incrementStatistic(what, 1); }
+    public void incrementStatistic(org.bukkit.Statistic what, int by) { count(org.bukkit.craftbukkit.CraftStatistic.getNMSStatistic(what), by); }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.Material of) { incrementStatistic(what, of, 1); }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.Material of, int by) {
+        count(org.bukkit.craftbukkit.CraftStatistic.getMaterialStatistic(what, of), by);
+    }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.entity.EntityType of) { incrementStatistic(what, of, 1); }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.entity.EntityType of, int by) {
+        count(org.bukkit.craftbukkit.CraftStatistic.getEntityStatistic(what, of), by);
+    }
+
+    /** Adds to {@code stats/<uuid>.json} in the world's folder, as Minecraft writes it. */
+    @SuppressWarnings("unchecked")
+    private <T> void count(net.minecraft.stats.Stat<T> stat, int by) {
+        if (by <= 0) throw new IllegalArgumentException("Amount must be greater than 0");
+        Log.once("Player statistics hold only what plugins add; the server does not count play yet");
+        String type = net.minecraft.core.registries.BuiltInRegistries.STAT_TYPE.getKey(stat.getType()).toString();
+        String value = stat.getType().getRegistry().getKey(stat.getValue()).toString();
+        var file = new java.io.File(getWorld().getWorldFolder(), "stats/" + getUniqueId() + ".json").toPath();
+        try {
+            var all = java.nio.file.Files.exists(file)
+                    ? com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(file)).getAsJsonObject()
+                    : new com.google.gson.JsonObject();
+            if (!all.has("stats")) all.add("stats", new com.google.gson.JsonObject());
+            var stats = all.getAsJsonObject("stats");
+            if (!stats.has(type)) stats.add(type, new com.google.gson.JsonObject());
+            var counts = stats.getAsJsonObject(type);
+            counts.addProperty(value, (counts.has(value) ? counts.get(value).getAsInt() : 0) + by);
+            all.addProperty("DataVersion", net.minecraft.SharedConstants.getCurrentVersion().getDataVersion().getVersion());
+            java.nio.file.Files.createDirectories(file.getParent());
+            java.nio.file.Files.writeString(file, all.toString());
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    public void setRotation(float yaw, float pitch) {
+        Location at = getLocation();
+        at.setYaw(yaw);
+        at.setPitch(pitch);
+        move(at);
+    }
+    public boolean canSee(org.bukkit.entity.Entity other) { return true; }
+
+    private Component customName;
+    public Component customName() { return customName; }
+    public void customName(Component name) { customName = name; }
+    public String getCustomName() {
+        return customName == null ? null : net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().serialize(customName);
+    }
+    public void setCustomName(String name) {
+        if (name != null && name.length() > 256) name = name.substring(0, 256);
+        customName = name == null || name.isEmpty() ? null : net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(name);
+    }
+
+    @SuppressWarnings("deprecation")
+    public void sendTitle(com.destroystokyo.paper.Title title) {
+        titleTimes(title.getFadeIn(), title.getStay(), title.getFadeOut());
+        if (title.getSubtitle() != null) sendTitlePart(net.kyori.adventure.title.TitlePart.SUBTITLE, component(title.getSubtitle()));
+        sendTitlePart(net.kyori.adventure.title.TitlePart.TITLE, component(title.getTitle()));
+    }
+    public void setPlayerListHeaderFooter(net.md_5.bungee.api.chat.BaseComponent[] header, net.md_5.bungee.api.chat.BaseComponent[] footer) {
+        sendPlayerListHeaderAndFooter(header == null ? Component.empty() : component(header), footer == null ? Component.empty() : component(footer));
+    }
+    public void setPlayerListHeaderFooter(net.md_5.bungee.api.chat.BaseComponent header, net.md_5.bungee.api.chat.BaseComponent footer) {
+        setPlayerListHeaderFooter(header == null ? null : new net.md_5.bungee.api.chat.BaseComponent[] {header},
+                footer == null ? null : new net.md_5.bungee.api.chat.BaseComponent[] {footer});
+    }
+    private static Component component(net.md_5.bungee.api.chat.BaseComponent[] parts) {
+        return net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson()
+                .deserialize(net.md_5.bungee.chat.ComponentSerializer.toString(parts));
+    }
+
+    public void playEffect(Location at, org.bukkit.Effect effect, int data) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(effect.getId(),
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), data, false));
+    }
 }

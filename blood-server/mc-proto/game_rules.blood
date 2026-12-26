@@ -15,7 +15,7 @@ pub struct GameRules {
     /// Stock's flat generator, for which the client draws no darkness below the horizon.
     pub flat: bool
     /// The flat preset's blocks, one per height from the bottom of the world.
-    pub layers: Vec<u16>
+    pub layers: Vec<u32>
     /// What `server.properties` lets be in the world at all: animals, villagers and traders, and new monsters.
     pub animals: bool = true
     pub npcs: bool = true
@@ -62,12 +62,12 @@ pub fn GameRules.load(world_dir: str) -> GameRules needs { std.sys.Fs } {
 }
 
 /// @derived net/minecraft/world/level/levelgen/flat/FlatLevelGeneratorSettings.CODEC
-priv fn read_flat_layers(settings: anvil.NbtCompound, mut out: Vec<u16>) {
+priv fn read_flat_layers(settings: anvil.NbtCompound, mut out: Vec<u32>) {
     let .Some(i) = settings.find_index("layers") else { return }
     let .List { list } = settings.entries[i].tag else { return }
     for k in 0u64..list.items.len() {
         let .Compound { compound } = list.items[k] else { continue }
-        let state: u16 = mc_world.vanilla_block_name_to_state_id(mc_world.compound_str_or(compound, "block", "")) ?? mc_world.AIR_STATE
+        let state: u32 = mc_world.vanilla_block_name_to_state_id(mc_world.compound_str_or(compound, "block", "")) ?? mc_world.AIR_STATE
         let height: i64 = pd_int(compound, "height") ?? 0i64
         for _ in 0i64..height {
             if out.len() >= 384u64 { return }
@@ -79,7 +79,7 @@ priv fn read_flat_layers(settings: anvil.NbtCompound, mut out: Vec<u16>) {
 /// A chunk of a superflat world that no file holds.
 ///
 /// @derived net/minecraft/world/level/levelgen/FlatLevelSource.fillFromNoise
-priv fn flat_chunk(cp: mc_world.ChunkPos, layers: [u16]) -> mc_world.Chunk {
+priv fn flat_chunk(cp: mc_world.ChunkPos, layers: [u32]) -> mc_world.Chunk {
     let chunk = mc_world.Chunk.new_empty(cp)
     for i in 0u64..layers.len() {
         if layers[i] == mc_world.AIR_STATE { continue }

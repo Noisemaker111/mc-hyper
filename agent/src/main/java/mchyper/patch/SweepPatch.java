@@ -5,7 +5,6 @@ package mchyper.patch;
 import java.util.*;
 import java.util.concurrent.Callable;
 import mchyper.bridge.Sweeps;
-import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
@@ -49,8 +48,8 @@ public final class SweepPatch extends FamilyPatch implements Opcodes {
             for (String one : SHAPES.get(name).split(";(?=[a-zA-Z]+ \\()")) {
                 if (one.isEmpty()) continue;
                 List<String> p = Arrays.asList(one.split(" "));
-                String is = ShapeHash.ofMethod(in, p.get(0), p.get(1));
-                if (!p.subList(2, p.size()).contains(is)) throw new Exception(p.get(0) + " is not the code the sweep was ported from (" + is + ")");
+                String why = Hooks.pinned(loader, in, name, p.get(0), p.get(1), p.subList(2, p.size()));
+                if (!why.isEmpty()) throw new Exception(why);
             }
             ClassNode c = Hooks.node(in);
             if ((c.version & 0xffff) < V9) throw new Exception("before Java 9");

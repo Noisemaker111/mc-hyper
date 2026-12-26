@@ -13,7 +13,7 @@ priv fn unsafe_read_slot(obj_ref: u32, offset: i64, heap: JvmHeap) -> Option<Jvm
     match heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
         .Instance { idx: ii } => {
             let slot = ((offset / 8i64) - 1i64).to_u64()
-            let fields = heap.instances.view_of()[ii.to_u64()].fields.view_of()
+            let fields = heap.fields_of(ii.to_u64())
             if slot < fields.len() { .Some(fields[slot]) } else { .None }
         }
         .RefArray { idx: ai } => {
@@ -103,9 +103,9 @@ priv fn unsafe_write_slot(obj_ref: u32, offset: i64, val: JvmVal, mut heap: JvmH
     match heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
         .Instance { idx: ii } => {
             let slot = ((offset / 8i64) - 1i64).to_u64()
-            let ln = heap.instances.view_of()[ii.to_u64()].fields.len()
+            let ln = heap.fields_of(ii.to_u64()).len()
             if slot < ln {
-                heap.instances[ii.to_u64()].fields[slot] = val
+                heap.set_field(ii.to_u64(), slot, val)
                 return true
             }
             false
@@ -672,7 +672,7 @@ priv fn heap_read_path_str(heap: JvmHeap, rid: u32) -> str fails { JvmError } {
         .PathObj { idx: pidx } => heap.paths.view_of()[pidx.to_u64()].clone()
         .StringObj { idx: sidx } => heap.strings.view_of()[sidx.to_u64()].clone()
         .Instance { idx: iidx } => {
-            let fields = heap.instances.view_of()[iidx.to_u64()].fields.view_of()
+            let fields = heap.fields_of(iidx.to_u64())
             if !fields.is_empty() {
                 if fields[0u64] is .Ref { id: sr } && sr != 0u32 {
                     return heap_read_string(heap, sr)?

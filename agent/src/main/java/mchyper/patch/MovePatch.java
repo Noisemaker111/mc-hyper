@@ -54,11 +54,17 @@ public final class MovePatch extends FamilyPatch implements Opcodes {
                 String[] p = one.split(" ");
                 String is = ShapeHash.ofMethod(in, p[0], p[1]);
                 if (!p[2].equals(is) && name.endsWith("$BlockStateBase")) {
+                    String unread = Hooks.reached(in, c, p[0], p[1]);
                     Moves.asks = true;
+                    Moves.once = unread.isEmpty();
                     Moves.proved(name, must);
-                    return new ZipSwap.Result(in, "a mod answers for block shapes: every cube Blood uses is asked of the game again");
+                    return new ZipSwap.Result(in, "a mod answers for block shapes: the game is asked again about " + (unread.isEmpty() ? "each kind of block Blood uses" : "every block Blood uses; not read: " + unread));
                 }
-                if (!p[2].equals(is)) throw new Exception(p[0] + " is not the code the kernel was ported from (" + is + ")");
+                if (p[2].equals(is)) continue;
+                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
+                if (name.equals(GETTER)) Moves.players = true;
+                else Moves.asks = true;
             }
             String how = null;
             if (name.equals(ENTITY)) how = entity(c);

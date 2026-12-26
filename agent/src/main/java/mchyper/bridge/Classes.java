@@ -8,8 +8,8 @@ import java.nio.charset.Charset;
 public final class Classes {
     private Classes() {}
 
-    /** Names zlib; may hold a tracking sweep; may flatten riders; may search biomes; may write a field it does not declare. */
-    public static final int ZIP = 2, SWEEP = 4, RIDERS = 8, CLIMATE = 16, WRITES = 32;
+    /** Names zlib; may hold a tracking sweep; may flatten riders; may search biomes; may write a field it does not declare; makes a rule (a Predicate); uses a stream. */
+    public static final int ZIP = 2, SWEEP = 4, RIDERS = 8, CLIMATE = 16, WRITES = 32, RULES = 64, STREAMS = 128;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final ThreadLocal<ByteBuffer> SPARE = new ThreadLocal<ByteBuffer>();
 

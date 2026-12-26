@@ -31,6 +31,7 @@ public final class Game {
 
     public static String boot() {
         try {
+            Host.noRemapper();
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
             ResourceManager files = new MultiPackResourceManager(PackType.SERVER_DATA,
@@ -57,6 +58,8 @@ public final class Game {
             bind(BuiltInRegistries.FLUID, files);
             bind(BuiltInRegistries.ENTITY_TYPE, files);
             bind(BuiltInRegistries.GAME_EVENT, files);
+            // Paper's table of old and new names, which it reads before the first plugin class.
+            Class.forName("io.papermc.paper.pluginremap.reflect.ReflectionRemapper");
             booted = true;
             return "";
         } catch (Throwable t) {

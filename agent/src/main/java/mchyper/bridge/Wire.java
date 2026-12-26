@@ -32,7 +32,7 @@ public final class Wire {
 
     /** Run by the patched unpacker's class initialiser: defines the batch classes in its package and loader. */
     public static boolean define(MethodHandles.Lookup in) {
-        String why = GameClasses.define(in, "HyperWireDone", "HyperWire");
+        String why = GameClasses.all(in, "HyperWireDone", "HyperWire");
         if (why != null) refuse(why);
         return why == null;
     }

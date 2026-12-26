@@ -54,10 +54,13 @@ pub struct Piece {
     pub spawner_in: Option<i64>
     /// Whether it was moved to the ground it stands on yet.
     pub grounded: bool
+    /// A turn of a fortress that has no chest, and what the broken end of a bridge is drawn by.
+    pub no_chest: bool
+    pub seed: i32
 }
 
 /// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.<init>
-fn Piece.new(kind: u8, box: Box, way: u64) -> Piece { Piece { kind, box, way, depth: 0, rails: false, spiders: false, spawner_in: .None, grounded: false } }
+fn Piece.new(kind: u8, box: Box, way: u64) -> Piece { Piece { kind, box, way, depth: 0, rails: false, spiders: false, spawner_in: .None, grounded: false, no_chest: false, seed: 0 } }
 
 /// How a hand-built piece turns its blocks to go its way.
 ///
@@ -108,7 +111,9 @@ pub fn Start.lift(mut s: Start, by: i32) {
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/Structure.isValidBiome
 pub fn Land.welcomes(mut l: Land, which: u64, x: i32, y: i32, z: i32) -> bool {
-    (STRUCTURE_BIOMES[which] >> l.climate.at_block(x, y, z).to_u32()) & 1u64 == 1u64
+    if STRUCTURE_WORLDS[which] != l.world { return false }
+    let biome: u8 = if l.world == NETHER { l.nether[0].biome_at(x >> 2, z >> 2) } else if l.world == END { l.end[0].biome_at(x >> 4, z >> 4) } else { l.climate.at_block(x, y, z) }
+    (STRUCTURE_BIOMES[which] >> biome.to_u32()) & 1u64 == 1u64
 }
 
 /// The first free height over a column of ground and water, before surface and caves.
@@ -118,9 +123,15 @@ pub fn Land.base_height(mut l: Land, x: i32, z: i32) -> i32 {
     let at: u64 = (((x >> 4) & 31) * 32 + ((z >> 4) & 31)).to_i64().to_u64()
     let key = chunk_key(x >> 4, z >> 4)
     if l.height_keys[at] != key {
-        l.ground.fill(mut l.climate, x >> 4, z >> 4)
+        l.stand_in(x >> 4, z >> 4)
         l.height_keys[at] = key
-        for i in 0u64..256u64 { l.known_heights[at * 256u64 + i] = l.ground.heights[i] }
+        for i in 0u64..256u64 {
+            l.known_heights[at * 256u64 + i] = if l.world == OVERWORLD { l.ground.heights[i] } else {
+                let y: i32 = 127
+                while y >= 0 && l.bare((x >> 4) * 16 + (i & 15u64).to_i64().to_i32(), y, (z >> 4) * 16 + (i >> 4u32).to_i64().to_i32()) == 0u16 { y -= 1 }
+                y + 1
+            }
+        }
     }
     l.known_heights[at * 256u64 + column_of(x, z)]
 }
@@ -163,7 +174,7 @@ priv fn turn_of(x: i32, z: i32) -> u64 {
 /// @derived net/minecraft/world/level/levelgen/structure/StructureStart.placeInChunk
 @overflow(wrap)
 fn Land.raise(mut l: Land, step: u64, seed: i64) {
-    let here = Box { x0: l.cx * 16, y0: -63, z0: l.cz * 16, x1: l.cx * 16 + 15, y1: 319, z1: l.cz * 16 + 15 }
+    let here = Box { x0: l.cx * 16, y0: l.low + 1, z0: l.cz * 16, x1: l.cx * 16 + 15, y1: l.high, z1: l.cz * 16 + 15 }
     let near: Vec<u64> = []
     for i in 0u64..l.starts.len() {
         let s = l.starts[i]
@@ -188,7 +199,7 @@ fn Land.raise(mut l: Land, step: u64, seed: i64) {
             let .Some(i) = table[32u64 - back] else { continue }
             for p in 0u64..l.starts[i].pieces.len() {
                 if !l.starts[i].pieces[p].box.meets(here) { continue }
-                if STRUCTURE_KINDS[which] == SHAFT { l.shaft_piece(i, p) } else if STRUCTURE_KINDS[which] == JOINED { l.joined_piece(i, p, here) } else if STRUCTURE_KINDS[which] < IGLOO { l.single_piece(i) } else { l.cast_piece(i, p, here) }
+                if STRUCTURE_KINDS[which] == SHAFT { l.shaft_piece(i, p) } else if STRUCTURE_KINDS[which] == JOINED { l.joined_piece(i, p, here) } else if STRUCTURE_KINDS[which] == FORT { l.fort_piece(i, p) } else if STRUCTURE_KINDS[which] < IGLOO { l.single_piece(i) } else { l.cast_piece(i, p, here) }
             }
             if STRUCTURE_KINDS[which] == PYRAMID { l.fill_cellar(i) }
         }
@@ -199,7 +210,7 @@ fn Land.raise(mut l: Land, step: u64, seed: i64) {
 ///
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.getWritableArea
 @inline(always)
-fn Land.own(l: Land, at: (i32, i32, i32)) -> bool { at.0 >> 4 == l.cx && at.2 >> 4 == l.cz && at.1 >= -63 && at.1 <= 319 }
+fn Land.own(l: Land, at: (i32, i32, i32)) -> bool { at.0 >> 4 == l.cx && at.2 >> 4 == l.cz && at.1 > l.low && at.1 <= l.high }
 
 /// A place of a piece, which counts from its own corner and along its own way, in the world.
 ///

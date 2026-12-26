@@ -22,6 +22,7 @@ public final class HyperNear implements Nears.Watch {
     private static final class Mask {
         final ByteBuffer bits;
         final long at;
+        boolean any;
         Mask(int kinds) { bits = Moves.room(Math.max(1, (kinds + 63) / 64) * 8); at = Moves.address(bits); }
     }
 
@@ -31,7 +32,8 @@ public final class HyperNear implements Nears.Watch {
     private final IdentityHashMap<Object, Seat> seats = new IdentityHashMap<>();
     private final IdentityHashMap<Class<?>, Integer> kindOf = new IdentityHashMap<>();
     private final ArrayList<Class<?>> kinds = new ArrayList<>();
-    private final IdentityHashMap<Class<?>, Mask> masks = new IdentityHashMap<>();
+    /** By class, or by HyperKinds. */
+    private final IdentityHashMap<Object, Mask> masks = new IdentityHashMap<>();
     private int slots = 1024, filled, blocks = 256, taken;
     private int[] free = new int[64];
     private int frees;
@@ -71,11 +73,17 @@ public final class HyperNear implements Nears.Watch {
         if (dead || Thread.currentThread() != owner) { Nears.PART.fallback(); return false; }
         int x0 = at(b.minX - 2), y0 = at(b.minY - 4), z0 = at(b.minZ - 2), x1 = at(b.maxX + 2), y1 = at(b.maxY), z1 = at(b.maxZ + 2);
         if ((x1 - (long) x0 + 1) * (y1 - (long) y0 + 1) > WIDE || (x1 - (long) x0 + 1) * (y1 - (long) y0 + 1) * (z1 - (long) z0 + 1) > WIDE) { Nears.PART.fallback(); return false; }
+        boolean check = Nears.PART.sample();
         long want = 0, words = 0;
         if (type != null) {
             Class<?> c = type.getBaseClass();
             if (!Entity.class.isAssignableFrom(c)) { Nears.PART.fallback(); return false; }
-            if (c != Entity.class) { Mask m = mask(c); want = m.at; words = m.bits.capacity() / 8; }
+            if (c != Entity.class) {
+                Mask m = mask(type instanceof HyperKinds ? type : c);
+                if (!m.any && !check) return true; // nothing of the kind has been here
+                want = m.at;
+                words = m.bits.capacity() / 8;
+            }
         }
         int n = (int) NearNative.find(keysAt, slots, firstsAt, slots, headsAt, blocks * 2L, boxesAt, blocks * 96L, kindAt, (long) blocks * ROWS, want, words, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, x0, y0, z0, x1, y1, z1, outAt, (long) blocks * ROWS) - 1;
         if (n < 0) { Nears.PART.fallback(); return false; }
@@ -85,7 +93,7 @@ public final class HyperNear implements Nears.Watch {
             Entity e = entities[out.getInt(i * 4)];
             if (type == null || type.tryCast(e) != null) found[end++] = e;
         }
-        if (Nears.PART.sample() && !same(type, b, from, end)) { dead = true; return false; }
+        if (check && !same(type, b, from, end)) { dead = true; return false; }
         top = end;
         try {
             for (int i = from; i < end; i++) if (to.accept(type == null ? found[i] : type.tryCast(found[i])).shouldAbort()) break;
@@ -109,12 +117,15 @@ public final class HyperNear implements Nears.Watch {
         return same;
     }
 
-    private Mask mask(Class<?> c) {
-        Mask m = masks.get(c);
+    private Mask mask(Object of) {
+        Mask m = masks.get(of);
         if (m != null) return m;
         m = new Mask(kinds.size());
-        for (int i = 0; i < kinds.size(); i++) if (c.isAssignableFrom(kinds.get(i))) m.bits.putLong(i / 64 * 8, m.bits.getLong(i / 64 * 8) | 1L << i);
-        masks.put(c, m);
+        for (int i = 0; i < kinds.size(); i++) if (of instanceof HyperKinds ? ((HyperKinds) of).takes(kinds.get(i)) : ((Class<?>) of).isAssignableFrom(kinds.get(i))) {
+            m.bits.putLong(i / 64 * 8, m.bits.getLong(i / 64 * 8) | 1L << i);
+            m.any = true;
+        }
+        masks.put(of, m);
         return m;
     }
 

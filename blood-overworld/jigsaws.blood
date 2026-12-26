@@ -1,5 +1,5 @@
 /// Structures put together from pools of pieces, each joined to the last by its jigsaw blocks: villages, outposts, ancient cities,
-/// trail ruins and trial chambers. Tables: `oracle/JigsawTables.java`.
+/// trail ruins, trial chambers and bastions. Tables: `oracle/JigsawTables.java`.
 namespace overworld
 
 /// The kind of such a structure, as in `STRUCTURE_KINDS`.
@@ -117,10 +117,10 @@ priv fn turn_place(turn: worldgen.StructureRotation) -> u64 {
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.getSettings
 /// @derived net/minecraft/world/level/levelgen/structure/pools/LegacySinglePoolElement.getSettings
-priv fn part_setting(part: u64, turn: worldgen.StructureRotation, box: Box, soaks: bool) -> Setting {
+priv fn part_setting(part: u64, turn: worldgen.StructureRotation, box: Box, soaks: bool, foot: i32) -> Setting {
     let k: u64 = part * 5u64
     let own = PARTS[k + 4u64]
-    Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box, steps: PARTS[k + 3u64].to_i64().to_u64(), how: if PARTS[k] == 2 { 8u8 } else { 7u8 }, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: if own < 0 { soaks } else { own == 1 }, falls: !is_rigid(part) }
+    Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box, steps: PARTS[k + 3u64].to_i64().to_u64(), how: if PARTS[k] == 2 { 8u8 } else { 7u8 }, wear: 1.0f32, look: Look { stand: 0, cold: false }, foot, soaks: if own < 0 { soaks } else { own == 1 }, falls: !is_rigid(part) }
 }
 
 /// The template of a piece, read, with its jigsaw blocks.
@@ -177,7 +177,7 @@ priv fn Land.part_box(mut l: Land, part: u64, at: (i32, i32, i32), turn: worldge
     }
     // A template the game does not have is one of no size, whose box reaches back a block.
     let size: (i32, i32, i32) = if l.part_template(part) is .Some(t) { l.templates[t].size } else { (0i32, 0i32, 0i32) }
-    let b = part_setting(part, turn, point, true).room(at, size)
+    let b = part_setting(part, turn, point, true, 0).room(at, size)
     .Some(if size.1 == 0 { b.between(at.1 - 1, at.1) } else { b })
 }
 
@@ -210,7 +210,7 @@ priv fn Land.joints_of(mut l: Land, part: u64, at: (i32, i32, i32), turn: worldg
     if l.part_template(part) is .None { return out }
     let own: u64 = PARTS[k + 2u64].to_i64().to_u64()
     let ways = TURNED_WAYS[turn_place(turn)]
-    let s = part_setting(part, turn, Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, true)
+    let s = part_setting(part, turn, Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, true, 0)
     for i in 0u64..l.joints.of[own].len() {
         let j = l.joints.of[own][i]
         let p = s.turned(j.at)
@@ -332,7 +332,7 @@ fn Land.lay_joined(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     if !l.welcomes(which, mx, my, mz) { return .None }
     let s = Start { which, cx, cz, box, pieces: [Piece.new(0u8, box, 2u64)], doors: [], casts: [], placed: [Placed { part, at: base, turn, ground: 1 }], seams: [] }
     let reach = JIGSAWS[k + 7u64]
-    let all = Box { x0: mx - reach, y0: std.num.max(my - reach, -64 + JIGSAWS[k + 8u64]), z0: mz - reach, x1: mx + reach, y1: std.num.min(my + reach + 1, 320 - JIGSAWS[k + 9u64]) - 1, z1: mz + reach }
+    let all = Box { x0: mx - reach, y0: std.num.max(my - reach, l.low + JIGSAWS[k + 8u64]), z0: mz - reach, x1: mx + reach, y1: std.num.min(my + reach + 1, l.high + 1 - JIGSAWS[k + 9u64]) - 1, z1: mz + reach }
     let rooms: Vec<Room> = [Room { box: all, taken: [box] }]
     // Those to build on, each with the room it is in, how deep it is and its haste: the hastiest first, else in their order.
     let next: Vec<(u64, u64, i32, i32)> = [(0u64, 0u64, 0i32, 0i32)]
@@ -453,11 +453,11 @@ fn Land.joined_piece(mut l: Land, start: u64, piece: u64, here: Box) {
     let p = l.starts[start].placed[piece]
     let row: u64 = 0u64
     while JIGSAWS[row * 12u64] != l.starts[start].which.cast_signed().to_i32() { row += 1u64 }
-    l.put_part(p.part, p.at, p.turn, here, JIGSAWS[row * 12u64 + 10u64] == 1)
+    l.put_part(p.part, p.at, p.turn, here, JIGSAWS[row * 12u64 + 10u64] == 1, l.starts[start].pieces[0u64].box.y0)
 }
 
 /// @derived net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement.place
-priv fn Land.put_part(mut l: Land, part: u64, at: (i32, i32, i32), turn: worldgen.StructureRotation, here: Box, soaks: bool) {
+priv fn Land.put_part(mut l: Land, part: u64, at: (i32, i32, i32), turn: worldgen.StructureRotation, here: Box, soaks: bool, foot: i32) {
     let k: u64 = part * 5u64
     let kind = PARTS[k]
     let first: u64 = PARTS[k + 2u64].to_i64().to_u64()
@@ -466,12 +466,12 @@ priv fn Land.put_part(mut l: Land, part: u64, at: (i32, i32, i32), turn: worldge
         return
     }
     if kind == 3 {
-        for i in first..first + PARTS[k + 3u64].to_i64().to_u64() { l.put_part(PART_LISTS[i].to_i64().to_u64(), at, turn, here, soaks) }
+        for i in first..first + PARTS[k + 3u64].to_i64().to_u64() { l.put_part(PART_LISTS[i].to_i64().to_u64(), at, turn, here, soaks, foot) }
         return
     }
     if kind == 0 { return }
     let .Some(t) = l.part_template(part) else { return }
-    l.put_template(t, at, part_setting(part, turn, here, soaks))
+    l.put_template(t, at, part_setting(part, turn, here, soaks, foot))
 }
 
 // ---- what happens to a piece's blocks ----
@@ -516,7 +516,7 @@ fn Land.worn(l: Land, which: u64, s: Setting, low: i32, mut c: Laid) -> bool {
                 let r = place_random(c.at)
                 if r.next_float() > std.f32.from_bits(WEAR[at + 2u64].cast_unsigned()) { return false }
             }
-        } else if kind == 1 { let _ = l.ruled(at + 1u64, mut c) } else if kind == 2 && among(l.block(c.at.0, c.at.1, c.at.2), at + 2u64) { return false }
+        } else if kind == 1 { let _ = l.ruled(at + 1u64, s.foot, mut c) } else if kind == 2 && among(l.block(c.at.0, c.at.1, c.at.2), at + 2u64) { return false }
         at += w_at(at)
     }
     if s.falls { c.at.1 = l.height(SURFACE_BEFORE, c.at.0, c.at.2) - 1 + low }
@@ -528,7 +528,8 @@ fn Land.worn(l: Land, which: u64, s: Setting, low: i32, mut c: Laid) -> bool {
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/RuleProcessor.processBlock
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/ProcessorRule.test
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/rule/blockentity/AppendLoot.apply
-priv fn Land.ruled(l: Land, rules: u64, mut c: Laid) -> bool {
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/AxisAlignedLinearPosTest.test
+priv fn Land.ruled(l: Land, rules: u64, foot: i32, mut c: Laid) -> bool {
     let r = place_random(c.at)
     let here = l.block(c.at.0, c.at.1, c.at.2)
     let at: u64 = rules + 2u64
@@ -537,6 +538,17 @@ priv fn Land.ruled(l: Land, rules: u64, mut c: Laid) -> bool {
         let holds: bool = among(c.state, at + 2u64) && (WEAR[at + 1u64] == -1 || r.next_float() < std.f32.from_bits(WEAR[at + 1u64].cast_unsigned()))
         if holds && among(here, there + 1u64) && (WEAR[there] == -1 || r.next_float() < std.f32.from_bits(WEAR[there].cast_unsigned())) {
             let out: u64 = there + 2u64 + w_at(there + 1u64) * 2u64
+            if out + 2u64 < at + w_at(at) {
+                // The likelier the further it is over the foot of the structure, or under it.
+                let far: f32 = (std.i32.abs(c.at.1 - foot) - WEAR[out + 4u64]).to_f32() / (WEAR[out + 5u64] - WEAR[out + 4u64]).to_f32()
+                let least = std.f32.from_bits(WEAR[out + 2u64].cast_unsigned())
+                let most = std.f32.from_bits(WEAR[out + 3u64].cast_unsigned())
+                let odds: f32 = if far < 0.0f32 { least } else if far > 1.0f32 { most } else { least + far * (most - least) }
+                if r.next_float() > odds {
+                    at += w_at(at)
+                    continue
+                }
+            }
             c.state = w_at(out).to_u16()
             if WEAR[out + 1u64] >= 0 {
                 c.loot = .Some(w_at(out + 1u64))
@@ -564,7 +576,7 @@ fn is_capped(steps: u64) -> bool {
 /// Changes so many of a piece's blocks by the rules that are for a few of them, here and there.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/CappedProcessor.finalizeProcessing
-fn Land.change_few(l: Land, mut laid: Vec<Laid>, at: (i32, i32, i32), steps: u64) {
+fn Land.change_few(l: Land, mut laid: Vec<Laid>, at: (i32, i32, i32), steps: u64, foot: i32) {
     let step: u64 = steps + 1u64
     for _ in 0u64..w_at(steps) {
         if WEAR[step + 1u64] == 3 && laid.len() > 0u64 {
@@ -576,7 +588,7 @@ fn Land.change_few(l: Land, mut laid: Vec<Laid>, at: (i32, i32, i32), steps: u64
             for i in 0u64..order.len() {
                 if left == 0 { break }
                 let c = laid[order[i]]
-                if !l.ruled(step + 3u64, mut c) { continue }
+                if !l.ruled(step + 3u64, foot, mut c) { continue }
                 laid[order[i]] = c
                 left -= 1
             }

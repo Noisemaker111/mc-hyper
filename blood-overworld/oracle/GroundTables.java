@@ -30,11 +30,13 @@ public final class GroundTables {
 
     static int id(BlockState s) { return Block.getId(s); }
 
+    /** The lowest and highest block of the world whose heights are read. */
+    static int low = -64, high = 319;
     static int y(Object anchor) {
         return switch (anchor.getClass().getSimpleName()) {
             case "Absolute" -> (Integer) get(anchor, "y");
-            case "AboveBottom" -> -64 + (Integer) get(anchor, "offset");
-            case "BelowTop" -> 319 - (Integer) get(anchor, "offset");
+            case "AboveBottom" -> low + (Integer) get(anchor, "offset");
+            case "BelowTop" -> high - (Integer) get(anchor, "offset");
             default -> throw new IllegalStateException(anchor.toString());
         };
     }

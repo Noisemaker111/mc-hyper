@@ -19,24 +19,24 @@ test "BlockPalette promotes SingleValue -> Indirect(4..8) -> Direct(15) and comp
 
     // Fill 17 distinct states (indices 0..16 + AIR = 17 entries) -> Indirect 5-bit (342 longs)
     for i in 1u64..17u64 {
-        let _ = p.set(i, (100u64 + i).to_u16())
+        let _ = p.set(i, (100u64 + i).to_u32())
     }
     assert p.mode is .Indirect
     assert p.bits_per_entry == 5u8
     assert p.data.len() == packed_long_count(5u8)
     for i in 1u64..17u64 {
-        assert p.get(i) == (100u64 + i).to_u16()
+        assert p.get(i) == (100u64 + i).to_u32()
     }
 
     // Push past 256 unique states -> Direct 15-bit (1024 longs)
     for i in 17u64..300u64 {
-        let _ = p.set(i, (200u64 + i).to_u16())
+        let _ = p.set(i, (200u64 + i).to_u32())
     }
     assert p.mode is .Direct
     assert p.bits_per_entry == DIRECT_BITS
     assert p.data.len() == packed_long_count(DIRECT_BITS)
     assert p.get(0u64) == STONE_STATE
-    assert p.get(299u64) == 499u16
+    assert p.get(299u64) == 499u32
     assert p.get(4095u64) == AIR_STATE
 
     // Overwrite all non-air entries back to STONE_STATE and compact -> SingleValue
@@ -87,8 +87,8 @@ test "16x384x16 Chunk get/set tracks negative Y, non_air_count, dirty_mesh, and 
     assert c.dirty_section_mask() == 0u32
 
     // Wire section encoding for MC 1.21.1 Chunk Data packet is non-empty and deterministic
-    let wire1 = c.encode_wire_data()
-    let wire2 = c.encode_wire_data()
+    let wire1 = c.encode_wire_data(DIRECT_BITS)
+    let wire2 = c.encode_wire_data(DIRECT_BITS)
     assert wire1.len() > 24u64 * 8u64
     assert wire1 == wire2
 }
@@ -100,7 +100,7 @@ test "Anvil .mca Zlib + 1.21.1 NBT round-trip preserves every block across Singl
         let lx: u8 = (i & 15u64).to_u8()
         let lz: u8 = ((i >> 4u64) & 15u64).to_u8()
         let ly: i32 = 96i32 + (i >> 8u64).to_i32()
-        let _ = c.set_block(lx, ly, lz, (500u64 + i).to_u16())?
+        let _ = c.set_block(lx, ly, lz, (500u64 + i).to_u32())?
     }
     assert c.sections[10].blocks.mode is .Direct
     assert c.sections[23].blocks.mode is .SingleValue
@@ -123,7 +123,7 @@ test "Anvil .mca Zlib + 1.21.1 NBT round-trip preserves every block across Singl
         let lx: u8 = (i & 15u64).to_u8()
         let lz: u8 = ((i >> 4u64) & 15u64).to_u8()
         let ly: i32 = 96i32 + (i >> 8u64).to_i32()
-        assert decoded.get_block(lx, ly, lz)? == (500u64 + i).to_u16()
+        assert decoded.get_block(lx, ly, lz)? == (500u64 + i).to_u32()
     }
     assert decoded.get_block(8u8, 300i32, 8u8)? == AIR_STATE
 
@@ -149,8 +149,8 @@ test "Vanilla 1.21.1 block state table round-trips all key blocks and unknown mo
     assert vanilla_block_name_to_state_id("minecraft:cave_air") == .Some(CAVE_AIR_STATE)
     assert vanilla_block_name_to_state_id("minecraft:deepslate") == .Some(DEEPSLATE_1211_STATE)
 
-    assert vanilla_state_id_to_block_name(GRASS_BLOCK_STATE) == .Some("minecraft:grass_block")
-    assert vanilla_state_id_to_block_name(DEEPSLATE_1211_STATE) == .Some("minecraft:deepslate")
+    assert vanilla_state_id_to_block_name(GRASS_BLOCK_STATE.to_u16()) == .Some("minecraft:grass_block")
+    assert vanilla_state_id_to_block_name(DEEPSLATE_1211_STATE.to_u16()) == .Some("minecraft:deepslate")
     assert block_name_to_wire_state_1211("mekanism:metallurgic_infuser") == STONE_STATE
     assert wire_state_to_block_name_1211(OAK_PLANKS_STATE) == "minecraft:oak_planks"
 }
@@ -213,21 +213,22 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     assert decoded_wg.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
 
     // 2. Nether (DIM-1) 16-section chunk + nether_portal axis=z property round-trip
-    let n_chunk = generate_nether_chunk(ChunkPos { x: 0i32, z: 0i32 }, 42u64)
+    let nland = FarGenEngine.new(42i64, overworld.NETHER, "")
+    let (n_chunk, _) = nland.generate_chunk(ChunkPos { x: 0i32, z: 0i32 })
     assert n_chunk.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
     assert n_chunk.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
     let _ = n_chunk.set_block(4u8, 64i32, 4u8, NETHER_PORTAL_Z_STATE)?
-    let n_wire = n_chunk.encode_wire_data_range(4u64, 16u64)
+    let n_wire = n_chunk.encode_wire_data_range(DIRECT_BITS, 4u64, 16u64)
     assert n_wire.len() > 16u64 * 8u64
     let n_root = chunk_to_anvil_nbt_for_dim(n_chunk, 0i32, 255i32, 4u64, 16u64, 10i64, ModBlocks {})
     let n_encoded = anvil.encode_nbt(n_root)
     let n_reloaded = chunk_from_anvil_bytes(n_encoded.view_of(), ModBlocks {})?
     assert n_reloaded.get_block(4u8, 64i32, 4u8)? == NETHER_PORTAL_Z_STATE
 
-    // 3. The End (DIM1) 16-section chunk + obsidian platform at (100, 48, 0) + end_portal_frame eye=true
-    let e_chunk = generate_end_chunk(ChunkPos { x: 6i32, z: 0i32 }, 42u64)
-    assert e_chunk.get_block(4u8, 48i32, 0u8)? == OBSIDIAN_1211_STATE // x=100 -> local x=4
-    let eye_state: u16 = end_portal_frame_with_eye(END_PORTAL_FRAME_DEFAULT_STATE, true)
+    // 3. The End (DIM1) 16-section chunk + end_portal_frame eye=true
+    let eland = FarGenEngine.new(42i64, overworld.END, "")
+    let (e_chunk, _) = eland.generate_chunk(ChunkPos { x: 6i32, z: 0i32 })
+    let eye_state: u32 = end_portal_frame_with_eye(END_PORTAL_FRAME_DEFAULT_STATE, true)
     assert end_portal_frame_has_eye(eye_state)
     let _ = e_chunk.set_block(4u8, 49i32, 0u8, eye_state)?
     let e_root = chunk_to_anvil_nbt_for_dim(e_chunk, 0i32, 255i32, 4u64, 16u64, 10i64, ModBlocks {})
@@ -237,7 +238,7 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
 
 test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and zero-alloc random tick sampling" {
     // 1. blood-worldgen Phase 2 Nether engine produces pre-lit 5-biome 1.21.1 Nether chunks
-    let neng = NetherGenEngine.new(42i64)
+    let neng = FarGenEngine.new(42i64, overworld.NETHER, "")
     let (n_chunk, n_nbt) = neng.generate_chunk(ChunkPos { x: 2i32, z: -3i32 })
     assert neng.chunks_generated == 1u64
     assert n_chunk.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
@@ -370,22 +371,26 @@ test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and
 
 test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-trip" {
     // 1. blood-worldgen Phase 3 EndGenEngine generates central obsidian pillars + end stone + Anvil NBT
-    let eeng = EndGenEngine.new(42i64)
+    let eeng = FarGenEngine.new(42i64, overworld.END, "")
     let (center_chunk, center_nbt) = eeng.generate_chunk(ChunkPos { x: 0i32, z: 0i32 })
     assert eeng.chunks_generated == 1u64
     assert center_chunk.non_air_count() > 5_000u64
     assert center_nbt.len() > 256u64
     let center_dec = chunk_from_anvil_bytes(center_nbt.view_of(), ModBlocks {})?
     assert center_dec.pos == ChunkPos { x: 0i32, z: 0i32 }
-    assert center_dec.get_block(0u8, 62i32, 0u8)? == BEDROCK_1211_STATE
+    assert center_dec.get_block(0u8, 50i32, 0u8)? == END_STONE_1211_STATE
 
-    // Verify pillar chunk contains real obsidian from EndNoiseRouter
-    let px: i32 = eeng.router.pillar_x[0]
-    let pz: i32 = eeng.router.pillar_z[0]
+    // A pillar stands where the seed puts it, and its crystal is kept for the save
+    let spike = overworld.spikes_of(42i64)[0]
+    let (px, pz): (i32, i32) = (spike.x, spike.z)
     let pcx: i32 = floor_div_16(px)
     let pcz: i32 = floor_div_16(pz)
     let (pillar_chunk, _) = eeng.generate_chunk(ChunkPos { x: pcx, z: pcz })
     assert pillar_chunk.get_block(floor_mod_16(px), 65i32, floor_mod_16(pz))? == OBSIDIAN_1211_STATE
+    let crystals = decode_entities_chunk_nbt(eeng.placed_entities.view_of())?
+    assert crystals.len() == 1u64 && crystals[0].entity_id_str == "minecraft:end_crystal" && crystals[0].y == (spike.height + 1i32).to_f64()
+    let broken: Vec<(f64, f64, f64)> = [(crystals[0].x, crystals[0].y, crystals[0].z)]
+    assert decode_entities_chunk_nbt(without_entities(eeng.placed_entities.view_of(), "minecraft:end_crystal", broken.view_of()).view_of())?.is_empty()
 
     // Verify outer island chunk past 1000-block void gap generates cleanly
     let (outer_chunk, outer_nbt) = eeng.generate_chunk(ChunkPos { x: 70i32, z: 0i32 })
@@ -488,8 +493,12 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
     assert dec_bes[1].items.len() == 1u64 && dec_bes[1].items[0].count == 4
 
     let eng = OverworldGenEngine.new(42i64)
-    for kind in ["stronghold", "end_city", "woodland_mansion", "swamp_hut"] {
+    for kind in ["stronghold", "woodland_mansion", "swamp_hut"] {
         assert eng.locate_structure(kind, 0, 0).is_some()
     }
+    // A structure is looked for in its own world only.
+    assert eng.locate_structure("end_city", 0, 0).is_none() && eng.locate_structure("fortress", 0, 0).is_none()
+    let nether = FarGenEngine.new(42i64, overworld.NETHER, "")
+    assert nether.locate_structure("fortress", 0, 0).is_some() && nether.locate_structure("swamp_hut", 0, 0).is_none()
     assert eng.locate_biome("plains", 0, 64, 0).is_some()
 }

@@ -50,6 +50,8 @@ pub struct Setting {
     /// How much of a ruin is left, or how mossy a portal is.
     wear: f32
     look: Look
+    /// The foot of the whole structure, which some wear is measured from.
+    foot: i32
     /// Whether its blocks hold the water they come to be in.
     soaks: bool
     /// Whether each of its columns stands on the ground there.
@@ -80,7 +82,7 @@ struct Laid {
 /// The folders of templates that are used.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
-const FOLDERS: [str; 10] = ["fossil/", "igloo/", "shipwreck/", "underwater_ruin/", "ruined_portal/", "village/", "pillager_outpost/", "ancient_city/", "trail_ruins/", "trial_chambers/"]
+const FOLDERS: [str; 13] = ["fossil/", "igloo/", "shipwreck/", "underwater_ruin/", "ruined_portal/", "village/", "pillager_outpost/", "ancient_city/", "trail_ruins/", "trial_chambers/", "bastion/", "nether_fossils/", "end_city/"]
 
 /// Takes the templates out of a server jar.
 ///
@@ -364,7 +366,16 @@ priv fn Land.weathered(l: Land, s: Setting, from: u16, at: (i32, i32, i32)) -> O
     state = l.aged(state, s.wear, at)
     let here = l.block(at.0, at.1, at.2)
     if l.is(here, SET_KEPT) { return .None }
-    .Some(if here >= lava && here <= lava + 15u16 && !l.is(state, SET_FULL_SHAPE) { lava } else { state })
+    if here >= lava && here <= lava + 15u16 && !l.is(state, SET_FULL_SHAPE) { return .Some(lava) }
+    .Some(if s.look.stand == PORTAL_NETHER { blackened(state) } else { state })
+}
+
+/// What a block of a portal is in the Nether: blackstone for stone, chains for bars.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/BlackstoneReplaceProcessor.processBlock
+priv fn blackened(state: u16) -> u16 {
+    for i in 0u64..BLACKENED.len() / 2u64 { if BLACKENED[i * 2u64] == state { return BLACKENED[i * 2u64 + 1u64] } }
+    state
 }
 
 /// A block of stone after a long time: whole, cracked, mossy, or worn to stairs or a slab.
@@ -455,7 +466,7 @@ fn Land.put_template(mut l: Land, which: u64, at: (i32, i32, i32), s: Setting) {
         laid.push(Laid { at: to, state, data: c.data, loot: .None, seed: 0i64 })
     }
     if s.how == 3u8 || s.how == 4u8 { l.hide_five(mut laid, at, s.how == 3u8) }
-    if few { l.change_few(mut laid, at, s.steps) }
+    if few { l.change_few(mut laid, at, s.steps, s.foot) }
     let low: (i32, i32, i32) = (2147483647, 2147483647, 2147483647)
     let high: (i32, i32, i32) = (-2147483647, -2147483647, -2147483647)
     let ready: Vec<Laid> = []
@@ -623,7 +634,7 @@ pub fn Land.fossil(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
     }
     let cx: i32 = (x >> 4) * 16
     let cz: i32 = (z >> 4) * 16
-    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64), how: 0u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true, falls: false }
+    let s = Setting { turn, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: cx - 16, y0: -64, z0: cz - 16, x1: cx + 31, y1: 320, z1: cz + 31 }, steps: f_at(at + 3u64), how: 0u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, foot: 0, soaks: true, falls: false }
     let room = s.room(from, size)
     let open: i32 = 0
     for bx in [room.x0, room.x1] {

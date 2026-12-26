@@ -111,7 +111,9 @@ async function build(): Promise<string> {
   await $`${javac} --release 9 -nowarn -d ${gameStubs} ${javaFiles(join(agent, "src", "game-stubs"))}`.quiet();
   await $`${javac} --release 9 -encoding UTF-8 -nowarn -d ${game} -cp ${gameStubs}:${classes} ${javaFiles(join(agent, "src", "game"))}`.quiet();
   mkdirSync(join(resources, "mchyper", "game"), { recursive: true });
-  for (const f of new Bun.Glob("**/*.class").scanSync({ cwd: game })) copyFileSync(join(game, f), join(resources, "mchyper", "game", f.split("/").pop()!.replace(".class", ".bin")));
+  const beside = [...new Bun.Glob("**/*.class").scanSync({ cwd: game })].sort();
+  for (const f of beside) copyFileSync(join(game, f), join(resources, "mchyper", "game", f.split("/").pop()!.replace(".class", ".bin")));
+  writeFileSync(join(resources, "mchyper", "game", "index.txt"), beside.map((f) => f.split("/").pop()!.replace(".class", "\n")).join("")); // GameClasses defines a class with every one inside it
   await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${resources} ${lib.linux} ${lib.windows} ${asm} ${tree}`;
   await dropin(jar);
   return jar;
@@ -195,7 +197,7 @@ async function families(java: string, game: string, jars: string[], classes: str
   const cp = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
   // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
   const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-  const neoforge = (name: string) => (["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PathFamily"].includes(name) && patched ? patched + ":" : "");
+  const neoforge = (name: string) => (["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PathFamily", "TickFamily", "BrainFamily"].includes(name) && patched ? patched + ":" : "");
   const names = readdirSync(join(agent, "bench")).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
     .filter((n) => !only.length || only.includes(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);

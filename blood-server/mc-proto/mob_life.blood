@@ -173,6 +173,40 @@ priv const FIRST_TICK_TOLD_AT: u32 = 2u32
 /// @derived net/minecraft/world/entity/animal/allay/Allay.defineSynchedData
 pub const ALLAY_READY_SINCE: i32 = 4671
 
+/// The data version of 1.19, whose spawner told to spawn nothing sets its wait again at once; before it tried a pig, and since 1.21.5 it waits first.
+///
+/// @derived net/minecraft/world/level/BaseSpawner.serverTick
+priv const EMPTY_SPAWNER_SINCE: i32 = 3105
+
+/// @derived net/minecraft/world/level/BaseSpawner.broadcastEvent
+priv const EVENT_SPAWNER_WAITS: u8 = 1u8
+
+/// A spawner runs only with a player within sixteen blocks.
+///
+/// @derived net/minecraft/world/level/BaseSpawner.isNearPlayer
+priv fn spawner_wakes(slots: Vec<SessionSlot>, x: f64, y: f64, z: f64) -> bool {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
+        let (dx, dy, dz): (f64, f64, f64) = (slots[i].conn.x - x, slots[i].conn.y - y, slots[i].conn.z - z)
+        if dx * dx + dy * dy + dz * dz < 256.0 { return true }
+    }
+    false
+}
+
+/// What a thing that is not alive tells on its first tick: a spawner sets its wait, fangs snap and a rocket bursts.
+///
+/// @derived net/minecraft/world/level/BaseSpawner.delay
+/// @derived net/minecraft/world/entity/projectile/EvokerFangs.tick
+/// @derived net/minecraft/world/entity/projectile/FireworkRocketEntity.explode
+priv fn lifeless_event(kind: str) -> Option<u8> {
+    match kind {
+        "spawner_minecart" => .Some(EVENT_SPAWNER_WAITS),
+        "evoker_fangs" => .Some(4u8),
+        "firework_rocket" => .Some(17u8),
+        _ => .None,
+    }
+}
+
 /// What some kinds change of themselves on their first tick: an allay may have a double, a bat lets go
 /// of the ceiling, and a fireball burns.
 ///
@@ -227,6 +261,12 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         if mv.lived[mi] == FIRST_TICK_TOLD_AT { tell_first_tick(mut slots, mi, eid, mc_tick.mob_kind_name(kind), host.begun_in) }
         if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
+            if mv.lived[mi] == FIRST_TICK_TOLD_AT && lifeless_event(mc_tick.mob_kind_name(kind)) is .Some(event) && (event != EVENT_SPAWNER_WAITS || host.begun_in >= EMPTY_SPAWNER_SINCE && host.begun_in < OWN_STARTS_SINCE && spawner_wakes(slots, mv.x[mi], mv.y[mi], mv.z[mi])) { send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, event).view_of()) }
+            // A summoned rocket has no flight in it.
+            if mc_tick.mob_kind_name(kind) == "firework_rocket" && mv.lived[mi] > FIRST_TICK_TOLD_AT {
+                remove_mob_at(mut slots, mut host, mi)
+                continue
+            }
             // A bolt and a set of fangs are over by themselves; a spawner given nothing to leave is done at once.
             if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" || mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }
             continue
@@ -247,7 +287,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let starts: bool = raised == 1u16
         mv.raised[mi] = raised
         mv.aggressive[mi] = if up { 1u8 } else { 0u8 }
-        let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT
+        let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT && host.begun_in >= VERSIONED_SINCE
         if told && kind < mc_tick.MOB_KIND_OTHERS {
             let speed = mob_attributes_packet(eid, kind, host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
@@ -278,7 +318,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
         return
     }
-    let ground: u16 = mob_block(host, x, y - 0.2, z)
+    let ground: u32 = mob_block(host, x, y - 0.2, z)
     if mc_world.is_air_state(ground) { return }
     let (name, loud, pitch) = step_sound(ground)
     play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud * 0.15f32, pitch, 0)
@@ -306,7 +346,7 @@ pub fn step_player_feet(mut slots: Vec<SessionSlot>, host: WorldHost) {
         let y: f64 = slots[i].conn.y
         let dim: u8 = slots[i].conn.dimension
         let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) }
-        let ground: u16 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
+        let ground: u32 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
         if mc_world.is_air_state(ground) { continue }
         let (name, loud, pitch) = step_sound(ground)
         let own: i32 = slots[i].conn.entity_id

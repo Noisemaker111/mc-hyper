@@ -92,8 +92,13 @@ priv fn Land.set_drawn(l: Land, set: u64, cx: i32, cz: i32) -> bool {
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.createStructures
 fn Land.begin_structures(mut l: Land, cx: i32, cz: i32) {
     for set in 0u64..SET_ODDS.len() {
-        // A set is of one kind, of this world, but for the portals of another.
-        if STRUCTURE_KINDS[SET_MEMBERS[SET_FIRST[set] * 2u64].to_i64().to_u64()] == 0u64 || !l.set_begins(set, cx, cz) { continue }
+        // A set is of one kind, and of one world but for the portals.
+        let ours = false
+        for m in SET_FIRST[set]..SET_FIRST[set + 1u64] {
+            let w: u64 = SET_MEMBERS[m * 2u64].to_i64().to_u64()
+            if STRUCTURE_KINDS[w] != 0u64 && STRUCTURE_WORLDS[w] == l.world { ours = true }
+        }
+        if !ours || !l.set_begins(set, cx, cz) { continue }
         l.begin_set(set, cx, cz)
     }
 }
@@ -140,6 +145,7 @@ priv fn Land.begin_set(mut l: Land, set: u64, cx: i32, cz: i32) {
 /// @derived net/minecraft/world/level/chunk/ChunkGenerator.getNearestGeneratedStructure
 /// @derived net/minecraft/world/level/levelgen/structure/placement/StructurePlacement.getLocatePos
 pub fn Land.nearest(mut l: Land, which: u64, any: bool, cx: i32, cz: i32, reach: i32) -> Option<(i32, i32)> {
+    if STRUCTURE_WORLDS[which] != l.world { return .None }
     let set: u64 = for i in 0u64..SET_ODDS.len() {
         let has = false
         for m in SET_FIRST[i]..SET_FIRST[i + 1u64] { if SET_MEMBERS[m * 2u64] == which.cast_signed().to_i32() { has = true } }
@@ -169,15 +175,35 @@ pub fn Land.nearest(mut l: Land, which: u64, any: bool, cx: i32, cz: i32, reach:
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/Structure.generate
 priv fn Land.lay(mut l: Land, which: i32, cx: i32, cz: i32) -> Option<Start> {
-    if which < 0 { return .None }
     let w: u64 = which.to_i64().to_u64()
-    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else if STRUCTURE_KINDS[w] < IGLOO { l.lay_single(w, cx, cz) } else if STRUCTURE_KINDS[w] == JOINED { l.lay_joined(w, cx, cz) } else { l.lay_cast(w, cx, cz) }
+    if STRUCTURE_WORLDS[w] != l.world { return .None }
+    if STRUCTURE_KINDS[w] == SHAFT { l.lay_shaft(w, cx, cz) } else if STRUCTURE_KINDS[w] < IGLOO { l.lay_single(w, cx, cz) } else if STRUCTURE_KINDS[w] == JOINED { l.lay_joined(w, cx, cz) } else if STRUCTURE_KINDS[w] == FORT { l.lay_fort(w, cx, cz) } else { l.lay_cast(w, cx, cz) }
 }
 
 /// Has the bare ground of a chunk at hand, for what reads its blocks: `base_height` may know a height without it.
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.getBaseColumn
-fn Land.stand_in(mut l: Land, cx: i32, cz: i32) { if !l.ground.bare || l.ground.cx != cx || l.ground.cz != cz { l.ground.fill(mut l.climate, cx, cz) } }
+fn Land.stand_in(mut l: Land, cx: i32, cz: i32) {
+    if l.world == OVERWORLD {
+        if !l.ground.bare || l.ground.cx != cx || l.ground.cz != cz { l.ground.fill(mut l.climate, cx, cz) }
+        return
+    }
+    if l.bare_of == chunk_key(cx, cz) { return }
+    if l.world == NETHER { l.nether[0].fill(cx, cz, []) } else { l.end[0].fill(cx, cz) }
+    l.bare_of = chunk_key(cx, cz)
+}
+
+/// A block of the ground as it is before surface, caves and all that is put there.
+///
+/// @derived net/minecraft/world/level/NoiseColumn.getBlock
+fn Land.bare(mut l: Land, x: i32, y: i32, z: i32) -> u16 {
+    if y < l.low || y > (if l.world == OVERWORLD { l.high } else { 127 }) { return 0u16 }
+    l.stand_in(x >> 4, z >> 4)
+    let at = column_of(x, z)
+    if l.world == OVERWORLD { return l.ground.blocks[block_place(at, y)] }
+    let place: u64 = y.to_i64().to_u64() * 256u64 + at
+    if l.world == NETHER { l.nether[0].blocks[place] } else { l.end[0].blocks[place] }
+}
 
 /// The highest block of a column of ground before surface and caves: of its water too, or only of what blocks the way.
 ///
@@ -186,7 +212,7 @@ fn Land.occupied(mut l: Land, x: i32, z: i32, floor: bool) -> i32 {
     let y: i32 = l.base_height(x, z) - 1
     if !floor { return y }
     l.stand_in(x >> 4, z >> 4)
-    top_of(l.ground.blocks, l.kinds, FLOOR, column_of(x, z), y) - 1
+    top_of(l.ground.blocks, l.kinds, FLOOR, column_of(x, z), y, -64) - 1
 }
 
 /// @derived net/minecraft/world/level/levelgen/structure/Structure.getLowestY

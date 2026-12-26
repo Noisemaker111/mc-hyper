@@ -1,0 +1,36 @@
+/// The names Mixin gives instructions. It finds one by going over the constants of ASM's `Opcodes` by reflection, a
+/// hundred fields a time, and asks again for every instruction it describes: 34 million field reads in ATM10's start.
+/// Those constants never change, so each question is put to Mixin's own code once.
+namespace jvm
+
+const MIXIN_BYTECODE: str = "org/spongepowered/asm/util/Bytecode"
+priv const NAME_OPCODE: str = "getOpcodeName"
+priv const NAME_OPCODE_DESC: str = "(ILjava/lang/String;I)Ljava/lang/String;"
+
+/// Lets the VM answer for `Bytecode.getOpcodeName`, whose own code stays to be asked.
+/// @derived org/spongepowered/asm/util/Bytecode.getOpcodeName
+priv fn answer_opcode_names(mut vm: Vm, c: u64) {
+    // A later class of the same name may read other constants.
+    if vm.classes.view_of()[c].handle != vm.classes.view_of()[c].name { return }
+    let .Some(i) = vm.classes.view_of()[c].method_map.lookup("$NAME_OPCODE$NAME_OPCODE_DESC") else { return }
+    if !vm.classes.view_of()[c].methods.view_of()[i].has_code || (vm.classes.view_of()[c].methods.view_of()[i].access_flags & ACC_STATIC) == 0u16 { return }
+    keep_own_code(mut vm, c, i)
+    vm.classes[c].methods[i].access_flags = vm.classes.view_of()[c].methods.view_of()[i].access_flags | ACC_NATIVE
+    vm.classes[c].methods[i].has_code = false
+    vm.classes[c].methods[i].bytecode = []
+}
+
+/// @derived org/spongepowered/asm/util/Bytecode.getOpcodeName
+priv fn try_opcode_native(mut vm: Vm, class_id: u32, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != MIXIN_BYTECODE || name != NAME_OPCODE || args.len() != 3u64 { return .None }
+    let asked = "${jval_as_int(args[0u64])?} ${jval_as_int(args[2u64])?} ${heap_read_string(vm.state.heap, jval_as_ref(args[1u64])?)?}"
+    if vm.state.opcode_names.lookup(asked) is .Some(known) { return .Some(.Some(.Ref { id: known })) }
+    let .Some(own) = vm.classes.view_of()[class_id.to_u64()].method_map.lookup("$OWN_CODE$NAME_OPCODE$NAME_OPCODE_DESC") else { return .None }
+    for i in 0u64..3u64 { vm.state.locals_buf[base + i] = args[i] }
+    let said = exec_frame(mut vm, class_id, own, sp, base)?
+    if said is .Some(.Ref { id }) && id != 0u32 {
+        vm.pin(id)
+        vm.state.opcode_names.insert(asked, id)
+    }
+    .Some(said)
+}

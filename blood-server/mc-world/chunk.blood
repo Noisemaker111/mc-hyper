@@ -101,7 +101,7 @@ pub fn ChunkSection.new_air(section_y: i8) -> ChunkSection {
     }
 }
 
-pub fn ChunkSection.new_filled(section_y: i8, state_id: u16) -> ChunkSection {
+pub fn ChunkSection.new_filled(section_y: i8, state_id: u32) -> ChunkSection {
     let non_air: u16 = if is_air_state(state_id) { 0u16 } else { SECTION_VOLUME.to_u16() }
     ChunkSection {
         section_y,
@@ -113,7 +113,7 @@ pub fn ChunkSection.new_filled(section_y: i8, state_id: u16) -> ChunkSection {
     }
 }
 
-pub fn ChunkSection.from_states(section_y: i8, states: [u16]) -> ChunkSection requires states.len() == SECTION_VOLUME {
+pub fn ChunkSection.from_states(section_y: i8, states: [u32]) -> ChunkSection requires states.len() == SECTION_VOLUME {
     let non_air: u64 = 0u64
     for i in 0u64..SECTION_VOLUME {
         if !is_air_state(states[i]) {
@@ -136,16 +136,16 @@ pub fn ChunkSection.is_empty_air(s: ChunkSection) -> bool {
     s.non_air_count == 0u16
 }
 
-pub fn ChunkSection.get_block(s: ChunkSection, x: u8, y: u8, z: u8) -> u16 fails { WorldError } {
+pub fn ChunkSection.get_block(s: ChunkSection, x: u8, y: u8, z: u8) -> u32 fails { WorldError } {
     let idx: u64 = pack_local(x, y, z)?
     s.blocks.get(idx)
 }
 
 /// Sets the block state at local `(x, y, z)`, maintaining exact `non_air_count` and setting
 /// `dirty_mesh = true` whenever the state actually changes. Returns the previous state ID.
-pub fn ChunkSection.set_block(mut s: ChunkSection, x: u8, y: u8, z: u8, state_id: u16) -> u16 fails { WorldError } {
+pub fn ChunkSection.set_block(mut s: ChunkSection, x: u8, y: u8, z: u8, state_id: u32) -> u32 fails { WorldError } {
     let idx: u64 = pack_local(x, y, z)?
-    let old: u16 = s.blocks.set(idx, state_id)
+    let old: u32 = s.blocks.set(idx, state_id)
     if old != state_id {
         let was_air: bool = is_air_state(old)
         let now_air: bool = is_air_state(state_id)
@@ -167,9 +167,9 @@ pub fn ChunkSection.clear_dirty_mesh(mut s: ChunkSection) {
 /// - `i16_be` `non_air_count`
 /// - `PalettedContainer` block states
 /// - `PalettedContainer` biomes
-pub fn ChunkSection.encode_wire_into(s: ChunkSection, mut out: std.bytes.Bytes) {
+pub fn ChunkSection.encode_wire_into(s: ChunkSection, global_bits: u8, mut out: std.bytes.Bytes) {
     out.push_u16_be(s.non_air_count)
-    s.blocks.encode_wire_into(mut out)
+    s.blocks.encode_wire_into(global_bits, mut out)
     encode_biomes_into(s, mut out)
 }
 
@@ -251,7 +251,7 @@ priv fn section_index_for_y(y: i32) -> u64 fails { WorldError } {
     ((y - CHUNK_MIN_Y) / 16i32).to_u64()
 }
 
-pub fn Chunk.get_block(c: Chunk, x: u8, y: i32, z: u8) -> u16 fails { WorldError } {
+pub fn Chunk.get_block(c: Chunk, x: u8, y: i32, z: u8) -> u32 fails { WorldError } {
     let si: u64 = section_index_for_y(y)?
     let ly: u8 = floor_mod_16(y)
     c.sections[si].get_block(x, ly, z)?
@@ -259,10 +259,10 @@ pub fn Chunk.get_block(c: Chunk, x: u8, y: i32, z: u8) -> u16 fails { WorldError
 
 /// Sets block state at chunk-local `x in 0..16`, world `y in -64..=319`, `z in 0..16`.
 /// Updates section `non_air_count`, `dirty_mesh`, `dirty_save`, and chunk `revision`.
-pub fn Chunk.set_block(mut c: Chunk, x: u8, y: i32, z: u8, state_id: u16) -> u16 fails { WorldError } {
+pub fn Chunk.set_block(mut c: Chunk, x: u8, y: i32, z: u8, state_id: u32) -> u32 fails { WorldError } {
     let si: u64 = section_index_for_y(y)?
     let ly: u8 = floor_mod_16(y)
-    let old: u16 = c.sections[si].set_block(x, ly, z, state_id)?
+    let old: u32 = c.sections[si].set_block(x, ly, z, state_id)?
     if old != state_id {
         c.dirty_mesh = true
         c.dirty_save = true
@@ -309,17 +309,17 @@ pub fn Chunk.clear_dirty_mesh(mut c: Chunk) {
 }
 
 /// Encodes all 24 sections into the exact byte buffer expected by MC 1.21.1 Overworld chunk packets.
-pub fn Chunk.encode_wire_data(c: Chunk) -> Vec<u8> {
-    c.encode_wire_data_range(0u64, c.sections.len())
+pub fn Chunk.encode_wire_data(c: Chunk, global_bits: u8) -> Vec<u8> {
+    c.encode_wire_data_range(global_bits, 0u64, c.sections.len())
 }
 
 /// Encodes `count` sections starting at `start_si` (e.g. `0..24` for Overworld, `4..20` for
 /// 16-section Nether `DIM-1` and The End `DIM1` covering `Y = 0..=255`).
-pub fn Chunk.encode_wire_data_range(c: Chunk, start_si: u64, count: u64) -> Vec<u8> {
+pub fn Chunk.encode_wire_data_range(c: Chunk, global_bits: u8, start_si: u64, count: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4096u64)
     let end_si: u64 = if start_si + count > c.sections.len() { c.sections.len() } else { start_si + count }
     for si in start_si..end_si {
-        c.sections[si].encode_wire_into(mut out)
+        c.sections[si].encode_wire_into(global_bits, mut out)
     }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -366,7 +366,7 @@ pub fn Chunk.generate_overworld(pos: ChunkPos) -> Chunk {
     }
 
     let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-    let buf: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let buf: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     for _ in 0u64..SECTION_VOLUME {
         buf.push(AIR_STATE)
     }
@@ -390,7 +390,7 @@ pub fn Chunk.generate_overworld(pos: ChunkPos) -> Chunk {
                 let yz_off: u64 = y_off | (lz << 4u64)
                 for lx in 0u64..SECTION_DIM {
                     let h: i32 = heights[(lz << 4u64) | lx]
-                    let id: u16 = AIR_STATE
+                    let id: u32 = AIR_STATE
                     if wy < -60i32 {
                         id = BEDROCK_STATE
                     } else if wy < h {
@@ -451,7 +451,7 @@ pub fn Chunk.surface_y_in_range(c: Chunk, lx: u8, lz: u8, min_y: i32, max_y: i32
         let ly_lo: i32 = if lo_y > sec_min_y { lo_y - sec_min_y } else { 0i32 }
         while ly >= ly_lo {
             let idx: u64 = (ly.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
-            let st: u16 = c.sections[si].blocks.get(idx)
+            let st: u32 = c.sections[si].blocks.get(idx)
             if !is_air_state(st) {
                 return sec_min_y + ly
             }
@@ -473,7 +473,7 @@ pub struct Heightmaps {
 }
 
 /// @derived net/minecraft/world/level/levelgen/Heightmap$Types.MOTION_BLOCKING
-priv fn counts_as_motion_blocking(state_id: u16) -> bool {
+priv fn counts_as_motion_blocking(state_id: u32) -> bool {
     blocks_motion(state_id) || is_fluid_state(state_id) || stands_in_water(state_id)
 }
 
@@ -508,7 +508,7 @@ pub fn Chunk.heightmaps(c: Chunk, min_y: i32, max_y: i32) -> Heightmaps {
             let y: u64 = 16u64
             while y > 0u64 {
                 y -= 1u64
-                let state: u16 = c.sections[si].blocks.get((y << 8u64) | column)
+                let state: u32 = c.sections[si].blocks.get((y << 8u64) | column)
                 if is_air_state(state) { continue }
                 let height: u64 = (si - low) * 16u64 + y + 1u64
                 if !seen {
@@ -579,14 +579,14 @@ pub fn rich_surface_height(wx: i64, wz: i64, seed: u64) -> i32 {
     }
 }
 
-priv fn set_block_in_bounds(mut c: Chunk, x: u8, y: i32, z: u8, state_id: u16) {
+priv fn set_block_in_bounds(mut c: Chunk, x: u8, y: i32, z: u8, state_id: u32) {
     if x >= 16u8 || z >= 16u8 || y < CHUNK_MIN_Y || y > CHUNK_MAX_Y {
         return
     }
     let si: u64 = ((y - CHUNK_MIN_Y) / 16i32).to_u64()
     let ly: u8 = floor_mod_16(y)
     let idx: u64 = (ly.to_u64() << 8u64) | (z.to_u64() << 4u64) | x.to_u64()
-    let old: u16 = c.sections[si].blocks.set(idx, state_id)
+    let old: u32 = c.sections[si].blocks.set(idx, state_id)
     if old != state_id {
         let was_air: bool = is_air_state(old)
         let now_air: bool = is_air_state(state_id)
@@ -623,7 +623,7 @@ pub fn Chunk.generate_overworld_rich(pos: ChunkPos, seed: u64) -> Chunk {
     }
 
     let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-    let buf: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    let buf: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
     for _ in 0u64..SECTION_VOLUME {
         buf.push(AIR_STATE)
     }
@@ -647,7 +647,7 @@ pub fn Chunk.generate_overworld_rich(pos: ChunkPos, seed: u64) -> Chunk {
                 let yz_off: u64 = y_off | (lz << 4u64)
                 for lx in 0u64..SECTION_DIM {
                     let h: i32 = heights[(lz << 4u64) | lx]
-                    let id: u16 = AIR_STATE
+                    let id: u32 = AIR_STATE
                     if wy <= -61i32 {
                         id = BEDROCK_1211_STATE
                     } else if wy <= h {

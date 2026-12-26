@@ -48,14 +48,14 @@ pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
 ///
 /// @derived net/minecraft/world/level/block/BucketPickup.pickupBlock
 priv fn scoop(mut host: WorldHost, pos: mc_world.BlockPos, feet: (f64, f64, f64), who: i32) -> i32 {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     let held: Fluid = fluid_of(state)
     if !held.source { return 0 }
     if shape_prop(state, "waterlogged") == "true" {
-        let dry: u16 = with_flag(state, "waterlogged", false)
+        let dry: u32 = with_flag(state, "waterlogged", false)
         let _ = put_state(mut host, pos, dry, 3u32)
         if !supported_at(host, DIM_OVERWORLD, pos, dry) { break_block(mut host, pos, dry, true) }
-    } else if mc_world.is_fluid_state(state) || worldgen.state_id_to_block_name_1211(state) == "minecraft:bubble_column" {
+    } else if mc_world.is_fluid_state(state) || mc_world.state_name(state) == "minecraft:bubble_column" {
         let _ = put_state(mut host, pos, mc_world.AIR_STATE, 11u32)
     } else {
         // Kelp and seagrass keep theirs.
@@ -70,14 +70,14 @@ priv fn scoop(mut host: WorldHost, pos: mc_world.BlockPos, feet: (f64, f64, f64)
 /// Whether water can be put into the block at hand: it can be waterlogged, or grows under water.
 ///
 /// @derived net/minecraft/world/level/block/LiquidBlockContainer
-priv fn takes_water(state: u16) -> bool {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+priv fn takes_water(state: u32) -> bool {
+    let name: str = mc_world.state_name(state)
     shape_prop(state, "waterlogged") != "" || name == "minecraft:kelp" || name == "minecraft:kelp_plant" || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass"
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.canBeReplaced
-priv fn drowned_by(host: WorldHost, state: u16) -> bool {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+priv fn drowned_by(host: WorldHost, state: u32) -> bool {
+    let name: str = mc_world.state_name(state)
     gives_place(host, state) || !mc_world.blocks_motion(state) && name != "minecraft:cobweb" && name != "minecraft:bamboo_sapling"
 }
 
@@ -87,7 +87,7 @@ priv fn drowned_by(host: WorldHost, state: u16) -> bool {
 priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, who: i32) -> bool {
     let against: mc_world.BlockPos = step(met.pos, met.side)
     let pos: mc_world.BlockPos = if water && takes_water(get_block_or_air(host, met.pos)) { met.pos } else { against }
-    let there: u16 = get_block_or_air(host, pos)
+    let there: u32 = get_block_or_air(host, pos)
     let gives: bool = drowned_by(host, there)
     let holds: bool = water && takes_water(there)
     if !mc_world.is_air_state(there) && !gives && !holds {
@@ -105,7 +105,7 @@ priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, w
         }
     } else {
         if gives && !mc_world.is_air_state(there) && !mc_world.is_fluid_state(there) { break_block(mut host, pos, there, true) }
-        let poured: u16 = if water { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
+        let poured: u32 = if water { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
         if !put_state(mut host, pos, poured, 11u32) && !fluid_of(there).source { return false }
     }
     block_sound(mut host, pos, sound_id(if water { "item.bucket.empty" } else { "item.bucket.empty_lava" }), 1.0f32, 1.0f32, who)

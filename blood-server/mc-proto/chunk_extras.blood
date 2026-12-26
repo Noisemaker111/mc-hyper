@@ -22,13 +22,27 @@ priv fn client_sees(type_id: u8, key: str) -> bool {
     key != "id" && key != "x" && key != "y" && key != "z" && key != "keepPacked" && key != "SpawnPotentials"
 }
 
+/// The release that writes a block entity's components even when it has none (1.21.6), and the one whose structure
+/// blocks say whether they are strict (1.21.5).
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithoutMetadata
+priv const PARTS_TOLD_SINCE: i32 = 4435
+/// @derived net/minecraft/world/level/block/entity/StructureBlockEntity.saveAdditional
+priv const STRICT_SINCE: i32 = 4325
+
 /// What a block entity of this type tells clients before anybody has touched it; none for one that
 /// tells them nothing.
 ///
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdatePacket
-priv fn untouched_tag(type_id: u8) -> Option<anvil.NbtCompound> {
+priv fn untouched_tag(type_id: u8, release: i32) -> Option<anvil.NbtCompound> {
     let start: str = "$type_id "
-    for row in BLOCK_ENTITY_TAGS_1211.split("|") {
+    let since: i32 = match type_id {
+        19u8 => PARTS_TOLD_SINCE,
+        20u8 => STRICT_SINCE,
+        _ => 0,
+    }
+    let rows: str = if release > 0 && release >= since { "${mc_world.NEWER_BLOCK_ENTITY_TAGS}|$BLOCK_ENTITY_TAGS_1211" } else { BLOCK_ENTITY_TAGS_1211.clone() }
+    for row in rows.split("|") {
         if !row.starts_with(start) { continue }
         let .Ok(root) = try anvil.decode_nbt(bytes_of_hex(row[start.len()..row.len()].clone()).view_of()) else { return .None }
         return .Some(root.value.clone())
@@ -40,8 +54,8 @@ priv fn untouched_tag(type_id: u8) -> Option<anvil.NbtCompound> {
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
 pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
-    let .Some(type_id) = mc_world.block_entity_type_1211(peek(host, dim, pos)) else { return }
-    let .Some(tag) = untouched_tag(type_id) else { return }
+    let .Some(type_id) = host.books.pack.blocks.block_entity_type(peek(host, dim, pos)) else { return }
+    let .Some(tag) = untouched_tag(type_id, host.books.pack.blocks.release) else { return }
     if tile_data(dim, pos, mut host) is .Some(kept) {
         for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
     }
@@ -108,6 +122,7 @@ priv fn encode_block_entities(
     cells: [mc_world.BlockEntityCell],
     mut root: anvil.NbtRoot,
     live: [mc_world.DiskBlockEntity],
+    names: mc_world.ModBlocks,
     mut out: std.bytes.Bytes,
 ) {
     write_varint(mut out, cells.len().to_i32())
@@ -134,7 +149,7 @@ priv fn encode_block_entities(
         out.push_byte(cell.x * 16u8 + cell.z)
         out.push_u16_be(cell.y.to_i16().to_u16())
         write_varint(mut out, cell.type_id.to_i32())
-        let kept = untouched_tag(cell.type_id) ?? anvil.NbtCompound.with_capacity(4u64)
+        let kept = untouched_tag(cell.type_id, names.release) ?? anvil.NbtCompound.with_capacity(4u64)
         if by_cell.lookup(cell_key(cell.x, cell.y, cell.z)) is .Some(at) {
             let tag = saved.replace(at, .End) catch { std.NotFound { .. } => .End }
             if tag is .Compound { compound: c } {

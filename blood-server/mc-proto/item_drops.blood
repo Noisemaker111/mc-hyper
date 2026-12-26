@@ -89,14 +89,25 @@ priv fn drop_the_dead(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
 }
 
+/// Before 1.13 the points came when the body was gone, if nobody had risen from it by then.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tickDeath
+priv const BODY_GONE_AFTER: i64 = 20
+
+/// @derived net/minecraft/server/level/ServerPlayer.restoreFrom
+pub fn forget_learning(mut conn: ConnState) {
+    conn.xp_level = 0
+    conn.xp_progress = 0.0f32
+    conn.xp_total = 0
+}
+
 /// Seven points for each level, a hundred at most, lie where a player died; the rest is lost.
 ///
 /// @derived net/minecraft/world/entity/player/Player.getBaseExperienceReward
 priv fn drop_the_learning(mut conn: ConnState, mut host: WorldHost) {
+    if host.begun_in < NAMED_SINCE && conn.lived - conn.last_hurt_at < BODY_GONE_AFTER { return }
     let worth: i32 = std.num.min(conn.xp_level * 7, 100)
-    conn.xp_level = 0
-    conn.xp_progress = 0.0f32
-    conn.xp_total = 0
+    forget_learning(mut conn)
     if worth > 0 { award_orbs(mut host.mech, mut host.mobs.next_entity_id, conn.dimension, conn.x, conn.y, conn.z, worth) }
 }
 

@@ -52,6 +52,60 @@ fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
     move found
 }
 
+/// `/op` and `/deop`: the list, `ops.json`, the player's level and commands, and what plugins ask.
+///
+/// @derived net/minecraft/server/commands/DeOpCommands.deopPlayers
+fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], actor: Option<u64>) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let making: bool = tokens[0u64] == "op"
+    let found = match players_named(slots, tokens[1u64], actor, host) { .Ok(w) => w, .Err(why) => return why }
+    let reply: str = ""
+    for who in found.view_of() {
+        let name: str = slots[who].conn.username.clone()
+        if !record_operator(mut host, slots[who].conn, making) { continue }
+        send_permission_level(mut slots[who].conn, host)
+        if !host.pack.runs() { send_command_tree(mut slots[who].conn, host) }
+        plugin_operator(mut host, mut slots, name.clone(), making)
+        reply = also(reply, worded(if making { "commands.op.success" } else { "commands.deop.success" }, [name.clone()]))
+    }
+    if reply.is_empty() { return refused(if making { "commands.op.failed" } else { "commands.deop.failed" }, []) }
+    write_operators(host)
+    reply
+}
+
+/// Puts the player on the operator list or takes them off it; `false` when they stood so already.
+///
+/// @derived net/minecraft/server/players/PlayerList.op
+fn record_operator(mut host: WorldHost, conn: ConnState, making: bool) -> bool {
+    let id: str = dashed_uuid(conn.uuid.view_of())
+    let kept: Vec<Operator> = []
+    for op in host.operators.view_of() {
+        if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level }) }
+    }
+    if (kept.len() < host.operators.len()) == making { return false }
+    if making { kept.push(Operator { name: conn.username.clone(), uuid: id, level: 4u8 }) }
+    host.operators = move kept
+    true
+}
+
+/// @derived net/minecraft/server/players/StoredUserList.save
+fn write_operators(host: WorldHost) needs { std.sys.Fs, std.sys.Stdio } {
+    if !save_operators(host) { std.sys.Stdio.eprintln("mchyper-blood: CANNOT SAVE ${host.ops_file}") }
+}
+
+/// `false` when the file could not be written.
+///
+/// @derived net/minecraft/server/players/StoredUserList.save
+fn save_operators(host: WorldHost) -> bool needs { std.sys.Fs } {
+    if host.ops_file.is_empty() { return true }
+    let rows: Vec<str> = []
+    for op in host.operators.view_of() {
+        rows.push("  {\n    \"uuid\": \"${op.uuid}\",\n    \"name\": \"${op.name}\",\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": false\n  }")
+    }
+    let text: str = "[\n${std.text.join(rows, ",\n")}\n]"
+    let wrote = try std.sys.Fs.write(host.ops_file, std.bytes.of_str(text))
+    wrote is .Ok(_)
+}
+
 /// A profile's id as `ops.json` writes it.
 ///
 /// @derived net/minecraft/server/players/ServerOpList.getKeyForUser
@@ -96,21 +150,34 @@ priv fn start_failure(mut out: std.bytes.Bytes, parts: i32) {
     write_i32_be(mut out, parts)
 }
 
+/// `DataVersion` of 1.19.
+///
+/// @derived net/minecraft/network/protocol/game/ServerboundChatCommandPacket
+priv const SLASH_LEFT_OUT_SINCE: i32 = 3105
+
 /// Tells a player the server knows no such command, with the line underlined for them to mend, or, when
 /// it `understood` all of it, that the line stops short. A command they may not run is told no differently.
 ///
 /// @derived net/minecraft/commands/Commands.finishParsing
 pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
-    let first = std.bytes.Bytes.with_capacity(64u64)
-    start_failure(mut first, 1)
-    nbt_str(mut first, "translate", "command.unknown.command")
-    nbt_end_compound(mut first)
-    nbt_end_compound(mut first)
-    write_bool(mut first, false)
-    send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
-
-    let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 192u64)
-    start_failure(mut second, 1)
+    // Vanilla says it in two messages; Paper joins them into one with a line break.
+    let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 256u64)
+    if conn.paper {
+        start_failure(mut second, 3)
+        nbt_str(mut second, "translate", "command.unknown.command")
+        nbt_end_compound(mut second)
+        nbt_str(mut second, "", "\n")
+        nbt_end_compound(mut second)
+    } else {
+        let first = std.bytes.Bytes.with_capacity(64u64)
+        start_failure(mut first, 1)
+        nbt_str(mut first, "translate", "command.unknown.command")
+        nbt_end_compound(mut first)
+        nbt_end_compound(mut first)
+        write_bool(mut first, false)
+        send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
+        start_failure(mut second, 1)
+    }
     nbt_str(mut second, "text", "")
     nbt_str(mut second, "color", "gray")
     nbt_start_compound(mut second, "clickEvent")
@@ -119,14 +186,16 @@ pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
     nbt_end_compound(mut second)
     nbt_write_key(mut second, 9u8, "extra")
     second.push_byte(10u8)
-    let said: u64 = if understood { line.len() } else { 0u64 }
+    // Until 1.19 the slash was sent with the line, and counted among what was understood.
+    let typed: str = if conn.begun_in < SLASH_LEFT_OUT_SINCE { "/$line" } else { line.clone() }
+    let said: u64 = if understood { typed.len() } else { typed.len() - line.len() }
     write_i32_be(mut second, 2 + (if said > 10u64 { 1 } else { 0 }) + (if understood { 0 } else { 1 }))
     // Plain words in a list of compounds stand under no name.
     if said > 10u64 {
         nbt_str(mut second, "", "...")
         nbt_end_compound(mut second)
     }
-    nbt_str(mut second, "", command_end(line, said))
+    nbt_str(mut second, "", command_end(typed, said))
     nbt_end_compound(mut second)
     if !understood {
         nbt_str(mut second, "text", line)

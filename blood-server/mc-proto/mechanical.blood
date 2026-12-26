@@ -118,10 +118,14 @@ pub struct MechanicalState {
     pub orbs: Vec<ExperienceOrb>
     pub falling: Vec<FallingBlock>
     pub villagers: Map<i32, VillagerTradeState>
+    /// Mobs a player has hurt, and the world age until which their death still counts as that player's.
+    pub struck: Map<i32, i64> = Map.new<i32, i64>()
     /// What clients were last told of the mob in each slot, and where it looks.
     pub mob_seen: Vec<Tracked> = []
     pub gazes: Vec<Gaze> = []
     /// What each entity that came with tags of its own looks like.
+    /// Minecarts nobody has been shown yet, and what else to tell of each.
+    pub carts_due: Vec<(i32, Vec<u8>)> = []
     pub looks: Map<i32, EntityLook> = Map.new<i32, EntityLook>()
 }
 
@@ -185,7 +189,7 @@ pub fn hopper_facing_delta(facing: u8) -> (i32, i32, i32) {
 
 /// Computes Vanilla directional placement state for a Hopper clicked onto `face`
 /// (`0=down, 1=up, 2=north, 3=south, 4=west, 5=east`).
-pub fn compute_hopper_placement_state(face: i32) -> u16 {
+pub fn compute_hopper_placement_state(face: i32) -> u32 {
     // Opposite of clicked face: e.g. clicking the East face (+X) points hopper West (-X) into that block.
     let facing: u8 = match face {
         2 => 2u8, // clicked north face -> point south into block
@@ -220,8 +224,8 @@ pub fn facing_toward_player(yaw: f32, pitch: f32) -> u8 {
 }
 
 @inline(always)
-priv fn get_block_or_air_mech(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
-    let r: Option<u16> = try host.get_block(pos)
+priv fn get_block_or_air_mech(host: WorldHost, pos: mc_world.BlockPos) -> u32 {
+    let r: Option<u32> = try host.get_block(pos)
     r ?? mc_world.AIR_STATE
 }
 
@@ -298,7 +302,7 @@ pub fn try_insert_one_into_be(
 /// A dispenser or dropper throws one of its stacks out, four ticks after it was powered.
 ///
 /// @derived net/minecraft/world/level/block/DispenserBlock.dispenseFrom
-priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, st: u16) {
+priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, st: u32) {
     let (is_disp, facing, _on) = mc_world.dispenser_props(st)
     let kind = if is_disp { BlockEntityKind.Dispenser } else { BlockEntityKind.Dropper }
     let be_idx: u64 = host.block_entities.ensure_at(pos, kind)
@@ -336,7 +340,7 @@ priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world
 
     if !is_disp {
         // Dropper: try inserting directly into container in front; otherwise eject item drop
-        let front_st: u16 = get_block_or_air_mech(host, front_pos)
+        let front_st: u32 = get_block_or_air_mech(host, front_pos)
         let inserted = false
         if block_entity_kind_for_state(front_st) is .Some(fkind) && fkind != .Sign {
             let dst_idx: u64 = host.block_entities.ensure_at(front_pos, fkind)
@@ -385,9 +389,9 @@ priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world
                 broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
             }
         } else if item_id == ITEM_WATER_BUCKET || item_id == ITEM_LAVA_BUCKET {
-            let front_st: u16 = get_block_or_air_mech(host, front_pos)
+            let front_st: u32 = get_block_or_air_mech(host, front_pos)
             if mc_world.is_air_state(front_st) {
-                let fluid_st: u16 = if item_id == ITEM_WATER_BUCKET { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
+                let fluid_st: u32 = if item_id == ITEM_WATER_BUCKET { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
                 let _ = put_state(mut host, front_pos, fluid_st, 3u32)
                 note_level_event(mut host, 1000, pos, 0)
                 note_level_event(mut host, 2000, pos, mouth)
@@ -432,7 +436,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
             continue
         }
         let hpos = host.block_entities.entries[i].pos
-        let cur_st: u16 = get_block_or_air_mech(host, hpos)
+        let cur_st: u32 = get_block_or_air_mech(host, hpos)
         if !mc_world.is_hopper_state(cur_st) {
             continue
         }
@@ -445,7 +449,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
         // A. Push 1 item into facing container
         let (dx, dy, dz) = hopper_facing_delta(facing)
         let dst_pos = mc_world.BlockPos { x: hpos.x + dx, y: hpos.y + dy, z: hpos.z + dz }
-        let dst_st: u16 = get_block_or_air_mech(host, dst_pos)
+        let dst_st: u32 = get_block_or_air_mech(host, dst_pos)
         if block_entity_kind_for_state(dst_st) is .Some(dst_kind) && dst_kind != .Sign && dst_kind != .Lectern {
             let dst_idx: u64 = host.block_entities.ensure_at(dst_pos, dst_kind)
             if dst_idx != i {
@@ -481,7 +485,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
 
         // B. Pull 1 item from container directly above OR suck dropped item above
         let above_pos = mc_world.BlockPos { x: hpos.x, y: hpos.y + 1, z: hpos.z }
-        let above_st: u16 = get_block_or_air_mech(host, above_pos)
+        let above_st: u32 = get_block_or_air_mech(host, above_pos)
         if block_entity_kind_for_state(above_st) is .Some(src_kind) && src_kind != .Sign && src_kind != .Lectern {
             if host.block_entities.get_index(above_pos) is .Some(src_idx) && src_idx != i {
                 let (p_start, p_end): (u64, u64) = match src_kind {
@@ -559,6 +563,25 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
 // 4. Minecart Rail Physics, Arrows & Primed TNT (Zero-Alloc Inner Physics!)
 // ---------------------------------------------------------------------------
 
+/// A new minecart is shown on the tick after it was put there, as any entity is.
+///
+/// @derived net/minecraft/server/level/ServerEntity.addPairing
+priv fn show_new_cart(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32, looks: [u8]) {
+    for i in 0u64..host.mech.minecarts.len() {
+        let m: MinecartEntity = host.mech.minecarts[i]
+        if m.entity_id != eid { continue }
+        encode_add_entity_into(mut host.mob_pkt_scratch, eid, ENTITY_TYPE_MINECART, m.x, m.y, m.z, 0.0f32, 0.0f32, 0)
+        broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+        if looks.is_empty() { return }
+        let own = std.bytes.Bytes.with_capacity(looks.len() + 6u64)
+        write_varint(mut own, eid)
+        own.push_bytes(looks)
+        own.push_byte(0xffu8)
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, own.view_of())
+        return
+    }
+}
+
 /// Spawns a live Minecart (`ENTITY_TYPE_MINECART = 69`) at `(x, y, z)` and broadcasts `AddEntity`.
 pub fn spawn_minecart_at(
     mut slots: Vec<SessionSlot>,
@@ -588,8 +611,7 @@ pub fn spawn_minecart_at(
         last_sent_z: z,
         active: true,
     })
-    encode_add_entity_into(mut host.mob_pkt_scratch, eid, ENTITY_TYPE_MINECART, x, y, z, 0.0f32, 0.0f32, 0)
-    broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    host.mech.carts_due.push((eid, []))
     .Some(eid)
 }
 
@@ -600,7 +622,7 @@ pub fn spawn_minecart_at(
 @budget(max_heap_allocs: 0)
 pub fn step_minecart_physics_zero_alloc(
     mut cart: MinecartEntity,
-    rail_state: u16,
+    rail_state: u32,
     bumpers: RailBumpers,
 ) {
     if !cart.active {
@@ -754,6 +776,7 @@ priv fn floor_f64_i32_mech(v: f64) -> i32 {
 /// Steps all live Minecarts, Arrows, and Primed TNT at 20 TPS and broadcasts wire updates.
 pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     // 1. Minecarts
+    for (eid, looks) in std.mem.replace(mut host.mech.carts_due, []) { show_new_cart(mut slots, mut host, eid, looks.view_of()) }
     for i in 0u64..host.mech.minecarts.len() {
         if !host.mech.minecarts[i].active {
             continue
@@ -761,7 +784,7 @@ pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost
         let bx: i32 = floor_f64_i32_mech(host.mech.minecarts[i].x)
         let by: i32 = floor_f64_i32_mech(host.mech.minecarts[i].y)
         let bz: i32 = floor_f64_i32_mech(host.mech.minecarts[i].z)
-        let rail_st: u16 = get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz })
+        let rail_st: u32 = get_block_or_air_mech(host, mc_world.BlockPos { x: bx, y: by, z: bz })
         let bumpers = RailBumpers {
             neg_x: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx - 1, y: by, z: bz })),
             pos_x: !mc_world.is_passable_state(get_block_or_air_mech(host, mc_world.BlockPos { x: bx + 1, y: by, z: bz })),

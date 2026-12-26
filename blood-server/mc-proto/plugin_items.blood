@@ -160,6 +160,33 @@ fn plugin_item_events(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { 
     }
 }
 
+/// `Block.getDrops`: one roll of the block's loot with the tool sent ahead, and nothing when it cannot harvest.
+///
+/// @derived org/bukkit/craftbukkit/block/CraftBlock.getDrops
+fn plugin_block_drops(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) needs { std.sys.Fs } {
+    host.plugin_vm.drop_reply = []
+    let _idx = host.ensure_chunk_loaded_in_dim(dim, pos.chunk_pos())
+    let read = try host.get_block_in_dim(dim, pos)
+    let .Ok(state) = read else { return }
+    if state == mc_world.AIR_STATE { return }
+    let data = std.mem.replace(mut host.plugin_vm.drop_tool, [])
+    let tool = ItemStack.empty()
+    if !data.is_empty() {
+        let got = try read_wire_slot_full(data.view_of(), 0u64, mut host.books)
+        let .Ok(taken) = got else { return }
+        tool = taken.0
+        if !can_harvest_block(host.books.pack.facts, state, std.num.max(tool.item_id, 0)) { return }
+    }
+    let around = over_and_under(host, dim, pos)
+    let loot = block_loot(mut host, state, around, tool, 0.0f32, false)
+    let out = std.bytes.Bytes.new()
+    for st in loot.view_of() {
+        if st.is_empty() { continue }
+        write_wire_slot(mut out, st.clone(), host.books)
+    }
+    host.plugin_vm.drop_reply = std.bytes.Bytes.into_vec(move out)
+}
+
 /// `Block.breakNaturally`: the block, what it held and, when the tool suits it or none is named, its drop.
 ///
 /// @derived org/bukkit/craftbukkit/block/CraftBlock.breakNaturally

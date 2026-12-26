@@ -45,4 +45,18 @@ public abstract class StateBase implements org.bukkit.block.BlockState {
         block.setBlockData(getBlockData());
         return true;
     }
+
+
+    public Location getLocation(Location into) {
+        if (into == null) return null;
+        Location at = getLocation();
+        into.setWorld(at.getWorld());
+        into.setX(at.getX());
+        into.setY(at.getY());
+        into.setZ(at.getZ());
+        into.setYaw(0);
+        into.setPitch(0);
+        return into;
+    }
+    public org.bukkit.Chunk getChunk() { return getBlock().getChunk(); }
 }

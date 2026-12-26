@@ -11,12 +11,14 @@ pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
     (xu | zu | yu).to_i64()
 }
 
+@derive(bind.Pack)
 pub struct EventHook {
     pub event_name: str
     pub callback_ref: u32
 }
 
 /// Pure-Blood host world state exposed to Java mod bytecode via `mc/World`.
+@derive(bind.Pack)
 pub struct WorldHost {
     pub blocks: Map<i64, i32>
     pub get_calls: u64
@@ -66,6 +68,7 @@ pub fn WorldHost.non_air_count(w: WorldHost) -> u64 {
 
 // ── Pre-indexed loaded class representation ─────────────────────────────────
 
+@derive(bind.Pack)
 pub enum BsmArg {
     Int { v: i32 }
     Long { v: i64 }
@@ -79,6 +82,7 @@ pub enum BsmArg {
     Dynamic { index: u16 }
 }
 
+@derive(bind.Pack)
 pub struct ResolvedBsm {
     pub ref_kind: u8
     pub owner: str
@@ -87,6 +91,7 @@ pub struct ResolvedBsm {
     pub args: Vec<BsmArg>
 }
 
+@derive(bind.Pack)
 pub enum ResolvedCp {
     None
     Int { v: i32 }
@@ -102,17 +107,20 @@ pub enum ResolvedCp {
     Dynamic { bsm_idx: u16, name: str, descriptor: str }
 }
 
+@derive(bind.Pack)
 pub struct OwnFieldSpec {
     pub name: str
     pub default_val: JvmVal
 }
 
+@derive(bind.Pack)
 pub struct LoadedFieldMeta {
     pub name: str
     pub descriptor: str
     pub access_flags: u16
 }
 
+@derive(bind.Pack)
 pub struct LoadedMethod {
     pub name: str
     pub descriptor: str
@@ -132,8 +140,11 @@ pub struct LoadedMethod {
     pub jit: u32
     /// Frames run so far, up to the compile threshold.
     pub calls: u32
+    /// `synchronized`, and its code takes and gives back the lock (`own_locks.blood`).
+    pub locks_itself: bool
 }
 
+@derive(bind.Pack)
 pub struct LoadedClass {
     pub class_id: u32
     /// Binary name in internal form.
@@ -168,7 +179,7 @@ pub struct LoadedClass {
 
 /// Quickened bytecode site. `key` 0 = unresolved; field, static-field, `invokestatic` and `invokespecial`
 /// sites use 1; virtual/interface sites use `receiver class id + 2`.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct SiteCache {
     pub key: u32
     pub cid: u32
@@ -177,6 +188,7 @@ pub struct SiteCache {
 }
 
 /// One Java call-stack entry; `Named` covers frames that have no loaded method.
+@derive(bind.Pack)
 pub enum FrameRef {
     Method { cid: u32, midx: u32 }
     Named { full_key: str }
@@ -192,6 +204,7 @@ pub fn frame_name(classes: [LoadedClass], frame: FrameRef) -> str {
 }
 
 /// @derived JVMS §5.4.3
+@inline(always)
 priv fn site_get(state: VmState, cidx: u64, idx: u64) -> SiteCache {
     if cidx < state.sites.len() && idx < state.sites.view_of()[cidx].len() {
         state.sites.view_of()[cidx].view_of()[idx]
@@ -211,6 +224,7 @@ priv fn site_put(mut state: VmState, cidx: u64, idx: u64, site: SiteCache) {
     state.sites[cidx][idx] = site
 }
 
+@derive(bind.Pack)
 pub struct VmState {
     /// Per class, per constant-pool index: resolved field slot / method target of a bytecode site.
     pub sites: Vec<Vec<SiteCache>>
@@ -250,6 +264,10 @@ pub struct VmState {
     pub main_thread_ref: u32
     pub app_class_loader_ref: u32
     pub open_dirs: Vec<JvmOpenDir>
+    /// What the program has that no other process could take over (`saved_start.blood`); empty while there is nothing.
+    pub unsavable: str
+    /// Files mapped while a start is made that will be kept: they are mapped at the same addresses again.
+    pub kept_maps: Vec<KeptMap>
     /// `ProtectionDomain` per defining archive (`u32::MAX`: the JDK's own modules).
     pub protection_domains: Map<u32, u32>
     pub std_streams: Map<str, JvmVal>
@@ -274,6 +292,10 @@ pub struct VmState {
     pub members: Vec<MemberEntry>
     /// Classes woven at install (`pack_image.blood`).
     pub image: PackImage
+    /// The mod jars being scanned for annotations (`mod_scan.blood`).
+    pub mod_scans: Vec<ModScan>
+    /// What Mixin has called instructions so far (`opcode_names.blood`).
+    pub opcode_names: Map<str, u32>
     pub member_ids: Map<str, u32>
     pub member_dispatch: Map<u64, (u32, u32)>
     /// Virtual and interface targets by call site and receiver class, for sites that see more than one class: the
@@ -293,6 +315,15 @@ pub struct VmState {
     pub linked_sites: Map<u64, LinkedCall>
     /// `invokedynamic` sites that make lambdas without method handle frames (`lambda_sites.blood`).
     pub lambda_sites: Map<u64, LambdaSite>
+    /// Call sites a host body answers, by class and pool index (`host_routes.blood`), and who answered the last one.
+    pub host_routes: Map<u64, HostRoute>
+    /// Call sites compiled code could not link, and how often (`jit_link_again`).
+    pub jit_unlinked: Vec<u64>
+    /// Where each record keeps the components its `ObjectMethods` bootstrap names, by class and bootstrap index
+    /// (`record_methods.blood`): a range of `record_parts`.
+    pub record_layouts: Map<u64, RecordLayout>
+    pub record_parts: Vec<RecordPart>
+    pub host_answered: u32
     /// The array class each `anewarray` site has resolved to. Resolving can load a class through a Java loader, so
     /// compiled code's in-place step (`jit_in_place.blood`) only takes a site that is already here.
     pub array_sites: Map<u64, str>
@@ -309,13 +340,13 @@ pub struct VmState {
     pub constraints: Map<str, Vec<u64>>
     /// Classes Java loaders defined from bytes that differ from the pack's copy, and the ones with no copy.
     pub transformed_classes: u64
+    /// Classes Mixin changed as the pack's own loader defined them.
+    pub mixed_classes: Set<u32>
     /// Loader-defined classes whose name another class already had.
     pub shadowed_classes: u64
     pub generated_classes: u64
-    /// Classes carrying Mixin-merged members, and the merged handler methods that have run.
+    /// Classes carrying Mixin-merged members.
     pub mixin_classes: u64
-    pub woven_handlers_run: u64
-    pub woven_handlers_seen: Set<u64>
     /// `Class.setSigners` arrays, by class name.
     pub class_signers: Map<str, u32>
     /// Parsed annotation maps by `handle#member`, pinned.
@@ -355,6 +386,8 @@ pub struct VmState {
     pub jit_census_count: u64
     /// Blank objects ready for each compiled `new` (`jit_new`, `jit_calls.blood`): roots until compiled code takes them.
     pub jit_pools: Vec<Vec<JvmVal>>
+    /// Blank short primitive arrays by type and length (`jit_new_array`); empty until a site needs them.
+    pub jit_shelves: Vec<JvmVal>
     pub profile_method_calls: Map<str, u64>
     pub profile_method_ops: Map<str, u64>
 }
@@ -411,6 +444,8 @@ pub fn Vm.new() -> Vm {
             main_thread_ref: 0u32,
             app_class_loader_ref: 0u32,
             open_dirs: [],
+            unsavable: "",
+            kept_maps: [],
             protection_domains: Map.new(),
             std_streams: Map.new(),
             thread_depth: 0u32,
@@ -426,6 +461,8 @@ pub fn Vm.new() -> Vm {
             nest_hosts: Map.new(),
             members: [],
             image: PackImage.off(),
+            mod_scans: [],
+            opcode_names: Map.new(),
             member_ids: Map.new(),
             member_dispatch: Map.new(),
             virtual_targets: Map.new(),
@@ -437,6 +474,11 @@ pub fn Vm.new() -> Vm {
             leaf_target: (0u32, 0u64),
             linked_sites: Map.new(),
             lambda_sites: Map.new(),
+            host_routes: Map.new(),
+            jit_unlinked: [],
+            record_layouts: Map.new(),
+            record_parts: [],
+            host_answered: 0u32,
             array_sites: Map.new(),
             linked_constants: Map.new(),
             handle_slots: .None,
@@ -446,11 +488,10 @@ pub fn Vm.new() -> Vm {
             mirror_loaders: Map.new(),
             constraints: Map.new(),
             transformed_classes: 0u64,
+            mixed_classes: Set.new(),
             shadowed_classes: 0u64,
             generated_classes: 0u64,
             mixin_classes: 0u64,
-            woven_handlers_run: 0u64,
-            woven_handlers_seen: Set.new(),
             class_signers: Map.new(),
             annotation_maps: Map.new(),
             annotation_types: Map.new(),
@@ -476,6 +517,7 @@ pub fn Vm.new() -> Vm {
             jit_saved: [],
             jit_census_count: 0u64,
             jit_pools: [],
+            jit_shelves: [],
             profile_method_calls: Map.new(),
             profile_method_ops: Map.new(),
         },

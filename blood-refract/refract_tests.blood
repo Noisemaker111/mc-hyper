@@ -320,3 +320,40 @@ test "NBT text keeps NUL and characters past U+FFFF as Java writes them" {
     }
     assert read.n[back.to_u64()].s == "a🜁b"
 }
+
+test "a client before 1.13 is told what colour and pattern a banner is" {
+    for proto in [P_1_8, P_1_12_2] {
+        let t = Tables.load(proto)?
+        let s = Session.new()
+        let d = Doc {}
+        let change = d.object()
+        let at = d.object()
+        d.set_int(at, "x", 1)
+        d.set_int(at, "y", 70)
+        d.set_int(at, "z", 2)
+        d.set(change, "location", at)
+        // A standing blue banner.
+        d.set_int(change, "type", 10935)
+        legacy_down(t, mut s, "block_change", mut d, change)?
+        let (first, _) = read_as(t.client, "play", mut s.to_client)?
+        assert first == "block_change"
+        let (second, x) = read_as(t.client, "play", mut s.to_client)?
+        assert second == "tile_entity_data" && x.doc.num(x.root, "action") == 6
+        let .Some(nbt) = x.doc.find(x.root, "nbtData") else { assert false; return }
+        assert x.doc.num(nbt, "Base") == 4
+        // What a saved banner says of itself arrives in these releases' own short names.
+        let said = d.nbt(10u8)
+        let list = d.nbt(9u8)
+        let layer = d.nbt(10u8)
+        d.nbt_str(layer, "pattern", "minecraft:creeper")
+        d.nbt_str(layer, "color", "white")
+        d.push(list, layer)
+        d.set(said, "patterns", list)
+        look_told(t, mut s, mut d, 1, 70, 2, .Some(said))
+        let (_, y) = read_as(t.client, "play", mut s.to_client)?
+        let .Some(told) = y.doc.find(y.root, "nbtData") else { assert false; return }
+        let .Some(layers) = y.doc.find(told, "Patterns") else { assert false; return }
+        let only = y.doc.at(layers, 0)
+        assert y.doc.string(only, "Pattern") == "cre" && y.doc.num(only, "Color") == 15
+    }
+}

@@ -11,8 +11,6 @@ pub const INTRINSIC_SHA512: u8 = 4u8
 pub const INTRINSIC_MISMATCH: u8 = 5u8
 pub const INTRINSIC_GET_LONG_UNALIGNED: u8 = 6u8
 pub const INTRINSIC_GET_INT_UNALIGNED: u8 = 7u8
-/// Not a substitution: a method Mixin merged into its class, counted so a run can report that woven code ran.
-pub const INTRINSIC_WOVEN_HANDLER: u8 = 8u8
 /// The `jdk.zipfs` loops over every central directory name, run once per jar entry on each open.
 pub const INTRINSIC_ZIP_NORMALIZE: u8 = 9u8
 pub const INTRINSIC_ZIP_DOT_PATH: u8 = 10u8
@@ -22,6 +20,15 @@ pub const INTRINSIC_ZIP_PARENT_OFF: u8 = 13u8
 pub const INTRINSIC_MUL_ADD: u8 = 14u8
 /// The native `Object.hashCode`, reached by virtual calls on classes that do not override it.
 pub const INTRINSIC_OBJECT_HASH: u8 = 15u8
+/// `crypto_intrinsics.blood`.
+pub const INTRINSIC_GHASH: u8 = 16u8
+pub const INTRINSIC_AES_BLOCK: u8 = 17u8
+pub const INTRINSIC_COUNTER_CRYPT: u8 = 18u8
+pub const INTRINSIC_MULTIPLY: u8 = 19u8
+
+/// `builder_intrinsics.blood`.
+pub const INTRINSIC_BUFFER_APPEND_CHAR: u8 = 20u8
+pub const INTRINSIC_APPEND_CHARS: u8 = 21u8
 
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
@@ -49,6 +56,12 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
     }
     if class_name == "jdk/nio/zipfs/ZipFileSystem$$ParentLookup" && name == "name" && desc == "([BI)V" { return INTRINSIC_ZIP_PARENT_NAME }
     if class_name == "java/math/BigInteger" && name == "implMulAdd" && desc == "([I[IIII)I" { return INTRINSIC_MUL_ADD }
+    if class_name == "java/math/BigInteger" && name == "implMultiplyToLen" && desc == "([II[II[I)[I" { return INTRINSIC_MULTIPLY }
+    if class_name == "com/sun/crypto/provider/GHASH" && name == "processBlocks" && desc == "([BII[J[J)V" { return INTRINSIC_GHASH }
+    if class_name == "com/sun/crypto/provider/AESCrypt" && name == "implEncryptBlock" && desc == "([BI[BI)V" { return INTRINSIC_AES_BLOCK }
+    if class_name == "com/sun/crypto/provider/CounterMode" && name == "implCrypt" && desc == "([BII[BI)I" { return INTRINSIC_COUNTER_CRYPT }
+    if class_name == "java/lang/StringBuffer" && name == "append" && desc == "(C)Ljava/lang/StringBuffer;" { return INTRINSIC_BUFFER_APPEND_CHAR }
+    if class_name == "java/lang/AbstractStringBuilder" && name == "appendChars" && desc == "(Ljava/lang/String;II)V" { return INTRINSIC_APPEND_CHARS }
     INTRINSIC_NONE
 }
 
@@ -56,16 +69,15 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
 /// (operand shape the fast path does not cover, including every argument that must throw).
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
-    if id == INTRINSIC_WOVEN_HANDLER {
-        state.woven_handlers_run += 1u64
-        return .None
-    }
     let a0 = state.locals_buf.view_of()[base]
     if id == INTRINSIC_OBJECT_HASH {
         state.native_calls += 1u64
         return .Some(.Some(jval_int(jval_hashcode(a0, state.heap))))
     }
+    if id == INTRINSIC_BUFFER_APPEND_CHAR { return buffer_append_char(base, mut state) }
+    if id == INTRINSIC_APPEND_CHARS { return builder_append_chars(base, mut state) }
     let a1 = state.locals_buf.view_of()[base + 1u64]
+    if id >= INTRINSIC_GHASH { return run_crypto_intrinsic(id, classes, base, mut state) }
     if id >= INTRINSIC_ZIP_NORMALIZE {
         return run_loop_intrinsic(id, classes, base, mut state)
     }
@@ -161,7 +173,7 @@ priv fn digest_compress(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: Jvm
     let .Instance { idx: ii } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
     let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup("state") else { return .None }
-    let sr = arg_ref(state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[slot])
+    let sr = arg_ref(state.heap.fields_of(ii.to_u64())[slot])
     if sr == 0u32 { return .None }
     let .ByteArray { idx: bi } = state.heap.kinds.view_of()[br.to_u64() - 1u64] else { return .None }
     let at = at_i.to_u64()
@@ -455,7 +467,7 @@ priv fn zip_dot_path(classes: [LoadedClass], node: JvmVal, heap: JvmHeap) -> Opt
     let .Some(instance) = instance_index(node, heap) else { return .None }
     let cid = heap.instances.view_of()[instance].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup("name") else { return .None }
-    let .Some(path) = byte_array_index(heap.instances.view_of()[instance].fields.view_of()[slot], heap) else { return .None }
+    let .Some(path) = byte_array_index(heap.fields_of(instance)[slot], heap) else { return .None }
     let bytes = heap.byte_arrays.view_of()[path].view_of()
     let n = bytes.len()
     // The bytecode asserts a leading slash.
@@ -487,9 +499,9 @@ priv fn zip_parent_name(classes: [LoadedClass], node: JvmVal, name: JvmVal, leng
     for i in 0u64..n.to_u64() {
         hash = hash.wrapping_mul(31i32).wrapping_add(state.heap.byte_arrays.view_of()[path].view_of()[i].to_i32())
     }
-    state.heap.instances[instance].fields[name_slot] = name
-    state.heap.instances[instance].fields[len_slot] = jval_int(n)
-    state.heap.instances[instance].fields[hash_slot] = jval_int(hash)
+    state.heap.set_field(instance, name_slot, name)
+    state.heap.set_field(instance, len_slot, jval_int(n))
+    state.heap.set_field(instance, hash_slot, jval_int(hash))
     .Some(.None)
 }
 

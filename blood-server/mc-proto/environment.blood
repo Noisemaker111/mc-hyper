@@ -63,7 +63,7 @@ pub fn track_fall(mut conn: ConnState, dy: f64, on_ground: bool) {
 /// @derived net/minecraft/world/level/Level.getBlockState
 priv fn facts_at(host: WorldHost, dim: u8, x: f64, y: f64, z: f64) -> u16 {
     let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
-    let state: u16 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
+    let state: u32 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
     state_around(host.books.pack.facts, state)
 }
 
@@ -92,7 +92,7 @@ priv fn underfoot(host: WorldHost, conn: ConnState) -> u16 {
     for i in 0u64..5u64 {
         let (dx, dz) = offsets[i]
         let at = mc_world.BlockPos { x: floor_f64_i32(conn.x + dx), y: floor_f64_i32(y), z: floor_f64_i32(conn.z + dz) }
-        let state: u16 = host.get_block_in_dim(conn.dimension, at) catch { _ => mc_world.AIR_STATE }
+        let state: u32 = host.get_block_in_dim(conn.dimension, at) catch { _ => mc_world.AIR_STATE }
         if state != mc_world.AIR_STATE { return state_around(host.books.pack.facts, state) }
     }
     0u16
@@ -103,6 +103,11 @@ priv fn underfoot(host: WorldHost, conn: ConnState) -> u16 {
 /// @derived net/minecraft/world/item/enchantment/Enchantments.FROST_WALKER
 priv fn frost_walker(conn: ConnState) -> bool {
     !conn.armor[3].is_empty() && enchant_level(conn.armor[3].data, ENCHANT_FROST_WALKER) > 0
+}
+
+/// Sprinting with the feet in water.
+pub fn is_swimming(host: WorldHost, conn: ConnState) -> bool {
+    conn.sprinting && (facts_at(host, conn.dimension, conn.x, conn.y + 0.001, conn.z) & FACT_WATER) != 0u16
 }
 
 /// Three blocks fall free, one more for each level of jump boost; hay, honey and beds soften it, and
@@ -241,7 +246,7 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
             }
         }
 
-        let swimming: bool = slots[si].conn.sprinting && (feet & FACT_WATER) != 0u16
+        let swimming: bool = is_swimming(host, slots[si].conn)
         let eye_y: f64 = slots[si].conn.y + (if swimming { 0.4 } else if slots[si].conn.sneaking { 1.27 } else { 1.62 })
         let under: bool = eyes_in_water(host, slots[si].conn, eye_y)
         breathe(mut slots, si, under, drowning)

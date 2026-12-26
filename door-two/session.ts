@@ -119,7 +119,7 @@ class Client {
   /** Something the client says of its own accord while joining. */
   private say(name: string, make: () => Buffer) {
     const s = this.replayed ? this.replayed.shift() : { name, body: make().toString("hex") };
-    if (!s || s.name !== name) throw new Error(`the recording has ${s?.name ?? "nothing"} where this server wants ${name}`);
+    if (!s || s.name !== name) throw new Error(`the recording has ${s?.name ?? "nothing"} where this server wants ${name}; the server sent: ${this.got.map((g) => g.name === "custom_payload" ? Buffer.from(g.body.slice(0, 120), "hex").toString("latin1").replace(/[^\x20-\x7e]+/g, " ").trim().split(" ")[0] : g.name).filter((n, i, all) => n !== all[i - 1]).join(", ")}`);
     this.joined.push(s);
     this.send(this.state, s);
   }

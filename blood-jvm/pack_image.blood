@@ -40,6 +40,12 @@ pub struct PackImage {
     pub cache_root: str
     /// Names the loader build in the image's key.
     pub loader: str
+    /// The game's names the program asks by, each with the pack's own (`game_names.blood`).
+    pub names: Map<str, str>
+    /// The same table the other way: the pack's class and method names as the program spells them.
+    pub back: Map<str, str>
+    /// Method keys and descriptors already renamed: the program asks by the same few hundred over and over.
+    said: Map<str, str>
     pub dir: str
     armed: bool
     building: bool
@@ -53,7 +59,7 @@ pub struct PackImage {
 /// @derived none
 pub fn PackImage.off() -> PackImage {
     PackImage {
-        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), shapes: PackShapes.none(), cache_root: "", loader: "", dir: "", armed: false, building: false, ready: false,
+        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), shapes: PackShapes.none(), cache_root: "", loader: "", names: Map.new(), back: Map.new(), said: Map.new(), dir: "", armed: false, building: false, ready: false,
         classes: Map.new(), bytes: [], native: NativeImage.off(),
     }
 }
@@ -83,15 +89,17 @@ priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNO
 /// @derived JNI RegisterNatives
 priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let c = cid.to_u64()
-    let owner = vm.classes.view_of()[c].name.clone()
-    let shapes = owner == SHAPE_CACHE || owner == GAME_BLOCK
+    // What this class is called in the program's own code (Fabric's names), whichever loader's names the pack runs under.
+    let owner = layer_class(vm.state, vm.classes.view_of()[c].name.clone())
+    let shapes = shape_owner(owner)
     let world = shapes || world_owner(owner)
     if !world && !image_owner(owner) || ((world || owner == GAME_SERVER) && !vm.state.image.hands_over) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
-        if !(if shapes { shapes_answer(owner, m.name) && takes_shapes(vm, vm.classes.view_of()[c], i) } else if world { world_answers(owner, m.name) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
+        let called = layer_method(vm.state, m.name, m.descriptor)
+        if !(if shapes { shapes_answer(owner, called) && takes_shapes(vm, vm.classes.view_of()[c], i) } else if world { world_answers(owner, called) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
         let flags = m.access_flags
-        if shapes || owner == GAME_CONNECTION { keep_own_code(mut vm, c, i) }
+        if shapes || owner == GAME_CONNECTION || called == ADD_ENTITY { keep_own_code(mut vm, c, i) }
         vm.classes[c].methods[i].access_flags = flags | ACC_NATIVE
         vm.classes[c].methods[i].has_code = false
         vm.classes[c].methods[i].bytecode = []
@@ -107,7 +115,7 @@ priv fn keep_own_code(mut vm: Vm, c: u64, i: u64) {
     let kept = LoadedMethod {
         name, descriptor: m.descriptor.clone(), full_key: "${vm.classes.view_of()[c].name}.$key", access_flags: m.access_flags, has_code: m.has_code,
         max_stack: m.max_stack, max_locals: m.max_locals, bytecode: m.bytecode.clone(), spare_code: [], exception_table: m.exception_table.clone(),
-        intrinsic: m.intrinsic, jit: 0u32, calls: 0u32,
+        intrinsic: m.intrinsic, jit: 0u32, calls: 0u32, locks_itself: m.locks_itself,
     }
     vm.classes[c].method_map.insert(key, vm.classes.view_of()[c].methods.len())
     vm.classes[c].methods.push(move kept)
@@ -123,11 +131,31 @@ priv fn new_bytes(mut vm: Vm, bytes: [u8]) -> u32 {
 /// @derived none
 priv fn image_error(detail: str) -> JvmError { .TypeMismatch { detail: "pack image: $detail" } }
 
+/// The program's thread becomes the server's: its name, and on NeoForge the group by which mods know which side they run on.
+/// @derived net/minecraft/server/MinecraftServer.spin, net/neoforged/fml/util/thread/SidedThreadGroups.SERVER
+priv fn name_server_thread(mut vm: Vm, sp: u64, base: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let thread = vm.state.main_thread_ref
+    let name = vm.state.heap.alloc_string("Server thread")
+    let _named = invoke_receiver_dispatch(mut vm, "setName", "(Ljava/lang/String;)V", [.Ref { id: thread }, .Ref { id: name }], sp, base)?
+    if vm.state.image.back.is_empty() { return }
+    let loader = invoke_receiver_dispatch(mut vm, "getContextClassLoader", "()Ljava/lang/ClassLoader;", [.Ref { id: thread }], sp, base)?
+    let groups: str = "net/neoforged/fml/util/thread/SidedThreadGroups"
+    let text = vm.state.heap.alloc_string(groups.replace("/", "."))
+    let _loaded = invoke_receiver_dispatch(mut vm, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [loader ?? jval_null(), .Ref { id: text }], sp, base)?
+    vm.init_class(groups)?
+    let group = vm.static_object(groups, "SERVER")
+    if group == 0u32 { fail image_error("NeoForge has no thread group for the server") }
+    // JDK 17 keeps the group on the Thread itself.
+    let holder = vm.object_field(thread, "holder")
+    vm.set_object_field(if holder == 0u32 { thread } else { holder }, "group", group)
+}
+
 /// @derived net/fabricmc/loader/impl/launch/knot/KnotClassDelegate.getPostMixinClassByteArray
 priv fn try_image_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.state.image.on || !image_owner(owner) { return .None }
     if owner == GAME_SERVER {
         if !vm.state.image.hands_over { return .None }
+        name_server_thread(mut vm, sp, base)?
         let made = invoke_receiver_dispatch(mut vm, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", [args[0u64], .Ref { id: vm.state.main_thread_ref }], sp, base)?
         let server = jval_as_ref(made ?? jval_null())?
         vm.pin(server)
@@ -571,7 +599,7 @@ priv fn deflated(bytes: [u8]) -> Vec<u8> needs { AotBridgeC } fails { JvmError }
     let room = bytes.len() + bytes.len() / 1000u64 + 128u64
     let out = zeroed(room)
     let told: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
-    let rc = AotBridgeC.zlib_deflate(id, bytes, mut out.items.slice_mut(0u64, room), 4i32, 0i32, mut told.items.slice_mut(0u64, 4u64))
+    let rc = AotBridgeC.zlib_deflate_bytes(id, bytes, mut out.items.slice_mut(0u64, room), 4i32, 0i32, mut told.items.slice_mut(0u64, 4u64))
     let _ended = AotBridgeC.zlib_end(id)
     if rc != 0i32 || told.view_of()[2u64] == 0i64 { fail image_error("zlib could not deflate ${bytes.len()} bytes") }
     out.slice(0u64, told.view_of()[1u64].to_u64())
@@ -583,7 +611,7 @@ priv fn inflated(bytes: [u8], plain: u64) -> Vec<u8> needs { AotBridgeC } fails 
     if id <= 0i64 { fail image_error("zlib does not start") }
     let out = zeroed(plain)
     let told: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
-    let rc = AotBridgeC.zlib_inflate(id, bytes, mut out.items.slice_mut(0u64, plain), mut told.items.slice_mut(0u64, 4u64))
+    let rc = AotBridgeC.zlib_inflate_bytes(id, bytes, mut out.items.slice_mut(0u64, plain), mut told.items.slice_mut(0u64, 4u64))
     let _ended = AotBridgeC.zlib_end(id)
     if rc != 0i32 || told.view_of()[1u64].to_u64() != plain { fail image_error("an image file is damaged: reinstall the pack") }
     out

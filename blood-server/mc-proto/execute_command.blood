@@ -340,6 +340,8 @@ pub fn experience_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlo
             if does == "add" && slots[si].conn.xp_level > level { ring_level(mut slots[si].conn) }
         }
         done = true
+        // Until 1.9 a client heard of its levels only once its points changed too.
+        if unit == "levels" && host.begun_in < TIPPED_SINCE { continue }
         let told = encode_set_experience(slots[si].conn.xp_progress, slots[si].conn.xp_level, slots[si].conn.xp_total)
         send_packet(mut slots[si].conn, S2C_SET_EXPERIENCE, told.view_of())
     }
@@ -431,18 +433,15 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
     if kind == "minecart" {
         let .Some(id) = spawn_minecart_at(mut slots, mut host, x, y, z, 0.0, 0.0) else { return refused("commands.summon.failed", []) }
         let look = look_from_tags(mc_tick.parse_mob_kind(kind) ?? 0u8, tags, mut host.books)
-        if !look.values.is_empty() {
-            let own = std.bytes.Bytes.with_capacity(look.values.len() + 6u64)
-            write_varint(mut own, id)
-            own.push_bytes(look.values.view_of())
-            own.push_byte(0xffu8)
-            broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, own.view_of())
-        }
+        for i in 0u64..host.mech.carts_due.len() { if host.mech.carts_due[i].0 == id { host.mech.carts_due[i].1 = look.values.clone() } }
     } else if kind == "tnt" {
         if host.mech.primed_tnt.len() >= MAX_PRIMED_TNT { return refused("commands.summon.failed", []) }
+        // Until 1.21.5 tags that did not say how long it burns left it no time at all.
+        let left: Option<i64> = if tags.contains("Fuse") { pd_int(tags, "Fuse") } else { pd_int(tags, "fuse") }
+        let fuse: i16 = std.num.clamp(left ?? (if host.begun_in < OWN_STARTS_SINCE { 0i64 } else { 80i64 }), 0i64, 32767i64).to_i16()
         let id: i32 = host.mobs.next_entity_id
         host.mobs.next_entity_id += 1
-        host.mech.primed_tnt.push(PrimedTntEntity { entity_id: id, x, y, z, vx: 0.0, vy: 0.2, vz: 0.0, fuse_ticks: 80i16, active: true })
+        host.mech.primed_tnt.push(PrimedTntEntity { entity_id: id, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, fuse_ticks: fuse, active: true })
         encode_add_entity_into(mut host.mob_pkt_scratch, id, ENTITY_TYPE_TNT, x, y, z, 0.0f32, 0.0f32, 0)
         broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
     } else if kind == "experience_orb" {
@@ -461,8 +460,9 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
         named = host.books.item_words(stack)
-    } else if mc_tick.parse_mob_kind(kind) is .Some(mob) {
+    } else if mc_world.entity_known(kind, host.begun_in) && mc_tick.parse_mob_kind(kind) is .Some(mob) {
         if asker.dim != DIM_OVERWORLD { return cannot("This server cannot summon a mob in that dimension yet") }
+        if lost_without_direction(kind, tags, host.begun_in) { return worded("commands.summon.success", [named.clone()]) }
         let born: i32 = host.spawn_mob(mob, x, y, z, 1)
         dress_summoned(mut host, born, mc_tick.mob_kind_name(mob), written)
         if kind == "villager" {

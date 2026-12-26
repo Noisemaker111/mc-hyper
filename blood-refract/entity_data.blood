@@ -77,16 +77,25 @@ priv fn old_kind(entity: str, field: str) -> Option<str> {
     }
 }
 
+/// A mannequin has a player's fields.
+///
+/// @derived net/minecraft/world/entity/Avatar.defineSynchedData
+priv fn laid_out_as(name: str) -> str { if name == "mannequin" { "player" } else { name.clone() } }
+
 /// Fits each of the server's entities to the client's: its own, or the one that stands in for it.
 pub fn Tables.load_entity_data(mut t: Tables) {
     let server = layout(SERVER_PROTO)
     let client = layout(t.proto)
+    // A kind newer than the server is told of as the newest release tells of it.
+    let newest = layout(NEWEST_PROTO)
     t.effect_colors_now = colors_of(SERVER_PROTO)
     t.effect_colors_then = colors_of(t.proto)
     for kind in 0..t.entity_names.len() {
         let name = t.entity_names[kind].clone()
-        if server.get_cloned(name) is .Some(fields) { t.data_from.insert(kind.to_i64(), fields) }
-        let own = client.get_cloned(name)
+        let told = server.get_cloned(name)
+        if told.is_none() { told = newest.get_cloned(laid_out_as(name)) }
+        if told is .Some(fields) { t.data_from.insert(kind.to_i64(), fields) }
+        let own = client.get_cloned(laid_out_as(name))
         if own.is_none() && kind < t.entities.len() {
             for other in 0..t.entities.len() {
                 if t.entities[other] != t.entities[kind] || other >= t.entity_names.len() { continue }
@@ -95,6 +104,8 @@ pub fn Tables.load_entity_data(mut t: Tables) {
             }
         }
         let fields: Vec<DataField> = own ?? []
+        // Its collar was told by the dye's number until 1.13, counted from the other end.
+        for i in 0..fields.len() { if fields[i].name == "Wolf.DATA_COLLAR_COLOR" && numeric(t.proto) && t.proto != P_1_8 { fields[i].start = "1" } }
         for i in 0..fields.len() { if old_kind(name, fields[i].name) is .Some(n) { fields[i].start = n } }
         t.data_to.insert(kind.to_i64(), fields)
     }
@@ -166,8 +177,8 @@ priv fn data_value(t: Tables, s: Session, id: i64, mut d: Doc, entry: u32, from:
     if is_text(from.kind) && is_text(to.kind) { return .Some(v) }
     if is_number(from.kind) && is_number(to.kind) {
         if from.name == "AgeableMob.DATA_BABY_ID" && to.kind == "byte" { return .Some(d.int(-n)) }
-        // 1.8 counted dyes from the other end.
-        if from.name == "Wolf.DATA_COLLAR_COLOR" && t.proto == P_1_8 { return .Some(d.int(15 - n)) }
+        // Until 1.13 dyes were counted from the other end.
+        if from.name == "Wolf.DATA_COLLAR_COLOR" && numeric(t.proto) { return .Some(d.int(15 - n)) }
         // Of a mob's flags only its raised arms were told.
         if from.name == "Mob.DATA_MOB_FLAGS_ID" && to.kind == "boolean" { return .Some(d.int((n >> 2) & 1)) }
         return .Some(d.int(n))
@@ -239,7 +250,7 @@ priv fn start_value(mut d: Doc, f: DataField) -> Option<u32> {
     .Some(match f.kind {
         "string" => d.text(f.start),
         "float" => d.float(number_in(f.start)),
-        "component" => d.text(""),
+        "component" => d.text("{\"text\":\"\"}"),
         "item_stack" => {
             let empty = d.object()
             d.set_int(empty, "itemCount", 0)
@@ -337,6 +348,29 @@ pub fn entity_data(t: Tables, mut s: Session, mut d: Doc, root: u32) -> bool {
 pub fn Session.note_entity(mut s: Session, t: Tables, id: i64, kind: i64) {
     s.entity_types.insert(id, kind)
     if t.proto < TOLD_WHOLE_BEFORE { s.fresh = id }
+}
+
+/// Says what an orb is worth, to a release that keeps that among its entity's data.
+pub fn orb_worth(t: Tables, mut s: Session, id: i64, worth: i64) {
+    for kind in 0..t.entity_names.len() {
+        if t.entity_names[kind] != "experience_orb" { continue }
+        let .Some(fields) = t.data_to.get_view(kind.to_i64()) else { return }
+        for k in 0..fields.len() {
+            if fields[k].name != "ExperienceOrb.DATA_VALUE" { continue }
+            let d = Doc {}
+            let root = d.object()
+            d.set_int(root, "entityId", id)
+            let list = d.list()
+            d.set(root, "metadata", list)
+            let e = d.object()
+            d.set_int(e, "key", fields[k].at)
+            set_kind(t, mut d, e, fields[k].kind)
+            let value = d.int(worth)
+            d.set(e, "value", value)
+            d.push(list, e)
+            emit(t.client, mut s, true, "play", "entity_metadata", d, root)
+        }
+    }
 }
 
 /// Experience orbs come in a packet of their own, which does not say what they are.

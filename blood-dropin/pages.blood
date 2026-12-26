@@ -1,0 +1,92 @@
+/// Huge pages for Java's heap and compiled code. A modded game's objects lie all over a heap of gigabytes, so most field reads also wait for the
+/// processor to look up where a 4 KB page is; with 2 MB pages it nearly always knows. Linux gives them to memory that asks, and this asks.
+namespace dropin
+
+pub const HUGE: u64 = 2097152
+
+@derive(Copy)
+pub struct Stretch {
+    pub from: u64
+    pub to: u64
+    /// Compiled code, not heap.
+    pub code: bool
+}
+
+extern service Memory {
+    fn advise(at: u64, n: u64, what: i32) -> i32 = "madvise"
+}
+
+@inline(always)
+fn hex(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u64() }
+    16
+}
+
+/// What of `/proc/self/maps` to ask for: compiled code, and what is in use of every unbroken run of unnamed memory about as long as the whole heap may
+/// get, less a sixteenth: Java 17 and later map a file of ready-made objects into the heap's last megabytes. Java reserves its heap in one piece, so the
+/// heap is such a run.
+pub fn stretches(maps: [u8], heap: u64) -> Vec<Stretch> {
+    let least = heap - heap / 16
+    let out: Vec<Stretch> = []
+    let run: Vec<Stretch> = []
+    let run_from: u64 = 0
+    let run_to: u64 = 0
+    let at: u64 = 0
+    while at < maps.len() {
+        let end = at
+        while end < maps.len() && maps[end] != '\n' { end += 1 }
+        let from: u64 = 0
+        while at < end && hex(maps[at]) < 16 { from = from * 16 + hex(maps[at]); at += 1 }
+        at += 1
+        let to: u64 = 0
+        while at < end && hex(maps[at]) < 16 { to = to * 16 + hex(maps[at]); at += 1 }
+        at += 1
+        // rights, offset, device, inode; a name after them means a file or something the system named
+        let mine = at + 4 <= end && maps[at + 3] == 'p'
+        let writes = mine && maps[at] == 'r' && maps[at + 1] == 'w'
+        let runs = mine && maps[at + 2] == 'x'
+        let last = end
+        while last > at && maps[last - 1] == ' ' { last -= 1 }
+        let unnamed = mine && last >= at + 2 && maps[last - 1] == '0' && maps[last - 2] == ' '
+        if !unnamed || from != run_to {
+            if run_to - run_from >= least { for s in run { out.push(s) } }
+            run.clear()
+            run_from = from
+        }
+        run_to = if unnamed { to } else { run_from }
+        if unnamed && writes && to - from >= HUGE {
+            if runs { out.push(Stretch { from, to, code: true }) } else { run.push(Stretch { from, to, code: false }) }
+        }
+        at = end + 1
+    }
+    if run_to - run_from >= least { for s in run { out.push(s) } }
+    out
+}
+
+/// Asks for huge pages (`MADV_HUGEPAGE`) and, with `gather` (1 compiled code, 2 the heap too), has what is already spread over small pages moved into them now (`MADV_COLLAPSE`, Linux 6.1;
+/// an older one does it by itself, slowly). Answers the megabytes that were granted, or -1 when the system refused all of it.
+fn ask(maps: [u8], heap: u64, gather: i32) -> i64 needs { Memory } {
+    let granted: u64 = 0
+    let refused = false
+    for s in stretches(maps, heap) {
+        if Memory.advise(s.from, s.to - s.from, 14) != 0 { refused = true; continue }
+        granted += s.to - s.from
+        if gather == 2 || gather == 1 && s.code {
+            let from = (s.from + HUGE - 1) / HUGE * HUGE
+            while from + HUGE <= s.to {
+                let _ = Memory.advise(from, HUGE, 25)
+                from += HUGE
+            }
+        }
+    }
+    if granted == 0 && refused { -1 } else { (granted / 1048576).to_i64() }
+}
+
+@export("Java_mchyper_bridge_PagesNative_ask")
+pub fn pages_ask(env: u64, cls: u64, maps: [u8], heap: i64, gather: i32) -> i64 needs { Memory } {
+    if std.os.target() is .Linux {
+        return ask(maps, heap.to_u64(), gather) + 2
+    }
+    1
+}
