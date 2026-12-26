@@ -213,7 +213,8 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     assert decoded_wg.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
 
     // 2. Nether (DIM-1) 16-section chunk + nether_portal axis=z property round-trip
-    let n_chunk = generate_nether_chunk(ChunkPos { x: 0i32, z: 0i32 }, 42u64)
+    let nland = FarGenEngine.new(42i64, overworld.NETHER, "")
+    let (n_chunk, _) = nland.generate_chunk(ChunkPos { x: 0i32, z: 0i32 })
     assert n_chunk.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
     assert n_chunk.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
     let _ = n_chunk.set_block(4u8, 64i32, 4u8, NETHER_PORTAL_Z_STATE)?
@@ -224,9 +225,9 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     let n_reloaded = chunk_from_anvil_bytes(n_encoded.view_of(), ModBlocks {})?
     assert n_reloaded.get_block(4u8, 64i32, 4u8)? == NETHER_PORTAL_Z_STATE
 
-    // 3. The End (DIM1) 16-section chunk + obsidian platform at (100, 48, 0) + end_portal_frame eye=true
-    let e_chunk = generate_end_chunk(ChunkPos { x: 6i32, z: 0i32 }, 42u64)
-    assert e_chunk.get_block(4u8, 48i32, 0u8)? == OBSIDIAN_1211_STATE // x=100 -> local x=4
+    // 3. The End (DIM1) 16-section chunk + end_portal_frame eye=true
+    let eland = FarGenEngine.new(42i64, overworld.END, "")
+    let (e_chunk, _) = eland.generate_chunk(ChunkPos { x: 6i32, z: 0i32 })
     let eye_state: u16 = end_portal_frame_with_eye(END_PORTAL_FRAME_DEFAULT_STATE, true)
     assert end_portal_frame_has_eye(eye_state)
     let _ = e_chunk.set_block(4u8, 49i32, 0u8, eye_state)?
@@ -237,7 +238,7 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
 
 test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and zero-alloc random tick sampling" {
     // 1. blood-worldgen Phase 2 Nether engine produces pre-lit 5-biome 1.21.1 Nether chunks
-    let neng = NetherGenEngine.new(42i64)
+    let neng = FarGenEngine.new(42i64, overworld.NETHER, "")
     let (n_chunk, n_nbt) = neng.generate_chunk(ChunkPos { x: 2i32, z: -3i32 })
     assert neng.chunks_generated == 1u64
     assert n_chunk.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
@@ -370,22 +371,26 @@ test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and
 
 test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-trip" {
     // 1. blood-worldgen Phase 3 EndGenEngine generates central obsidian pillars + end stone + Anvil NBT
-    let eeng = EndGenEngine.new(42i64)
+    let eeng = FarGenEngine.new(42i64, overworld.END, "")
     let (center_chunk, center_nbt) = eeng.generate_chunk(ChunkPos { x: 0i32, z: 0i32 })
     assert eeng.chunks_generated == 1u64
     assert center_chunk.non_air_count() > 5_000u64
     assert center_nbt.len() > 256u64
     let center_dec = chunk_from_anvil_bytes(center_nbt.view_of(), ModBlocks {})?
     assert center_dec.pos == ChunkPos { x: 0i32, z: 0i32 }
-    assert center_dec.get_block(0u8, 62i32, 0u8)? == BEDROCK_1211_STATE
+    assert center_dec.get_block(0u8, 50i32, 0u8)? == END_STONE_1211_STATE
 
-    // Verify pillar chunk contains real obsidian from EndNoiseRouter
-    let px: i32 = eeng.router.pillar_x[0]
-    let pz: i32 = eeng.router.pillar_z[0]
+    // A pillar stands where the seed puts it, and its crystal is kept for the save
+    let spike = overworld.spikes_of(42i64)[0]
+    let (px, pz): (i32, i32) = (spike.x, spike.z)
     let pcx: i32 = floor_div_16(px)
     let pcz: i32 = floor_div_16(pz)
     let (pillar_chunk, _) = eeng.generate_chunk(ChunkPos { x: pcx, z: pcz })
     assert pillar_chunk.get_block(floor_mod_16(px), 65i32, floor_mod_16(pz))? == OBSIDIAN_1211_STATE
+    let crystals = decode_entities_chunk_nbt(eeng.placed_entities.view_of())?
+    assert crystals.len() == 1u64 && crystals[0].entity_id_str == "minecraft:end_crystal" && crystals[0].y == (spike.height + 1i32).to_f64()
+    let broken: Vec<(f64, f64, f64)> = [(crystals[0].x, crystals[0].y, crystals[0].z)]
+    assert decode_entities_chunk_nbt(without_entities(eeng.placed_entities.view_of(), "minecraft:end_crystal", broken.view_of()).view_of())?.is_empty()
 
     // Verify outer island chunk past 1000-block void gap generates cleanly
     let (outer_chunk, outer_nbt) = eeng.generate_chunk(ChunkPos { x: 70i32, z: 0i32 })
@@ -488,8 +493,12 @@ test "Phase 9 LootTable + Hopper NBT round-trip, mechanical block state properti
     assert dec_bes[1].items.len() == 1u64 && dec_bes[1].items[0].count == 4
 
     let eng = OverworldGenEngine.new(42i64)
-    for kind in ["stronghold", "end_city", "woodland_mansion", "swamp_hut"] {
+    for kind in ["stronghold", "woodland_mansion", "swamp_hut"] {
         assert eng.locate_structure(kind, 0, 0).is_some()
     }
+    // A structure is looked for in its own world only.
+    assert eng.locate_structure("end_city", 0, 0).is_none() && eng.locate_structure("fortress", 0, 0).is_none()
+    let nether = FarGenEngine.new(42i64, overworld.NETHER, "")
+    assert nether.locate_structure("fortress", 0, 0).is_some() && nether.locate_structure("swamp_hut", 0, 0).is_none()
     assert eng.locate_biome("plains", 0, 64, 0).is_some()
 }
