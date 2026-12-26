@@ -56,6 +56,35 @@ pub fn JvmHeap.new_instance(mut h: JvmHeap, class_id: u32, fields: [JvmVal]) -> 
     h.new_object(.Instance { idx })
 }
 
+/// `count` objects of class `class_id` whose fields are `fields`, into `into` from `at` on. Written out: an object ahead
+/// of its use costs its four writes and no calls.
+/// @derived JVMS §6.5.new
+pub fn JvmHeap.new_instances(mut h: JvmHeap, class_id: u32, fields: [JvmVal], count: u64, mut into: Vec<JvmVal>, at: u64) {
+    let n = fields.len()
+    h.gc.since += (OBJECT_BYTES + n * 16u64) * count
+    for i in 0u64..count {
+        let place: u32 = 0u32
+        if n != 0u64 {
+            place = take_place(mut h.fields, n)
+            let from = place.to_u64() % PAGE_VALUES
+            std.slice.copy_from(mut h.fields.pages[place.to_u64() / PAGE_VALUES][from..from + n], fields)
+        }
+        let object = HeapInstance { class_id, at: place, count: n.to_u32() }
+        let idx = h.instances.len().to_u32()
+        if (try h.free.instances.pop()) is .Ok(slot) {
+            idx = slot
+            h.instances[idx.to_u64()] = object
+        } else { h.instances.push(object) }
+        let id = h.kinds.len().to_u32() + 1u32
+        if (try h.free.slots.pop()) is .Ok(slot) {
+            id = slot + 1u32
+            h.kinds[slot.to_u64()] = .Instance { idx }
+        } else { h.kinds.push(.Instance { idx }) }
+        if h.gc.native { h.gc.roots.push(id) }
+        into[at + i] = .Ref { id }
+    }
+}
+
 /// The fields of `instances[idx]`, by slot.
 /// @derived JVMS §2.7 representation of objects
 @inline(always)

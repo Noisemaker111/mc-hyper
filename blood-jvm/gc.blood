@@ -101,10 +101,13 @@ pub fn JvmHeap.new_object(mut h: JvmHeap, kind: HeapKind) -> u32 {
     id
 }
 
+/// What an object takes besides its fields or elements, for pacing only.
+const OBJECT_BYTES: u64 = 48u64
+
 /// Approximate footprint of a new object, for pacing only.
 /// @derived JVMS §2.5.3 heap: automatic storage management
 priv fn payload_bytes(h: JvmHeap, kind: HeapKind) -> u64 {
-    let base = 48u64
+    let base = OBJECT_BYTES
     match kind {
         .Instance { idx } => base + h.instances.view_of()[idx.to_u64()].count.to_u64() * 16u64
         .StringObj { idx } => base + h.strings.view_of()[idx.to_u64()].len()
@@ -315,6 +318,11 @@ priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks
         let .Int { v: left } = pool.view_of()[0u64] else { continue }
         mark_vals(mut marks, mut work, pool.view_of()[JIT_POOL_IDS..JIT_POOL_IDS + left.to_u64()])
     }
+    let shelf: u64 = 0u64
+    while shelf < state.jit_shelves.len() {
+        if state.jit_shelves.view_of()[shelf] is .Int { v: left } { mark_vals(mut marks, mut work, state.jit_shelves.view_of()[shelf + JIT_POOL_IDS..shelf + JIT_POOL_IDS + left.to_u64()]) }
+        shelf += SHELF_VALUES
+    }
     mark_id(mut marks, mut work, state.main_thread_ref)
     mark_id(mut marks, mut work, state.app_class_loader_ref)
     mark_id(mut marks, mut work, state.unnamed_module_ref)
@@ -364,6 +372,20 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
         if marks.view_of()[slot] { continue }
         let kind = state.heap.kinds.view_of()[slot]
         if kind is .Free { continue }
+        // Most of what dies is these: written out, one costs its frees and no calls.
+        if kind is .Instance { idx } {
+            let object = state.heap.instances.view_of()[idx.to_u64()]
+            let n = object.count.to_u64()
+            live_bytes = std.u64.saturating_sub(live_bytes, OBJECT_BYTES + n * 16u64)
+            if n != 0u64 && n < state.heap.fields.free.len() { state.heap.fields.free[n].push(object.at) } else { give_place(mut state.heap.fields, object.at, n) }
+            state.heap.instances[idx.to_u64()] = HeapInstance { class_id: 0u32, at: 0u32, count: 0u32 }
+            state.heap.free.instances.push(idx)
+            state.heap.kinds[slot] = .Free
+            state.heap.free.slots.push(slot.to_u32())
+            if state.jit_table != 0u64 { state.heap.gc.freed.push(slot.to_u32() + 1u32) }
+            state.heap.gc.freed_objects += 1u64
+            continue
+        }
         if kind is .StringObj { idx } {
             if idx.to_u64() < state.heap.str_infos.len() && state.heap.str_infos.view_of()[idx.to_u64()].interned {
                 let text = state.heap.strings.view_of()[idx.to_u64()].clone()

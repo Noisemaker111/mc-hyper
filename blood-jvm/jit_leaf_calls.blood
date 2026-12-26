@@ -2,7 +2,7 @@
 /// site is a leaf one, compiled code would otherwise leave at it every time. Its way goes to the method the call
 /// selects, compiled; a call that selects the native identity `hashCode` (`Object.hashCode`,
 /// `System.identityHashCode`) gets a way to a stub that answers it (`STUB_IDENTITY`, `jit_native.blood`).
-/// `System.arraycopy` and `Unsafe`'s compare-and-set go to stubs too.
+/// `System.arraycopy` and `Unsafe`'s compare-and-set and ordered references go to stubs too.
 /// Bodies that make objects stay leaves.
 namespace jvm
 
@@ -13,7 +13,8 @@ priv fn jit_leaf_calls(leaf: u32) -> bool {
         || leaf == LEAF_REQUIRE_NON_NULL || leaf == LEAF_IDENTITY_HASH || leaf == LEAF_ROTATE_LEFT || leaf == LEAF_BYTE_UNSIGNED
         || leaf == LEAF_SHORT_REVERSE || leaf == LEAF_MIN_INT || leaf == LEAF_MAX_INT || leaf == LEAF_FLOOR_MOD
         || leaf == LEAF_CHECK_INDEX || leaf == LEAF_CHECK_FROM_TO || leaf == LEAF_CHECK_FROM_SIZE || leaf == LEAF_TABLE_SIZE_FOR
-        || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF
+        || leaf == LEAF_CURRENT_THREAD || leaf == LEAF_ARRAYCOPY || leaf == LEAF_CAS_INT || leaf == LEAF_CAS_LONG || leaf == LEAF_CAS_REF || leaf == LEAF_COPY_BYTES
+        || leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED
 }
 
 /// Link the leaf call site at `site` for the operands below `sp`: the method it selects for an instance receiver
@@ -48,6 +49,12 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
     if way > CALL_WAYS { return false }
     if leaf >= LEAF_CAS_INT && leaf <= LEAF_CAS_REF {
         jit_put_way(vm, site.cell, way, jit_stub(vm, STUB_CAS_INT + (leaf - LEAF_CAS_INT).to_u64()), key_class.to_u64())
+        return true
+    }
+    if leaf == LEAF_GET_REF_ORDERED || leaf == LEAF_PUT_ORDERED {
+        // `int` and `long` writes share the leaf; only a reference's has a stub.
+        if leaf == LEAF_PUT_ORDERED && !name.starts_with("putReference") { return false }
+        jit_put_way(vm, site.cell, way, jit_stub(vm, if leaf == LEAF_PUT_ORDERED { STUB_PUT_REF } else { STUB_GET_REF }), key_class.to_u64())
         return true
     }
     let owner_name = vm.classes.view_of()[target.0.to_u64()].name.clone()

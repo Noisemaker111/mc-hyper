@@ -33,6 +33,13 @@ whole and zlib working on the arrays themselves (each 512-byte write used to cop
 them and all of the above, 87.1 s to 69.8 s. To see where exits cost: count them with `BLOOD_JVM_PROFILE`
 (`PACK_JIT_FAMILIES`), then time a family before working on it; the most frequent were not the dearest.
 
+Later the same day, in processor seconds of side-by-side first starts on a busy host: short primitive arrays of any
+length from shared shelves, ordered reference reads and writes in stubs, `Arrays.copyOf` of bytes as a compiled call,
+and instances made and swept in one pass each, 89.5 s to 86.4 s; the C heap and the directory in huge pages, 104.0 s
+to 98.8 s. The heap gets them from glibc, which reads its setting before the program starts, so a server with a
+`plugins` or `mods` folder starts itself again once (`jvm_posix_huge_heap`). The directory's first touch has to be a
+write: a huge page read first is split at its first write.
+
 ## Where it goes
 
 Every object becomes one block that never moves, in memory the VM maps itself, found from its id in one step:
@@ -61,7 +68,8 @@ that walks reference maps instead of tags; and heap reads that stay valid across
    on them stay too (landed). The copy goes when strings become blocks (slice 5).
 3. **Compiled `new` from pools** (landed first, before blocks): each `new` site compiled code runs has a pool of
    blank objects the VM fills when it runs dry; compiled code takes the next one without leaving. Unclaimed pool
-   objects are roots. `newarray`/`anewarray` sites pool arrays of the length they last saw, the same way (landed).
+   objects are roots. `newarray`/`anewarray` sites pool arrays of the length they last saw, the same way (landed);
+   primitive arrays under 128 elements come from shelves by type and length that every site shares (landed).
    Blocks (below) replace the pools' payloads, not the way compiled code takes them.
 4. **Instances in blocks**: field access behind accessors and values in shared pages (landed, `field_pages.blood`);
    left: the header and directory entry written at allocation; compiled `new` bumps the current page and leaves only when

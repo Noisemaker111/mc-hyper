@@ -656,6 +656,11 @@ pub fn run_cli_server() -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std.sys.Ne
     let plugins = PluginHost.empty()
     let read_only_reason: str = ""
     if !pack_dir.is_empty() {
+        // Plugins and mods run on a Java heap; nothing is open or printed yet, so the program may start again for it.
+        for java in ["plugins", "mods"] {
+            let there: bool = std.sys.Fs.exists(std.path.join(pack_dir, java)) catch { std.sys.IoError { .. } => false }
+            if there { jvm.AotBridgeC.posix_huge_heap() }
+        }
         let pack = discover_drop_in(absolute_dir(pack_dir), mut cfg)
         if !pack.refusal.is_empty() {
             std.sys.Stdio.eprintln("mchyper-blood: refusing to serve ${pack.dir}: ${pack.refusal}. Nothing was written.")
