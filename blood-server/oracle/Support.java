@@ -11,11 +11,10 @@ import java.util.*;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.EmptyBlockGetter;
-import net.minecraft.world.level.LevelAccessor;
+import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
@@ -26,8 +25,8 @@ public class Support {
     /** What stands on each side of the cell under test. */
     static final BlockState[] around = new BlockState[6];
 
-    static final LevelAccessor LEVEL = (LevelAccessor) Proxy.newProxyInstance(Support.class.getClassLoader(),
-        new Class<?>[] { LevelAccessor.class }, new InvocationHandler() {
+    static final LevelReader LEVEL = (LevelReader) Proxy.newProxyInstance(Support.class.getClassLoader(),
+        new Class<?>[] { LevelReader.class }, new InvocationHandler() {
             public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
                 switch (method.getName()) {
                     case "getBlockState": return at((BlockPos) args[0]);
@@ -37,10 +36,6 @@ public class Support {
                     case "getBlockEntity": return null;
                     case "getHeight": if (args == null) return 384; break;
                     case "getMinBuildHeight": return -64;
-                    case "scheduleTick": return null;
-                    case "isClientSide": return false;
-                    case "registryAccess": return RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
-                    case "getRandom": return net.minecraft.util.RandomSource.create(0L);
                     default:
                 }
                 if (method.isDefault()) return InvocationHandler.invokeDefault(proxy, method, args);
@@ -108,16 +103,6 @@ public class Support {
         return out;
     }
 
-    /** The sides whose change takes a state away at once when nothing holds it, as bits in stock's order. */
-    static int goes(BlockState s) {
-        fill(AIR);
-        if (beyondOneCell(s.getBlock()) || survives(s)) return 0;
-        int out = 0;
-        for (Direction d : Direction.values())
-            if (s.updateShape(d, AIR, LEVEL, AT, AT.relative(d)).isAir()) out |= 1 << d.ordinal();
-        return out;
-    }
-
     static boolean reactsToClick(Block b) throws Exception {
         for (Class<?> c = b.getClass(); c != BlockBehaviour.class && c != Block.class; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) if (m.getName().equals("useWithoutItem")) return true;
@@ -144,7 +129,7 @@ public class Support {
         Map<BitSet, Integer> sets = new LinkedHashMap<>();
         Map<String, Integer> kinds = new LinkedHashMap<>();
         kinds.put("", 0);
-        int[] rule = new int[all.size()], goes = new int[all.size()];
+        int[] rule = new int[all.size()];
         Set<String> skipped = new TreeSet<>();
         for (int id = 0; id < all.size(); id++) {
             BlockState s = all.get(id);
@@ -152,15 +137,13 @@ public class Support {
             StringBuilder key = new StringBuilder();
             for (int[] r : rules(s, all, probes, sets)) key.append(key.length() == 0 ? "" : ",").append(r[0]).append(':').append(r[1]);
             rule[id] = kinds.computeIfAbsent(key.toString(), k -> kinds.size());
-            goes[id] = goes(s);
         }
 
-        List<Integer> starts = new ArrayList<>(), ofRun = new ArrayList<>(), goesOf = new ArrayList<>();
+        List<Integer> starts = new ArrayList<>(), ofRun = new ArrayList<>();
         for (int i = 0; i < rule.length; i++) {
-            if (i > 0 && rule[i - 1] == rule[i] && goes[i - 1] == goes[i]) continue;
+            if (i > 0 && rule[i - 1] == rule[i]) continue;
             starts.add(i);
             ofRun.add(rule[i]);
-            goesOf.add(goes[i]);
         }
         List<Integer> ruleAt = new ArrayList<>(), sides = new ArrayList<>(), setOf = new ArrayList<>();
         for (String k : kinds.keySet()) {
@@ -192,7 +175,6 @@ public class Support {
         out.append("/// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive\nnamespace mc_proto\n\n");
         array(out, "SUPPORT_START", "u16", starts);
         array(out, "SUPPORT_RULE", "u16", ofRun);
-        array(out, "SUPPORT_GOES", "u8", goesOf);
         array(out, "SUPPORT_RULE_AT", "u16", ruleAt);
         array(out, "SUPPORT_SIDE", "u8", sides);
         array(out, "SUPPORT_SET", "u16", setOf);
@@ -224,24 +206,14 @@ pub fn passable_1211(state: u16) -> bool {
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
 pub fn support_rule_1211(state: u16) -> (u64, u64) {
-    let rule: u64 = SUPPORT_RULE[support_run(state)].to_u64()
-    (SUPPORT_RULE_AT[rule].to_u64(), SUPPORT_RULE_AT[rule + 1u64].to_u64())
-}
-
-/// Whether a state nothing holds goes at once when the neighbour on `side` changes.
-///
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour.updateShape
-pub fn support_goes_1211(state: u16, side: u64) -> bool { SUPPORT_GOES[support_run(state)].to_u64() >> side & 1u64 == 1u64 }
-
-/// @derived net/minecraft/world/level/block/Block.stateById
-priv fn support_run(state: u16) -> u64 {
     let lo: u64 = 0u64
     let hi: u64 = %du64
     while lo + 1u64 < hi {
         let mid: u64 = (lo + hi) / 2u64
         if SUPPORT_START[mid] <= state { lo = mid } else { hi = mid }
     }
-    lo
+    let rule: u64 = SUPPORT_RULE[lo].to_u64()
+    (SUPPORT_RULE_AT[rule].to_u64(), SUPPORT_RULE_AT[rule + 1u64].to_u64())
 }
 
 /// The side part `at` of a rule looks at.

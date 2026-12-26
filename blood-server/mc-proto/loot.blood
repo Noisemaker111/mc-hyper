@@ -17,8 +17,6 @@ pub struct LootData {
     pub told: Set<str>
     /// What a furnace makes of an item.
     pub smelts: Map<i32, i32>
-    /// Whether blocks have tables, which they do from 1.14.
-    pub has_blocks: bool = false
 }
 
 /// What a roll knows of what happened.
@@ -46,11 +44,6 @@ pub struct LootContext {
     pub unbuilt: Vec<str> = []
     /// Nobody did it: a block that fell apart by itself.
     pub nobody: bool = false
-    /// The dye of an unshorn sheep, and the name an old release's table gave the item in hand.
-    pub wool: str = ""
-    pub old_item: str = ""
-    /// How big a dead slime or magma cube was; 0 for what has no size.
-    pub size: i32 = 0
 }
 
 /// One entry a pool may pick.
@@ -86,42 +79,24 @@ pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
     std.path.join(server_dir, at[0])
 }
 
-/// Where a data file of any release goes among `LootData.files`: 1.13 moved them out of the assets, and
-/// 1.21 called every folder by one thing instead of many. Empty for what loot does not read.
-///
-/// @derived net/minecraft/core/registries/Registries.elementsDirPath
-priv fn loot_file(name: str) -> str {
-    let from: u64 = if name.starts_with("data/") { 5u64 } else if name.starts_with("assets/") { 7u64 } else { return "" }
-    if !name.ends_with(".json") { return "" }
-    let rest: str = name[from..name.len() - 5u64].clone()
-    let cut: u64 = rest.find("/") catch { NotFound => return "" }
-    let kind: str = rest[cut + 1u64..rest.len()].clone()
-    let folders: [(str, str); 8] = [
-        ("loot_table/", "loot_table/"), ("loot_tables/", "loot_table/"), ("tags/item/", "tags/item/"), ("tags/items/", "tags/item/"),
-        ("tags/entity_type/", "tags/entity_type/"), ("tags/entity_types/", "tags/entity_type/"), ("tags/enchantment/", "tags/enchantment/"), ("predicate/", "predicate/"),
-    ]
-    for (theirs, ours) in folders {
-        if kind.starts_with(theirs) { return "${rest[0u64..cut]}:$ours${kind[theirs.len()..kind.len()]}" }
-    }
-    ""
-}
-
-/// Takes the loot tables, tags and predicates out of the jar of any release, over any of the same name;
-/// returns how many tables it had.
+/// Takes the loot tables and tags out of a jar, over any of the same name; returns how many tables it had.
 ///
 /// @derived net/minecraft/server/ReloadableServerRegistries.reload
 pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.Fs } {
-    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_game(path)
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
     let .Some(jar) = opened else { return 0u64 }
     let tables: u64 = 0u64
     for name in jar.names.view_of() {
-        let key: str = loot_file(name)
-        if key.is_empty() { continue }
+        if !name.starts_with("data/") || !name.ends_with(".json") { continue }
+        let rest: str = name[5u64..name.len() - 5u64].clone()
+        let cut: u64 = rest.find("/") catch { NotFound => continue }
+        let kind: str = rest[cut + 1u64..rest.len()].clone()
+        let table: bool = kind.starts_with("loot_table/")
+        if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") { continue }
         let read = try jar.read_entry(name)
         let .Ok(raw) = read else { continue }
-        if key.contains(":loot_table/") { tables += 1u64 }
-        if key.contains(":loot_table/blocks/") { data.has_blocks = true }
-        data.files.insert(move key, move raw)
+        data.files.insert("${rest[0u64..cut]}:$kind", move raw)
+        if table { tables += 1u64 }
     }
     tables
 }
@@ -226,78 +201,6 @@ priv fn whole(c: std.json.Cursor, mut ctx: LootContext) -> i32 fails { std.json.
     }
 }
 
-// ---- other releases' words ---------------------------------------------------------
-
-/// What a condition or function is: 26 calls every one's name `type`.
-///
-/// @derived net/minecraft/world/level/storage/loot/functions/LootItemFunctions.TYPED_CODEC
-priv fn said_kind(c: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
-    let name: str = c.str_or(field, "")?
-    plain_name(if name.is_empty() { c.field("type")?.as_str()? } else { name })
-}
-
-/// A field by the name it has, or by the one it had.
-///
-/// @derived net/minecraft/advancements/critereon/ItemPredicate.CODEC
-priv fn either(c: std.json.Cursor, now: str, before: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
-    if c.opt_field(now)? is .Some(v) { return .Some(v) }
-    c.opt_field(before)?
-}
-
-/// Names 1.21.1 no longer uses, each before the one it uses now; `name:data` where the number picks.
-///
-/// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.MAP
-priv const RENAMED: str = "grass short_grass scute turtle_scute golden_rail powered_rail waterlily lily_pad record_13 music_disc_13 record_cat music_disc_cat skull:0 skeleton_skull skull:1 wither_skeleton_skull skull:2 zombie_head skull:3 player_head skull:4 creeper_head skull:5 dragon_head fish:0 cod fish:1 salmon fish:2 tropical_fish fish:3 pufferfish cooked_fish:0 cooked_cod cooked_fish:1 cooked_salmon coal:0 coal coal:1 charcoal golden_apple:0 golden_apple golden_apple:1 enchanted_golden_apple dye:0 ink_sac dye:1 red_dye dye:2 green_dye dye:3 cocoa_beans dye:4 lapis_lazuli dye:5 purple_dye dye:6 cyan_dye dye:7 light_gray_dye dye:8 gray_dye dye:9 pink_dye dye:10 lime_dye dye:11 yellow_dye dye:12 light_blue_dye dye:13 magenta_dye dye:14 orange_dye dye:15 bone_meal red_flower:0 poppy red_flower:1 blue_orchid red_flower:2 allium red_flower:3 azure_bluet red_flower:4 red_tulip red_flower:5 orange_tulip red_flower:6 white_tulip red_flower:7 pink_tulip red_flower:8 oxeye_daisy log:0 oak_log log:1 spruce_log log:2 birch_log log:3 jungle_log log2:0 acacia_log log2:1 dark_oak_log"
-
-/// The colours and woods in the order the old numbers count them.
-///
-/// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.MAP
-priv const OLD_COLOURS: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
-/// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.MAP
-priv const OLD_WOODS: str = "oak spruce birch jungle acacia dark_oak"
-
-/// An item by the name and number any release's table gives it.
-///
-/// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.updateItem
-priv fn item_of_any(name: str, number: i32) -> Option<i32> {
-    let plain: str = plain_name(name)
-    let kinds: str = if plain == "wool" { OLD_COLOURS } else if plain == "planks" || plain == "sapling" { OLD_WOODS } else { "" }
-    if !kinds.is_empty() {
-        let each = kinds.split(" ")
-        let at: u64 = number.to_i64().to_u64()
-        return if at < each.len() { item_id_1211("${each[at]}_$plain") } else { .None }
-    }
-    let list = RENAMED.split(" ")
-    for i in 0u64..list.len() / 2u64 {
-        if list[i * 2u64] == plain || list[i * 2u64] == "$plain:$number" { return item_id_1211(list[i * 2u64 + 1u64]) }
-    }
-    item_id_1211(name)
-}
-
-/// What 1.21.1 calls a block or mob, before what older tables call it.
-///
-/// @derived net/minecraft/util/datafix/DataFixers.addFixers
-priv const OLD_TABLES: str = "blocks/short_grass blocks/grass blocks/dirt_path blocks/grass_path entities/evoker entities/evocation_illager entities/vindicator entities/vindication_illager entities/mooshroom entities/mushroom_cow entities/snow_golem entities/snowman entities/zombified_piglin entities/zombie_pigman entities/sheep/light_gray entities/sheep/silver"
-
-/// The table this release has for a block or mob, by its name now or the one it had.
-///
-/// @derived net/minecraft/util/datafix/DataFixers.addFixers
-priv fn table_of_any(data: LootData, path: str) -> str {
-    if data.files.contains("minecraft:loot_table/$path") { return "minecraft:$path" }
-    let list = OLD_TABLES.split(" ")
-    for i in 0u64..list.len() / 2u64 {
-        if list[i * 2u64] == path { return "minecraft:${list[i * 2u64 + 1u64]}" }
-    }
-    "minecraft:$path"
-}
-
-/// The enchantment and treasure rules tables had before 1.21 wrote them out as tags.
-///
-/// @derived net/minecraft/world/item/enchantment/Enchantment.isDiscoverable
-priv const NEVER_ROLLED: str = "soul_speed swift_sneak wind_burst breach density"
-/// @derived net/minecraft/world/item/enchantment/Enchantment.isTreasureOnly
-priv const TREASURES: str = "binding_curse vanishing_curse frost_walker mending"
-
 // ---- tags and predicates ----------------------------------------------------------
 
 /// The names in a tag, each once, in the order stock keeps them.
@@ -343,36 +246,10 @@ priv fn in_bounds(want: std.json.Cursor, n: i32) -> bool fails { std.json.Bad } 
     n.to_f64() >= want.f64_or("min", -2147483648.0)? && n.to_f64() <= want.f64_or("max", 2147483647.0)?
 }
 
-/// Whether the item has each enchantment asked for.
-///
-/// @derived net/minecraft/advancements/critereon/ItemEnchantmentsPredicate.matches
-priv fn enchants_fit(data: LootData, want: std.json.Cursor, item: ItemStack) -> bool fails { std.json.Bad } {
-    let asked = want
-    loop {
-        let .Some(one) = asked.next_elem()? else { return true }
-        let ids = either(one, "enchantments", "enchantment")?
-        let found = false
-        for e in enchant_list(item.data).view_of() {
-            if ids is .Some(names) && !is_named(data, "enchantment", names, "minecraft:${enchantment_id_to_name(e.id)}")? { continue }
-            if one.opt_field("levels")? is .Some(levels) && !in_bounds(levels, e.level)? { continue }
-            found = true
-        }
-        if !found { return false }
-    }
-}
-
 /// @derived net/minecraft/advancements/critereon/ItemPredicate.test
 priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ctx: LootContext) -> bool fails { std.json.Bad } {
     if item.is_empty() { return false }
     if want.opt_field("items")? is .Some(items) && !is_named(data, "item", items, "minecraft:${item_name_1211(item.item_id)}")? { return false }
-    // Before 1.20.5 the item, its tag and its enchantments stood beside each other.
-    if want.opt_str("item")? is .Some(one) && item_of_any(one, 0) != .Some(item.item_id) { return false }
-    if want.opt_str("tag")? is .Some(tag) {
-        let names: Vec<str> = []
-        tag_names(data, "item", tag, mut names)?
-        if !names.contains("minecraft:${item_name_1211(item.item_id)}") { return false }
-    }
-    if want.opt_field("enchantments")? is .Some(asked) && !enchants_fit(data, asked, item)? { return false }
     let .Some(parts) = want.opt_field("predicates")? else { return true }
     loop {
         let .Some(part) = parts.next_field()? else { return true }
@@ -380,7 +257,17 @@ priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ct
             ctx.unbuilt.push("item predicate ${part.key_str()?}")
             return false
         }
-        if !enchants_fit(data, part.value, item)? { return false }
+        let asked = part.value
+        loop {
+            let .Some(one) = asked.next_elem()? else { break }
+            let found = false
+            for e in enchant_list(item.data).view_of() {
+                if one.opt_field("enchantments")? is .Some(ids) && !is_named(data, "enchantment", ids, "minecraft:${enchantment_id_to_name(e.id)}")? { continue }
+                if one.opt_field("levels")? is .Some(levels) && !in_bounds(levels, e.level)? { continue }
+                found = true
+            }
+            if !found { return false }
+        }
     }
 }
 
@@ -408,26 +295,15 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
     let parts = want
     loop {
         let .Some(part) = parts.next_field()? else { return true }
-        let asked: str = plain_name(part.key_str()?)
-        let ok: bool = if asked == "flags" && who == "this" {
+        let ok: bool = if part.key_str()? == "flags" && who == "this" {
             part.value.bool_or("is_on_fire", ctx.on_fire)? == ctx.on_fire
-        } else if (asked == "type" || asked == "entity_type") && who != "this" {
+        } else if part.key_str()? == "type" && who != "this" {
             ctx.attacker != "" && is_named(data, "entity_type", part.value, "minecraft:${ctx.attacker}")?
-        } else if asked == "equipment" && who != "this" {
+        } else if part.key_str()? == "equipment" && who != "this" {
             let hand = part.value.opt_field("mainhand")?
             hand is .Some(item) && (who == "attacker" || ctx.direct) && item_fits(data, item, ctx.weapon, mut ctx)?
-        } else if (asked == "type_specific" || asked == "type_specific/cube_mob") && who == "this" && part.value.opt_field("size")? is .Some(size) {
-            ctx.size > 0 && in_bounds(size, ctx.size)?
-        } else if asked == "type_specific" && who == "this" && part.value.opt_str("color")? is .Some(dye) {
-            ctx.wool == dye
-        } else if asked == "type_specific" && who == "this" && part.value.opt_field("sheared")?.is_some() {
-            part.value.bool_or("sheared", false)? == ctx.wool.is_empty()
-        } else if asked == "components" && who == "this" && part.value.opt_str("minecraft:sheep/color")? is .Some(dye) {
-            ctx.wool == dye
-        } else if asked == "type_specific/sheep" && who == "this" {
-            part.value.bool_or("sheared", false)? == ctx.wool.is_empty()
         } else {
-            ctx.unbuilt.push("$who's $asked")
+            ctx.unbuilt.push("$who's ${part.key_str()?}")
             false
         }
         if !ok { return false }
@@ -436,24 +312,12 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
 
 /// @derived net/minecraft/world/level/storage/loot/predicates/LootItemCondition.test
 priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
-    if c.kind()? is .Str {
-        let id: str = plain_name(c.as_str()?)
-        let .Some(raw) = data.files.get_view("minecraft:predicate/$id") else {
-            ctx.unbuilt.push("predicate $id")
-            return false
-        }
-        return condition_holds(data, std.json.Cursor.new(raw.view_of()), mut ctx)?
-    }
-    match said_kind(c, "condition")? {
+    match plain_name(c.field("condition")?.as_str()?) {
         "survives_explosion" => ctx.explosion <= 0.0f32 || next_float(mut ctx.rng) <= 1.0f32 / ctx.explosion,
         "killed_by_player" => ctx.by_player,
         "random_chance" => {
             let chance: f32 = number(c.field("chance")?, mut ctx)?
             next_float(mut ctx.rng) < chance
-        },
-        "random_chance_with_looting" => {
-            let more: f32 = c.field("looting_multiplier")?.as_f64()?.to_f32() * looting(ctx).to_f32()
-            next_float(mut ctx.rng) < c.field("chance")?.as_f64()?.to_f32() + more
         },
         "random_chance_with_enchanted_bonus" => {
             let level: i32 = level_of(c, ctx.weapon)?
@@ -484,13 +348,6 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
                 .None => true,
             }
         },
-        "match_block" => {
-            if c.opt_field("blocks")? is .Some(names) && !is_named(data, "block", names, worldgen.state_id_to_block_name_1211(ctx.block))? { return false }
-            match c.opt_field("state")? {
-                .Some(want) => state_fits(ctx.block, want)?,
-                .None => true,
-            }
-        },
         "location_check" => {
             let dy: i64 = c.i64_or("offsetY", 0i64)?
             let there: u16 = if dy > 0i64 { ctx.above } else if dy < 0i64 { ctx.below } else { ctx.block }
@@ -498,8 +355,7 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
                 ctx.unbuilt.push("location_check without a block")
                 return false
             }
-            let names = either(want, "blocks", "block")?
-            if names is .Some(any) && !is_named(data, "block", any, worldgen.state_id_to_block_name_1211(there))? { return false }
+            if want.opt_str("blocks")? is .Some(name) && !is_block(there, plain_name(name)) { return false }
             match want.opt_field("state")? {
                 .Some(props) => state_fits(there, props)?,
                 .None => true,
@@ -507,14 +363,13 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
         },
         "entity_properties" => {
             if ctx.nobody && c.str_or("entity", "this")? == "this" && c.opt_field("predicate")?.is_some() { return false }
-            if c.opt_field("properties")? is .Some(old) { return old.bool_or("on_fire", ctx.on_fire)? == ctx.on_fire }
             match c.opt_field("predicate")? {
                 .Some(want) => entity_fits(data, c.str_or("entity", "this")?, want, mut ctx)?,
                 .None => true,
             }
         },
         "inverted" => !condition_holds(data, c.field("term")?, mut ctx)?,
-        "any_of" | "alternative" => {
+        "any_of" => {
             let terms = c.field("terms")?
             loop {
                 let .Some(t) = terms.next_elem()? else { return false }
@@ -542,10 +397,7 @@ priv fn each_holds(data: LootData, terms: std.json.Cursor, mut ctx: LootContext)
 priv fn all_hold(data: LootData, owner: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
     match owner.opt_field("conditions")? {
         .Some(terms) => each_holds(data, terms, mut ctx)?,
-        .None => match owner.opt_field("condition")? {
-            .Some(one) => condition_holds(data, one, mut ctx)?,
-            .None => true,
-        },
+        .None => true,
     }
 }
 
@@ -553,13 +405,6 @@ priv fn all_hold(data: LootData, owner: std.json.Cursor, mut ctx: LootContext) -
 priv fn level_of(c: std.json.Cursor, item: ItemStack) -> i32 fails { std.json.Bad } {
     let .Some(id) = enchantment_name_to_id(plain_name(c.field("enchantment")?.as_str()?)) else { return 0 }
     enchant_level(item.data, id)
-}
-
-/// The looting of what killed it.
-///
-/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getMobLooting
-priv fn looting(ctx: LootContext) -> i32 {
-    if enchantment_name_to_id("looting") is .Some(id) { enchant_level(ctx.weapon.data, id) } else { 0 }
 }
 
 /// @derived net/minecraft/world/item/enchantment/LevelBasedValue$Linear.calculate
@@ -575,7 +420,7 @@ priv fn by_level(c: std.json.Cursor, level: i32) -> f32 fails { std.json.Bad } {
 /// @derived net/minecraft/core/HolderSet.stream
 priv fn enchant_options(data: LootData, f: std.json.Cursor) -> Vec<i32> fails { std.json.Bad } {
     let names: Vec<str> = []
-    if either(f, "options", "enchantments")? is .Some(want) {
+    if f.opt_field("options")? is .Some(want) {
         if want.kind()? is .Array {
             let list = want
             loop {
@@ -587,10 +432,7 @@ priv fn enchant_options(data: LootData, f: std.json.Cursor) -> Vec<i32> fails { 
             if id.starts_with("#") { tag_names(data, "enchantment", id[1u64..id.len()].clone(), mut names)? } else { names.push(id) }
         }
     } else {
-        let treasure: bool = f.bool_or("treasure", said_kind(f, "function")? == "enchant_randomly")?
-        for name in ENCHANT_NAMES.split(" ").view_of() {
-            if !NEVER_ROLLED.split(" ").contains(name) && (treasure || !TREASURES.split(" ").contains(name)) { names.push(name.clone()) }
-        }
+        names = ENCHANT_NAMES.split(" ")
     }
     let out: Vec<i32> = []
     for name in names.view_of() {
@@ -641,13 +483,13 @@ priv fn bonus_count(f: std.json.Cursor, count: i32, level: i32, mut ctx: LootCon
 /// @derived net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction.apply
 priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: LootContext) fails { std.json.Bad } {
     if !all_hold(data, f, mut ctx)? { return }
-    match said_kind(f, "function")? {
+    match plain_name(f.field("function")?.as_str()?) {
         "set_count" => {
             let held: i32 = if f.bool_or("add", false)? { st.count } else { 0 }
             st.count = held + whole(f.field("count")?, mut ctx)?
         },
-        "enchanted_count_increase" | "looting_enchant" => {
-            let level: i32 = if f.opt_field("enchantment")?.is_some() { level_of(f, ctx.weapon)? } else { looting(ctx) }
+        "enchanted_count_increase" => {
+            let level: i32 = level_of(f, ctx.weapon)?
             if level == 0 { return }
             st.count += round_half_up(level.to_f32() * number(f.field("count")?, mut ctx)?)
             let most: i32 = f.i64_or("limit", 0i64)?.to_i32()
@@ -722,20 +564,7 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
                 if effect_by_name(plain_name(e.field("type")?.as_str()?)) is .Some(id) { st.data.stew = id + 1 }
             }
         },
-        "set_nbt" => {
-            let tag: str = f.field("tag")?.as_str()?
-            let head: str = "{Potion:\""
-            if tag.starts_with(head) && tag.ends_with("\"}") {
-                st.data.potion = potion_by_name(tag[head.len()..tag.len() - 2u64].clone())
-            } else {
-                ctx.unbuilt.push("tag $tag")
-            }
-        },
-        "set_data" => {
-            let number: i32 = whole(f.field("data")?, mut ctx)?
-            if item_of_any(ctx.old_item, number) is .Some(item) { st.item_id = item }
-        },
-        "copy_components" | "copy_name" | "copy_nbt" | "set_contents" => {},
+        "copy_components" => {},
         other => { ctx.unbuilt.push("function $other") },
     }
 }
@@ -761,14 +590,7 @@ priv fn hand_out(data: LootData, made: ItemStack, mut ctx: LootContext, mut out:
 /// @derived net/minecraft/world/level/storage/loot/functions/FunctionUserBuilder.apply
 priv fn enter(owner: std.json.Cursor, mut ctx: LootContext) fails { std.json.Bad } {
     let raw: Vec<u8> = []
-    if owner.opt_field("functions")? is .Some(list) {
-        raw.push_bytes(list.raw()?)
-    } else if owner.opt_field("modifier")? is .Some(one) {
-        let many: bool = one.kind()? is .Array
-        if !many { raw.push_bytes(std.bytes.of_str("[").view_of()) }
-        raw.push_bytes(one.raw()?)
-        if !many { raw.push_bytes(std.bytes.of_str("]").view_of()) }
-    }
+    if owner.opt_field("functions")? is .Some(list) { raw.push_bytes(list.raw()?) }
     ctx.scopes.push(move raw)
 }
 
@@ -833,8 +655,7 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
     match plain_name(entry.field("type")?.as_str()?) {
         "item" => {
             let name: str = entry.field("name")?.as_str()?
-            ctx.old_item = name.clone()
-            match item_of_any(name, 0) {
+            match item_id_1211(name) {
                 .Some(item) => hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)?,
                 .None => { ctx.unbuilt.push("item $name") },
             }
@@ -851,7 +672,7 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
             }
         },
         "loot_table" => {
-            let value = entry.opt_field("value")? ?? entry.field("name")?
+            let value = entry.field("value")?
             if value.kind()? is .Str { roll_table(data, value.as_str()?, mut ctx, mut out)? } else { roll_body(data, value, mut ctx, mut out)? }
         },
         "empty" => {},
@@ -935,11 +756,11 @@ pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContex
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDrops
 pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: ItemStack, explosion: f32, nobody: bool) -> Vec<ItemStack> {
-    if !host.loot.has_blocks {
+    if host.loot.files.is_empty() {
         return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
     }
     let name: str = plain_name(worldgen.state_id_to_block_name_1211(state))
-    let table: str = table_of_any(host.loot, "blocks/$name")
+    let table: str = "minecraft:blocks/$name"
     if !host.loot.files.contains(table_file(table)) {
         // On a wall it drops like the one on the ground; the rest without a table drop nothing.
         if !name.contains("wall_") { return [] }
@@ -975,15 +796,6 @@ priv fn loot_random(mut host: WorldHost) -> JavaRandom {
     JavaRandom.from_long((mech_next_u64(mut host.mech) >> 1u64).to_i64())
 }
 
-/// How big a slime or magma cube is: what it was made with, and 1 when nothing said.
-///
-/// @derived net/minecraft/world/entity/monster/Slime.readAdditionalSaveData
-priv fn cube_size(host: WorldHost, eid: i32) -> i32 {
-    let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return 1 }
-    let root = anvil.decode_nbt(kept.view_of()) catch { _ => return 1 }
-    (pd_int(root.value, "Size") ?? 0i64).to_i32() + 1
-}
-
 /// What a dead mob leaves: nothing from the young, or with `doMobLoot` off.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
@@ -998,13 +810,8 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
         mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ai])
     } else { "" }
     let ctx = LootContext { rng: loot_random(mut host), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
-    if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
-    if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
-    // From 1.21.2 the sheep's own table asks for its wool; before that each colour's asked for the sheep's.
-    let asks: bool = if host.loot.files.get_view("minecraft:loot_table/entities/sheep") is .Some(raw) { (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("entities/sheep/") } else { false }
-    let path: str = if ctx.wool.is_empty() || asks { "entities/$name" } else { "entities/sheep/${ctx.wool}" }
-    let table: str = table_of_any(host.loot, path)
-    host.loot.roll(table, 0i64, mut ctx)
+    let table: str = if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { "sheep/${dye_name(coat)}" } else { name }
+    host.loot.roll("minecraft:entities/$table", 0i64, mut ctx)
 }
 
 /// The places `0..n` as a shuffle leaves them.

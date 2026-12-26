@@ -89,41 +89,17 @@ priv fn is_soil(state: u16) -> bool {
 priv fn dirt() -> u16 { worldgen.block_default_state_1211("minecraft:dirt") ?? mc_world.AIR_STATE }
 
 /// What is left of `state` when the neighbour on side `from` no longer holds it: nothing to
-/// report while it still stands. A waterlogged block leaves its water.
+/// report while it still stands. Soil turns back to dirt, a waterlogged block leaves its water.
 ///
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+/// @derived net/minecraft/world/level/block/FarmBlock.turnToDirt
 pub fn fallen_state(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> Option<u16> {
     if reach_kind(state) != 0u8 { return reach_update(host, dim, pos, state) }
+    if !hangs_on(state, from) || supported_at(host, dim, pos, state) { return .None }
     let name: str = worldgen.state_id_to_block_name_1211(state)
-    if name == "minecraft:vine" || name == "minecraft:glow_lichen" || name == "minecraft:sculk_vein" { return lost_faces(host, dim, pos, state, from) }
-    if !support_goes_1211(state, from) || supported_at(host, dim, pos, state) { return .None }
+    if is_soil(state) { return .Some(dirt()) }
     let wet: bool = worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "true"
     let grows_in_water: bool = name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" || name == "minecraft:kelp" || name == "minecraft:kelp_plant"
     .Some(if wet || grows_in_water { mc_world.WATER_STATE } else { mc_world.AIR_STATE })
-}
-
-/// Vines and lichen let go of a face at a time, and are gone with the last. A vine may also hang from
-/// the same face of the vine above it.
-///
-/// @derived net/minecraft/world/level/block/MultifaceBlock.updateShape
-/// @derived net/minecraft/world/level/block/VineBlock.getUpdatedState
-priv fn lost_faces(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> Option<u16> {
-    let faces: [str; 6] = ["down", "up", "north", "south", "west", "east"]
-    let vine: bool = worldgen.state_id_to_block_name_1211(state) == "minecraft:vine"
-    if vine && from == 0u64 { return .None }
-    let over: u16 = peek(host, dim, step(pos, 1u64))
-    let out: u16 = state
-    let any: bool = false
-    for side in 0u64..6u64 {
-        if !(worldgen.state_get_prop_1211(state, faces[side]) is .Some(v) && v == "true") { continue }
-        let hung: bool = vine && side > 1u64 && worldgen.state_id_to_block_idx_1211(over) == worldgen.state_id_to_block_idx_1211(state)
-            && worldgen.state_get_prop_1211(over, faces[side]) is .Some(v) && v == "true"
-        let holds: bool = !vine && side != from || hung || sturdy(host, peek(host, dim, step(pos, side)), side ^ 1u64)
-        if holds { any = true } else { out = worldgen.state_with_prop_1211(out, faces[side], "false") }
-    }
-    if out == state { return .None }
-    let wet: bool = worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "true"
-    .Some(if any { out } else if wet { mc_world.WATER_STATE } else { mc_world.AIR_STATE })
 }
 
 /// Stock's order of the ways a player looks, the face they clicked first.
