@@ -334,7 +334,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             spawn_surface_y = if sy <= mc_world.CHUNK_MIN_Y { 64i32 } else { sy }
         }
         let no_nbt: Vec<u8> = []
-        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of())
+        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of(), mc_world.ModBlocks {})
         let stored_light: bool = false
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
@@ -479,7 +479,7 @@ pub fn WorldHost.load_or_generate(
     }
     // A folder of a newer release has that release's blocks and items; a pack of mods brings its own.
     if pack.blocks.blocks.is_empty() && pack.items.is_empty() {
-        if read_level(world_dir) is .Some(level) && begun_in(level) > DROP_IN_DATA_VERSION { pack = newer_content() }
+        if read_level(world_dir) is .Some(level) && begun_in(level) > DROP_IN_DATA_VERSION { pack = newer_content(begun_in(level)) }
     }
     let light_props = mc_world.LightProps.new()
     light_props.add_mods(pack.blocks)
@@ -703,7 +703,7 @@ pub fn WorldHost.load_or_generate(
             }
         }
 
-        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of(), books.pack.blocks)
         let stored_light: bool = has_stored_light(from_disk, disk_nbt.view_of())
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
@@ -929,7 +929,7 @@ pub fn WorldHost.ensure_chunk_loaded(
         },
     }
 
-    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of(), host.books.pack.blocks)
 
     // Insert chunk into existing RegionBucket or create a new RegionBucket dynamically.
     let bucket_opt = host.regions.share_bucket(rp)
@@ -1385,7 +1385,7 @@ pub fn WorldHost.save_dirty_chunks(
                     }
                     // Generated ground has chests, beds and bells with no record yet.
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.block_entity_cells(cp)
+                        r.block_entity_cells(cp, host.books.pack.blocks)
                     }
                     bucket.release()
                     let hm_longs: Vec<u64> = hm_opt ?? []
@@ -1409,7 +1409,7 @@ pub fn WorldHost.save_dirty_chunks(
                         r.encode_chunk_anvil_nbt(cp, last_update, host.books.pack.blocks)
                     }
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.block_entity_cells(cp)
+                        r.block_entity_cells(cp, host.books.pack.blocks)
                     }
                     bucket.release()
                     let .Some(root) = root_opt else {

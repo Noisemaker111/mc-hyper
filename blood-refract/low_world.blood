@@ -152,6 +152,7 @@ priv fn entity_nbt(t: Tables, mut d: Doc, kind: i64, x: i64, y: i64, z: i64, dat
             d.push(out, child)
         }
     }
+    old_defaults(t, mut d, kind, out)
     let _ = block_data_down(t, mut d, out)
     d.nbt_str(out, "id", "minecraft:${t.block_entity_names[kind.to_u64()]}")
     d.nbt_int(out, "x", 3u8, x)
@@ -368,6 +369,38 @@ pub fn block_data_down(t: Tables, mut d: Doc, nbt: u32) -> u32 {
     }
     if d.n[nbt.to_u64()].kind == K_STRUCT && d.count(nbt) == 0 { return d.null() }
     nbt
+}
+
+/// The server's numbers for a spawner and a decorated pot.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntityType.<clinit>
+priv const SPAWNER_TYPE: i64 = 9
+priv const POT_TYPE: i64 = 40
+
+/// What a block entity of this kind always said to an older client: until 1.18 a spawner called up pigs unless told
+/// otherwise, and until 1.20.2 a pot named its four plain bricks.
+///
+/// @derived net/minecraft/world/level/block/entity/DecoratedPotBlockEntity.Decorations.save
+/// @derived net/minecraft/world/level/BaseSpawner.save
+pub fn old_defaults(t: Tables, mut d: Doc, kind: i64, nbt: u32) {
+    let pigs: bool = kind == SPAWNER_TYPE && t.proto < P_1_18 && d.find(nbt, "SpawnData").is_none()
+    let bricks: bool = kind == POT_TYPE && t.proto < P_1_20_2 && d.find(nbt, "sherds").is_none()
+    if !pigs && !bricks { return }
+    // With nothing to say there was no compound at all.
+    d.n[nbt.to_u64()].kind = K_STRUCT
+    d.n[nbt.to_u64()].tag = 10u8
+    if pigs {
+        let pig = d.nbt(10u8)
+        d.nbt_str(pig, "id", "minecraft:pig")
+        d.set(nbt, "SpawnData", pig)
+    } else {
+        let faces = d.nbt(9u8)
+        for _ in 0..4 {
+            let brick = d.add(Node { kind: K_STR, tag: 8u8, s: "minecraft:brick" })
+            d.push(faces, brick)
+        }
+        d.set(nbt, "sherds", faces)
+    }
 }
 
 priv fn drop_fields(mut d: Doc, nbt: u32, gone: [str]) {
