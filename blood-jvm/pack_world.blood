@@ -291,25 +291,34 @@ priv const BOUND_NATIVES: [str; 17] = [
     "net/minecraft/class_4970$$class_4971$$class_3752 <init>", "net/minecraft/class_2248 method_9614",
 ]
 
-/// The natives of the program's world and shape tie that found nothing to bind to in this pack: the class is not in it, or
-/// the loaded class has no such method. A class that has not been needed yet is not asked about.
+/// The classes those natives are in, by the program's own names.
+/// @derived none
+pub fn bound_owners() -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in BOUND_NATIVES {
+        let at = entry.find(" ") catch { _ => continue }
+        let owner = entry[0u64..at].clone()
+        if !out.contains(owner) { out.push(owner) }
+    }
+    out
+}
+
+/// The natives of the program's world and shape tie that found nothing to bind to once their classes are loaded: the loaded
+/// class has no such method under the pack's names.
 /// @derived JNI RegisterNatives
-pub fn Vm.unbound_natives(mut vm: Vm) -> Vec<str> needs { std.sys.Fs } {
+pub fn Vm.unbound_natives(vm: Vm) -> Vec<str> {
     let out: Vec<str> = []
     for entry in BOUND_NATIVES {
         let at = entry.find(" ") catch { _ => continue }
         let owner = entry[0u64..at].clone()
         let name = entry[at + 1u64..entry.len()].clone()
         let game = game_name(vm, owner)
-        let .Some(cid) = vm.state.class_map.lookup(game) else {
-            if vm.classpath.read_class_bytes(game).is_none() { out.push("$game: no such class in this pack (for $name)") }
-            continue
-        }
+        let .Some(cid) = vm.state.class_map.lookup(game) else { continue }
         let found = false
         for m in vm.classes.view_of()[cid.to_u64()].methods.view_of() {
             if layer_method(vm.state, m.name, m.descriptor) == name && (m.access_flags & ACC_NATIVE) != 0u16 { found = true }
         }
-        if !found { out.push("$game: no method of its answers to $name") }
+        if !found { out.push("$game has no method of its answers to $name") }
     }
     out
 }
