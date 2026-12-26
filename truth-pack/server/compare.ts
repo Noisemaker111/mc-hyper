@@ -98,8 +98,10 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
   const claimed = new Set<Happening>();
   const say = (value: string | null) => (value === null ? "" : ` = ${value}`);
   const had = (last: string | null | undefined, wanted: string | null) => (last === undefined ? "nothing" : same(wanted, last) ? "already, before this step" : last);
-  // Demands in the order of their moments, so that each takes the first of ours that will do.
+  // Demands in the order of their moments, so that each takes the first of ours that will do. What stock only sometimes did more of is
+  // taken last, or a step would take as its extra what the next one is owed; and each looks among its own step's before a neighbour's.
   const all = expected.flatMap((step, i) => step.must.map((demand) => ({ step, i, demand })));
+  const extra: (() => void)[] = [];
   for (const { step, i, demand } of all) {
     const [facet, key, value, lo, hi, least = 1, most = 1] = demand;
     const feature = nameOf(round, step, facet);
@@ -110,8 +112,10 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
     const mine = ours.happened.get(key) ?? [], free = mine.filter((h) => !claimed.has(h) && same(value, h.value));
     // A few takes show about half of how far a moment can stray, so it may stray as far again as they did.
     // A step that waited spans all of the wait already, and must not reach back for what the step before it is owed.
-    const slack = step.waits ? TICKS : TICKS + hi - lo, due = free.filter((h) => h.at >= step.from + lo - slack && h.at <= step.from + hi + slack).slice(0, most);
+    const slack = step.waits ? TICKS : TICKS + hi - lo, fits = (h: Happening) => h.at >= step.from + lo - slack && h.at <= step.from + hi + slack, own = (h: Happening) => h.at > step.from && h.at <= step.to;
+    const due = [...free.filter((h) => fits(h) && own(h)), ...free.filter((h) => fits(h) && !own(h))].slice(0, least);
     due.forEach((h) => claimed.add(h));
+    if (most > least) extra.push(() => free.filter((h) => fits(h) && !claimed.has(h)).slice(0, most - least).forEach((h) => claimed.add(h)));
     if (due.length >= least) continue;
     stray?.(i, key, demand);
     const near = free.filter((h) => h.at > step.from - GRACE && h.at <= step.to + GRACE)[0];
@@ -119,6 +123,7 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
       : near ? `${key}${say(value)}: stock ${lo} to ${hi} ms into the step, ours ${near.at - step.from}`
       : value === null ? `missing: ${key}` : `${key}: stock ${value}, ours ${had(mine.findLast((h) => h.at <= step.to + TICKS)?.value, value)}`);
   }
+  extra.forEach((take) => take());
   const may = expected.map((s) => new Set(s.may.map(unnumbered)));
   for (const [key, mine] of ours.happened) for (const h of mine) {
     if (claimed.has(h)) continue;
