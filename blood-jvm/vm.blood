@@ -11,12 +11,14 @@ pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
     (xu | zu | yu).to_i64()
 }
 
+@derive(bind.Pack)
 pub struct EventHook {
     pub event_name: str
     pub callback_ref: u32
 }
 
 /// Pure-Blood host world state exposed to Java mod bytecode via `mc/World`.
+@derive(bind.Pack)
 pub struct WorldHost {
     pub blocks: Map<i64, i32>
     pub get_calls: u64
@@ -66,6 +68,7 @@ pub fn WorldHost.non_air_count(w: WorldHost) -> u64 {
 
 // ── Pre-indexed loaded class representation ─────────────────────────────────
 
+@derive(bind.Pack)
 pub enum BsmArg {
     Int { v: i32 }
     Long { v: i64 }
@@ -79,6 +82,7 @@ pub enum BsmArg {
     Dynamic { index: u16 }
 }
 
+@derive(bind.Pack)
 pub struct ResolvedBsm {
     pub ref_kind: u8
     pub owner: str
@@ -87,6 +91,7 @@ pub struct ResolvedBsm {
     pub args: Vec<BsmArg>
 }
 
+@derive(bind.Pack)
 pub enum ResolvedCp {
     None
     Int { v: i32 }
@@ -102,17 +107,20 @@ pub enum ResolvedCp {
     Dynamic { bsm_idx: u16, name: str, descriptor: str }
 }
 
+@derive(bind.Pack)
 pub struct OwnFieldSpec {
     pub name: str
     pub default_val: JvmVal
 }
 
+@derive(bind.Pack)
 pub struct LoadedFieldMeta {
     pub name: str
     pub descriptor: str
     pub access_flags: u16
 }
 
+@derive(bind.Pack)
 pub struct LoadedMethod {
     pub name: str
     pub descriptor: str
@@ -134,6 +142,7 @@ pub struct LoadedMethod {
     pub calls: u32
 }
 
+@derive(bind.Pack)
 pub struct LoadedClass {
     pub class_id: u32
     /// Binary name in internal form.
@@ -168,7 +177,7 @@ pub struct LoadedClass {
 
 /// Quickened bytecode site. `key` 0 = unresolved; field, static-field, `invokestatic` and `invokespecial`
 /// sites use 1; virtual/interface sites use `receiver class id + 2`.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct SiteCache {
     pub key: u32
     pub cid: u32
@@ -177,6 +186,7 @@ pub struct SiteCache {
 }
 
 /// One Java call-stack entry; `Named` covers frames that have no loaded method.
+@derive(bind.Pack)
 pub enum FrameRef {
     Method { cid: u32, midx: u32 }
     Named { full_key: str }
@@ -211,6 +221,7 @@ priv fn site_put(mut state: VmState, cidx: u64, idx: u64, site: SiteCache) {
     state.sites[cidx][idx] = site
 }
 
+@derive(bind.Pack)
 pub struct VmState {
     /// Per class, per constant-pool index: resolved field slot / method target of a bytecode site.
     pub sites: Vec<Vec<SiteCache>>
@@ -250,6 +261,10 @@ pub struct VmState {
     pub main_thread_ref: u32
     pub app_class_loader_ref: u32
     pub open_dirs: Vec<JvmOpenDir>
+    /// What the program has that no other process could take over (`saved_start.blood`); empty while there is nothing.
+    pub unsavable: str
+    /// Files mapped while a start is made that will be kept: they are mapped at the same addresses again.
+    pub kept_maps: Vec<KeptMap>
     /// `ProtectionDomain` per defining archive (`u32::MAX`: the JDK's own modules).
     pub protection_domains: Map<u32, u32>
     pub std_streams: Map<str, JvmVal>
@@ -293,6 +308,9 @@ pub struct VmState {
     pub linked_sites: Map<u64, LinkedCall>
     /// `invokedynamic` sites that make lambdas without method handle frames (`lambda_sites.blood`).
     pub lambda_sites: Map<u64, LambdaSite>
+    /// Call sites a host body answers, by class and pool index (`host_routes.blood`), and who answered the last one.
+    pub host_routes: Map<u64, HostRoute>
+    pub host_answered: u32
     /// The array class each `anewarray` site has resolved to. Resolving can load a class through a Java loader, so
     /// compiled code's in-place step (`jit_in_place.blood`) only takes a site that is already here.
     pub array_sites: Map<u64, str>
@@ -411,6 +429,8 @@ pub fn Vm.new() -> Vm {
             main_thread_ref: 0u32,
             app_class_loader_ref: 0u32,
             open_dirs: [],
+            unsavable: "",
+            kept_maps: [],
             protection_domains: Map.new(),
             std_streams: Map.new(),
             thread_depth: 0u32,
@@ -437,6 +457,8 @@ pub fn Vm.new() -> Vm {
             leaf_target: (0u32, 0u64),
             linked_sites: Map.new(),
             lambda_sites: Map.new(),
+            host_routes: Map.new(),
+            host_answered: 0u32,
             array_sites: Map.new(),
             linked_constants: Map.new(),
             handle_slots: .None,

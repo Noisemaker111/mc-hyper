@@ -1,6 +1,7 @@
 /// The JVM heap and its allocators.
 namespace jvm
 
+@derive(bind.Pack)
 pub struct JvmHeap {
     pub kinds: Vec<HeapKind>
     pub instances: Vec<HeapInstance>
@@ -105,11 +106,13 @@ pub fn JvmHeap.new() -> JvmHeap {
 }
 
 /// @derived java/lang/AbstractStringBuilder
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct BuilderLayout {
     pub value: u64
     pub coder: u64
     pub count: u64
+    /// `StringBuffer.toStringCache`.
+    pub cache: Option<u64>
 }
 
 /// The characters of a JDK `StringBuilder` or `StringBuffer` instance: `count` units of `value` in `coder`.
@@ -129,13 +132,21 @@ pub fn builder_text(heap: JvmHeap, inst: u32) -> Option<str> {
 /// The first `count` characters of a `String`-style `byte[]`: LATIN1 (coder 0) or little-endian UTF16 (1).
 /// @derived java/lang/StringUTF16.getChar
 pub fn decode_java_bytes(src: [i8], coder: i32, count: u64) -> str {
-    let tb = std.text.Builder.new()
     if coder == 0i32 {
+        // ASCII, as nearly all of it is, is its own UTF-8.
+        let plain = std.bytes.Bytes.with_capacity(count)
+        for k in 0u64..count {
+            if src[k] < 0i8 { break }
+            plain.push_byte(src[k].to_u8())
+        }
+        if plain.len() == count { return (move plain).into_str() ?? "" }
+        let tb = std.text.Builder.new()
         for k in 0u64..count {
             let _n = tb.push_scalar(src[k].to_u8().to_u32())
         }
         return tb.finish()
     }
+    let tb = std.text.Builder.new()
     let end = count * 2u64
     let k = 0u64
     while k + 1u64 < end {
@@ -167,7 +178,7 @@ pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
 
 /// Cached facts about one host string.
 /// @derived java/lang/String.value, java/lang/String.coder, java/lang/String.hash
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct StrInfo {
     pub known: bool
     pub ascii: bool
@@ -537,6 +548,7 @@ pub fn JvmHeap.alloc_ref_array(mut h: JvmHeap, array_class: str, move data: Vec<
 
 /// Free lists: reclaimed object ids (`slots`) and payload slots, one list per arena.
 /// @derived JVMS §2.5.3 heap: automatic storage management
+@derive(bind.Pack)
 pub struct HeapFree {
     pub slots: Vec<u32>
     pub instances: Vec<u32>

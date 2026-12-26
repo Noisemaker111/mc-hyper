@@ -14,7 +14,7 @@ priv fn make_test_uuid(seed_byte: u8) -> Vec<u8> {
 priv fn flat_surroundings(mut host: WorldHost) needs { std.sys.Fs } {
     let was: bool = host.rules.flat
     host.rules.flat = true
-    let reach: i32 = host.chunk_radius + 2
+    let reach: i32 = host.chunk_radius + 3 // a player may be put down a chunk away from the middle
     for dz in -reach..=reach {
         for dx in -reach..=reach { let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: dx, z: dz }) }
     }
@@ -640,7 +640,9 @@ priv fn run_phase8_end_dragon_and_enchanting(
 
     // 4. Step through the activated Exit Portal -> returns cleanly to Overworld!
     slots[0].conn.portal_cooldown_ticks = 0u16
+    host.rules.flat = true // the ground at home was unloaded meanwhile, and nothing here is about how it grows back
     send_move_pos_test(mut slots, 0u64, 1.5, host.end_gen.router.fountain_y.to_f64(), 0.5, cfg, shared, mut host)
+    host.rules.flat = false
     assert slots[0].conn.dimension == DIM_OVERWORLD
 
     // 5. Build Enchanting Table + 15 Bookshelves in Overworld, open screen (type=13), enchant diamond sword at level 30!
@@ -1191,6 +1193,9 @@ test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvent
         flat_surroundings(mut host)
         drive_client_to_play(mut slots, 0u64, "ApiTester", 94u8, cfg, shared, mut host)
 
+        // A plugin's command may be named with a slash (`//walls`), and the line is its to read.
+        let (slashed_reply, _) = execute_admin_command(.Some(0u64), "//walls  glass", cfg, mut slots, mut host)
+        assert slashed_reply == unknown_command("/walls  glass")
         let (ping_reply, _) = execute_admin_command(.Some(0u64), "/waystone_ping", cfg, mut slots, mut host)
         assert ping_reply == "Waystones OK (Zero-JVM)"
         let (give_reply, _) = execute_admin_command(.Some(0u64), "/give @s hypermod:hyper_ruby 3", cfg, mut slots, mut host)
@@ -1262,7 +1267,7 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
         }
 
         // 3. Generate exact located Ocean Monument chunk and verify its signature block
-        let mon_loc = host.overworld_gen.locate_structure("monument", 0, 0)
+        let mon_loc = Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure("monument", 0, 0) }
         let mon_ok = false
         if mon_loc is .Some((mx, my, mz)) {
             let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: mc_world.floor_div_16(mx), z: mc_world.floor_div_16(mz) })
@@ -1396,7 +1401,7 @@ priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
     false
 }
 
-@tag("terrain")
+@tag("terrain") // a job that asks for a single test builds it by itself and reuses nothing of trunk's
 test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Chamber/Mansion/Igloo LootTables" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         // 1. Verify Brigadier CommandsS2C wire payload is stock's operator tree
@@ -1445,7 +1450,7 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
 
         // Trial Chamber blocks and igloos are not checked: no structure templates here (blood-server/README.md).
         let wm_ok = false
-        if host.overworld_gen.locate_structure("woodland_mansion", 0, 0) is .Some((wx, wy, wz)) {
+        if Shared.with_mutex(host.ground.land, { mut eng => eng.locate_structure("woodland_mansion", 0, 0) }) is .Some((wx, wy, wz)) {
             let wcx: i32 = mc_world.floor_div_16(wx)
             let wcz: i32 = mc_world.floor_div_16(wz)
             for dz in -2i32..=2i32 {
@@ -1461,7 +1466,7 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
         }
 
         let sh_ok = false
-        if host.overworld_gen.locate_structure("swamp_hut", 0, 0) is .Some((sx, sy, sz)) {
+        if Shared.with_mutex(host.ground.land, { mut eng => eng.locate_structure("swamp_hut", 0, 0) }) is .Some((sx, sy, sz)) {
             let scx: i32 = mc_world.floor_div_16(sx)
             let scz: i32 = mc_world.floor_div_16(sz)
             for dz in -1i32..=1i32 {

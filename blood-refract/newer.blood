@@ -112,6 +112,21 @@ priv fn sneak(t: Tables, mut s: Session, down: bool) {
     emit(t.server, mut s, false, "play", "entity_action", d, root)
 }
 
+/// 26.3 put "the face being dug changed" second among a player's actions, and 26.4 "stop using without finishing"
+/// eighth; every later action moved up. Puts the number back as 1.21.1 counts, false when 1.21.1 has no such action.
+///
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action
+priv fn dig_up(t: Tables, mut d: Doc, root: u32) -> bool {
+    let status = d.num(root, "status")
+    if status == 0 { return true }
+    if status == 1 || t.proto >= P_26_4 && status == 7 { return false }
+    let back = if t.proto >= P_26_4 && status > 7 { status - 2 } else { status - 1 }
+    // What is left above swapping hands is the spear's stab.
+    if back > 6 { return false }
+    d.set_int(root, "status", back)
+    true
+}
+
 /// Rewrites a client packet in place; true when the server is not to get it as it is.
 pub fn newer_up(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> bool {
     if t.proto < P_1_21_5 { return false }
@@ -128,6 +143,8 @@ pub fn newer_up(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) -> 
         return true
     } else if name == "arm_animation" || name == "block_place" || name == "use_item" {
         keep_number(mut d, root, "hand")
+    } else if name == "block_dig" && t.proto >= P_26_3 {
+        return !dig_up(t, mut d, root)
     } else if name == "attack" {
         d.set_int(root, "target", d.num(root, "entityId"))
         d.set_int(root, "mouse", 1)

@@ -9,6 +9,7 @@ pub const JIT_AFTER_CALLS: u32 = 64u32
 const JIT_BUDGET: u64 = 65536u64
 
 /// A compiled method: what `jit_methods[n]` is to the code, which names methods by `n`.
+@derive(bind.Pack)
 pub struct JitMethod {
     pub cid: u32
     pub midx: u64
@@ -450,14 +451,25 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     if cache.key == POLY_SITE { return false }
     if cache.key == LEAF_SITE { return jit_link_leaf(mut vm, site, op, cidx, idx, sp) }
     let receiver_class: u32 = 0u32
+    // What the way is for in the code's check: the receiver's class, or text.
+    let text_receiver = false
     let target: (u32, u64) = if op == 0xb8u8 || op == 0xb7u8 {
         if cache.key != 1u32 { return false }
         (cache.cid, cache.slot.to_u64())
     } else {
         let .Ref { id } = vm.state.eval_stack.view_of()[sp - site.argc] else { return false }
         if id == 0u32 { return false }
-        let .Instance { idx: ri } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
-        receiver_class = vm.state.heap.instances.view_of()[ri.to_u64()].class_id
+        match vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] {
+            .Instance { idx: ri } => { receiver_class = vm.state.heap.instances.view_of()[ri.to_u64()].class_id }
+            // A string runs `String`'s own bytecode for what the VM has no body for; only ASCII text has a key.
+            .StringObj { idx: si } => {
+                if !vm.state.heap.str_info(si).ascii { return false }
+                let .Some(strings) = vm.state.class_map.lookup("java/lang/String") else { return false }
+                receiver_class = strings
+                text_receiver = true
+            }
+            _ => return false
+        }
         if cache.key == receiver_class + 2u32 {
             (cache.cid, cache.slot.to_u64())
         } else {
@@ -465,7 +477,7 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
             (other.cid, other.slot.to_u64())
         }
     }
-    let key = jit_instance_key(receiver_class)
+    let key = if text_receiver { (JIT_TEXT << 24u32) | JIT_VM_STRING } else { jit_instance_key(receiver_class) }
     let way = jit_free_way(vm, site, op, key)
     if way > CALL_WAYS { return false }
     if !runs_inline(vm, target.0, target.1) { return false }

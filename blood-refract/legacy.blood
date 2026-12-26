@@ -18,7 +18,9 @@ pub struct Object {
 }
 
 /// 1.12.2 object ids of the things the server spawns.
-pub fn object_type(name: str) -> Option<Object> {
+pub fn object_type(called: str) -> Option<Object> {
+    // Later releases have a kind for each wood's boat and each way of throwing a potion.
+    let name: str = if called.ends_with("_chest_boat") || called.ends_with("_chest_raft") { "chest_boat" } else if called.ends_with("_boat") || called.ends_with("_raft") { "boat" } else if called.ends_with("_potion") { "potion" } else { called.clone() }
     let names = [
         "item", "snowball", "wind_charge", "breeze_wind_charge", "arrow", "egg", "ender_pearl", "potion",
         "experience_bottle", "boat", "minecart", "falling_block", "tnt", "armor_stand", "item_frame",
@@ -37,6 +39,21 @@ pub fn object_type(name: str) -> Option<Object> {
         return .Some(Object { kind: ids[i], data })
     }
     .None
+}
+
+/// Until 1.13 a name in square brackets was three texts in a row; the words for it came after.
+///
+/// @derived net/minecraft/network/chat/ComponentUtils.wrapInSquareBrackets
+priv fn plain_brackets(mut d: Doc, id: u32) {
+    for i in 0..d.count(id) { plain_brackets(mut d, d.at(id, i)) }
+    let .Some(key) = d.find(id, "translate") else { return }
+    let .Some(within) = d.find(id, "with") else { return }
+    if d.string(id, "translate") != "chat.square_brackets" { return }
+    d.n[key.to_u64()].name = "text"
+    d.n[key.to_u64()].s = "["
+    d.n[within.to_u64()].name = "extra"
+    let end = d.text("]")
+    d.push(within, end)
 }
 
 pub fn text_message(t: Tables, mut s: Session, json: str, position: i64) {
@@ -206,6 +223,8 @@ pub fn window(t: Tables, mut s: Session, mut d: Doc, root: u32) {
     } else if d.find(root, "windowTitle") is .Some(w) {
         title = json_component(d, w)
     }
+    // Before 1.13 a crafting table's window took its name from the block.
+    if kind == "minecraft:crafting_table" { title = title.replace("container.crafting", "tile.workbench.name").clone() }
     d.set_str(root, "inventoryType", kind)
     d.set_str(root, "windowTitle", title)
     d.set_int(root, "slotCount", slots)
@@ -349,6 +368,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "map_chunk" {
         let chunk = legacy_chunk(t, mut d, root, low_first(s), s.dimension == "minecraft:overworld")?
         emit(t.client, mut s, true, "play", "map_chunk", d, chunk)
+        chunk_signs(t, mut s, mut d, root)
     } else if name == "explosion" {
         // Only a destroying blast lists blocks the old game should remove; a wind burst just pushes.
         let interaction = d.num(root, "block_interaction_type")
@@ -369,7 +389,10 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         d.set_int(root, "blockId", block)
         emit(t.client, mut s, true, "play", name, d, root)
     } else if name == "tile_entity_data" {
-        s.drop_packet(name)
+        // The server has already put the place at this client's height.
+        let .Some(at) = d.find(root, "location") else { return }
+        let data = d.find(root, "nbtData")
+        sign_told(t, mut s, mut d, d.num(root, "action"), d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), data)
     } else if name == "game_state_change" {
         if d.find(root, "reason") is .Some(k) && d.n[k.to_u64()].i <= 8 {
             keep_number(mut d, root, "reason")
@@ -429,6 +452,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         window(t, mut s, mut d, root)
     } else if name == "system_chat" {
         if d.find(root, "content") is .Some(c) {
+            plain_brackets(mut d, c)
             text_message(t, mut s, json_component(d, c), if d.num(root, "isActionBar") == 1 { 2 } else { 1 })
         }
     } else if name == "player_chat" || name == "profileless_chat" {

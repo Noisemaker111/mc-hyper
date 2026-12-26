@@ -1,0 +1,465 @@
+/// Keep a started program between processes. A server's Java side does the same work at every start before it looks at
+/// anything of its own: the JDK boots and Minecraft fills its registries. `start_keep` writes everything Java can see
+/// at that point into one file, and `start_wake` goes on from there in another process.
+///
+/// What the file holds belongs to the program, not to the process, so waking gives the program what is new about its
+/// process: the folder it runs in (it started in a folder of its own, which only holds what it wrote there), open
+/// files, the process number, the environment and fresh random seeds. A start that has something no other process
+/// could take over, such as a thread halfway through its work, is not kept, and `start_keep` says why.
+namespace jvm
+
+/// A read-only view of a file. Views lie above the off-heap block, each on its own 4 GiB.
+@derive(Copy, bind.Pack)
+pub struct KeptMap {
+    address: u64
+    pos: i64
+    len: u64
+}
+
+/// Where the next view goes while a start is made that will be kept; 0 leaves it to the system.
+/// @derived none
+priv fn next_kept_map(state: VmState, mode: i32) -> u64 {
+    if !state.green.late_starts || mode != 0i32 { return 0u64 }
+    let top = 0x1002_0000_0000u64
+    for map in state.kept_maps.view_of() { top = std.num.max(top, map.address + ((map.len >> 32u64) + 2u64 << 32u64)) }
+    top
+}
+
+/// The file a view shows, as the kernel lists it.
+/// @derived proc(5) /proc/pid/maps
+priv fn mapped_path(maps: str, address: u64) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(address, 12u64, .Lower)
+    digits.push_str("-")
+    let start: str = digits.to_str() catch { Malformed { .. } => return "" }
+    for line in maps.lines().view_of() {
+        if !line.starts_with(start) { continue }
+        let cut: u64 = line.find("/") catch { NotFound => return "" }
+        return line[cut..line.len()].clone()
+    }
+    ""
+}
+
+const START_MAGIC: str = "mc-hyper start 1"
+
+@derive(bind.Pack)
+priv struct StartFile {
+    fd: i32
+    path: str
+    flags: i32
+    at: i64
+}
+
+@derive(bind.Pack)
+priv struct StartFacts {
+    folder: str
+    process: i64
+    files: Vec<StartFile>
+    /// Inflaters between two uses: number, and whether they read raw data.
+    inflaters: Vec<(i64, bool)>
+    /// The off-heap block (`jvm_aot_mem_keep`).
+    memory: Vec<u8>
+    /// Strings and byte arrays that name the folder.
+    strings: Vec<u32>
+    arrays: Vec<u32>
+    /// The file each of `kept_maps` shows.
+    mapped: Vec<str>
+}
+
+/// A kept program has no thread that has run, so its threads are only their numbers and `Thread` objects.
+impl bind.Pack for Green {
+    fn pack(x: Green, mut out: buf<u8>) {
+        bind.Pack.pack(x.next_slot, mut out)
+        let waiting: Vec<(u32, u32)> = []
+        for t in x.threads.view_of() { waiting.push((t.slot, t.thread_ref)) }
+        bind.Pack.pack(waiting, mut out)
+        bind.Pack.pack(x.permits, mut out)
+        bind.Pack.pack(x.embedded, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Green fails { Malformed } {
+        let green = Green.new()
+        green.next_slot = bind.Pack.unpack(bytes, mut r)?
+        let waiting: Vec<(u32, u32)> = bind.Pack.unpack(bytes, mut r)?
+        for t in waiting.view_of() { green.threads.push(new_green_thread(t.0, t.1)) }
+        green.permits = bind.Pack.unpack(bytes, mut r)?
+        green.embedded = bind.Pack.unpack(bytes, mut r)?
+        green
+    }
+}
+
+/// Modules compiled ahead belong to the process that opened them (`start_blocker` finds none).
+impl bind.Pack for AotRuntime {
+    fn pack(_x: AotRuntime, mut _out: buf<u8>) {}
+    fn unpack(_bytes: [u8], mut _r: bind.Reader) -> AotRuntime fails { Malformed } { AotRuntime.new() }
+}
+
+/// A pack that runs from its installed image is not started this way (`start_blocker`).
+impl bind.Pack for PackImage {
+    fn pack(_x: PackImage, mut _out: buf<u8>) {}
+    fn unpack(_bytes: [u8], mut _r: bind.Reader) -> PackImage fails { Malformed } { PackImage.off() }
+}
+
+/// Before the JDK boots: this start will be kept. False when the system cannot give it its block of memory.
+/// @derived none
+pub fn start_begin(mut vm: Vm) -> bool needs { AotBridgeC } {
+    vm.state.green.late_starts = true
+    AotBridgeC.mem_keep(1i32, 0u64) != 0u64
+}
+
+/// Threads run as usual again and new off-heap memory comes from the system.
+/// @derived none
+pub fn start_end(mut vm: Vm) needs { AotBridgeC } {
+    vm.state.green.late_starts = false
+    let _base = AotBridgeC.mem_keep(0i32, 0u64)
+}
+
+/// @derived none
+priv fn class_named(vm: Vm, name: str) -> Option<u64> {
+    let cid = vm.state.class_map.lookup(name)?
+    .Some(cid.to_u64())
+}
+
+/// @derived none
+priv fn is_initialized(vm: Vm, name: str) -> bool {
+    let .Some(cid) = class_named(vm, name) else { return false }
+    vm.state.class_init_state.view_of()[cid] == .Initialized
+}
+
+/// Set `field` of every object of exactly class `name`; how many there are.
+/// @derived none
+priv fn set_in_all(mut vm: Vm, name: str, field: str, v: JvmVal) -> u64 {
+    let .Some(cid) = class_named(vm, name) else { return 0u64 }
+    let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup(field) else { return 0u64 }
+    let set = 0u64
+    for i in 0u64..vm.state.heap.instances.len() {
+        if vm.state.heap.instances.view_of()[i].class_id.to_u64() != cid || vm.state.heap.instances.view_of()[i].fields.len() <= slot { continue }
+        vm.state.heap.instances[i].fields[slot] = v
+        set += 1u64
+    }
+    set
+}
+
+/// The process's open files as the kernel lists them.
+/// @derived proc(5) /proc/pid/fdinfo
+priv fn open_file(fd: i32) -> Option<StartFile> needs { std.sys.Fs } {
+    let .Ok(path) = try std.sys.Fs.read_link("/proc/self/fd/$fd") else { return .None }
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/self/fdinfo/$fd")
+    let .Some(info) = read else { return .None }
+    let at = 0i64
+    let flags = 0i32
+    for line in info.lines().view_of() {
+        let cut: u64 = line.find(":") catch { NotFound => continue }
+        let value = line[cut + 1u64..line.len()].trim()
+        if line.starts_with("pos:") { at = std.num.parse_i64(value) catch { Malformed { .. } => return .None, std.Overflow { .. } => return .None } }
+        if line.starts_with("flags:") {
+            for c in 0u64..value.len() { flags = flags * 8i32 + (value.byte(c) - 48u8).to_i32() }
+        }
+    }
+    .Some(StartFile { fd, path: move path, flags, at })
+}
+
+/// A descriptor number as Java holds it: the JDK's `fd` or, where a stream opened it, `handle`.
+/// @derived java/io/FileDescriptor.handle
+priv fn held_descriptor(v: JvmVal) -> Option<i32> {
+    let n = match v {
+        .Int { v: short } => short.to_i64()
+        .Long { v: long } => long
+        _ => 0i64
+    }
+    // The first three are the process's own.
+    if n > 2i64 && n <= std.i32.MAX.to_i64() { .Some(n.to_i32()) } else { .None }
+}
+
+/// Where the objects that hold descriptors have them: class and field slot.
+/// @derived java/io/FileDescriptor, java/io/FileCleanable
+priv fn descriptor_slots(vm: Vm) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for name in ["java/io/FileDescriptor", "java/io/FileCleanable"] {
+        let .Some(cid) = class_named(vm, name) else { continue }
+        for field in ["fd", "handle"] {
+            if vm.classes.view_of()[cid].instance_field_slots.lookup(field) is .Some(slot) { out.push((cid, slot)) }
+        }
+    }
+    out
+}
+
+/// The descriptors Java holds, in order.
+/// @derived java/io/FileDescriptor
+priv fn java_files(vm: Vm) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for at in descriptor_slots(vm).view_of() {
+        for object in vm.state.heap.instances.view_of() {
+            if object.class_id.to_u64() != at.0 || object.fields.len() <= at.1 { continue }
+            if held_descriptor(object.fields.view_of()[at.1]) is .Some(fd) && !out.contains(fd) { out.push(fd) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Why this program cannot be kept; empty when it can.
+/// @derived none
+priv fn start_blocker(vm: Vm) -> str needs { AotBridgeC } {
+    if !vm.state.unsavable.is_empty() { return vm.state.unsavable.clone() }
+    if vm.state.green.request is .Some(_) || vm.state.green.current != 0u32 { return "a call is still running" }
+    for t in vm.state.green.threads.view_of() {
+        if t.started { return "thread \"${thread_name(vm, t.thread_ref)}\" is in the middle of its work" }
+    }
+    if vm.state.green.monitors.len() != 0u64 { return "a lock is held" }
+    if !vm.state.stack_walks.is_empty() { return "a stack walk is open" }
+    for dir in vm.state.open_dirs.view_of() { if !dir.closed { return "it is listing a folder" } }
+    if !vm.state.aot.modules.is_empty() || vm.state.image.on { return "it runs from an installed pack image" }
+    // These would give every later process the same secrets, and hold no seed that can be replaced.
+    for name in ["sun/security/provider/SecureRandom$$SeederHolder", "sun/security/provider/DRBG"] {
+        if is_initialized(vm, name) { return "it made keys with $name" }
+    }
+    let id = 1i64
+    loop {
+        let idle = AotBridgeC.zlib_idle(id)
+        if idle < 0i32 { return "" }
+        if idle == 3i32 { return "a compressed stream is half read" }
+        id += 1i64
+    }
+}
+
+/// Write the program to `path`, or say why not. `folder` is the one it was started in.
+/// @derived none
+pub fn start_keep(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
+    vm.link_classes()
+    let blocker = start_blocker(vm)
+    if !blocker.is_empty() { return blocker }
+    let facts = StartFacts { folder: folder.clone(), process: AotBridgeC.posix_id(4i32), files: [], inflaters: [], memory: [], strings: [], arrays: [], mapped: [] }
+    for fd in java_files(vm).view_of() {
+        let .Some(file) = open_file(fd) else { return "open file $fd is not known to the system" }
+        if !file.path.starts_with("/") || file.path.ends_with(" (deleted)") { return "it has ${file.path} open" }
+        facts.files.push(move file)
+    }
+    let maps: Option<str> = try std.sys.Fs.read_text("/proc/self/maps")
+    for map in vm.state.kept_maps.view_of() {
+        let shown = mapped_path(maps ?? "", map.address)
+        if shown.is_empty() { return "a mapped file is not known to the system" }
+        facts.mapped.push(move shown)
+    }
+    let id = 1i64
+    loop {
+        let idle = AotBridgeC.zlib_idle(id)
+        if idle < 0i32 { break }
+        if idle != 0i32 { facts.inflaters.push((id, idle == 2i32)) }
+        id += 1i64
+    }
+    let used = AotBridgeC.mem_kept()
+    facts.memory = zeroed(used)
+    AotBridgeC.mem_read(AotBridgeC.mem_keep(0i32, 0u64), mut facts.memory.items.slice_mut(0u64, used))
+    find_folder(vm, mut facts)
+    let out = std.buf.new<u8>()
+    bind.Pack.pack(START_MAGIC, mut out)
+    bind.Pack.pack(facts, mut out)
+    bind.Pack.pack(vm.classes, mut out)
+    bind.Pack.pack(vm.state, mut out)
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { std.sys.IoError { .. } => return "$path cannot be written" }
+    ""
+}
+
+/// The strings and byte arrays that name the folder the program started in.
+/// @derived none
+priv fn find_folder(vm: Vm, mut facts: StartFacts) {
+    for i in 0u64..vm.state.heap.strings.len() {
+        if vm.state.heap.strings.view_of()[i].contains(facts.folder) { facts.strings.push(i.to_u32()) }
+    }
+    let name = std.bytes.of_str(facts.folder)
+    for i in 0u64..vm.state.heap.byte_arrays.len() {
+        if find_name(vm.state.heap.byte_arrays.view_of()[i].view_of(), name.view_of(), 0u64) is .Some(_) { facts.arrays.push(i.to_u32()) }
+    }
+}
+
+/// Where `name` starts in `bytes`, from `from` on.
+/// @derived none
+priv fn find_name(bytes: [i8], name: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + name.len() <= bytes.len() {
+        let same = for k in 0u64..name.len() { if bytes[i + k].to_u8() != name[k] { break false } } else { true }
+        if same { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// For a start that cannot be kept: the program goes on in this process, in `folder`. Empty, or what went wrong.
+/// @derived none
+pub fn start_settle(mut vm: Vm, from: str, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
+    vm.link_classes()
+    let facts = StartFacts { folder: from.clone(), process: AotBridgeC.posix_id(4i32), files: [], inflaters: [], memory: [], strings: [], arrays: [], mapped: [] }
+    for fd in java_files(vm).view_of() {
+        if open_file(fd) is .Some(file) && file.path.starts_with("$from/") { facts.files.push(move file) }
+    }
+    find_folder(vm, mut facts)
+    renew_folder(mut vm, facts, folder)
+    let why = reopen_files(mut vm, facts, folder)
+    for file in facts.files.view_of() { let _rc = AotBridgeC.posix_close(file.fd) }
+    why
+}
+
+/// Close what the program has open in this process: its files, its inflaters and its off-heap block.
+/// @derived none
+pub fn start_drop(mut vm: Vm) needs { AotBridgeC } {
+    for fd in java_files(vm).view_of() { let _rc = AotBridgeC.posix_close(fd) }
+    let id = 1i64
+    while AotBridgeC.zlib_idle(id) >= 0i32 {
+        if AotBridgeC.zlib_idle(id) != 0i32 { let _rc = AotBridgeC.zlib_end(id) }
+        id += 1i64
+    }
+    for map in vm.state.kept_maps.view_of() { let _rc = AotBridgeC.posix_munmap(map.address, map.len) }
+    let _base = AotBridgeC.mem_keep(-1i32, 0u64)
+}
+
+/// Go on from the program in `path`, in `folder`. The caller has set the class path the program was started with.
+/// Empty, or why it cannot; `vm` is then as it was.
+/// @derived none
+pub fn start_wake(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return "$path cannot be read" }
+    // The whole file is one this engine wrote, so what it may take is what it says it takes.
+    let r = bind.reader_with_budget(0u64, std.u64.MAX, std.u64.MAX)
+    let read: Result<(StartFacts, Vec<LoadedClass>, VmState), Malformed> = try read_start(bytes.view_of(), mut r)
+    let .Ok(kept) = read else { return "$path is damaged" }
+    if AotBridgeC.mem_keep(1i32, kept.0.memory.len()) == 0u64 { return "the memory it needs is taken" }
+    AotBridgeC.mem_write(AotBridgeC.mem_keep(0i32, 0u64), kept.0.memory.view_of())
+    for stream in kept.0.inflaters.view_of() {
+        if AotBridgeC.zlib_revive(stream.0, if stream.1 { 1i32 } else { 0i32 }) != 0i32 { return "a decompressor cannot be made" }
+    }
+    let was = std.mem.replace(mut vm.state, move kept.2)
+    vm.classes = move kept.1
+    vm.needs_link = false
+    renew_process(mut vm, was)
+    renew_folder(mut vm, kept.0, folder)
+    renew_seeds(mut vm)
+    let _pid = set_in_all(mut vm, "java/lang/ProcessHandleImpl", "pid", jval_long(AotBridgeC.posix_id(4i32)))
+    reopen_files(mut vm, kept.0, folder)
+}
+
+/// @derived none
+priv fn read_start(bytes: [u8], mut r: bind.Reader) -> (StartFacts, Vec<LoadedClass>, VmState) fails { Malformed } {
+    let magic: str = bind.Pack.unpack(bytes, mut r)?
+    if magic != START_MAGIC { fail Malformed { at: 0u64 } }
+    let facts: StartFacts = bind.Pack.unpack(bytes, mut r)?
+    let classes: Vec<LoadedClass> = bind.Pack.unpack(bytes, mut r)?
+    let state: VmState = bind.Pack.unpack(bytes, mut r)?
+    (move facts, move classes, move state)
+}
+
+/// What the engine itself keeps per process: clocks, settings and compiled code. A method that had been compiled is
+/// hot, so it is compiled again at its first call.
+/// @derived none
+priv fn renew_process(mut vm: Vm, was: VmState) {
+    let fresh = Vm.new()
+    vm.state.pack_root = was.pack_root.clone()
+    vm.state.started_ns = was.started_ns
+    vm.state.reported_ns = was.reported_ns
+    vm.state.jit_after = was.jit_after
+    vm.state.jit_census_on = was.jit_census_on
+    vm.state.profile_ops = was.profile_ops
+    vm.state.trace_exceptions = was.trace_exceptions
+    vm.state.jit_table = 0u64
+    vm.state.jit_methods = []
+    // Counted by those methods' numbers.
+    vm.state.jit_census = Map.new()
+    vm.state.jit_census_count = 0u64
+    vm.state.jit_context = []
+    vm.state.jit_saved = []
+    vm.state.jit_pools = []
+    vm.state.heap.gc.freed.clear()
+    vm.state.heap.gc.stress = was.heap.gc.stress
+    if vm.state.eval_stack.len() < fresh.state.eval_stack.len() { vm.state.eval_stack = std.mem.replace(mut fresh.state.eval_stack, []) }
+    for c in 0u64..vm.classes.len() {
+        for m in 0u64..vm.classes.view_of()[c].methods.len() {
+            if vm.classes.view_of()[c].methods.view_of()[m].jit != JIT_NOT_NATIVE { vm.classes[c].methods[m].jit = 0u32 }
+        }
+    }
+    // `System.getenv` reads the environment once.
+    if class_named(vm, "java/lang/ProcessEnvironment") is .Some(cid) && vm.state.class_init_state.view_of()[cid] == .Initialized {
+        vm.state.class_init_state[cid] = .Loaded
+    }
+}
+
+/// The program started in a folder of its own: every name of it becomes `folder`.
+/// @derived java/lang/System.props user.dir
+priv fn renew_folder(mut vm: Vm, facts: StartFacts, folder: str) {
+    for at in facts.strings.view_of() {
+        let said = vm.state.heap.strings.view_of()[at.to_u64()].replace(facts.folder, folder)
+        vm.state.heap.set_string(at, move said)
+    }
+    let old = std.bytes.of_str(facts.folder)
+    let new = std.bytes.of_str(folder)
+    for at in facts.arrays.view_of() {
+        let bytes = std.mem.replace(mut vm.state.heap.byte_arrays[at.to_u64()], [])
+        let out: Vec<i8> = Vec.with_capacity(bytes.len() + new.len())
+        let from = 0u64
+        while find_name(bytes.view_of(), old.view_of(), from) is .Some(found) {
+            for k in from..found { out.push(bytes.view_of()[k]) }
+            for b in new.view_of() { out.push(b.to_i8()) }
+            from = found + old.len()
+        }
+        for k in from..bytes.len() { out.push(bytes.view_of()[k]) }
+        vm.state.heap.byte_arrays[at.to_u64()] = move out
+    }
+    // A path keeps where its names start, and its hash.
+    let _offsets = set_in_all(mut vm, "sun/nio/fs/UnixPath", "offsets", jval_null())
+    let _hashes = set_in_all(mut vm, "sun/nio/fs/UnixPath", "hash", jval_int(0i32))
+}
+
+/// Random numbers must not repeat from one process to the next.
+/// @derived java/util/concurrent/ThreadLocalRandom.seeder, java/util/Random.seedUniquifier
+priv fn renew_seeds(mut vm: Vm) needs { AotBridgeC } {
+    let seed = (std.perf.now_ns() ^ AotBridgeC.green_wall_ns().to_u64()).to_i64()
+    for holder in [("java/util/concurrent/ThreadLocalRandom", "seeder"), ("java/util/Random", "seedUniquifier"), ("net/minecraft/world/level/levelgen/RandomSupport", "SEED_UNIQUIFIER")] {
+        let .Some(cid) = class_named(vm, holder.0) else { continue }
+        let .Some(slot) = vm.classes.view_of()[cid].static_field_slots.lookup(holder.1) else { continue }
+        let .Ref { id } = vm.state.statics.view_of()[cid].view_of()[slot] else { continue }
+        if instance_slot(vm, id, "value") is .Some(at) { vm.state.heap.instances[at.0].fields[at.1] = jval_long(seed) }
+    }
+    // A thread without a probe takes a new seed; `NativePRNG` without buffered bytes reads the system's again.
+    for thread in ["java/lang/Thread", "jdk/internal/misc/InnocuousThread"] {
+        let _threads = set_in_all(mut vm, thread, "threadLocalRandomProbe", jval_int(0i32))
+    }
+    let _prng = set_in_all(mut vm, "sun/security/provider/NativePRNG$$RandomIO", "buffered", jval_int(0i32))
+}
+
+/// Open the program's files again and give Java their new numbers.
+/// @derived java/io/FileDescriptor.fd
+priv fn reopen_files(mut vm: Vm, facts: StartFacts, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
+    for i in 0u64..facts.mapped.len() {
+        let map = vm.state.kept_maps.view_of()[i]
+        let raw = std.bytes.of_str(facts.mapped.view_of()[i])
+        let fd = AotBridgeC.posix_open(raw.view_of(), 0i32, 0i32)
+        if fd < 0i64 { return "${facts.mapped.view_of()[i]} cannot be opened: errno ${-fd}" }
+        let at = AotBridgeC.posix_mmap(map.address, fd.to_i32(), 0i32, map.pos, map.len)
+        let _rc = AotBridgeC.posix_close(fd.to_i32())
+        if at < 0i64 { return "${facts.mapped.view_of()[i]} cannot be mapped: errno ${-at}" }
+    }
+    let moved: Map<i32, i32> = Map.new()
+    for file in facts.files.view_of() {
+        let own = file.path.starts_with("${facts.folder}/")
+        let path: str = if own { "$folder${file.path[facts.folder.len()..file.path.len()]}" } else { file.path.clone() }
+        if own {
+            let parent: str = std.path.parent(path) catch { NotFound => folder.clone() }
+            std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return "$parent cannot be made" }
+        }
+        // Access mode, `O_APPEND`, and `O_CREAT` for the program's own files.
+        let raw = std.bytes.of_str(path)
+        let fd = AotBridgeC.posix_open(raw.view_of(), (file.flags & 0o2003i32) | (if own { 0o100i32 } else { 0i32 }), 0o666i32)
+        if fd < 0i64 { return "$path cannot be opened: errno ${-fd}" }
+        // A file of its own may be there from an earlier run: go on after what that wrote.
+        let _at = AotBridgeC.posix_seek(fd.to_i32(), if own { 0i64 } else { file.at }, if own { 2i32 } else { 0i32 })
+        moved.insert(file.fd, fd.to_i32())
+    }
+    for at in descriptor_slots(vm).view_of() {
+        for i in 0u64..vm.state.heap.instances.len() {
+            if vm.state.heap.instances.view_of()[i].class_id.to_u64() != at.0 || vm.state.heap.instances.view_of()[i].fields.len() <= at.1 { continue }
+            let held = vm.state.heap.instances.view_of()[i].fields.view_of()[at.1]
+            let .Some(old) = held_descriptor(held) else { continue }
+            let .Some(fd) = moved.lookup(old) else { continue }
+            vm.state.heap.instances[i].fields[at.1] = if held is .Long { .. } { jval_long(fd.to_i64()) } else { jval_int(fd) }
+        }
+    }
+    ""
+}

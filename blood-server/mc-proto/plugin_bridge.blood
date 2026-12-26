@@ -446,7 +446,10 @@ pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { s
     }
     let jar_dir = host.plugins.dir.clone()
     let world_dir = host.world_dir.clone()
-    let boot_error = host.plugin_vm.boot(server_dir, jar_dir, world_dir, host.seed.to_i64())
+    let game: bool = for i in 0u64..host.plugins.plugins.len() {
+        if host.plugins.plugins[i].problem.is_empty() && host.plugins.plugins[i].uses_game { break true }
+    } else { false }
+    let boot_error = host.plugin_vm.boot(server_dir, jar_dir, world_dir, host.seed.to_i64(), game)
     if !boot_error.is_empty() {
         host.plugin_vm.report(mut out, "plugins cannot run: ${boot_error}")
         for i in 0u64..host.plugins.plugins.len() {
@@ -458,23 +461,9 @@ pub fn plugins_start(mut host: WorldHost, server_dir: str) -> Vec<str> needs { s
     host.plugin_vm.load_ops(server_dir)
     // Nobody has joined yet; a plugin may still read and change the world while it enables.
     let slots: Vec<SessionSlot> = []
-    let game: bool = for i in 0u64..host.plugins.plugins.len() {
-        if host.plugins.plugins[i].problem.is_empty() && host.plugins.plugins[i].uses_game { break true }
-    } else { false }
-    if game {
-        host.plugin_vm.report(mut out, "plugins use items or registries: filling Minecraft's registries first")
-        let ran = plugin_call(mut host, mut slots, "mchyper/Game", "boot", "()Ljava/lang/String;", [], PLUGIN_GAME_OPS)
-        let why: str = if !ran.1.is_empty() {
-            ran.1.clone()
-        } else {
-            match ran.0 {
-                .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(host.plugin_vm, id),
-                _ => "",
-            }
-        }
-        if !why.is_empty() {
-            host.plugin_vm.report(mut out, "Minecraft's registries could not be filled: ${why}")
-        }
+    if !host.plugin_vm.game.is_empty() {
+        let why = host.plugin_vm.game.clone()
+        host.plugin_vm.report(mut out, "Minecraft's registries could not be filled: $why")
     }
     for i in 0u64..host.plugins.plugins.len() {
         if !host.plugins.plugins[i].problem.is_empty() {
@@ -733,7 +722,7 @@ pub fn plugins_have_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, la
 /// @derived org/bukkit/craftbukkit/CraftServer.setVanillaCommands
 pub fn plugins_claim(mut host: WorldHost, mut slots: Vec<SessionSlot>, label: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     if host.plugin_vm.enabled.is_empty() { return false }
-    let bukkits: Vec<str> = ["plugins", "pl", "tps"]
+    let bukkits: Vec<str> = ["tps"]
     !bukkits.contains(label) && (host.plugins.find_command(label).is_some() || plugins_have_command(mut host, mut slots, label))
 }
 
@@ -754,6 +743,17 @@ fn plugin_fire(
         host.plugin_log.push("plugin $method event failed: ${ran.1}")
     }
     ran.0
+}
+
+/// Tells the plugins' `isOp` that a player was made an operator, or no longer is one.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftHumanEntity.setOp
+fn plugin_operator(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, making: bool) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.enabled.is_empty() { return }
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut host.plugin_vm, name)]
+    let ran = plugin_call(mut host, mut slots, "mchyper/Host", if making { "op" } else { "deop" }, "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    plugin_flush(mut host, mut slots)
+    if !ran.1.is_empty() { host.plugin_log.push("telling plugins about ${name}'s operator change failed: ${ran.1}") }
 }
 
 /// The chat events; the VM sends the message to whoever the listeners left as viewers.

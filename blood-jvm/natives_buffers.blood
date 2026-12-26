@@ -528,7 +528,7 @@ priv fn array_list_sublist(lidx: u64, from_i: i32, to_i: i32, mut state: VmState
 /// The index and case shims below address host strings by byte, which equals Java's UTF-16 indexing
 /// only for ASCII. Anything else runs the real `java/lang/String` bytecode instead.
 /// @derived java/lang/String.indexOf
-priv fn string_needs_jdk(name: str, args: [JvmVal], heap: JvmHeap) -> bool {
+priv fn string_needs_jdk(name: str, args: [JvmVal], mut heap: JvmHeap) -> bool {
     let by_index = name == "substring" || name == "subSequence" || name == "indexOf" || name == "lastIndexOf"
         || name == "startsWith" || name == "regionMatches" || name == "codePointAt" || name == "replace"
         || name == "toLowerCase" || name == "toUpperCase" || name == "equalsIgnoreCase" || name == "compareToIgnoreCase" || name == "compareTo"
@@ -542,12 +542,7 @@ priv fn string_needs_jdk(name: str, args: [JvmVal], heap: JvmHeap) -> bool {
             }
             .Ref { id } => {
                 if id != 0u32 {
-                    if heap.kinds.view_of()[id.to_u64() - 1u64] is .StringObj { idx } {
-                        let text = heap.strings.view_of()[idx.to_u64()]
-                        for i in 0u64..text.len() {
-                            if text.byte(i) >= 128u8 { return true }
-                        }
-                    }
+                    if heap.kinds.view_of()[id.to_u64() - 1u64] is .StringObj { idx } && !heap.str_info(idx).ascii { return true }
                 }
             }
             _ => {}

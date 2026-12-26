@@ -48,6 +48,40 @@ priv fn read_stacks(tags: anvil.NbtCompound, key: str, mut books: BookStore) -> 
     out
 }
 
+/// The data version of 1.9, whose arrows can be tipped, and of 1.13, from which an arrow tipped with nothing has no colour.
+///
+/// @derived net/minecraft/world/entity/projectile/Arrow.updateColor
+priv const TIPPED_SINCE: i32 = 169
+priv const UNTIPPED_PLAIN_SINCE: i32 = 1451
+
+/// The colour of a potion of nothing, which every arrow read from its tags had between those two.
+///
+/// @derived net/minecraft/world/item/alchemy/PotionContents.BASE_POTION_COLOR
+priv const WATER_COLOR: i32 = 3694022
+
+/// What a release before this one made of an arrow's tags.
+///
+/// @derived net/minecraft/world/entity/projectile/Arrow.readAdditionalSaveData
+pub fn old_arrow_look(mut look: EntityLook, tags: anvil.NbtCompound, release: i32) {
+    if release < TIPPED_SINCE || release >= UNTIPPED_PLAIN_SINCE { return }
+    if tags.contains("Color") || tags.contains("Potion") || tags.contains("CustomPotionEffects") { return }
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    say_int(mut out, 10u8, WATER_COLOR, -1)
+    for b in out.view_of() { look.values.push(b) }
+}
+
+/// The data version of 1.16.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.readAdditionalSaveData
+priv const DIRECTION_NEEDLESS_SINCE: i32 = 2566
+
+/// Until 1.16 a fireball read from tags that do not say which way it flies was gone at once.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractHurtingProjectile.readAdditionalSaveData
+pub fn lost_without_direction(kind: str, tags: anvil.NbtCompound, release: i32) -> bool {
+    release < DIRECTION_NEEDLESS_SINCE && !tags.contains("direction") && (kind == "wither_skull" || kind.ends_with("fireball"))
+}
+
 /// What `tags` say of the look of a `kind`.
 ///
 /// @derived net/minecraft/world/entity/Entity.load
@@ -134,11 +168,23 @@ priv fn painting_number(variant: str) -> Option<i32> {
     .None
 }
 
+/// The data version of 1.21.5: from there a tag that is left out means what the kind starts with, where it was no before.
+/// So a summoned dolphin is moist, a goat has its horns, and a slime the health of its size.
+///
+/// @derived net/minecraft/world/entity/animal/goat/Goat.readAdditionalSaveData
+pub const OWN_STARTS_SINCE: i32 = 4325
+
 /// The data every one of a `kind` has, but for its health, which goes with what it has left.
 ///
 /// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
-pub fn write_kind_values(mut out: std.bytes.Bytes, kind: u8) {
+pub fn write_kind_values(mut out: std.bytes.Bytes, kind: u8, release: i32) {
     if kind < mc_tick.MOB_KIND_OTHERS { return }
+    let since: i32 = match mc_tick.mob_kind_name(kind) {
+        "allay" => ALLAY_READY_SINCE,
+        "dolphin" | "goat" => OWN_STARTS_SINCE,
+        _ => 0,
+    }
+    if since > 0 && release >= since { return }
     let told: str = mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 8u64)
     if told == "-" { return }
     out.push_bytes(hex_bytes(told[(if told.starts_with("0903") { 12u64 } else { 0u64 })..told.len()]).view_of())
@@ -186,6 +232,9 @@ pub fn show_look(mut conn: ConnState, host: WorldHost, mi: u64) {
     }
 }
 
+/// @derived net/minecraft/world/entity/vehicle/Boat
+priv fn is_boat(kind: str) -> bool { kind.ends_with("boat") || kind.ends_with("_raft") }
+
 /// Damage a boat or a minecart takes before it falls apart, each blow counting tenfold.
 ///
 /// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
@@ -209,7 +258,8 @@ priv fn broken_into(mut host: WorldHost, mi: u64) -> Option<Vec<ItemStack>> {
         "boat" => "${wood}_$craft",
         "chest_boat" => "${wood}_chest_$craft",
         "leash_knot" => "",
-        _ => return .None,
+        // Since 1.21.2 each wood's boat is a kind of its own.
+        _ => if is_boat(kind) { kind.clone() } else { return .None },
     }
     let out: Vec<ItemStack> = read_stacks(tags, "Items", mut host.books)
     let shown = tag_compound(tags, "Item")
@@ -230,7 +280,7 @@ pub fn break_thing(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hi
     let mv = host.mobs.mobs.view_of_mut()
     let kind: str = mc_tick.mob_kind_name(mv.kind[mi])
     let creative: bool = if killer is .Some(who) { slots[who].conn.game_mode == 1 } else { false }
-    if kind.contains("boat") || kind.contains("minecart") {
+    if is_boat(kind) || kind.contains("minecart") {
         mv.last_hurt[mi] += hit.dmg * 10.0f32
         if !creative && mv.last_hurt[mi] <= VEHICLE_HOLDS { return false }
     }

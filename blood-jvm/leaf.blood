@@ -39,6 +39,7 @@ pub const LEAF_BYTES_HASH: u32 = 29u32
 pub const LEAF_SUBSTRING_FROM: u32 = 30u32
 pub const LEAF_SHORT_REVERSE: u32 = 31u32
 pub const LEAF_OBJECTS_HASH: u32 = 32u32
+pub const LEAF_STRING_VALUE: u32 = 33u32
 /// `String` constructors with a host body (`try_string_init_native`): the first of `STRING_INITS`, in its order.
 pub const LEAF_STRING_INIT: u32 = 100u32
 const STRING_INITS: [str; 7] = ["(Ljava/lang/StringBuilder;)V", "([CII)V", "([C)V", "([BB)V", "(Ljava/lang/String;)V", "(Ljava/lang/StringBuffer;)V", "(Ljava/lang/AbstractStringBuilder;Ljava/lang/Void;)V"]
@@ -73,6 +74,7 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
         if name == "substring" && desc == "(I)Ljava/lang/String;" { return LEAF_SUBSTRING_FROM }
         if name == "compareTo" && desc == "(Ljava/lang/String;)I" { return LEAF_COMPARE_TO }
         if name == "getBytes" && desc == "([BIB)V" { return LEAF_STRING_GET_BYTES }
+        if name == "value" && desc == "()[B" { return LEAF_STRING_VALUE }
         if name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" { return LEAF_STRING_VALUE_OF }
         if name == "<init>" {
             for i in 0u64..STRING_INITS.len() { if desc == STRING_INITS[i] { return LEAF_STRING_INIT + i.to_u32() } }
@@ -146,6 +148,13 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
     if id >= LEAF_CAS_INT { return run_unsafe_leaf(id, op, at, mut vm)? }
     let a0 = vm.state.eval_stack.view_of()[at]
     if (id >= LEAF_STRING_GET_BYTES && id <= LEAF_COMPARE_TO) || id == LEAF_SUBSTRING_FROM { return run_string_leaf(id, at, a0, mut vm.state) }
+    if id == LEAF_STRING_VALUE {
+        let r = leaf_ref(a0)
+        if r == 0u32 { return LEAF_MISS }
+        let .Some(bytes) = host_value_field(mut vm.state, r, "value") else { return LEAF_MISS }
+        vm.state.eval_stack[at] = bytes
+        return LEAF_VALUE
+    }
     if id == LEAF_BYTES_HASH {
         let r = leaf_ref(a0)
         let hash: i32 = 0i32
@@ -226,7 +235,9 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
         let src = leaf_ref(a0)
         let dst = leaf_ref(vm.state.eval_stack.view_of()[at + 2u64])
         if !arraycopy_fits(vm.state.heap, src, from, dst, to, count) { return LEAF_MISS }
-        native_arraycopy(src, from, dst, to, count, mut vm.state.heap)?
+        let known = refs_known_to_fit(vm.state, vm.classes.view_of(), at)
+        if known < count.to_u64() { store_mismatch(mut vm, at, known)? }
+        native_arraycopy(src, from, dst, to, count, vm.classes.view_of(), mut vm.state.heap)?
         return LEAF_VOID
     }
     if id == LEAF_INT_VALUE {
@@ -286,6 +297,66 @@ priv fn arraycopy_fits(heap: JvmHeap, src: u32, from: i32, dst: u32, to: i32, co
         _ => return false
     }
     from.to_u64() + count.to_u64() <= a_len && to.to_u64() + count.to_u64() <= b_len
+}
+
+/// How many references of the `System.arraycopy` at `at`, whose ranges fit, the destination is known to take from the
+/// first on: all of them, or as many as come before one whose supertypes may have to be loaded to tell.
+/// @derived java/lang/System.arraycopy
+priv fn refs_known_to_fit(state: VmState, classes: [LoadedClass], at: u64) -> u64 {
+    let args = state.eval_stack.view_of()
+    let .Int { v: count } = args[at + 4u64] else { return 0u64 }
+    let n = count.to_u64()
+    let src = leaf_ref(args[at])
+    let dst = leaf_ref(args[at + 2u64])
+    if src == 0u32 || dst == 0u32 { return n }
+    let .RefArray { idx: si } = state.heap.kinds.view_of()[src.to_u64() - 1u64] else { return n }
+    let .RefArray { idx: di } = state.heap.kinds.view_of()[dst.to_u64() - 1u64] else { return n }
+    let into = state.heap.ref_array_classes.view_of()[di.to_u64()]
+    if state.heap.ref_array_classes.view_of()[si.to_u64()] == into { return n }
+    let component = array_component(state.heap, dst)
+    if component == "java/lang/Object" { return n }
+    let .Int { v: from } = args[at + 1u64] else { return 0u64 }
+    let refs = state.heap.ref_arrays.view_of()[si.to_u64()].view_of()
+    for k in 0u64..n {
+        let id = refs[from.to_u64() + k]
+        if id != 0u32 && !heap_ref_instanceof(state.heap, classes, state.class_map, id, component) { return k }
+    }
+    n
+}
+
+/// The component class of reference array `id`.
+/// @derived java/lang/Class.getComponentType
+priv fn array_component(heap: JvmHeap, id: u32) -> str {
+    let name = heap.array_class_of(id)
+    field_desc_to_class_name(name[1u64..name.len()].clone())
+}
+
+/// The `System.arraycopy` at `at` has a reference its destination may not take, `from` being the first not known
+/// to fit: when one does not, the ones before it are copied and `ArrayStoreException` thrown.
+/// @derived java/lang/System.arraycopy
+priv fn store_mismatch(mut vm: Vm, at: u64, from: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let src = leaf_ref(vm.state.eval_stack.view_of()[at])
+    let dst = leaf_ref(vm.state.eval_stack.view_of()[at + 2u64])
+    let start = jval_as_int(vm.state.eval_stack.view_of()[at + 1u64])?
+    let count = jval_as_int(vm.state.eval_stack.view_of()[at + 4u64])?
+    let into = array_component(vm.state.heap, dst)
+    for k in from..count.to_u64() {
+        let .RefArray { idx } = vm.state.heap.kinds.view_of()[src.to_u64() - 1u64] else { return }
+        let id = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()[start.to_u64() + k]
+        if id == 0u32 || checkcast_failure(mut vm, id, into)? is .None { continue }
+        native_arraycopy(src, start, dst, jval_as_int(vm.state.eval_stack.view_of()[at + 3u64])?, k.to_i32(), vm.classes.view_of(), mut vm.state.heap)?
+        let of = array_component(vm.state.heap, src)
+        let from_name = plain_name(of).replace("/", ".")
+        let into_name = plain_name(into).replace("/", ".")
+        let element = loaded_array_cast(vm.classes.view_of(), vm.state.class_map, vm.state.heap.array_class_of(dst), vm.state.heap.array_class_of(src))
+        let why: str = if element {
+            "arraycopy: element type mismatch: can not cast one of the elements of $from_name[] to the type of the destination array, $into_name"
+        } else {
+            "arraycopy: type mismatch: can not copy $from_name[] into $into_name[]"
+        }
+        let ex = vm.state.heap.alloc_host_exception("java/lang/ArrayStoreException", why)
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
 }
 
 /// Whether `obj` is an instance whose class declares its own `hashCode` (or `equals`), looked up once per class.

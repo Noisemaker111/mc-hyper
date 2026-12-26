@@ -486,7 +486,9 @@ priv fn start_saved(slots: [SessionSlot], mut host: WorldHost) needs { std.sys.F
             let (dx, dz): (i32, i32) = (work.at.x - slots[i].conn.current_chunk_x, work.at.z - slots[i].conn.current_chunk_z)
             if !slots[i].conn.pending_chunk_queue.is_empty() && !chunk_tracked(dx, dz, host.chunk_radius) && std.num.max(abs_i32(dx), abs_i32(dz)) <= host.chunk_radius + 1 { waits = true }
         }
-        if runs && !waits { start_work(mut host, work) } else { kept.push(move work) }
+        let there: bool = !runs || waits || host.round_there(work.dim, work.at)
+        if !there { host.want_later(work.at, false) }
+        if runs && !waits && there { start_work(mut host, work) } else { kept.push(move work) }
     }
     // The chunks loaded beside those may have brought work of their own.
     for work in move kept { host.tick_sched.saved.push(move work) }

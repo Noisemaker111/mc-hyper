@@ -659,12 +659,29 @@ pub fn array_tag(kind: HeapKind) -> u8 {
 }
 
 
+/// What `System.arraycopy`'s messages call the elements of array `id`, or the class of an object that is none.
+/// @derived java/lang/System.arraycopy
+priv fn copied_name(heap: JvmHeap, classes: [LoadedClass], id: u32) -> str {
+    match heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .IntArray { .. } => "int"
+        .LongArray { .. } => "long"
+        .FloatArray { .. } => "float"
+        .DoubleArray { .. } => "double"
+        .ByteArray { .. } => "byte"
+        .CharArray { .. } => "char"
+        .ShortArray { .. } => "short"
+        .RefArray { .. } => "object array"
+        _ => plain_name(heap_ref_internal_class_name(heap, classes, id)).replace("/", ".")
+    }
+}
+
 priv fn native_arraycopy(
     src_ref: u32,
     src_pos: i32,
     dst_ref: u32,
     dst_pos: i32,
     length: i32,
+    classes: [LoadedClass],
     mut heap: JvmHeap,
 ) fails { JvmError } {
     if src_ref == 0u32 || dst_ref == 0u32 {
@@ -673,7 +690,16 @@ priv fn native_arraycopy(
     // Java checks the array types before the ranges, and even when nothing is copied.
     let from_tag = array_tag(heap.kinds.view_of()[src_ref.to_u64() - 1u64])
     if from_tag == 0u8 || from_tag != array_tag(heap.kinds.view_of()[dst_ref.to_u64() - 1u64]) {
-        let ex = heap.alloc_host_exception("java/lang/ArrayStoreException", "arraycopy: type mismatch")
+        let from = copied_name(heap, classes, src_ref)
+        let into = copied_name(heap, classes, dst_ref)
+        let why: str = if from_tag == 0u8 {
+            "arraycopy: source type $from is not an array"
+        } else if array_tag(heap.kinds.view_of()[dst_ref.to_u64() - 1u64]) == 0u8 {
+            "arraycopy: destination type $into is not an array"
+        } else {
+            "arraycopy: type mismatch: can not copy $from[] into $into[]"
+        }
+        let ex = heap.alloc_host_exception("java/lang/ArrayStoreException", why)
         fail .UncaughtException { ref_id: ex, pc: 0u64 }
     }
     if src_pos < 0i32 || dst_pos < 0i32 || length < 0i32 {

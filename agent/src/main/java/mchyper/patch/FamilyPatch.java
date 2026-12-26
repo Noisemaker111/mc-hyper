@@ -11,12 +11,14 @@ public abstract class FamilyPatch {
         new ClimatePatch(),
         new CollidePatch(),
         new LightPatch(),
+        new MindPatch(),
         new MovePatch(),
         new NearPatch(), // after MovePatch, which checks and marks a section's add and remove
         new NbtPatch(),
         new RidersPatch(),
         new SweepPatch(),
         new TerrainPatch(),
+        new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new WakePatch(),
         new WirePatch()
     ));
