@@ -278,7 +278,7 @@ async function run(side: string, name: string, dropin: string | undefined, input
     "-Dneoforge.readTimeout=3600", // it counts real seconds: a player who stands still through a slow stretch would be dropped
     // 218 mods: of a start's CPU, 32 s went to a symbol table that starts far too small for that many classes, and 16 s to collections that mods ask for
     // by hand or that class metadata sets off. (The light compiler alone, C1, starts cheaper but plays at under half the speed.)
-    ...(s.pack === "large" ? ["-XX:+UseParallelGC", "-XX:ParallelGCThreads=4", "-Xmn3g", "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=2097152", "-XX:+DisableExplicitGC", "-XX:MetaspaceSize=1500m"] : []),
+    ...(s.pack === "large" ? ["-Dsession.large=true", "-XX:+UseParallelGC", "-XX:ParallelGCThreads=4", "-Xmn3g", "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=2097152", "-XX:+DisableExplicitGC", "-XX:MetaspaceSize=1500m"] : []),
     ...(process.env.MCHYPER_SESSION_JAVA ?? "").split(" ").filter(Boolean).map((x) => x.replace("SIDE", side)), // a profiler, say
     ...(dropin ? [`-javaagent:${h.agent}=watch`, `-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
     `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui",

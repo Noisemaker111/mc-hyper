@@ -36,6 +36,9 @@ public final class PatchBase {
         patch("java/lang/Enum", c -> swap(c, "hashCode", "java/lang/System", "identityHashCode", new MethodInsnNode(Opcodes.INVOKESTATIC, HASH, "named", "(Ljava/lang/Enum;)I", false)));
         patch("java/util/IdentityHashMap", c -> swap(c, "hash", "java/lang/System", "identityHashCode", new MethodInsnNode(Opcodes.INVOKESTATIC, HASH, "of", "(Ljava/lang/Object;)I", false)));
         patch("java/lang/Class", c -> {
+            // HotSpot lists methods by where their names lie in memory, and NeoForge registers event handlers in that order.
+            for (AbstractInsnNode i : method(c, "privateGetDeclaredMethods").instructions.toArray())
+                if (i instanceof MethodInsnNode m && m.name.equals("getDeclaredMethods0")) method(c, "privateGetDeclaredMethods").instructions.insert(i, call("ordered", "([Ljava/lang/reflect/Method;)[Ljava/lang/reflect/Method;"));
             MethodVisitor m = c.visitMethod(Opcodes.ACC_PUBLIC, "hashCode", "()I", null, null);
             m.visitCode();
             m.visitVarInsn(Opcodes.ALOAD, 0);

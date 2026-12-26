@@ -50,6 +50,23 @@ public final class SessionCore {
         return new UUID(0x5e55_1000_0000_4000L, 0x8000_0000_0000_0000L | n);
     }
 
+    // ---- the order of a class's methods -------------------------------------------------------------------------------------------
+    /** Only on the large pack: the recordings of the small one were made before it. Set by the agent, once Java itself is up. */
+    public static boolean byName;
+
+    public static java.lang.reflect.Method[] ordered(java.lang.reflect.Method[] all) {
+        if (byName && all.length > 1) Arrays.sort(all, ByName.IT);
+        return all;
+    }
+
+    private static final class ByName implements Comparator<java.lang.reflect.Method> {
+        static final ByName IT = new ByName();
+        @Override public int compare(java.lang.reflect.Method a, java.lang.reflect.Method b) {
+            int c = a.getName().compareTo(b.getName());
+            return c != 0 ? c : (Arrays.toString(a.getParameterTypes()) + a.getReturnType()).compareTo(Arrays.toString(b.getParameterTypes()) + b.getReturnType());
+        }
+    }
+
     // ---- clock ------------------------------------------------------------------------------------------------------------------
     public static boolean on() { return main != null; }
     public static long nanos() { return clock; }

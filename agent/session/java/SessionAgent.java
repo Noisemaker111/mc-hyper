@@ -93,6 +93,7 @@ public final class SessionAgent implements ClassFileTransformer {
         }
         com.sun.management.ThreadMXBean t = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         String[] ids = IDS.toArray(new String[0]);
+        SessionCore.byName = Boolean.getBoolean("session.large");
         for (String[] f : TIMED) todo.add(f[1] + "." + f[2]);
         for (String[] h : ALL) todo.add(h[0] + "." + h[1]);
         SessionCore.meters(ids, t::getCurrentThreadCpuTime);

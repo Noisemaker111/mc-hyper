@@ -324,7 +324,7 @@ function farm(bots: Bot[], step: number): "stop" | void {
 
 /** Four players who each explore new land of their own, far apart: four fronts of terrain, structures and light at once, then two of them meet on a third's land. */
 function apart(bots: Bot[], step: number): "stop" | void {
-  const command = say(bots[0]), Y = 190, FAR = 1500, START = 25, FLY = 110, MEET = START + FLY;
+  const command = say(bots[0]), Y = 190, FAR = 1500, START = 25, FLY = 64, MEET = START + FLY;
   const from = [[-FAR, -FAR], [FAR, -FAR], [-FAR, FAR], [FAR, FAR]], way = [[1, 0], [0, 1], [-1, 0], [0.7, -0.7]];
   if (step === 0) for (const [i, b] of bots.entries()) { b.send("abilities", new Writer().u8(2)); command(`tp ${b.o.name} ${from[i][0]}.5 ${Y} ${from[i][1]}.5`); }
   if (step === 12) for (const b of bots) b.send("abilities", new Writer().u8(2));
@@ -346,5 +346,5 @@ export const SESSIONS: Record<string, Session> = {
   rough: { what: "creatures in water, lava, cobweb and boats, on ice and slime, with the ground changing under them", players: 1, blood: ["movement", "block-collision", "path-search", "surroundings"], script: rough },
   machines: { what: "a late-game base on 218 mods: 12 copies of 14 machine set-ups working in 72 loaded chunks", players: 1, pack: "large", properties: FLAT, blood: ["entity-search", "packet-and-chunk-compression"], script: machines },
   farm: { what: "a mob farm on 218 mods: ten spawner rooms, water, two players' swords, hoppers that take the loot", players: 2, pack: "large", properties: FLAT, blood: [], script: farm },
-  apart: { what: "four players on 218 mods exploring new land 3,000 blocks from each other", players: 4, pack: "large", blood: [], script: apart },
+  apart: { what: "four players on 218 mods exploring new land 3,000 blocks from each other", players: 4, pack: "large", properties: { "view-distance": 3, "simulation-distance": 3 }, blood: [], script: apart },
 };
