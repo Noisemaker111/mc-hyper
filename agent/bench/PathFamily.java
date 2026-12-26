@@ -17,6 +17,7 @@ public class PathFamily {
   static class Chunks extends ServerChunkCache {
     MovementFamily.Land land;
     Chunks() { super(null, null, null, null, null, null, 0, 0, false, null, null, null); } // never run: allocated without it
+    @Override public LightChunk getChunkForLighting(int x, int z) { return x < 0 || z < 0 || x >= LightingFamily.SIDE || z >= LightingFamily.SIDE ? null : land.chunks[z * LightingFamily.SIDE + x]; }
     @Override public LevelChunk getChunkNow(int x, int z) { return (LevelChunk) land.getChunkForCollisions(x, z); }
   }
 

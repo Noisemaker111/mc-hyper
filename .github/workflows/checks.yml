@@ -68,7 +68,8 @@ jobs:
           echo "59353fb40c36d304f2035d51e7d6e6baa98dc05c  $jar" | sha1sum -c
       - run: |
           # Every other member of the workspace, read from it, so that a new package is never left out.
-          others=$(grep -oP '"\K[^", ]+(?=")' workspace.blood | while read d; do grep -m1 -oP '^ *name: *"\K[^"]+' "$d/package.blood"; done | grep -vx mc_proto)
+          # By name (`-k`): naming a package itself also runs every test elsewhere that uses it.
+          others=$(grep -oP '"\K[^", ]+(?=")' workspace.blood | while read d; do grep -m1 -oP '^ *name: *"\K[^"]+' "$d/package.blood"; done | grep -vx mc_proto | sed 's/.*/-k &./')
           BLOOD_TEST_TIMEOUT_MS=90000 blood test $others --skip-tag terrain
   blood-proto: # the biggest package has a machine of its own
     runs-on: ubuntu-latest
@@ -109,7 +110,7 @@ jobs:
           [ -f $jar ] || curl -fsSL --retry 6 --retry-all-errors https://piston-data.mojang.com/v1/objects/59353fb40c36d304f2035d51e7d6e6baa98dc05c/server.jar -o $jar
           echo "59353fb40c36d304f2035d51e7d6e6baa98dc05c  $jar" | sha1sum -c
       - run: |
-          BLOOD_TEST_TIMEOUT_MS=90000 blood test mc_proto --skip-tag terrain
+          BLOOD_TEST_TIMEOUT_MS=90000 blood test -k mc_proto. --skip-tag terrain
   blood-terrain: # the tests that make the most land, on a machine of their own; an untagged test runs in `blood`
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -43,13 +43,15 @@ public final class Around {
         public void mismatch(String why) { shadow.mismatch(why); }
     }
 
-    public static final Part FLUID = new Part("entity-tick.fluid-check"), FIRE = new Part("entity-tick.fire-check"), PATH = new Part("entity-tick.path-hazards"),
+    public static final Part FLUID = new Part("entity-tick.fluid-check"), FIRE = new Part("entity-tick.fire-check"), INSIDE = new Part("entity-tick.inside-blocks"), WALL = new Part("entity-tick.wall-check"), PATH = new Part("entity-tick.path-hazards"),
         OVERLAP = new Part("entity-tick.shape-overlap"), POI = new Part("entity-tick.poi-search"), SEARCH = new Part("entity-tick.path-search");
 
     /** Facts of a block state only the game's own code can give (src/game/.../HyperAround); without it both are "ask the game". */
     public interface Looks {
         boolean fluid(Object state);
         boolean hazard(Object state);
+        /** Whether it does anything to a body inside it, burning and wetting included. */
+        boolean acts(Object state);
         /** What a path search knows the block by, 255 when only the game can judge it. */
         int kind(Object state);
         void forget();
@@ -66,7 +68,7 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
         else if (n[n.length - 1].equals("HyperPath")) SEARCH.refuse(why);
         else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
-        else for (Part p : new Part[] { FLUID, FIRE, PATH }) p.refuse(why);
+        else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }
 
     /** The game bound its tags again: what they say of a block may have changed. */

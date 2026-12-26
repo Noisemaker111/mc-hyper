@@ -124,35 +124,53 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
   return [...by].map(([feature, { wrong, asks }]) => ({ feature, matched: !wrong.length, wrong: [...new Set(wrong)].slice(0, shown), alike: createHash("sha1").update(asks.sort().join("\n")).digest("hex") }));
 }
 
-/** The sections whose light changed in a session, with every light any take of stock saw them come to; `must` changed in every take. */
-export type Light = { must: string[]; seen: Record<string, string[]> };
+/** The sections light was told of in a session, with every light any take of stock saw them come to; in every take the light of
+ * `must` changed, and `told` were told of, though in some only again as they were. Stock tells of a chunk's light only while one of
+ * the eight around it has yet to come, so `after` has each chunk and the longest any take lay open before its light first changed. */
+export type Light = { must: string[]; told: string[]; seen: Record<string, string[]>; after: Record<string, [string, number]> };
+export type Lit = { told: Map<string, { came: Set<string>; changed?: [string, number] }>; open: Map<string, number> };
 export const lightsOf = (facts: Fact[]) => {
-  const first = new Set<string>(), out = new Map<string, Set<string>>();
+  const last = new Map<string, string>(), out: Lit = { told: new Map(), open: new Map() };
   // The first told is what it was before.
-  for (const f of facts) if (f.facet === "light") { if (first.has(f.key)) out.set(f.key, (out.get(f.key) ?? new Set()).add(f.value)); first.add(f.key); }
+  for (const f of facts) if (f.facet === "light") {
+    if (f.key.startsWith("open ")) { out.open.set(f.key.slice(5), Number(f.value)); continue; }
+    const before = last.get(f.key);
+    if (before !== undefined) { const l = out.told.get(f.key) ?? { came: new Set() }; l.came.add(f.value); if (before !== f.value) l.changed ??= f.open; out.told.set(f.key, l); }
+    last.set(f.key, f.value);
+  }
   return out;
 };
-export function agreeLight(takes: Map<string, Set<string>>[]): Light {
+export function agreeLight(takes: Lit[]): Light {
   const seen: Light["seen"] = {};
-  for (const t of takes) for (const [k, v] of t) seen[k] = [...new Set([...(seen[k] ?? []), ...v])].sort();
-  return { must: Object.keys(seen).filter((k) => takes.every((t) => t.has(k))).sort(), seen };
+  for (const t of takes) for (const [k, v] of t.told) seen[k] = [...new Set([...(seen[k] ?? []), ...v.came])].sort();
+  const all = Object.keys(seen).filter((k) => takes.every((t) => t.told.has(k))).sort(), must = all.filter((k) => takes.every((t) => t.told.get(k)!.changed)), after: Light["after"] = {};
+  for (const k of must) {
+    const all = takes.map((t) => t.told.get(k)!.changed!);
+    if (all.every(([area]) => area === all[0][0])) after[k] = [all[0][0], Math.max(...all.map(([, ms]) => ms))];
+  }
+  return { must, told: all.filter((k) => !must.includes(k)), seen, after };
 }
 /** Lava creeps at the edge of what the player sees from the moment the server is up, and light is told of whenever it is ready, so
  * no two takes tell of all the same moments, nor of all the same sections. Every section that always changed has to, and come to a
- * light stock showed there. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
-export function lights(round: string, { must, seen }: Light, ours: Map<string, Set<string>>, shown = 6): Result[] {
+ * light stock showed there, unless ours had sent all around it before the slowest take of stock had that light to tell: then stock would
+ * have been silent too. One stock told of again as it was need not be, but if it is, is as stock's. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
+export function lights(round: string, { must, told, seen, after }: Light, ours: Lit, shown = 6): Result[] {
   if (!must.length) return [];
-  const wrong = [...must.filter((k) => !seen[k].some((v) => ours.get(k)?.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.get(k) ?? [])][0] ?? "nothing"}`)];
+  const owed = must.filter((k) => ours.told.has(k) || !after[k] || (ours.open.get(after[k][0]) ?? Infinity) >= after[k][1]);
+  const wrong = [...[...owed, ...told.filter((k) => ours.told.has(k))].filter((k) => !seen[k].some((v) => ours.told.get(k)?.came.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.told.get(k)?.came ?? [])][0] ?? "nothing"}`)];
   return [{ feature: `${round}/light-changes`, matched: !wrong.length, wrong: wrong.slice(0, shown), alike: `light ${createHash("sha1").update(must.join("\n")).digest("hex")}` }];
 }
 
 /** How much each kind of mob went about, which is chance and yet has its measure: between half of the least and twice the most
- * any take saw, and no faster than a quarter over. One feature. */
+ * any take saw, and no faster than a quarter over. One feature. What a broken block drops jumps off with a push of 0 to 0.14
+ * blocks a tick, so half a second on it lies anywhere up to 1.3 blocks away: how little is chance, and stock itself falls short of the least of five
+ * takes about one time in twelve where two fall. That it moves is asked, by a measure one drop in a thousand misses. */
+const POP = 1.3, STIRS = 0.03;
 export function strolls(round: string, expected: [string, number, number][], ours: Map<string, number>, shown = 6): Result[] {
   if (!expected.length) return [];
   const known = new Set(expected.map(([k]) => k)), wrong = [...ours.keys()].filter((k) => !known.has(k)).map((k) => `not in stock: ${k}`);
   for (const [key, least, most] of expected) {
-    const n = ours.get(key) ?? 0, [lo, hi] = key.endsWith("at most") ? [least / 1.25, most * 1.25] : [least / 2, most * 2];
+    const n = ours.get(key) ?? 0, [lo, hi] = key.endsWith("at most") ? [key.startsWith("item ") && least <= POP ? Math.min(least, STIRS) : least / 1.25, most * 1.25] : [least / 2, most * 2];
     if (n < lo || n > hi) wrong.push(`${key}: stock ${least} to ${most}, ours ${n}`);
   }
   return [{ feature: `${round}/roaming`, matched: !wrong.length, wrong: wrong.slice(0, shown) }];
@@ -174,13 +192,26 @@ export function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, othe
   });
 }
 
-/** What two recordings of one script both show: another release's player, and 1.21.1's. */
-export function both(own: Expected[], other: Expected[]): Expected[] {
+/** The sound of reaching every fifth level, told only by the level. */
+const LEVELS = "sound entity.player.levelup";
+/** What two recordings of one script both show: another release's player, and 1.21.1's. The player's own acts are replayed with
+ * 1.21.1's commands, so a thing may happen as often as in either, or between. `asked` are the steps played as recorded; what another step built in 1.21.1's still stands when the next begins. */
+export function both(own: Expected[], other: Expected[], asked: Set<string>): Expected[] {
+  let left: string[] = [];
   return own.map((step) => {
+    const before = left;
     const twin = other.find((o) => o.name === step.name), theirs = new Set((twin?.must ?? []).map((m) => m[1] + "\0" + m[2]));
-    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2]));
-    const may = new Set([...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);
-    return { ...step, must, may: [...may].sort() };
+    left = asked.has(step.name) ? [] : [...before, ...[...(twin?.must ?? []).map((m) => m[1]), ...(twin?.may ?? [])].filter((k) => k.startsWith("block "))];
+    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2])).filter((m, i, all) => m[2] !== null || all.findIndex((x) => x[1] === m[1] && x[2] === null) === i).flatMap((m): Demand[] => {
+      if (m[2] !== null) return [m];
+      const of = (s: Expected) => s.must.filter((x) => x[1] === m[1] && x[2] === null), mine = of(step), twins = of(twin!);
+      const sum = (d: Demand[], i: 5 | 6) => d.reduce((n, x) => n + (x[i] ?? 1), 0), least = [mine, twins].map((d) => sum(d, 5)), most = [mine, twins].map((d) => sum(d, 6));
+      if (least[0] === least[1] && most[0] === most[1]) return mine;
+      return [[m[0], m[1], null, Math.min(...mine.map((x) => x[3])), Math.max(...mine.map((x) => x[4])), Math.min(...least), Math.max(...most)]];
+    });
+    const may = new Set([...before, ...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);
+    if (may.has("experience")) may.add(LEVELS);
+    return { ...step, must: may.has("experience") ? must.filter((m) => m[1] !== LEVELS) : must, may: [...may].sort() };
   });
 }
 

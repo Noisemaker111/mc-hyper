@@ -122,6 +122,26 @@ priv fn send_note(mut slots: Vec<SessionSlot>, n: WorldNote, packet_id: i32, pay
     }
 }
 
+/// @derived net/minecraft/server/level/ServerEntity.addPairing
+priv fn tell_drop(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32) {
+    for i in 0u64..host.drops.items.len() {
+        if host.drops.items[i].entity_id != id { continue }
+        broadcast_item_drop_spawn(mut slots, host.drops.items[i], mut host.mob_pkt_scratch, host.books)
+        return
+    }
+}
+
+/// Shows the items that popped out this tick as they appeared: before they move, as anything told of them would be of something unknown.
+///
+/// @derived net/minecraft/server/level/ChunkMap.addEntity
+pub fn tell_new_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let kept: Vec<WorldNote> = []
+    for n in std.mem.replace(mut host.updates.notes, []).view_of() {
+        if n.kind == NOTE_DROP { tell_drop(mut slots, mut host, n.a) } else { kept.push(n) }
+    }
+    host.updates.notes = move kept
+}
+
 /// Tells the players what changed and what was heard since the last time. Never while a dimension
 /// is swapped in.
 ///
@@ -152,11 +172,7 @@ pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let heard: f64 = if n.volume > 1.0f32 { 16.0 * n.volume.to_f64() } else { 16.0 }
             send_note(mut slots, n, S2C_SOUND, encode_sound(n.a, n.b, n.x, n.y, n.z, n.volume, n.pitch, sound_seed(slots, n.x)).view_of(), heard)
         } else if n.kind == NOTE_DROP {
-            for i in 0u64..host.drops.items.len() {
-                if host.drops.items[i].entity_id != n.a { continue }
-                broadcast_item_drop_spawn(mut slots, host.drops.items[i], mut host.mob_pkt_scratch, host.books)
-                break
-            }
+            tell_drop(mut slots, mut host, n.a)
         } else {
             let at: u64 = pack_block_pos_1211(n.x.to_i64().to_i32(), n.y.to_i64().to_i32(), n.z.to_i64().to_i32())
             let out = std.bytes.Bytes.with_capacity(20u64)
