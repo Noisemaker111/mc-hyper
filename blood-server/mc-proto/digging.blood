@@ -103,6 +103,9 @@ priv fn dig_further(mut slots: Vec<SessionSlot>, idx: u64, host: WorldHost, stat
     far
 }
 
+/// The first release whose server shows the chips and the sound of a block being dug: 26.4.1's data version.
+priv const DIG_PARTICLES_SINCE: i32 = 5141
+
 /// A tick of every player's digging. A block let go of too soon breaks here, once it would have.
 ///
 /// @derived net/minecraft/server/level/ServerPlayerGameMode.tick
@@ -126,7 +129,14 @@ pub fn step_digging(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { st
                 slots[idx].conn.dig_shown = -1
                 slots[idx].conn.dig_active = false
             } else {
-                let _ = dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_start_tick)
+                let far: f32 = dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_start_tick)
+                if host.begun_in >= DIG_PARTICLES_SINCE && far >= 0.0f32 && far <= 1.0f32 {
+                    // Every fourth tick is heard as well as seen.
+                    let kind: i32 = if (slots[idx].conn.lived - slots[idx].conn.dig_start_tick) % 4i64 == 0i64 { 2020 } else { 2019 }
+                    host.updates.notes.push(WorldNote {
+                        kind: NOTE_LEVEL_EVENT, dim, x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64(), a: kind, b: slots[idx].conn.dig_face,
+                    })
+                }
             }
         }
     }
@@ -180,6 +190,7 @@ fn start_dig(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequ
     }
     slots[idx].conn.dig_active = true
     slots[idx].conn.dig_pos = pos
+    slots[idx].conn.dig_face = slots[idx].conn.clicked_face
     slots[idx].conn.dig_shown = (far * 10.0f32).to_i32()
     show_cracks(mut slots, idx, pos, slots[idx].conn.dig_shown)
     acknowledge(mut slots[idx].conn, sequence)
