@@ -1,0 +1,289 @@
+/// New ground is made, and saved ground read, on a thread of its own while the world runs, as stock's chunk workers do.
+/// Without that thread, in a replay or before anybody can join, whoever asks for ground waits for it.
+namespace mc_proto
+
+/// A chunk as it was just grown.
+///
+/// @derived net/minecraft/world/level/chunk/ProtoChunk
+pub struct NewGround {
+    pub chunk: mc_world.Chunk
+    pub nbt: Vec<u8>
+    /// The entity chunk NBT of what its structures placed.
+    pub entities: Vec<u8>
+    /// How many entity numbers growing it used up.
+    pub made: i32
+}
+
+/// A chunk's ground: the NBT it was saved with, empty when it was not, or new.
+///
+/// @derived net/minecraft/server/level/ChunkResult
+pub enum Ground {
+    Saved(Vec<u8>),
+    New(NewGround),
+}
+
+/// The world's side of the thread that makes ground.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache
+pub linear struct GroundMaker {
+    pub land: Shared<Mutex<mc_world.OverworldGenEngine>>
+    pub running: bool
+    pub asks: std.sync.Sink<mc_world.ChunkPos>
+    pub made: std.sync.Channel<(mc_world.ChunkPos, Ground)>
+    /// Asked for and not taken in yet.
+    pub asked: Vec<mc_world.ChunkPos>
+    pub arrived: Vec<(mc_world.ChunkPos, Ground)>
+    /// What is wanted once the players have what they wait for, and whether it is a corner of what one keeps going.
+    pub later: Vec<(mc_world.ChunkPos, bool)>
+}
+
+/// How many chunks each player has made for them at a time.
+///
+/// @derived net/minecraft/server/level/DistanceManager.ticketThrottler
+const MADE_AT_ONCE: u64 = 4u64
+
+/// How far round a chunk the ground must be there before it starts: it settles among its neighbours, which are lit among theirs.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkPyramid.LOADING_PYRAMID
+const GROUND_ROUND: i32 = 2
+
+/// @derived net/minecraft/server/level/ServerChunkCache.<init>
+pub fn GroundMaker.new(move land: mc_world.OverworldGenEngine) -> GroundMaker {
+    let asks: std.sync.Channel<mc_world.ChunkPos> = std.sync.Channel.unbounded<mc_world.ChunkPos>()
+    let to_ask = asks.sink()
+    std.sync.Channel.release(move asks)
+    GroundMaker {
+        land: Shared.new_mutex(move land),
+        running: false,
+        asks: move to_ask,
+        made: std.sync.Channel.unbounded<(mc_world.ChunkPos, Ground)>(),
+        asked: [],
+        arrived: [],
+        later: [],
+    }
+}
+
+/// Letting go of the asking end is what ends the thread.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.close
+pub fn GroundMaker.release(move m: GroundMaker) {
+    let GroundMaker { land, asks, made, .. } = move m
+    std.sync.Sink.release(move asks)
+    std.sync.Channel.release(move made)
+    Shared.release_mutex(move land)
+}
+
+/// What the thread that makes ground works with.
+///
+/// @derived net/minecraft/server/level/ThreadedLevelLightEngine
+pub linear struct GroundWork {
+    pub land: Shared<Mutex<mc_world.OverworldGenEngine>>
+    pub asks: std.sync.Channel<mc_world.ChunkPos>
+    pub made: std.sync.Sink<(mc_world.ChunkPos, Ground)>
+    pub world_dir: str
+    /// A pack's world keeps the chunks saved half made.
+    pub packed: bool
+}
+
+/// From here on ground is asked for, not waited for; `make_ground` is to run on another thread.
+///
+/// @derived net/minecraft/server/level/ChunkMap.<init>
+pub fn WorldHost.share_ground_work(mut host: WorldHost) -> GroundWork {
+    let asks: std.sync.Channel<mc_world.ChunkPos> = std.sync.Channel.unbounded<mc_world.ChunkPos>()
+    let unused = std.mem.replace(mut host.ground.asks, asks.sink())
+    std.sync.Sink.release(move unused)
+    host.ground.running = true
+    GroundWork {
+        land: host.ground.land.share(),
+        asks: move asks,
+        made: host.ground.made.sink(),
+        world_dir: host.world_dir.clone(),
+        packed: !host.books.pack.blocks.blocks.is_empty(),
+    }
+}
+
+/// Makes what is asked for, in the order asked, until the world lets go of the asking end.
+///
+/// @derived net/minecraft/server/level/ChunkMap.applyStep
+pub fn make_ground(
+    asks: std.sync.Channel<mc_world.ChunkPos>,
+    made: std.sync.Sink<(mc_world.ChunkPos, Ground)>,
+    move land: Shared<Mutex<mc_world.OverworldGenEngine>>,
+    world_dir: str,
+    packed: bool,
+) needs { std.sys.Fs } {
+    loop {
+        let cp = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+        // Nobody is there any more for what is still asked.
+        if asks.is_closed() { break }
+        let nbt = read_saved_ground(world_dir, cp)
+        let ground: Ground = if nbt.is_empty() || (!packed && saved_half_made(nbt.view_of())) {
+            .New(Shared.with_mutex(land) { mut eng => grow_ground(mut eng, cp) })
+        } else {
+            .Saved(move nbt)
+        }
+        let _ = made.send((cp, move ground))
+    }
+    Shared.release_mutex(move land)
+}
+
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
+priv fn grow_ground(mut eng: mc_world.OverworldGenEngine, cp: mc_world.ChunkPos) -> NewGround {
+    let (chunk, nbt) = eng.generate_chunk(cp)
+    NewGround { chunk: move chunk, nbt: move nbt, entities: eng.placed_entities.clone(), made: eng.land.take_made() }
+}
+
+/// The NBT chunk `cp` was saved with, empty when it was not.
+///
+/// @derived net/minecraft/world/level/chunk/storage/RegionFileStorage.read
+priv fn read_saved_ground(world_dir: str, cp: mc_world.ChunkPos) -> Vec<u8> needs { std.sys.Fs } {
+    if world_dir == "" { return [] }
+    let .Ok(bytes) = try std.sys.Fs.read(region_file_path(world_dir, cp.region_pos())) else { return [] }
+    let .Ok(header) = try anvil.parse_region_header(bytes.view_of()) else { return [] }
+    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+    let loc = header.locations[slot]
+    if loc.is_empty() { return [] }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let raw: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+    let read = try anvil.decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw)
+    if read.is_ok() { raw } else { [] }
+}
+
+/// Whether a chunk was saved before it was finished, which is then grown anew from the same seed.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.getChunkTypeFromTag
+priv fn saved_half_made(nbt: [u8]) -> bool {
+    let .Ok(root) = try anvil.decode_nbt(nbt) else { return false }
+    root.value.get_view("Status") is .Some(.String { v }) && !v.is_empty() && !v.ends_with("full")
+}
+
+/// The ground of `cp` if the thread has it or is at it, which is waited for.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.getChunk
+pub fn WorldHost.take_made_ground(mut host: WorldHost, cp: mc_world.ChunkPos) -> Option<Ground> {
+    let n: u64 = for i in 0u64..host.ground.asked.len() {
+        if host.ground.asked[i] == cp { break i }
+    } else { return .None }
+    let _ = try host.ground.asked.swap_remove(n)
+    loop {
+        for i in 0u64..host.ground.arrived.len() {
+            if host.ground.arrived[i].0 != cp { continue }
+            let .Ok((_, ground)) = try host.ground.arrived.swap_remove(i) else { return .None }
+            return .Some(move ground)
+        }
+        let next = host.ground.made.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+        host.ground.arrived.push(move next)
+    }
+}
+
+/// The new ground of `cp`, made here and now.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.getChunk
+pub fn WorldHost.new_ground(mut host: WorldHost, cp: mc_world.ChunkPos) -> NewGround {
+    Shared.with_mutex(host.ground.land) { mut eng => grow_ground(mut eng, cp) }
+}
+
+/// Takes in the ground made since the last tick. Nothing lives on it until somebody comes near.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.runDistanceManagerUpdates
+priv fn take_in_ground(mut host: WorldHost) needs { std.sys.Fs } {
+    while host.ground.made.try_recv() is .Ok(one) { host.ground.arrived.push(move one) }
+    while !host.ground.arrived.is_empty() {
+        let at = host.ground.arrived[0u64].0
+        host.only_ground = true
+        let _ = host.ensure_chunk_loaded(at)
+        host.only_ground = false
+        // Whatever was taken in before it came has no more use for it.
+        let _ = host.take_made_ground(at)
+    }
+}
+
+/// Whether `cp` can be sent or started without waiting for ground.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.getTickingChunk
+pub fn WorldHost.ground_there(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> bool {
+    if !host.ground.running || dim != DIM_OVERWORLD || host.rules.flat { return true }
+    if host.chunk_index.lookup(cp) is .Some(i) {
+        let waits: bool = for w in host.tick_sched.saved.view_of() {
+            if w.dim == dim && w.at == cp { break true }
+        } else { false }
+        if !waits && !host.chunk_cache[i].dirty { return true }
+    }
+    host.round_there(dim, cp)
+}
+
+/// Whether `cp` can be started: all the ground it settles and is lit among is there.
+///
+/// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
+pub fn WorldHost.round_there(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> bool {
+    if !host.ground.running || dim != DIM_OVERWORLD || host.rules.flat { return true }
+    for dx in -GROUND_ROUND..=GROUND_ROUND {
+        for dz in -GROUND_ROUND..=GROUND_ROUND {
+            if host.chunk_index.lookup(mc_world.ChunkPos { x: cp.x + dx, z: cp.z + dz }).is_none() { return false }
+        }
+    }
+    true
+}
+
+/// Has the thread make what is missing of `cp` and round it, itself first.
+///
+/// @derived net/minecraft/server/level/ChunkMap.scheduleChunkGenerationTask
+priv fn ask_ground(mut host: WorldHost, cp: mc_world.ChunkPos) {
+    for r in 0..=GROUND_ROUND {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if std.num.max(abs_i32(dx), abs_i32(dz)) != r { continue }
+                let at = mc_world.ChunkPos { x: cp.x + dx, z: cp.z + dz }
+                if host.chunk_index.lookup(at).is_some() || vec_contains_chunk(host.ground.asked.view_of(), at) { continue }
+                host.ground.asked.push(at)
+                let _ = host.ground.asks.send(at)
+            }
+        }
+    }
+}
+
+/// Notes ground wanted after what players wait for.
+///
+/// @derived net/minecraft/server/level/DistanceManager.addTicket
+pub fn WorldHost.want_later(mut host: WorldHost, cp: mc_world.ChunkPos, corner: bool) {
+    for w in host.ground.later.view_of() { if w.0 == cp { return } }
+    host.ground.later.push((cp, corner))
+}
+
+/// Once a tick: takes in what was made, then asks for the next each player waits for, nearest first, and after those for the rest.
+///
+/// @derived net/minecraft/server/level/DistanceManager.runAllUpdates
+pub fn step_ground(slots: [SessionSlot], mut host: WorldHost) needs { std.sys.Fs } {
+    if !host.ground.running { return }
+    take_in_ground(mut host)
+    let left: u64 = MADE_AT_ONCE
+    for s in 0u64..slots.len() {
+        if !slots[s].active || slots[s].conn.dimension != DIM_OVERWORLD { continue }
+        let n: u64 = 0u64
+        for cp in slots[s].conn.pending_chunk_queue.view_of() {
+            if n == MADE_AT_ONCE { break }
+            if host.ground_there(DIM_OVERWORLD, cp) { continue }
+            ask_ground(mut host, cp)
+            n += 1u64
+        }
+        left = std.num.min(left, MADE_AT_ONCE - n)
+    }
+    for (cp, corner) in std.mem.replace(mut host.ground.later, []) {
+        if host.ground_there(DIM_OVERWORLD, cp) {
+            let _ = host.ensure_chunk_loaded(cp)
+            continue
+        }
+        if left > 0u64 {
+            ask_ground(mut host, cp)
+            left -= 1u64
+        }
+        // A chunk waiting to start asks again each tick; a corner does as long as somebody is by it.
+        if !corner { continue }
+        for s in 0u64..slots.len() {
+            if !slots[s].active || slots[s].conn.dimension != DIM_OVERWORLD { continue }
+            if std.num.max(abs_i32(cp.x - slots[s].conn.current_chunk_x), abs_i32(cp.z - slots[s].conn.current_chunk_z)) > host.chunk_radius + 1 { continue }
+            host.ground.later.push((cp, true))
+            break
+        }
+    }
+}
