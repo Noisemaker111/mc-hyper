@@ -194,15 +194,15 @@ priv fn rename_palettes(mut root: anvil.NbtCompound, version: i32) {
 /// The state of every numbered block, by id << 4 | data.
 ///
 /// @derived net/minecraft/util/datafix/fixes/BlockStateData.<clinit>
-pub fn numbered_states() -> Vec<u16> {
-    let out: Vec<u16> = Vec.with_capacity<u16>(4096u64)
+pub fn numbered_states() -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(4096u64)
     for run in NUMBERED_BLOCKS.split(" ") {
         let star: u64 = run.find("*") catch { NotFound => run.len() }
         let first: Option<u64> = try std.num.parse_u64(run[0u64..star].clone())
         let second: Option<u64> = if star < run.len() { try std.num.parse_u64(run[star + 1u64..run.len()].clone()) } else { .None }
         let times: u64 = if star < run.len() { first ?? 0u64 } else { 1u64 }
         let state: u64 = second ?? (first ?? 0u64)
-        for _ in 0u64..times { out.push(state.to_u16()) }
+        for _ in 0u64..times { out.push(state.to_u32()) }
     }
     out
 }
@@ -226,12 +226,12 @@ priv fn numbered_biomes() -> Vec<u8> {
 ///
 /// @derived net/minecraft/util/datafix/fixes/ChunkHeightAndBiomeFix.updateChunkTag
 priv fn low_chunk(level: anvil.NbtCompound, version: i32, tall: bool, names: ModBlocks) -> anvil.NbtRoot fails { anvil.ChunkDecodeError } {
-    let cells: Vec<u16> = Vec.filled<u16>(OLD_SECTIONS * SECTION_VOLUME, AIR_STATE)
+    let cells: Vec<u32> = Vec.filled<u32>(OLD_SECTIONS * SECTION_VOLUME, AIR_STATE)
     let block_entities = list_in(level, "TileEntities")
     let sections = list_in(level, "Sections")
     // Where a numbered block's shape hangs on what is beside it, and the id that says so.
     let unsure: Vec<(u64, u64)> = []
-    let numbered: Vec<u16> = if version < PALETTES_SINCE { numbered_states() } else { [] }
+    let numbered: Vec<u32> = if version < PALETTES_SINCE { numbered_states() } else { [] }
     for i in 0u64..sections.len() {
         let .Compound { compound: sec } = sections[i] else { continue }
         let y = compound_int_or(sec, "Y", -1)
@@ -273,7 +273,7 @@ priv fn low_chunk(level: anvil.NbtCompound, version: i32, tall: bool, names: Mod
 }
 
 /// @derived net/minecraft/util/datafix/fixes/ChunkPalettedStorageFix$Section.upgrade
-priv fn read_numbered(sec: anvil.NbtCompound, base: u64, numbered: [u16], mut cells: Vec<u16>, mut unsure: Vec<(u64, u64)>) {
+priv fn read_numbered(sec: anvil.NbtCompound, base: u64, numbered: [u32], mut cells: Vec<u32>, mut unsure: Vec<(u64, u64)>) {
     let ids = bytes_in(sec, "Blocks")
     let data = bytes_in(sec, "Data")
     let more = bytes_in(sec, "Add")
@@ -294,7 +294,7 @@ priv fn read_numbered(sec: anvil.NbtCompound, base: u64, numbered: [u16], mut ce
 /// Leaves' states come by distance, 1 to 7, then whether they last, then water.
 ///
 /// @derived net/minecraft/world/level/block/LeavesBlock.createBlockStateDefinition
-priv fn lasting_leaf(state: u16) -> u16 { state - 2u16 }
+priv fn lasting_leaf(state: u32) -> u32 { state - 2u32 }
 
 /// The six trees of the worlds before 1.13.
 ///
@@ -319,7 +319,7 @@ priv fn due_tick(what: str, x: i32, y: i32, z: i32) -> anvil.NbtTag {
 /// The ticks an old chunk still owed its blocks, by the names those have now.
 ///
 /// @derived net/minecraft/util/datafix/fixes/ChunkToProtochunkFix.repackTicks
-priv fn numbered_ticks(was: [anvil.NbtTag], cells: [u16], names: ModBlocks) -> Vec<anvil.NbtTag> {
+priv fn numbered_ticks(was: [anvil.NbtTag], cells: [u32], names: ModBlocks) -> Vec<anvil.NbtTag> {
     let out: Vec<anvil.NbtTag> = []
     for tag in was {
         let .Compound { compound: c } = tag else { continue }
@@ -334,7 +334,7 @@ priv fn numbered_ticks(was: [anvil.NbtTag], cells: [u16], names: ModBlocks) -> V
 /// The same for what flows.
 ///
 /// @derived net/minecraft/util/datafix/fixes/ChunkToProtochunkFix.repackTicks
-priv fn flowing_ticks(was: [anvil.NbtTag], cells: [u16]) -> Vec<anvil.NbtTag> {
+priv fn flowing_ticks(was: [anvil.NbtTag], cells: [u32]) -> Vec<anvil.NbtTag> {
     let out: Vec<anvil.NbtTag> = []
     for tag in was {
         let .Compound { compound: c } = tag else { continue }
@@ -342,8 +342,8 @@ priv fn flowing_ticks(was: [anvil.NbtTag], cells: [u16]) -> Vec<anvil.NbtTag> {
         if y < 0 || y > 255 { continue }
         let state = cells[(y * 256 + (z & 15) * 16 + (x & 15)).to_u64()]
         if !is_fluid_state(state) { continue }
-        let name = worldgen.state_id_to_block_name_1211(state)
-        let still = worldgen.block_default_state_1211(name) == .Some(state)
+        let name = state_name(state)
+        let still = block_default_state(name) == .Some(state)
         out.push(due_tick(if still { name } else { name.replace("minecraft:", "minecraft:flowing_") }, x, y, z))
     }
     out
@@ -353,11 +353,11 @@ priv fn flowing_ticks(was: [anvil.NbtTag], cells: [u16]) -> Vec<anvil.NbtTag> {
 /// next chunk may hold a nearer log, so a leaf at the side that found none looks again once the world runs.
 ///
 /// @derived net/minecraft/util/datafix/fixes/LeavesFix.makeRule
-priv fn measure_leaves(mut cells: Vec<u16>, mut ticks: Vec<anvil.NbtTag>, cx: i32, cz: i32, names: ModBlocks) {
+priv fn measure_leaves(mut cells: Vec<u32>, mut ticks: Vec<anvil.NbtTag>, cx: i32, cz: i32, names: ModBlocks) {
     // By state: 1 for a leaf, 2 for a log.
     let kind: Vec<u8> = Vec.filled<u8>(worldgen.VANILLA_1211_STATE_COUNT, 0u8)
     for name in OLD_LEAVES.split(" ") {
-        let last = (worldgen.block_default_state_1211(name) ?? 0u16).to_u64()
+        let last = (block_default_state(name) ?? 0u32).to_u64()
         for s in last - 27u64..=last { kind[s] = 1u8 }
     }
     for wood in OLD_LOGS.split(" ") {
@@ -376,7 +376,7 @@ priv fn measure_leaves(mut cells: Vec<u16>, mut ticks: Vec<anvil.NbtTag>, cx: i3
         if k == 1u8 { leaves.push(i) }
     }
     if leaves.is_empty() { return }
-    for far in 1u16..7u16 {
+    for far in 1u32..7u32 {
         let next: Vec<u64> = []
         for e in 0u64..edge.len() {
             let at = edge[e]
@@ -393,9 +393,9 @@ priv fn measure_leaves(mut cells: Vec<u16>, mut ticks: Vec<anvil.NbtTag>, cx: i3
                 let state = cells[to]
                 if kind[state.to_u64()] != 1u8 { continue }
                 let first = leaf_first(state)
-                let has = (state - first) / 4u16 + 1u16
+                let has = (state - first) / 4u32 + 1u32
                 if has <= far { continue }
-                cells[to] = state - (has - far) * 4u16
+                cells[to] = state - (has - far) * 4u32
                 next.push(to)
             }
         }
@@ -405,7 +405,7 @@ priv fn measure_leaves(mut cells: Vec<u16>, mut ticks: Vec<anvil.NbtTag>, cx: i3
         let at = leaves[l]
         let (x, z) = (at & 15u64, (at >> 4u64) & 15u64)
         let state = cells[at]
-        if (state - leaf_first(state)) / 4u16 != 6u16 || (x != 0u64 && x != 15u64 && z != 0u64 && z != 15u64) { continue }
+        if (state - leaf_first(state)) / 4u32 != 6u32 || (x != 0u64 && x != 15u64 && z != 0u64 && z != 15u64) { continue }
         ticks.push(due_tick(names.name_of(state), cx * 16 + x.to_i32(), (at >> 8u64).to_i32(), cz * 16 + z.to_i32()))
     }
 }
@@ -413,13 +413,13 @@ priv fn measure_leaves(mut cells: Vec<u16>, mut ticks: Vec<anvil.NbtTag>, cx: i3
 /// The first state of the leaf a state is of; a plain one, 7 away, dry and not lasting, is its last.
 ///
 /// @derived net/minecraft/world/level/block/LeavesBlock.registerDefaultState
-priv fn leaf_first(state: u16) -> u16 { (worldgen.block_default_state_1211(worldgen.state_id_to_block_name_1211(state)) ?? state) - 27u16 }
+priv fn leaf_first(state: u32) -> u32 { (block_default_state(state_name(state)) ?? state) - 27u32 }
 
 /// @derived net/minecraft/util/datafix/fixes/ChunkProtoTickListFix.makeRule
-priv fn read_palette(sec: anvil.NbtCompound, base: u64, version: i32, names: ModBlocks, mut cells: Vec<u16>) fails { anvil.ChunkDecodeError } {
+priv fn read_palette(sec: anvil.NbtCompound, base: u64, version: i32, names: ModBlocks, mut cells: Vec<u32>) fails { anvil.ChunkDecodeError } {
     let palette = list_in(sec, "Palette")
     if palette.is_empty() { return }
-    let states: Vec<u16> = Vec.with_capacity<u16>(palette.len())
+    let states: Vec<u32> = Vec.with_capacity<u32>(palette.len())
     for p in 0u64..palette.len() { states.push(palette_tag_state(modern_state(palette[p], version), names) ?? AIR_STATE) }
     let .Some(d) = sec.find_index("BlockStates") else { fail .MissingField }
     let .LongArray { items: words } = sec.entries[d].tag else { fail .InvalidType }
@@ -483,7 +483,7 @@ priv const SKULLS: str = "skeleton_*_skull wither_skeleton_*_skull zombie_*_head
 priv const POTTED: str = "red_flower0=poppy red_flower1=blue_orchid red_flower2=allium red_flower3=azure_bluet red_flower4=red_tulip red_flower5=orange_tulip red_flower6=white_tulip red_flower7=pink_tulip red_flower8=oxeye_daisy yellow_flower0=dandelion sapling0=oak_sapling sapling1=spruce_sapling sapling2=birch_sapling sapling3=jungle_sapling sapling4=acacia_sapling sapling5=dark_oak_sapling red_mushroom0=red_mushroom brown_mushroom0=brown_mushroom deadbush0=dead_bush tallgrass2=fern cactus0=cactus"
 
 /// @derived net/minecraft/util/datafix/fixes/ChunkPalettedStorageFix.getProperty
-priv fn prop_in(state: u16, key: str, names: ModBlocks) -> str {
+priv fn prop_in(state: u32, key: str, names: ModBlocks) -> str {
     let props = names.props_of(state)
     for i in 0u64..props.len() { if props[i].key == key { return props[i].value.clone() } }
     ""
@@ -492,12 +492,12 @@ priv fn prop_in(state: u16, key: str, names: ModBlocks) -> str {
 /// Another block with the properties of this one.
 ///
 /// @derived net/minecraft/util/datafix/fixes/ChunkPalettedStorageFix.addBeds
-priv fn same_as(name: str, state: u16, names: ModBlocks) -> u16 { names.state_named(name, names.props_of(state).view_of()) ?? state }
+priv fn same_as(name: str, state: u32, names: ModBlocks) -> u32 { names.state_named(name, names.props_of(state).view_of()) ?? state }
 
 /// The numbered blocks whose block entity, or the block above or below, says what they are.
 ///
 /// @derived net/minecraft/util/datafix/fixes/ChunkPalettedStorageFix$UpgradeChunk.<init>
-priv fn settle_unsure(unsure: [(u64, u64)], mut cells: Vec<u16>, mut block_entities: Vec<anvil.NbtTag>, cx: i32, cz: i32, names: ModBlocks) {
+priv fn settle_unsure(unsure: [(u64, u64)], mut cells: Vec<u32>, mut block_entities: Vec<anvil.NbtTag>, cx: i32, cz: i32, names: ModBlocks) {
     if unsure.is_empty() { return }
     let held: Map<u64, u64> = Map.new()
     for i in 0u64..block_entities.len() {
@@ -513,8 +513,8 @@ priv fn settle_unsure(unsure: [(u64, u64)], mut cells: Vec<u16>, mut block_entit
         let (at, was) = unsure[u]
         let id = was >> 4u64
         let state = cells[at]
-        let above: u16 = if at + 256u64 < cells.len() { cells[at + 256u64] } else { AIR_STATE }
-        let below: u16 = if at >= 256u64 { cells[at - 256u64] } else { AIR_STATE }
+        let above: u32 = if at + 256u64 < cells.len() { cells[at + 256u64] } else { AIR_STATE }
+        let below: u32 = if at >= 256u64 { cells[at - 256u64] } else { AIR_STATE }
         let be = anvil.NbtCompound.new()
         let own = held.lookup(at)
         if own is .Some(i) && block_entities[i] is .Compound { compound } { be = compound.clone() }
@@ -606,13 +606,13 @@ priv fn short_name(id: str) -> str { if id.starts_with("minecraft:") { id[10u64.
 ///
 /// @derived net/minecraft/util/datafix/fixes/BlockStateData.upgradeBlock
 pub fn numbered_block_name(was: str, data: u64) -> Option<str> {
-    if numbered_block_state(was, data) is .Some(state) { .Some(worldgen.state_id_to_block_name_1211(state)) } else { .None }
+    if numbered_block_state(was, data) is .Some(state) { .Some(state_name(state)) } else { .None }
 }
 
 /// The same block's 1.21.1 state.
 ///
 /// @derived net/minecraft/util/datafix/fixes/BlockStateData.upgradeBlock
-pub fn numbered_block_state(was: str, data: u64) -> Option<u16> {
+pub fn numbered_block_state(was: str, data: u64) -> Option<u32> {
     let number: Option<u64> = try std.num.parse_u64(was)
     let names = NUMBERED_NAMES.split(" ")
     for i in 0u64..names.len() { if names[i] == was { number = .Some(i) } }

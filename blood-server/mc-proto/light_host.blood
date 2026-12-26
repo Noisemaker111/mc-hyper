@@ -218,7 +218,7 @@ pub fn WorldHost.refresh_chunk_wire(mut host: WorldHost, idx: u64, light: [u8]) 
         return
     }
     let encoded: Option<(Vec<u8>, mc_world.Heightmaps)> = Shared.with_mutex(bucket.handle) { mut r =>
-        r.encode_chunk_wire(cp)
+        r.encode_chunk_wire(cp, host.books.pack.blocks.global_bits())
     }
     let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
         r.block_entity_cells(cp, host.books.pack.blocks)
@@ -287,7 +287,7 @@ priv fn on_tracked_border(conn: ConnState, cp: mc_world.ChunkPos, radius: i32) -
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
 pub fn tell_edge_light(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
-    let moves: Vec<(u8, mc_world.BlockPos, u16)> = std.mem.replace(mut host.updates.light_moves, [])
+    let moves: Vec<(u8, mc_world.BlockPos, u32)> = std.mem.replace(mut host.updates.light_moves, [])
     let chunks: Vec<(u8, mc_world.ChunkPos)> = []
     for m in moves.view_of() {
         let mid: mc_world.ChunkPos = chunk_of(m.1)
@@ -389,10 +389,10 @@ priv fn changed_light(was: [u8], now: [u8]) -> Vec<u8> {
 /// the world is lit as they can reach.
 ///
 /// @derived net/minecraft/server/level/ServerChunkCache.onLightUpdate
-priv fn moved_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, all: [(u8, mc_world.BlockPos, u16)]) -> Vec<u8> needs { std.sys.Fs } {
+priv fn moved_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, all: [(u8, mc_world.BlockPos, u32)]) -> Vec<u8> needs { std.sys.Fs } {
     let west: i32 = cp.x * 16 - 16
     let north: i32 = cp.z * 16 - 16
-    let mine: Vec<(mc_world.BlockPos, u16)> = []
+    let mine: Vec<(mc_world.BlockPos, u32)> = []
     let reached: bool = false
     let low: i32 = std.i32.MAX
     let high: i32 = std.i32.MIN

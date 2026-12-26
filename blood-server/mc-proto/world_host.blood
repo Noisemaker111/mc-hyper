@@ -1086,7 +1086,7 @@ pub fn WorldHost.push_framed_chunk_in_dim(host: WorldHost, dim: u8, idx: u64, mu
 }
 
 /// Reads the current block state at `pos` inside dimension `dim`.
-pub fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
+pub fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u32 fails { mc_world.WorldError } {
     if dim == DIM_NETHER {
         return host.nether.get_block(pos)?
     }
@@ -1097,9 +1097,9 @@ pub fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: mc_world.BlockP
 }
 
 /// Mutates a block at `pos` inside dimension `dim` and marks its chunk dirty for `.mca` save.
-pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
+pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state_id: u32) -> u32 fails { mc_world.WorldError } {
     if dim == DIM_NETHER {
-        let was: u16 = host.nether.set_block(pos, state_id)?
+        let was: u32 = host.nether.set_block(pos, state_id)?
         if host.light_props.differ(was, state_id) {
             relight_around(mut host.nether.chunk_cache, pos.chunk_pos())
             host.updates.light_moves.push((DIM_NETHER, pos, was))
@@ -1107,7 +1107,7 @@ pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.Bl
         return was
     }
     if dim == DIM_END {
-        let was: u16 = host.the_end.set_block(pos, state_id)?
+        let was: u32 = host.the_end.set_block(pos, state_id)?
         if host.light_props.differ(was, state_id) {
             relight_around(mut host.the_end.chunk_cache, pos.chunk_pos())
             host.updates.light_moves.push((DIM_END, pos, was))
@@ -1150,11 +1150,11 @@ pub fn WorldHost.surface_y_in_dim(host: WorldHost, dim: u8, wx: i32, wz: i32) ->
 }
 
 /// Reads the current block state at `pos` from its DPOR-verified `RegionBucket`.
-pub fn WorldHost.get_block(host: WorldHost, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
+pub fn WorldHost.get_block(host: WorldHost, pos: mc_world.BlockPos) -> u32 fails { mc_world.WorldError } {
     let .Some(bucket) = host.regions.share_bucket(pos.region_pos()) else {
         fail .ChunkNotFound
     }
-    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+    let res: Result<u32, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
         try r.get_block(pos)
     }
     bucket.release()
@@ -1163,15 +1163,15 @@ pub fn WorldHost.get_block(host: WorldHost, pos: mc_world.BlockPos) -> u16 fails
 
 /// Mutates a block inside its DPOR-verified `RegionBucket`, marks that chunk's wire cache dirty,
 /// and records the edit for atomic `.mca` disk persistence.
-pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
+pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u32) -> u32 fails { mc_world.WorldError } {
     let .Some(bucket) = host.regions.share_bucket(pos.region_pos()) else {
         fail .ChunkNotFound
     }
-    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+    let res: Result<u32, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
         try r.set_block(pos, state_id)
     }
     bucket.release()
-    let old: u16 = res?
+    let old: u32 = res?
     if old != state_id {
         let cp = pos.chunk_pos()
         let edit = mc_world.ChunkBlockEdit {

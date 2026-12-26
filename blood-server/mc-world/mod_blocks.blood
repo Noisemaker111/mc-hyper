@@ -5,7 +5,7 @@ namespace mc_world
 pub struct ModBlock {
     pub name: str
     /// Its first state's id, and which of its states a plain name means.
-    pub first: u16
+    pub first: u32
     pub plain: u64
     /// Every state's properties as the game writes them (`facing=north,half=lower`), in id order.
     pub states: Vec<str>
@@ -24,7 +24,7 @@ pub struct ModBlocks {
 /// The block a state belongs to.
 ///
 /// @derived net/minecraft/world/level/block/Block.stateById
-pub fn ModBlocks.at(names: ModBlocks, state: u16) -> Option<u64> {
+pub fn ModBlocks.at(names: ModBlocks, state: u32) -> Option<u64> {
     if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { return .None }
     let lo: u64 = 0u64
     let hi: u64 = names.blocks.len()
@@ -37,12 +37,26 @@ pub fn ModBlocks.at(names: ModBlocks, state: u16) -> Option<u64> {
     if (state - names.blocks[b].first).to_u64() < names.blocks[b].states.len() { .Some(b) } else { .None }
 }
 
+/// How many block states a client's registry holds: the game's, and every one of the pack's blocks.
+///
+/// @derived net/minecraft/core/IdMapper.size
+pub fn ModBlocks.state_count(names: ModBlocks) -> u64 {
+    let total: u64 = worldgen.VANILLA_1211_STATE_COUNT
+    for b in names.blocks { total += b.states.len() }
+    total
+}
+
+/// The width a client reads a direct section with.
+///
+/// @derived net/minecraft/world/level/chunk/Strategy.globalPaletteBitsInMemory
+pub fn ModBlocks.global_bits(names: ModBlocks) -> u8 { global_bits_for(names.state_count()) }
+
 /// The full name of any block, the game's or a mod's.
 ///
 /// @derived net/minecraft/core/Registry.getKey
-pub fn ModBlocks.name_of(names: ModBlocks, state: u16) -> str {
+pub fn ModBlocks.name_of(names: ModBlocks, state: u32) -> str {
     if names.at(state) is .Some(b) { return names.blocks[b].name.clone() }
-    worldgen.state_id_to_block_name_1211(state)
+    state_name(state)
 }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValues
@@ -56,20 +70,20 @@ priv fn listed_props(text: str) -> Vec<worldgen.BlockPropKV> {
 }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValues
-pub fn ModBlocks.props_of(names: ModBlocks, state: u16) -> Vec<worldgen.BlockPropKV> {
+pub fn ModBlocks.props_of(names: ModBlocks, state: u32) -> Vec<worldgen.BlockPropKV> {
     if names.at(state) is .Some(b) { return listed_props(names.blocks[b].states[(state - names.blocks[b].first).to_u64()]) }
-    worldgen.state_props_1211(state)
+    state_props(state)
 }
 
 /// The state a name and properties mean, a property left out or unknown keeping the block's own; `.None` for a block
 /// neither the game nor the pack has.
 ///
 /// @derived net/minecraft/nbt/NbtUtils.readBlockState
-pub fn ModBlocks.state_named(names: ModBlocks, name: str, props: [worldgen.BlockPropKV]) -> Option<u16> {
-    if worldgen.block_default_state_1211(name) is .Some(_) { return .Some(worldgen.resolve_block_state_1211(name, props)) }
+pub fn ModBlocks.state_named(names: ModBlocks, name: str, props: [worldgen.BlockPropKV]) -> Option<u32> {
+    if block_default_state(name) is .Some(_) { return .Some(worldgen.resolve_block_state_1211(name, props).to_u32()) }
     let b: u64 = for i in 0u64..names.blocks.len() { if names.blocks[i].name == name { break i } } else { return .None }
     let plain: u64 = names.blocks[b].plain
-    if props.is_empty() { return .Some(names.blocks[b].first + plain.to_u16()) }
+    if props.is_empty() { return .Some(names.blocks[b].first + plain.to_u32()) }
     let want: Vec<worldgen.BlockPropKV> = listed_props(names.blocks[b].states[plain])
     for p in props {
         for i in 0u64..want.len() { if want[i].key == p.key { want[i].value = p.value.clone() } }
@@ -80,13 +94,13 @@ pub fn ModBlocks.state_named(names: ModBlocks, name: str, props: [worldgen.Block
         text.push("${want[i].key}=${want[i].value}")
     }
     let at: u64 = for i in 0u64..names.blocks[b].states.len() { if names.blocks[b].states[i] == text { break i } } else { plain }
-    .Some(names.blocks[b].first + at.to_u16())
+    .Some(names.blocks[b].first + at.to_u32())
 }
 
 /// `name[key=value,...]` as a state.
 ///
 /// @derived net/minecraft/commands/arguments/blocks/BlockStateParser.parseForBlock
-pub fn ModBlocks.state_written(names: ModBlocks, spec: str) -> Option<u16> {
+pub fn ModBlocks.state_written(names: ModBlocks, spec: str) -> Option<u32> {
     let cut: u64 = spec.find("[") catch { NotFound => spec.len() }
     let end: u64 = spec.find("]") catch { NotFound => spec.len() }
     let props = if cut + 1u64 < end { listed_props(spec[cut + 1u64..end].clone()) } else { [] }
@@ -97,16 +111,18 @@ pub fn ModBlocks.state_written(names: ModBlocks, spec: str) -> Option<u16> {
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLightBlock
 pub fn LightProps.add_mods(mut p: LightProps, names: ModBlocks) {
+    let end: u64 = worldgen.VANILLA_1211_STATE_COUNT + names.light.len()
+    while p.table.len() < end { p.table.push(0u64) }
     for i in 0u64..names.light.len() { p.table[worldgen.VANILLA_1211_STATE_COUNT + i] = names.light[i] }
 }
 
 test "a pack's blocks are named, stored and read back like the game's" {
-    let names = ModBlocks { blocks: [ModBlock { name: "waystones:waystone", first: 26684u16, plain: 1u64, states: ["facing=north,half=upper", "facing=north,half=lower", "facing=south,half=upper", "facing=south,half=lower"] }] }
-    assert names.state_written("waystones:waystone") == .Some(26685u16)
-    assert names.state_written("waystones:waystone[facing=south]") == .Some(26687u16)
-    assert names.state_written("minecraft:stone") == .Some(1u16)
+    let names = ModBlocks { blocks: [ModBlock { name: "waystones:waystone", first: 26684u32, plain: 1u64, states: ["facing=north,half=upper", "facing=north,half=lower", "facing=south,half=upper", "facing=south,half=lower"] }] }
+    assert names.state_written("waystones:waystone") == .Some(26685u32)
+    assert names.state_written("waystones:waystone[facing=south]") == .Some(26687u32)
+    assert names.state_written("minecraft:stone") == .Some(1u32)
     assert names.state_written("waystones:nothing") == .None
-    assert names.name_of(26687u16) == "waystones:waystone"
-    assert names.at(26688u16) == .None
-    assert names.props_of(26686u16).len() == 2u64
+    assert names.name_of(26687u32) == "waystones:waystone"
+    assert names.at(26688u32) == .None
+    assert names.props_of(26686u32).len() == 2u64
 }

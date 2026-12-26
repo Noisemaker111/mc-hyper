@@ -13,16 +13,16 @@ const CROP_BLOCKS: str = "wheat beetroots melon_stem pumpkin_stem carrots potato
 const CROP_AGES: [i32; 6] = [7, 3, 7, 7, 7, 7]
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
-priv fn is_block(state: u16, name: str) -> bool {
-    let at: u16 = worldgen.block_default_state_1211("minecraft:$name") ?? 0u16
-    worldgen.state_id_to_block_idx_1211(state) == worldgen.state_id_to_block_idx_1211(at)
+priv fn is_block(state: u32, name: str) -> bool {
+    let at: u32 = mc_world.block_default_state("minecraft:$name") ?? 0u32
+    mc_world.state_block_idx(state) == mc_world.state_block_idx(at)
 }
 
 /// Which crop `state` is, as a place in the tables above.
 ///
 /// @derived net/minecraft/world/level/block/CropBlock.getAge
-fn crop_of(state: u16) -> Option<u64> {
-    if worldgen.state_get_prop_1211(state, "age") is .None { return .None }
+fn crop_of(state: u32) -> Option<u64> {
+    if mc_world.state_prop(state, "age") is .None { return .None }
     let blocks: Vec<str> = CROP_BLOCKS.split(" ")
     for i in 0u64..blocks.len() {
         if is_block(state, blocks[i]) { return .Some(i) }
@@ -31,8 +31,8 @@ fn crop_of(state: u16) -> Option<u64> {
 }
 
 /// @derived net/minecraft/world/level/block/CropBlock.getAge
-priv fn crop_age(state: u16) -> i32 {
-    let text: str = worldgen.state_get_prop_1211(state, "age") ?? "0"
+priv fn crop_age(state: u32) -> i32 {
+    let text: str = mc_world.state_prop(state, "age") ?? "0"
     let age: i64 = std.num.parse_i64(text) catch {
         std.Malformed { .. } => 0i64,
         std.Overflow { .. } => 0i64,
@@ -43,8 +43,8 @@ priv fn crop_age(state: u16) -> i32 {
 /// How full a composter is, 0 to 8; -1 for any other block.
 ///
 /// @derived net/minecraft/world/level/block/ComposterBlock.LEVEL
-pub fn composter_level(state: u16) -> i32 {
-    let .Some(text) = worldgen.state_get_prop_1211(state, "level") else { return -1 }
+pub fn composter_level(state: u32) -> i32 {
+    let .Some(text) = mc_world.state_prop(state, "level") else { return -1 }
     if !is_block(state, "composter") { return -1 }
     let n: i64 = std.num.parse_i64(text) catch {
         std.Malformed { .. } => -1i64,
@@ -56,17 +56,17 @@ pub fn composter_level(state: u16) -> i32 {
 /// A full composter settles into bone meal a second after it fills.
 ///
 /// @derived net/minecraft/world/level/block/ComposterBlock.tick
-pub fn ready_composter(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
-    let _ = put_state(mut host, pos, worldgen.state_with_prop_1211(state, "level", "8"), 3u32)
+pub fn ready_composter(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let _ = put_state(mut host, pos, mc_world.state_with_prop(state, "level", "8"), 3u32)
     block_sound(mut host, pos, sound_id("block.composter.ready"), 1.0f32, 1.0f32, 0)
 }
 
 /// Takes the bone meal out of a ready composter.
 ///
 /// @derived net/minecraft/world/level/block/ComposterBlock.extractProduce
-pub fn empty_composter(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u16, sequence: i32, mut host: WorldHost) {
+pub fn empty_composter(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, sequence: i32, mut host: WorldHost) {
     let dim: u8 = slots[actor_idx].conn.dimension
-    let next: u16 = worldgen.state_with_prop_1211(state, "level", "0")
+    let next: u32 = mc_world.state_with_prop(state, "level", "0")
     change_clicked(mut slots, actor_idx, pos, state, next, sequence, mut host)
     host.swap_dim(dim)
     let meal: i32 = item_id_1211("bone_meal") ?? 0
@@ -76,7 +76,7 @@ pub fn empty_composter(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_worl
 }
 
 /// @derived net/minecraft/world/level/Level.setBlock
-priv fn change_clicked(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, was: u16, next: u16, sequence: i32, mut host: WorldHost) {
+priv fn change_clicked(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, was: u32, next: u32, sequence: i32, mut host: WorldHost) {
     let dim: u8 = slots[actor_idx].conn.dimension
     if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
         broadcast_block_update(mut slots, actor_idx, pos, next, sequence)
@@ -98,7 +98,7 @@ priv fn spend_held(mut conn: ConnState, books: BookStore) {
 ///
 /// @derived net/minecraft/world/item/HoeItem.useOn
 /// @derived net/minecraft/world/item/BoneMealItem.useOn
-pub fn use_farm_item(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: i32, state: u16, sequence: i32, mut host: WorldHost) -> bool {
+pub fn use_farm_item(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: i32, state: u32, sequence: i32, mut host: WorldHost) -> bool {
     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
     if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[at].is_empty() || slots[actor_idx].conn.game_mode >= 2 { return false }
     let held: i32 = slots[actor_idx].conn.hotbar[at].item_id
@@ -115,7 +115,7 @@ pub fn use_farm_item(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
             ""
         }
         if made == "" || face == 0 || !open { return false }
-        change_clicked(mut slots, actor_idx, pos, state, worldgen.block_default_state_1211("minecraft:$made") ?? state, sequence, mut host)
+        change_clicked(mut slots, actor_idx, pos, state, mc_world.block_default_state("minecraft:$made") ?? state, sequence, mut host)
         let seed: i32 = host.world_age.to_i32() + slots[actor_idx].conn.entity_id
         wear_held(mut slots[actor_idx].conn, 1, seed, host.books)
         let actor: i32 = slots[actor_idx].conn.entity_id
@@ -131,7 +131,7 @@ pub fn use_farm_item(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
         // Beetroot takes a third of the others' step.
         let gain: i32 = if CROP_AGES[crop] == 3 { 1 } else { 2 + (note_roll(mut host) * 4.0f32).to_f64().to_i64().to_i32() }
         let next: i32 = std.num.min(age + gain, CROP_AGES[crop])
-        change_clicked(mut slots, actor_idx, pos, state, worldgen.state_with_prop_1211(state, "age", "$next"), sequence, mut host)
+        change_clicked(mut slots, actor_idx, pos, state, mc_world.state_with_prop(state, "age", "$next"), sequence, mut host)
         spend_held(mut slots[actor_idx].conn, host.books)
         host.swap_dim(dim)
         note_level_event(mut host, 1505, pos, 15)
@@ -144,7 +144,7 @@ pub fn use_farm_item(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
         if face != 1 || !is_block(state, "farmland") || !open { return false }
         let blocks: Vec<str> = CROP_BLOCKS.split(" ")
         let block: str = blocks[i].clone()
-        let sown: u16 = worldgen.block_default_state_1211("minecraft:$block") ?? 0u16
+        let sown: u32 = mc_world.block_default_state("minecraft:$block") ?? 0u32
         change_clicked(mut slots, actor_idx, above, mc_world.AIR_STATE, sown, sequence, mut host)
         spend_held(mut slots[actor_idx].conn, host.books)
         did(mut slots[actor_idx].conn, "placed_block", block)

@@ -9,7 +9,7 @@ pub struct PlacedBlock {
     pub dx: i32
     pub dy: i32
     pub dz: i32
-    pub state: u16
+    pub state: u32
 }
 
 /// `DataVersion` of the first release that wrote one; 1.8's worlds have none.
@@ -106,7 +106,7 @@ pub fn placed_blocks(row: str, face: i32, yaw: f32, pitch: f32, cursor_y: f32) -
     let index = placement_context(face, yaw, pitch, cursor_y)
     let fields = run_at(words, index).split(":")
     let out: Vec<PlacedBlock> = []
-    let state: u16 = number_of(fields[0u64].clone()).to_i64().to_u64().to_u16()
+    let state: u32 = number_of(fields[0u64].clone()).to_i64().to_u64().to_u32()
     if state == 0u16 { return out }
     out.push(PlacedBlock { dx: 0i32, dy: 0i32, dz: 0i32, state: exact_rotation(state, yaw) })
     let i: u64 = 1u64
@@ -115,7 +115,7 @@ pub fn placed_blocks(row: str, face: i32, yaw: f32, pitch: f32, cursor_y: f32) -
             dx: number_of(fields[i].clone()),
             dy: number_of(fields[i + 1u64].clone()),
             dz: number_of(fields[i + 2u64].clone()),
-            state: number_of(fields[i + 3u64].clone()).to_i64().to_u64().to_u16(),
+            state: number_of(fields[i + 3u64].clone()).to_i64().to_u64().to_u32(),
         })
         i += 4u64
     }
@@ -123,21 +123,21 @@ pub fn placed_blocks(row: str, face: i32, yaw: f32, pitch: f32, cursor_y: f32) -
 }
 
 /// @derived net/minecraft/world/level/block/state/properties/RotationSegment.convertToSegment
-priv fn exact_rotation(state: u16, yaw: f32) -> u16 {
-    let .Some(recorded) = worldgen.state_get_prop_1211(state, "rotation") else { return state }
+priv fn exact_rotation(state: u32, yaw: f32) -> u32 {
+    let .Some(recorded) = mc_world.state_prop(state, "rotation") else { return state }
     let quadrant: i64 = yaw_quadrant(yaw).to_i64()
     let turns: i64 = std.f64.floor(yaw.to_f64() / 22.5 + 0.5).to_i64()
     let turned: i64 = (((number_of(recorded).to_i64() - quadrant * 4i64 + turns) % 16i64) + 16i64) % 16i64
-    worldgen.state_with_prop_1211(state, "rotation", "${turned}")
+    mc_world.state_with_prop(state, "rotation", "${turned}")
 }
 
 /// Whether the block under the target carries an item that stone would not.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
-pub fn placement_supported(row: str, below: u16) -> bool {
+pub fn placement_supported(row: str, below: u32) -> bool {
     let supports = row.split(" ")[0u64].split(",")
     if supports[0u64] == "stone" { return true }
-    let under = worldgen.state_id_to_block_name_1211(below)
+    let under = mc_world.state_name(below)
     let name: str = if under.starts_with("minecraft:") { under[10u64..under.len()].clone() } else { under }
     for i in 0u64..supports.len() {
         let want = supports[i].clone()
@@ -151,9 +151,9 @@ pub fn placement_supported(row: str, below: u16) -> bool {
 /// Blocks a placement goes into instead of next to.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canBeReplaced
-pub fn is_replaceable_state(state: u16) -> bool {
+pub fn is_replaceable_state(state: u32) -> bool {
     if mc_world.is_air_state(state) || mc_world.is_fluid_state(state) { return true }
-    let full = worldgen.state_id_to_block_name_1211(state)
+    let full = mc_world.state_name(state)
     let name: str = if full.starts_with("minecraft:") { full[10u64..full.len()].clone() } else { full }
     if name == "snow" { return state_prop_is(state, "layers", "1") }
     name == "short_grass" || name == "fern" || name == "tall_grass" || name == "large_fern" || name == "dead_bush"
@@ -161,32 +161,32 @@ pub fn is_replaceable_state(state: u16) -> bool {
 }
 
 /// @derived net/minecraft/world/level/block/state/StateHolder.getValue
-priv fn state_prop_is(state: u16, key: str, value: str) -> bool {
-    worldgen.state_get_prop_1211(state, key) is .Some(v) && v == value
+priv fn state_prop_is(state: u32, key: str, value: str) -> bool {
+    mc_world.state_prop(state, key) is .Some(v) && v == value
 }
 
 /// Placing a block onto more of itself: a second slab, another candle, pickle, egg or snow layer.
 /// `clicked_face` is -1 when `existing` is the neighbouring cell rather than the clicked block.
 ///
 /// @derived net/minecraft/world/level/block/SlabBlock.canBeReplaced
-pub fn stacked_state(existing: u16, placed: u16, clicked_face: i32, cursor_y: f32) -> Option<u16> {
-    if worldgen.state_id_to_block_name_1211(existing) != worldgen.state_id_to_block_name_1211(placed) { return .None }
-    if worldgen.state_get_prop_1211(existing, "type") is .Some(kind) && (kind == "bottom" || kind == "top") {
+pub fn stacked_state(existing: u32, placed: u32, clicked_face: i32, cursor_y: f32) -> Option<u32> {
+    if mc_world.state_name(existing) != mc_world.state_name(placed) { return .None }
+    if mc_world.state_prop(existing, "type") is .Some(kind) && (kind == "bottom" || kind == "top") {
         // A chest also has a `type`, but never a bottom or a top one.
         let upper: bool = clicked_face > 1 && cursor_y > 0.5f32
         let lower: bool = clicked_face > 1 && cursor_y <= 0.5f32
         let joins: bool = clicked_face < 0 || (kind == "bottom" && (clicked_face == 1 || upper)) || (kind == "top" && (clicked_face == 0 || lower))
         if !joins { return .None }
-        return .Some(worldgen.state_with_prop_1211(worldgen.state_with_prop_1211(existing, "type", "double"), "waterlogged", "false"))
+        return .Some(mc_world.state_with_prop(mc_world.state_with_prop(existing, "type", "double"), "waterlogged", "false"))
     }
     let counts: [str; 4] = ["layers", "candles", "pickles", "eggs"]
     for i in 0u64..4u64 {
-        if worldgen.state_get_prop_1211(existing, counts[i]) is .Some(have) {
+        if mc_world.state_prop(existing, counts[i]) is .Some(have) {
             if counts[i] == "layers" && clicked_face > 1 { return .None }
             let next: i32 = number_of(have) + 1i32
             let limit: i32 = if counts[i] == "layers" { 8i32 } else { 4i32 }
             if next > limit { return .None }
-            return .Some(worldgen.state_with_prop_1211(existing, counts[i], "${next}"))
+            return .Some(mc_world.state_with_prop(existing, counts[i], "${next}"))
         }
     }
     .None
@@ -195,7 +195,7 @@ pub fn stacked_state(existing: u16, placed: u16, clicked_face: i32, cursor_y: f3
 /// Places what the player is holding against the block they clicked.
 ///
 /// @derived net/minecraft/world/item/BlockItem.place
-fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, existing_res: Result<u16, mc_world.WorldError>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, existing_res: Result<u32, mc_world.WorldError>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let (cursor_x, cursor_y, cursor_z) = cursor
     let gm: i32 = slots[actor_idx].conn.game_mode
     let dim: u8 = slots[actor_idx].conn.dimension
@@ -229,11 +229,11 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     } else {
         standing_blocks(host, dim, beside, row, face, yaw, pitch, cursor_y)
     }
-    let clicked_state: u16 = match existing_res {
+    let clicked_state: u32 = match existing_res {
         .Ok(existing) => existing,
         .Err(_) => mc_world.AIR_STATE,
     }
-    let stacked: Option<u16> = if blocks.is_empty() { .None } else { stacked_state(clicked_state, blocks[0u64].state, face, cursor_y) }
+    let stacked: Option<u32> = if blocks.is_empty() { .None } else { stacked_state(clicked_state, blocks[0u64].state, face, cursor_y) }
     let into_clicked: bool = stacked is .Some(_) || (!mc_world.is_air_state(clicked_state) && is_replaceable_state(clicked_state))
     let target_pos: mc_world.BlockPos = if end is .Some(far) {
         far
@@ -243,14 +243,14 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         offset_by_face(clicked, face)
     }
     let target_res = try host.get_block_in_dim(dim, target_pos)
-    let target_state: u16 = match target_res {
+    let target_state: u32 = match target_res {
         .Ok(existing) => existing,
         .Err(_) => mc_world.AIR_STATE,
     }
 
     // Player & mob AABB collision validation
     // A block with no collision box (a plate, a torch) goes where a player or mob stands.
-    let solid: bool = blocks.is_empty() || !passable_1211(blocks[0u64].state)
+    let solid: bool = blocks.is_empty() || !vanilla_passable(blocks[0u64].state)
     let collides = false
     if solid {
         for pi in 0u64..slots.len() {
@@ -279,7 +279,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     } else {
         ItemStack.empty()
     }
-    let merged: Option<u16> = if stacked is .Some(state) {
+    let merged: Option<u32> = if stacked is .Some(state) {
         .Some(state)
     } else if !blocks.is_empty() {
         stacked_state(target_state, blocks[0u64].state, -1i32, cursor_y)
@@ -293,7 +293,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     } else {
         let below = mc_world.BlockPos { x: target_pos.x, y: target_pos.y - 1, z: target_pos.z }
         let below_res = try host.get_block_in_dim(dim, below)
-        let under: u16 = match below_res {
+        let under: u32 = match below_res {
             .Ok(existing) => existing,
             .Err(_) => mc_world.AIR_STATE,
         }
@@ -303,7 +303,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         for k in 1u64..blocks.len() {
             let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
             let spot_res = try host.get_block_in_dim(dim, at)
-            let spot: u16 = match spot_res {
+            let spot: u32 = match spot_res {
                 .Ok(existing) => existing,
                 .Err(_) => mc_world.BEDROCK_1211_STATE,
             }
@@ -319,28 +319,28 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
 
     let held_stack = slots[actor_idx].conn.hotbar[held_now]
     let hs: u64 = held_now
-    let place_state: u16 = if merged is .Some(state) {
+    let place_state: u32 = if merged is .Some(state) {
         state
     } else if held_stack.item_id == ITEM_WATER_BUCKET && dim == DIM_NETHER {
         mc_world.AIR_STATE // water boils away in the Nether
     } else if is_any_rail(blocks[0u64].state) {
-        worldgen.state_with_prop_1211(blocks[0u64].state, "shape", if yaw_quadrant(yaw) % 2u64 == 0u64 { "north_south" } else { "east_west" })
+        mc_world.state_with_prop(blocks[0u64].state, "shape", if yaw_quadrant(yaw) % 2u64 == 0u64 { "north_south" } else { "east_west" })
     } else if target_state == mc_world.WATER_STATE {
-        worldgen.state_with_prop_1211(blocks[0u64].state, "waterlogged", "true")
+        mc_world.state_with_prop(blocks[0u64].state, "waterlogged", "true")
     } else {
         blocks[0u64].state
     }
     // Where the click landed within the target cell, for the hinge of a door.
     let hit_x: f32 = cursor_x + (clicked.x - target_pos.x).to_f32()
     let hit_z: f32 = cursor_z + (clicked.z - target_pos.z).to_f32()
-    let shaped: u16 = if merged is .Some(_) { place_state } else { placed_shape(host, dim, target_pos, place_state, hit_x, hit_z) }
+    let shaped: u32 = if merged is .Some(_) { place_state } else { placed_shape(host, dim, target_pos, place_state, hit_x, hit_z) }
     // What the placed cells held, to put back if a plugin refuses the placement.
-    let replaced: Vec<(mc_world.BlockPos, u16)> = []
+    let replaced: Vec<(mc_world.BlockPos, u32)> = []
     if merged is .None {
         for k in 1u64..blocks.len() {
             let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
             // A second half copies what the first became (a door's hinge).
-            let part: u16 = companion_state(shaped, place_state, blocks[k].state)
+            let part: u32 = companion_state(shaped, place_state, blocks[k].state)
             let set_res = try host.set_block_in_dim(dim, at, part)
             if set_res is .Ok(was) {
                 replaced.push((at, was))
@@ -361,7 +361,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             return
         }
         host.metrics.blocks_placed += 1u64
-        did(mut slots[actor_idx].conn, "placed_block", worldgen.state_id_to_block_name_1211(shaped).replace("minecraft:", ""))
+        did(mut slots[actor_idx].conn, "placed_block", mc_world.state_name(shaped).replace("minecraft:", ""))
         if block_entity_kind_for_state(shaped) is .Some(be_kind) {
             if dim == DIM_NETHER {
                 let _ = host.nether.block_entities.ensure_at(target_pos, be_kind)
@@ -394,7 +394,7 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
         placed_by_hand(mut host, target_pos, shaped)
         host.swap_dim(dim)
         let now = try host.get_block_in_dim(dim, target_pos)
-        let placed_state: u16 = match now { .Ok(state) => state, .Err(_) => shaped }
+        let placed_state: u32 = match now { .Ok(state) => state, .Err(_) => shaped }
         broadcast_block_update(mut slots, actor_idx, target_pos, placed_state, sequence)
         tell_block_entity(mut slots, mut host, dim, target_pos)
         if !mc_world.is_air_state(placed_state) && !mc_world.is_fluid_state(placed_state) {
@@ -444,10 +444,10 @@ priv fn keep_banner(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, from: 
 }
 
 /// @derived net/minecraft/world/level/block/DoorBlock.setPlacedBy
-priv fn companion_state(shaped: u16, recorded: u16, part: u16) -> u16 {
+priv fn companion_state(shaped: u32, recorded: u32, part: u32) -> u32 {
     if shaped == recorded { return part }
-    if worldgen.state_get_prop_1211(shaped, "hinge") is .Some(hinge) {
-        return worldgen.state_with_prop_1211(part, "hinge", hinge)
+    if mc_world.state_prop(shaped, "hinge") is .Some(hinge) {
+        return mc_world.state_with_prop(part, "hinge", hinge)
     }
     part
 }
