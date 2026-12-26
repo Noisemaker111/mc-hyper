@@ -247,7 +247,7 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
         let loc_res: Option<(i32, i32, i32)> = if is_nether_struct {
             mc_world.locate_nether_structure(host.seed.to_i64(), host.nether_gen.router, skind, ox, oz)
         } else {
-            host.overworld_gen.locate_structure(skind, ox, oz)
+            Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure(skind, ox, oz) }
         }
         if loc_res is .Some((sx, sy, sz)) {
             let ddx: f64 = (sx - ox).to_f64()
@@ -259,7 +259,7 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
         }
     } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
         let bkind = tokens[2]
-        if host.overworld_gen.locate_biome(bkind, ox, oy, oz) is .Some((bx, by, bz)) {
+        if Shared.with_mutex(host.ground.land, { mut eng => eng.locate_biome(bkind, ox, oy, oz) }) is .Some((bx, by, bz)) {
             let ddx: f64 = (bx - ox).to_f64()
             let ddz: f64 = (bz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
