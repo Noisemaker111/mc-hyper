@@ -99,6 +99,8 @@ Not collected yet: classes are never unloaded, `WeakReference`/`SoftReference`/`
 
 Run `sh conformance/mod-scan.sh <blood-jvm> <JDK 21 home> <NeoForge server folder>` after a change to `mod_scan.blood`: NeoForge's own scanner goes over every mod of the folder on HotSpot and here, and what it finds must be the same, in order.
 
+The game's block shapes are joined by Blood (`pack_shapes.blood`, `shape_join.blood`) only while no mod has changed the classes that join them. `mod_changes.blood` decides that per method, by comparing the class a mixin wove with the pack's own copy, so a mod that only adds getters does not turn it off.
+
 Run `sh conformance/vanilla-group.sh <blood-jvm> <JDK 21 home> <Mojang 1.21.1 server.jar>` to check all 48 inverses in the actual `OctahedralGroup` against HotSpot. The test reads the original bundled game and dependency JARs. See the [scoreboard](../scoreboard.md) for headless pack startup measurements.
 
 ## Verified Measurements (Linux build host, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)

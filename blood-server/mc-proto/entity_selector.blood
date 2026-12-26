@@ -284,7 +284,7 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
             .Players => {
                 let who: u64 = p.id.to_i64().to_u64()
                 if host.begun_in >= KILL_UNPAUSED_SINCE { slots[who].conn.hurt_cooldown = 0u8 }
-                kill_player(mut slots, who, if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL })
+                kill_player(mut slots, who, killed_by(host))
             },
             .Mobs => {
                 let .Some(mi) = host.mobs.find_index_by_id(p.id) else { continue }
@@ -301,7 +301,7 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
                 // Within the pause after a hit it dies without another blow or a cry.
                 let mv = host.mobs.mobs.view_of_mut()
                 if host.begun_in >= KILL_UNPAUSED_SINCE { mv.hurt_cooldown[mi] = 0u8 }
-                let _ = strike_mob(mut slots, mut host, mi, MobHit { target_eid: p.id, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_GENERIC_KILL, cause_eid: 0, direct_eid: 0 }, .None, true)
+                let _ = strike_mob(mut slots, mut host, mi, MobHit { target_eid: p.id, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: killed_by(host), cause_eid: 0, direct_eid: 0 }, .None, true)
             },
             .Drops => { for i in 0u64..host.drops.items.len() { if host.drops.items[i].entity_id == p.id { remove_drop_at(mut slots, mut host, i); break } } },
             .Arrows => drop_from(mut slots, mut host.mech.arrows, p.id) { a => a.entity_id },
@@ -340,6 +340,13 @@ priv const KILLED_SINCE: i32 = 3463
 ///
 /// @derived net/minecraft/tags/DamageTypeTags.BYPASSES_COOLDOWN
 priv const KILL_UNPAUSED_SINCE: i32 = 5141
+
+/// What `/kill` hurts with in this world's release.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.kill
+priv fn killed_by(host: WorldHost) -> i32 {
+    if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL }
+}
 
 /// `/kill` works in any game mode.
 ///

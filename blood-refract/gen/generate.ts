@@ -319,7 +319,9 @@ function blockEdge(from: string, to: string): number[] {
   const src = data[from], dst = data[to];
   const out: number[] = [];
   for (const b of src.blocksArray) {
-    const target: any = renamed(b.name, (n) => dst.blocksByName[n]) ?? bestBlock(src, b, dst);
+    // 1.14 renamed the slab of smooth stone; its old name has meant the plain stone's since.
+    const was = b.name === "smooth_stone_slab" ? dst.blocksByName.stone_slab : undefined;
+    const target: any = renamed(b.name, (n) => dst.blocksByName[n]) ?? was ?? bestBlock(src, b, dst);
     for (let s = b.minStateId; s <= b.maxStateId; s++) {
       out[s] = stateId(target, stateProps(b, s - b.minStateId));
     }
