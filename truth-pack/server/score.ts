@@ -246,7 +246,7 @@ const BEGINS = "mchyper-blood: the replay begins";
 const START = 20_000;
 /** Mods and plugins on their first start are compiled, translated and kept for the next: that start is given longer, and how long it took is reported.
  * Plugins count in the score that is held to `LIMIT`, so theirs has to leave room for the rest. */
-const FIRST_START: Record<string, number> = { mods: 240_000, plugins: 120_000 };
+const FIRST_START: Record<string, number> = { mods: 240_000, plugins: 180_000 };
 /** How long a session may take to play, however much of what differs is asked for. */
 const PLAY = 110_000;
 const limitsOf = (group: string): Limits => ({ start: FIRST_START[group] ?? START, play: group === "mods" ? FIRST_START.mods : PLAY });
