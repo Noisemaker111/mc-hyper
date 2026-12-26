@@ -991,6 +991,14 @@ priv fn cube_size(host: WorldHost, eid: i32) -> i32 {
     (pd_int(root.value, "Size") ?? 0i64).to_i32() + 1
 }
 
+/// What a mob's loot is drawn from. Until 1.20 gave each table a sequence, it was the mob's own dice.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
+priv fn mob_loot_random(mut host: WorldHost, mi: u64) -> JavaRandom {
+    if host.begun_in >= KILLED_SINCE { return loot_random(mut host) }
+    JavaRandom.from_long(mob_throw(host, mi).to_i64())
+}
+
 /// What a dead mob leaves: nothing from the young, or with `doMobLoot` off.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
@@ -1004,7 +1012,7 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     let attacker: str = if by_player { "player" } else if host.mobs.find_index_by_id(hit.cause_eid) is .Some(ai) {
         mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ai])
     } else { "" }
-    let ctx = LootContext { rng: loot_random(mut host), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
+    let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
     if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
     if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
     if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }

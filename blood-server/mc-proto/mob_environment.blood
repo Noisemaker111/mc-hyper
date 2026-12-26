@@ -70,15 +70,44 @@ priv fn show_flames(mut slots: Vec<SessionSlot>, eid: i32, lit: bool) {
     broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
 }
 
-/// Zombies and skeletons catch fire under an open day sky that is not raining.
+/// Whether daylight sets this kind alight. Husks bear it; the undead horse and nautilus burn since 1.21.11.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.isSunSensitive
+/// @derived net/minecraft/world/entity/monster/AbstractSkeleton.aiStep
+/// @derived net/minecraft/world/entity/monster/Phantom.aiStep
+priv fn sun_burns(kind: u8, begun_in: i32) -> bool {
+    match mc_tick.mob_kind_name(kind) {
+        "zombie" | "zombie_villager" | "drowned" | "zombified_piglin" | "skeleton" | "stray" | "bogged" | "wither_skeleton" | "phantom" => true,
+        "zombie_horse" | "zombie_nautilus" => begun_in >= ALLAY_READY_SINCE,
+        _ => false,
+    }
+}
+
+/// A mob's own throw this tick, which takes none from what it or anything else does next. The world's dice are in it, so
+/// a world begun on other dice throws otherwise.
+///
+/// @derived net/minecraft/world/entity/Entity.random
+pub fn mob_throw(host: WorldHost, mi: u64) -> u64 {
+    let now: u64 = worldgen.mix_stafford_13(host.world_age.to_u64() ^ worldgen.mix_stafford_13(host.mech.rng_state))
+    worldgen.mix_stafford_13(host.mobs.mobs.view_of().ai_seed[mi] ^ now)
+}
+
+/// Under an open day sky that is not raining each of them takes its chance every tick, one in twenty five in full
+/// light, unless something covers its head.
 ///
 /// @derived net/minecraft/world/entity/Mob.isSunBurnTick
-priv fn catches_sun(host: WorldHost, eid: i32, kind: u8, x: f64, y: f64, z: f64) -> bool {
-    if kind != mc_tick.MOB_KIND_ZOMBIE && kind != mc_tick.MOB_KIND_SKELETON { return false }
-    if host.rains() || overworld_sky_light_for_time(host.day_time) < 12u8 { return false }
-    // Stock rolls about one chance in twenty five a tick in full light.
-    if (host.world_age + eid.to_i64()) % 25i64 != 0i64 { return false }
-    floor_f64_i32(y) >= host.surface_y_at(floor_f64_i32(x), floor_f64_i32(z))
+priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y: f64, z: f64) -> bool {
+    if !sun_burns(kind, host.begun_in) || host.rains() { return false }
+    let light: f32 = overworld_sky_light_for_time(host.day_time).to_i32().to_f32() / 15.0f32
+    let bright: f32 = light / (4.0f32 - 3.0f32 * light)
+    if bright <= 0.5f32 { return false }
+    let roll: u64 = mob_throw(host, mi) >> 40u64
+    if roll.to_i64().to_i32().to_f32() / 16777216.0f32 * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return false }
+    if floor_f64_i32(y) < host.surface_y_at(floor_f64_i32(x), floor_f64_i32(z)) { return false }
+    let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return true }
+    let root = anvil.decode_nbt(kept.view_of()) catch { _ => return true }
+    let on = read_stacks(root.value, "ArmorItems", mut host.books)
+    on.len() < 4u64 || on[3u64].is_empty()
 }
 
 /// Blocks fallen beyond what the mob can take: the light and the sure-footed take nothing, horses
@@ -163,12 +192,14 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         } else {
             if lava {
                 e.fire_ticks = 300
-            } else if (flame || catches_sun(host, eid, kind, x, y, z)) && e.fire_ticks < 160 {
+            } else if (flame || catches_sun(mut host, mi, eid, kind, x, y, z)) && e.fire_ticks < 160 {
                 e.fire_ticks = 160
             }
         }
-        let beat: bool = e.fire_ticks > 0 && e.fire_ticks % 20 == 0
-        if e.fire_ticks > 0 { e.fire_ticks -= 1 }
+        // The fireproof are alight for a quarter of the time, and it takes nothing from them.
+        let proof: bool = mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "i")
+        let beat: bool = !proof && e.fire_ticks > 0 && e.fire_ticks % 20 == 0
+        if e.fire_ticks > 0 { e.fire_ticks = std.num.max(e.fire_ticks - (if proof { 4 } else { 1 }), 0) }
         let drowning: bool = mob_breathes(mut slots, mut host, mi, eid, kind, mut e, under_water(host, DIM_OVERWORLD, x, y + mob_height(kind) * 0.85, z))
         host.mech.mob_exposure[mi] = e
 
