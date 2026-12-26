@@ -324,14 +324,17 @@ priv fn shrunk(b: Box) -> Box {
 }
 
 /// Whether a player may be where their client says: not if blocks would have stopped them more than
-/// a quarter of a block short, nor inside a block they were not in before.
-/// Not built: stock's limit on how fast a player may go.
+/// a quarter of a block short, nor inside a block they were not in before. Nor further in one
+/// move than ten blocks past their speed, about seventeen on wings.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
 priv fn may_move_to(conn: ConnState, host: WorldHost, x: f64, y: f64, z: f64) -> bool {
+    let by: [f64; 3] = [x - conn.x, y - conn.y, z - conn.z]
+    let gone_sq: f64 = by[0u64] * by[0u64] + by[1u64] * by[1u64] + by[2u64] * by[2u64]
+    let v: [f64; 3] = conn.speed
+    if gone_sq - (v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64]) > (if conn.gliding { 300.0 } else { 100.0 }) { return false }
     if conn.sleeping || conn.game_mode == 3 { return true }
     let old: Box = player_box(conn)
-    let by: [f64; 3] = [x - conn.x, y - conn.y, z - conn.z]
     if by[0u64] == 0.0 && by[1u64] == 0.0 && by[2u64] == 0.0 { return true }
     // Far moves are the client's word against a road of blocks nobody wants to look up.
     if std.f64.abs(by[0u64]) + std.f64.abs(by[1u64]) + std.f64.abs(by[2u64]) > 20.0 { return true }
