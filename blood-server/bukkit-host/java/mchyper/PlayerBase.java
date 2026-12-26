@@ -621,6 +621,43 @@ public abstract class PlayerBase implements Player {
         return stack;
     }
 
+    // The server counts nothing itself yet, so a stats file holds what plugins added and reading one stays refused.
+    public void incrementStatistic(org.bukkit.Statistic what) { incrementStatistic(what, 1); }
+    public void incrementStatistic(org.bukkit.Statistic what, int by) { count(org.bukkit.craftbukkit.CraftStatistic.getNMSStatistic(what), by); }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.Material of) { incrementStatistic(what, of, 1); }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.Material of, int by) {
+        count(org.bukkit.craftbukkit.CraftStatistic.getMaterialStatistic(what, of), by);
+    }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.entity.EntityType of) { incrementStatistic(what, of, 1); }
+    public void incrementStatistic(org.bukkit.Statistic what, org.bukkit.entity.EntityType of, int by) {
+        count(org.bukkit.craftbukkit.CraftStatistic.getEntityStatistic(what, of), by);
+    }
+
+    /** Adds to {@code stats/<uuid>.json} in the world's folder, as Minecraft writes it. */
+    @SuppressWarnings("unchecked")
+    private <T> void count(net.minecraft.stats.Stat<T> stat, int by) {
+        if (by <= 0) throw new IllegalArgumentException("Amount must be greater than 0");
+        Log.once("Player statistics hold only what plugins add; the server does not count play yet");
+        String type = net.minecraft.core.registries.BuiltInRegistries.STAT_TYPE.getKey(stat.getType()).toString();
+        String value = stat.getType().getRegistry().getKey(stat.getValue()).toString();
+        var file = new java.io.File(getWorld().getWorldFolder(), "stats/" + getUniqueId() + ".json").toPath();
+        try {
+            var all = java.nio.file.Files.exists(file)
+                    ? com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(file)).getAsJsonObject()
+                    : new com.google.gson.JsonObject();
+            if (!all.has("stats")) all.add("stats", new com.google.gson.JsonObject());
+            var stats = all.getAsJsonObject("stats");
+            if (!stats.has(type)) stats.add(type, new com.google.gson.JsonObject());
+            var counts = stats.getAsJsonObject(type);
+            counts.addProperty(value, (counts.has(value) ? counts.get(value).getAsInt() : 0) + by);
+            all.addProperty("DataVersion", net.minecraft.SharedConstants.getCurrentVersion().getDataVersion().getVersion());
+            java.nio.file.Files.createDirectories(file.getParent());
+            java.nio.file.Files.writeString(file, all.toString());
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
     public void setRotation(float yaw, float pitch) {
         Location at = getLocation();
         at.setYaw(yaw);
