@@ -120,10 +120,12 @@ priv fn pack_running_chunks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBrid
         }
     }
     let running: Set<jvm.PackPlace> = Set.new()
+    let before = std.mem.replace(mut host.pack.vm[0u64].state.image.world.running, Set.new())
     for place in host.pack.side.copies.keys_view() {
         if host.tick_sched.runs_in(place.dim.to_i64().to_u64().to_u8(), mc_world.BlockPos { x: place.x * 16, y: 0, z: place.z * 16 }, 1) { running.insert(place) }
     }
     host.pack.vm[0u64].state.image.world.running = move running
+    pack_entity_chunks(before, mut host)?
 }
 
 /// Whether any block entity in a level ticks.
@@ -192,6 +194,7 @@ priv fn pack_run_due(mut host: WorldHost, t: PackTick) needs { std.sys.Fs, jvm.A
 priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack_running_chunks(mut host)?
     pack_sync_blocks(mut host)?
+    pack_wake_entities(mut host)?
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play && pack_player_at(host, slots[i].conn.id).is_some() { pack_sync(slots[i].conn, mut host)? }
     }
@@ -209,11 +212,13 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
     pack_take_world(mut slots, mut host)?
     // Clients hear of a block before its block entity has its turn, and of what that changes a tick later.
     send_world_notes(mut slots, mut host)
+    pack_show_tiles(slots, mut host)?
     for dim in 0u8..3u8 {
         let level: u32 = host.pack.side.levels[dim.to_u64()]
         // A lid going up or down is told where the block still is one that has it.
         let events = host.pack.vm.view_of()[0u64].object_field(level, "field_13950")
         if host.pack.number(events, "isEmpty", "()Z", [])? == 0i32 { let _told = pack_call(mut host, level, "method_14192", "()V", [])? }
+        pack_tick_entities(dim, mut host)?
         if has_tickers(host, level) { let _ran = pack_call(mut host, level, "method_18471", "()V", [])? }
         pack_tick_event(mut host, "END_WORLD_TICK", "onEndTick", world_event, level)?
     }
@@ -224,6 +229,8 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.phase == ConnPhase.Play && pack_player_changed(host, slots[i].conn.id) { pack_take_player(mut slots, i, mut host)? }
     }
+    pack_drop_entities(mut host)?
+    pack_keep_tiles(false, mut host)?
     pack_pass_packets(mut slots, mut host)?
 }
 

@@ -286,7 +286,9 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         }
     } else if packet_id == C2S_INTERACT {
         let pkt = decode_interact(payload)?
-        actions.push(ClientAction.InteractEntity { pkt })
+        actions.push(if pkt.entity_id >= PACK_ENTITY_IDS { ClientAction.PackPacket { packet_id, payload: payload.to_vec() } } else { ClientAction.InteractEntity { pkt } })
+    } else if conn.rides && (packet_id == C2S_PLAYER_INPUT || packet_id == C2S_MOVE_VEHICLE || packet_id == C2S_PADDLE_BOAT) {
+        actions.push(ClientAction.PackPacket { packet_id, payload: payload.to_vec() })
     } else if packet_id == C2S_SIGN_UPDATE {
         let pkt = decode_sign_update(payload)?
         actions.push(ClientAction.UpdateSign { pkt })
@@ -330,7 +332,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (y, p2) = read_f64_be(payload, p1)?
         let (z, p3) = read_f64_be(payload, p2)?
         let (on_ground, _p4) = read_bool(payload, p3)?
-        if moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
+        if conn.rides || moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (conn.yaw, conn.pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)
     } else if packet_id == C2S_SET_PLAYER_POS_ROT {
@@ -340,6 +342,11 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (yaw, p4) = read_f32_be(payload, p3)?
         let (pitch, p5) = read_f32_be(payload, p4)?
         let (on_ground, _p6) = read_bool(payload, p5)?
+        if conn.rides {
+            conn.yaw = yaw
+            conn.pitch = pitch
+            return
+        }
         if moved_before_teleport(mut conn, host.world_age, x, y, z) || !take_move(mut conn, host, (x, y, z), (yaw, pitch), on_ground) { return }
         check_chunk_crossing(conn, mut actions)
         actions.push(ClientAction.CheckPortal)

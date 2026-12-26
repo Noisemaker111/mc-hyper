@@ -921,6 +921,50 @@ pub fn without_entities(raw: [u8], kind: str, places: [(f64, f64, f64)]) -> Vec<
     anvil.encode_nbt(root)
 }
 
+/// An entity's UUID as Java prints it, "" when it has none.
+///
+/// @derived net/minecraft/nbt/NbtUtils.loadUUID, java/util/UUID.toString
+priv fn printed_uuid(c: anvil.NbtCompound) -> str {
+    let .Some(at) = c.find_index("UUID") else { return "" }
+    let .IntArray { items } = c.entries[at].tag else { return "" }
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 { out.push("-") }
+        if i / 8u64 >= items.len() { return "" }
+        let d: u64 = (items[i / 8u64].cast_unsigned().to_u64() >> (28u64 - i % 8u64 * 4u64)) & 15u64
+        out.push(digits[d..d + 1u64])
+    }
+    out
+}
+
+/// An entity chunk without the entities whose UUIDs are in `known`.
+///
+/// @derived net/minecraft/world/level/entity/EntitySection.remove
+pub fn without_known(raw: [u8], known: Set<str>) -> Vec<u8> {
+    let .Ok(root) = try anvil.decode_nbt(raw) else { return raw.to_vec() }
+    let .Some(at) = root.value.find_index("Entities") else { return raw.to_vec() }
+    let left: Vec<anvil.NbtTag> = []
+    if root.value.entries[at].tag is .List { list } {
+        for t in list.items.view_of() { if !(t is .Compound { compound: c } && known.contains(printed_uuid(c))) { left.push(t.clone()) } }
+    }
+    root.value.entries[at].tag = anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move left) }
+    anvil.encode_nbt(root)
+}
+
+/// An entity chunk with these entities added.
+///
+/// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
+pub fn with_entities(raw: [u8], more: [anvil.NbtCompound]) -> Vec<u8> {
+    let .Ok(root) = try anvil.decode_nbt(raw) else { return raw.to_vec() }
+    let .Some(at) = root.value.find_index("Entities") else { return raw.to_vec() }
+    let all: Vec<anvil.NbtTag> = []
+    if root.value.entries[at].tag is .List { list } { for t in list.items.view_of() { all.push(t.clone()) } }
+    for c in more { all.push(.Compound { compound: c.clone() }) }
+    root.value.entries[at].tag = anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move all) }
+    anvil.encode_nbt(root)
+}
+
 priv fn read_double_triple(c: anvil.NbtCompound, key: str) -> Option<(f64, f64, f64)> {
     let .Some(idx) = c.find_index(key) else { return .None }
     let .List { list } = c.entries[idx].tag else { return .None }
@@ -987,7 +1031,7 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
                 }
             }
         }
-        let raw_compound_nbt: Vec<u8> = if is_managed_entity_id_str(id_str) {
+        let raw_compound_nbt: Vec<u8> = if is_managed_entity_id_str(id_str) || !id_str.starts_with("minecraft:") {
             anvil.encode_nbt(anvil.NbtRoot.unnamed(move ec))
         } else {
             []

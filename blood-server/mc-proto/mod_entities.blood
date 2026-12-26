@@ -1,0 +1,293 @@
+/// Mods' entities: they live, move and are tracked in the layer by the game's own code, and clients hear of them from it.
+/// The Blood server knows which there are, so commands find them, their chunks' turns drive them and the disk keeps them.
+/// What the Blood server has a pool of its own for (items, orbs) does not come here (`pack_take_entity`).
+namespace mc_proto
+
+/// The first number of an entity of the layer: the two worlds share one client, so they never number alike.
+pub const PACK_ENTITY_IDS: i32 = 0x40000000
+
+/// Serverbound packets for whoever rides: what they steer with, and where the vehicle they steer has gone.
+pub const C2S_MOVE_VEHICLE: i32 = 0x1e
+pub const C2S_PADDLE_BOAT: i32 = 0x1f
+pub const C2S_PLAYER_INPUT: i32 = 0x26
+
+pub struct PackEntity {
+    pub id: i32
+    pub dim: u8
+    pub object: u32
+    /// `create:seat`, and what a command's answer calls it.
+    pub kind: str
+    pub words: str
+}
+
+/// The layer numbers its entities past the Blood server's.
+///
+/// @derived net/minecraft/world/entity/Entity.ENTITY_COUNTER
+pub fn pack_number_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for name in ["net/minecraft/class_1297", "net/minecraft/class_1299", "net/minecraft/class_3138", "net/minecraft/class_8603", "net/minecraft/class_5584", "net/minecraft/class_5579$$class_5581", "net/minecraft/class_7923", "net/minecraft/class_4076"] { host.pack.game_class(name)? }
+    let numbers = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1297", "field_5978")
+    let _set = pack_call(mut host, numbers, "set", "(I)V", [.Int { v: PACK_ENTITY_IDS }])?
+}
+
+/// Where an entity of the layer is.
+///
+/// @derived net/minecraft/world/entity/Entity.position
+pub fn pack_entity_at(host: WorldHost, object: u32) -> (f64, f64, f64) {
+    let vm = host.pack.vm.view_of()
+    let at = vm[0u64].object_field(object, "field_22467")
+    (vm[0u64].decimal_of(at, "field_1352"), vm[0u64].decimal_of(at, "field_1351"), vm[0u64].decimal_of(at, "field_1350"))
+}
+
+/// @derived net/minecraft/world/entity/EntityType.getKey
+pub fn pack_entity_kind(mut host: WorldHost, object: u32) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let kind = pack_object(mut host, object, "method_5864", "()Lnet/minecraft/class_1299;", [])?
+    let key = host.pack.static_call("net/minecraft/class_1299", "method_5890", "(Lnet/minecraft/class_1299;)Lnet/minecraft/class_2960;", [.Ref { id: kind }])?
+    host.pack.text(jval_ref(key ?? jvm.JvmVal.Ref { id: 0u32 }), "toString")?
+}
+
+/// Notes the entities the layer has taken into its world since the last time.
+///
+/// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
+pub fn pack_note_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for (dim, object) in std.mem.replace(mut host.pack.vm[0u64].state.image.world.joined, []) {
+        let kind = pack_entity_kind(mut host, object)?
+        let shown = pack_object(mut host, object, "method_5476", "()Lnet/minecraft/class_2561;", [])?
+        let words = host.pack.text(shown, "getString")?
+        let id: i32 = host.pack.number(object, "method_5628", "()I", [])?
+        host.pack.side.entities.push(PackEntity { id, dim: dim.to_i64().to_u64().to_u8(), object, kind, words })
+        let uuid = pack_object(mut host, object, "method_5667", "()Ljava/util/UUID;", [])?
+        let _known = host.pack.side.held.insert(host.pack.text(uuid, "toString")?)
+        host.entities_dirty = true
+    }
+}
+
+/// An entity of the layer as it is saved, with those it carries.
+pub struct KeptEntity {
+    pub dim: u8
+    pub at: (f64, f64, f64)
+    pub record: anvil.NbtCompound
+}
+
+/// Takes down every entity of the layer as its own code saves it.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.saveAll
+pub fn pack_keep_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let kept: Vec<KeptEntity> = []
+    for i in 0u64..host.pack.side.entities.len() {
+        let (dim, object): (u8, u32) = (host.pack.side.entities[i].dim, host.pack.side.entities[i].object)
+        if host.pack.number(object, "method_31481", "()Z", [])? != 0i32 || host.pack.number(object, "method_31746", "()Z", [])? == 0i32 { continue }
+        let tag = host.pack.temporary("net/minecraft/class_2487", "()V", [])?
+        // False for one that is carried, saved with what carries it, and for a kind that is never saved.
+        if host.pack.number(object, "method_5662", "(Lnet/minecraft/class_2487;)Z", [.Ref { id: tag }])? == 0i32 { continue }
+        kept.push(KeptEntity { dim, at: pack_entity_at(host, object), record: pack_read_tag(mut host, tag)? })
+    }
+    if !kept.is_empty() || !host.pack.side.kept.is_empty() { host.entities_dirty = true }
+    host.pack.side.kept = move kept
+}
+
+/// Brings the mods' entities the disk held into the layer.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.processPendingLoads
+pub fn pack_wake_entities(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for (dim, raw) in std.mem.replace(mut host.waking, []) {
+        let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { continue }
+        let bytes = std.bytes.Bytes.with_capacity(256u64)
+        network_nbt(root.value, mut bytes)
+        let buffer = host.pack.buffer(bytes.view_of())?
+        let tag = host.pack.hold(pack_object(mut host, buffer, "method_10798", "()Lnet/minecraft/class_2487;", [])?)
+        let same = host.pack.static_call("java/util/function/Function", "identity", "()Ljava/util/function/Function;", [])? ?? jvm.JvmVal.Ref { id: 0u32 }
+        let level: jvm.JvmVal = .Ref { id: host.pack.side.levels[dim.to_u64()] }
+        let made = host.pack.static_call("net/minecraft/class_1299", "method_17842", "(Lnet/minecraft/class_2487;Lnet/minecraft/class_1937;Ljava/util/function/Function;)Lnet/minecraft/class_1297;", [.Ref { id: tag }, level, same])?
+        let entity = jval_ref(made ?? jvm.JvmVal.Ref { id: 0u32 })
+        if entity == 0u32 {
+            std.sys.Stdio.eprintln("mchyper-blood: ${mc_world.compound_str_or(root.value, "id", "an entity")} could not be read from the world and stays on disk as it is")
+            continue
+        }
+        let _held = host.pack.hold(entity)
+        let _added = pack_call(mut host, host.pack.side.levels[dim.to_u64()], "method_30736", "(Lnet/minecraft/class_1297;)Z", [.Ref { id: entity }])?
+        pack_note_entities(mut host)?
+    }
+}
+
+/// The chunks that run now have the entities in them run, and those that stopped have theirs rest unseen.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.updateChunkStatus
+pub fn pack_entity_chunks(before: Set<jvm.PackPlace>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let turned: Vec<(jvm.PackPlace, bool)> = []
+    for place in host.pack.vm.view_of()[0u64].state.image.world.running.items_view() { if !before.contains(place) { turned.push((place, true)) } }
+    for place in before.items_view() { if !host.pack.vm.view_of()[0u64].state.image.world.running.contains(place) { turned.push((place, false)) } }
+    for (place, runs) in turned.view_of() {
+        let manager = host.pack.vm.view_of()[0u64].object_field(host.pack.side.levels[place.dim.to_i64().to_u64()], "field_26935")
+        // Nothing of them is on disk for the layer to look for: the Blood server hands it what there is.
+        let statuses = host.pack.vm.view_of()[0u64].object_field(manager, "field_27268")
+        let loaded = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_5579$$class_5581", "field_27277")
+        let number: i64 = (place.x.to_i64() & 0xffffffffi64) | (place.z.to_i64() << 32i64)
+        let _known = pack_call(mut host, statuses, "put", "(JLjava/lang/Object;)Ljava/lang/Object;", [.Long { v: number }, .Ref { id: loaded }])?
+        let seen = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_5584", if runs { "field_27291" } else { "field_27289" })
+        let pos = host.pack.temporary("net/minecraft/class_1923", "(II)V", [.Int { v: place.x }, .Int { v: place.z }])?
+        let _told = pack_call(mut host, manager, "method_31816", "(Lnet/minecraft/class_1923;Lnet/minecraft/class_5584;)V", [.Ref { id: pos }, .Ref { id: seen }])?
+    }
+}
+
+/// Which chunks a player's double is shown, by the chunk they stand in.
+///
+/// @derived net/minecraft/server/level/ChunkMap.applyChunkTrackingView
+pub fn pack_look_around(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let pos = host.pack.temporary("net/minecraft/class_1923", "(II)V", [.Int { v: mc_world.floor_div_16(floor_f64_i32(conn.x)) }, .Int { v: mc_world.floor_div_16(floor_f64_i32(conn.z)) }])?
+    let level: u32 = host.pack.side.levels[conn.dimension.to_u64()]
+    let source = pack_object(mut host, level, "method_14178", "()Lnet/minecraft/class_3215;", [])?
+    let map = host.pack.vm.view_of()[0u64].object_field(source, "field_17254")
+    let far = host.pack.number(map, "method_52350", "(Lnet/minecraft/class_3222;)I", [.Ref { id: player }])?
+    let view = host.pack.static_call("net/minecraft/class_8603", "method_52362", "(Lnet/minecraft/class_1923;I)Lnet/minecraft/class_8603;", [.Ref { id: pos }, .Int { v: far }])?
+    let _set = pack_call(mut host, player, "method_52373", "(Lnet/minecraft/class_8603;)V", [view ?? jvm.JvmVal.Ref { id: 0u32 }])?
+}
+
+/// Tells who can see them how the entities of a level have moved and changed, then gives each its turn.
+///
+/// @derived net/minecraft/server/level/ChunkMap.tick, ServerLevel.tick
+pub fn pack_tick_entities(dim: u8, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let here: Vec<(i32, u32)> = []
+    for e in host.pack.side.entities.view_of() { if e.dim == dim { here.push((e.id, e.object)) } }
+    if here.is_empty() { return }
+    let level: u32 = host.pack.side.levels[dim.to_u64()]
+    let source = pack_object(mut host, level, "method_14178", "()Lnet/minecraft/class_3215;", [])?
+    let map = host.pack.vm.view_of()[0u64].object_field(source, "field_17254")
+    let tracked = host.pack.vm.view_of()[0u64].object_field(map, "field_18242")
+    let players = host.pack.vm.view_of()[0u64].object_field(level, "field_18261")
+    for (id, _) in here.view_of() {
+        let entry = pack_object(mut host, tracked, "get", "(I)Ljava/lang/Object;", [.Int { v: id }])?
+        if entry == 0u32 { continue }
+        let _seen = pack_call(mut host, entry, "method_18729", "(Ljava/util/List;)V", [.Ref { id: players }])?
+        let teller = host.pack.vm.view_of()[0u64].object_field(entry, "field_18246")
+        let _sent = pack_call(mut host, teller, "method_18756", "()V", [])?
+    }
+    // Of a rider's own window the client hears from the Blood server.
+    for name in OWN_WINDOW_PACKETS.split(" ") { host.pack.vm[0u64].state.image.world.muted.insert("net/minecraft/$name") }
+    let ran = try pack_run_entities(here.view_of(), dim, level, mut host)
+    host.pack.vm[0u64].state.image.world.muted.clear()
+    ran?
+}
+
+/// `ClientboundContainerSetSlotPacket`, `ClientboundContainerSetContentPacket`.
+priv const OWN_WINDOW_PACKETS: str = "class_2653 class_2649"
+
+/// @derived net/minecraft/server/level/ServerLevel.tick
+priv fn pack_run_entities(here: [(i32, u32)], dim: u8, level: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for (_, entity) in here {
+        if host.pack.number(entity, "method_31481", "()Z", [])? != 0i32 { continue }
+        // The server's settings may want no animals or no villagers.
+        if host.pack.number(level, "method_31430", "(Lnet/minecraft/class_1297;)Z", [.Ref { id: entity }])? != 0i32 {
+            let _gone = pack_call(mut host, entity, "method_31472", "()V", [])?
+            continue
+        }
+        let _stays = pack_call(mut host, entity, "method_5982", "()V", [])?
+        let (x, _y, z) = pack_entity_at(host, entity)
+        if !host.pack.vm.view_of()[0u64].state.image.world.running.contains(jvm.PackPlace { dim: dim.to_i32(), x: mc_world.floor_div_16(floor_f64_i32(x)), y: 0i32, z: mc_world.floor_div_16(floor_f64_i32(z)) }) { continue }
+        let carrier = host.pack.vm.view_of()[0u64].object_field(entity, "field_6034")
+        if carrier != 0u32 {
+            // Who rides has their turn with what carries them.
+            if host.pack.number(carrier, "method_31481", "()Z", [])? == 0i32 && host.pack.number(carrier, "method_5626", "(Lnet/minecraft/class_1297;)Z", [.Ref { id: entity }])? != 0i32 { continue }
+            let _off = pack_call(mut host, entity, "method_5848", "()V", [])?
+        }
+        let _ran = pack_call(mut host, level, "method_18762", "(Lnet/minecraft/class_1297;)V", [.Ref { id: entity }])?
+    }
+}
+
+/// Lets go of the entities that are no more.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager$Callback.onRemove
+pub fn pack_drop_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let at: u64 = 0u64
+    while at < host.pack.side.entities.len() {
+        let object: u32 = host.pack.side.entities[at].object
+        if host.pack.number(object, "method_31481", "()Z", [])? == 0i32 {
+            at += 1u64
+            continue
+        }
+        host.pack.vm[0u64].unpin(object)
+        let _gone = try host.pack.side.entities.remove(at)
+        host.entities_dirty = true
+    }
+}
+
+/// `/summon` of a kind only the mods know, made as the game's command makes it. `.None` when the kind is not one of theirs.
+///
+/// @derived net/minecraft/server/commands/SummonCommand.spawnEntity
+priv fn pack_make_entity(asker: Asker, kind: str, at: (f64, f64, f64), written: str, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let kinds = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41177")
+    let text: jvm.JvmVal = .Ref { id: host.pack.hold(host.pack.vm[0u64].state.heap.alloc_string(kind.clone())) }
+    let named = host.pack.static_call("net/minecraft/class_2960", "method_60654", "(Ljava/lang/String;)Lnet/minecraft/class_2960;", [text])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let _held = host.pack.hold(jval_ref(named))
+    let found = pack_object(mut host, kinds, "method_55841", "(Lnet/minecraft/class_2960;)Ljava/util/Optional;", [named])?
+    if host.pack.number(found, "isPresent", "()Z", [])? == 0i32 { return .None }
+    let holder = host.pack.hold(pack_object(mut host, found, "get", "()Ljava/lang/Object;", [])?)
+    let bytes = std.bytes.Bytes.with_capacity(64u64)
+    let tags: anvil.NbtCompound = if written.is_empty() { anvil.NbtCompound.with_capacity(0u64) } else { read_snbt(written) ?? anvil.NbtCompound.with_capacity(0u64) }
+    network_nbt(tags, mut bytes)
+    let buffer = host.pack.buffer(bytes.view_of())?
+    let tag = host.pack.hold(pack_object(mut host, buffer, "method_10798", "()Lnet/minecraft/class_2487;", [])?)
+    pack_sync_blocks(mut host)?
+    // The ground it stands on is there before it is.
+    let level: u32 = host.pack.side.levels[asker.dim.to_u64()]
+    let _ground = pack_object(mut host, level, "method_8497", "(II)Lnet/minecraft/class_2818;", [.Int { v: mc_world.floor_div_16(floor_f64_i32(at.0)) }, .Int { v: mc_world.floor_div_16(floor_f64_i32(at.2)) }])?
+    pack_running_chunks(mut host)?
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    let console = host.pack.hold(pack_object(mut host, server, "method_3739", "()Lnet/minecraft/class_2168;", [])?)
+    let source = host.pack.hold(pack_object(mut host, console, "method_9227", "(Lnet/minecraft/class_3218;)Lnet/minecraft/class_2168;", [.Ref { id: level }])?)
+    let place = host.pack.temporary("net/minecraft/class_243", "(DDD)V", [jvm.jval_double(at.0), jvm.jval_double(at.1), jvm.jval_double(at.2)])?
+    let made = host.pack.static_call("net/minecraft/class_3138", "method_48758", "(Lnet/minecraft/class_2168;Lnet/minecraft/class_6880$$class_6883;Lnet/minecraft/class_243;Lnet/minecraft/class_2487;Z)Lnet/minecraft/class_1297;",
+        [.Ref { id: source }, .Ref { id: holder }, .Ref { id: place }, .Ref { id: tag }, .Int { v: if written.is_empty() { 1i32 } else { 0i32 } }])?
+    let entity = host.pack.hold(jval_ref(made ?? jvm.JvmVal.Ref { id: 0u32 }))
+    let shown = pack_object(mut host, entity, "method_5476", "()Lnet/minecraft/class_2561;", [])?
+    let words = host.pack.text(shown, "getString")?
+    pack_take_world(mut slots, mut host)?
+    pack_pass_packets(mut slots, mut host)?
+    .Some(worded("commands.summon.success", [words]))
+}
+
+/// @derived net/minecraft/server/commands/SummonCommand.register
+pub fn pack_summon(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.pack.side.levels.is_empty() || tokens.len() < 2u64 || !tokens[1].contains(":") || tokens[1].starts_with("minecraft:") || tokens.len() == 3u64 || tokens.len() == 4u64 { return .None }
+    let at: (f64, f64, f64) = (asker.x, asker.y, asker.z)
+    if tokens.len() >= 5u64 {
+        let .Some(place) = place_argument(tokens[2u64..5u64], asker) else { return .Some(refused("argument.pos.missing.double", [])) }
+        at = place
+    }
+    let written: str = if tokens.len() > 5u64 { std.text.join(tokens[5u64..tokens.len()].to_vec(), " ") } else { "" }
+    if !written.is_empty() && read_snbt(written).is_none() { return .Some(refused("argument.nbt.expected.value", [])) }
+    let made = try pack_make_entity(asker, tokens[1], at, written, mut slots, mut host)
+    host.pack.let_go()
+    match made {
+        .Ok(said) => said
+        .Err(.Stopped { why }) => {
+            host.pack.error = why.clone()
+            std.sys.Stdio.eprintln("mchyper-blood: ${tokens[1]} could not be summoned: $why")
+            .Some(refused("commands.summon.failed", []))
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/Entity.kill
+priv fn pack_kill_entities(ids: [i32], mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync_blocks(mut host)?
+    for id in ids {
+        let object: u32 = for e in host.pack.side.entities.view_of() { if e.id == id { break e.object } } else { continue }
+        let _killed = pack_call(mut host, object, "method_5768", "()V", [])?
+    }
+    pack_take_world(mut slots, mut host)?
+    pack_pass_packets(mut slots, mut host)?
+}
+
+/// Has the mods' entities a command has killed die.
+///
+/// @derived net/minecraft/server/commands/KillCommand.kill
+pub fn pack_settle_killed(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let ids = std.mem.replace(mut host.pack.side.killed, [])
+    if ids.is_empty() { return }
+    let done = try pack_kill_entities(ids.view_of(), mut slots, mut host)
+    host.pack.let_go()
+    if done is .Err(.Stopped { why }) {
+        host.pack.error = why.clone()
+        std.sys.Stdio.eprintln("mchyper-blood: a mod's entity could not be killed: $why")
+    }
+}
