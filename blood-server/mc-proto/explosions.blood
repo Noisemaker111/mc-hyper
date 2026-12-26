@@ -147,6 +147,24 @@ priv fn felt(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, heig
     .Some((damage, fx / len * impact, ey / len * impact, fz / len * impact))
 }
 
+/// A blast strong enough to do a minecart five points breaks it, and leaves the cart as an item.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
+    if b.dim != DIM_OVERWORLD { return }
+    let i: u64 = 0u64
+    while i < host.mech.minecarts.len() {
+        let cart = host.mech.minecarts[i]
+        if felt(host, b, cart.x, cart.y, cart.z, 0.98, 0.7) is .Some((damage, _, _, _)) && damage > 4.0f32 {
+            let _gone = try host.mech.minecarts.remove(i)
+            broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, encode_remove_entity(cart.entity_id).view_of())
+            if host.rules.is_on("doEntityDrops") { note_drop(mut host, ItemStack { item_id: ITEM_MINECART, count: 1 }, cart.x, cart.y, cart.z) }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
 /// Damages and shoves mobs and players, and tells each player what blew up.
 ///
 /// @derived net/minecraft/world/level/Explosion.finalizeExplosion
@@ -162,6 +180,7 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, 0.6, 1.8) else { continue }
         hurt_mob(mut slots, mut host, mi, eid, damage, kx, ky, kz, DAMAGE_TYPE_EXPLOSION, b.source, b.source, .None)
     }
+    blast_carts(mut slots, mut host, b)
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != b.dim { continue }
         let kx: f64 = 0.0

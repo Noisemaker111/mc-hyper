@@ -311,7 +311,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
-    let left: f32 = if hit.source == DAMAGE_TYPE_GENERIC_KILL { hit.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, hit.dmg) }
+    let left: f32 = if hit.source == DAMAGE_TYPE_GENERIC_KILL || hit.source == DAMAGE_TYPE_OUT_OF_WORLD { hit.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, hit.dmg) }
     let glancing: bool = host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8
     let after: [f64; 3] = speed_after(host, mi, hit)
     let .Some(killed) = host.mobs.damage_mob(mi, left, after[0u64], after[1u64], after[2u64]) else {
@@ -328,7 +328,11 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         let dmg_ev = encode_damage_event(target_eid, hit.source, hit.cause_eid, hit.direct_eid)
         broadcast_to_all_play(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
     }
-    if !glancing || killed { mob_cries(mut slots, host, mi, if killed { "death" } else { "hurt" }) }
+    if !glancing { mob_cries(mut slots, host, mi, if killed { "death" } else { "hurt" }) }
+    // 1.8's enderman jumps away from what no armour stops, nine times in ten, dying or not.
+    if host.begun_in < VERSIONED_SINCE && mob_kind == mc_tick.MOB_KIND_ENDERMAN && hit.source == DAMAGE_TYPE_OUT_OF_WORLD && next_float(mut host.drops.dice) < 0.9f32 {
+        play_sound(mut slots, DIM_OVERWORLD, sound_id("entity.enderman.teleport"), 5, mx, my, mz, 1.0f32, 1.0f32)
+    }
     let mv_hit = host.mobs.mobs.view_of_mut()
     if hit.cause_eid != 0 && mv_hit.engaged[mi] == 0u8 { mv_hit.engaged[mi] = mc_tick.MOB_TARGETING }
 

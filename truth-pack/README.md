@@ -30,7 +30,7 @@ The merge queue runs the whole score for every change and publishes its own resu
 
 A client of another release is asked only for steps in which its script and 1.21.1's name the same things. Its pages of blocks, items and mobs mostly differ from 1.21.1's, so apart from 1.20.1 those are not checked for clients: that needs stock 1.21.1 recorded playing each release's pages.
 
-A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The vanilla number moves by a few from run to run, because the server rolls dice of its own; `door` calls a feature lost only when it fails three times.
+A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The vanilla number moves by a few from run to run, because the server rolls dice of its own; a change has lost a feature only when it fails six times. A replayed server always begins on the same dice, so each try after the first begins on others.
 
 The rounds of the last four families (`server/wide.ts`) are played by our own packet player (`server/player.ts`), not by Mojang's client, because no one client speaks to all of them. They walk through every block, item and mob the server registers, a chest, a furnace, digging, fighting, hunger, death, commands and chat, or every mod's content, or every plugin's commands, and then the same world after a restart. What a client of another release is asked for is what that release and 1.21.1 both show their own clients.
 

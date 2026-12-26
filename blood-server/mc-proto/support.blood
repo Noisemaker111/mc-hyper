@@ -108,17 +108,41 @@ priv fn is_soil(state: u32) -> bool {
 priv fn dirt() -> u32 { mc_world.block_default_state("minecraft:dirt") ?? mc_world.AIR_STATE }
 
 /// What is left of `state` when the neighbour on side `from` no longer holds it: nothing to
-/// report while it still stands. Soil turns back to dirt, a waterlogged block leaves its water.
+/// report while it still stands. A waterlogged block leaves its water.
 ///
-/// @derived net/minecraft/world/level/block/FarmBlock.turnToDirt
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
 pub fn fallen_state(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, from: u64) -> Option<u32> {
     if reach_kind(state) != 0u8 { return reach_update(host, dim, pos, state) }
-    if !hangs_on(state, from) || supported_at(host, dim, pos, state) { return .None }
     let name: str = mc_world.state_name(state)
-    if is_soil(state) { return .Some(dirt()) }
+    if name == "minecraft:vine" || name == "minecraft:glow_lichen" || name == "minecraft:sculk_vein" { return lost_faces(host, dim, pos, state, from) }
+    if !vanilla_support_goes(state, from) || supported_at(host, dim, pos, state) { return .None }
     let wet: bool = mc_world.state_prop(state, "waterlogged") is .Some(v) && v == "true"
     let grows_in_water: bool = name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" || name == "minecraft:kelp" || name == "minecraft:kelp_plant"
     .Some(if wet || grows_in_water { mc_world.WATER_STATE } else { mc_world.AIR_STATE })
+}
+
+/// Vines and lichen let go of a face at a time, and are gone with the last. A vine may also hang from
+/// the same face of the vine above it.
+///
+/// @derived net/minecraft/world/level/block/MultifaceBlock.updateShape
+/// @derived net/minecraft/world/level/block/VineBlock.getUpdatedState
+priv fn lost_faces(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, from: u64) -> Option<u32> {
+    let faces: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+    let vine: bool = mc_world.state_name(state) == "minecraft:vine"
+    if vine && from == 0u64 { return .None }
+    let over: u32 = peek(host, dim, step(pos, 1u64))
+    let out: u32 = state
+    let any: bool = false
+    for side in 0u64..6u64 {
+        if !(mc_world.state_prop(state, faces[side]) is .Some(v) && v == "true") { continue }
+        let hung: bool = vine && side > 1u64 && mc_world.state_block_idx(over) == mc_world.state_block_idx(state)
+            && mc_world.state_prop(over, faces[side]) is .Some(v) && v == "true"
+        let holds: bool = !vine && side != from || hung || sturdy(host, peek(host, dim, step(pos, side)), side ^ 1u64)
+        if holds { any = true } else { out = mc_world.state_with_prop(out, faces[side], "false") }
+    }
+    if out == state { return .None }
+    let wet: bool = mc_world.state_prop(state, "waterlogged") is .Some(v) && v == "true"
+    .Some(if any { out } else if wet { mc_world.WATER_STATE } else { mc_world.AIR_STATE })
 }
 
 /// Stock's order of the ways a player looks, the face they clicked first.
