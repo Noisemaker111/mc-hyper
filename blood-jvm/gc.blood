@@ -3,8 +3,8 @@
 /// the objects host code (natives, shims) is working on while it runs Java.
 namespace jvm
 
-/// Allocation between collections never drops below this; above it, the budget is the live heap (so the heap
-/// is collected about each time it doubles).
+/// Allocation between collections never drops below this. Above it, the budget is the live heap (the heap is collected
+/// about each time it doubles), and up to twice that while both fit in half of what HotSpot would let the heap grow to.
 /// @derived JVMS §2.5.3 heap: automatic storage management
 pub const GC_MIN_BUDGET: u64 = 268435456u64
 
@@ -16,6 +16,8 @@ pub struct GcState {
     /// Bytes the objects that lived through the last collection take.
     pub live_bytes: u64
     pub budget: u64
+    /// HotSpot's default limit for the heap: a quarter of the machine's memory. 0 until compiled code starts.
+    pub most: u64
     /// Non-zero: collect every `stress`th safepoint (`--gc-stress N`).
     pub stress: u64
     pub tick: u64
@@ -44,6 +46,7 @@ pub fn GcState.new() -> GcState {
         since: 0u64,
         live_bytes: 0u64,
         budget: GC_MIN_BUDGET,
+        most: 0u64,
         stress: 0u64,
         tick: 0u64,
         native: false,
@@ -364,7 +367,8 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
     state.heap.gc.live_objects = live
     state.heap.gc.since = 0u64
     state.heap.gc.live_bytes = live_bytes
-    state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, live_bytes)
+    let spare = std.num.min(live_bytes * 2u64, std.u64.saturating_sub(state.heap.gc.most / 2u64, live_bytes))
+    state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, std.num.max(live_bytes, spare))
     state.heap.gc.collections += 1u64
     let pause = std.perf.now_ns() - started
     state.heap.gc.pause_ns += pause
