@@ -281,7 +281,11 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
     let found = match entities_named(slots, if tokens.len() >= 2u64 { tokens[1].clone() } else { "@s" }, asker, host) { .Ok(f) => f, .Err(why) => return why }
     for p in found.view_of() {
         match p.among {
-            .Players => kill_player(mut slots, p.id.to_i64().to_u64(), if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL }),
+            .Players => {
+                let who: u64 = p.id.to_i64().to_u64()
+                if host.begun_in >= KILL_UNPAUSED_SINCE { slots[who].conn.hurt_cooldown = 0u8 }
+                kill_player(mut slots, who, if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL })
+            },
             .Mobs => {
                 let .Some(mi) = host.mobs.find_index_by_id(p.id) else { continue }
                 // Until 1.9 the dragon was simply gone.
@@ -294,9 +298,9 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
                     remove_mob_at(mut slots, mut host, mi)
                     continue
                 }
-                // The one blow no pause after a hit and no armour takes anything from.
+                // Within the pause after a hit it dies without another blow or a cry.
                 let mv = host.mobs.mobs.view_of_mut()
-                mv.hurt_cooldown[mi] = 0u8
+                if host.begun_in >= KILL_UNPAUSED_SINCE { mv.hurt_cooldown[mi] = 0u8 }
                 let _ = strike_mob(mut slots, mut host, mi, MobHit { target_eid: p.id, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_GENERIC_KILL, cause_eid: 0, direct_eid: 0 }, .None, true)
             },
             .Drops => { for i in 0u64..host.drops.items.len() { if host.drops.items[i].entity_id == p.id { remove_drop_at(mut slots, mut host, i); break } } },
@@ -332,13 +336,17 @@ priv fn drop_from<T>(mut slots: Vec<SessionSlot>, mut pool: Vec<T>, id: i32, num
 /// @derived net/minecraft/world/damagesource/DamageTypes.GENERIC_KILL
 priv const KILLED_SINCE: i32 = 3463
 
-/// `/kill` works in any game mode and through the pause after a hit.
+/// The first release seen to let `/kill` through the pause after a hit as a blow of its own: 26.4.1's data version.
+///
+/// @derived net/minecraft/tags/DamageTypeTags.BYPASSES_COOLDOWN
+priv const KILL_UNPAUSED_SINCE: i32 = 5141
+
+/// `/kill` works in any game mode.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.kill
 priv fn kill_player(mut slots: Vec<SessionSlot>, who: u64, kind: i32) {
     let mode: i32 = slots[who].conn.game_mode
     slots[who].conn.game_mode = 0
-    slots[who].conn.hurt_cooldown = 0u8
     let _died: bool = apply_damage_to_player(mut slots, who, 1.0e9f32, kind, 0, "was killed")
     slots[who].conn.game_mode = mode
 }
