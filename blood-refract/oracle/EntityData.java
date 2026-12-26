@@ -101,13 +101,14 @@ public class EntityData {
             }
             for (var c : classes.values()) {
                 String owner = c.thisClass().asInternalName(), last = null;
-                boolean defined = false;
+                int defined = 0;
                 for (var e : method(c, "<clinit>").map(EntityData::code).orElse(List.of())) {
                     if (e instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC && numbers.containsKey(f.owner().asInternalName() + "." + f.name().stringValue())) last = f.owner().asInternalName() + "." + f.name().stringValue();
-                    else if (e instanceof InvokeInstruction i && i.owner().asInternalName().equals(define[0]) && i.type().stringValue().equals(define[1])) defined = true;
-                    else if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTSTATIC && defined) {
-                        fields.computeIfAbsent(owner, k -> new ArrayList<>()).add(new Field(owner, f.name().stringValue(), numbers.get(last), new String[] {"?"}));
-                        defined = false;
+                    else if (e instanceof InvokeInstruction i && i.owner().asInternalName().equals(define[0]) && i.type().stringValue().equals(define[1])) defined++;
+                    else if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTSTATIC && defined > 0) {
+                        // Until 1.13 a boat's two paddles were one array.
+                        for (int n = 0; n < defined; n++) fields.computeIfAbsent(owner, k -> new ArrayList<>()).add(new Field(owner, f.name().stringValue() + (n == 0 ? "" : "_" + n), numbers.get(last), new String[] {"?"}));
+                        defined = 0;
                     }
                 }
             }

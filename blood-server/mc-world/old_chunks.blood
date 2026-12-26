@@ -602,6 +602,14 @@ priv fn settle_unsure(unsure: [(u64, u64)], mut cells: Vec<u32>, mut block_entit
 /// @derived net/minecraft/resources/ResourceLocation.getPath
 priv fn short_name(id: str) -> str { if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() } }
 
+/// @derived net/minecraft/block/Block.registerBlocks
+priv const NUMBERED_SKULL: u64 = 144u64
+
+/// The data a block set as `name` with `data` came to have: a torch told no side stood, though a saved one with none hangs east.
+///
+/// @derived net/minecraft/block/BlockTorch.getStateFromMeta
+pub fn placed_data(name: str, data: u64) -> u64 { if data == 0u64 && (name == "torch" || name == "redstone_torch" || name == "unlit_redstone_torch") { 5u64 } else { data } }
+
 /// The 1.21.1 name of a block from before 1.13, given by number or by the name it had, and its data.
 ///
 /// @derived net/minecraft/util/datafix/fixes/BlockStateData.upgradeBlock
@@ -616,6 +624,8 @@ pub fn numbered_block_state(was: str, data: u64) -> Option<u32> {
     let number: Option<u64> = try std.num.parse_u64(was)
     let names = NUMBERED_NAMES.split(" ")
     for i in 0u64..names.len() { if names[i] == was { number = .Some(i) } }
+    // Which head it is was in its block entity, and is a skeleton's with none.
+    if number == .Some(NUMBERED_SKULL) { return block_default_state(if data >= 2u64 && data <= 5u64 { "minecraft:skeleton_wall_skull" } else { "minecraft:skeleton_skull" }) }
     if number is .Some(id) {
         let states = numbered_states()
         let at = (id << 4u64) | (data & 15u64)

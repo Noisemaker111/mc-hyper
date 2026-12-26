@@ -124,6 +124,8 @@ pub struct MechanicalState {
     pub mob_seen: Vec<Tracked> = []
     pub gazes: Vec<Gaze> = []
     /// What each entity that came with tags of its own looks like.
+    /// Minecarts nobody has been shown yet, and what else to tell of each.
+    pub carts_due: Vec<(i32, Vec<u8>)> = []
     pub looks: Map<i32, EntityLook> = Map.new<i32, EntityLook>()
 }
 
@@ -561,6 +563,25 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
 // 4. Minecart Rail Physics, Arrows & Primed TNT (Zero-Alloc Inner Physics!)
 // ---------------------------------------------------------------------------
 
+/// A new minecart is shown on the tick after it was put there, as any entity is.
+///
+/// @derived net/minecraft/server/level/ServerEntity.addPairing
+priv fn show_new_cart(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32, looks: [u8]) {
+    for i in 0u64..host.mech.minecarts.len() {
+        let m: MinecartEntity = host.mech.minecarts[i]
+        if m.entity_id != eid { continue }
+        encode_add_entity_into(mut host.mob_pkt_scratch, eid, ENTITY_TYPE_MINECART, m.x, m.y, m.z, 0.0f32, 0.0f32, 0)
+        broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+        if looks.is_empty() { return }
+        let own = std.bytes.Bytes.with_capacity(looks.len() + 6u64)
+        write_varint(mut own, eid)
+        own.push_bytes(looks)
+        own.push_byte(0xffu8)
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, own.view_of())
+        return
+    }
+}
+
 /// Spawns a live Minecart (`ENTITY_TYPE_MINECART = 69`) at `(x, y, z)` and broadcasts `AddEntity`.
 pub fn spawn_minecart_at(
     mut slots: Vec<SessionSlot>,
@@ -590,8 +611,7 @@ pub fn spawn_minecart_at(
         last_sent_z: z,
         active: true,
     })
-    encode_add_entity_into(mut host.mob_pkt_scratch, eid, ENTITY_TYPE_MINECART, x, y, z, 0.0f32, 0.0f32, 0)
-    broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+    host.mech.carts_due.push((eid, []))
     .Some(eid)
 }
 
@@ -756,6 +776,7 @@ priv fn floor_f64_i32_mech(v: f64) -> i32 {
 /// Steps all live Minecarts, Arrows, and Primed TNT at 20 TPS and broadcasts wire updates.
 pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     // 1. Minecarts
+    for (eid, looks) in std.mem.replace(mut host.mech.carts_due, []) { show_new_cart(mut slots, mut host, eid, looks.view_of()) }
     for i in 0u64..host.mech.minecarts.len() {
         if !host.mech.minecarts[i].active {
             continue
