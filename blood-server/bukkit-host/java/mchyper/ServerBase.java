@@ -387,4 +387,38 @@ public abstract class ServerBase implements Server {
         sender.sendMessage("Unknown or incomplete command: " + commandLine);
         return false;
     }
+
+
+    public int broadcast(Component message) { return broadcast(message, "bukkit.broadcast.user"); }
+    public int broadcast(Component message, String permission) {
+        int heard = 0;
+        for (org.bukkit.entity.Player p : online) {
+            if (!p.hasPermission(permission)) continue;
+            p.sendMessage(message);
+            heard++;
+        }
+        if (console.hasPermission(permission)) {
+            console.sendMessage(message);
+            heard++;
+        }
+        return heard;
+    }
+    @SuppressWarnings("deprecation")
+    public int broadcast(String message, String permission) {
+        return broadcast(net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(message), permission);
+    }
+    public org.bukkit.block.data.BlockData createBlockData(org.bukkit.Material material,
+            java.util.function.Consumer<? super org.bukkit.block.data.BlockData> change) {
+        org.bukkit.block.data.BlockData data = createBlockData(material);
+        if (change != null) change.accept(data);
+        return data;
+    }
+    public org.bukkit.entity.Entity getEntity(java.util.UUID id) {
+        for (org.bukkit.entity.Player p : online) if (p.getUniqueId().equals(id)) return p;
+        for (org.bukkit.World w : getWorlds()) for (org.bukkit.entity.Entity e : w.getEntities()) if (e.getUniqueId().equals(id)) return e;
+        return null;
+    }
+    public java.util.Set<org.bukkit.OfflinePlayer> getOperators() {
+        return Log.ops.stream().map(this::getOfflinePlayer).collect(java.util.stream.Collectors.toSet());
+    }
 }

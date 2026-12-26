@@ -131,6 +131,14 @@ test "class_facts_rule: a class that makes a rule is told apart" {
     assert(class_facts(b) == SEEN | (18u64 << 8))
 }
 
+test "class_facts_stream: a class that names a stream is told apart" {
+    // class A extends B; pool: 1 utf A, 2 class 1, 3 utf B, 4 class 3, 5 utf java/util/stream/Stream
+    let b: Vec<u8> = [202, 254, 186, 190, 0, 0, 0, 61, 0, 6, 1, 0, 1, 65, 7, 0, 1, 1, 0, 1, 66, 7, 0, 3, 1, 0, 23, 106, 97, 118, 97, 47, 117, 116, 105, 108, 47, 115, 116, 114, 101, 97, 109, 47, 83, 116, 114, 101, 97, 109, 0, 33, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(class_facts(b) == SEEN | STREAMS | (18u64 << 8))
+    b[49] = 65
+    assert(class_facts(b) == SEEN | (18u64 << 8))
+}
+
 /// The game's rule for one entity, as `updatePlayer`, `isChunkTracked` and `isWithinDistance` say it.
 fn sees(px: f64, pz: f64, reach: i32, vx: i32, vz: i32, view: i32, x: f64, z: f64, range: i32, cx: i32, cz: i32, waiting: bool) -> bool {
     let r = std.num.min(range, reach).to_f64()
@@ -522,4 +530,13 @@ test "minds_ready" {
         some += count
     }
     assert(some > 200)
+}
+
+test "pages: the heap and compiled code are found, stacks and files are not" {
+    let maps = "700000000-740000000 rw-p 00000000 00:00 0 \n740000000-7ffe00000 ---p 00000000 00:00 0 \n7ffe00000-800d00000 rw-p 00001000 103:01 9920                       /jvm/classes.jsa\n7f0000000000-7f0000400000 rwxp 00000000 00:00 0 \n7f0000400000-7f0010000000 ---p 00000000 00:00 0 \n7f1000000000-7f1000800000 rw-p 00000000 00:00 0 \n7f1000800000-7f1004000000 ---p 00000000 00:00 0 \n7f2000000000-7f2000800000 rw-p 00000000 00:00 0                          [stack]\n7f3000000000-7f3000800000 rw-s 00000000 00:01 77                         /memfd:java_heap (deleted)\n"
+    let got = stretches(std.bytes.of_str(maps), 4294967296)
+    assert(got.len() == 2)
+    assert(got[0].from == 0x700000000 && got[0].to == 0x740000000 && !got[0].code)
+    assert(got[1].from == 0x7f0000000000 && got[1].to == 0x7f0000400000 && got[1].code)
+    assert(stretches(std.bytes.of_str(maps), 5000000000).len() == 1)
 }

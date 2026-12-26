@@ -21,7 +21,9 @@ public abstract class FamilyPatch {
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new WakePatch(),
         new WirePatch(),
-        new FleePatch() // last: it adds a call beside a rule, and the others compare whole methods
+        new EventPatch(),
+        new FleePatch(), // late: it adds a call beside a rule, and the others compare whole methods
+        new StreamPatch() // last, for the same reason: it changes a call inside them
     ));
 
     /** Family id from docs/dropin-map.md, then what is replaced: "worldgen-chunks.aquifer". */

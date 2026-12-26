@@ -37,6 +37,8 @@ public final class Tests {
         run("shadow: a corrupting inflate backend is caught and disabled", Tests::shadowInflate);
         if (classes != null) run("pins: code of another version is refused, a long constant is not a change", () -> pins(new File(classes)));
         if (classes != null) run("rules: only a rule that turns away all but one class is known", () -> onlyRules(new File(classes)));
+        if (classes != null) run("streams: an empty list answers as the JDK would, and only where the stream is finished on the spot", () -> quietStreams(new File(classes)));
+        run("huge pages: Java's heap is asked for where Linux lets a program ask, and the reason is given where not", Tests::hugePages);
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
         run("f1: fault injection is caught by shadow verification on first sampled query and disables patch", Tests::f1FaultCaught);
@@ -934,6 +936,59 @@ public final class Tests {
         for (Object[] m : made) check(mchyper.bridge.Rules.only(m[1]) == m[2], m[0] + " is known as " + mchyper.bridge.Rules.only(m[1]));
         @SuppressWarnings("unchecked") java.util.function.Predicate<Object> plain = (java.util.function.Predicate<Object>) made[0][1];
         check(!plain.test("x"), "the rule itself still answers");
+    }
+
+    static void quietStreams(File root) throws Exception {
+        final String name = "mchyper.test.fixture.Pipes";
+        byte[] in = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
+        check(mchyper.bridge.Classes.may(mchyper.bridge.Classes.facts(in), mchyper.bridge.Classes.STREAMS), "the class is not seen to use streams");
+        mchyper.patch.ZipSwap.Result done = new mchyper.patch.StreamPatch().apply(Tests.class.getClassLoader(), name.replace('.', '/'), in);
+        check(done != null && done.detail.startsWith("5 "), "five of the nine may answer at once: " + done.detail);
+        final byte[] out = done.bytes;
+        ClassLoader own = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String n, boolean link) throws ClassNotFoundException {
+                Class<?> c = findLoadedClass(n);
+                return c != null ? c : n.equals(name) ? defineClass(n, out, 0, out.length) : super.loadClass(n, link);
+            }
+        };
+        Object fast = own.loadClass(name).getConstructor(int.class).newInstance(1);
+        mchyper.test.fixture.Pipes stock = new mchyper.test.fixture.Pipes(1);
+        java.lang.reflect.Method all = fast.getClass().getMethod("all", List.class);
+        for (int kind = 0; kind < 6; kind++) for (Integer[] of : new Integer[][] { {}, {1}, {3, 0, 2, 2} }) {
+            String want = stock.all(list(kind, of)), got = (String) all.invoke(fast, list(kind, of));
+            check(want.equals(got), "kind " + kind + " of " + of.length + ": " + got + ", the JDK says " + want);
+        }
+    }
+
+    private static List<Integer> list(int kind, Integer[] of) {
+        List<Integer> l = new ArrayList<Integer>(Arrays.asList(of));
+        switch (kind) {
+            case 0: return l;
+            case 1: return new LinkedList<Integer>(l);
+            case 2: return Collections.unmodifiableList(l);
+            case 3: return Arrays.asList(of);
+            case 4: return of.length == 0 ? Collections.<Integer>emptyList() : l;
+            default: return new ArrayList<Integer>(l) { };
+        }
+    }
+
+    static void hugePages() throws Exception {
+        String said = mchyper.bridge.Pages.start();
+        mchyper.bridge.Pages.again();
+        mchyper.bridge.Pages.again();
+        if (!mchyper.bridge.NativeLib.loaded() || said.startsWith("off: switched off") || said.startsWith("off: this system")) { check(mchyper.bridge.Pages.status().equals("off"), said); return; }
+        check(said.startsWith("on: asked for ") && Integer.parseInt(said.split(" ")[3]) >= Runtime.getRuntime().totalMemory() >> 21, said + ", heap " + (Runtime.getRuntime().totalMemory() >> 20));
+        long asked = 0;
+        BufferedReader r = new BufferedReader(new FileReader("/proc/self/smaps"));
+        String head = "", l;
+        long kb = 0;
+        while ((l = r.readLine()) != null) {
+            if (l.matches("[0-9a-f]+-[0-9a-f]+ .*")) head = l;
+            else if (l.startsWith("Size:")) kb = Long.parseLong(l.replaceAll("[^0-9]", ""));
+            else if (l.startsWith("VmFlags:") && l.contains(" hg")) asked += kb;
+        }
+        r.close();
+        check(asked >> 10 >= Runtime.getRuntime().totalMemory() >> 21, "Linux shows " + (asked >> 10) + " MB asked for");
     }
 
     static void f1Parity() throws Exception {
