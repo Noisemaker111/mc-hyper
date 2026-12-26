@@ -170,7 +170,10 @@ const answered = (text: string) => lines(text.split("\n").filter(Boolean).map((l
   return `${b < 0 ? l.slice(a + 1) : l.slice(a + 1, b)} ${l.slice(0, a)} ${b < 0 ? "" : l.slice(b + 1)}`;
 }).join("\n"));
 
-async function play(round: string, binary: string, stock: string, from: string, names: Names, shown: number): Promise<Result[]> {
+/** A replayed server always begins on the same dice, so playing it again would show the same throw: each further try begins on others. */
+const dice = (luck: number) => (luck ? `0 L ${luck}\n` : "");
+
+async function play(round: string, binary: string, stock: string, from: string, names: Names, shown: number, luck: number): Promise<Result[]> {
   const def = ROUNDS[round], pack = load<Recorded>(`round-${round}`);
   const dir = mkdtempSync(join(SCRATCH, `truth-${round}-`));
   try {
@@ -184,7 +187,7 @@ async function play(round: string, binary: string, stock: string, from: string, 
     for (const [s, session] of pack.sessions.entries()) {
       const label = s ? `${round}-reopened` : round;
       const trace = join(dir, `${s}.trace`), answers = join(dir, `${s}.answers`);
-      writeFileSync(trace, `${session.input}\n`);
+      writeFileSync(trace, `${dice(luck)}${session.input}\n`);
       const inputs = lines(session.input);
       const live = def.socket ? await overSocket([binary, "--pack", dir, "--host", "127.0.0.1", "--port", "0", "--rcon-port", "0"], dir, "recorder", inputs) : null;
       if (live) died = live.died;
@@ -224,7 +227,7 @@ const PATIENCE = 20_000;
 /** Mods on their first start are compiled. */
 const INSTALL = 240_000;
 /** A round of wide.ts: another release, loader, mods, plugins or client. */
-async function playWide(round: string, binary: string, shown: number, engines: Record<string, Engines>): Promise<Result[]> {
+async function playWide(round: string, binary: string, shown: number, engines: Record<string, Engines>, luck: number): Promise<Result[]> {
   const w = WIDE[round], v = version(w.client), pack = load<WideRecorded>(`wide-${round}`), mods = w.family === "mods";
   // What a host's first start leaves, the compiled mods and the game as Fabric renames it, is kept for the next run of the same
   // weaver and compiler. The server knows them again by where its folder lies.
@@ -246,7 +249,7 @@ async function playWide(round: string, binary: string, shown: number, engines: R
     if (existsSync(renamed)) cpSync(renamed, here, { recursive: true });
     for (const [s, session] of pack.sessions.entries()) {
       const trace = join(dir, `${s}.trace`), answers = join(dir, `${s}.answers`);
-      writeFileSync(trace, `${session.input}\n`);
+      writeFileSync(trace, `${dice(luck)}${session.input}\n`);
       const command = [binary, "--pack", dir, "--host", "127.0.0.1", "--port", "0", "--replay", trace, "--replay-out", answers, "--replay-save"], spent = join(dir, `${s}.engines`);
       const r = died ? null : await run(mods ? [process.execPath, join(HERE, "engines.ts"), spent, ...command, "--write-world", "--aot-cache", image] : command, dir, env, mods ? INSTALL : shown > 100 ? 110_000 : PATIENCE);
       if (existsSync(spent)) engines[s ? `${round}-reopened` : round] = JSON.parse(readFileSync(spent, "utf8"));
@@ -265,7 +268,7 @@ async function playWide(round: string, binary: string, shown: number, engines: R
 }
 
 /** Plays rounds into one server, all of a machine's cores at it but for two while a round is played in real time. */
-async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}): Promise<Result[]> {
+async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0): Promise<Result[]> {
   const out = new Map<string, Result[]>();
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
@@ -276,7 +279,7 @@ async function playAll(binary: string, stock: string, from: string, rounds: stri
   if (!live.size) quiet();
   await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((done, fail) => {
     const worker = new Worker(new URL(import.meta.url));
-    const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown]); else worker.terminate().then(() => done()); };
+    const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown, luck]); else worker.terminate().then(() => done()); };
     worker.on("error", fail);
     worker.on("message", ([r, got, spent]: [string, Result[], Record<string, Engines>]) => { out.set(r, got); Object.assign(engines, spent); if (live.delete(r) && !live.size) quiet(); next(); });
     if (i > 1 && i >= workers - 2) played.then(next); else next();
@@ -361,9 +364,10 @@ async function main() {
     const now = new Map(all.map((r) => [r.feature, r])), same = !trunk || trunk.key === server.key;
     const doubtful = rounds.filter((r) => all.some((x) => !x.matched && family(x.feature) === r));
     let lost = same ? [] : (await phase("playing trunk's server", () => playAll(trunk.binary, stock, from, doubtful, 0))).filter((r) => r.matched && !now.get(r.feature)?.matched).map((r) => r.feature);
-    // The server rolls dice of its own, and in real time a busy machine can be late: lost is what is lost three times.
-    for (let more = 2; more && lost.length; more--) {
-      const again = new Set((await phase("playing again what seems lost", () => playAll(server.binary, stock, from, [...new Set(lost.map(family))], 6))).filter((r) => r.matched).map((r) => r.feature));
+    // The server rolls dice of its own, and in real time a busy machine can be late: lost is what is lost six times, each on other dice.
+    // (Six, for what a witch drops misses stock's five takes on one throw in three: three tries would refuse a sound change too often.)
+    for (let luck = 1; luck <= 5 && lost.length; luck++) {
+      const again = new Set((await phase("playing again what seems lost", () => playAll(server.binary, stock, from, [...new Set(lost.map(family))], 6, {}, luck))).filter((r) => r.matched).map((r) => r.feature));
       lost = lost.filter((f) => !again.has(f));
     }
     for (const f of lost) say(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
@@ -387,8 +391,8 @@ if (isMainThread) {
   await main().catch(fail);
 } else {
   const names = load<Names>("names");
-  parentPort!.on("message", async ([r, binary, stock, from, shown]) => {
+  parentPort!.on("message", async ([r, binary, stock, from, shown, luck]) => {
     const engines: Record<string, Engines> = {};
-    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown) : playWide(r, binary, shown, engines)), engines]);
+    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, luck)), engines]);
   });
 }
