@@ -35,8 +35,6 @@ const sha = (...parts: (string | Buffer)[]) => parts.reduce((h, p) => h.update(p
 
 /** A shell ends a command after five minutes without a word; this says first what it was doing. */
 const LIMIT = 285_000;
-/** A first start may last until then, so that one that never ends costs its own round and not the whole score. */
-const UNTIL = Date.now() + LIMIT - 45_000;
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const doing = new Map<string, number>(), since = (t: number) => `${((performance.now() - t) / 1000).toFixed(1)} s`;
 /** A part of the work by its name: how long it took, or that it was this that failed. */
@@ -246,16 +244,16 @@ const LATE = "out of time ";
 const BEGINS = "mchyper-blood: the replay begins";
 /** A server that has not begun to play by then never will in a day's work: it is to start in seconds. */
 const START = 20_000;
-/** Mods and plugins on their first start are compiled, translated and kept for the next: that start is given longer. How long it took is reported. */
-const FIRST_START = 240_000;
+/** Mods and plugins on their first start are compiled, translated and kept for the next: that start is given longer, and how long it took is reported.
+ * Plugins count in the score that is held to `LIMIT`, so theirs has to leave room for the rest. */
+const FIRST_START: Record<string, number> = { mods: 240_000, plugins: 120_000 };
 /** How long a session may take to play, however much of what differs is asked for. */
 const PLAY = 110_000;
-const limitsOf = (group: string, until: number): Limits =>
-  ({ start: group === "mods" ? FIRST_START : group === "plugins" ? Math.max(START, Math.min(FIRST_START, until - Date.now())) : START, play: group === "mods" ? FIRST_START : PLAY });
+const limitsOf = (group: string): Limits => ({ start: FIRST_START[group] ?? START, play: group === "mods" ? FIRST_START.mods : PLAY });
 /** How long one session's server took to begin, and to play. */
 type Times = { startMs: number; playMs?: number };
 /** A round of wide.ts: another release, loader, mods, plugins or client. */
-async function playWide(round: string, binary: string, shown: number, engines: Record<string, Engines>, times: Record<string, Times>, luck: number, until: number): Promise<Result[]> {
+async function playWide(round: string, binary: string, shown: number, engines: Record<string, Engines>, times: Record<string, Times>, luck: number): Promise<Result[]> {
   const w = WIDE[round], v = version(w.client), pack = load<WideRecorded>(`wide-${round}`), mods = w.family === "mods";
   // What a host's first start leaves, the compiled mods and the game as Fabric renames it, is kept for the next run of the same
   // weaver and compiler. The server knows them again by where its folder lies.
@@ -280,7 +278,7 @@ async function playWide(round: string, binary: string, shown: number, engines: R
       const trace = join(dir, `${s}.trace`), answers = join(dir, `${s}.answers`);
       writeFileSync(trace, `${dice(luck)}${session.input}\n`);
       const command = [binary, "--pack", dir, "--host", "127.0.0.1", "--port", "0", "--replay", trace, "--replay-out", answers, "--replay-save"], spent = join(dir, `${s}.engines`);
-      const limits = limitsOf(w.family, until), label = s ? `${round}-reopened` : round;
+      const limits = limitsOf(w.family), label = s ? `${round}-reopened` : round;
       const r = died ? null : await run(mods ? [process.execPath, join(HERE, "engines.ts"), spent, ...command, "--write-world", "--aot-cache", image] : command, dir, env, 0, limits);
       if (r) times[label] = { startMs: r.startMs!, ...(r.playMs !== undefined && { playMs: r.playMs }) };
       if (existsSync(spent)) engines[label] = JSON.parse(readFileSync(spent, "utf8"));
@@ -299,7 +297,7 @@ async function playWide(round: string, binary: string, shown: number, engines: R
 }
 
 /** Plays rounds into one server, all of a machine's cores at it but for two while a round is played in real time. */
-async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0, times: Record<string, Times> = {}, until = UNTIL): Promise<Result[]> {
+async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0, times: Record<string, Times> = {}): Promise<Result[]> {
   const out = new Map<string, Result[]>();
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
@@ -310,7 +308,7 @@ async function playAll(binary: string, stock: string, from: string, rounds: stri
   if (!live.size) quiet();
   await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((done, fail) => {
     const worker = new Worker(new URL(import.meta.url));
-    const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown, luck, until]); else worker.terminate().then(() => done()); };
+    const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown, luck]); else worker.terminate().then(() => done()); };
     worker.on("error", fail);
     worker.on("message", ([r, got, spent, took]: [string, Result[], Record<string, Engines>, Record<string, Times>]) => { out.set(r, got); Object.assign(engines, spent); Object.assign(times, took); if (live.delete(r) && !live.size) quiet(); next(); });
     if (i > 1 && i >= workers - 2) played.then(next); else next();
@@ -364,7 +362,8 @@ async function main() {
   let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines, 0, times));
   // Late among all the others may be this machine; late by itself is the server, and counts.
   const late = [...new Set(all.filter((r) => r.wrong.some((w) => w.startsWith(LATE))).map((r) => family(r.feature)))];
-  if (!doorTwo && late.length && Date.now() < UNTIL - START) {
+  // Without time for another whole start, what it did stands.
+  if (!doorTwo && late.length && performance.now() + Math.max(...late.map((r) => limitsOf(groupOf(r)).start)) < LIMIT - 20_000) {
     const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], named.length ? 1000 : 6, engines, 0, times)); return out; });
     all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
   }
@@ -425,8 +424,8 @@ if (isMainThread) {
   await main().catch(fail);
 } else {
   const names = load<Names>("names");
-  parentPort!.on("message", async ([r, binary, stock, from, shown, luck, until]) => {
+  parentPort!.on("message", async ([r, binary, stock, from, shown, luck]) => {
     const engines: Record<string, Engines> = {}, times: Record<string, Times> = {};
-    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, times, luck, until)), engines, times]);
+    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, times, luck)), engines, times]);
   });
 }
