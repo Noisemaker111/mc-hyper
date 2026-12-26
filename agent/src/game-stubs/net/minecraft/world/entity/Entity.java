@@ -1,11 +1,13 @@
 // Compile-time shape of the game's class; never packed.
 package net.minecraft.world.entity;
 
-/** The mchyper members are added by patch/SweepPatch and patch/MovePatch. */
+/** The mchyper members are added by patch/SweepPatch, patch/MovePatch and patch/NearPatch. */
 public abstract class Entity {
     public Object mchyper$at;
     public int mchyper$row;
     public Object mchyper$solidIn;
+    public Object mchyper$near;
+    public int mchyper$seatRow;
     public final net.minecraft.world.phys.Vec3 mchyper$collide(net.minecraft.world.phys.Vec3 v) { return null; }
     public net.minecraft.world.level.Level level() { return null; }
     public final net.minecraft.world.phys.AABB getBoundingBox() { return null; }

@@ -61,6 +61,7 @@ public final class Around {
         if (why == null) return;
         if (n[n.length - 1].equals("HyperShapes")) OVERLAP.refuse(why);
         else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
+        else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, PATH }) p.refuse(why);
     }
 
