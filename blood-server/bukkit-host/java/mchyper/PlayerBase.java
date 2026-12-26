@@ -582,4 +582,54 @@ public abstract class PlayerBase implements Player {
 
     /** The server does not keep connections' addresses, so plugins see none. */
     public java.net.InetSocketAddress getAddress() { return null; }
+
+
+    public boolean teleport(org.bukkit.entity.Entity to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        return teleport(to.getLocation(), cause);
+    }
+    public boolean teleport(Location to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+            io.papermc.paper.entity.TeleportFlag... flags) {
+        return teleport(to, cause);
+    }
+    public void setRotation(float yaw, float pitch) {
+        Location at = getLocation();
+        at.setYaw(yaw);
+        at.setPitch(pitch);
+        move(at);
+    }
+    public boolean canSee(org.bukkit.entity.Entity other) { return true; }
+
+    private Component customName;
+    public Component customName() { return customName; }
+    public void customName(Component name) { customName = name; }
+    public String getCustomName() {
+        return customName == null ? null : net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().serialize(customName);
+    }
+    public void setCustomName(String name) {
+        if (name != null && name.length() > 256) name = name.substring(0, 256);
+        customName = name == null || name.isEmpty() ? null : net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(name);
+    }
+
+    @SuppressWarnings("deprecation")
+    public void sendTitle(com.destroystokyo.paper.Title title) {
+        titleTimes(title.getFadeIn(), title.getStay(), title.getFadeOut());
+        if (title.getSubtitle() != null) sendTitlePart(net.kyori.adventure.title.TitlePart.SUBTITLE, component(title.getSubtitle()));
+        sendTitlePart(net.kyori.adventure.title.TitlePart.TITLE, component(title.getTitle()));
+    }
+    public void setPlayerListHeaderFooter(net.md_5.bungee.api.chat.BaseComponent[] header, net.md_5.bungee.api.chat.BaseComponent[] footer) {
+        sendPlayerListHeaderAndFooter(header == null ? Component.empty() : component(header), footer == null ? Component.empty() : component(footer));
+    }
+    public void setPlayerListHeaderFooter(net.md_5.bungee.api.chat.BaseComponent header, net.md_5.bungee.api.chat.BaseComponent footer) {
+        setPlayerListHeaderFooter(header == null ? null : new net.md_5.bungee.api.chat.BaseComponent[] {header},
+                footer == null ? null : new net.md_5.bungee.api.chat.BaseComponent[] {footer});
+    }
+    private static Component component(net.md_5.bungee.api.chat.BaseComponent[] parts) {
+        return net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson()
+                .deserialize(net.md_5.bungee.chat.ComponentSerializer.toString(parts));
+    }
+
+    public void playEffect(Location at, org.bukkit.Effect effect, int data) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(effect.getId(),
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), data, false));
+    }
 }

@@ -115,8 +115,12 @@ public abstract class WorldBase implements World {
     }
 
     public long getGameTime() { return Bridge.world(Bridge.GAME_TIME, dim, 0, 0); }
-    public long getTime() { return Bridge.world(Bridge.TIME, dim, 0, 0); }
-    public void setTime(long time) { Bridge.world(Bridge.SET_TIME, dim, Math.floorMod(time, 24000), 0); }
+    public long getTime() { return Math.floorMod(getFullTime(), 24000L); }
+    public long getFullTime() { return Bridge.world(Bridge.TIME, dim, 0, 0); }
+    public void setTime(long time) {
+        long full = getFullTime();
+        Bridge.world(Bridge.SET_TIME, dim, (int) (full + Math.floorMod(time - full, 24000L)), 0);
+    }
     public boolean hasStorm() { return Bridge.world(Bridge.STORM, dim, 0, 0) != 0; }
     public void setStorm(boolean storm) { Bridge.world(Bridge.SET_STORM, dim, storm ? 1 : 0, 0); }
     public boolean isThundering() { return Bridge.world(Bridge.THUNDER, dim, 0, 0) != 0; }
@@ -350,4 +354,44 @@ public abstract class WorldBase implements World {
     }
 
     public String toString() { return "CraftWorld{name=" + name + '}'; }
+
+
+    public boolean isChunkLoaded(org.bukkit.Chunk chunk) { return isChunkLoaded(chunk.getX(), chunk.getZ()); }
+    public org.bukkit.generator.ChunkGenerator getGenerator() { return null; }
+
+    public int getHighestBlockYAt(int x, int z, org.bukkit.HeightMap map) {
+        var matches = net.minecraft.world.level.levelgen.Heightmap.Types.valueOf(map.name()).isOpaque();
+        for (int y = getMaxHeight() - 1; y >= getMinHeight(); y--) {
+            if (matches.test(((org.bukkit.craftbukkit.block.data.CraftBlockData) getBlockAt(x, y, z).getBlockData()).getState())) return y;
+        }
+        return getMinHeight() - 1;
+    }
+    public int getHighestBlockYAt(Location at, org.bukkit.HeightMap map) { return getHighestBlockYAt(at.getBlockX(), at.getBlockZ(), map); }
+    public Block getHighestBlockAt(int x, int z, org.bukkit.HeightMap map) { return getBlockAt(x, getHighestBlockYAt(x, z, map), z); }
+    public Block getHighestBlockAt(Location at, org.bukkit.HeightMap map) { return getHighestBlockAt(at.getBlockX(), at.getBlockZ(), map); }
+
+    @Deprecated
+    @SuppressWarnings("unchecked")
+    public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(Class<T>... types) {
+        return (java.util.Collection<T>) getEntitiesByClasses(types);
+    }
+
+    public void playEffect(Location at, org.bukkit.Effect effect, int data) { playEffect(at, effect, data, 64); }
+    public void playEffect(Location at, org.bukkit.Effect effect, int data, int radius) {
+        var packet = new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(effect.getId(),
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), data, false);
+        for (Player p : getPlayers()) {
+            if (radius > 0 && p.getLocation().toVector().distanceSquared(at.toVector()) > (double) radius * radius) continue;
+            Packets.send((PlayerBase) p, packet);
+        }
+    }
+    public <T> void playEffect(Location at, org.bukkit.Effect effect, T data) { playEffect(at, effect, data, 64); }
+    public <T> void playEffect(Location at, org.bukkit.Effect effect, T data, int radius) {
+        if (data != null) {
+            if (effect.getData() == null || !effect.isApplicable(data)) {
+                throw new IllegalArgumentException("Wrong kind of data for the " + effect + " effect");
+            }
+        }
+        playEffect(at, effect, org.bukkit.craftbukkit.CraftEffect.getDataValue(effect, data), radius);
+    }
 }
