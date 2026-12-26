@@ -73,7 +73,7 @@ Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 
 | 9 | 6.40 -> 7.81 | 319 -> 233 (1.37x) | 143 -> 118 | 30.3 -> 3.3 (9.3x) | 44 -> 47 s |
 | 10 | 4.83 -> 4.88 | 270 -> 258 (1.05x) | 126 -> 120 | 28.5 -> 5.2 (5.5x) | 80 -> 82 s |
 
-**The fair comparison: both sides now do the same work** (pairs 12 to 14, 18 and 21). Pairs 1 to 10 ran for a fixed time, so the faster side sent more chunks. Now the area is loaded first, both servers wait for each other, the 20 bots take one step per server tick, and 300 ticks are measured after 60 to warm up. `bench.ts` prints "same work: yes" only if steps are equal, chunks are within 2% and packets within 5%; otherwise its totals are not a result.
+**The fair comparison: both sides now do the same work** (pairs 12 to 14, 18, 21 and 22). Pairs 1 to 10 ran for a fixed time, so the faster side sent more chunks. Now the area is loaded first, both servers wait for each other, the 20 bots take one step per server tick, and 300 ticks are measured after 60 to warm up. `bench.ts` prints "same work: yes" only if steps are equal, chunks are within 2% and packets within 5%; otherwise its totals are not a result.
 
 | pair | load | chunks sent | packets sent | whole server CPU, ms | time for the 300 ticks | main thread, ms a tick | network threads, ms a tick | start-up |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -83,6 +83,9 @@ Where plain Java's time goes: HotSpot's C2 compiler is 47% of the session (76.9 
 | **14, with movement in Blood** | 13 | 5,106 / 5,106 | 3.73 / 3.76 M | 74,077 -> 48,289 (**1.53x**) | 49.0 -> 38.3 s (**1.28x**) | 129.1 -> 98.1 | 53.5 -> 16.3 | 52 -> 56 s |
 | **18, with the surroundings checks** | 31 / 25 | 5,054 / 5,106 | 3.74 / 3.81 M | 83,152 -> 49,461 (**1.68x**) | 76.4 -> 50.3 s (**1.52x**) | 145.8 -> 101.6 | | 75 -> 77 s |
 | **21, with entity and path searches** | 29 / 23 | 5,077 / 5,106 | 3.75 / 3.68 M | 86,678 -> 44,707 (**1.94x**) | 102.9 -> 54.2 s (**1.90x**) | 154.8 -> 94.3 | | 50 -> 51 s |
+| **22, the same version, profiled** | 14 / 15 | 5,129 / 5,106 | 3.75 / 3.57 M | 81,462 -> 46,816 (**1.74x**) | 45.1 -> 30.4 s (**1.48x**) | 138.7 -> 91.7 | | |
+
+**Pair 22 is the one to go by**: the same version as pair 21 measured again, 1.74x less CPU and 1.48x less time (packets 4.8% apart, just inside the limit, so a little of it is less work). What is left of the main thread in it is flat: walking 16% and villagers' thinking 12%, but no one piece inside them is over about 4%, and the rest is the game's and mods' own code. Lighting is about 1% of the server here and saving almost nothing.
 
 **Pair 21 adds the search for entities in a box and a walking creature's path search, both in Blood** (`entity-tick.nearby-search`, `entity-tick.path-search`). It is one pair, on a busy machine, and plain Java's side saw the higher load (29 against 23 on average): read both ratios as upper figures. In a profile before the change the two searches were about 11% of the main thread, so they cannot explain the whole step from 1.68x; the load does part of it. Pair 19, on a quieter machine (load 11 both sides), read 1.72x less CPU (65,145 -> 37,851 ms) and 1.59x less time (41.0 -> 25.8 s) but is not counted: packets 6.8% apart, over the 5% limit. Pair 20 ran into the 5-minute limit. The locked replay with this version: outcome identical, 5 of 5, whole process 1.11x; 226,249 entity searches and 526 path searches answered in it, 3,551 and 24 compared, none wrong.
 
