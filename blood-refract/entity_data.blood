@@ -336,12 +336,22 @@ pub fn entity_data(t: Tables, mut s: Session, mut d: Doc, root: u32) -> bool {
             d.set_int(e, "key", to[k].at)
             set_kind(t, mut d, e, to[k].kind)
             d.set(e, "value", value)
+            // Stock names none as it spawns one, and the block it holds to right after.
+            if to[k].name == "Shulker.DATA_ATTACH_POS_ID" { s.holding = id }
             out.push(e)
         }
     }
     if out.is_empty() { return false }
     d.n[list.to_u64()].kids = out
     true
+}
+
+/// Notes the block a spawned entity is in: what a shulker before 1.17 names as the one it holds to.
+///
+/// @derived net/minecraft/world/entity/monster/Shulker.getAddEntityPacket
+pub fn Session.note_place(mut s: Session, d: Doc, root: u32) {
+    let axes = ["x", "y", "z"]
+    for i in 0..3 { s.fresh_block[i] = std.f64.floor(d.real(root, axes[i])).to_i64() }
 }
 
 /// Remembers what an entity is, and that a client of before 1.19.3 has yet to be told all it starts with.
@@ -378,6 +388,31 @@ pub fn note_orb(t: Tables, mut s: Session, id: i64) {
     // It says so little that until 1.12 nothing of it was told at all.
     if numeric(t.proto) { return }
     for i in 0..t.entity_names.len() { if t.entity_names[i] == "experience_orb" { s.note_entity(t, id, i.to_i64()) } }
+}
+
+/// Says which block the newest shulker holds to.
+///
+/// @derived net/minecraft/world/entity/monster/Shulker.setAttachPosition
+pub fn send_hold(t: Tables, mut s: Session) {
+    let id = s.holding
+    s.holding = -1
+    let (.Some(fields), axes) = (t.data_to.get_view(kind_of(t, s, id)), ["x", "y", "z"]) else { return }
+    for k in 0..fields.len() {
+        if fields[k].name != "Shulker.DATA_ATTACH_POS_ID" { continue }
+        let d = Doc {}
+        let root = d.object()
+        d.set_int(root, "entityId", id)
+        let list = d.list()
+        d.set(root, "metadata", list)
+        let e = d.object()
+        d.set_int(e, "key", fields[k].at)
+        set_kind(t, mut d, e, fields[k].kind)
+        let held = d.object()
+        for i in 0..3 { d.set_int(held, axes[i], s.fresh_block[i]) }
+        d.set(e, "value", held)
+        d.push(list, e)
+        emit(t.client, mut s, true, "play", "entity_metadata", d, root)
+    }
 }
 
 /// Tells the client how the newest entity starts, when the server had nothing to add.
