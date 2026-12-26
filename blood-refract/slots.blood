@@ -236,12 +236,40 @@ priv fn remap_enchantments(t: Tables, mut d: Doc, data: u32) {
     d.n[list.to_u64()].kids = kept
 }
 
+/// The stand-in number a client's `custom_model_data` holds; 1.21.5 on sends it as its bytes.
+priv fn custom_key(proto: i32, d: Doc, m: u32) -> i64 {
+    let at = m.to_u64()
+    if d.n[at].kind == K_BYTES {
+        if proto < P_1_21_4 { return var_int(d.n[at].b.view_of()) }
+        // A count of floats, under 128 for any stand-in, then the first of them.
+        if d.n[at].b.len() < 5 || d.n[at].b[0] == 0u8 { return -1 }
+        let bits: u32 = d.n[at].b[1].to_u32() << 24u32 | d.n[at].b[2].to_u32() << 16u32 | d.n[at].b[3].to_u32() << 8u32 | d.n[at].b[4].to_u32()
+        return std.f32.from_bits(bits).to_f64().to_i64()
+    }
+    if d.find(m, "floats") is .Some(floats) { return if d.count(floats) > 0 { d.as_float(d.at(floats, 0)).to_i64() } else { -1 } }
+    d.as_int(m)
+}
+
 /// The resource-pack key and name of a stand-in, as the components a 1.20.5+ client reads.
 priv fn stand_in_components(t: Tables, mut d: Doc, list: u32, server_id: i64) {
     let .Some(at) = t.custom_by_server.lookup(server_id) else { return }
     let key = d.object()
     d.set_str(key, "type", "custom_model_data")
-    d.set_int(key, "data", t.custom[at].key.to_i64())
+    // 1.21.4 made the number the first of a list of floats, beside three other lists.
+    if t.proto >= P_1_21_4 {
+        let data = d.object()
+        let floats = d.list()
+        let number = d.float(t.custom[at].key.to_i64().to_f64())
+        d.push(floats, number)
+        d.set(data, "floats", floats)
+        for name in ["flags", "strings", "colors"] {
+            let none = d.list()
+            d.set(data, name, none)
+        }
+        d.set(key, "data", data)
+    } else {
+        d.set_int(key, "data", t.custom[at].key.to_i64())
+    }
     d.push(list, key)
     let name = d.object()
     d.set_str(name, "type", "item_name")
@@ -324,7 +352,7 @@ priv fn slot_to_server(t: Tables, mut d: Doc, stack: u32) {
         if count > 0 {
             server_id = (t.items_back.lookup(d.num(stack, "itemId")) ?? 0).to_i64()
             if component(d, stack, "custom_model_data") is .Some(m) {
-                let key = d.as_int(m)
+                let key = custom_key(t.proto, d, m)
                 for i in 0..t.custom.len() {
                     if t.custom[i].key.to_i64() == key {
                         server_id = t.custom[i].server_id.to_i64()

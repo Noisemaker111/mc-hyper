@@ -1,0 +1,660 @@
+/// A walking creature's whole path search: the game's A* over block positions, with its node cache, heap order and float arithmetic, read
+/// from the section maps of collision.blood. Every block has a kind, one byte: what it is to a path, to a path beside it, and how high it is.
+/// A block only the game can judge ends the search with `ASK`, and the game searches itself.
+namespace dropin
+
+// Path types in the game's order (its enum's ordinals; Java checks the names).
+const BLOCKED: i32 = 0
+const OPEN: i32 = 1
+const WALKABLE: i32 = 2
+const WALKABLE_DOOR: i32 = 3
+const TRAPDOOR: i32 = 4
+const POWDER_SNOW: i32 = 5
+const DANGER_POWDER_SNOW: i32 = 6
+const FENCE: i32 = 7
+const LAVA: i32 = 8
+const WATER: i32 = 9
+const RAIL: i32 = 11
+const UNPASSABLE_RAIL: i32 = 12
+const DAMAGE_FIRE: i32 = 14
+const DAMAGE_OTHER: i32 = 16
+const DOOR_OPEN: i32 = 17
+const DOOR_WOOD_CLOSED: i32 = 18
+const DOOR_IRON_CLOSED: i32 = 19
+const STICKY_HONEY: i32 = 22
+const DAMAGE_CAUTIOUS: i32 = 24
+const DANGER_TRAPDOOR: i32 = 25
+const TYPES: u64 = 26
+
+/// First word of a section's kinds, one byte a block, after its bit planes.
+const KINDS: u64 = 448
+/// First word of the plane of blocks that worry a path beside them.
+const HAZARDS: u64 = 384
+const UNKNOWN_KIND: u64 = 255
+
+/// `g`: first section x, y, z, how many each way, the world's lowest and highest section, then a map slot each (x, then z, then y):
+/// 0 only air, `UNBUILT` no map yet, `CLOSED` the game's.
+const GRID: u64 = 8
+const UNBUILT: i32 = -1
+
+/// `p`, the mover and the search: start, block it is in, size in blocks, abilities, limits, this search's number, how many targets; then the targets.
+const P_START: u64 = 0
+const P_AT: u64 = 3
+const P_WIDE: u64 = 6
+const P_HIGH: u64 = 7
+const P_PASS: u64 = 8
+const P_OPEN: u64 = 9
+const P_FLOAT: u64 = 10
+const P_FENCES: u64 = 11
+const P_FALL: u64 = 12
+const P_REACH: u64 = 13
+const P_VISITS: u64 = 14
+const P_STAMP: u64 = 15
+const P_TARGETS: u64 = 16
+const P_STEPS: u64 = 17
+const P_MIN_Y: u64 = 18
+const P_LIST: u64 = 20
+
+/// `d`: the mover's place, box, width, height, jump height, and how far the search goes.
+const D_AT: u64 = 0
+const D_BOX: u64 = 3
+const D_WIDE: u64 = 9
+const D_HIGH: u64 = 10
+const D_JUMP: u64 = 11
+const D_RANGE: u64 = 12
+
+/// `m`: why the search stopped, nodes, heap size, positions met; then scratch, the heap, the nodes (x, y, z, type, closed, heap place, came
+/// from) and for each target its best node and whether it was reached.
+const M_STOP: u64 = 0
+const M_NODES: u64 = 1
+const M_HEAP: u64 = 2
+const M_TYPED: u64 = 3
+const SCRATCH: u64 = 16
+const HEAP: u64 = 592
+pub const PATH_NODES: u64 = 8192
+const NODE: u64 = 8784
+const WIDTH: u64 = 7
+const FOUND_AT: u64 = 66128
+
+/// `f`: what each type costs the mover, what it costs by default, each target's best guess, then five numbers a node: g, h, f, walked, extra cost.
+const COST: u64 = 0
+const DEFAULT: u64 = 26
+const GUESS: u64 = 52
+const F_NODE: u64 = 128
+
+/// `t`: a hash table, four words a block: position; search number, its node plus 1 (from bit 8) and its type for this mover plus 1; whether
+/// its floor is known; how high that is, as bits.
+const TABLE: u64 = 32768
+
+const ASK: i32 = 1
+
+// ---- blocks ----
+
+@inline(always)
+priv fn packed_pos(x: i32, y: i32, z: i32) -> i64 { ((x.to_i64() & 67108863) << 38) | ((z.to_i64() & 67108863) << 12) | (y.to_i64() & 4095) }
+
+/// The entry of a block in the table, taken if it is new. Blocks lie by how far they are from the start, a column's together: each search
+/// uses the same few cache lines as the one before.
+priv fn entry(p: [i32], x: i32, y: i32, z: i32, mut m: [i32], mut t: [i64]) -> u64 {
+    let key = packed_pos(x, y, z)
+    let mine: i64 = p[P_STAMP].to_i64()
+    let s: u64 = ((((x - p[P_START]) & 63) << 11) | (((z - p[P_START + 2]) & 63) << 5) | (((y - p[P_START + 1]) & 7) << 2)).to_u64()
+    while t[s + 1] >> 32 == mine {
+        if t[s] == key { return s }
+        s = (s + 4) & (TABLE * 4 - 1)
+    }
+    if m[M_TYPED] >= 24000 && m[M_STOP] == 0 { m[M_STOP] = ASK }
+    m[M_TYPED] += 1
+    t[s] = key
+    t[s + 1] = mine << 32
+    t[s + 2] = 0
+    s
+}
+
+/// The slot of a block's section; 0 for only air. Stops the search where there is none to read.
+/// @derived net/minecraft/world/level/PathNavigationRegion.getChunk
+priv fn map_slot(g: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> u64 {
+    let sy = y >> 4
+    if sy < g[6] || sy > g[7] { return 0 }
+    let i = (x >> 4) - g[0]
+    let j = sy - g[1]
+    let k = (z >> 4) - g[2]
+    if i < 0 || j < 0 || k < 0 || i >= g[3] || j >= g[4] || k >= g[5] {
+        if m[M_STOP] == 0 { m[M_STOP] = ASK }
+        return 0
+    }
+    let at = (j * g[5] + k) * g[3] + i
+    let slot = g[GRID + at.to_u64()]
+    if slot >= 0 { return slot.to_u64() }
+    if m[M_STOP] == 0 { m[M_STOP] = if slot == UNBUILT { 0 - at - 1 } else { ASK } }
+    0
+}
+
+/// @derived net/minecraft/world/level/PathNavigationRegion.getBlockState
+priv fn kind_at(maps: [u64], g: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> u64 {
+    let slot = map_slot(g, x, y, z, mut m)
+    if slot == 0 { return 0 }
+    let cell: u64 = (((y & 15) * 16 + (z & 15)) * 16 + (x & 15)).to_u64()
+    let kind = (maps[(slot - 1) * SECTION_WORDS + KINDS + cell / 8] >> (cell % 8 * 8)) & 255
+    if kind == UNKNOWN_KIND {
+        if m[M_STOP] == 0 { m[M_STOP] = ASK }
+        return 0
+    }
+    kind
+}
+
+/// What the block alone is to a path. `k`: three numbers a kind, its type, the type it gives a step beside it or -1, whether it is water.
+/// @derived net/minecraft/world/level/pathfinder/PathfindingContext.getPathTypeFromState
+@inline(always)
+priv fn alone(maps: [u64], g: [i32], k: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> i32 { k[kind_at(maps, g, x, y, z, mut m) * 3] }
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.checkNeighbourBlocks
+priv fn beside_step(maps: [u64], g: [i32], k: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> i32 {
+    let bx = x & 15
+    let by = y & 15
+    let bz = z & 15
+    if bx >= 1 && bx <= 14 && by >= 1 && by <= 14 && bz >= 1 && bz <= 14 { // all in one section: its plane of worrying blocks says whether to look at all
+        let slot = map_slot(g, x, y, z, mut m)
+        if slot == 0 { return WALKABLE }
+        let row: u64 = ((by - 1) * 16 + bz - 1).to_u64()
+        let any: u64 = 0
+        for j in 0u64..3u64 {
+            let at = (slot - 1) * SECTION_WORDS + HAZARDS + (row + j * 16) / 4
+            let off = row % 4 * 16
+            any = any | (maps[at] >> off)
+            if off > 16 { any = any | (maps[at + 1] << (64 - off)) }
+        }
+        if (any >> (bx - 1).to_u64()) & 30065229831u64 == 0 { return WALKABLE }
+    }
+    for i in 0i32..3i32 { for j in 0i32..3i32 { for l in 0i32..3i32 {
+        if i == 1 && l == 1 { continue }
+        let b = k[kind_at(maps, g, x + i - 1, y + j - 1, z + l - 1, mut m) * 3 + 1]
+        if b >= 0 { return b }
+    } } }
+    WALKABLE
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getPathTypeStatic
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getPathType
+priv fn type_at(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> i32 {
+    let t = alone(maps, g, k, x, y, z, mut m)
+    if t != OPEN || y < p[P_MIN_Y] + 1 { return t }
+    let b = alone(maps, g, k, x, y - 1, z, mut m)
+    if b == OPEN || b == WATER || b == LAVA || b == WALKABLE { return OPEN }
+    if b == DAMAGE_FIRE || b == DAMAGE_OTHER || b == STICKY_HONEY || b == DAMAGE_CAUTIOUS { return b }
+    if b == POWDER_SNOW { return DANGER_POWDER_SNOW }
+    if b == TRAPDOOR { return DANGER_TRAPDOOR }
+    beside_step(maps, g, k, x, y, z, mut m)
+}
+
+/// The set of types the mover's body would be in, a bit each.
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getPathTypeWithinMobBB
+priv fn types_in_body(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> u64 {
+    let set: u64 = 0
+    for i in 0i32..p[P_WIDE] { for j in 0i32..p[P_HIGH] { for l in 0i32..p[P_WIDE] {
+        let t = type_at(maps, g, k, p, x + i, y + j, z + l, mut m)
+        if t == DOOR_WOOD_CLOSED && p[P_OPEN] != 0 && p[P_PASS] != 0 { t = WALKABLE_DOOR }
+        if t == DOOR_OPEN && p[P_PASS] == 0 { t = BLOCKED }
+        if t == RAIL && type_at(maps, g, k, p, p[P_AT], p[P_AT + 1], p[P_AT + 2], mut m) != RAIL && type_at(maps, g, k, p, p[P_AT], p[P_AT + 1] - 1, p[P_AT + 2], mut m) != RAIL { t = UNPASSABLE_RAIL }
+        set = set | (1u64 << t.to_u64())
+    } } }
+    set
+}
+
+@inline(always)
+priv fn cost(f: [f32], t: i32) -> f32 { f[COST + t.to_u64()] }
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getPathTypeOfMob
+priv fn type_of_mob(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z: i32, mut m: [i32], f: [f32]) -> i32 {
+    let set = types_in_body(maps, g, k, p, x, y, z, mut m)
+    if (set >> FENCE.to_u64()) & 1 == 1 { return FENCE }
+    if (set >> UNPASSABLE_RAIL.to_u64()) & 1 == 1 { return UNPASSABLE_RAIL }
+    let best = BLOCKED
+    while set != 0 {
+        let t = set.trailing_zeros().to_i32()
+        set = set & (set - 1)
+        if cost(f, t) < 0.0 { return t }
+        if cost(f, t) >= cost(f, best) { best = t }
+    }
+    if p[P_WIDE] <= 1 && best != OPEN && cost(f, best) == 0.0 && type_at(maps, g, k, p, x, y, z, mut m) == OPEN { return OPEN }
+    best
+}
+
+/// The type of the block of entry `e`.
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getCachedPathType
+@inline(always)
+priv fn entry_type(maps: [u64], g: [i32], k: [i32], p: [i32], e: u64, x: i32, y: i32, z: i32, mut m: [i32], f: [f32], mut t: [i64]) -> i32 {
+    let had = t[e + 1] & 255
+    if had != 0 { return (had - 1).to_i32() }
+    let ty = type_of_mob(maps, g, k, p, x, y, z, mut m, f)
+    t[e + 1] = t[e + 1] | (ty.to_i64() + 1)
+    ty
+}
+
+priv fn cached_type(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z: i32, mut m: [i32], f: [f32], mut t: [i64]) -> i32 {
+    let e = entry(p, x, y, z, mut m, mut t)
+    entry_type(maps, g, k, p, e, x, y, z, mut m, f, mut t)
+}
+
+/// The floor in the block of entry `e`.
+@inline(always)
+priv fn entry_floor(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], e: u64, x: i32, y: i32, z: i32, mut m: [i32], mut t: [i64]) -> f64 {
+    if t[e + 2] == 0 {
+        t[e + 2] = 1
+        t[e + 3] = floor_level(maps, g, k, top, p, x, y, z, mut m).to_bits().to_i64()
+    }
+    std.f64.from_bits(t[e + 3].to_u64())
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getFloorLevel
+priv fn floor_level(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], x: i32, y: i32, z: i32, mut m: [i32]) -> f64 {
+    if p[P_FLOAT] != 0 && k[kind_at(maps, g, x, y, z, mut m) * 3 + 2] != 0 { return y.to_f64() + 0.5 }
+    (y - 1).to_f64() + top[kind_at(maps, g, x, y - 1, z, mut m)]
+}
+
+/// Whether the box would be in a block; the game's when a block there is no whole cube.
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.hasCollisions
+/// @derived net/minecraft/world/level/CollisionGetter.noCollision
+priv fn hits(maps: [u64], g: [i32], b: Bounds, mut m: [i32]) -> bool {
+    let x0 = floor_int(b.ax - 1.0e-7) - 1
+    let y0 = floor_int(b.ay - 1.0e-7) - 1
+    let z0 = floor_int(b.az - 1.0e-7) - 1
+    let x1 = floor_int(b.bx + 1.0e-7) + 1
+    let y1 = floor_int(b.by + 1.0e-7) + 1
+    let z1 = floor_int(b.bz + 1.0e-7) + 1
+    let at: [i32; 11] = [0i32; 11]
+    at[0] = x0 >> 4
+    at[1] = y0 >> 4
+    at[2] = z0 >> 4
+    for j in 0i32..2i32 { for l in 0i32..2i32 { for i in 0i32..2i32 {
+        if (at[0] + i) * 16 <= x1 && (at[1] + j) * 16 <= y1 && (at[2] + l) * 16 <= z1 {
+            at[(3 + j * 4 + l * 2 + i).to_u64()] = map_slot(g, (at[0] + i) * 16, (at[1] + j) * 16, (at[2] + l) * 16, mut m).to_i32()
+        }
+    } } }
+    let n = cubes(maps, at[0..11], b, mut m[SCRATCH..HEAP])
+    if n < 0 && m[M_STOP] == 0 { m[M_STOP] = ASK }
+    n > 0
+}
+
+// ---- nodes ----
+
+@inline(always)
+priv fn at_node(n: i32) -> u64 { NODE + n.to_u64() * WIDTH }
+
+@inline(always)
+priv fn of_node(n: i32) -> u64 { F_NODE + n.to_u64() * 5 }
+
+/// The node of the block of entry `e`, made if there is none.
+/// @derived net/minecraft/world/level/pathfinder/NodeEvaluator.getNode
+priv fn entry_node(e: u64, x: i32, y: i32, z: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let had = (t[e + 1] >> 8) & 16777215
+    if had != 0 { return (had - 1).to_i32() }
+    let n = m[M_NODES]
+    if n.to_u64() >= PATH_NODES {
+        if m[M_STOP] == 0 { m[M_STOP] = ASK }
+        return 0
+    }
+    m[M_NODES] = n + 1
+    t[e + 1] = t[e + 1] | ((n.to_i64() + 1) << 8)
+    let i = at_node(n)
+    m[i] = x
+    m[i + 1] = y
+    m[i + 2] = z
+    m[i + 3] = BLOCKED
+    m[i + 4] = 0
+    m[i + 5] = -1
+    m[i + 6] = -1
+    let o = of_node(n)
+    for c in 0u64..5u64 { f[o + c] = 0.0 }
+    n
+}
+
+priv fn node(p: [i32], x: i32, y: i32, z: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let e = entry(p, x, y, z, mut m, mut t)
+    entry_node(e, x, y, z, mut m, mut f, mut t)
+}
+
+@inline(always)
+priv fn greater(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getNodeAndUpdateCostToMax
+priv fn costed(p: [i32], x: i32, y: i32, z: i32, ty: i32, c: f32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let n = node(p, x, y, z, mut m, mut f, mut t)
+    m[at_node(n) + 3] = ty
+    f[of_node(n) + 4] = greater(f[of_node(n) + 4], c)
+    n
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getBlockedNode
+priv fn blocked(p: [i32], x: i32, y: i32, z: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let n = node(p, x, y, z, mut m, mut f, mut t)
+    m[at_node(n) + 3] = BLOCKED
+    f[of_node(n) + 4] = -1.0
+    n
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.doesBlockHavePartialCollision
+@inline(always)
+priv fn partial(t: i32) -> bool { t == FENCE || t == DOOR_WOOD_CLOSED || t == DOOR_IRON_CLOSED }
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.canReachWithoutCollision
+priv fn reaches(maps: [u64], g: [i32], d: [f64], n: i32, mut m: [i32]) -> bool {
+    let b = Bounds { ax: d[D_BOX], ay: d[D_BOX + 1], az: d[D_BOX + 2], bx: d[D_BOX + 3], by: d[D_BOX + 4], bz: d[D_BOX + 5] }
+    let sx = b.bx - b.ax
+    let sy = b.by - b.ay
+    let sz = b.bz - b.az
+    let i = at_node(n)
+    let x = m[i].to_f64() - d[D_AT] + sx / 2.0
+    let y = m[i + 1].to_f64() - d[D_AT + 1] + sy / 2.0
+    let z = m[i + 2].to_f64() - d[D_AT + 2] + sz / 2.0
+    let far = (x * x + y * y + z * z).sqrt() / ((sx + sy + sz) / 3.0)
+    let steps = far.to_i32()
+    if far > steps.to_f64() { steps += 1 }
+    let part: f32 = 1.0
+    let scale = (part / steps.to_f32()).to_f64()
+    x = x * scale
+    y = y * scale
+    z = z * scale
+    for s in 0i32..steps {
+        b = Bounds { ax: b.ax + x, ay: b.ay + y, az: b.az + z, bx: b.bx + x, by: b.by + y, bz: b.bz + z }
+        if hits(maps, g, b, mut m) { return false }
+        if m[M_STOP] != 0 { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.tryFindFirstNonWaterBelow
+priv fn under_water(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z: i32, had: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let n = had
+    let j = y - 1
+    while j > p[P_MIN_Y] {
+        let ty = cached_type(maps, g, k, p, x, j, z, mut m, f, mut t)
+        if ty != WATER || m[M_STOP] != 0 { return n }
+        n = costed(p, x, j, z, ty, cost(f, ty), mut m, mut f, mut t)
+        j -= 1
+    }
+    n
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.tryFindFirstGroundNodeBelow
+priv fn ground_below(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let j = y - 1
+    while j >= p[P_MIN_Y] {
+        if y - j > p[P_FALL] { return blocked(p, x, j, z, mut m, mut f, mut t) }
+        let ty = cached_type(maps, g, k, p, x, j, z, mut m, f, mut t)
+        if m[M_STOP] != 0 { return -1 }
+        if ty != OPEN {
+            let c = cost(f, ty)
+            return if c >= 0.0 { costed(p, x, j, z, ty, c, mut m, mut f, mut t) } else { blocked(p, x, j, z, mut m, mut f, mut t) }
+        }
+        j -= 1
+    }
+    blocked(p, x, y, z, mut m, mut f, mut t)
+}
+
+/// The node a step from the floor at `level` in direction (dx, dz) ends on, -1 for none.
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.findAcceptedNode
+priv fn accepted(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64], x: i32, y: i32, z: i32, up: i32, level: f64, dx: i32, dz: i32, from: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    if m[M_STOP] != 0 { return -1 }
+    let e = entry(p, x, y, z, mut m, mut t)
+    if entry_floor(maps, g, k, top, p, e, x, y, z, mut m, mut t) - level > d[D_JUMP] { return -1 }
+    let ty = entry_type(maps, g, k, p, e, x, y, z, mut m, f, mut t)
+    let c = cost(f, ty)
+    let n: i32 = -1
+    if c >= 0.0 {
+        n = entry_node(e, x, y, z, mut m, mut f, mut t)
+        m[at_node(n) + 3] = ty
+        f[of_node(n) + 4] = greater(f[of_node(n) + 4], c)
+    }
+    if partial(from) && n >= 0 && f[of_node(n) + 4] >= 0.0 && !reaches(maps, g, d, n, mut m) { n = -1 }
+    if ty == WALKABLE { return n }
+    if (n < 0 || f[of_node(n) + 4] < 0.0) && up > 0 && (ty != FENCE || p[P_FENCES] != 0) && ty != UNPASSABLE_RAIL && ty != TRAPDOOR && ty != POWDER_SNOW {
+        return jump_on(maps, g, k, top, p, d, x, y, z, up, level, dx, dz, from, mut m, mut f, mut t)
+    }
+    if ty == WATER && p[P_FLOAT] == 0 { return under_water(maps, g, k, p, x, y, z, n, mut m, mut f, mut t) }
+    if ty == OPEN { return ground_below(maps, g, k, p, x, y, z, mut m, mut f, mut t) }
+    if partial(ty) && n < 0 {
+        n = node(p, x, y, z, mut m, mut f, mut t)
+        m[at_node(n) + 4] = 1
+        m[at_node(n) + 3] = ty
+        f[of_node(n) + 4] = f[DEFAULT + ty.to_u64()]
+    }
+    n
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.tryJumpOn
+priv fn jump_on(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64], x: i32, y: i32, z: i32, up: i32, level: f64, dx: i32, dz: i32, from: i32, mut m: [i32], mut f: [f32], mut t: [i64]) -> i32 {
+    let n = accepted(maps, g, k, top, p, d, x, y + 1, z, up - 1, level, dx, dz, from, mut m, mut f, mut t)
+    if n < 0 || m[M_STOP] != 0 { return -1 }
+    if d[D_WIDE] >= 1.0 { return n }
+    let i = at_node(n)
+    if m[i + 3] != OPEN && m[i + 3] != WALKABLE { return n }
+    let cx = (x - dx).to_f64() + 0.5
+    let cz = (z - dz).to_f64() + 0.5
+    let half = d[D_WIDE] / 2.0
+    let low = floor_level(maps, g, k, top, p, x - dx, y + 1, z - dz, mut m) + 0.001
+    let high = d[D_HIGH] + floor_level(maps, g, k, top, p, m[i], m[i + 1], m[i + 2], mut m) - 0.002
+    let ax = cx - half
+    let az = cz - half
+    let bx = cx + half
+    let bz = cz + half
+    // the game's box takes its corners in either order
+    let b = Bounds { ax: ax, ay: if low < high { low } else { high }, az: az, bx: bx, by: if low < high { high } else { low }, bz: bz }
+    if hits(maps, g, b, mut m) { -1 } else { n }
+}
+
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.isDiagonalValid
+priv fn corner(d: [f64], root: i32, a: i32, b: i32, m: [i32], f: [f32]) -> bool {
+    if a < 0 || b < 0 { return false }
+    let y = m[at_node(root) + 1]
+    let ay = m[at_node(a) + 1]
+    let by = m[at_node(b) + 1]
+    if ay > y || by > y { return false }
+    let at = m[at_node(a) + 3]
+    let bt = m[at_node(b) + 3]
+    if at == WALKABLE_DOOR || bt == WALKABLE_DOOR { return false }
+    let slim = at == FENCE && bt == FENCE && d[D_WIDE] < 0.5
+    (by < y || f[of_node(b) + 4] >= 0.0 || slim) && (ay < y || f[of_node(a) + 4] >= 0.0 || slim)
+}
+
+/// Writes the nodes a step from `n` can reach to `next` and answers how many. Directions go north, east, south, west.
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.getNeighbors
+/// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.isNeighborValid
+priv fn neighbours(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64], n: i32, mut next: [i32; 8], mut m: [i32], mut f: [f32], mut t: [i64]) -> u64 {
+    let x = m[at_node(n)]
+    let y = m[at_node(n) + 1]
+    let z = m[at_node(n) + 2]
+    let above = cached_type(maps, g, k, p, x, y + 1, z, mut m, f, mut t)
+    let here = cached_type(maps, g, k, p, x, y, z, mut m, f, mut t)
+    let up: i32 = 0
+    if cost(f, above) >= 0.0 && here != STICKY_HONEY { up = p[P_STEPS] }
+    let level = floor_level(maps, g, k, top, p, x, y, z, mut m)
+    let xs: [i32; 4] = [0, 1, 0, -1]
+    let zs: [i32; 4] = [-1, 0, 1, 0]
+    let side: [i32; 4] = [-1i32; 4]
+    let count: u64 = 0
+    for i in 0u64..4u64 {
+        let a = accepted(maps, g, k, top, p, d, x + xs[i], y, z + zs[i], up, level, xs[i], zs[i], here, mut m, mut f, mut t)
+        side[i] = a
+        if a >= 0 && m[at_node(a) + 4] == 0 && (f[of_node(a) + 4] >= 0.0 || f[of_node(n) + 4] < 0.0) {
+            next[count] = a
+            count += 1
+        }
+    }
+    for i in 0u64..4u64 {
+        let c = (i + 1) % 4
+        if !corner(d, n, side[i], side[c], m, f) { continue }
+        let a = accepted(maps, g, k, top, p, d, x + xs[i] + xs[c], y, z + zs[i] + zs[c], up, level, xs[i], zs[i], here, mut m, mut f, mut t)
+        if a >= 0 && m[at_node(a) + 4] == 0 && m[at_node(a) + 3] != WALKABLE_DOOR && f[of_node(a) + 4] >= 0.0 {
+            next[count] = a
+            count += 1
+        }
+    }
+    count
+}
+
+// ---- the heap ----
+
+/// @derived net/minecraft/world/level/pathfinder/BinaryHeap.upHeap
+priv fn rise(from: i32, mut m: [i32], f: [f32]) {
+    let i = from
+    let n = m[HEAP + i.to_u64()]
+    let c = f[of_node(n) + 2]
+    while i > 0 {
+        let up = (i - 1) >> 1
+        let o = m[HEAP + up.to_u64()]
+        if !(c < f[of_node(o) + 2]) { break }
+        m[HEAP + i.to_u64()] = o
+        m[at_node(o) + 5] = i
+        i = up
+    }
+    m[HEAP + i.to_u64()] = n
+    m[at_node(n) + 5] = i
+}
+
+/// @derived net/minecraft/world/level/pathfinder/BinaryHeap.downHeap
+priv fn sink(from: i32, mut m: [i32], f: [f32]) {
+    let i = from
+    let n = m[HEAP + i.to_u64()]
+    let c = f[of_node(n) + 2]
+    let size = m[M_HEAP]
+    while true {
+        let l = 1 + (i << 1)
+        let r = l + 1
+        if l >= size { break }
+        let a = m[HEAP + l.to_u64()]
+        let ac = f[of_node(a) + 2]
+        let b: i32 = -1
+        let bc = std.f32.INFINITY
+        if r < size {
+            b = m[HEAP + r.to_u64()]
+            bc = f[of_node(b) + 2]
+        }
+        if ac < bc {
+            if !(ac < c) { break }
+            m[HEAP + i.to_u64()] = a
+            m[at_node(a) + 5] = i
+            i = l
+        } else {
+            if !(bc < c) { break }
+            m[HEAP + i.to_u64()] = b
+            m[at_node(b) + 5] = i
+            i = r
+        }
+    }
+    m[HEAP + i.to_u64()] = n
+    m[at_node(n) + 5] = i
+}
+
+/// @derived net/minecraft/world/level/pathfinder/BinaryHeap.insert
+priv fn push_node(n: i32, mut m: [i32], f: [f32]) {
+    let size = m[M_HEAP]
+    m[HEAP + size.to_u64()] = n
+    m[at_node(n) + 5] = size
+    m[M_HEAP] = size + 1
+    rise(size, mut m, f)
+}
+
+/// @derived net/minecraft/world/level/pathfinder/BinaryHeap.pop
+priv fn pop_node(mut m: [i32], f: [f32]) -> i32 {
+    let n = m[HEAP]
+    let size = m[M_HEAP] - 1
+    m[M_HEAP] = size
+    m[HEAP] = m[HEAP + size.to_u64()]
+    if size > 0 { sink(0, mut m, f) }
+    m[at_node(n) + 5] = -1
+    n
+}
+
+// ---- the search ----
+
+/// @derived net/minecraft/world/level/pathfinder/Node.distanceTo
+priv fn apart(m: [i32], a: i32, x: i32, y: i32, z: i32) -> f32 {
+    let i = at_node(a)
+    let dx: f32 = (x - m[i]).to_f32()
+    let dy: f32 = (y - m[i + 1]).to_f32()
+    let dz: f32 = (z - m[i + 2]).to_f32()
+    (dx * dx + dy * dy + dz * dz).to_f64().sqrt().to_f32()
+}
+
+/// @derived net/minecraft/world/level/pathfinder/PathFinder.getBestH
+/// @derived net/minecraft/world/level/pathfinder/Target.updateBest
+priv fn guess(p: [i32], n: i32, mut m: [i32], mut f: [f32]) -> f32 {
+    let best = std.f32.MAX
+    for i in 0u64..p[P_TARGETS].to_u64() {
+        let at = P_LIST + i * 3
+        let far = apart(m, n, p[at], p[at + 1], p[at + 2])
+        if far < f[GUESS + i] {
+            f[GUESS + i] = far
+            m[FOUND_AT + i * 2] = n
+        }
+        if far < best { best = far }
+    }
+    best
+}
+
+/// The search from the start node, whose type is `start_type`. Answers how many nodes it made plus 2, 1 when the game must search, or minus
+/// one more than the place in the grid of a section whose map is missing. The nodes and each target's best one are left in `m` and `f`.
+/// @derived net/minecraft/world/level/pathfinder/PathFinder.findPath
+/// @derived net/minecraft/world/level/pathfinder/Node.distanceManhattan
+pub fn find_path(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64], start_type: i32, start_cost: f64, mut m: [i32], mut f: [f32], mut t: [i64]) -> i64 {
+    m[M_STOP] = 0
+    m[M_NODES] = 0
+    m[M_HEAP] = 0
+    m[M_TYPED] = 0
+    let targets: u64 = p[P_TARGETS].to_u64()
+    for i in 0u64..targets {
+        f[GUESS + i] = std.f32.MAX
+        m[FOUND_AT + i * 2] = -1
+        m[FOUND_AT + i * 2 + 1] = 0
+    }
+    let range = d[D_RANGE].to_f32()
+    let start = node(p, p[P_START], p[P_START + 1], p[P_START + 2], mut m, mut f, mut t)
+    m[at_node(start) + 3] = start_type
+    f[of_node(start) + 4] = start_cost.to_f32()
+    let h = guess(p, start, mut m, mut f)
+    f[of_node(start) + 1] = h
+    f[of_node(start) + 2] = h
+    push_node(start, mut m, f)
+    let visits: i32 = 0
+    let next: [i32; 8] = [0i32; 8]
+    while m[M_HEAP] > 0 {
+        visits += 1
+        if visits >= p[P_VISITS] { break }
+        let n = pop_node(mut m, f)
+        let i = at_node(n)
+        m[i + 4] = 1
+        let done = false
+        for j in 0u64..targets {
+            let at = P_LIST + j * 3
+            let far = (m[i] - p[at]).abs().to_f32() + (m[i + 1] - p[at + 1]).abs().to_f32() + (m[i + 2] - p[at + 2]).abs().to_f32()
+            if far <= p[P_REACH].to_f32() {
+                m[FOUND_AT + j * 2 + 1] = 1
+                done = true
+            }
+        }
+        if done { break }
+        if apart(m, n, p[P_START], p[P_START + 1], p[P_START + 2]) >= range { continue }
+        let count = neighbours(maps, g, k, top, p, d, n, mut next, mut m, mut f, mut t)
+        if m[M_STOP] != 0 { return m[M_STOP].to_i64() }
+        for j in 0u64..count {
+            let o = next[j]
+            let q = of_node(o)
+            let step = apart(m, n, m[at_node(o)], m[at_node(o) + 1], m[at_node(o) + 2])
+            f[q + 3] = f[of_node(n) + 3] + step
+            let c = f[of_node(n)] + step + f[q + 4]
+            let open = m[at_node(o) + 5] >= 0
+            if f[q + 3] < range && (!open || c < f[q]) {
+                m[at_node(o) + 6] = n
+                f[q] = c
+                f[q + 1] = guess(p, o, mut m, mut f) * 1.5
+                let was = f[q + 2]
+                f[q + 2] = f[q] + f[q + 1]
+                if open {
+                    if f[q + 2] < was { rise(m[at_node(o) + 5], mut m, f) } else { sink(m[at_node(o) + 5], mut m, f) }
+                } else { push_node(o, mut m, f) }
+            }
+        }
+    }
+    m[M_NODES].to_i64() + 2
+}

@@ -78,7 +78,7 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
             p.refuse(simple + ": " + e.getMessage());
             said.append(p.id()).append(" stays stock; ");
         }
-        if (name.equals(ENTITY)) { define(c, "HyperAround$One HyperAround$1 HyperAround", AROUND); changed = true; }
+        if (name.equals(ENTITY)) { define(c, "HyperAround$One HyperAround$1 HyperAround$2 HyperAround", AROUND); changed = true; }
         if (!changed) return new ZipSwap.Result(in, said.toString());
         ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         c.accept(w);
@@ -208,13 +208,13 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
 
     private static void open(MethodNode m) { m.access = m.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC; }
 
-    private static MethodNode copy(MethodNode m, String name) {
+    static MethodNode copy(MethodNode m, String name) {
         MethodNode own = new MethodNode(ACC_PUBLIC | (m.access & ACC_STATIC) | ACC_SYNTHETIC, name, m.desc, null, null);
         m.accept(own);
         return own;
     }
 
-    private static void args(InsnList l, MethodNode m) {
+    static void args(InsnList l, MethodNode m) {
         int at = 0;
         if ((m.access & ACC_STATIC) == 0) l.add(new VarInsnNode(ALOAD, at++));
         for (Type t : Type.getArgumentTypes(m.desc)) { l.add(new VarInsnNode(t.getOpcode(ILOAD), at)); at += t.getSize(); }
@@ -228,7 +228,7 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
     }
 
     /** Puts code before a method's own, which starts at `go` with nothing on the stack. */
-    private static void first(MethodNode m, InsnList l, LabelNode go) {
+    static void first(MethodNode m, InsnList l, LabelNode go) {
         l.add(go);
         AbstractInsnNode next = m.instructions.getFirst();
         while (next != null && next.getOpcode() < 0 && !(next instanceof FrameNode)) next = next.getNext();
@@ -237,7 +237,7 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
     }
 
     /** Defines the classes beside this one as it is initialised, then runs the last one's start, if it has one. */
-    private static void define(ClassNode c, String names, String start) {
+    static void define(ClassNode c, String names, String start) {
         MethodNode init = Hooks.method(c, "<clinit>", "()V");
         if (init == null) {
             init = new MethodNode(ACC_STATIC, "<clinit>", "()V", null, null);

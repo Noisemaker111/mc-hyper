@@ -295,7 +295,9 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     let spec: str = tokens[spec_at].clone()
     let data_at: u64 = spec.find("{") catch { NotFound => spec.len() }
     let block: str = spec[0u64..data_at].clone()
-    let .Some(state) = host.books.pack.blocks.state_written(block) else { return refused("argument.block.id.invalid", [block.clone()]) }
+    // `#n` is a state by number, as a command of a release that numbered its blocks names it.
+    let numbered: Option<u16> = if block.starts_with("#") { parse_state_number(block[1u64..block.len()].clone()) } else { host.books.pack.blocks.state_written(block) }
+    let .Some(state) = numbered else { return refused("argument.block.id.invalid", [block.clone()]) }
     let lo_x: i32 = if at[0u64] < at[3u64] { at[0u64] } else { at[3u64] }
     let lo_y: i32 = if at[1u64] < at[4u64] { at[1u64] } else { at[4u64] }
     let lo_z: i32 = if at[2u64] < at[5u64] { at[2u64] } else { at[5u64] }
@@ -320,6 +322,10 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 let shaped: u16 = shaped_by_neighbors(mut host, pos, state)
                 // What has nothing to hold it is put there all the same.
                 if mc_world.is_air_state(shaped) || mc_world.is_fluid_state(shaped) { shaped = state }
+                // Before 1.13 two chests side by side were one, however they were put there.
+                if host.world_release < NAMED_SINCE && is_pairing_chest(shaped) {
+                    shaped = chest_placement(host, dim, pos, shaped)
+                }
                 // A replaced container takes its contents with it.
                 if old != shaped && block_entity_kind_for_state(old) is .Some(_) { let _ = host.block_entities.remove_at(pos) }
                 let set: bool = put_state(mut host, pos, shaped, SET_CLIENTS)
@@ -337,6 +343,20 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     host.swap_dim(dim)
     if changed == 0i64 { return if fill { refused("commands.fill.failed", []) } else { refused("commands.setblock.failed", []) } }
     if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
+}
+
+priv fn parse_state_number(text: str) -> Option<u16> {
+    let n: u64 = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n.to_u16())
+}
+
+/// @derived net/minecraft/world/level/block/ChestBlock.getStateForPlacement
+priv fn is_pairing_chest(state: u16) -> bool {
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    name == "minecraft:chest" || name == "minecraft:trapped_chest"
 }
 
 /// Gives the block just placed what a `/setblock` or `/fill` wrote in `{...}`.
@@ -410,7 +430,7 @@ pub fn execute_admin_command(
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
 ) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    let (reply, need_vis) = run_command(asker_of(slots, actor_idx_opt, host), raw_cmd, cfg, mut slots, mut host)
+    let (reply, need_vis) = run_old_command(asker_of(slots, actor_idx_opt, host), raw_cmd, cfg, mut slots, mut host)
     // Only a client can word a reply itself; the console is told in English.
     if actor_idx_opt.is_none() { return (reply_in_english(reply), need_vis) }
     (reply, need_vis)

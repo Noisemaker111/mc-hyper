@@ -49,7 +49,7 @@ export function machine(): Machine {
   const cgMax = Number(read(`/sys/fs/cgroup${ownCgroup()}/memory.max`).trim());
   const mem = Number.isFinite(cgMax) && cgMax > 0 ? Math.min(cgMax, totalmem()) : totalmem();
   cached = {
-    id: `${hostname()}-${createHash("sha1").update(mid || hostname()).digest("hex").slice(0, 8)}`,
+    id: `machine-${createHash("sha1").update(mid || hostname()).digest("hex").slice(0, 8)}`,
     host: hostname(), cpu, cores: availableParallelism(), memGb: +(mem / 2 ** 30).toFixed(1), kernel: release(),
     systemd: hasUserSystemd(), container: existsSync("/.dockerenv") || existsSync("/run/.containerenv") || /docker|containerd|kubepods/.test(read("/proc/1/cgroup")),
     bun: Bun.version, job: process.env.MCHYPER_JOB ?? process.env.COMPUTE_JOB_ID ?? null, place: process.env.COMPUTE_PLACE ?? null,

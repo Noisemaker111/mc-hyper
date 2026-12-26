@@ -55,8 +55,7 @@ public class MovementFamily {
 
   static long section(double x, double y, double z) { return SectionPos.asLong((int) Math.floor(x) >> 4, (int) Math.floor(y) >> 4, (int) Math.floor(z) >> 4); }
 
-  /** The game started, and a level over the saved region with no entities in it. */
-  static <T extends Land> T land(Class<T> c, Path region) throws Exception {
+  static void boot() throws Exception {
     // NeoForge's build of the game asks which mods are installed: none
     for (Method m : Class.forName("net.neoforged.fml.loading.LoadingModList").getMethods()) if (m.getName().equals("of")) {
       Object[] none = new Object[m.getParameterCount()];
@@ -65,6 +64,11 @@ public class MovementFamily {
     }
     SharedConstants.tryDetectVersion();
     Bootstrap.bootStrap();
+  }
+
+  /** The game started, and a level over the saved region with no entities in it. */
+  static <T extends Land> T land(Class<T> c, Path region) throws Exception {
+    boot();
     LightingFamily.World w = LightingFamily.load(region);
     T l = TrackingFamily.blank(c);
     l.world = w;
