@@ -1,8 +1,9 @@
 /// Which blocks near a moving box can matter to a collision, read from bit maps of the game's sections.
 namespace dropin
 
-/// Words of one section: five planes of 4,096 bits (not air, larger than its cell, moving piston; whole cube, only the game can say).
-pub const SECTION_WORDS: u64 = 320
+/// Words of one section: seven planes of 4,096 bits (not air, larger than its cell, moving piston; whole cube, only the game
+/// can say; holds a fluid; worries a path beside it).
+pub const SECTION_WORDS: u64 = 448
 
 /// The 16 blocks of a section's row along x, in one plane: block x, y, z is bit
 /// `(y * 16 + z) * 16 + x`, the container's own order. Slot 0 is a section with nothing in it.
@@ -47,6 +48,34 @@ pub fn collide(maps: [u64], q: [i32], mut out: [u64]) -> i64 {
                     out[bit / 64] = out[bit / 64] | (hit << s)
                     if s + w > 64 { out[bit / 64 + 1] = out[bit / 64 + 1] | (hit >> (64 - s)) }
                 }
+            }
+            bit += w
+        }
+    }
+    total
+}
+
+/// Sets bit `(k * h + j) * w + i` of `out` for every block of a `w` x `h` x `d` box that is in `plane`, and answers how many. `at` as in
+/// movement.blood: section x, y, z of the first of 2 x 2 x 2 sections, then their slots (y, z, x order). A box that leaves those traps.
+/// @derived net/minecraft/world/level/chunk/PalettedContainer$Strategy.getIndex
+pub fn in_plane(maps: [u64], at: [i32], plane: u64, x: i32, y: i32, z: i32, w: u64, h: u64, d: u64, mut out: [u64]) -> i64 {
+    let bx: u64 = (x - at[0] * 16).to_u64()
+    let by: u64 = (y - at[1] * 16).to_u64()
+    let bz: u64 = (z - at[2] * 16).to_u64()
+    assert(w <= 16 && bx + w <= 32 && by + h <= 32 && bz + d <= 32)
+    let all: u64 = (1u64 << w) - 1
+    let total: i64 = 0
+    let bit: u64 = 0
+    for k in 0u64..d {
+        for j in 0u64..h {
+            let s: u64 = 3 + (by + j) / 16 * 4 + (bz + k) / 16 * 2
+            let row: u64 = (by + j) % 16 * 16 + (bz + k) % 16
+            let hit = ((plane_row(maps, at[s].to_u64(), plane, row) | (plane_row(maps, at[s + 1].to_u64(), plane, row) << 16)) >> bx) & all
+            if hit != 0 {
+                total += hit.popcount().to_i64()
+                let r: u64 = bit % 64
+                out[bit / 64] = out[bit / 64] | (hit << r)
+                if r + w > 64 { out[bit / 64 + 1] = out[bit / 64 + 1] | (hit >> (64 - r)) }
             }
             bit += w
         }

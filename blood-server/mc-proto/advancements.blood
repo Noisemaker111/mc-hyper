@@ -116,6 +116,7 @@ pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if !changed && slots[si].conn.feats.len() == 0u64 { continue }
         let feats: Vec<Feat> = std.mem.take(mut slots[si].conn.feats)
         if host.advancements.len() == 0u64 { host.advancements = known_advancements() }
+        let earned: bool = false
         for ai in 0u64..host.advancements.len() {
             for ci in 0u64..host.advancements[ai].criteria.len() {
                 let hit: bool = if host.advancements[ai].criteria[ci].trigger == "inventory_changed" {
@@ -123,9 +124,11 @@ pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 } else {
                     met_by(host.advancements[ai].criteria[ci], feats.view_of())
                 }
-                if hit { award(mut slots, si, host, ai, ci) }
+                if hit && award(mut slots, si, host, ai, ci) { earned = true }
             }
         }
+        // Every advancement gives experience, if only none, and what it comes to is told.
+        if earned { slots[si].conn.xp_untold = true }
         slots[si].conn.seen_items = move held
     }
 }
@@ -150,32 +153,32 @@ priv fn met_by(c: Criterion, feats: [Feat]) -> bool {
 }
 
 /// Notes one criterion met; the last one needed finishes the advancement, gives its experience and
-/// tells everybody.
+/// tells everybody. True when it is finished.
 ///
 /// @derived net/minecraft/server/PlayerAdvancements.award
-priv fn award(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, ai: u64, ci: u64) {
+priv fn award(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, ai: u64, ci: u64) -> bool {
     let id: str = host.advancements[ai].id.clone()
     let at: u64 = for i in 0u64..slots[si].conn.progress.len() {
         if slots[si].conn.progress[i].id == id { break i }
     } else { slots[si].conn.progress.len() }
     if at == slots[si].conn.progress.len() { slots[si].conn.progress.push(Progress { id, done: false, met: [] }) }
     let name: str = host.advancements[ai].criteria[ci].name.clone()
-    if slots[si].conn.progress[at].done || has_met(slots[si].conn.progress[at], name) { return }
+    if slots[si].conn.progress[at].done || has_met(slots[si].conn.progress[at], name) { return false }
     slots[si].conn.progress[at].met.push((move name, stamp(host.wall_s)))
     slots[si].conn.progress_unsaved = true
     for g in 0u64..host.advancements[ai].needs.len() {
         let any: bool = for want in host.advancements[ai].needs[g].view_of() {
             if has_met(slots[si].conn.progress[at], want) { break true }
         } else { false }
-        if !any { return }
+        if !any { return false }
     }
     slots[si].conn.progress[at].done = true
-    let experience: i32 = host.advancements[ai].experience
-    if experience > 0 { award_player_xp(mut slots[si].conn, experience) }
+    give_points(mut slots[si].conn, host.advancements[ai].experience)
     if host.advancements[ai].announced && host.rules.is_on("announceAdvancements") {
         let chat = encode_advancement_chat(slots[si].conn.username, host.advancements[ai].title, host.advancements[ai].frame)
         broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat.view_of())
     }
+    true
 }
 
 /// @derived net/minecraft/advancements/AdvancementProgress.getCriterion

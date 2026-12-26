@@ -108,7 +108,13 @@ pub fn chunk_from_anvil_column(col: anvil.ChunkColumn, names: ModBlocks) -> Chun
 /// `blood-anvil`'s zero-DOM streaming decoder.
 pub fn chunk_from_anvil_bytes(raw_nbt: [u8], names: ModBlocks) -> Chunk fails { anvil.NbtError, anvil.ChunkDecodeError } {
     let col = anvil.decode_chunk_1_21_1_bytes(raw_nbt)?
-    chunk_from_anvil_column(col, names)
+    // Before its features grew a chunk is bare ground, or nothing yet: it is made anew.
+    if col.status.contains("structure_") || col.status.ends_with("empty") || col.status.ends_with("biomes") || col.status.ends_with("noise") || col.status.ends_with("surface") || col.status.ends_with("carvers") {
+        fail .MissingField
+    }
+    let chunk = chunk_from_anvil_column(col, names)
+    chunk.unfinished = !col.status.is_empty() && !col.status.ends_with("full")
+    chunk
 }
 
 priv fn make_palette_entry_tag(move name: str) -> anvil.NbtTag {
@@ -117,7 +123,8 @@ priv fn make_palette_entry_tag(move name: str) -> anvil.NbtTag {
     anvil.NbtTag.Compound { compound: move c }
 }
 
-priv fn make_palette_entry_tag_for_state(state_id: u16, names: ModBlocks) -> anvil.NbtTag {
+/// @derived net/minecraft/nbt/NbtUtils.writeBlockState
+pub fn make_palette_entry_tag_for_state(state_id: u16, names: ModBlocks) -> anvil.NbtTag {
     if state_id.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT && names.at(state_id) is .None {
         return make_palette_entry_tag(wire_state_to_block_name_1211(state_id))
     }
@@ -288,7 +295,7 @@ priv fn section_compound_y(sec: anvil.NbtCompound) -> Option<i8> {
 /// The state a palette entry names; `.None` for a block neither the game nor the pack has.
 ///
 /// @derived net/minecraft/nbt/NbtUtils.readBlockState
-priv fn palette_tag_state(tag: anvil.NbtTag, names: ModBlocks) -> Option<u16> {
+pub fn palette_tag_state(tag: anvil.NbtTag, names: ModBlocks) -> Option<u16> {
     let .Compound { compound: c } = tag else { return .None }
     let .Some(nidx) = c.find_index("Name") else { return .None }
     let .String { v: name } = c.entries[nidx].tag else { return .None }
@@ -757,10 +764,10 @@ priv fn float_pair_tag(a: f32, b: f32) -> anvil.NbtTag {
     anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move items) }
 }
 
-/// Shots and orbs, whose own tags say everything: `Health` is not a float on them, if there at all.
+/// Shots, orbs and falling blocks, whose own tags say everything: `Health` is not a float on them, if there at all.
 ///
 /// @derived net/minecraft/world/entity/Entity.addAdditionalSaveData
-priv fn is_shot_or_orb(id: str) -> bool { id == "minecraft:arrow" || id == "minecraft:trident" || id == "minecraft:experience_orb" }
+priv fn is_shot_or_orb(id: str) -> bool { id == "minecraft:falling_block" || id == "minecraft:arrow" || id == "minecraft:trident" || id == "minecraft:experience_orb" }
 
 /// @derived net/minecraft/world/entity/LivingEntity.addAdditionalSaveData
 priv fn has_no_life(id: str) -> bool { !(entity_number(id) is .Some(n) && entity_is(n, "l")) }

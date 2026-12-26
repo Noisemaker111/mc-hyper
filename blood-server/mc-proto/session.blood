@@ -88,6 +88,9 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     conn.y = host.spawn_y
     conn.z = host.spawn_z
     conn.game_mode = cfg.game_mode
+    conn.entity_id = host.mobs.next_entity_id
+    conn.dice = JavaRandom.new(conn.entity_id)
+    host.mobs.next_entity_id += 1
     // From the first moment, so no hit slips past before the join event.
     conn.damage_heard = plugin_watches_damage(host)
     if !host.playerdata_dir.is_empty() {
@@ -143,6 +146,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     sync_container_window(mut conn, 0u8, true, host.books)
     let hp_pkt = encode_set_health(conn.health, conn.food, conn.saturation)
     send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
+    conn.xp_untold = true
 
     // 4. The level's border, clock, spawn and weather
     send_level_info(mut conn, host)
@@ -940,9 +944,7 @@ pub fn dispatch_client_actions(
                 plugin_write_sign(mut host, mut slots, actor_idx, be_idx, pkt.pos, pkt.is_front, pkt.lines.view_of())
                 host.block_entities.entries[be_idx].dirty_save = true
                 host.mark_chunk_dirty_save(pkt.pos.chunk_pos())
-                let sign_nbt = encode_sign_front_nbt(host.block_entities.entries[be_idx].front_lines.view_of())
-                let bed = encode_block_entity_data(pkt.pos, BLOCK_ENTITY_TYPE_SIGN, sign_nbt.view_of())
-                broadcast_to_all_play(mut slots, S2C_BLOCK_ENTITY_DATA, bed.view_of())
+                host.updates.changed.push((DIM_OVERWORLD, pkt.pos))
             },
         }
     }
@@ -1332,7 +1334,7 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
         let _hopper_xfers: u64 = step_hopper_ticks(mut slots, mut host)
         host.swap_dim(dim)
     }
-    step_falling_blocks(mut host)
+    step_falling_blocks(mut slots, mut host)
     step_moving_pieces(mut host)
     // A mob feels what a bottle or a cloud did to it on its own next tick.
     step_mob_effects(mut slots, mut host)
@@ -1376,6 +1378,7 @@ pub fn step_server_tick(
     step_player_speeds(mut slots, mut host)
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_advancements(mut slots, mut host)
+    step_xp(mut slots)
     step_player_looks(mut slots, host.books)
     step_item_drops(mut slots, mut host)
     step_orbs(mut slots, mut host)

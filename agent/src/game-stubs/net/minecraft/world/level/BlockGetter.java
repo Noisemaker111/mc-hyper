@@ -1,4 +1,12 @@
 // Compile-time shape of the game's class; never packed.
 package net.minecraft.world.level;
 
-public interface BlockGetter { default net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos p) { return null; } }
+import net.minecraft.core.BlockPos;
+
+public interface BlockGetter {
+    default net.minecraft.world.level.block.state.BlockState getBlockState(BlockPos p) { return null; }
+    default net.minecraft.world.level.material.FluidState getFluidState(BlockPos p) { return null; }
+    default net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return null; }
+    default int getHeight() { return 0; }
+    default int getMinBuildHeight() { return 0; }
+}
