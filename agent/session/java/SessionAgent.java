@@ -41,6 +41,10 @@ public final class SessionAgent implements ClassFileTransformer {
         {MC + "network/PacketEncoder", "encode(Lio/netty/channel/ChannelHandlerContext;Lnet/minecraft/network/protocol/Packet;Lio/netty/buffer/ByteBuf;)V", null, "sent"},
         {MC + "network/PacketDecoder", "decode(", null, "received"},
     };
+    /** Only for `session.ts part`: every draw from the game's own generators and who asked, and what other threads post to the game. */
+    static final String[] DRAWS = {MC + "world/level/levelgen/LegacyRandomSource", "next(I)I", "drawn", null}, POSTS = {MC + "util/thread/BlockableEventLoop", "tell(", "told", null};
+    static final String[][] ALL = Integer.getInteger("session.trace", 0) > 0 ? append(append(HOOKS, DRAWS), POSTS) : HOOKS;
+    static String[][] append(String[][] all, String[] one) { String[][] r = Arrays.copyOf(all, all.length + 1); r[all.length] = one; return r; }
     static final Set<String> todo = Collections.synchronizedSet(new TreeSet<>());
 
     /** Listed once before the drop-in as "watch": every native method of its bridge gets a counting wrapper, so the harness, not the drop-in, says what Blood ran. */
@@ -89,8 +93,9 @@ public final class SessionAgent implements ClassFileTransformer {
         }
         com.sun.management.ThreadMXBean t = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         String[] ids = IDS.toArray(new String[0]);
+        SessionCore.byName = Boolean.getBoolean("session.large");
         for (String[] f : TIMED) todo.add(f[1] + "." + f[2]);
-        for (String[] h : HOOKS) todo.add(h[0] + "." + h[1]);
+        for (String[] h : ALL) todo.add(h[0] + "." + h[1]);
         SessionCore.meters(ids, t::getCurrentThreadCpuTime);
         SessionCore.cpuOf(t::getThreadCpuTime, ((com.sun.management.OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean())::getProcessCpuTime);
         SessionCore.missing(() -> String.join(", ", todo));
@@ -102,7 +107,7 @@ public final class SessionAgent implements ClassFileTransformer {
         for (String skip : NOT_HASHED) if (name.startsWith(skip)) return null;
         boolean ours = false;
         for (String[] t : TIMED) ours |= t[1].equals(name);
-        for (String[] h : HOOKS) ours |= h[0].equals(name);
+        for (String[] h : ALL) ours |= h[0].equals(name);
         try {
             ClassReader r = new ClassReader(bytes);
             ClassWriter w = new ClassWriter(r, ours ? ClassWriter.COMPUTE_MAXS : 0);
@@ -123,6 +128,12 @@ public final class SessionAgent implements ClassFileTransformer {
 
     /** These time real waits (sockets, log files), so they keep the real clock. */
     static final String[] REAL_CLOCK = {"io/netty/", "org/apache/", "com/google/", "com/electronwill/", "it/unimi/"};
+
+    /** Mods' own thread pools that read or change the game (of the 40 the 218 mods make, the rest are screens, downloads and files): their work queues with the game's own. */
+    static final Set<String> OWN_POOLS = Set.of(
+        "org/cyclops/integrateddynamics/core/network/IngredientObserver", "org/cyclops/cyclopscore/ingredient/collection/IngredientMapMultiClassified", "org/cyclops/cyclopscore/ingredient/collection/IngredientCollectionMultiClassified",
+        "appeng/me/service/CraftingService", "net/mehvahdjukaar/supplementaries/common/block/tiles/BlockGeneratorBlockTile", "com/telepathicgrunt/the_bumblezone/utils/ThreadExecutor",
+        "com/finndog/moogs_structures/utils/AsyncLocator", "com/github/jarva/arsadditions/server/util/AsyncLocator", "com/telepathicgrunt/repurposedstructures/utils/AsyncLocator");
 
     /** Repeatable identity hashes and clocks: classes that would inherit Object.hashCode count their objects, and System.identityHashCode asks them. */
     static final class Hashed extends ClassVisitor {
@@ -157,8 +168,18 @@ public final class SessionAgent implements ClassFileTransformer {
                         o = CORE;
                         n = n.equals("nanoTime") ? "wallNanos" : "wallMillis";
                     }
+                    else if (o.equals("java/util/concurrent/ThreadLocalRandom") && !library && n.equals("current")) { changed = true; o = CORE; n = "local"; }
                     else if (root && op == Opcodes.INVOKESPECIAL && o.equals("java/lang/Object") && n.equals("hashCode")) { op = Opcodes.INVOKEVIRTUAL; o = owner; n = FIELD; }
+                    if (o.equals("java/util/Timer") && n.equals("scheduleAtFixedRate") && owner.equals("hellfirepvp/observerlib/common/data/WorldCacheIOThread")) {
+                        changed = true;
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, CORE, "never", "(Ljava/util/Timer;Ljava/util/TimerTask;JJ)V", false);
+                        return;
+                    }
                     super.visitMethodInsn(op, o, n, d, itf);
+                    if (o.equals("java/util/concurrent/Executors") && d.endsWith(")Ljava/util/concurrent/ExecutorService;") && OWN_POOLS.contains(owner)) {
+                        changed = true;
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, CORE, "wrap", "(Ljava/util/concurrent/ExecutorService;)Ljava/util/concurrent/ExecutorService;", false);
+                    }
                 }
             };
         }
@@ -203,7 +224,7 @@ public final class SessionAgent implements ClassFileTransformer {
                 todo.remove(owner + "." + TIMED[i][2]);
                 v = new Timed(v, access, name, desc, IDS.indexOf(TIMED[i][0]));
             }
-            for (String[] h : HOOKS) if (h[0].equals(owner) && fits(h[1], name + desc)) {
+            for (String[] h : ALL) if (h[0].equals(owner) && fits(h[1], name + desc)) {
                 todo.remove(owner + "." + h[1]);
                 v = new Hook(v, access, name, desc, h[2], h[3]);
             }
@@ -229,6 +250,8 @@ public final class SessionAgent implements ClassFileTransformer {
             switch (in) {
                 case "load": case "begin": core(in, "()V"); break;
                 case "boundary": loadThis(); core("boundary", "(Ljava/lang/Object;)V"); break;
+                case "told": loadArg(0); core("told", "(Ljava/lang/Object;)V"); break;
+                case "drawn": loadThis(); core("drawn", "(Ljava/lang/Object;)V"); break;
                 case "wait": push(true); core("waiting", "(Z)V"); break;
                 case "end": core("end", "()V"); break;
                 default: { // a replaced clock or seed: the game's own before the session
