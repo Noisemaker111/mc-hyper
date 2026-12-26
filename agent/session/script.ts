@@ -268,15 +268,16 @@ function machines([bot]: Bot[], step: number): "stop" | void {
 }
 
 /** Where the living things a player was told of are, as their client knows it. */
-const SEEN = new WeakMap<Bot, Map<number, [number, number, number]>>();
+const SEEN = new WeakMap<Bot, Map<number, [number, number, number]>>(), ALIVE = new WeakMap<Bot, Set<number>>(); // only what lives has attributes: a stroke at an item or an arrow gets a player thrown out
 function watch(bot: Bot) {
-  const seen = new Map<number, [number, number, number]>();
-  SEEN.set(bot, seen);
+  const seen = new Map<number, [number, number, number]>(), alive = new Set<number>();
+  SEEN.set(bot, seen); ALIVE.set(bot, alive);
   bot.o.onPlay = (name, b) => {
     const r = new Reader(b);
     if (name === "spawn_entity") { const id = r.varInt(); r.bytes(16); r.varInt(); seen.set(id, [r.f64(), r.f64(), r.f64()]); }
     else if (name === "entity_teleport") { const id = r.varInt(); if (seen.has(id)) seen.set(id, [r.f64(), r.f64(), r.f64()]); }
     else if (name === "rel_entity_move" || name === "entity_move_look") { const at = seen.get(r.varInt()); if (at) for (let i = 0; i < 3; i++) at[i] += b.readInt16BE(r.off + i * 2) / 4096; }
+    else if (name === "entity_update_attributes") alive.add(r.varInt());
     else if (name === "entity_destroy") for (let n = r.varInt(); n > 0; n--) seen.delete(r.varInt());
   };
 }
@@ -308,17 +309,17 @@ function farm(bots: Bot[], step: number): "stop" | void {
     command(`tp ${b.o.name} ${i ? right - 6 : left + 6}.5 ${G} 11.0`);
   }
   // Up and down the trench, each their own half, a stroke at the nearest creature in reach whenever the sword is ready.
-  if (step >= 20 && step < 420) for (const [i, b] of bots.entries()) {
+  if (step >= 20 && step < 300) for (const [i, b] of bots.entries()) {
     const half = (right - left) / 2 - 8, t = ((step - 20) * 0.2) % (2 * half), along = t < half ? t : 2 * half - t;
     b.moveTo(i ? right - 6.5 - along : left + 6.5 + along, G, 11, 180);
     if ((step + i * 6) % 13) continue;
-    const near = [...SEEN.get(b)!].map(([id, [x, y, z]]) => [id, Math.hypot(x - b.x, y + 0.5 - (b.y + 1.6), z - b.z)] as const).filter(([, d]) => d < 3).sort((p, q) => p[1] - q[1] || p[0] - q[0])[0];
+    const near = [...SEEN.get(b)!].filter(([id]) => ALIVE.get(b)!.has(id)).map(([id, [x, y, z]]) => [id, Math.hypot(x - b.x, y + 0.5 - (b.y + 1.6), z - b.z)] as const).filter(([, d]) => d < 3).sort((p, q) => p[1] - q[1] || p[0] - q[0])[0];
     if (near) b.send("use_entity", new Writer().varInt(near[0]).varInt(1).bool(false));
     b.send("arm_animation", new Writer().varInt(0));
   }
-  if (step === 220) command("save-all");
-  if (step === 422) { for (let x = left + 2; x < right; x += 5) command(`data get block ${x} ${G - 2} 10 Items`); for (const b of bots) command(`experience query ${b.o.name} points`); command("execute if entity @e[type=!minecraft:item,type=!minecraft:player]"); }
-  if (step === 428) return "stop";
+  if (step === 160) command("save-all");
+  if (step === 302) { for (let x = left + 2; x < right; x += 5) command(`data get block ${x} ${G - 2} 10 Items`); for (const b of bots) command(`experience query ${b.o.name} points`); command("execute if entity @e[type=!minecraft:item,type=!minecraft:player]"); }
+  if (step === 308) return "stop";
 }
 
 /** Four players who each explore new land of their own, far apart: four fronts of terrain, structures and light at once, then two of them meet on a third's land. */
