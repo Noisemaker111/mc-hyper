@@ -297,6 +297,9 @@ priv fn speed_after(host: WorldHost, mi: u64, hit: MobHit) -> [f64; 3] {
 /// The flash, the knockback and, when the mob dies, its drops and the killer's experience (the caller's
 /// business when `own_loot` is false). Whether it died.
 ///
+/// @derived net/minecraft/world/entity/LivingEntity.PLAYER_HURT_EXPERIENCE_TIME
+priv const HURT_BY_PLAYER_TICKS: i64 = 100i64
+
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
 pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> bool {
     let target_eid: i32 = hit.target_eid
@@ -315,6 +318,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         return false
     }
     host.entities_dirty = true
+    // Stock remembers who hurt it: a death soon after is that player's, even by /kill or a fall.
+    if killer is .Some(_) { host.mech.struck.insert(target_eid, host.world_age + HURT_BY_PLAYER_TICKS) }
     let mv_struck = host.mobs.mobs.view_of_mut()
     mv_struck.in_love[mi] = 0u16
     if !glancing { mv_struck.panic[mi] = if scares(hit.source) { PANIC_TICKS } else { 0u8 } }
@@ -328,6 +333,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if hit.cause_eid != 0 && mv_hit.engaged[mi] == 0u8 { mv_hit.engaged[mi] = mc_tick.MOB_TARGETING }
 
     if killed {
+        let by_player: bool = (host.mech.struck.remove(target_eid) ?? 0i64) > host.world_age
         let _ = host.mech.villagers.remove(target_eid)
         mob_falls(mut slots, target_eid)
         if killer is .Some(who) { did(mut slots[who].conn, "player_killed_entity", mc_tick.mob_kind_name(mob_kind)) }
@@ -338,12 +344,12 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         }
         if !own_loot { return true }
         let weapon: ItemStack = weapon_of(slots.view_of(), killer)
-        for st in mob_loot(mut host, mi, hit, weapon, killer is .Some(_)).view_of() {
+        for st in mob_loot(mut host, mi, hit, weapon, by_player).view_of() {
             if st.is_empty() { continue }
             host.drops.spawn_stack(mut host.mobs.next_entity_id, st, mx, my, mz)
             broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
         }
-        if killer is .Some(_) && host.rules.is_on("doMobLoot") {
+        if by_player && host.rules.is_on("doMobLoot") {
             let worth: i32 = mob_worth(mut host, mi)
             award_orbs(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, mx, my, mz, worth)
         }
