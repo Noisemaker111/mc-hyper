@@ -301,7 +301,7 @@ function derive(round: string) {
     // Before 1.17 a client's world starts at 0 and Refract shows it 1.21.1's from -64 up.
     if (!plain) return { input: input(all[0], v), steps: own };
     const as = saidAs(all[0], home[0][s]);
-    return { input: input(as.lines, v, v.protocol < 755 ? 64 : 0), steps: both(own, steps(home.map((t) => t[s]), version(HOME))).filter((e) => as.steps.has(e.name)) };
+    return { input: input(as.lines, v, v.protocol < 755 ? 64 : 0), steps: both(own, steps(home.map((t) => t[s]), version(HOME)), as.steps).filter((e) => as.steps.has(e.name)) };
   });
   const from = join(traces, source), raw = readdirSync(from).filter((n) => n.endsWith(".gz")).sort().map((n): [string, string] => [n, createHash("sha256").update(readFileSync(join(from, n))).digest("hex")]);
   save(`wide-${round}`, { takes: takes.length, raw, sessions, learned } satisfies WideRecorded);
