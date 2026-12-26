@@ -332,7 +332,14 @@ async function main() {
   const [server, trunk, stock] = await Promise.all([
     phase("building this commit's server", () => (named.length && !against ? buildHere() : build(ROOT, own, CANDIDATES))),
     differs && phase("building trunk's server", () => build(theirs, own, TRUNK)), phase("fetching Mojang's server", stockFolder)]);
-  const from = worlds(own), all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
+  const from = worlds(own);
+  let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
+  // Late among all the others may be this machine; late by itself is the server, and counts.
+  const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
+  if (record && late.length) {
+    const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], 6)); return out; });
+    all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
+  }
   const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
   // A server that plays nothing here has no score here: it is this machine, or it does not start.
   if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);
@@ -356,8 +363,6 @@ async function main() {
   if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
   else say(`${product}: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match${named.length ? " (a quick check of a part, not the score)" : ""}`);
   if (record) {
-    const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
-    if (late.length) throw new Error(`not written down: this machine was too busy for ${late.join(" ")}`);
     publish({ matched: shown.filter((r) => r.matched).length, total: shown.length, families, 
       // The commit that last changed the server, the driver that plays it the recordings aside, and the recordings.
       revision: spawnSync("git", ["log", "-1", "--abbrev=9", "--format=%h", "--", "blood-*", "workspace.blood", "package.lock", `:!${DRIVER}`], { cwd: ROOT, encoding: "utf8" }).stdout.trim(), pack: sha(...readdirSync(PACK).sort().flatMap((f) => [f, readFileSync(join(PACK, f))])).slice(0, 8),
