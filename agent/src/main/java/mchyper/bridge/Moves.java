@@ -19,6 +19,8 @@ public final class Moves {
 
     /** A mod answers for block shapes too: the game is asked again, for this mover, about every cube Blood used and one block it took for empty. */
     public static volatile boolean asks;
+    /** Every hook that answers for block shapes was read: none looks at where a block is, only at the mover, the block, what is above it and its height. */
+    public static volatile boolean once;
     /** A mod's hook lets players through blocks: their steps are the game's. */
     public static volatile boolean players;
 
