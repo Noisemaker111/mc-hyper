@@ -191,6 +191,9 @@ public class EntityData {
                     for (var e : code(m)) {
                         if (e instanceof ConstantInstruction k && k.constantValue() instanceof ClassDesc d) made = d.descriptorString().replaceAll("^L|;$", "");
                         else if (e instanceof ConstantInstruction k && k.constantValue() instanceof String s) name = name == null ? s : name;
+                        // The minecarts are named by what they carry: `addMapping(EntityMinecartChest.class, Type.CHEST.getName(), 43)`.
+                        else if (e instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC && made != null && name == null) name = lastWord(f);
+                        else if (e instanceof InvokeInstruction i && made != null && i.opcode() == Opcode.INVOKEVIRTUAL) continue;
                         else if (e instanceof InvokeInstruction i) {
                             if (i.type().stringValue().contains("Ljava/lang/Class;") && i.type().stringValue().contains("Ljava/lang/String;") && made != null && name != null && (root != null ? under(made, root) : entity(made, literal))) found.putIfAbsent(name, made);
                             made = name = null;
@@ -253,6 +256,17 @@ public class EntityData {
     static boolean entity(String c, Map<String, TreeMap<Integer, String>> literal) {
         for (; classes.containsKey(c); c = above(classes.get(c))) if (literal.getOrDefault(c, new TreeMap<>()).containsKey(0)) return true;
         return false;
+    }
+
+    /** The last text an enum's constant is made with. */
+    static String lastWord(FieldInstruction of) {
+        var c = classes.get(of.owner().asInternalName());
+        String word = null;
+        if (c != null) for (var e : method(c, "<clinit>").map(EntityData::code).orElse(List.of())) {
+            if (e instanceof ConstantInstruction k && k.constantValue() instanceof String s) word = s;
+            else if (e instanceof FieldInstruction f && f.opcode() == Opcode.PUTSTATIC && f.name().equalsString(of.name().stringValue())) return word;
+        }
+        return null;
     }
 
     /** The class a factory method of the entity types makes. */

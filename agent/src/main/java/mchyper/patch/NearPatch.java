@@ -93,7 +93,7 @@ public final class NearPatch extends FamilyPatch implements Opcodes {
         l.add(new VarInsnNode(LLOAD, 1));
         l.add(new MethodInsnNode(INVOKESTATIC, BRIDGE, "gone", "(" + OBJ + "J)V", false));
         gone.instructions.insert(l);
-        AroundPatch.define(c, "HyperNear$Seat HyperNear$Mask HyperNear", null);
+        AroundPatch.define(c, "HyperKinds HyperNear", null);
         return "a search for the entities in a box is one Blood call; shadow-verified at run time";
     }
 

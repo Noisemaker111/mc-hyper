@@ -63,12 +63,13 @@ public final class Around {
     /** Run by a patched class's initialiser: defines the class beside it; where that fails its parts stay stock. */
     public static void define(java.lang.invoke.MethodHandles.Lookup in, String names) {
         String[] n = names.split(" ");
-        String why = GameClasses.define(in, n);
+        String why = GameClasses.all(in, n);
         if (why == null) return;
         if (n[n.length - 1].equals("HyperShapes")) OVERLAP.refuse(why);
         else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
         else if (n[n.length - 1].equals("HyperPath")) SEARCH.refuse(why);
         else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperFlee")) Nears.FLEE.refuse(why);
         else if (n[n.length - 1].equals("HyperMind")) Minds.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);

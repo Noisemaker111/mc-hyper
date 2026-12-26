@@ -1,7 +1,6 @@
 /// Vanilla Minecraft 1.21.1 Ender Dragon Boss Fight (`DIM1` / `minecraft:the_end`):
 /// - Purple `BossEventS2C (0x0A)` boss bar synchronized to all players in The End
-/// - 10 End Crystals (`ENTITY_TYPE_END_CRYSTAL = 30`) spawned atop the real `blood-worldgen`
-///   Phase 3 `EndNoiseRouter` obsidian pillars with active `SetEntityData (0x58)` healing beams
+/// - 10 End Crystals (`ENTITY_TYPE_END_CRYSTAL = 30`) atop the world's own obsidian pillars with active `SetEntityData (0x58)` healing beams
 /// - Destroying crystals cancels healing and deals 10.0 feedback damage to the Ender Dragon
 /// - Circling & Perching flight AI (`TeleportEntity 0x70` + `RotateHead 0x48`)
 /// - Dragon defeat (`HP 200 -> 0`): massive 12,000 XP drop (`AddExperienceOrb 0x02` +
@@ -57,6 +56,8 @@ pub struct EndBossState {
     pub healing_crystal_idx: i32
     pub heal_timer: u8
     pub move_broadcast_tick: u8
+    /// The height of the way out: of its rim, and of the portal in it.
+    pub portal_y: i32
     pub portal_activated: bool
     pub egg_placed: bool
     pub dragon_kills_total: u64
@@ -91,6 +92,7 @@ pub fn EndBossState.new() -> EndBossState {
         healing_crystal_idx: -1,
         heal_timer: 0u8,
         move_broadcast_tick: 0u8,
+        portal_y: 0,
         portal_activated: false,
         egg_placed: false,
         dragon_kills_total: 0u64,
@@ -146,59 +148,106 @@ priv fn ensure_central_end_fountain_chunks(mut host: WorldHost) needs { std.sys.
     let _ = host.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: -1, z: -1 })
 }
 
-/// Initializes the Ender Dragon boss fight in `DIM1` upon first player entry:
-/// - Checks whether `minecraft:dragon_egg` (`7416`) already stands on the fountain's spire from a
-///   persisted `DIM1/region/*.mca` save (if so, keeps the dragon defeated and portal open!).
-/// - Otherwise spawns the Ender Dragon (200 HP) + 10 End Crystals atop the exact `blood-worldgen`
-///   Phase 3 `EndNoiseRouter` obsidian pillars and keeps the central exit portal inactive until defeat.
+/// The height of the way out that is already there: its pillar is the only bedrock over the middle of the End.
+///
+/// @derived net/minecraft/world/level/dimension/end/EndDragonFight.findExitPortal
+priv fn find_exit_portal(host: WorldHost) -> Option<i32> {
+    for down in 0i32..=255i32 {
+        let y: i32 = 255 - down
+        if get_block_dim_or(host, DIM_END, mc_world.BlockPos { x: 0, y, z: 0 }, mc_world.AIR_STATE) == mc_world.BEDROCK_1211_STATE { return .Some(y - 3) }
+    }
+    .None
+}
+
+/// Builds the way out at `y`, open or not, and says what it put where.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/EndPodiumFeature.place
+priv fn place_exit_portal(mut host: WorldHost, y: i32, open: bool) -> Vec<(mc_world.BlockPos, u16)> {
+    let torch: u16 = worldgen.block_default_state_1211("minecraft:wall_torch") ?? mc_world.AIR_STATE
+    let put: Vec<(mc_world.BlockPos, u16)> = []
+    for up in -1i32..=3i32 {
+        for dx in -3i32..=3i32 {
+            for dz in -3i32..=3i32 {
+                let far: i32 = dx * dx + dz * dz + up * up
+                if far > 12 { continue }
+                let inner: bool = far <= 6
+                let state: u16 = if dx == 0 && dz == 0 {
+                    mc_world.BEDROCK_1211_STATE
+                } else if up == 2 && dx * dx + dz * dz == 1 {
+                    // North, south, west, east, as its states go.
+                    torch + (if dz == -1 { 0u16 } else if dz == 1 { 1u16 } else if dx == -1 { 2u16 } else { 3u16 })
+                } else if up < 0 {
+                    if inner { mc_world.BEDROCK_1211_STATE } else { mc_world.END_STONE_1211_STATE }
+                } else if up > 0 {
+                    mc_world.AIR_STATE
+                } else if !inner {
+                    mc_world.BEDROCK_1211_STATE
+                } else if open {
+                    mc_world.END_PORTAL_STATE
+                } else {
+                    mc_world.AIR_STATE
+                }
+                let at = mc_world.BlockPos { x: dx, y: y + up, z: dz }
+                if get_block_dim_or(host, DIM_END, at, state) == state { continue }
+                set_block_dim_best_effort(mut host, DIM_END, at, state)
+                put.push((at, state))
+            }
+        }
+    }
+    put
+}
+
+/// The places of the crystals broken so far that stood in a chunk.
+///
+/// @derived net/minecraft/world/entity/boss/enderdragon/EndCrystal.hurt
+fn EndBossState.broken_crystals(b: EndBossState, cp: mc_world.ChunkPos) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = []
+    for c in b.crystals.view_of() { if !c.alive && entity_chunk(c.x, c.z) == cp { out.push((c.x, c.y, c.z)) } }
+    out
+}
+
+/// Begins the dragon fight when somebody first comes to the End. Where the way out is open, or the egg stands
+/// on it, the dragon was killed before. Else there is a dragon, a crystal on each pillar, and a way out that is shut.
+///
+/// @derived net/minecraft/world/level/dimension/end/EndDragonFight.scanState
+/// @derived net/minecraft/world/level/dimension/end/EndDragonFight.spawnExitPortal
 pub fn ensure_end_dragon_fight_initialized(mut host: WorldHost) needs { std.sys.Fs } {
     if host.end_boss.initialized {
         return
     }
     ensure_central_end_fountain_chunks(mut host)
 
-    // net/minecraft/world/level/levelgen/feature/EndPodiumFeature.place: the fountain stands on the
-    // island surface; net/minecraft/world/level/dimension/end/EndDragonFight.setDragonKilled puts the egg on top.
-    let fy: i32 = host.end_gen.router.fountain_y
-    let egg_pos = mc_world.BlockPos { x: 0, y: fy + 4i32, z: 0 }
-    let existing_egg_opt: Option<u16> = try host.get_block_in_dim(DIM_END, egg_pos)
-    let existing_egg: u16 = existing_egg_opt ?? mc_world.AIR_STATE
-    if existing_egg == mc_world.DRAGON_EGG_STATE {
-        host.end_boss.initialized = true
-        host.end_boss.defeated = true
-        host.end_boss.dragon_alive = false
-        host.end_boss.hp = 0.0f32
-        host.end_boss.phase = DragonPhase.Defeated
-        host.end_boss.portal_activated = true
-        host.end_boss.egg_placed = true
-        return
-    }
-
-    // Clear pre-stamped exit portal interior cells while the Ender Dragon is still alive
-    for dx in -3i32..=3i32 {
-        for dz in -3i32..=3i32 {
-            let d2: i32 = dx * dx + dz * dz
-            if d2 >= 1 && d2 <= 5 {
-                let p = mc_world.BlockPos { x: dx, y: fy, z: dz }
-                if (try host.get_block_in_dim(DIM_END, p)) is .Ok(st) && st == mc_world.END_PORTAL_STATE {
-                    set_block_dim_best_effort(mut host, DIM_END, p, mc_world.AIR_STATE)
-                }
-            }
+    if find_exit_portal(host) is .Some(y) {
+        host.end_boss.portal_y = y
+        let open: bool = get_block_dim_or(host, DIM_END, mc_world.BlockPos { x: 1, y, z: 0 }, mc_world.AIR_STATE) == mc_world.END_PORTAL_STATE
+        let egg: bool = get_block_dim_or(host, DIM_END, mc_world.BlockPos { x: 0, y: y + 4, z: 0 }, mc_world.AIR_STATE) == mc_world.DRAGON_EGG_STATE
+        if open || egg {
+            host.end_boss.initialized = true
+            host.end_boss.defeated = true
+            host.end_boss.dragon_alive = false
+            host.end_boss.hp = 0.0f32
+            host.end_boss.phase = DragonPhase.Defeated
+            host.end_boss.portal_activated = true
+            host.end_boss.egg_placed = true
+            return
         }
+    } else {
+        // It stands in the highest block of the island's middle.
+        let y: i32 = 255
+        while y > 0 && mc_world.is_passable_state(get_block_dim_or(host, DIM_END, mc_world.BlockPos { x: 0, y, z: 0 }, mc_world.AIR_STATE)) { y -= 1 }
+        host.end_boss.portal_y = y
+        let _ = place_exit_portal(mut host, y, false)
     }
 
-    // Spawn 10 End Crystals directly atop the real `blood-worldgen` obsidian pillar tops
     host.end_boss.crystals.clear()
-    for k in 0u64..10u64 {
-        let px: i32 = host.end_gen.router.pillar_x[k]
-        let pz: i32 = host.end_gen.router.pillar_z[k]
-        let ph: i32 = host.end_gen.router.pillar_height[k]
+    let spikes = overworld.spikes_of(host.end_gen.seed)
+    for k in 0u64..spikes.len() {
         host.end_boss.crystals.push(EndCrystalState {
             entity_id: END_CRYSTAL_ENTITY_ID_BASE + k.to_i32(),
             pillar_idx: k.to_u8(),
-            x: px.to_f64() + 0.5,
-            y: (ph + 1i32).to_f64(),
-            z: pz.to_f64() + 0.5,
+            x: spikes[k].x.to_f64() + 0.5,
+            y: (spikes[k].height + 1i32).to_f64(),
+            z: spikes[k].z.to_f64() + 0.5,
             alive: true,
             healing: false,
         })
@@ -298,51 +347,20 @@ pub fn remove_end_boss_from_player(mut conn: ConnState, host: WorldHost) {
     }
 }
 
-/// Activates the central End Exit Portal on the island surface (filling all 12 portal blocks with
-/// `END_PORTAL_STATE = 7406`) and places the iconic `DRAGON_EGG_STATE (7416)` atop the central
-/// bedrock spire, broadcasting `BlockUpdate` and marking `DIM1` chunks dirty for `.mca` save.
+/// Opens the way out and puts the dragon's egg on its pillar, for everybody there to see.
+///
+/// @derived net/minecraft/world/level/dimension/end/EndDragonFight.setDragonKilled
 pub fn activate_end_exit_portal_and_egg(
     mut slots: Vec<SessionSlot>,
     mut host: WorldHost,
 ) needs { std.sys.Fs } {
     ensure_central_end_fountain_chunks(mut host)
-
-    // Ensure the central bedrock fountain base, rim, and four-block spire (net/minecraft/world/level/levelgen/feature/EndPodiumFeature.place)
-    let fy: i32 = host.end_gen.router.fountain_y
-    for dx in -3i32..=3i32 {
-        for dz in -3i32..=3i32 {
-            let d2: i32 = dx * dx + dz * dz
-            if d2 > 10 { continue }
-            let base_p = mc_world.BlockPos { x: dx, y: fy - 1i32, z: dz }
-            if (try host.set_block_in_dim(DIM_END, base_p, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
-                broadcast_block_update_in_dim(mut slots, DIM_END, base_p, mc_world.BEDROCK_1211_STATE)
-            }
-            if dx == 0 && dz == 0 {
-                for wy in fy..=fy + 3i32 {
-                    let sp = mc_world.BlockPos { x: 0, y: wy, z: 0 }
-                    if (try host.set_block_in_dim(DIM_END, sp, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
-                        broadcast_block_update_in_dim(mut slots, DIM_END, sp, mc_world.BEDROCK_1211_STATE)
-                    }
-                }
-            } else if d2 <= 5 {
-                let pp = mc_world.BlockPos { x: dx, y: fy, z: dz }
-                if (try host.set_block_in_dim(DIM_END, pp, mc_world.END_PORTAL_STATE)) is .Ok(_) {
-                    broadcast_block_update_in_dim(mut slots, DIM_END, pp, mc_world.END_PORTAL_STATE)
-                }
-            } else {
-                let rp = mc_world.BlockPos { x: dx, y: fy, z: dz }
-                if (try host.set_block_in_dim(DIM_END, rp, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
-                    broadcast_block_update_in_dim(mut slots, DIM_END, rp, mc_world.BEDROCK_1211_STATE)
-                }
-            }
-        }
-    }
-
-    // Place the iconic Dragon Egg atop the central bedrock spire at (0, 67, 0)
-    let egg_pos = mc_world.BlockPos { x: 0, y: fy + 4i32, z: 0 }
-    if (try host.set_block_in_dim(DIM_END, egg_pos, mc_world.DRAGON_EGG_STATE)) is .Ok(_) {
-        broadcast_block_update_in_dim(mut slots, DIM_END, egg_pos, mc_world.DRAGON_EGG_STATE)
-    }
+    let y: i32 = host.end_boss.portal_y
+    let put = place_exit_portal(mut host, y, true)
+    let egg = mc_world.BlockPos { x: 0, y: y + 4, z: 0 }
+    set_block_dim_best_effort(mut host, DIM_END, egg, mc_world.DRAGON_EGG_STATE)
+    put.push((egg, mc_world.DRAGON_EGG_STATE))
+    for (at, state) in put.view_of() { broadcast_block_update_in_dim(mut slots, DIM_END, at, state) }
 
     host.end_boss.portal_activated = true
     host.end_boss.egg_placed = true
@@ -420,11 +438,7 @@ priv fn apply_dragon_damage(
             }
         }
 
-        // Activate central exit portal & place Dragon Egg at (0, 67, 0)
         activate_end_exit_portal_and_egg(mut slots, mut host)
-
-        let victory = encode_system_chat("Ender Dragon defeated! Awarded ${ENDER_DRAGON_DEFEAT_XP} XP, activated exit portal, and spawned Dragon Egg at (0, 67, 0).")
-        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, victory.view_of())
     }
 }
 
@@ -545,9 +559,9 @@ pub fn step_end_dragon_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             }
         },
         DragonPhase.Perching => {
-            // Smoothly descend & hover at central exit fountain perch (0.5, 67.5, 0.5)
+            // Smoothly descend & hover over the pillar of the way out
             host.end_boss.x = host.end_boss.x + (0.5 - host.end_boss.x) * 0.25
-            host.end_boss.y = host.end_boss.y + (67.5 - host.end_boss.y) * 0.25
+            host.end_boss.y = host.end_boss.y + (host.end_boss.portal_y.to_f64() + 4.5 - host.end_boss.y) * 0.25
             host.end_boss.z = host.end_boss.z + (0.5 - host.end_boss.z) * 0.25
             host.end_boss.yaw += 3.0f32
             if host.end_boss.phase_ticks >= 100u32 {

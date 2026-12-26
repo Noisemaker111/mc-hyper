@@ -124,6 +124,36 @@ priv fn watched_18(mut d: Doc, root: u32) -> bool {
     some
 }
 
+/// Before 1.17 one packet told of a fight's start, its end and a death; 1.8's server never sent it.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerCombatKillPacket
+priv fn combat_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) {
+    if t.proto == P_1_8 {
+        s.drop_packet(name)
+        return
+    }
+    d.set_int(root, "event", match name { "enter_combat_event" => 0, "end_combat_event" => 1, _ => 2 })
+    // The newer packets no longer name the killer.
+    d.set_int(root, "entityId", -1)
+    emit(t.client, mut s, true, "play", "combat_event", d, root)
+    s.translated += 1
+}
+
+/// The entity event a blow was shown by, which told what had hurt.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn hurt_event(proto: i32, damage: str) -> i64 {
+    if proto == P_1_8 { return 2 }
+    match damage.replace("minecraft:", "") {
+        "thorns" => 33,
+        "drown" => 36,
+        "in_fire" | "on_fire" | "campfire" | "lava" | "hot_floor" | "fireball" | "unattributed_fireball" => 37,
+        "sweet_berry_bush" if proto >= P_1_14 => 44,
+        "freeze" if proto >= P_1_17 => 57,
+        _ => 2,
+    }
+}
+
 /// The attributes 1.21 added, which later releases name without the kind of thing that has them.
 priv const BARE_ATTRIBUTES: str = " burning_time explosion_knockback_resistance mining_efficiency movement_efficiency oxygen_bonus sneaking_speed submerged_mining_speed sweeping_damage_ratio water_movement_efficiency "
 
@@ -559,13 +589,17 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
             if d.n[i].s == "death.attack.genericKill" { d.n[i].s = "death.attack.outOfWorld" }
         }
     }
+    if t.proto < P_1_17 && name.ends_with("_combat_event") {
+        combat_down(t, mut s, name, mut d, root)
+        return
+    }
     // Before 1.19.4 a hurt was told as an event of the entity.
     if name == "damage_event" && t.proto < P_1_19_4 {
         let out = d.object()
         d.set_int(out, "entityId", d.num(root, "entityId"))
         let kind = d.num(root, "sourceTypeId")
         let by: str = if kind >= 0 && kind.to_u64() < s.server_damages.len() { s.server_damages[kind.to_u64()].clone() } else { "" }
-        let event: i64 = if by == "minecraft:on_fire" || by == "minecraft:in_fire" { 37 } else if by == "minecraft:drown" { 36 } else if by == "minecraft:thorns" { 33 } else if by == "minecraft:sweet_berry_bush" { 44 } else { 2 }
+        let event: i64 = hurt_event(t.proto, by)
         // `/kill` tells these clients only of the player's own hurt: a mob's death event says the rest.
         if by == "minecraft:generic_kill" && d.num(root, "entityId") != s.own_entity { return }
         d.set_int(out, "entityStatus", event)

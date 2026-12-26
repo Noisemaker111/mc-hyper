@@ -41,6 +41,9 @@ const PORTAL_MOUNTAIN: i32 = 3
 /// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$VerticalPlacement
 const PORTAL_UNDER: i32 = 4
 
+/// @derived net/minecraft/world/level/levelgen/structure/structures/RuinedPortalPiece$VerticalPlacement
+const PORTAL_NETHER: i32 = 5
+
 /// One template of a structure: which, where its corner is, how it is put down, and whether it is one of the large ruins.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/TemplateStructurePiece
@@ -55,15 +58,15 @@ pub struct Cast {
 }
 
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings.<init>
-priv fn Setting.of(turn: worldgen.StructureRotation, pivot: (i32, i32, i32), how: u8) -> Setting {
-    Setting { turn, flip: .None, pivot, box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps: 0u64, how, wear: 1.0f32, look: Look { stand: 0, cold: false }, soaks: true, falls: false }
+fn Setting.of(turn: worldgen.StructureRotation, pivot: (i32, i32, i32), how: u8) -> Setting {
+    Setting { turn, flip: .None, pivot, box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps: 0u64, how, wear: 1.0f32, look: Look { stand: 0, cold: false }, foot: 0, soaks: true, falls: false }
 }
 
 /// @derived net/minecraft/world/level/block/Rotation.getRandom
-priv fn any_turn(mut r: worldgen.LegacyRandomSource) -> worldgen.StructureRotation { TURNS[r.next_int_bound(4u32).to_u64()] }
+fn any_turn(mut r: worldgen.LegacyRandomSource) -> worldgen.StructureRotation { TURNS[r.next_int_bound(4u32).to_u64()] }
 
 /// @derived net/minecraft/util/Mth.nextInt
-priv fn from_to(mut r: worldgen.LegacyRandomSource, least: i32, most: i32) -> i32 { least + r.next_int_bound((most - least + 1).to_i64().to_u32()).to_i64().to_i32() }
+fn from_to(mut r: worldgen.LegacyRandomSource, least: i32, most: i32) -> i32 { least + r.next_int_bound((most - least + 1).to_i64().to_u32()).to_i64().to_i32() }
 
 /// Adds a template to a structure.
 ///
@@ -87,6 +90,8 @@ fn Land.lay_cast(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     if l.templates.len() == 0u64 { return .None }
     let kind = STRUCTURE_KINDS[which]
     if kind == PORTAL { return l.lay_portal(which, cx, cz) }
+    if kind == CITY { return l.lay_city(which, cx, cz) }
+    if kind == BONES { return l.lay_bones(which, cx, cz) }
     let x: i32 = cx * 16
     let z: i32 = cz * 16
     let first = SETUP_AT[which]
@@ -205,16 +210,17 @@ priv fn Land.lay_portal(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Sta
     let under: i32 = top - size.1
     let y: i32 = top
     if stand == PORTAL_MOUNTAIN || stand == PORTAL_UNDER {
-        let least: i32 = if stand == PORTAL_MOUNTAIN { 70 } else { -49 }
+        let least: i32 = if stand == PORTAL_MOUNTAIN { 70 } else { l.low + 15 }
         y = if least < under { from_to(mut r, least, under) } else { under }
-    } else if stand == PORTAL_BURIED { y = under + from_to(mut r, 2, 8) }
+    } else if stand == PORTAL_BURIED { y = under + from_to(mut r, 2, 8) } else if stand == PORTAL_NETHER {
+        y = if airy { from_to(mut r, 32, 100) } else if r.next_float() < 0.5f32 { from_to(mut r, 27, 29) } else { from_to(mut r, 29, 100) }
+    }
     // Down to where three of its corners are on something.
     let corners: Vec<u16> = Vec.with_capacity<u16>(1536u64)
     for (px, pz) in [(box.x0, box.z0), (box.x1, box.z0), (box.x0, box.z1), (box.x1, box.z1)] {
-        l.stand_in(px >> 4, pz >> 4)
-        for up in 0u64..384u64 { corners.push(l.ground.blocks[up * 256u64 + column_of(px, pz)]) }
+        for up in -64i32..320 { corners.push(l.bare(px, up, pz)) }
     }
-    while y > -49 {
+    while y > l.low + 15 {
         let held: i32 = 0
         for i in 0u64..4u64 {
             let here: u16 = if y > 319 { 0u16 } else { corners[i * 384u64 + (y + 64).to_i64().to_u64()] }
@@ -242,6 +248,13 @@ fn Land.cast_piece(mut l: Land, start: u64, piece: u64, here: Box) {
     let c = l.starts[start].casts[piece]
     let size = l.templates[c.template].size
     c.s.box = here
+    if kind == CITY || kind == BONES {
+        // Every chunk bones reach into puts all of them.
+        if kind == BONES { c.s.box = here.with(l.starts[start].pieces[piece].box) }
+        l.put_template(c.template, c.at, c.s)
+        if kind == CITY { l.read_markers(c, kind) }
+        return
+    }
     if kind == IGLOO {
         let off = IGLOO_PARTS[c.setup].2
         let by = c.s.turned((3 - off.0, 0i32, -off.2))
@@ -317,7 +330,7 @@ priv fn Land.read_markers(mut l: Land, c: Cast, kind: u64) {
         let (x, y, z): (i32, i32, i32) = (c.at.0 + p.0, c.at.1 + p.1, c.at.2 + p.2)
         if !(Box { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z }).meets(c.s.box) { continue }
         let says = l.templates[c.template].text(cell.data, "metadata")
-        if kind == IGLOO {
+        if kind == CITY { l.city_marker(says, (x, y, z), c.s.turn) } else if kind == IGLOO {
             l.put(x, y, z, 0u16)
             if l.has(x, y - 1, z, SET_CHEST) { l.fill_chest(x, y - 1, z, LOOT_IGLOO_CHEST) }
         } else if kind == SHIP {
@@ -340,7 +353,7 @@ priv fn Land.read_markers(mut l: Land, c: Cast, kind: u64) {
 /// Has a chest filled from a loot table, with a seed drawn for it.
 ///
 /// @derived net/minecraft/world/RandomizableContainer.setBlockEntityLootTable
-priv fn Land.fill_chest(mut l: Land, x: i32, y: i32, z: i32, loot: u64) {
+fn Land.fill_chest(mut l: Land, x: i32, y: i32, z: i32, loot: u64) {
     let seed = l.dice.long()
     l.keep(x, y, z, loot, seed)
 }
@@ -420,7 +433,7 @@ priv fn Land.spread_netherrack(mut l: Land, b: Box, look: Look, grown: bool, mx:
             let top: i32 = l.height(if look.stand == PORTAL_SEA { FLOOR_BEFORE } else { SURFACE_BEFORE }, x, z) - 1
             let y: i32 = if on_top { top } else { std.num.min(b.y0, top) }
             let here = l.block(x, y, z)
-            if std.i32.abs(y - b.y0) > 3 || here == 0u16 || here == OBSIDIAN || l.is(here, SET_KEPT) || here >= GROUND_STATES[8] && here <= GROUND_STATES[8] + 15u16 { continue }
+            if std.i32.abs(y - b.y0) > 3 || here == 0u16 || here == OBSIDIAN || l.is(here, SET_KEPT) || look.stand != PORTAL_NETHER && here >= GROUND_STATES[8] && here <= GROUND_STATES[8] + 15u16 { continue }
             l.put_netherrack(look, x, y, z)
             if grown { l.leave_leaves(x, y, z) }
             l.drip_netherrack(look, x, y - 1, z)

@@ -7,6 +7,7 @@ pub const SWEEP: u64 = 4
 pub const RIDERS: u64 = 8
 pub const CLIMATE: u64 = 16
 pub const WRITES: u64 = 32
+pub const RULES: u64 = 64
 
 /// `java/util/zip/`
 priv const T_JAVA_UTIL_ZIP: [u8; 14] = [106, 97, 118, 97, 47, 117, 116, 105, 108, 47, 122, 105, 112, 47]
@@ -24,6 +25,9 @@ priv const T_RETURNS_ITERABLE: [u8; 22] = [40, 41, 76, 106, 97, 118, 97, 47, 108
 priv const T_TAKES_LONGS: [u8; 3] = [40, 91, 74]
 /// `(J)J`
 priv const T_LONG_TO_LONG: [u8; 4] = [40, 74, 41, 74]
+
+/// `)Ljava/util/function/Predicate;`
+priv const T_MAKES_RULE: [u8; 31] = [41, 76, 106, 97, 118, 97, 47, 117, 116, 105, 108, 47, 102, 117, 110, 99, 116, 105, 111, 110, 47, 80, 114, 101, 100, 105, 99, 97, 116, 101, 59]
 
 @inline(always)
 priv fn u2(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 8) | b[at + 1].to_u64() }
@@ -43,6 +47,16 @@ priv fn same_utf(b: [u8], x: u64, y: u64) -> bool {
     let n: u64 = u2(b, x)
     if n != u2(b, y) { return false }
     for i in 0u64..n { if b[x + 2 + i] != b[y + 2 + i] { return false } }
+    true
+}
+
+/// Whether the UTF8 entry at `at` ends with `text`.
+@inline(always)
+priv fn ends(b: [u8], at: u64, text: [u8]) -> bool {
+    let n: u64 = u2(b, at)
+    if n < text.len() { return false }
+    let from: u64 = at + 2 + n - text.len()
+    for i in 0u64..text.len() { if b[from + i] != text[i] { return false } }
     true
 }
 
@@ -78,6 +92,7 @@ pub fn class_facts(b: [u8]) -> u64 {
             else if c == 110 { if utf(b, p + 1, T_NEXT, true) { next = true } }
             else if c == 102 { if utf(b, p + 1, T_FLAT_MAP, true) { flat_map = true } }
             else if c == 40 {
+                if ends(b, p + 1, T_MAKES_RULE) { flags = flags | RULES }
                 if utf(b, p + 1, T_RETURNS_ITERABLE, true) { iterable = true }
                 else if utf(b, p + 1, T_TAKES_LONGS, false) || utf(b, p + 1, T_LONG_TO_LONG, false) { flags = flags | CLIMATE }
             }

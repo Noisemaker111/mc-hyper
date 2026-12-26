@@ -85,7 +85,7 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
             p.refuse(simple + ": " + e.getMessage());
             said.append(p.id()).append(" stays stock; ");
         }
-        if (name.equals(ENTITY)) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$look", "Ljava/lang/Object;", null, null)); define(c, "HyperAround$One HyperAround$Look HyperAround$1 HyperAround$2 HyperAround$3 HyperAround$4 HyperAround", AROUND); changed = true; }
+        if (name.equals(ENTITY)) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$look", "Ljava/lang/Object;", null, null)); define(c, "HyperAround", AROUND); changed = true; }
         if (!changed) return new ZipSwap.Result(in, said.toString());
         ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         c.accept(w);

@@ -200,7 +200,7 @@ priv fn java_files(vm: Vm) -> Vec<i32> {
 
 /// Why this program cannot be kept; empty when it can.
 /// @derived none
-priv fn start_blocker(vm: Vm) -> str needs { AotBridgeC } {
+pub fn start_blocker(vm: Vm) -> str needs { AotBridgeC } {
     if !vm.state.unsavable.is_empty() { return vm.state.unsavable.clone() }
     if vm.state.green.request is .Some(_) || vm.state.green.current != 0u32 { return "a call is still running" }
     for t in vm.state.green.threads.view_of() {
@@ -285,7 +285,7 @@ priv fn find_name(bytes: [i8], name: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-/// For a start that cannot be kept: the program goes on in this process, in `folder`. Empty, or what went wrong.
+/// The program that was started in `from` goes on in this process, in `folder`. Empty, or what went wrong.
 /// @derived none
 pub fn start_settle(mut vm: Vm, from: str, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
     vm.link_classes()
@@ -295,22 +295,22 @@ pub fn start_settle(mut vm: Vm, from: str, folder: str) -> str needs { std.sys.F
     }
     find_folder(vm, mut facts)
     renew_folder(mut vm, facts, folder)
+    // Compiled code still knows those texts and arrays where they were.
+    let texts: Set<u32> = Set.new()
+    for at in facts.strings.view_of() { let _new = texts.insert(at) }
+    let arrays: Set<u32> = Set.new()
+    for at in facts.arrays.view_of() { let _new = arrays.insert(at) }
+    for slot in 0u64..vm.state.heap.kinds.len() {
+        let moved = match vm.state.heap.kinds.view_of()[slot] {
+            .StringObj { idx } => texts.contains(idx)
+            .ByteArray { idx } => arrays.contains(idx)
+            _ => false
+        }
+        if moved { vm.state.heap.gc.freed.push(slot.to_u32() + 1u32) }
+    }
     let why = reopen_files(mut vm, facts, folder)
     for file in facts.files.view_of() { let _rc = AotBridgeC.posix_close(file.fd) }
     why
-}
-
-/// Close what the program has open in this process: its files, its inflaters and its off-heap block.
-/// @derived none
-pub fn start_drop(mut vm: Vm) needs { AotBridgeC } {
-    for fd in java_files(vm).view_of() { let _rc = AotBridgeC.posix_close(fd) }
-    let id = 1i64
-    while AotBridgeC.zlib_idle(id) >= 0i32 {
-        if AotBridgeC.zlib_idle(id) != 0i32 { let _rc = AotBridgeC.zlib_end(id) }
-        id += 1i64
-    }
-    for map in vm.state.kept_maps.view_of() { let _rc = AotBridgeC.posix_munmap(map.address, map.len) }
-    let _base = AotBridgeC.mem_keep(-1i32, 0u64)
 }
 
 /// Go on from the program in `path`, in `folder`. The caller has set the class path the program was started with.

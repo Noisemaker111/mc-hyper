@@ -899,6 +899,28 @@ pub fn patch_entities_chunk_nbt(
     anvil.encode_nbt(anvil.NbtRoot.unnamed(move root))
 }
 
+/// An entity chunk without the entities of a kind that stand in one of these places.
+///
+/// @derived net/minecraft/world/level/entity/EntitySection.remove
+pub fn without_entities(raw: [u8], kind: str, places: [(f64, f64, f64)]) -> Vec<u8> {
+    let .Ok(root) = try anvil.decode_nbt(raw) else { return raw.to_vec() }
+    let .Some(at) = root.value.find_index("Entities") else { return raw.to_vec() }
+    let left: Vec<anvil.NbtTag> = []
+    if root.value.entries[at].tag is .List { list } {
+        for i in 0u64..list.items.len() {
+            let gone = false
+            if list.items[i] is .Compound { compound: c } {
+                if compound_str_or(c, "id", "") == kind && read_double_triple(c, "Pos") is .Some(here) {
+                    for p in places { if p == here { gone = true } }
+                }
+            }
+            if !gone { left.push(list.items[i].clone()) }
+        }
+    }
+    root.value.entries[at].tag = anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move left) }
+    anvil.encode_nbt(root)
+}
+
 priv fn read_double_triple(c: anvil.NbtCompound, key: str) -> Option<(f64, f64, f64)> {
     let .Some(idx) = c.find_index(key) else { return .None }
     let .List { list } = c.entries[idx].tag else { return .None }
@@ -1101,17 +1123,18 @@ pub fn chunk_unsettled(root: anvil.NbtRoot, cp: ChunkPos, min_y: i32) -> Vec<Blo
     out
 }
 
-/// Puts the places generation left to settle in a new chunk's NBT, each a place in the chunk's blocks.
+/// Puts the places generation left to settle in a new chunk's NBT, each a place in the chunk's blocks. A world has
+/// `count` sections, the lowest of them the chunk's `first`.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.packOffsets
-pub fn put_unsettled(mut root: anvil.NbtRoot, places: [u32]) {
+pub fn put_unsettled(mut root: anvil.NbtRoot, places: [u32], first: u64, count: u64) {
     let lists: Vec<Vec<anvil.NbtTag>> = []
-    for _ in 0u64..SECTIONS_PER_CHUNK { lists.push([]) }
+    for _ in 0u64..count { lists.push([]) }
     for at in places {
         let packed: u32 = (at & 15u32) | ((at >> 8u32) & 15u32) << 4u32 | ((at >> 4u32) & 15u32) << 8u32
-        lists[(at >> 12u32).to_u64()].push(anvil.NbtTag.Short { v: packed.to_i64().to_i16() })
+        lists[(at >> 12u32).to_u64() - first].push(anvil.NbtTag.Short { v: packed.to_i64().to_i16() })
     }
-    let sections: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(SECTIONS_PER_CHUNK)
+    let sections: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(count)
     for list in lists {
         let kind = if list.len() == 0u64 { anvil.TAG_END } else { anvil.TAG_SHORT }
         sections.push(anvil.NbtTag.List { list: anvil.NbtList.new(kind, list.clone()) })
