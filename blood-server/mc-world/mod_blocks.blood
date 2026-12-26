@@ -19,6 +19,11 @@ pub struct ModBlocks {
     named: Map<str, u64> = Map.new()
     /// Light emission and opacity by state, `emission | opacity << 4`, from the first state a mod added.
     pub light: Vec<u64> = []
+    /// The number a client and the pack's own code know each state by, and back. Empty while they are the ones used here: a
+    /// mod that gives one of the game's own blocks another property moves the number of every state after it, and here the
+    /// game's states keep theirs. The states it added are a block of that name at the end of `blocks`.
+    pub sent: Vec<u32> = []
+    pub own: Vec<u32> = []
     /// The data version of the later release whose blocks these are; 0 for a pack's.
     pub release: i32 = 0
 }
@@ -43,6 +48,35 @@ pub fn ModBlocks.at(names: ModBlocks, state: u32) -> Option<u64> {
     if lo == 0u64 { return .None }
     let b: u64 = lo - 1u64
     if (state - names.blocks[b].first).to_u64() < names.blocks[b].states.len() { .Some(b) } else { .None }
+}
+
+/// What a client and the pack call this state.
+///
+/// @derived net/minecraft/world/level/block/Block.getId
+pub fn ModBlocks.number_sent(names: ModBlocks, state: u32) -> u32 { if state.to_u64() < names.sent.len() { names.sent[state.to_u64()] } else { state } }
+
+/// The state a client or the pack calls `number`.
+///
+/// @derived net/minecraft/world/level/block/Block.stateById
+pub fn ModBlocks.state_sent(names: ModBlocks, number: u32) -> u32 { if number.to_u64() < names.own.len() { names.own[number.to_u64()] } else { number } }
+
+/// Whether state `mine` of one of the game's blocks is `theirs` in a pack that gave the block more properties: the same in
+/// all it has, and in the rest as `plain`, the block as it stands there by default.
+///
+/// @derived net/minecraft/world/level/block/state/StateDefinition.<init>
+pub fn same_but_more(mine: [worldgen.BlockPropKV], theirs: str, plain: str) -> bool {
+    let default = listed_props(plain)
+    let found: u64 = 0u64
+    for p in listed_props(theirs) {
+        let own: bool = false
+        for m in mine {
+            if m.key != p.key { continue }
+            if m.value != p.value { return false }
+            own = true
+        }
+        if own { found += 1u64 } else { for d in default { if d.key == p.key && d.value != p.value { return false } } }
+    }
+    found == mine.len()
 }
 
 /// How many block states a client's registry holds: the game's, and every one of the pack's blocks.
@@ -83,12 +117,35 @@ pub fn ModBlocks.props_of(names: ModBlocks, state: u32) -> Vec<worldgen.BlockPro
     state_props(state)
 }
 
+/// Whether every property a state has is `mine`, or where I have none `asked` for.
+///
+/// @derived net/minecraft/nbt/NbtUtils.readBlockState
+priv fn says(state: str, mine: [worldgen.BlockPropKV], asked: [worldgen.BlockPropKV]) -> bool {
+    for p in listed_props(state) {
+        let value: str = ""
+        for a in asked { if a.key == p.key { value = a.value.clone() } }
+        for m in mine { if m.key == p.key { value = m.value.clone() } }
+        if value != p.value { return false }
+    }
+    true
+}
+
 /// The state a name and properties mean, a property left out or unknown keeping the block's own; `.None` for a block
 /// neither the game nor the pack has.
 ///
 /// @derived net/minecraft/nbt/NbtUtils.readBlockState
 pub fn ModBlocks.state_named(names: ModBlocks, name: str, props: [worldgen.BlockPropKV]) -> Option<u32> {
-    if block_default_state(name) is .Some(_) { return .Some(worldgen.resolve_block_state_1211(name, props).to_u32()) }
+    if block_default_state(name) is .Some(_) {
+        let state: u32 = worldgen.resolve_block_state_1211(name, props).to_u32()
+        if names.named.lookup(name) is .Some(more) {
+            // A state only the pack's version of the block has.
+            let mine = state_props(state)
+            for i in 0u64..names.blocks[more].states.len() {
+                if says(names.blocks[more].states[i], mine.view_of(), props) { return .Some(names.blocks[more].first + i.to_u32()) }
+            }
+        }
+        return .Some(state)
+    }
     let .Some(b) = names.named.lookup(name) else { return .None }
     let plain: u64 = names.blocks[b].plain
     if props.is_empty() { return .Some(names.blocks[b].first + plain.to_u32()) }
@@ -134,4 +191,17 @@ test "a pack's blocks are named, stored and read back like the game's" {
     assert names.name_of(26687u32) == "waystones:waystone"
     assert names.at(26688u32) == .None
     assert names.props_of(26686u32).len() == 2u64
+}
+
+test "a block of the game's a mod gave another property keeps its states, and the new ones are the mod's" {
+    let names = ModBlocks {}
+    names.add(ModBlock { name: "minecraft:skeleton_wall_skull", first: 26684u32, plain: 0u64, states: ["facing=north,powered=true,waterlogged=true", "facing=south,powered=true,waterlogged=true"] })
+    let dry = names.state_written("minecraft:skeleton_wall_skull[facing=south,powered=true]") ?? 0u32
+    assert dry != 0u32 && dry.to_u64() < worldgen.VANILLA_1211_STATE_COUNT
+    assert names.state_written("minecraft:skeleton_wall_skull[facing=south,powered=true,waterlogged=false]") == .Some(dry)
+    assert names.state_written("minecraft:skeleton_wall_skull[facing=south,powered=true,waterlogged=true]") == .Some(26685u32)
+    let plain = "facing=north,powered=false,waterlogged=false"
+    assert same_but_more(state_props(dry).view_of(), "facing=south,powered=true,waterlogged=false", plain)
+    assert !same_but_more(state_props(dry).view_of(), "facing=south,powered=true,waterlogged=true", plain)
+    assert !same_but_more(state_props(dry).view_of(), "facing=south,powered=false,waterlogged=false", plain)
 }

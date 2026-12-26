@@ -42,6 +42,8 @@ priv struct ShapesRead {
     numbers: Map<u32, u64>
     /// What it covers of a wall below, as the bits from `FACT_COVERS_POST`.
     covers: Map<u32, u64>
+    /// Those shapes, kept so no other object takes their place.
+    kept: Vec<u32> = []
 }
 
 /// What the mods say of `state`; `.None` for the game's own.
@@ -172,11 +174,17 @@ priv fn ModPack.boxes_of(mut pack: ModPack, shape: u32, off: (f64, f64)) -> Vec<
     out
 }
 
+/// @derived JNI NewGlobalRef
+priv fn Asked.keep(mut ask: Asked, mut pack: ModPack, shape: u32) {
+    pack.vm[0u64].pin(shape)
+    ask.read.kept.push(shape)
+}
+
+/// @derived JNI DeleteGlobalRef
+pub fn Asked.close(mut ask: Asked, mut pack: ModPack) { for id in std.mem.replace(mut ask.read.kept, []) { pack.vm[0u64].unpin(id) } }
+
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getShape, getCollisionShape
-priv fn ModPack.read_shapes(mut pack: ModPack, mut ask: Asked, state: u32, mut facts: ModFacts, mut f: StateFacts) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let aimed = pack.hold(pack.object(state, "method_26218", "($WHERE)$SHAPE", ask.nowhere)?)
-    let solid = pack.hold(pack.object(state, "method_26220", "($WHERE)$SHAPE", ask.nowhere)?)
-    let far = pack.hold(pack.object(state, "method_26218", "($WHERE)$SHAPE", [ask.nowhere[0u64], .Ref { id: ask.elsewhere }])?)
+priv fn ModPack.read_shapes(mut pack: ModPack, mut ask: Asked, state: u32, aimed: u32, solid: u32, far: u32, mut facts: ModFacts, mut f: StateFacts) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if far == aimed || pack.boxes_of(far, (0.0, 0.0))? == pack.boxes_of(aimed, (0.0, 0.0))? {
         f.aimed = pack.shape_number(mut ask, aimed, mut facts)?
         f.solid = pack.shape_number(mut ask, solid, mut facts)?
@@ -194,6 +202,7 @@ priv fn ModPack.shape_number(mut pack: ModPack, mut ask: Asked, shape: u32, mut 
     if ask.read.numbers.lookup(shape) is .Some(known) { return known }
     let number: u64 = facts.add_shape(pack.boxes_of(shape, (0.0, 0.0))?.view_of())
     ask.read.numbers.insert(shape, number)
+    ask.keep(mut pack, shape)
     number
 }
 
@@ -206,81 +215,160 @@ priv fn ModPack.covered(mut pack: ModPack, mut ask: Asked, solid: u32) -> u64 ne
         if pack.static_call(WALL, "method_24427", "($SHAPE$SHAPE)Z", [.Ref { id: under }, .Ref { id: ask.cover[i] }])? == .Some(.Int { v: 1 }) { bits |= 1u64 << FACT_COVERS_POST + i }
     }
     ask.read.covers.insert(solid, bits)
+    ask.keep(mut pack, solid)
     bits
 }
+
+/// One question asked of many: `table` has a row of `width` arguments for each, the receiver first unless `owner` names a
+/// static method's class. Objects it answers with are kept until `let_go`.
+///
+/// @derived JVMS §6.5 invokevirtual, invokestatic
+priv fn ModPack.rows(mut pack: ModPack, owner: str, method: str, descriptor: str, table: [jvm.JvmVal], width: u64) -> Vec<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let t0 = std.perf.now_ns()
+    let said = try pack.vm[0u64].invoke_each(owner, method, descriptor, table, width)
+    pack.layer_ns += std.perf.now_ns() - t0
+    pack.layer_calls += table.len() / width
+    match said {
+        .Ok(all) => {
+            for v in all.view_of() { if v is .Ref { id } && id != 0u32 { pack.held_now.push(id) } }
+            all
+        }
+        .Err(e) => fail .Stopped { why: "$method: ${pack.vm.view_of()[0u64].failure(e)}" }
+    }
+}
+
+/// The same question of each of `objects`.
+///
+/// @derived JVMS §6.5 invokevirtual
+priv fn ModPack.each(mut pack: ModPack, objects: [u32], method: str, descriptor: str, args: [jvm.JvmVal]) -> Vec<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let table: Vec<jvm.JvmVal> = Vec.with_capacity(objects.len() * (args.len() + 1u64))
+    for id in objects {
+        table.push(.Ref { id })
+        for a in args { table.push(a) }
+    }
+    pack.rows("", method, descriptor, table.view_of(), args.len() + 1u64)?
+}
+
+/// @derived none
+priv fn is_yes(v: jvm.JvmVal) -> bool { v is .Int { v: n } && n != 0i32 }
+
+/// @derived none
+priv fn answered(v: jvm.JvmVal) -> i32 { if v is .Int { v: n } { n } else { 0i32 } }
+
+/// @derived none
+priv fn object_of(v: jvm.JvmVal) -> u32 { if v is .Ref { id } { id } else { 0u32 } }
+
+/// Sets `bit` in the links of each state the answer is yes for.
+///
+/// @derived none
+priv fn mark(mut read: Vec<StateFacts>, said: [jvm.JvmVal], bit: u64) { for i in 0u64..said.len() { if is_yes(said[i]) { read[i].links |= 1u64 << bit } } }
 
 /// The bits of `../oracle/Connections.java`. Its kinds and the hand that opens a door are left out: a mod's block answers its
 /// own neighbours and clicks.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.updateShape
-priv fn ModPack.read_links(mut pack: ModPack, mut ask: Asked, state: u32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let it: jvm.JvmVal = .Ref { id: state }
+priv fn ModPack.read_links(mut pack: ModPack, mut ask: Asked, states: [u32], solids: [jvm.JvmVal], mut read: Vec<StateFacts>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let connects: str = "(L$STATE;Z$SIDE)Z"
-    let bits: u64 = 0u64
-    let sturdy: [bool; 6] = [false; 6]
+    let sturdy: Vec<Vec<jvm.JvmVal>> = []
     for d in 0u64..6u64 {
-        sturdy[d] = pack.yes(state, "method_26206", "($WHERE$SIDE)Z", [ask.nowhere[0u64], ask.nowhere[1u64], .Ref { id: ask.sides[d] }])?
-        if sturdy[d] { bits |= 1u64 << d }
+        let said = pack.each(states, "method_26206", "($WHERE$SIDE)Z", [ask.nowhere[0u64], ask.nowhere[1u64], .Ref { id: ask.sides[d] }])?
+        mark(mut read, said.view_of(), d)
+        sturdy.push(move said)
     }
     for i in 0u64..4u64 {
-        let toward: jvm.JvmVal = .Ref { id: ask.sides[NORTH + i] }
-        let back: jvm.JvmVal = .Ref { id: ask.sides[opposite(NORTH + i)] }
-        let holds: jvm.JvmVal = .Int { v: if sturdy[opposite(NORTH + i)] { 1 } else { 0 } }
-        if pack.yes(ask.fence, "method_10184", connects, [it, holds, back])? { bits |= 1u64 << FACT_FENCE_WOOD + i }
-        if pack.yes(ask.nether, "method_10184", connects, [it, holds, back])? { bits |= 1u64 << FACT_FENCE_NETHER + i }
-        if pack.yes(ask.bars, "method_10281", "(L$STATE;Z)Z", [it, holds])? { bits |= 1u64 << FACT_PANE + i }
-        if pack.yes(ask.wall, "method_16704", connects, [it, holds, back])? { bits |= 1u64 << FACT_WALL + i }
-        if pack.static_call("net/minecraft/class_2457", "method_10482", "(L$STATE;$SIDE)Z", [it, toward])? == .Some(.Int { v: 1 }) { bits |= 1u64 << FACT_WIRE + i }
+        let holds = sturdy.view_of()[opposite(NORTH + i)].view_of()
+        for (block, method, bit) in [(ask.fence, "method_10184", FACT_FENCE_WOOD), (ask.nether, "method_10184", FACT_FENCE_NETHER), (ask.wall, "method_16704", FACT_WALL)] {
+            let table: Vec<jvm.JvmVal> = Vec.with_capacity(states.len() * 4u64)
+            for k in 0u64..states.len() { for v in [jvm.JvmVal.Ref { id: block }, jvm.JvmVal.Ref { id: states[k] }, holds[k], jvm.JvmVal.Ref { id: ask.sides[opposite(NORTH + i)] }] { table.push(v) } }
+            mark(mut read, pack.rows("", method, connects, table.view_of(), 4u64)?.view_of(), bit + i)
+        }
+        let (panes, wires): (Vec<jvm.JvmVal>, Vec<jvm.JvmVal>) = ([], [])
+        for k in 0u64..states.len() {
+            for v in [jvm.JvmVal.Ref { id: ask.bars }, jvm.JvmVal.Ref { id: states[k] }, holds[k]] { panes.push(v) }
+            for v in [jvm.JvmVal.Ref { id: states[k] }, jvm.JvmVal.Ref { id: ask.sides[NORTH + i] }] { wires.push(v) }
+        }
+        mark(mut read, pack.rows("", "method_10281", "(L$STATE;Z)Z", panes.view_of(), 3u64)?.view_of(), FACT_PANE + i)
+        mark(mut read, pack.rows("net/minecraft/class_2457", "method_10482", "(L$STATE;$SIDE)Z", wires.view_of(), 2u64)?.view_of(), FACT_WIRE + i)
     }
-    if pack.yes(state, "method_26212", "($WHERE)Z", ask.nowhere)? { bits |= 1u64 << FACT_CONDUCTOR }
-    if pack.yes(ask.wire, "method_27937", "(${WHERE}L$STATE;)Z", [ask.nowhere[0u64], ask.nowhere[1u64], it])? { bits |= 1u64 << FACT_WIRE_FLOOR }
-    let solid = pack.hold(pack.object(state, "method_26220", "($WHERE)$SHAPE", ask.nowhere)?)
-    bits |= pack.covered(mut ask, solid)?
-    if pack.yes(state, "method_26234", "($WHERE)Z", ask.nowhere)? { bits |= 1u64 << FACT_FULL }
-    if pack.yes(state, "method_26164", "($TAG)Z", [.Ref { id: ask.tag_walls }])? { bits |= 1u64 << FACT_WALL_TAG }
-    if pack.yes(state, "method_26164", "($TAG)Z", [.Ref { id: ask.tag_post }])? { bits |= 1u64 << FACT_POST_OVERRIDE }
-    if pack.static_call("net/minecraft/class_2457", "method_10484", "(L$STATE;)Z", [it])? == .Some(.Int { v: 1 }) { bits |= 1u64 << FACT_WIRE_ABOVE }
-    bits
+    mark(mut read, pack.each(states, "method_26212", "($WHERE)Z", ask.nowhere)?.view_of(), FACT_CONDUCTOR)
+    mark(mut read, pack.each(states, "method_26234", "($WHERE)Z", ask.nowhere)?.view_of(), FACT_FULL)
+    let floor: Vec<jvm.JvmVal> = []
+    let above: Vec<jvm.JvmVal> = []
+    for id in states {
+        for v in [jvm.JvmVal.Ref { id: ask.wire }, ask.nowhere[0u64], ask.nowhere[1u64], jvm.JvmVal.Ref { id }] { floor.push(v) }
+        above.push(.Ref { id })
+    }
+    mark(mut read, pack.rows("", "method_27937", "(${WHERE}L$STATE;)Z", floor.view_of(), 4u64)?.view_of(), FACT_WIRE_FLOOR)
+    mark(mut read, pack.rows("net/minecraft/class_2457", "method_10484", "(L$STATE;)Z", above.view_of(), 1u64)?.view_of(), FACT_WIRE_ABOVE)
+    let own: u64 = 0u64
+    if pack.yes(states[0u64], "method_26164", "($TAG)Z", [.Ref { id: ask.tag_walls }])? { own |= 1u64 << FACT_WALL_TAG }
+    if pack.yes(states[0u64], "method_26164", "($TAG)Z", [.Ref { id: ask.tag_post }])? { own |= 1u64 << FACT_POST_OVERRIDE }
+    for i in 0u64..states.len() { read[i].links |= own | pack.covered(mut ask, object_of(solids[i]))? }
 }
 
-/// The water a state holds, in ninths, and what else it does to a player in it.
+/// The water each state holds, in ninths, and what else it does to a player in it.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState, isSuffocating
-priv fn ModPack.read_around(mut pack: ModPack, ask: Asked, state: u32) -> u16 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let fluid = pack.hold(pack.object(state, "method_26227", "()Lnet/minecraft/class_3610;", [])?)
-    let kind = pack.object(fluid, "method_15772", "()Lnet/minecraft/class_3611;", [])?
-    let out: u16 = if kind == ask.water[0u64] || kind == ask.water[1u64] { std.num.min(8i32, pack.number(fluid, "method_15761", "()I", [])?).to_u16() } else { 0u16 }
-    if pack.yes(state, "method_26228", "($WHERE)Z", ask.nowhere)? { out |= FACT_SUFFOCATES }
-    if pack.yes(state, "method_26164", "($TAG)Z", [.Ref { id: ask.tag_climb }])? { out |= FACT_CLIMBABLE }
-    out
+priv fn ModPack.read_around(mut pack: ModPack, ask: Asked, states: [u32], mut read: Vec<StateFacts>) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let climb: u16 = if pack.yes(states[0u64], "method_26164", "($TAG)Z", [.Ref { id: ask.tag_climb }])? { FACT_CLIMBABLE } else { 0u16 }
+    let fluids = pack.each(states, "method_26227", "()Lnet/minecraft/class_3610;", [])?
+    let dark = pack.each(states, "method_26228", "($WHERE)Z", ask.nowhere)?
+    let known: Map<u32, u16> = Map.new()
+    for i in 0u64..states.len() {
+        let fluid = object_of(fluids[i])
+        if known.lookup(fluid) is .None {
+            let kind = pack.object(fluid, "method_15772", "()Lnet/minecraft/class_3611;", [])?
+            known.insert(fluid, if kind == ask.water[0u64] || kind == ask.water[1u64] { std.num.min(8i32, pack.number(fluid, "method_15761", "()I", [])?).to_u16() } else { 0u16 })
+        }
+        read[i].around = (known.lookup(fluid) ?? 0u16) | climb | (if is_yes(dark[i]) { FACT_SUFFOCATES } else { 0u16 })
+    }
 }
 
-/// Everything about one state.
+/// Everything about `states` of one block, after those read before. What the game asks of a block whatever its state (its
+/// tags, its blast resistance, whether it wants the right tool) is asked once.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
-pub fn ModPack.read_state(mut pack: ModPack, mut ask: Asked, block: u32, state: u32, mut facts: ModFacts) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let f = StateFacts {
-        links: pack.read_links(mut ask, state)?, around: pack.read_around(ask, state)?,
-        blast: pack.decimal(block, "method_9520", "()F", [])?, friction: pack.decimal(block, "method_9499", "()F", [])?,
-        hardness: pack.decimal(state, "method_26214", "($WHERE)F", ask.nowhere)?,
-    }
-    pack.read_shapes(mut ask, state, mut facts, mut f)?
-    // @derived net/minecraft/world/level/material/PushReaction: its order is the numbering
-    let pushed = pack.object(state, "method_26223", "()Lnet/minecraft/class_3619;", [])?
-    f.acts = pack.number(pushed, "ordinal", "()I", [])?.to_u16() << 6u16
-    if f.hardness == -1.0f32 { f.acts |= 512u16 }
-    if pack.yes(state, "method_31709", "()Z", [])? { f.acts |= 1024u16 }
-    if pack.yes(state, "method_26221", "()Z", [])? { f.acts |= 2048u16 }
-    f.grows = pack.yes(state, "method_26229", "()Z", [])?
-    if pack.yes(state, "method_45474", "()Z", [])? { f.acts |= 4096u16 }
+pub fn ModPack.read_states(mut pack: ModPack, mut ask: Asked, block: u32, states: [u32], mut light: Vec<u64>, mut facts: ModFacts) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if states.is_empty() { return }
+    let gives = pack.each(states, "method_26213", "()I", [])?
+    let stops = pack.each(states, "method_26193", "($WHERE)I", ask.nowhere)?
+    for i in 0u64..states.len() { light.push((answered(gives[i]) & 15i32).to_i64().to_u64() | ((answered(stops[i]) & 15i32).to_i64().to_u64() << 4u64)) }
+    let same = StateFacts { blast: pack.decimal(block, "method_9520", "()F", [])?, friction: pack.decimal(block, "method_9499", "()F", [])? }
     for i in 0u64..3u64 {
-        if f.tool == 0u8 && pack.yes(state, "method_26164", "($TAG)Z", [.Ref { id: ask.tag_tools[i] }])? { f.tool = (i + 1u64).to_u8() }
+        if same.tool == 0u8 && pack.yes(states[0u64], "method_26164", "($TAG)Z", [.Ref { id: ask.tag_tools[i] }])? { same.tool = (i + 1u64).to_u8() }
     }
-    if pack.yes(state, "method_29291", "()Z", [])? {
-        f.tier = 1u8
-        for i in 0u64..3u64 { if pack.yes(state, "method_26164", "($TAG)Z", [.Ref { id: ask.tag_tiers[i] }])? { f.tier = (i + 2u64).to_u8() } }
+    if pack.yes(states[0u64], "method_29291", "()Z", [])? {
+        same.tier = 1u8
+        for i in 0u64..3u64 { if pack.yes(states[0u64], "method_26164", "($TAG)Z", [.Ref { id: ask.tag_tiers[i] }])? { same.tier = (i + 2u64).to_u8() } }
     }
-    facts.states.push(f)
+    let read: Vec<StateFacts> = Vec.filled<StateFacts>(states.len(), same)
+    let aimed = pack.each(states, "method_26218", "($WHERE)$SHAPE", ask.nowhere)?
+    let solid = pack.each(states, "method_26220", "($WHERE)$SHAPE", ask.nowhere)?
+    let far = pack.each(states, "method_26218", "($WHERE)$SHAPE", [ask.nowhere[0u64], .Ref { id: ask.elsewhere }])?
+    pack.read_links(mut ask, states, solid.view_of(), mut read)?
+    pack.read_around(ask, states, mut read)?
+    let hard = pack.each(states, "method_26214", "($WHERE)F", ask.nowhere)?
+    let pushed = pack.each(states, "method_26223", "()Lnet/minecraft/class_3619;", [])?
+    let grows = pack.each(states, "method_26229", "()Z", [])?
+    // @derived net/minecraft/world/level/material/PushReaction: its order is the numbering
+    let orders: Map<u32, u16> = Map.new()
+    for i in 0u64..states.len() {
+        let how = object_of(pushed[i])
+        if orders.lookup(how) is .None { orders.insert(how, pack.number(how, "ordinal", "()I", [])?.to_u16()) }
+        let .Float { bits } = hard[i] else { fail .Stopped { why: "a state's hardness is no number" } }
+        read[i].hardness = std.f32.from_bits(bits)
+        read[i].acts = (orders.lookup(how) ?? 0u16) << 6u16 | (if read[i].hardness == -1.0f32 { 512u16 } else { 0u16 })
+        read[i].grows = is_yes(grows[i])
+    }
+    for (method, bit) in [("method_31709", 1024u16), ("method_26221", 2048u16), ("method_45474", 4096u16)] {
+        let said = pack.each(states, method, "()Z", [])?
+        for i in 0u64..states.len() { if is_yes(said[i]) { read[i].acts |= bit } }
+    }
+    for i in 0u64..states.len() {
+        let f = read[i]
+        pack.read_shapes(mut ask, states[i], object_of(aimed[i]), object_of(solid[i]), object_of(far[i]), mut facts, mut f)?
+        facts.states.push(f)
+    }
 }
 
 test "a mod's shapes are kept once and its states told from the game's" {

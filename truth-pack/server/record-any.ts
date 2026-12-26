@@ -294,11 +294,24 @@ function learn(all: Line[], v: ReturnType<typeof version>): Learned {
   return out;
 }
 
+/** An old client's takes, the one played first: it plays 1.21.1's commands at its own pace, so the one that seldom left a page standing longer
+ * than 1.21.1's own takes did, for nobody saw what 1.21.1 does with it after that. */
+function paced(takes: Line[][][], home: Line[][][]): Line[][][] {
+  const lengths = (take: Line[][]) => take.map((all) => { let last = 0; return new Map(all.filter((l) => l.kind === "K").map((l) => { const long = l.at - last; last = l.at; return [l.rest, long]; })); });
+  const known = home.map(lengths);
+  const over = (take: Line[][]) => lengths(take).reduce((sum, steps, s) => sum + [...steps].reduce((n, [name, long]) => {
+    const theirs = known.flatMap((h) => h[s]?.get(name) ?? []);
+    return n + (theirs.length ? Math.max(0, long - Math.max(...theirs) - TICKS) : 0);
+  }, 0), 0);
+  const longer = takes.map(over), best = takes[longer.indexOf(Math.min(...longer))];
+  return [best, ...takes.filter((t) => t !== best)];
+}
+
 function derive(round: string) {
   const w = WIDE[round], source = w.of ?? round, v = version(w.client), plain = w.family === "clients";
   const read = (r: string) => { const kept = join(traces, r); return readdirSync(kept).filter((f) => f.endsWith("-0.trace.gz")).map((f) => f.split("-")[0]).sort()
     .map((t) => Array.from({ length: WIDE[r].sessions }, (_, s) => lines(gunzipSync(readFileSync(join(kept, `${t}-${s}.trace.gz`))).toString()))); };
-  const takes = read(source), home = plain ? read(versionRound(HOME)) : [];
+  const home = plain ? read(versionRound(HOME)) : [], takes = plain ? paced(read(source), home) : read(source);
   const learned = w.script === "modded" ? learn(takes[0].flat(), v) : undefined;
   const steps = (all: Line[][], of: ReturnType<typeof version>) => { const cut = marks(all, 0), alive = of.id("play", "toServer", "keep_alive").toString(16).padStart(2, "0");
     return reliable(all.map((l) => observeAny(frames(l, 0), of, { plain, learned })), cut, (t, other) => onClockOf({ all: all[t], marks: cut[t] }, { all: all[other], marks: cut[other] }, 0, alive)); };
@@ -327,7 +340,8 @@ else if (what && WIDE[what] && !WIDE[what].of) {
   if (!existsSync(join(PACK, `world-${w.stack}.tar.xz`))) await makeWorld(w.stack, stack, w.client);
   // Takes once made are kept; more are added.
   const missing = Array.from({ length: Number(count ?? 3) }, (_, i) => i).filter((i) => !existsSync(join(traces, what, `${i}-0.trace.gz`)));
-  await Promise.all(missing.map((i) => take(what, i)));
+  // One at a time: servers side by side slow each other, and a slow take leaves things standing longer than they should.
+  for (const i of missing) await take(what, i);
   derive(what);
 } else throw new Error(`usage: bun truth-pack/server/record-any.ts pin | version <v> | derive [round] | <round> [takes]; rounds: ${Object.keys(WIDE).filter((r) => !WIDE[r].of).join(" ")}`);
 process.exit(0);
