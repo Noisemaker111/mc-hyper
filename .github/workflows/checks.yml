@@ -1,22 +1,23 @@
 name: checks
-# Everything a pull request has to pass. Trunk's copy of this file is the one that runs, so a pull request cannot edit its judge.
+# Every branch's own tests, on each push: a pull request shows them.
+# Nobody outside can push a branch here, so no stranger's code reaches our own server; GitHub blocks pull_request_target in public repos.
+# What no change may break (a recording, a secret, the recorded score) is judged by queue.yml, from trunk's copy.
 on:
-  pull_request_target:
+  push:
+    branches-ignore: [hyper-v1]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: checks-${{ github.event.pull_request.number || github.ref }}
+  group: checks-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   tools:
-    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
@@ -28,13 +29,11 @@ jobs:
         run: |
           bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
   blood:
-    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
           persist-credentials: false
       - name: Today
         run: |
@@ -68,15 +67,3 @@ jobs:
           echo "59353fb40c36d304f2035d51e7d6e6baa98dc05c  $jar" | sha1sum -c
       - run: |
           BLOOD_TEST_TIMEOUT_MS=90000 blood test
-  protect:
-    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: [self-hosted, ours]
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: No secret, no changed recording, no lost score
-        run: node /opt/checks/tokens-and-context/tools/protect.mjs origin/hyper-v1 HEAD
