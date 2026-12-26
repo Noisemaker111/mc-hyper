@@ -35,6 +35,7 @@ public final class Tests {
         run("chunk streams: content, truncated and corrupt input, and failing sources match stock", Tests::chunkStreams);
         run("shadow: a corrupting deflate backend is caught and disabled", Tests::shadowDeflate);
         run("shadow: a corrupting inflate backend is caught and disabled", Tests::shadowInflate);
+        if (classes != null) run("rules: only a rule that turns away all but one class is known", () -> onlyRules(new File(classes)));
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
         run("f1: fault injection is caught by shadow verification on first sampled query and disables patch", Tests::f1FaultCaught);
@@ -867,6 +868,26 @@ public final class Tests {
         MutableKey(int v) { this.v = v; }
         @Override public boolean equals(Object o) { return o instanceof MutableKey && ((MutableKey) o).v == v; }
         @Override public int hashCode() { return v; }
+    }
+
+    static void onlyRules(File root) throws Exception {
+        final String name = "mchyper.test.fixture.Rule";
+        byte[] in = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
+        check(mchyper.bridge.Classes.may(mchyper.bridge.Classes.facts(in), mchyper.bridge.Classes.RULES), "the class is not seen to make rules");
+        final byte[] out = new mchyper.patch.FleePatch().apply(Tests.class.getClassLoader(), name.replace('.', '/'), in).bytes;
+        ClassLoader own = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String n, boolean link) throws ClassNotFoundException {
+                Class<?> c = findLoadedClass(n);
+                return c != null ? c : n.equals(name) ? defineClass(n, out, 0, out.length) : super.loadClass(n, link);
+            }
+        };
+        Class<?> c = own.loadClass(name), vec = mchyper.test.fixture.Vec.class;
+        Object[][] made = { {"plain", c.getMethod("plain").invoke(null), vec}, {"also", c.getMethod("also", long.class, boolean.class).invoke(null, 2L, true), vec}, {"not", c.getMethod("not").invoke(null), null},
+            {"or", c.getMethod("or", boolean.class).invoke(null, true), null}, {"other", c.getMethod("other", Object.class).invoke(null, "x"), null}, {"later", c.getMethod("later", boolean.class).invoke(null, true), null},
+            {"either", c.getMethod("either").invoke(null), null} };
+        for (Object[] m : made) check(mchyper.bridge.Rules.only(m[1]) == m[2], m[0] + " is known as " + mchyper.bridge.Rules.only(m[1]));
+        @SuppressWarnings("unchecked") java.util.function.Predicate<Object> plain = (java.util.function.Predicate<Object>) made[0][1];
+        check(!plain.test("x"), "the rule itself still answers");
     }
 
     static void f1Parity() throws Exception {

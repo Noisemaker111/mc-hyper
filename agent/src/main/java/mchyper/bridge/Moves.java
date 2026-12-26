@@ -55,7 +55,7 @@ public final class Moves {
 
     /** Run by the patched Entity's class initialiser, before any entity exists. */
     public static boolean define(java.lang.invoke.MethodHandles.Lookup in) {
-        String why = GameClasses.define(in, "HyperMove$Near", "HyperMove$1", "HyperMove$2", "HyperMove$3", "HyperMove");
+        String why = GameClasses.all(in, "HyperMove");
         if (why != null) refuse(why);
         return why == null;
     }
