@@ -611,6 +611,19 @@ const extras = (list: "blocksArray" | "itemsArray", own: "blocksByName" | "items
 const newerBlocks = extras("blocksArray", "blocksByName"), newerItems = extras("itemsArray", "itemsByName");
 // Block entity types go the same way; the server's own table of them says their order.
 const newerBlockEntities = /NEWER_BLOCK_ENTITIES: str = "([^"]*)"/.exec(readFileSync(new URL("../../blood-server/mc-world/newer_block_entities.blood", import.meta.url), "utf8"))![1].split(" ");
+// And kinds of entity, `name nature width height ...`, in the order of the server's own table of them. A client that lacks one
+// sees what it sees for the server's kind nearest in size and name.
+const newerEntities = /NEWER_ENTITY_KINDS: str = "([^"]*)"/.exec(readFileSync(new URL("../../blood-server/mc-world/newer_entities.blood", import.meta.url), "utf8"))![1].split("|").map((row) => {
+  const [name, nature, width, height] = row.split(" "), living = nature.includes("l");
+  let like = 0, score = -Infinity;
+  for (const e of server.entitiesArray) {
+    if (["player", "ender_dragon", "wither", "armor_stand"].includes(e.name) || living !== (e.category === "Hostile mobs" || e.category === "Passive mobs")) continue;
+    const match = 6 * shared(tokens(name), tokens(e.name)) - 12 * (Math.abs(+width - e.width) + Math.abs(+height - e.height));
+    if (match > score) { like = e.id; score = match; }
+  }
+  return { name, living, like };
+});
+const carryEntities = (table: number[], theirs: string[]) => [...table, ...newerEntities.map((e) => { const own = theirs.indexOf(e.name); return own >= 0 ? own : table[e.like]; })];
 const FIRST_STATE = Math.max(...server.blocksArray.map((b: any) => b.maxStateId)) + 1;
 const FIRST_ITEM = Math.max(...server.itemsArray.map((e: any) => e.id)) + 1;
 function carryBlocks(table: number[], to: string) {
@@ -645,7 +658,7 @@ for (const v of CLIENTS) {
     const { out, custom } = numericItems(v, blocks);
     table("I", out);
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${c.base} ${c.key} ${c.block ? 1 : 0} ${c.display}`);
-    table("E", legacyMobs(v));
+    table("E", carryEntities(server.entitiesArray.map((_: any, id: number) => legacyMobs(v)[id] ?? 0), []));
     // Particle names lost their underscores' places at the flattening.
     table("P", nameMap(SERVER, v, "particle", (n) => n.replaceAll("_", "").toLowerCase()));
   } else {
@@ -661,7 +674,7 @@ for (const v of CLIENTS) {
     newerItems.forEach(({ entry }, i) => (items[FIRST_ITEM + i] = dst.itemsByName[entry.name]?.id ?? items[FIRST_ITEM + i]));
     table("I", items);
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${dst.itemsByName[c.base].id} ${c.cmd} ${c.block ? 1 : 0} ${c.display}`);
-    table("E", entityMap(v));
+    table("E", carryEntities(entityMap(v), registry(v, "entity")));
     // Serverbound items map back by name.
     const back = nameMap(v, SERVER, "item").map((id) => Math.max(id, 0));
     newerItems.forEach(({ entry }, i) => { const theirs = dst.itemsByName[entry.name]?.id; if (theirs !== undefined) back[theirs] = FIRST_ITEM + i; });
@@ -674,7 +687,7 @@ for (const v of CLIENTS) {
       const living = (e: any) => e.name === "armor_stand" || e.name !== "evoker_fangs" && (e.category === "Hostile mobs" || e.category === "Passive mobs");
       const out: number[] = [];
       for (const e of server.entitiesArray) out[e.id] = living(e) ? 1 : 0;
-      table("L", Array.from(out, (x) => x ?? 0));
+      table("L", [...Array.from(out, (x) => x ?? 0), ...newerEntities.map((e) => (e.living ? 1 : 0))]);
     }
     // Serializers the client lacks must never reach it.
     // 1.13 names its serializers bare; its packet layout lists them.
@@ -725,6 +738,7 @@ emitFile("names_767", "names_767",
   [...server.itemsArray.map((e: any) => `I ${e.id} ${e.name} ${e.displayName}`),
    ...newerItems.map(({ entry: e }, i) => `I ${FIRST_ITEM + i} ${e.name} ${e.displayName}`),
    ...server.entitiesArray.map((e: any) => `E ${e.id} ${e.name}`),
+   ...newerEntities.map((e, i) => `E ${server.entitiesArray.length + i} ${e.name}`),
    ...reportNames(stocks[SERVER], "block_entity_type").map((n, id) => `B ${id} ${n}`),
    ...reportNames(stocks[SERVER], "potion").map((n, id) => `P ${id} ${n}`),
    ...server.biomesArray.map((e: any) => `O ${e.id} ${e.name}`)].join("\n"));
@@ -744,6 +758,9 @@ writeFileSync(new URL("../tables/versions.blood", import.meta.url),
 namespace refract
 
 pub fn client_protocols() -> Vec<i32> { [${listed.map((v) => v.proto).join(", ")}] }
+
+/// The newest release a client can be of.
+pub const NEWEST_PROTO: i32 = ${listed.at(-1)!.proto}
 
 pub const VERSION_LIST: str = "${listed.map((v) => v.name).join(", ")}"
 
