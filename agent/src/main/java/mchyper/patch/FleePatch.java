@@ -4,7 +4,6 @@ package mchyper.patch;
 
 import java.util.*;
 import mchyper.bridge.*;
-import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
@@ -42,10 +41,8 @@ public final class FleePatch extends FamilyPatch implements Opcodes {
                     continue;
                 }
                 String[] p = one.split(" ");
-                String is = ShapeHash.ofMethod(in, p[0], p[1]);
-                if (p[2].equals(is)) continue;
-                String why = is == null ? "missing" : Hooks.check(loader, in, c, p[0], p[1]);
-                if (!why.isEmpty()) throw new Exception(p[0] + " is not the code it was ported from (" + is + "): " + why);
+                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
             }
             if (name.equals(GOAL)) how = goal(c);
             Nears.FLEE.proved(name);
