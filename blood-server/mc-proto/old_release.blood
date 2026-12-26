@@ -8,18 +8,11 @@ namespace mc_proto
 const NAMED_SINCE: i32 = 1451
 /// `DataVersion` of 1.9, the first release to write one.
 priv const VERSIONED_SINCE: i32 = 100
-/// `DataVersion` of 1.17, which made `/replaceitem` into `/item replace`.
-priv const ITEM_SINCE: i32 = 2724
 
 /// The effects of the releases that numbered them: name, number, and the key of its own.
 ///
 /// @derived net/minecraft/world/effect/MobEffects
 priv const OLD_EFFECTS: str = "speed=1;moveSpeed slowness=2;moveSlowdown haste=3;digSpeed mining_fatigue=4;digSlowDown strength=5;damageBoost instant_health=6;heal instant_damage=7;harm jump_boost=8;jump nausea=9;confusion regeneration=10;regeneration resistance=11;resistance fire_resistance=12;fireResistance water_breathing=13;waterBreathing invisibility=14;invisibility blindness=15;blindness night_vision=16;nightVision hunger=17;hunger weakness=18;weakness poison=19;poison wither=20;wither health_boost=21;healthBoost absorption=22;absorption saturation=23;saturation glowing=24;glowing levitation=25;levitation luck=26;luck unluck=27;unluck"
-
-/// The game rules 1.21.11 renamed.
-///
-/// @derived net/minecraft/util/datafix/DataFixers.addFixers
-priv const NEW_RULES: str = "spawn_mobs=doMobSpawning advance_time=doDaylightCycle advance_weather=doWeatherCycle mob_griefing=mobGriefing random_tick_speed=randomTickSpeed spawn_patrols=doPatrolSpawning spawn_wandering_traders=doTraderSpawning spawn_phantoms=doInsomnia respawn_radius=spawnRadius entity_drops=doEntityDrops natural_health_regeneration=naturalRegeneration"
 
 /// What an old command is in 1.21.1, and what its release says when it worked.
 priv struct Rewritten {
@@ -53,7 +46,7 @@ priv fn entry_of(table: str, key: str, mark: str) -> Option<str> {
 priv fn typed_double(text: str) -> str { if text.contains(".") { text.clone() } else { "$text.0" } }
 
 /// The state of a block named and numbered as before 1.13.
-priv fn numbered_block(name: str, data: str) -> Option<str> {
+priv fn state_number(name: str, data: str) -> Option<str> {
     let wanted: str = bare(name)
     let names = mc_world.NUMBERED_NAMES.split(" ")
     let value: u64 = std.num.parse_u64(data) catch {
@@ -120,14 +113,14 @@ priv fn numbered_command(release: i32, t: [str]) -> Option<Rewritten> {
     }
     if head == "setblock" && n >= 5u64 {
         let data: str = if n > 5u64 { t[5u64].clone() } else { "0" }
-        let .Some(state) = numbered_block(t[4u64], data) else { return .None }
+        let .Some(state) = state_number(t[4u64], data) else { return .None }
         let how: str = if n > 6u64 { t[6u64].clone() } else { "replace" }
         let tags: str = if n > 7u64 { joined(t, 7u64) } else { "" }
         return .Some(Rewritten { line: "setblock ${t[1u64]} ${t[2u64]} ${t[3u64]} $state$tags $how", key: "commands.setblock.success", args: [] })
     }
     if head == "fill" && n >= 8u64 {
         let data: str = if n > 8u64 { t[8u64].clone() } else { "0" }
-        let .Some(state) = numbered_block(t[7u64], data) else { return .None }
+        let .Some(state) = state_number(t[7u64], data) else { return .None }
         return .Some(Rewritten { line: "fill ${joined(t[0u64..7u64], 1u64)} $state", key: "commands.fill.success", args: [""], counted: 0i64 })
     }
     if head == "replaceitem" && n >= 5u64 {
@@ -199,29 +192,16 @@ priv fn counted_in(reply: str, at: i64) -> str {
     if i < parts.len() { parts[i].clone() } else { "0" }
 }
 
-/// Runs `line` for a server folder of release `host.world_release`; the answer is in that release's words.
+/// Runs `line` for a server folder of release `host.begun_in`; the answer is in that release's words.
 ///
 /// @derived net/minecraft/commands/Commands.performPrefixedCommand
 pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    let release: i32 = host.world_release
+    let release: i32 = host.begun_in
     let clean: str = if line.trim().starts_with("/") { line.trim()[1u64..line.trim().len()].clone() } else { line.trim().clone() }
     let t: Vec<str> = []
     for one in split_outside(clean, ' ') { if !one.is_empty() { t.push(one.clone()) } }
     if t.is_empty() { return ("", false) }
-    if t[0u64] == "gamerule" && t.len() >= 2u64 {
-        if entry_of(NEW_RULES.clone(), t[1u64], " ") is .Some(old) { t[1u64] = old }
-    }
-    if release < ITEM_SINCE && release >= NAMED_SINCE && t[0u64] == "replaceitem" && t.len() >= 4u64 {
-        let at: u64 = if t[1u64] == "block" { 5u64 } else { 3u64 }
-        if t.len() > at + 1u64 {
-            let count: str = if t.len() > at + 2u64 { t[at + 2u64].clone() } else { "1" }
-            return run_command(asker, "item replace ${joined(t[0u64..at + 1u64], 1u64)} with ${t[at + 1u64]} $count", cfg, mut slots, mut host)
-        }
-    }
-    if release >= NAMED_SINCE {
-        newer_command(release, mut t)
-        return run_command(asker, joined(t.view_of(), 0u64), cfg, mut slots, mut host)
-    }
+    if release >= NAMED_SINCE { return run_command(asker, turned_line(todays_line(clean, release, host.books), release), cfg, mut slots, mut host) }
 
     let early: bool = release < VERSIONED_SINCE
     let actor: Option<u64> = asker.who
@@ -232,7 +212,7 @@ pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Ve
     }
     // Each thing killed is told of by itself, under the name it had.
     if t[0u64] == "kill" {
-        let selector: str = if t.len() >= 2u64 { t[1u64].replace("type=!Player", "type=!minecraft:player") } else { "@s" }
+        let selector: str = if t.len() >= 2u64 { todays_selector(t[1u64]) } else { "@s" }
         let names: Vec<str> = []
         if entities_named(slots, selector.clone(), asker, host) is .Ok(found) {
             for p in found.view_of() { names.push(old_name(release, p, slots.view_of(), host)) }
@@ -264,7 +244,7 @@ pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Ve
         return (if actor.is_some() { said } else { "" }, vis)
     }
     let .Some(as_now) = numbered_command(release, t.view_of()) else {
-        let (reply, vis) = run_command(asker, joined(t.view_of(), 0u64), cfg, mut slots, mut host)
+        let (reply, vis) = run_command(asker, todays_line(clean, release, host.books), cfg, mut slots, mut host)
         if is_unknown(reply) { return (worded("commands.generic.notFound", []), vis) }
         return (reply, vis)
     }

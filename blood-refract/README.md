@@ -17,6 +17,10 @@ These share the wire format of a tested release, but no client of theirs was run
 minecraft-data's releases stop at 26.1. For 26.2 to 26.4.1 the packet layouts come from pinned
 commits of its unmerged branches (`gen/drafts.ts`, with the corrections stock demands), block states
 and every id from Mojang's own reports. 26.4.1 reads 26.4's layouts and has its own registries.
+What each entity tells of itself (its data fields, their numbers, types and starting values) and the
+colours of effects are read from every release's own jar by `oracle/EntityData.java`;
+`bun gen/entity-data.ts <its output folder>` writes `tables/entity_data.blood` from that.
+
 `oracle/Decode.java` reads each packet a headless run sent or received with that version's stock
 server jar, so a wrong layout is a failure, not a self-consistent pass. From 26.3 a chunk section
 takes 16 bits per block.
