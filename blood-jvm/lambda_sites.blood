@@ -21,13 +21,18 @@ priv fn make_lambda(mut state: VmState, site: LambdaSite, sp: u64) -> u32 {
     state.heap.new_instance(site.cid, state.eval_stack.view_of()[sp..sp + site.argc])
 }
 
+/// Whether bootstrap method `bi` of `cidx` is `LambdaMetafactory`'s.
+/// @derived JVMS §4.7.23 BootstrapMethods
+priv fn makes_lambda(vm: Vm, cidx: u64, bi: u64) -> bool {
+    bi < vm.classes.view_of()[cidx].bootstrap_methods.len() && vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].owner == "java/lang/invoke/LambdaMetafactory"
+}
+
 /// The `invokedynamic` at constant `idx` of `cidx` ran the ordinary way on `argc` values and made `made`: remember
 /// the site when `LambdaMetafactory` linked it and `made` is what the factory's class makes.
 /// @derived java/lang/invoke/InnerClassLambdaMetafactory, JVMS §6.5 invokedynamic
 priv fn learn_lambda_site(mut vm: Vm, cidx: u64, idx: u64, argc: u64, made: JvmVal) {
     let .InvokeDynamic { bsm_idx, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return }
-    let bi = bsm_idx.to_u64()
-    if bi >= vm.classes.view_of()[cidx].bootstrap_methods.len() || vm.classes.view_of()[cidx].bootstrap_methods.view_of()[bi].owner != "java/lang/invoke/LambdaMetafactory" { return }
+    if !makes_lambda(vm, cidx, bsm_idx.to_u64()) { return }
     let .Ref { id } = made else { return }
     if id == 0u32 { return }
     let .Instance { idx: at } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return }

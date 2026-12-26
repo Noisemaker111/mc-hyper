@@ -1,0 +1,367 @@
+/// The game's block shapes joined here: `Shapes.join`, `joinUnoptimized`, `joinIsNotEmpty` and `VoxelShape.optimize`, step
+/// for step as the game's own code does them, with none of the lists, mergers and callbacks it makes on the way.
+/// Mods join shapes by the hundred thousand while a pack starts.
+namespace jvm
+
+/// How far apart two edges are still the same edge.
+const SHAPE_NEAR: f64 = 1.0e-7
+const NO_EDGE: i32 = 2147483647i32
+
+/// A shape read out of the game's objects: a grid of cells, each full or not, between planes along each axis.
+pub struct Solid {
+    /// Cells along each axis.
+    size: [u64; 3]
+    /// Where the planes are along each axis: one more than there are cells.
+    planes: [Vec<f64>; 3]
+    /// Whether an axis is a whole block cut evenly (`CubePointRange`).
+    even: [bool; 3]
+    /// The cells, z fastest and x slowest.
+    full: Vec<bool>
+    /// The first full cell along each axis, and one past the last, as the game keeps them.
+    low: [i32; 3]
+    high: [i32; 3]
+    /// The game asks no cells whether there are any for a part of another shape, only `low` and `high`.
+    part: bool
+    /// Every axis was cut evenly when it was made (`CubeVoxelShape`).
+    cube: bool
+    /// The game's object for it, 0 when it is not made yet.
+    id: u32
+}
+
+/// Two axes put together: which cell of each lies between each pair of neighbouring planes.
+struct Merged {
+    first: Vec<i32>
+    second: Vec<i32>
+    planes: Vec<f64>
+    even: bool
+    /// Both were cut evenly and so is this (`DiscreteCubeMerger`).
+    cube: bool
+    /// The game's list of planes is one it keeps for a single plane.
+    lone: bool
+}
+
+/// A yes or no for each of neither, only the second, only the first, both: bits 0 to 3.
+/// @derived net/minecraft/world/phys/shapes/BooleanOp.apply
+@inline(always)
+priv fn op_says(op: u8, a: bool, b: bool) -> bool { op >> ((if a { 2u8 } else { 0u8 }) + (if b { 1u8 } else { 0u8 })) & 1u8 == 1u8 }
+
+/// @derived net/minecraft/world/phys/shapes/DiscreteVoxelShape.isEmpty
+fn Solid.empty(s: Solid) -> bool {
+    if s.part {
+        for k in 0u64..3u64 { if s.low[k] >= s.high[k] { return true } }
+        return false
+    }
+    for f in s.full { if f { return false } }
+    true
+}
+
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.min
+fn Solid.least(s: Solid, axis: u64) -> f64 { if s.low[axis].to_i64() >= s.size[axis].to_i64() { std.f64.INFINITY } else { s.planes[axis].view_of()[s.low[axis].to_u64()] } }
+
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.max
+fn Solid.most(s: Solid, axis: u64) -> f64 { if s.high[axis] <= 0i32 { -std.f64.INFINITY } else { s.planes[axis].view_of()[s.high[axis].to_u64()] } }
+
+/// @derived net/minecraft/world/phys/shapes/DiscreteVoxelShape.isFullWide
+@inline(always)
+priv fn wide(s: Solid, x: i32, y: i32, z: i32) -> bool {
+    if x < 0i32 || y < 0i32 || z < 0i32 { return false }
+    let (cx, cy, cz) = (x.to_u64(), y.to_u64(), z.to_u64())
+    if cx >= s.size[0u64] || cy >= s.size[1u64] || cz >= s.size[2u64] { return false }
+    s.full.view_of()[(cx * s.size[1u64] + cy) * s.size[2u64] + cz]
+}
+
+/// @derived com/google/common/math/IntMath.gcd
+priv fn common_part(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// @derived net/minecraft/world/phys/shapes/Shapes.createIndexMerger
+priv fn merge_axis(cells: u64, a: Solid, b: Solid, axis: u64, only_a: bool, only_b: bool) -> Merged {
+    let pa = a.planes[axis].view_of()
+    let pb = b.planes[axis].view_of()
+    let na = pa.len()
+    let nb = pb.len()
+    let first: Vec<i32> = Vec.with_capacity(na + nb)
+    let second: Vec<i32> = Vec.with_capacity(na + nb)
+    let planes: Vec<f64> = Vec.with_capacity(na + nb)
+    if a.even[axis] && b.even[axis] {
+        let common = common_part(na - 1u64, nb - 1u64)
+        let parts = (na - 1u64) * ((nb - 1u64) / common)
+        if cells * parts <= 256u64 {
+            let (step_a, step_b) = ((nb - 1u64) / common, (na - 1u64) / common)
+            for i in 0u64..parts {
+                first.push((i / step_a).to_i32())
+                second.push((i / step_b).to_i32())
+            }
+            for i in 0u64..=parts { planes.push(i.to_f64() / parts.to_f64()) }
+            return Merged { first, second, planes, even: true, cube: true, lone: false }
+        }
+    }
+    if pa[na - 1u64] < pb[0u64] - SHAPE_NEAR || pb[nb - 1u64] < pa[0u64] - SHAPE_NEAR {
+        let swapped = !(pa[na - 1u64] < pb[0u64] - SHAPE_NEAR)
+        let (lower, upper) = if swapped { (pb, pa) } else { (pa, pb) }
+        for i in 0u64..lower.len() {
+            first.push(i.to_i32())
+            second.push(-1i32)
+        }
+        for i in 0u64..upper.len() - 1u64 {
+            first.push((lower.len() - 1u64).to_i32())
+            second.push(i.to_i32())
+        }
+        for v in lower { planes.push(v) }
+        for v in upper { planes.push(v) }
+        if swapped { return Merged { first: second, second: first, planes, even: false, cube: false, lone: false } }
+        return Merged { first, second, planes, even: false, cube: false, lone: false }
+    }
+    if na == nb {
+        let same = true
+        for i in 0u64..na { if pa[i] != pb[i] { same = false } }
+        if same {
+            for i in 0u64..na - 1u64 {
+                first.push(i.to_i32())
+                second.push(i.to_i32())
+            }
+            for v in pa { planes.push(v) }
+            return Merged { first, second, planes, even: a.even[axis], cube: false, lone: false }
+        }
+    }
+    merge_uneven(pa, pb, only_a, only_b, mut first, mut second, mut planes)
+    // The last plane ends the cell before it and starts none.
+    let lone = planes.len() <= 1u64
+    if first.len() > 0u64 {
+        let _end = try first.pop()
+        let _end_too = try second.pop()
+    }
+    Merged { first, second, planes, even: false, cube: false, lone }
+}
+
+/// @derived net/minecraft/world/phys/shapes/IndirectMerger.<init>
+priv fn merge_uneven(pa: [f64], pb: [f64], only_a: bool, only_b: bool, mut first: Vec<i32>, mut second: Vec<i32>, mut planes: Vec<f64>) {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    loop {
+        let a_done = i >= pa.len()
+        let b_done = j >= pb.len()
+        if a_done && b_done { break }
+        let takes_a = !a_done && (b_done || pa[i] < pb[j] + SHAPE_NEAR)
+        if takes_a {
+            i += 1u64
+            if !only_a && (j == 0u64 || b_done) { continue }
+        } else {
+            j += 1u64
+            if !only_b && (i == 0u64 || a_done) { continue }
+        }
+        let (at_a, at_b) = (i.to_i32() - 1i32, j.to_i32() - 1i32)
+        let plane = if takes_a { pa[i - 1u64] } else { pb[j - 1u64] }
+        let n = planes.len()
+        if n == 0u64 || !(planes.view_of()[n - 1u64] >= plane - SHAPE_NEAR) {
+            first.push(at_a)
+            second.push(at_b)
+            planes.push(plane)
+        } else {
+            first[n - 1u64] = at_a
+            second[n - 1u64] = at_b
+        }
+    }
+}
+
+/// The three axes of two shapes put together.
+/// @derived net/minecraft/world/phys/shapes/Shapes.joinUnoptimized
+priv fn merge_axes(a: Solid, b: Solid, op: u8) -> (Merged, Merged, Merged) {
+    let only_a = op_says(op, true, false)
+    let only_b = op_says(op, false, true)
+    let x = merge_axis(1u64, a, b, 0u64, only_a, only_b)
+    let across = std.num.max(x.planes.len(), 1u64) - 1u64
+    let y = merge_axis(across, a, b, 1u64, only_a, only_b)
+    let area = across * (std.num.max(y.planes.len(), 1u64) - 1u64)
+    let z = merge_axis(area, a, b, 2u64, only_a, only_b)
+    (x, y, z)
+}
+
+/// Both shapes joined, or none when the game has to say it: an operator that fills the outside, or a plane alone.
+/// @derived net/minecraft/world/phys/shapes/Shapes.joinUnoptimized
+fn join_solids(a: Solid, b: Solid, op: u8, nothing: Solid) -> Option<Solid> {
+    if op_says(op, false, false) { return .None }
+    if a.id != 0u32 && a.id == b.id { return .Some(if op_says(op, true, true) { a.clone() } else { nothing.clone() }) }
+    if a.empty() { return .Some(if op_says(op, false, true) { b.clone() } else { nothing.clone() }) }
+    if b.empty() { return .Some(if op_says(op, true, false) { a.clone() } else { nothing.clone() }) }
+    let (x, y, z) = merge_axes(a, b, op)
+    if x.lone || y.lone || z.lone { return .None }
+    let size: [u64; 3] = [x.first.len(), y.first.len(), z.first.len()]
+    let low: [i32; 3] = [NO_EDGE; 3]
+    let high: [i32; 3] = [-NO_EDGE; 3]
+    let full: Vec<bool> = Vec.with_capacity(size[0u64] * size[1u64] * size[2u64])
+    for i in 0u64..size[0u64] {
+        for j in 0u64..size[1u64] {
+            for k in 0u64..size[2u64] {
+                let filled = op_says(op, wide(a, x.first.view_of()[i], y.first.view_of()[j], z.first.view_of()[k]), wide(b, x.second.view_of()[i], y.second.view_of()[j], z.second.view_of()[k]))
+                full.push(filled)
+                if filled {
+                    let at: [u64; 3] = [i, j, k]
+                    for axis in 0u64..3u64 {
+                        low[axis] = std.num.min(low[axis], at[axis].to_i32())
+                        high[axis] = std.num.max(high[axis], at[axis].to_i32() + 1i32)
+                    }
+                }
+            }
+        }
+    }
+    let cube = x.cube && y.cube && z.cube
+    let even: [bool; 3] = [x.even, y.even, z.even]
+    .Some(Solid { size, planes: [x.planes, y.planes, z.planes], even, full, low, high, part: false, cube, id: 0u32 })
+}
+
+/// Whether anything is left of two shapes joined, or none when the game has to say it.
+/// @derived net/minecraft/world/phys/shapes/Shapes.joinIsNotEmpty
+fn joined_has_any(a: Solid, b: Solid, op: u8) -> Option<bool> {
+    if op_says(op, false, false) { return .None }
+    let (gone_a, gone_b) = (a.empty(), b.empty())
+    if gone_a || gone_b { return .Some(op_says(op, !gone_a, !gone_b)) }
+    if a.id != 0u32 && a.id == b.id { return .Some(op_says(op, true, true)) }
+    let either = op_says(op, true, false) || op_says(op, false, true)
+    for axis in 0u64..3u64 {
+        if a.most(axis) < b.least(axis) - SHAPE_NEAR || b.most(axis) < a.least(axis) - SHAPE_NEAR { return .Some(either) }
+    }
+    let (x, y, z) = merge_axes(a, b, op)
+    for i in 0u64..x.first.len() {
+        for j in 0u64..y.first.len() {
+            for k in 0u64..z.first.len() {
+                if op_says(op, wide(a, x.first.view_of()[i], y.first.view_of()[j], z.first.view_of()[k]), wide(b, x.second.view_of()[i], y.second.view_of()[j], z.second.view_of()[k])) { return .Some(true) }
+            }
+        }
+    }
+    .Some(false)
+}
+
+/// @derived java/lang/Math.round(D)J
+priv fn nearest(v: f64) -> f64 {
+    let down = std.f64.floor(v)
+    if v - down >= 0.5 { down + 1.0 } else { down }
+}
+
+/// Into how many even parts of a block both ends of a side fall, as a power of two; none when they do not.
+/// @derived net/minecraft/world/phys/shapes/Shapes.findBits
+priv fn even_cut(from: f64, to: f64) -> Option<u64> {
+    if from < -SHAPE_NEAR || to > 1.0000001 { return .None }
+    for power in 0u64..4u64 {
+        let parts = (1u64 << power).to_f64()
+        let (low, high) = (from * parts, to * parts)
+        if std.f64.abs(low - nearest(low)) < SHAPE_NEAR * parts && std.f64.abs(high - nearest(high)) < SHAPE_NEAR * parts { return .Some(1u64 << power) }
+    }
+    .None
+}
+
+/// One box as a shape, or none when the game refuses it.
+/// @derived net/minecraft/world/phys/shapes/Shapes.box
+fn box_solid(from: [f64; 3], to: [f64; 3], nothing: Solid, block: Solid) -> Option<Solid> {
+    for k in 0u64..3u64 { if from[k] > to[k] { return .None } }
+    for k in 0u64..3u64 { if to[k] - from[k] < SHAPE_NEAR { return .Some(nothing.clone()) } }
+    let cuts: [u64; 3] = [0u64; 3]
+    let uneven = false
+    for k in 0u64..3u64 { if even_cut(from[k], to[k]) is .Some(parts) { cuts[k] = parts } else { uneven = true } }
+    if uneven {
+        return .Some(Solid {
+            size: [1u64; 3], planes: [[from[0u64], to[0u64]], [from[1u64], to[1u64]], [from[2u64], to[2u64]]], even: [false; 3],
+            full: [true], low: [0i32; 3], high: [1i32; 3], part: false, cube: false, id: 0u32,
+        })
+    }
+    if cuts[0u64] == 1u64 && cuts[1u64] == 1u64 && cuts[2u64] == 1u64 { return .Some(block.clone()) }
+    let low: [i32; 3] = [0i32; 3]
+    let high: [i32; 3] = [0i32; 3]
+    let planes: [Vec<f64>; 3] = [[], [], []]
+    for k in 0u64..3u64 {
+        low[k] = nearest(from[k] * cuts[k].to_f64()).to_i32()
+        high[k] = nearest(to[k] * cuts[k].to_f64()).to_i32()
+        for i in 0u64..=cuts[k] { planes[k].push(i.to_f64() / cuts[k].to_f64()) }
+    }
+    let full: Vec<bool> = Vec.with_capacity(cuts[0u64] * cuts[1u64] * cuts[2u64])
+    for x in 0i32..cuts[0u64].to_i32() {
+        for y in 0i32..cuts[1u64].to_i32() {
+            for z in 0i32..cuts[2u64].to_i32() { full.push(x >= low[0u64] && x < high[0u64] && y >= low[1u64] && y < high[1u64] && z >= low[2u64] && z < high[2u64]) }
+        }
+    }
+    .Some(Solid { size: cuts, planes, even: [true; 3], full, low, high, part: false, cube: true, id: 0u32 })
+}
+
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.isZStripFull
+priv fn strip_full(cells: [bool], size: [u64; 3], from: u64, to: u64, x: u64, y: u64) -> bool {
+    if x >= size[0u64] || y >= size[1u64] { return false }
+    let at = (x * size[1u64] + y) * size[2u64]
+    for z in from..to { if !cells[at + z] { return false } }
+    true
+}
+
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.clearZStrip
+priv fn clear_strip(mut cells: Vec<bool>, size: [u64; 3], from: u64, to: u64, x: u64, y: u64) {
+    let at = (x * size[1u64] + y) * size[2u64]
+    for z in from..to { cells[at + z] = false }
+}
+
+/// The shape as the fewest boxes the game finds for it, joined afresh.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.optimize, BitSetDiscreteVoxelShape.forAllBoxes
+fn optimized(s: Solid, nothing: Solid, block: Solid) -> Option<Solid> {
+    let either: u8 = 14u8
+    let out = nothing.clone()
+    let cells = s.full.clone()
+    let size = s.size
+    for y in 0u64..size[1u64] {
+        for x in 0u64..size[0u64] {
+            let start: Option<u64> = .None
+            for z in 0u64..=size[2u64] {
+                if z < size[2u64] && cells.view_of()[(x * size[1u64] + y) * size[2u64] + z] {
+                    if start is .None { start = .Some(z) }
+                    continue
+                }
+                let .Some(from) = start else { continue }
+                start = .None
+                let last_x = x
+                let last_y = y
+                clear_strip(mut cells, size, from, z, x, y)
+                while strip_full(cells.view_of(), size, from, z, last_x + 1u64, y) {
+                    clear_strip(mut cells, size, from, z, last_x + 1u64, y)
+                    last_x += 1u64
+                }
+                loop {
+                    let whole = true
+                    for at in x..=last_x { if !strip_full(cells.view_of(), size, from, z, at, last_y + 1u64) { whole = false } }
+                    if !whole { break }
+                    for at in x..=last_x { clear_strip(mut cells, size, from, z, at, last_y + 1u64) }
+                    last_y += 1u64
+                }
+                let corner: [f64; 3] = [s.planes[0u64].view_of()[x], s.planes[1u64].view_of()[y], s.planes[2u64].view_of()[from]]
+                let other: [f64; 3] = [s.planes[0u64].view_of()[last_x + 1u64], s.planes[1u64].view_of()[last_y + 1u64], s.planes[2u64].view_of()[z]]
+                let piece = box_solid(corner, other, nothing, block)?
+                out = join_solids(out, piece, either, nothing)?
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Whether two shapes are the same in everything the game can ask of them.
+/// @derived none
+fn same_solid(a: Solid, b: Solid) -> bool {
+    if a.full.len() != b.full.len() || a.part != b.part || a.cube != b.cube { return false }
+    for k in 0u64..3u64 {
+        if a.size[k] != b.size[k] || a.even[k] != b.even[k] || a.low[k] != b.low[k] || a.high[k] != b.high[k] || a.planes[k].len() != b.planes[k].len() { return false }
+        for i in 0u64..a.planes[k].len() { if std.f64.to_bits(a.planes[k].view_of()[i]) != std.f64.to_bits(b.planes[k].view_of()[i]) { return false } }
+    }
+    for i in 0u64..a.full.len() { if a.full.view_of()[i] != b.full.view_of()[i] { return false } }
+    true
+}
+
+/// A number that is the same for the same shape.
+/// @derived FNV-1a, a word at a time
+fn solid_mark(s: Solid) -> u64 {
+    let mark: u64 = 0xcbf29ce484222325u64
+    for k in 0u64..3u64 { for v in s.planes[k] { mark = (mark ^ std.f64.to_bits(v)).wrapping_mul(0x100000001b3u64) ^ mark >> 29u64 } }
+    for f in s.full { mark = (mark ^ (if f { 3u64 } else { 1u64 })).wrapping_mul(0x100000001b3u64) }
+    mark
+}

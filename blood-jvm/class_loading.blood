@@ -304,11 +304,11 @@ pub fn Vm.link_with_superclasses(mut vm: Vm, ids: [u32]) needs { std.sys.Fs, Aot
     vm.link_classes()
 }
 
-/// A pack boots with a JDK, so `StringBuilder` is the JDK's own class there; the single-jar commands run
-/// without one and keep the host object.
+/// A pack boots with a JDK, so `StringBuilder` and `Optional` are the JDK's own classes there; the single-jar commands
+/// run without one and keep the host object.
 /// @derived java/lang/AbstractStringBuilder
 pub fn is_host_class(state: VmState, cname: str) -> bool {
-    if cname == "java/lang/StringBuilder" { return state.pack_root.is_empty() }
+    if cname == "java/lang/StringBuilder" || cname == "java/util/Optional" { return state.pack_root.is_empty() }
     is_heap_native_class(cname)
 }
 
@@ -420,7 +420,7 @@ pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
 /// automatically triggering the JVMS §5.5 `<clinit>` chain first.
 pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let scope = gc_enter(mut vm.state.heap, args)
-    let out = try invoke_static_body(mut vm, game_name(vm, class_name), game_name(vm, method_name), game_descriptor(vm, descriptor), args)
+    let out = try invoke_static_body(mut vm, game_name(vm, class_name), game_name(vm, method_name), known_descriptor(mut vm, descriptor), args)
     // Stopped for a question, the call is not over: `resume` leaves the scope.
     if vm.state.green.request is .Some(_) {
         vm.state.green.scope = .Some(scope)
@@ -503,7 +503,7 @@ priv fn new_instance_body(mut vm: Vm, class_name: str, ctor_desc: str, args: [Jv
 pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let scope = gc_enter(mut vm.state.heap, args)
     if obj_ref != 0u32 { vm.state.heap.gc.roots.push(obj_ref) }
-    let out = try invoke_instance_body(mut vm, obj_ref, game_name(vm, method_name), game_descriptor(vm, descriptor), args)
+    let out = try invoke_instance_body(mut vm, obj_ref, game_name(vm, method_name), known_descriptor(mut vm, descriptor), args)
     if vm.state.green.request is .Some(_) {
         vm.state.green.scope = .Some(scope)
     } else {

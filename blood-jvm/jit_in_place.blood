@@ -106,7 +106,12 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         let at = sp - lambda.argc
         let id = make_lambda(mut vm.state, lambda, at)
         vm.state.eval_stack[at] = .Ref { id }
-        if lambda.constant == 0u32 { jit_register(mut vm, vm.state.jit_table, id) }
+        if lambda.constant == 0u32 {
+            jit_register(mut vm, vm.state.jit_table, id)
+            jit_pool_refill(mut vm, m, pc, lambda.cid)
+        } else {
+            for s in vm.state.jit_methods.view_of()[m].sites.view_of() { if s.pc == pc && s.kind == SITE_LAMBDA { AotBridgeC.jit_poke(s.cell, id.to_u64()) } }
+        }
         sp = at + 1u64
         pc += 5u64
         return true
@@ -313,7 +318,7 @@ priv fn jit_insn_in_place(mut vm: Vm, cidx: u64, midx: u64, code: [u8], op: u8, 
     }
 }
 
-/// Compiled code found the pool of the `new` at `pc` of method `m` empty: fill it with blank objects of class `cid`
+/// Compiled code found the pool of the `new` or lambda at `pc` of method `m` empty: fill it with blank objects of class `cid`
 /// (`JIT_VM_STRING` for the VM's strings),
 /// entered in the directory, twice as many as last time up to `JIT_POOL_MAX`. Until compiled code takes them they are
 /// roots (`mark_vm_roots`, `gc.blood`), so a pool's objects are as good as new when they are taken.
@@ -321,7 +326,7 @@ priv fn jit_insn_in_place(mut vm: Vm, cidx: u64, midx: u64, code: [u8], op: u8, 
 priv fn jit_pool_refill(mut vm: Vm, m: u64, pc: u64, cid: u32) needs { AotBridgeC } {
     let k: u64 = 0xffffffffffffffffu64
     for s in vm.state.jit_methods.view_of()[m].sites.view_of() {
-        if s.pc == pc && s.kind == SITE_NEW { k = s.bits }
+        if s.pc == pc && (s.kind == SITE_NEW || s.kind == SITE_LAMBDA) { k = s.bits }
     }
     if k >= vm.state.jit_pools.len() { return }
     let .Int { v: left } = vm.state.jit_pools.view_of()[k].view_of()[0u64] else { return }
