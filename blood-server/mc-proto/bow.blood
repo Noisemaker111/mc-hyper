@@ -168,6 +168,7 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 2.5
     let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 2.5
     let eye: f64 = if slots[actor_idx].conn.sneaking { 1.27 } else { 1.62 }
+    let flown: i32 = host.mobs.next_entity_id
     shoot_arrow(mut slots, mut host, ArrowEntity {
         entity_id: 0,
         x: slots[actor_idx].conn.x,
@@ -186,7 +187,8 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
         item_id: stack.item_id,
         held: thrown.data,
     })
-    play_named(mut slots, slots[actor_idx].conn.dimension, "item.trident.throw", SOURCE_PLAYERS, slots[actor_idx].conn.x, slots[actor_idx].conn.y + eye - 0.1, slots[actor_idx].conn.z, 1.0f32, 1.0f32, 0)
+    // The sound goes with the trident, not with the hand it left.
+    play_named_on(mut slots, slots[actor_idx].conn.dimension, flown, "item.trident.throw", SOURCE_PLAYERS, slots[actor_idx].conn.x, slots[actor_idx].conn.y + eye - 0.1, slots[actor_idx].conn.z, 1.0f32, 1.0f32, 0)
 }
 
 /// A trident with Loyalty flies back through anything to its thrower's eyes; true once it is in
@@ -233,7 +235,6 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     }
     slots[actor_idx].conn.hotbar[at].data.loaded = 0
     did(mut slots[actor_idx].conn, "shot_crossbow", "crossbow")
-    sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
@@ -260,7 +261,9 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         pickup: if creative { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
     })
     sound_at_player(mut slots, actor_idx, "item.crossbow.shoot", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+    // A client hears of the slot once, empty and already worn; in creative play nothing wears.
     wear_held(mut slots[actor_idx].conn, 1, owner * 31 + host.mobs.next_entity_id, host.books)
+    if slots[actor_idx].conn.game_mode != 0 { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
     true
 }
 
