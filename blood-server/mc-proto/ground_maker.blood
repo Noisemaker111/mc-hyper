@@ -102,7 +102,8 @@ pub fn WorldHost.share_ground_work(mut host: WorldHost) -> GroundWork {
     }
 }
 
-/// Makes what is asked for, in the order asked, until the world lets go of the asking end.
+/// Makes what is asked for until the world lets go of the asking end. Saved ground is read as soon as it is asked for; new
+/// ground, which takes far longer, is grown in the order asked once nothing waits to be read.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.applyStep
 pub fn make_ground(
@@ -112,17 +113,33 @@ pub fn make_ground(
     world_dir: str,
     packed: bool,
 ) needs { std.sys.Fs } {
+    let to_grow: Vec<mc_world.ChunkPos> = []
+    let grown: u64 = 0u64
     loop {
-        let cp = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let asked: Option<mc_world.ChunkPos> = if grown < to_grow.len() {
+            if asks.try_recv() is .Ok(at) { .Some(at) } else { .None }
+        } else {
+            .Some(asks.recv() catch { std.sync.ChannelClosed { .. } => break })
+        }
         // Nobody is there any more for what is still asked.
         if asks.is_closed() { break }
-        let nbt = read_saved_ground(world_dir, cp)
-        let ground: Ground = if nbt.is_empty() || (!packed && saved_half_made(nbt.view_of())) {
-            .New(Shared.with_mutex(land) { mut eng => grow_ground(mut eng, cp) })
-        } else {
-            .Saved(move nbt)
+        if asked is .Some(cp) {
+            let nbt = read_saved_ground(world_dir, cp)
+            if nbt.is_empty() || (!packed && saved_half_made(nbt.view_of())) {
+                to_grow.push(cp)
+            } else {
+                let _ = made.send((cp, .Saved(move nbt)))
+            }
+            continue
         }
-        let _ = made.send((cp, move ground))
+        let cp = to_grow[grown]
+        grown += 1u64
+        if grown == to_grow.len() {
+            to_grow.clear()
+            grown = 0u64
+        }
+        let ground = Shared.with_mutex(land) { mut eng => grow_ground(mut eng, cp) }
+        let _ = made.send((cp, .New(move ground)))
     }
     Shared.release_mutex(move land)
 }
