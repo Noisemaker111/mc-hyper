@@ -22,26 +22,6 @@ pub fn write_swirls(mut out: std.bytes.Bytes, effects: [ActiveEffect]) {
     }
 }
 
-/// @derived net/minecraft/world/entity/LivingEntity.updateSynchronizedMobEffectParticles
-priv fn write_swirls_of(mut out: std.bytes.Bytes, ids: [i32]) {
-    let shown: Vec<ActiveEffect> = []
-    for id in ids { shown.push(ActiveEffect { id, amplifier: 0, ticks: 1 }) }
-    write_swirls(mut out, shown.view_of())
-}
-
-/// Each player's own tick comes last, and settles what they swirl with. It is told when the next tick begins, even if
-/// the effect is gone by then.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.tickEffects
-pub fn settle_swirls(mut slots: Vec<SessionSlot>) {
-    for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
-        let now: Vec<i32> = []
-        for e in slots[i].conn.effects.view_of() { now.push(e.id) }
-        slots[i].conn.swirls = move now
-    }
-}
-
 /// Arrows stuck in a body, entity data index 12.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.setArrowCount
@@ -80,7 +60,7 @@ pub fn player_body_packet(conn: ConnState) -> Vec<u8> {
     out.push_byte(9u8)
     write_varint(mut out, 3)
     write_f32_be(mut out, conn.health)
-    if !conn.swirls.is_empty() { write_swirls_of(mut out, conn.swirls.view_of()) }
+    if !conn.effects.is_empty() { write_swirls(mut out, conn.effects.view_of()) }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -96,6 +76,20 @@ pub fn step_player_data(mut slots: Vec<SessionSlot>) {
         tell_body(mut slots, i)
         if slots[i].conn.lived % 2i64 == 0i64 { step_player_attributes(mut slots, i) }
         if slots[i].conn.lived % 20i64 == 0i64 { check_combat(mut slots[i].conn) }
+    }
+}
+
+/// Settles which swirls each player has, at the end of their tick; clients hear of them in the next.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateDirtyEffects
+pub fn settle_swirls(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        slots[i].conn.due_swirls.clear()
+        for k in 0u64..slots[i].conn.effects.len() {
+            let id: i32 = slots[i].conn.effects[k].id
+            if id != EFFECT_HEAL && id != EFFECT_HARM { slots[i].conn.due_swirls.push(id) }
+        }
     }
 }
 
@@ -129,9 +123,12 @@ pub fn tell_body(mut slots: Vec<SessionSlot>, i: u64) {
             slots[i].conn.arrow_ticks = arrow_falls_after(slots[i].conn.arrows)
         }
     }
-    if slots[i].conn.swirls != slots[i].conn.shown_swirls {
-        write_swirls_of(mut out, slots[i].conn.swirls.view_of())
-        slots[i].conn.shown_swirls = slots[i].conn.swirls.clone()
+    let swirls: Vec<i32> = slots[i].conn.due_swirls.clone()
+    if swirls != slots[i].conn.shown_swirls {
+        let shown: Vec<ActiveEffect> = []
+        for id in swirls.view_of() { shown.push(ActiveEffect { id, amplifier: 0, ticks: 1 }) }
+        write_swirls(mut out, shown.view_of())
+        slots[i].conn.shown_swirls = move swirls
     }
     if slots[i].conn.arrows != slots[i].conn.shown_arrows {
         slots[i].conn.shown_arrows = slots[i].conn.arrows
