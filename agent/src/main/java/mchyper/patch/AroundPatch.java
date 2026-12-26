@@ -68,8 +68,10 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
         for (Need n : NEEDS.get(name)) good.add(n.part);
         for (Need n : NEEDS.get(name)) {
             String is = Hooks.method(c, n.name, n.desc) == null ? "missing" : n.hash == null ? null : ShapeHash.ofMethod(in, n.name, n.desc);
-            if (is == null || is.equals(n.hash) || !good.remove(n.part)) continue;
-            n.part.refuse(simple + "." + n.name + " is not the code it was ported from (" + is + ")");
+            if (is == null || is.equals(n.hash)) continue;
+            String why = is.equals("missing") ? is : Hooks.check(loader, in, c, n.name, n.desc);
+            if (why.isEmpty() || !good.remove(n.part)) continue;
+            n.part.refuse(simple + "." + n.name + " is not the code it was ported from (" + is + "): " + why);
             said.append(n.part.id()).append(" stays stock; ");
         }
         boolean changed = false;
