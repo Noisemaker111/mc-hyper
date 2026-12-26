@@ -652,6 +652,7 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>, tick_ends:
     plugin_sync_online(mut host, mut slots)
     plugin_changed_worlds(mut host, mut slots)
     plugin_player_events(mut host, mut slots)
+    plugin_keep_places(mut host, slots.view_of())
     plugin_run_commands(mut host, mut slots)
     // What is left of the tick is the plugins' own threads'.
     host.plugin_vm.vm[0u64].state.green.idle_until = tick_ends
@@ -870,19 +871,30 @@ fn plugin_interact(
     }
 }
 
+/// Where each player stands as the tick begins, which the next move is from: a player who has not moved yet,
+/// or was put somewhere by the server, moves from there.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.resetPosition
+fn plugin_keep_places(mut host: WorldHost, slots: [SessionSlot]) {
+    if !plugins_hear(host, PLUGIN_EVENT_MOVE) { return }
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        host.plugin_vm.places.insert(slots[i].conn.entity_id, plugin_place(slots[i].conn))
+    }
+}
+
+/// @derived org/bukkit/craftbukkit/entity/CraftEntity.getLocation
+fn plugin_place(conn: ConnState) -> PlayerPlace {
+    PlayerPlace { x: conn.x, y: conn.y, z: conn.z, yaw: conn.yaw, pitch: conn.pitch }
+}
+
 /// `PlayerMoveEvent` from where the plugins last saw the player; a cancelled or redirected move is
 /// sent back to the client.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
 fn plugin_move(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let entity: i32 = slots[actor_idx].conn.entity_id
-    let to = PlayerPlace {
-        x: slots[actor_idx].conn.x,
-        y: slots[actor_idx].conn.y,
-        z: slots[actor_idx].conn.z,
-        yaw: slots[actor_idx].conn.yaw,
-        pitch: slots[actor_idx].conn.pitch,
-    }
+    let to = plugin_place(slots[actor_idx].conn)
     let seen = host.plugin_vm.places.lookup(entity)
     host.plugin_vm.places.insert(entity, to)
     let .Some(from) = seen else { return }
