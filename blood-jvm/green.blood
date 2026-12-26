@@ -436,9 +436,12 @@ priv fn green_release(mut state: VmState, slot: u32) {
 /// @derived java/lang/Thread.run
 priv fn green_sink(mut vm: Vm, slot: u32, class_id: u32, method_idx: u64, depth: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } {
     if AotBridgeC.green_sunk(mut vm.state.green.epoch, slot) == 0u32 {
+        // It takes a megabyte of stack, for every call from a host: a level is large, so there are few.
+        let room: [u64; 256] = [0u64; 256]
+        room[depth % 256u64] = std.u64.black_box(depth)
         green_sink(mut vm, slot, class_id, method_idx, depth + 1u64)
         // Work after the call keeps a frame per level.
-        let _level = std.u64.black_box(depth)
+        let _level = std.u64.black_box(room[(depth + 1u64) % 256u64])
         return
     }
     green_body(mut vm, class_id, method_idx)
