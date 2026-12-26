@@ -111,7 +111,9 @@ async function build(): Promise<string> {
   await $`${javac} --release 9 -nowarn -d ${gameStubs} ${javaFiles(join(agent, "src", "game-stubs"))}`.quiet();
   await $`${javac} --release 9 -encoding UTF-8 -nowarn -d ${game} -cp ${gameStubs}:${classes} ${javaFiles(join(agent, "src", "game"))}`.quiet();
   mkdirSync(join(resources, "mchyper", "game"), { recursive: true });
-  for (const f of new Bun.Glob("**/*.class").scanSync({ cwd: game })) copyFileSync(join(game, f), join(resources, "mchyper", "game", f.split("/").pop()!.replace(".class", ".bin")));
+  const beside = [...new Bun.Glob("**/*.class").scanSync({ cwd: game })].sort();
+  for (const f of beside) copyFileSync(join(game, f), join(resources, "mchyper", "game", f.split("/").pop()!.replace(".class", ".bin")));
+  writeFileSync(join(resources, "mchyper", "game", "index.txt"), beside.map((f) => f.split("/").pop()!.replace(".class", "\n")).join("")); // GameClasses defines a class with every one inside it
   await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${resources} ${lib.linux} ${lib.windows} ${asm} ${tree}`;
   await dropin(jar);
   return jar;
