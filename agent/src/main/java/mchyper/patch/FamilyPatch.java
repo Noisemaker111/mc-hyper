@@ -8,6 +8,7 @@ public abstract class FamilyPatch {
     public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
         new PathPatch(), // before AroundPatch: a class written again can hold a constant further away, which is another shape
         new AroundPatch(),
+        new AskPatch(),
         new ClimatePatch(),
         new CollidePatch(),
         new LanePatch(),
