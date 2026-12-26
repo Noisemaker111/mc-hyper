@@ -83,6 +83,15 @@ priv fn sun_burns(kind: u8, begun_in: i32) -> bool {
     }
 }
 
+/// A mob's own throw this tick, which takes none from what it or anything else does next. The world's dice are in it, so
+/// a world begun on other dice throws otherwise.
+///
+/// @derived net/minecraft/world/entity/Entity.random
+pub fn mob_throw(host: WorldHost, mi: u64) -> u64 {
+    let now: u64 = worldgen.mix_stafford_13(host.world_age.to_u64() ^ worldgen.mix_stafford_13(host.mech.rng_state))
+    worldgen.mix_stafford_13(host.mobs.mobs.view_of().ai_seed[mi] ^ now)
+}
+
 /// Under an open day sky that is not raining each of them takes its chance every tick, one in twenty five in full
 /// light, unless something covers its head.
 ///
@@ -92,8 +101,7 @@ priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y:
     let light: f32 = overworld_sky_light_for_time(host.day_time).to_i32().to_f32() / 15.0f32
     let bright: f32 = light / (4.0f32 - 3.0f32 * light)
     if bright <= 0.5f32 { return false }
-    // The mob's own dice, thrown afresh each tick without taking a throw from what it does next.
-    let roll: u64 = worldgen.mix_stafford_13(host.mobs.mobs.view_of().ai_seed[mi] ^ worldgen.mix_stafford_13(host.world_age.to_u64())) >> 40u64
+    let roll: u64 = mob_throw(host, mi) >> 40u64
     if roll.to_i64().to_i32().to_f32() / 16777216.0f32 * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return false }
     if floor_f64_i32(y) < host.surface_y_at(floor_f64_i32(x), floor_f64_i32(z)) { return false }
     let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return true }
