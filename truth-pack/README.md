@@ -29,6 +29,8 @@ No game and no client runs, and no Java but the class files door two's mods need
 | Plugins | Paper 1.21.1 with 15 plugins | 52 | 3 |
 | Mods (door two, its own product and number) | Fabric 1.21.1 with 7 mods and with 9 and what they need, NeoForge 1.21.1 with 9 and what they need | 249 | no score yet, see below |
 
+A client of another release is asked only for steps in which its script and 1.21.1's name the same things. Its pages of blocks, items and mobs mostly differ from 1.21.1's, so apart from 1.20.1 those are not checked for clients: that needs stock 1.21.1 recorded playing each release's pages.
+
 A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The vanilla number moves by a few from run to run, because the server rolls dice of its own; `door` calls a feature lost only when it fails three times.
 
 The rounds of the last four families (`server/wide.ts`) are played by our own packet player (`server/player.ts`), not by Mojang's client, because no one client speaks to all of them. They walk through every block, item and mob the server registers, a chest, a furnace, digging, fighting, hunger, death, commands and chat, or every mod's content, or every plugin's commands, and then the same world after a restart. What a client of another release is asked for is what that release and 1.21.1 both show their own clients.
