@@ -66,6 +66,9 @@ pub fn tick_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldH
     worded("commands.tick.step.success", ["$ticks"])
 }
 
+/// The data version of 26.1.
+priv const CLOCKS_SINCE: i32 = 4786
+
 /// `/time set|add|query`. Clients hear of a new time when the clock is next told, once a second.
 ///
 /// @derived net/minecraft/server/commands/TimeCommand
@@ -74,7 +77,13 @@ pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldH
     if tokens.len() >= 3u64 && tokens[1] == "set" {
         if parse_time_value(tokens[2]) is .Some(tv) {
             host.set_day_time(tv)
-            reply = worded("commands.time.set", ["$tv"])
+            // Since 26.1 a time belongs to a named clock.
+            let numbered: Option<i64> = try std.num.parse_i64(tokens[2])
+            reply = if host.begun_in >= CLOCKS_SINCE && numbered is .Some(_) {
+                worded("commands.time.set.absolute", [bare_text("minecraft:overworld"), bare_long(tv)])
+            } else {
+                worded("commands.time.set", ["$tv"])
+            }
         } else {
             reply = "Invalid time '${tokens[2]}'. Use day, noon, sunset, night, midnight, or ticks."
         }
