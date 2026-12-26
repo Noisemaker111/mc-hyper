@@ -108,6 +108,22 @@ priv fn camel_attribute(name: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
+/// 1.8 told a client of only the attributes it watched, health and speed; false when none is left to tell.
+///
+/// @derived net/minecraft/entity/SharedMonsterAttributes.<clinit>
+priv fn watched_18(mut d: Doc, root: u32) -> bool {
+    let .Some(list) = d.find(root, "properties") else { return false }
+    let kept: Vec<u32> = []
+    for i in 0..d.count(list) {
+        let e = d.at(list, i)
+        let name: str = d.string(e, "key")
+        if name == "generic.maxHealth" || name == "generic.movementSpeed" { kept.push(e) }
+    }
+    let some = !kept.is_empty()
+    d.n[list.to_u64()].kids = kept
+    some
+}
+
 /// The attributes 1.21 added, which later releases name without the kind of thing that has them.
 priv const BARE_ATTRIBUTES: str = " burning_time explosion_knockback_resistance mining_efficiency movement_efficiency oxygen_bonus sneaking_speed submerged_mining_speed sweeping_damage_ratio water_movement_efficiency "
 
@@ -554,6 +570,7 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         // 1.8 knows the attributes' packet by another name.
         let to: str = if t.proto == P_1_8 { "update_attributes" } else { name.clone() }
         attributes_down(t, mut d, root)
+        if t.proto == P_1_8 && !watched_18(mut d, root) { return }
         emit(t.client, mut s, true, "play", to, d, root)
         s.translated += 1
         return
