@@ -102,11 +102,18 @@ priv fn takes_shapes(vm: Vm, c: LoadedClass, i: u64) -> bool {
     true
 }
 
-/// Whether a mod has changed any code of this class. False when it is not loaded.
+/// Getters of a shape's size a mod may put in place of the game's (FerriteCore does): the same field `cells_of` reads, which
+/// the game's own comes to through `getSize`. In Mojang's names, as only NeoForge's loader weaves classes one by one.
+const SAME_GETTERS: [str; 3] = ["getXSize()I returns xSize", "getYSize()I returns ySize", "getZSize()I returns zSize"]
+
+/// Whether a mod has changed what any code of this class does. False when it is not loaded.
 /// @derived org/spongepowered/asm/mixin/transformer/meta/MixinMerged
 priv fn changed_by_mod(vm: Vm, name: str) -> bool {
     if vm.state.image.classes.lookup(name) is .Some(k) && k.flags == IMAGE_WOVEN { return true }
-    vm.state.class_map.lookup(name) is .Some(cid) && vm.state.mixed_classes.contains(cid)
+    let .Some(cid) = vm.state.class_map.lookup(name) else { return false }
+    let .Some(changes) = vm.state.mixed_classes.get_view(cid) else { return false }
+    for c in changes.view_of() { if c != SAME_GETTERS[0u64] && c != SAME_GETTERS[1u64] && c != SAME_GETTERS[2u64] { return true } }
+    false
 }
 
 /// The fields `solid_of` reads of each kind of class, in the game's Fabric names.
