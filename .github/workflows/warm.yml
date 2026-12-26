@@ -73,11 +73,14 @@ jobs:
         with:
           ref: hyper-v1
           persist-credentials: false
-      - run: echo "trunk=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - run: |
+          score_key=$(bash .github/score-key.sh)
+          echo "score_key=$score_key" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - uses: actions/cache@v4 # the games the recordings are played with: the same until the recordings change
+      - id: games
+        uses: actions/cache@v4 # the games the recordings are played with: the same until the recordings change
         with:
           path: |
             ~/.cache/mc-hyper/truth/files
@@ -90,20 +93,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/mc-hyper/truth/build
-          key: score-build-${{ env.trunk }} # made from nothing each time, like the others
-      - if: steps.kept.outputs.cache-hit != 'true'
+          key: score-build-v2-${{ env.score_key }}
+          restore-keys: score-build-v2-
+      - if: steps.kept.outputs.cache-hit != 'true' || steps.games.outputs.cache-hit != 'true'
         name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - if: steps.kept.outputs.cache-hit != 'true'
+      - if: steps.games.outputs.cache-hit != 'true'
         name: Trunk's server, and the games it is played with
         run: |
           bun truth-pack/server/score.ts --against HEAD
       - if: steps.kept.outputs.cache-hit != 'true'
-        name: Trunk's server again, in the folder the scorer keeps for trunk
+        name: Compile both server workspaces together on the flat recording
         # It builds there only when the change differs from trunk. Both at once from nothing took 234 of the scorer's 285 s.
         run: |
           echo "// not trunk" >> blood-server/mc-proto/session.blood
