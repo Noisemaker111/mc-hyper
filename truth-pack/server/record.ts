@@ -202,13 +202,21 @@ function blowAfter(all: Line[], from: number, end: number): number {
  * <how long after the blow that check came>`), and how long it stayed to watch at the end. `X` is the second client leaving. */
 function input(all: Line[]): string {
   const configured = { S: false, Z: false };
-  // Where the client only waited to arrive in a world: a second and more without an act, and its check as soon as it was there.
+  // Where the client only waited to arrive in a world, or to hear that the night was over: a second and more without an act, and its
+  // check as soon as it was so.
   const waits = new Map<Line, string>(), respawns = all.filter((l) => l.kind === "S" && l.rest.startsWith("47"));
-  for (const [n, r] of respawns.entries()) {
+  let day = 0n;
+  const mornings = all.filter((l) => {
+    if (l.kind !== "S" || !l.rest.startsWith("64")) return false;
+    const was = day;
+    day = Buffer.from(l.rest.slice(18, 34), "hex").readBigInt64BE();
+    return day >= 0n && day % 24000n < 1000n && was % 24000n >= 1000n;
+  });
+  for (const [n, r, what] of [...[...respawns.entries()].map(([n, r]) => [n, r, ""] as const), ...[...mornings.entries()].map(([n, r]) => [n, r, " morning"] as const)]) {
     const before = all.slice(0, all.indexOf(r)), last = before.findLast((l) => l.kind === "C" || l.kind === "R")!;
-    // Neither a keep-alive nor saying that chunks came is an act.
-    const act = before.findLast((l) => l.kind === "R" || (l.kind === "C" && !/^(18|08)/.test(l.rest)))!, check = all.slice(before.length).find((l) => l.kind === "K");
-    if (r.at - act.at > 1000 && check && check.at - r.at < TICKS) waits.set(last, `${last.at} N ${r.at} ${n + 1}`);
+    // Neither a keep-alive nor saying that chunks came is an act, nor the two packets that say it was put somewhere.
+    const act = before.findLast((l, i) => l.kind === "R" || (l.kind === "C" && !/^(18|08|00)/.test(l.rest) && !before.slice(0, i).findLast((x) => x.kind === "C")?.rest.startsWith("00")))!, check = all.slice(before.length).find((l) => l.kind === "K");
+    if (r.at - act.at > 1000 && check && check.at - r.at < TICKS) waits.set(last, `${last.at} N ${r.at} ${n + 1}${what}`);
   }
   const played = all.flatMap((l, i) => {
     const wait = waits.get(l);
