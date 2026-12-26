@@ -207,16 +207,31 @@ priv fn cells_of(mut vm: Vm, id: u32) -> Option<ShapeCells> {
     let full: Vec<bool> = Vec.with_capacity(count)
     if kind is .Part {
         let whole = cells_of(mut vm, object_at(held, 3u64))?
+        // The game looks a cell up by its place among all of them, also past an edge: a slice can be of the row outside.
+        let edges = (whole.low, whole.high)
+        let root = whole
+        let start = from
+        let next = object_at(held, 3u64)
+        while root.part {
+            let (_kind, inner) = shape_part(mut vm, next)?
+            for k in 0u64..3u64 { start[k] = start[k] + number_at(inner, 4u64 + k) }
+            next = object_at(inner, 3u64)
+            root = cells_of(mut vm, next)?
+        }
         for x in 0u64..size[0u64] {
             for y in 0u64..size[1u64] {
-                for z in 0u64..size[2u64] { full.push(whole.full.view_of()[((x + from[0u64].to_u64()) * whole.size[1u64] + y + from[1u64].to_u64()) * whole.size[2u64] + z + from[2u64].to_u64()]) }
+                for z in 0u64..size[2u64] {
+                    let at = ((x.to_i64() + start[0u64].to_i64()) * root.size[1u64].to_i64() + y.to_i64() + start[1u64].to_i64()) * root.size[2u64].to_i64() + z.to_i64() + start[2u64].to_i64()
+                    if at < 0i64 { return .None }
+                    full.push(at.to_u64() < root.full.len() && root.full.view_of()[at.to_u64()])
+                }
             }
         }
         let low: [i32; 3] = [0i32; 3]
         let high: [i32; 3] = [0i32; 3]
         for k in 0u64..3u64 {
-            low[k] = std.num.min(std.num.max(whole.low[k], from[k]), to[k]) - from[k]
-            high[k] = std.num.min(std.num.max(whole.high[k], from[k]), to[k]) - from[k]
+            low[k] = std.num.min(std.num.max(edges.0[k], from[k]), to[k]) - from[k]
+            high[k] = std.num.min(std.num.max(edges.1[k], from[k]), to[k]) - from[k]
         }
         return .Some(ShapeCells { size, full, low, high, part: true })
     }
