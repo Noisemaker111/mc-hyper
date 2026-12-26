@@ -604,8 +604,6 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         let kind = d.num(root, "sourceTypeId")
         let by: str = if kind >= 0 && kind.to_u64() < s.server_damages.len() { s.server_damages[kind.to_u64()].clone() } else { "" }
         let event: i64 = hurt_event(t.proto, by)
-        // `/kill` tells these clients only of the player's own hurt: a mob's death event says the rest.
-        if by == "minecraft:generic_kill" && d.num(root, "entityId") != s.own_entity { return }
         d.set_int(out, "entityStatus", event)
         emit(t.client, mut s, true, "play", "entity_status", d, out)
         s.translated += 1
@@ -742,12 +740,11 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
             y.set_int(ok, "action", d.num(root, "action"))
             y.set_int(ok, "accepted", 1)
             emit(t.client, mut s, true, "play", "transaction", y, ok)
-            d.set_int(root, "stateId", s.state_id)
+            // The server is given what the client says the click returns, under a state no window has.
+            d.set_int(root, "stateId", if t.proto == P_1_8 { -3 } else { -2 })
             let none = d.list()
             d.set(root, "changedSlots", none)
-            let empty = d.object()
-            d.set_int(empty, "itemCount", 0)
-            d.set(root, "cursorItem", empty)
+            if d.find(root, "item") is .Some(named) { d.set(root, "cursorItem", named) }
         } else if name == "transaction" || name == "crafting_book_data" || numeric(t.proto) && name == "custom_payload" {
             return
         }

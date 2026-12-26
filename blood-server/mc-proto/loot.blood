@@ -977,13 +977,10 @@ priv fn loot_random(mut host: WorldHost) -> JavaRandom {
     JavaRandom.from_long((mech_next_u64(mut host.mech) >> 1u64).to_i64())
 }
 
-/// What a mob's loot is drawn from. Until 1.20 gave each table a sequence, it was the mob's own dice.
+/// The data version of 1.19, from which the loot tables themselves ask how big a slime or magma cube was.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
-priv fn mob_loot_random(mut host: WorldHost, mi: u64) -> JavaRandom {
-    if host.begun_in >= KILLED_SINCE { return loot_random(mut host) }
-    JavaRandom.from_long(mob_throw(host, mi).to_i64())
-}
+/// @derived net/minecraft/world/entity/monster/MagmaCube.getDefaultLootTable
+priv const CUBE_TABLES_SINCE: i32 = 3105
 
 /// How big a slime or magma cube is: what it was made with, and 1 when nothing said.
 ///
@@ -994,9 +991,16 @@ priv fn cube_size(host: WorldHost, eid: i32) -> i32 {
     (pd_int(root.value, "Size") ?? 0i64).to_i32() + 1
 }
 
+/// What a mob's loot is drawn from. Until 1.20 gave each table a sequence, it was the mob's own dice.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
+priv fn mob_loot_random(mut host: WorldHost, mi: u64) -> JavaRandom {
+    if host.begun_in >= KILLED_SINCE { return loot_random(mut host) }
+    JavaRandom.from_long(mob_throw(host, mi).to_i64())
+}
+
 /// What a dead mob leaves: nothing from the young, or with `doMobLoot` off.
 ///
-/// @derived net/minecraft/world/entity/monster/MagmaCube.getDefaultLootTable
 /// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
 pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by_player: bool) -> Vec<ItemStack> {
     let mv = host.mobs.mobs.view_of()
@@ -1011,16 +1015,11 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
     if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
     if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
+    if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }
     // From 1.21.2 the sheep's own table asks for its wool; before that each colour's asked for the sheep's.
     let asks: bool = if host.loot.files.get_view("minecraft:loot_table/entities/sheep") is .Some(raw) { (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("entities/sheep/") } else { false }
     let path: str = if ctx.wool.is_empty() || asks { "entities/$name" } else { "entities/sheep/${ctx.wool}" }
     let table: str = table_of_any(host.loot, path)
-    // Newer tables ask how big the cube is. Before they did the game looked first: only the smallest slime leaves
-    // anything, and only a magma cube that is not the smallest.
-    if ctx.size > 0 && host.loot.files.get_view(table_file(table)) is .Some(raw) {
-        let asked: bool = (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("\"size\"")
-        if !asked && (ctx.size == 1) != (name == "slime") { return [] }
-    }
     host.loot.roll(table, 0i64, mut ctx)
 }
 
