@@ -61,6 +61,42 @@ public abstract class BlockBase implements Block {
     private long light() { return Bridge.ask(Bridge.WORLD, 18, world.dim, x, y, z); }
     public byte getLightFromBlocks() { return (byte) light(); }
     public byte getLightFromSky() { return (byte) (light() >>> 8); }
+    public boolean isPassable() {
+        return ((org.bukkit.craftbukkit.block.data.CraftBlockData) getBlockData()).getState()
+                .getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, net.minecraft.core.BlockPos.ZERO).isEmpty();
+    }
+    public org.bukkit.SoundGroup getBlockSoundGroup() {
+        return org.bukkit.craftbukkit.CraftSoundGroup.getSoundGroup(
+                ((org.bukkit.craftbukkit.block.data.CraftBlockData) getBlockData()).getState().getSoundType());
+    }
+    public java.util.Collection<org.bukkit.inventory.ItemStack> getDrops() { return drops(null); }
+    public java.util.Collection<org.bukkit.inventory.ItemStack> getDrops(org.bukkit.inventory.ItemStack tool) {
+        return drops(tool == null ? new org.bukkit.inventory.ItemStack(org.bukkit.Material.AIR) : tool);
+    }
+    public java.util.Collection<org.bukkit.inventory.ItemStack> getDrops(org.bukkit.inventory.ItemStack tool, org.bukkit.entity.Entity by) {
+        return getDrops(tool);
+    }
+
+    /** One roll of the block's loot table with {@code tool}, or with none named. */
+    private java.util.List<org.bukkit.inventory.ItemStack> drops(org.bukkit.inventory.ItemStack tool) {
+        byte[] with = tool == null ? new byte[0] : java.util.HexFormat.of().parseHex(Menus.wire(tool));
+        for (int at = 0; at == 0 || at < with.length; at += 8) {
+            long eight = 0;
+            for (int i = 0; i < 8; i++) eight = eight << 8 | (at + i < with.length ? with[at + i] & 255 : 0);
+            Bridge.ask(Bridge.ITEM, with.length, 14, at, (int) (eight >>> 32), (int) eight);
+        }
+        Bridge.ask(Bridge.ITEM, world.dim, 15, x, y, z);
+        var buf = new net.minecraft.network.RegistryFriendlyByteBuf(
+                io.netty.buffer.Unpooled.wrappedBuffer(Menus.fetch(Bridge.ITEM, 0, 16)),
+                org.bukkit.craftbukkit.CraftRegistry.getMinecraftRegistry());
+        java.util.List<org.bukkit.inventory.ItemStack> found = new java.util.ArrayList<>();
+        while (buf.isReadable()) {
+            found.add(org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitCopy(
+                    net.minecraft.world.item.ItemStack.OPTIONAL_STREAM_CODEC.decode(buf)));
+        }
+        return found;
+    }
+
     public Block getRelative(int dx, int dy, int dz) { return world.getBlockAt(x + dx, y + dy, z + dz); }
     public Block getRelative(BlockFace face) { return getRelative(face.getModX(), face.getModY(), face.getModZ()); }
     public Block getRelative(BlockFace face, int distance) {
