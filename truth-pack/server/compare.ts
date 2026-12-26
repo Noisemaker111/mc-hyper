@@ -125,31 +125,39 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
 }
 
 /** The sections light was told of in a session, with every light any take of stock saw them come to; in every take the light of
- * `must` changed, and `told` were told of, though in some only again as they were. */
-export type Light = { must: string[]; told: string[]; seen: Record<string, string[]> };
-export type Lit = Map<string, { came: Set<string>; changed: boolean }>;
+ * `must` changed, and `told` were told of, though in some only again as they were. Stock tells of a chunk's light only while one of
+ * the eight around it has yet to come, so `after` has each chunk and the longest any take lay open before its light first changed. */
+export type Light = { must: string[]; told: string[]; seen: Record<string, string[]>; after: Record<string, [string, number]> };
+export type Lit = { told: Map<string, { came: Set<string>; changed?: [string, number] }>; open: Map<string, number> };
 export const lightsOf = (facts: Fact[]) => {
-  const last = new Map<string, string>(), out: Lit = new Map();
+  const last = new Map<string, string>(), out: Lit = { told: new Map(), open: new Map() };
   // The first told is what it was before.
   for (const f of facts) if (f.facet === "light") {
+    if (f.key.startsWith("open ")) { out.open.set(f.key.slice(5), Number(f.value)); continue; }
     const before = last.get(f.key);
-    if (before !== undefined) { const l = out.get(f.key) ?? { came: new Set(), changed: false }; l.came.add(f.value); l.changed ||= before !== f.value; out.set(f.key, l); }
+    if (before !== undefined) { const l = out.told.get(f.key) ?? { came: new Set() }; l.came.add(f.value); if (before !== f.value) l.changed ??= f.open; out.told.set(f.key, l); }
     last.set(f.key, f.value);
   }
   return out;
 };
 export function agreeLight(takes: Lit[]): Light {
   const seen: Light["seen"] = {};
-  for (const t of takes) for (const [k, v] of t) seen[k] = [...new Set([...(seen[k] ?? []), ...v.came])].sort();
-  const all = Object.keys(seen).filter((k) => takes.every((t) => t.has(k))).sort(), must = all.filter((k) => takes.every((t) => t.get(k)!.changed));
-  return { must, told: all.filter((k) => !must.includes(k)), seen };
+  for (const t of takes) for (const [k, v] of t.told) seen[k] = [...new Set([...(seen[k] ?? []), ...v.came])].sort();
+  const all = Object.keys(seen).filter((k) => takes.every((t) => t.told.has(k))).sort(), must = all.filter((k) => takes.every((t) => t.told.get(k)!.changed)), after: Light["after"] = {};
+  for (const k of must) {
+    const all = takes.map((t) => t.told.get(k)!.changed!);
+    if (all.every(([area]) => area === all[0][0])) after[k] = [all[0][0], Math.max(...all.map(([, ms]) => ms))];
+  }
+  return { must, told: all.filter((k) => !must.includes(k)), seen, after };
 }
 /** Lava creeps at the edge of what the player sees from the moment the server is up, and light is told of whenever it is ready, so
  * no two takes tell of all the same moments, nor of all the same sections. Every section that always changed has to, and come to a
- * light stock showed there; one stock told of again as it was need not be, but if it is, is as stock's. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
-export function lights(round: string, { must, told, seen }: Light, ours: Lit, shown = 6): Result[] {
+ * light stock showed there, unless ours had sent all around it before the slowest take of stock had that light to tell: then stock would
+ * have been silent too. One stock told of again as it was need not be, but if it is, is as stock's. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
+export function lights(round: string, { must, told, seen, after }: Light, ours: Lit, shown = 6): Result[] {
   if (!must.length) return [];
-  const wrong = [...[...must, ...told.filter((k) => ours.has(k))].filter((k) => !seen[k].some((v) => ours.get(k)?.came.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.get(k)?.came ?? [])][0] ?? "nothing"}`)];
+  const owed = must.filter((k) => ours.told.has(k) || !after[k] || (ours.open.get(after[k][0]) ?? Infinity) >= after[k][1]);
+  const wrong = [...[...owed, ...told.filter((k) => ours.told.has(k))].filter((k) => !seen[k].some((v) => ours.told.get(k)?.came.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.told.get(k)?.came ?? [])][0] ?? "nothing"}`)];
   return [{ feature: `${round}/light-changes`, matched: !wrong.length, wrong: wrong.slice(0, shown), alike: `light ${createHash("sha1").update(must.join("\n")).digest("hex")}` }];
 }
 

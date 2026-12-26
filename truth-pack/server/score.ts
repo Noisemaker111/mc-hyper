@@ -195,7 +195,7 @@ async function play(round: string, binary: string, stock: string, from: string, 
       // The commands' answers come back in the order they were given.
       const replies = ours.filter((l) => l.kind === "R"), asked = inputs.filter((l) => l.kind === "R");
       session.steps.forEach((steps, lane) => {
-        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join });
+        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join, clocks: inputs.flatMap((l) => (l.kind === "R" && /^time (set|add) /.test(l.rest) ? [l.at] : [])) });
         if (lane === 0 && def.commands) asked.forEach((c, i) => replies[i] && facts.push({ at: c.at, facet: "commands", key: `answer to /${c.rest}: ${replies[i].rest.trim().replaceAll("\n", " / ")}`, value: "", event: true }));
         const plain = new Timeline(facts.filter((f) => !WHOLE.has(f.facet))), name = lane ? `${label}-other` : label;
         const got = [...score(name, steps, plain, shown), ...strolls(name, session.roaming[lane], new Map(facts.filter((f) => f.facet === "roaming").map((f) => [f.key, Number(f.value)])), shown), ...lights(name, session.light[lane], lightsOf(facts), shown)];

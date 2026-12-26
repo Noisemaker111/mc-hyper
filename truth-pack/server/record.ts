@@ -255,7 +255,7 @@ function derive(round: string) {
     const steps = modes.map((_, lane) => {
       const cut = marks(all, lane);
       const facts = all.map((l) => {
-        const seen = observe(frames(l, lane), { names, asked: new Set(asked), chunks: def.chunks, join: def.join, guesses: true });
+        const seen = observe(frames(l, lane), { names, asked: new Set(asked), chunks: def.chunks, join: def.join, guesses: true, clocks: l.flatMap((x) => (x.kind === "R" && /^time (set|add) /.test(x.rest) ? [x.at] : [])) });
         const replies: typeof seen = [];
         let said = "";
         if (!lane && def.commands) for (const x of l) {
