@@ -326,10 +326,10 @@ const NEAR = 16;
 /** Milliseconds: a tick, and how long after a click the recorded client has it written down, which may be past the check it ends. */
 const TICK = 50, WRITTEN = 2;
 
-/** `clocks` are the moments `/time` was asked: stock tells the clock once a second, so when in that second a new time is heard is
+/** `jumps` are where the replay's clock went further than the server's ticks, and by how much. `clocks` are the moments `/time` was asked: stock tells the clock once a second, so when in that second a new time is heard is
  * chance, and it is dated to its command. `guesses` takes the client's own guess at what its click did: true of a recording, where stock's silence agreed
  * with it, never of MC Hyper, which has to answer for itself. */
-export type Options = { names: Names; asked: Set<string>; chunks?: boolean; join?: boolean; guesses?: boolean; clocks?: number[] };
+export type Options = { names: Names; asked: Set<string>; chunks?: boolean; join?: boolean; guesses?: boolean; clocks?: number[]; jumps?: [number, number][] };
 
 export function observe(frames: Frame[], options: Options): Fact[] {
   const { names } = options;
@@ -384,19 +384,21 @@ export function observe(frames: Frame[], options: Options): Fact[] {
   const came = new Map<string, number>(), open = new Map<string, number>();
   let worlds = 0;
   const around = (x: number, z: number) => [-1, 0, 1].flatMap((i) => [-1, 0, 1].map((k) => `${worlds} ${x + i} ${z + k}`));
+  /** Since `from`, in the server's own time. */
+  const since = (from: number) => now - from - (options.jumps ?? []).reduce((n, [at, by]) => (at > from && at <= now ? n + by : n), 0);
   const arrives = (x: number, z: number) => {
     came.set(`${worlds} ${x} ${z}`, now);
     for (let i = -1; i < 2; i++) for (let k = -1; k < 2; k++) {
       const at = `${worlds} ${x + i} ${z + k}`;
-      if (came.has(at) && !open.has(at) && around(x + i, z + k).every((n) => came.has(n))) open.set(at, now - came.get(at)!);
+      if (came.has(at) && !open.has(at) && around(x + i, z + k).every((n) => came.has(n))) open.set(at, since(came.get(at)!));
     }
   };
   const shine = (c: Chunk, only: (i: number, key: string) => boolean) => c.levels().forEach(([sky, block], i) => {
     const at = `${c.x} ${i - 1 + (bottom >> 4)} ${c.z}`;
     if (!only(i, at)) return;
     lit.add(at);
-    const area = `${worlds} ${c.x} ${c.z}`, since: [string, number] = [area, now - came.get(area)!];
-    for (const [kind, levels] of [["sky", sky], ["block", block]] as const) out.push({ at: now, facet: "light", key: `light ${kind} ${at}`, value: hash(levels), event: false, open: since });
+    const area = `${worlds} ${c.x} ${c.z}`, lay: [string, number] = [area, since(came.get(area)!)];
+    for (const [kind, levels] of [["sky", sky], ["block", block]] as const) out.push({ at: now, facet: "light", key: `light ${kind} ${at}`, value: hash(levels), event: false, open: lay });
   });
   const leaves = (x: number, z: number) => {
     for (const at of around(x, z)) if (came.has(at)) open.set(at, Infinity);
