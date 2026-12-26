@@ -51,7 +51,7 @@ typedef union text_cell {
  * (`docs/object-layout.md`). It never moves, so compiled code keeps its address. */
 #define DIR_IDS ((uint64_t)1 << 32)
 #define DIR_BYTES (DIR_IDS * sizeof(jit_ref))
-#define DIR_STEP ((uint64_t)1 << 20)
+#define DIR_STEP ((uint64_t)1 << 21)
 
 typedef struct {
     jit_ref *dir;
@@ -93,6 +93,9 @@ static void dir_commit(jit_table *t, uint64_t ids) {
         fputs("blood-jvm: cannot commit the object directory\n", stderr);
         abort();
     }
+#else
+    /* The first touch is a write: a huge page first read is the kernel's shared zero page, split up at the first write. */
+    for (uint64_t at = t->committed; at < want; at += DIR_STEP) *(volatile uint32_t *)((uint8_t *)t->dir + at) = 0;
 #endif
     t->committed = want;
 }
