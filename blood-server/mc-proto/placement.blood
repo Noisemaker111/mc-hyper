@@ -381,6 +381,13 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
         }
         // A listener may have changed the block it was told of.
+        settle_change(mut host, dim, target_pos, was, shaped)
+        for (at, old) in replaced.view_of() {
+            if (try host.get_block_in_dim(dim, at)) is .Ok(part) { settle_change(mut host, dim, at, old, part) }
+        }
+        host.swap_dim(dim)
+        placed_by_hand(mut host, target_pos, shaped)
+        host.swap_dim(dim)
         let now = try host.get_block_in_dim(dim, target_pos)
         let placed_state: u16 = match now { .Ok(state) => state, .Err(_) => shaped }
         broadcast_block_update(mut slots, actor_idx, target_pos, placed_state, sequence)
@@ -403,13 +410,6 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
             let open_sign = encode_open_sign_editor(target_pos, true)
             send_packet(mut slots[actor_idx].conn, S2C_OPEN_SIGN_EDITOR, open_sign.view_of())
         }
-        settle_change(mut host, dim, target_pos, was, shaped)
-        for (at, old) in replaced.view_of() {
-            if (try host.get_block_in_dim(dim, at)) is .Ok(part) { settle_change(mut host, dim, at, old, part) }
-        }
-        host.swap_dim(dim)
-        placed_by_hand(mut host, target_pos, shaped)
-        host.swap_dim(dim)
     } else {
         let ack = encode_ack_block_change(sequence)
         send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
