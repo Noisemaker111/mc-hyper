@@ -538,7 +538,7 @@ if (cmd === "record") {
     console.log("outside.log in each folder names the threads that gave the game work");
   }
 } else if (cmd === "score") {
-  const json = process.argv.includes("--json"), key = scoreKey(), wanted = named.length ? named : Object.keys(SESSIONS), began = performance.now();
+  const json = process.argv.includes("--json"), key = scoreKey(), wanted = named.length ? named : Object.keys(SESSIONS).filter((n) => (SESSIONS[n].pack === "large") === process.argv.includes("--large")), began = performance.now();
   const file = (name: string) => join(CACHE, "scores", `${key}-${name}.json`), scores = new Map<string, Score & { broke?: boolean }>();
   const known = () => { if (!process.argv.includes("--fresh")) for (const n of wanted) if (!scores.has(n) && existsSync(file(n))) scores.set(n, JSON.parse(readFileSync(file(n), "utf8"))); };
   const left = () => wanted.filter((n) => !scores.has(n));
@@ -552,7 +552,7 @@ if (cmd === "record") {
     mkdirSync(join(CACHE, "scores"), { recursive: true });
     // Two servers at a time: a paired session's two sides, or two sessions. A command ends within five minutes, so what does not fit is for the next one.
     for (let took = 0; left().length && (!took || (performance.now() - began + took) / 1000 < 285); ) {
-      const from = performance.now(), first = left()[0], both = SESSIONS[first].paired ? [first] : left().filter((n) => !SESSIONS[n].paired).slice(0, 2);
+      const from = performance.now(), first = left()[0], both = SESSIONS[first].paired || SESSIONS[first].pack === "large" ? [first] : left().filter((n) => !SESSIONS[n].paired && SESSIONS[n].pack !== "large").slice(0, 2);
       for (const s of await Promise.all(both.map((n) => measure(n, jar)))) {
         scores.set(s.name, s);
         if (!s.broke) writeFileSync(file(s.name), JSON.stringify(s)); // a crash may be the machine's: measure again next time

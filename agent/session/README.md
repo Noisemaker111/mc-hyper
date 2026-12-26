@@ -5,6 +5,7 @@ Five short sessions on a real NeoForge 1.21.1 server with 66 ATM10 mods, each re
 | command | what |
 | --- | --- |
 | `bun agent/session.ts score [<session>...]` | builds the jar and replays every session, or those named: `journey` beside plain Java, the others two at a time. Prints speed, the outcome gate and the work seen in Blood. All five do not fit in the five minutes a command gets on a busy machine: it then says NOT FINISHED, keeps what it has, and the same command goes on from there. Exits 1 when a gate fails or a kind of work never ran; speed never changes either |
+| `bun agent/session.ts score --large` | the same for the three sessions on 218 mods (below), one at a time and about one to a command. They are not in the plain `score` |
 | `bun agent/session.ts score --json` | one line: `{product, gate: {pass, why}, matched, total, features: [{id, pass}], speed}`. `speed.server.wholeProcess` is `{plainMs, dropinMs, ratio}`; `speed.client` is `null` because no client is recorded yet. A result is kept by the hash of the drop-in's sources, the harness and the recording, so asking again is instant; `--fresh` measures again |
 | `bun agent/session.ts control <session>`, `dropin <session>` | one side alone against the recording |
 | `bun agent/session.ts record <session>` | plays `script.ts` on plain Java and writes `recording/<session>/`. Only for a changed script or harness, never for a changed drop-in |
@@ -27,7 +28,19 @@ It needs the ATM10 8.7 server's `mods` and `libraries` (`~/.mmt/packs/atm10-8.7/
 
 A session names only the work it was made to load, so the total does not count the same thing five times. `recording/<session>/input.json.gz` holds the bytes the server received, by tick and player. `outcome.json.gz` holds hashes of what plain Java answered: every packet as each client inflates it, in order, and every saved record (chunks, entities, points of interest, player, level, data files). Plain Java repeats all five exactly.
 
-**Not recorded:** a restart from the crowd's save, and packs larger than these 66 mods.
+**Not recorded:** a restart from the crowd's save, and a whole large pack: the sessions below have 218 of ATM10's mods.
+
+## On 218 mods
+
+| session | what happens | ticks | packets sent | has to run in Blood |
+| --- | --- | ---: | ---: | --- |
+| `machines` | a late-game base: 12 copies of 14 machine set-ups working in 72 loaded chunks, a player flying over it | 205 | 14,679 | entity search, compression |
+| `farm` | ten spawner rooms, water, two players' swords, hoppers that take the loot | 332 | 109,435 | nothing by itself yet |
+| `apart` | four players explore new land 3,000 blocks from each other, then two of them join a third | 144 | 11,361 | nothing by itself yet |
+
+`machines` and `farm` stand on a flat world, for the time land takes to make; `apart` is about land. A session that names no work is scored on its outcome alone. On these three a chunk that is not finished as the server stops counts only as begun: how many steps it got depends on the order of the work, which the drop-in may change. Every finished chunk is compared in full. (`apart` has 171 finished of 3,787.)
+
+A start takes about two minutes, and up to five on a busy machine. When two plain runs differ, `bun agent/session.ts part <session> one`, then `two`, names the first random draw or background task where they part.
 
 ## Why two runs can be compared at all
 
