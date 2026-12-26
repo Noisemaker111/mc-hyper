@@ -421,6 +421,31 @@ test "chunk_ticks" {
     assert(s[10] == 1 && s[5] == 1234567 && s[6] == 99)
 }
 
+// A section whose last ticking block goes with its first pick still makes the rest of them, and the next one is asked anew.
+test "chunk_ticks_last_block" {
+    let rows: Vec<i32> = Vec.new()
+    for i in 0u64..TICK_ROW { rows.push(0) }
+    rows[2] = 12
+    rows[3] = 2
+    rows[4] = 1
+    rows[8] = 1
+    rows[9] = -1
+    let maps: Vec<u64> = Vec.new()
+    for i in 0u64..128u64 { maps.push(18446744073709551615u64) }
+    let d: [f64; 6] = [-1000.0, 1000.0, -1000.0, 1000.0, 8.0, 8.0]
+    let caps: [i32; 1] = [0]
+    let order: [i32; 1] = [0]
+    let ticked: [u8; 1] = [0]
+    let s: [i64; 18] = [0, 4, 0, 0, 0, 1234567, 99, 0, 0, 0, 0, 1, 150, 0, 0, 64, 0, 0]
+    assert(tick_chunks(rows, maps, mut order[0..1], mut s[0..18], d[0..6], caps[0..1], mut ticked[0..1]) == TICKS_BLOCK)
+    rows[4] = 0
+    for i in 0u64..128u64 { maps[i] = 0 }
+    assert(tick_chunks(rows, maps, mut order[0..1], mut s[0..18], d[0..6], caps[0..1], mut ticked[0..1]) == TICKS_DONE)
+    let pick: u64 = 99
+    for i in 0u64..150u64 { pick = (pick * 3 + 1013904223) & 4294967295 }
+    assert(s[6].to_u64() == pick)
+}
+
 // Every width of packed ids, against the plain way.
 test "chunk_tick_maps" {
     let r: u64 = 88172645463325252
@@ -445,4 +470,48 @@ test "chunk_tick_maps" {
             assert((out[c / 64] >> (c % 64)) & 1 == k & 1 && (out[c / 64 + 64] >> (c % 64)) & 1 == k >> 1)
         }
     }
+}
+
+// Against the rule read out one memory at a time, with memories past the first word and a walk that starts inside a group no longer active.
+test "minds_ready" {
+    let r: u64 = 88172645463325252
+    let rows: Vec<u64> = Vec.new()
+    for i in 0u64..90u64 {
+        let w: [u64; 4] = [0, 0, 0, 0]
+        for k in 0u64..4u64 {
+            r = r ^ (r << 13)
+            r = r ^ (r >> 7)
+            r = r ^ (r << 17)
+            if r % 3 == 0 { w[k] = 1u64 << (r / 7 % 5 + k % 2 * 40) }
+        }
+        for k in 0u64..4u64 { rows.push(w[k]) }
+        rows.push(1u64 << (i / 9 % 3))
+        rows.push(i / 9)
+    }
+    let out: [u64; 2] = [0, 0]
+    let some: u64 = 0
+    for t in 0u64..200u64 {
+        r = r ^ (r << 13)
+        r = r ^ (r >> 7)
+        r = r ^ (r << 17)
+        let held: [u64; 2] = [r & 31, (r >> 9) & (31u64 << 40)]
+        let active = r >> 60 & 7
+        let from = r / 11 % 90
+        let inside: i64 = if t % 2 == 0 { -1 } else { (from / 9).to_i64() }
+        let n = mind_ready(rows, held[0], held[1], active, inside, from, mut out[0..2])
+        let count: u64 = 0
+        for i in 0u64..90u64 {
+            let ok = i >= from && ((active >> (i / 9 % 3)) & 1 == 1 || (i / 9).to_i64() == inside)
+            for b in 0u64..128u64 {
+                let has = (held[b / 64] >> (b % 64)) & 1 == 1
+                if (rows[i * 6 + b / 64] >> (b % 64)) & 1 == 1 && !has { ok = false }
+                if (rows[i * 6 + 2 + b / 64] >> (b % 64)) & 1 == 1 && has { ok = false }
+            }
+            assert(((out[i / 64] >> (i % 64)) & 1 == 1) == ok)
+            if ok { count += 1 }
+        }
+        assert(n == count)
+        some += count
+    }
+    assert(some > 200)
 }

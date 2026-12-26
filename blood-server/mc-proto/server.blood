@@ -631,7 +631,7 @@ pub fn serve_live_20tps_with_rcon(
 }
 
 /// Parses CLI flags and runs the unified pure-Blood MC 1.21.1 server.
-pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn run_cli_server() -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } {
     let args = std.os.args()
     let cfg = ServerConfig.default()
     // Drop-in mode: `--pack <server dir>`, or started with no inputs inside a server folder.
@@ -884,12 +884,13 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         host.operators = read_operators(pack_dir)
         host.ops_file = std.path.join(pack_dir, "ops.json")
         let jar: str = game_jar(pack_dir)
-        std.sys.Stdio.eprintln(if host.overworld_gen.router.structures is .Some(lib) { "mchyper-blood: structures from ${lib.templates.len()} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
+        let templates: u64 = Shared.with_mutex(host.ground.land) { mut eng => if eng.router.structures is .Some(lib) { lib.templates.len() } else { 0u64 } }
+        std.sys.Stdio.eprintln(if templates > 0u64 { "mchyper-blood: structures from ${templates} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
         host.loot.world_seed = host.seed
         host.loot.load_sequences(cfg.world_dir)
         host.scores.load(cfg.world_dir)
         if host.scores.unreadable { std.sys.Stdio.eprintln("mchyper-blood: CANNOT READ data/scoreboard.dat, so the scoreboard starts empty and is not saved") }
-        let tables: u64 = host.loot.read_jar(jar)
+        let tables: u64 = host.loot.read_jar(jar, host.begun_in)
         std.sys.Stdio.eprintln(if tables > 0u64 { "mchyper-blood: ${tables} loot tables" } else { "mchyper-blood: NO LOOT TABLES, so mobs and chests give nothing: cannot read ${jar}" })
     }
     host.local_only = pack_dir.is_empty() && ip == std.sys.Ipv4Addr.LOCALHOST
@@ -956,7 +957,18 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
     }
 
     let exit_code: u8 = try {
-        serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, lib, move host)?
+        // The ground is made beside the world, which ends that thread as it is let go.
+        let GroundWork { land, asks, made, world_dir, packed } = host.share_ground_work()
+        let served = scope {
+            let maker = fork { make_ground(asks, made, move land.share(), world_dir, packed) }
+            let served = try serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, lib, move host)
+            maker.join_ok()
+            served
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Sink.release(move made)
+        Shared.release_mutex(move land)
+        served?
         0u8
     } catch {
         std.sys.IoError { .. } => {
