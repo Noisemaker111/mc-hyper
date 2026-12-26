@@ -12,7 +12,7 @@ public class Judge {
         List<URL> jars = new ArrayList<>();
         for (String d : new String[] { "libraries", "mods" }) try (Stream<Path> s = Files.walk(server.resolve(d))) {
             for (Path p : (Iterable<Path>) s.filter(p -> p.toString().endsWith(".jar")).sorted()::iterator) {
-                boolean game = p.toString().contains("neoforge-") && p.toString().endsWith("-server.jar");
+                boolean game = p.toString().contains("neoforge-") && (p.toString().endsWith("-server.jar") || p.toString().endsWith("-client.jar"));
                 jars.add(game ? 0 : jars.size(), p.toUri().toURL()); // the game with NeoForge's changes before Mojang's own
             }
         }

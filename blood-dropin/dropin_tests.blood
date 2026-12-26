@@ -540,3 +540,41 @@ test "pages: the heap and compiled code are found, stacks and files are not" {
     assert(got[1].from == 0x7f0000000000 && got[1].to == 0x7f0000400000 && got[1].code)
     assert(stretches(std.bytes.of_str(maps), 5000000000).len() == 1)
 }
+
+test "hidden_boxes: only rows wholly behind a plane, never an empty or an endless one" {
+    // a view down +z from (10, 5, -3): near, far, and four slanted sides
+    let planes: Vec<f64> = [1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, -0.5, 0.0, 0.0, -1.0, 90.0]
+    let boxes: Vec<f64> = Vec.filled<f64>(96 * 3, 0.0 / 0.0)
+    let seed: u64 = 88172645463325252
+    for i in 0u64..48u64 {
+        if i % 7 == 6 { continue }
+        for k in 0u64..3u64 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            let low = (seed % 2000).to_f64() * 0.1 - 100.0
+            let at = i / 16 * 96 + i % 16 + k * 16
+            boxes[at] = if i == 20 { 0.0 - 1.0 / 0.0 } else { low }
+            boxes[at + 48] = if i == 20 { 1.0 / 0.0 } else { low + 0.25 * (i % 9).to_f64() }
+        }
+    }
+    let out: Vec<i32> = [0, 0, 0]
+    assert(hidden_boxes(boxes, planes, 10.0, 5.0, -3.0, 1.0, mut out.items.slice_mut(0, 3)) == 3)
+    let eye: Vec<f64> = [10.0, 5.0, -3.0]
+    let hidden: u64 = 0
+    for i in 0u64..48u64 {
+        let want = false
+        for p in 0u64..6u64 {
+            let far = planes[p * 4 + 3]
+            for k in 0u64..3u64 {
+                let n = planes[p * 4 + k]
+                let at = i / 16 * 96 + i % 16 + k * 16
+                far += n * (if n < 0.0 { boxes[at] - 1.0 - eye[k] } else { boxes[at + 48] + 1.0 - eye[k] })
+            }
+            if far < 0.0 { want = true }
+        }
+        if want { hidden += 1 }
+        assert(((out[i / 16] >> (i % 16).to_i32()) & 1 == 1) == want)
+    }
+    assert(hidden > 10 && hidden < 41)
+}
