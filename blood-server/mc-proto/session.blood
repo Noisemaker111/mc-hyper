@@ -7,7 +7,6 @@ namespace mc_proto
 pub const PLAYER_TRACK_RANGE: i32 = 128i32
 pub const PLAYER_VIEW_RANGE: i32 = 128i32
 pub const TIME_SYNC_INTERVAL_TICKS: u64 = 20u64 // broadcast SetTime every 1s
-pub const MAX_UNACKED_CHUNK_BATCHES: u64 = 16u64 // Vanilla PlayerChunkSender window with headroom for teleports
 
 pub fn send_packet(mut conn: ConnState, packet_id: i32, payload: [u8]) {
     encode_frame(mut conn.tx, packet_id, payload, conn.compression_threshold)
@@ -157,8 +156,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let center = encode_set_center_chunk(join_cx, join_cz)
     send_packet(mut conn, S2C_SET_CENTER_CHUNK, center.view_of())
 
-    // 7-9. Queue chunk window centered at (join_cx, join_cz) and flush first batch (<=25 chunks).
-    //      For radii > 2 (e.g. 49 chunks at radius=3), remaining chunks pace via ChunkBatchReceivedC2S (0x08).
+    // 7. The chunks in view wait their turn at the end of each tick.
     host.load_unsent_corners(conn.dimension, join_cx, join_cz)
     let coords = collect_tracked_chunk_coords(join_cx, join_cz, host.chunk_radius)
     conn.sent_chunks.clear()
@@ -166,7 +164,6 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     for i in 0u64..coords.len() {
         conn.pending_chunk_queue.push(coords[i])
     }
-    let _ = flush_next_chunk_batch(mut conn, mut host, 25u64)
 
     // 10. Self PlayerInfoUpdate (0x3E) so client tab list has own entry immediately
     let self_info = encode_player_info_add(conn.uuid.view_of(), conn.username, conn.game_mode, 0)
@@ -232,6 +229,8 @@ pub fn stream_chunks_for_player(
         }
     }
 
+    nearest_first(mut slots[actor_idx].conn)
+
     // 3. Send ForgetLevelChunk (0x21) for chunks no longer in view and remove from sent_chunks
     let i: u64 = slots[actor_idx].conn.sent_chunks.len()
     while i > 0u64 {
@@ -286,14 +285,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         conn.teleports_confirmed += 1u64
     } else if packet_id == C2S_CHUNK_BATCH_RECEIVED {
         let (cpt, _end) = read_f32_be(payload, 0u64)?
-        if cpt < 0.0f32 {
-            fail WireError.InvalidData
-        }
-        conn.desired_chunks_per_tick = if cpt < 1.0f32 { 1.0f32 } else if cpt > 64.0f32 { 64.0f32 } else { cpt }
-        if conn.unacked_chunk_batches > 0u64 {
-            conn.unacked_chunk_batches -= 1u64
-        }
-        conn.chunk_batches_acked += 1u64
+        batch_taken(mut conn, cpt)
     } else if packet_id == C2S_CLIENT_COMMAND {
         if payload.len() == 0u64 {
             conn.client_ticks_ended += 1u64
