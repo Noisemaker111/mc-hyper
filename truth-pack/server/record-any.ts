@@ -18,7 +18,7 @@ import { both, GRACE, reliable, TICKS } from "./compare.ts";
 import { folder, installed, javaFor, stacks, type File, type Loader, type Stack } from "./folders.ts";
 import { CACHE, HERE, PACK, RAW, frames, lines, marks, onClockOf, save, type Line, type WideRecorded } from "./pack.ts";
 import { Player } from "./player.ts";
-import { back, modded, NAME, namesFrom, plugins, pluginsBack, Said, vanilla, type Names, type Script } from "./scripts.ts";
+import { back, modded, NAME, namesFrom, plugins, pluginsBack, Said, today, vanilla, type Names, type Script } from "./scripts.ts";
 import { observeAny, type Learned } from "./seen.ts";
 import { HOME, settings, versionRound, WIDE } from "./wide.ts";
 import { version, type VersionData } from "./wire.ts";
@@ -198,20 +198,26 @@ async function take(round: string, n: number) {
   rmSync(dir, { recursive: true });
 }
 
-/** Another release's player set to what this release's console said. Asked for are the steps both scripts have and gave as many
- * commands in; in one where a page of blocks, items or mobs is longer in one release, the console says this release's page all the
- * same, for the world has to be as it was when the next step begins. */
+/** What a command puts, gives or calls up, by today's name. */
+const RENAMED: Record<string, string> = { grass: "short_grass" };
+const things = (command: string) => { const [, old] = /^summon (\w+) /.exec(command) ?? []; const name = old ?? /^(?:setblock|summon|give|item|replaceitem) .*?minecraft:(\w+)/.exec(command)?.[1] ?? ""; return today(RENAMED[name] ?? name); };
+
+/** Another release's player set to what this release's console said. Asked for are the steps both scripts have in which their
+ * commands name the same things, and what clears such a step away. A page of blocks, items or mobs is another where a release has
+ * more of them: the console says this release's all the same, for the world has to be as it was when the next step begins. */
 function saidAs(own: Line[], home: Line[]): { lines: Line[]; steps: Set<string> } {
   const cut = (all: Line[]) => { const out: { name: string; lines: Line[] }[] = [{ name: "", lines: [] }]; for (const l of all) { out.at(-1)!.lines.push(l); if (l.kind === "K") { out.at(-1)!.name = l.rest; out.push({ name: "", lines: [] }); } } return out; };
   const theirs = new Map(cut(home).map((s) => [s.name, s.lines.filter((l) => l.kind === "R")])), steps = new Set<string>();
+  let other = false; // whether what stands is another page's
   const lines_ = cut(own).flatMap((s) => {
-    const said = theirs.get(s.name), mine = s.lines.filter((l) => l.kind === "R").length;
-    if (said?.length !== mine) {
+    const said = theirs.get(s.name), mine = s.lines.filter((l) => l.kind === "R"), clears = mine.length > 0 && mine.every((l) => l.rest.startsWith("kill @e"));
+    other = said?.length !== mine.length || said.some((l, i) => things(l.rest) !== things(mine[i].rest)) || (clears && other);
+    if (said?.length !== mine.length) {
       const page = home.findIndex((l) => l.kind === "K" && l.rest === s.name), before = home.findLastIndex((l, i) => i < page && l.kind === "K"), start = s.lines[0].at, end = s.lines.at(-1)!.at;
       const theirs = page < 0 ? [] : home.slice(before + 1, page).filter((l) => l.kind === "R" || l.kind === "A").map((l) => ({ ...l, at: Math.min(end, start + l.at - home[before + 1].at) }));
       return [...s.lines.filter((l) => !/^[RAK]$/.test(l.kind)), ...theirs].sort((a, b) => a.at - b.at).concat(s.lines.filter((l) => l.kind === "K"));
     }
-    steps.add(s.name);
+    if (!other) steps.add(s.name);
     let k = 0;
     return s.lines.map((l) => (l.kind === "R" ? { ...l, rest: said[k++].rest } : l));
   });

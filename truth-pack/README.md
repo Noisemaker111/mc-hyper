@@ -9,13 +9,12 @@ bun truth-pack/server/score.ts --family plugins  # the same for a whole family: 
 bun truth-pack/server/score.ts craft/place-chest # one feature
 bun truth-pack/server/score.ts --json            # one line for tools: product, matched, total, each family's count, every feature's pass;
                                                            # with no score, {product, finished: false, error} and exit 1
-bun truth-pack/server/score.ts --record          # the whole score, written down in server-score.json, the front README and the scoreboard
 bun truth-pack/server/score.ts --door-two        # Hyper MC door two: the same for servers with mods, and whose code ran
 ```
 
 No game and no client runs, and no Java but the class files door two's mods need. It runs on Linux and Windows and gives the same score on both. It needs `bun`, `blood`, `git`, `curl` and a `tar` that knows xz (Windows has one); the first run on a machine fetches the servers, mods and plugins it plays on (each checked by hash), lets their own installers unpack them, fetches the Blood packages the server's lock names, and compiles the server from nothing, some minutes. Every run builds the server from its sources into a folder of its own: only what changed is compiled, and no finished server or old result is ever taken from a cache. Trunk has a build folder of its own, so it is compiled once when trunk changes, and never twice at a time. Each part of the work says its name and how long it took, and a run that fails or passes 285 seconds says which part it was in.
 
-`score.ts --record` writes the whole score to [`server-score.json`](../server-score.json) with the server's commit, the recordings, the machine and the time, and writes the sentences in the front README and the scoreboard from it; a test fails if either says anything else. It refuses on a machine so busy that a round ran out of time.
+The merge queue runs the whole score for every change and publishes its own result on the [`score` branch](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md); nobody types one. A round that ran out of time among the others is played once more by itself, and then counts as it is.
 
 **The pack is still too small to report a percentage from.** It is scripted play on quiet worlds, and it has no part builders cannot see. See [what is missing](#what-is-missing).
 
@@ -28,6 +27,8 @@ No game and no client runs, and no Java but the class files door two's mods need
 | Servers of other releases | the same eight, and 1.21.1 | 459 | 14, all on 1.21.1: the server refuses the other releases' folders |
 | Plugins | Paper 1.21.1 with 15 plugins | 52 | 3 |
 | Mods (door two, its own product and number) | Fabric 1.21.1 with 7 mods and with 9 and what they need, NeoForge 1.21.1 with 9 and what they need | 249 | no score yet, see below |
+
+A client of another release is asked only for steps in which its script and 1.21.1's name the same things. Its pages of blocks, items and mobs mostly differ from 1.21.1's, so apart from 1.20.1 those are not checked for clients: that needs stock 1.21.1 recorded playing each release's pages.
 
 A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The vanilla number moves by a few from run to run, because the server rolls dice of its own; `door` calls a feature lost only when it fails three times.
 
@@ -72,12 +73,12 @@ Everything stock did every time has to happen in the same order, as often, and a
 | Where a thing is, and its speed | 0.25 blocks, 0.1 blocks a tick | Asked for only where stock's takes agree to a tenth of that |
 | A sound's or particle's place; volume, pitch, spread | 0.5 blocks; 0.02 | The same |
 | The clock when it is set | 21 ticks, heard within a second of `/time`; a clock packet outside the once-a-second beat is wrong | It is told once a second, and where in that second the command falls is chance |
-| How much mobs roam | Half of stock's least to twice its most, strides a quarter longer | Where a mob strolls is chance, how much is not |
+| How much mobs roam | Half of stock's least to twice its most, strides a quarter longer, turns from a quarter of the least | Where a mob strolls is chance, how much is not |
 | Light that changes in play | Each section stock always relit has to be, to a light stock showed there; the moment is free, and other sections are not held against you. A chunk is let off if you had sent all eight around it sooner than stock's slowest take had its light to tell | Lava creeps at the edge of view from when the server starts; stock tells of a chunk's light only while one beside it is unsent |
 | Lists stock keeps in no order (effect swirls, attributes) | Compared as sets | They are ordered by memory address |
 | Animals' idle voices, rain fading in, breath, burning and cooking counters | Not asked for | They run by chance or by the tick |
 
-Stock's own takes, each scored against the rest before the unreliable features were left out, matched 92% of features. Taking any kind of packet away from a stock take lowers its score: movement, rotation, velocity, time and light are all counted.
+Stock's own takes, each scored against the rest before the unreliable features were left out, matched 92% of features. Against the finished pack every kept take has to pass in full: a demand one of them does not meet is dropped, and what one of them did beyond it is allowed. Taking any kind of packet away from a stock take lowers its score: movement, rotation, velocity, time and light are all counted.
 
 Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, and then goes on from the recorded moment. Where it acted on seeing its food bar fall or its potion burst, the act waits for yours, by half a second at most; where it only waited to arrive in a world or for the night to end, likewise (a second and a half for the night). An answer given at once is dated to the moment it was asked, not to the start of that tick. An old client's round is its own acts with 1.21.1's commands, so where the two recordings differ in how often a thing happens, anything between passes, and what a skipped page left standing may go when the next step clears it. A replayed client cannot otherwise react: if MC Hyper goes wrong early in a round, later steps of that round can fail for it. It draws nothing, so nothing here is about how the game looks.
 
