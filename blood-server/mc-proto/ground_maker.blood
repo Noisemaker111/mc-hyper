@@ -101,6 +101,8 @@ pub fn WorldHost.give_maker(mut host: WorldHost, move maker: GroundMaker) {
 }
 
 /// Puts the generator back, with the chunk it made.
+///
+/// @derived net/minecraft/server/level/ChunkMap.scheduleChunkGeneration
 priv fn WorldHost.take_back(mut host: WorldHost, move back: GroundDone) {
     let GroundDone { ground, gen } = move back
     host.ground.spare.push(std.mem.replace(mut host.overworld_gen, move gen))
@@ -168,22 +170,39 @@ pub fn saved_chunk(path: str, at: mc_world.ChunkPos) -> Option<Vec<u8>> needs { 
     .Some(move out)
 }
 
-/// Whether a stored chunk was saved before it was finished. One that does not say is of a release that saved none so.
+/// How far a stored chunk had been made when it was saved. One that does not say is of a release that saved none unfinished.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.getChunkTypeFromTag
-priv fn is_half_made(raw: [u8]) -> bool {
+priv fn saved_status(raw: [u8]) -> str {
     // A string tag, its name's length and its name, wherever the writer's map put it.
     let key = std.bytes.of_str("Status")
-    if raw.len() < 11u64 { return false }
+    if raw.len() < 11u64 { return "" }
     for i in 0u64..raw.len() - 10u64 {
         if raw[i] != 8u8 || raw[i + 1u64] != 0u8 || raw[i + 2u64] != 6u8 { continue }
         let same = for k in 0u64..6u64 { if raw[i + 3u64 + k] != key[k] { break false } } else { true }
         if !same { continue }
         let end: u64 = i + 11u64 + (raw[i + 9u64].to_u64() << 8u64) + raw[i + 10u64].to_u64()
-        if end > raw.len() { return false }
-        return end > i + 11u64 && (end < i + 15u64 || raw[end - 4u64] != 'f' || raw[end - 3u64] != 'u' || raw[end - 2u64] != 'l' || raw[end - 1u64] != 'l')
+        if end > raw.len() { return "" }
+        return std.text.from_utf8_slice(raw[i + 11u64..end]) catch { std.Malformed { .. } => "" }
     }
-    false
+    ""
+}
+
+/// Whether a stored chunk was saved before it was finished.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.getChunkTypeFromTag
+priv fn is_half_made(raw: [u8]) -> bool {
+    let status: str = saved_status(raw)
+    !status.is_empty() && !status.ends_with("full")
+}
+
+/// Whether what stands on a stored chunk's ground was put there before it was saved, carts and mobs with it: those are not
+/// made a second time, so they take no more entity numbers.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateFeatures
+pub fn is_furnished(raw: [u8]) -> bool {
+    let status: str = saved_status(raw)
+    status.ends_with("features") || status.ends_with("light") || status.ends_with("spawn")
 }
 
 /// Whether a chunk is held, finished, in the overworld's region files.

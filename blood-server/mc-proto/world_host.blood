@@ -609,6 +609,7 @@ pub fn WorldHost.load_or_generate(
 
         let disk_chunk: Option<mc_world.Chunk> = .None
         let disk_nbt: Vec<u8> = []
+        let furnished = false
 
         let mca_idx: u64 = for mi in 0u64..loaded_mcas.len() {
             if loaded_mcas[mi].pos == rp { break mi }
@@ -635,7 +636,7 @@ pub fn WorldHost.load_or_generate(
                         if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
                             let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                         }
-                    }
+                    } else { furnished = is_furnished(raw_buf.view_of()) }
                 }
             }
         }
@@ -681,7 +682,8 @@ pub fn WorldHost.load_or_generate(
                     // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain + loot chests
                     if wg_generated == 0u64 && disk_loaded == 0u64 { overworld_gen.land.begin(center_cx, center_cz, std.num.min(chunk_radius, 5) + 1) }
                     let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
-                    mobs.next_entity_id += overworld_gen.land.take_made()
+                    let made: i32 = overworld_gen.land.take_made()
+                    if !furnished { mobs.next_entity_id += made }
                     if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                         let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                     }
@@ -853,6 +855,7 @@ pub fn WorldHost.ensure_chunk_loaded(
     let rp = cp.region_pos()
     let disk_chunk: Option<mc_world.Chunk> = .None
     let disk_nbt: Vec<u8> = []
+    let furnished = false
 
     if host.world_dir != "" {
         if saved_chunk(region_file_path(host.world_dir, rp), cp) is .Some(raw) {
@@ -867,7 +870,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                 }
                 keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, raw_buf.view_of())
                 disk_nbt = move raw_buf
-            }
+            } else { furnished = is_furnished(raw_buf.view_of()) }
         }
 
         if host.only_ground { host.far_entities.push((cp, [])) } else { hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp) }
@@ -892,7 +895,7 @@ pub fn WorldHost.ensure_chunk_loaded(
                 host.worldgen_chunks_generated += 1u64
                 generated = true
                 let MadeGround { chunk: wg_chunk, nbt: wg_nbt, placed, made, .. } = host.new_ground(cp)
-                host.mobs.next_entity_id += made
+                if !furnished { host.mobs.next_entity_id += made }
                 if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                 }
