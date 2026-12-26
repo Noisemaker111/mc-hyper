@@ -7,6 +7,7 @@ import org.bukkit.Server;
 import org.bukkit.command.CommandMap;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginManager;
+import org.bukkit.plugin.SimplePluginManager;
 
 /**
  * Paper's plugin manager does the events, permissions and enabling ({@code HostPluginManager}
@@ -16,8 +17,9 @@ public abstract class PluginManagerBase implements PluginManager {
     protected final PaperPluginManagerImpl real;
     final LinkedHashMap<String, Plugin> loaded = new LinkedHashMap<>();
 
-    protected PluginManagerBase(Server server, CommandMap commands) {
-        real = new PaperPluginManagerImpl(server, commands, null);
+    /** As on Paper, permissions live in {@code bukkit}'s own maps: permission plugins swap those for theirs. */
+    protected PluginManagerBase(Server server, CommandMap commands, SimplePluginManager bukkit) {
+        real = new PaperPluginManagerImpl(server, commands, bukkit);
     }
 
     public Plugin getPlugin(String name) { return loaded.get(name.replace(' ', '_').toLowerCase(Locale.ENGLISH)); }

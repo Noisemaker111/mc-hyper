@@ -37,7 +37,7 @@ public final class Stubs {
         write(out, "HostScheduler", "SchedulerBase", "", "", "BukkitScheduler", null);
         write(out, "HostUnsafe", "UnsafeBase", "", "", "UnsafeValues", "org.bukkit.craftbukkit.util.CraftMagicNumbers.INSTANCE");
         write(out, "HostPluginManager", "PluginManagerBase",
-                "org.bukkit.Server server, org.bukkit.command.CommandMap commands", "server, commands", "PluginManager", "real");
+                "org.bukkit.Server server, org.bukkit.command.CommandMap commands, org.bukkit.plugin.SimplePluginManager bukkit", "server, commands, bukkit", "PluginManager", "real");
     }
 
     static void write(Path out, String name, String base, String params, String pass, String api, String forward) throws Exception {
