@@ -31,6 +31,53 @@ priv fn record_components(classes: [LoadedClass], cidx: u64, bi: u64) -> Vec<Rec
     out
 }
 
+/// A component as `hashCode` and `equals` read it: the slot of its field, and the field's descriptor when that names
+/// a primitive (`L` for any reference).
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+@derive(Copy, bind.Pack)
+pub struct RecordPart {
+    pub slot: u64
+    pub kind: u8
+}
+
+/// `RecordPart`s `from` up to `to` of `VmState.record_parts`.
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+@derive(Copy, bind.Pack)
+pub struct RecordLayout {
+    pub from: u64
+    pub to: u64
+}
+
+/// The layout of the record `cidx` for its bootstrap method `bi`, worked out once.
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv fn record_layout(mut vm: Vm, cidx: u64, bi: u64) -> RecordLayout fails { JvmError } {
+    let key = (cidx << 32u64) | bi
+    if vm.state.record_layouts.lookup(key) is .Some(known) { return known }
+    let parts = record_components(vm.classes.view_of(), cidx, bi)?
+    let from = vm.state.record_parts.len()
+    for part in parts.view_of() {
+        let .Some(slot) = vm.classes.view_of()[cidx].instance_field_slots.lookup(part.field) else {
+            fail .TypeMismatch { detail: "ObjectMethods: record field not found" }
+        }
+        let kind = part.desc.byte(0u64)
+        vm.state.record_parts.push(RecordPart { slot, kind: if kind == 0x5bu8 { 0x4cu8 } else { kind } })
+    }
+    let layout = RecordLayout { from, to: vm.state.record_parts.len() }
+    vm.state.record_layouts.insert(key, layout)
+    layout
+}
+
+/// Component `at` of the record `obj`, an object of the record's class (records have no subclasses).
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv fn record_value(state: VmState, obj: JvmVal, at: u64) -> JvmVal fails { JvmError } {
+    let id = jval_as_ref(obj)?
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "ObjectMethods: receiver is not an object" }
+    }
+    state.heap.fields_of(idx.to_u64())[state.record_parts.view_of()[at].slot]
+}
+
 /// @derived java/lang/runtime/ObjectMethods.bootstrap
 priv fn record_field(state: VmState, classes: [LoadedClass], obj: JvmVal, field: str) -> JvmVal fails { JvmError } {
     let id = jval_as_ref(obj)?
@@ -57,10 +104,10 @@ priv fn canonical_float_bits(v: JvmVal) -> u64 {
 
 /// The `hashCode` of one component, as its wrapper class computes it.
 /// @derived java/lang/runtime/ObjectMethods.makeHashCode
-priv fn component_hash(mut vm: Vm, v: JvmVal, desc: str, sp: u64, next_local_base: u64) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if desc == "Z" { return if jval_as_int(v)? != 0i32 { 1231i32 } else { 1237i32 } }
-    if desc == "F" { return canonical_float_bits(v).to_u32().to_i32() }
-    if desc == "D" {
+priv fn component_hash(mut vm: Vm, v: JvmVal, kind: u8, sp: u64, next_local_base: u64) -> i32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if kind == 0x5au8 { return if jval_as_int(v)? != 0i32 { 1231i32 } else { 1237i32 } } // Z
+    if kind == 0x46u8 { return canonical_float_bits(v).to_u32().to_i32() } // F
+    if kind == 0x44u8 { // D
         let canon = canonical_float_bits(v)
         return ((canon ^ (canon >> 32u64)).to_u32()).to_i32()
     }
@@ -97,12 +144,12 @@ priv fn record_object_method(
     sp: u64,
     next_local_base: u64,
 ) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let parts = record_components(vm.classes.view_of(), cidx, bi)?
     if method == "hashCode" {
+        let layout = record_layout(mut vm, cidx, bi)?
         let h: i32 = 0i32
-        for i in 0u64..parts.len() {
-            let v = record_field(vm.state, vm.classes.view_of(), this, parts.view_of()[i].field)?
-            let ch = component_hash(mut vm, v, parts.view_of()[i].desc, sp, next_local_base)?
+        for i in layout.from..layout.to {
+            let v = record_value(vm.state, this, i)?
+            let ch = component_hash(mut vm, v, vm.state.record_parts.view_of()[i].kind, sp, next_local_base)?
             h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), ch)
         }
         return jval_int(h)
@@ -113,11 +160,12 @@ priv fn record_object_method(
         if oid == 0u32 { return jval_int(0i32) }
         let .Instance { idx: oi } = vm.state.heap.kinds.view_of()[oid.to_u64() - 1u64] else { return jval_int(0i32) }
         if vm.state.heap.instances.view_of()[oi.to_u64()].class_id.to_u64() != cidx { return jval_int(0i32) }
-        for i in 0u64..parts.len() {
-            let a = record_field(vm.state, vm.classes.view_of(), this, parts.view_of()[i].field)?
-            let b = record_field(vm.state, vm.classes.view_of(), other, parts.view_of()[i].field)?
-            let desc = parts.view_of()[i].desc.clone()
-            let same: bool = if desc == "F" || desc == "D" {
+        let layout = record_layout(mut vm, cidx, bi)?
+        for i in layout.from..layout.to {
+            let a = record_value(vm.state, this, i)?
+            let b = record_value(vm.state, other, i)?
+            let kind = vm.state.record_parts.view_of()[i].kind
+            let same: bool = if kind == 0x46u8 || kind == 0x44u8 {
                 canonical_float_bits(a) == canonical_float_bits(b)
             } else {
                 jval_equals_vm(mut vm, a, b, sp, next_local_base)?
@@ -127,6 +175,7 @@ priv fn record_object_method(
         return jval_int(1i32)
     }
     if method != "toString" { fail .TypeMismatch { detail: "ObjectMethods: unknown record method" } }
+    let parts = record_components(vm.classes.view_of(), cidx, bi)?
     let text = class_simple_name(vm.classes.view_of(), vm.state.class_map, vm.classes.view_of()[cidx].name)
     text.push("[")
     for i in 0u64..parts.len() {

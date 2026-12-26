@@ -131,17 +131,34 @@ pub fn builder_text(heap: JvmHeap, inst: u32) -> Option<str> {
     .Some(decode_java_bytes(heap.byte_arrays.view_of()[idx.to_u64()].view_of(), coder, count.to_u64()))
 }
 
+/// LATIN1 characters as text when all are ASCII.
+/// @derived java/lang/StringLatin1.newString
+pub fn ascii_bytes(src: [i8]) -> Option<str> {
+    let text = std.text.Builder.with_capacity(src.len())
+    for b in src {
+        if b < 0i8 { return .None }
+        text.push_byte(b.to_u8())
+    }
+    .Some(text.finish())
+}
+
+/// UTF-16 units as text when all are ASCII.
+/// @derived java/lang/StringUTF16.compress
+pub fn ascii_units(src: [u16]) -> Option<str> {
+    let text = std.text.Builder.with_capacity(src.len())
+    for unit in src {
+        if unit >= 128u16 { return .None }
+        text.push_byte(unit.to_u8())
+    }
+    .Some(text.finish())
+}
+
 /// The first `count` characters of a `String`-style `byte[]`: LATIN1 (coder 0) or little-endian UTF16 (1).
 /// @derived java/lang/StringUTF16.getChar
 pub fn decode_java_bytes(src: [i8], coder: i32, count: u64) -> str {
     if coder == 0i32 {
         // ASCII, as nearly all of it is, is its own UTF-8.
-        let plain = std.bytes.Bytes.with_capacity(count)
-        for k in 0u64..count {
-            if src[k] < 0i8 { break }
-            plain.push_byte(src[k].to_u8())
-        }
-        if plain.len() == count { return (move plain).into_str() ?? "" }
+        if ascii_bytes(src[0u64..count]) is .Some(text) { return text }
         let tb = std.text.Builder.new()
         for k in 0u64..count {
             let _n = tb.push_scalar(src[k].to_u8().to_u32())
@@ -175,6 +192,30 @@ pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
     let idx = arena_put(mut h.strings, mut h.free.strings, move text)
     h.forget_string(idx)
     h.new_object(.StringObj { idx })
+}
+
+/// `alloc_string` of text known to be ASCII, which nothing has to scan again.
+/// @derived java/lang/String.value
+pub fn JvmHeap.alloc_ascii(mut h: JvmHeap, move text: str) -> u32 {
+    let units = text.len()
+    let idx = arena_put(mut h.strings, mut h.free.strings, move text)
+    h.forget_string(idx)
+    h.know_ascii(idx, units)
+    h.new_object(.StringObj { idx })
+}
+
+/// `set_string` of text known to be ASCII.
+/// @derived java/lang/String.value
+pub fn JvmHeap.set_ascii(mut h: JvmHeap, idx: u32, move text: str) {
+    let units = text.len()
+    h.set_string(idx, move text)
+    h.know_ascii(idx, units)
+}
+
+/// @derived java/lang/String.coder
+priv fn JvmHeap.know_ascii(mut h: JvmHeap, idx: u32, units: u64) {
+    while h.str_infos.len() <= idx.to_u64() { h.str_infos.push(str_unknown()) }
+    h.str_infos[idx.to_u64()] = StrInfo { known: true, ascii: true, hashed: false, units: units.to_u32(), hash: 0i32 }
 }
 
 /// Cached facts about one host string.
@@ -213,13 +254,8 @@ pub fn JvmHeap.str_info(mut h: JvmHeap, idx: u32) -> StrInfo {
     while h.str_infos.len() <= at { h.str_infos.push(str_unknown()) }
     let cached = h.str_infos.view_of()[at]
     if cached.known { return cached }
-    let text: [u8] = h.strings.view_of()[at]
-    let ascii = for b in text {
-        if b >= 128u8 { break false }
-    } else {
-        true
-    }
-    let units = if ascii { text.len() } else { str_utf16_len(h.strings.view_of()[at]) }
+    let ascii = std.text.is_ascii(h.strings.view_of()[at])
+    let units = if ascii { h.strings.view_of()[at].len() } else { str_utf16_len(h.strings.view_of()[at]) }
     let info = StrInfo { known: true, ascii, hashed: false, units: units.to_u32(), hash: 0i32 }
     h.str_infos[at] = info
     info

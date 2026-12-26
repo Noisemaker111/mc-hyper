@@ -596,6 +596,27 @@ pub fn monitor_exit(mut state: VmState, key: u64) fails { JvmError } {
     state.monitor_exits += 1u64
 }
 
+/// Take (`enter`) or give back the monitor when that neither waits nor throws. False when it would, nothing changed.
+/// @derived JVMS §6.5.monitorenter, §6.5.monitorexit
+pub fn monitor_at_once(mut state: VmState, enter: bool, key: u64) -> bool {
+    let me = state.green.current
+    let held = state.green.monitors.lookup(key) ?? MonitorState { owner: me, count: 0u32 }
+    if enter {
+        if held.owner != me && me != 0u32 { return false }
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count + 1u32 })
+        state.monitor_enters += 1u64
+        return true
+    }
+    if held.owner != me || held.count == 0u32 { return false }
+    if held.count == 1u32 {
+        let _freed = state.green.monitors.remove(key)
+    } else {
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count - 1u32 })
+    }
+    state.monitor_exits += 1u64
+    true
+}
+
 /// @derived java/lang/Thread.holdsLock
 pub fn monitor_held(state: VmState, key: u64) -> bool {
     let .Some(held) = state.green.monitors.lookup(key) else { return false }

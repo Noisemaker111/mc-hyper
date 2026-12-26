@@ -84,9 +84,9 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
     if owner == "java/lang/CharSequence" {
         if name == "charAt" && desc == "(I)C" { return LEAF_CHAR_AT }
         if name == "length" && desc == "()I" { return LEAF_LENGTH }
-        return LEAF_NONE
+        if name == "subSequence" && desc == "(II)Ljava/lang/CharSequence;" { return LEAF_SUBSTRING }
     }
-    if owner == "java/lang/Object" {
+    if owner == "java/lang/Object" || owner == "java/lang/Comparable" || owner == "java/lang/CharSequence" {
         if name == "hashCode" && desc == "()I" { return LEAF_OBJECT_HASH }
         if name == "equals" && desc == "(Ljava/lang/Object;)Z" { return LEAF_OBJECT_EQUALS }
         return LEAF_NONE
@@ -120,6 +120,47 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
     LEAF_NONE
 }
 
+/// The `String` constructor `STRING_INITS[which]` on the operands at `at`, when it copies ASCII characters out of a
+/// builder or an array. False, nothing changed, for any other source.
+/// @derived java/lang/String.<init>
+priv fn string_from_ascii(which: u32, at: u64, mut state: VmState) -> bool {
+    let string = leaf_ref(state.eval_stack.view_of()[at])
+    let source = leaf_ref(state.eval_stack.view_of()[at + 1u64])
+    if string == 0u32 || source == 0u32 { return false }
+    let .StringObj { idx: to } = state.heap.kinds.view_of()[string.to_u64() - 1u64] else { return false }
+    let made: Option<str> = match state.heap.kinds.view_of()[source.to_u64() - 1u64] {
+        .Instance { idx } => {
+            let .Some(layout) = state.heap.builder_layouts.lookup(state.heap.instances.view_of()[idx.to_u64()].class_id) else { return false }
+            let fields = state.heap.fields_of(idx.to_u64())
+            let .Ref { id: value } = fields[layout.value] else { return false }
+            let .Int { v: count } = fields[layout.count] else { return false }
+            if value == 0u32 || count < 0i32 || fields[layout.coder] != jval_int(0i32) { return false }
+            let .ByteArray { idx: bytes } = state.heap.kinds.view_of()[value.to_u64() - 1u64] else { return false }
+            let all = state.heap.byte_arrays.view_of()[bytes.to_u64()].view_of()
+            if count.to_u64() > all.len() { return false }
+            ascii_bytes(all[0u64..count.to_u64()])
+        }
+        .CharArray { idx } => {
+            let all = state.heap.char_arrays.view_of()[idx.to_u64()].view_of()
+            let from: u64 = 0u64
+            let count = all.len()
+            if which == 1u32 {
+                let .Int { v: offset } = state.eval_stack.view_of()[at + 2u64] else { return false }
+                let .Int { v: length } = state.eval_stack.view_of()[at + 3u64] else { return false }
+                if offset < 0i32 || length < 0i32 || offset.to_u64() + length.to_u64() > count { return false }
+                from = offset.to_u64()
+                count = length.to_u64()
+            }
+            ascii_units(all[from..from + count])
+        }
+        _ => .None
+    }
+    let .Some(text) = made else { return false }
+    jit_string_rewritten(mut state, string)
+    state.heap.set_ascii(to, move text)
+    true
+}
+
 /// The object id of a non-null reference operand, else 0.
 /// @derived JVMS §2.4 reference types
 priv fn leaf_ref(v: JvmVal) -> u32 {
@@ -138,6 +179,7 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
     if id >= LEAF_STRING_INIT {
         // A null source throws or is a gap of its own: the ordinary call's.
         if leaf_ref(vm.state.eval_stack.view_of()[at + 1u64]) == 0u32 { return LEAF_MISS }
+        if string_from_ascii(id - LEAF_STRING_INIT, at, mut vm.state) { return LEAF_VOID }
         let desc = STRING_INITS[(id - LEAF_STRING_INIT).to_u64()]
         let args: Vec<JvmVal> = []
         for i in 0u64..count_method_args(desc) + 1u64 { args.push(vm.state.eval_stack.view_of()[at + i]) }
@@ -466,9 +508,12 @@ priv fn run_string_leaf(id: u32, at: u64, a0: JvmVal, mut state: VmState) -> u32
         if begin < 0i32 || end > n || begin > end { return LEAF_MISS }
         // The whole string is itself (java/lang/String.substring).
         if begin == 0i32 && end == n { return LEAF_VALUE }
-        let part: str = if info.ascii {
-            state.heap.strings.view_of()[idx.to_u64()][begin.to_u64()..end.to_u64()].clone()
-        } else {
+        if info.ascii {
+            let copied: str = state.heap.strings.view_of()[idx.to_u64()][begin.to_u64()..end.to_u64()].clone()
+            state.eval_stack[at] = .Ref { id: state.heap.alloc_ascii(move copied) }
+            return LEAF_VALUE
+        }
+        let part: str = {
             let units: Vec<i8> = []
             for k in begin..end {
                 let unit = state.heap.str_unit(idx, k) ?? 0i32
