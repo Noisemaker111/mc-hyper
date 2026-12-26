@@ -323,6 +323,32 @@ priv fn shrunk(b: Box) -> Box {
     Box { lo: [b.lo[0u64] + 0.00001, b.lo[1u64] + 0.00001, b.lo[2u64] + 0.00001], hi: [b.hi[0u64] - 0.00001, b.hi[1u64] - 0.00001, b.hi[2u64] - 0.00001] }
 }
 
+/// The teleport a client is waited for, and the tick it was last asked in.
+@derive(Copy)
+pub struct Pace {
+    asked: i32 = 0
+    asked_at: i64 = 0
+}
+
+/// Whether the client has not yet answered the last teleport. Nothing they click counts until then.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+pub fn teleport_unanswered(conn: ConnState) -> bool { conn.teleport_id > 1 && conn.confirmed_teleport != conn.teleport_id }
+
+/// Asks again for a teleport that has gone unanswered for a second.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.updateAwaitingTeleport
+pub fn ask_teleport_again(mut conn: ConnState, now: i64) {
+    if conn.pace.asked != conn.teleport_id {
+        conn.pace.asked = conn.teleport_id
+        conn.pace.asked_at = now
+    } else if now - conn.pace.asked_at > 20i64 {
+        send_back(mut conn)
+        conn.pace.asked = conn.teleport_id
+        conn.pace.asked_at = now
+    }
+}
+
 /// Whether a player may be where their client says: not if blocks would have stopped them more than
 /// a quarter of a block short, nor inside a block they were not in before.
 /// Not built: stock's limit on how fast a player may go.
@@ -359,15 +385,22 @@ pub fn take_move(mut conn: ConnState, host: WorldHost, to: (f64, f64, f64), look
     }
     conn.yaw = yaw
     conn.pitch = pitch
+    send_back(mut conn)
+    false
+}
+
+/// Puts the client back where the server has the player.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.teleport
+priv fn send_back(mut conn: ConnState) {
     conn.teleport_id += 1
     let back = std.bytes.Bytes.with_capacity(40u64)
     write_f64_be(mut back, conn.x)
     write_f64_be(mut back, conn.y)
     write_f64_be(mut back, conn.z)
-    write_f32_be(mut back, yaw)
-    write_f32_be(mut back, pitch)
+    write_f32_be(mut back, conn.yaw)
+    write_f32_be(mut back, conn.pitch)
     back.push_byte(0u8)
     write_varint(mut back, conn.teleport_id)
     send_packet(mut conn, S2C_SYNC_PLAYER_POS, back.view_of())
-    false
 }
