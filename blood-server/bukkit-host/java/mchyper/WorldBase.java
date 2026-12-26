@@ -370,10 +370,6 @@ public abstract class WorldBase implements World {
     public Block getHighestBlockAt(int x, int z, org.bukkit.HeightMap map) { return getBlockAt(x, getHighestBlockYAt(x, z, map), z); }
     public Block getHighestBlockAt(Location at, org.bukkit.HeightMap map) { return getHighestBlockAt(at.getBlockX(), at.getBlockZ(), map); }
 
-    public java.util.Collection<org.bukkit.entity.Entity> getNearbyEntities(org.bukkit.util.BoundingBox box) {
-        return getEntities().stream().filter(e -> box.overlaps(e.getBoundingBox())).toList();
-    }
-
     @Deprecated
     @SuppressWarnings("unchecked")
     public <T extends org.bukkit.entity.Entity> java.util.Collection<T> getEntitiesByClass(Class<T>... types) {
