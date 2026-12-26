@@ -17,6 +17,8 @@ pub struct LootData {
     pub told: Set<str>
     /// What a furnace makes of an item.
     pub smelts: Map<i32, i32>
+    /// The items newer than 1.21.1, or a mod's, by full name, as one of each.
+    pub later_items: Map<str, ItemStack> = Map.new()
     /// Whether blocks have tables, which they do from 1.14.
     pub has_blocks: bool = false
 }
@@ -124,6 +126,23 @@ pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.F
         data.files.insert(move key, move raw)
     }
     tables
+}
+
+/// Has the tables name the items a pack adds to the game's own.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.ITEM
+pub fn LootData.learn_items(mut data: LootData, pack: PackContent) {
+    for i in 0u64..pack.items.len() {
+        data.later_items.insert(pack.items[i].name.clone(), pack.stack(VANILLA_ITEMS + i.to_i64().to_i32(), 1, ItemData {}))
+    }
+}
+
+/// One of the item a table names, with the number older tables gave beside it.
+///
+/// @derived net/minecraft/world/level/storage/loot/entries/LootItem.createItemStack
+priv fn LootData.item_named(data: LootData, name: str, number: i32) -> Option<ItemStack> {
+    if item_of_any(name, number) is .Some(item) { return .Some(ItemStack { item_id: item, count: 1 }) }
+    if name.contains(":") { data.later_items.lookup(name) } else { data.later_items.lookup("minecraft:$name") }
 }
 
 // ---- random sequences -------------------------------------------------------------
@@ -366,7 +385,7 @@ priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ct
     if item.is_empty() { return false }
     if want.opt_field("items")? is .Some(items) && !is_named(data, "item", items, "minecraft:${item_name_1211(item.item_id)}")? { return false }
     // Before 1.20.5 the item, its tag and its enchantments stood beside each other.
-    if want.opt_str("item")? is .Some(one) && item_of_any(one, 0) != .Some(item.item_id) { return false }
+    if want.opt_str("item")? is .Some(one) && (if data.item_named(one, 0) is .Some(asked) { asked.item_id != item.item_id } else { true }) { return false }
     if want.opt_str("tag")? is .Some(tag) {
         let names: Vec<str> = []
         tag_names(data, "item", tag, mut names)?
@@ -799,7 +818,7 @@ priv fn expand(data: LootData, entry: std.json.Cursor, mut ctx: LootContext, mut
         let names: Vec<str> = []
         tag_names(data, "item", entry.field("name")?.as_str()?, mut names)?
         for name in names.view_of() {
-            if item_id_1211(name) is .Some(item) { picks.push(LootPick { weight, item, entry: raw.clone() }) }
+            if data.item_named(name, 0) is .Some(item) { picks.push(LootPick { weight, item: item.item_id, entry: raw.clone() }) }
         }
         return true
     }
@@ -835,8 +854,8 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
         "item" => {
             let name: str = entry.field("name")?.as_str()?
             ctx.old_item = name.clone()
-            match item_of_any(name, 0) {
-                .Some(item) => hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)?,
+            match data.item_named(name, 0) {
+                .Some(item) => hand_out(data, item, mut ctx, mut out)?,
                 .None => { ctx.unbuilt.push("item $name") },
             }
         },
@@ -847,7 +866,7 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
                 let names: Vec<str> = []
                 tag_names(data, "item", entry.field("name")?.as_str()?, mut names)?
                 for name in names.view_of() {
-                    if item_id_1211(name) is .Some(item) { hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)? }
+                    if data.item_named(name, 0) is .Some(item) { hand_out(data, item, mut ctx, mut out)? }
                 }
             }
         },
