@@ -77,16 +77,25 @@ priv fn old_kind(entity: str, field: str) -> Option<str> {
     }
 }
 
+/// A mannequin has a player's fields.
+///
+/// @derived net/minecraft/world/entity/Avatar.defineSynchedData
+priv fn laid_out_as(name: str) -> str { if name == "mannequin" { "player" } else { name.clone() } }
+
 /// Fits each of the server's entities to the client's: its own, or the one that stands in for it.
 pub fn Tables.load_entity_data(mut t: Tables) {
     let server = layout(SERVER_PROTO)
     let client = layout(t.proto)
+    // A kind newer than the server is told of as the newest release tells of it.
+    let newest = layout(NEWEST_PROTO)
     t.effect_colors_now = colors_of(SERVER_PROTO)
     t.effect_colors_then = colors_of(t.proto)
     for kind in 0..t.entity_names.len() {
         let name = t.entity_names[kind].clone()
-        if server.get_cloned(name) is .Some(fields) { t.data_from.insert(kind.to_i64(), fields) }
-        let own = client.get_cloned(name)
+        let told = server.get_cloned(name)
+        if told.is_none() { told = newest.get_cloned(laid_out_as(name)) }
+        if told is .Some(fields) { t.data_from.insert(kind.to_i64(), fields) }
+        let own = client.get_cloned(laid_out_as(name))
         if own.is_none() && kind < t.entities.len() {
             for other in 0..t.entities.len() {
                 if t.entities[other] != t.entities[kind] || other >= t.entity_names.len() { continue }

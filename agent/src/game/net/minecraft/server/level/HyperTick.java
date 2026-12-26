@@ -479,7 +479,7 @@ public final class HyperTick {
             }
             LevelChunkSection[] sections = c.getSections();
             for (int n = speed > 0 ? sections.length : 0; sec < n; sec++, roll = 0) {
-                if (!sections[sec].isRandomlyTicking()) continue;
+                if (roll == 0 && !sections[sec].isRandomlyTicking()) continue; // the game asks once, before its picks
                 while (why == 0 && roll < speed) {
                     roll++;
                     pick = pick * 3 + 1013904223;

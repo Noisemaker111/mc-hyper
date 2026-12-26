@@ -34,7 +34,7 @@ pub struct HostRequest {
 }
 
 /// A monitor's owning thread slot and recursion count (JVMS §2.11.10).
-@derive(Copy)
+@derive(Copy, bind.Pack)
 pub struct MonitorState {
     pub owner: u32
     pub count: u32
@@ -94,6 +94,9 @@ pub struct Green {
     /// and the other threads stay suspended for later calls. Their frames point at the `Vm`, so the host must keep
     /// it at one address (boxed) from the first call on.
     pub embedded: bool
+    /// A thread's first run waits until no other thread can go on: a start that is about to be saved must end with
+    /// no thread halfway through its work (`saved_start.blood`).
+    pub late_starts: bool
     /// Calls run on the caller's own stack, without a thread that could wait for the program's answer: asking for one fails.
     /// For thousands of small questions, each of which would first put a thread's stack far below the caller's.
     pub unanswered: bool
@@ -117,6 +120,7 @@ pub fn Green.new() -> Green {
         in_callback: 0u32,
         sliced_at: 0u64,
         embedded: false,
+        late_starts: false,
         unanswered: false,
         linger_until: 0u64,
         request: .None,
@@ -259,6 +263,13 @@ fn green_holds_exit(vm: Vm, i: u64) -> bool {
     thread.slot == 1u32 || !thread_is_daemon(vm, thread.thread_ref)
 }
 
+/// Whether the suspended thread `i` has not run yet and must let the others go first.
+/// @derived java/lang/Thread.start
+priv fn green_late(green: Green, i: u64) -> bool {
+    let thread = green.threads.view_of()[i]
+    green.late_starts && !thread.started && thread.slot != 1u32
+}
+
 /// How long a host's call may wait with every thread asleep.
 const EMBEDDED_WAIT_NS: u64 = 15_000_000_000u64
 
@@ -293,7 +304,7 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
             // The call is done: what is ready gets a short turn, and nothing is waited for.
             if now >= vm.state.green.linger_until { return .None }
             for i in 0u64..vm.state.green.threads.len() {
-                if green_runnable(vm, i, now) { return .Some(i) }
+                if !green_late(vm.state.green, i) && green_runnable(vm, i, now) { return .Some(i) }
             }
             return .None
         }
@@ -305,6 +316,7 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
         let due = 0u64
         let watched: Vec<i64> = []
         for i in 0u64..vm.state.green.threads.len() {
+            if green_late(vm.state.green, i) { continue }
             if green_runnable(vm, i, now) { return .Some(i) }
             let until = match vm.state.green.threads.view_of()[i].block {
                 .Park { until } => until
@@ -317,6 +329,11 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
                 _ => 0u64
             }
             if until != 0u64 && (due == 0u64 || until < due) { due = until }
+        }
+        // The newest: what the others wait for is what they started last.
+        for i in 0u64..vm.state.green.threads.len() {
+            let last = vm.state.green.threads.len() - 1u64 - i
+            if green_late(vm.state.green, last) { return .Some(last) }
         }
         if vm.state.green.embedded && (due == 0u64 && !watched.is_empty() || due > since + EMBEDDED_WAIT_NS) { due = since + EMBEDDED_WAIT_NS + 1u64 }
         if !watched.is_empty() {

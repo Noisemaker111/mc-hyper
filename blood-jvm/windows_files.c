@@ -555,15 +555,15 @@ static uint64_t granularity(void) {
 }
 
 // `FileChannelImpl.MAP_RO` 0, `MAP_RW` 1, `MAP_PV` 2. A view starts on a 64 KiB boundary, so the address
-// returned may sit inside it; `munmap` finds the view's base again.
-int64_t jvm_posix_mmap(int32_t fd, int32_t mode, int64_t pos, uint64_t len) {
+// returned may sit inside it; `munmap` finds the view's base again. `want`: the view's address, 0 for any.
+int64_t jvm_posix_mmap(uint64_t want, int32_t fd, int32_t mode, int64_t pos, uint64_t len) {
     HANDLE_OR_FAIL(h, fd);
     uint64_t skip = (uint64_t)pos % granularity(), from = (uint64_t)pos - skip, end = (uint64_t)pos + len;
     HANDLE mapping = CreateFileMappingW(h, NULL, mode == 0 ? PAGE_READONLY : mode == 1 ? PAGE_READWRITE : PAGE_WRITECOPY,
                                         (DWORD)(end >> 32), (DWORD)end, NULL);
     if (!mapping) return last_error();
     DWORD access = mode == 0 ? FILE_MAP_READ : mode == 1 ? FILE_MAP_WRITE : FILE_MAP_COPY;
-    uint8_t *view = MapViewOfFile(mapping, access, (DWORD)(from >> 32), (DWORD)from, (SIZE_T)(len + skip));
+    uint8_t *view = MapViewOfFileEx(mapping, access, (DWORD)(from >> 32), (DWORD)from, (SIZE_T)(len + skip), (void *)(uintptr_t)want);
     int64_t rc = view ? (int64_t)(uintptr_t)(view + skip) : last_error();
     CloseHandle(mapping);
     return rc;
