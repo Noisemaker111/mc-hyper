@@ -81,7 +81,7 @@ priv fn jit_give_cells(mut vm: Vm, cidx: u64, midx: u64, mut sites: Vec<JitSite>
     for i in 0u64..sites.len() {
         let site = sites.view_of()[i]
         if site.kind == SITE_CONST || site.kind == SITE_MATH { continue }
-        if site.kind == SITE_NEW || site.kind == SITE_ARRAY {
+        if site.kind == SITE_NEW || site.kind == SITE_ARRAY || (site.kind == SITE_LAMBDA && site.argc != 0u64) {
             sites[i] = jit_pool_site(mut vm.state, site)
             continue
         }
@@ -134,6 +134,11 @@ priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
             site.kind = SITE_ARRAY
             // `newarray` names one of eight types, from `T_BOOLEAN` (4) on.
             if op == 0xbcu8 { site.tag = code.view_of()[pc + 1u64].to_i32() - 3i32 }
+        } else if op == 0xbau8 && idx < pool.len() {
+            if pool[idx] is .InvokeDynamic { bsm_idx, descriptor, .. } && makes_lambda(vm, cidx, bsm_idx.to_u64()) {
+                site.kind = SITE_LAMBDA
+                site.argc = count_method_args(descriptor)
+            }
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
             if known != POLY_SITE || jit_polymorphic_call(pool[idx]) {

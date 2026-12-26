@@ -431,17 +431,23 @@ priv fn green_release(mut state: VmState, slot: u32) {
     for key in initializing.view_of() { let _gone = state.green.clinit_owner.remove(key) }
 }
 
+/// No stack is this many frames deep.
+const NO_DEPTH: u64 = 0xffffffffffffffffu64
+
 /// Run a new thread's body where its frames outlive the call that started it: a later call is made from
 /// elsewhere on the stack, so they start below an address every call stays above. Never returns to the caller.
 /// @derived java/lang/Thread.run
 priv fn green_sink(mut vm: Vm, slot: u32, class_id: u32, method_idx: u64, depth: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } {
     if AotBridgeC.green_sunk(mut vm.state.green.epoch, slot) == 0u32 {
         // It takes a megabyte of stack, for every call from a host: a level is large, so there are few.
-        let room: [u64; 256] = [0u64; 256]
-        room[depth % 256u64] = std.u64.black_box(depth)
+        if std.u64.black_box(depth) == NO_DEPTH {
+            // Never so: the frame has room for this and nothing clears it.
+            let room: [u64; 2048] = [depth; 2048]
+            let _kept = std.u64.black_box(room[std.u64.black_box(depth) % 2048u64])
+        }
         green_sink(mut vm, slot, class_id, method_idx, depth + 1u64)
         // Work after the call keeps a frame per level.
-        let _level = std.u64.black_box(room[(depth + 1u64) % 256u64])
+        let _level = std.u64.black_box(depth)
         return
     }
     green_body(mut vm, class_id, method_idx)
