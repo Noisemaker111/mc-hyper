@@ -50,7 +50,7 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 ## Result, 2026-12-26
 
-**26 of 30, and the outcome is not the same as plain Java's.** `journey` (13 of 13), `crowd` (6 of 6), `base` (3 of 3) and `rough` (4 of 4) are identical. `night` is not, so it earns 0 of 4: from tick 81 on the world changes differently (734 of 2,149 saved chunks differ). The cause is `chunk-tick.walk` (natural spawning and random ticks in Blood): the same jar without that one part repeats the night exactly, and with it the difference comes at the same tick every time. Its own checks, 3,117 in that run, found nothing wrong.
+**30 of 30, and the outcome is the same as plain Java's in all five.** Trunk at `c05f39e5`; `journey` read 1.05x on the whole server process (one run, busy machine). `night` was 0 of 4 when it was first recorded: natural spawning and random ticks in Blood changed the world from tick 81 on, which `journey` could not see and the part's own 3,117 checks did not find. #100 fixed it.
 
 ## Result of `journey` alone, 2026-12-25
 
