@@ -55,8 +55,8 @@ public class MovementFamily {
 
   static long section(double x, double y, double z) { return SectionPos.asLong((int) Math.floor(x) >> 4, (int) Math.floor(y) >> 4, (int) Math.floor(z) >> 4); }
 
-  public static void main(String[] a) throws Throwable {
-    java.io.PrintStream out = System.out;
+  /** The game started, and a level over the saved region with no entities in it. */
+  static <T extends Land> T land(Class<T> c, Path region) throws Exception {
     // NeoForge's build of the game asks which mods are installed: none
     for (Method m : Class.forName("net.neoforged.fml.loading.LoadingModList").getMethods()) if (m.getName().equals("of")) {
       Object[] none = new Object[m.getParameterCount()];
@@ -65,21 +65,28 @@ public class MovementFamily {
     }
     SharedConstants.tryDetectVersion();
     Bootstrap.bootStrap();
-    LightingFamily.World w = LightingFamily.load(Path.of(a[1]));
-    Land l = TrackingFamily.blank(Land.class);
+    LightingFamily.World w = LightingFamily.load(region);
+    T l = TrackingFamily.blank(c);
     l.world = w;
     l.border = new WorldBorder();
     TrackingFamily.set(l, ServerLevel.class, "dragonParts", new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
     TrackingFamily.set(l, Level.class, "profiler", (java.util.function.Supplier<Object>) () -> InactiveProfiler.INSTANCE);
     l.chunks = new LevelChunk[w.chunks.length];
     for (int i = 0; i < l.chunks.length; i++) {
-      LevelChunk c = l.chunks[i] = TrackingFamily.blank(LevelChunk.class);
-      TrackingFamily.set(c, ChunkAccess.class, "sections", w.chunks[i].getSections());
-      TrackingFamily.set(c, ChunkAccess.class, "levelHeightAccessor", LightingFamily.HEIGHTS);
-      TrackingFamily.set(c, LevelChunk.class, "level", l);
+      LevelChunk k = l.chunks[i] = TrackingFamily.blank(LevelChunk.class);
+      TrackingFamily.set(k, ChunkAccess.class, "sections", w.chunks[i].getSections());
+      TrackingFamily.set(k, ChunkAccess.class, "levelHeightAccessor", LightingFamily.HEIGHTS);
+      TrackingFamily.set(k, LevelChunk.class, "level", l);
     }
     l.sections = new EntitySectionStorage<>(Entity.class, k -> Visibility.TICKING);
     l.getter = new LevelEntityGetterAdapter<>(new EntityLookup<>(), l.sections);
+    return l;
+  }
+
+  public static void main(String[] a) throws Throwable {
+    java.io.PrintStream out = System.out;
+    Land l = land(Land.class, Path.of(a[1]));
+    LightingFamily.World w = l.world;
     MethodHandles.Lookup in = MethodHandles.privateLookupIn(Entity.class, MethodHandles.lookup());
     MethodHandle collide = in.unreflect(open(Entity.class.getDeclaredMethod("collide", Vec3.class))), ground = in.unreflect(open(Entity.class.getDeclaredMethod("checkSupportingBlock", boolean.class, Vec3.class)));
     VarHandle under = in.findVarHandle(Entity.class, "mainSupportingBlockPos", Optional.class), onGround = in.findVarHandle(Entity.class, "onGround", boolean.class);

@@ -9,6 +9,7 @@ public abstract class Entity {
     public final net.minecraft.world.phys.Vec3 mchyper$collide(net.minecraft.world.phys.Vec3 v) { return null; }
     public net.minecraft.world.level.Level level() { return null; }
     public final net.minecraft.world.phys.AABB getBoundingBox() { return null; }
+    public boolean touchingUnloadedChunk() { return false; }
     public float maxUpStep() { return 0; }
     public boolean onGround() { return false; }
     public net.minecraft.world.phys.Vec3 position() { return null; }

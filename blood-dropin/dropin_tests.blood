@@ -231,3 +231,39 @@ test "move_step: a floor stops a fall, a one-block wall is stepped up when it ma
     maps[4 * 64 + 17] = 0xffffffffffffffffu64
     assert(stands_on(maps, at, foot, mut found.items.slice_mut(0, found.len())) == -1)
 }
+
+test "in_plane: every box agrees with a look at each block" {
+    let maps: Vec<u64> = []
+    let seed: u64 = 88172645463325252
+    for i in 0u64..(8u64 * SECTION_WORDS) {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        maps.push(seed & (seed >> 1))
+    }
+    for c in 0i32..64i32 {
+        let at: Vec<i32> = [-1, 2, 0, 1, 2, 3, 4, 5, 0, 7, 8]
+        let x = c % 16 - 16
+        let y = 32 + c * 7 % 16
+        let z = c * 5 % 16
+        let w: u64 = (1 + c % 5).to_u64()
+        let h: u64 = (1 + c % 4).to_u64()
+        let d: u64 = (1 + c % 6).to_u64()
+        let plane: u64 = (c % 7).to_u64()
+        let out: Vec<u64> = [0, 0]
+        let n = in_plane(maps, at, plane, x, y, z, w, h, d, mut out.items.slice_mut(0, 2))
+        let want: i64 = 0
+        for k in 0u64..d { for j in 0u64..h { for i in 0u64..w {
+            let bx: u64 = (x + 16).to_u64() + i
+            let by: u64 = (y - 32).to_u64() + j
+            let bz: u64 = z.to_u64() + k
+            let slot: u64 = at[3 + by / 16 * 4 + bz / 16 * 2 + bx / 16].to_u64()
+            let cell: u64 = (by % 16 * 16 + bz % 16) * 16 + bx % 16
+            let hit = slot > 0 && (maps[(slot - 1) * SECTION_WORDS + plane * 64 + cell / 64] >> (cell % 64)) & 1 == 1
+            if hit { want += 1 }
+            let bit: u64 = (k * h + j) * w + i
+            assert(((out[bit / 64] >> (bit % 64)) & 1 == 1) == hit)
+        } } }
+        assert(n == want)
+    }
+}
