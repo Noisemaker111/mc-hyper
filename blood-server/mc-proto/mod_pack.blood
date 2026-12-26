@@ -28,6 +28,8 @@ pub struct ModPack {
     /// One VM once the pack runs, else none.
     vm: Vec<jvm.Vm>
     pub mods: u64
+    /// The pack's loader is NeoForge, else Fabric.
+    pub neoforge: bool
     /// Mods' start code: how many entry points there are, and how many ran.
     pub entry_points: u64
     pub started: u64
@@ -53,7 +55,7 @@ pub struct ModPack {
 
 /// @derived none
 pub fn ModPack.empty() -> ModPack {
-    ModPack { vm: [], mods: 0u64, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty(), content: PackContent {}, side: PackSide {}, held_now: [], known: Set.new() }
+    ModPack { vm: [], mods: 0u64, neoforge: false, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty(), content: PackContent {}, side: PackSide {}, held_now: [], known: Set.new() }
 }
 
 /// @derived none
@@ -103,9 +105,12 @@ pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.
         pack.error = why.clone()
         return why
     }
-    pack.woven = pack.vm.view_of()[0u64].state.image.woven_classes()
+    // Fabric's classes come woven from the image; a NeoForge pack weaves them with its own Sponge Mixin and transformers as the
+    // game loads them, and the VM counts those that came out different from the jar's.
+    pack.woven = if spec.loader is .NeoForge { pack.vm.view_of()[0u64].state.transformed_classes } else { pack.vm.view_of()[0u64].state.image.woven_classes() }
     // The layer asks for the game by Fabric's names; NeoForge runs it under Mojang's.
-    if spec.loader is .NeoForge {
+    pack.neoforge = spec.loader is .NeoForge
+    if pack.neoforge {
         pack.vm[0u64].use_game_names(MOJANG_NAMES)
         pack.count_neoforge_mods()
     } else {
