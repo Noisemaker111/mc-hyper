@@ -24,6 +24,7 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int cpath(const uint8_t *p, size_t len, char *out) {
@@ -203,6 +204,21 @@ int64_t jvm_posix_chown(const uint8_t *p, size_t len, int32_t fd, int32_t uid, i
     if (len == 0) return RC(fchown(fd, (uid_t)uid, (gid_t)gid));
     PATH(path, p, len);
     return RC(follow ? chown(path, (uid_t)uid, (gid_t)gid) : lchown(path, (uid_t)uid, (gid_t)gid));
+}
+
+// An open file's extended attributes, name and value at addresses: list them (`how` 0), get (1), set (2) or remove
+// (3) one. A length for the first two; a `size` of 0 asks how long.
+int64_t jvm_posix_xattr(int32_t fd, int32_t how, uint64_t name, uint64_t value, uint64_t size) {
+    const char *n = (const char *)(uintptr_t)name;
+    void *v = (void *)(uintptr_t)value;
+#ifdef __APPLE__
+    int64_t r = how == 0 ? flistxattr(fd, v, size, 0) : how == 1 ? fgetxattr(fd, n, v, size, 0, 0)
+              : how == 2 ? fsetxattr(fd, n, v, size, 0, 0) : fremovexattr(fd, n, 0);
+#else
+    int64_t r = how == 0 ? flistxattr(fd, v, size) : how == 1 ? fgetxattr(fd, n, v, size)
+              : how == 2 ? fsetxattr(fd, n, v, size, 0) : fremovexattr(fd, n);
+#endif
+    return r < 0 ? -(int64_t)errno : r;
 }
 
 // Times in nanoseconds since the epoch; a path, or `fd` when `len` is 0. INT64_MIN leaves a time alone.

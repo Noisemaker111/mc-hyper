@@ -2,7 +2,8 @@
 /// `jvm_jit_run` by what happened next (a reference-table miss, a site to link, an instruction the VM ran in
 /// place) and, for those `jit_call_in_place` took, whether it ran there, entered a compiled callee, or left compiled
 /// code for good. Each is keyed by compiled method and instruction; `run-pack` prints the busiest, with the member
-/// or class the instruction names, at the end (`PACK_JIT_EXITS`) and every few seconds while it runs.
+/// or class the instruction names, at the end (`PACK_JIT_EXITS`) and every few seconds while it runs; a server with a pack does once the
+/// pack has started.
 namespace jvm
 
 /// The kinds of exit, as `PACK_JIT_EXITS` prints them.
@@ -37,12 +38,12 @@ priv fn jit_census_name(vm: Vm, m: u64, pc: u64) -> str {
             _ => ""
         }
     }
-    "op=$op$what at ${vm.classes.view_of()[cidx].methods.view_of()[midx].full_key} pc=$pc"
+    "op=$op$what\tat ${vm.classes.view_of()[cidx].methods.view_of()[midx].full_key} pc=$pc"
 }
 
 /// Print the busiest exits on stderr: count, kind, instruction.
 /// @derived JVMS §2.6 frames
-priv fn jit_census_report(vm: Vm) needs { AotBridgeC } {
+pub fn jit_census_report(vm: Vm) needs { AotBridgeC } {
     if !vm.state.jit_census_on || vm.state.jit_census.is_empty() { return }
     let rows: Vec<(u64, u64)> = []
     let total = 0u64
@@ -63,4 +64,32 @@ priv fn jit_census_report(vm: Vm) needs { AotBridgeC } {
         let name = jit_census_name(vm, (k >> 32u64) & 0xffffffu64, k & 0xffffffffu64)
         AotBridgeC.trace_line(std.bytes.of_str("  $n ${CENSUS_KINDS[std.num.min(k >> 56u64, 5u64)]} $name").view_of())
     }
+    // The same by what the instruction names, wherever it is, and the calls the VM answers itself.
+    let families: Map<str, u64> = Map.new()
+    for r in rows.view_of() {
+        let name = jit_census_name(vm, (r.1 >> 32u64) & 0xffffffu64, r.1 & 0xffffffffu64)
+        let cut = name.split("\t")
+        let family = "${CENSUS_KINDS[std.num.min(r.1 >> 56u64, 5u64)]} ${cut.view_of()[0u64]}"
+        let before = families.lookup(family) ?? 0u64
+        families.insert(move family, before + r.0)
+    }
+    jit_census_top("PACK_JIT_FAMILIES", families, 150u64)
+    jit_census_top("PACK_HOST_CALLS", vm.state.profile_method_calls, 100u64)
+}
+
+/// The largest counts of `counts` on stderr under `title`.
+/// @derived none
+priv fn jit_census_top(title: str, counts: Map<str, u64>, most: u64) needs { AotBridgeC } {
+    let rows: Vec<(u64, str)> = []
+    let total = 0u64
+    for k in counts.keys_view() {
+        let n = counts.lookup(k) ?? 0u64
+        total += n
+        rows.push((n, k.clone()))
+    }
+    rows.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    AotBridgeC.trace_line(std.bytes.of_str("$title counted=$total kinds=${rows.len()}").view_of())
+    for i in 0u64..std.num.min(rows.len(), most) { AotBridgeC.trace_line(std.bytes.of_str("  ${rows.view_of()[i].0} ${rows.view_of()[i].1}").view_of()) }
 }

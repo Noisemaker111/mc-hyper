@@ -362,6 +362,12 @@ int64_t jvm_posix_chmod(const uint8_t *p, size_t len, int32_t fd, int32_t mode) 
     return set_readonly(path, mode);
 }
 
+// NTFS has no POSIX extended attributes.
+int64_t jvm_posix_xattr(int32_t fd, int32_t how, uint64_t name, uint64_t value, uint64_t size) {
+    (void)fd; (void)how; (void)name; (void)value; (void)size;
+    return -ENOSYS;
+}
+
 int64_t jvm_posix_chown(const uint8_t *p, size_t len, int32_t fd, int32_t uid, int32_t gid, int32_t follow) {
     (void)p, (void)len, (void)fd, (void)uid, (void)gid, (void)follow;
     return -L_ENOSYS;

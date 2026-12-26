@@ -4,6 +4,7 @@
 //                                                     clients, plugins, vanilla), saying what differs; <name> alone does the same
 //   bun truth-pack/server/score.ts --against <commit> refuses (exit 1) if a feature that commit matched no longer does
 //   bun truth-pack/server/score.ts --door-two         door two instead: the rounds with mods, and how much of the time ran in Blood
+//   bun truth-pack/server/score.ts --record           writes the whole score down: server-score.json, and README.md and scoreboard.md from it
 //   ... --json                                        one line: {product, matched, total, features: [{id, pass}]},
 //                                                     or, when there is no score, {product, finished: false, error} and exit 1
 // No game, no client and no Java runs. For the score and for door, every server, trunk's too, is built from its sources and
@@ -12,14 +13,16 @@
 // same server again without building it.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
-import { availableParallelism, homedir, tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { arch, availableParallelism, homedir, platform, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { distinct, lights, lightsOf, score, strolls, Timeline, whole, type Result } from "./compare.ts";
 import type { Engines } from "./engines.ts";
+import { EXE, link, untar } from "./files.ts";
 import { WHOLE, observe, saved, type Fact, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, frames, lines, load, placeWorld, recorded, recordedWide, stockFolder, type Recorded, type WideRecorded } from "./pack.ts";
+import { publish } from "./published.ts";
 import { PROPERTIES, ROUNDS } from "./rounds.ts";
 import { folder, javaFor, stacks } from "./folders.ts";
 import { observeAny } from "./seen.ts";
@@ -31,6 +34,29 @@ const ROOT = resolve(HERE, "../.."), DRIVER = "blood-server/mc-proto/replay.bloo
 // Each round writes its own world; in memory where there is any, for the disk is shared.
 const SCRATCH = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
 const sha = (...parts: (string | Buffer)[]) => parts.reduce((h, p) => h.update(p), createHash("sha1")).digest("hex").slice(0, 16);
+
+/** A shell ends a command after five minutes without a word; this says first what it was doing. */
+const LIMIT = 285_000;
+const doing = new Map<string, number>(), since = (t: number) => `${((performance.now() - t) / 1000).toFixed(1)} s`;
+/** A part of the work by its name: how long it took, or that it was this that failed. */
+async function phase<T>(name: string, work: () => Promise<T>): Promise<T> {
+  const from = performance.now();
+  doing.set(name, from);
+  try {
+    const got = await work();
+    console.error(`${name}: ${since(from)}`);
+    return got;
+  } catch (e) {
+    throw new Error(`FAILED while ${name}, after ${since(from)}: ${(e as Error)?.message ?? e}`);
+  } finally { doing.delete(name); }
+}
+/** A scorer that was killed leaves its rounds' folders, in memory; none lives for an hour. */
+function sweep() {
+  for (const base of new Set([SCRATCH, tmpdir()])) for (const f of readdirSync(base)) {
+    if (!f.startsWith("truth-")) continue;
+    try { if (Date.now() - statSync(join(base, f)).mtimeMs > 3_600_000) rmSync(join(base, f), { recursive: true, force: true }); } catch { /* another user's, or gone already */ }
+  }
+}
 
 function run(cmd: string[], cwd: string, env: Record<string, string> = {}, patience = 110_000): Promise<{ code: number | null; text: string }> {
   return new Promise((done) => {
@@ -44,7 +70,7 @@ function run(cmd: string[], cwd: string, env: Record<string, string> = {}, patie
 }
 
 /** A folder under `base` nobody else is using. A build folder's compiler store only ever builds the sources lying beside it. */
-async function claim(base: string, slots = [0, 1, 2]): Promise<{ dir: string; free: () => void }> {
+async function claim(base: string, slots = [0]): Promise<{ dir: string; free: () => void }> {
   for (;;) {
     for (const n of slots) {
       const dir = join(base, String(n)), lock = join(dir, "lock");
@@ -66,7 +92,7 @@ function sourcesOf(root: string) {
   const list = (cwd: string) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd, encoding: "utf8", maxBuffer: 1 << 28 })
     .stdout.split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(cwd, f))).sort();
   const sources = new Map(list(root).map((f) => [f, readFileSync(join(root, f))]));
-  const exe = process.platform === "win32" ? "blood.exe" : "blood", home = join(homedir(), ".blood");
+  const exe = `blood${EXE}`, home = join(homedir(), ".blood");
   const blood = [join(home, "bin", exe), Bun.which("blood")].find((f) => f && existsSync(f));
   if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
   // `bin/blood` may be a launcher; the compiler behind it is what a build depends on.
@@ -86,11 +112,13 @@ async function compile(blood: string, root: string, store: string[], binary: str
   if (r.code !== 0 || !existsSync(binary) || r.text.includes("belongs to workspace")) throw new Error(`the server does not build (${r.code ?? "out of time"}):\n${r.text.slice(-3000)}`);
 }
 
+/** Trunk is built in a folder of its own: only what trunk itself changed since is compiled, and whoever else needs the same trunk waits for that one build. */
+const CANDIDATES = [0, 1], TRUNK = [2];
 /** The server built from the sources in `root` into `to`, and the hash of what it was built from. */
-async function build(root: string, to: string): Promise<{ binary: string; key: string }> {
-  const { list, sources, blood, key, mods } = sourcesOf(root), binary = join(to, key);
+async function build(root: string, to: string, slots: number[]): Promise<{ binary: string; key: string }> {
+  const { list, sources, blood, key, mods } = sourcesOf(root), binary = join(to, `${key}${EXE}`);
   writeFileSync(`${binary}.compiler`, mods);
-  const { dir, free } = await claim(join(CACHE, "build"));
+  const { dir, free } = await claim(join(CACHE, "build"), slots);
   try {
     const src = join(dir, "src");
     mkdirSync(src, { recursive: true });
@@ -111,11 +139,11 @@ async function build(root: string, to: string): Promise<{ binary: string; key: s
 
 /** The same server for its builder's quick check: built in this checkout with its own compiler store, and kept while its sources stay as they are. */
 async function buildHere(): Promise<{ binary: string; key: string }> {
-  const { dir, free } = await claim(join(CACHE, "quick", sha(ROOT)), [0]);
+  const { dir, free } = await claim(join(CACHE, "quick", sha(ROOT)));
   try {
-    const { blood, key, mods } = sourcesOf(ROOT), binary = join(dir, key);
+    const { blood, key, mods } = sourcesOf(ROOT), binary = join(dir, `${key}${EXE}`);
     if (existsSync(binary)) return { binary, key };
-    const part = `${binary}.part`;
+    const part = join(dir, `${key}.part${EXE}`);
     await compile(blood, ROOT, [], part);
     if (sourcesOf(ROOT).key !== key) throw new Error("the sources changed while the server was being built: run it again");
     writeFileSync(`${binary}.compiler`, mods);
@@ -132,7 +160,7 @@ async function buildHere(): Promise<{ binary: string; key: string }> {
 function worlds(to: string): string {
   const dir = join(to, "worlds");
   mkdirSync(dir);
-  if (spawnSync("tar", ["-xJf", join(PACK, "worlds.tar.xz"), "-C", dir]).status !== 0) throw new Error("the pack's worlds do not unpack");
+  untar(readFileSync(join(PACK, "worlds.tar.xz")), dir);
   return dir;
 }
 
@@ -147,7 +175,7 @@ async function play(round: string, binary: string, stock: string, from: string, 
   const dir = mkdtempSync(join(SCRATCH, `truth-${round}-`));
   try {
     placeWorld(from, def.world, join(dir, "world"));
-    for (const name of ["libraries", "versions"]) symlinkSync(join(stock, name), join(dir, name));
+    for (const name of ["libraries", "versions"]) link(join(stock, name), join(dir, name));
     writeFileSync(join(dir, "eula.txt"), "eula=true\n");
     const set = { ...PROPERTIES, ...(def.world === "flat" && { "level-type": "minecraft\\:flat" }), ...(def.socket && { "enable-rcon": "true", "rcon.password": "recorder" }) };
     writeFileSync(join(dir, "server.properties"), Object.entries(set).map(([k, v]) => `${k}=${v}\n`).join(""));
@@ -167,7 +195,7 @@ async function play(round: string, binary: string, stock: string, from: string, 
       // The commands' answers come back in the order they were given.
       const replies = ours.filter((l) => l.kind === "R"), asked = inputs.filter((l) => l.kind === "R");
       session.steps.forEach((steps, lane) => {
-        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join });
+        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join, clocks: inputs.flatMap((l) => (l.kind === "R" && /^time (set|add) /.test(l.rest) ? [l.at] : [])) });
         if (lane === 0 && def.commands) asked.forEach((c, i) => replies[i] && facts.push({ at: c.at, facet: "commands", key: `answer to /${c.rest}: ${replies[i].rest.trim().replaceAll("\n", " / ")}`, value: "", event: true }));
         const plain = new Timeline(facts.filter((f) => !WHOLE.has(f.facet))), name = lane ? `${label}-other` : label;
         const got = [...score(name, steps, plain, shown), ...strolls(name, session.roaming[lane], new Map(facts.filter((f) => f.facet === "roaming").map((f) => [f.key, Number(f.value)])), shown), ...lights(name, session.light[lane], lightsOf(facts), shown)];
@@ -190,6 +218,7 @@ async function play(round: string, binary: string, stock: string, from: string, 
   }
 }
 
+const LATE = "the server did not get through it in time";
 /** A server that has not begun to play by then never will in a day's work: plugins and mods are to start in seconds. */
 const PATIENCE = 20_000;
 /** Mods on their first start are compiled. */
@@ -221,7 +250,7 @@ async function playWide(round: string, binary: string, shown: number, engines: R
       const command = [binary, "--pack", dir, "--host", "127.0.0.1", "--port", "0", "--replay", trace, "--replay-out", answers, "--replay-save"], spent = join(dir, `${s}.engines`);
       const r = died ? null : await run(mods ? [process.execPath, join(HERE, "engines.ts"), spent, ...command, "--write-world", "--aot-cache", image] : command, dir, env, mods ? INSTALL : shown > 100 ? 110_000 : PATIENCE);
       if (existsSync(spent)) engines[s ? `${round}-reopened` : round] = JSON.parse(readFileSync(spent, "utf8"));
-      if (r && (r.code !== 0 || !existsSync(answers))) died = r.code === null ? "the server did not get through it in time" : `the server stopped (${r.code}): ${r.text.trim().split("\n").at(-1)}`;
+      if (r && (r.code !== 0 || !existsSync(answers))) died = r.code === null ? LATE : `the server stopped (${r.code}): ${r.text.trim().split("\n").at(-1)}`;
       const ours = died ? [] : answered(readFileSync(answers, "utf8"));
       const all = [...lines(session.input).filter((l) => l.kind === "C"), ...ours].sort((a, b) => a.at - b.at);
       const got = score(s ? `${round}-reopened` : round, session.steps, new Timeline(died ? [] : observeAny(frames(all, 0), v, { plain: w.family === "clients", learned: pack.learned })), shown);
@@ -257,7 +286,9 @@ function checkout(commit: string, to: string): string | null {
   if (rev.status !== 0) throw new Error(`no commit ${commit}`);
   const dir = join(to, "theirs");
   mkdirSync(dir);
-  if (spawnSync("sh", ["-c", 'git archive "$0" | tar -x -C "$1" && git -C "$1" init -q', rev.stdout.trim(), dir], { cwd: ROOT }).status !== 0) throw new Error(`cannot read ${commit}`);
+  // Written out through an index of its own, so this checkout's is not touched.
+  const git = (...args: string[]) => spawnSync("git", args, { cwd: ROOT, env: { ...process.env, GIT_INDEX_FILE: join(to, "theirs.index") } }).status === 0;
+  if (!git("read-tree", rev.stdout.trim()) || !git("checkout-index", "-a", `--prefix=${dir.replaceAll("\\", "/")}/`) || spawnSync("git", ["init", "-q", dir]).status !== 0) throw new Error(`cannot read ${commit}`);
   if (!existsSync(join(dir, "truth-pack/server/score.ts"))) return null;
   // Both servers are measured with one instrument: the recordings and their driver, which is locked too, are this commit's.
   cpSync(join(ROOT, DRIVER), join(dir, DRIVER));
@@ -279,15 +310,26 @@ async function main() {
   // With --json, stdout is the one line and nothing else.
   const say = json ? console.error : console.log;
   mkdirSync(CACHE, { recursive: true });
+  sweep();
+  const record = args.includes("--record");
+  if (record && (named.length || doorTwo)) throw new Error("only the whole server score is written down");
+  const git = (...args: string[]) => spawnSync("git", [...args, "--", "blood-*", "workspace.blood", "package.lock"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
+  if (record && git("status", "--porcelain")) throw new Error("commit the server first: a score is written down for a revision");
   // Door two is its own product with its own number: a round with mods counts there and nowhere else.
   const rounds = [...recorded(), ...recordedWide()].filter((r) => (WIDE[r]?.family === "mods") === doorTwo && (!named.length || named.some((n) => r === family(n) || (n === "vanilla" ? !WIDE[r] : WIDE[r]?.family === n)))), engines: Record<string, Engines> = {};
   if (!rounds.length) throw new Error(`no recorded round or family ${named.join(" ")}; recorded: ${[...recorded(), ...recordedWide()].join(" ")}`);
   const own = mkdtempSync(join(tmpdir(), "truth-"));
   process.on("exit", () => rmSync(own, { recursive: true, force: true }));
-  const theirs = against ? checkout(against, own) : null;
-  const [server, trunk, stock] = await Promise.all([named.length && !against ? buildHere() : build(ROOT, own), theirs && build(theirs, own), stockFolder()]);
-  const from = worlds(own), all = await playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines);
+  const theirs = against ? await phase(`writing out ${against.slice(0, 9)}`, async () => checkout(against, own)) : null;
+  // The same sources are the same server: it is built once.
+  const differs = theirs && sourcesOf(theirs).key !== sourcesOf(ROOT).key;
+  const [server, trunk, stock] = await Promise.all([
+    phase("building this commit's server", () => (named.length && !against ? buildHere() : build(ROOT, own, CANDIDATES))),
+    differs && phase("building trunk's server", () => build(theirs, own, TRUNK)), phase("fetching Mojang's server", stockFolder)]);
+  const from = worlds(own), all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
   const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })));
+  // A server that plays nothing here has no score here: it is this machine, or it does not start.
+  if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);
   const shown = one && /[./]/.test(one) ? all.filter((r) => r.feature === one || idOf(r.feature) === one) : features;
   if (named.length) for (const r of shown) say(`${r.matched ? "match " : "DIFFER"} ${r.feature}${r.wrong.map((w) => `\n         ${w}`).join("")}`);
   else {
@@ -307,14 +349,23 @@ async function main() {
   for (const r of shown) { const f = (families[groupOf(family(r.feature))] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(r.matched); }
   if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
   else say(`${product}: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match${named.length ? " (a quick check of a part, not the score)" : ""}`);
+  if (record) {
+    const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
+    if (late.length) throw new Error(`not written down: this machine was too busy for ${late.join(" ")}`);
+    publish({ matched: shown.filter((r) => r.matched).length, total: shown.length, families, 
+      // The commit that last changed the server, the driver that plays it the recordings aside, and the recordings.
+      revision: spawnSync("git", ["log", "-1", "--abbrev=9", "--format=%h", "--", "blood-*", "workspace.blood", "package.lock", `:!${DRIVER}`], { cwd: ROOT, encoding: "utf8" }).stdout.trim(), pack: sha(...readdirSync(PACK).sort().flatMap((f) => [f, readFileSync(join(PACK, f))])).slice(0, 8),
+       machine: `${platform()} ${arch()}, ${availableParallelism()} threads`, at: new Date().toISOString() });
+    say("written down: server-score.json, README.md, scoreboard.md");
+  }
   if (against) {
     // The same server matches the same. Of another, only rounds with something wrong now can show a loss.
     const now = new Map(all.map((r) => [r.feature, r])), same = !trunk || trunk.key === server.key;
     const doubtful = rounds.filter((r) => all.some((x) => !x.matched && family(x.feature) === r));
-    let lost = same ? [] : (await playAll(trunk.binary, stock, from, doubtful, 0)).filter((r) => r.matched && !now.get(r.feature)?.matched).map((r) => r.feature);
+    let lost = same ? [] : (await phase("playing trunk's server", () => playAll(trunk.binary, stock, from, doubtful, 0))).filter((r) => r.matched && !now.get(r.feature)?.matched).map((r) => r.feature);
     // The server rolls dice of its own, and in real time a busy machine can be late: lost is what is lost three times.
     for (let more = 2; more && lost.length; more--) {
-      const again = new Set((await playAll(server.binary, stock, from, [...new Set(lost.map(family))], 6)).filter((r) => r.matched).map((r) => r.feature));
+      const again = new Set((await phase("playing again what seems lost", () => playAll(server.binary, stock, from, [...new Set(lost.map(family))], 6))).filter((r) => r.matched).map((r) => r.feature));
       lost = lost.filter((f) => !again.has(f));
     }
     for (const f of lost) say(`LOST ${f}${(now.get(f)?.wrong ?? ["no longer scored"]).map((w) => `\n     ${w}`).join("")}`);
@@ -326,13 +377,17 @@ async function main() {
   }
 }
 
-if (isMainThread) await main().catch((e) => {
+const fail = (e: any) => {
   console.error(e);
   // Whoever asked for the line is told why there is no score, in a line that cannot be taken for one.
   if (process.argv.includes("--json")) writeSync(1, `${JSON.stringify({ product: productOf(process.argv), finished: false, error: String(e?.message ?? e).slice(0, 4000) })}\n`);
   process.exit(1);
-});
-else {
+};
+if (isMainThread) {
+  // Door two compiles its mods on a first start, which is given longer.
+  if (!process.argv.includes("--door-two")) setTimeout(() => fail(new Error(`FAILED, out of time after ${LIMIT / 1000} s, while ${[...doing].map(([name, from]) => `${name} (${since(from)})`).join(" and ")}`)), LIMIT).unref();
+  await main().catch(fail);
+} else {
   const names = load<Names>("names");
   parentPort!.on("message", async ([r, binary, stock, from, shown]) => {
     const engines: Record<string, Engines> = {};
