@@ -18,7 +18,30 @@ pub struct Told {
     pub claims: Vec<ClickClaim> = []
     /// The click being answered saw an old state of the window, so all of it is owed.
     pub stale: bool = false
+    /// The click being answered named what it returns, so its client shows the result already.
+    pub agreed: bool = false
+    /// A click of before 1.17 not yet judged: its window, mode, slot, what was there and what it named.
+    pub judged: bool = true
+    pub window_clicked: u8 = 0u8
+    pub mode: i32 = 0
+    pub at: i16 = 0i16
+    pub was: ItemStack = ItemStack { item_id: 0, count: 0 }
+    pub named: ItemStack = ItemStack { item_id: 0, count: 0 }
+    /// 1.8 returns a shift-click's stack whenever it moved any of it.
+    pub eager: bool = false
+    /// Before 1.17 what a click in another window moved is not looked at until the player's own window is.
+    pub held_back: bool = false
 }
+
+/// `DataVersion` of 1.17.
+///
+/// @derived net/minecraft/entity/player/EntityPlayerMP.sendSlotContents
+pub const OWN_WINDOW_ONLY_BEFORE: i32 = 2724
+
+/// The states a click of before 1.17 is carried under: it has none, and its stack is not the cursor
+/// but what the client says the click returns. 1.8's are told apart.
+pub const UNNUMBERED_CLICK: i32 = -2
+pub const CLICK_1_8: i32 = -3
 
 /// @derived net/minecraft/network/protocol/game/ServerboundContainerClickPacket
 @derive(Eq)
@@ -32,8 +55,24 @@ pub struct ClickClaim {
 /// Takes in what a click says its client shows, before the click is done.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
-pub fn settle_claims(mut conn: ConnState, window: u8) {
+pub fn settle_claims(mut conn: ConnState, pkt: ClickContainerPacket) {
+    let window: u8 = pkt.window_id
+    conn.told.agreed = false
+    conn.told.judged = true
     let .Some(claim) = conn.told.claims.try_remove(0u64) else { return }
+    if claim.state == UNNUMBERED_CLICK || claim.state == CLICK_1_8 {
+        conn.told.stale = false
+        conn.told.judged = false
+        conn.told.eager = claim.state == CLICK_1_8
+        conn.told.window_clicked = window
+        conn.told.mode = pkt.mode
+        conn.told.at = pkt.slot
+        conn.told.named = claim.cursor
+        let shown: u64 = if window == 0u8 { conn.told.own.len() } else if window == conn.told.window { conn.told.open.len() } else { 0u64 }
+        let takes: bool = pkt.slot >= 0i16 && pkt.slot.to_u64() < shown && (pkt.mode == 0 || pkt.mode == 1)
+        conn.told.was = if !takes { ItemStack.empty() } else if window == 0u8 { conn.told.own[pkt.slot.to_u64()] } else { conn.told.open[pkt.slot.to_u64()] }
+        return
+    }
     conn.told.stale = claim.state != conn.inv_state_id
     if conn.told.stale { return }
     for i in 0u64..claim.slots.len() {
@@ -48,14 +87,35 @@ pub fn settle_claims(mut conn: ConnState, window: u8) {
     conn.told.cursor = claim.cursor
 }
 
+/// Before 1.17 a client that names what its click returns is told nothing, and any other all of it.
+/// A click returns the stack that was in the slot it picked up from; a shift-click from 1.9 only while
+/// the slot still holds some of it; any other click nothing.
+///
+/// @derived net/minecraft/inventory/Container.slotClick
+priv fn judge_click(mut conn: ConnState, cells: Vec<ItemStack>) {
+    conn.told.judged = true
+    let was: ItemStack = conn.told.was
+    let left: ItemStack = if conn.told.at >= 0i16 && conn.told.at.to_u64() < cells.len() { cells[conn.told.at.to_u64()] } else { ItemStack.empty() }
+    let spent: bool = conn.told.mode == 1 && !conn.told.eager && (left.is_empty() || left.item_id != was.item_id)
+    let back: ItemStack = if spent || conn.told.mode == 1 && left == was { ItemStack.empty() } else { was }
+    let named: ItemStack = conn.told.named
+    conn.told.agreed = if back.is_empty() || named.is_empty() { back.is_empty() && named.is_empty() } else { back.item_id == named.item_id && back.count == named.count }
+    conn.told.stale = !conn.told.agreed
+}
+
 /// Tells the client what a window holds: all of it when `whole`, or when it was never told or its
 /// click was behind; otherwise what has changed since it was last told.
 ///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
 pub fn tell_window(mut conn: ConnState, window: u8, cells: Vec<ItemStack>, whole: bool, books: BookStore) {
+    if window == 0u8 { conn.told.held_back = false }
+    if !conn.told.judged && window == conn.told.window_clicked { judge_click(mut conn, cells.clone()) }
     let known: u64 = if window == 0u8 { conn.told.own.len() } else if conn.told.window == window { conn.told.open.len() } else { 0u64 }
-    if whole || conn.told.stale || known != cells.len() {
+    if conn.told.agreed && !whole && known == cells.len() {
+        conn.told.cursor = conn.carried
+        if window == 0u8 { conn.told.own = cells.clone() } else { conn.told.open = cells.clone() }
+    } else if whole || conn.told.stale || known != cells.len() {
         conn.inv_state_id = (conn.inv_state_id + 1) & 32767
         let all = encode_container_set_content(window, conn.inv_state_id, cells.view_of(), conn.carried, books)
         send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, all.view_of())
@@ -86,6 +146,10 @@ pub fn tell_window(mut conn: ConnState, window: u8, cells: Vec<ItemStack>, whole
 priv fn tell_cell(mut conn: ConnState, window: u8, at: u64, now: ItemStack, books: BookStore) {
     let was: ItemStack = if window == 0u8 { conn.told.own[at] } else { conn.told.open[at] }
     if was == now { return }
+    if conn.told.agreed {
+        if window == 0u8 { conn.told.own[at] = now } else { conn.told.open[at] = now }
+        return
+    }
     // Crossed hands are told of once they are settled.
     if window == 0u8 && conn.crossed is .Some(_) && (at == OFFHAND_CELL || at == PLAYER_INV_SLOTS + conn.held_slot.to_u64()) { return }
     if window == 0u8 { conn.told.own[at] = now } else { conn.told.open[at] = now }
@@ -117,6 +181,7 @@ priv fn own_cells(conn: ConnState, books: BookStore) -> Vec<ItemStack> {
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
 pub fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64, books: BookStore) {
     if slot_idx >= conn.hotbar.len() { return }
+    conn.told.held_back = false
     if conn.told.own.is_empty() {
         tell_window(mut conn, 0u8, own_cells(conn, books), true, books)
     } else {
