@@ -2,7 +2,7 @@
 
 **The number to report is the locked one, `bun truth-pack/server/score.ts --door-two` ([truth pack](../truth-pack/README.md#door-two)).** What follows is the builder's own look at one small session.
 
-Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. On the Fabric pack the mods start, and the recorded player joins, places, opens, uses and removes a Waystone. NeoForge packs are refused.
+Door two is a real modpack with no Java: its mods converted to native code once at install and running on the Blood server (`blood-server/`). This folder counts how much of each pack then does what it did on real Java. On the Fabric pack the mods start, and the recorded player joins, places, opens, uses and removes a Waystone. On the NeoForge pack the mods start and the recorded player joins through NeoForge's own configuration and plays the whole session; the mods do not yet see the Blood world, so what a mod does there does not show.
 
 ```
 bun door-two/score.ts            # every recorded pack: N of M recorded features match
@@ -41,8 +41,10 @@ The Blood world holds the mods' blocks and items: they are placed, given, named,
 4. **A mod's block does not hear that a vanilla block beside it changed**, and what it adds to a player is not saved.
 5. **Recipes of a kind only a mod's code can work do not craft.** All others do: the mods' recipes are read once at start, and the Blood server crafts, cooks, cuts and smiths by them and sends them. A command only a mod knows goes to the mod.
 6. **At most 32,768 block states work.** Chunks are sent with fifteen bits a block; above 65,536, which ATM10 is expected to pass, a pack is refused at start because the world keeps sixteen.
-7. **NeoForge packs are refused.**
-8. **The installed image is 210 MB**, over the 200 MB limit.
+7. **The locked NeoForge round does not start: 0 of 159** (`bun truth-pack/server/score.ts --door-two neoforge`,
+   2026-12-26). Its pack has 93,473 block states and a Blood world holds 65,536 (16 bits a block).
+8. **NeoForge: the mods start, the player joins and the mods' deeds show in the Blood world** (Waystones placed, used and removed; 46 of 69, builder's own run). The VM's world and shape natives (`blood-jvm/pack_world.blood`, `pack_shapes.blood`) bind under both loaders' names through one table (`bun tools/game-names.ts` writes `blood-server/mc-proto/mod_names.blood` from the two real mapping files), and the start fails, naming it, if a native has no class or method to bind to. What was wrong for deeds was a class name the table did not hold: the layer's packet filter spelt its classes without a package (`class_2708`), so the layer's position packet and its confirm never came back and the game's own handler dropped every click while it waited for the confirm. NeoForge's server and level tick events are posted on the pack's own event bus. Still different from Java: `neoforge:auxiliary_light_data` after each chunk and `neoforge:custom_time_packet` (NeoForge's own packets, which the Blood server does not yet send), the Waystone's block-entity data and the orbs, as on Fabric. NeoForge's pack weaves with its own Sponge Mixin on every start (a minute for 7 mods; the fallback took 28 minutes to the end of mod construction for ATM10's 468, not yet tried here). The Mixin lines "maximum level supported by this version of mixin (JAVA_13)" and "Class version 65 required is higher" are in real Java's log of the same loader too.
+9. **The installed image is 210 MB**, over the 200 MB limit.
 
 ## What a feature is
 

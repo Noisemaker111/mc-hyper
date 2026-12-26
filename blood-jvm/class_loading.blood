@@ -420,7 +420,7 @@ pub fn Vm.load_class_bytes(mut vm: Vm, data: [u8]) -> u32 fails { JvmError } {
 /// automatically triggering the JVMS §5.5 `<clinit>` chain first.
 pub fn Vm.invoke_static(mut vm: Vm, class_name: str, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let scope = gc_enter(mut vm.state.heap, args)
-    let out = try invoke_static_body(mut vm, class_name, method_name, descriptor, args)
+    let out = try invoke_static_body(mut vm, game_name(vm, class_name), game_name(vm, method_name), game_descriptor(vm, descriptor), args)
     // Stopped for a question, the call is not over: `resume` leaves the scope.
     if vm.state.green.request is .Some(_) {
         vm.state.green.scope = .Some(scope)
@@ -468,7 +468,7 @@ priv fn invoke_static_body(mut vm: Vm, class_name: str, method_name: str, descri
 /// Allocate and construct an instance of a loaded class, triggering `<clinit>` first.
 pub fn Vm.new_instance(mut vm: Vm, class_name: str, ctor_desc: str, args: [JvmVal]) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let scope = gc_enter(mut vm.state.heap, args)
-    let out = try new_instance_body(mut vm, class_name, ctor_desc, args)
+    let out = try new_instance_body(mut vm, game_name(vm, class_name), game_descriptor(vm, ctor_desc), args)
     if out is .Ok(made) { vm.pin(made) }
     gc_leave(mut vm.state.heap, scope)
     out?
@@ -503,7 +503,7 @@ priv fn new_instance_body(mut vm: Vm, class_name: str, ctor_desc: str, args: [Jv
 pub fn Vm.invoke_instance(mut vm: Vm, obj_ref: u32, method_name: str, descriptor: str, args: [JvmVal]) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let scope = gc_enter(mut vm.state.heap, args)
     if obj_ref != 0u32 { vm.state.heap.gc.roots.push(obj_ref) }
-    let out = try invoke_instance_body(mut vm, obj_ref, method_name, descriptor, args)
+    let out = try invoke_instance_body(mut vm, obj_ref, game_name(vm, method_name), game_descriptor(vm, descriptor), args)
     if vm.state.green.request is .Some(_) {
         vm.state.green.scope = .Some(scope)
     } else {
@@ -579,7 +579,7 @@ pub fn Vm.fire_int_hook(mut vm: Vm, event_name: str, input: i32) -> i32 needs { 
 /// Explicitly trigger JVMS §5.5 class initialization (`<clinit>` chain) for `class_name`.
 pub fn Vm.init_class(mut vm: Vm, class_name: str) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()
-    let cid = vm.ensure_class_loaded(class_name)?
+    let cid = vm.ensure_class_loaded(game_name(vm, class_name))?
     ensure_class_init(mut vm, cid, 0u64, 0u64)?
 }
 

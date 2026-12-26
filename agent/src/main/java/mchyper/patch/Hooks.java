@@ -125,6 +125,28 @@ final class Hooks {
         return hook != null && mixinOf(hook) != null ? hook : null;
     }
 
+    /** The mods' code in this class that a method can come to, "; " between them, but for what was read (known-hooks.txt); "" when all of it was. */
+    static String reached(byte[] bytes, ClassNode c, String name, String desc) {
+        Map<String, MethodNode> own = new HashMap<String, MethodNode>();
+        for (MethodNode m : c.methods) own.put(m.name + m.desc, m);
+        StringBuilder all = new StringBuilder();
+        Set<String> seen = new HashSet<String>(Collections.singleton(name + desc));
+        for (Deque<String> next = new ArrayDeque<String>(seen); !next.isEmpty(); ) {
+            MethodNode m = own.get(next.pop());
+            if (m == null) continue;
+            String mixin = mixinOf(m), why = mixin == null ? "" : accept(bytes, m, mixin, name);
+            if (!why.isEmpty()) all.append(all.length() > 0 ? "; " : "").append(why.substring(why.lastIndexOf(": ") + 2));
+            for (AbstractInsnNode i : m.instructions) {
+                String to = null;
+                if (i instanceof MethodInsnNode && ((MethodInsnNode) i).owner.equals(c.name)) to = ((MethodInsnNode) i).name + ((MethodInsnNode) i).desc;
+                if (to != null && seen.add(to)) next.push(to);
+                if (i instanceof InvokeDynamicInsnNode) for (Object a : ((InvokeDynamicInsnNode) i).bsmArgs)
+                    if (a instanceof Handle && ((Handle) a).getOwner().equals(c.name) && seen.add(((Handle) a).getName() + ((Handle) a).getDesc())) next.push(((Handle) a).getName() + ((Handle) a).getDesc());
+            }
+        }
+        return all.toString();
+    }
+
     private static String accept(byte[] bytes, MethodNode hook, String mixin, String target) {
         String id = mixin + " " + target + " " + ShapeHash.ofMethod(bytes, hook.name, hook.desc);
         return KNOWN.contains(id) ? "" : "a mod's hook not known to be harmless: " + id;
