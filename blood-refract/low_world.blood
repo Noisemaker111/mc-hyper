@@ -296,25 +296,9 @@ pub fn low_world_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u3
         d.set_int(at, "y", y)
         return false
     } else {
-        if name == "entity_metadata" { old_metadata(t, s, mut d, root) }
         return false
     }
     true
-}
-
-/// 1.17 added a frozen-ticks field at index 7, which moved every later one up.
-priv fn old_metadata(t: Tables, s: Session, mut d: Doc, root: u32) {
-    let .Some(list) = d.find(root, "metadata") else { return }
-    let kept: Vec<u32> = []
-    for i in 0..d.count(list) {
-        let e = d.at(list, i)
-        let key = d.num(e, "key")
-        let slot = d.find(e, "value") is .Some(v) && d.n[v.to_u64()].slot
-        if key == 7 && !slot { continue }
-        if key == 8 && slot { d.set_int(e, "key", 7) }
-        kept.push(e)
-    }
-    d.n[list.to_u64()].kids = kept
 }
 
 /// What a block entity keeps, the way the client's release words it, from 1.21.1's compound.
@@ -323,6 +307,10 @@ priv fn old_metadata(t: Tables, s: Session, mut d: Doc, root: u32) {
 /// powers when it has none.
 pub fn block_data_down(t: Tables, mut d: Doc, nbt: u32) -> u32 {
     if d.find(nbt, "front_text") is .Some(front) { sign_down(t, mut d, nbt, front) }
+    if d.find(nbt, "CustomName") is .Some(called) {
+        let now = words_for(t, mut d, called)
+        d.set(nbt, "CustomName", now)
+    }
     // 1.20.3 gave a jigsaw its two priorities.
     if t.proto < P_1_20_4 && d.find(nbt, "placement_priority") is .Some(_) { drop_fields(mut d, nbt, ["placement_priority", "selection_priority"]) }
     if t.proto >= P_1_20_2 { return nbt }
@@ -346,21 +334,27 @@ priv fn drop_fields(mut d: Doc, nbt: u32, gone: [str]) {
     d.n[nbt.to_u64()].kids = move kept
 }
 
+/// Text kept as JSON, in the client's own form: plain words were `{"text":..}` until 1.20.3, and text is no longer
+/// JSON since 1.21.5.
+///
+/// @derived net/minecraft/network/chat/Component.Serializer.serialize
+priv fn words_for(t: Tables, mut d: Doc, json: u32) -> u32 {
+    if t.proto >= P_1_20_4 && t.proto < P_1_21_5 { return json }
+    let told = component_of(mut d, d.n[json.to_u64()].s.clone())
+    if t.proto >= P_1_21_5 { return told }
+    d.add(Node { kind: K_STR, tag: 8u8, s: json_component(d, told) })
+}
+
 /// A sign's lines: components as NBT from 1.21.5, `{"text":...}` before 1.20.3, and before 1.20's two
 /// sides the front alone as four numbered lines.
 priv fn sign_down(t: Tables, mut d: Doc, nbt: u32, front: u32) {
     for name in ["front_text", "back_text"] {
         let .Some(side) = d.find(nbt, name) else { continue }
-        let .Some(messages) = d.find(side, "messages") else { continue }
-        for i in 0..d.count(messages) {
-            let line = d.at(messages, i)
-            let json: str = d.n[line.to_u64()].s.clone()
-            if t.proto >= P_1_21_5 {
-                let as_nbt = component_of(mut d, json)
-                d.n[messages.to_u64()].kids[i] = as_nbt
-            } else if t.proto < P_1_20_4 {
-                let read = component_of(mut d, json)
-                d.n[line.to_u64()].s = json_component(d, read)
+        for key in ["messages", "filtered_messages"] {
+            let .Some(messages) = d.find(side, key) else { continue }
+            for i in 0..d.count(messages) {
+                let now = words_for(t, mut d, d.at(messages, i))
+                d.n[messages.to_u64()].kids[i] = now
             }
         }
     }
