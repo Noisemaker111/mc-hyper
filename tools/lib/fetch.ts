@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { ROOT, CACHE, JDKS, findPinnedJdk } from "./machine.ts";
 import { jdkPin, vanillaPin, javaForMc, loaderPin, filePin, vanillaUrl } from "./manifest.ts";
 import { exec, execSync } from "./proc.ts";
+import { unzip } from "../../truth-pack/server/files.ts";
 
 export { ROOT, CACHE, javaForMc };
 const UA = { "User-Agent": "mc-hyper-tools/0.2" };
@@ -33,7 +34,8 @@ export function jdk(major: number): string {
     execSync(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--limit-rate", "60M", "-A", UA["User-Agent"], "-o", tgz, pin.url]);
     const sum = createHash("sha256").update(readFileSync(tgz)).digest("hex");
     if (sum !== pin.sha256) throw new Error(`${pin.url}: sha256 ${sum} != pinned ${pin.sha256}`);
-    execSync(["tar", "-xzf", tgz, "-C", part, "--strip-components=1"]);
+    if (pin.url.endsWith(".zip")) unzip(readFileSync(tgz), part, (name) => name.slice(name.indexOf("/") + 1));
+    else execSync(["tar", "-xzf", tgz, "-C", part, "--strip-components=1"]);
     if (!findPinnedJdk(major)) { rmSync(dir, { recursive: true, force: true }); renameSync(part, dir); }
   } finally {
     rmSync(tgz, { force: true });

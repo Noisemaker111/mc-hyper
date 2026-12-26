@@ -37,6 +37,8 @@ typedef struct {
 /* `Class.cast` pairs that pass, `mirror << 32 | class`, one per slot: compiled code reads the table right after
  * the shared ways (`jit_cast`, `jit_calls.blood`), so its size and place are fixed. */
 #define CASTS 4096u
+/* Answers of type tests past a site's own (`jit_type`): the site's cells, then class | answer. Right after the casts. */
+#define TYPES 4096u
 
 /* Every id a `u32` can name, 16 bytes each: reserved address space, committed as ids are handed out
  * (`docs/object-layout.md`). It never moves, so compiled code keeps its address. */
@@ -49,9 +51,11 @@ typedef struct {
     uint64_t committed; /* bytes of `dir` that may be read */
     jit_way mega[MEGA];
     uint64_t casts[CASTS];
+    uint64_t types[TYPES][2];
 } jit_table;
 
 _Static_assert(offsetof(jit_table, casts) - offsetof(jit_table, mega) == 524288, "jit_calls.blood finds the casts");
+_Static_assert(offsetof(jit_table, types) - offsetof(jit_table, mega) == 557056, "jit_calls.blood finds the types");
 
 _Static_assert(sizeof(jit_ref) == 16, "jit_access.blood indexes the directory by id * 16");
 
@@ -145,7 +149,7 @@ REF(i8) REF(u16) REF(i16) REF(i32) REF(u32) REF(f32) REF(f64)
 #define JIT_WORD 0x80u
 void jvm_jit_ref_i64(uint64_t table, uint32_t id, uint32_t kind, const void *data, size_t len) {
     if ((kind & 0xffu) != JIT_WORD) {
-        refer(table, id, kind, 0, data, len);
+        refer(table, id, kind & 0xffu, kind >> 8, data, len);
         return;
     }
     if (len == 0) return;

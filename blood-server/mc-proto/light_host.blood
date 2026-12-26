@@ -115,32 +115,64 @@ const LIGHT_CATCHES_UP: i64 = 20
 /// @derived net/minecraft/server/level/ThreadedLevelLightEngine.lightChunk
 /// @derived net/minecraft/server/level/ChunkMap.prepareTickingChunk
 pub fn WorldHost.note_first_light(mut host: WorldHost, dim: u8, at: mc_world.ChunkPos) needs { std.sys.Fs } {
-    if dim != DIM_OVERWORLD { return }
     for dx in -1i32..2 {
         for dz in -1i32..2 {
-            let i: u64 = host.ensure_chunk_loaded(mc_world.ChunkPos { x: at.x + dx, z: at.z + dz })
-            if host.world_age - host.chunk_cache[i].first_lit <= LIGHT_CATCHES_UP { continue }
+            let i: u64 = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: at.x + dx, z: at.z + dz })
+            let asked = take_chunks(mut host, dim)
+            let lit: bool = host.world_age - asked[i].first_lit <= LIGHT_CATCHES_UP
+            put_chunks(mut host, dim, move asked)
+            if lit { continue }
             let light = host.light_for_send(dim, i)
-            host.chunk_cache[i].first_light = move light
-            host.chunk_cache[i].first_lit = host.world_age
+            let chunks = take_chunks(mut host, dim)
+            chunks[i].first_light = move light
+            chunks[i].first_lit = host.world_age
+            put_chunks(mut host, dim, move chunks)
         }
     }
+}
+
+/// The chunks held of `dim`, to be given back with `put_chunks` before anything else asks for them.
+///
+/// @derived net/minecraft/server/MinecraftServer.getLevel
+priv fn take_chunks(mut host: WorldHost, dim: u8) -> Vec<ChunkCacheEntry> {
+    if dim == DIM_NETHER { return std.mem.replace(mut host.nether.chunk_cache, []) }
+    if dim == DIM_END { return std.mem.replace(mut host.the_end.chunk_cache, []) }
+    std.mem.replace(mut host.chunk_cache, [])
+}
+
+/// @derived net/minecraft/server/MinecraftServer.getLevel
+priv fn put_chunks(mut host: WorldHost, dim: u8, move chunks: Vec<ChunkCacheEntry>) {
+    if dim == DIM_NETHER {
+        host.nether.chunk_cache = move chunks
+    } else if dim == DIM_END {
+        host.the_end.chunk_cache = move chunks
+    } else {
+        host.chunk_cache = move chunks
+    }
+}
+
+/// The first light of the chunk at `i` while it is still sent with that; empty when it has none or has had time to be lit again.
+///
+/// @derived net/minecraft/server/level/ThreadedLevelLightEngine.lightChunk
+priv fn first_light_for_send(mut chunks: Vec<ChunkCacheEntry>, i: u64, age: i64) -> Vec<u8> {
+    if chunks[i].first_light.is_empty() { return [] }
+    // Later on it is sent with the light it has by then.
+    let first: bool = age - chunks[i].first_lit <= LIGHT_CATCHES_UP
+    if !first { chunks[i].first_light = [] }
+    chunks[i].dirty = true
+    // What its fluids have made of it since is told next.
+    chunks[i].sent_first = first
+    chunks[i].first_light.clone()
 }
 
 /// Frames the chunk at `idx` of `dim` for sending, lit.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.write
 pub fn WorldHost.ensure_chunk_framed_in_dim(mut host: WorldHost, dim: u8, idx: u64, threshold: i32) needs { std.sys.Fs } {
-    let first: bool = false
-    if dim == DIM_OVERWORLD && host.chunk_cache[idx].first_light.len() > 0u64 {
-        // Later on it is sent with the light it has by then.
-        first = host.world_age - host.chunk_cache[idx].first_lit <= LIGHT_CATCHES_UP
-        if !first { host.chunk_cache[idx].first_light = [] }
-        host.chunk_cache[idx].dirty = true
-        // What its fluids have made of it since is told next.
-        host.chunk_cache[idx].sent_first = first
-    }
-    let light = if first { host.chunk_cache[idx].first_light.clone() } else { host.light_for_send(dim, idx) }
+    let chunks = take_chunks(mut host, dim)
+    let first = first_light_for_send(mut chunks, idx, host.world_age)
+    put_chunks(mut host, dim, move chunks)
+    let light = if first.is_empty() { host.light_for_send(dim, idx) } else { move first }
     if dim == DIM_NETHER {
         host.nether.ensure_chunk_framed(idx, threshold, host.books, light.view_of())
     } else if dim == DIM_END {
@@ -240,17 +272,7 @@ pub fn tell_edge_light(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs {
             if !chunks.contains(at) { chunks.push(at) }
         }
     }
-    for i in 0u64..host.chunk_cache.len() {
-        if !host.chunk_cache[i].sent_first { continue }
-        host.chunk_cache[i].sent_first = false
-        let cp = mc_world.ChunkPos { x: host.chunk_cache[i].cx, z: host.chunk_cache[i].cz }
-        host.chunk_cache[i].dirty = true
-        let light = host.light_for_send(DIM_OVERWORLD, i)
-        let news = changed_light(host.chunk_cache[i].first_light.view_of(), light.view_of())
-        for s in 0u64..slots.len() {
-            if slots[s].active && slots[s].conn.phase == ConnPhase.Play && slots[s].conn.dimension == DIM_OVERWORLD && on_tracked_border(slots[s].conn, cp, host.chunk_radius) { send_light(mut slots[s].conn, cp, news.view_of()) }
-        }
-    }
+    for dim in [DIM_OVERWORLD, DIM_NETHER, DIM_END] { tell_first_light_moved(mut slots, mut host, dim) }
     for (dim, cp) in chunks.view_of() {
         let told: Vec<u64> = []
         for s in 0u64..slots.len() {
@@ -259,6 +281,28 @@ pub fn tell_edge_light(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs {
         if told.is_empty() { continue }
         let news = moved_light(mut host, dim, cp, moves.view_of())
         for s in told.view_of() { send_light(mut slots[s].conn, cp, news.view_of()) }
+    }
+}
+
+/// Tells of what became of the light of chunks that have just gone out with their first.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastChanges
+priv fn tell_first_light_moved(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8) needs { std.sys.Fs } {
+    let sent: Vec<(u64, mc_world.ChunkPos, Vec<u8>)> = []
+    let chunks = take_chunks(mut host, dim)
+    for i in 0u64..chunks.len() {
+        if !chunks[i].sent_first { continue }
+        chunks[i].sent_first = false
+        chunks[i].dirty = true
+        sent.push((i, mc_world.ChunkPos { x: chunks[i].cx, z: chunks[i].cz }, chunks[i].first_light.clone()))
+    }
+    put_chunks(mut host, dim, move chunks)
+    for (i, cp, was) in sent.view_of() {
+        let light = host.light_for_send(dim, i)
+        let news = changed_light(was.view_of(), light.view_of())
+        for s in 0u64..slots.len() {
+            if slots[s].active && slots[s].conn.phase == ConnPhase.Play && slots[s].conn.dimension == dim && on_tracked_border(slots[s].conn, cp, host.chunk_radius) { send_light(mut slots[s].conn, cp, news.view_of()) }
+        }
     }
 }
 

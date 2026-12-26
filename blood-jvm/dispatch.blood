@@ -548,6 +548,12 @@ pub fn checkcast_failure(mut vm: Vm, obj_ref: u32, target: str) -> Option<str> n
                 .Some(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), obj_ref))
             }
         }
+        // A mirror is what its own JDK class says too; without a class library there is none to ask.
+        .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } => {
+            let name = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), obj_ref)
+            let .Some(cid) = vm.try_ensure_class_loaded(name)? else { return .None }
+            if is_subclass_of_vm(mut vm, cid, target)? { .None } else { .Some(name.replace("/", ".")) }
+        }
         _ => .None
     }
 }
@@ -574,6 +580,7 @@ pub fn instance_of(mut vm: Vm, obj_ref: u32, target: str) -> bool needs { HostLi
     match vm.state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] {
         .Instance { idx } => is_subclass_of_vm(mut vm, vm.state.heap.instances.view_of()[idx.to_u64()].class_id, target)?
         .RefArray { .. } | .StringObj { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } => checkcast_failure(mut vm, obj_ref, target)?.is_none()
+        .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } if vm.state.class_map.lookup("java/lang/Class") is .Some(_) => checkcast_failure(mut vm, obj_ref, target)? is .None
         _ => heap_ref_instanceof(vm.state.heap, vm.classes.view_of(), vm.state.class_map, obj_ref, target)
     }
 }

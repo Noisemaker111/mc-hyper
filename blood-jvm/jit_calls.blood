@@ -41,6 +41,8 @@ const CTX_LOCALS_LIMIT: u64 = 19u64
 const CTX_STACK_LIMIT: u64 = 20u64
 /// The addresses of the shared stubs, `STUB_WAYS` first (`jit_native.blood`).
 const CTX_STUBS: u64 = 21u64
+/// The `Thread` this stack of compiled code runs.
+const CTX_THREAD: u64 = 39u64
 const CTX_RECORDS: u64 = 40u64
 const CTX_FRAMES: u64 = 256u64
 /// Compiled code's stack ends the context: room for `CTX_FRAMES` return addresses and a signal handler's frame.
@@ -113,6 +115,9 @@ priv fn jit_ask_link(mut out: Vec<u8>, pc: u64, epilogue: u64) {
 
 /// Where `jit_table.casts` lies after the shared ways (`jit_bridge.c`).
 const JIT_CASTS: u64 = 524288u64
+/// Where the type answers past `TYPE_WAYS` start, after those of the casts: 4096 of a site's cell and `class + 1 |
+/// answer << 32`.
+const JIT_TYPES: u64 = 557056u64
 
 /// `Class.cast`: a null passes; otherwise the pair of the class mirror and the object's class is looked up among
 /// the casts the VM has found to pass (`jit_table.casts`, `jit_bridge.c`), and the object takes the mirror's place.
@@ -233,6 +238,20 @@ priv fn jit_type(mut out: Vec<u8>, is_test: bool, site: JitSite, epilogue: u64) 
         hits.push(jmp_fwd(mut out))
         patch_rel(mut out, other, out.len())
     }
+    // Past the site's own ways: the answers every site shares, two words each, where `jit_link_type` puts them.
+    emit(mut out, [0x48u8, 0x89u8, 0xd0u8, 0x48u8, 0xc1u8, 0xe8u8, 0x03u8]) // mov rax, rdx; shr rax, 3
+    emit(mut out, [0x69u8, 0xceu8, 0xb1u8, 0x79u8, 0x37u8, 0x9eu8]) // imul ecx, esi, 0x9e3779b1
+    emit(mut out, [0x31u8, 0xc8u8, 0x25u8, 0xffu8, 0x0fu8, 0x00u8, 0x00u8]) // xor eax, ecx; and eax, 4095
+    emit(mut out, [0xc1u8, 0xe0u8, 0x04u8]) // shl eax, 4
+    mem(mut out, 0u8, true, false, 0x03u8, RAX, CONTEXT, (CTX_MEGA * 8u64).to_i32()) // add rax, the shared ways
+    mem(mut out, 0u8, true, false, 0x39u8, RDX, RAX, JIT_TYPES.to_i32()) // cmp [rax + types], rdx
+    let site_other = jcc_fwd(mut out, CC_NE)
+    mem(mut out, 0u8, false, false, 0x39u8, RSI, RAX, JIT_TYPES.to_i32() + 8i32) // cmp [rax + types + 8], esi
+    let class_other = jcc_fwd(mut out, CC_NE)
+    load32(mut out, RAX, RAX, JIT_TYPES.to_i32() + 12i32)
+    hits.push(jmp_fwd(mut out))
+    patch_rel(mut out, site_other, out.len())
+    patch_rel(mut out, class_other, out.len())
     jit_ask_link(mut out, pc, epilogue)
     for hit in hits.view_of() { patch_rel(mut out, hit, out.len()) }
     if is_test {
@@ -248,8 +267,17 @@ priv fn jit_type(mut out: Vec<u8>, is_test: bool, site: JitSite, epilogue: u64) 
 /// `jit_math_call`; 0 for the rest. Without this each one leaves compiled code.
 /// @derived java/lang/Math, java/lang/Integer, java/lang/Long
 priv fn jit_math_kind(owner: str, name: str, desc: str) -> i32 {
+    if owner == "java/lang/Double" {
+        if name == "doubleToRawLongBits" { return 17i32 }
+        return if name == "longBitsToDouble" { 18i32 } else { 0i32 }
+    }
+    if owner == "java/lang/Float" {
+        if name == "floatToRawIntBits" { return 19i32 }
+        return if name == "intBitsToFloat" { 20i32 } else { 0i32 }
+    }
     if owner == "java/lang/Integer" || owner == "java/lang/Long" {
         let wide = owner == "java/lang/Long"
+        if name == "reverseBytes" { return if wide { 22i32 } else { 21i32 } }
         if desc != (if wide { "(J)I" } else { "(I)I" }) { return 0i32 }
         let base: i32 = if name == "numberOfTrailingZeros" { 10i32 } else if name == "numberOfLeadingZeros" { 12i32 } else if name == "bitCount" { 14i32 } else { 0i32 }
         return if base == 0i32 { 0i32 } else if wide { base + 1i32 } else { base }
@@ -260,6 +288,11 @@ priv fn jit_math_kind(owner: str, name: str, desc: str) -> i32 {
     if name == "abs" { return if desc == "(I)I" { 5i32 } else if desc == "(J)J" { 6i32 } else if desc == "(F)F" { 7i32 } else if desc == "(D)D" { 8i32 } else { 0i32 } }
     if name == "sqrt" && desc == "(D)D" { return 9i32 }
     if name == "round" && desc == "(D)J" { return 16i32 }
+    if desc == "(D)D" {
+        if name == "rint" { return 23i32 }
+        if name == "floor" { return 24i32 }
+        if name == "ceil" { return 25i32 }
+    }
     0i32
 }
 
@@ -294,6 +327,19 @@ priv fn jit_round_double(mut out: Vec<u8>) {
     patch_rel(mut out, done, out.len())
 }
 
+/// `roundsd xmm0, xmm0`: `rint` (kind 23), `floor` (24), `ceil` (25), without raising the inexact flag.
+/// @derived java/lang/Math.rint, floor, ceil; Intel SDM vol. 2 (ROUNDSD)
+priv fn jit_round_whole(mut out: Vec<u8>, kind: i32) {
+    emit(mut out, [0x66u8, 0x0fu8, 0x3au8, 0x0bu8, 0xc0u8, 8u8 + (kind - 23i32).to_u8()])
+}
+
+/// `Integer.reverseBytes` (kind 21) or `Long.reverseBytes` (22) of `rax`.
+/// @derived java/lang/Integer.reverseBytes; Intel SDM vol. 2 (BSWAP)
+priv fn jit_swap_bytes(mut out: Vec<u8>, kind: i32) {
+    if kind == 22i32 { out.push(0x48u8) }
+    emit(mut out, [0x0fu8, 0xc8u8])
+}
+
 /// `Integer`/`Long` `numberOfTrailingZeros` (kinds 10, 11), `numberOfLeadingZeros` (12, 13) and `bitCount` (14, 15)
 /// of `rcx`, into `eax`.
 /// @derived java/lang/Integer, java/lang/Long; Intel SDM vol. 2 (BSF, BSR, CMOVcc, POPCNT)
@@ -326,6 +372,27 @@ priv fn jit_math_call(mut out: Vec<u8>, kind: i32) {
         jit_round_double(mut out)
         store64(mut out, RAX, TOP, -8i32)
         store_imm(mut out, true, TOP, -16i32, 1i32)
+        return
+    }
+    if kind >= 23i32 {
+        mem(mut out, 0xf3u8, false, true, 0x7eu8, 0u8, TOP, -8i32) // movq xmm0, the double
+        jit_round_whole(mut out, kind)
+        mem(mut out, 0xf2u8, false, true, 0x11u8, 0u8, TOP, -8i32) // movsd
+        return
+    }
+    if kind >= 21i32 {
+        load64(mut out, RAX, TOP, -8i32)
+        jit_swap_bytes(mut out, kind)
+        store64(mut out, RAX, TOP, -8i32)
+        return
+    }
+    if kind >= 17i32 {
+        // The same bits under another type.
+        let tags: [i32; 4] = [1i32, 3i32, 0i32, 2i32]
+        load64(mut out, RAX, TOP, -8i32)
+        if kind >= 19i32 { emit(mut out, [0x89u8, 0xc0u8]) } // mov eax, eax
+        store64(mut out, RAX, TOP, -8i32)
+        store_imm(mut out, true, TOP, -16i32, tags[(kind - 17i32).to_u64()])
         return
     }
     if kind >= 10i32 {

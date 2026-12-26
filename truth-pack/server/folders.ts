@@ -3,10 +3,11 @@
 // checked by hash. Made once on a machine; none of it is in Git.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { jdk } from "../../tools/lib/fetch.ts";
 import { offlineUuid } from "../../tools/bot/proto.ts";
+import { link, untar } from "./files.ts";
 import { CACHE, HERE, PACK } from "./pack.ts";
 
 export type File = { url: string; hash: string; to?: string };
@@ -65,14 +66,11 @@ export function folder(stack: Stack, dir: string, settings: Record<string, strin
   mkdirSync(dir, { recursive: true });
   for (const name of readdirSync(from)) {
     // Mods and plugins write beside themselves.
-    if (name !== "mods" && name !== "plugins") { symlinkSync(join(from, name), join(dir, name)); continue; }
+    if (name !== "mods" && name !== "plugins") { link(join(from, name), join(dir, name)); continue; }
     mkdirSync(join(dir, name));
-    for (const jar of readdirSync(join(from, name))) jar.endsWith(".jar") ? symlinkSync(join(from, name, jar), join(dir, name, jar)) : cpSync(join(from, name, jar), join(dir, name, jar), { recursive: true });
+    for (const jar of readdirSync(join(from, name))) jar.endsWith(".jar") ? link(join(from, name, jar), join(dir, name, jar)) : cpSync(join(from, name, jar), join(dir, name, jar), { recursive: true });
   }
-  if (world) {
-    const r = spawnSync("tar", ["-xJf", join(PACK, `${world}.tar.xz`), "-C", dir]);
-    if (r.status !== 0) throw new Error(`the pack's ${world} does not unpack`);
-  }
+  if (world) untar(readFileSync(join(PACK, `${world}.tar.xz`)), dir);
   writeFileSync(join(dir, "eula.txt"), "eula=true\n");
   writeFileSync(join(dir, "server.properties"), Object.entries(settings).map(([k, v]) => `${k}=${v}\n`).join(""));
   const uuid = offlineUuid(player).toString("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");

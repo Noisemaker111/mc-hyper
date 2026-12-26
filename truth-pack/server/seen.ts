@@ -27,6 +27,8 @@ export function observeAny(frames: Frame[], v: Version, options: SeenOptions): F
   const entities = new Map<number, { name: string; kind: string }>(), nth = new Map<string, number>();
   let state: State = "handshaking", player = -1, now = 0, window: { id: number; size: number } | null = null;
   let split: Buffer[] = [];
+  // A vine whose next part is gone becomes a tip of an age the game rolls (GrowingPlantBodyBlock.updateShape): of these the block is told, not its state.
+  const broken = (state: number) => { const b = v.data.blocks.find((b) => state >= b[1] && state <= b[2]); return b && /^(minecraft:)?(weeping_vines|twisting_vines|cave_vines|kelp)$/.test(b[0]) ? bare(b[0]) : String(state); };
   const say = (facet: Facet, key: string, value: string) => out.push({ at: now, facet, key, value, event: false });
   const event = (facet: Facet, key: string, value = "") => out.push({ at: now, facet, key: value ? `${key} ${value}` : key, value: "", event: true });
   const who = (id: number) => (id === player ? "you" : entities.get(id)?.name);
@@ -157,7 +159,7 @@ export function observeAny(frames: Frame[], v: Version, options: SeenOptions): F
         if (!/ambient|\.say$|\.step$|\.idle$/.test(called)) event("effects", "sound", bare(called));
         return;
       }
-      case "world_event": if (near(p.location)) event("effects", `level event ${p.effectId}`, plain ? "" : String(p.data)); return;
+      case "world_event": if (near(p.location)) event("effects", `level event ${p.effectId}`, plain ? "" : p.effectId === 2001 ? broken(p.data) : String(p.data)); return;
       case "explosion": return event("world", "explosion");
       case "death_combat_event": return event("player", "dies", text(p.message));
       case "combat_event": if (p.event === 2) event("player", "dies", text(p.message)); return;

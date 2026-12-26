@@ -66,7 +66,7 @@ pub fn tick_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldH
     worded("commands.tick.step.success", ["$ticks"])
 }
 
-/// `/time set|add|query`.
+/// `/time set|add|query`. Clients hear of a new time when the clock is next told, once a second.
 ///
 /// @derived net/minecraft/server/commands/TimeCommand
 pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
@@ -74,8 +74,6 @@ pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldH
     if tokens.len() >= 3u64 && tokens[1] == "set" {
         if parse_time_value(tokens[2]) is .Some(tv) {
             host.set_day_time(tv)
-            let tpkt = host.time_packet()
-            broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
             reply = worded("commands.time.set", ["$tv"])
         } else {
             reply = "Invalid time '${tokens[2]}'. Use day, noon, sunset, night, midnight, or ticks."
@@ -86,8 +84,6 @@ pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldH
             std.Overflow { .. } => 0i64,
         }
         host.set_day_time(host.full_day_time() + delta)
-        let tpkt = host.time_packet()
-        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
         reply = "Set the time to ${host.day_time}"
     } else if tokens.len() >= 2u64 && tokens[1] == "query" {
         // @derived net/minecraft/server/commands/TimeCommand.queryTime
