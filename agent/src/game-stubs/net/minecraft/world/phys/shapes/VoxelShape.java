@@ -4,5 +4,6 @@ package net.minecraft.world.phys.shapes;
 public abstract class VoxelShape {
     protected final DiscreteVoxelShape shape = null;
     public boolean isEmpty() { return false; }
+    public double max(net.minecraft.core.Direction.Axis a) { return 0; }
     protected double get(net.minecraft.core.Direction.Axis a, int i) { return 0; }
 }

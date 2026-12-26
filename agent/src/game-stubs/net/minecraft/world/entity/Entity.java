@@ -12,6 +12,13 @@ public abstract class Entity {
     public net.minecraft.world.level.Level level() { return null; }
     public final net.minecraft.world.phys.AABB getBoundingBox() { return null; }
     public boolean touchingUnloadedChunk() { return false; }
+    public float getBbWidth() { return 0; }
+    public float getBbHeight() { return 0; }
+    public int getMaxFallDistance() { return 0; }
+    public double getX() { return 0; }
+    public double getY() { return 0; }
+    public double getZ() { return 0; }
+    public net.minecraft.core.BlockPos blockPosition() { return null; }
     public float maxUpStep() { return 0; }
     public boolean onGround() { return false; }
     public net.minecraft.world.phys.Vec3 position() { return null; }

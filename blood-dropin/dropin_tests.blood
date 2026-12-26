@@ -339,3 +339,39 @@ test "near_boxes: the same rows as a look at every one, sections in the packed o
         assert(k == n)
     }
 }
+
+// A creature on a stone floor walks round a wall to the block behind it: the way there is one step longer than straight.
+test "path_search" {
+    let maps: Vec<u64> = Vec.new()
+    for i in 0u64..SECTION_WORDS { maps.push(0) }
+    for c in 0u64..256u64 { maps[448 + c / 8] = maps[448 + c / 8] | (1u64 << (c % 8 * 8)) }
+    for z in 0u64..8u64 { for y in 1u64..4u64 { // a wall at x 6 from z 0 to 7
+        let c = (y * 16 + z) * 16 + 6
+        maps[448 + c / 8] = maps[448 + c / 8] | (1u64 << (c % 8 * 8))
+    } }
+    let g: [i32; 9] = [0, 0, 0, 1, 1, 1, 0, 0, 1]
+    let k: [i32; 6] = [1, -1, 0, 0, -1, 0]
+    let top: [f64; 2] = [0.0, 1.0]
+    let p: [i32; 23] = [4, 1, 7, 4, 1, 7, 1, 2, 1, 0, 0, 0, 3, 0, 256, 1, 1, 1, 0, 0, 8, 1, 7]
+    let d: [f64; 13] = [4.5, 1.0, 7.5, 4.2, 1.0, 7.2, 4.8, 2.8, 7.8, 0.6, 1.8, 1.125, 16.0]
+    let m: Vec<i32> = Vec.new()
+    for i in 0u64..66130u64 { m.push(0) }
+    let f: Vec<f32> = Vec.new()
+    for i in 0u64..41088u64 { f.push(0.0) }
+    f[0] = -1.0
+    let t: Vec<i64> = Vec.new()
+    for i in 0u64..131072u64 { t.push(0) }
+    let made = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
+    assert(made > 6)
+    assert(m[66129] == 1)
+    let steps: u64 = 0
+    let n = m[66128]
+    while n > 0 {
+        steps += 1
+        assert(m[8784 + n.to_u64() * 7 + 1] == 1)
+        n = m[8784 + n.to_u64() * 7 + 6]
+    }
+    assert(steps >= 4 && steps <= 6)
+    g[8] = -1 // the map is not there yet: the search names the one it wants
+    assert(find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t) == -1)
+}
