@@ -1,0 +1,106 @@
+/// Whether a mixin changed what a class does or only added to it. A mod that wants to read a private field adds a getter
+/// (`@Accessor`), which leaves every method the class had as it was: work the VM does in place of those methods still holds.
+namespace jvm
+
+/// What the constant at `index` says, whatever its place in its own class file.
+/// @derived JVMS §4.4 the constant pool
+priv fn constant_text(cf: ClassFile, index: u16) -> str fails { ClassError } {
+    let cp = cf.cp.view_of()
+    if index.to_u64() >= cp.len() { fail .InvalidCpIndex { index } }
+    match cp[index.to_u64()] {
+        .Integer { value } => "int $value"
+        .Long { value } => "long $value"
+        .Float { bits } => "float $bits"
+        .Double { bits } => "double $bits"
+        .StringRef { .. } => "string ${cp_string_val(cp, index)?}"
+        .Class { name_index } => "class ${cp_utf8(cp, name_index)?}"
+        .MethodType { descriptor_index } => "type ${cp_utf8(cp, descriptor_index)?}"
+        .Fieldref { .. } | .Methodref { .. } | .InterfaceMethodref { .. } => {
+            let m = cp_member_ref(cp, index)?
+            "${m.0}.${m.1}${m.2}"
+        }
+        .MethodHandle { .. } => {
+            let h = cp_method_handle(cp, index)?
+            "handle ${h.0} ${h.1}.${h.2}${h.3}"
+        }
+        .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
+            let nt = cp_name_and_type(cp, name_and_type_index)?
+            let at = bootstrap_method_attr_index.to_u64()
+            if at >= cf.bootstrap_methods.len() { fail .InvalidCpIndex { index } }
+            let made = cf.bootstrap_methods.view_of()[at].clone()
+            let out = "call ${nt.0}${nt.1} ${constant_text(cf, made.method_ref)?}"
+            for a in made.arguments.view_of() { out = "$out, ${constant_text(cf, a)?}" }
+            out
+        }
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+/// Whether two methods do the same: the same instructions on the same operands, with the same handlers.
+/// @derived JVMS §4.7.3 Code
+priv fn same_code(a: ClassFile, of_a: MethodInfo, b: ClassFile, of_b: MethodInfo) -> bool fails { ClassError } {
+    if (of_a.access_flags ^ of_b.access_flags) & ACC_STATIC != 0u16 { return false }
+    let .Some(first) = of_a.code else { return of_b.code is .None }
+    let .Some(second) = of_b.code else { return false }
+    let (x, y) = (first.bytecode.view_of(), second.bytecode.view_of())
+    if x.len() != y.len() || first.exception_table.len() != second.exception_table.len() { return false }
+    for i in 0u64..first.exception_table.len() {
+        let (h, k) = (first.exception_table.view_of()[i], second.exception_table.view_of()[i])
+        if h.start_pc != k.start_pc || h.end_pc != k.end_pc || h.handler_pc != k.handler_pc || (h.catch_type == 0u16) != (k.catch_type == 0u16) { return false }
+        if h.catch_type != 0u16 && constant_text(a, h.catch_type)? != constant_text(b, k.catch_type)? { return false }
+    }
+    let pc: u64 = 0u64
+    while pc < x.len() {
+        let op = x[pc]
+        let n = jit_insn_len(x, pc)
+        if op != y[pc] || n == 0u64 || n != jit_insn_len(y, pc) || pc + n > x.len() { return false }
+        // How many bytes after the opcode name a constant.
+        let named: u64 = if op == 0x12u8 { 1u64 } else if op == 0x13u8 || op == 0x14u8 || op >= 0xb2u8 && op <= 0xbbu8 || op == 0xbdu8 || op == 0xc0u8 || op == 0xc1u8 || op == 0xc5u8 { 2u64 } else { 0u64 }
+        if named != 0u64 {
+            let (p, q) = if named == 1u64 { (x[pc + 1u64].to_u16(), y[pc + 1u64].to_u16()) } else { (read_be_u16(x, pc + 1u64).to_u16(), read_be_u16(y, pc + 1u64).to_u16()) }
+            if constant_text(a, p)? != constant_text(b, q)? { return false }
+        }
+        for i in pc + 1u64 + named..pc + n { if x[i] != y[i] { return false } }
+        pc += n
+    }
+    true
+}
+
+/// The field a method does nothing but return, or nothing.
+/// @derived org/spongepowered/asm/mixin/gen/AccessorGeneratorFieldGetter.generate
+priv fn field_returned(cf: ClassFile, m: MethodInfo) -> str fails { ClassError } {
+    let .Some(body) = m.code else { return "" }
+    let code = body.bytecode.view_of()
+    if code.len() != 5u64 || code[0u64] != 0x2au8 || code[1u64] != 0xb4u8 { return "" }
+    let field = cp_member_ref(cf.cp.view_of(), read_be_u16(code, 2u64).to_u16())?
+    if field.0 == cf.this_name { field.1 } else { "" }
+}
+
+/// What class `cid`, loaded from `now`, does differently than `before` did: each of its methods that is different or gone,
+/// and each new one that takes the place of one it inherited. One that now only returns a field says which.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyMethods
+priv fn code_changes(vm: Vm, cid: u32, before: ClassFile, now: ClassFile) -> Vec<str> fails { ClassError } {
+    let had: Map<str, u64> = Map.new()
+    for i in 0u64..before.methods.len() { had.insert("${before.methods.view_of()[i].name}${before.methods.view_of()[i].descriptor}", i) }
+    let out: Vec<str> = []
+    for m in now.methods.view_of() {
+        let key = "${m.name}${m.descriptor}"
+        if had.remove(key) is .Some(i) {
+            if !same_code(before, before.methods.view_of()[i], now, m)? {
+                let field = field_returned(now, m)?
+                out.push(if field.is_empty() { key } else { "$key returns $field" })
+            }
+            continue
+        }
+        let above = vm.classes.view_of()[cid.to_u64()].super_id
+        while above is .Some(up) {
+            if vm.classes.view_of()[up.to_u64()].method_map.contains(key) {
+                out.push(key.clone())
+                break
+            }
+            above = vm.classes.view_of()[up.to_u64()].super_id
+        }
+    }
+    for gone in had.keys_view() { out.push(gone.clone()) }
+    out
+}
