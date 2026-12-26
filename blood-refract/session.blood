@@ -54,6 +54,8 @@ pub struct Session {
     pub client_rx: std.bytes.Bytes
     pub server_rx: std.bytes.Bytes
     pub to_client: std.bytes.Bytes
+    /// Packets the client's own release sends later than 1.21.1 does, with the ticks each still waits.
+    pub late: Vec<(u32, Vec<u8>)> = []
     pub to_server: std.bytes.Bytes
     pub up_threshold: i32 = -1
     /// Server play packets that arrived before the client finished its own configuration.
@@ -125,6 +127,20 @@ pub fn Session.close(mut s: Session, why: str) {
 pub fn Session.drop_packet(mut s: Session, name: str) {
     let n = s.dropped.lookup(name) ?? 0
     s.dropped.insert(name.clone(), n + 1)
+}
+
+/// One server tick: what has waited long enough goes out.
+pub fn Session.tick(mut s: Session) {
+    if s.late.is_empty() { return }
+    let waiting = std.mem.replace(mut s.late, [])
+    for i in 0u64..waiting.len() {
+        let ticks: u32 = waiting[i].0
+        if ticks > 1u32 {
+            s.late.push((ticks - 1u32, waiting[i].1.view_of().to_vec()))
+        } else {
+            s.to_client.push_bytes(waiting[i].1.view_of())
+        }
+    }
 }
 
 pub fn Session.send_down(mut s: Session, body: [u8]) {
