@@ -85,10 +85,10 @@ pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
 pub fn LootData.read_jar(mut data: LootData, path: str, release: i32) -> u64 needs { std.sys.Fs } {
     let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
     let .Some(jar) = opened else { return 0u64 }
-    // Another release's `server.jar` is a bundle that holds the game's own jar. Those from 1.20 on are left
-    // closed: their drops do not yet match stock's.
+    // Another release's `server.jar` is a bundle that holds the game's own jar. Those of 1.20 to 1.21.4 are left
+    // closed: their drops do not yet come in stock's order.
     for name in jar.names.view_of() {
-        if release > 3337 { break }
+        if release > 3337 && release < 4500 { break }
         if !name.starts_with("META-INF/versions/") || !name.ends_with(".jar") { continue }
         let read = try jar.read_entry(name)
         let .Ok(inner) = read else { continue }
@@ -106,7 +106,7 @@ pub fn LootData.read_jar(mut data: LootData, path: str, release: i32) -> u64 nee
         let items: str = "${named.replace("loot_tables/", "loot_table/").replace("tags/items/", "tags/item/")}"
         let kind: str = "${items.replace("tags/entity_types/", "tags/entity_type/")}"
         let table: bool = kind.starts_with("loot_table/")
-        if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") { continue }
+        if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") && !kind.starts_with("predicate/") { continue }
         let read = try jar.read_entry(name)
         let .Ok(raw) = read else { continue }
         data.files.insert("${rest[0u64..cut]}:$kind", move raw)
@@ -309,11 +309,13 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
     let parts = want
     loop {
         let .Some(part) = parts.next_field()? else { return true }
-        let ok: bool = if part.key_str()? == "flags" && who == "this" {
+        // 26.x spells the parts of an entity predicate with their namespace.
+        let key: str = plain_name(part.key_str()?)
+        let ok: bool = if key == "flags" && who == "this" {
             part.value.bool_or("is_on_fire", ctx.on_fire)? == ctx.on_fire
-        } else if part.key_str()? == "type" && who != "this" {
+        } else if (key == "type" || key == "entity_type") && who != "this" {
             ctx.attacker != "" && is_named(data, "entity_type", part.value, "minecraft:${ctx.attacker}")?
-        } else if part.key_str()? == "equipment" && who != "this" {
+        } else if key == "equipment" && who != "this" {
             let hand = part.value.opt_field("mainhand")?
             hand is .Some(item) && (who == "attacker" || ctx.direct) && item_fits(data, item, ctx.weapon, mut ctx)?
         } else {
@@ -326,7 +328,25 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
 
 /// @derived net/minecraft/world/level/storage/loot/predicates/LootItemCondition.test
 priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
-    match plain_name(c.field("condition")?.as_str()?) {
+    // 26.x names a shared predicate where the condition would stand.
+    if c.kind()? is .Str {
+        let id: str = c.as_str()?
+        let cut: u64 = id.find(":") catch { NotFound => return false }
+        let .Some(raw) = data.files.get_view("${id[0u64..cut]}:predicate/${id[cut + 1u64..id.len()]}") else {
+            ctx.unbuilt.push("predicate $id")
+            return false
+        }
+        return condition_holds(data, std.json.Cursor.new(raw.view_of()), mut ctx)?
+    }
+    match plain_name(kind_named(c, "condition")?) {
+        // 26.x's short form of `block_state_property`.
+        "match_block" => {
+            if !is_block(ctx.block, plain_name(c.field("blocks")?.as_str()?)) { return false }
+            match c.opt_field("state")? {
+                .Some(want) => state_fits(ctx.block, want)?,
+                .None => true,
+            }
+        },
         "survives_explosion" => ctx.explosion <= 0.0f32 || next_float(mut ctx.rng) <= 1.0f32 / ctx.explosion,
         "killed_by_player" => ctx.by_player,
         "random_chance" => {
@@ -409,10 +429,20 @@ priv fn each_holds(data: LootData, terms: std.json.Cursor, mut ctx: LootContext)
 
 /// @derived net/minecraft/world/level/storage/loot/predicates/ConditionUserBuilder.when
 priv fn all_hold(data: LootData, owner: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
-    match owner.opt_field("conditions")? {
-        .Some(terms) => each_holds(data, terms, mut ctx)?,
+    if owner.opt_field("conditions")? is .Some(terms) { return each_holds(data, terms, mut ctx)? }
+    // 26.x gives an owner its one condition.
+    match owner.opt_field("condition")? {
+        .Some(one) => condition_holds(data, one, mut ctx)?,
         .None => true,
     }
+}
+
+/// What a condition or function is: `key` names it up to 1.21, `type` from 26.x.
+///
+/// @derived net/minecraft/world/level/storage/loot/predicates/LootItemConditions
+priv fn kind_named(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_str(key)? is .Some(name) { return name }
+    c.field("type")?.as_str()?
 }
 
 /// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getItemEnchantmentLevel
@@ -497,7 +527,7 @@ priv fn bonus_count(f: std.json.Cursor, count: i32, level: i32, mut ctx: LootCon
 /// @derived net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction.apply
 priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: LootContext) fails { std.json.Bad } {
     if !all_hold(data, f, mut ctx)? { return }
-    match plain_name(f.field("function")?.as_str()?) {
+    match plain_name(kind_named(f, "function")?) {
         "set_count" => {
             let held: i32 = if f.bool_or("add", false)? { st.count } else { 0 }
             st.count = held + whole(f.field("count")?, mut ctx)?
@@ -604,7 +634,15 @@ priv fn hand_out(data: LootData, made: ItemStack, mut ctx: LootContext, mut out:
 /// @derived net/minecraft/world/level/storage/loot/functions/FunctionUserBuilder.apply
 priv fn enter(owner: std.json.Cursor, mut ctx: LootContext) fails { std.json.Bad } {
     let raw: Vec<u8> = []
-    if owner.opt_field("functions")? is .Some(list) { raw.push_bytes(list.raw()?) }
+    if owner.opt_field("functions")? is .Some(list) {
+        raw.push_bytes(list.raw()?)
+    } else if owner.opt_field("modifier")? is .Some(one) {
+        // 26.x calls them modifiers, and writes a lone one without a list.
+        let single: bool = one.kind()? is .Object
+        if single { raw.push_byte(91u8) }
+        raw.push_bytes(one.raw()?)
+        if single { raw.push_byte(93u8) }
+    }
     ctx.scopes.push(move raw)
 }
 
