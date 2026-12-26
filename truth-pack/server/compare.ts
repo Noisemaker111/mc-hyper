@@ -128,6 +128,8 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
   for (const [key, mine] of ours.happened) for (const h of mine) {
     if (claimed.has(h)) continue;
     const at = expected.findIndex((s) => h.at > s.from && h.at <= s.to);
+    // The very moment a step ends the next one's commands are answered; where that is a page not asked for, so is the answer.
+    if (at >= 0 && h.at === expected[at].to && at + 1 < expected.length && expected[at + 1].from > h.at) continue;
     if (at < 0 || expected.some((s, i) => h.at > s.from - TICKS && h.at <= s.to + TICKS && may[i].has(unnumbered(key)))) continue;
     stray?.(at, key);
     const facet = ours.facets.get(key)!, home = [...of.slice(0, at + 1).reverse(), ...of.slice(at + 1)].find((l) => l.length);

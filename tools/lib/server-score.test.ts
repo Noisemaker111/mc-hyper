@@ -33,3 +33,10 @@ test("another client's round forgives what only its shorter script brings about"
   const [known] = both([step("page-9"), step("left")], [step("page-9", [], [["player", armour, null, 1, 2]]), step("left")], new Set(["left"])).slice(1);
   expect(known.may).not.toContain(armour);
 });
+
+test("what answers a page not asked for is not held against the step before it", () => {
+  const steps: Expected[] = [{ name: "one", from: 0, to: 1000, must: [["player", "health", "1", 5, 9]], may: [] }, { name: "three", from: 2000, to: 3000, must: [], may: [] }];
+  const at = (when: number) => score("r", steps, new Timeline([{ at: 7, facet: "player", key: "health", value: "1", event: false }, { at: when, facet: "player", key: "chat mode", value: "", event: true }] as Fact[]))[0].matched;
+  expect(at(1000)).toBe(true);
+  expect(at(999)).toBe(false);
+});
