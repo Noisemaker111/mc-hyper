@@ -23,10 +23,13 @@ public abstract class PlayerBase implements Player {
         this.entity = entity;
         // Asked at login, before the server has written this player's file.
         playedBefore = OfflineBase.data(id).exists();
+        lastPlayed = OfflineBase.data(id).lastModified();
     }
 
     private final boolean playedBefore;
+    private final long lastPlayed;
     public boolean hasPlayedBefore() { return playedBefore; }
+    public long getLastPlayed() { return lastPlayed; }
     /** The {@code BukkitValues} the server held when the player joined; they are gone from it once they leave. */
     byte[] stored;
     /** The scoreboard shown when it is not the main one. */
@@ -255,6 +258,19 @@ public abstract class PlayerBase implements Player {
 
     // ---- where the player is -------------------------------------------------------------
 
+    private org.bukkit.craftbukkit.attribute.CraftAttributeMap attributes;
+    /** Stock's player attributes in Paper's own classes. What a plugin changes is read back, not yet played. */
+    public org.bukkit.attribute.AttributeInstance getAttribute(org.bukkit.attribute.Attribute attribute) {
+        if (attributes == null) {
+            attributes = new org.bukkit.craftbukkit.attribute.CraftAttributeMap(new net.minecraft.world.entity.ai.attributes.AttributeMap(
+                    net.minecraft.world.entity.player.Player.createAttributes().build()));
+        }
+        Log.once("a plugin's changes to player attributes are kept for plugins but not applied to play");
+        return attributes.getAttribute(attribute);
+    }
+    public boolean isSprinting() { return Bridge.ask(Bridge.PLAYER, entity, 21, 0, 0, 0) != 0; }
+    public boolean isGliding() { return Bridge.ask(Bridge.PLAYER, entity, 22, 0, 0, 0) != 0; }
+    public boolean isSwimming() { return Bridge.ask(Bridge.PLAYER, entity, 23, 0, 0, 0) != 0; }
     public boolean isSneaking() { return Bridge.ask(Bridge.PLAYER, entity, 8, 0, 0, 0) != 0; }
     public double getEyeHeight() { return isSneaking() ? 1.27 : 1.62; }
     public Location getEyeLocation() { return getLocation().add(0, getEyeHeight(), 0); }
@@ -566,4 +582,54 @@ public abstract class PlayerBase implements Player {
 
     /** The server does not keep connections' addresses, so plugins see none. */
     public java.net.InetSocketAddress getAddress() { return null; }
+
+
+    public boolean teleport(org.bukkit.entity.Entity to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
+        return teleport(to.getLocation(), cause);
+    }
+    public boolean teleport(Location to, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+            io.papermc.paper.entity.TeleportFlag... flags) {
+        return teleport(to, cause);
+    }
+    public void setRotation(float yaw, float pitch) {
+        Location at = getLocation();
+        at.setYaw(yaw);
+        at.setPitch(pitch);
+        move(at);
+    }
+    public boolean canSee(org.bukkit.entity.Entity other) { return true; }
+
+    private Component customName;
+    public Component customName() { return customName; }
+    public void customName(Component name) { customName = name; }
+    public String getCustomName() {
+        return customName == null ? null : net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().serialize(customName);
+    }
+    public void setCustomName(String name) {
+        if (name != null && name.length() > 256) name = name.substring(0, 256);
+        customName = name == null || name.isEmpty() ? null : net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize(name);
+    }
+
+    @SuppressWarnings("deprecation")
+    public void sendTitle(com.destroystokyo.paper.Title title) {
+        titleTimes(title.getFadeIn(), title.getStay(), title.getFadeOut());
+        if (title.getSubtitle() != null) sendTitlePart(net.kyori.adventure.title.TitlePart.SUBTITLE, component(title.getSubtitle()));
+        sendTitlePart(net.kyori.adventure.title.TitlePart.TITLE, component(title.getTitle()));
+    }
+    public void setPlayerListHeaderFooter(net.md_5.bungee.api.chat.BaseComponent[] header, net.md_5.bungee.api.chat.BaseComponent[] footer) {
+        sendPlayerListHeaderAndFooter(header == null ? Component.empty() : component(header), footer == null ? Component.empty() : component(footer));
+    }
+    public void setPlayerListHeaderFooter(net.md_5.bungee.api.chat.BaseComponent header, net.md_5.bungee.api.chat.BaseComponent footer) {
+        setPlayerListHeaderFooter(header == null ? null : new net.md_5.bungee.api.chat.BaseComponent[] {header},
+                footer == null ? null : new net.md_5.bungee.api.chat.BaseComponent[] {footer});
+    }
+    private static Component component(net.md_5.bungee.api.chat.BaseComponent[] parts) {
+        return net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson()
+                .deserialize(net.md_5.bungee.chat.ComponentSerializer.toString(parts));
+    }
+
+    public void playEffect(Location at, org.bukkit.Effect effect, int data) {
+        Packets.send(this, new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(effect.getId(),
+                new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), data, false));
+    }
 }

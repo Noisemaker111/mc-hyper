@@ -84,7 +84,7 @@ async function install(program: string, pack: Pack, fresh: boolean): Promise<Ins
 /** The fallback: one start of the installed pack, like any later start, played and stopped. */
 async function onFallback(program: string, pack: Pack, recorded: Recorded, fresh: boolean) {
   const installed = await install(program, pack, fresh), ports = await freePorts(), dir = await serverFolder(pack, "blood", ports, true, installed.dir);
-  const played = await playOn(runPack(program, dir, installed.aot), ports, recorded);
+  const played = await playOn(runPack(program, dir, installed.aot), ports, recorded, pack);
   return { ...played, dir, aot: installed.aot, installed: installed.ok, installLog: installed.log, mods: "" };
 }
 
@@ -99,7 +99,7 @@ async function onServer(program: string, pack: Pack, recorded: Recorded, fresh: 
   // The weaver and the compiler decide what is in an image, not the rest of the server.
   const env = { JAVA_HOME: dirname(dirname(jdk(21))), BLOOD_JVM_IMAGE_KEY: sources("blood-jvm", "blood-mixin", "package.lock") };
   const server = start(dir, "blood.log", [program, "--pack", dir, "--host", "127.0.0.1", "--write-world", "--aot-cache", aot], env);
-  const played = await playOn(server, ports, recorded, ["mods"]), text = server.text();
+  const played = await playOn(server, ports, recorded, pack, ["mods"]), text = server.text();
   return { ...played, dir, aot, installed: /^READY /m.test(text), installLog: text, mods: played.asked.join("\n") };
 }
 
@@ -113,7 +113,7 @@ function engines(startCpu: number, endCpu: number, last: string): Engines | null
 }
 
 /** Plays the session on a server that is starting, and stops it. `ask`: what to ask it once it is up. */
-async function playOn(server: ReturnType<typeof start>, ports: Ports, recorded: Recorded, ask: string[] = []) {
+async function playOn(server: ReturnType<typeof start>, ports: Ports, recorded: Recorded, pack: Pack, ask: string[] = []) {
   const asked: string[] = [], last: string[] = [];
   let endCpu = NaN, startCpu = Infinity, java = ["the server never opened its port"];
   const watching = up(ports.rcon).then(async () => {
@@ -123,8 +123,9 @@ async function playOn(server: ReturnType<typeof start>, ports: Ports, recorded: 
     java = [...(/libjvm|\/lib\/lib(java|nio|net|zip)\.so/.test(maps) ? ["it maps Java's own libraries"] : []), ...(children ? [`it started processes: ${children}`] : [])];
     if (ask.length) { const r = await Rcon.connect(ports.rcon, RCON_PASSWORD); for (const a of ask) asked.push(await r.cmd(a)); }
   }).catch(() => {});
+  // A NeoForge pack's client is known to be one before the server says so: what it answers is in the recording.
   const session = await Promise.race([
-    play(ports.game, ports.rcon, recorded.plan, true, undefined, () => {}),
+    play(ports.game, ports.rcon, recorded.plan, true, pack.loader === "neoforge" ? new Map() : undefined, () => {}),
     server.child.exited.then(() => Bun.sleep(500)).then(() => ({ steps: [], failed: "the server ended" })),
   ]);
   if (server.child.exitCode === null) await Rcon.connect(ports.rcon, RCON_PASSWORD).then(async (r) => {
@@ -169,7 +170,8 @@ async function score(bin: string, pack: Pack, fresh: boolean, fallback: boolean)
   }
   add("stops-cleanly", r.exit === 0, [`exit ${r.exit}`]);
   add("starts-as-fast-as-java", r.startCpu <= recorded.javaCpuSeconds, [`${r.startCpu.toFixed(0)} CPU seconds, Java ${recorded.javaCpuSeconds.toFixed(0)}`]);
-  const size = r.installed ? readdirSync(join(r.aot, fallback ? "" : "images"), { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0) : Infinity;
+  const images = join(r.aot, fallback ? "" : "images"); // a NeoForge start leaves no image: the pack's own loader weaves it every time
+  const size = r.installed ? (!existsSync(images) ? 0 : readdirSync(images, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).reduce((n, f) => n + statSync(join(f.parentPath, f.name)).size, 0)) : Infinity;
   add("image-under-200-MB", size <= IMAGE_LIMIT, [`${Math.round(size / 1024 / 1024)} MB`]);
 
   const mine: Seen = facts(r.session);

@@ -1,0 +1,264 @@
+/// Nether fortresses: how their bridges and corridors are laid out, and how each piece is built. The pieces' steps are in
+/// `structures_1211.blood`, written down by `oracle/PieceSteps.java`.
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const FORT: u64 = 11
+
+/// A kind of piece: how often it is drawn, how many there may be (0 for any number), whether two may follow each other, how far across
+/// and up its way in is from its corner, and how wide, high and deep it is.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$PieceWeight
+@derive(Copy)
+struct FortPart {
+    weight: i32
+    most: i32
+    in_row: bool
+    across: i32
+    up: i32
+    size: (i32, i32, i32)
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$PieceWeight.<init>
+priv fn fort_part(weight: i32, most: i32, in_row: bool, across: i32, up: i32, size: (i32, i32, i32)) -> FortPart { FortPart { weight, most, in_row, across, up, size } }
+
+/// The kinds of piece: six of bridges (straight, crossing, room, stairs, blazes' seat, way in), seven of corridors (straight, crossing,
+/// right turn, left turn, stairs, balcony, warts' room), and the broken end of a bridge.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces.<clinit>
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces.findAndCreateBridgePieceFactory
+priv fn fort_parts() -> [FortPart; 14] {
+    [
+        fort_part(30, 0, true, -1, -3, (5, 10, 19)),
+        fort_part(10, 4, false, -8, -3, (19, 10, 19)),
+        fort_part(10, 4, false, -2, 0, (7, 9, 7)),
+        fort_part(10, 3, false, -2, 0, (7, 11, 7)),
+        fort_part(5, 2, false, -2, 0, (7, 8, 9)),
+        fort_part(5, 1, false, -5, -3, (13, 14, 13)),
+        fort_part(25, 0, true, -1, 0, (5, 7, 5)),
+        fort_part(15, 5, false, -1, 0, (5, 7, 5)),
+        fort_part(5, 10, false, -1, 0, (5, 7, 5)),
+        fort_part(5, 10, false, -1, 0, (5, 7, 5)),
+        fort_part(10, 3, true, -1, -7, (5, 14, 10)),
+        fort_part(7, 2, false, -3, 0, (9, 7, 9)),
+        fort_part(5, 2, false, -5, -3, (13, 14, 13)),
+        fort_part(0, 0, true, -1, -3, (5, 10, 8)),
+    ]
+}
+
+/// The broken end of a bridge, as in `fort_parts`.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$BridgeEndFiller
+const FORT_END: u64 = 13
+
+/// Where a piece goes on: to the front, the left or the right; how far along and up that is; and whether with a corridor.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildForward
+@derive(Copy)
+struct Onward {
+    to: u8
+    along: i32
+    up: i32
+    inside: bool
+}
+
+/// Where a kind of piece goes on, in the order the game asks; a balcony is left to `FortPlan.go_on`.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$BridgeStraight.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$BridgeCrossing.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$RoomCrossing.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$StairsRoom.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$CastleEntrance.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$CastleSmallCorridorPiece.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$CastleSmallCorridorCrossingPiece.addChildren
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$CastleStalkRoom.addChildren
+priv fn onward(kind: u64) -> Vec<Onward> {
+    match kind {
+        0u64 => [Onward { to: 0u8, along: 1, up: 3, inside: false }],
+        1u64 => [Onward { to: 0u8, along: 8, up: 3, inside: false }, Onward { to: 1u8, along: 8, up: 3, inside: false }, Onward { to: 2u8, along: 8, up: 3, inside: false }],
+        2u64 => [Onward { to: 0u8, along: 2, up: 0, inside: false }, Onward { to: 1u8, along: 2, up: 0, inside: false }, Onward { to: 2u8, along: 2, up: 0, inside: false }],
+        3u64 => [Onward { to: 2u8, along: 2, up: 6, inside: false }],
+        5u64 => [Onward { to: 0u8, along: 5, up: 3, inside: true }],
+        6u64 | 10u64 => [Onward { to: 0u8, along: 1, up: 0, inside: true }],
+        7u64 => [Onward { to: 0u8, along: 1, up: 0, inside: true }, Onward { to: 1u8, along: 1, up: 0, inside: true }, Onward { to: 2u8, along: 1, up: 0, inside: true }],
+        8u64 => [Onward { to: 2u8, along: 1, up: 0, inside: true }],
+        9u64 => [Onward { to: 1u8, along: 1, up: 0, inside: true }],
+        12u64 => [Onward { to: 0u8, along: 5, up: 3, inside: true }, Onward { to: 0u8, along: 5, up: 11, inside: true }],
+        _ => [],
+    }
+}
+
+/// A fortress being laid out: how many of each kind there are, the kinds left for bridges and for corridors, the last kind put, and the
+/// pieces that are still to go on.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$StartPiece
+struct FortPlan {
+    parts: [FortPart; 14]
+    counts: [i32; 14]
+    outside: Vec<u64>
+    inside: Vec<u64>
+    last: Option<u64>
+    pending: Vec<u64>
+}
+
+/// The box of a piece that is gone into at a place, going a way.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/BoundingBox.orientBox
+priv fn way_box(at: (i32, i32, i32), p: FortPart, way: u64) -> Box {
+    let (x, z): (i32, i32) = (at.0, at.2)
+    let y0: i32 = at.1 + p.up
+    let y1: i32 = y0 + p.size.1 - 1
+    let (wide, deep): (i32, i32) = (p.size.0, p.size.2)
+    match way {
+        2u64 => Box { x0: x + p.across, y0, z0: z - deep + 1, x1: x + wide - 1 + p.across, y1, z1: z },
+        3u64 => Box { x0: x + p.across, y0, z0: z, x1: x + wide - 1 + p.across, y1, z1: z + deep - 1 },
+        4u64 => Box { x0: x - deep + 1, y0, z0: z + p.across, x1: x, y1, z1: z + wide - 1 + p.across },
+        _ => Box { x0: x, y0, z0: z + p.across, x1: x + deep - 1, y1, z1: z + wide - 1 + p.across },
+    }
+}
+
+/// A piece of a kind at a place, if nothing is in its way.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$BridgeEndFiller.createPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$CastleSmallCorridorLeftTurnPiece.<init>
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.isOkBox
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.findCollisionPiece
+priv fn FortPlan.fit(f: FortPlan, s: Start, kind: u64, at: (i32, i32, i32), way: u64, depth: i32, mut r: worldgen.LegacyRandomSource) -> Option<Piece> {
+    let box = way_box(at, f.parts[kind], way)
+    if box.y0 <= 10 { return .None }
+    for i in 0u64..s.pieces.len() { if s.pieces[i].box.meets(box) { return .None } }
+    let p = Piece.new(kind.to_u8(), box, way)
+    p.depth = depth
+    if kind == 8u64 || kind == 9u64 { p.no_chest = r.next_int_bound(3u32) != 0u32 }
+    if kind == FORT_END { p.seed = r.next_int() }
+    .Some(p)
+}
+
+/// Draws the next piece: five times one of the kinds left by their weight, and those after it where it does not fit; else a broken end.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generatePiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.updatePieceWeight
+priv fn FortPlan.pick(mut f: FortPlan, s: Start, inside: bool, at: (i32, i32, i32), way: u64, depth: i32, mut r: worldgen.LegacyRandomSource) -> Option<Piece> {
+    let kinds: Vec<u64> = if inside { f.inside.clone() } else { f.outside.clone() }
+    let total: i32 = 0
+    let more = false
+    for i in 0u64..kinds.len() {
+        total += f.parts[kinds[i]].weight
+        if f.parts[kinds[i]].most > 0 && f.counts[kinds[i]] < f.parts[kinds[i]].most { more = true }
+    }
+    if more && total > 0 && depth <= 30 {
+        for _ in 0..5 {
+            let left: i32 = r.next_int_bound(total.to_i64().to_u32()).to_i64().to_i32()
+            for i in 0u64..kinds.len() {
+                let kind = kinds[i]
+                let p = f.parts[kind]
+                left -= p.weight
+                if left >= 0 { continue }
+                let again: bool = if f.last is .Some(was) { was == kind } else { false }
+                if p.most > 0 && f.counts[kind] >= p.most || again && !p.in_row { break }
+                let .Some(piece) = f.fit(s, kind, at, way, depth, mut r) else { continue }
+                f.counts[kind] += 1
+                f.last = .Some(kind)
+                if p.most > 0 && f.counts[kind] >= p.most { if inside { let _ = try f.inside.remove(i) } else { let _ = try f.outside.remove(i) } }
+                return .Some(piece)
+            }
+        }
+    }
+    f.fit(s, FORT_END, at, way, depth, mut r)
+}
+
+/// Goes on from a side of a piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateAndAddPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildLeft
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$NetherBridgePiece.generateChildRight
+priv fn FortPlan.add(mut f: FortPlan, mut s: Start, from: Piece, o: Onward, mut r: worldgen.LegacyRandomSource) {
+    let b = from.box
+    let y: i32 = b.y0 + o.up
+    let along_z: bool = from.way < 4u64
+    let (at, way): ((i32, i32, i32), u64) = if o.to == 0u8 {
+        (match from.way {
+            2u64 => (b.x0 + o.along, y, b.z0 - 1),
+            3u64 => (b.x0 + o.along, y, b.z1 + 1),
+            4u64 => (b.x0 - 1, y, b.z0 + o.along),
+            _ => (b.x1 + 1, y, b.z0 + o.along),
+        }, from.way)
+    } else if along_z { ((if o.to == 1u8 { b.x0 - 1 } else { b.x1 + 1 }, y, b.z0 + o.along), if o.to == 1u8 { 4u64 } else { 5u64 }) } else {
+        ((b.x0 + o.along, y, if o.to == 1u8 { b.z0 - 1 } else { b.z1 + 1 }), if o.to == 1u8 { 2u64 } else { 3u64 })
+    }
+    let first = s.pieces[0u64].box
+    if std.i32.abs(at.0 - first.x0) > 112 || std.i32.abs(at.2 - first.z0) > 112 {
+        // The game makes an end here and forgets it.
+        let _ = f.fit(s, FORT_END, at, way, from.depth, mut r)
+        return
+    }
+    let .Some(p) = f.pick(s, o.inside, at, way, from.depth + 1, mut r) else { return }
+    s.pieces.push(p)
+    f.pending.push(s.pieces.len() - 1u64)
+}
+
+/// Goes on from every open side of a piece.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$CastleCorridorTBalconyPiece.addChildren
+priv fn FortPlan.go_on(mut f: FortPlan, mut s: Start, piece: u64, mut r: worldgen.LegacyRandomSource) {
+    let from = s.pieces[piece]
+    if from.kind == 11u8 {
+        let along: i32 = if from.way == 4u64 || from.way == 2u64 { 5 } else { 1 }
+        for to in [1u8, 2u8] {
+            let inside: bool = r.next_int_bound(8u32) > 0u32
+            f.add(mut s, from, Onward { to, along, up: 0, inside }, mut r)
+        }
+        return
+    }
+    let ways = onward(from.kind.to_u64())
+    for i in 0u64..ways.len() { f.add(mut s, from, ways[i], mut r) }
+}
+
+/// Lays out a fortress.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressStructure.generatePieces
+/// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePiecesBuilder.moveInsideHeights
+fn Land.lay_fort(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    if !l.welcomes(which, cx * 16, 64, cz * 16) { return .None }
+    let r = large_feature_random(l.seed, cx, cz)
+    let way = FACINGS[r.next_int_bound(4u32).to_u64()]
+    let box = Box { x0: cx * 16 + 2, y0: 64, z0: cz * 16 + 2, x1: cx * 16 + 20, y1: 73, z1: cz * 16 + 20 }
+    let s = Start { which, cx, cz, box, pieces: [Piece.new(1u8, box, way)], doors: [], casts: [], placed: [], seams: [] }
+    let f = FortPlan { parts: fort_parts(), counts: [0; 14], outside: [0u64, 1u64, 2u64, 3u64, 4u64, 5u64], inside: [6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64], last: .None, pending: [] }
+    f.go_on(mut s, 0u64, mut r)
+    while f.pending.len() > 0u64 {
+        let i: u64 = r.next_int_bound(f.pending.len().to_u32()).to_u64()
+        let next = f.pending[i]
+        let _ = try f.pending.remove(i)
+        f.go_on(mut s, next, mut r)
+    }
+    s.measure()
+    let room: i32 = 70 - 48 + 1 - (s.box.y1 - s.box.y0 + 1)
+    let foot: i32 = if room > 1 { 48 + r.next_int_bound(room.to_i64().to_u32()).to_i64().to_i32() } else { 48 }
+    s.lift(foot - s.box.y0)
+    .Some(s)
+}
+
+/// Builds this chunk's part of a piece of a fortress.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$BridgeEndFiller.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFortressPieces$MonsterThrone.postProcess
+fn Land.fort_piece(mut l: Land, start: u64, piece: u64) {
+    let p = l.starts[start].pieces[piece]
+    let kind: u64 = p.kind.to_u64()
+    if kind != FORT_END { return l.follow(p, FORT_STEPS[FORT_STEP_AT[kind]..FORT_STEP_AT[kind + 1u64]]) }
+    let brick: i32 = FORT_STEPS[7]
+    let r = worldgen.LegacyRandomSource.from_seed(p.seed.to_i64())
+    let steps: Vec<i32> = []
+    // Each row is broken off somewhere of its own.
+    for (x0, x1, y0, y1, far) in [(0i32, 4i32, 3i32, 4i32, 8u32), (0, 0, 5, 5, 8), (4, 4, 5, 5, 8), (0, 4, 2, 2, 5), (0, 4, 0, 1, 3)] {
+        for x in x0..x1 + 1 {
+            for y in y0..y1 + 1 {
+                let to: i32 = r.next_int_bound(far).to_i64().to_i32()
+                for n in [0i32, x, y, 0i32, x, y, to, brick, brick] { steps.push(n) }
+            }
+        }
+    }
+    l.follow(p, steps.view_of())
+}

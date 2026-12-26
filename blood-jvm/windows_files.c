@@ -675,3 +675,8 @@ int64_t jvm_posix_inotify_rm(int32_t fd, int32_t wd) { return -ENOSYS; }
 int64_t jvm_posix_either(int32_t a, int32_t b) { return -ENOSYS; }
 int64_t jvm_posix_blocking(int32_t fd, int32_t blocking) { return -ENOSYS; }
 int64_t jvm_posix_socketpair(void) { return -ENOSYS; }
+
+/* Windows has no copy of a running process: a start is kept by the process that made it. */
+int32_t jvm_posix_copy_process(void) { return -1; }
+void jvm_posix_huge_heap(void) {}
+void jvm_posix_leave(int32_t code) { ExitProcess((UINT)code); }

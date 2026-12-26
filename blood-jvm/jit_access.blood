@@ -33,6 +33,8 @@ priv const JIT_BOX_LONG: u32 = 0xffff06u32
 priv const JIT_VM_STRING: u32 = 0xffff07u32
 priv const JIT_BOX_FLOAT: u32 = 0xffff08u32
 priv const JIT_BOX_DOUBLE: u32 = 0xffff09u32
+/// A `Class`, its word its own id: two of them are equal when they are one.
+priv const JIT_VM_MIRROR: u32 = 0xffff0au32
 /// The class of an array of primitives: this plus its kind.
 priv const JIT_PRIMITIVES: u32 = 0xffff10u32
 
@@ -168,7 +170,7 @@ priv fn jit_heap_op(mut out: Vec<u8>, code: [u8], pc: u64, epilogue: u64) -> boo
 /// @derived JVMS §2.5.3
 priv fn jit_register(mut vm: Vm, table: u64, id: u32) -> bool needs { AotBridgeC } {
     match vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] {
-        .Instance { idx } => { AotBridgeC.jit_ref_values(table, id, JIT_FIELDS, vm.state.heap.instances.view_of()[idx.to_u64()].class_id, vm.state.heap.instances.view_of()[idx.to_u64()].fields.view_of()) }
+        .Instance { idx } => { AotBridgeC.jit_ref_values(table, id, JIT_FIELDS, vm.state.heap.instances.view_of()[idx.to_u64()].class_id, vm.state.heap.fields_of(idx.to_u64())) }
         .IntArray { idx } => { AotBridgeC.jit_ref_i32(table, id, jit_primitives(JIT_INTS), vm.state.heap.int_arrays.view_of()[idx.to_u64()].view_of()) }
         .LongArray { idx } => { AotBridgeC.jit_ref_i64(table, id, jit_primitives(JIT_LONGS), vm.state.heap.long_arrays.view_of()[idx.to_u64()].view_of()) }
         .FloatArray { idx } => { AotBridgeC.jit_ref_f32(table, id, jit_primitives(JIT_FLOATS), vm.state.heap.float_arrays.view_of()[idx.to_u64()].view_of()) }
@@ -196,6 +198,7 @@ priv fn jit_register(mut vm: Vm, table: u64, id: u32) -> bool needs { AotBridgeC
         }
         .BoxedFloat { bits } => { jit_register_word(table, id, JIT_BOX_FLOAT, bits.to_u64()) }
         .BoxedDouble { bits } => { jit_register_word(table, id, JIT_BOX_DOUBLE, bits) }
+        .ClassObj { .. } => { jit_register_word(table, id, JIT_VM_MIRROR, id.to_u64()) }
         _ => { return false }
     }
     true
@@ -224,6 +227,7 @@ priv fn jit_object_class(heap: JvmHeap, id: u32) -> u32 {
         .StringObj { .. } => JIT_VM_STRING
         .BoxedFloat { .. } => JIT_BOX_FLOAT
         .BoxedDouble { .. } => JIT_BOX_DOUBLE
+        .ClassObj { .. } => JIT_VM_MIRROR
         .RefArray { idx } => JIT_ARRAY_CLASS + heap.ref_array_classes.view_of()[idx.to_u64()]
         .IntArray { .. } => JIT_PRIMITIVES + JIT_INTS
         .LongArray { .. } => JIT_PRIMITIVES + JIT_LONGS

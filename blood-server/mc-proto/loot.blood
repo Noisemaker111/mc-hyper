@@ -26,9 +26,9 @@ pub struct LootContext {
     pub rng: JavaRandom
     pub luck: f32 = 0.0f32
     /// The broken block, and the ones over and under it.
-    pub block: u16 = 0u16
-    pub above: u16 = 0u16
-    pub below: u16 = 0u16
+    pub block: u32 = 0u32
+    pub above: u32 = 0u32
+    pub below: u32 = 0u32
     pub tool: ItemStack = ItemStack { item_id: 0, count: 0 }
     /// Above 0 when an explosion that wears its drops away did it.
     pub explosion: f32 = 0.0f32
@@ -85,10 +85,10 @@ pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
 pub fn LootData.read_jar(mut data: LootData, path: str, release: i32) -> u64 needs { std.sys.Fs } {
     let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
     let .Some(jar) = opened else { return 0u64 }
-    // Another release's `server.jar` is a bundle that holds the game's own jar. Those from 1.20 on are left
-    // closed: their drops do not yet match stock's.
+    // Another release's `server.jar` is a bundle that holds the game's own jar. Those of 1.20 to 1.21.4 are left
+    // closed: their drops do not yet come in stock's order.
     for name in jar.names.view_of() {
-        if release > 3337 { break }
+        if release > 3337 && release < 4500 { break }
         if !name.starts_with("META-INF/versions/") || !name.ends_with(".jar") { continue }
         let read = try jar.read_entry(name)
         let .Ok(inner) = read else { continue }
@@ -106,7 +106,7 @@ pub fn LootData.read_jar(mut data: LootData, path: str, release: i32) -> u64 nee
         let items: str = "${named.replace("loot_tables/", "loot_table/").replace("tags/items/", "tags/item/")}"
         let kind: str = "${items.replace("tags/entity_types/", "tags/entity_type/")}"
         let table: bool = kind.starts_with("loot_table/")
-        if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") { continue }
+        if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") && !kind.starts_with("predicate/") { continue }
         let read = try jar.read_entry(name)
         let .Ok(raw) = read else { continue }
         data.files.insert("${rest[0u64..cut]}:$kind", move raw)
@@ -286,11 +286,11 @@ priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ct
 }
 
 /// @derived net/minecraft/advancements/critereon/StatePropertiesPredicate.matches
-priv fn state_fits(state: u16, want: std.json.Cursor) -> bool fails { std.json.Bad } {
+priv fn state_fits(state: u32, want: std.json.Cursor) -> bool fails { std.json.Bad } {
     let props = want
     loop {
         let .Some(p) = props.next_field()? else { return true }
-        let .Some(have) = worldgen.state_get_prop_1211(state, p.key_str()?) else { return false }
+        let .Some(have) = mc_world.state_prop(state, p.key_str()?) else { return false }
         if p.value.kind()? is .Str {
             if p.value.as_str()? != have { return false }
         } else {
@@ -309,11 +309,13 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
     let parts = want
     loop {
         let .Some(part) = parts.next_field()? else { return true }
-        let ok: bool = if part.key_str()? == "flags" && who == "this" {
+        // 26.x spells the parts of an entity predicate with their namespace.
+        let key: str = plain_name(part.key_str()?)
+        let ok: bool = if key == "flags" && who == "this" {
             part.value.bool_or("is_on_fire", ctx.on_fire)? == ctx.on_fire
-        } else if part.key_str()? == "type" && who != "this" {
+        } else if (key == "type" || key == "entity_type") && who != "this" {
             ctx.attacker != "" && is_named(data, "entity_type", part.value, "minecraft:${ctx.attacker}")?
-        } else if part.key_str()? == "equipment" && who != "this" {
+        } else if key == "equipment" && who != "this" {
             let hand = part.value.opt_field("mainhand")?
             hand is .Some(item) && (who == "attacker" || ctx.direct) && item_fits(data, item, ctx.weapon, mut ctx)?
         } else {
@@ -326,7 +328,25 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
 
 /// @derived net/minecraft/world/level/storage/loot/predicates/LootItemCondition.test
 priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
-    match plain_name(c.field("condition")?.as_str()?) {
+    // 26.x names a shared predicate where the condition would stand.
+    if c.kind()? is .Str {
+        let id: str = c.as_str()?
+        let cut: u64 = id.find(":") catch { NotFound => return false }
+        let .Some(raw) = data.files.get_view("${id[0u64..cut]}:predicate/${id[cut + 1u64..id.len()]}") else {
+            ctx.unbuilt.push("predicate $id")
+            return false
+        }
+        return condition_holds(data, std.json.Cursor.new(raw.view_of()), mut ctx)?
+    }
+    match plain_name(kind_named(c, "condition")?) {
+        // 26.x's short form of `block_state_property`.
+        "match_block" => {
+            if !is_block(ctx.block, plain_name(c.field("blocks")?.as_str()?)) { return false }
+            match c.opt_field("state")? {
+                .Some(want) => state_fits(ctx.block, want)?,
+                .None => true,
+            }
+        },
         "survives_explosion" => ctx.explosion <= 0.0f32 || next_float(mut ctx.rng) <= 1.0f32 / ctx.explosion,
         "killed_by_player" => ctx.by_player,
         "random_chance" => {
@@ -364,7 +384,7 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
         },
         "location_check" => {
             let dy: i64 = c.i64_or("offsetY", 0i64)?
-            let there: u16 = if dy > 0i64 { ctx.above } else if dy < 0i64 { ctx.below } else { ctx.block }
+            let there: u32 = if dy > 0i64 { ctx.above } else if dy < 0i64 { ctx.below } else { ctx.block }
             let .Some(want) = c.field("predicate")?.opt_field("block")? else {
                 ctx.unbuilt.push("location_check without a block")
                 return false
@@ -409,10 +429,20 @@ priv fn each_holds(data: LootData, terms: std.json.Cursor, mut ctx: LootContext)
 
 /// @derived net/minecraft/world/level/storage/loot/predicates/ConditionUserBuilder.when
 priv fn all_hold(data: LootData, owner: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
-    match owner.opt_field("conditions")? {
-        .Some(terms) => each_holds(data, terms, mut ctx)?,
+    if owner.opt_field("conditions")? is .Some(terms) { return each_holds(data, terms, mut ctx)? }
+    // 26.x gives an owner its one condition.
+    match owner.opt_field("condition")? {
+        .Some(one) => condition_holds(data, one, mut ctx)?,
         .None => true,
     }
+}
+
+/// What a condition or function is: `key` names it up to 1.21, `type` from 26.x.
+///
+/// @derived net/minecraft/world/level/storage/loot/predicates/LootItemConditions
+priv fn kind_named(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_str(key)? is .Some(name) { return name }
+    c.field("type")?.as_str()?
 }
 
 /// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getItemEnchantmentLevel
@@ -497,7 +527,7 @@ priv fn bonus_count(f: std.json.Cursor, count: i32, level: i32, mut ctx: LootCon
 /// @derived net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction.apply
 priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: LootContext) fails { std.json.Bad } {
     if !all_hold(data, f, mut ctx)? { return }
-    match plain_name(f.field("function")?.as_str()?) {
+    match plain_name(kind_named(f, "function")?) {
         "set_count" => {
             let held: i32 = if f.bool_or("add", false)? { st.count } else { 0 }
             st.count = held + whole(f.field("count")?, mut ctx)?
@@ -604,7 +634,15 @@ priv fn hand_out(data: LootData, made: ItemStack, mut ctx: LootContext, mut out:
 /// @derived net/minecraft/world/level/storage/loot/functions/FunctionUserBuilder.apply
 priv fn enter(owner: std.json.Cursor, mut ctx: LootContext) fails { std.json.Bad } {
     let raw: Vec<u8> = []
-    if owner.opt_field("functions")? is .Some(list) { raw.push_bytes(list.raw()?) }
+    if owner.opt_field("functions")? is .Some(list) {
+        raw.push_bytes(list.raw()?)
+    } else if owner.opt_field("modifier")? is .Some(one) {
+        // 26.x calls them modifiers, and writes a lone one without a list.
+        let single: bool = one.kind()? is .Object
+        if single { raw.push_byte(91u8) }
+        raw.push_bytes(one.raw()?)
+        if single { raw.push_byte(93u8) }
+    }
     ctx.scopes.push(move raw)
 }
 
@@ -769,13 +807,15 @@ pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContex
 /// item the block leaves most often.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDrops
-pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: ItemStack, explosion: f32, nobody: bool) -> Vec<ItemStack> {
-    // A dripleaf's stem has no loot table: it leaves nothing.
-    if worldgen.state_id_to_block_name_1211(state) == "minecraft:big_dripleaf_stem" { return [] }
+pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: ItemStack, explosion: f32, nobody: bool) -> Vec<ItemStack> {
+    // A dripleaf's stem drops the leaf by its table. Up to 1.21.1 it is left dropping nothing: the recorded
+    // 1.20.1 client sees no item there, and why is not known.
+    if mc_world.state_name(state) == "minecraft:big_dripleaf_stem" && (host.begun_in <= 3955 || host.loot.files.is_empty()) { return [] }
     if host.loot.files.is_empty() {
         return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
     }
-    let name: str = plain_name(worldgen.state_id_to_block_name_1211(state))
+    // A block newer than 1.21.1 is named by its pack, not by the game's own list.
+    let name: str = plain_name(if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { mc_world.state_name(state) } else { host.books.pack.blocks.name_of(state) })
     let table: str = "minecraft:blocks/$name"
     if !host.loot.files.contains(table_file(table)) {
         // On a wall it drops like the one on the ground; the rest without a table drop nothing.
@@ -792,9 +832,9 @@ pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: Ite
 /// The blocks over and under one: half of a tall plant asks whether the other is there.
 ///
 /// @derived net/minecraft/world/level/storage/loot/predicates/LocationCheck.test
-pub fn over_and_under(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> (u16, u16) {
-    let over: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
-    let under: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
+pub fn over_and_under(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> (u32, u32) {
+    let over: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
+    let under: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
     (over, under)
 }
 

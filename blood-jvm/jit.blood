@@ -13,6 +13,8 @@ const JIT_BUDGET: u64 = 65536u64
 pub struct JitMethod {
     pub cid: u32
     pub midx: u64
+    /// Its bytecode and two bytes past it, for a look at the instruction it left at (`jit_insn_at`).
+    pub code: Vec<u8>
     pub handle: u32
     pub max_locals: u64
     pub max_stack: u64
@@ -79,7 +81,7 @@ priv fn jit_give_cells(mut vm: Vm, cidx: u64, midx: u64, mut sites: Vec<JitSite>
     for i in 0u64..sites.len() {
         let site = sites.view_of()[i]
         if site.kind == SITE_CONST || site.kind == SITE_MATH { continue }
-        if site.kind == SITE_NEW || site.kind == SITE_ARRAY {
+        if site.kind == SITE_NEW || site.kind == SITE_ARRAY || (site.kind == SITE_LAMBDA && site.argc != 0u64) {
             sites[i] = jit_pool_site(mut vm.state, site)
             continue
         }
@@ -130,6 +132,13 @@ priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
             site.kind = SITE_NEW
         } else if op == 0xbcu8 || op == 0xbdu8 {
             site.kind = SITE_ARRAY
+            // `newarray` names one of eight types, from `T_BOOLEAN` (4) on.
+            if op == 0xbcu8 { site.tag = code.view_of()[pc + 1u64].to_i32() - 3i32 }
+        } else if op == 0xbau8 && idx < pool.len() {
+            if pool[idx] is .InvokeDynamic { bsm_idx, descriptor, .. } && makes_lambda(vm, cidx, bsm_idx.to_u64()) {
+                site.kind = SITE_LAMBDA
+                site.argc = count_method_args(descriptor)
+            }
         } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
             let known = site_get(vm.state, cidx, idx).key
             if known != POLY_SITE || jit_polymorphic_call(pool[idx]) {
@@ -173,6 +182,17 @@ priv fn jit_polymorphic_call(member: ResolvedCp) -> bool {
     kind == POLY_ACCESS || kind == POLY_LINK_STATIC
 }
 
+/// Shelves with nothing on them yet.
+/// @derived JVMS §6.5.newarray
+priv fn jit_empty_shelves() -> Vec<JvmVal> {
+    let shelves: Vec<JvmVal> = Vec.filled(SHELF_TYPES * SHELF_LENGTHS * SHELF_VALUES, jval_null())
+    for i in 0u64..SHELF_TYPES * SHELF_LENGTHS {
+        shelves[i * SHELF_VALUES] = .Int { v: 0i32 }
+        shelves[i * SHELF_VALUES + 1u64] = .Int { v: 2i32 }
+    }
+    shelves
+}
+
 /// Give an allocation site an empty pool: its cell is the pool's address, `bits` its index in `jit_pools`. Pool values
 /// stay where they are, since a pool never grows.
 /// @derived JVMS §6.5.new
@@ -185,6 +205,10 @@ priv fn jit_pool_site(mut state: VmState, site: JitSite) -> JitSite needs { AotB
     let made = site
     made.bits = state.jit_pools.len()
     made.cell = AotBridgeC.jit_addr(values.view_of())
+    if site.tag > 0i32 {
+        if state.jit_shelves.is_empty() { state.jit_shelves = jit_empty_shelves() }
+        made.wide = AotBridgeC.jit_addr(state.jit_shelves.view_of()) + (site.tag - 1i32).to_u64() * SHELF_LENGTHS * SHELF_VALUES * 16u64
+    }
     state.jit_pools.push(move values)
     made
 }
@@ -336,10 +360,19 @@ priv fn jit_compile_now(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBrid
         return 0u64
     }
     AotBridgeC.jit_name(handle, std.bytes.of_str(vm.classes.view_of()[cidx].methods.view_of()[midx].full_key).view_of())
-    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32, registers, from_image: false })
+    vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, code: jit_code_copy(vm, cidx, midx), handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32, registers, from_image: false })
     let number = vm.state.jit_methods.len()
     vm.classes[cidx].methods[midx].jit = number.to_u32()
     number
+}
+
+/// `JitMethod.code` of a method.
+/// @derived JVMS §4.7.3 Code
+priv fn jit_code_copy(vm: Vm, cidx: u64, midx: u64) -> Vec<u8> {
+    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.clone()
+    code.push(0u8)
+    code.push(0u8)
+    code
 }
 
 /// The method's way in for a frame whose locals start at `base_local`.
@@ -400,6 +433,33 @@ priv fn jit_link_type(state: VmState, cell: u64, is_test: bool, cidx: u64, idx: 
     AotBridgeC.jit_poke(at + 8u64, word)
     true
 }
+
+/// `jit_link`, but seldom for a site it could not link the last times: a call the VM answers itself has no code to
+/// link, however often it is made. What was tried is kept by method and `pc` in a table of fixed size.
+/// @derived JVMS §5.4.3 resolution
+priv fn jit_link_again(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotBridgeC } {
+    if vm.state.jit_unlinked.is_empty() { for _ in 0u64..LINK_MEMORY { vm.state.jit_unlinked.push(0u64) } }
+    let site = (number << 24u64) | (pc & 0xffffu64) << 8u64
+    let at = ((number * 0x9e3779b1u64) ^ (pc * 0x85ebca77u64)) >> 4u64 & (LINK_MEMORY - 1u64)
+    let kept = vm.state.jit_unlinked.view_of()[at]
+    let failed = if (kept & 0xffffffffffffff00u64) == site { kept & 0xffu64 } else { 0u64 }
+    if failed >= LINK_TRIES {
+        // One in 64 looks again: the site may have met a receiver it can link.
+        let next = if failed == LINK_TRIES + 63u64 { 0u64 } else { failed + 1u64 }
+        vm.state.jit_unlinked[at] = site | (if next == 0u64 { LINK_TRIES - 1u64 } else { next })
+        return false
+    }
+    if jit_link(mut vm, number, pc, sp) {
+        vm.state.jit_unlinked[at] = 0u64
+        return true
+    }
+    vm.state.jit_unlinked[at] = site | (failed + 1u64)
+    false
+}
+
+/// Sites `jit_link_again` remembers, and the failures after which it seldom tries.
+const LINK_MEMORY: u64 = 16384u64
+const LINK_TRIES: u64 = 16u64
 
 /// Compiled code of method `number` found the site at `pc` unlinked: link it from what the interpreter has
 /// resolved there. False when nothing changed, and the interpreter runs the instruction.
@@ -654,7 +714,7 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
             if vm.state.jit_census_count % 15000000u64 == 0u64 { jit_census_report(vm) }
         }
         // A reference the table cannot hold (a string, a box) misses again: the VM runs the instruction for it.
-        let done = if miss != 0u64 { (key != missed_at && jit_register(mut vm, vm.state.jit_table, miss.to_u32())) || jit_in_place(mut vm, mut pc, mut sp) } else { (vm.state.jit_context.view_of()[CTX_LINK] != 0u64 && jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) || jit_in_place(mut vm, mut pc, mut sp) }
+        let done = if miss != 0u64 { (key != missed_at && jit_register(mut vm, vm.state.jit_table, miss.to_u32())) || jit_in_place(mut vm, mut pc, mut sp) } else { (vm.state.jit_context.view_of()[CTX_LINK] != 0u64 && jit_link_again(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) || jit_in_place(mut vm, mut pc, mut sp) }
         if done {
             if miss != 0u64 { missed_at = key }
         } else {

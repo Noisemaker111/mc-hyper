@@ -35,6 +35,10 @@ public final class Tests {
         run("chunk streams: content, truncated and corrupt input, and failing sources match stock", Tests::chunkStreams);
         run("shadow: a corrupting deflate backend is caught and disabled", Tests::shadowDeflate);
         run("shadow: a corrupting inflate backend is caught and disabled", Tests::shadowInflate);
+        if (classes != null) run("pins: code of another version is refused, a long constant is not a change", () -> pins(new File(classes)));
+        if (classes != null) run("rules: only a rule that turns away all but one class is known", () -> onlyRules(new File(classes)));
+        if (classes != null) run("streams: an empty list answers as the JDK would, and only where the stream is finished on the spot", () -> quietStreams(new File(classes)));
+        run("huge pages: Java's heap is asked for where Linux lets a program ask, and the reason is given where not", Tests::hugePages);
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
         run("f1: fault injection is caught by shadow verification on first sampled query and disables patch", Tests::f1FaultCaught);
@@ -867,6 +871,124 @@ public final class Tests {
         MutableKey(int v) { this.v = v; }
         @Override public boolean equals(Object o) { return o instanceof MutableKey && ((MutableKey) o).v == v; }
         @Override public int hashCode() { return v; }
+    }
+
+    static void pins(File root) throws Exception {
+        final String name = "mchyper/test/fixture/Rule", desc = "()Ljava/lang/String;";
+        // the game's own copy, and the same with so many constants before it that the method's no longer fits the short form
+        final byte[] own = named(name, 0), grown = named(name, 300);
+        ClassLoader game = new ClassLoader(null) { @Override public InputStream getResourceAsStream(String n) { return n.equals(name + ".class") ? new ByteArrayInputStream(own) : null; } };
+        Method m = Class.forName("mchyper.patch.Hooks").getDeclaredMethod("pinned", ClassLoader.class, byte[].class, String.class, String.class, String.class, String.class);
+        m.setAccessible(true);
+        String pin = mchyper.map.ShapeHash.ofMethod(own, "says", desc);
+        check(!pin.equals(mchyper.map.ShapeHash.ofMethod(grown, "says", desc)), "the grown class writes its constant the same way");
+        check(m.invoke(null, game, own, name, "says", desc, pin).equals(""), "the pinned code itself");
+        check(m.invoke(null, game, grown, name, "says", desc, pin).equals(""), "the pinned code in a longer class");
+        check(!m.invoke(null, game, own, name, "says", desc, "0123456789abcdef").equals(""), "another version's own code was accepted");
+        check(!m.invoke(null, game, grown, name, "says", desc, "0123456789abcdef").equals(""), "another version's own code in a longer class was accepted");
+        check(!m.invoke(null, game, own, name, "gone", desc, pin).equals(""), "a missing method was accepted");
+    }
+
+    /** {@code public static String says() { return "the answer"; }}, with so many other constants before that one. */
+    private static byte[] named(String name, int before) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream o = new DataOutputStream(b);
+        String[] text = { name, "java/lang/Object", "says", "()Ljava/lang/String;", "Code", "the answer" };
+        int answer = 10 + before;
+        o.writeInt(0xCAFEBABE);
+        o.writeInt(52);
+        o.writeShort(answer + 1);
+        for (int i = 0; i < 6; i++) { o.writeByte(1); o.writeUTF(text[i]); }                     // 1 to 6
+        for (int i = 0; i < 2; i++) { o.writeByte(7); o.writeShort(1 + i); }                       // 7 this, 8 its parent
+        for (int i = 9; i < answer; i++) { o.writeByte(3); o.writeInt(i); }
+        o.writeByte(8);
+        o.writeShort(6);
+        for (int v : new int[] { 0x21, 7, 8, 0, 0, 1, 9, 3, 4, 1, 5 }) o.writeShort(v);
+        boolean wide = answer > 255;
+        int code = wide ? 4 : 3;
+        o.writeInt(12 + code);
+        o.writeShort(1);
+        o.writeShort(0);
+        o.writeInt(code);
+        if (wide) { o.writeByte(19); o.writeShort(answer); } else { o.writeByte(18); o.writeByte(answer); }
+        o.writeByte(176);
+        o.writeShort(0);
+        o.writeShort(0);
+        o.writeShort(0);
+        return b.toByteArray();
+    }
+
+    static void onlyRules(File root) throws Exception {
+        final String name = "mchyper.test.fixture.Rule";
+        byte[] in = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
+        check(mchyper.bridge.Classes.may(mchyper.bridge.Classes.facts(in), mchyper.bridge.Classes.RULES), "the class is not seen to make rules");
+        final byte[] out = new mchyper.patch.FleePatch().apply(Tests.class.getClassLoader(), name.replace('.', '/'), in).bytes;
+        ClassLoader own = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String n, boolean link) throws ClassNotFoundException {
+                Class<?> c = findLoadedClass(n);
+                return c != null ? c : n.equals(name) ? defineClass(n, out, 0, out.length) : super.loadClass(n, link);
+            }
+        };
+        Class<?> c = own.loadClass(name), vec = mchyper.test.fixture.Vec.class;
+        Object[][] made = { {"plain", c.getMethod("plain").invoke(null), vec}, {"also", c.getMethod("also", long.class, boolean.class).invoke(null, 2L, true), vec}, {"not", c.getMethod("not").invoke(null), null},
+            {"or", c.getMethod("or", boolean.class).invoke(null, true), null}, {"other", c.getMethod("other", Object.class).invoke(null, "x"), null}, {"later", c.getMethod("later", boolean.class).invoke(null, true), null},
+            {"either", c.getMethod("either").invoke(null), null} };
+        for (Object[] m : made) check(mchyper.bridge.Rules.only(m[1]) == m[2], m[0] + " is known as " + mchyper.bridge.Rules.only(m[1]));
+        @SuppressWarnings("unchecked") java.util.function.Predicate<Object> plain = (java.util.function.Predicate<Object>) made[0][1];
+        check(!plain.test("x"), "the rule itself still answers");
+    }
+
+    static void quietStreams(File root) throws Exception {
+        final String name = "mchyper.test.fixture.Pipes";
+        byte[] in = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
+        check(mchyper.bridge.Classes.may(mchyper.bridge.Classes.facts(in), mchyper.bridge.Classes.STREAMS), "the class is not seen to use streams");
+        mchyper.patch.ZipSwap.Result done = new mchyper.patch.StreamPatch().apply(Tests.class.getClassLoader(), name.replace('.', '/'), in);
+        check(done != null && done.detail.startsWith("5 "), "five of the nine may answer at once: " + done.detail);
+        final byte[] out = done.bytes;
+        ClassLoader own = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String n, boolean link) throws ClassNotFoundException {
+                Class<?> c = findLoadedClass(n);
+                return c != null ? c : n.equals(name) ? defineClass(n, out, 0, out.length) : super.loadClass(n, link);
+            }
+        };
+        Object fast = own.loadClass(name).getConstructor(int.class).newInstance(1);
+        mchyper.test.fixture.Pipes stock = new mchyper.test.fixture.Pipes(1);
+        java.lang.reflect.Method all = fast.getClass().getMethod("all", List.class);
+        for (int kind = 0; kind < 6; kind++) for (Integer[] of : new Integer[][] { {}, {1}, {3, 0, 2, 2} }) {
+            String want = stock.all(list(kind, of)), got = (String) all.invoke(fast, list(kind, of));
+            check(want.equals(got), "kind " + kind + " of " + of.length + ": " + got + ", the JDK says " + want);
+        }
+    }
+
+    private static List<Integer> list(int kind, Integer[] of) {
+        List<Integer> l = new ArrayList<Integer>(Arrays.asList(of));
+        switch (kind) {
+            case 0: return l;
+            case 1: return new LinkedList<Integer>(l);
+            case 2: return Collections.unmodifiableList(l);
+            case 3: return Arrays.asList(of);
+            case 4: return of.length == 0 ? Collections.<Integer>emptyList() : l;
+            default: return new ArrayList<Integer>(l) { };
+        }
+    }
+
+    static void hugePages() throws Exception {
+        String said = mchyper.bridge.Pages.start();
+        mchyper.bridge.Pages.again();
+        mchyper.bridge.Pages.again();
+        if (!mchyper.bridge.NativeLib.loaded() || said.startsWith("off: switched off") || said.startsWith("off: this system")) { check(mchyper.bridge.Pages.status().equals("off"), said); return; }
+        check(said.startsWith("on: asked for ") && Integer.parseInt(said.split(" ")[3]) >= Runtime.getRuntime().totalMemory() >> 21, said + ", heap " + (Runtime.getRuntime().totalMemory() >> 20));
+        long asked = 0;
+        BufferedReader r = new BufferedReader(new FileReader("/proc/self/smaps"));
+        String head = "", l;
+        long kb = 0;
+        while ((l = r.readLine()) != null) {
+            if (l.matches("[0-9a-f]+-[0-9a-f]+ .*")) head = l;
+            else if (l.startsWith("Size:")) kb = Long.parseLong(l.replaceAll("[^0-9]", ""));
+            else if (l.startsWith("VmFlags:") && l.contains(" hg")) asked += kb;
+        }
+        r.close();
+        check(asked >> 10 >= Runtime.getRuntime().totalMemory() >> 21, "Linux shows " + (asked >> 10) + " MB asked for");
     }
 
     static void f1Parity() throws Exception {

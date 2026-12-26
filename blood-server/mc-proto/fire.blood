@@ -8,17 +8,17 @@ namespace mc_proto
 pub const TICK_KIND_FIRE: u8 = 4u8
 
 /// @derived net/minecraft/world/level/block/FireBlock.getIgniteOdds
-priv fn catch_odds(state: u16) -> u32 {
+priv fn catch_odds(state: u32) -> u32 {
     mc_world.fire_facts(state) & 255u32
 }
 
 /// @derived net/minecraft/world/level/block/FireBlock.getBurnOdds
-priv fn burn_odds(state: u16) -> u32 {
+priv fn burn_odds(state: u32) -> u32 {
     (mc_world.fire_facts(state) >> 8u32) & 255u32
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase
-priv fn fire_fact(state: u16, bit: u32) -> bool {
+priv fn fire_fact(state: u32, bit: u32) -> bool {
     (mc_world.fire_facts(state) & (1u32 << bit)) != 0u32
 }
 
@@ -61,9 +61,9 @@ priv fn fire_can_stand(host: WorldHost, pos: mc_world.BlockPos) -> bool {
 /// to whatever beside it burns.
 ///
 /// @derived net/minecraft/world/level/block/BaseFireBlock.getState
-priv fn fire_for(host: WorldHost, pos: mc_world.BlockPos, age: u32) -> u16 {
-    let below: u16 = get_block_or_air(host, beside(pos, 5u32))
-    if fire_fact(below, 19u32) { return mc_world.SOUL_FIRE_STATE }
+priv fn fire_for(host: WorldHost, pos: mc_world.BlockPos, age: u32) -> u32 {
+    let below: u32 = get_block_or_air(host, beside(pos, 5u32))
+    if fire_fact(below, 19u32) { return mc_world.SOUL_FIRE_STATE.to_u32() }
     let sides: u32 = 0u32
     if catch_odds(below) == 0u32 && !fire_fact(below, 17u32) {
         for side in 0u32..5u32 {
@@ -77,7 +77,7 @@ priv fn fire_for(host: WorldHost, pos: mc_world.BlockPos, age: u32) -> u16 {
 ///
 /// @derived net/minecraft/world/level/block/FireBlock.getFireTickDelay
 priv fn schedule_fire(mut host: WorldHost, pos: mc_world.BlockPos, now: i64) {
-    if host.tick_sched.pending.contains((host.tick_sched.dim, TICK_KIND_FIRE, 0u16, pos)) { return }
+    if host.tick_sched.pending.contains((host.tick_sched.dim, TICK_KIND_FIRE, 0u32, pos)) { return }
     let delay: i64 = 30i64 + fire_roll(mut host, 10u32).to_i64()
     let _queued: bool = host.tick_sched.schedule(now + delay, 0i8, pos, TICK_KIND_FIRE)
 }
@@ -106,9 +106,9 @@ priv fn burn_out(
     age: u32,
     now: i64,
 ) {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     if fire_roll(mut host, chance) >= burn_odds(state) { return }
-    let next: u16 = if fire_roll(mut host, age + 10u32) < 5u32 && !rained_on(host, pos) {
+    let next: u32 = if fire_roll(mut host, age + 10u32) < 5u32 && !rained_on(host, pos) {
         let older: u32 = age + fire_roll(mut host, 5u32) / 4u32
         fire_for(host, pos, if older > 15u32 { 15u32 } else { older })
     } else {
@@ -139,7 +139,7 @@ priv fn eval_fire_tick(
     pos: mc_world.BlockPos,
     now: i64,
 ) {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     if !mc_world.is_fire_state(state) { return }
     schedule_fire(mut host, pos, now)
     if !host.rules.is_on("doFireTick") { return }
@@ -147,7 +147,7 @@ priv fn eval_fire_tick(
         let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
         return
     }
-    let below: u16 = get_block_or_air(host, beside(pos, 5u32))
+    let below: u32 = get_block_or_air(host, beside(pos, 5u32))
     let dim: u8 = host.tick_sched.dim
     let forever: bool = fire_fact(below, 20u32) || (dim == DIM_END && fire_fact(below, 21u32))
     let age: u32 = mc_world.fire_age(state)
@@ -159,7 +159,7 @@ priv fn eval_fire_tick(
     let older: u32 = if aged > 15u32 { 15u32 } else { aged }
     if older != age {
         // Only the age moves, which no client draws.
-        let _was = try host.set_block(pos, state + 32u16)
+        let _was = try host.set_block(pos, state + 32u32)
     }
     if !forever {
         if !has_fuel_beside(host, pos) {
@@ -256,7 +256,7 @@ priv fn use_igniter(
     if !lit {
         host.swap_dim(dim)
         if (try host.get_block(at)) is .Ok(state) && mc_world.is_air_state(state) && fire_can_stand(host, at) {
-            let flame: u16 = fire_for(host, at, 0u32)
+            let flame: u32 = fire_for(host, at, 0u32)
             lit = put_state(mut host, at, flame, 3u32)
         }
         host.swap_dim(dim)

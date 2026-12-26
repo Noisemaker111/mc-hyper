@@ -13,6 +13,11 @@ const EVENT_PERMISSION_0: u8 = 24u8
 /// "You have no home bed".
 const GAME_EVENT_NO_RESPAWN_BLOCK: u8 = 0u8
 
+/// `DataVersion` of 1.17: before it a client coming back was left to forget what it saw by itself.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager
+priv const SIGHT_CLEARED_SINCE: i32 = 2724
+
 /// The two answers to "how did they die": what a client words itself, and the key it does it by.
 ///
 /// @derived net/minecraft/world/damagesource/DamageSource.getLocalizedDeathMessage
@@ -60,6 +65,8 @@ fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, re
         message.push(0u8)
         broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, message.view_of())
     }
+    // Before 1.13 only a mob was laid down by it: a player's health tells.
+    if slots[si].conn.begun_in < NAMED_SINCE { return }
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_DEATH).view_of())
 }
 
@@ -114,7 +121,7 @@ fn send_level_info(mut conn: ConnState, host: WorldHost) {
 priv fn WorldHost.standing_height(host: WorldHost, x: i32, z: i32) -> Option<i32> {
     let y: i32 = mc_world.CHUNK_MAX_Y
     while y >= mc_world.CHUNK_MIN_Y {
-        let state: u16 = peek(host, DIM_OVERWORLD, mc_world.BlockPos { x, y, z })
+        let state: u32 = peek(host, DIM_OVERWORLD, mc_world.BlockPos { x, y, z })
         if mc_world.is_fluid_state(state) { return .None }
         if sturdy(host, state, 1u64) { return .Some(y + 1) }
         y -= 1
@@ -190,6 +197,7 @@ priv fn leave_view(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
     for o in host.mech.orbs.view_of() {
         if o.shown && o.dim == slots[si].conn.dimension && vec_contains_chunk(slots[si].conn.sent_chunks.view_of(), entity_chunk(o.x, o.z)) { gone.push(o.entity_id) }
     }
+    if host.begun_in < SIGHT_CLEARED_SINCE { return }
     for id in gone.view_of() { send_packet(mut slots[si].conn, S2C_REMOVE_ENTITIES, encode_remove_entity(id).view_of()) }
 }
 
@@ -199,6 +207,7 @@ priv fn leave_view(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
 pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) needs { std.sys.Fs } {
     if si >= slots.len() || !slots[si].active || slots[si].conn.phase != ConnPhase.Play { return }
     slots[si].conn.is_dead = false
+    if !host.rules.is_on("keepInventory") { forget_learning(mut slots[si].conn) }
     slots[si].conn.spawn_guard = SPAWN_GUARD_TICKS
     slots[si].conn.death_keeps = .None
     slots[si].conn.striker = ""

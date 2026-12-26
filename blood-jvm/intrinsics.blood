@@ -179,7 +179,7 @@ priv fn digest_compress(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: Jvm
     let .Instance { idx: ii } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
     let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup("state") else { return .None }
-    let sr = arg_ref(state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[slot])
+    let sr = arg_ref(state.heap.fields_of(ii.to_u64())[slot])
     if sr == 0u32 { return .None }
     let .ByteArray { idx: bi } = state.heap.kinds.view_of()[br.to_u64() - 1u64] else { return .None }
     let at = at_i.to_u64()
@@ -473,7 +473,7 @@ priv fn zip_dot_path(classes: [LoadedClass], node: JvmVal, heap: JvmHeap) -> Opt
     let .Some(instance) = instance_index(node, heap) else { return .None }
     let cid = heap.instances.view_of()[instance].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup("name") else { return .None }
-    let .Some(path) = byte_array_index(heap.instances.view_of()[instance].fields.view_of()[slot], heap) else { return .None }
+    let .Some(path) = byte_array_index(heap.fields_of(instance)[slot], heap) else { return .None }
     let bytes = heap.byte_arrays.view_of()[path].view_of()
     let n = bytes.len()
     // The bytecode asserts a leading slash.
@@ -505,9 +505,9 @@ priv fn zip_parent_name(classes: [LoadedClass], node: JvmVal, name: JvmVal, leng
     for i in 0u64..n.to_u64() {
         hash = hash.wrapping_mul(31i32).wrapping_add(state.heap.byte_arrays.view_of()[path].view_of()[i].to_i32())
     }
-    state.heap.instances[instance].fields[name_slot] = name
-    state.heap.instances[instance].fields[len_slot] = jval_int(n)
-    state.heap.instances[instance].fields[hash_slot] = jval_int(hash)
+    state.heap.set_field(instance, name_slot, name)
+    state.heap.set_field(instance, len_slot, jval_int(n))
+    state.heap.set_field(instance, hash_slot, jval_int(hash))
     .Some(.None)
 }
 

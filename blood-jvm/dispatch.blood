@@ -778,6 +778,8 @@ priv fn ensure_class_init(
     vm.state.class_init_state[cidx] = .Initializing
     vm.state.green.clinit_owner.insert(cidx, vm.state.green.current)
     let res = try run_class_init(mut vm, cid, sp, next_local_base)
+    // Nobody waits for a class that is done, and every call from a host looks through what is still being initialized.
+    let _owner = vm.state.green.clinit_owner.remove(cidx)
     match res {
         .Ok(_) => { vm.state.class_init_state[cidx] = .Initialized }
         .Err(e) => {
@@ -940,43 +942,35 @@ priv fn alloc_multi_array(
         if elem_pos < desc.len() {
             let eb = desc.byte(elem_pos)
             if eb == 73u8 { // 'I'
-                let v: Vec<i32> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0i32) }
+                let v: Vec<i32> = Vec.filled(n, 0i32)
                 return heap.alloc_int_array(move v)
             }
             if eb == 74u8 { // 'J'
-                let v: Vec<i64> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0i64) }
+                let v: Vec<i64> = Vec.filled(n, 0i64)
                 return heap.alloc_long_array(move v)
             }
             if eb == 70u8 { // 'F'
-                let v: Vec<f32> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0.0f32) }
+                let v: Vec<f32> = Vec.filled(n, 0.0f32)
                 return heap.alloc_float_array(move v)
             }
             if eb == 68u8 { // 'D'
-                let v: Vec<f64> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0.0f64) }
+                let v: Vec<f64> = Vec.filled(n, 0.0f64)
                 return heap.alloc_double_array(move v)
             }
             if eb == 66u8 || eb == 90u8 { // 'B' / 'Z'
-                let v: Vec<i8> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0i8) }
+                let v: Vec<i8> = Vec.filled(n, 0i8)
                 return heap.alloc_byte_array(move v)
             }
             if eb == 67u8 { // 'C'
-                let v: Vec<u16> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0u16) }
+                let v: Vec<u16> = Vec.filled(n, 0u16)
                 return heap.alloc_char_array(move v)
             }
             if eb == 83u8 { // 'S'
-                let v: Vec<i16> = Vec.with_capacity(n)
-                for _ in 0u64..n { v.push(0i16) }
+                let v: Vec<i16> = Vec.filled(n, 0i16)
                 return heap.alloc_short_array(move v)
             }
         }
-        let refs: Vec<u32> = Vec.with_capacity(n)
-        for _ in 0u64..n { refs.push(0u32) }
+        let refs: Vec<u32> = Vec.filled(n, 0u32)
         return heap.alloc_ref_array(desc[dim_idx..desc.len()].clone(), move refs)
     }
     let refs: Vec<u32> = Vec.with_capacity(n)
@@ -1004,8 +998,7 @@ priv fn exec_new_op(
     let idx = read_be_u16(code, pc + 1u64)
     let site = site_get(vm.state, cidx, idx)
     if site.key != 0u32 {
-        let fields = vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.clone()
-        vm.state.eval_stack[sp] = .Ref { id: vm.state.heap.alloc_instance(site.cid, move fields) }
+        vm.state.eval_stack[sp] = .Ref { id: vm.state.heap.new_instance(site.cid, vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.view_of()) }
         sp += 1u64
         pc += 3u64
         return

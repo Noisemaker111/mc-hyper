@@ -159,6 +159,14 @@ priv fn try_extended_host_native_a(
     .None
 }
 
+/// The string for `v`: a string is its own.
+/// @derived java/lang/String.toString, java/util/Objects.toString
+priv fn text_of(v: JvmVal, classes: [LoadedClass], mut state: VmState) -> u32 {
+    if v is .Ref { id } && id != 0u32 && state.heap.kinds.view_of()[id.to_u64() - 1u64] is .StringObj { .. } { return id }
+    let text = format_jval_with_desc(v, "Ljava/lang/Object;", state.heap, classes)
+    state.heap.alloc_string(move text)
+}
+
 /// @derived java/lang/Object, java/lang/System, java/lang/Runtime, java/util/Objects
 priv fn try_extended_host_native_b(
     owner: str,
@@ -181,8 +189,7 @@ priv fn try_extended_host_native_b(
         }
         if name == "toString" && desc == "()Ljava/lang/String;" {
             state.native_calls += 1u64
-            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
-            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+            return .Some(.Some(.Ref { id: text_of(args[0u64], classes, mut state) }))
         }
         if name == "getClass" && desc == "()Ljava/lang/Class;" {
             state.native_calls += 1u64
@@ -246,7 +253,7 @@ priv fn try_extended_host_native_b(
                 }
                 .Instance { idx: iidx } => {
                     let cid = state.heap.instances.view_of()[iidx.to_u64()].class_id
-                    let fs = state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()
+                    let fs = state.heap.fields_of(iidx.to_u64())
                     let c: Vec<JvmVal> = Vec.with_capacity(fs.len())
                     for v in fs { c.push(v) }
                     state.heap.alloc_instance(cid, move c)
@@ -385,16 +392,14 @@ priv fn try_extended_host_native_b(
             return .Some(.Some(jval_int(if r != 0u32 { 1i32 } else { 0i32 })))
         }
         if name == "toString" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" {
-            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
-            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+            return .Some(.Some(.Ref { id: text_of(args[0u64], classes, mut state) }))
         }
         if name == "toString" && desc == "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;" {
             let r = jval_as_ref(args[0u64])?
             if r == 0u32 {
                 return .Some(.Some(args[1u64]))
             }
-            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
-            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+            return .Some(.Some(.Ref { id: text_of(args[0u64], classes, mut state) }))
         }
     }
     .None

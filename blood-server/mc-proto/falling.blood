@@ -78,7 +78,7 @@ priv fn falling_tags(f: FallingBlock, names: mc_world.ModBlocks) -> anvil.NbtCom
     out.push("BlockState", mc_world.make_palette_entry_tag_for_state(f.state, names))
     out.push("Time", anvil.NbtTag.Int { v: f.time })
     out.push("DropItem", anvil.NbtTag.Byte { v: 1i8 })
-    out.push("HurtEntities", anvil.NbtTag.Byte { v: if worldgen.state_id_to_block_name_1211(f.state).ends_with("anvil") { 1i8 } else { 0i8 } })
+    out.push("HurtEntities", anvil.NbtTag.Byte { v: if mc_world.state_name(f.state).ends_with("anvil") { 1i8 } else { 0i8 } })
     out.push("CancelDrop", anvil.NbtTag.Byte { v: 0i8 })
     out
 }
@@ -92,36 +92,36 @@ pub struct FallingBlock {
     y: f64
     z: f64
     vy: f64 = 0.0
-    state: u16
+    state: u32
     time: i32 = 0
     seen: Tracked = Tracked {}
 }
 
 /// @derived net/minecraft/world/level/block/FallingBlock.isFree
-priv fn falls_into(host: WorldHost, state: u16) -> bool {
+priv fn falls_into(host: WorldHost, state: u32) -> bool {
     mc_world.is_air_state(state) || update_kind(state) == ACTS_FIRE || mc_world.is_fluid_state(state) || gives_place(host, state)
 }
 
 /// @derived net/minecraft/world/level/block/ConcretePowderBlock.touchesLiquid
-priv fn hardened_powder(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> Option<u16> {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+priv fn hardened_powder(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> Option<u32> {
+    let name: str = mc_world.state_name(state)
     if !name.ends_with("_concrete_powder") { return .None }
     for way in UP..(EAST + 1u64) {
-        let other: u16 = get_block_or_air(host, step(pos, way))
+        let other: u32 = get_block_or_air(host, step(pos, way))
         if fluid_of(other).kind == FLUID_WATER && !sturdy(host, other, opposite(way)) {
-            return worldgen.block_default_state_1211(name[0u64..name.len() - 7u64].clone())
+            return mc_world.block_default_state(name[0u64..name.len() - 7u64].clone())
         }
     }
     .None
 }
 
 /// @derived net/minecraft/world/level/block/FallingBlock.tick
-priv fn start_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn start_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     if pos.y >= mc_world.CHUNK_MIN_Y && falls_into(host, get_block_or_air(host, step(pos, DOWN))) { let_fall(mut host, pos, state) }
 }
 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity.fall
-pub fn let_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn let_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let id: i32 = host.mobs.next_entity_id
     host.mobs.next_entity_id += 1
     let dim: u8 = host.tick_sched.dim
@@ -192,14 +192,14 @@ priv fn fall_on(mut host: WorldHost, was: FallingBlock) -> Option<FallingBlock> 
     }
     f.y = to
     let pos = mc_world.BlockPos { x, y: floor_f64_i32(f.y), z }
-    let here: u16 = get_block_or_air(host, pos)
-    let wet: bool = fluid_of(here).kind == FLUID_WATER && worldgen.state_id_to_block_name_1211(f.state).ends_with("_concrete_powder")
+    let here: u32 = get_block_or_air(host, pos)
+    let wet: bool = fluid_of(here).kind == FLUID_WATER && mc_world.state_name(f.state).ends_with("_concrete_powder")
     if grounded || wet {
         if update_kind(here) == ACTS_MOVING { return .Some(f) }
         let rests: bool = wet || !falls_into(host, get_block_or_air(host, step(pos, DOWN)))
         if rests && falls_into(host, here) && supported_at(host, DIM_OVERWORLD, pos, f.state) {
             let _ = put_state(mut host, pos, hardened_powder(host, pos, f.state) ?? f.state, 3u32)
-            if worldgen.state_id_to_block_name_1211(f.state).ends_with("anvil") { note_level_event(mut host, 1031, pos, 0) }
+            if mc_world.state_name(f.state).ends_with("anvil") { note_level_event(mut host, 1031, pos, 0) }
         } else {
             drop_fallen(mut host, f)
         }

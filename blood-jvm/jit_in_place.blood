@@ -9,12 +9,10 @@ namespace jvm
 
 /// The instruction at `pc` of compiled method `m`: its opcode and the two bytes after it.
 /// @derived JVMS §4.7.3 Code
+@inline(always)
 priv fn jit_insn_at(vm: Vm, m: u64, pc: u64) -> (u8, u8, u64) {
-    let cidx = vm.state.jit_methods.view_of()[m].cid.to_u64()
-    let midx = vm.state.jit_methods.view_of()[m].midx
-    let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
-    if pc >= code.len() { return (0u8, 0u8, 0u64) }
-    if pc + 2u64 >= code.len() { return (code[pc], if pc + 1u64 < code.len() { code[pc + 1u64] } else { 0u8 }, 0u64) }
+    let code = vm.state.jit_methods.view_of()[m].code.view_of()
+    if pc + 2u64 >= code.len() { return (0u8, 0u8, 0u64) }
     (code[pc], code[pc + 1u64], read_be_u16(code, pc + 1u64))
 }
 
@@ -37,8 +35,7 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
             pc += 3u64
             return true
         }
-        let fields = vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.clone()
-        let id = vm.state.heap.alloc_instance(site.cid, move fields)
+        let id = vm.state.heap.new_instance(site.cid, vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.view_of())
         vm.state.eval_stack[sp] = .Ref { id }
         // The code goes on to fill it: known to the table now, its first field access does not miss.
         jit_register(mut vm, vm.state.jit_table, id)
@@ -63,16 +60,22 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         if sp == 0u64 { return false }
         let .Int { v: count } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
         if count < 0i32 { return false }
+        if op == 0xbcu8 && count.to_u64() < SHELF_LENGTHS && b1 >= 4u8 && b1 <= 11u8 {
+            vm.state.eval_stack[sp - 1u64] = .Ref { id: jit_shelf_refill(mut vm, b1, count.to_u64()) }
+            pc += 2u64
+            return true
+        }
         let array_class: str = ""
         if op == 0xbdu8 {
             let .Some(resolved) = vm.state.array_sites.lookup((cidx << 32u64) | idx) else { return false }
             array_class = move resolved
         }
-        let id = jit_blank_array(mut vm.state.heap, b1, array_class.clone(), count.to_u64())
+        let class_id = if op == 0xbdu8 { vm.state.heap.array_class_id(array_class) } else { NO_ARRAY_CLASS }
+        let id = jit_blank_array(mut vm.state.heap, b1, class_id, count.to_u64())
         if id == 0u32 { return false }
         vm.state.eval_stack[sp - 1u64] = .Ref { id }
         jit_register(mut vm, vm.state.jit_table, id)
-        jit_array_pool_refill(mut vm, m, pc, b1, array_class, count)
+        jit_array_pool_refill(mut vm, m, pc, b1, class_id, count)
         pc += if op == 0xbcu8 { 2u64 } else { 3u64 }
         return true
     }
@@ -89,13 +92,26 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         pc += 1u64
         return true
     }
+    if op == 0xc2u8 || op == 0xc3u8 {
+        if sp == 0u64 { return false }
+        let .Ref { id } = vm.state.eval_stack.view_of()[sp - 1u64] else { return false }
+        if id == 0u32 || !monitor_at_once(mut vm.state, op == 0xc2u8, id.to_u64()) { return false }
+        sp -= 1u64
+        pc += 1u64
+        return true
+    }
     if op == 0xbau8 {
         let .Some(lambda) = vm.state.lambda_sites.lookup((cidx << 32u64) | idx) else { return false }
         if lambda.argc > sp { return false }
         let at = sp - lambda.argc
         let id = make_lambda(mut vm.state, lambda, at)
         vm.state.eval_stack[at] = .Ref { id }
-        if lambda.constant == 0u32 { jit_register(mut vm, vm.state.jit_table, id) }
+        if lambda.constant == 0u32 {
+            jit_register(mut vm, vm.state.jit_table, id)
+            jit_pool_refill(mut vm, m, pc, lambda.cid)
+        } else {
+            for s in vm.state.jit_methods.view_of()[m].sites.view_of() { if s.pc == pc && s.kind == SITE_LAMBDA { AotBridgeC.jit_poke(s.cell, id.to_u64()) } }
+        }
         sp = at + 1u64
         pc += 5u64
         return true
@@ -302,7 +318,7 @@ priv fn jit_insn_in_place(mut vm: Vm, cidx: u64, midx: u64, code: [u8], op: u8, 
     }
 }
 
-/// Compiled code found the pool of the `new` at `pc` of method `m` empty: fill it with blank objects of class `cid`
+/// Compiled code found the pool of the `new` or lambda at `pc` of method `m` empty: fill it with blank objects of class `cid`
 /// (`JIT_VM_STRING` for the VM's strings),
 /// entered in the directory, twice as many as last time up to `JIT_POOL_MAX`. Until compiled code takes them they are
 /// roots (`mark_vm_roots`, `gc.blood`), so a pool's objects are as good as new when they are taken.
@@ -310,35 +326,35 @@ priv fn jit_insn_in_place(mut vm: Vm, cidx: u64, midx: u64, code: [u8], op: u8, 
 priv fn jit_pool_refill(mut vm: Vm, m: u64, pc: u64, cid: u32) needs { AotBridgeC } {
     let k: u64 = 0xffffffffffffffffu64
     for s in vm.state.jit_methods.view_of()[m].sites.view_of() {
-        if s.pc == pc && s.kind == SITE_NEW { k = s.bits }
+        if s.pc == pc && (s.kind == SITE_NEW || s.kind == SITE_LAMBDA) { k = s.bits }
     }
     if k >= vm.state.jit_pools.len() { return }
     let .Int { v: left } = vm.state.jit_pools.view_of()[k].view_of()[0u64] else { return }
     let .Int { v: size } = vm.state.jit_pools.view_of()[k].view_of()[1u64] else { return }
     if left != 0i32 { return }
     let n = std.num.min(size.to_u64(), JIT_POOL_MAX)
-    for i in 0u64..n {
+    if cid == JIT_VM_STRING {
         // A string's entry holds its text, which its constructor brings.
-        let id = if cid == JIT_VM_STRING {
-            vm.state.heap.alloc_string("")
-        } else {
-            let fields = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.clone()
-            vm.state.heap.alloc_instance(cid, move fields)
+        for i in 0u64..n { vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id: vm.state.heap.alloc_string("") } }
+    } else {
+        vm.state.heap.new_instances(cid, vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of(), n, mut vm.state.jit_pools[k], JIT_POOL_IDS)
+        for i in 0u64..n {
+            if vm.state.jit_pools.view_of()[k].view_of()[JIT_POOL_IDS + i] is .Ref { id } { jit_register(mut vm, vm.state.jit_table, id) }
         }
-        if cid != JIT_VM_STRING { jit_register(mut vm, vm.state.jit_table, id) }
-        vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }
     }
     vm.state.jit_pools[k][1u64] = .Int { v: std.num.min(n * 2u64, JIT_POOL_MAX).to_i32() }
     vm.state.jit_pools[k][0u64] = .Int { v: n.to_i32() }
 }
 
-/// An array of `n` zeros: of class `array_class` for references, else of the `newarray` type `atype`.
+/// `jit_blank_array` of a primitive type.
+const NO_ARRAY_CLASS: u32 = 0xffffffffu32
+
+/// An array of `n` zeros: of class `array_class_names[class_id]` for references, else of the `newarray` type `atype`.
 /// @derived JVMS §6.5.newarray, §6.5.anewarray, §2.4 default values
-priv fn jit_blank_array(mut heap: JvmHeap, atype: u8, move array_class: str, n: u64) -> u32 {
-    if array_class.is_empty() { return new_primitive_array(mut heap, atype, n) }
-    let data: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0u64..n { data.push(0u32) }
-    heap.alloc_ref_array(array_class, move data)
+priv fn jit_blank_array(mut heap: JvmHeap, atype: u8, class_id: u32, n: u64) -> u32 {
+    if class_id == NO_ARRAY_CLASS { return new_primitive_array(mut heap, atype, n) }
+    let data: Vec<u32> = Vec.filled(n, 0u32)
+    heap.new_ref_array(class_id, move data)
 }
 
 /// Elements a pool's arrays hold between them at most, so long arrays are not made ahead in bulk.
@@ -349,7 +365,7 @@ const JIT_POOL_ELEMENTS: u64 = 4096u64
 /// each time; after another length the pool only remembers the new one, so a site of varying lengths makes none
 /// ahead.
 /// @derived JVMS §6.5.newarray, §2.5.3 heap
-priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, move array_class: str, count: i32) needs { AotBridgeC } {
+priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, class_id: u32, count: i32) needs { AotBridgeC } {
     let k: u64 = 0xffffffffffffffffu64
     for s in vm.state.jit_methods.view_of()[m].sites.view_of() {
         if s.pc == pc && s.kind == SITE_ARRAY { k = s.bits }
@@ -367,11 +383,32 @@ priv fn jit_array_pool_refill(mut vm: Vm, m: u64, pc: u64, atype: u8, move array
     if left != 0i32 { return }
     let n = std.num.min(std.num.min(size.to_u64(), JIT_POOL_MAX), JIT_POOL_ELEMENTS / (count.to_u64() + 1u64))
     for i in 0u64..n {
-        let id = jit_blank_array(mut vm.state.heap, atype, array_class.clone(), count.to_u64())
+        let id = jit_blank_array(mut vm.state.heap, atype, class_id, count.to_u64())
         if id == 0u32 { return }
         jit_register(mut vm, vm.state.jit_table, id)
         vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }
     }
     vm.state.jit_pools[k][1u64] = .Int { v: std.num.min(n * 2u64, JIT_POOL_MAX).to_i32() }
     vm.state.jit_pools[k][0u64] = .Int { v: n.to_i32() }
+}
+
+/// A blank array of `n` elements of the `newarray` type `atype`, whose shelf compiled code found empty: filled again,
+/// twice as many as last time up to what it holds. Those are roots like a pool's (`mark_vm_roots`).
+/// @derived JVMS §6.5.newarray, §2.5.3 heap
+priv fn jit_shelf_refill(mut vm: Vm, atype: u8, n: u64) -> u32 needs { AotBridgeC } {
+    let made = new_primitive_array(mut vm.state.heap, atype, n)
+    jit_register(mut vm, vm.state.jit_table, made)
+    let shelf = ((atype - 4u8).to_u64() * SHELF_LENGTHS + n) * SHELF_VALUES
+    if shelf >= vm.state.jit_shelves.len() { return made }
+    let .Int { v: left } = vm.state.jit_shelves.view_of()[shelf] else { return made }
+    let .Int { v: more } = vm.state.jit_shelves.view_of()[shelf + 1u64] else { return made }
+    if left != 0i32 { return made }
+    for i in 0u64..more.to_u64() {
+        let id = new_primitive_array(mut vm.state.heap, atype, n)
+        jit_register(mut vm, vm.state.jit_table, id)
+        vm.state.jit_shelves[shelf + JIT_POOL_IDS + i] = .Ref { id }
+    }
+    vm.state.jit_shelves[shelf] = .Int { v: more }
+    vm.state.jit_shelves[shelf + 1u64] = .Int { v: std.num.min(more * 2i32, (SHELF_VALUES - JIT_POOL_IDS).to_i32()) }
+    made
 }

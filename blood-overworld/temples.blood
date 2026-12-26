@@ -106,7 +106,7 @@ fn Land.house(mut l: Land, at: (i32, i32, i32), kind: str) {
 /// @derived net/minecraft/world/level/levelgen/structure/structures/JungleTemplePiece$MossStoneSelector.next
 /// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.placeCollapsedRoofPiece
 /// @derived net/minecraft/world/level/levelgen/structure/structures/DesertPyramidPiece.addCellarStairs
-priv fn Land.follow(mut l: Land, p: Piece, steps: [i32]) {
+fn Land.follow(mut l: Land, p: Piece, steps: [i32]) {
     let (turn, flip) = p.turning()
     let coin = false
     for i in 0u64..steps.len() / 9u64 {
@@ -118,7 +118,15 @@ priv fn Land.follow(mut l: Land, p: Piece, steps: [i32]) {
         let last = steps[k + 8u64]
         let at = p.at(x0, y0, z0)
         if kind == 4 {
+            if p.no_chest { continue }
             l.stow(at, last.to_i64().to_u64())
+            continue
+        }
+        if kind == 9 {
+            if l.own(at) {
+                l.put(at.0, at.1, at.2, first)
+                l.keep_spawner(at.0, at.1, at.2, 5u32)
+            }
             continue
         }
         if kind == 6 {
@@ -170,7 +178,7 @@ fn Land.set_piece(mut l: Land, at: (i32, i32, i32), state: u16) {
 fn Land.stand(mut l: Land, at: (i32, i32, i32), state: u16) {
     if !l.own(at) { return }
     let y: i32 = at.1
-    while y > -63 && l.has(at.0, y, at.2, SET_GIVES_WAY) {
+    while y > l.low + 1 && l.has(at.0, y, at.2, SET_GIVES_WAY) {
         l.put(at.0, y, at.2, state)
         y -= 1
     }

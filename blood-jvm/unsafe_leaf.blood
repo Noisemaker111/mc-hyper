@@ -20,6 +20,11 @@ pub const LEAF_VM_READY: u32 = 51u32
 pub const LEAF_GET_BYTE: u32 = 52u32
 pub const LEAF_GET_SHORT: u32 = 53u32
 
+/// `Field.getName`, `Field.getType`, and `Field.getInt` of a static `int` whose class has been initialized.
+pub const LEAF_FIELD_NAME: u32 = 54u32
+pub const LEAF_FIELD_TYPE: u32 = 55u32
+pub const LEAF_FIELD_INT: u32 = 56u32
+
 /// @derived HotSpot vmIntrinsics.hpp
 priv fn unsafe_leaf_id(owner: str, name: str, desc: str) -> u32 {
     // `getClass` is final in `Object`, so every owner names the same method.
@@ -34,13 +39,19 @@ priv fn unsafe_leaf_id(owner: str, name: str, desc: str) -> u32 {
             if name == "getReference" || name == "getReferenceVolatile" { return LEAF_GET_FIELD }
             if name == "getReferenceAcquire" || name == "getReferenceOpaque" { return LEAF_GET_REF_ORDERED }
         }
-        if name == "putReferenceRelease" || name == "putReferenceOpaque" || name == "putIntRelease" || name == "putIntOpaque" || name == "putLongRelease" || name == "putLongOpaque" { return LEAF_PUT_ORDERED }
+        if name == "putReferenceRelease" || name == "putReferenceVolatile" || name == "putReferenceOpaque" || name == "putIntRelease" || name == "putIntOpaque" || name == "putLongRelease" || name == "putLongOpaque" { return LEAF_PUT_ORDERED }
         return LEAF_NONE
     }
     if owner == "java/lang/Class" && desc == "()Z" {
         if name == "isPrimitive" { return LEAF_IS_PRIMITIVE }
         if name == "isArray" { return LEAF_IS_ARRAY }
         if name == "isInterface" { return LEAF_IS_INTERFACE }
+        return LEAF_NONE
+    }
+    if owner == "java/lang/reflect/Field" {
+        if name == "getName" { return LEAF_FIELD_NAME }
+        if name == "getType" { return LEAF_FIELD_TYPE }
+        if name == "getInt" { return LEAF_FIELD_INT }
         return LEAF_NONE
     }
     if owner == "java/lang/ref/Reference" && name == "refersTo0" && desc == "(Ljava/lang/Object;)Z" { return LEAF_REFERS_TO }
@@ -60,7 +71,7 @@ priv fn run_unsafe_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { Aot
         // A class file may declare a static `getClass()`, which has no receiver.
         if op == 0xb8u8 { return LEAF_MISS }
         match vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] {
-            .Instance { .. } | .StringObj { .. } | .RefArray { .. } | .IntArray { .. } | .LongArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .BoxedInt { .. } | .BoxedLong { .. } => {}
+            .Instance { .. } | .StringObj { .. } | .RefArray { .. } | .IntArray { .. } | .LongArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .BoxedInt { .. } | .BoxedLong { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } => {}
             _ => return LEAF_MISS
         }
         let cname = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), r)
@@ -84,13 +95,35 @@ priv fn run_unsafe_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { Aot
         vm.state.eval_stack[at] = jval_int(if yes { 1i32 } else { 0i32 })
         return LEAF_VALUE
     }
+    if id >= LEAF_FIELD_NAME && id <= LEAF_FIELD_INT {
+        let .ReflectFieldObj { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
+        let field = vm.state.heap.reflect_fields.view_of()[idx.to_u64()]
+        if id == LEAF_FIELD_NAME {
+            let name = field.name.clone()
+            vm.state.eval_stack[at] = .Ref { id: vm.state.heap.intern_string(move name) }
+            return LEAF_VALUE
+        }
+        if id == LEAF_FIELD_TYPE {
+            let owner = field.owner.clone()
+            let desc = field.desc.clone()
+            let handle = member_type_handle(mut vm.state, owner, desc)
+            vm.state.eval_stack[at] = .Ref { id: vm.state.heap.alloc_class_obj(move handle) }
+            return LEAF_VALUE
+        }
+        if !field.is_static || field.desc != "I" || field.owner.starts_with("java/") { return LEAF_MISS }
+        let .Some(cid) = find_loaded_class_idx(vm.state.class_map, field.owner) else { return LEAF_MISS }
+        if vm.state.class_init_state.view_of()[cid] != .Initialized { return LEAF_MISS }
+        let .Some(slot) = vm.classes.view_of()[cid].static_field_slots.lookup(field.name) else { return LEAF_MISS }
+        vm.state.eval_stack[at] = vm.state.statics.view_of()[cid].view_of()[slot]
+        return LEAF_VALUE
+    }
     let a1 = vm.state.eval_stack.view_of()[at + 1u64]
     if id == LEAF_REFERS_TO {
         let .Instance { idx } = vm.state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return LEAF_MISS }
         let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
         if cid >= vm.classes.len() { return LEAF_MISS }
         let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup("referent") else { return LEAF_MISS }
-        let cur = jval_as_ref(vm.state.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot])?
+        let cur = jval_as_ref(vm.state.heap.fields_of(idx.to_u64())[slot])?
         vm.state.eval_stack[at] = jval_int(if cur == jval_as_ref(a1)? { 1i32 } else { 0i32 })
         return LEAF_VALUE
     }

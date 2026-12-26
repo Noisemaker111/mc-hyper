@@ -69,9 +69,9 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
         for (Need n : NEEDS.get(name)) {
             String is = Hooks.method(c, n.name, n.desc) == null ? "missing" : n.hash == null ? null : ShapeHash.ofMethod(in, n.name, n.desc);
             if (is == null || is.equals(n.hash)) continue;
-            String why = is.equals("missing") ? is : Hooks.check(loader, in, c, n.name, n.desc);
+            String why = Hooks.pinned(loader, in, name, n.name, n.desc, n.hash);
             if (why.isEmpty() || !good.remove(n.part)) continue;
-            n.part.refuse(simple + "." + n.name + " is not the code it was ported from (" + is + "): " + why);
+            n.part.refuse(simple + ": " + why);
             said.append(n.part.id()).append(" stays stock; ");
         }
         boolean changed = false;
@@ -85,7 +85,7 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
             p.refuse(simple + ": " + e.getMessage());
             said.append(p.id()).append(" stays stock; ");
         }
-        if (name.equals(ENTITY)) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$look", "Ljava/lang/Object;", null, null)); define(c, "HyperAround$One HyperAround$Look HyperAround$1 HyperAround$2 HyperAround$3 HyperAround$4 HyperAround", AROUND); changed = true; }
+        if (name.equals(ENTITY)) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$look", "Ljava/lang/Object;", null, null)); define(c, "HyperAround", AROUND); changed = true; }
         if (!changed) return new ZipSwap.Result(in, said.toString());
         ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         c.accept(w);

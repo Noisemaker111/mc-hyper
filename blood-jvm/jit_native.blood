@@ -37,7 +37,16 @@ const STUB_ARRAYCOPY: u64 = 22u64
 const STUB_CAS_INT: u64 = 23u64
 const STUB_CAS_LONG: u64 = 24u64
 const STUB_CAS_REF: u64 = 25u64
-const STUB_COUNT: u64 = 26u64
+/// `Unsafe`'s ordered reads and writes of a reference.
+const STUB_GET_REF: u64 = 26u64
+const STUB_PUT_REF: u64 = 27u64
+/// `Boolean.hashCode` and `Long.hashCode` of a box's value, `equals` of a box or a `Class` with another object, and a
+/// string's `toString`.
+const STUB_HASH_BOOL: u64 = 28u64
+const STUB_HASH_LONG: u64 = 29u64
+const STUB_SAME: u64 = 30u64
+const STUB_SELF: u64 = 31u64
+const STUB_COUNT: u64 = 32u64
 
 /// What a call leaves to emit after the method's own code: its rarely taken ways.
 priv struct JitCold {
@@ -310,6 +319,37 @@ priv fn stub_cas(mut out: Vec<u8>, tag: u8, bail: u64) {
     for at in leave.view_of() { patch_rel(mut out, at, bail) }
 }
 
+/// `Unsafe.getReferenceAcquire(r9, r10)`, or `putReferenceRelease(r9, r10, r11)` when `put`, of a field that holds a
+/// reference or an element of a reference array. x86 loads and stores are ordered so already. Anything else goes to
+/// `bail`.
+/// @derived jdk/internal/misc/Unsafe.getReferenceAcquire, putReferenceRelease; Intel SDM vol. 2, vol. 3 §8.2
+priv fn stub_ref(mut out: Vec<u8>, put: bool, bail: u64) {
+    let leave: Vec<u64> = []
+    emit(mut out, [0x45u8, 0x85u8, 0xc9u8]) // test r9d, r9d
+    leave.push(jcc_fwd(mut out, CC_E))
+    stub_second_entry(mut out)
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, JIT_REFS.to_u8()]) // cmp byte [rsi + 15], JIT_REFS
+    let other = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x49u8, 0x8du8, 0x42u8, 0xf0u8, 0x48u8, 0xc1u8, 0xe8u8, 0x02u8]) // lea rax, [r10 - 16]; shr rax, 2
+    emit(mut out, [0x8bu8, 0x4eu8, 0x08u8, 0x48u8, 0x39u8, 0xc8u8]) // mov ecx, [rsi + 8]; cmp rax, rcx
+    leave.push(jcc_fwd(mut out, CC_AE))
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x02u8, 0x48u8, 0x03u8, 0x06u8]) // shl rax, 2; add rax, [rsi]
+    if put { emit(mut out, [0x44u8, 0x89u8, 0x18u8, 0xc3u8]) } else { emit(mut out, [0x8bu8, 0x00u8, 0xc3u8]) } // mov [rax], r11d or mov eax, [rax]; ret
+    patch_rel(mut out, other, out.len())
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, JIT_FIELDS.to_u8()]) // cmp byte [rsi + 15], JIT_FIELDS
+    let fields = jcc_fwd(mut out, CC_E)
+    stub_second_missing(mut out, bail)
+    patch_rel(mut out, fields, out.len())
+    emit(mut out, [0x4cu8, 0x89u8, 0xd0u8, 0x48u8, 0xc1u8, 0xe8u8, 0x03u8, 0x48u8, 0xffu8, 0xc8u8]) // mov rax, r10; shr rax, 3; dec rax
+    emit(mut out, [0x8bu8, 0x4eu8, 0x08u8, 0x48u8, 0x39u8, 0xc8u8]) // mov ecx, [rsi + 8]; cmp rax, rcx
+    leave.push(jcc_fwd(mut out, CC_AE))
+    emit(mut out, [0x48u8, 0xc1u8, 0xe0u8, 0x04u8, 0x48u8, 0x03u8, 0x06u8]) // shl rax, 4; add rax, [rsi]
+    emit(mut out, [0x83u8, 0x38u8, 0x04u8]) // cmp dword [rax], the tag of a reference
+    leave.push(jcc_fwd(mut out, CC_NE))
+    if put { emit(mut out, [0x44u8, 0x89u8, 0x58u8, 0x08u8, 0xc3u8]) } else { emit(mut out, [0x8bu8, 0x40u8, 0x08u8, 0xc3u8]) } // mov [rax + 8], r11d or mov eax, [rax + 8]; ret
+    for at in leave.view_of() { patch_rel(mut out, at, bail) }
+}
+
 /// `rsi` = the directory entry of the reference in `r9`, the second argument.
 /// @derived Intel SDM vol. 2
 priv fn stub_second_entry(mut out: Vec<u8>) {
@@ -326,6 +366,26 @@ priv fn stub_second_missing(mut out: Vec<u8>, bail: u64) {
     emit(mut out, [0x45u8, 0x89u8, 0xc9u8, 0x4du8, 0x89u8, 0x4fu8, 0x08u8]) // mov r9d, r9d; mov [r15 + 8], r9
     let leave = jmp_fwd(mut out)
     patch_rel(mut out, leave, bail)
+}
+
+/// `equals` of the box or `Class` in `r8` and the object in `r9`: the same class, and the same word in the directory.
+/// @derived java/lang/Integer.equals, java/lang/Object.equals; Intel SDM vol. 2 (SETcc)
+priv fn stub_same(mut out: Vec<u8>, bail: u64) {
+    emit(mut out, [0x31u8, 0xc0u8, 0x45u8, 0x85u8, 0xc9u8]) // xor eax, eax; test r9d, r9d
+    let object = jcc_fwd(mut out, CC_NE)
+    out.push(0xc3u8)
+    patch_rel(mut out, object, out.len())
+    stub_entry(mut out)
+    stub_second_entry(mut out)
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, 0x00u8]) // cmp byte [rsi + 15], 0
+    let known = jcc_fwd(mut out, CC_NE)
+    stub_second_missing(mut out, bail)
+    patch_rel(mut out, known, out.len())
+    emit(mut out, [0x8bu8, 0x51u8, 0x0cu8, 0x3bu8, 0x56u8, 0x0cu8]) // mov edx, [rcx + 12]; cmp edx, [rsi + 12]
+    let alike = jcc_fwd(mut out, CC_E)
+    out.push(0xc3u8)
+    patch_rel(mut out, alike, out.len())
+    emit(mut out, [0x48u8, 0x8bu8, 0x11u8, 0x48u8, 0x3bu8, 0x16u8, 0x0fu8, 0x94u8, 0xc0u8, 0xc3u8]) // mov rdx, [rcx]; cmp rdx, [rsi]; sete al; ret
 }
 
 /// `String.equals` of the ASCII string in `r8` and the object in `r9`. No other object, a string with another
@@ -451,9 +511,22 @@ priv fn jit_ready(mut vm: Vm) needs { AotBridgeC } {
         at.push(out.len().to_u32())
         stub_cas(mut out, tag, bail)
     }
+    for put in [false, true] {
+        at.push(out.len().to_u32())
+        stub_ref(mut out, put, bail)
+    }
+    at.push(out.len().to_u32())
+    stub_entry(mut out)
+    emit(mut out, [0x8bu8, 0x01u8, 0x6bu8, 0xc0u8, 0xfau8, 0x05u8, 0xd5u8, 0x04u8, 0x00u8, 0x00u8, 0xc3u8]) // mov eax, [rcx]; imul eax, eax, -6; add eax, 1237; ret
+    at.push(out.len().to_u32())
+    stub_entry(mut out)
+    emit(mut out, [0x48u8, 0x8bu8, 0x01u8, 0x48u8, 0x89u8, 0xc1u8, 0x48u8, 0xc1u8, 0xe9u8, 0x20u8, 0x31u8, 0xc8u8, 0xc3u8]) // mov rax, [rcx]; mov rcx, rax; shr rcx, 32; xor eax, ecx; ret
+    at.push(out.len().to_u32())
+    stub_same(mut out, bail)
+    at.push(out.len().to_u32())
+    emit(mut out, [0x44u8, 0x89u8, 0xc0u8, 0xc3u8]) // mov eax, r8d; ret
     // The returns' half of the offsets (`jvm_jit_return_at`) is where the addresses are read from.
-    let offsets: Vec<u32> = []
-    for _ in 0u64..STUB_COUNT { offsets.push(JIT_NOT_NATIVE) }
+    let offsets: Vec<u32> = Vec.filled(STUB_COUNT, JIT_NOT_NATIVE)
     for o in at.view_of() { offsets.push(o) }
     let handle = AotBridgeC.jit_install(out.view_of(), offsets.view_of(), 0u32)
     for i in 0u64..STUB_COUNT { vm.state.jit_context[CTX_STUBS + i] = AotBridgeC.jit_return_at(handle, i.to_u32()) }

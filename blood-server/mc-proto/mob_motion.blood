@@ -57,7 +57,7 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
         let wet: bool = (if mv.lived[mi] == 1u32 { water_about(host, x, y, z) } else { mv.wall_flags[mi] }) & mc_tick.WALL_FLAG_IN_WATER != 0u8
         let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
         for axis in 0u64..3u64 { if std.f64.abs(v[axis]) < 0.003 { v[axis] = 0.0 } }
-        let under: u16 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
+        let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
         if steers {
             let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
             let speed: f64 = walking_speed(mut host, mi)
@@ -86,7 +86,7 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
         if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
         if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
         if got[1u64] != way[1u64] { v[1u64] = if lands { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
-        let inside: u16 = peek(host, DIM_OVERWORLD, feet)
+        let inside: u32 = peek(host, DIM_OVERWORLD, feet)
         let keep: f64 = if wet { 0.800000011920929 } else if mc_world.is_lava_state(inside) { 0.5 } else if grounded { ground_friction(host, under) * 0.91 } else { 0.91 }
         v[0u64] *= keep
         v[2u64] *= keep
@@ -133,9 +133,9 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
 /// @derived net/minecraft/world/entity/ai/goal/FloatGoal.canUse
 priv fn water_about(host: WorldHost, x: f64, y: f64, z: f64) -> u8 {
     let feet: mc_world.BlockPos = falling_place(x, y, z)
-    let state: u16 = peek(host, DIM_OVERWORLD, feet)
+    let state: u32 = peek(host, DIM_OVERWORLD, feet)
     if state_around(host.books.pack.facts, state) & FACT_WATER == 0u16 { return 0u8 }
-    let above: u16 = peek(host, DIM_OVERWORLD, mc_world.BlockPos { x: feet.x, y: feet.y + 1, z: feet.z })
+    let above: u32 = peek(host, DIM_OVERWORLD, mc_world.BlockPos { x: feet.x, y: feet.y + 1, z: feet.z })
     let deep: bool = y - feet.y.to_f64() < 0.48 || state_around(host.books.pack.facts, above) & FACT_WATER != 0u16
     mc_tick.WALL_FLAG_IN_WATER | (if deep { mc_tick.WALL_FLAG_FLOATS } else { 0u8 })
 }
@@ -228,8 +228,7 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     order.sort()
     let widest: f64 = 0.3
     for b in bodies.view_of() { widest = std.num.max(widest, b.half) }
-    let crowds: Vec<i32> = []
-    for _ in 0u64..bodies.len() { crowds.push(0) }
+    let crowds: Vec<i32> = Vec.filled(bodies.len(), 0)
     for i in 0u64..bodies.len() {
         let a: Shoved = bodies[order[i] & 0xFFFFFFu64]
         for j in i + 1u64..bodies.len() {

@@ -489,7 +489,7 @@ priv fn try_callback_host_native_d(
                 if mf.lookup(pr.1) is .Some(val) {
                     if vm.classes.view_of()[vi_cid.to_u64()].instance_field_slots.lookup(pr.0) is .Some(slot) {
                         let sref = vm.state.heap.alloc_string(move val)
-                        vm.state.heap.instances[vi_idx].fields[slot] = .Ref { id: sref }
+                        vm.state.heap.set_field(vi_idx, slot, .Ref { id: sref })
                     }
                 }
             }
@@ -503,13 +503,13 @@ priv fn try_callback_host_native_d(
             }
             if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("name") is .Some(nslot) {
                 let nref = vm.state.heap.alloc_string(move pkg_dot)
-                vm.state.heap.instances[p_idx].fields[nslot] = .Ref { id: nref }
+                vm.state.heap.set_field(p_idx, nslot, .Ref { id: nref })
             }
             if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("versionInfo") is .Some(vslot) {
-                vm.state.heap.instances[p_idx].fields[vslot] = .Ref { id: vi_ref }
+                vm.state.heap.set_field(p_idx, vslot, .Ref { id: vi_ref })
             }
             if vm.classes.view_of()[pkg_cid.to_u64()].instance_field_slots.lookup("module") is .Some(mslot) {
-                vm.state.heap.instances[p_idx].fields[mslot] = module
+                vm.state.heap.set_field(p_idx, mslot, module)
             }
             return .Some(.Some(.Ref { id: pkg_ref }))
         }
@@ -549,7 +549,7 @@ priv fn try_callback_host_native_d(
                                     let ecid = vm.state.heap.instances.view_of()[eii.to_u64()].class_id.to_u64()
                                     // `Enum.name`, by `Enum`'s own slot: an enum may declare a `name` field too.
                                     if name_slot is .Some(nslot) && nslot < vm.classes.view_of()[ecid].instance_field_defaults.len() {
-                                        let nv = vm.state.heap.instances.view_of()[eii.to_u64()].fields.view_of()[nslot]
+                                        let nv = vm.state.heap.fields_of(eii.to_u64())[nslot]
                                         let kh = jval_hashcode(nv, vm.state.heap)
                                         hashmap_push_hashed(mut vm.state.heap.hash_maps[midx.to_u64()], nv, .Ref { id: er }, kh, true)
                                     }

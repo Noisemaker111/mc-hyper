@@ -21,7 +21,7 @@ final class ShapeTables {
     /** How a block takes its shape from those beside it: 0 it does not, but holds water. */
     static int kind(Block b) {
         return b instanceof StairBlock ? 1 : b instanceof IronBarsBlock ? 2 : b instanceof WallBlock ? 3 : b instanceof DoorBlock ? 4 : b instanceof BedBlock ? 5 : b instanceof ChestBlock ? 6 : b instanceof LadderBlock ? 7
-            : b instanceof WallTorchBlock || b instanceof RedstoneWallTorchBlock ? 8 : b instanceof BaseTorchBlock ? 9 : b instanceof WallSignBlock ? 10 : b instanceof MagmaBlock ? 11 : b == Blocks.NETHER_BRICK_FENCE ? 13 : b instanceof FenceBlock ? 12 : b instanceof DirtPathBlock || b instanceof FarmBlock ? 14 : b instanceof CropBlock || b instanceof StemBlock || b instanceof AttachedStemBlock ? 15 : 0;
+            : b instanceof WallTorchBlock || b instanceof RedstoneWallTorchBlock ? 8 : b instanceof BaseTorchBlock ? 9 : b instanceof WallSignBlock || b instanceof WallBannerBlock ? 10 : b instanceof MagmaBlock ? 11 : b == Blocks.NETHER_BRICK_FENCE ? 13 : b instanceof FenceBlock ? 12 : b instanceof DirtPathBlock || b instanceof FarmBlock ? 14 : b instanceof CropBlock || b instanceof StemBlock || b instanceof AttachedStemBlock ? 15 : 0;
     }
     static void write(List<String> names, Map<String, Structure> byFile) {
         List<String> rows = new ArrayList<>(), marks = new ArrayList<>(), setups = new ArrayList<>(), at = new ArrayList<>();
@@ -58,14 +58,26 @@ final class ShapeTables {
             if (s instanceof ShipwreckStructure w) setups.add(w.isBeached ? "1.0" : "0.0");
             if (s instanceof OceanRuinStructure r) { setups.add(r.biomeTemp == OceanRuinStructure.Type.WARM ? "1.0" : "0.0"); setups.add(ClimateTables.real(r.largeProbability)); setups.add(ClimateTables.real(r.clusterProbability)); }
             if (s instanceof RuinedPortalStructure) for (var u : (List<RuinedPortalStructure.Setup>) field(s, "setups")) {
-                if (u.replaceWithBlackstone()) throw new IllegalStateException("blackstone");
+                if (u.replaceWithBlackstone() != (u.placement() == RuinedPortalPiece.VerticalPlacement.IN_NETHER)) throw new IllegalStateException("blackstone");
                 for (double v : new double[]{u.placement().ordinal(), u.airPocketProbability(), u.mossiness(), u.overgrown() ? 1 : 0, u.vines() ? 1 : 0, u.canBeCold() ? 1 : 0, u.weight()}) setups.add(ClimateTables.real(v));
+            }
+            if (s instanceof NetherFossilStructure f) for (String e : new String[]{"minInclusive", "maxInclusive"}) {
+                Object to = field(f.height, e);
+                setups.add(ClimateTables.real(to.getClass().getSimpleName().equals("BelowTop") ? 127 - (Integer) field(to, "offset") : (Integer) field(to, "y")));
             }
         }
         at.add("" + setups.size());
         ClimateTables.source = "../../data/worldgen/Structures.bootstrap";
-        ClimateTables.array("SETUPS", "f64", "How template structures differ. A shipwreck: is it beached. A ruin: is it warm, how often it is large, how often a large one has others round it. A portal, seven each way it can stand: where, how often in a pocket of air, its moss, overgrown, vines, can be cold, weight.", setups);
+        ClimateTables.array("SETUPS", "f64", "How template structures differ. A shipwreck: is it beached. A ruin: is it warm, how often it is large, how often a large one has others round it. A portal, seven each way it can stand: where, how often in a pocket of air, its moss, overgrown, vines, can be cold, weight; one of the Nether is of blackstone. A fossil: its lowest and highest start.", setups);
         ClimateTables.array("SETUP_AT", "u64", "Where the numbers of each structure begin among them.", at);
+        List<String> black = new ArrayList<>();
+        for (int i = 0; i < Block.BLOCK_STATE_REGISTRY.size(); i++) {
+            var old = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.StructureBlockInfo(BlockPos.ZERO, Block.stateById(i), null);
+            int now = id(net.minecraft.world.level.levelgen.structure.templatesystem.BlackstoneReplaceProcessor.INSTANCE.processBlock(null, BlockPos.ZERO, BlockPos.ZERO, old, old, null).state());
+            if (now != i) { black.add("" + i); black.add("" + now); }
+        }
+        ClimateTables.source = "levelgen/structure/templatesystem/BlackstoneReplaceProcessor.processBlock";
+        ClimateTables.array("BLACKENED", "u16", "What the blocks of a portal become in the Nether: a state and the one of blackstone, in order.", black);
         ClimateTables.source = "block/Blocks.<clinit>";
         Object[][] named = {{"STRUCTURE_BLOCK", Blocks.STRUCTURE_BLOCK}, {"JIGSAW", Blocks.JIGSAW}, {"LADDER", Blocks.LADDER}, {"GOLD_BLOCK", Blocks.GOLD_BLOCK}, {"NETHERRACK", Blocks.NETHERRACK}, {"OBSIDIAN", Blocks.OBSIDIAN},
             {"CRYING_OBSIDIAN", Blocks.CRYING_OBSIDIAN}, {"CRACKED_BRICKS", Blocks.CRACKED_STONE_BRICKS}, {"MOSSY_BRICKS", Blocks.MOSSY_STONE_BRICKS}, {"BRICK_STAIRS", Blocks.STONE_BRICK_STAIRS}, {"MOSSY_STAIRS", Blocks.MOSSY_STONE_BRICK_STAIRS},

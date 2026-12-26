@@ -33,7 +33,7 @@ pub struct RandomTickState {
     pub total_block_mutations: u64
     pub sample_buf: Vec<mc_world.RandomTickSample>
     pub change_pos: Vec<mc_world.BlockPos>
-    pub change_state: Vec<u16>
+    pub change_state: Vec<u32>
 }
 
 @overflow(wrap)
@@ -65,7 +65,7 @@ pub fn RandomTickState.new(seed: u64) -> RandomTickState {
         total_block_mutations: 0u64,
         sample_buf: move samples,
         change_pos: Vec.with_capacity<mc_world.BlockPos>(RANDOM_TICK_SAMPLE_CAP),
-        change_state: Vec.with_capacity<u16>(RANDOM_TICK_SAMPLE_CAP),
+        change_state: Vec.with_capacity<u32>(RANDOM_TICK_SAMPLE_CAP),
     }
 }
 
@@ -188,12 +188,12 @@ pub fn step_weather_cycle(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> b
 // ---------------------------------------------------------------------------
 
 @inline(always)
-priv fn rt_get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
-    let r: Option<u16> = try host.get_block(pos)
+priv fn rt_get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u32 {
+    let r: Option<u32> = try host.get_block(pos)
     r ?? mc_world.AIR_STATE
 }
 
-priv fn rt_queue_change(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u16) {
+priv fn rt_queue_change(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u32) {
     if host.random_ticks.change_pos.len() < RANDOM_TICK_SAMPLE_CAP {
         host.random_ticks.change_pos.push(pos)
         host.random_ticks.change_state.push(state_id)
@@ -235,13 +235,13 @@ priv fn leaf_supported(host: WorldHost, pos: mc_world.BlockPos) -> bool {
                     y: p.y + if side == 2u32 { 1 } else if side == 3u32 { -1 } else { 0 },
                     z: p.z + if side == 4u32 { 1 } else if side == 5u32 { -1 } else { 0 },
                 }
-                let at: Option<u16> = try host.get_block(nb)
+                let at: Option<u32> = try host.get_block(nb)
                 let .Some(st) = at else { return true }
                 if mc_world.is_log_state(st) {
                     return true
                 }
                 // All ten 1.21.1 leaf blocks pass the distance on.
-                if st < mc_world.OAK_LEAVES_MIN_STATE || st >= mc_world.OAK_LEAVES_MIN_STATE + 280u16 {
+                if st < mc_world.OAK_LEAVES_MIN_STATE || st >= mc_world.OAK_LEAVES_MIN_STATE + 280u32 {
                     continue
                 }
                 let new: bool = for j in 0u64..seen.len() {
@@ -280,14 +280,14 @@ priv fn has_warm_light_for_ice(host: WorldHost, pos: mc_world.BlockPos) -> bool 
     false
 }
 
-priv fn queue_tree_growth(mut host: WorldHost, base: mc_world.BlockPos, sapling_state: u16, rng: u64) {
-    let (log_st, leaf_st): (u16, u16) = if sapling_state <= mc_world.OAK_SAPLING_MAX_STATE {
+priv fn queue_tree_growth(mut host: WorldHost, base: mc_world.BlockPos, sapling_state: u32, rng: u64) {
+    let (log_st, leaf_st): (u32, u32) = if sapling_state <= mc_world.OAK_SAPLING_MAX_STATE {
         // distance=1, persistent=false, waterlogged=false => min + 3
-        (mc_world.OAK_LOG_STATE, mc_world.OAK_LEAVES_MIN_STATE + 3u16)
+        (mc_world.OAK_LOG_STATE, mc_world.OAK_LEAVES_MIN_STATE + 3u32)
     } else if sapling_state <= mc_world.SPRUCE_SAPLING_MAX_STATE {
-        (mc_world.SPRUCE_LOG_STATE, mc_world.SPRUCE_LEAVES_MIN_STATE + 3u16)
+        (mc_world.SPRUCE_LOG_STATE, mc_world.SPRUCE_LEAVES_MIN_STATE + 3u32)
     } else {
-        (mc_world.BIRCH_LOG_STATE, mc_world.BIRCH_LEAVES_MIN_STATE + 3u16)
+        (mc_world.BIRCH_LOG_STATE, mc_world.BIRCH_LEAVES_MIN_STATE + 3u32)
     }
 
     let trunk_h: i32 = 4 + (rng % 3u64).to_i32() // 4..=6 blocks tall
@@ -297,7 +297,7 @@ priv fn queue_tree_growth(mut host: WorldHost, base: mc_world.BlockPos, sapling_
     // Check vertical headroom
     for dy in 1i32..=(trunk_h + 1) {
         let p = mc_world.BlockPos { x: base.x, y: base.y + dy, z: base.z }
-        let st: u16 = rt_get_block_or_air(host, p)
+        let st: u32 = rt_get_block_or_air(host, p)
         if !mc_world.is_air_state(st) && !mc_world.is_leaves_state(st) {
             return
         }
@@ -337,9 +337,9 @@ priv fn queue_tree_growth(mut host: WorldHost, base: mc_world.BlockPos, sapling_
 /// Evaluates one sampled random-tick block `(pos, st)` and appends any resulting Vanilla block
 /// changes into `host.random_ticks.change_pos` / `change_state`.
 @overflow(wrap)
-pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u16) {
+pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u32) {
     if host.books.pack.facts.of(st) is .Some(f) {
-        if f.grows { pack_tick_due(mut host, pos, 0u16) }
+        if f.grows { pack_tick_due(mut host, pos, 0u32) }
         return
     }
     let r: u64 = rt_next_u64(host.random_ticks.rng_state)
@@ -347,38 +347,38 @@ pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u
 
     // 1. Crops: wheat (age 0..=7), carrots (0..=7), potatoes (0..=7), beetroots (0..=3)
     if mc_world.is_crop_state(st) {
-        let below_st: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
+        let below_st: u32 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
         if !mc_world.is_farmland_state(below_st) {
             return
         }
-        let moisture: u16 = below_st - mc_world.FARMLAND_MIN_STATE
+        let moisture: u32 = below_st - mc_world.FARMLAND_MIN_STATE
         let grow: bool = if moisture > 0u16 { (r & 1u64) == 0u64 } else { (r & 3u64) == 0u64 }
         if !grow {
             return
         }
         if st >= mc_world.WHEAT_MIN_STATE && st < mc_world.WHEAT_MAX_STATE {
-            rt_queue_change(mut host, pos, st + 1u16)
+            rt_queue_change(mut host, pos, st + 1u32)
         } else if st >= mc_world.CARROTS_MIN_STATE && st < mc_world.CARROTS_MAX_STATE {
-            rt_queue_change(mut host, pos, st + 1u16)
+            rt_queue_change(mut host, pos, st + 1u32)
         } else if st >= mc_world.POTATOES_MIN_STATE && st < mc_world.POTATOES_MAX_STATE {
-            rt_queue_change(mut host, pos, st + 1u16)
+            rt_queue_change(mut host, pos, st + 1u32)
         } else if st >= mc_world.BEETROOTS_MIN_STATE && st < mc_world.BEETROOTS_MAX_STATE {
-            rt_queue_change(mut host, pos, st + 1u16)
+            rt_queue_change(mut host, pos, st + 1u32)
         }
         return
     }
 
     // 2. Farmland hydration & dehydration
     if mc_world.is_farmland_state(st) {
-        let moisture: u16 = st - mc_world.FARMLAND_MIN_STATE
+        let moisture: u32 = st - mc_world.FARMLAND_MIN_STATE
         if is_farmland_hydrated_near(host, pos) {
             if moisture < 7u16 {
                 rt_queue_change(mut host, pos, mc_world.FARMLAND_MAX_STATE)
             }
         } else if moisture > 0u16 {
-            rt_queue_change(mut host, pos, st - 1u16)
+            rt_queue_change(mut host, pos, st - 1u32)
         } else {
-            let above_st: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
+            let above_st: u32 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
             if !mc_world.is_crop_state(above_st) {
                 rt_queue_change(mut host, pos, mc_world.DIRT_STATE)
             }
@@ -391,9 +391,9 @@ pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u
         if (r & 1u64) != 0u64 {
             return
         }
-        let stage: u16 = (st - mc_world.OAK_SAPLING_MIN_STATE) & 1u16
-        if stage == 0u16 {
-            rt_queue_change(mut host, pos, st + 1u16)
+        let stage: u32 = (st - mc_world.OAK_SAPLING_MIN_STATE) & 1u32
+        if stage == 0u32 {
+            rt_queue_change(mut host, pos, st + 1u32)
         } else {
             queue_tree_growth(mut host, pos, st, r >> 8u64)
         }
@@ -402,7 +402,7 @@ pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u
 
     // 4. Grass block & Mycelium decay under opaque blocks / spread to adjacent lit dirt
     if st == mc_world.GRASS_BLOCK_STATE || st == mc_world.MYCELIUM_STATE {
-        let above_st: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
+        let above_st: u32 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
         if mc_world.is_opaque_for_grass(above_st) {
             rt_queue_change(mut host, pos, mc_world.DIRT_STATE)
             return
@@ -422,7 +422,7 @@ pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u
                 continue
             }
             if rt_get_block_or_air(host, tp) == mc_world.DIRT_STATE {
-                let t_above: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: tp.x, y: tp.y + 1, z: tp.z })
+                let t_above: u32 = rt_get_block_or_air(host, mc_world.BlockPos { x: tp.x, y: tp.y + 1, z: tp.z })
                 if !mc_world.is_opaque_for_grass(t_above) && !mc_world.is_fluid_state(t_above) {
                     rt_queue_change(mut host, tp, st)
                 }
@@ -562,7 +562,7 @@ priv fn random_ticks_here(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim:
     let applied: u64 = 0u64
     for i in 0u64..n_changes {
         let bpos = host.random_ticks.change_pos[i]
-        let next_st: u16 = host.random_ticks.change_state[i]
+        let next_st: u32 = host.random_ticks.change_state[i]
         if put_state(mut host, bpos, next_st, 3u32) { applied += 1u64 }
     }
     host.random_ticks.total_block_mutations += applied

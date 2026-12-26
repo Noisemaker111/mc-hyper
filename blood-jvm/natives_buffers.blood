@@ -342,7 +342,7 @@ priv fn try_phase2_java_base_native_e(
 ) -> Option<Option<JvmVal>> fails { JvmError } {
 
     // ── java/util/Optional ──
-    if owner == "java/util/Optional" {
+    if owner == "java/util/Optional" && state.pack_root.is_empty() {
         state.native_calls += 1u64
         if name == "empty" && desc == "()Ljava/util/Optional;" {
             return .Some(.Some(.Ref { id: state.heap.alloc_optional(jval_null()) }))
@@ -667,5 +667,5 @@ priv fn field_string(heap: JvmHeap, classes: [LoadedClass], obj: u32, name: str)
     let .Instance { idx } = heap.kinds.view_of()[obj.to_u64() - 1u64] else { fail .TypeMismatch { detail: "field read on a host value" } }
     let cid = heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup(name) else { fail .TypeMismatch { detail: "missing field" } }
-    heap_read_string(heap, jval_as_ref(heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot])?)?
+    heap_read_string(heap, jval_as_ref(heap.fields_of(idx.to_u64())[slot])?)?
 }

@@ -9,41 +9,41 @@ pub const S2C_BLOCK_DESTRUCTION: i32 = 0x06
 /// How hard a state is; below 0 when nothing digs it.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getDestroySpeed
-pub fn block_hardness(mods: ModFacts, state: u16) -> f32 { if mods.of(state) is .Some(f) { f.hardness } else { hardness_1211(state) } }
+pub fn block_hardness(mods: ModFacts, state: u32) -> f32 { if mods.of(state) is .Some(f) { f.hardness } else { vanilla_hardness(state) } }
 
 /// How fast `item` digs `state`, and whether the state drops for it. A mod's block says which of the
 /// game's kinds of tool it wants and the least of them; the tool's own speed is what it digs stone,
 /// logs or dirt at.
 ///
 /// @derived net/minecraft/world/item/component/Tool.getMiningSpeed
-priv fn digs(mods: ModFacts, state: u16, item: i32) -> (f32, bool) {
-    let .Some(f) = mods.of(state) else { return digs_1211(state, item) }
+priv fn digs(mods: ModFacts, state: u32, item: i32) -> (f32, bool) {
+    let .Some(f) = mods.of(state) else { return vanilla_digs(state, item) }
     let like: str = match f.tool {
         1u8 => "minecraft:stone",
         2u8 => "minecraft:oak_log",
         3u8 => "minecraft:dirt",
         _ => return (1.0f32, f.tier == 0u8),
     }
-    let (speed, _) = digs_1211(worldgen.block_default_state_1211(like) ?? mc_world.AIR_STATE, item)
+    let (speed, _) = vanilla_digs(mc_world.block_default_state(like) ?? mc_world.AIR_STATE, item)
     // What a pickaxe of each tier is the first to dig: stone, iron ore, diamond ore, obsidian.
     let firsts: [str; 4] = ["minecraft:stone", "minecraft:iron_ore", "minecraft:diamond_ore", "minecraft:obsidian"]
     let name: str = item_name_1211(item)
     let right: bool = speed > 1.0f32 && !name.ends_with("_sword")
     let made: str = if name.contains("_") { name[0u64..name.find("_") catch { NotFound => 0u64 }].clone() } else { "" }
     let pick: i32 = item_id_1211("${made}_pickaxe") ?? 0
-    let able: bool = f.tier == 0u8 || right && digs_1211(worldgen.block_default_state_1211(firsts[std.num.min(f.tier.to_u64(), 4u64) - 1u64]) ?? mc_world.AIR_STATE, pick).1
+    let able: bool = f.tier == 0u8 || right && vanilla_digs(mc_world.block_default_state(firsts[std.num.min(f.tier.to_u64(), 4u64) - 1u64]) ?? mc_world.AIR_STATE, pick).1
     (if right { speed } else { 1.0f32 }, able)
 }
 
 /// Whether `state` drops for `item`.
 ///
 /// @derived net/minecraft/world/entity/player/Player.hasCorrectToolForDrops
-pub fn can_harvest_block(mods: ModFacts, state: u16, item: i32) -> bool { digs(mods, state, item).1 }
+pub fn can_harvest_block(mods: ModFacts, state: u32, item: i32) -> bool { digs(mods, state, item).1 }
 
 /// How much of `state` the player digs away in a tick, 1 being all of it.
 ///
 /// @derived net/minecraft/world/entity/player/Player.getDestroySpeed
-priv fn dig_step(host: WorldHost, conn: ConnState, state: u16) -> f32 {
+priv fn dig_step(host: WorldHost, conn: ConnState, state: u32) -> f32 {
     let hard: f32 = block_hardness(host.books.pack.facts, state)
     if hard < 0.0f32 { return 0.0f32 }
     let held: ItemStack = held_stack(conn)
@@ -93,7 +93,7 @@ priv fn show_cracks(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPo
 /// How far the block at `pos` is dug since tick `since`; new cracks are shown.
 ///
 /// @derived net/minecraft/server/level/ServerPlayerGameMode.incrementDestroyProgress
-priv fn dig_further(mut slots: Vec<SessionSlot>, idx: u64, host: WorldHost, state: u16, pos: mc_world.BlockPos, since: i64) -> f32 {
+priv fn dig_further(mut slots: Vec<SessionSlot>, idx: u64, host: WorldHost, state: u32, pos: mc_world.BlockPos, since: i64) -> f32 {
     let far: f32 = dig_step(host, slots[idx].conn, state) * (slots[idx].conn.lived - since + 1i64).to_f32()
     let stage: i32 = (far * 10.0f32).to_i32()
     if stage != slots[idx].conn.dig_shown {
@@ -103,6 +103,9 @@ priv fn dig_further(mut slots: Vec<SessionSlot>, idx: u64, host: WorldHost, stat
     far
 }
 
+/// The first release whose server shows the chips and the sound of a block being dug: 26.4.1's data version.
+priv const DIG_PARTICLES_SINCE: i32 = 5141
+
 /// A tick of every player's digging. A block let go of too soon breaks here, once it would have.
 ///
 /// @derived net/minecraft/server/level/ServerPlayerGameMode.tick
@@ -111,7 +114,7 @@ pub fn step_digging(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { st
         if !slots[idx].active || slots[idx].conn.phase != ConnPhase.Play { continue }
         let dim: u8 = slots[idx].conn.dimension
         if slots[idx].conn.dig_owed is .Some(pos) {
-            let state: u16 = host.get_block_in_dim(dim, pos) catch { _ => mc_world.AIR_STATE }
+            let state: u32 = host.get_block_in_dim(dim, pos) catch { _ => mc_world.AIR_STATE }
             if mc_world.is_air_state(state) {
                 slots[idx].conn.dig_owed = .None
             } else if dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_owed_since) >= 1.0f32 {
@@ -120,13 +123,20 @@ pub fn step_digging(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { st
             }
         } else if slots[idx].conn.dig_active {
             let pos: mc_world.BlockPos = slots[idx].conn.dig_pos
-            let state: u16 = host.get_block_in_dim(dim, pos) catch { _ => mc_world.AIR_STATE }
+            let state: u32 = host.get_block_in_dim(dim, pos) catch { _ => mc_world.AIR_STATE }
             if mc_world.is_air_state(state) {
                 show_cracks(mut slots, idx, pos, -1)
                 slots[idx].conn.dig_shown = -1
                 slots[idx].conn.dig_active = false
             } else {
-                let _ = dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_start_tick)
+                let far: f32 = dig_further(mut slots, idx, host, state, pos, slots[idx].conn.dig_start_tick)
+                if host.begun_in >= DIG_PARTICLES_SINCE && far >= 0.0f32 && far <= 1.0f32 {
+                    // Every fourth tick is heard as well as seen.
+                    let kind: i32 = if (slots[idx].conn.lived - slots[idx].conn.dig_start_tick) % 4i64 == 0i64 { 2020 } else { 2019 }
+                    host.updates.notes.push(WorldNote {
+                        kind: NOTE_LEVEL_EVENT, dim, x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64(), a: kind, b: slots[idx].conn.dig_face,
+                    })
+                }
             }
         }
     }
@@ -180,6 +190,7 @@ fn start_dig(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequ
     }
     slots[idx].conn.dig_active = true
     slots[idx].conn.dig_pos = pos
+    slots[idx].conn.dig_face = slots[idx].conn.clicked_face
     slots[idx].conn.dig_shown = (far * 10.0f32).to_i32()
     show_cracks(mut slots, idx, pos, slots[idx].conn.dig_shown)
     acknowledge(mut slots[idx].conn, sequence)
@@ -194,7 +205,7 @@ fn finish_dig(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, seq
         reject_block_change(mut slots, idx, pos, sequence, host)
         return
     }
-    let state: u16 = host.get_block_in_dim(slots[idx].conn.dimension, pos) catch { _ => mc_world.AIR_STATE }
+    let state: u32 = host.get_block_in_dim(slots[idx].conn.dimension, pos) catch { _ => mc_world.AIR_STATE }
     if pos == slots[idx].conn.dig_pos && !mc_world.is_air_state(state) {
         let since: i64 = slots[idx].conn.dig_start_tick
         if dig_step(host, slots[idx].conn, state) * (slots[idx].conn.lived - since + 1i64).to_f32() >= 0.7f32 {

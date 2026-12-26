@@ -71,9 +71,9 @@ public final class Host {
         ((CraftServer) server).commandMap = server.commandMap;
         server.commandMap.register("bukkit", new PluginsCommand());
         paperDefaults();
-        manager = new HostPluginManager(server, server.commandMap);
         // As CraftServer wires it: plugins cast to SimplePluginManager, which hands every call on.
         SimplePluginManager bukkit = new SimplePluginManager(server, server.commandMap);
+        manager = new HostPluginManager(server, server.commandMap, bukkit);
         bukkit.paperPluginManager = manager;
         server.pluginManager = bukkit;
         server.asyncScheduler = new Regions.Async((SchedulerBase) server.scheduler);

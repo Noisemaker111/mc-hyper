@@ -114,6 +114,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_difficulty(mut conn, host.rules.difficulty)
     send_own_abilities(mut conn)
     send_permission_level(mut conn, host)
+    conn.paper = host.plugin_vm.started
     send_command_tree(mut conn, host)
     send_recipes(mut conn, host.books.recipes)
     send_scoreboard(mut conn, host.scores)
@@ -555,7 +556,7 @@ priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
 }
 
 /// Broadcasts a block mutation (`BlockUpdate` 0x09) to all Play players in the same dimension within tracking range.
-fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u16, sequence: i32) {
+fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u32, sequence: i32) {
     acknowledge(mut slots[actor_idx].conn, sequence)
 
     let dim: u8 = slots[actor_idx].conn.dimension
@@ -1149,7 +1150,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     slots[viewer_slot].conn.tx.push_bytes(arena_view[host.mob_move_off[mi]..host.mob_move_off[mi] + host.mob_move_len[mi]])
                     slots[viewer_slot].conn.packets_out += 1u64
                 }
-                if mv.lived[mi] >= MOB_SPEED_TOLD_AT && mv.kind[mi] < mc_tick.MOB_KIND_OTHERS { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
+                if attributes_at_sight(host.begun_in, mv.kind[mi], mv.lived[mi]) { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
             }
 
             // Stayed visible & moved -> copy pre-encoded MoveEntityPosRot (0x2F) directly
@@ -1220,10 +1221,11 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     step_moving_pieces(mut host)
     // A mob feels what a bottle or a cloud did to it on its own next tick.
     step_mob_effects(mut slots, mut host)
+    // Clients are told how every mob is before a bottle, a cloud or an arrow does anything to it.
+    let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
     step_mechanical_entities(mut slots, mut host)
     step_end_dragon_tick(mut slots, mut host)
     step_hurt_cooldowns(mut slots)
-    let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)
     step_combat_and_hunger(mut slots, mut host)
     step_sleep(mut slots, mut host)
     let night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
@@ -1264,6 +1266,7 @@ pub fn step_server_tick(
         step_combat_and_hunger(mut slots, mut host)
     }
 
+    settle_swirls(mut slots)
     step_player_speeds(mut slots, mut host)
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     step_advancements(mut slots, mut host)
@@ -1289,7 +1292,7 @@ pub fn step_server_tick(
     let work_ns: u64 = std.perf.now_ns() - t0
     host.metrics.record(work_ns, interval_ns, visible_pairs)
     // Paper runs its scheduler inside the server's tick, so whatever drives the server ticks the plugins too.
-    plugins_tick(mut host, mut slots)
+    plugins_tick(mut host, mut slots, t0 + mc_tick.TICK_BUDGET_NS)
 }
 
 /// The commands the client may complete, as this player may run them. A pack's own list holds what

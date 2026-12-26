@@ -293,7 +293,7 @@ priv fn invoke_member(
         return .None
     }
     let jdk_scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
-    let jdk_done: Result<bool, JvmError> = if op == 0xb8u8 && runs_own_code(vm, owner, mname, mkey) {
+    let jdk_done: Result<bool, JvmError> = if runs_own_code(mut vm, op == 0xb8u8, owner, mname, mkey)? {
         .Ok(false)
     } else {
         try intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
@@ -450,19 +450,24 @@ priv fn class_chain(vm: Vm, cid: u32) -> str {
     out
 }
 
-/// Whether a static method the VM has a body for is one of arithmetic alone and its class's bytecode is loaded: that
-/// runs instead, so the site is remembered as any other and compiled code takes the callee in. A body answered by name
+/// Whether a method the VM has a body for only computes, or only asks other methods, and its class's bytecode is there:
+/// that runs instead, so the site is remembered as any other and compiled code takes the callee in. A body answered by name
 /// is looked up at every call.
 /// @derived java/lang/Math, java/lang/Integer, java/lang/Long, java/lang/Float, java/lang/Double
-priv fn runs_own_code(vm: Vm, owner: str, mname: str, mkey: str) -> bool {
-    let pure = match owner {
+priv fn runs_own_code(mut vm: Vm, is_static: bool, owner: str, mname: str, mkey: str) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // What a program without a JDK has no bytecode for.
+    let has_jdk = !vm.state.pack_root.is_empty()
+    let pure = if !is_static { has_jdk && owner == "sun/misc/Unsafe" } else { match owner {
+        "sun/misc/Unsafe" => has_jdk
+        "java/util/Arrays" => has_jdk && mname == "fill"
         "java/lang/Math" => mname == "max" || mname == "min" || mname == "floorDiv" || mname == "floorMod" || mname == "clamp" || mname == "signum"
         "java/lang/Integer" | "java/lang/Long" => mname == "compare" || mname == "compareUnsigned" || mname == "rotateLeft" || mname == "rotateRight" || mname == "signum"
             || mname == "highestOneBit" || mname == "lowestOneBit" || mname == "toUnsignedLong" || mname == "max" || mname == "min" || mname == "sum"
         "java/lang/Float" | "java/lang/Double" => mname == "isNaN" || mname == "isInfinite" || mname == "isFinite" || mname == "compare" || mname == "max" || mname == "min"
         _ => false
-    }
+    } }
     if !pure { return false }
+    if has_jdk { let _loaded = vm.try_ensure_class_loaded(owner)? }
     let .Some(cid) = vm.state.class_map.lookup(owner) else { return false }
     let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(mkey) else { return false }
     vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].has_code
@@ -609,7 +614,7 @@ priv fn intercept_heap_invoke(
             }
         }
     }
-    if has_receiver && owner == "java/util/Optional" {
+    if has_receiver && owner == "java/util/Optional" && vm.state.pack_root.is_empty() {
         let opt_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
         for ai in 0u64..arg_count {
             opt_args.push(vm.state.eval_stack.view_of()[sp + ai])
