@@ -5,7 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-/** What compiled code answers without a call, at the edges of each answer: text, bit moves, rounding, type tests. */
+/** What compiled code answers without a call, at the edges of each answer: text, copies, swaps, switches, bit moves, rounding, type tests. */
 public class Leaves {
     static long sum = 7;
     static void see(long v) { sum = sum * 31 + v; }
@@ -126,6 +126,122 @@ public class Leaves {
         for (int i = 0; i < 11; i++) { see((long) big.get(raw, i)); see((int) little.get(raw, i)); }
     }
 
+    /** More cases than one run of comparisons takes, close together and far apart. */
+    static int dense(int v) {
+        int r = 0;
+        switch (v) {
+            case 5: r += 16; break; case 6: r += 19; break; case 7: r += 22; break; case 8: r += 25; break; case 9: r += 28; break; case 10: r += 31; break; case 11: r += 34; break; case 12: r += 37; break;
+            case 13: r += 40; break; case 14: r += 43; break; case 15: r += 46; break; case 16: r += 49; break; case 17: r += 52; break; case 18: r += 55; break; case 19: r += 58; break; case 20: r += 61; break;
+            case 21: r += 64; break; case 22: r += 67; break; case 23: r += 70; break; case 24: r += 73; break; case 25: r += 76; break; case 26: r += 79; break; case 27: r += 82; break; case 28: r += 85; break;
+            case 29: r += 88; break; case 30: r += 91; break; case 31: r += 94; break; case 32: r += 97; break; case 33: r += 100; break; case 34: r += 103; break; case 35: r += 106; break; case 36: r += 109; break;
+            case 37: r += 112; break; case 38: r += 115; break; case 39: r += 118; break; case 40: r += 121; break; case 41: r += 124; break; case 42: r += 127; break; case 43: r += 130; break; case 44: r += 133; break;
+            case 45: r += 136; break; case 46: r += 139; break; case 47: r += 142; break; case 48: r += 145; break; case 49: r += 148; break; case 50: r += 151; break; case 51: r += 154; break; case 52: r += 157; break;
+            case 53: r += 160; break; case 54: r += 163; break; case 55: r += 166; break; case 56: r += 169; break; case 57: r += 172; break; case 58: r += 175; break; case 59: r += 178; break; case 60: r += 181; break;
+            case 61: r += 184; break; case 62: r += 187; break; case 63: r += 190; break; case 64: r += 193; break; case 65: r += 196; break; case 66: r += 199; break; case 67: r += 202; break; case 68: r += 205; break;
+            case 69: r += 208; break; case 70: r += 211; break; case 71: r += 214; break; case 72: r += 217; break; case 73: r += 220; break; case 74: r += 223; break; case 75: r += 226; break; case 76: r += 229; break;
+            case 77: r += 232; break; case 78: r += 235; break; case 79: r += 238; break; case 80: r += 241; break; case 81: r += 244; break; case 82: r += 247; break; case 83: r += 250; break; case 84: r += 253; break;
+            default: r = -1;
+        }
+        return r;
+    }
+    static int sparse(int v) {
+        int r = 0;
+        switch (v) {
+            case -2147483648: r += 2; break; case -70000: r += 9; break; case -1: r += 16; break; case 5: r += 23; break; case 42: r += 30; break; case 153: r += 37; break; case 338: r += 44; break; case 597: r += 51; break;
+            case 930: r += 58; break; case 1337: r += 65; break; case 1818: r += 72; break; case 2373: r += 79; break; case 3002: r += 86; break; case 3705: r += 93; break; case 4482: r += 100; break; case 5333: r += 107; break;
+            case 6258: r += 114; break; case 7257: r += 121; break; case 8330: r += 128; break; case 9477: r += 135; break; case 10698: r += 142; break; case 11993: r += 149; break; case 13362: r += 156; break; case 14805: r += 163; break;
+            case 16322: r += 170; break; case 17913: r += 177; break; case 19578: r += 184; break; case 21317: r += 191; break; case 23130: r += 198; break; case 25017: r += 205; break; case 26978: r += 212; break; case 29013: r += 219; break;
+            case 31122: r += 226; break; case 33305: r += 233; break; case 35562: r += 240; break; case 37893: r += 247; break; case 40298: r += 254; break; case 42777: r += 261; break; case 45330: r += 268; break; case 47957: r += 275; break;
+            case 50658: r += 282; break; case 53433: r += 289; break; case 56282: r += 296; break; case 59205: r += 303; break; case 62202: r += 310; break; case 65273: r += 317; break; case 68418: r += 324; break; case 71637: r += 331; break;
+            case 74930: r += 338; break; case 78297: r += 345; break; case 81738: r += 352; break; case 85253: r += 359; break; case 88842: r += 366; break; case 92505: r += 373; break; case 96242: r += 380; break; case 100053: r += 387; break;
+            case 103938: r += 394; break; case 107897: r += 401; break; case 111930: r += 408; break; case 116037: r += 415; break; case 120218: r += 422; break; case 124473: r += 429; break; case 128802: r += 436; break; case 133205: r += 443; break;
+            case 137682: r += 450; break; case 142233: r += 457; break; case 146858: r += 464; break; case 151557: r += 471; break; case 156330: r += 478; break; case 161177: r += 485; break; case 166098: r += 492; break; case 171093: r += 499; break;
+            case 176162: r += 506; break; case 181305: r += 513; break; case 186522: r += 520; break; case 191813: r += 527; break; case 197178: r += 534; break; case 202617: r += 541; break; case 208130: r += 548; break; case 213717: r += 555; break;
+            case 219378: r += 562; break; case 225113: r += 569; break; case 230922: r += 576; break; case 2147483647: r += 583; break;
+            default: r = -2;
+        }
+        return r;
+    }
+    static void switches() {
+        for (int i = 0; i < 90; i++) see(dense(i));
+        for (int i = -3; i < 84; i++) { see(sparse(i)); see(sparse(i * i * 37 + 5)); see(sparse(i * i * 37 + 6)); }
+        for (int v : new int[] {Integer.MIN_VALUE, Integer.MAX_VALUE, -70000, -69999, Integer.MIN_VALUE + 1}) { see(sparse(v)); see(dense(v)); }
+    }
+
+    static void edges() {
+        String[] all = {"", "a", "ab", "abc", "b", "bc", "c", "abcabc", "é", "abé", "éa", "中", "a\u0000", "\u007f"};
+        for (String a : all) {
+            for (String b : all) {
+                see(a.startsWith(b) ? 1 : 0); see(a.endsWith(b) ? 1 : 0); see((a + b).startsWith(b) ? 1 : 0); see((a + b).endsWith(b) ? 1 : 0);
+            }
+            for (int c : new int[] {'a', 'b', 'c', 0, 127, 128, 'é', '中', -1, 0x1f600, 256 + 'a', Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+                see(a.indexOf(c));
+                for (int from = -2; from < 8; from++) see(a.indexOf(c, from));
+                see(a.indexOf(c, Integer.MIN_VALUE)); see(a.indexOf(c, Integer.MAX_VALUE));
+            }
+            try { see(a.startsWith(null) ? 1 : 0); } catch (NullPointerException e) { see(-2); }
+            try { see(a.endsWith(null) ? 1 : 0); } catch (NullPointerException e) { see(-2); }
+        }
+    }
+
+    static void copy(Object from, int a, Object to, int b, int n) {
+        try { System.arraycopy(from, a, to, b, n); see(1); }
+        catch (IndexOutOfBoundsException e) { see(-1); } catch (ArrayStoreException e) { see(e.getMessage()); } catch (NullPointerException e) { see(-3); }
+        for (Object o : new Object[] {from, to}) if (o != null && o.getClass().isArray()) for (int i = 0; i < java.lang.reflect.Array.getLength(o); i++) see(java.lang.reflect.Array.get(o, i));
+    }
+    static Object filled(int kind, int n) {
+        Object o = switch (kind) {
+            case 0 -> new byte[n]; case 1 -> new char[n]; case 2 -> new short[n]; case 3 -> new int[n]; case 4 -> new long[n];
+            case 5 -> new float[n]; case 6 -> new double[n]; case 7 -> new String[n]; case 8 -> new Object[n]; default -> new Integer[n];
+        };
+        for (int i = 0; i < n; i++) switch (kind) {
+            case 0 -> ((byte[]) o)[i] = (byte) (i * 29); case 1 -> ((char[]) o)[i] = (char) (i * 79); case 2 -> ((short[]) o)[i] = (short) (i * 777);
+            case 3 -> ((int[]) o)[i] = i * 1234567; case 4 -> ((long[]) o)[i] = i * 123456789012L; case 5 -> ((float[]) o)[i] = i / 3f;
+            case 6 -> ((double[]) o)[i] = i / 7d; case 7 -> ((String[]) o)[i] = "s" + i; case 8 -> ((Object[]) o)[i] = i % 2 == 0 ? "o" + i : (Object) i;
+            default -> ((Integer[]) o)[i] = i + 1000;
+        }
+        return o;
+    }
+    static void copies() {
+        for (int kind = 0; kind < 10; kind++) {
+            for (int[] r : new int[][] {{0, 0, 9}, {1, 3, 4}, {3, 1, 4}, {0, 9, 0}, {9, 0, 0}, {0, 5, 5}, {5, 0, 5}, {-1, 0, 2}, {0, -1, 2}, {0, 0, -1}, {8, 0, 2}, {0, 8, 2}, {Integer.MAX_VALUE, 0, 1}, {0, Integer.MAX_VALUE, 1}, {1, 1, Integer.MAX_VALUE}, {2, 2, 3}}) {
+                Object one = filled(kind, 9);
+                copy(one, r[0], one, r[1], r[2]);
+                copy(filled(kind, 9), r[0], filled(kind, 9), r[1], r[2]);
+            }
+            Object far = filled(kind, 700);
+            copy(far, 0, far, 1, 699); copy(far, 1, far, 0, 699); copy(far, 0, far, 350, 350);
+            for (int other = 0; other < 10; other++) copy(filled(kind, 4), 0, filled(other, 4), 1, 3);
+            copy(null, 0, filled(kind, 2), 0, 1); copy(filled(kind, 2), 0, null, 0, 1); copy("text", 0, filled(kind, 2), 0, 1); copy(filled(kind, 2), 0, new Object(), 0, 0);
+        }
+    }
+
+    static class Cells {
+        volatile int i = 5; volatile long l = 1L << 40; volatile Object o = "first"; static volatile int s = 3;
+        static final VarHandle I, L, O, S, A;
+        static {
+            try {
+                var k = MethodHandles.lookup();
+                I = k.findVarHandle(Cells.class, "i", int.class); L = k.findVarHandle(Cells.class, "l", long.class); O = k.findVarHandle(Cells.class, "o", Object.class);
+                S = k.findStaticVarHandle(Cells.class, "s", int.class); A = MethodHandles.arrayElementVarHandle(Object[].class);
+            } catch (ReflectiveOperationException e) { throw new Error(e); }
+        }
+    }
+    static void swaps() {
+        Cells c = new Cells(); Object[] a = {"x", null, 3};
+        for (int i = 0; i < 6; i++) {
+            see(Cells.I.compareAndSet(c, 5, -i) ? 1 : 0); see(c.i); see(Cells.I.compareAndSet(c, -i, 5) ? 1 : 0); see(c.i);
+            see(Cells.L.compareAndSet(c, 1L << 40, -1L - i) ? 1 : 0); see(Cells.L.compareAndSet(c, 0L, 9L) ? 1 : 0); see(c.l); see(Cells.L.compareAndSet(c, -1L - i, 1L << 40) ? 1 : 0); see(c.l);
+            see(Cells.O.compareAndSet(c, "first", null) ? 1 : 0); see(c.o); see(Cells.O.compareAndSet(c, null, "first") ? 1 : 0); see(Cells.O.compareAndSet(c, a, a) ? 1 : 0); see(c.o);
+            see(Cells.S.compareAndSet(3, 4) ? 1 : 0); see(Cells.s); see(Cells.S.compareAndSet(4, 3) ? 1 : 0);
+            see(Cells.A.compareAndSet(a, 0, "x", "y") ? 1 : 0); see(Cells.A.compareAndSet(a, 1, null, "z") ? 1 : 0); see(Cells.A.compareAndSet(a, 1, null, "w") ? 1 : 0); see(a[0]); see(a[1]); see(Cells.A.compareAndSet(a, 0, "y", "x") ? 1 : 0); see(Cells.A.compareAndSet(a, 1, "z", null) ? 1 : 0);
+        }
+        var map = new java.util.concurrent.ConcurrentHashMap<String, Integer>(); var at = new java.util.concurrent.atomic.AtomicInteger();
+        for (int i = 0; i < 300; i++) { map.merge("k" + i % 70, i, Integer::sum); at.incrementAndGet(); at.compareAndSet(i, -i); }
+        long t = 0; for (var e : map.entrySet()) t += e.getKey().hashCode() * (long) e.getValue();
+        see(t); see(at.get());
+    }
+
     static void threads() throws Exception {
         String[] names = new String[4];
         Thread[] ts = new Thread[4];
@@ -150,6 +266,10 @@ public class Leaves {
             numbers(); out.append(sum).append(' ');
             types(); out.append(sum).append(' ');
             checks(); out.append(sum).append(' ');
+            switches(); out.append(sum).append(' ');
+            edges(); out.append(sum).append(' ');
+            copies(); out.append(sum).append(' ');
+            swaps(); out.append(sum).append(' ');
             threads(); out.append(sum).append('|');
         }
         throw new RuntimeException(out.toString());

@@ -262,29 +262,57 @@ priv fn jr_if(mut g: JitRegs, code: [u8], pc: u64) {
     jr_branch(mut g, conds.view_of(), pc, target)
 }
 
-/// `tableswitch` and `lookupswitch` as compares; false (left to the interpreter) past 64 cases.
+/// Cases of one switch compiled code compares for, at most.
+const JIT_CASES: u64 = 4096u64
+/// Cases compared one after the other; more are halved first.
+const JIT_CASE_RUN: u64 = 6u64
+
+/// `tableswitch` and `lookupswitch` as compares; false (left to the interpreter) past `JIT_CASES`.
 /// @derived JVMS §6.5.tableswitch; Intel SDM vol. 2 (CMP, Jcc)
 priv fn jr_switch(mut g: JitRegs, code: [u8], pc: u64) -> bool {
     let base = (pc + 4u64) / 4u64 * 4u64
     let table = code[pc] == 0xaau8
     let low = if table { read_be_i32(code, base + 4u64) } else { 0i32 }
     let count = if table { (read_be_i32(code, base + 8u64).to_i64() - low.to_i64() + 1i64).to_u64() } else { read_be_i32(code, base + 4u64).to_u64() }
-    if count > 64u64 { return false }
+    if count > JIT_CASES { return false }
     let d = jr_depth(g, pc)
     let key = jr_stack(g, pc, d - 1u64, 0i32)
     let r = if jr_in_gpr(key.home) { key.home } else { RAX }
     jr_to_gpr(mut g.out, r, key)
+    jr_cases(mut g, code, pc, r, 0u64, count)
+    true
+}
+
+/// The value of case `i` of the switch at `pc`, and where its jump offset is. Cases are in ascending order.
+/// @derived JVMS §6.5.tableswitch, §6.5.lookupswitch
+priv fn jit_case(code: [u8], pc: u64, i: u64) -> (i32, u64) {
+    let base = (pc + 4u64) / 4u64 * 4u64
+    if code[pc] == 0xaau8 { return (std.i32.wrapping_add(read_be_i32(code, base + 4u64), i.to_i32()), base + 12u64 + i * 4u64) }
+    (read_be_i32(code, base + 8u64 + i * 8u64), base + 12u64 + i * 8u64)
+}
+
+/// Cases `from..to` of the switch at `pc` on the value in `r`.
+/// @derived JVMS §6.5.tableswitch; Intel SDM vol. 2 (CMP, Jcc)
+priv fn jr_cases(mut g: JitRegs, code: [u8], pc: u64, r: u8, from: u64, to: u64) {
+    if to - from > JIT_CASE_RUN {
+        let mid = (from + to) / 2u64
+        rr(mut g.out, 0u8, false, false, 0x81u8, 7u8, r) // cmp r32, value
+        emit_u32(mut g.out, std.i32.cast_unsigned(jit_case(code, pc, mid).0))
+        let below = jcc_fwd(mut g.out, CC_L)
+        jr_cases(mut g, code, pc, r, mid, to)
+        patch_rel(mut g.out, below, g.out.len())
+        jr_cases(mut g, code, pc, r, from, mid)
+        return
+    }
     let hit: Vec<u16> = [CC_E.to_u16() | 0x100u16]
-    for i in 0u64..count {
-        let at = if table { base + 12u64 + i * 4u64 } else { base + 12u64 + i * 8u64 }
-        let value = if table { std.i32.wrapping_add(low, i.to_i32()) } else { read_be_i32(code, at - 4u64) }
+    for i in from..to {
+        let (value, at) = jit_case(code, pc, i)
         rr(mut g.out, 0u8, false, false, 0x81u8, 7u8, r) // cmp r32, value
         emit_u32(mut g.out, std.i32.cast_unsigned(value))
         jr_branch(mut g, hit.view_of(), pc, jit_target(code, pc, read_be_i32(code, at)))
     }
     let always: Vec<u16> = [0x1ffu16]
-    jr_branch(mut g, always.view_of(), pc, jit_target(code, pc, read_be_i32(code, base)))
-    true
+    jr_branch(mut g, always.view_of(), pc, jit_target(code, pc, read_be_i32(code, (pc + 4u64) / 4u64 * 4u64)))
 }
 
 /// `pop` .. `swap`: the values taken go through scratch registers to where the layout after puts them.

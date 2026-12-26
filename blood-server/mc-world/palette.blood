@@ -21,6 +21,12 @@ pub const MAX_INDIRECT_BITS: u8 = 8u8
 pub const MAX_INDIRECT_PALETTE: u64 = 256u64
 pub const DIRECT_BITS: u8 = 15u8
 
+/// A direct section holding a state past 32767, as a pack's blocks have, takes a sixteenth bit. Either width puts
+/// four states in a word.
+///
+/// @derived net/minecraft/world/level/chunk/Strategy.globalPaletteBitsInMemory
+priv fn direct_bits_for(state: u16) -> u8 { if state > 32767u16 { 16u8 } else { DIRECT_BITS } }
+
 /// Common Minecraft 1.21.1 global block state IDs.
 pub const AIR_STATE: u16 = 0u16
 pub const STONE_STATE: u16 = 1u16
@@ -906,11 +912,14 @@ pub fn BlockPalette.from_states(states: [u16]) -> BlockPalette requires states.l
     } else { false }
 
     if use_direct {
-        let words = pack_non_spanning(states, DIRECT_BITS)
+        let widest: u16 = 0u16
+        for s in states { widest = std.num.max(widest, s) }
+        let bits: u8 = direct_bits_for(widest)
+        let words = pack_non_spanning(states, bits)
         return BlockPalette {
             mode: .Direct,
             single_state: 0u16,
-            bits_per_entry: DIRECT_BITS,
+            bits_per_entry: bits,
             palette: [],
             data: words,
         }
@@ -956,7 +965,7 @@ pub fn BlockPalette.get(p: BlockPalette, idx: u64) -> u16 requires idx < SECTION
             let slot: u64 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx).to_u64()
             p.palette[slot]
         },
-        .Direct => read_packed_slot(p.data.view_of(), DIRECT_BITS, idx),
+        .Direct => read_packed_slot(p.data.view_of(), p.bits_per_entry, idx),
     }
 }
 
@@ -1012,7 +1021,7 @@ pub fn BlockPalette.unpack_into(p: BlockPalette, mut out: [u16]) requires out.le
             }
         },
         .Direct => {
-            let bpe: u64 = DIRECT_BITS.to_u64()
+            let bpe: u64 = p.bits_per_entry.to_u64()
             let epl: u64 = 64u64 / bpe
             let mask: u64 = (1u64 << bpe) - 1u64
             let words = p.data.view_of()
@@ -1056,10 +1065,22 @@ priv fn promote_indirect_to_direct(mut p: BlockPalette) {
         states.push(0u16)
     }
     p.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
-    p.data = pack_non_spanning(states.view_of(), DIRECT_BITS)
+    let widest: u16 = 0u16
+    for s in states.view_of() { widest = std.num.max(widest, s) }
+    let bits: u8 = direct_bits_for(widest)
+    p.data = pack_non_spanning(states.view_of(), bits)
     p.palette.clear()
-    p.bits_per_entry = DIRECT_BITS
+    p.bits_per_entry = bits
     p.mode = .Direct
+}
+
+priv fn write_direct(mut p: BlockPalette, idx: u64, state: u16) {
+    if direct_bits_for(state) > p.bits_per_entry {
+        p.data = repacked_indirect_words(p.data.view_of(), p.bits_per_entry, 16u8)
+        p.bits_per_entry = 16u8
+    }
+    let dlen: u64 = p.data.len()
+    write_packed_slot(mut p.data.slice_mut(0u64, dlen), p.bits_per_entry, idx, state)
 }
 
 /// Sets the block state ID at local index `idx` (`0..4096`), returning the previous state ID.
@@ -1103,8 +1124,7 @@ pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 req
 
             if pal_len >= MAX_INDIRECT_PALETTE {
                 promote_indirect_to_direct(mut p)
-                let dlen: u64 = p.data.len()
-                write_packed_slot(mut p.data.slice_mut(0u64, dlen), DIRECT_BITS, idx, state_id)
+                write_direct(mut p, idx, state_id)
                 return old_state
             }
 
@@ -1120,11 +1140,8 @@ pub fn BlockPalette.set(mut p: BlockPalette, idx: u64, state_id: u16) -> u16 req
             old_state
         },
         .Direct => {
-            let old_state: u16 = read_packed_slot(p.data.view_of(), DIRECT_BITS, idx)
-            if old_state != state_id {
-                let dlen: u64 = p.data.len()
-                write_packed_slot(mut p.data.slice_mut(0u64, dlen), DIRECT_BITS, idx, state_id)
-            }
+            let old_state: u16 = read_packed_slot(p.data.view_of(), p.bits_per_entry, idx)
+            if old_state != state_id { write_direct(mut p, idx, state_id) }
             old_state
         },
     }
@@ -1172,11 +1189,19 @@ pub fn BlockPalette.encode_wire_into(p: BlockPalette, mut out: std.bytes.Bytes) 
             }
         },
         .Direct => {
-            out.push_byte(DIRECT_BITS)
+            out.push_byte(p.bits_per_entry)
             write_var_int(mut out, p.data.len().to_i32())
             for i in 0u64..p.data.len() {
                 out.push_u64_be(p.data[i])
             }
         },
     }
+}
+
+test "a direct section keeps states past the fifteenth bit" {
+    let states: Vec<u16> = []
+    for i in 0u64..SECTION_VOLUME { states.push((i % 300u64).to_u16()) }
+    let p = BlockPalette.from_states(states.view_of())
+    let _ = p.set(5u64, 33739u16)
+    assert p.get(5u64) == 33739u16 && p.get(299u64) == 299u16 && p.bits_per_entry == 16u8
 }
