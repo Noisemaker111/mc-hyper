@@ -178,7 +178,20 @@ priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, fresh
 /// @derived net/minecraft/world/level/block/BaseRailBlock.onPlace
 priv fn rail_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
     let now: u16 = join_rail(mut host, pos, state, true)
-    if update_kind(now) == ACTS_POWERED_RAIL { neighbor_changed(mut host, pos, now, now, pos) }
+    // Stock tells a rail that only runs straight of itself once it is down, so one over nothing goes at once.
+    let kind: u16 = update_kind(now)
+    if kind == ACTS_POWERED_RAIL || kind == ACTS_DETECTOR { neighbor_changed(mut host, pos, now, now, pos) }
+}
+
+/// Whether what a rail lies on, and climbs against, still holds it.
+///
+/// @derived net/minecraft/world/level/block/BaseRailBlock.shouldBeRemoved
+priv fn rail_stays(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+    if !supported_at(host, DIM_OVERWORLD, pos, state) { return false }
+    let shape: str = shape_prop(state, "shape")
+    if !shape.starts_with("ascending_") { return true }
+    let side: u64 = if shape == "ascending_east" { EAST } else if shape == "ascending_west" { WEST } else if shape == "ascending_north" { NORTH } else { SOUTH }
+    sturdy(host, get_block_or_air(host, step(pos, side)), UP)
 }
 
 /// Power changing beside a rail with three neighbours throws the switch.
