@@ -13,6 +13,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 /** The server internals the API reaches into while a plugin loads, served by Paper's own code. */
 public abstract class UnsafeBase implements UnsafeValues {
     private Commodore commodore;
+    private OldCalls oldCalls;
 
     public LifecycleEventManager<Plugin> createPluginLifecycleEventManager(JavaPlugin plugin, BooleanSupplier check) {
         return new PaperLifecycleEventManager<>(plugin, check);
@@ -21,12 +22,21 @@ public abstract class UnsafeBase implements UnsafeValues {
     /** CraftMagicNumbers.processClass: Paper's rewrite of calls old plugins were compiled against. */
     public byte[] processClass(PluginDescriptionFile pdf, String path, byte[] data) {
         // The predicate names the compatibility modes the server has switched on: none.
-        if (commodore == null) commodore = new Commodore(java.util.Set.<String>of()::contains);
+        if (commodore == null) {
+            commodore = new Commodore(java.util.Set.<String>of()::contains);
+            try {
+                oldCalls = new OldCalls(commodore);
+            } catch (ReflectiveOperationException changed) {
+                throw new IllegalStateException("Paper's rewrite of old calls is not the one this server knows", changed);
+            }
+        }
         try {
-            byte[] converted = commodore.convert(data, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), java.util.Set.of());
+            ApiVersion version = ApiVersion.getOrCreateVersion(pdf.getAPIVersion());
+            byte[] converted = oldCalls.none(data, version) ? data : commodore.convert(data, pdf.getName(), version, java.util.Set.of());
+            if (!pdf.getName().equals("WorldEdit")) return converted;
             // WorldEdit has no adapter for this server; ours goes where it looks for one.
-            return pdf.getName().equals("WorldEdit") && path.endsWith("bukkit/WorldEditPlugin.class")
-                    ? WorldEditAdapter.hook(converted) : converted;
+            if (path.endsWith("bukkit/WorldEditPlugin.class")) return WorldEditAdapter.hook(converted);
+            return path.endsWith("world/block/BlockState.class") ? WorldEditStates.hook(converted) : converted;
         } catch (Exception failed) {
             // As CraftMagicNumbers: the class loads as compiled (a multi-release jar's newer classes are never used).
             org.bukkit.Bukkit.getLogger().log(java.util.logging.Level.SEVERE, "Fatal error trying to convert " + pdf.getFullName() + ":" + path, failed);

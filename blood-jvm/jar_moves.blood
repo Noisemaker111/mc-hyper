@@ -1,0 +1,418 @@
+/// `jar-relocator` rewrites a library jar so its packages go by other names; plugins do it to every library they fetch,
+/// on the first start of each server. Through ASM that is a visit to every instruction of every class: 13 s of a server
+/// with LuckPerms. Here the same jar is made from the classes' constants (`class_moves.blood`). The library
+/// stays, and does every jar this turns down: a signed one, one with an entry twice, a class this does not read.
+namespace jvm
+
+const JAR_RELOCATOR: str = "me/lucko/jarrelocator/JarRelocator"
+priv const RELOCATE_RUN: str = "run"
+
+/// The library's classes this stands in for, as `says` puts them, one after the other. Another release does its own work.
+priv const KNOWN_RELOCATOR: str = "77684eac428b657ca7ed2e419ac94f2a1e20be74f2968516f48eb333b64f15fe"
+
+/// Lets the VM do `JarRelocator.run`, whose own code stays for the jars it turns down.
+/// @derived me/lucko/jarrelocator/JarRelocator.run
+priv fn answer_jar_moves(mut vm: Vm, c: u64) {
+    let .Some(i) = vm.classes.view_of()[c].method_map.lookup("$RELOCATE_RUN()V") else { return }
+    if !vm.classes.view_of()[c].methods.view_of()[i].has_code { return }
+    keep_own_code(mut vm, c, i)
+    vm.classes[c].methods[i].access_flags = vm.classes.view_of()[c].methods.view_of()[i].access_flags | ACC_NATIVE
+    vm.classes[c].methods[i].has_code = false
+    vm.classes[c].methods[i].bytecode = []
+}
+
+/// @derived me/lucko/jarrelocator/JarRelocator.run
+priv fn try_jar_move_native(mut vm: Vm, class_id: u32, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != JAR_RELOCATOR || name != RELOCATE_RUN || args.len() != 1u64 { return .None }
+    let scope = gc_enter(mut vm.state.heap, args)
+    let done = try move_jar(mut vm, class_id, jval_as_ref(args[0u64])?, sp, base)
+    gc_leave(mut vm.state.heap, scope)
+    if done? { return .Some(.None) }
+    let .Some(own) = vm.classes.view_of()[class_id.to_u64()].method_map.lookup("$OWN_CODE$RELOCATE_RUN()V") else { return .None }
+    vm.state.locals_buf[base] = args[0u64]
+    .Some(exec_frame(mut vm, class_id, own, sp, base)?)
+}
+
+/// What a class does, whatever compiled it: its constants and each method's instructions.
+/// @derived JVMS §4
+priv fn says(class: LoadedClass, mut all: std.hash.Blake3) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("${class.name} ${class.super_name}\n")
+    for entry in class.cp_resolved.view_of() {
+        match entry {
+            .Int { v } => text.push_str("i$v\n")
+            .Long { v } => text.push_str("l$v\n")
+            .StringLit { text: said } => text.push_str("s$said\n")
+            .ClassRef { name } => text.push_str("c$name\n")
+            .MethodTypeLit { desc } => text.push_str("t$desc\n")
+            .MethodHandleLit { owner, name, desc, .. } => text.push_str("h$owner.$name$desc\n")
+            .MemberRef { owner, name, descriptor, .. } => text.push_str("m$owner.$name$descriptor\n")
+            .InvokeDynamic { name, descriptor, .. } => text.push_str("d$name$descriptor\n")
+            _ => text.push_str("-\n")
+        }
+    }
+    for m in class.methods.view_of() {
+        if m.access_flags & ACC_NATIVE != 0u16 { continue }
+        text.push_str("${m.name}${m.descriptor}\n")
+        text.push_bytes(m.bytecode.view_of())
+    }
+    all.update(text.view_of())
+}
+
+/// Whether the library beside class `class_id` is the release this stands in for.
+/// @derived none
+priv fn known_relocator(mut vm: Vm, class_id: u32) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let all = std.hash.Blake3.new()
+    says(vm.classes.view_of()[class_id.to_u64()], mut all)
+    let loader = defining_loader(vm.state, class_id)
+    for part in ["JarRelocatorTask", "RelocatingRemapper", "Relocation", "RelocatingClassVisitor", "ServicesResourceTransformer"] {
+        let whole = "me/lucko/jarrelocator/$part"
+        let .Some(cid) = (if loader == 0u32 { vm.try_ensure_app_class(whole)? } else { load_through(mut vm, loader, whole)? }) else { return false }
+        says(vm.classes.view_of()[cid.to_u64()], mut all)
+    }
+    bytes32_to_hex(all.finish(), 32u64) == KNOWN_RELOCATOR
+}
+
+/// The path of a `java.io.File`, when it is a whole one.
+/// @derived java/io/File.getPath
+priv fn whole_path(vm: Vm, file: u32) -> Option<str> fails { JvmError } {
+    let path = ref_field(vm, file, "path")
+    if path == 0u32 { return .None }
+    let text = heap_read_string(vm.state.heap, path)?
+    if text.starts_with("/") { .Some(text) } else { .None }
+}
+
+/// Makes the jar `relocator` is for. False: nothing has been done and the library is to do it.
+/// @derived me/lucko/jarrelocator/JarRelocator.run
+priv fn move_jar(mut vm: Vm, class_id: u32, relocator: u32, sp: u64, base: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let used = instance_slot(vm, ref_field(vm, relocator, "used"), "value")
+    let .Some(flag) = used else { return false }
+    if number_field(vm, ref_field(vm, relocator, "used"), "value") != 0i32 { return false }
+    let .Some(input) = whole_path(vm, ref_field(vm, relocator, "input"))? else { return false }
+    let .Some(output) = whole_path(vm, ref_field(vm, relocator, "output"))? else { return false }
+    let rules = ref_field(vm, ref_field(vm, relocator, "remapper"), "rules")
+    if rules == 0u32 { return false }
+    let .Some(.Ref { id: listed }) = invoke_receiver_dispatch(mut vm, "toArray", "()[Ljava/lang/Object;", [.Ref { id: rules }], sp, base)? else { return false }
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[listed.to_u64() - 1u64] else { return false }
+    let moves: Vec<PackageMove> = []
+    for k in 0u64..vm.state.heap.ref_arrays.view_of()[idx.to_u64()].len() {
+        let rule = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()[k]
+        if rule == 0u32 || ref_field(vm, rule, "includes") != 0u32 || ref_field(vm, rule, "excludes") != 0u32 { return false }
+        let from = heap_read_string(vm.state.heap, ref_field(vm, rule, "pattern"))?
+        let to = heap_read_string(vm.state.heap, ref_field(vm, rule, "relocatedPattern"))?
+        let .Some(one) = PackageMove.of(from, to) else { return false }
+        moves.push(move one)
+    }
+    if !known_relocator(mut vm, class_id)? { return false }
+    let .Ok(raw) = try std.sys.Fs.read(input) else { return false }
+    let .Some(made) = moved_jar(raw.view_of(), moves.view_of(), (AotBridgeC.green_wall_ns() / 1_000_000_000i64).to_u32()) else { return false }
+    if (try std.sys.Fs.write(output, made)) is .Err(_) { return false }
+    vm.state.heap.set_field(flag.0, flag.1, jval_int(1i32))
+    true
+}
+
+/// Where what an entry of the new jar holds comes from.
+priv enum MovedFrom {
+    /// Nothing: a folder.
+    Folder
+    /// The class in this entry of the old jar, moved.
+    Class { entry: u64 }
+    /// This entry of the old jar as it is.
+    Same { entry: u64 }
+    Text { bytes: Vec<u8> }
+}
+
+priv struct MovedEntry {
+    name: Vec<u8>
+    from: MovedFrom
+}
+
+/// An entry's data as the jar holds it.
+priv struct PackedEntry {
+    method: u16
+    crc32: u32
+    plain: u64
+    /// MS-DOS time and date; 0 for now.
+    time: u32
+    data: Vec<u8>
+}
+
+/// Whether a jar signs with this file.
+/// @derived me/lucko/jarrelocator/JarRelocatorTask.SIGNATURE_FILE_PATTERN, sun/security/util/SignatureFileVerifier.isBlockOrSF
+priv fn is_signature(name: str) -> bool {
+    if !name.starts_with("META-INF/") { return false }
+    let upper = std.text.ascii_upper_str(name)
+    upper.ends_with(".SF") || upper.ends_with(".RSA") || upper.ends_with(".DSA") || upper.ends_with(".EC") || upper.starts_with("META-INF/SIG-")
+}
+
+/// The jar `raw` with its packages moved, entry for entry as the library writes it. `.None` when it is out of the ordinary.
+/// @derived me/lucko/jarrelocator/JarRelocatorTask.processEntries
+pub fn moved_jar(raw: [u8], moves: [PackageMove], now: u32) -> Option<Vec<u8>> {
+    let .Ok(dir) = try scan_zip_central_dir(raw) else { return .None }
+    if dir.0 { return .None }
+    let entries = dir.1.view_of()
+    let out: Vec<MovedEntry> = []
+    // What is in the new jar, a folder without its `/`.
+    let resources: Set<str> = Set.new()
+    let services: Map<str, Vec<str>> = Map.new()
+    for i in 0u64..entries.len() {
+        let name = entries[i].path.clone()
+        if is_signature(name) { return .None }
+        if name == "META-INF/INDEX.LIST" || name.ends_with("/") { continue }
+        let raw_name = std.bytes.of_str(name)
+        let .Ok(moved) = try std.text.from_utf8(moved_name(raw_name.view_of(), moves)) else { return .None }
+        add_folders(moved, mut resources, mut out)
+        if name.ends_with(".class") {
+            let dot: u64 = name.find(".") catch { NotFound => return .None }
+            let class = moved_name(raw_name.view_of()[0u64..dot], moves)
+            add_bytes(mut class, std.bytes.of_str(".class").view_of())
+            out.push(MovedEntry { name: move class, from: .Class { entry: i } })
+        } else if name == "META-INF/MANIFEST.MF" {
+            let .Ok(held) = try extract_zip_entry(raw, entries[i], false) else { return .None }
+            let .Some(bytes) = unsigned_manifest(held.view_of()) else { return .None }
+            out.push(MovedEntry { name: std.bytes.of_str(name), from: .Text { bytes: move bytes } })
+            resources.insert(name.clone())
+        } else if !resources.contains(moved) {
+            if moved.starts_with(SERVICES) {
+                let .Ok(held) = try extract_zip_entry(raw, entries[i], false) else { return .None }
+                let .Ok(text) = try std.text.from_utf8(held) else { return .None }
+                let asked: str = moved[SERVICES.len()..moved.len()].clone()
+                let service: str = "$SERVICES${moved_service(asked, moves)}"
+                let lines = services.lookup(service) ?? []
+                for line in text.replace("\r", "|").replace("\n", "|").split("|").view_of() {
+                    if line.is_empty() { continue }
+                    let provider = moved_service(line, moves)
+                    if !lines.contains(provider) { lines.push(provider) }
+                }
+                services.insert(service, move lines)
+                continue
+            }
+            out.push(MovedEntry { name: std.bytes.of_str(moved), from: .Same { entry: i } })
+            resources.insert(moved.clone())
+        }
+    }
+    services.for_each { service, lines =>
+        if !lines.is_empty() {
+            let text = std.bytes.Bytes.new()
+            for line in lines.view_of() { text.push_str("$line\n") }
+            out.push(MovedEntry { name: std.bytes.of_str(service), from: .Text { bytes: std.bytes.Bytes.into_vec(move text) } })
+        }
+    }
+    // The library fails on an entry twice.
+    let names: Set<Vec<u8>> = Set.new()
+    for e in out.view_of() { if !names.insert(e.name.clone()) { return .None } }
+    if out.len() == 0u64 || out.len() >= 65535u64 { return .None }
+    let packed: Vec<Option<PackedEntry>> = Vec.with_capacity(out.len())
+    for e in out.view_of() { packed.push(pack_entry(raw, entries, e, moves)) }
+    written_jar(out.view_of(), packed.view_of(), now)
+}
+
+priv const SERVICES: str = "META-INF/services/"
+
+/// @derived me/lucko/jarrelocator/ServicesResourceTransformer.relocateIfPossible
+priv fn moved_service(line: str, moves: [PackageMove]) -> str {
+    let text = std.bytes.of_str(line)
+    let body = text.view_of()
+    for b in body { if b == '/' { return line.clone() } }
+    for one in moves {
+        let old = one.from.view_of()
+        let start = if dotted_at(body, 0u64, old) { 0u64 } else if body.len() != 0u64 && body[0u64] == '.' && dotted_at(body, 1u64, old) { 1u64 } else { continue }
+        let moved = put_moved(body, (0u64, 0u64), body, start, old.len(), one.dotted_to.view_of(), body.len())
+        return std.text.from_utf8(moved) catch { std.Malformed { .. } => line.clone() }
+    }
+    line.clone()
+}
+
+/// The folders `name` lies in that the jar has not yet, the outermost first.
+/// @derived me/lucko/jarrelocator/JarRelocatorTask.processDirectory
+priv fn add_folders(name: str, mut resources: Set<str>, mut out: Vec<MovedEntry>) {
+    for i in 0u64..name.len() {
+        if name.byte(i) != '/' { continue }
+        let folder = name[0u64..i].clone()
+        if resources.contains(folder) { continue }
+        out.push(MovedEntry { name: std.bytes.of_str("$folder/"), from: .Folder })
+        resources.insert(move folder)
+    }
+}
+
+/// @derived java/util/zip/ZipOutputStream.putNextEntry
+priv fn pack_entry(raw: [u8], entries: [ZipEntryRef], entry: MovedEntry, moves: [PackageMove]) -> Option<PackedEntry> {
+    match entry.from {
+        .Folder => .Some(PackedEntry { method: 0u16, crc32: 0u32, plain: 0u64, time: 0u32, data: [] })
+        .Text { bytes } => .Some(stored(bytes.clone()))
+        .Class { entry: at } => {
+            let .Ok(code) = try extract_zip_entry(raw, entries[at], false) else { return .None }
+            let path = std.bytes.of_str(entries[at].path)
+            let cut = last_of(path.view_of(), '/')
+            let .Some(moved) = moved_class_file(code.view_of(), path.view_of()[0u64..(if cut == std.u64.MAX { 0u64 } else { cut + 1u64 })], moves) else { return .None }
+            .Some(stored(moved))
+        }
+        .Same { entry: at } => {
+            let e = entries[at]
+            let head = e.lfh_off
+            if head + 30u64 > raw.len() || (e.method != 0u16 && e.method != 8u16) { return .None }
+            let from = head + 30u64 + jz_u16_le(raw, head + 26u64).to_u64() + jz_u16_le(raw, head + 28u64).to_u64()
+            if from + e.comp_size > raw.len() { return .None }
+            let data: Vec<u8> = Vec.with_capacity(e.comp_size)
+            add_bytes(mut data, raw[from..from + e.comp_size])
+            .Some(PackedEntry { method: e.method, crc32: e.crc32, plain: e.plain_size, time: jz_u32_le(raw, head + 10u64), data: move data })
+        }
+    }
+}
+
+/// A new entry, held as it is: the server reads the jar back at once, so packing it would only be undone.
+/// @derived java/util/zip/ZipOutputStream.STORED
+priv fn stored(move plain: Vec<u8>) -> PackedEntry {
+    PackedEntry { method: 0u16, crc32: std.hash.crc32(plain.view_of()), plain: plain.len(), time: 0u32, data: move plain }
+}
+
+/// @derived java/util/zip/ZipOutputStream.writeLOC, writeCEN, writeEND
+priv fn written_jar(names: [MovedEntry], packed: [Option<PackedEntry>], now: u32) -> Option<Vec<u8>> {
+    let size: u64 = 0u64
+    for p in packed {
+        let .Some(e) = p else { return .None }
+        size += e.data.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(size + names.len() * 200u64)
+    let directory = std.bytes.Bytes.with_capacity(names.len() * 100u64)
+    for i in 0u64..names.len() {
+        let .Some(e) = packed[i] else { return .None }
+        let name = names[i].name.view_of()
+        let at = out.len()
+        if at + e.data.len() > 0xf0000000u64 { return .None }
+        // What has no time of its own is from now: in MS-DOS time a day in 1980, and exactly beside it.
+        let extra = std.bytes.Bytes.new()
+        // A jar's first entry says it is one.
+        if i == 0u64 {
+            extra.push_u16_le(0xcafeu16)
+            extra.push_u16_le(0u16)
+        }
+        if e.time == 0u32 {
+            extra.push_u16_le(0x5455u16)
+            extra.push_u16_le(5u16)
+            extra.push_byte(1u8)
+            extra.push_u32_le(now)
+        }
+        for central in [false, true] {
+            let to = if central { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(30u64 + name.len() + extra.len()) }
+            to.push_u32_le(if central { 0x02014b50u32 } else { 0x04034b50u32 })
+            if central { to.push_u16_le(20u16) }
+            to.push_u16_le(20u16)
+            to.push_u16_le(0x0800u16)
+            to.push_u16_le(e.method)
+            to.push_u32_le(if e.time == 0u32 { 0x00210000u32 } else { e.time })
+            to.push_u32_le(e.crc32)
+            to.push_u32_le(e.data.len().to_u32())
+            to.push_u32_le(e.plain.to_u32())
+            to.push_u16_le(name.len().to_u16())
+            to.push_u16_le(extra.len().to_u16())
+            if central {
+                // No comment, first disk, no attributes.
+                for _ in 0u64..5u64 { to.push_u16_le(0u16) }
+                to.push_u32_le(at.to_u32())
+            }
+            to.push_bytes(name)
+            to.push_bytes(extra.view_of())
+            if central { directory.push_bytes(to.view_of()) } else { out.push_bytes(to.view_of()) }
+        }
+        out.push_bytes(e.data.view_of())
+    }
+    let start = out.len()
+    out.push_bytes(directory.view_of())
+    out.push_u32_le(0x06054b50u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(names.len().to_u16())
+    out.push_u16_le(names.len().to_u16())
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0u16)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// One part of a manifest: its headers in order, a later one of the same name in the place of the first.
+priv struct ManifestPart {
+    name: str
+    headers: Vec<(str, str)>
+}
+
+/// @derived java/util/jar/Attributes.putValue
+priv fn ManifestPart.put(mut part: ManifestPart, key: str, value: str) {
+    let folded = std.text.ascii_lower_str(key)
+    for i in 0u64..part.headers.len() {
+        if std.text.ascii_lower_str(part.headers.view_of()[i].0) == folded {
+            let held = part.headers.view_of()[i].0.clone()
+            part.headers[i] = (move held, value.clone())
+            return
+        }
+    }
+    part.headers.push((key.clone(), value.clone()))
+}
+
+/// A manifest as Java writes it after reading it, without the digests of its files.
+/// @derived me/lucko/jarrelocator/JarRelocatorTask.processManifest; java/util/jar/Manifest.read, write
+priv fn unsigned_manifest(held: [u8]) -> Option<Vec<u8>> {
+    let .Ok(text) = try std.text.from_utf8_slice(held) else { return .None }
+    let parts: Vec<ManifestPart> = [ManifestPart { name: "", headers: [] }]
+    let lines: Vec<str> = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n").view_of() {
+        if line.starts_with(" ") {
+            if lines.is_empty() || lines.view_of()[lines.len() - 1u64].is_empty() { return .None }
+            let last = lines.len() - 1u64
+            lines[last] = "${lines.view_of()[last]}${line[1u64..line.len()]}"
+        } else { lines.push(line.clone()) }
+    }
+    let part = 0u64
+    let fresh = false
+    for line in lines.view_of() {
+        if line.is_empty() {
+            fresh = true
+            continue
+        }
+        let cut: u64 = line.find(": ") catch { NotFound => return .None }
+        let key = line[0u64..cut].clone()
+        let value = line[cut + 2u64..line.len()].clone()
+        if fresh {
+            if std.text.ascii_lower_str(key) != "name" { return .None }
+            fresh = false
+            part = for i in 1u64..parts.len() { if parts.view_of()[i].name == value { break i } } else {
+                parts.push(ManifestPart { name: value.clone(), headers: [] })
+                parts.len() - 1u64
+            }
+            continue
+        }
+        if part != 0u64 && key.ends_with("-Digest") { continue }
+        parts[part].put(key, value)
+    }
+    let out = std.bytes.Bytes.new()
+    let version = ""
+    for name in ["Manifest-Version", "Signature-Version"] {
+        if !version.is_empty() { continue }
+        for h in parts.view_of()[0u64].headers.view_of() {
+            if std.text.ascii_lower_str(h.0) == std.text.ascii_lower_str(name) {
+                version = name.clone()
+                put_header(mut out, name, h.1)
+            }
+        }
+    }
+    if !version.is_empty() {
+        for h in parts.view_of()[0u64].headers.view_of() { if std.text.ascii_lower_str(h.0) != std.text.ascii_lower_str(version) { put_header(mut out, h.0, h.1) } }
+    }
+    out.push_str("\r\n")
+    for i in 1u64..parts.len() {
+        put_header(mut out, "Name", parts.view_of()[i].name)
+        for h in parts.view_of()[i].headers.view_of() { put_header(mut out, h.0, h.1) }
+        out.push_str("\r\n")
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// A header, 72 bytes to a line.
+/// @derived java/util/jar/Manifest.println72
+priv fn put_header(mut out: std.bytes.Bytes, key: str, value: str) {
+    let line = std.bytes.of_str("$key: $value")
+    for i in 0u64..line.len() {
+        if i != 0u64 && i % 71u64 == 1u64 && i != 1u64 { out.push_str("\r\n ") }
+        out.push_byte(line.view_of()[i])
+    }
+    out.push_str("\r\n")
+}

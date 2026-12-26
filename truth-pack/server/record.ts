@@ -196,11 +196,27 @@ function blowAfter(all: Line[], from: number, end: number): number {
   throw new Error(`no blow between line ${from} and ${end} ms`);
 }
 
+/** The varints a packet's hex holds, up to one cut short. */
+function varints(hex: string): number[] {
+  const out: number[] = [];
+  let value = 0, shift = 0;
+  for (const byte of Buffer.from(hex, "hex")) {
+    value |= (byte & 127) << shift;
+    shift += 7;
+    if (byte < 128) { out.push(value); value = shift = 0; }
+  }
+  return out;
+}
+
+/** Whether the client did this of its own accord: a command, or a packet that is not a keep-alive nor says that chunks came or that it was put somewhere. */
+const IDLE = /^(18|08|00)/;
+const isAct = (l: Line) => l.kind === "R" || (l.kind === "C" && !IDLE.test(l.rest));
+
 /** What the replayed client needs: its own packets, the commands, the ids stock dealt out, where it waited for a blow
  * (`F` from when one counted, `B <how long before>` where it saw its potion burst and acted on that,
  * `G <food>` where it saw its food bar fall and acted on that, `W <the check that ended the wait> <the longest it would have waited>
- * <how long after the blow that check came>`), and how long it stayed to watch at the end. `X` is the second client leaving. */
-function input(all: Line[]): string {
+ * <how long after the blow that check came>`, `V <entity>` where it saw that entity go and acted on that), and how long it stayed to watch at the end. `X` is the second client leaving. */
+function input(all: Line[], takes: Line[][]): string {
   const configured = { S: false, Z: false };
   // Where the client only waited to arrive in a world, or to hear that the night was over: a second and more without an act, and its
   // check as soon as it was so.
@@ -215,12 +231,27 @@ function input(all: Line[]): string {
   for (const [n, r, what] of [...[...respawns.entries()].map(([n, r]) => [n, r, ""] as const), ...[...mornings.entries()].map(([n, r]) => [n, r, " morning"] as const)]) {
     const before = all.slice(0, all.indexOf(r)), last = before.findLast((l) => l.kind === "C" || l.kind === "R")!;
     // Neither a keep-alive nor saying that chunks came is an act, nor the two packets that say it was put somewhere.
-    const act = before.findLast((l, i) => l.kind === "R" || (l.kind === "C" && !/^(18|08|00)/.test(l.rest) && !before.slice(0, i).findLast((x) => x.kind === "C")?.rest.startsWith("00")))!, check = all.slice(before.length).find((l) => l.kind === "K");
+    const act = before.findLast((l, i) => l.kind === "R" || (l.kind === "C" && !IDLE.test(l.rest) && !before.slice(0, i).findLast((x) => x.kind === "C")?.rest.startsWith("00")))!, check = all.slice(before.length).find((l) => l.kind === "K");
     if (r.at - act.at > 1000 && check && check.at - r.at < TICKS) waits.set(last, `${last.at} N ${r.at} ${n + 1}${what}`);
   }
+  // Where it only waited for something to be gone, and acted as soon as it was so: in every take, or what went was a passer-by.
+  const always = (check: string) => takes.every((take) => {
+    const at = take.find((l) => l.kind === "K" && l.rest === check)?.at;
+    return at !== undefined && take.some((l) => l.kind === "S" && l.rest.startsWith("42") && l.at <= at && at - l.at < TICKS);
+  });
+  const present = new Set<number>(), goes = new Map<Line, string>();
+  for (const [i, l] of all.entries()) {
+    if (l.kind !== "S") continue;
+    if (l.rest.startsWith("01")) present.add(varints(l.rest.slice(2, 12))[0]);
+    if (l.rest.startsWith("47")) present.clear();
+    if (!l.rest.startsWith("42")) continue;
+    const gone = varints(l.rest.slice(2)).slice(1).filter((id) => present.delete(id));
+    const act = all.slice(0, i).findLast(isAct), next = all.slice(i).findIndex(isAct) + i, check = all.slice(i).find((x) => x.kind === "K");
+    if (gone.length === 1 && act && next > i && l.at - act.at > 1000 && check && check.at <= all[next].at && all[next].at - l.at < TICKS && always(check.rest)) goes.set(all[next], `${all[next].at} V ${gone[0]}`);
+  }
   const played = all.flatMap((l, i) => {
-    const wait = waits.get(l);
-    return [...line(l, i), ...(wait ? [wait] : [])];
+    const wait = waits.get(l), go = goes.get(l);
+    return [...(go ? [go] : []), ...line(l, i), ...(wait ? [wait] : [])];
   });
   return [...played, `${all.at(-1)!.at + GRACE} E end`].join("\n");
   function line(l: Line, i: number): string[] {
@@ -281,7 +312,7 @@ function derive(round: string) {
       light.push(agreeLight(facts.map(lightsOf)));
       return reliable(facts.map((f) => f.filter((x) => !WHOLE.has(x.facet))), cut, (t, other) => onClockOf({ all: all[t], marks: cut[t] }, { all: all[other], marks: cut[other] }, lane));
     });
-    return { input: input(all[0]), asked, steps, roaming: roaming[s], light, ...whole };
+    return { input: input(all[0], all), asked, steps, roaming: roaming[s], light, ...whole };
   });
   const disks = takes.map((t) => JSON.parse(readFileSync(join(kept, `${t}-saved.json`), "utf8")) as Record<string, string>);
   // Kept takes may have been read before the order of attributes was known to mean nothing.
