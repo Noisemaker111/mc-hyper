@@ -105,6 +105,8 @@ pub struct MechanicalState {
     pub rng_state: u64
     /// What the mobs carry.
     pub mob_effects: Vec<MobEffect>
+    /// Mobs whose health has changed since the last tick began.
+    pub health_changed: Vec<i32>
     /// Mobs whose swirls have changed since they last ticked.
     pub swirls_due: Vec<i32>
     /// Summoned mobs made with more health than their size holds: once shown, cut to it. The
@@ -142,6 +144,7 @@ pub fn MechanicalState.new(seed: u64) -> MechanicalState {
         minecart_ticks_total: 0u64,
         rng_state: if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed },
         mob_effects: [],
+        health_changed: [],
         swirls_due: [],
         health_due: [],
         mob_exposure: [],
@@ -160,6 +163,13 @@ priv fn mech_next_u64(mut ms: MechanicalState) -> u64 {
     z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
     z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
     z ^ (z >> 31u64)
+}
+
+/// New dice for one throw, shot, blast or table: nobody can know them from who threw or when.
+///
+/// @derived net/minecraft/world/level/Level.getRandom
+pub fn world_random(mut ms: MechanicalState) -> JavaRandom {
+    JavaRandom.from_long((mech_next_u64(mut ms) >> 1u64).to_i64())
 }
 
 /// Facing delta for Piston / Dispenser / Dropper (`0=N, 1=E, 2=S, 3=W, 4=U, 5=D`).
@@ -820,10 +830,9 @@ pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost
     }
 
     // 2. Arrows, from bows and dispensers
-    // A cloud ages from the tick after its bottle broke.
-    step_clouds(mut slots, mut host)
     step_arrows(mut slots, mut host)
     step_villagers(mut slots, mut host)
+    step_clouds(mut slots, mut host)
     step_drinking(mut slots, host)
     step_effects(mut slots)
 

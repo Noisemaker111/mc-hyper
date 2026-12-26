@@ -162,6 +162,30 @@ pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
     refresh_mob(mut slots, mut host, mi)
 }
 
+/// Tells everyone the health and swirls that changed since the last tick began, before the world
+/// moves again: a blow flashes at once, and what it left is told here.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+pub fn tell_changed_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for eid in std.mem.replace(mut host.mech.health_changed, []) {
+        if host.mobs.find_index_by_id(eid) is .Some(mi) { send_mob_data(mut slots, host, mi) }
+    }
+    for eid in std.mem.replace(mut host.mech.swirls_due, []) {
+        let out = std.bytes.Bytes.with_capacity(32u64)
+        write_varint(mut out, eid)
+        write_swirls(mut out, mob_effect_list(host.mech.mob_effects.view_of(), eid).view_of())
+        out.push_byte(0xffu8)
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
+    }
+}
+
+/// Has a mob's health told when the next tick begins.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.set
+pub fn health_changed(mut mech: MechanicalState, eid: i32) {
+    if !mech.health_changed.contains(eid) { mech.health_changed.push(eid) }
+}
+
 /// Counts every mob's effects down, heals and harms on their beats, and drops the ones that run
 /// out or whose mob is gone.
 ///
@@ -176,18 +200,9 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_mob_data(mut slots, host, mi)
         }
     }
-    let due = std.mem.replace(mut host.mech.swirls_due, [])
-    for eid in due.view_of() {
-        let out = std.bytes.Bytes.with_capacity(32u64)
-        write_varint(mut out, eid)
-        write_swirls(mut out, mob_effect_list(host.mech.mob_effects.view_of(), eid).view_of())
-        out.push_byte(0xffu8)
-        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
-    }
-    let i: u64 = host.mech.mob_effects.len()
-    while i > 0u64 {
-        i -= 1u64
-        if i >= host.mech.mob_effects.len() { continue }
+    // Oldest first: a bite and a heal of the same tick leave a mob at its last point healed.
+    let i: u64 = 0
+    while i < host.mech.mob_effects.len() {
         let row: MobEffect = host.mech.mob_effects[i]
         let e: ActiveEffect = row.e
         if host.mobs.find_index_by_id(row.mob_id) is .Some(mi) {
@@ -197,7 +212,7 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if e.id == EFFECT_REGENERATION && e.ticks % std.num.max(1, 50 >> shift) == 0 && health < full {
                 let mv = host.mobs.mobs.view_of_mut()
                 mv.health[mi] = std.num.min(full, health + 1.0f32)
-                send_mob_data(mut slots, host, mi)
+                health_changed(mut host.mech, row.mob_id)
             }
             if e.id == EFFECT_POISON && e.ticks % std.num.max(1, 25 >> shift) == 0 && health > 1.0f32 {
                 hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
@@ -209,13 +224,10 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let live: Option<u64> = host.mobs.find_index_by_id(row.mob_id)
         if live is .Some(_) && e.ticks > 1 {
             host.mech.mob_effects[i] = MobEffect { mob_id: row.mob_id, e: ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks - 1 } }
+            i += 1u64
             continue
         }
-        let last: u64 = host.mech.mob_effects.len() - 1u64
-        if i != last { host.mech.mob_effects[i] = host.mech.mob_effects[last] }
-        let _gone: MobEffect = host.mech.mob_effects.pop() catch {
-            NotFound { .. } => row,
-        }
+        let _ = try host.mech.mob_effects.remove(i)
         if live is .Some(mi) { refresh_mob(mut slots, mut host, mi) }
     }
 }
