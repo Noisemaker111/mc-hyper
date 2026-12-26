@@ -164,10 +164,10 @@ function worlds(to: string): string {
   return dir;
 }
 
-/** What the server wrote, `S <tick> <hex>`, as trace lines. */
+/** What the server wrote, `S <milliseconds> <hex>`, as trace lines. */
 const answered = (text: string) => lines(text.split("\n").filter(Boolean).map((l) => {
   const a = l.indexOf(" "), b = l.indexOf(" ", a + 1);
-  return `${Number(b < 0 ? l.slice(a + 1) : l.slice(a + 1, b)) * 50} ${l.slice(0, a)} ${b < 0 ? "" : l.slice(b + 1)}`;
+  return `${b < 0 ? l.slice(a + 1) : l.slice(a + 1, b)} ${l.slice(0, a)} ${b < 0 ? "" : l.slice(b + 1)}`;
 }).join("\n"));
 
 async function play(round: string, binary: string, stock: string, from: string, names: Names, shown: number): Promise<Result[]> {

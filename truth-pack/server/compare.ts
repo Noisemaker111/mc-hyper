@@ -192,13 +192,26 @@ export function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, othe
   });
 }
 
-/** What two recordings of one script both show: another release's player, and 1.21.1's. */
-export function both(own: Expected[], other: Expected[]): Expected[] {
+/** The sound of reaching every fifth level, told only by the level. */
+const LEVELS = "sound entity.player.levelup";
+/** What two recordings of one script both show: another release's player, and 1.21.1's. The player's own acts are replayed with
+ * 1.21.1's commands, so a thing may happen as often as in either, or between. `asked` are the steps played as recorded; what another step built in 1.21.1's still stands when the next begins. */
+export function both(own: Expected[], other: Expected[], asked: Set<string>): Expected[] {
+  let left: string[] = [];
   return own.map((step) => {
+    const before = left;
     const twin = other.find((o) => o.name === step.name), theirs = new Set((twin?.must ?? []).map((m) => m[1] + "\0" + m[2]));
-    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2]));
-    const may = new Set([...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);
-    return { ...step, must, may: [...may].sort() };
+    left = asked.has(step.name) ? [] : [...before, ...[...(twin?.must ?? []).map((m) => m[1]), ...(twin?.may ?? [])].filter((k) => k.startsWith("block "))];
+    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2])).filter((m, i, all) => m[2] !== null || all.findIndex((x) => x[1] === m[1] && x[2] === null) === i).flatMap((m): Demand[] => {
+      if (m[2] !== null) return [m];
+      const of = (s: Expected) => s.must.filter((x) => x[1] === m[1] && x[2] === null), mine = of(step), twins = of(twin!);
+      const sum = (d: Demand[], i: 5 | 6) => d.reduce((n, x) => n + (x[i] ?? 1), 0), least = [mine, twins].map((d) => sum(d, 5)), most = [mine, twins].map((d) => sum(d, 6));
+      if (least[0] === least[1] && most[0] === most[1]) return mine;
+      return [[m[0], m[1], null, Math.min(...mine.map((x) => x[3])), Math.max(...mine.map((x) => x[4])), Math.min(...least), Math.max(...most)]];
+    });
+    const may = new Set([...before, ...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);
+    if (may.has("experience")) may.add(LEVELS);
+    return { ...step, must: may.has("experience") ? must.filter((m) => m[1] !== LEVELS) : must, may: [...may].sort() };
   });
 }
 
