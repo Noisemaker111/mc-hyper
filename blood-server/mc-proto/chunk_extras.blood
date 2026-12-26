@@ -22,11 +22,28 @@ priv fn client_sees(type_id: u8, key: str) -> bool {
     key != "id" && key != "x" && key != "y" && key != "z" && key != "keepPacked" && key != "SpawnPotentials"
 }
 
+/// `DataVersion` of 1.21.4.
+priv const LAST_BARE_BANNER: i32 = 4189
+
 /// What a block entity of this type tells clients before anybody has touched it; none for one that
 /// tells them nothing.
 ///
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdatePacket
-priv fn untouched_tag(type_id: u8) -> Option<anvil.NbtCompound> {
+priv fn untouched_tag(type_id: u8, release: i32 = 3955) -> Option<anvil.NbtCompound> {
+    // Kinds 1.21.1 has not: a shelf shows its bare slots, a statue and a creaking heart nothing.
+    if type_id == 44u8 {
+        let tag = anvil.NbtCompound.with_capacity(2u64)
+        tag.push("Items", anvil.NbtTag.List { list: anvil.NbtList.empty(anvil.TAG_COMPOUND) })
+        tag.push("align_items_to_bottom", anvil.NbtTag.Byte { v: 0i8 })
+        return .Some(move tag)
+    }
+    if type_id == 45u8 || type_id == 46u8 { return .Some(anvil.NbtCompound.with_capacity(0u64)) }
+    // Releases after 1.21.4 also name a banner's components when it has none.
+    if type_id == 19u8 && release > LAST_BARE_BANNER {
+        let tag = anvil.NbtCompound.with_capacity(1u64)
+        tag.push("components", anvil.NbtTag.Compound { compound: anvil.NbtCompound.with_capacity(0u64) })
+        return .Some(move tag)
+    }
     let start: str = "$type_id "
     for row in BLOCK_ENTITY_TAGS_1211.split("|") {
         if !row.starts_with(start) { continue }
@@ -40,8 +57,8 @@ priv fn untouched_tag(type_id: u8) -> Option<anvil.NbtCompound> {
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
 pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
-    let .Some(type_id) = mc_world.block_entity_type_1211(peek(host, dim, pos)) else { return }
-    let .Some(tag) = untouched_tag(type_id) else { return }
+    let .Some(type_id) = mc_world.block_entity_type(peek(host, dim, pos), host.books.pack.blocks) else { return }
+    let .Some(tag) = untouched_tag(type_id, host.world_release) else { return }
     if tile_data(dim, pos, mut host) is .Some(kept) {
         for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
     }

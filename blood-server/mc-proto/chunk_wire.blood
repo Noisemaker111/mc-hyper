@@ -49,10 +49,10 @@ pub fn encode_chunk_data_packet(
 }
 
 /// Convenience helper encoding an Overworld 24-section `mc_world.Chunk` into a 1.21.1 `ChunkData` payload.
-pub fn encode_chunk_from_world(chunk: mc_world.Chunk, base_nbt: [u8]) -> Vec<u8> {
+pub fn encode_chunk_from_world(chunk: mc_world.Chunk, base_nbt: [u8], pack: mc_world.ModBlocks) -> Vec<u8> {
     let sections = chunk.encode_wire_data()
     let heights = chunk.heightmaps(mc_world.CHUNK_MIN_Y, mc_world.CHUNK_MAX_Y)
-    let cells = chunk.block_entity_cells()
+    let cells = chunk.block_entity_cells(pack)
     let live: Vec<mc_world.DiskBlockEntity> = []
     let unlit: Vec<u8> = []
     encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heights, cells.view_of(), base_nbt, live.view_of(), unlit.view_of())
@@ -99,13 +99,13 @@ pub fn encode_chunk_data_packet_16sec(
 }
 
 /// Dimension-aware `ChunkData` (`0x27`) encoder (24 sections for Overworld, 16 sections for Nether/End).
-pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8, base_nbt: [u8]) -> Vec<u8> {
+pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8, base_nbt: [u8], pack: mc_world.ModBlocks) -> Vec<u8> {
     if dim == DIM_OVERWORLD {
-        return encode_chunk_from_world(chunk, base_nbt)
+        return encode_chunk_from_world(chunk, base_nbt, pack)
     }
     let sections = chunk.encode_wire_data_range(dim_start_section_idx(dim), dim_section_count(dim))
     let heights = chunk.heightmaps(dim_min_y(dim), dim_max_y(dim))
-    let cells = chunk.block_entity_cells()
+    let cells = chunk.block_entity_cells(pack)
     let live: Vec<mc_world.DiskBlockEntity> = []
     let unlit: Vec<u8> = []
     encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heights, cells.view_of(), base_nbt, live.view_of(), unlit.view_of())

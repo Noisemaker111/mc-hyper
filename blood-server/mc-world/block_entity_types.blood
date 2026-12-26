@@ -40,7 +40,22 @@ pub fn block_entity_type_1211(state_id: u16) -> Option<u8> {
     .None
 }
 
-priv const BLOCK_ENTITY_NAMES: str = "furnace chest trapped_chest ender_chest jukebox dispenser dropper sign hanging_sign mob_spawner piston brewing_stand enchanting_table end_portal beacon skull daylight_detector hopper comparator banner structure_block end_gateway command_block shulker_box bed conduit barrel smoker blast_furnace lectern bell jigsaw campfire beehive sculk_sensor calibrated_sculk_sensor sculk_catalyst sculk_shrieker chiseled_bookshelf brushable_block decorated_pot crafter trial_spawner vault"
+priv const BLOCK_ENTITY_NAMES: str = "furnace chest trapped_chest ender_chest jukebox dispenser dropper sign hanging_sign mob_spawner piston brewing_stand enchanting_table end_portal beacon skull daylight_detector hopper comparator banner structure_block end_gateway command_block shulker_box bed conduit barrel smoker blast_furnace lectern bell jigsaw campfire beehive sculk_sensor calibrated_sculk_sensor sculk_catalyst sculk_shrieker chiseled_bookshelf brushable_block decorated_pot crafter trial_spawner vault shelf copper_golem_statue creaking_heart test_block test_instance_block"
+
+/// The same, for the blocks a folder or pack brings beyond 1.21.1's too.
+///
+/// @derived net/minecraft/world/level/block/EntityBlock.newBlockEntity
+pub fn block_entity_type(state_id: u16, pack: ModBlocks) -> Option<u8> {
+    if block_entity_type_1211(state_id) is .Some(known) { return .Some(known) }
+    if pack.blocks.is_empty() || state_id < pack.blocks[0u64].first { return .None }
+    for i in 0u64..pack.blocks.len() {
+        let first: u16 = pack.blocks[i].first
+        if state_id >= first && (state_id - first).to_u64() < pack.blocks[i].states.len() {
+            return if pack.blocks[i].entity == 255u8 { .None } else { .Some(pack.blocks[i].entity) }
+        }
+    }
+    .None
+}
 
 /// The `block_entities[].id` of a `block_entity_type` registry ID.
 ///
@@ -62,16 +77,16 @@ pub struct BlockEntityCell {
 /// Every block in the chunk that has a block entity.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.<init>
-pub fn Chunk.block_entity_cells(c: Chunk) -> Vec<BlockEntityCell> {
+pub fn Chunk.block_entity_cells(c: Chunk, pack: ModBlocks) -> Vec<BlockEntityCell> {
     let out: Vec<BlockEntityCell> = []
     let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
     for si in 0u64..c.sections.len() {
         if c.sections[si].non_air_count == 0u16 { continue }
         // A palette without a block entity rules the whole section out.
         let possible: bool = match c.sections[si].blocks.mode {
-            .SingleValue => block_entity_type_1211(c.sections[si].blocks.single_state).is_some(),
+            .SingleValue => block_entity_type(c.sections[si].blocks.single_state, pack).is_some(),
             .Indirect => for p in 0u64..c.sections[si].blocks.palette.len() {
-                if block_entity_type_1211(c.sections[si].blocks.palette[p]).is_some() { break true }
+                if block_entity_type(c.sections[si].blocks.palette[p], pack).is_some() { break true }
             } else { false },
             .Direct => true,
         }
@@ -79,7 +94,7 @@ pub fn Chunk.block_entity_cells(c: Chunk) -> Vec<BlockEntityCell> {
         c.sections[si].blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
         let base_y: i32 = c.sections[si].section_y.to_i32() * 16
         for i in 0u64..SECTION_VOLUME {
-            if block_entity_type_1211(states[i]) is .Some(type_id) {
+            if block_entity_type(states[i], pack) is .Some(type_id) {
                 out.push(BlockEntityCell {
                     x: (i & 15u64).to_u8(),
                     y: base_y + (i >> 8u32).to_i64().to_i32(),

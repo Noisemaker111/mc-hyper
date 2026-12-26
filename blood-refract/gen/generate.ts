@@ -610,6 +610,7 @@ const extras = (list: "blocksArray" | "itemsArray", own: "blocksByName" | "items
 };
 const newerBlocks = extras("blocksArray", "blocksByName"), newerItems = extras("itemsArray", "itemsByName");
 const FIRST_STATE = Math.max(...server.blocksArray.map((b: any) => b.maxStateId)) + 1;
+const NEWER_BLOCK_ENTITIES = ["shelf", "copper_golem_statue", "creaking_heart", "test_block", "test_instance_block"];
 const FIRST_ITEM = Math.max(...server.itemsArray.map((e: any) => e.id)) + 1;
 function carryBlocks(table: number[], to: string) {
   const dst = data[to];
@@ -665,7 +666,10 @@ for (const v of CLIENTS) {
     newerItems.forEach(({ entry }, i) => { const theirs = dst.itemsByName[entry.name]?.id; if (theirs !== undefined) back[theirs] = FIRST_ITEM + i; });
     table("R", back);
     table("P", nameMap(SERVER, v, "particle"));
-    table("T", nameMap(SERVER, v, "block_entity"));
+    // The kinds only newer releases have, numbered after the server's own as `block_entity_types.blood` names them.
+    const kinds = nameMap(SERVER, v, "block_entity"), own = reportNames(stocks[SERVER], "block_entity_type").length;
+    NEWER_BLOCK_ENTITIES.forEach((n, i) => (kinds[own + i] = registry(v, "block_entity").indexOf(n)));
+    table("T", kinds);
     // Before 1.19 mobs (armour stands included) have their own spawn packet.
     if (proto(v) < 759) {
       const living = (e: any) => e.name === "armor_stand" || e.name !== "evoker_fangs" && (e.category === "Hostile mobs" || e.category === "Passive mobs");
@@ -722,7 +726,7 @@ emitFile("names_767", "names_767",
   [...server.itemsArray.map((e: any) => `I ${e.id} ${e.name} ${e.displayName}`),
    ...newerItems.map(({ entry: e }, i) => `I ${FIRST_ITEM + i} ${e.name} ${e.displayName}`),
    ...server.entitiesArray.map((e: any) => `E ${e.id} ${e.name}`),
-   ...reportNames(stocks[SERVER], "block_entity_type").map((n, id) => `B ${id} ${n}`),
+   ...[...reportNames(stocks[SERVER], "block_entity_type"), ...NEWER_BLOCK_ENTITIES].map((n, id) => `B ${id} ${n}`),
    ...reportNames(stocks[SERVER], "potion").map((n, id) => `P ${id} ${n}`),
    ...server.biomesArray.map((e: any) => `O ${e.id} ${e.name}`)].join("\n"));
 
