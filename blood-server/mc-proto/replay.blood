@@ -219,8 +219,8 @@ priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
 }
 
 /// Takes what the server sent, notes what the recorded client would answer and writes every packet
-/// as `S <tick> <hex>`, or `Z` for the second client.
-priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64, lane: u64, mut out: std.bytes.Bytes) {
+/// as `S <milliseconds> <hex>`, or `Z` for the second client.
+priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, lane: u64, mut out: std.bytes.Bytes) {
     let sent = if slot.relay.mode == refract.M_PASSTHROUGH {
         std.mem.take(mut slot.conn.tx)
     } else {
@@ -260,7 +260,7 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
         }
         // A player is told of a blow its shield took by entity event 29.
         if ids.native && playing && id == S2C_ENTITY_EVENT && frame.payload.len() == 5u64 && frame.payload.view_of()[4u64] == 29u8 { replay_hurt(mut client) }
-        out.push_str(if lane == 0u64 { "S ${tick} " } else { "Z ${tick} " })
+        out.push_str(if lane == 0u64 { "S ${now} " } else { "Z ${now} " })
         let head = std.bytes.Bytes.with_capacity(4u64)
         write_varint(mut head, id)
         replay_push_hex(mut out, head.view_of())
@@ -329,6 +329,7 @@ pub fn run_replay(
             continue
         }
         let at: u64 = replay_ticks(line[0u64..first].clone())
+        let asked: u64 = replay_number(line[0u64..first].clone()).to_i64().to_u64()
         let kind: u8 = line.byte(first + 1u64)
         let rest = line[first + 3u64..line.len()].clone()
         // Time the recording spent waiting is spent ticking.
@@ -351,11 +352,13 @@ pub fn run_replay(
             for s in 0u64..slots.len() {
                 clients[s].played = played
                 if slots[s].conn.tx.len() > 0u64 { let _ = drive_connection(lib, mut slots, s, local, shared, mut host, false, mut actions) }
-                replay_drain(mut slots[s], mut clients[s], tick, s, mut out)
+                replay_drain(mut slots[s], mut clients[s], tick * 50u64, s, mut out)
                 if slots[s].conn.rx.len() > 0u64 { let _ = drive_connection(lib, mut slots, s, local, shared, mut host, true, mut actions) }
             }
         }
         if tick < end { tick = end }
+        // What is answered at once is answered after it was asked, not when the tick it was asked in began.
+        let now: u64 = if asked > tick * 50u64 { asked } else { tick * 50u64 }
         let lane: u64 = if kind == 68u8 || kind == 90u8 { 1u64 } else { 0u64 }
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
@@ -368,7 +371,7 @@ pub fn run_replay(
             replay_queue(mut slots[lane].conn, clients[lane], packet.view_of())
             let _ = drive_connection(lib, mut slots, lane, local, shared, mut host, true, mut actions)
             let _ = pack_joins_turn(mut slots, mut host)
-            for s in 0u64..slots.len() { replay_drain(mut slots[s], mut clients[s], tick, s, mut out) }
+            for s in 0u64..slots.len() { replay_drain(mut slots[s], mut clients[s], now, s, mut out) }
         } else if kind == 83u8 || kind == 90u8 { // S, Z
             let packet: Vec<u8> = replay_hex(rest)
             if packet.len() > 1u64 && (packet[0u64].to_i32() == ids.added || packet[0u64].to_i32() == ids.added_living) && replay_added(packet.view_of()[1u64..packet.len()], ids.identity) is .Some(e) {
@@ -383,11 +386,11 @@ pub fn run_replay(
             clients[lane].burst = false
         } else if kind == 82u8 { // R
             let (reply, _) = execute_admin_command(.None, rest, local, mut slots, mut host)
-            out.push_str("R ${tick} ${reply}\n")
+            out.push_str("R ${now} ${reply}\n")
             let _ = sync_player_visibility_simd(mut slots, mut host)
             for s in 0u64..slots.len() {
                 if slots[s].conn.tx.len() > 0u64 { let _ = drive_connection(lib, mut slots, s, local, shared, mut host, false, mut actions) }
-                replay_drain(mut slots[s], mut clients[s], tick, s, mut out)
+                replay_drain(mut slots[s], mut clients[s], now, s, mut out)
             }
         }
         for s in 0u64..slots.len() {

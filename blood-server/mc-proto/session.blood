@@ -88,7 +88,6 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     conn.z = host.spawn_z
     conn.game_mode = cfg.game_mode
     conn.entity_id = host.mobs.next_entity_id
-    conn.dice = JavaRandom.new(conn.entity_id)
     host.mobs.next_entity_id += 1
     // From the first moment, so no hit slips past before the join event.
     conn.damage_heard = plugin_watches_damage(host)
@@ -1355,6 +1354,11 @@ pub fn step_server_tick(
     let t0: u64 = std.perf.now_ns()
 
     for i in 0u64..slots.len() { slots[i].relay.tick() }
+    // Counted in the server's own ticks, before the world takes its own.
+    if (host.metrics.total_ticks + 1u64) % TIME_SYNC_INTERVAL_TICKS == 0u64 {
+        let tpkt = host.time_packet()
+        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
+    }
     look_at_players(mut slots)
     step_player_data(mut slots)
     step_player_feet(mut slots, host)
@@ -1380,11 +1384,6 @@ pub fn step_server_tick(
     step_lids(mut slots, mut host)
     tell_edge_light(mut slots, mut host)
     if host.ticking { pack_tick(mut slots, mut host) } else { send_world_notes(mut slots, mut host) }
-
-    if (host.world_age.to_u64() % TIME_SYNC_INTERVAL_TICKS) == 0u64 {
-        let tpkt = host.time_packet()
-        broadcast_to_all_play(mut slots, S2C_SET_TIME, tpkt.view_of())
-    }
 
     if send_keepalive {
         let ka_id: i64 = PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64
