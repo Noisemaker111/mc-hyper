@@ -866,6 +866,17 @@ priv fn dispatcher_change(
         rc = AotBridgeC.posix_chown(path.view_of(), -1i32, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, if name == "chown0" { 1i32 } else { 0i32 })
     } else if name == "fchown" || name == "fchown0" {
         rc = AotBridgeC.posix_chown([], jval_as_int(args[0u64])?, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, 1i32)
+    } else if name == "flistxattr" || name == "fgetxattr0" || name == "fsetxattr0" || name == "fremovexattr0" {
+        let fd = jval_as_int(args[0u64])?
+        let first = std.i64.cast_unsigned(jval_as_long(args[1u64])?)
+        if name == "fremovexattr0" {
+            rc = AotBridgeC.posix_xattr(fd, 3i32, first, 0u64, 0u64)
+        } else if name == "flistxattr" {
+            rc = AotBridgeC.posix_xattr(fd, 0i32, 0u64, first, jval_as_int(args[2u64])?.to_u64())
+        } else {
+            rc = AotBridgeC.posix_xattr(fd, if name == "fgetxattr0" { 1i32 } else { 2i32 }, first, std.i64.cast_unsigned(jval_as_long(args[2u64])?), jval_as_int(args[3u64])?.to_u64())
+        }
+        if rc >= 0i64 && (name == "flistxattr" || name == "fgetxattr0") { return done(mut state, jval_int(rc.to_i32())) }
     } else if name == "utimes0" || name == "lutimes0" {
         let path = address_path(state, jval_as_long(args[0u64])?)
         rc = AotBridgeC.posix_utimes(path.view_of(), -1i32, jval_as_long(args[1u64])? * 1000i64, jval_as_long(args[2u64])? * 1000i64, if name == "utimes0" { 1i32 } else { 0i32 })
