@@ -11,6 +11,38 @@ priv fn small(text: str) -> u64 {
     }
 }
 
+/// The releases that renamed the chain `iron_chain` (1.21.9), and that turned a standing sign, a hanging sign and
+/// a banner to face south by default (26.1).
+const CHAIN_RENAMED_SINCE: i32 = 4554
+const TURNED_SOUTH_SINCE: i32 = 4786
+
+/// A block as `/setblock` or `/fill` writes it, with the turn its release gives it when the words name none. The
+/// blocks registered beside the game's own stand as the newest release does, so an older folder says its turn too.
+///
+/// @derived net/minecraft/world/level/block/StandingSignBlock.<init>
+priv fn turned(spec: str, release: i32) -> str {
+    let data_at: u64 = spec.find("{") catch { NotFound => spec.len() }
+    let props_at: u64 = spec[0u64..data_at].find("[") catch { NotFound => data_at }
+    let name: str = spec[0u64..props_at].clone()
+    let turns: bool = (name.ends_with("_sign") || name.ends_with("_banner")) && !(name.contains("wall_"))
+    if !turns || spec[0u64..data_at].contains("rotation=") { return spec.clone() }
+    let turn: str = if release >= TURNED_SOUTH_SINCE { "8" } else { "0" }
+    let others: str = if props_at < data_at { ",${spec[props_at + 1u64..data_at]}" } else { "]" }
+    "$name[rotation=$turn$others${spec[data_at..spec.len()]}"
+}
+
+/// A command for a folder of a release newer than 1.21.1, in 1.21.1's words.
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+pub fn newer_command(release: i32, mut words: Vec<str>) {
+    if release <= DROP_IN_DATA_VERSION { return }
+    let block_at: u64 = if words[0u64] == "setblock" { 4u64 } else if words[0u64] == "fill" { 7u64 } else { words.len() }
+    if block_at < words.len() { words[block_at] = turned(words[block_at].clone(), release) }
+    if release >= CHAIN_RENAMED_SINCE {
+        for i in 0..words.len() { words[i] = words[i].replace("iron_chain", "chain") }
+    }
+}
+
 /// Every state's properties, the last one changing fastest.
 ///
 /// @derived net/minecraft/world/level/block/state/StateDefinition.<init>

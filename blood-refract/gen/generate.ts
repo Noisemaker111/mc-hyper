@@ -158,6 +158,8 @@ function nameMetadataTypes(v: string, protocol: any) {
 function correctComponents(v: string, protocol: any) {
   const layer = protocol.types.BannerPatternLayer?.[1].find((f: any) => f.name === "pattern");
   if (layer?.type === "ItemSoundHolder") layer.type = ["registryEntryHolder", { baseName: "patternId", otherwise: { name: "data", type: "BannerPattern" } }];
+  // minecraft-data gives 1.21.3 the lists `custom_model_data` became in 1.21.4.
+  if (v === "1.21.3") protocol.types.SlotComponent[1].find((f: any) => f.name === "data").type[1].fields.custom_model_data = "varint";
   if (data[v].version.version >= 768) return;
   const potion = protocol.types.SlotComponent?.[1].find((f: any) => f.name === "data")?.type[1].fields.potion_contents;
   if (potion) potion[1] = potion[1].filter((f: any) => f.name !== "customName");
@@ -530,12 +532,13 @@ function customItems(to: string) {
   const path = nameMap(SERVER, to, "item");
   const theirs = registry(to, "item");
   const out: { id: number; name: string; display: string; base: string; cmd: number; block: boolean }[] = [];
-  for (const e of src.itemsArray) {
-    if (path[e.id] >= 0) continue;
+  const newer = newerItems.map(({ entry }, i) => ({ ...entry, id: FIRST_ITEM + i, newer: true }));
+  for (const e of [...src.itemsArray, ...newer]) {
+    if (e.newer ? dst.itemsByName[e.name] : path[e.id] >= 0) continue;
     // A single ordinary stackable carrier. Its model overrides distinguish every missing item.
     const base = "paper";
     if (theirs.indexOf(base) !== dst.itemsByName[base].id) throw new Error(`${to}: carrier item ids disagree`);
-    out.push({ id: e.id, name: e.name, display: e.displayName, base, cmd: 7300 + out.length, block: !!src.blocksByName[e.name] });
+    out.push({ id: e.id, name: e.name, display: e.displayName, base, cmd: 7300 + out.length, block: !!src.blocksByName[e.name] || newerBlocks.some((b) => b.entry.name === e.name) });
   }
   return out;
 }
@@ -653,7 +656,7 @@ for (const v of CLIENTS) {
     const custom = customItems(v);
     const items = nameMap(SERVER, v, "item");
     for (const c of custom) items[c.id] = dst.itemsByName[c.base].id;
-    newerItems.forEach(({ entry }, i) => (items[FIRST_ITEM + i] = dst.itemsByName[entry.name]?.id ?? -1));
+    newerItems.forEach(({ entry }, i) => (items[FIRST_ITEM + i] = dst.itemsByName[entry.name]?.id ?? items[FIRST_ITEM + i]));
     table("I", items);
     for (const c of custom) lines.push(`C ${c.id} ${c.name} ${dst.itemsByName[c.base].id} ${c.cmd} ${c.block ? 1 : 0} ${c.display}`);
     table("E", entityMap(v));
@@ -717,6 +720,7 @@ for (const v of CLIENTS) {
 // Server-side names, for resource-pack and window titles.
 emitFile("names_767", "names_767",
   [...server.itemsArray.map((e: any) => `I ${e.id} ${e.name} ${e.displayName}`),
+   ...newerItems.map(({ entry: e }, i) => `I ${FIRST_ITEM + i} ${e.name} ${e.displayName}`),
    ...server.entitiesArray.map((e: any) => `E ${e.id} ${e.name}`),
    ...reportNames(stocks[SERVER], "block_entity_type").map((n, id) => `B ${id} ${n}`),
    ...reportNames(stocks[SERVER], "potion").map((n, id) => `P ${id} ${n}`),
