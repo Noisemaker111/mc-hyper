@@ -267,3 +267,111 @@ test "in_plane: every box agrees with a look at each block" {
         assert(n == want)
     }
 }
+
+priv fn sixteenth(v: f64) -> i32 { (v / 16.0).floor().to_i32() }
+
+test "near_boxes: the same rows as a look at every one, sections in the packed order, across zero" {
+    let keys: Vec<i64> = []
+    let firsts: Vec<i32> = []
+    for i in 0u64..1024u64 { keys.push(0); firsts.push(0) }
+    let heads: Vec<i32> = []
+    let boxes: Vec<f64> = []
+    let kinds: Vec<i32> = []
+    let order: Vec<i64> = []
+    let nan = 0.0 / 0.0
+    let seed: u64 = 88172645463325252
+    let block: i32 = 0
+    // the packed order within an x: z 0, 1, -2, -1, and in each y 0, 1, -2, -1
+    let turn: Vec<i64> = [0, 1, -2, -1]
+    for x in -2i64..2i64 { for zi in 0u64..4u64 { for yi in 0u64..4u64 {
+        let y = turn[yi]
+        let z = turn[zi]
+        let key: i64 = ((x & 4194303) << 42) | ((z & 4194303) << 20) | (y & 1048575)
+        let s: u64 = near_slot(keys, firsts, key).to_u64()
+        keys[s] = key
+        firsts[s] = block + 1
+        let open: i32 = if (x + y + z) % 5 == 0 { 0 } else { 1 }
+        for part in 0i32..2i32 {
+            heads.push(if part == 0 { block + 1 } else { -1 })
+            heads.push(open)
+            let low: Vec<f64> = []
+            for r in 0u64..16u64 {
+                for c in 0u64..3u64 {
+                    seed = seed ^ (seed << 13)
+                    seed = seed ^ (seed >> 7)
+                    seed = seed ^ (seed << 17)
+                    let from: i64 = if c == 0 { x } else { if c == 1 { y } else { z } }
+                    let v: f64 = from.to_f64() * 16.0 + (seed % 1600).to_f64() / 100.0
+                    if r % 7 == 3 && c == 0 { v = nan }
+                    low.push(v)
+                }
+                kinds.push((seed % 70).to_i32())
+                order.push(open.to_i64())
+            }
+            for c in 0u64..6u64 { for r in 0u64..16u64 {
+                let size: f64 = if c < 3 { 0.0 } else { 0.9 }
+                boxes.push(low[r * 3 + c % 3] + size)
+            } }
+            block += 1
+        }
+    } } }
+    let out: Vec<i32> = []
+    for i in 0u64..order.len() { out.push(0) }
+    let want: Vec<u64> = [0x5555555555555555u64, 0x15u64]
+    let none: Vec<u64> = []
+    for q in 0i32..60i32 {
+        let ax = (q * 7 % 50).to_f64() - 30.0
+        let ay = (q * 11 % 40).to_f64() - 25.0
+        let az = (q * 5 % 48).to_f64() - 28.0
+        let size = (q % 9).to_f64() * 2.0 + 0.6
+        let sieve = q % 2 == 1
+        let n: u64 = near_boxes(keys, firsts, heads, boxes, kinds, if sieve { want } else { none }, ax, ay, az, ax + size, ay + size, az + size, sixteenth(ax - 2.0), sixteenth(ay - 4.0), sixteenth(az - 2.0), sixteenth(ax + size + 2.0), sixteenth(ay + size), sixteenth(az + size + 2.0), mut out.items.slice_mut(0, order.len())).to_u64()
+        let k: u64 = 0
+        for row in 0u64..order.len() {
+            let b = row / 16 * 96 + row % 16
+            let hit = order[row] == 1 && boxes[b] < ax + size && boxes[b + 16] < ay + size && boxes[b + 32] < az + size && boxes[b + 48] > ax && boxes[b + 64] > ay && boxes[b + 80] > az
+            let kind: u64 = kinds[row].to_u64()
+            if hit && (!sieve || (want[kind / 64] >> (kind % 64)) & 1 == 1) {
+                assert(k < n && out[k].to_u64() == row)
+                k += 1
+            }
+        }
+        assert(k == n)
+    }
+}
+
+// A creature on a stone floor walks round a wall to the block behind it: the way there is one step longer than straight.
+test "path_search" {
+    let maps: Vec<u64> = Vec.new()
+    for i in 0u64..SECTION_WORDS { maps.push(0) }
+    for c in 0u64..256u64 { maps[448 + c / 8] = maps[448 + c / 8] | (1u64 << (c % 8 * 8)) }
+    for z in 0u64..8u64 { for y in 1u64..4u64 { // a wall at x 6 from z 0 to 7
+        let c = (y * 16 + z) * 16 + 6
+        maps[448 + c / 8] = maps[448 + c / 8] | (1u64 << (c % 8 * 8))
+    } }
+    let g: [i32; 9] = [0, 0, 0, 1, 1, 1, 0, 0, 1]
+    let k: [i32; 6] = [1, -1, 0, 0, -1, 0]
+    let top: [f64; 2] = [0.0, 1.0]
+    let p: [i32; 23] = [4, 1, 7, 4, 1, 7, 1, 2, 1, 0, 0, 0, 3, 0, 256, 1, 1, 1, 0, 0, 8, 1, 7]
+    let d: [f64; 13] = [4.5, 1.0, 7.5, 4.2, 1.0, 7.2, 4.8, 2.8, 7.8, 0.6, 1.8, 1.125, 16.0]
+    let m: Vec<i32> = Vec.new()
+    for i in 0u64..66130u64 { m.push(0) }
+    let f: Vec<f32> = Vec.new()
+    for i in 0u64..41088u64 { f.push(0.0) }
+    f[0] = -1.0
+    let t: Vec<i64> = Vec.new()
+    for i in 0u64..131072u64 { t.push(0) }
+    let made = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
+    assert(made > 6)
+    assert(m[66129] == 1)
+    let steps: u64 = 0
+    let n = m[66128]
+    while n > 0 {
+        steps += 1
+        assert(m[8784 + n.to_u64() * 7 + 1] == 1)
+        n = m[8784 + n.to_u64() * 7 + 6]
+    }
+    assert(steps >= 4 && steps <= 6)
+    g[8] = -1 // the map is not there yet: the search names the one it wants
+    assert(find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t) == -1)
+}
