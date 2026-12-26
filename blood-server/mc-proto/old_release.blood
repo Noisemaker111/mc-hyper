@@ -64,6 +64,24 @@ priv fn state_number(name: str, data: str) -> Option<str> {
     .None
 }
 
+/// The block name a `/setblock` or `/fill` wrote that the release has no block of: 1.8 stops at number 197, and what
+/// 1.12 calls silver is not yet light gray.
+///
+/// @derived net/minecraft/command/CommandBase.getBlockByText
+priv fn unknown_block(release: i32, t: [str]) -> Option<str> {
+    let at: u64 = if t.len() >= 5u64 && t[0u64] == "setblock" { 4u64 } else if t.len() >= 8u64 && t[0u64] == "fill" { 7u64 } else { return .None }
+    let name: str = bare(t[at])
+    let _number = std.num.parse_u64(name) catch {
+        std.Malformed { .. } => {
+            let names = mc_world.NUMBERED_NAMES.split(" ")
+            for id in 0u64..names.len() { if names[id] == name && (release >= VERSIONED_SINCE || id <= 197u64) { return .None } }
+            return .Some(t[at].clone())
+        },
+        std.Overflow { .. } => return .None,
+    }
+    .None
+}
+
 /// An item of an old release by name and damage: what 1.21.1 calls it and what that release showed.
 priv fn old_item(release: i32, name: str, damage: str) -> (str, str) {
     let table: str = if release < VERSIONED_SINCE { ITEMS_1_8.clone() } else { ITEMS_1_12.clone() }
@@ -281,6 +299,7 @@ pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Ve
     if release >= VERSIONED_SINCE && t.len() >= 2u64 && t[0u64] == "summon" && gone_as_made(bare(t[1u64]), clean) {
         return (worded("commands.summon.failed", []), false)
     }
+    if unknown_block(release, t.view_of()) is .Some(name) { return (worded("commands.give.block.notFound", [name]), false) }
     let .Some(as_now) = numbered_command(release, t.view_of()) else {
         let (reply, vis) = run_command(asker, todays_line(clean, release, host.books), cfg, mut slots, mut host)
         if is_unknown(reply) { return (worded("commands.generic.notFound", []), vis) }
