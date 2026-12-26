@@ -360,7 +360,11 @@ pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
 /// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
 pub fn shaped_by_neighbors(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> u32 {
     let out: u32 = state
-    for side in SHAPE_ORDER { out = reshape(mut host, pos, out, side, get_block_or_air(host, step(pos, side))) }
+    for side in SHAPE_ORDER {
+        out = reshape(mut host, pos, out, side, get_block_or_air(host, step(pos, side)))
+        // What stood in water and lost its hold is gone; the water it would leave is not there yet, and wakes nothing.
+        if mc_world.is_fluid_state(out) && !mc_world.is_fluid_state(state) { return mc_world.AIR_STATE }
+    }
     out
 }
 
@@ -376,8 +380,8 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         return state
     }
     // Of all that stands in water only tall seagrass never wakes it.
-    // Nor does a plant that is gone at once for want of a hold; kelp waits for its own tick, and does.
-    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" && (kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY || !needs_support(state) || supported_at(host, DIM_OVERWORLD, pos, state)) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+    // Seagrass looks to its hold first and, gone for want of one, wakes nothing; the rest wake it and then look.
+    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" && (mc_world.state_name(state) != "minecraft:seagrass" || supported_at(host, DIM_OVERWORLD, pos, state)) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
     if kind == ACTS_FIRE && mc_world.is_fire_state(state) {
         return if fire_can_stand(host, pos) { fire_for(host, pos, mc_world.fire_age(state)) } else { mc_world.AIR_STATE }
     }
