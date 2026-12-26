@@ -71,15 +71,15 @@ Everything stock did every time has to happen in the same order, as often, and a
 | What stock's takes did not all do | Not asked for, and not held against you in that step or a tick around it | Chance. A feature two of stock's own takes fail when scored against the others is left out in the same way |
 | Where a thing is, and its speed | 0.25 blocks, 0.1 blocks a tick | Asked for only where stock's takes agree to a tenth of that |
 | A sound's or particle's place; volume, pitch, spread | 0.5 blocks; 0.02 | The same |
-| The clock when it is set | 21 ticks | It is told once a second |
+| The clock when it is set | 21 ticks, heard within a second of `/time`; a clock packet outside the once-a-second beat is wrong | It is told once a second, and where in that second the command falls is chance |
 | How much mobs roam | Half of stock's least to twice its most, strides a quarter longer | Where a mob strolls is chance, how much is not |
-| Light that changes in play | Each section stock always relit has to be, to a light stock showed there; the moment is free, and other sections are not held against you | Lava creeps at the edge of view from when the server starts |
+| Light that changes in play | Each section stock always relit has to be, to a light stock showed there; the moment is free, and other sections are not held against you. A chunk is let off if you had sent all eight around it sooner than stock's slowest take had its light to tell | Lava creeps at the edge of view from when the server starts; stock tells of a chunk's light only while one beside it is unsent |
 | Lists stock keeps in no order (effect swirls, attributes) | Compared as sets | They are ordered by memory address |
 | Animals' idle voices, rain fading in, breath, burning and cooking counters | Not asked for | They run by chance or by the tick |
 
 Stock's own takes, each scored against the rest before the unreliable features were left out, matched 92% of features. Taking any kind of packet away from a stock take lowers its score: movement, rotation, velocity, time and light are all counted.
 
-Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, and then goes on from the recorded moment. Where it acted on seeing its food bar fall or its potion burst, the act waits for yours, by half a second at most. A replayed client cannot otherwise react: if MC Hyper goes wrong early in a round, later steps of that round can fail for it. It draws nothing, so nothing here is about how the game looks.
+Where the recorded client waited for a blow, the replay waits for yours, as long as the client would have, and then goes on from the recorded moment. Where it acted on seeing its food bar fall or its potion burst, the act waits for yours, by half a second at most; where it only waited to arrive in a world or for the night to end, likewise (a second and a half for the night). A replayed client cannot otherwise react: if MC Hyper goes wrong early in a round, later steps of that round can fail for it. It draws nothing, so nothing here is about how the game looks.
 
 ## What is missing
 
