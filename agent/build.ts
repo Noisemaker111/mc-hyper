@@ -1,4 +1,4 @@
-// Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
+// Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families|client]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
 import { $ } from "bun";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -180,7 +180,14 @@ async function bench(libraries: string, region: string, only?: string[]) {
   const cp = [classes, join(out, "agent-classes"), game, ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
   await $`${join(jdk(21), "bin", "javac")} -nowarn -d ${classes} -cp ${cp} ${javaFiles(join(agent, "bench"))}`.quiet();
   const java = join(jdk(21), "bin", "java"), lib = join(out, "libmchyper.so");
-  if (only) return families(java, game, jars, classes, libraries, region, only);
+  if (only) {
+    // -extra.jar holds the game's data and language files, which Bootstrap reads.
+    const base = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
+    // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
+    const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
+    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PathFamily", "TickFamily", "BrainFamily"];
+    return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only);
+  }
   const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (each pair is interleaved: compare ratios, not times)`);
   await $`${java} ${open} -cp ${cp} NoiseBench ${lib}`.cwd(out); // the game's logger writes logs/ where it runs
@@ -188,17 +195,33 @@ async function bench(libraries: string, region: string, only?: string[]) {
 }
 
 /**
- * Every agent/bench/*Family.java (or only those named), run as plain Java and with the drop-in jar, alternating. Each runs the game's own
+ * The same for the client: every agent/bench-client/*Family.java on NeoForge's build of the client. CLIENT is a folder with an installed client's libraries
+ * (the game's own among them) and Sodium's jar, in any layout.
+ */
+async function client(folder: string, region: string, only: string[]) {
+  const all = [...new Bun.Glob("**/*.jar").scanSync({ cwd: folder, absolute: true, followSymlinks: true })];
+  const one = (what: string, r: RegExp) => all.find((j) => r.test(j)) ?? (() => { throw new Error(`no ${what} under ${folder}`); })();
+  const patched = one("neoforge-*-client.jar", /neoforge-[^/]*-client\.jar$/), game = one("client-*-srg.jar", /client-[^/]*-srg\.jar$/), extra = one("client-*-extra.jar", /client-[^/]*-extra\.jar$/);
+  const inner = join(out, "client-mods");
+  fresh(inner);
+  for (const mod of all.filter((j) => /\/sodium-neoforge[^/]*\.jar$/.test(j))) await $`unzip -o -q -j ${mod} ${"META-INF/jarjar/*.jar"} -d ${inner}`;
+  const classes = join(out, "bench-client-classes");
+  fresh(classes);
+  const mods = readdirSync(inner).map((f) => join(inner, f));
+  if (!mods.length) throw new Error(`no sodium-neoforge jar under ${folder}`);
+  const cp = [classes, patched, game, extra, ...mods, ...all.filter((j) => !j.includes("/net/minecraft/") && !/-named\.jar$|\/client\.jar$|\/sodium-neoforge[^/]*$/.test(j))].join(":");
+  const shared = ["Meter", "TrackingFamily", "LightingFamily", "MovementFamily"].map((f) => join(agent, "bench", f + ".java"));
+  await $`${join(jdk(21), "bin", "javac")} -nowarn -d ${classes} -cp ${cp} ${shared} ${javaFiles(join(agent, "bench-client"))}`.quiet().catch((e) => { throw new Error(e.stderr.toString()); });
+  return families(join(jdk(21), "bin", "java"), () => cp, join(agent, "bench-client"), folder, region, only);
+}
+
+/**
+ * Every *Family.java in a folder of benches (or only those named), run as plain Java and with the drop-in jar, alternating. Each runs the game's own
  * code on fixed real inputs and prints `RESULT <family.part> <units> <CPU ns per unit> <wall ns per unit> <digest of everything the game would see> <heap bytes per unit>`.
  * Exits 1 when a digest differs or a patched family is not faster.
  */
-async function families(java: string, game: string, jars: string[], classes: string, libraries: string, region: string, only: string[]) {
-  // -extra.jar holds the game's data and language files, which Bootstrap reads.
-  const cp = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
-  // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
-  const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-  const neoforge = (name: string) => (["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PathFamily", "TickFamily", "BrainFamily"].includes(name) && patched ? patched + ":" : "");
-  const names = readdirSync(join(agent, "bench")).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
+async function families(java: string, classpath: (name: string) => string, benches: string, libraries: string, region: string, only: string[]) {
+  const names = readdirSync(benches).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
     .filter((n) => !only.length || only.includes(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (times are CPU time of the working thread; the wall ratio also counts waiting for a core)`);
@@ -210,7 +233,7 @@ async function families(java: string, game: string, jars: string[], classes: str
     const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; alloc: { stock: number; dropin: number }; digests: Set<string> }>();
     for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"] as const) {
       const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out", name)}`] : [];
-      const r = await $`${java} -Xmx3G ${agentArg} -cp ${neoforge(name)}${cp} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
+      const r = await $`${java} -Xmx3G ${agentArg} -cp ${classpath(name)} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
       const rows = [...r.stdout.toString().matchAll(/^RESULT (\S+) (\d+) (\d+) (\d+) (\S+) (\d+)$/gm)];
       if (r.exitCode !== 0 || !rows.length) throw new Error(`${name} ${side}: exit ${r.exitCode}\n${(r.stdout.toString() + r.stderr.toString()).slice(-2500)}`);
       if (round === 0) for (const [, w] of r.stdout.toString().matchAll(/^WIRE (.*)$/gm)) console.log(`  ${name} ${side}: average frame ${w} packet bytes`);
@@ -234,9 +257,13 @@ async function families(java: string, game: string, jars: string[], classes: str
 }
 
 const cmd = process.argv[2] ?? "build";
-if (!["build", "test", "bench", "families"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION | families LIBRARIES REGION [NAME...]`);
+if (!["build", "test", "bench", "families", "client"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION | families LIBRARIES REGION [NAME...] | client CLIENT REGION [NAME...]`);
 if ((cmd === "bench" || cmd === "families") && process.argv.length < 5) throw new Error(cmd + " needs LIBRARIES (an installed server's libraries folder) and REGION (a .mca file)");
 const jar = await build();
 console.log(`built ${relative(root, jar)} (${statSync(jar).size} bytes)`);
 if (cmd === "test") await test(jar);
+if (cmd === "client") {
+  if (process.argv.length < 5) throw new Error("client needs CLIENT (a folder with the client's libraries and Sodium) and REGION (a .mca file)");
+  await client(process.argv[3], process.argv[4], process.argv.slice(5));
+}
 if (cmd === "bench" || cmd === "families") await bench(process.argv[3], process.argv[4], cmd === "families" ? process.argv.slice(5) : undefined);

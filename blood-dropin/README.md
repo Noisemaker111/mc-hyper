@@ -12,6 +12,7 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 | `lighting.blood` | the increase half of light propagation (`LightEngine.propagateIncreases`, block and sky) over a box of sections |
 | `collision.blood` | which blocks near a moving box can matter, from bit maps of the game's sections; also what a creature has around it: which blocks are not air, hold a fluid, do something to a body inside, or worry a path |
 | `near.blood` | which entities touch a box, in the game's order |
+| `visible.blood` | which entities are surely off screen: every box against the camera's six planes, once a frame, on the boxes of `near.blood` (`bun agent/build.ts client ... VisibilityFamily`) |
 | `path.blood` | a walking creature's whole path search: block types, floors, jumps, nodes, heap and targets, with the game's float arithmetic; 2.08x through the game's `PathFinder` (`bun agent/build.ts families ... PathFamily`) |
 | `movement.blood` | an entity's whole step against whole blocks, stepping up included, and the block it stands on; 3.8x through the game's `Entity.collide` (`bun agent/build.ts families ... MovementFamily`) |
 | `minds.blood` | which of a creature's behaviours could start now, from the memories it holds as bits; 2.1x through the game's `Brain.tick` for villagers (`bun agent/build.ts families ... BrainFamily`) |
