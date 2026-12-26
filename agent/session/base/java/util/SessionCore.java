@@ -43,6 +43,9 @@ public final class SessionCore {
         return r;
     }
 
+    /** ObserverLib saves every 30 seconds of real time, so at whatever tick the machine has got to; it saves everything as the server stops too, and only that is left. */
+    public static void never(Timer timer, TimerTask task, long delay, long period) {}
+
     /** A random UUID during the session, or null for the JDK's own. */
     public static UUID uuid() {
         if (main == null) return null;

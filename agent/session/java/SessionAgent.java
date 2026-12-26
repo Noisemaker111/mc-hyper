@@ -170,6 +170,11 @@ public final class SessionAgent implements ClassFileTransformer {
                     }
                     else if (o.equals("java/util/concurrent/ThreadLocalRandom") && !library && n.equals("current")) { changed = true; o = CORE; n = "local"; }
                     else if (root && op == Opcodes.INVOKESPECIAL && o.equals("java/lang/Object") && n.equals("hashCode")) { op = Opcodes.INVOKEVIRTUAL; o = owner; n = FIELD; }
+                    if (o.equals("java/util/Timer") && n.equals("scheduleAtFixedRate") && owner.equals("hellfirepvp/observerlib/common/data/WorldCacheIOThread")) {
+                        changed = true;
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, CORE, "never", "(Ljava/util/Timer;Ljava/util/TimerTask;JJ)V", false);
+                        return;
+                    }
                     super.visitMethodInsn(op, o, n, d, itf);
                     if (o.equals("java/util/concurrent/Executors") && d.endsWith(")Ljava/util/concurrent/ExecutorService;") && OWN_POOLS.contains(owner)) {
                         changed = true;
