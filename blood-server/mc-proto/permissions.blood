@@ -8,6 +8,16 @@ pub struct Operator {
     pub name: str
     pub uuid: str
     pub level: u8
+    pub bypasses_limit: bool = false
+}
+
+/// The operators, the file that keeps them, and the level `/op` gives.
+///
+/// @derived net/minecraft/server/players/ServerOpList
+pub struct Operators {
+    pub entries: Vec<Operator> = []
+    pub file: str = ""
+    pub given: u8 = 4u8
 }
 
 /// The commands that need an operator, by the level each asks for. `tps`, `mods`, `dim`, `craft` and
@@ -32,12 +42,14 @@ pub fn command_level(head: str) -> Option<u8> {
     .None
 }
 
-/// The operators in a server folder's `ops.json`.
+/// The operators in a server folder's `ops.json`, and the `op-permission-level` of its properties.
 ///
-/// @derived net/minecraft/server/players/ServerOpList
-fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
-    let found: Vec<Operator> = []
-    let read = try std.sys.Fs.read(std.path.join(server_dir, "ops.json"))
+/// @derived net/minecraft/server/players/ServerOpListEntry.<init>
+fn read_operators(server_dir: str) -> Operators needs { std.sys.Fs } {
+    let found = Operators { file: std.path.join(server_dir, "ops.json") }
+    let props: Option<str> = try std.sys.Fs.read_text(std.path.join(server_dir, "server.properties"))
+    found.given = prop_int(parse_properties(props ?? ""), "op-permission-level", 4i64, 0i64, 4i64).to_u64().to_u8()
+    let read = try std.sys.Fs.read(found.file)
     let .Ok(raw) = read else { return move found }
     let arr = std.json.Cursor.new(raw.view_of())
     loop {
@@ -46,10 +58,25 @@ fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
         let name: str = entry.str_or("name", "") catch { std.json.Bad { .. } => "" }
         let uuid: str = entry.str_or("uuid", "") catch { std.json.Bad { .. } => "" }
         let level: i64 = entry.i64_or("level", 0i64) catch { std.json.Bad { .. } => 0i64 }
-        if uuid.is_empty() || level < 1i64 { continue }
-        found.push(Operator { name, uuid: ascii_lower(uuid), level: std.num.min(level, 4i64).to_u64().to_u8() })
+        let bypasses_limit: bool = entry.bool_or("bypassesPlayerLimit", false) catch { std.json.Bad { .. } => false }
+        if uuid.is_empty() { continue }
+        found.entries.push(Operator { name, uuid: ascii_lower(uuid), level: std.num.max(0i64, std.num.min(level, 4i64)).to_u64().to_u8(), bypasses_limit })
     }
     move found
+}
+
+/// Writes `ops.json` as stock lays it out; whether it could.
+///
+/// @derived net/minecraft/server/players/StoredUserList.save
+priv fn keep_operators(ops: Operators) -> bool needs { std.sys.Fs } {
+    if ops.file.is_empty() { return true }
+    let rows: Vec<str> = []
+    for op in ops.entries.view_of() {
+        rows.push("  {\n    \"uuid\": ${json_string(op.uuid)},\n    \"name\": ${json_string(op.name)},\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": ${op.bypasses_limit}\n  }")
+    }
+    let inside: str = std.text.join(rows, ",\n")
+    let text: str = if rows.is_empty() { "[]" } else { "[\n${inside}\n]" }
+    (try std.sys.Fs.write_atomic(ops.file, std.bytes.of_str(text).view_of())).is_ok()
 }
 
 /// A profile's id as `ops.json` writes it.
@@ -73,7 +100,7 @@ fn dashed_uuid(uuid: [u8]) -> str {
 pub fn WorldHost.permission_level(host: WorldHost, conn: ConnState) -> u8 {
     if host.local_only { return 4u8 }
     let id: str = dashed_uuid(conn.uuid.view_of())
-    for op in host.operators.view_of() {
+    for op in host.operators.entries.view_of() {
         if op.uuid == id { return op.level }
     }
     0u8
@@ -82,6 +109,37 @@ pub fn WorldHost.permission_level(host: WorldHost, conn: ConnState) -> u8 {
 /// @derived net/minecraft/server/players/PlayerList.isOp
 fn WorldHost.is_operator(host: WorldHost, conn: ConnState) -> bool {
     host.permission_level(conn) > 0u8
+}
+
+/// @derived net/minecraft/server/players/PlayerList.sendPlayerPermissionLevel
+fn send_permission_level(mut conn: ConnState, host: WorldHost) {
+    let level: u8 = host.permission_level(conn)
+    let pkt = encode_entity_event(conn.entity_id, EVENT_PERMISSION_0 + level)
+    send_packet(mut conn, S2C_ENTITY_EVENT, pkt.view_of())
+}
+
+/// A player's permission level and the commands it lets them run.
+///
+/// @derived net/minecraft/server/players/PlayerList.sendPlayerPermissionLevel
+fn tell_permissions(mut conn: ConnState, host: WorldHost) {
+    send_permission_level(mut conn, host)
+    let operator: bool = host.is_operator(conn)
+    if host.pack.runs() {
+        // A pack's own list holds what its mods add (`pack_enter`).
+        if host.pack.side.commands.get_view(operator) is .Some(list) { send_packet(mut conn, S2C_COMMANDS, list.view_of()) }
+        return
+    }
+    let added = host.mods.api.collect_commands()
+    if !host.plugins.plugins.is_empty() {
+        let labels = host.plugins.command_labels()
+        labels.push("plugins")
+        labels.push("pl")
+        for label in labels.view_of() {
+            added.push(ModRegisteredCommand { literal: label.clone(), mod_id: "bukkit", description: "", static_reply: "", has_vm_callback: false, calls: 0u64 })
+        }
+    }
+    let tree = encode_commands_packet(operator, added.view_of())
+    send_packet(mut conn, S2C_COMMANDS, tree.view_of())
 }
 
 /// A red `{text: "", extra: [...]}`, with its list opened for `parts` entries.
@@ -161,6 +219,9 @@ pub fn stock_wants_more(head: str) -> bool {
     wants_more(tree.view_of(), head) catch { _ => false }
 }
 
+/// Whether the command list `tree` holds a command `head` that cannot run alone.
+///
+/// @derived com/mojang/brigadier/tree/CommandNode.getCommand
 priv fn wants_more(tree: [u8], head: str) -> bool fails { WireError } {
     let (_, start) = read_varint(tree, 0u64)?
     let (names, first) = read_varint(tree, start + 1u64)?

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const dir = process.env.MC_PAPER_1211_DIR ?? join(homedir(), ".mmt/mc-hyper/paper/1.21.1");
-const headers = { "User-Agent": "mc-hyper/1.0 (https://github.com/Noisemaker111/mc-hyper)" };
+const headers = { "User-Agent": "server-fetch/1.0" };
 
 async function get(url: string, to: string, sha256: string) {
   if (!existsSync(to)) {
@@ -31,4 +31,7 @@ await get("https://github.com/MilkBowl/Vault/releases/download/1.7.3/Vault.jar",
   "a6b5ed97f43a5cf5bbaf00a7c8cd23c5afc9bd003f849875af8b36e6cf77d01d");
 await get("https://cdn.modrinth.com/data/rGE6Kmx6/versions/nT8NKyfu/WelcomeMessage-1.0.jar", join(dir, "plugins/WelcomeMessage.jar"),
   "9557626f24b7a3dc159672fb1c124b204fd909905716a9df747e737e4b4618c0");
+// Paper's API is annotated with these but ships without them, and a JDK newer than 21 will not compile against it so.
+await get("https://repo1.maven.org/maven2/org/jetbrains/annotations/26.0.2/annotations-26.0.2.jar", join(dir, "cache/annotations.jar"),
+  "2037be378980d3ba9333e97955f3b2cde392aa124d04ca73ce2eee6657199297");
 console.log(`Paper 1.21.1 with Vault and Simple Welcome Message: ${dir}`);

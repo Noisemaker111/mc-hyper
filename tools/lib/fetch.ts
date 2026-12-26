@@ -15,7 +15,7 @@ import { exec, execSync } from "./proc.ts";
 import { unzip } from "../../truth-pack/server/files.ts";
 
 export { ROOT, CACHE, javaForMc };
-const UA = { "User-Agent": "mc-hyper-tools/0.2" };
+const UA = { "User-Agent": "server-fetch/1.0" };
 
 /** The `java` binary of the pinned Temurin release for `major`, downloaded from Adoptium (sha256-checked) when this
  * machine lacks it. Synchronous so every caller, sync or not (agent/build.ts), gets a JDK on a bare machine; unpacked

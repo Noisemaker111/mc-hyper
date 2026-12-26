@@ -1,0 +1,53 @@
+/// `/op` and `/deop`: who runs the server's commands from now on, kept in `ops.json`.
+namespace mc_proto
+
+/// The profiles a target names: online players, or one who is not here by the id they would join with.
+///
+/// @derived net/minecraft/commands/arguments/GameProfileArgument.getGameProfiles
+priv fn profiles_named(actor: Option<u64>, target: str, offline: bool, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<Operator>, str> {
+    let found: Vec<Operator> = []
+    if target.starts_with("@") {
+        let picked = match players_named(slots, target, actor, host) { .Ok(w) => w, .Err(why) => return .Err(why) }
+        for i in picked.view_of() { found.push(Operator { name: slots[i].conn.username.clone(), uuid: dashed_uuid(slots[i].conn.uuid.view_of()), level: 0u8 }) }
+        return .Ok(move found)
+    }
+    let wanted: str = ascii_lower(target)
+    for i in players_in_play(slots).view_of() {
+        if ascii_lower(slots[i].conn.username) != wanted { continue }
+        found.push(Operator { name: slots[i].conn.username.clone(), uuid: dashed_uuid(slots[i].conn.uuid.view_of()), level: 0u8 })
+        return .Ok(move found)
+    }
+    for op in host.operators.entries.view_of() {
+        if ascii_lower(op.name) != wanted { continue }
+        found.push(op.clone())
+        return .Ok(move found)
+    }
+    if !offline { return .Err(refused("argument.player.unknown", [])) }
+    found.push(Operator { name: target.clone(), uuid: dashed_uuid(offline_player_uuid(target).view_of()), level: 0u8 })
+    .Ok(move found)
+}
+
+/// `/op <player>` and `/deop <player>`.
+///
+/// @derived net/minecraft/server/commands/DeOpCommands.deopPlayers
+pub fn operator_command(actor: Option<u64>, tokens: [str], offline: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let giving: bool = tokens[0u64] == "op"
+    let key: str = if giving { "commands.op" } else { "commands.deop" }
+    let named = match profiles_named(actor, tokens[1u64], offline, slots, host) { .Ok(w) => w, .Err(why) => return why }
+    let reply: str = ""
+    for one in named.view_of() {
+        let kept: Vec<Operator> = []
+        for op in host.operators.entries.view_of() { if op.uuid != one.uuid { kept.push(op.clone()) } }
+        let listed: bool = kept.len() < host.operators.entries.len()
+        if listed == giving { continue }
+        if giving { kept.push(Operator { name: one.name.clone(), uuid: one.uuid.clone(), level: host.operators.given }) }
+        host.operators.entries = move kept
+        if !keep_operators(host.operators) { std.sys.Stdio.eprintln("mchyper-blood: CANNOT WRITE ${host.operators.file}: this change of operators is lost at the next start") }
+        host.plugin_vm.set_operator(one.name, giving)
+        for i in players_in_play(slots).view_of() {
+            if dashed_uuid(slots[i].conn.uuid.view_of()) == one.uuid { tell_permissions(mut slots[i].conn, host) }
+        }
+        reply = also(reply, worded("$key.success", [named[0u64].name.clone()]))
+    }
+    if reply.is_empty() { refused("$key.failed", []) } else { reply }
+}

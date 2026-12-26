@@ -9,7 +9,7 @@ import { join } from "node:path";
 type Pin = { slug: string; version: string; url: string; sha512: string };
 const list = join(import.meta.dir, "plugin-corpus.json");
 const dir = join(homedir(), ".cache/mc-hyper/corpus");
-const headers = { "User-Agent": "Noisemaker111/mc-hyper plugin corpus" };
+const headers = { "User-Agent": "server-fetch/1.0" };
 const args = process.argv.slice(2);
 const repin = args.includes("--repin");
 const count = Number(args.find((a) => /^\d+$/.test(a)) ?? 80);

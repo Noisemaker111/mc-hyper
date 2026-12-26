@@ -113,28 +113,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     send_packet(mut conn, S2C_LOGIN, login.view_of())
     send_difficulty(mut conn, host.rules.difficulty)
     send_own_abilities(mut conn)
-    send_permission_level(mut conn, host)
-    let mod_cmds = host.mods.api.collect_commands()
-    if !host.plugins.plugins.is_empty() {
-        let labels = host.plugins.command_labels()
-        labels.push("plugins")
-        labels.push("pl")
-        for label in labels.view_of() {
-            mod_cmds.push(ModRegisteredCommand {
-                literal: label.clone(),
-                mod_id: "bukkit",
-                description: "",
-                static_reply: "",
-                has_vm_callback: false,
-                calls: 0u64,
-            })
-        }
-    }
-    // A pack's own list holds what its mods add (`pack_enter`).
-    if !host.pack.runs() {
-        let cmd_tree = encode_commands_packet(host.is_operator(conn), mod_cmds.view_of())
-        send_packet(mut conn, S2C_COMMANDS, cmd_tree.view_of())
-    }
+    if host.pack.runs() { send_permission_level(mut conn, host) } else { tell_permissions(mut conn, host) }
     send_recipes(mut conn, host.books.recipes)
     send_scoreboard(mut conn, host.scores)
 

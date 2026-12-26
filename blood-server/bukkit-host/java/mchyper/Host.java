@@ -131,6 +131,8 @@ public final class Host {
 
     public static void op(String name) { Log.ops.add(name); }
 
+    public static void deop(String name) { Log.ops.remove(name); }
+
     /** Constructs the plugin with Paper's class loader and runs onLoad. "" or why not. */
     public static String load(String jarPath) {
         try {

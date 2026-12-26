@@ -334,10 +334,18 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
 ///
 /// @derived org/bukkit/permissions/PermissibleBase.hasPermission
 pub fn PluginRuntime.load_ops(mut rt: PluginRuntime, server_dir: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    for op in read_operators(server_dir).view_of() {
-        let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, op.name)]
-        let _e = rt.call("mchyper/Host", "op", "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
+    for op in read_operators(server_dir).entries.view_of() {
+        rt.set_operator(op.name, true)
     }
+}
+
+/// Makes `isOp` answer for this player from now on.
+///
+/// @derived org/bukkit/permissions/ServerOperator.setOp
+pub fn PluginRuntime.set_operator(mut rt: PluginRuntime, name: str, operator: bool) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if rt.vm.is_empty() { return }
+    let args: Vec<jvm.JvmVal> = [jvm_heap_string(mut rt, name)]
+    let _e = rt.call("mchyper/Host", if operator { "op" } else { "deop" }, "(Ljava/lang/String;)V", args.view_of(), PLUGIN_COMMAND_OPS)
 }
 
 /// Prints what the VM logged since the last call, then `last`.
