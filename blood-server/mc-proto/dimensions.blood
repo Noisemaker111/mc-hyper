@@ -120,40 +120,16 @@ pub fn DimWorld.ensure_chunk_loaded(
     let disk_nbt: Vec<u8> = []
 
     if world_dir != "" {
-        let path: str = dim_region_file_path(world_dir, dw.dim, rp)
-        let exists: bool = std.sys.Fs.exists(path) catch {
-            std.sys.IoError { .. } => false,
-        }
-        if exists {
-            let read_res = try std.sys.Fs.read(path)
-            if read_res is .Ok(bytes) {
-                let hdr_res = try anvil.parse_region_header(bytes.view_of())
-                if hdr_res is .Ok(header) {
-                    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
-                    let loc = header.locations[slot]
-                    if !loc.is_empty() {
-                        let scratch = std.compress.deflate.InflateScratch.new()
-                        let raw_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
-                        let dec_res = try anvil.decompress_chunk_loc_into(
-                            bytes.view_of(),
-                            slot,
-                            loc,
-                            mut scratch,
-                            mut raw_buf,
-                        )
-                        if dec_res is .Ok(_) {
-                            read_old_chunk(mut raw_buf, false, mut books)
-                            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), books.pack.blocks)
-                            if parsed is .Some(c) {
-                                disk_chunk = .Some(move c)
-                                if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
-                                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
-                                }
-                                disk_nbt = move raw_buf
-                            }
-                        }
-                    }
+        if saved_chunk(dim_region_file_path(world_dir, dw.dim, rp), cp) is .Some(raw) {
+            let raw_buf: Vec<u8> = move raw
+            read_old_chunk(mut raw_buf, false, mut books)
+            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), books.pack.blocks)
+            if parsed is .Some(c) {
+                disk_chunk = .Some(move c)
+                if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
+                    let _ = dw.block_entities.hydrate_from_disk(bes.view_of(), mut books)
                 }
+                disk_nbt = move raw_buf
             }
         }
     }

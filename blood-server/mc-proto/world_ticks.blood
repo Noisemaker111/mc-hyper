@@ -478,7 +478,7 @@ priv fn start_saved(slots: [SessionSlot], mut host: WorldHost) needs { std.sys.F
     for work in move all {
         let runs = host.tick_sched.runs_in(work.dim, mc_world.BlockPos { x: work.at.x * 16, y: 0, z: work.at.z * 16 }, 1)
         let by_spawn: bool = work.dim == DIM_OVERWORLD && abs_i32(work.at.x - spawn.x) <= far + 1 && abs_i32(work.at.z - spawn.z) <= far + 1
-        let waits = false
+        let waits = !host.ground_ready(work.dim, work.at)
         for i in 0u64..slots.len() {
             if by_spawn || !slots[i].active || slots[i].conn.dimension != work.dim { continue }
             for q in next_batch(slots[i].conn)..slots[i].conn.pending_chunk_queue.len() { if slots[i].conn.pending_chunk_queue[q] == work.at { waits = true } }
@@ -659,6 +659,7 @@ pub fn WorldHost.swap_dim(mut host: WorldHost, dim: u8) {
 pub fn step_world_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 needs { std.sys.Fs } {
     host.updates.in_tick = true
     wake_ticks(slots.view_of(), mut host)
+    for i in 0u64..slots.len() { if slots[i].active { order_ready(mut slots[i].conn, mut host) } }
     start_saved(slots.view_of(), mut host)
     for dim in 0u8..3u8 {
         host.swap_dim(dim)

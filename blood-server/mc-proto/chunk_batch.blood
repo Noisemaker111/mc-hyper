@@ -67,7 +67,7 @@ priv fn quota_now(conn: ConnState) -> f32 { std.num.min(conn.chunk_quota + conn.
 /// How many chunks go to a client at the end of this tick.
 ///
 /// @derived net/minecraft/server/network/PlayerChunkSender.collectChunksToSend
-pub fn next_batch(conn: ConnState) -> u64 { if may_send(conn) { quota_now(conn).to_i64().to_u64() } else { 0u64 } }
+pub fn next_batch(conn: ConnState) -> u64 { if may_send(conn) { std.num.min(quota_now(conn).to_i64().to_u64(), conn.chunks_ready) } else { 0u64 } }
 
 /// The client has taken a batch, and says how many chunks a tick suit it.
 ///
@@ -105,6 +105,7 @@ pub fn nearest_first(mut conn: ConnState) {
 pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !may_send(slots[i].conn) { continue }
+        order_ready(mut slots[i].conn, mut host)
         let n = next_batch(slots[i].conn)
         slots[i].conn.chunk_quota = quota_now(slots[i].conn)
         if n > 0u64 { slots[i].conn.chunk_quota -= flush_next_chunk_batch(mut slots[i].conn, mut host, n).to_f32() }
