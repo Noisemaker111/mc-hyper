@@ -177,7 +177,10 @@ pub fn move_drop(mut host: WorldHost, mut d: DroppedItem) -> bool {
     let stuck: bool = !solids_in(host, d.dimension, shrunk(body)).is_empty()
     if stuck {
         let force: f64 = (next_float(mut host.drops.dice) * 0.2f32 + 0.1f32).to_f64()
-        push_out(host, mut d, force)
+        let out: [f64; 3] = push_out(host, d.dimension, [d.x, d.y + 0.125, d.z], [d.vx, d.vy, d.vz], force)
+        d.vx = out[0u64]
+        d.vy = out[1u64]
+        d.vz = out[2u64]
     }
     if !d.grounded || d.vx * d.vx + d.vz * d.vz > 9.999999747378752e-6 || (d.ticks + d.entity_id) % 4 == 0 {
         let way: [f64; 3] = [d.vx, d.vy, d.vz]
@@ -311,14 +314,14 @@ priv fn fluid_top(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) 
 /// Out of a block it is inside, towards the nearest side that is open.
 ///
 /// @derived net/minecraft/world/entity/Entity.moveTowardsClosestSpace
-priv fn push_out(host: WorldHost, mut d: DroppedItem, force: f64) {
-    let at = falling_place(d.x, d.y + 0.125, d.z)
+pub fn push_out(host: WorldHost, dim: u8, middle: [f64; 3], v: [f64; 3], force: f64) -> [f64; 3] {
+    let at = falling_place(middle[0u64], middle[1u64], middle[2u64])
     let sides: Vec<(i32, i32, i32)> = [(0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, 1, 0)]
-    let inner: [f64; 3] = [d.x - at.x.to_f64(), d.y + 0.125 - at.y.to_f64(), d.z - at.z.to_f64()]
+    let inner: [f64; 3] = [middle[0u64] - at.x.to_f64(), middle[1u64] - at.y.to_f64(), middle[2u64] - at.z.to_f64()]
     let best: (i32, i32, i32) = (0, 1, 0)
     let least: f64 = 1.0e9
     for s in sides.view_of() {
-        let there: u32 = host.get_block_in_dim(d.dimension, mc_world.BlockPos { x: at.x + s.0, y: at.y + s.1, z: at.z + s.2 }) catch { _ => continue }
+        let there: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: at.x + s.0, y: at.y + s.1, z: at.z + s.2 }) catch { _ => continue }
         let whole: bool = for side in 0u64..6u64 { if !sturdy(host, there, side) { break false } } else { true }
         if whole { continue }
         let part: f64 = if s.0 != 0 { inner[0u64] } else if s.1 != 0 { inner[1u64] } else { inner[2u64] }
@@ -328,9 +331,11 @@ priv fn push_out(host: WorldHost, mut d: DroppedItem, force: f64) {
             best = s
         }
     }
-    if best.0 != 0 { d.vx = best.0.to_f64() * force } else { d.vx *= 0.75 }
-    if best.1 != 0 { d.vy = best.1.to_f64() * force } else { d.vy *= 0.75 }
-    if best.2 != 0 { d.vz = best.2.to_f64() * force } else { d.vz *= 0.75 }
+    [
+        if best.0 != 0 { best.0.to_f64() * force } else { v[0u64] * 0.75 },
+        if best.1 != 0 { best.1.to_f64() * force } else { v[1u64] * 0.75 },
+        if best.2 != 0 { best.2.to_f64() * force } else { v[2u64] * 0.75 },
+    ]
 }
 
 /// The mob in slot `mi` as it is now. Standing, gravity still pulls at it, which clients are told.

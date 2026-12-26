@@ -348,6 +348,29 @@ pub fn Session.note_entity(mut s: Session, t: Tables, id: i64, kind: i64) {
     if t.proto < TOLD_WHOLE_BEFORE { s.fresh = id }
 }
 
+/// Says what an orb is worth, to a release that keeps that among its entity's data.
+pub fn orb_worth(t: Tables, mut s: Session, id: i64, worth: i64) {
+    for kind in 0..t.entity_names.len() {
+        if t.entity_names[kind] != "experience_orb" { continue }
+        let .Some(fields) = t.data_to.get_view(kind.to_i64()) else { return }
+        for k in 0..fields.len() {
+            if fields[k].name != "ExperienceOrb.DATA_VALUE" { continue }
+            let d = Doc {}
+            let root = d.object()
+            d.set_int(root, "entityId", id)
+            let list = d.list()
+            d.set(root, "metadata", list)
+            let e = d.object()
+            d.set_int(e, "key", fields[k].at)
+            set_kind(t, mut d, e, fields[k].kind)
+            let value = d.int(worth)
+            d.set(e, "value", value)
+            d.push(list, e)
+            emit(t.client, mut s, true, "play", "entity_metadata", d, root)
+        }
+    }
+}
+
 /// Experience orbs come in a packet of their own, which does not say what they are.
 pub fn note_orb(t: Tables, mut s: Session, id: i64) {
     // It says so little that until 1.12 nothing of it was told at all.
