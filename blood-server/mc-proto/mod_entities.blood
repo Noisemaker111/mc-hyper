@@ -55,6 +55,57 @@ pub fn pack_note_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridge
         let words = host.pack.text(shown, "getString")?
         let id: i32 = host.pack.number(object, "method_5628", "()I", [])?
         host.pack.side.entities.push(PackEntity { id, dim: dim.to_i64().to_u64().to_u8(), object, kind, words })
+        let uuid = pack_object(mut host, object, "method_5667", "()Ljava/util/UUID;", [])?
+        let _known = host.pack.side.held.insert(host.pack.text(uuid, "toString")?)
+        host.entities_dirty = true
+    }
+}
+
+/// An entity of the layer as it is saved, with those it carries.
+pub struct KeptEntity {
+    pub dim: u8
+    pub at: (f64, f64, f64)
+    pub record: anvil.NbtCompound
+}
+
+/// Takes down every entity of the layer as its own code saves it.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.saveAll
+pub fn pack_keep_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let kept: Vec<KeptEntity> = []
+    for i in 0u64..host.pack.side.entities.len() {
+        let (dim, object): (u8, u32) = (host.pack.side.entities[i].dim, host.pack.side.entities[i].object)
+        if host.pack.number(object, "method_31481", "()Z", [])? != 0i32 || host.pack.number(object, "method_31746", "()Z", [])? == 0i32 { continue }
+        let tag = host.pack.temporary("net/minecraft/class_2487", "()V", [])?
+        // False for one that is carried, saved with what carries it, and for a kind that is never saved.
+        if host.pack.number(object, "method_5662", "(Lnet/minecraft/class_2487;)Z", [.Ref { id: tag }])? == 0i32 { continue }
+        kept.push(KeptEntity { dim, at: pack_entity_at(host, object), record: pack_read_tag(mut host, tag)? })
+    }
+    if !kept.is_empty() || !host.pack.side.kept.is_empty() { host.entities_dirty = true }
+    host.pack.side.kept = move kept
+}
+
+/// Brings the mods' entities the disk held into the layer.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.processPendingLoads
+pub fn pack_wake_entities(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for (dim, raw) in std.mem.replace(mut host.waking, []) {
+        let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { continue }
+        let bytes = std.bytes.Bytes.with_capacity(256u64)
+        network_nbt(root.value, mut bytes)
+        let buffer = host.pack.buffer(bytes.view_of())?
+        let tag = host.pack.hold(pack_object(mut host, buffer, "method_10798", "()Lnet/minecraft/class_2487;", [])?)
+        let same = host.pack.static_call("java/util/function/Function", "identity", "()Ljava/util/function/Function;", [])? ?? jvm.JvmVal.Ref { id: 0u32 }
+        let level: jvm.JvmVal = .Ref { id: host.pack.side.levels[dim.to_u64()] }
+        let made = host.pack.static_call("net/minecraft/class_1299", "method_17842", "(Lnet/minecraft/class_2487;Lnet/minecraft/class_1937;Ljava/util/function/Function;)Lnet/minecraft/class_1297;", [.Ref { id: tag }, level, same])?
+        let entity = jval_ref(made ?? jvm.JvmVal.Ref { id: 0u32 })
+        if entity == 0u32 {
+            std.sys.Stdio.eprintln("mchyper-blood: ${mc_world.compound_str_or(root.value, "id", "an entity")} could not be read from the world and stays on disk as it is")
+            continue
+        }
+        let _held = host.pack.hold(entity)
+        let _added = pack_call(mut host, host.pack.side.levels[dim.to_u64()], "method_30736", "(Lnet/minecraft/class_1297;)Z", [.Ref { id: entity }])?
+        pack_note_entities(mut host)?
     }
 }
 

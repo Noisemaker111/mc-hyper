@@ -151,6 +151,8 @@ pub linear struct WorldHost {
     /// While set, a chunk is loaded for its ground alone: what lives in it waits in `far_entities`.
     pub only_ground: bool = false
     pub far_entities: Vec<(mc_world.ChunkPos, Vec<u8>)> = []
+    /// Mods' entities read from disk that have yet to enter the layer.
+    pub waking: Vec<(u8, Vec<u8>)> = []
     pub preserved_entity_nbt: Map<i32, Vec<u8>>
     pub entities_dirty: bool
     pub entity_chunks_saved_total: u64
@@ -591,6 +593,7 @@ pub fn WorldHost.load_or_generate(
     let chunk_cache: Vec<ChunkCacheEntry> = Vec.with_capacity<ChunkCacheEntry>(coords.len())
     let chunk_index: Map<mc_world.ChunkPos, u64> = Map.new<mc_world.ChunkPos, u64>()
     let entities_loaded_chunks: Set<mc_world.ChunkPos> = Set.new<mc_world.ChunkPos>()
+    let waking: Vec<(u8, Vec<u8>)> = []
     let preserved_entity_nbt: Map<i32, Vec<u8>> = Map.new<i32, Vec<u8>>()
     let mobs = mc_tick.MobPool.new(1024u64, seed)
     let drops = ItemDropPool.new()
@@ -658,6 +661,7 @@ pub fn WorldHost.load_or_generate(
                     if mc_world.stored_version(raw_buf.view_of()) != DROP_IN_DATA_VERSION { books.held_back = "mobs" }
                     let ents_res = try mc_world.decode_entities_chunk_nbt(raw_buf.view_of())
                     if ents_res is .Ok(ents) {
+                        leave_entities_to_pack(ents.view_of(), DIM_OVERWORLD, mut waking)
                         disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut mobs, mut drops, mut preserved_entity_nbt, mut books, mut mech)
                     }
                 }
@@ -782,6 +786,7 @@ pub fn WorldHost.load_or_generate(
         dimension_switches: 0u64,
         disk_items_loaded,
         entities_loaded_chunks,
+        waking,
         preserved_entity_nbt,
         entities_dirty: false,
         entity_chunks_saved_total: 0u64,

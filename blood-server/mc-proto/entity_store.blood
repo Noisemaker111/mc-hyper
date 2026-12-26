@@ -117,6 +117,7 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
     if (try anvil.decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw)) is .Ok(_) {
         if mc_world.stored_version(raw.view_of()) != DROP_IN_DATA_VERSION { host.books.held_back = "mobs" }
         if (try mc_world.decode_entities_chunk_nbt(raw.view_of())) is .Ok(ents) {
+            leave_entities_to_pack(ents.view_of(), dim, mut host.waking)
             host.disk_items_loaded += hydrate_disk_entities_into(
                 ents.view_of(),
                 dim,
@@ -128,6 +129,13 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
             )
         }
     }
+}
+
+/// The entities of mods go to the layer at its next turn.
+///
+/// @derived net/minecraft/world/entity/EntityType.loadEntitiesRecursive
+priv fn leave_entities_to_pack(entities: [mc_world.DiskEntity], dim: u8, mut waking: Vec<(u8, Vec<u8>)>) {
+    for e in entities { if !e.entity_id_str.starts_with("minecraft:") { waking.push((dim, e.raw_compound_nbt.clone())) } }
 }
 
 /// Brings to life what was left waiting in `cp` when only its ground was wanted.
@@ -144,6 +152,7 @@ priv fn wake_far_entities(mut host: WorldHost, cp: mc_world.ChunkPos) needs { st
         if held.1.is_empty() {
             hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp)
         } else if (try mc_world.decode_entities_chunk_nbt(held.1.view_of())) is .Ok(ents) {
+            leave_entities_to_pack(ents.view_of(), DIM_OVERWORLD, mut host.waking)
             host.disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
         }
     }
@@ -160,7 +169,7 @@ pub fn WorldHost.save_entities_mca(
         return 0u64
     }
     while host.far_entities.len() > 0u64 { wake_far_entities(mut host, host.far_entities[0u64].0) }
-    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 && host.mech.orbs.len() == 0u64 && host.mech.falling.is_empty() {
+    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 && host.mech.orbs.len() == 0u64 && host.mech.falling.is_empty() && host.pack.side.kept.is_empty() {
         return 0u64
     }
     let saved: u64 = save_entities_in(mut host, DIM_OVERWORLD)?
@@ -217,6 +226,9 @@ priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos
     }
     for f in host.mech.falling.view_of() {
         if f.dim == dim && seen.insert(entity_chunk(f.x, f.z)) { touched.push(entity_chunk(f.x, f.z)) }
+    }
+    for k in host.pack.side.kept.view_of() {
+        if k.dim == dim && seen.insert(entity_chunk(k.at.0, k.at.2)) { touched.push(entity_chunk(k.at.0, k.at.2)) }
     }
     touched
 }
@@ -472,11 +484,16 @@ priv fn save_entities_in(
             }
 
             // Skip completely empty chunks that never existed on disk
-            if !had && recs.len() == 0u64 {
+            if !had && recs.len() == 0u64 && !(for k in host.pack.side.kept.view_of() { if k.dim == dim && entity_chunk(k.at.0, k.at.2) == cp { break true } } else { false }) {
                 continue
             }
 
+            // Of what the layer has had only what it has now is so.
+            if had && !host.pack.side.held.is_empty() { existing = mc_world.without_known(existing.view_of(), host.pack.side.held) }
             let next = mc_world.patch_entities_chunk_nbt(existing.view_of(), cp.x, cp.z, recs.view_of(), dim != DIM_OVERWORLD)
+            let mods: Vec<anvil.NbtCompound> = []
+            for k in host.pack.side.kept.view_of() { if k.dim == dim && entity_chunk(k.at.0, k.at.2) == cp { mods.push(k.record.clone()) } }
+            if !mods.is_empty() { next = mc_world.with_entities(next.view_of(), mods.view_of()) }
             let patched = try anvil.patch_region_chunk_raw(
                 mca.view_of(),
                 slot,

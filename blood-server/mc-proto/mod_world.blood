@@ -56,6 +56,10 @@ pub struct PackSide {
     /// The entities that live in the layer (`mod_entities.blood`), and those of them a command has killed.
     pub entities: Vec<PackEntity> = []
     pub killed: Vec<i32> = []
+    /// Every entity the layer has had, by UUID, since what the disk says of those is no longer so; and those it has now, as
+    /// they were when the mods last saved.
+    pub held: Set<str> = Set.new()
+    pub kept: Vec<KeptEntity> = []
     /// A command is putting blocks.
     telling: bool = false
     /// The Blood server is taking over what the layer did.
@@ -530,6 +534,22 @@ priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs 
     }
 }
 
+/// What a tag of the layer holds.
+///
+/// @derived net/minecraft/network/FriendlyByteBuf.writeNbt
+pub fn pack_read_tag(mut host: WorldHost, tag: u32) -> anvil.NbtCompound needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let buffer = host.pack.buffer([])?
+    let _wrote = host.pack.must(buffer, "method_10794", "(Lnet/minecraft/class_2520;)Lnet/minecraft/class_2540;", [.Ref { id: tag }])?
+    let raw = host.pack.written(buffer)?
+    // Named again, as a file has it.
+    let named = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    named.push_byte(raw[0u64])
+    named.push_u16_be(0u16)
+    named.push_bytes(raw.view_of()[1u64..raw.len()])
+    let .Ok(root) = try anvil.decode_nbt(named.view_of()) else { fail .Stopped { why: "a mod's saved data cannot be read" } }
+    root.value.clone()
+}
+
 /// A mod's block entity: kept in the chunk as the mod saves it, and shown to who stands near.
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntity
@@ -544,18 +564,10 @@ priv fn pack_take_tile(mut slots: Vec<SessionSlot>, p: jvm.PackPlace, looks: boo
         let server = host.pack.vm.view_of()[0u64].state.image.server
         let registries = pack_object(mut host, server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
         let tag = host.pack.hold(pack_object(mut host, tile, "method_38242", "($REGISTRIES)Lnet/minecraft/class_2487;", [.Ref { id: registries }])?)
-        let buffer = host.pack.buffer([])?
-        let _wrote = host.pack.must(buffer, "method_10794", "(Lnet/minecraft/class_2520;)Lnet/minecraft/class_2540;", [.Ref { id: tag }])?
-        let raw = host.pack.written(buffer)?
-        // Named again, as a file has it.
-        let named = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
-        named.push_byte(raw[0u64])
-        named.push_u16_be(0u16)
-        named.push_bytes(raw.view_of()[1u64..raw.len()])
-        let .Ok(root) = try anvil.decode_nbt(named.view_of()) else { fail .Stopped { why: "a block entity's data cannot be read" } }
+        let saved = pack_read_tag(mut host, tag)?
         // A chest or a sign is the Blood server's own.
-        if block_entity_kind_from_id_str(mc_world.compound_str_or(root.value, "id", "")).is_some() { return }
-        record = .Some(root.value.clone())
+        if block_entity_kind_from_id_str(mc_world.compound_str_or(saved, "id", "")).is_some() { return }
+        record = .Some(move saved)
         if looks {
             let packet = host.pack.hold(pack_object(mut host, tile, "method_38235", "()Lnet/minecraft/class_2596;", [])?)
             if packet != 0u32 { pack_send_near(slots, dim, pos, packet, mut host)? }
@@ -999,6 +1011,8 @@ priv fn pack_save_data(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, 
 /// @derived net/minecraft/world/level/storage/DimensionDataStorage.save
 pub fn pack_save(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if host.pack.side.levels.is_empty() || host.world_read_only { return }
+    if (try pack_keep_entities(mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: the mods' entities could not be saved: $why") }
+    host.pack.let_go()
     if (try pack_save_data(mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: the mods could not save what they keep: $why") }
 }
 
