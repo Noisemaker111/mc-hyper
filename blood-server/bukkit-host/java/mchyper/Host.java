@@ -93,11 +93,14 @@ public final class Host {
     }
 
     /**
-     * What Paper's plugin loading asks for the plugin folder, set up as `PluginInitializerManager.load` does.
-     * Spigot-named plugins are not remapped yet, so its remapper stays off.
+     * Spigot-named plugins are not remapped yet, so Paper's remapper stays off. Paper reads this once, so it is set
+     * before anything of its runs: at Minecraft's own start, or here without one.
      */
+    static void noRemapper() { System.setProperty("paper.disablePluginRemapping", "true"); }
+
+    /** What Paper's plugin loading asks for the plugin folder, set up as `PluginInitializerManager.load` does. */
     private static void initializer(File plugins) throws ReflectiveOperationException {
-        System.setProperty("paper.disablePluginRemapping", "true");
+        noRemapper();
         Class<?> type = Class.forName("io.papermc.paper.plugin.PluginInitializerManager");
         Constructor<?> make = type.getDeclaredConstructor(java.nio.file.Path.class, java.nio.file.Path.class);
         make.setAccessible(true);
