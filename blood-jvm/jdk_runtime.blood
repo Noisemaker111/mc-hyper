@@ -124,15 +124,15 @@ priv fn instance_slot(vm: Vm, object: u32, name: str) -> Option<(u64, u64)> {
 /// @derived java/lang/Thread.alive
 priv fn set_thread_status(mut vm: Vm, thread: u32, alive: bool, status: i32) {
     if instance_slot(vm, thread, "eetop") is .Some(at) {
-        vm.state.heap.instances[at.0].fields[at.1] = jval_long(if alive { 1i64 } else { 0i64 })
+        vm.state.heap.set_field(at.0, at.1, jval_long(if alive { 1i64 } else { 0i64 }))
     }
     if instance_slot(vm, thread, "threadStatus") is .Some(at) {
-        vm.state.heap.instances[at.0].fields[at.1] = jval_int(status)
+        vm.state.heap.set_field(at.0, at.1, jval_int(status))
     }
     if instance_slot(vm, thread, "holder") is .Some(at) {
-        if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Ref { id: holder } {
+        if vm.state.heap.fields_of(at.0)[at.1] is .Ref { id: holder } {
             if instance_slot(vm, holder, "threadStatus") is .Some(inner) {
-                vm.state.heap.instances[inner.0].fields[inner.1] = jval_int(status)
+                vm.state.heap.set_field(inner.0, inner.1, jval_int(status))
             }
         }
     }
@@ -143,12 +143,12 @@ priv fn set_thread_status(mut vm: Vm, thread: u32, alive: bool, status: i32) {
 pub fn thread_is_daemon(vm: Vm, thread: u32) -> bool {
     // JDK 17 keeps the flag on the Thread itself.
     if instance_slot(vm, thread, "daemon") is .Some(at) {
-        return vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] == jval_int(1i32)
+        return vm.state.heap.fields_of(at.0)[at.1] == jval_int(1i32)
     }
     if instance_slot(vm, thread, "holder") is .Some(at) {
-        if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Ref { id: holder } {
+        if vm.state.heap.fields_of(at.0)[at.1] is .Ref { id: holder } {
             if instance_slot(vm, holder, "daemon") is .Some(inner) {
-                return vm.state.heap.instances.view_of()[inner.0].fields.view_of()[inner.1] == jval_int(1i32)
+                return vm.state.heap.fields_of(inner.0)[inner.1] == jval_int(1i32)
             }
         }
     }

@@ -6,8 +6,8 @@ slice lands on its own and keeps every conformance program matching HotSpot.
 ## Today
 
 - An object is a `u32` id. `heap.kinds[id - 1]` (a Blood `Vec<HeapKind>`) says what it is and where its payload
-  lives: `instances[idx]` (`HeapInstance { class_id, fields: Vec<JvmVal> }`, 16 bytes per field: a tag and a
-  payload), one `Vec` per primitive array kind, `ref_arrays` (`Vec<u32>`), and about twenty VM-owned kinds
+  lives: `instances[idx]` (`HeapInstance { class_id, at, count }`, a place in shared pages of values that never move,
+  `field_pages.blood`; 16 bytes per field: a tag and a payload), one `Vec` per primitive array kind, `ref_arrays` (`Vec<u32>`), and about twenty VM-owned kinds
   (strings as Blood `str`, boxes held in the kind itself, host maps, iterators...).
 - Compiled code reaches a payload through a 4096-slot reference table (`jit_access.blood`): `(id, kind, length, data,
   class)` per slot, direct-mapped on the id, filled by the VM when code misses and emptied at every collection.
@@ -24,6 +24,14 @@ arrays whole, by class or length, for the next allocation to blank in place. Eve
 took 117 s against 112 s and 6% more CPU. Raising the first collection's budget from 256 MB to a sixteenth of the
 default heap limit changed nothing (124 s against 125 s). Marking the heap in a copy of the process, on another
 core, while Java goes on: every program matched, no gain (89.6 s against 87.5 s, 91.6 s against 90.5 s).
+
+What did pay there the same day (release builds, one side-by-side pair each): fields in shared pages, 68.7 s to 65.0 s;
+exits that do less (strings made in one pass and known to be ASCII, uncontended monitors in place, a record's layout
+worked out once, call sites that cannot be linked seldom tried again), 71.3 s to 66.3 s; arrays filled and copied
+whole and zlib working on the arrays themselves (each 512-byte write used to copy all the input left), 74.8 s to
+72.8 s. The development build, which the scorer uses, also compiled the C bridges without optimizing: with `-O2` for
+them and all of the above, 87.1 s to 69.8 s. To see where exits cost: count them with `BLOOD_JVM_PROFILE`
+(`PACK_JIT_FAMILIES`), then time a family before working on it; the most frequent were not the dearest.
 
 ## Where it goes
 
@@ -55,8 +63,8 @@ that walks reference maps instead of tags; and heap reads that stay valid across
    blank objects the VM fills when it runs dry; compiled code takes the next one without leaving. Unclaimed pool
    objects are roots. `newarray`/`anewarray` sites pool arrays of the length they last saw, the same way (landed).
    Blocks (below) replace the pools' payloads, not the way compiled code takes them.
-4. **Instances in blocks**: field access behind accessors (every `.fields` use), payload allocated from VM pages with
-   the header and directory entry written at allocation; compiled `new` bumps the current page and leaves only when
+4. **Instances in blocks**: field access behind accessors and values in shared pages (landed, `field_pages.blood`);
+   left: the header and directory entry written at allocation; compiled `new` bumps the current page and leaves only when
    it is full.
 5. **Arrays in blocks**, reference arrays with their class in the header: compiled `newarray`/`anewarray`, and
    `aastore` raising `ArrayStoreException` as HotSpot does.
