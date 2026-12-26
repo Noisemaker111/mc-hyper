@@ -72,11 +72,11 @@ for (const { cls, line } of mojangRaw) {
 // The names the layer uses.
 const used = new Set<string>(), bound = new Set<string>(); // `bound`: what the VM's own natives name (blood-jvm/pack_*.blood)
 const vmFiles = ["pack_world.blood", "pack_shapes.blood", "launch.blood"].map((f) => join(ROOT, "blood-jvm", f));
-for (const f of vmFiles) for (const m of readFileSync(f, "utf8").replaceAll("$$", "$").matchAll(/net\/minecraft\/class_\d+(?:\$class_\d+)*|\b(?:method|field|comp)_\d+\b/g)) { used.add(m[0]); bound.add(m[0]); }
+for (const f of vmFiles) for (const m of readFileSync(f, "utf8").replaceAll("$$", "$").matchAll(/net\/minecraft\/class_\d+(?:\$class_\d+)*(?:\$\d+)?|\b(?:method|field|comp)_\d+\b/g)) { used.add(m[0]); bound.add(m[0]); }
 // A class named without its package (`"class_2708 class_2661"`, joined with `net/minecraft/` where used) is the same class.
 for (const f of readdirSync(LAYER)) if (/^mod_.*\.blood$/.test(f)) for (const m of readFileSync(join(LAYER, f), "utf8").matchAll(/(?<![\w\/$])class_\d+\b/g)) used.add(`net/minecraft/${m[0]}`);
 for (const f of readdirSync(LAYER)) if (/^mod_.*\.blood$/.test(f) && f !== "mod_names.blood" && f !== "mod_api.blood" && f !== "mod_loader.blood") {
-  for (const m of readFileSync(join(LAYER, f), "utf8").replaceAll("$$", "$").matchAll(/net\/minecraft\/class_\d+(?:\$class_\d+)*|\b(?:method|field|comp)_\d+\b/g)) used.add(m[0]);
+  for (const m of readFileSync(join(LAYER, f), "utf8").replaceAll("$$", "$").matchAll(/net\/minecraft\/class_\d+(?:\$class_\d+)*(?:\$\d+)?|\b(?:method|field|comp)_\d+\b/g)) used.add(m[0]);
 }
 
 const out: string[] = [], missing: string[] = [], official = (name: string) => classOfficial.get(name);
