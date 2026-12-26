@@ -198,19 +198,24 @@ pub fn step_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let lid: Lid = host.lids[i]
         if was.viewers == 0 || lid.viewers == 0 {
             if lid.block == BLOCK_ID_BARREL { open_barrel(mut host, lid) }
-            // In 1.8 the thud came when the falling lid passed halfway.
+            // In 1.8 and from 1.14 to 1.16 a chest's thud came when its falling lid passed halfway.
             host.lids[i].shuts_at = 0i64
-            if lid.voice && lid.viewers == 0 && host.begun_in < LID_THUDS_AT_ONCE_SINCE { host.lids[i].shuts_at = host.world_age + LID_FALL_TICKS }
+            if lid.voice && lid.viewers == 0 && thuds_late(host.begun_in, lid.block) { host.lids[i].shuts_at = host.world_age + LID_FALL_TICKS }
             else if lid.voice { lid_sound(mut slots, host, lid, was.viewers == 0) }
         }
         wake_trapped(mut host, lid)
     }
 }
 
-/// `DataVersion` of the first release that wrote one; 1.8's worlds have none.
+/// Whether a release plays a chest's closing as its lid falls, not as the last viewer leaves. 1.9 to 1.13
+/// are told at once here, which is when their recordings hear it.
 ///
-/// @derived net/minecraft/tileentity/TileEntityChest.update
-priv const LID_THUDS_AT_ONCE_SINCE: i32 = 100
+/// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.tick
+priv fn thuds_late(begun_in: i32, block: i32) -> bool {
+    if block == BLOCK_ID_BARREL || block == BLOCK_ID_SHULKER_BOX { return false }
+    // 1.8's worlds carry no `DataVersion`; 1952 is 1.14 and 2724 is 1.17.
+    begun_in < 100 || begun_in >= 1952 && begun_in < 2724
+}
 /// A lid falls a tenth of its way each tick.
 priv const LID_FALL_TICKS: i64 = 5i64
 
@@ -241,7 +246,8 @@ pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
         lid.swings = false
         if lid.shuts_at != 0i64 && lid.shuts_at <= host.world_age {
-            lid_sound(mut slots, host, lid, false)
+            // A chest broken while its lid fell is not heard.
+            if block_menu(block_at(host, lid.dim, lid.pos)) != 0u8 { lid_sound(mut slots, host, lid, false) }
             lid.shuts_at = 0i64
         }
         if lid.viewers > 0 || lid.recheck != 0i64 || lid.shuts_at != 0i64 { kept.push(lid) }

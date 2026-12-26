@@ -281,7 +281,7 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
     let found = match entities_named(slots, if tokens.len() >= 2u64 { tokens[1].clone() } else { "@s" }, asker, host) { .Ok(f) => f, .Err(why) => return why }
     for p in found.view_of() {
         match p.among {
-            .Players => kill_player(mut slots, p.id.to_i64().to_u64(), if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL }),
+            .Players => kill_player(mut slots, p.id.to_i64().to_u64(), killed_by(host)),
             .Mobs => {
                 let .Some(mi) = host.mobs.find_index_by_id(p.id) else { continue }
                 // Until 1.9 the dragon was simply gone.
@@ -297,7 +297,7 @@ pub fn kill_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
                 // The one blow no pause after a hit and no armour takes anything from.
                 let mv = host.mobs.mobs.view_of_mut()
                 mv.hurt_cooldown[mi] = 0u8
-                let _ = strike_mob(mut slots, mut host, mi, MobHit { target_eid: p.id, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_GENERIC_KILL, cause_eid: 0, direct_eid: 0 }, .None, true)
+                let _ = strike_mob(mut slots, mut host, mi, MobHit { target_eid: p.id, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: killed_by(host), cause_eid: 0, direct_eid: 0 }, .None, true)
             },
             .Drops => { for i in 0u64..host.drops.items.len() { if host.drops.items[i].entity_id == p.id { remove_drop_at(mut slots, mut host, i); break } } },
             .Arrows => drop_from(mut slots, mut host.mech.arrows, p.id) { a => a.entity_id },
@@ -331,6 +331,13 @@ priv fn drop_from<T>(mut slots: Vec<SessionSlot>, mut pool: Vec<T>, id: i32, num
 ///
 /// @derived net/minecraft/world/damagesource/DamageTypes.GENERIC_KILL
 priv const KILLED_SINCE: i32 = 3463
+
+/// What `/kill` hurts with in this world's release.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.kill
+priv fn killed_by(host: WorldHost) -> i32 {
+    if host.begun_in < KILLED_SINCE { DAMAGE_TYPE_OUT_OF_WORLD } else { DAMAGE_TYPE_GENERIC_KILL }
+}
 
 /// `/kill` works in any game mode and through the pause after a hit.
 ///
