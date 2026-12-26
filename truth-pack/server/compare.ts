@@ -124,35 +124,45 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
   return [...by].map(([feature, { wrong, asks }]) => ({ feature, matched: !wrong.length, wrong: [...new Set(wrong)].slice(0, shown), alike: createHash("sha1").update(asks.sort().join("\n")).digest("hex") }));
 }
 
-/** The sections whose light changed in a session, with every light any take of stock saw them come to; `must` changed in every take. */
-export type Light = { must: string[]; seen: Record<string, string[]> };
+/** The sections light was told of in a session, with every light any take of stock saw them come to; in every take the light of
+ * `must` changed, and `told` were told of, though in some only again as they were. */
+export type Light = { must: string[]; told: string[]; seen: Record<string, string[]> };
+export type Lit = Map<string, { came: Set<string>; changed: boolean }>;
 export const lightsOf = (facts: Fact[]) => {
-  const first = new Set<string>(), out = new Map<string, Set<string>>();
+  const last = new Map<string, string>(), out: Lit = new Map();
   // The first told is what it was before.
-  for (const f of facts) if (f.facet === "light") { if (first.has(f.key)) out.set(f.key, (out.get(f.key) ?? new Set()).add(f.value)); first.add(f.key); }
+  for (const f of facts) if (f.facet === "light") {
+    const before = last.get(f.key);
+    if (before !== undefined) { const l = out.get(f.key) ?? { came: new Set(), changed: false }; l.came.add(f.value); l.changed ||= before !== f.value; out.set(f.key, l); }
+    last.set(f.key, f.value);
+  }
   return out;
 };
-export function agreeLight(takes: Map<string, Set<string>>[]): Light {
+export function agreeLight(takes: Lit[]): Light {
   const seen: Light["seen"] = {};
-  for (const t of takes) for (const [k, v] of t) seen[k] = [...new Set([...(seen[k] ?? []), ...v])].sort();
-  return { must: Object.keys(seen).filter((k) => takes.every((t) => t.has(k))).sort(), seen };
+  for (const t of takes) for (const [k, v] of t) seen[k] = [...new Set([...(seen[k] ?? []), ...v.came])].sort();
+  const all = Object.keys(seen).filter((k) => takes.every((t) => t.has(k))).sort(), must = all.filter((k) => takes.every((t) => t.get(k)!.changed));
+  return { must, told: all.filter((k) => !must.includes(k)), seen };
 }
 /** Lava creeps at the edge of what the player sees from the moment the server is up, and light is told of whenever it is ready, so
  * no two takes tell of all the same moments, nor of all the same sections. Every section that always changed has to, and come to a
- * light stock showed there. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
-export function lights(round: string, { must, seen }: Light, ours: Map<string, Set<string>>, shown = 6): Result[] {
+ * light stock showed there; one stock told of again as it was need not be, but if it is, is as stock's. One feature; the light, terrain and flat rounds compare all of the light, exactly. */
+export function lights(round: string, { must, told, seen }: Light, ours: Lit, shown = 6): Result[] {
   if (!must.length) return [];
-  const wrong = [...must.filter((k) => !seen[k].some((v) => ours.get(k)?.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.get(k) ?? [])][0] ?? "nothing"}`)];
+  const wrong = [...[...must, ...told.filter((k) => ours.has(k))].filter((k) => !seen[k].some((v) => ours.get(k)?.came.has(v))).map((k) => `${k}: stock ${seen[k].slice(0, 3).join(" or ")}, ours ${[...(ours.get(k)?.came ?? [])][0] ?? "nothing"}`)];
   return [{ feature: `${round}/light-changes`, matched: !wrong.length, wrong: wrong.slice(0, shown), alike: `light ${createHash("sha1").update(must.join("\n")).digest("hex")}` }];
 }
 
 /** How much each kind of mob went about, which is chance and yet has its measure: between half of the least and twice the most
- * any take saw, and no faster than a quarter over. One feature. */
+ * any take saw, and no faster than a quarter over. One feature. What a broken block drops jumps off with a push of 0 to 0.14
+ * blocks a tick, so half a second on it lies anywhere up to 1.3 blocks away: how little is chance, and stock itself falls short of the least of five
+ * takes about one time in twelve where two fall. That it moves is asked, by a measure one drop in a thousand misses. */
+const POP = 1.3, STIRS = 0.03;
 export function strolls(round: string, expected: [string, number, number][], ours: Map<string, number>, shown = 6): Result[] {
   if (!expected.length) return [];
   const known = new Set(expected.map(([k]) => k)), wrong = [...ours.keys()].filter((k) => !known.has(k)).map((k) => `not in stock: ${k}`);
   for (const [key, least, most] of expected) {
-    const n = ours.get(key) ?? 0, [lo, hi] = key.endsWith("at most") ? [least / 1.25, most * 1.25] : [least / 2, most * 2];
+    const n = ours.get(key) ?? 0, [lo, hi] = key.endsWith("at most") ? [key.startsWith("item ") && least <= POP ? Math.min(least, STIRS) : least / 1.25, most * 1.25] : [least / 2, most * 2];
     if (n < lo || n > hi) wrong.push(`${key}: stock ${least} to ${most}, ours ${n}`);
   }
   return [{ feature: `${round}/roaming`, matched: !wrong.length, wrong: wrong.slice(0, shown) }];

@@ -78,6 +78,8 @@ priv struct ReplayClient {
     pub burst: bool
     pub burst_at: u64
     pub food: i32
+    /// How many times it was put into a world after the first.
+    pub arrivals: u64
     pub ids: ReplayIds
 }
 
@@ -116,6 +118,13 @@ priv fn replay_wait(rest: str) -> (u64, u64, u64) {
     let parts = rest.split(" ")
     if parts.len() < 3u64 { return (0u64, 0u64, 0u64) }
     (replay_ticks(parts[0u64]), replay_ticks(parts[1u64]), replay_ticks(parts[2u64]))
+}
+
+/// The `<arrived> <nth>` of an arrival, the first in ticks.
+priv fn replay_arrival(rest: str) -> (u64, u64) {
+    let parts = rest.split(" ")
+    if parts.len() < 2u64 { return (0u64, 0u64) }
+    (replay_ticks(parts[0u64]), replay_number(parts[1u64]).to_i64().to_u64())
 }
 
 priv fn replay_hex(part: str) -> Vec<u8> {
@@ -239,6 +248,7 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
             client.burst = true
             client.burst_at = client.played
         }
+        if ids.native && playing && id == S2C_RESPAWN { client.arrivals += 1u64 }
         // A player is told of a blow its shield took by entity event 29.
         if ids.native && playing && id == S2C_ENTITY_EVENT && frame.payload.len() == 5u64 && frame.payload.view_of()[4u64] == 29u8 { replay_hurt(mut client) }
         out.push_str(if lane == 0u64 { "S ${tick} " } else { "Z ${tick} " })
@@ -258,7 +268,9 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, tick: u64,
 /// line `G <food>` is where the first client saw its food bar fall that far and acted on it: a tick's
 /// rounding must not put the act first, so it is held back until ours has, by half a second at most. The
 /// line `B <after>` is the same for the burst of a potion it threw, seen `after` milliseconds before. A
-/// line `X` is where the second client left. A first line `I` gives the packet numbers of a client of another release (`ReplayIds`). The last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
+/// line `N <arrived> <nth>` is where the first client had nothing left to do but wait for its nth arrival in a world, which takes
+/// as long as that world takes to make: play goes on until ours arrives, half a second late at most, and what follows happens
+/// at its recorded moment, `arrived` on. A line `X` is where the second client left. A first line `I` gives the packet numbers of a client of another release (`ReplayIds`). The last line, `E`, is how long the client stayed to see what came of its last act. With `keep` the world is saved at the
 /// end as on a shutdown, so that a second trace can be played on it.
 pub fn run_replay(
     lib: refract.Library,
@@ -311,12 +323,14 @@ pub fn run_replay(
         let kind: u8 = line.byte(first + 1u64)
         let rest = line[first + 3u64..line.len()].clone()
         // Time the recording spent waiting is spent ticking.
-        let (end, limit, after) = if kind == 87u8 { replay_wait(rest) } else { (at, 0u64, 0u64) }
+        let (end, limit, after) = if kind == 87u8 { replay_wait(rest) } else if kind == 78u8 { (replay_arrival(rest).0, 0u64, 0u64) } else { (at, 0u64, 0u64) }
+        let nth: u64 = if kind == 78u8 { replay_arrival(rest).1 } else { 0u64 }
         let waited: u64 = 0u64
         let settled: u64 = if kind == 66u8 { replay_ticks(rest) } else { 0u64 }
         let hungry: i32 = if kind == 71u8 { replay_number(rest) } else { 20 }
         while tick < at || (waited < limit && !clients[0u64].hurt)
             || (limit > 0u64 && clients[0u64].hurt && played < clients[0u64].hurt_at + after) || (kind == 66u8 && waited < REPLAY_GRACE_TICKS && (!clients[0u64].burst || played < clients[0u64].burst_at + settled))
+            || (nth > 0u64 && clients[0u64].arrivals < nth && waited < end - at + REPLAY_GRACE_TICKS)
             || (waited < REPLAY_GRACE_TICKS && clients.len() > 0u64 && clients[0u64].food > hungry) {
             if tick >= at { waited += 1u64 }
             step_server_tick(mut slots, mut host, 50_000_000u64, played % KEEPALIVE_INTERVAL_TICKS == 0u64)
@@ -336,7 +350,7 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, ids: ids })
+            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, ids: ids })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }

@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { agreeLight, GRACE, lightsOf, reliable, type Light } from "./compare.ts";
+import { agreeLight, GRACE, lightsOf, reliable, TICKS, type Light } from "./compare.ts";
 import { WHOLE, observe, saved, unordered, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, RAW, type Line, type Recorded, frames, lines, load, marks, onClockOf, placeWorld, save, stockFolder } from "./pack.ts";
 import { PLAYERS, PROPERTIES, ROUNDS } from "./rounds.ts";
@@ -202,7 +202,20 @@ function blowAfter(all: Line[], from: number, end: number): number {
  * <how long after the blow that check came>`), and how long it stayed to watch at the end. `X` is the second client leaving. */
 function input(all: Line[]): string {
   const configured = { S: false, Z: false };
+  // Where the client only waited to arrive in a world: a second and more without an act, and its check as soon as it was there.
+  const waits = new Map<Line, string>(), respawns = all.filter((l) => l.kind === "S" && l.rest.startsWith("47"));
+  for (const [n, r] of respawns.entries()) {
+    const before = all.slice(0, all.indexOf(r)), last = before.findLast((l) => l.kind === "C" || l.kind === "R")!;
+    // Neither a keep-alive nor saying that chunks came is an act.
+    const act = before.findLast((l) => l.kind === "R" || (l.kind === "C" && !/^(18|08)/.test(l.rest)))!, check = all.slice(before.length).find((l) => l.kind === "K");
+    if (r.at - act.at > 1000 && check && check.at - r.at < TICKS) waits.set(last, `${last.at} N ${r.at} ${n + 1}`);
+  }
   const played = all.flatMap((l, i) => {
+    const wait = waits.get(l);
+    return [...line(l, i), ...(wait ? [wait] : [])];
+  });
+  return [...played, `${all.at(-1)!.at + GRACE} E end`].join("\n");
+  function line(l: Line, i: number): string[] {
     if (l.kind === "B") {
       const burst = all.slice(0, i).findLast((x) => x.kind === "S" && BURST.test(x.rest));
       if (!burst) throw new Error(`no potion burst before ${l.at} ms`);
@@ -221,8 +234,7 @@ function input(all: Line[]): string {
     if (id === "01") return [`${l.at} ${l.kind} ${l.rest.slice(0, 50)}`];
     if (id === "33") return [`${l.at} ${l.kind} ${l.rest.slice(0, 6)}`];
     return [];
-  });
-  return [...played, `${all.at(-1)!.at + GRACE} E end`].join("\n");
+  }
 }
 
 function derive(round: string) {
