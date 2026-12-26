@@ -5,6 +5,8 @@ namespace mc_proto
 pub const S2C_ANIMATE: i32 = 0x03
 pub const S2C_LEVEL_EVENT: i32 = 0x28
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
+priv const EFFECT_HASTE: i32 = 2
+priv const EFFECT_MINING_FATIGUE: i32 = 3
 priv const EFFECT_INVISIBILITY: i32 = 13
 priv const EFFECT_GLOWING: i32 = 23
 
@@ -19,12 +21,34 @@ pub fn send_to_watchers(mut slots: Vec<SessionSlot>, eid: i32, packet_id: i32, p
     }
 }
 
+/// How many ticks one swing of an arm takes: fewer for one who digs fast, more for a tired one.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getCurrentSwingDuration
+priv fn swing_ticks(conn: ConnState) -> i32 {
+    let fast: i32 = std.num.max(effect_level(conn, EFFECT_HASTE), effect_level(conn, EFFECT_CONDUIT_POWER))
+    if fast > 0 { 6 - fast } else { 6 + 2 * effect_level(conn, EFFECT_MINING_FATIGUE) }
+}
+
+/// One tick of a swing under way.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateSwingTime
+pub fn step_swing(mut conn: ConnState) {
+    let .Some(at) = conn.swing else { return }
+    conn.swing = if at + 1 >= swing_ticks(conn) { .None } else { .Some(at + 1) }
+}
+
+/// A player's arm swings, unless it is still in the first half of a swing. `told` is whether they
+/// hear of it too: a swing of the server's own idea, not one their own game has shown them.
+///
 /// @derived net/minecraft/world/entity/LivingEntity.swing
-pub fn broadcast_swing(mut slots: Vec<SessionSlot>, actor_idx: u64, offhand: bool) {
+pub fn swing_arm(mut slots: Vec<SessionSlot>, actor_idx: u64, offhand: bool, told: bool) {
+    if slots[actor_idx].conn.swing is .Some(at) && at >= 0 && at < swing_ticks(slots[actor_idx].conn) / 2 { return }
+    slots[actor_idx].conn.swing = .Some(-1)
     let eid: i32 = slots[actor_idx].conn.entity_id
     let out = std.bytes.Bytes.with_capacity(8u64)
     write_varint(mut out, eid)
     out.push_byte(if offhand { 3u8 } else { 0u8 })
+    if told { send_packet(mut slots[actor_idx].conn, S2C_ANIMATE, out.view_of()) }
     send_to_watchers(mut slots, eid, S2C_ANIMATE, std.bytes.Bytes.into_vec(move out).view_of())
 }
 

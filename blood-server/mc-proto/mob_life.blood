@@ -210,7 +210,10 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let eid: i32 = mv.id[mi]
         let kind: u8 = mv.kind[mi]
         if mv.alive[mi] == mc_tick.MOB_DYING {
-            if mv.dying[mi] < DEATH_TICKS { continue }
+            if mv.dying[mi] < DEATH_TICKS {
+                mob_footfall(mut slots, mut host, mi)
+                continue
+            }
             let poof = encode_entity_event(eid, ENTITY_EVENT_POOF)
             send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, poof.view_of())
             remove_mob_at(mut slots, mut host, mi)
@@ -222,13 +225,6 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if mc_tick.mob_kind_name(kind) == "ominous_item_spawner" || mv.lived[mi] >= FLEETING_TICKS && is_fleeting(kind) { remove_mob_at(mut slots, mut host, mi) }
             continue
         }
-        let x: f64 = mv.x[mi]
-        let y: f64 = mv.y[mi]
-        let z: f64 = mv.z[mi]
-        let quiet: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
-        let steps: bool = mv.walked[mi] > mv.next_step[mi]
-        let afloat: bool = mv.on_ground[mi] == 0u8
-        if steps { mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32 }
         // Arms go down as each chase and each blow begins, and up again half a swing later.
         let hunting: bool = mv.engaged[mi] >= mc_tick.MOB_HUNTING
         let raised: u16 = if hunting { std.num.min(mv.raised[mi] + 1u16, 1000u16) } else { 0u16 }
@@ -251,20 +247,32 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
         }
         if up != shown || starts { show_aggressive(mut slots, mi, eid, up) }
-        if !steps || quiet { continue }
-        if afloat {
-            if mob_is_wet(host, mi) { play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0) }
-            continue
-        }
-        if mob_step(kind) is .Some((name, loud)) {
-            play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
-            continue
-        }
-        let ground: u16 = mob_block(host, x, y - 0.2, z)
-        if mc_world.is_air_state(ground) { continue }
-        let (name, loud, pitch) = step_sound(ground)
-        play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud * 0.15f32, pitch, 0)
+        mob_footfall(mut slots, mut host, mi)
     }
+}
+
+/// The next step of the mob in slot `mi` is heard once it has gone far enough: also one a blow has
+/// killed, for as long as it is thrown.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    if mv.walked[mi] <= mv.next_step[mi] { return }
+    mv.next_step[mi] = floor_f64_i32(mv.walked[mi].to_f64()).to_f32() + 1.0f32
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    if mv.on_ground[mi] == 0u8 {
+        if mob_is_wet(host, mi) { play_named(mut slots, DIM_OVERWORLD, "entity.generic.swim", mob_sound_source(kind), x, y, z, 0.1f32, 1.0f32, 0) }
+        return
+    }
+    if mob_step(kind) is .Some((name, loud)) {
+        play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
+        return
+    }
+    let ground: u16 = mob_block(host, x, y - 0.2, z)
+    if mc_world.is_air_state(ground) { return }
+    let (name, loud, pitch) = step_sound(ground)
+    play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud * 0.15f32, pitch, 0)
 }
 
 /// Footsteps of players, for the others: a sneaking one makes none.
