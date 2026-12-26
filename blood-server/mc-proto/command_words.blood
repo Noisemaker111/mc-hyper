@@ -50,6 +50,17 @@ pub fn is_unknown(said: str) -> bool { said.starts_with(UNKNOWN_MARK) }
 /// @derived net/minecraft/commands/Commands.finishParsing
 pub fn unknown_command(line: str) -> str { "$UNKNOWN_MARK$line" }
 
+/// A line that stops before it says enough to do anything.
+///
+/// @derived net/minecraft/commands/Commands.finishParsing
+pub fn unfinished_command(line: str) -> str { "$UNKNOWN_MARK$line$UNKNOWN_MARK" }
+
+/// The line an unknown command's answer holds, and whether all of it was understood.
+priv fn unknown_line(said: str) -> (str, bool) {
+    let line: str = said[UNKNOWN_MARK.len()..said.len()].clone()
+    if line.ends_with(UNKNOWN_MARK) { (line[0u64..line.len() - UNKNOWN_MARK.len()].clone(), true) } else { (move line, false) }
+}
+
 /// `more` said after `said`.
 ///
 /// @derived net/minecraft/commands/CommandSourceStack.sendSuccess
@@ -116,7 +127,10 @@ pub fn said_nbt(said: str) -> Vec<u8> {
 pub fn tell_answer(mut conn: ConnState, said: str) {
     for one in said.split(NEXT_MARK) {
         if one.is_empty() { continue }
-        if one.starts_with(UNKNOWN_MARK) { tell_unknown_command(mut conn, one[UNKNOWN_MARK.len()..one.len()].clone()) } else { send_packet(mut conn, S2C_SYSTEM_CHAT, encode_system_chat(one).view_of()) }
+        if one.starts_with(UNKNOWN_MARK) {
+            let (line, understood) = unknown_line(one)
+            tell_unknown_command(mut conn, line, understood)
+        } else { send_packet(mut conn, S2C_SYSTEM_CHAT, encode_system_chat(one).view_of()) }
     }
 }
 
@@ -131,7 +145,11 @@ pub fn reply_in_english(said: str) -> str {
 
 /// @derived net/minecraft/network/chat/Component.getString
 priv fn english(said: str) -> str {
-    if said.starts_with(UNKNOWN_MARK) { return "${english_of("command.unknown.command")}${said[UNKNOWN_MARK.len()..said.len()]}${english_of("command.context.here")}" }
+    if said.starts_with(UNKNOWN_MARK) {
+        let (line, understood) = unknown_line(said)
+        let shown: str = if !understood { line.clone() } else if line.len() > 10u64 { "...${command_end(line, line.len())}" } else { line.clone() }
+        return "${english_of("command.unknown.command")}$shown${english_of("command.context.here")}"
+    }
     if said.starts_with(REFUSED_MARK) { return english(said[REFUSED_MARK.len()..said.len()].clone()) }
     if said.starts_with(KEYED_MARK) { return said.split(KEYED_MARK)[2].clone() }
     if !said.starts_with(WORDED_MARK) { return said.clone() }
