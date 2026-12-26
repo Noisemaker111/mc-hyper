@@ -52,6 +52,46 @@ fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
     move found
 }
 
+/// `/op` and `/deop`: the list, `ops.json`, the player's level and commands, and what plugins ask.
+///
+/// @derived net/minecraft/server/commands/DeOpCommands.deopPlayers
+fn op_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, tokens: [str], actor: Option<u64>) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let making: bool = tokens[0u64] == "op"
+    let found = match players_named(slots, tokens[1u64], actor, host) { .Ok(w) => w, .Err(why) => return why }
+    let reply: str = ""
+    for who in found.view_of() {
+        let id: str = dashed_uuid(slots[who].conn.uuid.view_of())
+        let name: str = slots[who].conn.username.clone()
+        let kept: Vec<Operator> = []
+        for op in host.operators.view_of() {
+            if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level }) }
+        }
+        let was: bool = kept.len() < host.operators.len()
+        if was == making { continue }
+        if making { kept.push(Operator { name: name.clone(), uuid: id.clone(), level: 4u8 }) }
+        host.operators = move kept
+        send_permission_level(mut slots[who].conn, host)
+        if !host.pack.runs() { send_command_tree(mut slots[who].conn, host) }
+        plugin_operator(mut host, mut slots, name.clone(), making)
+        reply = also(reply, worded(if making { "commands.op.success" } else { "commands.deop.success" }, [name.clone()]))
+    }
+    if reply.is_empty() { return refused(if making { "commands.op.failed" } else { "commands.deop.failed" }, []) }
+    write_operators(host)
+    reply
+}
+
+/// @derived net/minecraft/server/players/StoredUserList.save
+fn write_operators(host: WorldHost) needs { std.sys.Fs, std.sys.Stdio } {
+    if host.ops_file.is_empty() { return }
+    let rows: Vec<str> = []
+    for op in host.operators.view_of() {
+        rows.push("  {\n    \"uuid\": \"${op.uuid}\",\n    \"name\": \"${op.name}\",\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": false\n  }")
+    }
+    let text: str = "[\n${std.text.join(rows, ",\n")}\n]"
+    let wrote = try std.sys.Fs.write(host.ops_file, std.bytes.of_str(text))
+    if wrote is .Err(_) { std.sys.Stdio.eprintln("mchyper-blood: CANNOT SAVE ${host.ops_file}") }
+}
+
 /// A profile's id as `ops.json` writes it.
 ///
 /// @derived net/minecraft/server/players/ServerOpList.getKeyForUser
