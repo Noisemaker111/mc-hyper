@@ -14,7 +14,7 @@ priv fn make_test_uuid(seed_byte: u8) -> Vec<u8> {
 priv fn flat_surroundings(mut host: WorldHost) needs { std.sys.Fs } {
     let was: bool = host.rules.flat
     host.rules.flat = true
-    let reach: i32 = host.chunk_radius + 2
+    let reach: i32 = host.chunk_radius + 3 // a player may be put down a chunk away from the middle
     for dz in -reach..=reach {
         for dx in -reach..=reach { let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: dx, z: dz }) }
     }
@@ -640,7 +640,9 @@ priv fn run_phase8_end_dragon_and_enchanting(
 
     // 4. Step through the activated Exit Portal -> returns cleanly to Overworld!
     slots[0].conn.portal_cooldown_ticks = 0u16
+    host.rules.flat = true // the ground at home was unloaded meanwhile, and nothing here is about how it grows back
     send_move_pos_test(mut slots, 0u64, 1.5, host.end_gen.router.fountain_y.to_f64(), 0.5, cfg, shared, mut host)
+    host.rules.flat = false
     assert slots[0].conn.dimension == DIM_OVERWORLD
 
     // 5. Build Enchanting Table + 15 Bookshelves in Overworld, open screen (type=13), enchant diamond sword at level 30!
@@ -1399,7 +1401,7 @@ priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
     false
 }
 
-@tag("terrain")
+@tag("terrain") // a job that asks for a single test builds it by itself and reuses nothing of trunk's
 test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Chamber/Mansion/Igloo LootTables" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         // 1. Verify Brigadier CommandsS2C wire payload is stock's operator tree
