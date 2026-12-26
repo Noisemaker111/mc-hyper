@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { score, Timeline, type Expected } from "../../truth-pack/server/compare.ts";
+import { both, score, Timeline, type Expected } from "../../truth-pack/server/compare.ts";
 import type { Fact } from "../../truth-pack/server/facts.ts";
 import { SAID_IN, published, said } from "../../truth-pack/server/published.ts";
 
@@ -22,4 +22,14 @@ test("a step's extra is not what the next step is owed", () => {
   expect(matched(940, 1008)).toEqual([true, true]);
   expect(matched(930, 950, 1008)).toEqual([true, true]); // the extra is still allowed
   expect(matched(940)).toEqual([true, false]);
+});
+
+test("another client's round forgives what only its shorter script brings about", () => {
+  const step = (name: string, may: string[] = [], must: Expected["must"] = []): Expected => ({ name, from: 0, to: 1000, must, may });
+  const armour = "chat chat.type.advancement.task(StockBot, obtain_armor)";
+  const [first] = both([step("left")], [step("page-9", [], [["player", armour, null, 1, 2]]), step("left", ["experience"])], new Set(["left"]));
+  expect(first.may).toContain(armour); // earned on a page this client never comes to
+  expect(first.may).toContain("sound random.levelup"); // the level's sound before 1.9
+  const [known] = both([step("page-9"), step("left")], [step("page-9", [], [["player", armour, null, 1, 2]]), step("left")], new Set(["left"])).slice(1);
+  expect(known.may).not.toContain(armour);
 });
