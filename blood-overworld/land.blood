@@ -131,6 +131,8 @@ pub struct Land {
     searched: Vec<i64>
     /// The bare heights of chunks structures asked about, a window of 32 x 32.
     height_keys: Vec<i64>
+    /// The chunk of the Nether or the End whose bare ground is at hand.
+    bare_of: i64
     known_heights: Vec<i32>
     joints: Joints
     /// The sets of blocks each state is in, two words a state.
@@ -200,6 +202,7 @@ pub fn Land.of_world(seed: i64, world: u64) -> Land {
         gone: [],
         starts: [],
         searched: Vec.filled<i64>(4096u64, 9223372036854775807i64),
+        bare_of: 9223372036854775807i64,
         height_keys: Vec.filled<i64>(1024u64, 9223372036854775807i64),
         known_heights: Vec.filled<i32>(262144u64, 0),
         joints: Joints.new(),
@@ -303,9 +306,13 @@ priv fn Land.other_ground(mut l: Land, cx: i32, cz: i32) -> u64 {
     let field = BiomeField { x: cx * 4 - 1, z: cz * 4 - 1, cells: Vec.filled<u8>(3456u64, 0u8) }
     let blocks: Vec<u16> = Vec.filled<u16>(98304u64, 0u16)
     let unsettled: Vec<u32> = []
+    l.search(cx, cz)
+    let roomy = l.make_room(cx, cz)
+    l.bare_of = 9223372036854775807i64
     // These worlds begin at y 0, 64 layers up from where the overworld does, and their biomes are the same all the way up.
     if l.world == NETHER {
-        l.nether[0].fill(cx, cz)
+        l.nether[0].fill(cx, cz, l.ground.room.view_of()[0u64..if roomy { 98304u64 } else { 0u64 }])
+        l.ground.roomy = false
         l.nether[0].build_surface()
         l.nether[0].carve()
         for i in 0u64..32768u64 { blocks[16384u64 + i] = l.nether[0].blocks[i] }

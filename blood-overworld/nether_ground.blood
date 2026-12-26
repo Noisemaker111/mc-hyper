@@ -183,10 +183,10 @@ priv fn slid(noise: f64, y: i32) -> f64 {
     height_part(y, -8, 24, 0.0, 1.0) * (top - 2.5) + 2.5
 }
 
-/// Makes a chunk's biomes, netherrack and lava.
+/// Makes a chunk's biomes, netherrack and lava. `room` is what structures do to its ground, as `Land.make_room` leaves it, or empty.
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
-pub fn NetherGround.fill(mut g: NetherGround, cx: i32, cz: i32) {
+pub fn NetherGround.fill(mut g: NetherGround, cx: i32, cz: i32, room: [f64]) {
     g.cx = cx
     g.cz = cz
     g.unsettled.clear()
@@ -214,7 +214,11 @@ pub fn NetherGround.fill(mut g: NetherGround, cx: i32, cz: i32) {
             let x: u64 = i & 3u64
             let z: u64 = (i >> 2u32) & 3u64
             let y: u64 = i >> 4u32
-            let solid: bool = full || !open && inside_cell(c, x.to_f64() / 4.0, y.to_f64() / 8.0, z.to_f64() / 4.0) > 0.0
+            let solid: bool = if room.len() > 0u64 {
+                let v: f64 = inside_cell(c, x.to_f64() / 4.0, y.to_f64() / 8.0, z.to_f64() / 4.0) * 0.64
+                let d: f64 = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+                d / 2.0 - d * d * d / 24.0 + room[room_place((x0 * 4u64 + x).to_i64().to_i32(), (y0 * 8u64 + y).to_i64().to_i32(), (z0 * 4u64 + z).to_i64().to_i32())] > 0.0
+            } else { full || !open && inside_cell(c, x.to_f64() / 4.0, y.to_f64() / 8.0, z.to_f64() / 4.0) > 0.0 }
             g.blocks[(y0 * 8u64 + y) * 256u64 + (z0 * 4u64 + z) * 16u64 + x0 * 4u64 + x] = if solid { NETHERRACK } else if y0 < 4u64 { NETHER_LAVA } else { 0u16 }
         }
     }

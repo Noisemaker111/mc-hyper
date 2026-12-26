@@ -646,3 +646,56 @@ fn Land.floor_under(l: Land, x: i32, y: i32, z: i32, layer: i32) -> Option<i32> 
     }
     .None
 }
+
+/// What a vine, fire or chorus becomes when the block beside it changes; `.None` for what is none of them.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.updateShape
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.getStateForPlacement
+/// @derived net/minecraft/world/level/block/GrowingPlantBodyBlock.updateShape
+/// @derived net/minecraft/world/level/block/GrowingPlantBlock.canSurvive
+/// @derived net/minecraft/world/level/block/FireBlock.updateShape
+/// @derived net/minecraft/world/level/block/SoulFireBlock.updateShape
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.updateShape
+fn Land.reshape_grown(mut l: Land, state: u16, x: i32, y: i32, z: i32, way: u64, there: u16) -> Option<u16> {
+    for (vine, grows) in [(WEEPING_VINES, 0u64), (TWISTING_VINES, 1u64)] {
+        let head: bool = state >= vine[0] && state <= vine[0] + 25u16
+        if !head && state != vine[1] { continue }
+        let same: bool = there == vine[1] || there >= vine[0] && there <= vine[0] + 25u16
+        if way == grows ^ 1u64 && !same && !l.is(there, SET_STURDY[grows]) { l.look_again(x, y, z, state) }
+        if way != grows || head != same { return .Some(state) }
+        // One that has more after it is a stem, and a stem with nothing after it a tip again.
+        return .Some(if head { vine[1] } else { vine[0] + l.loose.next_int_bound(25u32).to_u16() })
+    }
+    // Nothing that burns grows in these worlds, so fire needs a floor.
+    if state >= FIRE - 31u16 && state <= FIRE + 480u16 { return .Some(if l.has(x, y - 1, z, SET_STURDY[1]) { state } else { 0u16 }) }
+    if state == FIRE + 481u16 {
+        let under = l.block(x, y - 1, z)
+        return .Some(if under == SOUL_SAND || under == SOUL_SOIL { state } else { 0u16 })
+    }
+    if state >= CHORUS_PLANT && state < CHORUS_PLANT + 64u16 {
+        if !l.chorus_stands(x, y, z) {
+            l.look_again(x, y, z, state)
+            return .Some(state)
+        }
+        let bit: u16 = [32u16, 2u16, 8u16, 4u16, 1u16, 16u16][way]
+        let bare: u16 = (state - CHORUS_PLANT) | bit
+        return .Some(CHORUS_PLANT + (if l.is(there, SET_CHORUS) || way == 0u64 && there == END_STONE { bare - bit } else { bare }))
+    }
+    .None
+}
+
+/// Whether a chorus plant is held up: by what is under it, or by one beside it that is.
+///
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.canSurvive
+priv fn Land.chorus_stands(l: Land, x: i32, y: i32, z: i32) -> bool {
+    let shut: bool = !l.has(x, y + 1, z, SET_AIR) && !l.has(x, y - 1, z, SET_AIR)
+    for i in 0u64..4u64 {
+        let side = l.block(x + ROUND[i].0, y, z + ROUND[i].1)
+        if side < CHORUS_PLANT || side >= CHORUS_PLANT + 64u16 { continue }
+        if shut { return false }
+        let foot = l.block(x + ROUND[i].0, y - 1, z + ROUND[i].1)
+        if foot >= CHORUS_PLANT && foot < CHORUS_PLANT + 64u16 || foot == END_STONE { return true }
+    }
+    let under = l.block(x, y - 1, z)
+    under >= CHORUS_PLANT && under < CHORUS_PLANT + 64u16 || under == END_STONE
+}
