@@ -594,6 +594,7 @@ public abstract class PlayerBase implements Player {
     /** Wear on a stack this player uses: Unbreaking spares it as for tools and armour, and it breaks when spent. */
     @SuppressWarnings("deprecation")
     public org.bukkit.inventory.ItemStack damageItemStack(org.bukkit.inventory.ItemStack stack, int amount) {
+        Menus.refresh(this);
         int most = stack == null ? 0 : stack.getType().getMaxDurability();
         if (most == 0 || amount <= 0 || creative()) return stack;
         if (!(stack.getItemMeta() instanceof org.bukkit.inventory.meta.Damageable meta) || meta.isUnbreakable()) return stack;
