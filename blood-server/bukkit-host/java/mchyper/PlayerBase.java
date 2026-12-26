@@ -23,10 +23,13 @@ public abstract class PlayerBase implements Player {
         this.entity = entity;
         // Asked at login, before the server has written this player's file.
         playedBefore = OfflineBase.data(id).exists();
+        lastPlayed = OfflineBase.data(id).lastModified();
     }
 
     private final boolean playedBefore;
+    private final long lastPlayed;
     public boolean hasPlayedBefore() { return playedBefore; }
+    public long getLastPlayed() { return lastPlayed; }
     /** The {@code BukkitValues} the server held when the player joined; they are gone from it once they leave. */
     byte[] stored;
     /** The scoreboard shown when it is not the main one. */
