@@ -385,12 +385,19 @@ priv fn jit_link_type(state: VmState, cell: u64, is_test: bool, cidx: u64, idx: 
     let .Some(answer) = known_type_answer(state, cidx, idx, id) else { return false }
     if !is_test && !answer { return false }
     let key = cls.to_u64() + 1u64
+    let vm_shared = state.jit_context.view_of()[CTX_MEGA]
     for way in 0u64..TYPE_WAYS {
         let held = AotBridgeC.jit_peek(cell + way * 8u64) & 0xffffffffu64
         if held == key { return false }
         if held == 0u64 { return jit_set_cell(cell, way, key | (if answer { 1u64 << 32u64 } else { 0u64 })) }
     }
-    false
+    let slot = ((cell >> 3u64) ^ (key * 0x9e3779b1u64)) & 4095u64
+    let at = vm_shared + JIT_TYPES + slot * 16u64
+    let word = key | (if answer { 1u64 << 32u64 } else { 0u64 })
+    if AotBridgeC.jit_peek(at) == cell && AotBridgeC.jit_peek(at + 8u64) == word { return false }
+    AotBridgeC.jit_poke(at, cell)
+    AotBridgeC.jit_poke(at + 8u64, word)
+    true
 }
 
 /// Compiled code of method `number` found the site at `pc` unlinked: link it from what the interpreter has
@@ -400,11 +407,15 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     let cidx = vm.state.jit_methods.view_of()[number].cid.to_u64()
     let midx = vm.state.jit_methods.view_of()[number].midx
     let sites = vm.state.jit_methods.view_of()[number].sites.view_of()
-    let found: Option<JitSite> = .None
-    for s in sites {
-        if s.pc == pc { found = .Some(s) }
+    // Sites are in code order.
+    let from: u64 = 0u64
+    let to = sites.len()
+    while from < to {
+        let mid = (from + to) / 2u64
+        if sites[mid].pc < pc { from = mid + 1u64 } else { to = mid }
     }
-    let .Some(site) = found else { return false }
+    if from == sites.len() || sites[from].pc != pc { return false }
+    let site = sites[from]
     let op = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc]
     let hi = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 1u64].to_u64()
     let lo = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()[pc + 2u64].to_u64()
@@ -429,7 +440,7 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     if site.kind == SITE_CALL && site.bits == LINK_ACCESS { return jit_link_access(mut vm, site, cidx, idx) }
     if site.kind == SITE_CALL && site.bits == LINK_STATIC { return jit_link_linker(mut vm, site, sp) }
     let cache = site_get(vm.state, cidx, idx)
-    if cache.key == 0u32 { return false }
+    if cache.key == 0u32 { return op == 0xb2u8 && site.kind == SITE_STATIC && jit_link_constant(mut vm, site, cidx, idx) }
     if site.kind == SITE_FIELD { return jit_set_cell(site.cell, 0u64, cache.slot.to_u64() + 1u64) }
     if site.kind == SITE_STATIC {
         let values = AotBridgeC.jit_addr(vm.state.statics.view_of()[cache.cid.to_u64()].view_of())
@@ -468,6 +479,25 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
     if !shared && !vm.state.jit_methods.view_of()[number].inlined.contains(pc) && jit_call_target(vm, cidx, idx, op) is .Some(_) && jit_inlinable(vm, callee, target.1, 0u64) { jit_recompile(mut vm, number) }
     jit_put_compiled_way(vm, site.cell, way, key, compiled - 1u64)
     true
+}
+
+/// A static the VM answers itself that never changes (the platform's byte order and sizes, a primitive's class):
+/// read from the site's own cells from now on, as a literal is. Class mirrors are never collected.
+/// @derived jdk/internal/misc/UnsafeConstants, java/lang/Integer.TYPE
+priv fn jit_link_constant(mut vm: Vm, site: JitSite, cidx: u64, idx: u64) -> bool needs { AotBridgeC } {
+    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let owner = r_owner.clone()
+    let name = r_name.clone()
+    if owner != "jdk/internal/misc/UnsafeConstants" && !(name == "TYPE" && owner.starts_with("java/lang/")) { return false }
+    let .Some(value) = try_host_static_field(owner, name, mut vm.state) else { return false }
+    let (tag, bits): (u64, u64) = match value {
+        .Int { v } => (0u64, std.i32.cast_unsigned(v).to_u64())
+        .Ref { id } => (4u64, id.to_u64())
+        _ => return false
+    }
+    AotBridgeC.jit_poke(site.cell + 16u64, tag)
+    AotBridgeC.jit_poke(site.cell + 24u64, bits)
+    jit_set_cell(site.cell, 0u64, site.cell + 16u64)
 }
 
 /// The key compiled code finds for an instance of a class, and for one of the VM's own objects in the directory: the
@@ -594,6 +624,7 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
             vm.state.heap.gc.freed.clear()
         }
         vm.state.jit_context[CTX_IDS] = vm.state.heap.kinds.len() + 1u64
+        vm.state.jit_context[CTX_THREAD] = vm.state.main_thread_ref.to_u64()
         let words = vm.state.jit_context.len()
         let at = AotBridgeC.jit_run(handle, pc.to_u32() | resume, jit.stack, sp, vm.state.jit_table, mut vm.state.jit_context.items.slice_mut(0u64, words))
         pc = at >> 32u64
@@ -608,7 +639,7 @@ priv fn jit_step(mut vm: Vm, frame: JitFrame, mut pc: u64, mut sp: u64, base_sp:
         if vm.state.jit_census_on {
             jit_census_exit(mut vm.state, if miss != 0u64 { CENSUS_MISS } else if vm.state.jit_context.view_of()[CTX_LINK] != 0u64 { CENSUS_LINK } else { CENSUS_EXIT }, left_m, pc)
             vm.state.jit_census_count += 1u64
-            if vm.state.jit_census_count % 10000000u64 == 0u64 { jit_census_report(vm) }
+            if vm.state.jit_census_count % 15000000u64 == 0u64 { jit_census_report(vm) }
         }
         // A reference the table cannot hold (a string, a box) misses again: the VM runs the instruction for it.
         let done = if miss != 0u64 { (key != missed_at && jit_register(mut vm, vm.state.jit_table, miss.to_u32())) || jit_in_place(mut vm, mut pc, mut sp) } else { (vm.state.jit_context.view_of()[CTX_LINK] != 0u64 && jit_link(mut vm, vm.state.jit_context.view_of()[CTX_METHOD], pc, sp)) || jit_in_place(mut vm, mut pc, mut sp) }
