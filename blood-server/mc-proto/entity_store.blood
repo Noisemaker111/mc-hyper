@@ -103,7 +103,18 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
     }
     if !first || host.world_dir == "" { return }
     let path: str = entities_file_path(host.world_dir, dim, cp.region_pos())
-    if saved_chunk(path, cp) is .Some(raw) {
+    let exists: bool = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return }
+    let .Ok(header) = try anvil.parse_region_header(bytes.view_of()) else { return }
+    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
+    let loc = header.locations[slot]
+    if loc.is_empty() { return }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let raw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
+    if (try anvil.decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw)) is .Ok(_) {
         if mc_world.stored_version(raw.view_of()) != DROP_IN_DATA_VERSION { host.books.held_back = "mobs" }
         if (try mc_world.decode_entities_chunk_nbt(raw.view_of())) is .Ok(ents) {
             host.disk_items_loaded += hydrate_disk_entities_into(

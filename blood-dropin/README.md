@@ -14,6 +14,7 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 | `near.blood` | which entities touch a box, in the game's order |
 | `path.blood` | a walking creature's whole path search: block types, floors, jumps, nodes, heap and targets, with the game's float arithmetic; 2.08x through the game's `PathFinder` (`bun agent/build.ts families ... PathFamily`) |
 | `movement.blood` | an entity's whole step against whole blocks, stepping up included, and the block it stands on; 3.8x through the game's `Entity.collide` (`bun agent/build.ts families ... MovementFamily`) |
+| `ticks.blood` | a level's chunk tick: which chunks tick, where creatures could spawn, and which blocks get a random tick, drawing the game's own random numbers; it stops wherever the game or a mod must act. 1.39x through the game's `ServerChunkCache.tickChunks` (`bun agent/build.ts families ... TickFamily`) |
 | `compression.blood` | deflate and inflate on whole buffers |
 | `jni.blood` | the functions Java sees |
 

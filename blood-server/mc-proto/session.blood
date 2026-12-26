@@ -528,6 +528,11 @@ priv fn reads_held_or_view(action: ClientAction) -> bool {
     }
 }
 
+/// `DataVersion` of 1.17.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.drop
+priv const DROP_KNOWN_SINCE: i32 = 2724
+
 /// Broadcasts `PlayerInfoUpdate` between a newcomer in `slots[actor_idx]` and all other Play players.
 priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
     let actor_eid: i32 = slots[actor_idx].conn.entity_id
@@ -671,7 +676,9 @@ pub fn dispatch_client_actions(
                     if slots[actor_idx].conn.hotbar[hs].count <= 0 {
                         slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
                     }
-                    slot_known(mut slots[actor_idx].conn, hs)
+                    // Before 1.17 the server did not count what a client dropped as known to it, and told the slot again.
+                    if host.begun_in >= DROP_KNOWN_SINCE { slot_known(mut slots[actor_idx].conn, hs) }
+                    else { sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books) }
                     throw_item(mut slots, actor_idx, ItemStack { item_id: st.item_id, count: drop_cnt, data: st.data }, hs, mut host)
                 }
             },

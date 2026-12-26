@@ -391,10 +391,14 @@ int64_t jvm_posix_write_at(int32_t fd, uint64_t address, uint64_t len, int64_t o
     return jvm_posix_write(fd, (const uint8_t *)(uintptr_t)address, (size_t)len, offset);
 }
 
-// `FileChannelImpl.MAP_RO` 0, `MAP_RW` 1, `MAP_PV` 2.
-int64_t jvm_posix_mmap(int32_t fd, int32_t mode, int64_t pos, uint64_t len) {
+// `FileChannelImpl.MAP_RO` 0, `MAP_RW` 1, `MAP_PV` 2. `want`: the address it must be at, 0 for any.
+int64_t jvm_posix_mmap(uint64_t want, int32_t fd, int32_t mode, int64_t pos, uint64_t len) {
     int prot = mode == 0 ? PROT_READ : PROT_READ | PROT_WRITE;
-    void *at = mmap(NULL, (size_t)len, prot, mode == 2 ? MAP_PRIVATE : MAP_SHARED, fd, (off_t)pos);
+    void *at = mmap((void *)(uintptr_t)want, (size_t)len, prot, mode == 2 ? MAP_PRIVATE : MAP_SHARED, fd, (off_t)pos);
+    if (want && at != MAP_FAILED && at != (void *)(uintptr_t)want) {
+        munmap(at, (size_t)len);
+        return -EEXIST;
+    }
     return at == MAP_FAILED ? -(int64_t)errno : (int64_t)(uintptr_t)at;
 }
 

@@ -13,13 +13,21 @@ priv fn flush_next_chunk_batch(
     if qlen == 0u64 {
         return 0u64
     }
-    let batch_n: u64 = if qlen < max_batch { qlen } else { max_batch }
+    let dim: u8 = conn.dimension
+    // The nearest whose ground is there; the others keep their turn.
+    let ready: Vec<mc_world.ChunkPos> = []
+    let still: Vec<mc_world.ChunkPos> = []
+    for cp in conn.pending_chunk_queue.view_of() {
+        if ready.len() < max_batch && host.ground_there(dim, cp) { ready.push(cp) } else { still.push(cp) }
+    }
+    let batch_n: u64 = ready.len()
+    if batch_n == 0u64 { return 0u64 }
+    conn.pending_chunk_queue = move still
     let empty: [u8] = []
     send_packet(mut conn, S2C_CHUNK_BATCH_START, empty)
     let thresh: i32 = conn.compression_threshold
-    let dim: u8 = conn.dimension
     for i in 0u64..batch_n {
-        let cp = conn.pending_chunk_queue[i]
+        let cp = ready[i]
         let ci: u64 = host.ensure_chunk_loaded_in_dim(dim, cp)
         start_chunk(mut host, dim, cp)
         host.ensure_chunk_framed_in_dim(dim, ci, thresh)
@@ -28,16 +36,6 @@ priv fn flush_next_chunk_batch(
         conn.sent_chunks.push(cp)
     }
     let first: u64 = conn.sent_chunks.len() - batch_n
-    // Shift remaining queued chunks down (preserves center-out ordering)
-    let rem: u64 = qlen - batch_n
-    for j in 0u64..rem {
-        conn.pending_chunk_queue[j] = conn.pending_chunk_queue[j + batch_n]
-    }
-    for _ in 0u64..batch_n {
-        let _popped: mc_world.ChunkPos = conn.pending_chunk_queue.pop() catch {
-            NotFound { .. } => break,
-        }
-    }
     let cbf = std.bytes.Bytes.with_capacity(4u64)
     write_varint(mut cbf, batch_n.to_i32())
     send_packet(mut conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
@@ -67,7 +65,7 @@ priv fn quota_now(conn: ConnState) -> f32 { std.num.min(conn.chunk_quota + conn.
 /// How many chunks go to a client at the end of this tick.
 ///
 /// @derived net/minecraft/server/network/PlayerChunkSender.collectChunksToSend
-pub fn next_batch(conn: ConnState) -> u64 { if may_send(conn) { std.num.min(quota_now(conn).to_i64().to_u64(), conn.chunks_ready) } else { 0u64 } }
+pub fn next_batch(conn: ConnState) -> u64 { if may_send(conn) { quota_now(conn).to_i64().to_u64() } else { 0u64 } }
 
 /// The client has taken a batch, and says how many chunks a tick suit it.
 ///
@@ -103,9 +101,9 @@ pub fn nearest_first(mut conn: ConnState) {
 ///
 /// @derived net/minecraft/server/MinecraftServer.tickChildren
 pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    step_ground(slots.view_of(), mut host)
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !may_send(slots[i].conn) { continue }
-        order_ready(mut slots[i].conn, mut host)
         let n = next_batch(slots[i].conn)
         slots[i].conn.chunk_quota = quota_now(slots[i].conn)
         if n > 0u64 { slots[i].conn.chunk_quota -= flush_next_chunk_batch(mut slots[i].conn, mut host, n).to_f32() }

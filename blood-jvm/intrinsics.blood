@@ -22,6 +22,11 @@ pub const INTRINSIC_ZIP_PARENT_OFF: u8 = 13u8
 pub const INTRINSIC_MUL_ADD: u8 = 14u8
 /// The native `Object.hashCode`, reached by virtual calls on classes that do not override it.
 pub const INTRINSIC_OBJECT_HASH: u8 = 15u8
+/// `crypto_intrinsics.blood`.
+pub const INTRINSIC_GHASH: u8 = 16u8
+pub const INTRINSIC_AES_BLOCK: u8 = 17u8
+pub const INTRINSIC_COUNTER_CRYPT: u8 = 18u8
+pub const INTRINSIC_MULTIPLY: u8 = 19u8
 
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
@@ -49,6 +54,10 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
     }
     if class_name == "jdk/nio/zipfs/ZipFileSystem$$ParentLookup" && name == "name" && desc == "([BI)V" { return INTRINSIC_ZIP_PARENT_NAME }
     if class_name == "java/math/BigInteger" && name == "implMulAdd" && desc == "([I[IIII)I" { return INTRINSIC_MUL_ADD }
+    if class_name == "java/math/BigInteger" && name == "implMultiplyToLen" && desc == "([II[II[I)[I" { return INTRINSIC_MULTIPLY }
+    if class_name == "com/sun/crypto/provider/GHASH" && name == "processBlocks" && desc == "([BII[J[J)V" { return INTRINSIC_GHASH }
+    if class_name == "com/sun/crypto/provider/AESCrypt" && name == "implEncryptBlock" && desc == "([BI[BI)V" { return INTRINSIC_AES_BLOCK }
+    if class_name == "com/sun/crypto/provider/CounterMode" && name == "implCrypt" && desc == "([BII[BI)I" { return INTRINSIC_COUNTER_CRYPT }
     INTRINSIC_NONE
 }
 
@@ -66,6 +75,7 @@ pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmSta
         return .Some(.Some(jval_int(jval_hashcode(a0, state.heap))))
     }
     let a1 = state.locals_buf.view_of()[base + 1u64]
+    if id >= INTRINSIC_GHASH { return run_crypto_intrinsic(id, classes, base, mut state) }
     if id >= INTRINSIC_ZIP_NORMALIZE {
         return run_loop_intrinsic(id, classes, base, mut state)
     }

@@ -360,8 +360,7 @@ pub fn serve_live_20tps_with_rcon(
             0u64
         } else {
             let rem: u64 = next_deadline - now_ns
-            let most: u64 = if host.ground.away { GROUND_LOOK_NS } else { mc_tick.TICK_BUDGET_NS }
-            if rem > most { most } else { rem }
+            if rem > mc_tick.TICK_BUDGET_NS { mc_tick.TICK_BUDGET_NS } else { rem }
         }
 
         let waited: u64 = try {
@@ -568,8 +567,6 @@ pub fn serve_live_20tps_with_rcon(
 
         if pack_joins_turn(mut slots, mut host) { flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions) }
 
-        tend_ground(slots.view_of(), mut host)
-
         // Service 20 TPS tick deadline whenever reached
         let tick_now: u64 = std.perf.now_ns()
         let tick_due: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
@@ -634,7 +631,7 @@ pub fn serve_live_20tps_with_rcon(
 }
 
 /// Parses CLI flags and runs the unified pure-Blood MC 1.21.1 server.
-pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn run_cli_server() -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } {
     let args = std.os.args()
     let cfg = ServerConfig.default()
     // Drop-in mode: `--pack <server dir>`, or started with no inputs inside a server folder.
@@ -886,7 +883,8 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         host.playerdata_dir = players_dir(cfg.world_dir)
         host.operators = read_operators(pack_dir)
         let jar: str = game_jar(pack_dir)
-        std.sys.Stdio.eprintln(if host.overworld_gen.router.structures is .Some(lib) { "mchyper-blood: structures from ${lib.templates.len()} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
+        let templates: u64 = Shared.with_mutex(host.ground.land) { mut eng => if eng.router.structures is .Some(lib) { lib.templates.len() } else { 0u64 } }
+        std.sys.Stdio.eprintln(if templates > 0u64 { "mchyper-blood: structures from ${templates} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
         host.loot.world_seed = host.seed
         host.loot.load_sequences(cfg.world_dir)
         host.scores.load(cfg.world_dir)
@@ -957,37 +955,26 @@ pub fn run_cli_server() -> u8 needs { std.sys.FsSys, std.sys.Net, std.sys.Poll, 
         std.sys.IoError { .. } => false,
     }
 
-    let jobs = std.sync.Channel.new<GroundJob>(1u64)
-    let done = std.sync.Channel.new<GroundDone>(1u64)
-    let back = std.sync.Channel.new<std.sync.Sink<GroundDone>>(1u64)
-    match back.try_send(done.sink()) {
-        .Ok(_) => {},
-        .Err(.Full { item }) => std.sync.Sink.release(move item),
-        .Err(.Closed { item }) => std.sync.Sink.release(move item),
-    }
-    // With no thread to spare, ground is made where it is asked for.
-    if std.tasks.Tasks.width() > 1u64 && !host.rules.flat && !host.pack.runs() {
-        host.give_maker(GroundMaker { jobs: jobs.sink(), done: move done })
-    } else {
-        std.sync.Channel.release(move done)
-    }
-    let exit_code: u8 = scope {
-        let grower = fork { grow_ground(jobs, back) }
-        let code: u8 = try {
-            serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, lib, move host)?
-            0u8
-        } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("mchyper-blood: live 20 TPS poll loop failed")
-                1u8
-            },
+    let exit_code: u8 = try {
+        // The ground is made beside the world, which ends that thread as it is let go.
+        let GroundWork { land, asks, made, world_dir, packed } = host.share_ground_work()
+        let served = scope {
+            let maker = fork { make_ground(asks, made, move land.share(), world_dir, packed) }
+            let served = try serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, lib, move host)
+            maker.join_ok()
+            served
         }
-        std.sync.Channel.close(jobs)
-        std.tasks.Task.join_ok(move grower)
-        code
+        std.sync.Channel.release(move asks)
+        std.sync.Sink.release(move made)
+        Shared.release_mutex(move land)
+        served?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mchyper-blood: live 20 TPS poll loop failed")
+            1u8
+        },
     }
-    std.sync.Channel.release(move jobs)
-    std.sync.Channel.close_drain(move back) { move left => std.sync.Sink.release(move left) }
     if rcon_raw_fd >= 0 {
         let rfd_close = std.os.from_raw(rcon_raw_fd)
         std.sys.Net.close_quiet(move rfd_close)
