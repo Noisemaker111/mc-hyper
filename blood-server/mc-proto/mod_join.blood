@@ -5,7 +5,6 @@ namespace mc_proto
 
 const CONNECTION: str = "net/minecraft/class_2535"
 const PIPELINE: str = "Lio/netty/channel/ChannelPipeline;"
-const FABRIC_LAUNCHER: str = "net/fabricmc/loader/impl/launch/FabricLauncherBase"
 const LOGIN_STATE: str = "net/minecraft/class_3248$$class_3249"
 
 /// One client that is being configured, and the objects that do it.
@@ -72,11 +71,16 @@ pub fn ModPack.static_call(mut pack: ModPack, class_name: str, method: str, desc
 /// @derived java/lang/ClassLoader.loadClass
 pub fn ModPack.game_class(mut pack: ModPack, name: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if pack.known.contains(name) { return }
-    let launcher = pack.static_call(FABRIC_LAUNCHER, "getLauncher", "()Lnet/fabricmc/loader/impl/launch/FabricLauncher;", [])?
-    let .Some(.Ref { id: running }) = launcher else { fail .Stopped { why: "no Fabric launcher" } }
-    let loader = pack.object(running, "getTargetClassLoader", "()Ljava/lang/ClassLoader;", [])?
-    let text = pack.vm[0u64].state.heap.alloc_string(name.replace("/", "."))
-    let _class = pack.must(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: text }])?
+    // The loader the pack's own launcher made the game's classes with (Knot on Fabric, the module class loader on NeoForge)
+    // is the server thread's context loader.
+    let loader = pack.object(pack.vm.view_of()[0u64].state.main_thread_ref, "getContextClassLoader", "()Ljava/lang/ClassLoader;", [])?
+    let text = pack.vm[0u64].state.heap.alloc_string(jvm.game_name(pack.vm.view_of()[0u64], name).replace("/", "."))
+    let said = pack.must(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: text }])?
+    // The class the loader made is the one to start, and it is the one the layer's names must reach.
+    let .Some(.Ref { id: mirror }) = said else { fail .Stopped { why: "$name: its loader made no class" } }
+    let handle = pack.vm.view_of()[0u64].class_handle(mirror)
+    let wanted = jvm.game_name(pack.vm.view_of()[0u64], name)
+    if handle != wanted { fail .Stopped { why: "$name: its loader made $handle, but the VM answers to $wanted" } }
     let ready = try pack.vm[0u64].init_class(name)
     if ready is .Err(e) { fail .Stopped { why: "$name: ${pack.vm.view_of()[0u64].failure(e)}" } }
     let _new = pack.known.insert(name.clone())

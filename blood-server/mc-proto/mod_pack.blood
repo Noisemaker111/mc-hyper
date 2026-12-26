@@ -28,6 +28,8 @@ pub struct ModPack {
     /// One VM once the pack runs, else none.
     vm: Vec<jvm.Vm>
     pub mods: u64
+    /// The pack's loader is NeoForge, else Fabric.
+    pub neoforge: bool
     /// Mods' start code: how many entry points there are, and how many ran.
     pub entry_points: u64
     pub started: u64
@@ -53,7 +55,7 @@ pub struct ModPack {
 
 /// @derived none
 pub fn ModPack.empty() -> ModPack {
-    ModPack { vm: [], mods: 0u64, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty(), content: PackContent {}, side: PackSide {}, held_now: [], known: Set.new() }
+    ModPack { vm: [], mods: 0u64, neoforge: false, entry_points: 0u64, started: 0u64, woven: 0u64, blocks: 0i32, items: 0i32, states: 0i32, boot_ns: 0u64, layer_ns: 0u64, layer_calls: 0u64, error: "", joins: PackJoins.empty(), content: PackContent {}, side: PackSide {}, held_now: [], known: Set.new() }
 }
 
 /// @derived none
@@ -103,16 +105,17 @@ pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.
         pack.error = why.clone()
         return why
     }
-    pack.woven = pack.vm.view_of()[0u64].state.image.woven_classes()
-    let loader = pack.vm.view_of()[0u64].static_object("net/fabricmc/loader/impl/FabricLoaderImpl", "INSTANCE")
-    pack.mods = pack.count(pack.vm.view_of()[0u64].object_field(loader, "mods"))
-    // Fabric runs these one after another and stops the game at the first that throws, so a server means all of them ran.
-    let entries = pack.vm.view_of()[0u64].object_field(pack.vm.view_of()[0u64].object_field(loader, "entrypointStorage"), "entryMap")
-    for kind in ["main", "server"] {
-        let key: jvm.JvmVal = .Ref { id: pack.vm[0u64].state.heap.alloc_string(kind.clone()) }
-        if pack.ask(entries, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [key]) is .Some(.Ref { id }) { pack.entry_points += pack.count(id) }
+    // Fabric's classes come woven from the image; a NeoForge pack weaves them with its own Sponge Mixin and transformers as the
+    // game loads them, and the VM counts those that came out different from the jar's.
+    pack.woven = if spec.loader is .NeoForge { pack.vm.view_of()[0u64].state.transformed_classes } else { pack.vm.view_of()[0u64].state.image.woven_classes() }
+    // The layer asks for the game by Fabric's names; NeoForge runs it under Mojang's.
+    pack.neoforge = spec.loader is .NeoForge
+    if pack.neoforge {
+        pack.vm[0u64].use_game_names(MOJANG_NAMES)
+        pack.count_neoforge_mods()
+    } else {
+        pack.count_fabric_mods()
     }
-    pack.started = pack.entry_points
     let names = intermediary_names()
     pack.blocks = pack.size(names.registries, names.blocks, names.size)
     pack.items = pack.size(names.registries, names.items, names.size)
@@ -130,6 +133,32 @@ pub fn ModPack.boot(mut pack: ModPack, dir: str, cache: str) -> str needs { std.
     pack.layer_ns = 0u64
     pack.layer_calls = 0u64
     ""
+}
+
+/// Fabric's loader knows its mods and entry points.
+///
+/// @derived net/fabricmc/loader/impl/FabricLoaderImpl, net/fabricmc/loader/impl/entrypoint/EntrypointStorage
+priv fn ModPack.count_fabric_mods(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let loader = pack.vm.view_of()[0u64].static_object("net/fabricmc/loader/impl/FabricLoaderImpl", "INSTANCE")
+    pack.mods = pack.count(pack.vm.view_of()[0u64].object_field(loader, "mods"))
+    // Fabric runs these one after another and stops the game at the first that throws, so a server means all of them ran.
+    let entries = pack.vm.view_of()[0u64].object_field(pack.vm.view_of()[0u64].object_field(loader, "entrypointStorage"), "entryMap")
+    for kind in ["main", "server"] {
+        let key: jvm.JvmVal = .Ref { id: pack.vm[0u64].state.heap.alloc_string(kind.clone()) }
+        if pack.ask(entries, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [key]) is .Some(.Ref { id }) { pack.entry_points += pack.count(id) }
+    }
+    pack.started = pack.entry_points
+}
+
+/// NeoForge constructs one container per mod; a mod that failed to construct stops the game before a server exists, so
+/// a server means every container was made.
+///
+/// @derived net/neoforged/fml/ModList.mods
+priv fn ModPack.count_neoforge_mods(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let list = pack.vm.view_of()[0u64].static_object("net/neoforged/fml/ModList", "INSTANCE")
+    pack.mods = pack.count(pack.vm.view_of()[0u64].object_field(list, "modFiles"))
+    pack.entry_points = pack.count(pack.vm.view_of()[0u64].object_field(list, "mods"))
+    pack.started = pack.entry_points
 }
 
 /// `/mods`: what runs, and in which engine.
