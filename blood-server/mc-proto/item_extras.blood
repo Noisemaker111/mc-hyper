@@ -1,0 +1,106 @@
+/// What a stack holds that this server gives no meaning to: a mod's own data, and stock's rarer components. It is kept
+/// whole in both its forms, as saved and as sent, so it goes through chests, hands and files unharmed.
+/// Only the pack's own code can turn one form into the other (`mod_items.blood`); a server without a pack saves
+/// such data and does not send it.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch
+namespace mc_proto
+
+/// The components `ItemData` holds itself.
+priv const HELD_COMPONENTS: str = "custom_name enchantments stored_enchantments damage repair_cost potion_contents charged_projectiles writable_book_content written_book_content dyed_color map_id base_color banner_patterns trim pot_decorations suspicious_stew_effects fireworks firework_explosion"
+
+pub struct ItemExtra {
+    pub saved: anvil.NbtCompound
+    /// Each component's number and value as sent, one after another, and how many.
+    pub wire: Vec<u8>
+    pub count: i32
+}
+
+/// Every such content seen, by id from 1, equal content once.
+pub struct ItemExtras {
+    pub all: Vec<ItemExtra> = []
+    ids: Map<str, i32> = Map.new()
+    /// Ids that lack one of their forms.
+    pub unsettled: Vec<i32> = []
+    /// Components as sent that have been seen whole.
+    parts: Vec<Vec<u8>> = []
+    /// The pack is reading: it says where a component it knows ends, by where that starts.
+    pub measuring: bool = false
+    pub ends: Map<u64, u64> = Map.new()
+    pub unknown: Option<(u64, i32)> = .None
+}
+
+/// @derived none
+pub fn ItemExtras.at(extras: ItemExtras, id: i32) -> Option<u64> {
+    if id <= 0 || id.to_i64().to_u64() > extras.all.len() { .None } else { .Some(id.to_i64().to_u64() - 1u64) }
+}
+
+/// @derived none
+priv fn ItemExtras.keep(mut extras: ItemExtras, key: str, move extra: ItemExtra) -> i32 {
+    if extras.ids.lookup(key) is .Some(id) { return id }
+    extras.all.push(move extra)
+    let id: i32 = extras.all.len().to_i64().to_i32()
+    extras.ids.insert(key.clone(), id)
+    extras.unsettled.push(id)
+    id
+}
+
+/// The id of components as they were sent; 0 for none.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
+pub fn ItemExtras.sent(mut extras: ItemExtras, mut parts: Vec<(i32, Vec<u8>)>) -> i32 {
+    if parts.is_empty() { return 0 }
+    parts.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+    let wire: Vec<u8> = []
+    for i in 0u64..parts.len() {
+        for b in parts[i].1.view_of() { wire.push(b) }
+        if !extras.parts.contains(parts[i].1) { extras.parts.push(parts[i].1.clone()) }
+    }
+    let key: str = "sent ${hex_of_bytes(wire.view_of())}"
+    extras.keep(key, ItemExtra { saved: anvil.NbtCompound.new(), wire: move wire, count: parts.len().to_i64().to_i32() })
+}
+
+/// The id of what a saved stack holds beside what `ItemData` does; 0 for nothing.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.CODEC
+pub fn ItemExtras.stored(mut extras: ItemExtras, comps: anvil.NbtCompound) -> i32 {
+    let held = HELD_COMPONENTS.split(" ")
+    let saved = anvil.NbtCompound.new()
+    for e in comps.entries.view_of() {
+        let known: bool = e.name.starts_with("minecraft:") && held.contains(e.name[10u64..e.name.len()])
+        if !known { saved.push(e.name.clone(), e.tag.clone()) }
+    }
+    if saved.entries.is_empty() { return 0 }
+    let key: str = "saved ${hex_of_bytes(anvil.encode_nbt(anvil.NbtRoot { name: "", value: saved.clone() }).view_of())}"
+    extras.keep(key, ItemExtra { saved: move saved, wire: [], count: 0 })
+}
+
+/// `id` is sent as `other` is: they are one content, `id` from now on.
+///
+/// @derived none
+pub fn ItemExtras.join(mut extras: ItemExtras, id: i32, other: i32) {
+    let (.Some(a), .Some(b)) = (extras.at(id), extras.at(other)) else { return }
+    if a == b { return }
+    extras.all[a].wire = extras.all[b].wire.clone()
+    extras.all[a].count = extras.all[b].count
+    extras.all[b].saved = extras.all[a].saved.clone()
+    extras.ids.insert("sent ${hex_of_bytes(extras.all[a].wire.view_of())}", id)
+}
+
+/// Where the unknown component `id` whose number starts at `from` and value at `at` ends: one seen before, or as the
+/// pack has measured it.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.STREAM_CODEC
+pub fn ItemExtras.end_of(mut extras: ItemExtras, buf: [u8], from: u64, at: u64, id: i32) -> Option<u64> {
+    if extras.ends.lookup(at) is .Some(end) { return .Some(end) }
+    if extras.measuring {
+        extras.unknown = .Some((at, id))
+        return .None
+    }
+    let longest: u64 = 0u64
+    for part in extras.parts.view_of() {
+        let end: u64 = from + part.len()
+        if part.len() > longest && end <= buf.len() && buf[from..end] == part.view_of() { longest = part.len() }
+    }
+    if longest == 0u64 { .None } else { .Some(from + longest) }
+}

@@ -40,6 +40,8 @@ pub struct ItemData {
     pub loaded: i32 = 0
     /// Custom name id in `BookStore`; 0 has none.
     pub name: i32 = 0
+    /// What it holds beside all this, by its id in `ItemExtras`; 0 is nothing.
+    pub extra: i32 = 0
     /// How many of a mod's item stack, when not 64. Never sent or saved.
     pub most: i32 = 0
     /// Enchantments (stored ones on a book) as `(id + 1) << 16 | level`, by id; 0 ends the list.
@@ -229,6 +231,8 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
     if st.data.loaded > 0 { added += 1 }
     added += decor_count(st.data)
     if has_book(st.data) { added += 1 }
+    let extra: Option<u64> = books.extras.at(st.data.extra)
+    if extra is .Some(at) { added += books.extras.all[at].count }
     write_varint(mut out, st.count)
     write_varint(mut out, st.item_id)
     write_varint(mut out, added)
@@ -277,6 +281,7 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
         }
         write_bool(mut out, true) // show_in_tooltip
     }
+    if extra is .Some(at) { out.push_bytes(books.extras.all[at].wire.view_of()) }
 }
 
 /// Reads one of this file's components at `pos` into `data` and says where it ends; `.None` for any
@@ -368,4 +373,5 @@ pub fn push_item_data(mut comps: anvil.NbtCompound, item: ItemStack, books: Book
     }
     push_decor(mut comps, data)
     if has_book(data) { push_book_nbt(mut comps, books, data) }
+    if books.extras.at(data.extra) is .Some(at) { for e in books.extras.all[at].saved.entries.view_of() { comps.push(e.name.clone(), e.tag.clone()) } }
 }

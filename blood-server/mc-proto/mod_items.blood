@@ -1,0 +1,124 @@
+/// Mods' own data on items crossing between the Blood server and the pack, whose code alone knows how long a component
+/// is and how it is saved.
+namespace mc_proto
+
+/// Where a component's value that starts at `at` ends, by reading it with its own codec.
+///
+/// @derived net/minecraft/core/component/DataComponentType.streamCodec
+priv fn pack_component_end(mut host: WorldHost, raw: [u8], at: u64, component: i32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let registry = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_49658")
+    let kind = host.pack.object(registry, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: component }])?
+    if kind == 0u32 { fail .Stopped { why: "an item holds component $component, which the pack does not have" } }
+    let codec = host.pack.hold(host.pack.object(kind, "method_57878", "()Lnet/minecraft/class_9139;", [])?)
+    let buffer = host.pack.buffer(raw[at..raw.len()])?
+    let _value = host.pack.must(codec, "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: buffer }])?
+    raw.len() - host.pack.number(buffer, "readableBytes", "()I", [])?.to_i64().to_u64()
+}
+
+/// One stack the layer has written at `pos`, and where it ends.
+///
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+pub fn pack_wire_stack(mut host: WorldHost, raw: [u8], pos: u64) -> (ItemStack, u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    loop {
+        host.books.extras.measuring = true
+        host.books.extras.unknown = .None
+        let read = try read_wire_slot_full(raw, pos, mut host.books)
+        host.books.extras.measuring = false
+        if read is .Ok(got) {
+            host.books.extras.ends.clear()
+            return got
+        }
+        let .Some((at, component)) = host.books.extras.unknown else {
+            host.books.extras.ends.clear()
+            fail .Stopped { why: "a stack the Blood server cannot hold" }
+        }
+        let end = try pack_component_end(mut host, raw, at, component)
+        if end is .Err(_) { host.books.extras.ends.clear() }
+        host.books.extras.ends.insert(at, end?)
+    }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+pub fn pack_read_stack(mut host: WorldHost, stack: u32) -> ItemStack needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let _held = host.pack.hold(stack)
+    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49268")
+    let buffer = host.pack.buffer([])?
+    let _wrote = host.pack.must(codec, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", [.Ref { id: buffer }, .Ref { id: stack }])?
+    let raw = host.pack.written(buffer)?
+    let (st, end) = pack_wire_stack(mut host, raw.view_of(), 0u64)?
+    if end != raw.len() { fail .Stopped { why: "a stack with data the Blood server does not hold" } }
+    st
+}
+
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+pub fn pack_stack(mut host: WorldHost, st: ItemStack) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let wire = std.bytes.Bytes.with_capacity(32u64)
+    write_wire_slot(mut wire, st, host.books)
+    let buffer = host.pack.buffer(wire.view_of())?
+    let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49268")
+    host.pack.hold(host.pack.object(codec, "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: buffer }])?)
+}
+
+/// The components of a stack as saved.
+///
+/// @derived net/minecraft/world/item/ItemStack.save
+priv fn pack_saved(mut host: WorldHost, id: i32) -> anvil.NbtCompound needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let stack = pack_stack(mut host, ItemStack { item_id: ITEM_STONE, count: 1, data: ItemData { extra: id } })?
+    let registries = host.pack.object(host.pack.vm.view_of()[0u64].state.image.server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
+    let tag = host.pack.hold(host.pack.object(stack, "method_57358", "(Lnet/minecraft/class_7225$$class_7874;)Lnet/minecraft/class_2520;", [.Ref { id: registries }])?)
+    let buffer = host.pack.buffer([])?
+    let _wrote = host.pack.must(buffer, "method_10794", "(Lnet/minecraft/class_2520;)Lnet/minecraft/class_2540;", [.Ref { id: tag }])?
+    let raw = host.pack.written(buffer)?
+    // Named again, as a file has it.
+    let named = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    named.push_byte(raw[0u64])
+    named.push_u16_be(0u16)
+    named.push_bytes(raw.view_of()[1u64..raw.len()])
+    let .Ok(root) = try anvil.decode_nbt(named.view_of()) else { fail .Stopped { why: "an item's data cannot be read" } }
+    if root.value.find_index("components") is .Some(at) && root.value.entries[at].tag is .Compound { compound: comps } { return comps.clone() }
+    fail .Stopped { why: "an item's data is not saved by the mod it belongs to" }
+}
+
+/// The same components as sent, under another id.
+///
+/// @derived net/minecraft/world/item/ItemStack.parseOptional
+priv fn pack_sent(mut host: WorldHost, saved: anvil.NbtCompound) -> i32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let item = anvil.NbtCompound.with_capacity(3u64)
+    item.push("id", anvil.NbtTag.String { v: "minecraft:stone" })
+    item.push("count", anvil.NbtTag.Int { v: 1 })
+    item.push("components", anvil.NbtTag.Compound { compound: saved.clone() })
+    let wire = std.bytes.Bytes.with_capacity(128u64)
+    network_nbt(item, mut wire)
+    let buffer = host.pack.buffer(wire.view_of())?
+    let tag = host.pack.hold(host.pack.object(buffer, "method_10798", "()Lnet/minecraft/class_2487;", [])?)
+    let registries = host.pack.object(host.pack.vm.view_of()[0u64].state.image.server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
+    let made = host.pack.static_call("net/minecraft/class_1799", "method_57359", "(Lnet/minecraft/class_7225$$class_7874;Lnet/minecraft/class_2487;)Lnet/minecraft/class_1799;", [.Ref { id: registries }, .Ref { id: tag }])?
+    let .Some(.Ref { id: stack }) = made else { fail .Stopped { why: "no stack" } }
+    let st = pack_read_stack(mut host, stack)?
+    if st.data.extra == 0 { fail .Stopped { why: "no mod knows an item's data any more: ${saved.entries.view_of()[0u64].name}" } }
+    st.data.extra
+}
+
+/// @derived none
+priv fn pack_settle_item(mut host: WorldHost, id: i32, at: u64) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.books.extras.all[at].count == 0 {
+        let saved = host.books.extras.all[at].saved.clone()
+        let other: i32 = pack_sent(mut host, saved)?
+        host.books.extras.join(id, other)
+    } else if host.books.extras.all[at].saved.entries.is_empty() {
+        let saved = pack_saved(mut host, id)?
+        host.books.extras.all[at].saved = move saved
+    }
+}
+
+/// Asks the pack for the missing form of every content that came in only one: saved items as sent, and sent ones as saved.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch
+pub fn pack_settle_items(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    while !host.books.extras.unsettled.is_empty() {
+        let id: i32 = host.books.extras.unsettled.pop() ?? 0
+        let .Some(at) = host.books.extras.at(id) else { continue }
+        let done = try pack_settle_item(mut host, id, at)
+        if done is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: $why") }
+    }
+}
