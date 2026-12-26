@@ -224,6 +224,8 @@ export function reliable(facts: Fact[][], cut: Mark[][], on: (take: number, othe
 
 /** The sound of reaching every fifth level, told only by the level; the second is its name before 1.9. */
 const LEVELS = ["sound entity.player.levelup", "sound random.levelup"];
+/** The same thing as another release or another way in says it: a lever's click before 1.9, and the console's name when its commands come over RCON. */
+const alsoSaid = (key: string) => [key.replace("sound block.lever.click", "sound random.click"), key.replace(/^(chat chat\.type\.\w+\()Server,/, "$1Rcon,")].filter((k) => k !== key);
 /** What two recordings of one script both show: another release's player, and 1.21.1's. The player's own acts are replayed with
  * 1.21.1's commands, so a thing may happen as often as in either, or between. `asked` are the steps played as recorded; what another step built in 1.21.1's still stands when the next begins. */
 export function both(own: Expected[], other: Expected[], asked: Set<string>): Expected[] {
@@ -243,6 +245,7 @@ export function both(own: Expected[], other: Expected[], asked: Set<string>): Ex
       return [[m[0], m[1], null, Math.min(...mine.map((x) => x[3])), Math.max(...mine.map((x) => x[4])), Math.min(...least), Math.max(...most)]];
     });
     const may = new Set([...before, ...later, ...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);
+    for (const k of [...may]) for (const other of alsoSaid(k)) may.add(other);
     if (may.has("experience")) for (const l of LEVELS) may.add(l);
     return { ...step, must: may.has("experience") ? must.filter((m) => !LEVELS.includes(m[1])) : must, may: [...may].sort() };
   });
