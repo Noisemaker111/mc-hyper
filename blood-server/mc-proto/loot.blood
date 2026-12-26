@@ -977,6 +977,11 @@ priv fn loot_random(mut host: WorldHost) -> JavaRandom {
     JavaRandom.from_long((mech_next_u64(mut host.mech) >> 1u64).to_i64())
 }
 
+/// The data version of 1.19, from which the loot tables themselves ask how big a slime or magma cube was.
+///
+/// @derived net/minecraft/world/entity/monster/MagmaCube.getDefaultLootTable
+priv const CUBE_TABLES_SINCE: i32 = 3105
+
 /// How big a slime or magma cube is: what it was made with, and 1 when nothing said.
 ///
 /// @derived net/minecraft/world/entity/monster/Slime.readAdditionalSaveData
@@ -1002,6 +1007,7 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     let ctx = LootContext { rng: loot_random(mut host), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
     if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
     if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
+    if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }
     // From 1.21.2 the sheep's own table asks for its wool; before that each colour's asked for the sheep's.
     let asks: bool = if host.loot.files.get_view("minecraft:loot_table/entities/sheep") is .Some(raw) { (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("entities/sheep/") } else { false }
     let path: str = if ctx.wool.is_empty() || asks { "entities/$name" } else { "entities/sheep/${ctx.wool}" }
