@@ -323,8 +323,8 @@ const SILENT = new Set(("bundle_delimiter chunk_batch_finished chunk_batch_start
 /** Entity kinds a session makes by playing rather than by asking. */
 const MADE = ["item", "arrow", "trident", "potion", "player", "area_effect_cloud", "falling_block", "tnt", "experience_orb", "lightning_bolt"];
 const NEAR = 16;
-/** Milliseconds. */
-const TICK = 50;
+/** Milliseconds: a tick, and how long after a click the recorded client has it written down, which may be past the check it ends. */
+const TICK = 50, WRITTEN = 2;
 
 /** `clocks` are the moments `/time` was asked: stock tells the clock once a second, so when in that second a new time is heard is
  * chance, and it is dated to its command. `guesses` takes the client's own guess at what its click did: true of a recording, where stock's silence agreed
@@ -353,7 +353,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
     return i.count ? `${named("item", i.id)} x${i.count}${i.parts.length ? ` {${i.parts.join(" ")}}` : ""}` : "empty";
   };
   const slot = (id: number, i: number, text: string) => {
-    if (i < 0) return state("player", "cursor", text);
+    if (i < 0) { emptied = -1; return state("player", "cursor", text); }
     if (id === 0) return state("player", `slot ${i}`, text);
     if (id === -2) return state("player", `slot ${i < 9 ? 36 + i : i}`, text);
     if (!window || window.id !== id) return;
@@ -424,6 +424,12 @@ export function observe(frames: Frame[], options: Options): Fact[] {
     if (e?.kind === "player") state("entities", `${e.name} at`, e.at.map((v) => (Math.round(v * 10) / 10).toFixed(1)).join(" "));
   };
 
+  /** When a click said the hand was empty: so it was, unless stock puts it right before the next one. */
+  let emptied = -1;
+  const agreed = () => {
+    if (emptied >= 0) out.push({ at: emptied, facet: "player", key: "cursor", value: "empty", event: false });
+    emptied = -1;
+  };
   const play = (name: string, r: Reader) => {
     switch (name) {
       case "login": {
@@ -663,6 +669,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
         const n = r.varint();
         if (window && id === window.id) window.size = n;
         for (let i = 0; i < n; i++) slot(id, i, itemText(r));
+        emptied = -1;
         state("player", "cursor", itemText(r));
         return;
       }
@@ -733,15 +740,16 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       const id = r.varint();
       try {
         if (id === 0x1a || id === 0x1b) here = [r.double(), r.double(), r.double()];
-        else if (id === 0x0f) window = null;
+        else if (id === 0x0f) { agreed(); window = null; }
         else if (id === 0x0e && options.guesses) {
+          agreed();
           // The client shows its own guess at once; stock says nothing when it agrees.
           const w = r.byte();
           r.varint(); r.short(); r.byte(); r.varint();
           const guesses = list(r, () => [r.short(), itemText(r)] as const);
           const cursor = itemText(r);
           for (const [i, text] of guesses) slot(w, i, text);
-          if (guesses.length || cursor !== "empty") state("player", "cursor", cursor);
+          if (guesses.length || cursor !== "empty") state("player", "cursor", cursor); else emptied = now - WRITTEN;
         }
       } catch { /* a click on an item this cannot read: the server's answer still counts */ }
       continue;
@@ -769,6 +777,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       event("player", `unreadable ${name}`, String((e as Error).message));
     }
   }
+  agreed();
   for (const at of came.keys()) state("light", `open ${at}`, String(open.get(at) ?? Infinity));
   for (const [k, n] of roaming) state("roaming", k, n.toFixed(3));
   if (!options.join) return out.filter((f) => f.facet !== "join");
