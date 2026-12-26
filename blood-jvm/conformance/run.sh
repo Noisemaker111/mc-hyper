@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Leaves.java, Ciphers.java, Handles.java, Generics.java, Shortcuts.java, Modules.java, Patterns.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Leaves.java, Ciphers.java, Handles.java, Generics.java, Shortcuts.java, Modules.java, Patterns.java, Locks.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every 500 safepoints. Every method is compiled on its first call
 # (`BLOOD_JVM_JIT_AFTER=1`), so compiled code runs every case.
 # The cases run side by side, so the suite costs about as long as its slowest one.
@@ -52,6 +52,7 @@ run Generics Generics
 run Shortcuts Shortcuts
 run Modules Modules
 run Patterns Patterns
+run Locks Locks
 run Gc Gc
 run Files Files
 run Gc "Gc --gc-stress" --gc-stress 500
