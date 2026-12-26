@@ -120,10 +120,21 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
     LEAF_NONE
 }
 
+/// `ascii_bytes` in one copy.
+/// @derived java/lang/StringLatin1.newString
+priv fn ascii_copy(src: [i8]) -> Option<str> needs { AotBridgeC } {
+    if src.is_empty() { return .Some("") }
+    let bytes: Vec<u8> = Vec.filled(src.len(), 0u8)
+    AotBridgeC.mem_read(AotBridgeC.jit_bytes_addr(src), mut bytes.items.slice_mut(0u64, src.len()))
+    if !std.bytes.is_ascii(bytes.view_of()) { return .None }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    .Some(text)
+}
+
 /// The `String` constructor `STRING_INITS[which]` on the operands at `at`, when it copies ASCII characters out of a
 /// builder or an array. False, nothing changed, for any other source.
 /// @derived java/lang/String.<init>
-priv fn string_from_ascii(which: u32, at: u64, mut state: VmState) -> bool {
+priv fn string_from_ascii(which: u32, at: u64, mut state: VmState) -> bool needs { AotBridgeC } {
     let string = leaf_ref(state.eval_stack.view_of()[at])
     let source = leaf_ref(state.eval_stack.view_of()[at + 1u64])
     if string == 0u32 || source == 0u32 { return false }
@@ -138,7 +149,7 @@ priv fn string_from_ascii(which: u32, at: u64, mut state: VmState) -> bool {
             let .ByteArray { idx: bytes } = state.heap.kinds.view_of()[value.to_u64() - 1u64] else { return false }
             let all = state.heap.byte_arrays.view_of()[bytes.to_u64()].view_of()
             if count.to_u64() > all.len() { return false }
-            ascii_bytes(all[0u64..count.to_u64()])
+            ascii_copy(all[0u64..count.to_u64()])
         }
         .CharArray { idx } => {
             let all = state.heap.char_arrays.view_of()[idx.to_u64()].view_of()

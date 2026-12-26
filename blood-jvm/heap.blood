@@ -238,7 +238,7 @@ pub fn JvmHeap.set_ascii(mut h: JvmHeap, idx: u32, move text: str) {
 @inline(always)
 priv fn JvmHeap.know_ascii(mut h: JvmHeap, idx: u32, units: u64) {
     while h.str_infos.len() <= idx.to_u64() { h.str_infos.push(str_unknown()) }
-    h.str_infos[idx.to_u64()] = StrInfo { known: true, ascii: true, hashed: false, units: units.to_u32(), hash: 0i32 }
+    h.str_infos[idx.to_u64()] = StrInfo { known: true, ascii: true, hashed: false, interned: false, units: units.to_u32(), hash: 0i32 }
 }
 
 /// Cached facts about one host string.
@@ -248,12 +248,14 @@ pub struct StrInfo {
     pub known: bool
     pub ascii: bool
     pub hashed: bool
+    /// `JvmHeap.interned` names it.
+    pub interned: bool
     pub units: u32
     pub hash: i32
 }
 
 /// @derived java/lang/String.value
-priv fn str_unknown() -> StrInfo { StrInfo { known: false, ascii: false, hashed: false, units: 0u32, hash: 0i32 } }
+priv fn str_unknown() -> StrInfo { StrInfo { known: false, ascii: false, hashed: false, interned: false, units: 0u32, hash: 0i32 } }
 
 /// @derived java/lang/String.value
 pub fn JvmHeap.forget_string(mut h: JvmHeap, idx: u32) {
@@ -279,7 +281,7 @@ pub fn JvmHeap.str_info(mut h: JvmHeap, idx: u32) -> StrInfo {
     if cached.known { return cached }
     let ascii = std.text.is_ascii(h.strings.view_of()[at])
     let units = if ascii { h.strings.view_of()[at].len() } else { str_utf16_len(h.strings.view_of()[at]) }
-    let info = StrInfo { known: true, ascii, hashed: false, units: units.to_u32(), hash: 0i32 }
+    let info = StrInfo { known: true, ascii, hashed: false, interned: cached.interned, units: units.to_u32(), hash: 0i32 }
     h.str_infos[at] = info
     info
 }
@@ -306,7 +308,7 @@ pub fn JvmHeap.str_hash(mut h: JvmHeap, idx: u32) -> i32 {
     let info = h.str_info(idx)
     if info.hashed { return info.hash }
     let hash = java_string_hash(h.strings.view_of()[idx.to_u64()])
-    h.str_infos[idx.to_u64()] = StrInfo { known: true, ascii: info.ascii, hashed: true, units: info.units, hash }
+    h.str_infos[idx.to_u64()] = StrInfo { known: true, ascii: info.ascii, hashed: true, interned: info.interned, units: info.units, hash }
     hash
 }
 
@@ -319,6 +321,10 @@ pub fn JvmHeap.intern_string(mut h: JvmHeap, move text: str) -> u32 {
         return id
     }
     let id = h.alloc_string(text.clone())
+    if h.kinds.view_of()[id.to_u64() - 1u64] is .StringObj { idx } {
+        let _known = h.str_info(idx)
+        h.str_infos[idx.to_u64()].interned = true
+    }
     h.interned.insert(move text, id)
     id
 }

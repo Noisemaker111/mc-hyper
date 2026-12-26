@@ -228,7 +228,18 @@ priv fn mark_vals(mut marks: Vec<bool>, mut work: Vec<u32>, vals: [JvmVal]) {
 /// @derived JVMS §2.5.3 heap: automatic storage management
 priv fn trace_object(h: JvmHeap, id: u32, mut marks: Vec<bool>, mut work: Vec<u32>) {
     match h.kinds.view_of()[id.to_u64() - 1u64] {
-        .Instance { idx } => mark_vals(mut marks, mut work, h.fields_of(idx.to_u64()))
+        // Most of a heap is these: written out, the loop calls nothing for a value that is marked already.
+        .Instance { idx } => {
+            let count = marks.len()
+            for v in h.fields_of(idx.to_u64()) {
+                let .Ref { id: r } = v else { continue }
+                if r == 0u32 || r.to_u64() > count { continue }
+                let slot = r.to_u64() - 1u64
+                if marks[slot] { continue }
+                marks[slot] = true
+                work.push(r)
+            }
+        }
         .RefArray { idx } => {
             for r in h.ref_arrays.view_of()[idx.to_u64()].view_of() {
                 mark_id(mut marks, mut work, r)
@@ -354,9 +365,11 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
         let kind = state.heap.kinds.view_of()[slot]
         if kind is .Free { continue }
         if kind is .StringObj { idx } {
-            let text = state.heap.strings.view_of()[idx.to_u64()].clone()
-            if state.heap.interned.lookup(text) == .Some(slot.to_u32() + 1u32) {
-                let _dead = state.heap.interned.remove(text)
+            if idx.to_u64() < state.heap.str_infos.len() && state.heap.str_infos.view_of()[idx.to_u64()].interned {
+                let text = state.heap.strings.view_of()[idx.to_u64()].clone()
+                if state.heap.interned.lookup(text) == .Some(slot.to_u32() + 1u32) {
+                    let _dead = state.heap.interned.remove(text)
+                }
             }
             let _value = state.heap.string_value_refs.remove(idx)
             let _coder = state.heap.string_coders.remove(idx)
