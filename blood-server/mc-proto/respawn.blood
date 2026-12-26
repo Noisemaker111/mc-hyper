@@ -4,11 +4,6 @@
 /// @derived net/minecraft/server/players/PlayerList.respawn
 namespace mc_proto
 
-/// The data version of 1.21.2.
-priv const LOADED_SINCE: i32 = 4080
-/// @derived net/minecraft/server/level/ServerPlayer.tickClientLoadTimeout
-priv const LOAD_TICKS: u8 = 60u8
-
 const S2C_INITIALIZE_BORDER: i32 = 0x25
 const S2C_TICKING_STATE: i32 = 0x71
 const S2C_TICKING_STEP: i32 = 0x72
@@ -291,14 +286,6 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     let known: Vec<mc_world.ChunkPos> = slots[si].conn.sent_chunks.clone()
     if cx != slots[si].conn.current_chunk_x || cz != slots[si].conn.current_chunk_z {
         stream_chunks_for_player(mut slots, si, cx, cz, mut host)
-    }
-    // Since 1.21.2 the tracker shows them again when the player next changes chunk or has had time to
-    // load, not with the answer to the respawn.
-    if host.begun_in >= LOADED_SINCE {
-        slots[si].conn.retrack = known
-        slots[si].conn.retrack_from = mc_world.ChunkPos { x: cx, z: cz }
-        slots[si].conn.retrack_in = LOAD_TICKS
-        return
     }
     for cp in known.view_of() {
         if vec_contains_chunk(slots[si].conn.sent_chunks.view_of(), cp) { send_drops_in(mut slots[si].conn, mut host, cp) }
