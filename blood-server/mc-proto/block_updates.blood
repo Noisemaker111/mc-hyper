@@ -241,6 +241,11 @@ pub fn update_readers(mut host: WorldHost, pos: mc_world.BlockPos, block: u32) {
     }
 }
 
+/// The data version of 1.21.9.
+///
+/// @derived net/minecraft/world/level/block/entity/JukeboxBlockEntity.setRemoved
+priv const SILENCED_SINCE: i32 = 4554
+
 /// Puts `state` at `pos` and lets everything that follows from it happen. False when nothing changed.
 ///
 /// @derived net/minecraft/world/level/Level.setBlock
@@ -272,6 +277,8 @@ pub fn after_change(mut host: WorldHost, pos: mc_world.BlockPos, old: u32, new: 
     if old != new { on_removed(mut host, pos, old, new, moved) }
     // Whatever takes a beacon away hears it stop.
     if !same_kind(old, new) && mc_world.block_entity_type_1211(old) is .Some(14u8) { block_sound(mut host, pos, sound_id("block.beacon.deactivate"), 1.0f32, 1.0f32, 0) }
+    // Since 1.21.9 a jukebox that is taken away stops its song, one playing or not.
+    if host.begun_in >= SILENCED_SINCE && !same_kind(old, new) && mc_world.block_entity_type_1211(old) is .Some(4u8) { note_level_event(mut host, 1011, pos, 0) }
     if !same_kind(get_block_or_air(host, pos), new) { return }
     on_placed(mut host, pos, new, old, moved)
     if get_block_or_air(host, pos) != new { return }
