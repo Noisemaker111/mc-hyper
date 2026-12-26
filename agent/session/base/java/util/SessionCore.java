@@ -211,6 +211,13 @@ public final class SessionCore {
             settle(server);
             say("T " + tick + " " + framesOut.get() + " " + spent + " " + QUEUE.size());
             String line = in.readLine();
+            // "W <count>": one player's packets are decoded before the next player's are sent, so theirs reach the game in that order.
+            for (; line != null && line.startsWith("W "); line = in.readLine()) {
+                begun();
+                decoded(Long.parseLong(line.substring(2)));
+                settle(server);
+                say("W");
+            }
             if (line == null) throw new IOException("the driver went away");
             String[] p = line.split(" ");
             if (p[0].equals("S")) {
@@ -218,11 +225,8 @@ public final class SessionCore {
                 server.getClass().getMethod("halt", boolean.class).invoke(server, false);
             } else {
                 long want = Long.parseLong(p[1]);
-                if (want > 0 && !timing) { startCpu = cpu.getAsLong(); startWall = System.nanoTime(); startProcess = processCpu.getAsLong(); others(OTHERS); timing = true; }
-                for (long t0 = System.nanoTime(); framesIn.get() < want; ) {
-                    if (System.nanoTime() - t0 > 60_000_000_000L) throw new IOException("got " + framesIn.get() + " of " + want + " packets");
-                    java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
-                }
+                if (want > 0) begun();
+                decoded(want);
                 settle(server);
                 if (p.length > 2) while (open(server)) java.util.concurrent.locks.LockSupport.parkNanos(20_000L); // the player just left
             }
@@ -232,6 +236,18 @@ public final class SessionCore {
             e.printStackTrace();
             Runtime.getRuntime().halt(97);
         } finally { still = false; }
+    }
+
+    private static void begun() {
+        if (timing) return;
+        startCpu = cpu.getAsLong(); startWall = System.nanoTime(); startProcess = processCpu.getAsLong(); others(OTHERS); timing = true;
+    }
+
+    private static void decoded(long want) throws IOException {
+        for (long t0 = System.nanoTime(); framesIn.get() < want; ) {
+            if (System.nanoTime() - t0 > 60_000_000_000L) throw new IOException("got " + framesIn.get() + " of " + want + " packets");
+            java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
+        }
     }
 
     private static Object server;
