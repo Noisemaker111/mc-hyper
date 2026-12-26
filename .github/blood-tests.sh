@@ -6,8 +6,9 @@ case "$1" in
   blood)
     # Every other member of the workspace, read from it, so that a new package is never left out.
     # By name (`-k`): naming a package itself also runs every test elsewhere that uses it.
-    which=$(grep -oP '"\K[^", ]+(?=")' workspace.blood | while read -r d; do grep -m1 -oP '^ *name: *"\K[^"]+' "$d/package.blood"; done | grep -vx mc_proto | sed 's/.*/-k &./')
+    which=$(grep -oP '"\K[^", ]+(?=")' workspace.blood | while read -r d; do grep -m1 -oP '^ *name: *"\K[^"]+' "$d/package.blood"; done | grep -vxE 'mc_proto|worldgen' | sed 's/.*/-k &./')
     which="$which --skip-tag terrain" ;;
+  blood-worldgen) which="-k worldgen. --skip-tag terrain" ;;
   blood-proto) which="-k mc_proto. --skip-tag terrain" ;;
   blood-terrain) which="--tag terrain" ;;
   *) echo "no such job: $1"; exit 2 ;;
