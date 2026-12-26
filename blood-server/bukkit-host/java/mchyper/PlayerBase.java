@@ -273,6 +273,12 @@ public abstract class PlayerBase implements Player {
     public boolean isSwimming() { return Bridge.ask(Bridge.PLAYER, entity, 23, 0, 0, 0) != 0; }
     public boolean isSneaking() { return Bridge.ask(Bridge.PLAYER, entity, 8, 0, 0, 0) != 0; }
     public double getEyeHeight() { return isSneaking() ? 1.27 : 1.62; }
+    public double getEyeHeight(boolean ignorePose) { return ignorePose ? 1.62 : getEyeHeight(); }
+    public org.bukkit.util.BoundingBox getBoundingBox() {
+        Location at = getLocation();
+        double tall = isGliding() || isSwimming() ? 0.6 : isSneaking() ? 1.5 : 1.8;
+        return new org.bukkit.util.BoundingBox(at.getX() - 0.3, at.getY(), at.getZ() - 0.3, at.getX() + 0.3, at.getY() + tall, at.getZ() + 0.3);
+    }
     public Location getEyeLocation() { return getLocation().add(0, getEyeHeight(), 0); }
 
     public boolean teleport(Location to) {
@@ -307,7 +313,13 @@ public abstract class PlayerBase implements Player {
     }
 
     public boolean isOp() { return Log.ops.contains(name); }
-    public void setOp(boolean value) { throw Log.missing("Player.setOp"); }
+    public void setOp(boolean value) {
+        if (value == isOp()) return;
+        if (value) Log.ops.add(name);
+        else Log.ops.remove(name);
+        recalculatePermissions();
+        act("op " + (value ? 1 : 0));
+    }
 
     // ---- kicking, game mode, commands --------------------------------------------------
 
