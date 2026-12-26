@@ -186,9 +186,14 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
     send_world_notes(mut slots, mut host)
     for dim in 0u8..3u8 {
         let level: u32 = host.pack.side.levels[dim.to_u64()]
+        // A lid going up or down is told where the block still is one that has it.
+        let events = host.pack.vm.view_of()[0u64].object_field(level, "field_13950")
+        if host.pack.number(events, "isEmpty", "()Z", [])? == 0i32 { let _told = pack_call(mut host, level, "method_14192", "()V", [])? }
         if has_tickers(host, level) { let _ran = pack_call(mut host, level, "method_18471", "()V", [])? }
         pack_tick_event(mut host, "END_WORLD_TICK", "onEndTick", world_event, level)?
     }
+    let now: i64 = host.wall_s
+    for i in 0u64..slots.len() { if slots[i].active && slots[i].conn.phase == ConnPhase.Play { pack_tick_player(mut slots[i].conn, now, mut host)? } }
     pack_tick_event(mut host, "END_SERVER_TICK", "onEndTick", server_event, server)?
     pack_take_world(mut slots, mut host)?
     for i in 0u64..slots.len() {

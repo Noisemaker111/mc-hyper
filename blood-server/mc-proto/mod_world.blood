@@ -25,6 +25,8 @@ priv struct PackPlayer {
     told: Option<(f32, f32, bool, i32)> = .None
     /// What of it the Blood server has taken over last: their stacks, place and menu, by the layer's own objects.
     taken: Vec<u32> = []
+    /// Their things have changed since the mods last judged what they came to hold.
+    unjudged: bool = true
 }
 
 /// A block of a mod's the Blood server wants changed, which only the mod's own code can do.
@@ -34,6 +36,8 @@ priv struct PackSet {
     pos: mc_world.BlockPos
     state: u32
     flags: u32
+    /// Put there by a command, which has a block take its form from its neighbours first and tells them after.
+    told: bool
 }
 
 /// A chunk's blocks as the layer has them.
@@ -47,6 +51,8 @@ pub struct PackSide {
     players: Vec<PackPlayer> = []
     sets: Vec<PackSet> = []
     copies: Map<jvm.PackPlace, PackCopy> = Map.new()
+    /// A command is putting blocks.
+    telling: bool = false
     /// The Blood server is taking over what the layer did.
     taking: bool = false
     /// Kinds of entity a mod put in the world that the Blood server cannot take over, each said once.
@@ -291,6 +297,8 @@ priv fn pack_feed(mut host: WorldHost, conn_id: u64, packet_id: i32, payload: [u
 /// @derived net/minecraft/server/players/PlayerList.placeNewPlayer
 priv const JOIN_WRITES: str = "class_2658 class_8042 class_2713 class_2708 class_2661"
 priv const COMMANDS_PACKET: str = "class_2641"
+/// `ClientboundSystemChatPacket`, which tells what somebody has achieved.
+priv const CHAT_PACKET: str = "class_7439"
 
 /// Puts the player's double into the layer's world: the client has finished configuring.
 ///
@@ -316,6 +324,7 @@ priv fn pack_enter(mut conn: ConnState, mut host: WorldHost) needs { std.sys.Fs,
     let player = pack_object(mut host, list, "method_14602", "(Ljava/util/UUID;)Lnet/minecraft/class_3222;", [.Ref { id }])?
     if player == 0u32 { fail .Stopped { why: "the pack did not let the player in" } }
     host.pack.vm[0u64].pin(player)
+    pack_own_advancements(player, mut host)?
     host.pack.side.players.push(PackPlayer { conn_id, player, held: Vec.filled<ItemStack>(SHARED_SLOTS, ItemStack.empty()) })
     let .Some(join) = host.pack.join_of(conn_id) else { return }
     for p in host.pack.drain(join)?.view_of() {
@@ -385,6 +394,7 @@ priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.
         let st = shared_slot(conn, i)
         if host.pack.side.players[at].held[i] == st { continue }
         host.pack.side.players[at].held[i] = st
+        host.pack.side.players[at].unjudged = true
         let made = pack_stack(mut host, st)?
         let _put = pack_call(mut host, inventory, "method_5447", "(ILnet/minecraft/class_1799;)V", [.Int { v: i.to_i64().to_i32() }, .Ref { id: made }])?
     }
@@ -680,6 +690,71 @@ priv fn pack_player_changed(host: WorldHost, conn_id: u64) -> bool {
     pack_player_marks(host, host.pack.side.players[at].player) != host.pack.side.players[at].taken
 }
 
+/// A player's double has its turn: the window a mod opened tells what changed in it and shuts once they are too far off or
+/// its block has gone, and what they came to hold is judged by the mods' own advancements.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.tick
+priv fn pack_tick_player(mut conn: ConnState, now: i64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let .Some(at) = pack_player_at(host, conn.id) else { return }
+    let player: u32 = host.pack.side.players[at].player
+    let points: i32 = host.pack.vm.view_of()[0u64].number_of(player, "field_7495")
+    let own: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7498")
+    let menu: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7512")
+    if menu != own {
+        let _told = pack_call(mut host, menu, "method_7623", "()V", [])?
+        if host.pack.number(menu, "method_7597", "(Lnet/minecraft/class_1657;)Z", [.Ref { id: player }])? == 0i32 { let _shut = pack_call(mut host, player, "method_7346", "()V", [])? }
+    } else if host.pack.side.players[at].unjudged || pack_player_changed(host, conn.id) {
+        // Of its own window the client hears from the Blood server.
+        host.pack.vm[0u64].state.image.world.heard.insert("net/minecraft/$CHAT_PACKET")
+        let told = try pack_call(mut host, own, "method_7623", "()V", [])
+        host.pack.vm[0u64].state.image.world.heard.clear()
+        let _said = told?
+    }
+    host.pack.side.players[at].unjudged = false
+    pack_take_progress(mut conn, player, now, mut host)?
+    let earned: i32 = host.pack.vm.view_of()[0u64].number_of(player, "field_7495") - points
+    if earned != 0i32 { give_points(mut conn, earned) }
+}
+
+/// Takes over what a player has newly done of the mods' advancements.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.flushDirty
+priv fn pack_take_progress(mut conn: ConnState, player: u32, now: i64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let vm = host.pack.vm.view_of()
+    let done = vm[0u64].object_field(player, "field_13970")
+    let changed = vm[0u64].object_field(done, "field_13388")
+    let progress = vm[0u64].object_field(done, "field_41735")
+    let list = host.pack.hold(pack_object(mut host, changed, "toArray", "()[Ljava/lang/Object;", [])?)
+    let holders = host.pack.vm.view_of()[0u64].objects_of(list)
+    if holders.is_empty() { return }
+    for holder in holders.view_of() {
+        let name = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(holder, "comp_1919"), "toString", "()Ljava/lang/String;", [])?
+        let id = host.pack.vm.view_of()[0u64].text_of(name)
+        let state = pack_object(mut host, progress, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: holder }])?
+        let names = pack_object(mut host, state, "method_734", "()Ljava/lang/Iterable;", [])?
+        let met = host.pack.hold(pack_object(mut host, names, "toArray", "()[Ljava/lang/Object;", [])?)
+        let whole: bool = host.pack.number(state, "method_740", "()Z", [])? != 0i32
+        let named: Vec<str> = []
+        for text in host.pack.vm.view_of()[0u64].objects_of(met) { named.push(host.pack.vm.view_of()[0u64].text_of(text)) }
+        note_progress(mut conn, id, named.view_of(), whole, now)
+    }
+    let _seen = pack_call(mut host, changed, "clear", "()V", [])?
+}
+
+/// The game's own advancements are judged by the Blood server, so the layer stops listening for them.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.unregisterListeners
+priv fn pack_own_advancements(player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    let all = pack_object(mut host, pack_object(mut host, server, "method_3851", "()Lnet/minecraft/class_2989;", [])?, "method_12893", "()Ljava/util/Collection;", [])?
+    let list = host.pack.hold(pack_object(mut host, all, "toArray", "()[Ljava/lang/Object;", [])?)
+    let done = host.pack.vm.view_of()[0u64].object_field(player, "field_13970")
+    for holder in host.pack.vm.view_of()[0u64].objects_of(list) {
+        let space = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(holder, "comp_1919"), "method_12836", "()Ljava/lang/String;", [])?
+        if host.pack.vm.view_of()[0u64].text_of(space) == "minecraft" { let _left = pack_call(mut host, done, "method_12880", "(Lnet/minecraft/class_8779;)V", [.Ref { id: holder }])? }
+    }
+}
+
 /// Passes on what the layer has written for every player.
 ///
 /// @derived net/minecraft/network/Connection.flushChannel
@@ -692,6 +767,9 @@ priv fn pack_pass_packets(mut slots: Vec<SessionSlot>, mut host: WorldHost) need
         }
     }
 }
+
+/// @derived none
+priv fn jval_ref(v: jvm.JvmVal) -> u32 { if v is .Ref { id } { id } else { 0u32 } }
 
 /// @derived none
 pub fn is_pack_state(host: WorldHost, state: u32) -> bool { host.pack.runs() && host.books.pack.blocks.at(state).is_some() }
@@ -815,15 +893,26 @@ pub fn pack_join(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) nee
     }
 }
 
-/// @derived net/minecraft/world/level/Level.setBlock
+/// @derived net/minecraft/world/level/Level.setBlock, net/minecraft/commands/arguments/blocks/BlockInput.place, net/minecraft/server/commands/FillCommand.fillBlocks
 priv fn pack_set_blocks(mut slots: Vec<SessionSlot>, sets: [PackSet], mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack_sync_blocks(mut host)?
+    let told: Vec<(u32, u32, u32)> = []
     for s in sets {
         let level: u32 = host.pack.side.levels[s.dim.to_u64()]
         let state = host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: s.state.to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
         let pos = pack_pos(mut host, s.pos)?
-        let _set = pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])?
+        if s.told {
+            // What it held goes with it.
+            let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pos }])?
+            let _cleared = host.pack.static_call("net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
+            let shaped = host.pack.static_call("net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])?
+            // What has nothing to hold it is put there all the same.
+            if shaped is .Some(.Ref { id }) && id != 0u32 && host.pack.number(id, "method_26215", "()Z", [])? == 0i32 { state = .Ref { id: host.pack.hold(id) } }
+        }
+        if pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])? is .Some(.Int { v: 0i32 }) { continue }
+        if s.told { told.push((level, pos, pack_object(mut host, jval_ref(state), "method_26204", "()Lnet/minecraft/class_2248;", [])?)) }
     }
+    for (level, pos, block) in told.view_of() { let _told = pack_call(mut host, level, "method_8408", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2248;)V", [.Ref { id: pos }, .Ref { id: block }])? }
     pack_take_world(mut slots, mut host)?
     pack_pass_packets(mut slots, mut host)?
 }
@@ -848,7 +937,7 @@ pub fn pack_settle(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std
 pub fn leave_to_pack(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, flags: u32) -> bool {
     if host.pack.side.levels.is_empty() || host.pack.side.taking { return false }
     if !is_pack_state(host, state) && !is_pack_state(host, get_block_or_air(host, pos)) { return false }
-    host.pack.side.sets.push(PackSet { dim: host.tick_sched.dim, pos, state, flags })
+    host.pack.side.sets.push(PackSet { dim: host.tick_sched.dim, pos, state, flags, told: host.pack.side.telling })
     true
 }
 
