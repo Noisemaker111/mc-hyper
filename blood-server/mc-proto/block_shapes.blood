@@ -324,27 +324,11 @@ priv fn shrunk(b: Box) -> Box {
     Box { lo: [b.lo[0u64] + 0.00001, b.lo[1u64] + 0.00001, b.lo[2u64] + 0.00001], hi: [b.hi[0u64] - 0.00001, b.hi[1u64] - 0.00001, b.hi[2u64] - 0.00001] }
 }
 
-/// How far a player has gone since the last tick, and since when a teleport is unanswered.
+/// The teleport a client is waited for, and the tick it was last asked in.
 @derive(Copy)
 pub struct Pace {
-    /// Where the last tick saw them, after which teleport, and the moves sent since.
-    x: f64 = 0.0
-    y: f64 = 0.0
-    z: f64 = 0.0
-    after: i32 = 0
-    moves: i32 = 0
-    /// The teleport waited for, and the tick it was last asked in.
     asked: i32 = 0
     asked_at: i64 = 0
-}
-
-/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.resetPosition
-pub fn step_pace(mut conn: ConnState) {
-    conn.pace.x = conn.x
-    conn.pace.y = conn.y
-    conn.pace.z = conn.z
-    conn.pace.after = conn.teleport_id
-    conn.pace.moves = 0
 }
 
 /// Whether the client has not yet answered the last teleport. Nothing they click counts until then.
@@ -366,22 +350,9 @@ pub fn ask_teleport_again(mut conn: ConnState, now: i64) {
     }
 }
 
-/// Whether a player has gone further since the last tick than ten blocks a move, beside their own speed.
-///
-/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
-priv fn moved_too_quickly(mut conn: ConnState, host: WorldHost, to: (f64, f64, f64)) -> bool {
-    if conn.sleeping || !host.ticking { return false }
-    conn.pace.moves += 1
-    if conn.gliding && host.rules.is_on("disableElytraMovementCheck") { return false }
-    let from: (f64, f64, f64) = if conn.pace.after == conn.teleport_id { (conn.pace.x, conn.pace.y, conn.pace.z) } else { (conn.x, conn.y, conn.z) }
-    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
-    let own: f64 = conn.speed[0u64] * conn.speed[0u64] + conn.speed[1u64] * conn.speed[1u64] + conn.speed[2u64] * conn.speed[2u64]
-    let moves: i32 = if conn.pace.moves > 5 { 1 } else { conn.pace.moves }
-    dx * dx + dy * dy + dz * dz - own > (if conn.gliding { 300.0 } else { 100.0 }) * moves.to_f64()
-}
-
 /// Whether a player may be where their client says: not if blocks would have stopped them more than
 /// a quarter of a block short, nor inside a block they were not in before.
+/// Not built: stock's limit on how fast a player may go.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
 priv fn may_move_to(conn: ConnState, host: WorldHost, x: f64, y: f64, z: f64) -> bool {
@@ -407,7 +378,7 @@ priv fn may_move_to(conn: ConnState, host: WorldHost, x: f64, y: f64, z: f64) ->
 pub fn take_move(mut conn: ConnState, host: WorldHost, to: (f64, f64, f64), look: (f32, f32), on_ground: bool) -> bool {
     let (x, y, z) = to
     let (yaw, pitch) = look
-    if !moved_too_quickly(mut conn, host, to) && may_move_to(conn, host, x, y, z) {
+    if may_move_to(conn, host, x, y, z) {
         move_player(mut conn, x, y, z, on_ground)
         conn.yaw = yaw
         conn.pitch = pitch
