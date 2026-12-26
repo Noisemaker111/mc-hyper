@@ -33,7 +33,7 @@ The layer is to shrink, family by family, as the Blood engine takes over.
 | Registered | 44 blocks, 55 items, 3,608 block states of their own |
 | Joining | the mods' own code answers: registry sync, channels, tags, every registry |
 
-The Blood world holds the mods' blocks and items: they are placed, given, named, sent and saved by their own ids. A click with or on one, a break and a mod's own menu go to the mod, which reads the world through the Blood server's chunks; what it changes, sends or spawns comes back into the Blood world.
+The Blood world holds the mods' blocks and items: they are placed, given, named, sent and saved by their own ids. A click with or on one, a break and a mod's own menu go to the mod, which reads the world through the Blood server's chunks; what it changes, sends or spawns comes back into the Blood world, with whatever data it put on an item.
 
 1. **Time passes only for the mods' own blocks.** The ticks they ask for, their random ticks, their block entities and the server's tick event reach them, each in the Blood world's order and saved with the chunk (`blood-server/mc-proto/mod_ticks.blood`). A mod that changes what a mob, orb or item does by itself (Clumps, Let Me Despawn) still does nothing, because of the next point.
 2. **Mobs, dropped items, orbs and other players of the Blood world are not in the layer**, so a mod does not find them.
