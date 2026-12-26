@@ -158,7 +158,7 @@ priv fn feature_block_entities(p: overworld.Proto) -> Vec<DiskBlockEntity> {
         if fitted { continue }
         let place: i32 = k.place.to_i64().to_i32()
         out.push(DiskBlockEntity {
-            id: worldgen.state_id_to_block_name_1211(p.blocks[k.place.to_u64()]).clone(),
+            id: state_name(p.blocks[k.place.to_u64()].to_u32()).clone(),
             x: p.cx * 16 + (place & 15),
             y: (place >> 8) - 64,
             z: p.cz * 16 + ((place >> 4) & 15),
@@ -236,7 +236,7 @@ priv fn put_spawners(mut root: anvil.NbtRoot, p: overworld.Proto) {
         let place: i32 = p.fittings[i].place.to_i64().to_i32()
         let c = move given.value
         // The game's trial spawners say no kind; saving one says its block's.
-        if c.find_index("id") is .None { c.set("id", anvil.NbtTag.String { v: worldgen.state_id_to_block_name_1211(p.blocks[p.fittings[i].place.to_u64()]).clone() }) }
+        if c.find_index("id") is .None { c.set("id", anvil.NbtTag.String { v: state_name(p.blocks[p.fittings[i].place.to_u64()].to_u32()).clone() }) }
         for k in 0u64..p.keepers.len() {
             if p.keepers[k].place != p.fittings[i].place { continue }
             // An End city's chests are blank in its templates: what is in them is said by a mark above.
@@ -267,7 +267,7 @@ priv fn feature_ticks(p: overworld.Proto) -> Vec<SavedTick> {
         let place: i32 = at.to_i64().to_i32()
         out.push(SavedTick {
             pos: BlockPos { x: p.cx * 16 + (place & 15), y: (place >> 8) - 64, z: p.cz * 16 + ((place >> 4) & 15) },
-            what: worldgen.state_id_to_block_name_1211(state).clone(),
+            what: state_name(state.to_u32()).clone(),
             fluid,
             delay: 0,
             priority: 0,
@@ -360,7 +360,9 @@ priv fn ground_sections(blocks: [u16], biomes: [u8]) -> Vec<ChunkSection> {
     let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
     for si in 0u64..SECTIONS_PER_CHUNK {
         let from: u64 = si * SECTION_VOLUME
-        let sec = ChunkSection.from_states((si.to_i32() - 4i32).to_i8(), blocks[from..from + SECTION_VOLUME])
+        let wide: Vec<u32> = Vec.with_capacity<u32>(SECTION_VOLUME)
+        for i in from..from + SECTION_VOLUME { wide.push(blocks[i].to_u32()) }
+        let sec = ChunkSection.from_states((si.to_i32() - 4i32).to_i8(), wide.view_of())
         let cells: Vec<u8> = Vec.with_capacity<u8>(64u64)
         let mixed = false
         for i in 0u64..64u64 {

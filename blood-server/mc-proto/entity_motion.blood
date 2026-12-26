@@ -146,9 +146,9 @@ pub fn box_at(x: f64, y: f64, z: f64, half: f64, tall: f64) -> Box {
 /// How much of its speed the ground under something leaves it.
 ///
 /// @derived net/minecraft/world/level/block/Block.getFriction
-pub fn ground_friction(host: WorldHost, state: u16) -> f64 {
+pub fn ground_friction(host: WorldHost, state: u32) -> f64 {
     if host.books.pack.facts.of(state) is .Some(f) { return f.friction.to_f64() }
-    match worldgen.state_id_to_block_name_1211(state) {
+    match mc_world.state_name(state) {
         "minecraft:ice" | "minecraft:packed_ice" | "minecraft:frosted_ice" => 0.98,
         "minecraft:blue_ice" => 0.989,
         "minecraft:slime_block" => 0.8,
@@ -189,7 +189,7 @@ pub fn move_drop(mut host: WorldHost, mut d: DroppedItem) -> bool {
         if abs_f64(got[0u64] - way[0u64]) > 1.0e-5 { d.vx = 0.0 }
         if abs_f64(got[2u64] - way[2u64]) > 1.0e-5 { d.vz = 0.0 }
         if got[1u64] != way[1u64] { d.vy = 0.0 }
-        let under: u16 = host.get_block_in_dim(d.dimension, falling_place(d.x, d.y - 0.9999989867210388, d.z)) catch { _ => mc_world.AIR_STATE }
+        let under: u32 = host.get_block_in_dim(d.dimension, falling_place(d.x, d.y - 0.9999989867210388, d.z)) catch { _ => mc_world.AIR_STATE }
         let keep: f64 = if d.grounded { ground_friction(host, under) * 0.98 } else { 0.98 }
         d.vx *= keep
         d.vy *= 0.98
@@ -221,7 +221,7 @@ priv fn carried_by(host: WorldHost, mut d: DroppedItem, kind: u8, force: f64) ->
         for y in floor_f64_i32(low)..(floor_f64_i32(d.y + 0.249) + 1) {
             for z in floor_f64_i32(d.z - 0.124)..(floor_f64_i32(d.z + 0.124) + 1) {
                 let pos = mc_world.BlockPos { x, y, z }
-                let state: u16 = host.get_block_in_dim(d.dimension, pos) catch { _ => continue }
+                let state: u32 = host.get_block_in_dim(d.dimension, pos) catch { _ => continue }
                 if fluid_of(state).kind != kind { continue }
                 let top: f64 = y.to_f64() + fluid_top(host, d.dimension, pos, state)
                 if top < low { continue }
@@ -258,11 +258,11 @@ priv fn unit_way(v: [f64; 3]) -> [f64; 3] {
 /// falls along.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.getFlow
-priv fn flow_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> [f64; 3] {
+priv fn flow_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> [f64; 3] {
     let own = fluid_of(state)
     let way: [f64; 3] = [0.0, 0.0, 0.0]
     for side in NORTH..(EAST + 1u64) {
-        let next: u16 = host.get_block_in_dim(dim, step(pos, side)) catch { _ => mc_world.AIR_STATE }
+        let next: u32 = host.get_block_in_dim(dim, step(pos, side)) catch { _ => mc_world.AIR_STATE }
         let there = fluid_of(next)
         if there.kind != 0u8 && there.kind != own.kind { continue }
         let drop: f64 = 0.0
@@ -289,9 +289,9 @@ priv fn flow_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) ->
 
 /// @derived net/minecraft/world/level/material/FlowingFluid.isSolidFace
 priv fn walls_flow(host: WorldHost, dim: u8, pos: mc_world.BlockPos, side: u64, kind: u8) -> bool {
-    let state: u16 = host.get_block_in_dim(dim, pos) catch { _ => return false }
+    let state: u32 = host.get_block_in_dim(dim, pos) catch { _ => return false }
     if fluid_of(state).kind == kind { return false }
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+    let name: str = mc_world.state_name(state)
     name != "minecraft:ice" && name != "minecraft:frosted_ice" && sturdy(host, state, side)
 }
 
@@ -301,10 +301,10 @@ pub fn falling_place(x: f64, y: f64, z: f64) -> mc_world.BlockPos { mc_world.Blo
 /// How high the fluid in a block stands, up to 1; 0 with none.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.getHeight
-priv fn fluid_top(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> f64 {
+priv fn fluid_top(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> f64 {
     let f = fluid_of(state)
     if f.kind == 0u8 { return 0.0 }
-    let over: u16 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
+    let over: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
     if fluid_of(over).kind == f.kind { 1.0 } else { f.amount.to_f64() / 9.0 }
 }
 
@@ -318,7 +318,7 @@ priv fn push_out(host: WorldHost, mut d: DroppedItem, force: f64) {
     let best: (i32, i32, i32) = (0, 1, 0)
     let least: f64 = 1.0e9
     for s in sides.view_of() {
-        let there: u16 = host.get_block_in_dim(d.dimension, mc_world.BlockPos { x: at.x + s.0, y: at.y + s.1, z: at.z + s.2 }) catch { _ => continue }
+        let there: u32 = host.get_block_in_dim(d.dimension, mc_world.BlockPos { x: at.x + s.0, y: at.y + s.1, z: at.z + s.2 }) catch { _ => continue }
         let whole: bool = for side in 0u64..6u64 { if !sturdy(host, there, side) { break false } } else { true }
         if whole { continue }
         let part: f64 = if s.0 != 0 { inner[0u64] } else if s.1 != 0 { inner[1u64] } else { inner[2u64] }

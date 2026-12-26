@@ -9,7 +9,7 @@ namespace mc_proto
 /// @derived net/minecraft/world/level/block/RailState
 priv struct RailEnds {
     pos: mc_world.BlockPos
-    state: u16
+    state: u32
     /// Powered, detector and activator rails never curve.
     straight: bool
     ends: Vec<mc_world.BlockPos>
@@ -19,7 +19,7 @@ priv struct RailEnds {
 priv fn rail_at(host: WorldHost, pos: mc_world.BlockPos) -> bool { is_any_rail(get_block_or_air(host, pos)) }
 
 /// @derived net/minecraft/tags/BlockTags.RAILS
-pub fn is_any_rail(state: u16) -> bool {
+pub fn is_any_rail(state: u32) -> bool {
     mc_world.is_rail_state(state) || update_kind(state) == ACTS_POWERED_RAIL
 }
 
@@ -46,7 +46,7 @@ priv fn rail_ends(pos: mc_world.BlockPos, shape: str) -> Vec<mc_world.BlockPos> 
 }
 
 /// @derived net/minecraft/world/level/block/RailState.<init>
-priv fn rail_of(pos: mc_world.BlockPos, state: u16) -> RailEnds {
+priv fn rail_of(pos: mc_world.BlockPos, state: u32) -> RailEnds {
     RailEnds { pos, state, straight: !mc_world.is_regular_rail_state(state), ends: rail_ends(pos, shape_prop(state, "shape")) }
 }
 
@@ -55,7 +55,7 @@ priv fn rail_of(pos: mc_world.BlockPos, state: u16) -> RailEnds {
 /// @derived net/minecraft/world/level/block/RailState.getRail
 priv fn find_rail(host: WorldHost, pos: mc_world.BlockPos) -> Option<RailEnds> {
     for at in [pos, step(pos, UP), step(pos, DOWN)] {
-        let state: u16 = get_block_or_air(host, at)
+        let state: u32 = get_block_or_air(host, at)
         if is_any_rail(state) { return .Some(rail_of(at, state)) }
     }
     .None
@@ -128,7 +128,7 @@ priv fn turn_rail(mut host: WorldHost, mut r: RailEnds, to: mc_world.BlockPos) {
     let shape: str = if w || e { "east_west" } else { "north_south" }
     let curve: str = rail_curve(n, s, w, e)
     if !r.straight && !curve.is_empty() { shape = move curve }
-    let next: u16 = worldgen.state_with_prop_1211(r.state, "shape", rail_climb(host, r.pos, shape))
+    let next: u32 = mc_world.state_with_prop(r.state, "shape", rail_climb(host, r.pos, shape))
     let _ = put_state(mut host, r.pos, next, 3u32)
 }
 
@@ -136,7 +136,7 @@ priv fn turn_rail(mut host: WorldHost, mut r: RailEnds, to: mc_world.BlockPos) {
 /// there afterwards. `fresh` for one just put down.
 ///
 /// @derived net/minecraft/world/level/block/RailState.place
-priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, fresh: bool) -> u16 {
+priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, fresh: bool) -> u32 {
     let was: str = shape_prop(state, "shape").clone()
     let n: bool = rail_answers(host, pos, NORTH)
     let s: bool = rail_answers(host, pos, SOUTH)
@@ -161,7 +161,7 @@ priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, fresh
     }
     shape = rail_climb(host, pos, shape)
     if shape.is_empty() { shape = move was }
-    let next: u16 = worldgen.state_with_prop_1211(state, "shape", shape)
+    let next: u32 = mc_world.state_with_prop(state, "shape", shape)
     if !fresh && get_block_or_air(host, pos) == next { return next }
     let _ = put_state(mut host, pos, next, 3u32)
     for end in rail_ends(pos, shape).view_of() {
@@ -176,15 +176,15 @@ priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, fresh
 /// A new rail joins those around it, and one that takes power looks for it.
 ///
 /// @derived net/minecraft/world/level/block/BaseRailBlock.onPlace
-priv fn rail_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
-    let now: u16 = join_rail(mut host, pos, state, true)
+priv fn rail_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let now: u32 = join_rail(mut host, pos, state, true)
     if is_any_rail(now) && !mc_world.is_regular_rail_state(now) { neighbor_changed(mut host, pos, now, now, pos) }
 }
 
 /// Whether nothing holds a rail up: the block under it, or the one it climbs onto.
 ///
 /// @derived net/minecraft/world/level/block/BaseRailBlock.shouldBeRemoved
-priv fn rail_falls(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+priv fn rail_falls(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
     if !supported_at(host, DIM_OVERWORLD, pos, state) { return true }
     let side: u64 = match shape_prop(state, "shape") {
         "ascending_north" => NORTH,
@@ -199,7 +199,7 @@ priv fn rail_falls(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool 
 /// Power changing beside a rail with three neighbours throws the switch.
 ///
 /// @derived net/minecraft/world/level/block/RailBlock.updateState
-priv fn rail_switch(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, by: u16) {
+priv fn rail_switch(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, by: u32) {
     if !gives_signals(by) { return }
     let around: u64 = 0u64
     for side in NORTH..(EAST + 1u64) {
@@ -209,7 +209,7 @@ priv fn rail_switch(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, by:
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isSignalSource
-priv fn gives_signals(state: u16) -> bool {
+priv fn gives_signals(state: u32) -> bool {
     let kind: u16 = update_kind(state)
     kind >= ACTS_WIRE && kind <= ACTS_POWER_BLOCK || kind == ACTS_DETECTOR || kind >= ACTS_PLATE && kind <= ACTS_LECTERN
 }

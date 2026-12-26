@@ -216,26 +216,26 @@ pub fn DimWorld.ensure_chunk_loaded(
     (idx, used_wg)
 }
 
-pub fn DimWorld.get_block(dw: DimWorld, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
+pub fn DimWorld.get_block(dw: DimWorld, pos: mc_world.BlockPos) -> u32 fails { mc_world.WorldError } {
     let .Some(bucket) = dw.regions.share_bucket(pos.region_pos()) else {
         fail .ChunkNotFound
     }
-    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+    let res: Result<u32, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
         try r.get_block(pos)
     }
     bucket.release()
     res?
 }
 
-pub fn DimWorld.set_block(mut dw: DimWorld, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
+pub fn DimWorld.set_block(mut dw: DimWorld, pos: mc_world.BlockPos, state_id: u32) -> u32 fails { mc_world.WorldError } {
     let .Some(bucket) = dw.regions.share_bucket(pos.region_pos()) else {
         fail .ChunkNotFound
     }
-    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+    let res: Result<u32, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
         try r.set_block(pos, state_id)
     }
     bucket.release()
-    let old: u16 = res?
+    let old: u32 = res?
     if old != state_id {
         let cp = pos.chunk_pos()
         let edit = mc_world.ChunkBlockEdit {
@@ -266,7 +266,7 @@ pub fn DimWorld.refresh_chunk_wire(mut dw: DimWorld, idx: u64, books: BookStore,
     let start_si: u64 = dim_start_section_idx(dw.dim)
     let sec_cnt: u64 = dim_section_count(dw.dim)
     let encoded: Option<(Vec<u8>, mc_world.Heightmaps)> = Shared.with_mutex(bucket.handle) { mut r =>
-        r.encode_chunk_wire_for_dim(cp, min_y, max_y, start_si, sec_cnt)
+        r.encode_chunk_wire_for_dim(cp, books.pack.blocks.global_bits(), min_y, max_y, start_si, sec_cnt)
     }
     let cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
         r.block_entity_cells(cp, books.pack.blocks)
@@ -543,14 +543,14 @@ priv fn floor_f64_i32_d(v: f64) -> i32 {
 }
 
 @inline(always)
-priv fn get_block_dim_or(host: WorldHost, dim: u8, pos: mc_world.BlockPos, fallback: u16) -> u16 {
-    let r: Option<u16> = try host.get_block_in_dim(dim, pos)
+priv fn get_block_dim_or(host: WorldHost, dim: u8, pos: mc_world.BlockPos, fallback: u32) -> u32 {
+    let r: Option<u32> = try host.get_block_in_dim(dim, pos)
     r ?? fallback
 }
 
 @inline(always)
-priv fn set_block_dim_best_effort(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, st: u16) {
-    let _old: u16 = host.set_block_in_dim(dim, pos, st) catch {
+priv fn set_block_dim_best_effort(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, st: u32) {
+    let _old: u32 = host.set_block_in_dim(dim, pos, st) catch {
         mc_world.WorldError.OutOfBounds => mc_world.AIR_STATE,
         mc_world.WorldError.EmptyPalette => mc_world.AIR_STATE,
         mc_world.WorldError.TruncatedData => mc_world.AIR_STATE,
@@ -566,7 +566,7 @@ priv fn set_block_dim_best_effort(mut host: WorldHost, dim: u8, pos: mc_world.Bl
 // Nether Portal (Obsidian Frame + Flint & Steel) & 1:8 Coordinate Scaling
 // ---------------------------------------------------------------------------
 
-priv fn is_portal_replaceable(st: u16) -> bool {
+priv fn is_portal_replaceable(st: u32) -> bool {
     mc_world.is_air_state(st) || st == 2391u16 // air or fire
 }
 
@@ -579,7 +579,7 @@ priv fn detect_nether_portal_rect(
     inside_pos: mc_world.BlockPos,
     axis_x: bool,
 ) -> Option<(i32, i32, i32, i32)> {
-    let start_st: u16 = get_block_dim_or(host, dim, inside_pos, mc_world.STONE_STATE)
+    let start_st: u32 = get_block_dim_or(host, dim, inside_pos, mc_world.STONE_STATE)
     if !is_portal_replaceable(start_st) {
         return .None
     }
@@ -588,7 +588,7 @@ priv fn detect_nether_portal_rect(
     let bot_y: i32 = inside_pos.y
     let steps_down: i32 = 0
     while steps_down < 22 {
-        let below_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.STONE_STATE)
+        let below_st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.STONE_STATE)
         if below_st == mc_world.OBSIDIAN_1211_STATE {
             break
         }
@@ -598,7 +598,7 @@ priv fn detect_nether_portal_rect(
         bot_y -= 1
         steps_down += 1
     }
-    let floor_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.AIR_STATE)
+    let floor_st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.AIR_STATE)
     if floor_st != mc_world.OBSIDIAN_1211_STATE {
         return .None
     }
@@ -614,7 +614,7 @@ priv fn detect_nether_portal_rect(
         } else {
             mc_world.BlockPos { x: inside_pos.x, y: bot_y, z: min_h - 1 }
         }
-        let st: u16 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
+        let st: u32 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
         if st == mc_world.OBSIDIAN_1211_STATE {
             break
         }
@@ -633,7 +633,7 @@ priv fn detect_nether_portal_rect(
         } else {
             mc_world.BlockPos { x: inside_pos.x, y: bot_y, z: max_h + 1 }
         }
-        let st: u16 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
+        let st: u32 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
         if st == mc_world.OBSIDIAN_1211_STATE {
             break
         }
@@ -660,7 +660,7 @@ priv fn detect_nether_portal_rect(
             } else {
                 mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
             }
-            let st: u16 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
+            let st: u32 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
             if st != mc_world.OBSIDIAN_1211_STATE {
                 break false
             }
@@ -680,8 +680,8 @@ priv fn detect_nether_portal_rect(
         } else {
             mc_world.BlockPos { x: inside_pos.x, y: cy, z: max_h + 1 }
         }
-        let lst: u16 = get_block_dim_or(host, dim, left_p, mc_world.AIR_STATE)
-        let rst: u16 = get_block_dim_or(host, dim, right_p, mc_world.AIR_STATE)
+        let lst: u32 = get_block_dim_or(host, dim, left_p, mc_world.AIR_STATE)
+        let rst: u32 = get_block_dim_or(host, dim, right_p, mc_world.AIR_STATE)
         if lst != mc_world.OBSIDIAN_1211_STATE || rst != mc_world.OBSIDIAN_1211_STATE {
             return .None
         }
@@ -691,7 +691,7 @@ priv fn detect_nether_portal_rect(
             } else {
                 mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
             }
-            let st: u16 = get_block_dim_or(host, dim, p, mc_world.STONE_STATE)
+            let st: u32 = get_block_dim_or(host, dim, p, mc_world.STONE_STATE)
             if !is_portal_replaceable(st) {
                 return .None
             }
@@ -716,8 +716,8 @@ priv fn detect_nether_portal_rect(
         } else {
             mc_world.BlockPos { x: inside_pos.x, y: max_y + 1, z: ch }
         }
-        let bst: u16 = get_block_dim_or(host, dim, bp, mc_world.AIR_STATE)
-        let tst: u16 = get_block_dim_or(host, dim, tp, mc_world.AIR_STATE)
+        let bst: u32 = get_block_dim_or(host, dim, bp, mc_world.AIR_STATE)
+        let tst: u32 = get_block_dim_or(host, dim, tp, mc_world.AIR_STATE)
         if bst != mc_world.OBSIDIAN_1211_STATE || tst != mc_world.OBSIDIAN_1211_STATE {
             return .None
         }
@@ -748,7 +748,7 @@ pub fn try_ignite_nether_portal(
     let .Some((min_h, max_h, min_y, max_y)) = rect_opt else {
         return false
     }
-    let portal_st: u16 = if axis_x { mc_world.NETHER_PORTAL_X_STATE } else { mc_world.NETHER_PORTAL_Z_STATE }
+    let portal_st: u32 = if axis_x { mc_world.NETHER_PORTAL_X_STATE } else { mc_world.NETHER_PORTAL_Z_STATE }
     for cy in min_y..=max_y {
         for ch in min_h..=max_h {
             let p = if axis_x {
@@ -860,7 +860,7 @@ pub fn ensure_arrival_nether_portal(
             let cz: i32 = bz + dz
             let cy: i32 = max_y - 1
             while cy >= min_y {
-                let st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: cx, y: cy, z: cz }, mc_world.STONE_STATE)
+                let st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: cx, y: cy, z: cz }, mc_world.STONE_STATE)
                 if !mc_world.is_air_state(st) {
                     cy -= 1
                     continue
@@ -930,10 +930,10 @@ pub fn ensure_arrival_nether_portal(
 priv fn portal_can_host_frame(host: WorldHost, dim: u8, px: i32, py: i32, pz: i32, margin: i32) -> bool {
     for k in -1i32..=2i32 {
         for m in (0 - margin)..=margin {
-            let floor_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: px + k, y: py - 1, z: pz + m }, mc_world.AIR_STATE)
+            let floor_st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: px + k, y: py - 1, z: pz + m }, mc_world.AIR_STATE)
             if mc_world.is_passable_state(floor_st) { return false }
             for l in 0i32..=3i32 {
-                let st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: px + k, y: py + l, z: pz + m }, mc_world.STONE_STATE)
+                let st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: px + k, y: py + l, z: pz + m }, mc_world.STONE_STATE)
                 if !mc_world.is_air_state(st) { return false }
             }
         }
@@ -953,10 +953,10 @@ priv fn is_complete_end_portal_ring(host: WorldHost, dim: u8, cx: i32, y: i32, c
         let p_s = mc_world.BlockPos { x: cx + d, y, z: cz + 2 }
         let p_w = mc_world.BlockPos { x: cx - 2, y, z: cz + d }
         let p_e = mc_world.BlockPos { x: cx + 2, y, z: cz + d }
-        let sn: u16 = get_block_dim_or(host, dim, p_n, mc_world.AIR_STATE)
-        let ss: u16 = get_block_dim_or(host, dim, p_s, mc_world.AIR_STATE)
-        let sw: u16 = get_block_dim_or(host, dim, p_w, mc_world.AIR_STATE)
-        let se: u16 = get_block_dim_or(host, dim, p_e, mc_world.AIR_STATE)
+        let sn: u32 = get_block_dim_or(host, dim, p_n, mc_world.AIR_STATE)
+        let ss: u32 = get_block_dim_or(host, dim, p_s, mc_world.AIR_STATE)
+        let sw: u32 = get_block_dim_or(host, dim, p_w, mc_world.AIR_STATE)
+        let se: u32 = get_block_dim_or(host, dim, p_e, mc_world.AIR_STATE)
         if !mc_world.end_portal_frame_has_eye(sn)
             || !mc_world.end_portal_frame_has_eye(ss)
             || !mc_world.end_portal_frame_has_eye(sw)
@@ -978,11 +978,11 @@ pub fn try_place_eye_of_ender(
     mut host: WorldHost,
 ) -> bool {
     let dim: u8 = slots[actor_idx].conn.dimension
-    let cur_st: u16 = get_block_dim_or(host, dim, frame_pos, mc_world.AIR_STATE)
+    let cur_st: u32 = get_block_dim_or(host, dim, frame_pos, mc_world.AIR_STATE)
     if !mc_world.is_end_portal_frame_state(cur_st) || mc_world.end_portal_frame_has_eye(cur_st) {
         return false
     }
-    let next_st: u16 = mc_world.end_portal_frame_with_eye(cur_st, true)
+    let next_st: u32 = mc_world.end_portal_frame_with_eye(cur_st, true)
     let set_ok = try host.set_block_in_dim(dim, frame_pos, next_st)
     if set_ok is .Err(_) {
         return false
@@ -1050,7 +1050,7 @@ pub fn broadcast_block_update_in_dim(
     mut slots: Vec<SessionSlot>,
     dim: u8,
     pos: mc_world.BlockPos,
-    new_state: u16,
+    new_state: u32,
 ) {
     let upd = encode_block_update(pos, new_state.to_i32())
     for i in 0u64..slots.len() {
@@ -1199,7 +1199,7 @@ priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
             y: floor_f64_i32_d(slots[si].conn.y),
             z: floor_f64_i32_d(slots[si].conn.z),
         }
-        let feet: u16 = get_block_dim_or(host, dim, at, mc_world.AIR_STATE)
+        let feet: u32 = get_block_dim_or(host, dim, at, mc_world.AIR_STATE)
         let in_portal: bool = mc_world.is_nether_portal_state(feet)
         if slots[si].conn.portal_cooldown_ticks > 0u16 {
             slots[si].conn.portal_wait_ticks = 0u16
@@ -1249,7 +1249,7 @@ pub fn check_player_portal_entry(
     let bx: i32 = floor_f64_i32_d(slots[actor_idx].conn.x)
     let by: i32 = floor_f64_i32_d(slots[actor_idx].conn.y)
     let bz: i32 = floor_f64_i32_d(slots[actor_idx].conn.z)
-    let feet_st: u16 = get_block_dim_or(host, dim, mc_world.BlockPos { x: bx, y: by, z: bz }, mc_world.AIR_STATE)
+    let feet_st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: bx, y: by, z: bz }, mc_world.AIR_STATE)
 
     if mc_world.is_nether_portal_state(feet_st) && dim != DIM_END {
         if slots[actor_idx].conn.game_mode != 1 { return false }

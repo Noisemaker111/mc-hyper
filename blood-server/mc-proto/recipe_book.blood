@@ -58,6 +58,11 @@ pub struct RecipeBook {
     pub smiths: Vec<SmithRecipe> = []
     /// Recipes of kinds a mod's own code works.
     pub coded: Vec<str> = []
+    /// Why reading stopped before the end of the packet, with the recipe it stopped at; empty when it did not.
+    pub stuck: str = ""
+    /// Recipes whose items carry data only a mod can read: they are told to clients, and not worked by the server.
+    pub unread: Vec<str> = []
+    last: str = ""
     /// Where each choice of items starts in `items`, and where it ends.
     choices: Vec<(u64, u64)> = []
     items: Vec<i32> = []
@@ -111,6 +116,7 @@ priv fn read_name(wire: [u8], mut p: u64) -> str fails { WireError } {
 /// @derived net/minecraft/world/item/crafting/RecipeHolder.STREAM_CODEC
 priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut books: BookStore) -> bool fails { WireError } {
     let name: str = read_name(wire, mut p)?
+    book.last = name.clone()
     let kind: i32 = read_count(wire, mut p)?
     if kind < 0 || kind > KIND_LAST {
         book.coded.push(name)
@@ -166,13 +172,30 @@ pub fn RecipeBook.read(packet: [u8], ends: [u64], mut books: BookStore) -> Recip
     let p: u64 = 0u64
     let count: u64 = read_count(packet, mut p)?.to_i64().to_u64()
     for i in 0u64..count {
-        let whole: bool = book.read_one(packet, mut p, mut books)?
+        let one = try book.read_one(packet, mut p, mut books)
+        let .Ok(whole) = one else {
+            // The game says where each recipe ends: one whose items carry data only a mod can read is not worked, and the
+            // ones after it still are.
+            if i < ends.len() {
+                book.unread.push(book.last.clone())
+                p = ends[i]
+                continue
+            }
+            book.stuck = "${book.last} (recipe $i) cannot be read: ${one}, stopped at byte $p"
+            break
+        }
         if i < ends.len() {
-            if whole && p != ends[i] { fail .InvalidData }
+            if whole && p != ends[i] {
+                book.stuck = "${book.last} (recipe $i of ${ends.len()}) read to byte $p, where the game says it ends at ${ends[i]}"
+                break
+            }
             p = ends[i]
-        } else if !whole { fail .InvalidData }
+        } else if !whole {
+            book.stuck = "${book.last} (recipe $i) is of a kind only its mod can read, and the game did not say where it ends"
+            break
+        }
     }
-    if p != packet.len() { fail .InvalidData }
+    if book.stuck.is_empty() && p != packet.len() { fail .InvalidData }
     book.cuts.sort_by { a, b => if a.key < b.key { .Less } else if b.key < a.key { .Greater } else { .Equal } }
     book.packet = packet.to_vec()
     book
@@ -184,7 +207,8 @@ pub fn RecipeBook.read(packet: [u8], ends: [u64], mut books: BookStore) -> Recip
 pub fn RecipeBook.stock() -> RecipeBook {
     let packet = std.bytes.Bytes.with_capacity(131072u64)
     for part in recipe_packet_hex_1211() { packet.push_bytes(hex_bytes(part).view_of()) }
-    (try RecipeBook.read(packet.view_of(), [], mut BookStore {})) .unwrap_or(RecipeBook {})
+    let read = try RecipeBook.read(packet.view_of(), [], mut BookStore {})
+    if read is .Ok(book) && book.stuck.is_empty() { book } else { RecipeBook {} }
 }
 
 /// The world crafts, cooks and cuts by this book from now on.
