@@ -172,30 +172,50 @@ priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
     read_manifest_info_from_jar(jar_path).main_class
 }
 
-/// Auto-discover JDK `jmods/` directory from explicit override, `$JAVA_HOME`, or standard Linux/macOS paths.
+/// The class library of the JDK at `java_home`: its `jmods/`, or the home itself when it only has a runtime image.
+/// "" when there is none, or no `release` file to say which it is.
+/// @derived JDK `release` file
+priv fn jdk_library(java_home: str) -> str needs { std.sys.Fs } {
+    if !fs_exists(std.path.join(java_home, "release")) { return "" }
+    let jmods = std.path.join(java_home, "jmods")
+    if fs_exists(std.path.join(jmods, "java.base.jmod")) { return jmods }
+    if fs_exists(std.path.join(java_home, "lib/modules")) { java_home.clone() } else { "" }
+}
+
+/// The JDK's classes: `override_dir`, else `$JAVA_HOME`'s, else those of a JDK installed where installers put them. Of
+/// several, Java 21 (what Minecraft 1.20.5 to 1.21 runs on) or else the oldest newer one.
+/// @derived JDK `release` file
 pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if !override_dir.is_empty() && fs_exists(override_dir) {
         return override_dir.clone()
     }
-    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
-        if !jh.is_empty() {
-            let cand = std.path.join(jh, "jmods")
-            if fs_exists(cand) { return cand }
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) && !jh.is_empty() {
+        let own = jdk_library(jh)
+        if !own.is_empty() { return own }
+    }
+    let roots: Vec<str> = ["/usr/lib/jvm", "/opt/java", "/Library/Java/JavaVirtualMachines", "C:/Program Files/Eclipse Adoptium", "C:/Program Files/Java", "C:/Program Files/Microsoft", "C:/Program Files/Zulu"]
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        for under in [".sdkman/candidates/java", ".local/share/mise/installs/java", ".jdks", "Library/Java/JavaVirtualMachines"] { roots.push(std.path.join(home, under)) }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(home) && !home.is_empty() { roots.push(std.path.join(home, ".jdks")) }
+    let best: str = ""
+    let best_feature = 0u32
+    for root in roots.view_of() {
+        let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => continue }
+        for e in entries.view_of() {
+            let dir = std.path.join(root, e.name)
+            let bundle = std.path.join(dir, "Contents/Home")
+            let java_home = if fs_exists(bundle) { bundle } else { dir }
+            let library = jdk_library(java_home)
+            if library.is_empty() { continue }
+            let feature = std.num.parse_u32(release_value(java_home, "JAVA_VERSION").split(".").view_of()[0u64]) catch { _ => 0u32 }
+            if feature >= 21u32 && (best_feature == 0u32 || feature < best_feature) {
+                best = library
+                best_feature = feature
+            }
         }
     }
-    let candidates: Vec<str> = [
-        "/usr/lib/jvm/java-21-openjdk-amd64/jmods",
-        "/usr/lib/jvm/java-21-openjdk/jmods",
-        "/usr/lib/jvm/java-1.21.0-openjdk-amd64/jmods",
-        "/usr/lib/jvm/java-21/jmods",
-        "/usr/lib/jvm/default-java/jmods",
-    ]
-    for c in candidates.view_of() {
-        if fs_exists(c) {
-            return c.clone()
-        }
-    }
-    ""
+    best
 }
 
 /// `KEY="..."` of the JDK home's `release`; a home without it cannot say what it is.
