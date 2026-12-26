@@ -266,7 +266,7 @@ priv fn quick_getfield(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool
     let .Ref { id } = state.eval_stack.view_of()[sp - 1u64] else { return false }
     if id == 0u32 { return false }
     let .Instance { idx: iidx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
-    state.eval_stack[sp - 1u64] = state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[site.slot.to_u64()]
+    state.eval_stack[sp - 1u64] = state.heap.fields_of(iidx.to_u64())[site.slot.to_u64()]
     true
 }
 
@@ -279,7 +279,7 @@ priv fn quick_putfield(mut state: VmState, cidx: u64, idx: u64, sp: u64) -> bool
     if id == 0u32 { return false }
     let .Instance { idx: iidx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
     let v = state.eval_stack.view_of()[sp - 1u64]
-    state.heap.instances[iidx.to_u64()].fields[site.slot.to_u64()] = v
+    state.heap.set_field(iidx.to_u64(), site.slot.to_u64(), v)
     true
 }
 
@@ -308,7 +308,7 @@ priv fn exec_getfield_op(
             site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: 0u32, slot: found.to_u32(), argc: 0u32 })
             found
         }
-        vm.state.eval_stack[sp - 1u64] = vm.state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[slot]
+        vm.state.eval_stack[sp - 1u64] = vm.state.heap.fields_of(iidx.to_u64())[slot]
     } else {
         let .MemberRef { name: r_fname, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
             fail .TypeMismatch { detail: "getfield non-Fieldref" }
@@ -354,7 +354,7 @@ priv fn exec_putfield_op(
             site_put(mut vm.state, cidx, idx, SiteCache { key: 1u32, cid: 0u32, slot: found.to_u32(), argc: 0u32 })
             found
         }
-        vm.state.heap.instances[iidx.to_u64()].fields[slot] = v
+        vm.state.heap.set_field(iidx.to_u64(), slot, v)
     } else {
         let .MemberRef { name: r_fname, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
             fail .TypeMismatch { detail: "putfield non-Fieldref" }

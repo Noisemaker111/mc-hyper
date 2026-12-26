@@ -37,8 +37,7 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
             pc += 3u64
             return true
         }
-        let fields = vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.clone()
-        let id = vm.state.heap.alloc_instance(site.cid, move fields)
+        let id = vm.state.heap.new_instance(site.cid, vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.view_of())
         vm.state.eval_stack[sp] = .Ref { id }
         // The code goes on to fill it: known to the table now, its first field access does not miss.
         jit_register(mut vm, vm.state.jit_table, id)
@@ -322,8 +321,7 @@ priv fn jit_pool_refill(mut vm: Vm, m: u64, pc: u64, cid: u32) needs { AotBridge
         let id = if cid == JIT_VM_STRING {
             vm.state.heap.alloc_string("")
         } else {
-            let fields = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.clone()
-            vm.state.heap.alloc_instance(cid, move fields)
+            vm.state.heap.new_instance(cid, vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of())
         }
         if cid != JIT_VM_STRING { jit_register(mut vm, vm.state.jit_table, id) }
         vm.state.jit_pools[k][JIT_POOL_IDS + i] = .Ref { id }

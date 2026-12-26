@@ -5,6 +5,7 @@ namespace jvm
 pub struct JvmHeap {
     pub kinds: Vec<HeapKind>
     pub instances: Vec<HeapInstance>
+    pub fields: FieldPages
     pub int_arrays: Vec<Vec<i32>>
     pub long_arrays: Vec<Vec<i64>>
     pub float_arrays: Vec<Vec<f32>>
@@ -62,6 +63,7 @@ pub fn JvmHeap.new() -> JvmHeap {
     JvmHeap {
         kinds: Vec.with_capacity(64u64),
         instances: [],
+        fields: FieldPages.new(),
         int_arrays: [],
         long_arrays: [],
         float_arrays: [],
@@ -120,7 +122,7 @@ pub struct BuilderLayout {
 pub fn builder_text(heap: JvmHeap, inst: u32) -> Option<str> {
     let object = heap.instances.view_of()[inst.to_u64()]
     let .Some(layout) = heap.builder_layouts.lookup(object.class_id) else { return .None }
-    let fields = object.fields.view_of()
+    let fields = heap.fields_of(inst.to_u64())
     let .Ref { id } = fields[layout.value] else { return .None }
     if id == 0u32 { return .None }
     let .ByteArray { idx } = heap.kinds.view_of()[id.to_u64() - 1u64] else { return .None }
@@ -166,8 +168,7 @@ pub fn decode_java_bytes(src: [i8], coder: i32, count: u64) -> str {
 }
 
 pub fn JvmHeap.alloc_instance(mut h: JvmHeap, class_id: u32, move fields: Vec<JvmVal>) -> u32 {
-    let idx = arena_put(mut h.instances, mut h.free.instances, HeapInstance { class_id, fields: move fields })
-    h.new_object(.Instance { idx })
+    h.new_instance(class_id, fields.view_of())
 }
 
 pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {

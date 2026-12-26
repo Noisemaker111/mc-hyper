@@ -1,0 +1,75 @@
+/// Where objects keep their fields: pages of values that are made whole and never move or shrink, so an object is a
+/// place in one (`HeapInstance.at`) and compiled code may hold its address while it lives. A dead object's place goes to
+/// the next object with as many fields; nothing is allocated or freed per object.
+namespace jvm
+
+/// Values in a page; more than an object has fields (a class file counts them in sixteen bits).
+priv const PAGE_VALUES: u64 = 65536u64
+
+@derive(bind.Pack)
+pub struct FieldPages {
+    pub pages: Vec<Vec<JvmVal>>
+    /// Values handed out of the last page.
+    pub used: u64
+    /// Free places, by how many values they hold.
+    pub free: Vec<Vec<u32>>
+    /// The fields of an object without any.
+    pub none: Vec<JvmVal>
+}
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+pub fn FieldPages.new() -> FieldPages { FieldPages { pages: [], used: PAGE_VALUES, free: [], none: [] } }
+
+/// A place for `n` values, whose old contents are still there.
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn take_place(mut p: FieldPages, n: u64) -> u32 {
+    if n < p.free.len() && !p.free.view_of()[n].is_empty() {
+        if (try p.free[n].pop()) is .Ok(at) { return at }
+    }
+    if p.used + n > PAGE_VALUES {
+        p.pages.push(Vec.filled<JvmVal>(PAGE_VALUES, jval_null()))
+        p.used = 0u64
+    }
+    let at = ((p.pages.len() - 1u64) * PAGE_VALUES + p.used).to_u32()
+    p.used += n
+    at
+}
+
+/// @derived JVMS §2.5.3 heap: automatic storage management
+priv fn give_place(mut p: FieldPages, at: u32, n: u64) {
+    if n == 0u64 { return }
+    while p.free.len() <= n { p.free.push([]) }
+    p.free[n].push(at)
+}
+
+/// An object of class `class_id` whose fields are `fields`.
+/// @derived JVMS §6.5.new
+pub fn JvmHeap.new_instance(mut h: JvmHeap, class_id: u32, fields: [JvmVal]) -> u32 {
+    let n = fields.len()
+    let at: u32 = 0u32
+    if n != 0u64 {
+        at = take_place(mut h.fields, n)
+        let from = at.to_u64() % PAGE_VALUES
+        std.slice.copy_from(mut h.fields.pages[at.to_u64() / PAGE_VALUES][from..from + n], fields)
+    }
+    let idx = arena_put(mut h.instances, mut h.free.instances, HeapInstance { class_id, at, count: n.to_u32() })
+    h.new_object(.Instance { idx })
+}
+
+/// The fields of `instances[idx]`, by slot.
+/// @derived JVMS §2.7 representation of objects
+@inline
+pub fn JvmHeap.fields_of(h: JvmHeap, idx: u64) -> [JvmVal] {
+    let object = h.instances.view_of()[idx]
+    if object.count == 0u32 { return h.fields.none.view_of() }
+    let from = object.at.to_u64() % PAGE_VALUES
+    h.fields.pages.view_of()[object.at.to_u64() / PAGE_VALUES].view_of()[from..from + object.count.to_u64()]
+}
+
+/// @derived JVMS §6.5.putfield
+@inline
+pub fn JvmHeap.set_field(mut h: JvmHeap, idx: u64, slot: u64, v: JvmVal) {
+    let object = h.instances.view_of()[idx]
+    assert(slot < object.count.to_u64())
+    h.fields.pages[object.at.to_u64() / PAGE_VALUES][object.at.to_u64() % PAGE_VALUES + slot] = v
+}
