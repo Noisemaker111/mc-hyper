@@ -82,13 +82,11 @@ pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
 /// Takes the loot tables and tags out of a jar, over any of the same name; returns how many tables it had.
 ///
 /// @derived net/minecraft/server/ReloadableServerRegistries.reload
-pub fn LootData.read_jar(mut data: LootData, path: str, release: i32) -> u64 needs { std.sys.Fs } {
+pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.Fs } {
     let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
     let .Some(jar) = opened else { return 0u64 }
-    // Another release's `server.jar` is a bundle that holds the game's own jar. Those of 1.20 to 1.21.4 are left
-    // closed: their drops do not yet come in stock's order.
+    // Another release's `server.jar` is a bundle that holds the game's own jar.
     for name in jar.names.view_of() {
-        if release > 3337 && release < 4500 { break }
         if !name.starts_with("META-INF/versions/") || !name.ends_with(".jar") { continue }
         let read = try jar.read_entry(name)
         let .Ok(inner) = read else { continue }
@@ -808,9 +806,6 @@ pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContex
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDrops
 pub fn block_loot(mut host: WorldHost, state: u16, around: (u16, u16), tool: ItemStack, explosion: f32, nobody: bool) -> Vec<ItemStack> {
-    // A dripleaf's stem drops the leaf by its table. Up to 1.21.1 it is left dropping nothing: the recorded
-    // 1.20.1 client sees no item there, and why is not known.
-    if worldgen.state_id_to_block_name_1211(state) == "minecraft:big_dripleaf_stem" && (host.begun_in <= 3955 || host.loot.files.is_empty()) { return [] }
     if host.loot.files.is_empty() {
         return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
     }

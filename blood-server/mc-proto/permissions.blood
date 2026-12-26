@@ -142,7 +142,7 @@ priv fn start_failure(mut out: std.bytes.Bytes, parts: i32) {
 priv const SLASH_LEFT_OUT_SINCE: i32 = 3105
 
 /// Tells a player the server knows no such command, with the line underlined for them to mend, or, when
-/// it `understood` all of it, that the line stops short. A command they may not run is told no differently.
+/// it `understood` all of it, that the line stops short. Paper says both in one message. A command they may not run is told no differently.
 ///
 /// @derived net/minecraft/commands/Commands.finishParsing
 pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
@@ -151,11 +151,17 @@ pub fn tell_unknown_command(mut conn: ConnState, line: str, understood: bool) {
     nbt_str(mut first, "translate", "command.unknown.command")
     nbt_end_compound(mut first)
     nbt_end_compound(mut first)
-    write_bool(mut first, false)
-    send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
-
     let second = std.bytes.Bytes.with_capacity(line.len() * 2u64 + 192u64)
-    start_failure(mut second, 1)
+    start_failure(mut second, if conn.plugin_server { 3 } else { 1 })
+    if conn.plugin_server {
+        nbt_str(mut second, "translate", "command.unknown.command")
+        nbt_end_compound(mut second)
+        nbt_str(mut second, "text", "\n")
+        nbt_end_compound(mut second)
+    } else {
+        write_bool(mut first, false)
+        send_packet(mut conn, S2C_SYSTEM_CHAT, first.view_of())
+    }
     nbt_str(mut second, "text", "")
     nbt_str(mut second, "color", "gray")
     nbt_start_compound(mut second, "clickEvent")
