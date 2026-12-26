@@ -224,7 +224,8 @@ export function both(own: Expected[], other: Expected[], asked: Set<string>): Ex
   return own.map((step) => {
     const before = left;
     const twin = other.find((o) => o.name === step.name), theirs = new Set((twin?.must ?? []).map((m) => m[1] + "\0" + m[2]));
-    left = asked.has(step.name) ? [] : [...before, ...[...(twin?.must ?? []).map((m) => m[1]), ...(twin?.may ?? [])].filter((k) => k.startsWith("block "))];
+    // Its blocks are cleared then, and what it dropped or called up is killed.
+    left = asked.has(step.name) ? [] : [...before, ...[...(twin?.must ?? []).map((m) => m[1]), ...(twin?.may ?? [])].flatMap((k) => (k.startsWith("block ") ? [k] : k.startsWith("spawned ") ? [k.replace("spawned", "gone")] : []))];
     const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2])).filter((m, i, all) => m[2] !== null || all.findIndex((x) => x[1] === m[1] && x[2] === null) === i).flatMap((m): Demand[] => {
       if (m[2] !== null) return [m];
       const of = (s: Expected) => s.must.filter((x) => x[1] === m[1] && x[2] === null), mine = of(step), twins = of(twin!);
