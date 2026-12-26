@@ -2,7 +2,7 @@
 
 Builders' notes on progress and gaps, **not checked**. The score is the next line and in the [README](README.md#score), both written by the scorer from [server-score.json](server-score.json). Update the affected row after each measured step. Player acceptance gates are in the [README](README.md#player-acceptance).
 
-**Truth pack:** <!-- server-score: written by `bun truth-pack/server/score.ts --record` -->1290 of 1705 recorded features match: vanilla 1.21.1 923 of 940, clients of other releases 130 of 201, Paper with plugins 3 of 52, servers of other releases 234 of 512 (server 6f8a8bc75, pack 5db059d4, 2026-12-26 03:11 UTC, linux x64, 8 threads)<!-- /server-score -->
+**Truth pack:** <!-- server-score: written by `bun truth-pack/server/score.ts --record` -->1334 of 1712 recorded features match: vanilla 1.21.1 933 of 940, clients of other releases 134 of 201, Paper with plugins 4 of 58, servers of other releases 263 of 513 (server 23814d840, pack 5db059d4, 2026-12-26 03:32 UTC, linux x64, 8 threads)<!-- /server-score -->
 
 ## Summary
 
