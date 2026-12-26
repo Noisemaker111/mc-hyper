@@ -178,7 +178,22 @@ priv fn join_rail(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, fresh
 /// @derived net/minecraft/world/level/block/BaseRailBlock.onPlace
 priv fn rail_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
     let now: u16 = join_rail(mut host, pos, state, true)
-    if update_kind(now) == ACTS_POWERED_RAIL { neighbor_changed(mut host, pos, now, now, pos) }
+    if is_any_rail(now) && !mc_world.is_regular_rail_state(now) { neighbor_changed(mut host, pos, now, now, pos) }
+}
+
+/// Whether nothing holds a rail up: the block under it, or the one it climbs onto.
+///
+/// @derived net/minecraft/world/level/block/BaseRailBlock.shouldBeRemoved
+priv fn rail_falls(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+    if !supported_at(host, DIM_OVERWORLD, pos, state) { return true }
+    let side: u64 = match shape_prop(state, "shape") {
+        "ascending_north" => NORTH,
+        "ascending_south" => SOUTH,
+        "ascending_west" => WEST,
+        "ascending_east" => EAST,
+        _ => return false,
+    }
+    !supported_at(host, DIM_OVERWORLD, step(step(pos, side), UP), state)
 }
 
 /// Power changing beside a rail with three neighbours throws the switch.

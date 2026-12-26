@@ -33,13 +33,14 @@ fn complete_block_break(
         broadcast_block_broken(mut slots, actor_idx, pos, old_state)
         drop_block_contents(mut slots, mut host, dim, pos)
         settle_change(mut host, dim, pos, old_state, mc_world.AIR_STATE)
+        // A block wears the tool whether or not it drops for it.
+        let wear_pts: i32 = mining_wear(held_item_id)
+        if gm == 0 && wear_pts > 0 && block_hardness(host.books.pack.facts, old_state) > 0.0f32 {
+            let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
+            wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
+        }
         if gm == 0 && (!enforce_harvest || can_harvest_block(host.books.pack.facts, old_state, held_item_id)) {
             add_exhaustion(mut slots[actor_idx].conn, 0.005f32)
-            let wear_pts: i32 = mining_wear(held_item_id)
-            if wear_pts > 0 && block_hardness(host.books.pack.facts, old_state) > 0.0 {
-                let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
-                wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
-            }
             // Rolled whether or not it may fall, as stock does.
             let loot = block_loot(mut host, old_state, around, tool, 0.0f32, false)
             if host.rules.is_on("doTileDrops") {
@@ -52,8 +53,7 @@ fn complete_block_break(
             }
         }
     } else {
-        let ack = encode_ack_block_change(sequence)
-        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+        acknowledge(mut slots[actor_idx].conn, sequence)
     }
 }
 
@@ -111,8 +111,7 @@ fn reject_block_change(
     host: WorldHost,
 ) {
     let dim: u8 = slots[actor_idx].conn.dimension
-    let ack = encode_ack_block_change(sequence)
-    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    acknowledge(mut slots[actor_idx].conn, sequence)
     if (try host.get_block_in_dim(dim, pos)) is .Ok(cur_st) {
         let resync = encode_block_update(pos, cur_st.to_i32())
         send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())

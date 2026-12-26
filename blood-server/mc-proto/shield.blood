@@ -60,10 +60,12 @@ pub fn stop_using(mut conn: ConnState) {
 }
 
 /// Whether the raised shield of the player in slot `ti` faces a blow coming from `from_x`,
-/// `from_z`, which it then takes the wear of.
+/// `from_z`, which it then takes the wear of. A body that struck by itself (`bodily`), not by a
+/// shot, first draws the player towards it.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurtCurrentlyUsedShield
-pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f64, damage: f32, books: BookStore) -> bool {
+/// @derived net/minecraft/world/entity/LivingEntity.blockedByShield
+pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f64, damage: f32, bodily: bool, books: BookStore) -> bool {
     if !slots[ti].conn.blocking || slots[ti].conn.draw_ticks < SHIELD_RAISE_TICKS || damage <= 0.0f32 { return false }
     let yaw: f64 = slots[ti].conn.yaw.to_f64() * 0.017453292519943295
     let dot: f64 = (slots[ti].conn.x - from_x) * (0.0 - std.f64.sin(yaw)) + (slots[ti].conn.z - from_z) * std.f64.cos(yaw)
@@ -84,6 +86,7 @@ pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f
         }
         if worn.is_empty() { stop_using(mut slots[ti].conn) }
     }
+    if bodily { shove(mut slots[ti].conn, 0.5, from_x - slots[ti].conn.x, from_z - slots[ti].conn.z) }
     // The clang of the shield.
     let heard = encode_entity_event(slots[ti].conn.entity_id, 29u8)
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, heard.view_of())
