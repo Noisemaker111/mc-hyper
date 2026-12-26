@@ -1,0 +1,449 @@
+/// The Nether's ground as stock makes it: biomes, netherrack and lava, what covers them, and caves. 128 high from y 0.
+namespace overworld
+
+/// @derived net/minecraft/world/level/block/Blocks.SOUL_SAND
+const SOUL_SAND: u16 = 5850
+
+/// @derived net/minecraft/world/level/block/Blocks.SOUL_SOIL
+const SOUL_SOIL: u16 = 5851
+
+/// @derived net/minecraft/world/level/block/Blocks.BASALT
+const BASALT: u16 = 5853
+
+/// @derived net/minecraft/world/level/block/Blocks.BLACKSTONE
+const BLACKSTONE: u16 = 19460
+
+/// @derived net/minecraft/world/level/block/Blocks.GRAVEL
+const NETHER_GRAVEL: u16 = 118
+
+/// @derived net/minecraft/world/level/block/Blocks.LAVA
+const NETHER_LAVA: u16 = 96
+
+/// @derived net/minecraft/world/level/block/Blocks.CAVE_AIR
+const NETHER_CAVE_AIR: u16 = 12959
+
+/// @derived net/minecraft/world/level/block/Blocks.BEDROCK
+const NETHER_BEDROCK: u16 = 79
+
+/// The Nether's biomes, in the order the game lists them.
+///
+/// @derived net/minecraft/world/level/biome/MultiNoiseBiomeSourceParameterList$Preset.NETHER
+pub const NETHER_BIOMES: [str; 5] = ["minecraft:nether_wastes", "minecraft:soul_sand_valley", "minecraft:crimson_forest", "minecraft:warped_forest", "minecraft:basalt_deltas"]
+
+/// The climate each wants: warmth, wetness and how far it is set back, times 10,000.
+///
+/// @derived net/minecraft/world/level/biome/MultiNoiseBiomeSourceParameterList$Preset.NETHER
+const NETHER_CLIMATES: [(i64, i64, i64); 5] = [(0, 0, 0), (0, -5000, 0), (4000, 0, 0), (0, 5000, 3750), (-5000, 0, 1750)]
+
+/// What Nether caves can cut, by state: from, and up to.
+///
+/// @derived net/minecraft/tags/BlockTags.NETHER_CARVER_REPLACEABLES
+const NETHER_CARVABLE: [(u16, u16); 15] = [
+    (1, 3), (4, 5), (6, 7), (8, 14), (156, 159), (5849, 5855), (7269, 7271), (12544, 12545), (18591, 18592), (18593, 18594), (18608, 18609), (19460, 19461), (21081, 21082), (24843, 24844), (24902, 24907),
+]
+
+/// Places in `NetherGround.covers`: how deep the surface goes.
+///
+/// @derived net/minecraft/world/level/levelgen/Noises.SURFACE
+const COVER_DEPTH: u64 = 0
+
+/// @derived net/minecraft/world/level/levelgen/Noises.PATCH
+const COVER_PATCH: u64 = 1
+
+/// @derived net/minecraft/world/level/levelgen/Noises.NETHER_STATE_SELECTOR
+const COVER_SELECTOR: u64 = 2
+
+/// @derived net/minecraft/world/level/levelgen/Noises.NETHERRACK
+const COVER_NETHERRACK: u64 = 3
+
+/// @derived net/minecraft/world/level/levelgen/Noises.NETHER_WART
+const COVER_WART: u64 = 4
+
+/// @derived net/minecraft/world/level/levelgen/Noises.SOUL_SAND_LAYER
+const COVER_SOUL_SAND: u64 = 5
+
+/// @derived net/minecraft/world/level/levelgen/Noises.GRAVEL_LAYER
+const COVER_GRAVEL: u64 = 6
+
+/// One world's Nether, and the last chunk made of it.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings.nether
+pub struct NetherGround {
+    pub seed: i64
+    terrain: OldTerrain
+    warmth: OldNoise
+    wetness: OldNoise
+    covers: Vec<OldNoise>
+    random: OldRandoms
+    bedrock_floor: OldRandoms
+    bedrock_roof: OldRandoms
+    zoom: i64
+    sines: Vec<f32>
+    carvable: Vec<bool>
+    carved: Vec<bool>
+    corners: Vec<f64>
+    pub cx: i32
+    pub cz: i32
+    /// The biome of each 4 x 4 columns, from one before the chunk to one after it: `z` then `x`, six to a side.
+    pub biomes: [u8; 36]
+    /// Block states: `y` then `z` then `x`.
+    pub blocks: Vec<u16>
+    /// Fluids the game lets run when the chunk is first used, as places in `blocks`.
+    pub unsettled: Vec<u32>
+}
+
+/// @derived net/minecraft/world/level/levelgen/RandomState.<init>
+@overflow(wrap)
+pub fn NetherGround.new(seed: i64) -> NetherGround {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    let random = OldRandoms.of(mut r)
+    let floor = random.named("minecraft:bedrock_floor")
+    let roof = random.named("minecraft:bedrock_roof")
+    let far: f64 = 0.013333333333333334
+    let carvable: Vec<bool> = Vec.filled<bool>(32768u64, false)
+    for i in 0u64..NETHER_CARVABLE.len() {
+        let (from, to) = NETHER_CARVABLE[i]
+        for s in from..to { carvable[s.to_u64()] = true }
+    }
+    let covers: Vec<OldNoise> = []
+    covers.push(OldNoise.new(random, "minecraft:surface", -6, [1.0, 1.0, 1.0]))
+    covers.push(OldNoise.new(random, "minecraft:patch", -5, [1.0, 0.0, 0.0, 0.0, 0.0, far]))
+    covers.push(OldNoise.new(random, "minecraft:nether_state_selector", -4, [1.0]))
+    covers.push(OldNoise.new(random, "minecraft:netherrack", -3, [1.0, 0.0, 0.0, 0.35]))
+    covers.push(OldNoise.new(random, "minecraft:nether_wart", -3, [1.0, 0.0, 0.0, 0.9]))
+    covers.push(OldNoise.new(random, "minecraft:soul_sand_layer", -8, [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, far]))
+    covers.push(OldNoise.new(random, "minecraft:gravel_layer", -8, [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, far]))
+    NetherGround {
+        seed,
+        terrain: OldTerrain.new(seed, 0.25, 0.375, 80.0, 60.0, 8.0),
+        warmth: OldNoise.climate(seed),
+        wetness: OldNoise.climate(seed + 1i64),
+        covers: move covers,
+        random,
+        bedrock_floor: OldRandoms.of(mut floor),
+        bedrock_roof: OldRandoms.of(mut roof),
+        zoom: zoom_seed(seed),
+        sines: sine_table(),
+        carvable: move carvable,
+        carved: Vec.filled<bool>(32768u64, false),
+        corners: Vec.filled<f64>(425u64, 0.0),
+        cx: 0,
+        cz: 0,
+        biomes: [0u8; 36],
+        blocks: Vec.filled<u16>(32768u64, 0u16),
+        unsettled: [],
+    }
+}
+
+/// The biome of 4 x 4 columns, by their quarter coordinates.
+///
+/// Where two fit equally well the game keeps the one it found last, and it goes along `z` within a chunk, a layer at a time.
+///
+/// @derived net/minecraft/world/level/biome/Climate$RTree.search
+/// @derived net/minecraft/world/level/biome/MultiNoiseBiomeSource.getNoiseBiome
+/// @derived net/minecraft/world/level/biome/Climate$ParameterPoint.fitness
+pub fn NetherGround.biome_at(g: NetherGround, qx: i32, qz: i32) -> u8 { g.biome_after(qx, qz, 3) }
+
+/// `biome_at`, looking at no more than `back` places before it.
+///
+/// @derived net/minecraft/world/level/biome/Climate$RTree.search
+priv fn NetherGround.biome_after(g: NetherGround, qx: i32, qz: i32, back: i32) -> u8 {
+    let x: f64 = (qx * 4).to_f64() * 0.25
+    let z: f64 = (qz * 4).to_f64() * 0.25
+    let warm: i64 = (g.warmth.at(x, z).to_f32() * 10000.0f32).to_i64()
+    let wet: i64 = (g.wetness.at(x, z).to_f32() * 10000.0f32).to_i64()
+    let best: u8 = 0u8
+    let least: i64 = std.i64.MAX
+    let equal: Option<u8> = .None
+    for i in 0u64..5u64 {
+        let (t, h, set_back) = NETHER_CLIMATES[i]
+        let far: i64 = (t - warm) * (t - warm) + (h - wet) * (h - wet) + set_back * set_back
+        if far < least {
+            least = far
+            best = i.to_u8()
+            equal = .None
+        } else if far == least { equal = .Some(i.to_u8()) }
+    }
+    if equal is .Some(other) && back > 0 && g.biome_after(qx, if (qz & 3) == 0 { qz + 3 } else { qz - 1 }, back - 1) == other { return other }
+    best
+}
+
+/// @derived net/minecraft/world/level/levelgen/NoiseRouterData.slideNetherLike
+priv fn slid(noise: f64, y: i32) -> f64 {
+    let top: f64 = height_part(y, 104, 128, 1.0, 0.0) * (noise - 0.9375) + 0.9375
+    height_part(y, -8, 24, 0.0, 1.0) * (top - 2.5) + 2.5
+}
+
+/// Makes a chunk's biomes, netherrack and lava.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+pub fn NetherGround.fill(mut g: NetherGround, cx: i32, cz: i32) {
+    g.cx = cx
+    g.cz = cz
+    g.unsettled.clear()
+    for i in 0u64..36u64 {
+        let at: i32 = i.to_i64().to_i32()
+        g.biomes[i] = g.biome_at(cx * 4 - 1 + at % 6, cz * 4 - 1 + at / 6)
+    }
+    for i in 0u64..25u64 {
+        let at: i32 = i.to_i64().to_i32()
+        let noise = g.terrain.column(cx * 16 + at % 5 * 4, cz * 16 + at / 5 * 4, 8, 17u64)
+        for level in 0u64..17u64 { g.corners[level * 25u64 + i] = slid(noise[level], level.to_i64().to_i32() * 8) }
+    }
+    for cell in 0u64..256u64 {
+        let x0: u64 = cell & 3u64
+        let z0: u64 = (cell >> 2u32) & 3u64
+        let y0: u64 = cell >> 4u32
+        let c: [f64; 8] = [0.0; 8]
+        let open = true
+        let full = true
+        for i in 0u64..8u64 {
+            c[i] = g.corners[((y0 + ((i >> 1u32) & 1u64)) * 5u64 + z0 + (i >> 2u32)) * 5u64 + x0 + (i & 1u64)]
+            if c[i] > 0.0 { open = false } else { full = false }
+        }
+        for i in 0u64..128u64 {
+            let x: u64 = i & 3u64
+            let z: u64 = (i >> 2u32) & 3u64
+            let y: u64 = i >> 4u32
+            let solid: bool = full || !open && inside_cell(c, x.to_f64() / 4.0, y.to_f64() / 8.0, z.to_f64() / 4.0) > 0.0
+            g.blocks[(y0 * 8u64 + y) * 256u64 + (z0 * 4u64 + z) * 16u64 + x0 * 4u64 + x] = if solid { NETHERRACK } else if y0 < 4u64 { NETHER_LAVA } else { 0u16 }
+        }
+    }
+}
+
+/// The biome of one block of the chunk.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+pub fn NetherGround.biome_of(g: NetherGround, x: i32, y: i32, z: i32) -> u8 {
+    let qx: i32 = ((x - 2) >> 2) - g.cx * 4 + 1
+    let qz: i32 = ((z - 2) >> 2) - g.cz * 4 + 1
+    let at: u64 = (qz * 6 + qx).to_i64().to_u64()
+    let one: u8 = g.biomes[at]
+    if one == g.biomes[at + 1u64] && one == g.biomes[at + 6u64] && one == g.biomes[at + 7u64] { return one }
+    let (bx, _, bz) = block_cell(g.zoom, x, y, z)
+    g.biomes[((bz - g.cz * 4 + 1) * 6 + bx - g.cx * 4 + 1).to_i64().to_u64()]
+}
+
+/// A column whose cover is being laid, with the noises already asked for in it.
+///
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$Context
+struct NetherColumn {
+    x: i32
+    z: i32
+    depth: i32
+    known: [Option<f64>; 7]
+}
+
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$NoiseThresholdConditionSource.apply
+priv fn NetherGround.cover(g: NetherGround, mut c: NetherColumn, which: u64) -> f64 {
+    if c.known[which] is .Some(v) { return v }
+    let v = g.covers[which].at(c.x.to_f64(), c.z.to_f64())
+    c.known[which] = .Some(v)
+    v
+}
+
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$VerticalGradientConditionSource.apply
+priv fn fades(o: OldRandoms, x: i32, y: i32, z: i32, from: i32, to: i32) -> bool {
+    if y <= from { return true }
+    if y >= to { return false }
+    let r = o.at(x, y, z)
+    r.next_float().to_f64() < mapped(y.to_f64(), from.to_f64(), to.to_f64(), 1.0, 0.0)
+}
+
+/// What netherrack turns into, `above` and `below` deep in its stone counting itself.
+///
+/// @derived net/minecraft/data/worldgen/SurfaceRuleData.nether
+priv fn NetherGround.covered(g: NetherGround, mut c: NetherColumn, y: i32, above: i32, below: i32) -> u16 {
+    if y < 5 && fades(g.bedrock_floor, c.x, y, c.z, 0, 5) { return NETHER_BEDROCK }
+    if y > 122 && !fades(g.bedrock_roof, c.x, y, c.z, 122, 127) { return NETHER_BEDROCK }
+    if y >= 122 { return NETHERRACK }
+    let top: bool = above <= 1 + c.depth
+    let under: bool = below <= 1 + c.depth
+    if above > 1 && !top && !under { return NETHERRACK }
+    let biome: u8 = g.biome_of(c.x, y, c.z)
+    let shore: bool = y + above >= 30 && y + above < 35
+    if biome == 4u8 {
+        if under { return BASALT }
+        if top {
+            if shore && g.cover(mut c, COVER_PATCH) >= -0.012 { return NETHER_GRAVEL }
+            return if g.cover(mut c, COVER_SELECTOR) >= 0.0 { BASALT } else { BLACKSTONE }
+        }
+    }
+    if biome == 1u8 {
+        if !under && top && shore && g.cover(mut c, COVER_PATCH) >= -0.012 { return NETHER_GRAVEL }
+        if under || top { return if g.cover(mut c, COVER_SELECTOR) >= 0.0 { SOUL_SAND } else { SOUL_SOIL } }
+    }
+    if above <= 1 {
+        if y < 32 && c.depth <= 0 { return NETHER_LAVA }
+        if y >= 31 && (biome == 3u8 || biome == 2u8) && g.cover(mut c, COVER_NETHERRACK) < 0.54 {
+            let wart: bool = g.cover(mut c, COVER_WART) >= 1.17
+            if biome == 3u8 { return if wart { 18593u16 } else { 18591u16 } }
+            return if wart { 12544u16 } else { 18608u16 }
+        }
+    }
+    if biome == 0u8 {
+        if top && g.cover(mut c, COVER_SOUL_SAND) >= -0.012 { return if c.depth > 0 && shore { SOUL_SAND } else { NETHERRACK } }
+        if above <= 1 && y >= 31 && y + above < 35 && g.cover(mut c, COVER_GRAVEL) >= -0.012 && (y >= 32 || c.depth > 0) { return NETHER_GRAVEL }
+    }
+    NETHERRACK
+}
+
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.buildSurface
+pub fn NetherGround.build_surface(mut g: NetherGround) {
+    for at in 0u64..256u64 {
+        let x: i32 = g.cx * 16 + (at & 15u64).to_i64().to_i32()
+        let z: i32 = g.cz * 16 + (at >> 4u32).to_i64().to_i32()
+        let r = g.random.at(x, 0, z)
+        let depth: i32 = (g.covers[COVER_DEPTH].at(x.to_f64(), z.to_f64()) * 2.75 + 3.0 + r.next_double() * 0.25).to_i32()
+        let c = NetherColumn { x, z, depth, known: [.None, .None, .None, .None, .None, .None, .None] }
+        let above: i32 = 0
+        let bottom: i32 = 128
+        let y: i32 = 127
+        while y >= 0 {
+            let place: u64 = y.to_i64().to_u64() * 256u64 + at
+            let state: u16 = g.blocks[place]
+            if state == 0u16 { above = 0 } else if state == NETHERRACK {
+                if bottom > y {
+                    bottom = y
+                    while bottom > 0 && g.blocks[(bottom - 1).to_i64().to_u64() * 256u64 + at] == NETHERRACK { bottom -= 1 }
+                }
+                above += 1
+                let cover: u16 = g.covered(mut c, y, above, y - bottom + 1)
+                g.blocks[place] = cover
+                if cover == NETHER_LAVA { g.unsettled.push(place.to_u32()) }
+            }
+            y -= 1
+        }
+    }
+}
+
+/// @derived net/minecraft/util/Mth.sin
+@inline(always)
+priv fn NetherGround.sin(g: NetherGround, v: f32) -> f32 { g.sines[((v * 10430.378f32).to_i32() & 65535).to_i64().to_u64()] }
+
+/// @derived net/minecraft/util/Mth.cos
+@inline(always)
+priv fn NetherGround.cos(g: NetherGround, v: f32) -> f32 { g.sines[((v * 10430.378f32 + 16384.0f32).to_i32() & 65535).to_i64().to_u64()] }
+
+/// Cuts one flattened sphere: lava up to y 31, air over it.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/WorldCarver.carveEllipsoid
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.shouldSkip
+/// @derived net/minecraft/world/level/levelgen/carver/NetherWorldCarver.carveBlock
+priv fn NetherGround.carve_ellipsoid(mut g: NetherGround, x: f64, y: f64, z: f64, wide: f64, tall: f64) {
+    let x0: i32 = g.cx * 16
+    let z0: i32 = g.cz * 16
+    let reach: f64 = 16.0 + wide * 2.0
+    if std.f64.abs(x - (x0 + 8).to_f64()) > reach || std.f64.abs(z - (z0 + 8).to_f64()) > reach { return }
+    let west: i32 = std.num.max(std.f64.floor(x - wide).to_i32() - x0 - 1, 0)
+    let east: i32 = std.num.min(std.f64.floor(x + wide).to_i32() - x0, 15)
+    let low: i32 = std.num.max(std.f64.floor(y - tall).to_i32() - 1, 1)
+    let high: i32 = std.num.min(std.f64.floor(y + tall).to_i32() + 1, 120)
+    let north: i32 = std.num.max(std.f64.floor(z - wide).to_i32() - z0 - 1, 0)
+    let south: i32 = std.num.min(std.f64.floor(z + wide).to_i32() - z0, 15)
+    let floor: f64 = (-0.7f32).to_f64()
+    for lx in west..east + 1 {
+        let dx: f64 = ((x0 + lx).to_f64() + 0.5 - x) / wide
+        for lz in north..south + 1 {
+            let dz: f64 = ((z0 + lz).to_f64() + 0.5 - z) / wide
+            if dx * dx + dz * dz >= 1.0 { continue }
+            let by: i32 = high
+            while by > low {
+                let dy: f64 = (by.to_f64() - 0.5 - y) / tall
+                if dy > floor && dx * dx + dy * dy + dz * dz < 1.0 {
+                    let place: u64 = (by * 256 + lz * 16 + lx).to_i64().to_u64()
+                    if !g.carved[place] {
+                        g.carved[place] = true
+                        if g.carvable[g.blocks[place].to_u64()] { g.blocks[place] = if by <= 31 { NETHER_LAVA } else { NETHER_CAVE_AIR } }
+                    }
+                }
+                by -= 1
+            }
+        }
+    }
+}
+
+/// Digs a winding tunnel, which may fork once.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.createTunnel
+/// @derived net/minecraft/world/level/levelgen/carver/WorldCarver.canReach
+priv fn NetherGround.carve_tunnel(mut g: NetherGround, seed: i64, start: (f64, f64, f64), thick: f32, turned_to: f32, tilt: f32, from: i32, to: i32, scale: f64) {
+    let r = worldgen.LegacyRandomSource.from_seed(seed)
+    let fork: i32 = under(mut r, to / 2) + to / 4
+    let steep: bool = under(mut r, 6) == 0
+    let (x, y, z): (f64, f64, f64) = start
+    let yaw: f32 = turned_to
+    let pitch: f32 = tilt
+    let turn: f32 = 0.0f32
+    let lift: f32 = 0.0f32
+    for i in from..to {
+        let wide: f64 = 1.5 + (g.sin(3.1415927f32 * i.to_f32() / to.to_f32()) * thick).to_f64()
+        let flat: f32 = g.cos(pitch)
+        x += (g.cos(yaw) * flat).to_f64()
+        y += g.sin(pitch).to_f64()
+        z += (g.sin(yaw) * flat).to_f64()
+        pitch *= if steep { 0.92f32 } else { 0.7f32 }
+        pitch += lift * 0.1f32
+        yaw += turn * 0.1f32
+        lift *= 0.9f32
+        turn *= 0.75f32
+        lift += wobble(mut r) * 2.0f32
+        turn += wobble(mut r) * 4.0f32
+        if i == fork && thick > 1.0f32 {
+            for side in 0..2 {
+                let own: i64 = r.next_long()
+                let thin: f32 = r.next_float() * 0.5f32 + 0.5f32
+                g.carve_tunnel(own, (x, y, z), thin, if side == 0 { yaw - 1.5707964f32 } else { yaw + 1.5707964f32 }, pitch / 3.0f32, i, to, 1.0)
+            }
+            return
+        }
+        if under(mut r, 4) != 0 {
+            let dx: f64 = x - (g.cx * 16 + 8).to_f64()
+            let dz: f64 = z - (g.cz * 16 + 8).to_f64()
+            let left: f64 = (to - i).to_f64()
+            let most: f64 = (thick + 2.0f32 + 16.0f32).to_f64()
+            if dx * dx + dz * dz - left * left > most * most { return }
+            g.carve_ellipsoid(x, y, z, wide, wide * scale)
+        }
+    }
+}
+
+/// Cuts every cave that reaches the chunk.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.applyCarvers
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.carve
+/// @derived net/minecraft/world/level/levelgen/carver/CaveWorldCarver.createRoom
+/// @derived net/minecraft/world/level/levelgen/carver/NetherWorldCarver.getThickness
+pub fn NetherGround.carve(mut g: NetherGround) {
+    for i in 0u64..32768u64 { g.carved[i] = false }
+    for cx in g.cx - 8..g.cx + 9 {
+        for cz in g.cz - 8..g.cz + 9 {
+            let r = large_feature_random(g.seed, cx, cz)
+            if r.next_float() > 0.2f32 { continue }
+            let count: i32 = under(mut r, 10) + 1
+            count = under(mut r, count) + 1
+            count = under(mut r, count)
+            for _ in 0i32..count {
+                let x: f64 = (cx * 16 + under(mut r, 16)).to_f64()
+                let y: f64 = under(mut r, 127).to_f64()
+                let z: f64 = (cz * 16 + under(mut r, 16)).to_f64()
+                let tunnels: i32 = 1
+                if under(mut r, 4) == 0 {
+                    let size: f32 = 1.0f32 + r.next_float() * 6.0f32
+                    let radius: f64 = 1.5 + (g.sin(1.5707964f32) * size).to_f64()
+                    g.carve_ellipsoid(x + 1.0, y, z, radius, radius * 0.5)
+                    tunnels += under(mut r, 4)
+                }
+                for _ in 0i32..tunnels {
+                    let yaw: f32 = r.next_float() * 6.2831855f32
+                    let pitch: f32 = (r.next_float() - 0.5f32) / 4.0f32
+                    let a: f32 = r.next_float() * 2.0f32
+                    let thick: f32 = (a + r.next_float()) * 2.0f32
+                    let to: i32 = 112 - under(mut r, 28)
+                    let seed: i64 = r.next_long()
+                    g.carve_tunnel(seed, (x, y, z), thick, yaw, pitch, 0, to, 5.0)
+                }
+            }
+        }
+    }
+}
