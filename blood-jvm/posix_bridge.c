@@ -24,7 +24,9 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
+#include <signal.h>
 #include <unistd.h>
 
 static int cpath(const uint8_t *p, size_t len, char *out) {
@@ -455,3 +457,45 @@ int64_t jvm_win_call(int32_t op, const int64_t *args, size_t na, const uint8_t *
     (void)op, (void)args, (void)na, (void)in, (void)in_len, (void)out, (void)cap;
     return -ENOSYS;
 }
+
+/* A copy of this process that finishes one piece of work on its own (`saved_start.blood`): 1 here, 0 in the copy, -1
+ * when there is none. The copy is nobody's child, holds none of the caller's sockets or output, so nobody waits for
+ * it, and is stopped if it is not done in two minutes. Only the calling thread is in it. */
+int32_t jvm_posix_copy_process(void) {
+    int told[2];
+    if (pipe(told) != 0) return -1;
+    pid_t child = fork();
+    if (child < 0) { close(told[0]); close(told[1]); return -1; }
+    if (child == 0) {
+        pid_t copy = fork();
+        if (copy != 0) {
+            char made = copy > 0;
+            ssize_t said = write(told[1], &made, 1);
+            _exit(said == 1 ? 0 : 1);
+        }
+        close(told[0]);
+        close(told[1]);
+        setsid();
+        signal(SIGALRM, SIG_DFL);
+        alarm(120);
+        int nowhere = open("/dev/null", O_RDWR);
+        for (int fd = 0; nowhere >= 0 && fd < 3; fd++) dup2(nowhere, fd);
+        long most = sysconf(_SC_OPEN_MAX);
+        if (most < 0 || most > 65536) most = 65536;
+        for (int fd = 3; fd < most; fd++) {
+            struct stat is;
+            if (fstat(fd, &is) == 0 && (S_ISSOCK(is.st_mode) || S_ISFIFO(is.st_mode))) close(fd);
+        }
+        return 0;
+    }
+    close(told[1]);
+    char made = 0;
+    ssize_t heard;
+    do heard = read(told[0], &made, 1); while (heard < 0 && errno == EINTR);
+    close(told[0]);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    return heard == 1 && made ? 1 : -1;
+}
+
+/* End the copy without running what the original does at its end. */
+void jvm_posix_leave(int32_t code) { _exit(code); }

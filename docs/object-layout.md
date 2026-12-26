@@ -19,6 +19,12 @@ boxes the table cannot hold) and about 45% allocation, which compiled code canno
 `kinds`, one onto `instances` and a fresh field `Vec`, all Blood containers. `kinds`, `instances`, `strings` and the
 class tables also reallocate as they grow, so no other OS thread could read them while one thread allocates.
 
+Tried and dropped (2026-12-26, first start of Paper with 15 plugins, side by side): keeping dead instances and short
+arrays whole, by class or length, for the next allocation to blank in place. Every conformance program matched, but it
+took 117 s against 112 s and 6% more CPU. Raising the first collection's budget from 256 MB to a sixteenth of the
+default heap limit changed nothing (124 s against 125 s). Marking the heap in a copy of the process, on another
+core, while Java goes on: every program matched, no gain (89.6 s against 87.5 s, 91.6 s against 90.5 s).
+
 ## Where it goes
 
 Every object becomes one block that never moves, in memory the VM maps itself, found from its id in one step:

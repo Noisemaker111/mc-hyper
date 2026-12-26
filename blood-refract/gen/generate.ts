@@ -486,11 +486,13 @@ function numericItems(to: string, blocks: number[]) {
   // goes first, then the first listed.
   const upgraded = new Set<string>();
   const table = readFileSync(new URL("../../blood-server/mc-proto/old_names.blood", import.meta.url), "utf8");
-  const rows = new RegExp(`ITEMS_1_${to === "1.8.9" ? 8 : 12}: str = "(.*)"`).exec(table)![1].split("|").map((row) => /^(\w+)\.(\d+)=(\w+);/.exec(row) ?? []);
+  const rows = new RegExp(`ITEMS_1_${to === "1.8.9" ? 8 : 12}: str = "(.*)"`).exec(table)![1].split("|").map((row) => /^(\w+)\.(\d+)=(\w+);(.*)/.exec(row)!);
+  // A damage shown no differently is no thing of its own.
+  const plain = new Map(rows.filter((m) => m[2] === "0").map((m) => [m[1], m[4]]));
   const spelled = ([, name, , now]: string[]) => (name?.replaceAll("_", "") === now?.replaceAll("_", "") ? 0 : 1);
-  for (const [, name, damage, now] of rows.sort((a, b) => spelled(a) - spelled(b))) {
+  for (const [, name, damage, now, shown] of rows.sort((a, b) => spelled(a) - spelled(b))) {
     const was: any = old.itemsByName[name] ?? old.blocksByName[name];
-    if (!was || upgraded.has(now)) continue;
+    if (!was || upgraded.has(now) || (damage !== "0" && shown === plain.get(name))) continue;
     upgraded.add(now);
     byFlat.set(now, was.id * 65536 + Number(damage));
   }
