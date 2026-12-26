@@ -405,12 +405,23 @@ priv fn tick_fluid_later(mut host: WorldHost, pos: mc_world.BlockPos, state: u32
     let _ = host.tick_sched.schedule_for(host.world_age + fluid_delay(host, f.kind), 0i8, pos, TICK_KIND_FLUID, fluid_type(f))
 }
 
+/// The release whose water first freezes to brittle ice beside blue ice.
+priv const BRITTLE_ICE_SINCE: i32 = 5136
+
 /// Lava with water over or beside it sets at once, a source to obsidian and a flow to
-/// cobblestone; over soul soil, blue ice beside it makes basalt. Anything else may flow.
+/// cobblestone; over soul soil, blue ice beside it makes basalt. Water with blue ice beside it freezes
+/// brittle. Anything else may flow.
 ///
 /// @derived net/minecraft/world/level/block/LiquidBlock.shouldSpreadLiquid
 priv fn may_flow(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
     let f: Fluid = fluid_of(state)
+    if f.kind == FLUID_WATER && host.begun_in >= BRITTLE_ICE_SINCE && mc_world.state_name(state) == "minecraft:water" {
+        for way in NORTH..(EAST + 1u64) {
+            if mc_world.state_name(get_block_or_air(host, step(pos, way))) != "minecraft:blue_ice" { continue }
+            let _ = put_state(mut host, pos, host.books.pack.blocks.state_written("minecraft:brittle_ice") ?? continue, 3u32)
+            return false
+        }
+    }
     if f.kind != FLUID_LAVA { return true }
     let on_soul: bool = mc_world.state_name(get_block_or_air(host, step(pos, DOWN))) == "minecraft:soul_soil"
     for way in UP..(EAST + 1u64) {
