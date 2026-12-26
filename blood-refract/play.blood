@@ -445,8 +445,35 @@ priv fn answer_for_client(t: Tables, mut s: Session, name: str, d: Doc, root: u3
     false
 }
 
-/// One packet from the server, on its way to the client.
 pub fn server_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
+    play_down(t, mut s, body)?
+    if t.proto < P_1_17_1 { carried_after_window(t, mut s, body)? }
+}
+
+/// Before 1.17.1 a window's contents leave out the stack on the cursor, so the game sends it in a
+/// slot packet of its own right after them.
+priv fn carried_after_window(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
+    let .Some(r) = read_head(t.server, "play", "c", body)? else { return }
+    if r.name != "window_items" { return }
+    let .Some(at) = t.server.packet_by_name("play", "c", "set_slot") else { return }
+    try {
+        let x = decode_packet(t.server, r.at, body[r.id_len..body.len()])?
+        let d = x.doc
+        let .Some(carried) = d.find(x.root, "carriedItem") else { return }
+        let out = d.object()
+        d.set_int(out, "windowId", -1)
+        d.set_int(out, "stateId", d.num(x.root, "stateId"))
+        d.set_int(out, "slot", -1)
+        d.set(out, "item", carried)
+        let set = encode_packet(t.server, at, d, out)?
+        play_down(t, mut s, set.view_of())?
+    } catch {
+        Bad.Schema | Bad.Length | Bad.Truncated | Bad.VarInt | Bad.Utf8 | Bad.Inflate => s.drop_packet("set_slot"),
+    }
+}
+
+/// One packet from the server, on its way to the client.
+priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     let .Some(r) = read_head(t.server, "play", "c", body)? else {
         s.drop_packet("unknown")
         return
