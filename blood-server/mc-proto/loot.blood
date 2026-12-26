@@ -17,8 +17,8 @@ pub struct LootData {
     pub told: Set<str>
     /// What a furnace makes of an item.
     pub smelts: Map<i32, i32>
-    /// The items newer than 1.21.1, or a mod's, by full name, as one of each.
-    pub later_items: Map<str, ItemStack> = Map.new()
+    /// The items the game has no 1.21.1 number for, by full name: a newer release's and a pack's.
+    pub added: Map<str, i32>
     /// Whether blocks have tables, which they do from 1.14.
     pub has_blocks: bool = false
 }
@@ -69,7 +69,7 @@ priv struct LootPick {
 ///
 /// @derived net/minecraft/world/RandomSequences.<init>
 pub fn LootData.empty() -> LootData {
-    LootData { files: Map.new(), world_seed: 0u64, sequences: Map.new(), unbuilt: [], told: Set.new(), smelts: Map.new() }
+    LootData { files: Map.new(), world_seed: 0u64, sequences: Map.new(), unbuilt: [], told: Set.new(), smelts: Map.new(), added: Map.new() }
 }
 
 /// Where a server folder keeps the jar with the game's data: as Mojang's launcher unpacks it, as Paper
@@ -126,23 +126,6 @@ pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.F
         data.files.insert(move key, move raw)
     }
     tables
-}
-
-/// Has the tables name the items a pack adds to the game's own.
-///
-/// @derived net/minecraft/core/registries/BuiltInRegistries.ITEM
-pub fn LootData.learn_items(mut data: LootData, pack: PackContent) {
-    for i in 0u64..pack.items.len() {
-        data.later_items.insert(pack.items[i].name.clone(), pack.stack(VANILLA_ITEMS + i.to_i64().to_i32(), 1, ItemData {}))
-    }
-}
-
-/// One of the item a table names, with the number older tables gave beside it.
-///
-/// @derived net/minecraft/world/level/storage/loot/entries/LootItem.createItemStack
-priv fn LootData.item_named(data: LootData, name: str, number: i32) -> Option<ItemStack> {
-    if item_of_any(name, number) is .Some(item) { return .Some(ItemStack { item_id: item, count: 1 }) }
-    if name.contains(":") { data.later_items.lookup(name) } else { data.later_items.lookup("minecraft:$name") }
 }
 
 // ---- random sequences -------------------------------------------------------------
@@ -278,7 +261,7 @@ priv const OLD_WOODS: str = "oak spruce birch jungle acacia dark_oak"
 /// An item by the name and number any release's table gives it.
 ///
 /// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.updateItem
-priv fn item_of_any(name: str, number: i32) -> Option<i32> {
+priv fn item_of_any(data: LootData, name: str, number: i32) -> Option<i32> {
     let plain: str = plain_name(name)
     let kinds: str = if plain == "wool" { OLD_COLOURS } else if plain == "planks" || plain == "sapling" { OLD_WOODS } else { "" }
     if !kinds.is_empty() {
@@ -290,7 +273,8 @@ priv fn item_of_any(name: str, number: i32) -> Option<i32> {
     for i in 0u64..list.len() / 2u64 {
         if list[i * 2u64] == plain || list[i * 2u64] == "$plain:$number" { return item_id_1211(list[i * 2u64 + 1u64]) }
     }
-    item_id_1211(name)
+    if item_id_1211(name) is .Some(id) { return .Some(id) }
+    data.added.lookup(if name.contains(":") { name.clone() } else { "minecraft:$name" })
 }
 
 /// What 1.21.1 calls a block or mob, before what older tables call it.
@@ -385,7 +369,7 @@ priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ct
     if item.is_empty() { return false }
     if want.opt_field("items")? is .Some(items) && !is_named(data, "item", items, "minecraft:${item_name_1211(item.item_id)}")? { return false }
     // Before 1.20.5 the item, its tag and its enchantments stood beside each other.
-    if want.opt_str("item")? is .Some(one) && (if data.item_named(one, 0) is .Some(asked) { asked.item_id != item.item_id } else { true }) { return false }
+    if want.opt_str("item")? is .Some(one) && item_of_any(data, one, 0) != .Some(item.item_id) { return false }
     if want.opt_str("tag")? is .Some(tag) {
         let names: Vec<str> = []
         tag_names(data, "item", tag, mut names)?
@@ -753,7 +737,7 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
         },
         "set_data" => {
             let number: i32 = whole(f.field("data")?, mut ctx)?
-            if item_of_any(ctx.old_item, number) is .Some(item) { st.item_id = item }
+            if item_of_any(data, ctx.old_item, number) is .Some(item) { st.item_id = item }
         },
         "copy_components" | "copy_name" | "copy_nbt" | "set_contents" => {},
         other => { ctx.unbuilt.push("function $other") },
@@ -818,7 +802,7 @@ priv fn expand(data: LootData, entry: std.json.Cursor, mut ctx: LootContext, mut
         let names: Vec<str> = []
         tag_names(data, "item", entry.field("name")?.as_str()?, mut names)?
         for name in names.view_of() {
-            if data.item_named(name, 0) is .Some(item) { picks.push(LootPick { weight, item: item.item_id, entry: raw.clone() }) }
+            if item_id_1211(name) is .Some(item) { picks.push(LootPick { weight, item, entry: raw.clone() }) }
         }
         return true
     }
@@ -854,8 +838,8 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
         "item" => {
             let name: str = entry.field("name")?.as_str()?
             ctx.old_item = name.clone()
-            match data.item_named(name, 0) {
-                .Some(item) => hand_out(data, item, mut ctx, mut out)?,
+            match item_of_any(data, name, 0) {
+                .Some(item) => hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)?,
                 .None => { ctx.unbuilt.push("item $name") },
             }
         },
@@ -866,7 +850,7 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
                 let names: Vec<str> = []
                 tag_names(data, "item", entry.field("name")?.as_str()?, mut names)?
                 for name in names.view_of() {
-                    if data.item_named(name, 0) is .Some(item) { hand_out(data, item, mut ctx, mut out)? }
+                    if item_id_1211(name) is .Some(item) { hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)? }
                 }
             }
         },
