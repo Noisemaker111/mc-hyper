@@ -42,6 +42,8 @@ pub struct PackImage {
     pub loader: str
     /// The game's names the program asks by, each with the pack's own (`game_names.blood`).
     pub names: Map<str, str>
+    /// The same table the other way: the pack's class and method names as the program spells them.
+    pub back: Map<str, str>
     pub dir: str
     armed: bool
     building: bool
@@ -55,7 +57,7 @@ pub struct PackImage {
 /// @derived none
 pub fn PackImage.off() -> PackImage {
     PackImage {
-        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), shapes: PackShapes.none(), cache_root: "", loader: "", names: Map.new(), dir: "", armed: false, building: false, ready: false,
+        on: false, built_by: .None, install_only: false, hands_over: false, server: 0u32, world: PackWorld.none(), shapes: PackShapes.none(), cache_root: "", loader: "", names: Map.new(), back: Map.new(), dir: "", armed: false, building: false, ready: false,
         classes: Map.new(), bytes: [], native: NativeImage.off(),
     }
 }
@@ -85,13 +87,15 @@ priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNO
 /// @derived JNI RegisterNatives
 priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let c = cid.to_u64()
-    let owner = vm.classes.view_of()[c].name.clone()
+    // What this class is called in the program's own code (Fabric's names), whichever loader's names the pack runs under.
+    let owner = layer_class(vm.state, vm.classes.view_of()[c].name.clone())
     let shapes = owner == SHAPE_CACHE || owner == GAME_BLOCK
     let world = shapes || world_owner(owner)
     if !world && !image_owner(owner) || ((world || owner == GAME_SERVER) && !vm.state.image.hands_over) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
-        if !(if shapes { shapes_answer(owner, m.name) && takes_shapes(vm, vm.classes.view_of()[c], i) } else if world { world_answers(owner, m.name) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
+        let called = layer_method(vm.state, m.name, m.descriptor)
+        if !(if shapes { shapes_answer(owner, called) && takes_shapes(vm, vm.classes.view_of()[c], i) } else if world { world_answers(owner, called) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
         let flags = m.access_flags
         if shapes || owner == GAME_CONNECTION { keep_own_code(mut vm, c, i) }
         vm.classes[c].methods[i].access_flags = flags | ACC_NATIVE

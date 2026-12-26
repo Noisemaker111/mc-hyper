@@ -70,7 +70,9 @@ for (const { cls, line } of mojangRaw) {
 }
 
 // The names the layer uses.
-const used = new Set<string>();
+const used = new Set<string>(), bound = new Set<string>(); // `bound`: what the VM's own natives name (blood-jvm/pack_*.blood)
+const vmFiles = ["pack_world.blood", "pack_shapes.blood"].map((f) => join(ROOT, "blood-jvm", f));
+for (const f of vmFiles) for (const m of readFileSync(f, "utf8").replaceAll("$$", "$").matchAll(/net\/minecraft\/class_\d+(?:\$class_\d+)*|\b(?:method|field|comp)_\d+\b/g)) { used.add(m[0]); bound.add(m[0]); }
 for (const f of readdirSync(LAYER)) if (/^mod_.*\.blood$/.test(f) && f !== "mod_names.blood" && f !== "mod_api.blood" && f !== "mod_loader.blood") {
   for (const m of readFileSync(join(LAYER, f), "utf8").replaceAll("$$", "$").matchAll(/net\/minecraft\/class_\d+(?:\$class_\d+)*|\b(?:method|field|comp)_\d+\b/g)) used.add(m[0]);
 }
@@ -96,11 +98,25 @@ for (const name of [...used].sort()) {
   if (names.size === 1) lines.set(name, [...names][0]);
   else missing.push(`${name}${names.size ? ` (${[...names].join(" / ")})` : ""}`);
 }
+// A method the VM binds is found by its name and descriptor as the game has them: an override has its parent's intermediary
+// name and is not listed in the tiny file, so the owner is not part of the key.
+const mojangDesc = (official: string) => official.replace(/L([^;]+);/g, (_, c) => `L${mojangClass.get(c) ?? c};`);
+const methodLines = new Map<string, string>();
+for (const name of [...bound].sort()) if (name.startsWith("method_")) {
+  for (const m of members) {
+    if (m.inter !== name || m.kind !== "m") continue;
+    const hit = mojangMethod.get(`${m.cls}.${m.off}${m.desc}`);
+    if (!hit) continue;
+    const key = `${hit} ${mojangDesc(m.desc)}`, was = methodLines.get(key);
+    if (was !== undefined && was !== name) console.error(`game-names: ${key} is both ${was} and ${name}`);
+    methodLines.set(key, name);
+  }
+}
 for (const n of missing) console.error(`game-names: no single Mojang name for ${n}`);
 
-const body = [...lines].map(([a, b]) => `${a} ${b}`).join("\n").replaceAll("$", "$$$$");
+const body = [...[...lines].map(([a, b]) => `${a} ${b}`), ...[...methodLines].map(([k, n]) => `M ${k} ${n}`)].join("\n").replaceAll("$", "$$$$");
 const text = `/// The game's Fabric (intermediary) names the mod layer uses, each with its name under Mojang's own mappings, which a
-/// NeoForge pack runs the game under. Written by \`bun tools/game-names.ts\` from the two real mapping files; one pair a line.
+/// NeoForge pack runs the game under. Written by \`bun tools/game-names.ts\` from the two real mapping files; one pair a line, and an M line (name, descriptor, intermediary name) for each method the VM binds.
 namespace mc_proto
 
 /// @derived none
