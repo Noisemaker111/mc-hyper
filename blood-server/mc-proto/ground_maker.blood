@@ -196,15 +196,6 @@ priv fn is_half_made(raw: [u8]) -> bool {
     !status.is_empty() && !status.ends_with("full")
 }
 
-/// Whether what stands on a stored chunk's ground was put there before it was saved, carts and mobs with it: those are not
-/// made a second time, so they take no more entity numbers.
-///
-/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateFeatures
-pub fn is_furnished(raw: [u8]) -> bool {
-    let status: str = saved_status(raw)
-    status.ends_with("features") || status.ends_with("light") || status.ends_with("spawn")
-}
-
 /// Whether a chunk is held, finished, in the overworld's region files.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.isExistingChunkFull
@@ -286,7 +277,10 @@ pub fn tend_ground(slots: [SessionSlot], mut host: WorldHost) needs { std.sys.Fs
     }
     while !host.ground.finished.is_empty() {
         let at: mc_world.ChunkPos = host.ground.finished[0u64].at
+        // What lives there comes in once the chunk itself is wanted, not while it only lies beside one.
+        host.only_ground = true
         let _ = host.ensure_chunk_loaded(at)
+        host.only_ground = false
         // Read from disk after all, or already there.
         if !host.ground.finished.is_empty() && host.ground.finished[0u64].at == at { let _ = try host.ground.finished.swap_remove(0u64) }
     }
