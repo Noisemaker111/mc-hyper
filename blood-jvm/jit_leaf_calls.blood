@@ -11,13 +11,21 @@ priv fn jit_leaf_calls(leaf: u32) -> bool {
     leaf == LEAF_OBJECT_HASH || leaf == LEAF_OBJECT_EQUALS || leaf == LEAF_OBJECTS_EQUALS || leaf == LEAF_OBJECTS_HASH
         || leaf == LEAF_REQUIRE_NON_NULL || leaf == LEAF_IDENTITY_HASH || leaf == LEAF_ROTATE_LEFT || leaf == LEAF_BYTE_UNSIGNED
         || leaf == LEAF_SHORT_REVERSE || leaf == LEAF_MIN_INT || leaf == LEAF_MAX_INT || leaf == LEAF_FLOOR_MOD
+        || leaf == LEAF_CHECK_INDEX || leaf == LEAF_CHECK_FROM_TO || leaf == LEAF_CHECK_FROM_SIZE || leaf == LEAF_TABLE_SIZE_FOR
+        || leaf == LEAF_CURRENT_THREAD
 }
 
 /// Link the leaf call site at `site` for the operands below `sp`: the method it selects for an instance receiver
 /// (or names, for a static or special call), compiled. False when nothing changed.
 /// @derived JVMS §5.4.3.3 method resolution, §5.4.6 method selection
 priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp: u64) -> bool needs { AotBridgeC } {
-    if !jit_leaf_calls(site_get(vm.state, cidx, idx).cid) || sp < site.argc { return false }
+    let leaf = site_get(vm.state, cidx, idx).cid
+    if !jit_leaf_calls(leaf) || sp < site.argc { return false }
+    if leaf == LEAF_CURRENT_THREAD {
+        // One stack of compiled code runs one thread: `jit_step` puts it in the context.
+        if vm.state.main_thread_ref == 0u32 { return false }
+        return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_THREAD))
+    }
     let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
     let key = "$name$descriptor"
     let receiver_class: u32 = 0u32
@@ -29,7 +37,7 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
         receiver_class
     } else {
         let .Some(c) = vm.state.class_map.lookup(owner) else { return false }
-        if op == 0xb8u8 && !(vm.state.class_init_state.view_of()[c.to_u64()] == .Initialized) { return false }
+        if op == 0xb8u8 && !jit_initialized(mut vm, c) { return false }
         c
     }
     let .Some(target) = resolve_method_walk(vm.classes.view_of(), start, key) else { return false }
@@ -48,11 +56,28 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
     true
 }
 
+/// Whether static calls of class `c` need no initializer first. One whose calls were all leaf ones was never asked
+/// to initialize; without a `<clinit>` of its own, right under `Object`, there is nothing to run.
+/// @derived JVMS §5.5 initialization
+priv fn jit_initialized(mut vm: Vm, c: u32) -> bool {
+    let at = c.to_u64()
+    if vm.state.class_init_state.view_of()[at] == .Initialized { return true }
+    if !(vm.state.class_init_state.view_of()[at] == .Loaded) { return false }
+    if vm.classes.view_of()[at].super_name != "java/lang/Object" || vm.classes.view_of()[at].method_map.lookup("<clinit>()V") is .Some(_) { return false }
+    vm.state.class_init_state[at] = .Initialized
+    true
+}
+
 /// The string calls compiled code answers from an ASCII string's directory entry (`stub_strings`).
 const STRING_LENGTH: i32 = 1i32
 const STRING_CHAR_AT: i32 = 2i32
 const STRING_IS_EMPTY: i32 = 3i32
 const STRING_HASH: i32 = 4i32
+const STRING_CODER: i32 = 5i32
+const STRING_IS_LATIN1: i32 = 6i32
+const STRING_CODE_POINT_AT: i32 = 7i32
+const STRING_EQUALS: i32 = 8i32
+const STRING_GET_BYTES: i32 = 9i32
 
 /// The string call `key` may be, one of the numbers above, or 0.
 /// @derived java/lang/String, java/lang/CharSequence
@@ -61,6 +86,11 @@ priv fn jit_string_call(key: str) -> i32 {
     if key == "charAt(I)C" { return STRING_CHAR_AT }
     if key == "isEmpty()Z" { return STRING_IS_EMPTY }
     if key == "hashCode()I" { return STRING_HASH }
+    if key == "coder()B" { return STRING_CODER }
+    if key == "isLatin1()Z" { return STRING_IS_LATIN1 }
+    if key == "codePointAt(I)I" { return STRING_CODE_POINT_AT }
+    if key == "equals(Ljava/lang/Object;)Z" { return STRING_EQUALS }
+    if key == "getBytes([BIB)V" { return STRING_GET_BYTES }
     0i32
 }
 
