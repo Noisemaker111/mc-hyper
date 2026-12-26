@@ -1,0 +1,330 @@
+/// The encryption and big-number loops behind HTTPS and signatures, which HotSpot replaces with machine code
+/// (`intrinsics.blood` tags them). Each has the result of its bytecode; arguments that must throw are left to it.
+namespace jvm
+
+/// @derived FIPS 197 §5.1.1
+const AES_SBOX: [u8; 256] = [
+    0x63u8, 0x7cu8, 0x77u8, 0x7bu8, 0xf2u8, 0x6bu8, 0x6fu8, 0xc5u8, 0x30u8, 0x01u8, 0x67u8, 0x2bu8, 0xfeu8, 0xd7u8, 0xabu8, 0x76u8,
+    0xcau8, 0x82u8, 0xc9u8, 0x7du8, 0xfau8, 0x59u8, 0x47u8, 0xf0u8, 0xadu8, 0xd4u8, 0xa2u8, 0xafu8, 0x9cu8, 0xa4u8, 0x72u8, 0xc0u8,
+    0xb7u8, 0xfdu8, 0x93u8, 0x26u8, 0x36u8, 0x3fu8, 0xf7u8, 0xccu8, 0x34u8, 0xa5u8, 0xe5u8, 0xf1u8, 0x71u8, 0xd8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xc7u8, 0x23u8, 0xc3u8, 0x18u8, 0x96u8, 0x05u8, 0x9au8, 0x07u8, 0x12u8, 0x80u8, 0xe2u8, 0xebu8, 0x27u8, 0xb2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2cu8, 0x1au8, 0x1bu8, 0x6eu8, 0x5au8, 0xa0u8, 0x52u8, 0x3bu8, 0xd6u8, 0xb3u8, 0x29u8, 0xe3u8, 0x2fu8, 0x84u8,
+    0x53u8, 0xd1u8, 0x00u8, 0xedu8, 0x20u8, 0xfcu8, 0xb1u8, 0x5bu8, 0x6au8, 0xcbu8, 0xbeu8, 0x39u8, 0x4au8, 0x4cu8, 0x58u8, 0xcfu8,
+    0xd0u8, 0xefu8, 0xaau8, 0xfbu8, 0x43u8, 0x4du8, 0x33u8, 0x85u8, 0x45u8, 0xf9u8, 0x02u8, 0x7fu8, 0x50u8, 0x3cu8, 0x9fu8, 0xa8u8,
+    0x51u8, 0xa3u8, 0x40u8, 0x8fu8, 0x92u8, 0x9du8, 0x38u8, 0xf5u8, 0xbcu8, 0xb6u8, 0xdau8, 0x21u8, 0x10u8, 0xffu8, 0xf3u8, 0xd2u8,
+    0xcdu8, 0x0cu8, 0x13u8, 0xecu8, 0x5fu8, 0x97u8, 0x44u8, 0x17u8, 0xc4u8, 0xa7u8, 0x7eu8, 0x3du8, 0x64u8, 0x5du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4fu8, 0xdcu8, 0x22u8, 0x2au8, 0x90u8, 0x88u8, 0x46u8, 0xeeu8, 0xb8u8, 0x14u8, 0xdeu8, 0x5eu8, 0x0bu8, 0xdbu8,
+    0xe0u8, 0x32u8, 0x3au8, 0x0au8, 0x49u8, 0x06u8, 0x24u8, 0x5cu8, 0xc2u8, 0xd3u8, 0xacu8, 0x62u8, 0x91u8, 0x95u8, 0xe4u8, 0x79u8,
+    0xe7u8, 0xc8u8, 0x37u8, 0x6du8, 0x8du8, 0xd5u8, 0x4eu8, 0xa9u8, 0x6cu8, 0x56u8, 0xf4u8, 0xeau8, 0x65u8, 0x7au8, 0xaeu8, 0x08u8,
+    0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8,
+    0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8,
+    0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8,
+    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8,
+]
+
+/// SubBytes and MixColumns of one byte in the first row; the other rows are its rotations.
+/// @derived FIPS 197 §5.1.3
+const AES_ROUND: [u32; 256] = [
+    0xc66363a5u32, 0xf87c7c84u32, 0xee777799u32, 0xf67b7b8du32, 0xfff2f20du32, 0xd66b6bbdu32, 0xde6f6fb1u32, 0x91c5c554u32,
+    0x60303050u32, 0x02010103u32, 0xce6767a9u32, 0x562b2b7du32, 0xe7fefe19u32, 0xb5d7d762u32, 0x4dababe6u32, 0xec76769au32,
+    0x8fcaca45u32, 0x1f82829du32, 0x89c9c940u32, 0xfa7d7d87u32, 0xeffafa15u32, 0xb25959ebu32, 0x8e4747c9u32, 0xfbf0f00bu32,
+    0x41adadecu32, 0xb3d4d467u32, 0x5fa2a2fdu32, 0x45afafeau32, 0x239c9cbfu32, 0x53a4a4f7u32, 0xe4727296u32, 0x9bc0c05bu32,
+    0x75b7b7c2u32, 0xe1fdfd1cu32, 0x3d9393aeu32, 0x4c26266au32, 0x6c36365au32, 0x7e3f3f41u32, 0xf5f7f702u32, 0x83cccc4fu32,
+    0x6834345cu32, 0x51a5a5f4u32, 0xd1e5e534u32, 0xf9f1f108u32, 0xe2717193u32, 0xabd8d873u32, 0x62313153u32, 0x2a15153fu32,
+    0x0804040cu32, 0x95c7c752u32, 0x46232365u32, 0x9dc3c35eu32, 0x30181828u32, 0x379696a1u32, 0x0a05050fu32, 0x2f9a9ab5u32,
+    0x0e070709u32, 0x24121236u32, 0x1b80809bu32, 0xdfe2e23du32, 0xcdebeb26u32, 0x4e272769u32, 0x7fb2b2cdu32, 0xea75759fu32,
+    0x1209091bu32, 0x1d83839eu32, 0x582c2c74u32, 0x341a1a2eu32, 0x361b1b2du32, 0xdc6e6eb2u32, 0xb45a5aeeu32, 0x5ba0a0fbu32,
+    0xa45252f6u32, 0x763b3b4du32, 0xb7d6d661u32, 0x7db3b3ceu32, 0x5229297bu32, 0xdde3e33eu32, 0x5e2f2f71u32, 0x13848497u32,
+    0xa65353f5u32, 0xb9d1d168u32, 0x00000000u32, 0xc1eded2cu32, 0x40202060u32, 0xe3fcfc1fu32, 0x79b1b1c8u32, 0xb65b5bedu32,
+    0xd46a6abeu32, 0x8dcbcb46u32, 0x67bebed9u32, 0x7239394bu32, 0x944a4adeu32, 0x984c4cd4u32, 0xb05858e8u32, 0x85cfcf4au32,
+    0xbbd0d06bu32, 0xc5efef2au32, 0x4faaaae5u32, 0xedfbfb16u32, 0x864343c5u32, 0x9a4d4dd7u32, 0x66333355u32, 0x11858594u32,
+    0x8a4545cfu32, 0xe9f9f910u32, 0x04020206u32, 0xfe7f7f81u32, 0xa05050f0u32, 0x783c3c44u32, 0x259f9fbau32, 0x4ba8a8e3u32,
+    0xa25151f3u32, 0x5da3a3feu32, 0x804040c0u32, 0x058f8f8au32, 0x3f9292adu32, 0x219d9dbcu32, 0x70383848u32, 0xf1f5f504u32,
+    0x63bcbcdfu32, 0x77b6b6c1u32, 0xafdada75u32, 0x42212163u32, 0x20101030u32, 0xe5ffff1au32, 0xfdf3f30eu32, 0xbfd2d26du32,
+    0x81cdcd4cu32, 0x180c0c14u32, 0x26131335u32, 0xc3ecec2fu32, 0xbe5f5fe1u32, 0x359797a2u32, 0x884444ccu32, 0x2e171739u32,
+    0x93c4c457u32, 0x55a7a7f2u32, 0xfc7e7e82u32, 0x7a3d3d47u32, 0xc86464acu32, 0xba5d5de7u32, 0x3219192bu32, 0xe6737395u32,
+    0xc06060a0u32, 0x19818198u32, 0x9e4f4fd1u32, 0xa3dcdc7fu32, 0x44222266u32, 0x542a2a7eu32, 0x3b9090abu32, 0x0b888883u32,
+    0x8c4646cau32, 0xc7eeee29u32, 0x6bb8b8d3u32, 0x2814143cu32, 0xa7dede79u32, 0xbc5e5ee2u32, 0x160b0b1du32, 0xaddbdb76u32,
+    0xdbe0e03bu32, 0x64323256u32, 0x743a3a4eu32, 0x140a0a1eu32, 0x924949dbu32, 0x0c06060au32, 0x4824246cu32, 0xb85c5ce4u32,
+    0x9fc2c25du32, 0xbdd3d36eu32, 0x43acacefu32, 0xc46262a6u32, 0x399191a8u32, 0x319595a4u32, 0xd3e4e437u32, 0xf279798bu32,
+    0xd5e7e732u32, 0x8bc8c843u32, 0x6e373759u32, 0xda6d6db7u32, 0x018d8d8cu32, 0xb1d5d564u32, 0x9c4e4ed2u32, 0x49a9a9e0u32,
+    0xd86c6cb4u32, 0xac5656fau32, 0xf3f4f407u32, 0xcfeaea25u32, 0xca6565afu32, 0xf47a7a8eu32, 0x47aeaee9u32, 0x10080818u32,
+    0x6fbabad5u32, 0xf0787888u32, 0x4a25256fu32, 0x5c2e2e72u32, 0x381c1c24u32, 0x57a6a6f1u32, 0x73b4b4c7u32, 0x97c6c651u32,
+    0xcbe8e823u32, 0xa1dddd7cu32, 0xe874749cu32, 0x3e1f1f21u32, 0x964b4bddu32, 0x61bdbddcu32, 0x0d8b8b86u32, 0x0f8a8a85u32,
+    0xe0707090u32, 0x7c3e3e42u32, 0x71b5b5c4u32, 0xcc6666aau32, 0x904848d8u32, 0x06030305u32, 0xf7f6f601u32, 0x1c0e0e12u32,
+    0xc26161a3u32, 0x6a35355fu32, 0xae5757f9u32, 0x69b9b9d0u32, 0x17868691u32, 0x99c1c158u32, 0x3a1d1d27u32, 0x279e9eb9u32,
+    0xd9e1e138u32, 0xebf8f813u32, 0x2b9898b3u32, 0x22111133u32, 0xd26969bbu32, 0xa9d9d970u32, 0x078e8e89u32, 0x339494a7u32,
+    0x2d9b9bb6u32, 0x3c1e1e22u32, 0x15878792u32, 0xc9e9e920u32, 0x87cece49u32, 0xaa5555ffu32, 0x50282878u32, 0xa5dfdf7au32,
+    0x038c8c8fu32, 0x59a1a1f8u32, 0x09898980u32, 0x1a0d0d17u32, 0x65bfbfdau32, 0xd7e6e631u32, 0x844242c6u32, 0xd06868b8u32,
+    0x824141c3u32, 0x299999b0u32, 0x5a2d2d77u32, 0x1e0f0f11u32, 0x7bb0b0cbu32, 0xa85454fcu32, 0x6dbbbbd6u32, 0x2c16163au32,
+]
+
+/// @derived java/lang/Object
+priv fn field_of(classes: [LoadedClass], object: JvmVal, name: str, heap: JvmHeap) -> Option<JvmVal> {
+    let instance = instance_index(object, heap)?
+    let cid = heap.instances.view_of()[instance].class_id.to_u64()
+    let slot = classes[cid].instance_field_slots.lookup(name)?
+    .Some(heap.instances.view_of()[instance].fields.view_of()[slot])
+}
+
+/// @derived JVMS §2.4 reference types
+priv fn int_array_index(v: JvmVal, heap: JvmHeap) -> Option<u64> {
+    let r = arg_ref(v)
+    if r == 0u32 { return .None }
+    let .IntArray { idx } = heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
+    .Some(idx.to_u64())
+}
+
+/// @derived JVMS §2.4 reference types
+priv fn long_array_index(v: JvmVal, heap: JvmHeap) -> Option<u64> {
+    let r = arg_ref(v)
+    if r == 0u32 { return .None }
+    let .LongArray { idx } = heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
+    .Some(idx.to_u64())
+}
+
+/// Whether `len` elements from `at` lie in an array of `size`; `at` and `len` are Java ints.
+/// @derived java/util/Objects.checkFromIndexSize
+priv fn spans(at: i32, len: i32, size: u64) -> bool {
+    at >= 0i32 && len >= 0i32 && at.to_u64() + len.to_u64() <= size
+}
+
+/// The expanded encryption key of an `AESCrypt` that is set to encrypt, and its last round's place in it.
+/// @derived com/sun/crypto/provider/AESCrypt.K
+priv fn aes_key(classes: [LoadedClass], cipher: JvmVal, heap: JvmHeap) -> Option<([u32; 60], u64)> {
+    let instance = instance_index(cipher, heap)?
+    if classes[heap.instances.view_of()[instance].class_id.to_u64()].name != "com/sun/crypto/provider/AESCrypt" { return .None }
+    let words = heap.int_arrays.view_of()[int_array_index(field_of(classes, cipher, "K", heap)?, heap)?].view_of()
+    let last = arg_int(field_of(classes, cipher, "limit", heap)?)
+    if last != 40i32 && last != 48i32 && last != 56i32 || words.len() < last.to_u64() + 4u64 { return .None }
+    let key = [0u32; 60]
+    for i in 0u64..last.to_u64() + 4u64 { key[i] = words[i].to_u32() }
+    .Some((key, last.to_u64()))
+}
+
+/// @derived FIPS 197 §5.1
+priv fn aes_encrypt(key: [u32; 60], last: u64, block: [u32; 4]) -> [u32; 4] {
+    let a = block[0u64] ^ key[0u64]
+    let b = block[1u64] ^ key[1u64]
+    let c = block[2u64] ^ key[2u64]
+    let d = block[3u64] ^ key[3u64]
+    let k = 4u64
+    while k < last {
+        let e = aes_column(a, b, c, d) ^ key[k]
+        let f = aes_column(b, c, d, a) ^ key[k + 1u64]
+        let g = aes_column(c, d, a, b) ^ key[k + 2u64]
+        d = aes_column(d, a, b, c) ^ key[k + 3u64]
+        a = e
+        b = f
+        c = g
+        k += 4u64
+    }
+    [aes_last(a, b, c, d) ^ key[k], aes_last(b, c, d, a) ^ key[k + 1u64], aes_last(c, d, a, b) ^ key[k + 2u64], aes_last(d, a, b, c) ^ key[k + 3u64]]
+}
+
+/// @derived FIPS 197 §5.1.2
+priv fn aes_column(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    AES_ROUND[(a >> 24u32).to_u64()]
+        ^ AES_ROUND[((b >> 16u32) & 0xffu32).to_u64()].rotate_right(8u32)
+        ^ AES_ROUND[((c >> 8u32) & 0xffu32).to_u64()].rotate_right(16u32)
+        ^ AES_ROUND[(d & 0xffu32).to_u64()].rotate_right(24u32)
+}
+
+/// The last round mixes no columns.
+/// @derived FIPS 197 §5.1.1
+priv fn aes_last(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (AES_SBOX[(a >> 24u32).to_u64()].to_u32() << 24u32)
+        | (AES_SBOX[((b >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32)
+        | (AES_SBOX[((c >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32)
+        | AES_SBOX[(d & 0xffu32).to_u64()].to_u32()
+}
+
+/// @derived sun/security/provider/ByteArrayAccess.b2iBig64
+priv fn words_at(bytes: [i8], at: u64) -> [u32; 4] {
+    let out = [0u32; 4]
+    for w in 0u64..4u64 {
+        let v = 0u32
+        for i in 0u64..4u64 { v = (v << 8u32) | bytes[at + w * 4u64 + i].to_u8().to_u32() }
+        out[w] = v
+    }
+    out
+}
+
+/// `AESCrypt.implEncryptBlock(byte[] in, int inOffset, byte[] out, int outOffset)`.
+/// @derived com/sun/crypto/provider/AESCrypt.implEncryptBlock
+priv fn aes_block(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let l = state.locals_buf.view_of()[base..base + 5u64]
+    let from = byte_array_index(l[1u64], state.heap)?
+    let to = byte_array_index(l[3u64], state.heap)?
+    let at = arg_int(l[2u64])
+    let out = arg_int(l[4u64])
+    let key = aes_key(classes, l[0u64], state.heap)?
+    if !spans(at, 16i32, state.heap.byte_arrays.view_of()[from].len()) || !spans(out, 16i32, state.heap.byte_arrays.view_of()[to].len()) { return .None }
+    let done = aes_encrypt(key.0, key.1, words_at(state.heap.byte_arrays.view_of()[from].view_of(), at.to_u64()))
+    for i in 0u64..16u64 { state.heap.byte_arrays[to][out.to_u64() + i] = byte_of(done, i) }
+    .Some(.None)
+}
+
+/// Byte `i` of four big-endian words.
+/// @derived sun/security/provider/ByteArrayAccess.i2bBig
+priv fn byte_of(words: [u32; 4], i: u64) -> i8 {
+    ((words[i / 4u64] >> (24u32 - (i % 4u64).to_u32() * 8u32)) & 0xffu32).to_u8().to_i8()
+}
+
+/// `CounterMode.implCrypt(byte[] in, int inOff, int len, byte[] out, int outOff)`.
+/// @derived com/sun/crypto/provider/CounterMode.implCrypt
+priv fn counter_crypt(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let l = state.locals_buf.view_of()[base..base + 6u64]
+    let this_v = l[0u64]
+    let from = byte_array_index(l[1u64], state.heap)?
+    let to = byte_array_index(l[4u64], state.heap)?
+    let at = arg_int(l[2u64])
+    let len = arg_int(l[3u64])
+    let out = arg_int(l[5u64])
+    let key = aes_key(classes, field_of(classes, this_v, "embeddedCipher", state.heap)?, state.heap)?
+    let counter = byte_array_index(field_of(classes, this_v, "counter", state.heap)?, state.heap)?
+    let stream = byte_array_index(field_of(classes, this_v, "encryptedCounter", state.heap)?, state.heap)?
+    let used = arg_int(field_of(classes, this_v, "used", state.heap)?)
+    if arg_int(field_of(classes, this_v, "blockSize", state.heap)?) != 16i32 || used < 0i32 || used > 16i32
+        || state.heap.byte_arrays.view_of()[counter].len() != 16u64 || state.heap.byte_arrays.view_of()[stream].len() != 16u64
+        || !spans(at, len, state.heap.byte_arrays.view_of()[from].len()) || !spans(out, len, state.heap.byte_arrays.view_of()[to].len()) { return .None }
+    let count = words_at(state.heap.byte_arrays.view_of()[counter].view_of(), 0u64)
+    let pad = words_at(state.heap.byte_arrays.view_of()[stream].view_of(), 0u64)
+    for i in 0u64..len.to_u64() {
+        if used == 16i32 {
+            pad = aes_encrypt(key.0, key.1, count)
+            let w = 4u64
+            while w > 0u64 {
+                w -= 1u64
+                count[w] = std.u32.wrapping_add(count[w], 1u32)
+                if count[w] != 0u32 { break }
+            }
+            used = 0i32
+        }
+        let byte = state.heap.byte_arrays.view_of()[from].view_of()[at.to_u64() + i]
+        state.heap.byte_arrays[to][out.to_u64() + i] = byte ^ byte_of(pad, used.to_u64())
+        used += 1i32
+    }
+    for i in 0u64..16u64 {
+        state.heap.byte_arrays[counter][i] = byte_of(count, i)
+        state.heap.byte_arrays[stream][i] = byte_of(pad, i)
+    }
+    let instance = instance_index(this_v, state.heap)?
+    let slot = classes[state.heap.instances.view_of()[instance].class_id.to_u64()].instance_field_slots.lookup("used")?
+    state.heap.instances[instance].fields[slot] = jval_int(used)
+    .Some(.Some(jval_int(len)))
+}
+
+/// `GHASH.processBlocks(byte[] data, int inOfs, int blocks, long[] st, long[] subH)`: four bits at a time over the
+/// sixteen multiples of the key.
+/// @derived com/sun/crypto/provider/GHASH.processBlocks, NIST SP 800-38D §6.3
+priv fn ghash_blocks(base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let l = state.locals_buf.view_of()[base..base + 5u64]
+    let from = byte_array_index(l[0u64], state.heap)?
+    let at = arg_int(l[1u64])
+    let blocks = arg_int(l[2u64])
+    let sum = long_array_index(l[3u64], state.heap)?
+    let sub = long_array_index(l[4u64], state.heap)?
+    if state.heap.long_arrays.view_of()[sum].len() < 2u64 || state.heap.long_arrays.view_of()[sub].len() < 2u64 { return .None }
+    if blocks <= 0i32 { return .Some(.None) }
+    if blocks > 0x7ff_ffffi32 || !spans(at, blocks * 16i32, state.heap.byte_arrays.view_of()[from].len()) { return .None }
+    // `multiples[n]`: the key times the polynomial whose coefficients are the bits of `n`, highest first.
+    let high = [0u64; 16]
+    let low = [0u64; 16]
+    let h = state.heap.long_arrays.view_of()[sub].view_of()[0u64].to_u64()
+    let v = state.heap.long_arrays.view_of()[sub].view_of()[1u64].to_u64()
+    let bit = 8u64
+    while bit > 0u64 {
+        high[bit] = h
+        low[bit] = v
+        let odd = v & 1u64
+        v = (v >> 1u64) | (h << 63u64)
+        h = (h >> 1u64) ^ (if odd != 0u64 { 0xe100_0000_0000_0000u64 } else { 0u64 })
+        bit = bit >> 1u64
+    }
+    for n in 1u64..16u64 {
+        let rest = n & (n - 1u64)
+        if rest != 0u64 {
+            high[n] = high[rest] ^ high[n ^ rest]
+            low[n] = low[rest] ^ low[n ^ rest]
+        }
+    }
+    // What four bits shifted out at the low end add at the high end.
+    let folded = [0u64; 16]
+    for n in 0u64..16u64 {
+        let r = n
+        for _ in 0u64..4u64 { r = if (r & 1u64) != 0u64 { (r >> 1u64) ^ 0xe100_0000_0000_0000u64 } else { r >> 1u64 } }
+        folded[n] = r
+    }
+    let x = state.heap.long_arrays.view_of()[sum].view_of()[0u64].to_u64()
+    let y = state.heap.long_arrays.view_of()[sum].view_of()[1u64].to_u64()
+    let data = state.heap.byte_arrays.view_of()[from].view_of()
+    for b in 0u64..blocks.to_u64() {
+        let words = words_at(data, at.to_u64() + b * 16u64)
+        x = x ^ ((words[0u64].to_u64() << 32u64) | words[1u64].to_u64())
+        y = y ^ ((words[2u64].to_u64() << 32u64) | words[3u64].to_u64())
+        let zh = 0u64
+        let zl = 0u64
+        for half in [y, x] {
+            let bits = half
+            for _ in 0u64..16u64 {
+                let out = zl & 15u64
+                zl = (zl >> 4u64) | (zh << 60u64)
+                zh = (zh >> 4u64) ^ folded[out]
+                let n = bits & 15u64
+                zh = zh ^ high[n]
+                zl = zl ^ low[n]
+                bits = bits >> 4u64
+            }
+        }
+        x = zh
+        y = zl
+    }
+    state.heap.long_arrays[sum][0u64] = x.to_i64()
+    state.heap.long_arrays[sum][1u64] = y.to_i64()
+    .Some(.None)
+}
+
+/// `BigInteger.implMultiplyToLen(int[] x, int xlen, int[] y, int ylen, int[] z)`, for a `z` that is long enough.
+/// @derived java/math/BigInteger.implMultiplyToLen
+priv fn multiply_to_len(base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    let l = state.locals_buf.view_of()[base..base + 5u64]
+    let product = l[4u64]
+    let xi = int_array_index(l[0u64], state.heap)?
+    let yi = int_array_index(l[2u64], state.heap)?
+    let zi = int_array_index(product, state.heap)?
+    let xn = arg_int(l[1u64])
+    let yn = arg_int(l[3u64])
+    if xn <= 0i32 || yn <= 0i32 || !spans(0i32, xn, state.heap.int_arrays.view_of()[xi].len()) || !spans(0i32, yn, state.heap.int_arrays.view_of()[yi].len())
+        || state.heap.int_arrays.view_of()[zi].len() < xn.to_u64() + yn.to_u64() || zi == xi || zi == yi { return .None }
+    let out = std.mem.replace(mut state.heap.int_arrays[zi], [])
+    let x = state.heap.int_arrays.view_of()[xi].view_of()
+    let y = state.heap.int_arrays.view_of()[yi].view_of()
+    let i = xn.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        let factor = x[i].to_u32().to_u64()
+        let carry = 0u64
+        let j = yn.to_u64()
+        while j > 0u64 {
+            j -= 1u64
+            let at = i + j + 1u64
+            // The first row starts the product; what `z` held does not count.
+            let held = if i + 1u64 == xn.to_u64() { 0u64 } else { out.view_of()[at].to_u32().to_u64() }
+            let sum = y[j].to_u32().to_u64() * factor + held + carry
+            out[at] = (sum & 0xffff_ffffu64).to_u32().to_i32()
+            carry = sum >> 32u64
+        }
+        out[i] = carry.to_u32().to_i32()
+    }
+    state.heap.int_arrays[zi] = move out
+    .Some(.Some(product))
+}
+
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn run_crypto_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+    if id == INTRINSIC_GHASH { return ghash_blocks(base, mut state) }
+    if id == INTRINSIC_AES_BLOCK { return aes_block(classes, base, mut state) }
+    if id == INTRINSIC_COUNTER_CRYPT { return counter_crypt(classes, base, mut state) }
+    multiply_to_len(base, mut state)
+}

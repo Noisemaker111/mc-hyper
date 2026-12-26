@@ -944,6 +944,12 @@ priv fn channel_native(
         return done_void(mut state)
     }
     if name == "unmap0" {
+        let gone = jval_as_long(args[0u64])?.to_u64()
+        for i in 0u64..state.kept_maps.len() {
+            if state.kept_maps.view_of()[i].address != gone { continue }
+            let _map = state.kept_maps.remove(i) catch { NotFound => break }
+            break
+        }
         let r = AotBridgeC.posix_munmap(jval_as_long(args[0u64])?.to_u64(), jval_as_long(args[1u64])?.to_u64())
         return done(mut state, jval_int((-r).to_i32()))
     }
@@ -1017,8 +1023,14 @@ priv fn channel_native(
         return done_void(mut state)
     }
     if name == "map0" {
-        let r = AotBridgeC.posix_mmap(fd, jval_as_int(args[1u64])?, jval_as_long(args[2u64])?, jval_as_long(args[3u64])?.to_u64())
+        let mode = jval_as_int(args[1u64])?
+        let pos = jval_as_long(args[2u64])?
+        let len = jval_as_long(args[3u64])?.to_u64()
+        let want = next_kept_map(state, mode)
+        let r = AotBridgeC.posix_mmap(want, fd, mode, pos, len)
         if r < 0i64 { fail io_error(mut state, r) }
+        if want != 0u64 { state.kept_maps.push(KeptMap { address: want, pos, len }) }
+        else if state.green.late_starts { state.unsavable = "it writes to a mapped file" }
         return done(mut state, jval_long(r))
     }
     .None

@@ -14,6 +14,8 @@ typedef struct {
     z_stream z;
     int in_use;
     int inflating;
+    int nowrap;
+    int ended; // saw the end of its data since the last reset
 } Stream;
 
 static Stream **streams;
@@ -48,6 +50,8 @@ int64_t jvm_zlib_deflate_init(int32_t level, int32_t strategy, int32_t nowrap) {
     if (rc != Z_OK) return rc;
     s->in_use = 1;
     s->inflating = 0;
+    s->nowrap = nowrap;
+    s->ended = 0;
     return id;
 }
 
@@ -59,6 +63,8 @@ int64_t jvm_zlib_inflate_init(int32_t nowrap) {
     if (rc != Z_OK) return rc;
     s->in_use = 1;
     s->inflating = 1;
+    s->nowrap = nowrap;
+    s->ended = 0;
     return id;
 }
 
@@ -73,6 +79,7 @@ int32_t jvm_zlib_inflate(int64_t id, const uint8_t *in, size_t in_len, uint8_t *
     z->next_out = buf;
     z->avail_out = (uInt)cap;
     int rc = inflate(z, Z_PARTIAL_FLUSH);
+    if (rc == Z_STREAM_END) streams[id - 1]->ended = 1;
     out[0] = out[1] = out[2] = out[3] = 0;
     if (rc == Z_BUF_ERROR) return 0;
     if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_NEED_DICT && rc != Z_DATA_ERROR) return rc;
@@ -125,6 +132,7 @@ int64_t jvm_zlib_adler(int64_t id) {
 int32_t jvm_zlib_reset(int64_t id) {
     z_stream *z = stream_of(id);
     if (!z) return Z_STREAM_ERROR;
+    streams[id - 1]->ended = 0;
     return streams[id - 1]->inflating ? inflateReset(z) : deflateReset(z);
 }
 
@@ -134,5 +142,37 @@ int32_t jvm_zlib_end(int64_t id) {
     if (streams[id - 1]->inflating) inflateEnd(z);
     else deflateEnd(z);
     streams[id - 1]->in_use = 0;
+    return 0;
+}
+
+// What a saved start (`saved_start.blood`) keeps of stream `id`: -1 past the last one, 0 a free slot, 1 or 2 an
+// inflater between two uses (2: raw data), 3 a stream in the middle of its data.
+int32_t jvm_zlib_idle(int64_t id) {
+    if (id <= 0 || (size_t)id > stream_count) return -1;
+    Stream *s = streams[id - 1];
+    if (!s->in_use) return 0;
+    if (!s->inflating || (s->z.total_in && !s->ended)) return 3;
+    return s->nowrap ? 2 : 1;
+}
+
+// Make stream `id` the inflater a saved start had there.
+int32_t jvm_zlib_revive(int64_t id, int32_t nowrap) {
+    while (stream_count < (size_t)id) {
+        Stream **grown = realloc(streams, (stream_count + 1) * sizeof *grown);
+        if (!grown) return Z_MEM_ERROR;
+        streams = grown;
+        streams[stream_count] = calloc(1, sizeof(Stream));
+        if (!streams[stream_count]) return Z_MEM_ERROR;
+        stream_count++;
+    }
+    Stream *s = streams[id - 1];
+    if (s->in_use) return Z_STREAM_ERROR;
+    memset(&s->z, 0, sizeof s->z);
+    int rc = inflateInit2(&s->z, nowrap ? -MAX_WBITS : MAX_WBITS);
+    if (rc != Z_OK) return rc;
+    s->in_use = 1;
+    s->inflating = 1;
+    s->nowrap = nowrap;
+    s->ended = 0;
     return 0;
 }

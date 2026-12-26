@@ -37,6 +37,8 @@ pub struct PluginRuntime {
     /// host that holds this moves. `Box` cannot lend it mutably.
     pub vm: Vec<jvm.Vm>
     pub started: bool
+    /// Why Minecraft's registries could not be filled, when a plugin uses them.
+    pub game: str = ""
     /// Names of the plugins that are enabled.
     pub enabled: Set<str>
     /// The joined players the VM was last told about.
@@ -255,7 +257,7 @@ pub fn PluginRuntime.drain(mut rt: PluginRuntime) -> (Vec<PluginMessage>, Vec<st
 /// Starts the JDK on the server folder's Paper jars and loads our side of the API.
 ///
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
-pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, world_dir: str, seed: i64) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, world_dir: str, seed: i64, uses_game: bool) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
     let spec = jvm.discover_pack(server_dir, "")
     if spec.jmod_files.is_empty() {
         return "no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)"
@@ -278,6 +280,10 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
     for jar in libraries.view_of() {
         jars.push(jar.clone())
     }
+    // Java asks for a file's real path where it matters; a start kept for these jars must not depend on a link to them.
+    for i in 0u64..jars.len() {
+        if (try std.sys.Fs.resolve(jars.view_of()[i])) is .Ok(real) { jars[i] = move real }
+    }
     let cp = jvm.ClassPathIndex.new()
     let stats = jvm.ClassPathStats {
         archives_indexed: 0u64,
@@ -296,16 +302,42 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
     for jmod in spec.jmod_files.view_of() {
         cp.add_archive(jmod, .JdkJmod, mut stats)
     }
-    rt.vm[0u64].set_pack_root(server_dir)
-    for sp in spec.sys_props.view_of() {
-        rt.vm[0u64].set_sys_prop(sp.0, sp.1)
-    }
+    let props: Vec<(str, str)> = []
+    for sp in spec.sys_props.view_of() { props.push((sp.0.clone(), sp.1.clone())) }
     // The application class loader reads `META-INF/services` and resources from `java.class.path`.
-    rt.vm[0u64].set_sys_prop("java.class.path", std.text.join(jars, ":"))
+    props.push(("java.class.path", std.text.join(jars, ":")))
+    // The console is the server's own: Java must not look for a terminal.
+    props.push(("terminal.jline", "false"))
+    let failed = rt.begin(server_dir, move cp, props.view_of(), jars.view_of(), spec.jmod_files.view_of(), uses_game)
+    if !failed.is_empty() { return failed }
+    let cut: str = std.path.normalize(world_dir)
+    let level = cut.split("/")
+    let args: Vec<jvm.JvmVal> = [
+        jvm_heap_string(mut rt, jar_dir),
+        jvm_heap_string(mut rt, level[level.len() - 1u64]),
+        jvm.jval_long(seed),
+    ]
+    let started = rt.call("mchyper/Host", "start", "(Ljava/lang/String;Ljava/lang/String;J)V", args.view_of(), PLUGIN_ENABLE_OPS)
+    started.1.clone()
+}
+
+/// Sets up a VM that has run nothing.
+///
+/// @derived java/lang/System.initPhase1
+priv fn PluginRuntime.fresh(mut rt: PluginRuntime, dir: str, move cp: jvm.ClassPathIndex, props: [(str, str)]) needs { jvm.AotBridgeC } {
+    rt.vm[0u64] = jvm.Vm.new()
+    rt.vm[0u64].set_pack_root(dir)
+    for sp in props { rt.vm[0u64].set_sys_prop(sp.0, sp.1) }
     rt.vm[0u64].set_classpath(move cp)
     // The server is what keeps running: a plugin's background thread must not hold a host call open.
     rt.vm[0u64].state.green.embedded = true
     rt.vm[0u64].state.jit_census_on = jvm.AotBridgeC.jit_profiling() != 0u32
+}
+
+/// The JDK's start and our side of the API.
+///
+/// @derived java/lang/System.initPhase3
+priv fn PluginRuntime.start_java(mut rt: PluginRuntime) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let booted = try jvm.boot_jdk(mut rt.vm[0u64])
     if booted is .Err(err) {
         return "the JDK did not start: ${jvm.fmt_jvm_err(err)}"
@@ -319,15 +351,115 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
     }
     let linked = try rt.vm[0u64].link_with_superclasses(host_ids.view_of())
     if linked is .Err(e) { return "cannot load the superclasses of the host classes: ${plugin_error(rt, e)}" }
-    let cut: str = std.path.normalize(world_dir)
-    let level = cut.split("/")
-    let args: Vec<jvm.JvmVal> = [
-        jvm_heap_string(mut rt, jar_dir),
-        jvm_heap_string(mut rt, level[level.len() - 1u64]),
-        jvm.jval_long(seed),
-    ]
-    let started = rt.call("mchyper/Host", "start", "(Ljava/lang/String;Ljava/lang/String;J)V", args.view_of(), PLUGIN_ENABLE_OPS)
-    started.1.clone()
+    ""
+}
+
+/// Fills Minecraft's registries. "" or why not.
+///
+/// @derived net/minecraft/server/Bootstrap.bootStrap
+priv fn PluginRuntime.start_game(mut rt: PluginRuntime) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let ran = rt.call("mchyper/Game", "boot", "()Ljava/lang/String;", [], PLUGIN_GAME_OPS)
+    if !ran.1.is_empty() { return ran.1.clone() }
+    match ran.0 {
+        .Some(.Ref { id }) if id != 0u32 => heap_string_or_empty(rt, id),
+        _ => "",
+    }
+}
+
+/// Everything that is the same at every start of these jars. With plugins that use items or registries that is most
+/// of the start, so it runs once, in a folder of its own, and is kept (`saved_start.blood`); later starts, and this
+/// one, go on from the kept file. When it cannot be kept the VM that ran it goes on by itself.
+///
+/// @derived net/minecraft/server/Main.main
+priv fn PluginRuntime.begin(mut rt: PluginRuntime, server_dir: str, move cp: jvm.ClassPathIndex, props: [(str, str)], jars: [str], jmods: [str], uses_game: bool) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+    if !uses_game {
+        rt.fresh(server_dir, move cp, props)
+        return rt.start_java()
+    }
+    let root = jvm.jvm_cache_root()
+    let key = start_key(root, server_dir, props, jars, jmods)
+    let .Some(name) = key else { return rt.start_here(server_dir, move cp, props) }
+    let kept: str = "$root/starts/$name"
+    let folder: str = "$kept.d"
+    let own: Vec<(str, str)> = []
+    for sp in props { own.push((sp.0.clone(), sp.1.replace(server_dir, folder))) }
+    let have = std.sys.Fs.exists(kept) catch { std.sys.IoError { .. } => false }
+    if !have {
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => return "the folder $folder cannot be made" }
+        rt.fresh(folder, move cp, own.view_of())
+        let can_keep = jvm.start_begin(mut rt.vm[0u64])
+        let failed = rt.start_java()
+        if failed.is_empty() { rt.game = rt.start_game() }
+        jvm.start_end(mut rt.vm[0u64])
+        if !failed.is_empty() { return failed }
+        let blocker: str = if !can_keep { "its memory block is taken" } else if !rt.game.is_empty() { "it did not finish" } else { jvm.start_keep(mut rt.vm[0u64], kept, folder) }
+        rt.vm[0u64].set_pack_root(server_dir)
+        if !blocker.is_empty() {
+            rt.vm[0u64].state.world.event_log.push("this start is not kept for later ones: $blocker")
+            return jvm.start_settle(mut rt.vm[0u64], folder, server_dir)
+        }
+        drop_old_starts("$root/starts", name)
+        jvm.start_drop(mut rt.vm[0u64])
+        cp = std.mem.replace(mut rt.vm[0u64].classpath, jvm.ClassPathIndex.new())
+    }
+    rt.fresh(server_dir, move cp, props)
+    let failed = jvm.start_wake(mut rt.vm[0u64], kept, server_dir)
+    if failed.is_empty() { return "" }
+    // Do the work here; the next start makes the file again.
+    std.sys.Fs.remove(kept) catch { std.sys.IoError { .. } => {} }
+    let again = std.mem.replace(mut rt.vm[0u64].classpath, jvm.ClassPathIndex.new())
+    let why = rt.start_here(server_dir, move again, props)
+    rt.vm[0u64].state.world.event_log.push("the kept start could not be used: $failed")
+    why
+}
+
+/// The whole start in this process, kept for nobody.
+///
+/// @derived net/minecraft/server/Main.main
+priv fn PluginRuntime.start_here(mut rt: PluginRuntime, server_dir: str, move cp: jvm.ClassPathIndex, props: [(str, str)]) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    rt.fresh(server_dir, move cp, props)
+    let failed = rt.start_java()
+    if failed.is_empty() { rt.game = rt.start_game() }
+    failed
+}
+
+/// Names a start by what it depends on: this program, the jars and the JDK byte for byte, Java's properties, and
+/// the environment log4j reads.
+///
+/// @derived none
+priv fn start_key(root: str, server_dir: str, props: [(str, str)], jars: [str], jmods: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if root.is_empty() { return .None }
+    let layout = std.bytes.Bytes.new()
+    jvm.archive_key_string(mut layout, "start")
+    for sp in props {
+        jvm.archive_key_string(mut layout, sp.0)
+        jvm.archive_key_string(mut layout, sp.1.replace(server_dir, "."))
+    }
+    for name in ["LOG4J_CONFIGURATION_FILE", "LOG4J_LEVEL", "LOG4J_DEBUG", "TZ", "LANG", "LC_ALL"] { jvm.archive_key_string(mut layout, std.sys.Env.var(name) ?? "") }
+    let files: Vec<str> = ["/proc/self/exe"]
+    for jar in jars { files.push(jar.clone()) }
+    for jmod in jmods { files.push(jmod.clone()) }
+    for file in files.view_of() { jvm.archive_key_string(mut layout, file) }
+    jvm.archive_content_key(root, layout.view_of(), files.view_of())
+}
+
+/// A kept start is some hundred megabytes: only the newest few stay.
+///
+/// @derived none
+priv fn drop_old_starts(dir: str, keep: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let ages: Vec<(i64, str)> = []
+    for e in entries.view_of() {
+        if e.kind == .Dir || e.name == keep { continue }
+        if (try std.sys.Fs.stat("$dir/${e.name}")) is .Ok(stat) { ages.push((stat.modified.ns, e.name.clone())) }
+    }
+    ages.sort()
+    let i = 0u64
+    while i + 3u64 < ages.len() + 1u64 {
+        std.sys.Fs.remove("$dir/${ages.view_of()[i].1}") catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.remove_tree("$dir/${ages.view_of()[i].1}.d") catch { std.sys.IoError { .. } => {} }
+        i += 1u64
+    }
 }
 
 /// Operator names, so `isOp` and `op` permission defaults answer as Bukkit would.
