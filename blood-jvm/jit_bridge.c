@@ -31,6 +31,13 @@ typedef struct {
     uint64_t entry, who, unused, cell;
 } jit_way;
 
+/* A short string's text, or the next free cell. */
+#define CELL_BYTES 32u
+typedef union text_cell {
+    union text_cell *next;
+    char text[CELL_BYTES];
+} text_cell;
+
 /* Ways for sites that have seen more receiver classes than their own four, shared by every site and kept across
  * collections (they hold no references). Compiled code finds them at context word 11. */
 #define MEGA 16384u
@@ -52,6 +59,7 @@ typedef struct {
     jit_way mega[MEGA];
     uint64_t casts[CASTS];
     uint64_t types[TYPES][2];
+    text_cell *cells;
 } jit_table;
 
 _Static_assert(offsetof(jit_table, casts) - offsetof(jit_table, mega) == 524288, "jit_calls.blood finds the casts");
@@ -64,7 +72,12 @@ static jit_ref *dir_reserve(void) {
     return VirtualAlloc(NULL, DIR_BYTES, MEM_RESERVE, PAGE_READWRITE);
 #elif defined(JIT_X64)
     void *p = mmap(NULL, DIR_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+    if (p == MAP_FAILED) return NULL;
+#ifdef MADV_HUGEPAGE
+    /* Read at every field and array access, all over: small pages would miss the TLB each time. */
+    madvise(p, DIR_BYTES, MADV_HUGEPAGE);
+#endif
+    return p;
 #else
     return NULL;
 #endif
@@ -99,15 +112,37 @@ uint64_t jvm_jit_table(void) {
 /* The collector freed these ids (`gc.blood`): their entries go, so a reused id misses first. */
 /* An ASCII string's entry (`jit_access.blood`, kind JIT_TEXT) points at its own copy of the bytes, freed with it. */
 #define JIT_TEXT 0x81u
-static void drop_text(jit_ref *r) {
-    if (r->kind_cls >> 24 == JIT_TEXT) free((void *)r->data);
+/* Most are short: those copies are cells of one size, handed from a dead string to the next. */
+static void drop_text(jit_table *t, jit_ref *r) {
+    if (r->kind_cls >> 24 != JIT_TEXT) return;
+    if (r->len > CELL_BYTES) {
+        free((void *)r->data);
+        return;
+    }
+    text_cell *c = (text_cell *)r->data;
+    c->next = t->cells;
+    t->cells = c;
+}
+
+static void *text_room(jit_table *t, size_t len) {
+    if (len > CELL_BYTES) return malloc(len);
+    if (t->cells == NULL) {
+        size_t n = 32768;
+        text_cell *fresh = malloc(n * sizeof(text_cell));
+        if (fresh == NULL) return NULL;
+        for (size_t i = 0; i < n; i++) fresh[i].next = i + 1 < n ? &fresh[i + 1] : NULL;
+        t->cells = fresh;
+    }
+    text_cell *c = t->cells;
+    t->cells = c->next;
+    return c;
 }
 
 void jvm_jit_forget(uint64_t table, const uint32_t *ids, size_t count) {
     jit_table *t = (jit_table *)(uintptr_t)table;
     for (size_t i = 0; i < count; i++)
         if ((uint64_t)ids[i] * sizeof(jit_ref) < t->committed) {
-            drop_text(&t->dir[ids[i]]);
+            drop_text(t, &t->dir[ids[i]]);
             t->dir[ids[i]] = (jit_ref){NULL, 0, 0};
         }
 }
@@ -123,12 +158,12 @@ static void refer(uint64_t table, uint32_t id, uint32_t kind, uint32_t cls, cons
     jit_table *t = (jit_table *)(uintptr_t)table;
     if (len > 0xffffffffu || cls > 0xffffffu) return; /* stays a miss */
     dir_commit(t, (uint64_t)id + 1);
-    drop_text(&t->dir[id]);
+    drop_text(t, &t->dir[id]);
     t->dir[id] = (jit_ref){data, (uint32_t)len, kind << 24 | cls};
 }
 
 void jvm_jit_ref_text(uint64_t table, uint32_t id, uint32_t cls, const void *data, size_t len) {
-    void *copy = malloc(len ? len : 1);
+    void *copy = text_room((jit_table *)(uintptr_t)table, len);
     if (!copy) return; /* stays a miss */
     memcpy(copy, data, len);
     refer(table, id, JIT_TEXT, cls, copy, len);
