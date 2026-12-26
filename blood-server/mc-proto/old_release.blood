@@ -201,7 +201,13 @@ pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Ve
     let t: Vec<str> = []
     for one in split_outside(clean, ' ') { if !one.is_empty() { t.push(one.clone()) } }
     if t.is_empty() { return ("", false) }
-    if release >= NAMED_SINCE { return run_command(asker, turned_line(todays_line(clean, release, host.books), release), cfg, mut slots, mut host) }
+    if release >= NAMED_SINCE {
+        // A line without another release's words goes on as it was typed: a plugin's command may be named with a slash,
+        // and its spaces are the plugin's.
+        let now: str = turned_line(todays_line(clean, release, host.books), release)
+        let same: bool = now == clean || now == joined(t.view_of(), 0u64)
+        return run_command(asker, if same { line.clone() } else { now }, cfg, mut slots, mut host)
+    }
 
     let early: bool = release < VERSIONED_SINCE
     let actor: Option<u64> = asker.who

@@ -1,13 +1,18 @@
-/// What the game itself says of each of its 130 kinds of entity, by number and by name.
+/// What the game itself says of each of its 130 kinds of entity, and later releases of those they added, by number and by name.
 namespace mc_world
 
-/// Row `id` of the table, or `.None` past its end.
+/// How many kinds 1.21.1 has: a later release's are numbered from here.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
+priv const OWN_KINDS: i32 = 130
+
+/// Row `id` of the tables, or `.None` past their end.
 ///
 /// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
 pub fn entity_row(id: i32) -> Option<str> {
     let at: u64 = 0u64
-    let row: i32 = 0
-    let text: str = ENTITY_KINDS_1211
+    let row: i32 = if id < OWN_KINDS { 0 } else { OWN_KINDS }
+    let text: str = if id < OWN_KINDS { ENTITY_KINDS_1211 } else { NEWER_ENTITY_KINDS }
     let bar: u8 = '|'
     for i in 0u64..=text.len() {
         if i < text.len() && text.byte(i) != bar { continue }
@@ -24,11 +29,25 @@ pub fn entity_row(id: i32) -> Option<str> {
 pub fn entity_number(name: str) -> Option<i32> {
     let bare: str = if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name.clone() }
     let row: i32 = 0
-    for r in ENTITY_KINDS_1211.split("|") {
-        if r == bare || r.starts_with("$bare ") { return .Some(row) }
-        row += 1
+    for table in [ENTITY_KINDS_1211, NEWER_ENTITY_KINDS] {
+        for r in table.split("|") {
+            if r == bare || r.starts_with("$bare ") { return .Some(row) }
+            row += 1
+        }
     }
     .None
+}
+
+/// Whether a server folder of data version `release` has the kind called `name`: one a later release added is unknown
+/// before it.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
+pub fn entity_known(name: str, release: i32) -> bool {
+    let .Some(id) = entity_number(name) else { return false }
+    if id < OWN_KINDS { return true }
+    let since = NEWER_ENTITIES_SINCE.split(" ")[(id - OWN_KINDS).to_i64().to_u64()].clone()
+    let first: u64 = std.num.parse_u64(since) catch { _ => 0u64 }
+    release.to_i64() >= first.to_i64()
 }
 
 /// Column `field` of kind `id`: name, nature, width, height, range, interval, data, attributes and
@@ -57,7 +76,7 @@ pub fn entity_is_kept(name: str) -> bool {
     match own {
         "boat" | "chest_boat" | "end_crystal" | "item_frame" | "glow_item_frame" | "painting" | "leash_knot"
         | "minecart" | "chest_minecart" | "command_block_minecart" | "furnace_minecart" | "hopper_minecart" | "spawner_minecart" | "tnt_minecart"
-        | "block_display" | "item_display" | "text_display" | "interaction" => true,
-        _ => false,
+        | "block_display" | "item_display" | "text_display" | "interaction" | "cushion" => true,
+        _ => own.ends_with("_boat") || own.ends_with("_raft"),
     }
 }

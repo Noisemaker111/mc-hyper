@@ -17,6 +17,7 @@ public abstract class FamilyPatch {
         new RidersPatch(),
         new SweepPatch(),
         new TerrainPatch(),
+        new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new WakePatch(),
         new WirePatch()
     ));

@@ -111,7 +111,7 @@ pub linear struct WorldHost {
     pub regions: mc_world.WorldRegions
     pub chunk_cache: Vec<ChunkCacheEntry>
     pub chunk_index: Map<mc_world.ChunkPos, u64>
-    pub overworld_gen: mc_world.OverworldGenEngine
+    pub ground: GroundMaker
     pub nether_gen: mc_world.NetherGenEngine
     pub end_gen: mc_world.EndGenEngine
     pub nether: DimWorld
@@ -292,9 +292,9 @@ pub fn WorldHost.load_unsent_corners(mut host: WorldHost, dim: u8, center_x: i32
     let reach: i32 = (if radius < 1 { 1 } else if radius > 8 { 8 } else { radius }) + 1
     for dz in -reach..=reach {
         for dx in -reach..=reach {
-            if !chunk_tracked(dx, dz, radius) {
-                let _ = host.ensure_chunk_loaded_in_dim(dim, mc_world.ChunkPos { x: center_x + dx, z: center_z + dz })
-            }
+            if chunk_tracked(dx, dz, radius) { continue }
+            let at = mc_world.ChunkPos { x: center_x + dx, z: center_z + dz }
+            if host.ground_there(dim, at) { let _ = host.ensure_chunk_loaded_in_dim(dim, at) } else { host.want_later(at, true) }
         }
     }
 }
@@ -334,7 +334,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
             spawn_surface_y = if sy <= mc_world.CHUNK_MIN_Y { 64i32 } else { sy }
         }
         let no_nbt: Vec<u8> = []
-        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of())
+        let wire_payload = encode_chunk_from_world(chunk, no_nbt.view_of(), mc_world.ModBlocks {})
         let stored_light: bool = false
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
@@ -376,7 +376,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         regions,
         chunk_cache,
         chunk_index,
-        overworld_gen: mc_world.OverworldGenEngine.new(seed.to_i64()),
+        ground: GroundMaker.new(mc_world.OverworldGenEngine.new(seed.to_i64())),
         nether_gen: mc_world.NetherGenEngine.new(seed.to_i64()),
         end_gen: mc_world.EndGenEngine.new(seed.to_i64()),
         nether: DimWorld.new(DIM_NETHER),
@@ -479,7 +479,7 @@ pub fn WorldHost.load_or_generate(
     }
     // A folder of a newer release has that release's blocks and items; a pack of mods brings its own.
     if pack.blocks.blocks.is_empty() && pack.items.is_empty() {
-        if read_level(world_dir) is .Some(level) && begun_in(level) > DROP_IN_DATA_VERSION { pack = newer_content() }
+        if read_level(world_dir) is .Some(level) && begun_in(level) > DROP_IN_DATA_VERSION { pack = newer_content(begun_in(level)) }
     }
     let light_props = mc_world.LightProps.new()
     light_props.add_mods(pack.blocks)
@@ -703,7 +703,7 @@ pub fn WorldHost.load_or_generate(
             }
         }
 
-        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+        let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of(), books.pack.blocks)
         let stored_light: bool = has_stored_light(from_disk, disk_nbt.view_of())
         let idx: u64 = chunk_cache.len()
         chunk_index.insert(cp, idx)
@@ -749,7 +749,7 @@ pub fn WorldHost.load_or_generate(
         regions,
         chunk_cache,
         chunk_index,
-        overworld_gen,
+        ground: GroundMaker.new(move overworld_gen),
         nether_gen,
         end_gen,
         nether: DimWorld.new(DIM_NETHER),
@@ -850,43 +850,20 @@ pub fn WorldHost.ensure_chunk_loaded(
     let disk_chunk: Option<mc_world.Chunk> = .None
     let disk_nbt: Vec<u8> = []
 
+    let made: Ground = host.take_made_ground(cp) ?? .Saved(read_saved_ground(host.world_dir, cp))
+    let (raw_buf, grown): (Vec<u8>, Option<NewGround>) = match move made { .Saved(nbt) => (nbt, .None), .New(ground) => ([], .Some(ground)) }
     if host.world_dir != "" {
-        let path: str = region_file_path(host.world_dir, rp)
-        let exists: bool = std.sys.Fs.exists(path) catch {
-            std.sys.IoError { .. } => false,
-        }
-        if exists {
-            let read_res = try std.sys.Fs.read(path)
-            if read_res is .Ok(bytes) {
-                let hdr_res = try anvil.parse_region_header(bytes.view_of())
-                if hdr_res is .Ok(header) {
-                    let slot: u64 = anvil.chunk_slot(cp.x, cp.z)
-                    let loc = header.locations[slot]
-                    if !loc.is_empty() {
-                        let scratch = std.compress.deflate.InflateScratch.new()
-                        let raw_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
-                        let dec_res = try anvil.decompress_chunk_loc_into(
-                            bytes.view_of(),
-                            slot,
-                            loc,
-                            mut scratch,
-                            mut raw_buf,
-                        )
-                        if dec_res is .Ok(_) {
-                            read_old_chunk(mut raw_buf, true, mut host.books)
-                            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), host.books.pack.blocks)
-                            // One saved half made is finished as the game would: grown anew from the same seed.
-                            if parsed is .Some(c) && !(c.unfinished && host.books.pack.blocks.blocks.is_empty()) {
-                                disk_chunk = .Some(move c)
-                                if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
-                                    let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
-                                }
-                                keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, raw_buf.view_of())
-                                disk_nbt = move raw_buf
-                            }
-                        }
-                    }
+        if !raw_buf.is_empty() {
+            read_old_chunk(mut raw_buf, true, mut host.books)
+            let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), host.books.pack.blocks)
+            // One saved half made is finished as the game would: grown anew from the same seed.
+            if parsed is .Some(c) && !(c.unfinished && host.books.pack.blocks.blocks.is_empty()) {
+                disk_chunk = .Some(move c)
+                if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
+                    let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                 }
+                keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, raw_buf.view_of())
+                disk_nbt = move raw_buf
             }
         }
 
@@ -911,25 +888,26 @@ pub fn WorldHost.ensure_chunk_loaded(
             } else {
                 host.worldgen_chunks_generated += 1u64
                 generated = true
-                let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
-                host.mobs.next_entity_id += host.overworld_gen.land.take_made()
+                let ground: NewGround = if grown is .Some(g) { g } else { host.new_ground(cp) }
+                let NewGround { chunk: new_chunk, nbt: wg_nbt, entities: placed, made: numbers } = move ground
+                host.mobs.next_entity_id += numbers
                 if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                 }
                 // The villagers, golems and animals its structures stand on it.
                 if host.only_ground {
-                    host.far_entities.push((cp, host.overworld_gen.placed_entities.clone()))
-                } else if (try mc_world.decode_entities_chunk_nbt(host.overworld_gen.placed_entities.view_of())) is .Ok(ents) {
+                    host.far_entities.push((cp, move placed))
+                } else if (try mc_world.decode_entities_chunk_nbt(placed.view_of())) is .Ok(ents) {
                     host.disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
                 }
                 keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, wg_nbt.view_of())
                 disk_nbt = move wg_nbt
-                move wg_chunk
+                move new_chunk
             }
         },
     }
 
-    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of())
+    let wire_payload = encode_chunk_from_world(chunk, disk_nbt.view_of(), host.books.pack.blocks)
 
     // Insert chunk into existing RegionBucket or create a new RegionBucket dynamically.
     let bucket_opt = host.regions.share_bucket(rp)
@@ -1385,7 +1363,7 @@ pub fn WorldHost.save_dirty_chunks(
                     }
                     // Generated ground has chests, beds and bells with no record yet.
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.block_entity_cells(cp)
+                        r.block_entity_cells(cp, host.books.pack.blocks)
                     }
                     bucket.release()
                     let hm_longs: Vec<u64> = hm_opt ?? []
@@ -1409,7 +1387,7 @@ pub fn WorldHost.save_dirty_chunks(
                         r.encode_chunk_anvil_nbt(cp, last_update, host.books.pack.blocks)
                     }
                     let be_cells: Vec<mc_world.BlockEntityCell> = Shared.with_mutex(bucket.handle) { mut r =>
-                        r.block_entity_cells(cp)
+                        r.block_entity_cells(cp, host.books.pack.blocks)
                     }
                     bucket.release()
                     let .Some(root) = root_opt else {
@@ -1484,8 +1462,9 @@ priv fn floor_f64_i32_wh(v: f64) -> i32 {
 
 /// Cleanly releases all linear `Shared<Mutex<Region>>` handles across Overworld, Nether, and End.
 pub fn WorldHost.release(move host: WorldHost) {
-    let WorldHost { regions, nether, the_end, .. } = move host
+    let WorldHost { regions, nether, the_end, ground, .. } = move host
     regions.release()
+    ground.release()
     nether.release()
     the_end.release()
 }

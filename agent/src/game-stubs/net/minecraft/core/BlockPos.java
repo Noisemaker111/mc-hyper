@@ -2,6 +2,7 @@
 package net.minecraft.core;
 
 public class BlockPos {
+    public static final BlockPos ZERO = null;
     public BlockPos(int x, int y, int z) { }
     public int getX() { return 0; }
     public int getY() { return 0; }
