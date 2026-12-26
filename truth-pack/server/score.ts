@@ -353,8 +353,8 @@ async function main() {
     const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
     if (late.length) throw new Error(`not written down: this machine was too busy for ${late.join(" ")}`);
     publish({ matched: shown.filter((r) => r.matched).length, total: shown.length, families, 
-      // The commit that last changed the server, and the recordings it was played.
-      revision: git("log", "-1", "--abbrev=9", "--format=%h"), pack: sha(...readdirSync(PACK).sort().flatMap((f) => [f, readFileSync(join(PACK, f))])).slice(0, 8),
+      // The commit that last changed the server, the driver that plays it the recordings aside, and the recordings.
+      revision: spawnSync("git", ["log", "-1", "--abbrev=9", "--format=%h", "--", "blood-*", "workspace.blood", "package.lock", `:!${DRIVER}`], { cwd: ROOT, encoding: "utf8" }).stdout.trim(), pack: sha(...readdirSync(PACK).sort().flatMap((f) => [f, readFileSync(join(PACK, f))])).slice(0, 8),
        machine: `${platform()} ${arch()}, ${availableParallelism()} threads`, at: new Date().toISOString() });
     say("written down: server-score.json, README.md, scoreboard.md");
   }
