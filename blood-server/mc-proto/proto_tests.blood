@@ -9,6 +9,18 @@ priv fn make_test_uuid(seed_byte: u8) -> Vec<u8> {
     u
 }
 
+/// Fills with flat ground the chunks around the made ones that a join also sends or takes light from. Growing it as stock does takes most of a
+/// second a chunk in a test build; the tests that walk on that ground (`Phase 11 blood-worldgen`, `Phase 13`) leave it be.
+priv fn flat_surroundings(mut host: WorldHost) needs { std.sys.Fs } {
+    let was: bool = host.rules.flat
+    host.rules.flat = true
+    let reach: i32 = host.chunk_radius + 2
+    for dz in -reach..=reach {
+        for dx in -reach..=reach { let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: dx, z: dz }) }
+    }
+    host.rules.flat = was
+}
+
 priv fn drive_client_to_play(
     mut slots: Vec<SessionSlot>,
     slot_idx: u64,
@@ -180,6 +192,7 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
     })
 
     // 1. Alice joins Play -> receives all 25 chunks
+    flat_surroundings(mut host)
     drive_client_to_play(mut slots, 0u64, "Alice", 1u8, cfg, shared, mut host)
     let alice_join = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
     let alice_chunks: u64 = 0u64
@@ -527,6 +540,7 @@ priv fn run_phase8_end_dragon_and_enchanting(
         want_write: false,
         conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
     })
+    flat_surroundings(mut host)
     drive_client_to_play(mut slots, 0u64, "DragonSlayer", 11u8, cfg, shared, mut host)
     slots[0].conn.game_mode = 0 // survival
     slots[0].conn.tx.clear()
@@ -709,7 +723,6 @@ priv fn run_phase8_end_dragon_and_enchanting(
     assert saved >= 2u64
 }
 
-@tag("terrain")
 test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit portal, and level-30 Enchanting Table persistence" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         let tmp = std.r#test.TempDir.with_prefix("mchyper-p8-boss-")?
@@ -752,7 +765,6 @@ test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit po
     }
 }
 
-@tag("terrain")
 test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .mca persistence" {
     provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
         let tmp = std.r#test.TempDir.with_prefix("mchyper-p9-loot-")?
@@ -777,6 +789,7 @@ test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .m
         let slots: Vec<SessionSlot> = [empty_session_slot()]
         slots[0].active = true
         slots[0].conn = new_conn_state(1u64, 1, 2.5, 66.0, 2.5)
+        flat_surroundings(mut host)
         drive_client_to_play(mut slots, 0u64, "Looter", 91u8, cfg, shared, mut host)
 
         let cp = mc_world.BlockPos { x: 3, y: 66, z: 3 }
@@ -847,6 +860,7 @@ test "Phase 9 RCON auth/exec protocol, slash commands (/seed /list /locate /summ
         let slots: Vec<SessionSlot> = [empty_session_slot()]
         slots[0].active = true
         slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        flat_surroundings(mut host)
         drive_client_to_play(mut slots, 0u64, "AdminOp", 92u8, cfg, shared, mut host)
 
         let rslot = empty_rcon_slot()
@@ -952,6 +966,7 @@ test "Phase 10 composite BLAKE3 modpack cache key, /mods Brigadier + RCON + chat
         let slots: Vec<SessionSlot> = [empty_session_slot()]
         slots[0].active = true
         slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        flat_surroundings(mut host)
         drive_client_to_play(mut slots, 0u64, "ModTester", 93u8, cfg, shared, mut host)
 
         let (empty_reply, _) = execute_admin_command(.Some(0u64), "/mods", cfg, mut slots, mut host)
@@ -1173,6 +1188,7 @@ test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvent
         let slots: Vec<SessionSlot> = [empty_session_slot()]
         slots[0].active = true
         slots[0].conn = new_conn_state(1u64, 1, 0.5, 66.0, 0.5)
+        flat_surroundings(mut host)
         drive_client_to_play(mut slots, 0u64, "ApiTester", 94u8, cfg, shared, mut host)
 
         let (ping_reply, _) = execute_admin_command(.Some(0u64), "/waystone_ping", cfg, mut slots, mut host)
