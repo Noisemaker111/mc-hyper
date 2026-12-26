@@ -69,6 +69,7 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
         else if (n[n.length - 1].equals("HyperPath")) SEARCH.refuse(why);
         else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperMind")) Minds.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }
