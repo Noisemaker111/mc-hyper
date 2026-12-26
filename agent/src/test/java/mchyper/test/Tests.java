@@ -39,6 +39,7 @@ public final class Tests {
         if (classes != null) run("rules: only a rule that turns away all but one class is known", () -> onlyRules(new File(classes)));
         if (classes != null) run("streams: an empty list answers as the JDK would, and only where the stream is finished on the spot", () -> quietStreams(new File(classes)));
         run("surface lane: a mod that writes what another chunk reads keeps the step in its queue, one that keeps to its chunk or thread does not", Tests::surfaceLane);
+        run("biome list: the kept list follows every change of the one it came from, and no caller gets another's", Tests::biomeList);
         run("huge pages: Java's heap is asked for where Linux lets a program ask, and the reason is given where not", Tests::hugePages);
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
@@ -981,6 +982,19 @@ public final class Tests {
             case 4: return of.length == 0 ? Collections.<Integer>emptyList() : l;
             default: return new ArrayList<Integer>(l) { };
         }
+    }
+
+    static void biomeList() {
+        List<Object> from = new ArrayList<Object>(Arrays.<Object>asList("b", "a", "b", null, "c", "a"));
+        for (int turn = 0; turn < 300; turn++) {
+            if (turn % 50 == 20) from.add(turn);
+            if (turn % 50 == 30) from.set(1, new String("b")); // equal, not the same
+            if (turn % 50 == 40) Collections.reverse(from);
+            List<Object> got = mchyper.bridge.Asks.distinct(from), want = from.stream().distinct().collect(java.util.stream.Collectors.toList());
+            check(got.equals(want), "turn " + turn + ": " + got + ", the JDK says " + want);
+            got.clear();
+        }
+        check(mchyper.bridge.Asks.KINDS.mismatches() == 0, "a kept list was wrong");
     }
 
     static void hugePages() throws Exception {
