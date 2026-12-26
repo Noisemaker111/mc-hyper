@@ -14,7 +14,7 @@ import { discoverServerNeoforgeChannels } from "../../tools/bot/bot.ts";
 import { deserializeNfChannels, serializeNfChannels } from "../../tools/bot/neoforge.ts";
 import { harvestModsDir } from "../../tools/bot/harvest.ts";
 import { resolveMods } from "../../tools/lib/fetch.ts";
-import { both, GRACE, reliable } from "./compare.ts";
+import { both, GRACE, reliable, TICKS } from "./compare.ts";
 import { folder, installed, javaFor, stacks, type File, type Loader, type Stack } from "./folders.ts";
 import { CACHE, HERE, PACK, RAW, frames, lines, marks, onClockOf, save, type Line, type WideRecorded } from "./pack.ts";
 import { Player } from "./player.ts";
@@ -198,13 +198,19 @@ async function take(round: string, n: number) {
   rmSync(dir, { recursive: true });
 }
 
-/** Another release's player set to what this release's console said: the steps both scripts have and gave as many commands in. */
+/** Another release's player set to what this release's console said. Asked for are the steps both scripts have and gave as many
+ * commands in; in one where a page of blocks, items or mobs is longer in one release, the console says this release's page all the
+ * same, for the world has to be as it was when the next step begins. */
 function saidAs(own: Line[], home: Line[]): { lines: Line[]; steps: Set<string> } {
   const cut = (all: Line[]) => { const out: { name: string; lines: Line[] }[] = [{ name: "", lines: [] }]; for (const l of all) { out.at(-1)!.lines.push(l); if (l.kind === "K") { out.at(-1)!.name = l.rest; out.push({ name: "", lines: [] }); } } return out; };
   const theirs = new Map(cut(home).map((s) => [s.name, s.lines.filter((l) => l.kind === "R")])), steps = new Set<string>();
   const lines_ = cut(own).flatMap((s) => {
     const said = theirs.get(s.name), mine = s.lines.filter((l) => l.kind === "R").length;
-    if (said?.length !== mine) return s.name ? [] : s.lines.filter((l) => l.kind !== "R");
+    if (said?.length !== mine) {
+      const page = home.findIndex((l) => l.kind === "K" && l.rest === s.name), before = home.findLastIndex((l, i) => i < page && l.kind === "K"), start = s.lines[0].at, end = s.lines.at(-1)!.at;
+      const theirs = page < 0 ? [] : home.slice(before + 1, page).filter((l) => l.kind === "R" || l.kind === "A").map((l) => ({ ...l, at: Math.min(end, start + l.at - home[before + 1].at) }));
+      return [...s.lines.filter((l) => !/^[RAK]$/.test(l.kind)), ...theirs].sort((a, b) => a.at - b.at).concat(s.lines.filter((l) => l.kind === "K"));
+    }
     steps.add(s.name);
     let k = 0;
     return s.lines.map((l) => (l.kind === "R" ? { ...l, rest: said[k++].rest } : l));
@@ -212,11 +218,27 @@ function saidAs(own: Line[], home: Line[]): { lines: Line[]; steps: Set<string> 
   return { lines: lines_, steps };
 }
 
+/** A trace with each command stock was slow to get to standing where stock answered it: fresh from its start a server takes some
+ * hundred milliseconds over the first few, and ours is not early for doing them at once. Less than `TICKS` the scorer allows anyway. */
+function settled(all: Line[]): Line[] {
+  const out: Line[] = [];
+  let held: Line | undefined;
+  for (const [i, l] of all.entries()) {
+    if (l.kind === "R") {
+      const answer = all.slice(i + 1).find((x) => x.kind === "A" || x.kind === "R");
+      if (answer?.kind === "A" && answer.at - l.at > TICKS) { held = l; continue; }
+    }
+    if (l.kind === "A" && held) { out.push({ ...held, at: l.at }); held = undefined; }
+    out.push(l);
+  }
+  return out;
+}
+
 /** The replayed player's own packets and commands, its console's heights lowered by `lift`. */
 function input(all: Line[], v: ReturnType<typeof version>, lift = 0): string {
   let playing = v.protocol < 764;
   const need = new Set(["spawn_entity", "spawn_entity_living", "open_window"].map((n) => v.id("play", "toClient", n)));
-  const kept = all.flatMap((l) => {
+  const kept = settled(all).flatMap((l) => {
     if (l.kind === "C") return [`${l.at} C ${l.rest}`];
     if (l.kind === "R") return [`${l.at} R ${l.rest.replace(/@(-?\d+)/g, (_, y) => String(Number(y) - lift))}`];
     if (l.kind !== "S") return [];
@@ -234,7 +256,7 @@ function idsOf(v: ReturnType<typeof version>): string {
     // Where the position packet tells its number: past the place, look and flags, or first since 1.21.2.
     v.protocol >= 768 ? 0 : 33,
     // Whether a click tells the state it saw, and how long the identity is that stands between an entity's number and kind.
-    v.protocol >= 756 ? 1 : 0, v.protocol < 107 ? 0 : 16].join(" ");
+    v.protocol >= 756 ? 1 : 0, v.protocol < 107 ? 0 : 16, id("toClient", "window_items"), id("toClient", "set_slot")].join(" ");
 }
 
 /** Whose block and item stood where the script put it by name. */

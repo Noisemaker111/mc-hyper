@@ -30,7 +30,9 @@ const STUB_IDENTITY: u64 = 5u64
 const STUB_VALUE: u64 = 6u64
 const STUB_VALUE_X: u64 = 7u64
 const STUB_STRING: u64 = 7u64
-const STUB_COUNT: u64 = 12u64
+/// `Thread.currentThread`.
+const STUB_THREAD: u64 = 17u64
+const STUB_COUNT: u64 = 18u64
 
 /// What a call leaves to emit after the method's own code: its rarely taken ways.
 priv struct JitCold {
@@ -94,14 +96,16 @@ priv fn stub_ways(mut out: Vec<u8>, mut at: Vec<u32>) {
     emit(mut out, [0x31u8, 0xc9u8, 0xc3u8]) // xor ecx, ecx; ret
 }
 
-/// `String.length`, `charAt`, `isEmpty` and `hashCode` of the ASCII string in `r8`, whose directory entry (which the
-/// call was keyed by) holds its bytes; `charAt` with an index out of range goes to `bail`.
+/// The string calls (`STRING_LENGTH`.., `jit_leaf_calls.blood`) of the ASCII string in `r8`, whose directory entry
+/// (which the call was keyed by) holds its bytes; what an answer cannot be read from goes to `bail`.
 /// @derived java/lang/String.length, java/lang/String.charAt, java/lang/String.hashCode; Intel SDM vol. 2
 priv fn stub_strings(mut out: Vec<u8>, mut at: Vec<u32>, bail: u64) {
     at.push(out.len().to_u32())
     stub_entry(mut out)
     emit(mut out, [0x8bu8, 0x41u8, 0x08u8, 0xc3u8]) // mov eax, [rcx + 8]; ret
     at.push(out.len().to_u32())
+    // Every character of an ASCII string is one code point.
+    let char_at = out.len().to_u32()
     stub_entry(mut out)
     emit(mut out, [0x44u8, 0x3bu8, 0x49u8, 0x08u8]) // cmp r9d, [rcx + 8]
     let wrong = jcc_fwd(mut out, CC_AE) // unsigned: a negative index is too large
@@ -126,6 +130,110 @@ priv fn stub_strings(mut out: Vec<u8>, mut at: Vec<u32>, bail: u64) {
     patch_rel(mut out, back, top)
     patch_rel(mut out, end, out.len())
     out.push(0xc3u8)
+    at.push(out.len().to_u32())
+    emit(mut out, [0x31u8, 0xc0u8, 0xc3u8]) // xor eax, eax: LATIN1; ret
+    at.push(out.len().to_u32())
+    emit(mut out, [0xb8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xc3u8]) // mov eax, 1; ret
+    at.push(char_at)
+    at.push(out.len().to_u32())
+    stub_text_equals(mut out, bail)
+    at.push(out.len().to_u32())
+    stub_text_bytes(mut out, bail)
+}
+
+/// `rsi` = the directory entry of the reference in `r9`, the second argument.
+/// @derived Intel SDM vol. 2
+priv fn stub_second_entry(mut out: Vec<u8>) {
+    emit(mut out, [0x44u8, 0x89u8, 0xceu8, 0x48u8, 0xc1u8, 0xe6u8, 0x04u8]) // mov esi, r9d; shl rsi, 4
+    emit(mut out, [0x49u8, 0x03u8, 0x77u8, 0x10u8]) // add rsi, [r15 + 16]
+}
+
+/// Go to `bail`, with the reference in `r9` noted as missing when its entry at `rsi` is empty.
+/// @derived Intel SDM vol. 2
+priv fn stub_second_missing(mut out: Vec<u8>, bail: u64) {
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, 0x00u8]) // cmp byte [rsi + 15], 0
+    let known = jcc_fwd(mut out, CC_NE)
+    patch_rel(mut out, known, bail)
+    emit(mut out, [0x45u8, 0x89u8, 0xc9u8, 0x4du8, 0x89u8, 0x4fu8, 0x08u8]) // mov r9d, r9d; mov [r15 + 8], r9
+    let leave = jmp_fwd(mut out)
+    patch_rel(mut out, leave, bail)
+}
+
+/// `String.equals` of the ASCII string in `r8` and the object in `r9`. No other object, a string with another
+/// character among them, equals it.
+/// @derived java/lang/String.equals; Intel SDM vol. 2
+priv fn stub_text_equals(mut out: Vec<u8>, bail: u64) {
+    emit(mut out, [0xb8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x45u8, 0x39u8, 0xc8u8]) // mov eax, 1; cmp r8d, r9d
+    let other = jcc_fwd(mut out, CC_NE)
+    out.push(0xc3u8)
+    patch_rel(mut out, other, out.len())
+    emit(mut out, [0x31u8, 0xc0u8, 0x45u8, 0x85u8, 0xc9u8]) // xor eax, eax; test r9d, r9d
+    let object = jcc_fwd(mut out, CC_NE)
+    out.push(0xc3u8)
+    patch_rel(mut out, object, out.len())
+    stub_entry(mut out)
+    stub_second_entry(mut out)
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, JIT_TEXT.to_u8()]) // cmp byte [rsi + 15], JIT_TEXT
+    let text = jcc_fwd(mut out, CC_E)
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, 0x00u8]) // cmp byte [rsi + 15], 0
+    let empty = jcc_fwd(mut out, CC_E)
+    out.push(0xc3u8)
+    patch_rel(mut out, empty, out.len())
+    stub_second_missing(mut out, bail)
+    patch_rel(mut out, text, out.len())
+    emit(mut out, [0x8bu8, 0x51u8, 0x08u8, 0x3bu8, 0x56u8, 0x08u8]) // mov edx, [rcx + 8]; cmp edx, [rsi + 8]
+    let same = jcc_fwd(mut out, CC_E)
+    out.push(0xc3u8)
+    patch_rel(mut out, same, out.len())
+    emit(mut out, [0x48u8, 0x8bu8, 0x39u8, 0x48u8, 0x8bu8, 0x36u8]) // mov rdi, [rcx]; mov rsi, [rsi]
+    let words = out.len()
+    emit(mut out, [0x83u8, 0xeau8, 0x08u8]) // sub edx, 8
+    let rest = jcc_fwd(mut out, CC_B)
+    emit(mut out, [0x48u8, 0x8bu8, 0x0fu8, 0x48u8, 0x3bu8, 0x0eu8]) // mov rcx, [rdi]; cmp rcx, [rsi]
+    let word = jcc_fwd(mut out, CC_E)
+    out.push(0xc3u8)
+    patch_rel(mut out, word, out.len())
+    emit(mut out, [0x48u8, 0x83u8, 0xc7u8, 0x08u8, 0x48u8, 0x83u8, 0xc6u8, 0x08u8]) // add rdi, 8; add rsi, 8
+    let more = jmp_fwd(mut out)
+    patch_rel(mut out, more, words)
+    patch_rel(mut out, rest, out.len())
+    emit(mut out, [0x83u8, 0xc2u8, 0x08u8]) // add edx, 8
+    let bytes = out.len()
+    emit(mut out, [0x85u8, 0xd2u8]) // test edx, edx
+    let done = jcc_fwd(mut out, CC_E)
+    emit(mut out, [0x8au8, 0x4cu8, 0x17u8, 0xffu8, 0x3au8, 0x4cu8, 0x16u8, 0xffu8]) // mov cl, [rdi + rdx - 1]; cmp cl, [rsi + rdx - 1]
+    let byte = jcc_fwd(mut out, CC_E)
+    out.push(0xc3u8)
+    patch_rel(mut out, byte, out.len())
+    emit(mut out, [0xffu8, 0xcau8]) // dec edx
+    let again = jmp_fwd(mut out)
+    patch_rel(mut out, again, bytes)
+    patch_rel(mut out, done, out.len())
+    emit(mut out, [0xffu8, 0xc0u8, 0xc3u8]) // inc eax; ret
+}
+
+/// `String.getBytes(byte[] dst, int dstBegin, byte coder)` of the ASCII string in `r8` as LATIN1 into the array in
+/// `r9` at `r10d`; another coder (`r11d`) or a range outside the array goes to `bail`.
+/// @derived java/lang/String.getBytes([BIB)V; Intel SDM vol. 2 (REP MOVS)
+priv fn stub_text_bytes(mut out: Vec<u8>, bail: u64) {
+    emit(mut out, [0x45u8, 0x85u8, 0xdbu8]) // test r11d, r11d
+    let coder = jcc_fwd(mut out, CC_NE)
+    patch_rel(mut out, coder, bail)
+    emit(mut out, [0x45u8, 0x85u8, 0xc9u8]) // test r9d, r9d
+    let null = jcc_fwd(mut out, CC_E)
+    patch_rel(mut out, null, bail)
+    stub_second_entry(mut out)
+    emit(mut out, [0x80u8, 0x7eu8, 0x0fu8, JIT_BYTES.to_u8()]) // cmp byte [rsi + 15], JIT_BYTES
+    let array = jcc_fwd(mut out, CC_E)
+    stub_second_missing(mut out, bail)
+    patch_rel(mut out, array, out.len())
+    stub_entry(mut out)
+    emit(mut out, [0x8bu8, 0x51u8, 0x08u8, 0x44u8, 0x89u8, 0xd0u8, 0x48u8, 0x01u8, 0xd0u8]) // mov edx, [rcx + 8]; mov eax, r10d; add rax, rdx
+    emit(mut out, [0x8bu8, 0x7eu8, 0x08u8, 0x48u8, 0x39u8, 0xf8u8]) // mov edi, [rsi + 8]; cmp rax, rdi
+    let outside = jcc_fwd(mut out, CC_A) // a negative start is too large
+    patch_rel(mut out, outside, bail)
+    emit(mut out, [0x48u8, 0x8bu8, 0x3eu8, 0x44u8, 0x89u8, 0xd0u8, 0x48u8, 0x01u8, 0xc7u8]) // mov rdi, [rsi]; mov eax, r10d; add rdi, rax
+    emit(mut out, [0x48u8, 0x8bu8, 0x31u8, 0x89u8, 0xd1u8, 0xf3u8, 0xa4u8, 0xc3u8]) // mov rsi, [rcx]; mov ecx, edx; rep movsb; ret
 }
 
 /// Install the shared stubs and note their addresses in the context, once per VM.
@@ -164,6 +272,9 @@ priv fn jit_ready(mut vm: Vm) needs { AotBridgeC } {
         out.push(0xc3u8)
     }
     stub_strings(mut out, mut at, bail)
+    at.push(out.len().to_u32())
+    load32(mut out, RAX, CONTEXT, (CTX_THREAD * 8u64).to_i32())
+    out.push(0xc3u8)
     // The returns' half of the offsets (`jvm_jit_return_at`) is where the addresses are read from.
     let offsets: Vec<u32> = []
     for _ in 0u64..STUB_COUNT { offsets.push(JIT_NOT_NATIVE) }

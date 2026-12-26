@@ -1,7 +1,8 @@
 // Where blood-jvm's own CPU time goes. Run the VM (built with `--symbols`) with `BLOOD_JVM_PROFILE=<file>`; it
 // samples every millisecond of CPU (`blood-jvm/sampler.c`). Then:
 //   bun tools/jvm-profile.ts <blood-jvm binary> <file> [top N] [regex]
-// prints the share of samples per VM function where the sample landed (self), per function anywhere on the sampled
+// prints the share of samples per VM function where the sample landed (self), the same with the library code it called
+// (map probes, copies, frees) charged to it, per function anywhere on the sampled
 // frame chain (total), and per caller of compiled Java code. Addresses in anonymous executable memory are compiled
 // Java code ("[compiled]"). With a regex, it also prints the caller chains of the functions it matches.
 import { existsSync, readFileSync, realpathSync, writeFileSync, mkdtempSync } from "node:fs";
@@ -79,6 +80,9 @@ function name(addr: bigint): string {
   return out;
 }
 
+const own = new Map<string, number>(), ownCaller = new Map<string, number>();
+const vmName = (n: string) => n.startsWith("blood$") && !n.startsWith("blood$std.");
+const short = (n: string) => n.replace(/^blood\$/, "").replace(/[_$][0-9a-f]{20,}.*$/, "");
 const self = new Map<string, number>(), total = new Map<string, number>(), compiledCaller = new Map<string, number>();
 const byMethod = new Map<string, number>(), byPc = new Map<string, number>(), chains = new Map<string, number>();
 const hotRip = new Map<bigint, number>();
@@ -88,6 +92,9 @@ for (let s = 0; s < samples; s++) {
   const names: string[] = [];
   for (const a of row) if (a !== 0n) names.push(name(a));
   bump(self, names[0]);
+  const at0 = names[0] === "[compiled]" ? 0 : names.findIndex(vmName);
+  bump(own, at0 < 0 ? names[0] : short(names[at0]));
+  if (at0 > 0) bump(ownCaller, `${short(names[at0])} -> ${short(names[at0 - 1])}`);
   if (focus && focus.test(names[0])) bump(chains, names.slice(0, 5).map((n) => n.replace(/^blood\$jvm_jvm\./, "").replace(/[_$][0-9a-f]{20,}.*$/, "")).join(" < "));
   for (const n of new Set(names)) bump(total, n);
   if (names[0] === "[compiled]") {
@@ -105,6 +112,8 @@ const show = (title: string, map: Map<string, number>) => {
 };
 console.log(`${samples} samples (${(samples / 1000).toFixed(1)} CPU s)`);
 show("self", self);
+show("self, with the library code it calls", own);
+show("library code, by the VM function that calls it", ownCaller);
 show("total (on the frame chain)", total);
 show("compiled code, by the first VM function under it", compiledCaller);
 if (focus) show(`caller chains of ${focus}`, chains);

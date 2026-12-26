@@ -45,6 +45,22 @@ public class Files {
     }
 
     // A watcher thread blocks on the directory while this one changes it, as config reloading does.
+    /** Attributes a program gives a file, and a copy that takes them along. */
+    static void attributes() throws Exception {
+        Path from = Path.of("files-case/tagged.txt"), to = Path.of("files-case/copied.txt");
+        java.nio.file.Files.writeString(from, "tagged");
+        var view = java.nio.file.Files.getFileAttributeView(from, java.nio.file.attribute.UserDefinedFileAttributeView.class);
+        try {
+            view.write("colour", java.nio.ByteBuffer.wrap("green".getBytes()));
+            view.write("gone", java.nio.ByteBuffer.wrap(new byte[3]));
+            view.delete("gone");
+            say(view.list() + "," + view.size("colour"));
+        } catch (java.io.IOException | UnsupportedOperationException e) { say(e.getClass().getSimpleName()); }
+        java.nio.file.Files.copy(from, to, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
+        say(java.nio.file.Files.readString(to));
+        say(java.nio.file.Files.getFileAttributeView(to, java.nio.file.attribute.UserDefinedFileAttributeView.class).list());
+    }
+
     static void watch() throws Exception {
         Path dir = java.nio.file.Files.createTempDirectory("watch");
         try (var watcher = java.nio.file.FileSystems.getDefault().newWatchService()) {
@@ -70,6 +86,7 @@ public class Files {
         say(dir.mkdirs() || dir.isDirectory());
         File a = new File(dir, "a.txt");
         a.delete();
+        attributes();
         say(a.createNewFile());
         say(a.createNewFile());
         try (FileOutputStream o = new FileOutputStream(a)) { o.write("hello".getBytes()); o.write('!'); }
