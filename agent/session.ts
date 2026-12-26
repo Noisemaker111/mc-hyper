@@ -273,6 +273,8 @@ async function run(side: string, name: string, dropin: string | undefined, input
   const args = [
     "-Xms5G", "-Xmx5G", `--patch-module=java.base=${h.base}`, "-Xshare:auto", `-Dsession.port=${control}`, "-Djava.util.concurrent.ForkJoinPool.common.parallelism=0",
     "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=9", "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=9", // no mod fetches anything
+    // No speed is told of a session without plain Java beside it, so it does without the optimising compiler: half of its time, and nothing of its outcome.
+    ...(s.paired ? [] : ["-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"]),
     ...(process.env.MCHYPER_SESSION_JAVA ?? "").split(" ").filter(Boolean).map((x) => x.replace("SIDE", side)), // a profiler, say
     ...(dropin ? [`-javaagent:${h.agent}=watch`, `-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
     `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui",
