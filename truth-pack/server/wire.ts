@@ -18,6 +18,12 @@ export type VersionData = {
 const held = new Map<string, Version>();
 export const version = (v: string): Version => held.get(v) ?? held.set(v, new Version(load<VersionData>(`version-${v}`))).get(v)!;
 
+/** What was two blocks before 1.13, one for each state, and has been one with a state since: by its bare name it is the same block. */
+const ONE_BLOCK: Record<string, string> = {
+  lit_redstone_lamp: "redstone_lamp", lit_furnace: "furnace", lit_redstone_ore: "redstone_ore", unlit_redstone_torch: "redstone_torch",
+  unpowered_repeater: "repeater", powered_repeater: "repeater", unpowered_comparator: "comparator", powered_comparator: "comparator",
+};
+
 export class Version {
   private readonly ids = new Map<string, number>();
   constructor(readonly data: VersionData) {
@@ -57,7 +63,7 @@ export class Version {
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (blocks[mid][1] <= id) lo = mid; else hi = mid - 1; }
     const [name, from, to, properties] = blocks[lo];
     if (id < from || id > to) return `state ${id}`;
-    if (plain) return name;
+    if (plain) return ONE_BLOCK[name] ?? name;
     if (this.protocol < 393) return id === from ? name : `${name}:${id - from}`;
     let rest = id - from;
     const said = properties.toReversed().map(([k, values]) => { const v = values[rest % values.length]; rest = Math.floor(rest / values.length); return `${k}=${v}`; }).reverse();
