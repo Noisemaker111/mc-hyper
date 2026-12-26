@@ -1,6 +1,6 @@
 // What the recorded players do, one step per tick once all have joined. Only `session.ts record` runs this; replays send the recorded bytes.
 import { Bot } from "../../tools/bot/bot.ts";
-import { Writer } from "../../tools/bot/proto.ts";
+import { Reader, Writer } from "../../tools/bot/proto.ts";
 
 const X = 0, Y = 200, Z = 0;
 const position = (x: number, y: number, z: number) => BigInt.asIntN(64, (BigInt(x & 0x3ffffff) << 38n) | (BigInt(z & 0x3ffffff) << 12n) | BigInt(y & 0xfff));
@@ -8,9 +8,12 @@ let sequence = 1000;
 
 /** Work the drop-in does in Blood (session.ts `BLOOD`). */
 export type Work = "terrain" | "biomes" | "lighting" | "packet-and-chunk-compression" | "packet-and-chunk-decompression" | "who-sees-whom" | "packets-in-batches" | "movement" | "block-collision" | "entity-search" | "path-search" | "surroundings" | "spawning-and-random-ticks";
+/** Which of ATM10's mods the server runs (pack.json): 66, or 218 (all that change creature or world code, and what they need). */
+export type PackName = "small" | "large";
 export interface Session {
   what: string;
   players: number;
+  pack?: PackName;
   /** Plain Java runs beside the drop-in: for the speed, and to show the recording still repeats. */
   paired?: true;
   /** server.properties of its own. */
@@ -213,6 +216,124 @@ function base([bot]: Bot[], step: number): "stop" | void {
   if (step === 290) return "stop";
 }
 
+/** A chest or barrel's contents: `slots` full stacks. */
+const full = (id: string, slots = 27) => `{Items:[${Array.from({ length: slots }, (_, i) => `{Slot:${i}b,id:"${id}",count:64}`).join(",")}]}`;
+
+/** One small set-up of a machine base: `w` by `d` blocks, its commands, and the blocks asked at the end what became of them. `p` turns its own coordinates into the world's. */
+interface Module { name: string; w: number; d: number; build: (p: (x: number, y: number, z: number) => string) => string[]; ask: [number, number, number][] }
+/** An endless power source with a machine on each side, each fed by a hopper from a full chest. */
+const fed = (name: string, source: string, machines: string[], input: string): Module => ({ name, w: 5, d: 5, ask: [[3, 0, 2], [1, 0, 2], [2, 0, 3], [2, 0, 1]],
+  build: (p) => [`setblock ${p(2, 0, 2)} ${source}`, ...([["east", 1, 0], ["west", -1, 0], ["south", 0, 1], ["north", 0, -1]] as const).flatMap(([f, x, z], i) => [`setblock ${p(2 + x, 0, 2 + z)} ${machines[i % machines.length].replace("FACE", f)}`, `setblock ${p(2 + x, 1, 2 + z)} minecraft:hopper[facing=down]`, `setblock ${p(2 + x, 2, 2 + z)} minecraft:chest${full(input)}`])] });
+const MEKANISM = "{component_config:{config0:[I;1,1,1,1,1,1],config3:[I;1,1,1,1,1,1]}}";
+/** From the drop-in builder's tools/machine-base.ts, seen working on the real pack. */
+const MODULES: Module[] = [
+  { name: "furnaces", w: 6, d: 1, ask: [[0, 1, 0], [1, 1, 0], [0, 0, 0]], build: (p) => Array.from({ length: 6 }, (_, i) => [`setblock ${p(i, 0, 0)} minecraft:hopper[facing=down]`, `setblock ${p(i, 1, 0)} minecraft:${["furnace", "blast_furnace", "furnace"][i % 3]}[facing=north]{Items:[{Slot:1b,id:"minecraft:coal_block",count:64}]}`, `setblock ${p(i, 2, 0)} minecraft:hopper[facing=down]`, `setblock ${p(i, 3, 0)} minecraft:barrel${full("minecraft:raw_iron")}`]).flat() },
+  { name: "hopper rings", w: 4, d: 2, ask: [[0, 0, 0], [2, 0, 1]], build: (p) => ([["east", 0, 0], ["east", 1, 0], ["east", 2, 0], ["south", 3, 0], ["west", 3, 1], ["west", 2, 1], ["west", 1, 1], ["north", 0, 1]] as const).map(([f, x, z]) => `setblock ${p(x, 0, z)} minecraft:hopper[facing=${f}]{Items:[{Slot:0b,id:"minecraft:cobblestone",count:16},{Slot:1b,id:"minecraft:iron_ingot",count:16}]}`) },
+  { name: "observer clocks", w: 4, d: 3, ask: [], build: (p) => [`fill ${p(0, -1, 0)} ${p(3, -1, 2)} minecraft:stone`, `setblock ${p(0, 0, 1)} minecraft:observer[facing=east]`, `setblock ${p(1, 0, 1)} minecraft:observer[facing=west]`, `setblock ${p(2, 0, 1)} minecraft:redstone_wire`, `setblock ${p(3, 0, 1)} minecraft:redstone_lamp`, `setblock ${p(2, 0, 0)} minecraft:piston[facing=up]`] },
+  fed("Mekanism", "mekanism:creative_energy_cube[facing=up]{energy_containers:[{Container:0b,stored:9223372036854775807L}],component_config:{config0:[I;4,4,4,4,4,4],eject0:1b}}", [`mekanism:enrichment_chamber[facing=FACE]${MEKANISM}`, `mekanism:enrichment_chamber[facing=FACE]${MEKANISM}`, `mekanism:energized_smelter[facing=FACE]${MEKANISM}`, `mekanism:enrichment_chamber[facing=FACE]${MEKANISM}`], "minecraft:iron_ore"),
+  fed("Ender IO", "immersiveengineering:capacitor_creative", ["enderio:alloy_smelter[facing=FACE]{Items:{Size:5,Items:[{Slot:4,id:\"enderio:basic_capacitor\",count:1}]}}", "enderio:sag_mill[facing=FACE]{Items:{Size:7,Items:[{Slot:6,id:\"enderio:basic_capacitor\",count:1}]}}"], "minecraft:raw_iron"),
+  fed("AE2", "ae2:creative_energy_cell", ["ae2:controller", "ae2:charger[facing=FACE]", "ae2:inscriber[facing=FACE]", "ae2:molecular_assembler"], "minecraft:iron_ingot"),
+  fed("Actually Additions and Oritech", "immersiveengineering:capacitor_creative", ["actuallyadditions:crusher[facing=FACE]", "actuallyadditions:powered_furnace[facing=FACE]", "oritech:powered_furnace_block[facing=FACE]", "oritech:pulverizer_block[facing=FACE]"], "minecraft:raw_iron"),
+  fed("Modern Industrialization", "modern_industrialization:creative_storage_unit", ["modern_industrialization:electric_macerator", "modern_industrialization:electric_furnace", "modern_industrialization:electric_compressor"], "minecraft:raw_iron"),
+  { name: "Create", w: 12, d: 3, ask: [[0, 0, 1], [9, 0, 1], [4, 2, 1]], build: (p) => [`setblock ${p(0, 0, 1)} create:creative_motor[facing=east]{ScrollValue:128}`, ...Array.from({ length: 8 }, (_, i) => `setblock ${p(1 + i, 0, 1)} create:${i % 2 ? "cogwheel" : "shaft"}[axis=x]`), `setblock ${p(9, 0, 1)} create:encased_fan[facing=east]`,
+    `setblock ${p(2, 2, 1)} create:creative_motor[facing=east]{ScrollValue:128}`, `setblock ${p(3, 2, 1)} create:mechanical_press[facing=north]`, `setblock ${p(4, 2, 1)} create:mechanical_press[facing=north]`, `setblock ${p(3, 0, 2)} create:depot`] },
+  { name: "Refined Storage", w: 4, d: 1, ask: [[1, 0, 0]], build: (p) => ["creative_controller", "disk_drive", "interface", "grid"].map((b, i) => `setblock ${p(i, 0, 0)} refinedstorage:${b}`) },
+  { name: "Integrated Dynamics", w: 3, d: 1, ask: [[2, 0, 0]], build: (p) => ["energy_battery_creative", "cable", "mechanical_squeezer"].map((b, i) => `setblock ${p(i, 0, 0)} integrateddynamics:${b}`) },
+  { name: "PneumaticCraft", w: 4, d: 1, ask: [[1, 0, 0], [2, 0, 0]], build: (p) => ["creative_compressor", "pressure_tube", "pneumatic_dynamo", "charging_station"].map((b, i) => `setblock ${p(i, 0, 0)} pneumaticcraft:${b}`) },
+  { name: "Sophisticated Storage", w: 4, d: 1, ask: [[2, 0, 0]], build: (p) => [...["controller", "barrel", "iron_barrel"].map((b, i) => `setblock ${p(i, 0, 0)} sophisticatedstorage:${b}`), `setblock ${p(2, 1, 0)} minecraft:hopper[facing=down]{Items:[{Slot:0b,id:"minecraft:cobblestone",count:64}]}`] },
+  { name: "farm", w: 6, d: 6, ask: [[0, 0, 0]], build: (p) => [`fill ${p(0, -1, 0)} ${p(5, -1, 5)} minecraft:farmland[moisture=7]`, `fill ${p(0, 0, 0)} ${p(5, 0, 5)} minecraft:wheat`, `setblock ${p(2, -1, 2)} minecraft:water`, `setblock ${p(0, 0, 0)} minecraft:beehive{honey_level:0}`] },
+];
+
+/** A late-game base: 24 copies of every module above in 169 loaded chunks, some 1,300 working machines, hoppers and clocks, with the player flying over it. */
+function machines([bot]: Bot[], step: number): "stop" | void {
+  const command = say(bot), Y = 200, PER = 90;
+  const all: string[] = [], asks: string[] = [];
+  for (let col = 0; col < 12; col++) for (const from of [-92, 4]) {
+    let z = from;
+    for (const m of MODULES) {
+      const x = -92 + col * 15, z0 = z, p = (a: number, b: number, c: number) => `${x + a} ${Y + b} ${z0 + c}`;
+      all.push(...m.build(p));
+      if (from === 4 && (col === 0 || col === 6)) asks.push(...m.ask.map(([a, b, c]) => `data get block ${p(a, b, c)}`));
+      z += m.d + 2;
+    }
+  }
+  const BUILT = 30 + Math.ceil(all.length / PER), WORK = 220, ASK = BUILT + WORK;
+  if (step === 0) { bot.send("abilities", new Writer().u8(2)); command(`tp @s 0.5 ${Y + 12} 0.5`); for (const c of ["gamerule doMobSpawning false", "gamerule commandModificationBlockLimit 200000", "forceload add -96 -96 96 96"]) command(c); }
+  if (step === 12) bot.send("abilities", new Writer().u8(2));
+  if (step >= 30 && step < BUILT) for (const c of all.slice((step - 30) * PER, (step - 29) * PER)) command(c);
+  if (step >= BUILT && step < ASK) { const a = (step - BUILT) / 35; bot.moveTo(70 * Math.sin(a), Y + 12, 60 * Math.sin(a * 1.6), 180); }
+  // What came of it: the answers are part of the outcome.
+  if (step >= ASK && (step - ASK) * 10 < asks.length) for (const c of asks.slice((step - ASK) * 10, (step - ASK) * 10 + 10)) command(c);
+  if (step === ASK + Math.ceil(asks.length / 10) + 5) return "stop";
+}
+
+/** Where the living things a player was told of are, as their client knows it. */
+const SEEN = new WeakMap<Bot, Map<number, [number, number, number]>>();
+function watch(bot: Bot) {
+  const seen = new Map<number, [number, number, number]>();
+  SEEN.set(bot, seen);
+  bot.o.onPlay = (name, b) => {
+    const r = new Reader(b);
+    if (name === "spawn_entity") { const id = r.varInt(); r.bytes(16); r.varInt(); seen.set(id, [r.f64(), r.f64(), r.f64()]); }
+    else if (name === "entity_teleport") { const id = r.varInt(); if (seen.has(id)) seen.set(id, [r.f64(), r.f64(), r.f64()]); }
+    else if (name === "rel_entity_move" || name === "entity_move_look") { const at = seen.get(r.varInt()); if (at) for (let i = 0; i < 3; i++) at[i] += b.readInt16BE(r.off + i * 2) / 4096; }
+    else if (name === "entity_destroy") for (let n = r.varInt(); n > 0; n--) seen.delete(r.varInt());
+  };
+}
+
+/** A mob farm two players work: ten dark rooms with a spawner each, water that carries what spawns to a trench, swords along it, and hoppers under it that take the loot to chests. */
+function farm(bots: Bot[], step: number): "stop" | void {
+  const command = say(bots[0]), G = 150, ROOMS = 10, W = 11, left = -Math.floor((ROOMS * W) / 2);
+  const fill = (x: number, y: number, z: number, X2: number, Y2: number, Z2: number, block: string) => command(`fill ${x} ${G + y} ${z} ${X2} ${G + Y2} ${Z2} ${block}`);
+  const right = left + ROOMS * W, kinds = ["zombie", "skeleton", "spider", "husk", "creeper", "zombie", "stray", "cave_spider", "witch", "skeleton"];
+  if (step === 0) {
+    for (const c of ["gamerule doDaylightCycle false", "time set 18000", "gamerule mobGriefing false", "gamerule commandModificationBlockLimit 200000"]) command(c);
+    for (const [i, b] of bots.entries()) { watch(b); b.send("abilities", new Writer().u8(2)); command(`tp ${b.o.name} ${i ? right - 6 : left + 6}.5 ${G + 6} 13.5`); }
+  }
+  if (step === 12) {
+    for (const b of bots) b.send("abilities", new Writer().u8(2));
+    // Rooms from z 0 to 8 under one roof, the trench at z 9, and the players' walk behind it.
+    fill(left - 1, -3, -1, right + 1, -1, 16, "minecraft:stone_bricks"); fill(left - 1, 0, -1, right + 1, 5, 9, "minecraft:stone_bricks");
+    for (let i = 0; i < ROOMS; i++) fill(left + i * W + 1, 0, 0, left + i * W + W - 1, 4, 8, "minecraft:air");
+    fill(left, -1, 9, right, -1, 9, "minecraft:air"); fill(left, 0, 9, right, 1, 9, "minecraft:air");
+  }
+  if (step === 13) {
+    fill(left, -2, 9, right, -2, 9, "minecraft:hopper[facing=south]"); fill(left, -2, 10, right, -2, 10, "minecraft:chest[facing=south]"); fill(left, -1, 10, right, -1, 10, "minecraft:stone_brick_slab[type=top]");
+    for (let i = 0; i < ROOMS; i++) fill(left + i * W + 1, 0, 0, left + i * W + W - 1, 0, 0, "minecraft:water");
+  }
+  if (step === 14) for (let i = 0; i < ROOMS; i++) command(`setblock ${left + i * W + 6} ${G + 2} 4 minecraft:spawner{SpawnData:{entity:{id:"minecraft:${kinds[i]}"}},Delay:${5 + i}s,MinSpawnDelay:25s,MaxSpawnDelay:50s,SpawnCount:6s,SpawnRange:4s,MaxNearbyEntities:20s,RequiredPlayerRange:128s}`);
+  if (step === 15) for (const [i, b] of bots.entries()) {
+    command(`gamemode survival ${b.o.name}`); command(`effect give ${b.o.name} minecraft:resistance infinite 4 true`); command(`effect give ${b.o.name} minecraft:saturation infinite 4 true`);
+    command(`item replace entity ${b.o.name} weapon.mainhand with minecraft:netherite_sword[enchantments={levels:{"minecraft:sharpness":5,"minecraft:looting":3,"minecraft:sweeping_edge":3}}]`);
+    command(`tp ${b.o.name} ${i ? right - 6 : left + 6}.5 ${G} 11.0`);
+  }
+  // Up and down the trench, each their own half, a stroke at the nearest creature in reach whenever the sword is ready.
+  if (step >= 20 && step < 420) for (const [i, b] of bots.entries()) {
+    const half = (right - left) / 2 - 8, t = ((step - 20) * 0.2) % (2 * half), along = t < half ? t : 2 * half - t;
+    b.moveTo(i ? right - 6.5 - along : left + 6.5 + along, G, 11, 180);
+    if ((step + i * 6) % 13) continue;
+    const near = [...SEEN.get(b)!].map(([id, [x, y, z]]) => [id, Math.hypot(x - b.x, y + 0.5 - (b.y + 1.6), z - b.z)] as const).filter(([, d]) => d < 3).sort((p, q) => p[1] - q[1] || p[0] - q[0])[0];
+    if (near) b.send("use_entity", new Writer().varInt(near[0]).varInt(1).bool(false));
+    b.send("arm_animation", new Writer().varInt(0));
+  }
+  if (step === 220) command("save-all");
+  if (step === 422) { for (let x = left + 2; x < right; x += 5) command(`data get block ${x} ${G - 2} 10 Items`); for (const b of bots) command(`experience query ${b.o.name} points`); command("execute if entity @e[type=!minecraft:item,type=!minecraft:player]"); }
+  if (step === 428) return "stop";
+}
+
+/** Four players who each explore new land of their own, far apart: four fronts of terrain, structures and light at once, then two of them meet on a third's land. */
+function apart(bots: Bot[], step: number): "stop" | void {
+  const command = say(bots[0]), Y = 190, FAR = 1500, START = 25, FLY = 110, MEET = START + FLY;
+  const from = [[-FAR, -FAR], [FAR, -FAR], [-FAR, FAR], [FAR, FAR]], way = [[1, 0], [0, 1], [-1, 0], [0.7, -0.7]];
+  if (step === 0) for (const [i, b] of bots.entries()) { b.send("abilities", new Writer().u8(2)); command(`tp ${b.o.name} ${from[i][0]}.5 ${Y} ${from[i][1]}.5`); }
+  if (step === 12) for (const b of bots) b.send("abilities", new Writer().u8(2));
+  if (step >= START && step < MEET) for (const [i, b] of bots.entries()) { const n = step - START + 1; b.moveTo(from[i][0] + 0.5 + way[i][0] * n, Y, from[i][1] + 0.5 + way[i][1] * n, [270, 0, 90, 225][i]); }
+  if (step === MEET + 4) for (const i of [1, 2]) command(`tp ${bots[i].o.name} ${bots[0].o.name}`);
+  if (step === MEET + 14) for (const i of [1, 2]) bots[i].send("abilities", new Writer().u8(2));
+  if (step === MEET + 15) command("save-all");
+  if (step === MEET + 35) return "stop";
+}
+
 const EVERYTHING: Work[] = ["terrain", "biomes", "lighting", "packet-and-chunk-compression", "packet-and-chunk-decompression", "who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search", "surroundings", "spawning-and-random-ticks"];
 export const SESSIONS: Record<string, Session> = {
   journey: { what: "one player builds, flies over new land, comes back and enters the Nether", players: 1, paired: true, blood: EVERYTHING, script: journey },
@@ -220,4 +341,7 @@ export const SESSIONS: Record<string, Session> = {
   crowd: { what: "six players among 480 creatures in a village: hunting, fleeing, working, and a save in the middle", players: 6, blood: ["who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search"], script: crowd },
   base: { what: "a base at work: powered machines, furnaces, shafts, pipes, item storage, hoppers and redstone", players: 1, blood: ["entity-search", "packets-in-batches", "packet-and-chunk-compression"], script: base },
   rough: { what: "creatures in water, lava, cobweb and boats, on ice and slime, with the ground changing under them", players: 1, blood: ["movement", "block-collision", "path-search", "surroundings"], script: rough },
+  machines: { what: "a late-game base on 218 mods: 24 copies of 14 machine set-ups working in 169 loaded chunks", players: 1, pack: "large", blood: [], script: machines },
+  farm: { what: "a mob farm on 218 mods: ten spawner rooms, water, two players' swords, hoppers that take the loot", players: 2, pack: "large", blood: [], script: farm },
+  apart: { what: "four players on 218 mods exploring new land 3,000 blocks from each other", players: 4, pack: "large", blood: [], script: apart },
 };

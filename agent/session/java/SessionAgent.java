@@ -41,6 +41,10 @@ public final class SessionAgent implements ClassFileTransformer {
         {MC + "network/PacketEncoder", "encode(Lio/netty/channel/ChannelHandlerContext;Lnet/minecraft/network/protocol/Packet;Lio/netty/buffer/ByteBuf;)V", null, "sent"},
         {MC + "network/PacketDecoder", "decode(", null, "received"},
     };
+    /** Only for `session.ts part`: every draw from the game's own generators, and who asked. */
+    static final String[] DRAWS = {MC + "world/level/levelgen/LegacyRandomSource", "next(I)I", "drawn", null};
+    static final String[][] ALL = Integer.getInteger("session.trace", 0) > 0 ? append(HOOKS, DRAWS) : HOOKS;
+    static String[][] append(String[][] all, String[] one) { String[][] r = Arrays.copyOf(all, all.length + 1); r[all.length] = one; return r; }
     static final Set<String> todo = Collections.synchronizedSet(new TreeSet<>());
 
     /** Listed once before the drop-in as "watch": every native method of its bridge gets a counting wrapper, so the harness, not the drop-in, says what Blood ran. */
@@ -90,7 +94,7 @@ public final class SessionAgent implements ClassFileTransformer {
         com.sun.management.ThreadMXBean t = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         String[] ids = IDS.toArray(new String[0]);
         for (String[] f : TIMED) todo.add(f[1] + "." + f[2]);
-        for (String[] h : HOOKS) todo.add(h[0] + "." + h[1]);
+        for (String[] h : ALL) todo.add(h[0] + "." + h[1]);
         SessionCore.meters(ids, t::getCurrentThreadCpuTime);
         SessionCore.cpuOf(t::getThreadCpuTime, ((com.sun.management.OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean())::getProcessCpuTime);
         SessionCore.missing(() -> String.join(", ", todo));
@@ -102,7 +106,7 @@ public final class SessionAgent implements ClassFileTransformer {
         for (String skip : NOT_HASHED) if (name.startsWith(skip)) return null;
         boolean ours = false;
         for (String[] t : TIMED) ours |= t[1].equals(name);
-        for (String[] h : HOOKS) ours |= h[0].equals(name);
+        for (String[] h : ALL) ours |= h[0].equals(name);
         try {
             ClassReader r = new ClassReader(bytes);
             ClassWriter w = new ClassWriter(r, ours ? ClassWriter.COMPUTE_MAXS : 0);
@@ -203,7 +207,7 @@ public final class SessionAgent implements ClassFileTransformer {
                 todo.remove(owner + "." + TIMED[i][2]);
                 v = new Timed(v, access, name, desc, IDS.indexOf(TIMED[i][0]));
             }
-            for (String[] h : HOOKS) if (h[0].equals(owner) && fits(h[1], name + desc)) {
+            for (String[] h : ALL) if (h[0].equals(owner) && fits(h[1], name + desc)) {
                 todo.remove(owner + "." + h[1]);
                 v = new Hook(v, access, name, desc, h[2], h[3]);
             }
@@ -229,6 +233,7 @@ public final class SessionAgent implements ClassFileTransformer {
             switch (in) {
                 case "load": case "begin": core(in, "()V"); break;
                 case "boundary": loadThis(); core("boundary", "(Ljava/lang/Object;)V"); break;
+                case "drawn": loadThis(); core("drawn", "(Ljava/lang/Object;)V"); break;
                 case "wait": push(true); core("waiting", "(Z)V"); break;
                 case "end": core("end", "()V"); break;
                 default: { // a replaced clock or seed: the game's own before the session

@@ -9,7 +9,7 @@ Five short sessions on a real NeoForge 1.21.1 server with 66 ATM10 mods, each re
 | `bun agent/session.ts control <session>`, `dropin <session>` | one side alone against the recording |
 | `bun agent/session.ts record <session>` | plays `script.ts` on plain Java and writes `recording/<session>/`. Only for a changed script or harness, never for a changed drop-in |
 
-One session runs on a machine at a time: a second waits for the first, and uses its result if it asked for the same. A side that crashes or derails is `finished: false` in the JSON, with no `matched` or `total`: that is a failure, but not a score.
+One command runs in a checkout at a time: a second waits for the first, and uses its result if it asked for the same. Other checkouts run beside it. A side that crashes or derails is `finished: false` in the JSON, with no `matched` or `total`: that is a failure, but not a score.
 
 `session.ts`, `script.ts`, `pack.json`, `channels.json`, `base/`, `java/` and `recording/` are under the [truth pack](../../truth-pack/README.md)'s lock: `door` refuses a change to them without the recorder's signature. This page is not.
 

@@ -18,7 +18,7 @@ import { deserializeNfChannels, serializeNfChannels } from "../tools/bot/neoforg
 import packetTable from "../tools/bot/packets.json";
 import { offlineUuid, Reader } from "../tools/bot/proto.ts";
 import { jdk } from "../tools/lib/fetch.ts";
-import { SESSIONS, type Session, type Work } from "./session/script.ts";
+import { SESSIONS, type PackName, type Session, type Work } from "./session/script.ts";
 
 const ROOT = resolve(import.meta.dir, ".."), HERE = join(import.meta.dir, "session"), recording = (name: string) => join(HERE, "recording", name);
 const CACHE = join(homedir(), ".cache", "mc-hyper", "dropin-session"), BUILD = join(ROOT, "build", "session");
@@ -44,14 +44,16 @@ interface Result {
 
 // ---- the server ---------------------------------------------------------------------------------------------------------------------------
 interface Pack { neoforge: string; mods: Record<string, string> }
-const pack = (): Pack => JSON.parse(readFileSync(join(HERE, "pack.json"), "utf8"));
+/** The mods of a session's server: the first five sessions' 66, or the larger set of the same ATM10 8.7. */
+const pack = (which: PackName = "small"): Pack => { const all = JSON.parse(readFileSync(join(HERE, "pack.json"), "utf8")); return { neoforge: all.neoforge, mods: which === "small" ? all.mods : all.large }; };
+const channelsOf = (which: PackName = "small"): { channels: any; adhoc: string[] } => { const all = JSON.parse(readFileSync(join(HERE, "channels.json"), "utf8")); return which === "small" ? all : all.large; };
 
 /** The pack's own files, found on this machine and checked by hash (once per file version). */
-function modFolder(): string {
+function modFolder(which?: PackName): string {
   const dir = process.env.MCHYPER_SESSION_MODS ?? join(homedir(), ".mmt", "packs", "atm10-8.7", "server", "mods");
   const seenFile = join(CACHE, "mods-checked.json"), seen: Record<string, string> = existsSync(seenFile) ? JSON.parse(readFileSync(seenFile, "utf8")) : {};
   const bad: string[] = [];
-  for (const [name, want] of Object.entries(pack().mods)) {
+  for (const [name, want] of Object.entries(pack(which).mods)) {
     const file = join(dir, name);
     if (!existsSync(file)) { bad.push(`${name}: missing`); continue; }
     const s = statSync(file), stamp = `${file}:${s.size}:${s.mtimeMs}`;
@@ -64,13 +66,13 @@ function modFolder(): string {
   return dir;
 }
 
-function serverFolder(side: string, players: number): string {
-  const dir = join(RUNS, side), mods = modFolder(), libraries = join(mods, "..", "libraries");
+function serverFolder(side: string, players: number, which?: PackName): string {
+  const dir = join(RUNS, side), mods = modFolder(which), libraries = join(mods, "..", "libraries");
   if (!existsSync(join(libraries, "net/neoforged/neoforge", pack().neoforge))) throw new Error(`no NeoForge ${pack().neoforge} in ${libraries}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, "mods"), { recursive: true });
   symlinkSync(resolve(libraries), join(dir, "libraries"));
-  for (const name of Object.keys(pack().mods)) symlinkSync(resolve(mods, name), join(dir, "mods", name));
+  for (const name of Object.keys(pack(which).mods)) symlinkSync(resolve(mods, name), join(dir, "mods", name));
   const id = (name: string) => offlineUuid(name).toString("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
   mkdirSync(join(dir, "config"));
   writeFileSync(join(dir, "config", "fml.toml"), "maxThreads = 1\n"); // mods load one after the other: their registration order is part of the outcome
@@ -174,7 +176,7 @@ class Digest {
 
 /** Boots the server, steps it tick by tick against the recorded input (or the scripted player), stops it and reads what it saved. */
 async function run(side: string, name: string, dropin: string | undefined, input: Input | undefined): Promise<Result & { input: Input }> {
-  const s = SESSIONS[name], h = await harness(), dir = serverFolder(`${side}-${name}`, s.players), port = await freePort();
+  const s = SESSIONS[name], h = await harness(), dir = serverFolder(`${side}-${name}`, s.players, s.pack), port = await freePort();
   writeFileSync(join(dir, "server.properties"), PROPERTIES(port, s.properties));
   const log = { text: openSync(join(dir, "packets.log"), "w"), bodies: openSync(join(dir, "packets.bin"), "w"), at: 0 };
   const blood: Record<string, number> = {}, families: Family[] = [], tickMs: number[] = [], recorded: Input = [];
@@ -189,7 +191,7 @@ async function run(side: string, name: string, dropin: string | undefined, input
     const fake = { on(e: string, f: () => void) { p.heard[e] = f; return fake; }, write(b: Buffer) { p.out.push(Buffer.from(b)); }, destroy() {} } as unknown as Socket;
     p.bot = input ? undefined : new Bot({
       host: "127.0.0.1", port: 25565, name: playerName(i), version: VERSION, viewDistance: +(s.properties?.["view-distance"] ?? 4), chunksPerTick: 25, connect: () => fake,
-      neoforge: deserializeNfChannels(JSON.parse(readFileSync(join(HERE, "channels.json"), "utf8")).channels), adhocChannels: JSON.parse(readFileSync(join(HERE, "channels.json"), "utf8")).adhoc,
+      neoforge: deserializeNfChannels(channelsOf(s.pack).channels), adhocChannels: channelsOf(s.pack).adhoc,
     });
     if (p.bot) p.bot.onClose = (why) => { closed ||= `${playerName(i)}: ${why}`; };
     return p;
@@ -274,15 +276,23 @@ async function run(side: string, name: string, dropin: string | undefined, input
     "-Xms5G", "-Xmx5G", `--patch-module=java.base=${h.base}`, "-Xshare:auto", `-Dsession.port=${control}`, "-Djava.util.concurrent.ForkJoinPool.common.parallelism=0",
     "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=9", "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=9", // no mod fetches anything
     "-Dneoforge.readTimeout=3600", // it counts real seconds: a player who stands still through a slow stretch would be dropped
+    // 218 mods: of a start's CPU, 32 s went to a symbol table that starts far too small for that many classes, and 16 s to collections that mods ask for
+    // by hand or that class metadata sets off. (The light compiler alone, C1, starts cheaper but plays at under half the speed.)
+    ...(s.pack === "large" ? ["-XX:+UseSerialGC", "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=2097152", "-XX:+DisableExplicitGC", "-XX:MetaspaceSize=1500m"] : []),
     ...(process.env.MCHYPER_SESSION_JAVA ?? "").split(" ").filter(Boolean).map((x) => x.replace("SIDE", side)), // a profiler, say
     ...(dropin ? [`-javaagent:${h.agent}=watch`, `-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
     `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui",
   ];
   const console_ = openSync(join(dir, "server.log"), "w");
   const server = Bun.spawn([h.java, ...args], { cwd: dir, stdin: "pipe", stdout: console_, stderr: console_ });
-  polling = setInterval(() => threadCpu(server.pid, seenCpu), 100);
-  const died = server.exited.then((code) => { if (!session) throw new Error(`${side}: the server exited (${code}) before the session ended; see ${join(dir, "server.log")}\n${readFileSync(join(dir, "server.log"), "utf8").split("\n").slice(-12).join("\n")}`); });
-  try { await Promise.race([done, died]); await server.exited; session!.lifeMs = Number(server.resourceUsage()!.cpuTime.total) / 1e3; } catch (e) { server.kill("SIGKILL"); throw e; } finally { clearInterval(polling); for (const q of players) q.game?.destroy(); link.close(); closeSync(console_); closeSync(log.text); closeSync(log.bodies); }
+  let crash = "";
+  polling = setInterval(() => {
+    threadCpu(server.pid, seenCpu);
+    const reports = join(dir, "crash-reports"), report = existsSync(reports) ? readdirSync(reports)[0] : undefined;
+    if (report && !crash) { crash = join(reports, report); setTimeout(() => server.kill("SIGKILL"), 2000); } // mods' own threads keep a crashed server alive
+  }, 100);
+  const died = server.exited.then((code) => { if (!session) throw new Error(`${side}: the server exited (${code}) before the session ended; see ${crash || join(dir, "server.log")}\n${readFileSync(join(dir, "server.log"), "utf8").split("\n").slice(-12).join("\n")}`); });
+  try { await Promise.race([done, died]); if (!(await Promise.race([server.exited.then(() => true), Bun.sleep(5000)]))) server.kill("SIGTERM"); /* all is saved; mods' own threads keep it alive */ await server.exited; session!.lifeMs = Number(server.resourceUsage()!.cpuTime.total) / 1e3; } catch (e) { server.kill("SIGKILL"); throw e; } finally { clearInterval(polling); for (const q of players) q.game?.destroy(); link.close(); closeSync(console_); closeSync(log.text); closeSync(log.bodies); }
   const saved = readSaved(join(dir, "world"));
   return { packets: Object.assign({}, ...players.map((q) => q.digest.packets())), ticks: players[0].digest.ticks.map((_, i) => players.map((q) => q.digest.ticks[i]).join("")), ...saved, families, blood, session: session!, tickMs, input: input ?? recorded };
 }
@@ -428,14 +438,14 @@ async function dropinJar(): Promise<string> {
   return join(ROOT, "build", "mc-hyper.jar");
 }
 
-/** One session on a machine at a time: a second would wipe the first's folder, and four 5 GB servers slow each other into time-outs.
+/** One command at a time in a checkout: a second would wipe the first's folder. Other checkouts have folders of their own and run beside it.
  * The kernel holds the name while this process lives, however it ends. */
 let held: ReturnType<typeof createServer> | undefined;
 async function alone() {
   for (let told = false; ; await Bun.sleep(500)) {
     const lock = createServer();
-    if (await new Promise<boolean>((go, fail) => { lock.once("error", (e: any) => (e.code === "EADDRINUSE" ? go(false) : fail(e))); lock.listen({ path: "\0mc-hyper-dropin-session" }, () => go(true)); })) return void (held = lock.unref());
-    if (!told) say("another session is running on this machine; waiting for it to end");
+    if (await new Promise<boolean>((go, fail) => { lock.once("error", (e: any) => (e.code === "EADDRINUSE" ? go(false) : fail(e))); lock.listen({ path: `\0mc-hyper-dropin-session-${basename(RUNS)}` }, () => go(true)); })) return void (held = lock.unref());
+    if (!told) say("another session is running in this checkout; waiting for it to end");
     told = true;
   }
 }
@@ -454,8 +464,13 @@ async function measure(name: string, jar: string): Promise<Score & { broke: bool
     }
   };
   const [[dropin, dropinDiffers], plain] = await Promise.all([side("dropin", jar), SESSIONS[name].paired ? side("plain") : undefined]);
-  return { name, at: new Date().toISOString(), load: load0, plain: plain?.[0], dropin, engines: existsSync(join(RUNS, `dropin-${name}`, "mc-hyper", "manifest.json")) ? engines(`dropin-${name}`) : [], plainDiffers: plain?.[1] ?? [], dropinDiffers, broke };
+  const score = { name, at: new Date().toISOString(), load: load0, plain: plain?.[0], dropin, engines: existsSync(join(RUNS, `dropin-${name}`, "mc-hyper", "manifest.json")) ? engines(`dropin-${name}`) : [], plainDiffers: plain?.[1] ?? [], dropinDiffers, broke };
+  for (const [which, differs] of [["dropin", dropinDiffers], ["plain", score.plainDiffers]] as const) if (!differs.length) tidy(which, name);
+  return score;
 }
+
+/** A replay that matched has nothing left to look at: its world and packets are 30 to 130 MB. One that did not stays, to be read. */
+const tidy = (side: string, name: string) => rmSync(join(RUNS, `${side}-${name}`), { recursive: true, force: true });
 
 const packetsOf = (r: Pick<Result, "packets">) => Object.values(r.packets).reduce((k, p) => k + p.n, 0);
 function print(s: Score) {
@@ -473,7 +488,7 @@ function print(s: Score) {
 }
 
 const cmd = process.argv[2], named = process.argv.slice(3).filter((a) => !a.startsWith("--"));
-for (const n of named) if (!SESSIONS[n]) throw new Error(`no session ${n}: ${Object.keys(SESSIONS).join(", ")}`);
+if (cmd !== "channels") for (const n of cmd === "part" ? named.slice(0, 1) : named) if (!SESSIONS[n]) throw new Error(`no session ${n}: ${Object.keys(SESSIONS).join(", ")}`);
 if (cmd === "record") {
   if (named.length !== 1) throw new Error("say which session to record");
   const [name] = named;
@@ -490,12 +505,29 @@ if (cmd === "record") {
   const [name] = named;
   await alone();
   const { input: _, ...r } = await run(cmd, name, cmd === "dropin" ? await dropinJar() : undefined, load(name));
-  console.log(differences(outcome(name), r).join("\n") || `${cmd === "dropin" ? "the drop-in" : "plain Java"} repeats the recording exactly`);
+  const differs = differences(outcome(name), r);
+  console.log(differs.join("\n") || `${cmd === "dropin" ? "the drop-in" : "plain Java"} repeats the recording exactly`);
   if (cmd === "dropin") {
     for (const e of engines(`dropin-${name}`)) if (e.mismatches || e.state !== "active") console.log(`${e.id}: ${e.state}, ${e.mismatches} wrong`);
     for (const [k, n] of Object.entries(r.blood)) console.log(`  ${k.padEnd(28)} ${String(n).padStart(9)} calls`);
   }
   table(r, r, cmd, cmd);
+  if (!differs.length) tidy(cmd, name);
+} else if (cmd === "part") {
+  // For the recorder: where do two plain runs part? `part <session> one`, then `part <session> two`: each plays up to a tick and writes down every random draw.
+  const name = named[0], side = process.argv.slice(3).filter((a) => a === "one" || a === "two")[0] ?? "one", upTo = +(process.argv.slice(3).find((a) => a.startsWith("--ticks="))?.slice(8) ?? 80);
+  process.env.MCHYPER_SESSION_JAVA = `${process.env.MCHYPER_SESSION_JAVA ?? ""} -Dsession.trace=${upTo}`;
+  await alone();
+  const { input: _, ...r } = await run(side, name, undefined, [...load(name).filter(([t]) => t < upTo), [upTo, []]]);
+  const kept = (which: string) => join(RUNS, `${which}-${name}`, "result.json"), draws = (which: string) => readFileSync(join(RUNS, `${which}-${name}`, "draws.log"), "utf8").split("\n");
+  writeFileSync(kept(side), JSON.stringify(r));
+  const other = side === "one" ? "two" : "one";
+  if (!existsSync(kept(other))) console.log(`now: part ${name} ${other}`);
+  else {
+    const x = draws("one"), y = draws("two"), at = x.findIndex((l, i) => l !== y[i]);
+    console.log(differences(JSON.parse(readFileSync(kept("one"), "utf8")), JSON.parse(readFileSync(kept("two"), "utf8"))).join("\n") || "the same");
+    console.log(at < 0 ? `the same ${x.length} draws` : `draws part at line ${at} of ${x.length} and ${y.length}\n${x.slice(Math.max(0, at - 2), at + 3).join("\n")}\n--\n${y.slice(at, at + 3).join("\n")}`);
+  }
 } else if (cmd === "score") {
   const json = process.argv.includes("--json"), key = scoreKey(), wanted = named.length ? named : Object.keys(SESSIONS), began = performance.now();
   const file = (name: string) => join(CACHE, "scores", `${key}-${name}.json`), scores = new Map<string, Score & { broke?: boolean }>();
@@ -532,9 +564,10 @@ if (cmd === "record") {
   } else console.log(`\nHyper MC drop-in: ${matched} of ${all.length} kinds of work seen in Blood over ${done.length} session${done.length > 1 ? "s" : ""}; same outcome as plain Java: ${same.pass ? "yes" : "NO"}`);
   if (broken.length || missing || !same.pass || matched < all.length) process.exitCode = 1;
 } else if (cmd === "channels") {
+  const which: PackName = process.argv.includes("--large") ? "large" : "small";
   await alone();
   // Which network channels a real client of this pack would declare: asked once of the running server, kept in channels.json.
-  const dir = serverFolder("channels", 1), port = await freePort(), log = openSync(join(dir, "server.log"), "w"), text = () => readFileSync(join(dir, "server.log"), "utf8");
+  const dir = serverFolder("channels", 1, which), port = await freePort(), log = openSync(join(dir, "server.log"), "w"), text = () => readFileSync(join(dir, "server.log"), "utf8");
   writeFileSync(join(dir, "server.properties"), PROPERTIES(port));
   const server = Bun.spawn([jdk(21), "-Xmx5G", `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui"], { cwd: dir, stdin: "pipe", stdout: log, stderr: log });
   try {
@@ -554,6 +587,7 @@ if (cmd === "record") {
       adhoc.push(blocked);
       await Bun.sleep(500);
     }
-    writeFileSync(join(HERE, "channels.json"), JSON.stringify({ channels: serializeNfChannels(channels), adhoc }));
+    const all = JSON.parse(readFileSync(join(HERE, "channels.json"), "utf8")), found = { channels: serializeNfChannels(channels), adhoc };
+    writeFileSync(join(HERE, "channels.json"), JSON.stringify(which === "small" ? { ...all, ...found } : { ...all, large: found }));
   } finally { server.kill("SIGKILL"); }
 } else throw new Error("say record, control or score");

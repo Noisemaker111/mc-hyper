@@ -26,6 +26,7 @@ public final class SessionCore {
         Thread m = main;
         if (m == null) return 0x5DEECE66DL;
         long n = (Thread.currentThread() == m ? mainSeeds : otherSeeds).incrementAndGet();
+        if (TRACE > 0 && Thread.currentThread() == m && link != null && tick < TRACE) line("seed " + n);
         n = (n ^ (n >>> 30)) * 0xbf58476d1ce4e5b9L;
         n = (n ^ (n >>> 27)) * 0x94d049bb133111ebL;
         return n ^ (n >>> 31);
@@ -50,13 +51,26 @@ public final class SessionCore {
     /** Before the session: the game's own pool. In it: the queue the server thread empties. */
     public static ExecutorService wrap(ExecutorService real) { return new Pool(real); }
 
-    /** CompletableFuture's default pool. */
+    /** NeoForge's mod loader: one thread, so never a mod inside another's loading. */
     public static Executor wrapAsync(Executor real) { return new Common(real); }
 
     private static final class Common implements Executor {
         final Executor real;
         Common(Executor real) { this.real = real; }
-        @Override public void execute(Runnable r) { if (main == null) real.execute(r); else QUEUE.add(Objects.requireNonNull(r)); }
+        @Override public void execute(Runnable r) { if (main == null) real.execute(r); else QUEUE.add(new Loading(Objects.requireNonNull(r))); }
+    }
+
+    private static boolean loading;
+
+    private record Loading(Runnable of) implements Runnable {
+        @Override public void run() { loading = true; try { of.run(); } finally { loading = false; } }
+    }
+
+    /** The next queued work; while a mod loads and waits for something, the next that is not another mod's loading. */
+    private static Runnable next() {
+        if (!loading) return QUEUE.poll();
+        for (Iterator<Runnable> i = QUEUE.iterator(); i.hasNext(); ) { Runnable r = i.next(); if (!(r instanceof Loading)) { i.remove(); return r; } }
+        return null;
     }
 
     private static final class Pool extends AbstractExecutorService {
@@ -85,7 +99,7 @@ public final class SessionCore {
         if (main == null || Thread.currentThread() != main || still) return false;
         boolean idle = blocker instanceof String && endOfTick && depth == 0;
         if (!idle && !(blocker instanceof String) && !awaits(blocker)) return false;
-        Runnable r = QUEUE.poll();
+        Runnable r = next();
         long left = TICK - clock % TICK;
         if (r != null) {
             run(r);
@@ -231,6 +245,7 @@ public final class SessionCore {
                 if (p.length > 2) while (open(server)) java.util.concurrent.locks.LockSupport.parkNanos(20_000L); // the player just left
             }
             tick++;
+            if (draws != null && tick <= TRACE) draws.flush();
             if (timing) released = cpu.getAsLong();
         } catch (Exception e) {
             e.printStackTrace();
@@ -287,6 +302,20 @@ public final class SessionCore {
     private static void others(Map<Thread, Long> into) {
         for (Thread t : Thread.getAllStackTraces().keySet())
             if (t != main && t.getName().toLowerCase(Locale.ROOT).contains("netty")) into.put(t, cpuOf.applyAsLong(t.threadId()));
+    }
+
+    // ---- where two plain runs part (session.ts part) ------------------------------------------------------------------------------
+    private static final int TRACE = Integer.getInteger("session.trace", 0);
+    private static PrintWriter draws;
+
+    private static void line(String s) {
+        try { if (draws == null) draws = new PrintWriter(new BufferedWriter(new FileWriter("draws.log"), 1 << 20)); } catch (IOException e) { throw new UncheckedIOException(e); }
+        draws.println(tick + " " + s + StackWalker.getInstance().walk(f -> f.map(x -> x.getClassName() + "." + x.getMethodName()).filter(x -> !x.startsWith("java.util.Session") && !x.contains("RandomSource")).limit(7).reduce("", (a, b) -> a + " < " + b)));
+    }
+
+    /** What the running game draws. Making land, a background task, draws millions of times from seeds of its own and repeats. */
+    public static void drawn(Object generator) {
+        if (tick > 0 && tick < TRACE && depth == 0 && Thread.currentThread() == main) line("draw " + SessionHash.of(generator));
     }
 
     /** The world is saved and closed. */
