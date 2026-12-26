@@ -834,6 +834,29 @@ pub fn WorldHost.load_or_generate(
     made
 }
 
+/// How far out from the world spawn's chunk the server keeps chunks loaded whoever is there:
+/// `spawnChunkRadius`, none at 0.
+///
+/// @derived net/minecraft/server/level/ServerChunkCache.addRegionTicket
+fn spawn_chunk_radius(host: WorldHost) -> (mc_world.ChunkPos, i32) {
+    let middle = mc_world.ChunkPos { x: mc_world.floor_div_16(floor_f64_i32_wh(host.spawn_x)), z: mc_world.floor_div_16(floor_f64_i32_wh(host.spawn_z)) }
+    (middle, std.num.min(host.rules.number("spawnChunkRadius"), 32u64).to_i32())
+}
+
+/// Loads the spawn's chunks that are not yet loaded, so that a command reaches them before anyone joins.
+///
+/// @derived net/minecraft/server/MinecraftServer.prepareLevels
+pub fn WorldHost.load_spawn_chunks(mut host: WorldHost) needs { std.sys.Fs } {
+    let (middle, radius) = spawn_chunk_radius(host)
+    if radius == 0i32 { return }
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            let at = mc_world.ChunkPos { x: middle.x + dx, z: middle.z + dz }
+            if host.chunk_index.lookup(at).is_none() { let _ = host.ensure_chunk_loaded(at) }
+        }
+    }
+}
+
 /// Ensures chunk `cp` is loaded in both `WorldRegions` and `chunk_cache`, loading from
 /// `<world_dir>/region/r.x.z.mca` via `blood-anvil` when present or generating deterministic
 /// rich Overworld terrain otherwise. Returns its index in `host.chunk_cache`.
@@ -983,6 +1006,7 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
         false
     }
 
+    let (spawn, spawn_radius) = spawn_chunk_radius(host)
     let unloaded: u64 = 0u64
     let i: u64 = host.chunk_cache.len()
     while i > 0u64 {
@@ -992,7 +1016,7 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
         }
         let cx: i32 = host.chunk_cache[i].cx
         let cz: i32 = host.chunk_cache[i].cz
-        let needed = false
+        let needed = spawn_radius > 0i32 && abs_i32(cx - spawn.x) <= spawn_radius && abs_i32(cz - spawn.z) <= spawn_radius
         if any_play {
             for s in 0u64..slots.len() {
                 if !slots[s].active || slots[s].conn.phase != ConnPhase.Play || slots[s].conn.dimension != DIM_OVERWORLD {
@@ -1005,12 +1029,8 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
                     break
                 }
             }
-        } else {
-            let spawn_cx: i32 = mc_world.floor_div_16(floor_f64_i32_wh(host.spawn_x))
-            let spawn_cz: i32 = mc_world.floor_div_16(floor_f64_i32_wh(host.spawn_z))
-            if abs_i32(cx - spawn_cx) <= host.chunk_radius && abs_i32(cz - spawn_cz) <= host.chunk_radius {
-                needed = true
-            }
+        } else if abs_i32(cx - spawn.x) <= host.chunk_radius && abs_i32(cz - spawn.z) <= host.chunk_radius {
+            needed = true
         }
         if needed {
             continue
