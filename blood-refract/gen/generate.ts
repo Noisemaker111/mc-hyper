@@ -407,6 +407,10 @@ function nameMap(from: string, to: string, kind: keyof typeof REPORT, key = (n: 
   });
 }
 
+const MOVED_SOUNDS: Record<string, string> = {
+  "block.chest.open": "random.chestopen", "block.chest.close": "random.chestclosed",
+  "block.ender_chest.open": "random.chestopen", "block.ender_chest.close": "random.chestclosed",
+};
 // 1.8 names sounds only in its assets, and plays them by that name.
 const oldSounds: string[] = [];
 // A sound the client calls something else is the event that plays the most of the same files.
@@ -418,6 +422,9 @@ async function soundMap(to: string): Promise<number[]> {
   const server = registry(SERVER, "sound");
   return path.map((id, from) => {
     if (id >= 0) return id;
+    // 1.9 moved these recordings to new files as it renamed them, so no file says they are the same.
+    const known = to === "1.8.9" ? MOVED_SOUNDS[server[from]] : undefined;
+    if (known) return names.indexOf(known);
     const files = here.get(server[from]) ?? new Set<string>();
     const words = tokens(server[from].replaceAll(".", "_"));
     let best = -1, score = 0;
