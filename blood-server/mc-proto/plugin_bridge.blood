@@ -646,14 +646,17 @@ priv fn forbids_command(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_
 /// One server tick of the plugin scheduler.
 ///
 /// @derived org/bukkit/craftbukkit/scheduler/CraftScheduler.mainThreadHeartbeat
-pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>, tick_ends: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if !host.plugin_vm.started { return }
     plugin_save_chunks(mut host, mut slots)
     plugin_sync_online(mut host, mut slots)
     plugin_changed_worlds(mut host, mut slots)
     plugin_player_events(mut host, mut slots)
     plugin_run_commands(mut host, mut slots)
+    // What is left of the tick is the plugins' own threads'.
+    host.plugin_vm.vm[0u64].state.green.idle_until = tick_ends
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "tick", "()I", [], PLUGIN_COMMAND_OPS)
+    host.plugin_vm.vm[0u64].state.green.idle_until = 0u64
     if ran.0 is .Some(.Int { v }) {
         host.plugin_vm.events = v
         plugin_watch(mut host)
