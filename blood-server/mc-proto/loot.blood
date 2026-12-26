@@ -82,11 +82,13 @@ pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
 /// Takes the loot tables and tags out of a jar, over any of the same name; returns how many tables it had.
 ///
 /// @derived net/minecraft/server/ReloadableServerRegistries.reload
-pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.Fs } {
+pub fn LootData.read_jar(mut data: LootData, path: str, release: i32) -> u64 needs { std.sys.Fs } {
     let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
     let .Some(jar) = opened else { return 0u64 }
-    // Another release's `server.jar` is a bundle that holds the game's own jar.
+    // Another release's `server.jar` is a bundle that holds the game's own jar. Those from 1.20 on are left
+    // closed: their drops do not yet match stock's.
     for name in jar.names.view_of() {
+        if release > 3337 { break }
         if !name.starts_with("META-INF/versions/") || !name.ends_with(".jar") { continue }
         let read = try jar.read_entry(name)
         let .Ok(inner) = read else { continue }

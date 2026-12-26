@@ -562,6 +562,8 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         let kind = d.num(root, "sourceTypeId")
         let by: str = if kind >= 0 && kind.to_u64() < s.server_damages.len() { s.server_damages[kind.to_u64()].clone() } else { "" }
         let event: i64 = if by == "minecraft:on_fire" || by == "minecraft:in_fire" { 37 } else if by == "minecraft:drown" { 36 } else if by == "minecraft:thorns" { 33 } else if by == "minecraft:sweet_berry_bush" { 44 } else { 2 }
+        // `/kill` tells these clients only of the player's own hurt: a mob's death event says the rest.
+        if by == "minecraft:generic_kill" && d.num(root, "entityId") != s.own_entity { return }
         d.set_int(out, "entityStatus", event)
         emit(t.client, mut s, true, "play", "entity_status", d, out)
         s.translated += 1
@@ -595,6 +597,7 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         s.translated += 1
         return
     }
+    if name == "login" { s.own_entity = d.num(root, "entityId") }
     if name == "declare_commands" { commands_down(t, mut d, root) }
     if translate_play_recipes(t, mut s, name, mut d, root) { return }
     if name == "world_particles" {
