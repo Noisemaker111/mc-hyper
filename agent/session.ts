@@ -293,7 +293,7 @@ async function run(side: string, name: string, dropin: string | undefined, input
   }, 100);
   const died = server.exited.then((code) => { if (!session) throw new Error(`${side}: the server exited (${code}) before the session ended; see ${crash || join(dir, "server.log")}\n${readFileSync(join(dir, "server.log"), "utf8").split("\n").slice(-12).join("\n")}`); });
   try { await Promise.race([done, died]); if (!(await Promise.race([server.exited.then(() => true), Bun.sleep(5000)]))) server.kill("SIGTERM"); /* all is saved; mods' own threads keep it alive */ await server.exited; session!.lifeMs = Number(server.resourceUsage()!.cpuTime.total) / 1e3; } catch (e) { server.kill("SIGKILL"); throw e; } finally { clearInterval(polling); for (const q of players) q.game?.destroy(); link.close(); closeSync(console_); closeSync(log.text); closeSync(log.bodies); }
-  const saved = readSaved(join(dir, "world"));
+  const saved = readSaved(join(dir, "world"), s.pack === "large");
   return { packets: Object.assign({}, ...players.map((q) => q.digest.packets())), ticks: players[0].digest.ticks.map((_, i) => players.map((q) => q.digest.ticks[i]).join("")), ...saved, families, blood, session: session!, tickMs, input: input ?? recorded };
 }
 
@@ -331,7 +331,12 @@ function canonical(raw: Buffer): Buffer {
   return value(root);
 }
 
-function readSaved(world: string): Pick<Result, "saved" | "savedEach"> {
+/** A chunk that is not finished has a status other than full. */
+const finished = (nbt: Buffer) => { const at = nbt.indexOf("\x08\0\x06Status", 0, "latin1"); return at < 0 || nbt.toString("latin1", at + 11, at + 11 + nbt.readUInt16BE(at + 9)) === "minecraft:full"; };
+
+/** `edges`: land no player was near enough to is left half made as the server stops, and how many steps it got is a matter of the order of work,
+ * which the drop-in may change. Of such a chunk only that it was begun and not finished is kept; the small pack's recordings are from before. */
+function readSaved(world: string, edges: boolean): Pick<Result, "saved" | "savedEach"> {
   const each: Record<string, string> = {}, kinds: Record<string, string[]> = {};
   const put = (kind: string, id: string, b: Buffer) => { const h = sha(b); each[`${kind} ${id}`] = h; (kinds[kind] ??= []).push(`${id} ${h}`); };
   const walk = (dir: string) => {
@@ -345,7 +350,8 @@ function readSaved(world: string): Pick<Result, "saved" | "savedEach"> {
           const at = (b.readUInt32BE(i * 4) >>> 8) * 4096;
           if (!at) continue;
           if (b[at + 4] !== 2) throw new Error(`${rel}: chunk stored as ${b[at + 4]}, expected zlib`);
-          put(kind, `${rx * 32 + (i & 31)},${rz * 32 + (i >> 5)}`, canonical(inflateSync(b.subarray(at + 5, at + 4 + b.readUInt32BE(at)))));
+          const nbt = inflateSync(b.subarray(at + 5, at + 4 + b.readUInt32BE(at)));
+          put(kind, `${rx * 32 + (i & 31)},${rz * 32 + (i >> 5)}`, edges && !finished(nbt) ? Buffer.from("not finished") : canonical(nbt));
         }
       } else if (/\.dat$|\.nbt$/.test(e.name)) {
         const b = readFileSync(file);
