@@ -38,6 +38,7 @@ public final class Tests {
         if (classes != null) run("pins: code of another version is refused, a long constant is not a change", () -> pins(new File(classes)));
         if (classes != null) run("rules: only a rule that turns away all but one class is known", () -> onlyRules(new File(classes)));
         if (classes != null) run("streams: an empty list answers as the JDK would, and only where the stream is finished on the spot", () -> quietStreams(new File(classes)));
+        run("surface lane: a mod that writes what another chunk reads keeps the step in its queue, one that keeps to its chunk or thread does not", Tests::surfaceLane);
         run("huge pages: Java's heap is asked for where Linux lets a program ask, and the reason is given where not", Tests::hugePages);
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
@@ -69,6 +70,16 @@ public final class Tests {
     }
 
     interface Body { void run() throws Exception; }
+
+    static void surfaceLane() throws Exception {
+        for (final String mod : new String[] { "Own", "PerThread", "Counts", "Remembers", "Draws", "Looks", "Keeps" }) {
+            ClassLoader l = new ClassLoader(Tests.class.getClassLoader()) {
+                @Override public InputStream getResourceAsStream(String n) { return super.getResourceAsStream(n.equals("lanes/Mods.class") ? "lanes/Mods$" + mod + ".class" : n); }
+            };
+            String why = new mchyper.patch.Shared().shared(l, null, null, new TreeSet<String>());
+            check((why == null) == (mod.equals("Own") || mod.equals("PerThread")), mod + ": " + why);
+        }
+    }
 
     static void run(String name, Body b) {
         try {
