@@ -39,6 +39,9 @@ pub const LEAF_BYTES_HASH: u32 = 29u32
 pub const LEAF_SUBSTRING_FROM: u32 = 30u32
 pub const LEAF_SHORT_REVERSE: u32 = 31u32
 pub const LEAF_OBJECTS_HASH: u32 = 32u32
+/// `String` constructors with a host body (`try_string_init_native`): the first of `STRING_INITS`, in its order.
+pub const LEAF_STRING_INIT: u32 = 100u32
+const STRING_INITS: [str; 7] = ["(Ljava/lang/StringBuilder;)V", "([CII)V", "([C)V", "([BB)V", "(Ljava/lang/String;)V", "(Ljava/lang/StringBuffer;)V", "(Ljava/lang/AbstractStringBuilder;Ljava/lang/Void;)V"]
 
 priv const LEAF_MISS: u32 = 0u32
 priv const LEAF_VALUE: u32 = 1u32
@@ -71,6 +74,9 @@ pub fn leaf_id(owner: str, name: str, desc: str) -> u32 {
         if name == "compareTo" && desc == "(Ljava/lang/String;)I" { return LEAF_COMPARE_TO }
         if name == "getBytes" && desc == "([BIB)V" { return LEAF_STRING_GET_BYTES }
         if name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;" { return LEAF_STRING_VALUE_OF }
+        if name == "<init>" {
+            for i in 0u64..STRING_INITS.len() { if desc == STRING_INITS[i] { return LEAF_STRING_INIT + i.to_u32() } }
+        }
         return LEAF_NONE
     }
     if owner == "java/lang/CharSequence" {
@@ -126,6 +132,14 @@ priv fn run_leaf(id: u32, op: u8, at: u64, mut vm: Vm) -> u32 needs { std.sys.Fs
         if vm.state.main_thread_ref == 0u32 { return LEAF_MISS }
         vm.state.eval_stack[at] = .Ref { id: vm.state.main_thread_ref }
         return LEAF_VALUE
+    }
+    if id >= LEAF_STRING_INIT {
+        // A null source throws or is a gap of its own: the ordinary call's.
+        if leaf_ref(vm.state.eval_stack.view_of()[at + 1u64]) == 0u32 { return LEAF_MISS }
+        let desc = STRING_INITS[(id - LEAF_STRING_INIT).to_u64()]
+        let args: Vec<JvmVal> = []
+        for i in 0u64..count_method_args(desc) + 1u64 { args.push(vm.state.eval_stack.view_of()[at + i]) }
+        return if try_string_init_native(desc, args.view_of(), mut vm.state)? is .Some(_) { LEAF_VOID } else { LEAF_MISS }
     }
     if id >= LEAF_ARRAY_CLONE { return run_copy_leaf(id, at, mut vm)? }
     if id >= LEAF_BYTES_EQUALS { return run_array_leaf(id, at, mut vm)? }

@@ -28,7 +28,14 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
     let (op, b1, idx) = jit_insn_at(vm, m, pc)
     if op == 0xbbu8 {
         let site = site_get(vm.state, cidx, idx)
-        if site.key == 0u32 { return false }
+        if site.key == 0u32 {
+            // The VM's own strings have no class to give the site.
+            if !(vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name } && name == "java/lang/String") { return false }
+            vm.state.eval_stack[sp] = .Ref { id: vm.state.heap.alloc_string("") }
+            sp += 1u64
+            pc += 3u64
+            return true
+        }
         let fields = vm.classes.view_of()[site.cid.to_u64()].instance_field_defaults.clone()
         let id = vm.state.heap.alloc_instance(site.cid, move fields)
         vm.state.eval_stack[sp] = .Ref { id }
@@ -94,7 +101,8 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
     }
     if op >= 0xb6u8 && op <= 0xb9u8 {
         let site = site_get(vm.state, cidx, idx)
-        if site.key != LEAF_SITE || site.argc.to_u64() > sp { return false }
+        if site.key != LEAF_SITE { return jit_intrinsic_in_place(mut vm, m, op, site, mut pc, mut sp) }
+        if site.argc.to_u64() > sp { return false }
         let at = sp - site.argc.to_u64()
         let done = run_leaf(site.cid, op, at, mut vm) ?? LEAF_MISS
         if done != LEAF_VALUE && done != LEAF_VOID { return false }
@@ -104,6 +112,34 @@ priv fn jit_in_place(mut vm: Vm, mut pc: u64, mut sp: u64) -> bool needs { std.s
         return true
     }
     false
+}
+
+/// Run a call that selects a method with a body of the VM's own (`intrinsics.blood`), its arguments in the locals
+/// past the frame's. False when the site is not resolved for the receiver, or the body leaves it to the bytecode.
+/// @derived HotSpot vmIntrinsics.hpp
+priv fn jit_intrinsic_in_place(mut vm: Vm, m: u64, op: u8, site: SiteCache, mut pc: u64, mut sp: u64) -> bool needs { AotBridgeC } {
+    let argc = site.argc.to_u64()
+    if site.key == 0u32 || site.key == POLY_SITE || site.key == OBJECT_INIT_SITE || argc == 0u64 || argc > sp { return false }
+    if op == 0xb6u8 || op == 0xb9u8 {
+        let .Ref { id } = vm.state.eval_stack.view_of()[sp - argc] else { return false }
+        if id == 0u32 { return false }
+        let .Instance { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { return false }
+        if vm.state.heap.instances.view_of()[idx.to_u64()].class_id + 2u32 != site.key { return false }
+    } else if site.key != 1u32 { return false }
+    let intrinsic = vm.classes.view_of()[site.cid.to_u64()].methods.view_of()[site.slot.to_u64()].intrinsic
+    if intrinsic == INTRINSIC_NONE || intrinsic == INTRINSIC_WOVEN_HANDLER { return false }
+    if op == 0xb7u8 && vm.state.eval_stack.view_of()[sp - argc] == jval_null() { return false }
+    let base = (vm.state.jit_context.view_of()[CTX_LOCALS] - AotBridgeC.jit_addr(vm.state.locals_buf.view_of())) / 16u64 + vm.state.jit_methods.view_of()[m].max_locals
+    if base + argc * 2u64 + 8u64 > vm.state.locals_buf.len() { return false }
+    copy_args(mut vm.state, sp - argc, argc, base)
+    let .Some(answer) = run_intrinsic(intrinsic, vm.classes.view_of(), base, mut vm.state) else { return false }
+    sp -= argc
+    if answer is .Some(value) {
+        vm.state.eval_stack[sp] = value
+        sp += 1u64
+    }
+    pc += if op == 0xb9u8 { 5u64 } else { 3u64 }
+    true
 }
 
 /// `jit_call_in_place`: the instruction is not one it runs, it ran, or it entered a compiled callee at its call entry.
@@ -133,8 +169,9 @@ priv fn jit_call_in_place(mut vm: Vm, outer_base_sp: u64, mut pc: u64, mut sp: u
     let midx = vm.state.jit_methods.view_of()[m].midx
     let next_local_base = base_local + vm.state.jit_methods.view_of()[m].max_locals
     let words = CTX_RECORDS + depth * 4u64
-    let saved: Vec<u64> = Vec.with_capacity(words)
-    for w in 0u64..words { saved.push(vm.state.jit_context.view_of()[w]) }
+    let saved = std.mem.take(mut vm.state.jit_saved)
+    while saved.len() < words { saved.push(0u64) }
+    std.slice.copy_from(mut saved[0u64..words], vm.state.jit_context.view_of()[0u64..words])
     let calls = vm.state.call_stack.len()
     let java_depth = vm.state.call_depth
     for i in 0u64..depth {
@@ -162,9 +199,12 @@ priv fn jit_call_in_place(mut vm: Vm, outer_base_sp: u64, mut pc: u64, mut sp: u
     vm.state.call_depth = java_depth
     vm.state.frame_sp_top = sp_top
     vm.state.frame_locals_top = locals_top
-    for w in 0u64..words { vm.state.jit_context[w] = saved.view_of()[w] }
+    std.slice.copy_from(mut vm.state.jit_context[0u64..words], saved.view_of()[0u64..words])
     // Other compiled code may have used the stack: the return addresses go back.
     for i in 0u64..depth { vm.state.jit_context[CTX_STACK_TOP - 1u64 - i] = saved.view_of()[CTX_RECORDS + i * 4u64] }
+    let caller_sp = saved.view_of()[CTX_SP]
+    // The next one's buffer; one that starts while this one runs makes its own.
+    vm.state.jit_saved = move saved
     if ran is .Err(e) {
         pc = at
         fail e.clone()
@@ -172,7 +212,7 @@ priv fn jit_call_in_place(mut vm: Vm, outer_base_sp: u64, mut pc: u64, mut sp: u
     if number == 0u64 { return JIT_RAN }
     // The call compiled code would have made: where the caller goes on, on the stack.
     vm.state.jit_context[CTX_STACK_TOP - 1u64 - depth] = AotBridgeC.jit_return_at(vm.state.jit_methods.view_of()[m].handle, at.to_u32())
-    vm.state.jit_context[CTX_SP] = saved.view_of()[CTX_SP] - 8u64
+    vm.state.jit_context[CTX_SP] = caller_sp - 8u64
     vm.state.jit_context[CTX_METHOD] = number - 1u64
     vm.state.jit_context[CTX_LOCALS] = AotBridgeC.jit_addr(vm.state.locals_buf.view_of()) + next_local_base * 16u64
     pc = 0u64

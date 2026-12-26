@@ -6,12 +6,14 @@ namespace jvm
 /// Allocation between collections never drops below this; above it, the budget is the live heap (so the heap
 /// is collected about each time it doubles).
 /// @derived JVMS §2.5.3 heap: automatic storage management
-pub const GC_MIN_BUDGET: u64 = 134217728u64
+pub const GC_MIN_BUDGET: u64 = 268435456u64
 
 /// @derived JVMS §2.5.3 heap: automatic storage management
 pub struct GcState {
     /// Bytes allocated since the last collection, and the amount that triggers the next one.
     pub since: u64
+    /// Bytes the objects that lived through the last collection take.
+    pub live_bytes: u64
     pub budget: u64
     /// Non-zero: collect every `stress`th safepoint (`--gc-stress N`).
     pub stress: u64
@@ -39,6 +41,7 @@ pub struct GcState {
 pub fn GcState.new() -> GcState {
     GcState {
         since: 0u64,
+        live_bytes: 0u64,
         budget: GC_MIN_BUDGET,
         stress: 0u64,
         tick: 0u64,
@@ -326,16 +329,15 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
     if state.heap.gc.aot_depth != 0u32 { return }
     let started = std.perf.now_ns()
     let count = state.heap.kinds.len()
-    let marks: Vec<bool> = Vec.with_capacity(count)
-    for _ in 0u64..count { marks.push(false) }
+    let marks = Vec.filled<bool>(count, false)
     let work: Vec<u32> = []
     mark_vm_roots(state, stack_top, locals_top, mut marks, mut work)
     let live: u64 = 0u64
-    let live_bytes: u64 = 0u64
+    // What there was, less what goes: a live object's size is not worth reading its payload for.
+    let live_bytes = state.heap.gc.live_bytes + state.heap.gc.since
     loop {
         let .Ok(id) = try work.pop() else { break }
         live += 1u64
-        live_bytes += payload_bytes(state.heap, state.heap.kinds.view_of()[id.to_u64() - 1u64])
         trace_object(state.heap, id, mut marks, mut work)
     }
     for slot in 0u64..count {
@@ -350,6 +352,7 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
             let _value = state.heap.string_value_refs.remove(idx)
             let _coder = state.heap.string_coders.remove(idx)
         }
+        live_bytes = std.u64.saturating_sub(live_bytes, payload_bytes(state.heap, kind))
         state.heap.release_payload(kind)
         state.heap.kinds[slot] = .Free
         state.heap.free.slots.push(slot.to_u32())
@@ -359,6 +362,7 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
     if state.jit_table == 0u64 { state.heap.gc.freed.clear() }
     state.heap.gc.live_objects = live
     state.heap.gc.since = 0u64
+    state.heap.gc.live_bytes = live_bytes
     state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, live_bytes)
     state.heap.gc.collections += 1u64
     let pause = std.perf.now_ns() - started

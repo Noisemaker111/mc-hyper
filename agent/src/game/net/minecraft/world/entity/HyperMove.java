@@ -27,7 +27,7 @@ public final class HyperMove implements Moves.Solids {
         @Override protected Boolean computeValue(Class<?> c) { return own(c, Entity.class, "canCollideWith", MethodType.methodType(boolean.class, Entity.class)); }
     };
     /** Whether this class of entity stands on no liquid: only a living one is asked, and LivingEntity's own answer is no. */
-    private static final ClassValue<Boolean> SINKS = new ClassValue<Boolean>() {
+    static final ClassValue<Boolean> SINKS = new ClassValue<Boolean>() {
         @Override protected Boolean computeValue(Class<?> c) { return !LivingEntity.class.isAssignableFrom(c) || own(c, LivingEntity.class, "canStandOnFluid", MethodType.methodType(boolean.class, FluidState.class)); }
     };
 

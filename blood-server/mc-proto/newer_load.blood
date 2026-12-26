@@ -1,0 +1,83 @@
+/// A server folder of a release newer than 1.21.1 holds that release's blocks and items beside the game's own,
+/// registered as a pack's are.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
+namespace mc_proto
+
+priv fn small(text: str) -> u64 {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+/// The releases that renamed the chain `iron_chain` (1.21.9), and that turned a standing sign, a hanging sign and
+/// a banner to face south by default (26.1).
+const CHAIN_RENAMED_SINCE: i32 = 4554
+const TURNED_SOUTH_SINCE: i32 = 4786
+
+/// A block as `/setblock` or `/fill` writes it, with the turn its release gives it when the words name none. The
+/// blocks registered beside the game's own stand as the newest release does, so an older folder says its turn too.
+///
+/// @derived net/minecraft/world/level/block/StandingSignBlock.<init>
+priv fn turned(spec: str, release: i32) -> str {
+    let data_at: u64 = spec.find("{") catch { NotFound => spec.len() }
+    let props_at: u64 = spec[0u64..data_at].find("[") catch { NotFound => data_at }
+    let name: str = spec[0u64..props_at].clone()
+    let turns: bool = (name.ends_with("_sign") || name.ends_with("_banner")) && !(name.contains("wall_"))
+    if !turns || spec[0u64..data_at].contains("rotation=") { return spec.clone() }
+    let turn: str = if release >= TURNED_SOUTH_SINCE { "8" } else { "0" }
+    let others: str = if props_at < data_at { ",${spec[props_at + 1u64..data_at]}" } else { "]" }
+    "$name[rotation=$turn$others${spec[data_at..spec.len()]}"
+}
+
+/// A command for a folder of a release newer than 1.21.1, in 1.21.1's words.
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+pub fn newer_command(release: i32, mut words: Vec<str>) {
+    if release <= DROP_IN_DATA_VERSION { return }
+    let block_at: u64 = if words[0u64] == "setblock" { 4u64 } else if words[0u64] == "fill" { 7u64 } else { words.len() }
+    if block_at < words.len() { words[block_at] = turned(words[block_at].clone(), release) }
+    if release >= CHAIN_RENAMED_SINCE {
+        for i in 0..words.len() { words[i] = words[i].replace("iron_chain", "chain") }
+    }
+}
+
+/// Every state's properties, the last one changing fastest.
+///
+/// @derived net/minecraft/world/level/block/state/StateDefinition.<init>
+priv fn states_of(written: str) -> Vec<str> {
+    let states: Vec<str> = [""]
+    if written.is_empty() { return move states }
+    for prop in written.split(";") {
+        let halves = prop.split("=")
+        let next: Vec<str> = []
+        for before in states.view_of() {
+            for value in halves[1u64].split(",") {
+                next.push(if before.is_empty() { "${halves[0u64]}=$value" } else { "$before,${halves[0u64]}=$value" })
+            }
+        }
+        states = move next
+    }
+    move states
+}
+
+/// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
+pub fn newer_content() -> PackContent {
+    let out = PackContent {}
+    let first: u64 = worldgen.VANILLA_1211_STATE_COUNT
+    for row in NEWER_BLOCKS.split(" ") {
+        let part = row.split(":")
+        let states = states_of(part[4u64].clone())
+        let count: u64 = states.len()
+        let light: u64 = small(part[2u64]) | (small(part[3u64]) << 4u64)
+        for _ in 0u64..count { out.blocks.light.push(light) }
+        out.blocks.blocks.push(mc_world.ModBlock { name: "minecraft:${part[0u64]}", first: first.to_u16(), plain: small(part[1u64]), states: move states })
+        first += count
+    }
+    for row in NEWER_ITEMS.split("|") {
+        let part = row.split(":")
+        out.items.push(PackItem { name: "minecraft:${part[0u64]}", key: "item.minecraft.${part[0u64]}", shown: part[2u64].clone(), most: small(part[1u64]).to_u32().to_i32() })
+    }
+    move out
+}

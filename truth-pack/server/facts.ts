@@ -10,7 +10,7 @@ import { gunzipSync, inflateSync } from "node:zlib";
 export type Facet = "world" | "player" | "entities" | "effects" | "commands" | "join" | "chunks" | "motion" | "light" | "time" | "roaming";
 /** Told of a session as a whole, not of its steps. */
 export const WHOLE = new Set<Facet>(["join", "chunks", "roaming", "light"]);
-export type Fact = { at: number; facet: Facet; key: string; value: string; event: boolean };
+export type Fact = { at: number; facet: Facet; key: string; value: string; event: boolean; open?: [string, number] };
 export type Frame = { at: number; from: "server" | "client"; data: Buffer };
 export type Names = Record<string, string>;
 
@@ -323,10 +323,13 @@ const SILENT = new Set(("bundle_delimiter chunk_batch_finished chunk_batch_start
 /** Entity kinds a session makes by playing rather than by asking. */
 const MADE = ["item", "arrow", "trident", "potion", "player", "area_effect_cloud", "falling_block", "tnt", "experience_orb", "lightning_bolt"];
 const NEAR = 16;
+/** Milliseconds. */
+const TICK = 50;
 
-/** `guesses` takes the client's own guess at what its click did: true of a recording, where stock's silence agreed
+/** `clocks` are the moments `/time` was asked: stock tells the clock once a second, so when in that second a new time is heard is
+ * chance, and it is dated to its command. `guesses` takes the client's own guess at what its click did: true of a recording, where stock's silence agreed
  * with it, never of MC Hyper, which has to answer for itself. */
-export type Options = { names: Names; asked: Set<string>; chunks?: boolean; join?: boolean; guesses?: boolean };
+export type Options = { names: Names; asked: Set<string>; chunks?: boolean; join?: boolean; guesses?: boolean; clocks?: number[] };
 
 export function observe(frames: Frame[], options: Options): Fact[] {
   const { names } = options;
@@ -339,7 +342,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
   const told = new Map<string, number>();
   const touched = new Map<string, Set<string>>();
   let phase = "login", player = -1, here = [0, 0, 0], bottom = -64, now = 0;
-  let window: { id: number; size: number } | null = null, clock: { day: number; at: number } | null = null;
+  let window: { id: number; size: number } | null = null, clock: { day: number; at: number } | null = null, beat = -1;
   const named = (kind: string, id: number) => names[`${kind} ${id}`] ?? `${kind}#${id}`;
   const state = (facet: Facet, key: string, value: string) => out.push({ at: now, facet, key, value, event: false });
   const event = (facet: Facet, key: string, value = "") => out.push({ at: now, facet, key: value ? `${key} ${value}` : key, value: "", event: true });
@@ -377,13 +380,29 @@ export function observe(frames: Frame[], options: Options): Fact[] {
   };
   /** The sections light was told of apart from their chunk. Stock does so only for the edge of what the player sees. */
   const lit = new Set<string>();
+  /** When each chunk came, by which world of the session it was in, and how long it lay open: until all eight around it had come. */
+  const came = new Map<string, number>(), open = new Map<string, number>();
+  let worlds = 0;
+  const around = (x: number, z: number) => [-1, 0, 1].flatMap((i) => [-1, 0, 1].map((k) => `${worlds} ${x + i} ${z + k}`));
+  const arrives = (x: number, z: number) => {
+    came.set(`${worlds} ${x} ${z}`, now);
+    for (let i = -1; i < 2; i++) for (let k = -1; k < 2; k++) {
+      const at = `${worlds} ${x + i} ${z + k}`;
+      if (came.has(at) && !open.has(at) && around(x + i, z + k).every((n) => came.has(n))) open.set(at, now - came.get(at)!);
+    }
+  };
   const shine = (c: Chunk, only: (i: number, key: string) => boolean) => c.levels().forEach(([sky, block], i) => {
     const at = `${c.x} ${i - 1 + (bottom >> 4)} ${c.z}`;
     if (!only(i, at)) return;
     lit.add(at);
-    state("light", `light sky ${at}`, hash(sky));
-    state("light", `light block ${at}`, hash(block));
+    const area = `${worlds} ${c.x} ${c.z}`, since: [string, number] = [area, now - came.get(area)!];
+    for (const [kind, levels] of [["sky", sky], ["block", block]] as const) out.push({ at: now, facet: "light", key: `light ${kind} ${at}`, value: hash(levels), event: false, open: since });
   });
+  const leaves = (x: number, z: number) => {
+    for (const at of around(x, z)) if (came.has(at)) open.set(at, Infinity);
+    came.delete(`${worlds} ${x} ${z}`);
+    open.delete(`${worlds} ${x} ${z}`);
+  };
   /** Where a mob strolls and when it turns its head is chance, so of that only how much and how far is told, at the end and by kind. */
   const roaming = new Map<string, number>();
   const roams = (kind: string, what: string, n = 1) => roaming.set(`${kind} ${what}`, (roaming.get(`${kind} ${what}`) ?? 0) + n);
@@ -416,6 +435,8 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       case "respawn": {
         const kind = r.varint(), world = r.string();
         chunks.clear();
+        worlds++;
+        beat = -1;
         told.clear();
         touched.clear();
         entities.clear();
@@ -428,6 +449,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
         const x = r.int(), z = r.int(), area = `${x} ${z}`;
         const c = new Chunk(r.data, x, z, r);
         chunks.set(area, c);
+        arrives(x, z);
         shine(c, (_, at) => lit.has(at));
         for (const key of told.keys()) { const [, bx, , bz] = key.split(" "); if (Number(bx) >> 4 === x && Number(bz) >> 4 === z) told.delete(key); }
         for (const key of touched.get(area) ?? []) {
@@ -465,14 +487,17 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       case "move_entity_rot": case "rotate_head": return turned(r.varint());
       case "set_entity_motion": return thrown(r.varint(), [r.short(), r.short(), r.short()]);
       case "set_time": {
-        r.long();
-        const day = Number(r.long());
+        const turn = Number(r.long() % 20n), day = Number(r.long());
+        // A world is told of its clock as it is entered, and from then on every twentieth tick.
+        if (beat >= 0 && turn !== beat) event("time", "the clock is told out of turn");
+        beat = beat === -1 ? -2 : turn;
         // Below nothing the sun stands still.
         state("time", "the sun", day < 0 ? "stands" : "moves");
         const due = clock && clock.day + (day < 0 || clock.day < 0 ? 0 : (now - clock.at) / 50), set = due !== null && Math.abs(day - due) > 60;
         clock = { day, at: now };
         // Told once a second, so up to that late.
-        if (set) state("time", "the clock is set to", about([Math.abs(day)], 21, 40));
+        const by = options.clocks?.findLast((c) => c <= now && now - c <= 1000 + TICK * 2);
+        if (set) out.push({ at: by ?? now, facet: "time", key: "the clock is set to", value: about([Math.abs(day)], 21, 40), event: false });
         return;
       }
       case "light_update": {
@@ -736,6 +761,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       continue;
     }
     const name = PLAY[id] ?? `0x${id.toString(16)}`;
+    if (name === "forget_level_chunk") { const z = r.int(); leaves(r.int(), z); }
     if (SILENT.has(name)) continue;
     try {
       play(name, r);
@@ -743,6 +769,7 @@ export function observe(frames: Frame[], options: Options): Fact[] {
       event("player", `unreadable ${name}`, String((e as Error).message));
     }
   }
+  for (const at of came.keys()) state("light", `open ${at}`, String(open.get(at) ?? Infinity));
   for (const [k, n] of roaming) state("roaming", k, n.toFixed(3));
   if (!options.join) return out.filter((f) => f.facet !== "join");
   return out;

@@ -318,14 +318,18 @@ priv fn invoke_member(
     let heap_done = try intercept_heap_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
     gc_leave(mut vm.state.heap, scope)
     if heap_done? {
-        if vm.state.profile_ops { count_host_call(mut vm.state, "heap", owner, mname, mdesc) }
+        if vm.state.profile_ops || vm.state.jit_census_on { count_host_call(mut vm.state, "heap", owner, mname, mdesc) }
         return .None
     }
     let jdk_scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[sp..sp + arg_count])
-    let jdk_done = try intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
+    let jdk_done: Result<bool, JvmError> = if op == 0xb8u8 && runs_own_code(vm, owner, mname, mkey) {
+        .Ok(false)
+    } else {
+        try intercept_jdk_invoke(mut vm, cidx, method_idx, op, base_sp, next_local_base, owner, mname, mdesc, mkey, has_receiver, arg_count, step_len, mut pc, mut sp, mut local_ops)
+    }
     gc_leave(mut vm.state.heap, jdk_scope)
     if jdk_done? {
-        if vm.state.profile_ops { count_host_call(mut vm.state, "jdk", owner, mname, mdesc) }
+        if vm.state.profile_ops || vm.state.jit_census_on { count_host_call(mut vm.state, "jdk", owner, mname, mdesc) }
         return .None
     }
         // Calls on host-held receivers.
@@ -473,6 +477,24 @@ priv fn class_chain(vm: Vm, cid: u32) -> str {
         cur = linked.super_id
     }
     out
+}
+
+/// Whether a static method the VM has a body for is one of arithmetic alone and its class's bytecode is loaded: that
+/// runs instead, so the site is remembered as any other and compiled code takes the callee in. A body answered by name
+/// is looked up at every call.
+/// @derived java/lang/Math, java/lang/Integer, java/lang/Long, java/lang/Float, java/lang/Double
+priv fn runs_own_code(vm: Vm, owner: str, mname: str, mkey: str) -> bool {
+    let pure = match owner {
+        "java/lang/Math" => mname == "max" || mname == "min" || mname == "floorDiv" || mname == "floorMod" || mname == "clamp" || mname == "signum"
+        "java/lang/Integer" | "java/lang/Long" => mname == "compare" || mname == "compareUnsigned" || mname == "rotateLeft" || mname == "rotateRight" || mname == "signum"
+            || mname == "highestOneBit" || mname == "lowestOneBit" || mname == "toUnsignedLong" || mname == "max" || mname == "min" || mname == "sum"
+        "java/lang/Float" | "java/lang/Double" => mname == "isNaN" || mname == "isInfinite" || mname == "isFinite" || mname == "compare" || mname == "max" || mname == "min"
+        _ => false
+    }
+    if !pure { return false }
+    let .Some(cid) = vm.state.class_map.lookup(owner) else { return false }
+    let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(mkey) else { return false }
+    vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx].has_code
 }
 
 /// The private method `owner` declares under `key`, if it declares one.

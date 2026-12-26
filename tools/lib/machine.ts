@@ -3,18 +3,18 @@
 // each with its fix, so a fresh VM, a bare container or a worker's worktree fails in seconds naming the cause instead of
 // an hour in (docs/HISTORY.md Stage 0, root cause 1: each tool used to discover the machine on its own, mid-run).
 import { existsSync, readFileSync, statfsSync, mkdirSync, readdirSync } from "node:fs";
-import { availableParallelism, hostname, release, totalmem } from "node:os";
+import { availableParallelism, homedir, hostname, release, totalmem } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
 import { BUN_VERSION, NotPinned, jdkPin, vanillaPin, packPin, vanillaUrl } from "./manifest.ts";
 
 export const ROOT = join(import.meta.dir, "..", "..");
 /** Shared download cache of every worktree (server jars, loaders, worlds, agents). */
-export const CACHE = process.env.MCHYPER_CACHE ?? join(process.env.HOME ?? "/tmp", ".mmt", "mc-hyper");
+export const CACHE = process.env.MCHYPER_CACHE ?? join(homedir(), ".mmt", "mc-hyper");
 /** JDKs live where mmt keeps them (~/Projects/modding-accelerator), so both tools share one download. */
-export const JDKS = join(process.env.HOME ?? "/tmp", ".mmt", "jdks");
+export const JDKS = join(homedir(), ".mmt", "jdks");
 /** Installed modpack servers (`pack:<name>`). */
-export const PACKS = join(process.env.HOME ?? "/tmp", ".mmt", "packs");
+export const PACKS = join(homedir(), ".mmt", "packs");
 /** Where result rows go: results/ in the checkout, or MCHYPER_RESULTS (CI and smoke runs keep theirs out of git). */
 export const RESULTS = process.env.MCHYPER_RESULTS ?? join(ROOT, "results");
 
@@ -49,7 +49,7 @@ export function machine(): Machine {
   const cgMax = Number(read(`/sys/fs/cgroup${ownCgroup()}/memory.max`).trim());
   const mem = Number.isFinite(cgMax) && cgMax > 0 ? Math.min(cgMax, totalmem()) : totalmem();
   cached = {
-    id: `${hostname()}-${createHash("sha1").update(mid || hostname()).digest("hex").slice(0, 8)}`,
+    id: `machine-${createHash("sha1").update(mid || hostname()).digest("hex").slice(0, 8)}`,
     host: hostname(), cpu, cores: availableParallelism(), memGb: +(mem / 2 ** 30).toFixed(1), kernel: release(),
     systemd: hasUserSystemd(), container: existsSync("/.dockerenv") || existsSync("/run/.containerenv") || /docker|containerd|kubepods/.test(read("/proc/1/cgroup")),
     bun: Bun.version, job: process.env.MCHYPER_JOB ?? process.env.COMPUTE_JOB_ID ?? null, place: process.env.COMPUTE_PLACE ?? null,
@@ -119,13 +119,13 @@ export function jdkReleaseOf(dir: string): string | undefined {
 
 /** The java binary of the pinned JDK release for `major` if this machine has it (mmt's layout, flat or nested). */
 export function findPinnedJdk(major: number): string | undefined {
-  const want = jdkPin(major).release;
+  const want = jdkPin(major).release, java = process.platform === "win32" ? "java.exe" : "java";
   if (!existsSync(JDKS)) return undefined;
   for (const d of readdirSync(JDKS)) {
     if (d.includes(".part-")) continue; // an install in progress (fetch.ts unpacks beside the target, then renames)
     const dir = join(JDKS, d);
     for (const home of [dir, ...(existsSync(dir) ? (() => { try { return readdirSync(dir).map((x) => join(dir, x)); } catch { return []; } })() : [])])
-      if (jdkReleaseOf(home) === want && existsSync(join(home, "bin", "java"))) return join(home, "bin", "java");
+      if (jdkReleaseOf(home) === want && existsSync(join(home, "bin", java))) return join(home, "bin", java);
   }
   return undefined;
 }
