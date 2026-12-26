@@ -628,11 +628,6 @@ public abstract class PlayerBase implements Player {
                 .deserialize(net.md_5.bungee.chat.ComponentSerializer.toString(parts));
     }
 
-    @SuppressWarnings("deprecation")
-    public void sendBlockChange(Location at, org.bukkit.Material material, byte data) {
-        sendBlockChange(at, org.bukkit.craftbukkit.block.data.CraftBlockData.fromData(
-                org.bukkit.craftbukkit.util.CraftMagicNumbers.getBlock(material, data)));
-    }
     public void playEffect(Location at, org.bukkit.Effect effect, int data) {
         Packets.send(this, new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(effect.getId(),
                 new net.minecraft.core.BlockPos(at.getBlockX(), at.getBlockY(), at.getBlockZ()), data, false));
