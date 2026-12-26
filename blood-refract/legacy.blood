@@ -376,6 +376,7 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
     } else if name == "block_change" {
         let state = d.num(root, "type")
         d.set_int(root, "type", t.block(state))
+        if state == 0 && d.find(root, "location") is .Some(at) { s.forget_late(d.num(at, "x"), d.num(at, "y"), d.num(at, "z")) }
         emit(t.client, mut s, true, "play", name, d, root)
         if d.find(root, "location") is .Some(at) { changed_look(t, mut s, mut d, d.num(at, "x"), d.num(at, "y"), d.num(at, "z"), state) }
     } else if name == "multi_block_change" {
@@ -418,7 +419,8 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         emit(t.client, mut s, true, "play", wire, d, root)
         if shuts {
             let frame = std.mem.replace(mut s.to_client, ahead)
-            s.late.push((CHEST_LID_TICKS, std.bytes.Bytes.into_vec(move frame)))
+            let cell: [i64; 3] = [d.num(root, "x") >> 3, d.num(root, "y") >> 3, d.num(root, "z") >> 3]
+            s.late.push((CHEST_LID_TICKS, std.bytes.Bytes.into_vec(move frame), cell))
         } else {
             let sent = std.mem.replace(mut s.to_client, ahead)
             s.to_client.push_bytes(sent.view_of())
