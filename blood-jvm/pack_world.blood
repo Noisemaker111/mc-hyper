@@ -18,6 +18,8 @@ const GAME_CONNECTION: str = "net/minecraft/class_2535"
 const SEND_PACKET: str = "method_36942"
 const SEND_PACKET_TYPE: str = "(Lnet/minecraft/class_2596;Lnet/minecraft/class_7648;Z)V"
 const OWN_CODE: str = "blood$$"
+/// `ServerLevel.addEntity`.
+const ADD_ENTITY: str = "method_14175"
 /// `LevelTicks`, where blocks and fluids ask to be ticked.
 const TICK_LIST: str = "net/minecraft/class_6757"
 /// Marks a fluid's number where a tick names a block's state.
@@ -54,8 +56,12 @@ pub struct PackWorld {
     pub touched: Vec<PackPlace>
     /// Entities put into a level, pinned until the program has taken them.
     pub spawned: Vec<(i32, u32)>
+    /// Entities the game's own code took into a level since the program last looked, pinned.
+    pub joined: Vec<(i32, u32)>
     /// While this names any, only packets of these classes are written: the program tells the client the rest itself.
     pub heard: Set<str>
+    /// Packets that do not leave, by class, whatever `heard` says.
+    pub muted: Set<str>
     /// The number of the first block state a mod added. The program runs the game's own blocks, so only later ones tick here.
     pub first_state: i32
     /// The chunks that run now, `y` 0.
@@ -66,7 +72,7 @@ pub struct PackWorld {
 }
 
 /// @derived none
-pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], heard: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
+pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], joined: [], heard: Set.new(), muted: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
 
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
@@ -260,7 +266,9 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     if owner == STRUCTURE_STATE || owner == PLAYER_LIST { return .Some(.None) }
     let this = jval_as_ref(args[0u64])?
     if owner == GAME_CONNECTION {
-        if vm.state.image.world.heard.is_empty() || vm.state.image.world.heard.contains(layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), jval_as_ref(args[1u64])?))) {
+        let world = vm.state.image.world
+        let kind = if world.heard.is_empty() && world.muted.is_empty() { "" } else { layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), jval_as_ref(args[1u64])?)) }
+        if (world.heard.is_empty() || world.heard.contains(kind)) && !world.muted.contains(kind) {
             let _sent = call_on(mut vm, this, "$OWN_CODE$SEND_PACKET", SEND_PACKET_TYPE, [args[1u64], args[2u64], args[3u64]], sp, base)?
         }
         return .Some(.None)
@@ -302,10 +310,20 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
         }
         return .Some(.Some(if name == "method_12123" { jval_int(if chunk == 0u32 { 0i32 } else { 1i32 }) } else { .Ref { id: chunk } }))
     }
-    if name == "method_14175" {
+    if name == ADD_ENTITY {
         let entity = jval_as_ref(args[1u64])?
-        vm.pin(entity)
         let dim = level_number(vm, this)?
+        let kind = layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), entity))
+        if kind != "net/minecraft/class_1542" && kind != "net/minecraft/class_1303" {
+            // Any but an item and an orb, which the program has its own of, lives here.
+            let added = call_on(mut vm, this, "$OWN_CODE$ADD_ENTITY", "(Lnet/minecraft/class_1297;)Z", [args[1u64]], sp, base)?
+            if jval_as_int(added)? != 0i32 {
+                vm.pin(entity)
+                vm.state.image.world.joined.push((dim, entity))
+            }
+            return .Some(.Some(added))
+        }
+        vm.pin(entity)
         vm.state.image.world.spawned.push((dim, entity))
         return .Some(.Some(jval_int(1i32)))
     }

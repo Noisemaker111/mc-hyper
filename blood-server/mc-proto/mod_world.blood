@@ -25,6 +25,8 @@ priv struct PackPlayer {
     told: Option<(f32, f32, bool, i32)> = .None
     /// What of it the Blood server has taken over last: their stacks, place and menu, by the layer's own objects.
     taken: Vec<u32> = []
+    /// The chunk whose surroundings it is shown.
+    around: Option<(i32, i32)> = .None
     /// Their things have changed since the mods last judged what they came to hold.
     unjudged: bool = true
 }
@@ -51,12 +53,13 @@ pub struct PackSide {
     players: Vec<PackPlayer> = []
     sets: Vec<PackSet> = []
     copies: Map<jvm.PackPlace, PackCopy> = Map.new()
+    /// The entities that live in the layer (`mod_entities.blood`), and those of them a command has killed.
+    pub entities: Vec<PackEntity> = []
+    pub killed: Vec<i32> = []
     /// A command is putting blocks.
     telling: bool = false
     /// The Blood server is taking over what the layer did.
     taking: bool = false
-    /// Kinds of entity a mod put in the world that the Blood server cannot take over, each said once.
-    refused: Set<str> = Set.new()
     /// The command list of the game and the mods, as the pack makes it for a player who is an operator and for one who is not.
     commands: Map<bool, Vec<u8>> = Map.new()
     time: PackTime = PackTime {}
@@ -222,6 +225,7 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     if !recipes.coded.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: ${recipes.coded.len()} recipes are of mods' own kinds and do not craft yet: ${std.text.join(recipes.coded, " ")}") }
     host.use_recipes(move recipes)
     host.pack.let_go()
+    pack_number_entities(mut host)?
     pack_event(mut host, "SERVER_STARTING", "onServerStarting", server)?
     let registries = host.pack.vm.view_of()[0u64].object_field(server, "field_25132")
     let files = host.pack.vm.view_of()[0u64].object_field(server, "field_24371")
@@ -375,7 +379,13 @@ priv fn pack_player_at(host: WorldHost, conn_id: u64) -> Option<u64> {
 
 /// @derived net/minecraft/world/entity/Entity.absMoveTo, setShiftKeyDown, net/minecraft/server/level/ServerPlayer.setGameMode
 priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let _moved = pack_call(mut host, player, "method_5641", "(DDDFF)V", [jvm.jval_double(conn.x), jvm.jval_double(conn.y), jvm.jval_double(conn.z), jvm.jval_float(conn.yaw), jvm.jval_float(conn.pitch)])?
+    // Who rides is where what carries them is, until the Blood server puts them elsewhere.
+    let stays: bool = conn.rides && (for p in host.pack.side.players.view_of() { if p.player == player { break p.x == conn.x && p.y == conn.y && p.z == conn.z } } else { false })
+    if conn.rides && !stays { let _off = pack_call(mut host, player, "method_5848", "()V", [])? }
+    if stays {
+        let _turned = pack_call(mut host, player, "method_36456", "(F)V", [jvm.jval_float(conn.yaw)])?
+        let _raised = pack_call(mut host, player, "method_36457", "(F)V", [jvm.jval_float(conn.pitch)])?
+    } else { let _moved = pack_call(mut host, player, "method_5641", "(DDDFF)V", [jvm.jval_double(conn.x), jvm.jval_double(conn.y), jvm.jval_double(conn.z), jvm.jval_float(conn.yaw), jvm.jval_float(conn.pitch)])? }
     let _sneaks = pack_call(mut host, player, "method_5660", "(Z)V", [.Int { v: if conn.sneaking { 1i32 } else { 0i32 } }])?
     let mode = host.pack.static_call("net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
     let _plays = pack_call(mut host, player, "method_7336", "(Lnet/minecraft/class_1934;)Z", [mode])?
@@ -391,6 +401,11 @@ priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.
     let told: (f32, f32, bool, i32) = (conn.yaw, conn.pitch, conn.sneaking, conn.game_mode)
     let p = host.pack.side.players.view_of()
     let stays: bool = p[at].told == .Some(told) && p[at].x == conn.x && p[at].y == conn.y && p[at].z == conn.z
+    let around = (mc_world.floor_div_16(floor_f64_i32(conn.x)), mc_world.floor_div_16(floor_f64_i32(conn.z)))
+    if host.pack.side.players[at].around != .Some(around) {
+        pack_look_around(conn, player, mut host)?
+        host.pack.side.players[at].around = .Some(around)
+    }
     if !stays { pack_sync_place(conn, player, mut host)? }
     host.pack.side.players[at].told = .Some(told)
     // A window of the Blood server's own has taken the place of a mod's.
@@ -505,6 +520,7 @@ priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs 
     for p in shown.view_of() { tiles.push(p) }
     let looks: u64 = once(tiles.view_of()).len()
     for p in touched.view_of() { tiles.push(p) }
+    pack_note_entities(mut host)?
     let all = once(tiles.view_of())
     for i in 0u64..all.len() { pack_take_tile(mut slots, all[i], i < looks, mut host)? }
     for (dim, entity) in spawned.view_of() {
@@ -624,7 +640,6 @@ priv fn pack_take_entity(dim: u8, entity: u32, mut host: WorldHost) needs { std.
         drop_orb(mut host.mech, mut host.mobs.next_entity_id, dim, x, y, z, host.pack.vm.view_of()[0u64].number_of(entity, "field_6159"))
         return
     }
-    if host.pack.side.refused.insert(name.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod put $name in the world, which the Blood server cannot take over yet") }
 }
 
 /// Takes over what the layer did to one player: their things, where they are and the window they have open.
@@ -655,13 +670,20 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
         }
         if p != raw.len() { fail .Stopped { why: "an inventory with data the Blood server does not hold" } }
     }
+    let rides: bool = host.pack.vm.view_of()[0u64].object_field(player, "field_6034") != 0u32
     let (x, y, z): (f64, f64, f64) = (pack_double(mut host, player, "method_23317")?, pack_double(mut host, player, "method_23318")?, pack_double(mut host, player, "method_23321")?)
     if x != host.pack.side.players[at].x || y != host.pack.side.players[at].y || z != host.pack.side.players[at].z {
         host.pack.side.players[at].x = x
         host.pack.side.players[at].y = y
         host.pack.side.players[at].z = z
-        teleport_player_slot(mut slots, idx, x, y, z, mut host)
+        // On the way with what carries them the client needs no telling.
+        if rides && slots[idx].conn.rides {
+            slots[idx].conn.x = x
+            slots[idx].conn.y = y
+            slots[idx].conn.z = z
+        } else { teleport_player_slot(mut slots, idx, x, y, z, mut host) }
     }
+    slots[idx].conn.rides = rides
     host.pack.side.players[at].taken = pack_player_marks(host, player)
     let menu = host.pack.vm.view_of()[0u64].object_field(player, "field_7512")
     let own = host.pack.vm.view_of()[0u64].object_field(player, "field_7498")
@@ -679,7 +701,7 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
 /// @derived net/minecraft/world/entity/player/Inventory
 priv fn pack_player_marks(host: WorldHost, player: u32) -> Vec<u32> {
     let vm = host.pack.vm.view_of()
-    let out: Vec<u32> = [vm[0u64].object_field(player, "field_22467"), vm[0u64].object_field(player, "field_7512")]
+    let out: Vec<u32> = [vm[0u64].object_field(player, "field_22467"), vm[0u64].object_field(player, "field_7512"), vm[0u64].object_field(player, "field_6034")]
     let inventory = vm[0u64].object_field(player, "field_7514")
     for list in ["field_7547", "field_7548", "field_7544"] {
         let held = vm[0u64].object_field(vm[0u64].object_field(inventory, list), "field_11115")
