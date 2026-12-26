@@ -58,6 +58,9 @@ public abstract class BlockBase implements Block {
     public void setBlockData(BlockData data) { set(Blocks.state(data)); }
     public void setBlockData(BlockData data, boolean physics) { setBlockData(data); }
 
+    private long light() { return Bridge.ask(Bridge.WORLD, 18, world.dim, x, y, z); }
+    public byte getLightFromBlocks() { return (byte) light(); }
+    public byte getLightFromSky() { return (byte) (light() >>> 8); }
     public Block getRelative(int dx, int dy, int dz) { return world.getBlockAt(x + dx, y + dy, z + dz); }
     public Block getRelative(BlockFace face) { return getRelative(face.getModX(), face.getModY(), face.getModZ()); }
     public Block getRelative(BlockFace face, int distance) {
