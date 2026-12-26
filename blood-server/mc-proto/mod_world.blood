@@ -60,6 +60,9 @@ pub struct PackSide {
     /// they were when the mods last saved.
     pub held: Set<str> = Set.new()
     pub kept: Vec<KeptEntity> = []
+    /// The block entities clients have yet to be told of, and those changed since their chunk had them.
+    pub shown: Vec<jvm.PackPlace> = []
+    pub stale: Vec<jvm.PackPlace> = []
     /// A command is putting blocks.
     telling: bool = false
     /// The Blood server is taking over what the layer did.
@@ -519,14 +522,12 @@ priv fn pack_take_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs 
         }
     }
     pack_take_ticks(mut host)
-    let tiles: Vec<jvm.PackPlace> = []
-    for p in changed.view_of() { tiles.push(p) }
-    for p in shown.view_of() { tiles.push(p) }
-    let looks: u64 = once(tiles.view_of()).len()
-    for p in touched.view_of() { tiles.push(p) }
+    for p in changed.view_of() { host.pack.side.shown.push(p) }
+    for p in shown.view_of() { host.pack.side.shown.push(p) }
+    for p in changed.view_of() { host.pack.side.stale.push(p) }
+    for p in shown.view_of() { host.pack.side.stale.push(p) }
+    for p in touched.view_of() { host.pack.side.stale.push(p) }
     pack_note_entities(mut host)?
-    let all = once(tiles.view_of())
-    for i in 0u64..all.len() { pack_take_tile(mut slots, all[i], i < looks, mut host)? }
     for (dim, entity) in spawned.view_of() {
         let taken = try pack_take_entity(dim.to_i64().to_u64().to_u8(), entity, mut host)
         host.pack.vm[0u64].unpin(entity)
@@ -550,14 +551,48 @@ pub fn pack_read_tag(mut host: WorldHost, tag: u32) -> anvil.NbtCompound needs {
     root.value.clone()
 }
 
-/// A mod's block entity: kept in the chunk as the mod saves it, and shown to who stands near.
+/// Tells clients of the mods' block entities that changed, each once a tick and right after its block.
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntity
-priv fn pack_take_tile(mut slots: Vec<SessionSlot>, p: jvm.PackPlace, looks: bool, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    let level: u32 = host.pack.side.levels[p.dim.to_i64().to_u64()]
+pub fn pack_show_tiles(slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for p in once(std.mem.replace(mut host.pack.side.shown, []).view_of()).view_of() {
+        let dim: u8 = p.dim.to_i64().to_u64().to_u8()
+        let pos = mc_world.BlockPos { x: p.x, y: p.y, z: p.z }
+        // A chest or a sign is the Blood server's own.
+        if block_entity_kind_for_state(peek(host, dim, pos)).is_some() { continue }
+        let tile = pack_object(mut host, host.pack.side.levels[dim.to_u64()], "method_8321", TILE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
+        if tile == 0u32 { continue }
+        let packet = host.pack.hold(pack_object(mut host, tile, "method_38235", "()Lnet/minecraft/class_2596;", [])?)
+        if packet != 0u32 { pack_send_near(slots, dim, pos, packet, mut host)? }
+    }
+}
+
+/// Keeps the mods' block entities that changed in their chunks. Some mark what clients have yet to hear in what they save, so
+/// one still to be told of waits until it has been, unless `all` are wanted.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
+pub fn pack_keep_tiles(all: bool, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let wait: Set<jvm.PackPlace> = Set.new()
+    if !all { for p in host.pack.side.shown.view_of() { let _new = wait.insert(p) } }
+    for p in once(std.mem.replace(mut host.pack.side.stale, []).view_of()).view_of() {
+        if wait.contains(p) { host.pack.side.stale.push(p) } else { pack_keep_tile(p, mut host)? }
+    }
+}
+
+/// What the chunks hold of mods' blocks is about to be read or saved.
+///
+/// @derived net/minecraft/server/commands/data/BlockDataAccessor.getData
+pub fn pack_ready_tiles(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.pack.side.stale.is_empty() { return }
+    if (try pack_keep_tiles(true, mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block entity could not be read: $why") }
+    host.pack.let_go()
+}
+
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
+priv fn pack_keep_tile(p: jvm.PackPlace, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let dim: u8 = p.dim.to_i64().to_u64().to_u8()
     let pos = mc_world.BlockPos { x: p.x, y: p.y, z: p.z }
-    let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
+    let tile = pack_object(mut host, host.pack.side.levels[dim.to_u64()], "method_8321", TILE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
     let record: Option<anvil.NbtCompound> = .None
     if tile != 0u32 {
         let _held = host.pack.hold(tile)
@@ -568,10 +603,6 @@ priv fn pack_take_tile(mut slots: Vec<SessionSlot>, p: jvm.PackPlace, looks: boo
         // A chest or a sign is the Blood server's own.
         if block_entity_kind_from_id_str(mc_world.compound_str_or(saved, "id", "")).is_some() { return }
         record = .Some(move saved)
-        if looks {
-            let packet = host.pack.hold(pack_object(mut host, tile, "method_38235", "()Lnet/minecraft/class_2596;", [])?)
-            if packet != 0u32 { pack_send_near(slots, dim, pos, packet, mut host)? }
-        }
     }
     host.swap_dim(dim)
     keep_pack_tile(mut host, pos, record)
@@ -1011,6 +1042,7 @@ priv fn pack_save_data(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, 
 /// @derived net/minecraft/world/level/storage/DimensionDataStorage.save
 pub fn pack_save(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if host.pack.side.levels.is_empty() || host.world_read_only { return }
+    pack_ready_tiles(mut host)
     if (try pack_keep_entities(mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: the mods' entities could not be saved: $why") }
     host.pack.let_go()
     if (try pack_save_data(mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: the mods could not save what they keep: $why") }
