@@ -244,24 +244,24 @@ const MODULES: Module[] = [
   { name: "farm", w: 6, d: 6, ask: [[0, 0, 0]], build: (p) => [`fill ${p(0, -1, 0)} ${p(5, -1, 5)} minecraft:farmland[moisture=7]`, `fill ${p(0, 0, 0)} ${p(5, 0, 5)} minecraft:wheat`, `setblock ${p(2, -1, 2)} minecraft:water`, `setblock ${p(0, 0, 0)} minecraft:beehive{honey_level:0}`] },
 ];
 
-/** A late-game base: 24 copies of every module above in 169 loaded chunks, some 1,300 working machines, hoppers and clocks, with the player flying over it. */
+/** A late-game base: 12 copies of every module above in 72 loaded chunks, some 650 working machines, hoppers and clocks, with the player flying over it. */
 function machines([bot]: Bot[], step: number): "stop" | void {
   const command = say(bot), Y = 200, PER = 90;
   const all: string[] = [], asks: string[] = [];
-  for (let col = 0; col < 12; col++) for (const from of [-92, 4]) {
-    let z = from;
+  for (let col = 0; col < 12; col++) {
+    let z = 4;
     for (const m of MODULES) {
       const x = -92 + col * 15, z0 = z, p = (a: number, b: number, c: number) => `${x + a} ${Y + b} ${z0 + c}`;
       all.push(...m.build(p));
-      if (from === 4 && (col === 0 || col === 6)) asks.push(...m.ask.map(([a, b, c]) => `data get block ${p(a, b, c)}`));
+      if (col === 0 || col === 6) asks.push(...m.ask.map(([a, b, c]) => `data get block ${p(a, b, c)}`));
       z += m.d + 2;
     }
   }
-  const BUILT = 30 + Math.ceil(all.length / PER), WORK = 220, ASK = BUILT + WORK;
-  if (step === 0) { bot.send("abilities", new Writer().u8(2)); command(`tp @s 0.5 ${Y + 12} 0.5`); for (const c of ["gamerule doMobSpawning false", "gamerule commandModificationBlockLimit 200000", "forceload add -96 -96 96 96"]) command(c); }
+  const BUILT = 30 + Math.ceil(all.length / PER), WORK = 130, ASK = BUILT + WORK;
+  if (step === 0) { bot.send("abilities", new Writer().u8(2)); command(`tp @s 0.5 ${Y + 12} 48.5`); for (const c of ["gamerule doMobSpawning false", "gamerule commandModificationBlockLimit 200000", "forceload add -96 0 96 95"]) command(c); }
   if (step === 12) bot.send("abilities", new Writer().u8(2));
   if (step >= 30 && step < BUILT) for (const c of all.slice((step - 30) * PER, (step - 29) * PER)) command(c);
-  if (step >= BUILT && step < ASK) { const a = (step - BUILT) / 35; bot.moveTo(70 * Math.sin(a), Y + 12, 60 * Math.sin(a * 1.6), 180); }
+  if (step >= BUILT && step < ASK) { const a = (step - BUILT) / 35; bot.moveTo(70 * Math.sin(a), Y + 12, 48 + 36 * Math.sin(a * 1.6), 180); }
   // What came of it: the answers are part of the outcome.
   if (step >= ASK && (step - ASK) * 10 < asks.length) for (const c of asks.slice((step - ASK) * 10, (step - ASK) * 10 + 10)) command(c);
   if (step === ASK + Math.ceil(asks.length / 10) + 5) return "stop";
@@ -334,6 +334,8 @@ function apart(bots: Bot[], step: number): "stop" | void {
   if (step === MEET + 35) return "stop";
 }
 
+/** A session about machines or creatures has no use for the minute that 218 mods' terrain takes; `apart` is the one about land. */
+const FLAT = { "level-type": "minecraft:flat", "generate-structures": false };
 const EVERYTHING: Work[] = ["terrain", "biomes", "lighting", "packet-and-chunk-compression", "packet-and-chunk-decompression", "who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search", "surroundings", "spawning-and-random-ticks"];
 export const SESSIONS: Record<string, Session> = {
   journey: { what: "one player builds, flies over new land, comes back and enters the Nether", players: 1, paired: true, blood: EVERYTHING, script: journey },
@@ -341,7 +343,7 @@ export const SESSIONS: Record<string, Session> = {
   crowd: { what: "six players among 480 creatures in a village: hunting, fleeing, working, and a save in the middle", players: 6, blood: ["who-sees-whom", "packets-in-batches", "movement", "block-collision", "entity-search", "path-search"], script: crowd },
   base: { what: "a base at work: powered machines, furnaces, shafts, pipes, item storage, hoppers and redstone", players: 1, blood: ["entity-search", "packets-in-batches", "packet-and-chunk-compression"], script: base },
   rough: { what: "creatures in water, lava, cobweb and boats, on ice and slime, with the ground changing under them", players: 1, blood: ["movement", "block-collision", "path-search", "surroundings"], script: rough },
-  machines: { what: "a late-game base on 218 mods: 24 copies of 14 machine set-ups working in 169 loaded chunks", players: 1, pack: "large", blood: [], script: machines },
-  farm: { what: "a mob farm on 218 mods: ten spawner rooms, water, two players' swords, hoppers that take the loot", players: 2, pack: "large", blood: [], script: farm },
+  machines: { what: "a late-game base on 218 mods: 12 copies of 14 machine set-ups working in 72 loaded chunks", players: 1, pack: "large", properties: FLAT, blood: ["entity-search", "packet-and-chunk-compression"], script: machines },
+  farm: { what: "a mob farm on 218 mods: ten spawner rooms, water, two players' swords, hoppers that take the loot", players: 2, pack: "large", properties: FLAT, blood: [], script: farm },
   apart: { what: "four players on 218 mods exploring new land 3,000 blocks from each other", players: 4, pack: "large", blood: [], script: apart },
 };

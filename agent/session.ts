@@ -278,7 +278,7 @@ async function run(side: string, name: string, dropin: string | undefined, input
     "-Dneoforge.readTimeout=3600", // it counts real seconds: a player who stands still through a slow stretch would be dropped
     // 218 mods: of a start's CPU, 32 s went to a symbol table that starts far too small for that many classes, and 16 s to collections that mods ask for
     // by hand or that class metadata sets off. (The light compiler alone, C1, starts cheaper but plays at under half the speed.)
-    ...(s.pack === "large" ? ["-XX:+UseSerialGC", "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=2097152", "-XX:+DisableExplicitGC", "-XX:MetaspaceSize=1500m"] : []),
+    ...(s.pack === "large" ? ["-XX:+UseParallelGC", "-XX:ParallelGCThreads=4", "-Xmn3g", "-XX:+UnlockExperimentalVMOptions", "-XX:SymbolTableSize=2097152", "-XX:+DisableExplicitGC", "-XX:MetaspaceSize=1500m"] : []),
     ...(process.env.MCHYPER_SESSION_JAVA ?? "").split(" ").filter(Boolean).map((x) => x.replace("SIDE", side)), // a profiler, say
     ...(dropin ? [`-javaagent:${h.agent}=watch`, `-javaagent:${dropin}=out=${join(dir, "mc-hyper")}${process.env.MCHYPER_SESSION_OPTIONS ? "," + process.env.MCHYPER_SESSION_OPTIONS : ""}`] : []), `-javaagent:${h.agent}`,
     `@libraries/net/neoforged/neoforge/${pack().neoforge}/unix_args.txt`, "nogui",
@@ -519,14 +519,17 @@ if (cmd === "record") {
   process.env.MCHYPER_SESSION_JAVA = `${process.env.MCHYPER_SESSION_JAVA ?? ""} -Dsession.trace=${upTo}`;
   await alone();
   const { input: _, ...r } = await run(side, name, undefined, [...load(name).filter(([t]) => t < upTo), [upTo, []]]);
-  const kept = (which: string) => join(RUNS, `${which}-${name}`, "result.json"), draws = (which: string) => readFileSync(join(RUNS, `${which}-${name}`, "draws.log"), "utf8").split("\n");
+  const kept = (which: string) => join(RUNS, `${which}-${name}`, "result.json"), log = (which: string, what: string) => readFileSync(join(RUNS, `${which}-${name}`, what), "utf8").split("\n");
   writeFileSync(kept(side), JSON.stringify(r));
   const other = side === "one" ? "two" : "one";
   if (!existsSync(kept(other))) console.log(`now: part ${name} ${other}`);
   else {
-    const x = draws("one"), y = draws("two"), at = x.findIndex((l, i) => l !== y[i]);
     console.log(differences(JSON.parse(readFileSync(kept("one"), "utf8")), JSON.parse(readFileSync(kept("two"), "utf8"))).join("\n") || "the same");
-    console.log(at < 0 ? `the same ${x.length} draws` : `draws part at line ${at} of ${x.length} and ${y.length}\n${x.slice(Math.max(0, at - 2), at + 3).join("\n")}\n--\n${y.slice(at, at + 3).join("\n")}`);
+    for (const what of ["draws.log", "tasks.log"]) {
+      const x = log("one", what), y = log("two", what), at = x.findIndex((l, i) => l !== y[i]);
+      console.log(at < 0 ? `${what}: the same ${x.length} lines` : `${what} parts at line ${at + 1} of ${x.length} and ${y.length}\n${x.slice(Math.max(0, at - 2), at + 3).join("\n")}\n--\n${y.slice(at, at + 3).join("\n")}`);
+    }
+    console.log("outside.log in each folder names the threads that gave the game work");
   }
 } else if (cmd === "score") {
   const json = process.argv.includes("--json"), key = scoreKey(), wanted = named.length ? named : Object.keys(SESSIONS), began = performance.now();

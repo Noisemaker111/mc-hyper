@@ -32,6 +32,17 @@ public final class SessionCore {
         return n ^ (n >>> 31);
     }
 
+    private static final jdk.internal.misc.Unsafe U = jdk.internal.misc.Unsafe.getUnsafe();
+    private static final long LOCAL = U.objectFieldOffset(Thread.class, "threadLocalRandomSeed");
+    private static long locals;
+
+    /** ThreadLocalRandom.current() for the game and its mods. Libraries draw from the same generator as buffers and locks happen to need it, so each asking starts from a seed of the session's own. */
+    public static ThreadLocalRandom local() {
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        if (main != null && Thread.currentThread() == main) U.putLong(main, LOCAL, ++locals * 0x9e3779b97f4a7c15L ^ 0x1234_5678_9ABCL);
+        return r;
+    }
+
     /** A random UUID during the session, or null for the JDK's own. */
     public static UUID uuid() {
         if (main == null) return null;
@@ -54,10 +65,13 @@ public final class SessionCore {
     /** NeoForge's mod loader: one thread, so never a mod inside another's loading. */
     public static Executor wrapAsync(Executor real) { return new Common(real); }
 
+    /** In the session, what a thread of its own sends on (a download that failed, say) comes at a random moment: it stays off the game's queue. */
+    private static boolean foreign() { return link != null && Thread.currentThread() != main; }
+
     private static final class Common implements Executor {
         final Executor real;
         Common(Executor real) { this.real = real; }
-        @Override public void execute(Runnable r) { if (main == null) real.execute(r); else QUEUE.add(new Loading(Objects.requireNonNull(r))); }
+        @Override public void execute(Runnable r) { if (main == null || foreign()) real.execute(r); else { outside(r); QUEUE.add(new Loading(Objects.requireNonNull(r))); } }
     }
 
     private static boolean loading;
@@ -76,7 +90,7 @@ public final class SessionCore {
     private static final class Pool extends AbstractExecutorService {
         final ExecutorService real;
         Pool(ExecutorService real) { this.real = real; }
-        @Override public void execute(Runnable r) { if (main == null) real.execute(r); else QUEUE.add(Objects.requireNonNull(r)); }
+        @Override public void execute(Runnable r) { if (main == null || foreign()) real.execute(r); else { outside(r); QUEUE.add(Objects.requireNonNull(r)); } }
         @Override public void shutdown() { drain(); real.shutdown(); }
         @Override public List<Runnable> shutdownNow() { drain(); return real.shutdownNow(); }
         @Override public boolean isShutdown() { return real.isShutdown(); }
@@ -88,6 +102,7 @@ public final class SessionCore {
 
     private static void run(Runnable r) {
         depth++;
+        if (TRACE > 0) task(r);
         try { r.run(); } catch (Throwable t) { note("background task failed: " + t); t.printStackTrace(); } finally { depth--; }
     }
 
@@ -115,8 +130,10 @@ public final class SessionCore {
 
     /** Waiting for a result, not for a lock. */
     private static boolean awaits(Object blocker) {
+        // A fork-join task computes on a pool of its mod's own (FastSuite's recipe searches) and needs nothing from the queue: how much of the queue ran meanwhile would be up to the machine.
+        if (blocker == null && java.util.concurrent.locks.LockSupport.getBlocker(main) instanceof ForkJoinTask<?> t) blocker = t;
         String c = blocker == null ? "nothing" : blocker.getClass().getName();
-        boolean result = !c.contains("ReentrantLock") && !c.contains("ReentrantReadWriteLock") && !c.contains("StampedLock");
+        boolean result = !(blocker instanceof ForkJoinTask && !(blocker instanceof ForkJoinPool.ManagedBlocker)) && !c.contains("ReentrantLock") && !c.contains("ReentrantReadWriteLock") && !c.contains("StampedLock");
         if (WAITS.add(c)) note("the server thread waits on " + c + (result ? " (runs queued work)" : " (a real wait)"));
         return result;
     }
@@ -208,6 +225,8 @@ public final class SessionCore {
             link.setTcpNoDelay(true);
             in = new BufferedReader(new InputStreamReader(link.getInputStream(), StandardCharsets.US_ASCII));
             out = link.getOutputStream();
+            // ThreadLocalRandom adds its thread's number at every draw, and how many threads came before this one is up to the launch.
+            U.putLong(Thread.currentThread(), U.objectFieldOffset(Thread.class, "tid"), 1L << 20);
             alone();
         } catch (Exception e) { throw new IllegalStateException("session: cannot start", e); }
         note("began on " + main.getName());
@@ -219,6 +238,7 @@ public final class SessionCore {
     /** Before every tick: everything written so far reaches the driver, and everything it answers is decoded, before the tick runs. */
     public static void boundary(Object server) {
         SessionCore.server = server;
+        if (tick == 0) locals = 0; // loading mods asks for it a different number of times from launch to launch
         still = true;
         try {
             long spent = timing ? cpu.getAsLong() - released : 0;
@@ -245,7 +265,7 @@ public final class SessionCore {
                 if (p.length > 2) while (open(server)) java.util.concurrent.locks.LockSupport.parkNanos(20_000L); // the player just left
             }
             tick++;
-            if (draws != null && tick <= TRACE) draws.flush();
+            if (TRACE > 0) for (PrintWriter w : new PrintWriter[]{draws, tasks}) if (w != null) w.flush();
             if (timing) released = cpu.getAsLong();
         } catch (Exception e) {
             e.printStackTrace();
@@ -311,6 +331,24 @@ public final class SessionCore {
     private static void line(String s) {
         try { if (draws == null) draws = new PrintWriter(new BufferedWriter(new FileWriter("draws.log"), 1 << 20)); } catch (IOException e) { throw new UncheckedIOException(e); }
         draws.println(tick + " " + s + StackWalker.getInstance().walk(f -> f.map(x -> x.getClassName() + "." + x.getMethodName()).filter(x -> !x.startsWith("java.util.Session") && !x.contains("RandomSource")).limit(7).reduce("", (a, b) -> a + " < " + b)));
+    }
+
+    private static PrintWriter outs, tasks;
+
+    /** What a thread of its own gives the game to do, in outside.log: the usual reason why two runs part. */
+    static synchronized void outside(Runnable r) {
+        if (TRACE == 0 || Thread.currentThread() == main) return;
+        try { if (outs == null) outs = new PrintWriter(new FileWriter("outside.log"), true); } catch (IOException e) { throw new UncheckedIOException(e); }
+        outs.println(tick + " " + Thread.currentThread().getName() + " | " + r.getClass().getName() + StackWalker.getInstance().walk(f -> f.map(x -> x.getClassName() + "." + x.getMethodName()).filter(x -> !x.startsWith("java.")).limit(6).reduce("", (x, y) -> x + " < " + y)));
+    }
+    public static void told(Object r) { if (main != null) outside((Runnable) r); }
+
+    /** Every piece of background work, in the order it ran, in tasks.log. */
+    private static void task(Runnable r) {
+        try { if (tasks == null) tasks = new PrintWriter(new BufferedWriter(new FileWriter("tasks.log"), 1 << 16)); } catch (IOException e) { throw new UncheckedIOException(e); }
+        String n = r.getClass().getName();
+        int lambda = n.indexOf("Lambda");
+        tasks.println(tick + " " + (endOfTick ? "idle " : "busy ") + depth + " " + clock / 1000 + " " + (lambda >= 0 ? n.substring(0, lambda) : n.startsWith("java.") ? n : n + " " + r.toString().replaceAll("@[0-9a-f]+", "")));
     }
 
     /** What the running game draws. Making land, a background task, draws millions of times from seeds of its own and repeats. */

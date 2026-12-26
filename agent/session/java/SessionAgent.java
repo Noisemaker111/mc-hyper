@@ -41,9 +41,9 @@ public final class SessionAgent implements ClassFileTransformer {
         {MC + "network/PacketEncoder", "encode(Lio/netty/channel/ChannelHandlerContext;Lnet/minecraft/network/protocol/Packet;Lio/netty/buffer/ByteBuf;)V", null, "sent"},
         {MC + "network/PacketDecoder", "decode(", null, "received"},
     };
-    /** Only for `session.ts part`: every draw from the game's own generators, and who asked. */
-    static final String[] DRAWS = {MC + "world/level/levelgen/LegacyRandomSource", "next(I)I", "drawn", null};
-    static final String[][] ALL = Integer.getInteger("session.trace", 0) > 0 ? append(HOOKS, DRAWS) : HOOKS;
+    /** Only for `session.ts part`: every draw from the game's own generators and who asked, and what other threads post to the game. */
+    static final String[] DRAWS = {MC + "world/level/levelgen/LegacyRandomSource", "next(I)I", "drawn", null}, POSTS = {MC + "util/thread/BlockableEventLoop", "tell(", "told", null};
+    static final String[][] ALL = Integer.getInteger("session.trace", 0) > 0 ? append(append(HOOKS, DRAWS), POSTS) : HOOKS;
     static String[][] append(String[][] all, String[] one) { String[][] r = Arrays.copyOf(all, all.length + 1); r[all.length] = one; return r; }
     static final Set<String> todo = Collections.synchronizedSet(new TreeSet<>());
 
@@ -128,6 +128,12 @@ public final class SessionAgent implements ClassFileTransformer {
     /** These time real waits (sockets, log files), so they keep the real clock. */
     static final String[] REAL_CLOCK = {"io/netty/", "org/apache/", "com/google/", "com/electronwill/", "it/unimi/"};
 
+    /** Mods' own thread pools that read or change the game (of the 40 the 218 mods make, the rest are screens, downloads and files): their work queues with the game's own. */
+    static final Set<String> OWN_POOLS = Set.of(
+        "org/cyclops/integrateddynamics/core/network/IngredientObserver", "org/cyclops/cyclopscore/ingredient/collection/IngredientMapMultiClassified", "org/cyclops/cyclopscore/ingredient/collection/IngredientCollectionMultiClassified",
+        "appeng/me/service/CraftingService", "net/mehvahdjukaar/supplementaries/common/block/tiles/BlockGeneratorBlockTile", "com/telepathicgrunt/the_bumblezone/utils/ThreadExecutor",
+        "com/finndog/moogs_structures/utils/AsyncLocator", "com/github/jarva/arsadditions/server/util/AsyncLocator", "com/telepathicgrunt/repurposedstructures/utils/AsyncLocator");
+
     /** Repeatable identity hashes and clocks: classes that would inherit Object.hashCode count their objects, and System.identityHashCode asks them. */
     static final class Hashed extends ClassVisitor {
         static final String HASH = "java/util/SessionHash", COUNTED = HASH + "$Counted", FIELD = "session$hash";
@@ -161,8 +167,13 @@ public final class SessionAgent implements ClassFileTransformer {
                         o = CORE;
                         n = n.equals("nanoTime") ? "wallNanos" : "wallMillis";
                     }
+                    else if (o.equals("java/util/concurrent/ThreadLocalRandom") && !library && n.equals("current")) { changed = true; o = CORE; n = "local"; }
                     else if (root && op == Opcodes.INVOKESPECIAL && o.equals("java/lang/Object") && n.equals("hashCode")) { op = Opcodes.INVOKEVIRTUAL; o = owner; n = FIELD; }
                     super.visitMethodInsn(op, o, n, d, itf);
+                    if (o.equals("java/util/concurrent/Executors") && d.endsWith(")Ljava/util/concurrent/ExecutorService;") && OWN_POOLS.contains(owner)) {
+                        changed = true;
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, CORE, "wrap", "(Ljava/util/concurrent/ExecutorService;)Ljava/util/concurrent/ExecutorService;", false);
+                    }
                 }
             };
         }
@@ -233,6 +244,7 @@ public final class SessionAgent implements ClassFileTransformer {
             switch (in) {
                 case "load": case "begin": core(in, "()V"); break;
                 case "boundary": loadThis(); core("boundary", "(Ljava/lang/Object;)V"); break;
+                case "told": loadArg(0); core("told", "(Ljava/lang/Object;)V"); break;
                 case "drawn": loadThis(); core("drawn", "(Ljava/lang/Object;)V"); break;
                 case "wait": push(true); core("waiting", "(Z)V"); break;
                 case "end": core("end", "()V"); break;
