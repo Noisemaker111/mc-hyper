@@ -234,7 +234,7 @@ priv fn jit_target(code: [u8], pc: u64, offset: i32) -> u64 {
     if t < 0i64 || t.to_u64() >= code.len() { code.len() } else { t.to_u64() }
 }
 
-/// `tableswitch` and `lookupswitch` as a chain of comparisons; large or backward ones stay interpreted.
+/// `tableswitch` and `lookupswitch` as a chain of comparisons; backward ones stay interpreted.
 /// @derived JVMS §6.5 instructions; Intel SDM vol. 2
 priv fn jit_switch(mut out: Vec<u8>, code: [u8], pc: u64, mut fixes: Vec<JitFix>) -> bool {
     let base = (pc + 4u64) / 4u64 * 4u64
@@ -245,7 +245,7 @@ priv fn jit_switch(mut out: Vec<u8>, code: [u8], pc: u64, mut fixes: Vec<JitFix>
     } else {
         read_be_i32(code, base + 4u64).to_u64()
     }
-    if count > 96u64 { return false }
+    if count > JIT_CASES { return false }
     let fallback = jit_target(code, pc, read_be_i32(code, base))
     if fallback <= pc || fallback >= code.len() { return false }
     for i in 0u64..count {
@@ -255,15 +255,30 @@ priv fn jit_switch(mut out: Vec<u8>, code: [u8], pc: u64, mut fixes: Vec<JitFix>
     }
     bump(mut out, -1i32)
     load32(mut out, RAX, TOP, 8i32)
-    for i in 0u64..count {
-        let at = if table { base + 12u64 + i * 4u64 } else { base + 12u64 + i * 8u64 }
-        let key = if table { std.i32.wrapping_add(low, i.to_i32()) } else { read_be_i32(code, at - 4u64) }
+    jit_cases(mut out, code, pc, 0u64, count, fallback, mut fixes)
+    true
+}
+
+/// Cases `from..to` of the switch at `pc` on the value in `eax`.
+/// @derived JVMS §6.5.tableswitch; Intel SDM vol. 2 (CMP, Jcc)
+priv fn jit_cases(mut out: Vec<u8>, code: [u8], pc: u64, from: u64, to: u64, fallback: u64, mut fixes: Vec<JitFix>) {
+    if to - from > JIT_CASE_RUN {
+        let mid = (from + to) / 2u64
+        out.push(0x3du8) // cmp eax, key
+        emit_u32(mut out, std.i32.cast_unsigned(jit_case(code, pc, mid).0))
+        let below = jcc_fwd(mut out, CC_L)
+        jit_cases(mut out, code, pc, mid, to, fallback, mut fixes)
+        patch_rel(mut out, below, out.len())
+        jit_cases(mut out, code, pc, from, mid, fallback, mut fixes)
+        return
+    }
+    for i in from..to {
+        let (key, at) = jit_case(code, pc, i)
         out.push(0x3du8) // cmp eax, key
         emit_u32(mut out, std.i32.cast_unsigned(key))
         fixes.push(JitFix { at: jcc_fwd(mut out, CC_E), target: jit_target(code, pc, read_be_i32(code, at)) })
     }
     fixes.push(JitFix { at: jmp_fwd(mut out), target: fallback })
-    true
 }
 
 /// Loads, stores, constants and stack shuffles. False when the interpreter must run it.
