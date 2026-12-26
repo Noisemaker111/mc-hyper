@@ -70,6 +70,8 @@ const itemTable = (i: number) => [...items[i].values()].flatMap((it: any) => {
   if (!kinds.some(([damage]) => damage === 0)) kinds.unshift([0, spoken]);
   const own = PLAIN_KEY[it.name]?.map((k) => langs[i].get(k)).find((n) => n);
   if (own) kinds[kinds.findIndex(([damage]) => damage === 0)] = [0, own];
+  // Grass is the one data value the older lists call by a name the language file does not.
+  if (it.name === "tallgrass" && !kinds.some(([damage]) => damage === 1)) kinds.push([1, langs[i].get("tile.tallgrass.grass.name")!]);
   return kinds.map(([damage, shown]) => `${it.name}.${damage}=${modern.get(`${it.name} ${damage}`) ?? it.name};${shown};${reverse.get(shown) ?? `item.${it.name}`}`);
 }).join("|");
 /** `new=Display` of every mob and thing, as the release's console named it. */
