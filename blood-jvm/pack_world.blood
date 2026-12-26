@@ -20,6 +20,10 @@ const SEND_PACKET_TYPE: str = "(Lnet/minecraft/class_2596;Lnet/minecraft/class_7
 const OWN_CODE: str = "blood$$"
 /// `LevelTicks`, where blocks and fluids ask to be ticked.
 const TICK_LIST: str = "net/minecraft/class_6757"
+/// Marks a fluid's number where a tick names a block's state.
+pub const TICKS_FLUID: i32 = 0x40000000
+/// The game's own fluids come first, and the program runs those.
+pub const GAME_FLUIDS: i32 = 5
 
 @derive(Copy, Eq, Hash, Show)
 pub struct PackPlace {
@@ -67,8 +71,8 @@ pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], chunks: Map.new()
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
 priv fn world_answers(owner: str, name: str) -> bool {
-    if owner == CHUNK_SOURCE { return name == "method_12121" || name == "method_21730" || name == "method_12123" || name == "method_14128" }
-    if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" || name == "method_39425" }
+    if owner == CHUNK_SOURCE { return name == "method_14134" || name == "method_21730" || name == "method_12123" || name == "method_14128" || name == "method_37114" }
+    if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" || name == "method_39425" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" }
     if owner == LEVEL_CHUNK { return name == "method_31724" }
     if owner == TICK_LIST { return name == "method_39363" || name == "method_8674" || name == "method_8677" }
     if owner == ANY_LEVEL { return name == "method_8524" }
@@ -179,6 +183,8 @@ priv fn mirrored_chunk(mut vm: Vm, level: u32, x: i32, z: i32, required: bool, s
     // A block entity may look around as it is made.
     vm.pin(chunk)
     vm.state.image.world.chunks.insert(at, chunk)
+    let source = call_on(mut vm, level, "method_14178", "()Lnet/minecraft/class_3215;", [], sp, base)?
+    let _forgot = call_on(mut vm, jval_as_ref(source)?, "method_20587", "()V", [], sp, base)?
     let registries = call_on(mut vm, level, "method_30349", "()Lnet/minecraft/class_5455;", [], sp, base)?
     let entities = jval_as_int(call_on(mut vm, buffer, "method_10816", "()I", [], sp, base)?)?
     for _i in 0i32..entities {
@@ -202,18 +208,39 @@ priv fn state_number_at(mut vm: Vm, chunk: u32, pos: JvmVal, sp: u64, base: u64)
     state_number(mut vm, state, sp, base)?
 }
 
+/// Whether the program runs the chunk named by its packed number, its `ChunkPos` or a block in it.
+/// @derived net/minecraft/server/level/ServerLevel.isPositionTickingWithEntitiesLoaded, ServerChunkCache.isPositionTicking
+priv fn chunk_runs(vm: Vm, owner: str, this: u32, named: JvmVal) -> bool fails { JvmError } {
+    let level = if owner == CHUNK_SOURCE { ref_field(vm, this, "field_13945") } else { this }
+    let dim = level_number(vm, level)?
+    let (x, z): (i32, i32) = match named {
+        .Long { v } => ((v << 32i64 >> 32i64).to_i32(), (v >> 32i64).to_i32())
+        .Ref { id } => if layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), id)) == "net/minecraft/class_1923" { (number_field(vm, id, "field_9181"), number_field(vm, id, "field_9180")) } else { (number_field(vm, id, "field_11175") >> 4, number_field(vm, id, "field_11173") >> 4) }
+        _ => return false
+    }
+    vm.state.image.world.running.contains(PackPlace { dim, x, y: 0i32, z })
+}
+
 /// A tick asked for, or whether one waits. The game's own blocks and fluids ask the program's scheduler themselves once the
 /// program has taken over what was set, so what they ask here is not kept.
 /// @derived net/minecraft/world/ticks/LevelTicks.schedule, hasScheduledTick
 priv fn asks_tick(mut vm: Vm, list: u32, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let asks = name == "method_39363"
     let answer: Option<JvmVal> = if asks { .None } else { .Some(jval_int(0i32)) }
-    let level: u32 = for l in vm.state.image.world.levels.view_of() { if ref_field(vm, l, "field_13949") == list { break l } } else { return answer }
+    let level: u32 = for l in vm.state.image.world.levels.view_of() { if ref_field(vm, l, "field_13949") == list || ref_field(vm, l, "field_13951") == list { break l } } else { return answer }
     let tick = jval_as_ref(args[1u64])?
     let block = if asks { ref_field(vm, tick, "comp_252") } else { jval_as_ref(args[2u64])? }
-    let plain = call_on(mut vm, block, "method_9564", "()Lnet/minecraft/class_2680;", [], sp, base)?
-    let number = state_number(mut vm, plain, sp, base)?
-    if number < vm.state.image.world.first_state { return answer }
+    let number: i32 = 0i32
+    if ref_field(vm, level, "field_13951") == list {
+        let fluids = vm.static_object("net/minecraft/class_7923", "field_41173")
+        let at = jval_as_int(call_on(mut vm, fluids, "method_10206", "(Ljava/lang/Object;)I", [.Ref { id: block }], sp, base)?)?
+        if at < GAME_FLUIDS { return answer }
+        number = at | TICKS_FLUID
+    } else {
+        let plain = call_on(mut vm, block, "method_9564", "()Lnet/minecraft/class_2680;", [], sp, base)?
+        number = state_number(mut vm, plain, sp, base)?
+        if number < vm.state.image.world.first_state { return answer }
+    }
     let at = place_of(vm, level, if asks { ref_field(vm, tick, "comp_253") } else { tick })?
     if !asks { return .Some(jval_int(if name == "method_8674" && vm.state.image.world.waiting.contains((at, number)) { 1i32 } else { 0i32 })) }
     if !vm.state.image.world.waiting.insert((at, number)) { return .None }
@@ -240,6 +267,7 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     }
     // Only chunks the program runs are ticked; `isTicking` says which of the block entities in them are.
     if name == "method_39425" { return .Some(.Some(jval_int(if vm.state.image.world.running.is_empty() { 0i32 } else { 1i32 }))) }
+    if name == "method_37114" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" { return .Some(.Some(jval_int(if chunk_runs(vm, owner, this, args[1u64])? { 1i32 } else { 0i32 }))) }
     if owner == LEVEL_CHUNK {
         let at = place_of(vm, ref_field(vm, this, "field_12858"), jval_as_ref(args[1u64])?)?
         if !vm.state.image.world.running.contains(PackPlace { dim: at.dim, x: at.x >> 4, y: 0i32, z: at.z >> 4 }) { return .Some(.Some(jval_int(0i32))) }
@@ -262,10 +290,16 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
             return .Some(.None)
         }
         let scope = gc_enter(mut vm.state.heap, args)
-        let required = name == "method_12121" && jval_as_int(args[4u64])? != 0i32
+        let required = name == "method_14134" && jval_as_int(args[4u64])? != 0i32
         let made = try mirrored_chunk(mut vm, level, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, required, sp, base)
         gc_leave(mut vm.state.heap, scope)
         let chunk = made?
+        // `getChunk` is the game's own and keeps the last chunks it was answered with.
+        if name == "method_14134" {
+            let result = call_static(mut vm, "net/minecraft/class_9259", "method_57124(Ljava/lang/Object;)Lnet/minecraft/class_9259;", [.Ref { id: chunk }], sp, base)?
+            let future = call_static(mut vm, "java/util/concurrent/CompletableFuture", "completedFuture(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;", [.Ref { id: result }], sp, base)?
+            return .Some(.Some(.Ref { id: future }))
+        }
         return .Some(.Some(if name == "method_12123" { jval_int(if chunk == 0u32 { 0i32 } else { 1i32 }) } else { .Ref { id: chunk } }))
     }
     if name == "method_14175" {
@@ -283,7 +317,7 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
 /// Every method the VM answers in the program's place, by the program's own names. `unbound_natives` looks for each in the pack.
 /// @derived none
 priv const BOUND_NATIVES: [str; 17] = [
-    "net/minecraft/class_3215 method_12121", "net/minecraft/class_3215 method_21730", "net/minecraft/class_3215 method_12123", "net/minecraft/class_3215 method_14128",
+    "net/minecraft/class_3215 method_14134", "net/minecraft/class_3215 method_21730", "net/minecraft/class_3215 method_12123", "net/minecraft/class_3215 method_14128",
     "net/minecraft/class_3218 method_19282", "net/minecraft/class_3218 method_14175", "net/minecraft/class_3218 method_39425",
     "net/minecraft/class_2818 method_31724",
     "net/minecraft/class_6757 method_39363", "net/minecraft/class_6757 method_8674", "net/minecraft/class_6757 method_8677",

@@ -113,7 +113,7 @@ pub fn launch_pack(spec: PackSpec, opts: LaunchOptions) -> u8 needs { std.sys.Fs
     let exec_ms = (std.perf.now_ns() - t_exec0).to_f64() / 1_000_000.0f64
     let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1_000_000.0f64
 
-    write_line("PACK_WOVEN transformed=${vm.state.transformed_classes} generated=${vm.state.generated_classes} mixin_classes=${vm.state.mixin_classes} mixin_handler_calls=${vm.state.woven_handlers_run} same_name=${vm.state.shadowed_classes}")?
+    write_line("PACK_WOVEN transformed=${vm.state.transformed_classes} generated=${vm.state.generated_classes} mixin_classes=${vm.state.mixin_classes} same_name=${vm.state.shadowed_classes}")?
     write_line("PACK_PROGRESS classes_loaded=${vm.classes.len()}(woven=${vm.classpath.loaded_woven},server=${vm.classpath.loaded_server},lib=${vm.classpath.loaded_lib},mod=${vm.classpath.loaded_mod},jmod=${vm.classpath.loaded_jmod},defined=${vm.classpath.defined}) clinits=${vm.state.clinit_count} ops=${vm.state.ops_executed} native=${vm.state.native_calls} indy=${vm.state.indy_calls} | exec=${exec_ms} ms total=${total_ms} ms")?
     let gc = vm.state.heap.gc
     write_line("PACK_JIT methods=${vm.state.jit_methods.len()} registers=${vm.state.jit_registers} inlined_calls=${vm.state.jit_inlined} recompiled=${vm.state.jit_recompiled}")?
@@ -280,10 +280,26 @@ pub fn Vm.objects_of(vm: Vm, array: u32) -> Vec<u32> {
 /// @derived java/lang/String
 pub fn Vm.text_of(vm: Vm, text: u32) -> str { try { heap_read_string(vm.state.heap, text)? } catch { _ => "" } }
 
+/// Where an exception was thrown, by its own trace.
+/// @derived java/lang/Throwable.getStackTrace
+priv fn thrown_at(vm: Vm, ex: u32) -> str {
+    let out = ""
+    for frame in vm.objects_of(vm.object_field(ex, "stackTrace")) {
+        if out.len() > 700u64 { break }
+        out.push(" < ${vm.text_of(vm.object_field(frame, "declaringClass"))}.${vm.text_of(vm.object_field(frame, "methodName"))}:${vm.number_of(frame, "lineNumber")}")
+    }
+    out
+}
+
 /// @derived JVMS §2.10
 priv fn pack_failure(vm: Vm, err: JvmError) -> str {
     let what = match err {
-        .UncaughtException { ref_id, .. } => fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+        .UncaughtException { ref_id, .. } => {
+            let said = fmt_exception_detail(vm.state.heap, vm.classes.view_of(), ref_id)
+            // The game keeps what went wrong in its crash report.
+            let cause = vm.object_field(vm.object_field(ref_id, "field_1119"), "field_1093")
+            if cause == 0u32 { said } else { "$said [reports: ${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), cause)}${thrown_at(vm, cause)}]" }
+        }
         other => fmt_jvm_err(other)
     }
     let at = std.text.join(vm.state.unwound_stack.slice(0u64, std.num.min(6u64, vm.state.unwound_stack.len())), " < ")

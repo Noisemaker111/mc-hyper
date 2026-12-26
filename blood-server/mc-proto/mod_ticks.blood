@@ -38,9 +38,28 @@ priv fn pack_plain(host: WorldHost, state: u32) -> Option<u32> {
 ///
 /// @derived net/minecraft/world/ticks/SavedTick.save
 pub fn pack_tick_name(host: WorldHost, t: ScheduledBlockTick) -> Option<str> {
+    if is_fluid_tick(t.what) {
+        let at: u64 = (t.what - FLUID_MARK).to_u64()
+        return if at < host.pack.side.fluids.len() { .Some(host.pack.side.fluids[at].clone()) } else { .None }
+    }
     let there: u32 = get_block_or_air(host, t.pos)
     if pack_plain(host, there) != .Some(t.what) { return .None }
     .Some(host.books.pack.blocks.name_of(there))
+}
+
+const FLUID_MARK: u32 = 0x40000000u32
+
+/// Whether it was a fluid of a mod's that asked, not a block.
+///
+/// @derived net/minecraft/world/ticks/SavedTick.save
+pub fn is_fluid_tick(what: u32) -> bool { what >= FLUID_MARK }
+
+/// What a mod's fluid with this name asks for ticks by.
+///
+/// @derived net/minecraft/core/Registry.get
+pub fn pack_tick_fluid(host: WorldHost, name: str) -> Option<u32> {
+    for i in jvm.GAME_FLUIDS.to_u64()..host.pack.side.fluids.len() { if host.pack.side.fluids[i] == name { return .Some(FLUID_MARK + i.to_u32()) } }
+    .None
 }
 
 /// The plain state of the mod's block with this name.
@@ -151,11 +170,17 @@ priv fn pack_neoforge_tick_event(mut host: WorldHost, event: str, of: u32) needs
     let _told = pack_call(mut host, bus, "post", "(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;", [.Ref { id: made }])?
 }
 
-/// @derived net/minecraft/server/level/ServerLevel.tickBlock
+/// @derived net/minecraft/server/level/ServerLevel.tickBlock, tickFluid
 priv fn pack_run_due(mut host: WorldHost, t: PackTick) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let level: u32 = host.pack.side.levels[t.dim.to_u64()]
     let pos = pack_pos(mut host, t.pos)?
     if t.what != 0u16 { let _ran = host.pack.vm[0u64].state.image.world.waiting.remove((jvm.PackPlace { dim: t.dim.to_i32(), x: t.pos.x, y: t.pos.y, z: t.pos.z }, t.what.to_i32())) }
+    if is_fluid_tick(t.what) {
+        let fluids = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41173")
+        let fluid = pack_object(mut host, fluids, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: (t.what - FLUID_MARK).to_i32() }])?
+        let _ran = pack_call(mut host, level, "method_14171", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_3611;)V", [.Ref { id: pos }, .Ref { id: fluid }])?
+        return
+    }
     let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pos }])?
     let there: Option<u32> = pack_plain(host, host.pack.state_number(state)?.to_i64().to_u64().to_u32())
     if there.is_none() || t.what != 0u32 && there != .Some(t.what) { return }
@@ -186,9 +211,14 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
     send_world_notes(mut slots, mut host)
     for dim in 0u8..3u8 {
         let level: u32 = host.pack.side.levels[dim.to_u64()]
+        // A lid going up or down is told where the block still is one that has it.
+        let events = host.pack.vm.view_of()[0u64].object_field(level, "field_13950")
+        if host.pack.number(events, "isEmpty", "()Z", [])? == 0i32 { let _told = pack_call(mut host, level, "method_14192", "()V", [])? }
         if has_tickers(host, level) { let _ran = pack_call(mut host, level, "method_18471", "()V", [])? }
         pack_tick_event(mut host, "END_WORLD_TICK", "onEndTick", world_event, level)?
     }
+    let now: i64 = host.wall_s
+    for i in 0u64..slots.len() { if slots[i].active && slots[i].conn.phase == ConnPhase.Play { pack_tick_player(mut slots[i].conn, now, mut host)? } }
     pack_tick_event(mut host, "END_SERVER_TICK", "onEndTick", server_event, server)?
     pack_take_world(mut slots, mut host)?
     for i in 0u64..slots.len() {

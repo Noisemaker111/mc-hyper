@@ -1,0 +1,139 @@
+/// Bytecode the VM writes for methods whose class files leave their body to the JVM, so compiled code runs them like
+/// any other: a record's `equals` and `hashCode`, and the natives of `Reference` that read or write its referent.
+namespace jvm
+
+priv const REFERENCE: str = "java/lang/ref/Reference"
+
+/// @derived JVMS §4.4 the constant pool
+priv fn pool_member(mut class: LoadedClass, owner: str, name: str, descriptor: str) -> u16 {
+    class.cp_resolved.push(.MemberRef { owner: owner.clone(), name: name.clone(), descriptor: descriptor.clone(), key: "$name$descriptor" })
+    (class.cp_resolved.len() - 1u64).to_u16()
+}
+
+/// @derived JVMS §4.7.3 Code
+priv fn put_pooled(mut code: Vec<u8>, op: u8, index: u16) {
+    code.push(op)
+    code.push((index >> 8u16).to_u8())
+    code.push((index & 0xffu16).to_u8())
+}
+
+/// `return 0` unless the branch `op` is taken.
+/// @derived JVMS §6.5.if_cond
+priv fn put_unless(mut code: Vec<u8>, op: u8) { for b in [op, 0u8, 5u8, 0x03u8, 0xacu8] { code.push(b) } }
+
+/// Give the methods of class `cid` their bodies.
+/// @derived java/lang/runtime/ObjectMethods.bootstrap, HotSpot jvm.cpp JVM_ReferenceRefersTo
+priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
+    let c = cid.to_u64()
+    if vm.classes.view_of()[c].name == REFERENCE || vm.classes.view_of()[c].name == "java/lang/ref/PhantomReference" {
+        write_reference_bodies(mut vm.classes[c])
+        return
+    }
+    if vm.classes.view_of()[c].super_name != "java/lang/Record" { return }
+    for i in 0u64..vm.classes.view_of()[c].methods.len() {
+        let equal = vm.classes.view_of()[c].methods.view_of()[i].name == "equals"
+        let from: u64 = if equal { 2u64 } else { 1u64 }
+        let code = vm.classes.view_of()[c].methods.view_of()[i].bytecode.view_of()
+        // `aload_0`, `aload_1` for `equals`, `invokedynamic`, `ireturn`: a body a mod has changed runs as it is.
+        if code.len() != from + 6u64 || code[0u64] != 0x2au8 || (equal && code[1u64] != 0x2bu8) || code[from] != 0xbau8 || code[from + 5u64] != 0xacu8 { continue }
+        let .InvokeDynamic { bsm_idx, name, .. } = vm.classes.view_of()[c].cp_resolved.view_of()[read_be_u16(code, from + 1u64)] else { continue }
+        if name != (if equal { "equals" } else { "hashCode" }) || vm.classes.view_of()[c].bootstrap_methods.view_of()[bsm_idx.to_u64()].owner != "java/lang/runtime/ObjectMethods" { continue }
+        let parts = record_components(vm.classes.view_of(), c, bsm_idx.to_u64())?
+        if vm.classes.view_of()[c].cp_resolved.len() + parts.len() * 2u64 + 1u64 > 65535u64 { continue }
+        let body = if equal { record_equals_body(mut vm.classes[c], parts.view_of()) } else { record_hash_body(mut vm.classes[c], parts.view_of()) }
+        vm.classes[c].methods[i].bytecode = move body
+        vm.classes[c].methods[i].max_stack = 4u16
+    }
+}
+
+/// `this == o`, or `o` is one of these records and each pair of components is equal: `Objects.equals` for references,
+/// `compare` for `float` and `double`, `==` for the rest.
+/// @derived java/lang/runtime/ObjectMethods.makeEquals
+priv fn record_equals_body(mut class: LoadedClass, parts: [RecordComponent]) -> Vec<u8> {
+    let owner = class.name.clone()
+    let code: Vec<u8> = [0x2au8, 0x2bu8, 0xa6u8, 0u8, 5u8, 0x04u8, 0xacu8, 0x2bu8]
+    class.cp_resolved.push(.ClassRef { name: owner.clone() })
+    put_pooled(mut code, 0xc1u8, (class.cp_resolved.len() - 1u64).to_u16())
+    put_unless(mut code, 0x9au8)
+    for p in parts {
+        let field = pool_member(mut class, owner, p.field, p.desc)
+        for load in [0x2au8, 0x2bu8] {
+            code.push(load)
+            put_pooled(mut code, 0xb4u8, field)
+        }
+        match p.desc.byte(0u64) {
+            0x4cu8 | 0x5bu8 => { // a reference
+                put_pooled(mut code, 0xb8u8, pool_member(mut class, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z"))
+                put_unless(mut code, 0x9au8)
+            }
+            0x4au8 => { // J
+                code.push(0x94u8)
+                put_unless(mut code, 0x99u8)
+            }
+            0x46u8 => {
+                put_pooled(mut code, 0xb8u8, pool_member(mut class, "java/lang/Float", "compare", "(FF)I"))
+                put_unless(mut code, 0x99u8)
+            }
+            0x44u8 => {
+                put_pooled(mut code, 0xb8u8, pool_member(mut class, "java/lang/Double", "compare", "(DD)I"))
+                put_unless(mut code, 0x99u8)
+            }
+            _ => put_unless(mut code, 0x9fu8)
+        }
+    }
+    code.push(0x04u8)
+    code.push(0xacu8)
+    code
+}
+
+/// Each component's hash, 31 times the one before added.
+/// @derived java/lang/runtime/ObjectMethods.makeHashCode
+priv fn record_hash_body(mut class: LoadedClass, parts: [RecordComponent]) -> Vec<u8> {
+    let owner = class.name.clone()
+    let code: Vec<u8> = [0x03u8]
+    for p in parts {
+        for b in [0x10u8, 31u8, 0x68u8, 0x2au8] { code.push(b) }
+        put_pooled(mut code, 0xb4u8, pool_member(mut class, owner, p.field, p.desc))
+        let of: str = match p.desc.byte(0u64) {
+            0x4cu8 | 0x5bu8 => "java/util/Objects"
+            0x5au8 => "java/lang/Boolean"
+            0x4au8 => "java/lang/Long"
+            0x46u8 => "java/lang/Float"
+            0x44u8 => "java/lang/Double"
+            _ => ""
+        }
+        if of != "" {
+            let takes: str = if of == "java/util/Objects" { "Ljava/lang/Object;" } else { p.desc.clone() }
+            put_pooled(mut code, 0xb8u8, pool_member(mut class, of, "hashCode", "($takes)I"))
+        }
+        code.push(0x60u8)
+    }
+    code.push(0xacu8)
+    code
+}
+
+/// The collector clears no references, so the referent is a field like any other.
+/// @derived java/lang/ref/Reference.get0, refersTo0, clear0
+priv fn write_reference_bodies(mut class: LoadedClass) {
+    let referent = pool_member(mut class, REFERENCE, "referent", "Ljava/lang/Object;")
+    for i in 0u64..class.methods.len() {
+        let name = class.methods.view_of()[i].name.clone()
+        if class.methods.view_of()[i].has_code || !(name == "get0" || name == "refersTo0" || name == "clear0") { continue }
+        let code: Vec<u8> = [0x2au8]
+        if name == "clear0" { code.push(0x01u8) }
+        put_pooled(mut code, if name == "clear0" { 0xb5u8 } else { 0xb4u8 }, referent)
+        if name == "get0" { code.push(0xb0u8) }
+        if name == "clear0" { code.push(0xb1u8) }
+        if name == "refersTo0" {
+            code.push(0x2bu8)
+            put_unless(mut code, 0xa5u8)
+            code.push(0x04u8)
+            code.push(0xacu8)
+        }
+        class.methods[i].bytecode = move code
+        class.methods[i].has_code = true
+        class.methods[i].access_flags = class.methods.view_of()[i].access_flags & (0xffffu16 ^ ACC_NATIVE)
+        class.methods[i].max_stack = 2u16
+        class.methods[i].max_locals = if name == "refersTo0" { 2u16 } else { 1u16 }
+    }
+}
