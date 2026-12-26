@@ -182,17 +182,45 @@ priv fn jdk_library(java_home: str) -> str needs { std.sys.Fs } {
     if fs_exists(std.path.join(java_home, "lib/modules")) { java_home.clone() } else { "" }
 }
 
-/// The JDK's classes: `override_dir`, else `$JAVA_HOME`'s, else those of a JDK installed where installers put them. Of
-/// several, Java 21 (what Minecraft 1.20.5 to 1.21 runs on) or else the oldest newer one.
+/// The release of the JDK at `java_home`: 21 for "21.0.8".
+/// @derived JDK `release` file JAVA_VERSION
+priv fn jdk_feature(java_home: str) -> u32 needs { std.sys.Fs } {
+    std.num.parse_u32(release_value(java_home, "JAVA_VERSION").split(".").view_of()[0u64]) catch { _ => 0u32 }
+}
+
+/// The Java the Minecraft in the first of `jars` that says so is made for: its `version.json`'s `java_version`, 0 when
+/// none does (before 1.17).
+/// @derived version.json `java_version`
+priv fn java_wanted(jars: [str]) -> u32 needs { std.sys.Fs } {
+    for jar in jars {
+        let raw = std.sys.Fs.read(jar) catch { std.sys.IoError { .. } => continue }
+        let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { continue }
+        for e in scanned.1.view_of() {
+            if e.path != "version.json" { continue }
+            let .Ok(said) = try extract_zip_entry(raw.view_of(), e, scanned.0) else { break }
+            let text = std.bytes.to_str(said.view_of()) catch { _ => break }
+            let parts = text.split("\"java_version\":")
+            if parts.len() < 2u64 { break }
+            return std.num.parse_u32(parts.view_of()[1u64].split(",").view_of()[0u64].split("}").view_of()[0u64].trim()) catch { _ => 0u32 }
+        }
+    }
+    0u32
+}
+
+/// The JDK's classes: `override_dir`, else those of the Java `wanted` (0: 21, what Minecraft 1.20.5 to 1.21 runs on):
+/// `$JAVA_HOME`'s if it is that one or nothing is known to be wanted, else one's installed where installers put them.
+/// Where there is none, `$JAVA_HOME`'s whatever it is, or else the oldest newer one.
 /// @derived JDK `release` file
-pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn find_jmods_dir(override_dir: str, wanted: u32) -> str needs { std.sys.Fs, std.sys.Env } {
     if !override_dir.is_empty() && fs_exists(override_dir) {
         return override_dir.clone()
     }
+    let own: str = ""
     if std.sys.Env.var("JAVA_HOME") is .Some(jh) && !jh.is_empty() {
-        let own = jdk_library(jh)
-        if !own.is_empty() { return own }
+        own = jdk_library(jh)
+        if !own.is_empty() && (wanted == 0u32 || jdk_feature(jh) == wanted) { return own }
     }
+    let least = if wanted == 0u32 { 21u32 } else { wanted }
     let roots: Vec<str> = ["/usr/lib/jvm", "/opt/java", "/Library/Java/JavaVirtualMachines", "C:/Program Files/Eclipse Adoptium", "C:/Program Files/Java", "C:/Program Files/Microsoft", "C:/Program Files/Zulu"]
     if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
         for under in [".sdkman/candidates/java", ".local/share/mise/installs/java", ".mmt/jdks", ".jdks", "Library/Java/JavaVirtualMachines"] { roots.push(std.path.join(home, under)) }
@@ -208,14 +236,14 @@ pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env 
             let java_home = if fs_exists(bundle) { bundle } else { dir }
             let library = jdk_library(java_home)
             if library.is_empty() { continue }
-            let feature = std.num.parse_u32(release_value(java_home, "JAVA_VERSION").split(".").view_of()[0u64]) catch { _ => 0u32 }
-            if feature >= 21u32 && (best_feature == 0u32 || feature < best_feature) {
+            let feature = jdk_feature(java_home)
+            if feature >= least && (best_feature == 0u32 || feature < best_feature) {
                 best = library
                 best_feature = feature
             }
         }
     }
-    best
+    if own.is_empty() || best_feature == least { best } else { own }
 }
 
 /// `KEY="..."` of the JDK home's `release`; a home without it cannot say what it is.
@@ -628,7 +656,9 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         push_unique_path(mut extra_library_jars, mut seen_jars, j)
     }
 
-    let jmods_dir = find_jmods_dir(jmods_override)
+    let says_java: Vec<str> = [std.path.join(pack_dir, "server.jar")]
+    for j in server_base_jars.view_of() { says_java.push(j.clone()) }
+    let jmods_dir = find_jmods_dir(jmods_override, if jmods_override.is_empty() { java_wanted(says_java.view_of()) } else { 0u32 })
     let jmod_files = discover_jmod_files(jmods_dir)
     let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
     // With no launcher to say otherwise, the class path is the server jar and every library. The application
