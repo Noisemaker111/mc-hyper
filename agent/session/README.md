@@ -1,13 +1,13 @@
-# The recorded session (`agent/session`)
+# The recorded sessions (`agent/session`)
 
-One player session on a real NeoForge 1.21.1 server with 66 ATM10 mods, recorded once on plain Java and replayed on plain Java and with the drop-in. It answers two separate questions: is the outcome the same (a gate, worth no points), and how fast is the whole server process against plain Java (a real ratio, never a pass).
+Five short sessions on a real NeoForge 1.21.1 server with 66 ATM10 mods, each recorded once on plain Java and replayed with the drop-in. They answer two separate questions: is the outcome the same (a gate, worth no points), and how fast is the whole server process against plain Java (a real ratio, never a pass; from `journey` alone, where plain Java runs beside it).
 
 | command | what |
 | --- | --- |
-| `bun agent/session.ts score` | builds the jar, replays both sides at the same time (2.5 to 4 minutes), prints speed (whole process, what it is made of, each family), the outcome gate and the work seen in Blood. Exits 1 when the gate fails or a kind of work never ran; speed never changes either |
+| `bun agent/session.ts score [<session>...]` | builds the jar and replays every session, or those named: `journey` beside plain Java, the others two at a time. Prints speed, the outcome gate and the work seen in Blood. All five do not fit in the five minutes a command gets on a busy machine: it then says NOT FINISHED, keeps what it has, and the same command goes on from there. Exits 1 when a gate fails or a kind of work never ran; speed never changes either |
 | `bun agent/session.ts score --json` | one line: `{product, gate: {pass, why}, matched, total, features: [{id, pass}], speed}`. `speed.server.wholeProcess` is `{plainMs, dropinMs, ratio}`; `speed.client` is `null` because no client is recorded yet. A result is kept by the hash of the drop-in's sources, the harness and the recording, so asking again is instant; `--fresh` measures again |
-| `bun agent/session.ts control`, `dropin` | one side alone against the recording |
-| `bun agent/session.ts record` | plays `script.ts` on plain Java and writes `recording/`. Only for a changed script or harness, never for a changed drop-in |
+| `bun agent/session.ts control <session>`, `dropin <session>` | one side alone against the recording |
+| `bun agent/session.ts record <session>` | plays `script.ts` on plain Java and writes `recording/<session>/`. Only for a changed script or harness, never for a changed drop-in |
 
 One session runs on a machine at a time: a second waits for the first, and uses its result if it asked for the same. A side that crashes or derails is `finished: false` in the JSON, with no `matched` or `total`: that is a failure, but not a score.
 
@@ -15,9 +15,19 @@ One session runs on a machine at a time: a second waits for the first, and uses 
 
 It needs the ATM10 8.7 server's `mods` and `libraries` (`~/.mmt/packs/atm10-8.7/server`, or `MCHYPER_SESSION_MODS=<mods folder>`), checked against the hashes in `pack.json`, and about 12 GB of free memory. No mod or game file is in this repo.
 
-## What the player does
+## The sessions
 
-Joins (login, NeoForge's negotiation of 633 channels, registries), places and breaks blocks and lamps, summons 120 animals and monsters and a crowd of 1,024 armor stands, flies 144 blocks over new land and back, saves the world, teleports back and forth eight times so that saved land is read from disk, enters the Nether, and leaves; 538 ticks. `recording/input.json.gz` holds the bytes the server received, by tick. `recording/outcome.json.gz` holds hashes of what plain Java answered: each of 115,227 packets as the client inflates them, in order, and each of 3,068 saved records (chunks, entities, points of interest, player, level, data files).
+| session | what happens | ticks | packets sent | has to run in Blood |
+| --- | --- | ---: | ---: | --- |
+| `journey` | one player joins (login, NeoForge's negotiation of 633 channels, registries), places and breaks blocks and lamps, summons 120 creatures and 1,024 armor stands, flies over new land and back, saves, teleports so that saved land is read from disk, enters the Nether | 538 | 115,227 | all 13 kinds |
+| `night` | one player in the open at night, 289 chunks around them: monsters spawn by themselves and from spawners, crops grow, leaves decay, ice melts, copper rusts, fire spreads (random ticks at 50 times the usual rate) | 314 | 26,971 | spawning and random ticks, lighting, path search, surroundings |
+| `crowd` | six players among 480 creatures in a village: hunting, fleeing, working, a save in the middle | 254 | 478,411 | who sees whom, packets in batches, movement, block collision, entity search, path search |
+| `base` | powered machines, furnaces, turning shafts, pipes, item storage, hoppers and redstone, all working | 304 | 6,199 | entity search, packets in batches, compression |
+| `rough` | 652 creatures in water, lava, cobweb and boats, on ice and slime, with the ground changing under them | 364 | 38,495 | movement, block collision, path search, surroundings |
+
+A session names only the work it was made to load, so the total does not count the same thing five times. `recording/<session>/input.json.gz` holds the bytes the server received, by tick and player. `outcome.json.gz` holds hashes of what plain Java answered: every packet as each client inflates it, in order, and every saved record (chunks, entities, points of interest, player, level, data files). Plain Java repeats all five exactly.
+
+**Not recorded:** a restart from the crowd's save, and packs larger than these 66 mods.
 
 ## Why two runs can be compared at all
 
@@ -25,20 +35,24 @@ A modded server does not repeat itself. `base/` (compiled into `java.base` with 
 
 - **One thread.** Background work queues and runs on the server thread when that would otherwise wait. A tick ends on a counted clock: 0.05 ms per background task, 50 ms per tick.
 - **Clocks, seeds, UUIDs, `Set.of` order and identity hashes** repeat. Mods walk maps ordered by identity hashes, and 66 mods registered things in another order at every launch until these were fixed.
-- **The network in step.** Each tick starts when the driver has everything the last one sent and the server has decoded everything the player sent. A chunk packet is written before the game goes on: it holds live height maps, which the game may otherwise change under the network thread.
+- **The network in step.** Each tick starts when the driver has everything the last one sent and the server has decoded everything the players sent, one player's packets before the next's. A chunk packet is written before the game goes on: it holds live height maps, which the game may otherwise change under the network thread.
 - **No internet**, and mods load one after the other.
 
 So wall-clock behaviour is not what this measures: a real server spreads the same work over its threads.
 
 ## What counts
 
-- **Same outcome: a gate, worth no points.** Plain Java must repeat its own recording beside the drop-in, and every packet and saved record with the drop-in must hash the same. A drop-in that does nothing passes this, so passing earns nothing; failing makes the score 0.
-- **`blood-ran.*`: work the harness saw Blood do.** The harness wraps every native method of the drop-in before it loads and counts the calls during the session. The drop-in's own manifest is printed for reading and scores nothing (a mismatch it admits fails the gate).
+- **Same outcome: a gate, worth no points.** In `journey` plain Java must repeat its own recording beside the drop-in. In every session every packet and saved record with the drop-in must hash the same. A drop-in that does nothing passes this, so passing earns nothing; failing makes that session's score 0.
+- **`<session>.blood-ran.*`: work the harness saw Blood do.** The harness wraps every native method of the drop-in before it loads and counts the calls during the session. The drop-in's own manifest is printed for reading and scores nothing (a mismatch it admits fails the gate).
 - **Speed: reported, never counted.** The headline is CPU time of the whole server process during the session, plain Java over drop-in, both at the same time; then its threads (from Linux, HotSpot's compilers and collector included), start-up, launch to exit, and the game method each family sits in. A family row is the calling thread only, so work moved to another thread looks free there and shows only in the whole process. One run repeats to about 10%.
 
-`MCHYPER_SESSION_OPTIONS=backend=off` is the do-nothing drop-in: same outcome, **0 of 5**. A deliberately wrong biome search is `fault=climate,shadow=0/1000000000`.
+`MCHYPER_SESSION_OPTIONS=backend=off` is the do-nothing drop-in: same outcome, **0** in every session. A deliberately wrong biome search is `fault=climate,shadow=0/1000000000`.
 
-## Result, 2026-12-25
+## Result, 2026-12-26
+
+**26 of 30, and the outcome is not the same as plain Java's.** `journey` (13 of 13), `crowd` (6 of 6), `base` (3 of 3) and `rough` (4 of 4) are identical. `night` is not, so it earns 0 of 4: from tick 81 on the world changes differently (734 of 2,149 saved chunks differ). The cause is `chunk-tick.walk` (natural spawning and random ticks in Blood): the same jar without that one part repeats the night exactly, and with it the difference comes at the same tick every time. Its own checks, 3,117 in that run, found nothing wrong.
+
+## Result of `journey` alone, 2026-12-25
 
 Outcome the same, 5 of 5 kinds of work seen in Blood, and **no whole-process gain**. Two runs on a shared 12-thread machine at load 15 to 19; CPU ms:
 

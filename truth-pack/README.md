@@ -47,7 +47,7 @@ Pick failing features, change the server, and run their rounds with `--family`. 
 
 You cannot change what is here:
 
-- `truth-pack/**`, `blood-server/mc-proto/replay.blood` (the driver that plays recordings into the server), the drop-in's [recorded session](../agent/session/README.md) and the `truthPack` block of `door.json` are locked. `door` refuses a commit that touches them unless `server/MANIFEST` lists every locked file's hash and carries the recorder's signature.
+- `truth-pack/**`, `blood-server/mc-proto/replay.blood` (the driver that plays recordings into the server), the drop-in's [recorded sessions](../agent/session/README.md) and the `truthPack` block of `door.json` are locked. `door` refuses a commit that touches them unless `server/MANIFEST` lists every locked file's hash and carries the recorder's signature.
 - `door` scores every commit that touches the Blood packages beside trunk itself. If one feature trunk matches is lost, the commit is refused, even if the total went up.
 
 A recording that looks wrong is for the recorder: say so, do not work around it.

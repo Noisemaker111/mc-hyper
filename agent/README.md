@@ -32,7 +32,7 @@ A loader door needs Java 16 or newer; below that, and on Forge 1.12 and Paper, u
 | --- | --- |
 | `bun agent/build.ts` | `build/mc-hyper.jar`: loader entry points around `mc-hyper-engine.jar`, which holds the Java 8 class files, shaded ASM 9.11.1, the rules and the Blood library for Linux and Windows x86-64 (cross-built; [what it needs](../blood-dropin/README.md#windows-library)) |
 | `bun agent/build.ts test` | unit tests on Java 8, 17, 21, 25, each on the JDK-zlib reference backend and on the Blood library |
-| `bun agent/session.ts score [--json]` | the exit check: one recorded player session on a 66-mod server, replayed on plain Java and with the drop-in; same outcome as a gate, the work seen running in Blood, and the whole process's real speed ([session/README.md](session/README.md)) |
+| `bun agent/session.ts score [--json]` | the exit check: five recorded sessions on a 66-mod server, replayed with the drop-in (one of them beside plain Java); same outcome as a gate, the work seen running in Blood, and the whole process's real speed ([session/README.md](session/README.md)) |
 | `bun agent/build.ts families LIBRARIES REGION [NAME...]` | each replaced family through the game's own code on fixed real inputs, plain Java against the drop-in jar. Exits 1 when an outcome differs or a family is not faster |
 | `bun agent/build.ts bench LIBRARIES REGION` | Blood kernels against the real game's own classes and the JDK's zlib: mismatches and time |
 | `java -jar build/mc-hyper-engine.jar discover JAR... [--out F]` | runs the rules over server jars offline (bundler and jar-in-jar included), ~3 s per version |
