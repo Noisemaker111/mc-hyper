@@ -225,41 +225,47 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, stack: I
     }
 }
 
-/// `/locate structure|biome <name>` from the player, or from spawn for the console.
+/// `/locate structure|biome <name>` from the player in the world they are in, or from spawn for the console.
 ///
 /// @derived net/minecraft/server/commands/LocateCommand.locateStructure
-priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [SessionSlot], mut host: WorldHost) -> str {
+priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [SessionSlot], mut host: WorldHost) -> str needs { std.sys.Fs } {
     let reply: str = ""
     let (ox, oy, oz): (i32, i32, i32) = match actor_idx_opt {
         .Some(ai) => (floor_f64_i32_cmd(slots[ai].conn.x), floor_f64_i32_cmd(slots[ai].conn.y), floor_f64_i32_cmd(slots[ai].conn.z)),
         .None => (floor_f64_i32_cmd(host.spawn_x), floor_f64_i32_cmd(host.spawn_y), floor_f64_i32_cmd(host.spawn_z)),
     }
+    let dim: u8 = if actor_idx_opt is .Some(ai) { slots[ai].conn.dimension } else { DIM_OVERWORLD }
     if tokens.len() >= 3u64 && tokens[1] == "structure" {
         let skind = tokens[2]
-        let is_nether_struct: bool = skind == "fortress"
-            || skind == "minecraft:fortress"
-            || skind == "nether_fortress"
-            || skind == "minecraft:nether_fortress"
-            || skind == "bastion_remnant"
-            || skind == "minecraft:bastion_remnant"
-            || skind == "bastion"
-            || skind == "minecraft:bastion"
-        let loc_res: Option<(i32, i32, i32)> = if is_nether_struct {
-            mc_world.locate_nether_structure(host.seed.to_i64(), host.nether_gen.router, skind, ox, oz)
+        let found: Option<(i32, i32)> = if dim == DIM_NETHER {
+            host.nether_gen.make_ready()
+            host.nether_gen.locate_structure(skind, ox, oz)
+        } else if dim == DIM_END {
+            host.end_gen.make_ready()
+            host.end_gen.locate_structure(skind, ox, oz)
         } else {
-            Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure(skind, ox, oz) }
+            let there: Option<(i32, i32, i32)> = Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure(skind, ox, oz) }
+            if there is .Some((x, _, z)) { .Some((x, z)) } else { .None }
         }
-        if loc_res is .Some((sx, sy, sz)) {
+        if found is .Some((sx, sz)) {
             let ddx: f64 = (sx - ox).to_f64()
             let ddz: f64 = (sz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
-            reply = "The nearest ${skind} is at [${sx}, ${sy}, ${sz}] (${dist} blocks away)"
+            reply = "The nearest ${skind} is at [${sx}, ~, ${sz}] (${dist} blocks away)"
         } else {
             reply = "Could not find a structure of type '${skind}' within reasonable distance"
         }
     } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
         let bkind = tokens[2]
-        if Shared.with_mutex(host.ground.land, { mut eng => eng.locate_biome(bkind, ox, oy, oz) }) is .Some((bx, by, bz)) {
+        let named: str = if bkind.contains(":") { bkind.clone() } else { "minecraft:${bkind}" }
+        let found: Option<(i32, i32, i32)> = if dim == DIM_NETHER {
+            host.nether_gen.land.locate_biome(named, ox, oy, oz)
+        } else if dim == DIM_END {
+            host.end_gen.land.locate_biome(named, ox, oy, oz)
+        } else {
+            Shared.with_mutex(host.ground.land) { mut eng => eng.locate_biome(bkind, ox, oy, oz) }
+        }
+        if found is .Some((bx, by, bz)) {
             let ddx: f64 = (bx - ox).to_f64()
             let ddz: f64 = (bz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()

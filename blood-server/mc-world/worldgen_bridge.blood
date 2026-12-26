@@ -1,107 +1,15 @@
 /// Bridge to `blood-worldgen` (`worldgen.*` SIMD 1.21.1 Overworld terrain/biome generator)
-/// plus authentic deterministic Nether (`DIM-1`) and The End (`DIM1`) chunk generators.
+/// and to `blood-overworld`'s lands of the Nether and the End.
 ///
 /// Reuses a single `worldgen.OverworldNoiseRouter` + `worldgen.ChunkScratch` so exploring
 /// beyond existing `.mca` chunks generates real 1.21.1 Overworld chunks on the fly (~0.33 ms/chunk)
 /// and produces full Anvil NBT bytes ready for automatic `.mca` persistence.
 namespace mc_world
 
-// Exact Vanilla 1.21.1 `minecraft:worldgen/biome` protocol registry indices
+// The exact Vanilla 1.21.1 `minecraft:worldgen/biome` protocol registry index of plains
 // (matching `mc_proto.build_vanilla_1_21_1_registries_known_pack`).
 /// @derived net/minecraft/world/level/biome/Biomes
 pub const WIRE_BIOME_PLAINS: u16 = 39u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_BADLANDS: u16 = 0u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_BASALT_DELTAS: u16 = 2u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_BIRCH_FOREST: u16 = 4u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_CRIMSON_FOREST: u16 = 7u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_DEEP_DARK: u16 = 10u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_DEEP_OCEAN: u16 = 13u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_DESERT: u16 = 14u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_DRIPSTONE_CAVES: u16 = 15u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_END_BARRENS: u16 = 16u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_END_HIGHLANDS: u16 = 17u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_END_MIDLANDS: u16 = 18u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_FOREST: u16 = 21u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_JUNGLE: u16 = 28u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_LUSH_CAVES: u16 = 30u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_NETHER_WASTES: u16 = 34u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_OCEAN: u16 = 35u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_RIVER: u16 = 40u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_SAVANNA: u16 = 41u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_SMALL_END_ISLANDS: u16 = 43u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_SNOWY_PLAINS: u16 = 45u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_SOUL_SAND_VALLEY: u16 = 48u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_STONY_PEAKS: u16 = 50u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_SWAMP: u16 = 53u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_TAIGA: u16 = 54u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_THE_END: u16 = 55u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_WARPED_FOREST: u16 = 58u16
-/// @derived net/minecraft/world/level/biome/Biomes
-pub const WIRE_BIOME_WINDSWEPT_HILLS: u16 = 61u16
-
-/// Maps any `blood-worldgen` biome ID (`0..=27`: 15 Overworld surface + 3 cave + 5 Nether + 5 End)
-/// to its exact Vanilla 1.21.1 protocol registry index.
-///
-/// @derived net/minecraft/world/level/biome/Biomes
-pub fn worldgen_biome_to_wire_id(wg_biome: u8) -> u16 {
-    match wg_biome {
-        0u8 => WIRE_BIOME_PLAINS,
-        1u8 => WIRE_BIOME_FOREST,
-        2u8 => WIRE_BIOME_BIRCH_FOREST,
-        3u8 => WIRE_BIOME_TAIGA,
-        4u8 => WIRE_BIOME_SNOWY_PLAINS,
-        5u8 => WIRE_BIOME_DESERT,
-        6u8 => WIRE_BIOME_SAVANNA,
-        7u8 => WIRE_BIOME_JUNGLE,
-        8u8 => WIRE_BIOME_OCEAN,
-        9u8 => WIRE_BIOME_DEEP_OCEAN,
-        10u8 => WIRE_BIOME_RIVER,
-        11u8 => WIRE_BIOME_WINDSWEPT_HILLS,
-        12u8 => WIRE_BIOME_STONY_PEAKS,
-        13u8 => WIRE_BIOME_BADLANDS,
-        14u8 => WIRE_BIOME_SWAMP,
-        15u8 => WIRE_BIOME_DRIPSTONE_CAVES,
-        16u8 => WIRE_BIOME_LUSH_CAVES,
-        17u8 => WIRE_BIOME_DEEP_DARK,
-        18u8 => WIRE_BIOME_NETHER_WASTES,
-        19u8 => WIRE_BIOME_CRIMSON_FOREST,
-        20u8 => WIRE_BIOME_WARPED_FOREST,
-        21u8 => WIRE_BIOME_SOUL_SAND_VALLEY,
-        22u8 => WIRE_BIOME_BASALT_DELTAS,
-        23u8 => WIRE_BIOME_THE_END,
-        24u8 => WIRE_BIOME_END_HIGHLANDS,
-        25u8 => WIRE_BIOME_END_MIDLANDS,
-        26u8 => WIRE_BIOME_SMALL_END_ISLANDS,
-        27u8 => WIRE_BIOME_END_BARRENS,
-        _ => WIRE_BIOME_PLAINS,
-    }
-}
 
 /// Reusable on-demand 1.21.1 Overworld generator backed by `blood-worldgen` (SIMD 3D density,
 /// 15 biomes, caves, aquifers, deepslate/bedrock gradients, ores, and trees).
@@ -378,22 +286,9 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     eng.chunks_generated += 1u64
     eng.total_gen_ns += dt
 
-    let blocks_ro = eng.scratch.blocks.view_of()
-    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-    for si in 0u64..SECTIONS_PER_CHUNK {
-        let sy: i8 = (si.to_i32() - 4i32).to_i8()
-        let b_start: u64 = si * SECTION_VOLUME
-        let sec = ChunkSection.from_states(sy, blocks_ro[b_start..(b_start + SECTION_VOLUME)])
-        let cells: Vec<u8> = Vec.with_capacity<u8>(64u64)
-        let mixed = false
-        for i in 0u64..64u64 {
-            cells.push(eng.biome_ids[biomes[si * 64u64 + i].to_u64()])
-            if cells[i] != cells[0] { mixed = true }
-        }
-        sec.biome_id = cells[0].to_u16()
-        if mixed { sec.biome_cells = move cells }
-        sections.push(move sec)
-    }
+    let cells: Vec<u8> = Vec.with_capacity<u8>(biomes.len())
+    for i in 0u64..biomes.len() { cells.push(eng.biome_ids[biomes[i].to_u64()]) }
+    let sections = ground_sections(eng.scratch.blocks.view_of(), cells.view_of())
 
     let chunk = Chunk {
         pos,
@@ -405,7 +300,7 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
     }
     let root = chunk_to_anvil_nbt(chunk, 0i64, ModBlocks {})
     put_chunk_ticks(mut root, feature_ticks(eng.land.protos[at]).view_of())
-    put_unsettled(mut root, eng.land.protos[at].unsettled.view_of())
+    put_unsettled(mut root, eng.land.protos[at].unsettled.view_of(), 0u64, SECTIONS_PER_CHUNK)
     let wg_bes = collect_worldgen_block_entities(eng.scratch)
     for be in feature_block_entities(eng.land.protos[at]) { wg_bes.push(be.clone()) }
     if wg_bes.len() > 0u64 {
@@ -453,176 +348,120 @@ priv fn collect_worldgen_block_entities(scratch: worldgen.ChunkScratch) -> Vec<D
     out
 }
 
-/// Reusable on-demand 1.21.1 Nether (`DIM-1`) generator backed by `blood-worldgen`'s
-/// Phase 2 5-biome SIMD Nether engine (`nether_wastes`, `crimson_forest`, `warped_forest`,
-/// `soul_sand_valley`, `basalt_deltas`, glowstone clusters, huge fungi, quartz/gold/ancient
-/// debris ores, and pre-lit `BlockLight` Anvil NBT).
+/// The 24 sections of a chunk, of its blocks and the registry ID of each of its biome cells, both from y -64 up.
 ///
-/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings
-pub struct NetherGenEngine {
-    pub seed: i64
-    pub router: worldgen.NetherNoiseRouter
-    pub scratch: worldgen.ChunkScratch
-    pub nbt_buf: Vec<u8>
-    pub chunks_generated: u64
-    pub total_gen_ns: u64
-}
-
-/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings
-pub fn NetherGenEngine.new(seed: i64) -> NetherGenEngine {
-    NetherGenEngine {
-        seed,
-        router: worldgen.NetherNoiseRouter.new(seed),
-        scratch: worldgen.ChunkScratch.new(),
-        nbt_buf: Vec.with_capacity_u8(65_536u64),
-        chunks_generated: 0u64,
-        total_gen_ns: 0u64,
-    }
-}
-
-/// Generates one authentic 5-biome pre-lit 1.21.1 Nether (`DIM-1`, `Y = 0..=255`) chunk via
-/// `blood-worldgen`, storing sections `Y = 0..=15` in `Chunk.sections[4..20]` and returning
-/// full pre-lit Anvil NBT bytes ready for lossless `DIM-1/region/*.mca` persistence.
-///
-/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
-pub fn NetherGenEngine.generate_chunk(mut eng: NetherGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
-    let t0: u64 = std.perf.now_ns()
-    worldgen.generate_nether_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
-    let dt: u64 = std.perf.now_ns() - t0
-    eng.chunks_generated += 1u64
-    eng.total_gen_ns += dt
-
-    let blocks_ro = eng.scratch.blocks.view_of()
-    let biomes_ro = eng.scratch.biomes.view_of()
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection
+priv fn ground_sections(blocks: [u16], biomes: [u8]) -> Vec<ChunkSection> {
     let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-
-    // Unused below-0 sections (`section_y = -4..-1`)
-    for si in 0u64..4u64 {
-        let sy: i8 = (si.to_i32() - 4i32).to_i8()
-        let sec = ChunkSection.new_air(sy)
-        sec.biome_id = WIRE_BIOME_NETHER_WASTES
+    for si in 0u64..SECTIONS_PER_CHUNK {
+        let from: u64 = si * SECTION_VOLUME
+        let sec = ChunkSection.from_states((si.to_i32() - 4i32).to_i8(), blocks[from..from + SECTION_VOLUME])
+        let cells: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        let mixed = false
+        for i in 0u64..64u64 {
+            cells.push(biomes[si * 64u64 + i])
+            if cells[i] != cells[0] { mixed = true }
+        }
+        sec.biome_id = cells[0].to_u16()
+        if mixed { sec.biome_cells = move cells }
         sections.push(move sec)
     }
+    sections
+}
 
-    // Active 16 Nether sections (`section_y = 0..=15`, covering Y = 0..255)
-    for nsi in 0u64..16u64 {
-        let sy: i8 = nsi.to_i8()
-        let b_start: u64 = nsi * SECTION_VOLUME
-        let sec = ChunkSection.from_states(sy, blocks_ro[b_start..(b_start + SECTION_VOLUME)])
-        let wg_bio: u8 = biomes_ro[nsi * 64u64 + 42u64]
-        sec.biome_id = worldgen_biome_to_wire_id(wg_bio)
-        sections.push(move sec)
+/// Makes the chunks of the Nether or of the End, whose blocks are at y 0 to 255.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator
+pub struct FarGenEngine {
+    pub seed: i64
+    pub land: overworld.Land
+    /// The registry ID of each biome of this world, in the order `land` numbers them.
+    biome_ids: Vec<u8>
+    /// The server jar its structures' templates are in, until they are read.
+    jar: str
+    pub chunks_generated: u64
+    /// The entity chunk NBT of what was put to live in the last chunk, empty when nothing was.
+    pub placed_entities: Vec<u8>
+}
+
+/// The generator of `overworld.NETHER` or `overworld.END`. Without a server jar it makes no structure that is built of templates.
+///
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator
+pub fn FarGenEngine.new(seed: i64, world: u64, jar: str) -> FarGenEngine {
+    let names = BIOME_IDS_1211.split(" ")
+    let biome_ids: Vec<u8> = []
+    for name in if world == overworld.NETHER { overworld.NETHER_BIOMES } else { overworld.END_BIOMES } {
+        for i in 0u64..names.len() { if "minecraft:${names[i]}" == name { biome_ids.push(i.to_u8()) } }
     }
+    FarGenEngine { seed, land: overworld.Land.of_world(seed, world), biome_ids, jar: jar.clone(), chunks_generated: 0u64, placed_entities: [] }
+}
 
-    // Unused above-255 sections (`section_y = 16..=19`)
-    for si in 20u64..SECTIONS_PER_CHUNK {
-        let sy: i8 = (si.to_i32() - 4i32).to_i8()
-        let sec = ChunkSection.new_air(sy)
-        sec.biome_id = WIRE_BIOME_NETHER_WASTES
-        sections.push(move sec)
-    }
+/// Reads the templates the first time this world is needed: most servers start with nobody in it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.get
+pub fn FarGenEngine.make_ready(mut eng: FarGenEngine) needs { std.sys.Fs } {
+    if eng.jar.is_empty() { return }
+    let path = std.mem.replace(mut eng.jar, "")
+    let jar = worldgen.JarArchive.open_mc_1211(path) catch { _ => return }
+    eng.land.learn(jar)
+}
 
+/// Makes one chunk, and its NBT as it would be saved: what is to settle and tick in it, its chests and its spawners.
+///
+/// @derived net/minecraft/world/level/chunk/status/ChunkStatusTasks.generateFeatures
+pub fn FarGenEngine.generate_chunk(mut eng: FarGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
+    let at = eng.land.finish(pos.x, pos.z)
+    let columns = eng.land.column_biomes(pos.x, pos.z)
+    let cells: Vec<u8> = Vec.with_capacity<u8>(SECTIONS_PER_CHUNK * 64u64)
+    for i in 0u64..SECTIONS_PER_CHUNK * 64u64 { cells.push(eng.biome_ids[columns[i & 15u64].to_u64()]) }
     let chunk = Chunk {
         pos,
-        sections,
+        sections: ground_sections(eng.land.protos[at].blocks.view_of(), cells.view_of()),
         dirty_mesh: true,
         dirty_save: false,
         revision: 1u64,
         item_count: 0i64,
     }
-    let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, 0i64, ModBlocks {})
-    let wg_bes = collect_worldgen_block_entities(eng.scratch)
-    if wg_bes.len() > 0u64 {
-        apply_block_entities_to_nbt(mut root, wg_bes.view_of())
-    }
-    let raw_nbt = anvil.encode_nbt(root)
-    (move chunk, move raw_nbt)
-}
-
-/// Reusable on-demand 1.21.1 The End (`DIM1`) generator backed by `blood-worldgen`'s
-/// Phase 3 SIMD End engine (`worldgen.EndNoiseRouter`: central obsidian-pillar main island
-/// with 10 deterministic pillars + iron-bar cages + central fountain + outer gateway,
-/// 1,000-block void gap, and outer 3D floating islands with chorus trees & End Cities).
-///
-/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings
-pub struct EndGenEngine {
-    pub seed: i64
-    pub router: worldgen.EndNoiseRouter
-    pub scratch: worldgen.ChunkScratch
-    pub nbt_buf: Vec<u8>
-    pub chunks_generated: u64
-    pub total_gen_ns: u64
-}
-
-/// @derived net/minecraft/world/level/levelgen/NoiseGeneratorSettings
-pub fn EndGenEngine.new(seed: i64) -> EndGenEngine {
-    EndGenEngine {
-        seed,
-        router: worldgen.EndNoiseRouter.new(seed),
-        scratch: worldgen.ChunkScratch.new(),
-        nbt_buf: Vec.with_capacity_u8(65_536u64),
-        chunks_generated: 0u64,
-        total_gen_ns: 0u64,
-    }
-}
-
-/// Generates one authentic 5-biome pre-lit 1.21.1 The End (`DIM1`, `Y = 0..=255`) chunk via
-/// `blood-worldgen` Phase 3, storing sections `Y = 0..=15` in `Chunk.sections[4..20]` and
-/// returning full pre-lit Anvil NBT bytes ready for lossless `DIM1/region/*.mca` persistence.
-///
-/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
-pub fn EndGenEngine.generate_chunk(mut eng: EndGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
-    let t0: u64 = std.perf.now_ns()
-    worldgen.generate_end_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
-    let dt: u64 = std.perf.now_ns() - t0
     eng.chunks_generated += 1u64
-    eng.total_gen_ns += dt
-
-    let blocks_ro = eng.scratch.blocks.view_of()
-    let biomes_ro = eng.scratch.biomes.view_of()
-    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-
-    // Unused below-0 sections (`section_y = -4..-1`)
-    for si in 0u64..4u64 {
-        let sy: i8 = (si.to_i32() - 4i32).to_i8()
-        let sec = ChunkSection.new_air(sy)
-        sec.biome_id = WIRE_BIOME_THE_END
-        sections.push(move sec)
-    }
-
-    // Active 16 End sections (`section_y = 0..=15`, covering Y = 0..255)
-    for esi in 0u64..16u64 {
-        let sy: i8 = esi.to_i8()
-        let b_start: u64 = esi * SECTION_VOLUME
-        let sec = ChunkSection.from_states(sy, blocks_ro[b_start..(b_start + SECTION_VOLUME)])
-        let wg_bio: u8 = biomes_ro[esi * 64u64 + 42u64]
-        sec.biome_id = worldgen_biome_to_wire_id(wg_bio)
-        sections.push(move sec)
-    }
-
-    // Unused above-255 sections (`section_y = 16..=19`)
-    for si in 20u64..SECTIONS_PER_CHUNK {
-        let sy: i8 = (si.to_i32() - 4i32).to_i8()
-        let sec = ChunkSection.new_air(sy)
-        sec.biome_id = WIRE_BIOME_THE_END
-        sections.push(move sec)
-    }
-
-    let chunk = Chunk {
-        pos,
-        sections,
-        dirty_mesh: true,
-        dirty_save: false,
-        revision: 1u64,
-        item_count: 0i64,
-    }
+    eng.placed_entities = entity_chunk_of(proto_entities(eng.seed, eng.land.protos[at]))
     let root = chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, 0i64, ModBlocks {})
-    let wg_bes = collect_worldgen_block_entities(eng.scratch)
-    if wg_bes.len() > 0u64 {
-        apply_block_entities_to_nbt(mut root, wg_bes.view_of())
+    put_chunk_ticks(mut root, feature_ticks(eng.land.protos[at]).view_of())
+    put_unsettled(mut root, eng.land.protos[at].unsettled.view_of(), 4u64, 16u64)
+    let holders = feature_block_entities(eng.land.protos[at])
+    if !holders.is_empty() { apply_block_entities_to_nbt(mut root, holders.view_of()) }
+    put_spawners(mut root, eng.land.protos[at])
+    let raw = anvil.encode_nbt(root)
+    (move chunk, move raw)
+}
+
+/// Where the nearest structure of a name is.
+///
+/// @derived net/minecraft/server/commands/LocateCommand.locateStructure
+pub fn FarGenEngine.locate_structure(mut eng: FarGenEngine, name: str, x: i32, z: i32) -> Option<(i32, i32)> { nearest_named(mut eng.land, name, x, z) }
+
+/// The structure of a name nearest to a block of the land's own world, or `.None`.
+///
+/// @derived net/minecraft/server/commands/LocateCommand.locateStructure
+priv fn nearest_named(mut land: overworld.Land, name: str, x: i32, z: i32) -> Option<(i32, i32)> {
+    let kind: str = name.replace("minecraft:", "")
+    let named: str = match kind {
+        "desert_temple" => "desert_pyramid",
+        "witch_hut" => "swamp_hut",
+        "jungle_temple" => "jungle_pyramid",
+        "abandoned_mineshaft" => "mineshaft",
+        "trial_chamber" => "trial_chambers",
+        "nether_fortress" => "fortress",
+        "bastion" => "bastion_remnant",
+        // Any of the five: stock's tag of them.
+        "village" => "village_plains",
+        _ => kind.clone(),
     }
-    let raw_nbt = anvil.encode_nbt(root)
-    (move chunk, move raw_nbt)
+    for i in 0u64..overworld.STRUCTURE_NAMES.len() {
+        if overworld.STRUCTURE_NAMES[i] == named && overworld.STRUCTURE_KINDS[i] != 0u64 {
+            return land.nearest(i, kind == "village", floor_div_16(x), floor_div_16(z), 100)
+        }
+    }
+    .None
 }
 
 /// @derived net/minecraft/util/Mth.floorDiv
@@ -645,21 +484,7 @@ pub fn OverworldGenEngine.locate_structure(
     } else {
         raw_kind.clone()
     }
-    let named: str = match kind {
-        "desert_temple" => "desert_pyramid",
-        "witch_hut" => "swamp_hut",
-        "jungle_temple" => "jungle_pyramid",
-        "abandoned_mineshaft" => "mineshaft",
-        "trial_chamber" => "trial_chambers",
-        // Any of the five: stock's tag of them.
-        "village" => "village_plains",
-        _ => kind.clone(),
-    }
-    for i in 0u64..overworld.STRUCTURE_NAMES.len() {
-        if overworld.STRUCTURE_NAMES[i] != named || overworld.STRUCTURE_KINDS[i] == 0u64 { continue }
-        let .Some((x, z)) = eng.land.nearest(i, kind == "village", floor_div_16(origin_x), floor_div_16(origin_z), 100) else { return .None }
-        return .Some((x, eng.anchor_height(x, z), z))
-    }
+    if nearest_named(mut eng.land, kind, origin_x, origin_z) is .Some((x, z)) { return .Some((x, eng.anchor_height(x, z), z)) }
     if kind == "stronghold" {
         let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
         let best_x: i32 = 0
@@ -685,55 +510,9 @@ pub fn OverworldGenEngine.locate_structure(
         return if found { .Some((best_x, 28, best_z)) } else { .None }
     }
 
-    if kind == "end_city" {
-        let ocx: i32 = floor_div_16(origin_x)
-        let ocz: i32 = floor_div_16(origin_z)
-        let gx0: i32 = wg_floor_div(ocx, worldgen.END_CITY_SPACING)
-        let gz0: i32 = wg_floor_div(ocz, worldgen.END_CITY_SPACING)
-        let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
-        let best_x: i32 = 0
-        let best_z: i32 = 0
-        let found = false
-        for r in 0i32..=6i32 {
-            for dz in -r..=r {
-                for dx in -r..=r {
-                    let (cx, cz) = worldgen.potential_structure_chunk(
-                        eng.seed,
-                        gx0 + dx,
-                        gz0 + dz,
-                        worldgen.END_CITY_SPACING,
-                        worldgen.END_CITY_SEPARATION,
-                        worldgen.END_CITY_SALT,
-                    )
-                    let wx: i32 = cx * 16 + 8
-                    let wz: i32 = cz * 16 + 8
-                    let r2: i64 = wx.to_i64() * wx.to_i64() + wz.to_i64() * wz.to_i64()
-                    if r2 < 1_048_576i64 {
-                        continue // End cities only spawn past the 1,000-block void gap
-                    }
-                    let ddx: i64 = (wx - origin_x).to_i64()
-                    let ddz: i64 = (wz - origin_z).to_i64()
-                    let d2: i64 = ddx * ddx + ddz * ddz
-                    if d2 < best_dist2 {
-                        best_dist2 = d2
-                        best_x = wx
-                        best_z = wz
-                        found = true
-                    }
-                }
-            }
-            if found {
-                break
-            }
-        }
-        return if found { .Some((best_x, 62, best_z)) } else { .None }
-    }
-
     let (spacing, separation, salt, y_hint, max_r): (i32, i32, i64, i32, i32) = match kind {
         "monument" | "ocean_monument" => (worldgen.OCEAN_MONUMENT_SPACING, worldgen.OCEAN_MONUMENT_SEPARATION, worldgen.OCEAN_MONUMENT_SALT, 39, 16i32),
         "woodland_mansion" | "mansion" => (worldgen.WOODLAND_MANSION_SPACING, worldgen.WOODLAND_MANSION_SEPARATION, worldgen.WOODLAND_MANSION_SALT, 68, 24i32),
-        "fortress" | "nether_fortress" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 60, 8i32),
-        "bastion_remnant" | "bastion" => (worldgen.NETHER_COMPLEX_SPACING, worldgen.NETHER_COMPLEX_SEPARATION, worldgen.NETHER_COMPLEX_SALT, 48, 8i32),
         _ => return .None,
     }
 
@@ -791,86 +570,6 @@ pub fn OverworldGenEngine.locate_structure(
     if found { .Some((best_x, best_y, best_z)) } else { .None }
 }
 
-/// Locates the nearest authentic `blood-worldgen` Phase 5 Nether complex (`fortress` /
-/// `nether_fortress` or `bastion_remnant` / `bastion`) using exact `nether_complexes`
-/// spacing (`27`), separation (`4`), salt (`30084232`), 5-biome Nether climate check,
-/// and exact deterministic deck/courtyard elevation matching `place_nether_structures`.
-///
-/// @derived net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.getPotentialStructureChunk
-pub fn locate_nether_structure(
-    world_seed: i64,
-    router: worldgen.NetherNoiseRouter,
-    raw_kind: str,
-    origin_x: i32,
-    origin_z: i32,
-) -> Option<(i32, i32, i32)> {
-    let kind: str = if raw_kind.starts_with("minecraft:") {
-        raw_kind[10u64..raw_kind.len()].clone()
-    } else {
-        raw_kind.clone()
-    }
-    let want_kind: u8 = match kind {
-        "fortress" | "nether_fortress" => worldgen.NETHER_COMPLEX_FORTRESS,
-        "bastion_remnant" | "bastion" => worldgen.NETHER_COMPLEX_BASTION,
-        _ => return .None,
-    }
-
-    let spacing: i32 = worldgen.NETHER_COMPLEX_SPACING
-    let separation: i32 = worldgen.NETHER_COMPLEX_SEPARATION
-    let salt: i64 = worldgen.NETHER_COMPLEX_SALT
-    let ocx: i32 = floor_div_16(origin_x)
-    let ocz: i32 = floor_div_16(origin_z)
-    let gx0: i32 = wg_floor_div(ocx, spacing)
-    let gz0: i32 = wg_floor_div(ocz, spacing)
-
-    let best_dist2: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
-    let best_x: i32 = 0
-    let best_y: i32 = 56
-    let best_z: i32 = 0
-    let found = false
-
-    for r in 0i32..=10i32 {
-        for dz in -r..=r {
-            for dx in -r..=r {
-                if r > 0i32 && dx != -r && dx != r && dz != -r && dz != r {
-                    continue
-                }
-                let cgx: i32 = gx0 + dx
-                let cgz: i32 = gz0 + dz
-                let (cx, cz) = worldgen.potential_structure_chunk(world_seed, cgx, cgz, spacing, separation, salt)
-                let wx: i32 = cx * 16 + 8
-                let wz: i32 = cz * 16 + 8
-                let bio: u8 = worldgen.sample_nether_biome(router, wx, wz)
-                let ck: u8 = worldgen.nether_complex_kind(world_seed, cgx, cgz, bio)
-                if ck != want_kind {
-                    continue
-                }
-                let ddx: i64 = (wx - origin_x).to_i64()
-                let ddz: i64 = (wz - origin_z).to_i64()
-                let d2: i64 = ddx * ddx + ddz * ddz
-                if d2 < best_dist2 {
-                    let ay: i32 = if want_kind == worldgen.NETHER_COMPLEX_FORTRESS {
-                        let h: u64 = worldgen.pos_hash_10(world_seed, wx, 59i32, wz)
-                        56i32 + (h % 11u64).to_i32()
-                    } else {
-                        let h: u64 = worldgen.pos_hash_10(world_seed, wx, 47i32, wz)
-                        44i32 + (h % 11u64).to_i32()
-                    }
-                    best_dist2 = d2
-                    best_x = wx
-                    best_y = ay
-                    best_z = wz
-                    found = true
-                }
-            }
-        }
-        if found {
-            break
-        }
-    }
-    if found { .Some((best_x, best_y, best_z)) } else { .None }
-}
-
 /// The nearest cell of an Overworld biome around a block, or `.None` within 6400 blocks.
 ///
 /// @derived net/minecraft/server/commands/LocateCommand.locateBiome
@@ -878,284 +577,34 @@ pub fn OverworldGenEngine.locate_biome(mut eng: OverworldGenEngine, raw_biome: s
     eng.land.climate.locate(if raw_biome.contains(":") { raw_biome.clone() } else { "minecraft:${raw_biome}" }, x, y, z)
 }
 
-// ---------------------------------------------------------------------------
-// Authentic Deterministic Nether (`DIM-1`, Y=0..=127) & The End (`DIM1`, Y=0..=255)
-// ---------------------------------------------------------------------------
-
-/// @derived net/minecraft/world/level/levelgen/PositionalRandomFactory
-@inline(always)
-@overflow(wrap)
-priv fn dim_hash3(x: i64, y: i64, z: i64, seed: u64) -> u64 {
-    let h: u64 = (x.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
-        ^ (y.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
-        ^ (z.to_u64() * 0x94D0_49BB_1331_11EBu64)
-        ^ seed
-    h ^= h >> 30u64
-    h *= 0xBF58_476D_1CE4_E5B9u64
-    h ^= h >> 27u64
-    h *= 0x94D0_49BB_1331_11EBu64
-    h ^ (h >> 31u64)
-}
-
-/// @derived net/minecraft/world/level/levelgen/synth/PerlinNoise
-@inline(always)
-priv fn smooth_2d_height(wx: i64, wz: i64, shift: u64, seed: u64) -> i64 {
-    let step: i64 = (1u64 << shift).to_i64()
-    let gx: i64 = if wx >= 0i64 { wx / step } else { (wx - step + 1i64) / step }
-    let gz: i64 = if wz >= 0i64 { wz / step } else { (wz - step + 1i64) / step }
-    let fx: i64 = wx - gx * step
-    let fz: i64 = wz - gz * step
-    let v00: i64 = (dim_hash3(gx, 0i64, gz, seed) & 255u64).to_i64()
-    let v10: i64 = (dim_hash3(gx + 1i64, 0i64, gz, seed) & 255u64).to_i64()
-    let v01: i64 = (dim_hash3(gx, 0i64, gz + 1i64, seed) & 255u64).to_i64()
-    let v11: i64 = (dim_hash3(gx + 1i64, 0i64, gz + 1i64, seed) & 255u64).to_i64()
-    let ix0: i64 = (v00 * (step - fx) + v10 * fx) / step
-    let ix1: i64 = (v01 * (step - fx) + v11 * fx) / step
-    (ix0 * (step - fz) + ix1 * fz) / step
-}
-
-/// Generates an authentic Minecraft 1.21.1 Nether (`DIM-1`, `Y = 0..=127`) chunk stored in
-/// sections `4..20` (`section_y = 0..=15`) with bedrock floor/roof, lava ocean (`y <= 31`),
-/// sculpted netherrack/soul_sand/blackstone caverns, glowstone ceiling clusters, and
-/// `minecraft:nether_wastes` biome (`35`).
-///
-/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
-@overflow(wrap)
-pub fn generate_nether_chunk(pos: ChunkPos, seed: u64) -> Chunk {
-    let nseed: u64 = seed ^ 0x4E45_5448_4552_1211u64
-    let base_wx: i64 = pos.x.to_i64() * 16i64
-    let base_wz: i64 = pos.z.to_i64() * 16i64
-
-    let floor_h: [i32; 256] = [48i32; 256]
-    let ceil_h: [i32; 256] = [104i32; 256]
-    let soul_mask: [u8; 256] = [0u8; 256]
-
-    for lz in 0u64..16u64 {
-        for lx in 0u64..16u64 {
-            let wx: i64 = base_wx + lx.to_i64()
-            let wz: i64 = base_wz + lz.to_i64()
-            let idx: u64 = (lz << 4u64) | lx
-            let n1: i64 = smooth_2d_height(wx, wz, 4u64, nseed)
-            let n2: i64 = smooth_2d_height(wx, wz, 3u64, nseed ^ 0xA5A5_1234u64)
-            let fh: i32 = 24i32 + ((n1 * 38i64 + n2 * 14i64) / 256i64).to_i32()
-            let ch: i32 = 88i32 + ((n2 * 24i64) / 256i64).to_i32()
-            // Keep a solid cavern shelf around origin so arrival portals have clean footing
-            let d2: i64 = wx * wx + wz * wz
-            if d2 < 144i64 && fh < 48i32 {
-                fh = 48i32
-            }
-            if ch < fh + 14i32 {
-                ch = fh + 14i32
-            }
-            if ch > 120i32 {
-                ch = 120i32
-            }
-            floor_h[idx] = fh
-            ceil_h[idx] = ch
-            let sm: i64 = smooth_2d_height(wx, wz, 4u64, nseed ^ 0x55AA_9911u64)
-            soul_mask[idx] = if sm > 196i64 { 1u8 } else if sm < 56i64 { 2u8 } else { 0u8 }
-        }
-    }
-
-    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-    let buf: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
-
-    for si in 0u64..SECTIONS_PER_CHUNK {
-        let sy_i32: i32 = si.to_i32() - 4i32
-        let sy: i8 = sy_i32.to_i8()
-        if sy_i32 < 0i32 || sy_i32 >= 8i32 {
-            // Below y=0 (unused in Nether) and above y=127 (Nether roof sky) are pure air
-            let sec = ChunkSection.new_air(sy)
-            sec.biome_id = WIRE_BIOME_NETHER_WASTES
-            sections.push(move sec)
-            continue
-        }
-        let sec_min_y: i32 = sy_i32 * 16i32
-        let bmut = buf.slice_mut(0u64, SECTION_VOLUME)
-        for ly in 0u64..16u64 {
-            let wy: i32 = sec_min_y + ly.to_i32()
-            let y_off: u64 = ly << 8u64
-            for lz in 0u64..16u64 {
-                let wz: i64 = base_wz + lz.to_i64()
-                let yz_off: u64 = y_off | (lz << 4u64)
-                for lx in 0u64..16u64 {
-                    let wx: i64 = base_wx + lx.to_i64()
-                    let cidx: u64 = (lz << 4u64) | lx
-                    let fh: i32 = floor_h[cidx]
-                    let ch: i32 = ceil_h[cidx]
-                    let sm: u8 = soul_mask[cidx]
-                    let st: u16 = if wy == 0i32 || wy == 127i32 {
-                        BEDROCK_1211_STATE
-                    } else if wy <= 4i32 {
-                        let bh: u64 = dim_hash3(wx, wy.to_i64(), wz, nseed) & 3u64
-                        if bh >= wy.to_u64() { BEDROCK_1211_STATE } else { NETHERRACK_1211_STATE }
-                    } else if wy >= 123i32 {
-                        let bh: u64 = dim_hash3(wx, wy.to_i64(), wz, nseed) & 3u64
-                        if bh >= (127i32 - wy).to_u64() { BEDROCK_1211_STATE } else { NETHERRACK_1211_STATE }
-                    } else if wy <= fh {
-                        if wy >= fh - 2i32 && sm == 1u8 && fh <= 38i32 {
-                            SOUL_SAND_1211_STATE
-                        } else if sm == 2u8 && wy >= fh - 4i32 {
-                            BLACKSTONE_1211_STATE
-                        } else {
-                            NETHERRACK_1211_STATE
-                        }
-                    } else if wy >= ch {
-                        // Occasional glowstone clusters hanging from the Nether cavern ceiling
-                        if wy == ch && (dim_hash3(wx >> 1i64, wy.to_i64(), wz >> 1i64, nseed) & 31u64) == 0u64 {
-                            GLOWSTONE_1211_STATE
-                        } else if sm == 2u8 && wy <= ch + 2i32 {
-                            BASALT_1211_STATE
-                        } else {
-                            NETHERRACK_1211_STATE
-                        }
-                    } else if wy <= 31i32 {
-                        LAVA_STATE
-                    } else {
-                        AIR_STATE
-                    }
-                    bmut[yz_off | lx] = st
-                }
-            }
-        }
-        let sec = ChunkSection.from_states(sy, buf.view_of())
-        sec.biome_id = WIRE_BIOME_NETHER_WASTES
-        sections.push(move sec)
-    }
-
-    Chunk {
-        pos,
-        sections,
-        dirty_mesh: true,
-        dirty_save: false,
-        revision: 1u64,
-        item_count: 0i64,
-    }
-}
-
-/// Generates an authentic Minecraft 1.21.1 The End (`DIM1`, `Y = 0..=255`) chunk stored in
-/// sections `4..20` (`section_y = 0..=15`) with the main End Stone island around `(0, 0)`,
-/// 8 obsidian pillars around `r = 42`, bedrock exit fountain at `(0, 62, 0)`, iconic `5x5`
-/// obsidian arrival platform at `(100, 48, 0)`, outer islands, and `minecraft:the_end` biome (`55`).
-///
-/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.fillFromNoise
-@overflow(wrap)
-pub fn generate_end_chunk(pos: ChunkPos, seed: u64) -> Chunk {
-    let eseed: u64 = seed ^ 0x5448_455F_454E_4421u64
-    let base_wx: i64 = pos.x.to_i64() * 16i64
-    let base_wz: i64 = pos.z.to_i64() * 16i64
-
-    // Obsidian pillar centers on the main End island (8 classic ring pillars at radius ~42)
-    let p_x: [i64; 8] = [42i64, 30i64, 0i64, -30i64, -42i64, -30i64, 0i64, 30i64]
-    let p_z: [i64; 8] = [0i64, 30i64, 42i64, 30i64, 0i64, -30i64, -42i64, -30i64]
-    let p_h: [i32; 8] = [82i32, 88i32, 94i32, 85i32, 91i32, 97i32, 84i32, 90i32]
-
-    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
-    let buf: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
-
-    for si in 0u64..SECTIONS_PER_CHUNK {
-        let sy_i32: i32 = si.to_i32() - 4i32
-        let sy: i8 = sy_i32.to_i8()
-        if sy_i32 < 0i32 || sy_i32 > 7i32 {
-            let sec = ChunkSection.new_air(sy)
-            sec.biome_id = WIRE_BIOME_THE_END
-            sections.push(move sec)
-            continue
-        }
-        let sec_min_y: i32 = sy_i32 * 16i32
-        let bmut = buf.slice_mut(0u64, SECTION_VOLUME)
-        let any_block = false
-
-        for ly in 0u64..16u64 {
-            let wy: i32 = sec_min_y + ly.to_i32()
-            let y_off: u64 = ly << 8u64
-            for lz in 0u64..16u64 {
-                let wz: i64 = base_wz + lz.to_i64()
-                let yz_off: u64 = y_off | (lz << 4u64)
-                for lx in 0u64..16u64 {
-                    let wx: i64 = base_wx + lx.to_i64()
-                    let st: u16 = AIR_STATE
-
-                    // 1. Iconic 5x5 obsidian arrival platform at (100, 48, 0) (x in 98..=102, z in -2..=2)
-                    if wy == 48i32 && wx >= 98i64 && wx <= 102i64 && wz >= -2i64 && wz <= 2i64 {
-                        st = OBSIDIAN_1211_STATE
-                    } else if wy >= 49i32 && wy <= 52i32 && wx >= 98i64 && wx <= 102i64 && wz >= -2i64 && wz <= 2i64 {
-                        st = AIR_STATE
-                    } else {
-                        let d2: i64 = wx * wx + wz * wz
-                        // 2. Main central End Stone island (`r <= 74`)
-                        if d2 <= 5476i64 {
-                            let bump: i64 = smooth_2d_height(wx, wz, 4u64, eseed)
-                            let top_y: i32 = 60i32 + ((bump * 6i64) / 256i64).to_i32() - ((d2 * 10i64) / 5476i64).to_i32()
-                            let bot_y: i32 = 34i32 + ((d2 * 22i64) / 5476i64).to_i32()
-                            if wy >= bot_y && wy <= top_y {
-                                st = END_STONE_1211_STATE
-                            }
-                            // Bedrock exit portal fountain at origin (0, 62, 0)
-                            if d2 <= 9i64 && wy == 62i32 {
-                                if d2 <= 4i64 {
-                                    st = END_PORTAL_STATE
-                                } else {
-                                    st = BEDROCK_1211_STATE
-                                }
-                            } else if wx == 0i64 && wz == 0i64 && wy >= 61i32 && wy <= 65i32 {
-                                st = BEDROCK_1211_STATE
-                            }
-                            // Obsidian pillars
-                            for pi in 0u64..8u64 {
-                                let pdx: i64 = wx - p_x[pi]
-                                let pdz: i64 = wz - p_z[pi]
-                                if pdx * pdx + pdz * pdz <= 4i64 && wy >= 50i32 && wy <= p_h[pi] {
-                                    st = OBSIDIAN_1211_STATE
-                                    break
-                                }
-                            }
-                        } else if d2 >= 25_600i64 {
-                            // 3. Outer End islands beyond r >= 160
-                            let island_n: i64 = smooth_2d_height(wx, wz, 5u64, eseed ^ 0x1122_3344u64)
-                            if island_n > 170i64 {
-                                let thickness: i32 = ((island_n - 170i64) / 6i64).to_i32()
-                                let top_y: i32 = 58i32 + thickness
-                                let bot_y: i32 = 52i32 - thickness
-                                if wy >= bot_y && wy <= top_y {
-                                    st = END_STONE_1211_STATE
-                                }
-                            }
-                        }
-                    }
-
-                    if st != AIR_STATE {
-                        any_block = true
-                    }
-                    bmut[yz_off | lx] = st
-                }
-            }
-        }
-
-        let sec = if any_block {
-            ChunkSection.from_states(sy, buf.view_of())
-        } else {
-            ChunkSection.new_air(sy)
-        }
-        sec.biome_id = WIRE_BIOME_THE_END
-        sections.push(move sec)
-    }
-
-    Chunk {
-        pos,
-        sections,
-        dirty_mesh: true,
-        dirty_save: false,
-        revision: 1u64,
-        item_count: 0i64,
-    }
-}
-
 /// The minecarts, a hut's witch and cat, and the template entities placed in a chunk, moved to where they stand, each with an id of its own.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
 /// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
 priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: worldgen.ChunkScratch, seed: i64, proto: overworld.Proto) -> Vec<u8> {
+    let items = proto_entities(seed, proto)
+    for i in 0u64..scratch.jigsaw.placed.len() {
+        let .Some(lib) = router.structures else { break }
+        let at = scratch.jigsaw.placed[i]
+        let e = lib.templates[at.template.to_u64()].entities[at.entity.to_u64()]
+        let .Ok(root) = try anvil.decode_nbt(e.nbt.view_of()) else { continue }
+        let c = move root.value
+        let (yaw, pitch) = read_float_pair(c, "Rotation")
+        c.set("Pos", double_triple_tag(at.x, at.y, at.z))
+        c.set("Rotation", float_pair_tag(yaw + at.turn, pitch))
+        c.set("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, at.x, at.y, at.z) })
+        items.push(anvil.NbtTag.Compound { compound: move c })
+    }
+    entity_chunk_of(move items)
+}
+
+/// What generation put to live in a chunk, but for what the old generator of the overworld adds.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeEntities
+/// @derived net/minecraft/world/level/levelgen/structure/structures/SwampHutPiece.postProcess
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$EndCityPiece.handleDataMarker
+/// @derived net/minecraft/world/level/levelgen/feature/SpikeFeature.placeSpike
+priv fn proto_entities(seed: i64, proto: overworld.Proto) -> Vec<anvil.NbtTag> {
     let items: Vec<anvil.NbtTag> = []
     let carts = proto.carts
     for i in 0u64..carts.len() {
@@ -1185,26 +634,22 @@ priv fn structure_entities_nbt(router: worldgen.OverworldNoiseRouter, scratch: w
         let c = anvil.NbtCompound.with_capacity(6u64)
         c.push("id", anvil.NbtTag.String { v: d.kind.clone() })
         c.push("Pos", double_triple_tag(x, y, z))
-        c.push("Rotation", float_pair_tag(0.0f32, 0.0f32))
+        c.push("Rotation", float_pair_tag(d.turn, 0.0f32))
         // The two of a hut are told apart by more than their place.
         c.push("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, x, y + (i + 1u64).to_f64(), z) })
-        c.push("PersistenceRequired", anvil.NbtTag.Byte { v: 1i8 })
+        if d.kind == "minecraft:witch" || d.kind == "minecraft:cat" { c.push("PersistenceRequired", anvil.NbtTag.Byte { v: 1i8 }) }
+        if d.kind == "minecraft:end_crystal" { c.push("ShowBottom", anvil.NbtTag.Byte { v: 1i8 }) }
         if d.kind == "minecraft:cat" { c.push("variant", anvil.NbtTag.String { v: "minecraft:all_black" }) }
         items.push(anvil.NbtTag.Compound { compound: move c })
     }
-    for i in 0u64..scratch.jigsaw.placed.len() {
-        let .Some(lib) = router.structures else { break }
-        let at = scratch.jigsaw.placed[i]
-        let e = lib.templates[at.template.to_u64()].entities[at.entity.to_u64()]
-        let .Ok(root) = try anvil.decode_nbt(e.nbt.view_of()) else { continue }
-        let c = move root.value
-        let (yaw, pitch) = read_float_pair(c, "Rotation")
-        c.set("Pos", double_triple_tag(at.x, at.y, at.z))
-        c.set("Rotation", float_pair_tag(yaw + at.turn, pitch))
-        c.set("UUID", anvil.NbtTag.IntArray { items: structure_uuid(seed, at.x, at.y, at.z) })
-        items.push(anvil.NbtTag.Compound { compound: move c })
-    }
-    if items.len() == 0u64 { return [] }
+    items
+}
+
+/// An entity chunk of so many entities, as it is saved, or nothing when there are none.
+///
+/// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
+priv fn entity_chunk_of(move items: Vec<anvil.NbtTag>) -> Vec<u8> {
+    if items.is_empty() { return [] }
     let top = anvil.NbtCompound.new()
     top.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
     anvil.encode_nbt(anvil.NbtRoot.unnamed(move top))

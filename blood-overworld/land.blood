@@ -437,6 +437,40 @@ pub fn Land.height(l: Land, map: u64, x: i32, z: i32) -> i32 {
     l.protos[s].maps[map * 256u64 + column_of(x, z)]
 }
 
+/// The biomes of a chunk of the Nether or the End, one for each 4 x 4 columns, `z` then `x`.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.fillBiomesFromNoise
+pub fn Land.column_biomes(l: Land, cx: i32, cz: i32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0i32..16 { out[i.to_i64().to_u64()] = if l.world == NETHER { l.nether[0].biome_at(cx * 4 + i % 4, cz * 4 + i / 4) } else { l.end[0].biome_at(cx, cz) } }
+    out
+}
+
+/// The nearest place with a biome of this world, looked for as far as the game does.
+///
+/// @derived net/minecraft/world/level/biome/BiomeSource.findClosestBiome3d
+/// @derived net/minecraft/core/BlockPos.spiralAround
+pub fn Land.locate_biome(mut l: Land, name: str, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    if l.world == OVERWORLD { return l.climate.locate(name, x, y, z) }
+    let names = if l.world == NETHER { NETHER_BIOMES } else { END_BIOMES }
+    let want: u64 = for i in 0u64..names.len() { if names[i] == name { break i } } else { return .None }
+    let east: [i32; 4] = [1, 0, -1, 0]
+    let south: [i32; 4] = [0, 1, 0, -1]
+    let (px, pz): (i32, i32) = (0, 0)
+    for leg in 0u64..=800u64 {
+        for step in 0u64..=leg / 2u64 {
+            let (bx, bz): (i32, i32) = (x + px * 32, z + pz * 32)
+            let here: u8 = if l.world == NETHER { l.nether[0].biome_at(bx >> 2, bz >> 2) } else { l.end[0].biome_at(bx >> 4, bz >> 4) }
+            if here.to_u64() == want { return .Some((bx, y, bz)) }
+            // The last leg stops one short.
+            if leg == 800u64 && step + 1u64 == 400u64 { return .None }
+            px += east[leg % 4u64]
+            pz += south[leg % 4u64]
+        }
+    }
+    .None
+}
+
 /// The biome of a block, as a place in `BIOME_NAMES`.
 ///
 /// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
