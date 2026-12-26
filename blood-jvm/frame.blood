@@ -169,6 +169,15 @@ priv fn exec_native_frame(
         if try_stack_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
             return ret
         }
+        if try_module_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_scan_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_opcode_native(mut vm, class_id, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
         if try_record_native(mut vm, cname, mname, native_args.view_of())? is .Some(ret) {
             return ret
         }
@@ -277,7 +286,7 @@ priv fn exec_method_frame(
     let ops0 = if prof_on { vm.state.ops_executed } else { 0u64 }
     let outer_child = vm.state.profile_child_ops
     vm.state.profile_child_ops = 0u64
-    let monitor = if (m_flags & ACC_SYNCHRONIZED) != 0u16 { method_monitor(mut vm, class_id, m_flags, base_local)? } else { 0u64 }
+    let monitor = if (m_flags & ACC_SYNCHRONIZED) != 0u16 && !vm.classes.view_of()[cidx].methods.view_of()[method_idx].locks_itself { method_monitor(mut vm, class_id, m_flags, base_local)? } else { 0u64 }
     if monitor != 0u64 { monitor_enter(mut vm, monitor, base_sp, base_local + max_locals) }
     // A handler catches what any instruction of its frame raises, VM errors included.
     let pc: u64 = 0u64

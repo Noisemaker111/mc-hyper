@@ -20,7 +20,8 @@ typedef struct {
     size_t len, cap;
     uintptr_t low;
     volatile int resumed;
-    int sunk;
+    // Above every live frame of a sunk thread, 0 for one that is not.
+    uintptr_t top;
 } JvmGreen;
 
 // One per VM: its threads by slot, and where its sunk threads' frames start (`green_bridge.c`).
@@ -39,6 +40,8 @@ typedef struct {
 static __declspec(thread) JvmGreenSpace *g_space;
 static __declspec(thread) uintptr_t g_base;
 static __declspec(thread) volatile uint32_t g_first;
+// Where the last level of a sinking thread called from.
+static __declspec(thread) uintptr_t g_level;
 
 static void g_fail(const char *what) {
     fprintf(stderr, "blood-jvm green threads: %s\n", what);
@@ -90,7 +93,7 @@ static __declspec(noinline) __attribute__((optnone)) void g_transfer(uint32_t fr
     RtlCaptureContext(&f->ctx);
     if (f->resumed) return;
     f->resumed = 1;
-    f->len = (f->sunk ? g_space->floor : g_base) - f->low;
+    f->len = (f->top ? f->top : g_base) - f->low;
     if (f->len > f->cap) {
         free(f->copy);
         f->cap = f->len + f->len / 2;
@@ -122,8 +125,14 @@ __declspec(noinline) uint32_t jvm_green_sunk(uint64_t *vm, size_t n, uint32_t se
     (void)n;
     ++*vm;
     if (!g_space->floor) g_space->floor = (g_base - JVM_GREEN_HEADROOM) & ~(uintptr_t)15;
-    if ((uintptr_t)_AddressOfReturnAddress() >= g_space->floor - JVM_GREEN_DEPTH) return 0;
-    g_slot(self)->sunk = 1;
+    // Above the caller's home space, which this call may still write.
+    uintptr_t here = (uintptr_t)_AddressOfReturnAddress() + 5 * sizeof(void *);
+    if (here >= g_space->floor - JVM_GREEN_DEPTH) {
+        g_level = here;
+        return 0;
+    }
+    // The level above is never returned to, so only what lies under its call is alive: the caller's own frame on.
+    g_slot(self)->top = g_level > here && g_level <= g_space->floor ? g_level : g_space->floor;
     return 1;
 }
 

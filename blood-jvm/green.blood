@@ -1,6 +1,6 @@
 /// Java threads as green threads on one OS thread. Each has its own operand and local arenas; its native frames
 /// are copied aside while it is suspended (`green_bridge.c`). Threads switch only where Java blocks or yields
-/// (`park`, `wait`, `sleep`, `yield`, `onSpinWait`, a held monitor, a class another thread is initializing).
+/// (`park`, `wait`, `sleep`, `yield`, a long `onSpinWait` loop, a held monitor, a class another thread is initializing).
 namespace jvm
 
 /// Operand and local slots of a started thread; the primordial thread keeps the VM's larger arenas.
@@ -88,6 +88,10 @@ pub struct Green {
     pub switches: u64
     /// Library callbacks the running thread is inside; saved with the thread.
     pub in_callback: u32
+    /// Where a `Thread` keeps whether it was interrupted: asked of every waiting thread at every switch.
+    pub interrupted_slot: Option<u64>
+    /// How often the running thread has spun since it last gave way.
+    pub spins: u32
     /// When a running thread was last made to give way.
     pub sliced_at: u64
     /// A host calls methods of a program that has no `main` to outlive: a call returns when its own thread does,
@@ -121,6 +125,8 @@ pub fn Green.new() -> Green {
         monitors: Map.new(), clinit_owner: Map.new(), home: [], result: .None, primordial_error: .None, fatal: .None,
         switches: 0u64,
         in_callback: 0u32,
+        interrupted_slot: .None,
+        spins: 0u32,
         sliced_at: 0u64,
         embedded: false,
         late_starts: false,
@@ -201,12 +207,17 @@ pub fn green_block(mut vm: Vm, block: Block, sp: u64, locals_top: u64) needs { A
     let record = save_thread(mut vm.state, slot, block, std.num.max(sp, vm.state.frame_sp_top), std.num.max(locals_top, vm.state.frame_locals_top))
     vm.state.green.threads.push(move record)
     vm.state.green.current = 0u32
+    vm.state.green.spins = 0u32
     vm.state.green.switches += 1u64
     AotBridgeC.green_switch(mut vm.state.green.epoch, slot, 0u32)
 }
 
 /// How long a thread that never blocks runs before the others get a turn.
 priv const GREEN_SLICE_NS: u64 = 10000000u64
+
+/// How often a thread may spin before it gives way. The JDK's own waits spin at most 256 times before they park
+/// (`ForkJoinPool.awaitWork`, `Phaser`), which costs less than one switch; a loop with no end still lets the others run.
+priv const GREEN_SPINS: u32 = 512u32
 
 /// At a loop checkpoint: give way if this thread's slice is over. Without it a thread spinning on another's write
 /// never sees it.
@@ -232,10 +243,13 @@ pub fn green_spawn(mut vm: Vm, thread: u32) {
 
 /// @derived java/lang/Thread.interrupted
 priv fn green_interrupted(vm: Vm, thread: u32) -> bool {
-    if instance_slot(vm, thread, "interrupted") is .Some(at) {
-        return vm.state.heap.fields_of(at.0)[at.1] == jval_int(1i32)
+    if thread == 0u32 { return false }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[thread.to_u64() - 1u64] else { return false }
+    let slot = if vm.state.green.interrupted_slot is .Some(known) { known } else {
+        let .Some(at) = instance_slot(vm, thread, "interrupted") else { return false }
+        at.1
     }
-    false
+    vm.state.heap.fields_of(idx.to_u64())[slot] == jval_int(1i32)
 }
 
 /// @derived java/lang/Thread.interrupted
@@ -300,10 +314,6 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
         // Only the host can go on.
         if vm.state.green.request is .Some(_) { return .None }
         let now = std.perf.now_ns()
-        let holding = 0u64
-        for i in 0u64..vm.state.green.threads.len() {
-            if green_holds_exit(vm, i) { holding += 1u64 }
-        }
         if vm.state.green.embedded && !(for t in vm.state.green.threads.view_of() { if t.slot == 1u32 { break true } } else { false }) {
             // The call is done: what is ready gets a short turn, and nothing is waited for.
             if now >= vm.state.green.linger_until { return .None }
@@ -312,7 +322,7 @@ priv fn green_next(mut vm: Vm) -> Option<u64> needs { AotBridgeC } fails { JvmEr
             }
             return .None
         }
-        if holding == 0u64 && !vm.state.green.embedded { return .None }
+        if !vm.state.green.embedded && !(for i in 0u64..vm.state.green.threads.len() { if green_holds_exit(vm, i) { break true } } else { false }) { return .None }
         // The program that made this call is waiting too, so a call nobody will wake must end.
         if vm.state.green.embedded && now - since > EMBEDDED_WAIT_NS {
             fail .TypeMismatch { detail: "the call waited ${EMBEDDED_WAIT_NS / 1_000_000_000u64} s and nothing woke it: ${waiting_call(vm)}" }
@@ -460,6 +470,8 @@ priv fn green_sink(mut vm: Vm, slot: u32, class_id: u32, method_idx: u64, depth:
 pub fn green_run(mut vm: Vm, class_id: u32, method_idx: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let primordial = save_thread(mut vm.state, 1u32, .Ready, 0u64, 0u64)
     primordial.started = false
+    // Every kind of `Thread` keeps the field in the slot `Thread` gave it.
+    if vm.state.green.interrupted_slot is .None && instance_slot(vm, vm.state.main_thread_ref, "interrupted") is .Some(at) { vm.state.green.interrupted_slot = .Some(at.1) }
     primordial.thread_depth = 0u32
     vm.state.green.threads.push(move primordial)
     // The call's own thread goes first; threads an earlier call left run when it blocks or yields.
@@ -777,6 +789,10 @@ pub fn try_green_native(
     }
     if thread_class && (name == "yield0" || name == "onSpinWait") {
         vm.state.native_calls += 1u64
+        if name == "onSpinWait" {
+            vm.state.green.spins += 1u32
+            if vm.state.green.spins < GREEN_SPINS { return .Some(.None) }
+        }
         green_block(mut vm, .Ready, sp, locals_top)
         return .Some(.None)
     }

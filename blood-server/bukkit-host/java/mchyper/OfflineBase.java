@@ -35,6 +35,21 @@ public abstract class OfflineBase implements OfflinePlayer {
     public Player getPlayer() { return Bukkit.getPlayer(id); }
     public boolean hasPlayedBefore() { return data(id).exists(); }
     /** When the server last saved the player; 0 for one it never saw. */
+    /** Where the server last saved the player; null for one it never saw. */
+    public org.bukkit.Location getLocation() {
+        File saved = data(id);
+        if (!saved.exists()) return null;
+        try {
+            var tag = net.minecraft.nbt.NbtIo.readCompressed(saved.toPath(), net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+            var at = tag.getList("Pos", 6);
+            var turned = tag.getList("Rotation", 5);
+            int dim = switch (tag.getString("Dimension")) { case "minecraft:the_nether" -> 1; case "minecraft:the_end" -> 2; default -> 0; };
+            return new org.bukkit.Location(Bukkit.getWorlds().get(dim), at.getDouble(0), at.getDouble(1), at.getDouble(2),
+                    turned.getFloat(0), turned.getFloat(1));
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
     public long getLastPlayed() { return data(id).lastModified(); }
     public boolean isOp() { return name != null && Log.ops.contains(name); }
     public com.destroystokyo.paper.profile.PlayerProfile getPlayerProfile() { return Bukkit.createProfile(id, name); }

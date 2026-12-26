@@ -18,7 +18,8 @@ typedef struct {
     unsigned char *copy;
     size_t len, cap;
     uintptr_t low;
-    int sunk;
+    // Above every live frame of a sunk thread, 0 for one that is not.
+    uintptr_t top;
 } JvmGreen;
 
 // One per VM: its threads by slot, and where its sunk threads' frames start.
@@ -40,6 +41,8 @@ static __thread ucontext_t g_copier;
 static __thread unsigned char *g_copier_stack;
 static __thread uint32_t g_from, g_to;
 static __thread volatile uint32_t g_first;
+// Where the last level of a sinking thread called from.
+static __thread uintptr_t g_level;
 
 #define JVM_GREEN_COPIER_STACK ((size_t)64 << 10)
 
@@ -67,7 +70,7 @@ static void g_copy_loop(void) {
     for (;;) {
         if (g_from != UINT32_MAX) {
             JvmGreen *from = g_slot(g_from);
-            from->len = (from->sunk ? g_space->floor : g_base) - from->low;
+            from->len = (from->top ? from->top : g_base) - from->low;
             if (from->len > from->cap) {
                 free(from->copy);
                 from->cap = from->len + from->len / 2;
@@ -130,8 +133,13 @@ __attribute__((noinline)) uint32_t jvm_green_sunk(uint64_t *vm, size_t n, uint32
     (void)n;
     ++*vm;
     if (!g_space->floor) g_space->floor = (g_base - JVM_GREEN_HEADROOM) & ~(uintptr_t)15;
-    if ((uintptr_t)__builtin_frame_address(0) >= g_space->floor - JVM_GREEN_DEPTH) return 0;
-    g_slot(self)->sunk = 1;
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0) + 2 * sizeof(void *);
+    if (here >= g_space->floor - JVM_GREEN_DEPTH) {
+        g_level = here;
+        return 0;
+    }
+    // The level above is never returned to, so only what lies under its call is alive: the caller's own frame on.
+    g_slot(self)->top = g_level > here && g_level <= g_space->floor ? g_level : g_space->floor;
     return 1;
 }
 

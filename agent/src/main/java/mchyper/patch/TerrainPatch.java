@@ -57,11 +57,14 @@ public final class TerrainPatch extends FamilyPatch {
         Terrain.pin(name.replace('/', '.'), why);
         if (!why.isEmpty()) return new ZipSwap.Result(null, "not the code Blood repeats, terrain stays stock: " + why);
         if (name.equals(CHUNK)) {
+            // a height query never comes to this method, so what mods put into it must be known to be nothing to such a query
+            String more = Hooks.pinned(loader, bytes, name, "getInterpolatedState", "()L" + STATE + ";", "4416127597182364");
+            if (!more.isEmpty()) Terrain.refuseHeights(more);
             ZipSwap.Result r = chunk(bytes);
             if (r.bytes == null) Terrain.pin(name.replace('/', '.'), r.detail);
             return r;
         }
-        return name.equals(GENERATOR) ? loop(bytes) : new ZipSwap.Result(null, "checked: the code Blood repeats; nothing to rewrite here");
+        return name.equals(GENERATOR) ? heights(loader, name, bytes, loop(bytes)) : new ZipSwap.Result(null, "checked: the code Blood repeats; nothing to rewrite here");
     }
 
     /** NoiseChunk: its block rule asks the chunk's Terrain first, and the position can be moved without interpolating. */
@@ -147,6 +150,46 @@ public final class TerrainPatch extends FamilyPatch {
         m.visitInsn(Opcodes.IMUL);
         m.visitFieldInsn(Opcodes.PUTFIELD, CHUNK, to, "I");
         return m;
+    }
+
+    /** getBaseHeight asks Terrain before it builds a column. */
+    private static ZipSwap.Result heights(ClassLoader loader, String name, byte[] bytes, ZipSwap.Result loop) {
+        if (loop.bytes == null) return loop;
+        String random = "L" + LEVELGEN + "RandomState;", access = "Lnet/minecraft/world/level/LevelHeightAccessor;", optional = "Ljava/util/OptionalInt;", test = "Ljava/util/function/Predicate;",
+            base = "(IIL" + LEVELGEN + "Heightmap$Types;" + access + random + ")I", column = "(" + access + random + "IILorg/apache/commons/lang3/mutable/MutableObject;" + test + ")" + optional;
+        String why = Hooks.pinned(loader, bytes, name, "getBaseHeight", base, "4953bdc424d27f2d");
+        if (why.isEmpty()) why = Hooks.pinned(loader, bytes, name, "iterateNoiseColumn", column, "3ac6fed59ad6fbfd");
+        if (!why.isEmpty()) { Terrain.refuseHeights(why); return loop; }
+        ClassNode c = new ClassNode();
+        new ClassReader(loop.bytes).accept(c, ClassReader.EXPAND_FRAMES);
+        MethodInsnNode at = null;
+        for (AbstractInsnNode i : Hooks.method(c, "getBaseHeight", base).instructions) if (i instanceof MethodInsnNode && ((MethodInsnNode) i).name.equals("iterateNoiseColumn")) at = (MethodInsnNode) i;
+        if (at == null) { Terrain.refuseHeights("getBaseHeight sends its search through a mod"); return loop; }
+        String desc = "(L" + name + ";" + column.substring(1), object = "Ljava/lang/Object;";
+        MethodNode h = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC, "mchyper$height", desc, null, null);
+        int[] loads = {Opcodes.ALOAD, Opcodes.ALOAD, Opcodes.ALOAD, Opcodes.ILOAD, Opcodes.ILOAD, Opcodes.ALOAD, Opcodes.ALOAD};
+        for (int i = 0; i < 7; i++) if (i != 5) h.visitVarInsn(loads[i], i);
+        h.visitMethodInsn(Opcodes.INVOKESTATIC, TERRAIN, "height", "(" + object + object + object + "II" + object + ")" + optional, false);
+        h.visitInsn(Opcodes.DUP);
+        Label game = new Label();
+        h.visitJumpInsn(Opcodes.IFNULL, game);
+        h.visitInsn(Opcodes.ARETURN);
+        h.visitLabel(game);
+        h.visitFrame(Opcodes.F_NEW, 7, new Object[] {name, access.substring(1, access.length() - 1), random.substring(1, random.length() - 1), Opcodes.INTEGER, Opcodes.INTEGER,
+            "org/apache/commons/lang3/mutable/MutableObject", "java/util/function/Predicate"}, 1, new Object[] {"java/util/OptionalInt"});
+        h.visitInsn(Opcodes.POP);
+        for (int i = 0; i < 7; i++) h.visitVarInsn(loads[i], i);
+        h.visitMethodInsn(at.getOpcode(), at.owner, at.name, at.desc, at.itf);
+        h.visitVarInsn(Opcodes.ILOAD, 3);
+        h.visitVarInsn(Opcodes.ILOAD, 4);
+        h.visitMethodInsn(Opcodes.INVOKESTATIC, TERRAIN, "seenHeight", "(" + optional + "II)" + optional, false);
+        h.visitInsn(Opcodes.ARETURN);
+        h.visitMaxs(8, 7);
+        c.methods.add(h);
+        Hooks.method(c, "getBaseHeight", base).instructions.set(at, new MethodInsnNode(Opcodes.INVOKESTATIC, name, h.name, desc, false));
+        ClassWriter w = new ClassWriter(0);
+        c.accept(w);
+        return new ZipSwap.Result(w.toByteArray(), loop.detail + "; structures' height queries ask Blood first");
     }
 
     private static ZipSwap.Result loop(byte[] bytes) {

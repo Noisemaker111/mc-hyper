@@ -340,6 +340,8 @@ function legacyBlocks(): Map<string, { key: number; props: Record<string, string
     if (!byName.has(st.name)) byName.set(st.name, []);
     byName.get(st.name)!.push({ key: id * 16 + meta, props: st.props });
   }
+  // The slab of before 1.14 is the one called smooth since.
+  byName.set("smooth_stone_slab", byName.get("stone_slab")!);
   return byName;
 }
 function numericBlockEdge(from: string, to: string): number[] {

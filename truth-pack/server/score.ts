@@ -4,7 +4,6 @@
 //                                                     clients, plugins, vanilla), saying what differs; <name> alone does the same
 //   bun truth-pack/server/score.ts --against <commit> refuses (exit 1) if a feature that commit matched no longer does
 //   bun truth-pack/server/score.ts --door-two         door two instead: the rounds with mods, and how much of the time ran in Blood
-//   bun truth-pack/server/score.ts --record           writes the whole score down: server-score.json, and README.md and scoreboard.md from it
 //   ... --json                                        one line: {product, matched, total, features: [{id, pass}]},
 //                                                     or, when there is no score, {product, finished: false, error} and exit 1
 // No game, no client and no Java runs. For the score and for door, every server, trunk's too, is built from its sources and
@@ -14,7 +13,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { arch, availableParallelism, homedir, platform, tmpdir } from "node:os";
+import { arch, availableParallelism, homedir, platform, setPriority, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { distinct, lights, lightsOf, score, strolls, Timeline, whole, type Result } from "./compare.ts";
@@ -22,7 +21,6 @@ import type { Engines } from "./engines.ts";
 import { EXE, link, untar } from "./files.ts";
 import { WHOLE, observe, saved, type Fact, type Names } from "./facts.ts";
 import { CACHE, HERE, PACK, frames, lines, load, placeWorld, recorded, recordedWide, stockFolder, type Recorded, type WideRecorded } from "./pack.ts";
-import { publish } from "./published.ts";
 import { PROPERTIES, ROUNDS } from "./rounds.ts";
 import { folder, javaFor, stacks } from "./folders.ts";
 import { observeAny } from "./seen.ts";
@@ -61,6 +59,8 @@ function sweep() {
 function run(cmd: string[], cwd: string, env: Record<string, string> = {}, patience = 110_000): Promise<{ code: number | null; text: string }> {
   return new Promise((done) => {
     const p = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, ...env }, timeout: patience, killSignal: cmd[1]?.endsWith("engines.ts") ? "SIGTERM" : "SIGKILL" }); // the sampler takes its server with it
+    // A recording is played on its own clock, so it can stand back for the one played in real time.
+    try { if (p.pid) setPriority(p.pid, 10); } catch { /* it has ended already */ }
     let text = "";
     p.stdout.on("data", (d) => (text += d));
     p.stderr.on("data", (d) => (text += d));
@@ -195,7 +195,7 @@ async function play(round: string, binary: string, stock: string, from: string, 
       // The commands' answers come back in the order they were given.
       const replies = ours.filter((l) => l.kind === "R"), asked = inputs.filter((l) => l.kind === "R");
       session.steps.forEach((steps, lane) => {
-        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join, clocks: inputs.flatMap((l) => (l.kind === "R" && /^time (set|add) /.test(l.rest) ? [l.at] : [])) });
+        const facts: Fact[] = observe(frames(all, lane), { names, asked: new Set(session.asked), chunks: def.chunks, join: def.join, clocks: inputs.flatMap((l) => (l.kind === "R" && /^time (set|add) /.test(l.rest) ? [l.at] : [])), jumps: ours.flatMap((l) => (l.kind === "J" ? [[l.at, Number(l.rest)] as [number, number]] : [])) });
         if (lane === 0 && def.commands) asked.forEach((c, i) => replies[i] && facts.push({ at: c.at, facet: "commands", key: `answer to /${c.rest}: ${replies[i].rest.trim().replaceAll("\n", " / ")}`, value: "", event: true }));
         const plain = new Timeline(facts.filter((f) => !WHOLE.has(f.facet))), name = lane ? `${label}-other` : label;
         const got = [...score(name, steps, plain, shown), ...strolls(name, session.roaming[lane], new Map(facts.filter((f) => f.facet === "roaming").map((f) => [f.key, Number(f.value)])), shown), ...lights(name, session.light[lane], lightsOf(facts), shown)];
@@ -264,18 +264,22 @@ async function playWide(round: string, binary: string, shown: number, engines: R
   }
 }
 
-/** Plays rounds into one server, all of a machine's cores at it. */
+/** Plays rounds into one server, all of a machine's cores at it but for two while a round is played in real time. */
 async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}): Promise<Result[]> {
   const out = new Map<string, Result[]>();
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
   const queue = [...rounds].sort((a, b) => size(b) - size(a) || 0);
-  await Promise.all(Array.from({ length: Math.min(availableParallelism(), 12, rounds.length) }, () => new Promise<void>((done, fail) => {
+  const live = new Set(rounds.filter((r) => ROUNDS[r]?.socket)), workers = Math.min(availableParallelism(), 12, rounds.length);
+  let quiet = () => {};
+  const played = new Promise<void>((done) => { quiet = done; });
+  if (!live.size) quiet();
+  await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((done, fail) => {
     const worker = new Worker(new URL(import.meta.url));
     const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown]); else worker.terminate().then(() => done()); };
     worker.on("error", fail);
-    worker.on("message", ([r, got, spent]: [string, Result[], Record<string, Engines>]) => { out.set(r, got); Object.assign(engines, spent); next(); });
-    next();
+    worker.on("message", ([r, got, spent]: [string, Result[], Record<string, Engines>]) => { out.set(r, got); Object.assign(engines, spent); if (live.delete(r) && !live.size) quiet(); next(); });
+    if (i > 1 && i >= workers - 2) played.then(next); else next();
   })));
   return rounds.flatMap((r) => out.get(r)!);
 }
@@ -311,10 +315,6 @@ async function main() {
   const say = json ? console.error : console.log;
   mkdirSync(CACHE, { recursive: true });
   sweep();
-  const record = args.includes("--record");
-  if (record && (named.length || doorTwo)) throw new Error("only the whole server score is written down");
-  const git = (...args: string[]) => spawnSync("git", [...args, "--", "blood-*", "workspace.blood", "package.lock"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
-  if (record && git("status", "--porcelain")) throw new Error("commit the server first: a score is written down for a revision");
   // Door two is its own product with its own number: a round with mods counts there and nowhere else.
   const rounds = [...recorded(), ...recordedWide()].filter((r) => (WIDE[r]?.family === "mods") === doorTwo && (!named.length || named.some((n) => r === family(n) || (n === "vanilla" ? !WIDE[r] : WIDE[r]?.family === n)))), engines: Record<string, Engines> = {};
   if (!rounds.length) throw new Error(`no recorded round or family ${named.join(" ")}; recorded: ${[...recorded(), ...recordedWide()].join(" ")}`);
@@ -326,8 +326,15 @@ async function main() {
   const [server, trunk, stock] = await Promise.all([
     phase("building this commit's server", () => (named.length && !against ? buildHere() : build(ROOT, own, CANDIDATES))),
     differs && phase("building trunk's server", () => build(theirs, own, TRUNK)), phase("fetching Mojang's server", stockFolder)]);
-  const from = worlds(own), all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
-  const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })));
+  const from = worlds(own);
+  let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
+  // Late among all the others may be this machine; late by itself is the server, and counts.
+  const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
+  if (!named.length && !doorTwo && late.length) {
+    const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], 6)); return out; });
+    all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
+  }
+  const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
   // A server that plays nothing here has no score here: it is this machine, or it does not start.
   if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);
   const shown = one && /[./]/.test(one) ? all.filter((r) => r.feature === one || idOf(r.feature) === one) : features;
@@ -349,15 +356,6 @@ async function main() {
   for (const r of shown) { const f = (families[groupOf(family(r.feature))] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(r.matched); }
   if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
   else say(`${product}: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match${named.length ? " (a quick check of a part, not the score)" : ""}`);
-  if (record) {
-    const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
-    if (late.length) throw new Error(`not written down: this machine was too busy for ${late.join(" ")}`);
-    publish({ matched: shown.filter((r) => r.matched).length, total: shown.length, families, 
-      // The commit that last changed the server, the driver that plays it the recordings aside, and the recordings.
-      revision: spawnSync("git", ["log", "-1", "--abbrev=9", "--format=%h", "--", "blood-*", "workspace.blood", "package.lock", `:!${DRIVER}`], { cwd: ROOT, encoding: "utf8" }).stdout.trim(), pack: sha(...readdirSync(PACK).sort().flatMap((f) => [f, readFileSync(join(PACK, f))])).slice(0, 8),
-       machine: `${platform()} ${arch()}, ${availableParallelism()} threads`, at: new Date().toISOString() });
-    say("written down: server-score.json, README.md, scoreboard.md");
-  }
   if (against) {
     // The same server matches the same. Of another, only rounds with something wrong now can show a loss.
     const now = new Map(all.map((r) => [r.feature, r])), same = !trunk || trunk.key === server.key;

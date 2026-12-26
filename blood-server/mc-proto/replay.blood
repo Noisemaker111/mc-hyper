@@ -337,6 +337,7 @@ pub fn run_replay(
         let (_, nth, morning) = if kind == 78u8 { replay_arrival(rest) } else { (0u64, 0u64, false) }
         let patience: u64 = if morning { REPLAY_GRACE_TICKS + REPLAY_CLOCK_TICKS } else { REPLAY_GRACE_TICKS }
         let waited: u64 = 0u64
+        let (was, had) = (tick, played)
         let settled: u64 = if kind == 66u8 { replay_ticks(rest) } else { 0u64 }
         let hungry: i32 = if kind == 71u8 { replay_number(rest) } else { 20 }
         while tick < at || (waited < limit && !clients[0u64].hurt)
@@ -357,6 +358,9 @@ pub fn run_replay(
             }
         }
         if tick < end { tick = end }
+        // `J <milliseconds> <by>`: how much further the recording's clock went than the server's own ticks.
+        let drift: i64 = (tick - was).to_i64() - (played - had).to_i64()
+        if drift != 0i64 { out.push_str("J ${tick * 50u64} ${drift * 50i64}\n") }
         // What is answered at once is answered after it was asked, not when the tick it was asked in began.
         let now: u64 = if asked > tick * 50u64 { asked } else { tick * 50u64 }
         let lane: u64 = if kind == 68u8 || kind == 90u8 { 1u64 } else { 0u64 }

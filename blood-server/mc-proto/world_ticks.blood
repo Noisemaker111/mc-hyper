@@ -522,7 +522,10 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
     for t in work.ticks.view_of() {
         let kind: u8 = if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }
         let what: u32 = if t.fluid {
-            saved_fluid(t.what)
+            if pack_tick_fluid(host, t.what) is .Some(mods) {
+                kind = TICK_KIND_PACK
+                mods
+            } else { saved_fluid(t.what) }
         } else if mc_world.block_default_state(t.what) is .Some(state) {
             mc_world.state_block_idx(state).to_u32()
         } else if pack_tick_block(host, t.what) is .Some(plain) {
@@ -567,7 +570,7 @@ pub fn WorldHost.ticks_to_save(host: WorldHost, cp: mc_world.ChunkPos) -> Option
     found.sort_by { a, b => if tick_is_earlier(a, b) { .Less } else { .Greater } }
     let out: Vec<mc_world.SavedTick> = []
     for t in found.view_of() {
-        let fluid: bool = t.kind == TICK_KIND_FLUID
+        let fluid: bool = t.kind == TICK_KIND_FLUID || t.kind == TICK_KIND_PACK && is_fluid_tick(t.what)
         if !fluid && t.kind != TICK_KIND_BLOCK && t.kind != TICK_KIND_PACK { continue }
         let what: str = if t.kind == TICK_KIND_PACK {
             let .Some(name) = pack_tick_name(host, t) else { continue }
