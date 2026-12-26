@@ -30,6 +30,9 @@ public final class Moves {
 
     public static void proved(String name, boolean must) { if (PROVED.add(name) && must) proved.incrementAndGet(); }
 
+    /** Whether this class was found to be the game's own by patch/MovePatch. */
+    public static boolean own(String name) { return PROVED.contains(name); }
+
     public static void refuse(String why) {
         if (refused != null) return;
         refused = why;

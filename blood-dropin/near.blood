@@ -1,0 +1,88 @@
+/// Which entities touch a box: the search behind pushing, targeting, fleeing and picking up. Every entity's box is kept in columns, 16 to a
+/// block, a section's blocks chained in the order the game holds its entities, so the answer comes in the game's own order.
+namespace dropin
+
+priv fn slot_of(key: i64, mask: u64) -> u64 { (key.to_u64().wrapping_mul(11400714819323198485u64) >> 32) & mask }
+
+/// A section's place in the game's packed form, whose order the game walks sections in: x 22 bits, z 22, y 20.
+/// @derived net/minecraft/core/SectionPos.asLong
+priv fn packed(x: i64, y: i64, z: i64) -> i64 { ((x & 4194303) << 42) | ((z & 4194303) << 20) | (y & 1048575) }
+
+/// The rows whose box touches (ax, ay, az)-(bx, by, bz), in the game's order, written to `out`; answers how many. Sections (x0, y0, z0)
+/// to (x1, y1, z1) are looked at. `keys`/`firsts` is a hash table from packed section to its first block plus one (0 never used, -1 gone);
+/// `heads` is two numbers a block: the next one or -1, and whether the section can be seen. `boxes` is six columns of 16 a block (low x, y,
+/// z, high x, y, z), an empty row NaN. With `want` not empty only rows whose kind has its bit there count.
+/// @derived net/minecraft/world/level/entity/EntitySectionStorage.getEntities
+/// @derived net/minecraft/world/level/entity/EntitySectionStorage.forEachAccessibleNonEmptySection
+/// @derived net/minecraft/world/level/entity/EntitySection.getEntities
+/// @derived net/minecraft/world/phys/AABB.intersects
+pub fn near_boxes(keys: [i64], firsts: [i32], heads: [i32], boxes: [f64], kinds: [i32], want: [u64], ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, mut out: [i32]) -> i64 {
+    let mask = keys.len() - 1
+    let n: u64 = 0
+    let x: i64 = x0.to_i64()
+    while x <= x1.to_i64() {
+        // negative numbers come after the others: the packed form has no signs
+        let zs: u64 = 0
+        while zs < 2 {
+            let z: i64 = if zs == 0 && z0 < 0 { 0 } else { z0.to_i64() }
+            let zend: i64 = if zs == 1 && z1 >= 0 { -1 } else { z1.to_i64() }
+            if (zs == 0) != (zend >= 0) { zend = z - 1 }
+            while z <= zend {
+                let ys: u64 = 0
+                while ys < 2 {
+                    let y: i64 = if ys == 0 && y0 < 0 { 0 } else { y0.to_i64() }
+                    let yend: i64 = if ys == 1 && y1 >= 0 { -1 } else { y1.to_i64() }
+                    if (ys == 0) != (yend >= 0) { yend = y - 1 }
+                    while y <= yend {
+                        let key = packed(x, y, z)
+                        let s = slot_of(key, mask)
+                        while firsts[s] != 0 && keys[s] != key { s = (s + 1) & mask }
+                        let block: i64 = firsts[s].to_i64() - 1
+                        if block >= 0 && heads[block.to_u64() * 2 + 1] == 0 { block = -1 }
+                        while block >= 0 {
+                            let b: u64 = block.to_u64()
+                            let at: u64 = b * 96
+                            let j: u64 = 0
+                            let hits: u64 = 0
+                            while j < 16 {
+                                let i = at + j
+                                let low = std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i) < vs(bx)) & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 16) < vs(by)) & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 32) < vs(bz))
+                                let high = std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 48) > vs(ax)) & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 64) > vs(ay)) & std.simd.boolx4.bitmask(std.simd.f64x4.load_slice(boxes, i + 80) > vs(az))
+                                hits = hits | ((low & high).to_u64() << j)
+                                j += 4
+                            }
+                            while hits != 0 {
+                                let row = b * 16 + hits.trailing_zeros()
+                                hits = hits & (hits - 1)
+                                let ok = true
+                                if want.len() > 0 {
+                                    let k: u64 = kinds[row].to_u64()
+                                    ok = (want[k / 64] >> (k % 64)) & 1 == 1
+                                }
+                                if ok {
+                                    out[n] = row.to_i32()
+                                    n += 1
+                                }
+                            }
+                            block = heads[b * 2].to_i64()
+                        }
+                        y += 1
+                    }
+                    ys += 1
+                }
+                z += 1
+            }
+            zs += 1
+        }
+        x += 1
+    }
+    n.to_i64()
+}
+
+/// Where a section's key is in the table, or the free place it belongs in.
+pub fn near_slot(keys: [i64], firsts: [i32], key: i64) -> i64 {
+    let mask = keys.len() - 1
+    let s = slot_of(key, mask)
+    while firsts[s] != 0 && keys[s] != key { s = (s + 1) & mask }
+    s.to_i64()
+}

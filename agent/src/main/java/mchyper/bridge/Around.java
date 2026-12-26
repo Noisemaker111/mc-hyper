@@ -44,12 +44,15 @@ public final class Around {
     }
 
     public static final Part FLUID = new Part("entity-tick.fluid-check"), FIRE = new Part("entity-tick.fire-check"), PATH = new Part("entity-tick.path-hazards"),
-        OVERLAP = new Part("entity-tick.shape-overlap"), POI = new Part("entity-tick.poi-search");
+        OVERLAP = new Part("entity-tick.shape-overlap"), POI = new Part("entity-tick.poi-search"), SEARCH = new Part("entity-tick.path-search");
 
     /** Facts of a block state only the game's own code can give (src/game/.../HyperAround); without it both are "ask the game". */
     public interface Looks {
         boolean fluid(Object state);
         boolean hazard(Object state);
+        /** What a path search knows the block by, 255 when only the game can judge it. */
+        int kind(Object state);
+        void forget();
     }
 
     public static volatile Looks looks;
@@ -61,9 +64,11 @@ public final class Around {
         if (why == null) return;
         if (n[n.length - 1].equals("HyperShapes")) OVERLAP.refuse(why);
         else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
+        else if (n[n.length - 1].equals("HyperPath")) SEARCH.refuse(why);
+        else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, PATH }) p.refuse(why);
     }
 
     /** The game bound its tags again: what they say of a block may have changed. */
-    public static void tagsChanged() { Collide.again(); }
+    public static void tagsChanged() { Looks l = looks; if (l != null) l.forget(); Collide.again(); }
 }

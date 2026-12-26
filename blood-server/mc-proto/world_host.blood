@@ -468,13 +468,18 @@ pub fn WorldHost.load_or_generate(
     world_dir: str,
     chunk_radius: i32,
     seed: u64,
-    move pack: PackContent,
+    move given: PackContent,
 ) -> WorldHost needs { std.sys.Fs } {
+    let pack: PackContent = move given
     if world_dir == "" {
         let made = WorldHost.generate(chunk_radius, seed)
         made.light_props.add_mods(pack.blocks)
         made.books.pack = move pack
         return made
+    }
+    // A folder of a newer release has that release's blocks and items; a pack of mods brings its own.
+    if pack.blocks.blocks.is_empty() && pack.items.is_empty() {
+        if read_level(world_dir) is .Some(level) && begun_in(level) > DROP_IN_DATA_VERSION { pack = newer_content() }
     }
     let light_props = mc_world.LightProps.new()
     light_props.add_mods(pack.blocks)

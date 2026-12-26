@@ -6,11 +6,13 @@ import java.util.*;
 public abstract class FamilyPatch {
     /** Every family patch, in the order they run on a class. */
     public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
+        new PathPatch(), // before AroundPatch: a class written again can hold a constant further away, which is another shape
         new AroundPatch(),
         new ClimatePatch(),
         new CollidePatch(),
         new LightPatch(),
         new MovePatch(),
+        new NearPatch(), // after MovePatch, which checks and marks a section's add and remove
         new NbtPatch(),
         new RidersPatch(),
         new SweepPatch(),
