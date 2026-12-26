@@ -119,6 +119,19 @@ priv fn slot_number(slot: str) -> str {
     "${first + nth}"
 }
 
+/// Whether 1.9 to 1.12.2 discards what a summon makes before it is in the world, so the command fails:
+/// a thrown potion holding none, and a fireball with no direction.
+///
+/// @derived net/minecraft/entity/projectile/EntityPotion.readEntityFromNBT
+/// @derived net/minecraft/entity/projectile/EntityFireball.readEntityFromNBT
+priv fn gone_as_made(kind: str, line: str) -> bool {
+    match kind {
+        "potion" => !line.contains("Potion:"),
+        "fireball" | "small_fireball" | "wither_skull" | "dragon_fireball" => !line.contains("direction:"),
+        _ => false,
+    }
+}
+
 /// A command of a release before 1.13 in 1.21.1's words. `.None` when it reads the same in both.
 priv fn numbered_command(release: i32, t: [str]) -> Option<Rewritten> {
     let n: u64 = t.len()
@@ -264,6 +277,9 @@ pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Ve
         let said: str = worded("commands.clear.success", [who, counted_in(reply, 0i64)])
         tell_admins(mut slots, host, actor, said.clone())
         return (if actor.is_some() { said } else { "" }, vis)
+    }
+    if release >= VERSIONED_SINCE && t.len() >= 2u64 && t[0u64] == "summon" && gone_as_made(bare(t[1u64]), clean) {
+        return (worded("commands.summon.failed", []), false)
     }
     let .Some(as_now) = numbered_command(release, t.view_of()) else {
         let (reply, vis) = run_command(asker, todays_line(clean, release, host.books), cfg, mut slots, mut host)
