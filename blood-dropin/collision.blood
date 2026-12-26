@@ -2,8 +2,9 @@
 namespace dropin
 
 /// Words of one section: seven planes of 4,096 bits (not air, larger than its cell, moving piston; whole cube, only the game
-/// can say; holds a fluid; worries a path beside it), then a byte a block: its kind to a path (path.blood).
-pub const SECTION_WORDS: u64 = 960
+/// can say; holds a fluid; worries a path beside it), then a byte a block: its kind to a path (path.blood); then one more
+/// plane: does something to a body inside it.
+pub const SECTION_WORDS: u64 = 1024
 
 /// The 16 blocks of a section's row along x, in one plane: block x, y, z is bit
 /// `(y * 16 + z) * 16 + x`, the container's own order. Slot 0 is a section with nothing in it.
@@ -81,4 +82,14 @@ pub fn in_plane(maps: [u64], at: [i32], plane: u64, x: i32, y: i32, z: i32, w: u
         }
     }
     total
+}
+
+/// What an entity has around it: for every block of the box, as in `in_plane`, whether it is not air, holds a fluid, acts on a body inside
+/// it; two words each.
+/// @derived net/minecraft/world/entity/Entity.updateFluidHeightAndDoFluidPushing
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+/// @derived net/minecraft/world/entity/Entity.isInWall
+pub fn look_around(maps: [u64], at: [i32], x: i32, y: i32, z: i32, w: u64, h: u64, d: u64, mut out: [u64]) {
+    let planes: [u64; 3] = [0, 5, 15]
+    for i in 0u64..3u64 { in_plane(maps, at, planes[i], x, y, z, w, h, d, mut out[i * 2..i * 2 + 2]) }
 }

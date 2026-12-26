@@ -9,6 +9,7 @@ public abstract class Level implements CollisionGetter {
     public Object mchyper$solids;
     public final boolean isClientSide = hashCode() == 0;
     public final boolean isDebug() { return false; }
+    public net.minecraft.world.level.chunk.ChunkSource getChunkSource() { return null; }
     public net.minecraft.world.level.chunk.LevelChunk getChunk(int x, int z) { return null; }
     public boolean hasChunksAt(int ax, int ay, int az, int bx, int by, int bz) { return false; }
     public BlockGetter getChunkForCollisions(int x, int z) { return null; }
