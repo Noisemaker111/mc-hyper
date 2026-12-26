@@ -390,53 +390,6 @@ priv fn try_phase3_stream_and_reflect_native_f(
         }
     }
 
-    // ── java/lang/ref/Reference & PhantomReference (HotSpot GC reference VM boundary) ──
-    if owner == "java/lang/ref/Reference" || owner == "java/lang/ref/PhantomReference" || owner == "java/lang/ref/WeakReference" || owner == "java/lang/ref/SoftReference" {
-        if name == "refersTo0" && desc == "(Ljava/lang/Object;)Z" {
-            state.native_calls += 1u64
-            let rr = jval_as_ref(args[0u64])?
-            let target = jval_as_ref(args[1u64])?
-            if rr != 0u32 && state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ii } {
-                let inst = state.heap.instances.view_of()[ii.to_u64()]
-                let cid = inst.class_id.to_u64()
-                if cid < classes.len() {
-                    if classes[cid].instance_field_slots.lookup("referent") is .Some(slot) {
-                        let cur = jval_as_ref(state.heap.fields_of(ii.to_u64())[slot])?
-                        return .Some(.Some(jval_int(if cur == target { 1i32 } else { 0i32 })))
-                    }
-                }
-            }
-            return .Some(.Some(jval_int(0i32)))
-        }
-        if name == "get0" && desc == "()Ljava/lang/Object;" {
-            state.native_calls += 1u64
-            let rr = jval_as_ref(args[0u64])?
-            if rr != 0u32 && state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ii } {
-                let inst = state.heap.instances.view_of()[ii.to_u64()]
-                let cid = inst.class_id.to_u64()
-                if cid < classes.len() {
-                    if classes[cid].instance_field_slots.lookup("referent") is .Some(slot) {
-                        return .Some(.Some(state.heap.fields_of(ii.to_u64())[slot]))
-                    }
-                }
-            }
-            return .Some(.Some(jval_null()))
-        }
-        if name == "clear0" && desc == "()V" {
-            state.native_calls += 1u64
-            let rr = jval_as_ref(args[0u64])?
-            if rr != 0u32 && state.heap.kinds.view_of()[rr.to_u64() - 1u64] is .Instance { idx: ii } {
-                let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
-                if cid < classes.len() {
-                    if classes[cid].instance_field_slots.lookup("referent") is .Some(slot) {
-                        state.heap.set_field(ii.to_u64(), slot, jval_null())
-                    }
-                }
-            }
-            return .Some(.None)
-        }
-    }
-
     // ── jdk/internal/misc/CDS (HotSpot AppCDS native boundary — disabled) ──
     if owner == "jdk/internal/misc/CDS" {
         if (name == "isDumpingClassList0" || name == "isDumpingArchive0" || name == "isSharingEnabled0" || name == "needsClassInitBarrier0") && desc.ends_with(")Z") {

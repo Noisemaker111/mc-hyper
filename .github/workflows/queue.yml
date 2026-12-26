@@ -20,7 +20,7 @@ concurrency:
 jobs:
   queue:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository }}
-    runs-on: [self-hosted, queue] # a runner of its own, ahead of everything else on that machine
+    runs-on: ubuntu-latest
     # Many judgements, each held to 5 minutes by the tool.
     timeout-minutes: 60
     steps:
@@ -29,6 +29,39 @@ jobs:
           ref: hyper-v1
           fetch-depth: 0
           persist-credentials: false
-      - run: node /opt/checks/tokens-and-context/tools/merge-queue.mjs hyper-v1
+      - uses: actions/checkout@v5
+        with:
+          repository: Noisemaker111/tokens-and-context
+          ssh-key: ${{ secrets.QUEUE_TOOLS_KEY }} # reads that one repo, writes nothing
+          path: .queue-tools
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4 # the games the recordings are played with: the same until the recordings change
+        with:
+          path: |
+            ~/.cache/mc-hyper/truth/files
+            ~/.cache/mc-hyper/truth/folders
+            ~/.cache/mc-hyper/truth/stock-1.21.1
+            ~/.mmt
+          key: score-files-${{ hashFiles('truth-pack/server/**') }}
+          restore-keys: score-files-
+      - uses: actions/cache/restore@v4 # trunk's server, compiled by warm.yml: only the change itself is left to compile
+        with:
+          path: ~/.cache/mc-hyper/truth/build
+          key: score-build-${{ github.sha }}
+          restore-keys: score-build-
+      - name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: node .queue-tools/tools/merge-queue.mjs hyper-v1
         env:
           GH_TOKEN: ${{ github.token }}

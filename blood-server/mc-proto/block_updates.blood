@@ -326,7 +326,7 @@ priv fn become_or_break(mut host: WorldHost, pos: mc_world.BlockPos, old: u32, n
 /// How a block of a release before 1.13 went when nothing held it: its drop, and no particles.
 ///
 /// @derived net/minecraft/world/level/block/Block.dropResources
-priv fn come_off(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+pub fn come_off(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     if falls_whole(state) { drop_resources(mut host, pos, state) }
     let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
 }
@@ -376,7 +376,8 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         return state
     }
     // Of all that stands in water only tall seagrass never wakes it.
-    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+    // Nor does a plant that is gone at once for want of a hold; kelp waits for its own tick, and does.
+    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" && (kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY || !needs_support(state) || supported_at(host, DIM_OVERWORLD, pos, state)) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
     if kind == ACTS_FIRE && mc_world.is_fire_state(state) {
         return if fire_can_stand(host, pos) { fire_for(host, pos, mc_world.fire_age(state)) } else { mc_world.AIR_STATE }
     }
@@ -405,6 +406,8 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         return state
     }
     if gives_way_later(kind, state, side) {
+        // Before 1.13 it looked to what holds it only when a neighbour changed (`hear`).
+        if host.begun_in < NAMED_SINCE && kind != ACTS_FARMLAND && kind != ACTS_PATH { return state }
         if !supported_at(host, DIM_OVERWORLD, pos, state) {
             tick_later(mut host, pos, state, if kind == ACTS_DRIPSTONE && shape_prop(state, "vertical_direction") == "down" { 2i64 } else { 1i64 }, 0i8)
             if kind != ACTS_VINE_HEAD && kind != ACTS_VINE_BODY { return state }

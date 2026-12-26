@@ -19,7 +19,7 @@ Use this when working on `tools/map/`, `map/`, or Server Map structural fix fami
 - M1 hand-review: `bun tools/map/inspect.ts map/<corpus>.jsonl --mods <mods-dir> --finder F1 --random 20 --seed 1` (or `--top 20`, `--class <substring>`).
 - M2 exercise: run the lived-in base benchmark (`docs/real-lag.md` scenarios A-G) on a real pack with profiling to attach measured `ms/tick` to `found` rows and rank high-impact targets before writing fixes.
 - M3 fix families: implement structural bytecode/IR rewrites in `blood-mod-aot/` keyed by unmodified `.jar` `sha256` and post-Mixin method `shapeHash`, verify bit-for-bit parity against stock HotSpot JDK 21/25 on the real mod JAR, and promote rows to `proven`.
-- M4 show and integration: summarize proven rows with `bun tools/map/show.ts map/<corpus>.jsonl`, wire lookup into `blood-server/` + `blood-mod-aot/` with zero startup analysis, and prove real stock-client play with `bun tools/real-client-test.ts`.
+- M4 show and integration: summarize proven rows with `bun tools/map/show.ts map/<corpus>.jsonl`, wire lookup into `blood-server/` + `blood-mod-aot/` with zero startup analysis, and score against the locked truth pack (`bun truth-pack/server/score.ts --door-two`; never boot stock Minecraft yourself).
 
 ## Fail-closed rule
 

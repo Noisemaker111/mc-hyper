@@ -333,21 +333,35 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 if host.begun_in < NAMED_SINCE && is_pairing_chest(shaped) {
                     shaped = chest_placement(host, dim, pos, shaped)
                 }
+                // Before 1.13 a head left itself, whatever took its place.
+                if old != shaped && host.begun_in < NAMED_SINCE && is_head(old) { drop_resources(mut host, pos, old) }
                 // A replaced container takes its contents with it.
                 if old != shaped && block_entity_kind_for_state(old) is .Some(_) { let _ = host.block_entities.remove_at(pos) }
                 if old != shaped && block_entity_kind_for_state(old).is_none() && host.books.pack.blocks.block_entity_type(old).is_some() { keep_pack_tile(mut host, pos, .None) }
+                let mods_own: u64 = host.pack.side.sets.len()
+                host.pack.side.telling = true
                 let set: bool = put_state(mut host, pos, shaped, SET_CLIENTS)
+                host.pack.side.telling = false
+                // The mods' own code tells the neighbours of what it puts.
+                let left: bool = host.pack.side.sets.len() != mods_own
                 host.swap_dim(dim)
                 let filled: bool = put_block_data(spec, shaped, dim, pos, mut host)
                 if set || filled {
                     changed += 1i64
-                    origins.push(pos)
+                    if !left { origins.push(pos) }
                 }
             }
         }
     }
     host.swap_dim(dim)
-    for pos in origins.view_of() { update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE) }
+    for pos in origins.view_of() {
+        let put: u32 = get_block_or_air(host, pos)
+        // And a torch with nothing to hold it came off as it was put there.
+        if host.begun_in < NAMED_SINCE && (mc_world.state_name(put) == "minecraft:torch" || mc_world.state_name(put) == "minecraft:wall_torch") && !supported_at(host, host.tick_sched.dim, pos, put) {
+            come_off(mut host, pos, put)
+        }
+        update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE)
+    }
     host.swap_dim(dim)
     if changed == 0i64 { return if fill { refused("commands.fill.failed", []) } else { refused("commands.setblock.failed", []) } }
     if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
@@ -359,6 +373,12 @@ priv fn parse_state_number(text: str) -> Option<u32> {
         std.Overflow { .. } => return .None,
     }
     .Some(n.to_u32())
+}
+
+/// @derived net/minecraft/block/BlockSkull.breakBlock
+priv fn is_head(state: u32) -> bool {
+    let name: str = mc_world.state_name(state)
+    name.ends_with("_skull") || name.ends_with("_head") && name != "minecraft:piston_head"
 }
 
 /// @derived net/minecraft/world/level/block/ChestBlock.getStateForPlacement
@@ -473,6 +493,7 @@ pub fn run_command(
     if tokens.len() == 0u64 {
         return ("", false)
     }
+    if tokens[0] == "execute" || tokens[0] == "data" { pack_ready_tiles(mut host) }
     if tokens[0] == "execute" { return execute_command(asker, tokens.view_of(), cfg, mut slots, mut host) }
     if tokens[0] == "tp" || tokens[0] == "teleport" { return tp_command(asker, tokens.view_of(), mut slots, mut host) }
     let head = tokens[0]
@@ -546,6 +567,7 @@ pub fn run_command(
             let t0: u64 = std.perf.now_ns()
             let prev_ent: u64 = host.entity_chunks_saved_total
             begin_save_all(mut host)
+            pack_save(mut host)
             let save_res = try host.save_dirty_chunks()
             reply = match save_res {
                 .Ok(saved) => {
@@ -567,7 +589,7 @@ pub fn run_command(
         reply = set_blocks_command(asker, tokens.view_of(), head == "fill", mut slots, mut host)
         pack_settle(mut slots, mut host)
     } else if head == "summon" {
-        reply = summon_command(asker, tokens.view_of(), mut slots, mut host)
+        reply = pack_summon(asker, tokens.view_of(), mut slots, mut host) ?? summon_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "data" {
         reply = data_command(asker, tokens.view_of(), slots, mut host)
     } else if head == "op" || head == "deop" {
@@ -586,6 +608,7 @@ pub fn run_command(
         reply = rule_command(actor_idx_opt, tokens.view_of(), mut slots, mut host)
     } else if head == "kill" {
         reply = kill_command(asker, tokens.view_of(), mut slots, mut host)
+        pack_settle_killed(mut slots, mut host)
     } else if head == "clear" || head == "damage" {
         reply = clear_or_damage(asker, tokens.view_of(), mut slots, host)
     } else if head == "give" {

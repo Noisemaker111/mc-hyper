@@ -38,7 +38,10 @@ import org.bukkit.inventory.ItemStack;
 public final class Menus {
     /** The window each player has open. */
     private static final Map<PlayerBase, View> open = new LinkedHashMap<>();
-    /** The inventories read during this call into the VM; {@link #flush} sends back what changed. */
+    /**
+     * The inventories plugins have read. A plugin may keep a stack from one and change it ticks later, so they
+     * stay, as CraftBukkit's stacks stay the player's own; {@link #flush} sends back what changed.
+     */
     private static final Map<PlayerBase, Items> read = new LinkedHashMap<>();
 
     private static final int SLOTS = 41;
@@ -102,22 +105,42 @@ public final class Menus {
             items = new Items(player);
             read.put(player, items);
         }
+        items.refresh();
         return items;
     }
 
     static final class Items extends CraftInventoryPlayer {
         private final PlayerBase player;
         private final net.minecraft.world.item.ItemStack[] were = new net.minecraft.world.item.ItemStack[SLOTS];
+        /** Whether the stacks are what the server holds: read or refreshed since the last {@link #flush}. */
+        private boolean current;
 
         Items(PlayerBase player) {
             super(new Inventory(null));
             this.player = player;
+            java.util.Arrays.fill(were, net.minecraft.world.item.ItemStack.EMPTY);
+        }
+
+        /**
+         * Takes what the server changed since the last look. A stack that is still the same item is changed
+         * where it is, so one a plugin kept stays the player's.
+         */
+        void refresh() {
+            if (current) return;
+            current = true;
             Inventory held = (Inventory) getInventory();
             held.selected = (int) Bridge.ask(Bridge.PLAYER, player.getEntityId(), 7, 0, 0, 0);
             for (int slot = 0; slot < SLOTS; slot++) {
                 net.minecraft.world.item.ItemStack item = fetch(player.getEntityId(), slot);
-                held.setItem(slot, item);
+                if (net.minecraft.world.item.ItemStack.matches(were[slot], item)) continue;
                 were[slot] = item.copy();
+                net.minecraft.world.item.ItemStack mine = held.getItem(slot);
+                if (!mine.isEmpty() && !item.isEmpty() && net.minecraft.world.item.ItemStack.isSameItem(mine, item)) {
+                    mine.setCount(item.getCount());
+                    ((net.minecraft.core.component.PatchedDataComponentMap) mine.getComponents()).restorePatch(item.getComponentsPatch());
+                } else {
+                    held.setItem(slot, item);
+                }
             }
         }
 
@@ -196,10 +219,18 @@ public final class Menus {
         read.remove(player);
     }
 
+    /** Brings a kept inventory up to date before a kept stack of it is worked on. */
+    static void refresh(PlayerBase player) {
+        Items items = read.get(player);
+        if (items != null) items.refresh();
+    }
+
     /** Sends the server what plugins changed in open windows and inventories since the last call. */
     static synchronized void flush() {
-        for (Items items : read.values()) items.send();
-        read.clear();
+        for (Items items : read.values()) {
+            items.send();
+            items.current = false;
+        }
         for (Map.Entry<PlayerBase, View> entry : open.entrySet()) {
             View view = entry.getValue();
             List<net.minecraft.world.item.ItemStack> now = view.items();

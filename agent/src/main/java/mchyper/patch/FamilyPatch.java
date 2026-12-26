@@ -10,11 +10,13 @@ public abstract class FamilyPatch {
         new AroundPatch(),
         new ClimatePatch(),
         new CollidePatch(),
+        new LanePatch(),
         new LightPatch(),
         new MindPatch(),
         new MovePatch(),
         new NearPatch(), // after MovePatch, which checks and marks a section's add and remove
         new NbtPatch(),
+        new RecipePatch(),
         new RidersPatch(),
         new SweepPatch(),
         new TerrainPatch(),

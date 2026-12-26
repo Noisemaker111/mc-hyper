@@ -47,6 +47,8 @@ export class Said {
 }
 const OLD_MOBS: Record<string, string> = { horse: "EntityHorse", mooshroom: "MushroomCow", snow_golem: "SnowMan", iron_golem: "VillagerGolem", magma_cube: "LavaSlime", ocelot: "Ozelot", zombie_pigman: "PigZombie", wither: "WitherBoss",
   minecart: "MinecartRideable", chest_minecart: "MinecartChest", tnt_minecart: "MinecartTNT", furnace_minecart: "MinecartFurnace", hopper_minecart: "MinecartHopper" };
+/** A mob's name now, of the one it had before 1.11; any other name as it is. */
+export const today = (name: string) => Object.keys(OLD_MOBS).find((k) => OLD_MOBS[k] === name) ?? name.replace(/(?<!^)([A-Z])/g, "_$1").toLowerCase();
 
 const parts = <T>(all: T[], n: number): T[][] => Array.from({ length: Math.ceil(all.length / n) }, (_, i) => all.slice(i * n, i * n + n));
 /** Places two apart, so that no block leans on the next. */

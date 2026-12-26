@@ -361,6 +361,17 @@ pub fn legacy_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32) 
         let interaction = d.num(root, "block_interaction_type")
         if d.find(root, "affectedBlockOffsets") is .Some(list) && interaction != 1 && interaction != 2 { d.clear(list) }
         emit(t.client, mut s, true, "play", name, d, root)
+        // Until 1.14 the bang was a sound of the server's own.
+        let bang = d.object()
+        let (holder, event) = (d.object(), d.object())
+        d.set_str(event, "resource", if t.proto == P_1_8 { "random.explode" } else { "entity.generic.explode" })
+        d.set(holder, "data", event)
+        d.set(bang, "sound", holder)
+        d.set_int(bang, "soundCategory", 4)
+        for axis in ["x", "y", "z"] { d.set_int(bang, axis, (d.real(root, axis) * 8.0).to_i64()) }
+        d.set_float(bang, "volume", 4.0)
+        d.set_float(bang, "pitch", 0.7)
+        legacy_down(t, mut s, "sound_effect", mut d, bang)?
     } else if name == "block_change" {
         let state = d.num(root, "type")
         d.set_int(root, "type", t.block(state))

@@ -14,7 +14,7 @@ Use this when running Blood checks/benchmarks, verifying real 1:1 parity on real
 - Real unmodified Mojang/mod JAR bytecode proof (`blood-jvm/`): `cd blood-jvm && blood test && blood build -o ./blood-jvm && ./blood-jvm mc-proof <extracted_server.jar> <server.jar>`.
 - Fast Bun tool checks (`<1s` on Windows or Linux): `bun run test:fast` (lint, map finders, profile, density summary, status, tool unit checks).
 - Live protocol-bot probes against `mchyper-blood` (partial wire/persistence check, **not** stock desktop-client proof): `bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --protocol 767 --test-move`, `bun blood-server/test_world_persistence_live.ts`, `bun blood-server/test_multiplayer_live.ts`.
-- Real unmodified desktop-client proof: `bun tools/real-client-test.ts --client-dir <dir> --spawn-server <server-bin> --pack <pack-dir> --world <world-dir>` (exits 0 only on a clean client-side play entry that holds with no disconnect or exception).
+- Recorded real-game parity proof (locked truth pack; never boot stock Minecraft yourself — only the recorder does): `bun truth-pack/server/score.ts --family <round or family>` while building, or `bun truth-pack/server/score.ts` for the full pack.
 - Quiet timed stock baseline jobs (receipts in `results/`): run via `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`; list recipes with `bun tools/job.ts --list`.
 
 ## Adding inputs or recipes

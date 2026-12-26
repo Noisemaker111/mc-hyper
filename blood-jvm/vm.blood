@@ -140,6 +140,8 @@ pub struct LoadedMethod {
     pub jit: u32
     /// Frames run so far, up to the compile threshold.
     pub calls: u32
+    /// `synchronized`, and its code takes and gives back the lock (`own_locks.blood`).
+    pub locks_itself: bool
 }
 
 @derive(bind.Pack)
@@ -290,6 +292,10 @@ pub struct VmState {
     pub members: Vec<MemberEntry>
     /// Classes woven at install (`pack_image.blood`).
     pub image: PackImage
+    /// The mod jars being scanned for annotations (`mod_scan.blood`).
+    pub mod_scans: Vec<ModScan>
+    /// What Mixin has called instructions so far (`opcode_names.blood`).
+    pub opcode_names: Map<str, u32>
     pub member_ids: Map<str, u32>
     pub member_dispatch: Map<u64, (u32, u32)>
     /// Virtual and interface targets by call site and receiver class, for sites that see more than one class: the
@@ -339,10 +345,8 @@ pub struct VmState {
     /// Loader-defined classes whose name another class already had.
     pub shadowed_classes: u64
     pub generated_classes: u64
-    /// Classes carrying Mixin-merged members, and the merged handler methods that have run.
+    /// Classes carrying Mixin-merged members.
     pub mixin_classes: u64
-    pub woven_handlers_run: u64
-    pub woven_handlers_seen: Set<u64>
     /// `Class.setSigners` arrays, by class name.
     pub class_signers: Map<str, u32>
     /// Parsed annotation maps by `handle#member`, pinned.
@@ -457,6 +461,8 @@ pub fn Vm.new() -> Vm {
             nest_hosts: Map.new(),
             members: [],
             image: PackImage.off(),
+            mod_scans: [],
+            opcode_names: Map.new(),
             member_ids: Map.new(),
             member_dispatch: Map.new(),
             virtual_targets: Map.new(),
@@ -486,8 +492,6 @@ pub fn Vm.new() -> Vm {
             shadowed_classes: 0u64,
             generated_classes: 0u64,
             mixin_classes: 0u64,
-            woven_handlers_run: 0u64,
-            woven_handlers_seen: Set.new(),
             class_signers: Map.new(),
             annotation_maps: Map.new(),
             annotation_types: Map.new(),
