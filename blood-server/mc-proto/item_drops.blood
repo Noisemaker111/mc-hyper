@@ -10,7 +10,20 @@ pub fn ItemDropPool.last_in(mut pool: ItemDropPool, dim: u8) -> DroppedItem {
     pool.items[last]
 }
 
-/// The entity and then its `SetEntityData` stack (index 8, `ITEM_STACK`): without the second the
+/// What a dropped item is, as its `SetEntityData` (index 8, `ITEM_STACK`).
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.setItem
+priv fn item_shown(drop: DroppedItem, books: BookStore) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, drop.entity_id)
+    out.push_byte(8u8)
+    write_varint(mut out, 7)
+    write_wire_slot(mut out, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }, books)
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The entity and then its `SetEntityData` stack: without the second the
 /// client draws nothing.
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.defineSynchedData
@@ -19,13 +32,7 @@ priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: st
     encode_add_entity_into(mut scratch, drop.entity_id, ENTITY_TYPE_ITEM, at.x, at.y, at.z, 0.0f32, 0.0f32, 0)
     aim_added(mut scratch, drop.vx, drop.vy, drop.vz)
     send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
-    scratch.clear()
-    write_varint(mut scratch, drop.entity_id)
-    scratch.push_byte(8u8)
-    write_varint(mut scratch, 7)
-    write_wire_slot(mut scratch, ItemStack { item_id: drop.item_id, count: drop.count, data: drop.data }, books)
-    scratch.push_byte(0xffu8)
-    send_packet(mut conn, S2C_SET_ENTITY_DATA, scratch.view_of())
+    send_packet(mut conn, S2C_SET_ENTITY_DATA, item_shown(drop, books).view_of())
     let told: Tracked = if drop.seen.id == 0 { Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) } else { drop.seen }
     send_packet(mut conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(drop.entity_id, told.vx, told.vy, told.vz).view_of())
 }
@@ -124,22 +131,35 @@ pub fn give_back(mut conn: ConnState, stack: ItemStack) {
     }
 }
 
-/// Drops `stacks` where a dead player lies and shows the player the emptied inventory.
+/// Drops `stacks` where a dead player lies, each flying off its own way, and shows the player the
+/// emptied inventory.
 ///
 /// @derived net/minecraft/world/entity/player/Player.drop
 pub fn drop_at_death(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, stacks: [ItemStack]) {
+    drop_by_player(mut slots, mut host, si, stacks, true)
+}
+
+/// Drops `stacks` from a player's chest: scattered, or thrown the way they look.
+///
+/// @derived net/minecraft/world/entity/player/Player.drop
+priv fn drop_by_player(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, stacks: [ItemStack], scattered: bool) {
     let dim: u8 = slots[si].conn.dimension
     sync_offhand(mut slots[si].conn, host.books)
     for st in stacks {
         host.drops.spawn_stack(mut host.mobs.next_entity_id, st, slots[si].conn.x, slots[si].conn.y + 1.3200000524520874, slots[si].conn.z)
         let at: u64 = host.drops.items.len() - 1u64
-        // Thrown any way at all, and two seconds before anyone can take it.
-        let hard: f64 = next_double(mut host.drops.dice) * 0.5
-        let way: f64 = next_double(mut host.drops.dice) * 6.2831854820251465
-        host.drops.items[at].vx = -std.f64.sin(way) * hard
-        host.drops.items[at].vy = 0.20000000298023224
-        host.drops.items[at].vz = std.f64.cos(way) * hard
+        // Two seconds before anyone can take it.
         host.drops.items[at].pickup_delay = 40u16
+        let (vx, vy, vz): (f64, f64, f64) = if scattered {
+            let fast: f64 = next_float(mut slots[si].conn.dice).to_f64() * 0.5
+            let way: f64 = next_float(mut slots[si].conn.dice).to_f64() * 6.2831854820251465
+            (0.0 - std.f64.sin(way) * fast, 0.20000000298023224, std.f64.cos(way) * fast)
+        } else {
+            thrown_from(slots[si].conn.yaw, slots[si].conn.pitch, mut slots[si].conn.dice)
+        }
+        host.drops.items[at].vx = vx
+        host.drops.items[at].vy = vy
+        host.drops.items[at].vz = vz
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
     }
     host.entities_dirty = true
@@ -174,22 +194,32 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.overflow.is_empty() { continue }
         let stacks = std.mem.replace(mut slots[si].conn.overflow, [])
-        drop_at_death(mut slots, mut host, si, stacks.view_of())
+        drop_by_player(mut slots, mut host, si, stacks.view_of(), false)
     }
     if host.drops.items.len() == 0u64 || !host.ticking {
         return
     }
-    let i: u64 = host.drops.items.len()
-    while i > 0u64 {
-        i -= 1u64
+    let i: u64 = 0u64
+    while i < host.drops.items.len() {
         let drop = host.drops.items[i]
-        drop.age_ticks += 1u16
-        if drop.pickup_delay > 0u16 {
+        drop.ticks += 1
+        if drop.pickup_delay > 0u16 && drop.pickup_delay != NEVER_PICKED_UP {
             drop.pickup_delay -= 1u16
         }
         if drop.seen.id == 0 { drop.seen = Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) }
         look_and_tell(mut slots, drop.dimension, mut drop.seen, drop_now(drop))
-        move_drop(host, mut drop)
+        if drop.restacked {
+            drop.restacked = false
+            send_near(mut slots, drop.dimension, drop.x, drop.z, 160.0, S2C_SET_ENTITY_DATA, item_shown(drop, host.books).view_of())
+        }
+        let moved: bool = move_drop(mut host, mut drop)
+        if drop.ticks % (if moved { 2 } else { 40 }) == 0 {
+            host.drops.items[i] = drop
+            i = merge_drop(mut slots, mut host, i)
+            if i == host.drops.items.len() || host.drops.items[i].entity_id != drop.entity_id { continue }
+            drop = host.drops.items[i]
+        }
+        if drop.age_ticks != AGELESS { drop.age_ticks += 1 }
 
         let burnt: bool = burns_up(mut host, drop)
         let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS || burnt
@@ -228,6 +258,7 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             remove_drop_at(mut slots, mut host, i)
         } else {
             host.drops.items[i] = drop
+            i += 1u64
         }
     }
 }
@@ -239,9 +270,49 @@ pub fn remove_drop_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) 
     host.entities_dirty = true
     let rem = encode_remove_entity(host.drops.items[i].entity_id)
     broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
-    let last: u64 = host.drops.items.len() - 1u64
-    if i != last {
-        host.drops.items[i] = host.drops.items[last]
+    let _gone = try host.drops.items.remove(i)
+}
+
+/// The age of an item that never goes away, and the delay of one nobody may take.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.isMergable
+priv const AGELESS: i32 = -32768
+/// @derived net/minecraft/world/entity/item/ItemEntity.isMergable
+priv const NEVER_PICKED_UP: u16 = 32767u16
+
+/// @derived net/minecraft/world/entity/item/ItemEntity.isMergable
+priv fn can_merge(d: DroppedItem) -> bool {
+    d.pickup_delay != NEVER_PICKED_UP && d.age_ticks != AGELESS && d.age_ticks < ITEM_DROP_LIFETIME_TICKS && d.count < dropped_stack(d).limit()
+}
+
+/// @derived net/minecraft/world/entity/item/ItemEntity.getItem
+priv fn dropped_stack(d: DroppedItem) -> ItemStack { ItemStack { item_id: d.item_id, count: d.count, data: d.data } }
+
+/// Drop `i` and the ones within half a block of it become one stack where one slot would hold both:
+/// the larger takes the smaller in. Where `i` stands afterwards; what stands there is another when
+/// it is gone.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.mergeWithNeighbours
+priv fn merge_drop(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) -> u64 {
+    let me: u64 = i
+    let o: u64 = 0u64
+    while o < host.drops.items.len() {
+        let (a, b) = (host.drops.items[me], host.drops.items[o])
+        if !can_merge(a) { break }
+        let near: bool = o != me && b.dimension == a.dimension && abs_f64(a.x - b.x) < 0.75 && abs_f64(a.z - b.z) < 0.75 && abs_f64(a.y - b.y) < 0.25
+        if !near || !can_merge(b) || a.item_id != b.item_id || a.data != b.data || a.count + b.count > dropped_stack(a).limit() {
+            o += 1u64
+            continue
+        }
+        let (keeps, goes): (u64, u64) = if b.count < a.count { (me, o) } else { (o, me) }
+        host.drops.items[keeps].count = a.count + b.count
+        host.drops.items[keeps].pickup_delay = std.num.max(a.pickup_delay, b.pickup_delay)
+        host.drops.items[keeps].age_ticks = std.num.min(a.age_ticks, b.age_ticks)
+        host.drops.items[keeps].restacked = true
+        host.drops.items[keeps].seen.impulse = true
+        remove_drop_at(mut slots, mut host, goes)
+        if goes == me { return me }
+        if goes < me { me -= 1u64 }
     }
-    let _popped = try host.drops.items.pop()
+    me
 }

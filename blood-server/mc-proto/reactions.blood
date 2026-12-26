@@ -555,8 +555,8 @@ pub fn refresh_comparator(mut host: WorldHost, pos: mc_world.BlockPos, state: u1
     update_in_front(mut host, pos, state)
 }
 
-/// A container fills and empties without any block changing: each tick, a comparator that reads
-/// one and would now answer differently hears of it.
+/// A container fills and empties without any block changing: a comparator that reads one hears of it
+/// when what it reads is no longer what it was. One just put down has heard nothing yet.
 ///
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.setChanged
 priv fn watch_containers(mut host: WorldHost) {
@@ -567,8 +567,12 @@ priv fn watch_containers(mut host: WorldHost) {
         if update_kind(state) != ACTS_COMPARATOR { continue }
         let behind: mc_world.BlockPos = step(pos, facing_of(state))
         let near: u16 = get_block_or_air(host, behind)
-        let read: u16 = if conducts(host, near) && !read_by_comparators(host, near) { get_block_or_air(host, step(behind, facing_of(state))) } else { near }
-        if state_acts(host.books.pack.facts, read) & 3072u16 == 3072u16 { check_diode(mut host, pos, state) }
+        let at: mc_world.BlockPos = if conducts(host, near) && !read_by_comparators(host, near) { step(behind, facing_of(state)) } else { behind }
+        let read: u16 = get_block_or_air(host, at)
+        let now: i32 = if state_acts(host.books.pack.facts, read) & 3072u16 == 3072u16 { analog_signal(host, at, read) } else { -1 }
+        let was: i32 = host.block_entities.entries[i].read
+        host.block_entities.entries[i].read = now
+        if now != was && now >= 0 && was >= 0 { check_diode(mut host, pos, state) }
     }
 }
 

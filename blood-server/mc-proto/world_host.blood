@@ -148,6 +148,9 @@ pub linear struct WorldHost {
     pub dimension_switches: u64
     pub disk_items_loaded: u64
     pub entities_loaded_chunks: Set<mc_world.ChunkPos>
+    /// While set, a chunk is loaded for its ground alone: what lives in it waits in `far_entities`.
+    pub only_ground: bool = false
+    pub far_entities: Vec<(mc_world.ChunkPos, Vec<u8>)> = []
     pub preserved_entity_nbt: Map<i32, Vec<u8>>
     pub entities_dirty: bool
     pub entity_chunks_saved_total: u64
@@ -616,7 +619,7 @@ pub fn WorldHost.load_or_generate(
                 if dec_res is .Ok(_) {
                     read_old_chunk(mut raw_buf, true, mut books)
                     let parsed_chunk: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), books.pack.blocks)
-                    if parsed_chunk is .Some(c) {
+                    if parsed_chunk is .Some(c) && !(c.unfinished && books.pack.blocks.blocks.is_empty()) {
                         disk_chunk = .Some(move c)
                         disk_nbt = raw_buf.clone()
                         keep_saved_ticks(mut tick_sched, DIM_OVERWORLD, cp, raw_buf.view_of())
@@ -669,6 +672,7 @@ pub fn WorldHost.load_or_generate(
                     // Real 1.21.1 world with missing edge chunk -> seamless blood-worldgen 1.21.1 terrain + loot chests
                     if wg_generated == 0u64 && disk_loaded == 0u64 { overworld_gen.land.begin(center_cx, center_cz, std.num.min(chunk_radius, 5) + 1) }
                     let (wg_chunk, wg_nbt) = overworld_gen.generate_chunk(cp)
+                    mobs.next_entity_id += overworld_gen.land.take_made()
                     if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                         let _ = block_entities.hydrate_from_disk(bes.view_of(), mut books)
                     }
@@ -833,6 +837,7 @@ pub fn WorldHost.ensure_chunk_loaded(
     cp: mc_world.ChunkPos,
 ) -> u64 needs { std.sys.Fs } {
     if host.chunk_index.lookup(cp) is .Some(existing) {
+        if !host.only_ground { wake_far_entities(mut host, cp) }
         return existing
     }
 
@@ -865,7 +870,8 @@ pub fn WorldHost.ensure_chunk_loaded(
                         if dec_res is .Ok(_) {
                             read_old_chunk(mut raw_buf, true, mut host.books)
                             let parsed: Option<mc_world.Chunk> = try mc_world.chunk_from_anvil_bytes(raw_buf.view_of(), host.books.pack.blocks)
-                            if parsed is .Some(c) {
+                            // One saved half made is finished as the game would: grown anew from the same seed.
+                            if parsed is .Some(c) && !(c.unfinished && host.books.pack.blocks.blocks.is_empty()) {
                                 disk_chunk = .Some(move c)
                                 if (try mc_world.decode_chunk_block_entities_nbt(raw_buf.view_of())) is .Ok(bes) {
                                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
@@ -879,7 +885,7 @@ pub fn WorldHost.ensure_chunk_loaded(
             }
         }
 
-        hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp)
+        if host.only_ground { host.far_entities.push((cp, [])) } else { hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp) }
         host.hold_back()
     }
 
@@ -901,11 +907,14 @@ pub fn WorldHost.ensure_chunk_loaded(
                 host.worldgen_chunks_generated += 1u64
                 generated = true
                 let (wg_chunk, wg_nbt) = host.overworld_gen.generate_chunk(cp)
+                host.mobs.next_entity_id += host.overworld_gen.land.take_made()
                 if (try mc_world.decode_chunk_block_entities_nbt(wg_nbt.view_of())) is .Ok(bes) {
                     let _ = host.block_entities.hydrate_from_disk(bes.view_of(), mut host.books)
                 }
                 // The villagers, golems and animals its structures stand on it.
-                if (try mc_world.decode_entities_chunk_nbt(host.overworld_gen.placed_entities.view_of())) is .Ok(ents) {
+                if host.only_ground {
+                    host.far_entities.push((cp, host.overworld_gen.placed_entities.clone()))
+                } else if (try mc_world.decode_entities_chunk_nbt(host.overworld_gen.placed_entities.view_of())) is .Ok(ents) {
                     host.disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
                 }
                 keep_saved_ticks(mut host.tick_sched, DIM_OVERWORLD, cp, wg_nbt.view_of())

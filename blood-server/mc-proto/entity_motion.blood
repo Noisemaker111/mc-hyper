@@ -156,17 +156,17 @@ pub fn ground_friction(host: WorldHost, state: u16) -> f64 {
     }
 }
 
-/// One tick of a dropped item: it floats, falls, slides, bounces and merges; whether it is done for.
+/// One tick of a dropped item: water carries it, it floats, falls, slides and bounces. Whether it is
+/// now in another block.
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.tick
-pub fn move_drop(host: WorldHost, mut d: DroppedItem) {
+pub fn move_drop(mut host: WorldHost, mut d: DroppedItem) -> bool {
+    let from = falling_place(d.x, d.y, d.z)
+    let _held = host.get_block_in_dim(d.dimension, from) catch { _ => return false } // unloaded ground holds it
+    let (_, water, lava) = carry_off(host, mut d)
     let was: [f64; 3] = [d.vx, d.vy, d.vz]
-    let state: u16 = host.get_block_in_dim(d.dimension, falling_place(d.x, d.y, d.z)) catch { _ => return } // unloaded ground holds it
-    let depth: f64 = fluid_top(host, d.dimension, falling_place(d.x, d.y, d.z), state) - (d.y - std.f64.floor(d.y))
-    let kind: u8 = fluid_of(state).kind
-    let wet: bool = kind == FLUID_WATER && depth > 0.0
-    if depth > 0.1 && (wet || mc_world.is_lava_state(state)) {
-        let drag: f64 = if wet { 0.9900000095367432 } else { 0.949999988079071 }
+    if water > 0.10000000149011612 || lava > 0.10000000149011612 {
+        let drag: f64 = if water > 0.10000000149011612 { 0.9900000095367432 } else { 0.949999988079071 }
         d.vx *= drag
         d.vz *= drag
         if d.vy < 0.05999999865889549 { d.vy += 0.0005000000237487257 }
@@ -175,8 +175,13 @@ pub fn move_drop(host: WorldHost, mut d: DroppedItem) {
     }
     let body: Box = box_at(d.x, d.y, d.z, 0.125, 0.25)
     let stuck: bool = !solids_in(host, d.dimension, shrunk(body)).is_empty()
-    if stuck { push_out(host, mut d) }
-    if !d.grounded || d.vx * d.vx + d.vz * d.vz > 9.999999747378752e-6 || (d.age_ticks.to_i32() + d.entity_id) % 4 == 0 {
+    if stuck {
+        // An entity rolls its own dice, not the world's.
+        let own = JavaRandom.from_long(d.entity_id.to_i64() * 4_294_967_296i64 + d.ticks.to_i64())
+        let force: f64 = (next_float(mut own) * 0.2f32 + 0.1f32).to_f64()
+        push_out(host, mut d, force)
+    }
+    if !d.grounded || d.vx * d.vx + d.vz * d.vz > 9.999999747378752e-6 || (d.ticks + d.entity_id) % 4 == 0 {
         let way: [f64; 3] = [d.vx, d.vy, d.vz]
         let got: [f64; 3] = if stuck { way } else { slide_all(solids_in(host, d.dimension, stretched(body, way)).view_of(), body, way) }
         d.x += got[0u64]
@@ -186,15 +191,110 @@ pub fn move_drop(host: WorldHost, mut d: DroppedItem) {
         if abs_f64(got[0u64] - way[0u64]) > 1.0e-5 { d.vx = 0.0 }
         if abs_f64(got[2u64] - way[2u64]) > 1.0e-5 { d.vz = 0.0 }
         if got[1u64] != way[1u64] { d.vy = 0.0 }
-        let under: u16 = host.get_block_in_dim(d.dimension, falling_place(d.x, d.y - 0.500001, d.z)) catch { _ => mc_world.AIR_STATE }
+        let under: u16 = host.get_block_in_dim(d.dimension, falling_place(d.x, d.y - 0.9999989867210388, d.z)) catch { _ => mc_world.AIR_STATE }
         let keep: f64 = if d.grounded { ground_friction(host, under) * 0.98 } else { 0.98 }
         d.vx *= keep
         d.vy *= 0.98
         d.vz *= keep
         if d.grounded && d.vy < 0.0 { d.vy *= -0.5 }
     }
+    let moved: bool = falling_place(d.x, d.y, d.z) != from
+    let (wet, _, _) = carry_off(host, mut d)
     let change: f64 = (d.vx - was[0u64]) * (d.vx - was[0u64]) + (d.vy - was[1u64]) * (d.vy - was[1u64]) + (d.vz - was[2u64]) * (d.vz - was[2u64])
     if wet || change > 0.01 { d.seen.impulse = true }
+    moved
+}
+
+/// Water and lava carry an item along: whether it is in either, and how deep in each.
+///
+/// @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoFluidPushing
+priv fn carry_off(host: WorldHost, mut d: DroppedItem) -> (bool, f64, f64) {
+    let (wet, water) = carried_by(host, mut d, FLUID_WATER, 0.014)
+    let (hot, lava) = carried_by(host, mut d, FLUID_LAVA, if d.dimension == DIM_NETHER { 0.007 } else { 0.0023333333333333335 })
+    (wet || hot, water, lava)
+}
+
+/// @derived net/minecraft/world/entity/Entity.updateFluidHeightAndDoFluidPushing
+priv fn carried_by(host: WorldHost, mut d: DroppedItem, kind: u8, force: f64) -> (bool, f64) {
+    let low: f64 = d.y + 0.001
+    let (touches, deep): (bool, f64) = (false, 0.0)
+    let push: [f64; 3] = [0.0, 0.0, 0.0]
+    for x in floor_f64_i32(d.x - 0.124)..(floor_f64_i32(d.x + 0.124) + 1) {
+        for y in floor_f64_i32(low)..(floor_f64_i32(d.y + 0.249) + 1) {
+            for z in floor_f64_i32(d.z - 0.124)..(floor_f64_i32(d.z + 0.124) + 1) {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state: u16 = host.get_block_in_dim(d.dimension, pos) catch { _ => continue }
+                if fluid_of(state).kind != kind { continue }
+                let top: f64 = y.to_f64() + fluid_top(host, d.dimension, pos, state)
+                if top < low { continue }
+                touches = true
+                deep = std.num.max(deep, top - low)
+                let way: [f64; 3] = flow_at(host, d.dimension, pos, state)
+                let share: f64 = if deep < 0.4 { deep } else { 1.0 }
+                for i in 0u64..3u64 { push[i] += way[i] * share }
+            }
+        }
+    }
+    if push != [0.0, 0.0, 0.0] {
+        push = unit_way(push)
+        for i in 0u64..3u64 { push[i] *= force }
+        if abs_f64(d.vx) < 0.003 && abs_f64(d.vz) < 0.003 && force < 0.0045000000000000005 {
+            for i in 0u64..3u64 { push[i] *= 0.0045000000000000005 / force }
+        }
+        d.vx += push[0u64]
+        d.vy += push[1u64]
+        d.vz += push[2u64]
+    }
+    (touches, deep)
+}
+
+/// The same direction, one block long; none stays none.
+///
+/// @derived net/minecraft/world/phys/Vec3.normalize
+priv fn unit_way(v: [f64; 3]) -> [f64; 3] {
+    let long: f64 = std.f64.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64])
+    if long < 1.0e-4 { [0.0, 0.0, 0.0] } else { [v[0u64] / long, v[1u64] / long, v[2u64] / long] }
+}
+
+/// Which way the fluid in a block runs: towards where it stands lower, and down beside a wall it
+/// falls along.
+///
+/// @derived net/minecraft/world/level/material/FlowingFluid.getFlow
+priv fn flow_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> [f64; 3] {
+    let own = fluid_of(state)
+    let way: [f64; 3] = [0.0, 0.0, 0.0]
+    for side in NORTH..(EAST + 1u64) {
+        let next: u16 = host.get_block_in_dim(dim, step(pos, side)) catch { _ => mc_world.AIR_STATE }
+        let there = fluid_of(next)
+        if there.kind != 0u8 && there.kind != own.kind { continue }
+        let drop: f64 = 0.0
+        if there.kind != 0u8 {
+            drop = (own.amount - there.amount).to_f64() / 9.0
+        } else if !mc_world.blocks_motion(next) {
+            let low = fluid_of(host.get_block_in_dim(dim, step(step(pos, side), DOWN)) catch { _ => mc_world.AIR_STATE })
+            if low.kind == own.kind { drop = (own.amount - low.amount).to_f64() / 9.0 + 0.8888888955116272 }
+        }
+        let to = step(mc_world.BlockPos { x: 0, y: 0, z: 0 }, side)
+        way[0u64] += to.x.to_f64() * drop
+        way[2u64] += to.z.to_f64() * drop
+    }
+    if own.falling {
+        for side in NORTH..(EAST + 1u64) {
+            if !walls_flow(host, dim, step(pos, side), side, own.kind) && !walls_flow(host, dim, step(step(pos, side), UP), side, own.kind) { continue }
+            way = unit_way(way)
+            way[1u64] -= 6.0
+            break
+        }
+    }
+    unit_way(way)
+}
+
+/// @derived net/minecraft/world/level/material/FlowingFluid.isSolidFace
+priv fn walls_flow(host: WorldHost, dim: u8, pos: mc_world.BlockPos, side: u64, kind: u8) -> bool {
+    let state: u16 = host.get_block_in_dim(dim, pos) catch { _ => return false }
+    if fluid_of(state).kind == kind { return false }
+    let name: str = worldgen.state_id_to_block_name_1211(state)
+    name != "minecraft:ice" && name != "minecraft:frosted_ice" && sturdy(host, state, side)
 }
 
 /// @derived net/minecraft/core/BlockPos.containing
@@ -213,7 +313,7 @@ priv fn fluid_top(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) 
 /// Out of a block it is inside, towards the nearest side that is open.
 ///
 /// @derived net/minecraft/world/entity/Entity.moveTowardsClosestSpace
-priv fn push_out(host: WorldHost, mut d: DroppedItem) {
+priv fn push_out(host: WorldHost, mut d: DroppedItem, force: f64) {
     let at = falling_place(d.x, d.y + 0.125, d.z)
     let sides: Vec<(i32, i32, i32)> = [(0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, 1, 0)]
     let inner: [f64; 3] = [d.x - at.x.to_f64(), d.y + 0.125 - at.y.to_f64(), d.z - at.z.to_f64()]
@@ -230,7 +330,6 @@ priv fn push_out(host: WorldHost, mut d: DroppedItem) {
             best = s
         }
     }
-    let force: f64 = 0.1 + (std.f64.to_bits(d.x * 7.0 + d.z) % 1000u64).to_i64().to_f64() / 5000.0
     if best.0 != 0 { d.vx = best.0.to_f64() * force } else { d.vx *= 0.75 }
     if best.1 != 0 { d.vy = best.1.to_f64() * force } else { d.vy *= 0.75 }
     if best.2 != 0 { d.vz = best.2.to_f64() * force } else { d.vz *= 0.75 }

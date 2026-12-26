@@ -32,6 +32,14 @@ priv fn hydrate_disk_entities_into(
             let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
             let spawned = drops.spawn(mut mobs.next_entity_id, item_id, cnt, e.x, e.y, e.z)
             drops.items[drops.items.len() - 1u64].dimension = dim
+            drops.items[drops.items.len() - 1u64].vx = e.vx
+            drops.items[drops.items.len() - 1u64].vy = e.vy
+            drops.items[drops.items.len() - 1u64].vz = e.vz
+            drops.items[drops.items.len() - 1u64].grounded = e.on_ground
+            if (try anvil.decode_nbt(e.raw_compound_nbt.view_of())) is .Ok(root) {
+                drops.items[drops.items.len() - 1u64].age_ticks = (pd_int(root.value, "Age") ?? 0i64).to_i32()
+                drops.items[drops.items.len() - 1u64].pickup_delay = std.num.max(pd_int(root.value, "PickupDelay") ?? 0i64, 0i64).to_u64().to_u16()
+            }
             let data = read_item_data(e.item_components, mut books)
             drops.items[drops.items.len() - 1u64].data = books.pack.stack(item_id, cnt, data).data
             if e.raw_compound_nbt.len() > 0u64 {
@@ -44,6 +52,12 @@ priv fn hydrate_disk_entities_into(
             mobs.next_entity_id += 1
             mech.arrows.push(arrow_from_disk(e, root.value, id, dim, mut books))
             preserved_nbt.insert(id, e.raw_compound_nbt.clone())
+        } else if e.entity_id_str == "minecraft:falling_block" {
+            let .Ok(root) = try anvil.decode_nbt(e.raw_compound_nbt.view_of()) else { continue }
+            let .Some(fall) = falling_from_disk(e, root.value, mobs.next_entity_id, dim, books.pack.blocks) else { continue }
+            mech.falling.push(fall)
+            preserved_nbt.insert(mobs.next_entity_id, e.raw_compound_nbt.clone())
+            mobs.next_entity_id += 1
         } else if e.entity_id_str == "minecraft:experience_orb" {
             let .Ok(root) = try anvil.decode_nbt(e.raw_compound_nbt.view_of()) else { continue }
             let id: i32 = mobs.next_entity_id
@@ -116,6 +130,25 @@ priv fn hydrate_entity_chunk(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos
     }
 }
 
+/// Brings to life what was left waiting in `cp` when only its ground was wanted.
+///
+/// @derived net/minecraft/world/level/entity/PersistentEntitySectionManager.ensureChunkQueuedForLoad
+priv fn wake_far_entities(mut host: WorldHost, cp: mc_world.ChunkPos) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < host.far_entities.len() {
+        if host.far_entities[i].0 != cp {
+            i += 1u64
+            continue
+        }
+        let .Ok(held) = try host.far_entities.swap_remove(i) else { return }
+        if held.1.is_empty() {
+            hydrate_entity_chunk(mut host, DIM_OVERWORLD, cp)
+        } else if (try mc_world.decode_entities_chunk_nbt(held.1.view_of())) is .Ok(ents) {
+            host.disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), DIM_OVERWORLD, mut host.mobs, mut host.drops, mut host.preserved_entity_nbt, mut host.books, mut host.mech)
+        }
+    }
+}
+
 /// Atomically persists all live mobs and dropped items of the three dimensions, keeping every
 /// other entity's NBT verbatim.
 ///
@@ -126,7 +159,8 @@ pub fn WorldHost.save_entities_mca(
     if host.world_dir == "" {
         return 0u64
     }
-    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 && host.mech.orbs.len() == 0u64 {
+    while host.far_entities.len() > 0u64 { wake_far_entities(mut host, host.far_entities[0u64].0) }
+    if !host.entities_dirty && host.mobs.len() == 0u64 && host.drops.items.len() == 0u64 && host.mech.arrows.len() == 0u64 && host.mech.orbs.len() == 0u64 && host.mech.falling.is_empty() {
         return 0u64
     }
     let saved: u64 = save_entities_in(mut host, DIM_OVERWORLD)?
@@ -180,6 +214,9 @@ priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos
         if o.dim != dim { continue }
         let cp = entity_chunk(o.x, o.z)
         if seen.insert(cp) { touched.push(cp) }
+    }
+    for f in host.mech.falling.view_of() {
+        if f.dim == dim && seen.insert(entity_chunk(f.x, f.z)) { touched.push(entity_chunk(f.x, f.z)) }
     }
     touched
 }
@@ -239,6 +276,9 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
             pres.push_bytes(pb.view_of())
         }
         let iname: str = host.books.pack.item_name(d.item_id)
+        let tags = anvil.NbtCompound.with_capacity(2u64)
+        tags.set("Age", anvil.NbtTag.Short { v: d.age_ticks.to_i16() })
+        tags.set("PickupDelay", anvil.NbtTag.Short { v: d.pickup_delay.to_i16() })
         let held = anvil.NbtCompound.with_capacity(2u64)
         push_item_data(mut held, ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books)
         recs.push(mc_world.SaveEntityRecord {
@@ -247,16 +287,17 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
             x: d.x,
             y: d.y,
             z: d.z,
-            vx: 0.0,
+            vx: d.vx,
             vy: d.vy,
-            vz: 0.0,
+            vz: d.vz,
             yaw: 0.0f32,
             pitch: 0.0f32,
             health: 5.0f32,
-            on_ground: true,
+            on_ground: d.grounded,
             item_id_str: iname,
             item_count: d.count,
             item_components: move held,
+            extra: move tags,
             preserved_nbt: move pres,
         })
     }
@@ -307,6 +348,29 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
             item_id_str: "",
             item_count: 0,
             extra: orb_tags(o),
+            preserved_nbt: move pres,
+        })
+    }
+    for f in host.mech.falling.view_of() {
+        if f.dim != dim || entity_chunk(f.x, f.z) != cp { continue }
+        let pres: Vec<u8> = []
+        if host.preserved_entity_nbt.get_view(f.entity_id) is .Some(pb) { pres.push_bytes(pb.view_of()) }
+        recs.push(mc_world.SaveEntityRecord {
+            entity_id_str: "minecraft:falling_block",
+            entity_num: f.entity_id,
+            x: f.x,
+            y: f.y,
+            z: f.z,
+            vx: 0.0,
+            vy: f.vy,
+            vz: 0.0,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            health: 0.0f32,
+            on_ground: false,
+            item_id_str: "",
+            item_count: 0,
+            extra: falling_tags(f, host.books.pack.blocks),
             preserved_nbt: move pres,
         })
     }
