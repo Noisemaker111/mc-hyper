@@ -104,6 +104,8 @@ pub fn Tables.load_entity_data(mut t: Tables) {
             }
         }
         let fields: Vec<DataField> = own ?? []
+        // Its collar was told by the dye's number until 1.13, counted from the other end.
+        for i in 0..fields.len() { if fields[i].name == "Wolf.DATA_COLLAR_COLOR" && numeric(t.proto) && t.proto != P_1_8 { fields[i].start = "1" } }
         for i in 0..fields.len() { if old_kind(name, fields[i].name) is .Some(n) { fields[i].start = n } }
         t.data_to.insert(kind.to_i64(), fields)
     }
@@ -175,8 +177,8 @@ priv fn data_value(t: Tables, s: Session, id: i64, mut d: Doc, entry: u32, from:
     if is_text(from.kind) && is_text(to.kind) { return .Some(v) }
     if is_number(from.kind) && is_number(to.kind) {
         if from.name == "AgeableMob.DATA_BABY_ID" && to.kind == "byte" { return .Some(d.int(-n)) }
-        // 1.8 counted dyes from the other end.
-        if from.name == "Wolf.DATA_COLLAR_COLOR" && t.proto == P_1_8 { return .Some(d.int(15 - n)) }
+        // Until 1.13 dyes were counted from the other end.
+        if from.name == "Wolf.DATA_COLLAR_COLOR" && numeric(t.proto) { return .Some(d.int(15 - n)) }
         // Of a mob's flags only its raised arms were told.
         if from.name == "Mob.DATA_MOB_FLAGS_ID" && to.kind == "boolean" { return .Some(d.int((n >> 2) & 1)) }
         return .Some(d.int(n))
@@ -248,7 +250,7 @@ priv fn start_value(mut d: Doc, f: DataField) -> Option<u32> {
     .Some(match f.kind {
         "string" => d.text(f.start),
         "float" => d.float(number_in(f.start)),
-        "component" => d.text(""),
+        "component" => d.text("{\"text\":\"\"}"),
         "item_stack" => {
             let empty = d.object()
             d.set_int(empty, "itemCount", 0)

@@ -333,6 +333,8 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 if host.begun_in < NAMED_SINCE && is_pairing_chest(shaped) {
                     shaped = chest_placement(host, dim, pos, shaped)
                 }
+                // Before 1.13 a head left itself, whatever took its place.
+                if old != shaped && host.begun_in < NAMED_SINCE && is_head(old) { drop_resources(mut host, pos, old) }
                 // A replaced container takes its contents with it.
                 if old != shaped && block_entity_kind_for_state(old) is .Some(_) { let _ = host.block_entities.remove_at(pos) }
                 if old != shaped && block_entity_kind_for_state(old).is_none() && host.books.pack.blocks.block_entity_type(old).is_some() { keep_pack_tile(mut host, pos, .None) }
@@ -352,7 +354,14 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
         }
     }
     host.swap_dim(dim)
-    for pos in origins.view_of() { update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE) }
+    for pos in origins.view_of() {
+        let put: u32 = get_block_or_air(host, pos)
+        // And a torch with nothing to hold it came off as it was put there.
+        if host.begun_in < NAMED_SINCE && (mc_world.state_name(put) == "minecraft:torch" || mc_world.state_name(put) == "minecraft:wall_torch") && !supported_at(host, host.tick_sched.dim, pos, put) {
+            come_off(mut host, pos, put)
+        }
+        update_neighbors_at(mut host, pos, get_block_or_air(host, pos), NO_SIDE)
+    }
     host.swap_dim(dim)
     if changed == 0i64 { return if fill { refused("commands.fill.failed", []) } else { refused("commands.setblock.failed", []) } }
     if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
@@ -364,6 +373,12 @@ priv fn parse_state_number(text: str) -> Option<u32> {
         std.Overflow { .. } => return .None,
     }
     .Some(n.to_u32())
+}
+
+/// @derived net/minecraft/block/BlockSkull.breakBlock
+priv fn is_head(state: u32) -> bool {
+    let name: str = mc_world.state_name(state)
+    name.ends_with("_skull") || name.ends_with("_head") && name != "minecraft:piston_head"
 }
 
 /// @derived net/minecraft/world/level/block/ChestBlock.getStateForPlacement
