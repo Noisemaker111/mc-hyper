@@ -179,6 +179,11 @@ priv fn run_updates(mut host: WorldHost) {
 /// @derived net/minecraft/world/level/redstone/NeighborUpdater.executeUpdate
 priv fn hear(mut host: WorldHost, pos: mc_world.BlockPos, block: u16, from: mc_world.BlockPos) {
     let state: u16 = get_block_or_air(host, pos)
+    // Before 1.13 a change on any side made a block look to what holds it.
+    if host.begun_in < NAMED_SINCE && needs_support(state) && !supported_at(host, host.tick_sched.dim, pos, state) {
+        come_off(mut host, pos, state)
+        return
+    }
     if update_kind(state) != 0u16 { neighbor_changed(mut host, pos, state, block, from) }
 }
 
@@ -306,12 +311,24 @@ pub fn schedule_updates_around(mut host: WorldHost, pos: mc_world.BlockPos, _now
 /// @derived net/minecraft/world/level/block/Block.updateOrDestroy
 priv fn become_or_break(mut host: WorldHost, pos: mc_world.BlockPos, old: u16, new: u16, flags: u32) {
     if new == old { return }
+    if mc_world.is_air_state(new) && host.begun_in < NAMED_SINCE && !mc_world.is_fire_state(old) {
+        come_off(mut host, pos, old)
+        return
+    }
     // What falls apart in water leaves the water.
     if mc_world.is_air_state(new) || (mc_world.is_fluid_state(new) && !mc_world.is_fluid_state(old)) {
         break_block(mut host, pos, old, flags & SET_NO_DROPS == 0u32 && falls_whole(old))
     } else {
         let _ = put_state(mut host, pos, new, flags & 4294967263u32)
     }
+}
+
+/// How a block of a release before 1.13 went when nothing held it: its drop, and no particles.
+///
+/// @derived net/minecraft/world/level/block/Block.dropResources
+priv fn come_off(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+    if falls_whole(state) { drop_resources(mut host, pos, state) }
+    let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
 }
 
 /// The upper half of a pair, and a bed's other end, leave their drop to the first.

@@ -1149,7 +1149,7 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     slots[viewer_slot].conn.tx.push_bytes(arena_view[host.mob_move_off[mi]..host.mob_move_off[mi] + host.mob_move_len[mi]])
                     slots[viewer_slot].conn.packets_out += 1u64
                 }
-                if mv.lived[mi] >= MOB_SPEED_TOLD_AT && mv.kind[mi] < mc_tick.MOB_KIND_OTHERS { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
+                if attributes_at_sight(host.begun_in, mv.kind[mi], mv.lived[mi]) { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
             }
 
             // Stayed visible & moved -> copy pre-encoded MoveEntityPosRot (0x2F) directly
@@ -1240,7 +1240,7 @@ pub fn step_server_tick(
     mut host: WorldHost,
     interval_ns: u64,
     send_keepalive: bool,
-) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let t0: u64 = std.perf.now_ns()
 
     for i in 0u64..slots.len() { slots[i].relay.tick() }
@@ -1288,6 +1288,8 @@ pub fn step_server_tick(
     let _mod_end_ticks: u64 = host.mods.fire_world_tick_end(host.world_age)
     let work_ns: u64 = std.perf.now_ns() - t0
     host.metrics.record(work_ns, interval_ns, visible_pairs)
+    // Paper runs its scheduler inside the server's tick, so whatever drives the server ticks the plugins too.
+    plugins_tick(mut host, mut slots)
 }
 
 /// The commands the client may complete, as this player may run them. A pack's own list holds what

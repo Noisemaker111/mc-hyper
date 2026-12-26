@@ -23,7 +23,7 @@ import mchyper.patch.ZipSwap;
 public final class Agent {
     public static final String VERSION = "0.2.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS (fault also takes trackpos) */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS or dump=wanted, every class a family looks at (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile, mapFile, mapMode = "proven";
     static boolean mapVerifyJar = true;
     static ServerMap serverMap;
@@ -192,7 +192,7 @@ public final class Agent {
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
         try {
-            if (!dump.isEmpty() && dump.contains(name)) dumpClass(loader, name, bytes);
+            if (!dump.isEmpty() && (dump.contains(name) || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);
             boolean patching = mode.equals("patch");
             byte[] result = null;
             if (patching && TrackSweep.wanted(name)) {
@@ -261,6 +261,11 @@ public final class Agent {
         for (String s : out.skipped) patch("server-map.F1", cls, "skipped", s);
         for (String a : out.applied) patch("server-map.F1", cls, "applied", a + "; shadow-verified at run time");
         return out.bytes;
+    }
+
+    private static boolean wanted(String name, byte[] bytes) {
+        for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) if (f.needs() < 0 && f.wants(name, bytes)) return true;
+        return false;
     }
 
     /** Writes a class's defined bytes (out/classes/NAME.class; a second loader's copy gets @loader appended) for offline facts and tests. */

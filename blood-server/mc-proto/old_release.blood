@@ -7,7 +7,7 @@ namespace mc_proto
 /// `DataVersion` of 1.13, which named blocks and items where numbers and damage values had told them apart.
 const NAMED_SINCE: i32 = 1451
 /// `DataVersion` of 1.9, the first release to write one.
-priv const VERSIONED_SINCE: i32 = 100
+const VERSIONED_SINCE: i32 = 100
 
 /// The effects of the releases that numbered them: name, number, and the key of its own.
 ///
@@ -103,19 +103,19 @@ priv fn joined(tokens: [str], from: u64) -> str {
     out
 }
 
-/// The number 1.8 gave a slot's name, which its console answered with.
+/// 1.8 named a slot in its answers by number: where each group begins, and what is worn or held.
 ///
-/// @derived net/minecraft/command/CommandReplaceItem
+/// @derived net/minecraft/world/inventory/SlotRanges.SLOTS
+priv const SLOT_GROUPS: str = "container=0 hotbar=0 inventory=9 enderchest=200 villager=300 horse=500"
+priv const SLOT_PLACES: str = "weapon=99 armor.feet=100 armor.legs=101 armor.chest=102 armor.head=103 horse.saddle=400 horse.armor=401 horse.chest=499"
+
+/// @derived net/minecraft/world/inventory/SlotRanges.nameToIds
 priv fn slot_number(slot: str) -> str {
+    if entry_of(SLOT_PLACES.clone(), slot, " ") is .Some(n) { return n }
     let dot: u64 = slot.find(".") catch { NotFound => return slot.clone() }
-    let part: str = slot[0u64..dot].clone()
-    let rest: str = slot[dot + 1u64..slot.len()].clone()
-    if part == "armor" {
-        return if rest == "head" { "103" } else if rest == "chest" { "102" } else if rest == "legs" { "101" } else { "100" }
-    }
-    let base: u64 = if part == "inventory" { 9u64 } else if part == "enderchest" { 200u64 } else if part == "villager" { 300u64 } else { 0u64 }
-    let at: u64 = std.num.parse_u64(rest) catch { _ => return rest.clone() }
-    "${base + at}"
+    let first: i64 = std.num.parse_i64(entry_of(SLOT_GROUPS.clone(), slot[0u64..dot].clone(), " ") ?? "0") catch { _ => 0i64 }
+    let nth: i64 = std.num.parse_i64(slot[dot + 1u64..slot.len()].clone()) catch { _ => return slot.clone() }
+    "${first + nth}"
 }
 
 /// A command of a release before 1.13 in 1.21.1's words. `.None` when it reads the same in both.
@@ -147,12 +147,11 @@ priv fn numbered_command(release: i32, t: [str]) -> Option<Rewritten> {
         let damage: str = if n > at + 3u64 { t[at + 3u64].clone() } else { "0" }
         let (item, shown) = old_item(release, t[at + 1u64], damage)
         let place: str = if block { "block ${t[2u64]} ${t[3u64]} ${t[4u64]}" } else { "entity ${t[2u64]}" }
-        let dot: u64 = slot.find(".") catch { NotFound => 0u64 }
         let told: str = if early { slot_number(slot) } else { t[at].clone() }
         return .Some(Rewritten { line: "item replace $place $slot with minecraft:$item $count", key: "commands.replaceitem.success", args: [told, count, "[$shown]"] })
     }
     if head == "summon" && n >= 2u64 {
-        let now: str = entry_of(SUMMONED.clone(), t[1u64], "|") ?? bare(t[1u64])
+        let now: str = entry_of(SUMMONED.clone(), bare(t[1u64]), "|") ?? bare(t[1u64])
         return .Some(Rewritten { line: "summon minecraft:$now ${joined(t, 2u64)}", key: "commands.summon.success", args: [] })
     }
     if head == "effect" && n >= 3u64 {
@@ -244,17 +243,18 @@ pub fn run_old_command(asker: Asker, line: str, cfg: ServerConfig, mut slots: Ve
         return ("", vis)
     }
     if t[0u64] == "gamemode" && t.len() >= 2u64 {
-        let (reply, vis) = run_command(asker, joined(t.view_of(), 0u64), cfg, mut slots, mut host)
-        if is_refused(reply) { return (reply, vis) }
-        let mode: str = worded("gameMode.${t[1u64]}", [])
         let who: str = if t.len() >= 3u64 { t[2u64].clone() } else { "" }
-        for i in players_in_play(slots).view_of() {
-            if (who.is_empty() && (actor ?? slots.len()) == i) || slots[i].conn.username == who {
-                tell_answer(mut slots[i].conn, worded("gameMode.changed", if early { no_args() } else { single_arg(mode) }))
-            }
+        let .Some(gm) = parse_game_mode(t[1u64]) else { return run_command(asker, joined(t.view_of(), 0u64), cfg, mut slots, mut host) }
+        let targets = match players_named(slots, if who.is_empty() { "@s" } else { who }, actor, host) { .Ok(w) => w, .Err(why) => return (why, false) }
+        let mode: str = worded("gameMode.${game_mode_name(gm)}", [])
+        // A mode the player is in already is given all the same.
+        for i in targets.view_of() {
+            if plugins_hear(host, PLUGIN_EVENT_GAMEMODE) && plugin_refuses_game_mode(mut host, mut slots, i, gm) { continue }
+            set_game_mode(mut slots, i, gm)
+            tell_answer(mut slots[i].conn, worded("gameMode.changed", if early { no_args() } else { single_arg(mode) }))
         }
         tell_admins(mut slots, host, actor, worded("commands.gamemode.success.other", [who, mode]))
-        return ("", vis)
+        return ("", false)
     }
     if t[0u64] == "clear" {
         let (reply, vis) = run_command(asker, joined(t.view_of(), 0u64), cfg, mut slots, mut host)

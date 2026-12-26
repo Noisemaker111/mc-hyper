@@ -8,6 +8,7 @@ import net.minecraft.world.phys.shapes.*;
 
 public class BlockState extends BlockBehaviour.BlockStateBase {
     public boolean isRandomlyTicking() { return false; }
+    public boolean isAir() { return false; }
     public boolean isRedstoneConductor(BlockGetter l, BlockPos p) { return false; }
     public boolean isCollisionShapeFullBlock(BlockGetter l, BlockPos p) { return false; }
     public void randomTick(net.minecraft.server.level.ServerLevel l, BlockPos p, net.minecraft.util.RandomSource r) { }
