@@ -48,7 +48,7 @@ public final class Sweeps {
 
     /** Run by the patched chunk map's class initialiser. */
     public static boolean define(java.lang.invoke.MethodHandles.Lookup in) {
-        String why = GameClasses.define(in, "HyperSweep$1", "HyperSweep$Watcher", "HyperSweep$Walk", "HyperSweep");
+        String why = GameClasses.all(in, "HyperSweep");
         if (why != null) refuse(why);
         return why == null;
     }

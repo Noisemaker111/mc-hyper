@@ -4,7 +4,6 @@ package mchyper.patch;
 
 import java.util.*;
 import mchyper.bridge.Minds;
-import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
@@ -47,8 +46,8 @@ public final class MindPatch extends FamilyPatch implements Opcodes {
         try {
             if (!SHAPES.get(name).isEmpty()) for (String one : SHAPES.get(name).split(";;(?=[\\w<])")) {
                 String[] p = one.split(" ");
-                String is = ShapeHash.ofMethod(in, p[0], p[1]);
-                if (!p[2].equals(is)) throw new Exception(p[0] + " is not the code the walk was ported from (" + is + ")");
+                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
             }
             ClassNode c = Hooks.node(in);
             String how = patch(c, name);
@@ -131,7 +130,7 @@ public final class MindPatch extends FamilyPatch implements Opcodes {
         instead(Hooks.method(c, "forgetOutdatedMemories", "()V"), "forget", 0);
         instead(Hooks.method(c, "startEachNonRunningBehavior", "(" + LEVEL + LIVING + ")V"), "start", 2);
         instead(Hooks.method(c, "tickEachRunningBehavior", "(" + LEVEL + LIVING + ")V"), "tick", 2);
-        AroundPatch.define(c, "HyperMind$1 HyperMind$Plan HyperMind$Answer HyperMind$Needs HyperMind", null);
+        AroundPatch.define(c, "HyperMind", null);
         return "Blood says which behaviours could start; shadow-verified at run time";
     }
 

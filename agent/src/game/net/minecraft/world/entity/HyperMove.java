@@ -133,22 +133,69 @@ public final class HyperMove implements Moves.Solids {
         return c.getBlockState(POS).getCollisionShape(l, POS, who);
     }
 
-    /** Whether the game, asked for this mover, says the first {@code n} blocks found are whole cubes and the one at this place, if not one of them, stops nothing. */
-    private static boolean agrees(Level l, Entity e, int n, double x, double y, double z) {
-        CollisionContext who = CollisionContext.of(e);
-        int ax = floor(x), ay = floor(y), az = floor(z);
-        boolean solid = false;
-        for (int i = 0; i < n; i++) {
-            int cx = CUBES.getInt(i * 12), cy = CUBES.getInt(i * 12 + 4), cz = CUBES.getInt(i * 12 + 8);
-            if (shape(l, who, cx, cy, cz) != Shapes.block()) return false;
-            solid |= cx == ax && cy == ay && cz == az;
-        }
-        if (!solid) {
-            VoxelShape s = shape(l, who, ax, ay, az);
+    private static final ByteBuffer WET = Moves.room(16);
+    private static final long WETA = Moves.address(WET);
+    /** The liquids already asked about in one step: the block, what is above it, how high it is. */
+    private static final Object[] LIQUID = new Object[16];
+    private static final int[] HIGH = new int[8];
+
+    /**
+     * Whether the game, asked for this mover, says every liquid in the box stops nothing. Where all hooks were read (Moves.once), the answer hangs on
+     * the mover, the liquid, what is above it and its height, so each such kind is asked once; a box over two chunks is asked block by block, since
+     * the game's own questions also mark chunks as used, in their order.
+     */
+    private static boolean sinks(Level l, CollisionContext who, double x0, double y0, double z0, double x1, double y1, double z1) {
+        int ax = floor(x0 - 1e-7), ay = floor(y0 - 1e-7), az = floor(z0 - 1e-7), w = floor(x1 + 1e-7) + 1 - ax, h = floor(y1 + 1e-7) + 1 - ay, d = floor(z1 + 1e-7) + 1 - az;
+        if (w > 16 || h > 16 || d > 16 || w * h * d > 128) return false;
+        WET.putLong(0, 0).putLong(8, 0);
+        if (AroundNative.inPlane(Moves.maps(), Moves.mapWords(), ATA, 11, 5, ax, ay, az, w, h, d, WETA, 2) < 1) return false;
+        boolean once = Moves.once && ax >> 4 == ax + w - 1 >> 4 && az >> 4 == az + d - 1 >> 4;
+        int seen = 0;
+        for (int part = 0; part < 2; part++) for (long m = WET.getLong(part * 8); m != 0; m &= m - 1) {
+            int bit = part * 64 + Long.numberOfTrailingZeros(m), x = ax + bit % w, y = ay + bit / w % h, z = az + bit / w / h;
+            BlockGetter c = CHUNKS[((z >> 4) - AT.getInt(8)) * 2 + (x >> 4) - AT.getInt(0)];
+            if (c == null) continue;
+            if (once) {
+                Object above = c.getBlockState(POS.set(x, y + 1, z)), is = c.getBlockState(POS.set(x, y, z));
+                boolean had = false;
+                for (int i = 0; i < seen && !had; i++) had = LIQUID[i * 2] == is && LIQUID[i * 2 + 1] == above && HIGH[i] == y;
+                if (had) continue;
+                if (seen < HIGH.length) { LIQUID[seen * 2] = is; LIQUID[seen * 2 + 1] = above; HIGH[seen++] = y; }
+            }
+            VoxelShape s = shape(l, who, x, y, z);
             if (s != null && !s.isEmpty()) return false;
         }
-        // a mod can make air carry its wearer: every block of air below the feet then does, and one of them tells
+        return true;
+    }
+
+    /** Whether the game, asked for this mover, says the first {@code n} blocks found are whole cubes and the one at this place, if not one of them, stops nothing. */
+    private static boolean agrees(Level l, Entity e, CollisionContext who, int n, double x, double y, double z) {
+        int ax = floor(x), ay = floor(y), az = floor(z);
+        boolean solid = false;
+        Object asked = null;
+        int high = 0;
+        for (int i = 0; i < n; i++) {
+            int cx = CUBES.getInt(i * 12), cy = CUBES.getInt(i * 12 + 4), cz = CUBES.getInt(i * 12 + 8);
+            solid |= cx == ax && cy == ay && cz == az;
+            if (Moves.once) { // the hooks look at the mover, the block and its height: the same block beside it gets the same answer
+                BlockGetter c = CHUNKS[((cz >> 4) - AT.getInt(8)) * 2 + (cx >> 4) - AT.getInt(0)];
+                Object is = c == null ? null : c.getBlockState(POS.set(cx, cy, cz));
+                if (is != null && is == asked && high == cy) continue;
+                asked = is;
+                high = cy;
+            }
+            if (shape(l, who, cx, cy, cz) != Shapes.block()) return false;
+        }
         int under = floor(e.getBoundingBox().minY + 1e-5) - 1;
+        if (!solid) {
+            BlockGetter c = Moves.once && ay > under ? CHUNKS[((az >> 4) - AT.getInt(8)) * 2 + (ax >> 4) - AT.getInt(0)] : null;
+            // of the hooks that were read, one makes air carry, and only from below: air beside the body is empty whoever asks
+            if (c == null || !c.getBlockState(POS.set(ax, ay, az)).isAir()) {
+                VoxelShape s = shape(l, who, ax, ay, az);
+                if (s != null && !s.isEmpty()) return false;
+            }
+        }
+        // a mod can make air carry its wearer: every block of air below the feet then does, and one of them tells
         if (under == ay || under >> 4 < AT.getInt(4)) return true;
         BlockGetter c = CHUNKS[((az >> 4) - AT.getInt(8)) * 2 + (ax >> 4) - AT.getInt(0)];
         if (c == null || !c.getBlockState(POS.set(ax, under, az)).isAir()) return true;
@@ -176,7 +223,10 @@ public final class HyperMove implements Moves.Solids {
         long r = MoveNative.step(Moves.maps(), Moves.mapWords(), ATA, 11, QA, 10, e.onGround() ? 1 : 0, OUTA, 5, CUBESA, FOUND);
         if (r == 1) { Moves.fallback(); return null; }
         if (r != 2 && r != 3) { Moves.mismatch("a movement step stopped in Blood"); return null; }
-        if (Moves.asks && !agrees(l, e, r == 2 ? 0 : (int) (OUT.getDouble(24) + OUT.getDouble(32)), (b.minX + b.maxX) / 2, b.minY + 1e-3, (b.minZ + b.maxZ) / 2)) { Moves.fallback(); return null; }
+        if (Moves.asks) {
+            CollisionContext who = CollisionContext.of(e);
+            if (!sinks(l, who, ax, ay, az, bx, by, bz) || !agrees(l, e, who, r == 2 ? 0 : (int) (OUT.getDouble(24) + OUT.getDouble(32)), (b.minX + b.maxX) / 2, b.minY + 1e-3, (b.minZ + b.maxZ) / 2)) { Moves.fallback(); return null; }
+        }
         Vec3 got = r == 2 ? v : new Vec3(OUT.getDouble(0), OUT.getDouble(8), OUT.getDouble(16));
         if (!Moves.sample()) return got;
         Vec3 want = e.mchyper$collide(v);
@@ -200,7 +250,10 @@ public final class HyperMove implements Moves.Solids {
         if (r == 1) { Moves.fallback(); return l.findSupportingBlock(e, b); }
         if (r != 2 && r != 3) { Moves.mismatch("a ground check stopped in Blood"); return l.findSupportingBlock(e, b); }
         // the nearest block is the answer whatever a mod makes of those further away
-        if (Moves.asks && !agrees(l, e, r - 2 > 0 ? 1 : 0, r == 2 ? (b.minX + b.maxX) / 2 : CUBES.getInt(0), r == 2 ? b.minY : CUBES.getInt(4), r == 2 ? (b.minZ + b.maxZ) / 2 : CUBES.getInt(8))) { Moves.fallback(); return l.findSupportingBlock(e, b); }
+        if (Moves.asks) {
+            CollisionContext who = CollisionContext.of(e);
+            if (!sinks(l, who, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ) || !agrees(l, e, who, r - 2 > 0 ? 1 : 0, r == 2 ? (b.minX + b.maxX) / 2 : CUBES.getInt(0), r == 2 ? b.minY : CUBES.getInt(4), r == 2 ? (b.minZ + b.maxZ) / 2 : CUBES.getInt(8))) { Moves.fallback(); return l.findSupportingBlock(e, b); }
+        }
         Optional<BlockPos> got = r == 2 ? Optional.empty() : Optional.of(new BlockPos(CUBES.getInt(0), CUBES.getInt(4), CUBES.getInt(8)));
         if (!Moves.sample()) return got;
         Optional<BlockPos> want = l.findSupportingBlock(e, b);

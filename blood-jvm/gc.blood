@@ -101,12 +101,15 @@ pub fn JvmHeap.new_object(mut h: JvmHeap, kind: HeapKind) -> u32 {
     id
 }
 
+/// What an object takes besides its fields or elements, for pacing only.
+const OBJECT_BYTES: u64 = 48u64
+
 /// Approximate footprint of a new object, for pacing only.
 /// @derived JVMS §2.5.3 heap: automatic storage management
 priv fn payload_bytes(h: JvmHeap, kind: HeapKind) -> u64 {
-    let base = 48u64
+    let base = OBJECT_BYTES
     match kind {
-        .Instance { idx } => base + h.instances.view_of()[idx.to_u64()].fields.len() * 16u64
+        .Instance { idx } => base + h.instances.view_of()[idx.to_u64()].count.to_u64() * 16u64
         .StringObj { idx } => base + h.strings.view_of()[idx.to_u64()].len()
         .ByteArray { idx } => base + h.byte_arrays.view_of()[idx.to_u64()].len()
         .CharArray { idx } => base + h.char_arrays.view_of()[idx.to_u64()].len() * 2u64
@@ -144,7 +147,10 @@ pub fn JvmHeap.replace_object(mut h: JvmHeap, slot: u64, real: u32) {
 /// @derived JVMS §2.5.3 heap: automatic storage management
 priv fn JvmHeap.release_payload(mut h: JvmHeap, kind: HeapKind) {
     match kind {
-        .Instance { idx } => { h.instances[idx.to_u64()] = HeapInstance { class_id: 0u32, fields: [] }
+        .Instance { idx } => {
+            let object = h.instances.view_of()[idx.to_u64()]
+            give_place(mut h.fields, object.at, object.count.to_u64())
+            h.instances[idx.to_u64()] = HeapInstance { class_id: 0u32, at: 0u32, count: 0u32 }
             h.free.instances.push(idx) }
         .IntArray { idx } => { h.int_arrays[idx.to_u64()] = []
             h.free.int_arrays.push(idx) }
@@ -206,6 +212,7 @@ priv fn mark_id(mut marks: Vec<bool>, mut work: Vec<u32>, id: u32) {
 }
 
 /// @derived JVMS §2.5.3 heap: automatic storage management
+@inline(always)
 priv fn mark_val(mut marks: Vec<bool>, mut work: Vec<u32>, v: JvmVal) {
     if v is .Ref { id } {
         mark_id(mut marks, mut work, id)
@@ -213,6 +220,7 @@ priv fn mark_val(mut marks: Vec<bool>, mut work: Vec<u32>, v: JvmVal) {
 }
 
 /// @derived JVMS §2.5.3 heap: automatic storage management
+@inline(always)
 priv fn mark_vals(mut marks: Vec<bool>, mut work: Vec<u32>, vals: [JvmVal]) {
     for v in vals {
         mark_val(mut marks, mut work, v)
@@ -223,7 +231,18 @@ priv fn mark_vals(mut marks: Vec<bool>, mut work: Vec<u32>, vals: [JvmVal]) {
 /// @derived JVMS §2.5.3 heap: automatic storage management
 priv fn trace_object(h: JvmHeap, id: u32, mut marks: Vec<bool>, mut work: Vec<u32>) {
     match h.kinds.view_of()[id.to_u64() - 1u64] {
-        .Instance { idx } => mark_vals(mut marks, mut work, h.instances.view_of()[idx.to_u64()].fields.view_of())
+        // Most of a heap is these: written out, the loop calls nothing for a value that is marked already.
+        .Instance { idx } => {
+            let count = marks.len()
+            for v in h.fields_of(idx.to_u64()) {
+                let .Ref { id: r } = v else { continue }
+                if r == 0u32 || r.to_u64() > count { continue }
+                let slot = r.to_u64() - 1u64
+                if marks[slot] { continue }
+                marks[slot] = true
+                work.push(r)
+            }
+        }
         .RefArray { idx } => {
             for r in h.ref_arrays.view_of()[idx.to_u64()].view_of() {
                 mark_id(mut marks, mut work, r)
@@ -299,6 +318,11 @@ priv fn mark_vm_roots(state: VmState, stack_top: u64, locals_top: u64, mut marks
         let .Int { v: left } = pool.view_of()[0u64] else { continue }
         mark_vals(mut marks, mut work, pool.view_of()[JIT_POOL_IDS..JIT_POOL_IDS + left.to_u64()])
     }
+    let shelf: u64 = 0u64
+    while shelf < state.jit_shelves.len() {
+        if state.jit_shelves.view_of()[shelf] is .Int { v: left } { mark_vals(mut marks, mut work, state.jit_shelves.view_of()[shelf + JIT_POOL_IDS..shelf + JIT_POOL_IDS + left.to_u64()]) }
+        shelf += SHELF_VALUES
+    }
     mark_id(mut marks, mut work, state.main_thread_ref)
     mark_id(mut marks, mut work, state.app_class_loader_ref)
     mark_id(mut marks, mut work, state.unnamed_module_ref)
@@ -348,10 +372,26 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
         if marks.view_of()[slot] { continue }
         let kind = state.heap.kinds.view_of()[slot]
         if kind is .Free { continue }
+        // Most of what dies is these: written out, one costs its frees and no calls.
+        if kind is .Instance { idx } {
+            let object = state.heap.instances.view_of()[idx.to_u64()]
+            let n = object.count.to_u64()
+            live_bytes = std.u64.saturating_sub(live_bytes, OBJECT_BYTES + n * 16u64)
+            if n != 0u64 && n < state.heap.fields.free.len() { state.heap.fields.free[n].push(object.at) } else { give_place(mut state.heap.fields, object.at, n) }
+            state.heap.instances[idx.to_u64()] = HeapInstance { class_id: 0u32, at: 0u32, count: 0u32 }
+            state.heap.free.instances.push(idx)
+            state.heap.kinds[slot] = .Free
+            state.heap.free.slots.push(slot.to_u32())
+            if state.jit_table != 0u64 { state.heap.gc.freed.push(slot.to_u32() + 1u32) }
+            state.heap.gc.freed_objects += 1u64
+            continue
+        }
         if kind is .StringObj { idx } {
-            let text = state.heap.strings.view_of()[idx.to_u64()].clone()
-            if state.heap.interned.lookup(text) == .Some(slot.to_u32() + 1u32) {
-                let _dead = state.heap.interned.remove(text)
+            if idx.to_u64() < state.heap.str_infos.len() && state.heap.str_infos.view_of()[idx.to_u64()].interned {
+                let text = state.heap.strings.view_of()[idx.to_u64()].clone()
+                if state.heap.interned.lookup(text) == .Some(slot.to_u32() + 1u32) {
+                    let _dead = state.heap.interned.remove(text)
+                }
             }
             let _value = state.heap.string_value_refs.remove(idx)
             let _coder = state.heap.string_coders.remove(idx)

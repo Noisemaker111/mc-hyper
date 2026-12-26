@@ -26,7 +26,8 @@ priv const HAIR: f64 = 0.0000001
 /// The word of a state: its aimed shape, bit 15 for one off the middle, its solid shape from bit 16.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getShape
-priv fn shape_word(state: u16) -> u32 {
+priv fn shape_word(number: u32) -> u32 {
+    let state: u16 = mc_world.vanilla_state(number)
     let lo: u64 = 0u64
     let hi: u64 = SHAPE_BLOCK_START.len()
     while lo + 1u64 < hi {
@@ -39,12 +40,12 @@ priv fn shape_word(state: u16) -> u32 {
 /// How far flowers and the like stand from the middle of their place, east and south.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$Properties.offsetType
-priv fn off_middle(state: u16, pos: mc_world.BlockPos) -> (f64, f64) {
+priv fn off_middle(state: u32, pos: mc_world.BlockPos) -> (f64, f64) {
     let low: i64 = pos.x.to_i64() * 3129871i64
     let x: i64 = ((low & 4294967295i64) ^ 2147483648i64) - 2147483648i64
     let mixed: i64 = x ^ pos.z.to_i64().wrapping_mul(116129781i64)
     let seed: i64 = mixed.wrapping_mul(mixed).wrapping_mul(42317861i64).wrapping_add(mixed.wrapping_mul(11i64)) >> 16i64
-    let most: f64 = if worldgen.state_id_to_block_name_1211(state) == "minecraft:pointed_dripstone" { 0.125 } else { 0.25 }
+    let most: f64 = if mc_world.state_name(state) == "minecraft:pointed_dripstone" { 0.125 } else { 0.25 }
     let east: f64 = ((seed & 15i64).to_f64() / 15.0 - 0.5) * 0.5
     let south: f64 = ((seed >> 8i64 & 15i64).to_f64() / 15.0 - 0.5) * 0.5
     (std.f64.max(-most, std.f64.min(east, most)), std.f64.max(-most, std.f64.min(south, most)))
@@ -53,7 +54,7 @@ priv fn off_middle(state: u16, pos: mc_world.BlockPos) -> (f64, f64) {
 /// Adds the boxes of `state` at `pos` to `out`: those a player aims at, or those that stop them.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getCollisionShape
-priv fn push_boxes(mut out: Vec<Box>, mods: ModFacts, state: u16, pos: mc_world.BlockPos, aimed: bool) {
+priv fn push_boxes(mut out: Vec<Box>, mods: ModFacts, state: u32, pos: mc_world.BlockPos, aimed: bool) {
     if mods.of(state) is .Some(f) {
         let off: (f64, f64) = if f.shifts { off_middle(state, pos) } else { (0.0, 0.0) }
         for b in mods.shape(if aimed { f.aimed } else { f.solid }) { out.push(shifted(b, [pos.x.to_f64() + off.0, pos.y.to_f64(), pos.z.to_f64() + off.1])) }
@@ -117,7 +118,7 @@ pub fn first_block_met(host: WorldHost, dim: u8, from: [f64; 3], way: [f64; 3], 
     }
     loop {
         let pos = mc_world.BlockPos { x: cell[0u64], y: cell[1u64], z: cell[2u64] }
-        let state: u16 = peek(host, dim, pos)
+        let state: u32 = peek(host, dim, pos)
         let boxes: Vec<Box> = []
         push_boxes(mut boxes, host.books.pack.facts, state, pos, true)
         let inside: [f64; 3] = [from[0u64] + way[0u64] * 0.001, from[1u64] + way[1u64] * 0.001, from[2u64] + way[2u64] * 0.001]
@@ -190,7 +191,7 @@ priv fn shifted(b: Box, by: [f64; 3]) -> Box {
 /// Whether a block's own shape depends on who stands there, or is itself on the move.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
-priv fn shape_varies(state: u16) -> bool {
+priv fn shape_varies(state: u32) -> bool {
     let block: i32 = block_number(state)
     block == BLOCK_ID_SCAFFOLDING || block == BLOCK_ID_POWDER_SNOW || block >= BLOCK_ID_SHULKER_BOX && block <= BLOCK_ID_BLACK_SHULKER_BOX
 }
@@ -203,8 +204,8 @@ priv const BLOCK_ID_BLACK_SHULKER_BOX: i32 = 629
 /// The blocks from `lo` to `hi`, by x, then z, then y, with one look into their region.
 ///
 /// @derived net/minecraft/world/level/BlockCollisions.getChunk
-priv fn states_in(host: WorldHost, dim: u8, lo: mc_world.BlockPos, hi: mc_world.BlockPos) -> Vec<u16> {
-    let out: Vec<u16> = Vec.with_capacity<u16>(((hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1)).to_u64())
+priv fn states_in(host: WorldHost, dim: u8, lo: mc_world.BlockPos, hi: mc_world.BlockPos) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(((hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1)).to_u64())
     if dim == DIM_OVERWORLD && lo.region_pos() == hi.region_pos() {
         if host.regions.share_bucket(lo.region_pos()) is .Some(bucket) {
             Shared.with_mutex(bucket.handle) { mut r =>
@@ -227,12 +228,12 @@ priv fn solids_in(host: WorldHost, dim: u8, area: Box) -> Vec<Box> {
     // A fence or wall reaches half a block into the place above it.
     let lo = mc_world.BlockPos { x: floor_f64_i32(area.lo[0u64]), y: floor_f64_i32(area.lo[1u64]) - 1, z: floor_f64_i32(area.lo[2u64]) }
     let hi = mc_world.BlockPos { x: floor_f64_i32(area.hi[0u64]), y: floor_f64_i32(area.hi[1u64]), z: floor_f64_i32(area.hi[2u64]) }
-    let states: Vec<u16> = states_in(host, dim, lo, hi)
+    let states: Vec<u32> = states_in(host, dim, lo, hi)
     let at: u64 = 0u64
     for x in lo.x..=hi.x {
         for z in lo.z..=hi.z {
             for y in lo.y..=hi.y {
-                let state: u16 = states[at]
+                let state: u32 = states[at]
                 at += 1u64
                 if mc_world.is_air_state(state) || update_kind(state) == ACTS_MOVING || shape_varies(state) { continue }
                 push_boxes(mut near, host.books.pack.facts, state, mc_world.BlockPos { x, y, z }, false)

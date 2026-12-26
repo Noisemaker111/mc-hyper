@@ -220,10 +220,11 @@ public final class Agent {
             }
             for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) {
                 byte[] now = result != null ? result : bytes;
-                if (!Bridge.active() || !Classes.may(facts, f.needs()) || !f.wants(name, now)) continue;
+                if (!Bridge.active() || !f.leansOn(name) && !(Classes.may(facts, f.needs()) && f.wants(name, now))) continue;
                 String cls = name.replace('/', '.');
                 if (!reads.ensure() || !visible(loader)) { patch(f.id(), cls, "skipped", "its class loader does not see the bridge"); continue; }
                 ZipSwap.Result r = f.apply(loader, name, now);
+                if (r == null) continue; // nothing of this family in it
                 if (r.bytes != null) result = r.bytes;
                 patch(f.id(), cls, r.bytes != null ? "applied" : "skipped", r.detail);
             }
@@ -264,7 +265,7 @@ public final class Agent {
     }
 
     private static boolean wanted(String name, byte[] bytes) {
-        for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) if (f.needs() < 0 && f.wants(name, bytes)) return true;
+        for (mchyper.patch.FamilyPatch f : mchyper.patch.FamilyPatch.ALL) if (f.leansOn(name) || f.needs() < 0 && f.wants(name, bytes)) return true;
         return false;
     }
 

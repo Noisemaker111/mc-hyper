@@ -72,13 +72,13 @@ priv fn read_fd_int(classes: [LoadedClass], state: VmState, fd_ref: u32) -> i32 
     let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
     if cid < classes.len() {
         if classes[cid].instance_field_slots.lookup("fd") is .Some(fslot) {
-            if state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[fslot] is .Int { v } && v >= 0i32 {
+            if state.heap.fields_of(ii.to_u64())[fslot] is .Int { v } && v >= 0i32 {
                 return v
             }
         }
         // Windows keeps a file's descriptor in `handle`; `fd` is for sockets there.
         if classes[cid].instance_field_slots.lookup("handle") is .Some(hslot) {
-            if state.heap.instances.view_of()[ii.to_u64()].fields.view_of()[hslot] is .Long { v } {
+            if state.heap.fields_of(ii.to_u64())[hslot] is .Long { v } {
                 return v.to_i32()
             }
         }
@@ -154,11 +154,11 @@ pub fn try_unix_nio_native(
                                 let r_dir = state.heap.alloc_byte_array(move b_dir)
                                 let r_fs = state.heap.alloc_byte_array(move b_fs)
                                 let r_opts = state.heap.alloc_byte_array(move b_opts)
-                                if slots.lookup("name") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = .Ref { id: r_name } }
-                                if slots.lookup("dir") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = .Ref { id: r_dir } }
-                                if slots.lookup("fstype") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = .Ref { id: r_fs } }
-                                if slots.lookup("opts") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = .Ref { id: r_opts } }
-                                if slots.lookup("dev") is .Some(s) { state.heap.instances[ii.to_u64()].fields[s] = jval_long(1i64) }
+                                if slots.lookup("name") is .Some(s) { state.heap.set_field(ii.to_u64(), s, .Ref { id: r_name }) }
+                                if slots.lookup("dir") is .Some(s) { state.heap.set_field(ii.to_u64(), s, .Ref { id: r_dir }) }
+                                if slots.lookup("fstype") is .Some(s) { state.heap.set_field(ii.to_u64(), s, .Ref { id: r_fs }) }
+                                if slots.lookup("opts") is .Some(s) { state.heap.set_field(ii.to_u64(), s, .Ref { id: r_opts }) }
+                                if slots.lookup("dev") is .Some(s) { state.heap.set_field(ii.to_u64(), s, jval_long(1i64)) }
                             }
                         }
                         return .Some(.Some(jval_int(0i32)))
@@ -267,5 +267,5 @@ priv fn module_loader(heap: JvmHeap, classes: [LoadedClass], mod_ref: u32) -> u3
     let .Instance { idx } = heap.kinds.view_of()[mod_ref.to_u64() - 1u64] else { return 0u32 }
     let cid = heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup("loader") else { return 0u32 }
-    if heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot] is .Ref { id } { id } else { 0u32 }
+    if heap.fields_of(idx.to_u64())[slot] is .Ref { id } { id } else { 0u32 }
 }

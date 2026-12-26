@@ -53,7 +53,7 @@ priv fn calls_a_hook(c: LoadedClass, i: u64) -> bool {
 /// @derived none
 priv fn takes_shapes(vm: Vm, c: LoadedClass, i: u64) -> bool {
     if calls_a_hook(c, i) { return false }
-    for kind in ["1", "2", "3"] { if vm.state.image.classes.lookup("net/minecraft/class_5431$$$kind") is .Some(k) && k.flags == IMAGE_WOVEN { return false } }
+    for kind in ["1", "2", "3"] { if vm.state.image.classes.lookup(game_name(vm, "net/minecraft/class_5431$$$kind")) is .Some(k) && k.flags == IMAGE_WOVEN { return false } }
     true
 }
 
@@ -101,7 +101,7 @@ priv fn faces_of(mut vm: Vm, shape: u32, directions: [u32], sp: u64, base: u64) 
     if vm.state.image.shapes.faces.lookup(shape) is .Some(known) { return known }
     let all: Vec<u32> = []
     for d in directions { all.push(call_static(mut vm, SHAPES, "method_16344(Lnet/minecraft/class_265;Lnet/minecraft/class_2350;)Lnet/minecraft/class_265;", [.Ref { id: shape }, .Ref { id: d }], sp, base)?) }
-    let array = vm.state.heap.alloc_ref_array("[Lnet/minecraft/class_265;", move all)
+    let array = vm.state.heap.alloc_ref_array(game_descriptor(vm, "[Lnet/minecraft/class_265;"), move all)
     hold_shape(mut vm, shape)
     hold_shape(mut vm, array)
     vm.state.image.shapes.faces.insert(shape, array)
@@ -165,8 +165,10 @@ priv fn fill_shape_cache(mut vm: Vm, cache: u32, state: u32, sp: u64, base: u64)
 }
 
 /// @derived net/minecraft/world/level/block/Block.isShapeFullBlock, BlockBehaviour$BlockStateBase.initCache
-priv fn try_shape_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if !vm.state.image.hands_over || !shapes_answer(owner, name) { return .None }
+priv fn try_shape_native(mut vm: Vm, game_owner: str, game_name_of: str, descriptor: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.state.image.hands_over { return .None }
+    let owner = layer_class(vm.state, game_owner)
+    if !shapes_answer(owner, layer_method(vm.state, game_name_of, descriptor)) { return .None }
     let scope = gc_enter(mut vm.state.heap, args)
     let done = try shape_answer(mut vm, owner, args, sp, base)
     gc_leave(mut vm.state.heap, scope)
@@ -177,6 +179,6 @@ priv fn try_shape_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: 
 priv fn shape_answer(mut vm: Vm, owner: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if owner == GAME_BLOCK { return .Some(jval_int(if fills_block(mut vm, jval_as_ref(args[0u64])?, sp, base)? { 1i32 } else { 0i32 })) }
     let cache = jval_as_ref(args[0u64])?
-    if !fill_shape_cache(mut vm, cache, jval_as_ref(args[1u64])?, sp, base)? { let _said = call_on(mut vm, cache, "$OWN_CODE<init>", "(Lnet/minecraft/class_2680;)V", [args[1u64]], sp, base)? }
+    if !fill_shape_cache(mut vm, cache, jval_as_ref(args[1u64])?, sp, base)? { let _said = call_on(mut vm, cache, "$OWN_CODE<init>", game_descriptor(vm, "(Lnet/minecraft/class_2680;)V"), [args[1u64]], sp, base)? }
     .None
 }

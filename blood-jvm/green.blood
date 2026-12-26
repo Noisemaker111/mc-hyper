@@ -102,6 +102,9 @@ pub struct Green {
     pub unanswered: bool
     /// When an embedded call that has finished stops giving ready threads a turn.
     pub linger_until: u64
+    /// A host with time to spare says until when a finished call's ready threads may go on, on `std.perf.now_ns`.
+    /// A thread of a real JVM runs beside the call; one of these only gets what the host has left over.
+    pub idle_until: u64
     /// The question the VM has stopped for, until `green_resume` answers it.
     pub request: Option<HostRequest>
     pub reply: i64
@@ -123,6 +126,7 @@ pub fn Green.new() -> Green {
         late_starts: false,
         unanswered: false,
         linger_until: 0u64,
+        idle_until: 0u64,
         request: .None,
         reply: 0i64, answering: false,
         scope: .None,
@@ -229,7 +233,7 @@ pub fn green_spawn(mut vm: Vm, thread: u32) {
 /// @derived java/lang/Thread.interrupted
 priv fn green_interrupted(vm: Vm, thread: u32) -> bool {
     if instance_slot(vm, thread, "interrupted") is .Some(at) {
-        return vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] == jval_int(1i32)
+        return vm.state.heap.fields_of(at.0)[at.1] == jval_int(1i32)
     }
     false
 }
@@ -237,7 +241,7 @@ priv fn green_interrupted(vm: Vm, thread: u32) -> bool {
 /// @derived java/lang/Thread.interrupted
 priv fn clear_interrupted(mut vm: Vm, thread: u32) {
     if instance_slot(vm, thread, "interrupted") is .Some(at) {
-        vm.state.heap.instances[at.0].fields[at.1] = jval_int(0i32)
+        vm.state.heap.set_field(at.0, at.1, jval_int(0i32))
     }
 }
 
@@ -402,7 +406,7 @@ priv fn end_java_thread(mut vm: Vm, thread: u32) {
 /// @derived java/lang/Runtime shutdown sequence
 priv fn green_retire(mut vm: Vm) {
     let slot = vm.state.green.current
-    if slot == 1u32 { vm.state.green.linger_until = std.perf.now_ns() + GREEN_SLICE_NS }
+    if slot == 1u32 { vm.state.green.linger_until = std.num.max(std.perf.now_ns() + GREEN_SLICE_NS, vm.state.green.idle_until) }
     if slot == 1u32 || vm.state.green.fatal is .Some(_) {
         let record = save_thread(mut vm.state, slot, .Ready, 0u64, 0u64)
         vm.state.green.home.push(move record)
@@ -594,6 +598,27 @@ pub fn monitor_exit(mut state: VmState, key: u64) fails { JvmError } {
         state.green.monitors.insert(key, MonitorState { owner: me, count: held.count - 1u32 })
     }
     state.monitor_exits += 1u64
+}
+
+/// Take (`enter`) or give back the monitor when that neither waits nor throws. False when it would, nothing changed.
+/// @derived JVMS §6.5.monitorenter, §6.5.monitorexit
+pub fn monitor_at_once(mut state: VmState, enter: bool, key: u64) -> bool {
+    let me = state.green.current
+    let held = state.green.monitors.lookup(key) ?? MonitorState { owner: me, count: 0u32 }
+    if enter {
+        if held.owner != me && me != 0u32 { return false }
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count + 1u32 })
+        state.monitor_enters += 1u64
+        return true
+    }
+    if held.owner != me || held.count == 0u32 { return false }
+    if held.count == 1u32 {
+        let _freed = state.green.monitors.remove(key)
+    } else {
+        state.green.monitors.insert(key, MonitorState { owner: me, count: held.count - 1u32 })
+    }
+    state.monitor_exits += 1u64
+    true
 }
 
 /// @derived java/lang/Thread.holdsLock

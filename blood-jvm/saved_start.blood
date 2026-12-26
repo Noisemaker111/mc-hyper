@@ -133,8 +133,8 @@ priv fn set_in_all(mut vm: Vm, name: str, field: str, v: JvmVal) -> u64 {
     let .Some(slot) = vm.classes.view_of()[cid].instance_field_slots.lookup(field) else { return 0u64 }
     let set = 0u64
     for i in 0u64..vm.state.heap.instances.len() {
-        if vm.state.heap.instances.view_of()[i].class_id.to_u64() != cid || vm.state.heap.instances.view_of()[i].fields.len() <= slot { continue }
-        vm.state.heap.instances[i].fields[slot] = v
+        if vm.state.heap.instances.view_of()[i].class_id.to_u64() != cid || vm.state.heap.fields_of(i).len() <= slot { continue }
+        vm.state.heap.set_field(i, slot, v)
         set += 1u64
     }
     set
@@ -189,9 +189,10 @@ priv fn descriptor_slots(vm: Vm) -> Vec<(u64, u64)> {
 priv fn java_files(vm: Vm) -> Vec<i32> {
     let out: Vec<i32> = []
     for at in descriptor_slots(vm).view_of() {
-        for object in vm.state.heap.instances.view_of() {
-            if object.class_id.to_u64() != at.0 || object.fields.len() <= at.1 { continue }
-            if held_descriptor(object.fields.view_of()[at.1]) is .Some(fd) && !out.contains(fd) { out.push(fd) }
+        for i in 0u64..vm.state.heap.instances.len() {
+            let object = vm.state.heap.instances.view_of()[i]
+            if object.class_id.to_u64() != at.0 || object.count.to_u64() <= at.1 { continue }
+            if held_descriptor(vm.state.heap.fields_of(i)[at.1]) is .Some(fd) && !out.contains(fd) { out.push(fd) }
         }
     }
     out.sort()
@@ -200,7 +201,7 @@ priv fn java_files(vm: Vm) -> Vec<i32> {
 
 /// Why this program cannot be kept; empty when it can.
 /// @derived none
-priv fn start_blocker(vm: Vm) -> str needs { AotBridgeC } {
+pub fn start_blocker(vm: Vm) -> str needs { AotBridgeC } {
     if !vm.state.unsavable.is_empty() { return vm.state.unsavable.clone() }
     if vm.state.green.request is .Some(_) || vm.state.green.current != 0u32 { return "a call is still running" }
     for t in vm.state.green.threads.view_of() {
@@ -285,7 +286,7 @@ priv fn find_name(bytes: [i8], name: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-/// For a start that cannot be kept: the program goes on in this process, in `folder`. Empty, or what went wrong.
+/// The program that was started in `from` goes on in this process, in `folder`. Empty, or what went wrong.
 /// @derived none
 pub fn start_settle(mut vm: Vm, from: str, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
     vm.link_classes()
@@ -295,22 +296,22 @@ pub fn start_settle(mut vm: Vm, from: str, folder: str) -> str needs { std.sys.F
     }
     find_folder(vm, mut facts)
     renew_folder(mut vm, facts, folder)
+    // Compiled code still knows those texts and arrays where they were.
+    let texts: Set<u32> = Set.new()
+    for at in facts.strings.view_of() { let _new = texts.insert(at) }
+    let arrays: Set<u32> = Set.new()
+    for at in facts.arrays.view_of() { let _new = arrays.insert(at) }
+    for slot in 0u64..vm.state.heap.kinds.len() {
+        let moved = match vm.state.heap.kinds.view_of()[slot] {
+            .StringObj { idx } => texts.contains(idx)
+            .ByteArray { idx } => arrays.contains(idx)
+            _ => false
+        }
+        if moved { vm.state.heap.gc.freed.push(slot.to_u32() + 1u32) }
+    }
     let why = reopen_files(mut vm, facts, folder)
     for file in facts.files.view_of() { let _rc = AotBridgeC.posix_close(file.fd) }
     why
-}
-
-/// Close what the program has open in this process: its files, its inflaters and its off-heap block.
-/// @derived none
-pub fn start_drop(mut vm: Vm) needs { AotBridgeC } {
-    for fd in java_files(vm).view_of() { let _rc = AotBridgeC.posix_close(fd) }
-    let id = 1i64
-    while AotBridgeC.zlib_idle(id) >= 0i32 {
-        if AotBridgeC.zlib_idle(id) != 0i32 { let _rc = AotBridgeC.zlib_end(id) }
-        id += 1i64
-    }
-    for map in vm.state.kept_maps.view_of() { let _rc = AotBridgeC.posix_munmap(map.address, map.len) }
-    let _base = AotBridgeC.mem_keep(-1i32, 0u64)
 }
 
 /// Go on from the program in `path`, in `folder`. The caller has set the class path the program was started with.
@@ -361,12 +362,14 @@ priv fn renew_process(mut vm: Vm, was: VmState) {
     vm.state.trace_exceptions = was.trace_exceptions
     vm.state.jit_table = 0u64
     vm.state.jit_methods = []
+    vm.state.jit_unlinked = []
     // Counted by those methods' numbers.
     vm.state.jit_census = Map.new()
     vm.state.jit_census_count = 0u64
     vm.state.jit_context = []
     vm.state.jit_saved = []
     vm.state.jit_pools = []
+    vm.state.jit_shelves = []
     vm.state.heap.gc.freed.clear()
     vm.state.heap.gc.stress = was.heap.gc.stress
     if vm.state.eval_stack.len() < fresh.state.eval_stack.len() { vm.state.eval_stack = std.mem.replace(mut fresh.state.eval_stack, []) }
@@ -415,7 +418,7 @@ priv fn renew_seeds(mut vm: Vm) needs { AotBridgeC } {
         let .Some(cid) = class_named(vm, holder.0) else { continue }
         let .Some(slot) = vm.classes.view_of()[cid].static_field_slots.lookup(holder.1) else { continue }
         let .Ref { id } = vm.state.statics.view_of()[cid].view_of()[slot] else { continue }
-        if instance_slot(vm, id, "value") is .Some(at) { vm.state.heap.instances[at.0].fields[at.1] = jval_long(seed) }
+        if instance_slot(vm, id, "value") is .Some(at) { vm.state.heap.set_field(at.0, at.1, jval_long(seed)) }
     }
     // A thread without a probe takes a new seed; `NativePRNG` without buffered bytes reads the system's again.
     for thread in ["java/lang/Thread", "jdk/internal/misc/InnocuousThread"] {
@@ -454,11 +457,11 @@ priv fn reopen_files(mut vm: Vm, facts: StartFacts, folder: str) -> str needs { 
     }
     for at in descriptor_slots(vm).view_of() {
         for i in 0u64..vm.state.heap.instances.len() {
-            if vm.state.heap.instances.view_of()[i].class_id.to_u64() != at.0 || vm.state.heap.instances.view_of()[i].fields.len() <= at.1 { continue }
-            let held = vm.state.heap.instances.view_of()[i].fields.view_of()[at.1]
+            if vm.state.heap.instances.view_of()[i].class_id.to_u64() != at.0 || vm.state.heap.fields_of(i).len() <= at.1 { continue }
+            let held = vm.state.heap.fields_of(i)[at.1]
             let .Some(old) = held_descriptor(held) else { continue }
             let .Some(fd) = moved.lookup(old) else { continue }
-            vm.state.heap.instances[i].fields[at.1] = if held is .Long { .. } { jval_long(fd.to_i64()) } else { jval_int(fd) }
+            vm.state.heap.set_field(i, at.1, if held is .Long { .. } { jval_long(fd.to_i64()) } else { jval_int(fd) })
         }
     }
     ""

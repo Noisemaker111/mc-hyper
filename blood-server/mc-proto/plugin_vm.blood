@@ -156,7 +156,7 @@ priv fn describe_throw(rt: PluginRuntime, ref_id: u32) -> str {
             let cid = inst.class_id.to_u64()
             let name: str = rt.vm[0u64].classes[cid].name.clone()
             let message: str = if rt.vm[0u64].classes[cid].instance_field_slots.lookup("detailMessage") is .Some(slot) {
-                match inst.fields.view_of()[slot] {
+                match rt.vm[0u64].state.heap.fields_of(idx.to_u64())[slot] {
                     .Ref { id } if id != 0u32 => heap_string_or_empty(rt, id),
                     _ => "",
                 }
@@ -367,8 +367,8 @@ priv fn PluginRuntime.start_game(mut rt: PluginRuntime) -> str needs { std.sys.F
 }
 
 /// Everything that is the same at every start of these jars. With plugins that use items or registries that is most
-/// of the start, so it runs once, in a folder of its own, and is kept (`saved_start.blood`); later starts, and this
-/// one, go on from the kept file. When it cannot be kept the VM that ran it goes on by itself.
+/// of the start, so it runs once, in a folder of its own, and is kept (`saved_start.blood`) for later starts to go on
+/// from. The VM that ran it goes on by itself, in the server's folder.
 ///
 /// @derived net/minecraft/server/Main.main
 priv fn PluginRuntime.begin(mut rt: PluginRuntime, server_dir: str, move cp: jvm.ClassPathIndex, props: [(str, str)], jars: [str], jmods: [str], uses_game: bool) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
@@ -386,21 +386,37 @@ priv fn PluginRuntime.begin(mut rt: PluginRuntime, server_dir: str, move cp: jvm
     let have = std.sys.Fs.exists(kept) catch { std.sys.IoError { .. } => false }
     if !have {
         std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => return "the folder $folder cannot be made" }
+        let refused: str = "$folder/not-kept.txt"
+        let before: Option<str> = try std.sys.Fs.read_text(refused)
         rt.fresh(folder, move cp, own.view_of())
+        if before is .Some(why) {
+            rt.vm[0u64].state.world.event_log.push("the last start could not be kept: $why")
+            std.sys.Fs.remove(refused) catch { std.sys.IoError { .. } => {} }
+        }
         let can_keep = jvm.start_begin(mut rt.vm[0u64])
         let failed = rt.start_java()
         if failed.is_empty() { rt.game = rt.start_game() }
         jvm.start_end(mut rt.vm[0u64])
         if !failed.is_empty() { return failed }
-        let blocker: str = if !can_keep { "its memory block is taken" } else if !rt.game.is_empty() { "it did not finish" } else { jvm.start_keep(mut rt.vm[0u64], kept, folder) }
+        let blocker: str = if !can_keep { "its memory block is taken" } else if !rt.game.is_empty() { "it did not finish" } else { jvm.start_blocker(rt.vm[0u64]) }
+        if blocker.is_empty() {
+            // A copy of this process writes the file while this one goes on.
+            let who = jvm.AotBridgeC.posix_copy_process()
+            if who <= 0i32 {
+                let why = jvm.start_keep(mut rt.vm[0u64], kept, folder)
+                if why.is_empty() { drop_old_starts("$root/starts", name) }
+                if who == 0i32 {
+                    if !why.is_empty() { std.sys.Fs.write_atomic(refused, std.bytes.of_str(why).view_of()) catch { std.sys.IoError { .. } => {} } }
+                    jvm.AotBridgeC.posix_leave(0i32)
+                }
+                blocker = why
+            }
+        }
         rt.vm[0u64].set_pack_root(server_dir)
         if !blocker.is_empty() {
             rt.vm[0u64].state.world.event_log.push("this start is not kept for later ones: $blocker")
-            return jvm.start_settle(mut rt.vm[0u64], folder, server_dir)
         }
-        drop_old_starts("$root/starts", name)
-        jvm.start_drop(mut rt.vm[0u64])
-        cp = std.mem.replace(mut rt.vm[0u64].classpath, jvm.ClassPathIndex.new())
+        return jvm.start_settle(mut rt.vm[0u64], folder, server_dir)
     }
     rt.fresh(server_dir, move cp, props)
     let failed = jvm.start_wake(mut rt.vm[0u64], kept, server_dir)

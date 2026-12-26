@@ -92,7 +92,9 @@ priv fn ask_program(mut vm: Vm, request: HostRequest, sp: u64, locals_top: u64) 
 }
 
 /// @derived JVMS §6.5 invokestatic
-priv fn run_static(mut vm: Vm, class_name: str, key: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn run_static(mut vm: Vm, program_class: str, program_key: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let class_name = game_name(vm, program_class)
+    let key = game_key(vm, program_key)
     let .Some(cid) = vm.state.class_map.lookup(class_name) else { fail image_error("$class_name is not loaded") }
     ensure_class_init(mut vm, cid, sp, base)?
     let .Some(at) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) else { fail image_error("$class_name has no $key") }
@@ -115,21 +117,22 @@ priv fn call_static(mut vm: Vm, class_name: str, key: str, args: [JvmVal], sp: u
 priv fn call_on(mut vm: Vm, obj: u32, name: str, desc: str, args: [JvmVal], sp: u64, base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let all: Vec<JvmVal> = [.Ref { id: obj }]
     for a in args { all.push(a) }
-    let said = invoke_receiver_dispatch(mut vm, name, desc, all.view_of(), sp, base)? ?? jval_null()
+    let said = invoke_receiver_dispatch(mut vm, game_name(vm, name), game_descriptor(vm, desc), all.view_of(), sp, base)? ?? jval_null()
     if said is .Ref { id } && id != 0u32 { vm.state.heap.gc.roots.push(id) }
     said
 }
 
 /// @derived JVMS §6.5 new, invokespecial
-priv fn make_loaded(mut vm: Vm, class_name: str, desc: str, args: [JvmVal], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn make_loaded(mut vm: Vm, program_class: str, program_desc: str, args: [JvmVal], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let class_name = game_name(vm, program_class)
     let .Some(cid) = vm.state.class_map.lookup(class_name) else { fail image_error("$class_name is not loaded") }
-    construct(mut vm, cid, desc, args, sp, base)?
+    construct(mut vm, cid, game_descriptor(vm, program_desc), args, sp, base)?
 }
 
 /// @derived JVMS §6.5 getfield
 priv fn number_field(vm: Vm, obj: u32, name: str) -> i32 {
     let .Some(at) = instance_field(vm.state, vm.classes.view_of(), obj, name) else { return 0i32 }
-    if vm.state.heap.instances.view_of()[at.0].fields.view_of()[at.1] is .Int { v } { v } else { 0i32 }
+    if vm.state.heap.fields_of(at.0)[at.1] is .Int { v } { v } else { 0i32 }
 }
 
 /// The dimension a level stands for.
@@ -219,13 +222,18 @@ priv fn asks_tick(mut vm: Vm, list: u32, name: str, args: [JvmVal], sp: u64, bas
 }
 
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk, ServerLevel.onBlockStateChange, ServerLevel.addEntity
-priv fn try_world_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if !vm.state.image.hands_over || !world_owner(owner) || !world_answers(owner, name) { return .None }
+priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descriptor: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.state.image.hands_over { return .None }
+    // The program's own names for what the pack's game calls these.
+    let owner = layer_class(vm.state, game_owner)
+    if !world_owner(owner) { return .None }
+    let name = layer_method(vm.state, game_name_of, descriptor)
+    if !world_answers(owner, name) { return .None }
     // Strongholds stand where the Blood server's own ground puts them, and it writes the players' files.
     if owner == STRUCTURE_STATE || owner == PLAYER_LIST { return .Some(.None) }
     let this = jval_as_ref(args[0u64])?
     if owner == GAME_CONNECTION {
-        if vm.state.image.world.heard.is_empty() || vm.state.image.world.heard.contains(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), jval_as_ref(args[1u64])?)) {
+        if vm.state.image.world.heard.is_empty() || vm.state.image.world.heard.contains(layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), jval_as_ref(args[1u64])?))) {
             let _sent = call_on(mut vm, this, "$OWN_CODE$SEND_PACKET", SEND_PACKET_TYPE, [args[1u64], args[2u64], args[3u64]], sp, base)?
         }
         return .Some(.None)
@@ -270,4 +278,47 @@ priv fn try_world_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: 
     let at = place_of(vm, this, jval_as_ref(args[1u64])?)?
     if name == "method_8524" { vm.state.image.world.touched.push(at) } else { vm.state.image.world.changed.push(at) }
     .Some(.None)
+}
+
+/// Every method the VM answers in the program's place, by the program's own names. `unbound_natives` looks for each in the pack.
+/// @derived none
+priv const BOUND_NATIVES: [str; 17] = [
+    "net/minecraft/class_3215 method_12121", "net/minecraft/class_3215 method_21730", "net/minecraft/class_3215 method_12123", "net/minecraft/class_3215 method_14128",
+    "net/minecraft/class_3218 method_19282", "net/minecraft/class_3218 method_14175", "net/minecraft/class_3218 method_39425",
+    "net/minecraft/class_2818 method_31724",
+    "net/minecraft/class_6757 method_39363", "net/minecraft/class_6757 method_8674", "net/minecraft/class_6757 method_8677",
+    "net/minecraft/class_1937 method_8524", "net/minecraft/class_3324 method_14577", "net/minecraft/class_2535 method_36942", "net/minecraft/class_7869 method_46712",
+    "net/minecraft/class_4970$$class_4971$$class_3752 <init>", "net/minecraft/class_2248 method_9614",
+]
+
+/// The classes those natives are in, by the program's own names.
+/// @derived none
+pub fn bound_owners() -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in BOUND_NATIVES {
+        let at = entry.find(" ") catch { _ => continue }
+        let owner = entry[0u64..at].clone()
+        if !out.contains(owner) { out.push(owner) }
+    }
+    out
+}
+
+/// The natives of the program's world and shape tie that found nothing to bind to once their classes are loaded: the loaded
+/// class has no such method under the pack's names.
+/// @derived JNI RegisterNatives
+pub fn Vm.unbound_natives(vm: Vm) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in BOUND_NATIVES {
+        let at = entry.find(" ") catch { _ => continue }
+        let owner = entry[0u64..at].clone()
+        let name = entry[at + 1u64..entry.len()].clone()
+        let game = game_name(vm, owner)
+        let .Some(cid) = vm.state.class_map.lookup(game) else { continue }
+        let found = false
+        for m in vm.classes.view_of()[cid.to_u64()].methods.view_of() {
+            if layer_method(vm.state, m.name, m.descriptor) == name && (m.access_flags & ACC_NATIVE) != 0u16 { found = true }
+        }
+        if !found { out.push("$game has no method of its answers to $name") }
+    }
+    out
 }

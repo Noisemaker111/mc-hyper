@@ -9,17 +9,17 @@ namespace mc_proto
 /// some blocks is not asked of it.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
-priv fn side_supports(host: WorldHost, at: u64, side: u64, beside: u16) -> bool {
-    if beside.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { return support_allows_1211(at, beside) }
-    support_allows_1211(at, mc_world.STONE_STATE) && sturdy(host, beside, side ^ 1u64)
+priv fn side_supports(host: WorldHost, at: u64, side: u64, beside: u32) -> bool {
+    if beside.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { return vanilla_support_allows(at, beside) }
+    vanilla_support_allows(at, mc_world.STONE_STATE) && sturdy(host, beside, side ^ 1u64)
 }
 
 /// Whether `state` can stay at `pos` with the neighbours it has.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
-pub fn supported_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
+pub fn supported_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> bool {
     if reach_survives(host, dim, pos, state) is .Some(stays) { return stays }
-    let (first, end) = support_rule_1211(state)
+    let (first, end) = vanilla_support_rule(state)
     for at in first..end {
         let side: u64 = support_side_1211(at)
         if !side_supports(host, at, side, peek(host, dim, step(pos, side))) { return false }
@@ -30,7 +30,7 @@ pub fn supported_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
 /// Pale hanging moss, which is newer than the support table.
 ///
 /// @derived net/minecraft/world/level/block/HangingMossBlock.updateShape
-pub fn is_hanging_moss(host: WorldHost, state: u16) -> bool {
+pub fn is_hanging_moss(host: WorldHost, state: u32) -> bool {
     if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { return false }
     for tip in ["true", "false"] {
         if host.books.pack.blocks.state_written("minecraft:pale_hanging_moss[tip=$tip]") is .Some(moss) && moss == state { return true }
@@ -42,21 +42,21 @@ pub fn is_hanging_moss(host: WorldHost, state: u16) -> bool {
 ///
 /// @derived net/minecraft/world/level/block/HangingMossBlock.canSurvive
 pub fn moss_held(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool {
-    let above: u16 = peek(host, dim, step(pos, 1u64))
+    let above: u32 = peek(host, dim, step(pos, 1u64))
     is_hanging_moss(host, above) || sturdy(host, above, 0u64)
 }
 
 /// Whether anything at all has to hold `state` up.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
-pub fn needs_support(state: u16) -> bool {
-    let (first, end) = support_rule_1211(state)
+pub fn needs_support(state: u32) -> bool {
+    let (first, end) = vanilla_support_rule(state)
     end > first || reach_kind(state) != 0u8
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
-priv fn hangs_on(state: u16, side: u64) -> bool {
-    let (first, end) = support_rule_1211(state)
+priv fn hangs_on(state: u32, side: u64) -> bool {
+    let (first, end) = vanilla_support_rule(state)
     for at in first..end {
         if support_side_1211(at) == side { return true }
     }
@@ -64,25 +64,25 @@ priv fn hangs_on(state: u16, side: u64) -> bool {
 }
 
 /// @derived net/minecraft/world/level/block/state/properties/DirectionProperty
-priv fn faces_six_ways(state: u16) -> bool {
-    let up: u16 = worldgen.state_with_prop_1211(state, "facing", "up")
-    worldgen.state_get_prop_1211(up, "facing") is .Some(v) && v == "up"
+priv fn faces_six_ways(state: u32) -> bool {
+    let up: u32 = mc_world.state_with_prop(state, "facing", "up")
+    mc_world.state_prop(up, "facing") is .Some(v) && v == "up"
 }
 
 /// @derived net/minecraft/world/level/block/WallHangingSignBlock
-priv fn wall_hanging(state: u16) -> bool { worldgen.state_id_to_block_name_1211(state).ends_with("_wall_hanging_sign") }
+priv fn wall_hanging(state: u32) -> bool { mc_world.state_name(state).ends_with("_wall_hanging_sign") }
 
 /// A hanging sign's bar needs a sturdy face, or another sign along the same line, at one end.
 ///
 /// @derived net/minecraft/world/level/block/WallHangingSignBlock.canPlace
-priv fn can_hang(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
-    let facing: str = worldgen.state_get_prop_1211(state, "facing") ?? ""
+priv fn can_hang(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> bool {
+    let facing: str = mc_world.state_prop(state, "facing") ?? ""
     let along_x: bool = facing == "north" || facing == "south"
     for end in 0u64..2u64 {
         let side: u64 = (if along_x { 4u64 } else { 2u64 }) + end
-        let other: u16 = peek(host, dim, step(pos, side))
+        let other: u32 = peek(host, dim, step(pos, side))
         if wall_hanging(other) {
-            let theirs: str = worldgen.state_get_prop_1211(other, "facing") ?? ""
+            let theirs: str = mc_world.state_prop(other, "facing") ?? ""
             if (theirs == "north" || theirs == "south") == along_x { return true }
         } else if sturdy(host, other, side ^ 1u64) {
             return true
@@ -94,29 +94,29 @@ priv fn can_hang(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -
 /// Whether a new block of `state` may be put at `pos`.
 ///
 /// @derived net/minecraft/world/item/BlockItem.canPlace
-pub fn can_go(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16) -> bool {
+pub fn can_go(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> bool {
     supported_at(host, dim, pos, state) && (!wall_hanging(state) || can_hang(host, dim, pos, state))
 }
 
 /// @derived net/minecraft/world/level/block/FarmBlock.getStateForPlacement
-priv fn is_soil(state: u16) -> bool {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+priv fn is_soil(state: u32) -> bool {
+    let name: str = mc_world.state_name(state)
     name == "minecraft:farmland" || name == "minecraft:dirt_path"
 }
 
 /// @derived net/minecraft/world/level/block/Blocks.DIRT
-priv fn dirt() -> u16 { worldgen.block_default_state_1211("minecraft:dirt") ?? mc_world.AIR_STATE }
+priv fn dirt() -> u32 { mc_world.block_default_state("minecraft:dirt") ?? mc_world.AIR_STATE }
 
 /// What is left of `state` when the neighbour on side `from` no longer holds it: nothing to
 /// report while it still stands. A waterlogged block leaves its water.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
-pub fn fallen_state(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> Option<u16> {
+pub fn fallen_state(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, from: u64) -> Option<u32> {
     if reach_kind(state) != 0u8 { return reach_update(host, dim, pos, state) }
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+    let name: str = mc_world.state_name(state)
     if name == "minecraft:vine" || name == "minecraft:glow_lichen" || name == "minecraft:sculk_vein" { return lost_faces(host, dim, pos, state, from) }
-    if !support_goes_1211(state, from) || supported_at(host, dim, pos, state) { return .None }
-    let wet: bool = worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "true"
+    if !vanilla_support_goes(state, from) || supported_at(host, dim, pos, state) { return .None }
+    let wet: bool = mc_world.state_prop(state, "waterlogged") is .Some(v) && v == "true"
     let grows_in_water: bool = name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" || name == "minecraft:kelp" || name == "minecraft:kelp_plant"
     .Some(if wet || grows_in_water { mc_world.WATER_STATE } else { mc_world.AIR_STATE })
 }
@@ -126,22 +126,22 @@ pub fn fallen_state(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16
 ///
 /// @derived net/minecraft/world/level/block/MultifaceBlock.updateShape
 /// @derived net/minecraft/world/level/block/VineBlock.getUpdatedState
-priv fn lost_faces(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u16, from: u64) -> Option<u16> {
+priv fn lost_faces(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, from: u64) -> Option<u32> {
     let faces: [str; 6] = ["down", "up", "north", "south", "west", "east"]
-    let vine: bool = worldgen.state_id_to_block_name_1211(state) == "minecraft:vine"
+    let vine: bool = mc_world.state_name(state) == "minecraft:vine"
     if vine && from == 0u64 { return .None }
-    let over: u16 = peek(host, dim, step(pos, 1u64))
-    let out: u16 = state
+    let over: u32 = peek(host, dim, step(pos, 1u64))
+    let out: u32 = state
     let any: bool = false
     for side in 0u64..6u64 {
-        if !(worldgen.state_get_prop_1211(state, faces[side]) is .Some(v) && v == "true") { continue }
-        let hung: bool = vine && side > 1u64 && worldgen.state_id_to_block_idx_1211(over) == worldgen.state_id_to_block_idx_1211(state)
-            && worldgen.state_get_prop_1211(over, faces[side]) is .Some(v) && v == "true"
+        if !(mc_world.state_prop(state, faces[side]) is .Some(v) && v == "true") { continue }
+        let hung: bool = vine && side > 1u64 && mc_world.state_block_idx(over) == mc_world.state_block_idx(state)
+            && mc_world.state_prop(over, faces[side]) is .Some(v) && v == "true"
         let holds: bool = !vine && side != from || hung || sturdy(host, peek(host, dim, step(pos, side)), side ^ 1u64)
-        if holds { any = true } else { out = worldgen.state_with_prop_1211(out, faces[side], "false") }
+        if holds { any = true } else { out = mc_world.state_with_prop(out, faces[side], "false") }
     }
     if out == state { return .None }
-    let wet: bool = worldgen.state_get_prop_1211(state, "waterlogged") is .Some(v) && v == "true"
+    let wet: bool = mc_world.state_prop(state, "waterlogged") is .Some(v) && v == "true"
     .Some(if any { out } else if wet { mc_world.WATER_STATE } else { mc_world.AIR_STATE })
 }
 

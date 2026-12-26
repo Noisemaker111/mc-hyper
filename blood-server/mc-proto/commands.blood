@@ -226,41 +226,47 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, stack: I
     }
 }
 
-/// `/locate structure|biome <name>` from the player, or from spawn for the console.
+/// `/locate structure|biome <name>` from the player in the world they are in, or from spawn for the console.
 ///
 /// @derived net/minecraft/server/commands/LocateCommand.locateStructure
-priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [SessionSlot], mut host: WorldHost) -> str {
+priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [SessionSlot], mut host: WorldHost) -> str needs { std.sys.Fs } {
     let reply: str = ""
     let (ox, oy, oz): (i32, i32, i32) = match actor_idx_opt {
         .Some(ai) => (floor_f64_i32_cmd(slots[ai].conn.x), floor_f64_i32_cmd(slots[ai].conn.y), floor_f64_i32_cmd(slots[ai].conn.z)),
         .None => (floor_f64_i32_cmd(host.spawn_x), floor_f64_i32_cmd(host.spawn_y), floor_f64_i32_cmd(host.spawn_z)),
     }
+    let dim: u8 = if actor_idx_opt is .Some(ai) { slots[ai].conn.dimension } else { DIM_OVERWORLD }
     if tokens.len() >= 3u64 && tokens[1] == "structure" {
         let skind = tokens[2]
-        let is_nether_struct: bool = skind == "fortress"
-            || skind == "minecraft:fortress"
-            || skind == "nether_fortress"
-            || skind == "minecraft:nether_fortress"
-            || skind == "bastion_remnant"
-            || skind == "minecraft:bastion_remnant"
-            || skind == "bastion"
-            || skind == "minecraft:bastion"
-        let loc_res: Option<(i32, i32, i32)> = if is_nether_struct {
-            mc_world.locate_nether_structure(host.seed.to_i64(), host.nether_gen.router, skind, ox, oz)
+        let found: Option<(i32, i32)> = if dim == DIM_NETHER {
+            host.nether_gen.make_ready()
+            host.nether_gen.locate_structure(skind, ox, oz)
+        } else if dim == DIM_END {
+            host.end_gen.make_ready()
+            host.end_gen.locate_structure(skind, ox, oz)
         } else {
-            Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure(skind, ox, oz) }
+            let there: Option<(i32, i32, i32)> = Shared.with_mutex(host.ground.land) { mut eng => eng.locate_structure(skind, ox, oz) }
+            if there is .Some((x, _, z)) { .Some((x, z)) } else { .None }
         }
-        if loc_res is .Some((sx, sy, sz)) {
+        if found is .Some((sx, sz)) {
             let ddx: f64 = (sx - ox).to_f64()
             let ddz: f64 = (sz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
-            reply = "The nearest ${skind} is at [${sx}, ${sy}, ${sz}] (${dist} blocks away)"
+            reply = "The nearest ${skind} is at [${sx}, ~, ${sz}] (${dist} blocks away)"
         } else {
             reply = "Could not find a structure of type '${skind}' within reasonable distance"
         }
     } else if tokens.len() >= 3u64 && tokens[1] == "biome" {
         let bkind = tokens[2]
-        if Shared.with_mutex(host.ground.land, { mut eng => eng.locate_biome(bkind, ox, oy, oz) }) is .Some((bx, by, bz)) {
+        let named: str = if bkind.contains(":") { bkind.clone() } else { "minecraft:${bkind}" }
+        let found: Option<(i32, i32, i32)> = if dim == DIM_NETHER {
+            host.nether_gen.land.locate_biome(named, ox, oy, oz)
+        } else if dim == DIM_END {
+            host.end_gen.land.locate_biome(named, ox, oy, oz)
+        } else {
+            Shared.with_mutex(host.ground.land) { mut eng => eng.locate_biome(bkind, ox, oy, oz) }
+        }
+        if found is .Some((bx, by, bz)) {
             let ddx: f64 = (bx - ox).to_f64()
             let ddz: f64 = (bz - oz).to_f64()
             let dist: i32 = std.f64.sqrt(ddx * ddx + ddz * ddz).to_i32()
@@ -297,7 +303,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     let data_at: u64 = spec.find("{") catch { NotFound => spec.len() }
     let block: str = spec[0u64..data_at].clone()
     // `#n` is a state by number, as a command of a release that numbered its blocks names it.
-    let numbered: Option<u16> = if block.starts_with("#") { parse_state_number(block[1u64..block.len()].clone()) } else { host.books.pack.blocks.state_written(block) }
+    let numbered: Option<u32> = if block.starts_with("#") { parse_state_number(block[1u64..block.len()].clone()) } else { host.books.pack.blocks.state_written(block) }
     let .Some(state) = numbered else { return refused("argument.block.id.invalid", [block.clone()]) }
     let lo_x: i32 = if at[0u64] < at[3u64] { at[0u64] } else { at[3u64] }
     let lo_y: i32 = if at[1u64] < at[4u64] { at[1u64] } else { at[4u64] }
@@ -315,12 +321,12 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 let pos = mc_world.BlockPos { x, y, z }
                 if (try host.get_block_in_dim(dim, pos)) is .Err(_) { return refused("argument.pos.unloaded", []) }
                 host.swap_dim(dim)
-                let old: u16 = get_block_or_air(host, pos)
+                let old: u32 = get_block_or_air(host, pos)
                 if how == "keep" && !mc_world.is_air_state(old) {
                     host.swap_dim(dim)
                     continue
                 }
-                let shaped: u16 = shaped_by_neighbors(mut host, pos, state)
+                let shaped: u32 = shaped_by_neighbors(mut host, pos, state)
                 // What has nothing to hold it is put there all the same.
                 if mc_world.is_air_state(shaped) || mc_world.is_fluid_state(shaped) { shaped = state }
                 // Before 1.13 two chests side by side were one, however they were put there.
@@ -329,6 +335,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 }
                 // A replaced container takes its contents with it.
                 if old != shaped && block_entity_kind_for_state(old) is .Some(_) { let _ = host.block_entities.remove_at(pos) }
+                if old != shaped && block_entity_kind_for_state(old).is_none() && host.books.pack.blocks.block_entity_type(old).is_some() { keep_pack_tile(mut host, pos, .None) }
                 let set: bool = put_state(mut host, pos, shaped, SET_CLIENTS)
                 host.swap_dim(dim)
                 let filled: bool = put_block_data(spec, shaped, dim, pos, mut host)
@@ -346,32 +353,44 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     if fill { worded("commands.fill.success", ["$changed"]) } else { worded("commands.setblock.success", ["${first.x}", "${first.y}", "${first.z}"]) }
 }
 
-priv fn parse_state_number(text: str) -> Option<u16> {
+priv fn parse_state_number(text: str) -> Option<u32> {
     let n: u64 = std.num.parse_u64(text) catch {
         std.Malformed { .. } => return .None,
         std.Overflow { .. } => return .None,
     }
-    .Some(n.to_u16())
+    .Some(n.to_u32())
 }
 
 /// @derived net/minecraft/world/level/block/ChestBlock.getStateForPlacement
-priv fn is_pairing_chest(state: u16) -> bool {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+priv fn is_pairing_chest(state: u32) -> bool {
+    let name: str = mc_world.state_name(state)
     name == "minecraft:chest" || name == "minecraft:trapped_chest"
 }
 
 /// Gives the block just placed what a `/setblock` or `/fill` wrote in `{...}`.
 ///
 /// @derived net/minecraft/commands/arguments/blocks/BlockInput.place
-priv fn put_block_data(spec: str, state: u16, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> bool {
+priv fn put_block_data(spec: str, state: u32, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> bool {
     let at: u64 = spec.find("{") catch { NotFound => return false }
-    let .Some(kind) = block_entity_kind_for_state(state) else { return false }
+    let kind: Option<BlockEntityKind> = block_entity_kind_for_state(state)
+    // What the server does not run itself, a banner or a head say, is kept beside its chunk as written.
+    if kind.is_none() && host.books.pack.blocks.block_entity_type(state).is_none() { return false }
     let .Some(tags) = read_snbt(spec[at..spec.len()].clone()) else { return false }
-    tags.set("id", anvil.NbtTag.String { v: block_entity_kind_id_str(kind) })
     tags.set("x", anvil.NbtTag.Int { v: pos.x })
     tags.set("y", anvil.NbtTag.Int { v: pos.y })
     tags.set("z", anvil.NbtTag.Int { v: pos.z })
     host.swap_dim(dim)
+    let .Some(kind) = kind else {
+        let block: str = mc_world.state_name(state)
+        // A saved block entity says what it is, and every colour and shape of one says the same.
+        for (ends, id) in [("_banner", "minecraft:banner"), ("_head", "minecraft:skull"), ("_skull", "minecraft:skull")] {
+            if block.ends_with(ends) { tags.set("id", anvil.NbtTag.String { v: id.clone() }) }
+        }
+        keep_pack_tile(mut host, pos, .Some(tags))
+        host.swap_dim(dim)
+        return true
+    }
+    tags.set("id", anvil.NbtTag.String { v: block_entity_kind_id_str(kind) })
     let put: bool = host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)).view_of(), mut host.books)
     host.swap_dim(dim)
     put

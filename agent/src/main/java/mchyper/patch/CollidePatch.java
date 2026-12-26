@@ -4,7 +4,6 @@ package mchyper.patch;
 
 import java.util.*;
 import mchyper.bridge.Collide;
-import mchyper.map.ShapeHash;
 import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
@@ -43,7 +42,8 @@ public final class CollidePatch extends FamilyPatch {
         String simple = name.substring(name.lastIndexOf('/') + 1);
         for (String want : SHAPES.get(name)) {
             String[] p = want.split(" ");
-            if (!p[2].equals(ShapeHash.ofMethod(in, p[0], p[1]))) return stock(simple + "." + p[0] + " is not the code the kernel was ported from");
+            String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+            if (!why.isEmpty()) return stock(simple + ": " + why);
         }
         ClassNode c = Hooks.node(in);
         if (name.equals(BLOCKS)) {

@@ -35,6 +35,8 @@ public final class Tests {
         run("chunk streams: content, truncated and corrupt input, and failing sources match stock", Tests::chunkStreams);
         run("shadow: a corrupting deflate backend is caught and disabled", Tests::shadowDeflate);
         run("shadow: a corrupting inflate backend is caught and disabled", Tests::shadowInflate);
+        if (classes != null) run("pins: code of another version is refused, a long constant is not a change", () -> pins(new File(classes)));
+        if (classes != null) run("rules: only a rule that turns away all but one class is known", () -> onlyRules(new File(classes)));
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
         run("f1: fault injection is caught by shadow verification on first sampled query and disables patch", Tests::f1FaultCaught);
@@ -867,6 +869,71 @@ public final class Tests {
         MutableKey(int v) { this.v = v; }
         @Override public boolean equals(Object o) { return o instanceof MutableKey && ((MutableKey) o).v == v; }
         @Override public int hashCode() { return v; }
+    }
+
+    static void pins(File root) throws Exception {
+        final String name = "mchyper/test/fixture/Rule", desc = "()Ljava/lang/String;";
+        // the game's own copy, and the same with so many constants before it that the method's no longer fits the short form
+        final byte[] own = named(name, 0), grown = named(name, 300);
+        ClassLoader game = new ClassLoader(null) { @Override public InputStream getResourceAsStream(String n) { return n.equals(name + ".class") ? new ByteArrayInputStream(own) : null; } };
+        Method m = Class.forName("mchyper.patch.Hooks").getDeclaredMethod("pinned", ClassLoader.class, byte[].class, String.class, String.class, String.class, String.class);
+        m.setAccessible(true);
+        String pin = mchyper.map.ShapeHash.ofMethod(own, "says", desc);
+        check(!pin.equals(mchyper.map.ShapeHash.ofMethod(grown, "says", desc)), "the grown class writes its constant the same way");
+        check(m.invoke(null, game, own, name, "says", desc, pin).equals(""), "the pinned code itself");
+        check(m.invoke(null, game, grown, name, "says", desc, pin).equals(""), "the pinned code in a longer class");
+        check(!m.invoke(null, game, own, name, "says", desc, "0123456789abcdef").equals(""), "another version's own code was accepted");
+        check(!m.invoke(null, game, grown, name, "says", desc, "0123456789abcdef").equals(""), "another version's own code in a longer class was accepted");
+        check(!m.invoke(null, game, own, name, "gone", desc, pin).equals(""), "a missing method was accepted");
+    }
+
+    /** {@code public static String says() { return "the answer"; }}, with so many other constants before that one. */
+    private static byte[] named(String name, int before) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        DataOutputStream o = new DataOutputStream(b);
+        String[] text = { name, "java/lang/Object", "says", "()Ljava/lang/String;", "Code", "the answer" };
+        int answer = 10 + before;
+        o.writeInt(0xCAFEBABE);
+        o.writeInt(52);
+        o.writeShort(answer + 1);
+        for (int i = 0; i < 6; i++) { o.writeByte(1); o.writeUTF(text[i]); }                     // 1 to 6
+        for (int i = 0; i < 2; i++) { o.writeByte(7); o.writeShort(1 + i); }                       // 7 this, 8 its parent
+        for (int i = 9; i < answer; i++) { o.writeByte(3); o.writeInt(i); }
+        o.writeByte(8);
+        o.writeShort(6);
+        for (int v : new int[] { 0x21, 7, 8, 0, 0, 1, 9, 3, 4, 1, 5 }) o.writeShort(v);
+        boolean wide = answer > 255;
+        int code = wide ? 4 : 3;
+        o.writeInt(12 + code);
+        o.writeShort(1);
+        o.writeShort(0);
+        o.writeInt(code);
+        if (wide) { o.writeByte(19); o.writeShort(answer); } else { o.writeByte(18); o.writeByte(answer); }
+        o.writeByte(176);
+        o.writeShort(0);
+        o.writeShort(0);
+        o.writeShort(0);
+        return b.toByteArray();
+    }
+
+    static void onlyRules(File root) throws Exception {
+        final String name = "mchyper.test.fixture.Rule";
+        byte[] in = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
+        check(mchyper.bridge.Classes.may(mchyper.bridge.Classes.facts(in), mchyper.bridge.Classes.RULES), "the class is not seen to make rules");
+        final byte[] out = new mchyper.patch.FleePatch().apply(Tests.class.getClassLoader(), name.replace('.', '/'), in).bytes;
+        ClassLoader own = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String n, boolean link) throws ClassNotFoundException {
+                Class<?> c = findLoadedClass(n);
+                return c != null ? c : n.equals(name) ? defineClass(n, out, 0, out.length) : super.loadClass(n, link);
+            }
+        };
+        Class<?> c = own.loadClass(name), vec = mchyper.test.fixture.Vec.class;
+        Object[][] made = { {"plain", c.getMethod("plain").invoke(null), vec}, {"also", c.getMethod("also", long.class, boolean.class).invoke(null, 2L, true), vec}, {"not", c.getMethod("not").invoke(null), null},
+            {"or", c.getMethod("or", boolean.class).invoke(null, true), null}, {"other", c.getMethod("other", Object.class).invoke(null, "x"), null}, {"later", c.getMethod("later", boolean.class).invoke(null, true), null},
+            {"either", c.getMethod("either").invoke(null), null} };
+        for (Object[] m : made) check(mchyper.bridge.Rules.only(m[1]) == m[2], m[0] + " is known as " + mchyper.bridge.Rules.only(m[1]));
+        @SuppressWarnings("unchecked") java.util.function.Predicate<Object> plain = (java.util.function.Predicate<Object>) made[0][1];
+        check(!plain.test("x"), "the rule itself still answers");
     }
 
     static void f1Parity() throws Exception {

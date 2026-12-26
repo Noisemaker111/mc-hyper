@@ -11,7 +11,7 @@ priv fn latin1_builder(state: VmState, base: u64) -> Option<(u64, BuilderLayout,
     let .Instance { idx } = state.heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
     let at = idx.to_u64()
     let .Some(layout) = state.heap.builder_layouts.lookup(state.heap.instances.view_of()[at].class_id) else { return .None }
-    let fields = state.heap.instances.view_of()[at].fields.view_of()
+    let fields = state.heap.fields_of(at)
     if arg_int(fields[layout.coder]) != 0i32 { return .None }
     let value = arg_ref(fields[layout.value])
     let count = arg_int(fields[layout.count])
@@ -31,9 +31,9 @@ priv fn buffer_append_char(base: u64, mut state: VmState) -> Option<Option<JvmVa
     if count >= state.heap.byte_arrays.view_of()[bytes].len() { return .None }
     let this = state.locals_buf.view_of()[base]
     if state.green.monitors.lookup(arg_ref(this).to_u64()) is .Some(held) && held.owner != state.green.current { return .None }
-    state.heap.instances[at].fields[cache] = jval_null()
+    state.heap.set_field(at, cache, jval_null())
     state.heap.byte_arrays[bytes][count] = byte_to_i8(c.to_u32().to_u16())
-    state.heap.instances[at].fields[layout.count] = jval_int(count.to_i32() + 1i32)
+    state.heap.set_field(at, layout.count, jval_int(count.to_i32() + 1i32))
     .Some(.Some(this))
 }
 
@@ -53,6 +53,6 @@ priv fn builder_append_chars(base: u64, mut state: VmState) -> Option<Option<Jvm
     for k in 0u64..n {
         state.heap.byte_arrays[bytes][count + k] = state.heap.strings.view_of()[idx.to_u64()].byte(from.to_u64() + k).to_i8()
     }
-    state.heap.instances[at].fields[layout.count] = jval_int((count + n).to_i32())
+    state.heap.set_field(at, layout.count, jval_int((count + n).to_i32()))
     .Some(.None)
 }

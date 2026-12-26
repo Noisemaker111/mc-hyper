@@ -10,8 +10,7 @@ priv const EACCES: i32 = 13i32
 
 /// @derived sun/nio/ch/UnixFileDispatcherImpl.read0
 priv fn zeroed(n: u64) -> Vec<u8> {
-    let v: Vec<u8> = Vec.with_capacity(n)
-    for _ in 0u64..n { v.push(0u8) }
+    let v: Vec<u8> = Vec.filled(n, 0u8)
     v
 }
 
@@ -117,14 +116,14 @@ priv fn instance_field(state: VmState, classes: [LoadedClass], obj: u32, field: 
     let .Instance { idx } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
     let cid = state.heap.instances.view_of()[idx.to_u64()].class_id.to_u64()
     if cid >= classes.len() { return .None }
-    let .Some(slot) = classes[cid].instance_field_slots.lookup(field) else { return .None }
+    let .Some(slot) = classes[cid].instance_field_slots.lookup(named_in_game(state, field)) else { return .None }
     .Some((idx.to_u64(), slot))
 }
 
 /// @derived sun/nio/fs/UnixFileAttributes
 priv fn set_field(mut state: VmState, classes: [LoadedClass], obj: u32, field: str, v: JvmVal) {
     if instance_field(state, classes, obj, field) is .Some(at) {
-        state.heap.instances[at.0].fields[at.1] = v
+        state.heap.set_field(at.0, at.1, v)
     }
 }
 
@@ -132,7 +131,7 @@ priv fn set_field(mut state: VmState, classes: [LoadedClass], obj: u32, field: s
 /// @derived java/io/FileInputStream.getFD
 priv fn stream_descriptor(state: VmState, classes: [LoadedClass], stream: JvmVal) -> u32 fails { JvmError } {
     let .Some(at) = instance_field(state, classes, jval_as_ref(stream)?, "fd") else { return 0u32 }
-    jval_as_ref(state.heap.instances.view_of()[at.0].fields.view_of()[at.1])?
+    jval_as_ref(state.heap.fields_of(at.0)[at.1])?
 }
 
 /// @derived java/io/FileDescriptor.valid
@@ -189,8 +188,7 @@ priv fn array_bytes(state: VmState, arr: JvmVal, off: u64, len: u64) -> Vec<u8> 
 
 /// @derived sun/nio/fs/UnixNativeDispatcher.stat0
 priv fn stat_buffer() -> Vec<i64> {
-    let v: Vec<i64> = Vec.with_capacity(14u64)
-    for _ in 0u64..14u64 { v.push(0i64) }
+    let v: Vec<i64> = Vec.filled(14u64, 0i64)
     v
 }
 

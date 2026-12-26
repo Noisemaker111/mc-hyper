@@ -25,7 +25,7 @@ pub struct ScheduledBlockTick {
     pub pos: mc_world.BlockPos
     pub kind: u8
     pub dim: u8
-    pub what: u16
+    pub what: u32
 }
 
 /// Earliest first, then lowest `priority`, then first asked.
@@ -43,9 +43,9 @@ priv fn tick_is_earlier(a: ScheduledBlockTick, b: ScheduledBlockTick) -> bool {
 /// @derived net/minecraft/world/ticks/LevelTicks
 pub struct BlockTickScheduler {
     pub heap: Vec<ScheduledBlockTick>
-    pub pending: Set<(u8, u8, u16, mc_world.BlockPos)>
+    pub pending: Set<(u8, u8, u32, mc_world.BlockPos)>
     /// What is still to run of the tick under way.
-    pub due: Set<(u8, u8, u16, mc_world.BlockPos)>
+    pub due: Set<(u8, u8, u32, mc_world.BlockPos)>
     pub next_seq: u64
     /// The dimension `WorldHost.swap_dim` has put in the overworld's place.
     pub dim: u8
@@ -72,8 +72,8 @@ pub struct SavedWork {
 pub fn BlockTickScheduler.new() -> BlockTickScheduler {
     BlockTickScheduler {
         heap: [],
-        pending: Set.new<(u8, u8, u16, mc_world.BlockPos)>(),
-        due: Set.new<(u8, u8, u16, mc_world.BlockPos)>(),
+        pending: Set.new<(u8, u8, u32, mc_world.BlockPos)>(),
+        due: Set.new<(u8, u8, u32, mc_world.BlockPos)>(),
         next_seq: 1u64,
         dim: 0u8,
         asleep: [],
@@ -89,13 +89,13 @@ pub fn BlockTickScheduler.len(sched: BlockTickScheduler) -> u64 { sched.heap.len
 ///
 /// @derived net/minecraft/world/ticks/LevelTicks.schedule
 pub fn BlockTickScheduler.schedule(mut sched: BlockTickScheduler, trigger_tick: i64, priority: i8, pos: mc_world.BlockPos, kind: u8) -> bool {
-    sched.schedule_for(trigger_tick, priority, pos, kind, 0u16)
+    sched.schedule_for(trigger_tick, priority, pos, kind, 0u32)
 }
 
 /// Asks for a tick at `trigger_tick`, in the dimension swapped in. False if one already waits.
 ///
 /// @derived net/minecraft/world/ticks/LevelTicks.schedule
-pub fn BlockTickScheduler.schedule_for(mut sched: BlockTickScheduler, trigger_tick: i64, priority: i8, pos: mc_world.BlockPos, kind: u8, what: u16) -> bool {
+pub fn BlockTickScheduler.schedule_for(mut sched: BlockTickScheduler, trigger_tick: i64, priority: i8, pos: mc_world.BlockPos, kind: u8, what: u32) -> bool {
     if !sched.pending.insert((sched.dim, kind, what, pos)) { return false }
     let asked = ScheduledBlockTick { trigger_tick, priority, seq: sched.next_seq, pos, kind, dim: sched.dim, what }
     sched.next_seq += 1u64
@@ -187,8 +187,8 @@ pub fn BlockTickScheduler.pop_due(mut sched: BlockTickScheduler, now: i64) -> Ve
 
 /// @derived net/minecraft/world/level/BlockGetter.getBlockState
 @inline(always)
-priv fn get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
-    let r: Option<u16> = try host.get_block(pos)
+priv fn get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u32 {
+    let r: Option<u32> = try host.get_block(pos)
     r ?? mc_world.AIR_STATE
 }
 
@@ -208,7 +208,7 @@ priv const FLUID_LAVA: u8 = 2u8
 /// Water and lava by their level; waterlogged blocks, seagrass and kelp stand in a source.
 ///
 /// @derived net/minecraft/world/level/block/LiquidBlock.getFluidState
-priv fn fluid_of(st: u16) -> Fluid {
+priv fn fluid_of(st: u32) -> Fluid {
     let water: bool = mc_world.is_water_state(st)
     if !water && !mc_world.is_lava_state(st) {
         return if mc_world.stands_in_water(st) { Fluid { kind: FLUID_WATER, amount: 8, source: true } } else { Fluid {} }
@@ -219,15 +219,15 @@ priv fn fluid_of(st: u16) -> Fluid {
 }
 
 /// @derived net/minecraft/world/level/material/FlowingFluid.getLegacyLevel
-priv fn fluid_block(f: Fluid) -> u16 {
-    let base: u16 = if f.kind == FLUID_WATER { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
-    if f.source { base } else if f.falling { base + 8u16 } else { base + (8 - f.amount).to_u16() }
+priv fn fluid_block(f: Fluid) -> u32 {
+    let base: u32 = if f.kind == FLUID_WATER { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
+    if f.source { base } else if f.falling { base + 8u32 } else { base + (8 - f.amount).to_u32() }
 }
 
 /// Whether a fluid may flow into a block that holds none.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.canHoldFluid
-priv fn holds_fluid(st: u16) -> bool {
+priv fn holds_fluid(st: u32) -> bool {
     mc_world.holds_flow(st) && !mc_world.is_fluid_state(st)
 }
 
@@ -266,7 +266,7 @@ priv fn new_liquid(host: WorldHost, p: mc_world.BlockPos, kind: u8) -> Fluid {
         if f.amount > most { most = f.amount }
     }
     if kind == FLUID_WATER && sources >= 2 {
-        let below: u16 = get_block_or_air(host, mc_world.BlockPos { x: p.x, y: p.y - 1, z: p.z })
+        let below: u32 = get_block_or_air(host, mc_world.BlockPos { x: p.x, y: p.y - 1, z: p.z })
         let under: Fluid = fluid_of(below)
         if mc_world.blocks_motion(below) || (under.kind == kind && under.source) {
             return Fluid { kind, amount: 8, source: true }
@@ -283,7 +283,7 @@ priv fn new_liquid(host: WorldHost, p: mc_world.BlockPos, kind: u8) -> Fluid {
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.canPassThrough
 priv fn flows_through(host: WorldHost, p: mc_world.BlockPos, kind: u8) -> bool {
-    let st: u16 = get_block_or_air(host, p)
+    let st: u32 = get_block_or_air(host, p)
     if !mc_world.is_fluid_state(st) { return holds_fluid(st) }
     let f: Fluid = fluid_of(st)
     f.kind != kind || !f.source
@@ -293,7 +293,7 @@ priv fn flows_through(host: WorldHost, p: mc_world.BlockPos, kind: u8) -> bool {
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.isWaterHole
 priv fn drops_into(host: WorldHost, below: mc_world.BlockPos, kind: u8) -> bool {
-    let st: u16 = get_block_or_air(host, below)
+    let st: u32 = get_block_or_air(host, below)
     below.y >= mc_world.CHUNK_MIN_Y && (mc_world.is_fluid_state(st) || fluid_of(st).kind == kind || holds_fluid(st))
 }
 
@@ -320,7 +320,7 @@ priv fn slope_distance(host: WorldHost, p: mc_world.BlockPos, kind: u8, depth: i
 ///
 /// @derived net/minecraft/world/level/material/LavaFluid.spreadTo
 priv fn pour(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, down: bool) {
-    let there: u16 = get_block_or_air(host, p)
+    let there: u32 = get_block_or_air(host, p)
     if f.kind == FLUID_LAVA && down && fluid_of(there).kind == FLUID_WATER {
         let _ = put_state(mut host, p, mc_world.STONE_STATE, 3u32)
         note_level_event(mut host, 1501, p, 0)
@@ -337,7 +337,7 @@ priv fn pour(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid, down: bool) {
 ///
 /// @derived net/minecraft/world/level/material/WaterFluid.canBeReplacedWith
 priv fn gives_way(host: WorldHost, p: mc_world.BlockPos, kind: u8, down: bool) -> bool {
-    let st: u16 = get_block_or_air(host, p)
+    let st: u32 = get_block_or_air(host, p)
     let f: Fluid = fluid_of(st)
     if f.kind == 0u8 { return holds_fluid(st) }
     if !mc_world.is_fluid_state(st) { return false }
@@ -390,7 +390,7 @@ priv fn spread_fluid(mut host: WorldHost, p: mc_world.BlockPos, f: Fluid) {
 /// One of stock's four fluids: water or lava, still or flowing.
 ///
 /// @derived net/minecraft/world/level/material/Fluids
-priv fn fluid_type(f: Fluid) -> u16 { f.kind.to_u16() * 2u16 - (if f.source { 1u16 } else { 0u16 }) }
+priv fn fluid_type(f: Fluid) -> u32 { f.kind.to_u32() * 2u32 - (if f.source { 1u32 } else { 0u32 }) }
 
 /// @derived net/minecraft/world/level/material/LavaFluid.getTickDelay
 priv fn fluid_delay(host: WorldHost, kind: u8) -> i64 {
@@ -400,7 +400,7 @@ priv fn fluid_delay(host: WorldHost, kind: u8) -> i64 {
 /// Asks for the tick the fluid in `state` flows on.
 ///
 /// @derived net/minecraft/world/level/LevelAccessor.scheduleTick
-priv fn tick_fluid_later(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn tick_fluid_later(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let f: Fluid = fluid_of(state)
     let _ = host.tick_sched.schedule_for(host.world_age + fluid_delay(host, f.kind), 0i8, pos, TICK_KIND_FLUID, fluid_type(f))
 }
@@ -409,16 +409,16 @@ priv fn tick_fluid_later(mut host: WorldHost, pos: mc_world.BlockPos, state: u16
 /// cobblestone; over soul soil, blue ice beside it makes basalt. Anything else may flow.
 ///
 /// @derived net/minecraft/world/level/block/LiquidBlock.shouldSpreadLiquid
-priv fn may_flow(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+priv fn may_flow(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
     let f: Fluid = fluid_of(state)
     if f.kind != FLUID_LAVA { return true }
-    let on_soul: bool = worldgen.state_id_to_block_name_1211(get_block_or_air(host, step(pos, DOWN))) == "minecraft:soul_soil"
+    let on_soul: bool = mc_world.state_name(get_block_or_air(host, step(pos, DOWN))) == "minecraft:soul_soil"
     for way in UP..(EAST + 1u64) {
-        let near: u16 = get_block_or_air(host, step(pos, way))
-        let formed: u16 = if fluid_of(near).kind == FLUID_WATER {
+        let near: u32 = get_block_or_air(host, step(pos, way))
+        let formed: u32 = if fluid_of(near).kind == FLUID_WATER {
             if f.source { mc_world.OBSIDIAN_1211_STATE } else { mc_world.COBBLESTONE_STATE }
-        } else if on_soul && worldgen.state_id_to_block_name_1211(near) == "minecraft:blue_ice" {
-            worldgen.block_default_state_1211("minecraft:basalt") ?? mc_world.AIR_STATE
+        } else if on_soul && mc_world.state_name(near) == "minecraft:blue_ice" {
+            mc_world.block_default_state("minecraft:basalt") ?? mc_world.AIR_STATE
         } else {
             continue
         }
@@ -432,7 +432,7 @@ priv fn may_flow(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) -> boo
 /// Water or lava at `pos` takes the level its neighbours give it and flows on.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.tick
-priv fn fluid_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn fluid_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let f: Fluid = fluid_of(state)
     let now: Fluid = f
     if !f.source {
@@ -445,7 +445,7 @@ priv fn fluid_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
             // Lava rises slowly, one time in four at its usual pace.
             let slow: bool = f.kind == FLUID_LAVA && !f.falling && !now.falling && now.amount > f.amount && mech_next_u64(mut host.mech) % 4u64 != 0u64
             let delay: i64 = fluid_delay(host, f.kind) * (if slow { 4i64 } else { 1i64 })
-            let block: u16 = fluid_block(now)
+            let block: u32 = fluid_block(now)
             let _ = put_state(mut host, pos, block, SET_CLIENTS)
             let _ = host.tick_sched.schedule_for(host.world_age + delay, 0i8, pos, TICK_KIND_FLUID, fluid_type(now))
             update_neighbors_at(mut host, pos, block, NO_SIDE)
@@ -521,10 +521,10 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
     for pos in work.unsettled.view_of() { settle_generated(mut host, pos) }
     for t in work.ticks.view_of() {
         let kind: u8 = if t.fluid { TICK_KIND_FLUID } else { TICK_KIND_BLOCK }
-        let what: u16 = if t.fluid {
+        let what: u32 = if t.fluid {
             saved_fluid(t.what)
-        } else if worldgen.block_default_state_1211(t.what) is .Some(state) {
-            worldgen.state_id_to_block_idx_1211(state).to_u16()
+        } else if mc_world.block_default_state(t.what) is .Some(state) {
+            mc_world.state_block_idx(state).to_u32()
         } else if pack_tick_block(host, t.what) is .Some(plain) {
             kind = TICK_KIND_PACK
             plain
@@ -541,10 +541,10 @@ priv fn start_work(mut host: WorldHost, work: SavedWork) needs { std.sys.Fs } {
 
 /// @derived net/minecraft/world/level/chunk/LevelChunk.postProcessGeneration
 priv fn settle_generated(mut host: WorldHost, pos: mc_world.BlockPos) {
-    let state: u16 = get_block_or_air(host, pos)
+    let state: u32 = get_block_or_air(host, pos)
     if fluid_of(state).kind != 0u8 { fluid_tick(mut host, pos, state) }
     if !mc_world.is_fluid_state(state) {
-        let next: u16 = shaped_by_neighbors(mut host, pos, state)
+        let next: u32 = shaped_by_neighbors(mut host, pos, state)
         if next != state { let _ = put_state(mut host, pos, next, SET_KNOWN_SHAPE) }
     }
 }
@@ -574,10 +574,10 @@ pub fn WorldHost.ticks_to_save(host: WorldHost, cp: mc_world.ChunkPos) -> Option
             name
         } else if !fluid {
             // A tick whose block has gone does nothing when it comes.
-            let there: u16 = get_block_or_air(host, t.pos)
-            if worldgen.state_id_to_block_idx_1211(there).to_u16() != t.what { continue }
-            worldgen.state_id_to_block_name_1211(there).clone()
-        } else if t.what > 0u16 {
+            let there: u32 = get_block_or_air(host, t.pos)
+            if mc_world.state_block_idx(there).to_u32() != t.what { continue }
+            mc_world.state_name(there).clone()
+        } else if t.what > 0u32 {
             FLUID_NAMES[t.what.to_u64()].clone()
         } else {
             continue
@@ -610,26 +610,26 @@ priv const FLUID_NAMES: [str; 5] = ["minecraft:empty", "minecraft:water", "minec
 /// `fluid_type`'s number for a fluid's name.
 ///
 /// @derived net/minecraft/core/registries/BuiltInRegistries.FLUID
-priv fn saved_fluid(name: str) -> u16 {
+priv fn saved_fluid(name: str) -> u32 {
     for i in 1u64..5u64 {
-        if FLUID_NAMES[i] == name { return i.to_u16() }
+        if FLUID_NAMES[i] == name { return i.to_u32() }
     }
-    0u16
+    0u32
 }
 
 /// Runs one due tick in the dimension swapped in, if what asked for it still stands there.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickBlock
 priv fn run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, t: ScheduledBlockTick) {
-    let state: u16 = get_block_or_air(host, t.pos)
+    let state: u32 = get_block_or_air(host, t.pos)
     if t.kind == TICK_KIND_FLUID {
         let f: Fluid = fluid_of(state)
-        if f.kind != 0u8 && (t.what == 0u16 || t.what == fluid_type(f)) { fluid_tick(mut host, t.pos, state) }
+        if f.kind != 0u8 && (t.what == 0u32 || t.what == fluid_type(f)) { fluid_tick(mut host, t.pos, state) }
     } else if t.kind == TICK_KIND_FIRE {
         eval_fire_tick(mut host, t.pos, host.world_age)
     } else if t.kind == TICK_KIND_PACK {
         pack_tick_due(mut host, t.pos, t.what)
-    } else if worldgen.state_id_to_block_idx_1211(state).to_u16() == t.what {
+    } else if mc_world.state_block_idx(state).to_u32() == t.what {
         if update_kind(state) == ACTS_DISPENSER { dispense(mut slots, mut host, t.pos, state) } else { block_tick(mut host, t.pos, state) }
     }
 }

@@ -24,7 +24,9 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
+#include <signal.h>
 #include <unistd.h>
 
 static int cpath(const uint8_t *p, size_t len, char *out) {
@@ -455,3 +457,86 @@ int64_t jvm_win_call(int32_t op, const int64_t *args, size_t na, const uint8_t *
     (void)op, (void)args, (void)na, (void)in, (void)in_len, (void)out, (void)cap;
     return -ENOSYS;
 }
+
+/* Has this process's memory in huge pages: a Java heap is read all over, and small pages miss the TLB nearly every
+ * time. glibc asks the kernel for them only when told so before it starts, so the program starts again once, as the
+ * same process; the setting is gone from the environment by the time anything reads that. */
+void jvm_posix_huge_heap(void) {
+#if defined(__linux__) && defined(__GLIBC__)
+    static const char name[] = "GLIBC_TUNABLES", want[] = "glibc.malloc.hugetlb=1";
+    const char *have = getenv(name);
+    if (have != NULL) {
+        if (strcmp(have, want) == 0) unsetenv(name);
+        return;
+    }
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t len = 0, room = 65536;
+    char *line = malloc(room + 1), **args = NULL;
+    for (ssize_t n; line != NULL && (n = read(fd, line + len, room - len)) > 0;) {
+        len += (size_t)n;
+        if (len < room) continue;
+        char *more = realloc(line, (room *= 2) + 1);
+        if (more == NULL) { free(line); }
+        line = more;
+    }
+    close(fd);
+    if (line == NULL) return;
+    line[len] = 0;
+    size_t count = 0;
+    for (size_t i = 0; i < len; i++) count += line[i] == 0;
+    args = calloc(count + 1, sizeof(char *));
+    if (args != NULL && count != 0 && setenv(name, want, 1) == 0) {
+        size_t k = 0;
+        for (size_t i = 0; i < len && k < count; i += strlen(line + i) + 1) args[k++] = line + i;
+        const struct itimerval still = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_PROF, &still, NULL); /* the sampler's (`sampler.c`) would outlive its handler */
+        execv("/proc/self/exe", args);
+        unsetenv(name); /* still here: go on as before */
+    }
+    free(args);
+    free(line);
+#endif
+}
+
+/* A copy of this process that finishes one piece of work on its own (`saved_start.blood`): 1 here, 0 in the copy, -1
+ * when there is none. The copy is nobody's child, holds none of the caller's sockets or output, so nobody waits for
+ * it, and is stopped if it is not done in two minutes. Only the calling thread is in it. */
+int32_t jvm_posix_copy_process(void) {
+    int told[2];
+    if (pipe(told) != 0) return -1;
+    pid_t child = fork();
+    if (child < 0) { close(told[0]); close(told[1]); return -1; }
+    if (child == 0) {
+        pid_t copy = fork();
+        if (copy != 0) {
+            char made = copy > 0;
+            ssize_t said = write(told[1], &made, 1);
+            _exit(said == 1 ? 0 : 1);
+        }
+        close(told[0]);
+        close(told[1]);
+        setsid();
+        signal(SIGALRM, SIG_DFL);
+        alarm(120);
+        int nowhere = open("/dev/null", O_RDWR);
+        for (int fd = 0; nowhere >= 0 && fd < 3; fd++) dup2(nowhere, fd);
+        long most = sysconf(_SC_OPEN_MAX);
+        if (most < 0 || most > 65536) most = 65536;
+        for (int fd = 3; fd < most; fd++) {
+            struct stat is;
+            if (fstat(fd, &is) == 0 && (S_ISSOCK(is.st_mode) || S_ISFIFO(is.st_mode))) close(fd);
+        }
+        return 0;
+    }
+    close(told[1]);
+    char made = 0;
+    ssize_t heard;
+    do heard = read(told[0], &made, 1); while (heard < 0 && errno == EINTR);
+    close(told[0]);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    return heard == 1 && made ? 1 : -1;
+}
+
+/* End the copy without running what the original does at its end. */
+void jvm_posix_leave(int32_t code) { _exit(code); }

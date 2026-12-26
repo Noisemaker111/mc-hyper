@@ -44,26 +44,24 @@ priv fn read_span(state: VmState, span: ZlibSpan) -> Vec<u8> needs { AotBridgeC 
     out
 }
 
+/// Where the bytes of `span` are. An array stays where it is while it lives, and nothing collects during the call.
 /// @derived java/util/zip/Deflater.deflate
-priv fn write_span(mut state: VmState, span: ZlibSpan, move data: Vec<u8>, n: u64) needs { AotBridgeC } {
-    if span.array is .Some(bi) {
-        for k in 0u64..n { state.heap.byte_arrays[bi][span.at + k] = byte_to_i8(data.view_of()[k].to_u16()) }
-    } else {
-        AotBridgeC.mem_write(span.at, data.slice(0u64, n).view_of())
-    }
+priv fn span_address(state: VmState, span: ZlibSpan) -> u64 needs { AotBridgeC } fails { JvmError } {
+    let .Some(array) = span.array else { return span.at }
+    let bytes = state.heap.byte_arrays.view_of()[array].view_of()
+    if span.at > bytes.len() || span.len > bytes.len() - span.at { fail .TypeMismatch { detail: "zip buffer past the end of its array" } }
+    AotBridgeC.jit_bytes_addr(bytes) + span.at
 }
 
 /// Packs the result the way `Deflater.deflate` unpacks it: read, written, finished, params pending.
 /// @derived java/util/zip/Deflater.deflate
 priv fn run_deflate(mut state: VmState, id: i64, input: ZlibSpan, output: ZlibSpan, flush: JvmVal, params: JvmVal) -> JvmVal needs { AotBridgeC } fails { JvmError } {
-    let source = read_span(state, input)
-    let dest: Vec<u8> = Vec.with_capacity(output.len)
-    for _ in 0u64..output.len { dest.push(0u8) }
+    let source = span_address(state, input)?
+    let dest = span_address(state, output)?
     let out: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
-    let rc = AotBridgeC.zlib_deflate(id, source.view_of(), mut dest.items.slice_mut(0u64, output.len), jval_as_int(flush)?, jval_as_int(params)?, mut out.items.slice_mut(0u64, 4u64))
+    let rc = AotBridgeC.zlib_deflate(id, source, input.len, dest, output.len, jval_as_int(flush)?, jval_as_int(params)?, mut out.items.slice_mut(0u64, 4u64))
     if rc != 0i32 { fail zlib_failure(mut state, "java/lang/InternalError", rc) }
     let v = out.view_of()
-    write_span(mut state, output, move dest, v[1u64].to_u64())
     let packed = v[0u64].to_u64() | (v[1u64].to_u64() << 31u64) | (v[2u64].to_u64() << 62u64) | (v[3u64].to_u64() << 63u64)
     jval_long(if packed >= 0x8000_0000_0000_0000u64 {
         std.i64.MIN + (packed - 0x8000_0000_0000_0000u64).to_i64()
@@ -144,19 +142,20 @@ pub fn try_deflater_native(
 /// Packs the result the way `Inflater.inflate` unpacks it: read, written, finished, needs a dictionary.
 /// @derived java/util/zip/Inflater.inflate
 priv fn run_inflate(mut state: VmState, id: i64, input: ZlibSpan, output: ZlibSpan) -> JvmVal needs { AotBridgeC } fails { JvmError } {
-    // A full output buffer never takes more input than its own size plus block headers, so a large
-    // input fed to a small buffer is not copied again on every call.
-    let take = output.len + output.len / 8u64 + 65536u64
-    let source = read_span(state, ZlibSpan { array: input.array, at: input.at, len: if input.len < take { input.len } else { take } })
-    let dest: Vec<u8> = Vec.with_capacity(output.len)
-    for _ in 0u64..output.len { dest.push(0u8) }
+    let source = span_address(state, input)?
+    let dest = span_address(state, output)?
     let out: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
-    let rc = AotBridgeC.zlib_inflate(id, source.view_of(), mut dest.items.slice_mut(0u64, output.len), mut out.items.slice_mut(0u64, 4u64))
+    let rc = AotBridgeC.zlib_inflate(id, source, input.len, dest, output.len, mut out.items.slice_mut(0u64, 4u64))
     // Z_DATA_ERROR
-    if rc == -3i32 { fail zlib_failure(mut state, "java/util/zip/DataFormatException", rc) }
+    if rc == -3i32 {
+        let said: Vec<u8> = Vec.filled(128u64, 0u8)
+        let n = AotBridgeC.zlib_message(id, mut said.items.slice_mut(0u64, 128u64)).to_u64()
+        let text = std.text.from_utf8_slice(said.view_of()[0u64..n]) ?? ""
+        let ex = state.heap.alloc_host_exception("java/util/zip/DataFormatException", move text)
+        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+    }
     if rc != 0i32 { fail zlib_failure(mut state, "java/lang/InternalError", rc) }
     let v = out.view_of()
-    write_span(mut state, output, move dest, v[1u64].to_u64())
     let packed = v[0u64].to_u64() | (v[1u64].to_u64() << 31u64) | (v[2u64].to_u64() << 62u64) | (v[3u64].to_u64() << 63u64)
     jval_long(if packed >= 0x8000_0000_0000_0000u64 {
         std.i64.MIN + (packed - 0x8000_0000_0000_0000u64).to_i64()

@@ -29,12 +29,12 @@ The step-by-step Java reader in `blood-jvm/` is a fallback only; no more speed w
 
 ## Score
 
-A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score.
+A score is what a locked scorer prints after replaying recordings of the real game. Builders' own tests and notes are not a score. The queue that merges a change writes each number below from its own run of the scorer; nobody types one. It runs on builder machines and is not independently audited.
 
 - **Hyper MC drop-in:** no verified score yet
-- **Hyper MC server:** <!-- server-score: written by `bun truth-pack/server/score.ts --record` -->1222 of 1674 recorded features match: vanilla 1.21.1 868 of 931, clients of other releases 128 of 206, Paper with plugins 3 of 52, servers of other releases 223 of 485 (server b41597c16, pack d92a9eb0, 2026-12-26 02:18 UTC, linux x64, 8 threads)<!-- /server-score -->. The pack is [still too small](truth-pack/README.md#what-is-missing), and the last three families are [just recorded](truth-pack/README.md#what-is-in-it). A world of another release that already holds chests, mobs or players opens read-only, because those are not converted yet
-- **Hyper MC door two:** no score yet. The locked scorer is in (`bun truth-pack/server/score.ts --door-two`), but it has not been run whole: NeoForge packs are refused and a larger Fabric pack does not start. A small one plays both its sessions to the end once installed; installing and starting it at once takes over the four minutes a run is given on the busy build machine ([door-two](door-two/README.md))
-- **Hyper MC client:** no verified score yet
+- **Hyper MC server:** [![recorded features matched](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Noisemaker111/mc-hyper/score/badge.json)](https://github.com/Noisemaker111/mc-hyper/blob/score/README.md). The pack is [still too small](truth-pack/README.md#what-is-missing), and the last three families are [just recorded](truth-pack/README.md#what-is-in-it). A world of another release that already holds chests, mobs or players opens read-only, because those are not converted yet
+- **Hyper MC door two:** no score yet. The locked scorer is in (`bun truth-pack/server/score.ts --door-two`), but it has not been run whole. Its NeoForge round, run alone, matches 0 of 159, because it is out of time: the pack's 93,473 block states now work, and the server starts and plays the whole recorded session in 282 s against the scorer's 240 s (the start takes 164 s, the replay 117). A smaller NeoForge pack starts and plays the builder's own session (46 of 69, unchecked). A larger Fabric pack does not start. A small one plays both its sessions to the end once installed; installing and starting it at once takes over the four minutes a run is given on the busy build machine ([door-two](door-two/README.md))
+- **Hyper MC client:** [![recorded features matched](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Noisemaker111/mc-client-hyper/score/badge.json)](https://github.com/Noisemaker111/mc-client-hyper/blob/score/README.md)
 
 Builders' notes on what works and what is missing (not checked) are in [scoreboard.md](scoreboard.md).
 

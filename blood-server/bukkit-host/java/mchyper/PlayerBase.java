@@ -255,6 +255,19 @@ public abstract class PlayerBase implements Player {
 
     // ---- where the player is -------------------------------------------------------------
 
+    private org.bukkit.craftbukkit.attribute.CraftAttributeMap attributes;
+    /** Stock's player attributes in Paper's own classes. What a plugin changes is read back, not yet played. */
+    public org.bukkit.attribute.AttributeInstance getAttribute(org.bukkit.attribute.Attribute attribute) {
+        if (attributes == null) {
+            attributes = new org.bukkit.craftbukkit.attribute.CraftAttributeMap(new net.minecraft.world.entity.ai.attributes.AttributeMap(
+                    net.minecraft.world.entity.player.Player.createAttributes().build()));
+        }
+        Log.once("a plugin's changes to player attributes are kept for plugins but not applied to play");
+        return attributes.getAttribute(attribute);
+    }
+    public boolean isSprinting() { return Bridge.ask(Bridge.PLAYER, entity, 21, 0, 0, 0) != 0; }
+    public boolean isGliding() { return Bridge.ask(Bridge.PLAYER, entity, 22, 0, 0, 0) != 0; }
+    public boolean isSwimming() { return Bridge.ask(Bridge.PLAYER, entity, 23, 0, 0, 0) != 0; }
     public boolean isSneaking() { return Bridge.ask(Bridge.PLAYER, entity, 8, 0, 0, 0) != 0; }
     public double getEyeHeight() { return isSneaking() ? 1.27 : 1.62; }
     public Location getEyeLocation() { return getLocation().add(0, getEyeHeight(), 0); }

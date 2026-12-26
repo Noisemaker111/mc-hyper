@@ -19,6 +19,8 @@ public final class Moves {
 
     /** A mod answers for block shapes too: the game is asked again, for this mover, about every cube Blood used and one block it took for empty. */
     public static volatile boolean asks;
+    /** Every hook that answers for block shapes was read: none looks at where a block is, only at the mover, the block, what is above it and its height. */
+    public static volatile boolean once;
     /** A mod's hook lets players through blocks: their steps are the game's. */
     public static volatile boolean players;
 
@@ -55,7 +57,7 @@ public final class Moves {
 
     /** Run by the patched Entity's class initialiser, before any entity exists. */
     public static boolean define(java.lang.invoke.MethodHandles.Lookup in) {
-        String why = GameClasses.define(in, "HyperMove$Near", "HyperMove$1", "HyperMove$2", "HyperMove$3", "HyperMove");
+        String why = GameClasses.all(in, "HyperMove");
         if (why != null) refuse(why);
         return why == null;
     }

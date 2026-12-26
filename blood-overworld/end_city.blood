@@ -1,0 +1,317 @@
+/// End cities, built up from the game's templates tower by tower, and the bones of the Nether.
+namespace overworld
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const CITY: u64 = 12
+
+/// @derived net/minecraft/world/level/levelgen/structure/StructureType
+const BONES: u64 = 13
+
+/// The templates of a city.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$EndCityPiece.makeResourceLocation
+const CITY_PARTS: [str; 19] = ["base_floor", "base_roof", "second_floor_1", "second_floor_2", "second_roof", "third_floor_1", "third_floor_2", "third_roof", "tower_base", "tower_piece", "tower_top", "bridge_end", "bridge_piece",
+    "bridge_steep_stairs", "bridge_gentle_stairs", "ship", "fat_tower_base", "fat_tower_middle", "fat_tower_top"]
+
+/// What a part of a city goes on with: a house, a tower, a bridge from one, or a fat tower.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$SectionGenerator
+@derive(Copy, Eq)
+enum CitySection {
+    House,
+    Tower,
+    Bridge,
+    FatTower,
+}
+
+/// Where bridges leave a tower and a fat tower: how far they are turned, and from where.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces.<clinit>
+const TOWER_BRIDGES: [(u64, (i32, i32, i32)); 4] = [(0, (1, -1, 0)), (1, (6, -1, 1)), (3, (0, -1, 5)), (2, (5, -1, 6))]
+
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces.<clinit>
+const FAT_TOWER_BRIDGES: [(u64, (i32, i32, i32)); 4] = [(0, (4, -1, 0)), (1, (12, -1, 4)), (3, (0, -1, 8)), (2, (8, -1, 12))]
+
+/// A piece of a city being laid out. Its depth is the mark of the part it came with, by which those that may touch are told.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$EndCityPiece
+@derive(Copy)
+struct CityPiece {
+    cast: Cast
+    box: Box
+    depth: i32
+}
+
+/// A city being laid out: its templates and their sizes, whether it has its ship, and its random.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces
+struct CityPlan {
+    templates: Vec<u64>
+    sizes: Vec<(i32, i32, i32)>
+    ship: bool
+    r: worldgen.LegacyRandomSource
+}
+
+/// Adds a piece at a place counted from another's corner and along its turn, and says where it is in the list. One not `whole` leaves
+/// out its air.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces.addPiece
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces.addHelper
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.calculateConnectedPosition
+priv fn CityPlan.add(c: CityPlan, mut out: Vec<CityPiece>, from: Cast, off: (i32, i32, i32), part: u64, turn: worldgen.StructureRotation, whole: bool) -> u64 {
+    let by = from.s.turned(off)
+    let at: (i32, i32, i32) = (from.at.0 + by.0, from.at.1 + by.1, from.at.2 + by.2)
+    let s = Setting.of(turn, (0, 0, 0), if whole { 1u8 } else { 2u8 })
+    out.push(CityPiece { cast: Cast { template: c.templates[part], at, s, large: false, setup: 0u64 }, box: s.room(at, c.sizes[part]), depth: 0 })
+    out.len() - 1u64
+}
+
+/// Goes on from a piece of a list, and keeps what comes of it if it runs into nothing but the part it comes from.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces.recursiveChildren
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.findCollisionPiece
+priv fn CityPlan.go_on(mut c: CityPlan, section: CitySection, depth: i32, mut list: Vec<CityPiece>, from: u64, off: (i32, i32, i32)) -> bool {
+    if depth > 8 { return false }
+    let fresh: Vec<CityPiece> = []
+    let base = list[from].cast
+    let made: bool = match section {
+        .House => c.house(depth, base, off, mut fresh),
+        .Tower => c.tower(depth, base, mut fresh),
+        .Bridge => c.bridge(depth, base, mut fresh),
+        .FatTower => c.fat_tower(depth, base, mut fresh),
+    }
+    if !made { return false }
+    let mark = c.r.next_int()
+    for i in 0u64..fresh.len() {
+        fresh[i].depth = mark
+        for k in 0u64..list.len() {
+            if !list[k].box.meets(fresh[i].box) { continue }
+            if list[k].depth != list[from].depth { return false }
+            break
+        }
+    }
+    for i in 0u64..fresh.len() { list.push(fresh[i]) }
+    true
+}
+
+/// A house of one to three floors, with a tower on it if it has more than one.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$1.generate
+priv fn CityPlan.house(mut c: CityPlan, depth: i32, base: Cast, off: (i32, i32, i32), mut out: Vec<CityPiece>) -> bool {
+    let turn = base.s.turn
+    let at = c.add(mut out, base, off, 0u64, turn, true)
+    let floors = c.r.next_int_bound(3u32)
+    if floors == 0u32 {
+        let _ = c.add(mut out, out[at].cast, (-1, 4, -1), 1u64, turn, true)
+        return true
+    }
+    at = c.add(mut out, out[at].cast, (-1, 0, -1), 3u64, turn, false)
+    if floors == 1u32 { at = c.add(mut out, out[at].cast, (-1, 8, -1), 4u64, turn, false) } else {
+        at = c.add(mut out, out[at].cast, (-1, 4, -1), 6u64, turn, false)
+        at = c.add(mut out, out[at].cast, (-1, 8, -1), 7u64, turn, true)
+    }
+    let _ = c.go_on(.Tower, depth + 1, mut out, at, (0, 0, 0))
+    true
+}
+
+/// A tower, with bridges from one of its floors or a fat tower on it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$2.generate
+priv fn CityPlan.tower(mut c: CityPlan, depth: i32, base: Cast, mut out: Vec<CityPiece>) -> bool {
+    let turn = base.s.turn
+    let dx: i32 = 3 + c.r.next_int_bound(2u32).to_i64().to_i32()
+    let dz: i32 = 3 + c.r.next_int_bound(2u32).to_i64().to_i32()
+    let at = c.add(mut out, base, (dx, -3, dz), 8u64, turn, true)
+    at = c.add(mut out, out[at].cast, (0, 7, 0), 9u64, turn, true)
+    let floor: Option<u64> = if c.r.next_int_bound(3u32) == 0u32 { .Some(at) } else { .None }
+    let floors: u32 = 1u32 + c.r.next_int_bound(3u32)
+    for i in 0u32..floors {
+        at = c.add(mut out, out[at].cast, (0, 4, 0), 9u64, turn, true)
+        if i + 1u32 < floors && c.r.next_bits(1u32) == 1u32 { floor = .Some(at) }
+    }
+    if floor is .Some(from) { c.bridges(depth, out[from].cast, TOWER_BRIDGES, mut out) } else if depth != 7 { return c.go_on(.FatTower, depth + 1, mut out, at, (0, 0, 0)) }
+    let _ = c.add(mut out, out[at].cast, (-1, 4, -1), 10u64, turn, true)
+    true
+}
+
+/// The bridges from a floor of a tower, each way or not.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$2.generate
+/// @derived net/minecraft/world/level/block/Rotation.getRotated
+priv fn CityPlan.bridges(mut c: CityPlan, depth: i32, floor: Cast, ways: [(u64, (i32, i32, i32)); 4], mut out: Vec<CityPiece>) {
+    for i in 0u64..4u64 {
+        if c.r.next_bits(1u32) == 0u32 { continue }
+        let end = c.add(mut out, floor, ways[i].1, 11u64, TURNS[(turn_place(floor.s.turn) + ways[i].0) & 3u64], true)
+        let _ = c.go_on(.Bridge, depth + 1, mut out, end, (0, 0, 0))
+    }
+}
+
+/// A bridge, level and by stairs, to a house or to the one ship.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$3.generate
+priv fn CityPlan.bridge(mut c: CityPlan, depth: i32, base: Cast, mut out: Vec<CityPiece>) -> bool {
+    let turn = base.s.turn
+    let long: u32 = c.r.next_int_bound(4u32) + 1u32
+    let at = c.add(mut out, base, (0, 0, -4), 12u64, turn, true)
+    out[at].depth = -1
+    let up: i32 = 0
+    for _ in 0u32..long {
+        if c.r.next_bits(1u32) == 1u32 {
+            at = c.add(mut out, out[at].cast, (0, up, -4), 12u64, turn, true)
+            up = 0
+            continue
+        }
+        at = if c.r.next_bits(1u32) == 1u32 { c.add(mut out, out[at].cast, (0, up, -4), 13u64, turn, true) } else { c.add(mut out, out[at].cast, (0, up, -8), 14u64, turn, true) }
+        up = 4
+    }
+    if !c.ship && c.r.next_int_bound((10 - depth).to_i64().to_u32()) == 0u32 {
+        let dx: i32 = -8 + c.r.next_int_bound(8u32).to_i64().to_i32()
+        let dz: i32 = -70 + c.r.next_int_bound(10u32).to_i64().to_i32()
+        let _ = c.add(mut out, out[at].cast, (dx, up, dz), 15u64, turn, true)
+        c.ship = true
+    } else if !c.go_on(.House, depth + 1, mut out, at, (-3, up + 1, -11)) { return false }
+    at = c.add(mut out, out[at].cast, (4, up, 0), 11u64, TURNS[(turn_place(turn) + 2u64) & 3u64], true)
+    out[at].depth = -1
+    true
+}
+
+/// A fat tower, with bridges from its floors.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$4.generate
+priv fn CityPlan.fat_tower(mut c: CityPlan, depth: i32, base: Cast, mut out: Vec<CityPiece>) -> bool {
+    let turn = base.s.turn
+    let at = c.add(mut out, base, (-3, 4, -3), 16u64, turn, true)
+    at = c.add(mut out, out[at].cast, (0, 4, 0), 17u64, turn, true)
+    for _ in 0..2 {
+        if c.r.next_int_bound(3u32) == 0u32 { break }
+        at = c.add(mut out, out[at].cast, (0, 8, 0), 17u64, turn, true)
+        c.bridges(depth, out[at].cast, FAT_TOWER_BRIDGES, mut out)
+    }
+    let _ = c.add(mut out, out[at].cast, (-2, 8, -2), 18u64, turn, true)
+    true
+}
+
+/// Lays out an End city, where an island is high enough.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces.startHouseTower
+/// @derived net/minecraft/world/level/levelgen/structure/Structure.getLowestYIn5by5BoxOffset7Blocks
+fn Land.lay_city(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let (x, z): (i32, i32) = (cx * 16 + 7, cz * 16 + 7)
+    if !l.welcomes(which, x, 64, z) { return .None }
+    let r = large_feature_random(l.seed, cx, cz)
+    let turn = any_turn(mut r)
+    let y = l.lowest_corner(x, z, if turn == .Cw90 || turn == .Cw180 { -5 } else { 5 }, if turn == .Cw180 || turn == .Ccw90 { -5 } else { 5 })
+    if y < 60 { return .None }
+    let c = CityPlan { templates: [], sizes: [], ship: false, r: move r }
+    for i in 0u64..CITY_PARTS.len() {
+        let .Some(t) = l.template("end_city/${CITY_PARTS[i]}") else { return .None }
+        c.templates.push(t)
+        c.sizes.push(l.templates[t].size)
+    }
+    let all: Vec<CityPiece> = []
+    let first = Cast { template: 0u64, at: (x, y, z), s: Setting.of(turn, (0, 0, 0), 1u8), large: false, setup: 0u64 }
+    let at = c.add(mut all, first, (0, 0, 0), 0u64, turn, true)
+    at = c.add(mut all, all[at].cast, (-1, 0, -1), 2u64, turn, false)
+    at = c.add(mut all, all[at].cast, (-1, 4, -1), 5u64, turn, false)
+    at = c.add(mut all, all[at].cast, (-1, 8, -1), 7u64, turn, true)
+    let _ = c.go_on(.Tower, 1, mut all, at, (0, 0, 0))
+    let s = Start { which, cx, cz, box: all[0u64].box, pieces: [], doors: [], casts: [], placed: [], seams: [] }
+    for i in 0u64..all.len() {
+        s.pieces.push(Piece.new(0u8, all[i].box, 2u64))
+        s.casts.push(all[i].cast)
+    }
+    s.measure()
+    .Some(s)
+}
+
+/// Does what a marker of a city says: fills the chest under it, or has a shulker or the framed wings of a ship there.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/EndCityPieces$EndCityPiece.handleDataMarker
+/// @derived net/minecraft/world/entity/decoration/ItemFrame.addAdditionalSaveData
+/// @derived net/minecraft/world/entity/decoration/HangingEntity.addAdditionalSaveData
+/// @derived net/minecraft/world/entity/decoration/ItemFrame.calculateBoundingBox
+fn Land.city_marker(mut l: Land, says: str, at: (i32, i32, i32), turn: worldgen.StructureRotation) {
+    if says.starts_with("Chest") { if l.has(at.0, at.1 - 1, at.2, SET_CHEST) { l.fill_chest(at.0, at.1 - 1, at.2, LOOT_END_CITY_TREASURE) } } else if says.starts_with("Sentry") {
+        l.house(at, "minecraft:shulker")
+    } else if says.starts_with("Elytra") {
+        let .Some(s) = l.spot(at.0, at.2) else { return }
+        let quarter: u64 = turn_place(turn)
+        let way: u64 = [3u64, 4u64, 2u64, 5u64][quarter]
+        let data = std.bytes.Bytes.new()
+        data.push_bytes([10u8, 0u8, 0u8])
+        push_name(mut data, 8u8, "id")
+        push_text(mut data, "minecraft:item_frame")
+        for (name, v) in [("TileX", at.0), ("TileY", at.1), ("TileZ", at.2)] {
+            push_name(mut data, 3u8, name)
+            data.push_u32_be(v.cast_unsigned())
+        }
+        push_name(mut data, 1u8, "Facing")
+        data.push_byte(way.to_u8())
+        push_name(mut data, 10u8, "Item")
+        push_name(mut data, 8u8, "id")
+        push_text(mut data, "minecraft:elytra")
+        push_name(mut data, 3u8, "count")
+        data.push_u32_be(1u32)
+        data.push_byte(0u8)
+        push_name(mut data, 1u8, "ItemRotation")
+        data.push_byte(0u8)
+        push_name(mut data, 5u8, "ItemDropChance")
+        data.push_u32_be(1.0f32.to_bits())
+        for name in ["Invisible", "Fixed"] {
+            push_name(mut data, 1u8, name)
+            data.push_byte(0u8)
+        }
+        data.push_byte(0u8)
+        l.made += 1
+        l.protos[s].dwellers.push(Dweller {
+            kind: "minecraft:item_frame",
+            x: at.0.to_f64() + 0.5 - WAYS[way].0.to_f64() * 0.46875,
+            y: at.1.to_f64() + 0.5,
+            z: at.2.to_f64() + 0.5 - WAYS[way].2.to_f64() * 0.46875,
+            turn: quarter.to_f32() * 90.0f32,
+            data: std.bytes.Bytes.into_vec(move data),
+        })
+    }
+}
+
+/// @derived net/minecraft/nbt/StringTag.write
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+/// The kind and the name of the next value of a compound.
+///
+/// @derived net/minecraft/nbt/CompoundTag.writeNamedTag
+priv fn push_name(mut out: std.bytes.Bytes, kind: u8, name: str) {
+    out.push_byte(kind)
+    push_text(mut out, name)
+}
+
+/// Lays out the bones of something large, on the first floor under a height drawn for them.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFossilStructure.findGenerationPoint
+/// @derived net/minecraft/world/level/levelgen/structure/structures/NetherFossilPieces.addPieces
+fn Land.lay_bones(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
+    let r = large_feature_random(l.seed, cx, cz)
+    let x: i32 = cx * 16 + r.next_int_bound(16u32).to_i64().to_i32()
+    let z: i32 = cz * 16 + r.next_int_bound(16u32).to_i64().to_i32()
+    if !l.welcomes(which, x, 64, z) { return .None }
+    let y = from_to(mut r, SETUPS[SETUP_AT[which]].to_i32(), SETUPS[SETUP_AT[which] + 1u64].to_i32())
+    while y > 32 {
+        let over = l.bare(x, y, z)
+        y -= 1
+        let under = l.bare(x, y, z)
+        if over == 0u16 && under != 0u16 && under != NETHER_LAVA { break }
+    }
+    if y <= 32 { return .None }
+    let turn = any_turn(mut r)
+    let .Some(template) = l.template("nether_fossils/fossil_${r.next_int_bound(14u32) + 1u32}") else { return .None }
+    let s = Setting.of(turn, (0, 0, 0), 2u8)
+    let at: (i32, i32, i32) = (x, y, z)
+    let b = s.room(at, l.templates[template].size)
+    // The ground makes room for them, so more chunks than they are in know of them.
+    let wide = Box { x0: b.x0 - 12, y0: b.y0 - 12, z0: b.z0 - 12, x1: b.x1 + 12, y1: b.y1 + 12, z1: b.z1 + 12 }
+    .Some(Start { which, cx, cz, box: wide, pieces: [Piece.new(0u8, b, 2u64)], doors: [], casts: [Cast { template, at, s, large: false, setup: 0u64 }], placed: [], seams: [] })
+}
