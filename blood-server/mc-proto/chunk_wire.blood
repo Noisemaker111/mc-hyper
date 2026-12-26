@@ -15,6 +15,7 @@ pub fn encode_chunk_data_packet(
     base_nbt: [u8],
     live: [mc_world.DiskBlockEntity],
     computed: [u8],
+    names: mc_world.ModBlocks,
 ) -> Vec<u8> {
     let hm_nbt = std.bytes.Bytes.with_capacity(768u64)
     nbt_start_root(mut hm_nbt)
@@ -39,7 +40,7 @@ pub fn encode_chunk_data_packet(
     let root = chunk_root(base_nbt)
     let light = std.bytes.Bytes.new()
     let stored: bool = encode_stored_light(root, -4, 24u64, mut light)
-    encode_block_entities(cells, mut root, live, mut out)
+    encode_block_entities(cells, mut root, live, names, mut out)
     if computed.len() > 0u64 {
         out.push_bytes(computed)
     } else {
@@ -49,13 +50,13 @@ pub fn encode_chunk_data_packet(
 }
 
 /// Convenience helper encoding an Overworld 24-section `mc_world.Chunk` into a 1.21.1 `ChunkData` payload.
-pub fn encode_chunk_from_world(chunk: mc_world.Chunk, base_nbt: [u8]) -> Vec<u8> {
+pub fn encode_chunk_from_world(chunk: mc_world.Chunk, base_nbt: [u8], names: mc_world.ModBlocks) -> Vec<u8> {
     let sections = chunk.encode_wire_data()
     let heights = chunk.heightmaps(mc_world.CHUNK_MIN_Y, mc_world.CHUNK_MAX_Y)
-    let cells = chunk.block_entity_cells()
+    let cells = chunk.block_entity_cells(names)
     let live: Vec<mc_world.DiskBlockEntity> = []
     let unlit: Vec<u8> = []
-    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heights, cells.view_of(), base_nbt, live.view_of(), unlit.view_of())
+    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heights, cells.view_of(), base_nbt, live.view_of(), unlit.view_of(), names)
 }
 
 /// Builds a complete Vanilla 1.21.1 `ChunkData` (`0x27`) payload for 16-section dimensions
@@ -69,6 +70,7 @@ pub fn encode_chunk_data_packet_16sec(
     base_nbt: [u8],
     live: [mc_world.DiskBlockEntity],
     computed: [u8],
+    names: mc_world.ModBlocks,
 ) -> Vec<u8> {
     let hm_nbt = std.bytes.Bytes.with_capacity(768u64)
     nbt_start_root(mut hm_nbt)
@@ -89,7 +91,7 @@ pub fn encode_chunk_data_packet_16sec(
     let root = chunk_root(base_nbt)
     let light = std.bytes.Bytes.new()
     let stored: bool = encode_stored_light(root, 0, 16u64, mut light)
-    encode_block_entities(cells, mut root, live, mut out)
+    encode_block_entities(cells, mut root, live, names, mut out)
     if computed.len() > 0u64 {
         out.push_bytes(computed)
     } else {
@@ -99,14 +101,14 @@ pub fn encode_chunk_data_packet_16sec(
 }
 
 /// Dimension-aware `ChunkData` (`0x27`) encoder (24 sections for Overworld, 16 sections for Nether/End).
-pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8, base_nbt: [u8]) -> Vec<u8> {
+pub fn encode_chunk_from_world_for_dim(chunk: mc_world.Chunk, dim: u8, base_nbt: [u8], names: mc_world.ModBlocks) -> Vec<u8> {
     if dim == DIM_OVERWORLD {
-        return encode_chunk_from_world(chunk, base_nbt)
+        return encode_chunk_from_world(chunk, base_nbt, names)
     }
     let sections = chunk.encode_wire_data_range(dim_start_section_idx(dim), dim_section_count(dim))
     let heights = chunk.heightmaps(dim_min_y(dim), dim_max_y(dim))
-    let cells = chunk.block_entity_cells()
+    let cells = chunk.block_entity_cells(names)
     let live: Vec<mc_world.DiskBlockEntity> = []
     let unlit: Vec<u8> = []
-    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heights, cells.view_of(), base_nbt, live.view_of(), unlit.view_of())
+    encode_chunk_data_packet_16sec(chunk.pos.x, chunk.pos.z, sections.view_of(), heights, cells.view_of(), base_nbt, live.view_of(), unlit.view_of(), names)
 }
