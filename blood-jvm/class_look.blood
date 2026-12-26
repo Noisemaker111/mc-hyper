@@ -1,0 +1,195 @@
+/// What the constants of a plugin's class say about it, for the Bukkit host's `OldCalls`: whether anything in it can be a
+/// call Paper rewrites. The host asks for every class a plugin loads, so the walk over the constants is the VM's.
+namespace jvm
+
+priv const LOOK_CLASS: str = "mchyper/OldCalls"
+
+/// The class has annotations.
+priv const LOOK_NOTES: i32 = 1i32
+/// It has one of the texts asked about, or calls `LambdaMetafactory` or `ConstantBootstraps` itself.
+priv const LOOK_OLD: i32 = 2i32
+/// It has a method type that starts with a Material.
+priv const LOOK_MATERIAL: i32 = 4i32
+
+/// `OldCalls.look(byte[] code, long[] names, byte[] texts)`: null when the constants do not read as a class's. Else the
+/// `LOOK_` flags, then four numbers for each thing the host has to judge, a kind and where its texts are in `code`:
+/// 1 a Bukkit type, 2 a Bukkit field (owner, name), 3 a method of Bukkit's or of a name in `names` (owner, name,
+/// descriptor), 4 what may be an enum constant's name, 5 a Bukkit superclass. `names` has a bit for the low twelve of
+/// each name's hash; `texts` are the texts asked about, a line each, one behind a `=` being a whole constant.
+/// @derived JVMS §4.4 the constant pool
+priv fn try_look_native(mut vm: Vm, owner: str, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> fails { JvmError } {
+    if owner != LOOK_CLASS || name != "look" || args.len() != 3u64 { return .None }
+    let heap = vm.state.heap
+    let .ByteArray { idx: ci } = heap.kinds.view_of()[jval_as_ref(args[0u64])?.to_u64() - 1u64] else { fail .NullPointer { pc: 0u64 } }
+    let .LongArray { idx: ni } = heap.kinds.view_of()[jval_as_ref(args[1u64])?.to_u64() - 1u64] else { fail .NullPointer { pc: 0u64 } }
+    let .ByteArray { idx: ti } = heap.kinds.view_of()[jval_as_ref(args[2u64])?.to_u64() - 1u64] else { fail .NullPointer { pc: 0u64 } }
+    let seen = look_at_class(heap.byte_arrays.view_of()[ci.to_u64()].view_of(), heap.long_arrays.view_of()[ni.to_u64()].view_of(), heap.byte_arrays.view_of()[ti.to_u64()].view_of())
+    let .Some(out) = seen else { return .Some(.Some(jval_null())) }
+    .Some(.Some(.Ref { id: vm.state.heap.alloc_int_array(move out) }))
+}
+
+/// @derived JVMS §4.4
+@inline(always)
+priv fn look_short(code: [i8], at: u64) -> u64 { (look_byte(code, at) << 8u64) | look_byte(code, at + 1u64) }
+
+/// @derived none
+@inline(always)
+priv fn look_byte(code: [i8], at: u64) -> u64 { (std.i32.cast_unsigned(code[at].to_i32()) & 255u32).to_u64() }
+
+/// Whether `want` is at `at`.
+/// @derived java/lang/String.startsWith
+priv fn look_has(code: [i8], at: u64, end: u64, want: [i8]) -> bool {
+    if at + want.len() > end { return false }
+    for i in 0u64..want.len() { if code[at + i] != want[i] { return false } }
+    true
+}
+
+/// @derived none
+priv fn look_has_text(code: [i8], at: u64, end: u64, want: str) -> bool {
+    if at + want.len() > end { return false }
+    for i in 0u64..want.len() { if look_byte(code, at + i) != want.byte(i).to_u64() { return false } }
+    true
+}
+
+/// Whether one of the lines of `texts` is in the text from `from` to `end`.
+/// @derived java/lang/String.contains
+priv fn look_asked(code: [i8], from: u64, end: u64, texts: [i8]) -> bool {
+    let at = 0u64
+    while at < texts.len() {
+        let stop = at
+        while stop < texts.len() && texts[stop] != 10i8 { stop += 1u64 }
+        if texts[at] == 61i8 {
+            if end - from == stop - at - 1u64 && look_has(code, from, end, texts[at + 1u64..stop]) { return true }
+        } else {
+            for k in from..end { if code[k] == texts[at] && look_has(code, k, end, texts[at..stop]) { return true } }
+        }
+        at = stop + 1u64
+    }
+    false
+}
+
+/// @derived JVMS §4.4
+@overflow(wrap)
+priv fn look_at_class(code: [i8], names: [i64], texts: [i8]) -> Option<Vec<i32>> {
+    if code.len() < 24u64 || names.len() != 64u64 { return .None }
+    let count = look_short(code, 8u64)
+    let at: Vec<u64> = Vec.filled(count + 1u64, 0u64)
+    // Per constant: 1 Bukkit's or Spigot's, 2 a name asked about, 4 a class whose plain calls are rewritten.
+    let marks: Vec<u8> = Vec.filled(count + 1u64, 0u8)
+    let out: Vec<i32> = [0i32]
+    let flags = 0i32
+    let types = false
+    let p: u64 = 10u64
+    let i: u64 = 1u64
+    while i < count {
+        if p + 3u64 > code.len() { return .None }
+        at[i] = p
+        let tag = code[p]
+        if tag == 1i8 {
+            let from = p + 3u64
+            let end = from + look_short(code, p + 1u64)
+            if end > code.len() { return .None }
+            let h: u32 = 0u32
+            let mark = 0u8
+            for k in from..end {
+                let c = code[k]
+                h = h * 31u32 + std.i32.cast_unsigned(c.to_i32())
+                // org/bukkit/, org/spigotmc/
+                if c == 47i8 && k >= from + 3u64 && k + 1u64 < end && code[k - 1u64] == 103i8 && code[k - 2u64] == 114i8 && code[k - 3u64] == 111i8 && (code[k + 1u64] == 98i8 || code[k + 1u64] == 115i8) { mark = 1u8 }
+            }
+            if (std.i64.cast_unsigned(names[(h.to_u64() >> 6u64) & 63u64]) >> (h.to_u64() & 63u64)) & 1u64 != 0u64 { mark |= 2u8 }
+            if mark & 1u8 != 0u8 {
+                if look_asked(code, from, end, texts) { return .Some([LOOK_OLD]) }
+                if look_has_text(code, from, end, "(Lorg/bukkit/Material;)") { flags |= LOOK_MATERIAL }
+                if look_has_text(code, from, end, "Lorg/bukkit/") {
+                    types = true
+                    look_put(mut out, 1i32, p, 0u64, 0u64)
+                }
+            } else if mark & 2u8 != 0u8 && look_asked(code, from, end, texts) {
+                return .Some([LOOK_OLD])
+            } else if look_has_text(code, from, end, "java/lang/invoke/") && (end - from == 34u64 && look_has_text(code, from + 17u64, end, "LambdaMetafactory") || look_has_text(code, from + 17u64, end, "ConstantBootstraps")) {
+                mark |= 4u8
+            } else if look_has_text(code, from, end, "Runtime") && look_has_text(code, end - std.num.min(end - from, 11u64), end, "Annotations") || look_has_text(code, from, end, "AnnotationDefault") {
+                flags |= LOOK_NOTES
+            }
+            marks[i] = mark
+            p = end
+        } else {
+            p += match tag {
+                3i8 | 4i8 | 9i8 | 10i8 | 11i8 | 12i8 | 17i8 | 18i8 => 5u64
+                5i8 | 6i8 => 9u64
+                7i8 | 8i8 | 16i8 | 19i8 | 20i8 => 3u64
+                15i8 => 4u64
+                _ => return .None
+            }
+            if tag == 5i8 || tag == 6i8 { i += 1u64 }
+        }
+        i += 1u64
+    }
+    if p + 6u64 > code.len() { return .None }
+    let upper = look_short(code, p + 4u64)
+    if upper >= count { return .None }
+    if upper != 0u64 {
+        let named = look_text(code, at.view_of(), upper, 1u64)?
+        if marks.view_of()[named] & 1u8 != 0u8 { look_put(mut out, 5i32, at.view_of()[named], 0u64, 0u64) }
+    }
+    for k in 1u64..count {
+        let from = at.view_of()[k]
+        if from == 0u64 { continue }
+        let tag = code[from]
+        if tag == 1i8 {
+            if types && flags & LOOK_NOTES != 0i32 && look_constant(code, from) { look_put(mut out, 4i32, from, 0u64, 0u64) }
+            continue
+        }
+        if tag != 9i8 && tag != 10i8 && tag != 11i8 { continue }
+        let class = look_short(code, from + 1u64)
+        let pair = look_short(code, from + 3u64)
+        if class >= count || pair >= count || at.view_of()[class] == 0u64 || at.view_of()[pair] == 0u64 { return .None }
+        let owner = look_text(code, at.view_of(), class, 1u64)?
+        let named = look_text(code, at.view_of(), pair, 1u64)?
+        let typed = look_text(code, at.view_of(), pair, 3u64)?
+        let ours = marks.view_of()[owner] & 1u8 != 0u8
+        if tag == 9i8 {
+            if ours { look_put(mut out, 2i32, at.view_of()[owner], at.view_of()[named], 0u64) }
+            continue
+        }
+        if ours || marks.view_of()[named] & 2u8 != 0u8 { look_put(mut out, 3i32, at.view_of()[owner], at.view_of()[named], at.view_of()[typed]) }
+        // Every lambda names these as its bootstrap, which stays; a plain call of one does not.
+        if marks.view_of()[owner] & 4u8 != 0u8 {
+            for q in p..code.len() - 2u64 {
+                if code[q] == -72i8 && look_short(code, q + 1u64) == k { return .Some([LOOK_OLD]) }
+            }
+        }
+    }
+    out[0u64] = flags
+    .Some(move out)
+}
+
+/// The text constant that constant `index` names `off` bytes in.
+/// @derived JVMS §4.4
+priv fn look_text(code: [i8], at: [u64], index: u64, off: u64) -> Option<u64> {
+    let from = at[index]
+    if from == 0u64 || from + off + 2u64 > code.len() { return .None }
+    let named = look_short(code, from + off)
+    if named == 0u64 || named + 1u64 >= at.len() || at[named] == 0u64 || code[at[named]] != 1i8 { return .None }
+    .Some(named)
+}
+
+/// @derived none
+priv fn look_put(mut out: Vec<i32>, kind: i32, a: u64, b: u64, c: u64) {
+    out.push(kind)
+    out.push(a.to_u32().to_i32())
+    out.push(b.to_u32().to_i32())
+    out.push(c.to_u32().to_i32())
+}
+
+/// Whether the text at `at` reads as an enum constant's name.
+/// @derived JLS §8.9.1
+priv fn look_constant(code: [i8], at: u64) -> bool {
+    let end = at + 3u64 + look_short(code, at + 1u64)
+    for k in at + 3u64..end {
+        let c = code[k]
+        if !(c >= 65i8 && c <= 90i8 || c == 95i8 || c >= 48i8 && c <= 57i8) { return false }
+    }
+    end > at + 3u64
+}

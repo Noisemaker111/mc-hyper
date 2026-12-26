@@ -17,11 +17,14 @@ import org.bukkit.craftbukkit.util.Commodore;
  * come out meaning what they did. A class this is not sure of goes through Paper's own code.
  */
 final class OldCalls {
-    private static final String OLD_CRAFTBUKKIT = "org/bukkit/craftbukkit/v1_21_R1/";
-    private static final String[] MOVED = {
-        OLD_CRAFTBUKKIT, "org/bukkit/entity/TextDisplay$TextAligment", "org/spigotmc/event/entity/EntityMountEvent",
-        "org/spigotmc/event/entity/EntityDismountEvent", "org/bukkit/util/Consumer",
-    };
+    /** Texts that only a class to change has; the last is a whole one. */
+    private static final byte[] TEXTS = """
+        org/bukkit/craftbukkit/v1_21_R1/
+        org/bukkit/entity/TextDisplay$TextAligment
+        org/spigotmc/event/entity/EntityMountEvent
+        org/spigotmc/event/entity/EntityDismountEvent
+        org/bukkit/util/Consumer
+        =com.mysql.jdbc.Driver""".getBytes(StandardCharsets.ISO_8859_1);
     /** Members the rewrite changes by name; `*`: whoever owns them. */
     private static final Map<String, Set<String>> CHANGED = Map.ofEntries(
         Map.entry("forName", Set.of("java/lang/Class")), Map.entry("getField", Set.of("java/lang/Class")),
@@ -54,10 +57,8 @@ final class OldCalls {
     /** Descriptors and names of the methods Paper sends elsewhere, and the owners it makes interfaces of. */
     private final Set<String> rerouted = new HashSet<>();
     private final Set<String> interfaces;
-    /** Hashes of the method names worth a look: a bit for each of their low 12 bits. */
+    /** Hashes of the names worth a look: a bit for each of their low 12 bits. */
     private final long[] names = new long[64];
-    private final int metafactory = "java/lang/invoke/LambdaMetafactory".hashCode(), bootstraps = "java/lang/invoke/ConstantBootstraps".hashCode();
-    private final int driver = "com.mysql.jdbc.Driver".hashCode();
 
     @SuppressWarnings("unchecked")
     OldCalls(Commodore commodore) throws ReflectiveOperationException {
@@ -76,6 +77,7 @@ final class OldCalls {
         owners.setAccessible(true);
         interfaces = Set.copyOf(((Map<String, String>) owners.get(null)).keySet());
         CHANGED.keySet().forEach(this::note);
+        note("com.mysql.jdbc.Driver");
     }
 
     private void note(String name) {
@@ -83,95 +85,58 @@ final class OldCalls {
         names[(hash >>> 6) & 63] |= 1L << (hash & 63);
     }
 
-    private static int u2(byte[] b, int at) { return (b[at] & 255) << 8 | b[at + 1] & 255; }
+    /**
+     * What there is to judge in a class (blood-jvm/class_look.blood): null when its constants do not read as a class's,
+     * else flags (1 annotations, 2 one of {@code texts} or a plain call of a lambda's bootstrap, 4 a method type that
+     * starts with a Material), then a kind and the places of three texts for each: 1 a Bukkit type, 2 a Bukkit field,
+     * 3 a method, 4 what may be an enum constant's name, 5 a Bukkit superclass.
+     */
+    private static native int[] look(byte[] code, long[] names, byte[] texts);
 
-    /** The text of constant {@code index}; enough for names of ASCII, and no other is looked for. */
-    private static String text(byte[] b, int[] at, int index) {
-        return new String(b, at[index] + 3, u2(b, at[index] + 1), StandardCharsets.ISO_8859_1);
+    /** The text constant at {@code at}; enough for names of ASCII, and no other is looked for. */
+    private static String text(byte[] b, int at) {
+        return new String(b, at + 3, (b[at + 1] & 255) << 8 | b[at + 2] & 255, StandardCharsets.ISO_8859_1);
     }
 
     /** Whether Paper's rewrite leaves this class of a plugin for {@code version} as it is. */
     boolean none(byte[] b, ApiVersion version) {
-        if (!version.isNewerThanOrSameAs(ApiVersion.FLATTENING) || b.length < 24 || u2(b, 6) > 65) return false;
-        int count = u2(b, 8), p = 10;
-        int[] at = new int[count], hash = new int[count];
-        boolean[] bukkit = new boolean[count];
-        boolean notes = false, renamed = false, ofMaterial = false;
-        for (int i = 1; i < count; i++) {
-            at[i] = p;
-            switch (b[p]) {
+        if (!version.isNewerThanOrSameAs(ApiVersion.FLATTENING) || b.length < 24 || ((b[6] & 255) << 8 | b[7] & 255) > 65) return false;
+        int[] seen = look(b, names, TEXTS);
+        if (seen == null || (seen[0] & 2) != 0) return false;
+        boolean notes = (seen[0] & 1) != 0, ofMaterial = (seen[0] & 4) != 0, renamed = false;
+        for (int i = 1; i < seen.length; i += 4) {
+            switch (seen[i]) {
                 case 1 -> {
-                    int end = p + 3 + u2(b, p + 1), h = 0;
-                    boolean ours = false;
-                    for (int k = p + 3; k < end; k++) {
-                        int c = b[k];
-                        h = 31 * h + c;
-                        // org/bukkit/, org/spigotmc/
-                        if (c == '/' && k >= p + 6 && b[k - 1] == 'g' && b[k - 2] == 'r' && b[k - 3] == 'o' && k + 1 < end && (b[k + 1] == 'b' || b[k + 1] == 's')) ours = true;
+                    if (notes && !renamed) {
+                        String type = text(b, seen[i + 1]);
+                        renamed = RENAMED.contains(type.substring(1, type.length() - 1));
                     }
-                    hash[i] = h;
-                    if (h == driver) return false;
-                    if (ours) {
-                        bukkit[i] = true;
-                        String text = text(b, at, i);
-                        for (String moved : MOVED) if (text.contains(moved)) return false;
-                        if (text.startsWith("(Lorg/bukkit/Material;)")) ofMaterial = true;
-                        if (text.startsWith("Lorg/bukkit/") && RENAMED.contains(text.substring(1, text.length() - 1))) renamed = true;
-                    } else if (end - p > 14 && (b[p + 3] == 'R' && b[p + 4] == 'u' && b[p + 5] == 'n' && b[p + 6] == 't' || b[p + 3] == 'A' && b[p + 4] == 'n' && b[p + 5] == 'n')) {
-                        notes |= text(b, at, i).contains("Annotation");
-                    }
-                    p = end;
                 }
-                case 3, 4, 9, 10, 11, 12, 17, 18 -> p += 5;
-                case 5, 6 -> { p += 9; i++; }
-                case 7, 8, 16, 19, 20 -> p += 3;
-                case 15 -> p += 4;
-                default -> { return false; }
+                case 2 -> {
+                    if (renames(version, text(b, seen[i + 1]), text(b, seen[i + 2]))) return false;
+                }
+                case 3 -> {
+                    String owner = text(b, seen[i + 1]);
+                    if (interfaces.contains(owner)) return false;
+                    String name = text(b, seen[i + 2]);
+                    Set<String> owners = CHANGED.get(name);
+                    if (owners != null && (owners.contains("*") || owners.contains(owner))) return false;
+                    if (ofMaterial && (name.equals("values") || name.equals("ordinal"))) return false;
+                    if (rerouted.contains(text(b, seen[i + 3]).concat(name))) return false;
+                }
+                case 4 -> {
+                    // An annotation may name a constant that has another name now.
+                    if (renamed) {
+                        String name = text(b, seen[i + 1]);
+                        for (String owner : RENAMED) if (renames(version, owner, name)) return false;
+                    }
+                }
+                default -> {
+                    if (interfaces.contains(text(b, seen[i + 1]))) return false;
+                }
             }
-        }
-        int upper = u2(b, p + 4);
-        if (upper != 0 && bukkit[u2(b, at[upper] + 1)] && interfaces.contains(text(b, at, u2(b, at[upper] + 1)))) return false;
-        for (int i = 1; i < count; i++) {
-            int kind = at[i] == 0 ? 0 : b[at[i]];
-            if (kind == 5 || kind == 6) { i++; continue; }
-            // An annotation may name a constant that has another name now.
-            if (kind == 1 && notes && renamed && constant(b, at[i])) {
-                String name = text(b, at, i);
-                for (String owner : RENAMED) if (renames(version, owner, name)) return false;
-            }
-            if (kind < 9 || kind > 11) continue;
-            int owner = u2(b, at[u2(b, at[i] + 1)] + 1), member = at[u2(b, at[i] + 3)], name = u2(b, member + 1);
-            if (kind == 9) {
-                if (bukkit[owner] && renames(version, text(b, at, owner), text(b, at, name))) return false;
-                continue;
-            }
-            if (bukkit[owner] && interfaces.contains(text(b, at, owner))) return false;
-            int h = hash[name];
-            if ((names[(h >>> 6) & 63] >>> (h & 63) & 1) != 0) {
-                String said = text(b, at, name);
-                Set<String> owners = CHANGED.get(said);
-                if (owners != null && (owners.contains("*") || owners.contains(text(b, at, owner)))) return false;
-                if (ofMaterial && (said.equals("values") || said.equals("ordinal"))) return false;
-                if (rerouted.contains(text(b, at, u2(b, member + 3)) + said)) return false;
-            }
-            // Every lambda names these as its bootstrap, which stays; a plain call of one does not.
-            if ((hash[owner] == metafactory || hash[owner] == bootstraps) && calls(b, p, i)) return false;
         }
         return true;
-    }
-
-    /** Whether the text at {@code at} reads as an enum constant's name. */
-    private static boolean constant(byte[] b, int at) {
-        int end = at + 3 + u2(b, at + 1);
-        for (int k = at + 3; k < end; k++) if (!(b[k] >= 'A' && b[k] <= 'Z' || b[k] == '_' || b[k] >= '0' && b[k] <= '9')) return false;
-        return end > at + 3;
-    }
-
-    /** Whether the bytes of an {@code invokestatic} of constant {@code index} are anywhere behind the constants. */
-    private static boolean calls(byte[] b, int from, int index) {
-        byte high = (byte) (index >> 8), low = (byte) index;
-        for (int k = from; k + 2 < b.length; k++) if (b[k] == (byte) 184 && b[k + 1] == high && b[k + 2] == low) return true;
-        return false;
     }
 
     private boolean renames(ApiVersion version, String owner, String name) {
