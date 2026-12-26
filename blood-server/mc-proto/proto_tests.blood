@@ -74,6 +74,12 @@ priv fn drive_client_to_play(
     process_conn_rx(mut slots[slot_idx].conn, cfg, shared, online0, mut host, mut actions)
     assert slots[slot_idx].conn.phase == ConnPhase.Play
     dispatch_client_actions(mut slots, slot_idx, actions.view_of(), mut host)
+
+    // 6. A batch a tick, each answered as a client does, until all its chunks are there
+    while !slots[slot_idx].conn.pending_chunk_queue.is_empty() {
+        step_chunk_batches(mut slots, mut host)
+        batch_taken(mut slots[slot_idx].conn, 25.0f32)
+    }
 }
 
 priv fn count_frames(frames: [DecodedFrame], id: i32) -> u64 {
@@ -191,7 +197,7 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
         conn: new_conn_state(2u64, 2, host.spawn_x, host.spawn_y, host.spawn_z),
     })
 
-    // 1. Alice joins Play -> receives all 25 chunks
+    // 1. Alice joins Play -> receives every chunk in view: seven by seven without the corners
     flat_surroundings(mut host)
     drive_client_to_play(mut slots, 0u64, "Alice", 1u8, cfg, shared, mut host)
     let alice_join = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
@@ -201,7 +207,7 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
             alice_chunks += 1u64
         }
     }
-    assert alice_chunks == 25u64
+    assert alice_chunks == 45u64
 
     // 2. Bob joins Play -> Alice receives PlayerInfoUpdate + AddEntity(2), Bob receives AddEntity(1)
     drive_client_to_play(mut slots, 1u64, "Bob", 2u8, cfg, shared, mut host)
@@ -217,7 +223,7 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
     let bob_chunks: u64 = 0u64
     bob_chunks += count_frames(bob_join, S2C_CHUNK_DATA)
     saw_alice_spawn = count_frames(bob_join, S2C_ADD_ENTITY) > 0u64
-    assert bob_chunks == 25u64 && saw_alice_spawn
+    assert bob_chunks == 45u64 && saw_alice_spawn
 
     // 3. Alice moves 2 blocks -> 20 TPS tick runs mc_tick SIMD trackXZ -> Bob receives MoveEntityPosRot
     let mv = std.bytes.Bytes.new()
