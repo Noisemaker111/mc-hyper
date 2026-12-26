@@ -6,7 +6,7 @@
 namespace mc_proto
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.onPlace
-priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, old: u16, moved: bool) {
+priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, old: u32, moved: bool) {
     let kind: u16 = update_kind(state)
     if composter_level(state) == 7 { tick_later(mut host, pos, state, 20i64, 0i8) }
     if is_any_rail(state) {
@@ -35,7 +35,7 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, old: 
         update_far_wires(mut host, pos, state)
     } else if kind == ACTS_OBSERVER {
         if is_on(state, "powered") && !waits_for_tick(host, pos, state) {
-            let dark: u16 = with_flag(state, "powered", false)
+            let dark: u32 = with_flag(state, "powered", false)
             let _ = put_state(mut host, pos, dark, SET_CLIENTS | SET_KNOWN_SHAPE)
             update_in_front(mut host, pos, dark)
         }
@@ -49,7 +49,7 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, old: 
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.onRemove
-priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, new: u16, moved: bool) {
+priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, new: u32, moved: bool) {
     let kind: u16 = update_kind(state)
     let gone: bool = !same_kind(state, new)
     // A container that went no longer fills a comparator.
@@ -66,7 +66,7 @@ priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, new:
         finish_piece(mut host, pos)
     } else if kind == ACTS_PISTON_HEAD {
         let base: mc_world.BlockPos = step(pos, opposite(facing_of(state)))
-        let there: u16 = get_block_or_air(host, base)
+        let there: u32 = get_block_or_air(host, base)
         if fits_base(state, there) { break_block(mut host, base, there, true) }
     } else if moved {
         return
@@ -91,7 +91,7 @@ priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, new:
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.handleNeighborChanged
-priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, block: u16, from: mc_world.BlockPos) {
+priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, block: u32, from: mc_world.BlockPos) {
     let kind: u16 = update_kind(state)
     if is_any_rail(state) && rail_falls(host, pos, state) {
         drop_resources(mut host, pos, state)
@@ -164,7 +164,7 @@ priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16
     } else if kind == ACTS_BULB {
         let on: bool = has_signal(host, pos)
         if on == is_on(state, "powered") { return }
-        let next: u16 = state
+        let next: u32 = state
         if on {
             let lit: bool = !is_on(state, "lit")
             next = with_flag(state, "lit", lit)
@@ -188,7 +188,7 @@ priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u16
 /// The tick a block asked for. Dispensers need the players at hand and are not here.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
-priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let kind: u16 = update_kind(state)
     if kind == ACTS_REPEATER {
         if diode_sides(host, pos, state) > 0 { return }
@@ -245,20 +245,20 @@ priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
 /// How far a block is from a log, as the leaves beside it count: 0 for a log, 7 for what is neither.
 ///
 /// @derived net/minecraft/world/level/block/LeavesBlock.getDistanceAt
-priv fn log_distance(state: u16) -> i32 {
+priv fn log_distance(state: u32) -> i32 {
     if update_kind(state) == ACTS_LEAVES { return leaf_distance(state) }
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+    let name: str = mc_world.state_name(state)
     if name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("crimson_stem") || name.ends_with("warped_stem") || name.ends_with("_hyphae") { 0 } else { 7 }
 }
 
 /// @derived net/minecraft/world/level/block/LeavesBlock.DISTANCE
-priv fn leaf_distance(state: u16) -> i32 { shape_prop(state, "distance").byte(0u64).to_i32() - 48 }
+priv fn leaf_distance(state: u32) -> i32 { shape_prop(state, "distance").byte(0u64).to_i32() - 48 }
 
 /// Leaves take their distance from the nearest log around them. One beside ground that is not
 /// loaded keeps what it has.
 ///
 /// @derived net/minecraft/world/level/block/LeavesBlock.tick
-priv fn measure_leaves(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn measure_leaves(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let near: i32 = 7
     for way in DOWN..(EAST + 1u64) {
         let .Ok(beside) = try host.get_block(step(pos, way)) else { return }
@@ -270,19 +270,19 @@ priv fn measure_leaves(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) 
 /// Still water, or bubbles already in it.
 ///
 /// @derived net/minecraft/world/level/block/BubbleColumnBlock.canExistIn
-priv fn takes_bubbles(state: u16) -> bool { state == mc_world.WATER_STATE || update_kind(state) == ACTS_BUBBLES }
+priv fn takes_bubbles(state: u32) -> bool { state == mc_world.WATER_STATE || update_kind(state) == ACTS_BUBBLES }
 
 /// The water from `pos` up bubbles as `below` makes it: down over magma, up over soul sand, not at
 /// all over anything else.
 ///
 /// @derived net/minecraft/world/level/block/BubbleColumnBlock.updateColumn
-priv fn raise_bubbles(mut host: WorldHost, pos: mc_world.BlockPos, below: u16) {
+priv fn raise_bubbles(mut host: WorldHost, pos: mc_world.BlockPos, below: u32) {
     if !takes_bubbles(get_block_or_air(host, pos)) { return }
     let kind: u16 = update_kind(below)
-    let column: u16 = if kind == ACTS_BUBBLES {
+    let column: u32 = if kind == ACTS_BUBBLES {
         below
     } else if kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND {
-        with_flag(worldgen.block_default_state_1211("minecraft:bubble_column") ?? mc_world.WATER_STATE, "drag", kind == ACTS_MAGMA)
+        with_flag(mc_world.block_default_state("minecraft:bubble_column") ?? mc_world.WATER_STATE, "drag", kind == ACTS_MAGMA)
     } else {
         mc_world.WATER_STATE
     }
@@ -300,7 +300,7 @@ priv fn raise_bubbles(mut host: WorldHost, pos: mc_world.BlockPos, below: u16) {
 /// walks a hash set of the seven cells, so their order comes from their hashes.
 ///
 /// @derived net/minecraft/world/level/block/RedStoneWireBlock.updatePowerStrength
-priv fn update_wire(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn update_wire(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let power: i32 = wire_target(host, pos)
     if power == mc_world.redstone_wire_power(state).to_i32() { return }
     if get_block_or_air(host, pos) == state {
@@ -323,7 +323,7 @@ priv fn hash_bucket(pos: mc_world.BlockPos) -> i64 {
 }
 
 /// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateNeighborsOfNeighboringWires
-priv fn update_far_wires(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn update_far_wires(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     for side in LEVEL_ORDER { wake_wire(mut host, step(pos, side), state) }
     for side in LEVEL_ORDER {
         let at: mc_world.BlockPos = step(pos, side)
@@ -332,7 +332,7 @@ priv fn update_far_wires(mut host: WorldHost, pos: mc_world.BlockPos, state: u16
 }
 
 /// @derived net/minecraft/world/level/block/RedStoneWireBlock.checkCornerChangeAt
-priv fn wake_wire(mut host: WorldHost, pos: mc_world.BlockPos, wire: u16) {
+priv fn wake_wire(mut host: WorldHost, pos: mc_world.BlockPos, wire: u32) {
     if update_kind(get_block_or_air(host, pos)) != ACTS_WIRE { return }
     update_neighbors_at(mut host, pos, wire, NO_SIDE)
     for way in DOWN..(EAST + 1u64) { update_neighbors_at(mut host, step(pos, way), wire, NO_SIDE) }
@@ -341,7 +341,7 @@ priv fn wake_wire(mut host: WorldHost, pos: mc_world.BlockPos, wire: u16) {
 // ---- torches, levers, buttons ----
 
 /// @derived net/minecraft/world/level/block/RedstoneWallTorchBlock.hasNeighborSignal
-priv fn torch_is_powered(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+priv fn torch_is_powered(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
     let way: u64 = if update_kind(state) == ACTS_WALL_TORCH { opposite(facing_of(state)) } else { DOWN }
     signal_from(host, step(pos, way), way, true) > 0
 }
@@ -349,7 +349,7 @@ priv fn torch_is_powered(host: WorldHost, pos: mc_world.BlockPos, state: u16) ->
 /// A torch that goes out eight times in three seconds burns out for eight.
 ///
 /// @derived net/minecraft/world/level/block/RedstoneTorchBlock.tick
-priv fn torch_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn torch_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let powered: bool = torch_is_powered(host, pos, state)
     let dim: u8 = host.tick_sched.dim
     let now: i64 = host.world_age
@@ -374,7 +374,7 @@ priv fn torch_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
 /// Wakes what is around a lever or button and around the block it is stuck to.
 ///
 /// @derived net/minecraft/world/level/block/LeverBlock.updateNeighbours
-pub fn update_stuck(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn update_stuck(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     update_neighbors_at(mut host, pos, state, NO_SIDE)
     update_neighbors_at(mut host, step(pos, opposite(stuck_way(state))), state, NO_SIDE)
 }
@@ -382,7 +382,7 @@ pub fn update_stuck(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
 /// Doors, trapdoors and gates follow their signal, with their sound when that moves them.
 ///
 /// @derived net/minecraft/world/level/block/DoorBlock.neighborChanged
-priv fn swing(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, on: bool) {
+priv fn swing(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, on: bool) {
     if on == is_on(state, "powered") { return }
     if on != is_on(state, "open") && click_sounds(state) is .Some((opens, shuts)) {
         let pitch: f32 = note_roll(mut host) * 0.1f32 + 0.9f32
@@ -392,7 +392,7 @@ priv fn swing(mut host: WorldHost, pos: mc_world.BlockPos, state: u16, on: bool)
 }
 
 /// @derived net/minecraft/world/level/block/NoteBlock.triggerEvent
-pub fn play_note(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn play_note(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let name: str = shape_prop(state, "instrument")
     let on_top: bool = name == "zombie" || name == "skeleton" || name == "creeper" || name == "dragon" || name == "wither_skeleton" || name == "piglin" || name == "custom_head"
     if name == "custom_head" || !on_top && !mc_world.is_air_state(get_block_or_air(host, step(pos, UP))) { return }
@@ -408,7 +408,7 @@ pub fn play_note(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
 /// Wakes the block a diode or observer points its signal at, and what is around that.
 ///
 /// @derived net/minecraft/world/level/block/DiodeBlock.updateNeighborsInFront
-priv fn update_in_front(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn update_in_front(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let facing: u64 = facing_of(state)
     let front: mc_world.BlockPos = step(pos, opposite(facing))
     update_neighbor(mut host, front, state, pos)
@@ -416,18 +416,18 @@ priv fn update_in_front(mut host: WorldHost, pos: mc_world.BlockPos, state: u16)
 }
 
 /// @derived net/minecraft/world/level/block/RepeaterBlock.getDelay
-priv fn repeater_delay(state: u16) -> i64 { number_prop(state, "delay").to_i64() * 2i64 }
+priv fn repeater_delay(state: u32) -> i64 { number_prop(state, "delay").to_i64() * 2i64 }
 
 /// @derived net/minecraft/world/level/block/DiodeBlock.shouldPrioritize
-priv fn feeds_diode(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> bool {
+priv fn feeds_diode(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
     let out: u64 = opposite(facing_of(state))
-    let next: u16 = get_block_or_air(host, step(pos, out))
+    let next: u32 = get_block_or_air(host, step(pos, out))
     let kind: u16 = update_kind(next)
     (kind == ACTS_REPEATER || kind == ACTS_COMPARATOR) && facing_of(next) != out
 }
 
 /// @derived net/minecraft/world/level/block/DiodeBlock.checkTickOnNeighbor
-priv fn check_diode(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+priv fn check_diode(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     if update_kind(state) == ACTS_COMPARATOR {
         if ticks_now(host, pos, state) { return }
         let (out, on) = comparator_reads(host, pos, state)
@@ -445,7 +445,7 @@ priv fn check_diode(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
 /// A diode just put down by hand asks at once whether it is on.
 ///
 /// @derived net/minecraft/world/level/block/DiodeBlock.setPlacedBy
-pub fn placed_by_hand(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn placed_by_hand(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let kind: u16 = update_kind(state)
     if kind == ACTS_PISTON {
         check_piston(mut host, pos, state)
@@ -501,7 +501,7 @@ priv fn crafter_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 /// What a comparator reads off a block that gives it something to read.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getAnalogOutputSignal
-priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i32 {
+priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
     if update_kind(state) == ACTS_LECTERN { return lectern_signal(host, pos) }
     if block_entity_kind_for_state(state) is .Some(kind) {
         if kind == .Crafter { return crafter_signal(host, pos) }
@@ -514,7 +514,7 @@ priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i3
         }
         return if filled <= 0.0 { 0 } else { std.f64.floor(filled / slots.to_i64().to_f64() * 14.0).to_i32() + 1 }
     }
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+    let name: str = mc_world.state_name(state)
     match name {
         "minecraft:cake" => (7 - number_prop(state, "bites")) * 2,
         "minecraft:lava_cauldron" => 3,
@@ -528,16 +528,16 @@ priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> i3
 /// What a comparator would put out, and whether it would be lit.
 ///
 /// @derived net/minecraft/world/level/block/ComparatorBlock.calculateOutputSignal
-priv fn comparator_reads(host: WorldHost, pos: mc_world.BlockPos, state: u16) -> (i32, bool) {
+priv fn comparator_reads(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> (i32, bool) {
     let facing: u64 = facing_of(state)
     let back: i32 = diode_back(host, pos, state)
     let behind: mc_world.BlockPos = step(pos, facing)
-    let there: u16 = get_block_or_air(host, behind)
+    let there: u32 = get_block_or_air(host, behind)
     if read_by_comparators(host, there) {
         back = analog_signal(host, behind, there)
     } else if back < 15 && conducts(host, there) {
         let past: mc_world.BlockPos = step(behind, facing)
-        let beyond: u16 = get_block_or_air(host, past)
+        let beyond: u32 = get_block_or_air(host, past)
         if read_by_comparators(host, beyond) { back = analog_signal(host, past, beyond) }
     }
     if back == 0 { return (0, false) }
@@ -548,7 +548,7 @@ priv fn comparator_reads(host: WorldHost, pos: mc_world.BlockPos, state: u16) ->
 }
 
 /// @derived net/minecraft/world/level/block/ComparatorBlock.refreshOutputState
-pub fn refresh_comparator(mut host: WorldHost, pos: mc_world.BlockPos, state: u16) {
+pub fn refresh_comparator(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let (out, on) = comparator_reads(host, pos, state)
     let at: u64 = host.block_entities.ensure_at(pos, .Comparator)
     let was: i32 = host.block_entities.entries[at].signal
@@ -570,12 +570,12 @@ priv fn watch_containers(mut host: WorldHost) {
     for i in 0u64..host.block_entities.entries.len() {
         if host.block_entities.entries[i].kind != .Comparator || host.block_entities.entries[i].removed { continue }
         let pos: mc_world.BlockPos = host.block_entities.entries[i].pos
-        let state: u16 = get_block_or_air(host, pos)
+        let state: u32 = get_block_or_air(host, pos)
         if update_kind(state) != ACTS_COMPARATOR { continue }
         let behind: mc_world.BlockPos = step(pos, facing_of(state))
-        let near: u16 = get_block_or_air(host, behind)
+        let near: u32 = get_block_or_air(host, behind)
         let at: mc_world.BlockPos = if conducts(host, near) && !read_by_comparators(host, near) { step(behind, facing_of(state)) } else { behind }
-        let read: u16 = get_block_or_air(host, at)
+        let read: u32 = get_block_or_air(host, at)
         let now: i32 = if state_acts(host.books.pack.facts, read) & 3072u16 == 3072u16 { analog_signal(host, at, read) } else { -1 }
         let was: i32 = host.block_entities.entries[i].read
         host.block_entities.entries[i].read = now
@@ -588,7 +588,7 @@ priv fn watch_containers(mut host: WorldHost) {
 /// Whether power reaches a powered rail along its line, up to eight rails off.
 ///
 /// @derived net/minecraft/world/level/block/PoweredRailBlock.findPoweredRailSignal
-priv fn rail_is_fed(host: WorldHost, pos: mc_world.BlockPos, state: u16, forward: bool, far: i32) -> bool {
+priv fn rail_is_fed(host: WorldHost, pos: mc_world.BlockPos, state: u32, forward: bool, far: i32) -> bool {
     if far >= 8 { return false }
     let shape: str = shape_prop(state, "shape")
     let along_z: bool = shape == "north_south" || shape == "ascending_north" || shape == "ascending_south"
@@ -601,8 +601,8 @@ priv fn rail_is_fed(host: WorldHost, pos: mc_world.BlockPos, state: u16, forward
 }
 
 /// @derived net/minecraft/world/level/block/PoweredRailBlock.isSameRailWithPower
-priv fn rail_carries(host: WorldHost, pos: mc_world.BlockPos, like: u16, forward: bool, far: i32, along_z: bool) -> bool {
-    let state: u16 = get_block_or_air(host, pos)
+priv fn rail_carries(host: WorldHost, pos: mc_world.BlockPos, like: u32, forward: bool, far: i32, along_z: bool) -> bool {
+    let state: u32 = get_block_or_air(host, pos)
     if !same_kind(state, like) || !is_on(state, "powered") { return false }
     let shape: str = shape_prop(state, "shape")
     if (shape == "north_south" || shape == "ascending_north" || shape == "ascending_south") != along_z { return false }

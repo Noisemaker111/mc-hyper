@@ -126,8 +126,8 @@ priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
     let v: [f64; 3] = conn.speed
     for axis in 0u64..3u64 { if std.f64.abs(v[axis]) < 0.003 { v[axis] = 0.0 } }
     let feet: mc_world.BlockPos = falling_place(conn.x, conn.y, conn.z)
-    let inside: u16 = peek(host, conn.dimension, feet)
-    let under: u16 = peek(host, conn.dimension, falling_place(conn.x, conn.y - 0.500001, conn.z))
+    let inside: u32 = peek(host, conn.dimension, feet)
+    let under: u32 = peek(host, conn.dimension, falling_place(conn.x, conn.y - 0.500001, conn.z))
     let flies: bool = conn.flying || conn.game_mode == 3
     let depth: f64 = if fluid_of(inside).kind == 0u8 || flies { 0.0 } else { fluid_top(host, conn.dimension, feet, inside) - (conn.y - feet.y.to_f64()) }
     let wet: bool = depth > 0.0 && fluid_of(inside).kind == FLUID_WATER
@@ -145,7 +145,7 @@ priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
     // The move itself, and what the blocks leave of the speed.
     if conn.game_mode != 3 {
         let way: [f64; 3] = v
-        let web: str = worldgen.state_id_to_block_name_1211(inside)
+        let web: str = mc_world.state_name(inside)
         let caught: bool = !flies && (web == "minecraft:cobweb" || web == "minecraft:powder_snow" || web == "minecraft:sweet_berry_bush")
         if caught {
             v = [0.0; 3]
@@ -157,7 +157,7 @@ priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
             if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
             if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
             if got[1u64] != way[1u64] { v[1u64] = if conn.on_ground && !conn.sneaking { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
-            let sinks: f64 = if web == "minecraft:soul_sand" || !wet && drags(worldgen.state_id_to_block_name_1211(under)) { 0.4 } else { 1.0 }
+            let sinks: f64 = if web == "minecraft:soul_sand" || !wet && drags(mc_world.state_name(under)) { 0.4 } else { 1.0 }
             v[0u64] *= sinks
             v[2u64] *= sinks
         }
@@ -221,8 +221,8 @@ priv fn on_ladder(v: [f64; 3], sneaks: bool) -> [f64; 3] {
 ///
 /// @derived net/minecraft/world/level/block/SlimeBlock.bounceUp
 /// @derived net/minecraft/world/level/block/BedBlock.bounceUp
-priv fn springs(state: u16) -> f64 {
-    let name: str = worldgen.state_id_to_block_name_1211(state)
+priv fn springs(state: u32) -> f64 {
+    let name: str = mc_world.state_name(state)
     if name == "minecraft:slime_block" { 1.0 } else if name.ends_with("_bed") { 0.6600000262260437 } else { 0.0 }
 }
 

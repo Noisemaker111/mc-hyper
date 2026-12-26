@@ -80,7 +80,7 @@ pub fn Region.remove_chunk(mut r: Region, pos: ChunkPos) -> bool {
     true
 }
 
-pub fn Region.get_block(r: Region, pos: BlockPos) -> u16 fails { WorldError } {
+pub fn Region.get_block(r: Region, pos: BlockPos) -> u32 fails { WorldError } {
     let cp = pos.chunk_pos()
     if cp.region_pos() != r.pos {
         fail .ChunkNotFound
@@ -92,7 +92,7 @@ pub fn Region.get_block(r: Region, pos: BlockPos) -> u16 fails { WorldError } {
     r.chunks[idx.to_u64()].get_block(floor_mod_16(pos.x), pos.y, floor_mod_16(pos.z))?
 }
 
-pub fn Region.set_block(mut r: Region, pos: BlockPos, state_id: u16) -> u16 fails { WorldError } {
+pub fn Region.set_block(mut r: Region, pos: BlockPos, state_id: u32) -> u32 fails { WorldError } {
     let cp = pos.chunk_pos()
     if cp.region_pos() != r.pos {
         fail .ChunkNotFound
@@ -145,14 +145,15 @@ pub fn Region.total_non_air(r: Region) -> u64 {
 }
 
 /// Encodes `(sections_wire, heightmaps)` for a chunk stored in this region.
-pub fn Region.encode_chunk_wire(r: Region, pos: ChunkPos) -> Option<(Vec<u8>, Heightmaps)> {
-    r.encode_chunk_wire_for_dim(pos, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, SECTIONS_PER_CHUNK)
+pub fn Region.encode_chunk_wire(r: Region, pos: ChunkPos, global_bits: u8) -> Option<(Vec<u8>, Heightmaps)> {
+    r.encode_chunk_wire_for_dim(pos, global_bits, CHUNK_MIN_Y, CHUNK_MAX_Y, 0u64, SECTIONS_PER_CHUNK)
 }
 
 /// Encodes `(sections_wire, heightmaps)` for a chunk in any dimension.
 pub fn Region.encode_chunk_wire_for_dim(
     r: Region,
     pos: ChunkPos,
+    global_bits: u8,
     min_y: i32,
     max_y: i32,
     start_si: u64,
@@ -167,7 +168,7 @@ pub fn Region.encode_chunk_wire_for_dim(
     }
     let cidx: u64 = idx.to_u64()
     .Some((
-        r.chunks[cidx].encode_wire_data_range(start_si, section_count),
+        r.chunks[cidx].encode_wire_data_range(global_bits, start_si, section_count),
         r.chunks[cidx].heightmaps(min_y, max_y),
     ))
 }
@@ -184,12 +185,12 @@ pub fn Region.block_entity_cells(r: Region, pos: ChunkPos, names: ModBlocks) -> 
 /// A chunk's revision and every block of its sections from `from`, lowest first; none when it is not here.
 ///
 /// @derived net/minecraft/world/level/chunk/LevelChunk.getSections
-pub fn Region.chunk_states(r: Region, pos: ChunkPos, from: u64, count: u64) -> Option<(u64, Vec<u16>)> {
+pub fn Region.chunk_states(r: Region, pos: ChunkPos, from: u64, count: u64) -> Option<(u64, Vec<u32>)> {
     if pos.region_pos() != r.pos { return .None }
     let idx: i32 = r.slot_to_idx[pos.region_slot()]
     if idx < 0i32 { return .None }
     let at: u64 = idx.to_u64()
-    let out: Vec<u16> = Vec.filled<u16>(count * SECTION_VOLUME, AIR_STATE)
+    let out: Vec<u32> = Vec.filled<u32>(count * SECTION_VOLUME, AIR_STATE)
     for i in 0u64..count { r.chunks[at].sections[from + i].blocks.unpack_into(mut out.slice_mut(i * SECTION_VOLUME, (i + 1u64) * SECTION_VOLUME)) }
     .Some((r.chunks[at].revision, move out))
 }
@@ -197,7 +198,7 @@ pub fn Region.chunk_states(r: Region, pos: ChunkPos, from: u64, count: u64) -> O
 /// `chunk_states`, with no blocks when the chunk is still at the revision `known`.
 ///
 /// @derived net/minecraft/world/level/chunk/LevelChunk.getSections
-pub fn Region.chunk_states_since(r: Region, pos: ChunkPos, from: u64, count: u64, known: u64) -> Option<(u64, Vec<u16>)> {
+pub fn Region.chunk_states_since(r: Region, pos: ChunkPos, from: u64, count: u64, known: u64) -> Option<(u64, Vec<u32>)> {
     if pos.region_pos() != r.pos { return .None }
     let idx: i32 = r.slot_to_idx[pos.region_slot()]
     if idx < 0i32 { return .None }
@@ -208,7 +209,7 @@ pub fn Region.chunk_states_since(r: Region, pos: ChunkPos, from: u64, count: u64
 /// One section holding blocks, as the light engine reads it.
 pub struct LightSection {
     pub y: i32
-    pub states: Vec<u16>
+    pub states: Vec<u32>
 }
 
 /// Chunk `pos`'s sections from `low` up to `high` that hold any block; none when it is not in this region.
@@ -223,7 +224,7 @@ pub fn Region.light_sections(r: Region, pos: ChunkPos, low: i32, high: i32) -> V
     for si in 0u64..r.chunks[at].sections.len() {
         let y: i32 = r.chunks[at].sections[si].section_y.to_i32()
         if r.chunks[at].sections[si].non_air_count == 0u16 || y < low || y >= high { continue }
-        let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
+        let states: Vec<u32> = Vec.filled<u32>(SECTION_VOLUME, AIR_STATE)
         r.chunks[at].sections[si].blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
         out.push(LightSection { y, states })
     }
@@ -321,7 +322,7 @@ pub fn Region.encode_chunk_anvil_nbt_for_dim(
 @derive(Copy, Eq, Show)
 pub struct RandomTickSample {
     pub pos: BlockPos
-    pub state_id: u16
+    pub state_id: u32
 }
 
 /// Samples `speed` random blocks per non-empty section of chunk `pos` inside this region,
@@ -365,7 +366,7 @@ pub fn Region.sample_chunk_random_ticks_zero_alloc(
             rng ^= rng << 17u64
             let local_idx: u64 = rng & 4095u64
             drawn += 1u64
-            let st: u16 = r.chunks[cidx].sections[si].blocks.get(local_idx)
+            let st: u32 = r.chunks[cidx].sections[si].blocks.get(local_idx)
             if (is_random_tickable_state(st) || st.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT) && used < cap {
                 let lx: i32 = (local_idx & 15u64).to_i32()
                 let lz: i32 = ((local_idx >> 4u64) & 15u64).to_i32()
@@ -475,8 +476,8 @@ pub fn swap_blocks_ordered(
     if bucket_a.key == bucket_b.key {
         let res: Result<bool, WorldError> = Shared.with_mutex(bucket_a.handle) { mut r =>
             try {
-                let sa: u16 = r.get_block(pos_a)?
-                let sb: u16 = r.get_block(pos_b)?
+                let sa: u32 = r.get_block(pos_a)?
+                let sb: u32 = r.get_block(pos_b)?
                 let _ = r.set_block(pos_a, sb)?
                 let _ = r.set_block(pos_b, sa)?
                 true
@@ -488,8 +489,8 @@ pub fn swap_blocks_ordered(
         let res: Result<bool, WorldError> = Shared.with_mutex(bucket_a.handle) { mut ra =>
             Shared.with_mutex(bucket_b.handle) { mut rb =>
                 try {
-                    let sa: u16 = ra.get_block(pos_a)?
-                    let sb: u16 = rb.get_block(pos_b)?
+                    let sa: u32 = ra.get_block(pos_a)?
+                    let sb: u32 = rb.get_block(pos_b)?
                     let _ = ra.set_block(pos_a, sb)?
                     let _ = rb.set_block(pos_b, sa)?
                     true
@@ -501,8 +502,8 @@ pub fn swap_blocks_ordered(
         let res: Result<bool, WorldError> = Shared.with_mutex(bucket_b.handle) { mut rb =>
             Shared.with_mutex(bucket_a.handle) { mut ra =>
                 try {
-                    let sa: u16 = ra.get_block(pos_a)?
-                    let sb: u16 = rb.get_block(pos_b)?
+                    let sa: u32 = ra.get_block(pos_a)?
+                    let sb: u32 = rb.get_block(pos_b)?
                     let _ = ra.set_block(pos_a, sb)?
                     let _ = rb.set_block(pos_b, sa)?
                     true

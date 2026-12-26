@@ -13,7 +13,7 @@ priv struct PackTick {
     dim: u8
     pos: mc_world.BlockPos
     /// The plain state of the block that asked, or 0 for a random tick, whatever stands there.
-    what: u16
+    what: u32
 }
 
 /// What the last look at the world's running chunks found.
@@ -29,16 +29,16 @@ pub struct PackTime {
 /// The plain state of the mod's block `state` is one of.
 ///
 /// @derived net/minecraft/world/level/block/Block.defaultBlockState
-priv fn pack_plain(host: WorldHost, state: u16) -> Option<u16> {
+priv fn pack_plain(host: WorldHost, state: u32) -> Option<u32> {
     let .Some(b) = host.books.pack.blocks.at(state) else { return .None }
-    .Some(host.books.pack.blocks.blocks[b].first + host.books.pack.blocks.blocks[b].plain.to_u16())
+    .Some(host.books.pack.blocks.blocks[b].first + host.books.pack.blocks.blocks[b].plain.to_u32())
 }
 
 /// The name a tick of a mod's block is saved by; `.None` when that block has gone.
 ///
 /// @derived net/minecraft/world/ticks/SavedTick.save
 pub fn pack_tick_name(host: WorldHost, t: ScheduledBlockTick) -> Option<str> {
-    let there: u16 = get_block_or_air(host, t.pos)
+    let there: u32 = get_block_or_air(host, t.pos)
     if pack_plain(host, there) != .Some(t.what) { return .None }
     .Some(host.books.pack.blocks.name_of(there))
 }
@@ -46,14 +46,14 @@ pub fn pack_tick_name(host: WorldHost, t: ScheduledBlockTick) -> Option<str> {
 /// The plain state of the mod's block with this name.
 ///
 /// @derived net/minecraft/core/Registry.get
-pub fn pack_tick_block(host: WorldHost, name: str) -> Option<u16> {
+pub fn pack_tick_block(host: WorldHost, name: str) -> Option<u32> {
     if host.books.pack.blocks.state_written(name) is .Some(state) { pack_plain(host, state) } else { .None }
 }
 
 /// A tick of a mod's block has come: its own code runs it at the end of this tick.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
-pub fn pack_tick_due(mut host: WorldHost, pos: mc_world.BlockPos, what: u16) { if host.pack.runs() { host.pack.side.time.due.push(PackTick { dim: host.tick_sched.dim, pos, what }) } }
+pub fn pack_tick_due(mut host: WorldHost, pos: mc_world.BlockPos, what: u32) { if host.pack.runs() { host.pack.side.time.due.push(PackTick { dim: host.tick_sched.dim, pos, what }) } }
 
 /// The ticks mods' code asked for since the last time go to the Blood scheduler.
 ///
@@ -61,7 +61,7 @@ pub fn pack_tick_due(mut host: WorldHost, pos: mc_world.BlockPos, what: u16) { i
 priv fn pack_take_ticks(mut host: WorldHost) {
     for t in std.mem.replace(mut host.pack.vm[0u64].state.image.world.asked, []).view_of() {
         host.swap_dim(t.at.dim.to_i64().to_u64().to_u8())
-        let _ = host.tick_sched.schedule_for(t.due, t.priority.to_i8(), mc_world.BlockPos { x: t.at.x, y: t.at.y, z: t.at.z }, TICK_KIND_PACK, t.block.to_i64().to_u64().to_u16())
+        let _ = host.tick_sched.schedule_for(t.due, t.priority.to_i8(), mc_world.BlockPos { x: t.at.x, y: t.at.y, z: t.at.z }, TICK_KIND_PACK, t.block.to_i64().to_u64().to_u32())
         host.swap_dim(t.at.dim.to_i64().to_u64().to_u8())
     }
 }
@@ -132,8 +132,8 @@ priv fn pack_run_due(mut host: WorldHost, t: PackTick) needs { std.sys.Fs, jvm.A
     let pos = pack_pos(mut host, t.pos)?
     if t.what != 0u16 { let _ran = host.pack.vm[0u64].state.image.world.waiting.remove((jvm.PackPlace { dim: t.dim.to_i32(), x: t.pos.x, y: t.pos.y, z: t.pos.z }, t.what.to_i32())) }
     let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pos }])?
-    let there: Option<u16> = pack_plain(host, host.pack.state_number(state)?.to_i64().to_u64().to_u16())
-    if there.is_none() || t.what != 0u16 && there != .Some(t.what) { return }
+    let there: Option<u32> = pack_plain(host, host.pack.state_number(state)?.to_i64().to_u64().to_u32())
+    if there.is_none() || t.what != 0u32 && there != .Some(t.what) { return }
     let luck: jvm.JvmVal = .Ref { id: host.pack.vm.view_of()[0u64].object_field(level, "field_9229") }
     let _ran = pack_call(mut host, state, if t.what == 0u16 { "method_26199" } else { "method_26192" }, "(Lnet/minecraft/class_3218;Lnet/minecraft/class_2338;Lnet/minecraft/class_5819;)V", [.Ref { id: level }, .Ref { id: pos }, luck])?
 }

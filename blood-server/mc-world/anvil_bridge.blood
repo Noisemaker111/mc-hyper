@@ -16,13 +16,13 @@ pub struct ChunkBlockEdit {
     pub x: u8
     pub y: i32
     pub z: u8
-    pub state_id: u16
+    pub state_id: u32
 }
 
 /// Resolves an Anvil `BlockPaletteEntry` (name + `Properties`) to its 1.21.1 state ID. Properties
 /// left out take the block's defaults; a block neither the game nor the pack has shows as stone and
 /// keeps its own palette entry on disk.
-pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry, names: ModBlocks) -> u16 {
+pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry, names: ModBlocks) -> u32 {
     let props: Vec<worldgen.BlockPropKV> = Vec.with_capacity<worldgen.BlockPropKV>(entry.properties.len())
     for i in 0u64..entry.properties.len() {
         props.push(worldgen.BlockPropKV { key: entry.properties[i].key.clone(), value: entry.properties[i].value.clone() })
@@ -62,7 +62,7 @@ priv fn section_biomes(s: anvil.ChunkSection) -> (u16, Vec<u8>) {
 /// Converts a decoded `anvil.ChunkColumn` into a live 24-section `mc_world.Chunk`.
 pub fn chunk_from_anvil_column(col: anvil.ChunkColumn, names: ModBlocks) -> Chunk {
     let chunk = Chunk.new_empty(ChunkPos { x: col.x_pos, z: col.z_pos })
-    let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
+    let states: Vec<u32> = Vec.filled<u32>(SECTION_VOLUME, AIR_STATE)
 
     for i in 0u64..col.sections.len() {
         let sy: i32 = col.sections[i].section_y.to_i32()
@@ -77,7 +77,7 @@ pub fn chunk_from_anvil_column(col: anvil.ChunkColumn, names: ModBlocks) -> Chun
             continue
         }
         let pal_len: u64 = col.sections[i].block_palette.len()
-        let pal_ids: Vec<u16> = Vec.with_capacity<u16>(pal_len)
+        let pal_ids: Vec<u32> = Vec.with_capacity<u32>(pal_len)
         for pi in 0u64..pal_len {
             pal_ids.push(palette_entry_to_wire_state_1211(col.sections[i].block_palette[pi], names))
         }
@@ -124,7 +124,7 @@ priv fn make_palette_entry_tag(move name: str) -> anvil.NbtTag {
 }
 
 /// @derived net/minecraft/nbt/NbtUtils.writeBlockState
-pub fn make_palette_entry_tag_for_state(state_id: u16, names: ModBlocks) -> anvil.NbtTag {
+pub fn make_palette_entry_tag_for_state(state_id: u32, names: ModBlocks) -> anvil.NbtTag {
     if state_id.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT && names.at(state_id) is .None {
         return make_palette_entry_tag(wire_state_to_block_name_1211(state_id))
     }
@@ -199,13 +199,13 @@ priv fn build_section_block_states_tag(s: ChunkSection, names: ModBlocks) -> anv
             bs.push("data", anvil.NbtTag.LongArray { items: move longs })
         },
         .Direct => {
-            let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
+            let states: Vec<u32> = Vec.filled<u32>(SECTION_VOLUME, AIR_STATE)
             s.blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
-            let pal: Vec<u16> = []
-            let id_to_slot: Map<u16, u16> = Map.new()
+            let pal: Vec<u32> = []
+            let id_to_slot: Map<u32, u16> = Map.new()
             let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
             for i in 0u64..SECTION_VOLUME {
-                let st: u16 = states[i]
+                let st: u32 = states[i]
                 if id_to_slot.lookup(st) is .Some(slot) {
                     indices.push(slot)
                 } else {
@@ -295,7 +295,7 @@ priv fn section_compound_y(sec: anvil.NbtCompound) -> Option<i8> {
 /// The state a palette entry names; `.None` for a block neither the game nor the pack has.
 ///
 /// @derived net/minecraft/nbt/NbtUtils.readBlockState
-pub fn palette_tag_state(tag: anvil.NbtTag, names: ModBlocks) -> Option<u16> {
+pub fn palette_tag_state(tag: anvil.NbtTag, names: ModBlocks) -> Option<u32> {
     let .Compound { compound: c } = tag else { return .None }
     let .Some(nidx) = c.find_index("Name") else { return .None }
     let .String { v: name } = c.entries[nidx].tag else { return .None }
