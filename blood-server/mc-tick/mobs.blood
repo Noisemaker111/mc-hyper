@@ -302,6 +302,14 @@ pub struct Mob {
     pub raised: u16
     /// `lived` when a monster last weighed going for its player: once a second.
     pub weighed: u32
+    /// The middle of the block its path to the player ends in, where the player stood when it last set out for them
+    /// (nowhere yet: all zero), and ticks until it may set out anew.
+    pub path_x: f64
+    pub path_z: f64
+    pub pathed_x: f64
+    pub pathed_y: f64
+    pub pathed_z: f64
+    pub path_wait: u8
     pub aggressive: u8
     /// Ticks until it is grown, below zero, or until it can breed again, above.
     pub age: i32
@@ -650,6 +658,12 @@ pub fn MobPool.spawn_full(
         mv.arrows[reuse_idx] = 0u8
         mv.arrow_ticks[reuse_idx] = 0u16
         mv.weighed[reuse_idx] = NEVER_WEIGHED
+        mv.path_x[reuse_idx] = 0.0
+        mv.path_z[reuse_idx] = 0.0
+        mv.pathed_x[reuse_idx] = 0.0
+        mv.pathed_y[reuse_idx] = 0.0
+        mv.pathed_z[reuse_idx] = 0.0
+        mv.path_wait[reuse_idx] = 0u8
         mv.aggressive[reuse_idx] = 0u8
         mv.age[reuse_idx] = 0
         mv.in_love[reuse_idx] = 0u16
@@ -713,6 +727,12 @@ pub fn MobPool.spawn_full(
             arrows: 0u8,
             arrow_ticks: 0u16,
             weighed: NEVER_WEIGHED,
+            path_x: 0.0,
+            path_z: 0.0,
+            pathed_x: 0.0,
+            pathed_y: 0.0,
+            pathed_z: 0.0,
+            path_wait: 0u8,
             aggressive: 0u8,
             age: 0,
             in_love: 0u16,
@@ -789,6 +809,9 @@ pub fn MobPool.spawn_mixed_around(
 /// - With `use_probed_terrain` it only decides, and the host moves every mob among its real blocks;
 ///   without, it falls onto `rich_surface_height` (benchmarks and tests).
 /// - Mirrors updated `(x, y, z)` into `pool.entities` for zero-alloc SIMD `sweep_track_xz_simd`.
+///
+/// @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.canUse
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn MobPool.tick_zero_alloc(
@@ -829,8 +852,8 @@ pub fn MobPool.tick_zero_alloc(
             mv.moved[i] = 0u8
             continue
         }
-        // Stock runs a mob's goals every other tick.
-        let thinks: bool = mv.no_ai[i] & STILL_AT_ALL == 0u8 && (lived + mv.id[i].to_u32()) % 2u32 == 0u32
+        // Stock runs a mob's goals on its first tick and then every other one.
+        let thinks: bool = mv.no_ai[i] & STILL_AT_ALL == 0u8 && (lived <= 1u32 || (lived + mv.id[i].to_u32()) % 2u32 == 0u32)
         let in_knockback: bool = hc > 6u8 || dying
         let x: f64 = mv.x[i]
         let y: f64 = mv.y[i]
@@ -901,6 +924,7 @@ pub fn MobPool.tick_zero_alloc(
             let best_d2: f64 = if kind == MOB_KIND_ZOMBIE { ZOMBIE_AGGRO_RANGE_SQ } else { MOB_AGGRO_RANGE_SQ }
             let best_dx: f64 = 0.0
             let best_dz: f64 = 0.0
+            let near: u64 = 0u64
             let found = false
             for p in 0u64..np {
                 let dx: f64 = px[p] - x
@@ -908,8 +932,9 @@ pub fn MobPool.tick_zero_alloc(
                 let d2: f64 = dx * dx + dz * dz
                 if d2 < best_d2 {
                     best_d2 = d2
-                    best_dx = if kind == MOB_KIND_ZOMBIE { floor_f64_to_i64(px[p]).to_f64() + 0.5 - x } else { dx }
-                    best_dz = if kind == MOB_KIND_ZOMBIE { floor_f64_to_i64(pz[p]).to_f64() + 0.5 - z } else { dz }
+                    best_dx = dx
+                    best_dz = dz
+                    near = p
                     chased_py = py[p]
                     found = true
                 }
@@ -923,9 +948,7 @@ pub fn MobPool.tick_zero_alloc(
                 s ^= s << 17u64
                 if (s >> 9u64) % 5u64 == 0u64 { mv.engaged[i] = MOB_TARGETING }
             }
-            let way2: f64 = best_dx * best_dx + best_dz * best_dz
-            let dist: f64 = fast_sqrt(if way2 < 0.01 { 0.01 } else { way2 })
-            let arrived: bool = (kind == MOB_KIND_ZOMBIE || kind == MOB_KIND_ENDERMAN) && abs_f64_mob(best_dx) < ZOMBIE_ARRIVED && abs_f64_mob(best_dz) < ZOMBIE_ARRIVED
+            let melee: bool = kind == MOB_KIND_ZOMBIE || kind == MOB_KIND_ENDERMAN
             // Its walk done, it gives up until it next weighs going for them.
             if thinks && mv.engaged[i] == MOB_THERE { mv.engaged[i] = MOB_TARGETING }
             if thinks && mv.engaged[i] < MOB_HUNTING && lived - mv.weighed[i] >= 20u32 {
@@ -934,8 +957,45 @@ pub fn MobPool.tick_zero_alloc(
                     mv.engaged[i] = MOB_HUNTING
                     mv.raised[i] = 0u16
                     if kind == MOB_KIND_ZOMBIE { mv.attack_cooldown[i] = 0u8 }
+                    mv.path_wait[i] = 0u8
+                    mv.path_x[i] = floor_f64_to_i64(px[near]).to_f64() + 0.5
+                    mv.path_z[i] = floor_f64_to_i64(pz[near]).to_f64() + 0.5
                 }
             }
+            if melee && found && mv.engaged[i] >= MOB_HUNTING {
+                // It keeps to its path until the player is a block from where they stood, or now and then for no reason.
+                if mv.path_wait[i] > 0u8 { mv.path_wait[i] -= 1u8 }
+                if mv.path_wait[i] == 0u8 {
+                    let gx: f64 = px[near] - mv.pathed_x[i]
+                    let gy: f64 = py[near] - mv.pathed_y[i]
+                    let gz: f64 = pz[near] - mv.pathed_z[i]
+                    let nowhere: bool = mv.pathed_x[i] == 0.0 && mv.pathed_y[i] == 0.0 && mv.pathed_z[i] == 0.0
+                    let anew: bool = nowhere || gx * gx + gy * gy + gz * gz >= 1.0
+                    if !anew {
+                        s ^= s << 13u64
+                        s ^= s >> 7u64
+                        s ^= s << 17u64
+                        anew = (s >> 9u64) % 20u64 == 0u64
+                    }
+                    if anew {
+                        s ^= s << 13u64
+                        s ^= s >> 7u64
+                        s ^= s << 17u64
+                        mv.path_wait[i] = 4u8 + ((s >> 9u64) % 7u64).to_u8() + (if best_d2 > 1024.0 { 10u8 } else if best_d2 > 256.0 { 5u8 } else { 0u8 })
+                        mv.pathed_x[i] = px[near]
+                        mv.pathed_y[i] = py[near]
+                        mv.pathed_z[i] = pz[near]
+                        mv.path_x[i] = floor_f64_to_i64(px[near]).to_f64() + 0.5
+                        mv.path_z[i] = floor_f64_to_i64(pz[near]).to_f64() + 0.5
+                        mv.engaged[i] = MOB_HUNTING
+                    }
+                }
+                best_dx = mv.path_x[i] - x
+                best_dz = mv.path_z[i] - z
+            }
+            let way2: f64 = best_dx * best_dx + best_dz * best_dz
+            let dist: f64 = fast_sqrt(if way2 < 0.01 { 0.01 } else { way2 })
+            let arrived: bool = melee && abs_f64_mob(best_dx) < ZOMBIE_ARRIVED && abs_f64_mob(best_dz) < ZOMBIE_ARRIVED
             if arrived && mv.engaged[i] == MOB_HUNTING { mv.engaged[i] = MOB_THERE }
             if found && mv.engaged[i] >= MOB_HUNTING {
                 chased = true
