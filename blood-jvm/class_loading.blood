@@ -542,6 +542,57 @@ priv fn invoke_instance_body(mut vm: Vm, obj_ref: u32, method_name: str, descrip
     invoke_receiver_dispatch(mut vm, method_name, descriptor, call_args.view_of(), 0u64, 0u64)?
 }
 
+/// One question asked over and over: `table` holds the arguments of each call, `width` to a row, the receiver first unless
+/// `owner` names the class of a static method. The method is looked up once for each class of receiver. Objects among the
+/// answers are pinned, for the caller to unpin. Only where the host answers no questions, as nothing here can stop.
+/// @derived JVMS §2.6
+pub fn Vm.invoke_each(mut vm: Vm, owner: str, method_name: str, descriptor: str, table: [JvmVal], width: u64) -> Vec<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !vm.state.green.unanswered { fail .TypeMismatch { detail: "$method_name: asked of many in a VM whose host answers" } }
+    let scope = gc_enter(mut vm.state.heap, table)
+    let out: Vec<JvmVal> = Vec.with_capacity(table.len() / width)
+    let done = try invoke_rows(mut vm, game_name(vm, owner), "${game_name(vm, method_name)}${known_descriptor(mut vm, descriptor)}", table, width, mut out)
+    if done is .Ok(_) { for v in out.view_of() { if v is .Ref { id } { vm.pin(id) } } }
+    gc_leave(mut vm.state.heap, scope)
+    done?
+    out
+}
+
+/// @derived JVMS §2.6
+priv fn invoke_rows(mut vm: Vm, owner: str, key: str, table: [JvmVal], width: u64, mut out: Vec<JvmVal>) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let fixed: u32 = 0u32
+    if !owner.is_empty() {
+        fixed = vm.ensure_class_loaded(owner)?
+        ensure_class_init(mut vm, fixed, 0u64, 0u64)?
+    }
+    let of: u32 = 0u32
+    let found: Option<(u32, u64)> = .None
+    let row: u64 = 0u64
+    while row < table.len() {
+        let cid: u32 = fixed
+        if owner.is_empty() {
+            let id = jval_as_ref(table[row])?
+            if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let .Instance { idx } = vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] else { fail .TypeMismatch { detail: "$key: asked of something with no methods" } }
+            cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+        }
+        if found.is_none() || of != cid {
+            found = resolve_method_walk_vm(mut vm, cid, key)?
+            of = cid
+        }
+        let .Some(at) = found else { fail .MethodNotFound { class_name: vm.classes.view_of()[cid.to_u64()].name.clone(), name: key.clone(), descriptor: "" } }
+        let slot: u64 = 0u64
+        for k in 0u64..width {
+            let v = table[row + k]
+            vm.state.locals_buf[slot] = v
+            slot += if jval_is_cat2(v) { 2u64 } else { 1u64 }
+        }
+        let said = exec_frame(mut vm, at.0, at.1, 0u64, 0u64)? ?? jval_null()
+        if said is .Ref { id } && id != 0u32 { vm.state.heap.gc.roots.push(id) }
+        out.push(said)
+        row += width
+    }
+}
+
 /// Fire all Java lambda hooks registered via `mc/World.registerHook(eventName, consumer)` with `payload`.
 pub fn Vm.fire_event(mut vm: Vm, event_name: str, payload: JvmVal) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     vm.link_classes()

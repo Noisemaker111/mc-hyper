@@ -74,13 +74,21 @@ pub fn pack_tick_block(host: WorldHost, name: str) -> Option<u32> {
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
 pub fn pack_tick_due(mut host: WorldHost, pos: mc_world.BlockPos, what: u32) { if host.pack.runs() { host.pack.side.time.due.push(PackTick { dim: host.tick_sched.dim, pos, what }) } }
 
+/// What a tick is of, as the pack names it and as it is named here; a fluid's number is the same in both.
+///
+/// @derived net/minecraft/world/ticks/ScheduledTick.type
+priv fn tick_here(host: WorldHost, what: u32) -> u32 { if is_fluid_tick(what) { what } else { host.books.pack.blocks.state_sent(what) } }
+
+/// @derived net/minecraft/world/ticks/ScheduledTick.type
+priv fn tick_there(host: WorldHost, what: u32) -> u32 { if is_fluid_tick(what) { what } else { host.books.pack.blocks.number_sent(what) } }
+
 /// The ticks mods' code asked for since the last time go to the Blood scheduler.
 ///
 /// @derived net/minecraft/world/ticks/LevelTicks.schedule
 priv fn pack_take_ticks(mut host: WorldHost) {
     for t in std.mem.replace(mut host.pack.vm[0u64].state.image.world.asked, []).view_of() {
         host.swap_dim(t.at.dim.to_i64().to_u64().to_u8())
-        let _ = host.tick_sched.schedule_for(t.due, t.priority.to_i8(), mc_world.BlockPos { x: t.at.x, y: t.at.y, z: t.at.z }, TICK_KIND_PACK, t.block.to_i64().to_u64().to_u32())
+        let _ = host.tick_sched.schedule_for(t.due, t.priority.to_i8(), mc_world.BlockPos { x: t.at.x, y: t.at.y, z: t.at.z }, TICK_KIND_PACK, tick_here(host, t.block.to_i64().to_u64().to_u32()))
         host.swap_dim(t.at.dim.to_i64().to_u64().to_u8())
     }
 }
@@ -176,7 +184,7 @@ priv fn pack_neoforge_tick_event(mut host: WorldHost, event: str, of: u32) needs
 priv fn pack_run_due(mut host: WorldHost, t: PackTick) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let level: u32 = host.pack.side.levels[t.dim.to_u64()]
     let pos = pack_pos(mut host, t.pos)?
-    if t.what != 0u16 { let _ran = host.pack.vm[0u64].state.image.world.waiting.remove((jvm.PackPlace { dim: t.dim.to_i32(), x: t.pos.x, y: t.pos.y, z: t.pos.z }, t.what.to_i32())) }
+    if t.what != 0u16 { let _ran = host.pack.vm[0u64].state.image.world.waiting.remove((jvm.PackPlace { dim: t.dim.to_i32(), x: t.pos.x, y: t.pos.y, z: t.pos.z }, tick_there(host, t.what).to_i32())) }
     if is_fluid_tick(t.what) {
         let fluids = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41173")
         let fluid = pack_object(mut host, fluids, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: (t.what - FLUID_MARK).to_i32() }])?
@@ -184,7 +192,7 @@ priv fn pack_run_due(mut host: WorldHost, t: PackTick) needs { std.sys.Fs, jvm.A
         return
     }
     let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pos }])?
-    let there: Option<u32> = pack_plain(host, host.pack.state_number(state)?.to_i64().to_u64().to_u32())
+    let there: Option<u32> = pack_plain(host, host.books.pack.blocks.state_sent(host.pack.state_number(state)?.to_i64().to_u64().to_u32()))
     if there.is_none() || t.what != 0u32 && there != .Some(t.what) { return }
     let luck: jvm.JvmVal = .Ref { id: host.pack.vm.view_of()[0u64].object_field(level, "field_9229") }
     let _ran = pack_call(mut host, state, if t.what == 0u16 { "method_26199" } else { "method_26192" }, "(Lnet/minecraft/class_3218;Lnet/minecraft/class_2338;Lnet/minecraft/class_5819;)V", [.Ref { id: level }, .Ref { id: pos }, luck])?
