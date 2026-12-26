@@ -16,6 +16,7 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 | `movement.blood` | an entity's whole step against whole blocks, stepping up included, and the block it stands on; 3.8x through the game's `Entity.collide` (`bun agent/build.ts families ... MovementFamily`) |
 | `minds.blood` | which of a creature's behaviours could start now, from the memories it holds as bits; 2.1x through the game's `Brain.tick` for villagers (`bun agent/build.ts families ... BrainFamily`) |
 | `ticks.blood` | a level's chunk tick: which chunks tick, where creatures could spawn, and which blocks get a random tick, drawing the game's own random numbers; it stops wherever the game or a mod must act. 1.39x through the game's `ServerChunkCache.tickChunks` (`bun agent/build.ts families ... TickFamily`) |
+| `pages.blood` | finds Java's heap and compiled code in the process's memory map and asks Linux for 2 MB pages there; the only file here that calls the system (`madvise`) |
 | `compression.blood` | deflate and inflate on whole buffers |
 | `jni.blood` | the functions Java sees |
 
