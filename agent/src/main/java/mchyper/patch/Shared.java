@@ -1,4 +1,4 @@
-// Whether two chunks could meet in the code their surface step runs. The game's own surface code shares nothing it writes; this reads what mods added to it:
+// Whether two chunks could meet in the code their surface or cave step runs. The game's own code there shares nothing it writes; this reads what mods added to it:
 // their hooks in the game's classes (as woven), their rules in the world's rule tree, and whatever of their own those call.
 package mchyper.patch;
 
@@ -14,7 +14,8 @@ import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
 public final class Shared implements Lanes.Judge {
-    private static final String GEN = "net/minecraft/world/level/levelgen/", TASKS = "net/minecraft/world/level/chunk/status/ChunkStatusTasks", GENERATOR = GEN + "NoiseBasedChunkGenerator", SYSTEM = GEN + "SurfaceSystem", RULES = GEN + "SurfaceRules";
+    static final String GEN = "net/minecraft/world/level/levelgen/", GENERATOR = GEN + "NoiseBasedChunkGenerator";
+    private static final String TASKS = "net/minecraft/world/level/chunk/status/ChunkStatusTasks", SYSTEM = GEN + "SurfaceSystem", RULES = GEN + "SurfaceRules", CARVER = GEN + "carver/";
     private static final String[] LIBRARIES = { "java/", "javax/", "jdk/", "sun/", "com/sun/", "it/unimi/", "com/google/", "org/apache/", "com/mojang/", "org/spongepowered/", "com/llamalad7/", "org/slf4j/", "org/joml/", "kotlin/", "mchyper/" },
         // of these only the surface family is read: the rest already runs on many threads (biomes, fill), or belongs to the one chunk
         GAME = { "net/minecraft/", "net/neoforged/", "net/minecraftforge/", "net/fabricmc/" };
@@ -61,7 +62,7 @@ public final class Shared implements Lanes.Judge {
             && (x.name.startsWith("getChunk") && !x.name.equals("getChunkSource") || x.name.startsWith("getBlock") || x.name.equals("getFluidState") || x.name.startsWith("getHeight") || x.name.equals("isEmptyBlock"));
     }
 
-    static boolean family(String name) { return name.equals(TASKS) || name.equals(GENERATOR) || name.equals(SYSTEM) || name.startsWith(RULES); }
+    static boolean family(String name) { return name.equals(TASKS) || name.equals(GENERATOR) || name.equals(SYSTEM) || name.startsWith(RULES) || name.startsWith(CARVER); }
 
     static void keep(String name, byte[] bytes) { KEPT.put(name, bytes); }
 
@@ -85,6 +86,49 @@ public final class Shared implements Lanes.Judge {
         for (String k : KEPT.keySet()) if (k.startsWith(RULES)) w.whole(k, true);
         w.tree(rules);
         return w.run();
+    }
+
+    /** The surface step's code was found to share nothing by now; this reads what the cave step adds, with the carvers of every biome this world can have. */
+    @Override public String carvers(ClassLoader loader, Object generator, Object rules) throws Exception {
+        ClassNode g = KEPT.get(GENERATOR) == null ? null : Hooks.node(KEPT.get(GENERATOR));
+        if (g == null || Hooks.method(g, "mchyper$seed", "()J") == null) return "it takes its random numbers another way";
+        Walk already = new Walk(loader, new HashSet<String>());
+        already.from(GENERATOR, "createBiomes");
+        already.from(GENERATOR, "fillFromNoise");
+        already.from(TASKS, "mchyper$surface");
+        already.from(GENERATOR, "buildSurface");
+        already.from(SYSTEM, "buildSurface");
+        already.tree(rules);
+        already.run();
+        Walk w = new Walk(loader, new HashSet<String>());
+        w.seen.addAll(already.seen);
+        w.made.addAll(already.made);
+        w.from(TASKS, "generateCarvers");
+        w.from(TASKS, "mchyper$carvers");
+        w.from(GENERATOR, "applyCarvers");
+        w.from(SYSTEM, "topMaterial");
+        for (String k : KEPT.keySet()) if (k.startsWith(CARVER)) w.whole(k, true);
+        ClassLoader l = generator.getClass().getClassLoader();
+        Object air = Class.forName("net.minecraft.world.level.levelgen.GenerationStep$Carving", true, l).getField("AIR").get(null);
+        Set<Class<?>> kinds = new HashSet<Class<?>>();
+        for (Object biome : (Collection<?>) call(call(generator, "getBiomeSource"), "possibleBiomes")) {
+            Object has = call(call(biome, "value"), "getGenerationSettings");
+            for (Object carver : (Iterable<?>) has.getClass().getMethod("getCarvers", air.getClass()).invoke(has, air)) kinds.add(call(call(carver, "value"), "worldCarver").getClass());
+        }
+        for (Class<?> k : kinds) {
+            String name = k.getName().replace('.', '/');
+            w.rule.add(name);
+            w.whole(name, true);
+        }
+        return w.run();
+    }
+
+    private static Object call(Object on, String method) throws Exception {
+        java.lang.reflect.Method m = null;
+        for (Class<?> k = on.getClass(); m == null && k != null; k = k.getSuperclass()) if (Modifier.isPublic(k.getModifiers())) try { m = k.getMethod(method); } catch (NoSuchMethodException next) { /* above */ }
+        if (m == null) for (Class<?> i : on.getClass().getInterfaces()) try { m = i.getMethod(method); } catch (NoSuchMethodException next) { /* another */ }
+        if (m == null) throw new NoSuchMethodException(on.getClass().getName() + "." + method);
+        return m.invoke(on);
     }
 
     private static final class Walk {
