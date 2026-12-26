@@ -85,12 +85,24 @@ pub fn game_jar(server_dir: str) -> str needs { std.sys.Fs } {
 pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.Fs } {
     let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(path)
     let .Some(jar) = opened else { return 0u64 }
+    // Another release's `server.jar` is a bundle that holds the game's own jar.
+    for name in jar.names.view_of() {
+        if !name.starts_with("META-INF/versions/") || !name.ends_with(".jar") { continue }
+        let read = try jar.read_entry(name)
+        let .Ok(inner) = read else { continue }
+        let unpacked: Option<worldgen.JarArchive> = try worldgen.JarArchive.from_bytes(path, move inner)
+        if unpacked is .Some(game) { jar = game }
+        break
+    }
     let tables: u64 = 0u64
     for name in jar.names.view_of() {
         if !name.starts_with("data/") || !name.ends_with(".json") { continue }
         let rest: str = name[5u64..name.len() - 5u64].clone()
         let cut: u64 = rest.find("/") catch { NotFound => continue }
-        let kind: str = rest[cut + 1u64..rest.len()].clone()
+        // Releases before 1.21 named these folders in the plural.
+        let named: str = rest[cut + 1u64..rest.len()].clone()
+        let items: str = "${named.replace("loot_tables/", "loot_table/").replace("tags/items/", "tags/item/")}"
+        let kind: str = "${items.replace("tags/entity_types/", "tags/entity_type/")}"
         let table: bool = kind.starts_with("loot_table/")
         if !table && !kind.starts_with("tags/item/") && !kind.starts_with("tags/enchantment/") && !kind.starts_with("tags/entity_type/") { continue }
         let read = try jar.read_entry(name)
