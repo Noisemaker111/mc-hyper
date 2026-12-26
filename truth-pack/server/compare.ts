@@ -252,12 +252,12 @@ export function whole(round: string, expected: [string, string][], ours: (key: s
   return [...by].map(([kind, wrong]) => ({ feature: `${round}/${kind}`, matched: !wrong.length, wrong: [...(wrong.length > shown ? [`${wrong.length} differ`] : []), ...wrong.slice(0, shown)] }));
 }
 
-/** The same asked more than once is one feature, the first by name, and every time has to match. */
-export function distinct(all: Result[]): Result[] {
+/** The same asked more than once is one feature, the first by name, and every time has to match. `apart` names what is counted by itself. */
+export function distinct(all: Result[], apart: (feature: string) => string = () => ""): Result[] {
   const first = new Map<string, Result>();
   return all.filter((r) => {
-    const before = r.alike && first.get(r.alike);
-    if (!before) { if (r.alike) first.set(r.alike, r); return true; }
+    const asked = r.alike && `${apart(r.feature)} ${r.alike}`, before = asked && first.get(asked);
+    if (!before) { if (asked) first.set(asked, r); return true; }
     if (!r.matched) { before.matched = false; before.wrong.push(...r.wrong.map((w) => `${r.feature}: ${w}`)); }
     return false;
   });

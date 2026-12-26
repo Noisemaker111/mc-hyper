@@ -1,0 +1,280 @@
+/// Commands as other releases spelled them. A world begun in one of those is run by scripts, command blocks and hands
+/// that know its words, so there each is read as the 1.21.1 command that does the same; a new world knows only today's.
+namespace mc_proto
+
+/// The first releases with today's command words (1.13), with `/item` for `/replaceitem` (1.17), and whose sounds name
+/// the source they play on (1.9).
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+priv const TODAYS_WORDS_SINCE: i32 = 1451
+priv const ITEM_COMMAND_SINCE: i32 = 2724
+priv const SOUND_SOURCES_SINCE: i32 = 169
+
+/// What `list`, of `was=now` words, has for `was`.
+///
+/// @derived net/minecraft/util/datafix/fixes/EntityIdFix.<clinit>
+priv fn now_called(list: str, was: str) -> Option<str> {
+    for pair in list.split(" ") {
+        if pair.len() > was.len() + 1u64 && pair.byte(was.len()) == '=' && pair.starts_with(was) { return .Some(pair[was.len() + 1u64..pair.len()].clone()) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/resources/ResourceLocation.getPath
+priv fn bare_name(id: str) -> str { if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() } }
+
+/// The `n`th word, or `other` where the line ends before it.
+///
+/// @derived net/minecraft/command/CommandBase.buildString
+priv fn word_or(words: [str], n: u64, other: str) -> str { if n < words.len() { words[n].clone() } else { other.clone() } }
+
+/// The words from the `n`th on, each after a space.
+///
+/// @derived net/minecraft/command/CommandBase.buildString
+priv fn words_from(words: [str], n: u64) -> str {
+    let out: str = ""
+    for i in n..words.len() { out.push(" ${words[i]}") }
+    out
+}
+
+/// An item of before 1.13 and its data value as today's name.
+///
+/// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.updateItem
+priv fn numbered_item(was: str, data: str) -> str {
+    let name = bare_name(was)
+    let at: u64 = std.num.parse_u64(data) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    let .Some(each) = now_called(mc_world.NUMBERED_ITEMS, name) else { return was.clone() }
+    let names = each.split(",")
+    "minecraft:${if at < names.len() { names[at] } else { names[0u64] }}"
+}
+
+/// A block of before 1.13 with its data value or its properties, as today's state.
+///
+/// @derived net/minecraft/util/datafix/fixes/BlockStateData.upgradeBlock
+priv fn numbered_block(was: str, data: str, books: BookStore) -> str {
+    let value: Option<u64> = try std.num.parse_u64(data)
+    if value.is_none() && data != "" && data != "-1" && data != "*" && data != "default" { return "${was}[$data]" }
+    let .Some(state) = mc_world.numbered_block_state(bare_name(was), value ?? 0u64) else { return was.clone() }
+    let props: str = ""
+    for p in books.pack.blocks.props_of(state) { props.push("${if props.is_empty() { "" } else { "," }}${p.key}=${p.value}") }
+    "${books.pack.blocks.name_of(state)}${if props.is_empty() { "" } else { "[$props]" }}"
+}
+
+/// @derived net/minecraft/world/level/GameType.byId
+priv fn mode_word(was: str) -> str {
+    match was {
+        "0" | "s" => "survival",
+        "1" | "c" => "creative",
+        "2" | "a" => "adventure",
+        "3" | "sp" => "spectator",
+        _ => was.clone(),
+    }
+}
+
+/// @derived net/minecraft/world/Difficulty.byId
+priv fn difficulty_word(was: str) -> str {
+    match was {
+        "0" | "p" => "peaceful",
+        "1" | "e" => "easy",
+        "2" | "n" => "normal",
+        "3" | "h" => "hard",
+        _ => was.clone(),
+    }
+}
+
+/// `least..most`, with nothing for an end that was not given.
+///
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds.Doubles.fromReader
+priv fn bounds(least: str, most: str) -> str { if least == most { least.clone() } else { "$least..$most" } }
+
+/// `@e[type=!Player,r=5,c=1]` as `@e[type=!player,distance=..5,sort=nearest,limit=1]`.
+///
+/// @derived net/minecraft/command/EntitySelector.matchEntities
+pub fn todays_selector(was: str) -> str {
+    if !was.starts_with("@") || was.len() < 4u64 || !was.ends_with("]") || was.byte(2u64) != '[' { return was.clone() }
+    let kept: Vec<str> = []
+    // The ends of each range: distance, experience level, turn up and turn around.
+    let least: [str; 4] = ["", "", "", ""]
+    let most: [str; 4] = ["", "", "", ""]
+    let scores: Vec<(str, str, str)> = []
+    for one in was[3u64..was.len() - 1u64].clone().split(",") {
+        let eq: u64 = one.find("=") catch { NotFound => continue }
+        let (key, value): (str, str) = (one[0u64..eq].trim().clone(), one[eq + 1u64..one.len()].trim().clone())
+        let not: str = if value.starts_with("!") { "!" } else { "" }
+        let bare: str = value[not.len()..value.len()].clone()
+        match key {
+            "r" => { most[0] = value },
+            "rm" => { least[0] = value },
+            "l" => { most[1] = value },
+            "lm" => { least[1] = value },
+            "rx" => { most[2] = value },
+            "rxm" => { least[2] = value },
+            "ry" => { most[3] = value },
+            "rym" => { least[3] = value },
+            "m" => if bare != "-1" { kept.push("gamemode=$not${mode_word(bare)}") },
+            "c" => {
+                kept.push("sort=${if value.starts_with("-") { "furthest" } else { "nearest" }}")
+                kept.push("limit=${value.replace("-", "")}")
+            },
+            "type" => kept.push("type=$not${if bare == "Player" { "player" } else { now_called(mc_world.OLD_ENTITIES, bare_name(bare)) ?? bare }}"),
+            _ => if key.starts_with("score_") {
+                let low: bool = key.ends_with("_min")
+                let name: str = key[6u64..key.len() - if low { 4u64 } else { 0u64 }].clone()
+                let at: u64 = for i in 0u64..scores.len() { if scores[i].0 == name { break i } } else {
+                    scores.push((name.clone(), "", ""))
+                    scores.len() - 1u64
+                }
+                if low { scores[at].1 = value } else { scores[at].2 = value }
+            } else { kept.push(one.clone()) },
+        }
+    }
+    let ranges: [str; 4] = ["distance", "level", "x_rotation", "y_rotation"]
+    for i in 0u64..4u64 { if least[i] != "" || most[i] != "" { kept.push("${ranges[i]}=${bounds(least[i], most[i])}") } }
+    if !scores.is_empty() {
+        let each: Vec<str> = []
+        for s in scores.view_of() { each.push("${s.0}=${bounds(s.1, s.2)}") }
+        kept.push("scores={${std.text.join(each, ",")}}")
+    }
+    "${was[0u64..2u64]}[${std.text.join(kept, ",")}]"
+}
+
+/// A line of before 1.13.
+///
+/// @derived net/minecraft/command/CommandHandler.executeCommand
+priv fn flattened_line(words: [str], begun_in: i32, books: BookStore) -> str {
+    let n: u64 = words.len()
+    let rest: str = words_from(words, 1u64)
+    match words[0u64] {
+        "setblock" => if n >= 5u64 {
+            let how: str = word_or(words, 6u64, "replace")
+            return "setblock ${words[1]} ${words[2]} ${words[3]} ${numbered_block(words[4], word_or(words, 5u64, ""), books)}${words_from(words, 7u64).trim()} $how"
+        },
+        "fill" => if n >= 8u64 {
+            let how: str = word_or(words, 9u64, "replace")
+            let put: str = "fill ${words[1]} ${words[2]} ${words[3]} ${words[4]} ${words[5]} ${words[6]} ${numbered_block(words[7], word_or(words, 8u64, ""), books)}"
+            if how == "replace" && n > 10u64 { return "$put replace ${numbered_block(words[10], word_or(words, 11u64, ""), books)}" }
+            return "$put${words_from(words, 10u64).trim()} $how"
+        },
+        "testforblock" => if n >= 5u64 { return "execute if block ${words[1]} ${words[2]} ${words[3]} ${numbered_block(words[4], word_or(words, 5u64, ""), books)}${words_from(words, 6u64).trim()}" },
+        "testforblocks" => if n >= 10u64 { return "execute if blocks${words_from(words[0u64..10u64], 1u64)} ${if word_or(words, 10u64, "all") == "masked" { "masked" } else { "all" }}" },
+        "testfor" => if n >= 2u64 { return "execute if entity ${words[1]}" },
+        "give" => if n >= 3u64 { return "give ${words[1]} ${numbered_item(words[2], word_or(words, 4u64, "0"))}${words_from(words, 5u64).trim()} ${word_or(words, 3u64, "1")}" },
+        "clear" => if n >= 3u64 { return "clear ${words[1]} ${numbered_item(words[2], word_or(words, 3u64, "0"))}${if n > 4u64 && words[4] != "-1" { " ${words[4]}" } else { "" }}" },
+        "summon" => if n >= 2u64 { return "summon ${now_called(mc_world.OLD_ENTITIES, bare_name(words[1])) ?? words[1]}${words_from(words, 2u64)}" },
+        "effect" => if n >= 3u64 {
+            if words[2] == "clear" { return "effect clear ${words[1]}" }
+            if word_or(words, 3u64, "") == "0" { return "effect clear ${words[1]} ${words[2]}" }
+            return "effect give$rest"
+        },
+        "xp" => if n >= 2u64 {
+            let levels: bool = words[1].ends_with("L") || words[1].ends_with("l")
+            return "experience add ${word_or(words, 2u64, "@s")} ${if levels { words[1][0u64..words[1].len() - 1u64].clone() } else { words[1].clone() }} ${if levels { "levels" } else { "points" }}"
+        },
+        "gamemode" => if n >= 2u64 { return "gamemode ${mode_word(words[1])}${words_from(words, 2u64)}" },
+        "defaultgamemode" => if n >= 2u64 { return "defaultgamemode ${mode_word(words[1])}" },
+        "difficulty" => if n >= 2u64 { return "difficulty ${difficulty_word(words[1])}" },
+        "playsound" => if n >= 3u64 && begun_in < SOUND_SOURCES_SINCE { return "playsound ${words[1]} master${words_from(words, 2u64)}" },
+        "entitydata" => if n >= 3u64 { return "data merge entity$rest" },
+        "blockdata" => if n >= 5u64 { return "data merge block$rest" },
+        "scoreboard" => if n >= 6u64 && words[1] == "players" && words[2] == "tag" { return "tag${words_from(words, 3u64)}" } else if n >= 3u64 && words[1] == "teams" { return "team${words_from(words, 2u64)}" },
+        "execute" => if n >= 6u64 {
+            let where: str = "execute as ${words[1]} at @s positioned ${words[2]} ${words[3]} ${words[4]}"
+            if words[5] == "detect" && n >= 12u64 {
+                return "$where if block ${words[6]} ${words[7]} ${words[8]} ${numbered_block(words[9], words[10], books)} run ${flattened_line(words[11u64..n], begun_in, books)}"
+            }
+            let run: str = if words[5].starts_with("/") { words[5][1u64..words[5].len()].clone() } else { words[5].clone() }
+            let inner: Vec<str> = [run]
+            for i in 6u64..n { inner.push(words[i].clone()) }
+            return "$where run ${flattened_line(inner.view_of(), begun_in, books)}"
+        },
+        _ => {},
+    }
+    "${words[0]}$rest"
+}
+
+/// What `was`, a block, item, entity or rule of a release other than this one, is called here.
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+priv fn renamed_here(kind: str, was: str, begun_in: i32) -> Option<str> {
+    let end: u64 = 0
+    while end < was.len() && was.byte(end) != '[' && was.byte(end) != '{' { end += 1u64 }
+    let name = bare_name(was[0u64..end].clone())
+    let later: bool = begun_in > DROP_IN_DATA_VERSION
+    let list: str = if kind == "rule" { mc_world.NEWER_RULES } else if later { mc_world.NEWER_NAMES } else { mc_world.LATER_NAMES }
+    let .Some(now) = now_called(list, if kind == "rule" { name } else { "$kind:$name" }) else { return .None }
+    if kind == "rule" { return .Some(now) }
+    // `now<version` for what was so called before it, `now>version` for what is so called since.
+    let sign: u64 = now.find(if later { ">" } else { "<" }) catch { NotFound => return .None }
+    let at: i64 = std.num.parse_i64(now[sign + 1u64..now.len()].clone()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if later && begun_in.to_i64() < at || !later && begun_in.to_i64() >= at { return .None }
+    .Some("minecraft:${now[0u64..sign]}${was[end..was.len()]}")
+}
+
+/// A line in today's words, but with the names its release has for blocks, items, entities and rules, in the names of this one.
+///
+/// @derived net/minecraft/util/datafix/DataFixers.addFixers
+priv fn renamed_line(line: str, begun_in: i32) -> str {
+    if begun_in == DROP_IN_DATA_VERSION { return line.clone() }
+    let kind: str = ""
+    let turned: bool = false
+    let spoken: bool = false
+    let out: str = ""
+    for one in split_outside(line, ' ') {
+        let word: str = one.clone()
+        match if spoken { "" } else { one.clone() } {
+            "say" | "me" | "tellraw" | "title" | "msg" | "tell" | "w" | "tm" | "teammsg" => { spoken = true },
+            "setblock" | "fill" | "block" | "blocks" => { kind = "block" },
+            "give" | "clear" | "with" => { kind = "item" },
+            "summon" => { kind = "entity" },
+            "gamerule" => { kind = if begun_in > DROP_IN_DATA_VERSION { "rule" } else { "" } },
+            "run" => { kind = "" },
+            _ => if spoken {
+                word = one.clone()
+            } else if turned && (one == "true" || one == "false") {
+                word = if one == "true" { "false" } else { "true" }
+            } else if kind != "" && renamed_here(kind, one, begun_in) is .Some(now) {
+                turned = kind == "rule" && now.starts_with("!")
+                word = if turned { now[1u64..now.len()].clone() } else { now }
+            },
+        }
+        out.push("${if out.is_empty() { "" } else { " " }}$word")
+    }
+    out
+}
+
+/// A command line typed in a world begun in `begun_in`, in today's words.
+///
+/// @derived net/minecraft/commands/Commands.performPrefixedCommand
+pub fn todays_line(line: str, begun_in: i32, books: BookStore) -> str {
+    if begun_in >= ITEM_COMMAND_SINCE { return renamed_line(line, begun_in) }
+    let old: bool = begun_in < TODAYS_WORDS_SINCE
+    let words: Vec<str> = []
+    for one in split_outside(line, ' ') { if !one.is_empty() { words.push(if old { todays_selector(one) } else { one.clone() }) } }
+    if words.is_empty() { return line.clone() }
+    if words[0u64] == "replaceitem" && words.len() >= 5u64 {
+        let slot: u64 = if words[1] == "block" { 5u64 } else { 3u64 }
+        if words.len() < slot + 2u64 { return line.clone() }
+        let (at, item): (str, str) = (words[slot].clone(), words[slot + 1u64].clone())
+        // What it held was given after its count and data value until 1.13, and in the item's own word since.
+        if old {
+            at = if at.starts_with("slot.") { at[5u64..at.len()].clone() } else { at }
+            item = "${numbered_item(item, word_or(words.view_of(), slot + 3u64, "0"))}${words_from(words.view_of(), slot + 4u64).trim()}"
+        }
+        return renamed_line("item replace${words_from(words[0u64..slot], 1u64)} $at with $item ${word_or(words.view_of(), slot + 2u64, "1")}", begun_in)
+    }
+    if old { flattened_line(words.view_of(), begun_in, books) } else { renamed_line(line, begun_in) }
+}
+
+test "old command words do what they did" {
+    let books = BookStore {}
+    assert todays_line("replaceitem entity Ann hotbar.1 minecraft:bread 4", 2586, books) == "item replace entity Ann hotbar.1 with minecraft:bread 4"
+    assert todays_line("replaceitem block 6 100 14 slot.container.13 minecraft:wool 3 14", 1343, books) == "item replace block 6 100 14 container.13 with minecraft:red_wool 3"
+    assert todays_line("setblock 6 100 14 minecraft:chest 3 replace", 0, books) == "setblock 6 100 14 minecraft:chest[facing=south,type=single,waterlogged=false] replace"
+    assert todays_line("kill @e[type=!Player,r=5,c=1,score_Kills_min=2]", 0, books) == "kill @e[type=!player,sort=nearest,limit=1,distance=..5,scores={Kills=2..}]"
+    assert todays_line("execute @p ~ ~1 ~ /xp 7L Ann", 1343, books) == "execute as @p at @s positioned ~ ~1 ~ run experience add Ann 7 levels"
+    assert todays_line("summon SnowMan 1 2 3 {NoAI:1b}", 0, books) == "summon snow_golem 1 2 3 {NoAI:1b}"
+    assert todays_line("replaceitem x", 3955, books) == "replaceitem x"
+    assert todays_line("setblock 1 2 3 minecraft:grass", 3465, books) == "setblock 1 2 3 minecraft:short_grass"
+    assert todays_line("setblock 1 2 3 iron_chain[axis=y]", 4671, books) == "setblock 1 2 3 minecraft:chain[axis=y]"
+    assert todays_line("gamerule raids false", 4671, books) == "gamerule disableRaids true"
+}

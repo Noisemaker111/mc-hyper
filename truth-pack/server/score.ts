@@ -333,7 +333,7 @@ async function main() {
     phase("building this commit's server", () => (named.length && !against ? buildHere() : build(ROOT, own, CANDIDATES))),
     differs && phase("building trunk's server", () => build(theirs, own, TRUNK)), phase("fetching Mojang's server", stockFolder)]);
   const from = worlds(own), all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
-  const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })));
+  const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
   // A server that plays nothing here has no score here: it is this machine, or it does not start.
   if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);
   const shown = one && /[./]/.test(one) ? all.filter((r) => r.feature === one || idOf(r.feature) === one) : features;
