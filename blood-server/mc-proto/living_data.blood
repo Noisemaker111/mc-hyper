@@ -79,6 +79,20 @@ pub fn step_player_data(mut slots: Vec<SessionSlot>) {
     }
 }
 
+/// Settles which swirls each player has, at the end of their tick; clients hear of them in the next.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateDirtyEffects
+pub fn settle_swirls(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        slots[i].conn.due_swirls.clear()
+        for k in 0u64..slots[i].conn.effects.len() {
+            let id: i32 = slots[i].conn.effects[k].id
+            if id != EFFECT_HEAL && id != EFFECT_HARM { slots[i].conn.due_swirls.push(id) }
+        }
+    }
+}
+
 /// What has changed of the body of the player in slot `i`, told to them and to who watches them.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
@@ -109,8 +123,7 @@ pub fn tell_body(mut slots: Vec<SessionSlot>, i: u64) {
             slots[i].conn.arrow_ticks = arrow_falls_after(slots[i].conn.arrows)
         }
     }
-    let swirls: Vec<i32> = []
-    for e in slots[i].conn.effects.view_of() { if e.id != EFFECT_HEAL && e.id != EFFECT_HARM { swirls.push(e.id) } }
+    let swirls: Vec<i32> = slots[i].conn.due_swirls.clone()
     if swirls != slots[i].conn.shown_swirls {
         let shown: Vec<ActiveEffect> = []
         for id in swirls.view_of() { shown.push(ActiveEffect { id, amplifier: 0, ticks: 1 }) }

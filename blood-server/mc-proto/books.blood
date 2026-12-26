@@ -375,6 +375,29 @@ pub fn write_wire_tag(mut out: std.bytes.Bytes, move tag: anvil.NbtTag) {
     out.push_bytes(all[6u64..all.len() - 1u64])
 }
 
+/// The component at `pos` as packets carry it, as JSON, and where it ends.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.TRUSTED_STREAM_CODEC
+pub fn wire_json(buf: [u8], pos: u64) -> (str, u64) fails { WireError } {
+    let (tag, payload) = read_u8(buf, pos)?
+    let end: u64 = skip_anon_nbt_tag(buf, payload, tag)?
+    // What `write_wire_tag` takes off, put back: a compound holding the one unnamed tag.
+    let whole: Vec<u8> = [anvil.TAG_COMPOUND, 0u8, 0u8, tag, 0u8, 0u8]
+    for b in buf[payload..end] { whole.push(b) }
+    whole.push(anvil.TAG_END)
+    let decoded = try anvil.decode_nbt(whole.view_of())
+    let .Ok(root) = decoded else { fail WireError.InvalidData }
+    if root.value.entries.len() != 1u64 { fail WireError.InvalidData }
+    let out = std.bytes.Bytes.with_capacity(end - pos + 16u64)
+    push_json(mut out, root.value.entries[0u64].tag)
+    (out.to_str() catch { std.Malformed { .. } => "\"\"" }, end)
+}
+
+/// Whether a saved component is bare words, with no style.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
+pub fn is_plain_component(json: str) -> bool { component_tag(json) is .Some(.String { .. }) }
+
 /// A JSON text component as NBT, or `.None` when it is not one. Bare text without style is the plain
 /// string, as stock shortens it.
 ///

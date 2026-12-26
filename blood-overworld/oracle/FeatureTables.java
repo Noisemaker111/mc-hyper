@@ -24,7 +24,7 @@ import net.minecraft.world.level.levelgen.placement.*;
 import net.minecraft.world.level.material.*;
 
 /**
- * Writes features_1211.blood: every overworld feature in the order the game gives them their randoms, as one list of numbers that
+ * Writes features_1211.blood: every feature of the overworld, the Nether and the End in the order the game gives them their randoms, as one list of numbers that
  * features.blood reads. A feature of a kind that is not ported yet becomes SKIP; the run prints their names.
  */
 public final class FeatureTables {
@@ -39,6 +39,7 @@ public final class FeatureTables {
     static final Set<String> survivors = new TreeSet<>();
     static final Set<BlockState> plain = new HashSet<>(), mushroom = new HashSet<>(), cane = new HashSet<>(), seagrass = new HashSet<>(), tallSeagrass = new HashSet<>(), dead = new HashSet<>(), lily = new HashSet<>(), cactus = new HashSet<>(), blossom = new HashSet<>(), propagule = new HashSet<>(), roots = new HashSet<>(), azalea = new HashSet<>(), dripleaf = new HashSet<>();
     static final List<Integer> noises = new ArrayList<>();
+    static final Set<BlockState> low = new HashSet<>();
 
     static Object get(Object o, String f) { return TerrainGraph.get(o, f); }
     static Object shared(Class<?> c, String f) { try { var g = c.getDeclaredField(f); g.setAccessible(true); return g.get(null); } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); } }
@@ -149,6 +150,8 @@ public final class FeatureTables {
         else if (b instanceof HangingRootsBlock) roots.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof AzaleaBlock) azalea.addAll(b.getStateDefinition().getPossibleStates());
         else if (b instanceof CarpetBlock) { /* SET_CARPET */ }
+        else if (b instanceof RootsBlock || b instanceof FungusBlock || b instanceof NetherSproutsBlock) low.addAll(b.getStateDefinition().getPossibleStates());
+        else if (b instanceof BaseFireBlock) { /* the features that light it ask for a full block it burns on first */ }
         else if (b instanceof SmallDripleafBlock) {
             if (s.getValue(BlockStateProperties.WATERLOGGED) || s.getValue(DoublePlantBlock.HALF) != DoubleBlockHalf.LOWER || id(s) - 1 != id(s.setValue(BlockStateProperties.WATERLOGGED, true)) || id(s) - 2 != id(s.setValue(DoublePlantBlock.HALF, DoubleBlockHalf.UPPER))) throw new Unported("halves of " + s);
             dripleaf.add(s); return;
@@ -346,6 +349,11 @@ public final class FeatureTables {
             case "SurfaceWaterDepthFilter": return new int[]{10, num(m, "maxWaterDepth"), 0, 0, 0};
             case "EnvironmentScanPlacement": return new int[]{11, ((Direction) get(m, "directionOfSearch")).getStepY(), predicate(get(m, "targetCondition")), predicate(get(m, "allowedSearchCondition")), num(m, "maxSteps")};
             case "RandomOffsetPlacement": return new int[]{12, number(get(m, "xzSpread")), number(get(m, "ySpread")), 0, 0};
+            case "CountOnEveryLayerPlacement": return new int[]{14, number(get(m, "count")), 0, 0, 0};
+            case "FixedPlacement": {
+                List<?> p = (List<?>) get(m, "positions"); if (p.size() != 1) throw new Unported("places");
+                Vec3i v = (Vec3i) p.get(0); return new int[]{15, v.getX(), v.getY(), v.getZ(), 0};
+            }
             case "CarvingMaskPlacement": {
                 if (!get(m, "step").toString().equals("LIQUID")) throw new Unported("mask");
                 return new int[]{13, 0, 0, 0, 0};
@@ -369,8 +377,8 @@ public final class FeatureTables {
         String n = BuiltInRegistries.FEATURE.getKey(f.feature()).getPath();
         Object c = f.config();
         switch (n) {
-            case "ore": {
-                List<Integer> l = new ArrayList<>(List.of(1, num(c, "size"), real((Float) get(c, "discardChanceOnAirExposure"))));
+            case "ore", "scattered_ore": {
+                List<Integer> l = new ArrayList<>(List.of(n.equals("ore") ? 1 : 42, num(c, "size"), real((Float) get(c, "discardChanceOnAirExposure"))));
                 List<?> t = (List<?>) get(c, "targetStates");
                 l.add(t.size());
                 for (Object o : t) {
@@ -477,8 +485,51 @@ public final class FeatureTables {
             case "pointed_dripstone": return put(37, real((Float) get(c, "chanceOfTallerDripstone")), real((Float) get(c, "chanceOfDirectionalSpread")), real((Float) get(c, "chanceOfSpreadRadius2")), real((Float) get(c, "chanceOfSpreadRadius3")));
             case "block_pile": return put(40, provider(get(c, "stateProvider"), false));
             case "fossil": return put(39, num(c, "maxEmptyCornersAllowed"), ((List<?>) get(c, "fossilStructures")).size(), processors(get(c, "fossilProcessors")), processors(get(c, "overlayProcessors")));
+            case "glowstone_blob": return put(41);
+            case "basalt_pillar": return put(43);
+            case "weeping_vines": return put(44);
+            case "huge_fungus":
+                if ((Boolean) get(c, "planted")) throw new Unported("planted fungus");
+                return put(45, id((BlockState) get(c, "validBaseState")), id((BlockState) get(c, "stemState")), id((BlockState) get(c, "hatState")), id((BlockState) get(c, "decorState")), predicate(get(c, "replaceableBlocks")));
+            case "nether_forest_vegetation": return put(46, provider(get(c, "stateProvider"), true), num(c, "spreadWidth"), num(c, "spreadHeight"));
+            case "twisting_vines": return put(47, num(c, "spreadWidth"), num(c, "spreadHeight"), num(c, "maxHeight"));
+            case "delta_feature": return put(48, id((BlockState) get(c, "contents")), id((BlockState) get(c, "rim")), number(get(c, "size")), number(get(c, "rimSize")));
+            case "basalt_columns": return put(49, number(get(c, "reach")), number(get(c, "height")));
+            case "netherrack_replace_blobs": return put(50, id((BlockState) get(c, "targetState")), id((BlockState) get(c, "replaceState")), number(get(c, "radius")));
+            case "end_spike":
+                if (!((List<?>) get(c, "spikes")).isEmpty() || (Boolean) get(c, "crystalInvulnerable")) throw new Unported("spikes");
+                return put(51);
+            case "end_platform": return put(52);
+            case "end_gateway": {
+                Vec3i v = (Vec3i) ((Optional<?>) get(c, "exit")).get();
+                return put(53, v.getX(), v.getY(), v.getZ(), (Boolean) get(c, "exact") ? 1 : 0);
+            }
+            case "chorus_plant": return put(54);
+            case "end_island": return put(55);
             default: throw new Unported(n);
         }
+    }
+
+    /** The features of a world whose biomes are listed by hand in its ground's file, `of` in that order. */
+    static void world(HolderLookup.Provider all, String name, BiomeSource source, List<String> of, int words) {
+        GroundTables.low = 0; GroundTables.high = 127;
+        var steps = FeatureSorter.buildFeaturesPerStep(List.copyOf(source.possibleBiomes()), h -> h.value().getGenerationSettings().features(), true);
+        Map<PlacedFeature, Holder<PlacedFeature>> holders = new IdentityHashMap<>(); Map<PlacedFeature, String> names = new IdentityHashMap<>();
+        all.lookupOrThrow(Registries.PLACED_FEATURE).listElements().forEach(h -> { holders.put(h.value(), h); names.put(h.value(), h.key().location().getPath()); });
+        List<String> starts = new ArrayList<>(), places = new ArrayList<>(), has = new ArrayList<>(); List<PlacedFeature> flat = new ArrayList<>();
+        for (var s : steps) { starts.add("" + flat.size()); for (PlacedFeature p : s.features()) { if (flat.contains(p)) throw new IllegalStateException("in two steps"); flat.add(p); places.add("" + placed(holders.get(p))); } }
+        while (starts.size() < 12) starts.add("" + flat.size());
+        if (flat.size() > words * 64) throw new IllegalStateException("features of " + name);
+        for (String b : of) {
+            long[] w = new long[words];
+            for (var l : all.lookupOrThrow(Registries.BIOME).getOrThrow(ResourceKey.create(Registries.BIOME, net.minecraft.resources.ResourceLocation.parse(b))).value().getGenerationSettings().features())
+                for (var h : l) { int i = flat.indexOf(h.value()); w[i >> 6] |= 1L << (i & 63); }
+            for (long x : w) has.add(Long.toUnsignedString(x));
+        }
+        ClimateTables.source = "biome/FeatureSorter.buildFeaturesPerStep";
+        ClimateTables.array(name + "_FEATURE_STEPS", "u64", "As `FEATURE_STEPS`, of " + flat.stream().map(names::get).toList() + ".", starts);
+        ClimateTables.array(name + "_FEATURE_AT", "u64", "As `FEATURE_AT`.", places);
+        ClimateTables.array(name + "_BIOME_FEATURES", "u64", "As `BIOME_FEATURES`, by `" + name + "_BIOMES`.", has);
     }
 
     /** A FloatProvider. */
@@ -522,6 +573,7 @@ public final class FeatureTables {
     static void state(String name, String why, BlockState s) { GroundTables.one(name, "u16", why, id(s)); }
     static void set(String name, String why, int s) { GroundTables.one(name, "u64", why, s); }
 
+    @SuppressWarnings("unchecked")
     public static void main(String[] a) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -723,6 +775,45 @@ public final class FeatureTables {
         for (Direction d : new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST}) chests.add("" + id(Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, d)));
         ClimateTables.array("CHESTS", "u16", "A chest facing north, east, south, west.", chests);
 
+        // the other worlds come last, so that nothing before them moves
+        var nether = all.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST).getOrThrow(MultiNoiseBiomeSourceParameterLists.NETHER);
+        world(all, "NETHER", MultiNoiseBiomeSource.createFromPreset(nether), nether.value().parameters().values().stream().map(v -> v.getSecond().unwrapKey().get().location().toString()).toList(), words);
+        world(all, "END", TheEndBiomeSource.create(all.lookupOrThrow(Registries.BIOME)), List.of("minecraft:the_end", "minecraft:end_highlands", "minecraft:end_midlands", "minecraft:small_end_islands", "minecraft:end_barrens"), words);
+        ClimateTables.source = "block/state/BlockBehaviour$BlockStateBase";
+        Set<Block> nylium = tag(net.minecraft.tags.BlockTags.NYLIUM);
+        if (!dirt.contains(Blocks.MYCELIUM)) throw new IllegalStateException("fungus and roots stand on different soil");
+        set("SET_LOW_PLANT", "Roots, fungus and sprouts of the Nether.", set(low::contains));
+        set("SET_LOW_SOIL", "What they stand on.", set(s -> nylium.contains(s.getBlock()) || s.is(Blocks.SOUL_SOIL) || dirt.contains(s.getBlock()) || s.is(Blocks.FARMLAND)));
+        set("SET_NYLIUM", "Nylium.", set(s -> nylium.contains(s.getBlock())));
+        set("SET_REPLACEABLE", "Blocks others can be built over.", set(BlockState::canBeReplaced));
+        List<Block> kept = (List<Block>) shared(DeltaFeature.class, "CANNOT_REPLACE"), bare = (List<Block>) shared(BasaltColumnsFeature.class, "CANNOT_PLACE_ON");
+        set("SET_NO_DELTA", "What a delta of lava does not take the place of.", set(s -> s.is(Blocks.LAVA) || kept.contains(s.getBlock())));
+        set("SET_NO_COLUMN", "What no column of basalt stands on.", set(s -> bare.contains(s.getBlock())));
+        set("SET_BASALT", "Basalt.", set(s -> s.is(Blocks.BASALT)));
+        set("SET_GLOWS_UNDER", "What glowstone hangs from.", set(s -> s.is(Blocks.NETHERRACK) || s.is(Blocks.BASALT) || s.is(Blocks.BLACKSTONE)));
+        set("SET_OPEN", "Air, water and lava.", set(s -> s.isAir() || s.is(Blocks.WATER) || s.is(Blocks.LAVA)));
+        set("SET_CHORUS", "Chorus plants and flowers.", set(s -> s.is(Blocks.CHORUS_PLANT) || s.is(Blocks.CHORUS_FLOWER)));
+        ClimateTables.source = "block/Blocks.<clinit>";
+        state("GLOWSTONE", "Glowstone.", Blocks.GLOWSTONE.defaultBlockState());
+        for (Block b : List.of(Blocks.WEEPING_VINES, Blocks.TWISTING_VINES)) for (int i = 0; i < 26; i++) if (id(b.defaultBlockState().setValue(GrowingPlantHeadBlock.AGE, i)) != id(b.defaultBlockState()) + i) throw new IllegalStateException("ages of " + b);
+        ClimateTables.array("WEEPING_VINES", "u16", "The end of weeping vines at age 0, older ones after it, and what is over it.", List.of("" + id(Blocks.WEEPING_VINES.defaultBlockState()), "" + id(Blocks.WEEPING_VINES_PLANT.defaultBlockState())));
+        ClimateTables.array("TWISTING_VINES", "u16", "The same of twisting vines, which grow up.", List.of("" + id(Blocks.TWISTING_VINES.defaultBlockState()), "" + id(Blocks.TWISTING_VINES_PLANT.defaultBlockState())));
+        state("FIRE", "Fire on top of a block.", Blocks.FIRE.defaultBlockState());
+        state("END_GATEWAY", "A gateway of the End.", Blocks.END_GATEWAY.defaultBlockState());
+        BlockState bars = Blocks.IRON_BARS.getStateDefinition().getPossibleStates().get(0), pipe = Blocks.CHORUS_PLANT.getStateDefinition().getPossibleStates().get(0);
+        for (BlockState s : Blocks.IRON_BARS.getStateDefinition().getPossibleStates()) {
+            int bits = 0;
+            for (BooleanProperty q : List.of(IronBarsBlock.EAST, IronBarsBlock.NORTH, IronBarsBlock.SOUTH, IronBarsBlock.WATERLOGGED, IronBarsBlock.WEST)) bits = bits * 2 + (s.getValue(q) ? 0 : 1);
+            if (id(s) != id(bars) + bits) throw new IllegalStateException("bars " + s);
+        }
+        for (BlockState s : Blocks.CHORUS_PLANT.getStateDefinition().getPossibleStates()) {
+            int bits = 0;
+            for (BooleanProperty q : List.of(PipeBlock.DOWN, PipeBlock.EAST, PipeBlock.NORTH, PipeBlock.SOUTH, PipeBlock.UP, PipeBlock.WEST)) bits = bits * 2 + (s.getValue(q) ? 0 : 1);
+            if (id(s) != id(pipe) + bits) throw new IllegalStateException("chorus " + s);
+        }
+        state("IRON_BARS", "Iron bars joined all round, in water; a set bit for what is missing: east, north, south, the water, west.", bars);
+        state("CHORUS_PLANT", "A chorus plant joined every way; a set bit for a missing one: down, east, north, south, up, west.", pipe);
+        state("CHORUS_FLOWER", "A chorus flower of age 5.", Blocks.CHORUS_FLOWER.defaultBlockState().setValue(ChorusFlowerBlock.AGE, 5));
         ClimateTables.source = "biome/FeatureSorter.buildFeaturesPerStep";
         ClimateTables.array("FEATURE_STEPS", "u64", "Where each step's features begin among them all.", starts);
         ClimateTables.array("FEATURE_NAMES", "str", "Every overworld feature, in the game's order.", said);
@@ -736,12 +827,12 @@ public final class FeatureTables {
         ClimateTables.source = "levelgen/feature/stateproviders/NoiseBasedStateProvider.<init>";
         ClimateTables.array("PICK_OCTAVES", "i32", "The octaves of the noises flowers are picked by.", noises.stream().map(String::valueOf).toList());
         ClimateTables.source = "block/state/BlockBehaviour$BlockStateBase.is";
-        if (sets.size() > 128) throw new IllegalStateException("more sets than bits");
+        if (sets.size() > 192) throw new IllegalStateException("more sets than bits");
         java.math.BigInteger[] mask = new java.math.BigInteger[states.size()]; Arrays.fill(mask, java.math.BigInteger.ZERO);
         int bit = 0;
         for (BitSet b : sets.keySet()) { for (int i = b.nextSetBit(0); i >= 0; i = b.nextSetBit(i + 1)) mask[i] = mask[i].setBit(bit); bit++; }
         List<java.math.BigInteger> kinds = new ArrayList<>();
-        var low = java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE);
+        var word = java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE);
         List<String> runs = new ArrayList<>();
         for (int i = 0; i < mask.length; ) {
             int e = i;
@@ -751,7 +842,7 @@ public final class FeatureTables {
             i = e;
         }
         GroundTables.one("STATES", "u64", "How many block states there are.", states.size());
-        ClimateTables.array("STATE_KINDS", "u64", "The sets of blocks a state can be in, a bit each, two words a kind.", kinds.stream().flatMap(k -> java.util.stream.Stream.of(k.and(low), k.shiftRight(64))).map(String::valueOf).toList());
+        ClimateTables.array("STATE_KINDS", "u64", "The sets of blocks a state can be in, a bit each, three words a kind.", kinds.stream().flatMap(k -> java.util.stream.Stream.of(k.and(word), k.shiftRight(64).and(word), k.shiftRight(128))).map(String::valueOf).toList());
         ClimateTables.array("STATE_RUNS", "u16", "The states in order: how many alike, and which of `STATE_KINDS`.", runs);
         Files.writeString(Path.of(a[0]), out.toString().stripTrailing() + "\n");
         System.out.println(flat.size() + " features, " + pool.size() + " numbers, " + sets.size() + " sets, " + states.size() + " states, " + skipped.size() + " skipped");

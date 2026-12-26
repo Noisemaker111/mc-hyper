@@ -25,5 +25,7 @@ public abstract class Level implements CollisionGetter {
     public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return null; }
     public java.util.stream.Stream<net.minecraft.world.level.block.state.BlockState> getBlockStatesIfLoaded(AABB b) { return null; }
     public java.util.Collection<?> getPartEntities() { return null; }
+    public <T extends Entity> java.util.List<T> getEntitiesOfClass(Class<T> c, AABB b, java.util.function.Predicate<? super T> p) { return null; }
+    public <T extends Entity> java.util.List<T> getEntities(net.minecraft.world.level.entity.EntityTypeTest<Entity, T> t, AABB b, java.util.function.Predicate<? super T> p) { return null; }
     public java.util.Optional<net.minecraft.core.BlockPos> findSupportingBlock(Entity e, AABB b) { return null; }
 }
