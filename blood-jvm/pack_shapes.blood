@@ -18,6 +18,9 @@ const EVEN_SHAPE: str = "net/minecraft/class_249"
 const LISTED_SHAPE: str = "net/minecraft/class_245"
 const EVEN_PLANES: str = "net/minecraft/class_246"
 const PLANE_LIST: str = "it/unimi/dsi/fastutil/doubles/DoubleArrayList"
+/// `SupportType.isSupporting`, in the class of each of its three kinds.
+const SUPPORT: [str; 3] = ["net/minecraft/class_5431$$1", "net/minecraft/class_5431$$2", "net/minecraft/class_5431$$3"]
+const CARRIES: str = "method_30367"
 const SHAPE_ARG: str = "(Lnet/minecraft/class_265;)Z"
 /// A level with nothing in it and the place 0 0 0: what a state is asked about with no world around it.
 const NOWHERE: str = "Lnet/minecraft/class_1922;Lnet/minecraft/class_2338;"
@@ -55,6 +58,8 @@ pub struct PackShapes {
     faces: Map<u32, u32>
     /// What each of its faces carries, as the game's array of six by three.
     sturdy: Map<u32, u32>
+    /// The state whose faces are being asked about and what they carry (`carried`).
+    asked: (u32, u32)
     /// What is kept from collection for the above.
     held: Vec<u32>
     /// Shapes that answer for every other shape like them, by `solid_mark`; mods make the same shape again for each state.
@@ -69,13 +74,20 @@ pub struct PackShapes {
 }
 
 /// @derived none
-pub fn PackShapes.none() -> PackShapes { PackShapes { full: Map.new(), large: Map.new(), faces: Map.new(), sturdy: Map.new(), held: [], alike: Map.new(), known: Set.new(), classes: Map.new(), ops: Map.new(), ends: [] } }
+pub fn PackShapes.none() -> PackShapes { PackShapes { full: Map.new(), large: Map.new(), faces: Map.new(), sturdy: Map.new(), asked: (0u32, 0u32), held: [], alike: Map.new(), known: Set.new(), classes: Map.new(), ops: Map.new(), ends: [] } }
 
 /// @derived none
-priv fn shapes_answer(owner: str, name: str) -> bool { owner == SHAPE_CACHE && name == "<init>" || owner == GAME_BLOCK && name == IS_FULL || owner == SHAPES && (name == JOIN || name == JOIN_ONLY || name == JOIN_ANY) || owner == ANY_SHAPE && name == OPTIMIZE }
+priv fn shapes_answer(owner: str, name: str) -> bool { owner == SHAPE_CACHE && name == "<init>" || owner == GAME_BLOCK && name == IS_FULL || owner == SHAPES && (name == JOIN || name == JOIN_ONLY || name == JOIN_ANY) || owner == ANY_SHAPE && name == OPTIMIZE || support_kind(owner) >= 0i32 && name == CARRIES }
+
+/// Which of the game's three kinds of support a class is (FULL, CENTER, RIGID), or -1.
+/// @derived net/minecraft/world/level/block/SupportType
+priv fn support_kind(owner: str) -> i32 {
+    for i in 0u64..SUPPORT.len() { if owner == SUPPORT[i] { return i.to_i64().to_i32() } }
+    -1i32
+}
 
 /// @derived none
-priv fn shape_owner(owner: str) -> bool { owner == SHAPE_CACHE || owner == GAME_BLOCK || owner == SHAPES || owner == ANY_SHAPE }
+priv fn shape_owner(owner: str) -> bool { owner == SHAPE_CACHE || owner == GAME_BLOCK || owner == SHAPES || owner == ANY_SHAPE || support_kind(owner) >= 0i32 }
 
 /// Whether a mod's hook is called from this method.
 /// @derived JVMS §6.5 invokestatic, invokevirtual
@@ -98,7 +110,7 @@ priv fn calls_a_hook(c: LoadedClass, i: u64) -> bool {
 /// @derived none
 priv fn takes_shapes(vm: Vm, c: LoadedClass, i: u64) -> bool {
     if calls_a_hook(c, i) { return false }
-    for kind in ["1", "2", "3"] { if vm.state.image.classes.lookup(game_name(vm, "net/minecraft/class_5431$$$kind")) is .Some(k) && k.flags == IMAGE_WOVEN { return false } }
+    for kind in SUPPORT { if changed_by_mod(vm, game_name(vm, kind)) { return false } }
     true
 }
 
@@ -478,13 +490,31 @@ priv fn sturdy_of(mut vm: Vm, state: u32, directions: [u32], sp: u64, base: u64)
     let kinds = call_static(mut vm, "net/minecraft/class_5431", "values()[Lnet/minecraft/class_5431;", [], sp, base)?
     let carries: Vec<i8> = []
     for d in directions {
-        for kind in vm.objects_of(kinds) { carries.push(jval_as_int(call_on(mut vm, kind, "method_30367", "(Lnet/minecraft/class_2680;${NOWHERE}Lnet/minecraft/class_2350;)Z", [.Ref { id: state }, empty, origin, .Ref { id: d }], sp, base)?)?.to_i64().to_i8()) }
+        for kind in vm.objects_of(kinds) { carries.push(jval_as_int(call_on(mut vm, kind, "$OWN_CODE$CARRIES", "(Lnet/minecraft/class_2680;${NOWHERE}Lnet/minecraft/class_2350;)Z", [.Ref { id: state }, empty, origin, .Ref { id: d }], sp, base)?)?.to_i64().to_i8()) }
     }
     let array = vm.state.heap.alloc_byte_array(move carries)
     hold_shape(mut vm, shape)
     hold_shape(mut vm, array)
     vm.state.image.shapes.sturdy.insert(shape, array)
     array
+}
+
+/// Whether one face of a state carries something. The game asks it eighteen times in a row about a state with no world around
+/// it, from the first face and kind to the last, each time making the state's shape again; the first makes all the answers.
+/// A constructor of `BlockStateBase$$Cache` that a mod has a hook in still asks this way.
+/// @derived net/minecraft/world/level/block/SupportType.isSupporting
+priv fn carried(mut vm: Vm, kind: i32, args: [JvmVal], sp: u64, base: u64) -> Option<bool> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let state = jval_as_ref(args[1u64])?
+    if jval_as_ref(args[2u64])? != vm.static_object("net/minecraft/class_2682", "field_12294") || jval_as_ref(args[3u64])? != vm.static_object("net/minecraft/class_2338", "field_10980") { return .None }
+    let face = number_field(vm, jval_as_ref(args[4u64])?, "ordinal")
+    if vm.state.image.shapes.asked.0 != state || face == 0i32 && kind == 0i32 {
+        let directions = vm.objects_of(vm.static_object(SHAPE_CACHE, "field_16559"))
+        if directions.is_empty() { return .None }
+        let all = sturdy_of(mut vm, state, directions.view_of(), sp, base)?
+        vm.state.image.shapes.asked = (state, all)
+    }
+    let answers = vm.bytes_of(vm.state.image.shapes.asked.1)
+    .Some(answers.view_of()[(face * 3i32 + kind).to_i64().to_u64()] != 0u8)
 }
 
 /// Fills in what a state keeps. False when it is one the game refuses, which its own code is then left to say.
@@ -547,6 +577,10 @@ priv fn shape_answer(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64,
         let shape = "Lnet/minecraft/class_265;"
         if owner == ANY_SHAPE { return .Some(call_on(mut vm, jval_as_ref(args[0u64])?, "$OWN_CODE$name", "()$shape", [], sp, base)?) }
         return run_static(mut vm, SHAPES, "$OWN_CODE$name($shape${shape}Lnet/minecraft/class_247;)${if name == JOIN_ANY { "Z" } else { shape }}", args, sp, base)?
+    }
+    if support_kind(owner) >= 0i32 {
+        if carried(mut vm, support_kind(owner), args, sp, base)? is .Some(yes) { return .Some(jval_int(if yes { 1i32 } else { 0i32 })) }
+        return .Some(call_on(mut vm, jval_as_ref(args[0u64])?, "$OWN_CODE$CARRIES", "(Lnet/minecraft/class_2680;${NOWHERE}Lnet/minecraft/class_2350;)Z", [args[1u64], args[2u64], args[3u64], args[4u64]], sp, base)?)
     }
     let cache = jval_as_ref(args[0u64])?
     if !fill_shape_cache(mut vm, cache, jval_as_ref(args[1u64])?, sp, base)? { let _said = call_on(mut vm, cache, "$OWN_CODE<init>", game_descriptor(vm, "(Lnet/minecraft/class_2680;)V"), [args[1u64]], sp, base)? }

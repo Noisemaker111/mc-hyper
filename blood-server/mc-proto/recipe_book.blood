@@ -63,6 +63,10 @@ pub struct RecipeBook {
     /// Recipes whose items carry data only a mod can read: they are told to clients, and not worked by the server.
     pub unread: Vec<str> = []
     last: str = ""
+    /// The recipe read next, where it starts, and how many there are.
+    next: u64 = 0u64
+    at: u64 = 0u64
+    count: u64 = 0u64
     /// Where each choice of items starts in `items`, and where it ends.
     choices: Vec<(u64, u64)> = []
     items: Vec<i32> = []
@@ -80,9 +84,11 @@ pub fn RecipeBook.accepts(book: RecipeBook, choice: u64, item_id: i32) -> bool {
 /// @derived net/minecraft/world/item/crafting/Ingredient.isEmpty
 pub fn RecipeBook.blank(book: RecipeBook, choice: u64) -> bool { book.choices[choice].0 == book.choices[choice].1 }
 
-/// @derived net/minecraft/world/item/crafting/Ingredient.CONTENTS_STREAM_CODEC
+/// @derived net/minecraft/world/item/crafting/Ingredient.CONTENTS_STREAM_CODEC, net/neoforged/neoforge/common/crafting/ICustomIngredient
 priv fn RecipeBook.read_choice(mut book: RecipeBook, wire: [u8], mut p: u64, mut books: BookStore) -> u64 fails { WireError } {
     let (n, first) = read_varint(wire, p)?
+    // NeoForge sends -1 before an ingredient of a mod's own kind, whose data only the mod can read.
+    if n < 0 { fail WireError.InvalidData }
     p = first
     let from: u64 = book.items.len()
     for _i in 0i32..n { book.items.push(read_made(wire, mut p, mut books)?.item_id) }
@@ -168,37 +174,77 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.STREAM_CODEC
 pub fn RecipeBook.read(packet: [u8], ends: [u64], mut books: BookStore) -> RecipeBook fails { WireError } {
+    let book = RecipeBook.open(packet)?
+    let _asks: Option<(u64, i32)> = book.read_on(packet, ends, mut books)
+    book.close(packet)?
+    book
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.STREAM_CODEC
+pub fn RecipeBook.open(packet: [u8]) -> RecipeBook fails { WireError } {
     let book = RecipeBook {}
     let p: u64 = 0u64
-    let count: u64 = read_count(packet, mut p)?.to_i64().to_u64()
-    for i in 0u64..count {
+    book.count = read_count(packet, mut p)?.to_i64().to_u64()
+    book.at = p
+    book
+}
+
+/// Reads recipes until the last, or until one holds a component only the pack can measure (`ItemExtras.measuring`): where
+/// its value starts, and its number. With its end told (`ItemExtras.ends`), or the recipe passed over, reading goes on there.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateRecipesPacket.STREAM_CODEC
+pub fn RecipeBook.read_on(mut book: RecipeBook, packet: [u8], ends: [u64], mut books: BookStore) -> Option<(u64, i32)> {
+    while book.next < book.count {
+        let i: u64 = book.next
+        let p: u64 = book.at
+        books.extras.unknown = .None
         let one = try book.read_one(packet, mut p, mut books)
         let .Ok(whole) = one else {
+            if books.extras.unknown is .Some(asked) { return .Some(asked) }
             // The game says where each recipe ends: one whose items carry data only a mod can read is not worked, and the
             // ones after it still are.
             if i < ends.len() {
-                book.unread.push(book.last.clone())
-                p = ends[i]
+                book.pass_over(ends)
                 continue
             }
             book.stuck = "${book.last} (recipe $i) cannot be read: ${one}, stopped at byte $p"
-            break
+            return .None
         }
         if i < ends.len() {
             if whole && p != ends[i] {
                 book.stuck = "${book.last} (recipe $i of ${ends.len()}) read to byte $p, where the game says it ends at ${ends[i]}"
-                break
+                return .None
             }
             p = ends[i]
         } else if !whole {
             book.stuck = "${book.last} (recipe $i) is of a kind only its mod can read, and the game did not say where it ends"
-            break
+            return .None
         }
+        book.at = p
+        book.next = i + 1u64
     }
-    if book.stuck.is_empty() && p != packet.len() { fail .InvalidData }
+    .None
+}
+
+/// Where the recipe read next ends in the packet.
+///
+/// @derived none
+pub fn RecipeBook.next_end(book: RecipeBook, ends: [u64]) -> u64 { ends[book.next] }
+
+/// The recipe read next is one only a mod can work.
+///
+/// @derived none
+pub fn RecipeBook.pass_over(mut book: RecipeBook, ends: [u64]) {
+    book.unread.push(book.last.clone())
+    book.at = ends[book.next]
+    book.next += 1u64
+}
+
+/// @derived net/minecraft/world/item/crafting/RecipeManager.apply
+pub fn RecipeBook.close(mut book: RecipeBook, packet: [u8]) fails { WireError } {
+    if book.stuck.is_empty() && book.at != packet.len() { fail .InvalidData }
     book.cuts.sort_by { a, b => if a.key < b.key { .Less } else if b.key < a.key { .Greater } else { .Equal } }
     book.packet = packet.to_vec()
-    book
 }
 
 /// The game's own recipes, as a stock server sends them.
@@ -320,4 +366,25 @@ test "every stock recipe is read from the packet a stock server sends" {
     assert book.cooks.len() == 103u64
     assert book.cuts.len() == 250u64
     assert book.coded.is_empty()
+}
+
+test "a recipe with an ingredient of a mod's own kind is passed over, and the ones after it are read" {
+    // Two stonecutting recipes: the first takes NeoForge's -1 and an ingredient of a mod's kind, the second takes stone.
+    let packet = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut packet, 2)
+    let ends: Vec<u64> = []
+    for custom in [true, false] {
+        write_string(mut packet, if custom { "mod:odd" } else { "mod:plain" })
+        write_varint(mut packet, KIND_STONECUTTING)
+        write_string(mut packet, "")
+        write_varint(mut packet, if custom { -1 } else { 1 })
+        let taken: Vec<u8> = if custom { [4u8, 9u8] } else { [1u8, 1u8, 0u8, 0u8] }
+        for b in taken.view_of() { packet.push_byte(b) }
+        for b in [1u8, 2u8, 0u8, 0u8] { packet.push_byte(b) }
+        ends.push(packet.len())
+    }
+    let .Ok(book) = try RecipeBook.read(packet.view_of(), ends.view_of(), mut BookStore {}) else { assert false }
+    assert book.stuck.is_empty()
+    assert book.unread.len() == 1u64 && book.unread[0u64] == "mod:odd"
+    assert book.cuts.len() == 1u64 && book.accepts(book.cuts[0u64].from, 1)
 }

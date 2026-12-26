@@ -1187,23 +1187,27 @@ pub fn BlockPalette.compact(mut p: BlockPalette) {
     p.data = rebuilt.data
 }
 
+/// @derived net/minecraft/world/level/block/Block.getId
+priv fn number_in(numbers: [u32], state: u32) -> u32 { if state.to_u64() < numbers.len() { numbers[state.to_u64()] } else { state } }
+
 /// Encodes `BlockPalette` in the exact Minecraft 1.21.1 Chunk Data packet wire format:
 /// - `SingleValue`: `u8(0)`, `VarInt(state_id)`, `VarInt(0)`
 /// - `Indirect`: `u8(4..=8)`, `VarInt(palette.len)`, `VarInt(state_id)...`, `VarInt(data.len)`, `u64_be...`
 /// - `Direct`: `u8(global_bits)`, `VarInt(data.len)`, `u64_be...`, where `global_bits` is what the client's registry of
 ///   block states makes of its size (`global_bits_for`), however wide this section holds its own.
-pub fn BlockPalette.encode_wire_into(p: BlockPalette, global_bits: u8, mut out: std.bytes.Bytes) {
+/// `numbers` is what the client calls each state (`ModBlocks.sent`), empty when it calls them as they are here.
+pub fn BlockPalette.encode_wire_into(p: BlockPalette, global_bits: u8, numbers: [u32], mut out: std.bytes.Bytes) {
     match p.mode {
         .SingleValue => {
             out.push_byte(0u8)
-            write_var_int(mut out, p.single_state.to_i32())
+            write_var_int(mut out, number_in(numbers, p.single_state).to_i32())
             write_var_int(mut out, 0i32)
         },
         .Indirect => {
             out.push_byte(p.bits_per_entry)
             write_var_int(mut out, p.palette.len().to_i32())
             for i in 0u64..p.palette.len() {
-                write_var_int(mut out, p.palette[i].to_i32())
+                write_var_int(mut out, number_in(numbers, p.palette[i]).to_i32())
             }
             write_var_int(mut out, p.data.len().to_i32())
             for i in 0u64..p.data.len() {
@@ -1212,6 +1216,15 @@ pub fn BlockPalette.encode_wire_into(p: BlockPalette, global_bits: u8, mut out: 
         },
         .Direct => {
             assert p.bits_per_entry <= global_bits
+            if !numbers.is_empty() {
+                let per: u64 = 64u64 / global_bits.to_u64()
+                let packed: Vec<u64> = Vec.filled<u64>(packed_long_count(global_bits), 0u64)
+                for i in 0u64..SECTION_VOLUME { packed[i / per] = packed[i / per] | number_in(numbers, p.get(i)).to_u64() << (i % per * global_bits.to_u64()) }
+                out.push_byte(global_bits)
+                write_var_int(mut out, packed.len().to_i32())
+                for word in packed { out.push_u64_be(word) }
+                return
+            }
             let words: Vec<u64> = if p.bits_per_entry == global_bits { [] } else { repacked_indirect_words(p.data.view_of(), p.bits_per_entry, global_bits) }
             let sent = if p.bits_per_entry == global_bits { p.data.view_of() } else { words.view_of() }
             out.push_byte(global_bits)
@@ -1241,12 +1254,29 @@ test "a direct section goes out at the width the client's registry makes of its 
     let _ = p.set(5u64, 26683u32)
     assert global_bits_for(26684u64) == 15u8 && global_bits_for(93473u64) == 17u8 && global_bits_for(65536u64) == 16u8 && global_bits_for(65537u64) == 17u8
     let out = std.bytes.Bytes.new()
-    p.encode_wire_into(17u8, mut out)
+    p.encode_wire_into(17u8, [], mut out)
     let wide = BlockPalette { mode: .Direct, single_state: 0u32, bits_per_entry: 17u8, palette: [], data: pack_non_spanning(states.view_of(), 17u8) }
     let want = std.bytes.Bytes.new()
     states[5u64] = 26683u32
     let wide2 = BlockPalette { mode: .Direct, single_state: 0u32, bits_per_entry: 17u8, palette: [], data: pack_non_spanning(states.view_of(), 17u8) }
-    wide2.encode_wire_into(17u8, mut want)
+    wide2.encode_wire_into(17u8, [], mut want)
     assert out.view_of() == want.view_of()
     assert wide.bits_per_entry == 17u8
+}
+
+test "a section goes out in the numbers the client has for its states" {
+    // Every state from 5 on is one later there.
+    let numbers: Vec<u32> = []
+    for i in 0u32..400u32 { numbers.push(if i < 5u32 { i } else { i + 1u32 }) }
+    for kinds in [1u64, 20u64, 300u64] {
+        let (here, there): (Vec<u32>, Vec<u32>) = ([], [])
+        for i in 0u64..SECTION_VOLUME {
+            here.push((i % kinds + 4u64).to_u32())
+            there.push(numbers[i % kinds + 4u64])
+        }
+        let (sent, want) = (std.bytes.Bytes.with_capacity(8192u64), std.bytes.Bytes.with_capacity(8192u64))
+        BlockPalette.from_states(here.view_of()).encode_wire_into(15u8, numbers.view_of(), mut sent)
+        BlockPalette.from_states(there.view_of()).encode_wire_into(15u8, [], mut want)
+        assert sent.view_of() == want.view_of()
+    }
 }

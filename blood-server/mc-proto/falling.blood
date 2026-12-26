@@ -23,7 +23,7 @@ priv fn track_falling(mut slots: Vec<SessionSlot>, host: WorldHost) {
             let known: Option<u64> = for k in 0u64..slots[i].conn.falling_seen.len() { if slots[i].conn.falling_seen[k] == f.entity_id { break .Some(k) } } else { .None }
             if near && known is .None {
                 slots[i].conn.falling_seen.push(f.entity_id)
-                for (kind, words) in falling_shown(f).view_of() { send_packet(mut slots[i].conn, kind, words.view_of()) }
+                for (kind, words) in falling_shown(f, host).view_of() { send_packet(mut slots[i].conn, kind, words.view_of()) }
             } else if !near && known is .Some(k) {
                 let _ = try slots[i].conn.falling_seen.swap_remove(k)
                 if f.dim == slots[i].conn.dimension { send_packet(mut slots[i].conn, S2C_REMOVE_ENTITIES, encode_remove_entity(f.entity_id).view_of()) }
@@ -57,9 +57,9 @@ pub fn forget_falling(mut slots: Vec<SessionSlot>, id: i32) {
 /// What a client is told of a falling block it has not seen before.
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
-priv fn falling_shown(f: FallingBlock) -> Vec<(i32, Vec<u8>)> {
+priv fn falling_shown(f: FallingBlock, host: WorldHost) -> Vec<(i32, Vec<u8>)> {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    encode_add_entity_into(mut out, f.entity_id, ENTITY_TYPE_FALLING_BLOCK, f.x, f.y, f.z, 0.0f32, 0.0f32, f.state.to_i32())
+    encode_add_entity_into(mut out, f.entity_id, ENTITY_TYPE_FALLING_BLOCK, f.x, f.y, f.z, 0.0f32, 0.0f32, host.books.pack.blocks.number_sent(f.state).to_i32())
     aim_added(mut out, 0.0, f.vy, 0.0)
     // Where it started (index 8, `BLOCK_POS`), which decides how it is drawn.
     let from = falling_in(f)
