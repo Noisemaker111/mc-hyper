@@ -10,6 +10,7 @@
 #define aot_dlclose(handle) (FreeLibrary((HMODULE)(handle)) ? 0 : -1)
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
 #define aot_dlopen(path) dlopen(path, RTLD_NOW | RTLD_LOCAL)
 #define aot_dlsym(handle, name) dlsym(handle, name)
 #define aot_dlclose(handle) dlclose(handle)
@@ -386,11 +387,74 @@ static void *mem_at(uint64_t address) {
     return (void *)(uintptr_t)address;
 }
 
-uint64_t jvm_aot_mem_alloc(uint64_t size) { return (uint64_t)(uintptr_t)calloc(1, size ? size : 1); }
-uint64_t jvm_aot_mem_realloc(uint64_t address, uint64_t size) {
-    return (uint64_t)(uintptr_t)realloc((void *)(uintptr_t)address, size ? size : 1);
+/* A start that will be saved (`saved_start.blood`) takes its off-heap memory from one block at an address no system
+ * hands out by itself, so a later process can put the same bytes back where Java's pointers expect them. */
+#define KEPT_BASE ((uintptr_t)1 << 44)
+#define KEPT_BYTES ((size_t)1 << 32)
+static size_t kept_used;
+static int kept_open, kept_mapped;
+
+static int is_kept(uint64_t address) { return kept_mapped && address >= KEPT_BASE && address < KEPT_BASE + KEPT_BYTES; }
+
+static uint64_t kept_alloc(uint64_t size) {
+    size_t need = ((size_t)size + 31) & ~(size_t)15;
+    if (need < size || need > KEPT_BYTES - kept_used) return 0;
+    uint64_t *head = (uint64_t *)(KEPT_BASE + kept_used);
+#ifdef _WIN32
+    if (!VirtualAlloc(head, need, MEM_COMMIT, PAGE_READWRITE)) return 0;
+#endif
+    head[0] = size;
+    kept_used += need;
+    return (uint64_t)(uintptr_t)(head + 2);
 }
-void jvm_aot_mem_free(uint64_t address) { free((void *)(uintptr_t)address); }
+
+/* 1: from now on allocations come from the block, `used` bytes of which are already taken. 0: they no longer do.
+ * -1: the block is given back. Returns the block's address, or 0 when it cannot be had. */
+uint64_t jvm_aot_mem_keep(int32_t how, uint64_t used) {
+    if (how == 1) {
+        if (kept_mapped || used > KEPT_BYTES) return 0;
+#ifdef _WIN32
+        void *at = VirtualAlloc((void *)KEPT_BASE, KEPT_BYTES, MEM_RESERVE, PAGE_READWRITE);
+        if (at && used && !VirtualAlloc(at, used, MEM_COMMIT, PAGE_READWRITE)) return 0;
+#else
+        void *at = mmap((void *)KEPT_BASE, KEPT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (at == MAP_FAILED) return 0;
+        if (at != (void *)KEPT_BASE) {
+            munmap(at, KEPT_BYTES);
+            return 0;
+        }
+#endif
+        if (!at) return 0;
+        kept_mapped = kept_open = 1;
+        kept_used = used;
+    } else {
+        kept_open = 0;
+        if (how == -1 && kept_mapped) {
+#ifdef _WIN32
+            VirtualFree((void *)KEPT_BASE, 0, MEM_RELEASE);
+#else
+            munmap((void *)KEPT_BASE, KEPT_BYTES);
+#endif
+            kept_mapped = 0;
+        }
+    }
+    return KEPT_BASE;
+}
+uint64_t jvm_aot_mem_kept(void) { return kept_used; }
+
+uint64_t jvm_aot_mem_alloc(uint64_t size) {
+    if (kept_open) return kept_alloc(size);
+    return (uint64_t)(uintptr_t)calloc(1, size ? size : 1);
+}
+void jvm_aot_mem_free(uint64_t address) {
+    if (!is_kept(address)) free((void *)(uintptr_t)address);
+}
+uint64_t jvm_aot_mem_realloc(uint64_t address, uint64_t size) {
+    if (!is_kept(address) && !(kept_open && !address)) return (uint64_t)(uintptr_t)realloc((void *)(uintptr_t)address, size ? size : 1);
+    uint64_t grown = jvm_aot_mem_alloc(size), old = address ? ((uint64_t *)(uintptr_t)address)[-2] : 0;
+    if (grown && address) memcpy((void *)(uintptr_t)grown, (void *)(uintptr_t)address, old < size ? old : size);
+    return grown;
+}
 /* `width` bytes, little-endian, at any alignment. */
 uint64_t jvm_aot_mem_peek(uint64_t address, uint32_t width) {
     uint64_t v = 0;
