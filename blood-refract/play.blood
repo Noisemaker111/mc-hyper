@@ -397,7 +397,11 @@ priv fn modern_down(t: Tables, mut s: Session, name: str, mut d: Doc, root: u32)
             d.set(root, "windowTitle", title)
         }
     } else if name == "set_slot" || name == "window_items" || name == "craft_progress_bar" {
-        if name != "craft_progress_bar" { s.state_id = d.num(root, "stateId") }
+        if name != "craft_progress_bar" {
+            s.state_id = d.num(root, "stateId")
+            let window = d.num(root, "windowId")
+            if !(display_protocol(t.proto) && name == "set_slot" && (window < 0 || window >= 254)) { s.seen_state = s.state_id }
+        }
         if !pad_down(mut s, mut d, name, root) { return false }
         if json_text(t.proto) && drop_crafter_result(mut s, mut d, name, root) { return false }
     } else if name == "sound_effect" || name == "entity_sound_effect" {
@@ -667,6 +671,8 @@ pub fn client_play(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
     }
     if book_up(t, mut s, name, mut d, root) { return }
     if station_up(t, mut s, name, d, root) { return }
+    // A click from the newest state the client was shown has missed nothing.
+    if display_protocol(t.proto) && name == "window_click" && d.num(root, "stateId") == s.seen_state { d.set_int(root, "stateId", s.state_id) }
     if newer_up(t, mut s, name, mut d, root) { return }
     if low_world(t.proto) {
         if name == "window_click" {
