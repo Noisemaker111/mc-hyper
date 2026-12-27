@@ -549,7 +549,11 @@ priv fn enable_plugin(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: st
 /// @derived org/bukkit/craftbukkit/CraftServer.disablePlugins
 pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     // What plugins said since the last tick goes out here too.
-    if host.plugin_vm.enabled.is_empty() { return std.mem.replace(mut host.plugin_log, []) }
+    if host.plugin_vm.enabled.is_empty() {
+        let failed = plugins_exit(mut host, mut slots)
+        if !failed.is_empty() { host.plugin_log.push(failed) }
+        return std.mem.replace(mut host.plugin_log, [])
+    }
     let ran = plugin_call(mut host, mut slots, "mchyper/Host", "stop", "()V", [], PLUGIN_ENABLE_OPS)
     let settled = plugin_call(mut host, mut slots, "mchyper/Host", "flush", "()V", [], PLUGIN_COMMAND_OPS)
     if !settled.1.is_empty() {
@@ -563,6 +567,8 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
         drained.1.push("disabling plugins failed: ${ran.1}")
     }
     plugin_act(mut host, mut slots)
+    let failed = plugins_exit(mut host, mut slots)
+    if !failed.is_empty() { drained.1.push(failed) }
     host.plugin_vm.enabled.clear()
     host.plugin_vm.events = 0i32
     let said = std.mem.replace(mut host.plugin_log, [])
@@ -570,6 +576,16 @@ pub fn plugins_stop(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> Vec<str
         said.push(line.clone())
     }
     move said
+}
+
+/// What Java does as its process ends: the shutdown hooks plugins and their libraries left, and the files they asked to
+/// have deleted (a library unpacked from a jar, above all). What went wrong, or nothing.
+///
+/// @derived java/lang/Shutdown.shutdown
+pub fn plugins_exit(mut host: WorldHost, mut slots: Vec<SessionSlot>) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if host.plugin_vm.vm.is_empty() { return "" }
+    let ran = plugin_call(mut host, mut slots, "java/lang/Shutdown", "shutdown", "()V", [], PLUGIN_ENABLE_OPS)
+    if ran.1.is_empty() { "" } else { "a shutdown hook failed: ${ran.1}" }
 }
 
 /// Tells the VM who left and who joined since it was last told: plugins get a quit or join event for each.

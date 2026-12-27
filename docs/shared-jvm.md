@@ -31,7 +31,7 @@ System.out.println("BENCH " + (long) (sum * 1000000)); // 319992101
 1. Done: the native hook is the `HostLibs` service (`native_host.blood`). A host package provides it and gets
    every native method the VM does not implement plus `System.loadLibrary`; it reads the `Vm` directly and asks
    for Java calls by returning a `HostStep`. The collector treats a step's `args` and `saved` as roots; an id the
-   host keeps longer (a JNI global ref) needs `vm.pin` / `vm.unpin` (`gc.blood`). The server runs with `HostLibs.None`. `Unsafe` off-heap addresses are
+   host keeps longer (a JNI global ref) needs `vm.pin` / `vm.unpin` (`gc.blood`). A library the host has no natives for runs its own code (`jni_bridge.blood`). The server runs with `HostLibs.None`, so all of them do. `Unsafe` off-heap addresses are
    real memory (`native_mem.blood`), so a host's native libraries read the bytes Java wrote. A host starts a program
    with `launch_pack` (`launch.blood`), the same path `run-pack` takes.
 2. Done: `blood-jvm` reads a JDK's `lib/modules` (`jimage.blood`), so `--jmods <JDK 25 home>` works.

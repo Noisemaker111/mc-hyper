@@ -135,7 +135,7 @@ async function main() {
     `${scans.length} distinct mod jars (the popular Modrinth mods per loader and version, and ATM10) name ${answered.length} JDK methods`,
     "that a host body answers instead of the JDK's bytecode. A wrong answer in one reaches every mod that makes the call;",
     "`bun tools/jdk-diff.ts` asks real Java and blood-jvm and lists the answers that differ.",
-    `${report.jniMods} mods declare native (JNI) methods, which blood-jvm cannot run.`,
+    `${report.jniMods} mods declare native (JNI) methods; blood-jvm runs their libraries on x86-64 Linux (\`blood-jvm/jni.blood\`).`,
     "",
     "## What links `invokedynamic` and dynamic constants",
     "",
