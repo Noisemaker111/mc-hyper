@@ -84,10 +84,10 @@ Where the recorded client waited for a blow, the replay waits for yours, as long
 
 ## What is missing
 
-- **Forge:** its rounds are written and its world is made, but a take of a Forge server does not fit in the recording machine's five-minute limit. Quilt and Spigot have no rounds.
+- **Forge:** its rounds are written and its world is made, but a take of a Forge server does not fit in the five-minute command limit. Quilt and Spigot have no rounds.
 - **Real play:** logins with Mojang accounts, Mojang's client on anything but 1.21.1, more than two players, other seeds, and worlds with random ticks, mob spawning and weather on. Most rounds start from region files stock made.
 - **A held-out part:** builders can read every recording here.
-- **A signing key builders cannot reach:** see below.
+- **Proof that builders cannot reach the signing key.**
 
 ## For the recorder
 
@@ -95,4 +95,4 @@ Where the recorded client waited for a blow, the replay waits for yours, as long
 
 `server/record-any.ts` does the same for the other families: `record-any.ts <round> 5` boots that round's real server five times, `derive` reads the kept traces again, and `pin` chooses the exact files of every server (`server/stacks.json`). Its traces are in `~/truth-recordings/hyper-server-wide`.
 
-`record.ts sign` has the key on the recording machine sign the list of locked files; each signature is logged there. **This does not yet keep builders out.** The key is readable by root only, but builders' accounts on the recording machine, and the build box and PC that reach it over SSH, can all become root there. It holds only once the key is made anew on a machine where no builder's account can become root. The compiler and its store also belong to the account that builds, so the scorer cannot vouch for them against that account.
+The recordings are kept on dev-box, in `~/truth-recordings`; record and derive there. A change to a locked file is signed by the PC signer, which has to be on: push the branch, then run `node tools/request-signature.mjs mc-server <branch>` from `tokens-and-context`. The compiler and its store belong to the account that builds, so the scorer cannot vouch for them against that account.
