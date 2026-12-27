@@ -45,6 +45,19 @@ priv fn using_flags(conn: ConnState) -> u8 {
     if conn.using_offhand { USING_ITEM | USING_OTHER_HAND } else { USING_ITEM }
 }
 
+/// Tells a player which hand they are using, changed or not: a client whose use a plugin refused may believe otherwise.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.resyncUsingItem
+pub fn retell_using(mut conn: ConnState) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, conn.entity_id)
+    out.push_byte(8u8)
+    write_varint(mut out, 0)
+    out.push_byte(using_flags(conn))
+    out.push_byte(0xffu8)
+    send_packet(mut conn, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
 /// Health, and the hand in use and the swirls when there are any, for someone who has just come to
 /// see this player.
 ///

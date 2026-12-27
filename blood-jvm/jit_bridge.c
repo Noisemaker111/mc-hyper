@@ -404,3 +404,9 @@ uint64_t jvm_jit_run(uint32_t handle, uint32_t pc, uint64_t stack, uint64_t sp, 
     return (uint64_t)pc << 32 | sp;
 }
 #endif
+
+// What the profile (`sampler.c`) still has to write, for a process that ends without `atexit`.
+void (*jvm_jit_at_end)(void);
+void jvm_jit_profile_end(void) {
+    if (jvm_jit_at_end) jvm_jit_at_end();
+}
