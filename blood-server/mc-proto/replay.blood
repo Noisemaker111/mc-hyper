@@ -60,6 +60,9 @@ priv fn replay_ids(rest: str) -> ReplayIds {
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
 priv struct ReplayClient {
     pub teleport: i32
+    /// Whether the last teleport told is still unanswered, and the tick it was told in.
+    pub owes: bool
+    pub told_at: u64
     pub recorded: Vec<ReplayEntity>
     pub ours: Vec<ReplayEntity>
     /// The entities this server said were gone.
@@ -220,6 +223,9 @@ priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
         for i in 0u64..client.recorded_windows.len() {
             if client.recorded_windows[i] == packet[1u64].to_i32() && i < client.windows.len() { window = client.windows[i] }
         }
+        // The window stock had open last is the one this server opened last, however many each opened before.
+        let n: u64 = client.recorded_windows.len()
+        if n > 0u64 && client.windows.len() > 0u64 && client.recorded_windows[n - 1u64] == packet[1u64].to_i32() { window = client.windows[client.windows.len() - 1u64] }
         body.push_byte(window.to_u8())
         let past: u64 = 2u64
         // Mojang's client guesses what a click does. Its click says it saw an old state of the window, so
@@ -259,7 +265,11 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, 
             write_varint(mut slot.conn.rx, answer.len().to_i64().to_i32())
             slot.conn.rx.push_bytes(answer.view_of())
         }
-        if playing && id == ids.position && (try read_varint(frame.payload.view_of(), ids.number_at.to_i64().to_u64())) is .Ok((tid, _)) { client.teleport = tid }
+        if playing && id == ids.position && (try read_varint(frame.payload.view_of(), ids.number_at.to_i64().to_u64())) is .Ok((tid, _)) {
+            client.teleport = tid
+            client.owes = true
+            client.told_at = client.played
+        }
         if playing && (id == ids.added || id == ids.added_living) && replay_added(frame.payload.view_of(), ids.identity) is .Some(e) { client.ours.push(e) }
         if playing && id == ids.window && (try read_varint(frame.payload.view_of(), 0u64)) is .Ok((wid, _)) { client.windows.push(wid) }
         if playing && ids.click_state == 1 && (id == ids.items || id == ids.slot) && (try read_varint(frame.payload.view_of(), 1u64)) is .Ok((state, _)) { client.state = state }
@@ -286,6 +296,16 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, 
         replay_push_hex(mut out, head.view_of())
         replay_push_hex(mut out, frame.payload.view_of())
         out.push_byte(10u8)
+    }
+    // Stock may have taken a move this server refused, and then the recording holds no answer to our
+    // teleport. A client answers every one, so what is still unanswered after the grace is answered here.
+    if client.owes && client.ids.confirm != 255 && slot.conn.phase == ConnPhase.Play && client.played >= client.told_at + REPLAY_GRACE_TICKS {
+        let answer = std.bytes.Bytes.with_capacity(8u64)
+        answer.push_byte(client.ids.confirm.to_u8())
+        write_varint(mut answer, client.teleport)
+        write_varint(mut slot.conn.rx, answer.len().to_i64().to_i32())
+        slot.conn.rx.push_bytes(answer.view_of())
+        client.owes = false
     }
 }
 
@@ -399,12 +419,13 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, recorded: [], ours: [], gone: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, mornings: 0u64, day: 0i64, ids: ids })
+            clients.push(ReplayClient { teleport: 0, owes: false, told_at: 0u64, recorded: [], ours: [], gone: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, mornings: 0u64, day: 0i64, ids: ids })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }
             let packet: Vec<u8> = replay_hex(rest)
             replay_queue(mut slots[lane].conn, clients[lane], packet.view_of())
+            if packet.len() > 0u64 && slots[lane].conn.phase == ConnPhase.Play && packet[0u64].to_i32() == ids.confirm { clients[lane].owes = false }
             let _ = drive_connection(lib, mut slots, lane, local, shared, mut host, true, mut actions)
             let _ = pack_joins_turn(mut slots, mut host)
             for s in 0u64..slots.len() { replay_drain(mut slots[s], mut clients[s], now, s, mut out) }
@@ -422,11 +443,14 @@ pub fn run_replay(
             clients[lane].burst = false
         } else if kind == 82u8 { // R
             let (reply, _) = execute_admin_command(.None, rest, local, mut slots, mut host)
-            out.push_str("R ${now} ${reply}\n")
+            // An answer is later than its question: in the very millisecond a step began, it would count
+            // for the step before.
+            let answered: u64 = now + 1u64
+            out.push_str("R ${answered} ${reply}\n")
             let _ = sync_player_visibility_simd(mut slots, mut host)
             for s in 0u64..slots.len() {
                 if slots[s].conn.tx.len() > 0u64 { let _ = drive_connection(lib, mut slots, s, local, shared, mut host, false, mut actions) }
-                replay_drain(mut slots[s], mut clients[s], now, s, mut out)
+                replay_drain(mut slots[s], mut clients[s], answered, s, mut out)
             }
         }
         for s in 0u64..slots.len() {
