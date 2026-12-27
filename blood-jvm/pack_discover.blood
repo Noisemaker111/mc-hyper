@@ -172,6 +172,22 @@ priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
     read_manifest_info_from_jar(jar_path).main_class
 }
 
+/// The library paths, under `libraries/`, that a server jar brings itself: its `META-INF/libraries.list`. None when it
+/// has no such list.
+/// @derived io/papermc/paperclip/Paperclip.setupClasspath
+pub fn listed_libraries(jar_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let raw = std.sys.Fs.read(jar_path) catch { std.sys.IoError { .. } => return out }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return out }
+    for e in scanned.1.view_of() {
+        if e.path != "META-INF/libraries.list" { continue }
+        let .Ok(said) = try extract_zip_entry(raw.view_of(), e, scanned.0) else { return out }
+        for entry in parse_bundler_list(said.view_of()).view_of() { out.push(entry.path.clone()) }
+        break
+    }
+    out
+}
+
 /// The class library of the JDK at `java_home`: its `jmods/`, or the home itself when it only has a runtime image.
 /// "" when there is none, or no `release` file to say which it is.
 /// @derived JDK `release` file
