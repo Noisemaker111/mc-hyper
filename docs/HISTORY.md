@@ -29,7 +29,7 @@ Fifteen-plus early runs were lost to tooling bugs (local-only JDKs, hardcoded `s
 ## Stage 1–3: baselines, NeoForge bots, and initial speed-up add-on (2026-12-10 to 2026-12-14)
 
 - Pre-ATM10 baselines: stock vanilla 1.21.1 Super-Heavy (`80` bots, `5,200` entities) ran `1.9 TPS`, `~484 ms` main-thread CPU/tick (`318 ms` entity tracking). Stock Forge 1.20.1 + 31 mods ran `1.0 TPS`, `~950 ms` main CPU/tick, Netty kernel time `41%` of a core.
-- Native Rust kernels (`native/mchyper`, bit-exact on Java 8/17/21/25): inflate `3.1×`, deflate `2.1×`, tracking sweep `6.9×` end to end, box query `4.2×` (parked).
+- Native Rust kernels (`native/mchyper`, bit-exact on Java 8/17/21/25): inflate `3.1×`, deflate `2.1×`, tracking sweep `6.9×` end to end, box query `4.2×`. Deleted 2026-12-27: `blood-dropin/` replaced them.
 - Initial `mc-hyper.jar` patches: entity tracking cut vanilla Super-Heavy `318 -> 100 ms/tick` (`0` shadow mismatches, oracle `SAME`), chunk throughput `~2×` (up to `3.7×` on vanilla, `2.5×` on Forge + 31 mods), compression (`libdeflate >= 2 KiB`) active. Netty incubator `io_uring` garbled Forge 1.20.1 streams and was disqualified on parity; flush batching (`100–270×` over per-packet syscalls) is the safe networking lever.
 - NeoForge bots (`28ca479`, `bc64597`): `20` and `80` protocol bots join ATM10 (`tools/bot/harvest.ts`, `tools/bot/neoforge.ts`) and stream chunks via `tools/bench.ts --target pack:atm10-8.7`.
 - `agent-atm10` (`b572220`, merged `882f9b1`): verified fail-closed load and parity on ATM10 Load and Super-Heavy; entity tracking stayed off automatically where SecurityCraft and Ars Nouveau mixins hooked `updatePlayer` (addressed on unmerged branch `t3/track-with-mixins`).

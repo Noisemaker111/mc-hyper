@@ -16,7 +16,7 @@ public final class StreamPatch extends FamilyPatch implements Opcodes {
 
     @Override public String id() { return Quiet.ID; }
 
-    @Override public int needs() { return mchyper.bridge.Classes.STREAMS; }
+    @Override public long needs() { return mchyper.bridge.Classes.STREAMS; }
 
     @Override public boolean wants(String name, byte[] bytes) { return NbtPatch.contains(bytes, STREAM); }
 

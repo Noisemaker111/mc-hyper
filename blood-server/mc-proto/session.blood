@@ -257,6 +257,7 @@ priv fn moved_before_teleport(mut conn: ConnState, now: i64, x: f64, y: f64, z: 
 }
 
 priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>, mut host: WorldHost) fails { WireError } {
+    if packet_id >= C2S_SET_PLAYER_POS && packet_id <= C2S_SET_PLAYER_ON_GROUND { conn.looks_about = true }
     if conn.lives_by_moves && packet_id >= C2S_SET_PLAYER_POS && packet_id <= C2S_SET_PLAYER_ON_GROUND { conn.moves_due = std.num.min(conn.moves_due + 1, MOVES_KEPT) }
     let windowed: bool = packet_id == C2S_CONTAINER_BUTTON_CLICK || packet_id == C2S_CONTAINER_CLICK || packet_id == C2S_CONTAINER_CLOSE
     if host.pack.runs() && (packet_id == C2S_CUSTOM_PAYLOAD || windowed && conn.open_container_kind == CONTAINER_PACK) {
@@ -790,6 +791,7 @@ pub fn dispatch_client_actions(
                 if pack_use(mut slots, actor_idx, offhand, mut host) { continue }
                 let nowhere = mc_world.BlockPos { x: 0, y: 0, z: 0 }
                 if plugins_hear(host, PLUGIN_EVENT_INTERACT) && (plugin_interact(mut host, mut slots, actor_idx, 2i32, nowhere, 1i32) & PLUGIN_DENY_ITEM) != 0i32 {
+                    retell_using(mut slots[actor_idx].conn)
                     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
                     correct_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
                     continue
@@ -1153,7 +1155,8 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
                     slots[viewer_slot].conn.tx.push_bytes(arena_view[host.mob_move_off[mi]..host.mob_move_off[mi] + host.mob_move_len[mi]])
                     slots[viewer_slot].conn.packets_out += 1u64
                 }
-                if attributes_at_sight(host.begun_in, mv.kind[mi], mv.lived[mi]) { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
+                // 1.8 counts every living thing here, also those whose look has just told them.
+                if attributes_at_sight(host.begun_in, mv.kind[mi], mv.lived[mi]) && !(host.begun_in < VERSIONED_SINCE && look_tells_attributes(host, mi)) { send_packet(mut slots[viewer_slot].conn, S2C_UPDATE_ATTRIBUTES, mob_attributes_packet(mv.id[mi], mv.kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi)).view_of()) }
             }
 
             // Stayed visible & moved -> copy pre-encoded MoveEntityPosRot (0x2F) directly
@@ -1261,6 +1264,7 @@ pub fn step_server_tick(
     step_player_data(mut slots)
     step_player_feet(mut slots, host)
     step_digging(mut slots, mut host)
+    host.drops.dice = world_random(mut host.mech)
     tell_changed_mobs(mut slots, mut host)
     host.ticking = host.tick_rate.next()
     if host.ticking {

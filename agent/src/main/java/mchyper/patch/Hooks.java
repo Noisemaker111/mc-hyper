@@ -84,12 +84,14 @@ final class Hooks {
         for (int k = 0; k < got.size(); k++) {
             AbstractInsnNode x = got.get(k);
             if (i < want.size() && same(want.get(i), x)) { i++; continue; }
-            MethodNode wrap = i < want.size() && k + 1 < got.size() ? wrapper(now, want.get(i), x, got.get(k + 1)) : null;
-            if (wrap != null) {
+            int call = i < want.size() ? wrapped(now, want.get(i), got, k, a.maxLocals) : -1;
+            if (call >= 0) {
+                MethodInsnNode through = (MethodInsnNode) got.get(call);
+                MethodNode wrap = method(now, through.name, through.desc);
                 String why = runs ? "" : accept(nowBytes, wrap, mixinOf(wrap), name);
                 if (!why.isEmpty()) all.append(all.length() > 0 ? "; " : "").append(why);
                 i++;
-                k++;
+                k = call;
                 continue;
             }
             String why = extra(nowBytes, now, stock, a, x, name, runs);
@@ -114,15 +116,40 @@ final class Hooks {
 
     static String pinned(ClassLoader loader, byte[] now, String cls, String name, String desc, String pin) { return pinned(loader, now, cls, name, desc, Collections.singleton(pin)); }
 
-    /** The static hook a call of the game's was sent through ({@code x} makes the call it may still do, {@code then} asks the hook), or null. */
-    private static MethodNode wrapper(ClassNode now, AbstractInsnNode want, AbstractInsnNode x, AbstractInsnNode then) {
-        if (!(want instanceof MethodInsnNode) || want.getOpcode() == Opcodes.INVOKESPECIAL || !(x instanceof InvokeDynamicInsnNode) || then.getOpcode() != Opcodes.INVOKESTATIC) return null;
+    /** "" when a method runs as the jar it came in has it, plus accepted hooks, whatever version that jar is; else what is in the way. */
+    static String shipped(ClassLoader loader, byte[] now, String cls, String name, String desc) {
+        byte[] jar = original(loader, cls);
+        return jar == null ? cls + " is not given out as its jar has it" : check(now, node(now), node(jar), name, desc, false);
+    }
+
+    /**
+     * Where, from {@code k} on, a hook is asked in place of the game's call {@code want}, or -1. A static hook gets the operation that may still make the call on
+     * top of what the call takes; for an instance hook those are first put by in new locals (from {@code locals} on), to get `this` under them. Either may be
+     * handed locals of the game's after that.
+     */
+    private static int wrapped(ClassNode now, AbstractInsnNode want, List<AbstractInsnNode> got, int k, int locals) {
+        if (!(want instanceof MethodInsnNode) || want.getOpcode() == Opcodes.INVOKESPECIAL) return -1;
         String operation = "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;";
-        MethodInsnNode w = (MethodInsnNode) want, m = (MethodInsnNode) then;
+        MethodInsnNode w = (MethodInsnNode) want;
         String takes = "(" + (w.getOpcode() == Opcodes.INVOKESTATIC ? "" : "L" + w.owner + ";") + w.desc.substring(1);
-        if (!((InvokeDynamicInsnNode) x).desc.equals("()" + operation) || !m.owner.equals(now.name) || !m.desc.equals(takes.replace(")", operation + ")"))) return null;
+        int end = got.size(), first = k;
+        while (k < end && got.get(k).getOpcode() >= Opcodes.ISTORE && got.get(k).getOpcode() <= Opcodes.ASTORE && ((VarInsnNode) got.get(k)).var >= locals) k++;
+        int put = k - first;
+        boolean instance = k < end && got.get(k).getOpcode() == Opcodes.ALOAD && ((VarInsnNode) got.get(k)).var == 0;
+        if (instance) k++;
+        if (put != (instance ? Type.getArgumentTypes(takes).length : 0)) return -1;
+        for (int n = put - 1; n >= 0; n--, k++) {
+            VarInsnNode store = (VarInsnNode) got.get(first + n);
+            if (k >= end || got.get(k).getOpcode() != store.getOpcode() - Opcodes.ISTORE + Opcodes.ILOAD || ((VarInsnNode) got.get(k)).var != store.var) return -1;
+        }
+        if (k >= end || !(got.get(k) instanceof InvokeDynamicInsnNode) || !((InvokeDynamicInsnNode) got.get(k)).desc.equals("()" + operation)) return -1;
+        for (k++; k < end && got.get(k).getOpcode() >= Opcodes.ILOAD && got.get(k).getOpcode() <= Opcodes.ALOAD && ((VarInsnNode) got.get(k)).var < locals; ) k++;
+        if (k >= end || !(got.get(k) instanceof MethodInsnNode) || (got.get(k).getOpcode() == Opcodes.INVOKESTATIC) == instance) return -1;
+        MethodInsnNode m = (MethodInsnNode) got.get(k);
+        int close = takes.indexOf(')');
+        if (!m.owner.equals(now.name) || !m.desc.startsWith(takes.substring(0, close) + operation) || !m.desc.endsWith(takes.substring(close))) return -1;
         MethodNode hook = method(now, m.name, m.desc);
-        return hook != null && mixinOf(hook) != null ? hook : null;
+        return hook != null && mixinOf(hook) != null ? k : -1;
     }
 
     /** The mods' code in this class that a method can come to, "; " between them, but for what was read (known-hooks.txt); "" when all of it was. */

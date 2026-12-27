@@ -302,7 +302,7 @@ public final class Host {
             return e;
         }).get();
         if (early.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) return early.getKickMessage();
-        HostPlayer player = new HostPlayer(name, id, entity);
+        PlayerBase player = new org.bukkit.craftbukkit.entity.CraftPlayer(name, id, entity);
         ((PlayerBase) player).locale = locale;
         ((PlayerBase) player).stored = Menus.fetch(entity, -1);
         PlayerLoginEvent login = new PlayerLoginEvent(player, "", unknown);

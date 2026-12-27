@@ -56,6 +56,8 @@ pub struct Session {
     pub to_client: std.bytes.Bytes
     /// Packets the client's own release sends later than 1.21.1 does, with the ticks each still waits.
     pub late: Vec<(u32, Vec<u8>, [i64; 3])> = []
+    /// Ticks left in which a client from 1.21.4 on that has just entered a world may still be loading it.
+    pub loading: i32 = 0
     pub to_server: std.bytes.Bytes
     pub up_threshold: i32 = -1
     /// Server play packets that arrived before the client finished its own configuration.
@@ -149,6 +151,7 @@ pub fn Session.drop_packet(mut s: Session, name: str) {
 
 /// One server tick: what has waited long enough goes out.
 pub fn Session.tick(mut s: Session) {
+    if s.loading > 0 { s.loading -= 1 }
     if s.late.is_empty() { return }
     let waiting = std.mem.replace(mut s.late, [])
     for i in 0u64..waiting.len() {
@@ -160,6 +163,11 @@ pub fn Session.tick(mut s: Session) {
         }
     }
 }
+
+/// How long a client that never says it has loaded is waited for.
+///
+/// @derived net/minecraft/world/entity/player/Player.setClientLoaded
+pub const LOADING_TICKS: i32 = 60
 
 /// A chest broken while its lid fell is not heard.
 pub fn Session.forget_late(mut s: Session, x: i64, y: i64, z: i64) {

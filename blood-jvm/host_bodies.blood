@@ -1,0 +1,57 @@
+/// Two bodies of a Paper server's start that classes of the plugin host take over (`BlockStates.java`): writing out what
+/// each block state becomes with a property changed, and renaming the classes in a method's descriptor.
+namespace jvm
+
+priv const STATE_HOLDER: str = "net/minecraft/world/level/block/state/StateHolder"
+priv const MAPPING_FILE: str = "net/neoforged/srgutils/MappingFile"
+priv const BLOCK_STATES: str = "mchyper/BlockStates"
+
+/// Paper 1.21.1's `StateHolder` and srgutils 1.0.9's `MappingFile`, as `says` tells them; another one keeps its own code.
+priv const KNOWN_HOLDER: str = "94e5d2cd147461567ba263d3d88d89923e2da845cd7fc9330fc03bd0eb0314a4"
+priv const KNOWN_MAPPINGS: str = "1f5d3bec001f25c2662a92fa35b9bde341ae9f259ae01055651a50625a285764"
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.populateNeighbours, net/neoforged/srgutils/MappingFile.remapDescriptor
+priv fn call_host_bodies(mut vm: Vm, c: u64) {
+    // Only a server with plugins has the host's classes.
+    if !vm.state.class_map.contains(BLOCK_STATES) && !vm.classpath.class_entries.contains(BLOCK_STATES) { return }
+    let all = std.hash.Blake3.new()
+    says(vm.classes.view_of()[c], mut all)
+    let said = bytes32_to_hex(all.finish(), 32u64)
+    if vm.classes.view_of()[c].name == MAPPING_FILE {
+        if said != KNOWN_MAPPINGS { return }
+        let .Some(i) = vm.classes.view_of()[c].method_map.lookup("remapDescriptor(Ljava/lang/String;)Ljava/lang/String;") else { return }
+        let code: Vec<u8> = [0x2au8, 0x2bu8]
+        put_pooled(mut code, 0xb8u8, pool_member(mut vm.classes[c], BLOCK_STATES, "remapDescriptor", "(Lnet/neoforged/srgutils/IMappingFile;Ljava/lang/String;)Ljava/lang/String;"))
+        code.push(0xb0u8)
+        vm.classes[c].methods[i].bytecode = move code
+        return
+    }
+    if said != KNOWN_HOLDER { return }
+    let .Some(i) = vm.classes.view_of()[c].method_map.lookup("populateNeighbours(Ljava/util/Map;)V") else { return }
+    let paper: str = "io/papermc/paper/util/table/ZeroCollidingReferenceStateTable"
+    let rows: str = "[[L$STATE_HOLDER;"
+    let table: str = "Lcom/google/common/collect/Table;"
+    // neighbours = made = BlockStates.of(this, map, values, neighbours)
+    let code: Vec<u8> = [0x2au8, 0x2au8, 0x2bu8, 0x2au8]
+    put_pooled(mut code, 0xb4u8, pool_member(mut vm.classes[c], STATE_HOLDER, "values", "Lit/unimi/dsi/fastutil/objects/Reference2ObjectArrayMap;"))
+    code.push(0x2au8)
+    put_pooled(mut code, 0xb4u8, pool_member(mut vm.classes[c], STATE_HOLDER, "neighbours", table))
+    put_pooled(mut code, 0xb8u8, pool_member(mut vm.classes[c], BLOCK_STATES, "of", "(L$STATE_HOLDER;Ljava/util/Map;Ljava/util/Map;Ljava/lang/Object;)L$BLOCK_STATES;"))
+    code.push(0x59u8)
+    code.push(0x4cu8)
+    put_pooled(mut code, 0xb5u8, pool_member(mut vm.classes[c], STATE_HOLDER, "neighbours", table))
+    // optimisedTable.value_table = made.table
+    code.push(0x2au8)
+    put_pooled(mut code, 0xb4u8, pool_member(mut vm.classes[c], STATE_HOLDER, "optimisedTable", "L$paper;"))
+    for b in [0x59u8, 0x4du8, 0x2bu8] { code.push(b) }
+    put_pooled(mut code, 0xb4u8, pool_member(mut vm.classes[c], BLOCK_STATES, "table", rows))
+    put_pooled(mut code, 0xb5u8, pool_member(mut vm.classes[c], paper, "value_table", rows))
+    // The places of the properties are those of the state's own values.
+    for b in [0x2cu8, 0x2cu8] { code.push(b) }
+    put_pooled(mut code, 0xb4u8, pool_member(mut vm.classes[c], paper, "this_index_table", "[J"))
+    put_pooled(mut code, 0xb5u8, pool_member(mut vm.classes[c], paper, "index_table", "[J"))
+    code.push(0xb1u8)
+    vm.classes[c].methods[i].bytecode = move code
+    vm.classes[c].methods[i].max_stack = 5u16
+    vm.classes[c].methods[i].max_locals = 3u16
+}

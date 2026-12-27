@@ -172,6 +172,22 @@ priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
     read_manifest_info_from_jar(jar_path).main_class
 }
 
+/// The library paths, under `libraries/`, that a server jar brings itself: its `META-INF/libraries.list`. None when it
+/// has no such list.
+/// @derived io/papermc/paperclip/Paperclip.setupClasspath
+pub fn listed_libraries(jar_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let raw = std.sys.Fs.read(jar_path) catch { std.sys.IoError { .. } => return out }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return out }
+    for e in scanned.1.view_of() {
+        if e.path != "META-INF/libraries.list" { continue }
+        let .Ok(said) = try extract_zip_entry(raw.view_of(), e, scanned.0) else { return out }
+        for entry in parse_bundler_list(said.view_of()).view_of() { out.push(entry.path.clone()) }
+        break
+    }
+    out
+}
+
 /// The class library of the JDK at `java_home`: its `jmods/`, or the home itself when it only has a runtime image.
 /// "" when there is none, or no `release` file to say which it is.
 /// @derived JDK `release` file
@@ -422,6 +438,7 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         }
     }
 
+    let heap_most: u64 = 0u64
     if !args_files.is_empty() {
         let all_toks: Vec<str> = []
         for af in args_files.view_of() {
@@ -497,6 +514,9 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
                     }
                 }
                 sys_props.push((move key, move val))
+                i += 1u64
+            } else if t.starts_with("-Xmx") {
+                heap_most = memory_size(t[4u64..t.len()])
                 i += 1u64
             } else if t.starts_with("-") {
                 i += 1u64
@@ -676,5 +696,66 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         mod_jars: move mod_jars,
         jmod_files: move jmod_files,
         jmods_dir: move jmods_dir,
+        heap_most,
     }
+}
+
+/// `4G`, `4096M`, `65536k` or bytes; 0 when it is none of these.
+/// @derived HotSpot arguments.cpp Arguments::parse_memory_size
+priv fn memory_size(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let unit: u64 = match text.byte(text.len() - 1u64) {
+        0x54u8 | 0x74u8 => 1u64 << 40u64
+        0x47u8 | 0x67u8 => 1u64 << 30u64
+        0x4du8 | 0x6du8 => 1u64 << 20u64
+        0x4bu8 | 0x6bu8 => 1u64 << 10u64
+        _ => 1u64
+    }
+    let digits = if unit == 1u64 { text.clone() } else { text[0u64..text.len() - 1u64].clone() }
+    let n = std.num.parse_u64(digits) catch { _ => return 0u64 }
+    n * unit
+}
+
+/// What the machine, or the container this runs in, lets the process have; 0 when neither says.
+/// @derived HotSpot cgroupSubsystem_linux.cpp
+priv fn container_memory() -> u64 needs { std.sys.Fs } {
+    let least: u64 = 0u64
+    let files: Vec<str> = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+    let of: Option<str> = try std.sys.Fs.read_text("/proc/self/cgroup")
+    if of is .Some(text) {
+        for line in text.split("\n") {
+            if !line.starts_with("0::/") { continue }
+            // Every group it is in may have its own limit.
+            let dir = line[3u64..line.len()].trim()
+            while dir.len() > 1u64 {
+                files.push("/sys/fs/cgroup$dir/memory.max")
+                let up = dir.rfind("/") catch { _ => break }
+                dir = dir[0u64..up].clone()
+            }
+        }
+    }
+    for f in files.view_of() {
+        let said: Option<str> = try std.sys.Fs.read_text(f)
+        if said is .Some(text) {
+            let n = std.num.parse_u64(text.trim()) catch { _ => continue }
+            if n > 0u64 && (least == 0u64 || n < least) { least = n }
+        }
+    }
+    least
+}
+
+/// How large the heap may grow: what the pack's `-Xmx` says, else a quarter of what the container or `machine` has.
+/// @derived HotSpot arguments.cpp Arguments::set_heap_size
+pub fn heap_limit(asked: u64, machine: u64) -> u64 needs { std.sys.Fs } {
+    if asked > 0u64 { return asked }
+    let container = container_memory()
+    (if container > 0u64 && (machine == 0u64 || container < machine) { container } else { machine }) / 4u64
+}
+
+test "a pack's own -Xmx is the heap's limit, however it is written" {
+    assert memory_size("4G") == 4_294_967_296u64
+    assert memory_size("6144m") == 6_442_450_944u64
+    assert memory_size("65536k") == 67_108_864u64
+    assert memory_size("1048576") == 1_048_576u64
+    assert memory_size("lots") == 0u64
 }

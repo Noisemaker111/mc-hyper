@@ -75,6 +75,7 @@ static void copy_maps(void) {
     if (out >= 0) close(out);
 }
 
+extern void (*jvm_jit_at_end)(void);
 void jvm_jit_write_map(void (*put)(const char *text, size_t len));
 void jvm_jit_write_code(void (*put)(const char *text, size_t len));
 
@@ -148,6 +149,7 @@ __attribute__((constructor)) static void start(void) {
         stack_low = stack_high > ((uintptr_t)256 << 20) ? stack_high - ((uintptr_t)256 << 20) : 0;
     }
     atexit(finish);
+    jvm_jit_at_end = finish;
     // Green threads copy stacks back below the running frame, so the handler runs on a stack of its own.
     static char alt[1 << 16];
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt, .ss_flags = 0};

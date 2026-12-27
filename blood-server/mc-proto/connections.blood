@@ -135,6 +135,19 @@ fn peek(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u32 {
     }
 }
 
+/// The number 1.8's suspended tripwire is sent as: the first past the game's states, which `refract` reads as such.
+/// 1.9 gave the flag up, so the state itself has no room for it.
+priv const SUSPENDED_TRIPWIRE: u32 = 26684u32
+
+/// The number a block change is sent as. 1.8 marks a tripwire with nothing solid under it.
+///
+/// @derived net/minecraft/block/BlockTripWire.onBlockAdded
+pub fn told_state(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> u32 {
+    if host.begun_in >= 100 || mc_world.state_name(state) != "minecraft:tripwire" { return state }
+    let under = peek(host, dim, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
+    if sturdy(host, under, UP) { state } else { SUSPENDED_TRIPWIRE }
+}
+
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isFaceSturdy
 fn sturdy(host: WorldHost, state: u32, face: u64) -> bool { fact(host, state, face) }
 

@@ -24,6 +24,11 @@ public abstract class FamilyPatch {
         new TerrainPatch(),
         new BeardPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
+        new PackPatch(), // after CollidePatch and TickPatch, which compare other methods of the same class
+        new SkyPatch(),
+        new CullPatch(), // after NearPatch, whose boxes it looks at
+        new CacheSweepPatch(),
+        new MeshPatch(),
         new WakePatch(),
         new WirePatch(),
         new EventPatch(),
@@ -38,7 +43,7 @@ public abstract class FamilyPatch {
     public abstract boolean wants(String internalName, byte[] bytes);
 
     /** The {@link mchyper.bridge.Classes} fact a class must have before {@link #wants} is asked; every class has {@code -1}. */
-    public int needs() { return -1; }
+    public long needs() { return -1; }
 
     /** Whether this class is offered whatever its facts: one whose code the family leans on. */
     public boolean leansOn(String internalName) { return false; }

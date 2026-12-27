@@ -376,7 +376,7 @@ test "path_search" {
     for i in 0u64..41088u64 { f.push(0.0) }
     f[0] = -1.0
     let t: Vec<i64> = Vec.new()
-    for i in 0u64..131072u64 { t.push(0) }
+    for i in 0u64..131072u64 + MOST_ASKED * 7 { t.push(0) }
     let made = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
     assert(made > 6)
     assert(m[66129] == 1)
@@ -389,7 +389,90 @@ test "path_search" {
     }
     assert(steps >= 4 && steps <= 6)
     g[8] = -1 // the map is not there yet: the search names the one it wants
+    p[15] = 2
     assert(find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t) == -1)
+    g[8] = 1 // filled in, the search goes on and ends as if it had never stopped
+    p[19] = 1
+    assert(find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t) == made)
+
+    // a step across the whole floor, to be jumped on, first with nothing over it, then under shapes only the game can judge
+    for z in 0u64..16u64 {
+        let c = (16 + z) * 16 + 5
+        maps[448 + c / 8] = maps[448 + c / 8] | (1u64 << (c % 8 * 8))
+    }
+    p[15] = 3
+    p[19] = 0
+    let plain = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
+    assert(plain > 6 && m[66129] == 1)
+    let nodes = m.clone()
+    let costs = f.clone()
+    for z in 0u64..16u64 {
+        let c = (48 + z) * 16 + 4
+        maps[OTHER * 64 + c / 64] = maps[OTHER * 64 + c / 64] | (1u64 << (c % 64))
+    }
+    for said in 0i64..2i64 {
+        p[15] += 1
+        p[19] = 0
+        let asked: u64 = 0
+        let r: i64 = 2
+        while true {
+            r = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
+            if r != 2 { break }
+            assert(m[4].to_u64() == asked) // each box is asked once
+            let q = 131072 + asked * 7
+            assert(std.f64.from_bits(t[q + 1].to_u64()) == 1.001)
+            t[q + 6] = said
+            asked += 1
+            p[19] = 1
+        }
+        assert(asked > 0)
+        assert((m[66129] == 1) == (said == 0))
+        if said == 0 {
+            assert(r == plain)
+            for i in 0u64..(plain.to_u64() - 2) * 7 { assert(m[8784 + i] == nodes[8784 + i]) }
+            for i in 0u64..(plain.to_u64() - 2) * 5 { assert(f[128 + i] == costs[128 + i]) }
+        }
+    }
+}
+
+// A section's ids numbered as they come and packed: every cell reads back as the id it was, at every width.
+test "section_pack" {
+    let seen: Vec<i32> = Vec.filled(32768u64, 0i32)
+    let order: Vec<i32> = Vec.filled(4096u64, 0i32)
+    let ids: Vec<u16> = Vec.filled(4096u64, 0u16)
+    let out: Vec<u64> = Vec.filled(4096u64, 0u64)
+    let names: Vec<i32> = Vec.new()
+    for i in 0i32..4096i32 { names.push(i) }
+    for width in 1u64..16u64 { for cells in 0u64..2u64 {
+        let size: u64 = if cells == 0 { 64 } else { 4096 }
+        let each = 64 / width
+        let mask: u64 = (1u64 << width) - 1
+        let raw: Vec<u64> = Vec.new()
+        for w in 0u64..(size + each - 1) / each {
+            let v: u64 = 0
+            for j in 0u64..each { v = v | (((if w % 5 < 3 { 7u64 } else { w * 31 + j * 17 }) & mask) << (j * width)) }
+            raw.push(v)
+        }
+        let n = number_ids(raw, width, size, mut seen, mut order, mut ids.items.slice_mut(0, size))
+        let most: u64 = 0
+        for c in 0u64..size {
+            let id = (raw[c / each] >> (c % each * width)) & mask
+            let k: u64 = ids[c].to_u64()
+            assert(order[k].to_u64() == id)
+            assert(k <= most) // a new number is always the next one
+            if k == most { most += 1 }
+        }
+        assert(n == most)
+        assert(pack_ids(ids.items.slice(0, size), names, width, mut out) == raw.len())
+        for c in 0u64..size { assert((out[c / each] >> (c % each * width)) & mask == ids[c].to_u64()) }
+        if n > 1 { // two ids for one block
+            names[1] = 0
+            assert(pack_ids(ids.items.slice(0, size), names, width, mut out) == raw.len())
+            for c in 0u64..size { assert((out[c / each] >> (c % each * width)) & mask == (if ids[c] == 1 { 0u64 } else { ids[c].to_u64() })) }
+            names[1] = 1
+        }
+        for i in 0u64..32768u64 { assert(seen[i] == 0) }
+    } }
 }
 
 // The chunk walk stops where the game is needed and goes on from there, drawing the same numbers whether it was stopped or not.
@@ -539,4 +622,42 @@ test "pages: the heap and compiled code are found, stacks and files are not" {
     assert(got[0].from == 0x700000000 && got[0].to == 0x740000000 && !got[0].code)
     assert(got[1].from == 0x7f0000000000 && got[1].to == 0x7f0000400000 && got[1].code)
     assert(stretches(std.bytes.of_str(maps), 5000000000).len() == 1)
+}
+
+test "hidden_boxes: only rows wholly behind a plane, never an empty or an endless one" {
+    // a view down +z from (10, 5, -3): near, far, and four slanted sides
+    let planes: Vec<f64> = [1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, -0.5, 0.0, 0.0, -1.0, 90.0]
+    let boxes: Vec<f64> = Vec.filled<f64>(96 * 3, 0.0 / 0.0)
+    let seed: u64 = 88172645463325252
+    for i in 0u64..48u64 {
+        if i % 7 == 6 { continue }
+        for k in 0u64..3u64 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            let low = (seed % 2000).to_f64() * 0.1 - 100.0
+            let at = i / 16 * 96 + i % 16 + k * 16
+            boxes[at] = if i == 20 { 0.0 - 1.0 / 0.0 } else { low }
+            boxes[at + 48] = if i == 20 { 1.0 / 0.0 } else { low + 0.25 * (i % 9).to_f64() }
+        }
+    }
+    let out: Vec<i32> = [0, 0, 0]
+    assert(hidden_boxes(boxes, planes, 10.0, 5.0, -3.0, 1.0, mut out.items.slice_mut(0, 3)) == 3)
+    let eye: Vec<f64> = [10.0, 5.0, -3.0]
+    let hidden: u64 = 0
+    for i in 0u64..48u64 {
+        let want = false
+        for p in 0u64..6u64 {
+            let far = planes[p * 4 + 3]
+            for k in 0u64..3u64 {
+                let n = planes[p * 4 + k]
+                let at = i / 16 * 96 + i % 16 + k * 16
+                far += n * (if n < 0.0 { boxes[at] - 1.0 - eye[k] } else { boxes[at + 48] + 1.0 - eye[k] })
+            }
+            if far < 0.0 { want = true }
+        }
+        if want { hidden += 1 }
+        assert(((out[i / 16] >> (i % 16).to_i32()) & 1 == 1) == want)
+    }
+    assert(hidden > 10 && hidden < 41)
 }

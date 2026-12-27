@@ -307,12 +307,13 @@ priv fn heap_headroom(state: VmState) -> i64 {
 }
 
 /// Used is what the process holds; committed adds the room before the next collection; the limit is
-/// HotSpot's default, a quarter of the machine. Returns `(used, committed, max)`.
+/// the heap's own (`heap_limit`), or HotSpot's default, a quarter of the machine. Returns `(used, committed, max)`.
 /// @derived java/lang/management/MemoryUsage
 priv fn heap_usage(state: VmState) -> (i64, i64, i64) needs { AotBridgeC } {
     let used = std.num.max(system(SYS_RESIDENT), 0i64)
     let committed = used + heap_headroom(state)
-    (used, committed, std.num.max(system(SYS_MEMORY) / 4i64, committed))
+    let most = if state.heap.gc.most > 0u64 { state.heap.gc.most.to_i64() } else { system(SYS_MEMORY) / 4i64 }
+    (used, committed, std.num.max(most, committed))
 }
 
 /// @derived java/lang/Runtime

@@ -247,7 +247,7 @@ priv fn held_as(cf: ClassFile, held: VerifType, want: JvmType) -> bool {
         .Ref { desc } => {
             if held.tag != 7u8 { return false }
             let name = cp_class_name(cf.cp.view_of(), held.arg) catch { _ => return false }
-            if name.starts_with("[") { name == desc } else { "L$name;" == desc }
+            desc == "Ljava/lang/Object;" || (if name.starts_with("[") { name == desc } else { "L$name;" == desc })
         }
         .Float => held.tag == 2u8
         .Double => held.tag == 3u8
@@ -268,7 +268,12 @@ pub fn captured_local(mut cf: ClassFile, lvt: [LvtEntry], code: CodeAttr, is_sta
     for slot in first_slot..code.max_locals {
         for e in lvt {
             if e.slot != slot || e.start_pc > pc || scope_pc >= e.end_pc { continue }
-            if seen == nth { return if jvm_types_equal(parse_field_type(e.desc)?, want) { .Some(slot) } else { .None } }
+            if seen == nth {
+                // `@Coerce Object` takes a local whose class the mixin cannot name.
+                let held = parse_field_type(e.desc)?
+                let fits = jvm_types_equal(held, want) || held is .Ref { .. } && want is .Ref { desc } && desc == "Ljava/lang/Object;"
+                return if fits { .Some(slot) } else { .None }
+            }
             seen += 1i32
             break
         } else {

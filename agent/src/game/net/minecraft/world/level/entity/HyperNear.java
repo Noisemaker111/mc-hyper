@@ -129,6 +129,46 @@ public final class HyperNear implements Nears.Watch {
         return m;
     }
 
+    // ---- who cannot be on screen (client/renderer/culling/HyperCull) ----
+
+    /** The view the bits in {@code hid} are for: whose planes, from where. A row whose box changes since loses its bit, and the game judges it. */
+    private Object view;
+    private double viewX, viewY, viewZ;
+    private ByteBuffer hid, planes;
+    private long hidAt, planesAt;
+    /** By row: 1 when its class and its renderer leave the question to the game's own code, 2 when not, 0 before anyone looked. */
+    private byte[] fit = new byte[0];
+
+    /** Whether this view has not been looked at yet. */
+    public boolean looks(Object view, double x, double y, double z) { return this.view != view || viewX != x || viewY != y || viewZ != z; }
+
+    /** Looks at every box; false when the game must judge them. */
+    public boolean look(Object view, double[] of, double x, double y, double z, double grow) {
+        this.view = null;
+        if (away()) return false;
+        if (planes == null) planesAt = Moves.address(planes = Moves.room(of.length * 8));
+        if (hid == null || hid.capacity() < blocks * 4) {
+            hidAt = Moves.address(hid = Moves.room(blocks * 4));
+            fit = Arrays.copyOf(fit, blocks * ROWS);
+        }
+        for (int i = 0; i < of.length; i++) planes.putDouble(i * 8, of[i]);
+        if (VisibleNative.hidden(boxesAt, taken * 96L, planesAt, of.length, x, y, z, grow, hidAt, taken) != taken + 1L) return false;
+        viewX = x;
+        viewY = y;
+        viewZ = z;
+        this.view = view;
+        return true;
+    }
+
+    public boolean hides(Entity e) {
+        int row = e.mchyper$seatRow;
+        return !dead && (hid.getInt(row / ROWS * 4) >> row % ROWS & 1) != 0;
+    }
+
+    public int fit(Entity e) { return fit[e.mchyper$seatRow]; }
+
+    public void fits(Entity e, int how) { fit[e.mchyper$seatRow] = (byte) how; }
+
     // ---- what the game tells ----
 
     /** Anything this cannot follow (another thread's hand, one entity in two sections) leaves this level's searches to the game for good. */
@@ -180,6 +220,7 @@ public final class HyperNear implements Nears.Watch {
         t.live++;
         entities[row] = e;
         kind.putInt(row * 4, k);
+        if (row < fit.length) fit[row] = 0;
         e.mchyper$near = this;
         e.mchyper$seatRow = row;
         write(row, e.getBoundingBox());
@@ -233,6 +274,7 @@ public final class HyperNear implements Nears.Watch {
 
     private void write(int row, AABB b) {
         int p = place(row);
+        if (view != null) hid.putInt(row / ROWS * 4, hid.getInt(row / ROWS * 4) & ~(1 << row % ROWS));
         boxes.putDouble(p, b.minX).putDouble(p + 128, b.minY).putDouble(p + 256, b.minZ).putDouble(p + 384, b.maxX).putDouble(p + 512, b.maxY).putDouble(p + 640, b.maxZ);
     }
 
@@ -273,6 +315,7 @@ public final class HyperNear implements Nears.Watch {
             entities[row] = e;
             kind.putInt(row * 4, kind.getInt(was * 4));
             e.mchyper$seatRow = row;
+            if (row < fit.length) fit[row] = 0;
             write(row, e.getBoundingBox());
         }
         for (int b = heads.getInt(to * 8); b >= 0; ) { int next = heads.getInt(b * 8); free(b); b = next; }
@@ -314,6 +357,7 @@ public final class HyperNear implements Nears.Watch {
 
     private void grow(int n) {
         blocks = n;
+        view = null;
         entities = Arrays.copyOf(entities, n * ROWS);
         heads = more(heads, n * 8); headsAt = Moves.address(heads);
         boxes = more(boxes, n * 768); boxesAt = Moves.address(boxes);

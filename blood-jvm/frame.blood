@@ -131,6 +131,10 @@ priv fn exec_native_frame(
             native_args.push(av)
             lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
         }
+        // An application's natives are its library's, whatever they are called.
+        if !vm.state.jni.libraries.is_empty() && !is_jdk_class(vm.classpath, cname) && run_jni_native(mut vm, class_id, method_idx, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
         if cname == "java/lang/SecurityManager" && mname == "getClassContext" {
             return .Some(.Ref { id: class_context(mut vm) })
         }
@@ -172,7 +176,16 @@ priv fn exec_native_frame(
         if try_module_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
             return ret
         }
+        if try_curve_native(mut vm, mname, native_args.view_of())? is .Some(ret) {
+            return ret
+        }
         if try_scan_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_jar_file_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
+            return ret
+        }
+        if try_mixin_index_native(mut vm, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
             return ret
         }
         if try_opcode_native(mut vm, class_id, cname, mname, native_args.view_of(), base_sp, lslot)? is .Some(ret) {
