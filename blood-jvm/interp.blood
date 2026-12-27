@@ -265,6 +265,8 @@ priv fn exec_frame_body(
 
     // One pass per frame: a plain bytecode call or return switches frames here instead of recursing.
     let next_code: Vec<u8> = []
+    // Whether this pass is one more run of the frame's code: its start, or a loop in it come round to a call.
+    let again = pc == 0u64
     loop {
     let class_id = cur.cid
     let method_idx = cur.midx
@@ -278,7 +280,7 @@ priv fn exec_frame_body(
     let next_local_base = base_local + max_locals
     let next: FrameSwitch = .Return { value: .None }
 
-    let jit = jit_enter_method(mut vm, cidx, method_idx, base_local)
+    let jit = jit_enter_method(mut vm, cidx, method_idx, base_local, again)
     while pc < code_len {
         if jit.handle != 0u32 && jit_may_run(code[pc]) {
             if jit_step(mut vm, jit, mut pc, mut sp, base_sp, next_local_base)? {
@@ -1295,11 +1297,13 @@ priv fn exec_frame_body(
             next_code = jit_unwind(mut vm, mut cur, mut callers, move code_vec, top)?
             pc = at
             sp = top
+            again = false
         }
         .Call { cid, midx, step_len } => {
             next_code = enter_frame(mut vm, mut cur, mut callers, cid, midx, step_len, move code_vec, pc, sp)?
             pc = 0u64
             sp = cur.base_sp
+            again = true
         }
         .Return { value } => {
             give_code_back(mut vm, cidx, method_idx, move code_vec)
@@ -1310,6 +1314,8 @@ priv fn exec_frame_body(
             let caller = leave_frame(mut vm, mut cur, mut callers)
             next_code = std.mem.take(mut caller.code)
             pc = caller.pc + caller.step_len
+            again = pc <= cur.called_to
+            cur.called_to = pc
             sp = caller.sp
             if value is .Some(rv) {
                 vm.state.eval_stack[sp] = rv
