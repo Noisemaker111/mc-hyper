@@ -147,11 +147,10 @@ priv fn call_stack_walk(mut vm: Vm, args: [JvmVal], sp: u64, top: u64) -> Option
     out?
 }
 
-/// `Throwable.fillInStackTrace`: the backtrace is a `long[]` of `class << 32 | method`, innermost first. As HotSpot
-/// does, it leaves out the filling frames, the throwable's own constructors and hidden classes. Frames keep no `pc`,
-/// so line numbers are unknown.
+/// The Java frames on the stack as `class << 32 | method`, innermost first. As HotSpot does, it leaves out the filling
+/// frames, the throwable's own constructors and hidden classes. Frames keep no `pc`, so line numbers are unknown.
 /// @derived java/lang/Throwable.fillInStackTrace
-priv fn fill_in_stack_trace(mut vm: Vm, throwable: u32) {
+priv fn stack_frames(vm: Vm) -> Vec<i64> {
     let frames: Vec<i64> = []
     let at = vm.state.call_stack.len()
     let filling = true
@@ -166,6 +165,34 @@ priv fn fill_in_stack_trace(mut vm: Vm, throwable: u32) {
         if is_hidden_handle(vm.classes.view_of()[cid.to_u64()].handle) { continue }
         frames.push((cid.to_i64() << 32i64) | frame.2.to_i64())
     }
+    frames
+}
+
+/// A fault of the VM's own as it starts to unwind: its Java exception, with the frames that are gone once it is caught.
+/// @derived HotSpot exceptions.cpp Exceptions::_throw
+priv fn raised(mut vm: Vm, move fault: JvmError, pc: u64) -> JvmError {
+    let id: u32 = match fault {
+        .UncaughtException { ref_id, .. } => ref_id
+        .NullPointer { .. } => vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
+        .ArrayIndexOutOfBounds { index, len } => vm.state.heap.alloc_host_exception("java/lang/ArrayIndexOutOfBoundsException", "Index $index out of bounds for length $len")
+        _ => return fault
+    }
+    if id == 0u32 { return fault }
+    if vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .HostExceptionObj { idx } && vm.state.heap.exceptions.view_of()[idx.to_u64()].frames.is_empty() {
+        let frames = stack_frames(vm)
+        vm.state.heap.exceptions[idx.to_u64()].frames = move frames
+    }
+    .UncaughtException { ref_id: id, pc }
+}
+
+/// @derived java/lang/Throwable.fillInStackTrace
+priv fn fill_in_stack_trace(mut vm: Vm, throwable: u32) {
+    let frames = stack_frames(vm)
+    put_backtrace(mut vm, throwable, move frames)
+}
+
+/// @derived java/lang/Throwable.backtrace, depth
+priv fn put_backtrace(mut vm: Vm, throwable: u32, move frames: Vec<i64>) {
     let depth = frames.len().to_i32()
     let backtrace = vm.state.heap.alloc_long_array(move frames)
     put_field(mut vm, throwable, "backtrace", .Ref { id: backtrace })
