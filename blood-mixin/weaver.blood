@@ -5953,10 +5953,6 @@ pub fn weave_mixin_into_class(
         handler_seq += 1u64
         tell_woven(weave_modify_constant(mixin_cf, mut target_cf, mc, handler_seq, mut stats)?, mixin_cf, mc.handler_name, mut modified, mut stats)
     }
-    for wm in spec.wrap_methods.view_of() {
-        handler_seq += 1u64
-        tell_woven(weave_wrap_method(mixin_cf, mut target_cf, wm, handler_seq, mut stats)?, mixin_cf, wm.handler_name, mut modified, mut stats)
-    }
     for mrc in spec.modify_receivers.view_of() {
         handler_seq += 1u64
         tell_woven(weave_modify_receiver(mixin_cf, mut target_cf, mrc, handler_seq, mut stats)?, mixin_cf, mrc.handler_name, mut modified, mut stats)
@@ -5964,6 +5960,17 @@ pub fn weave_mixin_into_class(
 
     if modified {
         stats.mixins_applied += 1u64
+    }
+    modified
+}
+
+/// A mixin's `@WrapMethod`s. They go around the whole method once every mixin has woven into it: wrapping moves its body.
+/// @derived com/llamalad7/mixinextras/injector/wrapmethod/WrapMethodApplicatorExtension.postApply
+priv fn wrap_methods(mixin_cf: ClassFile, spec: MixinClassSpec, mut target_cf: ClassFile, mut handler_seq: u64, mut stats: WeaveStats) -> bool fails { WeaveError } {
+    let modified = false
+    for wm in spec.wrap_methods.view_of() {
+        handler_seq += 1u64
+        tell_woven(weave_wrap_method(mixin_cf, mut target_cf, wm, handler_seq, mut stats)?, mixin_cf, wm.handler_name, mut modified, mut stats)
     }
     modified
 }
@@ -6146,13 +6153,19 @@ pub fn WeavePlan.weave_class(mut plan: WeavePlan, internal_name: str, bytes: [u8
         }
     }
     let ordered = plan.mixins_for(internal_name)
-    for item in ordered.view_of() {
-        let entry = plan.bundles.view_of()[item.0].mixins.view_of()[item.1]
-        let woven = try weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut plan.handler_seq, mut plan.stats)
-        match woven {
-            .Ok(ok) => if ok { modified = true }
-            .Err(err) => {
-                plan.errors.push("weave ${entry.spec.mixin_class} -> $internal_name: ${describe_weave_error(err)}")
+    for around in [false, true] {
+        for item in ordered.view_of() {
+            let entry = plan.bundles.view_of()[item.0].mixins.view_of()[item.1]
+            let woven = if around {
+                try wrap_methods(entry.class_file, entry.spec, mut cf, mut plan.handler_seq, mut plan.stats)
+            } else {
+                try weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut plan.handler_seq, mut plan.stats)
+            }
+            match woven {
+                .Ok(ok) => if ok { modified = true }
+                .Err(err) => {
+                    plan.errors.push("weave ${entry.spec.mixin_class} -> $internal_name: ${describe_weave_error(err)}")
+                }
             }
         }
     }
