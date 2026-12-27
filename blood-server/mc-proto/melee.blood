@@ -57,7 +57,7 @@ pub fn next_blow(conn: ConnState, host: WorldHost) -> Blow {
     let critical: bool = strong && conn.fall_distance > 0.0f32 && !conn.on_ground && !conn.sprinting
         && (around & (FACT_WATER | FACT_CLIMBABLE)) == 0u16 && effect_level(conn, EFFECT_BLINDNESS) == 0
     if critical { damage *= 1.5f32 }
-    let sword: bool = if tool_facts(held) is .Some(t) { t.sweeps } else { !held.is_empty() && item_name_1211(held.item_id).ends_with("_sword") }
+    let sword: bool = if gear_sweeps(conn) is .Some(sweeps) { sweeps } else { !held.is_empty() && item_name_1211(held.item_id).ends_with("_sword") }
     // Standing still or walking, not running.
     let dx: f64 = conn.x - conn.step_x
     let dz: f64 = conn.z - conn.step_z
@@ -145,7 +145,7 @@ priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, targe
     if !lands { return }
     let half: f64 = mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
     show_damage(mut slots, slots[actor_idx].conn.dimension, x, y + half, z, lost)
-    spend_weapon(mut slots, actor_idx, target_eid, mut host)
+    spend_weapon(mut slots, actor_idx, .None, target_eid, mut host)
 }
 
 /// @derived net/minecraft/world/entity/player/Player.attack
@@ -173,7 +173,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     show_blow(mut slots, actor_idx, blow, lands, target_eid)
     if !lands { return }
     show_damage(mut slots, slots[ti].conn.dimension, slots[ti].conn.x, slots[ti].conn.y + 0.9, slots[ti].conn.z, before - slots[ti].conn.health)
-    spend_weapon(mut slots, actor_idx, target_eid, mut host)
+    spend_weapon(mut slots, actor_idx, .Some(slots[ti].conn.id), target_eid, mut host)
 }
 
 /// How a blow lifts what stands on the ground: half its fall is gone, and the knock added.
@@ -281,12 +281,12 @@ priv fn show_damage(mut slots: Vec<SessionSlot>, dim: u8, x: f64, y: f64, z: f64
 }
 
 /// @derived net/minecraft/world/item/ItemStack.postHurtEnemy
-priv fn spend_weapon(mut slots: Vec<SessionSlot>, idx: u64, seed: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn spend_weapon(mut slots: Vec<SessionSlot>, idx: u64, struck: Option<u64>, seed: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let held: ItemStack = held_stack(slots[idx].conn)
     if held.is_empty() { return }
     // A mod's own `hurtEnemy` or `postHurtEnemy` says what a blow costs, in whatever it spends; it runs in the layer.
     if host.pack.runs() && tool_facts(held) is .Some(t) && t.hits {
-        pack_struck(mut slots, idx, mut host)
+        pack_struck(mut slots, idx, struck, mut host)
         return
     }
     wear_held(mut slots[idx].conn, attack_wear(held), seed * 31 + held.data.damage, host.books)
