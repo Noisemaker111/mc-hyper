@@ -15,17 +15,42 @@ import net.minecraft.world.phys.shapes.*;
 
 public final class HyperSpread implements Spreads.Water {
     // as in spread.blood
-    private static final int EMPTY = 1, WHOLE = 2, HOLDS = 4, OWN = 8, SOURCE = 16, WATER = 32, NEVER = 2047;
+    private static final int EMPTY = 1, WHOLE = 2, HOLDS = 4, OWN = 8, SOURCE = 16, WATER = 32, TURNS = 64, NEVER = 2047;
     private static final ByteBuffer AT = Moves.room(44);
     private static final long ATA = Moves.address(AT);
     /** The game's own order (Direction.Plane.HORIZONTAL). */
     private static final Direction[] SIDES = { Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST };
+
+    /** Air, but for one block under the middle; notes when anything further off is looked at. */
+    private static final class Over implements BlockGetter {
+        final BlockState under;
+        boolean elsewhere;
+        Over(BlockState under) { this.under = under; }
+        @Override public BlockState getBlockState(BlockPos p) {
+            if (p.getX() == 0 && p.getY() == -1 && p.getZ() == 0) return under;
+            elsewhere |= p.getY() != 0 || Math.abs(p.getX()) + Math.abs(p.getZ()) > 1;
+            return Blocks.AIR.defaultBlockState();
+        }
+        @Override public FluidState getFluidState(BlockPos p) { return getBlockState(p).getFluidState(); }
+        @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { elsewhere = true; return null; }
+        @Override public int getHeight() { return 384; }
+        @Override public int getMinBuildHeight() { return -64; }
+    }
+
+    /** Whether water over this block may flow another way than over any other: the game never does that, a mod's hook in it can. */
+    private static boolean turns(BlockState s) {
+        Over l = new Over(s);
+        BlockState air = Blocks.AIR.defaultBlockState();
+        for (Direction d : SIDES) if (!Fluids.FLOWING_WATER.canPassThrough(l, Fluids.FLOWING_WATER, BlockPos.ZERO, air, d, BlockPos.ZERO.relative(d), air, air.getFluidState())) return true;
+        return l.elsewhere;
+    }
 
     @Override public int of(Object o) {
         BlockState s = (BlockState) o;
         Block b = s.getBlock();
         FluidState f = s.getFluidState();
         int is = f.getType().isSame(Fluids.WATER) ? f.isSource() ? WATER | SOURCE : WATER : 0;
+        if (turns(s)) is |= TURNS;
         if (!b.hasDynamicShape()) {
             VoxelShape shape = s.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
             if (shape == Shapes.block()) is |= WHOLE;
