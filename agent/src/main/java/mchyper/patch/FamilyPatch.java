@@ -34,6 +34,7 @@ public abstract class FamilyPatch {
         new WakePatch(),
         new WirePatch(),
         new EventPatch(),
+        new LeafPatch(), // after those that compare a level, a block state or its class
         new FleePatch(), // late: it adds a call beside a rule, and the others compare whole methods
         new StreamPatch() // last, for the same reason: it changes a call inside them
     ));

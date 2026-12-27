@@ -28,14 +28,19 @@ public class LeavesFamily {
   static int ran, set;
   static void saw(long v) { seen = (seen ^ v) * 0x100000001b3L; }
 
-  static class Land extends MovementFamily.Land {
+  /** Looks a block up as the game's own level does: through its chunk. */
+  static class Land extends ServerLevel {
+    LevelChunk[] chunks;
+    Land() { super(null, null, null, null, null, null, null, false, 0, null, false, null); } // never run: allocated without it
+    @Override public int getHeight() { return LightingFamily.HEIGHT; }
+    @Override public int getMinBuildHeight() { return LightingFamily.MIN_Y; }
     WritableLevelData data;
     long time;
     LevelTicks<Block> blocks;
     LevelTicks<Fluid> fluids;
     List<Object[]> undo;
-    @Override public LevelChunk getChunk(int x, int z) { return (LevelChunk) getChunkForCollisions(x, z); }
-    @Override public boolean hasChunk(int x, int z) { return getChunkForCollisions(x, z) != null; }
+    @Override public LevelChunk getChunk(int x, int z) { return chunks[z * LightingFamily.SIDE + x]; }
+    @Override public boolean hasChunk(int x, int z) { return x >= 0 && z >= 0 && x < LightingFamily.SIDE && z < LightingFamily.SIDE; }
     @Override public LevelData getLevelData() { return data; }
     @Override public long getGameTime() { return time; }
     @Override public LevelTicks<Block> getBlockTicks() { return blocks; }
@@ -60,6 +65,17 @@ public class LeavesFamily {
       LevelChunk c = getChunk(p.getX() >> 4, p.getZ() >> 4);
       undo.add(new Object[] { p, c.getSection(c.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, s) });
     }
+  }
+
+  static <T extends Land> T land(Class<T> kind, java.nio.file.Path region) throws Exception {
+    MovementFamily.Land from = MovementFamily.land(MovementFamily.Land.class, region);
+    T l = TrackingFamily.blank(kind);
+    for (Class<?> c : new Class<?>[] { ServerLevel.class, Level.class }) for (Field f : c.getDeclaredFields())
+      if (!Modifier.isStatic(f.getModifiers()) && !f.getType().isPrimitive()) TrackingFamily.set(l, c, f.getName(), TrackingFamily.U.getObject(from, TrackingFamily.U.objectFieldOffset(f)));
+    l.chunks = from.chunks;
+    for (LevelChunk c : l.chunks) TrackingFamily.set(c, LevelChunk.class, "level", l);
+    level(l);
+    return l;
   }
 
   static void level(Land l) throws Exception {
@@ -90,8 +106,7 @@ public class LeavesFamily {
   }
 
   public static void main(String[] a) throws Throwable {
-    Land l = MovementFamily.land(Land.class, java.nio.file.Path.of(a[1]));
-    level(l);
+    Land l = land(Land.class, java.nio.file.Path.of(a[1]));
     Field order = MovementFamily.open(Level.class.getDeclaredField("subTickCount"));
     BlockState[] leaf = { Blocks.OAK_LEAVES.defaultBlockState(), Blocks.BIRCH_LEAVES.defaultBlockState(), Blocks.MANGROVE_LEAVES.defaultBlockState() }, log = { Blocks.OAK_LOG.defaultBlockState(), Blocks.BIRCH_LOG.defaultBlockState(), Blocks.MANGROVE_LOG.defaultBlockState() };
     Meter m = null;
