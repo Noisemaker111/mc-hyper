@@ -84,7 +84,7 @@ async function join_(server: { port: number; command: (c: string) => Promise<str
   } }, server.command) as Me;
   await me.start();
   for (const until = Date.now() + 60_000; !me.spawned; await Bun.sleep(20)) if (me.closed || Date.now() > until) throw new Error(`the player could not join: ${me.closeReason || me.state}, asked ${[...new Set(asked)].join(" ")}`);
-  me.data = async (path) => (await server.command(`data get entity ${path}`)).match(/entity data: (.*)$/s)?.[1] ?? "";
+  me.data = async (path) => (await server.command(`data get ${path.startsWith("block ") ? path.replace("@", "") : `entity ${path}`}`)).match(/(?:entity|block) data: (.*)$/s)?.[1] ?? "";
   await Bun.sleep(1500);
   return me;
 }
@@ -213,6 +213,39 @@ async function body(me: Me) {
   }
   await me.command(`clear ${NAME}`);
 }
+/** Waystones takes a point of experience for every hundred blocks: `[is_not_interdimensional] scaled_add_xp_cost(distance, 0.01)`. */
+async function warp(me: Me) {
+  const far = 350, ids: string[] = [];
+  const click = async (x: number) => { me.useOn(x, 100, 8, 2); await Bun.sleep(400); };
+  await me.command(`experience add ${NAME} 100 points`);
+  for (const x of [far, 10]) {
+    await me.command(`tp ${NAME} ${x - 1.5} @100 8.5`);
+    await Bun.sleep(1500);
+    await me.command(`fill ${x - 4} @99 4 ${x + 4} @99 12 minecraft:stone`);
+    await me.command(`fill ${x - 4} @100 4 ${x + 4} @103 12 minecraft:air`);
+    me.walk(x - 1.5, 100, 8.5);
+    await hold(me, "waystones:waystone");
+    me.useOn(x, 99, 8);
+    await Bun.sleep(500);
+    if (me.window) me.shut();
+    await click(x);
+    ids.push(await me.data(`block ${x} @100 8 UUID`));
+    if (x === far && me.window) me.shut();
+  }
+  const words = (ids[0].match(/-?\d+/g) ?? []).map(Number), to = Buffer.alloc(16);
+  words.forEach((w, i) => to.writeInt32BE(w, i * 4));
+  if (!me.window) await click(10);
+  const before = await number(me, "XpTotal");
+  me.tell("custom_payload", { channel: "waystones:select_waystone", data: to });
+  await Bun.sleep(2000);
+  check("a warp of 340 blocks costs", before - (await number(me, "XpTotal")), 3);
+  check("  and takes them there", Math.abs((await number(me, "Pos[0]")) - far) < 4, true);
+  await me.command(`tp ${NAME} 8.5 @100 8.5`);
+  await Bun.sleep(1500);
+  await ground(me);
+  me.walk(8.5, 100, 8.5);
+  await me.command(`clear ${NAME}`);
+}
 /** After a restart: what the mods gave is still there and still works. */
 async function again(me: Me) {
   check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
@@ -245,6 +278,7 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("  and costs", await component(me, energy), 1000000 - 300);
     check("the client is told its speed", amounts.get("techreborn:nano_saber_attack_speed"), 3);
     await body(me);
+    await warp(me);
     // RebornCoreCommands.flySpeed: a twentieth for each.
     me.type("/reborncore flyspeed 3");
     await Bun.sleep(500);
@@ -264,6 +298,7 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("an empty one's blow", await blow(me), 5);
     check("  and it digs nothing", (await dig(me, "minecraft:stone", 1000)).gone, false);
     await body(me);
+    await warp(me);
     await me.command("fill 7 @100 7 9 @102 9 minecraft:water");
     await Bun.sleep(3000);
     check("under water they lose their breath", (await number(me, "Air")) < 270, true);
