@@ -53,6 +53,9 @@ pub struct PackSide {
     players: Vec<PackPlayer> = []
     sets: Vec<PackSet> = []
     copies: Map<jvm.PackPlace, PackCopy> = Map.new()
+    /// The chunks (`y` 0) where a change of blocks changed light since the layer was last given it; it holds the light of the
+    /// chunk and the eight round it.
+    light_stale: Vec<jvm.PackPlace> = []
     /// The entities that live in the layer (`mod_entities.blood`), and those of them a command has killed.
     pub entities: Vec<PackEntity> = []
     pub killed: Vec<i32> = []
@@ -92,6 +95,9 @@ priv fn pack_answer(mut host: WorldHost, q: jvm.HostRequest) -> i64 needs { std.
     let .Some((bytes, copy)) = sent else { return 0i64 }
     host.pack.vm[0u64].state.image.world.answer = move bytes
     host.pack.side.copies.insert(jvm.PackPlace { dim: q.a, x: q.b, y: 0i32, z: q.c }, move copy)
+    // The game's light engine is never fed in the layer: it answers from the Blood server's light, kept with the chunk.
+    let light = host.layer_light(dim, cp)
+    host.pack.vm[0u64].state.image.world.lights.insert(jvm.PackPlace { dim: q.a, x: q.b, y: 0i32, z: q.c }, move light)
     1i64
 }
 
@@ -482,6 +488,7 @@ priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC
             // The Blood server has let the chunk go.
             let _gone = host.pack.side.copies.remove(place)
             let _left = host.pack.vm[0u64].state.image.world.chunks.remove(place)
+            let _dark = host.pack.vm[0u64].state.image.world.lights.remove(place)
             if chunk != 0u32 {
                 // Its block entities stop ticking.
                 let _cleared = pack_call(mut host, chunk, "method_38289", "()V", [])?
@@ -503,6 +510,26 @@ priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC
             let _tile = pack_call(mut host, chunk, "method_12041", "(Lnet/minecraft/class_2338;)V", [.Ref { id: pos }])?
         }
         host.pack.side.copies.insert(place, PackCopy { revision, states })
+    }
+    pack_relight(mut host)
+}
+
+/// Gives the layer the light the Blood server has now, for each chunk it holds the light of that a change of blocks has reached:
+/// the chunk it was in and the eight round it.
+///
+/// @derived net/minecraft/world/level/lighting/LevelLightEngine.runLightUpdates
+priv fn pack_relight(mut host: WorldHost) needs { std.sys.Fs } {
+    let stale = std.mem.replace(mut host.pack.side.light_stale, [])
+    let reached: Vec<jvm.PackPlace> = []
+    for p in once(stale.view_of()).view_of() {
+        for n in 0i32..9 {
+            let at = jvm.PackPlace { dim: p.dim, x: p.x + n % 3 - 1, y: 0i32, z: p.z + n / 3 - 1 }
+            if host.pack.vm.view_of()[0u64].state.image.world.lights.get_view(at).is_some() { reached.push(at) }
+        }
+    }
+    for at in once(reached.view_of()).view_of() {
+        let light = host.layer_light(at.dim.to_i64().to_u64().to_u8(), mc_world.ChunkPos { x: at.x, z: at.z })
+        host.pack.vm[0u64].state.image.world.lights.insert(at, move light)
     }
 }
 
