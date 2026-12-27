@@ -57,7 +57,7 @@ pub fn next_blow(conn: ConnState, host: WorldHost) -> Blow {
     let critical: bool = strong && conn.fall_distance > 0.0f32 && !conn.on_ground && !conn.sprinting
         && (around & (FACT_WATER | FACT_CLIMBABLE)) == 0u16 && effect_level(conn, EFFECT_BLINDNESS) == 0
     if critical { damage *= 1.5f32 }
-    let sword: bool = !held.is_empty() && item_name_1211(held.item_id).ends_with("_sword")
+    let sword: bool = if tool_facts(held) is .Some(t) { t.sweeps } else { !held.is_empty() && item_name_1211(held.item_id).ends_with("_sword") }
     // Standing still or walking, not running.
     let dx: f64 = conn.x - conn.step_x
     let dz: f64 = conn.z - conn.step_z
@@ -156,7 +156,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     if shield_stops(mut slots, ti, ax, az, blow.damage, true, host.books) {
         // An axe takes the shield down.
         let held: ItemStack = held_stack(slots[actor_idx].conn)
-        if !held.is_empty() && item_name_1211(held.item_id).ends_with("_axe") { disable_shield(mut slots, ti) }
+        if if tool_facts(held) is .Some(t) { t.shields } else { !held.is_empty() && item_name_1211(held.item_id).ends_with("_axe") } { disable_shield(mut slots, ti) }
         show_blow(mut slots, actor_idx, blow, false, target_eid)
         return
     }
@@ -284,7 +284,7 @@ priv fn show_damage(mut slots: Vec<SessionSlot>, dim: u8, x: f64, y: f64, z: f64
 priv fn spend_weapon(mut conn: ConnState, seed: i32, books: BookStore) {
     let held: ItemStack = held_stack(conn)
     if held.is_empty() { return }
-    wear_held(mut conn, attack_wear(held.item_id), seed * 31 + held.data.damage, books)
+    wear_held(mut conn, attack_wear(held), seed * 31 + held.data.damage, books)
 }
 
 /// Whether the hand has changed what it holds, which starts the arm's wait over.

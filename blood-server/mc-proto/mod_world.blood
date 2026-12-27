@@ -78,6 +78,8 @@ pub struct PackSide {
     has_time: u32 = 0
     /// Whether an item has a turn of a mod's own while it is carried, by the item.
     item_turns: Map<u32, bool> = Map.new()
+    /// How fast an item digs a state and whether it drops for it, as the game said, by item, what it holds and state.
+    digs: Map<str, (f32, bool)> = Map.new()
 }
 
 /// @derived JVMS §6.5 invokevirtual
@@ -920,6 +922,8 @@ priv fn is_pack_item(host: WorldHost, st: ItemStack) -> bool { host.pack.runs() 
 priv enum PackDeed {
     Packet { id: i32, payload: Vec<u8> },
     Break { pos: mc_world.BlockPos },
+    /// The tool in hand has broken `state` at `pos`, which was a block of the Blood server's own.
+    Mined { pos: mc_world.BlockPos, state: u32 },
 }
 
 /// @derived none
@@ -932,6 +936,16 @@ priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host:
             let rules = host.pack.vm.view_of()[0u64].object_field(host.pack.side.players[at].player, "field_13974")
             let where_at = pack_pos(mut host, pos)?
             let _broke = pack_call(mut host, rules, "method_14266", "(Lnet/minecraft/class_2338;)Z", [.Ref { id: where_at }])?
+        }
+        .Mined { pos, state } => {
+            let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
+            let player: u32 = host.pack.side.players[at].player
+            let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
+            let stack = pack_object(mut host, inventory, "method_7391", "()Lnet/minecraft/class_1799;", [])?
+            let level: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_6002")
+            let broken = pack_block_state(mut host, state)?
+            let where_at = pack_pos(mut host, pos)?
+            let _mined = pack_call(mut host, stack, "method_7952", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1657;)V", [.Ref { id: level }, .Ref { id: broken }, .Ref { id: where_at }, .Ref { id: player }])?
         }
     }
     pack_take_world(mut slots, mut host)?
@@ -949,6 +963,56 @@ priv fn pack_deed(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut hos
         host.pack.error = why.clone()
         std.sys.Stdio.eprintln("mchyper-blood: the pack could not do what ${slots[idx].conn.username} asked: $why")
     }
+}
+
+/// The game's own object for a state of the Blood server's.
+///
+/// @derived net/minecraft/world/level/block/Block.stateById
+priv fn pack_block_state(mut host: WorldHost, state: u32) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(state).to_i64().to_i32() }])? is .Some(.Ref { id }) { id } else { 0u32 }
+}
+
+/// How fast `held` digs `state` and whether it drops for it, as the game of the layer answers for the item itself, which
+/// is where a tool's rules by tag, a mod's own rules and a drill's charge all are. What the answer can depend on is the item,
+/// the components it holds and the state, and by those it is kept. None when the layer could not say.
+///
+/// @derived net/minecraft/world/item/ItemStack.getDestroySpeed, net/minecraft/world/item/ItemStack.isCorrectToolForDrops
+pub fn pack_digs(mut host: WorldHost, held: ItemStack, state: u32) -> Option<(f32, bool)> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let key: str = "${held.item_id}/${held.data.extra}/$state"
+    if host.pack.side.digs.lookup(key) is .Some(known) { return .Some(known) }
+    let before: u64 = host.pack.held_now.len()
+    let done = try pack_ask_digs(mut host, held, state)
+    host.pack.let_go_after(before)
+    match done {
+        .Ok(answer) => {
+            // A drill's charge is a new set of components with each change: what was asked of the old ones goes.
+            if host.pack.side.digs.len() >= 8192u64 { host.pack.side.digs = Map.new() }
+            host.pack.side.digs.insert(key, answer)
+            .Some(answer)
+        }
+        .Err(.Stopped { why }) => {
+            std.sys.Stdio.eprintln("mchyper-blood: the pack could not say how an item digs: $why")
+            .None
+        }
+    }
+}
+
+/// @derived net/minecraft/world/item/ItemStack.getDestroySpeed, net/minecraft/world/item/ItemStack.isCorrectToolForDrops
+priv fn pack_ask_digs(mut host: WorldHost, held: ItemStack, state: u32) -> (f32, bool) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let stack = pack_stack(mut host, held)?
+    let block = pack_block_state(mut host, state)?
+    let speed: f32 = if pack_call(mut host, stack, "method_7924", "(Lnet/minecraft/class_2680;)F", [.Ref { id: block }])? is .Some(.Float { bits }) { std.f32.from_bits(bits) } else { 1.0f32 }
+    // Player.hasCorrectToolForDrops: a block that asks nothing of the tool drops for anything.
+    let asks: bool = pack_call(mut host, block, "method_29291", "()Z", [])? is .Some(.Int { v }) && v != 0i32
+    let right: bool = !asks || (pack_call(mut host, stack, "method_7951", "(Lnet/minecraft/class_2680;)Z", [.Ref { id: block }])? is .Some(.Int { v }) && v != 0i32)
+    (speed, right)
+}
+
+/// The tool in hand has broken a block of the Blood server's own, and the mod's own `mineBlock` for it says what that costs.
+///
+/// @derived net/minecraft/world/item/ItemStack.mineBlock
+pub fn pack_mined(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, state: u32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    pack_deed(mut slots, idx, .Mined { pos, state }, mut host)
 }
 
 /// A click with a mod's item or on a mod's block. False when neither is a mod's.

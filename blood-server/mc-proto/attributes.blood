@@ -44,8 +44,16 @@ priv fn row_number(text: str) -> f64 { std.num.parse_f64(text) catch { std.Malfo
 /// What `item_id` changes while it is in `slot` (`mainhand`, `head`, `chest`, `legs`, `feet`).
 ///
 /// @derived net/minecraft/world/item/ItemStack.forEachModifier
-pub fn item_changes(mut out: Vec<AttributeChange>, item_id: i32, slot: str) {
-    let .Some(row) = attribute_row(ITEM_ATTRIBUTES_1211, item_name_1211(item_id)) else { return }
+pub fn item_changes(mut out: Vec<AttributeChange>, st: ItemStack, slot: str) {
+    if blow_facts(st) is .Some(b) {
+        // What a mod's item says of the hand's blows, which only the hand that holds it has.
+        if slot == "mainhand" {
+            out.push(AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "minecraft:base_attack_damage", amount: b.damage.to_f64(), operation: 0u8 })
+            out.push(AttributeChange { attribute: ATTR_ATTACK_SPEED, id: "minecraft:base_attack_speed", amount: b.speed.to_f64(), operation: 0u8 })
+        }
+        return
+    }
+    let .Some(row) = attribute_row(ITEM_ATTRIBUTES_1211, item_name_1211(st.item_id)) else { return }
     for part in row.split(",") {
         let words = part.split(" ")
         if words.len() < 5u64 || words[4] != slot { continue }
@@ -99,10 +107,10 @@ pub fn attribute_value(changes: Vec<AttributeChange>, attribute: i32, base: f64)
 pub fn player_changes(conn: ConnState) -> Vec<AttributeChange> {
     let out: Vec<AttributeChange> = []
     let held: ItemStack = held_stack(conn)
-    if !held.is_empty() { item_changes(mut out, held.item_id, "mainhand") }
+    if !held.is_empty() { item_changes(mut out, held, "mainhand") }
     let worn: [str; 4] = ["head", "chest", "legs", "feet"]
     for i in 0u64..ARMOR_SLOTS {
-        if !conn.armor[i].is_empty() { item_changes(mut out, conn.armor[i].item_id, worn[i]) }
+        if !conn.armor[i].is_empty() { item_changes(mut out, conn.armor[i], worn[i]) }
     }
     for e in conn.effects.view_of() { effect_changes(mut out, e) }
     if conn.game_mode == 1 {

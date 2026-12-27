@@ -46,6 +46,10 @@ pub struct ItemData {
     pub most: i32 = 0
     /// Where and how a mod's item is worn (`WornFacts`); 0 for what is not a mod's armour. Never sent or saved.
     pub worn: u64 = 0u64
+    /// How long a mod's item lasts and what it costs (`ToolFacts`); 0 for what is not a mod's. Never sent or saved.
+    pub tool: u64 = 0u64
+    /// What a mod's item adds to the attack of the hand that holds it (`BlowFacts`); 0 when it adds nothing. Never sent or saved.
+    pub blows: u64 = 0u64
     /// Enchantments (stored ones on a book) as `(id + 1) << 16 | level`, by id; 0 ends the list.
     pub enchants: [u32; 16] = [0u32; 16]
 }
@@ -95,22 +99,97 @@ pub fn enchant_level(data: ItemData, id: i32) -> i32 {
 
 // ---- durability -------------------------------------------------------------------
 
+/// What a mod says of an item that wears out.
+///
+/// @derived net/minecraft/world/item/ItemStack.getMaxDamage, net/minecraft/world/item/Item.mineBlock, net/minecraft/world/item/Item.postHurtEnemy
+@derive(Copy, Eq, Show)
+pub struct ToolFacts {
+    /// How much damage it takes before it breaks; 0 never does.
+    lasts: i32
+    /// What a block broken costs it, when the game's own `mineBlock` is the one that runs (the tool's damage per block).
+    mine: i32
+    /// What a blow struck costs it, by the class of the game that gives its `postHurtEnemy`.
+    strike: i32
+    /// A mod's own `mineBlock` runs for it, and says what a block costs; the layer is asked instead of `mine`.
+    runs: bool
+    /// It sweeps (the game's sword) and it puts a shield down (the game's axe), as the game's own classes of them do.
+    sweeps: bool
+    shields: bool
+}
+
+/// `n` held in `bits` bits, the nearest there is.
+///
+/// @derived none
+priv fn tool_capped(n: i32, bits: u64) -> u64 { std.num.min(std.num.max(n, 0i32).to_i64().to_u64(), (1u64 << bits) - 1u64) }
+
+/// @derived none
+priv fn tool_bits(w: u64, from: u64, bits: u64) -> i32 { ((w >> from) & ((1u64 << bits) - 1u64)).to_i64().to_i32() }
+
+/// All of it in one number, which a stack carries: from the lowest bit 24 of how long it lasts, 4 of what a blow costs, 4
+/// of what a block costs, then one each for a mod's own `mineBlock`, sweeping and putting a shield down.
+///
+/// @derived none
+pub fn ToolFacts.packed(t: ToolFacts) -> u64 {
+    tool_capped(t.lasts, 24u64) | (tool_capped(t.strike, 4u64) << 24u64) | (tool_capped(t.mine, 4u64) << 28u64) | ((if t.runs { 1u64 } else { 0u64 }) << 32u64) | ((if t.sweeps { 1u64 } else { 0u64 }) << 33u64) | ((if t.shields { 1u64 } else { 0u64 }) << 34u64)
+}
+
+/// @derived none
+pub fn tool_facts(st: ItemStack) -> Option<ToolFacts> {
+    let w: u64 = st.data.tool
+    if w == 0u64 { return .None }
+    .Some(ToolFacts { lasts: tool_bits(w, 0u64, 24u64), strike: tool_bits(w, 24u64, 4u64), mine: tool_bits(w, 28u64, 4u64), runs: ((w >> 32u64) & 1u64) == 1u64, sweeps: ((w >> 33u64) & 1u64) == 1u64, shields: ((w >> 34u64) & 1u64) == 1u64 })
+}
+
 /// @derived net/minecraft/world/item/ItemStack.getMaxDamage
 pub fn max_damage(item_id: i32) -> i32 {
     let .Some(at) = table_find(WEAR_ITEM, item_id) else { return 0 }
     WEAR_MAX[at].to_u64().to_i64().to_i32()
 }
 
+/// How much damage `st` takes before it breaks: the game's number, or what its mod says.
+///
+/// @derived net/minecraft/world/item/ItemStack.getMaxDamage
+pub fn stack_max_damage(st: ItemStack) -> i32 {
+    if tool_facts(st) is .Some(t) { return t.lasts }
+    max_damage(st.item_id)
+}
+
+/// What a block broken costs the tool in hand.
+///
 /// @derived net/minecraft/world/item/Item.mineBlock
-pub fn mining_wear(item_id: i32) -> i32 {
-    let .Some(at) = table_find(WEAR_ITEM, item_id) else { return 0 }
+pub fn mining_wear(st: ItemStack) -> i32 {
+    if tool_facts(st) is .Some(t) { return t.mine }
+    let .Some(at) = table_find(WEAR_ITEM, st.item_id) else { return 0 }
     WEAR_MINE[at].to_u64().to_i64().to_i32()
 }
 
+/// What a blow struck costs the weapon in hand.
+///
 /// @derived net/minecraft/world/item/Item.postHurtEnemy
-pub fn attack_wear(item_id: i32) -> i32 {
-    let .Some(at) = table_find(WEAR_ITEM, item_id) else { return 0 }
+pub fn attack_wear(st: ItemStack) -> i32 {
+    if tool_facts(st) is .Some(t) { return t.strike }
+    let .Some(at) = table_find(WEAR_ITEM, st.item_id) else { return 0 }
     WEAR_ATTACK[at].to_u64().to_i64().to_i32()
+}
+
+/// What a mod's item adds to the attack of the hand that holds it, by the attributes it gives: attack damage and attack
+/// speed, each a decimal of 32 bits (the lower damage, the upper speed).
+///
+/// @derived net/minecraft/world/item/component/ItemAttributeModifiers
+@derive(Copy, Eq, Show)
+pub struct BlowFacts {
+    damage: f32
+    speed: f32
+}
+
+/// @derived none
+pub fn BlowFacts.packed(b: BlowFacts) -> u64 { (std.f32.to_bits(b.damage).to_u64()) | (std.f32.to_bits(b.speed).to_u64() << 32u64) }
+
+/// @derived none
+pub fn blow_facts(st: ItemStack) -> Option<BlowFacts> {
+    let w: u64 = st.data.blows
+    if w == 0u64 { return .None }
+    .Some(BlowFacts { damage: std.f32.from_bits((w & 0xFFFFFFFFu64).to_u32()), speed: std.f32.from_bits((w >> 32u64).to_u32()) })
 }
 
 /// Whether an anvil mends `item_id` with `with`.
@@ -128,7 +207,7 @@ pub fn repairs_with(item_id: i32, with: i32) -> bool {
 ///
 /// @derived net/minecraft/world/item/ItemStack.hurtAndBreak
 pub fn worn_stack(stack: ItemStack, points: i32, unbreaking: i32, mut r: JavaRandom) -> ItemStack {
-    let max: i32 = max_damage(stack.item_id)
+    let max: i32 = stack_max_damage(stack)
     if stack.is_empty() || max == 0 || points <= 0 { return stack }
     let lost: i32 = points
     if unbreaking > 0 {
@@ -148,7 +227,7 @@ pub fn worn_stack(stack: ItemStack, points: i32, unbreaking: i32, mut r: JavaRan
 pub fn wear_held(mut conn: ConnState, points: i32, seed: i32, books: BookStore) {
     if conn.game_mode != 0 || points <= 0 { return }
     let at: u64 = conn.held_slot.to_u64()
-    if at >= conn.hotbar.len() || max_damage(conn.hotbar[at].item_id) == 0 { return }
+    if at >= conn.hotbar.len() || stack_max_damage(conn.hotbar[at]) == 0 { return }
     let r = JavaRandom.new(seed)
     conn.hotbar[at] = worn_stack(conn.hotbar[at], points, enchant_level(conn.hotbar[at].data, ENCHANT_UNBREAKING), mut r)
     sync_hotbar_slot(mut conn, at, books)
@@ -158,8 +237,7 @@ pub fn wear_held(mut conn: ConnState, points: i32, seed: i32, books: BookStore) 
 /// gives 12, a grindstone and the crafting grid 5).
 ///
 /// @derived net/minecraft/world/inventory/GrindstoneMenu.mergeItems
-pub fn merged_damage(item_id: i32, a: i32, b: i32, bonus: i32) -> i32 {
-    let max: i32 = max_damage(item_id)
+pub fn merged_damage(max: i32, a: i32, b: i32, bonus: i32) -> i32 {
     std.num.max(0, max - ((max - a) + (max - b) + max * bonus / 100))
 }
 
