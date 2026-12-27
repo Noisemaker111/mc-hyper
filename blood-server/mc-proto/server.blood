@@ -844,6 +844,15 @@ pub fn run_cli_server() -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std.sys.Ne
             },
         }
     }
+    // A thread that does not hold these signals back ends the process with one: threads a mod's or plugin's native library
+    // starts take over what is held here. A stop asked for while the server starts is carried out once it runs.
+    let held: Vec<std.sys.Signal> = []
+    if replay_trace.is_empty() {
+        held.push(std.sys.Signal.Int)
+        held.push(std.sys.Signal.Term)
+    }
+    let holding: Option<std.sys.SignalWatcher> = try { if held.is_empty() { .None } else { .Some(std.sys.Signals.open(held)?) } } catch { std.sys.IoError { .. } => .None }
+    defer { if move holding is .Some(watcher) { let _closed = try std.sys.Signals.close(move watcher) } }
     // Before the world opens: a pack without its mods must not touch it.
     let mod_pack = ModPack.empty()
     if modded {
