@@ -41,7 +41,7 @@ public final class HyperSpread implements Spreads.Water {
     private static boolean turns(BlockState s) {
         Over l = new Over(s);
         BlockState air = Blocks.AIR.defaultBlockState();
-        for (Direction d : SIDES) if (!Fluids.FLOWING_WATER.canPassThrough(l, Fluids.FLOWING_WATER, BlockPos.ZERO, air, d, BlockPos.ZERO.relative(d), air, air.getFluidState())) return true;
+        for (Direction d : SIDES) if (!Fluids.FLOWING_WATER.mchyper$open$canPassThrough(l, Fluids.FLOWING_WATER, BlockPos.ZERO, air, d, BlockPos.ZERO.relative(d), air, air.getFluidState())) return true;
         return l.elsewhere;
     }
 
@@ -56,7 +56,7 @@ public final class HyperSpread implements Spreads.Water {
             if (shape == Shapes.block()) is |= WHOLE;
             else if (shape.isEmpty()) is |= EMPTY;
         }
-        return is | (b instanceof LiquidBlockContainer ? OWN : Fluids.FLOWING_WATER.canHoldFluid(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, s, Fluids.FLOWING_WATER) ? HOLDS : 0);
+        return is | (b instanceof LiquidBlockContainer ? OWN : Fluids.FLOWING_WATER.mchyper$open$canHoldFluid(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, s, Fluids.FLOWING_WATER) ? HOLDS : 0);
     }
 
     /** What {@code getSpread} answers, or null when the game must look. */

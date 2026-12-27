@@ -8,6 +8,6 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
     public final java.util.ArrayDeque<NeighborUpdates> stack = null;
     public final java.util.List<NeighborUpdates> addedThisLayer = null;
     public int count;
-    public void runUpdates() { }
+    public void mchyper$open$runUpdates() { }
     interface NeighborUpdates { boolean runNext(net.minecraft.world.level.Level l); }
 }

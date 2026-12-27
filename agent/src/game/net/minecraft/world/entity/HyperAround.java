@@ -63,7 +63,7 @@ public final class HyperAround implements Around.Looks {
             One l = new One();
             l.state = s;
             BlockPos p = new BlockPos(0, 0, 0);
-            PathType t = WalkNodeEvaluator.getPathTypeFromState(l, p);
+            PathType t = WalkNodeEvaluator.mchyper$open$getPathTypeFromState(l, p);
             return t == PathType.DAMAGE_OTHER || t == PathType.DAMAGE_FIRE || t == PathType.LAVA || t == PathType.WATER || t == PathType.DAMAGE_CAUTIOUS || s.getAdjacentBlockPathType(l, p, null, t) != null;
         } catch (RuntimeException needsMore) { return true; }
     }
@@ -153,7 +153,7 @@ public final class HyperAround implements Around.Looks {
             One l = new One();
             l.state = s;
             BlockPos p = new BlockPos(0, 0, 0);
-            PathType t = WalkNodeEvaluator.getPathTypeFromState(l, p), by = s.getAdjacentBlockPathType(l, p, null, t);
+            PathType t = WalkNodeEvaluator.mchyper$open$getPathTypeFromState(l, p), by = s.getAdjacentBlockPathType(l, p, null, t);
             if (by == null) by = f.getAdjacentBlockPathType(l, p, null, t);
             if (by == null) by = t == PathType.DAMAGE_OTHER ? PathType.DANGER_OTHER : t == PathType.DAMAGE_FIRE || t == PathType.LAVA ? PathType.DANGER_FIRE : t == PathType.WATER ? PathType.WATER_BORDER : t == PathType.DAMAGE_CAUTIOUS ? t : null;
             net.minecraft.world.phys.shapes.VoxelShape shape = s.getCollisionShape(l, p);

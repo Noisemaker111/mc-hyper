@@ -434,7 +434,7 @@ public final class HyperTick {
             }
             if (step == 1) {
                 for (; k < kinds.length; k++) {
-                    if (!spawns.canSpawnForCategory(kinds[k], p)) continue;
+                    if (!spawns.mchyper$open$canSpawnForCategory(kinds[k], p)) continue;
                     long before = seed;
                     int x = below(16), z = below(16), floor = level.getMinBuildHeight(), top = c.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) + 1, y = below(top - floor + 1) + floor;
                     if (y < floor + 1) continue;

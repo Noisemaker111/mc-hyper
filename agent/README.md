@@ -140,12 +140,12 @@ Shares are of the render thread in the [ATM10 recording](../docs/dropin-map.md) 
 
 ## Adding a family
 
-A bench on plain game classes does not show whether a family runs in a real pack: boot a modded server with `shadow=all` once and read `shadow` in `manifest.json`. `calls` 0 means it never ran. A native call that answers 0 stopped inside Blood ([traps](../docs/bridge.md)); treat it as "stock does this one".
+A bench on plain game classes does not show whether a family runs in a real pack: a mod's hook in a method you pin keeps it off. Before writing it, `bun agent/hooks.ts MODS CLASS,... METHOD,...` lists in 7 s which of a pack's mods hook those methods; read each one, and handle it or name it in `known-hooks.txt` with why it is harmless. Then play the recorded sessions on runners (`gh workflow run dropin.yml --ref BRANCH`) and read the family's line: `calls` 0 means it never ran. A native call that answers 0 stopped inside Blood ([traps](../docs/bridge.md)); treat it as "stock does this one".
 
 The families and their share of the time are in [docs/dropin-map.md](../docs/dropin-map.md). That recording holds stack samples and durations, not inputs, so it says where time goes and cannot be replayed with the drop-in; the check below is what proves an outcome.
 
 1. `agent/bench/<Name>Family.java`: runs the game's own classes on fixed real inputs (`args`: libraries folder, region file) and times it with `Meter` (CPU time of the calling thread, which decides, and wall time) and ends with `Meter.print(part, units, digest of everything the game would see)`. Get it passing on plain Java first.
-2. `patch/<Name>Patch.java` extends `FamilyPatch`, one line in `FamilyPatch.ALL`. Prove the shape on the bytes given; stay stock with a reason otherwise.
+2. `patch/<Name>Patch.java` extends `FamilyPatch`, one line in `FamilyPatch.ALL`. Prove the shape on the bytes given; stay stock with a reason otherwise. To call a method of the game's that is not public, use `Hooks.door`, never change its access: a mod may override it or name one alike (Bumblezone's sugar water could not load beside a `canHoldFluid` made final). Every bench run refuses a patch that does.
 3. `bridge/<Name>.java`: what patched game code calls. List it in `game-classes.txt`. Its `native` methods live in `bridge/<Name>Native.java`; sample against stock with `Shadow`.
 4. `blood-dropin/<name>.blood`: the kernel and its `@export("Java_mchyper_bridge_<Name>Native_...")` functions, each unit ported from game code citing it.
 

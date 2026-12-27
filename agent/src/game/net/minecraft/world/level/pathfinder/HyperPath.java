@@ -142,7 +142,7 @@ final class HyperPath {
         return best;
     }
 
-    private static Path way(PathFinder by, Node[] made, Map<Target, BlockPos> to, Target t, int i, boolean reached) { return by.reconstructPath(node(made, M.getInt((FOUND + i * 2) * 4)), to.get(t), reached); }
+    private static Path way(PathFinder by, Node[] made, Map<Target, BlockPos> to, Target t, int i, boolean reached) { return by.mchyper$open$reconstructPath(node(made, M.getInt((FOUND + i * 2) * 4)), to.get(t), reached); }
 
     /** The game's node for one of Blood's, and those it came from. */
     private static Node node(Node[] made, int i) {
