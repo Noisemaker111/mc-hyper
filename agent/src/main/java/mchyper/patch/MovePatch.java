@@ -31,6 +31,7 @@ public final class MovePatch extends FamilyPatch implements Opcodes {
         SHAPES.put(W + "level/block/state/BlockBehaviour$BlockStateBase", "getCollisionShape (" + CONTEXT + " cbb1ef5219322d25");
         SHAPES.put(W + "level/block/state/BlockBehaviour", "getCollisionShape (" + STATE + CONTEXT + " a1cec5c397a7984b;;getShape (" + STATE + CONTEXT + " 5111e02086a3c96e");
         Moves.needed = SHAPES.size();
+        Moves.SPACE.needed = 3;
         String fluid = "L" + W + "level/material/FluidState;";
         LIQUID.put(W + "level/block/LiquidBlock", "getCollisionShape (" + STATE + CONTEXT + " 78a9c43f689a4551");
         LIQUID.put(W + "entity/LivingEntity", "canStandOnFluid (" + fluid + ")Z 4011dcc031b9332b");
@@ -67,10 +68,11 @@ public final class MovePatch extends FamilyPatch implements Opcodes {
                 else Moves.asks = true;
             }
             String how = null;
+            if (name.equals(GETTER) || name.equals(LEVEL) || name.equals(SERVER)) how = space(loader, in, c, name);
             if (name.equals(ENTITY)) how = entity(c);
             else if (name.equals(LEVEL)) {
                 add(c, "mchyper$solids");
-                how = "keeps the entities others can bump into";
+                how = "keeps the entities others can bump into" + (how == null ? "" : "; " + how);
             } else if (name.equals(SECTION)) how = section(c);
             Moves.proved(name, must);
             if (how == null) return new ZipSwap.Result(in, "shape proved unchanged");
@@ -82,6 +84,41 @@ public final class MovePatch extends FamilyPatch implements Opcodes {
             if (must) Moves.refuse(why);
             return new ZipSwap.Result(null, why);
         }
+    }
+
+    /** Room for a body, {@code noCollision}, asks Blood first; a mod's other code there leaves that one question to the game. */
+    private static String space(ClassLoader loader, byte[] in, ClassNode c, String name) {
+        String box = "(" + E + BOX + ")", why = "";
+        if (!name.equals(GETTER)) {
+            for (MethodNode m : c.methods) if (m.name.equals("noCollision") || m.name.equals("borderCollision")) why = "it answers " + m.name + " itself";
+        } else {
+            why = Hooks.pinned(loader, in, name, "noCollision", box + "Z", "c35482d4238861bf");
+            if (why.isEmpty()) why = Hooks.pinned(loader, in, name, "borderCollision", box + SHAPE, "e40dcf36c04b298e");
+        }
+        if (!why.isEmpty()) {
+            Moves.SPACE.refuse(name.substring(name.lastIndexOf('/') + 1) + ": " + why);
+            return null;
+        }
+        Moves.SPACE.proved(name);
+        if (!name.equals(GETTER)) return null;
+        MethodNode m = Hooks.method(c, "noCollision", box + "Z"), edge = Hooks.method(c, "borderCollision", box + SHAPE);
+        c.methods.add(AroundPatch.copy(m, "mchyper$noCollision"));
+        if ((edge.access & ACC_PRIVATE) != 0) {
+            edge.access = edge.access & ~ACC_PRIVATE | ACC_PUBLIC;
+            for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).name.equals("borderCollision")) ((MethodInsnNode) i).setOpcode(INVOKEINTERFACE);
+        }
+        InsnList l = new InsnList();
+        LabelNode go = new LabelNode();
+        AroundPatch.args(l, m);
+        l.add(new MethodInsnNode(INVOKESTATIC, BRIDGE, "free", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)I", false));
+        l.add(new InsnNode(DUP));
+        l.add(new JumpInsnNode(IFLT, go));
+        l.add(new InsnNode(IRETURN));
+        l.add(go);
+        l.add(new FrameNode(F_FULL, 3, new Object[] { name, ENTITY, W + "phys/AABB" }, 1, new Object[] { INTEGER }));
+        l.add(new InsnNode(POP));
+        m.instructions.insert(l);
+        return "whether a box is free asks Blood first; shadow-verified at run time";
     }
 
     private static void add(ClassNode c, String name) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, name, "Ljava/lang/Object;", null, null)); }

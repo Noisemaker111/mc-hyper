@@ -108,74 +108,81 @@ public class SurroundingsFamily {
       Vec3 fell = (Vec3) collide.invokeExact((Entity) mobs[i], new Vec3(0.1, -0.1, 0.1));
     }
     Predicate<BlockState> hot = SurroundingsFamily::hot;
-    Meter m = null;
-    Set<String> digests = new HashSet<>();
-    long[] found = new long[7];
-    for (int lap = 0; lap < LAPS; lap++) {
-      if (lap <= LAPS / 2) m = new Meter();
-      Random r = new Random(5);
-      Arrays.fill(found, 0);
-      long seen = 1;
-      l.marks = 0;
-      Arrays.fill(l.last, Long.MAX_VALUE);
-      List<Object[]> undo = new ArrayList<>();
-      for (Mob e : mobs) { e.setDeltaMovement(Vec3.ZERO); e.felt = 0; }
-      m.start();
-      for (int t = 0; t < TICKS; t++) {
-        for (int i = 0; i < MOBS; i++) {
-          Mob e = mobs[i];
-          double x = sx[i] + t * 0.13, y = sy[i] + (t & 3) * 0.2, z = sz[i] - t * 0.11;
-          MovementFamily.put(e, sizes[i % 5], x, y, z);
-          fluid.invokeExact((Entity) e);
-          Vec3 v = e.getDeltaMovement();
-          if (v != Vec3.ZERO) { found[0]++; seen = seen * 31 + v.hashCode(); e.setDeltaMovement(Vec3.ZERO); }
-          boolean none = (boolean) fire.invokeExact((Level) l, e.getBoundingBox().deflate(1.0E-6), hot, (Entity) e);
-          if (!none) found[1]++;
-          inside.invokeExact((Entity) e);
-          if (e.felt != 0) { found[5]++; seen = seen * 31 + e.felt; e.felt = 0; }
-          if (e.isInWall()) { found[6]++; seen = seen * 31 + 3; }
-          seen = seen * 31 + (none ? 1 : 2);
-          int bx = floor(x), by = floor(y), bz = floor(z);
-          for (int k = 0; k < STEPS; k++) {
-            PathType got = (PathType) beside.invokeExact(path, bx + k, by - (k & 1), bz - k, PathType.WALKABLE);
-            if (got != PathType.WALKABLE) found[2]++;
-            seen = seen * 31 + got.ordinal();
+    // then every other creature stands in tall grass and cobweb, and only what its own body is in is asked
+    for (boolean grass : new boolean[] { false, true }) {
+      if (grass) for (int i = 0; i < MOBS; i += 2) for (int k = 0; k < 3; k++) {
+        ChunkAccess c = w.at((int) sx[i] >> 4, (int) sz[i] >> 4);
+        int y = floor(sy[i]) + k;
+        if (c != null) c.getSection(c.getSectionIndex(y)).setBlockState((int) sx[i] & 15, y & 15, (int) sz[i] & 15, (k == 0 ? Blocks.COBWEB : Blocks.SHORT_GRASS).defaultBlockState());
+      }
+      Meter m = null;
+      Set<String> digests = new HashSet<>();
+      long[] found = new long[7];
+      for (int lap = 0; lap < LAPS; lap++) {
+        if (lap <= LAPS / 2) m = new Meter();
+        Random r = new Random(5);
+        Arrays.fill(found, 0);
+        long seen = 1;
+        l.marks = 0;
+        Arrays.fill(l.last, Long.MAX_VALUE);
+        List<Object[]> undo = new ArrayList<>();
+        for (Mob e : mobs) { e.setDeltaMovement(Vec3.ZERO); e.felt = 0; }
+        m.start();
+        for (int t = 0; t < TICKS; t++) {
+          for (int i = 0; i < MOBS; i++) {
+            Mob e = mobs[i];
+            double x = sx[i] + t * 0.13, y = sy[i] + (t & 3) * 0.2, z = sz[i] - t * 0.11;
+            MovementFamily.put(e, sizes[i % 5], x, y, z);
+            fluid.invokeExact((Entity) e);
+            Vec3 v = e.getDeltaMovement();
+            if (v != Vec3.ZERO) { found[0]++; seen = seen * 31 + v.hashCode(); e.setDeltaMovement(Vec3.ZERO); }
+            boolean none = (boolean) fire.invokeExact((Level) l, e.getBoundingBox().deflate(1.0E-6), hot, (Entity) e);
+            if (!none) found[1]++;
+            inside.invokeExact((Entity) e);
+            if (e.felt != 0) { found[5]++; seen = seen * 31 + e.felt; e.felt = 0; }
+            if (e.isInWall()) { found[6]++; seen = seen * 31 + 3; }
+            seen = seen * 31 + (none ? 1 : 2);
+            int bx = floor(x), by = floor(y), bz = floor(z);
+            for (int k = 0; k < (grass ? 0 : STEPS); k++) {
+              PathType got = (PathType) beside.invokeExact(path, bx + k, by - (k & 1), bz - k, PathType.WALKABLE);
+              if (got != PathType.WALKABLE) found[2]++;
+              seen = seen * 31 + got.ordinal();
+            }
+            VoxelShape own = Shapes.create(e.getBoundingBox());
+            for (int k = 0; k < (grass ? 0 : 2); k++) {
+              boolean over = Shapes.joinIsNotEmpty(Shapes.block().move(bx + k, by, bz), own, BooleanOp.AND);
+              if (over) found[3]++;
+              seen = seen * 31 + (over ? 1 : 2);
+            }
+            if (!grass && (i + t) % 40 == 0) {
+              int[] n = { 0 };
+              Holder<PoiType> want = types.get((i + t) / 40 % types.size());
+              points.getInRange(h -> h == want || h == types.get(0), new BlockPos(bx, by, bz), 48, PoiManager.Occupancy.ANY).forEach(p -> n[0] = n[0] * 31 + p.getPos().hashCode());
+              if (n[0] != 0) found[4]++;
+              seen = seen * 31 + n[0];
+            }
           }
-          VoxelShape own = Shapes.create(e.getBoundingBox());
-          for (int k = 0; k < 2; k++) {
-            boolean over = Shapes.joinIsNotEmpty(Shapes.block().move(bx + k, by, bz), own, BooleanOp.AND);
-            if (over) found[3]++;
-            seen = seen * 31 + (over ? 1 : 2);
-          }
-          if ((i + t) % 40 == 0) {
-            int[] n = { 0 };
-            Holder<PoiType> want = types.get((i + t) / 40 % types.size());
-            points.getInRange(h -> h == want || h == types.get(0), new BlockPos(bx, by, bz), 48, PoiManager.Occupancy.ANY).forEach(p -> n[0] = n[0] * 31 + p.getPos().hashCode());
-            if (n[0] != 0) found[4]++;
-            seen = seen * 31 + n[0];
+          for (int i = 0; i < 20; i++) { // blocks change next to mobs
+            MovementFamily.Mob e = mobs[r.nextInt(MOBS)];
+            BlockPos p = BlockPos.containing(e.getX() + r.nextInt(3) - 1, e.getY() - 1 + r.nextInt(3), e.getZ() + r.nextInt(3) - 1);
+            ChunkAccess c = w.at(p.getX() >> 4, p.getZ() >> 4);
+            if (c == null || p.getY() < -64 || p.getY() > 319) continue;
+            undo.add(new Object[] { p, c.getSection(c.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, placed[r.nextInt(placed.length)]) });
           }
         }
-        for (int i = 0; i < 20; i++) { // blocks change next to mobs
-          MovementFamily.Mob e = mobs[r.nextInt(MOBS)];
-          BlockPos p = BlockPos.containing(e.getX() + r.nextInt(3) - 1, e.getY() - 1 + r.nextInt(3), e.getZ() + r.nextInt(3) - 1);
+        m.stop();
+        Collections.reverse(undo);
+        for (Object[] u : undo) {
+          BlockPos p = (BlockPos) u[0];
           ChunkAccess c = w.at(p.getX() >> 4, p.getZ() >> 4);
-          if (c == null || p.getY() < -64 || p.getY() > 319) continue;
-          undo.add(new Object[] { p, c.getSection(c.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, placed[r.nextInt(placed.length)]) });
+          c.getSection(c.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, (BlockState) u[1]);
         }
+        digests.add(Long.toHexString(seen * 31 + l.marks));
       }
-      m.stop();
-      Collections.reverse(undo);
-      for (Object[] u : undo) {
-        BlockPos p = (BlockPos) u[0];
-        ChunkAccess c = w.at(p.getX() >> 4, p.getZ() >> 4);
-        c.getSection(c.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, (BlockState) u[1]);
-      }
-      digests.add(Long.toHexString(seen * 31 + l.marks));
+      for (long n : found) if (n == 0 && !grass) throw new Error("a question never found anything: " + Arrays.toString(found));
+      System.err.println("found: pushed, burning, worried, overlapping, points, touched, in a wall " + Arrays.toString(found));
+      m.print(grass ? "entity-tick.standing-in-grass" : "entity-tick.surroundings", MOBS * TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
     }
-    System.setOut(out);
-    for (long n : found) if (n == 0) throw new Error("a question never found anything: " + Arrays.toString(found));
-    System.err.println("found: pushed, burning, worried, overlapping, points, touched, in a wall " + Arrays.toString(found));
-    m.print("entity-tick.surroundings", MOBS * TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
     System.exit(0);
   }
 

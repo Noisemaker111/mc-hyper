@@ -242,10 +242,48 @@ test "move_step: a floor stops a fall, a one-block wall is stepped up when it ma
     let foot: Vec<f64> = [5.4, 4.999999, 5.4, 6.0, 5.0, 6.0, 5.7, 5.0, 5.7]
     assert(stands_on(maps, at, foot, mut found.items.slice_mut(0, found.len())) == 1)
     assert(found[0] == 5 && found[1] == 4 && found[2] == 5)
+    // water beside the feet stops nothing, and a look for room tells of it; a cube in a box is found, and so is each block only the game can judge
+    let wet: u64 = (5 * 16 + 5) * 16 + 4
+    let inside = Bounds { ax: 5.4, ay: 5.0, az: 5.4, bx: 6.0, by: 6.8, bz: 6.0 }
+    assert(standing_in(maps, at, inside, mut found.items.slice_mut(0, 24)) == 0)
+    maps[5 * 64 + wet / 64] = 1u64 << (wet % 64)
+    assert(stands_on(maps, at, foot, mut found.items.slice_mut(0, found.len())) == 1)
+    assert(move_step(maps, at, walk, true, mut out.items.slice_mut(0, 5), mut found.items.slice_mut(0, found.len())) == 1)
+    assert(standing_in(maps, at, inside, mut found.items.slice_mut(0, 24)) == 65536)
+    let slab: u64 = (6 * 16 + 5) * 16 + 5
+    maps[4 * 64 + slab / 64] = 1u64 << (slab % 64)
+    assert(standing_in(maps, at, inside, mut found.items.slice_mut(0, 24)) == 65537)
+    assert(found[3] == 5 && found[4] == 6 && found[5] == 5)
+    assert(standing_in(maps, at, inside, mut found.items.slice_mut(0, 3)) == -1)
+    assert(standing_in(maps, at, Bounds { ax: 5.4, ay: 5.0, az: 5.4, bx: 6.1, by: 6.8, bz: 6.0 }, mut found.items.slice_mut(0, 24)) == 3 * 65536)
+    assert(found[0] == 6 && found[1] == 5 && found[2] == 5)
+    maps[4 * 64 + slab / 64] = 0
     maps[4 * 64 + 1] = 0xffffffffffffffffu64
     maps[4 * 64 + 16] = 0xffffffffffffffffu64
     maps[4 * 64 + 17] = 0xffffffffffffffffu64
     assert(stands_on(maps, at, foot, mut found.items.slice_mut(0, found.len())) == -1)
+}
+
+test "fill_map: every cell has its own planes and kind, whatever was there before, and no other section is touched" {
+    let maps: Vec<u64> = Vec.filled(3 * SECTION_WORDS, 0xa5a5a5a5a5a5a5a5u64)
+    let planes: Vec<i32> = [0, 1 | 8 | 7 << 8, 1 | 32 | 64 | 255 << 8 | 1 << 16, 1 | 2 | 16 | 128 << 8, 1 | 4]
+    let ids: Vec<u16> = Vec.filled(4096, 0u16)
+    let seed: u64 = 88172645463325252
+    for c in 0u64..4096u64 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        ids[c] = if c > 0 && seed % 5 < 3 { ids[c - 1] } else { (seed / 8 % 5).to_u16() }
+        if c / 64 == 9 { ids[c] = 2 }
+    }
+    fill_map(mut maps.items.slice_mut(0, maps.len()), 2, ids.items.slice(0, 4096), planes.items.slice(0, 5))
+    for c in 0u64..4096u64 {
+        let p: u64 = planes[ids[c].to_u64()].to_u64()
+        for k in 0u64..7u64 { assert((maps[SECTION_WORDS + k * 64 + c / 64] >> (c % 64)) & 1 == (p >> k) & 1) }
+        assert((maps[SECTION_WORDS + 960 + c / 64] >> (c % 64)) & 1 == (p >> 16) & 1)
+        assert((maps[SECTION_WORDS + 448 + c / 8] >> (c % 8 * 8)) & 255 == (p >> 8) & 255)
+    }
+    for i in 0u64..SECTION_WORDS { assert(maps[i] == 0xa5a5a5a5a5a5a5a5u64 && maps[2 * SECTION_WORDS + i] == 0xa5a5a5a5a5a5a5a5u64) }
 }
 
 test "in_plane: every box agrees with a look at each block" {
