@@ -98,6 +98,9 @@ public final class HyperAround implements Around.Looks {
     private static final java.util.HashMap<String, Integer> KINDS = new java.util.HashMap<>();
     /** Three numbers a kind: its path type, the type it gives a step beside it or -1, whether it is water. And how high it stands. */
     public static final ByteBuffer TYPES = Moves.room(256 * 12), TOPS = Moves.room(256 * 8);
+    /** What each kind is to flowing water ({@link Spreads.Water}); 0, ask the game, until the first block of water spreads. */
+    public static final ByteBuffer WATERS = Moves.room(256 * 4);
+    public static final long WATERSA = Moves.address(WATERS);
     public static final long TYPESA = Moves.address(TYPES), TOPSA = Moves.address(TOPS);
 
     /** Whether a kind of fluid answers for paths as NeoForge's own do, by nothing but the block. */
@@ -113,6 +116,11 @@ public final class HyperAround implements Around.Looks {
 
     /** Fills in the kinds of every map there is; the first path search calls this. */
     public static void learnKinds() { if (!kinds) { kinds = true; Around.tagsChanged(); } }
+
+    /** Fills in the kinds again, now with what they are to water. */
+    public static void learnWater() { kinds = true; Around.tagsChanged(); }
+
+    private static int water(BlockState s) { Spreads.Water w = Spreads.water; return w == null ? Spreads.ASK : w.of(s); }
 
     /** Whether the game, asked for this mover, still has air stop nothing and stone stop everything, and it stands on no liquid. */
     public static boolean plain(Mob m) {
@@ -139,7 +147,7 @@ public final class HyperAround implements Around.Looks {
 
     private static int learn(BlockState s) {
         try {
-            if (KINDS.isEmpty()) add(PathType.OPEN.ordinal(), -1, false, 0); // kind 0 is what a section of only air is made of
+            if (KINDS.isEmpty()) add(PathType.OPEN.ordinal(), -1, false, 0, water(Blocks.AIR.defaultBlockState())); // kind 0 is what a section of only air is made of
             FluidState f = s.getFluidState();
             if (!USUAL.get(s.getBlock().getClass()) || !f.isEmpty() && !PLAIN_FLUID.get(f.getFluidType().getClass()) || s.getBlock().hasDynamicShape() && !SEEN_BY.contains(s.getBlock().getClass().getName())) return 255;
             One l = new One();
@@ -149,18 +157,19 @@ public final class HyperAround implements Around.Looks {
             if (by == null) by = f.getAdjacentBlockPathType(l, p, null, t);
             if (by == null) by = t == PathType.DAMAGE_OTHER ? PathType.DANGER_OTHER : t == PathType.DAMAGE_FIRE || t == PathType.LAVA ? PathType.DANGER_FIRE : t == PathType.WATER ? PathType.WATER_BORDER : t == PathType.DAMAGE_CAUTIOUS ? t : null;
             net.minecraft.world.phys.shapes.VoxelShape shape = s.getCollisionShape(l, p);
-            return add(t.ordinal(), by == null ? -1 : by.ordinal(), f.is(net.minecraft.tags.FluidTags.WATER), shape.isEmpty() ? 0 : shape.max(net.minecraft.core.Direction.Axis.Y));
+            return add(t.ordinal(), by == null ? -1 : by.ordinal(), f.is(net.minecraft.tags.FluidTags.WATER), shape.isEmpty() ? 0 : shape.max(net.minecraft.core.Direction.Axis.Y), water(s));
         } catch (RuntimeException needsMore) { return 255; }
     }
 
-    private static int add(int type, int beside, boolean water, double top) {
-        String key = type + " " + beside + " " + water + " " + top;
+    private static int add(int type, int beside, boolean water, double top, int flow) {
+        String key = type + " " + beside + " " + water + " " + top + " " + flow;
         Integer have = KINDS.get(key);
         if (have != null) return have;
         int k = KINDS.size();
         if (k >= 255) return 255;
         TYPES.putInt(k * 12, type).putInt(k * 12 + 4, beside).putInt(k * 12 + 8, water ? 1 : 0);
         TOPS.putDouble(k * 8, top);
+        WATERS.putInt(k * 4, flow);
         KINDS.put(key, k);
         return k;
     }

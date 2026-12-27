@@ -29,6 +29,15 @@ const OWN_CODE: str = "blood$$"
 const ADD_ENTITY: str = "method_14175"
 /// `LevelTicks`, where blocks and fluids ask to be ticked.
 const TICK_LIST: str = "net/minecraft/class_6757"
+/// `LightEngine`, one for the sky and one for the blocks of each level, and `SkyLightEngine`, the sky's. Every question about
+/// how light a place is (`getBrightness`, `getRawBrightness`, `canSeeSky`, spawning, crops) ends in its `getLightValue`.
+const LIGHT_ENGINE: str = "net/minecraft/class_3558"
+const SKY_ENGINE: str = "net/minecraft/class_3572"
+const LIGHT_VALUE: str = "method_15543"
+const LIGHT_VALUE_TYPE: str = "(Lnet/minecraft/class_2338;)I"
+/// `LightEngine.chunkSource`, the chunk source whose level the engine lights, and that source's `level`.
+const LIGHT_SOURCE: str = "field_15795"
+const SOURCE_LEVEL: str = "field_13945"
 /// Marks a fluid's number where a tick names a block's state.
 pub const TICKS_FLUID: i32 = 0x40000000
 /// The game's own fluids come first, and the program runs those.
@@ -51,6 +60,39 @@ pub struct AskedTick {
     pub priority: i32
 }
 
+/// A chunk's light as the Blood server has it, which the game's light engine answers from in the place of the light it would
+/// have worked out itself (it is never fed: Mojang's chunk loading and lighting never start). A held section is dark when it
+/// has no bytes, one level all through when it has one byte, else it is the 2048 bytes of a `DataLayer`, two cells to a byte.
+pub struct ChunkLight {
+    /// Section `y` of the first held section, which is the one under the dimension.
+    pub base: i32
+    /// The open sky lights what is above the held sections: the dimension has a sky.
+    pub sky_above: bool
+    pub block: Vec<Vec<u8>>
+    pub sky: Vec<Vec<u8>>
+}
+
+/// The level of one cell of a held section: the cell `cell` of `held`, which is `y << 8 | z << 4 | x`.
+/// @derived net/minecraft/world/level/chunk/DataLayer.get
+priv fn held_level(held: [u8], cell: u64) -> i32 {
+    if held.len() == 0u64 { return 0i32 }
+    if held.len() == 1u64 { return held[0u64].to_u64().to_i64().to_i32() }
+    let two: u64 = held[cell >> 1u32].to_u64()
+    (if cell & 1u64 == 0u64 { two & 15u64 } else { two >> 4u32 }).to_i64().to_i32()
+}
+
+/// The sky light or block light at a block of a chunk, by the position's own numbers. Under the held sections it is dark;
+/// above them the sky shines where the dimension has one.
+/// @derived net/minecraft/world/level/lighting/LayerLightSectionStorage.getLightValue
+pub fn ChunkLight.at(light: ChunkLight, x: i32, y: i32, z: i32, sky: bool) -> i32 {
+    let section: i32 = (y >> 4) - light.base
+    if section < 0i32 { return 0i32 }
+    let s: u64 = section.to_i64().to_u64()
+    if s >= light.block.len() { return if sky && light.sky_above { 15i32 } else { 0i32 } }
+    let cell: u64 = (((y & 15) << 8) | ((z & 15) << 4) | (x & 15)).to_i64().to_u64()
+    if sky { held_level(light.sky[s].view_of(), cell) } else { held_level(light.block[s].view_of(), cell) }
+}
+
 pub struct PackWorld {
     /// The levels made for the pack, by the program's own dimension numbers.
     pub levels: Vec<u32>
@@ -58,6 +100,8 @@ pub struct PackWorld {
     pub dimensions: Vec<u32>
     /// The chunks made so far; `y` is 0.
     pub chunks: Map<PackPlace, u32>
+    /// The light of each of those chunks, from the Blood server's, kept until it changes there.
+    pub lights: Map<PackPlace, ChunkLight>
     pub answer: Vec<u8>
     /// Blocks set, blocks whose looks changed, and block entities whose data changed, in the order it happened.
     pub changed: Vec<PackPlace>
@@ -81,7 +125,7 @@ pub struct PackWorld {
 }
 
 /// @derived none
-pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], dimensions: [], chunks: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], joined: [], heard: Set.new(), muted: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
+pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], dimensions: [], chunks: Map.new(), lights: Map.new(), answer: [], changed: [], shown: [], touched: [], spawned: [], joined: [], heard: Set.new(), muted: Set.new(), first_state: 0i32, running: Set.new(), asked: [], waiting: Set.new() } }
 
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
@@ -90,6 +134,7 @@ priv fn world_answers(owner: str, name: str) -> bool {
     if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" || name == "method_39425" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" }
     if owner == LEVEL_CHUNK { return name == "method_31724" }
     if owner == TICK_LIST { return name == "method_39363" || name == "method_8674" || name == "method_8677" }
+    if owner == LIGHT_ENGINE { return name == LIGHT_VALUE }
     if owner == ANY_LEVEL { return name == "method_8524" }
     if owner == PLAYER_LIST { return name == "method_14577" }
     if owner == GAME_CONNECTION { return name == SEND_PACKET }
@@ -120,7 +165,7 @@ priv fn asks_program_itself(vm: Vm, c: LoadedClass, i: u64, called: str) -> bool
 priv fn asks_to_tick(vm: Vm, owner: str, descriptor: str) -> bool { owner == CHUNK_TICKER && descriptor == game_descriptor(vm, MAY_TICK) }
 
 /// @derived none
-priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == CHUNK_TICKER || owner == LEVEL_CHUNK || owner == TICK_LIST || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION }
+priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == CHUNK_TICKER || owner == LEVEL_CHUNK || owner == TICK_LIST || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION || owner == LIGHT_ENGINE }
 
 /// Stop for the program's answer.
 /// @derived mchyper/Bridge.ask
@@ -299,6 +344,28 @@ priv fn asks_tick(mut vm: Vm, list: u32, name: str, args: [JvmVal], sp: u64, bas
     .None
 }
 
+/// How light the place `args[1]` is for the engine `args[0]`, by the Blood server's light, which the program keeps with each
+/// chunk (`PackWorld.lights`). None when the engine lights no level the program runs, or the program has no chunk there.
+/// @derived net/minecraft/world/level/lighting/LightEngine.getLightValue
+priv fn lit_by_program(mut vm: Vm, engine: u32, args: [JvmVal], sp: u64, base: u64) -> Option<i32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let source = ref_field(vm, engine, LIGHT_SOURCE)
+    if source == 0u32 || layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), source)) != CHUNK_SOURCE { return .None }
+    let level = ref_field(vm, source, SOURCE_LEVEL)
+    let at = place_of(mut vm, level, jval_as_ref(args[1u64])?)
+    if at.dim < 0i32 { return .None }
+    let chunk = PackPlace { dim: at.dim, x: at.x >> 4, y: 0i32, z: at.z >> 4 }
+    // A chunk the game's code looks at before it has asked for it (the light engine does not load chunks) is made now.
+    if vm.state.image.world.lights.get_view(chunk).is_none() {
+        let scope = gc_enter(mut vm.state.heap, args)
+        let made = try mirrored_chunk(mut vm, level, chunk.x, chunk.z, false, sp, base)
+        gc_leave(mut vm.state.heap, scope)
+        let _chunk = made?
+    }
+    let .Some(light) = vm.state.image.world.lights.get_view(chunk) else { return .None }
+    let sky = layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), engine)) == SKY_ENGINE
+    .Some(light.at(at.x, at.y, at.z, sky))
+}
+
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk, ServerLevel.onBlockStateChange, ServerLevel.addEntity
 priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descriptor: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if !vm.state.image.hands_over { return .None }
@@ -310,6 +377,11 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     // Strongholds stand where the Blood server's own ground puts them, and it writes the players' files.
     if owner == STRUCTURE_STATE || owner == PLAYER_LIST { return .Some(.None) }
     let this = jval_as_ref(args[0u64])?
+    if owner == LIGHT_ENGINE {
+        if lit_by_program(mut vm, this, args, sp, base)? is .Some(level) { return .Some(.Some(jval_int(level))) }
+        // An engine of a level the program does not run (a client's, a mod's own world), or of a chunk it has none of, is as the game made it.
+        return .Some(.Some(call_on(mut vm, this, "$OWN_CODE$LIGHT_VALUE", LIGHT_VALUE_TYPE, [args[1u64]], sp, base)?))
+    }
     if owner == GAME_CONNECTION {
         let world = vm.state.image.world
         let kind = if world.heard.is_empty() && world.muted.is_empty() { "" } else { layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), jval_as_ref(args[1u64])?)) }
@@ -383,13 +455,14 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
 
 /// Every method the VM answers in the program's place, by the program's own names. `unbound_natives` looks for each in the pack.
 /// @derived none
-priv const BOUND_NATIVES: [str; 17] = [
+priv const BOUND_NATIVES: [str; 18] = [
     "net/minecraft/class_3215 method_14134", "net/minecraft/class_3215 method_21730", "net/minecraft/class_3215 method_12123", "net/minecraft/class_3215 method_14128",
     "net/minecraft/class_3218 method_19282", "net/minecraft/class_3218 method_14175", "net/minecraft/class_3218 method_39425",
     "net/minecraft/class_2818 method_31724",
     "net/minecraft/class_6757 method_39363", "net/minecraft/class_6757 method_8674", "net/minecraft/class_6757 method_8677",
     "net/minecraft/class_1937 method_8524", "net/minecraft/class_3324 method_14577", "net/minecraft/class_2535 method_36942", "net/minecraft/class_7869 method_46712",
     "net/minecraft/class_4970$$class_4971$$class_3752 <init>", "net/minecraft/class_2248 method_9614",
+    "net/minecraft/class_3558 method_15543",
 ]
 
 /// The classes those natives are in, by the program's own names.
