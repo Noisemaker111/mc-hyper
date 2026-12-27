@@ -3,7 +3,7 @@
 //   bun door-two/start.ts <stack> [seconds]     a stack of truth-pack/server/stacks.json, e.g. fabric-1.21.1
 //   bun door-two/start.ts --fetch               only fetches and installs every modded stack, one after another
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { folder, installed, javaFor, stacks } from "../truth-pack/server/folders.ts";
@@ -17,7 +17,7 @@ if (name === "--fetch") {
   process.exit(0);
 }
 if (!all[name]) throw new Error(`no stack ${name}; there are: ${Object.keys(all).join(" ")}`);
-const quick = join(CACHE, "quick"), built = readdirSync(quick).flatMap((d) => readdirSync(join(quick, d)).filter((f) => /^[0-9a-f]{16}$/.test(f)).map((f) => join(quick, d, f))).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+const quick = join(CACHE, "quick"), built = [...new Bun.Glob("*/*/*").scanSync({ cwd: quick, absolute: true })].filter((f) => /\/[0-9a-f]{16}$/.test(f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
 if (!built) throw new Error("no server yet: bun truth-pack/server/score.ts --door-two <round> builds it");
 const own = mkdtempSync(join(tmpdir(), "start-")), dir = join(own, "server");
 folder(all[name], dir, settings(767, "mods"), "StockBot", `world-${name}`);
