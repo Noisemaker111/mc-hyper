@@ -18,14 +18,18 @@ public abstract class FamilyPatch {
         new MovePatch(),
         new NearPatch(), // after MovePatch, which checks and marks a section's add and remove
         new NbtPatch(),
+        new QueuePatch(),
         new RecipePatch(),
         new RidersPatch(),
         new SidePatch(), // after LanePatch, which moves other steps of the same class
         new SweepPatch(),
+        new StackPatch(),
+        new TagPatch(),
         new TerrainPatch(),
         new BeardPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new PackPatch(), // after CollidePatch and TickPatch, which compare other methods of the same class
+        new LongsPatch(),
         new ZoomPatch(),
         new SpreadPatch(),
         new SkyPatch(),
@@ -35,6 +39,7 @@ public abstract class FamilyPatch {
         new WakePatch(),
         new WirePatch(),
         new EventPatch(),
+        new LeafPatch(), // after those that compare a level, a block state or its class
         new FleePatch(), // late: it adds a call beside a rule, and the others compare whole methods
         new StreamPatch() // last, for the same reason: it changes a call inside them
     ));
