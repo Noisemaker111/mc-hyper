@@ -261,6 +261,32 @@ pub fn PluginRuntime.drain(mut rt: PluginRuntime) -> (Vec<PluginMessage>, Vec<st
     (move messages, move logs)
 }
 
+/// The libraries Paper itself runs with: those its jar lists, or every one there when no jar of the folder has a list.
+/// Plugins download theirs into the same folder, for their own class loaders only.
+///
+/// @derived io/papermc/paperclip/Paperclip.setupClasspath
+priv fn server_libraries(server_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let at = std.path.join(server_dir, "libraries")
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(server_dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries.view_of() {
+        if !e.name.ends_with(".jar") { continue }
+        let listed = jvm.listed_libraries(std.path.join(server_dir, e.name))
+        let ours: bool = for l in listed.view_of() { if l.contains("/paper-mojangapi-") || l.contains("/paper-api-") { break true } } else { false }
+        if !ours { continue }
+        let out: Vec<str> = []
+        let whole = true
+        for l in listed.view_of() {
+            let jar = std.path.join(at, l)
+            whole = whole && (std.sys.Fs.exists(jar) catch { std.sys.IoError { .. } => false })
+            out.push(jar)
+        }
+        if whole { return out }
+    }
+    let all: Vec<str> = []
+    jar_paths_under(at, 12u32, mut all)
+    all
+}
+
 /// Starts the JDK on the server folder's Paper jars and loads our side of the API.
 ///
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
@@ -269,8 +295,7 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
     if spec.jmod_files.is_empty() {
         return "no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)"
     }
-    let libraries: Vec<str> = []
-    jar_paths_under(std.path.join(server_dir, "libraries"), 12u32, mut libraries)
+    let libraries = server_libraries(server_dir)
     let has_api: bool = for jar in libraries.view_of() {
         if jar.contains("/paper-mojangapi-") || jar.contains("/paper-api-") {
             break true
@@ -310,7 +335,7 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
         cp.add_archive(jmod, .JdkJmod, mut stats)
     }
     let props: Vec<(str, str)> = []
-    for sp in spec.sys_props.view_of() { props.push((sp.0.clone(), sp.1.clone())) }
+    for sp in spec.sys_props.view_of() { if sp.0 != "java.class.path" { props.push((sp.0.clone(), sp.1.clone())) } }
     // The application class loader reads `META-INF/services` and resources from `java.class.path`.
     props.push(("java.class.path", std.text.join(jars, ":")))
     // The console is the server's own: Java must not look for a terminal.

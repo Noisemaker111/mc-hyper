@@ -8,8 +8,8 @@ import java.nio.charset.Charset;
 public final class Classes {
     private Classes() {}
 
-    /** Names zlib; may hold a tracking sweep; may flatten riders; may search biomes; may write a field it does not declare; makes a rule (a Predicate); uses a stream. */
-    public static final int ZIP = 2, SWEEP = 4, RIDERS = 8, CLIMATE = 16, WRITES = 32, RULES = 64, STREAMS = 128;
+    /** Names zlib; may hold a tracking sweep; may flatten riders; may search biomes; may write a field it does not declare; makes a rule (a Predicate); uses a stream; asks something of a place (three ints). */
+    public static final long ZIP = 2, SWEEP = 4, RIDERS = 8, CLIMATE = 16, WRITES = 32, RULES = 64, STREAMS = 128, PLACES = 1L << 40;
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final ThreadLocal<ByteBuffer> SPARE = new ThreadLocal<ByteBuffer>();
 
@@ -23,7 +23,7 @@ public final class Classes {
         return ClassesNative.facts(Native.address(d), b.length);
     }
 
-    public static boolean may(long facts, int what) { return facts == 0 || (facts & what) != 0; }
+    public static boolean may(long facts, long what) { return facts == 0 || (facts & what) != 0; }
 
     /** The superclass's internal name, or null for none; only for facts that are not 0. */
     public static String superName(long facts, byte[] b) {

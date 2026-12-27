@@ -47,6 +47,9 @@ public final class Shadow {
     /** Counts a patched call that was not sampled. */
     void count() { calls.incrementAndGet(); }
 
+    /** Counts patched calls whose caller samples them itself. */
+    void count(int n) { calls.addAndGet(n); }
+
     void verified() { verified.incrementAndGet(); }
 
     void fallback() { fallbacks.incrementAndGet(); }

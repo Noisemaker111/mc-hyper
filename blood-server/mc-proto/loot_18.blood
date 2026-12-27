@@ -1,0 +1,159 @@
+/// What a dead mob leaves before 1.9, when a release had no loot tables and each mob's class said it in
+/// code: read from the 1.8.9 server jar.
+///
+/// @derived net/minecraft/entity/EntityLiving.dropFewItems
+namespace mc_proto
+
+/// @derived net/minecraft/item/ItemRecord
+priv const RECORDS_18: str = "13 cat blocks chirp far mall mellohi stal strad ward 11 wait"
+
+/// `count` of an item, each falling by itself.
+///
+/// @derived net/minecraft/entity/Entity.dropItemWithOffset
+priv fn drop_18(name: str, count: i32, mut out: Vec<ItemStack>) {
+    if item_id_1211(name) is .Some(id) { for _ in 0i32..count { out.push(ItemStack { item_id: id, count: 1 }) } }
+}
+
+/// From 0 to `bound - 1`, and as many again as looting allows.
+///
+/// @derived net/minecraft/entity/EntityLiving.dropFewItems
+priv fn some_18(mut ctx: LootContext, bound: i32, looting: i32) -> i32 {
+    let count: i32 = java_next_int(mut ctx.rng, bound)
+    if looting > 0 { count + java_next_int(mut ctx.rng, looting + 1) } else { count }
+}
+
+/// @derived net/minecraft/entity/monster/EntityGuardian.addRandomDrop
+priv fn fish_18(mut ctx: LootContext) -> str {
+    let at: i32 = java_next_int(mut ctx.rng, 100)
+    if at < 60 { "cod" } else if at < 85 { "salmon" } else if at < 87 { "tropical_fish" } else { "pufferfish" }
+}
+
+/// Meat, cooked when the mob died burning.
+///
+/// @derived net/minecraft/entity/passive/EntityPig.dropFewItems
+priv fn meat_18(ctx: LootContext, raw: str, count: i32, mut out: Vec<ItemStack>) {
+    drop_18(if ctx.on_fire { "cooked_$raw" } else { raw }, count, mut out)
+}
+
+/// The common drops of the mob called `name`, then, for a player's kill, its rare one.
+///
+/// @derived net/minecraft/entity/EntityLivingBase.onDeath
+pub fn mob_loot_18(name: str, mut ctx: LootContext) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    let more: i32 = looting(ctx)
+    few_18(name, more, mut ctx, mut out)
+    if ctx.by_player && next_float(mut ctx.rng) < 0.025f32 + more.to_f32() * 0.01f32 { rare_18(name, mut ctx, mut out) }
+    out
+}
+
+/// @derived net/minecraft/entity/EntityLiving.dropFewItems
+priv fn few_18(name: str, more: i32, mut ctx: LootContext, mut out: Vec<ItemStack>) {
+    match name {
+        "zombie" | "zombie_villager" => drop_18("rotten_flesh", some_18(mut ctx, 3, more), mut out),
+        "creeper" => {
+            drop_18("gunpowder", some_18(mut ctx, 3, more), mut out)
+            if ctx.attacker == "skeleton" {
+                let records = RECORDS_18.split(" ")
+                drop_18("music_disc_${records[java_next_int(mut ctx.rng, 12).to_i64().to_u64()]}", 1, mut out)
+            }
+        },
+        "slime" => if ctx.size == 1 { drop_18("slime_ball", some_18(mut ctx, 3, more), mut out) },
+        "magma_cube" => if ctx.size > 1 {
+            let count: i32 = java_next_int(mut ctx.rng, 4) - 2
+            drop_18("magma_cream", if more > 0 { count + java_next_int(mut ctx.rng, more + 1) } else { count }, mut out)
+        },
+        "spider" | "cave_spider" => {
+            drop_18("string", some_18(mut ctx, 3, more), mut out)
+            if ctx.by_player && (java_next_int(mut ctx.rng, 3) == 0 || java_next_int(mut ctx.rng, 1 + more) > 0) { drop_18("spider_eye", 1, mut out) }
+        },
+        "skeleton" => {
+            drop_18("arrow", java_next_int(mut ctx.rng, 3 + more), mut out)
+            drop_18("bone", java_next_int(mut ctx.rng, 3 + more), mut out)
+        },
+        "wither_skeleton" => {
+            drop_18("coal", java_next_int(mut ctx.rng, 3 + more) - 1, mut out)
+            drop_18("bone", java_next_int(mut ctx.rng, 3 + more), mut out)
+        },
+        "zombified_piglin" => {
+            drop_18("rotten_flesh", java_next_int(mut ctx.rng, 2 + more), mut out)
+            drop_18("gold_nugget", java_next_int(mut ctx.rng, 2 + more), mut out)
+        },
+        "enderman" => drop_18("ender_pearl", java_next_int(mut ctx.rng, 2 + more), mut out),
+        "blaze" => if ctx.by_player { drop_18("blaze_rod", java_next_int(mut ctx.rng, 2 + more), mut out) },
+        "ghast" => {
+            drop_18("ghast_tear", some_18(mut ctx, 2, more), mut out)
+            drop_18("gunpowder", some_18(mut ctx, 3, more), mut out)
+        },
+        "pig" => meat_18(ctx, "porkchop", some_18(mut ctx, 3, more) + 1, mut out),
+        "cow" | "mooshroom" => {
+            drop_18("leather", some_18(mut ctx, 3, more), mut out)
+            let count: i32 = some_18(mut ctx, 3, more) + 1
+            drop_18(if ctx.on_fire { "cooked_beef" } else { "beef" }, count, mut out)
+        },
+        "chicken" => {
+            drop_18("feather", some_18(mut ctx, 3, more), mut out)
+            meat_18(ctx, "chicken", 1, mut out)
+        },
+        "sheep" => {
+            if !ctx.wool.is_empty() { drop_18("${ctx.wool}_wool", 1, mut out) }
+            meat_18(ctx, "mutton", some_18(mut ctx, 2, more) + 1, mut out)
+        },
+        "squid" => drop_18("ink_sac", java_next_int(mut ctx.rng, 3 + more) + 1, mut out),
+        "rabbit" => {
+            drop_18("rabbit_hide", some_18(mut ctx, 2, more), mut out)
+            meat_18(ctx, "rabbit", java_next_int(mut ctx.rng, 2), mut out)
+        },
+        "snow_golem" => drop_18("snowball", java_next_int(mut ctx.rng, 16), mut out),
+        "iron_golem" => {
+            drop_18("poppy", java_next_int(mut ctx.rng, 3), mut out)
+            drop_18("iron_ingot", 3 + java_next_int(mut ctx.rng, 3), mut out)
+        },
+        "guardian" | "elder_guardian" => {
+            let shards: i32 = some_18(mut ctx, 3, more)
+            // These alone fall as one stack.
+            if shards > 0 && item_id_1211("prismarine_shard") is .Some(id) { out.push(ItemStack { item_id: id, count: shards }) }
+            if java_next_int(mut ctx.rng, 3 + more) > 1 {
+                drop_18("cod", 1, mut out)
+            } else if java_next_int(mut ctx.rng, 3 + more) > 1 {
+                drop_18("prismarine_crystals", 1, mut out)
+            }
+            if ctx.by_player && name == "elder_guardian" { drop_18("wet_sponge", 1, mut out) }
+        },
+        "witch" => {
+            let among: [str; 8] = ["glowstone_dust", "sugar", "redstone", "spider_eye", "glass_bottle", "gunpowder", "stick", "stick"]
+            let rolls: i32 = java_next_int(mut ctx.rng, 3) + 1
+            for _ in 0i32..rolls {
+                let count: i32 = java_next_int(mut ctx.rng, 3)
+                let what: str = among[java_next_int(mut ctx.rng, 8).to_i64().to_u64()].clone()
+                drop_18(what, if more > 0 { count + java_next_int(mut ctx.rng, more + 1) } else { count }, mut out)
+            }
+        },
+        "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" => {
+            let nothing: bool = java_next_int(mut ctx.rng, 4) == 0
+            if name == "skeleton_horse" {
+                drop_18("bone", some_18(mut ctx, 3, more), mut out)
+            } else if name != "zombie_horse" {
+                drop_18("leather", some_18(mut ctx, 3, more), mut out)
+            } else if !nothing {
+                drop_18("rotten_flesh", some_18(mut ctx, 3, more), mut out)
+            }
+        },
+        "wither" => drop_18("nether_star", 1, mut out),
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/entity/EntityLiving.addRandomDrop
+priv fn rare_18(name: str, mut ctx: LootContext, mut out: Vec<ItemStack>) {
+    match name {
+        "zombie" | "zombie_villager" => {
+            let which: [str; 3] = ["iron_ingot", "carrot", "potato"]
+            drop_18(which[java_next_int(mut ctx.rng, 3).to_i64().to_u64()].clone(), 1, mut out)
+        },
+        "zombified_piglin" => drop_18("gold_ingot", 1, mut out),
+        "wither_skeleton" => drop_18("wither_skeleton_skull", 1, mut out),
+        "rabbit" => drop_18("rabbit_foot", 1, mut out),
+        "guardian" | "elder_guardian" => drop_18(fish_18(mut ctx), 1, mut out),
+        _ => {},
+    }
+}

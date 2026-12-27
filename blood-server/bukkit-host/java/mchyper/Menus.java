@@ -57,13 +57,16 @@ public final class Menus {
         return new RegistryFriendlyByteBuf(Unpooled.buffer(), (net.minecraft.core.RegistryAccess) CraftRegistry.getMinecraftRegistry());
     }
 
+    private static final byte[] DIGITS = "0123456789abcdef".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+
     static String hex(io.netty.buffer.ByteBuf buf) {
-        StringBuilder out = new StringBuilder(buf.readableBytes() * 2);
-        for (int i = 0; i < buf.readableBytes(); i++) {
-            int b = buf.getByte(i) & 0xff;
-            out.append(Character.forDigit(b >> 4, 16)).append(Character.forDigit(b & 15, 16));
+        byte[] bytes = new byte[buf.readableBytes()], out = new byte[bytes.length * 2];
+        buf.getBytes(buf.readerIndex(), bytes);
+        for (int i = 0; i < bytes.length; i++) {
+            out[i * 2] = DIGITS[bytes[i] >> 4 & 15];
+            out[i * 2 + 1] = DIGITS[bytes[i] & 15];
         }
-        return out.toString();
+        return new String(out, java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
     private static String hex(net.minecraft.world.item.ItemStack item) {

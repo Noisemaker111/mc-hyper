@@ -84,7 +84,7 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
+    let r = world_random(mut host.mech)
     let speed: f64 = power * 3.0
     let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * speed
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * speed
@@ -156,14 +156,14 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     let owner: i32 = slots[actor_idx].conn.entity_id
     let thrown: ItemStack = stack
     if !creative {
-        let wear = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
+        let wear = world_random(mut host.mech)
         thrown = worn_stack(stack, 1, enchant_level(stack.data, ENCHANT_UNBREAKING), mut wear)
         slots[actor_idx].conn.hotbar[at] = ItemStack.empty()
         sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
     }
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
+    let r = world_random(mut host.mech)
     let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 2.5
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 2.5
     let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 2.5
@@ -238,7 +238,7 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
+    let r = world_random(mut host.mech)
     let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 3.15
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 3.15
     let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 3.15
@@ -344,8 +344,8 @@ priv fn arrow_data(a: ArrowEntity) -> Option<Vec<u8>> {
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitBlock
 /// @derived net/minecraft/world/entity/projectile/ThrownTrident.onHitEntity
-priv fn arrow_knocks(mut slots: Vec<SessionSlot>, a: ArrowEntity, body: bool) {
-    let dice = JavaRandom.new(a.entity_id * 31 + a.age_ticks.to_i32())
+priv fn arrow_knocks(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, body: bool) {
+    let dice = world_random(mut host.mech)
     let pitch: f32 = if a.trident && body { 1.0f32 } else { 1.2f32 / (next_double(mut dice).to_f32() * 0.2f32 + 0.9f32) }
     let name: str = if a.trident { if body { "item.trident.hit" } else { "item.trident.hit_ground" } } else if a.crossbow { "item.crossbow.hit" } else { "entity.arrow.hit" }
     play_named(mut slots, a.dim, name, SOURCE_NEUTRAL, a.x, a.y, a.z, 1.0f32, pitch, 0)
@@ -385,10 +385,10 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
 /// The arrows already in chunk `cp` of the dimension this client has just been sent.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
-priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos, before: i32) {
     for i in 0u64..host.mech.arrows.len() {
         let a: ArrowEntity = host.mech.arrows[i]
-        if a.potion > 0 || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
+        if a.entity_id >= before || a.potion > 0 || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
         let kind: i32 = if a.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
         encode_add_entity_into(mut host.mob_pkt_scratch, a.entity_id, kind, a.x, a.y, a.z, a.yaw, a.pitch, a.owner)
         aim_added(mut host.mob_pkt_scratch, a.vx, a.vy, a.vz)
@@ -520,7 +520,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
     let points: i32 = exact.to_i64().to_i32()
     if points.to_f64() < exact { points += 1 }
     if a.crit {
-        let r = JavaRandom.new(a.entity_id)
+        let r = world_random(mut host.mech)
         points += java_next_int(mut r, points / 2 + 2)
     }
     // A trident strikes for eight however fast it flies.
@@ -565,7 +565,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             let target: i32 = host.mobs.mobs.view_of().id[mi]
             if killer is .Some(who) { did(mut slots[who].conn, "player_hurt_entity", if a.trident { "trident" } else { "arrow" }) }
             hurt_mob(mut slots, mut host, mi, target, points.to_f32(), a.vx * push, HIT_LIFT, a.vz * push, if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, a.entity_id, killer)
-            arrow_knocks(mut slots, from, true)
+            arrow_knocks(mut slots, mut host, from, true)
             if !a.trident && host.mobs.mobs.view_of().id[mi] == target && host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING {
                 let mv_hit = host.mobs.mobs.view_of_mut()
                 if mv_hit.arrows[mi] < 100u8 { mv_hit.arrows[mi] += 1u8 }
@@ -590,7 +590,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
         let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
         let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
         strike_and_shove(mut slots, ti, points.to_f32(), if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, death, a.vx, a.vz)
-        arrow_knocks(mut slots, from, true)
+        arrow_knocks(mut slots, mut host, from, true)
         if !a.trident && unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
             slots[ti].conn.arrows += 1
             if slots[ti].conn.arrow_ticks <= 0 { slots[ti].conn.arrow_ticks = arrow_falls_after(slots[ti].conn.arrows) }
@@ -736,7 +736,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                 heard.y -= sy / step * 0.05
                 heard.z -= sz / step * 0.05
             }
-            arrow_knocks(mut slots, heard, false)
+            arrow_knocks(mut slots, mut host, heard, false)
             if a.crit {
                 a.crit = false
                 let dull = std.bytes.Bytes.with_capacity(12u64)

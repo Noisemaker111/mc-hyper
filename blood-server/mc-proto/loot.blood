@@ -17,6 +17,8 @@ pub struct LootData {
     pub told: Set<str>
     /// What a furnace makes of an item.
     pub smelts: Map<i32, i32>
+    /// The items the game has no 1.21.1 number for, by full name: a newer release's and a pack's.
+    pub added: Map<str, i32>
     /// Whether blocks have tables, which they do from 1.14.
     pub has_blocks: bool = false
 }
@@ -67,7 +69,7 @@ priv struct LootPick {
 ///
 /// @derived net/minecraft/world/RandomSequences.<init>
 pub fn LootData.empty() -> LootData {
-    LootData { files: Map.new(), world_seed: 0u64, sequences: Map.new(), unbuilt: [], told: Set.new(), smelts: Map.new() }
+    LootData { files: Map.new(), world_seed: 0u64, sequences: Map.new(), unbuilt: [], told: Set.new(), smelts: Map.new(), added: Map.new() }
 }
 
 /// Where a server folder keeps the jar with the game's data: as Mojang's launcher unpacks it, as Paper
@@ -259,7 +261,7 @@ priv const OLD_WOODS: str = "oak spruce birch jungle acacia dark_oak"
 /// An item by the name and number any release's table gives it.
 ///
 /// @derived net/minecraft/util/datafix/fixes/ItemStackTheFlatteningFix.updateItem
-priv fn item_of_any(name: str, number: i32) -> Option<i32> {
+priv fn item_of_any(data: LootData, name: str, number: i32) -> Option<i32> {
     let plain: str = plain_name(name)
     let kinds: str = if plain == "wool" { OLD_COLOURS } else if plain == "planks" || plain == "sapling" { OLD_WOODS } else { "" }
     if !kinds.is_empty() {
@@ -271,7 +273,8 @@ priv fn item_of_any(name: str, number: i32) -> Option<i32> {
     for i in 0u64..list.len() / 2u64 {
         if list[i * 2u64] == plain || list[i * 2u64] == "$plain:$number" { return item_id_1211(list[i * 2u64 + 1u64]) }
     }
-    item_id_1211(name)
+    if item_id_1211(name) is .Some(id) { return .Some(id) }
+    data.added.lookup(if name.contains(":") { name.clone() } else { "minecraft:$name" })
 }
 
 /// What 1.21.1 calls a block or mob, before what older tables call it.
@@ -366,7 +369,7 @@ priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ct
     if item.is_empty() { return false }
     if want.opt_field("items")? is .Some(items) && !is_named(data, "item", items, "minecraft:${item_name_1211(item.item_id)}")? { return false }
     // Before 1.20.5 the item, its tag and its enchantments stood beside each other.
-    if want.opt_str("item")? is .Some(one) && item_of_any(one, 0) != .Some(item.item_id) { return false }
+    if want.opt_str("item")? is .Some(one) && item_of_any(data, one, 0) != .Some(item.item_id) { return false }
     if want.opt_str("tag")? is .Some(tag) {
         let names: Vec<str> = []
         tag_names(data, "item", tag, mut names)?
@@ -734,7 +737,7 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
         },
         "set_data" => {
             let number: i32 = whole(f.field("data")?, mut ctx)?
-            if item_of_any(ctx.old_item, number) is .Some(item) { st.item_id = item }
+            if item_of_any(data, ctx.old_item, number) is .Some(item) { st.item_id = item }
         },
         "copy_components" | "copy_name" | "copy_nbt" | "set_contents" => {},
         other => { ctx.unbuilt.push("function $other") },
@@ -835,7 +838,7 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
         "item" => {
             let name: str = entry.field("name")?.as_str()?
             ctx.old_item = name.clone()
-            match item_of_any(name, 0) {
+            match item_of_any(data, name, 0) {
                 .Some(item) => hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)?,
                 .None => { ctx.unbuilt.push("item $name") },
             }
@@ -949,7 +952,7 @@ pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: Ite
         if !host.loot.files.contains(table_file(table)) { return [] }
     }
     let ctx = LootContext {
-        rng: loot_random(mut host), block: state, above: around.0, below: around.1, tool, explosion, nobody,
+        rng: world_random(mut host.mech), block: state, above: around.0, below: around.1, tool, explosion, nobody,
     }
     host.loot.roll(table, 0i64, mut ctx)
 }
@@ -970,13 +973,6 @@ pub fn weapon_of(slots: [SessionSlot], who: Option<u64>) -> ItemStack {
     if who is .Some(i) { held_stack(slots[i].conn) } else { ItemStack.empty() }
 }
 
-/// The generator a table without a sequence of its own draws from.
-///
-/// @derived net/minecraft/world/level/Level.getRandom
-priv fn loot_random(mut host: WorldHost) -> JavaRandom {
-    JavaRandom.from_long((mech_next_u64(mut host.mech) >> 1u64).to_i64())
-}
-
 /// The data version of 1.19, from which the loot tables themselves ask how big a slime or magma cube was.
 ///
 /// @derived net/minecraft/world/entity/monster/MagmaCube.getDefaultLootTable
@@ -995,7 +991,7 @@ priv fn cube_size(host: WorldHost, eid: i32) -> i32 {
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
 priv fn mob_loot_random(mut host: WorldHost, mi: u64) -> JavaRandom {
-    if host.begun_in >= KILLED_SINCE { return loot_random(mut host) }
+    if host.begun_in >= KILLED_SINCE { return world_random(mut host.mech) }
     JavaRandom.from_long(mob_throw(host, mi).to_i64())
 }
 
@@ -1006,7 +1002,11 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     let coat: u8 = mv.coat[mi]
-    if mv.age[mi] < 0 || !host.rules.is_on("doMobLoot") || host.loot.files.is_empty() { return [] }
+    // No tables at all is a release from before 1.9, whose mobs say their drops in code.
+    let in_code: bool = host.loot.files.is_empty() && host.begun_in < VERSIONED_SINCE
+    // Until 1.9 a young monster left what a grown one does.
+    let young: bool = mv.age[mi] < 0 && !(in_code && (kind == mc_tick.MOB_KIND_ZOMBIE || mc_tick.mob_kind_name(kind) == "zombified_piglin"))
+    if young || !host.rules.is_on("doMobLoot") || host.loot.files.is_empty() && !in_code { return [] }
     let on_fire: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
     let name: str = mc_tick.mob_kind_name(kind)
     let attacker: str = if by_player { "player" } else if host.mobs.find_index_by_id(hit.cause_eid) is .Some(ai) {
@@ -1016,6 +1016,7 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
     if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
     if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }
+    if in_code { return mob_loot_18(name, mut ctx) }
     // From 1.21.2 the sheep's own table asks for its wool; before that each colour's asked for the sheep's.
     let asks: bool = if host.loot.files.get_view("minecraft:loot_table/entities/sheep") is .Some(raw) { (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("entities/sheep/") } else { false }
     let path: str = if ctx.wool.is_empty() || asks { "entities/$name" } else { "entities/sheep/${ctx.wool}" }

@@ -30,10 +30,10 @@ priv fn item_shown(drop: DroppedItem, books: BookStore) -> Vec<u8> {
 priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: std.bytes.Bytes, books: BookStore) {
     let at: Moving = if drop.seen.id == 0 { drop_now(drop) } else { Moving { x: drop.seen.x, y: drop.seen.y, z: drop.seen.z, vx: 0.0, vy: 0.0, vz: 0.0 } }
     encode_add_entity_into(mut scratch, drop.entity_id, ENTITY_TYPE_ITEM, at.x, at.y, at.z, 0.0f32, 0.0f32, 0)
-    aim_added(mut scratch, drop.vx, drop.vy, drop.vz)
+    let told: Tracked = if drop.seen.id == 0 { Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) } else { drop.seen }
+    aim_added(mut scratch, told.vx, told.vy, told.vz)
     send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
     send_packet(mut conn, S2C_SET_ENTITY_DATA, item_shown(drop, books).view_of())
-    let told: Tracked = if drop.seen.id == 0 { Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) } else { drop.seen }
     send_packet(mut conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(drop.entity_id, told.vx, told.vy, told.vz).view_of())
 }
 
@@ -43,18 +43,19 @@ priv const ITEM_LOOK_TICKS: i32 = 20
 /// @derived net/minecraft/world/entity/item/ItemEntity
 priv fn drop_now(d: DroppedItem) -> Moving { Moving { x: d.x, y: d.y, z: d.z, vx: d.vx, vy: d.vy, vz: d.vz, grounded: d.grounded } }
 
-/// The drops already lying in chunk `cp` of the dimension this client has just been sent.
+/// The drops lying in chunk `cp` that were there before the entity id `before` was given out:
+/// the client has been told of the later ones as they came.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
-priv fn send_drops_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+priv fn send_drops_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos, before: i32) {
     for i in 0u64..host.drops.items.len() {
         let drop = host.drops.items[i]
-        if drop.dimension != conn.dimension || entity_chunk(drop.x, drop.z) != cp || burns_up(mut host, drop) { continue }
+        if drop.entity_id >= before || drop.dimension != conn.dimension || entity_chunk(drop.x, drop.z) != cp || burns_up(mut host, drop) { continue }
         send_item_entity(mut conn, drop, mut host.mob_pkt_scratch, host.books)
     }
-    send_arrows_in(mut conn, mut host, cp)
-    send_clouds_in(mut conn, mut host, cp)
-    send_orbs_in(mut conn, host, cp)
+    send_arrows_in(mut conn, mut host, cp, before)
+    send_clouds_in(mut conn, mut host, cp, before)
+    send_orbs_in(mut conn, host, cp, before)
 }
 
 /// Broadcasts a spawned dropped item entity to nearby Play players in its dimension.
@@ -237,7 +238,7 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let remove_drop = drop.age_ticks >= ITEM_DROP_LIFETIME_TICKS || burnt
         if !remove_drop && drop.pickup_delay == 0u16 {
             for si in 0u64..slots.len() {
-                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead || slots[si].conn.dimension != drop.dimension {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead || !slots[si].conn.acts || slots[si].conn.dimension != drop.dimension {
                     continue
                 }
                 if can_reach_drop(slots[si].conn, drop) {

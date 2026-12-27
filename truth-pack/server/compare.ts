@@ -245,21 +245,26 @@ const LEVELS = ["sound entity.player.levelup", "sound random.levelup"];
 /** The same thing as another release or another way in says it: a lever's click before 1.9, and the console's name when its commands come over RCON. */
 const alsoSaid = (key: string) => [key.replace("sound block.lever.click", "sound random.click"), key.replace(/^(chat chat\.type\.\w+\()Server,/, "$1Rcon,")].filter((k) => k !== key);
 /** What two recordings of one script both show: another release's player, and 1.21.1's. The player's own acts are replayed with
- * 1.21.1's commands, so a thing may happen as often as in either, or between. `asked` are the steps played as recorded; what another step built in 1.21.1's still stands when the next begins. */
+ * 1.21.1's commands, so a thing may happen as often as in either, or between. `asked` are the steps played as recorded; what another step built in 1.21.1's still stands when the next begins,
+ * and 1.21.1's recording shows what of it is left to go: a block that broke by itself is not cleared again, and only what fell then is killed. */
 export function both(own: Expected[], other: Expected[], asked: Set<string>): Expected[] {
   let left: string[] = [];
   // An advancement comes once. What the other player got on a page this one never comes to, this one gets wherever it is first earned.
   const names = new Set(own.map((s) => s.name)), later = other.filter((s) => !names.has(s.name)).flatMap((s) => [...s.must.map((m) => m[1]), ...s.may]).filter((k) => k.startsWith("chat chat.type.advancement."));
-  return own.map((step) => {
-    const before = left;
+  return own.map((step, n) => {
+    const before = left, page = n > 0 && !asked.has(own[n - 1].name) ? other.findIndex((o) => o.name === own[n - 1].name) : -1;
+    const broke = (key: string) => { const told = page < 0 ? [] : other[page].must.filter((m) => m[1] === key); return told.length > 0 && told.every((m) => m[2] === "air"); };
     const twin = other.find((o) => o.name === step.name), theirs = new Set((twin?.must ?? []).map((m) => m[1] + "\0" + m[2]));
     // Its blocks are cleared then, and what it dropped or called up is killed.
     left = asked.has(step.name) ? [] : [...before, ...[...(twin?.must ?? []).map((m) => m[1]), ...(twin?.may ?? [])].flatMap((k) => (k.startsWith("block ") ? [k] : k.startsWith("spawned ") ? [k.replace("spawned", "gone")] : []))];
-    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2])).filter((m, i, all) => m[2] !== null || all.findIndex((x) => x[1] === m[1] && x[2] === null) === i).flatMap((m): Demand[] => {
+    const must = step.must.filter((m) => theirs.has(m[1] + "\0" + m[2]) && !(m[2] === "air" && broke(m[1]))).filter((m, i, all) => m[2] !== null || all.findIndex((x) => x[1] === m[1] && x[2] === null) === i).flatMap((m): Demand[] => {
       if (m[2] !== null) return [m];
       const of = (s: Expected) => s.must.filter((x) => x[1] === m[1] && x[2] === null), mine = of(step), twins = of(twin!);
       const sum = (d: Demand[], i: 5 | 6) => d.reduce((n, x) => n + (x[i] ?? 1), 0), least = [mine, twins].map((d) => sum(d, 5)), most = [mine, twins].map((d) => sum(d, 6));
-      if (least[0] === least[1] && most[0] === most[1]) return mine;
+      const next = page < 0 || !m[1].startsWith("gone ") ? undefined : other[page + 1], fell = next && sum(of(next), 5);
+      if (fell === 0) return [];
+      if (fell !== undefined) least.push(fell);
+      if (least.every((c) => c === least[0]) && most[0] === most[1]) return mine;
       return [[m[0], m[1], null, Math.min(...mine.map((x) => x[3])), Math.max(...mine.map((x) => x[4])), Math.min(...least), Math.max(...most)]];
     });
     const may = new Set([...before, ...later, ...step.may, ...(twin?.may ?? []), ...[...step.must, ...(twin?.must ?? [])].filter((m) => !must.some((x) => x[1] === m[1] && x[2] === m[2])).map((m) => m[1])]);

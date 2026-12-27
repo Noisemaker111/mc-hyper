@@ -23,7 +23,7 @@ pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     let dy: f64 = -std.f64.sin(pitch - 20.0 * DEG)
     let dz: f64 = std.f64.cos(yaw) * std.f64.cos(pitch)
     let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    let r = JavaRandom.new(owner * 31 + host.mobs.next_entity_id)
+    let r = world_random(mut host.mech)
     let vx: f64 = (dx / long + spread(mut r)) * 0.5
     let vy: f64 = (dy / long + spread(mut r)) * 0.5
     let vz: f64 = (dz / long + spread(mut r)) * 0.5
@@ -167,7 +167,7 @@ priv fn instant_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64
     let mv_mut = host.mobs.mobs.view_of_mut()
     mv_mut.health[mi] = std.num.min(full, health + amount.to_f32())
     host.entities_dirty = true
-    send_mob_data(mut slots, host, mi)
+    health_changed(mut host.mech, target)
 }
 
 /// Using a potion, a bucket of milk or food starts consuming it; true when one is in hand. Food
@@ -320,10 +320,10 @@ priv fn cloud_now(c: AreaCloud) -> Moving { Moving { x: c.x, y: c.y, z: c.z, vx:
 /// The clouds already over chunk `cp` of the dimension this client has just been sent.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.updatePlayerStatus
-priv fn send_clouds_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+priv fn send_clouds_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos, before: i32) {
     for i in 0u64..host.mech.clouds.len() {
         let c: AreaCloud = host.mech.clouds[i]
-        if c.dim != conn.dimension || entity_chunk(c.x, c.z) != cp { continue }
+        if c.entity_id >= before || c.dim != conn.dimension || entity_chunk(c.x, c.z) != cp { continue }
         encode_add_entity_into(mut host.mob_pkt_scratch, c.entity_id, ENTITY_TYPE_AREA_EFFECT_CLOUD, c.x, c.y, c.z, 0.0f32, 0.0f32, 0)
         send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
         send_packet(mut conn, S2C_SET_ENTITY_DATA, cloud_data(c, CLOUD_RADIUS, false, true).view_of())

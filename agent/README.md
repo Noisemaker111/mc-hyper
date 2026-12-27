@@ -34,6 +34,8 @@ A loader door needs Java 16 or newer; below that, and on Forge 1.12 and Paper, u
 | `bun agent/build.ts test` | unit tests on Java 8, 17, 21, 25, each on the JDK-zlib reference backend and on the Blood library |
 | `bun agent/session.ts score [--json]` | the exit check: five recorded sessions on a 66-mod server, replayed with the drop-in (one of them beside plain Java); same outcome as a gate, the work seen running in Blood, and the whole process's real speed ([session/README.md](session/README.md)) |
 | `bun agent/build.ts families LIBRARIES REGION [NAME...]` | each replaced family through the game's own code on fixed real inputs, plain Java against the drop-in jar. Exits 1 when an outcome differs or a family is not faster |
+| `bun agent/client.ts CLIENT [plain\|dropin] [--seconds N]` | the client's recorder, Linux only: starts a real modded client once on a display of its own with software graphics, enters its world, and lists the families that ran, their checks, and why any stayed the game's own. It keeps the classes as woven for `Judge.java`. No FPS comes from it |
+| `bun agent/build.ts client CLIENT REGION [NAME...]` | the same for the client families (`agent/bench-client/`): the client's and Sodium's own code on real saved biomes and the game's own creatures and views, plain Java against the drop-in. `CLIENT` is a folder with an installed NeoForge client's libraries, the game's libraries and Sodium's jar. After `bun agent/client.ts CLIENT dropin --options dump=all` it runs on every class as that client wove it, which `MeshFamily` needs |
 | `bun agent/build.ts bench LIBRARIES REGION` | Blood kernels against the real game's own classes and the JDK's zlib: mismatches and time |
 | `java -jar build/mc-hyper-engine.jar discover JAR... [--out F]` | runs the rules over server jars offline (bundler and jar-in-jar included), ~3 s per version |
 | `java -jar build/mc-hyper-engine.jar track JAR` | lists the per-player tracking sweeps the tracking patch would rewrite in a server jar, with the proved formula and the accessor trees, and why other range loops stay stock |
@@ -101,20 +103,25 @@ Not replaced in mod event dispatch (`mod-loader-events`, 3.49%): the event bus's
 
 Not replaced: `Climate.Sampler.sample` (arbitrary density functions) and `SurfaceSystem.buildSurface` (7.6% of the recording; its time is in surface rules, which are a tree of Java objects holding mods' own rules, plus block reads and writes through the chunk).
 
-Not replaced on the client: chunk meshing and render preparation. Shares are of active samples in the ATM10 recording (Sodium 0.8.13); a leaf frame in LWJGL or a GL binding counts as driver time.
+## On the client
 
-| Recorded family | Share | GL driver / Java |
-| --- | ---: | --- |
-| `chunk-meshing` | 3.54% | 0.1% / 99.9% |
-| `render-draw` | 6.99% | 53% / 47% |
-| `client-tick-input` | 0.94% | 1% / 99% |
+One jar serves both sides: in `mods/` of a client it runs the families above for the single-player world inside it, and these for each frame. **No FPS is measured yet.** A real client with 30 ATM10 mods (Sodium, Create, Mekanism, Twilight Forest; NeoForge 21.1.268) was started with it for 30 s in a single-player world (`bun agent/client.ts`, 2026-12-26, software graphics): the three families below switched on, the first two were compared with the game while it ran (30 and 2,074 checks) and 25 families in all ran with 0 mismatches. `cache-sweep` keeps no count there. The timings below ran the client's own classes outside the game (`bun agent/build.ts client`, 2026-12-26, load 7 on 8 threads, NeoForge 21.1.248, Sodium 0.8.13).
 
-No kernel was built, and no client or Sodium code was run or timed. The reasons:
+Shares are of the render thread in the [ATM10 recording](../docs/dropin-map.md) (Sodium, 2.44 ms a frame), callees included. They were first judged by self time, which hid all three.
 
-- Most of the section meshing task (5% of active) is `BlockRenderer.renderModel`: mods' models emitting quads one at a time, with each block's own culling methods and per-quad light and color read from Java objects. Blood cannot read the Java heap or call back.
-- The parts that are mostly plain arithmetic are each about half a percent or less: frustum tests 0.5% and smooth light 0.5% (both one object at a time, about the price of a call into Blood), biome slice 0.4%, sky color sampling 0.4%, section unpack 0.3%, vertex encoding 0.13%, occlusion 0.1%, translucent sorting 0.04%.
-- Section unpack is the one that crosses in whole sections. A Java stand-in for Sodium's loop (`SimpleBitStorage.sodium$unpack`, 4, 5 and 8 bits) took 7.0-8.3 us a section, and the copying and palette stores a Blood version would still need took 7.0-8.4 us with a free kernel (thread CPU time, load 19 on 12 threads).
-- The largest single Java cost, `ClonedChunkSectionCache.cleanup` walking its map on the render thread (0.4%), is a loop over Java objects.
+| Family | Share | What changes | Measured |
+| --- | ---: | --- | --- |
+| `client-frame.sky-colour` | 8.3% | **No Blood.** Sky and fog blend the biomes of a 6x6x6 cube around the camera; the game looks all 216 up again for every blend, seven blends a frame. Now the cube is kept (`patch/SkyPatch`, `bridge/Skies`). Each blend first asks one question for every chunk section and every biome in it: the section and what holds its biomes must be the same objects, else all is read again. Found by shape, so other versions that blend this way (the shapes are there from 1.19.2), any loader's names and Sodium's own copy of it are meant to be covered; run on 1.21.1 only | the game's 2.48x (51.8 -> 20.9 us a frame), Sodium's 2.46x (51.7 -> 21.0), every colour identical, biomes replaced on the way |
+| `client-frame.entity-visibility` | 9.3% | "Is this entity on screen?" (`EntityRenderDispatcher.shouldRender`). One Blood call a frame puts every entity's box against the camera's planes (`patch/CullPatch`, `HyperCull`, `blood-dropin/visible.blood`), on the boxes `nearby-search` already keeps. One surely off screen is passed over; any other, one on a lead, one drawn from anywhere, and any class or renderer with a rule of its own is the game's to judge. NeoForge and plain 1.21.1 names. Sodium's own check, that the entity is in a part of the world being drawn, still runs for the rest | 1.57x (24.3 -> 15.4 us a frame, 240 entities), identical. Without Sodium's own checks, and with everything in the processor's cache; the recording spends about 230 us here |
+| `client-frame.cache-sweep` | 3.4% | **No Blood.** Every frame Sodium asks each of up to 512 copied sections whether its five seconds are up. Now it asks only once the first can be (`patch/CacheSweepPatch`). Found by shape | 21x (1.8 -> 0.1 us a frame), the same entries leave at the same sweep; the recording spends about 80 us here |
+
+**How fast land appears** is the work of other threads, one chunk section at a time:
+
+| Family | What changes | Measured |
+| --- | --- | --- |
+| `section-mesh.buried-blocks` | **No Blood.** Sodium asks the model of every block for each quad of each side and then drops the hidden ones, though most blocks lie between six full ones. Now six looks around a block settle it, when its model is the game's plain one (or a random choice among such) with nothing drawn off its sides (`patch/MeshPatch`, `src/game/.../HyperMesh`). One in 64 passed over is drawn all the same, to see that nothing comes of it. Needs Sodium's code as its jar has it, any version of that shape; run on 0.8.13 | 2.30x (1,724 -> 749 us of processor time a section, load 4.5 on 8 threads, 2026-12-26), every vertex byte identical over 238 sections of a saved snowy plain with its caves and mineshafts. In the 30-mod client: 350,720 blocks passed over in 30 s, 5,543 checked, 0 wrong |
+
+**What a frame has left** in that recording: about half of `render-draw` (44% of the frame) is the graphics driver. Section meshing is 5% of all active time there. Not built yet: the game's own mesher (without Sodium), and in Sodium's what is left after buried blocks, first smooth light and copying the section out of the game's storage (12% and 14% of the recorded meshing).
 
 **Tracking rests when it cannot help.** Players standing among the entities leave little to skip (4% in the crowd above), and the bookkeeping then costs more than it saves. After 128 sweeps that skipped under a third of their pairs, sweeps run stock for 4,096 and then try again. Pass 2's hooks sit in the class every entity position goes through, so adding them makes Java compile much of the game again: they wait for a window that paid, and a crowd never gets them.
 
@@ -214,5 +221,5 @@ Both sides keep 20 ticks a second here, so a player gains room for more, not a f
 A family stays the game's own when a mod changed code it stands in for. To see which and why, without starting the pack for each try:
 
 1. Start the pack once with the agent option `dump=wanted`. Every class a family looks at, with every mod's changes in it, is saved to `OUT/classes`.
-2. `java -javaagent:build/mc-hyper.jar=out=DIR agent/tools/Judge.java OUT/classes SERVER_FOLDER` hands those classes to the real agent again, in seconds. `DIR/mc-hyper.log` names each hook in the way.
+2. `java -javaagent:build/mc-hyper.jar=out=DIR agent/tools/Judge.java OUT/classes FOLDER` (a server's, or a client's) hands those classes to the real agent again, in seconds. `DIR/mc-hyper.log` names each hook in the way.
 3. Read the hook's code. If it cannot change Blood's answer, or Blood asks the game where it could, add it to `known-hooks.txt` with the reason.

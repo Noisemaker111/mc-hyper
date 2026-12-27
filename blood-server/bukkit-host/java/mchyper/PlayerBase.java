@@ -9,7 +9,7 @@ import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 
-/** A joined player as plugins see them; {@code HostPlayer} stubs the rest of {@code Player}. */
+/** A joined player as plugins see them; {@code CraftPlayer} stubs the rest of {@code Player}. */
 public abstract class PlayerBase implements Player {
     private final String name;
     private final UUID id;
@@ -34,6 +34,8 @@ public abstract class PlayerBase implements Player {
     byte[] stored;
     /** The scoreboard shown when it is not the main one. */
     Object board;
+    /** Minecraft's own player for this one ({@link HostPlayer}), once a plugin has asked. */
+    Object handle;
 
     public org.bukkit.scoreboard.Scoreboard getScoreboard() { return Boards.of(this); }
     public void setScoreboard(org.bukkit.scoreboard.Scoreboard board) { Boards.show(this, board); }

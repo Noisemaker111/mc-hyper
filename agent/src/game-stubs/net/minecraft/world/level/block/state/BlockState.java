@@ -8,6 +8,8 @@ import net.minecraft.world.phys.shapes.*;
 
 public class BlockState extends BlockBehaviour.BlockStateBase {
     public boolean isRandomlyTicking() { return false; }
+    public boolean canOcclude() { return false; }
+    public VoxelShape getFaceOcclusionShape(BlockGetter l, BlockPos p, net.minecraft.core.Direction d) { return null; }
     public boolean isAir() { return false; }
     public boolean isRedstoneConductor(BlockGetter l, BlockPos p) { return false; }
     public boolean isCollisionShapeFullBlock(BlockGetter l, BlockPos p) { return false; }

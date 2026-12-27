@@ -31,12 +31,14 @@ priv fn mob_sound_source(kind: u8) -> i32 {
 /// The voice of the mob in slot `mi`: `hurt`, `death`.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.playHurtSound
-pub fn mob_cries(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, what: str) {
+/// @derived net/minecraft/world/entity/LivingEntity.getVoicePitch
+pub fn mob_cries(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, what: str) {
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let pitch: f32 = (note_roll(mut host) - note_roll(mut host)) * 0.2f32 + if host.mobs.mobs.view_of().age[mi] < 0 { 1.5f32 } else { 1.0f32 }
     let mv = host.mobs.mobs.view_of()
-    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
     let kind: u8 = mv.kind[mi]
     let loud: f32 = if kind == mc_tick.MOB_KIND_COW || kind == mc_tick.MOB_KIND_WOLF { 0.4f32 } else { 1.0f32 }
-    play_named(mut slots, DIM_OVERWORLD, "entity.${mc_tick.mob_kind_name(kind)}.$what", mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], loud, 1.0f32, 0)
+    play_named(mut slots, DIM_OVERWORLD, "entity.${mc_tick.mob_kind_name(kind)}.$what", mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], loud, pitch, 0)
 }
 
 /// What everyone but the hurt player hears: their own client makes the sound itself.
@@ -229,6 +231,24 @@ priv fn tell_first_tick(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, name: st
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
+/// 1.8 says every living thing's attributes again once it has been about a moment, moving or not.
+///
+/// @derived net/minecraft/entity/EntityTrackerEntry.updatePlayerList
+priv fn say_attributes_again(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_GONE || mv.lived[mi] != MOB_SPEED_TOLD_AT { continue }
+        let eid: i32 = mv.id[mi]
+        let kind: u8 = mv.kind[mi]
+        // An armor stand never sets an attribute of its own, so it has nothing to say again.
+        if mc_tick.mob_kind_name(kind) == "armor_stand" { continue }
+        let at_sight: bool = attributes_at_sight(host.begun_in, kind, mv.lived[mi])
+        if !at_sight && !look_tells_attributes(host, mi) { continue }
+        let speeds = if at_sight { mob_attributes_packet(eid, kind, host.mech.mob_effects.view_of(), mob_is_wet(host, mi)) } else { kind_attributes_packet(eid, kind) }
+        send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speeds.view_of())
+    }
+}
+
 /// One tick of what clients hear and see of every mob.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tick
@@ -244,6 +264,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     }
     jostle(mut slots, mut host)
     step_animals(mut slots, mut host)
+    if host.begun_in < VERSIONED_SINCE { say_attributes_again(mut slots, host) }
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of_mut()
         if mv.alive[mi] == mc_tick.MOB_GONE { continue }
