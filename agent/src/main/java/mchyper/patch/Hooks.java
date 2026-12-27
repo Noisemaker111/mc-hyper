@@ -116,6 +116,12 @@ final class Hooks {
 
     static String pinned(ClassLoader loader, byte[] now, String cls, String name, String desc, String pin) { return pinned(loader, now, cls, name, desc, Collections.singleton(pin)); }
 
+    /** "" when a method runs as the jar it came in has it, plus accepted hooks, whatever version that jar is; else what is in the way. */
+    static String shipped(ClassLoader loader, byte[] now, String cls, String name, String desc) {
+        byte[] jar = original(loader, cls);
+        return jar == null ? cls + " is not given out as its jar has it" : check(now, node(now), node(jar), name, desc, false);
+    }
+
     /**
      * Where, from {@code k} on, a hook is asked in place of the game's call {@code want}, or -1. A static hook gets the operation that may still make the call on
      * top of what the call takes; for an instance hook those are first put by in new locals (from {@code locals} on), to get `this` under them. Either may be
