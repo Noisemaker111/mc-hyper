@@ -140,7 +140,7 @@ Shares are of the render thread in the [ATM10 recording](../docs/dropin-map.md) 
 
 ## Adding a family
 
-A bench on plain game classes does not show whether a family runs in a real pack: boot a modded server with `shadow=all` once and read `shadow` in `manifest.json`. `calls` 0 means it never ran. A native call that answers 0 stopped inside Blood ([traps](../docs/bridge.md)); treat it as "stock does this one".
+A bench on plain game classes does not show whether a family runs in a real pack: a mod's hook in a method you pin keeps it off. Before writing it, `bun agent/hooks.ts MODS CLASS,... METHOD,...` lists in 7 s which of a pack's mods hook those methods; read each one, and handle it or name it in `known-hooks.txt` with why it is harmless. Then play the recorded sessions on runners (`gh workflow run dropin.yml --ref BRANCH`) and read the family's line: `calls` 0 means it never ran. A native call that answers 0 stopped inside Blood ([traps](../docs/bridge.md)); treat it as "stock does this one".
 
 The families and their share of the time are in [docs/dropin-map.md](../docs/dropin-map.md). That recording holds stack samples and durations, not inputs, so it says where time goes and cannot be replayed with the drop-in; the check below is what proves an outcome.
 
