@@ -1,0 +1,54 @@
+// Family "net-protocol.long-arrays": the loop of FriendlyByteBuf.writeLongArray is one copy (src/game/.../HyperLongs). How many there are stays
+// the game's to write; so does the loop, for a buffer that is in pieces or writes single numbers its own way.
+package mchyper.patch;
+
+import mchyper.bridge.Longs;
+import org.objectweb.asm.*;
+import org.objectweb.asm.tree.*;
+
+public final class LongsPatch extends FamilyPatch implements Opcodes {
+    private static final String NET = "net/minecraft/network/", BUF = NET + "FriendlyByteBuf", SOURCE = "Lio/netty/buffer/ByteBuf;";
+    private static final String[][] SHAPES = { { "writeLongArray", "([J)L" + BUF + ";", "5a9673dd5ec0b4a5" }, { "writeLong", "(J)L" + BUF + ";", "1fedf44aa4e09b1b" } };
+    static { Longs.PART.needed = 1; }
+
+    @Override public String id() { return Longs.PART.id(); }
+
+    @Override public boolean wants(String name, byte[] bytes) { return name.equals(BUF); }
+
+    @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
+        try {
+            for (String[] p : SHAPES) {
+                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                if (!why.isEmpty()) throw new Exception(why);
+            }
+            ClassNode c = Hooks.node(in);
+            instead(Hooks.method(c, SHAPES[0][0], SHAPES[0][1]));
+            AroundPatch.define(c, "HyperLongs", null);
+            Longs.PART.proved(name);
+            ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            c.accept(w);
+            return new ZipSwap.Result(w.toByteArray(), "a list of long numbers is copied whole; shadow-verified at run time");
+        } catch (Exception e) {
+            String why = name.substring(name.lastIndexOf('/') + 1) + ": " + e.getMessage();
+            Longs.PART.refuse(why);
+            return new ZipSwap.Result(null, why);
+        }
+    }
+
+    /** Asks HyperLongs before the loop is set up, and goes to where the loop ends if it did the work. */
+    private static void instead(MethodNode m) throws Exception {
+        JumpInsnNode loop = null;
+        for (AbstractInsnNode i : m.instructions) if (i.getOpcode() == IF_ICMPGE) { if (loop != null) throw new Exception(m.name + " has two loops"); loop = (JumpInsnNode) i; }
+        AbstractInsnNode zero = loop;
+        while (zero != null && zero.getOpcode() != ICONST_0) zero = zero.getPrevious(); // the loop's count begins
+        if (zero == null) throw new Exception(m.name + " has no loop");
+        InsnList l = new InsnList();
+        l.add(new VarInsnNode(ALOAD, 0));
+        l.add(new VarInsnNode(ALOAD, 0));
+        l.add(new FieldInsnNode(GETFIELD, BUF, "source", SOURCE));
+        l.add(new VarInsnNode(ALOAD, 1));
+        l.add(new MethodInsnNode(INVOKESTATIC, NET + "HyperLongs", "write", "(L" + BUF + ";" + SOURCE + "[J)Z", false));
+        l.add(new JumpInsnNode(IFNE, loop.label));
+        m.instructions.insertBefore(zero, l);
+    }
+}

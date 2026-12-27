@@ -26,6 +26,7 @@ public abstract class FamilyPatch {
         new BeardPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new PackPatch(), // after CollidePatch and TickPatch, which compare other methods of the same class
+        new LongsPatch(),
         new ZoomPatch(),
         new SpreadPatch(),
         new SkyPatch(),

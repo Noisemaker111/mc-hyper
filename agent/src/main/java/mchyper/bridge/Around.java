@@ -77,6 +77,7 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperRecipes")) Recipes.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperPack")) Packs.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperSpread")) Spreads.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperLongs")) Longs.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperSave")) Saves.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
