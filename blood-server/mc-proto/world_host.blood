@@ -154,6 +154,8 @@ pub linear struct WorldHost {
     /// Mods' entities read from disk that have yet to enter the layer.
     pub waking: Vec<(u8, Vec<u8>)> = []
     pub preserved_entity_nbt: Map<i32, Vec<u8>>
+    /// What plugins have put on mobs and dropped items since they were read: `BukkitValues`, encoded.
+    pub entity_plugin_values: Map<i32, Vec<u8>> = Map.new<i32, Vec<u8>>()
     pub entities_dirty: bool
     pub entity_chunks_saved_total: u64
     pub chunks_streamed_total: u64
@@ -1128,6 +1130,7 @@ pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.Bl
         if host.light_props.differ(was, state_id) {
             relight_around(mut host.nether.chunk_cache, pos.chunk_pos())
             host.updates.light_moves.push((DIM_NETHER, pos, was))
+            host.layer_light_changed(DIM_NETHER, pos.chunk_pos())
         }
         return was
     }
@@ -1136,6 +1139,7 @@ pub fn WorldHost.set_block_in_dim(mut host: WorldHost, dim: u8, pos: mc_world.Bl
         if host.light_props.differ(was, state_id) {
             relight_around(mut host.the_end.chunk_cache, pos.chunk_pos())
             host.updates.light_moves.push((DIM_END, pos, was))
+            host.layer_light_changed(DIM_END, pos.chunk_pos())
         }
         return was
     }
@@ -1213,6 +1217,7 @@ pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id
         if host.light_props.differ(old, state_id) {
             relight_around(mut host.chunk_cache, cp)
             host.updates.light_moves.push((host.tick_sched.dim, pos, old))
+            host.layer_light_changed(host.tick_sched.dim, cp)
         }
     }
     old

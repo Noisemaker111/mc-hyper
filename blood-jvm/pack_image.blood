@@ -7,6 +7,8 @@ const KNOT_DELEGATE: str = "net/fabricmc/loader/impl/launch/knot/KnotClassDelega
 const KNOT_LAUNCHER: str = "net/fabricmc/loader/impl/launch/FabricLauncherBase"
 const KNOT_MIXIN: str = "net/fabricmc/loader/impl/launch/FabricMixinBootstrap"
 const GAME_SERVER: str = "net/minecraft/server/MinecraftServer"
+/// MixinExtras' start, in its own package or in the one a mod moved its copy to.
+priv const EXTRAS_START: str = "/MixinExtrasBootstrap"
 /// Bump when the image's layout or what goes into it changes.
 const IMAGE_FORMAT: str = "mc-hyper:pack-image:v2"
 
@@ -79,11 +81,13 @@ priv fn image_answers(owner: str, key: str) -> bool {
     // `MinecraftServer.spin`, the only one of its shape under every set of names.
     if owner == GAME_SERVER { return key.ends_with("(Ljava/util/function/Function;)Lnet/minecraft/server/MinecraftServer;") }
     if owner == KNOT_LAUNCHER { return key == "finishMixinBootstrapping()V" }
+    // It puts its injectors into a Mixin that never started: the image is woven with them already.
+    if owner.ends_with(EXTRAS_START) { return key == "init()V" }
     owner == KNOT_MIXIN && key == "init(Lnet/fabricmc/api/EnvType;Lnet/fabricmc/loader/impl/FabricLoaderImpl;)V"
 }
 
 /// @derived none
-priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNOT_LAUNCHER || owner == KNOT_MIXIN || owner == GAME_SERVER }
+priv fn image_owner(owner: str) -> bool { owner == KNOT_DELEGATE || owner == KNOT_LAUNCHER || owner == KNOT_MIXIN || owner == GAME_SERVER || owner.ends_with(EXTRAS_START) }
 
 /// Hand the loader's mixin steps to the VM as the class that holds them loads.
 /// @derived JNI RegisterNatives
@@ -93,13 +97,15 @@ priv fn bind_image_methods(mut vm: Vm, cid: u32) {
     let owner = layer_class(vm.state, vm.classes.view_of()[c].name.clone())
     let shapes = shape_owner(owner)
     let world = shapes || world_owner(owner)
+    // NeoForge's packs start Mixin and need the real one.
+    if owner.ends_with(EXTRAS_START) && vm.state.class_map.lookup(KNOT_LAUNCHER).is_none() { return }
     if !world && !image_owner(owner) || ((world || owner == GAME_SERVER) && !vm.state.image.hands_over) { return }
     for i in 0u64..vm.classes.view_of()[c].methods.len() {
         let m = vm.classes.view_of()[c].methods.view_of()[i]
         let called = layer_method(vm.state, m.name, m.descriptor)
-        if !(if shapes { shapes_answer(owner, called) && takes_shapes(vm, vm.classes.view_of()[c], i) } else if world { world_answers(owner, called) && (m.access_flags & ACC_ABSTRACT) == 0u16 } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
+        if !(if shapes { shapes_answer(owner, called) && takes_shapes(vm, vm.classes.view_of()[c], i) } else if world { asks_to_tick(vm, owner, m.descriptor) || world_answers(owner, called) && (m.access_flags & ACC_ABSTRACT) == 0u16 && !asks_program_itself(vm, vm.classes.view_of()[c], i, called) } else { image_answers(owner, "${m.name}${m.descriptor}") }) { continue }
         let flags = m.access_flags
-        if shapes || owner == GAME_CONNECTION || called == ADD_ENTITY { keep_own_code(mut vm, c, i) }
+        if shapes || owner == GAME_CONNECTION || called == ADD_ENTITY || owner == LIGHT_ENGINE { keep_own_code(mut vm, c, i) }
         vm.classes[c].methods[i].access_flags = flags | ACC_NATIVE
         vm.classes[c].methods[i].has_code = false
         vm.classes[c].methods[i].bytecode = []

@@ -8,27 +8,42 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import org.bukkit.craftbukkit.persistence.CraftPersistentDataContainer;
 import org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry;
 
 /**
- * What plugins keep on a player. CraftBukkit's own container, filled from the {@code BukkitValues} of the
- * player's file, which the server holds, hands over at join and writes; {@link #flush} sends back what changed.
+ * What plugins keep on a player, a mob or a dropped item. CraftBukkit's own container, filled from the
+ * {@code BukkitValues} the server read with it, holds and writes; {@link #flush} sends back what changed.
  */
 final class Data {
     private static final CraftPersistentDataTypeRegistry types = new CraftPersistentDataTypeRegistry();
-    private static final Map<PlayerBase, Data> held = new LinkedHashMap<>();
+    /** By {@link PlayerBase}, or by the number of any other entity. */
+    private static final Map<Object, Data> held = new LinkedHashMap<>();
 
     private final CraftPersistentDataContainer container = new CraftPersistentDataContainer(types);
+    private final Consumer<String> keep;
     private CompoundTag sent;
 
-    static synchronized CraftPersistentDataContainer of(PlayerBase player) {
-        Data data = held.get(player);
+    private Data(Consumer<String> keep) { this.keep = keep; }
+
+    static CraftPersistentDataContainer of(PlayerBase player) {
+        return of(player, () -> player.stored,
+                hex -> Menus.tell(player, "data " + player.getUniqueId().toString().replace("-", "") + " " + hex));
+    }
+
+    static CraftPersistentDataContainer of(int entity) {
+        return of(entity, () -> Menus.fetch(entity, -1), hex -> Menus.world("entitydata " + entity + " " + hex));
+    }
+
+    private static synchronized CraftPersistentDataContainer of(Object holder, Supplier<byte[]> stored, Consumer<String> keep) {
+        Data data = held.get(holder);
         if (data == null) {
-            data = new Data();
-            byte[] bytes = player.stored;
+            data = new Data(keep);
+            byte[] bytes = stored.get();
             if (bytes.length > 0) {
                 try {
                     data.container.putAll(NbtIo.read(new DataInputStream(new ByteArrayInputStream(bytes))));
@@ -37,14 +52,25 @@ final class Data {
                 }
             }
             data.sent = data.container.toTagCompound().copy();
-            held.put(player, data);
+            held.put(holder, data);
         }
         return data.container;
     }
 
+    /** How many holders there may be before the ones no longer in the world are let go. */
+    private static int sweepAt = 64;
+
+    private static boolean gone(Object holder) {
+        return holder instanceof Integer id && Bridge.ask(Bridge.ITEM, id, 0, 0, 0, 0) == 0
+                && Bridge.ask(Bridge.MOB, id, 0, 0, 0, 0) == 0;
+    }
+
     static synchronized void flush() {
-        for (var entry : held.entrySet()) {
-            Data data = entry.getValue();
+        if (held.size() > sweepAt) {
+            held.keySet().removeIf(Data::gone);
+            sweepAt = Math.max(64, held.size() * 2);
+        }
+        for (Data data : held.values()) {
             CompoundTag now = data.container.toTagCompound();
             if (now.equals(data.sent)) continue;
             data.sent = now.copy();
@@ -54,8 +80,7 @@ final class Data {
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-            Menus.tell(entry.getKey(), "data " + entry.getKey().getUniqueId().toString().replace("-", "") + " "
-                    + java.util.HexFormat.of().formatHex(bytes.toByteArray()));
+            data.keep.accept(java.util.HexFormat.of().formatHex(bytes.toByteArray()));
         }
     }
 

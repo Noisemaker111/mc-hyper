@@ -105,6 +105,7 @@ final class Drops {
         public EntityType getType() { return EntityType.ITEM; }
         public int getEntityId() { return id; }
         public UUID getUniqueId() { return new UUID(0x4d43487970657201L, id); }
+        public org.bukkit.persistence.PersistentDataContainer getPersistentDataContainer() { return Data.of(id); }
         public String getName() { return getItemStack().getType().getKey().getKey(); }
         public boolean isDead() { return get(0) == 0; }
         public boolean isValid() { return get(0) != 0; }

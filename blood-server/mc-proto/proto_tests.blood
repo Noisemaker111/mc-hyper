@@ -1475,3 +1475,40 @@ test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Ch
         assert sh_ok
     }
 }
+
+test "an effect keeps its ambient, particle and icon flags through its packet, its file and its body's ambience" {
+    // A food's effect with no particles and no icon, as Farmer's Delight gives its Speed.
+    let hidden = ActiveEffect { id: 0, amplifier: 1, ticks: 300, ambient: false, visible: false, icon: false }
+    let beacon = ActiveEffect { id: 0, amplifier: 0, ticks: 80, ambient: true, visible: true, icon: true }
+    assert effect_flags(hidden, false) == 0u8
+    assert effect_flags(beacon, true) == 15u8
+    let pkt = effect_packet(7, hidden, true)
+    let .Some((entity, back)) = read_effect_packet(pkt.view_of()) else {
+        assert false
+        return
+    }
+    assert entity == 7 && back == hidden
+    let removal = std.bytes.Bytes.new()
+    write_varint(mut removal, 7)
+    write_varint(mut removal, 0)
+    assert read_effect_removal(removal.view_of()) == .Some((7, 0))
+
+    // Only an effect that shows and is not ambient counts against the body's ambience.
+    assert all_ambient([hidden])
+    assert all_ambient([beacon])
+    assert !all_ambient([hidden, ActiveEffect { id: 1, amplifier: 0, ticks: 20 }])
+    assert visible_swirls([hidden]).is_empty()
+    assert visible_swirls([hidden, beacon]) == [Swirl { id: 0, ambient: true }]
+
+    // The file says the same.
+    let saved = effects_tag([hidden, beacon])
+    let .List { list } = saved else {
+        assert false
+        return
+    }
+    let root = anvil.NbtCompound.with_capacity(1u64)
+    root.push("active_effects", anvil.NbtTag.List { list })
+    let read: Vec<ActiveEffect> = []
+    read_effects(root, mut read)
+    assert read.len() == 2u64 && read[0u64] == hidden && read[1u64] == beacon
+}
