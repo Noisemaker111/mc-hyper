@@ -1,0 +1,731 @@
+/// The functions of a `JNIEnv`: what a library's C code asks the VM. An object reference is the object's id, or a
+/// weak reference's number with its top bit set; a method or field id is its index in `JniState.members`, from 1.
+namespace jvm
+
+/// @derived JNI §4 weak global references
+const JNI_WEAK: u64 = 0x4000000000000000u64
+/// A weak reference's place that nobody holds.
+const JNI_WEAK_FREE: u32 = 0xffffffffu32
+
+/// The `Type` in the order the table's `Call<Type>Method`, `Get<Type>Field` and array functions come in.
+/// @derived JNI §4 calling instance methods
+const JNI_CALL_TYPES: str = "LZBCSIJFDV"
+/// `newarray` codes of the primitive types in the table's order.
+/// @derived JVMS Table 6.5.newarray-A
+const JNI_ARRAY_CODES: [u8] = [4u8, 8u8, 5u8, 9u8, 10u8, 11u8, 6u8, 7u8]
+
+/// Where the arguments of a Java call are: passed on (`...`), as a `va_list`, or as an array of `jvalue`.
+/// @derived System V AMD64 ABI §3.5.7 variable argument lists
+priv struct JniVarArgs {
+    general: u64
+    general_end: u64
+    real: u64
+    real_end: u64
+    real_step: u64
+    rest: u64
+    values: bool
+}
+
+/// `form` 0, 1 or 2 is the `...`, `V` or `A` variant of a function with `named` arguments before the variable ones.
+/// @derived JNI §4 passing arguments to a Java method
+priv fn jni_var_args(given: u64, form: u64, named: u64) -> JniVarArgs needs { AotBridgeC } {
+    if form == 0u64 {
+        return JniVarArgs { general: given + named * 8u64, general_end: given + 48u64, real: given + 48u64, real_end: given + 112u64, real_step: 8u64, rest: given + 128u64, values: false }
+    }
+    let at = AotBridgeC.mem_peek(given + named * 8u64, 8u32)
+    if form == 2u64 { return JniVarArgs { general: 0u64, general_end: 0u64, real: 0u64, real_end: 0u64, real_step: 0u64, rest: at, values: true } }
+    let saved = AotBridgeC.mem_peek(at + 16u64, 8u32)
+    JniVarArgs {
+        general: saved + AotBridgeC.mem_peek(at, 4u32), general_end: saved + 48u64,
+        real: saved + AotBridgeC.mem_peek(at + 4u64, 4u32), real_end: saved + 176u64, real_step: 16u64,
+        rest: AotBridgeC.mem_peek(at + 8u64, 8u32), values: false,
+    }
+}
+
+/// @derived System V AMD64 ABI §3.5.7 the va_arg macro
+priv fn JniVarArgs.next(mut a: JniVarArgs, is_real: bool) -> u64 needs { AotBridgeC } {
+    if is_real && a.real < a.real_end {
+        a.real += a.real_step
+        return AotBridgeC.mem_peek(a.real - a.real_step, 8u32)
+    }
+    if !is_real && a.general < a.general_end {
+        a.general += 8u64
+        return AotBridgeC.mem_peek(a.general - 8u64, 8u32)
+    }
+    a.rest += 8u64
+    AotBridgeC.mem_peek(a.rest - 8u64, 8u32)
+}
+
+/// The arguments of a method of `desc`, in order. A variable argument of type `float` travels as a `double`.
+/// @derived JNI §4 passing arguments to a Java method
+priv fn jni_java_args(state: VmState, desc: str, mut from: JniVarArgs, mut out: Vec<JvmVal>) needs { AotBridgeC } {
+    let params = parse_method_param_descs(desc)
+    for p in params.view_of() {
+        let raw = from.next(p == "F" || p == "D")
+        out.push(if p == "F" && !from.values { jval_float(std.f64.from_bits(raw).to_f32()) } else { jni_value(state, raw, p) })
+    }
+}
+
+/// The object a reference names, 0 for null and for a weak reference whose object is gone.
+/// @derived JNI §4 global and local references
+priv fn jni_object(state: VmState, reference: u64) -> u32 {
+    if (reference & JNI_WEAK) == 0u64 { return reference.to_u32() }
+    state.jni.weak.view_of()[(reference & 0xffffffffu64)]
+}
+
+/// A C value of the type `desc` as Java holds it: the bits past a small type are not defined.
+/// @derived JNI §3 primitive types
+priv fn jni_value(state: VmState, raw: u64, desc: str) -> JvmVal {
+    let low = std.u32.cast_signed((raw & 0xffffffffu64).to_u32())
+    match desc.byte(0u64) {
+        90u8 => jval_int(if (raw & 0xffu64) != 0u64 { 1i32 } else { 0i32 })
+        66u8 => jval_int(((raw & 0xffu64).to_i32() ^ 0x80i32) - 0x80i32)
+        67u8 => jval_int((raw & 0xffffu64).to_i32())
+        83u8 => jval_int(((raw & 0xffffu64).to_i32() ^ 0x8000i32) - 0x8000i32)
+        73u8 => jval_int(low)
+        74u8 => jval_long(std.u64.cast_signed(raw))
+        70u8 => .Float { bits: (raw & 0xffffffffu64).to_u32() }
+        68u8 => .Double { bits: raw }
+        _ => .Ref { id: jni_object(state, raw) }
+    }
+}
+
+/// @derived JNI §3 jboolean
+priv fn jni_flag(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+/// @derived JNI §3 primitive types
+priv fn jni_raw(v: JvmVal) -> u64 {
+    match v {
+        .Int { v: x } => std.i64.cast_unsigned(x.to_i64())
+        .Long { v: x } => std.i64.cast_unsigned(x)
+        _ => pack_jval_u64(v)
+    }
+}
+
+/// Give the native an object: it stays until the native returns.
+/// @derived JNI §4 local references
+priv fn jni_local(mut vm: Vm, id: u32) -> u64 {
+    if id != 0u32 { vm.state.heap.gc.roots.push(id) }
+    id.to_u64()
+}
+
+/// Leave an exception for the native, and Java after it, to find. `value` is what the function returns with it.
+/// @derived JNI §2 Java exceptions
+priv fn jni_throw(mut vm: Vm, mut call: JniCall, class_name: str, message: str, value: u64) -> u64 {
+    call.pending = vm.state.heap.alloc_host_exception(class_name.clone(), message.clone())
+    value
+}
+
+/// @derived JNI §4 GetStringUTFChars, FindClass
+priv fn jni_text(at: u64) -> str needs { AotBridgeC } {
+    let units: Vec<u16> = []
+    let p = at
+    loop {
+        let a = AotBridgeC.mem_peek(p, 1u32)
+        if a == 0u64 { break }
+        // Modified UTF-8 (JVMS §4.4.7): a character past U+FFFF is its two surrogates, three bytes each.
+        if a < 0x80u64 {
+            units.push(a.to_u16())
+            p += 1u64
+        } else if (a & 0xe0u64) == 0xc0u64 {
+            units.push((((a & 0x1fu64) << 6u64) | (AotBridgeC.mem_peek(p + 1u64, 1u32) & 0x3fu64)).to_u16())
+            p += 2u64
+        } else if (a & 0xf0u64) == 0xe0u64 {
+            units.push((((a & 0x0fu64) << 12u64) | ((AotBridgeC.mem_peek(p + 1u64, 1u32) & 0x3fu64) << 6u64) | (AotBridgeC.mem_peek(p + 2u64, 1u32) & 0x3fu64)).to_u16())
+            p += 3u64
+        } else {
+            // Not modified UTF-8; HotSpot takes such a byte as it is.
+            units.push(a.to_u16())
+            p += 1u64
+        }
+    }
+    units_text(units.view_of())
+}
+
+/// @derived JVMS §4.4.7 modified UTF-8
+priv fn jni_utf8(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    for unit in units {
+        let u = unit.to_u32()
+        if u != 0u32 && u < 0x80u32 {
+            out.push(u.to_u8())
+        } else if u < 0x800u32 {
+            out.push((0xc0u32 | (u >> 6u32)).to_u8())
+            out.push((0x80u32 | (u & 0x3fu32)).to_u8())
+        } else {
+            out.push((0xe0u32 | (u >> 12u32)).to_u8())
+            out.push((0x80u32 | ((u >> 6u32) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | (u & 0x3fu32)).to_u8())
+        }
+    }
+    out
+}
+
+/// @derived JNI §4 string operations
+priv fn jni_units(vm: Vm, id: u32) -> Vec<u16> fails { JvmError } { str_to_utf16_units(heap_read_string(vm.state.heap, id)?) }
+
+/// Bytes the native may read until it gives them back, `end` zero bytes after them.
+/// @derived JNI §4 GetStringChars, GetStringUTFChars
+priv fn jni_lend(bytes: [u8], end: u64, copied: u64) -> u64 needs { AotBridgeC } {
+    let at = AotBridgeC.mem_alloc(bytes.len() + end)
+    AotBridgeC.mem_write(at, bytes)
+    if copied != 0u64 { AotBridgeC.mem_poke(copied, 1u32, 1u64) }
+    at
+}
+
+/// @derived JNI §4 GetStringChars
+priv fn jni_unit_bytes(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for u in units {
+        out.push((u & 0xffu16).to_u8())
+        out.push((u >> 8u16).to_u8())
+    }
+    out
+}
+
+/// Where a primitive array's elements are, how many there are and the bytes of one. They stay there while it lives.
+/// @derived JNI §4 GetPrimitiveArrayCritical
+priv fn jni_elements(heap: JvmHeap, id: u32) -> (u64, u64, u64) needs { AotBridgeC } fails { JvmError } {
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    match heap.kinds.view_of()[id.to_u64() - 1u64] {
+        .ByteArray { idx } => { let v = heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_bytes_addr(v), v.len(), 1u64) }
+        .CharArray { idx } => { let v = heap.char_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_chars_addr(v), v.len(), 2u64) }
+        .ShortArray { idx } => { let v = heap.short_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_shorts_addr(v), v.len(), 2u64) }
+        .IntArray { idx } => { let v = heap.int_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_ints_addr(v), v.len(), 4u64) }
+        .LongArray { idx } => { let v = heap.long_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_longs_addr(v), v.len(), 8u64) }
+        .FloatArray { idx } => { let v = heap.float_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_floats_addr(v), v.len(), 4u64) }
+        .DoubleArray { idx } => { let v = heap.double_arrays.view_of()[idx.to_u64()].view_of()
+            (AotBridgeC.jit_doubles_addr(v), v.len(), 8u64) }
+        _ => fail .TypeMismatch { detail: "a native asked for the elements of what is not a primitive array" }
+    }
+}
+
+/// @derived JNI §4 GetArrayLength
+priv fn jni_array_length(heap: JvmHeap, id: u32) -> u64 needs { AotBridgeC } fails { JvmError } {
+    if id != 0u32 && heap.kinds.view_of()[id.to_u64() - 1u64] is .RefArray { idx } { return heap.ref_arrays.view_of()[idx.to_u64()].len() }
+    jni_elements(heap, id)?.1
+}
+
+/// The class a `jclass` names.
+/// @derived JNI §4 class operations
+priv fn jni_class(vm: Vm, reference: u64) -> str fails { JvmError } {
+    let .Some(handle) = class_obj_handle(vm.state.heap, jni_object(vm.state, reference)) else { fail .NullPointer { pc: 0u64 } }
+    handle
+}
+
+/// The class and index of `member` (`name` and descriptor), in `start` or a supertype, with or without code.
+/// @derived JVMS §5.4.3.3 method resolution, §5.4.3.2 field resolution
+priv fn jni_find(mut vm: Vm, start: u32, name: str, desc: str, method: bool, is_static: bool) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let key = "$name$desc"
+    let queue: Vec<str> = []
+    let cur: Option<u32> = .Some(start)
+    let next: u64 = 0u64
+    loop {
+        let cid: u32 = match cur {
+            .Some(c) => c
+            .None => {
+                if next >= queue.len() { return .None }
+                let up = queue.view_of()[next].clone()
+                next += 1u64
+                let .Some(c) = vm.try_ensure_class_loaded(up)? else { continue }
+                c
+            }
+        }
+        let class = vm.classes.view_of()[cid.to_u64()]
+        if method {
+            if class.method_map.lookup(key) is .Some(at) && ((class.methods.view_of()[at].access_flags & ACC_STATIC) != 0u16) == is_static { return .Some((cid, at)) }
+            if name == "<init>" { return .None }
+        } else {
+            for f in class.fields_meta.view_of() {
+                if f.name != name || f.descriptor != desc || ((f.access_flags & ACC_STATIC) != 0u16) != is_static { continue }
+                let slot = if is_static { class.static_field_slots.lookup(name) } else { class.instance_field_slots.lookup(name) }
+                if slot is .Some(at) { return .Some((cid, at)) }
+            }
+        }
+        for i in class.interface_names.view_of() { queue.push(i.clone()) }
+        cur = if cur is .None { .None } else if class.super_id is .Some(up) { .Some(up) } else if class.super_name.is_empty() { .None } else { vm.try_ensure_class_loaded(class.super_name.clone())? }
+    }
+}
+
+/// `GetMethodID`, `GetFieldID` and their static forms: the member's number, or 0 and an exception.
+/// @derived JNI §4 GetMethodID, GetFieldID
+priv fn jni_member(mut vm: Vm, reference: u64, name: str, desc: str, method: bool, is_static: bool, mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let handle = jni_class(vm, reference)?
+    let owner: str = if handle.starts_with("[") || is_primitive_class_name(handle) { "java/lang/Object" } else { handle }
+    let cid = vm.ensure_class_loaded(owner)?
+    ensure_class_init(mut vm, cid, call.sp, call.base)?
+    let key = "$cid $method$is_static $name$desc"
+    if vm.state.jni.member_ids.lookup(key) is .Some(known) { return known }
+    let .Some(found) = jni_find(mut vm, cid, name, desc, method, is_static)? else {
+        return jni_throw(mut vm, mut call, if method { "java/lang/NoSuchMethodError" } else { "java/lang/NoSuchFieldError" }, name, 0u64)
+    }
+    let is_private = method && (vm.classes.view_of()[found.0.to_u64()].methods.view_of()[found.1].access_flags & ACC_PRIVATE) != 0u16
+    vm.state.jni.members.push(JniMember { cid: found.0, name: name.clone(), desc: desc.clone(), is_static, is_private, slot: found.1 })
+    let id = vm.state.jni.members.len()
+    vm.state.jni.member_ids.insert(key, id)
+    id
+}
+
+/// Call a Java method and return what it does. What it throws is left pending.
+/// @derived JNI §4 calling instance methods
+priv fn jni_invoke(mut vm: Vm, member: u64, exact: bool, args: [JvmVal], mut call: JniCall) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    // The native may hold locks of its own, so no other thread runs until this one gives way by itself.
+    vm.state.green.in_callback += 1u32
+    let out = try jni_invoke_body(mut vm, member, exact, args, call.sp, call.base)
+    vm.state.green.in_callback -= 1u32
+    let thrown: JvmError = match move out {
+        .Ok(value) => {
+            if value is .Some(.Ref { id }) { let _kept = jni_local(mut vm, id) }
+            return value
+        }
+        .Err(e) => e
+    }
+    let .Some(id) = fault_exception(mut vm, thrown) else { fail thrown }
+    call.pending = id
+    .None
+}
+
+/// @derived JVMS §6.5 invokevirtual, invokespecial, invokestatic
+priv fn jni_invoke_body(mut vm: Vm, member: u64, exact: bool, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let m = vm.state.jni.members.view_of()[member - 1u64]
+    let name = m.name.clone()
+    let desc = m.desc.clone()
+    let is_static = m.is_static
+    let direct = exact || is_static || m.is_private
+    let target = (m.cid, m.slot)
+    let owner = vm.classes.view_of()[target.0.to_u64()].handle.clone()
+    let receiver: u32 = if is_static { 0u32 } else { jval_as_ref(args[0u64])? }
+    if !is_static && receiver == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let plain = !is_static && vm.state.heap.kinds.view_of()[receiver.to_u64() - 1u64] is .Instance { .. }
+    // What the VM has its own body for, unless the object's class may have overridden it.
+    if !(plain && owner == "java/lang/Object") {
+        if try_callback_host_native(owner, name, desc, !is_static, args, mut vm, sp, base)? is .Some(done) { return done }
+        if try_host_native(owner, name, desc, args, vm.classes.view_of(), mut vm.state)? is .Some(done) { return done }
+    }
+    if is_static { ensure_class_init(mut vm, target.0, sp, base)? }
+    if !direct {
+        let kind = heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), receiver)
+        let cid = vm.ensure_class_loaded(if kind.starts_with("[") { "java/lang/Object" } else { kind })?
+        let .Some(found) = resolve_method_walk_vm(mut vm, cid, "$name$desc")? else {
+            fail .MethodNotFound { class_name: kind.clone(), name: name.clone(), descriptor: desc.clone() }
+        }
+        target = found
+    }
+    place_args(mut vm, args, base)
+    exec_frame(mut vm, target.0, target.1, sp, base)?
+}
+
+/// `NewObject`: the object once its constructor has run, 0 when that throws.
+/// @derived JNI §4 NewObject
+priv fn jni_construct(mut vm: Vm, handle: str, member: u64, move args: Vec<JvmVal>, mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    for a in args.view_of() { if a is .Ref { id } { let _kept = jni_local(mut vm, id) } }
+    let made = alloc_object_by_name(mut vm, handle, call.sp, call.base)?
+    let all: Vec<JvmVal> = [.Ref { id: made }]
+    for a in args.view_of() { all.push(a) }
+    let _none = jni_invoke(mut vm, member, true, all.view_of(), mut call)?
+    if call.pending != 0u32 { 0u64 } else { jni_local(mut vm, made) }
+}
+
+/// Call a method of `receiver` by name.
+/// @derived JNI §4 calling instance methods
+priv fn jni_ask(mut vm: Vm, owner: str, receiver: u32, name: str, desc: str, args: [JvmVal], mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let mirror = vm.state.heap.alloc_class_obj(owner.clone())
+    let member = jni_member(mut vm, mirror.to_u64(), name, desc, true, false, mut call)?
+    if member == 0u64 { return 0u64 }
+    let all: Vec<JvmVal> = [.Ref { id: receiver }]
+    for a in args { all.push(a) }
+    let got = jni_invoke(mut vm, member, false, all.view_of(), mut call)?
+    if got is .Some(v) { jni_raw(v) } else { 0u64 }
+}
+
+/// Read or write a field. `value` is `.None` to read.
+/// @derived JNI §4 accessing fields of objects
+priv fn jni_field(mut vm: Vm, object: u32, member: u64, value: Option<JvmVal>) -> u64 fails { JvmError } {
+    let m = vm.state.jni.members.view_of()[member - 1u64]
+    let cid = m.cid.to_u64()
+    if m.is_static {
+        if value is .Some(v) {
+            vm.state.statics[cid][m.slot] = v
+            return 0u64
+        }
+        if try_host_static_field(vm.classes.view_of()[cid].handle, m.name, mut vm.state) is .Some(v) { return jni_raw(v) }
+        return jni_raw(vm.state.statics.view_of()[cid].view_of()[m.slot])
+    }
+    if object == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[object.to_u64() - 1u64] else {
+        if value is .None && host_value_field(mut vm.state, object, m.name) is .Some(v) { return jni_raw(v) }
+        fail .TypeMismatch { detail: "a native used field ${m.name} of an object the VM keeps in its own form" }
+    }
+    if value is .Some(v) {
+        vm.state.heap.set_field(idx.to_u64(), m.slot, v)
+        return 0u64
+    }
+    jni_raw(vm.state.heap.fields_of(idx.to_u64())[m.slot])
+}
+
+/// `FindClass`: through the loader of the class whose native method is running.
+/// @derived JNI §4 FindClass
+priv fn jni_find_class(mut vm: Vm, name: str, mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let element = name.clone()
+    while element.starts_with("[") { element = field_desc_to_class_name(element[1u64..element.len()].clone()) }
+    let handle = name.clone()
+    if !(name.starts_with("[") && is_primitive_class_name(element)) {
+        let found = handle_for(mut vm, element)?
+        if vm.try_ensure_class_loaded(found)? is .None { return jni_throw(mut vm, mut call, "java/lang/NoClassDefFoundError", name, 0u64) }
+        if !name.starts_with("[") {
+            handle = found.clone()
+            let cid = vm.ensure_class_loaded(found)?
+            ensure_class_init(mut vm, cid, call.sp, call.base)?
+        }
+    }
+    jni_local(mut vm, vm.state.heap.alloc_class_obj(handle.clone()))
+}
+
+/// Answer table entry `asked`. What goes wrong in Java, as in the interpreter, becomes the pending exception.
+/// @derived JNI §4 interface function table
+pub fn jni_function(mut vm: Vm, asked: u64, given: u64, mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let answer = try jni_answer(mut vm, asked, given, mut call)
+    match move answer {
+        .Ok(value) => value
+        .Err(e) => {
+            let .Some(id) = fault_exception(mut vm, e) else { fail e }
+            call.pending = id
+            0u64
+        }
+    }
+}
+
+/// @derived JNI §4 interface function table
+priv fn jni_answer(mut vm: Vm, asked: u64, given: u64, mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let a1 = AotBridgeC.mem_peek(given + 8u64, 8u32)
+    let a2 = AotBridgeC.mem_peek(given + 16u64, 8u32)
+    let a3 = AotBridgeC.mem_peek(given + 24u64, 8u32)
+    let a4 = AotBridgeC.mem_peek(given + 32u64, 8u32)
+    let block = vm.state.jni.block
+    match asked {
+        // Call<Type>Method, CallNonvirtual<Type>Method, CallStatic<Type>Method: each with `...`, `va_list` and `jvalue*`.
+        n if (n >= 34u64 && n <= 63u64) || (n >= 64u64 && n <= 93u64) || (n >= 114u64 && n <= 143u64) => {
+            let first = if asked < 64u64 { 34u64 } else if asked < 94u64 { 64u64 } else { 114u64 }
+            let exact = first == 64u64
+            let member = if exact { a3 } else { a2 }
+            let args: Vec<JvmVal> = []
+            if first != 114u64 { args.push(.Ref { id: jni_object(vm.state, a1) }) }
+            let desc = vm.state.jni.members.view_of()[member - 1u64].desc.clone()
+            let from = jni_var_args(given, (asked - first) % 3u64, if exact { 4u64 } else { 3u64 })
+            jni_java_args(vm.state, desc, mut from, mut args)
+            let got = jni_invoke(mut vm, member, exact, args.view_of(), mut call)?
+            if got is .Some(v) { jni_raw(v) } else { 0u64 }
+        }
+        n if n >= 95u64 && n <= 103u64 => jni_field(mut vm, jni_object(vm.state, a1), a2, .None)?
+        n if n >= 145u64 && n <= 153u64 => jni_field(mut vm, 0u32, a2, .None)?
+        n if (n >= 104u64 && n <= 112u64) || (n >= 154u64 && n <= 162u64) => {
+            let first = if asked < 113u64 { 104u64 } else { 154u64 }
+            let desc = JNI_CALL_TYPES[asked - first..asked - first + 1u64].clone()
+            // A `float` or `double` comes in the first of the other registers.
+            let raw = if desc == "F" || desc == "D" { AotBridgeC.mem_peek(given + 48u64, 8u32) } else { a3 }
+            let object = if first == 104u64 { jni_object(vm.state, a1) } else { 0u32 }
+            jni_field(mut vm, object, a2, .Some(jni_value(vm.state, raw, desc)))?
+        }
+        33u64 | 94u64 | 113u64 | 144u64 => {
+            let name = jni_text(a2)
+            let desc = jni_text(a3)
+            jni_member(mut vm, a1, name, desc, asked == 33u64 || asked == 113u64, asked > 94u64, mut call)?
+        }
+        n if n >= 28u64 && n <= 30u64 => {
+            let handle = jni_class(vm, a1)?
+            let args: Vec<JvmVal> = []
+            let desc = vm.state.jni.members.view_of()[a2 - 1u64].desc.clone()
+            let from = jni_var_args(given, asked - 28u64, 3u64)
+            jni_java_args(vm.state, desc, mut from, mut args)
+            jni_construct(mut vm, handle, a2, move args, mut call)?
+        }
+        n if n >= 175u64 && n <= 182u64 => jni_local(mut vm, new_primitive_array(mut vm.state.heap, JNI_ARRAY_CODES[asked - 175u64], a1 & 0xffffffffu64))
+        // Elements are lent where they are: what the native writes is in the array at once.
+        n if (n >= 183u64 && n <= 190u64) || n == 222u64 => {
+            let id = jni_object(vm.state, a1)
+            let (at, _len, _width) = jni_elements(vm.state.heap, id)?
+            vm.pin(id)
+            if a2 != 0u64 { AotBridgeC.mem_poke(a2, 1u32, 0u64) }
+            // An empty array has no address, and null would mean that memory ran out.
+            if _len == 0u64 { block } else { at }
+        }
+        n if (n >= 191u64 && n <= 198u64) || n == 223u64 => {
+            // JNI_COMMIT: the native goes on using them.
+            if (a3 & 0xffffffffu64) != 1u64 { vm.unpin(jni_object(vm.state, a1)) }
+            0u64
+        }
+        n if n >= 199u64 && n <= 214u64 => {
+            let (at, len, width) = jni_elements(vm.state.heap, jni_object(vm.state, a1))?
+            let start = a2 & 0xffffffffu64
+            let count = a3 & 0xffffffffu64
+            if start > len || count > len - start {
+                return jni_throw(mut vm, mut call, "java/lang/ArrayIndexOutOfBoundsException", "Array region ${std.u32.cast_signed(start.to_u32())}..${start + count} out of bounds for length $len", 0u64)
+            }
+            if count != 0u64 {
+                if asked < 207u64 { AotBridgeC.mem_copy(at + start * width, a4, count * width) } else { AotBridgeC.mem_copy(a4, at + start * width, count * width) }
+            }
+            0u64
+        }
+        _ => jni_other(mut vm, asked, a1, a2, a3, a4, mut call)?
+    }
+}
+
+/// The entries that are not one of a row of types.
+/// @derived JNI §4 interface function table, §5 invocation interface
+priv fn jni_other(mut vm: Vm, asked: u64, a1: u64, a2: u64, a3: u64, a4: u64, mut call: JniCall) -> u64 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let object = if (a1 & JNI_WEAK) != 0u64 && (a1 >> 32u64) == (JNI_WEAK >> 32u64) { jni_object(vm.state, a1) } else { (a1 & 0xffffffffu64).to_u32() }
+    let block = vm.state.jni.block
+    match asked {
+        4u64 => {
+            let feature = vm.state.sys_props.lookup("java.specification.version") ?? ""
+            if feature.starts_with("2") && feature != "20" { 0x150000u64 } else if feature == "19" || feature == "20" { 0x130000u64 } else { 0xa0000u64 }
+        }
+        5u64 => { // DefineClass(name, loader, bytes, length)
+            let bytes: Vec<i8> = Vec.filled(a4 & 0xffffffffu64, 0i8)
+            let held = vm.state.heap.alloc_byte_array(move bytes)
+            AotBridgeC.mem_copy(a3, jni_elements(vm.state.heap, held)?.0, a4 & 0xffffffffu64)
+            let name: JvmVal = if a1 == 0u64 { jval_null() } else { .Ref { id: vm.state.heap.alloc_string(jni_text(a1).replace("/", ".")) } }
+            jni_ask(mut vm, "java/lang/ClassLoader", jni_object(vm.state, a2), "defineClass", "(Ljava/lang/String;[BII)Ljava/lang/Class;", [name, .Ref { id: held }, jval_int(0i32), jval_int(a4.to_i32())], mut call)?
+        }
+        6u64 => jni_find_class(mut vm, jni_text(a1), mut call)?
+        7u64 | 8u64 => { // FromReflectedMethod, FromReflectedField
+            let (owner, name, desc, is_static) = match vm.state.heap.kinds.view_of()[object.to_u64() - 1u64] {
+                .ReflectMethodObj { idx } => { let m = vm.state.heap.reflect_methods.view_of()[idx.to_u64()]
+                    (m.owner.clone(), m.name.clone(), m.desc.clone(), m.is_static) }
+                .ReflectFieldObj { idx } => { let f = vm.state.heap.reflect_fields.view_of()[idx.to_u64()]
+                    (f.owner.clone(), f.name.clone(), f.desc.clone(), f.is_static) }
+                _ => fail .TypeMismatch { detail: "a native passed what is not a reflected member" }
+            }
+            let mirror = vm.state.heap.alloc_class_obj(owner)
+            jni_member(mut vm, mirror.to_u64(), name, desc, asked == 7u64, is_static, mut call)?
+        }
+        9u64 | 12u64 => { // ToReflectedMethod, ToReflectedField
+            let m = vm.state.jni.members.view_of()[a2 - 1u64]
+            let class = vm.classes.view_of()[m.cid.to_u64()]
+            let flags: u16 = 0u16
+            if asked == 9u64 { flags = class.methods.view_of()[m.slot].access_flags } else { for f in class.fields_meta.view_of() { if f.name == m.name && f.descriptor == m.desc { flags = f.access_flags } } }
+            let made = if asked == 9u64 {
+                vm.state.heap.alloc_reflect_method(class.handle.clone(), m.name.clone(), m.desc.clone(), m.is_static, flags)
+            } else {
+                vm.state.heap.alloc_reflect_field(class.handle.clone(), m.name.clone(), m.desc.clone(), m.is_static, flags)
+            }
+            jni_local(mut vm, made)
+        }
+        10u64 => { // GetSuperclass
+            let handle = jni_class(vm, a1)?
+            if handle.starts_with("[") { return jni_local(mut vm, vm.state.heap.alloc_class_obj("java/lang/Object")) }
+            if is_primitive_class_name(handle) { return 0u64 }
+            let cid = vm.ensure_class_loaded(handle)?
+            let class = vm.classes.view_of()[cid.to_u64()]
+            if class.super_name.is_empty() || (class.access_flags & ACC_INTERFACE) != 0u16 { return 0u64 }
+            jni_local(mut vm, vm.state.heap.alloc_class_obj(class.super_name.clone()))
+        }
+        11u64 => { // IsAssignableFrom
+            let from = jni_class(vm, a1)?
+            let to = jni_class(vm, a2)?
+            jni_flag(class_assignable(mut vm, to, from)?)
+        }
+        13u64 => { // Throw
+            call.pending = object
+            let _kept = jni_local(mut vm, object)
+            0u64
+        }
+        14u64 => { // ThrowNew
+            let handle = jni_class(vm, a1)?
+            let member = jni_member(mut vm, a1, "<init>", "(Ljava/lang/String;)V", true, false, mut call)?
+            if member == 0u64 { return JNI_DONE }
+            let text: JvmVal = if a2 == 0u64 { jval_null() } else { .Ref { id: vm.state.heap.alloc_string(jni_text(a2)) } }
+            let made = jni_construct(mut vm, handle, member, [text], mut call)?
+            if made == 0u64 { return JNI_DONE }
+            call.pending = made.to_u32()
+            0u64
+        }
+        15u64 => jni_local(mut vm, call.pending)
+        16u64 => { // ExceptionDescribe
+            if call.pending != 0u32 {
+                let line = "Exception in native code: ${fmt_exception_detail(vm.state.heap, vm.classes.view_of(), call.pending)}"
+                AotBridgeC.trace_line(std.bytes.of_str(line).view_of())
+                call.pending = 0u32
+            }
+            0u64
+        }
+        17u64 => {
+            call.pending = 0u32
+            0u64
+        }
+        18u64 => fail .TypeMismatch { detail: "FATAL ERROR in native method: ${jni_text(a1)}" }
+        19u64 | 26u64 => 0u64 // PushLocalFrame, EnsureLocalCapacity: every local reference lives until the native returns
+        20u64 | 25u64 => jni_local(mut vm, object)
+        21u64 => { // NewGlobalRef
+            vm.pin(object)
+            object.to_u64()
+        }
+        22u64 => {
+            vm.unpin(object)
+            0u64
+        }
+        23u64 => { // DeleteLocalRef: the newest one is given up at once, so a loop over many keeps none
+            let n = vm.state.heap.gc.roots.len()
+            if n > vm.state.heap.gc.scanned && object != 0u32 && vm.state.heap.gc.roots.view_of()[n - 1u64] == object { let _gone = try vm.state.heap.gc.roots.pop() }
+            0u64
+        }
+        24u64 => jni_flag(object == jni_object(vm.state, a2))
+        27u64 => { // AllocObject
+            let handle = jni_class(vm, a1)?
+            jni_local(mut vm, alloc_object_by_name(mut vm, handle, call.sp, call.base)?)
+        }
+        31u64 => {
+            if object == 0u32 { fail .NullPointer { pc: 0u64 } }
+            jni_local(mut vm, vm.state.heap.alloc_class_obj(heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), object)))
+        }
+        32u64 => { // IsInstanceOf: null is an instance of every class
+            let handle = jni_class(vm, a2)?
+            jni_flag(object == 0u32 || instance_of(mut vm, object, handle)?)
+        }
+        163u64 => { // NewString(units, length)
+            let units: Vec<u16> = []
+            for i in 0u64..(a2 & 0xffffffffu64) { units.push(AotBridgeC.mem_peek(a1 + i * 2u64, 2u32).to_u16()) }
+            vm.state.heap.alloc_string(units_text(units.view_of())).to_u64()
+        }
+        164u64 => jni_units(vm, object)?.len()
+        165u64 | 224u64 => { // GetStringChars, GetStringCritical
+            let units = jni_units(vm, object)?
+            jni_lend(jni_unit_bytes(units.view_of()).view_of(), 2u64, a2)
+        }
+        166u64 | 170u64 | 225u64 => {
+            AotBridgeC.mem_free(a2)
+            0u64
+        }
+        167u64 => if a1 == 0u64 { 0u64 } else { vm.state.heap.alloc_string(jni_text(a1)).to_u64() }
+        168u64 => jni_utf8(jni_units(vm, object)?.view_of()).len()
+        169u64 => {
+            let units = jni_units(vm, object)?
+            jni_lend(jni_utf8(units.view_of()).view_of(), 1u64, a2)
+        }
+        171u64 => jni_array_length(vm.state.heap, object)?
+        172u64 => { // NewObjectArray(length, class, first value)
+            let class = jni_class(vm, a2)?
+            let refs: Vec<u32> = Vec.filled(a1 & 0xffffffffu64, jni_object(vm.state, a3))
+            jni_local(mut vm, vm.state.heap.alloc_ref_array(array_of(class), move refs))
+        }
+        173u64 | 174u64 => {
+            if object == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let .RefArray { idx } = vm.state.heap.kinds.view_of()[object.to_u64() - 1u64] else { fail .TypeMismatch { detail: "a native used what is not an array of objects as one" } }
+            let at = a2 & 0xffffffffu64
+            let len = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].len()
+            if at >= len { fail .ArrayIndexOutOfBounds { index: std.u32.cast_signed(at.to_u32()), len } }
+            if asked == 173u64 { return jni_local(mut vm, vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()[at]) }
+            let value = jni_object(vm.state, a3)
+            if value != 0u32 {
+                let class = vm.state.heap.array_class_of(object)
+                if !instance_of(mut vm, value, field_desc_to_class_name(class[1u64..class.len()].clone()))? {
+                    return jni_throw(mut vm, mut call, "java/lang/ArrayStoreException", heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), value).replace("/", "."), 0u64)
+                }
+            }
+            vm.state.heap.ref_arrays[idx.to_u64()][at] = value
+            0u64
+        }
+        215u64 => { // RegisterNatives(class, {name, signature, function}[], count)
+            let handle = jni_class(vm, a1)?
+            let cid = vm.ensure_class_loaded(handle)?
+            for i in 0u64..(a3 & 0xffffffffu64) {
+                let name = jni_text(AotBridgeC.mem_peek(a2 + i * 24u64, 8u32))
+                let desc = jni_text(AotBridgeC.mem_peek(a2 + i * 24u64 + 8u64, 8u32))
+                let known = if vm.classes.view_of()[cid.to_u64()].method_map.lookup("$name$desc") is .Some(at) { (vm.classes.view_of()[cid.to_u64()].methods.view_of()[at].access_flags & ACC_NATIVE) != 0u16 } else { false }
+                if !known {
+                    let _set = jni_throw(mut vm, mut call, "java/lang/NoSuchMethodError", "Method $handle.$name$desc not found or not native", 0u64)
+                    return JNI_DONE
+                }
+                vm.state.jni.registered.insert("$cid $name$desc", AotBridgeC.mem_peek(a2 + i * 24u64 + 16u64, 8u32))
+            }
+            0u64
+        }
+        216u64 => {
+            let handle = jni_class(vm, a1)?
+            let cid = vm.ensure_class_loaded(handle)?
+            for key in vm.state.jni.registered.keys().view_of() { if key.starts_with("$cid ") { let _gone = vm.state.jni.registered.remove(key) } }
+            0u64
+        }
+        217u64 => {
+            monitor_enter(mut vm, object.to_u64(), call.sp, call.base)
+            0u64
+        }
+        218u64 => {
+            if !monitor_held(vm.state, object.to_u64()) {
+                let _set = jni_throw(mut vm, mut call, "java/lang/IllegalMonitorStateException", "current thread is not owner", 0u64)
+                return JNI_DONE
+            }
+            monitor_exit(mut vm.state, object.to_u64())?
+            0u64
+        }
+        219u64 => { // GetJavaVM
+            AotBridgeC.mem_poke(a1, 8u32, block + JNI_VM)
+            0u64
+        }
+        220u64 | 221u64 => { // GetStringRegion, GetStringUTFRegion(string, start, length, to)
+            let units = jni_units(vm, object)?
+            let start = a2 & 0xffffffffu64
+            let count = a3 & 0xffffffffu64
+            if start > units.len() || count > units.len() - start {
+                return jni_throw(mut vm, mut call, "java/lang/StringIndexOutOfBoundsException", "Region $start..${start + count} out of bounds for length ${units.len()}", 0u64)
+            }
+            let part = units.view_of()[start..start + count]
+            let bytes = if asked == 220u64 { jni_unit_bytes(part) } else { jni_utf8(part) }
+            if asked == 221u64 { bytes.push(0u8) }
+            AotBridgeC.mem_write(a4, bytes.view_of())
+            0u64
+        }
+        226u64 => { // NewWeakGlobalRef
+            if object == 0u32 { return 0u64 }
+            let at: u64 = vm.state.jni.weak.len()
+            for i in 0u64..vm.state.jni.weak.len() { if vm.state.jni.weak.view_of()[i] == JNI_WEAK_FREE { at = i } }
+            if at == vm.state.jni.weak.len() { vm.state.jni.weak.push(object) } else { vm.state.jni.weak[at] = object }
+            JNI_WEAK | at
+        }
+        227u64 => {
+            if (a1 & JNI_WEAK) != 0u64 { vm.state.jni.weak[a1 & 0xffffffffu64] = JNI_WEAK_FREE }
+            0u64
+        }
+        228u64 => jni_flag(call.pending != 0u32)
+        229u64 => { // NewDirectByteBuffer(address, capacity)
+            let cid = vm.ensure_class_loaded("java/nio/DirectByteBuffer")?
+            // JDK 21 takes a `long` capacity, those before it an `int`.
+            let wide = vm.classes.view_of()[cid.to_u64()].method_map.contains("<init>(JJ)V")
+            let mirror = vm.state.heap.alloc_class_obj("java/nio/DirectByteBuffer")
+            let member = jni_member(mut vm, mirror.to_u64(), "<init>", if wide { "(JJ)V" } else { "(JI)V" }, true, false, mut call)?
+            if member == 0u64 { return 0u64 }
+            jni_construct(mut vm, "java/nio/DirectByteBuffer", member, [jval_long(std.u64.cast_signed(a1)), if wide { jval_long(std.u64.cast_signed(a2)) } else { jval_int(a2.to_i32()) }], mut call)?
+        }
+        230u64 | 231u64 => { // GetDirectBufferAddress, GetDirectBufferCapacity
+            if object == 0u32 || !instance_of(mut vm, object, "sun/nio/ch/DirectBuffer")? { return if asked == 230u64 { 0u64 } else { JNI_DONE } }
+            jni_raw(read_field(vm, object, if asked == 230u64 { "address" } else { "capacity" })?)
+        }
+        232u64 => { // GetObjectRefType: invalid, local, global, weak global
+            if (a1 & JNI_WEAK) != 0u64 { return 3u64 }
+            if object == 0u32 { return 0u64 }
+            if vm.state.heap.gc.pins.contains(object) { 2u64 } else { 1u64 }
+        }
+        233u64 => jni_ask(mut vm, "java/lang/Class", object, "getModule", "()Ljava/lang/Module;", [], mut call)?
+        234u64 => jni_ask(mut vm, "java/lang/Thread", object, "isVirtual", "()Z", [], mut call)?
+        // The invocation interface: DestroyJavaVM, AttachCurrentThread, DetachCurrentThread, GetEnv, the daemon form.
+        238u64 => 0u64
+        239u64 | 242u64 => {
+            AotBridgeC.mem_poke(a1, 8u32, block + JNI_ENV)
+            0u64
+        }
+        240u64 => 0u64
+        241u64 => {
+            // Only the JNI itself is here: no tool interface (0x3...).
+            let known = ((a2 >> 16u64) & 0xffffu64) < 0x100u64
+            AotBridgeC.mem_poke(a1, 8u32, if known { block + JNI_ENV } else { 0u64 })
+            if known { 0u64 } else { 0xfffffffdu64 }
+        }
+        _ => fail .TypeMismatch { detail: "a native called entry $asked, which no JNI has" }
+    }
+}

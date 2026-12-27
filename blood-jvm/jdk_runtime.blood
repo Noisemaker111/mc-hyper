@@ -216,6 +216,12 @@ pub fn try_callback_host_native(
     if owner.starts_with("java/lang/reflect/") && (mname.starts_with("getGeneric") || mname == "getTypeParameters" || mname == "getAllGenericParameterTypes") && !call_args.is_empty() {
         if try_member_generics(mname, call_args[0u64], mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
     }
+    if (owner == "java/lang/System" || owner == "java/lang/Runtime") && (mname == "loadLibrary" || mname == "load") && mdesc == "(Ljava/lang/String;)V" {
+        vm.state.native_calls += 1u64
+        let name = heap_read_string(vm.state.heap, jval_as_ref(call_args[call_args.len() - 1u64])?)?
+        load_library_named(mut vm, name, mname == "load", sp + call_args.len(), next_local_base)?
+        return .Some(.None)
+    }
     if owner == "java/lang/Class" && (mname == "setSigners" || mname == "getSigners") && !call_args.is_empty() {
         let class_ref = jval_as_ref(call_args[0u64])?
         if vm.state.heap.kinds.view_of()[class_ref.to_u64() - 1u64] is .ClassObj { idx } {
