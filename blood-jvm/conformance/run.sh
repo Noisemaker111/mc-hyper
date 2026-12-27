@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Leaves.java, Ciphers.java, Handles.java, Generics.java, Shortcuts.java, Modules.java, Patterns.java, Locks.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
+# Run Files.java, Conf.java, Dispatch.java, Lambdas.java, Threads.java, Annotations.java, Net.java, Stacks.java, Services.java, Arrays.java, Leaves.java, Ciphers.java, Handles.java, Generics.java, Shortcuts.java, Modules.java, Patterns.java, Locks.java, Natives.java and Gc.java on a real JDK and on blood-jvm (real JDK bytecode from its .jmods); the lines must
 # match. Gc.java also runs with the collector forced every 500 safepoints. Every method is compiled on its first call
 # (`BLOOD_JVM_JIT_AFTER=1`), so compiled code runs every case.
 # The cases run side by side, so the suite costs about as long as its slowest one.
@@ -12,6 +12,8 @@ check() { # <class> <label> [run-pack flags]
     class=$1 label=$2 work=$work/$3; shift 3
     mkdir -p "$work/classes" "$work/pack"
     "$jdk/bin/javac" -encoding utf8 -d "$work/classes" "$here/$class.java" || { echo "conformance $label: MISMATCH (javac failed)"; exit 1; }
+    # The library a case brings, as a plugin's jar does.
+    [ ! -f "$here/$class.c" ] || cc -shared -fPIC -O1 -I "$jdk/include" -I "$jdk/include/linux" -o "$work/classes/lib$(echo "$class" | tr A-Z a-z).so" "$here/$class.c" -lpthread || { echo "conformance $label: MISMATCH (cc failed)"; exit 1; }
     rm -f "$work/classes/$class"'$Gone.class' # a class named `Gone` is one the program probes for and lacks
     [ ! -d "$here/$class.resources" ] || cp -r "$here/$class.resources/." "$work/classes/"
     "$jdk/bin/jar" cf "$work/pack/server.jar" -C "$work/classes" .
@@ -38,6 +40,8 @@ run() { # <class> <label> [run-pack flags]: one case in the background, reported
 }
 run Conf Conf
 run Dispatch Dispatch
+run Natives Natives
+run Natives "Natives (collected every 500)" --gc-stress 500
 run Lambdas Lambdas
 run Threads Threads
 run Annotations Annotations

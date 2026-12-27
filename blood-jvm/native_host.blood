@@ -22,22 +22,27 @@ pub service HostLibs default HostLibs.None {
     fn native(mut vm: Vm, class_name: str, name: str, descriptor: str, args: [JvmVal]) -> HostStep fails { JvmError }
     /// The result of the Java call the previous step asked for (`.None` for void, or when it threw).
     fn resume(mut vm: Vm, result: Option<JvmVal>, saved: [u64]) -> HostStep fails { JvmError }
-    /// `System.load` (a path) / `loadLibrary` (a bare name) on the JDK at `java_home`. `.Some(message)` becomes
-    /// `UnsatisfiedLinkError`.
+    /// `System.load` (a path) / `loadLibrary` (a bare name) of a library outside the JDK at `java_home`. `.None`: the
+    /// host has its natives. `.Some`: it does not, and the VM runs the library itself (`jni_bridge.blood`).
     fn load_library(java_home: str, name: str) -> Option<str>
 }
 
-/// @derived JNI: no native libraries beyond the JDK's own
+/// @derived JNI: an embedder with no natives of its own
 pub layer HostLibs.None: HostLibs {
     fn native(mut vm: Vm, class_name: str, name: str, descriptor: str, args: [JvmVal]) -> HostStep fails { JvmError } { .Unhandled }
     fn resume(mut vm: Vm, result: Option<JvmVal>, saved: [u64]) -> HostStep fails { JvmError } { .Unhandled }
-    fn load_library(java_home: str, name: str) -> Option<str> {
-        // The VM implements the JDK libraries' natives itself. It runs no other native code, so a library such
-        // as Netty's epoll transport fails to load, as on a platform it was not built for.
-        let jdk: Vec<str> = ["java", "net", "nio", "zip", "extnet", "management", "management_ext", "verify", "jimage", "prefs", "j2pkcs11", "sunec", "awt", "awt_headless"]
-        if jdk.contains(name.clone()) || (!java_home.is_empty() && name.starts_with(java_home)) { return .None }
-        .Some("blood-jvm runs no native library code: $name")
-    }
+    fn load_library(java_home: str, name: str) -> Option<str> { .Some(name.clone()) }
+}
+
+/// `System.load` with `is_path`, else `System.loadLibrary`: the VM's own, the host's, or the library's own code.
+/// @derived java/lang/ClassLoader.loadLibrary
+pub fn load_library_named(mut vm: Vm, name: str, is_path: bool, sp: u64, base: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let java_home = vm.state.sys_props.lookup("java.home") ?? ""
+    // The JDK's own libraries, whose natives the VM implements.
+    let own: Vec<str> = ["java", "net", "nio", "zip", "extnet", "management", "management_ext", "verify", "jimage", "prefs", "j2pkcs11", "sunec", "awt", "awt_headless"]
+    if own.contains(name.clone()) { return }
+    if (is_path && !java_home.is_empty() && name.starts_with(java_home)) || HostLibs.load_library(java_home, name) is .None { return }
+    if is_path { jni_load(mut vm, name, sp, base)? } else { jni_load_named(mut vm, name, sp, base)? }
 }
 
 /// @derived JNI §2 native method invocation and pending exceptions
