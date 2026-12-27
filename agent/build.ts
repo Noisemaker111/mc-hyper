@@ -1,10 +1,9 @@
 // Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families|client]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
 import { $ } from "bun";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { cpus, homedir, loadavg } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { CACHE, jdk as javaBin, pinnedFile } from "../tools/lib/fetch.ts";
+import { CACHE, download, jdk as javaBin, pinnedFile } from "../tools/lib/fetch.ts";
 
 const root = join(import.meta.dir, "..");
 const agent = import.meta.dir;
@@ -25,19 +24,7 @@ export function jdk(feature: number): string {
   return dirname(dirname(javaBin(feature)));
 }
 
-async function dep(name: string): Promise<string> {
-  const d = DEPS[name];
-  mkdirSync(deps, { recursive: true });
-  const file = join(deps, d.url.split("/").pop()!);
-  if (!existsSync(file)) {
-    const res = await fetch(d.url);
-    if (!res.ok) throw new Error(`${d.url}: HTTP ${res.status}`);
-    await Bun.write(file, await res.arrayBuffer());
-  }
-  const sum = createHash("sha256").update(new Uint8Array(await Bun.file(file).arrayBuffer())).digest("hex");
-  if (sum !== d.sha256) throw new Error(`${file}: sha256 ${sum} != pinned ${d.sha256}; delete it and rebuild`);
-  return file;
-}
+const dep = (name: string) => download(DEPS[name].url, join(deps, DEPS[name].url.split("/").pop()!), DEPS[name]);
 
 function javaFiles(dir: string): string[] {
   const found: string[] = [];
