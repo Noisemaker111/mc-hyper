@@ -8,6 +8,9 @@ namespace jvm
 pub const HOST_CHUNK: i32 = 101i32
 
 const CHUNK_SOURCE: str = "net/minecraft/class_3215"
+/// `ServerChunkCache.getChunk`, and `getChunkFutureMainThread`, which the game's own asks and the program answers.
+const GET_CHUNK: str = "method_12121"
+const CHUNK_FUTURE: str = "method_14134"
 const SERVER_LEVEL: str = "net/minecraft/class_3218"
 const ANY_LEVEL: str = "net/minecraft/class_1937"
 const LEVEL_CHUNK: str = "net/minecraft/class_2818"
@@ -79,7 +82,7 @@ pub fn PackWorld.none() -> PackWorld { PackWorld { levels: [], dimensions: [], c
 /// The level methods the program answers.
 /// @derived net/minecraft/server/level/ServerChunkCache.getChunk
 priv fn world_answers(owner: str, name: str) -> bool {
-    if owner == CHUNK_SOURCE { return name == "method_14134" || name == "method_21730" || name == "method_12123" || name == "method_14128" || name == "method_37114" }
+    if owner == CHUNK_SOURCE { return name == GET_CHUNK || name == CHUNK_FUTURE || name == "method_21730" || name == "method_12123" || name == "method_14128" || name == "method_37114" }
     if owner == SERVER_LEVEL { return name == "method_19282" || name == "method_14175" || name == "method_39425" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" }
     if owner == LEVEL_CHUNK { return name == "method_31724" }
     if owner == TICK_LIST { return name == "method_39363" || name == "method_8674" || name == "method_8677" }
@@ -87,6 +90,26 @@ priv fn world_answers(owner: str, name: str) -> bool {
     if owner == PLAYER_LIST { return name == "method_14577" }
     if owner == GAME_CONNECTION { return name == SEND_PACKET }
     owner == STRUCTURE_STATE && name == "method_46712"
+}
+
+/// Whether a method of the game's is left to its own code, because that comes to the program by itself. `getChunk` does,
+/// and keeps the last chunks it was answered with, unless a mod has put its own in its place (Lithium does): that one goes
+/// to Mojang's chunk loading, whose chunks are not the program's.
+/// @derived net/minecraft/server/level/ServerChunkCache.getChunk
+priv fn asks_program_itself(vm: Vm, c: LoadedClass, i: u64, called: str) -> bool {
+    if called != GET_CHUNK { return false }
+    let code = c.methods[i].bytecode.view_of()
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        if code[pc] >= 0xb6u8 && code[pc] <= 0xb8u8 {
+            let at: u64 = code[pc + 1u64].to_u64() << 8u64 | code[pc + 2u64].to_u64()
+            if c.cp_resolved[at] is .MemberRef { name, descriptor, .. } && layer_method(vm.state, name, descriptor) == CHUNK_FUTURE { return true }
+        }
+        let n = jit_insn_len(code, pc)
+        if n == 0u64 { return false }
+        pc += n
+    }
+    false
 }
 
 /// @derived none
@@ -313,12 +336,11 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
             return .Some(.None)
         }
         let scope = gc_enter(mut vm.state.heap, args)
-        let required = name == "method_14134" && jval_as_int(args[4u64])? != 0i32
+        let required = (name == CHUNK_FUTURE || name == GET_CHUNK) && jval_as_int(args[4u64])? != 0i32
         let made = try mirrored_chunk(mut vm, level, jval_as_int(args[1u64])?, jval_as_int(args[2u64])?, required, sp, base)
         gc_leave(mut vm.state.heap, scope)
         let chunk = made?
-        // `getChunk` is the game's own and keeps the last chunks it was answered with.
-        if name == "method_14134" {
+        if name == CHUNK_FUTURE {
             let result = call_static(mut vm, "net/minecraft/class_9259", "method_57124(Ljava/lang/Object;)Lnet/minecraft/class_9259;", [.Ref { id: chunk }], sp, base)?
             let future = call_static(mut vm, "java/util/concurrent/CompletableFuture", "completedFuture(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;", [.Ref { id: result }], sp, base)?
             return .Some(.Some(.Ref { id: future }))
