@@ -1,5 +1,5 @@
 // Families "entity-tick.goals", ".long-jump", ".block-search", ".target-search" and ".line-of-sight": how a creature's goals are gone through, and what the
-// game's own goals do inside them (bridge/Goals, src/game/.../HyperGoals, HyperPlaces, HyperBlocks, HyperTargets, HyperSight). Each is stock on its own when a mod changed the code it stands in for.
+// game's own goals do inside them (bridge/Goals, src/game/.../HyperGoals, HyperPlaces, HyperBlocks, HyperTargets, HyperRay). Each is stock on its own when a mod changed the code it stands in for.
 package mchyper.patch;
 
 import java.util.*;
@@ -116,8 +116,8 @@ public final class GoalPatch extends FamilyPatch implements Opcodes {
             return "only chunks that may hold the block are looked through; shadow-verified at run time";
         }
         if (name.equals(LIVING)) {
-            answer(c, "hasLineOfSight", "(L" + E + "Entity;)Z", 2, new MethodInsnNode(INVOKESTATIC, E + "HyperSight", "sees", "(L" + LIVING + ";L" + E + "Entity;)I", false));
-            AroundPatch.define(c, "HyperSight", null);
+            answer(c, "hasLineOfSight", "(L" + E + "Entity;)Z", 2, new MethodInsnNode(INVOKESTATIC, E + "HyperRay", "sees", "(L" + LIVING + ";L" + E + "Entity;)I", false));
+            AroundPatch.define(c, "HyperRay", null);
             return "the ray from eye to eye is Blood's; shadow-verified at run time";
         }
         if (name.equals(REMOVE)) { MindPatch.show(c, "blockToRemove"); return "the block made visible"; }

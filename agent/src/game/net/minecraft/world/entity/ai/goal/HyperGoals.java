@@ -195,8 +195,8 @@ final class HyperGoals extends Goals.Watch {
         while (r != null && r.hasNext()) {
             WrappedGoal g = r.next();
             if (g.isRunning()) continue;
-            int f = bits(g.getFlags());
-            if ((f & of.mchyper$off) == 0 && free(g, f) && g.canUse()) take(g, bits(g.getFlags()));
+            // asked for its flags as often as the game asks: a goal may answer that itself
+            if ((bits(g.getFlags()) & of.mchyper$off) == 0 && free(g, bits(g.getFlags())) && g.canUse()) take(g, bits(g.getFlags()));
         }
     }
 

@@ -177,8 +177,10 @@ public class GoalFamily {
     java.io.PrintStream out = System.out;
     Land l = land(a);
     String only = System.getProperty("only", "");
+    if (only.equals("odd")) System.err.println("odd cases: " + Long.toHexString(odd()));
     if (only.isEmpty() || only.equals("goals")) goals(l);
     if (only.isEmpty() || only.equals("sight")) sight(l);
+    if (only.isEmpty() || only.equals("hunt")) hunt(l);
     if (only.isEmpty() || only.equals("jump")) jump(l);
     if (only.isEmpty() || only.equals("eggs")) eggs(l);
     System.setOut(out);
@@ -305,6 +307,7 @@ public class GoalFamily {
       m.stop0();
       digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0] * 7 + l.at[3] + odd * 13));
     }
+    System.err.println("goals: outcome " + Long.toHexString(seen) + ", chunks marked " + Long.toHexString(l.marks) + ", last four " + Arrays.toString(l.at));
     System.err.println("odd cases: " + Long.toHexString(odd));
     System.err.println("goals running, summed over ticks: " + started);
     if (started < MOBS) throw new Error("almost nothing ran");
@@ -312,6 +315,7 @@ public class GoalFamily {
   }
 
   /** A goal that does what mods' goals may: comes and goes as chance has it, and now and then changes the very selector that is going through it. */
+  static StringBuilder TRACE;
   static class Odd extends Goal {
     final GoalSelector in;
     final List<Goal> all;
@@ -319,12 +323,14 @@ public class GoalFamily {
     final int id;
     int deep;
     Odd(GoalSelector in, List<Goal> all, Random r, int id) { this.in = in; this.all = all; this.r = r; this.id = id; setFlags(some()); }
+    @Override public int hashCode() { return id * 0x9E3779B1; } // where the set keeps it, and so what a change under the loop does, is the same each time
     EnumSet<Flag> some() { EnumSet<Flag> s = EnumSet.noneOf(Flag.class); for (Flag f : Flag.values()) if (r.nextInt(3) == 0) s.add(f); return s; }
-    void say(int what) { saw(id * 97L + what); }
+    void say(int what) { saw(id * 97L + what); if (TRACE != null) TRACE.append(id + ":" + what + " "); }
     void meddle(int one) {
       if (r.nextInt(one) != 0) return;
-      say(50);
-      switch (r.nextInt(8)) {
+      int how = r.nextInt(8);
+      say(50 + how);
+      switch (how) {
         case 0 -> { Goal g = r.nextInt(3) == 0 ? new Own(in, all, r, all.size()) : new Odd(in, all, r, all.size()); all.add(g); in.addGoal(r.nextInt(6), g); }
         case 1 -> in.removeGoal(all.get(r.nextInt(all.size())));
         case 2 -> { Goal g = all.get(r.nextInt(all.size())); in.removeAllGoals(x -> x == g); }
@@ -352,20 +358,25 @@ public class GoalFamily {
 
   /** What selectors do in the odd cases no creature of the game's own has; every call each goal gets, in order. */
   static long odd() {
-    long was = seen;
+    long was = seen, said = 1;
     seen = 0;
-    for (int n = 0; n < 400; n++) {
+    for (int n = 0; n < Integer.getInteger("cases", 2000); n++) {
+      if (Integer.getInteger("trace", -1) == n) TRACE = new StringBuilder();
       Random r = new Random(n);
       GoalSelector s = new GoalSelector(() -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
       List<Goal> all = new ArrayList<>();
       for (int i = 0; i < 9; i++) { all.add(n % 5 == 0 && i == 4 ? new Own(s, all, r, i) : new Odd(s, all, r, i)); s.addGoal(r.nextInt(6), all.get(i)); }
       for (int t = 0; t < 60; t++) {
-        try { if (t % 2 == 0) s.tick(); else s.tickRunningGoals(false); } catch (RuntimeException e) { saw(e.getClass().getName().hashCode()); }
+        try { if (t % 2 == 0) s.tick(); else s.tickRunningGoals(false); } catch (RuntimeException e) { saw(e.getClass().getName().hashCode()); if (TRACE != null) TRACE.append(e); }
+        if (TRACE != null) TRACE.append("\n" + t + " ");
         for (WrappedGoal g : s.getAvailableGoals()) saw(g.isRunning() ? g.getPriority() : 9);
         saw(r.nextInt());
       }
+      if (TRACE != null) { System.err.println(TRACE); TRACE = null; }
+      if (Integer.getInteger("trace", -1) == -2) System.err.println(n + " " + Long.toHexString(seen));
+      said = said * 31 + seen;
+      seen = 0;
     }
-    long said = seen;
     seen = was;
     return said;
   }
@@ -408,7 +419,39 @@ public class GoalFamily {
     }
     System.err.println("sight: hidden, seen " + Arrays.toString(found));
     if (found[0] == 0 || found[1] == 0) throw new Error("one answer only");
+    System.err.println("sight: answers " + Long.toHexString(seen) + ", chunks marked " + Long.toHexString(l.marks) + ", last four " + Arrays.toString(l.at));
     m.print("entity-tick.line-of-sight", asks, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
+  }
+
+  /** The golems' search for monsters among everything that lives about them, on its own. */
+  static void hunt(Land l) throws Throwable {
+    Crowd c = crowd(l);
+    MethodHandle find = MethodHandles.lookup().unreflect(MovementFamily.open(net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal.class.getDeclaredMethod("findTarget")));
+    java.lang.reflect.Field target = MovementFamily.open(net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal.class.getDeclaredField("target")), type = MovementFamily.open(net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal.class.getDeclaredField("targetType"));
+    List<net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?>> hunts = new ArrayList<>();
+    for (int i = 0; i < MOBS; i++) if (c.mobs[i].getType() == EntityType.IRON_GOLEM) for (WrappedGoal g : c.targets[i].getAvailableGoals())
+      if (g.getGoal() instanceof net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?> n && type.get(n) == net.minecraft.world.entity.Mob.class) hunts.add(n);
+    Meter m = null;
+    Set<String> digests = new HashSet<>();
+    int times = 400, found = 0;
+    for (int lap = 0; lap < 20; lap++) {
+      if (lap <= 10) m = new Meter();
+      Arrays.fill(l.at, Long.MAX_VALUE);
+      l.marks = seen = found = 0;
+      m.start();
+      for (int t = 0; t < times; t++) for (net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?> n : hunts) {
+        find.invoke(n);
+        Entity e = (Entity) target.get(n);
+        if (e != null) found++;
+        saw(e == null ? 0 : e.getId());
+      }
+      m.stop();
+      for (net.minecraft.world.entity.Mob e : c.mobs) e.getSensing().tick();
+      digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0]));
+    }
+    System.err.println(hunts.size() + " golems hunt, found " + found + " of " + hunts.size() * times);
+    if (found == 0) throw new Error("nobody was found");
+    m.print("entity-tick.target-search", hunts.size() * times, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
   }
 
   static void jump(Land l) throws Throwable {
