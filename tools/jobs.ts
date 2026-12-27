@@ -47,7 +47,7 @@ export const RECIPES: Record<string, Recipe> = {
     quiet: true,
   },
   "agent-ab": {
-    about: "the MC Hyper agent on ATM10 8.7: stock vs -javaagent:build/mc-hyper.jar (native library beside it), Load then Super-Heavy, 3 interleaved repeats each (Stage 3.2)",
+    about: "the MC Hyper agent on ATM10 8.7: stock vs -javaagent:build/mc-hyper.jar (Blood library inside it), Load then Super-Heavy, 3 interleaved repeats each (Stage 3.2)",
     steps: [
       ["tools/agent-build.ts"],
       ["tools/bench.ts", "ab", "--target", "pack:atm10-8.7", "--scenario", "load", "--repeat", "3", "--b-name", "hyper", "--b-agent", "build/mc-hyper.jar"],
