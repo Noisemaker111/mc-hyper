@@ -949,3 +949,83 @@ test "quilt_mod_json_and_jarjar_mixin_discovery" {
     assert(bundle.mixin_configs.len() == 2u64)
     assert(bundle.access_rules.len() == 2u64)
 }
+
+test "modify_constant_answers_instanceof_and_merged_code_keeps_its_variables" {
+    let target = make_empty_class("net/example/Check", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    let text = cp_add_class(mut target.cp, "java/lang/String")?
+    let (hi, lo) = ((text >> 8u16).to_u8(), (text & 0xffu16).to_u8())
+    // static boolean both(Object o) { return o instanceof String & o instanceof String; }
+    add_method_code(mut target, ACC_PUBLIC | ACC_STATIC, "both", "(Ljava/lang/Object;)Z", 2u16, 1u16, [0x2au8, 0xc1u8, hi, lo, 0x2au8, 0xc1u8, hi, lo, 0x7eu8, 0xacu8], [])?
+    let mx = make_empty_class("com/mod/CheckMixin", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "never", "(Ljava/lang/Object;Ljava/lang/Class;)Z", 1u16, 2u16, [0x03u8, 0xacu8], [])?
+    let spec = ModifyConstantSpec {
+        handler_name: "never", handler_desc: "(Ljava/lang/Object;Ljava/lang/Class;)Z", is_static: true, target_methods: ["both(Ljava/lang/Object;)Z"],
+        constants: [ConstantSpec {
+            has_int: false, int_value: 0i32, has_float: false, float_bits: 0u32, has_long: false, long_value: 0i64, has_double: false, double_bits: 0u64,
+            has_string: false, string_value: "", has_class: true, class_desc: "Ljava/lang/String;", null_value: false, ordinal: 1i32,
+        }],
+        local_params: [], require: 1i32, remap: false,
+    }
+    let stats = empty_weave_stats()
+    assert(weave_modify_constant(mx, mut target, spec, 1u64, mut stats)?)
+    assert(stats.modify_constants_woven == 1u64)
+    let .Some(code) = target.methods.view_of()[0u64].code else { assert(false); return }
+    let bc = code.bytecode.view_of()
+    // The first check stays; the second loads its class and asks the handler.
+    assert(bc[1u64] == 0xc1u8 && bc[5u64] == 0x13u8 && bc[6u64] == hi && bc[7u64] == lo && bc[8u64] == 0xb8u8)
+
+    let name_idx = cp_add_utf8(mut mx.cp, "self")?
+    let desc_idx = cp_add_utf8(mut mx.cp, "Lcom/mod/CheckMixin;")?
+    let table: Vec<u8> = []
+    for v in [1u16, 0u16, 1u16, name_idx, desc_idx, 0u16] { emit_u16(mut table, v) }
+    let merged = CodeAttr { max_stack: 0u16, max_locals: 1u16, bytecode: [0xb1u8], exception_table: [], attrs: [RawAttr { name_index: 0u16, name: "LocalVariableTable", data: move table }] }
+    let kept = remap_code_attr(mx, mut target, merged, "com/mod/CheckMixin", "net/example/Check")?
+    let locals = parse_local_variable_table(kept, target.cp.view_of())
+    assert(locals.len() == 1u64 && locals.view_of()[0u64].name == "self" && locals.view_of()[0u64].desc == "Lnet/example/Check;")
+}
+
+/// `enum name { constant }`, its constructor left out: the constant's number is 0 and `$values()` makes the array.
+priv fn make_enum(name: str, constant: str, array_maker: str) -> ClassFile fails { ClassError } {
+    let cf = make_empty_class(name, "java/lang/Enum", ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_ENUM)?
+    add_field(mut cf, ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM, constant, "L$name;")?
+    add_field(mut cf, ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC, "$$VALUES", "[L$name;")?
+    let code: Vec<u8> = [0xbbu8]
+    emit_u16(mut code, cp_add_class(mut cf.cp, name)?)
+    code.push(0x59u8)
+    code.push(0x13u8)
+    emit_u16(mut code, cp_add_string(mut cf.cp, constant)?)
+    code.push(0x03u8)
+    code.push(0xb7u8)
+    emit_u16(mut code, cp_add_methodref(mut cf.cp, name, "<init>", "(Ljava/lang/String;I)V")?)
+    code.push(0xb3u8)
+    emit_u16(mut code, cp_add_fieldref(mut cf.cp, name, constant, "L$name;")?)
+    code.push(0xb8u8)
+    emit_u16(mut code, cp_add_methodref(mut cf.cp, name, array_maker, "()[L$name;")?)
+    code.push(0xb3u8)
+    emit_u16(mut code, cp_add_fieldref(mut cf.cp, name, "$$VALUES", "[L$name;")?)
+    code.push(0xb1u8)
+    add_method_code(mut cf, ACC_STATIC, "<clinit>", "()V", 4u16, 0u16, move code, [])?
+    cf
+}
+
+test "an_enum_mixin_adds_its_constants_after_its_targets" {
+    let target = make_enum("net/example/Kind", "FIRST", "$$values")?
+    let mx = make_enum("com/mod/KindMixin", "ADDED", "values$$m1")?
+    // What the field merge does before.
+    add_field(mut target, ACC_PUBLIC | ACC_STATIC | ACC_ENUM, "ADDED", "Lnet/example/Kind;")?
+    let stats = empty_weave_stats()
+    extend_enum(mx, mut target, mut stats)?
+    assert(stats.missed.is_empty())
+    let .Some(made_at) = find_method_index(target, "blood_mixin$$enum$$0", "()[Lnet/example/Kind;") else { assert(false); return }
+    let .Some(made) = target.methods.view_of()[made_at].code else { assert(false); return }
+    // The added constant is number 1, and its array is handed back instead of stored.
+    let bc = made.bytecode.view_of()
+    assert(bc[7u64] == 0x04u8 && bc[8u64] == 0xb7u8 && bc[11u64] == 0xb3u8 && bc[14u64] == 0xb8u8 && bc[17u64] == 0xb0u8 && bc.len() == 18u64)
+    let .Some(ti) = find_method_index(target, "<clinit>", "()V") else { assert(false); return }
+    let .Some(init) = target.methods.view_of()[ti].code else { assert(false); return }
+    let now = init.bytecode.view_of()
+    // The target's own constant stays number 0; both arrays are joined before the one store.
+    assert(now[7u64] == 0x03u8 && now[14u64] == 0xb8u8 && now[17u64] == 0xb8u8 && now[20u64] == 0xb8u8 && now[23u64] == 0xb3u8 && now[26u64] == 0xb1u8 && now.len() == 27u64)
+    assert(member_at(target, read_be_u16(now, 18u64))?.1 == "blood_mixin$$enum$$0")
+    assert(member_at(target, read_be_u16(now, 21u64))?.1 == "blood_mixin$$joined_values")
+}
