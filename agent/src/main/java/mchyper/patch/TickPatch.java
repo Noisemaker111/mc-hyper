@@ -191,7 +191,7 @@ public final class TickPatch extends FamilyPatch implements Opcodes {
         if (name.equals(STATE)) {
             show(c, "spawnableChunkCount", "mobCategoryCounts", "localMobCapCalculator");
             for (MethodNode m : new ArrayList<MethodNode>(c.methods)) if (m.name.equals("canSpawn") || m.name.equals("afterSpawn")) call(c, m.name, m.desc, m.name.equals("canSpawn") ? "mchyper$may" : "mchyper$spawned");
-            open(Hooks.method(c, "canSpawnForCategory", "(L" + N + "world/entity/MobCategory;L" + L + "ChunkPos;)Z"));
+            Hooks.door(c, Hooks.method(c, "canSpawnForCategory", "(L" + N + "world/entity/MobCategory;L" + L + "ChunkPos;)Z"));
             return "its counts can be read";
         }
         if (name.equals(L + "LocalMobCapCalculator")) { show(c, "playerMobCounts"); return "its counts can be read"; }
@@ -242,7 +242,6 @@ public final class TickPatch extends FamilyPatch implements Opcodes {
         if (n != names.length) throw new Exception("lacks one of " + Arrays.toString(names));
     }
 
-    private static void open(MethodNode m) { m.access = m.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC; }
 
     /** A public way to a private method. */
     private static void call(ClassNode c, String name, String desc, String as) throws Exception {

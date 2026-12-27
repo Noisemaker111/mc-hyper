@@ -57,7 +57,7 @@ public final class LeafPatch extends FamilyPatch implements Opcodes {
                 AroundPatch.define(c, "HyperLeaves", null);
             } else {
                 for (FieldNode f : c.fields) f.access = f.access & ~ACC_PRIVATE | ACC_PUBLIC;
-                for (MethodNode m : c.methods) if (m.name.equals("runUpdates")) m.access = m.access & ~ACC_PRIVATE | ACC_PUBLIC;
+                Hooks.door(c, Hooks.method(c, "runUpdates", "()V"));
                 ahead(Hooks.method(c, "shapeUpdate", SHAPE), R + "HyperUpdates", "shape", "(L" + UPDATER + ";" + SHAPE.substring(1).replace(")V", ")Z"), null, IFEQ, new InsnNode(RETURN), null, null);
                 ahead(Hooks.method(c, "updateNeighborsAtExceptFromFacing", AROUND), R + "HyperUpdates", "around", "(L" + UPDATER + ";" + AROUND.substring(1).replace(")V", ")Z"), null, IFEQ, new InsnNode(RETURN), null, null);
                 AroundPatch.define(c, "HyperUpdates", null);
