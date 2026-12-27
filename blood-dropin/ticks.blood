@@ -3,10 +3,13 @@
 /// one for one, so everything after it draws the same as it would have.
 namespace dropin
 
-/// A chunk's row: x, z, flags, sections, which sections tick (two words), its lowest section, a spare; then a code a section, then a height a column.
-pub const TICK_ROW: u64 = 208
-priv const CODES: u64 = 8
-priv const HEIGHTS: u64 = 72
+/// A chunk's row: x, z, flags, sections, which sections tick (two words), its lowest section, spares to the end of the cache line; then two words a section saying
+/// which 64 cells of it hold one that ticks (all of them while that is not known), a code a section and a height a column. Most picks end at those two words, so
+/// a chunk is walked in a few lines that lie together, where a look at each section's own map was a cache miss a pick.
+pub const TICK_ROW: u64 = 336
+priv const SOME: u64 = 16
+priv const CODES: u64 = 144
+priv const HEIGHTS: u64 = 208
 
 /// Why the walk stopped. TICKS_BUILD wants a section's map; TICKS_CHUNK is a chunk to tick the game's way, whole.
 pub const TICKS_DONE: i64 = 1
@@ -76,13 +79,12 @@ priv fn in_border(d: [f64], x: i64, z: i64) -> bool {
     ax >= d[0] && ax < d[1] && az >= d[2] && az < d[3] && ax + 15.0 >= d[0] && ax + 15.0 < d[1] && az + 15.0 >= d[2] && az + 15.0 < d[3]
 }
 
-/// What is known of one cell: bit 0 it surely conducts redstone, bit 1 it or its fluid ticks at random. 4 when only the game can say, 8 when its map is still to be built.
-priv fn cell(maps: [u64], code: i32, x: u64, y: u64, z: u64) -> u64 {
+/// What is known of one cell, from the half of the map asked for (0 conducts, 64 ticks): 0 no, 1 yes. 4 when only the game can say, 8 when the map is still to be built.
+priv fn cell(maps: [u64], half: u64, code: i32, c: u64) -> u64 {
     if code == 0 { return 8 }
-    if code < 0 { return (0 - code - 1).to_u64() }
-    let c = (y * 16 + z) * 16 + x
-    let at = (code.to_u64() - 1) * 128 + c / 64
-    ((maps[at] >> (c % 64)) & 1) | (((maps[at + 64] >> (c % 64)) & 1) << 1)
+    if code == -5 { return 4 }
+    if code < 0 { return ((0 - code - 1).to_u64() >> (half / 64)) & 1 }
+    (maps[(code.to_u64() - 1) * 128 + half + c / 64] >> (c % 64)) & 1
 }
 
 /// `s`: 0 place in the order, 1 step (5 shuffle first, 0 a new chunk, 1 spawning, 2 its tick starts, 3 weather, 4 its blocks), 2 kind of creature or draw of weather,
@@ -154,7 +156,7 @@ pub fn tick_chunks(rows: [i32], maps: [u64], mut order: [i32], mut s: [i64], d: 
                 if y >= floor + 1 {
                     let at = (y >> 4) - low
                     // mods look at the lowest and highest blocks before the game does
-                    let known: u64 = if y <= floor + 1 || y >= s[15] - 1 || at < 0 || at >= rows[r + 3].to_i64() { 4 } else { cell(maps, rows[r + CODES + at.to_u64()], bx, (y & 15).to_u64(), bz) }
+                    let known: u64 = if y <= floor + 1 || y >= s[15] - 1 || at < 0 || at >= rows[r + 3].to_i64() { 4 } else { cell(maps, 0, rows[r + CODES + at.to_u64()], ((y & 15).to_u64() * 16 + bz) * 16 + bx) }
                     if known & 1 == 0 {
                         seed = before
                         if known == 8 {
@@ -220,19 +222,24 @@ pub fn tick_chunks(rows: [i32], maps: [u64], mut order: [i32], mut s: [i64], d: 
                 sec += left.trailing_zeros()
                 if sec >= sections { break }
             }
-            let code = rows[r + CODES + sec]
-            if code == 0 {
-                s[10] = sec.to_i64()
-                why = TICKS_BUILD
-                break
-            }
+            let some = rows[r + SOME + sec * 2].to_u32().to_u64() | (rows[r + SOME + sec * 2 + 1].to_u32().to_u64() << 32)
             while roll < speed {
+                let before = pick
                 roll += 1
                 pick = (pick * 3 + 1013904223) & 4294967295
+                if (some >> ((((pick >> 18) & 15) << 2) | ((pick >> 12) & 3))) & 1 == 0 { continue }
                 let bx = (pick >> 2) & 15
                 let by = (pick >> 18) & 15
                 let bz = (pick >> 10) & 15
-                if cell(maps, code, bx, by, bz) & 6 != 0 {
+                let known = cell(maps, 64, rows[r + CODES + sec], (by * 16 + bz) * 16 + bx)
+                if known == 8 { // asked for before the pick is made
+                    pick = before
+                    roll -= 1
+                    s[10] = sec.to_i64()
+                    why = TICKS_BUILD
+                    break
+                }
+                if known != 0 {
                     s[7] = x * 16 + bx.to_i64()
                     s[8] = (low + sec.to_i64()) * 16 + by.to_i64()
                     s[9] = z * 16 + bz.to_i64()

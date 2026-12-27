@@ -11,7 +11,7 @@ public final class Ticks {
 
     public static final Around.Part PART = new Around.Part("chunk-tick.walk");
     /** Chunks that tick at once and sections with a map (1 KB each); past the first the game ticks its chunks itself, past the second it is asked for each pick. */
-    public static final int ROWS = 8192, ROW = 208, CODES = 8, HEIGHTS = 72, SECTIONS = 64, MAPS = 24576, WORDS = 128;
+    public static final int ROWS = 8192, ROW = 336, SOME = 16, CODES = 144, HEIGHTS = 208, SECTIONS = 64, MAPS = 24576, WORDS = 128;
     /** A code of a section without room for a map: ask the game. */
     public static final int ASK = -5;
     /** Goes up whenever which chunks tick could have changed. */
@@ -56,6 +56,7 @@ public final class Ticks {
         if (Room.rows == 0) return -1;
         int r = Room.freeRows[--Room.rows];
         Room.owner[r] = level;
+        for (int i = 0; i < SECTIONS; i++) code(r, i, 0); // nothing is known of it yet
         return r;
     }
 
@@ -69,15 +70,34 @@ public final class Ticks {
     private static void drop(int row, int section) {
         int c = get(row, CODES + section);
         if (c > 0) Room.freeMaps[Room.maps++] = c;
-        set(row, CODES + section, 0);
+        code(row, section, 0);
+    }
+
+    /** A section's code, and with it which 64 cells of it may hold one that ticks; for one with a map {@link #summed} says that once the map is filled. */
+    public static void code(int row, int section, int code) {
+        set(row, CODES + section, code);
+        some(row, section, code < 0 && (-code - 1 & 6) == 0 ? 0 : -1L);
+    }
+
+    private static void some(int row, int section, long bits) {
+        set(row, SOME + section * 2, (int) bits);
+        set(row, SOME + section * 2 + 1, (int) (bits >>> 32));
+    }
+
+    /** A section's map is filled. */
+    public static void summed(int row, int section) {
+        int w = (get(row, CODES + section) - 1) * WORDS + 64;
+        long bits = 0;
+        for (int i = 0; i < 64; i++) if (Room.M.get(w + i) != 0) bits |= 1L << i;
+        some(row, section, bits);
     }
 
     /** Room for a section's map: its address, or 0 with the section left to the game. */
     public static long map(int row, int section) {
         drop(row, section);
-        if (Room.maps == 0) { set(row, CODES + section, ASK); return 0; }
+        if (Room.maps == 0) { code(row, section, ASK); return 0; }
         int c = Room.freeMaps[--Room.maps];
-        set(row, CODES + section, c);
+        code(row, section, c);
         return Room.MA + (c - 1L) * WORDS * 8;
     }
 
@@ -89,11 +109,16 @@ public final class Ticks {
         int row = at - 1 >> 6, section = at - 1 & 63, code = get(row, CODES + section);
         if (code == 0 || code == ASK) return;
         int k = kinds.of(state);
-        if (code < 0) { if (-code - 1 != k) set(row, CODES + section, 0); return; }
+        if (code < 0) { if (-code - 1 != k) code(row, section, 0); return; }
         int w = (code - 1) * WORDS + (cell >> 6);
         long bit = 1L << cell, a = Room.M.get(w), b = Room.M.get(w + 64);
         Room.M.put(w, (k & 1) != 0 ? a | bit : a & ~bit);
-        Room.M.put(w + 64, (k & 2) != 0 ? b | bit : b & ~bit);
+        long now = (k & 2) != 0 ? b | bit : b & ~bit;
+        if (now == b) return;
+        Room.M.put(w + 64, now);
+        if (b != 0 && now != 0) return;
+        int word = SOME + section * 2 + (cell >> 11), part = 1 << (cell >> 6), was = get(row, word);
+        set(row, word, now != 0 ? was | part : was & ~part);
     }
 
     /** The container was given new contents. */

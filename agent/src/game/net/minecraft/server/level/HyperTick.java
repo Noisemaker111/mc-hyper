@@ -98,7 +98,7 @@ public final class HyperTick {
         BitStorage raw = c.mchyper$storage();
         Palette<BlockState> palette = c.mchyper$palette();
         int bits = raw.getBits();
-        if (bits == 0) { Ticks.set(row, Ticks.CODES + section, -1 - Ticks.kinds.of(palette.valueFor(0))); return; }
+        if (bits == 0) { Ticks.code(row, section, -1 - Ticks.kinds.of(palette.valueFor(0))); return; }
         long to = Ticks.map(row, section);
         if (to == 0) return;
         if (bits <= 8) {
@@ -107,11 +107,12 @@ public final class HyperTick {
             long[] longs = raw.getRaw();
             Fill.LONGS.clear();
             Fill.LONGS.put(longs);
-            if (TickNative.map(Fill.R, longs.length, bits, Fill.K, 256, to, Ticks.WORDS) != 0) return;
+            if (TickNative.map(Fill.R, longs.length, bits, Fill.K, 256, to, Ticks.WORDS) != 0) { Ticks.summed(row, section); return; }
         }
         int code = Ticks.get(row, Ticks.CODES + section);
         for (int i = 0; i < 4096; i++) Ticks.stored(row * 64 + section + 1, i, palette.valueFor(raw.get(i)));
         if (Ticks.get(row, Ticks.CODES + section) != code) throw new IllegalStateException("a map moved while it was filled");
+        Ticks.summed(row, section);
     }
 
     // ---- the tick ----
