@@ -30,14 +30,17 @@ jobs:
         with:
           path: |
             ~/.cache/mc-hyper/truth/files
+            ~/.cache/mc-hyper/truth/folders
             ~/.mmt
-          key: door-two-files-${{ matrix.round || 'score' }}-${{ hashFiles('truth-pack/server/stacks.json') }}
+          key: door-two-files-${{ hashFiles('truth-pack/server/stacks.json') }}
       - name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: The packs, one after another
+        run: bun door-two/start.ts --fetch
       - name: Play the recordings
         env:
           ROUND: ${{ matrix.round }}
@@ -46,3 +49,6 @@ jobs:
           bun truth-pack/server/score.ts --door-two $ROUND 2>&1 | tee "$RUNNER_TEMP/score.txt"
           { echo '```'; tail -n 12 "$RUNNER_TEMP/score.txt" | cut -c1-400; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           ! grep -E 'did not get through it in time|the server stopped \(' "$RUNNER_TEMP/score.txt"
+      - name: The whole log of a pack that stops
+        if: failure() && matrix.round != ''
+        run: bun door-two/start.ts ${{ matrix.round }}-1.21.1
