@@ -3,7 +3,8 @@
 /// @derived net/minecraft/world/effect/MobEffectInstance.tick
 namespace mc_proto
 
-/// One effect on a player; `id` is the `minecraft:mob_effect` registry index.
+/// One effect on a player; `id` is the `minecraft:mob_effect` registry index. `ticks` of -1 never run out. A beacon's
+/// effects are ambient, a food's may show no particles and no icon.
 ///
 /// @derived net/minecraft/world/effect/MobEffectInstance
 @derive(Copy, Eq, Show)
@@ -11,6 +12,21 @@ pub struct ActiveEffect {
     pub id: i32
     pub amplifier: i32
     pub ticks: i32
+    /// Given by a beacon or a conduit: its particles are faint, and they do not count against the body's ambience.
+    pub ambient: bool = false
+    /// Whether its particles show.
+    pub visible: bool = true
+    /// Whether the client lists it.
+    pub icon: bool = true
+}
+
+/// One particle of a body's swirl: the effect it comes from, and whether that is ambient.
+///
+/// @derived net/minecraft/world/effect/MobEffect.createParticleOptions
+@derive(Copy, Eq, Show)
+pub struct Swirl {
+    pub id: i32
+    pub ambient: bool
 }
 
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
@@ -105,15 +121,65 @@ pub fn effect_level(conn: ConnState, id: i32) -> i32 {
     0
 }
 
+/// The flags byte of an effect packet: ambient 1, visible 2, icon 4, and 8 when it fades in.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket.<init>
+pub fn effect_flags(e: ActiveEffect, fades_in: bool) -> u8 {
+    (if e.ambient { 1u8 } else { 0u8 }) | (if e.visible { 2u8 } else { 0u8 }) | (if e.icon { 4u8 } else { 0u8 }) | (if fades_in { 8u8 } else { 0u8 })
+}
+
 /// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket.write
-priv fn effect_packet(entity_id: i32, e: ActiveEffect, fades_in: bool) -> Vec<u8> {
+pub fn effect_packet(entity_id: i32, e: ActiveEffect, fades_in: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
     write_varint(mut out, entity_id)
     write_varint(mut out, e.id)
     write_varint(mut out, e.amplifier)
     write_varint(mut out, e.ticks)
-    out.push_byte(if fades_in { 14u8 } else { 6u8 }) // particles and icon, and whether it is new
+    out.push_byte(effect_flags(e, fades_in))
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// The effect an update packet carries, and the entity it is for; `None` when it is cut short.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket.<init>
+pub fn read_effect_packet(payload: [u8]) -> Option<(i32, ActiveEffect)> {
+    let .Ok((entity, p1)) = try read_varint(payload, 0u64) else { return .None }
+    let .Ok((id, p2)) = try read_varint(payload, p1) else { return .None }
+    let .Ok((amplifier, p3)) = try read_varint(payload, p2) else { return .None }
+    let .Ok((ticks, p4)) = try read_varint(payload, p3) else { return .None }
+    if p4 >= payload.len() { return .None }
+    let flags: u8 = payload[p4]
+    .Some((entity, ActiveEffect { id, amplifier, ticks, ambient: (flags & 1u8) != 0u8, visible: (flags & 2u8) != 0u8, icon: (flags & 4u8) != 0u8 }))
+}
+
+/// The entity and the effect a removal packet names.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundRemoveMobEffectPacket.<init>
+pub fn read_effect_removal(payload: [u8]) -> Option<(i32, i32)> {
+    let .Ok((entity, p1)) = try read_varint(payload, 0u64) else { return .None }
+    let .Ok((id, _p2)) = try read_varint(payload, p1) else { return .None }
+    .Some((entity, id))
+}
+
+/// The particles of the effects that show any, as the body's swirl has them. Instant effects do their work at once and leave none.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.updateSynchronizedMobEffectParticles
+pub fn visible_swirls(effects: [ActiveEffect]) -> Vec<Swirl> {
+    let out: Vec<Swirl> = []
+    for e in effects {
+        if e.visible && e.id != EFFECT_HEAL && e.id != EFFECT_HARM { out.push(Swirl { id: e.id, ambient: e.ambient }) }
+    }
+    out
+}
+
+/// Whether no effect of these shows particles that are not ambient: the body's ambience, entity data 11.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.areAllEffectsAmbient
+pub fn all_ambient(effects: [ActiveEffect]) -> bool {
+    for e in effects {
+        if e.id != EFFECT_HEAL && e.id != EFFECT_HARM && e.visible && !e.ambient { return false }
+    }
+    true
 }
 
 /// Every effect the player carries, sent as they join.
@@ -160,8 +226,35 @@ pub fn carry_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
     send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
 }
 
+/// An effect the mods' own code left on the player's double, held as it left it: the layer wrote the packet, which goes on to
+/// the client unchanged.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.onEffectAdded
+pub fn take_effect(mut conn: ConnState, e: ActiveEffect) {
+    for i in 0u64..conn.effects.len() {
+        if conn.effects[i].id == e.id {
+            conn.effects[i] = e
+            return
+        }
+    }
+    conn.effects.push(e)
+}
+
+/// An effect the mods' own code took off the player's double, held so; the client is told by the layer's packet.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.onEffectRemoved
+pub fn forget_effect(mut conn: ConnState, id: i32) {
+    for i in 0u64..conn.effects.len() {
+        if conn.effects[i].id != id { continue }
+        let last: u64 = conn.effects.len() - 1u64
+        conn.effects[i] = conn.effects[last]
+        let _popped = try conn.effects.pop()
+        return
+    }
+}
+
 /// @derived net/minecraft/world/entity/LivingEntity.heal
-fn heal_player(mut conn: ConnState, amount: f32) {
+pub fn heal_player(mut conn: ConnState, amount: f32) {
     if conn.is_dead || conn.health >= 20.0f32 { return }
     conn.health = if conn.health + amount > 20.0f32 { 20.0f32 } else { conn.health + amount }
     let hp = encode_set_health(conn.health, conn.food, conn.saturation)
@@ -178,9 +271,7 @@ fn remove_effect(mut conn: ConnState, id: i32) {
         write_varint(mut out, conn.entity_id)
         write_varint(mut out, id)
         send_packet(mut conn, S2C_REMOVE_MOB_EFFECT, out.view_of())
-        let last: u64 = conn.effects.len() - 1u64
-        conn.effects[i] = conn.effects[last]
-        let _popped = try conn.effects.pop()
+        forget_effect(mut conn, id)
         return
     }
 }
@@ -232,6 +323,8 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
             if e.id == EFFECT_HARM { let _ = apply_damage_to_player(mut slots, si, (6 << shift).to_f32(), DAMAGE_TYPE_MAGIC, 0, "was killed by magic") }
             if e.id == EFFECT_HUNGER { add_exhaustion(mut slots[si].conn, 0.005f32 * (e.amplifier + 1).to_f32()) }
             if i >= slots[si].conn.effects.len() { continue }
+            // An infinite effect never runs down.
+            if e.ticks < 0 { continue }
             slots[si].conn.effects[i].ticks -= 1
             if slots[si].conn.effects[i].ticks <= 0 {
                 let out = std.bytes.Bytes.with_capacity(8u64)
@@ -262,7 +355,11 @@ pub fn read_effects(data: anvil.NbtCompound, mut out: Vec<ActiveEffect>) {
     for t in list.items.view_of() {
         let .Compound { compound: c } = t else { continue }
         if effect_by_name(pd_str(c, "id")) is .Some(id) {
-            out.push(ActiveEffect { id, amplifier: (pd_int(c, "amplifier") ?? 0i64).to_i32(), ticks: (pd_int(c, "duration") ?? 0i64).to_i32() })
+            let visible: bool = (pd_int(c, "show_particles") ?? 1i64) != 0i64
+            // A file without an icon flag shows it as it shows the particles.
+            let icon: bool = (pd_int(c, "show_icon") ?? (if visible { 1i64 } else { 0i64 })) != 0i64
+            let ambient: bool = (pd_int(c, "ambient") ?? 0i64) != 0i64
+            out.push(ActiveEffect { id, amplifier: (pd_int(c, "amplifier") ?? 0i64).to_i32(), ticks: (pd_int(c, "duration") ?? 0i64).to_i32(), ambient, visible, icon })
         }
     }
 }
@@ -271,13 +368,15 @@ pub fn read_effects(data: anvil.NbtCompound, mut out: Vec<ActiveEffect>) {
 pub fn effects_tag(effects: [ActiveEffect]) -> anvil.NbtTag {
     let items: Vec<anvil.NbtTag> = []
     for e in effects {
+        // A mod's own effect has no name here to be saved under.
+        if effect_name(e.id).is_empty() { continue }
         let c = anvil.NbtCompound.with_capacity(6u64)
         c.push("id", anvil.NbtTag.String { v: effect_name(e.id) })
         c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() })
         c.push("duration", anvil.NbtTag.Int { v: e.ticks })
-        c.push("ambient", anvil.NbtTag.Byte { v: 0i8 })
-        c.push("show_particles", anvil.NbtTag.Byte { v: 1i8 })
-        c.push("show_icon", anvil.NbtTag.Byte { v: 1i8 })
+        c.push("ambient", anvil.NbtTag.Byte { v: if e.ambient { 1i8 } else { 0i8 } })
+        c.push("show_particles", anvil.NbtTag.Byte { v: if e.visible { 1i8 } else { 0i8 } })
+        c.push("show_icon", anvil.NbtTag.Byte { v: if e.icon { 1i8 } else { 0i8 } })
         items.push(anvil.NbtTag.Compound { compound: move c })
     }
     anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) }
