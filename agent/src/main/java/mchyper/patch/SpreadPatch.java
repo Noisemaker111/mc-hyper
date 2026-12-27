@@ -35,10 +35,11 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
             }
             if (!name.equals(FLOWING)) { Spreads.PART.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
             ClassNode c = Hooks.node(in);
-            MethodNode m = Hooks.method(c, "getSpread", SPREAD), hold = Hooks.method(c, "canHoldFluid", "(" + GET + POS + STATE + FLUID + ")Z");
-            hold.access = hold.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
+            MethodNode m = Hooks.method(c, "getSpread", SPREAD);
+            Set<String> asked = new HashSet<String>(Arrays.asList("canHoldFluid", "canPassThrough"));
+            for (MethodNode o : c.methods) if (asked.contains(o.name)) o.access = o.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
             for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) // a call to a private method that is one no more
-                if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).name.equals("canHoldFluid")) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
+                if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).owner.equals(FLOWING) && asked.contains(((MethodInsnNode) i).name)) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
             c.methods.add(AroundPatch.copy(m, "mchyper$spread"));
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
