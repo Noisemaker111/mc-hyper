@@ -1,10 +1,9 @@
 // Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families|client]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
 import { $ } from "bun";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, homedir, loadavg } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { jdk as javaBin } from "../tools/lib/fetch.ts";
+import { CACHE, download, jdk as javaBin, pinnedFile } from "../tools/lib/fetch.ts";
 
 const root = join(import.meta.dir, "..");
 const agent = import.meta.dir;
@@ -25,19 +24,7 @@ export function jdk(feature: number): string {
   return dirname(dirname(javaBin(feature)));
 }
 
-async function dep(name: string): Promise<string> {
-  const d = DEPS[name];
-  mkdirSync(deps, { recursive: true });
-  const file = join(deps, d.url.split("/").pop()!);
-  if (!existsSync(file)) {
-    const res = await fetch(d.url);
-    if (!res.ok) throw new Error(`${d.url}: HTTP ${res.status}`);
-    await Bun.write(file, await res.arrayBuffer());
-  }
-  const sum = createHash("sha256").update(new Uint8Array(await Bun.file(file).arrayBuffer())).digest("hex");
-  if (sum !== d.sha256) throw new Error(`${file}: sha256 ${sum} != pinned ${d.sha256}; delete it and rebuild`);
-  return file;
-}
+const dep = (name: string) => download(DEPS[name].url, join(deps, DEPS[name].url.split("/").pop()!), DEPS[name]);
 
 function javaFiles(dir: string): string[] {
   const found: string[] = [];
@@ -54,24 +41,26 @@ function fresh(dir: string) {
   mkdirSync(dir, { recursive: true });
 }
 
+const WINDOWS_LIBS = ["msvcrt", "vcruntime", "ucrt", "oldnames", "legacy_stdio_definitions", "legacy_stdio_wide_specifiers", "kernel32", "bcrypt", "ws2_32", "synchronization"];
 /**
- * The folder of import libraries lld-link needs to make a Windows DLL on Linux: Microsoft's C runtime from the cargo-xwin cache,
- * and Windows' own system libraries from that cache or mingw-w64. On Windows itself the MSVC environment already provides LIB.
+ * The folder of import libraries lld-link needs to make a Windows DLL on Linux: Microsoft's C runtime and Windows' own, fetched
+ * from Microsoft by xwin once a machine (a minute; 10 MB of its 1.7 GB is kept). On Windows itself the MSVC environment provides LIB.
  */
-function windowsLibs(): string {
-  const sdk = join(homedir(), ".cache", "cargo-xwin", "xwin");
-  const ms = ["crt/lib/x86_64", "sdk/lib/um/x86_64", "sdk/lib/ucrt/x86_64", "unpack/ucrt.msi/lib/ucrt/x64", "unpack/Win11SDK_10.0.26100_store_libs.msi/lib/um/x64"].map((d) => join(sdk, d));
-  const dir = join(out, "winlib");
-  fresh(dir);
-  const missing: string[] = [];
-  const add = (name: string, extra: string[] = []) => {
-    const found = [...ms.map((d) => join(d, `${name}.lib`)), ...extra].find((p) => existsSync(p));
-    if (found) symlinkSync(found, join(dir, `${name}.lib`));
-    else missing.push(`${name}.lib`);
-  };
-  for (const n of ["msvcrt", "vcruntime", "ucrt", "oldnames", "legacy_stdio_definitions", "legacy_stdio_wide_specifiers"]) add(n);
-  for (const n of ["kernel32", "bcrypt", "ws2_32", "synchronization"]) add(n, [`/usr/x86_64-w64-mingw32/lib/lib${n}.a`]);
-  if (missing.length) throw new Error(`cannot build the Windows library, missing ${missing.join(", ")}. Get Microsoft's with \`cargo-xwin cache xwin --xwin-arch x86_64\` and Windows' with the mingw-w64 package.`);
+async function windowsLibs(): Promise<string> {
+  const dir = join(CACHE, "windows-libs");
+  if (existsSync(dir)) return dir;
+  const work = `${dir}.part-${process.pid}`, kept = join(work, "kept");
+  fresh(kept);
+  try {
+    console.error("[fetch] Windows import libraries, once for this machine");
+    await $`tar -xzf ${await pinnedFile("xwin-0.10.0-x86_64-linux.tar.gz")} -C ${work} --strip-components=1`;
+    await $`./xwin --accept-license --arch x86_64 --cache-dir cache splat --output sdk`.cwd(work).quiet();
+    for (const from of ["crt/lib/x86_64", "sdk/lib/um/x86_64", "sdk/lib/ucrt/x86_64"].map((d) => join(work, "sdk", d)))
+      for (const f of readdirSync(from)) { const n = WINDOWS_LIBS.find((l) => f.toLowerCase() === `${l}.lib`); if (n) copyFileSync(join(from, f), join(kept, `${n}.lib`)); }
+    const missing = WINDOWS_LIBS.filter((n) => !existsSync(join(kept, `${n}.lib`)));
+    if (missing.length) throw new Error(`xwin brought no ${missing.join(", ")}`);
+    if (!existsSync(dir)) renameSync(kept, dir);
+  } finally { rmSync(work, { recursive: true, force: true }); }
   return dir;
 }
 
@@ -80,7 +69,7 @@ async function engine(): Promise<{ linux: string; windows: string }> {
   const linux = join(out, "libmchyper.so"), windows = join(out, "mchyper.dll");
   const blood = Bun.which("blood") ?? join(homedir(), ".blood", "bin", "blood");
   const onWindows = process.platform === "win32";
-  const env = onWindows ? process.env : { ...process.env, LIB: windowsLibs() };
+  const env = onWindows ? process.env : { ...process.env, LIB: await windowsLibs() };
   const src = join(root, "blood-dropin");
   await $`${blood} pkg fetch`.cwd(root).quiet(); // the disk cleaner may have taken the shared package cache
   await Promise.all([
