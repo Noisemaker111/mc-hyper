@@ -1,4 +1,4 @@
-// Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families|client|tune]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
+// Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test|bench|families|client]` → build/mc-hyper.jar, the one-file drop-in (loader entry points around the engine jar, which holds the agent, shaded ASM and the Blood library).
 import { $ } from "bun";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, homedir, loadavg } from "node:os";
@@ -64,11 +64,8 @@ async function windowsLibs(): Promise<string> {
   return dir;
 }
 
-/** Which way every branch of the Blood engine goes in the game's own benches: the build lays its code out by it. Made by `tune`; a function changed since is built without. */
-const TUNED = join(root, "blood-dropin", "engine.profdata");
-
-/** The Blood engine library (blood-dropin/) for x86-64-v3 Linux and Windows. Both go inside the jar, so the drop-in is one file. `counting`: a Linux library that counts its branches into that folder. */
-async function engine(counting?: string): Promise<{ linux: string; windows: string }> {
+/** The Blood engine library (blood-dropin/) for x86-64-v3 Linux and Windows. Both go inside the jar, so the drop-in is one file. */
+async function engine(): Promise<{ linux: string; windows: string }> {
   const linux = join(out, "libmchyper.so"), windows = join(out, "mchyper.dll");
   const blood = Bun.which("blood") ?? join(homedir(), ".blood", "bin", "blood");
   const onWindows = process.platform === "win32";
@@ -76,13 +73,13 @@ async function engine(counting?: string): Promise<{ linux: string; windows: stri
   const src = join(root, "blood-dropin");
   await $`${blood} pkg fetch`.cwd(root).quiet(); // the disk cleaner may have taken the shared package cache
   await Promise.all([
-    $`${blood} --db ${join(root, ".runs", "dropin-db")} build dropin --release --emit cdylib --pgo ${counting ? `generate=${counting}` : `use=${TUNED}`} -o ${linux}`.cwd(src),
-    $`${blood} --db ${join(root, ".runs", "dropin-win-db")} build dropin --release --emit cdylib ${counting ? [] : ["--pgo", `use=${TUNED}`]} --target x86_64-pc-windows-msvc -o ${windows}`.env(env).cwd(src),
+    $`${blood} --db ${join(root, ".runs", "dropin-db")} build dropin --release --emit cdylib -o ${linux}`.cwd(src),
+    $`${blood} --db ${join(root, ".runs", "dropin-win-db")} build dropin --release --emit cdylib --target x86_64-pc-windows-msvc -o ${windows}`.env(env).cwd(src),
   ]);
   return { linux, windows };
 }
 
-async function build(counting?: string): Promise<string> {
+async function build(): Promise<string> {
   mkdirSync(out, { recursive: true });
   const asm = await dep("asm"), tree = await dep("asm-tree"), commons = await dep("asm-commons");
   const javac = join(jdk(17), "bin", "javac"), java = join(jdk(17), "bin", "java");
@@ -95,7 +92,7 @@ async function build(counting?: string): Promise<string> {
   await $`${javac} --release 9 -encoding UTF-8 -nowarn -d ${classes} -cp ${classes}:${asm}:${tree} ${javaFiles(join(agent, "src", "java9"))}`;
   await $`${javac} -encoding UTF-8 -d ${tools} -cp ${asm}:${commons} ${join(agent, "tools", "Pack.java")}`;
   const jar = join(out, "mc-hyper-engine.jar");
-  const lib = await engine(counting);
+  const lib = await engine();
   // Classes that must live in the game's own packages: compiled against stubs, packed as data, defined beside the game's by bridge/Wire.
   const resources = join(out, "agent-resources"), gameStubs = join(out, "game-stubs"), game = join(out, "game-classes");
   for (const d of [resources, gameStubs, game]) fresh(d);
@@ -133,17 +130,6 @@ async function dropin(engineJar: string): Promise<string> {
   return jar;
 }
 
-/** Writes TUNED: every server family's bench once over a library that counts, then the counts in one file. Needs LLVM 19's profile runtime and tools (Debian: libclang-rt-19-dev, llvm-19). */
-async function tune(libraries: string, region: string) {
-  const counts = join(out, "tune");
-  fresh(counts);
-  await build(counts);
-  await bench(libraries, region, [], true);
-  // --sparse leaves out what never ran: the client's kernels are not cold, only not in these benches
-  await $`llvm-profdata-19 merge --sparse -o ${TUNED} ${readdirSync(counts).map((f) => join(counts, f))}`;
-  console.log(`wrote ${relative(root, TUNED)} (${statSync(TUNED).size} bytes)`);
-}
-
 async function test(jar: string) {
   const tests = join(out, "agent-test-classes");
   fresh(tests);
@@ -174,7 +160,7 @@ async function test(jar: string) {
 }
 
 /** Times the Blood kernels against the real game's own classes. LIBRARIES is an installed NeoForge server's libraries folder, REGION a saved .mca. */
-async function bench(libraries: string, region: string, only?: string[], counting = false) {
+async function bench(libraries: string, region: string, only?: string[]) {
   const jars = [...new Bun.Glob("**/*.jar").scanSync({ cwd: libraries, absolute: true, followSymlinks: true })];
   const game = jars.find((j) => /-srg\.jar$/.test(j));
   if (!game) throw new Error(`no server-*-srg.jar under ${libraries}`);
@@ -188,13 +174,8 @@ async function bench(libraries: string, region: string, only?: string[], countin
     const base = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
     // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
     const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-<<<<<<< HEAD
-    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily"];
-    return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only, counting);
-=======
-    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "SaveFamily", "PathFamily", "TickFamily", "BrainFamily"];
+    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "SaveFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily"];
     return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only);
->>>>>>> 8e8c54cdc5489bac03f2a8e33920860e275b9c8b
   }
   const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (each pair is interleaved: compare ratios, not times)`);
@@ -232,7 +213,7 @@ async function client(folder: string, region: string, only: string[]) {
  * code on fixed real inputs and prints `RESULT <family.part> <units> <CPU ns per unit> <wall ns per unit> <digest of everything the game would see> <heap bytes per unit>`.
  * Exits 1 when a digest differs or a patched family is not faster.
  */
-async function families(java: string, classpath: (name: string) => string, benches: string, libraries: string, region: string, only: string[], counting = false) {
+async function families(java: string, classpath: (name: string) => string, benches: string, libraries: string, region: string, only: string[]) {
   const names = readdirSync(benches).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
     .filter((n) => (!only.length || only.includes(n)) && classpath(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);
@@ -243,7 +224,7 @@ async function families(java: string, classpath: (name: string) => string, bench
   const queue = [...names];
   const work = async (name: string) => {
     const got = new Map<string, { units: number; stock: number; dropin: number; wall: { stock: number; dropin: number }; alloc: { stock: number; dropin: number }; digests: Set<string> }>();
-    for (let round = 0; round < (counting ? 1 : 2); round++) for (const side of counting ? ["dropin"] as const : ["stock", "dropin"] as const) {
+    for (let round = 0; round < 2; round++) for (const side of ["stock", "dropin"] as const) {
       const agentArg = side === "dropin" ? [`-javaagent:${join(out, "mc-hyper.jar")}=out=${join(out, "bench-out", name)}`] : [];
       const r = await $`${java} -Xmx3G ${agentArg} -cp ${classpath(name)} ${name} ${resolve(libraries)} ${resolve(region)}`.cwd(out).quiet().nothrow();
       const rows = [...r.stdout.toString().matchAll(/^RESULT (\S+) (\d+) (\d+) (\d+) (\S+) (\d+)$/gm)];
@@ -258,7 +239,6 @@ async function families(java: string, classpath: (name: string) => string, bench
         got.set(id, g);
       }
     }
-    if (counting) { console.log(`counted ${[...got.keys()].join(", ")}`); return; }
     for (const [id, g] of got) {
       const same = g.digests.size === 1, faster = g.dropin < g.stock;
       if (!same || !faster) bad++;
@@ -270,9 +250,8 @@ async function families(java: string, classpath: (name: string) => string, bench
 }
 
 const cmd = process.argv[2] ?? "build";
-if (!["build", "test", "bench", "families", "client", "tune"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION | families LIBRARIES REGION [NAME...] | client CLIENT REGION [NAME...] | tune LIBRARIES REGION`);
-if ((cmd === "bench" || cmd === "families" || cmd === "tune") && process.argv.length < 5) throw new Error(cmd + " needs LIBRARIES (an installed server's libraries folder) and REGION (a .mca file)");
-if (cmd === "tune") await tune(process.argv[3], process.argv[4]);
+if (!["build", "test", "bench", "families", "client"].includes(cmd)) throw new Error(`unknown command ${cmd}: build | test | bench LIBRARIES REGION | families LIBRARIES REGION [NAME...] | client CLIENT REGION [NAME...]`);
+if ((cmd === "bench" || cmd === "families") && process.argv.length < 5) throw new Error(cmd + " needs LIBRARIES (an installed server's libraries folder) and REGION (a .mca file)");
 const jar = await build();
 console.log(`built ${relative(root, jar)} (${statSync(jar).size} bytes)`);
 if (cmd === "test") await test(jar);
