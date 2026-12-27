@@ -83,7 +83,7 @@ priv fn worn_facts(st: ItemStack) -> Option<WornFacts> {
 /// The worn slot a stack goes in, the game's or a mod's.
 ///
 /// @derived net/minecraft/world/item/Equipable.getEquipmentSlot
-priv fn slot_of(st: ItemStack) -> Option<u64> { if worn_facts(st) is .Some(w) { .Some(w.slot) } else { armor_slot(st.item_id) } }
+priv fn worn_slot(st: ItemStack) -> Option<u64> { if worn_facts(st) is .Some(w) { .Some(w.slot) } else { armor_slot(st.item_id) } }
 
 /// @derived net/minecraft/world/item/ArmorItem.getDefense, getToughness
 priv fn defence_given(st: ItemStack) -> (i32, f32) {
@@ -173,7 +173,7 @@ pub fn wear_armor(mut conn: ConnState, damage: f32, source: i32) {
 pub fn equip_held(mut conn: ConnState, books: BookStore) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
-    let .Some(slot) = slot_of(conn.hotbar[at]) else { return false }
+    let .Some(slot) = worn_slot(conn.hotbar[at]) else { return false }
     let worn: ItemStack = conn.armor[slot]
     conn.armor[slot] = conn.hotbar[at]
     conn.hotbar[at] = worn
@@ -192,7 +192,7 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
         let worn: ItemStack = conn.armor[at]
         if pkt.mode == 0 {
             let held: ItemStack = conn.carried
-            if held.is_empty() || held.count == 1 && slot_of(held) == .Some(at) {
+            if held.is_empty() || held.count == 1 && worn_slot(held) == .Some(at) {
                 conn.armor[at] = held
                 conn.carried = worn
             }
@@ -202,7 +202,7 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
         } else if pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 {
             let key: u64 = pkt.button.to_u64()
             let other: ItemStack = conn.hotbar[key]
-            if other.is_empty() || other.count == 1 && slot_of(other) == .Some(at) {
+            if other.is_empty() || other.count == 1 && worn_slot(other) == .Some(at) {
                 conn.armor[at] = other
                 conn.hotbar[key] = worn
             }
@@ -213,7 +213,7 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
     let from: u64 = if pkt.slot >= 36i16 { pkt.slot.to_u64() - 36u64 } else { pkt.slot.to_u64() }
     let moving: ItemStack = conn.hotbar[from]
     if moving.is_empty() { return true }
-    if slot_of(moving) is .Some(to) && conn.armor[to].is_empty() {
+    if worn_slot(moving) is .Some(to) && conn.armor[to].is_empty() {
         conn.armor[to] = moving
         conn.hotbar[from] = ItemStack.empty()
         return true
@@ -260,7 +260,7 @@ test "a mod's armour is worn, protects and wears by what the mod says of it" {
     let w = WornFacts { slot: 1u64, defence: 9i32, toughness: 2.5f32, lasts: 1800i32, sound: 1828i32 }
     let piece = ItemStack { item_id: 5000i32, count: 1i32, data: ItemData { worn: w.packed() } }
     assert worn_facts(piece) == .Some(w)
-    assert slot_of(piece) == .Some(1u64)
+    assert worn_slot(piece) == .Some(1u64)
     let (points, tough) = defence_given(piece)
     assert points == 9i32 && tough == 2.5f32
     assert worn_facts(ItemStack.empty()).is_none()
