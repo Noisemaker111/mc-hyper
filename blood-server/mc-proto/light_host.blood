@@ -85,6 +85,43 @@ pub fn WorldHost.light_at(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) 
     (volume.level(at, x, y, z, false), volume.level(at, x, y, z, true))
 }
 
+/// A section's nibbles kept small, as `jvm.ChunkLight` holds them: no bytes when dark, one when every cell has the same level.
+///
+/// @derived net/minecraft/world/level/chunk/DataLayer
+priv fn squeezed(nibbles: Vec<u8>) -> Vec<u8> {
+    if nibbles.is_empty() { return [] }
+    let first: u8 = nibbles[0u64]
+    let same: bool = first % 16u8 == first / 16u8
+    for b in nibbles.view_of() { if b != first { same = false } }
+    if !same { return nibbles.clone() }
+    let one: Vec<u8> = [first % 16u8]
+    one
+}
+
+/// Chunk `cp`'s light as the layer holds it: what the game's light engine answers from there, lit among the eight chunks
+/// round it as the Blood server lights a chunk it sends.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.getLightValue
+pub fn WorldHost.layer_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> jvm.ChunkLight needs { std.sys.Fs } {
+    let volume = light_volume(mut host, dim, cp)
+    let block: Vec<Vec<u8>> = []
+    let sky: Vec<Vec<u8>> = []
+    for s in 0u64..volume.sections {
+        block.push(squeezed(volume.nibbles(s, false)))
+        sky.push(squeezed(volume.nibbles(s, true)))
+    }
+    jvm.ChunkLight { base: volume.base_section, sky_above: dim == DIM_OVERWORLD, block: move block, sky: move sky }
+}
+
+/// Notes that a change of blocks has changed light, which the layer holds a copy of for the chunk and the eight round it; the
+/// layer is given the new light with the next tick's blocks (`pack_sync_blocks`).
+///
+/// @derived net/minecraft/world/level/lighting/LevelLightEngine.checkBlock
+pub fn WorldHost.layer_light_changed(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos) {
+    if host.pack.vm.is_empty() { return }
+    host.pack.side.light_stale.push(jvm.PackPlace { dim: dim.to_u64().to_i64().to_i32(), x: cp.x, y: 0i32, z: cp.z })
+}
+
 /// The light to send with the chunk at `idx` of `dim`; empty when its wire copy is current. The
 /// eight chunks around it are loaded first, as stock lights a chunk only among its neighbours.
 ///
@@ -476,4 +513,29 @@ priv fn moved_light(mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, all: [(
     let out = std.bytes.Bytes.new()
     if masks[0u64] | masks[1u64] | masks[2u64] | masks[3u64] != 0u64 { write_light(masks, counts, data, mut out) }
     std.bytes.Bytes.into_vec(move out)
+}
+
+test "a section's light is kept small and read back cell by cell" {
+    let dark: Vec<u8> = []
+    assert squeezed(dark).is_empty()
+    let open: Vec<u8> = Vec.filled<u8>(2048u64, 255u8)
+    let one = squeezed(open)
+    assert one.len() == 1u64 && one[0u64] == 15u8
+    // Cell 0 (x 0, y 0, z 0) holds 15 and cell 1 (x 1) holds 2.
+    let lamp: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    lamp[0u64] = 0x2fu8
+    assert squeezed(lamp.clone()).len() == 2048u64
+    let block: Vec<Vec<u8>> = []
+    let sky: Vec<Vec<u8>> = []
+    block.push(lamp)
+    sky.push(one)
+    let light = jvm.ChunkLight { base: -4i32, sky_above: true, block: move block, sky: move sky }
+    // The section is the one under `y` -64 .. -49; below it nothing is lit, above it the sky is.
+    assert light.at(0, -64, 0, false) == 15i32
+    assert light.at(1, -64, 0, false) == 2i32
+    assert light.at(2, -64, 0, false) == 0i32
+    assert light.at(7, -50, 9, true) == 15i32
+    assert light.at(7, -65, 9, true) == 0i32
+    assert light.at(7, 100, 9, true) == 15i32
+    assert light.at(7, 100, 9, false) == 0i32
 }
