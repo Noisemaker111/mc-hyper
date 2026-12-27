@@ -15,6 +15,7 @@ public class PalettedContainer<T> {
         public Palette<T> palette() { return null; }
     }
     public static abstract class Strategy {
+        public static final Strategy SECTION_STATES = null, SECTION_BIOMES = null;
         public int size() { return 0; }
         <A> int calculateBitsForSerialization(net.minecraft.core.IdMap<A> ids, int n) { return 0; }
     }

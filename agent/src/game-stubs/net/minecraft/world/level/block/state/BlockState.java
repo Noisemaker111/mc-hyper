@@ -7,6 +7,7 @@ import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.phys.shapes.*;
 
 public class BlockState extends BlockBehaviour.BlockStateBase {
+    public static final com.mojang.serialization.Codec<BlockState> CODEC = null;
     public boolean isRandomlyTicking() { return false; }
     public boolean canOcclude() { return false; }
     public VoxelShape getFaceOcclusionShape(BlockGetter l, BlockPos p, net.minecraft.core.Direction d) { return null; }
