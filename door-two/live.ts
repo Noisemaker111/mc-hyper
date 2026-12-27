@@ -71,7 +71,8 @@ async function join_(server: { port: number; command: (c: string) => Promise<str
   const left = answers(stack.split("-")[0]), asked: string[] = [];
   const me = new Player({ host: "127.0.0.1", port: server.port, name: NAME, version: def.mc, neoforge: def.loader === "neoforge", configurationHandler: (channel, body, send) => {
     asked.push(channel);
-    if (channel === "fabric:registry/sync/direct" && body.length) return;
+    // NeoForge asks for a client's channels when it has said its own, not by the list of the server's.
+    if (channel === "minecraft:register" && def.loader === "neoforge" || channel === "fabric:registry/sync/direct" && body.length) return;
     const on = ON[channel] ?? channel, said = left.get(on);
     if (!said) return;
     left.delete(on);
@@ -153,15 +154,15 @@ async function knife(me: Me) {
 const PACKS: Record<string, (me: Me) => Promise<void>> = {
   "fabric-1.21.1": async (me) => {
     await knife(me);
-    const energy = `"teamreborn:energy"`, amounts = told(me);
+    const energy = `"team_reborn_energy:energy"`, amounts = told(me);
     // DrillItem: 8 when it holds the 50 a block costs, else half; stone needs 6 ticks or 90.
-    await hold(me, "techreborn:basic_drill[teamreborn:energy=10000L]");
+    await hold(me, "techreborn:basic_drill[team_reborn_energy:energy=10000L]");
     check("a charged drill digs stone in half a second", await dig(me, "minecraft:stone", 500), { gone: true, dropped: true });
     check("  for basicDrillCost", await component(me, energy), 9950);
     await hold(me, "techreborn:basic_drill");
     check("an empty one does not", (await dig(me, "minecraft:stone", 500)).gone, false);
     // NanosaberItem: switched on it adds nanosaberDamage 20 and 3 speed, and hurtEnemy costs nanosaberCost.
-    await hold(me, "techreborn:nanosaber[teamreborn:energy=1000000L]");
+    await hold(me, "techreborn:nanosaber[team_reborn_energy:energy=1000000L]");
     const off = await blow(me);
     check("a Nano Saber's blow, off, costs", await component(me, energy), 1000000 - 150);
     me.crouch(true);
