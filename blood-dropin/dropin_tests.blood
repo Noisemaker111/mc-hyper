@@ -661,3 +661,87 @@ test "hidden_boxes: only rows wholly behind a plane, never an empty or an endles
     }
     assert(hidden > 10 && hidden < 41)
 }
+
+@overflow(wrap)
+fn zoom_plain(seed: i64, x: i32, y: i32, z: i32) -> i32 {
+    let s = seed.to_u64()
+    let best: f64 = 1.0e300
+    let at: i32 = 0
+    for i in 0i32..8i32 {
+        let q: [u64; 3] = [((x >> 2) + (i >> 2)).to_i64().to_u64(), ((y >> 2) + ((i >> 1) & 1)).to_i64().to_u64(), ((z >> 2) + (i & 1)).to_i64().to_u64()]
+        let v = s
+        for k in 0u64..6u64 { v = zoom_next(v, q[k % 3]) }
+        let ax = (x & 3).to_f64() / 4.0 - (i >> 2).to_f64() + zoom_fiddle(v)
+        v = zoom_next(v, s)
+        let ay = (y & 3).to_f64() / 4.0 - ((i >> 1) & 1).to_f64() + zoom_fiddle(v)
+        v = zoom_next(v, s)
+        let az = (z & 3).to_f64() / 4.0 - (i & 1).to_f64() + zoom_fiddle(v)
+        let d = az * az + ay * ay + ax * ax
+        if d < best {
+            best = d
+            at = i
+        }
+    }
+    at
+}
+
+test "zoom_corner: passing corners over never changes which one is nearest" {
+    let found: Vec<u64> = Vec.filled<u64>(8, 0)
+    for i in 0i32..6000i32 {
+        let x = i * 7 - 21000
+        let y = i % 384 - 66
+        let z = 15000 - i * 5
+        let seed: i64 = if i % 2 == 0 { 0 - 7046029254386353131i64 } else { 5 }
+        let c = zoom_corner(seed, x, y, z)
+        assert(c == zoom_plain(seed, x, y, z))
+        found[c.to_u64()] += 1
+    }
+    for n in found { assert(n > 100) }
+}
+
+/// Kinds in one section at slot 1 (section 0, 0, 0), all else air: 0 air, 1 stone, 2 a fence, 3 a source, 4 flowing water.
+fn water_land(cells: [i32]) -> Vec<u64> {
+    let maps: Vec<u64> = Vec.filled<u64>(SECTION_WORDS, 0)
+    for z in 0u64..16u64 {
+        for x in 0u64..16u64 { water_put(mut maps, x, 3, z, 1) } // a stone floor under y = 4
+    }
+    for i in 0u64..(cells.len() / 4) { water_put(mut maps, cells[i * 4].to_u64(), cells[i * 4 + 1].to_u64(), cells[i * 4 + 2].to_u64(), cells[i * 4 + 3].to_u64()) }
+    maps
+}
+
+fn water_put(mut maps: Vec<u64>, x: u64, y: u64, z: u64, kind: u64) {
+    let cell = (y * 16 + z) * 16 + x
+    let at = 448 + cell / 8
+    maps[at] = (maps[at] & ~(255u64 << (cell % 8 * 8))) | (kind << (cell % 8 * 8))
+}
+
+fn water_from(cells: [i32], side: u32) -> i64 {
+    let at: [i32; 11] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    let w: Vec<i32> = Vec.filled<i32>(256, 0)
+    w[0] = EMPTY_SHAPE | HOLDS
+    w[1] = WHOLE_SHAPE
+    w[3] = EMPTY_SHAPE | IS_WATER | WATER_SOURCE
+    w[4] = EMPTY_SHAPE | HOLDS | IS_WATER
+    let r = water_slopes(water_land(cells), at, w, 8, 4, 8)
+    if r == 1 { 1 } else { (r >> (side * 11).to_i64()) & 2047 }
+}
+
+test "water_slopes: the nearest way down on each side, walls, sources, and what only the game can say" {
+    for side in 0u32..4u32 { assert(water_from([], side) == FAR) }
+    // a hole right to the east; one four steps past the first to the south; one a step too far to the north
+    let holes: [i32; 12] = [9, 3, 8, 0, 8, 3, 13, 0, 8, 3, 2, 0]
+    assert(water_from(holes, 1) == 0)
+    assert(water_from(holes, 2) == 2) // round by the east
+    assert(water_from([8, 3, 13, 0], 2) == 4)
+    assert(water_from(holes, 0) == 2) // round by the east
+    assert(water_from([8, 3, 2, 0], 0) == FAR)
+    // stone and a source stop it; flowing water does not
+    assert(water_from([9, 4, 8, 1], 1) == NEVER)
+    assert(water_from([9, 4, 8, 3], 1) == NEVER)
+    assert(water_from([9, 4, 8, 4], 1) == FAR)
+    // water below is a way down
+    assert(water_from([7, 3, 8, 3], 3) == 0)
+    // a fence it comes to is the game's to judge; one behind stone is never reached
+    assert(water_from([9, 4, 8, 2], 1) == 1)
+    assert(water_from([8, 4, 14, 2], 2) == FAR)
+}

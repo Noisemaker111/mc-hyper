@@ -1,0 +1,9 @@
+// Compile-time shape of the game's class; never packed.
+package net.minecraft.world.level.material;
+
+/** patch/SpreadPatch makes canHoldFluid visible and adds the mchyper member. */
+public abstract class FlowingFluid extends Fluid {
+    protected FluidState getNewLiquid(net.minecraft.world.level.Level l, net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState s) { return null; }
+    public boolean canHoldFluid(net.minecraft.world.level.BlockGetter l, net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState s, Fluid f) { return false; }
+    public java.util.Map<net.minecraft.core.Direction, FluidState> mchyper$spread(net.minecraft.world.level.Level l, net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState s) { return null; }
+}
