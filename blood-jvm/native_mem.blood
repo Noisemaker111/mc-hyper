@@ -108,7 +108,8 @@ priv fn read_bytes(state: VmState, base: u32, offset: i64, count: u64) -> Vec<u8
         let src = state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
         let start = array_start(offset)
         if start <= src.len() && count <= src.len() - start {
-            for x in src[start..start + count] { out.push(x.to_u8()) }
+            for _ in 0u64..count { out.push(0u8) }
+            AotBridgeC.mem_read(AotBridgeC.jit_bytes_addr(src) + start, mut out.items.slice_mut(0u64, count))
             return out
         }
     }
@@ -126,7 +127,7 @@ priv fn write_bytes(mut state: VmState, base: u32, offset: i64, data: [u8]) need
         let start = array_start(offset)
         let len = state.heap.byte_arrays.view_of()[idx.to_u64()].len()
         if start <= len && data.len() <= len - start {
-            for k in 0u64..data.len() { state.heap.byte_arrays[idx.to_u64()][start + k] = byte_to_i8(data[k].to_u16()) }
+            AotBridgeC.mem_write(AotBridgeC.jit_bytes_addr(state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()) + start, data)
             return
         }
     }

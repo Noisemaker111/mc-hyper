@@ -333,19 +333,18 @@ pub fn str_utf16_len(s: str) -> u64 {
     n
 }
 
+/// The units of ASCII `text`, one a byte, into as many of `out`.
+/// @derived java/lang/StringLatin1.inflate
+priv fn widen_ascii(text: [u8], mut out: [u16]) {
+    for i in 0u64..std.num.min(text.len(), out.len()) { out[i] = text[i].to_u16() }
+}
+
 /// @derived java/lang/String.toCharArray
 pub fn str_to_utf16_units(s: str) -> Vec<u16> {
     let blen = s.len()
-    let ascii = for i in 0u64..blen {
-        if s.byte(i) >= 128u8 {
-            break false
-        }
-    } else {
-        true
-    }
-    if ascii {
-        let arr: Vec<u16> = Vec.with_capacity(blen)
-        for i in 0u64..blen { arr.push(s.byte(i).to_u16()) }
+    if std.text.is_ascii(s) {
+        let arr: Vec<u16> = Vec.filled(blen, 0u16)
+        widen_ascii(s, mut arr.items.slice_mut(0u64, blen))
         return arr
     }
     let arr: Vec<u16> = Vec.with_capacity(blen)

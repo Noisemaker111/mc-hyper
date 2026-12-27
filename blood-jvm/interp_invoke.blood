@@ -152,17 +152,20 @@ priv fn call_from_stack(
 /// @derived java/lang/reflect/Type, java/lang/reflect/AnnotatedElement, java/lang/reflect/Member
 priv fn mirror_class(heap: JvmHeap, receiver: JvmVal, owner: str) -> Option<str> {
     let .Ref { id } = receiver else { return .None }
-    if id == 0u32 || !(owner == "java/lang/reflect/Type" || owner == "java/lang/reflect/GenericDeclaration"
-        || owner == "java/lang/reflect/AnnotatedElement" || owner == "java/lang/reflect/Member"
-        || owner == "java/lang/invoke/TypeDescriptor" || owner == "java/lang/invoke/TypeDescriptor$$OfField") {
-        return .None
-    }
+    if id == 0u32 || !is_mirror_interface(owner) { return .None }
     match heap.kinds.view_of()[id.to_u64() - 1u64] {
         .ClassObj { .. } => .Some("java/lang/Class")
         .ReflectFieldObj { .. } => .Some("java/lang/reflect/Field")
         .ReflectMethodObj { .. } => .Some("java/lang/reflect/Method")
         _ => .None
     }
+}
+
+/// @derived java/lang/reflect/Type, java/lang/reflect/AnnotatedElement, java/lang/reflect/Member
+priv fn is_mirror_interface(owner: str) -> bool {
+    owner == "java/lang/reflect/Type" || owner == "java/lang/reflect/GenericDeclaration"
+        || owner == "java/lang/reflect/AnnotatedElement" || owner == "java/lang/reflect/Member"
+        || owner == "java/lang/invoke/TypeDescriptor" || owner == "java/lang/invoke/TypeDescriptor$$OfField"
 }
 
 /// @derived JVMS §5.4.3.3 method resolution at an unquickened site
@@ -450,14 +453,11 @@ priv fn class_chain(vm: Vm, cid: u32) -> str {
     out
 }
 
-/// Whether a method the VM has a body for only computes, or only asks other methods, and its class's bytecode is there:
-/// that runs instead, so the site is remembered as any other and compiled code takes the callee in. A body answered by name
-/// is looked up at every call.
+/// Whether these names are of a method that only computes, or only asks other methods (`runs_own_code`).
 /// @derived java/lang/Math, java/lang/Integer, java/lang/Long, java/lang/Float, java/lang/Double, java/util/Objects
-priv fn runs_own_code(mut vm: Vm, is_static: bool, owner: str, mname: str, mkey: str) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+priv fn computes_only(has_jdk: bool, is_static: bool, owner: str, mname: str) -> bool {
     // What a program without a JDK has no bytecode for.
-    let has_jdk = !vm.state.pack_root.is_empty()
-    let pure = if !is_static { has_jdk && owner == "sun/misc/Unsafe" } else { match owner {
+    if !is_static { has_jdk && owner == "sun/misc/Unsafe" } else { match owner {
         "sun/misc/Unsafe" => has_jdk
         "java/util/Arrays" => has_jdk && mname == "fill"
         "java/util/Objects" => has_jdk && (mname == "hashCode" || mname == "equals" || mname == "hash")
@@ -467,7 +467,15 @@ priv fn runs_own_code(mut vm: Vm, is_static: bool, owner: str, mname: str, mkey:
         "java/lang/Float" | "java/lang/Double" => mname == "isNaN" || mname == "isInfinite" || mname == "isFinite" || mname == "compare" || mname == "max" || mname == "min"
         _ => false
     } }
-    if !pure { return false }
+}
+
+/// Whether a method the VM has a body for only computes, or only asks other methods, and its class's bytecode is there:
+/// that runs instead, so the site is remembered as any other and compiled code takes the callee in. A body answered by name
+/// is looked up at every call.
+/// @derived java/lang/Math, java/lang/Integer, java/lang/Long, java/lang/Float, java/lang/Double, java/util/Objects
+priv fn runs_own_code(mut vm: Vm, is_static: bool, owner: str, mname: str, mkey: str) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let has_jdk = !vm.state.pack_root.is_empty()
+    if !computes_only(has_jdk, is_static, owner, mname) { return false }
     if has_jdk { let _loaded = vm.try_ensure_class_loaded(owner)? }
     let .Some(cid) = vm.state.class_map.lookup(owner) else { return false }
     let .Some(midx) = vm.classes.view_of()[cid.to_u64()].method_map.lookup(mkey) else { return false }
@@ -640,6 +648,15 @@ priv fn intercept_heap_invoke(
     false
 }
 
+/// Whether the bodies that may run Java code (`try_callback_host_native`) are asked for a method of these names.
+/// @derived JNI host bodies of JDK methods
+priv fn may_run_java(owner: str, mname: str, mdesc: str) -> bool {
+    owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" || owner == "jdk/internal/reflect/ConstantPool" || owner == "java/lang/ClassLoader" || owner == "jdk/internal/loader/BuiltinClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "loadLibrary" || mname == "load" || mname == "sort" || mname == "stream" || mname == "park" || mname == "wait0" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+        || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
+        || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")
+            && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder"))
+}
+
 /// @derived JNI host bodies of JDK methods
 priv fn intercept_jdk_invoke(
     mut vm: Vm,
@@ -659,10 +676,7 @@ priv fn intercept_jdk_invoke(
     mut sp: u64,
     mut local_ops: u64,
 ) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Constructor" || owner == "java/lang/reflect/Field" || owner == "java/lang/Class" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" || owner == "jdk/internal/reflect/ConstantPool" || owner == "java/lang/ClassLoader" || owner == "jdk/internal/loader/BuiltinClassLoader" || owner == "java/lang/Module" || owner == "java/lang/Thread" || owner == "java/util/concurrent/atomic/AtomicLong" || owner == "java/util/concurrent/atomic/AtomicInteger" || owner == "java/util/concurrent/atomic/AtomicReference" || owner == "java/nio/file/Path" || owner == "java/nio/file/Files" || owner == "jdk/internal/perf/Perf" || mname == "loadLibrary" || mname == "load" || mname == "sort" || mname == "stream" || mname == "park" || mname == "wait0" || (owner == "java/lang/String" && (mname == "replaceAll" || mname == "replaceFirst" || mname == "matches" || mname == "valueOf")) || (mname == "toArray" && mdesc == "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
-        || (owner == "java/util/Objects" && (mname == "equals" || mname == "hash" || mname == "hashCode" || mname == "toString"))
-        || (mname == "append" && mdesc.starts_with("(Ljava/lang/Object;)")
-            && (owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer" || owner == "java/lang/AbstractStringBuilder")) {
+    if may_run_java(owner, mname, mdesc) {
         let cb_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
         for ai in 0u64..arg_count {
             cb_call_args.push(vm.state.eval_stack.view_of()[sp + ai])
@@ -677,6 +691,7 @@ priv fn intercept_jdk_invoke(
         }
         if cb_res is .Some(ret_opt) {
             vm.state.host_answered = callback_route(owner, mname)
+            if vm.state.host_answered == 0u32 { vm.state.host_answered = ROUTE_ASK + 1u32 }
             if ret_opt is .Some(rv) {
                 vm.state.eval_stack[sp] = rv
                 sp += 1u64

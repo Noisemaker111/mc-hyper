@@ -499,12 +499,22 @@ priv fn try_extended_host_native_g(
             return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move arr) }))
         }
         if name == "getChars" && desc == "(II[CI)V" {
-            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let sr = jval_as_ref(args[0u64])?
             let sbeg = jval_as_int(args[1u64])?.to_u64()
             let send = jval_as_int(args[2u64])?.to_u64()
             let dst_r = jval_as_ref(args[3u64])?
             let dbeg = jval_as_int(args[4u64])?.to_u64()
-            let units = str_to_utf16_units(s)
+            // Of a long text only what is asked for.
+            if sr != 0u32 && dst_r != 0u32 && jval_as_int(args[1u64])? >= 0i32 && jval_as_int(args[4u64])? >= 0i32 && sbeg <= send
+                && state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .StringObj { idx: si } && state.heap.kinds.view_of()[dst_r.to_u64() - 1u64] is .CharArray { idx: ci } {
+                let info = state.heap.str_info(si)
+                if info.ascii && send <= info.units.to_u64() && dbeg + (send - sbeg) <= state.heap.char_arrays.view_of()[ci.to_u64()].len() {
+                    let text: [u8] = state.heap.strings.view_of()[si.to_u64()]
+                    widen_ascii(text[sbeg..send], mut state.heap.char_arrays[ci.to_u64()][dbeg..dbeg + (send - sbeg)])
+                    return .Some(.None)
+                }
+            }
+            let units = str_to_utf16_units(heap_read_string(state.heap, sr)?)
             if jval_as_int(args[1u64])? < 0i32 || jval_as_int(args[2u64])? < 0i32 || send < sbeg || send > units.len() { return .None }
             if dst_r != 0u32 && state.heap.kinds.view_of()[dst_r.to_u64() - 1u64] is .CharArray { idx: ci } {
                 let k = sbeg

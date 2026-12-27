@@ -1589,3 +1589,44 @@ test "intrinsic_mismatch_and_unaligned_reads" {
     assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(10i32), state.heap) == .None)
     assert(load_le(ra, jval_long(16i64), 8u64, state.heap) == .Some(0xff07_0605_0403_0201u64))
 }
+
+/// The groups `owner_groups` names for a class are the ones whose source looks at that class.
+test "owner_groups_names_every_group_that_looks_at_a_class" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = ["dispatch.blood", "natives_lang.blood", "natives_boxed.blood", "natives_util.blood", "natives_collections.blood", "natives_buffers.blood", "natives_reflect.blood", "natives_nio.blood", "windows_natives.blood", "jdk_reflect.blood"]
+        let bodies: Map<str, u32> = Map.new()
+        let routes = std.sys.Fs.read_text("blood-jvm/host_routes.blood")?
+        for line in routes.lines().view_of() {
+            let t = line.trim()
+            let arrow = t.find("u32 => ") catch { NotFound => continue }
+            let open = t.find("(owner, name, desc") catch { NotFound => continue }
+            bodies.insert(t[arrow + 7u64..open].clone(), 1u32 << std.num.parse_u64(t[0u64..arrow])?.to_u32())
+        }
+        assert(bodies.len() == HOST_GROUPS.to_u64())
+        // Called at the top of a group, for classes of their own.
+        for h in ["try_windows_native", "try_string_get_bytes_into", "try_array_list_ext"] { bodies.insert(h.clone(), 1u32) }
+        bodies.insert("try_jdk_reflect_member_ext", 1u32 << 17u32)
+        let seen = 0u64
+        for file in files.view_of() {
+            let group = 0u32
+            let text = std.sys.Fs.read_text("blood-jvm/$file")?
+            for line in text.lines().view_of() {
+                if line.starts_with("priv fn ") || line.starts_with("pub fn ") {
+                    let from: u64 = if line.starts_with("priv") { 8u64 } else { 7u64 }
+                    let to = line.find("(") catch { NotFound => line.len() }
+                    group = bodies.lookup(line[from..to].clone()) ?? 0u32
+                }
+                if group == 0u32 { continue }
+                let parts = line.split("owner == \"")
+                for k in 1u64..parts.len() {
+                    let part = parts.view_of()[k]
+                    let owner = part[0u64..(part.find("\"") catch { NotFound => 0u64 })].clone().replace("$$$$", "$$")
+                    if (owner_groups(owner, "") & group) == 0u32 { std.sys.Stdio.eprintln("$file: $owner is not among the classes of group $group") }
+                    assert((owner_groups(owner, "") & group) != 0u32)
+                    seen += 1u64
+                }
+            }
+        }
+        assert(seen > 150u64)
+    }
+}

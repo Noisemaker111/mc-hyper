@@ -16,12 +16,17 @@ pub const CENSUS_LEFT: u64 = 3u64
 pub const CENSUS_ENTERED: u64 = 4u64
 pub const CENSUS_RAN: u64 = 5u64
 
-/// Count one exit of `kind` at `pc` of compiled method `m`.
+/// Count one exit of `kind` at `pc` of compiled method `m`: a place of its own for each, so that counting some ten
+/// million does not show in the profile it is taken with.
 /// @derived JVMS §2.6 frames
 priv fn jit_census_exit(mut state: VmState, kind: u64, m: u64, pc: u64) {
-    let key = (kind << 56u64) | ((m & 0xffffffu64) << 32u64) | (pc & 0xffffffffu64)
-    let prev = state.jit_census.lookup(key) ?? 0u64
-    state.jit_census.insert(key, prev + 1u64)
+    while state.jit_census.len() <= m { state.jit_census.push([]) }
+    let at = pc * CENSUS_KINDS.len() + kind
+    if state.jit_census.view_of()[m].len() <= at {
+        let size = (state.jit_methods.view_of()[m].code.len() + 1u64) * CENSUS_KINDS.len()
+        while state.jit_census.view_of()[m].len() < size { state.jit_census[m].push(0u32) }
+    }
+    state.jit_census[m][at] += 1u32
 }
 
 /// What the instruction at `pc` of compiled method `m` is, for a person.
@@ -48,11 +53,16 @@ pub fn jit_census_report(vm: Vm) needs { AotBridgeC } {
     let rows: Vec<(u64, u64)> = []
     let total = 0u64
     let by_kind: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-    for k in vm.state.jit_census.keys_view() {
-        let n = vm.state.jit_census.lookup(k) ?? 0u64
-        total += n
-        by_kind[std.num.min(k >> 56u64, 5u64)] += n
-        rows.push((n, k))
+    for m in 0u64..vm.state.jit_census.len() {
+        let counts = vm.state.jit_census.view_of()[m].view_of()
+        for at in 0u64..counts.len() {
+            let n = counts[at].to_u64()
+            if n == 0u64 { continue }
+            let kind = at % CENSUS_KINDS.len()
+            total += n
+            by_kind[kind] += n
+            rows.push((n, (kind << 56u64) | (m << 32u64) | (at / CENSUS_KINDS.len())))
+        }
     }
     rows.sort_by { a, b =>
         if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }

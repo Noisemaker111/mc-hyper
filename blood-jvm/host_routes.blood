@@ -1,7 +1,8 @@
 /// Calls the VM's own bodies answer, by group. Each group is one function that looks at the names; the first that
-/// has the method answers. Which one did is remembered per call site (`HostRoute`), so the site's next call goes
-/// straight to it, and a call that needs neither Java code nor the call stack runs for compiled code without taking
-/// its frames apart (`jit_in_place.blood`).
+/// has the method answers. Only the groups with a body for the method's class are asked (`owner_groups`). What the
+/// names of a call decide is worked out once per call site and remembered (`HostRoute`): the body that answers, or,
+/// where that depends on the operands too, which bodies to ask in turn. A call that needs neither Java code nor the
+/// call stack runs for compiled code without taking its frames apart (`jit_in_place.blood`).
 namespace jvm
 
 /// The groups in the order they are asked.
@@ -12,6 +13,8 @@ const ROUTE_CALLBACKS_C: u32 = 101u32
 const ROUTE_CALLBACKS_D: u32 = 102u32
 /// `Comparable.compareTo` on a string or a box, whichever the receiver is.
 const ROUTE_COMPARE: u32 = 103u32
+/// Every body that can answer the names, in the order `intercept_jdk_invoke` asks them.
+const ROUTE_ASK: u32 = 104u32
 
 /// Where a call site's host answer comes from.
 /// @derived JVMS §5.4.3.3 method resolution
@@ -19,6 +22,9 @@ const ROUTE_COMPARE: u32 = 103u32
 pub struct HostRoute {
     pub body: u32
     pub argc: u32
+    /// For `ROUTE_ASK`: the groups to ask (`owner_groups`), and whether the bodies that may run Java code come first.
+    pub groups: u32
+    pub callbacks: bool
     /// Answered as `java/lang/String`'s method for a string behind an interface.
     pub as_string: bool
     /// Runs no Java code, does not look at the call stack, and when it throws has changed nothing.
@@ -76,13 +82,95 @@ priv fn host_groups(
     classes: [LoadedClass],
     mut state: VmState,
 ) -> Option<Option<JvmVal>> needs { AotBridgeC, HostLibs, std.sys.Fs } fails { JvmError } {
-    for group in first..HOST_GROUPS {
+    ask_groups(owner_groups(owner, name) & (0xffff_ffffu32 << first), owner, name, desc, args, classes, mut state)?
+}
+
+/// Ask the groups in `asked`, a bit each, in their order.
+/// @derived JNI host bodies of JDK methods
+priv fn ask_groups(
+    asked: u32,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> needs { AotBridgeC, HostLibs, std.sys.Fs } fails { JvmError } {
+    let left = asked
+    while left != 0u32 {
+        let group = std.u32.trailing_zeros(left)
+        left &= left - 1u32
         if host_group(group, owner, name, desc, args, classes, mut state)? is .Some(done) {
             state.host_answered = group + 1u32
             return .Some(done)
         }
     }
     .None
+}
+
+/// The groups that have a body for a method `name` of class `owner`, a bit each: every other group would compare its
+/// own classes with `owner` and answer nothing. `jvm_tests.blood` holds this against the groups' source.
+/// @derived JNI host bodies of JDK methods
+priv fn owner_groups(owner: str, name: str) -> u32 {
+    // The VM's own list stands behind any class with this method.
+    let named = if name == "stringPropertyNames" { 0x1u32 } else { 0u32 }
+    let own: u32 = match owner {
+        "java/lang/Class" => 0x10000u32
+        "java/lang/String" => 0xc1u32
+        "java/lang/Object" => 0x5u32
+        "java/lang/System" => 0x100006u32
+        "java/lang/Math" | "java/lang/StrictMath" => 0x9u32
+        "java/lang/Integer" => 0x19u32
+        "java/lang/Long" => 0x18u32
+        "java/lang/Float" => 0x19u32
+        "java/lang/Double" => 0x29u32
+        "java/lang/Byte" | "java/lang/Short" | "java/lang/Boolean" | "java/lang/Character" => 0x28u32
+        "java/lang/Number" | "java/lang/Comparable" => 0x8u32
+        "java/lang/StringBuilder" | "java/lang/StringBuffer" | "java/lang/AbstractStringBuilder" | "java/lang/Appendable" | "java/lang/CharSequence" => 0x80u32
+        "java/lang/Iterable" => 0x900u32
+        "java/lang/Record" => 0x2u32
+        "java/lang/Module" => 0x180000u32
+        "java/lang/StringUTF16" => 0x80000u32
+        "java/lang/Thread" => 0x100000u32
+        "java/lang/ProcessEnvironment" | "java/lang/ProcessHandleImpl" | "java/lang/ProcessImpl" => 0x1u32
+        "java/lang/reflect/Field" | "java/lang/reflect/Method" | "java/lang/reflect/Constructor" | "java/lang/reflect/Executable" | "java/lang/reflect/AccessibleObject" => 0x20000u32
+        "java/lang/reflect/InvocationTargetException" => 0x20002u32
+        "java/lang/reflect/Array" | "java/nio/file/Path" | "java/nio/file/Paths" => 0x40000u32
+        "java/util/ArrayList" | "java/util/List" | "java/util/Iterator" => 0x101u32
+        "java/util/Collection" => 0x901u32
+        "java/util/function/Consumer" => 0x1u32
+        "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/concurrent/ConcurrentHashMap" | "java/util/concurrent/ConcurrentMap" | "java/util/Map" | "java/util/Hashtable" => 0x200u32
+        "java/util/Map$$Entry" | "java/util/AbstractMap$$SimpleEntry" | "java/util/AbstractMap$$SimpleImmutableEntry" => 0x400u32
+        "java/util/HashSet" | "java/util/LinkedHashSet" | "java/util/Set" | "java/util/concurrent/ConcurrentHashMap$$KeySetView" => 0x800u32
+        "java/util/Objects" => 0x4u32
+        "java/util/Arrays" => 0xc00000u32
+        "java/util/Optional" | "java/util/Collections" => 0x4000u32
+        "java/util/stream/Collectors" | "java/util/stream/Stream" | "java/util/stream/BaseStream" => 0x8000u32
+        "java/util/concurrent/atomic/AtomicLong" => 0x1u32
+        "java/util/zip/Deflater" | "java/util/zip/Inflater" => 0x1u32
+        "java/util/zip/CRC32" | "java/util/zip/Adler32" | "java/util/TimeZone" | "java/security/AccessController" => 0x100000u32
+        "java/net/InetAddress" | "java/net/Inet4Address" | "java/net/Inet6Address" | "java/net/NetworkInterface" => 0x100000u32
+        "java/nio/ByteOrder" => 0x1000u32
+        "java/nio/ByteBuffer" | "java/nio/Buffer" => 0x3000u32
+        "java/nio/MappedMemoryUtils" => 0x1u32
+        "java/nio/file/Files" => 0x80000u32
+        "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe" | "jdk/internal/reflect/Reflection" => 0x200000u32
+        "jdk/internal/misc/CDS" | "jdk/internal/misc/VM" | "jdk/internal/loader/BootLoader" | "jdk/internal/loader/NativeLibraries" | "jdk/internal/jimage/NativeImageBuffer" => 0x100000u32
+        "jdk/internal/misc/PreviewFeatures" | "jdk/internal/platform/CgroupMetrics" | "jdk/internal/vm/ContinuationSupport" | "jdk/jfr/internal/JVM" => 0x2u32
+        "sun/nio/ch/IOUtil" | "sun/nio/ch/NativeThread" | "sun/nio/ch/Net" | "sun/nio/ch/FileDispatcherImpl" | "sun/nio/ch/UnixFileDispatcherImpl" => 0x100001u32
+        "sun/nio/fs/UnixNativeDispatcher" | "sun/nio/fs/LinuxNativeDispatcher" => 0x100001u32
+        "sun/io/Win32ErrorMode" | "sun/security/provider/NativeSeedGenerator" | "sun/net/dns/ResolverConfigurationImpl" | "sun/net/www/protocol/http/ntlm/NTLMAuthentication" => 0x1u32
+        "mc/World" | "net/minecraft/world/World" => 0x3u32
+        "mc/ModBridge" | "mchyper/Log" => 0x2u32
+        "org/spongepowered/asm/mixin/injection/invoke/arg/Args" => 0x100u32
+        _ => {
+            let files = if owner.starts_with("java/io/") || owner.starts_with("sun/nio/") { 0x1u32 } else { 0u32 }
+            files | (if is_known_host_exception_class(owner) { 0x2u32 } else { 0u32 })
+        }
+    }
+    // Libraries of the JDK register their natives by themselves here.
+    let registers = if name == "registerNatives" || name == "initIDs" { 0x2u32 } else { 0u32 }
+    own | named | registers
 }
 
 /// Attempt to satisfy a method invocation via a pure-Blood host function.
@@ -144,11 +232,52 @@ priv fn keep_route(mut vm: Vm, cidx: u64, idx: u64, op: u8) {
     let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return }
     let as_string = owner == "java/lang/CharSequence"
     let compares = owner == "java/lang/Comparable" && name == "compareTo"
-    let loader = answered > ROUTE_CALLBACKS_A
-    if !loader && !compares && !route_by_name(if as_string { "java/lang/String" } else { owner }, name) { return }
+    let loader = answered > ROUTE_CALLBACKS_A && answered <= ROUTE_CALLBACKS_D + 1u32
+    let quiet = !loader && (compares || route_by_name(if as_string { "java/lang/String" } else { owner }, name)) && answered <= HOST_GROUPS
     let argc = count_method_args(descriptor) + (if op == 0xb8u8 { 0u64 } else { 1u64 })
-    let route = HostRoute { body: if compares { ROUTE_COMPARE } else { answered - 1u32 }, argc: argc.to_u32(), as_string, quiet: !loader }
-    vm.state.host_routes.insert((cidx << 32u64) | idx, route)
+    let route = if loader || quiet {
+        HostRoute { body: if compares { ROUTE_COMPARE } else { answered - 1u32 }, argc: argc.to_u32(), groups: 0u32, callbacks: false, as_string, quiet }
+    } else if asked_by_name(vm.state, op, owner, name, descriptor) {
+        HostRoute { body: ROUTE_ASK, argc: argc.to_u32(), groups: owner_groups(owner, name), callbacks: may_run_java(owner, name, descriptor), as_string: false, quiet: false }
+    } else {
+        return
+    }
+    while vm.state.host_routes.len() <= cidx { vm.state.host_routes.push([]) }
+    while vm.state.host_routes.view_of()[cidx].len() <= idx { vm.state.host_routes[cidx].push(0u32) }
+    let at = vm.state.host_routes.view_of()[cidx].view_of()[idx].to_u64()
+    if at != 0u64 {
+        vm.state.host_route_list[at - 1u64] = route
+        return
+    }
+    vm.state.host_route_list.push(route)
+    vm.state.host_routes[cidx][idx] = vm.state.host_route_list.len().to_u32()
+}
+
+/// What `keep_route` kept for the site at pool entry `idx`.
+/// @derived JVMS §5.4.3.3 method resolution
+@inline(always)
+priv fn route_get(state: VmState, cidx: u64, idx: u64) -> Option<HostRoute> {
+    if cidx >= state.host_routes.len() || idx >= state.host_routes.view_of()[cidx].len() { return .None }
+    let at = state.host_routes.view_of()[cidx].view_of()[idx].to_u64()
+    if at == 0u64 { return .None }
+    .Some(state.host_route_list.view_of()[at - 1u64])
+}
+
+/// Whether `invoke_member` comes to `intercept_jdk_invoke`'s bodies for every call of these names, whatever its
+/// operands: nothing before them looks at such a call, or changes whose method it is.
+/// @derived JVMS §5.4.3.3 method resolution
+priv fn asked_by_name(state: VmState, op: u8, owner: str, name: str, desc: str) -> bool {
+    if op != 0xb8u8 {
+        // A mirror behind an interface is asked as its own class; a program's object answers these itself.
+        if is_mirror_interface(owner) || name == "forEach" || is_java_hash_map_owner(owner) || (owner == "java/util/Optional" && state.pack_root.is_empty()) { return false }
+        if owner == "java/lang/Object" && (name == "equals" || name == "hashCode" || name == "toString" || name == "clone") { return false }
+    } else if owner == "java/lang/MmtTrace" || (owner == "net/minecraft/util/Util" && name == "make") {
+        return false
+    }
+    // Waits for the terminal first.
+    if owner == "java/io/FileInputStream" { return false }
+    // A leaf body (`leaf.blood`) takes the site over at a call it can answer.
+    !computes_only(!state.pack_root.is_empty(), op == 0xb8u8, owner, name) && leaf_id(owner, name, desc) == LEAF_NONE
 }
 
 /// Answer the call at pool entry `idx`, its operands from `at` on, from its remembered body: `.Some` of what it
@@ -175,6 +304,12 @@ priv fn run_route(mut vm: Vm, route: HostRoute, cidx: u64, idx: u64, op: u8, at:
         let who: str = if route.as_string { "java/lang/String" } else { owner }
         return host_group(route.body, who, name, descriptor, vm.state.eval_stack.view_of()[at..to], vm.classes.view_of(), mut vm.state)?
     }
+    if route.body == ROUTE_ASK && !route.callbacks {
+        let scope = gc_enter(mut vm.state.heap, vm.state.eval_stack.view_of()[at..to])
+        let done = try ask_groups(route.groups, owner, name, descriptor, vm.state.eval_stack.view_of()[at..to], vm.classes.view_of(), mut vm.state)
+        gc_leave(mut vm.state.heap, scope)
+        return done?
+    }
     let args: Vec<JvmVal> = Vec.with_capacity(route.argc.to_u64())
     for i in at..to { args.push(vm.state.eval_stack.view_of()[i]) }
     let who = owner.clone()
@@ -186,8 +321,11 @@ priv fn run_route(mut vm: Vm, route: HostRoute, cidx: u64, idx: u64, op: u8, at:
             try_callback_host_native_a(who, called, form, op != 0xb8u8, args.view_of(), mut vm, at, next_local_base)?
         } else if route.body == ROUTE_CALLBACKS_C {
             try_callback_host_native_c(who, called, form, op != 0xb8u8, args.view_of(), mut vm, at, next_local_base)?
-        } else {
+        } else if route.body == ROUTE_CALLBACKS_D {
             try_callback_host_native_d(who, called, form, op != 0xb8u8, args.view_of(), mut vm, at, next_local_base)?
+        } else {
+            let first = try_callback_host_native(who, called, form, op != 0xb8u8, args.view_of(), mut vm, at, next_local_base)?
+            if first is .None { ask_groups(route.groups, who, called, form, args.view_of(), vm.classes.view_of(), mut vm.state)? } else { first }
         }
     }
     gc_leave(mut vm.state.heap, scope)
@@ -206,7 +344,7 @@ priv fn callback_route(owner: str, name: str) -> u32 {
 /// `run_route` for the interpreter: true when the call was made, `sp` and `pc` past it or at the frame's handler.
 /// @derived JVMS §6.5 invoke, §2.10 exceptions
 priv fn run_site_route(mut vm: Vm, cidx: u64, method_idx: u64, op: u8, idx: u64, base_sp: u64, next_local_base: u64, step_len: u64, mut pc: u64, mut sp: u64) -> bool needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let .Some(route) = vm.state.host_routes.lookup((cidx << 32u64) | idx) else { return false }
+    let .Some(route) = route_get(vm.state, cidx, idx) else { return false }
     let at = sp - route.argc.to_u64()
     let answer = try run_route(mut vm, route, cidx, idx, op, at, next_local_base)
     match answer {
@@ -264,7 +402,7 @@ priv fn jit_route_in_place(mut vm: Vm, op: u8, cidx: u64, idx: u64, site: SiteCa
     if site.key == 1u32 && op != 0xb6u8 && op != 0xb9u8 { return false }
     if site.key >= 2u32 && site.argc.to_u64() <= sp && vm.state.eval_stack.view_of()[sp - site.argc.to_u64()] is .Ref { id } && id != 0u32
         && vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { .. } { return false }
-    let .Some(route) = vm.state.host_routes.lookup((cidx << 32u64) | idx) else { return false }
+    let .Some(route) = route_get(vm.state, cidx, idx) else { return false }
     let argc = route.argc.to_u64()
     if !route.quiet || argc > sp { return false }
     let at = sp - argc
