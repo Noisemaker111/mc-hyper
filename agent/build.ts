@@ -174,7 +174,7 @@ async function bench(libraries: string, region: string, only?: string[]) {
     const base = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
     // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
     const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PathFamily", "TickFamily", "BrainFamily"];
+    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "PathFamily", "TickFamily", "BrainFamily"];
     return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only);
   }
   const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses

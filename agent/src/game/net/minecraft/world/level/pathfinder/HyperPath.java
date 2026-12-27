@@ -16,8 +16,8 @@ final class HyperPath {
     private HyperPath() {}
 
     // sizes and places as in path.blood
-    private static final int NODES = 8192, NODE = 8784, WIDTH = 7, FOUND = NODE + NODES * WIDTH, F_NODE = 128, TABLE = 32768, MOST = 16, CELLS = 4096;
-    private static final ByteBuffer G = Moves.room((8 + CELLS) * 4), P = Moves.room((20 + MOST * 3) * 4), D = Moves.room(13 * 8), M = Moves.room((FOUND + MOST * 2) * 4), F = Moves.room((F_NODE + NODES * 5) * 4), T = Moves.room(TABLE * 4 * 8);
+    private static final int NODES = 8192, NODE = 8784, WIDTH = 7, FOUND = NODE + NODES * WIDTH, F_NODE = 128, TABLE = 32768, ASKED = TABLE * 4, MOST_ASKED = 256, MOST = 16, CELLS = 4096;
+    private static final ByteBuffer G = Moves.room((8 + CELLS) * 4), P = Moves.room((20 + MOST * 3) * 4), D = Moves.room(13 * 8), M = Moves.room((FOUND + MOST * 2) * 4), F = Moves.room((F_NODE + NODES * 5) * 4), T = Moves.room((ASKED + MOST_ASKED * 7) * 8);
     private static final long GA = Moves.address(G), PA = Moves.address(P), DA = Moves.address(D), MA = Moves.address(M), FA = Moves.address(F), TA = Moves.address(T);
     private static final PalettedContainer<?>[] STATES = new PalettedContainer<?>[CELLS];
     private static final PathType[] TYPES = PathType.values();
@@ -61,11 +61,12 @@ final class HyperPath {
         int cells = grid(l, start, at, (int) range + wide + 4, Math.min(fall, 24) + 12, e.entityHeight + 20);
         if (cells < 0) return null;
         long r;
-        for (int built = 0; ; built++) {
-            P.putInt(60, ++stamp);
-            r = PathNative.find(Moves.maps(), Moves.mapWords(), GA, 8 + cells, HyperAround.TYPESA, 768, HyperAround.TOPSA, 256, PA, 20 + n * 3, DA, 13, start.type.ordinal(), start.costMalus, MA, FOUND + MOST * 2, FA, F_NODE + NODES * 5, TA, TABLE * 4);
+        P.putInt(60, ++stamp).putInt(76, 0);
+        for (int built = 0; ; P.putInt(76, 1)) {
+            r = PathNative.find(Moves.maps(), Moves.mapWords(), GA, 8 + cells, HyperAround.TYPESA, 768, HyperAround.TOPSA, 256, PA, 20 + n * 3, DA, 13, start.type.ordinal(), start.costMalus, MA, FOUND + MOST * 2, FA, F_NODE + NODES * 5, TA, ASKED + MOST_ASKED * 7);
+            if (r == 2) { judge(l, mob); continue; }
             if (r >= 0) break;
-            int cell = (int) (-r - 1), slot = built < 512 ? Moves.build(STATES[cell]) : 0;
+            int cell = (int) (-r - 1), slot = built++ < 512 ? Moves.build(STATES[cell]) : 0;
             if (slot == 0) return null;
             G.putInt((8 + cell) * 4, slot);
         }
@@ -79,6 +80,12 @@ final class HyperPath {
         String how = differ(got, want);
         if (how != null) Around.SEARCH.mismatch(mob.getClass().getName() + " from " + start.x + " " + start.y + " " + start.z + " to " + want.getTarget().getX() + " " + want.getTarget().getY() + " " + want.getTarget().getZ() + ": " + how);
         return want;
+    }
+
+    /** The game's own answer for the one box Blood stopped at: would this mover be in something there (WalkNodeEvaluator.hasCollisions). */
+    private static void judge(CollisionGetter l, Mob mob) {
+        int at = (ASKED + M.getInt(4 * 4) * 7) * 8;
+        T.putLong(at + 48, l.noCollision(mob, new AABB(T.getDouble(at), T.getDouble(at + 8), T.getDouble(at + 16), T.getDouble(at + 24), T.getDouble(at + 32), T.getDouble(at + 40))) ? 0 : 1);
     }
 
     /** The map slots of the sections a search from there can look at; how many, or -1 when one is the game's. */

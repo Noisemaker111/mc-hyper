@@ -134,11 +134,14 @@ public final class HyperAround implements Around.Looks {
         }
     }
 
+    /** Blocks whose shape changes with who looks at them and with nothing else: a path's floors are looked at by nobody. */
+    private static final java.util.List<String> SEEN_BY = java.util.Arrays.asList("net.minecraft.world.level.block.PowderSnowBlock", "net.minecraft.world.level.block.ScaffoldingBlock");
+
     private static int learn(BlockState s) {
         try {
             if (KINDS.isEmpty()) add(PathType.OPEN.ordinal(), -1, false, 0); // kind 0 is what a section of only air is made of
             FluidState f = s.getFluidState();
-            if (!USUAL.get(s.getBlock().getClass()) || !f.isEmpty() && !PLAIN_FLUID.get(f.getFluidType().getClass()) || s.getBlock().hasDynamicShape()) return 255;
+            if (!USUAL.get(s.getBlock().getClass()) || !f.isEmpty() && !PLAIN_FLUID.get(f.getFluidType().getClass()) || s.getBlock().hasDynamicShape() && !SEEN_BY.contains(s.getBlock().getClass().getName())) return 255;
             One l = new One();
             l.state = s;
             BlockPos p = new BlockPos(0, 0, 0);

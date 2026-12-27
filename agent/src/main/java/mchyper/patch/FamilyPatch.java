@@ -24,6 +24,7 @@ public abstract class FamilyPatch {
         new TerrainPatch(),
         new BeardPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
+        new PackPatch(), // after CollidePatch and TickPatch, which compare other methods of the same class
         new SkyPatch(),
         new CullPatch(), // after NearPatch, whose boxes it looks at
         new CacheSweepPatch(),
