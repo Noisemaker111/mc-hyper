@@ -323,6 +323,16 @@ pub fn Vm.class_handle(vm: Vm, mirror: u32) -> str {
     if vm.state.heap.kinds.view_of()[mirror.to_u64() - 1u64] is .ClassObj { idx } { vm.state.heap.class_objs.view_of()[idx.to_u64()].clone() } else { "" }
 }
 
+/// The class a call of this method on `obj` finds it in, its own or one above it; "" when none of them has it.
+/// @derived JVMS §5.4.6 method selection
+pub fn Vm.class_giving(vm: Vm, obj: u32, method: str, descriptor: str) -> str {
+    if obj == 0u32 { return "" }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return "" }
+    let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
+    let .Some((giver, _)) = resolve_method_walk(vm.classes.view_of(), cid, "${game_name(vm, method)}${game_descriptor(vm, descriptor)}") else { return "" }
+    vm.classes.view_of()[giver.to_u64()].name.clone()
+}
+
 /// The object a field of `obj` holds, 0 when there is none.
 /// @derived JVMS §6.5 getfield
 pub fn Vm.object_field(vm: Vm, obj: u32, field: str) -> u32 { ref_field(vm, obj, game_name(vm, field)) }
