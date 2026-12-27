@@ -46,7 +46,7 @@ final class HyperPath {
         double width = mob.getBbWidth();
         float up = mob.maxUpStep();
         AABB b = mob.getBoundingBox();
-        if (n < 1 || n > MOST || l.getClass() != PathNavigationRegion.class || mob.level().isDebug() || fall > 60 || wide > 8 || e.entityHeight > 16 || !(range > 0 && range < 100) || !HyperAround.plain(mob)
+        if (n < 1 || n > MOST || l.getClass() != PathNavigationRegion.class || mob.level().isDebug() || wide > 8 || e.entityHeight > 16 || !(range > 0 && range < 100) || !HyperAround.plain(mob)
             || mob.level().getWorldBorder().getDistanceToBorder(mob) < 2 * Math.max(Math.max(b.maxX - b.minX, b.maxZ - b.minZ), Math.max(width, 1)) + 1) return null;
         HyperAround.learnKinds();
         BlockPos at = mob.blockPosition();
@@ -58,7 +58,7 @@ final class HyperPath {
         D.putDouble(0, mob.getX()).putDouble(8, mob.getY()).putDouble(16, mob.getZ()).putDouble(24, b.minX).putDouble(32, b.minY).putDouble(40, b.minZ).putDouble(48, b.maxX).putDouble(56, b.maxY).putDouble(64, b.maxZ)
             .putDouble(72, width).putDouble(80, mob.getBbHeight()).putDouble(88, Math.max(1.125, (double) up)).putDouble(96, range);
         for (int i = 0; i < TYPES.length; i++) F.putFloat(i * 4, mob.getPathfindingMalus(TYPES[i])).putFloat((26 + i) * 4, TYPES[i].getMalus());
-        int cells = grid(l, start, at, (int) range + wide + 4, Math.min(fall, 24) + 12, e.entityHeight + 20);
+        int cells = grid(l, start, at, (int) range + wide + 4, Math.min(fall, 72) + 12, e.entityHeight + 20);
         if (cells < 0) return null;
         long r;
         P.putInt(60, ++stamp).putInt(76, 0);
