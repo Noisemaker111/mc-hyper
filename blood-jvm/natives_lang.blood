@@ -46,7 +46,7 @@ priv fn try_extended_host_native_a(
     }
 
     // ── Genuine JNI native registration hooks (HotSpot VM boundary) ──
-    if (name == "registerNatives" || name == "initIDs") && desc == "()V" {
+    if (name == "registerNatives" || name == "initIDs") && desc == "()V" && (owner.starts_with("java/") || owner.starts_with("jdk/") || owner.starts_with("sun/") || owner.starts_with("com/sun/management/")) {
         state.native_calls += 1u64
         return .Some(.None)
     }
@@ -333,15 +333,6 @@ priv fn try_extended_host_native_b(
             state.native_calls += 1u64
             let ls = state.sys_props.lookup("line.separator") ?? "\n"
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move ls) }))
-        }
-        if (name == "loadLibrary" || name == "load") && desc == "(Ljava/lang/String;)V" {
-            state.native_calls += 1u64
-            let library = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-            if HostLibs.load_library(state.sys_props.lookup("java.home") ?? "", library) is .Some(why) {
-                let ex = state.heap.alloc_host_exception("java/lang/UnsatisfiedLinkError", why)
-                fail .UncaughtException { ref_id: ex, pc: 0u64 }
-            }
-            return .Some(.None)
         }
     }
 

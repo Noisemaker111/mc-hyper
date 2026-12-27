@@ -178,11 +178,10 @@ priv fn is_jdk_class(classpath: ClassPathIndex, name: str) -> bool {
     }
 }
 
-/// JVMS §2.10: the handler covering `pc` for a failure, turning a VM error into its Java exception.
+/// The Java exception a VM error is to Java code; `.None` for one that ends the VM.
 /// @derived JVMS §2.10
-priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: JvmError) -> Option<(u64, u32)> {
-    if vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.is_empty() { return .None }
-    let ex: u32 = match fault {
+fn fault_exception(mut vm: Vm, fault: JvmError) -> Option<u32> {
+    .Some(match fault {
         .UncaughtException { ref_id, .. } => ref_id
         .NullPointer { .. } => vm.state.heap.alloc_host_exception("java/lang/NullPointerException", "")
         .StackOverflow { .. } => vm.state.heap.alloc_host_exception("java/lang/StackOverflowError", "")
@@ -198,7 +197,14 @@ priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: J
             vm.state.heap.alloc_host_exception("java/lang/UnsatisfiedLinkError", "${class_name.replace("/", ".")}.$name")
         }
         _ => return .None
-    }
+    })
+}
+
+/// JVMS §2.10: the handler covering `pc` for a failure, turning a VM error into its Java exception.
+/// @derived JVMS §2.10
+priv fn catch_in_frame(mut vm: Vm, cidx: u64, method_idx: u64, pc: u64, fault: JvmError) -> Option<(u64, u32)> {
+    if vm.classes.view_of()[cidx].methods.view_of()[method_idx].exception_table.is_empty() { return .None }
+    let .Some(ex) = fault_exception(mut vm, fault) else { return .None }
     let handler = find_exception_handler(
         vm.classes.view_of(),
         vm.classes.view_of()[cidx],
