@@ -14,7 +14,10 @@ export const STAGE = { floor: 99, top: 112 };
 
 const SILENT = /^(keep_alive|ping|chunk_batch_|bundle_delimiter|update_time|update_light|entity_velocity|entity_head_rotation|entity_look|entity_move|rel_entity_move|sync_entity|entity_teleport|statistics|acknowledge_player_digging|transaction|update_view|unload_chunk|world_particles|spawn_position|declare_commands|tags|declare_recipes|recipe|unlock_recipes|advancements|player_info|player_remove|custom_payload|craft_progress_bar|block_break_animation|difficulty|abilities|server_data|entity_update_attributes|set_ticking|step_tick|simulation_distance|initialize_world_border|tab_complete|feature_flags|map|swing_animation|world_border)/;
 /** Pushes of packet names whose meaning moved between releases onto one. */
-const text = (v: any): string => {
+const text = (v: any): string => untimed(told(v));
+/** CoreProtect ends a lookup with how long its own machine took over it. */
+const untimed = (line: string) => line.replace(/(Time taken: )[0-9.]+( seconds)/g, "$1?$2");
+const told = (v: any): string => {
   if (v === undefined || v === null) return "";
   if (typeof v !== "string") return words(v as Nbt);
   try { return words(JSON.parse(v)); } catch { return v; }
