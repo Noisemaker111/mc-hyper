@@ -174,6 +174,9 @@ final class Hooks {
         return all.toString();
     }
 
+    /** "" when a method hands out a field of the class only to mods' code that was read ({@code known-hooks.txt}, under the field's name), else what is in the way. */
+    static String handsOut(byte[] bytes, MethodNode m, String field) { return accept(bytes, m, String.valueOf(mixinOf(m)), field); }
+
     private static String accept(byte[] bytes, MethodNode hook, String mixin, String target) {
         String id = mixin + " " + target + " " + ShapeHash.ofMethod(bytes, hook.name, hook.desc);
         return KNOWN.contains(id) ? "" : "a mod's hook not known to be harmless: " + id;
