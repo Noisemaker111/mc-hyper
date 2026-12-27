@@ -22,6 +22,7 @@ public abstract class FamilyPatch {
         new RidersPatch(),
         new SidePatch(), // after LanePatch, which moves other steps of the same class
         new SweepPatch(),
+        new StackPatch(),
         new TagPatch(),
         new TerrainPatch(),
         new BeardPatch(),
