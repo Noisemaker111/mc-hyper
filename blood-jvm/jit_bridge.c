@@ -1,6 +1,10 @@
 /* Executable memory and entry for the baseline compiler (`jit_compile.blood` writes the x86-64 code).
- * Code pages are writable or executable, never both. One OS thread runs the VM and compiled code always returns
- * before the VM installs or links, so nothing is live in a page while it changes. */
+ * Code memory is mapped twice: a view that can be written and one that can be run, never both in one view, so
+ * installing a method is a copy and changes no page's rights. Installed code is not changed again: links are cells
+ * outside it (`jvm_jit_cells`). */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* mremap */
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -12,6 +16,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sys/mman.h>
 #endif
 #endif
@@ -215,30 +220,38 @@ typedef struct {
 /* Blocks of the method table never move, and each thread fills its own code chunk, so parallel VMs (the test
  * runner's) share nothing but the handle counter. */
 #define BLOCK 1024u
+#define CHUNK ((size_t)1 << 20)
 static jit_method *blocks[4096];
 static uint32_t method_count;
-static _Thread_local uint8_t *chunk;
+static _Thread_local uint8_t *chunk; /* the view that runs */
+static _Thread_local ptrdiff_t chunk_write; /* from there to the same bytes in the view that is written */
 static _Thread_local size_t chunk_used, chunk_size;
 
-static uint8_t *chunk_alloc(size_t n) {
+/* Both views of `n` fresh bytes (whole pages): false when there are none. */
+static int chunk_map(size_t n, uint8_t **run, uint8_t **write) {
 #if defined(_WIN32)
-    return VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    HANDLE whole = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)((uint64_t)n >> 32), (DWORD)n, NULL);
+    if (whole == NULL) return 0;
+    *write = MapViewOfFile(whole, FILE_MAP_WRITE, 0, 0, n);
+    *run = MapViewOfFile(whole, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, n);
+    CloseHandle(whole); /* the views keep it */
+    return *write != NULL && *run != NULL;
 #else
-    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? NULL : p;
+    void *w = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    if (w == MAP_FAILED) return 0;
+    void *x = mremap(w, 0, n, MREMAP_MAYMOVE); /* length 0: the same pages once more */
+    if (x == MAP_FAILED || mprotect(x, n, PROT_READ | PROT_EXEC) != 0) return 0;
+    *write = w;
+    *run = x;
+    return 1;
 #endif
 }
 
-static int protect(uint8_t *p, size_t n, int exec) {
-#if defined(_WIN32)
-    DWORD old;
-    if (!VirtualProtect(p, n, exec ? PAGE_EXECUTE_READ : PAGE_READWRITE, &old)) return 0;
-    if (exec) FlushInstructionCache(GetCurrentProcess(), p, n);
-    return 1;
-#else
-    return mprotect(p, n, exec ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE) == 0;
+#if !defined(_WIN32)
+/* A copy of the process (`jvm_posix_copy_process`) sees the same pages: it fills a chunk of its own. */
+static void chunk_leave(void) { chunk = NULL; }
+static void chunk_watch(void) { pthread_atfork(NULL, NULL, chunk_leave); }
 #endif
-}
 
 static jit_method *method_of(uint32_t handle) {
     return &blocks[(handle - 1) / BLOCK][(handle - 1) % BLOCK];
@@ -249,19 +262,27 @@ static jit_method *method_of(uint32_t handle) {
 uint32_t jvm_jit_install(const uint8_t *code, size_t n, const uint32_t *offsets, size_t count, uint32_t call_entry) {
     size_t need = (n + 15) & ~(size_t)15;
     if (chunk == NULL || chunk_used + need > chunk_size) {
-        size_t size = need > (1u << 20) ? (need + 4095) & ~(size_t)4095 : (1u << 20);
-        uint8_t *fresh = chunk_alloc(size);
-        if (fresh == NULL) return 0;
-        chunk = fresh;
+#if !defined(_WIN32)
+        static pthread_once_t watched = PTHREAD_ONCE_INIT;
+        pthread_once(&watched, chunk_watch);
+#endif
+        size_t size = need > CHUNK ? (need + 4095) & ~(size_t)4095 : CHUNK;
+        uint8_t *run, *write;
+        if (!chunk_map(size, &run, &write)) {
+            fputs("blood-jvm: cannot map memory for compiled code\n", stderr);
+            abort();
+        }
+        chunk = run;
+        chunk_write = write - run;
         chunk_size = size;
         chunk_used = 0;
-    } else if (!protect(chunk, chunk_size, 0)) {
-        return 0;
     }
     uint8_t *at = chunk + chunk_used;
-    memcpy(at, code, n);
+    memcpy(at + chunk_write, code, n);
     chunk_used += need;
-    if (!protect(chunk, chunk_size, 1)) return 0;
+#if defined(_WIN32)
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+#endif
     uint32_t *copy = malloc(count * sizeof *copy);
     if (copy == NULL) return 0;
     memcpy(copy, offsets, count * sizeof *copy);
