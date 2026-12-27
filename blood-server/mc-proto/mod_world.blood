@@ -1013,14 +1013,15 @@ priv fn pack_tick_player(mut conn: ConnState, now: i64, mut host: WorldHost) nee
     if earned != 0i32 { give_points(mut conn, earned) }
 }
 
-/// Gives each carried item of a mod its turn, and says whether any had one. The game's own items have theirs from the
-/// Blood server. Each list counts its places from 0, armour and the off hand too, as the game does.
+/// Gives each carried item of a mod its turn, and says whether any had one. The game's own items have theirs
+/// from the Blood server.
 ///
 /// @derived net/minecraft/world/entity/player/Inventory.tick
 priv fn pack_tick_items(player: u32, mut host: WorldHost) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let inventory: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7514")
     let level: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_6002")
     let any: bool = false
+    let before: i32 = 0
     for list in ["field_7547", "field_7548", "field_7544"] {
         let held: u32 = host.pack.vm.view_of()[0u64].object_field(host.pack.vm.view_of()[0u64].object_field(inventory, list), "field_11115")
         let places: u64 = host.pack.vm.view_of()[0u64].objects_of(host.pack.vm.view_of()[0u64].object_field(held, "a")).len()
@@ -1037,12 +1038,25 @@ priv fn pack_tick_items(player: u32, mut host: WorldHost) -> bool needs { std.sy
             if known.is_none() { host.pack.side.item_turns.insert(item, turns) }
             if !turns { continue }
             any = true
-            let place: i32 = i.to_i64().to_i32()
+            let place: i32 = carried_place(host.pack.neoforge, before, i.to_i64().to_i32())
             let selected: i32 = if host.pack.vm.view_of()[0u64].number_of(inventory, "field_7545") == place { 1i32 } else { 0i32 }
             let _had = pack_call(mut host, stack, "method_7917", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_1297;IZ)V", [.Ref { id: level }, .Ref { id: player }, .Int { v: place }, .Int { v: selected }])?
         }
+        before += places.to_i64().to_i32()
     }
     any
+}
+
+/// The place an item is told it has. The game counts each list from 0, armour and the off hand too; NeoForge counts on
+/// through all of them, so worn armour has 36 to 39 and never passes for the item in hand.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.tick
+priv fn carried_place(neoforge: bool, before: i32, i: i32) -> i32 { if neoforge { before + i } else { i } }
+
+test "worn armour is told its own place on NeoForge and its place in the list elsewhere" {
+    assert(carried_place(true, 36, 0) == 36)
+    assert(carried_place(true, 40, 0) == 40)
+    assert(carried_place(false, 36, 0) == 0)
 }
 
 /// Takes over what a player has newly done of the mods' advancements.
