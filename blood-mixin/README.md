@@ -26,7 +26,7 @@ blood lint classfile.blood writer.blood mixin_meta.blood jar_zip.blood weaver.bl
 blood build -o blood-mixin
 ```
 
-Checked 2026-12-25: `blood-t3 blood-mixin -- test` passes, with the tests of every package that depends on it.
+Checked 2026-12-25: `blood test` passes, with the tests of every package that depends on it.
 
 ## Verified Real-JAR Results (Linux build host, JDK 25 `javap -v` + `java -Xverify:all`)
 

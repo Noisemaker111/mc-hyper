@@ -877,17 +877,19 @@ priv fn pack_take_progress(mut conn: ConnState, player: u32, now: i64, mut host:
     let _seen = pack_call(mut host, changed, "clear", "()V", [])?
 }
 
-/// The game's own advancements are judged by the Blood server, so the layer stops listening for them.
+/// The game's own advancements are judged by the Blood server, so the layer listens for the mods' alone. The game's way to
+/// stop for one advancement leaves what is not yet done, so all are stopped and the mods' begun again.
 ///
-/// @derived net/minecraft/server/PlayerAdvancements.unregisterListeners
+/// @derived net/minecraft/server/PlayerAdvancements.stopListening, registerListeners
 priv fn pack_own_advancements(player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let server = host.pack.vm.view_of()[0u64].state.image.server
     let all = pack_object(mut host, pack_object(mut host, server, "method_3851", "()Lnet/minecraft/class_2989;", [])?, "method_12893", "()Ljava/util/Collection;", [])?
     let list = host.pack.hold(pack_object(mut host, all, "toArray", "()[Ljava/lang/Object;", [])?)
     let done = host.pack.vm.view_of()[0u64].object_field(player, "field_13970")
+    let _stopped = pack_call(mut host, done, "method_12881", "()V", [])?
     for holder in host.pack.vm.view_of()[0u64].objects_of(list) {
         let space = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(holder, "comp_1919"), "method_12836", "()Ljava/lang/String;", [])?
-        if host.pack.vm.view_of()[0u64].text_of(space) == "minecraft" { let _left = pack_call(mut host, done, "method_12880", "(Lnet/minecraft/class_8779;)V", [.Ref { id: holder }])? }
+        if host.pack.vm.view_of()[0u64].text_of(space) != "minecraft" { let _listens = pack_call(mut host, done, "method_12874", "(Lnet/minecraft/class_8779;)V", [.Ref { id: holder }])? }
     }
 }
 
@@ -926,14 +928,33 @@ priv enum PackDeed {
     Mined { pos: mc_world.BlockPos, state: u32 },
 }
 
+/// The double's arm is as far into its swing as the player's: the game starts no new one in the first half of the last, and
+/// the double, which has no ticks of its own, would start one with every click.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+priv fn pack_lend_swing(conn: ConnState, player: u32, mut host: WorldHost) {
+    host.pack.vm[0u64].set_number_field(player, "field_6252", if conn.swing.is_some() { 1i32 } else { 0i32 })
+    host.pack.vm[0u64].set_number_field(player, "field_6279", conn.swing ?? 0i32)
+}
+
+/// Takes over a swing the mods' or the game's code has begun, which the double has told its client and those around of.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+priv fn pack_take_swing(mut conn: ConnState, player: u32, host: WorldHost) {
+    let vm = host.pack.vm.view_of()
+    if vm[0u64].number_of(player, "field_6252") != 0i32 { conn.swing = .Some(vm[0u64].number_of(player, "field_6279")) }
+}
+
 /// @derived none
 priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack_sync(slots[idx].conn, mut host)?
+    let .Some(double) = pack_player_at(host, slots[idx].conn.id) else { return }
+    let player: u32 = host.pack.side.players[double].player
+    pack_lend_swing(slots[idx].conn, player, mut host)
     match deed {
         .Packet { id, payload } => pack_feed(mut host, slots[idx].conn.id, id, payload.view_of())?
         .Break { pos } => {
-            let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
-            let rules = host.pack.vm.view_of()[0u64].object_field(host.pack.side.players[at].player, "field_13974")
+            let rules = host.pack.vm.view_of()[0u64].object_field(player, "field_13974")
             let where_at = pack_pos(mut host, pos)?
             let _broke = pack_call(mut host, rules, "method_14266", "(Lnet/minecraft/class_2338;)Z", [.Ref { id: where_at }])?
         }
@@ -948,6 +969,7 @@ priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host:
             let _mined = pack_call(mut host, stack, "method_7952", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1657;)V", [.Ref { id: level }, .Ref { id: broken }, .Ref { id: where_at }, .Ref { id: player }])?
         }
     }
+    pack_take_swing(mut slots[idx].conn, player, host)
     pack_take_world(mut slots, mut host)?
     pack_take_player(mut slots, idx, mut host)?
     pack_pass_packets(mut slots, mut host)?
