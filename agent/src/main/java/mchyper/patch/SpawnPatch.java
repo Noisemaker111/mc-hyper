@@ -40,7 +40,8 @@ public final class SpawnPatch extends FamilyPatch implements Opcodes {
             swap(c, "mobsAt", MOBS, HOOKS, "getPotentialSpawns", POTENTIAL, "potential", 2);
             swap(c, "isValidSpawnPostitionForType", VALID, SPAWNER, "canSpawnMobAt", MAY, "may", 1);
             swap(c, "isValidSpawnPostitionForType", VALID, W + "entity/SpawnPlacements", "isSpawnPositionOk", STANDS, "stands", 1);
-            for (MethodNode m : c.methods) if (m.name.equals("mobsAt") || m.name.equals("canSpawnMobAt")) m.access = m.access & ~ACC_PRIVATE | ACC_PUBLIC;
+            Hooks.door(c, Hooks.method(c, "mobsAt", MOBS));
+            Hooks.door(c, Hooks.method(c, "canSpawnMobAt", MAY));
             AroundPatch.define(c, "HyperSpawn", null);
             ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             c.accept(w);

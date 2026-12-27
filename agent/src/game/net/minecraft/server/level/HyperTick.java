@@ -218,11 +218,24 @@ public final class HyperTick {
         }
         spawns = null;
         if (spawning) l.tickCustomSpawners(of.spawnEnemies, of.spawnFriendlies);
+        tell();
+        return true;
+    }
+
+    /** Sends what changed in each chunk to its players, in the walk's order; a chunk nothing was reported of has nothing to send. */
+    private void tell() {
+        boolean idle = Ticks.IDLE.on(), check = idle && Ticks.IDLE.sample();
         for (int i = 0; i < count; i++) {
             int row = order.get(i);
-            holders[row].broadcastChanges(chunks[row]);
+            ChunkHolder h = holders[row];
+            if (idle && !Ticks.news[row]) {
+                if (!check || !h.hasChangedSections && h.skyChangedLightSectionFilter.isEmpty() && h.blockChangedLightSectionFilter.isEmpty()) continue;
+                Ticks.IDLE.mismatch("chunk " + chunks[row].getPos().x + " " + chunks[row].getPos().z + " changed and nobody said");
+            }
+            Ticks.news[row] = h.getClass() != ChunkHolder.class; // another kind of holder is always asked
+            h.broadcastChanges(chunks[row]);
         }
-        return true;
+        if (check) Ticks.IDLE.verified();
     }
 
     // ---- what the walk reads ----
@@ -249,7 +262,11 @@ public final class HyperTick {
             int row = c.mchyper$row - 1;
             if (row < 0 || chunks[row] != c) row = room ? row(c) : -1;
             if (row < 0) { room = false; continue; }
-            holders[row] = h;
+            if (holders[row] != h) {
+                holders[row] = h;
+                Ticks.news[row] = true;
+                if (Ticks.IDLE.on()) h.mchyper$row = row + 1;
+            }
             seen[row] = listing;
             if (n == listed.length) listed = Arrays.copyOf(listed, n * 2);
             listed[n++] = row;
@@ -308,6 +325,7 @@ public final class HyperTick {
         c.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE).mchyper$row = 0;
         c.mchyper$row = 0;
         chunks[row] = null;
+        if (Ticks.IDLE.on() && holders[row].mchyper$row == row + 1) holders[row].mchyper$row = 0;
         holders[row] = null;
         Ticks.free(row);
     }

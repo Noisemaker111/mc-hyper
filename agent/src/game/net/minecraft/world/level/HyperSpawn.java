@@ -53,7 +53,7 @@ public final class HyperSpawn {
 
     /** Stands in for {@code canSpawnMobAt}; "no" may also mean that the creature cannot stand there, which the game asks next and answers the same way. */
     static boolean may(ServerLevel l, StructureManager s, ChunkGenerator g, MobCategory c, SpawnerData d, BlockPos p) {
-        if (!Spawns.PART.on()) return NaturalSpawner.canSpawnMobAt(l, s, g, c, d, p);
+        if (!Spawns.PART.on()) return NaturalSpawner.mchyper$open$canSpawnMobAt(l, s, g, c, d, p);
         Last t = LAST.get();
         WeightedRandomList<SpawnerData> list = t.at == p && t.kind == c && t.x == p.getX() && t.y == p.getY() && t.z == p.getZ() ? t.list : null;
         t.list = null;
@@ -61,7 +61,7 @@ public final class HyperSpawn {
         t.stands = null;
         if (!OWN.get(g.getClass())) {
             Spawns.PART.fallback();
-            return NaturalSpawner.canSpawnMobAt(l, s, g, c, d, p);
+            return NaturalSpawner.mchyper$open$canSpawnMobAt(l, s, g, c, d, p);
         }
         boolean check = Spawns.PART.sample();
         SpawnPlacementType how = SpawnPlacements.getPlacementType(d.type);
@@ -85,7 +85,7 @@ public final class HyperSpawn {
     /** The game's own list, before mods have their say. */
     private static WeightedRandomList<SpawnerData> made(Last t, ServerLevel l, StructureManager s, ChunkGenerator g, MobCategory c, BlockPos p) {
         t.asking = true;
-        try { return NaturalSpawner.mobsAt(l, s, g, c, p, null); } finally { t.asking = false; t.list = null; }
+        try { return NaturalSpawner.mchyper$open$mobsAt(l, s, g, c, p, null); } finally { t.asking = false; t.list = null; }
     }
 
     /** Stands in for {@code SpawnPlacements.isSpawnPositionOk} right after {@link #may}: answered already when that said yes. */

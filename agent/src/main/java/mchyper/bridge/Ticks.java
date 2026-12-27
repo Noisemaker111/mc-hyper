@@ -14,6 +14,9 @@ public final class Ticks {
     public static final int ROWS = 8192, ROW = 208, CODES = 8, HEIGHTS = 72, SECTIONS = 64, MAPS = 24576, WORDS = 128;
     /** A code of a section without room for a map: ask the game. */
     public static final int ASK = -5;
+    /** Chunks with nothing to tell their players are passed over (patch/IdlePatch); by row, whether one may have something. */
+    public static final Around.Part IDLE = new Around.Part("chunk-tick.idle-chunks");
+    public static final boolean[] news = new boolean[ROWS];
     /** Goes up whenever which chunks tick could have changed. */
     public static int lists;
     /** Chunks where what may happen could have changed, in any level, in the order it did; each level reads on from where it was. Emptied when full, and {@link #emptied} goes up. */
@@ -119,6 +122,9 @@ public final class Ticks {
 
     /** A mod left work for the chunk's next tick. */
     public static void wants(int at) { if (at != 0) set(at - 1, 2, get(at - 1, 2) | 16); }
+
+    /** A block or the light of a chunk changed; {@code at} is one more than the row. */
+    public static void news(int at) { if (at != 0) news[at - 1] = true; }
 
     public static void listed() { lists++; }
 

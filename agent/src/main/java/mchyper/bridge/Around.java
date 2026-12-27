@@ -89,6 +89,7 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperStacks")) Stacks.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperBright")) Brights.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperTickets")) Tickets.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperSpawn")) Spawns.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }
