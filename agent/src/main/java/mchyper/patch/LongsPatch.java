@@ -35,20 +35,26 @@ public final class LongsPatch extends FamilyPatch implements Opcodes {
         }
     }
 
-    /** Asks HyperLongs before the loop is set up, and goes to where the loop ends if it did the work. */
+    /** Asks HyperLongs before the loop is set up, and is done if that did the work. */
     private static void instead(MethodNode m) throws Exception {
         JumpInsnNode loop = null;
         for (AbstractInsnNode i : m.instructions) if (i.getOpcode() == IF_ICMPGE) { if (loop != null) throw new Exception(m.name + " has two loops"); loop = (JumpInsnNode) i; }
-        AbstractInsnNode zero = loop;
-        while (zero != null && zero.getOpcode() != ICONST_0) zero = zero.getPrevious(); // the loop's count begins
-        if (zero == null) throw new Exception(m.name + " has no loop");
+        AbstractInsnNode first = loop;
+        while (first != null && first.getOpcode() != POP) first = first.getPrevious(); // how many there are is written
+        if (first == null) throw new Exception(m.name + " has no loop");
+        first = first.getNext();
         InsnList l = new InsnList();
         l.add(new VarInsnNode(ALOAD, 0));
         l.add(new VarInsnNode(ALOAD, 0));
         l.add(new FieldInsnNode(GETFIELD, BUF, "source", SOURCE));
         l.add(new VarInsnNode(ALOAD, 1));
         l.add(new MethodInsnNode(INVOKESTATIC, NET + "HyperLongs", "write", "(L" + BUF + ";" + SOURCE + "[J)Z", false));
-        l.add(new JumpInsnNode(IFNE, loop.label));
-        m.instructions.insertBefore(zero, l);
+        LabelNode go = new LabelNode();
+        l.add(new JumpInsnNode(IFEQ, go));
+        l.add(new VarInsnNode(ALOAD, 0));
+        l.add(new InsnNode(ARETURN));
+        l.add(go);
+        l.add(new FrameNode(F_SAME, 0, null, 0, null));
+        m.instructions.insertBefore(first, l);
     }
 }

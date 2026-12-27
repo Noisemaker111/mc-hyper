@@ -176,12 +176,22 @@ async function bench(libraries: string, region: string, only?: string[]) {
     // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
     const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
     const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "LongsFamily", "SaveFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily"];
+    if (patched) await woven(java, `${await dep("asm")}:${patched}:${base}`, [patched, game]);
     return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only);
   }
   const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (each pair is interleaved: compare ratios, not times)`);
   await $`${java} ${open} -cp ${cp} NoiseBench ${lib}`.cwd(out); // the game's logger writes logs/ where it runs
   await $`${java} ${open} -cp ${cp} ZipBench ${lib} ${resolve(region)}`.cwd(out);
+}
+
+/** Java's verifier over every class of the game as Mixin leaves them, after the drop-in's patches (agent/bench/WovenCheck.java): one it refuses stops a modded server as it starts. */
+async function woven(java: string, classpath: string, games: string[]) {
+  const to = join(out, "bench-out", "WovenCheck");
+  const r = await $`${java} -Xmx3G -javaagent:${join(out, "mc-hyper.jar")}=out=${to} -cp ${classpath} WovenCheck ${games.join(":")}`.cwd(out).quiet().nothrow();
+  const text = r.stdout.toString(), end = text.match(/^WOVEN (\d+) (\d+) (\d+)$/m), bad = text.match(/^REFUSED .*$/gm) ?? [];
+  if (r.exitCode !== 0 || !end || bad.length || +end[1] < 5000) throw new Error(`the game's classes with the drop-in's patches do not verify:\n${bad.join("\n") || (text + r.stderr).slice(-2500)}`);
+  console.log(`${end[1]} classes of the game, framed as Mixin does and patched: all verify`);
 }
 
 /**
