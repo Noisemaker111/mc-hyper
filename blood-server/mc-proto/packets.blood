@@ -1390,22 +1390,27 @@ pub fn decode_sign_update(payload: [u8]) -> SignUpdatePacket fails { WireError }
     }
 }
 
+/// What a player may do beyond walking, and how fast.
+///
+/// @derived net/minecraft/world/entity/player/Abilities
+@derive(Copy, Eq, Show)
+pub struct Abilities {
+    pub invulnerable: bool
+    pub flying: bool
+    pub may_fly: bool
+    /// Breaks at a touch and builds without spending.
+    pub instant: bool
+    pub fly_speed: f32
+    pub walk_speed: f32
+}
+
 /// Encodes `PlayerAbilitiesS2C` (`0x38`) for Vanilla 1.21.1.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundPlayerAbilitiesPacket.write
-pub fn encode_player_abilities(game_mode: i32, flying: bool, may_fly: bool, invulnerable: bool) -> Vec<u8> {
-    let given: u8 = (if may_fly { 0x04u8 } else { 0u8 }) | (if invulnerable { 0x01u8 } else { 0u8 })
-    let by_mode: u8 = if game_mode == 1 {
-        0x01u8 | 0x04u8 | 0x08u8 | (if flying { 0x02u8 } else { 0u8 })
-    } else if game_mode == 3 {
-        0x01u8 | 0x02u8 | 0x04u8
-    } else {
-        if flying && may_fly { 0x02u8 } else { 0u8 }
-    }
-    let flags: u8 = given | by_mode
+pub fn encode_player_abilities(a: Abilities) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(9u64)
-    out.push_byte(flags)
-    write_f32_be(mut out, 0.05f32)
-    write_f32_be(mut out, 0.1f32)
+    out.push_byte((if a.invulnerable { 0x01u8 } else { 0u8 }) | (if a.flying { 0x02u8 } else { 0u8 }) | (if a.may_fly { 0x04u8 } else { 0u8 }) | (if a.instant { 0x08u8 } else { 0u8 }))
+    write_f32_be(mut out, a.fly_speed)
+    write_f32_be(mut out, a.walk_speed)
     std.bytes.Bytes.into_vec(move out)
 }

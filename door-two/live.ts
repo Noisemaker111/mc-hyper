@@ -37,10 +37,14 @@ function build(): string {
   return out;
 }
 
-const freePort = () => { const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }), p = s.port; s.stop(true); return p; };
-async function start(binary: string, dir: string, own: string) {
-  const port = freePort(), rcon = freePort(), log = join(own, "server.log");
+const free = () => { const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }), p = s.port; s.stop(true); return p; };
+function ports(dir: string): [number, number] {
+  const [port, rcon] = [free(), free()];
   appendFileSync(join(dir, "server.properties"), `server-port=${port}\nserver-ip=127.0.0.1\nenable-rcon=true\nrcon.port=${rcon}\nrcon.password=${PASSWORD}\n`);
+  return [port, rcon];
+}
+async function start(binary: string, dir: string, own: string, [port, rcon]: [number, number]) {
+  const log = join(own, "server.log");
   const child = Bun.spawn([binary, "--pack", dir, "--host", "127.0.0.1", "--write-world", "--aot-cache", join(own, "compiled")],
     { cwd: dir, env: { ...process.env, JAVA_HOME: dirname(dirname(javaFor(def.mc))) }, stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log) });
   const said = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
@@ -151,6 +155,71 @@ async function knife(me: Me) {
   await me.command(`gamemode survival ${NAME}`);
 }
 
+const number = async (me: Me, path: string) => parseFloat((await me.data(`${NAME} ${path}`)) || "NaN");
+const ground = async (me: Me) => { for (const c of ["fill 0 @99 0 15 @99 15 minecraft:stone", "fill 0 @100 0 15 @110 15 minecraft:air"]) await me.command(c); };
+/** What is left of the food after three seconds of a hunger that takes a point and more every four ticks. */
+async function hungry(me: Me): Promise<number> {
+  await me.command(`effect give ${NAME} minecraft:hunger 3 200`);
+  await Bun.sleep(3300);
+  return number(me, "foodLevel");
+}
+/** Bombs fall on the player until they are dead; the words of the death, in the order of packets. */
+async function bombed(me: Me): Promise<string[]> {
+  const words: string[] = [];
+  me.heard = (packet, body) => { if (/^(death_combat_event|system_chat)$/.test(packet)) for (const m of body.toString("latin1").matchAll(/death\.attack\.[a-z_.]+/g)) words.push(`${packet} ${m[0].replace(/^death\.attack\.(thrown|explosion)$/, "of a bomb")}`); };
+  for (let i = 0; i < 12 && (await number(me, "Health")) > 0; i++) {
+    await me.command("summon supplementaries:bomb 8.5 @103 8.5 {Motion:[0.0,-0.5,0.0]}");
+    await Bun.sleep(900);
+  }
+  me.heard = undefined;
+  return words;
+}
+/** A mod's own code acting on the player: the effects of Farmer's Delight, and Supplementaries' bombs. */
+async function body(me: Me) {
+  const speed = `active_effects[{id:"minecraft:speed"}].duration`;
+  await me.command(`gamemode creative ${NAME}`);
+  await me.command("setblock 10 @100 8 farmersdelight:apple_pie");
+  await Bun.sleep(300);
+  me.useOn(10, 100, 8);
+  await Bun.sleep(3000);
+  const left = await number(me, speed);
+  me.useOn(10, 100, 8);
+  await Bun.sleep(150);
+  // PieBlock.consumeBite gives the slice's Speed, 600 ticks, again.
+  check("a slice of apple pie three seconds after another gives Speed its whole time again", [left < 560, (await number(me, speed)) > 580], [true, true]);
+  await ground(me);
+  await me.command(`gamemode survival ${NAME}`);
+  await me.command(`effect clear ${NAME}`);
+  await me.command(`effect give ${NAME} farmersdelight:nourishment 900`);
+  // NourishmentEffect.applyEffectTick takes the exhaustion away every tick.
+  check("Nourishment keeps a hungry player fed", await hungry(me), 20);
+  await me.command(`effect clear ${NAME}`);
+  check("  without it they hunger", (await hungry(me)) < 20, true);
+  for (const keep of [true, false]) {
+    for (const c of [`gamerule keepInventory ${keep}`, `effect clear ${NAME}`, `clear ${NAME}`, "kill @e[type=!minecraft:player]", `item replace entity ${NAME} hotbar.3 with minecraft:diamond 5`, `experience set ${NAME} 10 levels`]) await me.command(c);
+    await Bun.sleep(3300);
+    // BombEntity.onHitEntity hurts for 1 and explodes; ServerPlayer.die tells the player, then everybody.
+    check(`bombs kill, keepInventory ${keep}`, await bombed(me), ["death_combat_event of a bomb", "system_chat of a bomb"]);
+    const lies = async (kind: string) => /passed/.test(await me.command(`execute if entity @e[type=minecraft:${kind}]`));
+    check("  what lies there: things, experience", [await lies("item"), await lies("experience_orb")], [!keep, !keep]);
+    await ground(me);
+    me.respawn();
+    await Bun.sleep(800);
+    check("  what they rise with: diamonds, levels, health", [await number(me, "Inventory[{Slot:3b}].count"), await number(me, "XpLevel"), await number(me, "Health")], keep ? [5, 10, 20] : [NaN, 0, 20]);
+    await me.command("kill @e[type=!minecraft:player]");
+    await me.command(`tp ${NAME} 8.5 @100 8.5`);
+    await Bun.sleep(500);
+    me.walk(8.5, 100, 8.5);
+  }
+  await me.command(`clear ${NAME}`);
+}
+/** After a restart: what the mods gave is still there and still works. */
+async function again(me: Me) {
+  check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
+  check("  and keeps a hungry player fed", await hungry(me), 20);
+  if (def.loader === "fabric") check("RebornCore's flyspeed is kept", near(await number(me, "abilities.flySpeed")), 0.15);
+}
+
 const PACKS: Record<string, (me: Me) => Promise<void>> = {
   "fabric-1.21.1": async (me) => {
     await knife(me);
@@ -175,6 +244,11 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("on, its blow is stronger by", near((await blow(me)) - off), 20);
     check("  and costs", await component(me, energy), 1000000 - 300);
     check("the client is told its speed", amounts.get("techreborn:nano_saber_attack_speed"), 3);
+    await body(me);
+    // RebornCoreCommands.flySpeed: a twentieth for each.
+    me.type("/reborncore flyspeed 3");
+    await Bun.sleep(500);
+    check("RebornCore's flyspeed 3", near(await number(me, "abilities.flySpeed")), 0.15);
   },
   "neoforge-1.21.1": async (me) => {
     await knife(me);
@@ -189,6 +263,17 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     await hold(me, "mekanism:atomic_disassembler");
     check("an empty one's blow", await blow(me), 5);
     check("  and it digs nothing", (await dig(me, "minecraft:stone", 1000)).gone, false);
+    await body(me);
+    await me.command("fill 7 @100 7 9 @102 9 minecraft:water");
+    await Bun.sleep(3000);
+    check("under water they lose their breath", (await number(me, "Air")) < 270, true);
+    // CommonPlayerTickHandler.tickEnd fills it from the tank every tick.
+    await me.command(`item replace entity ${NAME} armor.head with mekanism:scuba_mask`);
+    await me.command(`item replace entity ${NAME} armor.chest with mekanism:scuba_tank[mekanism:chemicals={chemical_tanks:[{id:"mekanism:oxygen",amount:20000L}]},mekanism:scuba_tank_mode=true]`);
+    await Bun.sleep(1000);
+    check("a scuba mask and tank give it back", await number(me, "Air"), 300);
+    await ground(me);
+    await me.command(`clear ${NAME}`);
   },
 };
 
@@ -196,20 +281,31 @@ if (!def || !PACKS[stack]) throw new Error(`no checks for ${stack}; there are: $
 const binary = build(), own = mkdtempSync(join(tmpdir(), "live-")), dir = join(own, "server");
 try {
   folder(def, dir, settings(767, "mods"), NAME, `world-${stack}`);
-  const server = await start(binary, dir, own);
-  try {
-    const me = await join_(server);
-    for (const c of ["fill 0 @99 0 15 @99 15 minecraft:stone", "fill 0 @100 0 15 @110 15 minecraft:air", `gamemode survival ${NAME}`, `clear ${NAME}`, `tp ${NAME} 8.5 @100 8.5`]) await me.command(c);
+  const at = ports(dir);
+  const play = async (what: (me: Me) => Promise<void>) => {
+    const server = await start(binary, dir, own, at);
+    try {
+      const me = await join_(server);
+      await what(me);
+      me.close("done");
+      await Bun.sleep(500);
+    } finally {
+      check("the server stops cleanly", await server.stop(), 0);
+      const wrong = server.said().split("\n").filter((l) => l.startsWith("mchyper-blood:") && /could not|failed|cannot/.test(l));
+      check("nothing a mod did failed", wrong, []);
+    }
+  };
+  await play(async (me) => {
+    await ground(me);
+    for (const c of [`gamemode survival ${NAME}`, `clear ${NAME}`, `tp ${NAME} 8.5 @100 8.5`]) await me.command(c);
     await Bun.sleep(500);
     me.walk(8.5, 100, 8.5);
     await Bun.sleep(300);
     await PACKS[stack](me);
-    me.close("done");
-  } finally {
-    check("the server stops cleanly", await server.stop(), 0);
-    const wrong = server.said().split("\n").filter((l) => l.startsWith("mchyper-blood:") && /could not|failed|cannot/.test(l));
-    check("nothing a mod did failed", wrong, []);
-  }
+    await me.command(`effect give ${NAME} farmersdelight:nourishment 900`);
+    await Bun.sleep(300);
+  });
+  await play(again);
 } finally {
   rmSync(own, { recursive: true, force: true });
 }

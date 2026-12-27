@@ -25,6 +25,8 @@ pub struct PackContent {
     pub items: Vec<PackItem> = []
     /// Every tag of the pack, as its server sends them to a client.
     pub tags: Vec<u8> = []
+    /// The names of the effects the mods registered, by their numbers from the game's last on.
+    pub effects: Vec<str> = []
 }
 
 /// @derived net/minecraft/core/Registry.byId
@@ -195,7 +197,7 @@ priv fn ModPack.read_tool(mut pack: ModPack, item: u32) -> u64 needs { std.sys.F
     facts.packed()
 }
 
-/// Every block and item after the game's own.
+/// Every block, item and effect after the game's own.
 ///
 /// @derived net/minecraft/core/registries/BuiltInRegistries.BLOCK
 pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
@@ -294,6 +296,12 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let tool = pack.read_tool(item)?
         pack.let_go_after(before)
         out.items.push(PackItem { name, key: called, shown, most, worn, tool })
+    }
+    let effects = pack.vm.view_of()[0u64].static_object(names.registries, "field_41174")
+    for id in own_effects()..pack.number(effects, "method_10204", "()I", [])? {
+        let effect = pack.object(effects, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
+        let key = pack.object(effects, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: effect }])?
+        out.effects.push(pack.text(key, "toString")?)
     }
     pack.let_go()
     pack.content = move out
