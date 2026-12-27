@@ -188,13 +188,8 @@ async function bench(libraries: string, region: string, only?: string[], countin
     const base = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
     // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
     const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-<<<<<<< HEAD
-    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily"];
+    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "SaveFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily"];
     return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only, counting);
-=======
-    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "SaveFamily", "PathFamily", "TickFamily", "BrainFamily"];
-    return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only);
->>>>>>> 8e8c54cdc5489bac03f2a8e33920860e275b9c8b
   }
   const open = "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"; // Native reads direct buffer addresses
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (each pair is interleaved: compare ratios, not times)`);
