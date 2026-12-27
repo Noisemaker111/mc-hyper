@@ -15,7 +15,7 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.level.BlockEvent;
 
 public class UpdatesFamily {
-  static final int CHANGES = 3000, LAPS = 16;
+  static final int CHANGES = 6000, LAPS = 40;
   static boolean watched;
   static long seen;
   static int sets, broken, announced, deep, deepest;
