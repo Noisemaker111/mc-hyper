@@ -37,6 +37,9 @@ public final class Around {
             return !shadow.disabled();
         }
 
+        /** Whether it was found wrong while running: what is under way goes back to the game too. */
+        public boolean off() { return shadow.disabled(); }
+
         public boolean sample() { return shadow.sample(); }
         public void count() { shadow.count(); }
         public void count(int n) { shadow.count(n); }
@@ -77,6 +80,7 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperRecipes")) Recipes.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperPack")) Packs.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTags")) Tags.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperQueue")) Queues.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }

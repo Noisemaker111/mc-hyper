@@ -17,6 +17,7 @@ public abstract class FamilyPatch {
         new MovePatch(),
         new NearPatch(), // after MovePatch, which checks and marks a section's add and remove
         new NbtPatch(),
+        new QueuePatch(),
         new RecipePatch(),
         new RidersPatch(),
         new SidePatch(), // after LanePatch, which moves other steps of the same class
