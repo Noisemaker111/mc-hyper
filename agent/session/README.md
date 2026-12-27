@@ -61,6 +61,20 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 `MCHYPER_SESSION_OPTIONS=backend=off` is the do-nothing drop-in: same outcome, **0** in every session. A deliberately wrong biome search is `fault=climate,shadow=0/1000000000`.
 
+## On GitHub's runners, 2026-12-27
+
+`gh workflow run dropin.yml --ref BRANCH` plays all five on three runners, about six minutes; the pack is fetched each time. `journey`, `base` and `rough` match the recording there but for one field, `LastPlayed` in `level.dat`, 190 to 546 ms on the harness's counted clock, on plain Java exactly as with the drop-in. That still fails the gate, so **a score from a runner reads 0 until the recording or the harness is changed by its recorder**; its speed is good to use. The workflow sets the recorder's time zone, which the game saves.
+
+`journey`, plain Java over drop-in, both at the same time, each row the runs of one version on separate 4-core runners:
+
+| version | start-up | session, whole process | launch to exit |
+| --- | --- | --- | --- |
+| before | 0.92x, 0.96x | 1.10x, 1.12x | 0.99x, 1.02x |
+| the optimising compiler kept off the drop-in's own class reading | 1.00x, 1.00x, 1.00x | 1.11x, 1.18x, 1.15x | 1.05x, 1.07x, 1.06x |
+| and off the loader's and Mixin's | 1.06x, 1.05x | 1.20x, 1.15x | 1.11x, 1.09x |
+
+The first start that costs less than plain Java's. What it was: HotSpot's own log of one start and session had the class reader's `readCode` compiled 17 times, 18.3 s of processor time, where the drop-in's whole extra compiling was 11 s.
+
 ## Result, 2026-12-26
 
 **30 of 30, and the outcome is the same as plain Java's in all five.** Trunk at `c05f39e5`; `journey` read 1.05x on the whole server process (one run, busy machine). `night` was 0 of 4 when it was first recorded: natural spawning and random ticks in Blood changed the world from tick 81 on, which `journey` could not see and the part's own 3,117 checks did not find. #100 fixed it.
