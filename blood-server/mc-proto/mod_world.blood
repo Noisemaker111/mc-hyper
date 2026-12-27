@@ -922,18 +922,38 @@ priv enum PackDeed {
     Break { pos: mc_world.BlockPos },
 }
 
+/// The double's arm is as far into its swing as the player's: the game starts no new one in the first half of the last, and
+/// the double, which has no ticks of its own, would start one with every click.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+priv fn pack_lend_swing(conn: ConnState, player: u32, mut host: WorldHost) {
+    host.pack.vm[0u64].set_number_field(player, "field_6252", if conn.swing.is_some() { 1i32 } else { 0i32 })
+    host.pack.vm[0u64].set_number_field(player, "field_6279", conn.swing ?? 0i32)
+}
+
+/// Takes over a swing the mods' or the game's code has begun, which the double has told its client and those around of.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.swing
+priv fn pack_take_swing(mut conn: ConnState, player: u32, host: WorldHost) {
+    let vm = host.pack.vm.view_of()
+    if vm[0u64].number_of(player, "field_6252") != 0i32 { conn.swing = .Some(vm[0u64].number_of(player, "field_6279")) }
+}
+
 /// @derived none
 priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack_sync(slots[idx].conn, mut host)?
+    let .Some(double) = pack_player_at(host, slots[idx].conn.id) else { return }
+    let player: u32 = host.pack.side.players[double].player
+    pack_lend_swing(slots[idx].conn, player, mut host)
     match deed {
         .Packet { id, payload } => pack_feed(mut host, slots[idx].conn.id, id, payload.view_of())?
         .Break { pos } => {
-            let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
-            let rules = host.pack.vm.view_of()[0u64].object_field(host.pack.side.players[at].player, "field_13974")
+            let rules = host.pack.vm.view_of()[0u64].object_field(player, "field_13974")
             let where_at = pack_pos(mut host, pos)?
             let _broke = pack_call(mut host, rules, "method_14266", "(Lnet/minecraft/class_2338;)Z", [.Ref { id: where_at }])?
         }
     }
+    pack_take_swing(mut slots[idx].conn, player, host)
     pack_take_world(mut slots, mut host)?
     pack_take_player(mut slots, idx, mut host)?
     pack_pass_packets(mut slots, mut host)?
