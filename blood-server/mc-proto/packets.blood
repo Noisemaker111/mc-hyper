@@ -1393,14 +1393,16 @@ pub fn decode_sign_update(payload: [u8]) -> SignUpdatePacket fails { WireError }
 /// Encodes `PlayerAbilitiesS2C` (`0x38`) for Vanilla 1.21.1.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundPlayerAbilitiesPacket.write
-pub fn encode_player_abilities(game_mode: i32, flying: bool) -> Vec<u8> {
-    let flags: u8 = if game_mode == 1 {
+pub fn encode_player_abilities(game_mode: i32, flying: bool, may_fly: bool, invulnerable: bool) -> Vec<u8> {
+    let given: u8 = (if may_fly { 0x04u8 } else { 0u8 }) | (if invulnerable { 0x01u8 } else { 0u8 })
+    let by_mode: u8 = if game_mode == 1 {
         0x01u8 | 0x04u8 | 0x08u8 | (if flying { 0x02u8 } else { 0u8 })
     } else if game_mode == 3 {
         0x01u8 | 0x02u8 | 0x04u8
     } else {
-        0u8
+        if flying && may_fly { 0x02u8 } else { 0u8 }
     }
+    let flags: u8 = given | by_mode
     let out = std.bytes.Bytes.with_capacity(9u64)
     out.push_byte(flags)
     write_f32_be(mut out, 0.05f32)

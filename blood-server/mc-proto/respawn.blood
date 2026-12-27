@@ -49,13 +49,15 @@ fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, re
         if killer.is_empty() && !slots[si].conn.striker.is_empty() { killer = "#entity.minecraft.${slots[si].conn.striker}" }
     }
     let worded: Option<str> = std.mem.replace(mut slots[si].conn.death_said, .None)
+    let wired: Option<Vec<u8>> = std.mem.replace(mut slots[si].conn.death_wire, .None)
     let silent = false
+    // A death the mods' own code brought about has the words it wrote; a plugin's words come before.
     let message: Vec<u8> = match worded {
         .Some(said) => {
             silent = said.is_empty()
             nbt_plain_text(said)
         },
-        .None => death_message(slots[si].conn.username, kind, killer, reason),
+        .None => if wired is .Some(w) { w } else { death_message(slots[si].conn.username, kind, killer, reason) },
     }
     let kill = std.bytes.Bytes.with_capacity(message.len() + 8u64)
     write_varint(mut kill, eid)
@@ -83,7 +85,7 @@ fn send_permission_level(mut conn: ConnState, host: WorldHost) {
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.onUpdateAbilities
 fn send_own_abilities(mut conn: ConnState) {
-    let out = encode_player_abilities(conn.game_mode, conn.flying)
+    let out = encode_player_abilities(conn.game_mode, conn.flying, conn.may_fly, conn.invulnerable)
     send_packet(mut conn, S2C_PLAYER_ABILITIES, out.view_of())
 }
 

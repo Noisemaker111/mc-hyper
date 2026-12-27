@@ -44,6 +44,29 @@ const DAMAGE_TYPE_INDIRECT_MAGIC: i32 = 22
 const DAMAGE_TYPE_WITHER: i32 = 45
 
 
+/// The name of any effect: the game's own, or one the pack's mods registered (`mods` has theirs, from the number after the
+/// game's last).
+///
+/// @derived net/minecraft/world/effect/MobEffect
+pub fn any_effect_name(id: i32, mods: [str]) -> str {
+    let own: str = effect_name(id)
+    if !own.is_empty() || id < 0 { return own }
+    let at: u64 = id.to_i64().to_u64() - EFFECT_NAMES.split(" ").len()
+    if at < mods.len() { mods[at].clone() } else { "" }
+}
+
+/// The number of an effect by its name, the game's own or a mod's.
+///
+/// @derived net/minecraft/world/effect/MobEffect
+pub fn any_effect_by_name(name: str, mods: [str]) -> Option<i32> {
+    if effect_by_name(name) is .Some(id) { return .Some(id) }
+    let first: u64 = EFFECT_NAMES.split(" ").len()
+    for i in 0u64..mods.len() {
+        if mods[i] == name { return .Some((first + i).to_u32().to_i32()) }
+    }
+    .None
+}
+
 /// @derived net/minecraft/world/effect/MobEffect
 priv fn effect_name(id: i32) -> str {
     let names = EFFECT_NAMES.split(" ")
@@ -348,13 +371,13 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
 /// `active_effects` of a player's file.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.readAdditionalSaveData
-pub fn read_effects(data: anvil.NbtCompound, mut out: Vec<ActiveEffect>) {
+pub fn read_effects(data: anvil.NbtCompound, mods: [str], mut out: Vec<ActiveEffect>) {
     out.clear()
     let .Some(at) = data.find_index("active_effects") else { return }
     let .List { list } = data.entries[at].tag else { return }
     for t in list.items.view_of() {
         let .Compound { compound: c } = t else { continue }
-        if effect_by_name(pd_str(c, "id")) is .Some(id) {
+        if any_effect_by_name(pd_str(c, "id"), mods) is .Some(id) {
             let visible: bool = (pd_int(c, "show_particles") ?? 1i64) != 0i64
             // A file without an icon flag shows it as it shows the particles.
             let icon: bool = (pd_int(c, "show_icon") ?? (if visible { 1i64 } else { 0i64 })) != 0i64
@@ -365,13 +388,14 @@ pub fn read_effects(data: anvil.NbtCompound, mut out: Vec<ActiveEffect>) {
 }
 
 /// @derived net/minecraft/world/effect/MobEffectInstance.save
-pub fn effects_tag(effects: [ActiveEffect]) -> anvil.NbtTag {
+pub fn effects_tag(effects: [ActiveEffect], mods: [str]) -> anvil.NbtTag {
     let items: Vec<anvil.NbtTag> = []
     for e in effects {
-        // A mod's own effect has no name here to be saved under.
-        if effect_name(e.id).is_empty() { continue }
+        // An effect no registry names cannot be saved.
+        let named: str = any_effect_name(e.id, mods)
+        if named.is_empty() { continue }
         let c = anvil.NbtCompound.with_capacity(6u64)
-        c.push("id", anvil.NbtTag.String { v: effect_name(e.id) })
+        c.push("id", anvil.NbtTag.String { v: named })
         c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() })
         c.push("duration", anvil.NbtTag.Int { v: e.ticks })
         c.push("ambient", anvil.NbtTag.Byte { v: if e.ambient { 1i8 } else { 0i8 } })
