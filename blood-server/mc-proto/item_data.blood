@@ -115,6 +115,8 @@ pub struct ToolFacts {
     /// It sweeps (the game's sword) and it puts a shield down (the game's axe), as the game's own classes of them do.
     sweeps: bool
     shields: bool
+    /// A mod's own `hurtEnemy` or `postHurtEnemy` runs for it, and says what a blow costs.
+    hits: bool
 }
 
 /// `n` held in `bits` bits, the nearest there is.
@@ -126,18 +128,18 @@ priv fn tool_capped(n: i32, bits: u64) -> u64 { std.num.min(std.num.max(n, 0i32)
 priv fn tool_bits(w: u64, from: u64, bits: u64) -> i32 { ((w >> from) & ((1u64 << bits) - 1u64)).to_i64().to_i32() }
 
 /// All of it in one number, which a stack carries: from the lowest bit 24 of how long it lasts, 4 of what a blow costs, 4
-/// of what a block costs, then one each for a mod's own `mineBlock`, sweeping and putting a shield down.
+/// of what a block costs, then one each for a mod's own `mineBlock`, sweeping, putting a shield down and a mod's own blow.
 ///
 /// @derived none
 pub fn ToolFacts.packed(t: ToolFacts) -> u64 {
-    tool_capped(t.lasts, 24u64) | (tool_capped(t.strike, 4u64) << 24u64) | (tool_capped(t.mine, 4u64) << 28u64) | ((if t.runs { 1u64 } else { 0u64 }) << 32u64) | ((if t.sweeps { 1u64 } else { 0u64 }) << 33u64) | ((if t.shields { 1u64 } else { 0u64 }) << 34u64)
+    tool_capped(t.lasts, 24u64) | (tool_capped(t.strike, 4u64) << 24u64) | (tool_capped(t.mine, 4u64) << 28u64) | ((if t.runs { 1u64 } else { 0u64 }) << 32u64) | ((if t.sweeps { 1u64 } else { 0u64 }) << 33u64) | ((if t.shields { 1u64 } else { 0u64 }) << 34u64) | ((if t.hits { 1u64 } else { 0u64 }) << 35u64)
 }
 
 /// @derived none
 pub fn tool_facts(st: ItemStack) -> Option<ToolFacts> {
     let w: u64 = st.data.tool
     if w == 0u64 { return .None }
-    .Some(ToolFacts { lasts: tool_bits(w, 0u64, 24u64), strike: tool_bits(w, 24u64, 4u64), mine: tool_bits(w, 28u64, 4u64), runs: ((w >> 32u64) & 1u64) == 1u64, sweeps: ((w >> 33u64) & 1u64) == 1u64, shields: ((w >> 34u64) & 1u64) == 1u64 })
+    .Some(ToolFacts { lasts: tool_bits(w, 0u64, 24u64), strike: tool_bits(w, 24u64, 4u64), mine: tool_bits(w, 28u64, 4u64), runs: ((w >> 32u64) & 1u64) == 1u64, sweeps: ((w >> 33u64) & 1u64) == 1u64, shields: ((w >> 34u64) & 1u64) == 1u64, hits: ((w >> 35u64) & 1u64) == 1u64 })
 }
 
 /// @derived net/minecraft/world/item/ItemStack.getMaxDamage

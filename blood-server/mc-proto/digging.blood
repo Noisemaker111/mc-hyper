@@ -140,7 +140,10 @@ priv fn dig_out(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, s
     let mode: i32 = slots[idx].conn.game_mode
     let held: ItemStack = held_stack(slots[idx].conn)
     let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
-    if mode > 1 || mode == 1 && (name.ends_with("_sword") || name == "trident" || name == "mace" || name == "debug_stick") {
+    // The game's own items that may not break blocks in creative are its sword, trident, mace and debug stick; a mod's item says so itself.
+    let state: u32 = host.get_block_in_dim(slots[idx].conn.dimension, pos) catch { _ => mc_world.AIR_STATE }
+    let refuses: bool = mode == 1 && (if host.pack.runs() && !held.is_empty() && host.books.pack.at(held.item_id).is_some() { !pack_may_break(mut slots, idx, pos, state, mut host) } else { name.ends_with("_sword") || name == "trident" || name == "mace" || name == "debug_stick" })
+    if mode > 1 || refuses {
         reject_block_change(mut slots, idx, pos, sequence, host)
         return
     }

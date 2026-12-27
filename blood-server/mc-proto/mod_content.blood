@@ -203,18 +203,23 @@ priv fn ModPack.read_tool(mut pack: ModPack, item: u32) -> (u64, u64) needs { st
     let lasts: i32 = pack.number(stack, "method_7936", "()I", [])?
     let tool = pack.object(stack, "method_57824", "(Lnet/minecraft/class_9331;)Ljava/lang/Object;", [.Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_9334", "field_50077") }])?
     let modifiers = pack.object(stack, "method_57824", "(Lnet/minecraft/class_9331;)Ljava/lang/Object;", [.Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_9334", "field_49636") }])?
-    if lasts == 0i32 && tool == 0u32 && modifiers == 0u32 { return (0u64, 0u64) }
-    let mine: i32 = if tool != 0u32 { pack.number(tool, "comp_2500", "()I", [])? } else { 0i32 }
     let base: str = jvm.game_name(pack.vm.view_of()[0u64], "net/minecraft/class_1792")
     let digger: str = pack.vm.view_of()[0u64].class_giving(item, "method_7879", "(Lnet/minecraft/class_1799;Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1309;)Z")
     let hitter: str = pack.vm.view_of()[0u64].class_giving(item, "method_59978", "(Lnet/minecraft/class_1799;Lnet/minecraft/class_1309;Lnet/minecraft/class_1309;)V")
+    let hurter: str = pack.vm.view_of()[0u64].class_giving(item, "method_7873", "(Lnet/minecraft/class_1799;Lnet/minecraft/class_1309;Lnet/minecraft/class_1309;)Z")
+    // A class of a mod's own for any of the three runs in the layer: it may spend energy rather than durability.
+    let runs: bool = !digger.is_empty() && !digger.starts_with("net/minecraft/") && digger != base
+    let hits: bool = (!hitter.is_empty() && !hitter.starts_with("net/minecraft/")) || (!hurter.is_empty() && !hurter.starts_with("net/minecraft/"))
+    if lasts == 0i32 && tool == 0u32 && modifiers == 0u32 && !runs && !hits { return (0u64, 0u64) }
+    let mine: i32 = if tool != 0u32 { pack.number(tool, "comp_2500", "()I", [])? } else { 0i32 }
     let facts = ToolFacts {
         lasts,
         mine,
         strike: if lasts > 0i32 { pack.strike_cost(hitter) } else { 0i32 },
-        runs: lasts > 0i32 && !digger.is_empty() && digger != base,
+        runs,
         sweeps: pack.is_a(item, "net/minecraft/class_1829"),
         shields: pack.is_a(item, "net/minecraft/class_1743"),
+        hits,
     }
     (facts.packed(), if modifiers != 0u32 { pack.read_blows(modifiers)? } else { 0u64 })
 }
