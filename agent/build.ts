@@ -175,7 +175,7 @@ async function bench(libraries: string, region: string, only?: string[]) {
     const base = [classes, game, game.replace(/-srg\.jar$/, "-extra.jar"), ...jars.filter((j) => !j.includes("/net/minecraft/"))].join(":");
     // The packet path includes a NeoForge handler, and movement asks NeoForge's level for entity parts: both run on NeoForge's build of the game.
     const patched = jars.find((j) => /neoforge-[^/]*-server\.jar$/.test(j));
-    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "LongsFamily", "SaveFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily"];
+    const neoforge = ["WireFamily", "MovementFamily", "SurroundingsFamily", "NearFamily", "PackFamily", "LongsFamily", "SaveFamily", "PathFamily", "SpreadFamily", "TickFamily", "BrainFamily", "TagFamily", "QueueFamily", "LeavesFamily", "UpdatesFamily", "HopperFamily"];
     if (patched) await woven(java, `${await dep("asm")}:${patched}:${base}`, [patched, game]);
     return families(java, (name) => (neoforge.includes(name) && patched ? patched + ":" : "") + base, join(agent, "bench"), libraries, region, only);
   }
