@@ -9,6 +9,9 @@ on:
       sessions:
         description: JSON list of the sessions each runner plays
         default: '["journey", "night crowd", "base rough"]'
+      pairs:
+        description: Instead of the score, time every session against plain Java beside it, two pairs on each of these runners, as [1, 2, 3]
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -22,6 +25,7 @@ defaults:
     shell: bash # with pipefail: a failing score must fail through `tee`
 jobs:
   play:
+    if: ${{ !inputs.pairs }}
     strategy:
       fail-fast: false
       matrix:
@@ -72,7 +76,7 @@ jobs:
           if-no-files-found: ignore
   score:
     needs: play
-    if: ${{ !cancelled() && !inputs.sessions || inputs.sessions == '["journey", "night crowd", "base rough"]' }}
+    if: ${{ !cancelled() && !inputs.pairs && (!inputs.sessions || inputs.sessions == '["journey", "night crowd", "base rough"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -92,3 +96,54 @@ jobs:
         run: |
           test "$(ls ~/.cache/mc-hyper/dropin-session/scores | wc -l)" = 5 || { echo "a session did not finish; see its runner"; exit 1; }
           bun agent/session.ts score --json | tee -a "$GITHUB_STEP_SUMMARY"
+  time:
+    if: ${{ inputs.pairs }}
+    strategy:
+      fail-fast: false
+      matrix:
+        session: [journey, night, crowd, base, rough]
+        runner: ${{ fromJSON(inputs.pairs || '[1]') }}
+    name: time ${{ matrix.session }} ${{ matrix.runner }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: The pack, and Blood
+        run: |
+          (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19 & blood=$!
+          bun -e 'import { resolvePack } from "./tools/lib/pack.ts"; console.log(await resolvePack("atm10-8.7"))'
+          wait $blood
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Drop-in
+        run: bun agent/build.ts build
+      - name: Pairs
+        run: bun agent/speed.ts run ${{ matrix.session }} 2 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speed ${{ matrix.session }} ${{ matrix.runner }}
+          path: build/speed
+  speed:
+    needs: time
+    if: ${{ !cancelled() && inputs.pairs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: speed *
+          path: speed
+      - run: |
+          { echo '```'; bun agent/speed.ts sum speed; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"

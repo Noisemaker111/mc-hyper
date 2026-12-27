@@ -1,0 +1,56 @@
+/// Which biome a block is in: the nearest of the eight corners around it, each moved by a little chance that is always the same. The game works out
+/// all eight; a corner that could not win wherever chance put it is passed over here.
+namespace dropin
+
+@inline(always)
+@overflow(wrap)
+priv fn zoom_next(v: u64, add: u64) -> u64 { v * (v * 6364136223846793005u64 + 1442695040888963407u64) + add }
+
+@inline(always)
+priv fn zoom_fiddle(v: u64) -> f64 { (((v >> 24) & 1023).to_i32().to_f64() / 1024.0 - 0.5) * 0.9 }
+
+/// The least a distance along one side can be, squared; chance moves a corner by 0.45 at most.
+@inline(always)
+priv fn zoom_least(d: f64) -> f64 {
+    let a = (if d < 0.0 { 0.0 - d } else { d }) - 0.4501
+    if a > 0.0 { a * a } else { 0.0 }
+}
+
+/// The corner's number: 4 for the higher x, 2 for the higher y, 1 for the higher z. `x`, `y`, `z`: the block, less two.
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+/// @derived net/minecraft/world/level/biome/BiomeManager.getFiddledDistance
+/// @derived net/minecraft/world/level/biome/BiomeManager.getFiddle
+/// @derived net/minecraft/util/LinearCongruentialGenerator.next
+@overflow(wrap)
+pub fn zoom_corner(seed: i64, x: i32, y: i32, z: i32) -> i32 {
+    let s = seed.to_u64()
+    let fx = (x & 3).to_f64() / 4.0
+    let fy = (y & 3).to_f64() / 4.0
+    let fz = (z & 3).to_f64() / 4.0
+    let first = (x & 2) * 2 + (y & 2) + ((z & 2) >> 1)
+    let best: f64 = 1.0e300
+    let at: i32 = 8
+    for i in 0i32..8i32 {
+        let c = first ^ i
+        let dx = if c & 4 == 0 { fx } else { fx - 1.0 }
+        let dy = if c & 2 == 0 { fy } else { fy - 1.0 }
+        let dz = if c & 1 == 0 { fz } else { fz - 1.0 }
+        if zoom_least(dx) + zoom_least(dy) + zoom_least(dz) > best { continue }
+        let qx = ((x >> 2) + (c >> 2)).to_i64().to_u64()
+        let qy = ((y >> 2) + ((c >> 1) & 1)).to_i64().to_u64()
+        let qz = ((z >> 2) + (c & 1)).to_i64().to_u64()
+        let v = zoom_next(zoom_next(zoom_next(s, qx), qy), qz)
+        v = zoom_next(zoom_next(zoom_next(v, qx), qy), qz)
+        let ax = dx + zoom_fiddle(v)
+        v = zoom_next(v, s)
+        let ay = dy + zoom_fiddle(v)
+        v = zoom_next(v, s)
+        let az = dz + zoom_fiddle(v)
+        let d = az * az + ay * ay + ax * ax
+        if d < best || d == best && c < at {
+            best = d
+            at = c
+        }
+    }
+    at
+}
