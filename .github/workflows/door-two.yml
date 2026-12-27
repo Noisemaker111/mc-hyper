@@ -3,6 +3,7 @@ name: door-two
 # The queue scores only the plain server.
 # `score` is the number to report. The others play one pack each, alone on their machine, and say what differs.
 # It is red when a pack cannot be scored, not when a feature differs.
+# `live` plays with mods' things no recording has, on the real pack, and is red when one differs from what its mod says.
 on:
   workflow_dispatch:
 permissions:
@@ -18,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        round: ["", fabric-few, fabric, neoforge]
+        round: ["", fabric-few, fabric, neoforge, live fabric, live neoforge]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -41,7 +42,13 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: The packs, one after another
         run: bun door-two/start.ts --fetch
+      - name: Play with the mods' things
+        if: startsWith(matrix.round, 'live ')
+        env:
+          ROUND: ${{ matrix.round }}
+        run: bun door-two/live.ts "${ROUND#live }-1.21.1"
       - name: Play the recordings
+        if: ${{ !startsWith(matrix.round, 'live ') }}
         env:
           ROUND: ${{ matrix.round }}
         run: |
@@ -54,7 +61,7 @@ jobs:
           { echo '```'; tail -n 12 "$RUNNER_TEMP/score.txt" | cut -c1-400; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           ! grep -E 'did not get through it in time|the server stopped \(' "$RUNNER_TEMP/score.txt"
       - name: What the server sent, packet by packet
-        if: always() && matrix.round != ''
+        if: always() && matrix.round != '' && !startsWith(matrix.round, 'live ')
         uses: actions/upload-artifact@v4
         with:
           name: sent-${{ matrix.round }}
@@ -62,5 +69,5 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
       - name: The whole log of a pack that stops
-        if: failure() && matrix.round != ''
+        if: failure() && matrix.round != '' && !startsWith(matrix.round, 'live ')
         run: bun door-two/start.ts ${{ matrix.round }}-1.21.1

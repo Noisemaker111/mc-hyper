@@ -163,3 +163,19 @@ test "a mod's tools wear, strike and hit by what their mod says of them" {
     // Two of them joined in the grid keep what the mod says of them.
     assert merged_damage(4000i32, 3000i32, 3000i32, 5) == 1800i32
 }
+
+test "what the mods said of the held item stands for the game's own table" {
+    let conn = new_conn_state(1u64, 7i32, 0.5, 100.0, 0.5)
+    conn.hotbar[0u64] = ItemStack { item_id: parse_item_name_1211("diamond_sword") ?? 0, count: 1 }
+    assert attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0) == 7.0
+    assert gear_sweeps(conn).is_none()
+    // A sabre that is on: two additions to the damage, a share of their sum, and no sweep.
+    let changes: Vec<AttributeChange> = [
+        AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "minecraft:base_attack_damage", amount: 4.0, operation: 0u8 },
+        AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "a:on", amount: 20.0, operation: 0u8 },
+        AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "a:share", amount: 0.5, operation: 1u8 },
+    ]
+    conn.pack_gear.push(PackGear { item: conn.hotbar[0u64].item_id, asked: true, changes: move changes, sweeps: false })
+    assert attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0) == 37.5
+    assert gear_sweeps(conn) == .Some(false)
+}
