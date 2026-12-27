@@ -41,10 +41,57 @@ priv fn flush_next_chunk_batch(
     send_packet(mut conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
     conn.unacked_chunk_batches += 1u64
     for i in first..conn.sent_chunks.len() {
-        send_drops_in(mut conn, mut host, conn.sent_chunks[i])
+        lies_unseen(mut conn, mut host, conn.sent_chunks[i])
     }
     host.chunks_streamed_total += batch_n
     batch_n
+}
+
+/// The `DataVersion` of 1.20.2, from which a chunk is sent without what lies in it.
+///
+/// @derived net/minecraft/server/level/ChunkMap.move
+priv const SEEN_BY_MOVING_SINCE: i32 = 3578
+
+/// The `DataVersion` of 1.21.4, from which a client's moves count once it has loaded its world.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleMovePlayer
+priv const MOVES_ONCE_LOADED_SINCE: i32 = 4189
+
+/// A chunk a client was sent in the tick `since`, and the first entity id not yet given out then.
+pub struct UnseenChunk {
+    pub at: mc_world.ChunkPos
+    pub since: u64
+    pub before: i32
+}
+
+/// What lies in a chunk the client has just been sent waits until the client next says where it
+/// stands; older releases showed it with the chunk.
+///
+/// @derived net/minecraft/server/level/ChunkMap.isChunkTracked
+priv fn lies_unseen(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos) {
+    if host.begun_in < SEEN_BY_MOVING_SINCE { return send_drops_in(mut conn, mut host, cp, host.mobs.next_entity_id) }
+    conn.unseen_chunks.push(UnseenChunk { at: cp, since: host.metrics.total_ticks, before: host.mobs.next_entity_id })
+}
+
+priv fn section_of(at: f64) -> i32 { mc_world.floor_div_16(floor_f64_i32(at)) }
+
+/// Shows a client that has moved, or been moved into another section, what lies in the chunks it
+/// had before this tick.
+///
+/// @derived net/minecraft/server/level/ChunkMap.move
+/// @derived net/minecraft/server/level/ChunkMap.tick
+priv fn look_about(mut conn: ConnState, loading: bool, mut host: WorldHost) {
+    let moved: bool = std.mem.replace(mut conn.looks_about, false) && !(loading && host.begun_in >= MOVES_ONCE_LOADED_SINCE)
+    let section: [i32; 3] = [section_of(conn.x), section_of(conn.y), section_of(conn.z)]
+    let crossed: bool = std.mem.replace(mut conn.last_section, section) != section
+    if !moved && !crossed || conn.unseen_chunks.is_empty() { return }
+    for c in std.mem.replace(mut conn.unseen_chunks, []) {
+        if c.since >= host.metrics.total_ticks {
+            conn.unseen_chunks.push(UnseenChunk { at: c.at, since: c.since, before: c.before })
+        } else if vec_contains_chunk(conn.sent_chunks.view_of(), c.at) {
+            send_drops_in(mut conn, mut host, c.at, c.before)
+        }
+    }
 }
 
 /// How many batches may stand unanswered: one before the client's first answer, then ten.
@@ -103,7 +150,9 @@ pub fn nearest_first(mut conn: ConnState) {
 pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
     step_ground(slots.view_of(), mut host)
     for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !may_send(slots[i].conn) { continue }
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        look_about(mut slots[i].conn, slots[i].relay.loading > 0, mut host)
+        if !may_send(slots[i].conn) { continue }
         let n = next_batch(slots[i].conn)
         slots[i].conn.chunk_quota = quota_now(slots[i].conn)
         if n > 0u64 { slots[i].conn.chunk_quota -= flush_next_chunk_batch(mut slots[i].conn, mut host, n).to_f32() }
