@@ -1129,8 +1129,23 @@ pub fn remap_code_attr(
         new_ex.push(ExceptionHandler { start_pc: s, end_pc: e, handler_pc: h, catch_type: ct })
     }
 
-    // Relocate StackMapTable if present (drop stale debug tables LineNumberTable/LocalVariableTable)
+    // Relocate StackMapTable if present; line numbers are dropped.
     let new_attrs: Vec<RawAttr> = []
+    // Later injectors find a merged method's variables by this table, as they find the target's own.
+    let locals = parse_local_variable_table(src_code, src_cf.cp.view_of())
+    if !locals.is_empty() {
+        let table: Vec<u8> = []
+        emit_u16(mut table, locals.len().to_u16())
+        for e in locals.view_of() {
+            let from = pmap[std.num.min(e.start_pc, old_len)]
+            let to = pmap[std.num.min(e.end_pc, old_len)]
+            let name_idx = try { cp_add_utf8(mut dst_cf.cp, e.name)? } catch { err => fail .Class { err } }
+            let desc_idx = try { cp_add_utf8(mut dst_cf.cp, remap_descriptor(e.desc, mixin_name, target_name))? } catch { err => fail .Class { err } }
+            for v in [from.to_u16(), (to - from).to_u16(), name_idx, desc_idx, e.slot] { emit_u16(mut table, v) }
+        }
+        let lvt_name_idx = try { cp_add_utf8(mut dst_cf.cp, "LocalVariableTable")? } catch { err => fail .Class { err } }
+        new_attrs.push(RawAttr { name_index: lvt_name_idx, name: "LocalVariableTable", data: move table })
+    }
     for a in src_code.attrs.view_of() {
         if a.name == "StackMapTable" {
             let rel = relocate_stack_map_table_remap(
@@ -5382,6 +5397,27 @@ priv fn weave_modify_args_multi(
 
 // ── `@ModifyConstant` weaver ────────────────────────────────────────────────
 
+/// The `instanceof` checks a class constant names. They count towards `ordinal` together with the loads of the class.
+/// @derived org/spongepowered/asm/mixin/injection/points/BeforeConstant.find
+priv fn type_check_sites(cf: ClassFile, bc: [u8], c: ConstantSpec) -> Vec<SimpleSite> fails { WeaveError } {
+    let out: Vec<SimpleSite> = []
+    let checks = find_instanceof_sites(cf, bc, AtSpec { value: "INSTANCEOF", target: c.class_desc.clone(), ordinal: -1i32, shift: "", opcode: -1i32, args: [] })?
+    let every = ConstantSpec {
+        has_int: false, int_value: 0i32, has_float: false, float_bits: 0u32, has_long: false, long_value: 0i64,
+        has_double: false, double_bits: 0u64, has_string: false, string_value: "",
+        has_class: true, class_desc: c.class_desc.clone(), null_value: false, ordinal: -1i32,
+    }
+    let loads = find_constant_sites(cf, bc, every, .Ref { desc: "Ljava/lang/Class;" })?
+    for i in 0u64..checks.len() {
+        let pc = checks.view_of()[i].pc
+        let nth = i
+        for l in loads.view_of() { if l.pc < pc { nth += 1u64 } }
+        if c.ordinal >= 0i32 && c.ordinal.to_u64() != nth { continue }
+        out.push(SimpleSite { pc, ilen: checks.view_of()[i].ilen, opcode: 0xc1u8, desc: checks.view_of()[i].desc.clone() })
+    }
+    out
+}
+
 priv fn weave_modify_constant(
     mixin_cf: ClassFile,
     mut target_cf: ClassFile,
@@ -5400,7 +5436,9 @@ priv fn weave_modify_constant(
     let hsig = parse_method_descriptor(handler_desc)?
     if hsig.params.is_empty() { return false }
     let const_ty = clone_jvm_type(hsig.params.view_of()[0u64])
-    if !jvm_types_ref_compat(const_ty, hsig.ret) { return false }
+    // `(Object, Class) -> boolean` answers an `instanceof` in its place.
+    let answers_check = hsig.ret is .Boolean && hsig.params.len() >= 2u64 && hsig.params.view_of()[1u64] is .Ref { desc } && desc == "Ljava/lang/Class;"
+    if !answers_check && !jvm_types_ref_compat(const_ty, hsig.ret) { return false }
 
     let cspecs: Vec<ConstantSpec> = []
     if spec.constants.is_empty() {
@@ -5456,6 +5494,26 @@ priv fn weave_modify_constant(
             let max_min_locals: u16 = cur_code.max_locals
 
             for cs in cspecs.view_of() {
+                if answers_check {
+                    if !cs.has_class { continue }
+                    let checks = type_check_sites(target_cf, bc_v, cs)?
+                    for site in checks.view_of() {
+                        add_handler(mixin_cf, mut target_cf, src_code, spec.is_static, synthetic_name, handler_desc, mut handler_added)?
+                        let stack_args: Vec<JvmType> = [.Ref { desc: "Ljava/lang/Object;" }, .Ref { desc: "Ljava/lang/Class;" }]
+                        let built = build_redirect_stub(
+                            mut target_cf, tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            stack_args.view_of(), cur_code.max_locals, cur_code, lvt.view_of(), spec.local_params.view_of(), site.pc, mut stats,
+                        )?
+                        // `ldc_w` of the class the check named, above the object it checked.
+                        let stub: Vec<u8> = [0x13u8, bc_v[site.pc + 1u64], bc_v[site.pc + 2u64]]
+                        for b in built.0.view_of() { stub.push(b) }
+                        if built.1 + 1u16 > max_extra_stack { max_extra_stack = built.1 + 1u16 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move stub })
+                        stats.modify_constants_woven += 1u64
+                    }
+                    continue
+                }
                 let sites = find_constant_sites(target_cf, bc_v, cs, const_ty)?
                 for site in sites.view_of() {
                     let splice_pc = site.pc + site.ilen
