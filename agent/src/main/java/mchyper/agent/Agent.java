@@ -83,6 +83,7 @@ public final class Agent {
         }
         if (!mode.equals("discover") && !mode.equals("patch")) throw new IllegalArgumentException("mode must be discover or patch, not " + mode);
         Log.open(out);
+        Compiler.start();
         discovery = new Discovery(rulesFile != null ? read(new File(rulesFile)) : Discovery.builtinRules(), mode.equals("patch"));
         if (mode.equals("patch")) {
             if (backend.equals("native") && modular()) {
