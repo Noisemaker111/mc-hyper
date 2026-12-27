@@ -16,7 +16,7 @@ pub struct GcState {
     /// Bytes the objects that lived through the last collection take.
     pub live_bytes: u64
     pub budget: u64
-    /// HotSpot's default limit for the heap: a quarter of the machine's memory. 0 until compiled code starts.
+    /// The limit for the heap (`heap_limit`); without a pack, HotSpot's default once compiled code starts.
     pub most: u64
     /// Non-zero: collect every `stress`th safepoint (`--gc-stress N`).
     pub stress: u64
@@ -367,6 +367,10 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
         let .Ok(id) = try work.pop() else { break }
         live += 1u64
         trace_object(state.heap, id, mut marks, mut work)
+    }
+    for i in 0u64..state.jni.weak.len() {
+        let id = state.jni.weak.view_of()[i]
+        if id != 0u32 && id.to_u64() <= count && !marks.view_of()[id.to_u64() - 1u64] { state.jni.weak[i] = 0u32 }
     }
     for slot in 0u64..count {
         if marks.view_of()[slot] { continue }

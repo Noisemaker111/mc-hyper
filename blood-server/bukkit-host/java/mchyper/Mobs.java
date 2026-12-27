@@ -106,6 +106,7 @@ final class Mobs {
         public EntityType getType() { return TYPES[kind]; }
         public int getEntityId() { return id; }
         public UUID getUniqueId() { return new UUID(0x4d43487970657200L, id); }
+        public org.bukkit.persistence.PersistentDataContainer getPersistentDataContainer() { return Data.of(id); }
         public String getName() { return KINDS[kind].getSimpleName(); }
         public String getCustomName() { return null; }
         public net.kyori.adventure.text.Component customName() { return null; }

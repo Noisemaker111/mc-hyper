@@ -95,6 +95,29 @@ priv fn old_item(release: i32, name: str, damage: str) -> (str, str) {
     ("${parts[0u64]}$kept_apart", parts[1u64].clone())
 }
 
+/// The shrub as an item: the dead bush's, marked as `old_item` marks it.
+priv fn shrub_mark() -> anvil.NbtCompound {
+    let shrub = anvil.NbtCompound.new()
+    shrub.push("shrub", anvil.NbtTag.Byte { v: 1i8 })
+    let comps = anvil.NbtCompound.new()
+    comps.push("minecraft:custom_data", anvil.NbtTag.Compound { compound: move shrub })
+    move comps
+}
+
+/// @derived net/minecraft/block/BlockTallGrass.onSheared
+pub fn shrub_item(mut books: BookStore) -> ItemStack {
+    let data = ItemData { extra: books.extras.stored(shrub_mark()) }
+    ItemStack { item_id: item_id_1211("dead_bush") ?? 0i32, count: 1, data }
+}
+
+/// The shrub's item puts down the shrub, not the dead bush whose item it shares.
+///
+/// @derived net/minecraft/item/ItemColored.getMetadata
+pub fn placed_as_held(mut books: BookStore, release: i32, held: ItemStack, state: u32) -> u32 {
+    if release >= NAMED_SINCE || state != mc_world.DEAD_BUSH_STATE || held.data.extra == 0 { return state }
+    if held.data.extra == books.extras.stored(shrub_mark()) { mc_world.SHRUB_STATE } else { state }
+}
+
 /// The name an old release's console gave what was killed.
 priv fn old_name(release: i32, p: Picked, slots: [SessionSlot], host: WorldHost) -> str {
     if p.among is .Players { return slots[p.id.to_i64().to_u64()].conn.username.clone() }

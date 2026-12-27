@@ -1,0 +1,66 @@
+name: door-two
+# Door two's locked score, started by hand on a branch: `gh workflow run door-two.yml --ref <branch>`.
+# The queue scores only the plain server.
+# `score` is the number to report. The others play one pack each, alone on their machine, and say what differs.
+# It is red when a pack cannot be scored, not when a feature differs.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: door-two-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  play:
+    name: ${{ matrix.round || 'score' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        round: ["", fabric-few, fabric, neoforge]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4 # the game, the loaders, the mods and Java's class files, each checked by its hash when fetched
+        with:
+          path: |
+            ~/.cache/mc-hyper/truth/files
+            ~/.cache/mc-hyper/truth/folders
+            ~/.mmt
+          key: door-two-files-${{ hashFiles('truth-pack/server/stacks.json') }}
+      - name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: The packs, one after another
+        run: bun door-two/start.ts --fetch
+      - name: Play the recordings
+        env:
+          ROUND: ${{ matrix.round }}
+        run: |
+          set -o pipefail
+          # The scorer throws away what the server sent; a second name for each file keeps it.
+          mkdir -p "$RUNNER_TEMP/sent"
+          ( while sleep 0.2; do find ~/.cache/mc-hyper -name '*.answers' -exec ln {} "$RUNNER_TEMP/sent/" ';' 2>/dev/null; done ) &
+          trap "kill $!" EXIT
+          bun truth-pack/server/score.ts --door-two $ROUND 2>&1 | tee "$RUNNER_TEMP/score.txt"
+          { echo '```'; tail -n 12 "$RUNNER_TEMP/score.txt" | cut -c1-400; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          ! grep -E 'did not get through it in time|the server stopped \(' "$RUNNER_TEMP/score.txt"
+      - name: What the server sent, packet by packet
+        if: always() && matrix.round != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sent-${{ matrix.round }}
+          path: ${{ runner.temp }}/sent
+          retention-days: 3
+          if-no-files-found: warn
+      - name: The whole log of a pack that stops
+        if: failure() && matrix.round != ''
+        run: bun door-two/start.ts ${{ matrix.round }}-1.21.1

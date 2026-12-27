@@ -96,6 +96,7 @@ priv fn materialize_host_exception_body(
     let cname = data.class_name.clone()
     let message = data.message.clone()
     let cause = data.cause_ref
+    let frames = data.frames.clone()
     let cid = vm.ensure_class_loaded(cname)?
     ensure_class_init(mut vm, cid, sp, next_local_base)?
     let defs = vm.classes.view_of()[cid.to_u64()].instance_field_defaults.view_of()
@@ -109,6 +110,7 @@ priv fn materialize_host_exception_body(
     }
     let real = vm.state.heap.alloc_instance(cid, move fields)
     vm.state.heap.replace_object(slot, real)
+    if !frames.is_empty() { put_backtrace(mut vm, ref_id, move frames) }
     cid
 }
 
@@ -213,6 +215,12 @@ pub fn try_callback_host_native(
     if try_annotation_native(owner, mname, mdesc, has_recv, call_args, mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
     if owner.starts_with("java/lang/reflect/") && (mname.starts_with("getGeneric") || mname == "getTypeParameters" || mname == "getAllGenericParameterTypes") && !call_args.is_empty() {
         if try_member_generics(mname, call_args[0u64], mut vm, sp, next_local_base)? is .Some(done) { return .Some(done) }
+    }
+    if (owner == "java/lang/System" || owner == "java/lang/Runtime") && (mname == "loadLibrary" || mname == "load") && mdesc == "(Ljava/lang/String;)V" {
+        vm.state.native_calls += 1u64
+        let name = heap_read_string(vm.state.heap, jval_as_ref(call_args[call_args.len() - 1u64])?)?
+        load_library_named(mut vm, name, mname == "load", sp + call_args.len(), next_local_base)?
+        return .Some(.None)
     }
     if owner == "java/lang/Class" && (mname == "setSigners" || mname == "getSigners") && !call_args.is_empty() {
         let class_ref = jval_as_ref(call_args[0u64])?

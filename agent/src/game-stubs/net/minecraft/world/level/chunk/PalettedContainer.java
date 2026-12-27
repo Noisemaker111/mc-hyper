@@ -6,4 +6,16 @@ public class PalettedContainer<T> {
     public int mchyper$slot, mchyper$tick;
     public net.minecraft.util.BitStorage mchyper$storage() { return null; }
     public Palette<T> mchyper$palette() { return null; }
+    public Data<T> data;
+    public void acquire() {}
+    public void release() {}
+    public PalettedContainerRO.PackedData<T> mchyper$pack(net.minecraft.core.IdMap<T> ids, Strategy s) { return null; }
+    static final class Data<T> {
+        public net.minecraft.util.BitStorage storage() { return null; }
+        public Palette<T> palette() { return null; }
+    }
+    public static abstract class Strategy {
+        public int size() { return 0; }
+        <A> int calculateBitsForSerialization(net.minecraft.core.IdMap<A> ids, int n) { return 0; }
+    }
 }

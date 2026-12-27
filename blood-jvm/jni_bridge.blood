@@ -1,0 +1,470 @@
+/// Native libraries: loading one, and the machine code between its C functions and the VM.
+///
+/// A library's code runs on a stack of its own. When it calls one of the functions of its `JNIEnv`, the code behind
+/// that table entry saves its registers there and goes back to the VM's stack, so `jni_call` sees the native stop
+/// with a question, answers it (`jni.blood`) and lets it go on. Java it calls therefore runs as all Java does, with
+/// nothing of C between the VM's own frames. x86-64 Linux, the System V calling convention.
+namespace jvm
+
+/// Words of the block the machine code and the VM share.
+const JNI_VM_SP: u64 = 0u64
+const JNI_NATIVE_SP: u64 = 8u64
+const JNI_ASKED: u64 = 16u64
+const JNI_ARGS: u64 = 24u64
+/// The thread the VM runs on, as its own code names it (`fs:0`).
+const JNI_THREAD: u64 = 32u64
+const JNI_RETURN: u64 = 40u64
+const JNI_RETURN_X: u64 = 48u64
+/// What a `JNIEnv*` and a `JavaVM*` point at: the address of their table.
+const JNI_ENV: u64 = 64u64
+const JNI_VM: u64 = 72u64
+const JNI_TABLE: u64 = 80u64
+/// @derived JNI §4 interface function table
+const JNI_FUNCTIONS: u64 = 235u64
+/// @derived JNI §5 invocation interface: three reserved entries, then `DestroyJavaVM` to `AttachCurrentThreadAsDaemon`
+const JNI_VM_FUNCTIONS: u64 = 8u64
+/// Bytes of machine code an entry of either table takes.
+const JNI_ENTRY: u64 = 48u64
+/// `enter` and `resume` return this when the native has returned, else the table entry it called.
+const JNI_DONE: u64 = 0xffffffffffffffffu64
+const JNI_STACK: u64 = 8388608u64
+const JNI_PAGE: u64 = 4096u64
+
+/// @derived JNI §2 loading and linking native methods
+@derive(bind.Pack)
+pub struct JniLibrary {
+    pub path: str
+    pub handle: u64
+}
+
+/// What a `jmethodID` or `jfieldID` names: `slot` is the method's index in its class, or the field's slot.
+/// @derived JNI §4 accessing fields of objects
+@derive(bind.Pack)
+pub struct JniMember {
+    pub cid: u32
+    pub name: str
+    pub desc: str
+    pub is_static: bool
+    pub is_private: bool
+    pub slot: u64
+}
+
+/// @derived JNI §2 design overview
+@derive(bind.Pack)
+pub struct JniState {
+    /// 0 until the first library is loaded.
+    pub block: u64
+    pub enter: u64
+    pub resume: u64
+    pub libraries: Vec<JniLibrary>
+    /// `class id, name and descriptor` -> the C function: from `RegisterNatives`, and as found by symbol (0: none).
+    pub registered: Map<str, u64>
+    pub found: Map<str, u64>
+    pub members: Vec<JniMember>
+    pub member_ids: Map<str, u64>
+    /// Weak global references: the collector writes 0 where the object dies.
+    pub weak: Vec<u32>
+    /// Tops of native stacks no thread is on, and where the stack of each thread inside a native ends.
+    pub stacks: Vec<u64>
+    pub inside: Map<u32, u64>
+}
+
+/// @derived JNI §2 design overview
+pub fn JniState.new() -> JniState {
+    JniState {
+        block: 0u64, enter: 0u64, resume: 0u64, libraries: [], registered: Map.new(), found: Map.new(), members: [],
+        member_ids: Map.new(), weak: [], stacks: [], inside: Map.new(),
+    }
+}
+
+/// One native method while it runs: the class it belongs to and the exception it will leave behind.
+/// @derived JNI §2 Java exceptions
+pub struct JniCall {
+    pub cid: u32
+    pub pending: u32
+    pub sp: u64
+    pub base: u64
+}
+
+/// @derived JNI §3 primitive types
+@derive(Copy)
+pub struct JniResult {
+    pub word: u64
+    pub real: u64
+}
+
+// ── Machine code ────────────────────────────────────────────────────────────
+
+/// @derived System V AMD64 ABI §3.2.1 callee-saved registers
+priv fn jni_push_saved(mut out: Vec<u8>) { emit(mut out, [0x53u8, 0x55u8, 0x41u8, 0x54u8, 0x41u8, 0x55u8, 0x41u8, 0x56u8, 0x41u8, 0x57u8]) }
+/// @derived System V AMD64 ABI §3.2.1 callee-saved registers
+priv fn jni_pop_saved(mut out: Vec<u8>) { emit(mut out, [0x41u8, 0x5fu8, 0x41u8, 0x5eu8, 0x41u8, 0x5du8, 0x41u8, 0x5cu8, 0x5du8, 0x5bu8]) }
+
+/// `mov r11, block`.
+/// @derived Intel SDM vol. 2 (MOV)
+priv fn jni_block(mut out: Vec<u8>, block: u64) {
+    emit(mut out, [0x49u8, 0xbbu8])
+    emit_u32(mut out, (block & 0xffffffffu64).to_u32())
+    emit_u32(mut out, (block >> 32u64).to_u32())
+}
+
+/// Code for the VM's side: `enter(_, function, arguments, stack)` and `resume(_, stack, answer)`, and where `resume` starts.
+/// @derived System V AMD64 ABI §3.2 function calling sequence
+priv fn jni_vm_code(block: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    jni_push_saved(mut out)
+    jni_block(mut out, block)
+    emit(mut out, [0x49u8, 0x89u8, 0x23u8]) // mov [r11], rsp
+    emit(mut out, [0x48u8, 0x89u8, 0xccu8]) // mov rsp, rcx
+    emit(mut out, [0x48u8, 0x89u8, 0xf0u8, 0x49u8, 0x89u8, 0xd2u8]) // mov rax, rsi; mov r10, rdx
+    for x in 0u8..8u8 { emit(mut out, [0xf3u8, 0x41u8, 0x0fu8, 0x7eu8, 0x42u8 | (x << 3u8), 48u8 + x * 8u8]) } // movq xmm, [r10 + 48 + x * 8]
+    emit(mut out, [0x49u8, 0x8bu8, 0x3au8, 0x49u8, 0x8bu8, 0x72u8, 8u8, 0x49u8, 0x8bu8, 0x52u8, 16u8]) // mov rdi, rsi, rdx, [r10 + ..]
+    emit(mut out, [0x49u8, 0x8bu8, 0x4au8, 24u8, 0x4du8, 0x8bu8, 0x42u8, 32u8, 0x4du8, 0x8bu8, 0x4au8, 40u8]) // mov rcx, r8, r9, [r10 + ..]
+    emit(mut out, [0xffu8, 0xd0u8]) // call rax
+    jni_block(mut out, block)
+    emit(mut out, [0x49u8, 0x89u8, 0x43u8, JNI_RETURN.to_u8()]) // mov [r11 + 40], rax
+    emit(mut out, [0x66u8, 0x41u8, 0x0fu8, 0xd6u8, 0x43u8, JNI_RETURN_X.to_u8()]) // movq [r11 + 48], xmm0
+    emit(mut out, [0x49u8, 0x8bu8, 0x23u8]) // mov rsp, [r11]
+    jni_pop_saved(mut out)
+    emit(mut out, [0x48u8, 0xc7u8, 0xc0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xc3u8]) // mov rax, -1; ret
+    let resume = out.len()
+    jni_push_saved(mut out)
+    jni_block(mut out, block)
+    emit(mut out, [0x49u8, 0x89u8, 0x23u8, 0x48u8, 0x89u8, 0xf4u8]) // mov [r11], rsp; mov rsp, rsi
+    jni_pop_saved(mut out)
+    emit(mut out, [0x48u8, 0x83u8, 0xc4u8, 120u8]) // add rsp, 120: the argument registers and the entry's number
+    emit(mut out, [0x48u8, 0x89u8, 0xd0u8, 0x66u8, 0x48u8, 0x0fu8, 0x6eu8, 0xc2u8, 0xc3u8]) // mov rax, rdx; movq xmm0, rdx; ret
+    (out, resume)
+}
+
+/// Code for the library's side: an entry for each function of the two tables, `JNI_ENTRY` bytes apart, then what they
+/// share. An entry of the `JavaVM` answers a thread the VM does not know by itself: that it is not attached.
+/// @derived JNI §4 interface function table, §5 invocation interface
+priv fn jni_table_code(block: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let shared = (JNI_FUNCTIONS + JNI_VM_FUNCTIONS) * JNI_ENTRY
+    for n in 0u64..JNI_FUNCTIONS + JNI_VM_FUNCTIONS {
+        if n >= JNI_FUNCTIONS {
+            emit(mut out, [0x64u8, 0x48u8, 0x8bu8, 0x04u8, 0x25u8, 0u8, 0u8, 0u8, 0u8]) // mov rax, fs:[0]
+            jni_block(mut out, block)
+            emit(mut out, [0x49u8, 0x3bu8, 0x43u8, JNI_THREAD.to_u8(), 0x74u8, 6u8]) // cmp rax, [r11 + 32]; je +6
+            emit(mut out, [0xb8u8, 0xfeu8, 0xffu8, 0xffu8, 0xffu8, 0xc3u8]) // mov eax, JNI_EDETACHED; ret
+        }
+        out.push(0x68u8) // push n
+        emit_u32(mut out, n.to_u32())
+        out.push(0xe9u8) // jmp shared
+        emit_u32(mut out, 0u32)
+        patch_rel(mut out, out.len() - 4u64, shared)
+        while out.len() < (n + 1u64) * JNI_ENTRY { out.push(0xccu8) }
+    }
+    emit(mut out, [0x48u8, 0x83u8, 0xecu8, 112u8]) // sub rsp, 112
+    emit(mut out, [0x48u8, 0x89u8, 0x3cu8, 0x24u8, 0x48u8, 0x89u8, 0x74u8, 0x24u8, 8u8, 0x48u8, 0x89u8, 0x54u8, 0x24u8, 16u8]) // mov [rsp + ..], rdi, rsi, rdx
+    emit(mut out, [0x48u8, 0x89u8, 0x4cu8, 0x24u8, 24u8, 0x4cu8, 0x89u8, 0x44u8, 0x24u8, 32u8, 0x4cu8, 0x89u8, 0x4cu8, 0x24u8, 40u8]) // mov [rsp + ..], rcx, r8, r9
+    for x in 0u8..8u8 { emit(mut out, [0x66u8, 0x0fu8, 0xd6u8, 0x44u8 | (x << 3u8), 0x24u8, 48u8 + x * 8u8]) } // movq [rsp + 48 + x * 8], xmm
+    jni_push_saved(mut out)
+    jni_block(mut out, block)
+    emit(mut out, [0x48u8, 0x8bu8, 0x84u8, 0x24u8, 160u8, 0u8, 0u8, 0u8, 0x49u8, 0x89u8, 0x43u8, JNI_ASKED.to_u8()]) // mov rax, [rsp + 160]; mov [r11 + 16], rax
+    emit(mut out, [0x48u8, 0x8du8, 0x44u8, 0x24u8, 48u8, 0x49u8, 0x89u8, 0x43u8, JNI_ARGS.to_u8()]) // lea rax, [rsp + 48]; mov [r11 + 24], rax
+    emit(mut out, [0x49u8, 0x89u8, 0x63u8, JNI_NATIVE_SP.to_u8(), 0x49u8, 0x8bu8, 0x23u8]) // mov [r11 + 8], rsp; mov rsp, [r11]
+    jni_pop_saved(mut out)
+    emit(mut out, [0x49u8, 0x8bu8, 0x43u8, JNI_ASKED.to_u8(), 0xc3u8]) // mov rax, [r11 + 16]; ret
+    out
+}
+
+/// Set up the tables. False where this machine cannot run them. `library` is any loaded library: the C library's
+/// functions are found through it.
+/// @derived JNI §2 JNI interface functions and pointers
+priv fn jni_open(mut vm: Vm, library: u64) -> bool needs { AotBridgeC } {
+    if vm.state.jni.block != 0u64 { return true }
+    let map = AotBridgeC.dlsym(library, "mmap")
+    if map == 0u64 || AotBridgeC.dlsym(library, "mprotect") == 0u64 { return false }
+    let block = AotBridgeC.mem_alloc(JNI_TABLE + (JNI_FUNCTIONS + JNI_VM_FUNCTIONS) * 8u64)
+    let (code, resume) = jni_vm_code(block)
+    let who: Vec<u8> = [0x64u8, 0x48u8, 0x8bu8, 0x04u8, 0x25u8, 0u8, 0u8, 0u8, 0u8, 0xc3u8] // mov rax, fs:[0]; ret
+    let handle = AotBridgeC.jit_install(code.view_of(), [JIT_NOT_NATIVE], 0u32)
+    let asks = AotBridgeC.jit_install(who.view_of(), [JIT_NOT_NATIVE], 0u32)
+    if handle == 0u32 || asks == 0u32 { return false }
+    AotBridgeC.mem_poke(block + JNI_THREAD, 8u32, AotBridgeC.call_direct_reg6(AotBridgeC.jit_entry(asks), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    vm.state.jni.block = block
+    vm.state.jni.enter = AotBridgeC.jit_entry(handle)
+    vm.state.jni.resume = AotBridgeC.jit_entry(handle) + resume
+    // The library's own threads may run this while the compiler writes its pages, so it has pages of its own.
+    let table = jni_table_code(block)
+    let at = jni_pages(mut vm, library, table.len(), false)
+    AotBridgeC.mem_write(at, table.view_of())
+    let _made = jni_plain_call(mut vm, AotBridgeC.dlsym(library, "mprotect"), [at, table.len(), 5u64])
+    for n in 0u64..JNI_FUNCTIONS + JNI_VM_FUNCTIONS {
+        let reserved = n < 4u64 || (n >= JNI_FUNCTIONS && n < JNI_FUNCTIONS + 3u64)
+        AotBridgeC.mem_poke(block + JNI_TABLE + n * 8u64, 8u32, if reserved { 0u64 } else { at + n * JNI_ENTRY })
+    }
+    AotBridgeC.mem_poke(block + JNI_ENV, 8u32, block + JNI_TABLE)
+    AotBridgeC.mem_poke(block + JNI_VM, 8u32, block + JNI_TABLE + JNI_FUNCTIONS * 8u64)
+    true
+}
+
+/// Fresh pages; with `guarded` the lowest one is out of bounds, so a stack that runs over stops there.
+/// @derived mmap(2), mprotect(2)
+priv fn jni_pages(mut vm: Vm, library: u64, size: u64, guarded: bool) -> u64 needs { AotBridgeC } {
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, no file.
+    let at = AotBridgeC.call_direct_reg6(AotBridgeC.dlsym(library, "mmap"), size, 3u64, 0x4022u64, JNI_DONE, 0u64, 0u64)
+    if guarded && at != JNI_DONE {
+        vm.state.jni.stacks.push(at + size)
+        let _set = jni_plain_call(mut vm, AotBridgeC.dlsym(library, "mprotect"), [at, JNI_PAGE, 0u64])
+        let _taken = try vm.state.jni.stacks.pop()
+    }
+    at
+}
+
+/// Call a C function that asks the VM nothing, on a native stack or, before there is one, on a small one of its own.
+/// @derived System V AMD64 ABI §3.2 function calling sequence
+priv fn jni_plain_call(mut vm: Vm, function: u64, args: [u64]) -> u64 needs { AotBridgeC } {
+    let words: Vec<u64> = Vec.filled(14u64, 0u64)
+    for i in 0u64..args.len() { words[i] = args[i] }
+    let small = if vm.state.jni.stacks.is_empty() { AotBridgeC.mem_alloc(65536u64) } else { 0u64 }
+    let top = if small != 0u64 { small + 65536u64 } else { vm.state.jni.stacks.view_of()[vm.state.jni.stacks.len() - 1u64] }
+    let _done = AotBridgeC.call_direct_reg6(vm.state.jni.enter, function, AotBridgeC.jit_words_addr(words.view_of()), (top - 64u64) & 0xfffffffffffffff0u64, 0u64, 0u64, 0u64)
+    // The words are read during the call, so they live until it is over.
+    let _read = std.u64.black_box(words.len())
+    if small != 0u64 { AotBridgeC.mem_free(small) }
+    AotBridgeC.mem_peek(vm.state.jni.block + JNI_RETURN, 8u32)
+}
+
+// ── Calls ───────────────────────────────────────────────────────────────────
+
+/// Arguments of a C function as the calling convention places them.
+/// @derived System V AMD64 ABI §3.2.3 parameter passing
+pub struct JniArgs {
+    pub words: Vec<u64>
+    pub general: u64
+    pub real: u64
+    pub stack: Vec<u64>
+}
+
+/// @derived System V AMD64 ABI §3.2.3 parameter passing
+pub fn JniArgs.new() -> JniArgs { JniArgs { words: Vec.filled(14u64, 0u64), general: 0u64, real: 0u64, stack: [] } }
+
+/// @derived System V AMD64 ABI §3.2.3 parameter passing
+pub fn JniArgs.add(mut a: JniArgs, value: u64, is_real: bool) {
+    if is_real && a.real < 8u64 {
+        a.words[6u64 + a.real] = value
+        a.real += 1u64
+    } else if !is_real && a.general < 6u64 {
+        a.words[a.general] = value
+        a.general += 1u64
+    } else {
+        a.stack.push(value)
+    }
+}
+
+/// Run a C function to its end, answering what it asks. One thread's natives and the Java between them nest on one
+/// native stack; another thread gets another, so one that blocks in Java keeps its frames.
+/// @derived JNI §2 native method arguments
+pub fn jni_call(mut vm: Vm, function: u64, args: JniArgs, mut call: JniCall) -> JniResult needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let thread = vm.state.green.current
+    let outer = vm.state.jni.inside.lookup(thread) ?? 0u64
+    let top = outer
+    if outer == 0u64 {
+        let free = try vm.state.jni.stacks.pop()
+        top = match free {
+            .Ok(known) => known
+            .Err(_) => {
+                let at = jni_pages(mut vm, vm.state.jni.libraries.view_of()[0u64].handle, JNI_STACK, true)
+                if at == JNI_DONE { fail .StackOverflow { pc: 0u64 } }
+                at + JNI_STACK
+            }
+        }
+    }
+    let from = (top - 128u64 - args.stack.len() * 8u64) & 0xfffffffffffffff0u64
+    for i in 0u64..args.stack.len() { AotBridgeC.mem_poke(from + i * 8u64, 8u32, args.stack.view_of()[i]) }
+    let block = vm.state.jni.block
+    let asked = AotBridgeC.call_direct_reg6(vm.state.jni.enter, function, AotBridgeC.jit_words_addr(args.words.view_of()), from, 0u64, 0u64, 0u64)
+    let _read = std.u64.black_box(args.words.len())
+    while asked != JNI_DONE {
+        let stopped = AotBridgeC.mem_peek(block + JNI_NATIVE_SP, 8u32)
+        let given = AotBridgeC.mem_peek(block + JNI_ARGS, 8u32)
+        vm.state.jni.inside.insert(thread, stopped)
+        let answer = jni_function(mut vm, asked, given, mut call)?
+        asked = AotBridgeC.call_direct_reg6(vm.state.jni.resume, stopped, answer, 0u64, 0u64, 0u64, 0u64)
+    }
+    if outer == 0u64 {
+        let _left = vm.state.jni.inside.remove(thread)
+        vm.state.jni.stacks.push(top)
+    } else {
+        vm.state.jni.inside.insert(thread, outer)
+    }
+    JniResult { word: AotBridgeC.mem_peek(block + JNI_RETURN, 8u32), real: AotBridgeC.mem_peek(block + JNI_RETURN_X, 8u32) }
+}
+
+// ── Libraries ───────────────────────────────────────────────────────────────
+
+/// Whether a loaded library waits for events by itself: it has `epoll_wait` or `io_uring_enter` among its symbols.
+/// Every Java thread shares one OS thread, so such a wait (Netty's own transports) would stop them all, those that
+/// would end it included. Java code that brings such a library has a second way for systems without it.
+/// @derived ELF-64 object file format: dynamic section (`struct link_map`)
+priv fn jni_waits(handle: u64) -> bool needs { AotBridgeC } {
+    let at = AotBridgeC.mem_peek(handle + 16u64, 8u32)
+    let names: u64 = 0u64
+    let size: u64 = 0u64
+    loop {
+        let tag = AotBridgeC.mem_peek(at, 8u32)
+        if tag == 0u64 { break }
+        if tag == 5u64 { names = AotBridgeC.mem_peek(at + 8u64, 8u32) }
+        if tag == 10u64 { size = AotBridgeC.mem_peek(at + 8u64, 8u32) }
+        at += 16u64
+    }
+    if names == 0u64 { return false }
+    let text: Vec<u8> = Vec.filled(size, 0u8)
+    AotBridgeC.mem_read(names, mut text.items.slice_mut(0u64, size))
+    let start: u64 = 0u64
+    for i in 0u64..size {
+        if text.view_of()[i] != 0u8 { continue }
+        let len = i - start
+        if len >= 10u64 && len <= 14u64 && text.view_of()[start] >= 101u8 {
+            let name = std.text.from_utf8_lossy(text.view_of()[start..i])
+            if name == "epoll_wait" || name == "epoll_pwait" || name == "io_uring_enter" { return true }
+        }
+        start = i + 1u64
+    }
+    false
+}
+
+/// @derived java/lang/UnsatisfiedLinkError
+priv fn jni_refused(mut vm: Vm, why: str) -> JvmError { host_throw(mut vm.state.heap, "java/lang/UnsatisfiedLinkError", why) }
+
+/// `System.load(path)`: open the library and run its `JNI_OnLoad`.
+/// @derived JNI §5 library and version management
+pub fn jni_load(mut vm: Vm, path: str, sp: u64, base: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    for l in vm.state.jni.libraries.view_of() { if l.path == path { return } }
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { fail jni_refused(mut vm, "Can't load library: $path") }
+    let handle = AotBridgeC.dlopen(std.bytes.of_str(path).view_of())
+    if handle == 0u64 { fail jni_refused(mut vm, "$path: not a library for this system, or one it needs is missing") }
+    if AotBridgeC.dlsym(handle, "mmap") == 0u64 || !jni_open(mut vm, handle) { fail jni_refused(mut vm, "$path: native libraries run on x86-64 Linux only") }
+    if jni_waits(handle) {
+        let _closed = AotBridgeC.dlclose(handle)
+        fail jni_refused(mut vm, "$path: waits for events itself, which would stop every Java thread")
+    }
+    vm.state.jni.libraries.push(JniLibrary { path: path.clone(), handle })
+    vm.state.jni.found = Map.new()
+    let on_load = AotBridgeC.dlsym(handle, "JNI_OnLoad")
+    if on_load == 0u64 { return }
+    let depth = vm.state.call_stack.len()
+    let cid: u32 = if depth != 0u64 && vm.state.call_stack.view_of()[depth - 1u64] is .Method { cid: top, .. } { top } else { 0u32 }
+    let args = JniArgs.new()
+    args.add(vm.state.jni.block + JNI_VM, false)
+    args.add(0u64, false)
+    let call = JniCall { cid, pending: 0u32, sp, base }
+    let scope = gc_enter(mut vm.state.heap, [])
+    let ran = try jni_call(mut vm, on_load, args, mut call)
+    gc_leave(mut vm.state.heap, scope)
+    let version = ran?.word & 0xffffffffu64
+    if call.pending != 0u32 || version < 0x10001u64 || version > 0x200000u64 {
+        let _gone = try vm.state.jni.libraries.pop()
+        if call.pending != 0u32 { fail .UncaughtException { ref_id: call.pending, pc: 0u64 } }
+        fail jni_refused(mut vm, "unsupported JNI version ${version.to_i64()} required by $path")
+    }
+}
+
+/// `System.loadLibrary(name)`: what the caller's class loader names, else the file in `java.library.path`.
+/// @derived java/lang/ClassLoader.loadLibrary
+pub fn jni_load_named(mut vm: Vm, name: str, sp: u64, base: u64) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let depth = vm.state.call_stack.len()
+    let loader = if depth != 0u64 && vm.state.call_stack.view_of()[depth - 1u64] is .Method { cid, .. } { defining_loader(vm.state, cid) } else { 0u32 }
+    if loader != 0u32 {
+        let asked: JvmVal = .Ref { id: vm.state.heap.alloc_string(name.clone()) }
+        let named = invoke_receiver_dispatch(mut vm, "findLibrary", "(Ljava/lang/String;)Ljava/lang/String;", [.Ref { id: loader }, asked], sp, base)?
+        if named is .Some(.Ref { id }) && id != 0u32 {
+            let path = heap_read_string(vm.state.heap, id)?
+            return jni_load(mut vm, path, sp, base)?
+        }
+    }
+    let dirs = vm.state.sys_props.lookup("java.library.path") ?? "/usr/java/packages/lib:/usr/lib64:/lib64:/lib:/usr/lib"
+    for dir in dirs.split(":") {
+        let path = std.path.join(dir, "lib$name.so")
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return jni_load(mut vm, path, sp, base)? }
+    }
+    fail jni_refused(mut vm, "no $name in java.library.path: $dirs")
+}
+
+/// @derived JNI §2 resolving native method names
+priv fn jni_mangle(mut out: std.text.Builder, name: str) {
+    for c in name.chars() {
+        if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) {
+            let _n = out.push_scalar(c)
+            continue
+        }
+        match c {
+            47u32 => out.push_str("_")
+            95u32 => out.push_str("_1")
+            59u32 => out.push_str("_2")
+            91u32 => out.push_str("_3")
+            _ => {
+                out.push_str("_0")
+                for shift in [12u32, 8u32, 4u32, 0u32] {
+                    let digit = (c >> shift) & 15u32
+                    let _n = out.push_scalar(if digit < 10u32 { 48u32 + digit } else { 87u32 + digit })
+                }
+            }
+        }
+    }
+}
+
+/// The C function of a native method, 0 when no library has it.
+/// @derived JNI §2 resolving native method names
+priv fn jni_bound(mut vm: Vm, cid: u32, cname: str, name: str, desc: str) -> u64 needs { AotBridgeC } {
+    let key = "$cid $name$desc"
+    if vm.state.jni.registered.lookup(key) is .Some(function) { return function }
+    if vm.state.jni.found.lookup(key) is .Some(function) { return function }
+    let short = std.text.Builder.new()
+    short.push_str("Java_")
+    jni_mangle(mut short, cname)
+    short.push_str("_")
+    jni_mangle(mut short, name)
+    let plain = short.finish()
+    let long = std.text.Builder.new()
+    long.push_str(plain)
+    long.push_str("__")
+    jni_mangle(mut long, desc[1u64..desc.find(")") catch { NotFound => 1u64 }].clone())
+    let full = long.finish()
+    let function: u64 = 0u64
+    for l in vm.state.jni.libraries.view_of() {
+        function = AotBridgeC.dlsym(l.handle, std.bytes.of_str(plain).view_of())
+        if function == 0u64 { function = AotBridgeC.dlsym(l.handle, std.bytes.of_str(full).view_of()) }
+        if function != 0u64 { break }
+    }
+    vm.state.jni.found.insert(key, function)
+    function
+}
+
+/// Run the native method `midx` of `cid` in the library that has it; `.None` when none does.
+/// @derived JNI §2 native method arguments
+pub fn run_jni_native(mut vm: Vm, cid: u32, midx: u64, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if vm.state.jni.libraries.is_empty() { return .None }
+    let method = vm.classes.view_of()[cid.to_u64()].methods.view_of()[midx]
+    let desc = method.descriptor.clone()
+    let is_static = (method.access_flags & ACC_STATIC) != 0u16
+    let name = method.name.clone()
+    let cname = vm.classes.view_of()[cid.to_u64()].name.clone()
+    let function = jni_bound(mut vm, cid, cname, name, desc)
+    if function == 0u64 { return .None }
+    let given = JniArgs.new()
+    given.add(vm.state.jni.block + JNI_ENV, false)
+    if is_static { given.add(vm.state.heap.alloc_class_obj(vm.classes.view_of()[cid.to_u64()].handle.clone()).to_u64(), false) }
+    for a in args {
+        given.add(match a {
+            .Int { v } => std.i64.cast_unsigned(v.to_i64())
+            _ => pack_jval_u64(a)
+        }, a is .Float { .. } || a is .Double { .. })
+    }
+    let depth = vm.state.call_stack.len()
+    vm.state.call_stack.push(.Method { cid, midx: midx.to_u32() })
+    let call = JniCall { cid, pending: 0u32, sp, base }
+    let scope = gc_enter(mut vm.state.heap, args)
+    let ran = try jni_call(mut vm, function, given, mut call)
+    gc_leave(mut vm.state.heap, scope)
+    vm.state.call_stack.truncate(depth)
+    let result = ran?
+    if call.pending != 0u32 { fail .UncaughtException { ref_id: call.pending, pc: 0u64 } }
+    let ret = parse_method_return_desc(desc)
+    if ret == "V" { return .Some(.None) }
+    .Some(.Some(jni_value(vm.state, if ret == "F" || ret == "D" { result.real } else { result.word }, ret)))
+}

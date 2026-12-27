@@ -13,7 +13,8 @@ Blood kernels that a real Java Minecraft calls through [`agent/`](../agent/READM
 | `collision.blood` | which blocks near a moving box can matter, from bit maps of the game's sections; also what a creature has around it: which blocks are not air, hold a fluid, do something to a body inside, or worry a path |
 | `near.blood` | which entities touch a box, in the game's order |
 | `visible.blood` | which entities are surely off screen: every box against the camera's six planes, once a frame, on the boxes of `near.blood` (`bun agent/build.ts client ... VisibilityFamily`) |
-| `path.blood` | a walking creature's whole path search: block types, floors, jumps, nodes, heap and targets, with the game's float arithmetic; 2.08x through the game's `PathFinder` (`bun agent/build.ts families ... PathFamily`) |
+| `path.blood` | a walking creature's whole path search: block types, floors, jumps, nodes, heap and targets, with the game's float arithmetic; it pauses where only the game can judge a shape and goes on from there. 2.27x through the game's `PathFinder` (`bun agent/build.ts families ... PathFamily`) |
+| `pack.blood` | a chunk section made ready to be saved: blocks numbered as they come, numbers packed; 2.48x through the game's `PalettedContainer.pack` (`bun agent/build.ts families ... PackFamily`) |
 | `movement.blood` | an entity's whole step against whole blocks, stepping up included, and the block it stands on; 3.8x through the game's `Entity.collide` (`bun agent/build.ts families ... MovementFamily`) |
 | `minds.blood` | which of a creature's behaviours could start now, from the memories it holds as bits; 2.1x through the game's `Brain.tick` for villagers (`bun agent/build.ts families ... BrainFamily`) |
 | `ticks.blood` | a level's chunk tick: which chunks tick, where creatures could spawn, and which blocks get a random tick, drawing the game's own random numbers; it stops wherever the game or a mod must act. 1.39x through the game's `ServerChunkCache.tickChunks` (`bun agent/build.ts families ... TickFamily`) |
@@ -28,7 +29,7 @@ bun agent/build.ts bench LIBRARIES REGION                         # against the 
 
 ## Windows library
 
-`bun agent/build.ts` on Linux also cross-builds `mchyper.dll` (`blood build dropin --emit cdylib --target x86_64-pc-windows-msvc`). Blood 0.0.19 compiles and links it with `lld-link`, but the import libraries are not Blood's: Microsoft's C runtime comes from the cargo-xwin cache (`cargo-xwin cache xwin --xwin-arch x86_64`, once per machine) and `kernel32`, `ws2_32`, `synchronization`, `bcrypt` from there or from mingw-w64. A missing one fails the build by name. The DLL needs `VCRUNTIME140.dll`, which the JDK ships. The unit tests pass with it on Windows Temurin 21 under Wine (36 of 36); it has not run on real Windows.
+`bun agent/build.ts` on Linux also cross-builds `mchyper.dll` (`blood build dropin --emit cdylib --target x86_64-pc-windows-msvc`). Blood 0.0.19 compiles and links it with `lld-link`, but the import libraries are Microsoft's: the build fetches them once a machine (a minute, 10 MB kept in `~/.mmt/mc-hyper/windows-libs`). The DLL needs `VCRUNTIME140.dll`, which the JDK ships. The unit tests pass with it on Windows Temurin 21 under Wine (36 of 36); it has not run on real Windows.
 
 NBT parsing and writing have no kernel here: the game's tags must stay Java objects, so that family is Java glue ([agent/README.md](../agent/README.md#replaced-families)).
 

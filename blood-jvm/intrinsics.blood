@@ -11,6 +11,7 @@ pub const INTRINSIC_SHA512: u8 = 4u8
 pub const INTRINSIC_MISMATCH: u8 = 5u8
 pub const INTRINSIC_GET_LONG_UNALIGNED: u8 = 6u8
 pub const INTRINSIC_GET_INT_UNALIGNED: u8 = 7u8
+pub const INTRINSIC_DIGEST_RUN: u8 = 8u8
 /// The `jdk.zipfs` loops over every central directory name, run once per jar entry on each open.
 pub const INTRINSIC_ZIP_NORMALIZE: u8 = 9u8
 pub const INTRINSIC_ZIP_DOT_PATH: u8 = 10u8
@@ -29,6 +30,8 @@ pub const INTRINSIC_MULTIPLY: u8 = 19u8
 /// `builder_intrinsics.blood`.
 pub const INTRINSIC_BUFFER_APPEND_CHAR: u8 = 20u8
 pub const INTRINSIC_APPEND_CHARS: u8 = 21u8
+/// ASM's reading of a name out of a class file, for names of plain letters.
+pub const INTRINSIC_CLASS_TEXT: u8 = 22u8
 
 /// @derived HotSpot vmIntrinsics.hpp
 pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
@@ -38,6 +41,7 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
         if class_name == "sun/security/provider/MD5" { return INTRINSIC_MD5 }
         if class_name == "sun/security/provider/SHA5" { return INTRINSIC_SHA512 }
     }
+    if name == "implCompressMultiBlock0" && class_name == "sun/security/provider/DigestBase" { return INTRINSIC_DIGEST_RUN }
     if name == "vectorizedMismatch" && class_name == "jdk/internal/util/ArraysSupport" {
         return INTRINSIC_MISMATCH
     }
@@ -62,13 +66,14 @@ pub fn intrinsic_id(class_name: str, name: str, desc: str) -> u8 {
     if class_name == "com/sun/crypto/provider/CounterMode" && name == "implCrypt" && desc == "([BII[BI)I" { return INTRINSIC_COUNTER_CRYPT }
     if class_name == "java/lang/StringBuffer" && name == "append" && desc == "(C)Ljava/lang/StringBuffer;" { return INTRINSIC_BUFFER_APPEND_CHAR }
     if class_name == "java/lang/AbstractStringBuilder" && name == "appendChars" && desc == "(Ljava/lang/String;II)V" { return INTRINSIC_APPEND_CHARS }
+    if name == "readUtf" && desc == "(II[C)Ljava/lang/String;" && class_name.ends_with("org/objectweb/asm/ClassReader") { return INTRINSIC_CLASS_TEXT }
     INTRINSIC_NONE
 }
 
 /// Run intrinsic `id` with arguments in `locals_buf[base..]`. `None` means "interpret the bytecode"
 /// (operand shape the fast path does not cover, including every argument that must throw).
 /// @derived HotSpot vmIntrinsics.hpp
-pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     let a0 = state.locals_buf.view_of()[base]
     if id == INTRINSIC_OBJECT_HASH {
         state.native_calls += 1u64
@@ -76,6 +81,7 @@ pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmSta
     }
     if id == INTRINSIC_BUFFER_APPEND_CHAR { return buffer_append_char(base, mut state) }
     if id == INTRINSIC_APPEND_CHARS { return builder_append_chars(base, mut state) }
+    if id == INTRINSIC_CLASS_TEXT { return class_text(classes, base, mut state) }
     let a1 = state.locals_buf.view_of()[base + 1u64]
     if id >= INTRINSIC_GHASH { return run_crypto_intrinsic(id, classes, base, mut state) }
     if id >= INTRINSIC_ZIP_NORMALIZE {
@@ -83,6 +89,9 @@ pub fn run_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmSta
     }
     if id == INTRINSIC_SHA1 || id == INTRINSIC_SHA256 || id == INTRINSIC_MD5 || id == INTRINSIC_SHA512 {
         return digest_compress(id, classes, a0, a1, state.locals_buf.view_of()[base + 2u64], mut state)
+    }
+    if id == INTRINSIC_DIGEST_RUN {
+        return digest_run(classes, a0, a1, state.locals_buf.view_of()[base + 2u64], state.locals_buf.view_of()[base + 3u64], mut state)
     }
     if id == INTRINSIC_GET_LONG_UNALIGNED {
         // Locals: this, Object, long offset (two slots).
@@ -164,42 +173,72 @@ priv fn array_mismatch(a: JvmVal, a_off: JvmVal, b: JvmVal, b_off: JvmVal, len: 
 }
 
 /// `implCompress0(byte[] buf, int ofs)` of the SUN digest providers: one block folded into `this.state`.
-/// @derived sun/security/provider/DigestBase.implCompressMultiBlock
+/// @derived sun/security/provider/SHA.implCompress0
 priv fn digest_compress(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> {
+    let _end = digest_blocks(id, classes, this_v, buf, arg_int(ofs), arg_int(ofs), mut state)?
+    .Some(.None)
+}
+
+/// `implCompressMultiBlock0(byte[] b, int ofs, int limit)`: every whole block from `ofs` to `limit`; a digest that is
+/// not one of the four runs its own code.
+/// @derived sun/security/provider/DigestBase.implCompressMultiBlock0
+priv fn digest_run(classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: JvmVal, limit: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> {
+    let obj = arg_ref(this_v)
+    if obj == 0u32 { return .None }
+    let .Instance { idx } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
+    let at: Option<u32> = .Some(state.heap.instances.view_of()[idx.to_u64()].class_id)
+    let id = loop {
+        let .Some(cid) = at else { return .None }
+        let known = intrinsic_id(classes[cid.to_u64()].name, "implCompress0", "([BI)V")
+        if known != INTRINSIC_NONE { break known }
+        at = classes[cid.to_u64()].super_id
+    }
+    .Some(.Some(jval_int(digest_blocks(id, classes, this_v, buf, arg_int(ofs), arg_int(limit), mut state)?)))
+}
+
+/// Folds the blocks that start from `ofs` to `last` into `this.state` and answers where the next one would start.
+/// @derived sun/security/provider/DigestBase.implCompressMultiBlock
+priv fn digest_blocks(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: i32, last: i32, mut state: VmState) -> Option<i32> {
     let obj = arg_ref(this_v)
     let br = arg_ref(buf)
-    let at_i = arg_int(ofs)
-    if obj == 0u32 || br == 0u32 || at_i < 0i32 { return .None }
+    if obj == 0u32 || br == 0u32 || ofs < 0i32 { return .None }
     let .Instance { idx: ii } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
     let cid = state.heap.instances.view_of()[ii.to_u64()].class_id.to_u64()
     let .Some(slot) = classes[cid].instance_field_slots.lookup("state") else { return .None }
     let sr = arg_ref(state.heap.fields_of(ii.to_u64())[slot])
     if sr == 0u32 { return .None }
     let .ByteArray { idx: bi } = state.heap.kinds.view_of()[br.to_u64() - 1u64] else { return .None }
-    let at = at_i.to_u64()
     let block_len: u64 = if id == INTRINSIC_SHA512 { 128u64 } else { 64u64 }
-    if at + block_len > state.heap.byte_arrays.view_of()[bi.to_u64()].len() { return .None }
-    let block: Vec<u8> = Vec.with_capacity(block_len)
-    let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
-    for k in 0u64..block_len { block.push(src[at + k].to_u8()) }
-    if id == INTRINSIC_SHA512 {
-        let .LongArray { idx: si } = state.heap.kinds.view_of()[sr.to_u64() - 1u64] else { return .None }
-        if state.heap.long_arrays.view_of()[si.to_u64()].len() != 8u64 { return .None }
-        sha512_block(block.view_of(), mut state.heap.long_arrays[si.to_u64()])
-    } else {
-        let .IntArray { idx: si } = state.heap.kinds.view_of()[sr.to_u64() - 1u64] else { return .None }
-        let words = state.heap.int_arrays.view_of()[si.to_u64()].len()
-        if id == INTRINSIC_SHA256 && words == 8u64 {
-            sha256_block(block.view_of(), mut state.heap.int_arrays[si.to_u64()])
-        } else if id == INTRINSIC_SHA1 && words == 5u64 {
-            sha1_block(block.view_of(), mut state.heap.int_arrays[si.to_u64()])
-        } else if id == INTRINSIC_MD5 && words == 4u64 {
-            md5_block(block.view_of(), mut state.heap.int_arrays[si.to_u64()])
-        } else {
-            return .None
-        }
+    let at = ofs.to_u64()
+    let end = std.num.max(last, ofs - 1i32)
+    if end >= ofs && at + ((end - ofs).to_u64() / block_len + 1u64) * block_len > state.heap.byte_arrays.view_of()[bi.to_u64()].len() { return .None }
+    let words: u64 = match state.heap.kinds.view_of()[sr.to_u64() - 1u64] {
+        .LongArray { idx } if id == INTRINSIC_SHA512 => state.heap.long_arrays.view_of()[idx.to_u64()].len()
+        .IntArray { idx } if id != INTRINSIC_SHA512 => state.heap.int_arrays.view_of()[idx.to_u64()].len()
+        _ => return .None
     }
-    .Some(.None)
+    let wanted: u64 = if id == INTRINSIC_SHA1 { 5u64 } else if id == INTRINSIC_MD5 { 4u64 } else { 8u64 }
+    if words != wanted { return .None }
+    let block = [0u8; 128]
+    while at.to_i64() <= end.to_i64() {
+        let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+        for k in 0u64..block_len { block[k] = src[at + k].to_u8() }
+        match state.heap.kinds.view_of()[sr.to_u64() - 1u64] {
+            .LongArray { idx } => sha512_block(block[0u64..128u64], mut state.heap.long_arrays[idx.to_u64()])
+            .IntArray { idx } => {
+                if id == INTRINSIC_SHA256 {
+                    sha256_block(block[0u64..64u64], mut state.heap.int_arrays[idx.to_u64()])
+                } else if id == INTRINSIC_SHA1 {
+                    sha1_block(block[0u64..64u64], mut state.heap.int_arrays[idx.to_u64()])
+                } else {
+                    md5_block(block[0u64..64u64], mut state.heap.int_arrays[idx.to_u64()])
+                }
+            }
+            _ => {}
+        }
+        at += block_len
+    }
+    .Some(at.to_i32())
 }
 
 /// @derived sun/security/provider/ByteArrayAccess.b2iBig64
@@ -459,6 +498,25 @@ priv fn instance_index(v: JvmVal, heap: JvmHeap) -> Option<u64> {
     if r == 0u32 { return .None }
     let .Instance { idx } = heap.kinds.view_of()[r.to_u64() - 1u64] else { return .None }
     .Some(idx.to_u64())
+}
+
+/// `readUtf(int at, int length, char[] buffer)`: the text there. Anything but ASCII, or longer than the buffer, is the
+/// bytecode's. The buffer is only its workspace and is left alone.
+/// @derived org/objectweb/asm/ClassReader.readUtf
+priv fn class_text(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
+    let .Some(reader) = instance_index(state.locals_buf.view_of()[base], state.heap) else { return .None }
+    let cid = state.heap.instances.view_of()[reader].class_id.to_u64()
+    let .Some(slot) = classes[cid].instance_field_slots.lookup("classFileBuffer") else { return .None }
+    let .Some(file) = byte_array_index(state.heap.fields_of(reader)[slot], state.heap) else { return .None }
+    let at = arg_int(state.locals_buf.view_of()[base + 1u64])
+    let length = arg_int(state.locals_buf.view_of()[base + 2u64])
+    let buffer = arg_ref(state.locals_buf.view_of()[base + 3u64])
+    if at < 0i32 || length < 0i32 || buffer == 0u32 { return .None }
+    let .CharArray { idx: room } = state.heap.kinds.view_of()[buffer.to_u64() - 1u64] else { return .None }
+    let bytes = state.heap.byte_arrays.view_of()[file].view_of()
+    if length.to_u64() > state.heap.char_arrays.view_of()[room.to_u64()].len() || at.to_u64() + length.to_u64() > bytes.len() { return .None }
+    let .Some(text) = ascii_copy(bytes[at.to_u64()..at.to_u64() + length.to_u64()]) else { return .None }
+    .Some(.Some(.Ref { id: state.heap.alloc_string(move text) }))
 }
 
 /// Whether a path has a `.` or `..` segment.
