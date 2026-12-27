@@ -59,8 +59,10 @@ public class SightFamily {
         Set<AdvancementHolder> more = new HashSet<>();
         Set<ResourceLocation> less = new HashSet<>();
         look.invokeExact(p, tree.get(h).root(), more, less);
-        for (AdvancementHolder n : more) { found[1]++; seen = seen * 31 + n.id().hashCode(); }
-        for (ResourceLocation n : less) { found[2]++; seen = seen * 31 - n.hashCode(); }
+        long now = 0; // the order hangs on where Java put the tree; the drop-in's own check compares it
+        for (AdvancementHolder n : more) { found[1]++; now += n.id().hashCode() * 31L; }
+        for (ResourceLocation n : less) { found[2]++; now -= n.hashCode() * 7L; }
+        seen = seen * 31 + now;
       }
       m.stop();
       digests.add(Long.toHexString(seen));

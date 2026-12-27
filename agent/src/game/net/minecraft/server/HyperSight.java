@@ -129,7 +129,7 @@ public final class HyperSight {
         int[] wrong = { 0, -1 };
         AdvancementVisibilityEvaluator.evaluateVisibility(from, done, (n, sees) -> {
             Integer i = t.places.get(n);
-            if (i == null || t.seen[i] != sees) wrong[1] = wrong[0];
+            if (i == null || i != wrong[0] || t.seen[i] != sees) wrong[1] = wrong[0];
             wrong[0]++;
         });
         Sights.PART.verified();

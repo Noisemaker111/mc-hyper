@@ -89,7 +89,7 @@ public final class SightPatch extends FamilyPatch implements Opcodes {
         return "after a change only what it can show or hide is looked at; shadow-verified at run time";
     }
 
-    /** Every write of the field is told of. {@code held} is a map only the class itself may change, and only before it writes the field. */
+    /** Every write of the field is told of. {@code held} is a map only the class itself may change, and only before it writes the field; the game hands it to nothing but its own writer. */
     private static String told(ClassNode c, String field, String held) throws Exception {
         for (FieldNode f : c.fields) if (f.name.equals(held)) f.access = f.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC;
         c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$watch", OBJ, null, null));
@@ -99,7 +99,7 @@ public final class SightPatch extends FamilyPatch implements Opcodes {
             FieldInsnNode f = (FieldInsnNode) i;
             if (f.name.equals(held)) {
                 AbstractInsnNode next = Sym.real(i.getNext());
-                if (i.getOpcode() == PUTFIELD || next != null && next.getOpcode() == ARETURN) throw new Exception(m.name + " gives its " + held + " another owner");
+                if (i.getOpcode() == PUTFIELD || next != null && next.getOpcode() == ARETURN && Hooks.mixinOf(m) != null) throw new Exception(m.name + " gives its " + held + " another owner");
             }
             if (!f.name.equals(field) || i.getOpcode() != PUTFIELD) continue;
             if ((m.access & ACC_STATIC) != 0) continue; // made just now: nobody watches it yet

@@ -41,7 +41,7 @@ public final class HyperSpread implements Spreads.Water {
     private static boolean turns(BlockState s) {
         Over l = new Over(s);
         BlockState air = Blocks.AIR.defaultBlockState();
-        for (Direction d : SIDES) if (!Fluids.FLOWING_WATER.canPassThrough(l, Fluids.FLOWING_WATER, BlockPos.ZERO, air, d, BlockPos.ZERO.relative(d), air, air.getFluidState())) return true;
+        for (Direction d : SIDES) if (!Fluids.FLOWING_WATER.mchyper$open$canPassThrough(l, Fluids.FLOWING_WATER, BlockPos.ZERO, air, d, BlockPos.ZERO.relative(d), air, air.getFluidState())) return true;
         return l.elsewhere;
     }
 
@@ -56,11 +56,11 @@ public final class HyperSpread implements Spreads.Water {
             if (shape == Shapes.block()) is |= WHOLE;
             else if (shape.isEmpty()) is |= EMPTY;
         }
-        return is | (b instanceof LiquidBlockContainer ? OWN : Fluids.FLOWING_WATER.canHoldFluid(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, s, Fluids.FLOWING_WATER) ? HOLDS : 0);
+        return is | (b instanceof LiquidBlockContainer ? OWN : Fluids.FLOWING_WATER.mchyper$open$canHoldFluid(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, s, Fluids.FLOWING_WATER) ? HOLDS : 0);
     }
 
     /** What {@code getSpread} answers, or null when the game must look. */
-    static Map<Direction, FluidState> spread(FlowingFluid f, Level l, BlockPos p, BlockState from) {
+    static EnumMap<Direction, FluidState> spread(FlowingFluid f, Level l, BlockPos p, BlockState from) {
         if (f != Fluids.FLOWING_WATER && f != Fluids.WATER || l.isClientSide || l.isDebug() || !Spreads.PART.on() || !Moves.on(BlockCollisions.class)) return null;
         if (Spreads.water == null) { Spreads.water = new HyperSpread(); HyperAround.learnWater(); }
         int x = p.getX(), y = p.getY(), z = p.getZ();
@@ -68,7 +68,7 @@ public final class HyperSpread implements Spreads.Water {
         long r = SpreadNative.slopes(Moves.maps(), Moves.mapWords(), ATA, 11, HyperAround.WATERSA, 256, x, y, z);
         if (r == 1) { Spreads.PART.fallback(); return null; }
         if (r == 0) { Spreads.PART.mismatch("a water search stopped in Blood"); return null; }
-        Map<Direction, FluidState> got = new EnumMap<>(Direction.class);
+        EnumMap<Direction, FluidState> got = new EnumMap<>(Direction.class);
         int best = 1000;
         for (int i = 0; i < 4; i++) {
             BlockPos q = p.relative(SIDES[i]);
@@ -83,7 +83,7 @@ public final class HyperSpread implements Spreads.Water {
         Map<Direction, FluidState> want = f.mchyper$spread(l, p, from);
         Spreads.PART.verified();
         if (!got.equals(want)) Spreads.PART.mismatch("water at " + x + " " + y + " " + z + " flows " + got.keySet() + " in Blood, " + want.keySet() + " in the game");
-        return want;
+        return want instanceof EnumMap ? (EnumMap<Direction, FluidState>) want : new EnumMap<>(want);
     }
 
     /** The map slots of the blocks within five of it, and the one below. */

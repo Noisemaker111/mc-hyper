@@ -103,10 +103,7 @@ public final class MovePatch extends FamilyPatch implements Opcodes {
         if (!name.equals(GETTER)) return null;
         MethodNode m = Hooks.method(c, "noCollision", box + "Z"), edge = Hooks.method(c, "borderCollision", box + SHAPE);
         c.methods.add(AroundPatch.copy(m, "mchyper$noCollision"));
-        if ((edge.access & ACC_PRIVATE) != 0) {
-            edge.access = edge.access & ~ACC_PRIVATE | ACC_PUBLIC;
-            for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).name.equals("borderCollision")) ((MethodInsnNode) i).setOpcode(INVOKEINTERFACE);
-        }
+        Hooks.door(c, edge);
         InsnList l = new InsnList();
         LabelNode go = new LabelNode();
         AroundPatch.args(l, m);

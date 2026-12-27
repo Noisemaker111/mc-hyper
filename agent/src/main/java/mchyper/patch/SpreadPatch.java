@@ -34,22 +34,40 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
                 if (!why.isEmpty()) throw new Exception(why);
             }
             if (!name.equals(FLOWING)) { Spreads.PART.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
-            ClassNode c = Hooks.node(in);
+            ClassNode c = new ClassNode();
+            new ClassReader(in).accept(c, ClassReader.EXPAND_FRAMES); // what its exit expects is read below
             MethodNode m = Hooks.method(c, "getSpread", SPREAD);
-            Set<String> asked = new HashSet<String>(Arrays.asList("canHoldFluid", "canPassThrough"));
-            for (MethodNode o : c.methods) if (asked.contains(o.name)) o.access = o.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
-            for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) // a call to a private method that is one no more
-                if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).owner.equals(FLOWING) && asked.contains(((MethodInsnNode) i).name)) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
-            c.methods.add(AroundPatch.copy(m, "mchyper$spread"));
+            for (MethodNode o : new ArrayList<MethodNode>(c.methods)) if (o.name.equals("canHoldFluid") || o.name.equals("canPassThrough")) Hooks.door(c, o);
+            // what a sampled answer is compared with is the game's own, without what mods do to it on the way out: they do that to ours
+            byte[] jar = Hooks.original(loader, name);
+            c.methods.add(AroundPatch.copy(jar == null ? m : Hooks.method(Hooks.node(jar), "getSpread", SPREAD), "mchyper$spread"));
+            LabelNode out = null;
+            for (AbstractInsnNode i : m.instructions) if (out == null && i.getOpcode() == IFEQ && i.getPrevious() instanceof MethodInsnNode && ((MethodInsnNode) i.getPrevious()).name.equals("hasNext")) out = ((JumpInsnNode) i).label;
+            AbstractInsnNode last = out == null ? null : Sym.real(out);
+            if (last == null || last.getOpcode() != ALOAD) throw new Exception("its answer is not read after its loop");
+            int map = ((VarInsnNode) last).var, own = 4; // this and what it was given
+            AbstractInsnNode f = out;
+            while (f != null && !(f instanceof FrameNode)) f = f.getNext();
+            if (f == null) throw new Exception("its exit has no frame");
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
             AroundPatch.args(l, m);
-            l.add(new MethodInsnNode(INVOKESTATIC, M + "HyperSpread", "spread", "(L" + FLOWING + ";" + SPREAD.substring(1), false));
+            l.add(new MethodInsnNode(INVOKESTATIC, M + "HyperSpread", "spread", "(L" + FLOWING + ";" + SPREAD.substring(1).replace("util/Map;", "util/EnumMap;"), false));
             l.add(new InsnNode(DUP));
             l.add(new JumpInsnNode(IFNULL, go));
-            l.add(new InsnNode(ARETURN));
+            l.add(new VarInsnNode(ASTORE, map));
+            int at = 0;
+            for (Object is : ((FrameNode) f).local) { // a class Mixin wove keeps more there than the game's file does: nothing past the exit reads it
+                if (at >= own && at != map && is != TOP) {
+                    if (is == LONG || is == DOUBLE || is == FLOAT || is instanceof LabelNode) throw new Exception("its exit expects a number of another kind");
+                    l.add(new InsnNode(is == INTEGER ? ICONST_0 : ACONST_NULL));
+                    l.add(new VarInsnNode(is == INTEGER ? ISTORE : ASTORE, at));
+                }
+                at += is == LONG || is == DOUBLE ? 2 : 1;
+            }
+            l.add(new JumpInsnNode(GOTO, out)); // out by the game's own way: a mod's hook on the answer still runs
             l.add(go);
-            l.add(new FrameNode(F_SAME1, 0, null, 1, new Object[] { "java/util/Map" }));
+            l.add(new FrameNode(F_NEW, own, new Object[] { FLOWING, L + "Level", "net/minecraft/core/BlockPos", L + "block/state/BlockState" }, 1, new Object[] { "java/util/EnumMap" }));
             l.add(new InsnNode(POP));
             m.instructions.insert(l);
             AroundPatch.define(c, "HyperSpread", null);

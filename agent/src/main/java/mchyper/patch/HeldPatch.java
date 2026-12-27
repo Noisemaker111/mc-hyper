@@ -29,7 +29,7 @@ public final class HeldPatch extends FamilyPatch implements Opcodes {
             }
             ClassNode c = Hooks.node(in);
             kept(c, name.equals(MAP) ? "attributes" : "instances");
-            if (name.equals(SUPPLIER)) open(c);
+            if (name.equals(SUPPLIER)) Hooks.door(c, Hooks.method(c, "getAttributeInstance", NAME + IS));
             else {
                 for (FieldNode f : c.fields) if (f.name.equals("attributes") || f.name.equals("supplier")) f.access = f.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC;
                 c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$held", "Ljava/lang/Object;", null, null));
@@ -59,12 +59,6 @@ public final class HeldPatch extends FamilyPatch implements Opcodes {
         AroundPatch.args(m.instructions, m);
         m.instructions.add(new MethodInsnNode(INVOKESTATIC, A + "HyperHeld", to, "(L" + MAP + ";" + desc.substring(1), false));
         m.instructions.add(new InsnNode(back));
-    }
-
-    private static void open(ClassNode c) {
-        MethodNode m = Hooks.method(c, "getAttributeInstance", NAME + IS);
-        m.access = m.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
-        for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).name.equals("getAttributeInstance")) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
     }
 
     private static final Set<String> TAKES = new HashSet<String>(Arrays.asList("put", "putAll", "putIfAbsent", "remove", "clear", "compute", "computeIfPresent", "merge", "replace", "replaceAll", "keySet", "entrySet"));

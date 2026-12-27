@@ -352,7 +352,7 @@ public final class HyperMove implements Moves.Solids {
         if (free) { // the rest is the game's: entities in the way, then the world's edge
             free = (e == null ? nobody(l, b) : clear(e, l, b.minX - 1e-6, b.minY - 1e-6, b.minZ - 1e-6, b.maxX + 1e-6, b.maxY + 1e-6, b.maxZ + 1e-6)) || l.getEntityCollisions(e, b).isEmpty();
             if (free && e != null) {
-                VoxelShape edge = l.borderCollision(e, b);
+                VoxelShape edge = l.mchyper$open$borderCollision(e, b);
                 free = edge == null || !Shapes.joinIsNotEmpty(edge, Shapes.create(b), BooleanOp.AND);
             }
         }

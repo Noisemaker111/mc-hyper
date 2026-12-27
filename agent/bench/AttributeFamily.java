@@ -8,11 +8,14 @@ import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.ai.attributes.*;
 
 public class AttributeFamily {
-  static final int MOBS = 1300, TICKS = 40, LAPS = 14, ASKED = 10;
+  static final int MOBS = 1300, TICKS = 40, LAPS = 14;
 
   public static void main(String[] a) throws Throwable {
     java.io.PrintStream out = System.out;
     MovementFamily.boot();
+    // NeoForge's own mod registers these; no mod runs here
+    for (Object own : new Object[] { net.neoforged.neoforge.common.NeoForgeMod.SWIM_SPEED, net.neoforged.neoforge.common.NeoForgeMod.NAMETAG_DISTANCE, net.neoforged.neoforge.common.NeoForgeMod.CREATIVE_FLIGHT })
+      TrackingFamily.set(own, net.neoforged.neoforge.registries.DeferredHolder.class, "holder", Holder.direct(new RangedAttribute("bench." + own, 1, 0, 1024)));
     List<AttributeSupplier> kinds = new ArrayList<>();
     for (EntityType<?> t : List.of(EntityType.ZOMBIE, EntityType.VILLAGER, EntityType.COW, EntityType.WOLF, EntityType.GOAT, EntityType.CREEPER, EntityType.HORSE, EntityType.DOLPHIN, EntityType.IRON_GOLEM, EntityType.PLAYER)) kinds.add(DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) t));
     List<Holder<Attribute>> values = new ArrayList<>(List.of(Attributes.GRAVITY, Attributes.STEP_HEIGHT, Attributes.MOVEMENT_SPEED, Attributes.MAX_HEALTH, Attributes.SCALE, Attributes.SAFE_FALL_DISTANCE)),
@@ -48,12 +51,12 @@ public class AttributeFamily {
         }
       }
       m.stop();
-      for (AttributeMap e : mobs) seen = seen * 31 + e.save().hashCode(); // what was made of them, in what order
+      for (AttributeMap e : mobs) for (net.minecraft.nbt.Tag made : e.save()) seen += made.hashCode(); // what was made of them; their order hangs on where Java put the names
       digests.add(Long.toHexString(seen));
     }
     System.setOut(out);
     for (long n : found) if (n == 0) throw new Error("something never happened: " + Arrays.toString(found));
-    m.print("entity-tick.attribute-lookup", MOBS * TICKS * ASKED, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
+    m.print("entity-tick.attribute-lookup", MOBS * TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
     System.exit(0);
   }
 }

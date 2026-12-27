@@ -61,7 +61,7 @@ public final class HyperHeld {
             int size = m.attributes.size(); // read first: one that comes in between makes this seat stale, not wrong
             AttributeInstance is = m.attributes.get(name);
             boolean own = is != null;
-            if (!own) is = m.supplier.getAttributeInstance(name); // throws as the game does when there is none
+            if (!own) is = m.supplier.mchyper$open$getAttributeInstance(name); // throws as the game does when there is none
             k.seats[at(name)] = new Seat(name, is, own ? -1 : size);
             return is.getValue();
         }
