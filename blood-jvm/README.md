@@ -85,7 +85,7 @@ This package is a library: the client (`mc-client-hyper`) depends on it too. No 
 
 ## Garbage collection
 
-`gc.blood` is a non-moving mark-sweep collector: object ids never change, and freed ids and payload slots are reused. It collects at a safepoint (method entry, invoke, `invokedynamic`, long loops) once the bytes allocated since the last collection reach the size of the live heap, never less than 128 MiB. `run-pack` prints `PACK_GC` with collections, objects freed and live, and total and worst pause. `--gc-stress N` collects every `N`th safepoint.
+`gc.blood` is a non-moving mark-sweep collector: object ids never change, and freed ids and payload slots are reused. It collects at a safepoint (method entry, invoke, `invokedynamic`, long loops) once the bytes allocated since the last collection reach the size of the live heap, never less than 128 MiB. `run-pack` prints `PACK_GC` with collections, objects freed and live, and total and worst pause. `--gc-stress N` collects every `N`th safepoint. The heap's limit is the pack's own `-Xmx`, else a quarter of the container's or the machine's memory (`heap_limit`, `pack_discover.blood`).
 
 Roots are the live part of the operand and locals arenas (values are tagged, so this is exact apart from stale slots), statics, class mirrors, pending threads, monitors, VM-held objects and host roots:
 

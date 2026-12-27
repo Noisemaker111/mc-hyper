@@ -1,0 +1,151 @@
+/// Which of a pack's Mixin configs a class concerns. For every class it is given, Mixin asks every config of every mod
+/// whether the class lies in the config's package and whether the config has mixins for it: some 600 configs, twice, for
+/// each of 130,000 classes. Here the configs' answers are kept, and Mixin's two loops are given only those that say yes.
+namespace jvm
+
+const MIXIN_PROCESSOR: str = "org/spongepowered/asm/mixin/transformer/MixinProcessor"
+priv const MIXIN_CONFIG: str = "org/spongepowered/asm/mixin/transformer/MixinConfig"
+priv const APPLY_MIXINS: str = "applyMixins(Lorg/spongepowered/asm/mixin/MixinEnvironment;Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;)Z"
+priv const CONFIGS_AROUND: str = "blood$$configsAround"
+priv const CONFIGS_FOR: str = "blood$$configsFor"
+priv const CONFIGS_ASKED: str = "(Ljava/util/List;Ljava/lang/String;)Ljava/util/Iterator;"
+
+/// The configs as they were when their answers were read.
+@derive(bind.Pack)
+pub struct MixinIndex {
+    /// The list, the array in it, and how often it had changed.
+    list: u32
+    held: u32
+    changes: i32
+    configs: Vec<u32>
+    packages: Vec<str>
+    /// Each config's map of what it has mixins for, and how often that had changed.
+    maps: Vec<(u32, i32)>
+    /// The configs that have mixins for a class, by number, in the list's order.
+    wanted: Map<str, Vec<u64>>
+    /// `Collections.emptyIterator()`.
+    nothing: u32
+}
+
+/// @derived none
+pub fn MixinIndex.none() -> MixinIndex { MixinIndex { list: 0u32, held: 0u32, changes: 0i32, configs: [], packages: [], maps: [], wanted: Map.new(), nothing: 0u32 } }
+
+/// Has the two loops of `applyMixins` go over what the VM gives them in place of every config. The first asks each config
+/// `packageMatch`, the second `hasMixinsFor`, and neither does anything for one that says no.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinProcessor.applyMixins
+priv fn write_config_loops(mut class: LoadedClass) {
+    let .Some(i) = class.method_map.lookup(APPLY_MIXINS) else { return }
+    if class.cp_resolved.len() + 4u64 > 65_535u64 { return }
+    let code = class.methods.view_of()[i].bytecode.clone()
+    let loops: Vec<u64> = []
+    let asked: Vec<str> = []
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        let op = code[pc]
+        if op == 0xb9u8 && pc >= 4u64 && code[pc - 4u64] == 0x2au8 && code[pc - 3u64] == 0xb4u8 && is_member(class, code.view_of(), pc, "java/util/List", "iterator") && is_member(class, code.view_of(), pc - 3u64, MIXIN_PROCESSOR, "configs") { loops.push(pc) }
+        if op == 0xb6u8 && is_member(class, code.view_of(), pc, MIXIN_CONFIG, "packageMatch") { asked.push("packageMatch ${loops.len()}") }
+        if op == 0xb6u8 && is_member(class, code.view_of(), pc, MIXIN_CONFIG, "hasMixinsFor") { asked.push("hasMixinsFor ${loops.len()}") }
+        let n = jit_insn_len(code.view_of(), pc)
+        if n == 0u64 { return }
+        pc += n
+    }
+    if loops.len() != 2u64 || std.text.join(asked, ", ") != "packageMatch 1, hasMixinsFor 2" { return }
+    for k in 0u64..2u64 {
+        // `aload_2; invokestatic; nop` where `invokeinterface List.iterator` was: as many bytes.
+        let put: Vec<u8> = [0x2cu8]
+        put_pooled(mut put, 0xb8u8, pool_member(mut class, MIXIN_PROCESSOR, if k == 0u64 { CONFIGS_AROUND } else { CONFIGS_FOR }, CONFIGS_ASKED))
+        put.push(0u8)
+        for b in 0u64..5u64 { code[loops.view_of()[k] + b] = put.view_of()[b] }
+    }
+    class.methods[i].bytecode = move code
+    class.methods[i].max_stack = std.num.max(class.methods.view_of()[i].max_stack, 2u16)
+    add_vm_method(mut class, CONFIGS_AROUND, CONFIGS_ASKED, 2u16)
+    add_vm_method(mut class, CONFIGS_FOR, CONFIGS_ASKED, 2u16)
+}
+
+/// Whether the instruction at `pc` names this member.
+/// @derived JVMS §4.4.2
+priv fn is_member(class: LoadedClass, code: [u8], pc: u64, of: str, called: str) -> bool {
+    if pc + 2u64 >= code.len() { return false }
+    let .MemberRef { owner, name, .. } = class.cp_resolved.view_of()[(code[pc + 1u64].to_u64() << 8u64) | code[pc + 2u64].to_u64()] else { return false }
+    owner == of && name == called
+}
+
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.packageMatch, hasMixinsFor
+priv fn try_mixin_index_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if owner != MIXIN_PROCESSOR || name != CONFIGS_AROUND && name != CONFIGS_FOR { return .None }
+    let list = jval_as_ref(args[0u64])?
+    if jval_as_ref(args[1u64])? == 0u32 || !read_configs(mut vm, list) {
+        return .Some(invoke_receiver_dispatch(mut vm, "iterator", "()Ljava/util/Iterator;", [args[0u64]], sp, base)?)
+    }
+    let class_name = heap_read_string(vm.state.heap, jval_as_ref(args[1u64])?)?
+    let yes: Vec<u32> = []
+    let index = vm.state.mixin_index
+    if name == CONFIGS_AROUND {
+        // A config with no package at all is around nothing.
+        for k in 0u64..index.packages.len() { if !index.packages.view_of()[k].is_empty() && class_name.starts_with(index.packages.view_of()[k]) { yes.push(index.configs.view_of()[k]) } }
+    } else if index.wanted.get_view(class_name) is .Some(which) {
+        for k in which.view_of() { yes.push(index.configs.view_of()[k]) }
+    }
+    if yes.is_empty() {
+        if vm.state.mixin_index.nothing == 0u32 {
+            let nothing = call_static(mut vm, "java/util/Collections", "emptyIterator()Ljava/util/Iterator;", [], sp, base)?
+            vm.pin(nothing)
+            vm.state.mixin_index.nothing = nothing
+        }
+        return .Some(.Some(.Ref { id: vm.state.mixin_index.nothing }))
+    }
+    let array = vm.state.heap.alloc_ref_array("[Ljava/lang/Object;", move yes)
+    vm.state.heap.gc.roots.push(array)
+    let some = call_static(mut vm, "java/util/Arrays", "asList([Ljava/lang/Object;)Ljava/util/List;", [.Ref { id: array }], sp, base)?
+    .Some(invoke_receiver_dispatch(mut vm, "iterator", "()Ljava/util/Iterator;", [.Ref { id: some }], sp, base)?)
+}
+
+/// Reads the configs' answers if they have changed since. False when they are not kept the way Mixin keeps them.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinConfig.prepareMixins
+priv fn read_configs(mut vm: Vm, list: u32) -> bool {
+    if list == 0u32 || !is_a(vm, list, "java/util/ArrayList") { return false }
+    let held = ref_field(vm, list, "elementData")
+    let index = vm.state.mixin_index
+    if index.list == list && index.held == held && index.changes == number_field(vm, list, "modCount") && same_maps(vm) { return true }
+    let nothing = index.nothing
+    let made = MixinIndex.none()
+    made.nothing = nothing
+    made.list = list
+    made.held = held
+    made.changes = number_field(vm, list, "modCount")
+    let all = vm.objects_of(held)
+    for k in 0u64..number_field(vm, list, "size").to_i64().to_u64() {
+        let config = all.view_of()[k]
+        let map = ref_field(vm, config, "mixinMapping")
+        if map == 0u32 || !is_a(vm, map, "java/util/HashMap") { return false }
+        made.configs.push(config)
+        made.packages.push(vm.text_of(ref_field(vm, config, "mixinPackage")))
+        made.maps.push((map, number_field(vm, map, "modCount")))
+        for first in vm.objects_of(ref_field(vm, map, "table")) {
+            let node = first
+            while node != 0u32 {
+                let wanted = vm.text_of(ref_field(vm, node, "key"))
+                let which: Vec<u64> = made.wanted.remove(wanted) ?? []
+                which.push(k)
+                made.wanted.insert(wanted, which)
+                node = ref_field(vm, node, "next")
+            }
+        }
+    }
+    vm.state.mixin_index = made
+    true
+}
+
+/// Whether no config has come to have mixins for another class since the answers were read.
+/// @derived java/util/HashMap.modCount
+priv fn same_maps(vm: Vm) -> bool {
+    let maps = vm.state.mixin_index.maps.view_of()
+    if maps.is_empty() { return true }
+    let .Some((_, slot)) = instance_field(vm.state, vm.classes.view_of(), maps[0u64].0, "modCount") else { return false }
+    for (map, changes) in maps {
+        let .Instance { idx } = vm.state.heap.kinds.view_of()[map.to_u64() - 1u64] else { return false }
+        if vm.state.heap.fields_of(idx.to_u64())[slot] != jval_int(changes) { return false }
+    }
+    true
+}

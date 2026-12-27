@@ -1,0 +1,177 @@
+/// A file out of a mod's jar, as NeoForge asks for one for every class it loads and, name by name, of every jar for what a
+/// mod wants to find. NeoForge makes a path of the name, asks whether it is there, writes the path as an address, reads the
+/// address back into a path and opens that. Java's zip file system has the jar's table of contents in memory all the while:
+/// here the name is looked up in it and the file cut out of the jar. A mod that is not one whole jar goes NeoForge's way.
+namespace jvm
+
+const JAR_PROVIDER: str = "cpw/mods/jarhandling/impl/Jar$$JarModuleDataProvider"
+const JAR_CONTENTS: str = "cpw/mods/jarhandling/impl/JarContentsImpl"
+priv const FILE_OF: str = "blood$$fileOf"
+priv const LACKS_FILE: str = "blood$$lacksFile"
+priv const OPEN_FILE: str = "open(Ljava/lang/String;)Ljava/util/Optional;"
+priv const FIND_FILE: str = "findFile(Ljava/lang/String;)Ljava/util/Optional;"
+
+/// Where a mod's jar keeps things.
+@derive(bind.Pack)
+pub struct ModJar {
+    /// Whether it is one whole jar.
+    plain: bool
+    /// Its name on disk, or "" when it lies in another jar.
+    path: str
+    /// The buckets of the zip file system's `inodes`, its central directory, and where in the file the jar starts.
+    names: u32
+    contents: u32
+    start: u64
+}
+
+/// Has `open` ask `blood$fileOf` first and give the bytes as a stream; what it turns down goes the way it always did.
+/// @derived cpw/mods/jarhandling/impl/Jar$JarModuleDataProvider.open
+priv fn write_jar_open(mut class: LoadedClass) {
+    let .Some(i) = class.method_map.lookup(OPEN_FILE) else { return }
+    let old = class.methods.view_of()[i].bytecode.clone()
+    // `aload_0; getfield jar; aload_1`, then calls.
+    if old.len() != 28u64 || old[0u64] != 0x2au8 || old[1u64] != 0xb4u8 || old[4u64] != 0x2bu8 || old[27u64] != 0xb0u8 { return }
+    if class.cp_resolved.len() + 8u64 > 65_535u64 { return }
+    let code: Vec<u8> = []
+    for k in 0u64..5u64 { code.push(old[k]) }
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, JAR_PROVIDER, FILE_OF, "(Ljava/lang/Object;Ljava/lang/String;)[B"))
+    // `astore_2; aload_2; ifnull <NeoForge's way>`
+    for b in [0x4du8, 0x2cu8, 0xc6u8, 0u8, 15u8] { code.push(b) }
+    let stream = "java/io/ByteArrayInputStream"
+    class.cp_resolved.push(.ClassRef { name: stream.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    for b in [0x59u8, 0x2cu8] { code.push(b) }
+    put_pooled(mut code, 0xb7u8, pool_member(mut class, stream, "<init>", "([B)V"))
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, "java/util/Optional", "of", "(Ljava/lang/Object;)Ljava/util/Optional;"))
+    code.push(0xb0u8)
+    for b in old.view_of() { code.push(b) }
+    class.methods[i].bytecode = move code
+    class.methods[i].max_stack = std.num.max(class.methods.view_of()[i].max_stack, 3u16)
+    class.methods[i].max_locals = std.num.max(class.methods.view_of()[i].max_locals, 3u16)
+    add_vm_method(mut class, FILE_OF, "(Ljava/lang/Object;Ljava/lang/String;)[B", 2u16)
+}
+
+/// Has `findFile` give nothing at once for a name the jar does not have.
+/// @derived cpw/mods/jarhandling/impl/JarContentsImpl.findFile
+priv fn write_find_file(mut class: LoadedClass) {
+    let .Some(i) = class.method_map.lookup(FIND_FILE) else { return }
+    if class.cp_resolved.len() + 4u64 > 65_535u64 || !class.methods.view_of()[i].exception_table.is_empty() { return }
+    let code: Vec<u8> = [0x2au8, 0x2bu8]
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, JAR_CONTENTS, LACKS_FILE, "(Ljava/lang/Object;Ljava/lang/String;)Z"))
+    // `ifeq <NeoForge's way>`
+    for b in [0x99u8, 0u8, 7u8] { code.push(b) }
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, "java/util/Optional", "empty", "()Ljava/util/Optional;"))
+    code.push(0xb0u8)
+    for b in class.methods.view_of()[i].bytecode.view_of() { code.push(b) }
+    class.methods[i].bytecode = move code
+    add_vm_method(mut class, LACKS_FILE, "(Ljava/lang/Object;Ljava/lang/String;)Z", 2u16)
+}
+
+/// A static native of the VM's own on a class it writes a body for.
+/// @derived JNI RegisterNatives
+priv fn add_vm_method(mut class: LoadedClass, name: str, desc: str, slots: u16) {
+    let key = "$name$desc"
+    class.method_map.insert(key.clone(), class.methods.len())
+    class.methods.push(LoadedMethod {
+        name: name.clone(), descriptor: desc.clone(), full_key: "${class.name}.$key", access_flags: ACC_NATIVE | ACC_STATIC, has_code: false,
+        max_stack: 0u16, max_locals: slots, bytecode: [], spare_code: [], exception_table: [], intrinsic: 0u8, jit: 0u32, calls: 0u32, locks_itself: false,
+    })
+}
+
+/// @derived cpw/mods/jarhandling/impl/JarContentsImpl.findFile, Jar$JarModuleDataProvider.open
+priv fn try_jar_file_native(mut vm: Vm, owner: str, name: str, args: [JvmVal], sp: u64, base: u64) -> Option<Option<JvmVal>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let whole = owner == JAR_PROVIDER && name == FILE_OF
+    if !whole && (owner != JAR_CONTENTS || name != LACKS_FILE) { return .None }
+    let unknown = if whole { jval_null() } else { jval_int(0i32) }
+    let jar = jval_as_ref(args[0u64])?
+    let contents = if whole { ref_field(vm, jar, "contents") } else { jar }
+    let files = ref_field(vm, contents, "filesystem")
+    if files == 0u32 || jval_as_ref(args[1u64])? == 0u32 { return .Some(.Some(unknown)) }
+    if !vm.state.mod_jars.contains(files) {
+        let made = mod_jar(mut vm, contents, files, sp, base)?
+        vm.pin(files)
+        vm.state.mod_jars.insert(files, made)
+    }
+    let .Some(jar_of) = vm.state.mod_jars.get_view(files) else { return .Some(.Some(unknown)) }
+    if !jar_of.plain { return .Some(.Some(unknown)) }
+    let wanted = heap_read_string(vm.state.heap, jval_as_ref(args[1u64])?)?
+    // Not written as a jar writes names: what it comes to is the file system's to say.
+    if wanted.is_empty() || wanted.starts_with("/") || wanted.starts_with(".") || wanted.ends_with("/") || wanted.contains("//") || wanted.contains("/.") || wanted.contains("\\") { return .Some(.Some(unknown)) }
+    let node = zip_node(vm, jar_of.names, wanted)
+    if !whole { return .Some(.Some(jval_int(if node == 0u32 { 1i32 } else { 0i32 }))) }
+    if node == 0u32 || jar_of.path.is_empty() || number_field(vm, node, "isdir") != 0i32 { return .Some(.Some(unknown)) }
+    let .Some(bytes) = zip_file(vm, jar_of, number_field(vm, node, "pos")) else { return .Some(.Some(unknown)) }
+    .Some(.Some(.Ref { id: new_bytes(mut vm, bytes.view_of()) }))
+}
+
+/// What the file system `files` of a mod is made of. One with other files for newer Javas is not plain.
+/// @derived cpw/mods/niofs/union/UnionFileSystem.<init>, JarContentsImpl.readMultiReleaseInfo
+priv fn mod_jar(mut vm: Vm, contents: u32, files: u32, sp: u64, base: u64) -> ModJar needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let odd = ModJar { plain: false, path: "", names: 0u32, contents: 0u32, start: 0u64 }
+    let others = ref_field(vm, contents, "nameOverrides")
+    if others == 0u32 { return odd }
+    let .Some(.Int { v: count }) = invoke_receiver_dispatch(mut vm, "size", "()I", [.Ref { id: others }], sp, base)? else { return odd }
+    if count != 0i32 { return odd }
+    let .Some(path) = one_base(mut vm, files, sp, base)? else { return odd }
+    let opened = ref_field(vm, files, "embeddedFileSystems")
+    if opened == 0u32 { return odd }
+    let .Some(.Ref { id: held }) = invoke_receiver_dispatch(mut vm, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: opened }, .Ref { id: path }], sp, base)? else { return odd }
+    let zip = ref_field(vm, held, "fs")
+    if zip == 0u32 || !is_a(vm, zip, "jdk/nio/zipfs/ZipFileSystem") { return odd }
+    let names = ref_field(vm, ref_field(vm, zip, "inodes"), "table")
+    let directory = ref_field(vm, zip, "cen")
+    let .Some(at) = instance_field(vm.state, vm.classes.view_of(), zip, "locpos") else { return odd }
+    let .Long { v: start } = vm.state.heap.fields_of(at.0)[at.1] else { return odd }
+    if names == 0u32 || directory == 0u32 || start < 0i64 { return odd }
+    ModJar { plain: true, path: disk_path(mut vm, path, sp, base)?, names, contents: directory, start: start.to_u64() }
+}
+
+/// The node `/wanted` has in the zip file system's map of names, or 0.
+/// @derived jdk/nio/zipfs/ZipFileSystem.getInode, java/util/HashMap.getNode
+priv fn zip_node(vm: Vm, buckets: u32, wanted: str) -> u32 {
+    let .RefArray { idx } = vm.state.heap.kinds.view_of()[buckets.to_u64() - 1u64] else { return 0u32 }
+    // `Arrays.hashCode` of the name's bytes, the slash before it among them.
+    let hash: i32 = 31i32 + 47i32
+    for i in 0u64..wanted.len() { hash = hash.wrapping_mul(31i32).wrapping_add(wanted.byte(i).to_i8().to_i32()) }
+    let spread = hash.to_u32() ^ (hash.to_u32() >> 16u32)
+    let table = vm.state.heap.ref_arrays.view_of()[idx.to_u64()].view_of()
+    if table.is_empty() { return 0u32 }
+    let node = table[spread.to_u64() & (table.len() - 1u64)]
+    while node != 0u32 {
+        let key = ref_field(vm, node, "key")
+        if number_field(vm, key, "hashcode") == hash && is_name(vm, ref_field(vm, key, "name"), wanted) { return ref_field(vm, node, "value") }
+        node = ref_field(vm, node, "next")
+    }
+    0u32
+}
+
+/// Whether the bytes are `/` and `wanted`.
+/// @derived jdk/nio/zipfs/ZipFileSystem$IndexNode.equals
+priv fn is_name(vm: Vm, bytes: u32, wanted: str) -> bool {
+    if bytes == 0u32 { return false }
+    let .ByteArray { idx } = vm.state.heap.kinds.view_of()[bytes.to_u64() - 1u64] else { return false }
+    let name = vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+    if name.len() != wanted.len() + 1u64 || name[0u64] != 47i8 { return false }
+    for i in 0u64..wanted.len() { if name[i + 1u64].to_u8() != wanted.byte(i) { return false } }
+    true
+}
+
+/// The file whose entry in the jar's central directory is at `pos`.
+/// @derived jdk/nio/zipfs/ZipFileSystem$Entry.readCEN, EntryInputStream.initDataPos
+priv fn zip_file(vm: Vm, jar: ModJar, pos: i32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .ByteArray { idx } = vm.state.heap.kinds.view_of()[jar.contents.to_u64() - 1u64] else { return .None }
+    let directory = vm.state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+    if pos < 0i32 || pos.to_u64() + 46u64 > directory.len() { return .None }
+    let entry: Vec<u8> = []
+    for k in 0u64..46u64 { entry.push(directory[pos.to_u64() + k].to_u8()) }
+    let (packed, plain, at) = (jz_u32_le(entry.view_of(), 20u64), jz_u32_le(entry.view_of(), 24u64), jz_u32_le(entry.view_of(), 42u64))
+    // The sizes and place of a very large one are elsewhere.
+    if packed == ZIP_U32_MAX.to_u32() || plain == ZIP_U32_MAX.to_u32() || at == ZIP_U32_MAX.to_u32() { return .None }
+    let from = jar.start + at.to_u64()
+    let .Some(head) = read_file_range(jar.path, from, 30u64) else { return .None }
+    let len = 30u64 + jz_u16_le(head.view_of(), 26u64).to_u64() + jz_u16_le(head.view_of(), 28u64).to_u64() + packed.to_u64()
+    let .Some(part) = read_file_range(jar.path, from, len) else { return .None }
+    let alone = ZipEntryRef { path: "", method: jz_u16_le(entry.view_of(), 10u64), crc32: 0u32, comp_size: packed.to_u64(), plain_size: plain.to_u64(), lfh_off: 0u64 }
+    let .Ok(out) = try extract_zip_entry(part.view_of(), alone, false) else { return .None }
+    .Some(out)
+}

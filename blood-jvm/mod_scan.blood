@@ -76,14 +76,8 @@ priv fn write_mod_scan(mut class: LoadedClass) {
     class.methods[i].bytecode = move code
     class.methods[i].max_stack = std.num.max(class.methods.view_of()[i].max_stack, 4u16)
     class.methods[i].max_locals = 5u16
-    for (name, desc) in [(OPEN_SCAN, "(Ljava/lang/Object;)I"), (NEXT_CLASS, "(I)[B")] {
-        let key = "$name$desc"
-        class.method_map.insert(key.clone(), class.methods.len())
-        class.methods.push(LoadedMethod {
-            name: name.clone(), descriptor: desc.clone(), full_key: "$MOD_SCANNER.$key", access_flags: ACC_NATIVE | ACC_STATIC, has_code: false,
-            max_stack: 0u16, max_locals: 1u16, bytecode: [], spare_code: [], exception_table: [], intrinsic: 0u8, jit: 0u32, calls: 0u32, locks_itself: false,
-        })
-    }
+    add_vm_method(mut class, OPEN_SCAN, "(Ljava/lang/Object;)I", 1u16)
+    add_vm_method(mut class, NEXT_CLASS, "(I)[B", 1u16)
 }
 
 /// @derived net/neoforged/fml/loading/modscan/Scanner.scan
@@ -115,21 +109,38 @@ priv fn plain_jar(mut vm: Vm, scanner: u32, sp: u64, base: u64) -> Option<Vec<u8
     let .Some(.Ref { id: jar }) = call_getter(mut vm, file, "getSecureJar", sp, base)? else { return .None }
     let .Some(.Ref { id: root }) = call_getter(mut vm, jar, "getRootPath", sp, base)? else { return .None }
     let .Some(.Ref { id: files }) = call_getter(mut vm, root, "getFileSystem", sp, base)? else { return .None }
+    let .Some(path) = one_base(mut vm, files, sp, base)? else { return .None }
+    let on_disk = disk_path(mut vm, path, sp, base)?
+    jar_bytes(mut vm, path, on_disk, sp, base)?
+}
+
+/// The one path a mod's file system is made of, when it is one and nothing hides part of it.
+/// @derived cpw/mods/niofs/union/UnionFileSystem.<init>
+priv fn one_base(mut vm: Vm, files: u32, sp: u64, base: u64) -> Option<u32> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     if files == 0u32 || !is_a(vm, files, "cpw/mods/niofs/union/UnionFileSystem") || ref_field(vm, files, "pathFilter") != 0u32 { return .None }
     let paths = ref_field(vm, files, "basepaths")
     if paths == 0u32 { return .None }
     let .Some(.Int { v: count }) = invoke_receiver_dispatch(mut vm, "size", "()I", [.Ref { id: paths }], sp, base)? else { return .None }
     if count != 1i32 { return .None }
     let .Some(.Ref { id: path }) = invoke_receiver_dispatch(mut vm, "get", "(I)Ljava/lang/Object;", [.Ref { id: paths }, jval_int(0i32)], sp, base)? else { return .None }
-    if path == 0u32 { return .None }
-    if is_a(vm, path, "sun/nio/fs/UnixPath") || is_a(vm, path, "sun/nio/fs/WindowsPath") {
-        let .Some(.Ref { id: text }) = invoke_receiver_dispatch(mut vm, "toString", "()Ljava/lang/String;", [.Ref { id: path }], sp, base)? else { return .None }
-        let .StringObj { idx: held } = vm.state.heap.kinds.view_of()[text.to_u64() - 1u64] else { return .None }
-        let name = vm.state.heap.strings.view_of()[held.to_u64()].clone()
-        let .Ok(raw) = try std.sys.Fs.read(name) else { return .None }
+    if path == 0u32 { .None } else { .Some(path) }
+}
+
+/// The name of a path on the machine's own disk, or "" when it lies elsewhere.
+/// @derived sun/nio/fs/UnixPath.toString
+priv fn disk_path(mut vm: Vm, path: u32, sp: u64, base: u64) -> str needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !is_a(vm, path, "sun/nio/fs/UnixPath") && !is_a(vm, path, "sun/nio/fs/WindowsPath") { return "" }
+    let .Some(.Ref { id: text }) = invoke_receiver_dispatch(mut vm, "toString", "()Ljava/lang/String;", [.Ref { id: path }], sp, base)? else { return "" }
+    heap_read_string(vm.state.heap, text)?
+}
+
+/// Everything in the file at `path`, which is `on_disk` or, when that is "", in another jar.
+/// @derived java/nio/file/Files.readAllBytes
+priv fn jar_bytes(mut vm: Vm, path: u32, on_disk: str, sp: u64, base: u64) -> Option<Vec<u8>> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    if !on_disk.is_empty() {
+        let .Ok(raw) = try std.sys.Fs.read(on_disk) else { return .None }
         return .Some(move raw)
     }
-    // A jar inside a jar.
     let .Some(reader) = vm.try_ensure_class_loaded("java/nio/file/Files")? else { return .None }
     let .Some(read) = vm.classes.view_of()[reader.to_u64()].method_map.lookup("readAllBytes(Ljava/nio/file/Path;)[B") else { return .None }
     vm.state.locals_buf[base] = .Ref { id: path }
