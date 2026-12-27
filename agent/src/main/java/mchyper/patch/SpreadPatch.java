@@ -40,14 +40,25 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
             for (MethodNode o : c.methods) if (asked.contains(o.name)) o.access = o.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
             for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) // a call to a private method that is one no more
                 if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).owner.equals(FLOWING) && asked.contains(((MethodInsnNode) i).name)) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
-            c.methods.add(AroundPatch.copy(m, "mchyper$spread"));
+            // what a sampled answer is compared with is the game's own, without what mods do to it on the way out: they do that to ours
+            byte[] jar = Hooks.original(loader, name);
+            c.methods.add(AroundPatch.copy(jar == null ? m : Hooks.method(Hooks.node(jar), "getSpread", SPREAD), "mchyper$spread"));
+            LabelNode out = null;
+            for (AbstractInsnNode i : m.instructions) if (out == null && i.getOpcode() == IFEQ && i.getPrevious() instanceof MethodInsnNode && ((MethodInsnNode) i.getPrevious()).name.equals("hasNext")) out = ((JumpInsnNode) i).label;
+            AbstractInsnNode last = out == null ? null : Sym.real(out);
+            if (last == null || last.getOpcode() != ALOAD) throw new Exception("its answer is not read after its loop");
+            int map = ((VarInsnNode) last).var; // before it the least distance, after it what was seen of blocks and of holes
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
             AroundPatch.args(l, m);
             l.add(new MethodInsnNode(INVOKESTATIC, M + "HyperSpread", "spread", "(L" + FLOWING + ";" + SPREAD.substring(1), false));
             l.add(new InsnNode(DUP));
             l.add(new JumpInsnNode(IFNULL, go));
-            l.add(new InsnNode(ARETURN));
+            l.add(new VarInsnNode(ASTORE, map));
+            l.add(new InsnNode(ICONST_0));
+            l.add(new VarInsnNode(ISTORE, map - 1));
+            for (int k = 1; k < 3; k++) { l.add(new InsnNode(ACONST_NULL)); l.add(new VarInsnNode(ASTORE, map + k)); }
+            l.add(new JumpInsnNode(GOTO, out)); // out by the game's own way: a mod's hook on the answer still runs
             l.add(go);
             l.add(new FrameNode(F_SAME1, 0, null, 1, new Object[] { "java/util/Map" }));
             l.add(new InsnNode(POP));
