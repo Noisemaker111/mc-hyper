@@ -34,10 +34,7 @@ public final class HyperQueue<T> extends AbstractQueue<ScheduledTick<T>> {
         PriorityQueue<ScheduledTick<T>> q = new PriorityQueue<>(Math.max(size, 11), order);
         for (int i = 0; i < size; i++) q.add(at(i));
         stock = q;
-        replaced = true;
-        ticks = NONE;
-        when = rank = ZERO;
-        size = 0;
+        alone();
     }
 
     @SuppressWarnings("unchecked") private ScheduledTick<T> at(int i) { return (ScheduledTick<T>) ticks[i]; }
@@ -52,6 +49,11 @@ public final class HyperQueue<T> extends AbstractQueue<ScheduledTick<T>> {
 
     private void differ(String what) {
         Queues.PART.mismatch("a chunk's ticks, " + what);
+        alone();
+    }
+
+    /** Java's own, already in step, goes on alone. */
+    private void alone() {
         replaced = true;
         ticks = NONE;
         when = rank = ZERO;
@@ -59,14 +61,14 @@ public final class HyperQueue<T> extends AbstractQueue<ScheduledTick<T>> {
     }
 
     private boolean stocked() {
-        if (Queues.PART.off() && !replaced) if (stock != null) differ("a queue was wrong"); else replace();
+        if (Queues.PART.off() && !replaced) if (stock != null) alone(); else replace();
         return replaced;
     }
 
     @Override public boolean offer(ScheduledTick<T> t) {
         if (stocked()) return stock.offer(t);
         long sub = t.subTickOrder();
-        if (sub >= ROOM || sub <= -ROOM) { Queues.PART.fallback(); if (stock == null) replace(); else { replaced = true; ticks = NONE; when = rank = ZERO; size = 0; } return stock.offer(t); }
+        if (sub >= ROOM || sub <= -ROOM) { Queues.PART.fallback(); if (stock == null) replace(); else alone(); return stock.offer(t); }
         changes++;
         int k = size;
         if (k == ticks.length) {

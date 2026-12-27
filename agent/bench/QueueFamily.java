@@ -27,6 +27,16 @@ public class QueueFamily {
 
   static ListTag save(LevelChunkTicks<Block> c) { return c.save(now, b -> BuiltInRegistries.BLOCK.getKey(b).toString()); }
 
+  /** Has the drop-in, when it is there, find its queues wrong: the game's own take over with what waits in them. */
+  static void off() throws Exception {
+    Class<?> s;
+    try { s = Class.forName("mchyper.bridge.Shadow", true, null); } catch (ClassNotFoundException plain) { return; }
+    java.lang.reflect.Method m = s.getDeclaredMethod("unsupported", String.class);
+    m.setAccessible(true);
+    Object family = s.getMethod("get", String.class).invoke(null, "block-tick.scheduled-queue");
+    if (family != null) m.invoke(family, "the bench's last lap");
+  }
+
   public static void main(String[] a) throws Throwable {
     MovementFamily.boot();
     kinds = new Block[] { Blocks.OAK_LEAVES, Blocks.REPEATER, Blocks.OBSERVER, Blocks.WATER, Blocks.HOPPER, Blocks.SAND, Blocks.COMPARATOR };
@@ -44,6 +54,7 @@ public class QueueFamily {
       for (int i = 0; i < SIDE * SIDE; i++) { LevelChunkTicks<Block> c = new LevelChunkTicks<>(); chunks.add(c); level.addContainer(new ChunkPos(i % SIDE, i / SIDE), c); }
       for (int t = 0; t < TICKS; t++) {
         now++;
+        if (lap == LAPS - 1 && t == 60) off(); // with ticks waiting everywhere
         m.start0(t == 0);
         for (int i = 0; i < 60; i++) { // a change beside a block, which tells its neighbours, and they theirs
           int spot = r.nextInt(12), x = 8 + spot % 4 * 70 + r.nextInt(20), y = 60 + r.nextInt(8), z = 8 + spot / 4 * 70 + r.nextInt(20);
