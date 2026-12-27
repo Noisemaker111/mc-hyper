@@ -376,7 +376,7 @@ test "path_search" {
     for i in 0u64..41088u64 { f.push(0.0) }
     f[0] = -1.0
     let t: Vec<i64> = Vec.new()
-    for i in 0u64..131072u64 { t.push(0) }
+    for i in 0u64..131072u64 + MOST_ASKED * 7 { t.push(0) }
     let made = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
     assert(made > 6)
     assert(m[66129] == 1)
@@ -389,7 +389,50 @@ test "path_search" {
     }
     assert(steps >= 4 && steps <= 6)
     g[8] = -1 // the map is not there yet: the search names the one it wants
+    p[15] = 2
     assert(find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t) == -1)
+    g[8] = 1 // filled in, the search goes on and ends as if it had never stopped
+    p[19] = 1
+    assert(find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t) == made)
+
+    // a step across the whole floor, to be jumped on, first with nothing over it, then under shapes only the game can judge
+    for z in 0u64..16u64 {
+        let c = (16 + z) * 16 + 5
+        maps[448 + c / 8] = maps[448 + c / 8] | (1u64 << (c % 8 * 8))
+    }
+    p[15] = 3
+    p[19] = 0
+    let plain = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
+    assert(plain > 6 && m[66129] == 1)
+    let nodes = m.clone()
+    let costs = f.clone()
+    for z in 0u64..16u64 {
+        let c = (48 + z) * 16 + 4
+        maps[OTHER * 64 + c / 64] = maps[OTHER * 64 + c / 64] | (1u64 << (c % 64))
+    }
+    for said in 0i64..2i64 {
+        p[15] += 1
+        p[19] = 0
+        let asked: u64 = 0
+        let r: i64 = 2
+        while true {
+            r = find_path(maps, g[0..9], k[0..6], top[0..2], p[0..23], d[0..13], 2, 0.0, mut m, mut f, mut t)
+            if r != 2 { break }
+            assert(m[4].to_u64() == asked) // each box is asked once
+            let q = 131072 + asked * 7
+            assert(std.f64.from_bits(t[q + 1].to_u64()) == 1.001)
+            t[q + 6] = said
+            asked += 1
+            p[19] = 1
+        }
+        assert(asked > 0)
+        assert((m[66129] == 1) == (said == 0))
+        if said == 0 {
+            assert(r == plain)
+            for i in 0u64..(plain.to_u64() - 2) * 7 { assert(m[8784 + i] == nodes[8784 + i]) }
+            for i in 0u64..(plain.to_u64() - 2) * 5 { assert(f[128 + i] == costs[128 + i]) }
+        }
+    }
 }
 
 // The chunk walk stops where the game is needed and goes on from there, drawing the same numbers whether it was stopped or not.

@@ -1,6 +1,7 @@
 /// A walking creature's whole path search: the game's A* over block positions, with its node cache, heap order and float arithmetic, read
 /// from the section maps of collision.blood. Every block has a kind, one byte: what it is to a path, to a path beside it, and how high it is.
-/// A block only the game can judge ends the search with `ASK`, and the game searches itself.
+/// Where a body would touch a shape only the game can judge, the search stops, the game answers for that one box, and it goes on (`ASK_BOX`).
+/// A block only the game can name ends it with `ASK`, and the game searches itself.
 namespace dropin
 
 // Path types in the game's order (its enum's ordinals; Java checks the names).
@@ -53,6 +54,8 @@ const P_STAMP: u64 = 15
 const P_TARGETS: u64 = 16
 const P_STEPS: u64 = 17
 const P_MIN_Y: u64 = 18
+/// 1 to go on with the search that stopped.
+const P_RESUME: u64 = 19
 const P_LIST: u64 = 20
 
 /// `d`: the mover's place, box, width, height, jump height, and how far the search goes.
@@ -69,6 +72,10 @@ const M_STOP: u64 = 0
 const M_NODES: u64 = 1
 const M_HEAP: u64 = 2
 const M_TYPED: u64 = 3
+/// How many boxes the game has judged for this search; then the node whose neighbours were being looked at, and the visits so far.
+const M_ASKED: u64 = 4
+const M_AT: u64 = 5
+const M_VISITS: u64 = 6
 const SCRATCH: u64 = 16
 const HEAP: u64 = 592
 pub const PATH_NODES: u64 = 8192
@@ -85,8 +92,13 @@ const F_NODE: u64 = 128
 /// `t`: a hash table, four words a block: position; search number, its node plus 1 (from bit 8) and its type for this mover plus 1; whether
 /// its floor is known; how high that is, as bits.
 const TABLE: u64 = 32768
+/// After the table: the boxes only the game could judge, seven words each: its bounds as bits, and what the game said.
+const ASKED: u64 = 131072
+pub const MOST_ASKED: u64 = 256
 
 const ASK: i32 = 1
+/// The game is to judge one box; the search then goes on where it was.
+const ASK_BOX: i32 = 2
 
 // ---- blocks ----
 
@@ -227,7 +239,7 @@ priv fn entry_type(maps: [u64], g: [i32], k: [i32], p: [i32], e: u64, x: i32, y:
     let had = t[e + 1] & 255
     if had != 0 { return (had - 1).to_i32() }
     let ty = type_of_mob(maps, g, k, p, x, y, z, mut m, f)
-    t[e + 1] = t[e + 1] | (ty.to_i64() + 1)
+    if m[M_STOP] == 0 { t[e + 1] = t[e + 1] | (ty.to_i64() + 1) } // half a look is not kept: the search may go on from here
     ty
 }
 
@@ -240,8 +252,10 @@ priv fn cached_type(maps: [u64], g: [i32], k: [i32], p: [i32], x: i32, y: i32, z
 @inline(always)
 priv fn entry_floor(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], e: u64, x: i32, y: i32, z: i32, mut m: [i32], mut t: [i64]) -> f64 {
     if t[e + 2] == 0 {
+        let level = floor_level(maps, g, k, top, p, x, y, z, mut m)
+        if m[M_STOP] != 0 { return level }
         t[e + 2] = 1
-        t[e + 3] = floor_level(maps, g, k, top, p, x, y, z, mut m).to_bits().to_i64()
+        t[e + 3] = level.to_bits().to_i64()
     }
     std.f64.from_bits(t[e + 3].to_u64())
 }
@@ -252,10 +266,10 @@ priv fn floor_level(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], x: i3
     (y - 1).to_f64() + top[kind_at(maps, g, x, y - 1, z, mut m)]
 }
 
-/// Whether the box would be in a block; the game's when a block there is no whole cube.
+/// Whether the box would be in a block; asked of the game when a block there is no whole cube.
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.hasCollisions
 /// @derived net/minecraft/world/level/CollisionGetter.noCollision
-priv fn hits(maps: [u64], g: [i32], b: Bounds, mut m: [i32]) -> bool {
+priv fn hits(maps: [u64], g: [i32], b: Bounds, mut m: [i32], mut t: [i64]) -> bool {
     let x0 = floor_int(b.ax - 1.0e-7) - 1
     let y0 = floor_int(b.ay - 1.0e-7) - 1
     let z0 = floor_int(b.az - 1.0e-7) - 1
@@ -272,8 +286,17 @@ priv fn hits(maps: [u64], g: [i32], b: Bounds, mut m: [i32]) -> bool {
         }
     } } }
     let n = cubes(maps, at[0..11], b, mut m[SCRATCH..HEAP])
-    if n < 0 && m[M_STOP] == 0 { m[M_STOP] = ASK }
-    n > 0
+    if n >= 0 || m[M_STOP] != 0 { return n > 0 }
+    let box: [i64; 6] = [b.ax.to_bits().to_i64(), b.ay.to_bits().to_i64(), b.az.to_bits().to_i64(), b.bx.to_bits().to_i64(), b.by.to_bits().to_i64(), b.bz.to_bits().to_i64()]
+    let asked: u64 = m[M_ASKED].to_u64()
+    for i in 0u64..asked {
+        let q = ASKED + i * 7
+        if t[q] == box[0] && t[q + 1] == box[1] && t[q + 2] == box[2] && t[q + 3] == box[3] && t[q + 4] == box[4] && t[q + 5] == box[5] { return t[q + 6] != 0 }
+    }
+    if asked == MOST_ASKED { m[M_STOP] = ASK; return false }
+    for i in 0u64..6u64 { t[ASKED + asked * 7 + i] = box[i] }
+    m[M_STOP] = ASK_BOX
+    false
 }
 
 // ---- nodes ----
@@ -338,7 +361,7 @@ priv fn blocked(p: [i32], x: i32, y: i32, z: i32, mut m: [i32], mut f: [f32], mu
 priv fn partial(t: i32) -> bool { t == FENCE || t == DOOR_WOOD_CLOSED || t == DOOR_IRON_CLOSED }
 
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.canReachWithoutCollision
-priv fn reaches(maps: [u64], g: [i32], d: [f64], n: i32, mut m: [i32]) -> bool {
+priv fn reaches(maps: [u64], g: [i32], d: [f64], n: i32, mut m: [i32], mut t: [i64]) -> bool {
     let b = Bounds { ax: d[D_BOX], ay: d[D_BOX + 1], az: d[D_BOX + 2], bx: d[D_BOX + 3], by: d[D_BOX + 4], bz: d[D_BOX + 5] }
     let sx = b.bx - b.ax
     let sy = b.by - b.ay
@@ -357,7 +380,7 @@ priv fn reaches(maps: [u64], g: [i32], d: [f64], n: i32, mut m: [i32]) -> bool {
     z = z * scale
     for s in 0i32..steps {
         b = Bounds { ax: b.ax + x, ay: b.ay + y, az: b.az + z, bx: b.bx + x, by: b.by + y, bz: b.bz + z }
-        if hits(maps, g, b, mut m) { return false }
+        if hits(maps, g, b, mut m, mut t) { return false }
         if m[M_STOP] != 0 { return false }
     }
     true
@@ -399,6 +422,7 @@ priv fn accepted(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64]
     let e = entry(p, x, y, z, mut m, mut t)
     if entry_floor(maps, g, k, top, p, e, x, y, z, mut m, mut t) - level > d[D_JUMP] { return -1 }
     let ty = entry_type(maps, g, k, p, e, x, y, z, mut m, f, mut t)
+    if m[M_STOP] != 0 { return -1 }
     let c = cost(f, ty)
     let n: i32 = -1
     if c >= 0.0 {
@@ -406,7 +430,8 @@ priv fn accepted(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64]
         m[at_node(n) + 3] = ty
         f[of_node(n) + 4] = greater(f[of_node(n) + 4], c)
     }
-    if partial(from) && n >= 0 && f[of_node(n) + 4] >= 0.0 && !reaches(maps, g, d, n, mut m) { n = -1 }
+    if partial(from) && n >= 0 && f[of_node(n) + 4] >= 0.0 && !reaches(maps, g, d, n, mut m, mut t) { n = -1 }
+    if m[M_STOP] != 0 { return -1 }
     if ty == WALKABLE { return n }
     if (n < 0 || f[of_node(n) + 4] < 0.0) && up > 0 && (ty != FENCE || p[P_FENCES] != 0) && ty != UNPASSABLE_RAIL && ty != TRAPDOOR && ty != POWDER_SNOW {
         return jump_on(maps, g, k, top, p, d, x, y, z, up, level, dx, dz, from, mut m, mut f, mut t)
@@ -440,7 +465,7 @@ priv fn jump_on(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64],
     let bz = cz + half
     // the game's box takes its corners in either order
     let b = Bounds { ax: ax, ay: if low < high { low } else { high }, az: az, bx: bx, by: if low < high { high } else { low }, bz: bz }
-    if hits(maps, g, b, mut m) { -1 } else { n }
+    if hits(maps, g, b, mut m, mut t) { -1 } else { n }
 }
 
 /// @derived net/minecraft/world/level/pathfinder/WalkNodeEvaluator.isDiagonalValid
@@ -593,48 +618,62 @@ priv fn guess(p: [i32], n: i32, mut m: [i32], mut f: [f32]) -> f32 {
     best
 }
 
-/// The search from the start node, whose type is `start_type`. Answers how many nodes it made plus 2, 1 when the game must search, or minus
-/// one more than the place in the grid of a section whose map is missing. The nodes and each target's best one are left in `m` and `f`.
+/// The search from the start node, whose type is `start_type`. Answers how many nodes it made plus 2, 1 when the game must search, 2 when it is
+/// to judge the box after the last one in `t`, or minus one more than the place in the grid of a section whose map is missing. After those two
+/// the caller fills in what was missing and calls again with `P_RESUME`: the node whose neighbours were being looked at is looked at again.
+/// The nodes and each target's best one are left in `m` and `f`.
 /// @derived net/minecraft/world/level/pathfinder/PathFinder.findPath
 /// @derived net/minecraft/world/level/pathfinder/Node.distanceManhattan
 pub fn find_path(maps: [u64], g: [i32], k: [i32], top: [f64], p: [i32], d: [f64], start_type: i32, start_cost: f64, mut m: [i32], mut f: [f32], mut t: [i64]) -> i64 {
-    m[M_STOP] = 0
-    m[M_NODES] = 0
-    m[M_HEAP] = 0
-    m[M_TYPED] = 0
     let targets: u64 = p[P_TARGETS].to_u64()
-    for i in 0u64..targets {
-        f[GUESS + i] = std.f32.MAX
-        m[FOUND_AT + i * 2] = -1
-        m[FOUND_AT + i * 2 + 1] = 0
-    }
     let range = d[D_RANGE].to_f32()
-    let start = node(p, p[P_START], p[P_START + 1], p[P_START + 2], mut m, mut f, mut t)
-    m[at_node(start) + 3] = start_type
-    f[of_node(start) + 4] = start_cost.to_f32()
-    let h = guess(p, start, mut m, mut f)
-    f[of_node(start) + 1] = h
-    f[of_node(start) + 2] = h
-    push_node(start, mut m, f)
-    let visits: i32 = 0
-    let next: [i32; 8] = [0i32; 8]
-    while m[M_HEAP] > 0 {
-        visits += 1
-        if visits >= p[P_VISITS] { break }
-        let n = pop_node(mut m, f)
-        let i = at_node(n)
-        m[i + 4] = 1
-        let done = false
-        for j in 0u64..targets {
-            let at = P_LIST + j * 3
-            let far = (m[i] - p[at]).abs().to_f32() + (m[i + 1] - p[at + 1]).abs().to_f32() + (m[i + 2] - p[at + 2]).abs().to_f32()
-            if far <= p[P_REACH].to_f32() {
-                m[FOUND_AT + j * 2 + 1] = 1
-                done = true
-            }
+    let resumed = p[P_RESUME] != 0
+    if resumed {
+        if m[M_STOP] == ASK_BOX { m[M_ASKED] += 1 }
+        m[M_STOP] = 0
+    } else {
+        m[M_STOP] = 0
+        m[M_NODES] = 0
+        m[M_HEAP] = 0
+        m[M_TYPED] = 0
+        m[M_ASKED] = 0
+        m[M_VISITS] = 0
+        for i in 0u64..targets {
+            f[GUESS + i] = std.f32.MAX
+            m[FOUND_AT + i * 2] = -1
+            m[FOUND_AT + i * 2 + 1] = 0
         }
-        if done { break }
-        if apart(m, n, p[P_START], p[P_START + 1], p[P_START + 2]) >= range { continue }
+        let start = node(p, p[P_START], p[P_START + 1], p[P_START + 2], mut m, mut f, mut t)
+        m[at_node(start) + 3] = start_type
+        f[of_node(start) + 4] = start_cost.to_f32()
+        let h = guess(p, start, mut m, mut f)
+        f[of_node(start) + 1] = h
+        f[of_node(start) + 2] = h
+        push_node(start, mut m, f)
+    }
+    let next: [i32; 8] = [0i32; 8]
+    while resumed || m[M_HEAP] > 0 {
+        if !resumed {
+            m[M_VISITS] += 1
+            if m[M_VISITS] >= p[P_VISITS] { break }
+            let o = pop_node(mut m, f)
+            m[M_AT] = o
+            let i = at_node(o)
+            m[i + 4] = 1
+            let done = false
+            for j in 0u64..targets {
+                let at = P_LIST + j * 3
+                let far = (m[i] - p[at]).abs().to_f32() + (m[i + 1] - p[at + 1]).abs().to_f32() + (m[i + 2] - p[at + 2]).abs().to_f32()
+                if far <= p[P_REACH].to_f32() {
+                    m[FOUND_AT + j * 2 + 1] = 1
+                    done = true
+                }
+            }
+            if done { break }
+            if apart(m, o, p[P_START], p[P_START + 1], p[P_START + 2]) >= range { continue }
+        }
+        resumed = false
+        let n = m[M_AT]
         let count = neighbours(maps, g, k, top, p, d, n, mut next, mut m, mut f, mut t)
         if m[M_STOP] != 0 { return m[M_STOP].to_i64() }
         for j in 0u64..count {

@@ -48,7 +48,8 @@ public class PathFamily {
     SurroundingsFamily.kind(net.neoforged.neoforge.common.NeoForgeMod.WATER_TYPE, net.neoforged.neoforge.fluids.FluidType.Properties.create());
     SurroundingsFamily.kind(net.neoforged.neoforge.common.NeoForgeMod.LAVA_TYPE, net.neoforged.neoforge.fluids.FluidType.Properties.create().motionScale(0.0023333333333333335).pathType(PathType.LAVA).adjacentPathType(null));
     double[][] sizes = { { 0.6, 1.95, 0.6, 3 }, { 0.9, 1.4, 1.0, 6 }, { 0.9, 0.9, 0.6, 3 }, { 0.4, 0.7, 0.0, 4 }, { 1.4, 2.7, 1.0, 20 } };
-    BlockState[] placed = { Blocks.WATER.defaultBlockState(), Blocks.FIRE.defaultBlockState(), Blocks.OAK_FENCE.defaultBlockState(), Blocks.CACTUS.defaultBlockState(), Blocks.OAK_DOOR.defaultBlockState(), Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.OAK_SLAB.defaultBlockState(), Blocks.OAK_TRAPDOOR.defaultBlockState(), Blocks.HONEY_BLOCK.defaultBlockState() };
+    BlockState[] placed = { Blocks.WATER.defaultBlockState(), Blocks.FIRE.defaultBlockState(), Blocks.OAK_FENCE.defaultBlockState(), Blocks.CACTUS.defaultBlockState(), Blocks.OAK_DOOR.defaultBlockState(), Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.OAK_SLAB.defaultBlockState(), Blocks.OAK_TRAPDOOR.defaultBlockState(), Blocks.HONEY_BLOCK.defaultBlockState(),
+      Blocks.OAK_STAIRS.defaultBlockState(), Blocks.RED_BED.defaultBlockState(), Blocks.WHITE_CARPET.defaultBlockState(), Blocks.CHEST.defaultBlockState(), Blocks.COBBLESTONE_WALL.defaultBlockState(), Blocks.LANTERN.defaultBlockState() };
     Walker[] mobs = new Walker[MOBS];
     PathFinder[] finders = new PathFinder[MOBS];
     double[] sx = new double[MOBS], sy = new double[MOBS], sz = new double[MOBS];
