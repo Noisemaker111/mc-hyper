@@ -24,15 +24,16 @@ priv fn draw(seed: u64) -> u64 { (seed.wrapping_mul(25214903917u64) + 11) & 2814
 /// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextInt
 priv fn below(mut seed: u64, n: i64) -> i64 {
     seed = draw(seed)
-    let r: i64 = (seed >> 17).to_i64()
-    if n & (n - 1) == 0 { return (n * r) >> 31 }
-    let m = r % n
-    while r - m + n - 1 > 2147483647 {
+    if n & (n - 1) == 0 { return (n * (seed >> 17).to_i64()) >> 31 }
+    let most = n.to_u32() // both fit 32 bits, whose division costs a fraction of 64 bits'
+    let r = (seed >> 17).to_u32()
+    let m = r % most
+    while r - m > 2147483648u32 - most {
         seed = draw(seed)
-        r = (seed >> 17).to_i64()
-        m = r % n
+        r = (seed >> 17).to_u32()
+        m = r % most
     }
-    m
+    m.to_i64()
 }
 
 /// @derived net/minecraft/util/Util.shuffle
@@ -210,10 +211,14 @@ pub fn tick_chunks(rows: [i32], maps: [u64], mut order: [i32], mut s: [i64], d: 
         let sections: u64 = if speed > 0 { rows[r + 3].to_u64() } else { 0 }
         while sec < sections {
             // asked once, before its picks: the tick of its last such block does not end them
-            if roll == 0 && (rows[r + 4 + sec / 32] >> (sec % 32).to_i32()) & 1 == 0 {
-                sec += 1
-                roll = 0
-                continue
+            if roll == 0 {
+                let left = (rows[r + 4 + sec / 32].to_u32() >> (sec % 32).to_u32()).to_u64()
+                if left == 0 {
+                    sec = (sec / 32 + 1) * 32
+                    continue
+                }
+                sec += left.trailing_zeros()
+                if sec >= sections { break }
             }
             let code = rows[r + CODES + sec]
             if code == 0 {
@@ -240,6 +245,7 @@ pub fn tick_chunks(rows: [i32], maps: [u64], mut order: [i32], mut s: [i64], d: 
             sec += 1
             roll = 0
         }
+        if sec > sections { sec = sections }
         if why == 0 {
             i += 1
             step = 0
