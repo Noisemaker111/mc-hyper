@@ -66,6 +66,32 @@ public final class Events {
         }
     }
 
+    /** The bus's own way to the handlers of a class of event; null where it is another bus than the one this was read from. */
+    private static final class Lists {
+        static final java.lang.invoke.MethodHandle LIST, HANDLERS;
+        static {
+            java.lang.invoke.MethodHandle list = null, handlers = null;
+            try {
+                MethodHandles.Lookup in = bus;
+                Class<?> of = Class.forName("net.neoforged.bus.ListenerList", false, in.lookupClass().getClassLoader());
+                list = in.findVirtual(in.lookupClass(), "getListenerList", java.lang.invoke.MethodType.methodType(of, Class.class)).asType(java.lang.invoke.MethodType.methodType(Object.class, Object.class, Class.class));
+                java.lang.reflect.Method m = of.getMethod("getListeners");
+                handlers = in.unreflect(m).asType(java.lang.invoke.MethodType.methodType(Object[].class, Object.class));
+            } catch (Throwable t) {
+                Log.info("events: who listens is not known: " + t);
+                list = null;
+            }
+            LIST = list;
+            HANDLERS = handlers;
+        }
+    }
+
+    /** Whether posting this event would call nobody. False too when that is not known. */
+    public static boolean unheard(Object on, Class<?> event) {
+        if (bus == null || on.getClass() != bus.lookupClass() || Lists.LIST == null) return false;
+        try { return ((Object[]) Lists.HANDLERS.invokeExact((Object) Lists.LIST.invokeExact(on, event))).length == 0; } catch (Throwable t) { return false; }
+    }
+
     private static final ThreadLocal<Object[]> CONSTANTS = new ThreadLocal<Object[]>();
 
     /** The objects a generated class keeps as constants, for its initialiser. */

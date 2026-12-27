@@ -28,6 +28,7 @@ public abstract class FamilyPatch {
         new TerrainPatch(),
         new BeardPatch(),
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
+        new SpawnPatch(), // after TickPatch, which compares other methods of the spawner
         new PackPatch(), // after CollidePatch and TickPatch, which compare other methods of the same class
         new LongsPatch(),
         new ZoomPatch(),
@@ -40,6 +41,7 @@ public abstract class FamilyPatch {
         new WirePatch(),
         new EventPatch(),
         new LeafPatch(), // after those that compare a level, a block state or its class
+        new BrightPatch(), // late: it changes one call inside a method the others compare
         new FleePatch(), // late: it adds a call beside a rule, and the others compare whole methods
         new StreamPatch() // last, for the same reason: it changes a call inside them
     ));
