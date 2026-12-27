@@ -1,0 +1,112 @@
+/// Where water flows: for each side of a block of water, how many steps to the nearest way down. The game walks every way there is, up to four
+/// steps past the first; here one search spreads from the first step and stops at the first way down, which is the same number.
+namespace dropin
+
+// What a kind of block is to flowing water (HyperSpread.of). Neither EMPTY nor WHOLE: only the game can say.
+const EMPTY_SHAPE: i32 = 1
+const WHOLE_SHAPE: i32 = 2
+const HOLDS: i32 = 4
+/// It takes water its own way.
+const HOLDS_OWN: i32 = 8
+const WATER_SOURCE: i32 = 16
+const IS_WATER: i32 = 32
+
+// What a cell is to the search.
+const FLOWS: u8 = 1
+const DOWN: u8 = 2
+const ASKS: u8 = 4
+const PASSED: u8 = 8
+const UNREAD: u8 = 16
+
+const NEVER: i64 = 2047
+const FAR: i64 = 1000
+
+@inline(always)
+priv fn water_code(maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> i32 {
+    let i = (x >> 4) - at[0]
+    let j = (y >> 4) - at[1]
+    let k = (z >> 4) - at[2]
+    let slot: u64 = at[(3 + j * 4 + k * 2 + i).to_u64()].to_u64()
+    if slot == 0 { return w[0] }
+    let cell: u64 = (((y & 15) * 16 + (z & 15)) * 16 + (x & 15)).to_u64()
+    w[(maps[(slot - 1) * SECTION_WORDS + 448 + cell / 8] >> (cell % 8 * 8)) & 255]
+}
+
+/// Whether water can come to a cell from an empty one beside it, and whether it would fall there.
+/// @derived net/minecraft/world/level/material/FlowingFluid.canPassThrough
+/// @derived net/minecraft/world/level/material/FlowingFluid.canPassThroughWall
+/// @derived net/minecraft/world/level/material/FlowingFluid.isWaterHole
+/// @derived net/minecraft/world/level/material/FlowingFluid.canHoldFluid
+priv fn water_cell(maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> u8 {
+    let c = water_code(maps, at, w, x, y, z)
+    if c & (WATER_SOURCE | WHOLE_SHAPE) != 0 { return 0 }
+    if c & EMPTY_SHAPE == 0 || c & HOLDS_OWN != 0 { return ASKS }
+    if c & HOLDS == 0 { return 0 }
+    let b = water_code(maps, at, w, x, y - 1, z)
+    if b & WHOLE_SHAPE != 0 { return FLOWS }
+    if b & EMPTY_SHAPE == 0 { return ASKS }
+    if b & IS_WATER != 0 { return FLOWS | DOWN }
+    if b & HOLDS_OWN != 0 { return ASKS }
+    if b & HOLDS != 0 { FLOWS | DOWN } else { FLOWS }
+}
+
+/// `at`: section x, y, z of the first of 2 x 2 x 2 sections, then their slots (y, z, x order). `w`: what each kind is to water. Answers 11 bits a
+/// side (north, east, south, west), NEVER where water cannot go; from bit 44 which of the four chunks were read; bit 60. 1: the game must look.
+/// @derived net/minecraft/world/level/material/FlowingFluid.getSpread
+/// @derived net/minecraft/world/level/material/FlowingFluid.getSlopeDistance
+/// @derived net/minecraft/world/level/material/WaterFluid.getSlopeFindDistance
+pub fn water_slopes(maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> i64 {
+    if water_code(maps, at, w, x, y, z) & EMPTY_SHAPE == 0 { return 1 }
+    let step: [i32; 4] = [-11, 1, 11, -1] // in an 11 x 11 square around it
+    let cells: [u8; 121] = [UNREAD; 121]
+    let edge: [i32; 48] = [0i32; 48]
+    let next: [i32; 48] = [0i32; 48]
+    let out: i64 = 1i64 << 60
+    let read: i64 = 0
+    for side in 0u64..4u64 {
+        for i in 0u64..121u64 { cells[i] = cells[i] & ~PASSED }
+        let far: i64 = NEVER
+        edge[0] = 60
+        let n: u64 = 1
+        let depth: i64 = 0
+        while n > 0 && depth <= 4 {
+            let m: u64 = 0
+            let down = false
+            for i in 0u64..n {
+                for d in 0u64..4u64 {
+                    if depth == 0 && d != side || depth == 1 && d == (side + 2) % 4 { continue }
+                    let to = edge[i] + step[d]
+                    let t: u64 = to.to_u64()
+                    let c = cells[t]
+                    if c == UNREAD {
+                        let cx = x + to % 11 - 5
+                        let cz = z + to / 11 - 5
+                        c = water_cell(maps, at, w, cx, y, cz)
+                        read = read | (1i64 << (((cz >> 4) - at[2]) * 2 + (cx >> 4) - at[0]).to_i64())
+                        cells[t] = c
+                    }
+                    if c & ASKS != 0 { return 1 }
+                    if c & FLOWS == 0 || c & PASSED != 0 { continue }
+                    if c & DOWN != 0 {
+                        down = true
+                        break
+                    }
+                    cells[t] = c | PASSED
+                    next[m] = to
+                    m += 1
+                }
+                if down { break }
+            }
+            if down {
+                far = depth
+                break
+            }
+            if depth == 0 && m > 0 { far = FAR }
+            for i in 0u64..m { edge[i] = next[i] }
+            n = m
+            depth += 1
+        }
+        out = out | (far << (side * 11).to_i64())
+    }
+    out | (read << 44i64)
+}
