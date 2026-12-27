@@ -14,6 +14,10 @@ const CHUNK_FUTURE: str = "method_14134"
 const SERVER_LEVEL: str = "net/minecraft/class_3218"
 const ANY_LEVEL: str = "net/minecraft/class_1937"
 const LEVEL_CHUNK: str = "net/minecraft/class_2818"
+/// `LevelChunk.BoundTickingBlockEntity`, which asks its chunk whether it may tick. A method of this kind in it is a mod's,
+/// put in the place of that question (Lithium's asks Mojang's chunk loading instead), and gets the program's answer too.
+const CHUNK_TICKER: str = "net/minecraft/class_2818$$class_5563"
+const MAY_TICK: str = "(Lnet/minecraft/class_2818;Lnet/minecraft/class_2338;)Z"
 const PLAYER_LIST: str = "net/minecraft/class_3324"
 const STRUCTURE_STATE: str = "net/minecraft/class_7869"
 const GAME_CONNECTION: str = "net/minecraft/class_2535"
@@ -112,8 +116,11 @@ priv fn asks_program_itself(vm: Vm, c: LoadedClass, i: u64, called: str) -> bool
     false
 }
 
+/// @derived net/minecraft/world/level/chunk/LevelChunk$$BoundTickingBlockEntity.tick
+priv fn asks_to_tick(vm: Vm, owner: str, descriptor: str) -> bool { owner == CHUNK_TICKER && descriptor == game_descriptor(vm, MAY_TICK) }
+
 /// @derived none
-priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == LEVEL_CHUNK || owner == TICK_LIST || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION }
+priv fn world_owner(owner: str) -> bool { owner == CHUNK_SOURCE || owner == CHUNK_TICKER || owner == LEVEL_CHUNK || owner == TICK_LIST || owner == SERVER_LEVEL || owner == ANY_LEVEL || owner == PLAYER_LIST || owner == STRUCTURE_STATE || owner == GAME_CONNECTION }
 
 /// Stop for the program's answer.
 /// @derived mchyper/Bridge.ask
@@ -299,7 +306,7 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     let owner = layer_class(vm.state, game_owner)
     if !world_owner(owner) { return .None }
     let name = layer_method(vm.state, game_name_of, descriptor)
-    if !world_answers(owner, name) { return .None }
+    if !world_answers(owner, name) && !asks_to_tick(vm, owner, descriptor) { return .None }
     // Strongholds stand where the Blood server's own ground puts them, and it writes the players' files.
     if owner == STRUCTURE_STATE || owner == PLAYER_LIST { return .Some(.None) }
     let this = jval_as_ref(args[0u64])?
@@ -314,11 +321,13 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     // Only chunks the program runs are ticked; `isTicking` says which of the block entities in them are.
     if name == "method_39425" { return .Some(.Some(jval_int(if vm.state.image.world.running.is_empty() { 0i32 } else { 1i32 }))) }
     if name == "method_37114" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" { return .Some(.Some(jval_int(if chunk_runs(mut vm, owner, this, args[1u64])? { 1i32 } else { 0i32 }))) }
-    if owner == LEVEL_CHUNK {
-        let at = place_of(mut vm, ref_field(vm, this, "field_12858"), jval_as_ref(args[1u64])?)
+    if owner == LEVEL_CHUNK || owner == CHUNK_TICKER {
+        // The chunk and the place come last, whatever a mod's own method is called on.
+        let (chunk, pos) = (jval_as_ref(args[args.len() - 2u64])?, args[args.len() - 1u64])
+        let at = place_of(mut vm, ref_field(vm, chunk, "field_12858"), jval_as_ref(pos)?)
         if !vm.state.image.world.running.contains(PackPlace { dim: at.dim, x: at.x >> 4, y: 0i32, z: at.z >> 4 }) { return .Some(.Some(jval_int(0i32))) }
         let scope = gc_enter(mut vm.state.heap, args)
-        let known = try state_number_at(mut vm, this, args[1u64], sp, base)
+        let known = try state_number_at(mut vm, chunk, pos, sp, base)
         gc_leave(mut vm.state.heap, scope)
         return .Some(.Some(jval_int(if known? >= vm.state.image.world.first_state { 1i32 } else { 0i32 })))
     }

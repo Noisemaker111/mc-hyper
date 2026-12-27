@@ -136,15 +136,12 @@ priv fn pack_running_chunks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBrid
     pack_entity_chunks(before, mut host)?
 }
 
-/// Whether any block entity in a level ticks. The list says so itself: a mod may have put one of its own there (Lithium does).
+/// Whether any block entity in a level ticks.
 ///
 /// @derived net/minecraft/world/level/Level.blockEntityTickers
-priv fn has_tickers(mut host: WorldHost, level: u32) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    for field in ["field_27082", "field_27081"] {
-        let list = host.pack.vm.view_of()[0u64].object_field(level, field)
-        if host.pack.number(list, "isEmpty", "()Z", [])? == 0i32 { return true }
-    }
-    false
+priv fn has_tickers(host: WorldHost, level: u32) -> bool {
+    let vm = host.pack.vm.view_of()
+    vm[0u64].number_of(vm[0u64].object_field(level, "field_27082"), "size") > 0 || vm[0u64].number_of(vm[0u64].object_field(level, "field_27081"), "size") > 0
 }
 
 /// Tells who listens to one of Fabric's tick events. Nobody is asked anything where nobody listens.
@@ -230,7 +227,7 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
         let events = host.pack.vm.view_of()[0u64].object_field(level, "field_13950")
         if host.pack.number(events, "isEmpty", "()Z", [])? == 0i32 { let _told = pack_call(mut host, level, "method_14192", "()V", [])? }
         pack_tick_entities(dim, mut host)?
-        if has_tickers(mut host, level)? { let _ran = pack_call(mut host, level, "method_18471", "()V", [])? }
+        if has_tickers(host, level) { let _ran = pack_call(mut host, level, "method_18471", "()V", [])? }
         pack_tick_event(mut host, "END_WORLD_TICK", "onEndTick", world_event, level)?
     }
     let now: i64 = host.wall_s
