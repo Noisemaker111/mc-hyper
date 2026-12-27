@@ -15,6 +15,12 @@ permissions:
 concurrency:
   group: dropin-${{ github.ref }}
   cancel-in-progress: true
+env: # the recorder's machine, on both sides: the game saves dates with their time zone, and gives out work by the number of processors
+  TZ: Europe/Paris
+  MCHYPER_SESSION_JAVA: -XX:ActiveProcessorCount=12
+defaults:
+  run:
+    shell: bash # with pipefail: a failing score must fail through `tee`
 jobs:
   play:
     strategy:
@@ -42,10 +48,8 @@ jobs:
       - name: Drop-in
         run: bun agent/build.ts build
       - name: Replay
-        env:
-          TZ: Europe/Paris # the recorder's: the game saves dates with their time zone
         run: |
-          free -g; bun agent/session.ts score ${{ matrix.sessions }} | tee score.txt; code=${PIPESTATUS[0]}
+          free -g; bun agent/session.ts score ${{ matrix.sessions }} | tee score.txt && code=0 || code=$?
           { echo '```'; cat score.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $code
       - if: always()
