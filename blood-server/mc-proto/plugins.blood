@@ -494,9 +494,15 @@ pub fn order_plugins(move input: Vec<PluginInfo>) -> Vec<PluginInfo> {
     out
 }
 
+/// @derived org/bukkit/plugin/java/JavaPluginLoader.getPluginDescription
+priv fn read_plugin_file(dir: str, name: str) -> PluginInfo needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(std.path.join(dir, name)) catch { std.sys.IoError { .. } => return PluginInfo.rejected(name, "unreadable file") }
+    read_plugin_jar(raw.view_of(), name)
+}
+
 /// Scans `plugins/*.jar` (top level only, like CraftBukkit) without writing anything.
 /// @derived org/bukkit/plugin/SimplePluginManager.loadPlugins
-pub fn PluginHost.load_dir(dir: str) -> PluginHost needs { std.sys.Fs } {
+pub fn PluginHost.load_dir(dir: str) -> PluginHost needs { std.sys.Fs, std.tasks.Tasks } {
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { .. } => return PluginHost.empty(),
     }
@@ -507,16 +513,7 @@ pub fn PluginHost.load_dir(dir: str) -> PluginHost needs { std.sys.Fs } {
         }
     }
     names.sort()
-    let found: Vec<PluginInfo> = []
-    for name in names.view_of() {
-        let raw = std.sys.Fs.read(std.path.join(dir, name)) catch {
-            std.sys.IoError { .. } => {
-                found.push(PluginInfo.rejected(name, "unreadable file"))
-                continue
-            },
-        }
-        found.push(read_plugin_jar(raw.view_of(), name))
-    }
+    let found = std.tasks.par_map_dynamic(names.view_of(), 1u64, |name| read_plugin_file(dir, name))
     PluginHost { dir: dir.clone(), plugins: order_plugins(move found) }
 }
 

@@ -19,10 +19,11 @@ pub struct Library {
     pub pack_base_url: str = ""
 }
 
-pub fn Library.load() -> Library fails { Bad } {
+pub fn Library.load() -> Library needs { std.tasks.Tasks } fails { Bad } {
     let lib = Library {}
     let versions = client_protocols()
-    for i in 0..versions.len() { lib.tables.push(Tables.load(versions[i])?) }
+    let read = std.tasks.par_map_dynamic(versions.view_of(), 1u64, |version| try Tables.load(version))
+    for tables in move read { lib.tables.push((move tables)?) }
     lib
 }
 

@@ -290,7 +290,7 @@ priv fn server_libraries(server_dir: str) -> Vec<str> needs { std.sys.Fs } {
 /// Starts the JDK on the server folder's Paper jars and loads our side of the API.
 ///
 /// @derived org/bukkit/plugin/java/JavaPluginLoader.loadPlugin
-pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, world_dir: str, seed: i64, uses_game: bool) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, world_dir: str, seed: i64, uses_game: bool) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
     let spec = jvm.discover_pack(server_dir, "")
     if spec.jmod_files.is_empty() {
         return "no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)"
@@ -316,24 +316,10 @@ pub fn PluginRuntime.boot(mut rt: PluginRuntime, server_dir: str, jar_dir: str, 
     for i in 0u64..jars.len() {
         if (try std.sys.Fs.resolve(jars.view_of()[i])) is .Ok(real) { jars[i] = move real }
     }
-    let cp = jvm.ClassPathIndex.new()
-    let stats = jvm.ClassPathStats {
-        archives_indexed: 0u64,
-        classes_indexed: 0u64,
-        woven_indexed: 0u64,
-        server_indexed: 0u64,
-        lib_indexed: 0u64,
-        mod_indexed: 0u64,
-        jmod_indexed: 0u64,
-        services_indexed: 0u64,
-        elapsed_ns: 0u64,
-    }
-    for jar in jars.view_of() {
-        cp.add_archive(jar, .LibraryJar, mut stats)
-    }
-    for jmod in spec.jmod_files.view_of() {
-        cp.add_archive(jmod, .JdkJmod, mut stats)
-    }
+    let archives: Vec<(str, jvm.PackSourceKind)> = []
+    for jar in jars.view_of() { archives.push((jar.clone(), .LibraryJar)) }
+    for jmod in spec.jmod_files.view_of() { archives.push((jmod.clone(), .JdkJmod)) }
+    let (cp, _stats, _known) = jvm.build_cached_classpath(archives.view_of(), false, "", jvm.jvm_cache_root())
     let props: Vec<(str, str)> = []
     for sp in spec.sys_props.view_of() { if sp.0 != "java.class.path" { props.push((sp.0.clone(), sp.1.clone())) } }
     // The application class loader reads `META-INF/services` and resources from `java.class.path`.
@@ -403,7 +389,7 @@ priv fn PluginRuntime.start_game(mut rt: PluginRuntime) -> str needs { std.sys.F
 /// from. The VM that ran it goes on by itself, in the server's folder.
 ///
 /// @derived net/minecraft/server/Main.main
-priv fn PluginRuntime.begin(mut rt: PluginRuntime, server_dir: str, move cp: jvm.ClassPathIndex, props: [(str, str)], jars: [str], jmods: [str], uses_game: bool) -> str needs { std.sys.Fs, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn PluginRuntime.begin(mut rt: PluginRuntime, server_dir: str, move cp: jvm.ClassPathIndex, props: [(str, str)], jars: [str], jmods: [str], uses_game: bool) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, jvm.AotBridgeC, jvm.HostLibs } {
     if !uses_game {
         rt.fresh(server_dir, move cp, props)
         return rt.start_java()
