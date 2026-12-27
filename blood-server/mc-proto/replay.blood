@@ -96,6 +96,9 @@ const REPLAY_GRACE_TICKS: u64 = 10u64
 /// Clients hear the time once a second, so a morning may be told as much later.
 const REPLAY_CLOCK_TICKS: u64 = 20u64
 
+/// How long a teleport of ours waits for the recording's answer.
+const REPLAY_CONFIRM_TICKS: u64 = 2u64
+
 /// The food bar a `G` line names.
 priv fn replay_number(text: str) -> i32 {
     (std.num.parse_u64(text) catch {
@@ -298,8 +301,9 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, 
         out.push_byte(10u8)
     }
     // Stock may have taken a move this server refused, and then the recording holds no answer to our
-    // teleport. A client answers every one, so what is still unanswered after the grace is answered here.
-    if client.owes && client.ids.confirm != 255 && slot.conn.phase == ConnPhase.Play && client.played >= client.told_at + REPLAY_GRACE_TICKS {
+    // teleport. A client answers every one, so what is still unanswered two ticks on is answered here. That also covers a recorded answer that came
+    // just before our teleport did.
+    if client.owes && client.ids.confirm != 255 && slot.conn.phase == ConnPhase.Play && client.played >= client.told_at + REPLAY_CONFIRM_TICKS {
         let answer = std.bytes.Bytes.with_capacity(8u64)
         answer.push_byte(client.ids.confirm.to_u8())
         write_varint(mut answer, client.teleport)
