@@ -94,7 +94,6 @@ const target = TARGETS[a.target ?? ""];
 if (!target) throw new Error(`--target one of ${Object.keys(TARGETS).join(", ")}`);
 const tid = a.target!;
 const jar = join(ROOT, "build", "mc-hyper.jar");
-const lib = join(ROOT, "target", "release", "libmchyper.so");
 if (!existsSync(jar)) throw new Error("build the agent first: bun agent/build.ts");
 const java = join(MMT, "jdks", `temurin-${target.java}-linux-x64`, "bin", "java");
 const out = join(ROOT, "results", "agent", tid);
@@ -171,7 +170,7 @@ async function runMode(mode: string): Promise<RunResult> {
   const dir = join(ROOT, ".runs", "smoke", `${tid}-${mode}`);
   await prepare(dir, port);
   const unit = `mchyper-agent-smoke-${tid.replace(/\./g, "_")}-${mode}-${process.pid}`;
-  const agentArg = mode === "stock" ? [] : [`-javaagent:${jar}=mode=${mode === "discover" ? "discover" : "patch"},out=${join(dir, "mc-hyper")}${mode === "patch" && existsSync(lib) ? `,native=${lib}` : ""}${a["agent-args"] ? "," + a["agent-args"] : ""}`];
+  const agentArg = mode === "stock" ? [] : [`-javaagent:${jar}=mode=${mode === "discover" ? "discover" : "patch"},out=${join(dir, "mc-hyper")}${a["agent-args"] ? "," + a["agent-args"] : ""}`];
   const argv = ["systemd-run", "--user", "--scope", "--quiet", `--unit=${unit}`, "-p", "CPUQuota=200%", "-p", `MemoryMax=${(target.heapGb ?? 3) + 1}G`,
     java, "-Xms1G", `-Xmx${target.heapGb ?? 3}G`, "-Djava.awt.headless=true", ...agentArg, ...target.launch];
   const res: RunResult = { mode, ok: false, started: false, joined: false, stoppedCleanly: false, chunks: 0, packetsOut: 0, errors: [] };
