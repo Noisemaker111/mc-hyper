@@ -1,0 +1,86 @@
+name: dropin
+# The drop-in's locked score, on a change that can move it: five recorded sessions on a 66-mod server, beside plain Java.
+# Each runner has room for two servers. Heavy, so it runs for nothing else.
+on:
+  push:
+    branches: ["**"]
+    paths: ["agent/**", "blood-dropin/**", "tools/bot/**", ".github/workflows/dropin.yml", "!**.md"]
+  workflow_dispatch:
+    inputs:
+      sessions:
+        description: JSON list of the sessions each runner plays
+        default: '["journey", "night crowd", "base rough"]'
+permissions:
+  contents: read
+concurrency:
+  group: dropin-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  play:
+    strategy:
+      fail-fast: false
+      matrix:
+        sessions: ${{ fromJSON(inputs.sessions || '["journey", "night crowd", "base rough"]') }}
+    name: play ${{ matrix.sessions }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: The pack, and Blood
+        run: |
+          (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19 & blood=$!
+          bun -e 'import { resolvePack } from "./tools/lib/pack.ts"; console.log(await resolvePack("atm10-8.7"))'
+          wait $blood
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Drop-in
+        run: bun agent/build.ts build
+      - name: Replay
+        run: |
+          free -g; bun agent/session.ts score ${{ matrix.sessions }} | tee score.txt; code=${PIPESTATUS[0]}
+          { echo '```'; cat score.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scores ${{ matrix.sessions }}
+          path: ~/.cache/mc-hyper/dropin-session/scores
+          if-no-files-found: ignore
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs ${{ matrix.sessions }}
+          path: |
+            ~/.cache/mc-hyper/dropin-session/runs/*/*/server.log
+            ~/.cache/mc-hyper/dropin-session/runs/*/*/crash-reports
+            ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/*.log
+            ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/manifest.json
+          if-no-files-found: ignore
+  score:
+    needs: play
+    if: ${{ !cancelled() && !inputs.sessions || inputs.sessions == '["journey", "night crowd", "base rough"]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: scores *
+          merge-multiple: true
+          path: ~/.cache/mc-hyper/dropin-session/scores
+      - name: One score from what the runners kept
+        # A session that is not there failed on its runner: this one has no pack to play it with.
+        run: |
+          test "$(ls ~/.cache/mc-hyper/dropin-session/scores | wc -l)" = 5 || { echo "a session did not finish; see its runner"; exit 1; }
+          bun agent/session.ts score --json | tee -a "$GITHUB_STEP_SUMMARY"
