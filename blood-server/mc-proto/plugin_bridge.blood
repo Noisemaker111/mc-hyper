@@ -673,7 +673,9 @@ pub fn plugins_tick(mut host: WorldHost, mut slots: Vec<SessionSlot>, tick_ends:
     if !host.plugin_vm.started { return }
     if host.plugin_vm.paced {
         let now = jvm.java_now(host.plugin_vm.vm[0u64].state)
-        if host.plugin_vm.paced_due == 0u64 { host.plugin_vm.paced_due = now }
+        // A tick the plugins took longer over than a tick lasts ran their clock on: it goes on from there, so what they
+        // time from then comes as many ticks later as it did in the session.
+        host.plugin_vm.paced_due = std.num.max(host.plugin_vm.paced_due, now)
         if host.plugin_vm.paced_due > now { host.plugin_vm.vm[0u64].state.green.ahead += host.plugin_vm.paced_due - now }
         host.plugin_vm.paced_due += mc_tick.TICK_BUDGET_NS
     }
