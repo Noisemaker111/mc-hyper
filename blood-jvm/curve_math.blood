@@ -1,0 +1,463 @@
+/// The elliptic-curve arithmetic every HTTPS connection starts with. The JDK does it on small objects, a tenth of a
+/// second and more for one connection until all of it is compiled; here one multiplication is one call. The JDK's own
+/// methods get bodies (`own_bodies.blood`) that hand over the numbers as bytes and take the result back as bytes, so
+/// every curve and field the JDK has goes this way, with the same results. Time does not depend on the secret: every
+/// step is done for every bit, table entries are read whole, and choices are masks.
+namespace jvm
+
+const POINT_MULTIPLIER: str = "sun/security/ec/ECOperations$$PointMultiplier$$Default"
+const P256_MULTIPLIER: str = "sun/security/ec/ECOperations$$PointMultiplier$$Secp256R1GeneratorMultiplier"
+const LADDER: str = "sun/security/ec/XECOperations"
+const MODULAR: str = "sun/security/util/math/IntegerModuloP"
+priv const CURVE_OPS: str = "sun/security/ec/ECOperations"
+priv const PRIME_FIELD: str = "sun/security/util/math/IntegerFieldModuloP"
+priv const FIXED: str = "sun/security/util/math/ImmutableIntegerModuloP"
+priv const CHANGING: str = "sun/security/util/math/MutableIntegerModuloP"
+priv const CURVE_POINT: str = "sun/security/ec/point/ProjectivePoint$$Mutable"
+priv const AFFINE_POINT: str = "sun/security/ec/point/AffinePoint"
+priv const MULTIPLY_POINT: str = "blood$$multiplyPoint"
+priv const CLIMB_LADDER: str = "blood$$climbLadder"
+priv const INVERT: str = "blood$$invert"
+
+/// 32-bit digits, lowest first: 17 hold the largest prime there is a curve for, 521 bits.
+priv const DIGITS: u64 = 17u64
+
+@derive(Copy)
+priv struct Prime {
+    /// Digits in use.
+    n: u64
+    p: [u32; 17]
+    /// `-1/p` modulo 2^32.
+    n0: u32
+    /// 2^(64n) modulo p, which takes a number to its Montgomery form.
+    rr: [u32; 17]
+}
+
+/// `a + b` modulo p.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial.addLimbs
+priv fn plus(f: Prime, a: [u32; 17], b: [u32; 17]) -> [u32; 17] {
+    let sum = [0u32; 17]
+    let carry = 0u64
+    for i in 0u64..f.n {
+        let s = a[i].to_u64() + b[i].to_u64() + carry
+        sum[i] = (s & 0xffff_ffffu64).to_u32()
+        carry = s >> 32u64
+    }
+    below(f, sum, carry)
+}
+
+/// `a - b` modulo p.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial$MutableElement.setDifference
+priv fn minus(f: Prime, a: [u32; 17], b: [u32; 17]) -> [u32; 17] {
+    let out = [0u32; 17]
+    let borrow = 0u64
+    for i in 0u64..f.n {
+        let d = 0x1_0000_0000u64 + a[i].to_u64() - b[i].to_u64() - borrow
+        out[i] = (d & 0xffff_ffffu64).to_u32()
+        borrow = 1u64 - (d >> 32u64)
+    }
+    // Below zero: p goes back on.
+    let mask = borrow * 0xffff_ffffu64
+    let carry = 0u64
+    for i in 0u64..f.n {
+        let s = out[i].to_u64() + (f.p[i].to_u64() & mask) + carry
+        out[i] = (s & 0xffff_ffffu64).to_u32()
+        carry = s >> 32u64
+    }
+    out
+}
+
+/// `a`, whose digit past the last is `top`, less p if it is p or more.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial.finalReduce
+priv fn below(f: Prime, a: [u32; 17], top: u64) -> [u32; 17] {
+    let less = [0u32; 17]
+    let borrow = 0u64
+    for i in 0u64..f.n {
+        let d = 0x1_0000_0000u64 + a[i].to_u64() - f.p[i].to_u64() - borrow
+        less[i] = (d & 0xffff_ffffu64).to_u32()
+        borrow = 1u64 - (d >> 32u64)
+    }
+    pick(f, less, a, borrow & (top ^ 1u64))
+}
+
+/// `a` when `second` is 0, `b` when it is 1.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial.conditionalAssign
+priv fn pick(f: Prime, a: [u32; 17], b: [u32; 17], second: u64) -> [u32; 17] {
+    let mask = (second * 0xffff_ffffu64).to_u32()
+    let out = [0u32; 17]
+    for i in 0u64..f.n { out[i] = a[i] ^ ((a[i] ^ b[i]) & mask) }
+    out
+}
+
+/// The product of two numbers in Montgomery form.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial.mult
+priv fn times(f: Prime, a: [u32; 17], b: [u32; 17]) -> [u32; 17] {
+    let t = [0u64; 19]
+    let n = f.n
+    for i in 0u64..n {
+        let by = b[i].to_u64()
+        let carry = 0u64
+        for j in 0u64..n {
+            let s = t[j] + a[j].to_u64() * by + carry
+            t[j] = s & 0xffff_ffffu64
+            carry = s >> 32u64
+        }
+        let high = t[n] + carry
+        t[n] = high & 0xffff_ffffu64
+        t[n + 1u64] = high >> 32u64
+        let q = (t[0u64] * f.n0.to_u64()) & 0xffff_ffffu64
+        carry = (t[0u64] + q * f.p[0u64].to_u64()) >> 32u64
+        for j in 1u64..n {
+            let s = t[j] + q * f.p[j].to_u64() + carry
+            t[j - 1u64] = s & 0xffff_ffffu64
+            carry = s >> 32u64
+        }
+        let last = t[n] + carry
+        t[n - 1u64] = last & 0xffff_ffffu64
+        t[n] = t[n + 1u64] + (last >> 32u64)
+    }
+    let out = [0u32; 17]
+    for i in 0u64..n { out[i] = t[i].to_u32() }
+    below(f, out, t[n])
+}
+
+/// The prime whose bytes, highest first, are `size`; `.None` for a number this has no room for or an even one.
+/// @derived sun/security/util/math/IntegerFieldModuloP.getSize
+priv fn prime_of(size: [u8]) -> Option<Prime> {
+    let first = 0u64
+    while first < size.len() && size[first] == 0u8 { first += 1u64 }
+    let count = size.len() - first
+    if count == 0u64 || count > DIGITS * 4u64 || size[size.len() - 1u64] & 1u8 == 0u8 { return .None }
+    let p = [0u32; 17]
+    for i in 0u64..count { p[i / 4u64] = p[i / 4u64] | (size[size.len() - 1u64 - i].to_u32() << ((i % 4u64) * 8u64).to_u32()) }
+    // Each step doubles the digits of 1/p that are right.
+    let inverse = 1u64
+    for _ in 0u64..5u64 {
+        let miss = (0x1_0000_0002u64 - ((p[0u64].to_u64() * inverse) & 0xffff_ffffu64)) & 0xffff_ffffu64
+        inverse = (inverse * miss) & 0xffff_ffffu64
+    }
+    let f = Prime { n: (count + 3u64) / 4u64, p, n0: ((0x1_0000_0000u64 - inverse) & 0xffff_ffffu64).to_u32(), rr: [0u32; 17] }
+    let r = [0u32; 17]
+    r[0u64] = 1u32
+    for _ in 0u64..f.n * 64u64 { r = plus(f, r, r) }
+    f.rr = r
+    .Some(f)
+}
+
+/// The number whose bytes, lowest first, are `bytes`, in Montgomery form.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial.encode
+priv fn number_of(f: Prime, bytes: [u8]) -> [u32; 17] {
+    let a = [0u32; 17]
+    for i in 0u64..std.num.min(bytes.len(), f.n * 4u64) { a[i / 4u64] = a[i / 4u64] | (bytes[i].to_u32() << ((i % 4u64) * 8u64).to_u32()) }
+    times(f, a, f.rr)
+}
+
+/// Adds the bytes of `a`, lowest first, `count` of them.
+/// @derived sun/security/util/math/intpoly/IntegerPolynomial.limbsToByteArray
+priv fn put_number(f: Prime, a: [u32; 17], count: u64, mut out: Vec<u8>) {
+    let one = [0u32; 17]
+    one[0u64] = 1u32
+    let plain = times(f, a, one)
+    for i in 0u64..count { out.push(if i / 4u64 < DIGITS { ((plain[i / 4u64] >> ((i % 4u64) * 8u64).to_u32()) & 255u32).to_u8() } else { 0u8 }) }
+}
+
+/// `a` to the power p - 2, which is 1/a. The power is no secret.
+/// @derived sun/security/util/math/IntegerModuloP.multiplicativeInverse
+priv fn inverse_of(f: Prime, a: [u32; 17]) -> [u32; 17] {
+    let two = [0u32; 17]
+    two[0u64] = 2u32
+    let power = [0u32; 17]
+    let borrow = 0u64
+    for i in 0u64..f.n {
+        let d = 0x1_0000_0000u64 + f.p[i].to_u64() - two[i].to_u64() - borrow
+        power[i] = (d & 0xffff_ffffu64).to_u32()
+        borrow = 1u64 - (d >> 32u64)
+    }
+    let one = [0u32; 17]
+    one[0u64] = 1u32
+    let out = times(f, one, f.rr)
+    let bit = f.n * 32u64
+    while bit > 0u64 {
+        bit -= 1u64
+        out = times(f, out, out)
+        if (power[bit / 32u64] >> (bit % 32u64).to_u32()) & 1u32 == 1u32 { out = times(f, out, a) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct CurvePoint { x: [u32; 17], y: [u32; 17], z: [u32; 17] }
+
+/// The sum of any two points, the same one or none among them, on a curve whose `a` is -3: Renes, Costello and Batina's
+/// algorithm 4, which the JDK uses too.
+/// @derived sun/security/ec/ECOperations.setSum
+priv fn point_sum(f: Prime, b: [u32; 17], p: CurvePoint, q: CurvePoint) -> CurvePoint {
+    let xx = times(f, p.x, q.x)
+    let yy = times(f, p.y, q.y)
+    let zz = times(f, p.z, q.z)
+    let xy = minus(f, times(f, plus(f, p.x, p.y), plus(f, q.x, q.y)), plus(f, xx, yy))
+    let yz = minus(f, times(f, plus(f, p.y, p.z), plus(f, q.y, q.z)), plus(f, yy, zz))
+    let xz = minus(f, times(f, plus(f, p.x, p.z), plus(f, q.x, q.z)), plus(f, xx, zz))
+    let s = minus(f, xz, times(f, b, zz))
+    let s3 = plus(f, s, plus(f, s, s))
+    let low = minus(f, yy, s3)
+    let high = plus(f, yy, s3)
+    let zz3 = plus(f, zz, plus(f, zz, zz))
+    let u = minus(f, minus(f, times(f, b, xz), zz3), xx)
+    let u3 = plus(f, u, plus(f, u, u))
+    let v = minus(f, plus(f, xx, plus(f, xx, xx)), zz3)
+    CurvePoint {
+        x: minus(f, times(f, xy, high), times(f, yz, u3)),
+        y: plus(f, times(f, high, low), times(f, v, u3)),
+        z: plus(f, times(f, yz, low), times(f, xy, v)),
+    }
+}
+
+/// `scalar` (lowest byte first) times the point at `x`, `y`: its three coordinates, one after the other.
+/// @derived sun/security/ec/ECOperations$PointMultiplier$Default.pointMultiply
+priv fn multiply_point(f: Prime, b: [u32; 17], x: [u32; 17], y: [u32; 17], scalar: [u8], count: u64) -> Vec<u8> {
+    let raw = [0u32; 17]
+    raw[0u64] = 1u32
+    let one = times(f, raw, f.rr)
+    let none = CurvePoint { x: [0u32; 17], y: one, z: [0u32; 17] }
+    let first = CurvePoint { x, y, z: one }
+    let table = [none; 16]
+    table[1u64] = first
+    for i in 2u64..16u64 { table[i] = point_sum(f, b, table[i - 1u64], first) }
+    let sum = none
+    let at = scalar.len() * 2u64
+    while at > 0u64 {
+        at -= 1u64
+        for _ in 0u64..4u64 { sum = point_sum(f, b, sum, sum) }
+        let four = (scalar[at / 2u64].to_u64() >> ((at % 2u64) * 4u64)) & 15u64
+        let entry = none
+        for i in 1u64..16u64 {
+            // 1 for the entry that is wanted, 0 for the others.
+            let wanted = (((i ^ four) + 0xffff_ffffu64) >> 32u64) ^ 1u64
+            entry = CurvePoint { x: pick(f, entry.x, table[i].x, wanted), y: pick(f, entry.y, table[i].y, wanted), z: pick(f, entry.z, table[i].z, wanted) }
+        }
+        sum = point_sum(f, b, sum, entry)
+    }
+    let out: Vec<u8> = Vec.with_capacity(count * 3u64)
+    put_number(f, sum.x, count, mut out)
+    put_number(f, sum.y, count, mut out)
+    put_number(f, sum.z, count, mut out)
+    out
+}
+
+/// The Montgomery ladder of X25519 and X448.
+/// @derived sun/security/ec/XECOperations.pointMultiply, RFC 7748 §5
+priv fn climb_ladder(f: Prime, u: [u32; 17], scalar: [u8], bits: u64, a24: u32, count: u64) -> Vec<u8> {
+    let raw = [0u32; 17]
+    raw[0u64] = 1u32
+    let one = times(f, raw, f.rr)
+    raw[0u64] = a24
+    let a24m = times(f, raw, f.rr)
+    let x2 = one
+    let z2 = [0u32; 17]
+    let x3 = u
+    let z3 = one
+    let swapped = 0u64
+    let at = bits
+    while at > 0u64 {
+        at -= 1u64
+        let bit = (scalar[at / 8u64].to_u64() >> (at % 8u64)) & 1u64
+        let swap = swapped ^ bit
+        swapped = bit
+        let (ax, az) = (pick(f, x2, x3, swap), pick(f, z2, z3, swap))
+        let (bx, bz) = (pick(f, x3, x2, swap), pick(f, z3, z2, swap))
+        let a = plus(f, ax, az)
+        let aa = times(f, a, a)
+        let b = minus(f, ax, az)
+        let bb = times(f, b, b)
+        let e = minus(f, aa, bb)
+        let da = times(f, minus(f, bx, bz), a)
+        let cb = times(f, plus(f, bx, bz), b)
+        let s = plus(f, da, cb)
+        let d = minus(f, da, cb)
+        x3 = times(f, s, s)
+        z3 = times(f, u, times(f, d, d))
+        x2 = times(f, aa, bb)
+        z2 = times(f, e, plus(f, aa, times(f, a24m, e)))
+    }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    put_number(f, times(f, pick(f, x2, x3, swapped), inverse_of(f, pick(f, z2, z3, swapped))), count, mut out)
+    out
+}
+
+/// @derived sun/security/util/math/IntegerModuloP.asByteArray
+priv fn byte_argument(state: VmState, value: JvmVal) -> Vec<u8> fails { JvmError } {
+    let id = jval_as_ref(value)?
+    if id == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .ByteArray { idx } = state.heap.kinds.view_of()[id.to_u64() - 1u64] else { fail .TypeMismatch { detail: "a number that is not a byte[]" } }
+    let held = state.heap.byte_arrays.view_of()[idx.to_u64()].view_of()
+    let out: Vec<u8> = Vec.with_capacity(held.len())
+    for b in held { out.push(b.to_u8()) }
+    out
+}
+
+/// The natives the bodies below call; each takes the prime first.
+/// @derived sun/security/ec/ECOperations$PointMultiplier, sun/security/ec/XECOperations
+priv fn try_curve_native(mut vm: Vm, name: str, args: [JvmVal]) -> Option<Option<JvmVal>> fails { JvmError } {
+    if name != MULTIPLY_POINT && name != CLIMB_LADDER && name != INVERT { return .None }
+    let size = byte_argument(vm.state, args[0u64])?
+    let .Some(f) = prime_of(size.view_of()) else { fail .TypeMismatch { detail: "a field this VM has no arithmetic for" } }
+    let first = byte_argument(vm.state, args[1u64])?
+    let count = first.len()
+    let x = number_of(f, first.view_of())
+    let out = if name == INVERT {
+        let one: Vec<u8> = Vec.with_capacity(count)
+        put_number(f, inverse_of(f, x), count, mut one)
+        one
+    } else if name == CLIMB_LADDER {
+        let scalar = byte_argument(vm.state, args[2u64])?
+        climb_ladder(f, x, scalar.view_of(), jval_as_int(args[3u64])?.to_u64(), jval_as_int(args[4u64])?.to_u32(), count)
+    } else {
+        let y = byte_argument(vm.state, args[2u64])?
+        let b = byte_argument(vm.state, args[3u64])?
+        let scalar = byte_argument(vm.state, args[4u64])?
+        multiply_point(f, number_of(f, b.view_of()), x, number_of(f, y.view_of()), scalar.view_of(), count)
+    }
+    .Some(.Some(.Ref { id: new_bytes(mut vm, out.view_of()) }))
+}
+
+/// `invokeinterface` with `slots` argument slots, the receiver's among them.
+/// @derived JVMS §6.5.invokeinterface
+priv fn put_interface_call(mut code: Vec<u8>, method: u16, slots: u8) {
+    put_pooled(mut code, 0xb9u8, method)
+    code.push(slots)
+    code.push(0u8)
+}
+
+/// With a field on the stack: the field to local 2, its prime to local 4 and how many bytes a number takes to local 5.
+/// @derived sun/security/util/math/IntegerFieldModuloP.getSize
+priv fn put_field_facts(mut class: LoadedClass, mut code: Vec<u8>) {
+    code.push(0x4du8)
+    code.push(0x2cu8)
+    put_interface_call(mut code, pool_member(mut class, PRIME_FIELD, "getSize", "()Ljava/math/BigInteger;"), 1u8)
+    for b in [0x59u8, 0x3au8, 4u8] { code.push(b) }
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, "java/math/BigInteger", "bitLength", "()I"))
+    for b in [0x10u8, 7u8, 0x60u8, 0x06u8, 0x7au8, 0x36u8, 5u8] { code.push(b) }
+}
+
+/// The prime in local 4 as bytes.
+/// @derived java/math/BigInteger.toByteArray
+priv fn put_prime(mut class: LoadedClass, mut code: Vec<u8>) {
+    code.push(0x19u8)
+    code.push(4u8)
+    put_pooled(mut code, 0xb6u8, pool_member(mut class, "java/math/BigInteger", "toByteArray", "()[B"))
+}
+
+/// The number on the stack as bytes.
+/// @derived sun/security/util/math/IntegerModuloP.asByteArray
+priv fn put_as_bytes(mut class: LoadedClass, mut code: Vec<u8>) {
+    code.push(0x15u8)
+    code.push(5u8)
+    put_interface_call(mut code, pool_member(mut class, MODULAR, "asByteArray", "(I)[B"), 2u8)
+}
+
+/// The number at `place` (0, 1 or 2 numbers in) of the bytes in local 4.
+/// @derived sun/security/util/math/IntegerFieldModuloP.getElement
+priv fn put_number_at(mut class: LoadedClass, mut code: Vec<u8>, place: u64) {
+    for b in [0x2cu8, 0x19u8, 4u8] { code.push(b) }
+    if place == 0u64 {
+        code.push(0x03u8)
+    } else {
+        for b in [0x15u8, 5u8] { code.push(b) }
+        if place == 2u64 { for b in [0x04u8, 0x78u8] { code.push(b) } }
+    }
+    for b in [0x15u8, 5u8, 0x03u8] { code.push(b) }
+    put_interface_call(mut code, pool_member(mut class, PRIME_FIELD, "getElement", "([BIIB)L$FIXED;"), 5u8)
+}
+
+/// Gives the methods their bodies. A JDK that has them another way keeps its own.
+/// @derived sun/security/ec/ECOperations$PointMultiplier, sun/security/ec/XECOperations, sun/security/util/math/IntegerModuloP
+priv fn write_curve_bodies(mut class: LoadedClass) {
+    let owner = class.name.clone()
+    let key: str = if owner == LADDER { "pointMultiply([BL$FIXED;)L$MODULAR;" } else if owner == MODULAR { "multiplicativeInverse()L$FIXED;" } else { "pointMultiply([B)L$CURVE_POINT;" }
+    let .Some(i) = class.method_map.lookup(key) else { return }
+    if class.cp_resolved.len() + 32u64 > 65_535u64 { return }
+    let code: Vec<u8> = []
+    if owner == MODULAR {
+        code.push(0x2au8)
+        put_interface_call(mut code, pool_member(mut class, MODULAR, "getField", "()L$PRIME_FIELD;"), 1u8)
+        put_field_facts(mut class, mut code)
+        put_prime(mut class, mut code)
+        code.push(0x2au8)
+        put_as_bytes(mut class, mut code)
+        put_result(mut class, mut code, INVERT, "([B[B)[B", 2u16)
+        put_number_at(mut class, mut code, 0u64)
+    } else if owner == LADDER {
+        // `u` makes way for the field.
+        for b in [0x2cu8, 0x3au8, 6u8, 0x2au8] { code.push(b) }
+        put_pooled(mut code, 0xb4u8, pool_member(mut class, LADDER, "field", "L$PRIME_FIELD;"))
+        put_field_facts(mut class, mut code)
+        put_prime(mut class, mut code)
+        for b in [0x19u8, 6u8] { code.push(b) }
+        put_as_bytes(mut class, mut code)
+        code.push(0x2bu8)
+        for getter in ["getBits", "getA24"] {
+            code.push(0x2au8)
+            put_pooled(mut code, 0xb4u8, pool_member(mut class, LADDER, "params", "Lsun/security/ec/XECParameters;"))
+            put_pooled(mut code, 0xb6u8, pool_member(mut class, "sun/security/ec/XECParameters", getter, "()I"))
+        }
+        put_result(mut class, mut code, CLIMB_LADDER, "([B[B[BII)[B", 5u16)
+        put_number_at(mut class, mut code, 0u64)
+    } else {
+        let base_point = owner == P256_MULTIPLIER
+        if base_point {
+            put_pooled(mut code, 0xb2u8, pool_member(mut class, owner, "zero", "L$FIXED;"))
+        } else {
+            code.push(0x2au8)
+            put_pooled(mut code, 0xb4u8, pool_member(mut class, owner, "affineP", "L$AFFINE_POINT;"))
+            put_pooled(mut code, 0xb6u8, pool_member(mut class, AFFINE_POINT, "getX", "()L$FIXED;"))
+        }
+        put_interface_call(mut code, pool_member(mut class, FIXED, "getField", "()L$PRIME_FIELD;"), 1u8)
+        put_field_facts(mut class, mut code)
+        put_prime(mut class, mut code)
+        for side in ["X", "Y"] {
+            if base_point {
+                code.push(0x2cu8)
+                put_pooled(mut code, 0xb2u8, pool_member(mut class, owner, "generator", "Ljava/security/spec/ECPoint;"))
+                put_pooled(mut code, 0xb6u8, pool_member(mut class, "java/security/spec/ECPoint", "getAffine$side", "()Ljava/math/BigInteger;"))
+                put_interface_call(mut code, pool_member(mut class, PRIME_FIELD, "getElement", "(Ljava/math/BigInteger;)L$FIXED;"), 2u8)
+            } else {
+                code.push(0x2au8)
+                put_pooled(mut code, 0xb4u8, pool_member(mut class, owner, "affineP", "L$AFFINE_POINT;"))
+                put_pooled(mut code, 0xb6u8, pool_member(mut class, AFFINE_POINT, "get$side", "()L$FIXED;"))
+            }
+            put_as_bytes(mut class, mut code)
+        }
+        if base_point {
+            put_pooled(mut code, 0xb2u8, pool_member(mut class, CURVE_OPS, "secp256r1Ops", "L$CURVE_OPS;"))
+        } else {
+            code.push(0x2au8)
+            put_pooled(mut code, 0xb4u8, pool_member(mut class, owner, "ecOps", "L$CURVE_OPS;"))
+        }
+        put_pooled(mut code, 0xb4u8, pool_member(mut class, CURVE_OPS, "b", "L$FIXED;"))
+        put_as_bytes(mut class, mut code)
+        code.push(0x2bu8)
+        put_result(mut class, mut code, MULTIPLY_POINT, "([B[B[B[B[B)[B", 5u16)
+        class.cp_resolved.push(.ClassRef { name: CURVE_POINT.clone() })
+        put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+        code.push(0x59u8)
+        for place in 0u64..3u64 {
+            put_number_at(mut class, mut code, place)
+            put_interface_call(mut code, pool_member(mut class, FIXED, "mutable", "()L$CHANGING;"), 1u8)
+        }
+        put_pooled(mut code, 0xb7u8, pool_member(mut class, CURVE_POINT, "<init>", "(L$CHANGING;L$CHANGING;L$CHANGING;)V"))
+    }
+    code.push(0xb0u8)
+    class.methods[i].bytecode = move code
+    class.methods[i].max_stack = 10u16
+    class.methods[i].max_locals = 7u16
+}
+
+/// Calls the native `name` with what is on the stack, and keeps its answer in local 4.
+/// @derived JVMS §6.5.invokestatic
+priv fn put_result(mut class: LoadedClass, mut code: Vec<u8>, name: str, desc: str, slots: u16) {
+    let owner = class.name.clone()
+    put_pooled(mut code, 0xb8u8, pool_member(mut class, owner, name, desc))
+    for b in [0x3au8, 4u8] { code.push(b) }
+    add_vm_method(mut class, name, desc, slots)
+}
