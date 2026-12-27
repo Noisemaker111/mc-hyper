@@ -1589,3 +1589,93 @@ test "intrinsic_mismatch_and_unaligned_reads" {
     assert(array_mismatch(ra, jval_long(16i64), rb, jval_long(16i64), jval_int(10i32), state.heap) == .None)
     assert(load_le(ra, jval_long(16i64), 8u64, state.heap) == .Some(0xff07_0605_0403_0201u64))
 }
+
+/// `n` bytes that look random, the same for the same `seed`.
+/// @derived none
+priv fn mixed_bytes(seed: u64, n: u64) -> Vec<i8> {
+    let x = seed * 2u64 + 0x9e37_79b9_7f4a_7c15u64
+    let out: Vec<i8> = []
+    for _ in 0u64..n {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        out.push((x >> 32u64).to_u8().to_i8())
+    }
+    out
+}
+
+/// @derived none
+priv fn found(place: Option<u64>) -> u64 {
+    match place {
+        .Some(at) => at
+        .None => { assert(false); 0u64 }
+    }
+}
+
+test "ciphers_and_digests_agree_with_and_without_the_processors_instructions" {
+    provide { AotBridgeC } {
+        assert(cipher_install_for(0u64).counter == 0u64 && cipher_install_for(0u64).sha256 == 0u64)
+        let fast = cipher_install()
+        let state = Vm.new().state
+        for id in [INTRINSIC_SHA1, INTRINSIC_SHA256] {
+            let code = if id == INTRINSIC_SHA1 { fast.sha1 } else { fast.sha256 }
+            for count in [1u64, 2u64, 7u64] {
+                let blocks = mixed_bytes(count, count * 64u64)
+                let a: Vec<i32> = [0x67452301i32, -0x10325477i32, -0x67452302i32, 0x10325476i32, -0x3c2d1e10i32]
+                if id == INTRINSIC_SHA256 { a.push(1i32); a.push(-2i32); a.push(3i32) }
+                let b: Vec<i32> = []
+                for w in a.view_of() { b.push(w) }
+                digest_words(id, code, blocks.view_of(), mut a)
+                digest_words(id, 0u64, blocks.view_of(), mut b)
+                assert(a.view_of() == b.view_of())
+            }
+        }
+        for last in [40u64, 48u64, 56u64] {
+            let words: Vec<i32> = []
+            let raw = mixed_bytes(last, last * 4u64 + 16u64)
+            for w in 0u64..last + 4u64 { words.push(words_at(raw.view_of(), w / 4u64 * 16u64)[w % 4u64].to_i32()) }
+            let kr = state.heap.alloc_int_array(move words)
+            let key = found(int_array_index(.Ref { id: kr }, state.heap))
+            for len in [0u64, 1u64, 15u64, 16u64, 17u64, 127u64, 128u64, 129u64, 1000u64] {
+                for used in [0u64, 5u64, 16u64] {
+                    // A counter that carries through all its bytes on the way.
+                    let runs: Vec<CounterRun> = []
+                    for _ in 0u64..2u64 {
+                        let text = state.heap.alloc_byte_array(mixed_bytes(len, len + 3u64))
+                        let to = state.heap.alloc_byte_array(mixed_bytes(1u64, len + 5u64))
+                        let count: Vec<i8> = []
+                        for i in 0u64..16u64 { count.push(if i == 15u64 { -3i8 } else { -1i8 }) }
+                        let counter = state.heap.alloc_byte_array(move count)
+                        let stream = state.heap.alloc_byte_array(mixed_bytes(2u64, 16u64))
+                        runs.push(CounterRun {
+                            from: found(byte_array_index(.Ref { id: text }, state.heap)), at: 3u64, to: found(byte_array_index(.Ref { id: to }, state.heap)), out: 5u64, len, key, last,
+                            counter: found(byte_array_index(.Ref { id: counter }, state.heap)), stream: found(byte_array_index(.Ref { id: stream }, state.heap)), used,
+                        })
+                    }
+                    let a = runs[0u64]
+                    let b = runs[1u64]
+                    if fast.counter != 0u64 { counter_run(fast.counter, mut state.heap, mut a) } else { counter_plain(mut state.heap, mut a) }
+                    counter_plain(mut state.heap, mut b)
+                    assert(a.used == b.used)
+                    let arrays = state.heap.byte_arrays.view_of()
+                    assert(arrays[a.to].view_of() == arrays[b.to].view_of() && arrays[a.counter].view_of() == arrays[b.counter].view_of())
+                    // One used up is not kept.
+                    if a.used != 16u64 { assert(arrays[a.stream].view_of() == arrays[b.stream].view_of()) }
+                }
+            }
+        }
+        for blocks in [1u64, 2u64, 9u64] {
+            let data = state.heap.alloc_byte_array(mixed_bytes(blocks, blocks * 16u64 + 3u64))
+            let sub = state.heap.alloc_long_array([-0x1234_5678_9abc_def1i64, 0x0fed_cba9_8765_4321i64])
+            let sums: Vec<u64> = []
+            for known in [fast, cipher_install_for(0u64)] {
+                state.cipher_code = known
+                let sum = state.heap.alloc_long_array([0x1122_3344_5566_7788i64, -7i64])
+                state.locals_buf = [.Ref { id: data }, jval_int(3i32), jval_int(blocks.to_i32()), .Ref { id: sum }, .Ref { id: sub }]
+                assert(ghash_blocks(0u64, mut state) == .Some(.None))
+                sums.push(found(long_array_index(.Ref { id: sum }, state.heap)))
+            }
+            assert(state.heap.long_arrays.view_of()[sums[0u64]].view_of() == state.heap.long_arrays.view_of()[sums[1u64]].view_of())
+        }
+    }
+}

@@ -1,5 +1,6 @@
 /// The encryption and big-number loops behind HTTPS and signatures, which HotSpot replaces with machine code
-/// (`intrinsics.blood` tags them): on the processor's own instructions where it has them (`cipher_code.blood`). Each has the result of its bytecode; arguments that must throw are left to it.
+/// (`intrinsics.blood` tags them): on the processor's own instructions where it has them (`cipher_code.blood`). Each
+/// has the result of its bytecode; arguments that must throw are left to it.
 namespace jvm
 
 /// @derived FIPS 197 §5.1.1
@@ -235,6 +236,32 @@ priv fn counter_run(code: u64, mut heap: JvmHeap, mut r: CounterRun) needs { Aot
     let _end = counter_rest(mut heap, mut r, i)
 }
 
+/// `counter_crypt` a byte at a time, for a processor without the instructions.
+/// @derived com/sun/crypto/provider/CounterMode.implCrypt
+priv fn counter_plain(mut heap: JvmHeap, mut r: CounterRun) {
+    let words = aes_key_words(heap.int_arrays.view_of()[r.key].view_of(), r.last)
+    let count = words_at(heap.byte_arrays.view_of()[r.counter].view_of(), 0u64)
+    let pad = words_at(heap.byte_arrays.view_of()[r.stream].view_of(), 0u64)
+    for i in 0u64..r.len {
+        if r.used == 16u64 {
+            pad = aes_encrypt(words, r.last, count)
+            let w = 4u64
+            while w > 0u64 {
+                w -= 1u64
+                count[w] = std.u32.wrapping_add(count[w], 1u32)
+                if count[w] != 0u32 { break }
+            }
+            r.used = 0u64
+        }
+        heap.byte_arrays[r.to][r.out + i] = heap.byte_arrays.view_of()[r.from].view_of()[r.at + i] ^ byte_of(pad, r.used)
+        r.used += 1u64
+    }
+    for i in 0u64..16u64 {
+        heap.byte_arrays[r.counter][i] = byte_of(count, i)
+        heap.byte_arrays[r.stream][i] = byte_of(pad, i)
+    }
+}
+
 /// `CounterMode.implCrypt(byte[] in, int inOff, int len, byte[] out, int outOff)`.
 /// @derived com/sun/crypto/provider/CounterMode.implCrypt
 priv fn counter_crypt(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
@@ -254,39 +281,17 @@ priv fn counter_crypt(classes: [LoadedClass], base: u64, mut state: VmState) -> 
         || !spans(at, len, state.heap.byte_arrays.view_of()[from].len()) || !spans(out, len, state.heap.byte_arrays.view_of()[to].len()) { return .None }
     let instance = instance_index(this_v, state.heap)?
     let slot = classes[state.heap.instances.view_of()[instance].class_id.to_u64()].instance_field_slots.lookup("used")?
+    let r = CounterRun {
+        from, at: at.to_u64(), to, out: out.to_u64(), len: len.to_u64(), key: key.0, last: key.1, counter, stream, used: used.to_u64(),
+    }
     let code = cipher_code(mut state).counter
     // Output that runs over text still to be read has an order to keep.
     if code != 0u64 && (from != to || out <= at || out >= at + len) && counter != stream {
-        let r = CounterRun {
-            from, at: at.to_u64(), to, out: out.to_u64(), len: len.to_u64(), key: key.0, last: key.1, counter, stream, used: used.to_u64(),
-        }
         counter_run(code, mut state.heap, mut r)
-        state.heap.set_field(instance, slot, jval_int(r.used.to_i32()))
-        return .Some(.Some(jval_int(len)))
+    } else {
+        counter_plain(mut state.heap, mut r)
     }
-    let words = aes_key_words(state.heap.int_arrays.view_of()[key.0].view_of(), key.1)
-    let count = words_at(state.heap.byte_arrays.view_of()[counter].view_of(), 0u64)
-    let pad = words_at(state.heap.byte_arrays.view_of()[stream].view_of(), 0u64)
-    for i in 0u64..len.to_u64() {
-        if used == 16i32 {
-            pad = aes_encrypt(words, key.1, count)
-            let w = 4u64
-            while w > 0u64 {
-                w -= 1u64
-                count[w] = std.u32.wrapping_add(count[w], 1u32)
-                if count[w] != 0u32 { break }
-            }
-            used = 0i32
-        }
-        let byte = state.heap.byte_arrays.view_of()[from].view_of()[at.to_u64() + i]
-        state.heap.byte_arrays[to][out.to_u64() + i] = byte ^ byte_of(pad, used.to_u64())
-        used += 1i32
-    }
-    for i in 0u64..16u64 {
-        state.heap.byte_arrays[counter][i] = byte_of(count, i)
-        state.heap.byte_arrays[stream][i] = byte_of(pad, i)
-    }
-    state.heap.set_field(instance, slot, jval_int(used))
+    state.heap.set_field(instance, slot, jval_int(r.used.to_i32()))
     .Some(.Some(jval_int(len)))
 }
 

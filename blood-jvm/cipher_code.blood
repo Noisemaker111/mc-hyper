@@ -48,13 +48,18 @@ priv fn cipher_code(mut state: VmState) -> CipherCode needs { AotBridgeC } {
 
 /// @derived Intel SDM vol. 2 (CPUID)
 priv fn cipher_install() -> CipherCode needs { AotBridgeC } {
-    let made = CipherCode.none()
-    made.asked = true
     let asks = cipher_features()
     let probe = AotBridgeC.jit_install(asks.view_of(), [JIT_NOT_NATIVE], 0u32)
-    if probe == 0u32 { return made }
-    let has = AotBridgeC.call_direct_reg6(AotBridgeC.jit_entry(probe), CIPHER_CALL, 0u64, 0u64, 0u64, 0u64, 0u64)
-    if ((has >> 9u64) & (has >> 19u64) & 1u64) == 0u64 { return made } // SSSE3, SSE4.1
+    cipher_install_for(if probe == 0u32 { 0u64 } else { AotBridgeC.call_direct_reg6(AotBridgeC.jit_entry(probe), CIPHER_CALL, 0u64, 0u64, 0u64, 0u64, 0u64) })
+}
+
+/// The code for a processor with the features `has`, as `cipher_features` answers them.
+/// @derived Intel SDM vol. 2 (CPUID)
+priv fn cipher_install_for(has: u64) -> CipherCode needs { AotBridgeC } {
+    let made = CipherCode.none()
+    made.asked = true
+    // SSSE3, SSE4.1, and AVX that the system has turned on (`vzeroupper`).
+    if ((has >> 9u64) & (has >> 19u64) & (has >> 27u64) & (has >> 28u64) & 1u64) == 0u64 { return made }
     let out: Vec<u8> = []
     cipher_constants(mut out)
     let sha1 = out.len()
