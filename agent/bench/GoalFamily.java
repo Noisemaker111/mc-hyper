@@ -144,8 +144,11 @@ public class GoalFamily {
     final long[] at = new long[MOBS + PLAYERS];
   }
 
+  static Crowd last;
+
   static Crowd crowd(Land l) throws Exception {
-    Crowd c = new Crowd();
+    if (last != null) for (int i = 0; i < MOBS + PLAYERS; i++) l.sections.getSection(last.at[i]).remove(i < MOBS ? last.mobs[i] : l.about.get(i - MOBS)); // nobody is in two levels
+    Crowd c = last = new Crowd();
     Arrays.fill(c.at, Long.MIN_VALUE);
     l.sections = new net.minecraft.world.level.entity.EntitySectionStorage<>(Entity.class, k -> net.minecraft.world.level.entity.Visibility.TICKING);
     l.getter = new net.minecraft.world.level.entity.LevelEntityGetterAdapter<>(new net.minecraft.world.level.entity.EntityLookup<>(), l.sections);
@@ -255,7 +258,7 @@ public class GoalFamily {
   static void goals(Land l) throws Throwable {
     Meter m = null;
     Set<String> digests = new HashSet<>();
-    long started = 0;
+    long started = 0, odd = odd();
     for (int lap = 0; lap < Integer.getInteger("laps", LAPS); lap++) {
       if (lap <= LAPS / 2) m = new Meter();
       Crowd c = crowd(l);
@@ -300,11 +303,71 @@ public class GoalFamily {
         }
       }
       m.stop0();
-      digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0] * 7 + l.at[3]));
+      digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0] * 7 + l.at[3] + odd * 13));
     }
+    System.err.println("odd cases: " + Long.toHexString(odd));
     System.err.println("goals running, summed over ticks: " + started);
     if (started < MOBS) throw new Error("almost nothing ran");
     m.print("entity-tick.goals", MOBS * TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
+  }
+
+  /** A goal that does what mods' goals may: comes and goes as chance has it, and now and then changes the very selector that is going through it. */
+  static class Odd extends Goal {
+    final GoalSelector in;
+    final List<Goal> all;
+    final Random r;
+    final int id;
+    int deep;
+    Odd(GoalSelector in, List<Goal> all, Random r, int id) { this.in = in; this.all = all; this.r = r; this.id = id; setFlags(some()); }
+    EnumSet<Flag> some() { EnumSet<Flag> s = EnumSet.noneOf(Flag.class); for (Flag f : Flag.values()) if (r.nextInt(3) == 0) s.add(f); return s; }
+    void say(int what) { saw(id * 97L + what); }
+    void meddle(int one) {
+      if (r.nextInt(one) != 0) return;
+      say(50);
+      switch (r.nextInt(8)) {
+        case 0 -> { Goal g = r.nextInt(3) == 0 ? new Own(in, all, r, all.size()) : new Odd(in, all, r, all.size()); all.add(g); in.addGoal(r.nextInt(6), g); }
+        case 1 -> in.removeGoal(all.get(r.nextInt(all.size())));
+        case 2 -> { Goal g = all.get(r.nextInt(all.size())); in.removeAllGoals(x -> x == g); }
+        case 3 -> { if (all.get(r.nextInt(all.size())) instanceof Odd g) g.setFlags(some()); }
+        case 4 -> { EnumSet<Flag> mine = getFlags(); if (!mine.remove(Flag.LOOK)) mine.add(Flag.LOOK); } // the live set, changed behind the goal's back
+        case 5 -> in.setControlFlag(Flag.values()[r.nextInt(4)], r.nextInt(4) != 0);
+        case 6 -> { if (deep++ == 0 && r.nextInt(3) == 0) { if (r.nextBoolean()) in.tick(); else in.tickRunningGoals(true); } deep--; }
+        default -> { for (WrappedGoal g : in.getAvailableGoals()) if (r.nextInt(6) == 0) { if (g.isRunning()) g.stop(); else g.start(); } }
+      }
+    }
+    @Override public boolean canUse() { say(1); meddle(40); return r.nextInt(3) == 0; }
+    @Override public boolean canContinueToUse() { say(2); meddle(40); return r.nextInt(5) != 0; }
+    @Override public boolean isInterruptable() { say(3); return r.nextInt(6) != 0; }
+    @Override public boolean requiresUpdateEveryTick() { say(4); return id % 3 == 0; }
+    @Override public void start() { say(5); meddle(30); }
+    @Override public void stop() { say(6); meddle(30); }
+    @Override public void tick() { say(7); meddle(30); }
+  }
+
+  /** One that says itself which flags it needs. */
+  static final class Own extends Odd {
+    Own(GoalSelector in, List<Goal> all, Random r, int id) { super(in, all, r, id); }
+    @Override public EnumSet<Flag> getFlags() { say(8); return super.getFlags(); }
+  }
+
+  /** What selectors do in the odd cases no creature of the game's own has; every call each goal gets, in order. */
+  static long odd() {
+    long was = seen;
+    seen = 0;
+    for (int n = 0; n < 400; n++) {
+      Random r = new Random(n);
+      GoalSelector s = new GoalSelector(() -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
+      List<Goal> all = new ArrayList<>();
+      for (int i = 0; i < 9; i++) { all.add(n % 5 == 0 && i == 4 ? new Own(s, all, r, i) : new Odd(s, all, r, i)); s.addGoal(r.nextInt(6), all.get(i)); }
+      for (int t = 0; t < 60; t++) {
+        try { if (t % 2 == 0) s.tick(); else s.tickRunningGoals(false); } catch (RuntimeException e) { saw(e.getClass().getName().hashCode()); }
+        for (WrappedGoal g : s.getAvailableGoals()) saw(g.isRunning() ? g.getPriority() : 9);
+        saw(r.nextInt());
+      }
+    }
+    long said = seen;
+    seen = was;
+    return said;
   }
 
   static void meter(Meter m, int t) { m.start0(t == 0); }

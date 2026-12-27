@@ -8,6 +8,7 @@ public abstract class FamilyPatch {
     public static final List<FamilyPatch> ALL = Collections.unmodifiableList(Arrays.<FamilyPatch>asList(
         new PathPatch(), // before AroundPatch: a class written again can hold a constant further away, which is another shape
         new AroundPatch(),
+        new GoalPatch(), // before AskPatch, which changes how the chunk cache is asked
         new AskPatch(),
         new ClimatePatch(),
         new SavePatch(), // before the patches that write PalettedContainer again
