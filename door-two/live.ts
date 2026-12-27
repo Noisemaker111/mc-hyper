@@ -58,7 +58,7 @@ function answers(round: string): Map<string, Buffer> {
     const [, kind, hex] = line.split(" ");
     if (kind !== "C" || !hex?.startsWith("02")) continue;
     const b = Buffer.from(hex, "hex"), n = b[1], channel = b.subarray(2, 2 + n).toString("latin1");
-    if (n < 128 && /^[a-z_.-]+:[a-z_./-]+$/.test(channel) && !out.has(channel)) out.set(channel, b.subarray(2 + n));
+    if (n < 128 && /^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(channel) && !out.has(channel)) out.set(channel, b.subarray(2 + n));
   }
   return out;
 }
@@ -68,8 +68,9 @@ const ON: Record<string, string> = {
   "neoforge:known_registry_data_maps": "neoforge:known_registry_data_maps_reply", "neoforge:extensible_enum_data": "neoforge:extensible_enum_ack", "neoforge:feature_flags": "neoforge:feature_flags_ack",
 };
 async function join_(server: { port: number; command: (c: string) => Promise<string> }): Promise<Me> {
-  const left = answers(stack.split("-")[0]);
-  const me = new Player({ host: "127.0.0.1", port: server.port, name: NAME, version: def.mc, configurationHandler: (channel, body, send) => {
+  const left = answers(stack.split("-")[0]), asked: string[] = [];
+  const me = new Player({ host: "127.0.0.1", port: server.port, name: NAME, version: def.mc, neoforge: def.loader === "neoforge", configurationHandler: (channel, body, send) => {
+    asked.push(channel);
     if (channel === "fabric:registry/sync/direct" && body.length) return;
     const on = ON[channel] ?? channel, said = left.get(on);
     if (!said) return;
@@ -77,7 +78,7 @@ async function join_(server: { port: number; command: (c: string) => Promise<str
     send(on, said);
   } }, server.command) as Me;
   await me.start();
-  for (const until = Date.now() + 60_000; !me.spawned; await Bun.sleep(20)) if (me.closed || Date.now() > until) throw new Error(`the player could not join: ${me.closeReason}`);
+  for (const until = Date.now() + 60_000; !me.spawned; await Bun.sleep(20)) if (me.closed || Date.now() > until) throw new Error(`the player could not join: ${me.closeReason || me.state}, asked ${[...new Set(asked)].join(" ")}`);
   me.data = async (path) => (await server.command(`data get entity ${path}`)).match(/entity data: (.*)$/s)?.[1] ?? "";
   await Bun.sleep(1500);
   return me;
@@ -142,7 +143,7 @@ async function knife(me: Me) {
   check("an iron knife's blow", await blow(me), 3.5);
   check("  costs it", await component(me, DAMAGE), 1);
   // Any block with hardness wears a digger by its tool component, 1.
-  check("a knife digs dirt by hand speed", (await dig(me, "minecraft:dirt", 1000)).gone, true);
+  check("a knife digs dirt", (await dig(me, "minecraft:dirt", 1000)).gone, true);
   check("  costs it", await component(me, DAMAGE), 2);
   await me.command(`gamemode creative ${NAME}`);
   check("a knife breaks no block in creative (KnifeItem.canAttackBlock)", (await dig(me, "minecraft:stone", 100)).gone, false);
