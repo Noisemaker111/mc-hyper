@@ -71,7 +71,8 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 | --- | --- | --- | --- |
 | before | 0.92x, 0.96x | 1.10x, 1.12x | 0.99x, 1.02x |
 | the optimising compiler kept off the drop-in's own class reading | 1.00x, 1.00x, 1.00x | 1.11x, 1.18x, 1.15x | 1.05x, 1.07x, 1.06x |
-| and off the loader's and Mixin's | 1.06x, 1.05x | 1.20x, 1.15x | 1.11x, 1.09x |
+| and off the loader's and Mixin's | 1.06x, 1.05x, 1.07x, 1.11x, 1.08x, 1.05x | 1.20x, 1.15x, 1.14x, 1.13x, 1.05x, 1.16x | 1.11x, 1.09x, 1.10x, 1.12x, 1.07x, 1.09x |
+| and off NeoForge's jar loader (`cpw.mods`): no gain, not kept | 1.05x, 1.06x, 1.07x, 1.08x | 1.12x, 1.17x, 1.07x, 1.13x | 1.08x, 1.10x, 1.07x, 1.10x |
 
 The first start that costs less than plain Java's. What it was: HotSpot's own log of one start and session had the class reader's `readCode` compiled 17 times, 18.3 s of processor time, where the drop-in's whole extra compiling was 11 s.
 
