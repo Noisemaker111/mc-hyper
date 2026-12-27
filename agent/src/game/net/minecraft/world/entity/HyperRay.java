@@ -31,12 +31,17 @@ final class HyperRay {
         final Level level;
         final ArrayList<LevelChunk> chunks = new ArrayList<>();
         final ArrayList<Long> where = new ArrayList<>();
+        /** The game's ray went on into a chunk this one never came to. */
+        boolean further;
         Again(Level level) { this.level = level; }
         static long key(int x, int z) { return (long) x << 32 | z & 0xffffffffL; }
         void came(int x, int z, LevelChunk c) { where.add(key(x, z)); chunks.add(c); }
         private LevelChunk at(BlockPos p) {
             int i = where.indexOf(key(p.getX() >> 4, p.getZ() >> 4));
-            if (i < 0) throw new IllegalStateException("a chunk the ray did not come to");
+            if (i < 0) {
+                further = true;
+                throw new IllegalStateException();
+            }
             return chunks.get(i);
         }
         @Override public BlockState getBlockState(BlockPos p) { return p.getY() < getMinBuildHeight() || p.getY() >= level.getMaxBuildHeight() ? Blocks.VOID_AIR.defaultBlockState() : at(p).getBlockState(p); }
@@ -73,6 +78,10 @@ final class HyperRay {
         try {
             own = again.clip(new ClipContext(new Vec3(x, y, z), new Vec3(tx, ty, tz), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, a)).getType() == HitResult.Type.MISS;
         } catch (RuntimeException e) { // a mod's shape that will look at nothing but a level; counted, for a check that never works is none
+            if (again.further) {
+                Goals.SIGHT.mismatch("from " + x + " " + y + " " + z + " to " + tx + " " + ty + " " + tz + " the game's ray goes further");
+                return 0;
+            }
             Goals.SIGHT.fallback();
             return got == IN_SIGHT ? 2 : 1;
         }
