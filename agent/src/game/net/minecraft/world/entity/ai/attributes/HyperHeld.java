@@ -15,14 +15,15 @@ public final class HyperHeld {
     }
 
     private final Seat[] seats = new Seat[SEATS];
-    private int asked;
+    /** Every creature's questions together; two threads may lose one between them, which only moves the next check. */
+    private static int asked;
     /** The first answers there are, are all compared. */
     private static int young = 64;
 
     private static int at(Holder<?> name) { return System.identityHashCode(name) & SEATS - 1; }
 
     /** Whether this answer is to be compared with the game's. */
-    private boolean check() {
+    private static boolean check() {
         if (young > 0) { young--; Held.PART.count(); return true; }
         if (++asked % EVERY != 0) return false;
         Held.PART.count(EVERY);
@@ -45,7 +46,7 @@ public final class HyperHeld {
             k.seats[at(name)] = new Seat(name, is, -1);
             return is;
         }
-        if (!k.check()) return s.of;
+        if (!check()) return s.of;
         AttributeInstance want = m.mchyper$getInstance(name);
         Held.PART.verified();
         if (want != s.of) Held.PART.mismatch("another " + name + " was kept");
@@ -65,7 +66,7 @@ public final class HyperHeld {
             k.seats[at(name)] = new Seat(name, is, own ? -1 : size);
             return is.getValue();
         }
-        if (!k.check()) return s.of.getValue();
+        if (!check()) return s.of.getValue();
         double want = m.mchyper$getValue(name), got = s.of.getValue();
         Held.PART.verified();
         if (Double.doubleToRawLongBits(want) != Double.doubleToRawLongBits(got)) Held.PART.mismatch(name + " is " + want + ", kept as " + got);
