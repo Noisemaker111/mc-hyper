@@ -196,10 +196,12 @@ async function bench(libraries: string, region: string, only?: string[]) {
 
 /**
  * The same for the client: every agent/bench-client/*Family.java on NeoForge's build of the client. CLIENT is a folder with an installed client's libraries
- * (the game's own among them) and Sodium's jar, in any layout.
+ * (the game's own among them) and Sodium's jar, in any layout. When agent/client.ts kept every class of a start there (`--options dump=all`), those are used:
+ * the code as the client ran it, with Sodium's mixins in the game's classes.
  */
 async function client(folder: string, region: string, only: string[]) {
-  const all = [...new Bun.Glob("**/*.jar").scanSync({ cwd: folder, absolute: true, followSymlinks: true })];
+  // not the game as Mojang ships it (versions/), whose classes have names like `com`, nor what a start copied (runs/)
+  const all = [...new Bun.Glob("**/*.jar").scanSync({ cwd: folder, absolute: true, followSymlinks: true })].filter((j) => !/^(versions|runs)\//.test(relative(resolve(folder), j)));
   const one = (what: string, r: RegExp) => all.find((j) => r.test(j)) ?? (() => { throw new Error(`no ${what} under ${folder}`); })();
   const patched = one("neoforge-*-client.jar", /neoforge-[^/]*-client\.jar$/), game = one("client-*-srg.jar", /client-[^/]*-srg\.jar$/), extra = one("client-*-extra.jar", /client-[^/]*-extra\.jar$/);
   const inner = join(out, "client-mods");
@@ -209,10 +211,12 @@ async function client(folder: string, region: string, only: string[]) {
   fresh(classes);
   const mods = readdirSync(inner).map((f) => join(inner, f));
   if (!mods.length) throw new Error(`no sodium-neoforge jar under ${folder}`);
-  const cp = [classes, patched, game, extra, ...mods, ...all.filter((j) => !j.includes("/net/minecraft/") && !/-named\.jar$|\/client\.jar$|\/sodium-neoforge[^/]*$/.test(j))].join(":");
+  const woven = join(resolve(folder), "runs", "dropin", "mc-hyper", "classes"), whole = existsSync(join(woven, "net/minecraft/server/Bootstrap.class"));
+  if (!whole && only.includes("MeshFamily")) throw new Error(`MeshFamily needs the woven classes: bun agent/client.ts ${folder} dropin --options dump=all`);
+  const cp = [classes, ...(whole ? [woven] : []), patched, game, extra, ...mods, ...all.filter((j) => !j.includes("/net/minecraft/") && !/-named\.jar$|\/client\.jar$|\/sodium-neoforge[^/]*$/.test(j))].join(":");
   const shared = ["Meter", "TrackingFamily", "LightingFamily", "MovementFamily"].map((f) => join(agent, "bench", f + ".java"));
-  await $`${join(jdk(21), "bin", "javac")} -nowarn -d ${classes} -cp ${cp} ${shared} ${javaFiles(join(agent, "bench-client"))}`.quiet().catch((e) => { throw new Error(e.stderr.toString()); });
-  return families(join(jdk(21), "bin", "java"), () => cp, join(agent, "bench-client"), folder, region, only);
+  await $`${join(jdk(21), "bin", "javac")} -nowarn -d ${classes} -cp ${cp} ${shared} ${javaFiles(join(agent, "bench-client")).filter((f) => whole || !f.endsWith("/MeshFamily.java"))}`.quiet().catch((e) => { throw new Error(e.stderr.toString()); });
+  return families(join(jdk(21), "bin", "java"), (name) => (name === "MeshFamily" && !whole ? "" : cp), join(agent, "bench-client"), folder, region, only);
 }
 
 /**
@@ -222,7 +226,7 @@ async function client(folder: string, region: string, only: string[]) {
  */
 async function families(java: string, classpath: (name: string) => string, benches: string, libraries: string, region: string, only: string[]) {
   const names = readdirSync(benches).filter((f) => f.endsWith("Family.java")).map((f) => f.slice(0, -5))
-    .filter((n) => !only.length || only.includes(n));
+    .filter((n) => (!only.length || only.includes(n)) && classpath(n));
   if (!names.length) throw new Error(`no family matches ${only.join(", ")}`);
   console.log(`machine load ${loadavg()[0].toFixed(1)} on ${cpus().length} threads (times are CPU time of the working thread; the wall ratio also counts waiting for a core)`);
   console.log(`${"family".padEnd(36)} ${"plain Java".padStart(13)} ${"drop-in".padStart(13)} ${"speed-up".padStart(9)} ${"wall".padStart(7)}  outcome`);

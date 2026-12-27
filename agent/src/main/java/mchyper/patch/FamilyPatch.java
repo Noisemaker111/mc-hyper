@@ -27,6 +27,7 @@ public abstract class FamilyPatch {
         new SkyPatch(),
         new CullPatch(), // after NearPatch, whose boxes it looks at
         new CacheSweepPatch(),
+        new MeshPatch(),
         new WakePatch(),
         new WirePatch(),
         new EventPatch(),

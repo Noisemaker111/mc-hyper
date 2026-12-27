@@ -23,7 +23,7 @@ import mchyper.patch.ZipSwap;
 public final class Agent {
     public static final String VERSION = "0.2.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS or dump=wanted, every class a family looks at (fault also takes trackpos) */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS or dump=wanted, every class a family looks at, or dump=all, every class there is (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile, mapFile, mapMode = "proven";
     static boolean mapVerifyJar = true;
     static ServerMap serverMap;
@@ -201,7 +201,7 @@ public final class Agent {
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
         try {
-            if (!dump.isEmpty() && (dump.contains(name) || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);
+            if (!dump.isEmpty() && (dump.contains(name) || dump.contains("all") || dump.contains("wanted") && wanted(name, bytes))) dumpClass(loader, name, bytes);
             boolean patching = mode.equals("patch");
             byte[] result = null;
             if (patching && TrackSweep.wanted(name)) {
