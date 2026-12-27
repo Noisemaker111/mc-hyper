@@ -12,7 +12,8 @@ const deps = join(root, ".runs", "deps");
 
 /** Pinned build inputs. asm + asm-tree are shaded and relocated into the jar, so Forge/Fabric/Paper's own ASM never meets ours; asm-commons only runs the relocation. */
 const ASM = "9.11.1";
-const maven = (a: string) => `https://repo1.maven.org/maven2/org/ow2/asm/${a}/${ASM}/${a}-${ASM}.jar`;
+// Google's mirror of Maven Central: Central itself turns runners away (429) when a score starts eighteen at once. Each file is checked by its hash either way.
+const maven = (a: string) => `https://maven-central.storage-download.googleapis.com/maven2/org/ow2/asm/${a}/${ASM}/${a}-${ASM}.jar`;
 const DEPS: Record<string, { url: string; sha256: string }> = {
   asm: { url: maven("asm"), sha256: "ae4e6e10d59d0a1500317764b21881ad883f8550e33c66e6142f7032c6fb566c" },
   "asm-tree": { url: maven("asm-tree"), sha256: "2b15c3c1b288a9fad3bb2cd6d988ba9521554914ed1f2a2029141fa3f483154a" },
