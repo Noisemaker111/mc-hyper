@@ -313,6 +313,17 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, 
     }
 }
 
+/// Whether `first` is a client's close and `then` the console's `clear` of the same millisecond.
+priv fn replay_tied(first: str, then: str, close: i32) -> bool {
+    let at: u64 = 0u64
+    while at < first.len() && first.byte(at) != 32u8 { at += 1u64 }
+    at + 5u64 <= first.len() && at + 9u64 <= then.len()
+        && (first.byte(at + 1u64) == 67u8 || first.byte(at + 1u64) == 68u8) // C, D
+        && replay_hex(first[at + 3u64..at + 5u64].clone())[0u64].to_i32() == close
+        && then[0u64..at + 1u64] == first[0u64..at + 1u64]
+        && then[at + 1u64..at + 9u64] == "R clear "
+}
+
 /// Runs the trace at `trace_path` and writes what the server answered to `out_path`. Lines are
 /// `<milliseconds> C|D <hex packet>` from the first or second client, `S|Z` what stock sent them that
 /// carries an id, and `<milliseconds> R <command>`, in order. `<milliseconds> W <end> <limit> <after>` is where the
@@ -359,7 +370,16 @@ pub fn run_replay(
     let ids = replay_native_ids()
     // From here the scorer measures whose code runs (truth-pack/server/engines.ts).
     std.sys.Stdio.eprintln("mchyper-blood: the replay begins")
-    for li in 0u64..lines.len() {
+    for turn in 0u64..lines.len() {
+        // A close and a `clear` of one millisecond are written close first, but stock ran the `clear` first: it told no
+        // slot of the player's own window empty.
+        let li: u64 = if turn + 1u64 < lines.len() && replay_tied(lines[turn], lines[turn + 1u64], ids.close) {
+            turn + 1u64
+        } else if turn > 0u64 && replay_tied(lines[turn - 1u64], lines[turn], ids.close) {
+            turn - 1u64
+        } else {
+            turn
+        }
         let line = lines[li]
         let first: u64 = line.len()
         for i in 0u64..line.len() {
