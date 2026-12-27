@@ -12,6 +12,8 @@ pub struct PackItem {
     /// As the server's own language file words it.
     pub shown: str
     pub most: i32
+    /// Where and how it is worn (`WornFacts.packed`), 0 when it is not.
+    pub worn: u64 = 0u64
 }
 
 pub struct PackContent {
@@ -49,7 +51,10 @@ pub fn PackContent.item_named(pack: PackContent, name: str) -> Option<i32> {
 /// @derived net/minecraft/world/item/ItemStack.getMaxStackSize
 pub fn PackContent.stack(pack: PackContent, id: i32, count: i32, data: ItemData) -> ItemStack {
     let held: ItemData = data
-    if pack.at(id) is .Some(i) && pack.items[i].most != MAX_STACK_COUNT { held.most = pack.items[i].most }
+    if pack.at(id) is .Some(i) {
+        if pack.items[i].most != MAX_STACK_COUNT { held.most = pack.items[i].most }
+        held.worn = pack.items[i].worn
+    }
     ItemStack { item_id: id, count, data: held }
 }
 
@@ -117,6 +122,27 @@ priv struct AddedStates {
 priv fn ModPack.listed(mut pack: ModPack, list: u32) -> Vec<u32> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let array = pack.hold(pack.object(list, "toArray", "()[Ljava/lang/Object;", [])?)
     pack.vm.view_of()[0u64].objects_of(array)
+}
+
+/// How a mod's item is worn, by the game's own questions; 0 when nobody wears it. What a mod gives by attributes alone,
+/// beside its armour's points, is not among them.
+///
+/// @derived net/minecraft/world/item/Equipable.get, net/minecraft/world/item/ArmorItem.getDefense
+priv fn ModPack.read_worn(mut pack: ModPack, item: u32, sounds: u32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let stack = pack.hold(pack.object(item, "method_7854", "()Lnet/minecraft/class_1799;", [])?)
+    let .Some(.Ref { id: piece }) = pack.static_call("net/minecraft/class_5151", "method_48957", "(Lnet/minecraft/class_1799;)Lnet/minecraft/class_5151;", [.Ref { id: stack }])? else { return 0u64 }
+    if piece == 0u32 { return 0u64 }
+    let on: str = pack.text(pack.object(piece, "method_7685", "()Lnet/minecraft/class_1304;", [])?, "method_5923")?
+    let slot: u64 = if on == "head" { 0u64 } else if on == "chest" { 1u64 } else if on == "legs" { 2u64 } else if on == "feet" { 3u64 } else { return 0u64 }
+    let armour: bool = !pack.vm.view_of()[0u64].class_giving(piece, "method_7687", "()I").is_empty()
+    let sound = pack.object(pack.object(piece, "method_31570", "()Lnet/minecraft/class_6880;", [])?, "comp_349", "()Ljava/lang/Object;", [])?
+    WornFacts {
+        slot,
+        defence: if armour { pack.number(piece, "method_7687", "()I", [])? } else { 0i32 },
+        toughness: if armour { pack.decimal(piece, "method_26353", "()F", [])? } else { 0.0f32 },
+        lasts: pack.number(stack, "method_7936", "()I", [])?,
+        sound: pack.number(sounds, "method_10206", "(Ljava/lang/Object;)I", [.Ref { id: sound }])?,
+    }.packed()
 }
 
 /// Every block and item after the game's own.
@@ -205,6 +231,7 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         out.blocks.sent = move sent
         out.blocks.own = move own
     }
+    let sounds = pack.vm.view_of()[0u64].static_object(names.registries, "field_41172")
     for id in VANILLA_ITEMS..pack.items {
         let item = pack.object(items, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
         let key = pack.object(items, "method_10221", "(Ljava/lang/Object;)Lnet/minecraft/class_2960;", [.Ref { id: item }])?
@@ -212,7 +239,8 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let shown = pack.text(pack.object(item, "method_7848", "()Lnet/minecraft/class_2561;", [])?, "getString")?
         let called = pack.text(item, "method_7876")?
         let most = pack.number(item, "method_7882", "()I", [])?
-        out.items.push(PackItem { name, key: called, shown, most })
+        let worn = pack.read_worn(item, sounds)?
+        out.items.push(PackItem { name, key: called, shown, most, worn })
     }
     pack.let_go()
     pack.content = move out

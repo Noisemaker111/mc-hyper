@@ -43,6 +43,55 @@ priv fn defence_of(item_id: i32) -> (i32, i32) {
     (points[at], toughness)
 }
 
+/// What a mod says of a piece of its armour.
+///
+/// @derived net/minecraft/world/item/ArmorItem
+@derive(Copy, Eq, Show)
+pub struct WornFacts {
+    slot: u64
+    defence: i32
+    toughness: f32
+    /// How much damage it takes before it breaks; 0 never does.
+    lasts: i32
+    /// The number of the sound of putting it on.
+    sound: i32
+}
+
+/// `n` as a number of `bits` bits, the nearest there is.
+///
+/// @derived none
+priv fn capped(n: i32, bits: u64) -> u64 { std.num.min(std.num.max(n, 0i32).to_i64().to_u64(), (1u64 << bits) - 1u64) }
+
+/// @derived none
+priv fn bits_of(w: u64, from: u64, bits: u64) -> i32 { ((w >> from) & ((1u64 << bits) - 1u64)).to_i64().to_i32() }
+
+/// All of it in one number, which a stack carries: from the lowest bit 3 of the slot plus one, 8 of defence, 8 of
+/// toughness in quarters, 20 of the sound, 24 of how long it lasts.
+///
+/// @derived none
+pub fn WornFacts.packed(w: WornFacts) -> u64 {
+    (w.slot + 1u64) | (capped(w.defence, 8u64) << 3u64) | (capped((w.toughness * 4.0f32).to_i32(), 8u64) << 11u64) | (capped(w.sound, 20u64) << 19u64) | (capped(w.lasts, 24u64) << 39u64)
+}
+
+/// @derived none
+priv fn worn_facts(st: ItemStack) -> Option<WornFacts> {
+    let w: u64 = st.data.worn
+    if w == 0u64 { return .None }
+    .Some(WornFacts { slot: (w & 7u64) - 1u64, defence: bits_of(w, 3u64, 8u64), toughness: bits_of(w, 11u64, 8u64).to_f32() / 4.0f32, sound: bits_of(w, 19u64, 20u64), lasts: bits_of(w, 39u64, 24u64) })
+}
+
+/// The worn slot a stack goes in, the game's or a mod's.
+///
+/// @derived net/minecraft/world/item/Equipable.getEquipmentSlot
+priv fn slot_of(st: ItemStack) -> Option<u64> { if worn_facts(st) is .Some(w) { .Some(w.slot) } else { armor_slot(st.item_id) } }
+
+/// @derived net/minecraft/world/item/ArmorItem.getDefense, getToughness
+priv fn defence_given(st: ItemStack) -> (i32, f32) {
+    if worn_facts(st) is .Some(w) { return (w.defence, w.toughness) }
+    let (points, tough) = defence_of(st.item_id)
+    (points, tough.to_f32())
+}
+
 /// The damage types armour does nothing against.
 ///
 /// @derived net/minecraft/world/damagesource/DamageSource.is
@@ -74,18 +123,18 @@ priv fn protection_of(piece: ItemStack, source: i32) -> i32 {
 pub fn armor_absorb(conn: ConnState, damage: f32, source: i32) -> f32 {
     if source == DAMAGE_TYPE_GENERIC_KILL || source == DAMAGE_TYPE_STARVE || source == DAMAGE_TYPE_OUT_OF_WORLD { return damage }
     let armor: i32 = 0
-    let toughness: i32 = 0
+    let toughness: f32 = 0.0f32
     let protection: i32 = 0
     for piece in conn.armor.view_of() {
         if piece.is_empty() { continue }
-        let (points, tough) = defence_of(piece.item_id)
+        let (points, tough) = defence_given(piece)
         armor += points
         toughness += tough
         protection += protection_of(piece, source)
     }
     let after: f32 = damage
     if !bypasses_armor(source) {
-        let cut: f32 = armor.to_f32() - damage / (2.0f32 + toughness.to_f32() / 4.0f32)
+        let cut: f32 = armor.to_f32() - damage / (2.0f32 + toughness / 4.0f32)
         let least: f32 = armor.to_f32() * 0.2f32
         if cut < least { cut = least }
         if cut > 20.0f32 { cut = 20.0f32 }
@@ -103,8 +152,8 @@ pub fn wear_armor(mut conn: ConnState, damage: f32, source: i32) {
     let r = JavaRandom.new(conn.entity_id * 31 + conn.inv_state_id)
     for i in 0u64..ARMOR_SLOTS {
         let piece: ItemStack = conn.armor[i]
-        let (defence, _) = defence_of(piece.item_id)
-        let max: i32 = max_damage(piece.item_id)
+        let (defence, _) = defence_given(piece)
+        let max: i32 = if worn_facts(piece) is .Some(w) { w.lasts } else { max_damage(piece.item_id) }
         if piece.is_empty() || defence == 0 || max == 0 { continue }
         let unbreaking: i32 = enchant_level(piece.data, ENCHANT_UNBREAKING)
         let lost: i32 = points
@@ -124,7 +173,7 @@ pub fn wear_armor(mut conn: ConnState, damage: f32, source: i32) {
 pub fn equip_held(mut conn: ConnState, books: BookStore) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
-    let .Some(slot) = armor_slot(conn.hotbar[at].item_id) else { return false }
+    let .Some(slot) = slot_of(conn.hotbar[at]) else { return false }
     let worn: ItemStack = conn.armor[slot]
     conn.armor[slot] = conn.hotbar[at]
     conn.hotbar[at] = worn
@@ -143,7 +192,7 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
         let worn: ItemStack = conn.armor[at]
         if pkt.mode == 0 {
             let held: ItemStack = conn.carried
-            if held.is_empty() || held.count == 1 && armor_slot(held.item_id) == .Some(at) {
+            if held.is_empty() || held.count == 1 && slot_of(held) == .Some(at) {
                 conn.armor[at] = held
                 conn.carried = worn
             }
@@ -153,7 +202,7 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
         } else if pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 {
             let key: u64 = pkt.button.to_u64()
             let other: ItemStack = conn.hotbar[key]
-            if other.is_empty() || other.count == 1 && armor_slot(other.item_id) == .Some(at) {
+            if other.is_empty() || other.count == 1 && slot_of(other) == .Some(at) {
                 conn.armor[at] = other
                 conn.hotbar[key] = worn
             }
@@ -164,7 +213,7 @@ pub fn armor_click(mut conn: ConnState, pkt: ClickContainerPacket) -> bool {
     let from: u64 = if pkt.slot >= 36i16 { pkt.slot.to_u64() - 36u64 } else { pkt.slot.to_u64() }
     let moving: ItemStack = conn.hotbar[from]
     if moving.is_empty() { return true }
-    if armor_slot(moving.item_id) is .Some(to) && conn.armor[to].is_empty() {
+    if slot_of(moving) is .Some(to) && conn.armor[to].is_empty() {
         conn.armor[to] = moving
         conn.hotbar[from] = ItemStack.empty()
         return true
@@ -205,4 +254,14 @@ pub fn damage_command(tokens: [str], mut slots: Vec<SessionSlot>) -> str {
     let died: bool = apply_damage_to_player(mut slots, target, amount.to_f32(), kind, 0, "died")
     if !died && slots[target].conn.health >= health { return "Target is invulnerable to the given damage type" }
     "Applied ${java_float(amount)} damage to ${slots[target].conn.username}"
+}
+
+test "a mod's armour is worn, protects and wears by what the mod says of it" {
+    let w = WornFacts { slot: 1u64, defence: 9i32, toughness: 2.5f32, lasts: 1800i32, sound: 1828i32 }
+    let piece = ItemStack { item_id: 5000i32, count: 1i32, data: ItemData { worn: w.packed() } }
+    assert worn_facts(piece) == .Some(w)
+    assert slot_of(piece) == .Some(1u64)
+    let (points, tough) = defence_given(piece)
+    assert points == 9i32 && tough == 2.5f32
+    assert worn_facts(ItemStack.empty()).is_none()
 }
