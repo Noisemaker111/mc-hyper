@@ -362,6 +362,12 @@ priv fn jit_compile_now(mut vm: Vm, cidx: u64, midx: u64) -> u64 needs { AotBrid
     AotBridgeC.jit_name(handle, std.bytes.of_str(vm.classes.view_of()[cidx].methods.view_of()[midx].full_key).view_of())
     vm.state.jit_methods.push(JitMethod { cid: cidx.to_u32(), midx, code: jit_code_copy(vm, cidx, midx), handle, max_locals, max_stack, sites: move sites, inlined: move inlined, generation: 0u32, deopts: 0u32, registers, from_image: false })
     let number = vm.state.jit_methods.len()
+    if AotBridgeC.jit_knob(3i32) != 0u32 {
+        let key = vm.classes.view_of()[cidx].methods.view_of()[midx].full_key.clone()
+        let seen = vm.classes.view_of()[cidx].methods.view_of()[midx].true_entries
+        let size = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.len()
+        AotBridgeC.trace_line(std.bytes.of_str("JC $seen $size $key").view_of())
+    }
     vm.classes[cidx].methods[midx].jit = number.to_u32()
     number
 }
@@ -386,7 +392,12 @@ priv fn jit_frame(mut vm: Vm, number: u64, base_local: u64) -> JitFrame needs { 
 /// The way in for a frame about to run the method's code, compiled once that is hot. `again` counts: the frame starts,
 /// or a loop in it came round to a call. A frame a call only returned to is not another run of its code.
 /// @derived JVMS §2.6 frames
-priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64, again: bool) -> JitFrame needs { AotBridgeC } {
+priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64, again: bool, first: bool) -> JitFrame needs { AotBridgeC } {
+    let mode = AotBridgeC.jit_knob(0i32)
+    let after = AotBridgeC.jit_knob(1i32)
+    if after != 0u32 { vm.state.jit_after = after }
+    if first { vm.classes[cidx].methods[midx].true_entries += 1u32 }
+    let again = if mode == 0u32 { true } else if mode == 1u32 { first } else { again }
     let calls = vm.classes.view_of()[cidx].methods.view_of()[midx].calls
     if calls < vm.state.jit_after {
         if again { vm.classes[cidx].methods[midx].calls = calls + 1u32 }

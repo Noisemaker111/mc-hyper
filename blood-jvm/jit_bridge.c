@@ -410,3 +410,12 @@ void (*jvm_jit_at_end)(void);
 void jvm_jit_profile_end(void) {
     if (jvm_jit_at_end) jvm_jit_at_end();
 }
+
+#include <stdio.h>
+/* TEMPORARY measuring knobs */
+uint32_t jvm_jit_knob(int32_t which) {
+    static int32_t v[4]; static int have;
+    if (!have) { const char *n[4] = {"KNOB_COUNT", "KNOB_AFTER", "KNOB_WAKE", "KNOB_LOG"};
+        for (int i = 0; i < 4; i++) { const char *e = getenv(n[i]); v[i] = e ? atoi(e) : 0; } have = 1; }
+    return (uint32_t)v[which & 3];
+}
