@@ -2,16 +2,17 @@
 /// static and instance initializers.
 namespace mixin
 
-/// Two mixins, or a mixin and its target, both compile a `lambda$name$0`. Give each mixin's its own names before any
-/// is merged.
+/// Two mixins, or a mixin and its target, both compile a `lambda$name$0`, and two enums a `$values`. Give each mixin's
+/// its own names before any is merged.
 /// @derived org/spongepowered/asm/mixin/transformer/MixinPreProcessorStandard.prepareMethod
 pub fn isolate_lambdas(mut bundle: ModWeaveBundle, mut seq: u64) {
     for m in 0u64..bundle.mixins.len() {
         seq += 1u64
         for i in 0u64..bundle.mixins.view_of()[m].class_file.methods.len() {
             let old = bundle.mixins.view_of()[m].class_file.methods.view_of()[i].name.clone()
-            if (bundle.mixins.view_of()[m].class_file.methods.view_of()[i].access_flags & ACC_SYNTHETIC) == 0u16 || !old.starts_with("lambda$$") { continue }
-            let fresh = "lambda$$m$seq$$${old[7u64..old.len()]}"
+            let of_enum = old == "$$values" && is_enum(bundle.mixins.view_of()[m].class_file)
+            if (bundle.mixins.view_of()[m].class_file.methods.view_of()[i].access_flags & ACC_SYNTHETIC) == 0u16 || !(old.starts_with("lambda$$") || of_enum) { continue }
+            let fresh = if of_enum { "values$$m$seq" } else { "lambda$$m$seq$$${old[7u64..old.len()]}" }
             for c in 1u64..bundle.mixins.view_of()[m].class_file.cp.len() {
                 let hit = bundle.mixins.view_of()[m].class_file.cp.view_of()[c] is .Utf8 { text, .. } && text == old
                 if hit { bundle.mixins[m].class_file.cp[c] = .Utf8 { text: fresh.clone(), raw_bytes: encode_mutf8(fresh) } }
@@ -43,17 +44,165 @@ priv fn is_plain_member(m: MethodInfo) -> bool {
     true
 }
 
+/// @derived JVMS §4.1 ACC_ENUM
+priv fn is_enum(cf: ClassFile) -> bool { (cf.access_flags & 0x4000u16) != 0u16 && cf.super_name == "java/lang/Enum" }
+
+/// The field an enum keeps the array `values()` copies in.
+/// @derived org/spongepowered/asm/util/Bytecode.isEnumValuesArray
+priv fn values_field(cf: ClassFile) -> Option<str> {
+    for f in cf.fields.view_of() {
+        if (f.access_flags & (ACC_STATIC | ACC_SYNTHETIC)) == (ACC_STATIC | ACC_SYNTHETIC) && f.descriptor == "[L${cf.this_name};" { return .Some(f.name.clone()) }
+    }
+    .None
+}
+
+/// @derived org/spongepowered/asm/util/Bytecode.isEnumConstant
+priv fn enum_constants(cf: ClassFile) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in cf.fields.view_of() { if (f.access_flags & 0x4000u16) != 0u16 && f.descriptor == "L${cf.this_name};" { out.push(f.name.clone()) } }
+    out
+}
+
+/// The whole number an instruction pushes.
+/// @derived org/spongepowered/asm/util/Bytecode.getConstant
+priv fn pushed_int(cf: ClassFile, bc: [u8], pc: u64) -> Option<i32> {
+    let op = bc[pc]
+    if op >= 0x02u8 && op <= 0x08u8 { return .Some(op.to_i32() - 3i32) }
+    if op == 0x10u8 { return .Some(bc[pc + 1u64].to_i8().to_i32()) }
+    if op == 0x11u8 { return .Some(read_be_i16(bc, pc + 1u64).to_i32()) }
+    if op != 0x12u8 && op != 0x13u8 { return .None }
+    let at: u64 = if op == 0x12u8 { bc[pc + 1u64].to_u64() } else { read_be_u16(bc, pc + 1u64).to_u64() }
+    if cf.cp.view_of()[at] is .Integer { value } { .Some(value) } else { .None }
+}
+
+/// @derived org/spongepowered/asm/util/Bytecode.loadIntConstant
+priv fn push_int(n: i32) -> Vec<u8> {
+    if n >= -1i32 && n <= 5i32 { return [(n + 3i32).to_u8()] }
+    if n >= -128i32 && n <= 127i32 { return [0x10u8, n.to_i8().to_u8()] }
+    let out: Vec<u8> = [0x11u8]
+    emit_u16(mut out, n.to_u16())
+    out
+}
+
+/// A mixin that is an enum itself adds its constants to its target's. They are numbered on from the ones there and made
+/// just before the target stores the array of its own, which they then join.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorEnum.EnumClinit.spliceEnumClinit
+priv fn extend_enum(mixin_cf: ClassFile, mut target_cf: ClassFile, mut stats: WeaveStats) fails { WeaveError } {
+    let to = target_cf.this_name.clone()
+    let array = "[L$to;"
+    let miss = "${mixin_cf.this_name}: the constants it adds to $to"
+    let names = enum_constants(mixin_cf)
+    let (.Some(own), .Some(theirs), .Some(si), .Some(ti)) = (values_field(mixin_cf), values_field(target_cf), find_method_index(mixin_cf, "<clinit>", "()V"), find_method_index(target_cf, "<clinit>", "()V")) else {
+        stats.missed.push(move miss)
+        return
+    }
+    let .Some(code) = mixin_cf.methods.view_of()[si].code else { return }
+    // A constant with a body is a class below the enum.
+    if (mixin_cf.access_flags & ACC_FINAL) == 0u16 { target_cf.access_flags = target_cf.access_flags & (0xffffu16 ^ ACC_FINAL) }
+    // The mixin's fields are merged already.
+    let shift = (enum_constants(target_cf).len() - names.len()).to_i64().to_i32()
+    let body = remap_code_attr(mixin_cf, mut target_cf, code, mixin_cf.this_name, to)?
+    let bc = body.bytecode.view_of()
+    let numbers: Vec<BytecodePatch> = []
+    let ordinal: Option<i32> = .None
+    let made: u64 = 0u64
+    let cut: Option<u64> = .None
+    let pc: u64 = 0u64
+    while pc < bc.len() {
+        let len = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op == 0xb3u8 {
+            let at = member_at(target_cf, read_be_u16(bc, pc + 1u64))?
+            if at.1 == own && at.2 == array {
+                cut = .Some(pc)
+                break
+            }
+            if ordinal is .Some(_) && names.contains(at.1) {
+                ordinal = .None
+                made += 1u64
+            }
+        } else if ordinal is .Some(n) {
+            if op == 0xb8u8 && member_at(target_cf, read_be_u16(bc, pc + 1u64))?.1 == "currentEnumOrdinal" { numbers.push(BytecodePatch { pc, replace_len: len, stub: push_int(n) }) }
+        } else if made < names.len() && pushed_int(target_cf, bc, pc) is .Some(n) {
+            ordinal = .Some(n + shift)
+            numbers.push(BytecodePatch { pc, replace_len: len, stub: push_int(n + shift) })
+        }
+        pc += len
+    }
+    let .Some(end) = cut else {
+        stats.missed.push(move miss)
+        return
+    }
+    if bc[end + 3u64] != 0xb1u8 { stats.missed.push("$miss, and its static code after them") }
+    let made_code = bc[0u64..end].to_vec()
+    made_code.push(0xb0u8) // areturn
+    let attrs: Vec<RawAttr> = []
+    for a in body.attrs.view_of() { if a.name == "StackMapTable" { attrs.push(RawAttr { name_index: a.name_index, name: a.name.clone(), data: a.data.slice(0u64, a.data.len()) }) } }
+    let handlers: Vec<ExceptionHandler> = []
+    for ex in body.exception_table.view_of() { if ex.handler_pc.to_u64() < end { handlers.push(ExceptionHandler { start_pc: ex.start_pc, end_pc: ex.end_pc, handler_pc: ex.handler_pc, catch_type: ex.catch_type }) } }
+    let name = initializer_name(target_cf, "enum")
+    let made_at = target_cf.methods.len()
+    add_synthesized_method(mut target_cf, ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC, name, "()$array", CodeAttr { max_stack: body.max_stack, max_locals: body.max_locals, bytecode: move made_code, exception_table: move handlers, attrs: move attrs })?
+    splice_method(mut target_cf, made_at, move numbers, mut stats)?
+    let joined = "blood_mixin$$joined_values"
+    if find_method_index(target_cf, joined, "($array$array)$array").is_none() { add_joined_values(mut target_cf, joined, array)? }
+    let make = try { cp_add_methodref(mut target_cf.cp, to, name, "()$array")? } catch { err => fail .Class { err } }
+    let join = try { cp_add_methodref(mut target_cf.cp, to, joined, "($array$array)$array")? } catch { err => fail .Class { err } }
+    let stub: Vec<u8> = [0xb8u8]
+    emit_u16(mut stub, make)
+    stub.push(0xb8u8)
+    emit_u16(mut stub, join)
+    let .Some(cur) = target_cf.methods.view_of()[ti].code else { return }
+    let store: Option<u64> = .None
+    pc = 0u64
+    while pc < cur.bytecode.len() {
+        if cur.bytecode.view_of()[pc] == 0xb3u8 {
+            let at = member_at(target_cf, read_be_u16(cur.bytecode.view_of(), pc + 1u64))?
+            if at.1 == theirs && at.2 == array { store = .Some(pc) }
+        }
+        pc += instr_len(cur.bytecode.view_of(), pc)?
+    }
+    let .Some(before) = store else {
+        stats.missed.push(move miss)
+        return
+    }
+    splice_method(mut target_cf, ti, [BytecodePatch { pc: before, replace_len: 0u64, stub: move stub }], mut stats)?
+    stats.unique_methods_copied += 1u64
+}
+
+/// `static T[] joined(T[] a, T[] b)`: both, one after the other.
+/// @derived org/spongepowered/asm/mixin/transformer/MixinHooks.concatEnumValues
+priv fn add_joined_values(mut cf: ClassFile, name: str, array: str) fails { WeaveError } {
+    let copy = try { cp_add_methodref(mut cf.cp, "java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;")? } catch { err => fail .Class { err } }
+    let kind = try { cp_add_class(mut cf.cp, array)? } catch { err => fail .Class { err } }
+    let fill = try { cp_add_methodref(mut cf.cp, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")? } catch { err => fail .Class { err } }
+    // aload_0, aload_0.length + aload_1.length
+    let code: Vec<u8> = [0x2au8, 0x2au8, 0xbeu8, 0x2bu8, 0xbeu8, 0x60u8, 0xb8u8]
+    emit_u16(mut code, copy)
+    code.push(0xc0u8)
+    emit_u16(mut code, kind)
+    // astore_2; aload_1, 0, aload_2, aload_0.length, aload_1.length
+    for b in [0x4du8, 0x2bu8, 0x03u8, 0x2cu8, 0x2au8, 0xbeu8, 0x2bu8, 0xbeu8, 0xb8u8] { code.push(b) }
+    emit_u16(mut code, fill)
+    code.push(0x2cu8)
+    code.push(0xb0u8)
+    add_synthesized_method(mut cf, ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC, name, "($array$array)$array", CodeAttr { max_stack: 5u16, max_locals: 3u16, bytecode: move code, exception_table: [], attrs: [] })?
+}
+
 /// @derived org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard.applyMixin
 pub fn merge_members(mixin_cf: ClassFile, spec: MixinClassSpec, mut target_cf: ClassFile, mut stats: WeaveStats) fails { WeaveError } {
     let from = mixin_cf.this_name.clone()
     let to = target_cf.this_name.clone()
     // An accessor interface is implemented by its target, which inherits its other members.
     if spec.is_interface && (target_cf.access_flags & ACC_INTERFACE) == 0u16 { return }
+    // The target keeps its own `values()`, `valueOf` and the array behind them.
+    let adds_constants = is_enum(mixin_cf) && is_enum(target_cf)
+    let own_values: str = if adds_constants { values_field(mixin_cf) ?? "" } else { "" }
     for f in mixin_cf.fields.view_of() {
         let shadowed = false
         for sf in spec.shadow_fields.view_of() { if sf.name == f.name { shadowed = true } }
         let desc = remap_descriptor(f.descriptor, from, to)
-        if shadowed || find_field_index(target_cf, f.name, desc) is .Some(_) { continue }
+        if shadowed || (adds_constants && f.name == own_values) || find_field_index(target_cf, f.name, desc) is .Some(_) { continue }
         let nidx = try { cp_add_utf8(mut target_cf.cp, f.name)? } catch { err => fail .Class { err } }
         let didx = try { cp_add_utf8(mut target_cf.cp, desc)? } catch { err => fail .Class { err } }
         // Its initializer runs from a merged method, which may not write a final field.
@@ -70,6 +219,7 @@ pub fn merge_members(mixin_cf: ClassFile, spec: MixinClassSpec, mut target_cf: C
     }
     for m in mixin_cf.methods.view_of() {
         if m.name == "<init>" || m.name == "<clinit>" { continue }
+        if adds_constants && (m.name == "values" && m.descriptor == "()[L$from;" || m.name == "valueOf" && m.descriptor == "(Ljava/lang/String;)L$from;") { continue }
         // A handler is merged under a name of its own; one the mixin also calls itself is needed under both.
         let is_shadow = for sm in spec.shadow_methods.view_of() { if sm.name == m.name && sm.descriptor == m.descriptor { break true } } else { false }
         if !is_plain_member(m) && (is_shadow || !calls_own(mixin_cf, m.name, m.descriptor)) { continue }
@@ -88,7 +238,7 @@ pub fn merge_members(mixin_cf: ClassFile, spec: MixinClassSpec, mut target_cf: C
         stats.unique_methods_copied += 1u64
     }
     if spec.is_interface { return }
-    merge_static_init(mixin_cf, mut target_cf, mut stats)?
+    if adds_constants { extend_enum(mixin_cf, mut target_cf, mut stats)? } else { merge_static_init(mixin_cf, mut target_cf, mut stats)? }
     merge_instance_init(mixin_cf, mut target_cf, mut stats)?
 }
 
