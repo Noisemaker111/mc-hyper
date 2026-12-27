@@ -29,7 +29,7 @@ public final class Stubs {
         write(out, "org.bukkit.craftbukkit.block.data.CraftBlockData", "DataBase", "Integer state", "state", "BlockData", null);
         write(out, "org.bukkit.craftbukkit.CraftChunk", "ChunkBase", "mchyper.WorldBase world, int x, int z", "world, x, z", "Chunk", null);
         write(out, "org.bukkit.craftbukkit.CraftWorldBorder", "BorderBase", "org.bukkit.World world", "world", "WorldBorder", null);
-        write(out, "HostPlayer", "org.bukkit.craftbukkit.entity.CraftHumanEntity", "String name, java.util.UUID id, Integer entity",
+        write(out, "org.bukkit.craftbukkit.entity.CraftPlayer", "org.bukkit.craftbukkit.entity.CraftHumanEntity", "String name, java.util.UUID id, Integer entity",
                 "name, id, entity", "Player", null);
         write(out, "HostArrow", "ArrowBase", "org.bukkit.entity.Player shooter, org.bukkit.Location at", "shooter, at", "Arrow", null);
         write(out, "HostConsole", "ConsoleBase", "", "", "ConsoleCommandSender", null);
@@ -139,6 +139,8 @@ public final class Stubs {
                     public org.bukkit.craftbukkit.CraftWorld getCraftWorld() { return (org.bukkit.craftbukkit.CraftWorld) getWorld(); }
                     public net.minecraft.core.BlockPos getPosition() { return new net.minecraft.core.BlockPos(getX(), getY(), getZ()); }
                     """;
+            // Plugins send packets through the handle's connection.
+            case "org.bukkit.craftbukkit.entity.CraftPlayer" -> "    public net.minecraft.server.level.ServerPlayer getHandle() { return mchyper.HostPlayer.of(this); }\n";
             case "org.bukkit.craftbukkit.CraftServer" -> "    public org.bukkit.command.SimpleCommandMap commandMap;\n";
             default -> "";
         };
