@@ -20,7 +20,7 @@ public final class HyperUpdates {
             NeighborUpdater.executeShapeUpdate(u.level, side, by, at, from, flags, left);
             more = !u.addedThisLayer.isEmpty();
         } finally { if (!more) end(u); }
-        if (more) u.runUpdates();
+        if (more) u.mchyper$open$runUpdates();
         return true;
     }
 
@@ -41,7 +41,7 @@ public final class HyperUpdates {
                 }
             }
         } finally { if (!more) end(u); }
-        if (more) u.runUpdates();
+        if (more) u.mchyper$open$runUpdates();
         return true;
     }
 

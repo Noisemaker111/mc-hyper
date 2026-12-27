@@ -55,6 +55,20 @@ public class WovenCheck extends ClassLoader {
     }
   }
 
+  /** A method of the game's whose access a patch changed, or null. */
+  static String changed(String name, java.lang.reflect.Method[] has) throws IOException {
+    int kept = Opcodes.ACC_PUBLIC | Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL | Opcodes.ACC_ABSTRACT;
+    Map<String, Integer> was = new HashMap<>();
+    new ClassReader(bytes(name)).accept(new ClassVisitor(Opcodes.ASM9) {
+      @Override public MethodVisitor visitMethod(int access, String n, String d, String s, String[] e) { was.put(n + d, access & kept); return null; }
+    }, ClassReader.SKIP_CODE);
+    for (java.lang.reflect.Method m : has) {
+      Integer w = was.get(m.getName() + Type.getMethodDescriptor(m));
+      if (w != null && w != (m.getModifiers() & kept)) return m.getName();
+    }
+    return null;
+  }
+
   public static void main(String[] a) throws Exception {
     WovenCheck l = new WovenCheck();
     int fine = 0, bad = 0, gone = 0;
@@ -63,7 +77,10 @@ public class WovenCheck extends ClassLoader {
       for (JarEntry e : Collections.list(j.entries())) if (e.getName().startsWith("net/minecraft/") && e.getName().endsWith(".class")) all.add(e.getName().replace('/', '.').substring(0, e.getName().length() - 6));
     }
     for (String n : all) try {
-      Class.forName(n, false, l).getDeclaredMethods(); // links it, which verifies it, and runs none of it
+      Class<?> now = Class.forName(n, false, l);
+      java.lang.reflect.Method[] has = now.getDeclaredMethods(); // links it, which verifies it, and runs none of it
+      String changed = changed(n.replace('.', '/'), has);
+      if (changed != null) throw new IncompatibleClassChangeError(changed + " has another access than the game gave it, so mods that override it or name one alike break: Hooks.door");
       fine++;
     } catch (VerifyError | ClassFormatError | IncompatibleClassChangeError e) {
       bad++;

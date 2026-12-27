@@ -37,10 +37,7 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
             ClassNode c = new ClassNode();
             new ClassReader(in).accept(c, ClassReader.EXPAND_FRAMES); // what its exit expects is read below
             MethodNode m = Hooks.method(c, "getSpread", SPREAD);
-            Set<String> asked = new HashSet<String>(Arrays.asList("canHoldFluid", "canPassThrough"));
-            for (MethodNode o : c.methods) if (asked.contains(o.name)) o.access = o.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
-            for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) // a call to a private method that is one no more
-                if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).owner.equals(FLOWING) && asked.contains(((MethodInsnNode) i).name)) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
+            for (MethodNode o : new ArrayList<MethodNode>(c.methods)) if (o.name.equals("canHoldFluid") || o.name.equals("canPassThrough")) Hooks.door(c, o);
             // what a sampled answer is compared with is the game's own, without what mods do to it on the way out: they do that to ours
             byte[] jar = Hooks.original(loader, name);
             c.methods.add(AroundPatch.copy(jar == null ? m : Hooks.method(Hooks.node(jar), "getSpread", SPREAD), "mchyper$spread"));
