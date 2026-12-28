@@ -1,11 +1,11 @@
 // The whole of ATM10 on the Blood server: every mod the pack's host installs, in one server, from nothing. Builds the
 // server, starts it, says where the time and memory went, and once it has started joins it with a protocol bot.
-// Exit 0 only when the bot joined the whole pack. x86-64 Linux or Windows.
+// Exit 0 only when the bot joined the whole pack, flew through it, and was on disk after the server stopped. x86-64 Linux or Windows.
 //   bun tools/atm10.ts [minutes]      how long it may take to answer (default 40)
 //   bun tools/atm10.ts --memory       under heaptrack until it holds 9 GiB, then which code holds them
 // This is its builder's check, not a score: nothing here is locked, and no real client or Java runs.
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { CACHE, freePorts, installed, packs, serverFolder } from "../door-two/pack.ts";
@@ -111,13 +111,17 @@ if (up) {
 }
 if (MEMORY && !ended) process.kill(pid()!, "SIGTERM");
 else child.kill("SIGTERM");
-for (let i = 0; i < (MEMORY ? 900 : 120) && !ended; i++) await Bun.sleep(1000);
+for (let i = 0; i < 900 && !ended; i++) await Bun.sleep(1000);
 if (!ended) child.kill("SIGKILL");
 say(`stopped: ${ended ?? "by force"}`);
+// What a stopped server has to leave behind: the land it showed and the player who was in it.
+const files = (d: string) => { try { return readdirSync(join(dir, "world", d)).filter((f) => statSync(join(dir, "world", d, f)).size > 0).length; } catch { return 0; } };
+const regions = files("region"), players = files("playerdata");
+say(`saved: ${regions} region files, ${players} players`);
 if (MEMORY) {
   const file = readdirSync(work).find((f) => f.startsWith("heap."))!;
   const r = spawnSync("heaptrack_print", ["-f", join(work, file), "-a", "0", "-T", "0", "-l", "0", "-p", "1", "-n", "40", "-s", "4"], { encoding: "utf8", maxBuffer: 1 << 28 });
   say(`who holds the memory at its peak:\n${r.stdout}${r.stderr}`);
   process.exit(0);
 }
-process.exit(joined ? 0 : 1);
+process.exit(joined && ended === "status 0" && regions > 0 && players > 0 ? 0 : 1);
