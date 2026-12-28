@@ -1,0 +1,49 @@
+namespace mc_proto
+
+/// A boat is placed at the point under the crosshair, with enough room for
+/// the whole hull. A miss leaves the hand free to use the other item.
+/// @derived net/minecraft/world/item/BoatItem.use
+fn use_boat(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) -> Option<str> {
+    let held = held_stack(slots[si].conn)
+    if held.is_empty() { return .None }
+    let name = item_name_1211(held.item_id)
+    if !is_boat(name) { return .None }
+    let chest = name.ends_with("_chest_boat") || name.ends_with("_chest_raft")
+    let suffix = if chest { 11u64 } else { 5u64 }
+    if name.len() <= suffix { return .None }
+    let wood = name[0u64..name.len() - suffix].clone()
+    if !BOAT_WOODS.split(" ").contains(wood) { return .None }
+    let .Some(hit) = looked_at(slots[si].conn, host, true) else { return .Some(CLICK_PASS) }
+    let dim = slots[si].conn.dimension
+    if dim != DIM_OVERWORLD { return .None }
+    let .Some(kind) = mc_tick.parse_mob_kind(if chest { "chest_boat" } else { "boat" }) else { return .None }
+    let hull = room_of(lifeless_body(dim, mc_tick.mob_kind_entity_type(kind), hit.at))
+    let eyes = [slots[si].conn.x, slots[si].conn.y + (if slots[si].conn.sneaking { 1.27 } else { 1.62 }), slots[si].conn.z]
+    let blocked = false
+    for i in 0u64..slots.len() {
+        if pushable_player(slots.view_of(), i, dim).is_none() { continue }
+        let body = player_box(slots[i].conn)
+        if i != si && holds_point(body, eyes) { return .Some(CLICK_PASS) }
+        if overlaps(hull, body) { blocked = true }
+    }
+    for i in 0u64..host.mobs.len() {
+        let .Some(other) = mob_body(host, i) else { continue }
+        let body = room_of(other)
+        let vessel = is_boat(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[i]))
+        if (other.living || vessel) && holds_point(body, eyes) { return .Some(CLICK_PASS) }
+        if overlaps(hull, body) && (vessel || mc_world.kind_is(other.kind, mc_world.KIND_PUSHED)) { blocked = true }
+    }
+    if blocked || !solids_in(host, dim, shrunk(hull)).is_empty() { return .Some(CLICK_FAIL) }
+    let eid = host.put_mob(kind, hit.at[0], hit.at[1], hit.at[2], 3)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return .Some(CLICK_FAIL) }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.yaw[mi] = slots[si].conn.yaw
+    set_mob_tag(mut host, mi, "Type", anvil.NbtTag.String { v: wood })
+    let tags = mob_tags(host, mi)
+    let look = look_from_tags(kind, tags, mut host.books)
+    host.mech.looks.insert(eid, move look)
+    host.entities_dirty = true
+    spend_held(mut slots[si].conn, host.books)
+    used(mut slots[si].conn, held)
+    .Some(CLICK_CONSUME)
+}
