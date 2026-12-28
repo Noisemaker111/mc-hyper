@@ -80,20 +80,6 @@ fn shelf_accepts(host: WorldHost, at: u64, slot: u64, book: ItemStack) -> bool {
     book.count == 1 && host.block_entities.entries[at].slots[slot].is_empty() && shelf_book(host.loot, book)
 }
 
-/// A hopper, dropper or crafter offers one item at a time.
-fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, side: bool) -> bool {
-    if host.block_entities.entries[at].kind != .Bookshelf { return try_insert_one_into_be(mut host.block_entities, at, stack, side) }
-    let one = stack
-    one.count = 1
-    for n in 0u64..6u64 {
-        if !shelf_accepts(host, at, n, one) { continue }
-        host.block_entities.entries[at].slots[n] = one
-        shelf_changed(mut host, at, n)
-        return true
-    }
-    false
-}
-
 test "books in the six recesses keep their position and the last comparator signal" {
     let host = WorldHost.generate(0, 42u64)
     let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
@@ -101,16 +87,16 @@ test "books in the six recesses keep their position and the last comparator sign
     let _ = try host.set_block(pos, state)
     let at = host.block_entities.ensure_at(pos, .Bookshelf)
     assert analog_signal(host, pos, state) == 0
-    assert !insert_at_block(mut host, at, stack_named("stick", 1), false)
+    assert !insert_at_block(mut host, at, stack_named("stick", 1), UP)
     for i in 0u64..6u64 {
         let x = [0.8f32, 0.5f32, 0.2f32][i % 3u64]
         let y = if i < 3u64 { 0.5f32 } else { 0.25f32 }
         assert shelf_slot(state, NORTH, (x, y, 0.0f32)) == .Some(i)
-        assert insert_at_block(mut host, at, stack_named("book", 12), false)
+        assert insert_at_block(mut host, at, stack_named("book", 12), UP)
         assert host.block_entities.entries[at].slots[i].count == 1
         assert analog_signal(host, pos, state) == i.to_i32() + 1
     }
-    assert !insert_at_block(mut host, at, stack_named("book", 1), true)
+    assert !insert_at_block(mut host, at, stack_named("book", 1), NORTH)
     let player = empty_session_slot()
     for i in 0u64..player.conn.hotbar.len() { player.conn.hotbar[i] = ItemStack.empty() }
     let full = get_block_or_air(host, pos)
