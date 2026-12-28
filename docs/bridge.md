@@ -20,10 +20,11 @@ The library is Blood ([`blood-dropin/`](../blood-dropin/README.md)); the Java si
 `bridge/TerrainGraph` turns a world's density functions into flat tables once, on its first chunk; `terrain.blood` runs them. Before use every node is computed at 512 points on both sides and every bit must agree.
 
 - **Program:** 8 ints an instruction (operation, target register, three operands, constant, two extras). Registers are columns of doubles, one per point of the batch. A region is one run of instructions for one set of points: flat caches, cell corners, block density, each vein function, the aquifer barrier, and each side of a range choice.
-- **`density`:** the corner values of the chunk, then the density of every block in the order the game's loop visits them. Where the corners alone settle a cell it is only marked: 1 no solid block, 2 all solid.
+- **`density`:** the corner values of the chunk, then the density of every block in the order the game's loop visits them. Where the corners alone settle a cell it is only marked: 1 no solid block, 2 all solid. One more region gives the most the density can be at each corner; corners below 0 there are left out unless a cell needs them. `have` says of each corner what is known, and carries the edge of a chunk to the chunks beside it.
 - **`wants`:** marks the aquifer grid cells whose fluid level a block can ask for. Java then calls the game's own `getAquiferStatus` for each, so the level is the game's.
 - **`surface`:** preliminary surface heights for a batch of columns. Java puts them in the chunk's own cache before it asks for the fluid levels.
 - **`blocks`:** one byte per block: 0 air, 1 the generator's default block, 2 to 7 ore vein blocks, from 8 a fluid state; bit 7 is the fluid update flag.
+- **`sections`:** those bytes as the game's sections: 4 bits a block, the kinds in the order the loop meets them with their first block and number, the highest block of each column for both height maps, and the blocks that ask for a fluid update. A section with more than 15 kinds beside air leaves the chunk to the game's loop.
 
 ## Snapshot rule
 
