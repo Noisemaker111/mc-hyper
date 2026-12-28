@@ -1,0 +1,131 @@
+/// The rules a hopper, dropper and crafter use to transfer a stack through a face.
+namespace mc_proto
+
+/// @derived net/minecraft/world/Container.getMaxStackSize
+fn container_limit(kind: BlockEntityKind) -> i32 { if kind == .Bookshelf { 1 } else { 99 } }
+
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.isSlotDisabled
+fn crafter_disabled(be: LiveBlockEntity, slot: u64) -> bool {
+    be.named.get_view("disabled_slots") is .Some(.IntArray { items }) && items.contains(slot.to_i32())
+}
+
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.smallerStackExist
+priv fn crafter_takes(be: LiveBlockEntity, slot: u64) -> bool {
+    if crafter_disabled(be, slot) { return false }
+    let old = be.slots[slot]
+    if old.is_empty() { return true }
+    if old.count >= old.limit() { return false }
+    for i in (slot + 1u64)..be.slots.len() {
+        if crafter_disabled(be, i) { continue }
+        let other = be.slots[i]
+        if other.is_empty() || other.count < old.count && same_item(old, other) { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/item/alchemy/PotionBrewing.isIngredient
+priv fn brewing_ingredient(id: i32) -> bool {
+    for n in POTION_MIX_WITH { if n.to_i32() == id { return true } }
+    for n in CONTAINER_MIX_WITH { if n.to_i32() == id { return true } }
+    false
+}
+
+/// The container checks the item even when it isn't being moved through a face.
+/// @derived net/minecraft/world/Container.canPlaceItem
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.canPlaceItem
+/// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.canPlaceItem
+fn container_takes(host: WorldHost, at: u64, slot: u64, one: ItemStack) -> bool {
+    let be = host.block_entities.entries[at]
+    if be.removed || slot >= be.slots.len() || one.is_empty() { return false }
+    match be.kind {
+        .Furnace | .BlastFurnace | .Smoker => slot == 0u64 || slot == 1u64 && (furnace_fuel_burn_ticks(one.item_id) > 0i16 || one.item_id == ITEM_BUCKET && be.slots[1].item_id != ITEM_BUCKET),
+        .BrewingStand => {
+            if slot == 3u64 { return brewing_ingredient(one.item_id) }
+            if slot == 4u64 { return one.item_id == ITEM_BLAZE_POWDER }
+            be.slots[slot].is_empty() && (is_potion_bottle(one.item_id) || one.item_id == ITEM_GLASS_BOTTLE)
+        },
+        .Crafter => crafter_takes(be, slot),
+        .Bookshelf => shelf_accepts(host, at, slot, one),
+        _ => be.kind.holds_stacks() && be.kind != .Lectern,
+    }
+}
+
+/// Only WorldlyContainer exposes a different list for each face.
+/// @derived net/minecraft/world/WorldlyContainer.getSlotsForFace
+fn face_slots(be: LiveBlockEntity, face: u64) -> Option<Vec<u64>> {
+    match be.kind {
+        .Furnace | .BlastFurnace | .Smoker => .Some(if face == UP { [0u64] } else if face == DOWN { [2u64, 1u64] } else { [1u64] }),
+        .BrewingStand => .Some(if face == UP { [3u64] } else if face == DOWN { [0u64, 1u64, 2u64, 3u64] } else { [0u64, 1u64, 2u64, 4u64] }),
+        .ShulkerBox => .Some(all_slots(be)),
+        _ => .None,
+    }
+}
+
+priv fn all_slots(be: LiveBlockEntity) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(be.slots.len())
+    for n in 0u64..be.slots.len() { out.push(n) }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.canPlaceItemThroughFace
+fn through_face(host: WorldHost, at: u64, slot: u64, one: ItemStack) -> bool {
+    if host.block_entities.entries[at].kind == .ShulkerBox { return !item_name_1211(one.item_id).ends_with("shulker_box") }
+    container_takes(host, at, slot, one)
+}
+
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.canTakeItemThroughFace
+/// @derived net/minecraft/world/level/block/entity/BrewingStandBlockEntity.canTakeItemThroughFace
+fn out_of_face(kind: BlockEntityKind, slot: u64, item: i32, face: u64) -> bool {
+    match kind {
+        .Furnace | .BlastFurnace | .Smoker => face != DOWN || slot != 1u64 || item == ITEM_BUCKET || item == ITEM_WATER_BUCKET,
+        .BrewingStand => slot != 3u64 || item == ITEM_GLASS_BOTTLE,
+        _ => true,
+    }
+}
+
+/// Walk in face order, including an earlier empty slot before a later partial stack.
+/// @derived net/minecraft/world/level/block/entity/HopperBlockEntity.addItem
+fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, face: u64) -> bool {
+    if stack.is_empty() || at >= host.block_entities.entries.len() || host.block_entities.entries[at].removed { return false }
+    let kind = host.block_entities.entries[at].kind
+    let one = stack
+    one.count = 1
+    let order = face_slots(host.block_entities.entries[at], face) ?? all_slots(host.block_entities.entries[at])
+    for n in order.view_of() {
+        if !through_face(host, at, n, one) { continue }
+        let old = host.block_entities.entries[at].slots[n]
+        if !old.is_empty() && (!same_item(old, one) || old.count >= std.num.min(old.limit(), container_limit(kind))) { continue }
+        one.count = if old.is_empty() { 1 } else { old.count + 1 }
+        host.block_entities.entries[at].slots[n] = one
+        host.block_entities.entries[at].dirty_save = true
+        if kind == .Bookshelf { shelf_changed(mut host, at, n) }
+        return true
+    }
+    false
+}
+
+test "transfers follow the furnace and brewer faces and spread across enabled crafter slots" {
+    let host = WorldHost.generate(0, 42u64)
+    let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let oven = host.block_entities.ensure_at(pos, .Furnace)
+    assert !insert_at_block(mut host, oven, stack_named("stone", 1), NORTH)
+    assert insert_at_block(mut host, oven, stack_named("coal", 1), NORTH)
+    assert host.block_entities.entries[oven].slots[1].item_id == (item_id_1211("coal") ?? 0)
+    assert !out_of_face(.Furnace, 1u64, stack_named("coal", 1).item_id, DOWN)
+    assert out_of_face(.Furnace, 1u64, ITEM_BUCKET, DOWN)
+    let stand = host.block_entities.ensure_at(step(pos, NORTH), .BrewingStand)
+    assert container_takes(host, stand, 3u64, stack_named("stone", 1))
+    assert !insert_at_block(mut host, stand, stack_named("diamond", 1), UP)
+    assert insert_at_block(mut host, stand, stack_named("blaze_powder", 1), UP)
+    assert insert_at_block(mut host, stand, stack_named("blaze_powder", 1), WEST)
+    assert host.block_entities.entries[stand].slots[3].count == 1 && host.block_entities.entries[stand].slots[4].count == 1
+    let box = host.block_entities.ensure_at(step(pos, EAST), .ShulkerBox)
+    assert !insert_at_block(mut host, box, stack_named("lime_shulker_box", 1), UP)
+    let at = host.block_entities.ensure_at(step(pos, SOUTH), .Crafter)
+    host.block_entities.entries[at].named.set("disabled_slots", anvil.NbtTag.IntArray { items: [0, 2] })
+    assert insert_at_block(mut host, at, stack_named("stick", 4), UP)
+    assert insert_at_block(mut host, at, stack_named("stick", 3), UP)
+    assert host.block_entities.entries[at].slots[1].count == 1 && host.block_entities.entries[at].slots[3].count == 1
+    assert crafter_signal(host, step(pos, SOUTH)) == 4
+    host.release()
+}
