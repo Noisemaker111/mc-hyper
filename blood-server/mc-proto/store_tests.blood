@@ -1,0 +1,27 @@
+namespace mc_proto
+
+test "chained result consumers bind before as and read storage again after the command" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "builder"
+        let cfg = ServerConfig.default()
+        for line in ["scoreboard objectives add output dummy",
+                     "execute store result storage demo:box amount int 4 run data merge storage demo:box {kept:7}",
+                     "execute store success storage demo:box worked byte 1 store result score @s output as @a run data get storage demo:box kept"] {
+            let (reply, _) = execute_admin_command(.Some(0u64), line, cfg, mut slots, mut host)
+            assert !is_refused(reply)
+        }
+        let .Some(saved) = host.storage.read(host.world_dir, "demo:box") else { assert false; return }
+        assert pd_int(saved, "kept") == .Some(7i64)
+        assert pd_int(saved, "amount") == .Some(4i64)
+        assert pd_int(saved, "worked") == .Some(1i64)
+        let .Some(index) = host.scores.score_at("builder", "output") else { assert false; return }
+        assert host.scores.scores[index].value == 7
+        let _ = execute_admin_command(.Some(0u64), "execute store success score @s output run data get storage demo:box missing", cfg, mut slots, mut host)
+        assert host.scores.scores[index].value == 0
+        host.release()
+    }
+}

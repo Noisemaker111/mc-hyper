@@ -1,0 +1,96 @@
+/// Result consumers attached to a command source by execute store.
+/// Bind the target before running the command, then read its current data after it finishes.
+namespace mc_proto
+
+enum StoreTarget {
+    Score { names: Vec<str>, objective: str }
+    Entity { picked: Picked }
+    Block { dim: u8, pos: mc_world.BlockPos }
+    Storage { name: str }
+}
+
+struct CommandStore {
+    success: bool
+    target: StoreTarget
+    path: Vec<PathStep> = []
+    scale: f64 = 1.0
+    kind: str = "int"
+}
+
+/// @derived net/minecraft/server/commands/ExecuteCommand.wrapStores
+fn store_target(one: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<CommandStore, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let success = words[0] == "success"
+    if words[1] == "score" {
+        let names = match score_holders(words[2], one, slots, host) { .Ok(n) => n, .Err(why) => return .Err(why) }
+        if host.scores.objective_at(words[3]).is_none() { return .Err(refused("arguments.objective.notFound", [words[3].clone()])) }
+        return .Ok(CommandStore { success, target: .Score { names, objective: words[3].clone() } })
+    }
+    let at = words.len() - 3u64
+    let .Some(path) = read_path(words[at]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
+    let kind = words[at + 1u64]
+    if !"byte short int long float double".split(" ").contains(kind) { return .Err(refused("command.unknown.argument", [])) }
+    let scale = std.num.parse_f64(words[at + 2u64]) catch { _ => return .Err(refused("parsing.double.expected", [])) }
+    let (_, named, _, entity) = match data_source(one, words[1u64..at], slots, mut host) { .Ok(d) => d, .Err(why) => return .Err(why) }
+    let target: StoreTarget = if entity is .Some(p) { .Entity { picked: p.clone() } }
+    else if words[1] == "block" {
+        let .Some(pos) = block_argument(words[2u64..5u64], one) else { return .Err(refused("argument.pos.missing.int", [])) }
+        .Block { dim: one.dim, pos }
+    } else { .Storage { name: named[0].clone() } }
+    .Ok(CommandStore { success, target, path, kind: kind.clone(), scale })
+}
+
+/// Java converts to an int before narrowing to a byte or short.
+/// @derived net/minecraft/server/commands/ExecuteCommand.wrapStores
+@overflow(wrap)
+priv fn scaled_tag(kind: str, value: f64) -> anvil.NbtTag {
+    if kind == "float" { return .Float { v: value.to_f32() } }
+    if kind == "double" { return .Double { v: value } }
+    if kind == "long" {
+        let n: i64 = if value >= 9223372036854775808.0 { std.i64.MAX } else if value <= -9223372036854775808.0 { std.i64.MIN } else { value.to_i64() }
+        return .Long { v: n }
+    }
+    let n = std.num.clamp(value, -2147483648.0, 2147483647.0).to_i64().to_i32()
+    if kind == "byte" { return .Byte { v: n.to_i8() } }
+    if kind == "short" { return .Short { v: n.to_i16() } }
+    .Int { v: n }
+}
+
+/// @derived net/minecraft/server/commands/ExecuteCommand.storeData
+/// @derived net/minecraft/server/commands/ExecuteCommand.storeValue
+fn store_outcome(one: Asker, ok: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let .Some(result) = host.command_value else { return }
+    for dest in one.stores.view_of() {
+        let n = if dest.success { if ok { 1 } else { 0 } } else { result }
+        let data = match dest.target {
+            .Score { names, objective } => {
+                let packets: Vec<ScorePacket> = []
+                for name in names.view_of() { host.scores.put(name, objective, n, mut packets) }
+                for p in packets.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+                continue
+            },
+            .Entity { picked } => {
+                let p = picked.clone()
+                if p.player_slot().is_some() { continue }
+                if host.mobs.find_index_by_id(p.id) is .Some(i) {
+                    let now = host.mobs.mobs.view_of()
+                    p.x = now.x[i]
+                    p.z = now.z[i]
+                }
+                entity_data(p, slots, mut host)
+            },
+            .Block { dim, pos } => tile_data(dim, pos, mut host),
+            .Storage { name } => host.storage.read(host.world_dir, name),
+        }
+        let .Some(current) = data else { continue }
+        let updated = current.clone()
+        let edit = DataEdit { op: "set", steps: dest.path.clone(), values: [scaled_tag(dest.kind, n.to_f64() * dest.scale)] }
+        // A refused edit in a result consumer does not change the command's own reply.
+        if apply_data_change(edit, mut updated) is .Err(_) { continue }
+        match dest.target {
+            .Entity { picked } => { let _ = edit_entity(picked, current, move updated, mut slots, mut host) },
+            .Block { dim, pos } => { let _ = write_block_data(dim, pos, updated, mut host) },
+            .Storage { name } => { let _ = host.storage.put(name, move updated) },
+            .Score { .. } => (),
+        }
+    }
+}
