@@ -47,10 +47,30 @@ pub fn award_player_xp(mut conn: ConnState, amount: i32) {
 /// @derived net/minecraft/server/level/ServerPlayer.doTick
 pub fn step_xp(mut slots: Vec<SessionSlot>) {
     for i in 0u64..slots.len() {
-        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !slots[i].conn.xp_untold || !slots[i].conn.acts { continue }
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        if slots[i].conn.score != slots[i].conn.score_told { tell_score(mut slots, i) }
+        if !slots[i].conn.xp_untold || !slots[i].conn.acts { continue }
         slots[i].conn.xp_untold = false
         tell_xp(mut slots[i].conn)
     }
+}
+
+/// The place of the score among what clients are told of a player's body.
+///
+/// @derived net/minecraft/world/entity/player/Player.DATA_SCORE_ID
+priv const LOOK_SCORE: u8 = 16
+
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn tell_score(mut slots: Vec<SessionSlot>, si: u64) {
+    let score: i32 = slots[si].conn.score
+    slots[si].conn.score_told = score
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, slots[si].conn.entity_id)
+    out.push_byte(LOOK_SCORE)
+    write_varint(mut out, 1)
+    write_varint(mut out, score)
+    out.push_byte(255u8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundSetExperiencePacket.write
