@@ -410,9 +410,19 @@ pub fn weather_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: Wor
         "thunder" => WeatherKind.Thunder,
         _ => return unknown_command(std.text.join(tokens.to_vec(), " ")),
     }
+    let duration = if tokens.len() >= 3u64 { parse_time_argument(tokens[2]) ?? 0 } else { -1 }
+    if duration == 0 { return argument_failure("weather $asked ", tokens[2], "parsing.float.expected", []) }
+    host.command_value = .Some(duration)
+    let ticks = if duration > 0 { duration } else {
+        match kind {
+            .Clear => roll_between(mut host, 12000, 180000),
+            .Rain => roll_between(mut host, 12000, 24000),
+            .Thunder => roll_between(mut host, 3600, 15600),
+        }
+    }
     host.weather_rain = asked != "clear"
     host.weather_thunder = asked == "thunder"
-    host.random_ticks.set_weather_manual(kind, if tokens.len() >= 3u64 { weather_duration(tokens[2]) } else { 6000 })
+    host.random_ticks.set_weather_manual(kind, ticks)
     worded("commands.weather.set.$asked", [])
 }
 
