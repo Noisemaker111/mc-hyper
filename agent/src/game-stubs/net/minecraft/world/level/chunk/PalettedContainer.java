@@ -3,10 +3,12 @@ package net.minecraft.world.level.chunk;
 
 /** The mchyper members are added by patch/CollidePatch and patch/TickPatch. */
 public class PalettedContainer<T> {
+    public PalettedContainer(net.minecraft.core.IdMap<T> ids, T all, Strategy s) { }
     public int mchyper$slot, mchyper$tick;
     public net.minecraft.util.BitStorage mchyper$storage() { return null; }
     public Palette<T> mchyper$palette() { return null; }
     public Data<T> data;
+    public boolean maybeHas(java.util.function.Predicate<T> p) { return false; }
     public void acquire() {}
     public void release() {}
     public PalettedContainerRO.PackedData<T> mchyper$pack(net.minecraft.core.IdMap<T> ids, Strategy s) { return null; }

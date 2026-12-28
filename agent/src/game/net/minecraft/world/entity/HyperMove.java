@@ -169,7 +169,7 @@ public final class HyperMove implements Moves.Solids {
     }
 
     /** Whether the game, asked for this mover, says the first {@code n} blocks found are whole cubes and the one at this place, if not one of them, stops nothing. */
-    private static boolean agrees(Level l, Entity e, CollisionContext who, int n, double x, double y, double z) {
+    private static boolean agrees(Level l, double feet, CollisionContext who, int n, double x, double y, double z) {
         int ax = floor(x), ay = floor(y), az = floor(z);
         boolean solid = false;
         Object asked = null;
@@ -186,7 +186,7 @@ public final class HyperMove implements Moves.Solids {
             }
             if (shape(l, who, cx, cy, cz) != Shapes.block()) return false;
         }
-        int under = floor(e.getBoundingBox().minY + 1e-5) - 1;
+        int under = floor(feet + 1e-5) - 1;
         if (!solid) {
             BlockGetter c = Moves.once && ay > under ? CHUNKS[((az >> 4) - AT.getInt(8)) * 2 + (ax >> 4) - AT.getInt(0)] : null;
             // of the hooks that were read, one makes air carry, and only from below: air beside the body is empty whoever asks
@@ -225,7 +225,7 @@ public final class HyperMove implements Moves.Solids {
         if (r != 2 && r != 3) { Moves.mismatch("a movement step stopped in Blood"); return null; }
         if (Moves.asks) {
             CollisionContext who = CollisionContext.of(e);
-            if (!sinks(l, who, ax, ay, az, bx, by, bz) || !agrees(l, e, who, r == 2 ? 0 : (int) (OUT.getDouble(24) + OUT.getDouble(32)), (b.minX + b.maxX) / 2, b.minY + 1e-3, (b.minZ + b.maxZ) / 2)) { Moves.fallback(); return null; }
+            if (!sinks(l, who, ax, ay, az, bx, by, bz) || !agrees(l, b.minY, who, r == 2 ? 0 : (int) (OUT.getDouble(24) + OUT.getDouble(32)), (b.minX + b.maxX) / 2, b.minY + 1e-3, (b.minZ + b.maxZ) / 2)) { Moves.fallback(); return null; }
         }
         Vec3 got = r == 2 ? v : new Vec3(OUT.getDouble(0), OUT.getDouble(8), OUT.getDouble(16));
         if (!Moves.sample()) return got;
@@ -252,7 +252,7 @@ public final class HyperMove implements Moves.Solids {
         // the nearest block is the answer whatever a mod makes of those further away
         if (Moves.asks) {
             CollisionContext who = CollisionContext.of(e);
-            if (!sinks(l, who, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ) || !agrees(l, e, who, r - 2 > 0 ? 1 : 0, r == 2 ? (b.minX + b.maxX) / 2 : CUBES.getInt(0), r == 2 ? b.minY : CUBES.getInt(4), r == 2 ? (b.minZ + b.maxZ) / 2 : CUBES.getInt(8))) { Moves.fallback(); return l.findSupportingBlock(e, b); }
+            if (!sinks(l, who, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ) || !agrees(l, e.getBoundingBox().minY, who, r - 2 > 0 ? 1 : 0, r == 2 ? (b.minX + b.maxX) / 2 : CUBES.getInt(0), r == 2 ? b.minY : CUBES.getInt(4), r == 2 ? (b.minZ + b.maxZ) / 2 : CUBES.getInt(8))) { Moves.fallback(); return l.findSupportingBlock(e, b); }
         }
         Optional<BlockPos> got = r == 2 ? Optional.empty() : Optional.of(new BlockPos(CUBES.getInt(0), CUBES.getInt(4), CUBES.getInt(8)));
         if (!Moves.sample()) return got;
@@ -260,5 +260,113 @@ public final class HyperMove implements Moves.Solids {
         Moves.verified();
         if (!got.equals(want)) Moves.mismatch(e.getClass().getName() + " at " + p.x + " " + p.y + " " + p.z + " stands on " + got + " in Blood, " + want + " in the game");
         return want;
+    }
+
+    // ---- room for a body ----
+
+    /** The most blocks only the game can judge that are looked at here. */
+    private static final int ODD = 8;
+    private static final LevelChunk[] SEEN = new LevelChunk[4];
+
+    /** Finds the maps of the box's sections where the light engine finds its chunks, which marks none as used; false when the game must look. */
+    private static boolean seen(Level l, int ax, int ay, int az, int bx, int by, int bz) {
+        int sx = ax >> 4, sy = ay >> 4, sz = az >> 4, nx = (bx >> 4) - sx, ny = (by >> 4) - sy, nz = (bz >> 4) - sz;
+        if (nx > 1 || ny > 1 || nz > 1 || nx < 0 || ny < 0 || nz < 0) return false;
+        AT.putInt(0, sx).putInt(4, sy).putInt(8, sz);
+        for (int q = 0; q < 4; q++) {
+            SEEN[q] = null;
+            CHUNKS[q] = null;
+            LevelChunkSection[] all = null;
+            int low = 0;
+            if ((q & 1) <= nx && q >> 1 <= nz) {
+                Object c = l.getChunkSource().getChunkForLighting(sx + (q & 1), sz + (q >> 1));
+                if (c instanceof ImposterProtoChunk) c = ((ImposterProtoChunk) c).getWrapped();
+                if (c == null || c.getClass() != LevelChunk.class) return false;
+                CHUNKS[q] = SEEN[q] = (LevelChunk) c;
+                all = SEEN[q].getSections();
+                low = SEEN[q].getMinBuildHeight() >> 4;
+            }
+            for (int j = 0; j < 2; j++) {
+                int slot = 0, s = sy + j - low;
+                if (all != null && j <= ny && s >= 0 && s < all.length && !all[s].hasOnlyAir()) {
+                    PalettedContainer<?> p = all[s].getStates();
+                    slot = p.mchyper$slot;
+                    if (slot == 0 && (slot = Moves.build(p)) == 0) return false;
+                }
+                AT.putInt((3 + j * 4 + q) * 4, slot);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Asks the level for the box's chunks in the order the game's own look at every block does, corners left out: the server marks a chunk as used when it is asked
+     * for, and keeps the last four at hand, so after two rounds over a row nothing more happens. False when one is not the chunk that was looked at.
+     */
+    private static boolean touch(Level l, int ax, int az, int bx, int bz) {
+        int x0 = ax >> 4, x1 = bx >> 4, z0 = az >> 4, z1 = bz >> 4;
+        if (x0 == x1 && z0 == z1) return l.getChunkForCollisions(x0, z0) == SEEN[0];
+        int last = -1;
+        for (int cz = z0; cz <= z1; cz++) {
+            int z = Math.max(az, cz << 4);
+            for (int row = 0; row < 3; row++) for (int cx = x0; cx <= x1; cx++) {
+                if (row == 0 && (z == az || z == bz) && (cx == x0 && ax == (ax | 15) || cx == x1 && bx == (bx & ~15))) continue; // only the corner is in it
+                int q = (cz - z0) * 2 + cx - x0;
+                if (q != last && l.getChunkForCollisions(cx, cz) != SEEN[q]) return false;
+                last = q;
+            }
+        }
+        return true;
+    }
+
+    @Override public int free(Object level, Object entity, Object box) {
+        if (!(level instanceof Level) || !Moves.SPACE.on()) return -1;
+        Level l = (Level) level;
+        if (l.isClientSide || l.isDebug() || !Moves.on(BlockCollisions.class)) return -1;
+        Entity e = (Entity) entity;
+        AABB b = (AABB) box;
+        int ax = floor(b.minX - 1e-7) - 1, ay = floor(b.minY - 1e-7) - 1, az = floor(b.minZ - 1e-7) - 1, bx = floor(b.maxX + 1e-7) + 1, by = floor(b.maxY + 1e-7) + 1, bz = floor(b.maxZ + 1e-7) + 1;
+        if (bx - ax < 2 || by - ay < 2 || bz - az < 2 || e != null && (Moves.players && e instanceof net.minecraft.world.entity.player.Player || !SINKS.get(e.getClass())) || !seen(l, ax, ay, az, bx, by, bz)) { Moves.SPACE.fallback(); return -1; }
+        long r = MoveNative.standingIn(Moves.maps(), Moves.mapWords(), ATA, 11, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, CUBESA, ODD * 3 + 3);
+        if (r == 0) { Moves.SPACE.mismatch("a look for room stopped in Blood"); return -1; }
+        boolean full = r >= MoveNative.FULL;
+        // a full box ends the game's look early: where it has looked by then matters when there are two chunks
+        if (r == 1 || full && (ax >> 4 != bx >> 4 || az >> 4 != bz >> 4)) { Moves.SPACE.fallback(); return -1; }
+        CollisionContext who = e == null ? CollisionContext.empty() : CollisionContext.of(e);
+        if (Moves.asks && ((r & MoveNative.WET) != 0 && !sinks(l, who, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ)
+            || !agrees(l, b.minY, who, full ? 1 : 0, full ? CUBES.getInt(0) : (b.minX + b.maxX) / 2, full ? CUBES.getInt(4) : b.minY, full ? CUBES.getInt(8) : (b.minZ + b.maxZ) / 2))) { Moves.SPACE.fallback(); return -1; }
+        int odd = full ? 0 : (int) (r - 2 & MoveNative.WET - 1);
+        if (odd > 0) {
+            VoxelShape own = null;
+            for (int i = 1; i <= odd && !full; i++) {
+                int x = CUBES.getInt(i * 12), y = CUBES.getInt(i * 12 + 4), z = CUBES.getInt(i * 12 + 8);
+                VoxelShape s = shape(l, who, x, y, z);
+                if (s == Shapes.block()) { full = b.minX < x + 1.0 && b.maxX > x && b.minY < y + 1.0 && b.maxY > y && b.minZ < z + 1.0 && b.maxZ > z; continue; }
+                s = s.move(x, y, z);
+                if (!s.isEmpty() && Shapes.joinIsNotEmpty(s, own == null ? own = Shapes.create(b) : own, BooleanOp.AND)) full = true;
+            }
+            if (full && (ax >> 4 != bx >> 4 || az >> 4 != bz >> 4)) { Moves.SPACE.fallback(); return -1; }
+        }
+        if (!touch(l, ax, az, bx, bz)) return -1;
+        boolean free = !full;
+        if (free) { // the rest is the game's: entities in the way, then the world's edge
+            free = (e == null ? nobody(l, b) : clear(e, l, b.minX - 1e-6, b.minY - 1e-6, b.minZ - 1e-6, b.maxX + 1e-6, b.maxY + 1e-6, b.maxZ + 1e-6)) || l.getEntityCollisions(e, b).isEmpty();
+            if (free && e != null) {
+                VoxelShape edge = l.mchyper$open$borderCollision(e, b);
+                free = edge == null || !Shapes.joinIsNotEmpty(edge, Shapes.create(b), BooleanOp.AND);
+            }
+        }
+        if (!Moves.SPACE.sample()) return free ? 1 : 0;
+        boolean want = l.mchyper$noCollision(e, b);
+        Moves.SPACE.verified();
+        if (want != free) Moves.SPACE.mismatch((e == null ? "no one" : e.getClass().getName()) + " at " + b.minX + " " + b.minY + " " + b.minZ + " to " + b.maxX + " " + b.maxY + " " + b.maxZ + ": " + (free ? "room" : "no room") + " in Blood, not in the game");
+        return want ? 1 : 0;
+    }
+
+    /** {@link #clear} for a box that is nobody's. */
+    private static boolean nobody(Level l, AABB b) {
+        if (!l.getPartEntities().isEmpty()) return false;
+        Near n = (Near) l.mchyper$solids;
+        return n == null || n.isEmpty();
     }
 }

@@ -20,6 +20,7 @@ public abstract class Entity {
     public double getX() { return 0; }
     public double getY() { return 0; }
     public double getZ() { return 0; }
+    public double getEyeY() { return 0; }
     public net.minecraft.core.BlockPos blockPosition() { return null; }
     public float maxUpStep() { return 0; }
     public boolean isAlive() { return false; }

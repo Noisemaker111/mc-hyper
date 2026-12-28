@@ -56,9 +56,8 @@ pub fn terrain_probe(env: u64, cls: u64, g: [i32], code: [i32], k: [f64], region
 
 @export("Java_mchyper_bridge_TerrainNative_density")
 pub fn terrain_density(env: u64, cls: u64, g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], beard: [f64],
-    sign: [i32], sure: [f64], mut flats: [f64], mut corners: [f64], mut m: [f64], mut w: [i32], mut density: [f64], mut kind: [u8]) -> i64 {
-    fill_density(g, code, k, regions, noise, tab, perm, sp, sf, outs, beard, sign, sure, mut flats, mut corners, mut m, mut w, mut density, mut kind)
-    1
+    sign: [i32], sure: [f64], mut flats: [f64], mut corners: [f64], mut have: [u8], mut m: [f64], mut w: [i32], mut density: [f64], mut kind: [u8]) -> i64 {
+    fill_density(g, code, k, regions, noise, tab, perm, sp, sf, outs, beard, sign, sure, mut flats, mut corners, mut have, mut m, mut w, mut density, mut kind) + 1
 }
 
 @export("Java_mchyper_bridge_TerrainNative_wants")
@@ -67,9 +66,9 @@ pub fn terrain_wants(env: u64, cls: u64, g: [i32], q: [i32], global: [u8], flags
 }
 
 @export("Java_mchyper_bridge_TerrainNative_blocks")
-pub fn terrain_blocks(env: u64, cls: u64, g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], flats: [f64], corners: [f64],
+pub fn terrain_blocks(env: u64, cls: u64, g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], flats: [f64], mut corners: [f64], mut have: [u8],
     mut m: [f64], mut w: [i32], mut density: [f64], kind: [u8], out: i32, q: [i32], y0: i32, centre: [i32], status: [i32], global: [u8], flags: [u8], ore: [i32], seeds: [i64], barrier: i32, mut ids: [u8]) -> i64 {
-    fill_blocks(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, mut m, mut w, mut density, kind, out, q, y0, centre, status, global, flags, ore, seeds, barrier, mut ids)
+    fill_blocks(g, code, k, regions, noise, tab, perm, sp, sf, outs, flats, mut corners, mut have, mut m, mut w, mut density, kind, out, q, y0, centre, status, global, flags, ore, seeds, barrier, mut ids)
     1
 }
 
@@ -78,6 +77,11 @@ pub fn terrain_surface(env: u64, cls: u64, g: [i32], code: [i32], k: [f64], regi
     mut keep: [f64], mut m: [f64], mut w: [i32], mut levels: [i32]) -> i64 {
     surface_levels(g, code, k, regions, noise, tab, perm, sp, sf, r, outs, columns, mut keep, mut m, mut w, mut levels)
     1
+}
+
+@export("Java_mchyper_bridge_TerrainNative_sections")
+pub fn terrain_sections(env: u64, cls: u64, g: [i32], ids: [u8], traits: [u8], mut raw: [i64], mut kinds: [i32], mut tops: [i32], mut marks: [i32]) -> i64 {
+    fill_sections(g, ids, traits, mut raw, mut kinds, mut tops, mut marks) + 2
 }
 
 @export("Java_mchyper_bridge_LightNative_increases")
@@ -96,6 +100,12 @@ pub fn collide_c(env: u64, cls: u64, maps: [u64], q: [i32], mut out: [u64]) -> i
     collide(maps, q, mut out) + 1
 }
 
+@export("Java_mchyper_bridge_CollideNative_fill")
+pub fn fill_map_c(env: u64, cls: u64, mut maps: [u64], slot: i32, ids: [u16], planes: [i32]) -> i64 {
+    fill_map(mut maps, u(slot), ids, planes)
+    1
+}
+
 @export("Java_mchyper_bridge_MoveNative_step")
 pub fn move_step_c(env: u64, cls: u64, maps: [u64], at: [i32], q: [f64], ground: i32, mut out: [f64], mut found: [i32]) -> i64 {
     move_step(maps, at, q, ground != 0, mut out, mut found) + 2
@@ -104,6 +114,11 @@ pub fn move_step_c(env: u64, cls: u64, maps: [u64], at: [i32], q: [f64], ground:
 @export("Java_mchyper_bridge_MoveNative_standsOn")
 pub fn stands_on_c(env: u64, cls: u64, maps: [u64], at: [i32], q: [f64], mut found: [i32]) -> i64 {
     stands_on(maps, at, q, mut found) + 2
+}
+
+@export("Java_mchyper_bridge_MoveNative_standingIn")
+pub fn standing_in_c(env: u64, cls: u64, maps: [u64], at: [i32], ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, mut found: [i32]) -> i64 {
+    standing_in(maps, at, Bounds { ax: ax, ay: ay, az: az, bx: bx, by: by, bz: bz }, mut found) + 2
 }
 
 @export("Java_mchyper_bridge_AroundNative_inPlane")
@@ -156,6 +171,9 @@ pub fn zoom_corner_c(env: u64, cls: u64, seed: i64, x: i32, y: i32, z: i32) -> i
 
 @export("Java_mchyper_bridge_SpreadNative_slopes")
 pub fn water_slopes_c(env: u64, cls: u64, maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> i64 { water_slopes(maps, at, w, x, y, z) }
+
+@export("Java_mchyper_bridge_RayNative_sight")
+pub fn sight_c(env: u64, cls: u64, maps: [u64], mut r: [f64], mut s: [i32], go: i32) -> i64 { sight(maps, mut r, mut s, go) }
 
 @export("Java_mchyper_bridge_TickNative_run")
 pub fn tick_chunks_c(env: u64, cls: u64, rows: [i32], maps: [u64], mut order: [i32], mut s: [i64], d: [f64], caps: [i32], mut ticked: [u8]) -> i64 {

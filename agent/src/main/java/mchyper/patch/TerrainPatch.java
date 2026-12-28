@@ -34,6 +34,9 @@ public final class TerrainPatch extends FamilyPatch {
 
     @Override public String id() { return Terrain.ID; }
 
+    private static final String CHUNKS = "net/minecraft/world/level/chunk/", FILL = "(L" + LEVELGEN + "blending/Blender;Lnet/minecraft/world/level/StructureManager;L" + LEVELGEN + "RandomState;L" + CHUNKS
+        + "ChunkAccess;II)L" + CHUNKS + "ChunkAccess;";
+
     @Override public boolean wants(String name, byte[] bytes) { return PINS.containsKey(name); }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] bytes) {
@@ -60,11 +63,12 @@ public final class TerrainPatch extends FamilyPatch {
             // a height query never comes to this method, so what mods put into it must be known to be nothing to such a query
             String more = Hooks.pinned(loader, bytes, name, "getInterpolatedState", "()L" + STATE + ";", "4416127597182364");
             if (!more.isEmpty()) Terrain.refuseHeights(more);
+            Terrain.rule(!"4416127597182364".equals(ShapeHash.ofMethod(bytes, "getInterpolatedState", "()L" + STATE + ";")));
             ZipSwap.Result r = chunk(bytes);
             if (r.bytes == null) Terrain.pin(name.replace('/', '.'), r.detail);
             return r;
         }
-        return name.equals(GENERATOR) ? heights(loader, name, bytes, loop(bytes)) : new ZipSwap.Result(null, "checked: the code Blood repeats; nothing to rewrite here");
+        return name.equals(GENERATOR) ? heights(loader, name, bytes, loop(bytes, Hooks.pinned(loader, bytes, name, "doFill", FILL, "1331cfbdc8edaa77"))) : new ZipSwap.Result(null, "checked: the code Blood repeats; nothing to rewrite here");
     }
 
     /** NoiseChunk: its block rule asks the chunk's Terrain first, and the position can be moved without interpolating. */
@@ -192,7 +196,7 @@ public final class TerrainPatch extends FamilyPatch {
         return new ZipSwap.Result(w.toByteArray(), loop.detail + "; structures' height queries ask Blood first");
     }
 
-    private static ZipSwap.Result loop(byte[] bytes) {
+    private static ZipSwap.Result loop(byte[] bytes, String other) {
         ClassNode c = new ClassNode();
         new ClassReader(bytes).accept(c, ClassReader.EXPAND_FRAMES);
         MethodNode fill = null;
@@ -249,10 +253,45 @@ public final class TerrainPatch extends FamilyPatch {
         a.add(new VarInsnNode(Opcodes.ILOAD, count));
         a.add(new MethodInsnNode(Opcodes.INVOKESTATIC, TERRAIN, "begin", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;II)L" + TERRAIN + ";", false));
         a.add(new VarInsnNode(Opcodes.ASTORE, run));
-        AbstractInsnNode store = a.getLast();
+        AbstractInsnNode last = fill.instructions.getLast();
+        while (last.getOpcode() != Opcodes.ARETURN) last = last.getPrevious();
+        AbstractInsnNode chunk = last.getPrevious();
+        // the whole chunk at once, where the loop is the game's own: its frame is then known too
+        boolean whole = other.isEmpty() && chunk.getOpcode() == Opcodes.ALOAD && noise == 7 && run >= 14;
+        if (whole) {
+            LabelNode go = new LabelNode();
+            whole(a, run, noise, ((VarInsnNode) chunk).var, "whole", "Z");
+            a.add(new JumpInsnNode(Opcodes.IFEQ, go));
+            a.add(new VarInsnNode(Opcodes.ALOAD, ((VarInsnNode) chunk).var));
+            a.add(new InsnNode(Opcodes.ARETURN));
+            a.add(go);
+            List<Object> at = new ArrayList<Object>();
+            at.add(c.name);
+            for (Type t : args) at.add(t.getSort() == Type.INT ? Opcodes.INTEGER : t.getInternalName());
+            at.addAll(Arrays.<Object>asList(CHUNK, LEVELGEN + "Heightmap", LEVELGEN + "Heightmap", "net/minecraft/world/level/ChunkPos", Opcodes.INTEGER, Opcodes.INTEGER, AQUIFER));
+            while (at.size() < run) at.add(Opcodes.TOP);
+            at.add(TERRAIN);
+            a.add(new FrameNode(Opcodes.F_NEW, at.size(), at.toArray(), 0, new Object[0]));
+            InsnList e = new InsnList();
+            whole(e, run, noise, ((VarInsnNode) chunk).var, "check", "V");
+            fill.instructions.insertBefore(chunk, e);
+            MethodNode clinit = Hooks.method(c, "<clinit>", "()V");
+            if (clinit == null) {
+                clinit = new MethodNode(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+                clinit.instructions.add(new InsnNode(Opcodes.RETURN));
+                c.methods.add(clinit);
+            }
+            InsnList d = new InsnList();
+            d.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup", "()Ljava/lang/invoke/MethodHandles$Lookup;", false));
+            d.add(new MethodInsnNode(Opcodes.INVOKESTATIC, TERRAIN, "define", "(Ljava/lang/invoke/MethodHandles$Lookup;)V", false));
+            clinit.instructions.insert(d);
+            clinit.maxStack = Math.max(clinit.maxStack, 1);
+        }
+        Terrain.writes(GENERATOR, whole ? "" : "the fill loop is another: " + other);
+        AbstractInsnNode from = a.getLast();
         fill.instructions.insertBefore(start, a);
         // every stack map after that point also holds the new local
-        for (AbstractInsnNode i = store; i != null; i = i.getNext()) if (i instanceof FrameNode) {
+        for (AbstractInsnNode i = from.getNext(); i != null; i = i.getNext()) if (i instanceof FrameNode) {
             FrameNode f = (FrameNode) i;
             List<Object> locals = new ArrayList<Object>(f.local);
             int size = 0;
@@ -263,7 +302,12 @@ public final class TerrainPatch extends FamilyPatch {
         }
         ClassWriter w = new ClassWriter(0);
         c.accept(w);
-        return new ZipSwap.Result(w.toByteArray(), "the fill loop takes its blocks from Blood; the first chunks and one in 64 also run stock and are compared block by block");
+        return new ZipSwap.Result(w.toByteArray(), "the fill loop takes its blocks from Blood; the first chunks and one in 64 also run stock and are compared block by block" + (whole ? "; its sections are written whole" : "; written block by block: " + other));
+    }
+
+    private static void whole(InsnList a, int run, int noise, int chunk, String name, String answer) {
+        for (int v : new int[] { run, noise, chunk }) a.add(new VarInsnNode(Opcodes.ALOAD, v));
+        a.add(new MethodInsnNode(Opcodes.INVOKESTATIC, TERRAIN, name, "(L" + TERRAIN + ";" + "Ljava/lang/Object;Ljava/lang/Object;)" + answer, false));
     }
 
     /**

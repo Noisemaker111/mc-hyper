@@ -744,7 +744,7 @@ priv fn constant_pool_native(
     let .Some(holder) = annotated_of(vm.state.heap, jval_as_ref(call_args[1u64])?) else { return .None }
     let .Some(cid) = annotated_class(mut vm, holder.owner)? else { return .None }
     vm.state.native_calls += 1u64
-    let len = vm.classes.view_of()[cid.to_u64()].cp_resolved.len()
+    let len = vm.classes.view_of()[cid.to_u64()].cp_at.len()
     if sized { return .Some(.Some(jval_int(len.to_i32()))) }
     let index = jval_as_int(call_args[2u64])?
     if index < 0i32 || index.to_u64() >= len { fail illegal_argument(mut vm, "Constant pool index out of bounds") }
@@ -758,7 +758,7 @@ priv fn constant_pool_native(
         return .Some(.Some(.Ref { id: vm.state.heap.alloc_string(move text) }))
     }
     if member {
-        let .MemberRef { owner: o, name: n, descriptor: d, .. } = vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[at] else {
+        let .MemberRef { owner: o, name: n, descriptor: d, .. } = vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[vm.classes.view_of()[cid.to_u64()].cp_slot(at)] else {
             fail illegal_argument(mut vm, "Wrong type at constant pool index")
         }
         let owner = o.clone()
@@ -778,7 +778,7 @@ priv fn constant_pool_native(
         }
         return .Some(.Some(.Ref { id: mirror }))
     }
-    let value: Option<JvmVal> = match vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[at] {
+    let value: Option<JvmVal> = match vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[vm.classes.view_of()[cid.to_u64()].cp_slot(at)] {
         .Int { v } => if mname == "getIntAt0" { .Some(jval_int(v)) } else { .None }
         .Long { v } => if mname == "getLongAt0" { .Some(.Long { v }) } else { .None }
         .Float { bits } => if mname == "getFloatAt0" { .Some(.Float { bits }) } else { .None }

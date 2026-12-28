@@ -51,8 +51,8 @@ public final class Collide {
     /** The game's members as constants the JIT folds. Initialised on the first query, when all of these classes exist. */
     private static final class Ops {
         static final MethodHandle X, Y, Z, W, H, D, INDEX, ADVANCE, STATE, SET_STATE, M0, SET_M0, M1, SET_M1, CHUNK, WORLD, CONTEXT, POS, SET_POS,
-            SECTIONS, MIN_Y, LEVEL, DEBUG, ONLY_AIR, STATES, SLOT, SET_SLOT, AT, AIR, LARGE, BLOCK, SHAPE, EMPTY, BLOCK_STATE, SOLID;
-        static final Class<?> FULL, PROTO, AIR_BLOCK, REGION, BEHAVIOUR, LIQUID;
+            SECTIONS, MIN_Y, LEVEL, DEBUG, ONLY_AIR, STATES, SLOT, SET_SLOT, AT, AIR, LARGE, BLOCK, SHAPE, EMPTY, BLOCK_STATE, SOLID, DATA, STORAGE, PALETTE, BITS, RAW, VALUE;
+        static final Class<?> FULL, PROTO, AIR_BLOCK, REGION, BEHAVIOUR, LIQUID, PACKED, ONE_KIND;
         static final Class<?>[] SHAPE_ARGS;
         static final Object PISTON;
 
@@ -92,6 +92,15 @@ public final class Collide {
                 STATES = get(section, "states", Object.class);
                 SLOT = get(container, "mchyper$slot", int.class); SET_SLOT = set(container, "mchyper$slot", int.class);
                 AT = call(container, "get", Object.class, int.class);
+                Class<?> data = Class.forName(w + "chunk.PalettedContainer$Data", false, l), storage = Class.forName("net.minecraft.util.BitStorage", false, l);
+                DATA = get(container, "data", Object.class);
+                STORAGE = call(data, "storage", Object.class);
+                PALETTE = call(data, "palette", Object.class);
+                BITS = call(storage, "getBits", int.class);
+                RAW = call(storage, "getRaw", long[].class);
+                VALUE = call(Class.forName(w + "chunk.Palette", false, l), "valueFor", Object.class, int.class);
+                PACKED = Class.forName("net.minecraft.util.SimpleBitStorage", false, l);
+                ONE_KIND = Class.forName("net.minecraft.util.ZeroBitStorage", false, l);
                 AIR = call(base, "isAir", boolean.class);
                 LARGE = call(base, "hasLargeCollisionShape", boolean.class);
                 BLOCK = call(base, "getBlock", Object.class);
@@ -189,14 +198,79 @@ public final class Collide {
         }
     }
 
-    private static void fill(Object states, int slot) throws Throwable {
-        Object last = null;
-        int planes = 0;
-        for (int i = 0; i < 4096; i++) {
-            Object s = (Object) Ops.AT.invokeExact(states, i);
-            if (s != last) { planes = planes(s); last = s; }
-            put(slot, i, planes);
+    /** What {@link #planes} said of each state, until what the game says may have changed ({@link #again}). Read and written under the maps' lock. */
+    private static final IdentityHashMap<Object, Integer> KNOWN = new IdentityHashMap<Object, Integer>();
+
+    /** Whether path hazards were answered when these were asked: until they are, and once they no longer are, every block counts as one. */
+    private static boolean hazardsKnown;
+
+    private static int known(Object state) throws Throwable {
+        if (hazardsKnown != Around.PATH.on()) { KNOWN.clear(); hazardsKnown = !hazardsKnown; }
+        Integer had = KNOWN.get(state);
+        if (had != null) return had;
+        int is = planes(state);
+        if (Around.looks != null) KNOWN.put(state, is);
+        return is;
+    }
+
+    private static final Shadow FILLS = Shadow.of("entity-tick.block-maps");
+
+    /** A section's blocks on their way to Blood: the game's packed words, the number each cell gets, which id a number is, and what that is. */
+    private static final class Fill {
+        static final ByteBuffer RAW = Moves.room(4096 * 8), IDS = Moves.room(4096 * 2), ORDER = Moves.room(4096 * 4), PLANES = Moves.room(4096 * 4), NONE = Moves.room(4096 * 2);
+        static final LongBuffer WORDS = RAW.asLongBuffer();
+        static final long RAWA = Native.address(RAW), IDSA = Native.address(IDS), ORDERA = Native.address(ORDER), PLANESA = Native.address(PLANES), NONEA = Native.address(NONE);
+        static ByteBuffer seen = Moves.room(4096 * 4);
+        static long seenAt = Native.address(seen);
+    }
+
+    /** Whether Blood wrote the section's map from the game's own packed words; what each of its few kinds of block is, is asked here. */
+    private static boolean packed(Object states, int slot) throws Throwable {
+        Object data = (Object) Ops.DATA.invokeExact(states), storage = (Object) Ops.STORAGE.invokeExact(data), palette = (Object) Ops.PALETTE.invokeExact(data);
+        long maps = (long) SLOTS * WORDS;
+        if (storage.getClass() == Ops.ONE_KIND) {
+            Fill.PLANES.putInt(0, known((Object) Ops.VALUE.invokeExact(palette, 0)));
+            return CollideNative.fill(Maps.ADDRESS, maps, slot, Fill.NONEA, 4096, Fill.PLANESA, 1) == 1;
         }
+        if (storage.getClass() != Ops.PACKED) return false;
+        int width = (int) Ops.BITS.invokeExact(storage);
+        long[] raw = (long[]) Ops.RAW.invokeExact(storage);
+        if (width < 1 || width > 24 || raw.length > 4096) return false;
+        if (4 << width > Fill.seen.capacity()) {
+            Fill.seen = Moves.room(4 << width);
+            Fill.seenAt = Native.address(Fill.seen);
+        }
+        Fill.WORDS.clear();
+        Fill.WORDS.put(raw);
+        int n = (int) PackNative.number(Fill.RAWA, raw.length, width, 4096, Fill.seenAt, Fill.seen.capacity() / 4, Fill.ORDERA, 4096, Fill.IDSA, 4096);
+        for (int i = 0; i < n; i++) Fill.PLANES.putInt(i * 4, known((Object) Ops.VALUE.invokeExact(palette, Fill.ORDER.getInt(i * 4))));
+        return n > 0 && CollideNative.fill(Maps.ADDRESS, maps, slot, Fill.IDSA, 4096, Fill.PLANESA, n) == 1;
+    }
+
+    /** What the map says of a cell, as {@link #planes} says it. */
+    private static int mapped(int slot, int cell) {
+        int at = (slot - 1) * WORDS + (cell >> 6), is = (Maps.BYTES.get(((slot - 1) * WORDS + KINDS) * 8 + cell) & 255) << 8;
+        for (int p = 0; p < 7; p++) is |= (int) (Maps.AT.get(at + p * 64) >>> cell & 1) << p;
+        return is | (int) (Maps.AT.get(at + ACTS) >>> cell & 1) << 16;
+    }
+
+    private static void fill(Object states, int slot) throws Throwable {
+        boolean done = false;
+        if (!FILLS.disabled()) {
+            boolean check = FILLS.sample(), hazards = Around.PATH.on();
+            done = packed(states, slot);
+            if (!done) FILLS.fallback();
+            else if (check && hazards == Around.PATH.on()) {
+                for (int i = 0; i < 4096 && done; i++) {
+                    Object s = (Object) Ops.AT.invokeExact(states, i);
+                    if (mapped(slot, i) == planes(s)) continue;
+                    FILLS.mismatch("cell " + i + " is " + s + ", mapped as " + mapped(slot, i));
+                    done = false;
+                }
+                FILLS.verified();
+            }
+        }
+        if (!done) for (int i = 0; i < 4096; i++) put(slot, i, known((Object) Ops.AT.invokeExact(states, i)));
         CHANGED[slot]++;
     }
 
@@ -205,6 +279,7 @@ public final class Collide {
         if (!ready) return;
         try {
             synchronized (Maps.class) {
+                KNOWN.clear();
                 for (Map.Entry<Reference<?>, Integer> h : Maps.HELD.entrySet()) {
                     Object states = h.getKey().get();
                     if (states != null && (int) Ops.SLOT.invokeExact(states) == h.getValue()) fill(states, h.getValue());
@@ -217,7 +292,7 @@ public final class Collide {
     public static void stored(int slot, int cell, Object state) { if (slot != 0) wrote(slot, cell, state); }
 
     private static void wrote(int slot, int cell, Object state) {
-        try { synchronized (Maps.class) { if (put(slot, cell, planes(state))) CHANGED[slot]++; } }
+        try { synchronized (Maps.class) { if (put(slot, cell, known(state))) CHANGED[slot]++; } }
         catch (Throwable t) { SHADOW.unsupported("a block write: " + t); }
     }
 

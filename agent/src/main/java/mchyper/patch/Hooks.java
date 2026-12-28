@@ -55,19 +55,19 @@ final class Hooks {
      * method of the same name would take its place, and made final too, a mod that opened it to override it could not load.
      */
     static void door(ClassNode c, MethodNode m) {
-        boolean still = (m.access & Opcodes.ACC_STATIC) != 0;
+        boolean still = (m.access & Opcodes.ACC_STATIC) != 0, face = (c.access & Opcodes.ACC_INTERFACE) != 0;
         MethodNode d = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC | m.access & Opcodes.ACC_STATIC, "mchyper$open$" + m.name, m.desc, null, null);
         int at = 0;
         if (!still) d.instructions.add(new VarInsnNode(Opcodes.ALOAD, at++));
         for (Type t : Type.getArgumentTypes(m.desc)) { d.instructions.add(new VarInsnNode(t.getOpcode(Opcodes.ILOAD), at)); at += t.getSize(); }
-        d.instructions.add(new MethodInsnNode(still ? Opcodes.INVOKESTATIC : (m.access & Opcodes.ACC_PRIVATE) != 0 ? Opcodes.INVOKESPECIAL : Opcodes.INVOKEVIRTUAL, c.name, m.name, m.desc, false));
+        d.instructions.add(new MethodInsnNode(still ? Opcodes.INVOKESTATIC : (m.access & Opcodes.ACC_PRIVATE) != 0 ? Opcodes.INVOKESPECIAL : face ? Opcodes.INVOKEINTERFACE : Opcodes.INVOKEVIRTUAL, c.name, m.name, m.desc, face));
         d.instructions.add(new InsnNode(Type.getReturnType(m.desc).getOpcode(Opcodes.IRETURN)));
         d.maxLocals = d.maxStack = Math.max(at, 2);
         c.methods.add(d);
     }
 
     /** The mixin class a method was merged from, or null when it is the class's own. */
-    private static String mixinOf(MethodNode m) {
+    static String mixinOf(MethodNode m) {
         if (m.visibleAnnotations != null) for (AnnotationNode a : m.visibleAnnotations)
             if (a.desc.equals(MERGED)) return String.valueOf(a.values.get(a.values.indexOf("mixin") + 1));
         return null;
@@ -189,6 +189,9 @@ final class Hooks {
         }
         return all.toString();
     }
+
+    /** "" when a method hands out a field of the class only to mods' code that was read ({@code known-hooks.txt}, under the field's name), else what is in the way. */
+    static String handsOut(byte[] bytes, MethodNode m, String field) { return accept(bytes, m, String.valueOf(mixinOf(m)), field); }
 
     private static String accept(byte[] bytes, MethodNode hook, String mixin, String target) {
         String id = mixin + " " + target + " " + ShapeHash.ofMethod(bytes, hook.name, hook.desc);

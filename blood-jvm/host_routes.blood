@@ -141,7 +141,7 @@ priv fn route_by_name(owner: str, name: str) -> bool {
 priv fn keep_route(mut vm: Vm, cidx: u64, idx: u64, op: u8) {
     let answered = vm.state.host_answered
     if answered == 0u32 { return }
-    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return }
+    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return }
     let as_string = owner == "java/lang/CharSequence"
     let compares = owner == "java/lang/Comparable" && name == "compareTo"
     let loader = answered > ROUTE_CALLBACKS_A
@@ -170,7 +170,7 @@ priv fn run_route(mut vm: Vm, route: HostRoute, cidx: u64, idx: u64, op: u8, at:
         vm.state.eval_stack[at] = kept
         return .Some(.Some(answer))
     }
-    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return .None }
+    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return .None }
     if route.body < ROUTE_CALLBACKS_A {
         let who: str = if route.as_string { "java/lang/String" } else { owner }
         return host_group(route.body, who, name, descriptor, vm.state.eval_stack.view_of()[at..to], vm.classes.view_of(), mut vm.state)?
@@ -227,7 +227,7 @@ priv fn run_site_route(mut vm: Vm, cidx: u64, method_idx: u64, op: u8, idx: u64,
 
 /// @derived JVMS §6.5 invoke
 priv fn count_routed_call(mut vm: Vm, cidx: u64, idx: u64) {
-    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return }
+    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return }
     count_host_call(mut vm.state, "route", owner, name, descriptor)
 }
 
