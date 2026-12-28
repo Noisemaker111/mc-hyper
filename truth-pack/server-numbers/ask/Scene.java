@@ -13,7 +13,7 @@ import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
 /** A few blocks in the open air, high over the flat ground, what is asked of them, and what vanilla did to them.
  *  A family is two files: `.asked`, where a line `S` lays a scene out and the lines `Q` after it ask of it, and `.said`, one line for
- *  each `Q`. A `Q` begins with the thing on the list it is about. */
+ *  each `Q`. A `Q` begins with the thing on the list it is about, or several with `+` between, when what was asked runs them all. */
 final class Scene {
     /** The middle, in a chunk that ticks with nobody near, and how far a scene may reach from it. */
     static final BlockPos MID = new BlockPos(16, 200, 16);
@@ -53,6 +53,8 @@ final class Scene {
         return this;
     }
     Scene put(int x, int y, int z, BlockState s) { return fill(x, y, z, x, y, z, s); }
+    /** What was put `at`, counted from the middle. */
+    BlockState at(BlockPos at) { return cells.getOrDefault(MID.offset(at), AIR); }
     String key() { return text.toString(); }
 
     /** Clears the scene before and lays this one out as it is told: nothing hears of it, nothing drops. */
@@ -164,6 +166,6 @@ final class Scene {
         asked.write("Q " + thing + (rest.isEmpty() ? "" : " " + rest)); asked.write('\n');
         said.write(answer); said.write('\n');
         questions++;
-        if (answer.isEmpty()) idle.add(thing); else stirred.add(thing);
+        for (String one : thing.split("\\+")) if (answer.isEmpty()) idle.add(one); else stirred.add(one);
     }
 }

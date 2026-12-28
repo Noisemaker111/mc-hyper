@@ -81,12 +81,15 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
   for (const line of questions.toString().split("\n")) {
     if (line[0] === "S") scene = line.slice(2);
     if (line[0] !== "Q") continue;
-    const end = line.indexOf(" ", 2), thing = line.slice(2, end < 0 ? undefined : end).replaceAll("~", " "); // a space of the name is written so
-    let t = out.get(thing);
-    if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
-    if (vanilla[n]) t.stirred = true;
-    if (ours[n] === vanilla[n]) t.right++;
-    else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
+    const end = line.indexOf(" ", 2), asked = line.slice(2, end < 0 ? undefined : end).replaceAll("~", " "); // a space of a name is written so
+    // One question may run several things on the list, with `+` between them; a brew has a `+` of its own.
+    for (const thing of asked.split(/\+(?=[\w-]+\/)/)) {
+      let t = out.get(thing);
+      if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
+      if (vanilla[n]) t.stirred = true;
+      if (ours[n] === vanilla[n]) t.right++;
+      else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
+    }
     n++;
   }
 }
