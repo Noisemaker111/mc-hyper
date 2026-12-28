@@ -66,7 +66,11 @@ priv fn observed_contents(host: WorldHost, pos: mc_world.BlockPos, mut keys: Map
     let bytes = host.block_entities.nbt_at(pos, host.books)
     if bytes.is_empty() { return }
     let .Ok(saved) = try anvil.decode_nbt(bytes.view_of()) else { return }
-    if saved.value.get_view("Items") is .Some(items) { asked_flat_one("at:0,0,0.Items", items, mut keys) }
+    let tags = unpacked(saved.value.clone())
+    for entry in tags.entries.view_of() {
+        if entry.name == "x" || entry.name == "y" || entry.name == "z" || entry.name == "id" { continue }
+        asked_flat_one("at:0,0,0.${entry.name}", entry.tag, mut keys)
+    }
 }
 
 fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
