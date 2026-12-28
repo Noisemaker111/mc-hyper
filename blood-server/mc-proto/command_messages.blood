@@ -1,0 +1,102 @@
+/// Unsigned command messages have no player signature or message chain.
+/// The name attached to a message is that of the current command source.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/Entity.createHoverEvent
+/// @derived net/minecraft/world/entity/player/Player.getDisplayName
+priv fn message_name(source: Asker, slots: Vec<SessionSlot>, host: WorldHost) -> anvil.NbtTag {
+    let kind: str = "player"
+    let id: Vec<i32> = []
+    let insertion: str = ""
+    let title: anvil.NbtTag = nbt_word("")
+    let display = anvil.NbtCompound.new()
+    if source.who is .Some(i) {
+        let conn = slots[i].conn
+        id = uuid_ints(conn.uuid.view_of())
+        insertion = conn.username.clone()
+        title = nbt_word(insertion)
+        if conn.side.is_some() && component_tag(shown_name(conn)) is .Some(.Compound { compound: team }) {
+            display = team.clone()
+        }
+    } else if source.entity is .Some(entity) {
+        kind = entity.kind.clone()
+        id = mob_uuid_words(host, entity.id)
+        insertion = mob_uuid(host, entity.id)
+        title = nbt_group([("translate", nbt_word("entity.minecraft.$kind"))])
+    } else { return nbt_word("Rcon") }
+    let contents = nbt_group([("name", title.clone()), ("id", anvil.NbtTag.IntArray { items: move id }), ("type", nbt_word("minecraft:$kind"))])
+    display.push("hoverEvent", nbt_group([("contents", move contents), ("action", nbt_word("show_entity"))]))
+    if source.who.is_some() { display.push("clickEvent", nbt_group([("action", nbt_word("suggest_command")), ("value", nbt_word("/tell $insertion "))])) }
+    display.push("insertion", nbt_word(insertion))
+    if source.who.is_none() { display.push("translate", nbt_word("entity.minecraft.$kind")) }
+    else if !display.contains("text") { display.push("text", nbt_word(insertion)) }
+    anvil.NbtTag.Compound { compound: move display }
+}
+
+/// A selector need not be separated from the surrounding message by spaces.
+/// @derived net/minecraft/commands/arguments/MessageArgument$Message.parseText
+priv fn end_of_selector(text: str, at: u64) -> u64 {
+    if at + 1u64 >= text.len() { return at }
+    match text.byte(at + 1u64) {
+        'a' | 'e' | 'n' | 'p' | 'r' | 's' => (),
+        _ => return at,
+    }
+    let end = at + 2u64
+    if end == text.len() || text.byte(end) != '[' { return end }
+    let depth = 0u64
+    let quote = 0u8
+    while end < text.len() {
+        let c = text.byte(end)
+        end += 1u64
+        if quote != 0u8 {
+            if c == '\\' { end += 1u64 } else if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' { quote = c }
+        else if c == '[' { depth += 1u64 }
+        else if c == ']' {
+            depth -= 1u64
+            if depth == 0u64 { return end }
+        }
+    }
+    at
+}
+
+/// @derived net/minecraft/commands/arguments/MessageArgument$Message.toComponent
+priv fn command_message(source: Asker, text: str, slots: Vec<SessionSlot>, host: WorldHost) -> anvil.NbtTag {
+    if source.who is .Some(i) && host.permission_level(slots[i].conn) < 2u8 { return nbt_word(text) }
+    let first = ""
+    let extra: Vec<anvil.NbtTag> = []
+    let last = 0u64
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) != '@' { at += 1u64; continue }
+        let end = end_of_selector(text, at)
+        if end == at { at += 1u64; continue }
+        let token = text[at..end].clone()
+        if last == 0u64 { first = text[0u64..at].clone() }
+        else if last < at { extra.push(nbt_word(text[last..at].clone())) }
+        if entities_named(slots, token, source, host) is .Ok(found) {
+            for i in 0u64..found.len() {
+                if i != 0u64 { extra.push(nbt_word(", ")) }
+                let p = found[i]
+                extra.push(message_name(Asker { who: p.player_slot(), entity: .Some(p.clone()), x: p.x, y: p.y, z: p.z }, slots, host))
+            }
+        }
+        last = end
+        at = end
+    }
+    if last == 0u64 { return nbt_word(text) }
+    if last < text.len() { extra.push(nbt_word(text[last..text.len()].clone())) }
+    if extra.is_empty() { return nbt_word(first) }
+    nbt_group([("extra", anvil.NbtTag.List { list: uniform_list(move extra) }), ("text", nbt_word(first))])
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundDisguisedChatPacket.write
+fn say_command(mut slots: Vec<SessionSlot>, to: [u64], kind: i32, message: anvil.NbtTag, sender: anvil.NbtTag, target: Option<anvil.NbtTag>) {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_wire_tag(mut out, message.clone())
+    write_varint(mut out, kind + 1)
+    write_wire_tag(mut out, sender.clone())
+    write_bool(mut out, target.is_some())
+    if target is .Some(name) { write_wire_tag(mut out, name.clone()) }
+    for i in to { send_packet(mut slots[i].conn, S2C_DISGUISED_CHAT, out.view_of()) }
+}

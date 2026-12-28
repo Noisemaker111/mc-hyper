@@ -149,16 +149,20 @@ pub fn coordinate(token: str, base: f64, middle: bool) -> Option<f64> {
 /// reply, since everybody hears it.
 ///
 /// @derived net/minecraft/commands/Commands.performCommand
-pub fn chat_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Clock } {
+pub fn chat_command(source: Asker, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Clock } {
+    let actor = source.who
     let head: str = tokens[0]
     if head == "say" || head == "me" {
         let msg: str = after_words(line, 1u64)
         if msg.is_empty() { return .Some("Usage: /$head <words>") }
         let all = players_in_play(slots)
-        say_line(mut slots, actor, all.view_of(), if head == "me" { CHAT_EMOTE } else { CHAT_SAY_COMMAND }, msg, "")
+        let message = command_message(source, msg, slots, host)
+        let sender = message_name(source, slots, host)
+        say_command(mut slots, all.view_of(), if head == "me" { CHAT_EMOTE } else { CHAT_SAY_COMMAND }, message, sender, .None)
+        host.command_value = .Some(1)
         return .Some("")
     }
-    if head == "msg" || head == "tell" || head == "w" { return .Some(whisper(actor, line, tokens, mut slots, host)) }
+    if head == "msg" || head == "tell" || head == "w" { return .Some(whisper(source, line, tokens, mut slots, mut host)) }
     if head == "tellraw" {
         if tokens.len() < 3u64 { return .Some("Usage: /tellraw <targets> <message>") }
         let targets = match players_named(slots, tokens[1], actor, host) {
@@ -185,22 +189,38 @@ pub fn chat_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec
 /// `/msg <targets> <message>`: the whisper, and what the sender sees of it.
 ///
 /// @derived net/minecraft/server/commands/MsgCommand.sendMessage
-priv fn whisper(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str needs { std.sys.Clock } {
+priv fn whisper(source: Asker, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let msg: str = after_words(line, 2u64)
     if msg.is_empty() { return "Usage: /msg <targets> <message>" }
-    let targets = match players_named(slots, tokens[1], actor, host) {
+    let selector = tokens[1]
+    if selector.starts_with("@e") || selector.starts_with("@n") {
+        let players_only = false
+        if selector.len() > 3u64 && selector.byte(2u64) == '[' && selector.ends_with("]") {
+            for option in split_outside(selector[3u64..selector.len() - 1u64].clone(), ',') {
+                let pair = option.split("=")
+                if pair.len() != 2u64 || pair[0].trim() != "type" { continue }
+                let kind = pair[1].trim()
+                players_only = kind == "player" || kind == "minecraft:player"
+            }
+        }
+        if !players_only { return argument_failure("", line, "argument.player.entities", []) }
+    }
+    host.command_value = .Some(0)
+    let targets = match players_picked(slots, selector, source, host) {
         .Ok(found) => found.clone(),
         .Err(why) => return why.clone(),
     }
+    let message = command_message(source, msg, slots, host)
+    let sender = message_name(source, slots, host)
     let reply: str = ""
     for who in targets.view_of() {
-        let name: str = slots[who].conn.username.clone()
-        match actor {
-            .Some(sender) => say_line(mut slots, actor, [sender], CHAT_WHISPER_OUT, msg, shown_name(slots[who].conn)),
-            .None => reply.push("You whisper to $name: $msg"),
-        }
-        say_line(mut slots, actor, [who], CHAT_WHISPER_IN, msg, "")
+        if source.who is .Some(i) {
+            let target = message_name(asker_of(slots, .Some(who), host), slots, host)
+            say_command(mut slots, [i], CHAT_WHISPER_OUT, message, sender, .Some(move target))
+        } else { reply.push("You whisper to ${slots[who].conn.username}: $msg") }
+        say_command(mut slots, [who], CHAT_WHISPER_IN, message, sender, .None)
     }
+    host.command_value = .Some(targets.len().to_i32())
     reply
 }
 
