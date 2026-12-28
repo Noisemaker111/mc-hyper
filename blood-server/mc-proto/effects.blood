@@ -319,6 +319,23 @@ pub fn clear_effects(mut conn: ConnState) {
     conn.effects.clear()
 }
 
+/// Whether an effect with `left` ticks to go does its work on this one: those that heal and harm by
+/// degrees on their beats, raid omen on its last, the rest of those with any work on every one.
+///
+/// @derived net/minecraft/world/effect/MobEffect.shouldApplyEffectTickThisTick
+pub fn effect_beats(id: i32, amplifier: i32, left: i32) -> bool {
+    let every: i32 = match id {
+        9 => 50,
+        18 => 25,
+        19 => 40,
+        5 | 6 | 22 => return left >= 1,
+        16 | 21 | 30 => return true,
+        34 => return left == 1,
+        _ => return false,
+    }
+    left % std.num.max(1, every >> std.num.min(amplifier, 31)) == 0
+}
+
 /// How often the time left of a long effect is told again.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tickEffects
@@ -340,11 +357,11 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
             if i >= slots[si].conn.effects.len() { continue }
             let e: ActiveEffect = slots[si].conn.effects[i]
             let shift: i32 = std.num.min(e.amplifier, 5)
-            if e.id == EFFECT_REGENERATION && e.ticks % std.num.max(1, 50 >> shift) == 0 { heal_player(mut slots[si].conn, 1.0f32) }
-            if e.id == EFFECT_POISON && e.ticks % std.num.max(1, 25 >> shift) == 0 && slots[si].conn.health > 1.0f32 {
+            if e.id == EFFECT_REGENERATION && effect_beats(e.id, e.amplifier, e.ticks) { heal_player(mut slots[si].conn, 1.0f32) }
+            if e.id == EFFECT_POISON && effect_beats(e.id, e.amplifier, e.ticks) && slots[si].conn.health > 1.0f32 {
                 let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_MAGIC, 0, "was killed by magic")
             }
-            if e.id == EFFECT_WITHER && e.ticks % std.num.max(1, 40 >> shift) == 0 {
+            if e.id == EFFECT_WITHER && effect_beats(e.id, e.amplifier, e.ticks) {
                 let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_WITHER, 0, "withered away")
             }
             if e.id == EFFECT_HEAL { heal_player(mut slots[si].conn, (4 << shift).to_f32()) }
