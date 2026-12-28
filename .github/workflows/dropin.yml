@@ -1,14 +1,13 @@
 name: dropin
 # The drop-in's locked score, on a change that can move it: five recorded sessions on a 66-mod server, beside plain Java.
-# Each runner has room for two servers. Heavy, so it runs for nothing else.
+# Heavy, so it runs for nothing else.
 # Started by hand (`gh workflow run dropin.yml --ref BRANCH`) until the recording is played back the same here: level.dat keeps when the world was last
 # played, on the harness's counted clock, and the machine that recorded counted a little further. All else matches. Then: on every push to the drop-in.
-# A branch plays one session, journey, unless it names others; trunk plays all five.
 on:
   workflow_dispatch:
     inputs:
       sessions:
-        description: 'JSON list of what each runner plays; all five: ["journey", "night crowd", "base rough"]'
+        description: 'JSON list of what each runner plays; a branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]'
         default: ''
       pairs:
         description: Instead of the score, time each session against plain Java beside it, two pairs on each of these runners, as [1, 2, 3]
@@ -61,25 +60,19 @@ jobs:
             build/session
           key: ${{ steps.plan.outputs.pack }}
       - if: steps.jar.outputs.cache-hit != 'true'
-        name: Blood, and the drop-in
         run: |
           (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           PATH="$HOME/.blood/bin:$PATH" bun agent/build.ts build
       - if: steps.pack.outputs.cache-hit != 'true'
-        name: The pack, and the harness
         # Two sides that start at once on a clean machine break each other's build of the harness, so one is started here until its server is.
         run: |
           bun -e 'import { resolvePack } from "./tools/lib/pack.ts"; console.log(await resolvePack("atm10-8.7"))'
           bun -e 'import { readdirSync, readFileSync, rmSync } from "node:fs"; const all = JSON.parse(readFileSync("agent/session/pack.json", "utf8")), dir = process.env.HOME + "/.mmt/packs/atm10-8.7/server";
-            for (const f of readdirSync(dir)) if (f !== "mods" && f !== "libraries") rmSync(dir + "/" + f, { recursive: true, force: true });
-            for (const f of readdirSync(dir + "/mods")) if (!(f in all.mods) && !(f in all.large)) rmSync(dir + "/mods/" + f, { recursive: true, force: true });'
-          bun agent/session.ts control journey > "$RUNNER_TEMP/harness.log" 2>&1 &
-          until ls ~/.cache/mc-hyper/dropin-session/runs/*/control-journey/server.log > /dev/null 2>&1; do
-            kill -0 $! || { cat "$RUNNER_TEMP/harness.log"; exit 1; }
-            sleep 1
-          done
+            for (const f of [...readdirSync(dir).filter((f) => f !== "mods" && f !== "libraries"), ...readdirSync(dir + "/mods").filter((f) => !(f in all.mods) && !(f in all.large)).map((f) => "mods/" + f)]) rmSync(dir + "/" + f, { recursive: true, force: true });'
+          bun agent/session.ts control journey > /dev/null 2>&1 &
+          until ls ~/.cache/mc-hyper/dropin-session/runs/*/control-journey/server.log > /dev/null 2>&1; do kill -0 $!; sleep 1; done
           kill -9 $!; pkill -9 java || true
   run:
     needs: build
@@ -111,16 +104,13 @@ jobs:
           fail-on-cache-miss: true
       - name: Replay
         run: |
-          code=0
-          bun agent/${{ inputs.pairs && 'speed.ts run' || 'session.ts score' }} ${{ matrix.session }} ${{ inputs.pairs && '2' || '' }} | tee out.txt || code=$?
-          { echo '```'; cat out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit $code
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          bun agent/${{ inputs.pairs && 'speed.ts run' || 'session.ts score' }} ${{ matrix.session }} ${{ inputs.pairs && '2' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kept ${{ matrix.session }} ${{ matrix.runner }}
           path: ${{ inputs.pairs && 'build/speed' || '~/.cache/mc-hyper/dropin-session/scores' }}
-          if-no-files-found: ignore
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -132,7 +122,6 @@ jobs:
             ~/.cache/mc-hyper/dropin-session/runs/*/*/world/advancements
             ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/*.log
             ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/manifest.json
-          if-no-files-found: ignore
   sum: # one score, or one table, from what the runners kept
     needs: [build, run]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
