@@ -1,0 +1,160 @@
+/// What an item holds of other items: a shulker box carried about, and the block it came from and goes back to.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents
+namespace mc_proto
+
+/// @derived net/minecraft/core/component/DataComponents.CONTAINER
+pub const COMPONENT_CONTAINER: i32 = 52
+
+/// The most places a held container has.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents.MAX_SIZE
+priv const MOST_PLACES: i32 = 256
+
+/// `st` with `slots` in it, each in its place; with nothing in them, as it was.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents.fromItems
+pub fn filled_with(mut books: BookStore, st: ItemStack, slots: [ItemStack]) -> ItemStack {
+    let last: u64 = 0u64
+    for i in 0u64..slots.len() { if !slots[i].is_empty() { last = i + 1u64 } }
+    if last == 0u64 { return st }
+    let saved: Vec<anvil.NbtTag> = []
+    let wire = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut wire, COMPONENT_CONTAINER)
+    write_varint(mut wire, last.to_i64().to_i32())
+    for i in 0u64..last {
+        write_wire_slot(mut wire, slots[i], books)
+        if slots[i].is_empty() { continue }
+        let place = anvil.NbtCompound.with_capacity(2u64)
+        place.push("slot", anvil.NbtTag.Int { v: i.to_i64().to_i32() })
+        place.push("item", saved_stack(slots[i], books))
+        saved.push(anvil.NbtTag.Compound { compound: move place })
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move wire)
+    let out: ItemStack = st
+    out.data.extra = books.extras.filled(st.data.extra, anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move saved) }, bytes.view_of())
+    out
+}
+
+/// @derived net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.isEmpty
+pub fn holds_any(slots: [ItemStack]) -> bool {
+    for st in slots { if !st.is_empty() { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/item/ItemStack.save
+priv fn saved_stack(st: ItemStack, books: BookStore) -> anvil.NbtTag {
+    let out = anvil.NbtCompound.with_capacity(3u64)
+    out.push("id", anvil.NbtTag.String { v: books.pack.item_name(st.item_id) })
+    out.push("count", anvil.NbtTag.Int { v: st.count })
+    if st.data != (ItemData {}) {
+        let comps = anvil.NbtCompound.with_capacity(2u64)
+        push_item_data(mut comps, st, books)
+        out.push("components", anvil.NbtTag.Compound { compound: move comps })
+    }
+    anvil.NbtTag.Compound { compound: move out }
+}
+
+/// The items in a saved `minecraft:container`, each in its place.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents.fromSlots
+priv fn places_saved(tag: anvil.NbtTag, mut books: BookStore) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    let .List { list } = tag else { return out }
+    for entry in list.items.view_of() {
+        let .Compound { compound: place } = entry else { continue }
+        let slot: i64 = pd_int(place, "slot") ?? -1i64
+        if slot < 0i64 || slot >= MOST_PLACES.to_i64() { continue }
+        let .Some(at) = place.find_index("item") else { continue }
+        let .Compound { compound: item } = place.entries[at].tag else { continue }
+        while out.len() <= slot.to_u64() { out.push(ItemStack.empty()) }
+        out[slot.to_u64()] = read_slot(item, mut books)
+    }
+    out
+}
+
+/// What `st` holds, each in its place; empty for what holds nothing.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents.copyInto
+pub fn contents_of(mut books: BookStore, st: ItemStack) -> Vec<ItemStack> {
+    let .Some(at) = books.extras.at(st.data.extra) else { return [] }
+    let .Some(i) = books.extras.all[at].saved.find_index("minecraft:container") else { return [] }
+    let tag: anvil.NbtTag = books.extras.all[at].saved.entries[i].tag.clone()
+    places_saved(tag, mut books)
+}
+
+/// The id of all a saved stack holds beside what `ItemData` does, the items in it read as items, so that they can be sent.
+///
+/// @derived net/minecraft/core/component/DataComponentPatch.CODEC
+pub fn stored_beside(mut books: BookStore, comps: anvil.NbtCompound) -> i32 {
+    let .Some(at) = comps.find_index("minecraft:container") else { return books.extras.stored(comps) }
+    let rest = anvil.NbtCompound.new()
+    for i in 0u64..comps.entries.len() { if i != at { rest.push(comps.entries[i].name.clone(), comps.entries[i].tag.clone()) } }
+    let inside: Vec<ItemStack> = places_saved(comps.entries[at].tag, mut books)
+    let shell = ItemStack { item_id: 1, count: 1, data: ItemData { extra: books.extras.stored(rest) } }
+    filled_with(mut books, shell, inside.view_of()).data.extra
+}
+
+/// The contents a client sends with a stack, from after the component's number, and where they end.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents.STREAM_CODEC
+pub fn read_wire_contents(buf: [u8], pos: u64, mut books: BookStore) -> (Vec<ItemStack>, u64) fails { WireError } {
+    let (count, at) = read_varint(buf, pos)?
+    if count < 0 || count > MOST_PLACES { fail WireError.InvalidData }
+    let out: Vec<ItemStack> = []
+    let cur: u64 = at
+    for _ in 0i32..count {
+        let (st, next) = read_wire_slot_full(buf, cur, mut books)?
+        out.push(st)
+        cur = next
+    }
+    (out, cur)
+}
+
+/// Takes what the shulker box at `pos` holds, for the item it leaves; nothing from any other block, whose contents spill. A
+/// box of loot is opened first.
+///
+/// @derived net/minecraft/world/level/block/ShulkerBoxBlock.playerWillDestroy
+pub fn box_contents(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Vec<ItemStack> {
+    host.swap_dim(dim)
+    let held: Vec<ItemStack> = []
+    if host.block_entities.get_index(pos) is .Some(i) && !host.block_entities.entries[i].removed && host.block_entities.entries[i].kind == BlockEntityKind.ShulkerBox {
+        host.loot_chests_resolved += fill_owed_loot(mut host.block_entities.entries[i], mut host.loot)
+        held = host.block_entities.entries[i].slots.clone()
+        let _ = host.block_entities.remove_at(pos)
+    }
+    host.swap_dim(dim)
+    held
+}
+
+/// Each shulker box among a block's drops with `held` in it.
+///
+/// @derived net/minecraft/world/level/storage/loot/functions/CopyComponentsFunction.run
+pub fn boxes_filled(mut books: BookStore, drops: [ItemStack], held: [ItemStack]) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    for st in drops { out.push(if item_name_1211(st.item_id).ends_with("shulker_box") { filled_with(mut books, st, held) } else { st }) }
+    out
+}
+
+/// A container just put down has in it what its item held.
+///
+/// @derived net/minecraft/world/level/block/entity/BaseContainerBlockEntity.applyImplicitComponents
+pub fn unpack_item(mut host: WorldHost, pos: mc_world.BlockPos, held: ItemStack) {
+    let inside: Vec<ItemStack> = contents_of(mut host.books, held)
+    if inside.is_empty() { return }
+    let .Some(i) = host.block_entities.get_index(pos) else { return }
+    for s in 0u64..std.num.min(inside.len(), host.block_entities.entries[i].slots.len()) { host.block_entities.entries[i].slots[s] = inside[s] }
+    host.block_entities.entries[i].dirty_save = true
+}
+
+/// A dropped item that something destroyed, not one that was picked up or grew old, leaves what it held lying there.
+///
+/// @derived net/minecraft/world/item/BlockItem.onDestroyed
+/// @derived net/minecraft/world/item/ItemUtils.onContainerDestroyed
+pub fn item_destroyed(mut slots: Vec<SessionSlot>, mut host: WorldHost, drop: DroppedItem) {
+    for st in contents_of(mut host.books, dropped_stack(drop)).view_of() {
+        if st.is_empty() { continue }
+        let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, drop.x, drop.y, drop.z)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(drop.dimension), mut host.mob_pkt_scratch, host.books)
+    }
+}

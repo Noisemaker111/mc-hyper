@@ -14,6 +14,8 @@ pub struct ItemExtra {
     /// Each component's number and value as sent, one after another, and how many.
     pub wire: Vec<u8>
     pub count: i32
+    /// For an item that holds others: the id of all it has beside those.
+    pub beside: i32 = 0
 }
 
 /// Every such content seen, by id from 1, equal content once.
@@ -76,6 +78,25 @@ pub fn ItemExtras.stored(mut extras: ItemExtras, comps: anvil.NbtCompound) -> i3
     let key: str = "saved ${hex_of_bytes(anvil.encode_nbt(anvil.NbtRoot { name: "", value: saved.clone() }).view_of())}"
     let (wire, count) = text_wire(saved)
     extras.keep(key, ItemExtra { saved: move saved, wire: move wire, count })
+}
+
+/// The id of what `id` holds with a container's contents put in place of any it had: as saved, and as sent, its number first.
+///
+/// @derived net/minecraft/core/component/DataComponents.CONTAINER
+pub fn ItemExtras.filled(mut extras: ItemExtras, id: i32, move held: anvil.NbtTag, sent: [u8]) -> i32 {
+    let bare: i32 = id
+    if extras.at(id) is .Some(at) && extras.all[at].saved.find_index("minecraft:container").is_some() { bare = extras.all[at].beside }
+    let saved = anvil.NbtCompound.new()
+    let wire: Vec<u8> = []
+    let count: i32 = 1
+    if extras.at(bare) is .Some(at) {
+        saved = extras.all[at].saved.clone()
+        wire = extras.all[at].wire.clone()
+        count += extras.all[at].count
+    }
+    saved.push("minecraft:container", move held)
+    for b in sent { wire.push(b) }
+    extras.keep("filled $bare ${hex_of_bytes(sent)}", ItemExtra { saved: move saved, wire: move wire, count, beside: bare })
 }
 
 /// `id` is sent as `other` is: they are one content, `id` from now on.
