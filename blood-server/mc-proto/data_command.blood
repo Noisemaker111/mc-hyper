@@ -1,4 +1,4 @@
-/// Reading saved tags and changing command storage through NBT paths.
+/// `/data get`: what a block's or an entity's saved form holds, and the paths that pick a part of it.
 namespace mc_proto
 
 /// One step of a path such as `Items[0].id`.
@@ -233,10 +233,8 @@ priv fn java_bucket(key: str, buckets: u64) -> u64 {
 /// A compound's entries in the order Java's hash map hands them out, which is the order a player reads.
 ///
 /// @derived java/util/HashMap.keySet
-priv fn java_order(c: anvil.NbtCompound, copied: bool) -> Vec<u64> {
-    // A copy constructor sizes the table to the map it copies. A fresh
-    // compound grows from the default capacity as keys are added.
-    let buckets: u64 = if copied { 1u64 } else { 16u64 }
+priv fn java_order(c: anvil.NbtCompound) -> Vec<u64> {
+    let buckets: u64 = 16u64
     while c.entries.len() * 4u64 > buckets * 3u64 { buckets *= 2u64 }
     let out: Vec<u64> = []
     for b in 0u64..buckets {
@@ -248,11 +246,7 @@ priv fn java_order(c: anvil.NbtCompound, copied: bool) -> Vec<u64> {
 /// A tag as a command's answer shows it.
 ///
 /// @derived net/minecraft/nbt/TextComponentTagVisitor
-pub fn tag_words(tag: anvil.NbtTag) -> str { displayed_tag(tag, false, false) }
-
-/// Command storage merges into a fresh root and copies each of its child tags.
-/// @derived net/minecraft/nbt/CompoundTag.merge
-priv fn displayed_tag(tag: anvil.NbtTag, copied: bool, children_copied: bool) -> str {
+pub fn tag_words(tag: anvil.NbtTag) -> str {
     match tag {
         .Byte { v } => "${v}b",
         .Short { v } => "${v}s",
@@ -263,16 +257,16 @@ priv fn displayed_tag(tag: anvil.NbtTag, copied: bool, children_copied: bool) ->
         .String { v } => quoted(v),
         .Compound { compound: c } => {
             let parts: Vec<str> = []
-            for i in java_order(c, copied) {
+            for i in java_order(c) {
                 let name: str = c.entries[i].name.clone()
                 let plain: bool = !name.is_empty() && for k in 0u64..name.len() { if !snbt_unquoted(name.byte(k)) { break false } } else { true }
-                parts.push("${if plain { name } else { quoted(name) }}: ${displayed_tag(c.entries[i].tag, children_copied, children_copied)}")
+                parts.push("${if plain { name } else { quoted(name) }}: ${tag_words(c.entries[i].tag)}")
             }
             "{${std.text.join(parts, ", ")}}"
         },
         .List { .. } => {
             let parts: Vec<str> = []
-            for t in items_of(tag) { parts.push(displayed_tag(t, children_copied, children_copied)) }
+            for t in items_of(tag) { parts.push(tag_words(t)) }
             "[${std.text.join(parts, ", ")}]"
         },
         .ByteArray { items } => {
@@ -367,11 +361,7 @@ pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut hos
         let .Some(data) = tile_data(asker.dim, pos, mut host) else { return .Err(refused("commands.data.block.invalid", [])) }
         return .Ok((data, ["${pos.x}", "${pos.y}", "${pos.z}"], 4u64))
     }
-    if tokens[0] == "storage" && tokens.len() >= 2u64 {
-        let .Some(data) = host.storage.read(host.world_dir, tokens[1]) else { return .Err(cannot("Cannot read command storage")) }
-        return .Ok((data, [full_id(tokens[1])], 2u64))
-    }
-    if tokens[0] != "entity" || tokens.len() < 2u64 { return .Err(refused("command.unknown.argument", [])) }
+    if tokens[0] != "entity" || tokens.len() < 2u64 { return .Err(if tokens[0] == "storage" { cannot("This server keeps no command storage yet") } else { refused("command.unknown.argument", []) }) }
     let found = match entities_named(slots, tokens[1], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
     if found.len() > 1u64 { return .Err(refused("argument.entity.toomany", [])) }
     let .Some(data) = entity_data(found[0], slots, mut host) else { return .Err(cannot("This server cannot show that entity's data yet")) }
@@ -393,34 +383,22 @@ pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host
 /// @derived net/minecraft/server/commands/data/DataCommands.getData
 pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 3u64 { return refused("command.unknown.command", []) }
-    if tokens[1] != "get" && tokens[2] != "storage" { return cannot("Cannot write this kind of data yet") }
-    host.command_value = .Some(0)
+    if tokens[1] != "get" { return cannot("This server can only `/data get` so far") }
     let (data, named, used) = match data_source(asker, tokens[2u64..tokens.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return why }
     let key: str = "commands.data.${tokens[2]}"
     let args: Vec<str> = named.clone()
     let at: u64 = used + 2u64
-    if tokens[1] != "get" {
-        if tokens.len() <= at { return refused("command.unknown.argument", []) }
-        if tokens[1] != "merge" { return cannot("Unsupported storage edit") }
-        let .Some(other) = read_snbt(joined(tokens, at)) else { return refused("argument.nbt.expected.compound", []) }
-        if !merge_tags(mut data, other) { return refused("commands.data.merge.failed", []) }
-        if !host.storage.put(named[0], move data) { return cannot("Cannot write command storage") }
-        host.command_value = .Some(1)
-        return worded("$key.modified", named.view_of())
-    }
     if tokens.len() == at {
-        host.command_value = .Some(1)
-        args.push(displayed_tag(.Compound { compound: data }, false, tokens[2] == "storage"))
+        args.push(tag_words(.Compound { compound: data }))
         return worded("$key.query", args.view_of())
     }
     let path: str = tokens[at].clone()
     let .Some(steps) = read_path(path) else { return refused("arguments.nbtpath.node.invalid", []) }
     let found = follow(data, steps.view_of())
-    if found.is_empty() { return missing_data(data, path, steps.view_of()) }
+    if found.is_empty() { return refused("arguments.nbtpath.nothing_found", [path.clone()]) }
     if found.len() > 1u64 { return refused("commands.data.get.multiple", []) }
     if tokens.len() == at + 1u64 {
-        host.command_value = .Some(data_value(found[0]))
-        args.push(displayed_tag(found[0u64], tokens[2] == "storage", tokens[2] == "storage"))
+        args.push(tag_words(found[0u64]))
         return worded("$key.query", args.view_of())
     }
     let scale: f64 = std.num.parse_f64(tokens[at + 1u64]) catch { std.Malformed { .. } => return refused("command.unknown.argument", []) }
@@ -429,9 +407,7 @@ pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut ho
     for one in named.view_of() { whole.push(one.clone()) }
     let cents: str = six_places(scale)
     whole.push(cents[0u64..cents.len() - 4u64].clone())
-    let value = (n * scale).floor().to_i64().to_i32()
-    host.command_value = .Some(value)
-    whole.push("$value")
+    whole.push("${(n * scale).floor().to_i64()}")
     worded("$key.get", whole.view_of())
 }
 
@@ -458,41 +434,4 @@ test "numbers are written as Java writes them" {
     for pair in [["3.4028235e38", "3.4028235E38"], ["-1", "-1.0"], ["0", "0.0"], ["-0", "-0.0"], ["4.5", "4.5"], ["0.001", "0.001"], ["0.00025", "2.5E-4"], ["1e-7", "1.0E-7"], ["10000000", "1.0E7"], ["1234567", "1234567.0"], ["12345678.9", "1.23456789E7"], ["1e+21", "1.0E21"], ["-inf", "-Infinity"]] {
         assert(java_number(pair[0]) == pair[1])
     }
-}
-
-/// @derived net/minecraft/server/commands/data/DataCommands.getData
-priv fn data_value(tag: anvil.NbtTag) -> i32 {
-    if number_in(tag) is .Some(n) { return n.floor().to_i64().to_i32() }
-    if tag is .Compound { compound } { return compound.len().to_i32() }
-    if tag is .String { v } {
-        // String.length counts UTF-16 code units.
-        let units: i32 = 0
-        for i in 0u64..v.len() {
-            if v.byte(i) < 128u8 || v.byte(i) >= 192u8 { units += 1 }
-            if v.byte(i) >= 240u8 { units += 1 }
-        }
-        return units
-    }
-    items_of(tag).len().to_i32()
-}
-
-/// Report the first segment of the path that found nothing.
-/// @derived net/minecraft/commands/arguments/NbtPathArgument.NbtPath.createNotFoundException
-priv fn missing_data(root: anvil.NbtCompound, path: str, steps: [PathStep]) -> str {
-    let end = 0u64
-    for i in 0u64..steps.len() {
-        if end < path.len() && path.byte(end) == '.' { end += 1u64 }
-        if end < path.len() && path.byte(end) == '"' {
-            end += 1u64
-            while end < path.len() && path.byte(end) != '"' { end += 1u64 }
-            if end < path.len() { end += 1u64 }
-        } else {
-            while end < path.len() && path.byte(end) != '.' && path.byte(end) != '[' && path.byte(end) != '{' { end += 1u64 }
-        }
-        if end < path.len() && (path.byte(end) == '{' || path.byte(end) == '[' && (steps[i] is .Index { .. } || steps[i] is .Every || steps[i] is .EveryLike { .. })) {
-            end = closing(path, end) + 1u64
-        }
-        if follow(root, steps[0u64..i + 1u64]).is_empty() { break }
-    }
-    refused("arguments.nbtpath.nothing_found", [path[0u64..std.num.min(end, path.len())].clone()])
 }
