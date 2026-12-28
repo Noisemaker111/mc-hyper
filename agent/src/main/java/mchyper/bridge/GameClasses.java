@@ -3,9 +3,30 @@ package mchyper.bridge;
 
 import java.io.*;
 import java.lang.invoke.MethodHandles;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.*;
 
 final class GameClasses {
     private GameClasses() {}
+
+    private static final Pattern OURS = Pattern.compile("net/minecraft/[\\w/]*/(Hyper\\w+)");
+    /** Each class defined so far, with those of ours its code calls. */
+    private static final Map<String, Set<String>> CALLS = new ConcurrentHashMap<String, Set<String>>();
+
+    /** The first of ours this one calls, itself included, that is not in the game: its patch may have stood down, or its place in the game is not loaded yet. Null when all are there. */
+    static String missing(String name) {
+        Deque<String> todo = new ArrayDeque<String>(Collections.singleton(name));
+        Set<String> seen = new HashSet<String>();
+        while (!todo.isEmpty()) {
+            String n = todo.pop();
+            if (!seen.add(n)) continue;
+            Set<String> calls = CALLS.get(n);
+            if (calls == null) return n;
+            todo.addAll(calls);
+        }
+        return null;
+    }
 
     private static byte[] read(String file) throws IOException {
         InputStream s = mchyper.agent.Resources.open("mchyper/game/" + file);
@@ -16,7 +37,16 @@ final class GameClasses {
     }
 
     private static void define(MethodHandles.Lookup in, String name) throws Exception {
-        MethodHandles.Lookup.class.getMethod("defineClass", byte[].class).invoke(in, (Object) read(name + ".bin"));
+        byte[] code = read(name + ".bin");
+        MethodHandles.Lookup.class.getMethod("defineClass", byte[].class).invoke(in, (Object) code);
+        Set<String> calls = new HashSet<String>();
+        for (Matcher m = OURS.matcher(new String(code, "ISO-8859-1")); m.find(); ) calls.add(m.group(1));
+        String outer = name.split("\\$")[0];
+        calls.remove(outer);
+        if (outer.equals(name)) { // those inside it came first
+            for (Map.Entry<String, Set<String>> e : CALLS.entrySet()) if (e.getKey().startsWith(name + "$")) calls.addAll(e.getValue());
+        }
+        CALLS.put(name, calls);
     }
 
     /** Defines each class after those inside it. Null when every one was defined, else why not. */
