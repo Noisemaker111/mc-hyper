@@ -23,9 +23,9 @@ export const recordedList = () => readList(gunzipSync(readFileSync(join(RECORDED
 /** One cell of the stage: its commands, in the order of a batch. `read` answers are what is compared. */
 type At = { x: number; z: number };
 type Question = { thing: string; arrange: (a: At) => string[]; read: (a: At) => string[] };
-/** `wait`: seconds between arranging a batch and reading it. `ticks`: the game is held still and run exactly so far. */
+/** `wait`: seconds between arranging a batch and reading it. `after`: game ticks that must have run by then. `ticks`: the game is held still and run exactly so far. */
 /** `part`: the family it is asked with when `--only` names that one. */
-export type Family = { part?: string; name: string; wait: number; batch: number; dimension?: boolean; ticks?: number; direct?: (things: string[], rcon: Rcon) => Promise<[string, string[]][]>; questions: Question[] };
+export type Family = { part?: string; name: string; wait: number; after?: number; batch: number; dimension?: boolean; ticks?: number; direct?: (things: string[], rcon: Rcon) => Promise<[string, string[]][]>; questions: Question[] };
 
 const Y = 100;
 const at = (a: At, dy = 0, dx = 0, dz = 0) => `${a.x + dx} ${Y + dy} ${a.z + dz}`;
@@ -125,8 +125,8 @@ export function families(list: Thing[]): Family[] {
     { name: "blocks", wait: 1, batch: 64, questions: blocks },
     { name: "items", wait: 0.25, batch: 256, questions: items },
     { name: "creatures", wait: 0.5, batch: 64, questions: creatures },
-    { name: "crafting", wait: 1, batch: 64, questions: crafts },
-    { name: "cooking", wait: 12, batch: 256, questions: cooks },
+    { name: "crafting", wait: 1, after: 8, batch: 64, questions: crafts },
+    { name: "cooking", wait: 12, after: 240, batch: 256, questions: cooks },
     { name: "recipes", wait: 0, batch: 256, questions: recipes },
     { name: "machines", wait: 5, ticks: 60, batch: 64, questions: machines },
     { name: "network", wait: 0, batch: 100_000, direct: network, questions: of("network").map((t) => ({ thing: `network/${t.name}`, arrange: () => [], read: () => [] })) },
@@ -154,9 +154,10 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
   const gametime = async () => Number(/\d+/.exec(await of("time query gametime"))![0]);
   /** A slow server has not run its ticks in so many seconds: what is arranged is read once the ticks themselves ran. */
   const ticked = async (from: number, ticks: number) => {
-    for (let i = 0; (await gametime()) - from < ticks; i++) {
-      if (i > 1500) throw new Stopped(stage, "the game stopped ticking");
-      await Bun.sleep(200);
+    for (let now = await gametime(), moved = Date.now(); now - from < ticks; await Bun.sleep(200)) {
+      const next = await gametime();
+      if (next > now) (now = next), (moved = Date.now());
+      else if (Date.now() - moved > 120_000) throw new Stopped(stage, "the game stopped ticking");
     }
   };
   for (const line of ["gamerule spawnChunkRadius 8", "forceload add -16 -16 80 80", "gamerule doMobSpawning false", "gamerule doDaylightCycle false", "gamerule doWeatherCycle false", "gamerule randomTickSpeed 0", "gamerule sendCommandFeedback true"]) await of(line);
@@ -177,10 +178,10 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
       const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
       if (family.ticks) await of("tick freeze");
       for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await of(line);
-      const from = family.wait ? await gametime() : 0;
+      const due = family.ticks ?? family.after, from = due ? await gametime() : 0;
       if (family.ticks) await of(`tick step ${family.ticks}`);
       await Bun.sleep(family.wait * 1000);
-      if (family.wait) await ticked(from, family.ticks ?? family.wait * 20);
+      if (due) await ticked(from, due);
       for (const [i, q] of batch.entries()) {
         const answers: string[] = [];
         for (const line of q.read(cell(i))) answers.push(steady(await of(line)));
