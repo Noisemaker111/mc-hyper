@@ -349,7 +349,7 @@ fn chest_placement(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32)
 /// landed (`hit_x`, `hit_z` are 0..1 within the target cell).
 ///
 /// @derived net/minecraft/world/level/block/DoorBlock.getHinge
-priv fn door_hinge(host: WorldHost, dim: u8, pos: mc_world.BlockPos, facing: u64, hit_x: f32, hit_z: f32) -> str {
+priv fn door_hinge(host: WorldHost, dim: u8, pos: mc_world.BlockPos, facing: u64, hit_x: f64, hit_z: f64) -> str {
     let above: mc_world.BlockPos = step(pos, UP)
     let left: u64 = counter_clockwise(facing)
     let right: u64 = clockwise(facing)
@@ -364,8 +364,8 @@ priv fn door_hinge(host: WorldHost, dim: u8, pos: mc_world.BlockPos, facing: u64
     let door_right: bool = kind_of(low_right) == KIND_DOOR && shape_prop(low_right, "half") == "lower"
     if (door_left && !door_right) || weight > 0i32 { return "right" }
     if (door_right && !door_left) || weight < 0i32 { return "left" }
-    let right_of_middle: bool = (facing == EAST && hit_z > 0.5f32) || (facing == WEST && hit_z < 0.5f32)
-        || (facing == SOUTH && hit_x < 0.5f32) || (facing == NORTH && hit_x > 0.5f32)
+    let right_of_middle: bool = (facing == EAST && hit_z > 0.5) || (facing == WEST && hit_z < 0.5)
+        || (facing == SOUTH && hit_x < 0.5) || (facing == NORTH && hit_x > 0.5)
     if right_of_middle { "right" } else { "left" }
 }
 
@@ -433,21 +433,6 @@ pub fn updated_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u3
     if kind == KIND_STAIR { return shape_with(state, "shape", stair_shape(host, dim, pos, state)) }
     let group: u64 = if kind == KIND_FENCE_WOOD { FACT_FENCE_WOOD } else if kind == KIND_FENCE_NETHER { FACT_FENCE_NETHER } else { FACT_PANE }
     cross_shape(host, dim, pos, state, group, from)
-}
-
-/// The state a player's block takes in the cell it is placed into, before its neighbours react.
-///
-/// @derived net/minecraft/world/item/BlockItem.getPlacementState
-pub fn placed_shape(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, hit_x: f32, hit_z: f32) -> u32 {
-    let kind: u64 = kind_of(state)
-    if kind == KIND_CHEST { return chest_placement(host, dim, pos, state) }
-    if kind == KIND_DOOR {
-        return shape_with(state, "hinge", door_hinge(host, dim, pos, side_of(shape_prop(state, "facing")), hit_x, hit_z))
-    }
-    // The halves of a door, plant or bed are placed together; they have nothing to react to yet.
-    if kind == KIND_DOUBLE_PLANT || kind == KIND_BED { return state }
-    if kind == KIND_WIRE { return wire_connections(host, dim, pos, wire_cross(state)) }
-    updated_shape(host, dim, pos, state, NO_SIDE)
 }
 
 /// Right-clicking a door, trapdoor or fence gate that opens by hand swings it; a bed takes the

@@ -1,429 +1,113 @@
-/// What placing an item does, for every block item: the rows of `placement_1211.blood` (recorded
-/// from a stock 1.21.1 server) indexed by face, facing, pitch and cursor height, plus the few
-/// rules that depend on what is already there.
+/// A player's click with a block in hand: `placing.blood` says what goes where, and here it is put down, told to the
+/// players and taken out of the hand.
 ///
 /// @derived net/minecraft/world/item/BlockItem.place
 namespace mc_proto
-
-pub struct PlacedBlock {
-    pub dx: i32
-    pub dy: i32
-    pub dz: i32
-    pub state: u32
-}
 
 /// `DataVersion` of the first release that wrote one; 1.8's worlds have none.
 ///
 /// @derived net/minecraft/world/item/ItemBlock.onItemUse
 priv const FIRST_VERSIONED: i32 = 100
 
-/// The recorded row of one item, `<supports> <runs...>`; empty when it places nothing. Found by
-/// scanning the recording, which a click a player makes can easily afford.
-///
-/// @derived net/minecraft/world/item/BlockItem.place
-pub fn placement_row(item: i32) -> str {
-    let parts = placement_parts_1211()
-    let head: str = "P $item "
-    for p in 0u64..parts.len() {
-        let lines = parts[p].lines()
-        for i in 0u64..lines.len() {
-            if lines[i].starts_with(head) { return lines[i][head.len()..lines[i].len()].clone() }
-        }
-    }
-    ""
-}
-
-/// @derived net/minecraft/world/item/BlockItem.place
-priv fn number_of(word: str) -> i32 {
-    let value: i64 = std.num.parse_i64(word) catch {
-        std.Malformed { .. } => 0i64,
-        std.Overflow { .. } => 0i64,
-    }
-    value.to_i32()
-}
-
-/// The `index`th value of a row's `n*value` runs.
-///
-/// @derived net/minecraft/world/item/BlockItem.place
-priv fn run_at(words: Vec<str>, index: u64) -> str {
-    let seen: u64 = 0u64
-    for i in 1u64..words.len() {
-        let word = words[i].clone()
-        let star: u64 = word.find("*") catch { NotFound => word.len() }
-        let n: u64 = if star < word.len() { number_of(word[0u64..star].clone()).to_i64().to_u64() } else { 1u64 }
-        seen += n
-        if index < seen {
-            return if star < word.len() { word[(star + 1u64)..word.len()].clone() } else { word }
-        }
-    }
-    "0"
-}
-
-/// Vanilla's four horizontal facings in yaw order: south, west, north, east.
-///
-/// @derived net/minecraft/core/Direction.fromYRot
-fn yaw_quadrant(yaw: f32) -> u64 {
-    let turns: i64 = std.f64.floor(yaw.to_f64() / 90.0 + 0.5).to_i64()
-    (((turns % 4i64) + 4i64) % 4i64).to_u64()
-}
-
-/// 0 looking up, 1 level, 2 looking down, by the look vector's largest axis.
-///
-/// @derived net/minecraft/core/Direction.orderedByNearest
-priv fn pitch_bucket(yaw: f32, pitch: f32) -> u64 {
-    let radians: f64 = 0.017453292519943295
-    let y: f64 = yaw.to_f64() * radians
-    let p: f64 = pitch.to_f64() * radians
-    let s: f64 = std.f64.sin(y)
-    let c: f64 = std.f64.cos(y)
-    let ax: f64 = if s < 0.0 { 0.0 - s } else { s }
-    let az: f64 = if c < 0.0 { 0.0 - c } else { c }
-    let up: f64 = std.f64.sin(p)
-    let ay: f64 = if up < 0.0 { 0.0 - up } else { up }
-    let flat: f64 = std.f64.cos(p) * (if ax > az { ax } else { az })
-    if ay <= flat { 1u64 } else if pitch < 0.0f32 { 0u64 } else { 2u64 }
-}
-
-/// Position of one click among the 120 recorded ones (`oracle/placement.cjs` writes this order).
-///
-/// @derived net/minecraft/world/item/context/BlockPlaceContext.getNearestLookingDirections
-pub fn placement_context(face: i32, yaw: f32, pitch: f32, cursor_y: f32) -> u64 {
-    let f: u64 = if face < 0 || face > 5 { 1u64 } else { face.to_i64().to_u64() }
-    let look: u64 = yaw_quadrant(yaw) * 3u64 + pitch_bucket(yaw, pitch)
-    if f < 2u64 {
-        f * 12u64 + look
-    } else {
-        24u64 + (f - 2u64) * 24u64 + look * 2u64 + (if cursor_y > 0.5f32 { 1u64 } else { 0u64 })
-    }
-}
-
-/// The blocks a click places, relative to the target cell; empty when stock places nothing.
-/// Signs, banners and heads turn in 16 steps, so their `rotation` follows the exact yaw.
-///
-/// @derived net/minecraft/world/level/block/state/properties/RotationSegment.convertToSegment
-pub fn placed_blocks(row: str, face: i32, yaw: f32, pitch: f32, cursor_y: f32) -> Vec<PlacedBlock> {
-    let words = row.split(" ")
-    let index = placement_context(face, yaw, pitch, cursor_y)
-    let fields = run_at(words, index).split(":")
-    let out: Vec<PlacedBlock> = []
-    let state: u32 = number_of(fields[0u64].clone()).to_i64().to_u64().to_u32()
-    if state == 0u16 { return out }
-    out.push(PlacedBlock { dx: 0i32, dy: 0i32, dz: 0i32, state: exact_rotation(state, yaw) })
-    let i: u64 = 1u64
-    while i + 3u64 < fields.len() {
-        out.push(PlacedBlock {
-            dx: number_of(fields[i].clone()),
-            dy: number_of(fields[i + 1u64].clone()),
-            dz: number_of(fields[i + 2u64].clone()),
-            state: number_of(fields[i + 3u64].clone()).to_i64().to_u64().to_u32(),
-        })
-        i += 4u64
-    }
-    out
-}
-
-/// @derived net/minecraft/world/level/block/state/properties/RotationSegment.convertToSegment
-priv fn exact_rotation(state: u32, yaw: f32) -> u32 {
-    let .Some(recorded) = mc_world.state_prop(state, "rotation") else { return state }
-    let quadrant: i64 = yaw_quadrant(yaw).to_i64()
-    let turns: i64 = std.f64.floor(yaw.to_f64() / 22.5 + 0.5).to_i64()
-    let turned: i64 = (((number_of(recorded).to_i64() - quadrant * 4i64 + turns) % 16i64) + 16i64) % 16i64
-    mc_world.state_with_prop(state, "rotation", "${turned}")
-}
-
-/// Whether the block under the target carries an item that stone would not.
-///
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
-pub fn placement_supported(row: str, below: u32) -> bool {
-    let supports = row.split(" ")[0u64].split(",")
-    if supports[0u64] == "stone" { return true }
-    let under = mc_world.state_name(below)
-    let name: str = if under.starts_with("minecraft:") { under[10u64..under.len()].clone() } else { under }
-    for i in 0u64..supports.len() {
-        let want = supports[i].clone()
-        if name == want { return true }
-        if want == "sand" && name == "red_sand" { return true }
-        if want == "dirt" && (name == "coarse_dirt" || name == "podzol" || name == "rooted_dirt" || name == "moss_block" || name == "mud") { return true }
-    }
-    false
-}
-
-/// Blocks a placement goes into instead of next to.
-///
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canBeReplaced
-pub fn is_replaceable_state(state: u32) -> bool {
-    if mc_world.is_air_state(state) || mc_world.is_fluid_state(state) { return true }
-    let full = mc_world.state_name(state)
-    let name: str = if full.starts_with("minecraft:") { full[10u64..full.len()].clone() } else { full }
-    if name == "snow" { return state_prop_is(state, "layers", "1") }
-    name == "short_grass" || name == "nether_sprouts" || name == "fern" || name == "tall_grass" || name == "large_fern" || name == "dead_bush"
-        || name == "seagrass" || name == "tall_seagrass" || name == "fire" || name == "vine" || name == "glow_lichen"
-}
-
-/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
-priv fn state_prop_is(state: u32, key: str, value: str) -> bool {
-    mc_world.state_prop(state, key) is .Some(v) && v == value
-}
-
-/// Placing a block onto more of itself: a second slab, another candle, pickle, egg or snow layer.
-/// `clicked_face` is -1 when `existing` is the neighbouring cell rather than the clicked block.
-///
-/// @derived net/minecraft/world/level/block/SlabBlock.canBeReplaced
-pub fn stacked_state(existing: u32, placed: u32, clicked_face: i32, cursor_y: f32) -> Option<u32> {
-    if mc_world.state_name(existing) != mc_world.state_name(placed) { return .None }
-    if mc_world.state_prop(existing, "type") is .Some(kind) && (kind == "bottom" || kind == "top") {
-        // A chest also has a `type`, but never a bottom or a top one.
-        let upper: bool = clicked_face > 1 && cursor_y > 0.5f32
-        let lower: bool = clicked_face > 1 && cursor_y <= 0.5f32
-        let joins: bool = clicked_face < 0 || (kind == "bottom" && (clicked_face == 1 || upper)) || (kind == "top" && (clicked_face == 0 || lower))
-        if !joins { return .None }
-        return .Some(mc_world.state_with_prop(mc_world.state_with_prop(existing, "type", "double"), "waterlogged", "false"))
-    }
-    let counts: [str; 4] = ["layers", "candles", "pickles", "eggs"]
-    for i in 0u64..4u64 {
-        if mc_world.state_prop(existing, counts[i]) is .Some(have) {
-            if counts[i] == "layers" && clicked_face > 1 { return .None }
-            let next: i32 = number_of(have) + 1i32
-            let limit: i32 = if counts[i] == "layers" { 8i32 } else { 4i32 }
-            if next > limit { return .None }
-            return .Some(mc_world.state_with_prop(existing, counts[i], "${next}"))
-        }
-    }
-    .None
-}
-
 /// Places what the player is holding against the block they clicked.
 ///
-/// @derived net/minecraft/world/item/BlockItem.place
+/// @derived net/minecraft/world/item/BlockItem.useOn
 fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, existing_res: Result<u32, mc_world.WorldError>, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    let (cursor_x, cursor_y, cursor_z) = cursor
-    let gm: i32 = slots[actor_idx].conn.game_mode
-    let dim: u8 = slots[actor_idx].conn.dimension
     if existing_res is .Ok(under) && use_farm_item(mut slots, actor_idx, clicked, face, under, sequence, mut host) { return }
-    // Resolve the held item first: stacking on itself keeps the clicked cell.
-    let held_now: u64 = slots[actor_idx].conn.held_slot.to_u64()
-    let held_item: i32 = if held_now < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[held_now].is_empty() {
-        slots[actor_idx].conn.hotbar[held_now].item_id
-    } else {
-        0i32
-    }
-    let row: str = placement_row(held_item)
-    let yaw: f32 = slots[actor_idx].conn.yaw
-    let pitch: f32 = slots[actor_idx].conn.pitch
-    // Which form a torch, sign or button takes depends on the cell it goes into.
-    let beside: mc_world.BlockPos = if existing_res is .Ok(at_click) && !is_replaceable_state(at_click) { offset_by_face(clicked, face) } else { clicked }
-    // Scaffolding aimed at a cell that holds scaffolding is carried to the end of it.
-    let origin: mc_world.BlockPos = if existing_res is .Ok(under_click) && reach_kind(under_click) == 5u8 { clicked } else { beside }
-    let aimed = try host.get_block_in_dim(dim, origin)
-    let extends: bool = aimed is .Ok(there) && reach_kind(there) == 5u8 && is_scaffolding_item(held_item)
-    let sneaking: bool = slots[actor_idx].conn.sneaking
-    let end: Option<mc_world.BlockPos> = if extends { scaffold_end(host, dim, origin, face, yaw, sneaking) } else { .None }
-    if extends && end.is_none() {
-        reject_block_change(mut slots, actor_idx, origin, sequence, host)
-        return
-    }
-    let blocks: Vec<PlacedBlock> = if reach_blocks(host, dim, end ?? beside, held_item, pitch) is .Some(grown) {
-        grown
-    } else if row.is_empty() {
-        []
-    } else {
-        standing_blocks(host, dim, beside, row, face, yaw, pitch, cursor_y)
-    }
-    if !blocks.is_empty() && held_now < slots[actor_idx].conn.hotbar.len() {
-        blocks[0u64].state = placed_as_held(mut host.books, host.begun_in, slots[actor_idx].conn.hotbar[held_now], blocks[0u64].state)
-    }
-    let clicked_state: u32 = match existing_res {
-        .Ok(existing) => existing,
-        .Err(_) => mc_world.AIR_STATE,
-    }
-    let stacked: Option<u32> = if blocks.is_empty() { .None } else { stacked_state(clicked_state, blocks[0u64].state, face, cursor_y) }
-    let into_clicked: bool = stacked is .Some(_) || (!mc_world.is_air_state(clicked_state) && is_replaceable_state(clicked_state))
-    let target_pos: mc_world.BlockPos = if end is .Some(far) {
-        far
-    } else if into_clicked || mc_world.is_air_state(clicked_state) || mc_world.is_fluid_state(clicked_state) {
-        clicked
-    } else {
-        offset_by_face(clicked, face)
-    }
-    let target_res = try host.get_block_in_dim(dim, target_pos)
-    let target_state: u32 = match target_res {
-        .Ok(existing) => existing,
-        .Err(_) => mc_world.AIR_STATE,
-    }
-
-    // Player & mob AABB collision validation
-    // A block with no collision box (a plate, a torch) goes where a player or mob stands.
-    let solid: bool = blocks.is_empty() || !vanilla_passable(blocks[0u64].state)
-    let collides = false
-    if solid {
-        for pi in 0u64..slots.len() {
-            if slots[pi].active && slots[pi].conn.phase == ConnPhase.Play {
-                if block_intersects_player(target_pos, slots[pi].conn.x, slots[pi].conn.y, slots[pi].conn.z) {
-                    collides = true
-                    break
-                }
-            }
-        }
-    }
-    if solid && !collides && host.mobs.len() > 0u64 {
-        let mv = host.mobs.mobs.view_of()
-        for mi in 0u64..host.mobs.len() {
-            if block_intersects_mob(target_pos, mv.x[mi], mv.y[mi], mv.z[mi]) {
-                collides = true
-                break
-            }
-        }
-    }
-
-    // Resolve held hotbar item stack
     let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-    let held_stack = if hs < slots[actor_idx].conn.hotbar.len() {
-        slots[actor_idx].conn.hotbar[hs]
-    } else {
-        ItemStack.empty()
-    }
-    let merged: Option<u32> = if stacked is .Some(state) {
-        .Some(state)
-    } else if !blocks.is_empty() {
-        stacked_state(target_state, blocks[0u64].state, -1i32, cursor_y)
-    } else {
-        .None
-    }
-    let fits: bool = if merged is .Some(_) {
-        true
-    } else if blocks.is_empty() || !is_replaceable_state(target_state) {
-        false
-    } else {
-        let below = mc_world.BlockPos { x: target_pos.x, y: target_pos.y - 1, z: target_pos.z }
-        let below_res = try host.get_block_in_dim(dim, below)
-        let under: u32 = match below_res {
-            .Ok(existing) => existing,
-            .Err(_) => mc_world.AIR_STATE,
-        }
-        // The recorded supports only judge blocks whose own rule reads further than one cell.
-        let clear = (face != 1i32 || needs_support(blocks[0u64].state) || placement_supported(row, under))
-            && can_go(host, dim, target_pos, blocks[0u64].state)
-        for k in 1u64..blocks.len() {
-            let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
-            let spot_res = try host.get_block_in_dim(dim, at)
-            let spot: u32 = match spot_res {
-                .Ok(existing) => existing,
-                .Err(_) => mc_world.BEDROCK_1211_STATE,
-            }
-            if !is_replaceable_state(spot) { clear = false }
-        }
-        clear
-    }
+    let held: ItemStack = if hs < slots[actor_idx].conn.hotbar.len() { slots[actor_idx].conn.hotbar[hs] } else { ItemStack.empty() }
+    let row: Option<u64> = if held.is_empty() { .None } else { placing_row(held.item_id) }
+    if row is .Some(at) && nth_word(PLACING_CLASSES, PLACING_HOW[at].to_u64()) != "PlaceOnWaterBlockItem" && put_block(mut slots, actor_idx, clicked, face, cursor, sequence, at, held, mut host) { return }
+    // Carrots, potatoes and berries that do not go there are eaten.
+    if row is .Some(_) && start_consume(mut slots[actor_idx].conn) { slots[actor_idx].conn.using_offhand = slots[actor_idx].conn.crossed is .Some(_) }
+    let before: mc_world.BlockPos = if existing_res is .Ok(there) && !gives_place(host, there) { step(clicked, if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() }) } else { clicked }
+    reject_block_change(mut slots, actor_idx, before, sequence, host)
+}
 
-    if collides || !fits {
-        reject_block_change(mut slots, actor_idx, target_pos, sequence, host)
-        return
-    }
+/// Lily pads and frogspawn go on the water a player looks at, not on what is under it.
+///
+/// @derived net/minecraft/world/item/PlaceOnWaterBlockItem.use
+fn place_on_water(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let held: ItemStack = held_stack(slots[actor_idx].conn)
+    if held.is_empty() { return false }
+    let .Some(row) = placing_row(held.item_id) else { return false }
+    if nth_word(PLACING_CLASSES, PLACING_HOW[row].to_u64()) != "PlaceOnWaterBlockItem" { return false }
+    let .Some(met) = looked_at(slots[actor_idx].conn, host, true) else { return true }
+    let _ = put_block(mut slots, actor_idx, step(met.pos, UP), met.side.to_i64().to_i32(), (0.5f32, 0.5f32, 0.5f32), NO_SEQUENCE, row, held, mut host)
+    true
+}
 
-    let held_stack = slots[actor_idx].conn.hotbar[held_now]
-    let hs: u64 = held_now
-    let place_state: u32 = if merged is .Some(state) {
-        state
-    } else if held_stack.item_id == ITEM_WATER_BUCKET && dim == DIM_NETHER {
-        mc_world.AIR_STATE // water boils away in the Nether
-    } else if is_any_rail(blocks[0u64].state) {
-        mc_world.state_with_prop(blocks[0u64].state, "shape", if yaw_quadrant(yaw) % 2u64 == 0u64 { "north_south" } else { "east_west" })
-    } else if target_state == mc_world.WATER_STATE {
-        mc_world.state_with_prop(blocks[0u64].state, "waterlogged", "true")
-    } else {
-        blocks[0u64].state
+/// @derived net/minecraft/world/item/BlockItem.place
+priv fn put_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, row: u64, held: ItemStack, mut host: WorldHost) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let creative: bool = slots[actor_idx].conn.game_mode == 1
+    let click = Placing {
+        pos: clicked,
+        face: if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() },
+        hit: (cursor.0.to_f64(), cursor.1.to_f64(), cursor.2.to_f64()),
+        yaw: slots[actor_idx].conn.yaw,
+        pitch: slots[actor_idx].conn.pitch,
+        sneaking: slots[actor_idx].conn.sneaking,
+        into: true,
+        held: PLACING_BLOCK[row].to_u32(),
     }
-    // Where the click landed within the target cell, for the hinge of a door.
-    let hit_x: f32 = cursor_x + (clicked.x - target_pos.x).to_f32()
-    let hit_z: f32 = cursor_z + (clicked.z - target_pos.z).to_f32()
-    let shaped: u32 = if merged is .Some(_) { place_state } else { placed_shape(host, dim, target_pos, place_state, hit_x, hit_z) }
-    // What the placed cells held, to put back if a plugin refuses the placement.
-    let replaced: Vec<(mc_world.BlockPos, u32)> = []
-    if merged is .None {
-        for k in 1u64..blocks.len() {
-            let at = mc_world.BlockPos { x: target_pos.x + blocks[k].dx, y: target_pos.y + blocks[k].dy, z: target_pos.z + blocks[k].dz }
-            // A second half copies what the first became (a door's hinge).
-            let part: u32 = companion_state(shaped, place_state, blocks[k].state)
-            let set_res = try host.set_block_in_dim(dim, at, part)
-            if set_res is .Ok(was) {
-                replaced.push((at, was))
-                broadcast_block_update(mut slots, actor_idx, at, part, sequence, host)
-            }
-        }
-    }
-    let res = try host.set_block_in_dim(dim, target_pos, shaped)
-    if res is .Ok(was) {
-        if plugins_hear(host, PLUGIN_EVENT_PLACE) && !plugin_block_place(mut host, mut slots, actor_idx, target_pos, clicked, was, held_stack) {
-            replaced.push((target_pos, was))
-            for (at, old) in replaced.view_of() {
-                if (try host.set_block_in_dim(dim, at, old)) is .Ok(_) {
-                    broadcast_block_update(mut slots, actor_idx, at, old, sequence, host)
-                }
-            }
-            sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
-            return
-        }
-        host.metrics.blocks_placed += 1u64
-        did(mut slots[actor_idx].conn, "placed_block", mc_world.state_name(shaped).replace("minecraft:", ""))
-        if block_entity_kind_for_state(shaped) is .Some(be_kind) {
-            if dim == DIM_NETHER {
-                let _ = host.nether.block_entities.ensure_at(target_pos, be_kind)
-            } else if dim == DIM_END {
-                let _ = host.the_end.block_entities.ensure_at(target_pos, be_kind)
-            } else {
-                let _ = host.block_entities.ensure_at(target_pos, be_kind)
-            }
-            host.mark_chunk_dirty_save_in_dim(dim, target_pos.chunk_pos())
-        }
-        if mc_world.block_entity_type_1211(shaped) is .Some(19u8) { keep_banner(mut host, dim, target_pos, held_stack) }
-        // Consume 1 item in Survival mode (or empty a filled bucket) and sync ContainerSetSlotS2C
-        if gm == 0 && hs < slots[actor_idx].conn.hotbar.len() {
-            if held_stack.item_id == ITEM_WATER_BUCKET || held_stack.item_id == ITEM_LAVA_BUCKET {
-                slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id: ITEM_BUCKET, count: 1 }
-            } else {
-                slots[actor_idx].conn.hotbar[hs].count -= 1
-                if slots[actor_idx].conn.hotbar[hs].count <= 0 {
-                    slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
-                }
-            }
-            sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
+    let master: bool = creative && host.is_operator(slots[actor_idx].conn)
+    host.swap_dim(dim)
+    let formed: Option<(Placing, u32)> = if lands_at(host, click) is .Some(landed) { put_down(mut host, landed, row, master) } else { .None }
+    host.swap_dim(dim)
+    let .Some((spot, form)) = formed else { return false }
+    let pos: mc_world.BlockPos = spot.pos
+    let state: u32 = placed_as_held(mut host.books, host.begun_in, held, form)
+    if someone_in(slots, host, dim, pos, state) { return false }
+    let .Ok(was) = try host.get_block_in_dim(dim, pos) else { return false }
+    if plugins_hear(host, PLUGIN_EVENT_PLACE) {
+        // A plugin is asked with the block already there, and nothing has heard of it yet.
+        let _ = try host.set_block_in_dim(dim, pos, state)
+        let allowed: bool = plugin_block_place(mut host, mut slots, actor_idx, pos, clicked, was, held)
+        let left: u32 = peek(host, dim, pos)
+        if left == state || !allowed { let _ = try host.set_block_in_dim(dim, pos, was) }
+        if !allowed {
+            sync_hotbar_slot(mut slots[actor_idx].conn, slots[actor_idx].conn.held_slot.to_u64(), host.books)
+            return false
         }
         // A listener may have changed the block it was told of.
-        settle_change(mut host, dim, target_pos, was, shaped)
-        for (at, old) in replaced.view_of() {
-            if (try host.get_block_in_dim(dim, at)) is .Ok(part) { settle_change(mut host, dim, at, old, part) }
-        }
-        host.swap_dim(dim)
-        placed_by_hand(mut host, target_pos, shaped)
-        host.swap_dim(dim)
-        let now = try host.get_block_in_dim(dim, target_pos)
-        let placed_state: u32 = match now { .Ok(state) => state, .Err(_) => shaped }
-        broadcast_block_update(mut slots, actor_idx, target_pos, placed_state, sequence, host)
-        tell_block_entity(mut slots, mut host, dim, target_pos)
-        if !mc_world.is_air_state(placed_state) && !mc_world.is_fluid_state(placed_state) {
-            // Before 1.9 the placer's own game made no noise of it, so they are told too.
-            let deaf: u64 = if host.begun_in < FIRST_VERSIONED { slots.len() } else { actor_idx }
-            play_sound_except(
-                mut slots,
-                deaf,
-                dim,
-                block_place_sound(placed_state),
-                SOURCE_BLOCKS,
-                target_pos.x.to_f64() + 0.5,
-                target_pos.y.to_f64() + 0.5,
-                target_pos.z.to_f64() + 0.5,
-                1.0f32,
-                0.8f32,
-            )
-        }
-        if block_entity_kind_for_state(placed_state) is .Some(BlockEntityKind.Sign) {
-            let open_sign = encode_open_sign_editor(target_pos, true)
-            send_packet(mut slots[actor_idx].conn, S2C_OPEN_SIGN_EDITOR, open_sign.view_of())
-        }
-    } else {
-        let ack = encode_ack_block_change(sequence)
-        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+        if left != state { state = left }
     }
+    host.metrics.blocks_placed += 1u64
+    did(mut slots[actor_idx].conn, "placed_block", mc_world.state_name(state).replace("minecraft:", ""))
+    host.swap_dim(dim)
+    if block_entity_kind_for_state(state) is .Some(kind) { let _ = host.block_entities.ensure_at(pos, kind) }
+    let first: u64 = host.updates.changed.len()
+    let _ = set_down(mut host, pos, state, row)
+    let now: u32 = get_block_or_air(host, pos)
+    if same_kind(now, state) { placed_by_hand(mut host, pos, now) }
+    let placed: u32 = get_block_or_air(host, pos)
+    // The players are told of this one below.
+    let told: Vec<(u8, mc_world.BlockPos)> = []
+    for i in first..host.updates.changed.len() { if host.updates.changed[i] != (dim, pos) { told.push(host.updates.changed[i]) } }
+    while host.updates.changed.len() > first { let _ = try host.updates.changed.pop() }
+    for cell in told.view_of() { host.updates.changed.push(cell) }
+    host.swap_dim(dim)
+    if block_entity_kind_for_state(placed) is .Some(_) { host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos()) }
+    if mc_world.block_entity_type_1211(placed) is .Some(19u8) { keep_banner(mut host, dim, pos, held) }
+    if slots[actor_idx].conn.game_mode == 0 {
+        let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+        slots[actor_idx].conn.hotbar[hs].count -= 1
+        if slots[actor_idx].conn.hotbar[hs].count <= 0 { slots[actor_idx].conn.hotbar[hs] = ItemStack.empty() }
+        if nth_word(PLACING_CLASSES, PLACING_HOW[row].to_u64()) == "SolidBucketItem" { slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id: ITEM_BUCKET, count: 1 } }
+        sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
+    }
+    broadcast_block_update(mut slots, actor_idx, pos, placed, sequence, host)
+    tell_block_entity(mut slots, mut host, dim, pos)
+    if mc_world.is_air_state(placed) { return true }
+    // Before 1.9 the placer's own game made no noise of it, so they are told too.
+    let deaf: u64 = if host.begun_in < FIRST_VERSIONED { slots.len() } else { actor_idx }
+    play_sound_except(mut slots, deaf, dim, block_place_sound(placed), SOURCE_BLOCKS, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 1.0f32, 0.8f32)
+    if block_entity_kind_for_state(placed) is .Some(BlockEntityKind.Sign) {
+        let open_sign = encode_open_sign_editor(pos, true)
+        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SIGN_EDITOR, open_sign.view_of())
+    }
+    true
 }
 
 /// A banner keeps the layers and the name its item had.
@@ -444,13 +128,4 @@ priv fn keep_banner(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, from: 
     host.swap_dim(dim)
     keep_pack_tile(mut host, pos, .Some(own))
     host.swap_dim(dim)
-}
-
-/// @derived net/minecraft/world/level/block/DoorBlock.setPlacedBy
-priv fn companion_state(shaped: u32, recorded: u32, part: u32) -> u32 {
-    if shaped == recorded { return part }
-    if mc_world.state_prop(shaped, "hinge") is .Some(hinge) {
-        return mc_world.state_with_prop(part, "hinge", hinge)
-    }
-    part
 }

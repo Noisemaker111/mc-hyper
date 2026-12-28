@@ -19,6 +19,8 @@ priv fn side_supports(host: WorldHost, at: u64, side: u64, beside: u32) -> bool 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
 pub fn supported_at(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> bool {
     if reach_survives(host, dim, pos, state) is .Some(stays) { return stays }
+    // Under water a small dripleaf stands on whatever a flower would.
+    if is_on(state, "waterlogged") && short_name(state) == "small_dripleaf" && shape_prop(state, "half") == "lower" && supported_at(host, dim, pos, block_named("dandelion")) { return true }
     if !kind_survives(host, dim, pos, state) { return false }
     let (first, end) = vanilla_support_rule(state)
     for at in first..end {
@@ -55,21 +57,6 @@ pub fn needs_support(state: u32) -> bool {
     end > first || reach_kind(state) != 0u8
 }
 
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
-priv fn hangs_on(state: u32, side: u64) -> bool {
-    let (first, end) = vanilla_support_rule(state)
-    for at in first..end {
-        if support_side_1211(at) == side { return true }
-    }
-    false
-}
-
-/// @derived net/minecraft/world/level/block/state/properties/DirectionProperty
-priv fn faces_six_ways(state: u32) -> bool {
-    let up: u32 = mc_world.state_with_prop(state, "facing", "up")
-    mc_world.state_prop(up, "facing") is .Some(v) && v == "up"
-}
-
 /// @derived net/minecraft/world/level/block/WallHangingSignBlock
 priv fn wall_hanging(state: u32) -> bool { mc_world.state_name(state).ends_with("_wall_hanging_sign") }
 
@@ -98,15 +85,6 @@ priv fn can_hang(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -
 pub fn can_go(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> bool {
     supported_at(host, dim, pos, state) && (!wall_hanging(state) || can_hang(host, dim, pos, state))
 }
-
-/// @derived net/minecraft/world/level/block/FarmBlock.getStateForPlacement
-priv fn is_soil(state: u32) -> bool {
-    let name: str = mc_world.state_name(state)
-    name == "minecraft:farmland" || name == "minecraft:dirt_path"
-}
-
-/// @derived net/minecraft/world/level/block/Blocks.DIRT
-priv fn dirt() -> u32 { mc_world.block_default_state("minecraft:dirt") ?? mc_world.AIR_STATE }
 
 /// What is left of `state` when the neighbour on side `from` no longer holds it: nothing to
 /// report while it still stands. A waterlogged block leaves its water.
@@ -205,63 +183,4 @@ priv fn kind_survives(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u
         return if shape_prop(state, "half") == "upper" { same_kind(under, state) && shape_prop(under, "half") == "lower" } else { sturdy(host, under, UP) && update_kind(under) != ACTS_MAGMA }
     }
     true
-}
-
-/// Stock's order of the ways a player looks, the face they clicked first.
-///
-/// @derived net/minecraft/core/Direction.orderedByNearest
-priv fn looking_order(face: i32, yaw: f32, pitch: f32) -> Vec<u64> {
-    let tilt: f64 = pitch.to_f64() * 0.017453292519943295
-    let turn: f64 = 0.0 - yaw.to_f64() * 0.017453292519943295
-    let up_down: f64 = std.f64.sin(tilt)
-    let level: f64 = std.f64.cos(tilt)
-    let east_west: f64 = std.f64.sin(turn)
-    let south_north: f64 = std.f64.cos(turn)
-    let x: u64 = if east_west > 0.0 { 5u64 } else { 4u64 }
-    let y: u64 = if up_down < 0.0 { 1u64 } else { 0u64 }
-    let z: u64 = if south_north > 0.0 { 3u64 } else { 2u64 }
-    let ax: f64 = std.f64.abs(east_west) * level
-    let ay: f64 = std.f64.abs(up_down)
-    let az: f64 = std.f64.abs(south_north) * level
-    let (a, b, c): (u64, u64, u64) = if ax > az {
-        if ay > ax { (y, x, z) } else if az > ay { (x, z, y) } else { (x, y, z) }
-    } else if ay > az {
-        (y, z, x)
-    } else if ax > ay {
-        (z, x, y)
-    } else {
-        (z, y, x)
-    }
-    let opposed: u64 = (if face < 0 || face > 5 { 1u64 } else { face.to_i64().to_u64() }) ^ 1u64
-    let out: Vec<u64> = [opposed]
-    let order: [u64; 6] = [a, b, c, c ^ 1u64, b ^ 1u64, a ^ 1u64]
-    for i in 0u64..6u64 {
-        if order[i] != opposed { out.push(order[i]) }
-    }
-    out
-}
-
-/// Torches, signs, buttons, levers, ladders and the like: when the form this click would give
-/// has nothing to hold it, stock takes the first way the player looks that does.
-///
-/// @derived net/minecraft/world/item/StandingAndWallBlockItem.getPlacementState
-pub fn standing_blocks(host: WorldHost, dim: u8, pos: mc_world.BlockPos, row: str, face: i32, yaw: f32, pitch: f32, cursor_y: f32) -> Vec<PlacedBlock> {
-    let clicked = placed_blocks(row, face, yaw, pitch, cursor_y)
-    // Farmland and paths that cannot stay where they are put go down as dirt.
-    if !clicked.is_empty() && is_soil(clicked[0u64].state) && !supported_at(host, dim, pos, clicked[0u64].state) {
-        return [PlacedBlock { dx: 0i32, dy: 0i32, dz: 0i32, state: dirt() }]
-    }
-    // The recording held only the clicked block, so a face with nothing under the cell reads empty.
-    if !clicked.is_empty() && can_go(host, dim, pos, clicked[0u64].state) { return clicked }
-    // A block that can face any of six ways (an amethyst bud) takes the clicked face or nothing.
-    if !clicked.is_empty() && faces_six_ways(clicked[0u64].state) { return clicked }
-    let order = looking_order(face, yaw, pitch)
-    for i in 0u64..order.len() {
-        let toward: u64 = order[i]
-        let form = placed_blocks(row, (toward ^ 1u64).to_i64().to_i32(), yaw, pitch, cursor_y)
-        // A hanging sign on a wall hangs from a neighbour beside it, and nothing holds it up.
-        if !form.is_empty() && (hangs_on(form[0u64].state, toward) || toward > 1u64 && wall_hanging(form[0u64].state))
-            && can_go(host, dim, pos, form[0u64].state) { return form }
-    }
-    clicked
 }
