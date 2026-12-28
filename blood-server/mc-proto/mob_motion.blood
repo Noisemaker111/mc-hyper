@@ -318,10 +318,10 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
         if pushable_mob(host, mi) is .Some(b) { bodies.push(b) }
     }
-    if bodies.is_empty() { return }
     for si in 0u64..slots.len() {
         if pushable_player(slots.view_of(), si, DIM_OVERWORLD) is .Some(b) { bodies.push(b) }
     }
+    if bodies.len() < 2u64 { return }
     // From west to east: the place in 1/256 blocks above, the body's number below.
     let order: Vec<u64> = Vec.with_capacity<u64>(bodies.len())
     for i in 0u64..bodies.len() { order.push(((bodies[i].x + 3.0e7) * 256.0).to_i64().to_u64() << 24u64 | i) }
@@ -336,10 +336,12 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let dx: f64 = b.x - a.x
             if dx >= a.half + widest + 0.01 { break }
             let dz: f64 = b.z - a.z
-            if a.player && b.player || abs_f64(dx) >= a.half + b.half || abs_f64(dz) >= a.half + b.half || a.y >= b.y + b.tall || b.y >= a.y + a.tall { continue }
+            if abs_f64(dx) >= a.half + b.half || abs_f64(dz) >= a.half + b.half || a.y >= b.y + b.tall || b.y >= a.y + a.tall { continue }
             if !host.scores.teams.is_empty() && !host.scores.shoves(board_name(slots, host, a), board_name(slots, host, b)) { continue }
             crowds[i] += 1
             crowds[j] += 1
+            // Two players push each other in their own moves.
+            if a.player && b.player { continue }
             let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
             // Every mob pushes once a tick, so two mobs push each other twice; a player's own push is `player_shoves`.
             let times: f64 = if a.player || b.player { 1.0 } else { 2.0 }
@@ -352,7 +354,11 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for i in 0u64..bodies.len() {
         let body: Shoved = bodies[order[i] & 0xFFFFFFu64]
         let mi: u64 = body.at
-        if body.player || crowds[i] < most { continue }
+        if crowds[i] < most { continue }
+        if body.player {
+            if java_next_int(mut slots[body.at].conn.personal, 4) == 0 { let _died: bool = apply_damage_to_player(mut slots, body.at, 6.0f32, DAMAGE_TYPE_CRAMMING, 0, "was squished too much") }
+            continue
+        }
         let dice = mob_dice(host, mi)
         let squeezed: bool = java_next_int(mut dice, 4) == 0
         keep_dice(mut host, mi, dice)

@@ -174,7 +174,24 @@ priv fn own_cells(conn: ConnState, books: BookStore) -> Vec<ItemStack> {
     let cells = build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), 0u8, books.recipes)
     for i in 0u64..ARMOR_SLOTS { cells[5u64 + i] = conn.armor[i] }
     cells[OFFHAND_CELL] = conn.offhand
+    if !may_craft(conn, 2u64, books.recipes) { cells[0u64] = ItemStack.empty() }
     cells
+}
+
+/// Whether what the player has laid out may be made: under `doLimitedCrafting` only what their recipe book has unlocked, and
+/// whatever no recipe book shows.
+///
+/// @derived net/minecraft/world/inventory/RecipeCraftingHolder.setRecipeUsed
+pub fn may_craft(conn: ConnState, dim: u64, book: RecipeBook) -> bool {
+    if !conn.crafts_only_known { return true }
+    let .Some((name, _)) = grid_recipe(conn.craft_grid.view_of(), dim, book) else { return true }
+    knows_recipe(conn, name, book)
+}
+
+/// @derived net/minecraft/stats/RecipeBook.contains
+pub fn knows_recipe(conn: ConnState, name: str, book: RecipeBook) -> bool {
+    if !conn.crafts_only_known || conn.unlocked.known.contains(name) { return true }
+    name == "minecraft:repair_item" || book.special.contains(name)
 }
 
 /// Tells the client one place of its inventory, if it shows something else there.
@@ -214,6 +231,7 @@ fn sync_all_hotbar_slots(mut conn: ConnState, books: BookStore) { tell_window(mu
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.sendAllDataToRemote
 pub fn sync_container_window(mut conn: ConnState, window_id: u8, whole: bool, books: BookStore) {
     let cells = if window_id == 0u8 { own_cells(conn, books) } else { build_container_window_slots(conn.hotbar.view_of(), conn.craft_grid.view_of(), window_id, books.recipes) }
+    if window_id != 0u8 && !may_craft(conn, 3u64, books.recipes) { cells[0u64] = ItemStack.empty() }
     if table_answers(conn, window_id) { cells[0u64] = conn.table_craft.made }
     tell_window(mut conn, window_id, cells, whole, books)
 }
@@ -236,6 +254,10 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, mu
         take_table_craft(mut conn, pkt, mut host)
         if !made.is_empty() { crafted_by(mut conn, recipe, made, held_of(made, conn.hotbar.view_of(), 0u64, conn.carried) - had, grid, host.books.recipes) }
         ask_table_craft(mut conn, pkt.window_id, mut host)
+        sync_container_window(mut conn, pkt.window_id, false, host.books)
+        return
+    }
+    if pkt.slot == 0i16 && !may_craft(conn, if pkt.window_id == 0u8 { 2u64 } else { 3u64 }, host.books.recipes) {
         sync_container_window(mut conn, pkt.window_id, false, host.books)
         return
     }

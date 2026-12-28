@@ -210,6 +210,8 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
         let word: str = tokens[at]
         let rest = tokens[at + 1u64..tokens.len()]
         let next: Vec<Asker> = []
+        // Splitting by this very word counts already, unless it only moves.
+        let split: bool = forked || word == "as" || word == "at" || word == "if" || word == "unless" || word == "positioned" && rest.len() > 0u64 && rest[0] == "as"
         if rest.is_empty() { return (unknown_command(line), false) }
         match word {
             "run" => {
@@ -286,6 +288,9 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
             "anchored" | "facing" | "rotated" | "on" | "store" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
             _ => return (unknown_command(line), false),
         }
+        // Going on in as many places as the rule names, or more, it goes on in none; a command that has split says nothing of it.
+        let most: u64 = host.rules.number("maxCommandForkCount")
+        if !now.is_empty() && next.len() >= most { return (if split { "" } else { refused("command.forkLimit", ["$most"]) }, false) }
         now = move next
     }
     (unknown_command(line), false)

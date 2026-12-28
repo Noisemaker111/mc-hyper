@@ -1,0 +1,35 @@
+namespace mc_proto
+
+test "with limited crafting only an unlocked recipe gives anything" {
+    let book = RecipeBook.stock()
+    let conn = new_conn_state(1u64, 1, 0.5, 65.0, 0.5)
+    conn.craft_grid[0] = stack_named("oak_log", 1)
+    assert may_craft(conn, 2u64, book)
+    conn.crafts_only_known = true
+    assert !may_craft(conn, 2u64, book)
+    let _ = conn.unlocked.known.insert("minecraft:oak_planks")
+    assert may_craft(conn, 2u64, book)
+}
+
+test "execute goes on in fewer places than the rule names, or in none" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot(), empty_session_slot()]
+        for i in 0u64..3u64 {
+            slots[i].active = true
+            slots[i].conn.phase = ConnPhase.Play
+            slots[i].conn.entity_id = 1000 + i.to_u32().to_i32()
+            slots[i].conn.username = "p$i"
+        }
+        let cfg = ServerConfig.default()
+        let by = Asker { x: 0.5, y: 65.0, z: 0.5 }
+        let rule: u64 = for i in 0u64..host.rules.names.len() { if host.rules.names[i] == "maxCommandForkCount" { break i } } else { 0u64 }
+        for (most, day) in [("3", 1000i64), ("4", 77i64)] {
+            host.day_time = 1000i64
+            host.rules.values[rule] = most.clone()
+            let _ = execute_command(by, "execute as @a run time set 77".split(" ").view_of(), cfg, mut slots, mut host)
+            assert host.day_time == day
+        }
+        host.release()
+    }
+}
