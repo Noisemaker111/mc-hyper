@@ -15,6 +15,23 @@ priv fn is_lectern(state: u32) -> bool { state >= LECTERN_FIRST && state <= LECT
 /// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.getPageCount
 priv fn page_count(books: BookStore, book: ItemStack) -> i32 { content(books, book.data).pages.len().to_u32().to_i32() }
 
+/// Literal pages need no command context to finish resolving. Leave dynamic components
+/// unresolved until their selectors and scores can be evaluated in that context.
+/// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.resolveBook
+fn lectern_book(mut books: BookStore, held: ItemStack) -> ItemStack {
+    if held.data.book <= 0 { return held }
+    let book = content(books, held.data)
+    if !book.written || book.resolved { return held }
+    for page in book.pages.view_of() {
+        if !is_plain_component(page.text) { return held }
+        if page.filtered is .Some(text) && !is_plain_component(text) { return held }
+    }
+    book.resolved = true
+    let out = held
+    out.data.book = books.intern(move book)
+    out
+}
+
 /// Opens the book that lies on a lectern.
 ///
 /// @derived net/minecraft/world/level/block/LecternBlock.useWithoutItem
@@ -40,7 +57,7 @@ fn offer_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bloc
     if (try host.set_block_in_dim(dim, pos, next)) is .Err(_) { return .SkipDefault }
     host.swap_dim(dim)
     let at: u64 = host.block_entities.ensure_at(pos, BlockEntityKind.Lectern)
-    host.block_entities.entries[at].slots[0] = ItemStack { item_id: held.item_id, count: 1, data: held.data }
+    host.block_entities.entries[at].slots[0] = lectern_book(mut host.books, ItemStack { item_id: held.item_id, count: 1, data: held.data })
     host.block_entities.entries[at].page = 0
     host.block_entities.entries[at].dirty_save = true
     block_sound(mut host, pos, sound_id("item.book.put"), 1.0f32, 1.0f32, 0)

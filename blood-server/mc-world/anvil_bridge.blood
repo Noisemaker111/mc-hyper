@@ -1324,7 +1324,7 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
         let cook_total: i16 = if id_str == "minecraft:brewing_stand" {
             400i16
         } else {
-            compound_short_or(bc, "CookTimeTotal", 200i16)
+            compound_short_or(bc, "CookTimeTotal", 0i16)
         }
 
         let cooked: Vec<(str, i32)> = []
@@ -1365,6 +1365,11 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
         }
         if id_str == "minecraft:decorated_pot" && bc.find_index("sherds") is .Some(i) { kept.push(bc.entries[i].clone()) }
         if id_str == "minecraft:chiseled_bookshelf" && bc.find_index("last_interacted_slot") is .Some(i) { kept.push(bc.entries[i].clone()) }
+        if id_str == "minecraft:crafter" {
+            for key in ["disabled_slots", "triggered", "crafting_ticks_remaining"] {
+                if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
+            }
+        }
         for key in ["CustomName", "Lock", "components"] {
             if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
         }
@@ -1530,7 +1535,7 @@ priv fn over_stored_block_entity(stored: anvil.NbtCompound, built: anvil.NbtComp
     let out = anvil.NbtCompound.with_capacity(stored.entries.len() + built.entries.len())
     for e in stored.entries.view_of() {
         // These go away when the block no longer has them.
-        let gone: bool = (e.name == "Items" || e.name == "item" || e.name == "sherds" || e.name == "Book" || e.name == "Page" || e.name == "LootTable" || e.name == "LootTableSeed") && !built.contains(e.name)
+        let gone: bool = (e.name == "disabled_slots" || e.name == "Items" || e.name == "item" || e.name == "sherds" || e.name == "Book" || e.name == "Page" || e.name == "LootTable" || e.name == "LootTableSeed") && !built.contains(e.name)
         if !gone { out.push(e.name.clone(), e.tag.clone()) }
     }
     for e in built.entries.view_of() {
