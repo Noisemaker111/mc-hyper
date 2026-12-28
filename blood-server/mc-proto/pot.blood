@@ -1,0 +1,58 @@
+namespace mc_proto
+
+/// @derived net/minecraft/core/particles/ParticleTypes.DUST_PLUME
+priv const PARTICLE_DUST_PLUME: i32 = 101
+
+/// A pot holds one stack. A rejected item falls through to the pot's negative wobble.
+///
+/// @derived net/minecraft/world/level/block/DecoratedPotBlock.useItemOn
+fn offer_pot(mut slots: Vec<SessionSlot>, actor: u64, pos: mc_world.BlockPos, state: u32, held: ItemStack, mut host: WorldHost) -> BlockItemAction {
+    let dim = slots[actor].conn.dimension
+    host.swap_dim(dim)
+    let at = host.block_entities.ensure_at(pos, .DecoratedPot)
+    let _ = fill_owed_loot(mut host.block_entities.entries[at], mut host.loot)
+    let inside = host.block_entities.entries[at].slots[0]
+    if held.is_empty() || !inside.is_empty() && (!same_item(inside, held) || inside.count >= inside.limit()) {
+        host.swap_dim(dim)
+        return .Pass
+    }
+    let stack = if inside.is_empty() { held } else { inside }
+    stack.count = if inside.is_empty() { 1 } else { inside.count + 1 }
+    host.block_entities.entries[at].slots[0] = stack
+    host.block_entities.entries[at].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    let fill = stack.count.to_f32() / stack.limit().to_f32()
+    block_sound(mut host, pos, sound_id("block.decorated_pot.insert"), 1.0f32, 0.7f32 + 0.5f32 * fill, 0)
+    update_readers(mut host, pos, state)
+    host.swap_dim(dim)
+    note_block_event(mut host, dim, pos, 1, 0, state)
+    spend_held(mut slots[actor].conn, host.books)
+    send_particles(mut slots, dim, PARTICLE_DUST_PLUME, pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.2, pos.z.to_f64() + 0.5, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 7)
+    .Success
+}
+
+test "a decorated pot rejects different and excess items and keeps the stack on disk" {
+    let host = WorldHost.generate(0, 42u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let state = block_named("decorated_pot")
+    let _ = try host.set_block(pos, state)
+    let at = host.block_entities.ensure_at(pos, .DecoratedPot)
+    host.block_entities.entries[at].slots[0] = stack_named("stick", 63)
+    slots[0].conn.game_mode = 0
+    slots[0].conn.held_slot = 0i16
+    slots[0].conn.hotbar[0] = stack_named("brick", 2)
+    assert give_to_block(mut slots, 0u64, pos, NORTH, (0.5f32, 0.5f32, 0.0f32), state, mut host) == .Pass
+    assert slots[0].conn.hotbar[0].count == 2
+    slots[0].conn.hotbar[0] = stack_named("stick", 2)
+    assert give_to_block(mut slots, 0u64, pos, NORTH, (0.5f32, 0.5f32, 0.0f32), state, mut host) == .Success
+    assert give_to_block(mut slots, 0u64, pos, NORTH, (0.5f32, 0.5f32, 0.0f32), state, mut host) == .Pass
+    assert slots[0].conn.hotbar[0].count == 1
+    assert analog_signal(host, pos, state) == 15
+    let raw = host.block_entities.nbt_at(pos, host.books)
+    let restored = BlockEntityStore.new()
+    assert restored.load_at(pos, raw.view_of(), mut host.books)
+    assert restored.entries[0].slots[0].count == 64
+    assert same_item(restored.entries[0].slots[0], slots[0].conn.hotbar[0])
+    host.release()
+}
