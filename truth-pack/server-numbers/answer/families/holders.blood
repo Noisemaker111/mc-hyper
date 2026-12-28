@@ -5,15 +5,23 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if !thing.starts_with("block-entity/") && !thing.starts_with("block-entity-tick/") { return false }
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
-    if asked_word(words, "ticks") != "0" { return false }
+    let ticks: i64 = level_whole(asked_word(words, "ticks"))
     let holds: str = asked_word(words, "holds").replace("%20", " ").replace("%25", "%")
     let state: u32 = level_whole(asked_word(words, "state")).to_u64().to_u32()
     let middle = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     let at: mc_world.BlockPos = middle
     for up in 0i32..3i32 { if peek(host, DIM_OVERWORLD, off(middle, 0, up, 0)) == state { at = off(middle, 0, up, 0); break } }
-    if holds != "{}" || block_entity_kind_for_state(state).is_some() {
+    let kind: Option<BlockEntityKind> = block_entity_kind_for_state(state)
+    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
+    host.block_entities = BlockEntityStore.new()
+    if holds.starts_with("{") && (holds != "{}" || kind.is_some()) {
         let .Some(tags) = read_snbt(holds) else { out.push_byte(63u8); return true }
         if !install_block_data(tags, state, DIM_OVERWORLD, at, mut host) { out.push_byte(63u8); return true }
+    }
+    if ticks > 0i64 && kind is .Some(k) {
+        a.answer_holder_ticks(mut host, mut slots, mut out, at, k, ticks, level_whole(asked_word(words, "seed")), level_whole(asked_word(words, "near")).to_f64())
+        host.block_entities = BlockEntityStore.new()
+        return true
     }
     let seen: Map<str, str> = Map.new()
     if tile_data(DIM_OVERWORLD, at, mut host) is .Some(kept) {
@@ -32,6 +40,50 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     host.block_entities = BlockEntityStore.new()
     true
 }
+
+/// What so many ticks of the block at `at` do to it, to whoever stands `near` blocks off and to the world.
+fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, at: mc_world.BlockPos, kind: BlockEntityKind, ticks: i64, seed: i64, near: f64) needs { std.sys.Fs } {
+    asked_scene(mut host, mut slots, seed)
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5 + near
+    slots[1].conn.z = ASKED_Z.to_f64() + 0.5
+    host.set_day_time(6000i64)
+    host.rain_level = 0.0f32
+    host.dice = JavaRandom.from_long(seed)
+    host.chance = JavaRandom.from_long(seed)
+    for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+    let i: u64 = host.block_entities.ensure_at(at, kind)
+    let place: str = "at:${at.x - ASKED_X},${at.y - ASKED_Y},${at.z - ASKED_Z}"
+    let held: Map<str, str> = asked_kept(host, i, place)
+    let before = asked_wearing(slots[1].conn, mut host.books)
+    let known: Set<i32> = Set.new()
+    for m in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[m]) }
+    for n in 0i64..ticks {
+        host.world_age = 1001i64 + n
+        step_kept_block(mut slots, mut host, i)
+    }
+    let seen: Map<str, str> = Map.new()
+    asked_difference(held, asked_kept(host, i, place), mut seen)
+    let born = command_born(host, known)
+    if !born.is_empty() { seen.insert("came", born.clone()) }
+    host.updates.changed = []
+    send_world_notes(mut slots, mut host)
+    let heard = asked_heard(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() > 0u64 { seen.insert("blocks", (std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }).replace(" ", "+")) }
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+}
+
+/// Everything such a block saves, each under the place it stands at.
+priv fn asked_kept(host: WorldHost, i: u64, place: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for e in host.block_entities.entries[i].named.entries.view_of() { if e.name != "components" { asked_flat_one("$place.${e.name}", e.tag, mut out) } }
+    out
+}
+
 /// AskHolders.keeps uses the container, then its sided interface when present.
 priv fn container_questions(host: WorldHost, at: u64, mut seen: Map<str, str>) {
     let be = host.block_entities.entries[at]
