@@ -14,11 +14,23 @@ Run `mchyper-blood` inside a server folder with no arguments, or `mchyper-blood 
 | `mods/` has JARs, a loader other than Fabric or NeoForge | **Refused**, nothing written. `blood-jvm run-pack --pack <dir>` runs the folder's own modded server ([blood-jvm](../blood-jvm/README.md)). |
 | Paper/Spigot with `world_nether` / `world_the_end` folders | World is **read-only** (split dimensions are not read yet). |
 | `plugins/` has JARs | Each plugin's bytecode is run: see **Plugins** below. |
-| `online-mode=true` (the default) or `white-list=true` | Neither is enforced, so the server listens on `127.0.0.1` only. `--host` overrides. |
+| `online-mode=true` (the default) | Players prove who they are as on stock: see **Signing in** below. |
+
+### Signing in
+
+Login follows stock's: a key request, an AES-128/CFB8 connection, `hasJoined` on `sessionserver.mojang.com`, the profile and skin it names, compression, then the whitelist, player and address bans and the player limit, each refusing in stock's words. `prevent-proxy-connections`, `accepts-transfers` and `enable-status` are read; the lists (`whitelist.json`, `banned-players.json`, `banned-ips.json`, `ops.json`) are read at start. Without a server folder, `--online-mode true` turns it on; `--session-host` asks another service. Releases 1.8 to 26.4.1 sign in through Refract, except a 1.19 to 1.19.2 client that signs its reply.
+
+**Never tried with a real account.** It is checked against Mojang's own network classes and a made-up session service (`sign-in/`), and HTTPS to Mojang is Blood's TLS 1.3, which its authors call early and unaudited.
+
+```sh
+G=~/.mmt/game/1.21.1-server    # the 1.21.1 server jar and libraries
+java -cp "$G/server-named.jar:$(ls $G/libs/*.jar | tr '\n' ':')" blood-server/sign-in/VanillaJoin.java <mchyper-blood> <empty folder>
+NODE_PATH=<minecraft-protocol 1.68.0> node blood-server/sign-in/old_versions.cjs <mchyper-blood> <empty folder>
+```
 
 ### Players
 
-On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, XP and enchanting seed, game mode, dimension and position (`online-mode=false` folders use vanilla's offline UUID). Saving writes the fields stock writes (abilities, attributes, `OnGround`, `Brain` and the rest) and keeps every tag the server does not model: the off-hand, and item components on stacks that did not change, in the ender chest as in the inventory, and items it cannot read. A stack keeps its custom name, enchantments and wear wherever it goes: windows, hoppers, dispensers, drops, death and both save formats. An unreadable file is left alone, and the previous file is kept as `.dat_old`. Known gap: there is no Mojang authentication.
+On join, `playerdata/<uuid>.dat` supplies inventory, hotbar slot, health, food, XP and enchanting seed, game mode, dimension and position (`online-mode=false` folders use vanilla's offline UUID). Saving writes the fields stock writes (abilities, attributes, `OnGround`, `Brain` and the rest) and keeps every tag the server does not model: the off-hand, and item components on stacks that did not change, in the ender chest as in the inventory, and items it cannot read. A stack keeps its custom name, enchantments and wear wherever it goes: windows, hoppers, dispensers, drops, death and both save formats. An unreadable file is left alone, and the previous file is kept as `.dat_old`.
 
 Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchanted named sword, filled shulker box, chest plate, XP), `mchyper-blood` served and saved it, and stock vanilla then read every item back unchanged with no duplicate-entity warnings.
 

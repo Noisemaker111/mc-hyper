@@ -2,7 +2,8 @@
 
 Connect any Java Edition release from **1.8 to 26.4.1** to the normal
 `mchyper-blood` port. Refract is part of the server; no separate proxy or listening socket is
-required. The server runs a 1.21.1 world in offline mode, and 1.21.1 uses the native wire path.
+required. The server runs a 1.21.1 world, online or offline ([signing in](../blood-server/README.md#signing-in)), and 1.21.1
+uses the native wire path.
 
 ## Who can join
 

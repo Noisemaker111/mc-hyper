@@ -1,0 +1,764 @@
+/// Signing in: who a connection says it is, the proof of it where the server is in online mode, and
+/// whether that player may come in.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl
+namespace mc_proto
+
+/// Ticks a login may take before it is given up.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.MAX_TICKS_BEFORE_LOGIN
+priv const LOGIN_TICKS: u32 = 600u32
+/// Where the game asks who has signed in.
+///
+/// @derived com/mojang/authlib/yggdrasil/YggdrasilEnvironment
+pub const SESSION_HOST: str = "https://sessionserver.mojang.com"
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.State
+@derive(std.Eq, std.Show, Copy)
+pub enum LoginStep {
+    Hello,
+    Key,
+    Authenticating,
+    Verifying,
+    WaitingForDuplicate,
+    Switching,
+}
+
+/// A signed thing about a profile; the skin is the one named `textures`.
+///
+/// @derived com/mojang/authlib/properties/Property
+pub struct ProfileProperty {
+    pub name: str
+    pub value: str
+    pub signature: Option<str>
+}
+
+/// What a connection's login holds until it is over, and the profile it ends with.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.<init>
+pub struct LoginState {
+    pub step: LoginStep = LoginStep.Hello
+    /// The four bytes the client must send back encrypted.
+    pub challenge: Vec<u8> = []
+    pub ticks: u32 = 0u32
+    pub properties: Vec<ProfileProperty> = []
+    pub transferred: bool = false
+}
+
+/// The connection's ciphers, once the two sides share a secret.
+///
+/// @derived net/minecraft/network/Connection.setEncryptionKey
+pub struct Link {
+    pub opening: Cfb8
+    priv sealing: Cfb8
+    /// How many bytes at the front of what waits to be sent have been through the cipher already.
+    priv sealed: u64 = 0u64
+}
+
+pub fn Link.new(secret: [u8]) -> Link { Link { opening: Cfb8.new(secret), sealing: Cfb8.new(secret) } }
+
+/// Enciphers what has been queued since the last time.
+///
+/// @derived net/minecraft/network/CipherEncoder.encode
+pub fn Link.seal(mut link: Link, mut waiting: std.bytes.Bytes) {
+    let len: u64 = waiting.len()
+    if len > link.sealed {
+        link.sealing.seal(mut waiting.slice_mut(link.sealed, len))
+        link.sealed = len
+    }
+}
+
+/// That many enciphered bytes have left the front of the queue.
+pub fn Link.sent(mut link: Link, count: u64) { link.sealed -= std.num.min(count, link.sealed) }
+
+/// Deciphers what has just arrived, from byte `from` of the buffer on.
+///
+/// @derived net/minecraft/network/CipherDecoder.decode
+pub fn open_link(mut link: Option<Link>, mut arrived: std.bytes.Bytes, from: u64) {
+    let .Some(held) = std.mem.replace(mut link, .None) else { return }
+    let cipher = move held
+    cipher.opening.open(mut arrived.slice_mut(from, arrived.len()))
+    link = .Some(move cipher)
+}
+
+/// A question for the session service.
+///
+/// @derived com/mojang/authlib/yggdrasil/YggdrasilMinecraftSessionService.hasJoinedServer
+pub struct JoinQuestion {
+    pub conn_id: u64
+    pub name: str
+    pub server_hash: str
+    /// The player's address, only where proxies are refused.
+    pub ip: str
+}
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleKey
+pub enum Verdict {
+    Joined { uuid: Vec<u8>, properties: Vec<ProfileProperty> },
+    Unverified,
+    Unavailable,
+}
+
+pub struct JoinAnswer {
+    pub conn_id: u64
+    pub verdict: Verdict
+}
+
+/// @derived net/minecraft/server/players/BanListEntry
+pub struct Ban {
+    /// A dashed profile id, or an address.
+    pub who: str
+    pub reason: str
+    /// Seconds since 1970, `.None` for ever.
+    pub expires: Option<i64>
+}
+
+/// Who is kept out: `banned-players.json`, `banned-ips.json` and `whitelist.json`.
+///
+/// @derived net/minecraft/server/players/PlayerList
+pub struct Doors {
+    pub bans: Vec<Ban> = []
+    pub ip_bans: Vec<Ban> = []
+    pub whitelist_on: bool = false
+    /// Dashed profile ids.
+    pub whitelist: Vec<str> = []
+}
+
+/// The server's side of signing in: the key pair of an online server, the way to the thread that
+/// asks the session service, and who is kept out.
+///
+/// @derived net/minecraft/server/MinecraftServer.usesAuthentication
+pub linear struct SignDesk {
+    /// `.None` in offline mode.
+    pub key: Option<SignInKey> = .None
+    pub asks: std.sync.Sink<JoinQuestion>
+    pub answers: std.sync.Channel<JoinAnswer>
+    pub doors: Doors = Doors {}
+}
+
+pub fn SignDesk.new() -> SignDesk {
+    let asks: std.sync.Channel<JoinQuestion> = std.sync.Channel.unbounded<JoinQuestion>()
+    let to_ask = asks.sink()
+    std.sync.Channel.release(move asks)
+    SignDesk { asks: move to_ask, answers: std.sync.Channel.unbounded<JoinAnswer>() }
+}
+
+/// Letting go of the asking end is what ends the thread.
+pub fn SignDesk.release(move desk: SignDesk) {
+    let SignDesk { asks, answers, .. } = move desk
+    std.sync.Sink.release(move asks)
+    std.sync.Channel.release(move answers)
+}
+
+/// From here on `check_joins` is to run on another thread with these.
+pub fn WorldHost.share_sign_work(mut host: WorldHost) -> (std.sync.Channel<JoinQuestion>, std.sync.Sink<JoinAnswer>) {
+    let questions: std.sync.Channel<JoinQuestion> = std.sync.Channel.unbounded<JoinQuestion>()
+    let unused = std.mem.replace(mut host.sign.asks, questions.sink())
+    std.sync.Sink.release(move unused)
+    (move questions, host.sign.answers.sink())
+}
+
+// ---- Disconnect reasons -------------------------------------------------------------------------
+
+/// A `translatable` component as JSON, the form a login disconnect carries.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.createCodec
+fn translated(key: str, with: [str], extra: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"translate\":${json_string(key)}")
+    if with.len() > 0u64 {
+        out.push_str(",\"with\":[")
+        for i in 0u64..with.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str(json_string(with[i]))
+        }
+        out.push_byte(']')
+    }
+    if !extra.is_empty() { out.push_str(",\"extra\":[${extra}]") }
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => "{\"text\":\"Disconnected\"}" }
+}
+
+/// Tells a connection still logging in why, and closes it.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.disconnect
+fn login_disconnect(mut conn: ConnState, reason: str) {
+    let body = std.bytes.Bytes.with_capacity(reason.len() + 8u64)
+    write_string(mut body, reason)
+    send_packet(mut conn, 0x00, body.view_of())
+    conn.should_close = true
+}
+
+/// What `Connection` says when a packet breaks the rules: the exception's own words.
+///
+/// @derived net/minecraft/network/Connection.exceptionCaught
+fn login_fault(mut conn: ConnState, what: str) {
+    login_disconnect(mut conn, translated("disconnect.genericReason", ["Internal Exception: java.lang.IllegalStateException: ${what}"], ""))
+}
+
+// ---- Handshake ----------------------------------------------------------------------------------
+
+/// @derived net/minecraft/server/network/ServerHandshakePacketListenerImpl.handleIntention
+fn handle_intention(mut conn: ConnState, payload: [u8], cfg: ServerConfig) fails { WireError } {
+    let (proto, p1) = read_varint(payload, 0u64)?
+    let (_addr, p2) = read_string(payload, p1)?
+    let (_port, p3) = read_u16_be(payload, p2)?
+    let (intent, _p4) = read_varint(payload, p3)?
+    conn.protocol_version = proto
+    if intent == 1 {
+        conn.phase = ConnPhase.Status
+        if !cfg.enable_status { conn.should_close = true }
+    } else if intent == 2 || intent == 3 {
+        conn.phase = ConnPhase.Login
+        if intent == 3 && !cfg.accepts_transfers {
+            login_disconnect(mut conn, translated("multiplayer.disconnect.transfers_disabled", [], ""))
+            return
+        }
+        conn.login.transferred = intent == 3
+        if proto != 767 {
+            let key: str = if proto < 754 { "multiplayer.disconnect.outdated_client" } else { "multiplayer.disconnect.incompatible" }
+            login_disconnect(mut conn, translated(key, ["1.21.1"], ""))
+        }
+    } else {
+        conn.should_close = true
+        conn.phase = ConnPhase.Closed
+    }
+}
+
+// ---- Login --------------------------------------------------------------------------------------
+
+/// @derived net/minecraft/util/StringUtil.isValidPlayerName
+fn valid_player_name(name: str) -> bool {
+    if name.len() > 16u64 { return false }
+    for i in 0u64..name.len() {
+        if name.byte(i) <= 32u8 || name.byte(i) >= 127u8 { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/network/FriendlyByteBuf.readByteArray
+priv fn read_byte_array(payload: [u8], at: u64) -> (Vec<u8>, u64) fails { WireError } {
+    let (n, p) = read_varint(payload, at)?
+    if n < 0 || p + n.to_u64() > payload.len() { fail WireError.InvalidLength }
+    let out: Vec<u8> = []
+    for i in p..(p + n.to_u64()) { out.push(payload[i]) }
+    (move out, p + n.to_u64())
+}
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl
+fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) needs { std.sys.Stdio } fails { WireError } {
+    if packet_id == 0x00 {
+        handle_hello(mut conn, payload, cfg, host)?
+    } else if packet_id == 0x01 {
+        handle_key(mut conn, payload, cfg, host)?
+    } else if packet_id == 0x02 || packet_id == 0x04 {
+        // Nothing was asked of the client, neither a custom query nor a cookie.
+        login_disconnect(mut conn, translated("multiplayer.disconnect.unexpected_query_response", [], ""))
+    } else if packet_id == 0x03 && conn.login.step != LoginStep.Switching {
+        login_fault(mut conn, "Unexpected login acknowledgement packet")
+    } else if packet_id == 0x03 && host.pack.runs() {
+        ask_pack_to_configure(mut conn, mut host)
+    } else if packet_id == 0x03 {
+        // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
+        conn.phase = ConnPhase.ConfigWaitKnownPacks
+        let brand = std.bytes.Bytes.with_capacity(32u64)
+        write_string(mut brand, "minecraft:brand")
+        write_string(mut brand, "vanilla")
+        send_packet(mut conn, 0x01, brand.view_of())
+        let features = std.bytes.Bytes.with_capacity(24u64)
+        write_varint(mut features, 1)
+        write_string(mut features, "minecraft:vanilla")
+        send_packet(mut conn, 0x0c, features.view_of())
+        send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
+    } else {
+        fail WireError.InvalidData
+    }
+}
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleHello
+priv fn handle_hello(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: WorldHost) needs { std.sys.Stdio } fails { WireError } {
+    if conn.login.step != LoginStep.Hello {
+        login_fault(mut conn, "Unexpected hello packet")
+        return
+    }
+    let (name, p1) = read_string(payload, 0u64)?
+    if p1 + 16u64 > payload.len() { fail WireError.Truncated }
+    if !valid_player_name(name) {
+        login_fault(mut conn, "Invalid characters in username")
+        return
+    }
+    conn.username = name.clone()
+    conn.uuid.clear()
+    if host.sign.key.is_none() {
+        if cfg.offline_uuids {
+            conn.uuid = offline_player_uuid(name)
+        } else {
+            for i in 0u64..16u64 { conn.uuid.push(payload[p1 + i]) }
+        }
+        conn.login.step = LoginStep.Verifying
+        return
+    }
+    if conn.login.challenge.is_empty() {
+        std.sys.Stdio.eprintln("mchyper-blood: no random bytes for a login challenge")
+        conn.should_close = true
+        return
+    }
+    conn.login.step = LoginStep.Key
+    if host.sign.key is .Some(key) {
+        let body = std.bytes.Bytes.with_capacity(200u64)
+        write_string(mut body, "")
+        write_varint(mut body, key.public_der.len().to_i64().to_i32())
+        body.push_bytes(key.public_der.view_of())
+        write_varint(mut body, 4)
+        body.push_bytes(conn.login.challenge.view_of())
+        write_bool(mut body, true)
+        send_packet(mut conn, 0x01, body.view_of())
+    }
+}
+
+/// The client's secret: from here the connection is enciphered both ways and the session service is
+/// asked whether this player told it of this server.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleKey
+priv fn handle_key(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: WorldHost) fails { WireError } {
+    if conn.login.step != LoginStep.Key {
+        login_fault(mut conn, "Unexpected key packet")
+        return
+    }
+    let (sealed_secret, p1) = read_byte_array(payload, 0u64)?
+    let (sealed_challenge, _) = read_byte_array(payload, p1)?
+    if host.sign.key is .Some(key) {
+        take_secret(mut conn, key, sealed_secret.view_of(), sealed_challenge.view_of(), cfg, host)
+    } else {
+        login_fault(mut conn, "Protocol error")
+    }
+}
+
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleKey
+priv fn take_secret(mut conn: ConnState, key: SignInKey, sealed_secret: [u8], sealed_challenge: [u8], cfg: ServerConfig, host: WorldHost) {
+    let challenge: Option<Vec<u8>> = key.decrypt(sealed_challenge)
+    let secret: Option<Vec<u8>> = key.decrypt(sealed_secret)
+    let sound: bool = challenge is .Some(c) && c.view_of() == conn.login.challenge.view_of()
+    let .Some(secret) = secret else {
+        login_fault(mut conn, "Protocol error")
+        return
+    }
+    if !sound || secret.len() != 16u64 {
+        login_fault(mut conn, "Protocol error")
+        return
+    }
+    let none: [u8] = []
+    let hash: str = server_hash(none, secret.view_of(), key.public_der.view_of())
+    conn.link = .Some(Link.new(secret.view_of()))
+    conn.login.step = LoginStep.Authenticating
+    let ip: str = if cfg.prevent_proxy { dotted(conn.peer) } else { "" }
+    let _ = host.sign.asks.try_send(JoinQuestion { conn_id: conn.id, name: conn.username.clone(), server_hash: hash, ip })
+}
+
+/// The address of an accepted socket, 0 when there is none to ask.
+fn peer_of(raw_fd: i32) -> u32 needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let found: u32 = try { std.os.peer_addr(fd)? } catch { std.os.Errno { .. } => 0u32 }
+    let _ = std.os.into_raw(move fd)
+    found
+}
+
+/// @derived java/net/Inet4Address.getHostAddress
+fn dotted(address: u32) -> str {
+    "${address >> 24u32}.${(address >> 16u32) & 255u32}.${(address >> 8u32) & 255u32}.${address & 255u32}"
+}
+
+// ---- Who may come in ----------------------------------------------------------------------------
+
+priv fn standing(expires: Option<i64>, now: i64) -> bool {
+    match expires {
+        .None => true,
+        .Some(at) => at > now,
+    }
+}
+
+/// The date of 1970 plus `days`.
+priv fn civil_date(days: i64) -> (i64, i64, i64) {
+    let z: i64 = days + 719468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    (yoe + era * 400i64 + (if month <= 2i64 { 1i64 } else { 0i64 }), month, day)
+}
+
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let doy: i64 = (153i64 * (if month > 2i64 { month - 3i64 } else { month + 9i64 }) + 2i64) / 5i64 + day - 1i64
+    era * 146097i64 + yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy - 719468i64
+}
+
+priv fn two_digits(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+
+/// `yyyy-MM-dd 'at' HH:mm:ss z`, in UTC.
+///
+/// @derived net/minecraft/server/players/PlayerList.BAN_DATE_FORMAT
+fn ban_date(seconds: i64) -> str {
+    let (y, m, d) = civil_date(seconds / 86400i64)
+    let rest: i64 = seconds % 86400i64
+    "${y}-${two_digits(m)}-${two_digits(d)} at ${two_digits(rest / 3600i64)}:${two_digits(rest / 60i64 % 60i64)}:${two_digits(rest % 60i64)} UTC"
+}
+
+/// The digits of `text` from `from` to `to`.
+priv fn date_digits(text: str, from: u64, to: u64) -> Option<i64> {
+    if to > text.len() { return .None }
+    let out: i64 = 0i64
+    for i in from..to {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        out = out * 10i64 + (c - '0').to_i64()
+    }
+    .Some(out)
+}
+
+/// `yyyy-MM-dd HH:mm:ss Z` as seconds since 1970; anything else, `forever` too, never ends.
+///
+/// @derived net/minecraft/server/players/BanListEntry.DATE_FORMAT
+fn ban_expiry(text: str) -> Option<i64> {
+    if text.len() != 25u64 { return .None }
+    let y = date_digits(text, 0u64, 4u64)?
+    let mo = date_digits(text, 5u64, 7u64)?
+    let d = date_digits(text, 8u64, 10u64)?
+    let h = date_digits(text, 11u64, 13u64)?
+    let mi = date_digits(text, 14u64, 16u64)?
+    let s = date_digits(text, 17u64, 19u64)?
+    let zone = date_digits(text, 21u64, 23u64)? * 3600i64 + date_digits(text, 23u64, 25u64)? * 60i64
+    let east: i64 = if text.byte(20u64) == '-' { -zone } else { zone }
+    .Some(days_of(y, mo, d) * 86400i64 + h * 3600i64 + mi * 60i64 + s - east)
+}
+
+/// The rows of one of the lists, `key` naming the field that says who.
+///
+/// @derived net/minecraft/server/players/StoredUserList.load
+priv fn read_list(server_dir: str, file: str, key: str) -> Vec<Ban> needs { std.sys.Fs } {
+    let found: Vec<Ban> = []
+    let read = try std.sys.Fs.read(std.path.join(server_dir, file))
+    let .Ok(raw) = read else { return move found }
+    let rows = std.json.Cursor.new(raw.view_of())
+    loop {
+        let elem = rows.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(entry) = elem else { break }
+        let who: str = entry.str_or(key, "") catch { std.json.Bad { .. } => "" }
+        if who.is_empty() { continue }
+        let reason: str = entry.str_or("reason", "Banned by an operator.") catch { std.json.Bad { .. } => "Banned by an operator." }
+        let until: str = entry.str_or("expires", "forever") catch { std.json.Bad { .. } => "forever" }
+        found.push(Ban { who: ascii_lower(who), reason, expires: ban_expiry(until) })
+    }
+    move found
+}
+
+/// @derived net/minecraft/server/dedicated/DedicatedPlayerList.<init>
+pub fn read_doors(server_dir: str, whitelist_on: bool) -> Doors needs { std.sys.Fs } {
+    let listed: Vec<str> = []
+    for row in read_list(server_dir, "whitelist.json", "uuid").view_of() { listed.push(row.who.clone()) }
+    Doors {
+        bans: read_list(server_dir, "banned-players.json", "uuid"),
+        ip_bans: read_list(server_dir, "banned-ips.json", "ip"),
+        whitelist_on,
+        whitelist: move listed,
+    }
+}
+
+priv fn ban_reason(key: str, ban: Ban) -> str {
+    let extra: str = match ban.expires {
+        .None => "",
+        .Some(at) => translated("multiplayer.disconnect.${key}.expiration", [ban_date(at)], ""),
+    }
+    translated("multiplayer.disconnect.${key}.reason", [ban.reason.clone()], extra)
+}
+
+/// Why this profile may not come in, `.None` when it may.
+///
+/// @derived net/minecraft/server/players/PlayerList.canPlayerLogin
+pub fn login_refusal(doors: Doors, operators: [Operator], uuid: str, address: str, online: u64, max_players: i32, now: i64) -> Option<str> {
+    for ban in doors.bans.view_of() {
+        if ban.who == uuid && standing(ban.expires, now) { return .Some(ban_reason("banned", ban)) }
+    }
+    let operator: bool = for op in operators { if op.uuid == uuid { break true } } else { false }
+    let listed: bool = for who in doors.whitelist.view_of() { if who == uuid { break true } } else { false }
+    if doors.whitelist_on && !operator && !listed {
+        return .Some(translated("multiplayer.disconnect.not_whitelisted", [], ""))
+    }
+    for ban in doors.ip_bans.view_of() {
+        if ban.who == address && standing(ban.expires, now) { return .Some(ban_reason("banned_ip", ban)) }
+    }
+    let bypass: bool = for op in operators { if op.uuid == uuid && op.bypasses_limit { break true } } else { false }
+    if online.to_i64() >= max_players.to_i64() && !bypass {
+        return .Some(translated("multiplayer.disconnect.server_full", [], ""))
+    }
+    .None
+}
+
+// ---- The tick -----------------------------------------------------------------------------------
+
+/// Tells a player already in the world that the same profile is logging in again, and closes them.
+///
+/// @derived net/minecraft/server/players/PlayerList.disconnectAllPlayersWithProfile
+priv fn drop_duplicates(mut slots: Vec<SessionSlot>, newcomer: u64) -> bool {
+    let uuid: Vec<u8> = slots[newcomer].conn.uuid.clone()
+    let found: bool = false
+    for i in 0u64..slots.len() {
+        if i == newcomer || !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.uuid != uuid { continue }
+        found = true
+        if slots[i].conn.should_close { continue }
+        // Past login a component travels as NBT.
+        let key: str = "multiplayer.disconnect.duplicate_login"
+        let tag = std.bytes.Bytes.with_capacity(64u64)
+        tag.push_byte(10u8)
+        tag.push_byte(8u8)
+        tag.push_u16_be(9u16)
+        tag.push_str("translate")
+        tag.push_u16_be(key.len().to_u16())
+        tag.push_str(key)
+        tag.push_byte(0u8)
+        send_packet(mut slots[i].conn, S2C_DISCONNECT, tag.view_of())
+        slots[i].conn.should_close = true
+    }
+    found
+}
+
+/// @derived net/minecraft/network/protocol/login/ClientboundGameProfilePacket.write
+priv fn send_profile(mut conn: ConnState) {
+    let body = std.bytes.Bytes.with_capacity(64u64 + conn.username.len())
+    body.push_bytes(conn.uuid.view_of())
+    write_string(mut body, conn.username)
+    write_profile_properties(mut body, conn.login.properties.view_of())
+    // Strict error handling.
+    write_bool(mut body, true)
+    send_packet(mut conn, 0x02, body.view_of())
+    conn.login.step = LoginStep.Switching
+}
+
+/// @derived net/minecraft/network/codec/ByteBufCodecs.GAME_PROFILE_PROPERTIES
+pub fn write_profile_properties(mut body: std.bytes.Bytes, properties: [ProfileProperty]) {
+    write_varint(mut body, properties.len().to_i64().to_i32())
+    for property in properties {
+        write_string(mut body, property.name)
+        write_string(mut body, property.value)
+        match property.signature {
+            .Some(signature) => {
+                write_bool(mut body, true)
+                write_string(mut body, signature)
+            },
+            .None => write_bool(mut body, false),
+        }
+    }
+}
+
+/// Takes in what the session service has said.
+priv fn take_verdicts(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    while host.sign.answers.try_recv() is .Ok(answer) {
+        let JoinAnswer { conn_id, verdict } = move answer
+        let at: u64 = for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.id == conn_id { break i }
+        } else { slots.len() }
+        // Gone, or given up on, while the question was out.
+        if at == slots.len() || slots[at].conn.should_close || slots[at].conn.login.step != LoginStep.Authenticating { continue }
+        match verdict {
+            .Joined { uuid, properties } => {
+                slots[at].conn.uuid = move uuid
+                slots[at].conn.login.properties = move properties
+                slots[at].conn.login.step = LoginStep.Verifying
+            },
+            .Unverified => login_disconnect(mut slots[at].conn, translated("multiplayer.disconnect.unverified_username", [], "")),
+            .Unavailable => login_disconnect(mut slots[at].conn, translated("multiplayer.disconnect.authservers_down", [], "")),
+        }
+    }
+}
+
+/// Lets in, or turns away, whoever's profile is known. Returns whether anything was said.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.verifyLoginAndFinishConnectionSetup
+pub fn login_turn(mut slots: Vec<SessionSlot>, cfg: ServerConfig, mut host: WorldHost) -> bool needs { std.sys.Clock } {
+    take_verdicts(mut slots, host)
+    let said: bool = false
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Login { continue }
+        if slots[i].conn.should_close {
+            said = true
+            continue
+        }
+        let step: LoginStep = slots[i].conn.login.step
+        if step == LoginStep.Verifying {
+            said = true
+            let uuid: str = dashed_uuid(slots[i].conn.uuid.view_of())
+            let online: u64 = count_online_players(slots.view_of()).to_i64().to_u64()
+            let refusal = login_refusal(host.sign.doors, host.operators.view_of(), uuid, dotted(slots[i].conn.peer), online, cfg.max_players, std.time.wall_ns() / 1_000_000_000i64)
+            if refusal is .Some(reason) {
+                login_disconnect(mut slots[i].conn, reason)
+                continue
+            }
+            if cfg.compression_threshold >= 0 {
+                let body = std.bytes.Bytes.with_capacity(8u64)
+                write_varint(mut body, cfg.compression_threshold)
+                send_packet(mut slots[i].conn, 0x03, body.view_of())
+                slots[i].conn.compression_threshold = cfg.compression_threshold
+            }
+            if drop_duplicates(mut slots, i) {
+                slots[i].conn.login.step = LoginStep.WaitingForDuplicate
+            } else {
+                send_profile(mut slots[i].conn)
+            }
+        } else if step == LoginStep.WaitingForDuplicate && !drop_duplicates(mut slots, i) {
+            said = true
+            send_profile(mut slots[i].conn)
+        }
+    }
+    said
+}
+
+/// Counts a tick against every login not yet over.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.tick
+pub fn login_tick(mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Login || slots[i].conn.should_close { continue }
+        if slots[i].conn.login.ticks == LOGIN_TICKS {
+            login_disconnect(mut slots[i].conn, translated("multiplayer.disconnect.slow_login", [], ""))
+        }
+        slots[i].conn.login.ticks += 1u32
+    }
+}
+
+// ---- The session service ------------------------------------------------------------------------
+
+/// `URLEncoder.encode(text, UTF_8)`.
+///
+/// @derived com/mojang/authlib/HttpAuthenticationService.buildQuery
+fn query_encoded(text: str) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let c: u8 = text.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '*' || c == '_' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((c >> 4u8).to_u64()))
+            out.push_byte(digits.byte((c & 15u8).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// A profile id written with or without dashes, as its sixteen bytes; empty when it is neither.
+priv fn profile_id(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for i in 0u64..text.len() {
+        let c: u8 = text.byte(i)
+        if c == '-' { continue }
+        let nibble: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10u8 }
+            else { return [] }
+        match high {
+            .None => high = .Some(nibble),
+            .Some(h) => {
+                out.push(h * 16u8 + nibble)
+                high = .None
+            },
+        }
+    }
+    if out.len() != 16u64 { return [] }
+    move out
+}
+
+priv fn read_properties(root: std.json.Cursor) -> Vec<ProfileProperty> fails { std.json.Bad } {
+    let found: Vec<ProfileProperty> = []
+    let .Some(list) = root.get_field("properties")? else { return move found }
+    loop {
+        let .Some(entry) = list.next_elem()? else { break }
+        let signature: str = entry.str_or("signature", "")?
+        found.push(ProfileProperty {
+            name: entry.str_or("name", "")?,
+            value: entry.str_or("value", "")?,
+            signature: if signature.is_empty() { .None } else { .Some(signature) },
+        })
+    }
+    move found
+}
+
+/// What an answer of the session service means: a failure to reach or read it is `Unavailable`, a
+/// refusal or an empty answer `Unverified`.
+///
+/// @derived com/mojang/authlib/minecraft/client/MinecraftClient.readInputStream
+pub fn session_verdict(status: u16, body: [u8]) -> Verdict {
+    if body.len() == 0u64 {
+        return if status >= 500u16 { .Unavailable } else { .Unverified }
+    }
+    let root = std.json.Cursor.new(body)
+    try {
+        if status >= 400u16 {
+            let error: str = root.str_or("error", "")?
+            let named: bool = for known in ["ForbiddenOperationException", "multiplayer.access.banned", "FORCED_USERNAME_CHANGE", "InsufficientPrivilegesException"] {
+                if ascii_lower(error) == ascii_lower(known) { break true }
+            } else { false }
+            return if status >= 500u16 && !named { Verdict.Unavailable } else { Verdict.Unverified }
+        }
+        let uuid = profile_id(root.str_or("id", "")?)
+        if uuid.is_empty() { return Verdict.Unverified }
+        Verdict.Joined { uuid: move uuid, properties: read_properties(root)? }
+    } catch {
+        std.json.Bad { .. } => Verdict.Unavailable,
+    }
+}
+
+/// @derived com/mojang/authlib/yggdrasil/YggdrasilMinecraftSessionService.hasJoinedServer
+pub fn has_joined_url(base: str, question: JoinQuestion) -> str {
+    let url: str = "${base}/session/minecraft/hasJoined?username=${query_encoded(question.name)}&serverId=${query_encoded(question.server_hash)}"
+    if question.ip.is_empty() { url } else { "${url}&ip=${query_encoded(question.ip)}" }
+}
+
+priv fn answer_joins(
+    asks: std.sync.Channel<JoinQuestion>, answers: std.sync.Sink<JoinAnswer>, base: str,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+    // Plain HTTP and a private address are for a session service of the server owner's own.
+    let own: bool = base != SESSION_HOST
+    let config = http.ClientFetchConfig { allow_http: own, allow_private_ips: own }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        loop {
+            let question: JoinQuestion = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+            let request = http.ClientRequest.get(has_joined_url(base, question))
+                .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 10_000, idle_ms: 5_000 })
+            let outcome = try http.Client.execute(request)
+            let verdict: Verdict = match outcome {
+                .Ok(response) => session_verdict(response.status, response.body.view_of()),
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("mchyper-blood: the session service could not be asked about ${question.name}: ${error}")
+                    Verdict.Unavailable
+                },
+            }
+            let _ = answers.try_send(JoinAnswer { conn_id: question.conn_id, verdict })
+        }
+    }
+}
+
+/// Asks the session service what is asked, four at a time, until the server lets go of the asking end.
+///
+/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleKey
+pub fn check_joins(
+    asks: std.sync.Channel<JoinQuestion>, answers: std.sync.Sink<JoinAnswer>, base: str,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+    scope {
+        let second = fork { answer_joins(asks, answers, base) }
+        let third = fork { answer_joins(asks, answers, base) }
+        let fourth = fork { answer_joins(asks, answers, base) }
+        answer_joins(asks, answers, base)
+        second.join_ok()
+        third.join_ok()
+        fourth.join_ok()
+    }
+}

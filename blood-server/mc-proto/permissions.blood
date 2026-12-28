@@ -8,6 +8,8 @@ pub struct Operator {
     pub name: str
     pub uuid: str
     pub level: u8
+    /// `bypassesPlayerLimit`: comes in though the server is full.
+    pub bypasses_limit: bool = false
 }
 
 /// The commands that need an operator, by the level each asks for. `tps`, `mods`, `dim`, `craft` and
@@ -47,7 +49,8 @@ fn read_operators(server_dir: str) -> Vec<Operator> needs { std.sys.Fs } {
         let uuid: str = entry.str_or("uuid", "") catch { std.json.Bad { .. } => "" }
         let level: i64 = entry.i64_or("level", 0i64) catch { std.json.Bad { .. } => 0i64 }
         if uuid.is_empty() || level < 1i64 { continue }
-        found.push(Operator { name, uuid: ascii_lower(uuid), level: std.num.min(level, 4i64).to_u64().to_u8() })
+        let bypasses_limit: bool = entry.bool_or("bypassesPlayerLimit", false) catch { std.json.Bad { .. } => false }
+        found.push(Operator { name, uuid: ascii_lower(uuid), level: std.num.min(level, 4i64).to_u64().to_u8(), bypasses_limit })
     }
     move found
 }
@@ -79,7 +82,7 @@ fn record_operator(mut host: WorldHost, conn: ConnState, making: bool) -> bool {
     let id: str = dashed_uuid(conn.uuid.view_of())
     let kept: Vec<Operator> = []
     for op in host.operators.view_of() {
-        if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level }) }
+        if op.uuid != id { kept.push(Operator { name: op.name.clone(), uuid: op.uuid.clone(), level: op.level, bypasses_limit: op.bypasses_limit }) }
     }
     if (kept.len() < host.operators.len()) == making { return false }
     if making { kept.push(Operator { name: conn.username.clone(), uuid: id, level: 4u8 }) }
@@ -99,7 +102,7 @@ fn save_operators(host: WorldHost) -> bool needs { std.sys.Fs } {
     if host.ops_file.is_empty() { return true }
     let rows: Vec<str> = []
     for op in host.operators.view_of() {
-        rows.push("  {\n    \"uuid\": \"${op.uuid}\",\n    \"name\": \"${op.name}\",\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": false\n  }")
+        rows.push("  {\n    \"uuid\": \"${op.uuid}\",\n    \"name\": \"${op.name}\",\n    \"level\": ${op.level},\n    \"bypassesPlayerLimit\": ${op.bypasses_limit}\n  }")
     }
     let text: str = "[\n${std.text.join(rows, ",\n")}\n]"
     let wrote = try std.sys.Fs.write(host.ops_file, std.bytes.of_str(text))

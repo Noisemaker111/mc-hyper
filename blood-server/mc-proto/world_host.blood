@@ -36,6 +36,16 @@ pub struct ServerConfig {
     pub offline_uuids: bool
     /// Game mode of a player with no saved data.
     pub game_mode: i32
+    /// `server.properties` `online-mode`: players prove who they are to the session service.
+    pub online_mode: bool = false
+    /// Where that is asked.
+    pub session_host: str = SESSION_HOST
+    /// `prevent-proxy-connections`: the session service is told the player's address.
+    pub prevent_proxy: bool = false
+    /// `accepts-transfers`: players another server sends here are taken.
+    pub accepts_transfers: bool = false
+    /// `enable-status`: the server answers the list's ping.
+    pub enable_status: bool = true
     pub difficulty: u8 = 1u8
     /// `server.properties` `simulation-distance`, as clients are told it.
     pub simulation_distance: i32 = 10
@@ -196,6 +206,8 @@ pub linear struct WorldHost {
     pub operators: Vec<Operator> = []
     /// Where they are saved, `""` without a server folder.
     pub ops_file: str = ""
+    /// Signing in, and who is kept out.
+    pub sign: SignDesk
     /// The game's loot tables, and how far the world's random sequences have been drawn.
     pub loot: LootData = LootData.empty()
     pub scores: ScoreBoard = ScoreBoard {}
@@ -395,6 +407,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         chunk_cache,
         chunk_index,
         ground: GroundMaker.new(mc_world.OverworldGenEngine.new(seed.to_i64())),
+        sign: SignDesk.new(),
         nether_gen: mc_world.FarGenEngine.new(seed.to_i64(), overworld.NETHER, ""),
         end_gen: mc_world.FarGenEngine.new(seed.to_i64(), overworld.END, ""),
         nether: DimWorld.new(DIM_NETHER),
@@ -771,6 +784,7 @@ pub fn WorldHost.load_or_generate(
         chunk_cache,
         chunk_index,
         ground: GroundMaker.new(move overworld_gen),
+        sign: SignDesk.new(),
         nether_gen,
         end_gen,
         nether: DimWorld.new(DIM_NETHER),
@@ -1525,9 +1539,10 @@ priv fn floor_f64_i32_wh(v: f64) -> i32 {
 
 /// Cleanly releases all linear `Shared<Mutex<Region>>` handles across Overworld, Nether, and End.
 pub fn WorldHost.release(move host: WorldHost) {
-    let WorldHost { regions, nether, the_end, ground, .. } = move host
+    let WorldHost { regions, nether, the_end, ground, sign, .. } = move host
     regions.release()
     ground.release()
+    sign.release()
     nether.release()
     the_end.release()
 }

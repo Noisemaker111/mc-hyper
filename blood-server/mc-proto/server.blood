@@ -169,10 +169,24 @@ priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: SessionSlot, 
 
 priv fn poll_flush_tx(mut slot: SessionSlot) -> bool needs { std.sys.Net } {
     if slot.relay.mode == refract.M_PASSTHROUGH {
-        return poll_flush_wire(slot.raw_fd, mut slot.conn.tx)
+        return flush_link(slot.raw_fd, mut slot.conn.link, mut slot.conn.tx)
     }
-    poll_flush_wire(slot.raw_fd, mut slot.relay.to_client) &&
+    flush_link(slot.raw_fd, mut slot.conn.link, mut slot.relay.to_client) &&
         !(slot.relay.mode == refract.M_CLOSED && slot.relay.to_client.len() == 0u64)
+}
+
+/// Sends what waits, enciphered first where the connection is.
+///
+/// @derived net/minecraft/network/CipherEncoder.encode
+priv fn flush_link(raw_fd: i32, mut link: Option<Link>, mut waiting: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let .Some(held) = std.mem.replace(mut link, .None) else { return poll_flush_wire(raw_fd, mut waiting) }
+    let cipher = move held
+    cipher.seal(mut waiting)
+    let queued: u64 = waiting.len()
+    let ok: bool = poll_flush_wire(raw_fd, mut waiting)
+    cipher.sent(queued - waiting.len())
+    link = .Some(move cipher)
+    ok
 }
 
 /// Flushes all active sockets that have pending outgoing bytes, closing any broken peers.
@@ -259,7 +273,7 @@ pub fn serve_live_20tps(
     cfg: ServerConfig,
     shared: SharedPayloads,
     move host: WorldHost,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { std.sys.IoError } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { std.sys.IoError } {
     let lib = load_refract("", "") catch {
         std.sys.IoError { kind, path } => {
             host.release()
@@ -276,7 +290,7 @@ pub fn serve_live_20tps_with_rcon(
     shared: SharedPayloads,
     lib: refract.Library,
     move host: WorldHost,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { std.sys.IoError } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { kind, path } => {
             host.release()
@@ -415,6 +429,9 @@ pub fn serve_live_20tps_with_rcon(
                             want_write: false,
                             conn: new_conn_state(cid, 0, host.spawn_x, host.spawn_y, host.spawn_z),
                         }
+                        slots[idx].conn.peer = peer_of(raw_fd)
+                        // Stock's challenge is four bytes drawn for each connection.
+                        slots[idx].conn.login.challenge = try { std.sys.Random.bytes(4u64)? } catch { std.os.Errno { .. } => [] }
                         slots[idx].relay.motd = cfg.motd.clone()
                         slots[idx].relay.max_players = cfg.max_players
                         let tok = std.sys.Token { raw: idx + TOKEN_CONN_BASE }
@@ -520,7 +537,9 @@ pub fn serve_live_20tps_with_rcon(
                             loop {
                                 let fd = std.os.from_raw(slots[idx].raw_fd)
                                 let r: i32 = try {
+                                    let had: u64 = slots[idx].conn.rx.len()
                                     let n = std.sys.Net.recv_upto(fd, mut slots[idx].conn.rx, 16_384u64)?
+                                    open_link(mut slots[idx].conn.link, mut slots[idx].conn.rx, had)
                                     if n == 0u64 { 2 } else { 1 }
                                 } catch {
                                     std.sys.IoError { kind, .. } => {
@@ -568,6 +587,7 @@ pub fn serve_live_20tps_with_rcon(
         }
 
         if pack_joins_turn(mut slots, mut host) { flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions) }
+        if login_turn(mut slots, cfg, mut host) { flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions) }
 
         // Service 20 TPS tick deadline whenever reached
         let tick_now: u64 = std.perf.now_ns()
@@ -577,6 +597,7 @@ pub fn serve_live_20tps_with_rcon(
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             host.wall_s = std.time.wall_ns() / 1_000_000_000i64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
+            login_tick(mut slots)
             send_held_maps(mut slots, host.block_entities.maps)
             flush_all_pending(mut poller, mut slots, lib, cfg, shared, mut host, mut actions)
             let autosave: bool = cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64 && host.autosave_off == 0u8
@@ -634,9 +655,9 @@ pub fn serve_live_20tps_with_rcon(
 }
 
 /// Parses CLI flags and runs the unified pure-Blood MC 1.21.1 server.
-pub fn run_cli_server() -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } { run_server(std.os.args().view_of()) }
+pub fn run_cli_server() -> u8 needs { std.tasks.Tasks, std.sys.Random, std.os.Libc, std.sys.TlsRoots, std.sys.Dns, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } { run_server(std.os.args().view_of()) }
 
-pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Random, std.os.Libc, std.sys.TlsRoots, std.sys.Dns, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, jvm.AotBridgeC, jvm.HostLibs } {
     let cfg = ServerConfig.default()
     // Drop-in mode: `--pack <server dir>`, or started with no inputs inside a server folder.
     let pack_dir: str = ""
@@ -659,6 +680,7 @@ pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std
         }
     }
     let plugins = PluginHost.empty()
+    let white_list: bool = false
     let read_only_reason: str = ""
     if !pack_dir.is_empty() {
         // Plugins and mods run on a Java heap; nothing is open or printed yet, so the program may start again for it.
@@ -673,10 +695,8 @@ pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std
         }
         std.sys.Stdio.eprintln("mchyper-blood: drop-in ${pack.dir}: loader=${pack.loader} mod_jars=${pack.mod_jars} plugins=${pack.plugins.plugins.len()} world=${pack.world_dir}")
         if !pack.java.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: ${pack.java}") }
-        if pack.online_mode || pack.white_list {
-            std.sys.Stdio.eprintln("mchyper-blood: online-mode/white-list are not enforced yet, so listening on 127.0.0.1 only (--host overrides)")
-        }
         read_only_reason = pack.read_only_reason.clone()
+        white_list = pack.white_list
         modded = pack.mod_jars > 0u64
         cfg.aot_cache_dir = pack.aot_cache_dir.clone()
         plugins = std.mem.replace(mut pack.plugins, PluginHost.empty())
@@ -757,6 +777,12 @@ pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std
             i += 1u64
         } else if a == "--replay-out" && i + 1u64 < args.len() {
             replay_out = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--online-mode" && i + 1u64 < args.len() {
+            cfg.online_mode = args[i + 1u64] == "true"
+            i += 2u64
+        } else if a == "--session-host" && i + 1u64 < args.len() {
+            cfg.session_host = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--motd" && i + 1u64 < args.len() {
             cfg.motd = args[i + 1u64].clone()
@@ -906,6 +932,7 @@ pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std
         host.playerdata_dir = players_dir(cfg.world_dir)
         host.operators = read_operators(pack_dir)
         host.ops_file = std.path.join(pack_dir, "ops.json")
+        host.sign.doors = read_doors(pack_dir, white_list)
         let jar: str = game_jar(pack_dir)
         let templates: u64 = Shared.with_mutex(host.ground.land) { mut eng => if eng.router.structures is .Some(lib) { lib.templates.len() } else { 0u64 } }
         std.sys.Stdio.eprintln(if templates > 0u64 { "mchyper-blood: structures from ${templates} stock templates" } else { "mchyper-blood: NO STRUCTURE TEMPLATES, so new ground has no stock villages: cannot read ${jar}" })
@@ -978,6 +1005,19 @@ pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std
         rcon_raw_fd = std.os.into_raw(move rlistener)
     }
 
+    if cfg.online_mode {
+        // A new pair each start, as stock makes its own.
+        let made = try SignInKey.generate()
+        let .Ok(key) = made else {
+            std.sys.Stdio.eprintln("mchyper-blood: online-mode needs random bytes for its key, and the system gave none")
+            host.pack.close()
+            host.release()
+            std.sys.Net.close_quiet(move listener)
+            return 1u8
+        }
+        host.sign.key = .Some(move key)
+    }
+
     let n_chunks: u64 = host.chunk_cache.len()
     let n_regions: u64 = host.regions.len()
     let n_mobs: u64 = host.mobs.len()
@@ -997,12 +1037,19 @@ pub fn run_server(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.FsSys, std
     let exit_code: u8 = try {
         // The ground is made beside the world, which ends that thread as it is let go.
         let GroundWork { land, asks, made, world_dir, packed } = host.share_ground_work()
+        // Session checks too wait on a thread of their own, as stock's authenticator does.
+        let (questions, verdicts) = host.share_sign_work()
+        let session_host: str = cfg.session_host.clone()
         let served = scope {
             let maker = fork { make_ground(asks, made, move land.share(), world_dir, packed) }
+            let checker = fork { check_joins(questions, verdicts, session_host) }
             let served = try serve_live_20tps_with_rcon(listener, rcon_raw_fd, cfg, shared, lib, move host)
             maker.join_ok()
+            checker.join_ok()
             served
         }
+        std.sync.Channel.release(move questions)
+        std.sync.Sink.release(move verdicts)
         std.sync.Channel.release(move asks)
         std.sync.Sink.release(move made)
         Shared.release_mutex(move land)
