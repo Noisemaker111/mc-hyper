@@ -73,15 +73,41 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
         let pieces = ["leather_helmet", "leather_chestplate", "leather_leggings", "leather_boots"]
         for i in 0u64..4u64 { slots[1].conn.armor[i] = asked_item(pieces[i]) }
     }
+    let look = asked_word(words, "looks").split(",")
+    if look.len() == 2u64 {
+        slots[1].conn.yaw = (std.num.parse_f64(look[0]) catch { _ => 0.0 }).to_f32()
+        slots[1].conn.pitch = (std.num.parse_f64(look[1]) catch { _ => 0.0 }).to_f32()
+    }
+    slots[1].conn.sneaking = asked_word(words, "sneaks") == "1"
+    for effect in asked_word(words, "effects").split(",") {
+        let pair = effect.split(":")
+        if pair.len() != 2u64 { continue }
+        let .Some(power) = effect_by_name("minecraft:${pair[0]}") else { return false }
+        let amplifier: i32 = (std.num.parse_i64(pair[1]) catch { _ => 0i64 }).to_i32()
+        carry_effect(mut slots, 1u64, ActiveEffect { id: power, amplifier, ticks: 200 })
+    }
     let before = asked_wearing(slots[1].conn, mut host.books)
     let back: ItemStack = st
     let accepted: bool = false
+    let action: str = ""
     if finish {
         if food_nutrition(id).is_none() && name != "milk_bucket" { return false }
         finish_drink(mut slots, 1u64, mut host)
         back = slots[1].conn.hotbar[0]
         // Here the caller has yet to put the returned vessel in the emptied hand.
         if back.item_id != id { slots[1].conn.hotbar[0] = ItemStack.empty() }
+    } else if use_spawn_egg(mut slots[1].conn, mut host) is .Some(result) {
+        action = result.clone()
+        back = slots[1].conn.hotbar[0]
+        let came: Vec<str> = []
+        let mv = host.mobs.mobs.view_of()
+        for i in 0u64..host.mobs.len() {
+            if mv.alive[i] == mc_tick.MOB_GONE { continue }
+            let place: str = "${asked_number(mv.x[i] - ASKED_X.to_f64() - 0.5)},${asked_number(mv.y[i] - ASKED_Y.to_f64())},${asked_number(mv.z[i] - ASKED_Z.to_f64() - 0.5)}"
+            came.push("${mc_tick.mob_kind_name(mv.kind[i])}@$place~${asked_number(mv.vx[i])},${asked_number(mv.vy[i])},${asked_number(mv.vz[i])}")
+        }
+        came.sort()
+        if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     } else if !equipment_slot_name(id).is_empty() && equipment_slot_name(id) != "offhand" {
         accepted = equip_held(mut slots[1].conn, host.books)
         if accepted {
@@ -93,12 +119,13 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
     } else if raise_shield(mut slots[1].conn, false) || start_trident(mut slots[1].conn) {
         accepted = using_flags(slots[1].conn) != 0u8
     } else { return false }
-    let result: str = if finish { "" } else if accepted { "CONSUME," } else { "FAIL," }
+    let result: str = if finish { "" } else if !action.is_empty() { "$action," } else if accepted { "CONSUME," } else { "FAIL," }
     let stack: str = if back.is_empty() { "empty" } else { asked_stack(back, host.books.extras) }
     seen.insert("answer", "$result$stack")
     let now = asked_wearing(slots[1].conn, mut host.books)
     asked_difference(before, now, mut seen)
     let heard: str = asked_heard(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    asked_clear(mut host, mut slots)
     true
 }
