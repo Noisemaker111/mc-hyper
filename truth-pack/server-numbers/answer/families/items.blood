@@ -166,6 +166,28 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         slots[1].conn.hotbar[0u64] = st
         wear_held(mut slots[1].conn, attack_wear(st), seed.to_u64().to_u32().to_i32(), host.books)
         if slots[1].conn.hotbar[0u64].data.damage != 0 { seen.insert("Inventory.0.components.damage", "${slots[1].conn.hotbar[0u64].data.damage}") }
+    } else if asks == "item-interactLivingEntity" {
+        let target = asked_helper(mut host, asked_word(words, "whom"), 0.0, 1.5)
+        let .Some(mi) = host.mobs.find_index_by_id(target) else { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
+        // AskMobs.helper creates a persistent, silent mob with no AI.
+        let tags = mob_tags(host, mi)
+        for key in ["PersistenceRequired", "Silent", "NoAI"] { tags.set(key.clone(), nbt_flag(true)) }
+        be_as_tagged(mut host, mi, move tags)
+        for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+        st.count = std.num.min(3, item_max_stack(id))
+        if name == "name_tag" { st.data.name = host.books.name_id("Bob") }
+        slots[1].conn.hotbar[0] = st
+        let before = asked_wearing(slots[1].conn, mut host.books)
+        let other = asked_state(host, mi)
+        let .Some(result) = item_on_living(mut slots, 1u64, mi, false, mut host) else { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
+        seen.insert("answer", result.clone())
+        asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+        let changes: Map<str, str> = Map.new()
+        asked_difference(other, asked_state(host, mi), mut changes)
+        for key in changes.keys_view() { seen.insert("other.$key", changes.lookup(key) ?? "") }
+        let heard = asked_heard(slots[0].conn.tx.view_of())
+        if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+        asked_clear(mut host, mut slots)
     } else if asks == "item-onDestroyed" {
         let bundle: bool = name == "bundle"
         if holds { st = asked_filled(mut host.books, st, bundle) }
@@ -223,7 +245,7 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 }
 
 fn Asking.route_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    if thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
+    if thing.starts_with("item-interactLivingEntity/") || thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
         a.answer_item(mut host, mut slots, mut out, thing)
         return true
     }
