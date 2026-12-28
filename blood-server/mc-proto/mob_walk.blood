@@ -73,7 +73,7 @@ fn game_cos(f: f32) -> f32 {
     std.f64.sin(step.to_f64() * std.f64.PI * 2.0 / 65536.0).to_f32()
 }
 
-priv fn walk_block(host: WorldHost, x: i32, y: i32, z: i32) -> u32 { host.get_block_in_dim(DIM_OVERWORLD, mc_world.BlockPos { x, y, z }) catch { _ => mc_world.AIR_STATE } }
+fn walk_block(host: WorldHost, x: i32, y: i32, z: i32) -> u32 { host.get_block_in_dim(DIM_OVERWORLD, mc_world.BlockPos { x, y, z }) catch { _ => mc_world.AIR_STATE } }
 
 priv fn walk_boxes(state: u32) -> Vec<mc_rules.Box> {
     let boxes: Vec<mc_rules.Box> = []
@@ -84,7 +84,7 @@ priv fn walk_boxes(state: u32) -> Vec<mc_rules.Box> {
 /// Whether a block is one a mob cannot be put inside.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isSolid
-priv fn walk_solid(state: u32) -> bool { !walk_boxes(state).is_empty() }
+fn walk_solid(state: u32) -> bool { !walk_boxes(state).is_empty() }
 
 /// Whether a walker can end up on this block: a whole, opaque one.
 ///
@@ -122,17 +122,33 @@ priv fn liked(mut host: WorldHost, kind: u8, x: i32, y: i32, z: i32) -> f32 {
 /// @derived net/minecraft/world/entity/ai/util/LandRandomPos.getPos
 /// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPos
 pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool) -> Option<[f64; 3]> {
-    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    // @derived net/minecraft/world/entity/Mob.restrictTo
+    let strays: i32 = mv.home_reach[mi]
+    let (hx, hy, hz): (i32, i32, i32) = (mv.home_x[mi], mv.home_y[mi], mv.home_z[mi])
+    let near: f64 = (strays + reach + 1).to_f64()
+    // @derived net/minecraft/world/entity/ai/util/GoalUtils.mobRestricted
+    let held: bool = strays >= 0 && far_apart([hx.to_f64() + 0.5, hy.to_f64() + 0.5, hz.to_f64() + 0.5], [who.x, who.y, who.z]) < near * near
     let best: f32 = 0.0f32
     let found: Option<[f64; 3]> = .None
     for _ in 0i32..10i32 {
         let dx: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
         let dy: i32 = java_next_int(mut dice, 2 * climb + 1) - climb
         let dz: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
+        // One with a home leans towards it.
+        // @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPosTowardDirection
+        if strays >= 0 && reach > 1 {
+            let ox: i32 = java_next_int(mut dice, reach / 2)
+            dx += if who.x > hx.to_f64() { 0 - ox } else { ox }
+            let oz: i32 = java_next_int(mut dice, reach / 2)
+            dz += if who.z > hz.to_f64() { 0 - oz } else { oz }
+        }
         let x: i32 = floor_f64_i32(dx.to_f64() + who.x)
         let y: i32 = floor_f64_i32(dy.to_f64() + who.y)
         let z: i32 = floor_f64_i32(dz.to_f64() + who.z)
         if y < who.lowest || y > 320 || host.chunk_index.lookup(mc_world.BlockPos { x, y, z }.chunk_pos()).is_none() { continue }
+        if held && (x - hx) * (x - hx) + (y - hy) * (y - hy) + (z - hz) * (z - hz) >= strays * strays { continue }
         if !stable_ground(walk_block(host, x, y - 1, z)) { continue }
         if land {
             while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }

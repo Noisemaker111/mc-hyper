@@ -16,12 +16,27 @@ public class Goals {
         return f.get(on);
     }
 
+    static int environmental(net.minecraft.tags.TagKey<net.minecraft.world.damagesource.DamageType> tag) {
+        return tag == net.minecraft.tags.DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES ? 1 : 0;
+    }
+
     /** What tells one registration of a goal from another of the same class; empty where nothing does. */
     static String numbers(Goal g) throws Exception {
         if (g instanceof LookAtPlayerGoal l) {
             var whom = (Class<?>) field(l, LookAtPlayerGoal.class, "lookAtType");
             return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
                 + "," + ((boolean) field(l, LookAtPlayerGoal.class, "onlyHorizontal") ? 1 : 0);
+        }
+        // Speed, then whether only the world's own harm frightens it, grown and young.
+        if (g instanceof PanicGoal panic) {
+            @SuppressWarnings("unchecked") var causes = (java.util.function.Function<PathfinderMob, net.minecraft.tags.TagKey<net.minecraft.world.damagesource.DamageType>>) field(g, PanicGoal.class, "panicCausingDamageTypes");
+            var mob = (PathfinderMob) field(g, PanicGoal.class, "mob");
+            String told = field(g, PanicGoal.class, "speedModifier") + "," + environmental(causes.apply(mob));
+            if (!(mob instanceof AgeableMob young)) return told + "," + environmental(causes.apply(mob));
+            young.setAge(-24000);
+            told += "," + environmental(causes.apply(mob));
+            young.setAge(0);
+            return told;
         }
         if (g.getClass() == RandomStrollGoal.class || g.getClass() == WaterAvoidingRandomStrollGoal.class) {
             return field(g, RandomStrollGoal.class, "speedModifier") + "," + field(g, RandomStrollGoal.class, "interval") + ","
