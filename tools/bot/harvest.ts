@@ -192,10 +192,15 @@ export function harvestJar(buf: Buffer, filename: string): string[] {
   }
   const out = new Set<string>();
   for (const e of entries) {
+    // A jar may carry mods of its own, under their own ids.
+    if (e.name.startsWith("META-INF/jarjar/") && e.name.endsWith(".jar")) {
+      for (const id of harvestJar(entryBytes(e), e.name.slice("META-INF/jarjar/".length))) out.add(id);
+      continue;
+    }
     if (!e.name.endsWith(".class")) continue;
     let raw: Buffer;
     try { raw = entryBytes(e); } catch { continue; }
-    if (!raw.includes("CustomPacketPayload") && !raw.includes("PayloadRegistrar") && !raw.includes("createNetworkBuilder") && !raw.includes("registerConfigurationMessage")) continue;
+    if (!raw.includes("CustomPacketPayload") && !raw.includes("PayloadRegistrar") && !raw.includes("createNetworkBuilder") && !raw.includes("registerConfigurationMessage") && !raw.includes("OwoNetChannel")) continue;
     const scan = scanClass(raw);
     for (const id of scan.fullIds) if (!id.startsWith("minecraft:")) out.add(id);
     const hasBuilder = raw.includes("createNetworkBuilder") && scan.messageNames.size > 0;

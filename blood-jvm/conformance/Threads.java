@@ -103,6 +103,10 @@ public class Threads {
         Thread daemon = new Thread(LockSupport::park);
         daemon.setDaemon(true); daemon.start();
         out.append(bad.isAlive()).append(' ').append(daemon.isAlive()).append(' ');
+        // the group counts and lists the threads that are alive
+        Thread[] live = new Thread[64];
+        List<Thread> listed = Arrays.asList(live).subList(0, Thread.currentThread().getThreadGroup().enumerate(live));
+        out.append(listed.contains(Thread.currentThread())).append(listed.contains(daemon)).append(listed.contains(bad)).append(' ');
         // a console thread waits for standard input while the others run (run.sh types a line after a while)
         BufferedReader console = new BufferedReader(new InputStreamReader(System.in));
         String[] typed = new String[1];

@@ -141,12 +141,27 @@ const check = (what: string, held: boolean, got = "") => {
 };
 let channels: Awaited<ReturnType<typeof discoverServerNeoforgeChannels>> | undefined;
 async function join_(): Promise<Bot> {
-  channels ??= await discoverServerNeoforgeChannels("127.0.0.1", ports.game, "1.21.1", undefined, harvestModsDir(join(dir, "mods")));
-  const bot = new Bot({ host: "127.0.0.1", port: ports.game, name: NAME, version: "1.21.1", neoforge: channels, viewDistance: 10, chunksPerTick: 25 });
-  await bot.start();
-  for (const until = Date.now() + 120_000; !bot.spawned; await Bun.sleep(100)) if (bot.closed || Date.now() > until) throw new Error(`the player could not join: ${bot.closeReason || bot.state}`);
-  await Bun.sleep(3000);
-  return bot;
+  const candidates = harvestModsDir(join(dir, "mods"));
+  // A channel the jars' code did not give away is named by the server when it refuses to send on it. The server
+  // stays up, so the player declares it and tries again, instead of the whole pack starting over.
+  for (;;) {
+    channels ??= await discoverServerNeoforgeChannels("127.0.0.1", ports.game, "1.21.1", undefined, candidates);
+    const bot = new Bot({ host: "127.0.0.1", port: ports.game, name: NAME, version: "1.21.1", neoforge: channels, viewDistance: 10, chunksPerTick: 25 });
+    let refused: unknown;
+    try {
+      await bot.start();
+      for (const until = Date.now() + 120_000; !bot.spawned; await Bun.sleep(100)) if (bot.closed || Date.now() > until) throw new Error(`the player could not join: ${bot.closeReason || bot.state}`);
+      await Bun.sleep(3000);
+      if (!bot.closed) return bot;
+      refused = new Error(`the player was put out: ${bot.closeReason}`);
+    } catch (e) { refused = e; }
+    const unsent = [...readFileSync(LOG, "utf8").matchAll(/Payload (\S+) may not be sent/g)].map((m) => m[1]!).filter((id) => !candidates.includes(id));
+    if (!unsent.length) throw refused;
+    say(`     the player did not declare ${[...new Set(unsent)].join(", ")}; joining again`);
+    candidates.push(...new Set(unsent));
+    channels = undefined;
+    await Bun.sleep(3000);
+  }
 }
 /** A block's place as `use_item_on` and `block_dig` pack it. */
 const packed = (x: number, y: number, z: number) => BigInt.asIntN(64, (BigInt(x & 0x3ffffff) << 38n) | (BigInt(z & 0x3ffffff) << 12n) | BigInt(y & 0xfff));
