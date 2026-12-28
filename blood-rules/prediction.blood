@@ -36,7 +36,7 @@ pub fn predict_placing(mut host: WorldHost, u: Use) -> Vec<Put> {
             if next != clicked { predict_put(mut host, mut out, u.pos, next) }
             return out
         }
-        if takes_click(host, clicked, u.face) { return out }
+        if takes_click(host, clicked, u.face, u.hit.1) { return out }
     }
     let .Some(row) = placing_row(u.item) else { return out }
     // Lily pads and frogspawn go down by `use`, on the water looked at.
@@ -66,13 +66,20 @@ pub fn predict_placing(mut host: WorldHost, u: Use) -> Vec<Put> {
 /// Whether a block answers a bare click itself, so that what is in hand is not used on it: what opens by hand, beds,
 /// and what shows its own screen.
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.useWithoutItem
-priv fn takes_click(host: WorldHost, state: u32, face: u64) -> bool {
+priv fn takes_click(host: WorldHost, state: u32, face: u64, height: f64) -> bool {
     if fact(host, state, FACT_HAND_OPENS) || block_kind(state) == KIND_BED || block_kind(state) == KIND_EMPTY_POT { return true }
     let name: str = short_name(state)
     if name.ends_with("shulker_box") || name.ends_with("anvil") || name.ends_with("_button") || name.ends_with("_sign") { return true }
+    // A bell rings only where its swinging side is hit, below the yoke.
+    if name == "bell" {
+        if face < NORTH || height > 0.8124 { return false }
+        let along: bool = same_axis(face, side_of(property_of(state, "facing")))
+        let hung: str = property_of(state, "attachment")
+        return hung == "ceiling" || along == (hung == "floor")
+    }
     // A shelf of books answers on its front only.
     if name == "chiseled_bookshelf" { return side_name(face) == property_of(state, "facing") && face >= NORTH }
-    let takers: str = " chest trapped_chest ender_chest barrel furnace blast_furnace smoker crafting_table enchanting_table beacon brewing_stand hopper dispenser dropper loom stonecutter cartography_table grindstone smithing_table lever note_block repeater comparator daylight_detector dragon_egg crafter bell decorated_pot lectern "
+    let takers: str = " chest trapped_chest ender_chest barrel furnace blast_furnace smoker crafting_table enchanting_table beacon brewing_stand hopper dispenser dropper loom stonecutter cartography_table grindstone smithing_table lever note_block repeater comparator daylight_detector dragon_egg crafter decorated_pot lectern light "
     takers.contains(" ${name} ")
 }
 
@@ -88,7 +95,7 @@ priv fn predict_put(mut host: WorldHost, mut out: Vec<Put>, pos: BlockPos, state
         for side in [4u64, 5u64, 2u64, 3u64, 0u64, 1u64] {
             let near: BlockPos = step(from, side)
             let was: u32 = get_block_or_air(host, near)
-            if was == AIR_STATE { continue }
+            if was == AIR_STATE || waits_for_tick(host, near, was) { continue }
             // A class with a rule of its own, else by what the block joins.
             let told: Option<u32> = shaped_by_kind(mut host, near, update_kind(was), was, opposite(side), get_block_or_air(host, from))
             let now: u32 = if told is .Some(own) { own } else { updated_shape(host, DIM_OVERWORLD, near, was, opposite(side)) }
@@ -99,6 +106,16 @@ priv fn predict_put(mut host: WorldHost, mut out: Vec<Put>, pos: BlockPos, state
         }
         at += 1u64
     }
+}
+
+/// What a change beside it leaves alone on the player's side: it only asks the server for a tick. Scaffolding, and
+/// chorus with nothing to hold it.
+///
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.updateShape
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.updateShape
+priv fn waits_for_tick(host: WorldHost, pos: BlockPos, state: u32) -> bool {
+    let kind: u16 = update_kind(state)
+    kind == ACTS_SCAFFOLDING || kind == ACTS_CHORUS_PLANT && !supported_at(host, DIM_OVERWORLD, pos, state)
 }
 
 /// Whether any block of `puts` would be solid where the body between `lo` and `hi` stands: then nothing goes down.
