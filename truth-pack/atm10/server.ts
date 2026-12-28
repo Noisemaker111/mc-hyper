@@ -7,6 +7,7 @@ import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../
 import { resolvePack } from "../../tools/lib/pack.ts";
 import { withRequired } from "../../tools/lib/mods.ts";
 import { Rcon } from "./rcon.ts";
+import { game } from "./network.ts";
 import { ask, FEW, Stopped, type Family } from "./questions.ts";
 
 export async function folder(tag: string) {
@@ -19,6 +20,7 @@ export async function folder(tag: string) {
   else copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
   appendFileSync(join(dir, "server.properties"), "level-type=minecraft\\:flat\ngenerate-structures=false\nspawn-monsters=false\n");
   beside(dir);
+  game.port = ports.game;
   return { dir, ports };
 }
 

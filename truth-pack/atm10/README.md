@@ -18,6 +18,8 @@ A recipe no block of the game takes (every mod's own type, stonecutting, smithin
 
 A machine (a block that ticks) is filled with power, water, lava and common items through the ports every mod shares (`/mhask feed`), run exactly 60 ticks (`/tick step`), and read back (`/mhask holds`, `data get block`).
 
+A network message is asked by joining as a NeoForge client does (`network.ts`): how the server offers it, and whether eight empty bytes of one a client may send leave the player on the server. That reaches the mod's reader, not what its handler does with a good message.
+
 | Kind | What is asked so far |
 |---|---|
 | block | Placed by command: that it stands there, its block entity's data, what its loot gives |
