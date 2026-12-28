@@ -494,7 +494,14 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         let _drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, stack, x, y, z)
         let last: u64 = host.drops.items.len() - 1u64
         host.drops.items[last].dimension = asker.dim
-        host.drops.items[last].vy = 0.0
+        // Summoned, it moves only as its tags say: the toss a dropped stack gets is not the command's.
+        let going: [f64; 3] = [0.0, 0.0, 0.0]
+        if tags.find_index("Motion") is .Some(m) && tags.entries[m].tag is .List { list } {
+            for i in 0u64..std.num.min(3u64, list.items.len()) { if list.items.view_of()[i] is .Double { v } { going[i] = v } }
+        }
+        host.drops.items[last].vx = going[0]
+        host.drops.items[last].vy = going[1]
+        host.drops.items[last].vz = going[2]
         host.drops.items[last].pickup_delay = std.num.max(mc_world.compound_int_or(tags, "PickupDelay", 0), 0).to_i64().to_u64().to_u16()
         keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
