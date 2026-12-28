@@ -32,6 +32,7 @@ priv struct PackPlayer {
     /// How fast gravity has them, and how far it has taken them: stock lets a player who does not fly fall in each of its
     /// own ticks and puts them back after, so blocks under one who hangs in the air still feel them.
     falling: f64 = 0.0
+    seen: [f64; 3] = [0.0, 0.0, 0.0]
     fallen: f64 = 0.0
     /// The effects the double carries: what the Blood server last put on it, and what the mods' code did to it since.
     effects: Vec<ActiveEffect> = []
@@ -944,13 +945,38 @@ priv fn pack_touch_blocks(conn: ConnState, at: u64, player: u32, mut host: World
     let speed: f64 = host.pack.side.players[at].falling
     let (there, landed): (Box, bool) = fallen_to(host, conn.dimension, body, speed)
     if there.lo[1u64] != body.lo[1u64] { pack_touch_inside(conn.dimension, there, player, mut host)? }
-    let fell: f64 = host.pack.side.players[at].fallen + body.lo[1u64] - there.lo[1u64]
-    if landed {
-        let under = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(there.lo[1u64] - 0.2), z: floor_f64_i32(conn.z) }
-        pack_touch_under(conn, under, fell, player, mut host)?
-    }
+    // A move that says it is on the ground ends whatever fall had built up, as `checkFallDamage` does with it.
+    let seen: [f64; 3] = host.pack.side.players[at].seen
+    let moved: bool = seen[0u64] != conn.x || seen[1u64] != conn.y || seen[2u64] != conn.z
+    host.pack.side.players[at].seen = [conn.x, conn.y, conn.z]
+    let so_far: f64 = if moved && conn.on_ground { 0.0 } else { host.pack.side.players[at].fallen }
+    let fell: f64 = so_far + body.lo[1u64] - there.lo[1u64]
+    let left: f64 = if landed { pack_touch_under(conn, supporting(host, conn, there), speed, fell, player, mut host)? } else { speed }
     host.pack.side.players[at].fallen = if landed { 0.0 } else { fell }
-    host.pack.side.players[at].falling = ((if landed { 0.0 } else { speed }) - 0.08) * 0.98
+    host.pack.side.players[at].falling = (left - 0.08) * 0.98
+}
+
+/// The block that holds up a body which came down: of those under it, the one nearest its middle, which need not
+/// be the one its middle is over.
+///
+/// @derived net/minecraft/world/level/CollisionGetter.findSupportingBlock
+priv fn supporting(host: WorldHost, conn: ConnState, body: Box) -> mc_world.BlockPos {
+    let feet: f64 = body.lo[1u64]
+    let under = Box { lo: [body.lo[0u64], feet - 0.000001, body.lo[2u64]], hi: [body.hi[0u64], feet, body.hi[2u64]] }
+    let found = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(feet - 0.2), z: floor_f64_i32(conn.z) }
+    let nearest: f64 = 1000000.0
+    for b in solids_in(host, conn.dimension, under).view_of() {
+        let block = mc_world.BlockPos { x: floor_f64_i32((b.lo[0u64] + b.hi[0u64]) / 2.0), y: floor_f64_i32(b.lo[1u64]), z: floor_f64_i32((b.lo[2u64] + b.hi[2u64]) / 2.0) }
+        let dx: f64 = block.x.to_f64() + 0.5 - conn.x
+        let dy: f64 = block.y.to_f64() + 0.5 - feet
+        let dz: f64 = block.z.to_f64() + 0.5 - conn.z
+        let off: f64 = dx * dx + dy * dy + dz * dz
+        if off < nearest {
+            nearest = off
+            found = block
+        }
+    }
+    found
 }
 
 /// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
@@ -970,12 +996,13 @@ priv fn pack_touch_inside(dim: u8, body: Box, player: u32, mut host: WorldHost) 
     }
 }
 
-/// The mod's block a player came down on. Only one who takes no harm from a fall is told of the landing: the harm
-/// of one is the Blood server's.
+/// The mod's block a player came down on, moving at `speed`, and the speed it leaves them: a block may keep or
+/// turn what an ordinary one stops. Only one who takes no harm from a fall is told of the landing: the harm of
+/// one is the Blood server's.
 ///
 /// @derived net/minecraft/world/entity/Entity.move, checkFallDamage
-priv fn pack_touch_under(conn: ConnState, block: mc_world.BlockPos, fell: f64, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    if host.books.pack.blocks.at(peek(host, conn.dimension, block)).is_none() { return }
+priv fn pack_touch_under(conn: ConnState, block: mc_world.BlockPos, speed: f64, fell: f64, player: u32, mut host: WorldHost) -> f64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.books.pack.blocks.at(peek(host, conn.dimension, block)).is_none() { return 0.0 }
     let level: u32 = host.pack.side.levels[conn.dimension.to_u64()]
     let pos = pack_pos(mut host, block)?
     let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pos }])?
@@ -983,9 +1010,22 @@ priv fn pack_touch_under(conn: ConnState, block: mc_world.BlockPos, fell: f64, p
     if fell > 0.0 && conn.game_mode == 1i32 {
         let _fell = pack_call(mut host, kind, "method_9554", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1297;F)V", [.Ref { id: level }, .Ref { id: state }, .Ref { id: pos }, .Ref { id: player }, jvm.jval_float(fell.to_f32())])?
     }
+    let had: [f64; 3] = pack_speed(mut host, player)?
+    let _moving = pack_call(mut host, player, "method_18800", "(DDD)V", [jvm.jval_double(had[0u64]), jvm.jval_double(speed), jvm.jval_double(had[2u64])])?
+    let _came = pack_call(mut host, kind, "method_9502", "(Lnet/minecraft/class_1922;Lnet/minecraft/class_1297;)V", [.Ref { id: level }, .Ref { id: player }])?
     if !conn.sneaking {
         let _stood = pack_call(mut host, kind, "method_9591", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;Lnet/minecraft/class_1297;)V", [.Ref { id: level }, .Ref { id: pos }, .Ref { id: state }, .Ref { id: player }])?
     }
+    let left: [f64; 3] = pack_speed(mut host, player)?
+    let _put = pack_call(mut host, player, "method_18800", "(DDD)V", [jvm.jval_double(had[0u64]), jvm.jval_double(had[1u64]), jvm.jval_double(had[2u64])])?
+    left[1u64]
+}
+
+/// @derived net/minecraft/world/entity/Entity.getDeltaMovement
+priv fn pack_speed(mut host: WorldHost, entity: u32) -> [f64; 3] needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let speed = pack_object(mut host, entity, "method_18798", "()Lnet/minecraft/class_243;", [])?
+    let vm = host.pack.vm.view_of()
+    [vm[0u64].decimal_of(speed, "field_1352"), vm[0u64].decimal_of(speed, "field_1351"), vm[0u64].decimal_of(speed, "field_1350")]
 }
 
 /// Gives each carried item of a mod its turn, and says whether any had one. The game's own items have theirs
