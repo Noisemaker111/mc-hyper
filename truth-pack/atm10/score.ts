@@ -27,7 +27,7 @@ if (!join_) {
 }
 
 const list = recordedList(), all = families(list);
-const stock = new Map(gunzipSync(readFileSync(join(RECORDED, "said.tsv.gz"))).toString().split("\n").filter(Boolean).map((l) => {
+const stock = new Map(["said.tsv.gz", "facts.tsv.gz"].filter((f) => existsSync(join(RECORDED, f))).flatMap((f) => gunzipSync(readFileSync(join(RECORDED, f))).toString().split("\n").filter(Boolean)).map((l) => {
   const [thing, answers] = l.split("\t");
   return [thing!, JSON.parse(answers!) as (string | null)[]];
 }));
@@ -63,6 +63,18 @@ if (join_) {
 if (!ours.size) throw new Error(`our server answered nothing: ${stops.join("; ")}`);
 
 const { marks, whole, parts, wrong } = judge(list, stock, ours, new Set(stops.map((s) => s.slice(0, s.indexOf(": ")))));
+// What an item or block differs in, and how many differ in that alone: the causes, by what each would free.
+for (const kind of ["item", "block"]) {
+  const any = new Map<string, number>(), alone = new Map<string, number>(), example = new Map<string, string>();
+  for (const [thing, answers] of ours) {
+    const want = thing.startsWith(`${kind}-facts/`) ? stock.get(thing) : undefined;
+    if (!want) continue;
+    const off = want.flatMap((a, i) => (a === null || a.startsWith("class=") || answers[i] === a ? [] : [a.slice(0, a.indexOf("="))]));
+    for (const field of off) any.set(field, (any.get(field) ?? 0) + 1), example.set(field, example.get(field) ?? `${thing}: stock ${want.find((a) => a?.startsWith(`${field}=`))?.slice(0, 200)} ours ${answers.find((a) => a.startsWith(`${field}=`))?.slice(0, 200)}`);
+    if (off.length === 1) alone.set(off[0]!, (alone.get(off[0]!) ?? 0) + 1);
+  }
+  for (const [field, n] of [...any].sort((a, b) => b[1] - a[1])) console.log(`${kind} ${field}: ${n} differ, ${alone.get(field) ?? 0} in that alone; ${example.get(field)}`);
+}
 const result = { product: "Hyper MC ATM10", ...whole, parts, ...(stops.length && { stopped: stops }) };
 for (const p of parts) console.log(`${p.name.padEnd(14)} ${String(p.matched).padStart(6)} match, ${String(p.differs).padStart(6)} differ, ${String(p.unasked).padStart(6)} unasked of ${String(p.total).padStart(6)}`);
 const mods = new Map<string, number>();
