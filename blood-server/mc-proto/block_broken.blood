@@ -85,7 +85,23 @@ pub fn before_break(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, too
         let _ = put_state(mut host, pos, cut, 4u32)
         return cut
     }
-    if mc_world.is_fire_state(state) {
+    if creative && short_name(state).ends_with("shulker_box") {
+        if host.block_entities.get_index(pos) is .Some(i) {
+            host.loot_chests_resolved += fill_owed_loot(mut host.block_entities.entries[i], mut host.loot)
+            let inside = host.block_entities.entries[i].slots.clone()
+            if holds_any(inside.view_of()) && item_id_1211(short_name(state)) is .Some(id) {
+                let kept = filled_with(mut host.books, ItemStack { item_id: id, count: 1 }, inside.view_of())
+                note_drop(mut host, kept, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+            }
+        }
+    }
+    if !creative && kind_of(state) == KIND_DOUBLE_PLANT {
+        // The loot table needs both halves still standing.
+        let around = over_and_under(host, DIM_OVERWORLD, pos)
+        let drops = block_loot(mut host, state, around, tool, 0.0f32, false)
+        if host.rules.is_on("doTileDrops") { for st in drops.view_of() { pop_out(mut host, pos, st) } }
+    }
+    if mc_world.is_fire_state(state) || short_name(state) == "soul_fire" {
         note_level_event(mut host, 1009, pos, 0)
     } else if kind == ACTS_TNT {
         if !creative && is_on(state, "unstable") { prime_tnt(mut host, pos) }
