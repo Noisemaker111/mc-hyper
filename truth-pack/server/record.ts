@@ -324,27 +324,9 @@ function derive(round: string) {
   console.log(`${round}: ${takes.length} takes, ${sessions.flatMap((s) => s.steps.flat()).length} steps, ${count} facts`);
 }
 
-/** Lists every locked file's hash under the next serial and has the recorder's key, which only root on the recording box
- * can read, sign the list. Door takes a change to a locked file with nothing less. */
-function sign() {
-  const root = join(HERE, "../.."), tp = JSON.parse(readFileSync(join(root, "door.json"), "utf8")).truthPack;
-  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
-  const trunk = spawnSync("git", ["show", `origin/hyper-v1:${tp.manifest}`], { cwd: root, encoding: "utf8" }).stdout;
-  const serial = Number(/^(\d+)  serial$/m.exec(trunk)?.[1] ?? 0) + 1;
-  const files = run(["git", "ls-files", "-co", "--exclude-standard", "--", ...tp.locked.map((g: string) => `:(glob)${g}`)], root).split("\n")
-    .filter((f) => f && existsSync(join(root, f)) && !f.startsWith(tp.manifest)).sort();
-  const manifest = [`${serial}  serial`, `${sha(JSON.stringify(tp))}  door.json truthPack`, ...files.map((f) => `${sha(readFileSync(join(root, f)))}  ${f}`), ""].join("\n");
-  const r = spawnSync("ssh", [process.env.TRUTH_RECORDER ?? "vps-old", "sudo /usr/local/sbin/truth-sign"], { input: manifest, encoding: "utf8" });
-  if (r.status !== 0) throw new Error(`the recorder's key did not sign: ${r.stderr}`);
-  writeFileSync(join(root, tp.manifest), manifest);
-  writeFileSync(join(root, `${tp.manifest}.sig`), r.stdout);
-  console.log(`signed ${files.length} files as serial ${serial}`);
-}
-
 const [what, count] = process.argv.slice(2);
 mkdirSync(PACK, { recursive: true });
 if (what === "world") await makeWorlds();
-else if (what === "sign") sign();
 else if (what === "derive") for (const round of count ? [count] : Object.keys(ROUNDS).filter((r) => existsSync(join(traces, r)))) derive(round);
 else if (what && ROUNDS[what]) {
   const stock = await stockFolder(), cp = client(stock);
@@ -358,4 +340,4 @@ else if (what && ROUNDS[what]) {
   const played = async (i: number, more = 2): Promise<void> => take(what, i, stock, cp).catch((e) => { if (!more) throw e; console.log(`again: ${(e as Error).message}`); return played(i, more - 1); });
   await Promise.all(all.filter((i) => !done(i)).map((i) => played(i)));
   derive(what);
-} else throw new Error(`usage: bun truth-pack/server/record.ts world | derive | sign | <round>; rounds: ${Object.keys(ROUNDS).join(" ")}`);
+} else throw new Error(`usage: bun truth-pack/server/record.ts world | derive | <round>; rounds: ${Object.keys(ROUNDS).join(" ")}`);
