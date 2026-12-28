@@ -9,6 +9,7 @@ public final class FluidState {
     public Fluid getType() { return null; }
     public boolean isSource() { return false; }
     public boolean isEmpty() { return false; }
+    public boolean is(Fluid f) { return false; }
     public boolean is(net.minecraft.tags.TagKey<Fluid> t) { return false; }
     public net.neoforged.neoforge.fluids.FluidType getFluidType() { return null; }
     public PathType getAdjacentBlockPathType(net.minecraft.world.level.BlockGetter l, net.minecraft.core.BlockPos p, net.minecraft.world.entity.Mob m, PathType t) { return null; }

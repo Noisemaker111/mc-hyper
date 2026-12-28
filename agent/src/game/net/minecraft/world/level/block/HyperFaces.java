@@ -1,0 +1,98 @@
+// Blocks that grow over the faces of others (sculk veins, lichen) as features of new land spread them. From one block the game tries up to 72 faces, and of each it
+// first asks what costs most: the block it would hang on, how far away it is, which face. Here the first question is whether anything may grow in that place at
+// all, which it nearly never may. All of it only reads the land, so the answers are the same in any order; what is placed is placed by the game, in its order.
+package net.minecraft.world.level.block;
+
+import mchyper.bridge.*;
+import net.minecraft.core.*;
+import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.*;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.*;
+
+final class HyperFaces {
+    private static final Direction[] ALL = Direction.values();
+    private static final ClassValue<Boolean> PLAIN = new ClassValue<Boolean>() {
+        @Override protected Boolean computeValue(Class<?> c) {
+            return Goals.plain(c, MultifaceBlock.class, "isFaceSupported", Direction.class) && Goals.plain(c, MultifaceBlock.class, "isValidStateForPlacement", BlockGetter.class, BlockState.class, BlockPos.class, Direction.class);
+        }
+    };
+
+    private final WorldGenRegion level;
+    private final BlockPos from;
+    private final MultifaceSpreader.SpreadConfig rule;
+    /** 0: the rule answers itself, 1: the game's own rule, 2: that of sculk veins. */
+    private final int kind;
+    private final MultifaceBlock block;
+    private final boolean check;
+    private final BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+
+    private HyperFaces(WorldGenRegion level, BlockPos from, MultifaceSpreader.SpreadConfig rule) {
+        this.level = level;
+        this.from = from;
+        this.rule = rule;
+        int k = rule.getClass() == MultifaceSpreader.DefaultSpreaderConfig.class ? 1 : rule.getClass() == SculkVeinBlock.SculkVeinSpreaderConfig.class ? 2 : 0;
+        block = k == 0 ? null : ((MultifaceSpreader.DefaultSpreaderConfig) rule).block;
+        kind = k != 0 && PLAIN.get(block.getClass()) ? k : 0;
+        check = Lands.FACES.sample();
+        if (kind == 0) Lands.FACES.fallback(); else Lands.FACES.count();
+        if (check) Lands.FACES.verified();
+    }
+
+    /** How many faces it grew on, or -1 when the game does it. */
+    static long spread(MultifaceSpreader s, BlockState state, LevelAccessor in, BlockPos pos, boolean later) {
+        if (!Lands.FACES.on() || in.getClass() != WorldGenRegion.class || s.getClass() != MultifaceSpreader.class) return -1;
+        MultifaceSpreader.SpreadConfig rule = s.config;
+        HyperFaces h = new HyperFaces((WorldGenRegion) in, pos.immutable(), rule);
+        long n = 0;
+        for (Direction side : ALL) if (rule.canSpreadFrom(state, side)) for (Direction to : ALL) {
+            if (to.getAxis() == side.getAxis() || !rule.isOtherBlockValidAsSource(state) && (!rule.hasFace(state, side) || rule.hasFace(state, to))) continue;
+            for (MultifaceSpreader.SpreadType t : rule.getSpreadTypes()) if (h.can(t, to, side)) {
+                if (s.spreadToFace(in, t.getSpreadPos(pos, to, side), later).isPresent()) n++;
+                break;
+            }
+        }
+        return n;
+    }
+
+    private boolean can(MultifaceSpreader.SpreadType t, Direction to, Direction side) {
+        int x = from.getX(), y = from.getY(), z = from.getZ();
+        Direction face;
+        if (kind == 0) return rule.canSpreadInto(level, from, t.getSpreadPos(from, to, side));
+        if (t == MultifaceSpreader.SpreadType.SAME_POSITION) face = to;
+        else {
+            x += to.getStepX(); y += to.getStepY(); z += to.getStepZ();
+            if (t == MultifaceSpreader.SpreadType.SAME_PLANE) face = side;
+            else if (t == MultifaceSpreader.SpreadType.WRAP_AROUND) { x += side.getStepX(); y += side.getStepY(); z += side.getStepZ(); face = to.getOpposite(); }
+            else return rule.canSpreadInto(level, from, t.getSpreadPos(from, to, side));
+        }
+        boolean can = can(x, y, z, face);
+        if (check) {
+            boolean game = rule.canSpreadInto(level, from, t.getSpreadPos(from, to, side));
+            if (game != can) { Lands.FACES.mismatch("growing from " + from + " to " + x + "," + y + "," + z + " " + face + " is " + game); return game; }
+        }
+        return can;
+    }
+
+    private boolean can(int x, int y, int z, Direction face) {
+        BlockState at = level.getBlockState(p.set(x, y, z));
+        if (kind == 2) {
+            FluidState f = at.getFluidState();
+            if (!f.isEmpty() && !f.is(Fluids.WATER) || at.is(BlockTags.FIRE) || !at.canBeReplaced() && !free(at)) return false;
+        } else if (!free(at)) return false;
+        if (at.is(block) && MultifaceBlock.hasFace(at, face)) return false;
+        BlockPos on = new BlockPos(x + face.getStepX(), y + face.getStepY(), z + face.getStepZ());
+        BlockState holds = level.getBlockState(on);
+        if (kind == 2) {
+            if (holds.is(Blocks.SCULK) || holds.is(Blocks.SCULK_CATALYST) || holds.is(Blocks.MOVING_PISTON)) return false;
+            if (Math.abs(x - from.getX()) + Math.abs(y - from.getY()) + Math.abs(z - from.getZ()) == 2) {
+                BlockPos behind = from.relative(face.getOpposite());
+                if (level.getBlockState(behind).isFaceSturdy(level, behind, face)) return false;
+            }
+        }
+        return MultifaceBlock.canAttachTo(level, face, on, holds);
+    }
+
+    private boolean free(BlockState s) { return s.isAir() || s.is(block) || s.is(Blocks.WATER) && s.getFluidState().isSource(); }
+}
