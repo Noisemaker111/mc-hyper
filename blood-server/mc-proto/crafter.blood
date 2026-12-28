@@ -18,7 +18,7 @@ priv fn crafter_hears(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
 }
 
 /// @derived net/minecraft/world/level/block/CrafterBlock.dispenseFrom
-priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, priority: i8) {
+priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, priority: i8) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if priority == CRAFTER_SHUTS {
         let _ = put_state(mut host, pos, with_flag(state, "crafting", false), SET_CLIENTS)
         return
@@ -26,24 +26,37 @@ priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, pr
     let at: u64 = host.block_entities.ensure_at(pos, .Crafter)
     let grid: Vec<ItemStack> = []
     for i in 0u64..9u64 { grid.push(if i < host.block_entities.entries[at].slots.len() { host.block_entities.entries[at].slots[i] } else { ItemStack.empty() }) }
-    let .Some(made) = evaluate_crafting_grid(grid.view_of(), 3u64, host.books.recipes) else {
+    // In a pack the mods' own recipe code answers; in the game alone, its book.
+    let modded: Option<(ItemStack, Vec<ItemStack>)> = if host.pack.runs() { pack_crafts(grid.view_of(), mut host) } else { .None }
+    let by_mod: bool = modded is .Some(_)
+    let none: Vec<ItemStack> = []
+    let (made, left) = if modded is .Some(out) { out } else if evaluate_crafting_grid(grid.view_of(), 3u64, host.books.recipes) is .Some(own) && !host.pack.runs() { (own, none) } else {
         note_level_event(mut host, 1050, pos, 0)
         return
     }
     let open: u32 = with_flag(state, "crafting", true)
     let _ = put_state(mut host, pos, open, SET_CLIENTS)
     tick_later(mut host, pos, open, CRAFTER_OPEN, CRAFTER_SHUTS)
-    // Buckets and bottles the recipe gives back leave with what it made.
-    let left: Vec<ItemStack> = []
-    for _ in 0u64..9u64 { left.push(ItemStack.empty()) }
-    let held: Vec<i32> = []
-    for i in 0u64..9u64 { held.push(if grid[i].is_empty() { 0 } else { grid[i].item_id }) }
-    consume_grid(mut grid, 9u64, mut left)
-    // What an ingredient leaves where it was is handed on too, not kept in the grid.
-    for i in 0u64..9u64 {
-        if held[i] == 0 || grid[i].is_empty() || grid[i].item_id == held[i] { continue }
-        left[i] = grid[i]
-        grid[i] = ItemStack.empty()
+    if by_mod {
+        // The recipe said what the ingredients leave; each cell gives one.
+        for i in 0u64..9u64 {
+            if grid[i].is_empty() { continue }
+            grid[i].count -= 1
+            if grid[i].count <= 0 { grid[i] = ItemStack.empty() }
+        }
+    } else {
+        // Buckets and bottles the recipe gives back leave with what it made, not kept in the grid.
+        let held: Vec<i32> = []
+        for i in 0u64..9u64 {
+            held.push(if grid[i].is_empty() { 0 } else { grid[i].item_id })
+            left.push(ItemStack.empty())
+        }
+        consume_grid(mut grid, 9u64, mut left)
+        for i in 0u64..9u64 {
+            if held[i] == 0 || grid[i].is_empty() || grid[i].item_id == held[i] { continue }
+            left[i] = grid[i]
+            grid[i] = ItemStack.empty()
+        }
     }
     for i in 0u64..9u64 {
         if i < host.block_entities.entries[at].slots.len() { host.block_entities.entries[at].slots[i] = grid[i] }

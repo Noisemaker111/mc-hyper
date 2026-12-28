@@ -1,0 +1,51 @@
+/// What a mod's own recipe code makes of a crafting grid. Recipes of mods' own classes (ones that carry an ingredient's
+/// data over, or judge it) are not in the Blood server's book, so the game's recipe manager is asked in the layer.
+namespace mc_proto
+
+/// What the layer's game crafts from a 3x3 grid, and what the ingredients leave behind. None when no recipe takes it.
+///
+/// @derived net/minecraft/world/level/block/CrafterBlock.dispenseFrom, net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
+pub fn pack_crafts(grid: [ItemStack], mut host: WorldHost) -> Option<(ItemStack, Vec<ItemStack>)> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() || host.pack.side.levels.is_empty() { return .None }
+    let made = try pack_crafts_grid(grid, mut host)
+    host.pack.let_go()
+    match made {
+        .Ok(out) => out
+        .Err(.Stopped { why }) => {
+            host.pack.error = why.clone()
+            std.sys.Stdio.eprintln("mchyper-blood: a mod's recipe could not be crafted: $why")
+            .None
+        }
+    }
+}
+
+/// @derived net/minecraft/world/item/crafting/CraftingInput.of, net/minecraft/world/item/crafting/Recipe.assemble
+priv fn pack_crafts_grid(grid: [ItemStack], mut host: WorldHost) -> Option<(ItemStack, Vec<ItemStack>)> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let cells = host.pack.temporary("java/util/ArrayList", "()V", [])?
+    for i in 0u64..grid.len() {
+        let stack = pack_stack(mut host, grid[i])?
+        let _added = pack_call(mut host, cells, "add", "(Ljava/lang/Object;)Z", [.Ref { id: stack }])?
+    }
+    let input = host.pack.hold(jval_ref_or_none(host.pack.static_call("net/minecraft/class_9694", "method_59986", "(IILjava/util/List;)Lnet/minecraft/class_9694;", [.Int { v: 3i32 }, .Int { v: 3i32 }, .Ref { id: cells }])?))
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    let manager = pack_object(mut host, server, "method_3772", "()Lnet/minecraft/class_1863;", [])?
+    let kind = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_3956", "field_17545")
+    let level: u32 = host.pack.side.levels[0u64]
+    let found = host.pack.hold(pack_object(mut host, manager, "method_8132", "(Lnet/minecraft/class_3956;Lnet/minecraft/class_9695;Lnet/minecraft/class_1937;)Ljava/util/Optional;", [.Ref { id: kind }, .Ref { id: input }, .Ref { id: level }])?)
+    let holder = host.pack.hold(pack_object(mut host, found, "orElse", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: 0u32 }])?)
+    if holder == 0u32 { return .None }
+    let recipe = host.pack.hold(pack_object(mut host, holder, "comp_1933", "()Lnet/minecraft/class_1860;", [])?)
+    let registries = host.pack.hold(pack_object(mut host, level, "method_30349", "()Lnet/minecraft/class_5455;", [])?)
+    let result = pack_object(mut host, recipe, "method_8116", "(Lnet/minecraft/class_9695;Lnet/minecraft/class_7225$$class_7874;)Lnet/minecraft/class_1799;", [.Ref { id: input }, .Ref { id: registries }])?
+    let made: ItemStack = pack_read_stack(mut host, result)?
+    let left: Vec<ItemStack> = []
+    let list = host.pack.hold(pack_object(mut host, recipe, "method_8111", "(Lnet/minecraft/class_9695;)Lnet/minecraft/class_2371;", [.Ref { id: input }])?)
+    for stack in host.pack.listed(list)?.view_of() {
+        let st: ItemStack = pack_read_stack(mut host, stack)?
+        if !st.is_empty() { left.push(st) }
+    }
+    .Some((made, left))
+}
+
+/// @derived none
+priv fn jval_ref_or_none(v: Option<jvm.JvmVal>) -> u32 { if v is .Some(.Ref { id }) { id } else { 0u32 } }
