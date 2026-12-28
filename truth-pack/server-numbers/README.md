@@ -14,7 +14,7 @@ A first run in a checkout builds the answering program from nothing (under a min
 
 ## The most there is
 
-The total is the list, not what has been asked: `recorded/list.tsv.gz` holds the blocks, items, entities, goals, attributes, enchantments, effects, recipes, loot tables, commands, game rules, packets, spawns and brews of 1.21.1 and the methods each block, item, entity and effect has of its own. `ask/AskList.java` writes it from the server's registries, data and classes, so nothing is on it, or off it, by hand. A thing is right when every answer asked of it is. One nobody has asked about counts as not right. `list.ts` says what our sources claim, by the `@derived` notes over our functions: somebody wrote it, which is not that it is right.
+The total is the list, not what has been asked: `recorded/list.tsv.gz` holds the blocks, items, entities, goals, attributes, enchantments, effects, recipes, loot tables, commands, game rules, packets, spawns and brews of 1.21.1 and the methods each block, item, entity and effect has of its own. So are its world generation (biomes and what strews them, features, carvers, structures and their 1,180 pieces, noise), villagers' and the wandering trader's offers, raids, advancements with every step towards one, statistics and scoreboards. `ask/AskList.java` writes it from the server's registries, data and classes, so nothing is on it, or off it, by hand. A thing is right when every answer asked of it is. One nobody has asked about counts as not right. `list.ts` says what our sources claim, by the `@derived` notes over our functions: somebody wrote it, which is not that it is right.
 
 ## How it asks
 
