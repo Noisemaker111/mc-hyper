@@ -50,9 +50,9 @@ final class AskSpawns {
         s.put(14, -1, 11, Blocks.GRASS_BLOCK.defaultBlockState()).put(14, 1, 11, Blocks.STONE.defaultBlockState()); spots.add(new BlockPos(14, 0, 11));
         return s;
     }
-    /** All that is there is of this biome. */
+    /** All that is there is of this biome, including the 1-chunk margin BiomeManager's Voronoi jitter can sample. */
     static void biome(Holder<Biome> b) {
-        for (int c = 0; c < 4; c++) { LevelChunk chunk = level.getChunk(c & 1, c >> 1); for (int y = -64; y < 320; y += 16) chunk.getSection(chunk.getSectionIndex(y)).fillBiomesFromNoise((x, q, z, climate) -> b, null, 0, 0, 0); }
+        for (int cx = -1; cx <= 2; cx++) for (int cz = -1; cz <= 2; cz++) { LevelChunk chunk = level.getChunk(cx, cz); for (int y = -64; y < 320; y += 16) chunk.getSection(chunk.getSectionIndex(y)).fillBiomesFromNoise((x, q, z, climate) -> b, null, 0, 0, 0); }
     }
     static Method way(String name) { for (Method m : NaturalSpawner.class.getDeclaredMethods()) if (m.getName().equals(name)) { m.setAccessible(true); return m; } throw new IllegalStateException(name); }
 
