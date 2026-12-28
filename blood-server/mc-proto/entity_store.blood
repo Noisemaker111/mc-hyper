@@ -290,7 +290,10 @@ pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
         extra.push("HurtTime", anvil.NbtTag.Short { v: mv.hurt_cooldown[mi].to_i16() })
         extra.push("DeathTime", anvil.NbtTag.Short { v: mv.dying[mi].to_i16() })
     }
-    if !carried.is_empty() { extra.push("active_effects", effects_tag(carried.view_of(), host.books.pack.effects.view_of())) }
+    if !carried.is_empty() {
+        extra.push("active_effects", effects_tag(carried.view_of(), host.books.pack.effects.view_of()))
+        if attributes_under(host, mi, carried.view_of()) is .Some(rows) { extra.push("attributes", rows) }
+    }
     if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { extra.push("NoAI", anvil.NbtTag.Byte { v: 1i8 }) }
     if host.mech.villagers.get_view(eid) is .Some(v) { push_villager_tags(mut extra, v, host.books) }
     if host.entity_plugin_values.get_view(eid) is .Some(values) { set_bukkit_values(mut extra, values.view_of()) }
@@ -312,6 +315,34 @@ pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
         item_count: 0,
         preserved_nbt: move pres,
     }
+}
+
+/// A mob's attributes with what the effects on it change about them; none when they change nothing.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap.save
+priv fn attributes_under(host: WorldHost, mi: u64, carried: [ActiveEffect]) -> Option<anvil.NbtTag> {
+    let changes: Vec<AttributeChange> = []
+    for e in carried { effect_changes(mut changes, e) }
+    if changes.is_empty() { return .None }
+    let kind: i32 = mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi])
+    let own = anvil.NbtCompound.with_capacity(1u64)
+    if mob_tags(host, mi).get_view("attributes") is .Some(rows) { own.push("attributes", rows.to_owned()) }
+    for c in changes.view_of() {
+        // Not every body has every attribute: what would change one it lacks changes nothing.
+        if mc_world.kind_attribute(kind, c.attribute).is_none() { continue }
+        change_attribute(mut own, kind, c.attribute) { mut row =>
+            let mods: Vec<anvil.NbtTag> = []
+            if row.get_view("modifiers") is .Some(.List { list }) { for m in list.items.view_of() { if m is .Compound { compound: one } && pd_str(one, "id") != c.id { mods.push(m.clone()) } } }
+            let m = anvil.NbtCompound.with_capacity(3u64)
+            m.push("id", nbt_word(c.id))
+            m.push("amount", anvil.NbtTag.Double { v: c.amount })
+            m.push("operation", nbt_word(match c.operation { 0u8 => "add_value", 1u8 => "add_multiplied_base", _ => "add_multiplied_total" }))
+            mods.push(anvil.NbtTag.Compound { compound: move m })
+            row.set("modifiers", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move mods) })
+        }
+    }
+    let .Some(rows) = own.get_view("attributes") else { return .None }
+    .Some(rows.to_owned())
 }
 
 /// What lives in chunk `cp` of `dim` now, as records to write.

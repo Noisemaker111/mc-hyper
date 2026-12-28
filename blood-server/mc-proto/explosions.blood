@@ -144,14 +144,14 @@ priv fn exposure(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, 
 /// What a blast does to a body: the damage, and the shove along each axis.
 ///
 /// @derived net/minecraft/world/level/Explosion.explode
-priv fn felt(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, height: f64) -> Option<(f32, f64, f64, f64)> {
+priv fn felt(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, height: f64, eyes: f64) -> Option<(f32, f64, f64, f64)> {
     let reach: f64 = b.power.to_f64() * 2.0
     let fx: f64 = x - b.x
     let fy: f64 = y - b.y
     let fz: f64 = z - b.z
     let far: f64 = std.f64.sqrt(fx * fx + fy * fy + fz * fz) / reach
     if far > 1.0 { return .None }
-    let ey: f64 = y + height * 0.85 - b.y
+    let ey: f64 = y + eyes - b.y
     let len: f64 = std.f64.sqrt(fx * fx + ey * ey + fz * fz)
     if len == 0.0 { return .None }
     let impact: f64 = (1.0 - far) * exposure(host, b, x, y, z, width, height).to_f64()
@@ -168,7 +168,7 @@ priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
     let i: u64 = 0u64
     while i < host.mech.minecarts.len() {
         let cart = host.mech.minecarts[i]
-        if felt(host, b, cart.x, cart.y, cart.z, 0.98, 0.7) is .Some((damage, _, _, _)) && damage > 4.0f32 {
+        if felt(host, b, cart.x, cart.y, cart.z, 0.98, 0.7, 0.595) is .Some((damage, _, _, _)) && damage > 4.0f32 {
             // 1.8 tells how hard the cart was hit before it tells that it is gone.
             if host.begun_in < VERSIONED_SINCE { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(cart.entity_id, -1, damage * 10.0f32).view_of()) }
             let _gone = try host.mech.minecarts.remove(i)
@@ -192,7 +192,7 @@ priv fn blast_items(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
     while i < host.drops.items.len() {
         let lies = host.drops.items[i]
         if lies.dimension == b.dim && item_name_1211(lies.item_id) != "nether_star"
-            && felt(host, b, lies.x, lies.y, lies.z, 0.25, 0.25) is .Some((damage, _, _, _)) && damage >= 5.0f32 {
+            && felt(host, b, lies.x, lies.y, lies.z, 0.25, 0.25, 0.2125) is .Some((damage, _, _, _)) && damage >= 5.0f32 {
             remove_drop_at(mut slots, mut host, i)
             let _ = item_destroyed(mut slots, mut host, lies)
         } else {
@@ -213,7 +213,8 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         let x: f64 = mv.x[mi]
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
-        let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, 0.6, 1.8) else { continue }
+        let kind: u8 = mv.kind[mi]
+        let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, mob_width(kind), mob_height(kind), mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind))) else { continue }
         // Any hurt takes an end crystal; it goes off for it, and since 1.9 not for another blast.
         if mc_tick.mob_kind_name(mv.kind[mi]) == "end_crystal" {
             remove_mob_at(mut slots, mut host, mi)
@@ -231,7 +232,8 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         let kz: f64 = 0.0
         let mode: i32 = slots[si].conn.game_mode
         if mode != 3 && !slots[si].conn.is_dead
-            && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, 1.8) is .Some((damage, sx, sy, sz)) {
+            && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, if slots[si].conn.sneaking { 1.5 } else { 1.8 }, if slots[si].conn.sneaking { 1.27 } else { 1.62 }) is .Some((damage, sx, sy, sz)) {
+            caught(mut slots[si].conn, false)
             let kept: f64 = 1.0 - std.num.clamp(attribute_value(player_changes(slots[si].conn), ATTR_BLAST_RESISTANCE, 0.0), 0.0, 1.0)
             // A creative player is shoved unless flying, and never hurt.
             if mode != 1 || !slots[si].conn.flying {
@@ -266,9 +268,9 @@ pub fn gust(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
     let n: u64 = if b.dim == DIM_OVERWORLD { host.mobs.len() } else { 0u64 }
     for mi in 0u64..n {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        if mv.alive[mi] != mc_tick.MOB_LIVING || b.source != 0 && mv.id[mi] == b.source { continue }
         let kind: u8 = mv.kind[mi]
-        let .Some((_, kx, ky, kz)) = felt(host, b, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind)) else { continue }
+        let .Some((_, kx, ky, kz)) = felt(host, b, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind), mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind))) else { continue }
         let gives: f64 = b.wind.to_f64() * (1.0 - std.num.clamp(mob_attribute(mut host, mi, ATTR_BLAST_RESISTANCE), 0.0, 1.0))
         let moved = host.mobs.mobs.view_of_mut()
         moved.vx[mi] += kx * gives
@@ -278,8 +280,9 @@ pub fn gust(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != b.dim { continue }
         let push: [f64; 3] = [0.0, 0.0, 0.0]
-        if slots[si].conn.game_mode != 3 && !slots[si].conn.is_dead && !slots[si].conn.flying
-            && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, if slots[si].conn.sneaking { 1.5 } else { 1.8 }) is .Some((_, kx, ky, kz)) {
+        if slots[si].conn.entity_id != b.source && slots[si].conn.game_mode != 3 && !slots[si].conn.is_dead && !slots[si].conn.flying
+            && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, if slots[si].conn.sneaking { 1.5 } else { 1.8 }, if slots[si].conn.sneaking { 1.27 } else { 1.62 }) is .Some((_, kx, ky, kz)) {
+            caught(mut slots[si].conn, false)
             push = [kx * b.wind.to_f64(), ky * b.wind.to_f64(), kz * b.wind.to_f64()]
         }
         slots[si].conn.speed = [slots[si].conn.speed[0u64] + push[0u64], slots[si].conn.speed[1u64] + push[1u64], slots[si].conn.speed[2u64] + push[2u64]]

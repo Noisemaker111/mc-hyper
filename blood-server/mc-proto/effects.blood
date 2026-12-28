@@ -407,6 +407,11 @@ pub fn clear_effects(mut conn: ConnState) {
     did(mut conn, Feat { trigger: "effects_changed" })
 }
 
+/// Healing, harm and saturation do all they do at once.
+///
+/// @derived net/minecraft/world/effect/InstantenousMobEffect.isInstantenous
+pub fn effect_at_once(id: i32) -> bool { id == EFFECT_HEAL || id == EFFECT_HARM || id == EFFECT_SATURATION }
+
 /// Whether an effect with `left` ticks to go does its work on this one: those that heal and harm by
 /// degrees on their beats, raid omen on its last, the rest of those with any work on every one.
 ///
@@ -523,12 +528,12 @@ fn player_effects_tag(conn: ConnState, mods: [str]) -> anvil.NbtTag {
     save_effects(conn.effects.view_of(), conn.hidden_effects.view_of(), mods)
 }
 
-priv fn effect_details(e: ActiveEffect, outer: bool) -> anvil.NbtCompound {
+priv fn effect_details(e: ActiveEffect) -> anvil.NbtCompound {
     let c = anvil.NbtCompound.with_capacity(7u64)
-    if outer || e.amplifier != 0 { c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() }) }
+    if e.amplifier != 0 { c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() }) }
     c.push("duration", anvil.NbtTag.Int { v: e.ticks })
-    if outer || e.ambient { c.push("ambient", anvil.NbtTag.Byte { v: if e.ambient { 1i8 } else { 0i8 } }) }
-    if outer || !e.visible { c.push("show_particles", anvil.NbtTag.Byte { v: if e.visible { 1i8 } else { 0i8 } }) }
+    if e.ambient { c.push("ambient", anvil.NbtTag.Byte { v: if e.ambient { 1i8 } else { 0i8 } }) }
+    if !e.visible { c.push("show_particles", anvil.NbtTag.Byte { v: if e.visible { 1i8 } else { 0i8 } }) }
     c.push("show_icon", anvil.NbtTag.Byte { v: if e.icon { 1i8 } else { 0i8 } })
     c
 }
@@ -538,14 +543,14 @@ priv fn save_effects(effects: [ActiveEffect], hidden: [ActiveEffect], mods: [str
     for e in effects {
         let named = any_effect_name(e.id, mods)
         if named.is_empty() { continue }
-        let c = effect_details(e, true)
+        let c = effect_details(e)
         c.push("id", anvil.NbtTag.String { v: named })
         let tail = anvil.NbtCompound.new()
         let j = hidden.len()
         while j > 0u64 {
             j -= 1u64
             if hidden[j].id != e.id { continue }
-            let node = effect_details(hidden[j], false)
+            let node = effect_details(hidden[j])
             if !tail.is_empty() { node.push("hidden_effect", anvil.NbtTag.Compound { compound: move tail }) }
             tail = move node
         }
