@@ -1,0 +1,44 @@
+/// Rules shared by the simulation and the client predicting a piston event.
+/// The world supplies its own height limits and the facts of the block at that cell.
+namespace mc_rules
+
+/// PushReaction ordinals, followed by the two independent properties of the state.
+/// @derived net/minecraft/world/level/material/PushReaction
+pub const DESTROY: u16 = 1u16
+priv const BLOCK: u16 = 2u16
+priv const PUSH_ONLY: u16 = 4u16
+pub const IMMOVABLE: u16 = 8u16
+pub const BLOCK_ENTITY: u16 = 16u16
+
+/// Inclusive limits. An air cell at the limit can receive the last block in a line.
+/// Direction ordinals 0 and 1 are down and up. During a pull the motion and the
+/// direction of the piston's face are opposites.
+/// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.isPushable
+pub fn can_push(y: i32, bottom: i32, top: i32, air: bool, facts: u16, motion: u64, breaks: bool, facing: u64) -> bool {
+    if y < bottom || y > top { return false }
+    if air { return true }
+    if motion == 0u64 && y == bottom || motion == 1u64 && y == top { return false }
+    if facts & IMMOVABLE != 0u16 { return false }
+    let reaction = facts & 7u16
+    if reaction == BLOCK { return false }
+    if reaction == DESTROY { return breaks }
+    if reaction == PUSH_ONLY { return motion == facing }
+    facts & BLOCK_ENTITY == 0u16
+}
+
+/// A completed move leaves the water behind. An interrupted move keeps the
+/// stored state's water, so finalTick only recomputes the neighbour shape.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
+pub fn landed(state: u16) -> u16 { state_with_prop_1211(state, "waterlogged", "false") }
+
+/// On the client a block whose neighbour shape is air stays as moved until
+/// the server sends the result of the break. It never reaches the drying step.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick & net/minecraft/world/level/block/Block.updateOrDestroy
+pub fn arrival_1211(state: u16, around: [u16; 6]) -> u16 {
+    let (first, end) = support_rule_1211(state)
+    for i in first..end {
+        let dir = support_side_1211(i)
+        if support_goes_1211(state, dir) && !support_allows_1211(i, around[dir]) { return state }
+    }
+    landed(connected_1211(state, around))
+}

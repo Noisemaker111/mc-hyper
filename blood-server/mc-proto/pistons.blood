@@ -23,11 +23,6 @@ pub struct MovingPiece {
     ticked: i64 = -1
 }
 
-/// @derived net/minecraft/world/level/material/PushReaction
-priv const PUSH_DESTROY: u16 = 1
-priv const PUSH_BLOCK: u16 = 2
-priv const PUSH_ONLY: u16 = 4
-
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getPistonPushReaction
 priv fn push_reaction(host: WorldHost, state: u32) -> u16 { (state_acts(host.books.pack.facts, state) >> 6u16) & 7u16 }
 
@@ -103,19 +98,20 @@ priv fn check_piston(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
 
 /// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.isPushable
 priv fn can_push(host: WorldHost, state: u32, pos: mc_world.BlockPos, way: u64, breaks_too: bool, facing: u64) -> bool {
-    if pos.y < mc_world.CHUNK_MIN_Y || pos.y > mc_world.CHUNK_MAX_Y { return false }
-    if mc_world.is_air_state(state) { return true }
-    if way == DOWN && pos.y == mc_world.CHUNK_MIN_Y || way == UP && pos.y == mc_world.CHUNK_MAX_Y { return false }
-    let facts: u16 = state_acts(host.books.pack.facts, state)
-    if update_kind(state) == ACTS_PISTON { return !is_on(state, "extended") }
-    let name: str = mc_world.state_name(state)
-    if name == "minecraft:obsidian" || name == "minecraft:crying_obsidian" || name == "minecraft:respawn_anchor" || name == "minecraft:reinforced_deepslate" { return false }
-    if facts & 512u16 != 0u16 { return false }
-    let reaction: u16 = push_reaction(host, state)
-    if reaction == PUSH_BLOCK { return false }
-    if reaction == PUSH_DESTROY { return breaks_too }
-    if reaction == PUSH_ONLY { return way == facing }
-    facts & 1024u16 == 0u16
+    let air = mc_world.is_air_state(state)
+    // State facts pack the reaction in bits 6..8, unbreakable in 9 and block entity in 10.
+    // A retracted piston moves like a normal block regardless of its base reaction.
+    let facts: u16 = 0u16
+    if !air {
+        if update_kind(state) == ACTS_PISTON {
+            if is_on(state, "extended") { facts = mc_rules.IMMOVABLE }
+        } else {
+            facts = state_acts(host.books.pack.facts, state) >> 6u16
+            let name = mc_world.state_name(state)
+            if name == "minecraft:obsidian" || name == "minecraft:crying_obsidian" || name == "minecraft:respawn_anchor" || name == "minecraft:reinforced_deepslate" { facts = mc_rules.IMMOVABLE }
+        }
+    }
+    mc_rules.can_push(pos.y, mc_world.CHUNK_MIN_Y, mc_world.CHUNK_MAX_Y, air, facts, way, breaks_too, facing)
 }
 
 /// What one stroke moves and breaks, in the order stock finds them.
@@ -135,7 +131,7 @@ priv fn resolve_push(host: WorldHost, mut push: Push, extending: bool) -> bool {
     if !extending { start = step(start, push.facing) }
     let state: u32 = get_block_or_air(host, start)
     if !can_push(host, state, start, push.way, false, push.facing) {
-        if !extending || push_reaction(host, state) != PUSH_DESTROY { return false }
+        if !extending || push_reaction(host, state) != mc_rules.DESTROY { return false }
         push.breaks.push(start)
         return true
     }
@@ -194,7 +190,7 @@ priv fn add_line(host: WorldHost, mut push: Push, start: mc_world.BlockPos, towa
         let ahead: u32 = get_block_or_air(host, at)
         if mc_world.is_air_state(ahead) { return true }
         if !can_push(host, ahead, at, push.way, true, push.way) || at == push.pos { return false }
-        if push_reaction(host, ahead) == PUSH_DESTROY {
+        if push_reaction(host, ahead) == mc_rules.DESTROY {
             push.breaks.push(at)
             return true
         }
@@ -386,7 +382,7 @@ priv fn land_piece(mut host: WorldHost, piece: MovingPiece) {
         become_or_break(mut host, piece.pos, piece.state, state, 3u32)
         return
     }
-    if shape_prop(state, "waterlogged") == "true" { state = with_flag(state, "waterlogged", false) }
+    if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { state = mc_rules.landed(state.to_u16()).to_u32() }
     let _ = put_state(mut host, piece.pos, state, SET_MOVED | 3u32)
     update_neighbor(mut host, piece.pos, state, piece.pos)
 }

@@ -35,7 +35,7 @@ priv fn has_bit(mask: u64, id: i32) -> bool { id >= 0 && id < ENCHANT_COUNT && (
 pub fn is_curse(id: i32) -> bool { has_bit(ENCH_CURSES[0], id) }
 
 /// @derived net/minecraft/world/item/enchantment/Enchantment.isSupportedItem
-priv fn supports(id: i32, item_id: i32) -> bool {
+pub fn enchant_supports(id: i32, item_id: i32) -> bool {
     let .Some(row) = ench_row(item_id) else { return false }
     has_bit(ENCH_SUPPORTED[row], id)
 }
@@ -46,7 +46,7 @@ priv fn compatible(a: i32, b: i32) -> bool {
 }
 
 /// @derived net/minecraft/world/item/Item.getEnchantmentValue
-priv fn enchant_value(item_id: i32) -> i32 {
+pub fn enchant_value(item_id: i32) -> i32 {
     let .Some(row) = ench_row(item_id) else { return 0 }
     ENCH_VALUE[row].to_u64().to_i64().to_i32()
 }
@@ -314,7 +314,7 @@ pub fn anvil_offer(left: ItemStack, right: ItemStack, rename: i32, creative: boo
                 if h.id == e.id { have = h.level }
             }
             let level: i32 = if have == e.level { e.level + 1 } else { std.num.max(e.level, have) }
-            let fits: bool = creative || left.item_id == ITEM_ENCHANTED_BOOK || supports(e.id, left.item_id)
+            let fits: bool = creative || left.item_id == ITEM_ENCHANTED_BOOK || enchant_supports(e.id, left.item_id)
             for h in have_enchants.view_of() {
                 if h.id != e.id && !compatible(e.id, h.id) {
                     fits = false
@@ -388,3 +388,8 @@ pub fn table_offers(seed: i32, item_id: i32, enchants: u64, shelves: i32) -> Tab
     }
     offers
 }
+
+/// Whether an enchanting table offers `id` for `item_id`.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.isPrimaryItem
+pub fn enchant_offered(id: i32, item_id: i32) -> bool { if ench_row(item_id) is .Some(row) { has_bit(ENCH_PRIMARY[row], id) } else { false } }
