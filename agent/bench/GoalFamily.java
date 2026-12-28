@@ -364,7 +364,7 @@ public class GoalFamily {
       if (g.getGoal() instanceof net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?> n && type.get(n) == net.minecraft.world.entity.Mob.class) hunts.add(n);
     // not timed: a flight from one kind only, as mods' creatures have it, finds whom the game finds
     List<net.minecraft.world.entity.ai.goal.AvoidEntityGoal<LivingEntity>> flights = new ArrayList<>();
-    for (int i = 0; i < MOBS; i += 3) if (c.mobs[i] instanceof PathfinderMob p) flights.add(new net.minecraft.world.entity.ai.goal.AvoidEntityGoal<>(p, LivingEntity.class, e -> e instanceof net.minecraft.world.entity.monster.Creeper, 12, 1, 1, e -> true));
+    for (int i = 0; i < MOBS; i += 3) if (c.mobs[i] instanceof PathfinderMob p) flights.add(new net.minecraft.world.entity.ai.goal.AvoidEntityGoal<>(p, LivingEntity.class, e -> true, 12, 1, 1, e -> e instanceof net.minecraft.world.entity.monster.Creeper));
     java.lang.reflect.Field from = MovementFamily.open(net.minecraft.world.entity.ai.goal.AvoidEntityGoal.class.getDeclaredField("toAvoid"));
     int fled = 0;
     Meter m = null;
