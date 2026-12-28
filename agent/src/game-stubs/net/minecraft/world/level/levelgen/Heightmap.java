@@ -5,5 +5,5 @@ package net.minecraft.world.level.levelgen;
 public class Heightmap {
     public int mchyper$row;
     public int getFirstAvailable(int x, int z) { return 0; }
-    public enum Types { WORLD_SURFACE }
+    public enum Types { WORLD_SURFACE, MOTION_BLOCKING }
 }
