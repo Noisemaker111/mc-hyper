@@ -1,0 +1,67 @@
+namespace mc_proto
+
+/// One dead player far from everything, whose place to come back to is `pos` in `dim`.
+priv fn dead_far_away(dim: u8, pos: mc_world.BlockPos) -> Vec<SessionSlot> {
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.x = 900.5
+    slots[0].conn.y = 80.0
+    slots[0].conn.z = 900.5
+    slots[0].conn.is_dead = true
+    slots[0].conn.respawn_pos = .Some(pos)
+    slots[0].conn.respawn_dim = dim
+    slots
+}
+
+/// A floor of stone with air over it, five blocks each way round `at`.
+priv fn clear_floor(mut host: WorldHost, dim: u8, at: mc_world.BlockPos) needs { std.sys.Fs } {
+    for dx in [-5i32, 5i32] { for dz in [-5i32, 5i32] { let _ = host.ensure_chunk_loaded_in_dim(dim, off(at, dx, 0, dz).chunk_pos()) } }
+    for x in -5i32..=5i32 { for z in -5i32..=5i32 { for y in -1i32..4i32 {
+        change_in(mut host, dim, off(at, x, y, z), if y < 0 { block_named("stone") } else { mc_world.AIR_STATE }, 2u32)
+    } } }
+}
+
+test "the dead come back at a charged anchor, beside a bed far away, and where a command said" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let at = mc_world.BlockPos { x: 40, y: 70, z: 40 }
+
+        // An anchor holds one charge: it brings them back once, north of it and looking at it.
+        clear_floor(mut host, DIM_NETHER, at)
+        change_in(mut host, DIM_NETHER, at, shape_with(block_named("respawn_anchor"), "charges", "1"), 2u32)
+        let slots = dead_far_away(DIM_NETHER, at)
+        handle_player_perform_respawn(mut slots, 0u64, mut host)
+        assert(slots[0].conn.dimension == DIM_NETHER)
+        assert(slots[0].conn.x == 40.5 && slots[0].conn.y == 70.0 && slots[0].conn.z == 39.5)
+        assert(std.f32.abs(slots[0].conn.yaw) < 0.001f32)
+        assert(shape_prop(peek(host, DIM_NETHER, at), "charges") == "0")
+        assert(slots[0].conn.respawn_pos == .Some(at))
+        slots[0].conn.is_dead = true
+        handle_player_perform_respawn(mut slots, 0u64, mut host)
+        assert(slots[0].conn.dimension == DIM_OVERWORLD)
+        assert(slots[0].conn.respawn_pos.is_none())
+
+        // The bed's ground is not loaded while they lie dead far off.
+        clear_floor(mut host, DIM_OVERWORLD, at)
+        change_in(mut host, DIM_OVERWORLD, at, shape_with(block_named("red_bed"), "part", "head"), 2u32)
+        change_in(mut host, DIM_OVERWORLD, off(at, 0, 0, 1), shape_with(block_named("red_bed"), "part", "foot"), 2u32)
+        let slots = dead_far_away(DIM_OVERWORLD, at)
+        handle_player_perform_respawn(mut slots, 0u64, mut host)
+        assert(slots[0].conn.respawn_pos == .Some(at))
+        assert(std.f64.abs(slots[0].conn.x - 40.5) <= 1.0 && std.f64.abs(slots[0].conn.z - 40.5) <= 2.0)
+
+        // A place a command chose needs no bed, only room.
+        let bare: mc_world.BlockPos = off(at, 4, 0, 0)
+        let slots = dead_far_away(DIM_OVERWORLD, bare)
+        slots[0].conn.respawn_forced = true
+        slots[0].conn.respawn_yaw = 45.0f32
+        handle_player_perform_respawn(mut slots, 0u64, mut host)
+        assert(slots[0].conn.x == 44.5 && slots[0].conn.y == 70.1 && slots[0].conn.z == 40.5)
+        assert(slots[0].conn.yaw == 45.0f32)
+        slots[0].conn.respawn_forced = false
+        handle_player_perform_respawn(mut slots, 0u64, mut host)
+        assert(slots[0].conn.respawn_pos.is_none())
+        host.release()
+    }
+}

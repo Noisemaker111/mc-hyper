@@ -300,34 +300,82 @@ pub fn blast_primes(mut host: WorldHost, at: mc_world.BlockPos, mut r: JavaRando
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.onExplosionHit
 pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast, blocks: [mc_world.BlockPos], yield_share: f32) {
-    let r = world_random(mut host.mech)
+    let order: Vec<mc_world.BlockPos> = []
+    for at in blocks { order.push(at) }
+    for left in 0u64..order.len() {
+        let i: u64 = order.len() - left
+        if i < 2u64 { break }
+        let with: u64 = java_next_int(mut host.dice, i.to_i64().to_i32()).to_u32().to_u64()
+        let held: mc_world.BlockPos = order[i - 1u64]
+        order[i - 1u64] = order[with]
+        order[with] = held
+    }
     let gone: Vec<(mc_world.BlockPos, u32)> = []
-    for at in blocks {
+    let fallen: Vec<(ItemStack, mc_world.BlockPos)> = []
+    for at in order.view_of() {
         let state: u32 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
         if state == mc_world.AIR_STATE { continue }
         if mc_world.is_tnt_state(state) && b.dim == DIM_OVERWORLD {
+            let r = host.dice
             blast_primes(mut host, at, mut r)
+            host.dice = r
         } else {
-            let loot = blast_loot(mut host, b.dim, at, state, yield_share)
-            for st in loot.view_of() {
-                if st.is_empty() || !host.rules.is_on("doTileDrops") { continue }
-                let (x, y, z) = pop_spot(mut host.dice, at)
-                host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y, z)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
-            }
+            for st in blast_loot(mut host, b.dim, at, state, yield_share).view_of() { if !st.is_empty() { fall_together(mut fallen, st, at) } }
             drop_block_contents(mut slots, mut host, b.dim, at)
         }
         let set = try host.set_block_in_dim(b.dim, at, mc_world.AIR_STATE)
         if set is .Ok(_) { gone.push((at, state)) }
     }
+    for (st, at) in fallen.view_of() {
+        if !host.rules.is_on("doTileDrops") { break }
+        let (x, y, z) = pop_spot(mut host.dice, at)
+        host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y, z)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
+    }
     host.swap_dim(b.dim)
     for (at, was) in gone.view_of() { after_change(mut host, at, was, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS) }
     if b.burns {
-        for at in blocks {
-            if java_next_int(mut r, 3) == 0 && empty_at(host, at) && conducts(host, get_block_or_air(host, step(at, DOWN))) { let _ = put_state(mut host, at, fire_for(host, at, 0u32), 3u32) }
+        for at in order.view_of() {
+            if java_next_int(mut host.dice, 3) == 0 && empty_at(host, at) && conducts(host, get_block_or_air(host, step(at, DOWN))) { let _ = put_state(mut host, at, fire_for(host, at, 0u32), 3u32) }
         }
     }
     host.swap_dim(b.dim)
+}
+
+/// What a blast shakes loose lies in stacks of up to sixteen, each where its first came from.
+///
+/// @derived net/minecraft/world/level/Explosion.addOrAppendStack
+priv fn fall_together(mut fallen: Vec<(ItemStack, mc_world.BlockPos)>, st: ItemStack, at: mc_world.BlockPos) {
+    let left: i32 = st.count
+    for i in 0u64..fallen.len() {
+        let (held, first) = fallen[i]
+        if !same_item(held, st) || held.count + left > held.limit() { continue }
+        let more: i32 = std.num.min(std.num.min(held.limit(), 16) - held.count, left)
+        if more <= 0 { continue }
+        fallen[i] = (ItemStack { item_id: held.item_id, count: held.count + more, data: held.data }, first)
+        left -= more
+        if left == 0 { return }
+    }
+    fallen.push((ItemStack { item_id: st.item_id, count: left, data: st.data }, at))
+}
+
+/// The order the game holds a set of places in, by which it then shuffles them.
+///
+/// @derived net/minecraft/core/Vec3i.hashCode
+@overflow(wrap)
+priv fn as_a_set(places: Vec<mc_world.BlockPos>) -> Vec<mc_world.BlockPos> {
+    let room: u32 = 16u32
+    while places.len() > (room / 4u32 * 3u32).to_u64() { room *= 2u32 }
+    let keyed: Vec<(u32, u64)> = []
+    for i in 0u64..places.len() {
+        let p: mc_world.BlockPos = places[i]
+        let hash: u32 = ((p.y + p.z * 31) * 31 + p.x).cast_unsigned()
+        keyed.push(((hash ^ (hash >> 16u32)) & (room - 1u32), i))
+    }
+    keyed.sort_by { a, b => if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<mc_world.BlockPos> = []
+    for (_, i) in keyed.view_of() { out.push(places[i]) }
+    out
 }
 
 /// Works out each queued blast, hurts what it reaches, and takes its blocks or leaves them to the
@@ -341,11 +389,13 @@ pub fn step_explosions(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     while next < due.len() {
         let b: Blast = due[next]
         next += 1u64
-        let r = world_random(mut host.mech)
+        let r = host.dice
         // A creeper spares the ground with `mobGriefing` off; decay leaves one block in `power`.
         let spares: bool = b.source != 0 && !host.rules.is_on("mobGriefing")
         let decays: bool = host.rules.is_on(if b.by_block { "blockExplosionDropDecay" } else if b.source != 0 { "mobExplosionDropDecay" } else { "tntExplosionDropDecay" })
-        let blocks: Vec<mc_world.BlockPos> = if spares { [] } else { blown_blocks(host, b, mut r) }
+        let reached: Vec<mc_world.BlockPos> = as_a_set(blown_blocks(host, b, mut r))
+        host.dice = r
+        let blocks: Vec<mc_world.BlockPos> = if spares { [] } else { move reached }
         let share: f32 = if decays { 1.0f32 / b.power } else { 1.0f32 }
         blast_bodies(mut slots, mut host, b, blocks.view_of(), decays)
         if host.explosions_heard {

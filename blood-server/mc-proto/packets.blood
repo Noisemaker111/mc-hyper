@@ -402,6 +402,7 @@ pub fn encode_play_login_in(
     simulation_distance: i32,
     seed: u64,
     rules: GameRules,
+    died: Option<(u8, mc_world.BlockPos)>,
 ) -> Vec<u8> {
     let login = std.bytes.Bytes.with_capacity(192u64)
     write_i32_be(mut login, entity_id)
@@ -423,10 +424,21 @@ pub fn encode_play_login_in(
     login.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut login, false) // is_debug
     write_bool(mut login, flat && dim == DIM_OVERWORLD) // is_flat
-    write_bool(mut login, false) // has_death_location
+    write_death(mut login, died)
     write_varint(mut login, 0) // portal_cooldown
     write_bool(mut login, false) // enforces_secure_chat
     std.bytes.Bytes.into_vec(move login)
+}
+
+/// The dimension and place somebody last died in, or that there is none.
+///
+/// @derived net/minecraft/network/FriendlyByteBuf.writeGlobalPos
+priv fn write_death(mut out: std.bytes.Bytes, died: Option<(u8, mc_world.BlockPos)>) {
+    write_bool(mut out, died.is_some())
+    if died is .Some((dim, at)) {
+        write_string(mut out, dim_resource_name(dim))
+        out.push_u64_be(pack_block_pos_1211(at.x, at.y, at.z))
+    }
 }
 
 /// What a client is told of the world's seed: enough to blend biomes, not to find the seed.
@@ -1086,6 +1098,7 @@ pub fn encode_respawn_for_dim(
     game_mode: u8,
     data_kept: u8,
     flat: bool,
+    died: Option<(u8, mc_world.BlockPos)>,
 ) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64)
     write_varint(mut out, dim_type_id)
@@ -1095,7 +1108,7 @@ pub fn encode_respawn_for_dim(
     out.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut out, false) // is_debug
     write_bool(mut out, flat) // is_flat
-    write_bool(mut out, false) // has_death_location
+    write_death(mut out, died)
     write_varint(mut out, 0) // portal_cooldown
     out.push_byte(data_kept)
     std.bytes.Bytes.into_vec(move out)

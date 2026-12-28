@@ -206,13 +206,21 @@ pub fn take_damage(
     if slots[target_idx].conn.lives_by_moves { slots[target_idx].conn.health_untold = true } else { send_packet(mut slots[target_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of()) }
 
     if next_hp <= 0.0f32 {
-        slots[target_idx].conn.is_dead = true
-        slots[target_idx].conn.in_combat = false
-        count_death(mut slots, target_idx, killer)
-        tell_death(mut slots, target_idx, source_type_id, attacker_eid, death_reason)
+        player_dies(mut slots, target_idx, killer, source_type_id, attacker_eid, death_reason)
         return true
     }
     false
+}
+
+/// A player dies where they stand: it is remembered, counted and told.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.die
+fn player_dies(mut slots: Vec<SessionSlot>, si: u64, killer: i32, kind: i32, attacker: i32, reason: str) {
+    slots[si].conn.is_dead = true
+    slots[si].conn.last_death = .Some((slots[si].conn.dimension, mc_world.BlockPos { x: floor_f64_i32(slots[si].conn.x), y: floor_f64_i32(slots[si].conn.y), z: floor_f64_i32(slots[si].conn.z) }))
+    slots[si].conn.in_combat = false
+    count_death(mut slots, si, killer)
+    tell_death(mut slots, si, kind, attacker, reason)
 }
 
 /// Tenths of a heart's half, as damage is counted.
@@ -609,9 +617,7 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 
         if mkind == mc_tick.MOB_KIND_CREEPER {
             if fuse >= 30u16 {
-                host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x: mx, y: my, z: mz, power: 3.0f32, source: meid })
-                // The creeper is gone with its own blast.
-                remove_mob(mut slots, mut host, meid)
+                creeper_bursts(mut slots, mut host, mi)
             }
         } else if mkind == mc_tick.MOB_KIND_SKELETON {
             let shot: f32 = scaled_damage(host.rules.difficulty, 2.0f32)
@@ -630,6 +636,16 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             mobs.attack_cooldown[mi] = 20u8
         }
     }
+}
+
+/// The creeper in slot `mi` is gone with its own blast.
+///
+/// @derived net/minecraft/world/entity/monster/Creeper.explodeCreeper
+fn creeper_bursts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 3.0f32, source: eid })
+    remove_mob(mut slots, mut host, eid)
 }
 
 /// The mob in slot `mi` hits a player, whose shield may stop it.

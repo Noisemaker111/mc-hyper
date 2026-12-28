@@ -20,6 +20,15 @@ pub fn dim_registry_type_id(dim: u8) -> i32 {
     }
 }
 
+/// The dimension a saved name stands for; anything unknown is the overworld.
+pub fn dimension_named(name: str) -> u8 {
+    match name {
+        "minecraft:the_nether" => DIM_NETHER,
+        "minecraft:the_end" => DIM_END,
+        _ => DIM_OVERWORLD,
+    }
+}
+
 /// Exact Vanilla 1.21.1 dimension identifier string.
 pub fn dim_resource_name(dim: u8) -> str {
     match dim {
@@ -975,6 +984,22 @@ pub fn transition_player_dimension(
     tz: f64,
     mut host: WorldHost,
 ) needs { std.sys.Fs } {
+    change_worlds(mut slots, actor_idx, target_dim, tx, ty, tz, mut host, false)
+}
+
+/// The same, or, for a body newly `risen`, without what only a journey does; it keeps nothing of the old body.
+///
+/// @derived net/minecraft/server/players/PlayerList.respawn
+fn change_worlds(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    target_dim: u8,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    mut host: WorldHost,
+    risen: bool,
+) needs { std.sys.Fs } {
     if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
         return
     }
@@ -1020,15 +1045,15 @@ pub fn transition_player_dimension(
     slots[actor_idx].conn.current_chunk_x = target_cx
     slots[actor_idx].conn.current_chunk_z = target_cz
     seen_afresh(mut slots[actor_idx].conn)
-    slots[actor_idx].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH
+    if !risen { slots[actor_idx].conn.portal_cooldown_ticks = PORTAL_COOLDOWN_AFTER_SWITCH }
     slots[actor_idx].conn.teleport_id += 1
     let tid: i32 = slots[actor_idx].conn.teleport_id
     host.dimension_switches += 1u64
-    if target_dim == DIM_OVERWORLD && prev_dim == DIM_NETHER && slots[actor_idx].conn.journeys.entered_nether is .Some(from) {
+    if !risen && target_dim == DIM_OVERWORLD && prev_dim == DIM_NETHER && slots[actor_idx].conn.journeys.entered_nether is .Some(from) {
         did(mut slots[actor_idx].conn, Feat { trigger: "nether_travel", began: .Some(Spot { x: from[0u64], y: from[1u64], z: from[2u64], dim: dim_resource_name(DIM_OVERWORLD) }) })
     }
     if target_dim != DIM_NETHER { slots[actor_idx].conn.journeys.entered_nether = .None }
-    if prev_dim != target_dim { did(mut slots[actor_idx].conn, Feat { trigger: "changed_dimension", about: dim_resource_name(target_dim), from: dim_resource_name(prev_dim) }) }
+    if !risen && prev_dim != target_dim { did(mut slots[actor_idx].conn, Feat { trigger: "changed_dimension", about: dim_resource_name(target_dim), from: dim_resource_name(prev_dim) }) }
 
     // 3. Emit RespawnS2C (0x47)
     let resp = encode_respawn_for_dim(
@@ -1036,7 +1061,8 @@ pub fn transition_player_dimension(
         dim_resource_name(target_dim),
         host.seed,
         slots[actor_idx].conn.game_mode.to_u8(),
-        0x03u8, host.rules.flat && target_dim == DIM_OVERWORLD,
+        if risen { 0u8 } else { 0x03u8 }, host.rules.flat && target_dim == DIM_OVERWORLD,
+        slots[actor_idx].conn.last_death,
     )
     send_packet(mut slots[actor_idx].conn, S2C_RESPAWN, resp.view_of())
 
