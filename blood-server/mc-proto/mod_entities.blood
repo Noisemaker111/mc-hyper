@@ -39,16 +39,16 @@ pub fn pack_entity_at(host: WorldHost, object: u32) -> (f64, f64, f64) {
 }
 
 /// @derived net/minecraft/world/entity/EntityType.getKey
-pub fn pack_entity_kind(mut host: WorldHost, object: u32) -> str needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn pack_entity_kind(mut host: WorldHost, object: u32) -> str needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let kind = pack_object(mut host, object, "method_5864", "()Lnet/minecraft/class_1299;", [])?
-    let key = host.pack.static_call("net/minecraft/class_1299", "method_5890", "(Lnet/minecraft/class_1299;)Lnet/minecraft/class_2960;", [.Ref { id: kind }])?
+    let key = pack_static(mut host, "net/minecraft/class_1299", "method_5890", "(Lnet/minecraft/class_1299;)Lnet/minecraft/class_2960;", [.Ref { id: kind }])?
     host.pack.text(jval_ref(key ?? jvm.JvmVal.Ref { id: 0u32 }), "toString")?
 }
 
 /// Notes the entities the layer has taken into its world since the last time.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
-pub fn pack_note_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn pack_note_entities(mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     for (dim, object) in std.mem.replace(mut host.pack.vm[0u64].state.image.world.joined, []) {
         let kind = pack_entity_kind(mut host, object)?
         let shown = pack_object(mut host, object, "method_5476", "()Lnet/minecraft/class_2561;", [])?
@@ -95,9 +95,9 @@ pub fn pack_wake_entities(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio
         network_nbt(root.value, mut bytes)
         let buffer = host.pack.buffer(bytes.view_of())?
         let tag = host.pack.hold(pack_object(mut host, buffer, "method_10798", "()Lnet/minecraft/class_2487;", [])?)
-        let same = host.pack.static_call("java/util/function/Function", "identity", "()Ljava/util/function/Function;", [])? ?? jvm.JvmVal.Ref { id: 0u32 }
+        let same = pack_static(mut host, "java/util/function/Function", "identity", "()Ljava/util/function/Function;", [])? ?? jvm.JvmVal.Ref { id: 0u32 }
         let level: jvm.JvmVal = .Ref { id: host.pack.side.levels[dim.to_u64()] }
-        let made = host.pack.static_call("net/minecraft/class_1299", "method_17842", "(Lnet/minecraft/class_2487;Lnet/minecraft/class_1937;Ljava/util/function/Function;)Lnet/minecraft/class_1297;", [.Ref { id: tag }, level, same])?
+        let made = pack_static(mut host, "net/minecraft/class_1299", "method_17842", "(Lnet/minecraft/class_2487;Lnet/minecraft/class_1937;Ljava/util/function/Function;)Lnet/minecraft/class_1297;", [.Ref { id: tag }, level, same])?
         let entity = jval_ref(made ?? jvm.JvmVal.Ref { id: 0u32 })
         if entity == 0u32 {
             std.sys.Stdio.eprintln("mchyper-blood: ${mc_world.compound_str_or(root.value, "id", "an entity")} could not be read from the world and stays on disk as it is")
@@ -132,13 +132,13 @@ pub fn pack_entity_chunks(before: Set<jvm.PackPlace>, mut host: WorldHost) needs
 /// Which chunks a player's double is shown, by the chunk they stand in.
 ///
 /// @derived net/minecraft/server/level/ChunkMap.applyChunkTrackingView
-pub fn pack_look_around(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn pack_look_around(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let pos = host.pack.temporary("net/minecraft/class_1923", "(II)V", [.Int { v: mc_world.floor_div_16(floor_f64_i32(conn.x)) }, .Int { v: mc_world.floor_div_16(floor_f64_i32(conn.z)) }])?
     let level: u32 = host.pack.side.levels[conn.dimension.to_u64()]
     let source = pack_object(mut host, level, "method_14178", "()Lnet/minecraft/class_3215;", [])?
     let map = host.pack.vm.view_of()[0u64].object_field(source, "field_17254")
     let far = host.pack.number(map, "method_52350", "(Lnet/minecraft/class_3222;)I", [.Ref { id: player }])?
-    let view = host.pack.static_call("net/minecraft/class_8603", "method_52362", "(Lnet/minecraft/class_1923;I)Lnet/minecraft/class_8603;", [.Ref { id: pos }, .Int { v: far }])?
+    let view = pack_static(mut host, "net/minecraft/class_8603", "method_52362", "(Lnet/minecraft/class_1923;I)Lnet/minecraft/class_8603;", [.Ref { id: pos }, .Int { v: far }])?
     let _set = pack_call(mut host, player, "method_52373", "(Lnet/minecraft/class_8603;)V", [view ?? jvm.JvmVal.Ref { id: 0u32 }])?
 }
 
@@ -216,7 +216,7 @@ pub fn pack_drop_entities(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridge
 priv fn pack_make_entity(asker: Asker, kind: str, at: (f64, f64, f64), written: str, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let kinds = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41177")
     let text: jvm.JvmVal = .Ref { id: host.pack.hold(host.pack.vm[0u64].state.heap.alloc_string(kind.clone())) }
-    let named = host.pack.static_call("net/minecraft/class_2960", "method_60654", "(Ljava/lang/String;)Lnet/minecraft/class_2960;", [text])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let named = pack_static(mut host, "net/minecraft/class_2960", "method_60654", "(Ljava/lang/String;)Lnet/minecraft/class_2960;", [text])? ?? jvm.JvmVal.Ref { id: 0u32 }
     let _held = host.pack.hold(jval_ref(named))
     let found = pack_object(mut host, kinds, "method_55841", "(Lnet/minecraft/class_2960;)Ljava/util/Optional;", [named])?
     if host.pack.number(found, "isPresent", "()Z", [])? == 0i32 { return .None }
@@ -235,7 +235,7 @@ priv fn pack_make_entity(asker: Asker, kind: str, at: (f64, f64, f64), written: 
     let console = host.pack.hold(pack_object(mut host, server, "method_3739", "()Lnet/minecraft/class_2168;", [])?)
     let source = host.pack.hold(pack_object(mut host, console, "method_9227", "(Lnet/minecraft/class_3218;)Lnet/minecraft/class_2168;", [.Ref { id: level }])?)
     let place = host.pack.temporary("net/minecraft/class_243", "(DDD)V", [jvm.jval_double(at.0), jvm.jval_double(at.1), jvm.jval_double(at.2)])?
-    let made = host.pack.static_call("net/minecraft/class_3138", "method_48758", "(Lnet/minecraft/class_2168;Lnet/minecraft/class_6880$$class_6883;Lnet/minecraft/class_243;Lnet/minecraft/class_2487;Z)Lnet/minecraft/class_1297;",
+    let made = pack_static(mut host, "net/minecraft/class_3138", "method_48758", "(Lnet/minecraft/class_2168;Lnet/minecraft/class_6880$$class_6883;Lnet/minecraft/class_243;Lnet/minecraft/class_2487;Z)Lnet/minecraft/class_1297;",
         [.Ref { id: source }, .Ref { id: holder }, .Ref { id: place }, .Ref { id: tag }, .Int { v: if written.is_empty() { 1i32 } else { 0i32 } }])?
     let entity = host.pack.hold(jval_ref(made ?? jvm.JvmVal.Ref { id: 0u32 }))
     let shown = pack_object(mut host, entity, "method_5476", "()Lnet/minecraft/class_2561;", [])?

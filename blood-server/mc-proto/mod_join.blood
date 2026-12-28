@@ -58,6 +58,8 @@ pub fn ModPack.object(mut pack: ModPack, obj: u32, method: str, descriptor: str,
 pub fn ModPack.static_call(mut pack: ModPack, class_name: str, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let t0 = std.perf.now_ns()
     let said = try pack.vm[0u64].invoke_static(class_name, method, descriptor, args)
+    // No world is behind this call: whatever the layer asks for is not there.
+    while pack.vm.view_of()[0u64].state.green.request is .Some(_) { said = try pack.vm[0u64].resume(0i64) }
     pack.layer_ns += std.perf.now_ns() - t0
     pack.layer_calls += 1u64
     match said {

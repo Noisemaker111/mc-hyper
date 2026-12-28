@@ -190,6 +190,25 @@ priv fn pack_call(mut host: WorldHost, obj: u32, method: str, descriptor: str, a
     }
 }
 
+/// A static call that may read the world: what the layer asks for is answered, as in `pack_call`. A question left
+/// open would swallow the next call's result.
+///
+/// @derived JVMS §6.5 invokestatic
+pub fn pack_static(mut host: WorldHost, class_name: str, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<jvm.JvmVal> needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let t0 = std.perf.now_ns()
+    let said = try host.pack.vm[0u64].invoke_static(class_name, method, descriptor, args)
+    while host.pack.vm.view_of()[0u64].state.green.request is .Some(q) {
+        let reply = pack_answer(mut host, q)
+        said = try host.pack.vm[0u64].resume(reply)
+    }
+    host.pack.layer_ns += std.perf.now_ns() - t0
+    host.pack.layer_calls += 1u64
+    match said {
+        .Ok(v) => v
+        .Err(e) => fail .Stopped { why: "$class_name.$method: ${host.pack.vm.view_of()[0u64].failure(e)}" }
+    }
+}
+
 /// @derived JVMS §6.5 invokevirtual
 priv fn pack_object(mut host: WorldHost, obj: u32, method: str, descriptor: str, args: [jvm.JvmVal]) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if pack_call(mut host, obj, method, descriptor, args)? is .Some(.Ref { id }) { id } else { 0u32 }
@@ -342,16 +361,16 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
 }
 
 /// @derived net/neoforged/neoforge/server/ServerLifecycleHooks
-priv fn pack_hook(mut host: WorldHost, step: str, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_hook(mut host: WorldHost, step: str, server: u32) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let hooks: str = "net/neoforged/neoforge/server/ServerLifecycleHooks"
     host.pack.game_class(hooks)?
-    let _told = host.pack.static_call(hooks, step, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
+    let _told = pack_static(mut host, hooks, step, "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
 }
 
 /// Tells the mods of `event`, which both loaders name alike: `onServerStopped`, `handleServerStopped`.
 ///
 /// @derived net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents
-priv fn pack_event(mut host: WorldHost, event: str, method: str, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_event(mut host: WorldHost, event: str, method: str, server: u32) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if host.pack.neoforge { return pack_hook(mut host, "handle$method", server)? }
     let owner: str = "net/fabricmc/fabric/api/event/lifecycle/v1/ServerLifecycleEvents"
     if (try host.pack.game_class(owner)) is .Err(_) { return }
@@ -465,7 +484,7 @@ priv fn pack_player_at(host: WorldHost, conn_id: u64) -> Option<u64> {
 
 /// @derived net/minecraft/world/entity/Entity.absMoveTo, setShiftKeyDown, net/minecraft/server/level/ServerPlayer.setGameMode,
 /// net/minecraft/world/entity/player/Player.aiStep
-priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     // Who rides is where what carries them is, until the Blood server puts them elsewhere.
     let stays: bool = conn.rides && (for p in host.pack.side.players.view_of() { if p.player == player { break p.x == conn.x && p.y == conn.y && p.z == conn.z } } else { false })
     if conn.rides && !stays { let _off = pack_call(mut host, player, "method_5848", "()V", [])? }
@@ -476,14 +495,14 @@ priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs
     // The head looks where the player does (`Player.aiStep`): what a mod asks about a player's gaze reads the head.
     let _faced = pack_call(mut host, player, "method_5847", "(F)V", [jvm.jval_float(conn.yaw)])?
     let _sneaks = pack_call(mut host, player, "method_5660", "(Z)V", [.Int { v: if conn.sneaking { 1i32 } else { 0i32 } }])?
-    let mode = host.pack.static_call("net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let mode = pack_static(mut host, "net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
     let _plays = pack_call(mut host, player, "method_7336", "(Lnet/minecraft/class_1934;)Z", [mode])?
 }
 
 /// Tells the layer what has changed since it last ran: the blocks of its chunks, and this player's place and things.
 ///
 /// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
-priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack_sync_blocks(mut host)?
     let .Some(at) = pack_player_at(host, conn.id) else { fail .Stopped { why: "${conn.username} is not in the pack's world" } }
     let player: u32 = host.pack.side.players[at].player
@@ -527,7 +546,7 @@ priv fn pack_sync(conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.
 }
 
 /// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
-priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let _set = pack_call(mut host, host.pack.side.clock, "method_29034", "(J)V", [.Long { v: host.world_age }])?
     let places: Vec<jvm.PackPlace> = []
     for place in host.pack.side.copies.keys_view() { places.push(place) }
@@ -563,7 +582,7 @@ priv fn pack_sync_blocks(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC
         if host.pack.side.copies.get_view(place) is .Some(c) { for i in 0u64..states.len() { if c.states[i] != states[i] { differs.push(i) } } }
         for i in differs.view_of() {
             let section = pack_object(mut host, chunk, "method_38259", "(I)Lnet/minecraft/class_2826;", [.Int { v: (i / 4096u64).to_i64().to_i32() }])?
-            let state = host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(states[i]).to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+            let state = pack_static(mut host, "net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(states[i]).to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
             let (x, y, z): (i32, i32, i32) = ((i % 16u64).to_i64().to_i32(), ((i / 256u64) % 16u64).to_i64().to_i32(), ((i / 16u64) % 16u64).to_i64().to_i32())
             let _set = pack_call(mut host, section, "method_12256", "(IIILnet/minecraft/class_2680;Z)Lnet/minecraft/class_2680;", [.Int { v: x }, .Int { v: y }, .Int { v: z }, state, .Int { v: 0i32 }])?
             let pos = pack_pos(mut host, mc_world.BlockPos { x: place.x * 16i32 + x, y: (i / 256u64).to_i64().to_i32() + (if tall { mc_world.CHUNK_MIN_Y } else { 0i32 }), z: place.z * 16i32 + z })?
@@ -800,7 +819,7 @@ priv fn pack_double(mut host: WorldHost, obj: u32, method: str) -> f64 needs { s
 /// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
 priv fn pack_take_entity(dim: u8, entity: u32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let kind = pack_object(mut host, entity, "method_5864", "()Lnet/minecraft/class_1299;", [])?
-    let key = host.pack.static_call("net/minecraft/class_1299", "method_5890", "(Lnet/minecraft/class_1299;)Lnet/minecraft/class_2960;", [.Ref { id: kind }])?
+    let key = pack_static(mut host, "net/minecraft/class_1299", "method_5890", "(Lnet/minecraft/class_1299;)Lnet/minecraft/class_2960;", [.Ref { id: kind }])?
     let .Some(.Ref { id: named }) = key else { return }
     let name = host.pack.text(named, "toString")?
     let x = pack_double(mut host, entity, "method_23317")?
@@ -1286,8 +1305,8 @@ priv fn pack_shatter_block(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.B
 /// The game's own object for a state of the Blood server's.
 ///
 /// @derived net/minecraft/world/level/block/Block.stateById
-priv fn pack_block_state(mut host: WorldHost, state: u32) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
-    if host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(state).to_i64().to_i32() }])? is .Some(.Ref { id }) { id } else { 0u32 }
+priv fn pack_block_state(mut host: WorldHost, state: u32) -> u32 needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if pack_static(mut host, "net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(state).to_i64().to_i32() }])? is .Some(.Ref { id }) { id } else { 0u32 }
 }
 
 /// How fast `held` digs `state` and whether it drops for it, as the game of the layer answers for the item itself, which
@@ -1316,7 +1335,7 @@ pub fn pack_digs(mut host: WorldHost, held: ItemStack, state: u32) -> Option<(f3
 }
 
 /// @derived net/minecraft/world/item/ItemStack.getDestroySpeed, net/minecraft/world/item/ItemStack.isCorrectToolForDrops
-priv fn pack_ask_digs(mut host: WorldHost, held: ItemStack, state: u32) -> (f32, bool) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_ask_digs(mut host: WorldHost, held: ItemStack, state: u32) -> (f32, bool) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let stack = pack_stack(mut host, held)?
     let block = pack_block_state(mut host, state)?
     let speed: f32 = if pack_call(mut host, stack, "method_7924", "(Lnet/minecraft/class_2680;)F", [.Ref { id: block }])? is .Some(.Float { bits }) { std.f32.from_bits(bits) } else { 1.0f32 }
@@ -1476,13 +1495,13 @@ priv fn pack_set_blocks(mut slots: Vec<SessionSlot>, sets: [PackSet], mut host: 
     let told: Vec<(u32, u32, u32)> = []
     for s in sets {
         let level: u32 = host.pack.side.levels[s.dim.to_u64()]
-        let state = host.pack.static_call("net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(s.state).to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+        let state = pack_static(mut host, "net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(s.state).to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
         let pos = pack_pos(mut host, s.pos)?
         if s.told {
             // What it held goes with it.
             let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pos }])?
-            let _cleared = host.pack.static_call("net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
-            let shaped = host.pack.static_call("net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])?
+            let _cleared = pack_static(mut host, "net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
+            let shaped = pack_static(mut host, "net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])?
             // What has nothing to hold it is put there all the same.
             if shaped is .Some(.Ref { id }) && id != 0u32 && host.pack.number(id, "method_26215", "()Z", [])? == 0i32 { state = .Ref { id: host.pack.hold(id) } }
         }
@@ -1562,5 +1581,5 @@ pub fn pack_stop(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.Aot
     pack_save(mut host)
     if (try pack_event(mut host, "SERVER_STOPPED", "ServerStopped", server)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod failed after the server stopped: $why") }
     // Java's process ends here: shutdown hooks, and the files mods asked to have deleted.
-    if (try host.pack.static_call("java/lang/Shutdown", "shutdown", "()V", [])) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a shutdown hook failed: $why") }
+    if (try pack_static(mut host, "java/lang/Shutdown", "shutdown", "()V", [])) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a shutdown hook failed: $why") }
 }

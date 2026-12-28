@@ -34,10 +34,10 @@ priv const FABRIC_PLAYER: str = "net/fabricmc/fabric/api/entity/event/v1/ServerP
 /// refuse.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurt, die, net/minecraft/server/players/PlayerList.respawn
-fn pack_harm(player: u32, h: PackHarm, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+fn pack_harm(player: u32, h: PackHarm, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     if h.step == HARM_RESPAWNED {
         if host.pack.neoforge {
-            let _told = host.pack.static_call("net/neoforged/neoforge/event/EventHooks", "firePlayerRespawnEvent", "(Lnet/minecraft/class_3222;Z)V", [.Ref { id: player }, .Int { v: 0i32 }])?
+            let _told = pack_static(mut host, "net/neoforged/neoforge/event/EventHooks", "firePlayerRespawnEvent", "(Lnet/minecraft/class_3222;Z)V", [.Ref { id: player }, .Int { v: 0i32 }])?
         } else {
             let _told = pack_fabric_asks(mut host, FABRIC_PLAYER, "AFTER_RESPAWN", "afterRespawn", "(Lnet/minecraft/class_3222;Lnet/minecraft/class_3222;Z)V", [.Ref { id: player }, .Ref { id: player }, .Int { v: 0i32 }])?
         }
@@ -48,15 +48,15 @@ fn pack_harm(player: u32, h: PackHarm, mut host: WorldHost) needs { std.sys.Fs, 
         let made = host.pack.temporary("net/neoforged/neoforge/common/damagesource/DamageContainer", "(Lnet/minecraft/class_1282;F)V", [.Ref { id: source }, jvm.jval_float(h.amount)])?
         let both: [jvm.JvmVal] = [.Ref { id: player }, .Ref { id: made }]
         if h.step == HARM_COMING {
-            let refused: bool = host.pack.static_call(COMMON_HOOKS.clone(), "onEntityIncomingDamage", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)Z", both)? is .Some(.Int { v }) && v != 0i32
+            let refused: bool = pack_static(mut host, COMMON_HOOKS.clone(), "onEntityIncomingDamage", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)Z", both)? is .Some(.Int { v }) && v != 0i32
             let amount: f32 = if pack_call(mut host, made, "getNewDamage", "()F", [])? is .Some(.Float { bits }) { std.f32.from_bits(bits) } else { h.amount }
             host.pack.side.harmed = if refused { -1.0f32 } else { amount }
         } else if h.step == HARM_TAKEN {
-            if host.pack.static_call(COMMON_HOOKS.clone(), "onLivingDamagePre", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)F", both)? is .Some(.Float { bits }) { host.pack.side.harmed = std.f32.from_bits(bits) }
+            if pack_static(mut host, COMMON_HOOKS.clone(), "onLivingDamagePre", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)F", both)? is .Some(.Float { bits }) { host.pack.side.harmed = std.f32.from_bits(bits) }
         } else if h.step == HARM_DONE {
-            let _told = host.pack.static_call(COMMON_HOOKS.clone(), "onLivingDamagePost", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)V", both)?
+            let _told = pack_static(mut host, COMMON_HOOKS.clone(), "onLivingDamagePost", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)V", both)?
         } else if h.step == HARM_KILLS {
-            if host.pack.static_call(COMMON_HOOKS.clone(), "onLivingDeath", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1282;)Z", [.Ref { id: player }, .Ref { id: source }])? is .Some(.Int { v }) && v != 0i32 { host.pack.side.harmed = -1.0f32 }
+            if pack_static(mut host, COMMON_HOOKS.clone(), "onLivingDeath", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1282;)Z", [.Ref { id: player }, .Ref { id: source }])? is .Some(.Int { v }) && v != 0i32 { host.pack.side.harmed = -1.0f32 }
         }
         return
     }
@@ -88,11 +88,11 @@ priv fn pack_fabric_asks(mut host: WorldHost, owner: str, field: str, method: st
 /// the layer holds them.
 ///
 /// @derived net/minecraft/world/damagesource/DamageSource
-priv fn pack_damage_source(h: PackHarm, mut host: WorldHost) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_damage_source(h: PackHarm, mut host: WorldHost) -> u32 needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let names: Vec<str> = vanilla_1_21_1_damage_type_ids()
     let at: u64 = h.source.to_i64().to_u64()
     let text = host.pack.hold(host.pack.vm[0u64].state.heap.alloc_string("minecraft:${if at < names.len() { names[at].clone() } else { "generic" }}"))
-    let name = host.pack.static_call("net/minecraft/class_2960", "method_60654", "(Ljava/lang/String;)Lnet/minecraft/class_2960;", [.Ref { id: text }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let name = pack_static(mut host, "net/minecraft/class_2960", "method_60654", "(Ljava/lang/String;)Lnet/minecraft/class_2960;", [.Ref { id: text }])? ?? jvm.JvmVal.Ref { id: 0u32 }
     let server = host.pack.vm.view_of()[0u64].state.image.server
     let registries = pack_object(mut host, server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
     let key: u32 = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7924", "field_42534")
