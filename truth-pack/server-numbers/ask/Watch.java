@@ -223,6 +223,8 @@ final class Watch {
     interface Act { Map<String, String> run() throws Throwable; }
     static final Map<String, Integer> refused = new TreeMap<>();
     static int unsteady;
+    /** How often one is asked before it is believed; a family too long for three asks twice, and the second recording is what else would show it. */
+    static int times = 3;
     /** Asks three times. What comes out otherwise each time hangs on dice vanilla throws as a creature is made, which no seed reaches: that is not asked for,
      *  and what is left is written down. Null when vanilla itself cannot do it. */
     static String thrice(String what, Act act) { return thrice(what, null, act); }
@@ -230,7 +232,7 @@ final class Watch {
     static String thrice(String what, Map<String, String> once, Act act) {
         Map<String, String> sure = once == null ? null : new TreeMap<>(once);
         // Where one value wavers others may, that came out alike three times by chance: then it is asked ten times.
-        for (int n = once == null ? 0 : 1; n < 3 || n < 10 && sure.containsValue("?"); n++) {
+        for (int n = once == null ? 0 : 1; n < times || n < 10 && sure.containsValue("?"); n++) {
             Map<String, String> got;
             try { got = act.run(); }
             catch (Throwable t) { var c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t; refused.merge(what + ": " + c.getClass().getSimpleName() + " " + String.valueOf(c.getMessage()).split("\n")[0], 1, Integer::sum); return null; }
