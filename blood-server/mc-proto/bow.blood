@@ -426,23 +426,14 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
         if !arrow.trident { arrow.pierces = std.num.clamp(weapon_gives(mut host, weapon, "projectile_piercing", 0.0f32).to_i32(), 0, 127) }
         arrow.burning = std.num.max(arrow.burning, leaves_burning(host.loot, weapon))
     }
-    arrow.seen = Tracked.of(arrow.entity_id, shot_now(arrow), if arrow.potion > 0 { 10 } else { 20 })
+    arrow.seen = Tracked.of(arrow.entity_id, shot_now(arrow), if is_thrown(arrow) { 10 } else { 20 })
     arrow.seen.impulse = true
     host.mech.arrows.push(arrow)
-    let kind: i32 = if arrow.potion > 0 { ENTITY_TYPE_THROWN_POTION } else if arrow.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
+    let kind: i32 = shot_type(arrow)
     encode_add_entity_into(mut host.mob_pkt_scratch, arrow.entity_id, kind, arrow.x, arrow.y, arrow.z, arrow.yaw, arrow.pitch, arrow.owner)
     aim_added(mut host.mob_pkt_scratch, arrow.vx, arrow.vy, arrow.vz)
     send_in_dim(mut slots, arrow.dim, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
-    if arrow.potion > 0 {
-        // Which bottle it looks like (index 8, `ITEM_STACK`).
-        let out = std.bytes.Bytes.with_capacity(32u64)
-        write_varint(mut out, arrow.entity_id)
-        out.push_byte(8u8)
-        write_varint(mut out, 7)
-        write_wire_slot(mut out, ItemStack { item_id: arrow.item_id, count: 1, data: ItemData { potion: arrow.potion } }, host.books)
-        out.push_byte(0xffu8)
-        send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, std.bytes.Bytes.into_vec(move out).view_of())
-    }
+    if thrown_data(arrow, host.books) is .Some(data) { send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, data.view_of()) }
     if arrow_data(arrow) is .Some(looks) { send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_DATA, looks.view_of()) }
     let motion = encode_set_entity_motion(arrow.entity_id, arrow.vx, arrow.vy, arrow.vz)
     send_in_dim(mut slots, arrow.dim, S2C_SET_ENTITY_MOTION, motion.view_of())
@@ -454,18 +445,19 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
 priv fn send_arrows_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.ChunkPos, before: i32) {
     for i in 0u64..host.mech.arrows.len() {
         let a: ArrowEntity = host.mech.arrows[i]
-        if a.entity_id >= before || a.potion > 0 || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
-        let kind: i32 = if a.trident { ENTITY_TYPE_TRIDENT } else { ENTITY_TYPE_ARROW }
+        if a.entity_id >= before || a.dim != conn.dimension || entity_chunk(a.x, a.z) != cp { continue }
+        let kind: i32 = shot_type(a)
         encode_add_entity_into(mut host.mob_pkt_scratch, a.entity_id, kind, a.x, a.y, a.z, a.yaw, a.pitch, a.owner)
         aim_added(mut host.mob_pkt_scratch, a.vx, a.vy, a.vz)
         send_packet(mut conn, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+        if thrown_data(a, host.books) is .Some(data) { send_packet(mut conn, S2C_SET_ENTITY_DATA, data.view_of()) }
         if arrow_data(a) is .Some(looks) { send_packet(mut conn, S2C_SET_ENTITY_DATA, looks.view_of()) }
         send_packet(mut conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(a.entity_id, a.vx, a.vy, a.vz).view_of())
     }
 }
 
 /// @derived net/minecraft/world/entity/projectile/Projectile
-priv fn shot_now(a: ArrowEntity) -> Moving { Moving { x: a.x, y: a.y, z: a.z, vx: a.vx, vy: a.vy, vz: a.vz, yaw: a.yaw, pitch: a.pitch, shot: a.potion <= 0 } }
+priv fn shot_now(a: ArrowEntity) -> Moving { Moving { x: a.x, y: a.y, z: a.z, vx: a.vx, vy: a.vy, vz: a.vz, yaw: a.yaw, pitch: a.pitch, shot: !is_thrown(a) } }
 
 /// Turns a shot the way it flies.
 ///
@@ -668,8 +660,8 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         }
     }
     let target: i32 = if found is .Some(mi) { host.mobs.mobs.view_of().id[mi] } else if struck_player is .Some(ti) { slots[ti].conn.entity_id } else { return .Nobody }
-    if a.potion > 0 {
-        burst_potion(mut slots, mut host, from, target)
+    if is_thrown(a) {
+        thrown_impact(mut slots, mut host, from, target)
         return .Gone
     }
     if a.pierces > 0 {
@@ -889,7 +881,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         a.vz *= 0.1
     }
     // Every tick of an arrow's flight is told at once; a bottle's is not.
-    if a.potion <= 0 { a.seen.impulse = true }
+    if !is_thrown(a) { a.seen.impulse = true }
     let speed: f64 = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
     let parts: i64 = (speed / ARROW_STEP).to_i64() + 1i64
     let sx: f64 = a.vx / parts.to_f64()
@@ -924,9 +916,9 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                     },
                 }
             }
-            if a.potion > 0 {
+            if is_thrown(a) {
                 // It breaks before it moves, so its burst is measured from where the tick found it.
-                burst_potion(mut slots, mut host, from, 0)
+                thrown_impact(mut slots, mut host, from, 0)
                 return true
             }
             arrow_strikes(mut slots, mut host, a, [a.x + sx * lo, a.y + sy * lo, a.z + sz * lo], [nx, ny, nz])
@@ -989,9 +981,16 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     }
     // Water holds back an arrow and a bottle; a trident flies through it.
     let wet: bool = !a.trident && (facts_at(host, a.dim, from.x, from.y, from.z) & FACT_WATER) != 0u16
-    let drag: f64 = if !wet { 0.99 } else if a.potion > 0 { 0.8 } else { 0.6 }
+    let kind = if is_thrown(a) { shot_name(a) } else { "" }
+    let drag: f64 = if kind == "wind_charge" { 1.0 } else if !wet { 0.99 } else if is_thrown(a) { 0.8 } else { 0.6 }
+    let gravity: f64 = match kind {
+        "experience_bottle" => 0.07,
+        "snowball" | "egg" | "ender_pearl" => 0.03,
+        "wind_charge" => 0.0,
+        _ => 0.05,
+    }
     a.vx *= drag
-    a.vy = a.vy * drag - (if a.weightless { 0.0 } else { 0.05 })
+    a.vy = a.vy * drag - (if a.weightless { 0.0 } else { gravity })
     a.vz *= drag
     aim_shot(mut a)
     false

@@ -1,0 +1,186 @@
+/// Arrows, tridents and thrown items travel in the same pool.
+namespace mc_proto
+
+fn is_thrown(a: ArrowEntity) -> bool { a.thrown >= 0 || a.potion > 0 }
+
+fn shot_name(a: ArrowEntity) -> str {
+    if a.trident { return "trident" }
+    if !is_thrown(a) { return "arrow" }
+    if a.thrown == ENTITY_TYPE_THROWN_POTION || a.thrown < 0 && a.potion > 0 { return "potion" }
+    item_name_1211(a.item_id)
+}
+
+fn shot_type(a: ArrowEntity) -> i32 {
+    if a.thrown >= 0 { return a.thrown }
+    if a.trident { ENTITY_TYPE_TRIDENT } else if a.potion > 0 { ENTITY_TYPE_THROWN_POTION } else { ENTITY_TYPE_ARROW }
+}
+
+/// @derived net/minecraft/world/entity/projectile/ThrowableItemProjectile.defineSynchedData
+priv fn thrown_data(a: ArrowEntity, books: BookStore) -> Option<Vec<u8>> {
+    if !is_thrown(a) || shot_name(a) == "wind_charge" { return .None }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, a.entity_id)
+    out.push_byte(8u8)
+    write_varint(mut out, 7)
+    let data = a.held
+    data.potion = a.potion
+    write_wire_slot(mut out, ItemStack { item_id: a.item_id, count: 1, data }, books)
+    out.push_byte(0xffu8)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// @derived net/minecraft/world/entity/projectile/Projectile.shootFromRotation
+/// @derived net/minecraft/world/item/ThrowablePotionItem.use
+/// @derived net/minecraft/world/item/EnderpearlItem.use
+/// @derived net/minecraft/world/item/WindChargeItem.use
+pub fn throw_held(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) -> bool {
+    let held = held_stack(slots[si].conn)
+    if held.is_empty() || cooling(slots[si].conn, held.item_id) { return false }
+    let name = item_name_1211(held.item_id)
+    let bottle = name == "splash_potion" || name == "lingering_potion"
+    let speed: f64 = match name {
+        "splash_potion" | "lingering_potion" => 0.5,
+        "experience_bottle" => 0.7f32.to_f64(),
+        "egg" | "snowball" | "ender_pearl" | "wind_charge" => 1.5,
+        _ => return false,
+    }
+    let .Some(kind) = mc_world.entity_number(if bottle { "potion" } else { name }) else { return false }
+    if host.mech.arrows.len() >= MAX_PROJECTILES { return false }
+    let yaw = slots[si].conn.yaw.to_f64() * DEG
+    let pitch = slots[si].conn.pitch.to_f64() * DEG
+    let lift = if bottle || name == "experience_bottle" { 20.0 * DEG } else { 0.0 }
+    let dx = -std.f64.sin(yaw) * std.f64.cos(pitch)
+    let dy = -std.f64.sin(pitch - lift)
+    let dz = std.f64.cos(yaw) * std.f64.cos(pitch)
+    let length = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let r = world_random(mut host.mech)
+    let wind = name == "wind_charge"
+    // A shift press alone does not lower the eyes. The pose changes on the player's tick.
+    // @derived net/minecraft/world/entity/player/Player.updatePlayerPose
+    let eye = match slots[si].conn.shown_pose { 1 | 3 | 4 => 0.4, 5 => 1.27, _ => 1.62 }
+    let y = slots[si].conn.y + eye - (if wind { 0.0 } else { 0.1 })
+    let shot = ArrowEntity {
+        entity_id: 0, owner: slots[si].conn.entity_id, dim: slots[si].conn.dimension,
+        x: slots[si].conn.x, y, z: slots[si].conn.z,
+        vx: (dx / length + throw_spread(mut r)) * speed,
+        vy: (dy / length + throw_spread(mut r)) * speed,
+        vz: (dz / length + throw_spread(mut r)) * speed,
+        age_ticks: 0u16, active: true, pickup: 0u8, thrown: kind,
+        potion: held.data.potion, item_id: held.item_id, held: held.data,
+    }
+    shoot_arrow(mut slots, mut host, shot)
+    let category = if name == "egg" || name == "splash_potion" { SOURCE_PLAYERS } else { SOURCE_NEUTRAL }
+    let tone = 0.4f32 / (next_float(mut host.dice) * 0.4f32 + 0.8f32)
+    sound_at_player(mut slots, si, "entity.$name.throw", category, 0.5f32, tone)
+    if wind || name == "ender_pearl" { delay_item(mut slots[si].conn, held.item_id, if wind { 10 } else { 20 }) }
+    used(mut slots[si].conn, held)
+    if slots[si].conn.game_mode != 1 {
+        let at = slots[si].conn.held_slot.to_u64()
+        slots[si].conn.hotbar[at].count -= 1
+        if slots[si].conn.hotbar[at].count <= 0 { slots[si].conn.hotbar[at] = ItemStack.empty() }
+        sync_hotbar_slot(mut slots[si].conn, at, host.books)
+    }
+    true
+}
+
+/// @derived net/minecraft/util/RandomSource.triangle
+priv fn throw_spread(mut r: JavaRandom) -> f64 {
+    let first = next_double(mut r)
+    0.0172275 * (first - next_double(mut r))
+}
+
+/// @derived net/minecraft/world/entity/projectile/ThrownEnderpearl.onHit
+priv fn pearl_landing(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) {
+    let .Some(si) = slot_of(slots, a.owner) else { return }
+    if slots[si].conn.dimension != a.dim || slots[si].conn.is_dead || slots[si].conn.sleeping { return }
+    if a.dim == DIM_OVERWORLD && host.rules.is_on("doMobSpawning") && next_float(mut host.dice) < 0.05f32 {
+        if mc_tick.parse_mob_kind("endermite") is .Some(kind) {
+            let _ = host.spawn_mob(kind, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 1)
+        }
+    }
+    slots[si].conn.x = a.x
+    slots[si].conn.y = a.y
+    slots[si].conn.z = a.z
+    slots[si].conn.fall_distance = 0.0f32
+    forget_caught(mut slots[si].conn)
+    send_back(mut slots[si].conn)
+    let _ = apply_damage_to_player(mut slots, si, 5.0f32, DAMAGE_TYPE_FALL, 0, "hit the ground too hard")
+    sound_at_player(mut slots, si, "entity.player.teleport", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+}
+
+/// @derived net/minecraft/world/entity/projectile/ThrownEgg.onHit
+/// @derived net/minecraft/world/entity/projectile/Snowball.onHitEntity
+/// @derived net/minecraft/world/entity/projectile/ThrownExperienceBottle.onHit
+/// @derived net/minecraft/world/entity/projectile/windcharge/WindCharge.explode
+fn thrown_impact(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32) {
+    let kind = shot_name(a)
+    if kind == "potion" { burst_potion(mut slots, mut host, a, target); return }
+    if kind == "experience_bottle" {
+        let pos = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
+        note_level_event(mut host, 2002, pos, 0x385dc6)
+        let amount = 3 + java_next_int(mut host.dice, 5) + java_next_int(mut host.dice, 5)
+        award_orbs(mut host.mech, mut host.dice, mut host.mobs.next_entity_id, a.dim, a.x, a.y, a.z, amount)
+        return
+    }
+    let wind = kind == "wind_charge"
+    if target != 0 {
+        let source: i32 = if wind { 44 } else { 41 }
+        let base: f32 = if wind { 1.0f32 } else { 0.0f32 }
+        if slot_of(slots, target) is .Some(si) {
+            let _ = apply_damage_to_player(mut slots, si, base, source, a.owner, "was hit by a projectile")
+        } else if host.mobs.find_index_by_id(target) is .Some(mi) {
+            let blaze = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "blaze"
+            let points = if kind == "snowball" && blaze { 3.0f32 } else { base }
+            hurt_mob(mut slots, mut host, mi, target, points, 0.0, 0.0, 0.0, source, a.owner, a.entity_id, slot_of(slots, a.owner))
+        }
+    }
+    if wind {
+        gust(mut slots, mut host, Blast { dim: a.dim, x: a.x, y: a.y, z: a.z, power: 1.2f32, wind: 1.22f32, source: a.entity_id, heard: sound_id("entity.wind_charge.wind_burst") })
+    } else if kind == "ender_pearl" {
+        pearl_landing(mut slots, mut host, a)
+    } else {
+        if kind == "egg" && a.dim == DIM_OVERWORLD && java_next_int(mut host.dice, 8) == 0 && mc_tick.parse_mob_kind("chicken") is .Some(chicken) {
+            let count = if java_next_int(mut host.dice, 32) == 0 { 4 } else { 1 }
+            for _ in 0i32..count {
+                let id = host.put_mob(chicken, a.x, a.y, a.z, 0)
+                if host.mobs.find_index_by_id(id) is .Some(mi) { make_young(mut host, mi) }
+            }
+        }
+        send_in_dim(mut slots, a.dim, S2C_ENTITY_EVENT, encode_entity_event(a.entity_id, 3u8).view_of())
+    }
+}
+
+test "thrown bottles release experience and pearls wait before a second throw" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 5001
+    slots[0].conn.game_mode = 0
+    slots[0].conn.x = 8.5
+    slots[0].conn.y = 200.0
+    slots[0].conn.z = 8.5
+    slots[0].conn.pitch = 90.0f32
+    let _ = try host.set_block(mc_world.BlockPos { x: 8, y: 199, z: 8 }, block_named("stone"))
+    slots[0].conn.sneaking = true
+    slots[0].conn.hotbar[0] = stack_named("experience_bottle", 2)
+    assert throw_held(mut slots, 0u64, mut host)
+    assert slots[0].conn.hotbar[0].count == 1
+    assert std.f64.abs(host.mech.arrows[0].y - 201.52) < 0.00001
+    tell_stance(mut slots, 0u64)
+    for _ in 0u64..6u64 { step_arrows(mut slots, mut host) }
+    assert host.mech.arrows.is_empty()
+    let points = 0i32
+    for o in host.mech.orbs.view_of() { points += o.value * o.count }
+    assert points >= 3 && points <= 11
+    slots[0].conn.hotbar[0] = stack_named("ender_pearl", 3)
+    assert throw_held(mut slots, 0u64, mut host)
+    assert !throw_held(mut slots, 0u64, mut host)
+    assert std.f64.abs(host.mech.arrows[0].y - 201.17) < 0.00001
+    assert slots[0].conn.hotbar[0].count == 2
+    let before = slots[0].conn.teleport_id
+    for _ in 0u64..3u64 { step_arrows(mut slots, mut host) }
+    assert slots[0].conn.teleport_id == before + 1
+    assert slots[0].conn.fall_distance == 0.0f32
+    host.release()
+}
