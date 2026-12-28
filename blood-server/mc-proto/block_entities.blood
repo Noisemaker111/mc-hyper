@@ -132,6 +132,8 @@ pub struct LiveBlockEntity {
     pub burn_duration: i16
     pub cook_time: i16
     pub cook_time_total: i16
+    /// What a furnace has cooked since it was last emptied, by recipe, and how often.
+    pub cooked: Vec<(str, i32)> = []
     /// The page a lectern's book lies open at.
     pub page: i32 = 0
     /// The strength a comparator last put out.
@@ -299,6 +301,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
         be.page = dbe.page
         be.signal = dbe.signal
         be.cook_time_total = dbe.cook_time_total
+        be.cooked = dbe.cooked.clone()
         be.transfer_cooldown = dbe.transfer_cooldown
         be.loot_table = dbe.loot_table.clone()
         be.loot_table_seed = dbe.loot_table_seed
@@ -351,6 +354,7 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
         burn_time: be.burn_time,
         cook_time: be.cook_time,
         cook_time_total: be.cook_time_total,
+        cooked: be.cooked.clone(),
         transfer_cooldown: be.transfer_cooldown,
         loot_table: be.loot_table.clone(),
         loot_table_seed: be.loot_table_seed,
@@ -366,6 +370,7 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
 /// @derived net/minecraft/world/level/block/entity/BlockEntity.saveWithFullMetadata
 priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
     let out = "${r.id} ${r.page} ${r.signal} ${r.burn_time} ${r.cook_time} ${r.cook_time_total} ${r.transfer_cooldown} ${r.loot_table} ${r.loot_table_seed} ${r.removed}"
+    for (name, times) in r.cooked.view_of() { out.push(" $name $times") }
     for line in r.front_lines.view_of() {
         out.push("\n")
         out.push(line)
@@ -622,6 +627,9 @@ priv fn step_furnaces_in(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
             if host.block_entities.entries[i].cook_time >= total {
                 host.block_entities.entries[i].cook_time = 0i16
                 if recipe is .Some(r) {
+                    let name: str = host.books.recipes.names[r.name].clone()
+                    let known: Option<u64> = for k in 0u64..host.block_entities.entries[i].cooked.len() { if host.block_entities.entries[i].cooked[k].0 == name { break .Some(k) } } else { .None }
+                    if known is .Some(k) { host.block_entities.entries[i].cooked[k].1 += 1 } else { host.block_entities.entries[i].cooked.push((move name, 1)) }
                     host.block_entities.entries[i].slots[0].count -= 1
                     if host.block_entities.entries[i].slots[0].count <= 0 {
                         host.block_entities.entries[i].slots[0] = ItemStack.empty()

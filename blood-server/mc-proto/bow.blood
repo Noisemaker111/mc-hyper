@@ -109,6 +109,7 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
         pickup: if kept { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
     })
     wear_held(mut slots[actor_idx].conn, 1, owner * 31 + drawn, host.books)
+    used(mut slots[actor_idx].conn, bow)
     sound_at_player(mut slots, actor_idx, "entity.arrow.shoot", SOURCE_PLAYERS, 1.0f32, 1.0f32 / (note_roll(mut host) * 0.4f32 + 1.2f32) + power.to_f32() * 0.5f32)
 }
 
@@ -155,6 +156,7 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     let creative: bool = slots[actor_idx].conn.game_mode == 1
     let owner: i32 = slots[actor_idx].conn.entity_id
     let thrown: ItemStack = stack
+    used(mut slots[actor_idx].conn, stack)
     if !creative {
         let wear = world_random(mut host.mech)
         thrown = worn_stack(stack, 1, enchant_level(stack.data, ENCHANT_UNBREAKING), mut wear)
@@ -236,6 +238,7 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     slots[actor_idx].conn.hotbar[at].data.loaded = 0
     let shot: Held = held_item(slots[actor_idx].conn.hotbar[at], host.books)
     did(mut slots[actor_idx].conn, Feat { trigger: "shot_crossbow", item: move shot })
+    count_item(mut slots[actor_idx].conn, "used", slots[actor_idx].conn.hotbar[at].item_id, 1)
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
@@ -566,6 +569,10 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             }
             let target: i32 = host.mobs.mobs.view_of().id[mi]
             hurt_mob(mut slots, mut host, mi, target, points.to_f32(), a.vx * push, HIT_LIFT, a.vz * push, if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, a.entity_id, killer)
+            if a.crossbow && killer is .Some(who) && mob_with_id(host, target) is .Some(dead) && host.mobs.mobs.view_of().alive[dead] != mc_tick.MOB_LIVING {
+                let shot = see_mob(mut host, dead)
+                did(mut slots[who].conn, Feat { trigger: "killed_by_crossbow", who: [("victims", [move shot])], counts: [("unique_entity_types", 1.0)] })
+            }
             arrow_knocks(mut slots, mut host, from, true)
             if !a.trident && host.mobs.mobs.view_of().id[mi] == target && host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING {
                 let mv_hit = host.mobs.mobs.view_of_mut()
@@ -587,7 +594,7 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
             burst_potion(mut slots, mut host, from, slots[ti].conn.entity_id)
             return true
         }
-        if shield_stops(mut slots, ti, a.x - a.vx, a.z - a.vz, points.to_f32(), false, host.books) { return true }
+        if shield_stops(mut slots, ti, a.x - a.vx, a.z - a.vz, points.to_f32(), false, if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, host.books) { return true }
         let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
         let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
         strike_and_shove(mut slots, ti, points.to_f32(), if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, death, a.vx, a.vz)
@@ -679,11 +686,17 @@ priv fn arrow_strikes(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: Arrow
     let breaks: bool = host.rules.is_on("projectilesCanBreakBlocks")
     host.swap_dim(a.dim)
     let state: u32 = get_block_or_air(host, pos)
-    shot_strikes(mut host, pos, state, Striking {
+    let blow = Striking {
         x: spot[0u64], y: spot[1u64], z: spot[2u64], face, arrow: true, trident: a.trident,
         speed: std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz), may, breaks,
-    })
+    }
+    shot_strikes(mut host, pos, state, blow)
     host.swap_dim(a.dim)
+    if short_name(state) == "target" && slot_of(slots, a.owner) is .Some(who) {
+        let shot = see_thing(mut host, if a.trident { "trident" } else { "arrow" }, a.dim, spot[0u64], spot[1u64], spot[2u64])
+        count(mut slots[who].conn, "target_hit", 1)
+        did(mut slots[who].conn, Feat { trigger: "target_hit", who: [("projectile", [move shot])], counts: [("signal_strength", target_strength(blow).to_f64())] })
+    }
 }
 
 /// One tick of one arrow; true once it is gone.

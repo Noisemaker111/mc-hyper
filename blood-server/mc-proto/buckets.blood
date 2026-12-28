@@ -31,7 +31,9 @@ pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
     let hit: Option<RayHit> = looked_at(slots[actor_idx].conn, host, item == ITEM_BUCKET)
     let .Some(met) = hit else { return true }
     let who: i32 = slots[actor_idx].conn.entity_id
+    let held: ItemStack = slots[actor_idx].conn.hotbar[at]
     host.swap_dim(dim)
+    let poured: mc_world.BlockPos = if item == ITEM_WATER_BUCKET && takes_water(get_block_or_air(host, met.pos)) { met.pos } else { step(met.pos, met.side) }
     let got: i32 = if item == ITEM_BUCKET {
         scoop(mut host, met.pos, (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z), who)
     } else if empty_bucket(mut host, met, item == ITEM_WATER_BUCKET, dim == DIM_NETHER, who) {
@@ -40,6 +42,13 @@ pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
         0
     }
     host.swap_dim(dim)
+    if got != 0 {
+        used(mut slots[actor_idx].conn, held)
+        if got == ITEM_BUCKET {
+            let put = block_feat(mut host, "placed_block", dim, poured, block_at(host, dim, poured), held)
+            did(mut slots[actor_idx].conn, move put)
+        } else { did(mut slots[actor_idx].conn, Feat { trigger: "filled_bucket", item: held_item(ItemStack { item_id: got, count: 1 }, host.books) }) }
+    }
     // In creative the hand keeps its bucket, and an emptied one gives none back.
     if got != 0 && (mode != 1 || got != ITEM_BUCKET) { turn_held(mut slots[actor_idx].conn, ItemStack { item_id: got, count: 1 }, host) }
     true
