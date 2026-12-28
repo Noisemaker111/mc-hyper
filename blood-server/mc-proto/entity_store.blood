@@ -270,9 +270,9 @@ pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
     turning_tags(mut extra, host, mi)
     let known: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid
     let e: MobExposure = if known { host.mech.mob_exposure[mi] } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 } }
-    // Before the first environment tick, keep the loaded counter. A new
-    // entity starts at zero and only acquires fire immunity after ticking.
-    let fire = if !known { (pd_int(mob_tags(host, mi), "Fire") ?? 0i64).to_i16() } else if e.fire_ticks > 0 { e.fire_ticks.to_i16() } else if e.doused { 0i16 } else { -1i16 }
+    // Entity's constructor starts at -getFireImmuneTicks(). Reading
+    // a compound can replace that counter before the first environment tick.
+    let fire = if !known { (pd_int(mob_tags(host, mi), "Fire") ?? -1i64).to_i16() } else if e.fire_ticks > 0 { e.fire_ticks.to_i16() } else if e.doused { 0i16 } else { -1i16 }
     extra.push("Fire", anvil.NbtTag.Short { v: fire })
     extra.push("FallDistance", anvil.NbtTag.Float { v: e.fallen })
     if e.frozen > 0 { extra.push("TicksFrozen", anvil.NbtTag.Int { v: e.frozen }) }
@@ -568,4 +568,17 @@ priv fn save_entities_in(
         }
     }
     saved
+}
+
+test "a fresh mob has its fire immunity until loading replaces the counter" {
+    let host = WorldHost.generate(0, 42u64)
+    let kind = mc_tick.parse_mob_kind("zombie") ?? 0u8
+    let id = host.put_mob(kind, 8.5, 100.0, 8.5, 1)
+    let .Some(i) = host.mobs.find_index_by_id(id) else { host.release(); assert false; return }
+    assert pd_int(mob_record(host, i).extra, "Fire") == .Some(-1i64)
+    dress_summoned(mut host, id, "zombie", "{}")
+    assert pd_int(mob_record(host, i).extra, "Fire") == .Some(0i64)
+    dress_summoned(mut host, id, "zombie", "{Fire:23s}")
+    assert pd_int(mob_record(host, i).extra, "Fire") == .Some(23i64)
+    host.release()
 }
