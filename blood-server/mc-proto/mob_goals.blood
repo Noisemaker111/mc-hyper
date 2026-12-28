@@ -1,0 +1,466 @@
+/// What a mob has in mind: the goals its kind registers (`goals_1211`), run as the game's selector runs them, by the mob's own
+/// dice, and the turning of its head and body after them.
+/// The goals built so far are `LookAtPlayerGoal` and `RandomLookAroundGoal`. Walking and hunting are still decided elsewhere
+/// (`mob_strolls`, `MobPool.tick_zero_alloc`), and count here as holding the flags their goals would hold.
+namespace mc_proto
+
+priv const LOOK_AT: u8 = 1u8
+priv const LOOK_AROUND: u8 = 2u8
+
+/// Whom a glance is for.
+priv const AT_PLAYER: u8 = 0u8
+priv const AT_MOB: u8 = 1u8
+priv const AT_GUARDIAN: u8 = 2u8
+priv const AT_STRIDER: u8 = 3u8
+
+/// One goal as one mob holds it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/WrappedGoal
+@derive(Copy)
+pub struct Goal {
+    pub sort: u8 = 0u8
+    pub priority: i32 = 0
+    pub whom: u8 = 0u8
+    pub reach: f64 = 0.0
+    pub chance: f32 = 0.0f32
+    /// Whether a glance keeps the looker's own eye height.
+    pub level: bool = false
+    pub running: bool = false
+    pub left: i32 = 0
+    /// The entity looked at, by id.
+    pub seen: i32 = 0
+    pub way: f64 = 0.0
+}
+
+/// One mob's mind and the turning of its head.
+///
+/// @derived net/minecraft/world/entity/ai/control/LookControl
+pub struct Mind {
+    pub id: i32 = 0
+    pub head: f32 = 0.0f32
+    pub body: f32 = 0.0f32
+    pub steady: f32 = 0.0f32
+    pub steady_for: i32 = 0
+    /// Ticks the head still turns to `wanted`, and how fast it turns and tilts.
+    pub wait: i32 = 0
+    pub wanted: [f64; 3] = [0.0; 3]
+    pub turn: f32 = 0.0f32
+    pub from_x: f64 = 0.0
+    pub from_z: f64 = 0.0
+    pub eyes: f64 = 0.0
+    pub goals: Vec<Goal> = []
+}
+
+/// How far a head turns in a tick, how far it tilts, and how far it may stand off the body.
+///
+/// @derived net/minecraft/world/entity/Mob.getHeadRotSpeed
+/// @derived net/minecraft/world/entity/Mob.getMaxHeadXRot
+/// @derived net/minecraft/world/entity/Mob.getMaxHeadYRot
+priv const HEAD_TURN: f32 = 10.0f32
+priv const HEAD_TILT: f32 = 40.0f32
+priv const HEAD_OFF_BODY: f32 = 75.0f32
+
+/// The chance a look around begins.
+///
+/// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.canUse
+priv const LOOK_AROUND_CHANCE: f32 = 0.02f32
+
+/// The angle of `y` over `x` as the game reckons it, which is a shade off the true one.
+///
+/// @derived net/minecraft/util/Mth.atan2
+@overflow(wrap)
+priv fn game_atan2(y: f64, x: f64) -> f64 {
+    let square: f64 = x * x + y * y
+    let below: bool = y < 0.0
+    let left: bool = x < 0.0
+    let up: f64 = std.f64.abs(y)
+    let along: f64 = std.f64.abs(x)
+    let steep: bool = up > along
+    if steep {
+        let was: f64 = up
+        up = along
+        along = was
+    }
+    let rough: f64 = std.f64.from_bits(6910469410427058090u64 - (std.f64.to_bits(square) >> 1u64))
+    let inverse: f64 = rough * (1.5 - 0.5 * square * rough * rough)
+    along *= inverse
+    up *= inverse
+    // @derived net/minecraft/util/Mth.FRAC_BIAS
+    let bias: f64 = std.f64.from_bits(4805340802404319232u64)
+    let biased: f64 = bias + up
+    let step: f64 = std.f64.asin((std.f64.to_bits(biased) & 0xFFFFFFFFu64).to_i64().to_f64() / 256.0)
+    let rest: f64 = up * std.f64.cos(step) - along * (biased - bias)
+    let angle: f64 = step + (6.0 + rest * rest) * rest * 0.16666666666666666
+    if steep { angle = std.f64.PI / 2.0 - angle }
+    if left { angle = std.f64.PI - angle }
+    if below { -angle } else { angle }
+}
+
+/// The goals the kind registers that this file runs, in the order it registers them.
+///
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+priv fn goals_of(kind: u8) -> Vec<Goal> {
+    let name: str = mc_tick.mob_kind_name(kind)
+    let mine: str = "${name} "
+    let goals: Vec<Goal> = []
+    let listed = false
+    for row in goals_1211().split("|") {
+        if !row.starts_with(mine) { continue }
+        listed = true
+        let words = row.split(" ")
+        let priority: i32 = row_number(words[2u64]).to_i64().to_i32()
+        if words[3u64] == "RandomLookAroundGoal" { goals.push(Goal { sort: LOOK_AROUND, priority }) }
+        if words[3u64] != "LookAtPlayerGoal" { continue }
+        let told = words[4u64].split(",")
+        let whom: u8 = match told[0u64] {
+            "Mob" => AT_MOB,
+            "Guardian" => AT_GUARDIAN,
+            "Strider" => AT_STRIDER,
+            _ => AT_PLAYER,
+        }
+        goals.push(Goal { sort: LOOK_AT, priority, whom, reach: row_number(told[1u64]), chance: row_number(told[2u64]).to_f32(), level: told[3u64] == "1" })
+    }
+    if listed { return goals }
+    // A kind newer than 1.21.1 tells its looks in its own row (`entity_field` 10).
+    let looks = mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 10u64).split(":")
+    if looks.len() != 4u64 { return goals }
+    let rank: i32 = row_number(looks[2u64]).to_i64().to_i32()
+    let around: i32 = row_number(looks[3u64]).to_i64().to_i32()
+    if rank >= 0 { goals.push(Goal { sort: LOOK_AT, priority: rank, reach: row_number(looks[0u64]), chance: row_number(looks[1u64]).to_f32() }) }
+    if around >= 0 { goals.push(Goal { sort: LOOK_AROUND, priority: around }) }
+    goals
+}
+
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
+    Mind {
+        id, head: yaw, body: yaw, steady: yaw, from_x: x, from_z: z,
+        eyes: row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 9u64)),
+        goals: goals_of(kind),
+    }
+}
+
+/// Gives the mob in slot `mi` a mind with nothing in it but what it registers as `class` under `priority`, so that one goal can
+/// be watched alone; false when that goal is not built.
+///
+/// @derived net/minecraft/world/entity/ai/goal/GoalSelector.removeAllGoals
+pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) -> bool {
+    let sort: u8 = match class {
+        "LookAtPlayerGoal" => LOOK_AT,
+        "RandomLookAroundGoal" => LOOK_AROUND,
+        _ => return false,
+    }
+    let mv = host.mobs.mobs.view_of()
+    let m: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
+    let kept: Vec<Goal> = []
+    for goal in m.goals.view_of() { if goal.sort == sort && goal.priority == priority { kept.push(goal) } }
+    if kept.is_empty() { return false }
+    m.goals = kept
+    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
+    host.mech.minds[mi] = m
+    true
+}
+
+/// Whether any goal the mob holds is running.
+///
+/// @derived net/minecraft/world/entity/ai/goal/WrappedGoal.isRunning
+pub fn mind_runs(host: WorldHost, mi: u64) -> bool {
+    let running = false
+    if mi < host.mech.minds.len() {
+        for goal in host.mech.minds[mi].goals.view_of() { if goal.running { running = true } }
+    }
+    running
+}
+
+/// Someone who can be looked at: where their feet are and how high their eyes.
+@derive(Copy)
+priv struct Sighted {
+    id: i32
+    x: f64
+    y: f64
+    z: f64
+    eyes: f64
+    /// How much of a looker's reach finds them.
+    plain: f64 = 1.0
+}
+
+/// @derived net/minecraft/world/entity/player/Player
+priv fn sighted_player(slots: [SessionSlot], si: u64) -> Option<Sighted> {
+    let c = slots[si].conn
+    if !slots[si].active || c.phase != ConnPhase.Play || c.dimension != DIM_OVERWORLD || c.game_mode == 3 || c.is_dead { return .None }
+    // @derived net/minecraft/world/entity/LivingEntity.getVisibilityPercent
+    .Some(Sighted { id: c.entity_id, x: c.x, y: c.y, z: c.z, eyes: if c.sneaking { 1.27 } else { 1.62 }, plain: if c.sneaking { 0.8 } else { 1.0 } })
+}
+
+priv fn sighted_mob(host: WorldHost, mi: u64) -> Option<Sighted> {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING { return .None }
+    .Some(Sighted { id: mv.id[mi], x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], eyes: row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(mv.kind[mi]), 9u64)) })
+}
+
+priv fn sighted_again(slots: [SessionSlot], host: WorldHost, id: i32) -> Option<Sighted> {
+    for si in 0u64..slots.len() {
+        if slots[si].conn.entity_id == id && sighted_player(slots, si) is .Some(found) { return .Some(found) }
+    }
+    let .Some(mi) = host.mobs.find_index_by_id(id) else { return .None }
+    sighted_mob(host, mi)
+}
+
+/// Whether no block stands between two places.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hasLineOfSight
+priv fn clear_between(host: WorldHost, from: [f64; 3], to: [f64; 3]) -> bool {
+    let area = Box {
+        lo: [std.num.min(from[0u64], to[0u64]), std.num.min(from[1u64], to[1u64]), std.num.min(from[2u64], to[2u64])],
+        hi: [std.num.max(from[0u64], to[0u64]), std.num.max(from[1u64], to[1u64]), std.num.max(from[2u64], to[2u64])],
+    }
+    clip_boxes(solids_in(host, DIM_OVERWORLD, area).view_of(), from, [to[0u64] - from[0u64], to[1u64] - from[1u64], to[2u64] - from[2u64]]) is .None
+}
+
+priv fn far_apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (a[0u64] - b[0u64]) * (a[0u64] - b[0u64]) + (a[1u64] - b[1u64]) * (a[1u64] - b[1u64]) + (a[2u64] - b[2u64]) * (a[2u64] - b[2u64])
+}
+
+/// The nearest one a glance of this goal finds: within reach and in sight.
+///
+/// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.canUse
+/// @derived net/minecraft/world/entity/ai/targeting/TargetingConditions.test
+priv fn glance_for(slots: [SessionSlot], host: WorldHost, goal: Goal, mi: u64, eyes: f64) -> Option<Sighted> {
+    let mv = host.mobs.mobs.view_of()
+    let feet: [f64; 3] = [mv.x[mi], mv.y[mi], mv.z[mi]]
+    let head: [f64; 3] = [mv.x[mi], mv.y[mi] + eyes, mv.z[mi]]
+    let found: Vec<Sighted> = []
+    if goal.whom == AT_PLAYER {
+        for si in 0u64..slots.len() { if sighted_player(slots, si) is .Some(s) { found.push(s) } }
+    } else {
+        for other in 0u64..host.mobs.len() {
+            if other == mi || std.f64.abs(mv.x[other] - feet[0u64]) > goal.reach + 8.0 || std.f64.abs(mv.z[other] - feet[2u64]) > goal.reach + 8.0 || std.f64.abs(mv.y[other] - feet[1u64]) > 8.0 { continue }
+            let name: str = mc_tick.mob_kind_name(mv.kind[other])
+            let fits: bool = match goal.whom {
+                AT_GUARDIAN => name == "guardian" || name == "elder_guardian",
+                AT_STRIDER => name == "strider",
+                _ => mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[other]), "m"),
+            }
+            if fits && sighted_mob(host, other) is .Some(s) { found.push(s) }
+        }
+    }
+    let best: Option<Sighted> = .None
+    let least: f64 = -1.0
+    for s in found.view_of() {
+        let at: [f64; 3] = [s.x, s.y, s.z]
+        let seen_from: f64 = std.num.max(goal.reach * s.plain, 2.0)
+        if far_apart(feet, at) > seen_from * seen_from { continue }
+        let away: f64 = far_apart(head, at)
+        if least >= 0.0 && away >= least { continue }
+        if !clear_between(host, head, [s.x, s.y + s.eyes, s.z]) { continue }
+        least = away
+        best = .Some(s)
+    }
+    best
+}
+
+/// @derived net/minecraft/world/entity/ai/control/LookControl.setLookAt
+priv fn look_at(mut m: Mind, x: f64, y: f64, z: f64, turn: f32) {
+    m.wanted = [x, y, z]
+    m.turn = turn
+    m.wait = 2
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.tick
+priv fn goal_tick(slots: [SessionSlot], host: WorldHost, mut m: Mind, at: u64, mi: u64) {
+    let goal: Goal = m.goals[at]
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    goal.left -= 1
+    if goal.sort == LOOK_AROUND {
+        look_at(mut m, x + std.f64.cos(goal.way), y + m.eyes, z + std.f64.sin(goal.way), HEAD_TURN)
+    } else if sighted_again(slots, host, goal.seen) is .Some(s) {
+        look_at(mut m, s.x, if goal.level { y + m.eyes } else { s.y + s.eyes }, s.z, HEAD_TURN)
+    } else {
+        goal.left += 1
+    }
+    m.goals[at] = goal
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.canContinueToUse
+priv fn goes_on(slots: [SessionSlot], host: WorldHost, goal: Goal, mi: u64) -> bool {
+    if goal.sort == LOOK_AROUND { return goal.left >= 0 }
+    let .Some(s) = sighted_again(slots, host, goal.seen) else { return false }
+    let mv = host.mobs.mobs.view_of()
+    far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) <= goal.reach * goal.reach && goal.left > 0
+}
+
+/// Whether the goal begins now; its dice are drawn whether or not it does.
+///
+/// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.start
+/// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.start
+priv fn begins(slots: [SessionSlot], host: WorldHost, mut goal: Goal, mut dice: JavaRandom, mi: u64, eyes: f64) -> bool {
+    if goal.sort == LOOK_AROUND {
+        if next_float(mut dice) >= LOOK_AROUND_CHANCE { return false }
+        goal.way = std.f64.PI * 2.0 * next_double(mut dice)
+        goal.left = 20 + java_next_int(mut dice, 20)
+        return true
+    }
+    if next_float(mut dice) >= goal.chance { return false }
+    let .Some(s) = glance_for(slots, host, goal, mi, eyes) else { return false }
+    goal.seen = s.id
+    // A goal that is only asked every other tick counts half as many.
+    goal.left = (40 + java_next_int(mut dice, 40) + 1) / 2
+    true
+}
+
+/// One run of the selector: every other tick it ends and begins goals, and between those only the ones that must move on every
+/// tick do. `walks` stands for a goal that holds the legs.
+///
+/// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tick
+/// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tickRunningGoals
+priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u64, walks: bool) {
+    let mv = host.mobs.mobs.view_of()
+    let full: bool = (mv.lived[mi] + mv.id[mi].to_u32()) % 2u32 == 0u32 || mv.lived[mi] <= 1u32
+    if full {
+        let dice = mob_dice(host, mi)
+        for at in 0u64..m.goals.len() {
+            let goal: Goal = m.goals[at]
+            if !goal.running { continue }
+            if goal.sort == LOOK_AROUND && walks || !goes_on(slots, host, goal, mi) {
+                goal.running = false
+                m.goals[at] = goal
+            }
+        }
+        for at in 0u64..m.goals.len() {
+            let goal: Goal = m.goals[at]
+            // Both sorts hold the eyes, which only a goal of a smaller number takes over.
+            if goal.running || goal.sort == LOOK_AROUND && walks { continue }
+            let held = false
+            for other in m.goals.view_of() { if other.running && other.priority <= goal.priority { held = true } }
+            if held || !begins(slots, host, mut goal, mut dice, mi, m.eyes) { continue }
+            for other in 0u64..m.goals.len() {
+                let was: Goal = m.goals[other]
+                was.running = false
+                m.goals[other] = was
+            }
+            goal.running = true
+            m.goals[at] = goal
+        }
+        keep_dice(mut host, mi, dice)
+    }
+    for at in 0u64..m.goals.len() {
+        if m.goals[at].running && (full || m.goals[at].sort == LOOK_AROUND) { goal_tick(slots, host, mut m, at, mi) }
+    }
+}
+
+/// The head turns to what is wanted, or back in line with the body; the new tilt.
+///
+/// @derived net/minecraft/world/entity/ai/control/LookControl.tick
+priv fn turn_head(mut m: Mind, x: f64, y: f64, z: f64, walks: bool) -> f32 {
+    let pitch: f32 = 0.0f32
+    if m.wait > 0 {
+        m.wait -= 1
+        let (dx, dy, dz): (f64, f64, f64) = (m.wanted[0u64] - x, m.wanted[1u64] - (y + m.eyes), m.wanted[2u64] - z)
+        let degrees: f64 = 180.0 / std.f32.to_f64(std.f64.PI.to_f32())
+        if std.f64.abs(dz) > 1.0e-5 || std.f64.abs(dx) > 1.0e-5 {
+            m.head = turned_towards(m.head, (game_atan2(dz, dx) * degrees).to_f32() - 90.0f32, m.turn)
+        }
+        let flat: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        if std.f64.abs(dy) > 1.0e-5 || flat > 1.0e-5 {
+            pitch = turned_towards(0.0f32, (0.0 - game_atan2(dy, flat) * degrees).to_f32(), if m.turn > HEAD_TURN { m.turn } else { HEAD_TILT })
+        }
+    } else {
+        m.head = turned_towards(m.head, m.body, HEAD_TURN)
+    }
+    if walks { m.head = kept_within(m.head, m.body, HEAD_OFF_BODY) }
+    pitch
+}
+
+/// One tick of every thinking mob's goals and head.
+///
+/// @derived net/minecraft/world/entity/Mob.serverAiStep
+pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
+    while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        // A kind whose walking and fighting are not built (`STILL_MINDLESS`) still has the goals that are.
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { continue }
+        let id: i32 = mv.id[mi]
+        let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+        let walks: bool = mv.ai_timer[mi] > 0u16
+        let hunts: bool = mv.engaged[mi] >= mc_tick.MOB_HUNTING
+        let yaw: f32 = mv.yaw[mi]
+        let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+        if m.id != id { m = new_mind(id, mv.kind[mi], yaw, x, z) }
+        if hunts {
+            // What hunts looks at whom it hunts, ahead of any glance.
+            for at in 0u64..m.goals.len() {
+                let goal: Goal = m.goals[at]
+                goal.running = false
+                m.goals[at] = goal
+            }
+            // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
+            let near: f64 = -1.0
+            for si in 0u64..slots.len() {
+                let .Some(s) = sighted_player(slots, si) else { continue }
+                let away: f64 = far_apart([x, y, z], [s.x, s.y, s.z])
+                if away > 1600.0 || near >= 0.0 && away >= near { continue }
+                near = away
+                look_at(mut m, s.x, s.y + s.eyes, s.z, 30.0f32)
+            }
+        } else {
+            run_goals(slots, mut host, mut m, mi, walks)
+        }
+        let pitch: f32 = turn_head(mut m, x, y, z, walks || hunts)
+        let goes: bool = (x - m.from_x) * (x - m.from_x) + (z - m.from_z) * (z - m.from_z) > 2.5e-7
+        m.from_x = x
+        m.from_z = z
+        turn_body(mut m, yaw, goes)
+        host.mech.minds[mi] = m
+        let mv_set = host.mobs.mobs.view_of_mut()
+        mv_set.pitch[mi] = pitch
+    }
+}
+
+/// @derived net/minecraft/util/Mth.wrapDegrees
+priv fn wrap_degrees(d: f32) -> f32 {
+    let turns: f64 = std.f64.floor((d.to_f64() + 180.0) / 360.0)
+    (d.to_f64() - turns * 360.0).to_f32()
+}
+
+/// `from` turned towards `to`, by `most` degrees at the most.
+///
+/// @derived net/minecraft/util/Mth.approachDegrees
+priv fn turned_towards(from: f32, to: f32, most: f32) -> f32 {
+    // @derived net/minecraft/util/Mth.approachDegrees
+    from + std.num.clamp(wrap_degrees(to - from), 0.0f32 - most, most)
+}
+
+/// `from`, brought to within `most` degrees of `to`.
+///
+/// @derived net/minecraft/util/Mth.rotateIfNecessary
+priv fn kept_within(from: f32, to: f32, most: f32) -> f32 {
+    // @derived net/minecraft/util/Mth.rotateIfNecessary
+    to - std.num.clamp(wrap_degrees(to - from), 0.0f32 - most, most)
+}
+
+/// The body follows its way while the mob goes, and otherwise the head, once that has long been still.
+///
+/// @derived net/minecraft/world/entity/ai/control/BodyRotationControl.clientTick
+priv fn turn_body(mut g: Mind, yaw: f32, goes: bool) {
+    if goes {
+        g.body = yaw
+        g.head = kept_within(g.head, g.body, HEAD_OFF_BODY)
+        g.steady = g.head
+        g.steady_for = 0
+        return
+    }
+    if std.num.max(g.head - g.steady, g.steady - g.head) > 15.0f32 {
+        g.steady_for = 0
+        g.steady = g.head
+        g.body = kept_within(g.body, g.head, HEAD_OFF_BODY)
+        return
+    }
+    g.steady_for += 1
+    if g.steady_for <= 10 { return }
+    let part: f32 = std.num.min((g.steady_for - 10).to_f32() / 10.0f32, 1.0f32)
+    g.body = kept_within(g.body, g.head, HEAD_OFF_BODY * (1.0f32 - part))
+}
