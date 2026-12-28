@@ -128,6 +128,11 @@ public class AskList {
         for (String m : List.of("addObjective", "removeObjective", "setDisplayObjective", "resetSinglePlayerScore", "resetAllPlayerScores", "addPlayerTeam", "removePlayerTeam", "addPlayerToTeam", "removePlayerFromTeam", "forAllObjectives", "entityRemoved", "savePlayerScores", "loadPlayerScores")) add("scoreboard", m, "net/minecraft/world/scores/Scoreboard." + m);
     }
 
+    /** Each way of clicking in each kind of window. */
+    static void menus() {
+        BuiltInRegistries.MENU.forEach(m -> { for (var c : net.minecraft.world.inventory.ClickType.values()) add("menu-click", BuiltInRegistries.MENU.getKey(m).getPath() + "/" + c.name().toLowerCase(Locale.ROOT), "net/minecraft/world/inventory/AbstractContainerMenu.doClick"); });
+    }
+
     public static void main(String[] args) throws Exception {
         Vanilla.boot(Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "world"));
         var level = Vanilla.level;
@@ -219,7 +224,7 @@ public class AskList {
             add("level-tick", m, "net/minecraft/server/level/ServerLevel." + m);
         for (Object s : (List<?>) Vanilla.get(net.minecraft.server.level.ServerLevel.class, Vanilla.server.overworld(), "customSpawners")) add("level-tick", s.getClass().getSimpleName(), path(s.getClass()) + ".tick");
 
-        generation(); trades(); raids(); progress();
+        generation(); trades(); raids(); menus(); progress();
 
         Path out = Path.of(args[0], "list.tsv.gz");
         try (var w = new GZIPOutputStream(Files.newOutputStream(out))) { w.write((String.join("\n", lines) + "\n").getBytes("UTF-8")); }

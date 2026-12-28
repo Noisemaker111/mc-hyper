@@ -1,0 +1,453 @@
+/// What the world is made by: features put on set ground, and where placed ones go.
+namespace mc_proto
+
+/// The value of `name=` on this line, wherever it stands; empty when it is not there.
+fn Asking.said(a: Asking, name: str) -> str {
+    let end: u64 = a.at
+    while end < a.text.len() && a.text[end] != 10u8 { end += 1u64 }
+    let line: str = std.text.from_utf8_slice(a.text.view_of()[a.at..end]) catch { std.Malformed { .. } => "" }
+    for w in line.split(" ").view_of() { if w.starts_with("${name}=") { return w[name.len() + 1u64..w.len()].clone() } }
+    ""
+}
+
+fn made_int(s: str) -> i64 { std.num.parse_i64(s) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 } }
+
+/// Lays the scene again as many blocks higher or lower, for a question asked from another height.
+priv fn Asking.move_scene(mut a: Asking, mut host: WorldHost, by: i32) {
+    let moved: Map<mc_world.BlockPos, u32> = Map.new<mc_world.BlockPos, u32>()
+    for p in a.laid.keys_view() {
+        let _ = try host.set_block(p, mc_world.AIR_STATE)
+        moved.insert(mc_world.BlockPos { x: p.x, y: p.y + by, z: p.z }, a.laid.lookup(p) ?? mc_world.AIR_STATE)
+    }
+    a.laid = move moved
+    for p in a.laid.keys_view() { let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE) }
+    asked_quiet(mut host)
+}
+
+/// A line of changed blocks with what the scorer cannot hold us to left out: which side of its trunk a bee nest hangs on is shuffled by
+/// dice no world has a say in, so a nest is said last, with its height alone.
+priv fn made_nests(blocks: str) -> str {
+    let nest: str = ",${overworld.BEE_NEST}"
+    let out: Vec<str> = []
+    let last: Vec<str> = []
+    for b in blocks.split("+").view_of() {
+        if b.ends_with(nest) { last.push("~,${b.split(",")[1u64]},~${nest}") } else { out.push(b.clone()) }
+    }
+    for b in last.view_of() { out.push(b.clone()) }
+    std.text.join(out, "+")
+}
+
+fn Asking.answer_feature(mut a: Asking, mut host: WorldHost, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
+    let height: str = a.said("height")
+    let by: i32 = if height.is_empty() { 0 } else { made_int(height).to_i32() - ASKED_Y }
+    let side: i32 = made_int(a.said("side")).to_i32()
+    let y: i32 = made_int(a.said("y")).to_i32()
+    made_ground(mut host)
+    if name.starts_with("fossil") { made_learn(mut host, jar) }
+    if by != 0 { a.move_scene(mut host, by) }
+    host.dice = JavaRandom.from_long(made_int(a.said("seed")))
+    let did = place_feature(mut host, name, mc_world.BlockPos { x: ASKED_X + side, y: ASKED_Y + by + y, z: ASKED_Z + side })
+    let blocks = std.bytes.Bytes.new()
+    a.changes(mut host, mut blocks, false)
+    if by != 0 { a.move_scene(mut host, -by) }
+    let .Some(yes) = did else {
+        out.push_byte(63u8)
+        return
+    }
+    let text: str = (blocks.to_str() catch { std.Malformed { .. } => "" }).replace(" ", "+")
+    out.push_str("did=${yes}")
+    if text.is_empty() { return }
+    // Vanilla's changes were looked for in the scene's box alone.
+    let lines: Vec<str> = []
+    for b in text.split("+").view_of() {
+        let n: Vec<str> = b.split(",")
+        let (bx, by_y, bz): (i64, i64, i64) = (made_int(n[0u64]), made_int(n[1u64]) - by.to_i64(), made_int(n[2u64]))
+        if bx < -16i64 || bx > 15i64 || bz < -16i64 || bz > 15i64 || by_y > 38i64 { continue }
+        lines.push("$bx,$by_y,$bz,${n[3u64]}")
+    }
+    if !lines.is_empty() { out.push_str(" blocks=${made_nests(std.text.join(lines, "+"))}") }
+}
+
+fn Asking.answer_places(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, name: str) {
+    made_ground(mut host)
+    // The ground is laid once for all the questions about it.
+    if a.place != "land" {
+        lay_chunks(mut host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+        a.place = "land"
+    }
+    host.groves[0u64].dice.lend(JavaRandom.from_long(made_int(a.said("seed"))).seed)
+    let .Some(places) = host.groves[0u64].places(name, made_world(a.said("in")), "minecraft:${a.said("biome")}", ASKED_X, ASKED_Z) else {
+        out.push_byte(63u8)
+        return
+    }
+    out.push_str("at=")
+    let n: u64 = 0u64
+    for (x, y, z) in places.view_of() {
+        if n == 400u64 { break }
+        if n > 0u64 { out.push_byte(43u8) }
+        n += 1u64
+        out.push_str("${x & 15},$y,${z & 15}")
+    }
+}
+
+fn made_world(name: str) -> u64 { if name == "nether" { overworld.NETHER } else if name == "end" { overworld.END } else { overworld.OVERWORLD } }
+
+/// Vanilla was asked over the flat ground of a test: bedrock, two of dirt and grass, and nothing else as far as anything reaches.
+priv fn made_ground(mut host: WorldHost) {
+    let low = mc_world.BlockPos { x: 0, y: -63, z: 0 }
+    if get_block_or_air(host, low) == 10u32 && get_block_or_air(host, mc_world.BlockPos { x: 47, y: -61, z: 47 }) == 9u32 { return }
+    for y in -64i32..320 {
+        let ground: u32 = if y == -64 { 79u32 } else if y < -61 { 10u32 } else if y == -61 { 9u32 } else { 0u32 }
+        for z in 0i32..48 { for x in 0i32..48 {
+            let p = mc_world.BlockPos { x, y, z }
+            if y > 150 && x > 2 && z > 2 && x < 30 && z < 30 { continue }
+            if get_block_or_air(host, p) != ground { let _ = try host.set_block(p, ground) }
+        } }
+    }
+    asked_quiet(mut host)
+}
+
+/// The game's own names of the steps a biome is decorated in.
+const MADE_STEPS: [str; 11] = ["raw_generation", "lakes", "local_modifications", "underground_structures", "surface_structures", "strongholds", "underground_ores", "underground_decoration", "fluid_springs", "vegetal_decoration", "top_layer_modification"]
+
+/// What a biome is strewn with in one step, and which of the step's features each is.
+fn Asking.answer_decoration(mut a: Asking, mut out: std.bytes.Bytes, thing: str) {
+    let parts: Vec<str> = thing.split("~")
+    let biome: str = parts[0u64].clone()
+    let step_name: str = parts[1u64].clone()
+    let world: str = a.said("in")
+    let step: u64 = for i in 0u64..11u64 { if MADE_STEPS[i] == step_name { break i } } else { 11u64 }
+    let named: str = "minecraft:${biome}"
+    let home: i32 = if world == "nether" { 1 } else if world == "end" { 2 } else { 0 }
+    let of: u64 = if home == 1 { overworld.NETHER_BIOMES.len() } else if home == 2 { overworld.END_BIOMES.len() } else { overworld.BIOME_NAMES.len() }
+    let found: Option<u64> = for k in 0u64..of { if (if home == 1 { overworld.NETHER_BIOMES[k] } else if home == 2 { overworld.END_BIOMES[k] } else { overworld.BIOME_NAMES[k] }) == named { break .Some(k) } } else { .None }
+    let .Some(b) = found else {
+        let own: Vec<str> = []
+        for i in 0u64..overworld.UNMAPPED_FEATURES.len() / 3u64 {
+            if overworld.UNMAPPED_FEATURES[i * 3u64] == biome && overworld.UNMAPPED_FEATURES[i * 3u64 + 1u64] == step_name { own.push(overworld.UNMAPPED_FEATURES[i * 3u64 + 2u64].clone()) }
+        }
+        out.push_str(if own.is_empty() { "?" } else { std.text.join(own, ",") })
+        return
+    }
+    if step == 11u64 {
+        out.push_byte(63u8)
+        return
+    }
+    let from: u64 = if home == 1 { overworld.NETHER_FEATURE_STEPS[step] } else if home == 2 { overworld.END_FEATURE_STEPS[step] } else { overworld.FEATURE_STEPS[step] }
+    let to: u64 = if home == 1 { overworld.NETHER_FEATURE_STEPS[step + 1u64] } else if home == 2 { overworld.END_FEATURE_STEPS[step + 1u64] } else { overworld.FEATURE_STEPS[step + 1u64] }
+    let first = true
+    for f in from..to {
+        let at: u64 = b * overworld.FEATURE_WORDS + (f >> 6u32)
+        let word: u64 = if home == 1 { overworld.NETHER_BIOME_FEATURES[at] } else if home == 2 { overworld.END_BIOME_FEATURES[at] } else { overworld.BIOME_FEATURES[at] }
+        if (word >> (f & 63u64).to_u32()) & 1u64 == 0u64 { continue }
+        let name: str = if home == 1 { overworld.NETHER_FEATURE_NAMES[f] } else if home == 2 { overworld.END_FEATURE_NAMES[f] } else { overworld.FEATURE_NAMES[f] }
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("${name}#${f - from}")
+    }
+}
+
+/// Writes a long row, each said once with how often it follows itself.
+fn made_row(all: Vec<str>, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < all.len() {
+        let n: u64 = 1u64
+        while i + n < all.len() && all[i + n] == all[i] { n += 1u64 }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(all[i])
+        if n > 1u64 { out.push_str("*$n") }
+        i += n
+    }
+}
+
+/// The biomes of a wide map of the world.
+fn Asking.answer_layout(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    if a.said("asked") == "climates" {
+        let dice = JavaRandom.from_long(made_int(a.said("seed")))
+        let climate = overworld.Climate.new(0i64)
+        let all: Vec<str> = []
+        for _ in 0i64..made_int(a.said("times")) {
+            let six: [f64; 6] = [0.0; 6]
+            for i in 0u64..6u64 { six[i] = (if i == 4u64 { next_float(mut dice) * 1.4f32 - 0.2f32 } else { next_float(mut dice) * 3.0f32 - 1.5f32 }).to_f64() }
+            let b: str = if name == "nether" { overworld.NETHER_BIOMES[overworld.nether_nearest(six[0].to_f32(), six[1].to_f32()).0.to_u64()] } else { overworld.BIOME_NAMES[climate.nearest(six).to_u64()] }
+            all.push(b.replace("minecraft:", ""))
+        }
+        made_row(all, mut out)
+        return
+    }
+    let land = overworld.Land.of_world(made_int(a.said("world")), if name == "nether" { overworld.NETHER } else { overworld.OVERWORLD })
+    let all: Vec<str> = []
+    for x in -20i32..20 { for z in -20i32..20 {
+        let b: str = if name == "nether" { overworld.NETHER_BIOMES[land.column_biomes(x * 10, z * 10)[0u64].to_u64()] } else { overworld.BIOME_NAMES[land.climate.at_block(x * 160, 64, z * 160).to_u64()] }
+        all.push(b.replace("minecraft:", ""))
+    } }
+    made_row(all, mut out)
+}
+
+/// Which chunks round the middle of the world a set of structures begins in, and what it may begin.
+fn Asking.answer_set(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    let world: u64 = made_world(a.said("in"))
+    let found: Option<u64> = for i in 0u64..overworld.SET_NAMES.len() { if overworld.SET_NAMES[i] == name { break .Some(i) } } else { .None }
+    let .Some(set) = found else {
+        out.push_byte(63u8)
+        return
+    }
+    out.push_str("of=")
+    for m in overworld.SET_FIRST[set]..overworld.SET_FIRST[set + 1u64] {
+        if m > overworld.SET_FIRST[set] { out.push_byte(44u8) }
+        out.push_str("${overworld.STRUCTURE_NAMES[overworld.SET_MEMBERS[m * 2u64].to_i64().to_u64()]}:${overworld.SET_MEMBERS[m * 2u64 + 1u64]}")
+    }
+    out.push_str(" at=")
+    let land = overworld.Land.of_world(made_int(a.said("world")), world)
+    let first = true
+    for x in -60i32..=60 { for z in -60i32..=60 {
+        if !land.set_begins(set, x, z) { continue }
+        if !first { out.push_byte(43u8) }
+        first = false
+        out.push_str("$x,$z")
+    } }
+}
+
+/// The parts of `text` in NBT, as `Watch.flat` writes them: those of a dimension's kind, from what a client is sent.
+fn Asking.answer_dimension(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    for packet in build_vanilla_1_21_1_registries().view_of() {
+        let .Ok((registry, from)) = try read_string(packet.view_of(), 0u64) else { continue }
+        if registry != "minecraft:dimension_type" { continue }
+        let .Ok((count, start)) = try read_varint(packet.view_of(), from) else { continue }
+        let at: u64 = start
+        for _ in 0i32..count {
+            let .Ok((id, next)) = try read_string(packet.view_of(), at) else { break }
+            at = next + 1u64
+            let end: u64 = at + 1u64
+            let skipped = try anvil.skip_nbt_payload(packet.view_of(), mut end, 10u8, 0u64)
+            if skipped is .Err(_) { break }
+            let size: u64 = end - at
+            if id == "minecraft:$name" {
+                let whole: Vec<u8> = [10u8, 0u8, 0u8]
+                for b in packet.view_of()[at + 1u64..at + size] { whole.push(b) }
+                let .Ok(tag) = try anvil.decode_nbt(whole.view_of()) else { break }
+                let all: Map<str, str> = Map.new<str, str>()
+                asked_flat("", tag.value, mut all)
+                asked_say(all, mut out)
+                return
+            }
+            at += size
+        }
+    }
+    out.push_byte(63u8)
+}
+
+/// The game's templates, taught to the patch once.
+priv fn made_learn(mut host: WorldHost, jar: str) needs { std.sys.Fs } {
+    if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
+    if !host.groves[0u64].templates.is_empty() { return }
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
+    if opened is .Some(archive) { host.groves[0u64].learn(archive) }
+}
+
+/// `String.hashCode` in 64 bits, in hex, as `AskWorldgen.sum`.
+fn made_sum(text: str) -> str {
+    let h: u64 = 0u64
+    for c in text.chars() {
+        if c < 65536u32 { h = made_times(h, c) } else {
+            h = made_times(h, 0xd800u32 + ((c - 65536u32) >> 10u32))
+            h = made_times(h, 0xdc00u32 + ((c - 65536u32) & 1023u32))
+        }
+    }
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let begun = false
+    for i in 0u32..16u32 {
+        let d: u64 = (h >> (60u32 - i * 4u32)) & 15u64
+        if d == 0u64 && !begun && i < 15u32 { continue }
+        begun = true
+        out.push_byte(digits[d])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+@overflow(wrap)
+priv fn made_times(h: u64, c: u32) -> u64 { h * 31u64 + c.to_u64() }
+
+/// A template: its size, how many of each block, all of them in order, what they hold, and who is in it.
+fn Asking.answer_piece(mut a: Asking, mut host: WorldHost, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
+    made_learn(mut host, jar)
+    let turned = a.said("turned")
+    let mirrored = a.said("mirrored")
+    let turn: worldgen.StructureRotation = if turned == "clockwise_90" { .Cw90 } else { .None }
+    let flip: worldgen.StructureMirror = if mirrored == "front_back" { .FrontBack } else { .None }
+    let .Some(piece) = host.groves[0u64].stood(name, made_int(a.said("palette")).to_u64(), turn, flip) else {
+        out.push_byte(63u8)
+        return
+    }
+    out.push_str("size=${piece.size.0},${piece.size.1},${piece.size.2} blocks=")
+    let states: Vec<u16> = []
+    let order: Vec<(i64, u64)> = []
+    for i in 0u64..piece.blocks.len() {
+        let ((x, y, z), state) = piece.blocks[i]
+        states.push(state)
+        order.push((((y + 512).to_i64() << 40) | ((z + 512).to_i64() << 20) | (x + 512).to_i64(), i))
+    }
+    states.sort()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let n: u64 = 1u64
+        while i + n < states.len() && states[i + n] == states[i] { n += 1u64 }
+        out.push_str("${if i == 0u64 { "" } else { "," }}${states[i]}*$n")
+        i += n
+    }
+    order.sort()
+    let all: Vec<str> = []
+    for k in 0u64..order.len() {
+        // Of two at one place the later counts.
+        if k + 1u64 < order.len() && order[k + 1u64].0 == order[k].0 { continue }
+        let ((x, y, z), state) = piece.blocks[order[k].1]
+        all.push("$x,$y,$z,$state")
+    }
+    out.push_str(" all=${made_sum(std.text.join(all, "+"))}")
+    if turned == "none" && mirrored == "none" && !piece.holds.is_empty() {
+        let kept: Map<str, str> = Map.new<str, str>()
+        for i in 0u64..piece.holds.len() {
+            let (x, y, z) = piece.holds[i].0
+            let .Ok(tag) = try anvil.decode_nbt(piece.holds[i].1.view_of()) else { continue }
+            asked_flat("$x,$y,$z", tag.value, mut kept)
+        }
+        let line = std.bytes.Bytes.new()
+        asked_say(kept, mut line)
+        if !kept.is_empty() { out.push_str(" kept=${kept.len()},${made_sum(line.to_str() catch { std.Malformed { .. } => "" })}") }
+    }
+    if piece.mobs > 0u64 { out.push_str(" creatures=${piece.mobs}") }
+}
+
+/// A piece of a pool as `AskWorldgen.part` says it.
+priv fn made_part(part: u64) -> str {
+    let k: u64 = part * 5u64
+    let own: u64 = overworld.PARTS[k + 2u64].to_i64().to_u64()
+    match overworld.PARTS[k] {
+        1 => "single:${overworld.PART_TEMPLATES[own]}",
+        2 => "legacy:${overworld.PART_TEMPLATES[own]}",
+        3 => {
+            let of: Vec<str> = []
+            for i in own..own + overworld.PARTS[k + 3u64].to_i64().to_u64() { of.push(made_part(overworld.PART_LISTS[i].to_i64().to_u64())) }
+            "list:${std.text.join(of, "&")}"
+        },
+        4 => "feature:${overworld.PART_FEATURES[own]}",
+        _ => "empty",
+    }
+}
+
+fn Asking.answer_pool(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    let .Some(pool) = overworld.pool_named(name) else {
+        out.push_byte(63u8)
+        return
+    }
+    let asked = a.said("asked")
+    let dice = worldgen.LegacyRandomSource.from_seed(made_int(a.said("seed")))
+    let all: Vec<str> = []
+    if asked == "what" {
+        let row: u64 = pool * 4u64
+        let size: i32 = 0
+        let first: u64 = overworld.POOLS[row + 1u64].to_i64().to_u64()
+        for i in first..first + overworld.POOLS[row + 2u64].to_i64().to_u64() { size += overworld.POOL_ENTRIES[i * 2u64 + 1u64] }
+        out.push_str("size=$size highest=${overworld.POOLS[row + 3u64]} else=${overworld.POOL_NAMES[overworld.POOLS[row].to_i64().to_u64()]}")
+        return
+    } else if asked == "shuffled" {
+        for part in overworld.pool_shuffled(pool, mut dice).view_of() { all.push(made_part(part)) }
+    } else {
+        for _ in 0i64..made_int(a.said("times")) { all.push(made_part(overworld.pool_pick(pool, mut dice))) }
+    }
+    made_row(all, mut out)
+}
+
+/// A structure laid out in a chunk in any biome: every piece as `AskWorldgen` says it.
+fn Asking.answer_structure(mut a: Asking, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
+    let land = overworld.Land.of_world(made_int(a.said("world")), made_world(a.said("in")))
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
+    if opened is .Some(archive) { land.learn(archive) }
+    let at: Vec<str> = a.said("chunk").split(",")
+    let .Some(pieces) = land.laid_out(name, made_int(at[0u64]).to_i32(), made_int(at[1u64]).to_i32()) else {
+        out.push_byte(63u8)
+        return
+    }
+    if pieces.is_empty() {
+        out.push_str("none")
+        return
+    }
+    let ways = ["down", "up", "north", "south", "west", "east"]
+    let all: Vec<str> = []
+    for i in 0u64..pieces.len() {
+        let .Some(p) = pieces.get_view(i) else { break }
+        let b = p.box
+        let way: str = if p.way is .Some(w) { ways[w] } else { "null" }
+        let turn: str = if p.turn is .Some(t) { match t { .None => "none", .Cw90 => "clockwise_90", .Cw180 => "clockwise_180", .Ccw90 => "counterclockwise_90" } } else { "null" }
+        let line: str = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:$way:$turn"
+        if p.part is .Some(part) { line.push(":${made_part(part)}") } else if !p.template.is_empty() {
+            // Cast pieces face north whatever their turn; a city's leave out the folder they are in.
+            line = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:north:$turn:${p.template.replace("end_city/", "")}:none"
+        }
+        all.push(line.clone())
+    }
+    out.push_str(std.text.join(all, "+"))
+}
+
+/// What a list of steps makes of 48 blocks of one kind.
+fn Asking.answer_weathering(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, name: str) {
+    if a.place != "land" {
+        lay_chunks(mut host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+        a.place = "land"
+    }
+    let state: u16 = made_int(a.said("block")).to_u16()
+    let blocks: Vec<((i32, i32, i32), u16)> = []
+    for n in 0i32..48 { blocks.push(((ASKED_X + n % 8, ASKED_Y + n / 16, ASKED_Z + n / 8 % 2 * 8 - 4), state)) }
+    let .Some(left) = host.groves[0u64].wear_down(name, blocks.view_of(), (ASKED_X, ASKED_Y, ASKED_Z)) else {
+        out.push_byte(63u8)
+        return
+    }
+    let all: Vec<str> = []
+    for ((x, y, z), now, filled) in left.view_of() { all.push("${x - ASKED_X},${y - ASKED_Y},${z - ASKED_Z},$now${if filled { "!" } else { "" }}") }
+    made_row(all, mut out)
+}
+
+fn Asking.route_generation(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if thing.starts_with("feature/") {
+        a.answer_feature(mut host, jar, mut out, thing[8u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("placed-feature/") {
+        a.answer_places(mut host, mut out, thing[15u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("biome-decoration/") {
+        a.answer_decoration(mut out, thing[17u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-piece/") {
+        a.answer_piece(mut host, jar, mut out, thing[16u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure/") {
+        a.answer_structure(jar, mut out, thing[10u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-pool/") {
+        a.answer_pool(mut out, thing[15u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-weathering/") {
+        a.answer_weathering(mut host, mut out, thing[21u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-set/") {
+        a.answer_set(mut out, thing[14u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("dimension-type/") {
+        a.answer_dimension(mut out, thing[15u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("biome-layout/") {
+        a.answer_layout(mut out, thing[13u64..thing.len()].clone())
+        return true
+    }
+    false
+}
