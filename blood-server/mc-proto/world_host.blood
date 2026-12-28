@@ -1528,11 +1528,24 @@ pub fn WorldHost.release(move host: WorldHost) {
     the_end.release()
 }
 
-/// Spawns a mob, noting it for the plugins' spawn event; `reason` as `born_mobs` numbers it.
+/// A mob is born: rolled for as its kind is, noted for the plugins' spawn event; `reason` as `born_mobs` numbers it.
+///
+/// @derived net/minecraft/world/entity/EntityType.spawn
+pub fn WorldHost.spawn_mob(mut host: WorldHost, kind: u8, x: f64, y: f64, z: f64, reason: i32) -> i32 {
+    let eid: i32 = host.put_mob(kind, x, y, z, reason)
+    if mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "m") && host.mobs.find_index_by_id(eid) is .Some(mi) {
+        let luck: f32 = luck_now(host)
+        let _ = give_birth(mut host, mi, if reason == 1 { Birth.Command } else { Birth.Natural }, luck, .None)
+    }
+    eid
+}
+
+/// Puts a mob in the world with only what every one of its kind starts with.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.addFreshEntity
-pub fn WorldHost.spawn_mob(mut host: WorldHost, kind: u8, x: f64, y: f64, z: f64, reason: i32) -> i32 {
+pub fn WorldHost.put_mob(mut host: WorldHost, kind: u8, x: f64, y: f64, z: f64, reason: i32) -> i32 {
     let eid: i32 = host.mobs.spawn(kind, x, y, z)
+    if host.mobs.find_index_by_id(eid) is .Some(mi) { make_new(mut host, mi) }
     if host.mob_spawns_heard { host.born_mobs.push((eid, reason)) }
     eid
 }

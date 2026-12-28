@@ -654,6 +654,38 @@ priv fn bounce_trident(mut a: ArrowEntity, from: ArrowEntity) {
     aim_shot(mut a)
 }
 
+/// The block an arrow or trident runs into answers it: a target gives its signal, a bell rings, a pot breaks. `spot` is where
+/// it met the block, `into` a place inside that.
+///
+/// @derived net/minecraft/world/entity/projectile/Projectile.onHitBlock
+/// @derived net/minecraft/world/entity/projectile/Projectile.mayInteract
+/// @derived net/minecraft/world/entity/projectile/Projectile.mayBreak
+priv fn arrow_strikes(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, spot: [f64; 3], into: [f64; 3]) {
+    let pos = mc_world.BlockPos { x: floor_f64_i32(into[0u64]), y: floor_f64_i32(into[1u64]), z: floor_f64_i32(into[2u64]) }
+    let way: [f64; 3] = [a.vx, a.vy, a.vz]
+    let from: [f64; 3] = [spot[0u64] - pos.x.to_f64(), spot[1u64] - pos.y.to_f64(), spot[2u64] - pos.z.to_f64()]
+    // The face it came through is the one it lies nearest to, of the three it could have flown in by.
+    let face: u64 = UP
+    let nearest: f64 = 1000.0
+    for axis in 0u64..3u64 {
+        if way[axis] == 0.0 { continue }
+        let gap: f64 = std.f64.abs(if way[axis] > 0.0 { from[axis] } else { from[axis] - 1.0 })
+        if gap >= nearest { continue }
+        nearest = gap
+        let high: u64 = if way[axis] > 0.0 { 0u64 } else { 1u64 }
+        face = if axis == 1u64 { high } else if axis == 2u64 { 2u64 + high } else { 4u64 + high }
+    }
+    let may: bool = a.owner == 0 || slot_of(slots, a.owner).is_some() || host.rules.is_on("mobGriefing")
+    let breaks: bool = host.rules.is_on("projectilesCanBreakBlocks")
+    host.swap_dim(a.dim)
+    let state: u32 = get_block_or_air(host, pos)
+    shot_strikes(mut host, pos, state, Striking {
+        x: spot[0u64], y: spot[1u64], z: spot[2u64], face, arrow: true, trident: a.trident,
+        speed: std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz), may, breaks,
+    })
+    host.swap_dim(a.dim)
+}
+
 /// One tick of one arrow; true once it is gone.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
@@ -714,6 +746,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                 burst_potion(mut slots, mut host, from, 0)
                 return true
             }
+            arrow_strikes(mut slots, mut host, a, [a.x + sx * lo, a.y + sy * lo, a.z + sz * lo], [nx, ny, nz])
             a.stuck = true
             a.age_ticks = 0u16
             // Stock leaves an arrow just short of what it struck.

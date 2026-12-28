@@ -475,5 +475,11 @@ pub fn dress_summoned(mut host: WorldHost, eid: i32, kind: str, command: str) {
         }
         if name == "rabbit" && host.begun_in < TIPPED_SINCE { mv.health[mi] = 10.0f32 }
     }
-    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot { name: "", value: move tags }))
+    // What the tags leave out is as reading them leaves it: nought until 1.21.5, what the kind starts with since.
+    let whole = anvil.NbtCompound.new()
+    let id: i32 = mc_tick.mob_kind_entity_type(mc_tick.parse_mob_kind(kind) ?? 0u8)
+    if read_snbt(if host.begun_in >= OWN_STARTS_SINCE { mc_world.kind_saved(id) } else { mc_world.kind_read(id) }) is .Some(starts) { whole = starts.clone() }
+    for e in tags.entries.view_of() { whole.set(e.name.clone(), e.tag.clone()) }
+    if kind == "slime" || kind == "magma_cube" { size_strengths(mut whole, kind) }
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot { name: "", value: move whole }))
 }

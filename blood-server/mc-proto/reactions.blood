@@ -12,7 +12,7 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, old: 
     if is_any_rail(state) {
         if !same_kind(state, old) { rail_placed(mut host, pos, state) }
         let now: u32 = get_block_or_air(host, pos)
-        if !same_kind(state, old) && update_kind(now) == ACTS_DETECTOR { release_detector(mut host, pos, now) }
+        if !same_kind(state, old) && update_kind(now) == ACTS_DETECTOR { feel_cart(mut host, pos, now) }
         return
     }
     if kind == 0u16 { return }
@@ -227,11 +227,10 @@ priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
         let _ = put_state(mut host, pos, with_flag(state, "powered", on), SET_CLIENTS)
         if on { tick_later(mut host, pos, state, 2i64, 0i8) }
         update_in_front(mut host, pos, state)
-    } else if kind == ACTS_BUTTON || kind == ACTS_PLATE {
-        if !is_on(state, "powered") { return }
-        let _ = put_state(mut host, pos, with_flag(state, "powered", false), 3u32)
-        if kind == ACTS_BUTTON { update_stuck(mut host, pos, state) } else { update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE) }
-        if click_sounds(state) is .Some((_, off)) { block_sound(mut host, pos, off, 1.0f32, 1.0f32, 0) }
+    } else if kind == ACTS_BUTTON {
+        if is_on(state, "powered") { feel_button(mut host, pos, state) }
+    } else if kind == ACTS_PLATE {
+        if is_on(state, "powered") { weigh_plate(mut host, pos, state) }
     } else if kind == ACTS_LECTERN {
         lectern_tick(mut host, pos, state)
     } else if kind == ACTS_FALLING {

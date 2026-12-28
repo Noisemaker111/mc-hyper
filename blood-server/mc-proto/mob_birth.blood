@@ -1,0 +1,814 @@
+/// How a mob comes into the world: what it wears and holds, whether it is young, how strong it is, which colour it has. All of it is
+/// kept in the tags the mob is saved with, which everything else reads.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+namespace mc_proto
+
+/// What the first of a group settles for those born after it.
+///
+/// @derived net/minecraft/world/entity/SpawnGroupData
+@derive(Copy)
+pub struct Litter {
+    pub born: i32 = 0
+    /// How likely each after the first is young; below nothing where that is not for chance.
+    pub young: f32 = -1.0f32
+    /// What they share: a colour, a pattern, the fish they follow, whether zombies are young, the effect spiders have.
+    pub kin: i32 = 0
+    pub other_kin: i32 = 0
+}
+
+/// One being born. `luck` is what the place makes of its chances, `world` and `own` the dice the world and the mob itself roll.
+///
+/// @derived net/minecraft/world/DifficultyInstance
+priv struct Newborn {
+    name: str
+    tags: anvil.NbtCompound
+    world: JavaRandom
+    own: JavaRandom
+    luck: f32
+    hard: bool
+}
+
+/// From nothing to one: how much the difficulty, the days gone by, the time players have spent in a place and the moon add to what is
+/// born there.
+///
+/// @derived net/minecraft/world/DifficultyInstance.getSpecialMultiplier
+/// @derived net/minecraft/world/DifficultyInstance.calculateDifficulty
+pub fn birth_luck(difficulty: u8, day_time: i64, lived_in: i64, moon: f32) -> f32 {
+    if difficulty == DIFFICULTY_PEACEFUL { return 0.0f32 }
+    let days: f32 = std.num.clamp((day_time.to_f32() - 72000.0f32) / 1440000.0f32, 0.0f32, 1.0f32) * 0.25f32
+    let more: f32 = std.num.clamp(lived_in.to_f32() / 3600000.0f32, 0.0f32, 1.0f32) * (if difficulty == DIFFICULTY_HARD { 1.0f32 } else { 0.75f32 })
+    more += std.num.clamp(moon * 0.25f32, 0.0f32, days)
+    if difficulty == DIFFICULTY_EASY { more *= 0.5f32 }
+    let all: f32 = difficulty.to_i32().to_f32() * (0.75f32 + days + more)
+    if all < 2.0f32 { 0.0f32 } else if all > 4.0f32 { 1.0f32 } else { (all - 2.0f32) / 2.0f32 }
+}
+
+/// How bright the moon is, by the day.
+///
+/// @derived net/minecraft/world/level/dimension/DimensionType.moonPhase
+pub fn moon_brightness(day_time: i64) -> f32 {
+    let by_phase: [f32; 8] = [1.0f32, 0.75f32, 0.5f32, 0.25f32, 0.0f32, 0.25f32, 0.5f32, 0.75f32]
+    by_phase[((day_time / 24000i64) & 7i64).to_u64()]
+}
+
+/// @derived net/minecraft/util/Mth.randomBetweenInclusive
+priv fn roll_within(mut r: JavaRandom, low: i32, high: i32) -> i32 { java_next_int(mut r, high - low + 1) + low }
+
+/// @derived net/minecraft/nbt/CompoundTag.putInt
+priv fn Newborn.number(mut b: Newborn, key: str, v: i32) { b.tags.set(key.clone(), anvil.NbtTag.Int { v }) }
+/// @derived net/minecraft/nbt/CompoundTag.putBoolean
+priv fn Newborn.flag(mut b: Newborn, key: str, on: bool) { b.tags.set(key.clone(), nbt_flag(on)) }
+/// @derived net/minecraft/nbt/CompoundTag.putString
+priv fn Newborn.word(mut b: Newborn, key: str, v: str) { b.tags.set(key.clone(), nbt_word(v)) }
+
+/// Something it will remember, for so many ticks when `ttl` is not nought.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.setMemoryWithExpiry
+priv fn Newborn.remember(mut b: Newborn, what: str, move value: anvil.NbtTag, ttl: i64) {
+    let known = tag_compound(tag_compound(b.tags, "Brain"), "memories")
+    let one = anvil.NbtCompound.with_capacity(2u64)
+    if ttl != 0i64 { one.push("ttl", anvil.NbtTag.Long { v: ttl }) }
+    one.push("value", move value)
+    known.set("minecraft:$what", anvil.NbtTag.Compound { compound: move one })
+    let brain = anvil.NbtCompound.with_capacity(1u64)
+    brain.push("memories", anvil.NbtTag.Compound { compound: move known })
+    b.tags.set("Brain", anvil.NbtTag.Compound { compound: move brain })
+}
+
+/// The entry of one attribute in a mob's tags, made when it has none; `write` changes it.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap.save
+priv fn change_attribute(mut tags: anvil.NbtCompound, kind: i32, attribute: i32, write: (mut anvil.NbtCompound) -> ()) {
+    let name: str = "minecraft:${ATTRIBUTE_NAMES.split(" ")[attribute.to_u32().to_u64()]}"
+    let rows: Vec<anvil.NbtTag> = []
+    let found: bool = false
+    if tags.get_view("attributes") is .Some(.List { list }) {
+        for row in list.items.view_of() {
+            let .Compound { compound: c } = row else { continue }
+            let kept = c.clone()
+            if pd_str(kept, "id") == name {
+                found = true
+                write(mut kept)
+            }
+            rows.push(anvil.NbtTag.Compound { compound: move kept })
+        }
+    }
+    if !found {
+        let made = anvil.NbtCompound.with_capacity(3u64)
+        made.push("id", nbt_word(name))
+        made.push("base", anvil.NbtTag.Double { v: mc_world.kind_attribute(kind, attribute) ?? 0.0 })
+        write(mut made)
+        rows.push(anvil.NbtTag.Compound { compound: move made })
+    }
+    tags.set("attributes", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move rows) })
+}
+
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeInstance.setBaseValue
+pub fn set_own_base(mut tags: anvil.NbtCompound, kind: i32, attribute: i32, v: f64) {
+    change_attribute(mut tags, kind, attribute) { mut row => row.set("base", anvil.NbtTag.Double { v }) }
+}
+
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeInstance.addOrReplacePermanentModifier
+priv fn add_own_change(mut tags: anvil.NbtCompound, kind: i32, attribute: i32, id: str, amount: f64, operation: str) {
+    change_attribute(mut tags, kind, attribute) { mut row =>
+        let all: Vec<anvil.NbtTag> = []
+        if row.get_view("modifiers") is .Some(.List { list }) {
+            for m in list.items.view_of() { if m is .Compound { compound: c } && pd_str(c, "id") != "minecraft:$id" { all.push(m.clone()) } }
+        }
+        let one = anvil.NbtCompound.with_capacity(3u64)
+        one.push("id", nbt_word("minecraft:$id"))
+        one.push("amount", anvil.NbtTag.Double { v: amount })
+        one.push("operation", nbt_word(operation))
+        all.push(anvil.NbtTag.Compound { compound: move one })
+        row.set("modifiers", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move all) })
+    }
+}
+
+/// @derived net/minecraft/world/entity/EntityType.getKey
+priv fn Newborn.kind(b: Newborn) -> i32 { mc_tick.mob_kind_entity_type(mc_tick.parse_mob_kind(b.name) ?? 0u8) }
+
+// ---- what it wears and holds ------------------------------------------------------
+
+/// Puts `row` in place `at` of a list of so many, leaving the others.
+///
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+priv fn set_in_list(mut tags: anvil.NbtCompound, key: str, places: u64, at: u64, element: u8, move row: anvil.NbtTag, empty: anvil.NbtTag) {
+    let all: Vec<anvil.NbtTag> = []
+    if tags.get_view(key) is .Some(.List { list }) { for one in list.items.view_of() { all.push(one.clone()) } }
+    while all.len() < places { all.push(empty.clone()) }
+    all[at] = move row
+    tags.set(key.clone(), anvil.NbtTag.List { list: anvil.NbtList.new(element, move all) })
+}
+
+/// The list and the place in it of a mob's equipment slot: the hands, then from the feet up.
+///
+/// @derived net/minecraft/world/entity/EquipmentSlot
+priv fn gear_place(slot: u64) -> (str, str, u64, u64) { if slot < 2u64 { ("HandItems", "HandDropChances", 2u64, slot) } else { ("ArmorItems", "ArmorDropChances", 4u64, slot - 2u64) } }
+
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+pub fn set_gear(mut tags: anvil.NbtCompound, slot: u64, move stack: anvil.NbtTag) {
+    let (key, _, places, at) = gear_place(slot)
+    set_in_list(mut tags, key, places, at, anvil.TAG_COMPOUND, move stack, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
+}
+
+/// @derived net/minecraft/world/entity/Mob.setDropChance
+priv fn set_gear_drops(mut tags: anvil.NbtCompound, slot: u64, chance: f32) {
+    let (_, key, places, at) = gear_place(slot)
+    set_in_list(mut tags, key, places, at, anvil.TAG_FLOAT, anvil.NbtTag.Float { v: chance }, anvil.NbtTag.Float { v: GEAR_DROPS })
+}
+
+/// What is in one of its slots; an empty compound for nothing.
+///
+/// @derived net/minecraft/world/entity/Mob.getItemBySlot
+pub fn mob_gear_in(tags: anvil.NbtCompound, slot: u64) -> anvil.NbtCompound {
+    let (key, _, _, at) = gear_place(slot)
+    if tags.get_view(key) is .Some(.List { list }) && at < list.items.len() && list.items[at] is .Compound { compound: c } { return c.clone() }
+    anvil.NbtCompound.new()
+}
+
+/// @derived net/minecraft/world/item/ItemStack.save
+priv fn one_item(name: str) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(3u64)
+    c.push("id", nbt_word("minecraft:$name"))
+    c.push("count", anvil.NbtTag.Int { v: 1 })
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+priv const MAIN_HAND: u64 = 0u64
+priv const OFF_HAND: u64 = 1u64
+priv const FEET: u64 = 2u64
+priv const HEAD: u64 = 5u64
+
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+priv fn Newborn.wear(mut b: Newborn, slot: u64, item: str) { set_gear(mut b.tags, slot, one_item(item)) }
+
+/// Armour of one make, for few and seldom good; some kinds hold something of their own.
+///
+/// @derived net/minecraft/world/entity/Mob.populateDefaultEquipmentSlots
+priv fn Newborn.wear_armour(mut b: Newborn) {
+    if next_float(mut b.world) >= 0.15f32 * b.luck { return }
+    let make: i32 = java_next_int(mut b.world, 2)
+    for _ in 0u64..3u64 { if next_float(mut b.world) < 0.095f32 { make += 1 } }
+    let makes: [str; 5] = ["leather", "golden", "chainmail", "iron", "diamond"]
+    let pieces: [str; 4] = ["boots", "leggings", "chestplate", "helmet"]
+    for i in 0u64..4u64 {
+        if i > 0u64 && next_float(mut b.world) < (if b.hard { 0.1f32 } else { 0.25f32 }) { return }
+        if mob_gear_in(b.tags, FEET + i).is_empty() { b.wear(FEET + i, "${makes[make.to_u32().to_u64()]}_${pieces[i]}") }
+    }
+}
+
+/// @derived net/minecraft/world/entity/Mob.populateDefaultEquipmentSlots
+/// @derived net/minecraft/world/entity/monster/Zombie.populateDefaultEquipmentSlots
+/// @derived net/minecraft/world/entity/animal/Fox.populateDefaultEquipmentSlots
+priv fn Newborn.dress(mut b: Newborn) {
+    match b.name {
+        "skeleton" | "stray" | "bogged" => {
+            b.wear_armour()
+            b.wear(MAIN_HAND, "bow")
+        },
+        "zombie" | "husk" | "zombie_villager" => {
+            b.wear_armour()
+            if next_float(mut b.world) < (if b.hard { 0.05f32 } else { 0.01f32 }) {
+                b.wear(MAIN_HAND, if java_next_int(mut b.world, 3) == 0 { "iron_sword" } else { "iron_shovel" })
+            }
+        },
+        "drowned" => if next_float(mut b.world).to_f64() > 0.9 { b.wear(MAIN_HAND, if java_next_int(mut b.world, 16) < 10 { "trident" } else { "fishing_rod" }) },
+        "zombified_piglin" => b.wear(MAIN_HAND, "golden_sword"),
+        "wither_skeleton" => b.wear(MAIN_HAND, "stone_sword"),
+        "vindicator" => b.wear(MAIN_HAND, "iron_axe"),
+        "pillager" => b.wear(MAIN_HAND, "crossbow"),
+        "piglin_brute" => b.wear(MAIN_HAND, "golden_axe"),
+        "vex" => {
+            b.wear(MAIN_HAND, "iron_sword")
+            set_gear_drops(mut b.tags, MAIN_HAND, 0.0f32)
+        },
+        "piglin" => {
+            if tag_is_on(b.tags, "IsBaby") { return }
+            let pieces: [str; 4] = ["golden_helmet", "golden_chestplate", "golden_leggings", "golden_boots"]
+            for i in 0u64..4u64 { if next_float(mut b.world) < 0.1f32 { b.wear(HEAD - i, pieces[i]) } }
+        },
+        "fox" => {
+            if next_float(mut b.world) >= 0.2f32 { return }
+            let roll: f32 = next_float(mut b.world)
+            b.wear(MAIN_HAND, if roll < 0.05f32 { "emerald" } else if roll < 0.2f32 { "egg" }
+                else if roll < 0.4f32 { if next_bool(mut b.world) { "rabbit_foot" } else { "rabbit_hide" } }
+                else if roll < 0.6f32 { "wheat" } else if roll < 0.8f32 { "leather" } else { "feather" })
+        },
+        _ => b.wear_armour(),
+    }
+}
+
+/// @derived net/minecraft/world/item/enchantment/ItemEnchantments$Mutable.upgrade
+priv fn Newborn.enchant_gear(mut b: Newborn, slot: u64, list: [ItemEnchantment]) {
+    let stack = mob_gear_in(b.tags, slot)
+    let parts = tag_compound(stack, "components")
+    let on = tag_compound(tag_compound(parts, "minecraft:enchantments"), "levels")
+    for e in list {
+        let name: str = "minecraft:${enchantment_id_to_name(e.id).replace("minecraft:", "")}"
+        if (pd_int(on, name) ?? 0i64) < e.level.to_i64() { on.set(name, anvil.NbtTag.Int { v: e.level }) }
+    }
+    if on.is_empty() { return }
+    let all = anvil.NbtCompound.with_capacity(1u64)
+    all.push("levels", anvil.NbtTag.Compound { compound: move on })
+    parts.set("minecraft:enchantments", anvil.NbtTag.Compound { compound: move all })
+    stack.set("components", anvil.NbtTag.Compound { compound: move parts })
+    set_gear(mut b.tags, slot, anvil.NbtTag.Compound { compound: move stack })
+}
+
+/// @derived net/minecraft/world/entity/Mob.enchantSpawnedEquipment
+/// @derived net/minecraft/world/item/enchantment/providers/EnchantmentsByCostWithDifficulty.enchant
+priv fn Newborn.may_enchant(mut b: Newborn, slot: u64, chance: f32) {
+    let item: str = pd_str(mob_gear_in(b.tags, slot), "id")
+    if item.is_empty() || next_float(mut b.world) >= chance * b.luck { return }
+    let cost: i32 = roll_within(mut b.world, 5, 5 + (b.luck * 17.0f32).to_i32())
+    let got = table_enchantments(mut b.world, parse_item_name_1211(item.replace("minecraft:", "")) ?? 0, cost)
+    b.enchant_gear(slot, got.view_of())
+}
+
+/// @derived net/minecraft/world/entity/Mob.populateDefaultEquipmentEnchantments
+/// @derived net/minecraft/world/entity/monster/Pillager.enchantSpawnedWeapon
+priv fn Newborn.enchant_all(mut b: Newborn) {
+    if b.name == "wither_skeleton" { return }
+    b.may_enchant(MAIN_HAND, 0.25f32)
+    if b.name == "pillager" && java_next_int(mut b.world, 300) == 0 { b.enchant_gear(MAIN_HAND, [ItemEnchantment { id: enchantment_name_to_id("piercing") ?? 0, level: 1 }]) }
+    for i in 0u64..4u64 { b.may_enchant(FEET + i, 0.5f32) }
+}
+
+/// The banner the leader of a patrol wears.
+///
+/// @derived net/minecraft/world/entity/raid/Raid.getLeaderBannerInstance
+priv const LEADER_BANNER: str = "{id:\"minecraft:white_banner\",count:1,components:{\"minecraft:banner_patterns\":[{pattern:\"minecraft:rhombus\",color:\"cyan\"},{pattern:\"minecraft:stripe_bottom\",color:\"light_gray\"},{pattern:\"minecraft:stripe_center\",color:\"gray\"},{pattern:\"minecraft:border\",color:\"light_gray\"},{pattern:\"minecraft:stripe_middle\",color:\"black\"},{pattern:\"minecraft:half_horizontal\",color:\"light_gray\"},{pattern:\"minecraft:circle\",color:\"light_gray\"},{pattern:\"minecraft:border\",color:\"black\"}],\"minecraft:hide_additional_tooltip\":{},\"minecraft:item_name\":'{\"color\":\"gold\",\"translate\":\"block.minecraft.ominous_banner\"}'}}"
+
+// ---- each kind's own --------------------------------------------------------------
+
+/// How it was made to be: by the world, an egg, a village, a spawner, two parents, a command.
+///
+/// @derived net/minecraft/world/entity/MobSpawnType
+pub enum Birth { Natural, Generated, Spawner, Structure, Breeding, Summoned, Jockey, Event, Conversion, Reinforcement, Triggered, Bucket, Egg, Command, Dispenser, Patrol, Trial }
+
+/// What every mob rolls: how far it looks, and which hand it uses.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+priv fn Newborn.as_any_mob(mut b: Newborn) {
+    let a: f64 = next_double(mut b.world)
+    let far: f64 = 0.11485000000000001 * (a - next_double(mut b.world))
+    add_own_change(mut b.tags, b.kind(), ATTR_FOLLOW_RANGE, "random_spawn_bonus", far, "add_multiplied_base")
+    b.flag("LeftHanded", next_float(mut b.world) < 0.05f32)
+}
+
+/// @derived net/minecraft/world/entity/AgeableMob.finalizeSpawn
+priv fn Newborn.as_any_that_grows(mut b: Newborn, litter: Option<Litter>, young: f32) -> Option<Litter> {
+    let l: Litter = litter ?? Litter { young }
+    if l.young >= 0.0f32 && l.born > 0 && next_float(mut b.world) <= l.young { b.be_young() }
+    l.born += 1
+    b.as_any_mob()
+    .Some(l)
+}
+
+/// @derived net/minecraft/world/entity/AgeableMob.setBaby
+/// @derived net/minecraft/world/entity/monster/hoglin/Hoglin.ageBoundaryReached
+/// @derived net/minecraft/world/entity/animal/goat/Goat.ageBoundaryReached
+priv fn Newborn.be_young(mut b: Newborn) {
+    b.number("Age", if b.name == "sniffer" { -48000 } else { NEWBORN_AGE })
+    if b.name == "hoglin" { set_own_base(mut b.tags, b.kind(), ATTR_ATTACK_DAMAGE, 0.5) }
+    if b.name == "goat" {
+        set_own_base(mut b.tags, b.kind(), ATTR_ATTACK_DAMAGE, 1.0)
+        b.flag("HasLeftHorn", false)
+        b.flag("HasRightHorn", false)
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.generateMaxHealth
+priv fn Newborn.horse_health(mut b: Newborn) {
+    let first: i32 = java_next_int(mut b.world, 8)
+    set_own_base(mut b.tags, b.kind(), ATTR_MAX_HEALTH, (15 + first + java_next_int(mut b.world, 9)).to_f64())
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.generateJumpStrength
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.generateSpeed
+priv fn Newborn.three_rolls(mut b: Newborn, from: f32, each: f64) -> f64 {
+    let sum: f64 = from.to_f64()
+    for _ in 0u64..3u64 { sum += next_double(mut b.world) * each }
+    sum
+}
+
+/// The patterns most schools of tropical fish have, then every pattern's number.
+///
+/// @derived net/minecraft/world/entity/animal/TropicalFish.COMMON_VARIANTS
+priv const COMMON_FISH: [i32; 22] = [117506305, 117899265, 185008129, 117441793, 118161664, 65536, 50726144, 67764993, 234882305, 67110144, 117441025, 16778497, 101253888, 50660352, 918529, 235340288, 918273, 67108865, 917504, 459008, 67699456, 67371009]
+/// @derived net/minecraft/world/entity/animal/TropicalFish$Pattern
+priv const FISH_PATTERNS: [i32; 12] = [0, 256, 512, 768, 1024, 1280, 1, 257, 513, 769, 1025, 1281]
+
+/// @derived net/minecraft/world/entity/animal/Panda$Gene.getRandom
+priv fn panda_gene(mut r: JavaRandom) -> str {
+    let roll: i32 = java_next_int(mut r, 16)
+    if roll == 0 { "lazy" } else if roll == 1 { "worried" } else if roll == 2 { "playful" } else if roll == 4 { "aggressive" }
+    else if roll < 9 { "weak" } else if roll < 11 { "brown" } else { "normal" }
+}
+
+/// How strong a zombie is: how readily others come to its help, how hard it is to push, how far it looks, and whether it leads.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.handleAttributes
+priv fn Newborn.as_strong_as_it_is(mut b: Newborn) {
+    let kind: i32 = b.kind()
+    set_own_base(mut b.tags, kind, ATTR_REINFORCEMENTS, if b.name == "zombified_piglin" { 0.0 } else { next_double(mut b.own) * 0.10000000149011612 })
+    add_own_change(mut b.tags, kind, ATTR_KNOCKBACK_RESISTANCE, "random_spawn_bonus", next_double(mut b.own) * 0.05000000074505806, "add_value")
+    let far: f64 = next_double(mut b.own) * 1.5 * b.luck.to_f64()
+    if far > 1.0 { add_own_change(mut b.tags, kind, ATTR_FOLLOW_RANGE, "zombie_random_spawn_bonus", far, "add_multiplied_total") }
+    if next_float(mut b.own) < b.luck * 0.05f32 {
+        add_own_change(mut b.tags, kind, ATTR_REINFORCEMENTS, "leader_zombie_bonus", next_double(mut b.own) * 0.25 + 0.5, "add_value")
+        add_own_change(mut b.tags, kind, ATTR_MAX_HEALTH, "leader_zombie_bonus", next_double(mut b.own) * 3.0 + 1.0, "add_multiplied_total")
+        b.flag("CanBreakDoors", b.name != "drowned")
+    }
+}
+
+/// Rolls all that one of its kind rolls on being born at `at`, in vanilla's order. `home` is what `BIOME_KINDS_1211` has for the biome.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+/// @derived net/minecraft/world/entity/monster/Zombie.finalizeSpawn
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.finalizeSpawn
+/// @derived net/minecraft/world/entity/monster/PatrollingMonster.finalizeSpawn
+priv fn Newborn.is_born(mut b: Newborn, why: Birth, given: Option<Litter>, at: mc_world.BlockPos, home: [str], day_time: i64, world_age: i64) -> Option<Litter> {
+    let kind: i32 = b.kind()
+    let name: str = b.name.clone()
+    match name {
+        "cave_spider" => return given,
+        "axolotl" if why is .Bucket => return given,
+        _ => {},
+    }
+    match name {
+        "armadillo" | "bee" | "chicken" | "cow" | "mooshroom" | "pig" | "sniffer" => return b.as_any_that_grows(given, 0.05f32),
+        "ocelot" | "polar_bear" => return b.as_any_that_grows(given, 1.0f32),
+        "villager" | "wandering_trader" => {
+            if name == "villager" {
+                if why is .Command || why is .Egg || why is .Spawner || why is .Trial || why is .Dispenser { b.set_villager_type(home[4u64]) }
+                if why is .Structure { b.flag("AssignProfessionWhenSpawned", true) }
+            }
+            return b.as_any_that_grows(given, -1.0f32)
+        },
+        "sheep" => {
+            let roll: i32 = java_next_int(mut b.world, 100)
+            let dye: i32 = if roll < 5 { 15 } else if roll < 10 { 7 } else if roll < 15 { 8 } else if roll < 18 { 12 } else if java_next_int(mut b.world, 500) == 0 { 6 } else { 0 }
+            b.tags.set("Color", anvil.NbtTag.Byte { v: dye.to_i8() })
+            return b.as_any_that_grows(given, 0.05f32)
+        },
+        "wolf" => {
+            b.word("variant", "minecraft:${home[0u64]}")
+            return b.as_any_that_grows(given, -1.0f32)
+        },
+        "rabbit" => {
+            let roll: i32 = java_next_int(mut b.world, 100)
+            let fur: i32 = if home[2u64] == "white" { if roll < 80 { 1 } else { 3 } } else if home[2u64] == "gold" { 4 } else if roll < 50 { 0 } else if roll < 90 { 5 } else { 2 }
+            let l: Litter = given ?? Litter { young: 1.0f32, kin: fur }
+            b.number("RabbitType", l.kin)
+            return b.as_any_that_grows(.Some(l), 1.0f32)
+        },
+        "fox" => {
+            let l: Litter = given ?? Litter { kin: if home[1u64] == "snow" { 1 } else { 0 } }
+            b.word("Type", if l.kin == 1 { "snow" } else { "red" })
+            if l.born >= 2 { b.be_young() }
+            b.dress()
+            return b.as_any_that_grows(.Some(l), -1.0f32)
+        },
+        "frog" => {
+            b.word("variant", "minecraft:${home[3u64]}")
+            b.remember("long_jump_cooling_down", anvil.NbtTag.Int { v: roll_within(mut b.world, 100, 140) }, 0i64)
+            return b.as_any_that_grows(given, 0.05f32)
+        },
+        "goat" => {
+            b.remember("long_jump_cooling_down", anvil.NbtTag.Int { v: roll_within(mut b.world, 600, 1200) }, 0i64)
+            b.remember("ram_cooldown_ticks", anvil.NbtTag.Int { v: roll_within(mut b.world, 600, 6000) }, 0i64)
+            b.flag("IsScreamingGoat", next_double(mut b.world) < 0.02)
+            if next_float(mut b.world) < 0.1f32 { b.flag(if next_bool(mut b.world) { "HasLeftHorn" } else { "HasRightHorn" }, false) }
+            return b.as_any_that_grows(given, 0.05f32)
+        },
+        "parrot" => {
+            b.number("Variant", java_next_int(mut b.world, 5))
+            return b.as_any_that_grows(given, -1.0f32)
+        },
+        "panda" => {
+            let main: str = panda_gene(mut b.world)
+            let hidden: str = panda_gene(mut b.world)
+            b.word("MainGene", main)
+            b.word("HiddenGene", hidden)
+            // A recessive gene shows only when both are it.
+            if main == "weak" && hidden == "weak" { set_own_base(mut b.tags, kind, ATTR_MAX_HEALTH, 10.0) }
+            if main == "lazy" { set_own_base(mut b.tags, kind, ATTR_MOVEMENT_SPEED, 0.07000000029802322) }
+            return b.as_any_that_grows(given, 0.2f32)
+        },
+        "axolotl" => {
+            let l: Litter = given ?? Litter { kin: java_next_int(mut b.world, 4), other_kin: java_next_int(mut b.world, 4) }
+            b.number("Variant", if java_next_int(mut b.world, 2) == 0 { l.kin } else { l.other_kin })
+            if l.born >= 2 { b.be_young() }
+            return b.as_any_that_grows(.Some(l), -1.0f32)
+        },
+        "turtle" => {
+            for (key, v) in [("HomePosX", at.x), ("HomePosY", at.y), ("HomePosZ", at.z), ("TravelPosX", 0), ("TravelPosY", 0), ("TravelPosZ", 0)] { b.number(key, v) }
+            return b.as_any_that_grows(given, 0.05f32)
+        },
+        "cat" => {
+            let l = b.as_any_that_grows(given, 0.05f32)
+            let cats = CAT_COATS.split(",")
+            b.word("variant", "minecraft:${cats[java_next_int(mut b.world, if moon_brightness(day_time) > 0.9f32 { 11 } else { 10 }).to_u32().to_u64()]}")
+            return l
+        },
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" | "skeleton_horse" | "zombie_horse" => {
+            let l: Litter = given ?? Litter { young: if name == "horse" || name.ends_with("llama") { 0.05f32 } else { 0.2f32 } }
+            let first: bool = given.is_none()
+            match name {
+                "horse" => {
+                    if first { l.kin = java_next_int(mut b.world, 7) }
+                    b.number("Variant", l.kin | (java_next_int(mut b.world, 5) << 8))
+                    b.horse_health()
+                    set_own_base(mut b.tags, kind, ATTR_MOVEMENT_SPEED, b.three_rolls(0.45f32, 0.3) * 0.25)
+                    set_own_base(mut b.tags, kind, ATTR_JUMP_STRENGTH, b.three_rolls(0.4f32, 0.2))
+                },
+                "llama" | "trader_llama" => {
+                    let most: i32 = if next_float(mut b.world) < 0.04f32 { 5 } else { 3 }
+                    b.number("Strength", 1 + java_next_int(mut b.world, most))
+                    if first { l.kin = java_next_int(mut b.world, 4) }
+                    b.number("Variant", l.kin)
+                    b.horse_health()
+                },
+                "donkey" | "mule" => b.horse_health(),
+                "camel" => b.tags.set("LastPoseTick", anvil.NbtTag.Long { v: std.num.max(world_age - 53i64, 0i64) }),
+                _ => set_own_base(mut b.tags, kind, ATTR_JUMP_STRENGTH, b.three_rolls(0.4f32, 0.2)),
+            }
+            return b.as_any_that_grows(.Some(l), 0.2f32)
+        },
+        "strider" => {
+            if tag_is_young(b.tags) { return b.as_any_that_grows(given, 0.05f32) }
+            let l: Litter = given ?? Litter { young: 0.05f32 }
+            if java_next_int(mut b.world, 30) == 0 {
+                let _ = next_float(mut b.world)
+                b.flag("Saddle", true)
+                l = Litter { young: 0.0f32 }
+            } else if java_next_int(mut b.world, 10) == 0 {
+                l = Litter { young: 0.0f32 }
+            } else {
+                l = Litter { young: 0.5f32 }
+            }
+            return b.as_any_that_grows(.Some(l), 0.05f32)
+        },
+        "hoglin" => {
+            if next_float(mut b.world) < 0.2f32 { b.be_young() }
+            return b.as_any_that_grows(given, 0.05f32)
+        },
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => {
+            if name == "zombie_villager" { b.set_villager_type(home[4u64]) }
+            b.as_any_mob()
+            b.flag("CanPickUpLoot", next_float(mut b.world) < 0.55f32 * b.luck)
+            let l: Litter = given ?? Litter { kin: if next_float(mut b.world) < 0.05f32 { 1 } else { 0 }, other_kin: 1 }
+            if l.kin == 1 {
+                b.flag("IsBaby", true)
+                if l.other_kin == 1 && next_float(mut b.world) >= 0.05f32 { let _ = next_float(mut b.world) }
+            }
+            if name != "drowned" { b.flag("CanBreakDoors", next_float(mut b.world) < b.luck * 0.1f32) }
+            b.dress()
+            b.enchant_all()
+            b.as_strong_as_it_is()
+            if name == "drowned" && mob_gear_in(b.tags, OFF_HAND).is_empty() && next_float(mut b.world) < 0.03f32 {
+                b.wear(OFF_HAND, "nautilus_shell")
+                set_gear_drops(mut b.tags, OFF_HAND, 2.0f32)
+            }
+            l.born += 1
+            return .Some(l)
+        },
+        "skeleton" | "stray" | "bogged" | "wither_skeleton" => {
+            b.as_any_mob()
+            b.dress()
+            b.enchant_all()
+            b.flag("CanPickUpLoot", next_float(mut b.world) < 0.55f32 * b.luck)
+            if name == "wither_skeleton" { set_own_base(mut b.tags, kind, ATTR_ATTACK_DAMAGE, 4.0) }
+            return given
+        },
+        "cod" | "salmon" | "tropical_fish" => {
+            b.as_any_mob()
+            let l: Litter = given ?? Litter {}
+            if name == "tropical_fish" {
+                if given.is_none() {
+                    if next_float(mut b.world).to_f64() < 0.9 {
+                        l.kin = COMMON_FISH[java_next_int(mut b.world, 22).to_u32().to_u64()]
+                    } else {
+                        let pattern: i32 = FISH_PATTERNS[java_next_int(mut b.world, 12).to_u32().to_u64()]
+                        let base: i32 = java_next_int(mut b.world, 16)
+                        l.kin = pattern | (base << 16) | (java_next_int(mut b.world, 16) << 24)
+                    }
+                }
+                b.number("Variant", l.kin)
+            }
+            l.born += 1
+            return .Some(l)
+        },
+        "spider" => {
+            b.as_any_mob()
+            let _ = java_next_int(mut b.world, 100)
+            let l: Litter = given ?? Litter { kin: -1 }
+            if given.is_none() && b.hard && next_float(mut b.world) < 0.1f32 * b.luck {
+                let effects: [i32; 5] = [0, 0, 4, 9, 13]
+                l.kin = effects[java_next_int(mut b.world, 5).to_u32().to_u64()]
+            }
+            if l.kin >= 0 { b.tags.set("active_effects", effects_tag([ActiveEffect { id: l.kin, amplifier: 0, ticks: -1 }], [])) }
+            l.born += 1
+            return .Some(l)
+        },
+        _ => {},
+    }
+    match name {
+        "slime" | "magma_cube" => {
+            let roll: i32 = java_next_int(mut b.world, 3)
+            if roll < 2 && next_float(mut b.world) < 0.5f32 * b.luck { roll += 1 }
+            b.be_of_size(1 << roll)
+        },
+        "phantom" => for (key, v) in [("AX", at.x), ("AY", at.y + 5), ("AZ", at.z), ("Size", 0)] { b.number(key, v) },
+        "vex" | "pillager" => {
+            if name == "pillager" { b.flag("CanJoinRaid", true) }
+            b.dress()
+            b.enchant_all()
+        },
+        "piglin_brute" => {
+            let place = anvil.NbtCompound.with_capacity(2u64)
+            place.push("dimension", nbt_word("minecraft:overworld"))
+            place.push("pos", anvil.NbtTag.IntArray { items: [at.x, at.y, at.z] })
+            b.remember("home", anvil.NbtTag.Compound { compound: move place }, 0i64)
+            b.dress()
+        },
+        "piglin" => {
+            if !(why is .Structure) {
+                if next_float(mut b.world) < 0.2f32 { b.flag("IsBaby", true) } else if !tag_is_on(b.tags, "IsBaby") { b.wear(MAIN_HAND, if next_float(mut b.own) < 0.5f32 { "crossbow" } else { "golden_sword" }) }
+            }
+            b.remember("hunted_recently", nbt_flag(true), roll_within(mut b.world, 600, 2400).to_i64())
+            b.dress()
+            b.enchant_all()
+        },
+        "illusioner" => b.wear(MAIN_HAND, "bow"),
+        "warden" => b.remember("dig_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 1200i64),
+        _ => {},
+    }
+    let raids: bool = match name {
+        "evoker" | "illusioner" | "pillager" | "ravager" | "vindicator" | "witch" => true,
+        _ => false,
+    }
+    if raids {
+        b.flag("CanJoinRaid", name != "witch" || !(why is .Natural))
+        if !(why is .Patrol) && !(why is .Event) && !(why is .Structure) && next_float(mut b.world) < 0.06f32 && name != "witch" && name != "ravager" { b.flag("PatrolLeader", true) }
+        if tag_is_on(b.tags, "PatrolLeader") && read_snbt(LEADER_BANNER) is .Some(banner) {
+            set_gear(mut b.tags, HEAD, anvil.NbtTag.Compound { compound: banner.clone() })
+            set_gear_drops(mut b.tags, HEAD, 2.0f32)
+        }
+        if why is .Patrol { b.flag("Patrolling", true) }
+    }
+    b.as_any_mob()
+    if name == "vindicator" {
+        b.dress()
+        b.enchant_all()
+    }
+    given
+}
+
+/// @derived net/minecraft/world/entity/AgeableMob.isBaby
+priv fn tag_is_young(tags: anvil.NbtCompound) -> bool { (pd_int(tags, "Age") ?? 0i64) < 0i64 || tag_is_on(tags, "IsBaby") }
+
+/// @derived net/minecraft/world/entity/npc/VillagerData.setType
+priv fn Newborn.set_villager_type(mut b: Newborn, home: str) {
+    let data = tag_compound(b.tags, "VillagerData")
+    data.set("type", nbt_word("minecraft:$home"))
+    b.tags.set("VillagerData", anvil.NbtTag.Compound { compound: move data })
+}
+
+/// @derived net/minecraft/world/entity/monster/Slime.setSize
+/// @derived net/minecraft/world/entity/monster/MagmaCube.setSize
+priv fn Newborn.be_of_size(mut b: Newborn, size: i32) {
+    b.number("Size", size - 1)
+    size_strengths(mut b.tags, b.name)
+    b.tags.set("Health", anvil.NbtTag.Float { v: (size * size).to_f32() })
+}
+
+// ---- in the world -----------------------------------------------------------------
+
+/// The mob in slot `mi` as one that is about to be born, with what every one of its kind starts with.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+priv fn newborn(host: WorldHost, mi: u64, luck: f32) -> Newborn {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    Newborn { name, tags: mob_tags(host, mi), world: host.dice, own: mob_dice(host, mi), luck, hard: host.rules.difficulty == DIFFICULTY_HARD }
+}
+
+/// The mob takes what has been rolled for it, and both dice go back.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+priv fn settle_born(mut host: WorldHost, mi: u64, move b: Newborn) {
+    let Newborn { name, tags, world, own, .. } = move b
+    host.dice = world
+    keep_dice(mut host, mi, own)
+    // Born with more than its most, a horse is cut to it on its first tick.
+    let most: f64 = most_health(tags, name)
+    if (pd_float(tags, "Health") ?? 0.0) > most { host.mech.health_due.push((host.mobs.mobs.view_of().id[mi], most.to_f32(), 1)) }
+    be_as_tagged(mut host, mi, move tags)
+}
+
+/// How strong a slime or a magma cube is for its size.
+///
+/// @derived net/minecraft/world/entity/monster/Slime.setSize
+/// @derived net/minecraft/world/entity/monster/MagmaCube.setSize
+pub fn size_strengths(mut tags: anvil.NbtCompound, name: str) {
+    let kind: i32 = mc_tick.mob_kind_entity_type(mc_tick.parse_mob_kind(name) ?? 0u8)
+    let size: i32 = std.num.clamp(mc_world.compound_int_or(tags, "Size", 0), 0, 126) + 1
+    set_own_base(mut tags, kind, ATTR_MAX_HEALTH, (size * size).to_f64())
+    set_own_base(mut tags, kind, ATTR_MOVEMENT_SPEED, (0.2f32 + 0.1f32 * size.to_f32()).to_f64())
+    set_own_base(mut tags, kind, ATTR_ATTACK_DAMAGE, size.to_f64())
+    if name == "magma_cube" { set_own_base(mut tags, kind, ATTR_ARMOR, (size * 3).to_f64()) }
+}
+
+/// What reading a mob back makes of its tags: a cube is as strong as its size, a llama has some strength, and nobody more health than
+/// their most.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.readAdditionalSaveData
+/// @derived net/minecraft/world/entity/LivingEntity.setHealth
+pub fn settle_read(mut tags: anvil.NbtCompound, name: str) {
+    if name == "slime" || name == "magma_cube" { size_strengths(mut tags, name) }
+    if name.ends_with("llama") { tags.set("Strength", anvil.NbtTag.Int { v: std.num.clamp(mc_world.compound_int_or(tags, "Strength", 0), 1, 5) }) }
+    let .Some(health) = pd_float(tags, "Health") else { return }
+    let most: f64 = most_health(tags, name)
+    if health > most { tags.set("Health", anvil.NbtTag.Float { v: most.to_f32() }) }
+}
+
+/// The most health its own tags give one of a kind.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getMaxHealth
+priv fn most_health(tags: anvil.NbtCompound, name: str) -> f64 {
+    let changes: Vec<AttributeChange> = []
+    let own = own_attribute(tags, ATTR_MAX_HEALTH, mut changes)
+    attribute_value(changes, ATTR_MAX_HEALTH, own ?? mc_world.kind_attribute(mc_tick.mob_kind_entity_type(mc_tick.parse_mob_kind(name) ?? 0u8), ATTR_MAX_HEALTH) ?? 20.0)
+}
+
+/// The mob in slot `mi` becomes what `tags` say.
+///
+/// @derived net/minecraft/world/entity/Mob.readAdditionalSaveData
+pub fn be_as_tagged(mut host: WorldHost, mi: u64, move tags: anvil.NbtCompound) {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    read_mob_nature(tags, eid, mut host.mobs, mut host.mech, mut host.books)
+    let mv = host.mobs.mobs.view_of_mut()
+    if pd_float(tags, "Health") is .Some(h) { mv.health[mi] = h.to_f32() }
+    mv.own_speed[mi] = 0.0f32
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+}
+
+/// Gives a mob just made what its kind starts with, and what each rolls for itself before anything else happens to it.
+///
+/// @derived net/minecraft/world/entity/animal/Chicken.eggTime
+/// @derived net/minecraft/world/entity/animal/armadillo/Armadillo.pickNextScuteDropTime
+/// @derived net/minecraft/world/entity/monster/ZombieVillager
+pub fn make_new(mut host: WorldHost, mi: u64) {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let .Some(tags) = read_snbt(mc_world.kind_saved(mc_tick.mob_kind_entity_type(kind))) else { return }
+    let own = mob_dice(host, mi)
+    match mc_tick.mob_kind_name(kind) {
+        "chicken" => tags.set("EggLayTime", anvil.NbtTag.Int { v: java_next_int(mut own, 6000) + 6000 }),
+        "armadillo" => tags.set("scute_time", anvil.NbtTag.Int { v: java_next_int(mut own, 6000) + 6000 }),
+        "zombie_villager" => {
+            let trades = VILLAGER_TRADES.split(" ")
+            let data = tag_compound(tags, "VillagerData")
+            data.set("profession", nbt_word("minecraft:${trades[java_next_int(mut own, trades.len().to_u32().to_i32()).to_u32().to_u64()]}"))
+            tags.set("VillagerData", anvil.NbtTag.Compound { compound: move data })
+        },
+        _ => {},
+    }
+    keep_dice(mut host, mi, own)
+    if mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "m") {
+        be_as_tagged(mut host, mi, move tags)
+    } else {
+        host.preserved_entity_nbt.insert(host.mobs.mobs.view_of().id[mi], anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+    }
+}
+
+/// Every trade a villager can have, in the order of their numbers.
+///
+/// @derived net/minecraft/world/entity/npc/VillagerProfession
+priv const VILLAGER_TRADES: str = "none armorer butcher cartographer cleric farmer fisherman fletcher leatherworker librarian mason nitwit shepherd toolsmith weaponsmith"
+
+/// Finishes the mob in slot `mi` as one just born: `luck` as `birth_luck` has it, `litter` what the first of its group settled.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+pub fn give_birth(mut host: WorldHost, mi: u64, why: Birth, luck: f32, litter: Option<Litter>) -> Option<Litter> {
+    let mv = host.mobs.mobs.view_of()
+    let at = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]), z: floor_f64_i32(mv.z[mi]) }
+    let home = mc_world.biome_kinds(biome_at(host, at).replace("minecraft:", ""))
+    let b = newborn(host, mi, luck)
+    let l = b.is_born(why, litter, at, home.view_of(), host.day_time, host.world_age)
+    settle_born(mut host, mi, move b)
+    l
+}
+
+/// Dresses the mob in slot `mi` as its kind goes about, by luck.
+///
+/// @derived net/minecraft/world/entity/Mob.populateDefaultEquipmentSlots
+pub fn dress_mob(mut host: WorldHost, mi: u64, luck: f32) {
+    let b = newborn(host, mi, luck)
+    b.dress()
+    settle_born(mut host, mi, move b)
+}
+
+/// The mob in slot `mi` is young from here on, with all that goes with that for its kind.
+///
+/// @derived net/minecraft/world/entity/AgeableMob.setBaby
+pub fn make_young(mut host: WorldHost, mi: u64) {
+    // A frog is never young: that is a tadpole.
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "frog" { return }
+    let b = newborn(host, mi, 0.0f32)
+    b.be_young()
+    settle_born(mut host, mi, move b)
+}
+
+/// A zombie made of another kind is as strong as chance has it, and breaks doors if it did before.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.convertToZombieType
+pub fn grow_strong(mut host: WorldHost, mi: u64, luck: f32, breaks_doors: bool) {
+    let b = newborn(host, mi, luck)
+    b.as_strong_as_it_is()
+    b.flag("CanBreakDoors", breaks_doors && b.name != "drowned")
+    settle_born(mut host, mi, move b)
+}
+
+/// How lucky one born now is. How long players have been about in a place is not kept yet, and counts as not at all.
+///
+/// @derived net/minecraft/world/level/Level.getCurrentDifficultyAt
+pub fn luck_now(host: WorldHost) -> f32 { birth_luck(host.rules.difficulty, host.day_time, 0i64, moon_brightness(host.day_time)) }
+
+// ---- one becoming another ---------------------------------------------------------
+
+/// The mob in slot `mi` turns into one of `into` where it stands, with its name and, when it `keeps` them, what it wears and holds.
+///
+/// @derived net/minecraft/world/entity/Mob.convertTo
+pub fn turn_into(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, into: str, keeps: bool) -> Option<u64> {
+    let mv = host.mobs.mobs.view_of()
+    let .Some(kind) = mc_tick.parse_mob_kind(into) else { return .None }
+    if mv.alive[mi] == mc_tick.MOB_GONE { return .None }
+    let (x, y, z, yaw, pitch): (f64, f64, f64, f32, f32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.yaw[mi], mv.pitch[mi])
+    let young: bool = mv.age[mi] < 0
+    let was = mob_tags(host, mi)
+    let id: i32 = host.mobs.spawn(kind, x, y, z)
+    let .Some(ni) = host.mobs.find_index_by_id(id) else { return .None }
+    make_new(mut host, ni)
+    let tags = mob_tags(host, ni)
+    if young || tag_is_on(was, "IsBaby") { if tags.contains("IsBaby") { tags.set("IsBaby", nbt_flag(true)) } else if tags.contains("ForcedAge") { tags.set("Age", anvil.NbtTag.Int { v: NEWBORN_AGE }) } }
+    for key in ["CustomName", "CustomNameVisible", "NoAI", "Invulnerable", "PersistenceRequired"] { if was.get_view(key) is .Some(tag) { tags.set(key.clone(), tag.to_owned()) } }
+    if keeps {
+        if was.get_view("CanPickUpLoot") is .Some(tag) { tags.set("CanPickUpLoot", tag.to_owned()) }
+        for slot in 0u64..6u64 {
+            let on = mob_gear_in(was, slot)
+            if on.is_empty() { continue }
+            set_gear(mut tags, slot, anvil.NbtTag.Compound { compound: on.clone() })
+            let (_, key, _, at) = gear_place(slot)
+            if was.get_view(key) is .Some(.List { list }) && at < list.items.len() && list.items[at] is .Float { v } { set_gear_drops(mut tags, slot, v) }
+        }
+    }
+    be_as_tagged(mut host, ni, move tags)
+    let now = host.mobs.mobs.view_of_mut()
+    now.yaw[ni] = yaw
+    now.pitch[ni] = pitch
+    remove_mob_at(mut slots, mut host, mi)
+    host.entities_dirty = true
+    .Some(ni)
+}

@@ -1,0 +1,203 @@
+/// What a block does when something reaches it: a gust, a shot, a foot, a falling block. Each is one function for every kind of
+/// block, on one block at one place, in the dimension `swap_dim` has put in the overworld's place.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour
+namespace mc_proto
+
+/// A shot as the block it meets sees it.
+///
+/// @derived net/minecraft/world/entity/projectile/Projectile
+pub struct Striking {
+    /// Where it struck, and on which face.
+    x: f64
+    y: f64
+    z: f64
+    face: u64
+    burning: bool = false
+    /// An arrow of any sort or a trident, not a thrown thing.
+    arrow: bool = false
+    trident: bool = false
+    speed: f64 = 0.0
+    /// Whether who shot it may change blocks here, and whether its kind breaks what breaks by shots.
+    may: bool = true
+    breaks: bool = true
+}
+
+/// @derived net/minecraft/world/level/block/state/properties/BlockSetType.canOpenByWindCharge
+priv fn opens_by_gust(state: u32) -> bool { !short_name(state).starts_with("iron_") }
+
+/// A door, trapdoor or gate goes over to the other side, with its sound; what it is powered by stays.
+///
+/// @derived net/minecraft/world/level/block/DoorBlock.setOpen
+/// @derived net/minecraft/world/level/block/TrapDoorBlock.toggle
+priv fn blow_open(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, flags: u32) {
+    let open: bool = !is_on(state, "open")
+    let _ = put_state(mut host, pos, with_flag(state, "open", open), flags)
+    let .Some((opens, shuts)) = click_sounds(state) else { return }
+    let pitch: f32 = next_float(mut host.dice) * 0.1f32 + 0.9f32
+    block_sound(mut host, pos, if open { opens } else { shuts }, 1.0f32, pitch, 0)
+}
+
+/// What a gust, a blast that breaks nothing, sets off: candles go out, bells ring, buttons, levers, doors and gates move.
+///
+/// @derived net/minecraft/world/level/block/AbstractCandleBlock.onExplosionHit
+/// @derived net/minecraft/world/level/block/BellBlock.onExplosionHit
+/// @derived net/minecraft/world/level/block/ButtonBlock.onExplosionHit
+/// @derived net/minecraft/world/level/block/DoorBlock.onExplosionHit
+/// @derived net/minecraft/world/level/block/FenceGateBlock.onExplosionHit
+/// @derived net/minecraft/world/level/block/LeverBlock.onExplosionHit
+/// @derived net/minecraft/world/level/block/TrapDoorBlock.onExplosionHit
+pub fn gust_reaches(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let kind: u16 = update_kind(state)
+    let dim: u8 = host.tick_sched.dim
+    if kind == ACTS_BUTTON {
+        if is_on(state, "powered") { return }
+        let next: u32 = with_flag(state, "powered", true)
+        let _ = put_state(mut host, pos, next, 3u32)
+        after_use(mut host, pos, state, next, 0)
+    } else if kind == ACTS_LEVER {
+        let next: u32 = with_flag(state, "powered", !is_on(state, "powered"))
+        let _ = put_state(mut host, pos, next, 3u32)
+        after_use(mut host, pos, state, next, 0)
+    } else if kind == ACTS_DOOR {
+        if shape_prop(state, "half") == "lower" && opens_by_gust(state) && !is_on(state, "powered") { blow_open(mut host, pos, state, SET_CLIENTS | 8u32) }
+    } else if kind == ACTS_TRAPDOOR {
+        if opens_by_gust(state) && !is_on(state, "powered") {
+            let open: bool = !is_on(state, "open")
+            let _ = put_state(mut host, pos, with_flag(state, "open", open), SET_CLIENTS)
+            if mc_world.stands_in_water(state) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+            if click_sounds(state) is .Some((opens, shuts)) {
+                let pitch: f32 = next_float(mut host.dice) * 0.1f32 + 0.9f32
+                block_sound(mut host, pos, if open { opens } else { shuts }, 1.0f32, pitch, 0)
+            }
+        }
+    } else if kind == ACTS_GATE {
+        if !is_on(state, "powered") { blow_open(mut host, pos, state, 3u32) }
+    } else if is_candle(state) {
+        if is_on(state, "lit") { snuff(mut host, dim, pos, state) }
+    } else if short_name(state) == "bell" {
+        ring_bell(mut host, pos, state, side_of(shape_prop(state, "facing")))
+    }
+}
+
+/// Every candle, and every cake with one on it.
+///
+/// @derived net/minecraft/world/level/block/AbstractCandleBlock
+priv fn is_candle(state: u32) -> bool {
+    let name: str = short_name(state)
+    name.ends_with("candle") || name.ends_with("candle_cake")
+}
+
+/// @derived net/minecraft/world/level/block/BellBlock.attemptToRing
+pub fn ring_bell(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, face: u64) {
+    let dim: u8 = host.tick_sched.dim
+    note_block_event(mut host, dim, pos, 1, face.to_i64().to_i32(), state)
+    block_sound(mut host, pos, sound_id("block.bell.use"), 2.0f32, 1.0f32, 0)
+}
+
+/// How strong a target's signal is by how near its middle it was struck.
+///
+/// @derived net/minecraft/world/level/block/TargetBlock.getRedstoneStrength
+priv fn target_strength(s: Striking) -> i32 {
+    let off_middle = [std.f64.abs(s.x - std.f64.floor(s.x) - 0.5), std.f64.abs(s.y - std.f64.floor(s.y) - 0.5), std.f64.abs(s.z - std.f64.floor(s.z) - 0.5)]
+    let (a, b): (f64, f64) = if s.face <= UP { (off_middle[0u64], off_middle[2u64]) } else if s.face <= SOUTH { (off_middle[0u64], off_middle[1u64]) } else { (off_middle[1u64], off_middle[2u64]) }
+    let near: f64 = std.num.clamp((0.5 - std.num.max(a, b)) / 0.5, 0.0, 1.0)
+    std.num.max(1, std.f64.ceil(15.0 * near).to_i32())
+}
+
+/// What a shot sets off in the block it strikes.
+///
+/// @derived net/minecraft/world/level/block/AbstractCandleBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/AmethystBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/BellBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/CampfireBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/DecoratedPotBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/TargetBlock.onProjectileHit
+/// @derived net/minecraft/world/level/block/TntBlock.onProjectileHit
+pub fn shot_strikes(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, s: Striking) {
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_TARGET {
+        if ticks_now(host, pos, state) { return }
+        let _ = put_state(mut host, pos, shape_with(state, "power", "${target_strength(s)}"), 3u32)
+        tick_later(mut host, pos, state, if s.arrow { 20i64 } else { 8i64 }, 0i8)
+        return
+    }
+    if kind == ACTS_BIG_DRIPLEAF {
+        tilt_leaf(mut host, pos, state, "full", 100i64)
+        return
+    }
+    if is_candle(state) {
+        if s.burning && !is_on(state, "lit") && !mc_world.stands_in_water(state) { let _ = put_state(mut host, pos, with_flag(state, "lit", true), SET_NOW) }
+        return
+    }
+    let name: str = short_name(state)
+    match name {
+        "amethyst_block" | "budding_amethyst" | "amethyst_cluster" | "large_amethyst_bud" | "medium_amethyst_bud" | "small_amethyst_bud" => {
+            for sound in ["block.amethyst_block.hit", "block.amethyst_block.chime"] {
+                let pitch: f32 = 0.5f32 + next_float(mut host.dice) * 1.2f32
+                block_sound(mut host, pos, sound_id(sound), 1.0f32, pitch, 0)
+            }
+        },
+        "bell" => if bell_rings(state, s.face, (s.y - pos.y.to_f64()).to_f32()) { ring_bell(mut host, pos, state, s.face) },
+        "campfire" | "soul_campfire" => if s.burning && s.may && !is_on(state, "lit") && !mc_world.stands_in_water(state) { let _ = put_state(mut host, pos, with_flag(state, "lit", true), SET_NOW) },
+        "chorus_flower" => if s.may && s.breaks { break_block(mut host, pos, state, true) },
+        "decorated_pot" => if s.may && s.breaks {
+            let cracked: u32 = with_flag(state, "cracked", true)
+            let _ = put_state(mut host, pos, cracked, 4u32)
+            break_block(mut host, pos, cracked, true)
+        },
+        "pointed_dripstone" => if s.may && s.breaks && s.trident && s.speed > 0.6 { break_block(mut host, pos, state, true) },
+        "tnt" => if s.burning && s.may {
+            prime_tnt(mut host, pos)
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+        },
+        _ => {},
+    }
+}
+
+/// What a falling block does where it comes to lie, once it is there; `there` is what lay there before.
+///
+/// @derived net/minecraft/world/level/block/AnvilBlock.onLand
+/// @derived net/minecraft/world/level/block/ConcretePowderBlock.onLand
+pub fn falling_lands(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, there: u32) {
+    let name: str = short_name(state)
+    if name.ends_with("anvil") { note_level_event(mut host, 1031, pos, 0) }
+    if !name.ends_with("_concrete_powder") { return }
+    if fluid_of(there).kind == FLUID_WATER || hardened_powder(host, pos, state).is_some() { let _ = put_state(mut host, pos, hard_concrete(state), 3u32) }
+}
+
+/// What is seen and heard of a falling block that found no place.
+///
+/// @derived net/minecraft/world/level/block/AnvilBlock.onBrokenAfterFall
+/// @derived net/minecraft/world/level/block/BrushableBlock.onBrokenAfterFall
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.onBrokenAfterFall
+pub fn falling_breaks(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let name: str = short_name(state)
+    if name.ends_with("anvil") { note_level_event(mut host, 1029, pos, 0) }
+    if name == "pointed_dripstone" { note_level_event(mut host, 1045, pos, 0) }
+    if update_kind(state) == ACTS_BRUSHABLE { note_level_event(mut host, 2001, pos, state.to_i32()) }
+}
+
+/// Redstone ore glows when it is touched or trodden on.
+///
+/// @derived net/minecraft/world/level/block/RedStoneOreBlock.interact
+priv fn ore_glows(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !is_on(state, "lit") { let _ = put_state(mut host, pos, with_flag(state, "lit", true), 3u32) }
+}
+
+/// The first blow of a hand at a block, before any digging.
+///
+/// @derived net/minecraft/world/level/block/DragonEggBlock.attack
+/// @derived net/minecraft/world/level/block/NoteBlock.attack
+/// @derived net/minecraft/world/level/block/RedStoneOreBlock.attack
+pub fn hand_strikes(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    match short_name(state) {
+        "dragon_egg" => egg_jumps(mut host, pos, state),
+        "note_block" => play_note(mut host, pos, state),
+        "redstone_ore" | "deepslate_redstone_ore" => ore_glows(mut host, pos, state),
+        _ => {},
+    }
+}
