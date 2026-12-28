@@ -1,12 +1,13 @@
 /// What a mob has in mind: the goals its kind registers (`goals_1211`), run as the game's selector runs them, by the mob's own
 /// dice, and the turning of its head and body after them.
-/// The goals built so far are the two that look about and, in `mob_targets`, those that choose whom to go after. Walking and the
+/// The goals built so far are floating, the two that look about and, in `mob_targets`, those that choose whom to go after. Walking and the
 /// chase itself are still decided elsewhere (`mob_strolls`, `MobPool.tick_zero_alloc`), and count here as holding the flags their
 /// goals would hold.
 namespace mc_proto
 
 priv const LOOK_AT: u8 = 1u8
 priv const LOOK_AROUND: u8 = 2u8
+priv const FLOAT: u8 = 3u8
 
 /// Whom a glance is for.
 priv const AT_PLAYER: u8 = 0u8
@@ -53,6 +54,10 @@ pub struct Mind {
     /// The goals of its target selector, and whom it is after by entity id.
     pub aims: Vec<Aim> = []
     pub target: i32 = 0
+    /// Ticks before it may push off the ground again.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.noJumpDelay
+    pub jump_wait: i32 = 0
     /// Set when one goal is watched by itself: nothing not built as a goal then moves its head.
     pub alone: bool = false
 }
@@ -115,6 +120,7 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
         listed = true
         let words = row.split(" ")
         let priority: i32 = row_number(words[2u64]).to_i64().to_i32()
+        if words[3u64] == "FloatGoal" { goals.push(Goal { sort: FLOAT, priority }) }
         if words[3u64] == "RandomLookAroundGoal" { goals.push(Goal { sort: LOOK_AROUND, priority }) }
         if words[3u64] != "LookAtPlayerGoal" { continue }
         let told = words[4u64].split(",")
@@ -176,6 +182,7 @@ pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) ->
     let sort: u8 = match class {
         "LookAtPlayerGoal" => LOOK_AT,
         "RandomLookAroundGoal" => LOOK_AROUND,
+        "FloatGoal" => FLOAT,
         _ => 0u8,
     }
     let mv = host.mobs.mobs.view_of()
@@ -320,6 +327,7 @@ priv fn goal_tick(slots: [SessionSlot], host: WorldHost, mut m: Mind, at: u64, m
 /// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.canContinueToUse
 priv fn goes_on(slots: [SessionSlot], host: WorldHost, goal: Goal, mi: u64) -> bool {
     if goal.sort == LOOK_AROUND { return goal.left >= 0 }
+    if goal.sort == FLOAT { return floats(host, mi) }
     let .Some(s) = sighted_again(slots, host, goal.seen) else { return false }
     let mv = host.mobs.mobs.view_of()
     far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) <= goal.reach * goal.reach && goal.left > 0
@@ -336,6 +344,7 @@ priv fn begins(slots: [SessionSlot], host: WorldHost, mut goal: Goal, mut dice: 
         goal.left = 20 + java_next_int(mut dice, 20)
         return true
     }
+    if goal.sort == FLOAT { return floats(host, mi) }
     if next_float(mut dice) >= goal.chance { return false }
     let .Some(s) = glance_for(slots, host, goal, mi, eyes) else { return false }
     goal.seen = s.id
@@ -355,28 +364,24 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
     if full {
         let dice = mob_dice(host, mi)
         run_aims(slots, mut host, mut m, mut dice, mi)
-        // What hunts has its eyes on whom it hunts.
-        if hunts {
-            keep_dice(mut host, mi, dice)
-            return
-        }
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
-            if goal.sort == LOOK_AROUND && walks || !goes_on(slots, host, goal, mi) {
+            if goal.sort != FLOAT && (hunts || goal.sort == LOOK_AROUND && walks) || !goes_on(slots, host, goal, mi) {
                 goal.running = false
                 m.goals[at] = goal
             }
         }
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
-            // Both sorts hold the eyes, which only a goal of a smaller number takes over.
-            if goal.running || goal.sort == LOOK_AROUND && walks { continue }
+            // A goal gives way only to one of a smaller number that holds what it holds.
+            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT { continue }
             let held = false
-            for other in m.goals.view_of() { if other.running && other.priority <= goal.priority { held = true } }
+            for other in m.goals.view_of() { if other.running && holds(other.sort) == holds(goal.sort) && other.priority <= goal.priority { held = true } }
             if held || !begins(slots, host, mut goal, mut dice, mi, m.eyes) { continue }
             for other in 0u64..m.goals.len() {
                 let was: Goal = m.goals[other]
+                if holds(was.sort) != holds(goal.sort) { continue }
                 was.running = false
                 m.goals[other] = was
             }
@@ -385,9 +390,52 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         keep_dice(mut host, mi, dice)
     }
-    if hunts { return }
     for at in 0u64..m.goals.len() {
-        if m.goals[at].running && (full || m.goals[at].sort == LOOK_AROUND) { goal_tick(slots, host, mut m, at, mi) }
+        if !m.goals[at].running { continue }
+        if m.goals[at].sort == FLOAT {
+            // @derived net/minecraft/world/entity/ai/goal/FloatGoal.tick
+            let dice = mob_dice(host, mi)
+            if next_float(mut dice) < 0.8f32 { jump(mut host, mut m, mi) }
+            keep_dice(mut host, mi, dice)
+        } else if full || m.goals[at].sort == LOOK_AROUND {
+            goal_tick(slots, host, mut m, at, mi)
+        }
+    }
+}
+
+/// What of the mob a goal takes for itself: its eyes or its jumping.
+///
+/// @derived net/minecraft/world/entity/ai/goal/Goal.getFlags
+priv fn holds(sort: u8) -> u8 { if sort == FLOAT { 2u8 } else { 1u8 } }
+
+/// Whether the mob has lava about it or water deep enough to swim up in.
+///
+/// @derived net/minecraft/world/entity/ai/goal/FloatGoal.canUse
+priv fn floats(host: WorldHost, mi: u64) -> bool {
+    mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0 || mob_fluid_height(host, mi, FLUID_WATER_KIND) > jump_depth(host, mi)
+}
+
+/// @derived net/minecraft/world/entity/Entity.getFluidJumpThreshold
+priv fn jump_depth(host: WorldHost, mi: u64) -> f64 {
+    if row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), 9u64)) < 0.4 { 0.0 } else { 0.4 }
+}
+
+/// A push up: a stroke where it swims, or off the ground where the water is shallow.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+priv fn jump(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let water: f64 = mob_fluid_height(host, mi, FLUID_WATER_KIND)
+    let lava: f64 = mob_fluid_height(host, mi, FLUID_LAVA_KIND)
+    let deep: f64 = jump_depth(host, mi)
+    let swims: bool = water > 0.0
+    let grounded: bool = host.mobs.mobs.view_of().on_ground[mi] != 0u8
+    let strokes: bool = swims && !(grounded && water <= deep) || lava > 0.0 && !(grounded && lava <= deep)
+    let mv = host.mobs.mobs.view_of_mut()
+    if strokes {
+        mv.vy[mi] += 0.03999999910593033
+    } else if (grounded || swims && water <= deep) && m.jump_wait == 0 {
+        mv.vy[mi] = std.num.max(MOB_LEAP, mv.vy[mi])
+        m.jump_wait = 10
     }
 }
 
@@ -448,11 +496,6 @@ pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
         let hunts: bool = engaged && !m.alone
         if hunts {
             // What hunts looks at whom it hunts, ahead of any glance.
-            for at in 0u64..m.goals.len() {
-                let goal: Goal = m.goals[at]
-                goal.running = false
-                m.goals[at] = goal
-            }
             // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
             let near: f64 = -1.0
             for si in 0u64..slots.len() {
@@ -465,6 +508,12 @@ pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
         }
         run_goals(slots, mut host, mut m, mi, walks, hunts)
         if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
+        if m.jump_wait > 0 { m.jump_wait -= 1 }
+        for goal in m.goals.view_of() {
+            if goal.sort != FLOAT { continue }
+            let mv_floats = host.mobs.mobs.view_of_mut()
+            mv_floats.buoyed[mi] = 1u8
+        }
         let pitch: f32 = turn_head(mut m, x, y, z, walks || hunts)
         let goes: bool = (x - m.from_x) * (x - m.from_x) + (z - m.from_z) * (z - m.from_z) > 2.5e-7
         m.from_x = x
