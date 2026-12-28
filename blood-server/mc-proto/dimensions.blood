@@ -980,6 +980,7 @@ pub fn transition_player_dimension(
     }
     let actor_eid: i32 = slots[actor_idx].conn.entity_id
     let prev_dim: u8 = slots[actor_idx].conn.dimension
+    if prev_dim == DIM_OVERWORLD && target_dim == DIM_NETHER { slots[actor_idx].conn.journeys.entered_nether = .Some([slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z]) }
     if prev_dim == DIM_END && target_dim != DIM_END {
         remove_end_boss_from_player(mut slots[actor_idx].conn, host)
     }
@@ -1023,6 +1024,10 @@ pub fn transition_player_dimension(
     slots[actor_idx].conn.teleport_id += 1
     let tid: i32 = slots[actor_idx].conn.teleport_id
     host.dimension_switches += 1u64
+    if target_dim == DIM_OVERWORLD && prev_dim == DIM_NETHER && slots[actor_idx].conn.journeys.entered_nether is .Some(from) {
+        did(mut slots[actor_idx].conn, Feat { trigger: "nether_travel", began: .Some(Spot { x: from[0u64], y: from[1u64], z: from[2u64], dim: dim_resource_name(DIM_OVERWORLD) }) })
+    }
+    if target_dim != DIM_NETHER { slots[actor_idx].conn.journeys.entered_nether = .None }
     if prev_dim != target_dim { did(mut slots[actor_idx].conn, Feat { trigger: "changed_dimension", about: dim_resource_name(target_dim), from: dim_resource_name(prev_dim) }) }
 
     // 3. Emit RespawnS2C (0x47)

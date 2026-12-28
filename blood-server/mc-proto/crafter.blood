@@ -30,7 +30,10 @@ priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, pr
     let modded: Option<(ItemStack, Vec<ItemStack>)> = if host.pack.runs() { pack_crafts(grid.view_of(), mut host) } else { .None }
     let by_mod: bool = modded is .Some(_)
     let none: Vec<ItemStack> = []
-    let (made, left) = if modded is .Some(out) { out } else if evaluate_crafting_grid(grid.view_of(), 3u64, host.books.recipes) is .Some(own) && !host.pack.runs() { (own, none) } else {
+    let (made, left) = if modded is .Some(out) { out } else if grid_recipe(grid.view_of(), 3u64, host.books.recipes) is .Some((name, own)) && !host.pack.runs() {
+        crafter_seen(mut host, pos, name, grid.view_of())
+        (own, none)
+    } else {
         note_level_event(mut host, 1050, pos, 0)
         return
     }
@@ -65,6 +68,20 @@ priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, pr
     host.mark_chunk_dirty_save(pos.chunk_pos())
     crafter_hand(mut host, pos, open, made)
     for i in 0u64..left.len() { crafter_hand(mut host, pos, open, left[i]) }
+}
+
+/// Players within eight and a half blocks see what a crafter made.
+///
+/// @derived net/minecraft/world/level/block/CrafterBlock.dispenseItem
+priv fn crafter_seen(mut host: WorldHost, pos: mc_world.BlockPos, recipe: str, grid: [ItemStack]) {
+    let items: Vec<ItemStack> = []
+    for st in grid { if !st.is_empty() { items.push(st) } }
+    for b in host.mech.people.view_of() {
+        let .Some(si) = b.player else { continue }
+        if b.dim != host.tick_sched.dim { continue }
+        if std.f64.abs(b.x - pos.x.to_f64() - 0.5) >= 8.8 || std.f64.abs(b.z - pos.z.to_f64() - 0.5) >= 8.8 || b.y >= pos.y.to_f64() + 9.0 || b.y + b.high <= pos.y.to_f64() - 8.0 { continue }
+        host.witnessed.push((si, Feat { trigger: "crafter_recipe_crafted", about: recipe.clone(), items: items.clone() }))
+    }
 }
 
 /// Into the container it faces, one at a time, and what does not fit onto the ground before it.

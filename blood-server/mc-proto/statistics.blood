@@ -1,0 +1,294 @@
+/// What a player has done, counted: how far they went, what they mined, made, used and killed. Kept in `stats/<uuid>.json`
+/// as stock writes it, shown when their client asks, and followed by the scoreboard's objectives.
+///
+/// @derived net/minecraft/stats/ServerStatsCounter
+namespace mc_proto
+
+/// The kinds of statistic by their numbers.
+///
+/// @derived net/minecraft/stats/Stats
+priv const STAT_KINDS: str = "mined crafted used broken picked_up dropped killed killed_by custom"
+
+/// Those counted for themselves, by their numbers.
+///
+/// @derived net/minecraft/stats/Stats
+priv const OWN_STATS: str = "leave_game play_time total_world_time time_since_death time_since_rest sneak_time walk_one_cm crouch_one_cm sprint_one_cm walk_on_water_one_cm fall_one_cm climb_one_cm fly_one_cm walk_under_water_one_cm minecart_one_cm boat_one_cm pig_one_cm horse_one_cm aviate_one_cm swim_one_cm strider_one_cm jump drop damage_dealt damage_dealt_absorbed damage_dealt_resisted damage_taken damage_blocked_by_shield damage_absorbed damage_resisted deaths mob_kills animals_bred player_kills fish_caught talked_to_villager traded_with_villager eat_cake_slice fill_cauldron use_cauldron clean_armor clean_banner clean_shulker_box interact_with_brewingstand interact_with_beacon inspect_dropper inspect_hopper inspect_dispenser play_noteblock tune_noteblock pot_flower trigger_trapped_chest open_enderchest enchant_item play_record interact_with_furnace interact_with_crafting_table open_chest sleep_in_bed open_shulker_box open_barrel interact_with_blast_furnace interact_with_smoker interact_with_lectern interact_with_campfire interact_with_cartography_table interact_with_loom interact_with_stonecutter bell_ring raid_trigger raid_win interact_with_anvil interact_with_grindstone target_hit interact_with_smithing_table"
+
+/// A player's counts by kind and what is counted, both by full name: `minecraft:mined minecraft:stone`.
+pub struct Tallies {
+    pub counts: Map<str, i32> = Map.new()
+    /// Those the client has not been told of since they changed.
+    pub changed: Set<str> = Set.new()
+    /// Items whose names are yet to be looked up: the kind, the item and how many.
+    pub items: Vec<(str, i32, i32)> = []
+    /// What the scoreboard is yet to follow, by the name an objective has for it: added to it, or what it now is.
+    pub due: Vec<(str, bool, i32)> = []
+    /// What a player's health, food, air, armour, experience and level were when they were last scored.
+    pub scored: Vec<i32> = []
+    pub unsaved: bool = false
+    pub readable: bool = false
+}
+
+/// @derived net/minecraft/stats/StatsCounter.increment
+priv fn count_named(mut conn: ConnState, key: str, by: i32) {
+    let had: i32 = conn.tallies.counts.lookup(key) ?? 0
+    conn.tallies.counts.insert(key.clone(), std.num.min(had.to_i64() + by.to_i64(), 2147483647i64).to_i32())
+    let _ = conn.tallies.changed.insert(key.clone())
+    conn.tallies.due.push((criterion_name(key), true, by))
+    conn.tallies.unsaved = true
+}
+
+/// Counts one of the statistics counted for themselves.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.awardStat
+pub fn count(mut conn: ConnState, what: str, by: i32) { count_named(mut conn, "minecraft:custom minecraft:$what", by) }
+
+/// Counts something mined, made, used, broken, picked up, dropped or killed, by its full name.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.awardStat
+pub fn count_of(mut conn: ConnState, kind: str, what: str, by: i32) { count_named(mut conn, "minecraft:$kind $what", by) }
+
+/// The same for an item, whose name is looked up when the tick is over.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.awardStat
+pub fn count_item(mut conn: ConnState, kind: str, item: i32, by: i32) { conn.tallies.items.push((kind.clone(), item, by)) }
+
+/// @derived net/minecraft/server/level/ServerPlayer.awardStat
+priv fn name_items(mut conn: ConnState, books: BookStore) {
+    for (kind, item, by) in std.mem.take(mut conn.tallies.items).view_of() { count_of(mut conn, kind, books.pack.item_name(item), by) }
+}
+
+/// The name an objective follows a statistic by: `minecraft.mined:minecraft.stone`.
+///
+/// @derived net/minecraft/stats/Stat.buildName
+priv fn criterion_name(key: str) -> str { key.replace(":", ".").replace(" ", ":") }
+
+/// One more of what only the scoreboard counts: `deathCount` and its like.
+///
+/// @derived net/minecraft/world/scores/criteria/ObjectiveCriteria.DEATH_COUNT
+pub fn score_one(mut conn: ConnState, criterion: str) { conn.tallies.due.push((criterion.clone(), true, 1)) }
+
+/// Begins one again from 0.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.resetStat
+pub fn count_anew(mut conn: ConnState, what: str) {
+    let key: str = "minecraft:custom minecraft:$what"
+    conn.tallies.counts.insert(key.clone(), 0)
+    let _ = conn.tallies.changed.insert(key.clone())
+    conn.tallies.due.push((criterion_name(key), false, 0))
+    conn.tallies.unsaved = true
+}
+
+// ---- where a player went ------------------------------------------------------------
+
+/// What is round a player's body, which says what kind of going a move is.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.checkMovementStatistics
+@derive(Copy, Eq, Show)
+pub struct Surroundings {
+    pub swims: bool = false
+    pub eyes_under: bool = false
+    pub in_water: bool = false
+}
+
+/// @derived java/lang/Math.round
+priv fn cm(v: f64) -> i32 { ((v.to_f32() * 100.0f32).to_f64() + 0.5).floor().to_i64().to_i32() }
+
+/// Counts how far a move went, by how it was made, and what it cost in food.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.checkMovementStatistics
+pub fn count_move(mut conn: ConnState, climbs: bool, dx: f64, dy: f64, dz: f64) {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return }
+    let flat: i32 = cm(std.f64.sqrt(dx * dx + dz * dz))
+    let whole: i32 = cm(std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+    let at: Surroundings = conn.surroundings
+    let (what, far, cost): (str, i32, f32) = if at.swims { ("swim_one_cm", whole, 0.01f32) }
+        else if at.eyes_under { ("walk_under_water_one_cm", whole, 0.01f32) }
+        else if at.in_water { ("walk_on_water_one_cm", flat, 0.01f32) }
+        else if climbs { ("climb_one_cm", if dy > 0.0 { (dy * 100.0 + 0.5).floor().to_i64().to_i32() } else { 0 }, 0.0f32) }
+        else if conn.on_ground { if conn.sprinting { ("sprint_one_cm", flat, 0.1f32) } else if conn.sneaking { ("crouch_one_cm", flat, 0.0f32) } else { ("walk_one_cm", flat, 0.0f32) } }
+        else if conn.gliding { ("aviate_one_cm", whole, 0.0f32) }
+        else { ("fly_one_cm", if flat > 25 { flat } else { 0 }, 0.0f32) }
+    if far <= 0 { return }
+    count(mut conn, what, far)
+    if cost > 0.0f32 { add_exhaustion(mut conn, cost * far.to_f32() * 0.01f32) }
+}
+
+/// The statistics that go on by themselves.
+///
+/// @derived net/minecraft/world/entity/player/Player.tick
+priv fn count_time(mut conn: ConnState) {
+    count(mut conn, "play_time", 1)
+    count(mut conn, "total_world_time", 1)
+    if !conn.is_dead { count(mut conn, "time_since_death", 1) }
+    if conn.sneaking { count(mut conn, "sneak_time", 1) }
+    if !conn.sleeping { count(mut conn, "time_since_rest", 1) }
+}
+
+/// The time every player has played, and what the scoreboard makes of all that was counted since the last tick.
+///
+/// @derived net/minecraft/world/entity/player/Player.tick
+/// @derived net/minecraft/world/scores/Scoreboard.forAllObjectives
+pub fn step_statistics(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let told: Vec<ScorePacket> = []
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        slots[si].conn.surroundings = surroundings(host, slots[si].conn)
+        count_time(mut slots[si].conn)
+        name_items(mut slots[si].conn, host.books)
+        if host.scores.objectives.is_empty() {
+            slots[si].conn.tallies.due.clear()
+            continue
+        }
+        score_condition(mut slots[si].conn)
+        for (name, adds, n) in std.mem.take(mut slots[si].conn.tallies.due).view_of() { host.scores.follow(slots[si].conn.username, name, adds, n, mut told) }
+    }
+    for p in told.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+}
+
+/// What a player's condition scores, as often as it changes.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.updateScoreForCriteria
+priv fn score_condition(mut conn: ConnState) {
+    let armor: i32 = 0
+    for piece in conn.armor.view_of() { if !piece.is_empty() { armor += defence_given(piece).0 } }
+    let now: Vec<i32> = [std.f64.ceil(conn.health.to_f64()).to_i64().to_i32(), conn.food, conn.air, armor, conn.xp_total, conn.xp_level]
+    let names: [str; 6] = ["health", "food", "air", "armor", "xp", "level"]
+    let fresh: bool = conn.tallies.scored.is_empty()
+    for i in 0u64..now.len() { if fresh || conn.tallies.scored[i] != now[i] { conn.tallies.due.push((names[i].clone(), false, now[i])) } }
+    conn.tallies.scored = move now
+}
+
+// ---- telling and keeping ------------------------------------------------------------
+
+/// The numbers a packet names a statistic by; `.None` for what this game has not.
+///
+/// @derived net/minecraft/stats/Stat.STREAM_CODEC
+pub fn stat_number(key: str, books: BookStore) -> Option<(i32, i32)> {
+    let cut: u64 = key.find(" ") catch { NotFound => return .None }
+    let kind: Option<i32> = place_in(STAT_KINDS, plain_name(key[0u64..cut].clone()))
+    let .Some(k) = kind else { return .None }
+    let of: str = key[cut + 1u64..key.len()].clone()
+    let number: Option<i32> = match k {
+        0 => if mc_world.block_default_state(of) is .Some(state) { .Some(mc_world.state_block_idx(state).to_i64().to_i32()) } else { .None },
+        6 | 7 => if of == "minecraft:player" { .Some(ENTITY_TYPE_PLAYER) } else if mc_tick.parse_mob_kind(plain_name(of)) is .Some(mob) { .Some(mc_tick.mob_kind_entity_type(mob)) } else { .None },
+        8 => place_in(OWN_STATS, plain_name(of)),
+        _ => books.pack.item_named(of),
+    }
+    match number {
+        .Some(n) => .Some((k, n)),
+        .None => .None,
+    }
+}
+
+/// @derived net/minecraft/core/MappedRegistry.getId
+priv fn place_in(words: str, word: str) -> Option<i32> {
+    let list = words.split(" ")
+    for i in 0u64..list.len() { if list[i] == word { return .Some(i.to_i64().to_i32()) } }
+    .None
+}
+
+/// The statistics that changed since the client last asked.
+///
+/// @derived net/minecraft/stats/ServerStatsCounter.sendStats
+pub fn send_statistics(mut conn: ConnState, books: BookStore) {
+    let out = std.bytes.Bytes.with_capacity(16u64 + conn.tallies.changed.len() * 8u64)
+    let rows: Vec<(i32, i32, i32)> = []
+    for key in conn.tallies.changed.items_view() { if stat_number(key, books) is .Some((kind, of)) { rows.push((kind, of, conn.tallies.counts.lookup(key) ?? 0)) } }
+    write_varint(mut out, rows.len().to_i32())
+    for (kind, of, n) in rows.view_of() {
+        write_varint(mut out, kind)
+        write_varint(mut out, of)
+        write_varint(mut out, n)
+    }
+    conn.tallies.changed.clear()
+    send_packet(mut conn, S2C_AWARD_STATS, out.view_of())
+}
+
+/// `<world>/stats/<uuid>.json`, beside the player files in `dir`.
+///
+/// @derived net/minecraft/server/players/PlayerList.getPlayerStats
+priv fn statistics_path(dir: str, uuid: [u8]) -> str fails { NotFound } { advancements_path(dir, uuid)?.replace("advancements", "stats") }
+
+/// Reads what a player had counted before; a file that cannot be read is never written over. All of it is news to the client.
+///
+/// @derived net/minecraft/stats/ServerStatsCounter.parseLocal
+pub fn load_statistics(mut conn: ConnState, dir: str) needs { std.sys.Fs } {
+    let path: str = statistics_path(dir, conn.uuid.view_of()) catch { NotFound => return }
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) {
+        conn.tallies.readable = true
+        return
+    }
+    let raw = try std.sys.Fs.read(path)
+    let .Ok(bytes) = raw else { return }
+    conn.tallies.readable = conn.tallies.read(bytes.view_of())
+}
+
+/// False for a file that is not as the game writes it.
+///
+/// @derived net/minecraft/stats/ServerStatsCounter.parseLocal
+pub fn Tallies.read(mut t: Tallies, raw: [u8]) -> bool {
+    let parsed: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(raw), 0u64)
+    let .Some(.Compound { compound: file }) = parsed else { return false }
+    for kind in compound_at(file, "stats").entries.view_of() {
+        let .Compound { compound: rows } = kind.tag else { continue }
+        for row in rows.entries.view_of() {
+            let .Some(n) = pd_int(rows, row.name) else { continue }
+            let key: str = "${kind.name} ${row.name}"
+            t.counts.insert(key.clone(), n.to_i32())
+            let _ = t.changed.insert(move key)
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/stats/ServerStatsCounter.toJson
+pub fn Tallies.written(t: Tallies) -> str {
+    let out: str = "{\"stats\":{"
+    let any_kind = false
+    for kind in STAT_KINDS.split(" ").view_of() {
+        let lead: str = "minecraft:$kind "
+        let any = false
+        for key in t.counts.keys_view() {
+            if !key.starts_with(lead) { continue }
+            if !any { out.push(if any_kind { ",\"minecraft:$kind\":{" } else { "\"minecraft:$kind\":{" }) } else { out.push(",") }
+            out.push("${json_string(key[lead.len()..key.len()].clone())}:${t.counts.lookup(key) ?? 0}")
+            any = true
+            any_kind = true
+        }
+        if any { out.push("}") }
+    }
+    out.push("},\"DataVersion\":${DROP_IN_DATA_VERSION}}")
+    out
+}
+
+/// @derived net/minecraft/stats/ServerStatsCounter.save
+pub fn save_statistics(mut conn: ConnState, books: BookStore) needs { std.sys.Fs } {
+    name_items(mut conn, books)
+    if !conn.tallies.unsaved || !conn.tallies.readable || conn.playerdata_dir.is_empty() { return }
+    let path: str = statistics_path(conn.playerdata_dir, conn.uuid.view_of()) catch { NotFound => return }
+    let made: bool = try { std.sys.Fs.make_dir_all(std.path.parent(path)?)?; true } catch { std.sys.IoError { .. } => false, NotFound => false }
+    if !made { return }
+    let wrote = try std.sys.Fs.write_atomic(path, std.bytes.of_str(conn.tallies.written()).view_of())
+    if wrote is .Ok(_) { conn.tallies.unsaved = false }
+}
+
+// ---- what a click on a block counts as -------------------------------------------------
+
+/// The statistic of opening or using a block; "" for one that has none.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.useWithoutItem
+pub fn block_use_stat(name: str) -> str {
+    if name.ends_with("shulker_box") { return "open_shulker_box" }
+    if name.ends_with("anvil") { return "interact_with_anvil" }
+    match name {
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "beacon" | "loom" | "stonecutter" | "grindstone" | "cartography_table" | "smithing_table" | "lectern" => "interact_with_$name",
+        "brewing_stand" => "interact_with_brewingstand",
+        "dropper" | "hopper" | "dispenser" => "inspect_$name",
+        "chest" => "open_chest",
+        "trapped_chest" => "trigger_trapped_chest",
+        "ender_chest" => "open_enderchest",
+        "barrel" => "open_barrel",
+        _ => "",
+    }
+}

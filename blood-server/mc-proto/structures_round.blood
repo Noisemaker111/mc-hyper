@@ -1,0 +1,96 @@
+/// Which structures a player stands in. A chunk the game saved says so itself; ground this server grew is asked of the
+/// generator that laid it out.
+namespace mc_proto
+
+/// The pieces of structures over and under one chunk of one world, each with the name of its structure.
+///
+/// @derived net/minecraft/world/level/StructureManager
+pub struct NearPieces {
+    pub known: bool = false
+    pub dim: u8 = 0u8
+    pub cx: i32 = 0
+    pub cz: i32 = 0
+    pub pieces: Vec<(str, overworld.Box)> = []
+}
+
+/// The structures one of whose pieces a player is in. A player's chunk is looked up once, when they come into it.
+///
+/// @derived net/minecraft/world/level/StructureManager.getStructureWithPieceAt
+/// @derived net/minecraft/world/level/StructureManager.structureHasPieceAt
+pub fn structures_round(mut conn: ConnState, mut host: WorldHost) -> Vec<str> needs { std.sys.Fs } {
+    let (x, y, z): (i32, i32, i32) = (floor_f64_i32(conn.x), floor_f64_i32(conn.y), floor_f64_i32(conn.z))
+    let (cx, cz): (i32, i32) = (x >> 4, z >> 4)
+    let near = conn.near_pieces
+    if !near.known || near.dim != conn.dimension || near.cx != cx || near.cz != cz {
+        let pieces = pieces_over(mut host, conn.dimension, cx, cz)
+        conn.near_pieces = NearPieces { known: true, dim: conn.dimension, cx, cz, pieces: move pieces }
+    }
+    let names: Vec<str> = []
+    for (name, b) in conn.near_pieces.pieces.view_of() {
+        if x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 && z >= b.z0 && z <= b.z1 && !names.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+/// @derived net/minecraft/world/level/StructureManager.startsForStructure
+priv fn pieces_over(mut host: WorldHost, dim: u8, cx: i32, cz: i32) -> Vec<(str, overworld.Box)> needs { std.sys.Fs } {
+    if saved_structures(host, dim, cx, cz) is .Some(saved) { return saved_pieces(host, dim, saved) }
+    if dim == DIM_OVERWORLD && host.rules.flat { return [] }
+    let laid: Vec<(u64, overworld.Box)> = if dim == DIM_NETHER {
+        host.nether_gen.make_ready()
+        host.nether_gen.land.pieces_over(cx, cz)
+    } else if dim == DIM_END {
+        host.end_gen.make_ready()
+        host.end_gen.land.pieces_over(cx, cz)
+    } else {
+        Shared.with_mutex(host.ground.land) { mut eng => eng.land.pieces_over(cx, cz) }
+    }
+    let out: Vec<(str, overworld.Box)> = []
+    for (which, b) in laid.view_of() { out.push(("minecraft:${overworld.STRUCTURE_NAMES[which]}", b)) }
+    out
+}
+
+/// What a chunk was saved with of structures: those that begin in it, and the chunks those that reach it begin in.
+///
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.packStructureData
+priv fn saved_structures(host: WorldHost, dim: u8, cx: i32, cz: i32) -> Option<anvil.NbtCompound> needs { std.sys.Fs } {
+    let cp = mc_world.ChunkPos { x: cx, z: cz }
+    let nbt: Vec<u8> = if dim == DIM_NETHER && host.nether.chunk_index.lookup(cp) is .Some(i) {
+        host.nether.chunk_cache[i].base_nbt_bytes.clone()
+    } else if dim == DIM_END && host.the_end.chunk_index.lookup(cp) is .Some(i) {
+        host.the_end.chunk_cache[i].base_nbt_bytes.clone()
+    } else if dim == DIM_OVERWORLD && host.chunk_index.lookup(cp) is .Some(i) {
+        host.chunk_cache[i].base_nbt_bytes.clone()
+    } else {
+        read_saved_ground(host.world_dir, dim, cp)
+    }
+    if nbt.is_empty() { return .None }
+    let .Ok(root) = try anvil.decode_nbt(nbt.view_of()) else { return .None }
+    if root.value.get_view("structures") is .Some(.Compound { compound }) { .Some(compound.clone()) } else { .None }
+}
+
+/// The pieces of every structure a chunk says reaches it, each read from the chunk it begins in.
+///
+/// @derived net/minecraft/world/level/StructureManager.fillStartsForStructure
+/// @derived net/minecraft/world/level/levelgen/structure/StructureStart.loadStaticStart
+priv fn saved_pieces(host: WorldHost, dim: u8, here: anvil.NbtCompound) -> Vec<(str, overworld.Box)> needs { std.sys.Fs } {
+    let out: Vec<(str, overworld.Box)> = []
+    let .Some(.Compound { compound: reaching }) = here.get_view("References") else { return out }
+    for e in reaching.entries.view_of() {
+        let .LongArray { items } = e.tag else { continue }
+        for at in items.view_of() {
+            let (x, z): (i32, i32) = (((at << 32i64) >> 32i64).to_i32(), (at >> 32i64).to_i32())
+            let .Some(there) = saved_structures(host, dim, x, z) else { continue }
+            let .Some(.Compound { compound: starts }) = there.get_view("starts") else { continue }
+            let .Some(.Compound { compound: start }) = starts.get_view(e.name) else { continue }
+            let .Some(.List { list }) = start.get_view("Children") else { continue }
+            for piece in list.items.view_of() {
+                let .Compound { compound: p } = piece else { continue }
+                let .Some(.IntArray { items: b }) = p.get_view("BB") else { continue }
+                if b.len() != 6u64 { continue }
+                out.push((e.name.clone(), overworld.Box { x0: b[0u64], y0: b[1u64], z0: b[2u64], x1: b[3u64], y1: b[4u64], z1: b[5u64] }))
+            }
+        }
+    }
+    out
+}

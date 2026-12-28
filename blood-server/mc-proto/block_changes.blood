@@ -52,12 +52,14 @@ fn complete_block_break(
             pack_mined(mut slots, actor_idx, pos, old_state, mut host)
         } else {
             let wear_pts: i32 = mining_wear(tool)
+            if gm == 0 && wear_pts > 0 { used(mut slots[actor_idx].conn, tool) }
             if gm == 0 && wear_pts > 0 && block_hardness(host.books.pack.facts, old_state) > 0.0f32 {
                 let seed: i32 = slots[actor_idx].conn.entity_id * 31 + host.world_age.to_u64().to_u32().to_i32()
                 wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
             }
         }
         if gm == 0 && (!enforce_harvest || fits) {
+            count_of(mut slots[actor_idx].conn, "mined", mc_world.state_name(old_state), 1)
             add_exhaustion(mut slots[actor_idx].conn, 0.005f32)
             // Rolled whether or not it may fall, as stock does.
             let bare = block_loot(mut host, old_state, around, tool, 0.0f32, false)
@@ -84,6 +86,10 @@ fn complete_block_break(
 ///
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
 fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+    host.swap_dim(dim)
+    let cooked: Vec<(str, i32)> = if host.block_entities.get_index(pos) is .Some(at) { std.mem.take(mut host.block_entities.entries[at].cooked) } else { [] }
+    host.swap_dim(dim)
+    give_cooking_experience(mut host, dim, (pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5), cooked.view_of())
     let (rolled, be_drops) = if dim == DIM_NETHER {
         spill_block_entity(mut host.nether.block_entities, pos, mut host.loot)
     } else if dim == DIM_END {

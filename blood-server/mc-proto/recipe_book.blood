@@ -24,6 +24,8 @@ pub struct CraftRecipe {
     pub h: u64
     pub at: u64
     pub made: ItemStack
+    /// Its place in the book's `names`, here and below.
+    pub name: u64 = 0u64
 }
 
 @derive(Copy)
@@ -32,6 +34,8 @@ pub struct CookRecipe {
     pub from: u64
     pub made: ItemStack
     pub ticks: i32
+    pub experience: f32 = 0.0f32
+    pub name: u64 = 0u64
 }
 
 pub struct CutRecipe {
@@ -39,6 +43,7 @@ pub struct CutRecipe {
     pub made: ItemStack
     /// The key of what it makes, which a client sorts its buttons by.
     pub key: str
+    pub name: u64 = 0u64
 }
 
 /// Nothing is made when the recipe only trims armor.
@@ -47,6 +52,7 @@ pub struct SmithRecipe {
     pub base: u64
     pub addition: u64
     pub made: ItemStack
+    pub name: u64 = 0u64
 }
 
 pub struct RecipeBook {
@@ -127,6 +133,7 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
     let name: str = read_name(wire, mut p)?
     book.last = name.clone()
     book.names.push(name.clone())
+    let named: u64 = book.names.len() - 1u64
     let kind: i32 = read_count(wire, mut p)?
     if kind < 0 || kind > KIND_LAST {
         book.coded.push(name)
@@ -137,7 +144,7 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
         let base: u64 = book.read_choice(wire, mut p, mut books)?
         let addition: u64 = book.read_choice(wire, mut p, mut books)?
         let made: ItemStack = if kind == KIND_SMITHING { read_made(wire, mut p, mut books)? } else { ItemStack.empty() }
-        book.smiths.push(SmithRecipe { template, base, addition, made })
+        book.smiths.push(SmithRecipe { template, base, addition, made, name: named })
         return true
     }
     if kind > KIND_SHAPELESS && kind < KIND_SMELTING || kind == KIND_LAST {
@@ -151,18 +158,18 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
         let from: u64 = book.read_choice(wire, mut p, mut books)?
         let made: ItemStack = read_made(wire, mut p, mut books)?
         let key: str = if books.pack.at(made.item_id) is .Some(i) { books.pack.items[i].key.clone() } else { item_key(made.item_id, made.data) }
-        book.cuts.push(CutRecipe { from, made, key })
+        book.cuts.push(CutRecipe { from, made, key, name: named })
         return true
     }
     let _category: i32 = read_count(wire, mut p)?
     if kind >= KIND_SMELTING {
         let from: u64 = book.read_choice(wire, mut p, mut books)?
         let made: ItemStack = read_made(wire, mut p, mut books)?
-        // The experience, four bytes.
-        p += 4u64
+        let (experience, after) = read_f32_be(wire, p)?
+        p = after
         let ticks: i32 = read_count(wire, mut p)?
         // `COOK_*` count on from smelting as the registry does.
-        book.cooks.push(CookRecipe { kind: (kind - KIND_SMELTING + 1).to_i64().to_u64().to_u8(), from, made, ticks })
+        book.cooks.push(CookRecipe { kind: (kind - KIND_SMELTING + 1).to_i64().to_u64().to_u8(), from, made, ticks, experience, name: named })
         return true
     }
     let w: u64 = if kind == KIND_SHAPED { read_count(wire, mut p)?.to_i64().to_u64() } else { 0u64 }
@@ -171,7 +178,7 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
     for _i in 0u64..(if w == 0u64 { h } else { w * h }) { let _cell: u64 = book.read_choice(wire, mut p, mut books)? }
     let made: ItemStack = read_made(wire, mut p, mut books)?
     if kind == KIND_SHAPED { p += 1u64 }
-    book.crafts.push(CraftRecipe { w, h, at, made })
+    book.crafts.push(CraftRecipe { w, h, at, made, name: named })
     true
 }
 
@@ -308,7 +315,7 @@ priv fn RecipeBook.assign(book: RecipeBook, r: CraftRecipe, items: [i32], next: 
 /// What a `dim` x `dim` grid makes.
 ///
 /// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
-pub fn RecipeBook.crafted(book: RecipeBook, grid: [ItemStack], dim: u64) -> Option<ItemStack> {
+pub fn RecipeBook.crafted(book: RecipeBook, grid: [ItemStack], dim: u64) -> Option<(str, ItemStack)> {
     if grid.len() < dim * dim { return .None }
     let (top, left, bottom, right): (u64, u64, u64, u64) = (dim, dim, 0u64, 0u64)
     let items = Vec.with_capacity<i32>(9u64)
@@ -328,7 +335,7 @@ pub fn RecipeBook.crafted(book: RecipeBook, grid: [ItemStack], dim: u64) -> Opti
     let h: u64 = bottom - top + 1u64
     for r in book.crafts.view_of() {
         let makes: bool = if r.w == 0u64 { r.h == items.len() && book.assign(r, items.view_of(), 0u64, 0u64) } else { r.w == w && r.h == h && (book.fits(r, grid, dim, top, left, false) || book.fits(r, grid, dim, top, left, true)) }
-        if makes { return .Some(r.made) }
+        if makes { return .Some((book.names[r.name].clone(), r.made)) }
     }
     .None
 }
@@ -348,6 +355,35 @@ pub fn RecipeBook.cuts_of(book: RecipeBook, item_id: i32) -> Vec<ItemStack> {
     let out: Vec<ItemStack> = []
     for r in book.cuts.view_of() { if book.accepts(r.from, item_id) { out.push(r.made) } }
     out
+}
+
+/// The recipe behind button `pick` of a stonecutter with `item_id` in it; "" for none.
+///
+/// @derived net/minecraft/world/inventory/StonecutterMenu.setupResultSlot
+pub fn RecipeBook.cut_name(book: RecipeBook, item_id: i32, pick: i32) -> str {
+    let left: i32 = pick
+    for r in book.cuts.view_of() {
+        if !book.accepts(r.from, item_id) { continue }
+        if left == 0 { return book.names[r.name].clone() }
+        left -= 1
+    }
+    ""
+}
+
+/// The experience one of a cooking recipe is worth.
+///
+/// @derived net/minecraft/world/item/crafting/AbstractCookingRecipe.getExperience
+pub fn RecipeBook.cook_experience(book: RecipeBook, name: str) -> f32 {
+    for r in book.cooks.view_of() { if book.names[r.name] == name { return r.experience } }
+    0.0f32
+}
+
+/// The recipe a smithing table with these in it works by, one that trims too; "" for none.
+///
+/// @derived net/minecraft/world/inventory/SmithingMenu.createResult
+pub fn RecipeBook.smith_name(book: RecipeBook, template: i32, base: i32, addition: i32) -> str {
+    for r in book.smiths.view_of() { if book.accepts(r.template, template) && book.accepts(r.base, base) && book.accepts(r.addition, addition) { return book.names[r.name].clone() } }
+    ""
 }
 
 /// What a smithing table makes `base` into.

@@ -12,7 +12,7 @@ pub const RCON_TYPE_EXECCOMMAND: i32 = 2
 pub const RCON_TYPE_AUTH_RESPONSE: i32 = 2
 pub const RCON_TYPE_AUTH: i32 = 3
 pub const RCON_MAX_PACKET_LEN: i32 = 4110
-pub const RCON_MAX_FRAGMENT: u64 = 4000u64
+pub const RCON_MAX_FRAGMENT: u64 = 4096u64
 
 pub struct RconPacket {
     pub request_id: i32
@@ -51,33 +51,42 @@ priv fn read_i32_le(buf: [u8], off: u64) -> i32 {
     (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
 }
 
-/// Encodes one Source/Minecraft RCON frame into `out`, splitting payloads >4,000 bytes
-/// cleanly into multiple `RCON_TYPE_RESPONSE` fragments when needed.
+/// Where the piece of `bytes` that starts at `off` ends: the game cuts an answer every `RCON_MAX_FRAGMENT` characters as
+/// Java counts them, never inside one.
+///
+/// @derived net/minecraft/server/rcon/thread/RconClient.sendCmdResponse
+priv fn rcon_piece_end(bytes: [u8], off: u64) -> u64 {
+    let units: u64 = 0u64
+    let at: u64 = off
+    while at < bytes.len() {
+        let lead: u8 = bytes[at]
+        if lead < 0x80u8 || lead >= 0xc0u8 {
+            let wide: u64 = if lead >= 0xf0u8 { 2u64 } else { 1u64 }
+            if units + wide > RCON_MAX_FRAGMENT { break }
+            units += wide
+        }
+        at += 1u64
+    }
+    at
+}
+
+/// Encodes one Source/Minecraft RCON frame into `out`, a long payload as several of the same kind.
+///
+/// @derived net/minecraft/server/rcon/thread/RconClient.sendCmdResponse
 pub fn encode_rcon_packet(mut out: std.bytes.Bytes, request_id: i32, pkt_type: i32, payload: str) {
     let bytes = std.bytes.of_str(payload)
     let total: u64 = bytes.len()
-    if total <= RCON_MAX_FRAGMENT {
-        let frame_len: u32 = (10u64 + total).to_u32()
-        out.push_u32_le(frame_len)
-        out.push_u32_le(request_id.to_u32())
-        out.push_u32_le(pkt_type.to_u32())
-        out.push_bytes(bytes.view_of())
-        out.push_byte(0u8)
-        out.push_byte(0u8)
-        return
-    }
     let off: u64 = 0u64
-    while off < total {
-        let end: u64 = if off + RCON_MAX_FRAGMENT < total { off + RCON_MAX_FRAGMENT } else { total }
-        let chunk_len: u64 = end - off
-        let frame_len: u32 = (10u64 + chunk_len).to_u32()
-        out.push_u32_le(frame_len)
+    loop {
+        let end: u64 = rcon_piece_end(bytes.view_of(), off)
+        out.push_u32_le((10u64 + end - off).to_u32())
         out.push_u32_le(request_id.to_u32())
         out.push_u32_le(pkt_type.to_u32())
         out.push_bytes(bytes.view_of()[off..end])
         out.push_byte(0u8)
         out.push_byte(0u8)
         off = end
+        if off >= total { break }
     }
 }
 

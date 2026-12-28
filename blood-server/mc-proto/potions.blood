@@ -5,7 +5,6 @@ namespace mc_proto
 
 priv const ENTITY_TYPE_THROWN_POTION: i32 = 82
 /// A drink takes this long.
-priv const DRINK_TICKS: i32 = 32
 priv const ENTITY_EVENT_USED_ITEM: u8 = 9u8
 
 /// @derived net/minecraft/world/item/ThrowablePotionItem.use
@@ -44,6 +43,7 @@ pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         item_id: held.item_id,
     })
     let splashes: bool = name == "splash_potion"
+    used(mut slots[actor_idx].conn, held)
     sound_at_player(mut slots, actor_idx, "entity.${name}.throw", if splashes { SOURCE_PLAYERS } else { SOURCE_NEUTRAL }, 0.5f32, 0.4f32 / (note_roll(mut host) * 0.4f32 + 0.8f32))
     if slots[actor_idx].conn.game_mode != 1 {
         slots[actor_idx].conn.hotbar[at].count -= 1
@@ -179,28 +179,38 @@ pub fn start_consume(mut conn: ConnState) -> bool {
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
     let item: i32 = conn.hotbar[at].item_id
     let name: str = item_name_1211(item)
-    let food: bool = food_nutrition(item) is .Some(_) && (conn.food < 20 || item == ITEM_GOLDEN_APPLE)
+    let food: bool = food_nutrition(item) is .Some(_) && (conn.food < 20 || can_always_eat(item))
     if name != "potion" && name != "milk_bucket" && !food { return false }
     conn.draw_ticks = 0
     true
+}
+
+/// How long what is being consumed has to be held.
+///
+/// @derived net/minecraft/world/item/ItemStack.getUseDuration
+priv fn drink_ticks(conn: ConnState) -> i32 {
+    let at: u64 = conn.held_slot.to_u64()
+    let held: ItemStack = if conn.using_offhand { conn.offhand } else if at < conn.hotbar.len() { conn.hotbar[at] } else { ItemStack.empty() }
+    let ticks: i32 = use_ticks(held.item_id)
+    if held.is_empty() || ticks <= 0 || ticks > 200 { 32 } else { ticks }
 }
 
 /// Finishes what has been held long enough: a potion's effects, or for milk their end, and the
 /// empty vessel back; food fills the hunger bar.
 ///
 /// @derived net/minecraft/world/item/PotionItem.finishUsingItem
-pub fn step_drinking(mut slots: Vec<SessionSlot>, host: WorldHost) {
+pub fn step_drinking(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for si in 0u64..slots.len() {
-        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.draw_ticks < DRINK_TICKS || slots[si].conn.blocking { continue }
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.draw_ticks < drink_ticks(slots[si].conn) || slots[si].conn.blocking { continue }
         let other: bool = slots[si].conn.using_offhand
         if other { cross_hands(mut slots[si].conn) }
-        finish_drink(mut slots, si, host)
+        finish_drink(mut slots, si, mut host)
         if other { settle_hands(mut slots[si].conn, host.books) }
     }
 }
 
 /// @derived net/minecraft/world/item/PotionItem.finishUsingItem
-priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
+priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
     let at: u64 = slots[si].conn.held_slot.to_u64()
     if at >= slots[si].conn.hotbar.len() { return }
     let held: ItemStack = slots[si].conn.hotbar[at]
@@ -211,7 +221,7 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
     let done = encode_entity_event(slots[si].conn.entity_id, ENTITY_EVENT_USED_ITEM)
     send_packet(mut slots[si].conn, S2C_ENTITY_EVENT, done.view_of())
     if food {
-        let _ = handle_player_eat_food(mut slots, si, host.books)
+        let _ = handle_player_eat_food(mut slots, si, host.books, mut host.dice)
         return
     }
     if name == "milk_bucket" {
@@ -221,6 +231,8 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
             apply_effect(mut slots, si, e)
         }
     }
+    used(mut slots[si].conn, held)
+    did(mut slots[si].conn, Feat { trigger: "consume_item", item: held_item(held, host.books) })
     if slots[si].conn.game_mode == 1 { return }
     let empty: str = if name == "milk_bucket" { "minecraft:bucket" } else { "minecraft:glass_bottle" }
     if parse_item_name_1211(empty) is .Some(id) {

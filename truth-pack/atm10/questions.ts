@@ -22,8 +22,8 @@ export const recordedList = () => readList(gunzipSync(readFileSync(join(RECORDED
 /** One cell of the stage: its commands, in the order of a batch. `read` answers are what is compared. */
 type At = { x: number; z: number };
 type Question = { thing: string; arrange: (a: At) => string[]; read: (a: At) => string[] };
-/** `ticks`: how long the game is given between arranging a batch and reading it. */
-export type Family = { name: string; wait: number; batch: number; dimension?: boolean; questions: Question[] };
+/** `wait`: seconds between arranging a batch and reading it. `ticks`: the game is held still and run exactly so far. */
+export type Family = { name: string; wait: number; batch: number; dimension?: boolean; ticks?: number; questions: Question[] };
 
 const Y = 100;
 const at = (a: At, dy = 0, dx = 0, dz = 0) => `${a.x + dx} ${Y + dy} ${a.z + dz}`;
@@ -102,7 +102,7 @@ export function families(list: Thing[]): Family[] {
     { name: "crafting", wait: 1, batch: 64, questions: crafts },
     { name: "cooking", wait: 12, batch: 256, questions: cooks },
     { name: "recipes", wait: 0, batch: 256, questions: recipes },
-    { name: "machines", wait: 5, batch: 64, questions: machines },
+    { name: "machines", wait: 5, ticks: 60, batch: 64, questions: machines },
     { name: "dimensions", wait: 5, batch: 1, dimension: true, questions: dimensions },
     { name: "commands", wait: 0, batch: 64, questions: commands },
   ] as Family[]).filter((f) => !ONLY || ONLY.includes(f.name));
@@ -136,7 +136,9 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
       stage = batch.map((q) => q.thing);
       const side = Math.ceil(Math.sqrt(family.batch));
       const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
+      if (family.ticks) await of("tick freeze");
       for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await of(line);
+      if (family.ticks) await of(`tick step ${family.ticks}`);
       await Bun.sleep(family.wait * 1000);
       for (const [i, q] of batch.entries()) {
         const answers: string[] = [];
@@ -144,6 +146,7 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
         said(q.thing, answers), n++;
       }
       if (!family.dimension) for (const line of clear) await of(line);
+      if (family.ticks) await of("tick unfreeze");
       if (at_ && at_ % 20 === 0) log(`${family.name}: ${n} of ${questions.length}`);
     }
     log(`${family.name}: ${n} asked in ${((performance.now() - from) / 1000).toFixed(0)} s`);

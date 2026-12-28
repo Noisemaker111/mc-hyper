@@ -13,6 +13,8 @@ pub struct Criterion {
     pub trigger: str
     /// Whether it asks anything beyond that the trigger went off.
     pub asks: bool
+    /// Whether it asks which structure the player is in, which is looked up only for those that do.
+    pub asks_structure: bool
     /// The items of a criterion that only asks for one of these to come to hand.
     pub any_of: Vec<i32>
 }
@@ -157,7 +159,7 @@ priv fn read_advancement(data: LootData, id: str, raw: [u8], mut books: BookStor
         let trigger: str = plain_name(one.value.field("trigger")?.as_str()?)
         let want = one.value.opt_field("conditions")?
         let any_of: Vec<i32> = if trigger == "inventory_changed" && want is .Some(w) { plain_items(data, w)? } else { [] }
-        criteria.push(Criterion { name: one.key_str()?, trigger, asks: want.is_some(), any_of: move any_of })
+        criteria.push(Criterion { name: one.key_str()?, trigger, asks: want.is_some(), asks_structure: if want is .Some(w) { lossy(w.raw()?).contains("\"structures\"") } else { false }, any_of: move any_of })
     }
     let needs: Vec<Vec<str>> = []
     if c.opt_field("requirements")? is .Some(groups) {
@@ -290,14 +292,16 @@ priv fn progress_at(mut conn: ConnState, id: str) -> u64 {
 /// Judges what every player did or came to hold since the last tick, and tells their clients how far they are.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.doTick
-pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
     if !host.know_advancements() { return }
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
         note_carried(mut slots[si].conn, host.books)
         did(mut slots[si].conn, Feat { trigger: "tick" })
         if (host.world_age + si.to_i64()) % PLACE_EVERY == 0i64 { did(mut slots[si].conn, Feat { trigger: "location" }) }
-        let player: Option<Seen> = .None
+        // Seen once a tick, and only if anything is asked; the same for the structures round them.
+        let player: Vec<Seen> = []
+        let placed: bool = false
         let earned: bool = false
         // What is finished can unlock recipes, which is a feat of its own.
         while slots[si].conn.feats.len() > 0u64 {
@@ -312,10 +316,14 @@ pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                     open.push((ai, ci))
                 }
                 if open.is_empty() { continue }
-                if player.is_none() { player = .Some(see_player(slots[si].conn, mut host)) }
-                let .Some(me) = player else { continue }
+                if player.is_empty() { player.push(see_player(slots[si].conn, mut host)) }
+                let asked: bool = for (ai, ci) in open.view_of() { if host.advancements.all[ai].criteria[ci].asks_structure { break true } } else { false }
+                if asked && !placed {
+                    placed = true
+                    player[0u64].spot.structures = structures_round(mut slots[si].conn, mut host)
+                }
                 for (ai, ci) in open.view_of() {
-                    if criterion_met(host.advancements, mut host.loot, ai, ci, feat, me, mut host.dice) && award(mut slots, si, mut host, ai, ci) { earned = true }
+                    if criterion_met(host.advancements, mut host.loot, ai, ci, feat, player[0u64], mut host.dice) && award(mut slots, si, mut host, ai, ci) { earned = true }
                 }
             }
         }

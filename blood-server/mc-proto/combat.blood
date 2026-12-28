@@ -5,23 +5,14 @@ namespace mc_proto
 pub const NIGHT_HOSTILE_SPAWN_INTERVAL: u64 = 20u64 // once per second during night
 pub const MAX_HOSTILE_MOBS: u64 = 70u64
 
-/// Vanilla 1.21.1 food nutrition `(food_points, saturation_gain)` for edible items.
+/// The food points and saturation eating an item gives.
+///
+/// @derived net/minecraft/world/food/FoodData.eat
 pub fn food_nutrition(item_id: i32) -> Option<(i32, f32)> {
-    match item_id {
-        800 => .Some((4, 2.4f32)), // apple
-        855 => .Some((5, 6.0f32)), // bread
-        881 => .Some((3, 1.8f32)), // raw porkchop
-        882 => .Some((8, 12.8f32)), // cooked porkchop
-        884 => .Some((4, 9.6f32)), // golden apple
-        988 => .Some((3, 1.8f32)), // raw beef
-        989 => .Some((8, 12.8f32)), // cooked beef (steak)
-        990 => .Some((2, 1.2f32)), // raw chicken
-        991 => .Some((6, 7.2f32)), // cooked chicken
-        992 => .Some((4, 0.8f32)), // rotten flesh
-        1131 => .Some((2, 1.2f32)), // raw mutton
-        1132 => .Some((6, 9.6f32)), // cooked mutton
-        _ => .None,
-    }
+    let points: str = item_default(item_id, "food.nutrition")
+    if points.is_empty() { return .None }
+    let full: f64 = std.num.parse_f64(item_default(item_id, "food.saturation")) catch { std.Malformed { .. } => 0.0 }
+    .Some(((std.num.parse_f64(points) catch { std.Malformed { .. } => 0.0 }).to_i32(), full.to_f32()))
 }
 
 priv fn fast_sqrt_combat(x: f64) -> f64 {
@@ -154,6 +145,19 @@ pub fn take_damage(
     if next_hp < 0.0f32 {
         next_hp = 0.0f32
     }
+    let lately: i32 = if slots[target_idx].conn.lived - slots[target_idx].conn.hurt_at <= KILL_CREDIT_TICKS { slots[target_idx].conn.hurt_by } else { 0 }
+    if attacker_eid != 0 {
+        slots[target_idx].conn.hurt_by = attacker_eid
+        slots[target_idx].conn.hurt_at = slots[target_idx].conn.lived
+    }
+    let resisted: i32 = std.num.min(effect_level(slots[target_idx].conn, EFFECT_RESISTANCE), 5)
+    if resisted > 0 && source_type_id != DAMAGE_TYPE_GENERIC_KILL && source_type_id != DAMAGE_TYPE_STARVE && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD {
+        count(mut slots[target_idx].conn, "damage_resisted", tenths(armor_absorb(slots[target_idx].conn, damage, source_type_id) * resisted.to_f32() / 5.0f32))
+    }
+    if taken > 0.0f32 && taken < 3.4028235e37f32 { count(mut slots[target_idx].conn, "damage_taken", tenths(taken)) }
+    if next_hp <= 0.0f32 && saved_by_totem(mut slots, target_idx, source_type_id) { next_hp = 1.0f32 }
+    let killer: i32 = if next_hp > 0.0f32 { 0 } else if attacker_eid != 0 { attacker_eid } else { lately }
+    slots[target_idx].conn.suffered.push(Suffered { source: source_type_id, by: attacker_eid, dealt: damage, taken, killer })
     slots[target_idx].conn.health = next_hp
     if taken > 0.0f32 { add_exhaustion(mut slots[target_idx].conn, damage_exhaustion(source_type_id)) }
 
@@ -180,10 +184,38 @@ pub fn take_damage(
     if next_hp <= 0.0f32 {
         slots[target_idx].conn.is_dead = true
         slots[target_idx].conn.in_combat = false
+        count_death(mut slots, target_idx, killer)
         tell_death(mut slots, target_idx, source_type_id, attacker_eid, death_reason)
         return true
     }
     false
+}
+
+/// Tenths of a heart's half, as damage is counted.
+///
+/// @derived java/lang/Math.round
+priv fn tenths(v: f32) -> i32 { std.num.min((v * 10.0f32 + 0.5f32).to_f64().floor(), 2147483647.0).to_i64().to_i32() }
+
+/// A player's death in the counts of both: theirs, and those of who killed them.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.die
+/// @derived net/minecraft/server/level/ServerPlayer.awardKillScore
+priv fn count_death(mut slots: Vec<SessionSlot>, si: u64, killer: i32) {
+    score_one(mut slots[si].conn, "deathCount")
+    if killer != 0 {
+        let by: Option<u64> = slot_of(slots, killer)
+        let striker: str = slots[si].conn.striker.clone()
+        if by is .Some(_) { count_of(mut slots[si].conn, "killed_by", "minecraft:player", 1) } else if striker != "" { count_of(mut slots[si].conn, "killed_by", "minecraft:$striker", 1) }
+        if by is .Some(at) && at != si {
+            count(mut slots[at].conn, "player_kills", 1)
+            score_one(mut slots[at].conn, "totalKillCount")
+            score_one(mut slots[at].conn, "playerKillCount")
+        }
+    }
+    slots[si].conn.hurt_by = 0
+    count(mut slots[si].conn, "deaths", 1)
+    count_anew(mut slots[si].conn, "time_since_death")
+    count_anew(mut slots[si].conn, "time_since_rest")
 }
 
 /// Peaceful keeps no monsters.
@@ -377,6 +409,9 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         mob_falls(mut slots, target_eid)
         if killer is .Some(who) {
             let victim = see_mob(mut host, mi)
+            count(mut slots[who].conn, "mob_kills", 1)
+            count_of(mut slots[who].conn, "killed", "minecraft:$name", 1)
+            score_one(mut slots[who].conn, "totalKillCount")
             did(mut slots[who].conn, Feat { trigger: "player_killed_entity", who: [("entity", [move victim])], blow: move blow })
         }
 
@@ -391,7 +426,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
 }
 
 /// Handles eating held food (`UseItemC2S 0x39`), restoring hunger & saturation and syncing `SetHealthS2C`.
-pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books: BookStore) -> bool {
+pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books: BookStore, mut world: JavaRandom) -> bool {
     if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
         return false
     }
@@ -406,8 +441,7 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     let .Some((add_food, add_sat)) = food_nutrition(item_id) else {
         return false
     }
-    let is_gapple: bool = item_id == ITEM_GOLDEN_APPLE
-    if !is_gapple && slots[actor_idx].conn.food >= 20 {
+    if !can_always_eat(item_id) && slots[actor_idx].conn.food >= 20 {
         return false
     }
 
@@ -416,19 +450,21 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     let next_sat: f32 = slots[actor_idx].conn.saturation + add_sat
     let max_sat: f32 = next_food.to_f32()
     if next_sat > max_sat { next_sat = max_sat }
+    count_item(mut slots[actor_idx].conn, "used", item_id, 1)
     did(mut slots[actor_idx].conn, Feat { trigger: "consume_item", item: Held { item: ItemStack { item_id, count: 1 } } })
     slots[actor_idx].conn.food = next_food
     slots[actor_idx].conn.saturation = next_sat
 
-    if is_gapple {
-        let next_hp: f32 = slots[actor_idx].conn.health + 4.0f32
-        slots[actor_idx].conn.health = if next_hp > 20.0f32 { 20.0f32 } else { next_hp }
-    }
+    let effects = eat_effects(item_id, mut slots[actor_idx].conn.personal)
+    for e in effects.view_of() { apply_effect(mut slots, actor_idx, e) }
 
     if slots[actor_idx].conn.game_mode == 0 {
         slots[actor_idx].conn.hotbar[hs].count -= 1
+        let left: i32 = eating_leaves(item_id)
         if slots[actor_idx].conn.hotbar[hs].count <= 0 {
-            slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+            slots[actor_idx].conn.hotbar[hs] = if left == ITEM_AIR { ItemStack.empty() } else { ItemStack { item_id: left, count: 1 } }
+        } else if left != ITEM_AIR {
+            let _ = hotbar_add_item(mut slots[actor_idx].conn.hotbar, left, 1)
         }
         sync_hotbar_slot(mut slots[actor_idx].conn, hs, books)
     }
@@ -441,8 +477,13 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
     let (ex, ey, ez): (f64, f64, f64) = (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z)
     let edim: u8 = slots[actor_idx].conn.dimension
-    play_sound(mut slots, edim, sound_id("entity.generic.eat"), SOURCE_NEUTRAL, ex, ey, ez, 0.5f32, 1.0f32)
-    play_sound(mut slots, edim, sound_id("entity.player.burp"), SOURCE_PLAYERS, ex, ey, ez, 0.5f32, 1.0f32)
+    // Player.eat plays the burp before LivingEntity.eat plays the item's own sound.
+    let burp: f32 = next_float(mut world) * 0.1f32 + 0.9f32
+    let high: f32 = next_float(mut world)
+    let pitch: f32 = 1.0f32 + (high - next_float(mut world)) * 0.4f32
+    let sound: str = if item_name_1211(item_id) == "honey_bottle" { "item.honey_bottle.drink" } else { "entity.generic.eat" }
+    play_sound(mut slots, edim, sound_id("entity.player.burp"), SOURCE_PLAYERS, ex, ey, ez, 0.5f32, burp)
+    play_sound(mut slots, edim, sound_id(sound), SOURCE_NEUTRAL, ex, ey, ez, 1.0f32, pitch)
     true
 }
 
@@ -560,7 +601,7 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 /// @derived net/minecraft/world/entity/Mob.doHurtTarget
 priv fn mob_strikes(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, mi: u64, damage: f32, kind: i32) {
     let mv = host.mobs.mobs.view_of()
-    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, kind != DAMAGE_TYPE_ARROW, host.books) { return }
+    if shield_stops(mut slots, si, mv.x[mi], mv.z[mi], damage, kind != DAMAGE_TYPE_ARROW, kind, mv.id[mi], host.books) { return }
     let name: str = mc_tick.mob_kind_name(mv.kind[mi])
     let how: str = if kind == DAMAGE_TYPE_ARROW { "was shot by" } else { "was slain by" }
     slots[si].conn.striker = name.clone()

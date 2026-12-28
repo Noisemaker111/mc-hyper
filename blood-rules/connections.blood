@@ -1,0 +1,195 @@
+/// State ids and face facts are independent. A server may have modded neighbours
+/// whose connection facts come from their own code, outside the vanilla registry.
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+namespace mc_rules
+
+@derive(Copy)
+pub struct Neighbors {
+    pub states: [u16; 6]
+    pub links: [u64; 6]
+}
+
+fn Neighbors.has(n: Neighbors, dir: u64, bit: u64) -> bool { (n.links[dir] >> bit) & 1u64 == 1u64 }
+
+fn kind_of(state: u16) -> u64 {
+    if state >= 26684u16 { return 0u64 }
+    (shape_facts_1211(state) >> FACT_KIND) & 15u64
+}
+
+fn shape_prop(state: u16, key: str) -> str { state_get_prop_1211(state, key) ?? "" }
+fn shape_with(state: u16, key: str, value: str) -> u16 { state_with_prop_1211(state, key, value) }
+fn with_flag(state: u16, key: str, on: bool) -> u16 { shape_with(state, key, if on { "true" } else { "false" }) }
+
+/// @derived net/minecraft/world/level/block/FenceBlock.connectsTo
+pub const FACT_FENCE_WOOD: u64 = 6
+/// @derived net/minecraft/world/level/block/FenceBlock.connectsTo
+pub const FACT_FENCE_NETHER: u64 = 10
+/// @derived net/minecraft/world/level/block/IronBarsBlock.attachsTo
+pub const FACT_PANE: u64 = 14
+/// @derived net/minecraft/world/level/block/WallBlock.connectsTo
+pub const FACT_WALL: u64 = 18
+/// @derived net/minecraft/world/level/block/WallBlock.isCovered
+pub const FACT_COVERS_POST: u64 = 28
+/// @derived net/minecraft/world/level/block/WallBlock.isCovered
+pub const FACT_COVERS_SIDE: u64 = 29
+/// @derived net/minecraft/tags/BlockTags.WALLS
+pub const FACT_WALL_TAG: u64 = 34
+/// @derived net/minecraft/tags/BlockTags.WALL_POST_OVERRIDE
+pub const FACT_POST_OVERRIDE: u64 = 35
+/// @derived net/minecraft/world/level/block/Block
+pub const FACT_KIND: u64 = 38
+/// @derived net/minecraft/world/level/block/FenceBlock
+pub const KIND_FENCE_WOOD: u64 = 1
+/// @derived net/minecraft/world/level/block/FenceBlock
+pub const KIND_FENCE_NETHER: u64 = 2
+/// @derived net/minecraft/world/level/block/IronBarsBlock
+pub const KIND_PANE: u64 = 3
+/// @derived net/minecraft/world/level/block/WallBlock
+pub const KIND_WALL: u64 = 4
+/// @derived net/minecraft/world/level/block/StairBlock
+pub const KIND_STAIR: u64 = 5
+/// @derived net/minecraft/world/level/block/FenceGateBlock
+pub const KIND_GATE: u64 = 9
+
+/// Directions in stock's order: down, up, north, south, west, east. `NO_SIDE` recomputes all.
+///
+/// @derived net/minecraft/core/Direction
+const DOWN: u64 = 0
+/// @derived net/minecraft/core/Direction
+const UP: u64 = 1
+/// @derived net/minecraft/core/Direction
+const NORTH: u64 = 2
+/// @derived net/minecraft/core/Direction
+const SOUTH: u64 = 3
+/// @derived net/minecraft/core/Direction
+const WEST: u64 = 4
+/// @derived net/minecraft/core/Direction
+const EAST: u64 = 5
+/// @derived net/minecraft/core/Direction
+const NO_SIDE: u64 = 6
+
+/// @derived net/minecraft/core/Direction.getSerializedName
+priv fn side_name(dir: u64) -> str {
+    if dir == NORTH { "north" } else if dir == SOUTH { "south" } else if dir == WEST { "west" } else { "east" }
+}
+
+/// @derived net/minecraft/core/Direction.getSerializedName
+priv fn side_of(name: str) -> u64 {
+    if name == "north" { NORTH } else if name == "south" { SOUTH } else if name == "west" { WEST } else { EAST }
+}
+
+/// @derived net/minecraft/core/Direction.getOpposite
+priv fn opposite(dir: u64) -> u64 { if dir % 2u64 == 0u64 { dir + 1u64 } else { dir - 1u64 } }
+
+/// @derived net/minecraft/core/Direction.getClockWise
+priv fn clockwise(dir: u64) -> u64 {
+    if dir == NORTH { EAST } else if dir == EAST { SOUTH } else if dir == SOUTH { WEST } else { NORTH }
+}
+
+/// @derived net/minecraft/core/Direction.getCounterClockWise
+priv fn counter_clockwise(dir: u64) -> u64 { opposite(clockwise(dir)) }
+
+/// @derived net/minecraft/core/Direction.getAxis
+priv fn same_axis(a: u64, b: u64) -> bool { a / 2u64 == b / 2u64 }
+
+/// Fences, panes and bars: one flag per side, set by what that neighbour accepts.
+///
+/// @derived net/minecraft/world/level/block/FenceBlock.updateShape
+priv fn cross_shape(around: Neighbors, state: u16, group: u64, from: u64) -> u16 {
+    let out: u16 = state
+    for dir in NORTH..(EAST + 1u64) {
+        if from == NO_SIDE || from == dir {
+            out = with_flag(out, side_name(dir), around.has(dir, group + dir - NORTH))
+        }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/WallBlock.updateShape
+priv fn wall_shape(around: Neighbors, state: u16, from: u64) -> u16 {
+    if from == DOWN { return state }
+    let out: u16 = state
+    let tall: [bool; 4] = [false, false, false, false]
+    let linked: [bool; 4] = [false, false, false, false]
+    for i in 0u64..4u64 {
+        let dir: u64 = NORTH + i
+        linked[i] = if from == NO_SIDE || from == dir {
+            around.has(dir, FACT_WALL + i)
+        } else {
+            shape_prop(state, side_name(dir)) != "none"
+        }
+        tall[i] = linked[i] && around.has(UP, FACT_COVERS_SIDE + i)
+        out = shape_with(out, side_name(dir), if !linked[i] { "none" } else if tall[i] { "tall" } else { "low" })
+    }
+    with_flag(out, "up", wall_post(around, linked, tall))
+}
+
+/// @derived net/minecraft/world/level/block/WallBlock.shouldRaisePost
+priv fn wall_post(around: Neighbors, linked: [bool; 4], tall: [bool; 4]) -> bool {
+    let above = around.states[UP]
+    if kind_of(above) == KIND_WALL && shape_prop(above, "up") == "true" { return true }
+    let n: bool = !linked[0u64]
+    let s: bool = !linked[1u64]
+    let w: bool = !linked[2u64]
+    let e: bool = !linked[3u64]
+    if (n && s && w && e) || n != s || w != e { return true }
+    if (tall[0u64] && tall[1u64]) || (tall[2u64] && tall[3u64]) { return false }
+    around.has(UP, FACT_POST_OVERRIDE) || around.has(UP, FACT_COVERS_POST)
+}
+
+/// @derived net/minecraft/world/level/block/StairBlock.canTakeShape
+priv fn can_take_shape(around: Neighbors, state: u16, side: u64) -> bool {
+    let other: u16 = around.states[side]
+    kind_of(other) != KIND_STAIR || shape_prop(other, "facing") != shape_prop(state, "facing") || shape_prop(other, "half") != shape_prop(state, "half")
+}
+
+/// @derived net/minecraft/world/level/block/StairBlock.getStairsShape
+priv fn stair_shape(around: Neighbors, state: u16) -> str {
+    let facing: u64 = side_of(shape_prop(state, "facing"))
+    let half: str = shape_prop(state, "half")
+    let front: u16 = around.states[facing]
+    if kind_of(front) == KIND_STAIR && shape_prop(front, "half") == half {
+        let turn: u64 = side_of(shape_prop(front, "facing"))
+        if !same_axis(turn, facing) && can_take_shape(around, state, opposite(turn)) {
+            return if turn == counter_clockwise(facing) { "outer_left" } else { "outer_right" }
+        }
+    }
+    let back: u16 = around.states[opposite(facing)]
+    if kind_of(back) == KIND_STAIR && shape_prop(back, "half") == half {
+        let turn: u64 = side_of(shape_prop(back, "facing"))
+        if !same_axis(turn, facing) && can_take_shape(around, state, turn) {
+            return if turn == counter_clockwise(facing) { "inner_left" } else { "inner_right" }
+        }
+    }
+    "straight"
+}
+
+/// @derived net/minecraft/world/level/block/FenceGateBlock.updateShape
+priv fn gate_shape(around: Neighbors, state: u16, from: u64) -> u16 {
+    let across: u64 = clockwise(side_of(shape_prop(state, "facing")))
+    if from != NO_SIDE && (from < NORTH || !same_axis(across, from)) { return state }
+    let side: u64 = if from == NO_SIDE { across } else { from }
+    let walled: bool = around.has(side, FACT_WALL_TAG)
+        || around.has(opposite(side), FACT_WALL_TAG)
+    with_flag(state, "in_wall", walled)
+}
+
+/// The same operation after placement, a neighbour change, or a piston movement.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+pub fn connected(state: u16, around: Neighbors, from: u64) -> u16 {
+    let kind = kind_of(state)
+    if kind == KIND_WALL { return wall_shape(around, state, from) }
+    if kind == KIND_GATE { return gate_shape(around, state, from) }
+    if from == DOWN || from == UP { return state }
+    if kind == KIND_STAIR { return shape_with(state, "shape", stair_shape(around, state)) }
+    if kind != KIND_FENCE_WOOD && kind != KIND_FENCE_NETHER && kind != KIND_PANE { return state }
+    let group = if kind == KIND_FENCE_WOOD { FACT_FENCE_WOOD } else if kind == KIND_FENCE_NETHER { FACT_FENCE_NETHER } else { FACT_PANE }
+    cross_shape(around, state, group, from)
+}
+
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+pub fn connected_1211(state: u16, states: [u16; 6], from: u64 = NO_SIDE) -> u16 {
+    let links: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0u64..6u64 { links[i] = shape_facts_1211(states[i]) }
+    connected(state, Neighbors { states, links }, from)
+}

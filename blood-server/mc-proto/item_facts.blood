@@ -1,0 +1,133 @@
+/// What an item is: what it starts with, how it is used and what it is worn as.
+///
+/// @derived net/minecraft/world/item/Item
+namespace mc_proto
+
+/// One thing an item starts with, by its flat name (`food.nutrition`); empty when it has none.
+///
+/// @derived net/minecraft/world/item/Item.components
+pub fn item_default(item_id: i32, key: str) -> str {
+    if item_id < 0 || item_id.to_i64().to_u64() >= ITEM_DEFAULTS_1211.len() { return "" }
+    for word in ITEM_DEFAULTS_1211[item_id.to_i64().to_u64()].split(" ") {
+        if word.len() > key.len() && word.starts_with(key.clone()) && word[key.len()..key.len() + 1u64] == "=" { return word[key.len() + 1u64..word.len()].clone() }
+    }
+    ""
+}
+
+priv fn default_number(item_id: i32, key: str) -> Option<f64> {
+    let text: str = item_default(item_id, key)
+    if text.is_empty() { return .None }
+    .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 })
+}
+
+/// What holding the use button on an item does.
+///
+/// @derived net/minecraft/world/item/Item.getUseAnimation
+pub fn use_animation(item_id: i32) -> str {
+    match item_name_1211(item_id) {
+        "potion" | "splash_potion" | "lingering_potion" | "milk_bucket" | "honey_bottle" | "ominous_bottle" => "drink",
+        "bow" => "bow",
+        "trident" => "spear",
+        "shield" => "block",
+        "crossbow" => "crossbow",
+        "spyglass" => "spyglass",
+        "goat_horn" => "toot_horn",
+        "brush" => "brush",
+        _ => if default_number(item_id, "food.nutrition") is .Some(_) { "eat" } else { "none" },
+    }
+}
+
+/// How many ticks one use of an item lasts; 0 for what is not held.
+///
+/// @derived net/minecraft/world/item/Item.getUseDuration
+pub fn use_ticks(item_id: i32) -> i32 { held_ticks(item_id, 0) }
+
+/// @derived net/minecraft/world/item/CrossbowItem.getChargeDuration
+pub fn charge_ticks(quick: i32) -> i32 { std.num.max(1, 25 - 5 * quick) }
+
+/// @derived net/minecraft/world/item/CrossbowItem.getUseDuration
+pub fn held_ticks(item_id: i32, quick: i32) -> i32 {
+    match item_name_1211(item_id) {
+        "potion" | "splash_potion" | "lingering_potion" | "milk_bucket" | "ominous_bottle" => 32,
+        "honey_bottle" => 40,
+        "bow" | "trident" | "shield" => 72000,
+        "spyglass" => 1200,
+        "goat_horn" => 140,
+        "brush" => 200,
+        "crossbow" => charge_ticks(quick) + 3,
+        _ => if default_number(item_id, "food.nutrition") is .Some(_) { (20.0f32 * (default_number(item_id, "food.eat_seconds") ?? 1.6).to_f32()).to_i32() } else { 0 },
+    }
+}
+
+/// Where a thing is worn: `head`, `chest`, `legs`, `feet`, `body` or `offhand`; empty for what is not.
+///
+/// @derived net/minecraft/world/item/Equipable.getEquipmentSlot
+pub fn equipment_slot_name(item_id: i32) -> str {
+    let name: str = item_name_1211(item_id)
+    if name == "shield" { return "offhand" }
+    if name == "wolf_armor" || name.ends_with("_horse_armor") { return "body" }
+    if name.ends_with("_helmet") { return "head" }
+    if name.ends_with("_chestplate") || name == "elytra" { return "chest" }
+    if name.ends_with("_leggings") { return "legs" }
+    if name.ends_with("_boots") { return "feet" }
+    ""
+}
+
+/// The clink of putting a thing on, by what it is made of.
+///
+/// @derived net/minecraft/world/item/ArmorMaterials
+pub fn equip_sound_name(item_id: i32) -> str {
+    let name: str = item_name_1211(item_id)
+    let made: str = if name == "elytra" { "elytra" }
+        else if name == "wolf_armor" { "wolf" }
+        else if name.starts_with("leather_") { "leather" }
+        else if name.starts_with("chainmail_") { "chain" }
+        else if name.starts_with("iron_") { "iron" }
+        else if name.starts_with("golden_") { "gold" }
+        else if name.starts_with("diamond_") { "diamond" }
+        else if name.starts_with("netherite_") { "netherite" }
+        else if name.starts_with("turtle_") { "turtle" }
+        else { "generic" }
+    "item.armor.equip_$made"
+}
+
+/// What eating an item does beyond filling: whether the full may eat it, what it may leave behind them and what is
+/// left in the hand.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.addEatEffect
+pub fn can_always_eat(item_id: i32) -> bool { item_default(item_id, "food.can_always_eat") == "1" }
+
+/// The effects eating `item_id` brings, each rolled by its own chance.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.addEatEffect
+pub fn eat_effects(item_id: i32, mut dice: JavaRandom) -> Vec<ActiveEffect> {
+    let out: Vec<ActiveEffect> = []
+    for i in 0u64..8u64 {
+        let id: str = item_default(item_id, "food.effects.$i.effect.id")
+        if id.is_empty() { break }
+        let chance: f32 = (default_number(item_id, "food.effects.$i.probability") ?? 1.0).to_f32()
+        if next_float(mut dice) >= chance { continue }
+        let .Some(effect) = effect_by_name("minecraft:$id") else { continue }
+        let amplifier: i32 = (default_number(item_id, "food.effects.$i.effect.amplifier") ?? 0.0).to_i32()
+        let ticks: i32 = (default_number(item_id, "food.effects.$i.effect.duration") ?? 0.0).to_i32()
+        out.push(ActiveEffect { id: effect, amplifier, ticks })
+    }
+    out
+}
+
+/// What is left in the hand once the last of a food is gone; air for nothing.
+///
+/// @derived net/minecraft/world/entity/player/Player.eat
+pub fn eating_leaves(item_id: i32) -> i32 { item_id_1211(item_default(item_id, "food.using_converts_to.id")) ?? ITEM_AIR }
+
+/// Whether `item_id` is the tool `state` drops for by its own rules: a sword or shears only for cobweb, a
+/// digging tool for what it digs faster and can take.
+///
+/// @derived net/minecraft/world/item/Item.isCorrectToolForDrops
+pub fn correct_tool_for(state: u32, item_id: i32) -> bool {
+    let name: str = item_name_1211(item_id)
+    if name == "shears" { return mc_world.state_name(state) == "minecraft:cobweb" }
+    if name.ends_with("_sword") { return mc_world.state_name(state) == "minecraft:cobweb" }
+    let (speed, able) = vanilla_digs(state, item_id)
+    able && speed > 1.0f32
+}

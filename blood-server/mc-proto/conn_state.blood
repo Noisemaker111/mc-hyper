@@ -40,6 +40,7 @@ pub enum ClientAction {
     SwapHands,
     ReleaseUseItem,
     PerformRespawn,
+    AskStatistics,
     StopSleeping,
     UpdateSign { pkt: SignUpdatePacket },
     RenameItem { name: str },
@@ -236,6 +237,8 @@ pub struct ConnState {
     pub xp_untold: bool = false
     /// What the last blow was worth.
     pub last_hurt: f32 = 0.0f32
+    /// The player's own random stream, separate from the world's sound pitches.
+    pub personal: JavaRandom = JavaRandom.new(0)
     /// Ticks played, and the health, effect swirls and attributes this player was last told of.
     pub lived: i64 = 0i64
     /// When a level last rang, and how loud the one still to be heard is.
@@ -310,6 +313,8 @@ pub struct ConnState {
     pub respawn_dim: u8
     /// What the player just did, for `step_advancements` to judge, and what they held when it last looked.
     pub feats: Vec<Feat> = []
+    /// The pieces of structures round the chunk they were last looked up for.
+    pub near_pieces: NearPieces = NearPieces {}
     pub seen_items: Vec<ItemStack> = []
     /// Their advancements, whether those have changed since the file was written, and whether the
     /// file could be read at all.
@@ -319,6 +324,16 @@ pub struct ConnState {
     pub advancements_told: AdvancementsTold = AdvancementsTold {}
     pub unlocked: UnlockedRecipes = UnlockedRecipes {}
     pub progress_unsaved: bool = false
+    /// What they have done, counted, and what is told of it once the tick is over.
+    pub tallies: Tallies = Tallies {}
+    pub surroundings: Surroundings = Surroundings {}
+    pub journeys: Journeys = Journeys {}
+    pub suffered: Vec<Suffered> = []
+    /// Who last hurt them, and the tick of their life it was in.
+    pub hurt_by: i32 = 0
+    pub hurt_at: i64 = 0i64
+    /// The server changed what a hand holds where the books were not at hand to tell it.
+    pub hands_untold: bool = false
     pub progress_readable: bool = false
     pub xp_total: i32
     pub xp_level: i32
@@ -391,6 +406,7 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
     ConnState {
         id,
         entity_id,
+        personal: JavaRandom.from_long((id ^ (entity_id.to_u32().to_u64() << 32u64)).to_i64()),
         phase: ConnPhase.Handshaking,
         protocol_version: PROTOCOL_1_21_1,
         compression_threshold: -1,
