@@ -1,0 +1,61 @@
+/// What a kind does every tick besides its goals: a horse grazes and a hen lays.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.canEatGrass
+priv fn is_grazer(name: str) -> bool { name == "horse" || name == "donkey" || name == "mule" || name == "skeleton_horse" || name == "zombie_horse" }
+
+/// A horse's tail takes its turn at the dice ahead of its goals.
+///
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.aiStep
+fn swishes(mut host: WorldHost, mi: u64) {
+    if !is_grazer(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { return }
+    let dice = mob_dice(host, mi)
+    let _ = java_next_int(mut dice, 200)
+    keep_dice(mut host, mi, dice)
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.aiStep
+/// @derived net/minecraft/world/entity/animal/Chicken.aiStep
+fn habits(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    if is_grazer(mc_tick.mob_kind_name(kind)) { grazes_on(mut host, mut m, mi) }
+    if kind != mc_tick.MOB_KIND_CHICKEN || host.mobs.mobs.view_of().age[mi] < 0 { return }
+    let left: i32 = host.mobs.mobs.view_of().egg_in[mi]
+    let next: i32 = if left > 1 { left - 1 } else {
+        if left == 1 { m.laid = true }
+        let dice = mob_dice(host, mi)
+        let drawn: i32 = java_next_int(mut dice, 6000) + 6000
+        keep_dice(mut host, mi, dice)
+        drawn
+    }
+    let hen = host.mobs.mobs.view_of_mut()
+    hen.egg_in[mi] = next
+}
+
+priv fn grazes_on(mut host: WorldHost, mut m: Mind, mi: u64) {
+    let dice = mob_dice(host, mi)
+    if java_next_int(mut dice, 900) == 0 {
+        let top: f32 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+        let well = host.mobs.mobs.view_of_mut()
+        well.health[mi] = std.num.min(well.health[mi] + 1.0f32, top)
+    }
+    if m.grazing == 0 && java_next_int(mut dice, 300) == 0 {
+        let mv = host.mobs.mobs.view_of()
+        let under = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]) - 1, z: floor_f64_i32(mv.z[mi]) }
+        let ground: u32 = walk_block(host, under.x, under.y, under.z)
+        if ground == mc_world.GRASS_BLOCK_STATE || ground + 1u32 == mc_world.GRASS_BLOCK_STATE { head_down(mut host, mut m, mi, true) }
+    }
+    keep_dice(mut host, mi, dice)
+    if m.grazing == 0 { return }
+    m.grazing += 1
+    if m.grazing > 51 { head_down(mut host, mut m, mi, false) }
+}
+
+priv fn head_down(mut host: WorldHost, mut m: Mind, mi: u64, down: bool) {
+    m.grazing = if down { 1 } else { 0 }
+    m.relook = true
+    flag(mut host, mi, "EatingHaystack", down)
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
+    host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+}
