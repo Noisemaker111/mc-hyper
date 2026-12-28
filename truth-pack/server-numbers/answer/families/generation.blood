@@ -43,11 +43,7 @@ fn Asking.answer_feature(mut a: Asking, mut host: WorldHost, jar: str, mut out: 
     let side: i32 = made_int(a.said("side")).to_i32()
     let y: i32 = made_int(a.said("y")).to_i32()
     made_ground(mut host)
-    if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
-    if name.starts_with("fossil") && host.groves[0u64].templates.is_empty() {
-        let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
-        if opened is .Some(archive) { host.groves[0u64].learn(archive) }
-    }
+    if name.starts_with("fossil") { made_learn(mut host, jar) }
     if by != 0 { a.move_scene(mut host, by) }
     host.dice = JavaRandom.from_long(made_int(a.said("seed")))
     let did = place_feature(mut host, name, mc_world.BlockPos { x: ASKED_X + side, y: ASKED_Y + by + y, z: ASKED_Z + side })
@@ -126,7 +122,11 @@ fn Asking.answer_decoration(mut a: Asking, mut out: std.bytes.Bytes, thing: str)
     let of: u64 = if home == 1 { overworld.NETHER_BIOMES.len() } else if home == 2 { overworld.END_BIOMES.len() } else { overworld.BIOME_NAMES.len() }
     let found: Option<u64> = for k in 0u64..of { if (if home == 1 { overworld.NETHER_BIOMES[k] } else if home == 2 { overworld.END_BIOMES[k] } else { overworld.BIOME_NAMES[k] }) == named { break .Some(k) } } else { .None }
     let .Some(b) = found else {
-        out.push_byte(63u8)
+        let own: Vec<str> = []
+        for i in 0u64..overworld.UNMAPPED_FEATURES.len() / 3u64 {
+            if overworld.UNMAPPED_FEATURES[i * 3u64] == biome && overworld.UNMAPPED_FEATURES[i * 3u64 + 1u64] == step_name { own.push(overworld.UNMAPPED_FEATURES[i * 3u64 + 2u64].clone()) }
+        }
+        out.push_str(if own.is_empty() { "?" } else { std.text.join(own, ",") })
         return
     }
     if step == 11u64 {
@@ -140,7 +140,7 @@ fn Asking.answer_decoration(mut a: Asking, mut out: std.bytes.Bytes, thing: str)
         let at: u64 = b * overworld.FEATURE_WORDS + (f >> 6u32)
         let word: u64 = if home == 1 { overworld.NETHER_BIOME_FEATURES[at] } else if home == 2 { overworld.END_BIOME_FEATURES[at] } else { overworld.BIOME_FEATURES[at] }
         if (word >> (f & 63u64).to_u32()) & 1u64 == 0u64 { continue }
-let name: str = if home == 1 { overworld.NETHER_FEATURE_NAMES[f] } else if home == 2 { overworld.END_FEATURE_NAMES[f] } else { overworld.FEATURE_NAMES[f] }
+        let name: str = if home == 1 { overworld.NETHER_FEATURE_NAMES[f] } else if home == 2 { overworld.END_FEATURE_NAMES[f] } else { overworld.FEATURE_NAMES[f] }
         if !first { out.push_byte(44u8) }
         first = false
         out.push_str("${name}#${f - from}")
@@ -237,6 +237,146 @@ fn Asking.answer_dimension(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
     out.push_byte(63u8)
 }
 
+/// The game's templates, taught to the patch once.
+priv fn made_learn(mut host: WorldHost, jar: str) needs { std.sys.Fs } {
+    if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
+    if !host.groves[0u64].templates.is_empty() { return }
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
+    if opened is .Some(archive) { host.groves[0u64].learn(archive) }
+}
+
+/// `String.hashCode` in 64 bits, in hex, as `AskWorldgen.sum`.
+priv fn made_sum(text: str) -> str {
+    let h: u64 = 0u64
+    for c in text.chars() {
+        if c < 65536u32 { h = made_times(h, c) } else {
+            h = made_times(h, 0xd800u32 + ((c - 65536u32) >> 10u32))
+            h = made_times(h, 0xdc00u32 + ((c - 65536u32) & 1023u32))
+        }
+    }
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let begun = false
+    for i in 0u32..16u32 {
+        let d: u64 = (h >> (60u32 - i * 4u32)) & 15u64
+        if d == 0u64 && !begun && i < 15u32 { continue }
+        begun = true
+        out.push_byte(digits[d])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+@overflow(wrap)
+priv fn made_times(h: u64, c: u32) -> u64 { h * 31u64 + c.to_u64() }
+
+/// A template: its size, how many of each block, all of them in order, what they hold, and who is in it.
+fn Asking.answer_piece(mut a: Asking, mut host: WorldHost, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
+    made_learn(mut host, jar)
+    let turned = a.said("turned")
+    let mirrored = a.said("mirrored")
+    let turn: worldgen.StructureRotation = if turned == "clockwise_90" { .Cw90 } else { .None }
+    let flip: worldgen.StructureMirror = if mirrored == "front_back" { .FrontBack } else { .None }
+    let .Some(piece) = host.groves[0u64].stood(name, made_int(a.said("palette")).to_u64(), turn, flip) else {
+        out.push_byte(63u8)
+        return
+    }
+    out.push_str("size=${piece.size.0},${piece.size.1},${piece.size.2} blocks=")
+    let states: Vec<u16> = []
+    let order: Vec<(i64, u64)> = []
+    for i in 0u64..piece.blocks.len() {
+        let ((x, y, z), state) = piece.blocks[i]
+        states.push(state)
+        order.push((((y + 512).to_i64() << 40) | ((z + 512).to_i64() << 20) | (x + 512).to_i64(), i))
+    }
+    states.sort()
+    let i: u64 = 0u64
+    while i < states.len() {
+        let n: u64 = 1u64
+        while i + n < states.len() && states[i + n] == states[i] { n += 1u64 }
+        out.push_str("${if i == 0u64 { "" } else { "," }}${states[i]}*$n")
+        i += n
+    }
+    order.sort()
+    let all: Vec<str> = []
+    for k in 0u64..order.len() {
+        // Of two at one place the later counts.
+        if k + 1u64 < order.len() && order[k + 1u64].0 == order[k].0 { continue }
+        let ((x, y, z), state) = piece.blocks[order[k].1]
+        all.push("$x,$y,$z,$state")
+    }
+    out.push_str(" all=${made_sum(std.text.join(all, "+"))}")
+    if turned == "none" && mirrored == "none" && !piece.holds.is_empty() {
+        let kept: Map<str, str> = Map.new<str, str>()
+        for i in 0u64..piece.holds.len() {
+            let (x, y, z) = piece.holds[i].0
+            let .Ok(tag) = try anvil.decode_nbt(piece.holds[i].1.view_of()) else { continue }
+            asked_flat("$x,$y,$z", tag.value, mut kept)
+        }
+        let line = std.bytes.Bytes.new()
+        asked_say(kept, mut line)
+        if !kept.is_empty() { out.push_str(" kept=${kept.len()},${made_sum(line.to_str() catch { std.Malformed { .. } => "" })}") }
+    }
+    if piece.mobs > 0u64 { out.push_str(" creatures=${piece.mobs}") }
+}
+
+/// A piece of a pool as `AskWorldgen.part` says it.
+priv fn made_part(part: u64) -> str {
+    let k: u64 = part * 5u64
+    let own: u64 = overworld.PARTS[k + 2u64].to_i64().to_u64()
+    match overworld.PARTS[k] {
+        1 => "single:${overworld.PART_TEMPLATES[own]}",
+        2 => "legacy:${overworld.PART_TEMPLATES[own]}",
+        3 => {
+            let of: Vec<str> = []
+            for i in own..own + overworld.PARTS[k + 3u64].to_i64().to_u64() { of.push(made_part(overworld.PART_LISTS[i].to_i64().to_u64())) }
+            "list:${std.text.join(of, "&")}"
+        },
+        4 => "feature:${overworld.PART_FEATURES[own]}",
+        _ => "empty",
+    }
+}
+
+fn Asking.answer_pool(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    let .Some(pool) = overworld.pool_named(name) else {
+        out.push_byte(63u8)
+        return
+    }
+    let asked = a.said("asked")
+    let dice = worldgen.LegacyRandomSource.from_seed(made_int(a.said("seed")))
+    let all: Vec<str> = []
+    if asked == "what" {
+        let row: u64 = pool * 4u64
+        let size: i32 = 0
+        let first: u64 = overworld.POOLS[row + 1u64].to_i64().to_u64()
+        for i in first..first + overworld.POOLS[row + 2u64].to_i64().to_u64() { size += overworld.POOL_ENTRIES[i * 2u64 + 1u64] }
+        out.push_str("size=$size highest=${overworld.POOLS[row + 3u64]} else=${overworld.POOL_NAMES[overworld.POOLS[row].to_i64().to_u64()]}")
+        return
+    } else if asked == "shuffled" {
+        for part in overworld.pool_shuffled(pool, mut dice).view_of() { all.push(made_part(part)) }
+    } else {
+        for _ in 0i64..made_int(a.said("times")) { all.push(made_part(overworld.pool_pick(pool, mut dice))) }
+    }
+    made_row(all, mut out)
+}
+
+/// What a list of steps makes of 48 blocks of one kind.
+fn Asking.answer_weathering(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, name: str) {
+    if a.place != "land" {
+        lay_chunks(mut host, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z })
+        a.place = "land"
+    }
+    let state: u16 = made_int(a.said("block")).to_u16()
+    let blocks: Vec<((i32, i32, i32), u16)> = []
+    for n in 0i32..48 { blocks.push(((ASKED_X + n % 8, ASKED_Y + n / 16, ASKED_Z + n / 8 % 2 * 8 - 4), state)) }
+    let .Some(left) = host.groves[0u64].wear_down(name, blocks.view_of(), (ASKED_X, ASKED_Y, ASKED_Z)) else {
+        out.push_byte(63u8)
+        return
+    }
+    let all: Vec<str> = []
+    for ((x, y, z), now, filled) in left.view_of() { all.push("${x - ASKED_X},${y - ASKED_Y},${z - ASKED_Z},$now${if filled { "!" } else { "" }}") }
+    made_row(all, mut out)
+}
+
 fn Asking.route_generation(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if thing.starts_with("feature/") {
         a.answer_feature(mut host, jar, mut out, thing[8u64..thing.len()].clone())
@@ -248,6 +388,18 @@ fn Asking.route_generation(mut a: Asking, mut host: WorldHost, mut slots: Vec<Se
     }
     if thing.starts_with("biome-decoration/") {
         a.answer_decoration(mut out, thing[17u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-piece/") {
+        a.answer_piece(mut host, jar, mut out, thing[16u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-pool/") {
+        a.answer_pool(mut out, thing[15u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure-weathering/") {
+        a.answer_weathering(mut host, mut out, thing[21u64..thing.len()].clone())
         return true
     }
     if thing.starts_with("structure-set/") {

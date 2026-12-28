@@ -151,8 +151,9 @@ pub fn Land.places(mut l: Land, name: str, world: u64, biome: str, x: i32, z: i3
     let b: u64 = (if world == NETHER { place_of(NETHER_BIOMES, biome) } else if world == END { place_of(END_BIOMES, biome) } else { place_of(BIOME_NAMES, biome) }) ?? 0u64
     l.world = world
     let at: u64 = if own is .Some(i) { l.feature_at(i) } else if place_of(PLACED_NAMES, name) is .Some(i) { PLACED_AT[i] } else { 0u64 }
-    // One that no biome has is not this biome's either.
-    l.feature = own ?? (for f in 0u64..64u64 { if (l.wanted_by(b, 0u64) >> f.to_u32()) & 1u64 == 0u64 { break f } } else { 0u64 })
+    // One that no map's biome has is not this biome's either, but for those of a biome that is on no map.
+    let alone: bool = for i in 0u64..UNMAPPED_FEATURES.len() / 3u64 { if UNMAPPED_FEATURES[i * 3u64 + 2u64] == name && biome == "minecraft:${UNMAPPED_FEATURES[i * 3u64]}" { break true } } else { false }
+    l.feature = own ?? (for f in 0u64..64u64 { if (l.wanted_by(b, 0u64) >> f.to_u32()) & 1u64 == (if alone { 1u64 } else { 0u64 }) { break f } } else { 0u64 })
     for p in 0u64..l.protos.len() {
         l.protos[p].field.x = l.protos[p].cx * 4 - 1
         l.protos[p].field.z = l.protos[p].cz * 4 - 1

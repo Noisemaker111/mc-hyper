@@ -280,6 +280,14 @@ final class AskWorldgen {
 
     static String box(BoundingBox b) { return b.minX() + "," + b.minY() + "," + b.minZ() + "," + b.maxX() + "," + b.maxY() + "," + b.maxZ(); }
     static String plain(Object o) { return o.toString().replaceAll("minecraft:", "").replaceAll("@[0-9a-f]{5,8}\\b", "").replace(' ', '_'); }
+    /** A piece of a pool by its kind and what it is made from. */
+    static String part(net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement e) {
+        if (e instanceof net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement) return "empty";
+        if (e instanceof net.minecraft.world.level.levelgen.structure.pools.FeaturePoolElement) return "feature:" + name((Holder<?>) Vanilla.get(net.minecraft.world.level.levelgen.structure.pools.FeaturePoolElement.class, e, "feature"));
+        if (e instanceof net.minecraft.world.level.levelgen.structure.pools.ListPoolElement) { var in = (List<?>) Vanilla.get(net.minecraft.world.level.levelgen.structure.pools.ListPoolElement.class, e, "elements"); return "list:" + in.stream().map(c -> part((net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement) c)).collect(Collectors.joining("&")); }
+        var of = (com.mojang.datafixers.util.Either<?, ?>) Vanilla.get(net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement.class, e, "template");
+        return (e instanceof net.minecraft.world.level.levelgen.structure.pools.LegacySinglePoolElement ? "legacy:" : "single:") + ((ResourceLocation) of.left().get()).getPath();
+    }
     static void structures() throws Exception {
         var made = level.getStructureManager();
         for (var h : all(Registries.STRUCTURE_SET)) for (long seed : SEEDS) for (var of : PLACES) each("structure-set/" + name(h), () -> {
@@ -301,7 +309,7 @@ final class AskWorldgen {
                 boolean[] did = { false };
                 each("structure/" + name(h), () -> {
                     var start = h.value().generate(Vanilla.registries, w.gen, w.gen.getBiomeSource(), w.dice, made, seed, new ChunkPos(at[0], at[1]), 0, w.tall, b -> true);
-                    String said = !start.isValid() ? "none" : start.getPieces().stream().map(p -> plain(BuiltInRegistries.STRUCTURE_PIECE.getKey(p.getType())) + ":" + box(p.getBoundingBox()) + ":" + p.getGenDepth() + ":" + p.getOrientation() + ":" + p.getRotation() + (p instanceof TemplateStructurePiece t ? ":" + plain(Vanilla.get(TemplateStructurePiece.class, t, "templateName")) + ":" + p.getMirror() : p instanceof PoolElementStructurePiece q ? ":" + plain(q.getElement()) : "")).collect(Collectors.joining("+")).toLowerCase(Locale.ROOT);
+                    String said = !start.isValid() ? "none" : start.getPieces().stream().map(p -> plain(BuiltInRegistries.STRUCTURE_PIECE.getKey(p.getType())) + ":" + box(p.getBoundingBox()) + ":" + p.getGenDepth() + ":" + p.getOrientation() + ":" + p.getRotation() + (p instanceof TemplateStructurePiece t ? ":" + plain(Vanilla.get(TemplateStructurePiece.class, t, "templateName")) + ":" + p.getMirror() : p instanceof PoolElementStructurePiece q ? ":" + part(q.getElement()) : "")).collect(Collectors.joining("+")).toLowerCase(Locale.ROOT);
                     did[0] = start.isValid();
                     ask("structure", name(h), "world=" + seed + " in=" + of.location().getPath() + " chunk=" + at[0] + "," + at[1], said);
                 });
@@ -312,7 +320,7 @@ final class AskWorldgen {
         for (var h : all(Registries.TEMPLATE_POOL)) {
             var p = h.value();
             ask("structure-pool", name(h), "asked=what", "size=" + p.size() + " highest=" + p.getMaxSize(made) + " else=" + name(p.getFallback()));
-            for (int n = 0; n < 3; n++) { long seed = Scene.seed(n); if (p.size() == 0) continue; ask("structure-pool", name(h), "asked=shuffled seed=" + seed, row(p.getShuffledTemplates(RandomSource.create(seed)).stream().map(AskWorldgen::plain).toList())); var dice = RandomSource.create(seed); ask("structure-pool", name(h), "asked=picks seed=" + seed + " times=20", row(IntStream.range(0, 20).mapToObj(i -> plain(p.getRandomTemplate(dice))).toList())); }
+            for (int n = 0; n < 3; n++) { long seed = Scene.seed(n); if (p.size() == 0) continue; ask("structure-pool", name(h), "asked=shuffled seed=" + seed, row(p.getShuffledTemplates(RandomSource.create(seed)).stream().map(AskWorldgen::part).toList())); var dice = RandomSource.create(seed); ask("structure-pool", name(h), "asked=picks seed=" + seed + " times=20", row(IntStream.range(0, 20).mapToObj(i -> part(p.getRandomTemplate(dice))).toList())); }
         }
         for (String piece : made.listTemplates().filter(t -> t.getNamespace().equals("minecraft")).map(ResourceLocation::getPath).sorted().toList()) each("structure-piece", () -> piece(piece, made.get(ResourceLocation.withDefaultNamespace(piece)).orElseThrow()));
         new Scene().fill(-12, -1, -12, 12, -1, 12, block("stone")).fill(-12, 0, 0, 12, 0, 12, block("water")).lay();
