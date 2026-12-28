@@ -1,5 +1,6 @@
 /// The encryption and big-number loops behind HTTPS and signatures, which HotSpot replaces with machine code
-/// (`intrinsics.blood` tags them). Each has the result of its bytecode; arguments that must throw are left to it.
+/// (`intrinsics.blood` tags them): on the processor's own instructions where it has them (`cipher_code.blood`). Each
+/// has the result of its bytecode; arguments that must throw are left to it.
 namespace jvm
 
 /// @derived FIPS 197 §5.1.1
@@ -89,17 +90,22 @@ priv fn spans(at: i32, len: i32, size: u64) -> bool {
     at >= 0i32 && len >= 0i32 && at.to_u64() + len.to_u64() <= size
 }
 
-/// The expanded encryption key of an `AESCrypt` that is set to encrypt, and its last round's place in it.
+/// The expanded encryption key of an `AESCrypt` that is set to encrypt: its array, and its last round's place in it.
 /// @derived com/sun/crypto/provider/AESCrypt.K
-priv fn aes_key(classes: [LoadedClass], cipher: JvmVal, heap: JvmHeap) -> Option<([u32; 60], u64)> {
+priv fn aes_key(classes: [LoadedClass], cipher: JvmVal, heap: JvmHeap) -> Option<(u64, u64)> {
     let instance = instance_index(cipher, heap)?
     if classes[heap.instances.view_of()[instance].class_id.to_u64()].name != "com/sun/crypto/provider/AESCrypt" { return .None }
-    let words = heap.int_arrays.view_of()[int_array_index(field_of(classes, cipher, "K", heap)?, heap)?].view_of()
+    let words = int_array_index(field_of(classes, cipher, "K", heap)?, heap)?
     let last = arg_int(field_of(classes, cipher, "limit", heap)?)
-    if last != 40i32 && last != 48i32 && last != 56i32 || words.len() < last.to_u64() + 4u64 { return .None }
+    if last != 40i32 && last != 48i32 && last != 56i32 || heap.int_arrays.view_of()[words].len() < last.to_u64() + 4u64 { return .None }
+    .Some((words, last.to_u64()))
+}
+
+/// @derived com/sun/crypto/provider/AESCrypt.K
+priv fn aes_key_words(words: [i32], last: u64) -> [u32; 60] {
     let key = [0u32; 60]
-    for i in 0u64..last.to_u64() + 4u64 { key[i] = words[i].to_u32() }
-    .Some((key, last.to_u64()))
+    for i in 0u64..last + 4u64 { key[i] = words[i].to_u32() }
+    key
 }
 
 /// @derived FIPS 197 §5.1
@@ -152,7 +158,7 @@ priv fn words_at(bytes: [i8], at: u64) -> [u32; 4] {
 
 /// `AESCrypt.implEncryptBlock(byte[] in, int inOffset, byte[] out, int outOffset)`.
 /// @derived com/sun/crypto/provider/AESCrypt.implEncryptBlock
-priv fn aes_block(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+priv fn aes_block(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     let l = state.locals_buf.view_of()[base..base + 5u64]
     let from = byte_array_index(l[1u64], state.heap)?
     let to = byte_array_index(l[3u64], state.heap)?
@@ -160,7 +166,13 @@ priv fn aes_block(classes: [LoadedClass], base: u64, mut state: VmState) -> Opti
     let out = arg_int(l[4u64])
     let key = aes_key(classes, l[0u64], state.heap)?
     if !spans(at, 16i32, state.heap.byte_arrays.view_of()[from].len()) || !spans(out, 16i32, state.heap.byte_arrays.view_of()[to].len()) { return .None }
-    let done = aes_encrypt(key.0, key.1, words_at(state.heap.byte_arrays.view_of()[from].view_of(), at.to_u64()))
+    let code = cipher_code(mut state).block
+    if code != 0u64 {
+        let _done = AotBridgeC.call_direct_reg6(code, bytes_from(state.heap, from, at.to_u64()), bytes_from(state.heap, to, out.to_u64()), 1u64,
+            AotBridgeC.jit_ints_addr(state.heap.int_arrays.view_of()[key.0].view_of()), key.1 * 4u64, 0u64)
+        return .Some(.None)
+    }
+    let done = aes_encrypt(aes_key_words(state.heap.int_arrays.view_of()[key.0].view_of(), key.1), key.1, words_at(state.heap.byte_arrays.view_of()[from].view_of(), at.to_u64()))
     for i in 0u64..16u64 { state.heap.byte_arrays[to][out.to_u64() + i] = byte_of(done, i) }
     .Some(.None)
 }
@@ -171,9 +183,88 @@ priv fn byte_of(words: [u32; 4], i: u64) -> i8 {
     ((words[i / 4u64] >> (24u32 - (i % 4u64).to_u32() * 8u32)) & 0xffu32).to_u8().to_i8()
 }
 
+/// Where element `at` of a `byte[]` lies.
+/// @derived none
+priv fn bytes_from(heap: JvmHeap, array: u64, at: u64) -> u64 needs { AotBridgeC } {
+    AotBridgeC.jit_bytes_addr(heap.byte_arrays.view_of()[array].view_of()) + at
+}
+
+/// The arrays and places `counter_crypt` works on.
+@derive(Copy)
+priv struct CounterRun {
+    from: u64
+    at: u64
+    to: u64
+    out: u64
+    len: u64
+    key: u64
+    last: u64
+    counter: u64
+    /// The encrypted counter, of which `used` bytes are gone.
+    stream: u64
+    used: u64
+}
+
+/// Combines what is left of the encrypted counter with the text from `i` on; where it stopped.
+/// @derived com/sun/crypto/provider/CounterMode.implCrypt
+priv fn counter_rest(mut heap: JvmHeap, mut r: CounterRun, i: u64) -> u64 {
+    let n = std.num.min(16u64 - r.used, r.len - i)
+    for k in 0u64..n {
+        heap.byte_arrays[r.to][r.out + i + k] = heap.byte_arrays.view_of()[r.from].view_of()[r.at + i + k] ^ heap.byte_arrays.view_of()[r.stream].view_of()[r.used + k]
+    }
+    r.used += n
+    i + n
+}
+
+/// `counter_crypt` on the processor's own instructions. An encrypted counter that is used up is not kept.
+/// @derived com/sun/crypto/provider/CounterMode.implCrypt
+priv fn counter_run(code: u64, mut heap: JvmHeap, mut r: CounterRun) needs { AotBridgeC } {
+    let i = counter_rest(mut heap, mut r, 0u64)
+    let key = AotBridgeC.jit_ints_addr(heap.int_arrays.view_of()[r.key].view_of())
+    let counter = bytes_from(heap, r.counter, 0u64)
+    let blocks = (r.len - i) / 16u64
+    if blocks != 0u64 {
+        let _done = AotBridgeC.call_direct_reg6(code, bytes_from(heap, r.from, r.at + i), bytes_from(heap, r.to, r.out + i), blocks, key, counter, r.last * 4u64)
+        i += blocks * 16u64
+    }
+    if i == r.len { return }
+    // The next encrypted counter: it combined with zeros.
+    for k in 0u64..16u64 { heap.byte_arrays[r.stream][k] = 0i8 }
+    let stream = bytes_from(heap, r.stream, 0u64)
+    let _done = AotBridgeC.call_direct_reg6(code, stream, stream, 1u64, key, counter, r.last * 4u64)
+    r.used = 0u64
+    let _end = counter_rest(mut heap, mut r, i)
+}
+
+/// `counter_crypt` a byte at a time, for a processor without the instructions.
+/// @derived com/sun/crypto/provider/CounterMode.implCrypt
+priv fn counter_plain(mut heap: JvmHeap, mut r: CounterRun) {
+    let words = aes_key_words(heap.int_arrays.view_of()[r.key].view_of(), r.last)
+    let count = words_at(heap.byte_arrays.view_of()[r.counter].view_of(), 0u64)
+    let pad = words_at(heap.byte_arrays.view_of()[r.stream].view_of(), 0u64)
+    for i in 0u64..r.len {
+        if r.used == 16u64 {
+            pad = aes_encrypt(words, r.last, count)
+            let w = 4u64
+            while w > 0u64 {
+                w -= 1u64
+                count[w] = std.u32.wrapping_add(count[w], 1u32)
+                if count[w] != 0u32 { break }
+            }
+            r.used = 0u64
+        }
+        heap.byte_arrays[r.to][r.out + i] = heap.byte_arrays.view_of()[r.from].view_of()[r.at + i] ^ byte_of(pad, r.used)
+        r.used += 1u64
+    }
+    for i in 0u64..16u64 {
+        heap.byte_arrays[r.counter][i] = byte_of(count, i)
+        heap.byte_arrays[r.stream][i] = byte_of(pad, i)
+    }
+}
+
 /// `CounterMode.implCrypt(byte[] in, int inOff, int len, byte[] out, int outOff)`.
 /// @derived com/sun/crypto/provider/CounterMode.implCrypt
-priv fn counter_crypt(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+priv fn counter_crypt(classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     let l = state.locals_buf.view_of()[base..base + 6u64]
     let this_v = l[0u64]
     let from = byte_array_index(l[1u64], state.heap)?
@@ -188,37 +279,26 @@ priv fn counter_crypt(classes: [LoadedClass], base: u64, mut state: VmState) -> 
     if arg_int(field_of(classes, this_v, "blockSize", state.heap)?) != 16i32 || used < 0i32 || used > 16i32
         || state.heap.byte_arrays.view_of()[counter].len() != 16u64 || state.heap.byte_arrays.view_of()[stream].len() != 16u64
         || !spans(at, len, state.heap.byte_arrays.view_of()[from].len()) || !spans(out, len, state.heap.byte_arrays.view_of()[to].len()) { return .None }
-    let count = words_at(state.heap.byte_arrays.view_of()[counter].view_of(), 0u64)
-    let pad = words_at(state.heap.byte_arrays.view_of()[stream].view_of(), 0u64)
-    for i in 0u64..len.to_u64() {
-        if used == 16i32 {
-            pad = aes_encrypt(key.0, key.1, count)
-            let w = 4u64
-            while w > 0u64 {
-                w -= 1u64
-                count[w] = std.u32.wrapping_add(count[w], 1u32)
-                if count[w] != 0u32 { break }
-            }
-            used = 0i32
-        }
-        let byte = state.heap.byte_arrays.view_of()[from].view_of()[at.to_u64() + i]
-        state.heap.byte_arrays[to][out.to_u64() + i] = byte ^ byte_of(pad, used.to_u64())
-        used += 1i32
-    }
-    for i in 0u64..16u64 {
-        state.heap.byte_arrays[counter][i] = byte_of(count, i)
-        state.heap.byte_arrays[stream][i] = byte_of(pad, i)
-    }
     let instance = instance_index(this_v, state.heap)?
     let slot = classes[state.heap.instances.view_of()[instance].class_id.to_u64()].instance_field_slots.lookup("used")?
-    state.heap.set_field(instance, slot, jval_int(used))
+    let r = CounterRun {
+        from, at: at.to_u64(), to, out: out.to_u64(), len: len.to_u64(), key: key.0, last: key.1, counter, stream, used: used.to_u64(),
+    }
+    let code = cipher_code(mut state).counter
+    // Output that runs over text still to be read has an order to keep.
+    if code != 0u64 && (from != to || out <= at || out >= at + len) && counter != stream {
+        counter_run(code, mut state.heap, mut r)
+    } else {
+        counter_plain(mut state.heap, mut r)
+    }
+    state.heap.set_field(instance, slot, jval_int(r.used.to_i32()))
     .Some(.Some(jval_int(len)))
 }
 
 /// `GHASH.processBlocks(byte[] data, int inOfs, int blocks, long[] st, long[] subH)`: four bits at a time over the
 /// sixteen multiples of the key.
 /// @derived com/sun/crypto/provider/GHASH.processBlocks, NIST SP 800-38D §6.3
-priv fn ghash_blocks(base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+priv fn ghash_blocks(base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     let l = state.locals_buf.view_of()[base..base + 5u64]
     let from = byte_array_index(l[0u64], state.heap)?
     let at = arg_int(l[1u64])
@@ -228,6 +308,12 @@ priv fn ghash_blocks(base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
     if state.heap.long_arrays.view_of()[sum].len() < 2u64 || state.heap.long_arrays.view_of()[sub].len() < 2u64 { return .None }
     if blocks <= 0i32 { return .Some(.None) }
     if blocks > 0x7ff_ffffi32 || !spans(at, blocks * 16i32, state.heap.byte_arrays.view_of()[from].len()) { return .None }
+    let code = cipher_code(mut state).ghash
+    if code != 0u64 {
+        let key = ghash_key(state.heap.long_arrays.view_of()[sub].view_of()[0u64].to_u64(), state.heap.long_arrays.view_of()[sub].view_of()[1u64].to_u64())
+        let _done = AotBridgeC.call_direct_reg6(code, AotBridgeC.jit_longs_addr(state.heap.long_arrays.view_of()[sum].view_of()), bytes_from(state.heap, from, at.to_u64()), blocks.to_u64(), key.0, key.1, 0u64)
+        return .Some(.None)
+    }
     // `multiples[n]`: the key times the polynomial whose coefficients are the bits of `n`, highest first.
     let high = [0u64; 16]
     let low = [0u64; 16]
@@ -322,7 +408,7 @@ priv fn multiply_to_len(base: u64, mut state: VmState) -> Option<Option<JvmVal>>
 }
 
 /// @derived HotSpot vmIntrinsics.hpp
-priv fn run_crypto_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> {
+priv fn run_crypto_intrinsic(id: u8, classes: [LoadedClass], base: u64, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     if id == INTRINSIC_GHASH { return ghash_blocks(base, mut state) }
     if id == INTRINSIC_AES_BLOCK { return aes_block(classes, base, mut state) }
     if id == INTRINSIC_COUNTER_CRYPT { return counter_crypt(classes, base, mut state) }
