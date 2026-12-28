@@ -71,6 +71,16 @@ pub fn note_level_event(mut host: WorldHost, event: i32, pos: mc_world.BlockPos,
     })
 }
 
+/// The same for what the whole server is to hear, in whatever world: a wither, a dragon's end, a portal opened. Where the rule
+/// is off only those near hear it.
+///
+/// @derived net/minecraft/server/level/ServerLevel.globalLevelEvent
+pub fn note_level_event_everywhere(mut host: WorldHost, dim: u8, event: i32, pos: mc_world.BlockPos, data: i32) {
+    host.updates.notes.push(WorldNote {
+        kind: NOTE_LEVEL_EVENT, dim, x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64(), a: event, b: data, c: if host.rules.is_on("globalSoundEvents") { 1 } else { 0 },
+    })
+}
+
 /// @derived net/minecraft/network/protocol/game/ClientboundBlockEventPacket
 pub fn note_block_event(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, first: i32, second: i32, state: u32) {
     host.updates.notes.push(WorldNote {
@@ -180,7 +190,12 @@ pub fn send_world_notes(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 write_i32_be(mut out, n.a)
                 out.push_u64_be(at)
                 write_i32_be(mut out, n.b)
-                out.push_byte(0u8)
+                out.push_byte(if n.c == 1 { 1u8 } else { 0u8 })
+                if n.c == 1 {
+                    let everyone: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+                    broadcast_to_all_play(mut slots, S2C_LEVEL_EVENT, everyone.view_of())
+                    continue
+                }
                 send_note(mut slots, n, S2C_LEVEL_EVENT, std.bytes.Bytes.into_vec(move out).view_of(), 64.0)
             } else {
                 out.push_u64_be(at)

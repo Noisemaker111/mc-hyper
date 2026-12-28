@@ -120,6 +120,9 @@ pub fn player_changes(conn: ConnState) -> Vec<AttributeChange> {
         out.push(AttributeChange { attribute: ATTR_BLOCK_REACH, id: "minecraft:creative_mode_block_range", amount: 0.5, operation: 0u8 })
         out.push(AttributeChange { attribute: ATTR_ENTITY_REACH, id: "minecraft:creative_mode_entity_range", amount: 2.0, operation: 0u8 })
     }
+    if conn.frost != 0.0 {
+        out.push(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:powder_snow", amount: conn.frost, operation: 0u8 })
+    }
     if conn.sprinting {
         out.push(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:sprinting", amount: 0.30000001192092896, operation: 2u8 })
     }
@@ -231,9 +234,11 @@ pub fn young_changes(mut out: Vec<AttributeChange>, name: str, tags: anvil.NbtCo
 pub fn own_walking_speed(host: WorldHost, mi: u64) -> f64 {
     let kind: u8 = host.mobs.mobs.view_of().kind[mi]
     let base: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_MOVEMENT_SPEED) ?? 0.7
-    if !host.preserved_entity_nbt.contains(host.mobs.mobs.view_of().id[mi]) { return base }
-    let tags = mob_tags(host, mi)
     let changes: Vec<AttributeChange> = []
+    let frost: f64 = mob_frost(host, mi)
+    if frost != 0.0 { changes.push(AttributeChange { attribute: ATTR_MOVEMENT_SPEED, id: "minecraft:powder_snow", amount: frost, operation: 0u8 }) }
+    if !host.preserved_entity_nbt.contains(host.mobs.mobs.view_of().id[mi]) { return attribute_value(changes, ATTR_MOVEMENT_SPEED, base) }
+    let tags = mob_tags(host, mi)
     if own_attribute(tags, ATTR_MOVEMENT_SPEED, mut changes) is .Some(own) { base = own }
     young_changes(mut changes, mc_tick.mob_kind_name(kind), tags)
     attribute_value(changes, ATTR_MOVEMENT_SPEED, base)
