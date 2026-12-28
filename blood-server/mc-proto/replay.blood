@@ -63,8 +63,9 @@ priv struct ReplayClient {
     /// Whether the last teleport told is still unanswered, and the tick it was told in.
     pub owes: bool
     pub told_at: u64
-    /// The tick the recording answered a teleport this server had not sent yet, or 0.
+    /// The tick the recording answered a teleport this server had not sent yet, or 0, and where that one put the player.
     pub early: u64
+    pub early_at: Vec<u8>
     pub recorded: Vec<ReplayEntity>
     pub ours: Vec<ReplayEntity>
     /// The entities this server said were gone.
@@ -205,6 +206,47 @@ priv fn replay_mapped(client: ReplayClient, eid: i32) -> i32 {
     eid
 }
 
+/// Where the varint a body begins with ends.
+priv fn read_varint_end(body: [u8]) -> u64 {
+    let .Ok((_, at)) = (try read_varint(body, 0u64)) else { return 0u64 }
+    at
+}
+
+/// Whether a teleport's three coordinates, from `at` on, are the ones the recorded client said it stood at when it answered.
+priv fn replay_same_place(stood: [u8], told: [u8], at: u64) -> bool {
+    if stood.len() < 24u64 || told.len() < at + 24u64 { return false }
+    for i in 0u64..24u64 { if stood[i] != told[at + i] { return false } }
+    true
+}
+
+/// Where the client stood when it answered a teleport with line `li`: since 26 its answer says so, and before, the packet it sends in the same breath.
+priv fn replay_stood(lines: Vec<str>, li: u64, answer: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let past: u64 = if (try read_varint(answer, 1u64)) is .Ok((_, at)) { at } else { answer.len() }
+    if past + 24u64 <= answer.len() {
+        for i in past..past + 24u64 { out.push(answer[i]) }
+        return out
+    }
+    let mine: u8 = replay_kind(lines[li])
+    for next in li + 1u64..lines.len() {
+        if replay_kind(lines[next]) != mine { continue }
+        let line = lines[next]
+        let at: u64 = 0u64
+        while at < line.len() && line.byte(at) != 32u8 { at += 1u64 }
+        let packet: Vec<u8> = replay_hex(line[at + 3u64..line.len()].clone())
+        for i in 1u64..packet.len() { if out.len() < 24u64 { out.push(packet[i]) } }
+        return out
+    }
+    out
+}
+
+/// The letter that says what a trace line is, or 0.
+priv fn replay_kind(line: str) -> u8 {
+    let at: u64 = 0u64
+    while at < line.len() && line.byte(at) != 32u8 { at += 1u64 }
+    if at + 3u64 > line.len() { 0u8 } else { line.byte(at + 1u64) }
+}
+
 /// Queues one recorded serverbound packet, with the ids this server chose in place of the
 /// recorded server's.
 priv fn replay_queue(mut conn: ConnState, client: ReplayClient, packet: [u8]) {
@@ -275,7 +317,9 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, 
             client.owes = true
             client.told_at = client.played
             // Stock sent this one sooner than we did: its answer is already here, and is given at once.
-            if client.early > 0u64 && client.played < client.early + REPLAY_CONFIRM_TICKS { client.told_at = 0u64 }
+            // One that put it somewhere else is another teleport, which this server had no need of, and answers nothing of ours.
+            let place: u64 = if ids.number_at == 0 { read_varint_end(frame.payload.view_of()) } else { 0u64 }
+            if client.early > 0u64 && client.played < client.early + REPLAY_CONFIRM_TICKS && replay_same_place(client.early_at.view_of(), frame.payload.view_of(), place) { client.told_at = 0u64 }
             client.early = 0u64
         }
         if playing && (id == ids.added || id == ids.added_living) && replay_added(frame.payload.view_of(), ids.identity) is .Some(e) { client.ours.push(e) }
@@ -448,14 +492,17 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, owes: false, told_at: 0u64, early: 0u64, recorded: [], ours: [], gone: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, mornings: 0u64, day: 0i64, ids: ids })
+            clients.push(ReplayClient { teleport: 0, owes: false, told_at: 0u64, early: 0u64, early_at: [], recorded: [], ours: [], gone: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, mornings: 0u64, day: 0i64, ids: ids })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }
             let packet: Vec<u8> = replay_hex(rest)
             replay_queue(mut slots[lane].conn, clients[lane], packet.view_of())
             if packet.len() > 0u64 && slots[lane].conn.phase == ConnPhase.Play && packet[0u64].to_i32() == ids.confirm {
-                if !clients[lane].owes { clients[lane].early = clients[lane].played + 1u64 }
+                if !clients[lane].owes {
+                    clients[lane].early = clients[lane].played + 1u64
+                    clients[lane].early_at = replay_stood(lines, li, packet.view_of())
+                }
                 clients[lane].owes = false
             }
             let _ = drive_connection(lib, mut slots, lane, local, shared, mut host, true, mut actions)
