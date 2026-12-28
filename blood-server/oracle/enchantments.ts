@@ -20,7 +20,8 @@ const seek = (o: unknown, key = "") => {
     const kind = key === "type" ? "entity_type" : key === "items" ? "item" : key === "blocks" || key === "immune_blocks" ? "block" : "";
     if (!kind) throw new Error(`a tag under ${key}: ${o}`);
     wanted.add(`${kind}/${o.slice(1).replace("minecraft:", "")}`);
-  } else if (Array.isArray(o)) for (const v of o) seek(v, key);
+  } else if (typeof o === "string" && key === "tag") wanted.add(`block/${o.replace("minecraft:", "")}`); // only `matching_block_tag` names one bare
+  else if (Array.isArray(o)) for (const v of o) seek(v, key);
   else if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) seek(v, k);
 };
 for (const n of names) {

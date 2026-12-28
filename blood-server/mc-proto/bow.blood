@@ -146,10 +146,12 @@ priv fn is_trident(st: ItemStack) -> bool {
 /// Using a trident draws it back, unless it is about to break; true when one is in hand.
 ///
 /// @derived net/minecraft/world/item/TridentItem.use
-pub fn start_trident(mut conn: ConnState) -> bool {
+pub fn start_trident(mut conn: ConnState, host: WorldHost) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || !is_trident(conn.hotbar[at]) { return false }
-    if conn.hotbar[at].data.damage < max_damage(conn.hotbar[at].item_id) - 1 { conn.draw_ticks = 0 }
+    // One that would carry them off does so only out of water or rain.
+    let stays: bool = spin_strength(host, conn.hotbar[at]) > 0.0f32 && !in_water_or_rain(host, conn)
+    if !stays && conn.hotbar[at].data.damage < max_damage(conn.hotbar[at].item_id) - 1 { conn.draw_ticks = 0 }
     true
 }
 
@@ -163,7 +165,18 @@ priv fn throw_trident(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     let creative: bool = slots[actor_idx].conn.game_mode == 1
     let owner: i32 = slots[actor_idx].conn.entity_id
     let thrown: ItemStack = stack
+    let spin: f32 = spin_strength(host, stack)
+    if spin > 0.0f32 && !in_water_or_rain(host, slots[actor_idx].conn) || stack.data.damage >= max_damage(stack.item_id) - 1 { return }
     used(mut slots[actor_idx].conn, stack)
+    if spin > 0.0f32 {
+        if !creative {
+            let wear = world_random(mut host.mech)
+            slots[actor_idx].conn.hotbar[at] = worn_stack(stack, 1, enchant_level(stack.data, ENCHANT_UNBREAKING), mut wear)
+            sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+        }
+        spin_away(mut slots, actor_idx, mut host, spin, stack)
+        return
+    }
     if !creative {
         let wear = world_random(mut host.mech)
         thrown = worn_stack(stack, 1, enchant_level(stack.data, ENCHANT_UNBREAKING), mut wear)
