@@ -52,11 +52,15 @@ export function families(list: Thing[]): Family[] {
     arrange: (a) => [`summon ${t.name} ${at(a)} {NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b}`],
     read: (a) => [`data get entity ${near(t.name, a)}`],
   }));
-  const crafts: Question[] = [], cooks: Question[] = [];
+  const crafts: Question[] = [], cooks: Question[] = [], recipes: Question[] = [];
   const COOKERS: Record<string, string> = { "minecraft:smelting": "minecraft:furnace", "minecraft:blasting": "minecraft:blast_furnace", "minecraft:smoking": "minecraft:smoker" };
   for (const t of of("recipe")) {
     const [type = "", grid = ""] = t.more, thing = `recipe/${t.name}`;
-    if (!grid) continue;
+    // What no block of the game takes is asked of the recipe itself (ask/Asker.java).
+    if (!grid || (type !== "minecraft:crafting" && !COOKERS[type])) {
+      recipes.push({ thing, arrange: () => [], read: () => [`mhask recipe ${t.name}`] });
+      continue;
+    }
     const put = grid.split(",").map((g) => g.split("=") as [string, string]);
     if (type === "minecraft:crafting") crafts.push({
       thing,
@@ -65,7 +69,7 @@ export function families(list: Thing[]): Family[] {
         ...put.map(([slot, item]) => `item replace block ${at(a)} container.${slot} with ${item}`), `setblock ${at(a, 0, 1)} minecraft:redstone_block`],
       read: (a) => [`data get block ${at(a, 0, 0, -1)} Items`],
     });
-    else if (COOKERS[type]) cooks.push({
+    else cooks.push({
       thing,
       arrange: (a) => [`setblock ${at(a)} ${COOKERS[type]}`, `item replace block ${at(a)} container.0 with ${put[0]![1]}`, `item replace block ${at(a)} container.1 with minecraft:coal`],
       read: (a) => [`data get block ${at(a)} Items`],
@@ -89,6 +93,7 @@ export function families(list: Thing[]): Family[] {
     { name: "creatures", wait: 0.5, batch: 64, questions: creatures },
     { name: "crafting", wait: 1, batch: 64, questions: crafts },
     { name: "cooking", wait: 12, batch: 256, questions: cooks },
+    { name: "recipes", wait: 0, batch: 256, questions: recipes },
     { name: "dimensions", wait: 5, batch: 1, dimension: true, questions: dimensions },
     { name: "commands", wait: 0, batch: 64, questions: commands },
   ];
