@@ -146,7 +146,11 @@ final class TerrainGraph {
             List<String> ops = Arrays.asList("ADD", "MUL", "MIN", "MAX");
             String t = ((Enum<?>) get(f, "type")).name();
             if (!ops.contains(t)) throw new Unsupported("unknown two-argument function " + t);
-            return node(ADD + ops.indexOf(t), f, new Node[]{read(get(f, "argument1")), read(get(f, "argument2"))}, NO, 0, 0, false);
+            Node a = read(get(f, "argument1")), b = read(get(f, "argument2"));
+            // a constant that a pack keeps as a function of its own: the same bits as the game's shorter form, and seen through by all that follows
+            if (t.equals("ADD") && (a.op == CONST || b.op == CONST)) return a.op == CONST ? node(ADDK, f, new Node[]{b}, a.k, 0, 0, false) : node(ADDK, f, new Node[]{a}, b.k, 0, 0, false);
+            if (t.equals("MUL") && a.op == CONST && a.k[0] != 0) return node(MULK, f, new Node[]{b}, a.k, 0, 0, false);      // not with the constant second: there 0 times it is always +0
+            return node(ADD + ops.indexOf(t), f, new Node[]{a, b}, NO, 0, 0, false);
         }
         if (c.equals("Spline")) {
             List<Node> coords = new ArrayList<Node>();
@@ -547,6 +551,17 @@ final class TerrainGraph {
             for (int i = 0; i < s.code.n; i++) code.add(s.code.a[i]);
             regions[s.id * 4] = start[s.id]; regions[s.id * 4 + 1] = code.n / 8; regions[s.id * 4 + 2] = base[s.id]; regions[s.id * 4 + 3] = work[s.id];
         }
+        // a region that looks at no coordinates says so, and is not given any; a branch comes after the scope it is in
+        boolean[] placed = new boolean[scopes.size()];
+        for (int i = scopes.size() - 1; i >= 0; i--) {
+            Scope s = scopes.get(i);
+            for (int k = 0; k < s.code.n; k += 8) {
+                int op = s.code.a[k];
+                placed[i] |= op == YGRAD || op >= NOISE && op <= BLENDED || op == FLAT || op == SHIFTED || op == SHIFT;
+            }
+            if (placed[i] && s.up != null) placed[s.up.id] = true;
+            if (!placed[i]) regions[i * 4 + 1] |= 1 << 30;
+        }
         for (int i = 0; i < code.n; i += 8) {
             int op = code.a[i];
             code.a[i + 1] = at(code.a[i + 1], base, cap);
@@ -610,7 +625,7 @@ final class TerrainGraph {
         }
         List<Integer> outs = new ArrayList<Integer>();
         List<Integer> cornerRegs = new ArrayList<Integer>();
-        int[] sign = {-1, -1, -1, -1};
+        int[] sign = {-1, -1, -1, -1, -1, -1};
         double[] sure = {0, 0};
         if (!follow(density, sign, sure)) sign[0] = sign[1] = -1;
         Scope bound = null;
@@ -620,6 +635,14 @@ final class TerrainGraph {
             sign[2] = bound.id;
             sign[3] = bound.emit(most);
         } catch (Unsupported e) { mchyper.agent.Log.info("terrain computes every corner: " + e.getMessage()); sign[2] = -1; }
+        if (sign[1] >= 0) {
+            Node less = settled(density, interps.get(sign[1]), sure);
+            if (less != density) {
+                Scope s = new Scope(null);
+                sign[4] = s.id;
+                sign[5] = s.emit(less);
+            }
+        }
         spare(corner);
         for (int i = 0; i < interps.size(); i++) {
             int before = interps.size();
@@ -651,7 +674,7 @@ final class TerrainGraph {
         boolean coords = false;
         for (Scope s : scopes) {
             Scope root = s.root();
-            if (root == flat || root == corner || root == bound || root == perColumn || root == perHeight) continue;
+            if (root == flat || root == corner || root == bound || root.id == sign[4] || root == perColumn || root == perHeight) continue;
             for (int i = 0; i < s.code.n; i += 8) {
                 int op = s.code.a[i];
                 if (op == INTERP && (extra.length > 2 && root.id == top[3] || extra.length > 3 && root.id == top[4])) throw new Unsupported("an interpolator where single blocks are asked for");
@@ -666,7 +689,7 @@ final class TerrainGraph {
             for (int i = 0; i < sr[1]; i++) so[i] = at(so[i], base, cap);
             p.surface = Mem.of(sr); p.surfaceOuts = Mem.of(so); p.surfaceValues = so.length * COLUMNS;
         }
-        if (sign[2] >= 0) sign[3] = p.regions.b.getInt((sign[2] * 4 + 2) * 4) + (sign[3] & 0xffff) * cap;
+        for (int i = 2; i < 6; i += 2) if (sign[i] >= 0) sign[i + 1] = p.regions.b.getInt((sign[i] * 4 + 2) * 4) + (sign[i + 1] & 0xffff) * cap;
         p.sign = Mem.of(sign); p.sure = Mem.of(sure);
         p.toggle = extra[0] != null && extra[0].op == INTERP ? interps.indexOf(extra[0]) : -1;
         p.flatCount = o[0]; p.cornerCount = o[1]; p.blockCoords = coords;
@@ -680,6 +703,7 @@ final class TerrainGraph {
     private boolean follow(Node n, int[] sign, double[] sure) {
         if (n.op == INTERP) { sign[0] = interps.indexOf(n); return true; }
         if (n.op == SQUEEZE || n.op == MULK && n.k[0] >= 0.01) return follow(n.in[0], sign, sure);
+        if (n.op == MUL && n.in[1].op == CONST && n.in[1].k[0] >= 0.01) return follow(n.in[0], sign, sure);
         if (n.op != MIN || sign[1] >= 0) return false;
         for (int i = 0; i < 2; i++) {
             Node c = n.in[i];
@@ -688,6 +712,16 @@ final class TerrainGraph {
             return follow(n.in[1 - i], sign, sure);
         }
         return false;
+    }
+
+    /** The density where the range choice on `by` that {@link #follow} went past is its constant. */
+    private Node settled(Node n, Node by, double[] sure) {
+        if (n.op == CHOICE && n.in[0] == by && n.k[0] == sure[0] && n.k[1] == sure[1]) return n.in[1];
+        if (n.op == INTERP || n.op == FLAT || n.in.length == 0) return n;
+        Node[] in = n.in.clone();
+        boolean other = false;
+        for (int i = 0; i < in.length; i++) { in[i] = settled(in[i], by, sure); other |= in[i] != n.in[i]; }
+        return other && n.op != SPLINE ? node(n.op, n.stock, in, n.k, n.e0, n.e1, false) : n;
     }
 
     private int flatEmit(Scope s, Node n) {

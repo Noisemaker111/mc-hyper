@@ -29,6 +29,10 @@ priv struct PackPlayer {
     around: Option<(i32, i32)> = .None
     /// Their things have changed since the mods last judged what they came to hold.
     unjudged: bool = true
+    /// How fast gravity has them, and how far it has taken them: stock lets a player who does not fly fall in each of its
+    /// own ticks and puts them back after, so blocks under one who hangs in the air still feel them.
+    falling: f64 = 0.0
+    fallen: f64 = 0.0
     /// The effects the double carries: what the Blood server last put on it, and what the mods' code did to it since.
     effects: Vec<ActiveEffect> = []
     /// The body as the double has it by the Blood server's last telling or the mods' last change.
@@ -793,6 +797,7 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
     let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
     let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49269")
     let slot: u64 = 0u64
+    let behind: bool = false
     for list in ["field_7547", "field_7548", "field_7544"] {
         let stacks = host.pack.vm.view_of()[0u64].object_field(inventory, list)
         let buffer = host.pack.buffer([])?
@@ -807,11 +812,14 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
                 if slot >= 36u64 || slot == slots[idx].conn.held_slot.to_i64().to_u64() { host.pack.side.players[at].dressed = false }
                 set_shared_slot(mut slots[idx].conn, slot, st)
                 if slot < 36u64 && slots[idx].conn.open_window_id == 0u8 { sync_hotbar_slot(mut slots[idx].conn, slot, host.books) }
+                if slot < 36u64 && slots[idx].conn.open_window_id != 0u8 { behind = true }
             }
             slot += 1u64
         }
         if p != raw.len() { fail .Stopped { why: "an inventory with data the Blood server does not hold" } }
     }
+    // Behind a window of the Blood server's own the client hears of its inventory through that window; a mod's menu tells it itself.
+    if behind && slots[idx].conn.open_container_kind != CONTAINER_PACK { sync_inventory(mut slots[idx].conn, host) }
     let rides: bool = host.pack.vm.view_of()[0u64].object_field(player, "field_6034") != 0u32
     let (x, y, z): (f64, f64, f64) = (pack_double(mut host, player, "method_23317")?, pack_double(mut host, player, "method_23318")?, pack_double(mut host, player, "method_23321")?)
     if x != host.pack.side.players[at].x || y != host.pack.side.players[at].y || z != host.pack.side.players[at].z {
@@ -875,6 +883,7 @@ priv fn pack_tick_player(mut conn: ConnState, now: i64, mut host: WorldHost) nee
     let player: u32 = host.pack.side.players[at].player
     if host.pack.neoforge { pack_player_tick_event(mut host, "Pre", player)? }
     pack_tick_hooks(player, mut host)?
+    pack_touch_blocks(conn, at, player, mut host)?
     pack_effect_turns(conn, player, mut host)?
     let own: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7498")
     let menu: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7512")
@@ -892,6 +901,66 @@ priv fn pack_tick_player(mut conn: ConnState, now: i64, mut host: WorldHost) nee
     pack_take_progress(mut conn, player, now, mut host)?
     if pack_tick_items(player, mut host)? && pack_player_changed(host, conn.id) { host.pack.side.players[at].unjudged = true }
     if host.pack.neoforge { pack_player_tick_event(mut host, "Post", player)? }
+}
+
+/// The mods' blocks a player stands in, lands on or stands on are told.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.tick, net/minecraft/world/entity/LivingEntity.travel,
+/// net/minecraft/world/entity/Entity.move, checkInsideBlocks
+priv fn pack_touch_blocks(conn: ConnState, at: u64, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if conn.game_mode == 3i32 { return }
+    let body: Box = player_box(conn)
+    pack_touch_inside(conn.dimension, body, player, mut host)?
+    if conn.flying || conn.rides || conn.sleeping || conn.gliding {
+        host.pack.side.players[at].falling = 0.0
+        host.pack.side.players[at].fallen = 0.0
+        return
+    }
+    let speed: f64 = host.pack.side.players[at].falling
+    let (there, landed): (Box, bool) = fallen_to(host, conn.dimension, body, speed)
+    if there.lo[1u64] != body.lo[1u64] { pack_touch_inside(conn.dimension, there, player, mut host)? }
+    let fell: f64 = host.pack.side.players[at].fallen + body.lo[1u64] - there.lo[1u64]
+    if landed {
+        let under = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(there.lo[1u64] - 0.2), z: floor_f64_i32(conn.z) }
+        pack_touch_under(conn, under, fell, player, mut host)?
+    }
+    host.pack.side.players[at].fallen = if landed { 0.0 } else { fell }
+    host.pack.side.players[at].falling = ((if landed { 0.0 } else { speed }) - 0.08) * 0.98
+}
+
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+priv fn pack_touch_inside(dim: u8, body: Box, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let inner: Box = shrunk(body)
+    for x in floor_f64_i32(inner.lo[0u64])..=floor_f64_i32(inner.hi[0u64]) {
+        for y in floor_f64_i32(inner.lo[1u64])..=floor_f64_i32(inner.hi[1u64]) {
+            for z in floor_f64_i32(inner.lo[2u64])..=floor_f64_i32(inner.hi[2u64]) {
+                let block = mc_world.BlockPos { x, y, z }
+                if host.books.pack.blocks.at(peek(host, dim, block)).is_none() { continue }
+                let level: u32 = host.pack.side.levels[dim.to_u64()]
+                let pos = pack_pos(mut host, block)?
+                let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pos }])?
+                let _felt = pack_call(mut host, state, "method_26178", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_1297;)V", [.Ref { id: level }, .Ref { id: pos }, .Ref { id: player }])?
+            }
+        }
+    }
+}
+
+/// The mod's block a player came down on. Only one who takes no harm from a fall is told of the landing: the harm
+/// of one is the Blood server's.
+///
+/// @derived net/minecraft/world/entity/Entity.move, checkFallDamage
+priv fn pack_touch_under(conn: ConnState, block: mc_world.BlockPos, fell: f64, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.books.pack.blocks.at(peek(host, conn.dimension, block)).is_none() { return }
+    let level: u32 = host.pack.side.levels[conn.dimension.to_u64()]
+    let pos = pack_pos(mut host, block)?
+    let state = pack_object(mut host, level, "method_8320", STATE_AT, [.Ref { id: pos }])?
+    let kind = pack_object(mut host, state, "method_26204", "()Lnet/minecraft/class_2248;", [])?
+    if fell > 0.0 && conn.game_mode == 1i32 {
+        let _fell = pack_call(mut host, kind, "method_9554", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1297;F)V", [.Ref { id: level }, .Ref { id: state }, .Ref { id: pos }, .Ref { id: player }, jvm.jval_float(fell.to_f32())])?
+    }
+    if !conn.sneaking {
+        let _stood = pack_call(mut host, kind, "method_9591", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;Lnet/minecraft/class_1297;)V", [.Ref { id: level }, .Ref { id: pos }, .Ref { id: state }, .Ref { id: player }])?
+    }
 }
 
 /// Gives each carried item of a mod its turn, and says whether any had one. The game's own items have theirs

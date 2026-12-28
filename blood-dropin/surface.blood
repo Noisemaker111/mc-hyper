@@ -1,0 +1,487 @@
+/// The surface of new land: which block each stone of a chunk turns into. The world's rule tree arrives as a flat list of questions, one list a biome,
+/// with the questions about the biome already answered (src/game/.../HyperSurface). A column is walked from the top; an answer is kept for as many
+/// blocks below as every question on the way to it stays the same. What only the game can say stops the walk, which goes on from there.
+namespace dropin
+
+// What a block is to the walk.
+const K_AIR: u8 = 0
+const K_FLUID: u8 = 1
+const K_OTHER: u8 = 2
+/// The one block the rules may replace.
+const K_STONE: u8 = 3
+
+// Why the walk stopped.
+pub const SURF_DONE: i64 = 1
+/// The game's own code comes before this column's rules.
+pub const SURF_HEAD: i64 = 2
+/// And after them.
+pub const SURF_TAIL: i64 = 3
+/// A question or a rule only the game can answer.
+pub const SURF_ASK: i64 = 4
+/// A block that is air or a fluid, or stops nothing: the game places it.
+pub const SURF_PLACE: i64 = 5
+
+// Questions. A node: what, where to go for yes, for no (below 0: the end, see `leaf`), then up to five numbers.
+const QUESTION: u64 = 8
+const Q_ABOVE: i32 = 0
+const Q_BELOW: i32 = 1
+const Q_WATER: i32 = 2
+const Q_HEIGHT: i32 = 3
+const Q_GRADIENT: i32 = 4
+const Q_NOISE: i32 = 5
+const Q_HOLE: i32 = 6
+const Q_STEEP: i32 = 7
+const Q_PRELIM: i32 = 8
+const Q_ASK: i32 = 9
+const Q_ASK_RULE: i32 = 10
+const Q_BAND: i32 = 11
+
+pub const NOTHING: i32 = -1
+
+const DRY: i64 = -2147483648
+/// Blocks of a section the walk may name at most, one after the other.
+pub const RUNS: u64 = 4096
+/// Biome cells of a chunk from side to side.
+const CELLS: i64 = 6
+const FOREVER: i64 = 4096
+
+/// Numbers one biome cell needs: by how much chance moves its corner.
+pub const CORNER: u64 = 3
+
+/// `nextFloat` or `nextDouble` of the random a place has of its own. `seeds`: 0 for the new kind of random or 1 for the old, then its two words.
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource$LegacyPositionalRandomFactory.at
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.setSeed
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextFloat
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextDouble
+/// @derived net/minecraft/world/level/levelgen/XoroshiroRandomSource.nextDouble
+@overflow(wrap)
+priv fn chance_at(seeds: [i64], x: i32, y: i32, z: i32, double: bool) -> f64 {
+    if seeds[0] == 0 {
+        let r = rng_at(seeds[1], seeds[2], x, y, z)
+        if !double { return next_float(mut r).to_f64() }
+        let sum = r.lo + r.hi
+        return ((((sum << 17) | (sum >> 47)) + r.lo) >> 11).to_f64() * 0.00000000000000011102230246251565
+    }
+    let s = ((position_seed(x, y, z) ^ seeds[1]).cast_unsigned() ^ 25214903917u64) & 281474976710655u64
+    s = draw(s)
+    if !double { return ((s >> 24).to_f32() * 0.000000059604645).to_f64() }
+    let high = s >> 22
+    s = draw(s)
+    ((high << 27) + (s >> 21)).to_f64() * 0.00000000000000011102230246251565
+}
+
+/// One noise of the surface along a chunk's row of 16 columns. `noise`: first row and number of octaves, twice, then where its factor is in `k`.
+/// @derived net/minecraft/world/level/levelgen/synth/NormalNoise.getValue
+priv fn noise_row(noise: [i32], tab: [f64], perm: [u8], k: [f64], x: i64, z: i64, mut out: [f64]) {
+    let xs: [f64; 16] = [x.to_f64(); 16]
+    let ys: [f64; 16] = [0.0; 16]
+    let zs: [f64; 16] = [0.0; 16]
+    for i in 0u64..16u64 { zs[i] = (z + i.to_i64()).to_f64() }
+    let q: [f64; 16] = [0.0; 16]
+    let a = u(noise[0])
+    let b = a + u(noise[1])
+    let c = u(noise[2])
+    let e = c + u(noise[3])
+    octaves(tab[a * OCTAVE..b * OCTAVE], perm[a * 256..b * 256], 1.0, xs[0..16], ys[0..16], zs[0..16], mut out[0..16])
+    octaves(tab[c * OCTAVE..e * OCTAVE], perm[c * 256..e * 256], 1.0181268882175227, xs[0..16], ys[0..16], zs[0..16], mut q[0..16])
+    let f = k[u(noise[4])]
+    for i in 0u64..16u64 { out[i] = (out[i] + q[i]) * f }
+}
+
+/// What a noise is at a column; its whole row is worked out when one is first asked.
+@inline(always)
+priv fn noise_at(n: u64, col: u64, noise: [i32], tab: [f64], perm: [u8], k: [f64], x0: i64, z0: i64, mut facts: [f64], mut known: [u8]) -> f64 {
+    let row = col / 16
+    if known[n * 16 + row] == 0 {
+        known[n * 16 + row] = 1
+        let at = n * 256 + row * 16
+        noise_row(noise[n * 5..n * 5 + 5], tab, perm, k, x0 + row.to_i64(), z0, mut facts[at..at + 16])
+    }
+    facts[n * 256 + col]
+}
+
+/// The biome of a block, as a number in the chunk's own list. `corners`: each cell's three moves, worked out when first asked (`moved`).
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+@overflow(wrap)
+priv fn biome_of(s: [i64], grid: [u8], mut corners: [f64], mut moved: [u8], x: i64, y: i64, z: i64) -> u8 {
+    let ny = s[22]
+    let rx = ((x - 2) >> 2) + 1
+    let rz = ((z - 2) >> 2) + 1
+    let ry = ((y - 2) >> 2) - s[21]
+    let low: u64 = ((rx * CELLS + rz) * ny + ry).to_u64()
+    let sy: u64 = 1
+    let sz: u64 = ny.to_u64()
+    let sx: u64 = sz * CELLS.to_u64()
+    let b = grid[low]
+    if grid[low + sy] == b && grid[low + sz] == b && grid[low + sz + sy] == b && grid[low + sx] == b && grid[low + sx + sy] == b && grid[low + sx + sz] == b && grid[low + sx + sz + sy] == b { return b }
+    let seed: u64 = s[20].cast_unsigned()
+    let fx: f64 = ((x - 2) & 3).to_f64() / 4.0
+    let fy: f64 = ((y - 2) & 3).to_f64() / 4.0
+    let fz: f64 = ((z - 2) & 3).to_f64() / 4.0
+    let best: f64 = 1.0e300
+    let at: u64 = low
+    for i in 0u64..8u64 {
+        let c = low + (i >> 2) * sx + ((i >> 1) & 1) * sy + (i & 1) * sz
+        if moved[c] == 0 {
+            moved[c] = 1
+            let qx = ((s[18] >> 2) - 1 + rx + (i >> 2).to_i64()).cast_unsigned()
+            let qy = (s[21] + ry + ((i >> 1) & 1).to_i64()).cast_unsigned()
+            let qz = ((s[19] >> 2) - 1 + rz + (i & 1).to_i64()).cast_unsigned()
+            let v = zoom_next(zoom_next(zoom_next(seed, qx), qy), qz)
+            v = zoom_next(zoom_next(zoom_next(v, qx), qy), qz)
+            corners[c * CORNER] = zoom_fiddle(v)
+            v = zoom_next(v, seed)
+            corners[c * CORNER + 1] = zoom_fiddle(v)
+            corners[c * CORNER + 2] = zoom_fiddle(zoom_next(v, seed))
+        }
+        let ax = (if i & 4 == 0 { fx } else { fx - 1.0 }) + corners[c * CORNER]
+        let ay = (if i & 2 == 0 { fy } else { fy - 1.0 }) + corners[c * CORNER + 1]
+        let az = (if i & 1 == 0 { fz } else { fz - 1.0 }) + corners[c * CORNER + 2]
+        let d = az * az + ay * ay + ax * ax
+        if d < best {
+            best = d
+            at = c
+        }
+    }
+    grid[at]
+}
+
+/// Whether all eight cells around a block ask the same questions; `cubes` keeps it (1 yes, 2 no).
+@inline(always)
+priv fn one_list(grid: [u8], bio: [i32], mut cubes: [u8], low: u64, ny: u64) -> bool {
+    let had = cubes[low]
+    if had != 0 { return had == 1 }
+    let sx = ny * CELLS.to_u64()
+    let r = bio[grid[low].to_u64() * 2]
+    let same = true
+    for i in 1u64..8u64 {
+        if bio[grid[low + (i >> 2) * sx + ((i >> 1) & 1) + (i & 1) * ny].to_u64() * 2] != r { same = false }
+    }
+    cubes[low] = if same { 1 } else { 2 }
+    same
+}
+
+/// The first question for a block.
+priv fn root_of(s: [i64], grid: [u8], bio: [i32], mut cubes: [u8], mut corners: [f64], mut moved: [u8], x: i64, y: i64, z: i64) -> i32 {
+    let low: u64 = (((((x - 2) >> 2) + 1) * CELLS + ((z - 2) >> 2) + 1) * s[22] + ((y - 2) >> 2) - s[21]).to_u64()
+    if one_list(grid, bio, mut cubes, low, s[22].to_u64()) { return bio[grid[low].to_u64() * 2] }
+    bio[biome_of(s, grid, mut corners, mut moved, x, y, z).to_u64() * 2]
+}
+
+/// How many of the `most` blocks below this one start with the same question.
+priv fn same_root(s: [i64], grid: [u8], bio: [i32], mut cubes: [u8], mut corners: [f64], mut moved: [u8], x: i64, y: i64, z: i64, root: i32, most: i64) -> i64 {
+    let n: i64 = 0
+    while n < most {
+        let at = y - n - 1
+        let low: u64 = (((((x - 2) >> 2) + 1) * CELLS + ((z - 2) >> 2) + 1) * s[22] + ((at - 2) >> 2) - s[21]).to_u64()
+        if one_list(grid, bio, mut cubes, low, s[22].to_u64()) {
+            if bio[grid[low].to_u64() * 2] != root { return n }
+            n += ((at - 2) & 3) + 1
+        } else {
+            if bio[biome_of(s, grid, mut corners, mut moved, x, at, z).to_u64() * 2] != root { return n }
+            n += 1
+        }
+    }
+    most
+}
+
+/// @derived net/minecraft/util/Mth.lerp2
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$Context.getMinSurfaceLevel
+priv fn lowest_surface(s: [i64], col: u64, depth: i64) -> i64 {
+    let fx: f64 = (col / 16).to_f64() / 16.0
+    let fz: f64 = (col % 16).to_f64() / 16.0
+    let a = s[25].to_f64() + fx * (s[26].to_f64() - s[25].to_f64())
+    let b = s[27].to_f64() + fx * (s[28].to_f64() - s[27].to_f64())
+    floor_int(a + fz * (b - a)).to_i64() + depth - 8
+}
+
+/// `Math.round`.
+priv fn round_half_up(v: f64) -> i64 {
+    let f = floor_int(v).to_i64()
+    if v - f.to_f64() >= 0.5 { f + 1 } else { f }
+}
+
+/// Goes on with a chunk's surface until it is done or only the game can go on.
+/// `s`: 0 column (x * 16 + z), 1 step in it (0 new, 1 its head is done, 2 walking, 3 walked), 2 y, 3 stone above, 4 the water's height, 5 where this stone ends, 6 the question
+/// stopped at or -1, 7 for how many blocks below the answer will hold, 8 the game's answer (1 yes, 0 no; for a rule its end), 9 the biome at the top, 10 the surface's depth, 11 its lowest
+/// level, 12 steep (-1 not asked), 13 the end reached, 14 stone below, 15 first height;
+/// then what holds for the chunk: 16 the lowest y, 18 and 19 its corner's x and z, 20 the biomes' seed, 21 the lowest biome cell, 22 cells from bottom to top, 23 the first question of every
+/// biome here or -2, 24 whether the top's biome is asked at height 0, 25 to 28 the surface's level at four corners, 29 a random for the depth, 30 the bands' length.
+/// `code`, `k`, `seeds`, `noise`, `tab`, `perm`, `bands`: the world's. `heights`: one a column, the first y over all that is not air. `bio`: two a biome (first question; 1 it has a head,
+/// 2 a tail). `kinds`: 4096 a section. Named blocks go to `runs`, RUNS a section, each column, highest and lowest y in the section and the block's number.
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.buildSurface
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.getSurfaceDepth
+/// @derived net/minecraft/world/level/levelgen/SurfaceSystem.getBand
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$StoneDepthCheck.apply
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$WaterConditionSource.apply
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$YConditionSource.apply
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$VerticalGradientConditionSource.apply
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$NoiseThresholdConditionSource.apply
+/// @derived net/minecraft/world/level/levelgen/SurfaceRules$Context$SteepMaterialCondition.compute
+pub fn surface_walk(mut s: [i64], code: [i32], k: [f64], seeds: [i64], noise: [i32], tab: [f64], perm: [u8], bands: [i32], heights: [i32], bio: [i32], grid: [u8], kinds: [u8],
+    mut facts: [f64], mut known: [u8], mut cubes: [u8], mut corners: [f64], mut moved: [u8], mut runs: [u32], mut count: [i32]) -> i64 {
+    let floor = s[16]
+    let x0 = s[18]
+    let z0 = s[19]
+    let only: i32 = s[23].to_i32()
+    let col: u64 = s[0].to_u64()
+    let step = s[1]
+    while col < 256 {
+        let cx: i64 = (col / 16).to_i64()
+        let cz: i64 = (col % 16).to_i64()
+        if step == 0 {
+            let top: i64 = heights[col].to_i64()
+            let b = biome_of(s, grid, mut corners, mut moved, cx, if s[24] != 0 { 0 } else { top }, cz)
+            s[9] = b.to_i64()
+            s[15] = top
+            step = 1
+            if bio[b.to_u64() * 2 + 1] & 1 != 0 {
+                s[0] = col.to_i64()
+                s[1] = 1
+                return SURF_HEAD
+            }
+        }
+        if step == 1 {
+            let d = noise_at(0, col, noise, tab, perm, k, x0, z0, mut facts, mut known)
+            let r = chance_at(seeds[u(s[29].to_i32()) * 3..u(s[29].to_i32()) * 3 + 3], (x0 + cx).to_i32(), 0, (z0 + cz).to_i32(), true)
+            s[10] = (d * 2.75 + 3.0 + r * 0.25).to_i32().to_i64()
+            s[11] = std.i64.MIN
+            s[12] = -1
+            s[2] = heights[col].to_i64()
+            s[3] = 0
+            s[4] = DRY
+            s[5] = FOREVER
+            s[6] = -1
+            step = 2
+        }
+        if step == 2 {
+            let y = s[2]
+            let above = s[3]
+            let water = s[4]
+            let edge = s[5]
+            let pc: i32 = s[6].to_i32()
+            let ext = s[7]
+            let depth = s[10]
+            let cell = (col % 16) * 16 + col / 16
+            let asked = pc >= 0
+            while y >= floor {
+                let at: u64 = (y - floor).to_u64()
+                let place = (at / 16) * 4096 + (at % 16) * 256 + cell
+                if !asked {
+                    let kind = if place < kinds.len() { kinds[place] } else { K_AIR }
+                    if kind == K_AIR {
+                        above = 0
+                        water = DRY
+                        y -= 1
+                        continue
+                    }
+                    if kind == K_FLUID {
+                        if water == DRY { water = y + 1 }
+                        y -= 1
+                        continue
+                    }
+                    if edge >= y {
+                        edge = floor
+                        let p = place
+                        let j = at
+                        while j > 0 {
+                            p -= 256
+                            j -= 1
+                            if kinds[p] < K_OTHER {
+                                edge = j.to_i64() + floor + 1
+                                break
+                            }
+                        }
+                    }
+                    above += 1
+                    if kind != K_STONE {
+                        y -= 1
+                        continue
+                    }
+                    pc = if only != -2 { only } else { root_of(s, grid, bio, mut cubes, mut corners, mut moved, cx, y, cz) }
+                    ext = y - edge
+                }
+                let first = pc
+                let below = y - edge + 1
+                while pc >= 0 {
+                    let n = u(pc) * QUESTION
+                    let what = code[n]
+                    let yes = false
+                    if what <= Q_BELOW {
+                        let most: i64 = code[n + 3].to_i64()
+                        if code[n + 4] != 0 { most += depth }
+                        if code[n + 5] != 0 {
+                            let v = noise_at(1, col, noise, tab, perm, k, x0, z0, mut facts, mut known)
+                            most += ((v + 1.0) / 2.0 * code[n + 5].to_f64()).to_i32().to_i64()
+                        }
+                        if what == Q_ABOVE {
+                            yes = above <= most
+                            if yes && most - above < ext { ext = most - above }
+                        } else {
+                            yes = below <= most
+                            if !yes && below - most - 1 < ext { ext = below - most - 1 }
+                        }
+                    } else if what == Q_WATER || what == Q_HEIGHT {
+                        let least: i64 = code[n + 3].to_i64() + depth * code[n + 4].to_i64()
+                        if what == Q_WATER { least += water }
+                        if what == Q_WATER && water == DRY { yes = true } else if code[n + 5] != 0 { yes = y + above >= least } else {
+                            yes = y >= least
+                            if yes && y - least < ext { ext = y - least }
+                        }
+                    } else if what == Q_GRADIENT {
+                        let all: i64 = code[n + 3].to_i64()
+                        let none: i64 = code[n + 4].to_i64()
+                        if y <= all { yes = true } else if y >= none { if y - none < ext { ext = y - none } } else {
+                            let p = 1.0 + (y - all).to_f64() / (none - all).to_f64() * -1.0
+                            let r = u(code[n + 5]) * 3
+                            yes = chance_at(seeds[r..r + 3], (x0 + cx).to_i32(), y.to_i32(), (z0 + cz).to_i32(), false) < p
+                            ext = 0
+                        }
+                    } else if what == Q_NOISE {
+                        let v = noise_at(u(code[n + 3]), col, noise, tab, perm, k, x0, z0, mut facts, mut known)
+                        yes = v >= k[u(code[n + 4])] && v <= k[u(code[n + 4]) + 1]
+                    } else if what == Q_HOLE {
+                        yes = depth <= 0
+                    } else if what == Q_STEEP {
+                        if s[12] < 0 {
+                            let north = heights[if cz > 0 { col - 1 } else { col }]
+                            let south = heights[if cz < 15 { col + 1 } else { col }]
+                            let west = heights[if cx > 0 { col - 16 } else { col }]
+                            let east = heights[if cx < 15 { col + 16 } else { col }]
+                            s[12] = if south >= north + 4 || west >= east + 4 { 1 } else { 0 }
+                        }
+                        yes = s[12] == 1
+                    } else if what == Q_PRELIM {
+                        if s[11] == std.i64.MIN { s[11] = lowest_surface(s, col, depth) }
+                        yes = y >= s[11]
+                        if yes && y - s[11] < ext { ext = y - s[11] }
+                    } else if what == Q_BAND {
+                        let shift = round_half_up(noise_at(u(code[n + 3]), col, noise, tab, perm, k, x0, z0, mut facts, mut known) * 4.0)
+                        ext = 0
+                        pc = bands[((y + shift + s[30]) % s[30]).to_u64()]
+                        break
+                    } else {
+                        ext = 0
+                        if !asked {
+                            s[0] = col.to_i64()
+                            s[1] = 2
+                            s[2] = y
+                            s[3] = above
+                            s[4] = water
+                            s[5] = edge
+                            s[6] = pc.to_i64()
+                            s[7] = 0
+                            s[14] = below
+                            return SURF_ASK
+                        }
+                        asked = false
+                        if what == Q_ASK_RULE {
+                            pc = if s[8] == NOTHING.to_i64() { code[n + 2] } else { s[8].to_i32() }
+                            continue
+                        }
+                        yes = s[8] == 1
+                    }
+                    pc = if yes { code[n + 1] } else { code[n + 2] }
+                }
+                let end = pc
+                pc = -1
+                if end != NOTHING && ((0 - end - 2) & 1) == 1 {
+                    s[0] = col.to_i64()
+                    s[1] = 2
+                    s[2] = y - 1
+                    s[3] = above
+                    s[4] = water
+                    s[5] = edge
+                    s[6] = -1
+                    s[13] = end.to_i64()
+                    return SURF_PLACE
+                }
+                if ext > 0 && only == -2 { ext = same_root(s, grid, bio, mut cubes, mut corners, mut moved, cx, y, cz, first, ext) }
+                if end != NOTHING {
+                    let block: u32 = ((0 - end - 2) >> 1).to_u32()
+                    let hi = at
+                    let lo = at - ext.to_u64()
+                    loop {
+                        let sec = hi / 16
+                        let to = if lo > sec * 16 { lo } else { sec * 16 }
+                        let n: u64 = count[sec].to_u64()
+                        runs[sec * RUNS + n] = col.to_u32() | ((hi % 16).to_u32() << 8) | ((to % 16).to_u32() << 12) | (block << 16)
+                        count[sec] = n.to_i32() + 1
+                        if to == lo { break }
+                        hi = to - 1
+                    }
+                }
+                above += ext
+                y -= ext + 1
+            }
+            step = 3
+            if bio[s[9].to_u64() * 2 + 1] & 2 != 0 {
+                s[0] = col.to_i64()
+                s[1] = 3
+                return SURF_TAIL
+            }
+        }
+        step = 0
+        col += 1
+    }
+    s[0] = 256
+    s[1] = 0
+    SURF_DONE
+}
+
+/// What each block of a section is to the walk; `of` says it for each number in the section's list.
+/// @derived net/minecraft/util/SimpleBitStorage.get
+pub fn surface_kinds(raw: [u64], width: u64, of: [u8], mut out: [u8]) {
+    let mask: u64 = (1u64 << width) - 1
+    let each = 64 / width
+    let c: u64 = 0
+    let w: u64 = 0
+    while c < 4096 {
+        let v = raw[w]
+        let end = if c + each < 4096 { c + each } else { 4096 }
+        if w > 0 && v == raw[w - 1] && end - c == each {
+            while c < end {
+                out[c] = out[c - each]
+                c += 1
+            }
+        } else {
+            while c < end {
+                out[c] = of[v & mask]
+                v = v >> width
+                c += 1
+            }
+        }
+        w += 1
+    }
+}
+
+/// Puts the named blocks of a section in its packed numbers, from the `from`th on; stops at the first whose number (`ids`) is not known yet and answers which.
+/// `placed` counts them by kind.
+/// @derived net/minecraft/util/SimpleBitStorage.set
+pub fn surface_put(mut raw: [u64], width: u64, kinds: [u8], runs: [u32], from: u64, ids: [i32], mut placed: [i32]) -> u64 {
+    let mask: u64 = (1u64 << width) - 1
+    let each = 64 / width
+    let i = from
+    while i < runs.len() {
+        let r = runs[i]
+        let col: u64 = (r & 255).to_u64()
+        let hi: u64 = ((r >> 8) & 15).to_u64()
+        let lo: u64 = ((r >> 12) & 15).to_u64()
+        let block: u64 = (r >> 16).to_u64()
+        let cell = (col % 16) * 16 + col / 16
+        let y = hi + 1
+        let n: i32 = 0
+        while y > lo {
+            y -= 1
+            let c = y * 256 + cell
+            if kinds[c] != K_STONE { continue }
+            if ids[block] < 0 { return i }
+            let by = (c % each) * width
+            raw[c / each] = (raw[c / each] & ~(mask << by)) | (ids[block].to_u64() << by)
+            n += 1
+        }
+        placed[block] += n
+        i += 1
+    }
+    i
+}
