@@ -130,6 +130,37 @@ priv fn pack_settle_item(mut host: WorldHost, id: i32, at: u64) needs { std.sys.
     }
 }
 
+/// Parses a mod's item compound through the game's own loader so `Item.verifyComponentsAfterLoad` runs
+/// and populates its components.
+///
+/// @derived net/minecraft/world/item/ItemStack.parseOptional
+pub fn pack_parse_stack(mut host: WorldHost, item: anvil.NbtCompound) -> Option<ItemStack> needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() { return .None }
+    let id: str = mc_world.compound_str_or(item, "id", "")
+    if !id.contains(":") || id.starts_with("minecraft:") { return .None }
+    let parsed = try {
+        let wire = std.bytes.Bytes.with_capacity(128u64)
+        network_nbt(item, mut wire)
+        let buffer = host.pack.buffer(wire.view_of())?
+        let tag = host.pack.hold(pack_object(mut host, buffer, "method_10798", "()Lnet/minecraft/class_2487;", [])?)
+        let registries = host.pack.object(host.pack.vm.view_of()[0u64].state.image.server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
+        let made = pack_static(mut host, "net/minecraft/class_1799", "method_57359", "(Lnet/minecraft/class_7225$$class_7874;Lnet/minecraft/class_2487;)Lnet/minecraft/class_1799;", [.Ref { id: registries }, .Ref { id: tag }])?
+        let .Some(.Ref { id: stack }) = made else { fail PackFault.Stopped { why: "no stack" } }
+        pack_read_stack(mut host, stack)?
+    }
+    host.pack.let_go()
+    match parsed {
+        .Ok(st) => {
+            if st.data.extra != 0 { pack_settle_items(mut host) }
+            .Some(st)
+        },
+        .Err(.Stopped { why }) => {
+            std.sys.Stdio.eprintln("mchyper-blood: $id could not be parsed: $why")
+            .None
+        },
+    }
+}
+
 /// Asks the pack for the missing form of every content that came in only one: saved items as sent, and sent ones as saved.
 ///
 /// @derived net/minecraft/core/component/DataComponentPatch

@@ -532,7 +532,7 @@ pub fn weather_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: Wor
 /// `/summon <entity> [<x y z> [<data>]]`.
 ///
 /// @derived net/minecraft/server/commands/SummonCommand.createEntity
-pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 2u64 || tokens.len() == 3u64 || tokens.len() == 4u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
     let kind: str = if tokens[1].starts_with("minecraft:") { tokens[1][10u64..tokens[1].len()].clone() } else { tokens[1].clone() }
     let (x, y, z): (f64, f64, f64) = (asker.x, asker.y, asker.z)
@@ -569,7 +569,7 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         host.mech.orbs.push(ExperienceOrb { entity_id: id, dim: asker.dim, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, value: mc_world.compound_int_or(tags, "Value", 0), count: std.num.max(mc_world.compound_int_or(tags, "Count", 1), 1), age: mc_world.compound_int_or(tags, "Age", 0) })
         keep_summoned(mut host, id, kind, tags)
     } else if kind == "item" {
-        let stack: ItemStack = if tags.find_index("Item") is .Some(at) && tags.entries[at].tag is .Compound { compound: held } { read_slot(held, mut host.books) } else { ItemStack.empty() }
+        let stack: ItemStack = if tags.find_index("Item") is .Some(at) && tags.entries[at].tag is .Compound { compound: held } { pack_parse_stack(mut host, held) ?? read_slot(held, mut host.books) } else { ItemStack.empty() }
         if stack.is_empty() { return refused("commands.summon.failed", []) }
         let _drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, stack, x, y, z)
         let last: u64 = host.drops.items.len() - 1u64
@@ -583,6 +583,7 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         host.drops.items[last].vy = going[1]
         host.drops.items[last].vz = going[2]
         host.drops.items[last].pickup_delay = std.num.max(mc_world.compound_int_or(tags, "PickupDelay", 0), 0).to_i64().to_u64().to_u16()
+        host.drops.items[last].weightless = (pd_int(tags, "NoGravity") ?? 0i64) != 0i64
         keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
         named = host.books.item_words(stack)
