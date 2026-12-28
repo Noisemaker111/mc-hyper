@@ -18,6 +18,7 @@ import { gunzipSync } from "node:zlib";
 import { stockFolder } from "../server/pack.ts";
 import { ROOT, things } from "./list.ts";
 
+const PRODUCT = "Hyper MC server against vanilla's own code";
 const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
 const sha = (...parts: (string | Buffer)[]) => { const h = createHash("sha256"); for (const p of parts) h.update(p); return h.digest("hex").slice(0, 20); };
 const args = process.argv.slice(2), json = args.includes("--json"), wanted = args.filter((a) => !a.startsWith("--"));
@@ -102,7 +103,12 @@ async function main() {
   for (const t of out.keys()) if (!names.has(t)) throw new Error(`${t} was asked about and is not on the list`);
   const features = Object.fromEntries([...out].map(([t, r]) => [t, r.wrong === 0]));
   const matched = Object.values(features).filter(Boolean).length;
-  if (json) return console.log(JSON.stringify({ product: "server-numbers", matched, total: list.length, asked: out.size, features }));
+  if (json) {
+    // As the queue reads a score: how much of each kind, the whole list counted, and each thing asked about.
+    const families: Record<string, { matched: number; total: number }> = {};
+    for (const t of list) { const f = (families[t.kind] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(features[`${t.kind}/${t.name}`] === true); }
+    return console.log(JSON.stringify({ product: PRODUCT, matched, total: list.length, asked: out.size, families, features: Object.entries(features).map(([id, pass]) => ({ id, pass })) }));
+  }
 
   const shown = [...out].filter(([t, r]) => r.wrong && wanted.length && wanted.some((w) => t.includes(w)));
   for (const [t, r] of shown.slice(0, 40)) {
@@ -129,4 +135,4 @@ async function main() {
   for (const r of out.values()) { answers += r.right + r.wrong; right += r.right; }
   console.log(`\n${matched} of ${list.length} things match vanilla's own code; ${out.size} have been asked about, ${right} of ${answers} answers right  (built in ${((built - from) / 1000).toFixed(1)} s, asked in ${((performance.now() - built) / 1000).toFixed(1)} s)`);
 }
-main().catch((e) => { if (json) console.log(JSON.stringify({ product: "server-numbers", finished: false, error: String(e.message ?? e).slice(0, 2000) })); else console.error(String(e.message ?? e)); process.exit(1); });
+main().catch((e) => { if (json) console.log(JSON.stringify({ product: PRODUCT, finished: false, error: String(e.message ?? e).slice(0, 2000) })); else console.error(String(e.message ?? e)); process.exit(1); });

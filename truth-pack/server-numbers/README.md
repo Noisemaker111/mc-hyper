@@ -5,7 +5,7 @@ What Minecraft 1.21.1's own server code answers, and how much of it MC Hyper ans
 ```
 bun truth-pack/server-numbers/score.ts                   # the score, by kind, and what your change made right or wrong
 bun truth-pack/server-numbers/score.ts sugar_cane        # each wrong answer of whatever has that in its name, vanilla's beside ours
-bun truth-pack/server-numbers/score.ts --json            # {product, matched, total, asked, features: {"<kind>/<thing>": true|false}}; with no score, {product, finished: false, error} and exit 1
+bun truth-pack/server-numbers/score.ts --json            # {product, matched, total, asked, families: {<kind>: {matched, total}}, features: [{id, pass}]}; with no score, {product, finished: false, error} and exit 1
 bun truth-pack/server-numbers/list.ts                    # everything the server has, by kind, and what our sources claim of it
 bun truth-pack/server-numbers/list.ts block-randomTick   # one kind, with what is not claimed and the vanilla method that decides it
 ```
