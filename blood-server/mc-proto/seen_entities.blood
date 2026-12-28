@@ -1,0 +1,154 @@
+/// What the conditions of advancements see: a player, a mob, a thing thrown, and the places they are in, as they are now.
+///
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.createContext
+namespace mc_proto
+
+/// An item with every component it is saved with.
+///
+/// @derived net/minecraft/world/item/ItemStack.save
+pub fn held_item(item: ItemStack, books: BookStore) -> Held {
+    if item.is_empty() { return Held {} }
+    match slot_tag(0u64, item, books) {
+        .Compound { compound } => Held { item, saved: move compound },
+        _ => Held { item },
+    }
+}
+
+/// Whether smoke comes up through a block from a lit campfire below.
+///
+/// @derived net/minecraft/world/level/block/CampfireBlock.isSmokeyPos
+priv fn smoke_reaches(host: WorldHost, dim: u8, at: mc_world.BlockPos) -> bool {
+    for down in 1i32..=5i32 {
+        let state: u32 = block_at(host, dim, off(at, 0, -down, 0))
+        if is_lit_campfire(state) { return true }
+        if blocks_smoke(host, state) { return is_lit_campfire(block_at(host, dim, off(at, 0, -down - 1, 0))) }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/CampfireBlock.isLitCampfire
+priv fn is_lit_campfire(state: u32) -> bool { (is_block(state, "campfire") || is_block(state, "soul_campfire")) && is_on(state, "lit") }
+
+/// Whether a body could stand in the way of smoke up the middle of a block.
+///
+/// @derived net/minecraft/world/level/block/CampfireBlock.VIRTUAL_FENCE_POST
+priv fn blocks_smoke(host: WorldHost, state: u32) -> bool {
+    let boxes: Vec<Box> = []
+    push_boxes(mut boxes, host.books.pack.facts, state, mc_world.BlockPos { x: 0, y: 0, z: 0 }, false)
+    for b in boxes.view_of() { if b.lo[0u64] < 0.625 && b.hi[0u64] > 0.375 && b.lo[2u64] < 0.625 && b.hi[2u64] > 0.375 { return true } }
+    false
+}
+
+/// A place in a world. Its structures are looked up only where one is asked for.
+///
+/// @derived net/minecraft/advancements/critereon/LocationPredicate.matches
+pub fn spot_at(mut host: WorldHost, dim: u8, x: f64, y: f64, z: f64) -> Spot {
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    host.swap_dim(dim)
+    let biome: str = biome_at(host, at)
+    host.swap_dim(dim)
+    Spot { x, y, z, dim: dim_resource_name(dim), biome, block: block_at(host, dim, at), smokey: smoke_reaches(host, dim, at) }
+}
+
+/// The middle of a block, as a place.
+///
+/// @derived net/minecraft/advancements/critereon/ItemUsedOnLocationTrigger.trigger
+pub fn block_spot(mut host: WorldHost, dim: u8, at: mc_world.BlockPos) -> Spot { spot_at(mut host, dim, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5) }
+
+/// Something done to a block that is now `state`, with an item in hand and the blocks right round it.
+///
+/// @derived net/minecraft/advancements/critereon/ItemUsedOnLocationTrigger.trigger
+pub fn block_feat(mut host: WorldHost, trigger: str, dim: u8, at: mc_world.BlockPos, state: u32, item: ItemStack) -> Feat {
+    let around: Vec<((i32, i32, i32), Spot)> = []
+    let sides: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    for d in sides { around.push((d, block_spot(mut host, dim, off(at, d.0, d.1, d.2)))) }
+    let spot = block_spot(mut host, dim, at)
+    spot.block = state
+    let about: str = mc_world.state_name(state)
+    Feat { trigger: trigger.clone(), about, item: held_item(item, host.books), spot: .Some(move spot), around: move around }
+}
+
+/// A player as they are now.
+///
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
+pub fn see_player(conn: ConnState, mut host: WorldHost) -> Seen {
+    let held: u64 = conn.held_slot.to_i64().to_u64()
+    let hand: ItemStack = if held < conn.hotbar.len() { conn.hotbar[held] } else { ItemStack.empty() }
+    let worn: Vec<Held> = []
+    for item in [hand, conn.offhand, conn.armor[3u64], conn.armor[2u64], conn.armor[1u64], conn.armor[0u64], ItemStack.empty()] { worn.push(held_item(item, host.books)) }
+    Seen {
+        kind: "minecraft:player",
+        spot: spot_at(mut host, conn.dimension, conn.x, conn.y, conn.z),
+        ground: spot_at(mut host, conn.dimension, conn.x, conn.y - 0.00001, conn.z),
+        worn: move worn,
+        effects: conn.effects.clone(),
+        on_ground: conn.on_ground,
+        on_fire: conn.fire_ticks > 0,
+        crouching: conn.sneaking,
+        sprinting: conn.sprinting,
+        flying: conn.flying || conn.gliding,
+    }
+}
+
+/// A mob as it is now.
+///
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
+pub fn see_mob(mut host: WorldHost, mi: u64) -> Seen {
+    let mv = host.mobs.mobs.view_of()
+    let (id, kind, x, y, z, age): (i32, u8, f64, f64, f64, i32) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.age[mi])
+    let tags = mob_tags(host, mi)
+    let worn: Vec<Held> = []
+    for slot in 0u64..6u64 {
+        let saved = mob_gear_in(tags, slot)
+        worn.push(if saved.is_empty() { Held {} } else { Held { item: read_slot(saved, mut host.books), saved: move saved } })
+    }
+    let body = compound_at(tags, "body_armor_item")
+    worn.push(if body.is_empty() { Held {} } else { Held { item: read_slot(body, mut host.books), saved: move body } })
+    let on_fire: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && host.mech.mob_exposure[mi].fire_ticks > 0
+    let baby: bool = age < 0 || tag_is_young(tags)
+    Seen {
+        kind: "minecraft:${mc_tick.mob_kind_name(kind)}",
+        spot: spot_at(mut host, DIM_OVERWORLD, x, y, z),
+        ground: spot_at(mut host, DIM_OVERWORLD, x, y - 0.00001, z),
+        tags: move tags,
+        worn: move worn,
+        baby,
+        on_ground: true,
+        on_fire,
+    }
+}
+
+/// Something with no life of its own: an arrow, a fireball, a lightning bolt.
+///
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
+pub fn see_thing(mut host: WorldHost, kind: str, dim: u8, x: f64, y: f64, z: f64) -> Seen {
+    Seen { kind: "minecraft:$kind", spot: spot_at(mut host, dim, x, y, z) }
+}
+
+/// A blow a player gave, by hand or by something they shot.
+///
+/// @derived net/minecraft/advancements/critereon/DamagePredicate.matches
+pub fn see_strike(conn: ConnState, mut host: WorldHost, hit: MobHit, taken: f32) -> Strike {
+    let by: Vec<Seen> = [see_player(conn, mut host)]
+    let direct: Vec<Seen> = if hit.direct_eid == hit.cause_eid { by.clone() } else {
+        let shot: Option<(str, f64, f64, f64)> = for a in host.mech.arrows.view_of() {
+            if a.entity_id == hit.direct_eid { break .Some((if a.trident { "trident" } else { "arrow" }, a.x, a.y, a.z)) }
+        } else { .None }
+        match shot {
+            .Some((kind, x, y, z)) => [see_thing(mut host, kind, conn.dimension, x, y, z)],
+            .None => [],
+        }
+    }
+    Strike { source: hit.source, dealt: hit.dmg, taken, direct: move direct, by: move by }
+}
+
+/// The young of two mobs of a kind, before it is born. Those that lay eggs have none yet.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.finalizeSpawnChildFromBreeding
+pub fn see_litter(kind: u8) -> Vec<Seen> {
+    let name: str = mc_tick.mob_kind_name(kind)
+    if name == "turtle" || name == "frog" || name == "sniffer" { return [] }
+    let bare: Vec<Held> = []
+    for _ in 0u64..7u64 { bare.push(Held {}) }
+    [Seen { kind: "minecraft:$name", worn: move bare, baby: true }]
+}
