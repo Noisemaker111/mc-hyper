@@ -80,7 +80,7 @@ pub fn weather_column(mut slots: Vec<SessionSlot>, mut host: WorldHost, x: i32, 
     let given: Falls = sky_gives(host, below)
     let cold: bool = given == .Snow
     if cold && below.y >= mc_world.CHUNK_MIN_Y && short_name(get_block_or_air(host, below)) == "water" && fluid_of(get_block_or_air(host, below)).source && lit_at(mut host, below).0 < 10 {
-        let open: bool = for side in ROUND.view_of() { if fluid_of(get_block_or_air(host, step(below, side))).kind != FLUID_WATER { break true } } else { false }
+        let open: bool = for side in ROUND { if fluid_of(get_block_or_air(host, step(below, side))).kind != FLUID_WATER { break true } } else { false }
         if open { let _ = put_state(mut host, below, block_named("ice"), 3u32) }
     }
     if !host.rains() { return }
@@ -136,7 +136,7 @@ priv fn fill_cauldron(mut host: WorldHost, at: mc_world.BlockPos, given: Falls) 
     if name == "cauldron" {
         let _ = put_state(mut host, at, block_named(filled), 3u32)
     } else if name == filled && shape_prop(state, "level") != "3" {
-        let _ = put_state(mut host, at, shape_with(state, "level", "${row_number(shape_prop(state, "level")) + 1u64}"), 3u32)
+        let _ = put_state(mut host, at, shape_with(state, "level", "${(std.num.parse_u64(shape_prop(state, "level")) catch { _ => 0u64 }) + 1u64}"), 3u32)
     }
 }
 
@@ -413,8 +413,8 @@ priv fn bolt_hits_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64,
         "pig" => if !peace {
             if turn_into(mut slots, mut host, mi, "zombified_piglin", false) is .Some(ni) {
                 let b = newborn(host, ni, 0.0f32)
-                b.wear(MAIN_HAND, "golden_sword")
-                b.flag("PersistenceRequired", true)
+                set_gear(mut b.tags, MAIN_HAND, one_item("golden_sword"))
+                b.tags.set("PersistenceRequired", nbt_flag(true))
                 settle_born(mut host, ni, move b)
             }
             return
