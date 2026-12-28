@@ -470,11 +470,14 @@ public final class HyperSurface implements BlockColumn {
         if (w.low) for (int i = 0; i < 4; i++) s.put(25 + i, noise.preliminarySurfaceLevel(x0 + (i & 1) * 16, z0 + (i >> 1) * 16));
         s.put(29, w.depthRandom);
         s.put(30, Math.max(1, t.bands.capacity() / 4));
+        // where a mod has its own code beside every column, the walk is entered as often
+        long sAt = Moves.address(sB), codeAt = Moves.address(t.code), kAt = Moves.address(t.k), seedsAt = Moves.address(t.seeds), noiseAt = Moves.address(t.noise), tabAt = Moves.address(t.tab), permAt = Moves.address(t.perm), bandsAt = Moves.address(t.bands);
+        long heightsAt = Moves.address(heightsB), bioAt = Moves.address(bioB), gridAt = Moves.address(grid), kindsAt = Moves.address(kinds), factsAt = Moves.address(facts), knownAt = Moves.address(known);
+        long cubesAt = Moves.address(cubes), cornersAt = Moves.address(corners), movedAt = Moves.address(moved), runsAt = Moves.address(runs), countAt = Moves.address(count);
         while (true) {
-            int why = (int) SurfaceNative.walk(Moves.address(sB), 32, Moves.address(t.code), t.code.capacity() / 4, Moves.address(t.k), t.k.capacity() / 8, Moves.address(t.seeds), t.seeds.capacity() / 8, Moves.address(t.noise), t.noise.capacity() / 4,
-                Moves.address(t.tab), t.tab.capacity() / 8, Moves.address(t.perm), t.perm.capacity(), Moves.address(t.bands), t.bands.capacity() / 4, Moves.address(heightsB), 256, Moves.address(bioB), 512, Moves.address(grid), 36L * high,
-                Moves.address(kinds), (long) ns * CELLS, Moves.address(facts), noises * 256L, Moves.address(known), noises * 16L, Moves.address(cubes), 36L * high, Moves.address(corners), 108L * high, Moves.address(moved), 36L * high,
-                Moves.address(runs), (long) ns * CELLS, Moves.address(count), ns);
+            int why = (int) SurfaceNative.walk(sAt, 32, codeAt, t.code.capacity() / 4, kAt, t.k.capacity() / 8, seedsAt, t.seeds.capacity() / 8, noiseAt, t.noise.capacity() / 4, tabAt, t.tab.capacity() / 8, permAt, t.perm.capacity(),
+                bandsAt, t.bands.capacity() / 4, heightsAt, 256, bioAt, 512, gridAt, 36L * high, kindsAt, (long) ns * CELLS, factsAt, noises * 256L, knownAt, noises * 16L, cubesAt, 36L * high, cornersAt, 108L * high, movedAt, 36L * high,
+                runsAt, (long) ns * CELLS, countAt, ns);
             if (why == DONE) break;
             int c = (int) s.get(0), dx = c >> 4, dz = c & 15, x = x0 + dx, z = z0 + dz;
             if (why == HEAD) {
