@@ -214,11 +214,11 @@ priv fn pack_put_effects(player: u32, gone: [i32], given: [ActiveEffect], mut ho
     }
 }
 
-/// The methods that are a player's own tick, class and method, outermost first. The Blood server does what the game does
-/// in them; what mods added to them runs on the double.
+/// The methods that are a player's own tick, outermost first. The Blood server does what the game does in them; what mods
+/// added to them runs on the double.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.tick, doTick, net/minecraft/world/entity/player/Player.tick, aiStep
-priv const PLAYER_TICKS: str = "class_3222.method_5773 class_3222.method_14226 class_1657.method_5773 class_1309.method_5773 class_1297.method_5773 class_1309.method_5670 class_1297.method_5670 class_1657.method_6007 class_1309.method_6007"
+priv const PLAYER_TICKS: str = "method_5773 method_14226 method_5670 method_6007"
 
 priv const CALLBACK_INFO: str = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
 
@@ -229,10 +229,13 @@ priv const CALLBACK_INFO: str = "org/spongepowered/asm/mixin/injection/callback/
 fn pack_tick_hooks(player: u32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let hooks: Vec<str> = if host.pack.side.hooks is .Some(found) { found.clone() } else {
         let found: Vec<str> = []
+        let seen: Vec<str> = []
         for tick in PLAYER_TICKS.split(" ") {
-            let parts = tick.split(".")
-            for h in host.pack.vm.view_of()[0u64].mixin_hooks("net/minecraft/${parts[0u64]}", parts[1u64].clone(), "()V") { found.push(h.clone()) }
+            for h in host.pack.vm.view_of()[0u64].mixin_hooks(player, tick.clone(), "()V") {
+                if h.starts_with("?") { seen.push(h.clone()) } else { found.push(h.clone()) }
+            }
         }
+        if found.is_empty() { std.sys.Stdio.eprintln("mchyper-blood: looked for hooks on the player's tick in ${std.text.join(seen.clone(), " ")}") }
         host.pack.side.hooks = .Some(found.clone())
         std.sys.Stdio.eprintln("mchyper-blood: ${found.len()} mod hooks run on the player's tick ${std.text.join(found.clone(), " ")}")
         found
