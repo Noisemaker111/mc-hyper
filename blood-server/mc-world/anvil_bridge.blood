@@ -1221,7 +1221,7 @@ pub fn put_chunk_ticks(mut root: anvil.NbtRoot, ticks: [SavedTick]) {
 }
 
 /// Block entities whose contents MC Hyper reads; every other one stays as its NBT.
-priv const BLOCK_ENTITY_IDS: str = "minecraft:chest minecraft:trapped_chest minecraft:barrel minecraft:shulker_box minecraft:crafter minecraft:furnace minecraft:blast_furnace minecraft:smoker minecraft:brewing_stand minecraft:hopper minecraft:dispenser minecraft:dropper minecraft:sign minecraft:hanging_sign minecraft:lectern minecraft:comparator minecraft:chiseled_bookshelf"
+priv const BLOCK_ENTITY_IDS: str = "minecraft:chest minecraft:trapped_chest minecraft:barrel minecraft:shulker_box minecraft:crafter minecraft:furnace minecraft:blast_furnace minecraft:smoker minecraft:brewing_stand minecraft:hopper minecraft:dispenser minecraft:dropper minecraft:sign minecraft:hanging_sign minecraft:lectern minecraft:comparator minecraft:chiseled_bookshelf minecraft:decorated_pot"
 
 /// Block entities whose own data stays in tags, outside the inventory and furnace codecs.
 priv const KEPT_AS_TAGS: str = "minecraft:campfire minecraft:beacon minecraft:conduit minecraft:mob_spawner minecraft:beehive minecraft:daylight_detector minecraft:bed minecraft:end_portal minecraft:ender_chest minecraft:sculk_sensor minecraft:calibrated_sculk_sensor minecraft:sculk_shrieker"
@@ -1264,7 +1264,8 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
         }
 
         let items: Vec<DiskSlotItem> = []
-        if bc.find_index("Items") is .Some(it_idx) {
+        let single = single_item_key(id_str)
+        if single.is_empty() && bc.find_index("Items") is .Some(it_idx) {
             if bc.entries[it_idx].tag is .List { list: item_list } {
                 for j in 0u64..item_list.items.len() {
                     let .Compound { compound: ic } = item_list.items[j] else { continue }
@@ -1304,9 +1305,8 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             }
         }
 
-        // A lectern holds its one book beside `Items`.
-        if id_str == "minecraft:lectern" && bc.find_index("Book") is .Some(at) && bc.entries[at].tag is .Compound { compound: ic } {
-            let entry = DiskSlotItem { slot: 0u8, item_id_str: compound_str_or(ic, "id", ""), count: 1, data: anvil.NbtCompound.new() }
+        if !single.is_empty() && bc.find_index(single) is .Some(at) && bc.entries[at].tag is .Compound { compound: ic } {
+            let entry = DiskSlotItem { slot: 0u8, item_id_str: compound_str_or(ic, "id", ""), count: compound_int_or(ic, "count", 1), data: anvil.NbtCompound.new() }
             read_item_components(ic, mut entry)
             items.push(move entry)
         }
@@ -1363,6 +1363,7 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
                 if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
             }
         }
+        if id_str == "minecraft:decorated_pot" && bc.find_index("sherds") is .Some(i) { kept.push(bc.entries[i].clone()) }
         if id_str == "minecraft:chiseled_bookshelf" && bc.find_index("last_interacted_slot") is .Some(i) { kept.push(bc.entries[i].clone()) }
         for key in ["CustomName", "Lock", "components"] {
             if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
@@ -1398,6 +1399,15 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
     anvil.NbtTag.Compound { compound: move out }
 }
 
+/// Containers that write one stack directly, without a slot number.
+priv fn single_item_key(id: str) -> str {
+    match id {
+        "minecraft:lectern" => "Book",
+        "minecraft:decorated_pot" => "item",
+        _ => "",
+    }
+}
+
 priv fn block_entity_nbt_of_fields(be: DiskBlockEntity) -> anvil.NbtTag {
     let c = anvil.NbtCompound.with_capacity(12u64)
     c.push("id", anvil.NbtTag.String { v: be.id.clone() })
@@ -1426,15 +1436,15 @@ priv fn block_entity_nbt_of_fields(be: DiskBlockEntity) -> anvil.NbtTag {
         ft.push("has_glowing_text", anvil.NbtTag.Byte { v: 0i8 })
         ft.push("messages", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move msgs) })
         c.push("front_text", anvil.NbtTag.Compound { compound: move ft })
-    } else if be.id == "minecraft:lectern" {
+    } else if !single_item_key(be.id).is_empty() && be.loot_table == "" {
         if be.items.len() > 0u64 {
             let it = be.items[0]
-            let book = anvil.NbtCompound.with_capacity(3u64)
-            book.push("id", anvil.NbtTag.String { v: it.item_id_str.clone() })
-            book.push("count", anvil.NbtTag.Int { v: 1 })
-            push_item_components(mut book, it)
-            c.push("Book", anvil.NbtTag.Compound { compound: move book })
-            c.push("Page", anvil.NbtTag.Int { v: be.page })
+            let stack = anvil.NbtCompound.with_capacity(3u64)
+            stack.push("id", anvil.NbtTag.String { v: it.item_id_str.clone() })
+            stack.push("count", anvil.NbtTag.Int { v: it.count })
+            push_item_components(mut stack, it)
+            c.push(single_item_key(be.id), anvil.NbtTag.Compound { compound: move stack })
+            if be.id == "minecraft:lectern" { c.push("Page", anvil.NbtTag.Int { v: be.page }) }
         }
     } else if be.id == "minecraft:comparator" {
         c.push("OutputSignal", anvil.NbtTag.Int { v: be.signal })
@@ -1520,7 +1530,7 @@ priv fn over_stored_block_entity(stored: anvil.NbtCompound, built: anvil.NbtComp
     let out = anvil.NbtCompound.with_capacity(stored.entries.len() + built.entries.len())
     for e in stored.entries.view_of() {
         // These go away when the block no longer has them.
-        let gone: bool = (e.name == "Items" || e.name == "Book" || e.name == "Page" || e.name == "LootTable" || e.name == "LootTableSeed") && !built.contains(e.name)
+        let gone: bool = (e.name == "Items" || e.name == "item" || e.name == "sherds" || e.name == "Book" || e.name == "Page" || e.name == "LootTable" || e.name == "LootTableSeed") && !built.contains(e.name)
         if !gone { out.push(e.name.clone(), e.tag.clone()) }
     }
     for e in built.entries.view_of() {
