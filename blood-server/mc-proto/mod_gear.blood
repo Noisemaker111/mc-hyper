@@ -1,0 +1,106 @@
+/// What the mods say of the things a player holds and wears: how they change the player's attributes, and whether the
+/// weapon sweeps. A mod may answer by what an item holds (a sabre that is switched on, a tool's charge), so the item in
+/// each place is asked about again whenever it or its data changes.
+namespace mc_proto
+
+/// A place of a player's gear and what the mods said of the item last seen there.
+pub struct PackGear {
+    item: i32 = -1
+    extra: i32 = 0
+    /// The mods were asked: `changes` stands for the game's own table.
+    asked: bool = false
+    changes: Vec<AttributeChange> = []
+    sweeps: bool = false
+}
+
+/// `EquipmentSlot`'s MAINHAND, HEAD, CHEST, LEGS, FEET and OFFHAND, in the order of `gear_in`.
+///
+/// @derived net/minecraft/world/entity/EquipmentSlot
+priv const GEAR_PLACES: [str; 6] = ["field_6173", "field_6169", "field_6174", "field_6172", "field_6166", "field_6171"]
+
+/// @derived net/minecraft/world/entity/player/Player.getItemBySlot
+priv fn gear_in(conn: ConnState, place: u64) -> ItemStack { if place == 0u64 { held_stack(conn) } else if place <= ARMOR_SLOTS { conn.armor[place - 1u64] } else { conn.offhand } }
+
+/// Everything the gear of a player changes: what the mods said of theirs, and the game's own table for the rest.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.collectEquipmentChanges
+pub fn gear_changes(mut out: Vec<AttributeChange>, conn: ConnState) {
+    let named: [str; 6] = ["mainhand", "head", "chest", "legs", "feet", "offhand"]
+    for i in 0u64..named.len() {
+        let st: ItemStack = gear_in(conn, i)
+        if i < conn.pack_gear.len() && conn.pack_gear.view_of()[i].asked {
+            for c in conn.pack_gear.view_of()[i].changes.view_of() { out.push(c.clone()) }
+        } else if !st.is_empty() { item_changes(mut out, st.item_id, named[i]) }
+    }
+}
+
+/// Whether what the player holds sweeps, as the mods say of it; none when it is not theirs to say.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+pub fn gear_sweeps(conn: ConnState) -> Option<bool> { if !conn.pack_gear.is_empty() && conn.pack_gear.view_of()[0u64].asked { .Some(conn.pack_gear.view_of()[0u64].sweeps) } else { .None } }
+
+/// What `stack` changes of who has it in `slot`, by the question the game itself asks: its own modifiers, or its item's
+/// where it has none; under NeoForge, after every mod that listens has had its say.
+///
+/// @derived net/minecraft/world/item/ItemStack.forEachModifier
+priv fn pack_modifiers(mut host: WorldHost, stack: u32, slot: u32) -> Vec<AttributeChange> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let all: u32 = if host.pack.neoforge {
+        pack_object(mut host, stack, "getAttributeModifiers", "()Lnet/minecraft/class_9285;", [])?
+    } else {
+        let kind = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_9334", "field_49636")
+        pack_object(mut host, stack, "method_57824", "(Lnet/minecraft/class_9331;)Ljava/lang/Object;", [.Ref { id: kind }])?
+    }
+    let entries: Vec<u32> = if all == 0u32 { [] } else { host.pack.listed(pack_object(mut host, host.pack.hold(all), "comp_2393", "()Ljava/util/List;", [])?)? }
+    if entries.is_empty() && !host.pack.neoforge {
+        let item = pack_object(mut host, stack, "method_7909", "()Lnet/minecraft/class_1792;", [])?
+        let own = host.pack.hold(pack_object(mut host, item, "method_7844", "()Lnet/minecraft/class_9285;", [])?)
+        entries = host.pack.listed(pack_object(mut host, own, "comp_2393", "()Ljava/util/List;", [])?)?
+    }
+    let registry = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41190")
+    let out: Vec<AttributeChange> = []
+    for entry in entries.view_of() {
+        let group = pack_object(mut host, entry, "comp_2397", "()Lnet/minecraft/class_9274;", [])?
+        if host.pack.number(group, "method_57286", "(Lnet/minecraft/class_1304;)Z", [.Ref { id: slot }])? == 0i32 { continue }
+        let attribute = pack_object(mut host, pack_object(mut host, entry, "comp_2395", "()Lnet/minecraft/class_6880;", [])?, "comp_349", "()Ljava/lang/Object;", [])?
+        let modifier = pack_object(mut host, entry, "comp_2396", "()Lnet/minecraft/class_1322;", [])?
+        out.push(AttributeChange {
+            attribute: host.pack.number(registry, "method_10206", "(Ljava/lang/Object;)I", [.Ref { id: attribute }])?,
+            id: host.pack.text(pack_object(mut host, modifier, "comp_2447", "()Lnet/minecraft/class_2960;", [])?, "toString")?,
+            amount: pack_double(mut host, modifier, "comp_2449")?,
+            operation: host.pack.number(pack_object(mut host, modifier, "comp_2450", "()Lnet/minecraft/class_1322$$class_1323;", [])?, "method_56082", "()I", [])?.to_i64().to_u64().to_u8(),
+        })
+    }
+    out
+}
+
+/// Whether a full blow with `stack` sweeps: NeoForge asks the item, the game itself whether it is a sword.
+///
+/// @derived net/minecraft/world/entity/player/Player.attack
+priv fn pack_sweeps(mut host: WorldHost, stack: u32) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if !host.pack.neoforge { return host.pack.is_a(pack_object(mut host, stack, "method_7909", "()Lnet/minecraft/class_1792;", [])?, "net/minecraft/class_1829") }
+    host.pack.game_class("net/neoforged/neoforge/common/ItemAbilities")?
+    let sweep = host.pack.vm.view_of()[0u64].static_object("net/neoforged/neoforge/common/ItemAbilities", "SWORD_SWEEP")
+    host.pack.number(stack, "canPerformAction", "(Lnet/neoforged/neoforge/common/ItemAbility;)Z", [.Ref { id: sweep }])? != 0i32
+}
+
+/// Asks the mods about whatever has changed in a player's hands and on their body since the last tick, which is when the game
+/// looks at it too. The game's own items without data of a mod's or a command's are not asked about.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates
+priv fn pack_look_at_gear(mut conn: ConnState, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for i in 0u64..GEAR_PLACES.len() {
+        let st: ItemStack = gear_in(conn, i)
+        let item: i32 = if st.is_empty() { -1i32 } else { st.item_id }
+        if conn.pack_gear.len() <= i { conn.pack_gear.push(PackGear {}) }
+        if conn.pack_gear.view_of()[i].item == item && conn.pack_gear.view_of()[i].extra == st.data.extra { continue }
+        let now = PackGear { item, extra: st.data.extra }
+        if is_pack_item(host, st) || item >= 0i32 && st.data.extra != 0i32 {
+            let stack = pack_stack(mut host, st)?
+            let slot = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1304", GEAR_PLACES[i])
+            now.changes = pack_modifiers(mut host, stack, slot)?
+            now.sweeps = i == 0u64 && pack_sweeps(mut host, stack)?
+            now.asked = true
+        }
+        conn.pack_gear[i] = move now
+    }
+}

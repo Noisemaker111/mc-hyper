@@ -50,6 +50,22 @@ final class Hooks {
         return null;
     }
 
+    /**
+     * A public way in to `m`, "mchyper$open$" and its name, that calls it as its own class does. The method keeps the access it has: made public, a mod's
+     * method of the same name would take its place, and made final too, a mod that opened it to override it could not load.
+     */
+    static void door(ClassNode c, MethodNode m) {
+        boolean still = (m.access & Opcodes.ACC_STATIC) != 0;
+        MethodNode d = new MethodNode(Opcodes.ASM9, Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC | m.access & Opcodes.ACC_STATIC, "mchyper$open$" + m.name, m.desc, null, null);
+        int at = 0;
+        if (!still) d.instructions.add(new VarInsnNode(Opcodes.ALOAD, at++));
+        for (Type t : Type.getArgumentTypes(m.desc)) { d.instructions.add(new VarInsnNode(t.getOpcode(Opcodes.ILOAD), at)); at += t.getSize(); }
+        d.instructions.add(new MethodInsnNode(still ? Opcodes.INVOKESTATIC : (m.access & Opcodes.ACC_PRIVATE) != 0 ? Opcodes.INVOKESPECIAL : Opcodes.INVOKEVIRTUAL, c.name, m.name, m.desc, false));
+        d.instructions.add(new InsnNode(Type.getReturnType(m.desc).getOpcode(Opcodes.IRETURN)));
+        d.maxLocals = d.maxStack = Math.max(at, 2);
+        c.methods.add(d);
+    }
+
     /** The mixin class a method was merged from, or null when it is the class's own. */
     private static String mixinOf(MethodNode m) {
         if (m.visibleAnnotations != null) for (AnnotationNode a : m.visibleAnnotations)
