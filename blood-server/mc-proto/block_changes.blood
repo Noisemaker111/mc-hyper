@@ -31,6 +31,15 @@ fn complete_block_break(
         let _mod_brk = host.mods.fire_block_break(pos, old_state)
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence, host)
         broadcast_block_broken(mut slots, actor_idx, pos, old_state, host)
+        let boxed: Vec<ItemStack> = box_contents(mut host, dim, pos)
+        if gm == 1 && holds_any(boxed.view_of()) {
+            // Broken in creative a box that holds something is not lost.
+            if item_id_1211(short_name(old_state)) is .Some(item) {
+                let kept: ItemStack = filled_with(mut host.books, ItemStack { item_id: item, count: 1 }, boxed.view_of())
+                let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, kept, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+            }
+        }
         drop_block_contents(mut slots, mut host, dim, pos)
         settle_change(mut host, dim, pos, old_state, mc_world.AIR_STATE, 3u32)
         // A block wears the tool whether or not it drops for it. A mod's own `mineBlock` says what it costs, where it has one.
@@ -46,7 +55,8 @@ fn complete_block_break(
         if gm == 0 && (!enforce_harvest || can_harvest_block(mut host, old_state, tool)) {
             add_exhaustion(mut slots[actor_idx].conn, 0.005f32)
             // Rolled whether or not it may fall, as stock does.
-            let loot = block_loot(mut host, old_state, around, tool, 0.0f32, false)
+            let bare = block_loot(mut host, old_state, around, tool, 0.0f32, false)
+            let loot = boxes_filled(mut host.books, bare.view_of(), boxed.view_of())
             if host.rules.is_on("doTileDrops") {
                 // After whatever the block held up.
                 host.swap_dim(dim)
@@ -103,6 +113,8 @@ pub fn scatter(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, px: f6
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
 priv fn spill_block_entity(mut store: BlockEntityStore, pos: mc_world.BlockPos, mut loot: LootData) -> (u64, Vec<ItemStack>) {
     let rolled: u64 = if store.get_index(pos) is .Some(i) {
+        // A shulker box spills nothing: its item takes it all along (`box_contents`).
+        if store.entries[i].kind == BlockEntityKind.ShulkerBox { return (0u64, []) }
         fill_owed_loot(mut store.entries[i], mut loot)
     } else {
         0u64

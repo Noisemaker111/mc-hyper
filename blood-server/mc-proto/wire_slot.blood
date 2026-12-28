@@ -73,6 +73,7 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
     let data = ItemData {}
     let enchants: Vec<ItemEnchantment> = []
     let extras: Vec<(i32, Vec<u8>)> = []
+    let inside: Vec<ItemStack> = []
     let (count, p1) = read_varint(buf, pos)?
     if count < 0 {
         fail WireError.InvalidData
@@ -118,6 +119,10 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
             cur = end
         } else if read_data_component(buf, np1, comp_id, mut data)? is .Some(end) {
             cur = end
+        } else if comp_id == COMPONENT_CONTAINER {
+            let (held, end) = read_wire_contents(buf, np1, mut books)?
+            inside = held
+            cur = end
         } else if books.extras.end_of(buf, from, np1, comp_id) is .Some(end) {
             extras.push((comp_id, buf[from..end].to_vec()))
             cur = end
@@ -135,5 +140,6 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
     }
     set_enchants(mut data, enchants.view_of())
     data.extra = books.extras.sent(mut extras)
-    (books.pack.stack(item_id, count, data), cur)
+    let bare: ItemStack = books.pack.stack(item_id, count, data)
+    (filled_with(mut books, bare, inside.view_of()), cur)
 }
