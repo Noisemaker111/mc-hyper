@@ -1,0 +1,85 @@
+/// A mob of the Blood server's as a mod's weapon sees it. The layer does not live the mobs, so one that is struck gets a
+/// double there for as long as the weapon's own code runs: as tall, as hurt and as fresh from the blow as the mob. What
+/// that code did to it (more damage, effects, fire, a push, taking it away) is the mob's afterwards.
+namespace mc_proto
+
+/// The double and what it was made with, to tell what changed.
+@derive(Copy)
+struct MobDouble {
+    entity: u32
+    eid: i32
+    health: f32
+    speed: [f64; 3]
+}
+
+/// Makes the double in `level`, outside the world's list of entities, so it neither ticks nor is sent to anyone.
+///
+/// @derived net/minecraft/world/entity/EntityType.create
+fn pack_mob_double(mi: u64, level: u32, mut host: WorldHost) -> MobDouble needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, health, last, cooldown): (i32, f32, f32, u8) = (mv.id[mi], mv.health[mi], mv.last_hurt[mi], mv.hurt_cooldown[mi])
+    let (x, y, z, yaw): (f64, f64, f64, f32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.yaw[mi])
+    let speed: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
+    let kind_number: i32 = mc_tick.mob_kind_entity_type(mv.kind[mi])
+    let registry = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41177")
+    let kind = pack_object(mut host, registry, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: kind_number }])?
+    let entity = host.pack.hold(pack_object(mut host, kind, "method_5883", "(Lnet/minecraft/class_1937;)Lnet/minecraft/class_1297;", [.Ref { id: level }])?)
+    let _numbered = pack_call(mut host, entity, "method_5838", "(I)V", [.Int { v: eid }])?
+    let _placed = pack_call(mut host, entity, "method_5641", "(DDDFF)V", [jvm.jval_double(x), jvm.jval_double(y), jvm.jval_double(z), jvm.jval_float(yaw), jvm.jval_float(0.0f32)])?
+    let _hurt = pack_call(mut host, entity, "method_6033", "(F)V", [jvm.jval_float(health)])?
+    let _moves = pack_call(mut host, entity, "method_18800", "(DDD)V", [jvm.jval_double(speed[0u64]), jvm.jval_double(speed[1u64]), jvm.jval_double(speed[2u64])])?
+    // The blow that has just landed spares it what is no harder, as it would in the game.
+    if cooldown > 0u8 {
+        host.pack.vm[0u64].set_number_field(entity, "field_6008", cooldown.to_i32() + 10)
+        host.pack.vm[0u64].set_float_field(entity, "field_6253", last)
+    }
+    MobDouble { entity, eid, health, speed }
+}
+
+/// Makes the mob as the weapon's code left its double.
+///
+/// @derived net/minecraft/world/item/ItemStack.hurtEnemy
+fn pack_take_mob(mut slots: Vec<SessionSlot>, idx: u64, was: MobDouble, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let .Some(mi) = mob_with_id(host, was.eid) else { return }
+    if pack_call(mut host, was.entity, "method_31481", "()Z", [])? is .Some(.Int { v }) && v != 0i32 {
+        remove_mob_at(mut slots, mut host, mi)
+        return
+    }
+    let effects = pack_object(mut host, was.entity, "method_6026", "()Ljava/util/Collection;", [])?
+    let list = host.pack.hold(pack_object(mut host, effects, "toArray", "()[Ljava/lang/Object;", [])?)
+    let registry = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41174")
+    for effect in host.pack.vm.view_of()[0u64].objects_of(list) {
+        let holder = pack_object(mut host, effect, "method_5579", "()Lnet/minecraft/class_6880;", [])?
+        let kind = pack_object(mut host, holder, "comp_349", "()Ljava/lang/Object;", [])?
+        let id: i32 = host.pack.number(registry, "method_10206", "(Ljava/lang/Object;)I", [.Ref { id: kind }])?
+        let amplifier: i32 = host.pack.number(effect, "method_5578", "()I", [])?
+        let ticks: i32 = host.pack.number(effect, "method_5584", "()I", [])?
+        let ambient: bool = host.pack.number(effect, "method_5591", "()Z", [])? != 0i32
+        let visible: bool = host.pack.number(effect, "method_5581", "()Z", [])? != 0i32
+        let icon: bool = host.pack.number(effect, "method_5592", "()Z", [])? != 0i32
+        add_mob_effect(mut slots, mut host, mi, ActiveEffect { id, amplifier, ticks, ambient, visible, icon })
+    }
+    let fire: i32 = host.pack.number(was.entity, "method_20802", "()I", [])?
+    if fire > 0 { set_mob_alight(mut host, mi, fire) }
+    let moves = host.pack.vm.view_of()[0u64].object_field(was.entity, "field_18276")
+    let speed: [f64; 3] = [host.pack.vm.view_of()[0u64].decimal_of(moves, "field_1352"), host.pack.vm.view_of()[0u64].decimal_of(moves, "field_1351"), host.pack.vm.view_of()[0u64].decimal_of(moves, "field_1350")]
+    if speed != was.speed {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.vx[mi] = speed[0u64]
+        mv.vy[mi] = speed[1u64]
+        mv.vz[mi] = speed[2u64]
+        if mi < host.mech.mob_seen.len() { host.mech.mob_seen[mi].impulse = true }
+    }
+    let left: f32 = if pack_call(mut host, was.entity, "method_6032", "()F", [])? is .Some(.Float { bits }) { std.f32.from_bits(bits) } else { was.health }
+    if left >= was.health || host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return }
+    host.entities_dirty = true
+    health_changed(mut host.mech, was.eid)
+    if left > 0.0f32 {
+        let hurt = host.mobs.mobs.view_of_mut()
+        hurt.health[mi] = left
+        return
+    }
+    // The game in the layer has seen it die and dropped what it carried.
+    let own: i32 = slots[idx].conn.entity_id
+    let _died: bool = strike_mob(mut slots, mut host, mi, MobHit { target_eid: was.eid, dmg: 1.0e9f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_GENERIC_KILL, cause_eid: own, direct_eid: own }, .Some(idx), false)
+}
