@@ -1,15 +1,37 @@
 /// The questions about scoreboards and teams (`ask/AskSociety.java`), and what stands on the board, as `AskCommands.world` writes it.
 namespace mc_proto
 
+/// Style fields as Java's Style.toString() formats them (without surrounding brackets).
+priv fn board_style(c: anvil.NbtCompound) -> str {
+    let styles: Vec<str> = []
+    if c.get_view("color") is .Some(.String { v }) { styles.push("color=$v") }
+    for flag in ["bold", "italic", "underlined", "strikethrough", "obfuscated"] {
+        if c.get_view(flag) is .Some(.Byte { v }) {
+            styles.push(if v != 0i8 { flag.clone() } else { "!$flag" })
+        }
+    }
+    for key in ["insertion", "font"] {
+        if c.get_view(key) is .Some(.String { v }) { styles.push("$key=$v") }
+    }
+    std.text.join(styles, ",")
+}
+
 /// A number format as Java writes what it makes of 12.
 priv fn board_format(format: Option<anvil.NbtTag>) -> str {
     let .Some(.Compound { compound: c }) = format else { return "" }
     let kind: str = pd_str(c, "type").replace("minecraft:", "")
     if kind == "blank" { return "empty" }
-    if kind == "fixed" { return "literal{${pd_str(c, "value")}}" }
-    let styles: Vec<str> = []
-    for e in c.entries.view_of() { if e.name != "type" && e.tag is .String { v } { styles.push("${e.name}=$v") } }
-    "literal{12}[style={${std.text.join(styles, ",")}}]"
+    if kind == "fixed" {
+        if c.get_view("value") is .Some(.Compound { compound: v }) {
+            let sel: str = pd_str(v, "selector")
+            let base: str = if !sel.is_empty() { "pattern{$sel}" } else { "literal{${pd_str(v, "text")}}" }
+            let st: str = board_style(v)
+            return if st.is_empty() { base } else { "$base[style={$st}]" }
+        }
+        return "literal{${pd_str(c, "value")}}"
+    }
+    let st: str = board_style(c)
+    if st.is_empty() { "literal{12}" } else { "literal{12}[style={$st}]" }
 }
 
 fn asked_board(board: ScoreBoard, mut out: Map<str, str>) {

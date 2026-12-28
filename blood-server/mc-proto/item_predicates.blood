@@ -1,0 +1,173 @@
+/// Item selection shared by /clear and /execute if items.
+namespace mc_proto
+
+/// @derived net/minecraft/commands/arguments/slots/SlotsArgument
+fn command_slots(name: str) -> Option<Vec<u64>> {
+    if command_slot(name) is .Some(n) { return .Some([n]) }
+    if name == "armor.*" { return .Some([100u64, 101u64, 102u64, 103u64, 105u64]) }
+    if name == "weapon.*" { return .Some([98u64, 99u64]) }
+    if !name.ends_with(".*") { return .None }
+    let prefix = name[0u64..name.len() - 1u64].clone()
+    let range: Vec<u64> = []
+    for i in 0u64..54u64 {
+        let .Some(n) = command_slot("$prefix$i") else { break }
+        range.push(n)
+    }
+    if range.is_empty() { .None } else { .Some(move range) }
+}
+
+priv struct ItemCheck {
+    key: str
+    invert: bool
+    partial: bool
+    value: Option<anvil.NbtTag>
+}
+
+priv struct ItemFilter {
+    ids: Vec<i32>
+    groups: Vec<Vec<ItemCheck>> = []
+}
+
+/// Comma-separated groups must all match. Within a group, one alternative suffices.
+/// @derived net/minecraft/commands/arguments/item/ItemPredicateArgument
+priv fn item_filter(books: BookStore, text: str) -> Result<ItemFilter, str> {
+    let start = text.find("[") catch { NotFound => text.len() }
+    let ids = match items_wanted(books, text[0u64..start]) { .Ok(v) => v, .Err(why) => return .Err(why) }
+    let filter = ItemFilter { ids }
+    if start == text.len() { return .Ok(move filter) }
+    if !text.ends_with("]") { return .Err(refused("argument.item.predicate.invalid", [text.clone()])) }
+    let body = text[start + 1u64..text.len() - 1u64].clone()
+    if body.is_empty() { return .Ok(move filter) }
+    for group in split_outside(body, ',') {
+        let options: Vec<ItemCheck> = []
+        for part in split_outside(group, '|') {
+            let term = part.trim()
+            let invert = term.starts_with("!")
+            let from = if invert { 1u64 } else { 0u64 }
+            let end = from
+            while end < term.len() && term.byte(end) != '=' && term.byte(end) != '~' { end += 1u64 }
+            let key = plain_name(term[from..end].trim())
+            let partial = end < term.len() && term.byte(end) == '~'
+            let value: Option<anvil.NbtTag> = .None
+            if end < term.len() {
+                let at = end + 1u64
+                value = snbt_value(term, mut at, 0u64)
+                snbt_gap(term, mut at)
+                if value.is_none() || at != term.len() { return .Err(refused("arguments.item.component.malformed", [key.clone(), part.clone()])) }
+            }
+            if partial && key != "count" && key != "damage" && key != "enchantments" && key != "custom_data" {
+                return .Err(cannot("Unsupported item predicate $key"))
+            }
+            options.push(ItemCheck { key, invert, partial, value })
+        }
+        filter.groups.push(move options)
+    }
+    .Ok(move filter)
+}
+
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds$Ints.matches
+priv fn count_matches(want: anvil.NbtTag, n: i32) -> bool {
+    if want is .Compound { compound: bounds } {
+        return n.to_i64() >= (pd_int(bounds, "min") ?? -2147483648i64) && n.to_i64() <= (pd_int(bounds, "max") ?? 2147483647i64)
+    }
+    tag_number(want) == .Some(n.to_f64())
+}
+
+/// @derived net/minecraft/commands/arguments/item/ItemPredicateArgument.Context
+priv fn item_check(testing: ItemCheck, stack: ItemStack, have: anvil.NbtCompound, host: WorldHost) -> bool {
+    let key = testing.key
+    if key == "count" { return if testing.value is .Some(v) { count_matches(v, stack.count) } else { true } }
+    if testing.partial && testing.value is .Some(v) {
+        if key == "damage" && v is .Compound { compound: check } {
+            let max = stack_max_damage(stack)
+            if max == 0 { return false }
+            if check.find_index("damage") is .Some(at) && !count_matches(check.entries[at].tag, stack.data.damage) { return false }
+            if check.find_index("durability") is .Some(at) && !count_matches(check.entries[at].tag, max - stack.data.damage) { return false }
+            return true
+        }
+        if key == "enchantments" {
+            let raw = std.bytes.Bytes.new()
+            push_json(mut raw, v)
+            return enchants_fit(host.loot, std.json.Cursor.new(raw.view_of()), stack) catch { _ => false }
+        }
+    }
+    if have.find_index(full_id(key)) is .Some(i) {
+        let .Some(value) = testing.value else { return true }
+        if testing.partial && key == "custom_data" { return tag_holds(have.entries[i].tag, value) }
+        return says_same(value, have.entries[i].tag)
+    }
+    if key == "damage" && stack_max_damage(stack) == 0 { return false }
+    if key == "max_damage" {
+        let max = stack_max_damage(stack)
+        return max > 0 && (if testing.value is .Some(value) { tag_number(value) == .Some(max.to_f64()) } else { true })
+    }
+    let .Some(defaults) = unsaved_component(stack, key) else { return false }
+    let .Some(value) = testing.value else { return true }
+    let expected: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(std.bytes.of_str(defaults).view_of()), 0u64)
+    expected is .Some(tag) && says_same(value, tag)
+}
+
+priv fn accepts_item(want: ItemFilter, stack: ItemStack, host: WorldHost) -> bool {
+    if !is_wanted(stack, want.ids.view_of()) { return false }
+    if want.groups.is_empty() { return true }
+    let have = compound_at(held_item(stack, host.books).saved, "components")
+    for group in want.groups.view_of() {
+        let matched = false
+        for term in group.view_of() {
+            if item_check(term, stack, have, host) != term.invert { matched = true; break }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/server/commands/ExecuteCommand.checkItems
+fn count_command_items(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<u64, str> {
+    let block = words[1] == "block"
+    let at = if block { 5u64 } else { 3u64 }
+    let .Some(range) = command_slots(words[at]) else { return .Err(refused("slot.unknown", [words[at].clone()])) }
+    let want = match item_filter(host.books, words[at + 1u64]) { .Ok(w) => w, .Err(why) => return .Err(why) }
+    let count = 0u64
+    if block {
+        let coords = words[2u64..5u64]
+        if block_argument(coords, asker) is .Some(pos) && outside_world(pos) { return .Err(refused("argument.pos.outofworld", [])) }
+        let (_, ci) = match command_container(asker, coords, true, mut host) { .Ok(pair) => pair, .Err(why) => return .Err(why) }
+        host.swap_dim(asker.dim)
+        let cells = host.block_entities.entries[ci].slots
+        for i in range.view_of() {
+            if i < cells.len() && accepts_item(want, cells[i], host) { count += cells[i].count.to_i64().to_u64() }
+        }
+        host.swap_dim(asker.dim)
+    } else {
+        let who = match entities_named(slots, words[2], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
+        for p in who.view_of() {
+            for i in range.view_of() {
+                if read_entity_slot(p, i, slots, mut host) is .Some(st) && accepts_item(want, st, host) { count += st.count.to_i64().to_u64() }
+            }
+        }
+    }
+    .Ok(count)
+}
+
+test "count filters cover the crafting grid and cursor and clearing obeys the limit" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.username = "builder"
+    slots[0].conn.hotbar[0] = stack_named("apple", 1)
+    slots[0].conn.craft_grid[1] = stack_named("apple", 3)
+    slots[0].conn.carried = stack_named("apple", 4)
+    let who = asker_of(slots, .Some(0u64), host)
+    let count = "clear @s apple[count~{min:2}] 0"
+    let _ = clear_command(who, count.split(" ").view_of(), mut slots, mut host)
+    assert slots[0].conn.inv_state_id == 1
+    assert host.command_value == .Some(7) && slots[0].conn.carried.count == 4
+    sync_container_window(mut slots[0].conn, 0u8, true, host.books)
+    let remove = "clear @s apple[!count=1] 5"
+    let _ = clear_command(who, remove.split(" ").view_of(), mut slots, mut host)
+    assert slots[0].conn.inv_state_id == 5
+    assert host.command_value == .Some(5) && slots[0].conn.carried.count == 2
+    assert slots[0].conn.craft_grid[1].is_empty() && slots[0].conn.hotbar[0].count == 1
+    host.release()
+}

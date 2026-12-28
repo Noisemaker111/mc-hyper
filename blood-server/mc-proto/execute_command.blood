@@ -76,7 +76,6 @@ priv fn read_tag(raw: [u8], registry: str, wanted: str) -> Vec<i32> fails { Wire
 ///
 /// @derived net/minecraft/commands/arguments/item/ItemPredicateArgument
 pub fn items_wanted(books: BookStore, text: str) -> Result<Vec<i32>, str> {
-    if text.contains("[") { return .Err(cannot("This server cannot match an item by its components yet")) }
     if text == "*" { return .Ok([]) }
     if text.starts_with("#") {
         let name: str = text[1u64..text.len()].clone()
@@ -87,34 +86,6 @@ pub fn items_wanted(books: BookStore, text: str) -> Result<Vec<i32>, str> {
 
 /// @derived net/minecraft/world/item/ItemStack.is
 pub fn is_wanted(st: ItemStack, wanted: [i32]) -> bool { !st.is_empty() && (wanted.is_empty() || for id in wanted { if id == st.item_id { break true } } else { false }) }
-
-/// The stacks a player holds in the slots `container.*`, `hotbar.0` and the like name.
-///
-/// @derived net/minecraft/world/inventory/SlotRanges.nameToIds
-priv fn held_in(conn: ConnState, slot: str) -> Option<Vec<ItemStack>> {
-    let out: Vec<ItemStack> = []
-    match slot {
-        "container.*" => { for i in 0u64..36u64 { out.push(conn.hotbar[i]) } },
-        "hotbar.*" => { for i in 0u64..9u64 { out.push(conn.hotbar[i]) } },
-        "inventory.*" => { for i in 9u64..36u64 { out.push(conn.hotbar[i]) } },
-        "enderchest.*" => { for st in conn.menu.ender.view_of() { out.push(st) } },
-        "weapon.*" => {
-            out.push(conn.hotbar[conn.held_slot.to_u64()])
-            out.push(conn.offhand)
-        },
-        "weapon" | "weapon.mainhand" => out.push(conn.hotbar[conn.held_slot.to_u64()]),
-        "weapon.offhand" => out.push(conn.offhand),
-        "armor.*" => { for i in 0u64..4u64 { out.push(conn.armor[i]) } },
-        "armor.head" => out.push(conn.armor[0]),
-        "armor.chest" => out.push(conn.armor[1]),
-        "armor.legs" => out.push(conn.armor[2]),
-        "armor.feet" => out.push(conn.armor[3]),
-        _ => {
-            if slot_in(slot, "container.", 36u64) is .Some(n) { out.push(conn.hotbar[n]) } else if slot_in(slot, "hotbar.", 9u64) is .Some(n) { out.push(conn.hotbar[n]) } else if slot_in(slot, "inventory.", 27u64) is .Some(n) { out.push(conn.hotbar[n + 9u64]) } else { return .None }
-        },
-    }
-    .Some(move out)
-}
 
 /// What one `if` or `unless` found.
 priv struct Found {
@@ -221,17 +192,10 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
             .Ok(Found { many: .Some(many), yes: many > 0u64, used: used + 1u64 })
         },
         "items" => {
-            if words.len() < 5u64 { return .Err(cut) }
-            if words[1] != "entity" { return .Err(cannot("This server cannot count the items in a block yet")) }
-            let wanted = match items_wanted(host.books, words[4]) { .Ok(w) => w, .Err(why) => return .Err(why) }
-            let who = match entities_named(slots, words[2], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
-            let many: u64 = 0u64
-            for p in who.view_of() {
-                let .Some(si) = p.player_slot() else { continue }
-                let .Some(held) = held_in(slots[si].conn, words[3]) else { return .Err(refused("slot.unknown", [words[3].clone()])) }
-                for st in held.view_of() { if is_wanted(st, wanted.view_of()) { many += st.count.to_i64().to_u64() } }
-            }
-            .Ok(Found { many: .Some(many), yes: many > 0u64, used: 5u64 })
+            let used = condition_length(words)
+            if words.len() < used || words[1] != "entity" && words[1] != "block" { return .Err(cut) }
+            let many = match count_command_items(asker, words, slots, mut host) { .Ok(total) => total, .Err(why) => return .Err(why) }
+            .Ok(Found { many: .Some(many), yes: many > 0u64, used })
         },
         "score" => {
             if words.len() < 5u64 { return .Err(cut) }
@@ -295,7 +259,12 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 at += 2u64
             },
             "in" => {
-                let .Some(dim) = parse_dimension_name(rest[0]) else { return (refused("argument.dimension.invalid", [rest[0].clone()]), false) }
+                let .Some(dim) = parse_dimension_name(rest[0]) else {
+                    if host.pack.runs() && !host.pack.side.levels.is_empty() && rest[0].contains(":") && !rest[0].starts_with("minecraft:") {
+                        if pack_console_command_raw(mut slots, line, mut host) is .Some(said) { return (said, false) }
+                    }
+                    return (refused("argument.dimension.invalid", [rest[0].clone()]), false)
+                }
                 for one in now.view_of() {
                     // A block in the nether is eight anywhere else.
                     let scale: f64 = if one.dim == DIM_NETHER && dim != DIM_NETHER { 8.0 } else if one.dim != DIM_NETHER && dim == DIM_NETHER { 0.125 } else { 1.0 }
@@ -337,6 +306,10 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                         }
                         return (why, false)
                     }
+                }
+                if rest[0] == "items" && rest.len() >= condition_length(rest) {
+                    let slot = at + condition_length(rest) - 1u64
+                    if command_slots(tokens[slot]).is_none() { return (unknown_slot(tokens, slot), false) }
                 }
                 if rest[0] == "score" {
                     for arg in [1u64, 4u64] {
@@ -532,7 +505,7 @@ pub fn weather_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: Wor
 /// `/summon <entity> [<x y z> [<data>]]`.
 ///
 /// @derived net/minecraft/server/commands/SummonCommand.createEntity
-pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 2u64 || tokens.len() == 3u64 || tokens.len() == 4u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
     let kind: str = if tokens[1].starts_with("minecraft:") { tokens[1][10u64..tokens[1].len()].clone() } else { tokens[1].clone() }
     let (x, y, z): (f64, f64, f64) = (asker.x, asker.y, asker.z)
@@ -569,7 +542,7 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         host.mech.orbs.push(ExperienceOrb { entity_id: id, dim: asker.dim, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, value: mc_world.compound_int_or(tags, "Value", 0), count: std.num.max(mc_world.compound_int_or(tags, "Count", 1), 1), age: mc_world.compound_int_or(tags, "Age", 0) })
         keep_summoned(mut host, id, kind, tags)
     } else if kind == "item" {
-        let stack: ItemStack = if tags.find_index("Item") is .Some(at) && tags.entries[at].tag is .Compound { compound: held } { read_slot(held, mut host.books) } else { ItemStack.empty() }
+        let stack: ItemStack = if tags.find_index("Item") is .Some(at) && tags.entries[at].tag is .Compound { compound: held } { pack_parse_stack(mut host, held) ?? read_slot(held, mut host.books) } else { ItemStack.empty() }
         if stack.is_empty() { return refused("commands.summon.failed", []) }
         let _drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, stack, x, y, z)
         let last: u64 = host.drops.items.len() - 1u64
@@ -583,6 +556,7 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         host.drops.items[last].vy = going[1]
         host.drops.items[last].vz = going[2]
         host.drops.items[last].pickup_delay = std.num.max(mc_world.compound_int_or(tags, "PickupDelay", 0), 0).to_i64().to_u64().to_u16()
+        host.drops.items[last].weightless = (pd_int(tags, "NoGravity") ?? 0i64) != 0i64
         keep_summoned(mut host, host.drops.items[last].entity_id, kind, tags)
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
         named = host.books.item_words(stack)

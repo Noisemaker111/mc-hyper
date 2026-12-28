@@ -41,8 +41,10 @@ priv fn asked_wearing(conn: ConnState, mut books: BookStore) -> Map<str, str> {
         out.insert("$base.show_icon", if e.icon { "1" } else { "0" })
         effect_changes(mut changes, e)
     }
-    for i in 0u64..PLAYER_ATTRIBUTES_1211.len() {
-        let id: i32 = PLAYER_ATTRIBUTES_1211[i]
+    // How hard they hit is the one attribute no client is told of.
+    for i in 0u64..=PLAYER_ATTRIBUTES_1211.len() {
+        let hits: bool = i == PLAYER_ATTRIBUTES_1211.len()
+        let id: i32 = if hits { ATTR_ATTACK_DAMAGE } else { PLAYER_ATTRIBUTES_1211[i] }
         let mods: Vec<str> = []
         for c in changes.view_of() {
             if c.attribute != id { continue }
@@ -52,7 +54,7 @@ priv fn asked_wearing(conn: ConnState, mut books: BookStore) -> Map<str, str> {
         if mods.is_empty() { continue }
         mods.sort()
         let name: str = ATTRIBUTE_NAMES.split(" ")[id.to_i64().to_u64()].clone()
-        out.insert("attribute.$name", "${asked_number(PLAYER_BASES_1211[i])}${std.text.join(mods, "")}")
+        out.insert("attribute.$name", "${asked_number(if hits { 1.0 } else { PLAYER_BASES_1211[i] })}${std.text.join(mods, "")}")
     }
     if conn.absorption > 0.0f32 { out.insert("told.15", asked_number(conn.absorption.to_f64())) }
     let flags: u8 = using_flags(conn)
@@ -110,7 +112,11 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
     let back: ItemStack = st
     let accepted: bool = false
     let action: str = ""
-    if finish {
+    let release = asks == "item-releaseUsing"
+    if release || finish && name == "spyglass" {
+        slots[1].conn.draw_ticks = (std.num.parse_i64(asked_word(words, "after")) catch { _ => use_ticks(id).to_i64() }).to_i32()
+        if !end_handheld(mut slots, 1u64) { return false }
+    } else if finish {
         if food_nutrition(id).is_none() && name != "milk_bucket" && !is_potion_bottle(id) { return false }
         finish_drink(mut slots, 1u64, mut host)
         back = slots[1].conn.hotbar[0]
@@ -138,12 +144,15 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
         }
     } else if food_nutrition(id).is_some() || name == "milk_bucket" || name == "potion" {
         accepted = start_consume(mut slots[1].conn)
+    } else if use_handheld(mut slots, 1u64, host) is .Some(done) {
+        action = done.clone()
+        back = slots[1].conn.hotbar[0]
     } else if raise_shield(mut slots[1].conn, false) || start_trident(mut slots[1].conn, host) {
         accepted = using_flags(slots[1].conn) != 0u8
     } else { return false }
     let result: str = if finish { "" } else if !action.is_empty() { "$action," } else if accepted { "CONSUME," } else { "FAIL," }
     let stack: str = if back.is_empty() { "empty" } else { asked_stack(back, host.books.extras) }
-    seen.insert("answer", "$result$stack")
+    if !release { seen.insert("answer", "$result$stack") }
     let now = asked_wearing(slots[1].conn, mut host.books)
     asked_difference(before, now, mut seen)
     let heard: str = asked_heard(slots[0].conn.tx.view_of())
@@ -156,6 +165,10 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
         let .Ok((len, from)) = try read_varint(sent, at) else { break }
         at = from + len.to_i64().to_u64()
         let .Ok((packet, body)) = try read_varint(sent, from) else { break }
+        if packet == S2C_OPEN_BOOK {
+            if !heard.is_empty() { heard.push("+") }
+            heard.push("opens:book")
+        }
         if packet != S2C_COOLDOWN { continue }
         let .Ok((item, start)) = try read_varint(sent, body) else { break }
         let .Ok((ticks, _)) = try read_varint(sent, start) else { break }

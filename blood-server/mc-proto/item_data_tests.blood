@@ -339,3 +339,19 @@ test "wire slots keep removed components, pack enchantments, and empty potion_co
     write_wire_slot(mut out2, st2, books)
     assert out2.view_of() == raw2.view_of()
 }
+
+test "summoned items with NoGravity stay weightless" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let asker = Asker { stores: [], look: [0.0f32, 0.0f32], who: .None, entity: .None, dim: DIM_OVERWORLD, x: 0.0, y: 100.0, z: 0.0 }
+        let _ = summon_command(asker, ["summon", "minecraft:item", "0", "100", "0", "{NoGravity:1b,PickupDelay:32767,Item:{id:\"minecraft:stick\",count:1}}"], mut slots, mut host)
+        assert host.drops.items.len() == 1u64
+        assert host.drops.items[0].weightless
+        assert host.drops.items[0].pickup_delay == 32767u16
+        let _ = summon_command(asker, ["summon", "minecraft:item", "0", "100", "0", "{Item:{id:\"minecraft:stick\",count:1}}"], mut slots, mut host)
+        assert host.drops.items.len() == 2u64
+        assert !host.drops.items[1].weightless
+        host.release()
+    }
+}

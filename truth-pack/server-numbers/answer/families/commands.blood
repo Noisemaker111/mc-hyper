@@ -82,6 +82,19 @@ fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
             lines.push("says:${asked_text(msg)}")
         }
     }
+    // PlayerScores.scores is a Reference2ObjectOpenHashMap keyed by Objective identity,
+    // so scoreboard players list <target> emits entry lines in arbitrary JVM hash order.
+    let entries: Vec<str> = []
+    let fixed: Vec<str> = []
+    for line in lines.view_of() {
+        if line.starts_with("says:commands.scoreboard.players.list.entity.entry(") { entries.push(line.clone()) }
+        else { fixed.push(line.clone()) }
+    }
+    if !entries.is_empty() {
+        entries.sort()
+        for e in entries.view_of() { fixed.push(e.clone()) }
+        return std.text.join(fixed, "+")
+    }
     std.text.join(lines, "+")
 }
 
@@ -108,6 +121,12 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
     }
     let rt = host.random_ticks
     world.insert("world.weather", "clear:${rt.clear_weather_ticks},rain:${rt.rain_ticks},${yes_no(host.weather_rain)},thunder:${rt.thunder_ticks},${yes_no(host.weather_thunder)}")
+    // AskCommands.world follows every entity tagged as the additional teleport target.
+    for i in 0u64..host.mobs.len() {
+        if !read_command_tags(mob_tags(host, i)).contains("pig") { continue }
+        let state = asked_state(host, i)
+        for key in state.keys_view() { world.insert("world.pig.$key", state.lookup(key) ?? "") }
+    }
     asked_board(host.scores, mut world)
     world
 }
@@ -175,6 +194,8 @@ fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots: Vec
 
 /// Watch.start keeps the same second entity even if the command takes its tag away.
 priv fn asked_command_tags(conn: ConnState, host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
+    level_body(conn, mut out)
+    out.insert("Rotation.1", asked_number(conn.pitch.to_f64()))
     let saved = anvil.NbtCompound.new()
     write_command_tags(mut saved, conn.command_tags.view_of())
     if saved.get_view("Tags") is .Some(tags) { asked_flat_one("Tags", tags, mut out) }
@@ -200,6 +221,8 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     slots[0].active = false
     // Watch.count resets the counter to 1000 before making the first player.
     slots[1].conn.entity_id = 1001
+    // This player has never received a join teleport.
+    slots[1].conn.teleport_id = 0
     slots[1].conn.username = "hero"
     // AskMobs.make gives the player UUID(7, seed ^ EntityType.getKey(PLAYER).hashCode()).
     let player = std.bytes.Bytes.with_capacity(16u64)
@@ -230,7 +253,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     for setup in asked_word(words, "first").split(";") {
         if setup.is_empty() { continue }
         let (said, _) = execute_admin_command(.Some(1u64), asked_line(setup), cfg, mut slots, mut host)
-        if is_refused(said) { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
+        if is_refused(said) && said != refused("argument.entity.notfound.entity", []) { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     }
     // AskMobs.dice resets the player and level again after setup.
     slots[1].conn.personal = JavaRandom.from_long(seed)
