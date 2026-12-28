@@ -1626,3 +1626,41 @@ test "a collection keeps what a pin reaches and frees the rest, wherever a word 
         }
     }
 }
+
+test "minecraft_gets_the_java_it_asks_for_or_a_reason" {
+    provide { std.sys.MemFs } {
+        let put = zip.Archive.new()
+        put.put("version.json", std.bytes.of_str("{\n  \"id\": \"1.21.1\",\n  \"java_component\": \"java-runtime-delta\",\n  \"java_version\": 21,\n  \"stable\": true\n}").view_of(), .Deflated)?
+        std.sys.Fs.write("/mc.jar", put.to_bytes())?
+        let game = minecraft_java(["/none.jar", "/mc.jar"])
+        assert(game.version == "1.21.1" && game.java == 21u32)
+        for jdk in [("j8", "1.8.0_402"), ("j17", "17.0.9"), ("j25", "25.0.1")] {
+            std.sys.Fs.make_dir_all("/jdks/${jdk.0}/jmods")?
+            std.sys.write_text("/jdks/${jdk.0}/release", "JAVA_VERSION=\"${jdk.1}\"\n")?
+            if jdk.0 != "j8" { std.sys.write_text("/jdks/${jdk.0}/jmods/java.base.jmod", "x")? }
+        }
+        // The right one is missing: a newer one does not stand in, and the reason names all there is.
+        let none = choose_java(game, "/jdks/j25", ["/jdks"])
+        assert(none.library.is_empty())
+        for part in ["Minecraft 1.21.1 asks for Java 21, and there is none here", "JAVA_HOME is Java 25.0.1 in /jdks/j25", "Java 17.0.9 in /jdks/j17", "Java 1.8.0_402 in /jdks/j8"] { assert(none.problem.contains(part)) }
+        assert(choose_java(game, "", ["/nowhere"]).problem.contains("JAVA_HOME is not set; no other Java was found"))
+        assert(choose_java(game, "/gone", ["/jdks"]).problem.contains("JAVA_HOME is /gone, which has no Java in it"))
+
+        std.sys.Fs.make_dir_all("/jdks/j21/lib")?
+        std.sys.write_text("/jdks/j21/release", "JAVA_VERSION=\"21.0.8\"\n")?
+        assert(choose_java(game, "/jdks/j25", ["/jdks"]).problem.contains("21.0.8 in /jdks/j21 (without its classes)"))
+        std.sys.write_text("/jdks/j21/lib/modules", "x")?
+        let passed = choose_java(game, "/jdks/j25", ["/jdks"])
+        assert(passed.library == "/jdks/j21" && passed.passed_over && passed.said == "Minecraft 1.21.1 asks for Java 21: using 21.0.8 in /jdks/j21; JAVA_HOME is Java 25.0.1 in /jdks/j25")
+        assert(choose_java(game, "", ["/jdks"]).library == "/jdks/j21")
+        assert(choose_java(game, "/jdks/j21", ["/nowhere"]).said.ends_with("using 21.0.8 in /jdks/j21 (JAVA_HOME)"))
+        // An older Minecraft's Java has no native half here; a newer Minecraft needs its own.
+        let older = choose_java(MinecraftJava { version: "1.20.1", java: 17u32 }, "/jdks/j17", ["/jdks"])
+        assert(older.library == "/jdks/j21" && older.said.starts_with("Minecraft 1.20.1 asks for Java 17 and runs here on Java 21"))
+        assert(choose_java(MinecraftJava { version: "26.1", java: 25u32 }, "/jdks/j21", ["/jdks"]).library == "/jdks/j25/jmods")
+        // Classes that say nothing of a Minecraft take JAVA_HOME's when it can run them.
+        let any = MinecraftJava { version: "", java: 0u32 }
+        assert(choose_java(any, "/jdks/j25", ["/jdks"]).library == "/jdks/j25/jmods")
+        assert(choose_java(any, "/jdks/j17", ["/jdks"]).library == "/jdks/j21")
+    }
+}

@@ -261,7 +261,7 @@ pub struct JavaChoice {
 pub fn choose_java(game: MinecraftJava, own: str, roots: [str]) -> JavaChoice needs { std.sys.Fs } {
     let known = !game.version.is_empty()
     let need = std.num.max(game.java, OLDEST_JAVA)
-    let has_own = !own.is_empty() && fs_exists(std.path.join(own, "release"))
+    let has_own = !own.is_empty() && jdk_feature(own) != 0u32
     let own_said: str = if own.is_empty() {
         "JAVA_HOME is not set"
     } else if has_own {
@@ -286,16 +286,16 @@ pub fn choose_java(game: MinecraftJava, own: str, roots: [str]) -> JavaChoice ne
     }
     let seen: Set<str> = Set.new()
     let others: Vec<str> = []
-    if has_own { let _new = seen.insert((try std.sys.Fs.resolve(own)) catch { _ => own.clone() }) }
+    if has_own { let _new = seen.insert(std.sys.Fs.resolve(own) catch { std.sys.IoError { .. } => own.clone() }) }
     for root in roots {
         let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => continue }
         for e in entries.view_of() {
             let dir = std.path.join(root, e.name)
             let bundle = std.path.join(dir, "Contents/Home")
             let java_home = if fs_exists(bundle) { bundle } else { dir }
-            if !fs_exists(std.path.join(java_home, "release")) { continue }
+            if jdk_feature(java_home) == 0u32 { continue }
             // Installers leave links of several names to one Java.
-            if !seen.insert((try std.sys.Fs.resolve(java_home)) catch { _ => java_home.clone() }) { continue }
+            if !seen.insert(std.sys.Fs.resolve(java_home) catch { std.sys.IoError { .. } => java_home.clone() }) { continue }
             let feature = jdk_feature(java_home)
             let whole = !jdk_library(java_home).is_empty()
             others.push("${release_value(java_home, "JAVA_VERSION")} in $java_home${if whole || feature < 9u32 { "" } else { " (without its classes)" }}")
@@ -337,12 +337,12 @@ pub fn find_java(override_dir: str, game: MinecraftJava) -> JavaChoice needs { s
     choose_java(game, std.sys.Env.var("JAVA_HOME") ?? "", java_roots().view_of())
 }
 
-/// `KEY="..."` of the JDK home's `release`; a home without it cannot say what it is.
+/// `KEY="..."` of the JDK home's `release`; "" when it does not say.
 /// @derived JDK `release` file
 priv fn release_value(java_home: str, key: str) -> str needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(java_home, "release")) catch {
-        std.sys.IoError { .. } => { assert(false); return "" }
-        std.Malformed { .. } => { assert(false); return "" }
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
     }
     for line in text.lines().view_of() {
         let prefix = "$key=\""
@@ -350,7 +350,6 @@ priv fn release_value(java_home: str, key: str) -> str needs { std.sys.Fs } {
             return line[prefix.len()..line.len() - 1u64].clone()
         }
     }
-    assert(false)
     ""
 }
 

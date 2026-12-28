@@ -71,8 +71,15 @@ test "drop_in_folder_refuses_modded_folders_before_writing" {
         std.sys.write_text("srv/eula.txt", "eula=true\n")?
         let raw = test_plugin_jar("plugin.yml", "name: Core\nversion: 1\nmain: p.Main\n", "p/Main.class")
         std.sys.Fs.write("srv/plugins/core.jar", raw)?
+        // Its plugin needs a Java, and this machine has none.
+        let no_java = discover_drop_in("srv", mut cfg)
+        assert(no_java.refusal.contains("there is none here") && no_java.java.is_empty())
+        std.sys.Fs.make_dir_all("/usr/lib/jvm/java-21/lib")?
+        std.sys.write_text("/usr/lib/jvm/java-21/release", "JAVA_VERSION=\"21.0.8\"\n")?
+        std.sys.write_text("/usr/lib/jvm/java-21/lib/modules", "x")?
         let ok = discover_drop_in("srv", mut cfg)
         assert(ok.refusal == "")
+        assert(ok.java.contains("using 21.0.8 in /usr/lib/jvm/java-21"))
         assert(ok.loader == "paper")
         assert(ok.mod_jars == 0u64)
         assert(ok.plugins.plugins.len() == 1u64)
