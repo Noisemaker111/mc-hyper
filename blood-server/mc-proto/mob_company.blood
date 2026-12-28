@@ -1,0 +1,197 @@
+/// The goals that keep a mob by someone: the player who holds its food, its mate and its parent.
+namespace mc_proto
+
+/// Where someone is that a goal goes by: a player by entity id, else a mob.
+priv fn company_at(slots: [SessionSlot], host: WorldHost, id: i32) -> Option<[f64; 4]> {
+    for si in 0u64..slots.len() {
+        if slots[si].conn.entity_id == id && sighted_player(slots, si) is .Some(s) { return .Some([s.x, s.y, s.z, s.eyes]) }
+    }
+    let .Some(i) = host.mobs.find_index_by_id(id) else { return .None }
+    let .Some(s) = sighted_mob(host, i) else { return .None }
+    .Some([s.x, s.y, s.z, s.eyes])
+}
+
+priv fn how_far(host: WorldHost, mi: u64, at: [f64; 4]) -> f64 {
+    let mv = host.mobs.mobs.view_of()
+    far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [at[0u64], at[1u64], at[2u64]])
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/TemptGoal.shouldFollow
+priv fn lured_by(conn: ConnState, lures: str) -> bool {
+    let at: u64 = conn.held_slot.to_u64()
+    let main: ItemStack = if at < conn.hotbar.len() { conn.hotbar[at] } else { ItemStack.empty() }
+    for stack in [main, conn.offhand] {
+        if stack.is_empty() { continue }
+        let name: str = item_name_1211(stack.item_id)
+        for lure in lures.split("+") { if lure == name { return true } }
+    }
+    false
+}
+
+/// The nearest player within ten blocks holding what lures the mob.
+///
+/// @derived net/minecraft/world/entity/ai/goal/TemptGoal.canUse
+priv fn tempter(slots: [SessionSlot], host: WorldHost, lures: str, mi: u64) -> Option<i32> {
+    let best: f64 = 0.0
+    let found: Option<i32> = .None
+    for si in 0u64..slots.len() {
+        let .Some(s) = sighted_player(slots, si) else { continue }
+        if !lured_by(slots[si].conn, lures) { continue }
+        let far: f64 = how_far(host, mi, [s.x, s.y, s.z, s.eyes])
+        let reach: f64 = std.num.max(10.0 * s.plain, 2.0)
+        if far > reach * reach || found.is_some() && far >= best { continue }
+        best = far
+        found = .Some(s.id)
+    }
+    found
+}
+
+/// Whether the mob runs about hurt just now.
+priv fn panicking(host: WorldHost, mi: u64) -> bool {
+    if mi >= host.mech.minds.len() { return false }
+    for goal in host.mech.minds[mi].goals.view_of() { if goal.running && goal.sort == PANIC { return true } }
+    false
+}
+
+/// The nearest other of its kind: a grown one for a young one, or one in love for a lover.
+///
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.getFreePartner
+/// @derived net/minecraft/world/entity/ai/goal/FollowParentGoal.canUse
+priv fn kin(host: WorldHost, mi: u64, mate: bool) -> Option<(u64, f64)> {
+    let mv = host.mobs.mobs.view_of()
+    let width: f64 = mob_width(mv.kind[mi])
+    let tall: f64 = mob_height(mv.kind[mi])
+    let (out, up): (f64, f64) = if mate { (8.0, 8.0) } else { (8.0, 4.0) }
+    let best: f64 = 1.0e18
+    let found: Option<(u64, f64)> = .None
+    for i in 0u64..host.mobs.len() {
+        if i == mi || mv.alive[i] != mc_tick.MOB_LIVING || mv.kind[i] != mv.kind[mi] { continue }
+        if mate && (mv.in_love[i] == 0u16 || panicking(host, i)) || !mate && mv.age[i] < 0 { continue }
+        if std.f64.abs(mv.x[i] - mv.x[mi]) >= out + width || std.f64.abs(mv.z[i] - mv.z[mi]) >= out + width || std.f64.abs(mv.y[i] - mv.y[mi]) >= up + tall { continue }
+        let far: f64 = far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [mv.x[i], mv.y[i], mv.z[i]])
+        if mate && far > 64.0 || far >= best { continue }
+        best = far
+        found = .Some((i, far))
+    }
+    found
+}
+
+/// Whether one of these goals begins, and with whom.
+///
+/// @derived net/minecraft/world/entity/ai/goal/TemptGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/FollowParentGoal.canUse
+fn seeks_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, mut goal: Goal, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if goal.sort == TEMPT {
+        if goal.left > 0 {
+            goal.left -= 1
+            return false
+        }
+        let .Some(id) = tempter(slots, host, m.lures, mi) else { return false }
+        goal.seen = id
+        // Where they stood is kept; how they looked is left from before.
+        if company_at(slots, host, id) is .Some(at) { m.scare_from = [at[0u64], at[1u64], at[2u64], m.scare_from[3u64], m.scare_from[4u64]] }
+        return true
+    }
+    let mate: bool = goal.sort == BREED
+    if mate && mv.in_love[mi] == 0u16 || !mate && mv.age[mi] >= 0 { return false }
+    let .Some((i, far)) = kin(host, mi, mate) else { return false }
+    if !mate && far < 9.0 { return false }
+    goal.seen = mv.id[i]
+    // Counts the ticks of courting, and of waiting to look for the way again.
+    goal.left = 0
+    true
+}
+
+/// Whether the one followed has moved or looked about near by.
+///
+/// @derived net/minecraft/world/entity/ai/goal/TemptGoal.canContinueToUse
+priv fn startles(slots: [SessionSlot], host: WorldHost, mut m: Mind, id: i32, mi: u64) -> bool {
+    for si in 0u64..slots.len() {
+        let c = slots[si].conn
+        if c.entity_id != id { continue }
+        let (pitch, yaw): (f64, f64) = (c.pitch.to_f64(), c.yaw.to_f64())
+        let from: [f64; 5] = m.scare_from
+        if how_far(host, mi, [c.x, c.y, c.z, 0.0]) < 36.0 {
+            if far_apart([c.x, c.y, c.z], [from[0u64], from[1u64], from[2u64]]) > 0.010000000000000002 { return true }
+            if std.f64.abs(pitch - from[3u64]) > 5.0 || std.f64.abs(yaw - from[4u64]) > 5.0 { return true }
+            m.scare_from = [from[0u64], from[1u64], from[2u64], pitch, yaw]
+        } else {
+            m.scare_from = [c.x, c.y, c.z, pitch, yaw]
+        }
+        return false
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/TemptGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.canContinueToUse
+/// @derived net/minecraft/world/entity/ai/goal/FollowParentGoal.canContinueToUse
+fn keeps_company(slots: [SessionSlot], host: WorldHost, mut m: Mind, goal: Goal, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if goal.sort == TEMPT {
+        if goal.level && startles(slots, host, mut m, goal.seen, mi) { return false }
+        return tempter(slots, host, m.lures, mi).is_some()
+    }
+    let .Some(i) = host.mobs.find_index_by_id(goal.seen) else { return false }
+    if mv.alive[i] != mc_tick.MOB_LIVING { return false }
+    if goal.sort == BREED { return mv.in_love[i] != 0u16 && goal.left < 30 && !panicking(host, i) }
+    let far: f64 = far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [mv.x[i], mv.y[i], mv.z[i]])
+    mv.age[mi] < 0 && far >= 9.0 && far <= 256.0
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/TemptGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.tick
+/// @derived net/minecraft/world/entity/ai/goal/FollowParentGoal.tick
+fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal: Goal, mi: u64) {
+    let .Some(at) = company_at(slots, host, goal.seen) else { return }
+    let far: f64 = how_far(host, mi, at)
+    let to: [f64; 3] = [at[0u64], at[1u64], at[2u64]]
+    if goal.sort == TEMPT {
+        look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 95.0f32, 40.0f32)
+        if far < 6.25 { walk_stop(mut m.walk) } else { let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach) }
+    } else if goal.sort == BREED {
+        look_at(mut m, at[0u64], at[1u64] + at[3u64], at[2u64], 10.0f32, 40.0f32)
+        let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
+        goal.left += 1
+        if goal.left >= 30 && far < 9.0 { m.due = goal.seen }
+    } else {
+        goal.left -= 1
+        if goal.left <= 0 {
+            goal.left = 5
+            let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
+        }
+    }
+}
+
+/// What the minds left to be done among the players: young to be born, eggs laid and heads that went down or up.
+///
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.breed
+/// @derived net/minecraft/world/entity/animal/Chicken.aiStep
+pub fn after_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for mi in 0u64..std.num.min(host.mobs.len(), host.mech.minds.len()) {
+        let mv = host.mobs.mobs.view_of()
+        if host.mech.minds[mi].id != mv.id[mi] { continue }
+        let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+        if host.mech.minds[mi].relook {
+            host.mech.minds[mi].relook = false
+            retell(mut slots, mut host, mi)
+        }
+        if host.mech.minds[mi].laid {
+            host.mech.minds[mi].laid = false
+            let dice = mob_dice(host, mi)
+            let pitch: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32 + 1.0f32
+            keep_dice(mut host, mi, dice)
+            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.chicken.egg", SOURCE_NEUTRAL, x, y, z, 1.0f32, pitch, 0)
+            let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, parse_item_name_1211("egg") ?? 0, 1, x, y, z)
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+        }
+        let due: i32 = host.mech.minds[mi].due
+        if due == 0 { continue }
+        host.mech.minds[mi].due = 0
+        if host.mobs.mobs.view_of().in_love[mi] == 0u16 { continue }
+        let .Some(pi) = host.mobs.find_index_by_id(due) else { continue }
+        if host.mobs.mobs.view_of().in_love[pi] != 0u16 { breed(mut slots, mut host, mi, pi) }
+    }
+}

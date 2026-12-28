@@ -27,6 +27,15 @@ public class Goals {
             return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
                 + "," + ((boolean) field(l, LookAtPlayerGoal.class, "onlyHorizontal") ? 1 : 0);
         }
+        // Speed, whether a sudden move scares it off, and everything that lures it.
+        if (g instanceof TemptGoal tempt) {
+            @SuppressWarnings("unchecked") var items = (java.util.function.Predicate<net.minecraft.world.item.ItemStack>) field(g, TemptGoal.class, "items");
+            var lures = new StringJoiner("+");
+            for (var item : BuiltInRegistries.ITEM) if (items.test(new net.minecraft.world.item.ItemStack(item))) lures.add(BuiltInRegistries.ITEM.getKey(item).getPath());
+            return field(tempt, TemptGoal.class, "speedModifier") + "," + ((boolean) field(tempt, TemptGoal.class, "canScare") ? 1 : 0) + "," + lures;
+        }
+        if (g instanceof BreedGoal) return "" + field(g, BreedGoal.class, "speedModifier");
+        if (g instanceof FollowParentGoal) return "" + field(g, FollowParentGoal.class, "speedModifier");
         // Speed, then whether only the world's own harm frightens it, grown and young.
         if (g instanceof PanicGoal panic) {
             @SuppressWarnings("unchecked") var causes = (java.util.function.Function<PathfinderMob, net.minecraft.tags.TagKey<net.minecraft.world.damagesource.DamageType>>) field(g, PanicGoal.class, "panicCausingDamageTypes");
