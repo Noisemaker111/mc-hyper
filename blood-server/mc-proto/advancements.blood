@@ -381,6 +381,22 @@ priv fn award(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, ai: u64
     true
 }
 
+/// Takes one criterion back; true when it had been met. An advancement it leaves unfinished may hide others again.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.revoke
+pub fn revoke(mut conn: ConnState, book: AdvancementBook, ai: u64, name: str) -> bool {
+    let at: u64 = progress_at(mut conn, book.all[ai].id)
+    let which: u64 = for i in 0u64..conn.progress[at].met.len() { if conn.progress[at].met[i].0 == name { break i } } else { return false }
+    let _ = try conn.progress[at].met.remove(which)
+    conn.progress_unsaved = true
+    note_changed(mut conn, ai, book.all.len())
+    if conn.progress[at].done && !needs_met(book.all[ai], conn.progress[at]) {
+        conn.progress[at].done = false
+        conn.advancements_told.finished = true
+    }
+    true
+}
+
 /// @derived net/minecraft/advancements/AdvancementRequirements.test
 priv fn needs_met(a: Advancement, p: Progress) -> bool {
     for g in 0u64..a.needs.len() {
