@@ -206,7 +206,43 @@ public final class Terrain {
         MethodHandle status, centreAt, nextInt, pack, column, known, put, surface;
         int[][] offsets;
         Field level, type;
-        long centreLo, centreHi;
+        final Spot[] spots = new Spot[SPOTS * 2];
+        /** 0: nothing kept; heights below -32766 or above 32767 are not. */
+        final long[] columns = new long[COLUMNS];
+    }
+
+    /** One slot of a world's aquifer grid, which the chunks around it all ask for: its centre and the game's own fluid level there. The level depends on who asks in one way: a chunk
+     * reads erosion and depth from its flat cache, four blocks to a value, where that covers them, and at the very block outside it. */
+    private static final class Spot {
+        final int gx, gy, gz, x, y, z, level, id;
+        final boolean flat;
+        final Object status;
+
+        Spot(int gx, int gy, int gz, boolean flat, int x, int y, int z, Object status, int level, int id) { this.flat = flat; this.gx = gx; this.gy = gy; this.gz = gz; this.x = x; this.y = y; this.z = z; this.status = status; this.level = level; this.id = id; }
+
+        static int at(int gx, int gy, int gz) { return ((gx * 0x9E3779B1 ^ gz * 0x85EBCA77) >>> 7) + gy * 1031 & SPOTS - 1; }
+
+        /** What is kept for a grid slot, for a chunk whose flat cache is n by n quarts from qx, qz; null when it is not known. */
+        static Spot of(Spot[] all, int gx, int gy, int gz, int qx, int qz, int n) {
+            int i = at(gx, gy, gz);
+            for (int k = 0; k < 2; k++) {
+                Spot t = all[i + k * SPOTS];
+                if (t != null && t.gx == gx && t.gy == gy && t.gz == gz && t.flat == (k == 1) && t.flat == flat(t.x, t.z, qx, qz, n)) return t;
+            }
+            return null;
+        }
+
+        static boolean flat(int x, int z, int qx, int qz, int n) { int i = (x >> 2) - qx, j = (z >> 2) - qz; return i >= 0 && i < n && j >= 0 && j < n; }
+    }
+
+    private static final int SPOTS = 1 << 15, COLUMNS = 1 << 16, COLUMN_BITS = 24;
+
+    /** Where the surface height of a column (on the game's grid of 4) is kept, and the word it is kept as: the column and the height in one, so threads need no lock. */
+    private static int columnAt(int x, int z) { return ((x >> 2) * 0x9E3779B1 ^ (z >> 2) * 0x85EBCA77) >>> 16 & COLUMNS - 1; }
+
+    private static long column(int x, int z, int level) {
+        long c = ((long) (x >> 2) & (1 << COLUMN_BITS) - 1) << 40 | ((long) (z >> 2) & (1 << COLUMN_BITS) - 1) << 16;
+        return c | (level == Integer.MAX_VALUE ? 0x8001 : level & 0xffff);
     }
 
     static final Map<Object, Object> WORLDS = Collections.synchronizedMap(new WeakHashMap<Object, Object>());
@@ -498,6 +534,14 @@ public final class Terrain {
                     int cx = x + o[0] * 16 & -4, cz = z + o[1] * 16 & -4;
                     long key = (long) w.column.invokeExact(cx, cz);
                     if (!s.asked.add(key) || (boolean) w.known.invokeExact(cache, key)) continue;
+                    if (live) {
+                        long kept = w.columns[columnAt(cx, cz)];
+                        if ((kept & 0xffff) != 0 && (kept ^ column(cx, cz, 0)) >>> 16 == 0) {
+                            short level = (short) kept;
+                            int old = (int) w.put.invokeExact(cache, key, level == -0x7fff ? Integer.MAX_VALUE : level - 1);
+                            continue;
+                        }
+                    }
                     s.columns.b.putInt(n * 8, cx); s.columns.b.putInt(n * 8 + 4, cz);
                     if (++n == max) { batch(w, noise, cache, s, n, m, wi, live); n = 0; }
                 }
@@ -512,6 +556,8 @@ public final class Terrain {
             p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.surface.at, p.surface.n, p.surfaceOuts.at, p.surfaceOuts.n, s.columns.at, n * 2L, s.keep.at, p.surfaceValues, m, p.doubles, wi, p.ints, s.levels.at, n));
         for (int i = 0; i < n; i++) {
             int x = s.columns.b.getInt(i * 8), z = s.columns.b.getInt(i * 8 + 4), level = s.levels.b.getInt(i * 4);
+            // one more than the height, so that no height is 0
+            if (level == Integer.MAX_VALUE || level > -32766 && level < 32767) w.columns[columnAt(x, z)] = column(x, z, level == Integer.MAX_VALUE ? level : level + 1);
             if (live) { int old = (int) w.put.invokeExact(cache, (long) w.column.invokeExact(x, z), level); continue; }
             int game = (int) w.surface.invokeExact(noise, x, z);
             if (game != level) throw new Unsupported("surface height at " + x + " " + z + ": game " + game + ", Blood " + level);
@@ -539,21 +585,36 @@ public final class Terrain {
         int k = 0;
         Object factory = field(aq, "positionalRandomFactory");
         Class<?> blockClass = Class.forName("net.minecraft.world.level.block.Blocks", false, w.states[0].getClass().getClassLoader());
+        Object[] own = (Object[]) field(aq, "aquiferCache");
+        int qx = integer(noise, "firstNoiseX"), qz = integer(noise, "firstNoiseZ"), side = integer(noise, "noiseSizeXZ") + 1;
         for (int i = 0; i < slots; i++) if (s.status.b.getInt(i * 8) == WANTED) {
-            wanted[k++] = i;
             int cx = gx + i % sx, cz = gz + i / sx % sz, cy = gy + i / (sx * sz);
+            Spot t = live ? Spot.of(w.spots, cx, cy, cz, qx, qz, side) : null;
+            if (t != null) {
+                s.centre.b.putInt(i * 12, t.x); s.centre.b.putInt(i * 12 + 4, t.y); s.centre.b.putInt(i * 12 + 8, t.z);
+                s.status.b.putInt(i * 8, t.level); s.status.b.putInt(i * 8 + 4, t.id);
+                if (own[i] == null) own[i] = t.status;      // the carvers ask the aquifer again
+                continue;
+            }
+            wanted[k++] = i;
             // the centre stock draws for this grid cell, in stock's order
             Object r = (Object) w.centreAt.invokeExact(factory, cx, cy, cz);
             int x = cx * 16 + (int) w.nextInt.invokeExact(r, 10), y = cy * 12 + (int) w.nextInt.invokeExact(r, 9), z = cz * 16 + (int) w.nextInt.invokeExact(r, 10);
             s.centre.b.putInt(i * 12, x); s.centre.b.putInt(i * 12 + 4, y); s.centre.b.putInt(i * 12 + 8, z);
         }
-        if (w.program.surface != null) surfaces(w, noise, s, wanted, k, m, wi, live);
-        for (int i : wanted) {
-            int x = s.centre.b.getInt(i * 12), y = s.centre.b.getInt(i * 12 + 4), z = s.centre.b.getInt(i * 12 + 8);
+        if (w.program.surface != null && k > 0) surfaces(w, noise, s, wanted, k, m, wi, live);
+        for (int n = 0; n < k; n++) {
+            int i = wanted[n], x = s.centre.b.getInt(i * 12), y = s.centre.b.getInt(i * 12 + 4), z = s.centre.b.getInt(i * 12 + 8);
             // the game's own method decides the level, and keeps it for the carvers
             Object st = (Object) w.status.invokeExact(aq, (long) w.pack.invokeExact(x, y, z));
-            s.status.b.putInt(i * 8, w.level.getInt(st));
-            s.status.b.putInt(i * 8 + 4, state(w, w.type.get(st), blockClass));
+            int level = w.level.getInt(st), id = state(w, w.type.get(st), blockClass), cx = gx + i % sx, cz = gz + i / sx % sz, cy = gy + i / (sx * sz);
+            s.status.b.putInt(i * 8, level);
+            s.status.b.putInt(i * 8 + 4, id);
+            boolean flat = Spot.flat(x, z, qx, qz, side);
+            Spot had = live ? null : Spot.of(w.spots, cx, cy, cz, qx, qz, side);
+            if (had != null && (had.x != x || had.y != y || had.z != z || had.level != level || had.id != id))
+                throw new Unsupported("fluid level around " + x + " " + y + " " + z + ": game " + level + ", kept " + had.level);
+            w.spots[Spot.at(cx, cy, cz) + (flat ? SPOTS : 0)] = new Spot(cx, cy, cz, flat, x, y, z, st, level, id);
         }
         return slots;
     }
