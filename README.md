@@ -14,4 +14,4 @@ Written by the merge queue from the locked scorer's own output at [`defe47546`](
 Trunk is missing, and still expected to have:
 
 - animals.a-cow-is-milked#player, animals.a-pig-takes-a-saddle#entities, truth-pack/server-numbers/score.ts: block-tick/oak_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/spruce_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/birch_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/jungle_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/acacia_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/cherry_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/dark_oak_pressure_plate, truth-pack/server-numbers/score.ts: block-tick/mangrove_pressure_plate and 6 more, since a merge that is being looked for
-- version-1-12-2.items-4-are-held#player, since a merge that is being looked for
+- version-1-12-2.items-4-are-held#player, since #366
