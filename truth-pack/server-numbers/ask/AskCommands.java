@@ -312,6 +312,16 @@ final class AskCommands {
                 run(run, as.withCallback((ok, n) -> { results.add((ok ? "" : "no:") + n); if (ok) did[0] = true; }));
                 var now = world();
                 var out = Watch.seen(hero, null);
+                // PlayerScores.scores is a Reference2ObjectOpenHashMap keyed by Objective identity,
+                // so scoreboard players list <target> emits entry lines in arbitrary JVM hash order.
+                String h = out.get("heard");
+                if (h != null && h.contains("says:commands.scoreboard.players.list.entity.entry(")) {
+                    var parts = h.split("\\+");
+                    var keep = new ArrayList<String>(); var entries = new ArrayList<String>();
+                    for (String p : parts) (p.startsWith("says:commands.scoreboard.players.list.entity.entry(") ? entries : keep).add(p);
+                    Collections.sort(entries); keep.addAll(entries);
+                    out.put("heard", String.join("+", keep));
+                }
                 now.forEach((k, v) -> { if (!v.equals(was.get(k))) out.put("world." + k, v); });
                 for (String k : was.keySet()) if (!now.containsKey(k)) out.put("world." + k, "gone");
                 if (!results.isEmpty()) out.put("gives", String.join(",", results));
