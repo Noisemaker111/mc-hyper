@@ -80,15 +80,15 @@ The first start that costs less than plain Java's. What it was: HotSpot's own lo
 
 `gh workflow run dropin.yml --ref hyper-v1 -f pairs='[1]'`: plain Java and the drop-in at the same moment on one runner, two pairs a session; CPU time, plain Java over drop-in. Each column is a run of its own on other runners, so small differences between columns mean nothing.
 
-| session | server thread, a tick: before | with features and still water, `c2b16288` | whole process | start-up |
-| --- | --- | --- | --- | --- |
-| `night` | 1.36x | **1.64x** (233.4 -> 142.4 ms) | 1.13x | 1.05x |
-| `crowd` | 1.38x | **1.62x** (158.9 -> 97.8 ms) | 1.13x | 1.04x |
-| `base` | 1.34x | **1.54x** (99.9 -> 64.7 ms) | 1.16x | 1.08x |
-| `rough` | 1.26x | **1.44x** (96.9 -> 67.4 ms) | 1.03x | 1.08x |
-| `journey` | 1.27x | **1.40x** (70.7 -> 50.4 ms) | 1.08x | 1.05x |
+| session | server thread, a tick: before | with features and still water, `c2b16288` | with terrain and light too, `0eef7074` | whole process, last run | start-up, last run |
+| --- | --- | --- | --- | --- | --- |
+| `night` | 1.36x | 1.64x | **1.77x** (236.5 -> 133.8 ms) | 1.18x | 1.08x |
+| `crowd` | 1.38x | 1.62x | **1.72x** (116.8 -> 68.1 ms) | 1.13x | 1.06x |
+| `base` | 1.34x | 1.54x | **1.69x** (67.2 -> 39.8 ms) | 1.19x | 1.11x |
+| `rough` | 1.26x | 1.44x | **1.57x** (82.1 -> 52.4 ms) | 1.10x | 1.09x |
+| `journey` | 1.27x | 1.40x | **1.56x** (83.8 -> 53.7 ms) | 1.13x | 1.06x |
 
-Runs: [before](https://github.com/Noisemaker111/mc-hyper/actions/runs/52191693086), [with features and still water](https://github.com/Noisemaker111/mc-hyper/actions/runs/52217587128). The whole process gains far less than the tick: it was 1.12x to 1.18x before.
+Runs: [before](https://github.com/Noisemaker111/mc-hyper/actions/runs/52191693086), [with features and still water](https://github.com/Noisemaker111/mc-hyper/actions/runs/52217587128), [with terrain and light](https://github.com/Noisemaker111/mc-hyper/actions/runs/52219344953); the last code gives plain Java's outcome in [all five](https://github.com/Noisemaker111/mc-hyper/actions/runs/52219966380). The whole process gains far less than the tick: 1.12x to 1.18x before, 1.10x to 1.19x now.
 
 ## Result, 2026-12-26
 
