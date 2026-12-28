@@ -208,7 +208,42 @@ priv fn answers_of(mut slots: Vec<SessionSlot>, mut host: WorldHost, spell: std.
         host.dice = ctx.rng
         if !holds { continue }
         let whom: i32 = match one.field("affected")?.as_str()? { "attacker" => b.by, "damaging_entity" => b.direct, _ => b.victim }
-        carry_out(mut slots, mut host, one.field("effect")?, level, whom, item, place, side, b)?
+        if reached(slots, host, whom) is .Some(at) { carry_out(mut slots, mut host, one.field("effect")?, level, at, item, place, side, b)? }
+    }
+}
+
+/// What a shot's weapon does as it runs into a block: lightning on a rod in a storm.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.onHitBlock
+pub fn strikes_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, pos: mc_world.BlockPos, spot: [f64; 3]) {
+    let weapon: ItemStack = shot_weapon(a)
+    if !enchanted_with(host.loot, weapon, "hit_block") { return }
+    let shot: Vec<Seen> = see_shot(mut host, a.entity_id)
+    block_answers(mut slots, mut host, weapon, shot, Landed { victim: 0, by: a.owner, direct: a.entity_id, source: -1, dim: a.dim }, pos, spot)
+}
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.onHitBlock
+pub fn block_answers(mut slots: Vec<SessionSlot>, mut host: WorldHost, weapon: ItemStack, by: Vec<Seen>, b: Landed, pos: mc_world.BlockPos, spot: [f64; 3]) {
+    let there: Spot = block_spot(mut host, b.dim, pos)
+    let ctx = LootContext { rng: host.dice, this: by.clone(), block: there.block, raining: host.rains(), thundering: host.thunders() }
+    ctx.around = [((0, 0, 0), move there)]
+    // It happens inside the block, just where it was struck.
+    let at = Reached { id: 0, x: std.num.clamp(spot[0u64], pos.x.to_f64() + 0.00001, pos.x.to_f64() + 0.99999), y: std.num.clamp(spot[1u64], pos.y.to_f64() + 0.00001, pos.y.to_f64() + 0.99999), z: std.num.clamp(spot[2u64], pos.z.to_f64() + 0.00001, pos.z.to_f64() + 0.99999) }
+    for e in enchant_list(weapon.data).view_of() {
+        let .Some(kept) = enchantment_json(host.loot, e.id) else { continue }
+        let raw: Vec<u8> = kept.to_owned()
+        struck_by(mut slots, mut host, std.json.Cursor.new(raw.view_of()), e.level, weapon, at, b, mut ctx) catch { std.json.Bad { .. } => {} }
+    }
+}
+
+priv fn struck_by(mut slots: Vec<SessionSlot>, mut host: WorldHost, spell: std.json.Cursor, level: i32, weapon: ItemStack, at: Reached, b: Landed, mut ctx: LootContext) fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return }
+    let .Some(list) = effects.opt_field("minecraft:hit_block")? else { return }
+    loop {
+        let .Some(one) = list.next_elem()? else { return }
+        ctx.spell_level = level
+        if one.opt_field("requirements")? is .Some(asked) && !requirement_holds(host.loot, asked, mut ctx)? { continue }
+        carry_out(mut slots, mut host, one.field("effect")?, level, at, weapon, "mainhand", "attacker", b)?
     }
 }
 
@@ -229,14 +264,14 @@ priv fn see_shot(mut host: WorldHost, id: i32) -> Vec<Seen> {
 priv fn rolled_between(mut r: JavaRandom, low: f32, high: f32) -> f32 { next_float(mut r) * (high - low) + low }
 
 /// @derived net/minecraft/world/item/enchantment/effects/EnchantmentEntityEffect.apply
-priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.json.Cursor, level: i32, whom: i32, item: ItemStack, place: str, side: str, b: Landed) fails { std.json.Bad } {
-    let .Some(at) = reached(slots, host, whom) else { return }
+priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.json.Cursor, level: i32, at: Reached, item: ItemStack, place: str, side: str, b: Landed) fails { std.json.Bad } {
+    let whom: i32 = at.id
     match plain_name(effect.field("type")?.as_str()?) {
         "all_of" => {
             let list = effect.field("effects")?
             loop {
                 let .Some(one) = list.next_elem()? else { return }
-                carry_out(mut slots, mut host, one, level, whom, item, place, side, b)?
+                carry_out(mut slots, mut host, one, level, at, item, place, side, b)?
             }
         },
         "ignite" => set_burning(mut slots, mut host, whom, (by_level(effect.field("duration")?, level)? * 20.0f32).to_f64().floor().to_i64().to_i32()),
