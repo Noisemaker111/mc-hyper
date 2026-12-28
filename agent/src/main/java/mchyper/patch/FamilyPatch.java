@@ -12,6 +12,7 @@ public abstract class FamilyPatch {
         new AskPatch(),
         new ClimatePatch(),
         new SavePatch(), // before the patches that write PalettedContainer again
+        new SurfacePatch(), // before the patches that write its sections, biomes and containers again
         new CollidePatch(),
         new HeldPatch(),
         new LanePatch(),

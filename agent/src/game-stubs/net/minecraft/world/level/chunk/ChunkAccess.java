@@ -4,7 +4,16 @@ package net.minecraft.world.level.chunk;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 /** The mchyper member is added by patch/TickPatch. */
-public abstract class ChunkAccess implements net.minecraft.world.level.BlockGetter {
+public abstract class ChunkAccess implements net.minecraft.world.level.BlockGetter, net.minecraft.world.level.LevelHeightAccessor {
+    public net.minecraft.world.level.block.state.BlockState setBlockState(net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState s, boolean moving) { return null; }
+    public int getMinSection() { return 0; }
+    public int getMaxSection() { return 0; }
+    public void markPosForPostprocessing(net.minecraft.core.BlockPos p) { }
+    public it.unimi.dsi.fastutil.shorts.ShortList[] getPostProcessing() { return null; }
+    public net.minecraft.world.level.LevelHeightAccessor getHeightAccessorForGeneration() { return null; }
+    public int getMinBuildHeight() { return 0; }
+    public int getHeight() { return 0; }
+    public java.util.Collection<java.util.Map.Entry<Heightmap.Types, Heightmap>> getHeightmaps() { return null; }
     public int mchyper$row;
     public net.minecraft.world.level.ChunkPos getPos() { return null; }
     public LevelChunkSection[] getSections() { return null; }

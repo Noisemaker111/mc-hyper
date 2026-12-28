@@ -220,13 +220,13 @@ final class Hooks {
         return "";
     }
 
-    private static List<AbstractInsnNode> code(MethodNode m) {
+    static List<AbstractInsnNode> code(MethodNode m) {
         List<AbstractInsnNode> l = new ArrayList<AbstractInsnNode>();
         for (AbstractInsnNode i : m.instructions) if (i.getOpcode() >= 0) l.add(i);
         return l;
     }
 
-    private static boolean same(AbstractInsnNode a, AbstractInsnNode b) {
+    static boolean same(AbstractInsnNode a, AbstractInsnNode b) {
         if (a.getOpcode() != b.getOpcode()) return false;
         if (a instanceof VarInsnNode) return ((VarInsnNode) a).var == ((VarInsnNode) b).var;
         if (a instanceof IntInsnNode) return ((IntInsnNode) a).operand == ((IntInsnNode) b).operand;

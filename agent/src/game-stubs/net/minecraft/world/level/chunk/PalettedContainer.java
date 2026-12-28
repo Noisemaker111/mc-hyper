@@ -1,11 +1,16 @@
 // Compile-time shape of the game's class; never packed.
 package net.minecraft.world.level.chunk;
 
-/** The mchyper members are added by patch/CollidePatch and patch/TickPatch. */
-public class PalettedContainer<T> {
+/** The mchyper members are added by patch/CollidePatch, patch/TickPatch and patch/SurfacePatch. */
+public class PalettedContainer<T> implements PalettedContainerRO<T> {
+    public PalettedContainer<T> recreate() { return null; }
+    public int onResize(int bits, T t) { return 0; }
+    public T get(int x, int y, int z) { return null; }
     public int mchyper$slot, mchyper$tick;
     public net.minecraft.util.BitStorage mchyper$storage() { return null; }
     public Palette<T> mchyper$palette() { return null; }
+    public net.minecraft.util.BitStorage mchyper$bits() { return null; }
+    public Palette<T> mchyper$list() { return null; }
     public Data<T> data;
     public boolean maybeHas(java.util.function.Predicate<T> p) { return false; }
     public void acquire() {}
