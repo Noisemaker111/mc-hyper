@@ -104,7 +104,22 @@ fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore)
     move out
 }
 
-/// One tick of every such block of the world `host` is turned to, where its ground is loaded.
+/// One tick of every such block of every world. It comes after clients were told what else the tick changed: a block just put
+/// down is told as it was put down, what these say is heard at once, and what they change is told with the next tick.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tick
+pub fn tick_kept_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    for dim in 0u8..3u8 {
+        host.swap_dim(dim)
+        step_kept_blocks(mut slots, mut host)
+        host.swap_dim(dim)
+    }
+    let changed: Vec<(u8, mc_world.BlockPos)> = std.mem.replace(mut host.updates.changed, [])
+    send_world_notes(mut slots, mut host)
+    host.updates.changed = move changed
+}
+
+/// The same in the world `host` is turned to, where its ground is loaded.
 ///
 /// @derived net/minecraft/world/level/Level.tickBlockEntities
 pub fn step_kept_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
@@ -429,6 +444,7 @@ priv fn spawner_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, 
     if !host.block_entities.entries[i].named.contains("SpawnData") {
         let next: anvil.NbtCompound = potential_drawn(mut host, tags) ?? anvil.NbtCompound.new()
         host.block_entities.entries[i].named.set("SpawnData", anvil.NbtTag.Compound { compound: move next })
+        host.updates.changed.push((host.tick_sched.dim, pos))
     }
     let data: anvil.NbtCompound = tag_compound(host.block_entities.entries[i].named, "SpawnData")
     let mob: anvil.NbtCompound = tag_compound(data, "entity")
