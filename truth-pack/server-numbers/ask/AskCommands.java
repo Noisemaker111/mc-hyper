@@ -25,7 +25,7 @@ import net.minecraft.world.scores.*;
 
 /** What every command does: the tree of them is walked, and each way through it that can be run is run, with each argument given what
  *  `values` has for its name, one otherwise at a time. Asked as `Q command/<way> seed=<n> first=<commands run before, ; between> run=<command>`,
- *  a space written `%20`, and once `asked=may`: from what permission level on. A command `~function <name>|<line>|…` in `first` is not
+ *  a space written `%20`, and once `asked=may`: from what permission level on. `as=one`: run as the creature tagged `one`, not the player. In `first`, `~bind owner|leasher|target` makes the player that of it, and `~loaded` has the ground loaded and ticking as round a player. A command `~function <name>|<line>|…` in `first` is not
  *  the game's: it gives the server a function. The player `hero` runs them, from the middle, at level 4. */
 final class AskCommands {
     static ServerLevel level;
@@ -114,12 +114,14 @@ final class AskCommands {
             default -> list ? new String[] { "words", "list", "name", "fresh" } : join ? new String[] { "deep", "list", "fresh" } : new String[] { "n", "list[0]", "list[]", "deep.word", "fresh.er" };
         };
     }
+    /** The way being filled in: what suits a path depends on the words after it. */
+    static String whole = "";
     static String[] values(String way, String name) {
         var words = List.of(way.split(" "));
         String before = words.size() < 2 ? "" : words.get(words.size() - 2);
         String root = words.get(0);
         if (name.equals("path") || name.equals("targetPath") || name.equals("sourcePath")) {
-            for (int i = words.size() - 2; i > 0; i--) if (List.of("block", "entity", "storage").contains(words.get(i))) return paths(way, words.get(i), !name.equals("targetPath") && !way.contains("store ") && !way.contains(" remove"));
+            for (int i = words.size() - 2; i > 0; i--) if (List.of("block", "entity", "storage").contains(words.get(i))) return paths(whole, words.get(i), !name.equals("targetPath") && !way.contains("store ") && !way.contains(" remove"));
         }
         if (before.equals("storage")) return new String[] { "asked:box", "asked:nosuch" };
         if (before.equals("bossbar") && root.equals("execute")) return new String[] { "asked:bar", "asked:nosuch" };
@@ -146,11 +148,13 @@ final class AskCommands {
     // ---- what has to be there ----
 
     /** What a command speaks of is made beforehand, by commands; `?` in front: whenever the text has it. */
+    static final String ONE = "@e[tag=one,limit=1]";
+    static String summon(String kind, String more) { return "summon " + kind + " ~3 ~ ~ {Tags:[\"one\"],PersistenceRequired:1b,UUID:[I;7,7,7,3]," + more + "}"; }
     static final String[][] FIRST = {
         { "~2 ~ ~|~2 ~ ~2|container|weapon|armor.|~3 ~1 ~1", "setblock ~2 ~ ~ chest[facing=west]{Items:[{Slot:0b,id:\"diamond\",count:3},{Slot:1b,id:\"stick\",count:5}],components:{\"minecraft:custom_data\":{words:[\"a\"]}}}", "setblock ~2 ~ ~2 barrel{Items:[{Slot:0b,id:\"iron_sword\",count:1},{Slot:5b,id:\"bread\",count:9}]}" },
         { "tag=foe|@e|entity |on |weapon|foe", "summon zombie ~ ~ ~3 {Tags:[\"foe\"],NoAI:1b,Silent:1b,PersistenceRequired:1b,HandItems:[{id:\"iron_sword\",count:1},{}],UUID:[I;7,7,7,1]}" },
         { "tag=pig|leasher|vehicle|passengers|controller|dismount", "summon pig ~-3 ~ ~ {Tags:[\"pig\"],NoAI:1b,Silent:1b,PersistenceRequired:1b,Saddle:1b,UUID:[I;7,7,7,2]}" },
-        { "points|pull|other|scoreboard players", "scoreboard objectives add points dummy", "scoreboard objectives add other dummy", "scoreboard objectives add pull trigger", "scoreboard players set @s points 5", "scoreboard players set @s other 3", "scoreboard players set " + FOE + " points 9", "scoreboard players set " + FOE + " other 3" },
+        { "points|pull|other|scoreboard players|setdisplay", "scoreboard objectives add points dummy", "scoreboard objectives add other dummy", "scoreboard objectives add pull trigger", "scoreboard players set @s points 5", "scoreboard players set @s other 3", "scoreboard players set " + FOE + " points 9", "scoreboard players set " + FOE + " other 3" },
         { "trigger ", "scoreboard players enable @s pull" },
         { "^scoreboard objectives setdisplay \\S+$", "scoreboard objectives setdisplay sidebar points", "scoreboard objectives setdisplay list points" },
         { "asked:bar", "bossbar add asked:bar \"Bar\"", "bossbar set asked:bar players @s" }, { "color white$", "bossbar set asked:bar color red" }, { "style progress$", "bossbar set asked:bar style notched_6" },
@@ -166,7 +170,9 @@ final class AskCommands {
         { "^pardon ", "ban @a" }, { "^pardon-ip", "ban-ip 127.0.0.9" }, { "^banlist", "ban @a for a reason", "ban-ip 127.0.0.9" }, { "^deop", "op @a" }, { "^whitelist (remove|list)", "whitelist add @a" }, { "^whitelist off", "whitelist on" },
         { "modifier (remove|value)", "attribute @s generic.max_health modifier add asked:more 4 add_value", "attribute " + FOE + " generic.max_health modifier add asked:more 4 add_value" },
         { "^forceload (remove|query)", "forceload add ~ ~" }, { "^save-on", "save-off" }, { "^save-off$", "save-on" }, { "^tick (step|unfreeze)", "tick freeze" }, { "^tick step stop", "tick step 50" }, { "^tick sprint stop", "tick sprint 50" }, { "^weather clear", "weather rain" },
-        { "^datapack enable", "datapack disable vanilla" }, { "^ride @s dismount", "ride @s mount " + PIG }, { "^ride @e.* dismount", "ride " + FOE + " mount " + PIG }, { "on (vehicle|passengers|controller)", "ride " + FOE + " mount " + PIG }, { "on attacker", "damage @s 1 mob_attack by " + FOE },
+        { "^datapack enable", "datapack disable vanilla" }, { "^ride @s dismount", "ride @s mount " + PIG }, { "^ride @e.* dismount", "ride " + FOE + " mount " + PIG }, { "^execute on vehicle", summon("zombie", "NoAI:1b"), "ride " + ONE + " mount " + PIG }, { "^execute on (passengers|controller)", summon("chicken", "Silent:1b"), "ride " + FOE + " mount " + ONE },
+        { "^execute on attacker", summon("zombie", "NoAI:1b"), "damage " + ONE + " 1 player_attack by @s" }, { "^execute on origin", summon("arrow", "Owner:[I;7,7,7,1]") },
+        { "^execute on owner", summon("wolf", "NoAI:1b"), "~bind owner" }, { "^execute on leasher", summon("pig", "NoAI:1b"), "~bind leasher" }, { "^execute on target", summon("zombie", "NoAI:1b"), "~bind target" }, { "^execute (if|unless) loaded", "~loaded" },
         { "^tag .*(list|remove)", "tag @s add mine", "tag @s add foe" }, { "^team (empty|leave|list|join)", "team join reds " + FOE }, { "^debug stop", "debug start" }, { "^random .*asked:mine", "random roll 1..100 asked:mine" }, { "^spectate", "gamemode spectator" }, { "^(xp|experience) ", "experience add @s 40" },
         { "#wool", "setblock ~2 ~ ~ white_wool" },
     };
@@ -236,7 +242,27 @@ final class AskCommands {
     @SuppressWarnings("unchecked") static Map<ResourceLocation, Collection<CommandFunction<CommandSourceStack>>> tags() { return (Map<ResourceLocation, Collection<CommandFunction<CommandSourceStack>>>) Vanilla.get(ServerFunctionLibrary.class, library(), "tags"); }
     static Object library() { return Vanilla.get(ServerFunctionManager.class, server.getFunctions(), "library"); }
 
+    static Entity one() { for (Entity e : Watch.all()) if (e.getTags().contains("one")) return e; throw new IllegalStateException("nobody is tagged one"); }
+    /** Has the ground stand as it does round a player: loaded, its creatures too, and ticking. */
+    static void loaded() {
+        var at = new net.minecraft.world.level.ChunkPos(hero.blockPosition()); var chunks = level.getChunkSource();
+        chunks.addRegionTicket(net.minecraft.server.level.TicketType.DRAGON, at, 5, net.minecraft.util.Unit.INSTANCE);
+        long end = System.nanoTime() + 20_000_000_000L;
+        while (System.nanoTime() < end) {
+            chunks.tick(() -> false, false); chunks.pollTask();
+            ((net.minecraft.world.level.entity.PersistentEntitySectionManager<?>) Vanilla.get(ServerLevel.class, level, "entityManager")).tick();
+            var c = chunks.getChunkNow(at.x, at.z);
+            if (c != null && c.getFullStatus() == net.minecraft.server.level.FullChunkStatus.ENTITY_TICKING && level.areEntitiesLoaded(at.toLong())) return;
+        }
+        throw new IllegalStateException("the ground did not load");
+    }
     static void run(String c, CommandSourceStack as) {
+        if (c.startsWith("~bind ")) {
+            var one = (Mob) one();
+            switch (c.substring(6)) { case "owner" -> { ((TamableAnimal) one).setTame(true, false); ((TamableAnimal) one).setOwnerUUID(hero.getUUID()); } case "leasher" -> one.setLeashedTo(hero, false); default -> one.setTarget(hero); }
+            return;
+        }
+        if (c.equals("~loaded")) { loaded(); return; }
         if (!c.startsWith("~function ")) { server.getCommands().performPrefixedCommand(as, c); return; }
         var lines = new ArrayList<>(List.of(c.substring(10).split("\\|")));
         String name = lines.remove(0);
@@ -279,6 +305,7 @@ final class AskCommands {
                 var as = hero.createCommandSourceStack().withPermission(4);
                 for (String c : first) run(c, as);
                 Entity foe = null; for (Entity e : Watch.all()) if (e.getTags().contains("foe") && e != hero) { foe = e; AskMobs.dice(e, 1); }
+                boolean other = run.startsWith("execute on "); if (other) as = as.withEntity(one()).withPosition(one().position());
                 AskMobs.dice(hero, 1);
                 Watch.start(hero, foe);
                 var was = world();
@@ -301,12 +328,13 @@ final class AskCommands {
         });
         if (said == null) return;
         if (did[0]) works.add(way); else fails.add(way);
-        Scene.question("command/" + way.replace(' ', '~'), "seed=1" + (first.isEmpty() ? "" : " first=" + first.stream().map(AskCommands::word).collect(Collectors.joining(";"))) + " run=" + word(run), said);
+        Scene.question("command/" + way.replace(' ', '~'), "seed=1" + (run.startsWith("execute on ") ? " as=one" : "") + (first.isEmpty() ? "" : " first=" + first.stream().map(AskCommands::word).collect(Collectors.joining(";"))) + " run=" + word(run), said);
     }
     static final int MOST = 9;
     static final Set<String> unknown = new TreeSet<>();
     /** Every way to fill the arguments in: all with their first, then each in turn with its others. */
     static List<String> filled(String way, List<String> tails) {
+        whole = way;
         var words = way.replace(" ...", "").split(" ");
         var each = new ArrayList<String[]>(); var at = new StringBuilder();
         for (String w : words) {
@@ -359,7 +387,7 @@ final class AskCommands {
     public static void main(String[] args) throws Exception {
         Vanilla.boot(Path.of(System.getProperty("java.io.tmpdir"), "world"));
         level = AskMobs.level = Scene.level; server = Vanilla.server;
-        only = System.getProperty("only");
+        Watch.times = 2; only = System.getProperty("only");
         Scene.open("commands", args[0]);
         start();
         Watch.deep = true;
