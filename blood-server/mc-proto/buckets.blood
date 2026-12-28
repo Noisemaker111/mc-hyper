@@ -1,5 +1,5 @@
 /// Empty, water and lava buckets used where the player looks.
-/// Not built: buckets of powder snow, fish, axolotls and tadpoles, and an adventure player's
+/// Not built: placing buckets of powder snow, fish, axolotls and tadpoles, and an adventure player's
 /// `can_place_on`.
 ///
 /// @derived net/minecraft/world/item/BucketItem
@@ -33,10 +33,10 @@ pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
     let who: i32 = slots[actor_idx].conn.entity_id
     let held: ItemStack = slots[actor_idx].conn.hotbar[at]
     host.swap_dim(dim)
-    let poured: mc_world.BlockPos = if item == ITEM_WATER_BUCKET && takes_water(get_block_or_air(host, met.pos)) { met.pos } else { step(met.pos, met.side) }
+    let poured: mc_world.BlockPos = if item == ITEM_WATER_BUCKET && accepts_liquid(get_block_or_air(host, met.pos), FLUID_WATER, mode == 1) { met.pos } else { step(met.pos, met.side) }
     let got: i32 = if item == ITEM_BUCKET {
-        scoop(mut host, met.pos, (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z), who)
-    } else if empty_bucket(mut host, met, item == ITEM_WATER_BUCKET, dim == DIM_NETHER, who) {
+        scoop(mut host, met.pos, (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z), who, mode == 1)
+    } else if empty_bucket(mut host, met, item == ITEM_WATER_BUCKET, dim == DIM_NETHER, who, mode == 1) {
         ITEM_BUCKET
     } else {
         0
@@ -57,8 +57,26 @@ pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
 /// Takes the water or lava at `pos` and says which bucket that fills; 0 for none.
 ///
 /// @derived net/minecraft/world/level/block/BucketPickup.pickupBlock
-priv fn scoop(mut host: WorldHost, pos: mc_world.BlockPos, feet: (f64, f64, f64), who: i32) -> i32 {
-    let state: u32 = get_block_or_air(host, pos)
+priv fn scoop(mut host: WorldHost, pos: mc_world.BlockPos, feet: (f64, f64, f64), who: i32, creative: bool) -> i32 {
+    let item = pick_up_liquid(mut host, pos, creative)
+    if item == 0 { return 0 }
+    let sound = if item == ITEM_LAVA_BUCKET { "item.bucket.fill_lava" } else if item == ITEM_WATER_BUCKET { "item.bucket.fill" } else { "item.bucket.fill_powder_snow" }
+    let dim = host.tick_sched.dim
+    note_sound(mut host, dim, feet, sound_id(sound), SOURCE_PLAYERS, (1.0f32, 1.0f32), who)
+    item
+}
+
+/// Remove a source without playing the sound of the bucket that asked for it.
+/// @derived net/minecraft/world/level/block/BucketPickup.pickupBlock
+pub fn pick_up_liquid(mut host: WorldHost, pos: mc_world.BlockPos, creative: bool) -> i32 {
+    let state = get_block_or_air(host, pos)
+    if is_block(state, "barrier") && !creative { return 0 }
+    if is_block(state, "powder_snow") {
+        let .Some(bucket) = item_id_1211("powder_snow_bucket") else { return 0 }
+        let _ = put_state(mut host, pos, mc_world.AIR_STATE, 11u32)
+        note_level_event(mut host, 2001, pos, state.to_i32())
+        return bucket
+    }
     let held: Fluid = fluid_of(state)
     if !held.source { return 0 }
     if shape_prop(state, "waterlogged") == "true" {
@@ -71,35 +89,51 @@ priv fn scoop(mut host: WorldHost, pos: mc_world.BlockPos, feet: (f64, f64, f64)
         // Kelp and seagrass keep theirs.
         return 0
     }
-    let dim: u8 = host.tick_sched.dim
-    let lava: bool = held.kind == FLUID_LAVA
-    note_sound(mut host, dim, feet, sound_id(if lava { "item.bucket.fill_lava" } else { "item.bucket.fill" }), SOURCE_PLAYERS, (1.0f32, 1.0f32), who)
-    if lava { ITEM_LAVA_BUCKET } else { ITEM_WATER_BUCKET }
+    if held.kind == FLUID_LAVA { ITEM_LAVA_BUCKET } else { ITEM_WATER_BUCKET }
 }
 
-/// Whether water can be put into the block at hand: it can be waterlogged, or grows under water.
-///
-/// @derived net/minecraft/world/level/block/LiquidBlockContainer
-priv fn takes_water(state: u32) -> bool {
-    let name: str = mc_world.state_name(state)
-    shape_prop(state, "waterlogged") != "" || name == "minecraft:kelp" || name == "minecraft:kelp_plant" || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass"
+/// A wet slab still accepts the type of fluid even though adding it again does nothing.
+/// @derived net/minecraft/world/level/block/SlabBlock.canPlaceLiquid
+pub fn accepts_liquid(state: u32, kind: u8, creative: bool) -> bool {
+    if kind != FLUID_WATER || shape_prop(state, "waterlogged") == "" { return false }
+    if is_block(state, "barrier") && !creative { return false }
+    shape_prop(state, "type") != "double"
+}
+
+/// @derived net/minecraft/world/level/block/SimpleWaterloggedBlock.placeLiquid
+pub fn place_liquid(mut host: WorldHost, pos: mc_world.BlockPos, kind: u8, creative: bool) -> bool {
+    let state = get_block_or_air(host, pos)
+    if !accepts_liquid(state, kind, creative) || is_on(state, "waterlogged") { return false }
+    let wet = with_flag(state, "waterlogged", true)
+    if is_on(state, "lit") {
+        let name = short_name(state)
+        if name == "candle" || name.ends_with("_candle") || name == "campfire" || name == "soul_campfire" {
+            let sound = if name.ends_with("campfire") { "entity.generic.extinguish_fire" } else { "block.candle.extinguish" }
+            block_sound(mut host, pos, sound_id(sound), 1.0f32, 1.0f32, 0)
+            wet = with_flag(wet, "lit", false)
+        }
+    }
+    let _ = put_state(mut host, pos, wet, 3u32)
+    tick_fluid_later(mut host, pos, mc_world.WATER_STATE)
+    true
 }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.canBeReplaced
 priv fn drowned_by(host: WorldHost, state: u32) -> bool {
-    let name: str = mc_world.state_name(state)
-    gives_place(host, state) || !mc_world.blocks_motion(state) && name != "minecraft:cobweb" && name != "minecraft:bamboo_sapling"
+    // Both End portal types override the material rule, even though neither stops motion.
+    if mc_world.is_end_portal_state(state) || is_block(state, "end_gateway") { return false }
+    gives_place(host, state) || !is_solid(host, state)
 }
 
 /// Pours a bucket into the block met if that takes water, else against it.
 ///
 /// @derived net/minecraft/world/item/BucketItem.emptyContents
-priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, who: i32) -> bool {
+priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, who: i32, creative: bool) -> bool {
     let against: mc_world.BlockPos = step(met.pos, met.side)
-    let pos: mc_world.BlockPos = if water && takes_water(get_block_or_air(host, met.pos)) { met.pos } else { against }
+    let pos: mc_world.BlockPos = if water && accepts_liquid(get_block_or_air(host, met.pos), FLUID_WATER, creative) { met.pos } else { against }
     let there: u32 = get_block_or_air(host, pos)
     let gives: bool = drowned_by(host, there)
-    let holds: bool = water && takes_water(there)
+    let holds: bool = water && accepts_liquid(there, FLUID_WATER, creative)
     if !mc_world.is_air_state(there) && !gives && !holds {
         return false
     }
@@ -109,10 +143,7 @@ priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, w
         return true
     }
     if holds {
-        if shape_prop(there, "waterlogged") == "false" {
-            let _ = put_state(mut host, pos, with_flag(there, "waterlogged", true), 3u32)
-            tick_fluid_later(mut host, pos, mc_world.WATER_STATE)
-        }
+        let _ = place_liquid(mut host, pos, FLUID_WATER, creative)
     } else {
         if gives && !mc_world.is_air_state(there) && !mc_world.is_fluid_state(there) { break_block(mut host, pos, there, true) }
         let poured: u32 = if water { mc_world.WATER_STATE } else { mc_world.LAVA_STATE }
