@@ -10,7 +10,9 @@ public final class Lands {
 
     /** Run by a patched class's initialiser: defines the class beside it; where that fails the part stays stock. */
     public static void define(java.lang.invoke.MethodHandles.Lookup in, String name) {
+        Around.Part part = name.equals("HyperLand") ? READS : name.equals("HyperLayers") ? LAYERS : name.equals("HyperPlaced") ? PLACED : name.equals("HyperOre") ? ORES : FACES;
+        part.helper(name);
         String why = GameClasses.all(in, name);
-        if (why != null) (name.equals("HyperLand") ? READS : name.equals("HyperLayers") ? LAYERS : name.equals("HyperPlaced") ? PLACED : name.equals("HyperOre") ? ORES : FACES).refuse(why);
+        if (why != null) part.refuse(why);
     }
 }
