@@ -126,9 +126,11 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let told: str = ""
     let plain: bool = true
     let what: str = ""
+    let mode: i32 = 0
     while a.more() {
         let word: str = a.word()
         if !word.is_empty() { plain = false }
+        if word == "mode=creative" { mode = 1 }
         if word.starts_with("asked=") { what = word[6u64..word.len()].clone() }
         if word.starts_with("seed=") { seed = std.num.parse_i64(word[5u64..word.len()]) catch { _ => 0i64 } }
         if word.starts_with("holds=") { holds = true }
@@ -147,6 +149,17 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
             out.push_str(asked_breaks(id))
             return
         } else { out.push_byte(63u8); return }
+    } else if asks == "item-canAttackBlock" {
+        seen.insert("answer", yes_no(may_attack_block(id, mode)))
+    } else if asks == "item-hurtEnemy" {
+        // It says it struck where a blow wears it.
+        seen.insert("answer", yes_no(attack_wear(st) > 0))
+    } else if asks == "item-postHurtEnemy" {
+        slots[1].conn.game_mode = 0
+        slots[1].conn.held_slot = 0i16
+        slots[1].conn.hotbar[0u64] = st
+        wear_held(mut slots[1].conn, attack_wear(st), seed.to_u64().to_u32().to_i32(), host.books)
+        if slots[1].conn.hotbar[0u64].data.damage != 0 { seen.insert("Inventory.0.components.damage", "${slots[1].conn.hotbar[0u64].data.damage}") }
     } else if asks == "item-onDestroyed" {
         let bundle: bool = name == "bundle"
         if holds { st = asked_filled(mut host.books, st, bundle) }
