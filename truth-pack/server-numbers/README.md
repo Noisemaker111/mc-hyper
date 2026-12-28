@@ -1,14 +1,35 @@
 # The server's numbers
 
-What Minecraft 1.21.1's own server code answers, and how much of it MC Hyper answers the same. No game is played and nothing is recorded from play: a plain Java process makes vanilla's own level object, with nobody in it, and calls its methods.
+What Minecraft 1.21.1's own server code answers, and how much of it MC Hyper answers the same. No game is played and nothing is recorded from play: a plain Java process makes vanilla's own level object, with nobody in it, and calls its methods on inputs made from its data. The same inputs go to our own functions, and every answer is compared.
 
 ```
+bun truth-pack/server-numbers/score.ts                   # the score, by kind, and what your change made right or wrong
+bun truth-pack/server-numbers/score.ts sugar_cane        # each wrong answer of whatever has that in its name, vanilla's beside ours
+bun truth-pack/server-numbers/score.ts --json            # {product, matched, total, asked, features: {"<kind>/<thing>": true|false}}; with no score, {product, finished: false, error} and exit 1
 bun truth-pack/server-numbers/list.ts                    # everything the server has, by kind, and what our sources claim of it
-bun truth-pack/server-numbers/list.ts block-randomTick   # one kind, with what is not here and the vanilla method that decides it
+bun truth-pack/server-numbers/list.ts block-randomTick   # one kind, with what is not claimed and the vanilla method that decides it
 ```
 
-`recorded/list.tsv.gz` is the list: 21,903 blocks, items, entities, goals, attributes, enchantments, effects, recipes, loot tables, commands, game rules, packets, spawns, brews and the methods each block, item, entity and effect has of its own. `ask/AskList.java` writes it from the server's registries, data and classes, so nothing is on it, or off it, by hand. A claim is the `@derived` note over one of our functions, a packet number or a rule's name: it says somebody wrote it, not that it is right.
+A first run in a checkout builds the answering program from nothing (under a minute); after an edit it takes 6 to 13 s, nearly all of it the compiler. It needs `bun`, `blood` and `git`, and no Java or game.
+
+## The most there is
+
+The total is the list, not what has been asked: `recorded/list.tsv.gz` holds the blocks, items, entities, goals, attributes, enchantments, effects, recipes, loot tables, commands, game rules, packets, spawns and brews of 1.21.1 and the methods each block, item, entity and effect has of its own. `ask/AskList.java` writes it from the server's registries, data and classes, so nothing is on it, or off it, by hand. A thing is right when every answer asked of it is. One nobody has asked about counts as not right. `list.ts` says what our sources claim, by the `@derived` notes over our functions: somebody wrote it, which is not that it is right.
+
+## How it asks
+
+| Family | What is asked | Of |
+|---|---|---|
+| `random-ticks` | Which blocks stand otherwise after one random tick | Every block that takes them, a dozen of its states, on each ground it can stand on, dry and wet, open and covered, dark and lit, alone and among its own, hanging, under water |
+
+A scene (`S` in an `.asked` file) is blocks laid in open air 260 blocks over a flat world; the questions (`Q`) after it are about its middle block. Where vanilla rolls a die both sides' dice are set to the same seed, and ours has to draw the same rolls in the same order: `java.util.Random` as vanilla has it, not dice of our own. A rare outcome is looked for, up to 600 seeds, so that growth and decay are among the answers and not only "nothing happened". The recorder names every thing for which nothing ever came, because an answer nobody can get wrong proves nothing: those are asked better or not at all.
+
+Not in it yet: what falls to the ground, what is heard and seen, and every kind the score's table does not name.
+
+## For builders
+
+`ask/`, `answer/`, `recorded/` and the scripts belong to the recorder: a change to them is a pull request of its own with no product code in it. The answering program calls our real functions by name, so one that is renamed or takes other arguments has to be told to the recorder.
 
 ## For the recorder
 
-`ask.sh` fetches Mojang's 1.21.1 server and its mappings (each checked by hash, kept in `~/.mmt/game/1.21.1-server`, never in Git), gives the classes their real names and runs `ask/Ask*.java` against them. `ask.sh List` runs one. It takes about half a minute and needs no Java but the one it fetches.
+`ask.sh` fetches Mojang's 1.21.1 server and its mappings (each checked by hash, kept in `~/.mmt/game/1.21.1-server`, never in Git), gives the classes their real names and runs `ask/Ask*.java` against them. `ask.sh List` runs one. `ask/Vanilla.java` makes the level, out of the server's own test server without starting it; `ask/Scene.java` lays scenes out and writes them down. Only names and numbers are kept.

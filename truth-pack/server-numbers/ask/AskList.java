@@ -70,6 +70,8 @@ public class AskList {
             add("block", name, path(b.getClass()));
             for (String m : BLOCK) {
                 Class<?> own = Vanilla.owner(b.getClass(), Block.class, m);
+                // One that vanilla never calls for any state of the block is not something the block does.
+                if (m.equals("randomTick") && b.getStateDefinition().getPossibleStates().stream().noneMatch(BlockBehaviour.BlockStateBase::isRandomlyTicking)) continue;
                 if (own != null) add("block-" + m, name, path(own) + "." + m);
             }
         }
