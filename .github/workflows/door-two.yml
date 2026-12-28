@@ -11,10 +11,14 @@ on:
         description: Start all of ATM10 and join it, instead of the score
         type: boolean
         default: false
+      memory:
+        description: With atm10, find which code holds the memory
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: door-two-${{ github.ref }}
+  group: door-two-${{ github.ref }}-${{ inputs.memory }}
   cancel-in-progress: true
 jobs:
   atm10:
@@ -39,8 +43,13 @@ jobs:
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: A debugger for where memory goes
+        if: inputs.memory
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq heaptrack
+      - name: Room for what does not fit in this machine's 16 GB, to see what comes after
+        run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
       - name: Start all of ATM10 and join it
-        run: bun tools/atm10.ts 40
+        run: bun tools/atm10.ts ${{ inputs.memory && '--memory' || '40' }}
       - if: always()
         uses: actions/upload-artifact@v4
         with:

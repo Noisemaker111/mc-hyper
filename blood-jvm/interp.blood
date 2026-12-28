@@ -222,7 +222,7 @@ const REPORT_STEPS: u64 = 20_000_000u64
 /// A server that is booting or stalled says where it is on stderr every few seconds: the method it is
 /// in and the frames that called it, so a run that is cut off or lags still shows what it was doing.
 /// @derived JVMS §2.6 frames
-priv fn report_progress(mut state: VmState, classes: [LoadedClass]) needs { AotBridgeC } {
+priv fn report_progress(mut state: VmState, classes: [LoadedClass], gc: GcState) needs { AotBridgeC } {
     state.next_report = state.ops_executed + REPORT_STEPS
     let now = std.perf.now_ns()
     if now - state.reported_ns < 5_000_000_000u64 { return }
@@ -236,7 +236,7 @@ priv fn report_progress(mut state: VmState, classes: [LoadedClass]) needs { AotB
     state.reported_ns = now
     let seconds = (now - state.started_ns) / 1_000_000_000u64
     let at = std.text.join(frames, " < ")
-    let line = "PACK_AT steps=${state.ops_executed} seconds=$seconds classes=${classes.len()} in $at"
+    let line = "PACK_AT steps=${state.ops_executed} seconds=$seconds classes=${classes.len()} live=${gc.live_bytes / 1048576u64}MiB collections=${gc.collections} in $at"
     AotBridgeC.trace_line(std.bytes.of_str(line).view_of())
 }
 
