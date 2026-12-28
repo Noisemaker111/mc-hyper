@@ -9,15 +9,19 @@ namespace mc_proto
 /// @derived net/minecraft/world/entity/Mob.DEFAULT_EQUIPMENT_DROP_CHANCE
 priv const GEAR_DROPS: f32 = 0.085f32
 
+/// How much armour counts for against a weapon that does not get through it: with none all is lost, with all none is.
+pub const UNPIERCED: (f32, f32) = (0.0f32, 1.0f32)
+
 /// What is left of `damage` after armour of so many points and so tough.
 ///
 /// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterAbsorb
-pub fn past_armor(damage: f32, armor: f32, toughness: f32, source: i32) -> f32 {
+pub fn past_armor(damage: f32, armor: f32, toughness: f32, source: i32, pierced: (f32, f32)) -> f32 {
     if mc_world.harm_is(source, mc_world.HARM_BYPASSES_ARMOR_1211) { return damage }
     let held: f32 = armor - damage / (2.0f32 + toughness / 4.0f32)
     if held < armor * 0.2f32 { held = armor * 0.2f32 }
     if held > 20.0f32 { held = 20.0f32 }
-    damage * (1.0f32 - held / 25.0f32)
+    let (none, all) = pierced
+    damage * (1.0f32 - std.num.clamp(none + held / 25.0f32 * (all - none), 0.0f32, 1.0f32))
 }
 
 /// What is left of `damage` after enchantments worth so many points.
@@ -90,11 +94,11 @@ priv fn own_attribute(tags: anvil.NbtCompound, attribute: i32, mut changes: Vec<
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterArmorAbsorb
 /// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterMagicAbsorb
-pub fn mob_reduced(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 {
+pub fn mob_reduced(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierced: (f32, f32)) -> f32 {
     let mv = host.mobs.mobs.view_of()
     let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
     let armor: f64 = mob_attribute(mut host, mi, ATTR_ARMOR)
-    let left: f32 = past_armor(damage, floor_f64_i32(armor).to_f32(), mob_attribute(mut host, mi, ATTR_ARMOR_TOUGHNESS).to_f32(), source)
+    let left: f32 = past_armor(damage, floor_f64_i32(armor).to_f32(), mob_attribute(mut host, mi, ATTR_ARMOR_TOUGHNESS).to_f32(), source, pierced)
     if mc_world.harm_is(source, mc_world.HARM_BYPASSES_EFFECTS_1211) { return left }
     if !mc_world.harm_is(source, mc_world.HARM_BYPASSES_RESISTANCE_1211) { left = mob_resisted(host.mech.mob_effects.view_of(), eid, left) }
     let points: i32 = 0
@@ -109,10 +113,15 @@ pub fn mob_reduced(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f3
 /// Takes `damage` from the mob in slot `mi`: what it can absorb first, then its health. What its health has lost.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
-pub fn mob_loses(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 {
+pub fn mob_loses(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 { mob_loses_to(mut host, mi, damage, source, UNPIERCED) }
+
+/// The same for a blow whose weapon may get through armour.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
+pub fn mob_loses_to(mut host: WorldHost, mi: u64, damage: f32, source: i32, pierced: (f32, f32)) -> f32 {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     if mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), source) { return 0.0f32 }
-    let left: f32 = mob_reduced(mut host, mi, damage, source)
+    let left: f32 = mob_reduced(mut host, mi, damage, source, pierced)
     if !host.preserved_entity_nbt.contains(eid) { return left }
     let tags = mob_tags(host, mi)
     let soft: f32 = (pd_float(tags, "AbsorptionAmount") ?? 0.0).to_f32()
@@ -274,7 +283,7 @@ priv fn gear_falls(mut host: WorldHost, mi: u64, weapon: ItemStack, by_player: b
             if chance == 0.0f32 || on[i].is_empty() { continue }
             let sure: bool = chance > 1.0f32
             if by_player { chance += 0.01f32 * looting.to_f32() }
-            if !(by_player || sure) || enchant_level(on[i].data, ENCHANT_VANISHING) > 0 { continue }
+            if !(by_player || sure) || enchanted_with(host.loot, on[i], "prevent_equipment_drop") { continue }
             let dice = mob_dice(host, mi)
             let falls: bool = next_float(mut dice) < chance
             let st: ItemStack = on[i]

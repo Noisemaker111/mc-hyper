@@ -3,10 +3,6 @@
 /// @derived net/minecraft/world/item/BowItem.releaseUsing
 namespace mc_proto
 
-priv const ENCHANT_INFINITY: i32 = 16
-priv const ENCHANT_QUICK_CHARGE: i32 = 29
-priv const ENCHANT_POWER: i32 = 25
-priv const ENCHANT_LOYALTY: i32 = 19
 priv const ENTITY_TYPE_TRIDENT: i32 = 109
 priv const ARROW_PICKUP_CREATIVE: u8 = 2u8
 priv const DAMAGE_TYPE_ARROW: i32 = 0
@@ -78,7 +74,7 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let creative: bool = slots[actor_idx].conn.game_mode == 1
     let ammo: Option<u64> = arrow_slot(slots[actor_idx].conn)
     if !creative && ammo.is_none() { return }
-    let kept: bool = creative || enchant_level(bow.data, ENCHANT_INFINITY) > 0
+    let kept: bool = creative || spares_arrow(mut host, bow)
     if !kept { spend_arrow(mut slots[actor_idx].conn, ammo, host.books) }
 
     let owner: i32 = slots[actor_idx].conn.entity_id
@@ -90,7 +86,6 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * speed
     let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * speed
     let eye: f64 = if slots[actor_idx].conn.sneaking { 1.27 } else { 1.62 }
-    let level: i32 = enchant_level(bow.data, ENCHANT_POWER)
     shoot_arrow(mut slots, mut host, ArrowEntity {
         entity_id: 0,
         x: slots[actor_idx].conn.x,
@@ -103,7 +98,8 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
         active: true,
         dim: slots[actor_idx].conn.dimension,
         owner,
-        base: if level > 0 { 2.5 + 0.5 * level.to_f64() } else { 2.0 },
+        fired_from: bow.item_id,
+        held: bow.data,
         crit: power >= 1.0,
         // An arrow that cost nothing can only be cleared away, not collected.
         pickup: if kept { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
@@ -111,6 +107,17 @@ pub fn release_bow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldH
     wear_held(mut slots[actor_idx].conn, 1, owner * 31 + drawn, host.books)
     used(mut slots[actor_idx].conn, bow)
     sound_at_player(mut slots, actor_idx, "entity.arrow.shoot", SOURCE_PLAYERS, 1.0f32, 1.0f32 / (note_roll(mut host) * 0.4f32 + 1.2f32) + power.to_f32() * 0.5f32)
+}
+
+/// Whether the weapon looses an arrow that it does not take.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.processAmmoUse
+priv fn spares_arrow(mut host: WorldHost, weapon: ItemStack) -> bool {
+    if weapon.data.enchants[0u64] == 0u32 { return false }
+    let ctx = LootContext { rng: host.dice, tool: ItemStack { item_id: ITEM_ARROW, count: 1 } }
+    let taken: f32 = enchanted(host.loot, weapon, "ammo_use", 1.0f32, mut ctx)
+    host.dice = ctx.rng
+    taken.to_i32() == 0
 }
 
 /// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getMobArrow
@@ -204,7 +211,7 @@ priv fn return_trident(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: 
         a.returning = true
         play_named(mut slots, a.dim, "item.trident.return", SOURCE_NEUTRAL, a.x, a.y, a.z, 10.0f32, 1.0f32, 0)
     }
-    let level: f64 = enchant_level(a.held, ENCHANT_LOYALTY).to_f64()
+    let level: f64 = weapon_gives(mut host, shot_weapon(a), "trident_return_acceleration", 0.0f32).to_f64()
     let dx: f64 = slots[si].conn.x - a.x
     let dy: f64 = slots[si].conn.y + (if slots[si].conn.sneaking { 1.27 } else { 1.62 }) - a.y
     let dz: f64 = slots[si].conn.z - a.z
@@ -235,6 +242,7 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
         if creative || arrow_slot(slots[actor_idx].conn) is .Some(_) { slots[actor_idx].conn.draw_ticks = 0 }
         return true
     }
+    let bolts: i32 = slots[actor_idx].conn.hotbar[at].data.loaded
     slots[actor_idx].conn.hotbar[at].data.loaded = 0
     let shot: Held = held_item(slots[actor_idx].conn.hotbar[at], host.books)
     did(mut slots[actor_idx].conn, Feat { trigger: "shot_crossbow", item: move shot })
@@ -242,31 +250,46 @@ pub fn use_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: World
     let owner: i32 = slots[actor_idx].conn.entity_id
     let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
     let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    let r = world_random(mut host.mech)
-    let vx: f64 = (spread(mut r) - std.f64.sin(yaw) * std.f64.cos(pitch)) * 3.15
-    let vy: f64 = (spread(mut r) - std.f64.sin(pitch)) * 3.15
-    let vz: f64 = (spread(mut r) + std.f64.cos(yaw) * std.f64.cos(pitch)) * 3.15
     let eye: f64 = if slots[actor_idx].conn.sneaking { 1.27 } else { 1.62 }
-    shoot_arrow(mut slots, mut host, ArrowEntity {
-        entity_id: 0,
-        x: slots[actor_idx].conn.x,
-        y: slots[actor_idx].conn.y + eye - 0.1,
-        z: slots[actor_idx].conn.z,
-        vx,
-        vy,
-        vz,
-        age_ticks: 0u16,
-        active: true,
-        dim: slots[actor_idx].conn.dimension,
-        owner,
-        base: 2.0,
-        crit: true,
-        crossbow: true,
-        pickup: if creative { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
-    })
-    sound_at_player(mut slots, actor_idx, "item.crossbow.shoot", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+    let bow: ItemStack = slots[actor_idx].conn.hotbar[at]
+    // Several fan out to both sides of the way it points.
+    let fan: f32 = weapon_gives(mut host, bow, "projectile_spread", 0.0f32)
+    let gap: f32 = if bolts == 1 { 0.0f32 } else { 2.0f32 * fan / (bolts - 1).to_f32() }
+    let middle: f32 = ((bolts - 1) % 2).to_f32() * gap / 2.0f32
+    let side: f32 = 1.0f32
+    let ahead: [f64; 3] = [0.0 - std.f64.sin(yaw) * std.f64.cos(pitch), 0.0 - std.f64.sin(pitch), std.f64.cos(yaw) * std.f64.cos(pitch)]
+    // What lies across it: up from the way it points, times that way.
+    let across: [f64; 3] = [std.f64.cos(yaw), 0.0, std.f64.sin(yaw)]
+    for n in 0i32..bolts {
+        let turned: f64 = (middle + side * ((n + 1) / 2).to_f32() * gap).to_f64() * DEG
+        side = 0.0f32 - side
+        let (c, s): (f64, f64) = (std.f64.cos(turned), std.f64.sin(turned))
+        let r = world_random(mut host.mech)
+        shoot_arrow(mut slots, mut host, ArrowEntity {
+            entity_id: 0,
+            x: slots[actor_idx].conn.x,
+            y: slots[actor_idx].conn.y + eye - 0.1,
+            z: slots[actor_idx].conn.z,
+            vx: (spread(mut r) + ahead[0u64] * c + across[0u64] * s) * 3.15,
+            vy: (spread(mut r) + ahead[1u64] * c) * 3.15,
+            vz: (spread(mut r) + ahead[2u64] * c + across[2u64] * s) * 3.15,
+            age_ticks: 0u16,
+            active: true,
+            dim: slots[actor_idx].conn.dimension,
+            owner,
+            base: 2.0,
+            crit: true,
+            crossbow: true,
+            // Only the bolt that was somebody's can be picked up.
+            pickup: if creative || n > 0 { ARROW_PICKUP_NONE } else { ARROW_PICKUP_ALLOWED },
+            fired_from: bow.item_id,
+            held: bow.data,
+        })
+        let pitched: f32 = if n == 0 { 1.0f32 } else { 1.0f32 / (note_roll(mut host) * 0.5f32 + 1.8f32) + (if n % 2 == 1 { 0.63f32 } else { 0.43f32 }) }
+        sound_at_player(mut slots, actor_idx, "item.crossbow.shoot", SOURCE_PLAYERS, 1.0f32, pitched)
+    }
     // A client hears of the slot once, empty and already worn; in creative play nothing wears.
-    wear_held(mut slots[actor_idx].conn, 1, owner * 31 + host.mobs.next_entity_id, host.books)
+    wear_held(mut slots[actor_idx].conn, bolts, owner * 31 + host.mobs.next_entity_id, host.books)
     if slots[actor_idx].conn.game_mode != 0 { sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books) }
     true
 }
@@ -278,30 +301,40 @@ priv fn load_crossbow(mut slots: Vec<SessionSlot>, actor_idx: u64, drawn: i32, m
     let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
     let bow: ItemStack = slots[actor_idx].conn.hotbar[at]
     // Twenty-five ticks, a quarter of a second less for each level of Quick Charge.
-    if bow.data.loaded > 0 || drawn < charge_ticks(enchant_level(bow.data, ENCHANT_QUICK_CHARGE)) { return }
+    if bow.data.loaded > 0 || drawn < winding_ticks(mut host, bow) { return }
     let creative: bool = slots[actor_idx].conn.game_mode == 1
     let ammo: Option<u64> = arrow_slot(slots[actor_idx].conn)
     if !creative && ammo.is_none() { return }
-    if !creative { spend_arrow(mut slots[actor_idx].conn, ammo, host.books) }
-    slots[actor_idx].conn.hotbar[at].data.loaded = 1
+    // A second and third bolt are copies of the one it took.
+    let bolts: i32 = std.num.max(weapon_gives(mut host, bow, "projectile_count", 1.0f32).to_i32(), 0)
+    if bolts == 0 { return }
+    let kept: bool = creative || spares_arrow(mut host, bow)
+    if !kept { spend_arrow(mut slots[actor_idx].conn, ammo, host.books) }
+    slots[actor_idx].conn.hotbar[at].data.loaded = bolts
     sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
-    sound_at_player(mut slots, actor_idx, "item.crossbow.loading_end", SOURCE_PLAYERS, 1.0f32, 1.0f32 / (note_roll(mut host) * 0.5f32 + 1.0f32) + 0.2f32)
+    let named: str = enchanted_pick(host.loot, bow, "crossbow_charging_sounds") ?? "none,none,item.crossbow.loading_end"
+    let heard: str = named.split(",")[2u64]
+    if heard != "none" { sound_at_player(mut slots, actor_idx, heard, SOURCE_PLAYERS, 1.0f32, 1.0f32 / (note_roll(mut host) * 0.5f32 + 1.0f32) + 0.2f32) }
 }
+
+/// How many ticks a crossbow takes to wind, by its enchantments.
+///
+/// @derived net/minecraft/world/item/CrossbowItem.getChargeDuration
+priv fn winding_ticks(mut host: WorldHost, bow: ItemStack) -> i32 { (std.num.max(weapon_gives(mut host, bow, "crossbow_charge_time", 1.25f32), 0.0f32) * 20.0f32).to_i32() }
 
 /// The creak of a crossbow being wound: as it starts, and half way when nothing hurries it.
 ///
 /// @derived net/minecraft/world/item/CrossbowItem.onUseTick
-priv fn winding_sound(mut slots: Vec<SessionSlot>, si: u64) {
+priv fn winding_sound(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
     let bow: ItemStack = held_stack(slots[si].conn)
     if slots[si].conn.using_offhand && slots[si].conn.blocking || !is_crossbow(bow) || bow.data.loaded > 0 { return }
-    let quick: i32 = std.num.min(enchant_level(bow.data, ENCHANT_QUICK_CHARGE), 3)
-    let whole: i32 = charge_ticks(quick)
+    let whole: i32 = winding_ticks(mut host, bow)
     let drawn: i32 = slots[si].conn.draw_ticks
-    if drawn == (whole + 4) / 5 {
-        sound_at_player(mut slots, si, if quick > 0 { "item.crossbow.quick_charge_$quick" } else { "item.crossbow.loading_start" }, SOURCE_PLAYERS, 0.5f32, 1.0f32)
-    } else if drawn == (whole + 1) / 2 && quick == 0 {
-        sound_at_player(mut slots, si, "item.crossbow.loading_middle", SOURCE_PLAYERS, 0.5f32, 1.0f32)
-    }
+    let starts: bool = drawn == (whole + 4) / 5
+    if !starts && drawn != (whole + 1) / 2 { return }
+    let named: str = enchanted_pick(host.loot, bow, "crossbow_charging_sounds") ?? "item.crossbow.loading_start,item.crossbow.loading_middle,item.crossbow.loading_end"
+    let heard: str = named.split(",")[if starts { 0u64 } else { 1u64 }]
+    if heard != "none" { sound_at_player(mut slots, si, heard, SOURCE_PLAYERS, 0.5f32, 1.0f32) }
 }
 
 /// @derived net/minecraft/server/level/ChunkMap$TrackedEntity.broadcast
@@ -318,15 +351,25 @@ priv fn send_in_dim(mut slots: Vec<SessionSlot>, dim: u8, packet_id: i32, payloa
 ///
 /// @derived net/minecraft/world/entity/projectile/ThrownTrident.defineSynchedData
 priv fn arrow_data(a: ArrowEntity) -> Option<Vec<u8>> {
-    let loyalty: i32 = if a.trident { enchant_level(a.held, ENCHANT_LOYALTY) } else { 0 }
+    let loyalty: i32 = if a.trident { enchant_level(a.held, enchantment_name_to_id("loyalty") ?? -1i32) } else { 0 }
     let glints: bool = a.trident && a.held.enchants != (ItemData {}).enchants
-    if !a.crit && loyalty == 0 && !glints { return .None }
+    if !a.crit && loyalty == 0 && !glints && a.burning <= 0 && a.pierces <= 0 { return .None }
     let out = std.bytes.Bytes.with_capacity(20u64)
     write_varint(mut out, a.entity_id)
+    if a.burning > 0 {
+        out.push_byte(0u8)
+        write_varint(mut out, 0)
+        out.push_byte(1u8)
+    }
     if a.crit {
         out.push_byte(8u8)
         write_varint(mut out, 0)
         out.push_byte(1u8)
+    }
+    if a.pierces > 0 {
+        out.push_byte(9u8)
+        write_varint(mut out, 0)
+        out.push_byte(a.pierces.to_u32().to_u8())
     }
     if loyalty > 0 {
         out.push_byte(10u8)
@@ -364,6 +407,11 @@ pub fn shoot_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, shot: Arrow
     arrow.entity_id = host.mobs.next_entity_id
     host.mobs.next_entity_id += 1
     aim_shot(mut arrow)
+    let weapon: ItemStack = shot_weapon(arrow)
+    if weapon.data.enchants[0u64] != 0u32 {
+        if !arrow.trident { arrow.pierces = std.num.clamp(weapon_gives(mut host, weapon, "projectile_piercing", 0.0f32).to_i32(), 0, 127) }
+        arrow.burning = std.num.max(arrow.burning, leaves_burning(host.loot, weapon))
+    }
     arrow.seen = Tracked.of(arrow.entity_id, shot_now(arrow), if arrow.potion > 0 { 10 } else { 20 })
     arrow.seen.impulse = true
     host.mech.arrows.push(arrow)
@@ -424,7 +472,8 @@ priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
     out.push("pickup", anvil.NbtTag.Byte { v: a.pickup.to_i8() })
     out.push("damage", anvil.NbtTag.Double { v: a.base })
     out.push("crit", anvil.NbtTag.Byte { v: if a.crit { 1i8 } else { 0i8 } })
-    out.push("PierceLevel", anvil.NbtTag.Byte { v: 0i8 })
+    out.push("PierceLevel", anvil.NbtTag.Byte { v: a.pierces.to_i8() })
+    if a.fired_from != 0 { out.push("weapon", stack_tag(shot_weapon(a), books)) }
     let item = anvil.NbtCompound.with_capacity(2u64)
     item.push("id", anvil.NbtTag.String { v: if a.trident { "minecraft:trident" } else { "minecraft:arrow" } })
     item.push("count", anvil.NbtTag.Int { v: 1 })
@@ -452,6 +501,12 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         && item.find_index("components") is .Some(ci) && item.entries[ci].tag is .Compound { compound: comps } {
         held = read_item_data(comps, mut books)
     }
+    let fired_from: i32 = 0
+    if !trident && tags.find_index("weapon") is .Some(wi) && tags.entries[wi].tag is .Compound { compound: saved } {
+        let weapon: ItemStack = read_slot(saved, mut books)
+        fired_from = weapon.item_id
+        held = weapon.data
+    }
     ArrowEntity {
         entity_id: id,
         x: e.x,
@@ -470,6 +525,9 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         trident,
         item_id: if trident { parse_item_name_1211("trident") ?? 0 } else { 0 },
         held,
+        fired_from,
+        pierces: (pd_int(tags, "PierceLevel") ?? 0i64).to_i32(),
+        burning: std.num.max((pd_int(tags, "Fire") ?? 0i64).to_i32(), 0),
         dealt: (pd_int(tags, "DealtDamage") ?? 0i64) != 0i64,
         weightless: (pd_int(tags, "NoGravity") ?? 0i64) != 0i64,
         yaw: e.yaw,
@@ -515,21 +573,57 @@ priv fn enters_body(from: ArrowEntity, a: ArrowEntity, x: f64, y: f64, z: f64, w
     .Some(enter)
 }
 
-/// The arrow's hit on the first mob or player it goes into on its way from `last`; `from` is the
-/// arrow as the tick began, where a bottle bursts.
+/// What came of a shot's way: it met nobody, is gone, went on through, or was thrown back.
+@derive(Copy, Eq)
+priv enum Met { Nobody, Gone, Through, ThrownBack }
+
+/// How hard a shot strikes the one it met.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
-priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, last: ArrowEntity, from: ArrowEntity) -> bool {
+/// @derived net/minecraft/world/entity/projectile/ThrownTrident.onHitEntity
+priv fn shot_points(slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, b: Landed) -> f32 {
+    // A trident strikes for eight however fast it flies.
+    if a.trident { return hit_with(slots, mut host, shot_weapon(a), b, "damage", 8.0f32) }
     let speed: f64 = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
-    let exact: f64 = speed * a.base
+    let base: f64 = if a.fired_from == 0 { a.base } else { hit_with(slots, mut host, shot_weapon(a), b, "damage", a.base.to_f32()).to_f64() }
+    let exact: f64 = speed.to_f32().to_f64() * base
     let points: i32 = exact.to_i64().to_i32()
     if points.to_f64() < exact { points += 1 }
     if a.crit {
         let r = world_random(mut host.mech)
         points += java_next_int(mut r, points / 2 + 2)
     }
-    // A trident strikes for eight however fast it flies.
-    if a.trident { points = 8 }
+    points.to_f32()
+}
+
+/// What a shot does to the one it struck besides hurting: its weapon's shove and all else that follows.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.doKnockback
+priv fn shot_follows(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, b: Landed) {
+    let weapon: ItemStack = shot_weapon(a)
+    if weapon.data.enchants[0u64] == 0u32 { return }
+    let hard: f64 = hit_with(slots, mut host, weapon, b, "knockback", 0.0f32).to_f64() * 0.6
+    let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
+    if hard > 0.0 && flat > 0.0001 {
+        if slot_of(slots, b.victim) is .Some(ti) {
+            slots[ti].conn.speed = [slots[ti].conn.speed[0u64] + a.vx / flat * hard, slots[ti].conn.speed[1u64] + 0.1, slots[ti].conn.speed[2u64] + a.vz / flat * hard]
+            slots[ti].conn.seen.impulse = true
+        } else if mob_with_id(host, b.victim) is .Some(mi) {
+            let gives: f64 = std.num.max(0.0, 1.0 - mob_attribute(mut host, mi, ATTR_KNOCKBACK_RESISTANCE))
+            let moved = host.mobs.mobs.view_of_mut()
+            moved.vx[mi] += a.vx / flat * hard * gives
+            moved.vy[mi] += if gives > 0.0 { 0.1 } else { 0.0 }
+            moved.vz[mi] += a.vz / flat * hard * gives
+        }
+    }
+    blow_follows(mut slots, mut host, b, weapon)
+}
+
+/// The arrow's hit on the first mob or player it goes into on its way from `last`; `from` is the
+/// arrow as the tick began, where a bottle bursts.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
+priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, at: ArrowEntity, last: ArrowEntity, from: ArrowEntity) -> Met {
     let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
     let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
 
@@ -538,74 +632,115 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEnt
     let struck_player: Option<u64> = .None
     for ti in 0u64..slots.len() {
         if !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.dimension != a.dim { continue }
-        if slots[ti].conn.is_dead || slots[ti].conn.game_mode != 0 { continue }
+        if slots[ti].conn.is_dead || slots[ti].conn.game_mode != 0 || went_through(a, slots[ti].conn.entity_id) { continue }
         // The shot cannot strike the hand that just loosed it.
         if slots[ti].conn.entity_id == a.owner && a.age_ticks <= 5u16 { continue }
-        let .Some(along) = enters_body(last, a, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, 0.6, 1.8) else { continue }
+        let .Some(along) = enters_body(last, at, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, 0.6, 1.8) else { continue }
         if along < nearest {
             nearest = along
             struck_player = .Some(ti)
         }
     }
+    let found: Option<u64> = .None
     if a.dim == DIM_OVERWORLD {
-        let found: Option<u64> = .None
         let mv = host.mobs.mobs.view_of()
         for mi in 0u64..host.mobs.len() {
-            if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
-            let .Some(along) = enters_body(last, a, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]), mob_height(mv.kind[mi])) else { continue }
+            if mv.alive[mi] != mc_tick.MOB_LIVING || went_through(a, mv.id[mi]) { continue }
+            let .Some(along) = enters_body(last, at, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]), mob_height(mv.kind[mi])) else { continue }
             if along < nearest {
                 nearest = along
                 found = .Some(mi)
             }
         }
-        if found is .Some(mi) {
-            if a.potion > 0 {
-                burst_potion(mut slots, mut host, from, host.mobs.mobs.view_of().id[mi])
-                return true
-            }
-            let killer: Option<u64> = .None
-            for si in 0u64..slots.len() {
-                if slots[si].active && slots[si].conn.entity_id == a.owner { killer = .Some(si) }
-            }
-            let target: i32 = host.mobs.mobs.view_of().id[mi]
-            hurt_mob(mut slots, mut host, mi, target, points.to_f32(), a.vx * push, HIT_LIFT, a.vz * push, if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, a.entity_id, killer)
-            if a.crossbow && killer is .Some(who) && mob_with_id(host, target) is .Some(dead) && host.mobs.mobs.view_of().alive[dead] != mc_tick.MOB_LIVING {
-                let shot = see_mob(mut host, dead)
-                did(mut slots[who].conn, Feat { trigger: "killed_by_crossbow", who: [("victims", [move shot])], counts: [("unique_entity_types", 1.0)] })
-            }
-            arrow_knocks(mut slots, mut host, from, true)
-            if !a.trident && host.mobs.mobs.view_of().id[mi] == target && host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING {
-                let mv_hit = host.mobs.mobs.view_of_mut()
-                if mv_hit.arrows[mi] < 100u8 { mv_hit.arrows[mi] += 1u8 }
-                let stuck: i32 = mv_hit.arrows[mi].to_i32()
-                if mv_hit.arrow_ticks[mi] == 0u16 { mv_hit.arrow_ticks[mi] = arrow_falls_after(stuck).to_u16() }
-                show_mob_arrows(mut slots, mi, target, stuck)
-            }
-            return true
+    }
+    let target: i32 = if found is .Some(mi) { host.mobs.mobs.view_of().id[mi] } else if struck_player is .Some(ti) { slots[ti].conn.entity_id } else { return .Nobody }
+    if a.potion > 0 {
+        burst_potion(mut slots, mut host, from, target)
+        return .Gone
+    }
+    if a.pierces > 0 {
+        if a.went_into > a.pierces { return .Gone }
+        a.passed[(a.went_into % 8).to_u32().to_u64()] = target
+        a.went_into += 1
+    }
+    let source: i32 = if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }
+    let b = Landed { victim: target, by: a.owner, direct: a.entity_id, source, dim: a.dim }
+    let points: f32 = shot_points(slots, mut host, a, b)
+    if found is .Some(mi) {
+        let ender: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "enderman"
+        let killer: Option<u64> = slot_of(slots, a.owner)
+        let lit: i32 = if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == target { host.mech.mob_exposure[mi].fire_ticks } else { 0 }
+        if a.burning > 0 && !ender { set_burning(mut slots, mut host, target, 100) }
+        let had: f32 = host.mobs.mobs.view_of().health[mi]
+        hurt_mob(mut slots, mut host, mi, target, points, a.vx * push, HIT_LIFT, a.vz * push, source, a.owner, a.entity_id, killer)
+        let now: Option<u64> = mob_with_id(host, target)
+        let lives: bool = if now is .Some(ni) { host.mobs.mobs.view_of().alive[ni] == mc_tick.MOB_LIVING } else { false }
+        let hurt: bool = host.mob_hits_heard || !lives || now is .Some(ni) && host.mobs.mobs.view_of().health[ni] < had || now is .Some(ni) && host.mobs.mobs.view_of().hurt_cooldown[ni] == 10u8
+        if a.crossbow && killer is .Some(who) && !lives && now is .Some(dead) {
+            let shot = see_mob(mut host, dead)
+            did(mut slots[who].conn, Feat { trigger: "killed_by_crossbow", who: [("victims", [move shot])], counts: [("unique_entity_types", 1.0)] })
         }
+        if hurt { shot_follows(mut slots, mut host, a, b) } else {
+            if a.burning > 0 && !ender && now is .Some(ni) && ni < host.mech.mob_exposure.len() { host.mech.mob_exposure[ni].fire_ticks = lit }
+            if !a.trident { return .ThrownBack }
+        }
+        arrow_knocks(mut slots, mut host, from, true)
+        if !a.trident && a.pierces <= 0 && lives && mob_with_id(host, target) is .Some(ni) {
+            let mv_hit = host.mobs.mobs.view_of_mut()
+            if mv_hit.arrows[ni] < 100u8 { mv_hit.arrows[ni] += 1u8 }
+            let stuck: i32 = mv_hit.arrows[ni].to_i32()
+            if mv_hit.arrow_ticks[ni] == 0u16 { mv_hit.arrow_ticks[ni] = arrow_falls_after(stuck).to_u16() }
+            show_mob_arrows(mut slots, ni, target, stuck)
+        }
+        return if a.trident { .ThrownBack } else if a.pierces > 0 { .Through } else { .Gone }
     }
 
-    let shooter: str = ""
-    for si in 0u64..slots.len() {
-        if slots[si].active && slots[si].conn.entity_id == a.owner { shooter = slots[si].conn.username.clone() }
+    let ti: u64 = struck_player ?? 0u64
+    if shield_stops(mut slots, ti, at.x - a.vx, at.z - a.vz, points, false, source, a.owner, host.books) { return .ThrownBack }
+    let death: str = if slot_of(slots, a.owner) is .Some(oi) { "was shot by ${slots[oi].conn.username}" } else { "was shot" }
+    let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
+    let had: f32 = slots[ti].conn.health + slots[ti].conn.absorption
+    let lit: i32 = slots[ti].conn.fire_ticks
+    if a.burning > 0 { set_burning(mut slots, mut host, target, 100) }
+    slots[ti].conn.pierced = armor_pierced(slots, mut host, shot_weapon(a), b)
+    strike_and_shove(mut slots, ti, points, source, a.owner, death, a.vx, a.vz)
+    slots[ti].conn.pierced = UNPIERCED
+    let hurt: bool = slots[ti].conn.damage_heard || slots[ti].conn.is_dead || slots[ti].conn.health + slots[ti].conn.absorption < had || unhurt && slots[ti].conn.hurt_cooldown > 0u8
+    if hurt { shot_follows(mut slots, mut host, a, b) } else {
+        if a.burning > 0 { slots[ti].conn.fire_ticks = lit }
+        if !a.trident { return .ThrownBack }
     }
-    if struck_player is .Some(ti) {
-        if a.potion > 0 {
-            burst_potion(mut slots, mut host, from, slots[ti].conn.entity_id)
-            return true
-        }
-        if shield_stops(mut slots, ti, a.x - a.vx, a.z - a.vz, points.to_f32(), false, if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, host.books) { return true }
-        let death: str = if shooter.len() > 0u64 { "was shot by ${shooter}" } else { "was shot" }
-        let unhurt: bool = slots[ti].conn.hurt_cooldown == 0u8
-        strike_and_shove(mut slots, ti, points.to_f32(), if a.trident { DAMAGE_TYPE_TRIDENT } else { DAMAGE_TYPE_ARROW }, a.owner, death, a.vx, a.vz)
-        arrow_knocks(mut slots, mut host, from, true)
-        if !a.trident && unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
-            slots[ti].conn.arrows += 1
-            if slots[ti].conn.arrow_ticks <= 0 { slots[ti].conn.arrow_ticks = arrow_falls_after(slots[ti].conn.arrows) }
-        }
-        return true
+    arrow_knocks(mut slots, mut host, from, true)
+    if !a.trident && a.pierces <= 0 && unhurt && slots[ti].conn.hurt_cooldown > 0u8 {
+        slots[ti].conn.arrows += 1
+        if slots[ti].conn.arrow_ticks <= 0 { slots[ti].conn.arrow_ticks = arrow_falls_after(slots[ti].conn.arrows) }
     }
+    if a.trident { .ThrownBack } else if a.pierces > 0 { .Through } else { .Gone }
+}
+
+/// Whether a shot has gone into this body before.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.canHitEntity
+priv fn went_through(a: ArrowEntity, id: i32) -> bool {
+    if a.pierces <= 0 { return false }
+    for was in a.passed { if was == id { return true } }
     false
+}
+
+/// An arrow that did not hurt whom it struck comes back slowly, turned about.
+///
+/// @derived net/minecraft/world/entity/projectile/ProjectileDeflection.REVERSE
+priv fn throw_back(mut a: ArrowEntity, from: ArrowEntity) {
+    a.vx *= -0.1
+    a.vy *= -0.1
+    a.vz *= -0.1
+    a.x = from.x + a.vx
+    a.y = from.y + a.vy
+    a.z = from.z + a.vz
+    a.vx *= 0.99
+    a.vy = a.vy * 0.99 - (if a.weightless { 0.0 } else { 0.05 })
+    a.vz *= 0.99
+    aim_shot(mut a)
 }
 
 /// @derived net/minecraft/server/players/PlayerList.getPlayer
@@ -709,7 +844,21 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     // A trident someone may collect waits for them.
     if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
     if a.age_ticks >= ARROW_LIFE_TICKS || a.y < -128.0 { return true }
-    if a.trident && (a.dealt || (a.stuck && a.age_ticks > 4u16)) && enchant_level(a.held, ENCHANT_LOYALTY) > 0 {
+    if a.burning > 0 {
+        a.burning -= 1
+        let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
+        if (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here) || short_name(get_block_or_air(host, here)) == "powder_snow" { a.burning = 0 }
+        if a.burning == 0 {
+            let out = std.bytes.Bytes.with_capacity(8u64)
+            write_varint(mut out, a.entity_id)
+            out.push_byte(0u8)
+            write_varint(mut out, 0)
+            out.push_byte(0u8)
+            out.push_byte(0xffu8)
+            send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, out.view_of())
+        }
+    }
+    if a.trident && (a.dealt || (a.stuck && a.age_ticks > 4u16)) && enchanted_with(host.loot, shot_weapon(a), "trident_return_acceleration") {
         if slot_of(slots, a.owner) is .Some(si) && !slots[si].conn.is_dead && slots[si].conn.dimension == a.dim {
             return return_trident(mut slots, mut host, mut a, si)
         }
@@ -749,10 +898,17 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             short.x += sx * lo
             short.y += sy * lo
             short.z += sz * lo
-            if !a.dealt && hit_living(mut slots, mut host, short, a, from) {
-                if !a.trident { return true }
-                bounce_trident(mut a, from)
-                return false
+            let began: ArrowEntity = a
+            while !a.dealt {
+                match hit_living(mut slots, mut host, mut a, short, began, from) {
+                    .Nobody => break,
+                    .Gone => return true,
+                    .Through => {},
+                    .ThrownBack => {
+                        if a.trident { bounce_trident(mut a, from) } else { throw_back(mut a, from) }
+                        return false
+                    },
+                }
             }
             if a.potion > 0 {
                 // It breaks before it moves, so its burst is measured from where the tick found it.
@@ -760,8 +916,12 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
                 return true
             }
             arrow_strikes(mut slots, mut host, a, [a.x + sx * lo, a.y + sy * lo, a.z + sz * lo], [nx, ny, nz])
+            strikes_block(mut slots, mut host, a, mc_world.BlockPos { x: floor_f64_i32(nx), y: floor_f64_i32(ny), z: floor_f64_i32(nz) }, [a.x + sx * lo, a.y + sy * lo, a.z + sz * lo])
             a.stuck = true
             a.age_ticks = 0u16
+            a.pierces = 0
+            a.went_into = 0
+            a.passed = [0i32; 8]
             // Stock leaves an arrow just short of what it struck.
             let step: f64 = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
             let along: f64 = lo - (if step > 0.0001 { 0.05 / step } else { 0.0 })
@@ -800,10 +960,17 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
         a.x = nx
         a.y = ny
         a.z = nz
-        if !a.dealt && hit_living(mut slots, mut host, a, last, from) {
-            if !a.trident { return true }
-            bounce_trident(mut a, from)
-            return false
+        let reached_now: ArrowEntity = a
+        while !a.dealt {
+            match hit_living(mut slots, mut host, mut a, reached_now, last, from) {
+                .Nobody => break,
+                .Gone => return true,
+                .Through => {},
+                .ThrownBack => {
+                    if a.trident { bounce_trident(mut a, from) } else { throw_back(mut a, from) }
+                    return false
+                },
+            }
         }
     }
     // Water holds back an arrow and a bottle; a trident flies through it.
@@ -823,7 +990,7 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.draw_ticks < 0 { continue }
         slots[i].conn.draw_ticks += 1
-        winding_sound(mut slots, i)
+        winding_sound(mut slots, i, mut host)
     }
     let ai: u64 = host.mech.arrows.len()
     while ai > 0u64 {

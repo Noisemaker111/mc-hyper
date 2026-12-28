@@ -279,3 +279,21 @@ test "each container row replaces its slot even when the last stack cannot load"
     assert row.slots[0].is_empty() && row.slots[1].is_empty()
     assert row.slots[2].count == 1 && row.slots[2].item_id == (books.pack.item_named("diamond") ?? -1)
 }
+
+test "comparators keep their output across reloads and daylight detectors have no inventory" {
+    let pos = mc_world.BlockPos { x: 2, y: 64, z: 9 }
+    let books = BookStore {}
+    for name in ["comparator", "daylight_detector"] {
+        let .Some(kind) = block_entity_kind_for_state(block_named(name)) else { assert false; return }
+        let store = BlockEntityStore.new()
+        let i = store.ensure_at(pos, kind)
+        store.entries[i].signal = 11
+        let raw = store.nbt_at(pos, books)
+        let restored = BlockEntityStore.new()
+        assert restored.load_at(pos, raw.view_of(), mut books)
+        assert restored.entries[0].kind == kind && restored.entries[0].slots.is_empty()
+        if kind == .Comparator { assert restored.entries[0].signal == 11 }
+        let .Ok(nbt) = try anvil.decode_nbt(raw.view_of()) else { assert false; return }
+        assert !nbt.value.contains("Items")
+    }
+}
