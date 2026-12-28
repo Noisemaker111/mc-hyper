@@ -2,7 +2,7 @@
 
 # Hyper MC server against vanilla's own code: 19502 of 29502 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`2ab538687`](https://github.com/Noisemaker111/mc-hyper/commit/2ab538687428d08a4a40145a1e1e0033cd4c5f1f), 2026-12-28 19:00 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`750572d93`](https://github.com/Noisemaker111/mc-hyper/commit/750572d938e9a99ad3a76e35d49c20f89d6852ec), 2026-12-28 19:17 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
