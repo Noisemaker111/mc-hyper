@@ -1,0 +1,25 @@
+/// Use in the air targets source fluids. A solid block hit is left to the block click.
+/// The server currently keeps living mobs in the Overworld only.
+///
+/// @derived net/minecraft/world/item/SpawnEggItem.use
+namespace mc_proto
+
+/// No egg in hand or no registered creature for this egg.
+pub fn use_spawn_egg(mut conn: ConnState, mut host: WorldHost) -> Option<str> {
+    let held = held_stack(conn)
+    if held.is_empty() { return .None }
+    let name: str = item_name_1211(held.item_id)
+    if !name.ends_with("_spawn_egg") { return .None }
+    let .Some(kind) = mc_tick.parse_mob_kind(name[0u64..name.len() - 10u64].clone()) else { return .None }
+    let .Some(hit) = looked_at(conn, host, true) else { return .Some(CLICK_PASS) }
+    let pos = hit.pos
+    if !mc_world.is_fluid_state(block_at(host, conn.dimension, pos)) { return .Some(CLICK_PASS) }
+    if conn.game_mode > 1 || conn.dimension != DIM_OVERWORLD { return .Some(CLICK_FAIL) }
+    let eid: i32 = host.put_mob(kind, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5, 3)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return .Some(CLICK_PASS) }
+    let luck: f32 = luck_now(host)
+    let _ = give_birth(mut host, mi, Birth.Egg, luck, .None)
+    spend_held(mut conn, host.books)
+    used(mut conn, held)
+    .Some(CLICK_CONSUME)
+}
