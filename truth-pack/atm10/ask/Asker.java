@@ -45,7 +45,9 @@ public class Asker {
         NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, event -> {
             write(event.getServer());
             try {
-                Files.write(Path.of("mhask.tsv"), lines);
+                // Under its name only once it is whole.
+                Files.write(Path.of("mhask.part"), lines);
+                Files.move(Path.of("mhask.part"), Path.of("mhask.tsv"));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

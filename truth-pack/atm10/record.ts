@@ -2,7 +2,7 @@
 // registered, and asks stock every question twice. An answer the two askings differ in is chance and is not asked for.
 //   bun truth-pack/atm10/record.ts        # needs some 12 GB; writes truth-pack/atm10/recorded/
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { jdk, ROOT } from "../../tools/lib/fetch.ts";
@@ -22,6 +22,11 @@ const { dir, ports } = await folder("stock");
 }
 const unix = new Bun.Glob("libraries/net/neoforged/neoforge/*/unix_args.txt").scanSync(dir).next().value!;
 const server = await start([jdk(21), "@user_jvm_args.txt", `@${unix}`, "nogui"], dir, ports.rcon, join(work, "server.log"), 60);
+// RCON opens before the server has started; Asker writes when it has.
+for (let i = 0; !existsSync(join(dir, "mhask.tsv")); i++, await Bun.sleep(1000)) {
+  if (server.ended() || i > 900) throw (await server.stop(), new Error(`stock wrote no list:\n${readFileSync(join(work, "server.log"), "utf8").split("\n").filter((l) => /mhask|Exception|ERROR/.test(l)).slice(-60).join("\n")}`));
+}
+await Bun.sleep(5000);
 const text = readFileSync(join(dir, "mhask.tsv"), "utf8"), list = readList(text);
 writeFileSync(join(RECORDED, "list.tsv.gz"), gzipSync(text.split("\n").filter(Boolean).sort().join("\n") + "\n", { level: 9 }));
 const counts = new Map<string, number>();

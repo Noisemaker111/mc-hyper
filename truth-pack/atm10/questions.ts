@@ -29,10 +29,11 @@ export function families(list: Thing[]): Family[] {
     read: (a) => [
       `execute if block ${at(a)} ${t.name}`,
       `data get block ${at(a)}`,
-      // What it drops, by its own loot table and code, put into a barrel beside it.
-      `setblock ${at(a, 0, 2)} minecraft:barrel`,
-      `loot insert ${at(a, 0, 2)} mine ${at(a)} minecraft:netherite_pickaxe`,
-      `data get block ${at(a, 0, 2)} Items`,
+      // What it drops when broken, by its own loot table and code.
+      "kill @e[type=minecraft:item]",
+      `setblock ${at(a)} minecraft:air destroy`,
+      "execute as @e[type=minecraft:item] run data get entity @s Item",
+      "kill @e[type=minecraft:item]",
     ],
   }));
   const items: Question[] = of("item").map((t) => ({
