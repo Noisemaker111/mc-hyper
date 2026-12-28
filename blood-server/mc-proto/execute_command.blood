@@ -2,16 +2,39 @@
 /// `/weather`.
 namespace mc_proto
 
+/// A caret triple is left, up and forward in the command source's frame.
+/// @derived net/minecraft/commands/arguments/coordinates/LocalCoordinates.getPosition
+priv fn local_place(tokens: [str], asker: Asker) -> Option<(f64, f64, f64)> {
+    let by: [f64; 3] = [0.0; 3]
+    for i in 0u64..3u64 {
+        if !tokens[i].starts_with("^") { return .None }
+        if tokens[i].len() > 1u64 {
+            by[i] = std.num.parse_f64(tokens[i][1u64..tokens[i].len()].clone()) catch { _ => return .None }
+        }
+    }
+    let yaw = asker.look[0u64].to_f64() * std.f64.PI / 180.0
+    let pitch = asker.look[1u64].to_f64() * std.f64.PI / 180.0
+    let along = by[2u64] * std.f64.cos(pitch) + by[1u64] * std.f64.sin(pitch)
+    .Some((asker.x + by[0u64] * std.f64.cos(yaw) - along * std.f64.sin(yaw),
+           asker.y + by[1u64] * std.f64.cos(pitch) - by[2u64] * std.f64.sin(pitch),
+           asker.z + by[0u64] * std.f64.sin(yaw) + along * std.f64.cos(yaw)))
+}
+
 /// A block position: each number may be `~` and how far from who asked.
 ///
 /// @derived net/minecraft/commands/arguments/coordinates/BlockPosArgument.getBlockPos
 pub fn block_argument(tokens: [str], asker: Asker) -> Option<mc_world.BlockPos> {
+    if tokens[0].starts_with("^") {
+        let .Some((x, y, z)) = local_place(tokens, asker) else { return .None }
+        return .Some(mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })
+    }
     let (.Some(x), .Some(y), .Some(z)) = (coordinate(tokens[0], asker.x.floor(), false), coordinate(tokens[1], asker.y.floor(), false), coordinate(tokens[2], asker.z.floor(), false)) else { return .None }
     .Some(mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })
 }
 
 /// @derived net/minecraft/commands/arguments/coordinates/Vec3Argument.getVec3
 priv fn place_argument(tokens: [str], asker: Asker) -> Option<(f64, f64, f64)> {
+    if tokens[0].starts_with("^") { return local_place(tokens, asker) }
     let (.Some(x), .Some(y), .Some(z)) = (coordinate(tokens[0], asker.x, true), coordinate(tokens[1], asker.y, false), coordinate(tokens[2], asker.z, true)) else { return .None }
     .Some((x, y, z))
 }
@@ -205,7 +228,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     let found = match entities_named(slots, rest[0], one, host) { .Ok(f) => f, .Err(_) => continue }
                     for p in found.view_of() {
-                        next.push(if word == "at" { Asker { who: one.who, entity: one.entity.clone(), dim: p.dim, x: p.x, y: p.y, z: p.z } } else { Asker { who: p.player_slot(), entity: if p.player_slot() is .Some(_) { .None } else { .Some(p.clone()) }, dim: one.dim, x: one.x, y: one.y, z: one.z } })
+                        next.push(if word == "at" { Asker { look: p.look, who: one.who, entity: one.entity.clone(), dim: p.dim, x: p.x, y: p.y, z: p.z } } else { Asker { look: one.look, who: p.player_slot(), entity: if p.player_slot() is .Some(_) { .None } else { .Some(p.clone()) }, dim: one.dim, x: one.x, y: one.y, z: one.z } })
                     }
                 }
                 at += 2u64
@@ -215,7 +238,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     // A block in the nether is eight anywhere else.
                     let scale: f64 = if one.dim == DIM_NETHER && dim != DIM_NETHER { 8.0 } else if one.dim != DIM_NETHER && dim == DIM_NETHER { 0.125 } else { 1.0 }
-                    next.push(Asker { who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
+                    next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
                 }
                 at += 2u64
             },
@@ -226,10 +249,10 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     if by_entity {
                         let found = match entities_named(slots, rest[1], one, host) { .Ok(f) => f, .Err(_) => continue }
-                        for p in found.view_of() { next.push(Asker { who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
+                        for p in found.view_of() { next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
                     } else {
                         let .Some(place) = place_argument(rest, one) else { return (refused("argument.pos.missing.double", []), false) }
-                        next.push(Asker { who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
+                        next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
                     }
                 }
                 if by_entity { forked = true }
@@ -237,7 +260,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
             },
             "align" => {
                 for one in now.view_of() {
-                    next.push(Asker { who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
+                    next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
                 }
                 at += 2u64
             },
