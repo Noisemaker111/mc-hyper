@@ -17,7 +17,7 @@ priv fn observed_spawns(host: WorldHost) -> str {
 fn Asking.route_impacts(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let op = thing.split("/")[0].clone()
     let known = match op {
-        "block-onLand" | "block-onBrokenAfterFall" | "block-onProjectileHit" | "block-performBonemeal" => true,
+        "block-onExplosionHit" | "block-wasExploded" | "block-onLand" | "block-onBrokenAfterFall" | "block-onProjectileHit" | "block-performBonemeal" => true,
         _ => false,
     }
     if !known { return false }
@@ -29,7 +29,23 @@ fn Asking.route_impacts(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     asked_scene(mut host, mut slots, seed)
     let seen: Map<str, str> = Map.new()
-    if op == "block-onLand" {
+    if op == "block-onExplosionHit" {
+        let how = asked_word(words, "how")
+        let stacks: Vec<str> = []
+        if how == "trigger_block" {
+            gust_reaches(mut host, pos, state)
+        } else if how == "destroy" || how == "destroy_with_decay" {
+            let share = if how == "destroy" { 1.0f32 } else { 1.0f32 / 3.0f32 }
+            let loot = blast_loot(mut host, DIM_OVERWORLD, pos, state, share)
+            for st in loot.view_of() { stacks.push(if st.is_empty() { "empty" } else { asked_stack(st, host.books.extras) }) }
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS)
+        } else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        seen.insert("answer", if stacks.is_empty() { "nothing" } else { std.text.join(stacks, "+") })
+    } else if op == "block-wasExploded" {
+        if !mc_world.is_tnt_state(state) { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        let r = world_random(mut host.mech)
+        blast_primes(mut host, pos, mut r)
+    } else if op == "block-onLand" {
         let .Some(there) = mc_world.block_default_state("minecraft:${asked_word(words, "into")}") else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
         falling_lands(mut host, pos, state, there)
     } else if op == "block-onBrokenAfterFall" {
