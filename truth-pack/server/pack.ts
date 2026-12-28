@@ -39,6 +39,31 @@ export function lines(text: string): Line[] {
   });
 }
 
+/** A take on the clock the replay runs by. The replayed server ticks at every full 50 ms; stock ticked every 50 ms too, but from
+ * whatever moment it was up, so an act in the last instant before one of stock's ticks fell behind it when replayed, and a chest was looked
+ * at once more or water crept one block further. Moved by less than a tick, each act stands between the same two ticks as it did.
+ * What stock sends without being asked goes out at the start of a tick, within a few milliseconds.
+ * A quick server also answers in the very millisecond a step began, where its answer would count for the step before: what stands behind a
+ * step's mark is the next one's, and is dated a millisecond after it, as the replay dates its own. */
+export function onTicks(all: Line[]): Line[] {
+  const from = all.find((l) => l.kind === "M")?.at ?? 0, at = new Array<number>(50).fill(0);
+  let asked = -Infinity;
+  for (const l of all) {
+    if (l.kind !== "S" && l.kind !== "Z") asked = l.at;
+    else if (l.at > from && l.at - asked > ANSWER) { at[l.at % 50]++; asked = l.at; } // the first word of a tick, not all it says
+  }
+  const near = (i: number) => Array.from({ length: SPREAD }, (_, k) => at[(i + k) % 50]).reduce((n, x) => n + x, 0), sums = at.map((_, i) => near(i)), start = sums.indexOf(Math.max(...sums));
+  if (sums[start] < at.reduce((n, x) => n + x, 0) / 2) throw new Error("this take's server kept no steady tick");
+  const by = (50 - start) % 50;
+  let mark = -1;
+  return all.map((l) => {
+    const at = l.at === mark && l.kind !== "K" && l.kind !== "L" ? l.at + 1 : l.at;
+    if (l.kind === "K" || l.kind === "L") mark = l.at;
+    return { ...l, at: at + by };
+  });
+}
+const ANSWER = 5, SPREAD = 8;
+
 /** One client's packets, both ways. */
 export function frames(all: Line[], lane: number): Frame[] {
   const [sent, got] = lane ? ["D", "Z"] : ["C", "S"];

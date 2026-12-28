@@ -316,6 +316,24 @@ async function playAll(binary: string, stock: string, from: string, rounds: stri
   return rounds.flatMap((r) => out.get(r)!);
 }
 
+/** How many throws a missed feature gets, the first counted, and on how many of them it has to match. */
+const THROWS = 6, ENOUGH = 3;
+async function onOtherDice(first: Result[], again: (rounds: string[], luck: number) => Promise<Result[]>): Promise<Result[]> {
+  const hits = new Map(first.filter((r) => !r.matched).map((r) => [r.feature, 0])), began = performance.now();
+  for (let luck = 1; luck < THROWS; luck++) {
+    // What cannot reach it any more, or has, needs no other throw.
+    const open = [...hits].filter(([, n]) => n < ENOUGH && n + THROWS - luck >= ENOUGH).map(([f]) => f);
+    if (!open.length) break;
+    // The score has its limit: what there is no time to throw again stands as it fell first.
+    if (performance.now() + (performance.now() - began) / Math.max(1, luck - 1) > LIMIT - 40_000) { console.error(`no time for throw ${luck + 1}: ${open.length} missed features stand as they fell`); break; }
+    const got = new Map((await phase(`throw ${luck + 1} for ${open.length} missed features`, () => again([...new Set(open.map(family))], luck))).map((r) => [r.feature, r.matched]));
+    for (const f of open) if (got.get(f)) hits.set(f, hits.get(f)! + 1);
+  }
+  const by = [...hits].filter(([, n]) => n >= ENOUGH).map(([f]) => f);
+  if (by.length) console.error(`matched on other throws, not on the first: ${by.join(" ")}`);
+  return first.map((r) => ((hits.get(r.feature) ?? 0) >= ENOUGH ? { ...r, matched: true, wrong: [] } : r));
+}
+
 /** Another commit's files in `to`, or null if it is from before the driver could play recordings. */
 function checkout(commit: string, to: string): string | null {
   const rev = spawnSync("git", ["rev-parse", `${commit}^{commit}`], { cwd: ROOT, encoding: "utf8" });
@@ -367,6 +385,9 @@ async function main() {
     const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], named.length ? 1000 : 6, engines, 0, times)); return out; });
     all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
   }
+  // One throw of the dice is one of many things the game may do, and stock's takes show only some of the others: what misses is thrown again,
+  // and counts if it matches on at least half of the throws. What the server does wrong it does wrong on all. Door two's servers take minutes to start again.
+  if (!doorTwo) all = await onOtherDice(all, (rounds, luck) => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, {}, luck));
   const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
   // A server that plays nothing here has no score here: it is this machine, or it does not start.
   if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);

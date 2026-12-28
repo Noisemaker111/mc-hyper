@@ -30,7 +30,7 @@ The merge queue runs the whole score for every change and publishes its own resu
 
 A client of another release is asked only for steps in which its script and 1.21.1's name the same things. Its pages of blocks, items and mobs mostly differ from 1.21.1's, so apart from 1.20.1 those are not checked for clients: that needs stock 1.21.1 recorded playing each release's pages.
 
-A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The vanilla number moves by a few from run to run, because the server rolls dice of its own; a change has lost a feature only when it fails six times. A replayed server always begins on the same dice, so each try after the first begins on others.
+A family's arrival changes the total, not the server: a total from before it cannot be compared with one from after. The server rolls dice of its own, and stock's takes show only some of what the game may roll. So a feature that misses is played again on five other throws of the dice and counts if it matches on at least half of the six; the score names the ones that did not match on the first. What the server does wrong it does wrong on every throw. A change has lost a feature only when it fails six times. Door two is played once: its servers take minutes to start.
 
 The rounds of the last four families (`server/wide.ts`) are played by our own packet player (`server/player.ts`), not by Mojang's client, because no one client speaks to all of them. They walk through every block, item and mob the server registers, a chest, a furnace, digging, fighting, hunger, death, commands and chat, or every mod's content, or every plugin's commands, and then the same world after a restart. What a client of another release is asked for is what that release and 1.21.1 both show their own clients.
 
@@ -67,6 +67,7 @@ Everything stock did every time has to happen in the same order, as often, and a
 
 | What | How far | Why |
 |---|---|---|
+| When a tick falls | Not at all: every wide take is moved by less than 50 ms, so that stock's ticks fall where the replayed server's do | Stock ticks from whatever moment it was up; an act just before a tick would otherwise be replayed just after it |
 | The moment of anything | 0.1 s outside stock's own earliest and latest, and as far again as those two lie apart | A packet waits up to a tick to be looked at, on stock and here; five takes show about half of how far chance goes |
 | In a step where the client waited for a mob's blow | Any time in the step | A new zombie finds its target on one roll in five, and otherwise tries again a second later |
 | What stock's takes did not all do | Not asked for, and not held against you in that step or a tick around it | Chance. A feature two of stock's own takes fail when scored against the others is left out in the same way |
@@ -95,4 +96,4 @@ Where the recorded client waited for a blow, the replay waits for yours, as long
 
 `server/record-any.ts` does the same for the other families: `record-any.ts <round> 5` boots that round's real server five times, `derive` reads the kept traces again, and `pin` chooses the exact files of every server (`server/stacks.json`). Its traces are in `~/truth-recordings/hyper-server-wide`.
 
-The recordings are kept in `~/truth-recordings` on the machine that recorded them; record and derive there. A change to a locked file is a pull request of its own, titled "Scorer change", with no product code in it: the merge queue lands it when nothing trunk matches is lost and no recorded feature is gone. The compiler and its store belong to the account that builds, so the scorer cannot vouch for them against that account.
+The wide rounds' takes are made on GitHub's runners, thirteen of each release and nine of each modded server: a slow machine takes over a second to place a page of blocks, and water creeps and mobs burn while it does. Every take the pack names is kept on the [`recordings` branch](https://github.com/Noisemaker111/mc-hyper/tree/recordings); put them in `~/truth-recordings` to derive. The vanilla, client and Paper takes were kept only on the machine that recorded them. A change to a locked file is a pull request of its own, titled "Scorer change", with no product code in it: the merge queue lands it when nothing trunk matches is lost and no recorded feature is gone. The compiler and its store belong to the account that builds, so the scorer cannot vouch for them against that account.

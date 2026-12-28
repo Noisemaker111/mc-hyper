@@ -16,7 +16,7 @@ import { harvestModsDir } from "../../tools/bot/harvest.ts";
 import { resolveMods } from "../../tools/lib/fetch.ts";
 import { both, GRACE, reliable, TICKS } from "./compare.ts";
 import { folder, installed, javaFor, stacks, type File, type Loader, type Stack } from "./folders.ts";
-import { CACHE, HERE, PACK, RAW, frames, lines, marks, onClockOf, save, type Line, type WideRecorded } from "./pack.ts";
+import { CACHE, HERE, PACK, RAW, frames, lines, marks, onClockOf, onTicks, save, type Line, type WideRecorded } from "./pack.ts";
 import { Player } from "./player.ts";
 import { back, modded, NAME, namesFrom, plugins, pluginsBack, Said, today, vanilla, type Names, type Script } from "./scripts.ts";
 import { observeAny, type Learned } from "./seen.ts";
@@ -322,7 +322,7 @@ function paced(takes: Line[][][], home: Line[][][]): Line[][][] {
 function derive(round: string) {
   const w = WIDE[round], source = w.of ?? round, v = version(w.client), plain = w.family === "clients";
   const read = (r: string) => { const kept = join(traces, r); return readdirSync(kept).filter((f) => f.endsWith("-0.trace.gz")).map((f) => f.split("-")[0]).sort()
-    .map((t) => Array.from({ length: WIDE[r].sessions }, (_, s) => lines(gunzipSync(readFileSync(join(kept, `${t}-${s}.trace.gz`))).toString()))); };
+    .map((t) => Array.from({ length: WIDE[r].sessions }, (_, s) => onTicks(lines(gunzipSync(readFileSync(join(kept, `${t}-${s}.trace.gz`))).toString())))); };
   const home = plain ? read(versionRound(HOME)) : [], takes = plain ? paced(read(source), home) : read(source);
   const learned = w.script === "modded" ? learn(takes[0].flat(), v) : undefined;
   const steps = (all: Line[][], of: ReturnType<typeof version>) => { const cut = marks(all, 0), alive = of.id("play", "toServer", "keep_alive").toString(16).padStart(2, "0");
