@@ -1,0 +1,84 @@
+/// Wax affects the whole sign. Colour and glow belong to the writing on one side.
+namespace mc_proto
+
+/// @derived net/minecraft/world/item/SignApplicator.canApplyToSign
+/// @derived net/minecraft/world/level/block/entity/SignText.hasMessage
+fn sign_has_message(side: anvil.NbtCompound) -> bool {
+    let .Some(.List { list }) = side.get_view("messages") else { return false }
+    for row in list.items.view_of() {
+        if row is .String { v } && !component_words(v).is_empty() { return true }
+    }
+    false
+}
+
+/// Returns the sound for a change. An unchanged face takes nothing.
+///
+/// @derived net/minecraft/world/item/DyeItem.tryApplyToSign
+/// @derived net/minecraft/world/item/GlowInkSacItem.tryApplyToSign
+/// @derived net/minecraft/world/item/InkSacItem.tryApplyToSign
+fn mark_sign(mut sign: LiveBlockEntity, front: bool, item: str) -> Option<str> {
+    let key = if front { "front_text" } else { "back_text" }
+    let side = tag_compound(sign.named, key)
+    if !sign_has_message(side) { return .None }
+    let sound = if item == "glow_ink_sac" || item == "ink_sac" {
+        let on = item == "glow_ink_sac"
+        if tag_is_on(side, "has_glowing_text") == on { return .None }
+        side.set("has_glowing_text", nbt_flag(on))
+        "item.$item.use"
+    } else {
+        let .Some(dye) = dye_number(item) else { return .None }
+        let color = dye_name(dye)
+        let was = pd_str(side, "color")
+        if was == color || was.is_empty() && color == "black" { return .None }
+        side.set("color", nbt_word(color))
+        "item.dye.use"
+    }
+    sign.named.set(key.clone(), .Compound { compound: move side })
+    .Some(move sound)
+}
+
+/// @derived net/minecraft/world/level/block/SignBlock.useItemOn
+/// @derived net/minecraft/world/item/HoneycombItem.tryApplyToSign
+fn apply_to_sign(mut slots: Vec<SessionSlot>, si: u64, pos: mc_world.BlockPos, state: u32, item: str, mut host: WorldHost) -> BlockItemAction {
+    if slots[si].conn.game_mode >= 2 { return .Pass }
+    if item != "honeycomb" && item != "ink_sac" && item != "glow_ink_sac" && !item.ends_with("_dye") { return .Pass }
+    let dim = slots[si].conn.dimension
+    let front = sign_front(slots[si].conn, pos, state)
+    host.swap_dim(dim)
+    let i = host.block_entities.ensure_at(pos, .Sign)
+    if tag_is_on(host.block_entities.entries[i].named, "is_waxed") || sign_busy(host.block_entities.entries[i], slots, si) {
+        host.swap_dim(dim)
+        return .Pass
+    }
+    if item == "honeycomb" {
+        host.block_entities.entries[i].named.set("is_waxed", nbt_flag(true))
+        note_level_event(mut host, 3003, pos, 0)
+    } else {
+        let .Some(sound) = mark_sign(mut host.block_entities.entries[i], front, item) else {
+            host.swap_dim(dim)
+            return .Pass
+        }
+        block_sound(mut host, pos, sound_id(sound), 1.0f32, 1.0f32, 0)
+    }
+    host.block_entities.entries[i].hanging_sign = short_name(state).ends_with("_hanging_sign")
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    host.updates.changed.push((dim, pos))
+    host.swap_dim(dim)
+    spend_held(mut slots[si].conn, host.books)
+    .Success
+}
+
+test "ink and dye need words and change only the face that took the item" {
+    let sign = make_empty_be(mc_world.BlockPos { x: 0, y: 0, z: 0 }, .Sign)
+    assert mark_sign(mut sign, false, "red_dye").is_none()
+    write_sign_side(mut sign, false, ["on the back"])
+    assert mark_sign(mut sign, false, "red_dye") == .Some("item.dye.use")
+    assert mark_sign(mut sign, false, "red_dye").is_none()
+    assert mark_sign(mut sign, false, "glow_ink_sac") == .Some("item.glow_ink_sac.use")
+    assert mark_sign(mut sign, false, "glow_ink_sac").is_none()
+    assert mark_sign(mut sign, false, "ink_sac") == .Some("item.ink_sac.use")
+    assert mark_sign(mut sign, true, "blue_dye").is_none()
+    let side = tag_compound(sign.named, "back_text")
+    assert pd_str(side, "color") == "red" && !tag_is_on(side, "has_glowing_text")
+}
