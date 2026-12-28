@@ -855,3 +855,125 @@ test "sight: sections are asked for once each, and what only the game can say is
     assert(sight_from([7, 5, 2, 3], ray, SINKS | STRICT, false) == at)
     assert(sight_from([], ray, UNMAPPED, false) == 100 + (2 * 256 + 5 * 16 + 2))
 }
+
+/// What a flat list of questions says of one block, asked for it alone. `h`: above, below, water, the surface's depth.
+priv fn surface_asked(code: [i32], y: i64, h: [i64]) -> i32 {
+    let pc: i32 = 0
+    while pc >= 0 {
+        let n: u64 = pc.to_u64() * 8
+        let a: i64 = code[n + 3].to_i64()
+        let b: i64 = code[n + 4].to_i64()
+        let up: i64 = if code[n + 5] != 0 { h[0] } else { 0 }
+        let yes = false
+        if code[n] == 0 { yes = h[0] <= a + (if b != 0 { h[3] } else { 0 }) }
+        if code[n] == 1 { yes = h[1] <= a + (if b != 0 { h[3] } else { 0 }) }
+        if code[n] == 2 { yes = h[2] == -2147483648 || y + up >= h[2] + a + h[3] * b }
+        if code[n] == 3 { yes = y + up >= a + h[3] * b }
+        pc = if yes { code[n + 1] } else { code[n + 2] }
+    }
+    pc
+}
+
+test "surface_walk: an answer kept for many blocks is what each of them would have got" {
+    let rng: u64 = 88172645463325252
+    for round in 0u64..60u64 {
+        let kinds: [u8; 8192] = [0u8; 8192]
+        let heights: [i32; 256] = [0i32; 256]
+        let next = 0u64
+        // columns of stone, other blocks, fluids and air in stretches
+        for col in 0u64..256u64 {
+            let cell = (col % 16) * 16 + col / 16
+            let kind: u8 = 3
+            heights[col] = 0
+            for y in 0u64..32u64 {
+                rng = rng ^ (rng << 13)
+                rng = rng ^ (rng >> 7)
+                rng = rng ^ (rng << 17)
+                next = rng >> 20
+                if next % 5 == 0 { kind = if (next / 5) % 2 == 0 { 3 } else { ((next / 10) % 4).to_u8() } }
+                let k: u8 = if y < 30 { kind } else { 0 }
+                kinds[y * 256 + cell] = k
+                if k != 0 { heights[col] = y.to_i32() + 1 }
+            }
+        }
+        // six questions, each going on to a later one or to an end
+        let code: [i32; 48] = [0i32; 48]
+        for q in 0u64..6u64 {
+            rng = rng ^ (rng << 13)
+            rng = rng ^ (rng >> 7)
+            rng = rng ^ (rng << 17)
+            next = rng >> 16
+            code[q * 8] = (next % 4).to_i32()
+            for w in 1u64..3u64 {
+                let to = (next >> (w * 8)) % 4
+                code[q * 8 + w] = if to == 0 || q == 5 { if (next >> (w * 8 + 2)) % 3 == 0 { -1 } else { 0 - 2 - 2 * ((next >> (w * 8 + 4)) % 5).to_i32() } } else { (q + 1 + to % (5 - q)).to_i32() }
+            }
+            code[q * 8 + 3] = if next % 4 == 3 { ((next >> 30) % 30).to_i32() } else { ((next >> 30) % 9).to_i32() - (if next % 4 == 2 { 6 } else { 0 }) }
+            code[q * 8 + 4] = ((next >> 36) % 2).to_i32()
+            code[q * 8 + 5] = if next % 4 >= 2 { ((next >> 37) % 2).to_i32() } else { 0 }
+        }
+        let s: [i64; 32] = [0i64; 32]
+        s[21] = -1
+        s[22] = 10
+        s[30] = 1
+        let grid: [u8; 360] = [0u8; 360]
+        let cubes: [u8; 360] = [0u8; 360]
+        let moved: [u8; 360] = [0u8; 360]
+        let corners: [f64; 1080] = [0.0f64; 1080]
+        let facts: [f64; 512] = [0.0f64; 512]
+        let known: [u8; 32] = [0u8; 32]
+        let runs = Vec.new<u32>()
+        for i in 0u64..8192u64 { runs.push(0) }
+        let count: [i32; 2] = [0i32; 2]
+        let seeds: [i64; 3] = [1, 7, 0]
+        let noise: [i32; 10] = [0i32; 10]
+        let k: [f64; 1] = [1.0]
+        let tab: [f64; 1] = [0.0]
+        let perm: [u8; 1] = [0]
+        let bands: [i32; 1] = [-1]
+        let bio: [i32; 2] = [0, 0]
+        assert(surface_walk(mut s, code, k, seeds, noise, tab, perm, bands, heights, bio, grid, kinds, mut facts, mut known, mut cubes, mut corners, mut moved, mut runs, mut count) == SURF_DONE)
+        let got = Vec.new<i32>()
+        for i in 0u64..8192u64 { got.push(-1) }
+        for sec in 0u64..2u64 {
+            for i in 0u64..count[sec].to_u64() {
+                let r = runs[sec * RUNS + i]
+                let c: u64 = (r & 255).to_u64()
+                for y in ((r >> 12) & 15).to_u64()..((r >> 8) & 15).to_u64() + 1 {
+                    let at = (sec * 16 + y) * 256 + (c % 16) * 16 + c / 16
+                    assert(got[at] == -1)
+                    if kinds[at] == 3 { got[at] = 0 - 2 - 2 * (r >> 16).to_i32() }
+                }
+            }
+        }
+        for col in 0u64..256u64 {
+            let cell = (col % 16) * 16 + col / 16
+            let above: i64 = 0
+            let water: i64 = -2147483648
+            let y: i64 = 31
+            while y >= 0 {
+                let at = y.to_u64() * 256 + cell
+                if kinds[at] == 0 {
+                    above = 0
+                    water = -2147483648
+                } else if kinds[at] == 1 {
+                    if water == -2147483648 { water = y + 1 }
+                } else {
+                    above += 1
+                    if kinds[at] == 3 {
+                        let below: i64 = 1
+                        let j = y
+                        while j > 0 {
+                            j -= 1
+                            if kinds[j.to_u64() * 256 + cell] < 2 { break }
+                            below += 1
+                        }
+                        let h: [i64; 4] = [above, below, water, 3]
+                        assert(got[at] == surface_asked(code, y, h))
+                    }
+                }
+                y -= 1
+            }
+        }
+    }
+}

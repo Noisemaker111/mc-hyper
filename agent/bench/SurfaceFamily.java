@@ -33,9 +33,9 @@ public class SurfaceFamily {
   }
 
   static class Rules extends SurfaceRules {
-    /** What each chunk's last pass asked, in order; a chunk that is checked is passed twice. */
+    /** What each chunk's last pass asked, in order; a chunk that is checked is passed twice, and one where nothing is asked does not count. */
     static final Map<Object, long[]> ASKED = new LinkedHashMap<>();
-    static long asked() { long h = 0; for (long[] v : ASKED.values()) h = h * 31 + v[0]; return h; }
+    static long asked() { long h = 0; for (long[] v : ASKED.values()) if (v[0] != 0) h = h * 31 + v[0]; return h; }
     /** A mod's rule: looks at where the block is and what it has around it. */
     record Odd(BlockState state) implements RuleSource {
       @Override public KeyDispatchDataCodec<? extends RuleSource> codec() { return null; }
