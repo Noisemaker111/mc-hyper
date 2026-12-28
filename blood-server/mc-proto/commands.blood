@@ -85,6 +85,25 @@ fn teleport_player_slot(
     tz: f64,
     mut host: WorldHost,
 ) needs { std.sys.Fs } {
+    let rotation = [slots[target_idx].conn.yaw, slots[target_idx].conn.pitch]
+    move_player_to(mut slots, target_idx, (tx, ty, tz), rotation, 0u8, mut host)
+}
+
+/// Relative components are deltas from the subject, even when a different
+/// command source supplied the absolute destination.
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.internalTeleport
+fn move_player_to(mut slots: Vec<SessionSlot>, target_idx: u64, place: (f64, f64, f64), rotation: [f32; 2], relative: u8, mut host: WorldHost) needs { std.sys.Fs } {
+    let (tx, ty, tz) = place
+    let old = slots[target_idx].conn
+    let pos = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos, if relative & 1u8 != 0u8 { tx - old.x } else { tx })
+    write_f64_be(mut pos, if relative & 2u8 != 0u8 { ty - old.y } else { ty })
+    write_f64_be(mut pos, if relative & 4u8 != 0u8 { tz - old.z } else { tz })
+    write_f32_be(mut pos, if relative & 8u8 != 0u8 { rotation[0] - old.yaw } else { rotation[0] })
+    write_f32_be(mut pos, if relative & 16u8 != 0u8 { rotation[1] - old.pitch } else { rotation[1] })
+    pos.push_byte(relative)
+    slots[target_idx].conn.yaw = rotation[0]
+    slots[target_idx].conn.pitch = rotation[1]
     slots[target_idx].conn.x = tx
     slots[target_idx].conn.y = ty
     slots[target_idx].conn.z = tz
@@ -97,13 +116,6 @@ fn teleport_player_slot(
         slots[target_idx].conn.unacked_chunk_batches = 0u64
         stream_chunks_for_player(mut slots, target_idx, ncx, ncz, mut host)
     }
-    let pos = std.bytes.Bytes.with_capacity(40u64)
-    write_f64_be(mut pos, tx)
-    write_f64_be(mut pos, ty)
-    write_f64_be(mut pos, tz)
-    write_f32_be(mut pos, slots[target_idx].conn.yaw)
-    write_f32_be(mut pos, slots[target_idx].conn.pitch)
-    pos.push_byte(0u8)
     write_varint(mut pos, tid)
     send_packet(mut slots[target_idx].conn, S2C_SYNC_PLAYER_POS, pos.view_of())
     extinguish_if_in_water(mut slots, target_idx, host)
