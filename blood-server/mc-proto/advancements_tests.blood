@@ -186,3 +186,29 @@ test "a condition of before 1.13 tells kinds apart by the number beside the name
         host.release()
     }
 }
+
+test "an advancement of effects is earned by having them, gives to the score, and can be taken back" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        data_file(mut host, "advancement/nether/cocktail", r#"{"criteria":{"all":{"trigger":"minecraft:effects_changed","conditions":{"effects":{"minecraft:speed":{},"minecraft:poison":{}}}}},"rewards":{"experience":100}}"#)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0u64].active = true
+        slots[0u64].conn.phase = ConnPhase.Play
+        slots[0u64].conn.compression_threshold = -1
+        for name in ["speed", "poison"] {
+            assert(!done_with(slots[0u64].conn, "minecraft:nether/cocktail"))
+            for id in 0i32..39i32 { if effect_name(id) == "minecraft:$name" { apply_effect(mut slots, 0u64, ActiveEffect { id, amplifier: 0, ticks: 100 }) } }
+            step_advancements(mut slots, mut host)
+        }
+        assert(done_with(slots[0u64].conn, "minecraft:nether/cocktail"))
+        assert(slots[0u64].conn.score == 100 && slots[0u64].conn.xp_total == 100)
+        let _ = packets_sent(mut slots[0u64].conn)
+        step_xp(mut slots)
+        let told = false
+        for (id, payload) in packets_sent(mut slots[0u64].conn).view_of() { if id == S2C_SET_ENTITY_DATA && payload.view_of()[payload.len() - 4u64..payload.len()] == [16u8, 1u8, 100u8, 255u8] { told = true } }
+        assert(told)
+        assert(revoke(mut slots[0u64].conn, host.advancements, 0u64, "all") && !done_with(slots[0u64].conn, "minecraft:nether/cocktail"))
+        assert(!revoke(mut slots[0u64].conn, host.advancements, 0u64, "all"))
+        host.release()
+    }
+}
