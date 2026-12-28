@@ -225,16 +225,28 @@ function saidAs(own: Line[], home: Line[]): { lines: Line[]; steps: Set<string> 
 }
 
 /** A trace with each command stock was slow to get to standing where stock answered it: fresh from its start a server takes some
- * hundred milliseconds over the first few, and ours is not early for doing them at once. Less than `TICKS` the scorer allows anyway. */
-function settled(all: Line[]): Line[] {
+ * hundred milliseconds over the first few, and ours is not early for doing them at once. Less than `TICKS` the scorer allows anyway.
+ * A window the client closed in the very millisecond of such a command goes with it: stock ran the two together. */
+function settled(all: Line[], close: string): Line[] {
   const out: Line[] = [];
-  let held: Line | undefined;
+  let held: Line | undefined, shut: Line | undefined;
+  const tied = (x: Line, at: number) => x.kind === "C" && x.at === at && x.rest.startsWith(close);
   for (const [i, l] of all.entries()) {
     if (l.kind === "R") {
       const answer = all.slice(i + 1).find((x) => x.kind === "A" || x.kind === "R");
-      if (answer?.kind === "A" && answer.at - l.at > TICKS) { held = l; continue; }
+      if (answer?.kind === "A" && answer.at - l.at > TICKS) {
+        held = l;
+        const at = out.findLastIndex((x) => tied(x, l.at));
+        if (at >= 0) shut = out.splice(at, 1)[0];
+        continue;
+      }
     }
-    if (l.kind === "A" && held) { out.push({ ...held, at: l.at }); held = undefined; }
+    if (held && tied(l, held.at)) { shut = l; continue; }
+    if (l.kind === "A" && held) {
+      if (shut) out.push({ ...shut, at: l.at });
+      out.push({ ...held, at: l.at });
+      held = shut = undefined;
+    }
     out.push(l);
   }
   return out;
@@ -244,7 +256,7 @@ function settled(all: Line[]): Line[] {
 function input(all: Line[], v: ReturnType<typeof version>, lift = 0): string {
   let playing = v.protocol < 764;
   const need = new Set(["spawn_entity", "spawn_entity_living", "open_window"].map((n) => v.id("play", "toClient", n)));
-  const kept = settled(all).flatMap((l) => {
+  const kept = settled(all, v.id("play", "toServer", "close_window").toString(16).padStart(2, "0")).flatMap((l) => {
     if (l.kind === "C") return [`${l.at} C ${l.rest}`];
     if (l.kind === "R") return [`${l.at} R ${l.rest.replace(/@(-?\d+)/g, (_, y) => String(Number(y) - lift))}`];
     if (l.kind !== "S") return [];

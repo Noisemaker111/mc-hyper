@@ -63,7 +63,7 @@ public final class HyperAround implements Around.Looks {
             One l = new One();
             l.state = s;
             BlockPos p = new BlockPos(0, 0, 0);
-            PathType t = WalkNodeEvaluator.getPathTypeFromState(l, p);
+            PathType t = WalkNodeEvaluator.mchyper$open$getPathTypeFromState(l, p);
             return t == PathType.DAMAGE_OTHER || t == PathType.DAMAGE_FIRE || t == PathType.LAVA || t == PathType.WATER || t == PathType.DAMAGE_CAUTIOUS || s.getAdjacentBlockPathType(l, p, null, t) != null;
         } catch (RuntimeException needsMore) { return true; }
     }
@@ -153,7 +153,7 @@ public final class HyperAround implements Around.Looks {
             One l = new One();
             l.state = s;
             BlockPos p = new BlockPos(0, 0, 0);
-            PathType t = WalkNodeEvaluator.getPathTypeFromState(l, p), by = s.getAdjacentBlockPathType(l, p, null, t);
+            PathType t = WalkNodeEvaluator.mchyper$open$getPathTypeFromState(l, p), by = s.getAdjacentBlockPathType(l, p, null, t);
             if (by == null) by = f.getAdjacentBlockPathType(l, p, null, t);
             if (by == null) by = t == PathType.DAMAGE_OTHER ? PathType.DANGER_OTHER : t == PathType.DAMAGE_FIRE || t == PathType.LAVA ? PathType.DANGER_FIRE : t == PathType.WATER ? PathType.WATER_BORDER : t == PathType.DAMAGE_CAUTIOUS ? t : null;
             net.minecraft.world.phys.shapes.VoxelShape shape = s.getCollisionShape(l, p);
@@ -240,6 +240,24 @@ public final class HyperAround implements Around.Looks {
             return true;
         }
 
+        /** The first of the box's marked blocks after {@code bit}, x then y then z, put in {@link #AT_BIT}; -1 when there is none left. */
+        int next(long lo, long hi, int bit, int ax, int ay, int az, int bx, int by, int bz) {
+            while (++bit < 128) {
+                long rest = bit < 64 ? lo >>> bit : hi >>> bit;
+                if (rest == 0) {
+                    if (bit >= 64) return -1;
+                    bit = 63;
+                    continue;
+                }
+                bit += Long.numberOfTrailingZeros(rest);
+                int i = x + bit % w, j = y + bit / w % h, m = z + bit / w / h;
+                if (i >= ax && i <= bx && j >= ay && j <= by && m >= az && m <= bz) { AT_BIT.set(i, j, m); return bit; }
+            }
+            return -1;
+        }
+
+        BlockState state(BlockPos p) { return chunks[((p.getZ() >> 4) - sz) * 2 + (p.getX() >> 4) - sx].getBlockState(p); }
+
         boolean any(long lo, long hi, int ax, int ay, int az, int bx, int by, int bz) {
             if ((lo | hi) == 0) return false;
             int len = bx - ax + 1;
@@ -252,6 +270,7 @@ public final class HyperAround implements Around.Looks {
         }
     }
 
+    private static final BlockPos.MutableBlockPos AT_BIT = new BlockPos.MutableBlockPos();
     private static final ByteBuffer AT = Moves.room(44);
     private static final long ATA = Moves.address(AT);
 
@@ -354,7 +373,10 @@ public final class HyperAround implements Around.Looks {
         if (!on(Around.FIRE, l)) return l.getBlockStatesIfLoaded(b).noneMatch(test);
         int ax = HyperMove.floor(b.minX), ay = HyperMove.floor(b.minY), az = HyperMove.floor(b.minZ), bx = HyperMove.floor(b.maxX), by = HyperMove.floor(b.maxY), bz = HyperMove.floor(b.maxZ);
         Look k = l.hasChunksAt(ax, ay, az, bx, by, bz) ? look(e, l, ax, ay, az, bx, by, bz) : null;
-        if (k == null || k.any(k.act0, k.act1, ax, ay, az, bx, by, bz)) { Around.FIRE.fallback(); return l.getBlockStatesIfLoaded(b).noneMatch(test); }
+        boolean ask = k == null;
+        // what acts on a body is seldom fire: only those blocks are asked about, and where one burns the game looks for itself
+        for (int at = -1; !ask && (at = k.next(k.act0, k.act1, at, ax, ay, az, bx, by, bz)) >= 0; ) ask = test.test(k.state(AT_BIT));
+        if (ask) { Around.FIRE.fallback(); return l.getBlockStatesIfLoaded(b).noneMatch(test); }
         touch(l, STREAM, ax, ay, az, bx, by, bz);
         if (k.same(ax, az, bx, bz) && !Around.FIRE.sample()) return true;
         boolean want = l.getBlockStatesIfLoaded(b).noneMatch(test);
@@ -389,12 +411,16 @@ public final class HyperAround implements Around.Looks {
         if (!on(Around.WALL, l)) return BlockPos.betweenClosedStream(b).anyMatch(test);
         int ax = HyperMove.floor(b.minX), ay = HyperMove.floor(b.minY), az = HyperMove.floor(b.minZ), bx = HyperMove.floor(b.maxX), by = HyperMove.floor(b.maxY), bz = HyperMove.floor(b.maxZ);
         Look k = look(e, l, ax, ay, az, bx, by, bz);
-        if (k == null || k.any(k.air0, k.air1, ax, ay, az, bx, by, bz)) { Around.WALL.fallback(); return BlockPos.betweenClosedStream(b).anyMatch(test); }
+        // the test looks its block up in the level, which marks the chunk: with two of them the order is the game's to keep
+        boolean one = ax >> 4 == bx >> 4 && az >> 4 == bz >> 4;
+        if (k == null || !one && k.any(k.air0, k.air1, ax, ay, az, bx, by, bz)) { Around.WALL.fallback(); return BlockPos.betweenClosedStream(b).anyMatch(test); }
         touch(l, STREAM, ax, ay, az, bx, by, bz);
-        if (k.same(ax, az, bx, bz) && !Around.WALL.sample()) return false;
+        boolean same = k.same(ax, az, bx, bz), got = false;
+        if (same && one) for (int at = -1; !got && (at = k.next(k.air0, k.air1, at, ax, ay, az, bx, by, bz)) >= 0; ) got = test.test(AT_BIT);
+        if (same && !Around.WALL.sample()) return got;
         boolean want = BlockPos.betweenClosedStream(b).anyMatch(test);
         Around.WALL.verified();
-        if (want) Around.WALL.mismatch("a wall at " + b.minX + " " + b.minY + " " + b.minZ + " was not seen");
+        if (same && want != got) Around.WALL.mismatch("a wall at " + b.minX + " " + b.minY + " " + b.minZ + " was not seen");
         return want;
     }
 

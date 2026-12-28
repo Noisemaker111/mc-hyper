@@ -1,5 +1,5 @@
 // Why each thing the locked scorer holds against a pack is there, from what the server sent in a door-two run:
-//   gh run download <run> -n sent-neoforge -D <folder>
+//   gh run download <run> -n sent-mods -D <folder>    then give <folder>/neoforge
 //   bun door-two/causes.ts neoforge <folder> [step]       with a step: what was done and answered in it
 // It reads the scorer's own comparison and changes nothing. Three causes lie in the replay driver:
 //   deaf    our server waits for an answer to a teleport that the recording does not hold (what it refused first is named)

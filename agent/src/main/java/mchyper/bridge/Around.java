@@ -37,6 +37,9 @@ public final class Around {
             return !shadow.disabled();
         }
 
+        /** Whether it was found wrong while running: what is under way goes back to the game too. */
+        public boolean off() { return shadow.disabled(); }
+
         public boolean sample() { return shadow.sample(); }
         public void count() { shadow.count(); }
         public void count(int n) { shadow.count(n); }
@@ -73,10 +76,23 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperCull")) Culls.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperMesh")) Meshes.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperFlee")) Nears.FLEE.refuse(why);
+        else if (n[n.length - 1].equals("HyperRay")) Goals.SIGHT.refuse(why);
+        else if (n[n.length - 1].equals("HyperPlaces")) Goals.JUMP.refuse(why);
+        else if (n[n.length - 1].equals("HyperBlocks")) Goals.BLOCKS.refuse(why);
+        else if (n[n.length - 1].equals("HyperTargets")) Goals.TARGET.refuse(why);
         else if (n[n.length - 1].equals("HyperMind")) Minds.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperRecipes")) Recipes.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperPack")) Packs.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperSpread")) Spreads.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperLongs")) Longs.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperSave")) Saves.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperHeld")) Held.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperSight")) Sights.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperTags")) Tags.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperQueue")) Queues.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperLeaves")) Leaves.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperUpdates")) Leaves.TOLD.refuse(why);
+        else if (n[n.length - 1].equals("HyperStacks")) Stacks.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
         else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
     }

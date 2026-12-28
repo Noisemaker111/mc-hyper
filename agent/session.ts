@@ -334,6 +334,10 @@ function canonical(raw: Buffer): Buffer {
 /** A chunk that is not finished has a status other than full. */
 const finished = (nbt: Buffer) => { const at = nbt.indexOf("\x08\0\x06Status", 0, "latin1"); return at < 0 || nbt.toString("latin1", at + 11, at + 11 + nbt.readUInt16BE(at + 9)) === "minecraft:full"; };
 
+/** level.dat keeps when the world was last played. That is on the harness's counted clock, which goes a few hundred ms further
+ * on one machine than on another over the same session, so it is no part of the outcome. */
+const undated = (nbt: Buffer) => { const at = nbt.indexOf("\x04\0\x0aLastPlayed", 0, "latin1"); if (at >= 0) nbt.fill(0, at + 13, at + 21); return nbt; };
+
 /** `edges`: land no player was near enough to is left half made as the server stops, and how many steps it got is a matter of the order of work,
  * which the drop-in may change. Of such a chunk only that it was begun and not finished is kept; the small pack's recordings are from before. */
 function readSaved(world: string, edges: boolean): Pick<Result, "saved" | "savedEach"> {
@@ -355,7 +359,9 @@ function readSaved(world: string, edges: boolean): Pick<Result, "saved" | "saved
         }
       } else if (/\.dat$|\.nbt$/.test(e.name)) {
         const b = readFileSync(file);
-        put(rel.includes("playerdata") ? "player" : rel === "level.dat" ? "level" : "data", rel, canonical(b[0] === 0x1f ? gunzipSync(b) : b));
+        const nbt = canonical(b[0] === 0x1f ? gunzipSync(b) : b);
+        if (rel === "level.dat") put("level", rel, undated(nbt));
+        else put(rel.includes("playerdata") ? "player" : "data", rel, nbt);
       } else put("files", rel, readFileSync(file));
     }
   };

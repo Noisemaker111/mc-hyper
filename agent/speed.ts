@@ -24,8 +24,8 @@ const line = (what: string, all: Pair[], of: (s: Side) => number, unit: string) 
 
 const [cmd, what, pairs = "2"] = process.argv.slice(2);
 if (cmd === "run" && what) {
-  const other = join(ROOT, "build", "speed-checkout"), jar = join(ROOT, "build", "mc-hyper.jar"), got: Pair[] = [];
-  await $`${process.execPath} agent/build.ts build`.cwd(ROOT).quiet();
+  const other = join(ROOT, "build", "speed-checkout"), jar = resolve(process.env.MCHYPER_JAR ?? join(ROOT, "build", "mc-hyper.jar")), got: Pair[] = [];
+  if (!process.env.MCHYPER_JAR) await $`${process.execPath} agent/build.ts build`.cwd(ROOT).quiet();
   await $`rm -rf ${other} && git clone -q --shared ${ROOT} ${other}`;
   if (existsSync(join(ROOT, "node_modules"))) await $`ln -s ${join(ROOT, "node_modules")} ${join(other, "node_modules")}`;
   mkdirSync(OUT, { recursive: true });

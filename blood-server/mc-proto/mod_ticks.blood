@@ -171,13 +171,25 @@ priv fn pack_neoforge_tick_event(mut host: WorldHost, event: str, of: u32) needs
         if made is .Err(e) { fail .Stopped { why: "the tick's time left: ${host.pack.vm.view_of()[0u64].failure(e)}" } }
         host.pack.side.has_time = made.unwrap_or(0u32)
     }
-    let bus_owner: str = "net/neoforged/neoforge/common/NeoForge"
-    host.pack.game_class(bus_owner)?
-    let bus = host.pack.vm.view_of()[0u64].static_object(bus_owner, "EVENT_BUS")
     let target = if server { "Lnet/minecraft/server/MinecraftServer;" } else { "Lnet/minecraft/class_1937;" }
-    let pinned: Vec<u32> = []
-    let made = host.pack.make(mut pinned, class_name, "(Ljava/util/function/BooleanSupplier;${target})V", [.Ref { id: host.pack.side.has_time }, .Ref { id: of }])?
-    let _told = pack_call(mut host, bus, "post", "(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;", [.Ref { id: made }])?
+    let made = host.pack.temporary(class_name, "(Ljava/util/function/BooleanSupplier;${target})V", [.Ref { id: host.pack.side.has_time }, .Ref { id: of }])?
+    pack_post(mut host, made)?
+}
+
+/// @derived net/neoforged/bus/api/IEventBus.post
+priv fn pack_post(mut host: WorldHost, event: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let owner: str = "net/neoforged/neoforge/common/NeoForge"
+    host.pack.game_class(owner)?
+    let bus = host.pack.vm.view_of()[0u64].static_object(owner, "EVENT_BUS")
+    let _told = pack_call(mut host, bus, "post", "(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;", [.Ref { id: event }])?
+}
+
+/// NeoForge tells its mods of each player's tick, before and after it.
+///
+/// @derived net/neoforged/neoforge/event/tick/PlayerTickEvent
+priv fn pack_player_tick_event(mut host: WorldHost, when: str, player: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let made = host.pack.temporary("net/neoforged/neoforge/event/tick/PlayerTickEvent$$$when", "(Lnet/minecraft/class_1657;)V", [.Ref { id: player }])?
+    pack_post(mut host, made)?
 }
 
 /// @derived net/minecraft/server/level/ServerLevel.tickBlock, tickFluid
@@ -200,6 +212,7 @@ priv fn pack_run_due(mut host: WorldHost, t: PackTick) needs { std.sys.Fs, jvm.A
 
 /// @derived net/minecraft/server/MinecraftServer.tickChildren, net/minecraft/server/level/ServerLevel.tick
 priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync_rules(mut host)?
     pack_running_chunks(mut host)?
     pack_sync_blocks(mut host)?
     pack_wake_entities(mut host)?
@@ -236,7 +249,8 @@ priv fn pack_run_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { 
     pack_take_world(mut slots, mut host)?
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
-        if pack_player_changed(host, slots[i].conn.id) { pack_take_player(mut slots, i, mut host)? } else { pack_take_vitals(mut slots, i, mut host)? }
+        if pack_player_changed(host, slots[i].conn.id) { pack_take_player(mut slots, i, mut host)? } else { pack_take_body(mut slots, i, mut host)? }
+        pack_look_at_gear(mut slots[i].conn, mut host)?
     }
     pack_drop_entities(mut host)?
     pack_keep_tiles(false, mut host)?
@@ -251,6 +265,7 @@ pub fn pack_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.s
         send_world_notes(mut slots, mut host)
         return
     }
+    pack_settle_harm(mut slots, mut host)
     pack_settle_items(mut host)
     pack_settle(mut slots, mut host)
     let ran = try pack_run_tick(mut slots, mut host)

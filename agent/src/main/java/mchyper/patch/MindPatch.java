@@ -229,9 +229,9 @@ public final class MindPatch extends FamilyPatch implements Opcodes {
         l.add(new MethodInsnNode(INVOKESTATIC, MIND, ours, desc, false));
     }
 
-    private static void field(ClassNode c, String name, String desc) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, name, desc, null, null)); }
+    static void field(ClassNode c, String name, String desc) { c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, name, desc, null, null)); }
 
-    private static void show(ClassNode c, String... names) throws Exception {
+    static void show(ClassNode c, String... names) throws Exception {
         for (String n : names) {
             FieldNode f = null;
             for (FieldNode x : c.fields) if (x.name.equals(n)) f = x;

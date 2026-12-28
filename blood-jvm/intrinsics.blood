@@ -174,7 +174,7 @@ priv fn array_mismatch(a: JvmVal, a_off: JvmVal, b: JvmVal, b_off: JvmVal, len: 
 
 /// `implCompress0(byte[] buf, int ofs)` of the SUN digest providers: one block folded into `this.state`.
 /// @derived sun/security/provider/SHA.implCompress0
-priv fn digest_compress(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> {
+priv fn digest_compress(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     let _end = digest_blocks(id, classes, this_v, buf, arg_int(ofs), arg_int(ofs), mut state)?
     .Some(.None)
 }
@@ -182,7 +182,7 @@ priv fn digest_compress(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: Jvm
 /// `implCompressMultiBlock0(byte[] b, int ofs, int limit)`: every whole block from `ofs` to `limit`; a digest that is
 /// not one of the four runs its own code.
 /// @derived sun/security/provider/DigestBase.implCompressMultiBlock0
-priv fn digest_run(classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: JvmVal, limit: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> {
+priv fn digest_run(classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: JvmVal, limit: JvmVal, mut state: VmState) -> Option<Option<JvmVal>> needs { AotBridgeC } {
     let obj = arg_ref(this_v)
     if obj == 0u32 { return .None }
     let .Instance { idx } = state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
@@ -198,7 +198,7 @@ priv fn digest_run(classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: Jvm
 
 /// Folds the blocks that start from `ofs` to `last` into `this.state` and answers where the next one would start.
 /// @derived sun/security/provider/DigestBase.implCompressMultiBlock
-priv fn digest_blocks(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: i32, last: i32, mut state: VmState) -> Option<i32> {
+priv fn digest_blocks(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVal, ofs: i32, last: i32, mut state: VmState) -> Option<i32> needs { AotBridgeC } {
     let obj = arg_ref(this_v)
     let br = arg_ref(buf)
     if obj == 0u32 || br == 0u32 || ofs < 0i32 { return .None }
@@ -219,26 +219,46 @@ priv fn digest_blocks(id: u8, classes: [LoadedClass], this_v: JvmVal, buf: JvmVa
     }
     let wanted: u64 = if id == INTRINSIC_SHA1 { 5u64 } else if id == INTRINSIC_MD5 { 4u64 } else { 8u64 }
     if words != wanted { return .None }
-    let block = [0u8; 128]
-    while at.to_i64() <= end.to_i64() {
-        let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
-        for k in 0u64..block_len { block[k] = src[at + k].to_u8() }
-        match state.heap.kinds.view_of()[sr.to_u64() - 1u64] {
-            .LongArray { idx } => sha512_block(block[0u64..128u64], mut state.heap.long_arrays[idx.to_u64()])
-            .IntArray { idx } => {
-                if id == INTRINSIC_SHA256 {
-                    sha256_block(block[0u64..64u64], mut state.heap.int_arrays[idx.to_u64()])
-                } else if id == INTRINSIC_SHA1 {
-                    sha1_block(block[0u64..64u64], mut state.heap.int_arrays[idx.to_u64()])
-                } else {
-                    md5_block(block[0u64..64u64], mut state.heap.int_arrays[idx.to_u64()])
-                }
+    if end < ofs { return .Some(ofs) }
+    let count = (end - ofs).to_u64() / block_len + 1u64
+    let next = at + count * block_len
+    match state.heap.kinds.view_of()[sr.to_u64() - 1u64] {
+        .LongArray { idx } => {
+            let block = [0u8; 128]
+            while at < next {
+                let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+                for k in 0u64..128u64 { block[k] = src[at + k].to_u8() }
+                sha512_block(block[0u64..128u64], mut state.heap.long_arrays[idx.to_u64()])
+                at += 128u64
             }
-            _ => {}
         }
-        at += block_len
+        .IntArray { idx } => {
+            let known = cipher_code(mut state)
+            let code = if id == INTRINSIC_SHA256 { known.sha256 } else if id == INTRINSIC_SHA1 { known.sha1 } else { 0u64 }
+            digest_words(id, code, state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()[at..next], mut state.heap.int_arrays[idx.to_u64()])
+        }
+        _ => {}
     }
-    .Some(at.to_i32())
+    .Some(next.to_i32())
+}
+
+/// Folds whole 64-byte blocks into a digest's words, with the machine code at `code` unless it is 0.
+/// @derived FIPS 180-4 §6, RFC 1321 §3.4
+priv fn digest_words(id: u8, code: u64, blocks: [i8], mut h: Vec<i32>) needs { AotBridgeC } {
+    let count = blocks.len() / 64u64
+    if code != 0u64 {
+        let _done = AotBridgeC.call_direct_reg6(code, AotBridgeC.jit_ints_addr(h.view_of()), AotBridgeC.jit_bytes_addr(blocks), count, 0u64, 0u64, 0u64)
+        return
+    }
+    if id == INTRINSIC_MD5 {
+        md5_blocks(blocks, mut h)
+        return
+    }
+    let block = [0u8; 64]
+    for n in 0u64..count {
+        for k in 0u64..64u64 { block[k] = blocks[n * 64u64 + k].to_u8() }
+        if id == INTRINSIC_SHA256 { sha256_block(block[0u64..64u64], mut h) } else { sha1_block(block[0u64..64u64], mut h) }
+    }
 }
 
 /// @derived sun/security/provider/ByteArrayAccess.b2iBig64
@@ -335,9 +355,6 @@ priv fn sha1_block(block: [u8], mut h: Vec<i32>) {
 }
 
 /// @derived RFC 1321 §3.4
-const MD5_S: [u32; 16] = [7u32, 12u32, 17u32, 22u32, 5u32, 9u32, 14u32, 20u32, 4u32, 11u32, 16u32, 23u32, 6u32, 10u32, 15u32, 21u32]
-
-/// @derived RFC 1321 §3.4
 const MD5_K: [u32; 64] = [
     0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
     0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32, 0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
@@ -349,37 +366,65 @@ const MD5_K: [u32; 64] = [
     0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32, 0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
 ]
 
+/// One operation: `b` plus the sum turned left by `turn`.
 /// @derived RFC 1321 §3.4
-priv fn md5_block(block: [u8], mut h: Vec<i32>) {
-    let m = [0u32; 16]
-    for i in 0u64..16u64 {
-        let at = i * 4u64
-        m[i] = block[at].to_u32() | (block[at + 1u64].to_u32() << 8u32) | (block[at + 2u64].to_u32() << 16u32) | (block[at + 3u64].to_u32() << 24u32)
-    }
+@inline(always) @overflow(wrap)
+priv fn md5_step(a: u32, b: u32, f: u32, word: u32, turn: u32) -> u32 {
+    b + (a + word + f).rotate_left(turn)
+}
+
+/// Four operations a turn of each loop, so every shift is a constant and the four words need not change places.
+/// @derived RFC 1321 §3.4
+@overflow(wrap)
+priv fn md5_blocks(blocks: [i8], mut h: Vec<i32>) {
     let a = h[0u64].to_u32()
     let b = h[1u64].to_u32()
     let c = h[2u64].to_u32()
     let d = h[3u64].to_u32()
-    for i in 0u64..64u64 {
-        let (f, g) = if i < 16u64 {
-            ((b & c) | ((b ^ 0xffff_ffffu32) & d), i)
-        } else if i < 32u64 {
-            ((d & b) | ((d ^ 0xffff_ffffu32) & c), (5u64 * i + 1u64) % 16u64)
-        } else if i < 48u64 {
-            (b ^ c ^ d, (3u64 * i + 5u64) % 16u64)
-        } else {
-            (c ^ (b | (d ^ 0xffff_ffffu32)), (7u64 * i) % 16u64)
+    let m = [0u32; 16]
+    for n in 0u64..blocks.len() / 64u64 {
+        let block = blocks[n * 64u64..n * 64u64 + 64u64]
+        for i in 0u64..16u64 {
+            m[i] = block[i * 4u64].to_u8().to_u32() | (block[i * 4u64 + 1u64].to_u8().to_u32() << 8u32)
+                | (block[i * 4u64 + 2u64].to_u8().to_u32() << 16u32) | (block[i * 4u64 + 3u64].to_u8().to_u32() << 24u32)
         }
-        let sum = std.u32.wrapping_add(std.u32.wrapping_add(f, a), std.u32.wrapping_add(MD5_K[i], m[g]))
-        a = d
-        d = c
-        c = b
-        b = std.u32.wrapping_add(b, sum.rotate_left(MD5_S[(i / 16u64) * 4u64 + i % 4u64]))
+        let (a0, b0, c0, d0) = (a, b, c, d)
+        for q in 0u64..4u64 {
+            let i = q * 4u64
+            a = md5_step(a, b, d ^ (b & (c ^ d)), m[i] + MD5_K[i], 7u32)
+            d = md5_step(d, a, c ^ (a & (b ^ c)), m[i + 1u64] + MD5_K[i + 1u64], 12u32)
+            c = md5_step(c, d, b ^ (d & (a ^ b)), m[i + 2u64] + MD5_K[i + 2u64], 17u32)
+            b = md5_step(b, c, a ^ (c & (d ^ a)), m[i + 3u64] + MD5_K[i + 3u64], 22u32)
+        }
+        // The two halves of the choice share no bits, so each is added by itself.
+        for q in 0u64..4u64 {
+            let i = q * 4u64
+            a = md5_step(a + (c & (d ^ 0xffff_ffffu32)), b, b & d, m[(i * 5u64 + 1u64) & 15u64] + MD5_K[16u64 + i], 5u32)
+            d = md5_step(d + (b & (c ^ 0xffff_ffffu32)), a, a & c, m[(i * 5u64 + 6u64) & 15u64] + MD5_K[17u64 + i], 9u32)
+            c = md5_step(c + (a & (b ^ 0xffff_ffffu32)), d, d & b, m[(i * 5u64 + 11u64) & 15u64] + MD5_K[18u64 + i], 14u32)
+            b = md5_step(b + (d & (a ^ 0xffff_ffffu32)), c, c & a, m[(i * 5u64) & 15u64] + MD5_K[19u64 + i], 20u32)
+        }
+        for q in 0u64..4u64 {
+            let i = q * 4u64
+            a = md5_step(a, b, b ^ c ^ d, m[(i * 3u64 + 5u64) & 15u64] + MD5_K[32u64 + i], 4u32)
+            d = md5_step(d, a, a ^ b ^ c, m[(i * 3u64 + 8u64) & 15u64] + MD5_K[33u64 + i], 11u32)
+            c = md5_step(c, d, d ^ a ^ b, m[(i * 3u64 + 11u64) & 15u64] + MD5_K[34u64 + i], 16u32)
+            b = md5_step(b, c, c ^ d ^ a, m[(i * 3u64 + 14u64) & 15u64] + MD5_K[35u64 + i], 23u32)
+        }
+        for q in 0u64..4u64 {
+            let i = q * 4u64
+            a = md5_step(a, b, c ^ (b | (d ^ 0xffff_ffffu32)), m[(i * 7u64) & 15u64] + MD5_K[48u64 + i], 6u32)
+            d = md5_step(d, a, b ^ (a | (c ^ 0xffff_ffffu32)), m[(i * 7u64 + 7u64) & 15u64] + MD5_K[49u64 + i], 10u32)
+            c = md5_step(c, d, a ^ (d | (b ^ 0xffff_ffffu32)), m[(i * 7u64 + 14u64) & 15u64] + MD5_K[50u64 + i], 15u32)
+            b = md5_step(b, c, d ^ (c | (a ^ 0xffff_ffffu32)), m[(i * 7u64 + 5u64) & 15u64] + MD5_K[51u64 + i], 21u32)
+        }
+        a += a0
+        b += b0
+        c += c0
+        d += d0
     }
     let out = [a, b, c, d]
-    for i in 0u64..4u64 {
-        h[i] = std.u32.wrapping_add(h[i].to_u32(), out[i]).to_i32()
-    }
+    for i in 0u64..4u64 { h[i] = out[i].to_i32() }
 }
 
 /// @derived FIPS 180-4 §4.2.3

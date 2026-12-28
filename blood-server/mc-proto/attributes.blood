@@ -17,7 +17,7 @@ priv const ATTR_MAX_HEALTH: i32 = 18
 priv const ATTR_MOVEMENT_SPEED: i32 = 21
 priv const ATTR_OXYGEN_BONUS: i32 = 22
 
-/// One change to one attribute: added to the base (0), or multiplying the total (2).
+/// One change to one attribute: added to the base (0), adding a share of that sum (1), or multiplying the total (2).
 ///
 /// @derived net/minecraft/world/entity/ai/attributes/AttributeModifier
 pub struct AttributeChange {
@@ -87,6 +87,10 @@ pub fn attribute_value(changes: Vec<AttributeChange>, attribute: i32, base: f64)
     for c in changes.view_of() {
         if c.attribute == attribute && c.operation == 0u8 { sum += c.amount }
     }
+    let whole: f64 = sum
+    for c in changes.view_of() {
+        if c.attribute == attribute && c.operation == 1u8 { sum += whole * c.amount }
+    }
     for c in changes.view_of() {
         if c.attribute == attribute && c.operation == 2u8 { sum *= 1.0 + c.amount }
     }
@@ -98,12 +102,7 @@ pub fn attribute_value(changes: Vec<AttributeChange>, attribute: i32, base: f64)
 /// @derived net/minecraft/world/entity/LivingEntity.handleEquipmentChanges
 pub fn player_changes(conn: ConnState) -> Vec<AttributeChange> {
     let out: Vec<AttributeChange> = []
-    let held: ItemStack = held_stack(conn)
-    if !held.is_empty() { item_changes(mut out, held.item_id, "mainhand") }
-    let worn: [str; 4] = ["head", "chest", "legs", "feet"]
-    for i in 0u64..ARMOR_SLOTS {
-        if !conn.armor[i].is_empty() { item_changes(mut out, conn.armor[i].item_id, worn[i]) }
-    }
+    gear_changes(mut out, conn)
     for e in conn.effects.view_of() { effect_changes(mut out, e) }
     if conn.game_mode == 1 {
         out.push(AttributeChange { attribute: ATTR_BLOCK_REACH, id: "minecraft:creative_mode_block_range", amount: 0.5, operation: 0u8 })

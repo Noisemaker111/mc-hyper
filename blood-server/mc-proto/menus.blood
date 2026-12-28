@@ -440,7 +440,7 @@ priv fn grind(a: ItemStack, b: ItemStack) -> ItemStack {
     let nothing = ItemStack.empty()
     if a.count > 1 || b.count > 1 { return nothing }
     let both: bool = !a.is_empty() && !b.is_empty()
-    let wears: bool = max_damage(a.item_id) > 0
+    let wears: bool = stack_max_damage(a) > 0
     if both && (a.item_id != b.item_id || !wears && a.limit() != 1) { return nothing }
     let from: ItemStack = if a.is_empty() { b } else { a }
     if from.is_empty() { return nothing }
@@ -454,7 +454,7 @@ priv fn grind(a: ItemStack, b: ItemStack) -> ItemStack {
         for e in enchant_list(b.data).view_of() {
             if is_curse(e.id) && !kept.contains(e) { kept.push(e) }
         }
-        if wears { from.data.damage = merged_damage(a.item_id, a.data.damage, b.data.damage, 5) }
+        if wears { from.data.damage = merged_damage(stack_max_damage(a), a.data.damage, b.data.damage, 5) }
     }
     // The penalty starts over, one step for each curse that stays.
     from.data.repair_cost = 0
@@ -921,8 +921,17 @@ priv fn ensure_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], ki
     rolled
 }
 
-/// @derived net/minecraft/server/level/ServerPlayer.nextContainerCounter
+/// @derived net/minecraft/server/level/ServerPlayer.nextContainerCounter, ServerPlayer.openMenu
 fn next_window(mut conn: ConnState) -> u8 {
+    // A mod's window is numbered by the layer, which this count does not see. Stock has one count, and closes
+    // the open window before the next one.
+    if conn.open_container_kind == CONTAINER_PACK && conn.open_window_id != 0u8 {
+        let was: u8 = conn.open_window_id
+        let shut = std.bytes.Bytes.with_capacity(1u64)
+        shut.push_byte(was)
+        send_packet(mut conn, S2C_CONTAINER_CLOSE, shut.view_of())
+        conn.next_window_id = if was >= 100u8 { 1u8 } else { was + 1u8 }
+    }
     let wid: u8 = conn.next_window_id
     conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
     wid

@@ -143,3 +143,39 @@ test "items_that_do_not_fit_stay_in_the_world" {
         assert(eyes == 5)
     }
 }
+
+test "a mod's tools wear, strike and hit by what their mod says of them" {
+    let facts = ToolFacts { lasts: 4000i32, mine: 3i32, strike: 2i32, runs: false, shields: true, hits: true }
+    let pick = ItemStack { item_id: 5000i32, count: 1, data: ItemData { tool: facts.packed() } }
+    assert tool_facts(pick) == .Some(facts)
+    assert stack_max_damage(pick) == 4000i32
+    assert mining_wear(pick) == 3i32
+    assert attack_wear(pick) == 2i32
+    // Not a mod's: the game's tables answer.
+    let iron = ItemStack { item_id: parse_item_name_1211("iron_pickaxe") ?? 0, count: 1 }
+    assert tool_facts(iron).is_none()
+    assert stack_max_damage(iron) == 250i32 && mining_wear(iron) == 1i32 && attack_wear(iron) == 2i32
+    // It wears by its own length, and breaks at it.
+    let r = JavaRandom.new(1)
+    let used = worn_stack(pick, 3999i32, 0, mut r)
+    assert used.data.damage == 3999i32 && used.data.tool == pick.data.tool
+    assert worn_stack(used, 1i32, 0, mut r).is_empty()
+    // Two of them joined in the grid keep what the mod says of them.
+    assert merged_damage(4000i32, 3000i32, 3000i32, 5) == 1800i32
+}
+
+test "what the mods said of the held item stands for the game's own table" {
+    let conn = new_conn_state(1u64, 7i32, 0.5, 100.0, 0.5)
+    conn.hotbar[0u64] = ItemStack { item_id: parse_item_name_1211("diamond_sword") ?? 0, count: 1 }
+    assert attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0) == 7.0
+    assert gear_sweeps(conn).is_none()
+    // A sabre that is on: two additions to the damage, a share of their sum, and no sweep.
+    let changes: Vec<AttributeChange> = [
+        AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "minecraft:base_attack_damage", amount: 4.0, operation: 0u8 },
+        AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "a:on", amount: 20.0, operation: 0u8 },
+        AttributeChange { attribute: ATTR_ATTACK_DAMAGE, id: "a:share", amount: 0.5, operation: 1u8 },
+    ]
+    conn.pack_gear.push(PackGear { item: conn.hotbar[0u64].item_id, asked: true, changes: move changes, sweeps: false })
+    assert attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0) == 37.5
+    assert gear_sweeps(conn) == .Some(false)
+}

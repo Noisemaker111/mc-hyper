@@ -20,6 +20,8 @@ pub struct DropInServer {
     pub white_list: bool
     /// Non-empty: the folder must not be served; nothing has been written.
     pub refusal: str
+    /// Which Java its plugins or mods run on, and why that one; "" when it has neither.
+    pub java: str
     /// Non-empty: world changes stay in memory unless `--write-world` is passed.
     pub read_only_reason: str
 }
@@ -290,11 +292,9 @@ pub fn discover_drop_in(dir: str, mut cfg: ServerConfig) -> DropInServer needs {
     let paper = drop_in_exists(std.path.join(dir, "bukkit.yml"))
         || drop_in_exists(std.path.join(dir, "config/paper-global.yml"))
         || drop_in_exists(plugins_dir)
-    let loader: str = if paper {
-        "paper"
-    } else {
-        jvm.discover_pack(dir, "").loader_detail.clone()
-    }
+    let spec = jvm.discover_pack(dir, "")
+    let loader: str = if paper { "paper" } else { spec.loader_detail.clone() }
+    let runs_java = mod_jars > 0u64 || !plugins.plugins.is_empty()
 
     let read_eula: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "eula.txt"))
     let eula: str = read_eula ?? ""
@@ -308,9 +308,12 @@ pub fn discover_drop_in(dir: str, mut cfg: ServerConfig) -> DropInServer needs {
         "server folder is installed for Minecraft ${other_version}; only 1.21.1 is supported"
     } else {
         let world = world_refusal(world_dir)
-        let kind = jvm.discover_pack(dir, "").loader
+        let kind = spec.loader
         if world.is_empty() && mod_jars > 0u64 && !(kind is .Fabric || kind is .NeoForge) {
             "only Fabric and NeoForge packs run here yet: mods/ has ${mod_jars} JARs and this server does not run mods; `blood-jvm run-pack --pack ${dir}` runs the folder's own modded server"
+        } else if world.is_empty() && runs_java && !spec.java_problem.is_empty() {
+            // Served without them, a world loses what protects it.
+            spec.java_problem.clone()
         } else {
             world
         }
@@ -337,6 +340,7 @@ pub fn discover_drop_in(dir: str, mut cfg: ServerConfig) -> DropInServer needs {
         online_mode,
         white_list,
         refusal: move refusal,
+        java: if runs_java { spec.java_said.clone() } else { "" },
         read_only_reason: move read_only_reason,
     }
 }

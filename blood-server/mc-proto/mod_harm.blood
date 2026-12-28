@@ -1,0 +1,154 @@
+/// What the Blood server itself does to a player (a fall, a mob, a command, the death of it and the rising after), told
+/// to the mods on the player's double, through NeoForge's hooks or Fabric's callbacks. Their answer is kept: a blow or a
+/// death they refuse does not happen, and an amount they change is the one dealt. A blow a mod deals goes through the
+/// game's own `hurt` in the layer, which tells them itself.
+/// Not built: a mod that mixes into the game's `hurt` or `actuallyHurt` is not reached by these.
+namespace mc_proto
+
+/// A blow is coming: it may be refused, or changed.
+pub const HARM_COMING: u8 = 0u8
+/// Armour and effects have had their share: NeoForge lets what is left be changed.
+pub const HARM_TAKEN: u8 = 1u8
+/// What is left kills: the death may be refused.
+pub const HARM_KILLS: u8 = 2u8
+pub const HARM_DONE: u8 = 3u8
+pub const HARM_KILLED: u8 = 4u8
+pub const HARM_RESPAWNED: u8 = 5u8
+
+/// One such moment. `source` is the damage type as vanilla numbers it, `attacker` the entity that did it, or 0.
+@derive(Copy)
+pub struct PackHarm {
+    pub step: u8
+    pub source: i32 = 0
+    pub attacker: i32 = 0
+    /// The attacker's double, where the layer has one.
+    by: u32 = 0
+    pub amount: f32 = 0.0f32
+}
+
+priv const COMMON_HOOKS: str = "net/neoforged/neoforge/common/CommonHooks"
+priv const FABRIC_LIVING: str = "net/fabricmc/fabric/api/entity/event/v1/ServerLivingEntityEvents"
+priv const FABRIC_PLAYER: str = "net/fabricmc/fabric/api/entity/event/v1/ServerPlayerEvents"
+
+/// Tells the mods, on the double `player`, and leaves in `side.harmed` the amount as they have it, below 0 when they
+/// refuse.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt, die, net/minecraft/server/players/PlayerList.respawn
+fn pack_harm(player: u32, h: PackHarm, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if h.step == HARM_RESPAWNED {
+        if host.pack.neoforge {
+            let _told = host.pack.static_call("net/neoforged/neoforge/event/EventHooks", "firePlayerRespawnEvent", "(Lnet/minecraft/class_3222;Z)V", [.Ref { id: player }, .Int { v: 0i32 }])?
+        } else {
+            let _told = pack_fabric_asks(mut host, FABRIC_PLAYER, "AFTER_RESPAWN", "afterRespawn", "(Lnet/minecraft/class_3222;Lnet/minecraft/class_3222;Z)V", [.Ref { id: player }, .Ref { id: player }, .Int { v: 0i32 }])?
+        }
+        return
+    }
+    let source: u32 = pack_damage_source(h, mut host)?
+    if host.pack.neoforge {
+        let made = host.pack.temporary("net/neoforged/neoforge/common/damagesource/DamageContainer", "(Lnet/minecraft/class_1282;F)V", [.Ref { id: source }, jvm.jval_float(h.amount)])?
+        let both: [jvm.JvmVal] = [.Ref { id: player }, .Ref { id: made }]
+        if h.step == HARM_COMING {
+            let refused: bool = host.pack.static_call(COMMON_HOOKS.clone(), "onEntityIncomingDamage", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)Z", both)? is .Some(.Int { v }) && v != 0i32
+            let amount: f32 = if pack_call(mut host, made, "getNewDamage", "()F", [])? is .Some(.Float { bits }) { std.f32.from_bits(bits) } else { h.amount }
+            host.pack.side.harmed = if refused { -1.0f32 } else { amount }
+        } else if h.step == HARM_TAKEN {
+            if host.pack.static_call(COMMON_HOOKS.clone(), "onLivingDamagePre", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)F", both)? is .Some(.Float { bits }) { host.pack.side.harmed = std.f32.from_bits(bits) }
+        } else if h.step == HARM_DONE {
+            let _told = host.pack.static_call(COMMON_HOOKS.clone(), "onLivingDamagePost", "(Lnet/minecraft/class_1309;Lnet/neoforged/neoforge/common/damagesource/DamageContainer;)V", both)?
+        } else if h.step == HARM_KILLS {
+            if host.pack.static_call(COMMON_HOOKS.clone(), "onLivingDeath", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1282;)Z", [.Ref { id: player }, .Ref { id: source }])? is .Some(.Int { v }) && v != 0i32 { host.pack.side.harmed = -1.0f32 }
+        }
+        return
+    }
+    let blow: [jvm.JvmVal] = [.Ref { id: player }, .Ref { id: source }, jvm.jval_float(h.amount)]
+    if h.step == HARM_COMING {
+        if pack_fabric_asks(mut host, FABRIC_LIVING, "ALLOW_DAMAGE", "allowDamage", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1282;F)Z", blow)? == .Some(false) { host.pack.side.harmed = -1.0f32 }
+    } else if h.step == HARM_KILLS {
+        let lets: Option<bool> = pack_fabric_asks(mut host, FABRIC_LIVING, "ALLOW_DEATH", "allowDeath", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1282;F)Z", blow)?
+        let player_lets: Option<bool> = pack_fabric_asks(mut host, FABRIC_PLAYER, "ALLOW_DEATH", "allowDeath", "(Lnet/minecraft/class_3222;Lnet/minecraft/class_1282;F)Z", blow)?
+        if lets == .Some(false) || player_lets == .Some(false) { host.pack.side.harmed = -1.0f32 }
+    } else if h.step == HARM_KILLED {
+        let _told = pack_fabric_asks(mut host, FABRIC_LIVING, "AFTER_DEATH", "afterDeath", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1282;)V", [.Ref { id: player }, .Ref { id: source }])?
+    }
+}
+
+/// Calls the listeners of one of Fabric's callbacks; what they answer, where the callback asks something. None where the
+/// pack's Fabric API has no such callback.
+///
+/// @derived net/fabricmc/fabric/api/event/Event.invoker
+priv fn pack_fabric_asks(mut host: WorldHost, owner: str, field: str, method: str, descriptor: str, args: [jvm.JvmVal]) -> Option<bool> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if (try host.pack.game_class(owner.clone())) is .Err(_) { return .None }
+    let heard: u32 = host.pack.vm.view_of()[0u64].static_object(owner, field)
+    if heard == 0u32 { return .None }
+    let all = pack_object(mut host, heard, "invoker", "()Ljava/lang/Object;", [])?
+    if pack_call(mut host, all, method, descriptor, args)? is .Some(.Int { v }) { .Some(v != 0i32) } else { .None }
+}
+
+/// The blow as the game's code would see it: its type by name, since mods' types move the numbers, and who dealt it where
+/// the layer holds them.
+///
+/// @derived net/minecraft/world/damagesource/DamageSource
+priv fn pack_damage_source(h: PackHarm, mut host: WorldHost) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let names: Vec<str> = vanilla_1_21_1_damage_type_ids()
+    let at: u64 = h.source.to_i64().to_u64()
+    let text = host.pack.hold(host.pack.vm[0u64].state.heap.alloc_string("minecraft:${if at < names.len() { names[at].clone() } else { "generic" }}"))
+    let name = host.pack.static_call("net/minecraft/class_2960", "method_60654", "(Ljava/lang/String;)Lnet/minecraft/class_2960;", [.Ref { id: text }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    let registries = pack_object(mut host, server, "method_30611", "()Lnet/minecraft/class_5455$$class_6890;", [])?
+    let key: u32 = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7924", "field_42534")
+    let registry = pack_object(mut host, registries, "method_30530", "(Lnet/minecraft/class_5321;)Lnet/minecraft/class_2378;", [.Ref { id: key }])?
+    let kind = pack_object(mut host, registry, "method_10223", "(Lnet/minecraft/class_2960;)Ljava/lang/Object;", [name])?
+    let holder = pack_object(mut host, registry, "method_47983", "(Ljava/lang/Object;)Lnet/minecraft/class_6880;", [.Ref { id: kind }])?
+    host.pack.temporary("net/minecraft/class_1282", "(Lnet/minecraft/class_6880;Lnet/minecraft/class_1297;Lnet/minecraft/class_1297;)V", [.Ref { id: holder }, .Ref { id: h.by }, .Ref { id: h.by }])?
+}
+
+/// Tells the mods of one moment of the harm of the player in `idx`, and gives the amount as they leave it, below 0 when
+/// they refuse; the amount as it was where no pack runs.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv fn pack_tell_harm(mut slots: Vec<SessionSlot>, idx: u64, harm: PackHarm, mut host: WorldHost) -> f32 needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if pack_player_at(host, slots[idx].conn.id).is_none() { return harm.amount }
+    host.pack.side.harmed = harm.amount
+    pack_deed(mut slots, idx, .Harmed { harm }, mut host)
+    host.pack.side.harmed
+}
+
+/// @derived none
+priv fn harm_at(step: u8, source: i32, attacker: i32, amount: f32) -> PackHarm { PackHarm { step, source, attacker, amount } }
+
+/// The dead player has come back.
+///
+/// @derived net/minecraft/server/players/PlayerList.respawn
+pub fn pack_respawned(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let _told = pack_tell_harm(mut slots, idx, PackHarm { step: HARM_RESPAWNED }, mut host)
+}
+
+/// Deals the hits `apply_damage_to_player` held for the mods, as they leave them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt, actuallyHurt, die
+fn pack_settle_harm(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.held_damage.is_empty() || pack_player_at(host, slots[i].conn.id).is_none() { continue }
+        let hits = std.mem.replace(mut slots[i].conn.held_damage, [])
+        for hit in hits.view_of() {
+            if slots[i].conn.is_dead { break }
+            let (source, attacker): (i32, i32) = (hit.source, hit.attacker)
+            let dealt: f32 = pack_tell_harm(mut slots, i, harm_at(HARM_COMING, source, attacker, hit.amount), mut host)
+            if dealt < 0.0f32 {
+                // A refused blow spares no one the next.
+                if !hit.glancing { slots[i].conn.hurt_cooldown = 0u8 }
+                continue
+            }
+            let taken: f32 = pack_tell_harm(mut slots, i, harm_at(HARM_TAKEN, source, attacker, damage_taken(slots[i].conn, dealt, source)), mut host)
+            let _seen = pack_tell_harm(mut slots, i, harm_at(HARM_DONE, source, attacker, taken), mut host)
+            if slots[i].conn.health - taken <= 0.0f32 && pack_tell_harm(mut slots, i, harm_at(HARM_KILLS, source, attacker, taken), mut host) < 0.0f32 { continue }
+            let died: bool = take_damage(mut slots, i, dealt, hit.source, hit.attacker, hit.death_reason.clone(), taken, hit.glancing)
+            if hit.source == DAMAGE_TYPE_PLAYER_ATTACK {
+                for from in 0u64..slots.len() {
+                    if slots[from].active && slots[from].conn.entity_id == hit.attacker { knock_back(mut slots, i, from, 0) }
+                }
+            }
+            if died { let _after = pack_tell_harm(mut slots, i, harm_at(HARM_KILLED, source, attacker, taken), mut host) }
+        }
+    }
+}

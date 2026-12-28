@@ -93,3 +93,33 @@ pub fn look_around(maps: [u64], at: [i32], x: i32, y: i32, z: i32, w: u64, h: u6
     let planes: [u64; 3] = [0, 5, 15]
     for i in 0u64..3u64 { in_plane(maps, at, planes[i], x, y, z, w, h, d, mut out[i * 2..i * 2 + 2]) }
 }
+
+/// Writes a whole section's map: every plane and every block's kind. `ids`: a number a cell, in the container's order; `planes`: what each
+/// number is, bits 0 to 6 the first seven planes, 8 to 15 its kind to a path, 16 whether it does something to a body inside it.
+/// @derived net/minecraft/world/level/chunk/PalettedContainer.get
+pub fn fill_map(mut maps: [u64], slot: u64, ids: [u16], planes: [i32]) {
+    let base = (slot - 1) * SECTION_WORDS
+    for w in 0u64..64u64 {
+        let word: [u64; 8] = [0; 8]
+        let kinds: [u64; 8] = [0; 8]
+        let c: u64 = 0
+        while c < 64 {
+            let id = ids[w * 64 + c]
+            let end = c + 1
+            while end < 64 && ids[w * 64 + end] == id { end += 1 } // blocks come in runs
+            let p: u64 = planes[id.to_u64()].to_u64()
+            let run: u64 = (0xffffffffffffffffu64 >> (64 - (end - c))) << c
+            for k in 0u64..7u64 { if (p >> k) & 1 != 0 { word[k] = word[k] | run } }
+            if (p >> 16) & 1 != 0 { word[7] = word[7] | run }
+            let kind: u64 = (p >> 8) & 255
+            if kind != 0 { while c < end {
+                kinds[c / 8] = kinds[c / 8] | (kind << (c % 8 * 8))
+                c += 1
+            } }
+            c = end
+        }
+        for k in 0u64..7u64 { maps[base + k * 64 + w] = word[k] }
+        maps[base + 960 + w] = word[7]
+        for k in 0u64..8u64 { maps[base + 448 + w * 8 + k] = kinds[k] }
+    }
+}

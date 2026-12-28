@@ -5,7 +5,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 
 /** The mchyper member is added by patch/MovePatch. */
-public abstract class Level implements CollisionGetter {
+public abstract class Level implements LevelAccessor {
     public Object mchyper$solids;
     public final boolean isClientSide = hashCode() == 0;
     public int randValue;
@@ -20,6 +20,7 @@ public abstract class Level implements CollisionGetter {
     public final boolean isDebug() { return false; }
     public net.minecraft.world.level.chunk.ChunkSource getChunkSource() { return null; }
     public net.minecraft.world.level.chunk.LevelChunk getChunk(int x, int z) { return null; }
+    public net.minecraft.world.level.chunk.ChunkAccess getChunk(int x, int z, net.minecraft.world.level.chunk.status.ChunkStatus s, boolean make) { return null; }
     public boolean hasChunksAt(int ax, int ay, int az, int bx, int by, int bz) { return false; }
     public BlockGetter getChunkForCollisions(int x, int z) { return null; }
     public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return null; }

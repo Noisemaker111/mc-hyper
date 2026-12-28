@@ -90,7 +90,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     conn.entity_id = host.mobs.next_entity_id
     host.mobs.next_entity_id += 1
     // From the first moment, so no hit slips past before the join event.
-    conn.damage_heard = plugin_watches_damage(host)
+    conn.damage_heard = plugin_watches_damage(host) || host.pack.runs()
     if !host.playerdata_dir.is_empty() {
         if !load_playerdata(mut conn, host.playerdata_dir, mut host.books) {
             let (x, y, z) = host.spawn_place(conn.entity_id)
@@ -405,7 +405,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_USE_ITEM_ON {
         queue_use_item_on(mut conn, payload, mut actions)?
     } else if packet_id == C2S_PLAYER_ABILITIES {
-        if payload.len() > 0u64 { conn.flying = (payload[0u64] & 2u8) != 0u8 }
+        // Whom a plugin lets fly only the plugins' side knows.
+        if payload.len() > 0u64 { conn.flying = (payload[0u64] & 2u8) != 0u8 && (conn.abilities().may_fly || conn.paper) }
     } else if packet_id == C2S_PLAYER_COMMAND {
         let (_entity, p1) = read_varint(payload, 0u64)?
         let (action, _p2) = read_varint(payload, p1)?
@@ -822,6 +823,7 @@ pub fn dispatch_client_actions(
             ClientAction.SwapHands => swap_hands(mut slots, actor_idx, host.books),
             ClientAction.PerformRespawn => {
                 handle_player_perform_respawn(mut slots, actor_idx, mut host)
+                pack_respawned(mut slots, actor_idx, mut host)
                 need_vis_sync = true
             },
             ClientAction.StopSleeping => {
@@ -1242,6 +1244,15 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     }
 }
 
+/// A container changed by a command is shown with everything else its tick changed, not as the command runs.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.tick
+priv fn step_owed_windows(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && std.mem.replace(mut slots[i].conn.window_owed, false) { sync_inventory(mut slots[i].conn, host) }
+    }
+}
+
 /// Executes one 20 TPS server tick: advances world time/daylight cycle, steps item drops,
 /// steps `@derive(std.SoA)` mobs with zero-alloc AI + AVX2 SIMD AOI broadcast, runs player
 /// SIMD `trackXZ` movement sync, emits periodic `SetTime` / `PlayKeepAlive`, and records MSPT/TPS.
@@ -1283,6 +1294,7 @@ pub fn step_server_tick(
     step_advancements(mut slots, mut host)
     step_xp(mut slots)
     step_player_looks(mut slots, host.books, host.begun_in)
+    step_owed_windows(mut slots, host)
     step_item_drops(mut slots, mut host)
     step_orbs(mut slots, mut host)
     step_level_rings(mut slots)

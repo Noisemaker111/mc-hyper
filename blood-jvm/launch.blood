@@ -271,6 +271,17 @@ pub fn Vm.float_of(vm: Vm, obj: u32, field: str) -> f32 {
     if vm.state.heap.fields_of(at.0)[at.1] is .Float { bits } { std.f32.from_bits(bits) } else { 0.0f32 }
 }
 
+/// What a `java.lang.Integer` holds, 0 when `obj` is not one.
+/// @derived java/lang/Integer.intValue
+pub fn Vm.boxed_int(vm: Vm, obj: u32) -> i32 {
+    if obj == 0u32 { return 0i32 }
+    if vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] is .BoxedInt { value } { value } else { 0i32 }
+}
+
+/// Puts a `float` into a field of `obj`.
+/// @derived JVMS §6.5 putfield
+pub fn Vm.set_float_field(mut vm: Vm, obj: u32, field: str, value: f32) { set_field(mut vm.state, vm.classes.view_of(), obj, game_name(vm, field), jval_float(value)) }
+
 /// What a `java.lang.Float` holds, 0 when `obj` is not one.
 /// @derived java/lang/Float.floatValue
 pub fn Vm.boxed_float(vm: Vm, obj: u32) -> f32 {
@@ -345,6 +356,39 @@ pub fn Vm.class_giving(vm: Vm, obj: u32, method: str, descriptor: str) -> str {
     let cid = vm.state.heap.instances.view_of()[idx.to_u64()].class_id
     let .Some((giver, _)) = resolve_method_walk(vm.classes.view_of(), cid, "${game_name(vm, method)}${game_descriptor(vm, descriptor)}") else { return "" }
     vm.classes.view_of()[giver.to_u64()].name.clone()
+}
+
+/// The handlers mixins injected into a method of `obj`'s, in its own class and every class above it, that ask for nothing
+/// but the call they were put into; in the order the method comes to them. They can be called without running the method
+/// around them.
+/// @derived org/spongepowered/asm/mixin/injection/callback/CallbackInjector
+pub fn Vm.mixin_hooks(vm: Vm, obj: u32, method: str, descriptor: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj == 0u32 { return out }
+    let .Instance { idx } = vm.state.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return out }
+    let key: str = "${game_name(vm, method)}${game_descriptor(vm, descriptor)}"
+    let cur: Option<u32> = .Some(vm.state.heap.instances.view_of()[idx.to_u64()].class_id)
+    while cur is .Some(cid) {
+        if vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) is .Some(at) {
+            let code = vm.classes.view_of()[cid.to_u64()].methods.view_of()[at].bytecode.view_of()
+            let pc: u64 = 0u64
+            while pc < code.len() {
+                let n = jit_insn_len(code, pc)
+                if n == 0u64 || pc + n > code.len() { break }
+                // invokevirtual and invokespecial: an injected handler is a method of the class it was put into.
+                if code[pc] == 0xb6u8 || code[pc] == 0xb7u8 {
+                    let index = read_be_u16(code, pc + 1u64)
+                    if vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[index] is .MemberRef { name, descriptor: takes, .. } {
+                        // Sponge Mixin names an injected handler `handler$…`, Blood's own weaver `blood_mixin$h…`.
+                        if (name.starts_with("handler$") || name.starts_with("blood_mixin$$h")) && takes == "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V" && !out.contains(name) { out.push(name.clone()) }
+                    }
+                }
+                pc += n
+            }
+        }
+        cur = vm.classes.view_of()[cid.to_u64()].super_id
+    }
+    out
 }
 
 /// The object a field of `obj` holds, 0 when there is none.
@@ -443,10 +487,12 @@ pub fn boot_jdk(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { J
 /// A VM for the commands that load loose classes or one jar: the installed JDK is on its class path and started,
 /// since lambdas and method handles run its `java.lang.invoke`. `.Err` says why there is none.
 /// @derived java/lang/System.initPhase1
-pub fn new_jdk_vm() -> Result<Vm, str> needs { std.sys.Fs, std.sys.Env, AotBridgeC, HostLibs } {
-    let jmods_dir = find_jmods_dir("")
+pub fn new_jdk_vm() -> Result<Vm, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, AotBridgeC, HostLibs } {
+    let java = find_java("", MinecraftJava { version: "", java: 0u32 })
+    if !java.problem.is_empty() { return .Err(java.problem.clone()) }
+    if java.passed_over { std.sys.Stdio.eprintln("blood-jvm: ${java.said}") }
+    let jmods_dir = java.library.clone()
     let jmods = discover_jmod_files(jmods_dir)
-    if jmods.is_empty() { return .Err("no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)") }
     let cp = ClassPathIndex.new()
     let stats = ClassPathStats {
         archives_indexed: 0u64,

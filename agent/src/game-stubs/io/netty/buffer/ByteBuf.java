@@ -11,5 +11,9 @@ public abstract class ByteBuf {
     public abstract boolean hasMemoryAddress();
     public abstract long memoryAddress();
     public abstract java.nio.ByteBuffer nioBuffer(int at, int n);
+    public abstract int nioBufferCount();
+    public abstract ByteBuf ensureWritable(int n);
+    public abstract java.nio.ByteOrder order();
+    public abstract long getLong(int at);
     public abstract boolean release();
 }

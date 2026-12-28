@@ -44,10 +44,8 @@ public final class PathPatch extends FamilyPatch implements Opcodes {
             if (!name.equals(FINDER)) { Around.SEARCH.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
             ClassNode c = Hooks.node(in);
             for (FieldNode f : c.fields) if (f.name.equals("maxVisitedNodes") || f.name.equals("nodeEvaluator")) f.access = f.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC;
-            MethodNode build = Hooks.method(c, "reconstructPath", BUILD), m = Hooks.method(c, "findPath", FIND);
-            build.access = build.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC | ACC_FINAL;
-            for (MethodNode o : c.methods) for (AbstractInsnNode i : o.instructions) // a call to a private method that is one no more
-                if (i.getOpcode() == INVOKESPECIAL && ((MethodInsnNode) i).name.equals("reconstructPath")) ((MethodInsnNode) i).setOpcode(INVOKEVIRTUAL);
+            MethodNode m = Hooks.method(c, "findPath", FIND);
+            Hooks.door(c, Hooks.method(c, "reconstructPath", BUILD));
             c.methods.add(AroundPatch.copy(m, "mchyper$path"));
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
