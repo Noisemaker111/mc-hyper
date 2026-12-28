@@ -27,15 +27,22 @@ priv fn item_shown(drop: DroppedItem, books: BookStore) -> Vec<u8> {
 /// client draws nothing.
 ///
 /// @derived net/minecraft/world/entity/item/ItemEntity.defineSynchedData
-priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: std.bytes.Bytes, books: BookStore) {
-    let at: Moving = if drop.seen.id == 0 { drop_now(drop) } else { Moving { x: drop.seen.x, y: drop.seen.y, z: drop.seen.z, vx: 0.0, vy: 0.0, vz: 0.0 } }
+priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: std.bytes.Bytes, books: BookStore, begun_in: i32) {
+    // Before 1.21 a client new to an item was given where it is and how fast it goes, not what the others were last told.
+    let now: bool = drop.seen.id == 0 || begun_in < PAIRS_AS_LAST_TOLD_SINCE
+    let at: Moving = if now { drop_now(drop) } else { Moving { x: drop.seen.x, y: drop.seen.y, z: drop.seen.z, vx: 0.0, vy: 0.0, vz: 0.0 } }
     encode_add_entity_into(mut scratch, drop.entity_id, ENTITY_TYPE_ITEM, at.x, at.y, at.z, 0.0f32, 0.0f32, 0)
-    let told: Tracked = if drop.seen.id == 0 { Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) } else { drop.seen }
+    let told: Tracked = if now { Tracked.of(drop.entity_id, drop_now(drop), ITEM_LOOK_TICKS) } else { drop.seen }
     aim_added(mut scratch, told.vx, told.vy, told.vz)
     send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
     send_packet(mut conn, S2C_SET_ENTITY_DATA, item_shown(drop, books).view_of())
     send_packet(mut conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(drop.entity_id, told.vx, told.vy, told.vz).view_of())
 }
+
+/// The `DataVersion` of 1.21, from which a pairing tells of an item as its tracker last did.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendPairingData
+priv const PAIRS_AS_LAST_TOLD_SINCE: i32 = 3953
 
 /// @derived net/minecraft/world/entity/EntityType.ITEM
 priv const ITEM_LOOK_TICKS: i32 = 20
@@ -51,7 +58,7 @@ priv fn send_drops_in(mut conn: ConnState, mut host: WorldHost, cp: mc_world.Chu
     for i in 0u64..host.drops.items.len() {
         let drop = host.drops.items[i]
         if drop.entity_id >= before || drop.dimension != conn.dimension || entity_chunk(drop.x, drop.z) != cp || burns_up(mut host, drop) { continue }
-        send_item_entity(mut conn, drop, mut host.mob_pkt_scratch, host.books)
+        send_item_entity(mut conn, drop, mut host.mob_pkt_scratch, host.books, host.begun_in)
     }
     send_arrows_in(mut conn, mut host, cp, before)
     send_clouds_in(mut conn, mut host, cp, before)
@@ -70,7 +77,7 @@ pub fn broadcast_item_drop_spawn(mut slots: Vec<SessionSlot>, drop: DroppedItem,
         let dx: f64 = slots[i].conn.x - drop.x
         let dz: f64 = slots[i].conn.z - drop.z
         if dx * dx + dz * dz <= max_d2 {
-            send_item_entity(mut slots[i].conn, drop, mut scratch, books)
+            send_item_entity(mut slots[i].conn, drop, mut scratch, books, PAIRS_AS_LAST_TOLD_SINCE)
         }
     }
 }
