@@ -1,0 +1,51 @@
+// Writes ../mc-proto/goals_1211.blood: the goals every kind of mob registers, in the order it registers
+// them, each with the numbers its constructor was given, read off the object vanilla itself made.
+//   javac -d <dir> -cp <mojang-named 1.21.1 jar>:<its libraries> Goals.java ../../truth-pack/server-numbers/ask/*.java
+//   java -cp <dir>:<the same> Goals <out.blood>
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.ai.goal.*;
+
+public class Goals {
+    static Object field(Object on, Class<?> in, String name) throws Exception {
+        var f = in.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(on);
+    }
+
+    /** What tells one registration of a goal from another of the same class; empty where nothing does. */
+    static String numbers(Goal g) throws Exception {
+        if (g instanceof LookAtPlayerGoal l) {
+            var whom = (Class<?>) field(l, LookAtPlayerGoal.class, "lookAtType");
+            return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
+                + "," + ((boolean) field(l, LookAtPlayerGoal.class, "onlyHorizontal") ? 1 : 0);
+        }
+        return "";
+    }
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.boot(Path.of(System.getProperty("java.io.tmpdir"), "world"));
+        var rows = new ArrayList<String>();
+        for (EntityType<?> t : BuiltInRegistries.ENTITY_TYPE) {
+            if (t == EntityType.PLAYER || !(t.create(Vanilla.level) instanceof Mob m)) continue;
+            String name = BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath();
+            for (String list : List.of("does", "targets")) {
+                var selector = (GoalSelector) field(m, Mob.class, list.equals("does") ? "goalSelector" : "targetSelector");
+                for (WrappedGoal g : selector.getAvailableGoals()) {
+                    var goal = g.getGoal();
+                    rows.add(name + " " + list + " " + g.getPriority() + " " + goal.getClass().getName().replaceAll(".*\\.", "") + " " + numbers(goal));
+                }
+            }
+        }
+        Files.writeString(Path.of(args[0]),
+            "// Written by ../oracle/Goals.java from 1.21.1's own mobs: `kind selector priority class numbers`, one row\n"
+            + "// a registration, in the order each mob registers them.\nnamespace mc_proto\n\n"
+            + "priv const GOALS_1211: str = \"" + String.join("|", rows).replace("$", "$$") + "\"\n\n"
+            + "/// @derived net/minecraft/world/entity/Mob.registerGoals\nfn goals_1211() -> str { GOALS_1211 }\n");
+        System.out.println(rows.size() + " goals");
+        System.exit(0);
+    }
+}

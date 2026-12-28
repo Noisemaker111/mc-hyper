@@ -124,8 +124,11 @@ priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y:
     let light: f32 = overworld_sky_light_for_time(host.day_time).to_i32().to_f32() / 15.0f32
     let bright: f32 = light / (4.0f32 - 3.0f32 * light)
     if bright <= 0.5f32 { return false }
-    let roll: u64 = mob_throw(host, mi) >> 40u64
-    if roll.to_i64().to_i32().to_f32() / 16777216.0f32 * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return false }
+    // The mob's own dice, thrown only when it is bright enough to matter.
+    let dice = mob_dice(host, mi)
+    let roll: f32 = next_float(mut dice)
+    keep_dice(mut host, mi, dice)
+    if roll * 30.0f32 >= (bright - 0.4f32) * 2.0f32 { return false }
     if floor_f64_i32(y) < host.surface_y_at(floor_f64_i32(x), floor_f64_i32(z)) { return false }
     let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return true }
     let root = anvil.decode_nbt(kept.view_of()) catch { _ => return true }
@@ -161,6 +164,21 @@ priv fn mob_block(host: WorldHost, x: f64, y: f64, z: f64) -> u32 {
 pub fn mob_is_wet(host: WorldHost, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     mc_world.is_fluid_state(mob_block(host, mv.x[mi], mv.y[mi], mv.z[mi]))
+}
+
+/// The sun's turn with the mob in slot `mi`, after the fire and the voice of this tick have had theirs.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.aiStep
+pub fn mob_sunburns(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mi >= host.mech.mob_exposure.len() { return }
+    let (eid, kind, x, y, z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let e: MobExposure = host.mech.mob_exposure[mi]
+    if e.mob_id != eid || e.doused || mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "i") || !catches_sun(mut host, mi, eid, kind, x, y, z) || e.fire_ticks >= 160 { return }
+    let was_lit: bool = e.fire_ticks > 0
+    e.fire_ticks = 160
+    host.mech.mob_exposure[mi] = e
+    if !was_lit { show_flames(mut slots, eid, true) }
 }
 
 /// One tick of the world acting on every mob.
@@ -216,7 +234,7 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         } else {
             if lava {
                 e.fire_ticks = 300
-            } else if (flame || catches_sun(mut host, mi, eid, kind, x, y, z)) && e.fire_ticks < 160 {
+            } else if flame && e.fire_ticks < 160 {
                 e.fire_ticks = 160
             }
         }
