@@ -58,6 +58,9 @@ pub struct Seen {
     pub looks_at: Vec<Seen> = []
     pub struck: Vec<Seen> = []
     pub set_on_fire: i32 = 0
+    /// How far it went since the last tick, and has fallen.
+    pub went: [f64; 3] = [0.0, 0.0, 0.0]
+    pub fallen: f32 = 0.0f32
 }
 
 /// A blow: what it was of, who gave it with what, and what it did.
@@ -386,6 +389,29 @@ priv fn effects_fit(want: std.json.Cursor, effects: [ActiveEffect], mut ctx: Loo
     }
 }
 
+/// Speeds are by the second.
+///
+/// @derived net/minecraft/advancements/critereon/MovementPredicate.matches
+priv fn movement_fits(want: std.json.Cursor, seen: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let (x, y, z): (f64, f64, f64) = (seen.went[0u64] * 20.0, seen.went[1u64] * 20.0, seen.went[2u64] * 20.0)
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let ok: bool = match part.key_str()? {
+            "x" => within(v, x)?,
+            "y" => within(v, y)?,
+            "z" => within(v, z)?,
+            "speed" => within(v, std.f64.sqrt(x * x + y * y + z * z))?,
+            "horizontal_speed" => within(v, std.f64.sqrt(x * x + z * z))?,
+            "vertical_speed" => within(v, std.f64.abs(y))?,
+            "fall_distance" => within(v, seen.fallen.to_f64())?,
+            other => not_built(mut ctx, "movement $other"),
+        }
+        if !ok { return false }
+    }
+}
+
 /// @derived net/minecraft/advancements/critereon/EntityFlagsPredicate.matches
 priv fn flags_fit(want: std.json.Cursor, seen: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
     let parts = want
@@ -419,6 +445,7 @@ pub fn seen_fits(data: LootData, want: std.json.Cursor, seen: Seen, mut ctx: Loo
             "stepping_on" => spot_fits(data, v, seen.ground, mut ctx)?,
             "effects" => effects_fit(v, seen.effects.view_of(), mut ctx)?,
             "flags" => flags_fit(v, seen, mut ctx)?,
+            "movement" => movement_fits(v, seen, mut ctx)?,
             "equipment" => {
                 if seen.worn.is_empty() { return false }
                 let places = WORN_PLACES.split(" ")

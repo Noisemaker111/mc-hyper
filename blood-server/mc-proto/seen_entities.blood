@@ -91,6 +91,8 @@ pub fn see_player(conn: ConnState, mut host: WorldHost) -> Seen {
         crouching: conn.sneaking,
         sprinting: conn.sprinting,
         flying: conn.flying || conn.gliding,
+        went: [conn.x - conn.step_x, conn.y - conn.step_y, conn.z - conn.step_z],
+        fallen: conn.fall_distance,
     }
 }
 
@@ -108,6 +110,8 @@ pub fn see_mob(mut host: WorldHost, mi: u64) -> Seen {
     }
     let body = compound_at(tags, "body_armor_item")
     worn.push(if body.is_empty() { Held {} } else { Held { item: read_slot(body, mut host.books), saved: move body } })
+    let mv = host.mobs.mobs.view_of()
+    let went: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
     let on_fire: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id && host.mech.mob_exposure[mi].fire_ticks > 0
     let baby: bool = age < 0 || tag_is_young(tags)
     Seen {
@@ -117,8 +121,10 @@ pub fn see_mob(mut host: WorldHost, mi: u64) -> Seen {
         tags: move tags,
         worn: move worn,
         baby,
-        on_ground: true,
+        on_ground: mv.on_ground[mi] != 0u8,
         on_fire,
+        went,
+        fallen: if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == id { host.mech.mob_exposure[mi].fallen } else { 0.0f32 },
     }
 }
 
