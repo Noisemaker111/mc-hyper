@@ -335,7 +335,22 @@ final class TerrainGraph {
     private Node blended, lazy;
     private Scope lazyIn;
 
+    /** A node of a bound: worked out where it is a constant, left out where it changes nothing. */
     private Node cheap(int op, double[] k, Node... in) {
+        Node a = in.length > 0 ? in[0] : null, b = in.length > 1 ? in[1] : null;
+        double x = a != null && a.op == CONST ? a.k[0] : Double.NaN, y = b != null && b.op == CONST ? b.k[0] : Double.NaN;
+        if (op == CHOICE && b == in[2]) return b;
+        if (op == CHOICE && x == x) return x >= k[0] && x < k[1] ? b : in[2];
+        if ((op == MIN || op == MAX) && a == b) return a;
+        if (x == x && y == y) return constant(op == ADD ? x + y : op == MUL ? x * y : op == MIN ? Math.min(x, y) : Math.max(x, y));
+        if (op == ADD && (x == x || y == y)) return cheap(ADDK, new double[]{x == x ? x : y}, x == x ? b : a);
+        if (op == ADDK && a.op == ADDK) return cheap(ADDK, new double[]{k[0] + a.k[0]}, a.in[0]);
+        if (op == MULK && a.op == MULK) return cheap(MULK, new double[]{k[0] * a.k[0]}, a.in[0]);
+        if (op == MULK && k[0] == 1) return a;
+        if (x == x && op == ADDK) return constant(x + k[0]);
+        if (x == x && op == MULK) return constant(x * k[0]);
+        if (x == x && op == CLAMP) return constant(Math.max(k[0], Math.min(k[1], x)));
+        if (x == x && (op == ABS || op == SQUARE)) return constant(op == ABS ? Math.abs(x) : x * x);
         int had = nodes.size();
         Node n = node(op, null, in, k, 0, 0, false);
         if (nodes.size() > had) n.eager = true;
@@ -363,9 +378,15 @@ final class TerrainGraph {
     /** `then` where t is surely in [lo, hi), `other` where it surely is not, `unsure` elsewhere. */
     private Node sure(Node t, double lo, double hi, Node then, Node other, Node unsure) {
         Node low = edge(t, false), high = edge(t, true);
+        if (t.stock != null) {
+            // the game's own word for how far this can go
+            if (((Number) call(t.stock, "minValue")).doubleValue() > lo + slack(lo)) lo = -INF;
+            if (((Number) call(t.stock, "maxValue")).doubleValue() < hi - slack(hi)) hi = INF;
+        }
         if (low == high) return cheap(CHOICE, new double[]{lo, hi}, t, then, other);
-        Node in = cheap(CHOICE, new double[]{lo + slack(lo), INF}, low, cheap(CHOICE, new double[]{-INF, hi - slack(hi)}, high, then, unsure), unsure);
-        return cheap(CHOICE, new double[]{hi + slack(hi), INF}, low, other, cheap(CHOICE, new double[]{-INF, lo - slack(lo)}, high, other, in));
+        Node in = hi == INF ? then : cheap(CHOICE, new double[]{-INF, hi - slack(hi)}, high, then, unsure);
+        if (lo != -INF) in = cheap(CHOICE, new double[]{-INF, lo - slack(lo)}, high, other, cheap(CHOICE, new double[]{lo + slack(lo), INF}, low, in, unsure));
+        return hi == INF ? in : cheap(CHOICE, new double[]{hi + slack(hi), INF}, low, other, in);
     }
 
     /** A cheap node that is nowhere below (up) or above (down) `n`, but for rounding: every noise is as large as it can get. */
@@ -416,6 +437,13 @@ final class TerrainGraph {
         return r;
     }
 
+    /** The larger of two that are 0 or 1. */
+    private Node either(Node a, Node b) {
+        if (a.op == CONST) return a.k[0] == 1 ? a : b;
+        if (b.op == CONST) return b.k[0] == 1 ? b : a;
+        return cheap(MAX, NO, a, b);
+    }
+
     /** A cheap node that is 1 wherever the value of `n` can depend on `what`, 0 where it surely does not. */
     private Node asks(Node n, Node what) {
         if (n == what) return constant(1);
@@ -427,18 +455,18 @@ final class TerrainGraph {
             case ADDK: case MULK: case ABS: case SQUARE: case CUBE: case HALF_NEG: case QUARTER_NEG: case SQUEEZE: r = a; break;
             case CLAMP: r = cheap(CHOICE, new double[]{n.k[1] + slack(n.k[1]), INF}, edge(n.in[0], false), constant(0),
                 cheap(CHOICE, new double[]{-INF, n.k[0] - slack(n.k[0])}, edge(n.in[0], true), constant(0), a)); break;
-            case ADD: case MUL: r = cheap(MAX, NO, a, b); break;
+            case ADD: case MUL: r = either(a, b); break;
             case MIN: case MAX: {
                 boolean least = n.op == MIN;
                 // how far one side surely is on the losing side of the other
                 Node first = cheap(ADD, NO, edge(n.in[0], least), cheap(MULK, new double[]{-1}, edge(n.in[1], !least))), second = cheap(ADD, NO, edge(n.in[1], least), cheap(MULK, new double[]{-1}, edge(n.in[0], !least)));
                 double[] wins = least ? new double[]{-INF, -1e-4} : new double[]{1e-4, INF};
-                r = cheap(CHOICE, wins, first, a, cheap(CHOICE, wins, second, b, cheap(MAX, NO, a, b)));
+                r = cheap(CHOICE, wins, first, a, cheap(CHOICE, wins, second, b, either(a, b)));
                 break;
             }
             case CHOICE: {
                 Node c = asks(n.in[2], what);
-                r = sure(n.in[0], n.k[0], n.k[1], b, c, holds(n.in[0], what) ? constant(1) : cheap(MAX, NO, b, c));
+                r = sure(n.in[0], n.k[0], n.k[1], b, c, holds(n.in[0], what) ? constant(1) : either(b, c));
                 break;
             }
             default: r = constant(1);
@@ -455,7 +483,7 @@ final class TerrainGraph {
         if (blended == null) return;
         try {
             Node all = constant(0);
-            for (Node i : interps) all = cheap(MAX, NO, all, asks(i.in[0], blended));
+            for (Node i : interps) all = either(all, asks(i.in[0], blended));
             Node twin = node(BLENDED, null, NONE, blended.k, blended.e0, 1, true);
             lazy = node(CHOICE, null, new Node[]{all, twin, constant(0)}, new double[]{0.5, INF}, 0, 0, false);
             lazyIn = corner;

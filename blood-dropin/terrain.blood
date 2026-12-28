@@ -50,6 +50,21 @@ priv fn jmax(a: f64, b: f64) -> f64 {
     if a > b { a } else if b > a { b } else if a == 0.0 && 1.0 / a < 0.0 { b } else { a }
 }
 
+/// `Math.min` of four pairs. Of two zeroes the lower is the one with a minus, which `-(-a - b)` gives.
+/// @derived java/lang/Math.min
+@inline(always)
+priv fn vmin(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let tie = std.simd.f64x4.select(b == vs(0.0), std.simd.f64x4.neg(std.simd.f64x4.neg(a) - b), b)
+    std.simd.f64x4.select(a < b, a, std.simd.f64x4.select(b < a, b, tie))
+}
+
+/// @derived java/lang/Math.max
+@inline(always)
+priv fn vmax(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let tie = std.simd.f64x4.select(b == vs(0.0), a + b, b)
+    std.simd.f64x4.select(a > b, a, std.simd.f64x4.select(b > a, b, tie))
+}
+
 /// `gradient . (x, y, z)` for every gradient, without its y term, for the four x/z corners of a lattice column (x low, high; then z high).
 /// No gradient has three non-zero parts, so adding the y term last gives the game's own double.
 /// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.dot
@@ -395,9 +410,9 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
                     i += 4
                 }
             } else if op == 4 {
-                while i < n { m[d + i] = jmin(m[a + i], m[b + i]); i += 1 }
+                while i < n { std.simd.f64x4.store_slice(vmin(std.simd.f64x4.load_slice(m, a + i), std.simd.f64x4.load_slice(m, b + i)), mut m, d + i); i += 4 }
             } else if op == 5 {
-                while i < n { m[d + i] = jmax(m[a + i], m[b + i]); i += 1 }
+                while i < n { std.simd.f64x4.store_slice(vmax(std.simd.f64x4.load_slice(m, a + i), std.simd.f64x4.load_slice(m, b + i)), mut m, d + i); i += 4 }
             } else if op == 6 {
                 let c = vs(k[kk])
                 while i < n { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(m, a + i) + c, mut m, d + i); i += 4 }
@@ -415,17 +430,25 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
                 while i < n { let x = std.simd.f64x4.load_slice(m, a + i); std.simd.f64x4.store_slice(std.simd.f64x4.select(x > vs(0.0), x, x * c), mut m, d + i); i += 4 }
             } else if op == 13 {
                 while i < n {
-                    let x = m[a + i]
-                    let c = if x < -1.0 { -1.0 } else { jmin(x, 1.0) }
-                    m[d + i] = c / 2.0 - c * c * c / 24.0
-                    i += 1
+                    let x = std.simd.f64x4.load_slice(m, a + i)
+                    let c = std.simd.f64x4.select(x < vs(-1.0), vs(-1.0), std.simd.f64x4.select(x < vs(1.0), x, vs(1.0)))
+                    std.simd.f64x4.store_slice(c / vs(2.0) - c * c * c / vs(24.0), mut m, d + i)
+                    i += 4
                 }
             } else if op == 14 {
-                let lo = k[kk]
-                let hi = k[kk + 1]
-                while i < n { let x = m[a + i]; m[d + i] = if x < lo { lo } else { jmin(x, hi) }; i += 1 }
+                let lo = vs(k[kk])
+                let hi = vs(k[kk + 1])
+                while i < n { let x = std.simd.f64x4.load_slice(m, a + i); std.simd.f64x4.store_slice(std.simd.f64x4.select(x < lo, lo, vmin(x, hi)), mut m, d + i); i += 4 }
             } else {
-                while i < n { m[d + i] = clamped_map(m[yb + i], k[kk], k[kk + 1], k[kk + 2], k[kk + 3]); i += 1 }
+                let lo = vs(k[kk])
+                let wide = vs(k[kk + 1] - k[kk])
+                let a = vs(k[kk + 2])
+                let b = vs(k[kk + 3])
+                while i < n {
+                    let t = (std.simd.f64x4.load_slice(m, yb + i) - lo) / wide
+                    std.simd.f64x4.store_slice(std.simd.f64x4.select(t < vs(0.0), a, std.simd.f64x4.select(t > vs(1.0), b, lerp(t, a, b))), mut m, d + i)
+                    i += 4
+                }
             }
         } else if op == 16 || op == 18 || op == 17 {
             // noise over columns: 16 plain, 17 scaled per point by a rarity, 18 old blended noise
@@ -468,7 +491,14 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
             let lo = k[kk]
             let hi = k[kk + 1]
             if cb >= 0 && cc >= 0 {
-                for i in 0u64..n { let x = m[a + i]; m[d + i] = if x >= lo && x < hi { m[u(cb) + i] } else { m[u(cc) + i] } }
+                let i: u64 = 0
+                while i < n {
+                    let x = std.simd.f64x4.load_slice(m, a + i)
+                    let other = std.simd.f64x4.load_slice(m, u(cc) + i)
+                    let v = std.simd.f64x4.select(x < vs(hi), std.simd.f64x4.load_slice(m, u(cb) + i), other)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.select(x >= vs(lo), v, other), mut m, d + i)
+                    i += 4
+                }
             } else {
                 branch(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, r, n, a, lo, hi, true, cb, d, u(e0), mut m, mut w)
                 branch(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, r, n, a, lo, hi, false, cc, d, u(e1), mut m, mut w)
