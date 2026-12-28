@@ -37,14 +37,6 @@ fn complete_block_break(
         broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence, host)
         broadcast_block_broken(mut slots, actor_idx, pos, old_state, host)
         let boxed: Vec<ItemStack> = box_contents(mut host, dim, pos)
-        if gm == 1 && holds_any(boxed.view_of()) {
-            // Broken in creative a box that holds something is not lost.
-            if item_id_1211(short_name(old_state)) is .Some(item) {
-                let kept: ItemStack = filled_with(mut host.books, ItemStack { item_id: item, count: 1 }, boxed.view_of())
-                let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, kept, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
-                broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
-            }
-        }
         drop_block_contents(mut slots, mut host, dim, pos)
         settle_change(mut host, dim, pos, old_state, mc_world.AIR_STATE, 3u32)
         // A block wears the tool whether or not it drops for it. A mod's own `mineBlock` says what it costs, where it has one.
@@ -60,18 +52,7 @@ fn complete_block_break(
         }
         if gm == 0 && (!enforce_harvest || fits) {
             count_of(mut slots[actor_idx].conn, "mined", mc_world.state_name(old_state), 1)
-            add_exhaustion(mut slots[actor_idx].conn, 0.005f32)
-            // Rolled whether or not it may fall, as stock does.
-            let bare = block_loot(mut host, old_state, around, tool, 0.0f32, false)
-            let loot = boxes_filled(mut host.books, bare.view_of(), boxed.view_of())
-            if host.rules.is_on("doTileDrops") {
-                // After whatever the block held up.
-                host.swap_dim(dim)
-                for st in loot.view_of() {
-                    pop_out(mut host, pos, st)
-                }
-                host.swap_dim(dim)
-            }
+            player_harvest(mut slots[actor_idx].conn, mut host, dim, pos, old_state, around, tool, boxed.view_of())
             host.swap_dim(dim)
             after_break(mut host, pos, old_state, tool, true)
             left_behind(mut host, pos, old_state, tool)
@@ -80,6 +61,20 @@ fn complete_block_break(
     } else {
         acknowledge(mut slots[actor_idx].conn, sequence)
     }
+}
+
+/// A double plant already dropped its items before either half came away.
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.playerDestroy
+/// @derived net/minecraft/world/level/block/Block.playerDestroy
+fn player_harvest(mut conn: ConnState, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, around: (u32, u32), tool: ItemStack, boxed: [ItemStack]) {
+    add_exhaustion(mut conn, 0.005f32)
+    if kind_of(state) == KIND_DOUBLE_PLANT { return }
+    let bare = block_loot(mut host, state, around, tool, 0.0f32, false)
+    let loot = boxes_filled(mut host.books, bare.view_of(), boxed)
+    if !host.rules.is_on("doTileDrops") { return }
+    host.swap_dim(dim)
+    for st in loot.view_of() { pop_out(mut host, pos, st) }
+    host.swap_dim(dim)
 }
 
 /// Spills a broken block entity's contents (chest, furnace, hopper...) from this dimension's store.
