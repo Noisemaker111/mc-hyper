@@ -1,6 +1,6 @@
 /// The windows blocks open: which block opens which, what each slot takes, what a click does and
-/// what a work station makes. Recipes and item rules come from `recipes_1211.blood`.
-/// Merchant, anvil and enchanting windows live in `trading_and_stations.blood`.
+/// what a work station makes. Stack movement and slot limits live in mc_rules.
+/// Merchant offers and payment live in trading_and_stations.blood.
 ///
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.clicked
 namespace mc_proto
@@ -368,71 +368,6 @@ priv fn store_cells(mut conn: ConnState, mut host: WorldHost, parts: [mc_world.B
 /// @derived net/minecraft/world/inventory/Slot.mayPlace
 priv fn item_in(table: [u16], id: i32) -> bool { table_find(table, id) is .Some(_) }
 
-/// Whether window slot `i` of this menu takes `item`.
-///
-/// @derived net/minecraft/world/inventory/Slot.mayPlace
-priv fn takes(block: u8, i: u64, item: ItemStack, book: RecipeBook) -> bool {
-    let id: i32 = item.item_id
-    if result_slot(block) is .Some(out) && i == out { return false }
-    // The fuel slot takes fuel and the empty bucket a lava bucket leaves.
-    if is_cooker(block) { return i == 0u64 || i == 1u64 && (fuel_ticks(id) > 0i16 || item_name_1211(id) == "bucket") }
-    if block == BLOCK_MENU_BREWING_STAND {
-        let name: str = item_name_1211(id)
-        return if i < 3u64 {
-            name == "glass_bottle" || name == "potion" || name == "splash_potion" || name == "lingering_potion"
-        } else if i == 3u64 {
-            item_in(BREW_INGREDIENT_ITEMS, id)
-        } else {
-            name == "blaze_powder"
-        }
-    }
-    if block == BLOCK_MENU_ENCHANTING_TABLE { return i == 0u64 || item_name_1211(id) == "lapis_lazuli" }
-    if block == BLOCK_MENU_SHULKER_BOX { return !item_name_1211(id).ends_with("shulker_box") }
-    if block == BLOCK_MENU_SMITHING_TABLE {
-        return book.smith_takes(i, id)
-    }
-    if block == BLOCK_MENU_GRINDSTONE { return item_in(DAMAGEABLE_ITEMS, id) || id == ITEM_ENCHANTED_BOOK || item.data.enchants[0] != 0u32 }
-    if block == BLOCK_MENU_CARTOGRAPHY_TABLE {
-        let name: str = item_name_1211(id)
-        return if i == 0u64 { name == "filled_map" } else { name == "paper" || name == "map" || name == "glass_pane" }
-    }
-    if block == BLOCK_MENU_LOOM {
-        return if i == 0u64 {
-            item_in(BANNER_ITEMS, id)
-        } else if i == 1u64 {
-            item_in(DYE_ITEMS, id)
-        } else {
-            item_in(BANNER_PATTERN_ITEMS, id)
-        }
-    }
-    if block == BLOCK_MENU_BEACON { return item_in(BEACON_PAYMENT_ITEMS, id) }
-    true
-}
-
-/// Whether a shift-click from the inventory may send `item` to window slot `i`.
-///
-/// @derived net/minecraft/world/inventory/AbstractFurnaceMenu.quickMoveStack
-priv fn shift_takes(block: u8, i: u64, item: ItemStack, book: RecipeBook) -> bool {
-    if !takes(block, i, item, book) { return false }
-    let id: i32 = item.item_id
-    // Lapis goes to its own slot and anything else to the item slot.
-    if block == BLOCK_MENU_ENCHANTING_TABLE { return (item_name_1211(id) == "lapis_lazuli") == (i == 1u64) }
-    if block == BLOCK_MENU_STONECUTTER { return !book.cuts_of(id).is_empty() }
-    // A beacon takes a shift-clicked payment only one item at a time.
-    if block == BLOCK_MENU_BEACON { return item.count == 1 }
-    if is_cooker(block) {
-        let kind: u8 = cooker_kind(block)
-        return if book.cooked(item.item_id, kind).is_some() { i == 0u64 } else { i == 1u64 && fuel_ticks(id) > 0i16 }
-    }
-    true
-}
-
-/// @derived net/minecraft/world/inventory/Slot.getMaxStackSize
-priv fn slot_limit(block: u8, i: u64, item_id: i32) -> i32 {
-    if (all_inputs(block) && i == 0u64) || (block == BLOCK_MENU_BREWING_STAND && i < 3u64) { return 1 }
-    item_max_stack(item_id)
-}
-
 // ---- stations ---------------------------------------------------------------------
 
 /// @derived net/minecraft/world/inventory/GrindstoneMenu.computeResult
@@ -515,214 +450,6 @@ priv fn station_consume(conn: ConnState, block: u8, mut cells: Vec<ItemStack>) {
 
 // ---- clicks -----------------------------------------------------------------------
 
-/// Moves as much of `cells[from]` as fits into the slots of `targets`: onto like stacks first,
-/// then into empty ones. Returns whether anything moved.
-///
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.moveItemStackTo
-priv fn move_into(block: u8, size: u64, mut cells: Vec<ItemStack>, from: u64, targets: [u64], book: RecipeBook) -> bool {
-    let moving = cells[from]
-    let moved = false
-    for empties in 0u64..2u64 {
-        for t in targets {
-            if moving.is_empty() { break }
-            if t == from || (t < size && !shift_takes(block, t, moving, book)) { continue }
-            let limit: i32 = if t < size { slot_limit(block, t, moving.item_id) } else { moving.limit() }
-            if empties == 0u64 {
-                if cells[t].is_empty() || !same_item(cells[t], moving) { continue }
-                let n: i32 = std.num.min(limit - cells[t].count, moving.count)
-                if n <= 0 { continue }
-                cells[t].count += n
-                moving.count -= n
-                moved = true
-            } else {
-                if !cells[t].is_empty() { continue }
-                let n: i32 = std.num.min(limit, moving.count)
-                cells[t] = moving
-                cells[t].count = n
-                moving.count -= n
-                moved = true
-            }
-        }
-    }
-    if moving.is_empty() { cells[from] = ItemStack.empty() } else { cells[from] = moving }
-    moved
-}
-
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.moveItemStackTo
-priv fn player_slots(size: u64, from_end: bool) -> Vec<u64> {
-    let out = Vec.with_capacity<u64>(36u64)
-    for i in 0u64..36u64 {
-        out.push(if from_end { size + 35u64 - i } else { size + i })
-    }
-    out
-}
-
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.quickMoveStack
-priv fn shift_click(block: u8, size: u64, mut cells: Vec<ItemStack>, at: u64, book: RecipeBook) {
-    if at < size {
-        let targets = player_slots(size, true)
-        let _ = move_into(block, size, mut cells, at, targets.view_of(), book)
-        return
-    }
-    let own = Vec.with_capacity<u64>(size)
-    for i in 0u64..size {
-        // A brewing stand tries blaze powder as fuel before it tries it as an ingredient.
-        own.push(if block == BLOCK_MENU_BREWING_STAND && i >= 3u64 { 7u64 - i } else { i })
-    }
-    if move_into(block, size, mut cells, at, own.view_of(), book) || is_storage(block) { return }
-    // A grindstone with a free input leaves what it cannot take where it is.
-    if block == BLOCK_MENU_GRINDSTONE && (cells[0].is_empty() || cells[1].is_empty()) { return }
-    // Nothing in the window wants it: between the main rows and the hotbar.
-    let (start, end): (u64, u64) = if at < size + 27u64 { (size + 27u64, size + 36u64) } else { (size, size + 27u64) }
-    let other = Vec.with_capacity<u64>(end - start)
-    for i in start..end {
-        other.push(i)
-    }
-    let _ = move_into(block, size, mut cells, at, other.view_of(), book)
-}
-
-/// Left or right click of the cursor on one slot.
-///
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
-priv fn pick_or_place(block: u8, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, at: u64, button: i8, book: RecipeBook) {
-    if button != 0i8 && button != 1i8 { return }
-    let accepts: bool = at >= size || takes(block, at, cursor, book)
-    if cursor.is_empty() {
-        let (left, held) = apply_slot_pickup_place(cells[at], ItemStack.empty(), button)
-        cursor = cells[at]
-        cursor = held
-        cells[at] = left
-        if left.is_empty() { cells[at] = ItemStack.empty() }
-        if held.is_empty() { cursor = ItemStack.empty() }
-        return
-    }
-    if !accepts {
-        // A slot that only gives hands its stack to a like cursor.
-        if same_item(cells[at], cursor) && cursor.count + cells[at].count <= cursor.limit() {
-            cursor.count += cells[at].count
-            cells[at] = ItemStack.empty()
-        }
-        return
-    }
-    let limit: i32 = if at < size { slot_limit(block, at, cursor.item_id) } else { cursor.limit() }
-    if cells[at].is_empty() || same_item(cells[at], cursor) {
-        let have: i32 = if cells[at].is_empty() { 0 } else { cells[at].count }
-        let n: i32 = std.num.min(limit - have, if button == 0i8 { cursor.count } else { 1 })
-        if n <= 0 { return }
-        cells[at] = cursor
-        cells[at].count = have + n
-        cursor.count -= n
-        if cursor.count <= 0 { cursor = ItemStack.empty() }
-    } else if cursor.count <= limit {
-        let held = cells[at]
-        cells[at] = cursor
-        cursor = held
-    }
-}
-
-/// One `ClickContainerC2S` on the open window.
-///
-/// Whether a drag may take in slot `at`: it takes the cursor's item and has room for it.
-///
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.canItemQuickReplace
-priv fn drags_into(block: u8, size: u64, cells: [ItemStack], cursor: ItemStack, at: u64, book: RecipeBook) -> bool {
-    if block == BLOCK_MENU_CRAFTER && at == size + 36u64 { return false }
-    if at < size && !takes(block, at, cursor, book) { return false }
-    cells[at].is_empty() || same_item(cells[at], cursor) && cells[at].count <= cursor.limit()
-}
-
-/// Dragging the cursor over slots: `button` holds the stage (start, add, end) and the kind (split
-/// evenly, one each, or a creative full stack each).
-///
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
-priv fn drag_click(block: u8, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, mut over: Vec<u64>, slot: i16, button: i8, creative: bool, book: RecipeBook) {
-    let code: i32 = button.to_i32()
-    let stage: i32 = code & 3
-    let kind: i32 = (code >> 2) & 3
-    if cursor.is_empty() || kind > 2 || (kind == 2 && !creative) {
-        over.clear()
-        return
-    }
-    if stage == 0 {
-        over.clear()
-        return
-    }
-    if stage == 1 {
-        if slot < 0i16 || slot.to_u64() >= cells.len() { return }
-        let at: u64 = slot.to_u64()
-        if over.contains(at) || !drags_into(block, size, cells.view_of(), cursor, at, book) { return }
-        if kind != 2 && cursor.count.to_i64().to_u64() <= over.len() { return }
-        over.push(at)
-        return
-    }
-    if stage != 2 || over.is_empty() { return }
-    // A drag over one slot is a plain click on it.
-    if over.len() == 1u64 {
-        let at: u64 = over[0]
-        over.clear()
-        pick_or_place(block, size, mut cells, mut cursor, at, kind.to_i8(), book)
-        return
-    }
-    let held: i32 = cursor.count
-    let left: i32 = held
-    let share: i32 = if kind == 0 { held / over.len().to_u32().to_i32() } else if kind == 1 { 1 } else { cursor.limit() }
-    for at in over.view_of() {
-        if !drags_into(block, size, cells.view_of(), cursor, at, book) { continue }
-        let limit: i32 = if at < size { slot_limit(block, at, cursor.item_id) } else { cursor.limit() }
-        let have: i32 = if cells[at].is_empty() { 0 } else { cells[at].count }
-        let total: i32 = std.num.min(share + have, limit)
-        cells[at] = cursor
-        cells[at].count = total
-        left -= total - have
-    }
-    over.clear()
-    if left <= 0 { cursor = ItemStack.empty() } else { cursor.count = left }
-}
-
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
-priv fn click(block: u8, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, slot: i16, button: i8, mode: i32, book: RecipeBook) {
-    // Nothing is taken from or put into the crafter's preview.
-    if slot < 0i16 || slot.to_u64() >= cells.len() || (block == BLOCK_MENU_CRAFTER && slot.to_u64() == size + 36u64) { return }
-    let at: u64 = slot.to_u64()
-    if mode == 0 {
-        pick_or_place(block, size, mut cells, mut cursor, at, button, book)
-    } else if mode == 1 {
-        if !cells[at].is_empty() { shift_click(block, size, mut cells, at, book) }
-    } else if mode == 2 {
-        // Number keys swap with a hotbar slot.
-        if button < 0i8 || button > 8i8 { return }
-        let other: u64 = size + 27u64 + button.to_u64()
-        if other == at || (at < size && !cells[other].is_empty() && !takes(block, at, cells[other], book)) { return }
-        let a = cells[at]
-        cells[at] = cells[other]
-        cells[other] = a
-    } else if mode == 6 {
-        // Double click gathers like stacks onto the cursor.
-        if cursor.is_empty() { return }
-        let limit: i32 = cursor.limit()
-        for i in 0u64..cells.len() {
-            if result_slot(block) is .Some(out) && i == out { continue }
-            if cells[i].is_empty() || !same_item(cells[i], cursor) { continue }
-            let n: i32 = std.num.min(limit - cursor.count, cells[i].count)
-            cursor.count += n
-            cells[i].count -= n
-            if cells[i].count <= 0 { cells[i] = ItemStack.empty() }
-        }
-    }
-}
-
-/// A click or drag in a plugin's window, which behaves as a chest does. `cells` are the window's
-/// slots, then the player's main rows and hotbar.
-///
-/// @derived net/minecraft/world/inventory/ChestMenu.quickMoveStack
-pub fn storage_click(size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, mut over: Vec<u64>, pkt: ClickContainerPacket, creative: bool) {
-    if pkt.mode == 5 {
-        drag_click(BLOCK_MENU_CHEST, size, mut cells, mut cursor, mut over, pkt.slot, pkt.button, creative, RecipeBook {})
-    } else {
-        click(BLOCK_MENU_CHEST, size, mut cells, mut cursor, pkt.slot, pkt.button, pkt.mode, RecipeBook {})
-    }
-}
-
 /// Whether the player has the levels the anvil asks for.
 ///
 /// @derived net/minecraft/world/inventory/AnvilMenu.mayPickup
@@ -770,21 +497,21 @@ priv fn take_result(block: u8, size: u64, mut conn: ConnState, mut cells: Vec<It
         cells[out] = station_result(conn, cells.view_of(), maps, book)
     } else if mode == 1 {
         let made: i32 = cells[out].item_id
-        let targets = player_slots(size, true)
+        let layout = mc_rules.MenuLayout { kind: window_of(block, false).0, first: size, slots: cells.len() }
         while cells[out].item_id == made && !cells[out].is_empty() && can_pay(conn, block, cells.view_of()) {
             // The whole result must fit, or none of it moves.
             let room: i32 = 0
-            for t in targets.view_of() {
+            for t in size..(size + 36u64) {
                 if cells[t].is_empty() {
-                    room += item_max_stack(made)
+                    room += cells[out].limit()
                 } else if same_item(cells[t], cells[out]) {
-                    room += item_max_stack(made) - cells[t].count
+                    room += cells[out].limit() - cells[t].count
                 }
             }
             if room < cells[out].count { break }
             maps.finish(mut cells[out])
             pay(mut conn, block, cells.view_of())
-            let _ = move_into(block, size, mut cells, out, targets.view_of(), book)
+            let _ = mc_rules.move_stack(layout, mut cells, out, size, size + 36u64, true)
             station_consume(conn, block, mut cells)
             cells[out] = station_result(conn, cells.view_of(), maps, book)
         }
@@ -1048,10 +775,9 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     let input: i32 = if cells.is_empty() || cells[0].is_empty() { 0 } else { cells[0].item_id }
     let pattern: i32 = if block != BLOCK_MENU_LOOM || cells[2].is_empty() { 0 } else { cells[2].item_id }
     let (had, held): (Vec<ItemStack>, ItemStack) = (cells.clone(), cursor)
-    let thrown: ItemStack = take_thrown(mut cells, mut cursor, pkt)
-    if !thrown.is_empty() {
-        // Already taken out; it goes into the world once the window is stored.
-    } else if result_slot(block) is .Some(out) && pkt.slot >= 0i16 && pkt.slot.to_u64() == out {
+    let thrown = ItemStack.empty()
+    if result_slot(block) is .Some(out) && pkt.slot >= 0i16 && pkt.slot.to_u64() == out && pkt.mode != 5 && pkt.mode != 3 {
+        slots[actor_idx].conn.menu.drag.clear()
         let used: ItemStack = cells[0]
         take_result(block, size, mut slots[actor_idx].conn, mut cells, mut cursor, pkt.mode, mut host.block_entities.maps, host.books.recipes)
         // The anvil rings when something is taken off it.
@@ -1061,11 +787,11 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
             note_level_event(mut host, 1030, slots[actor_idx].conn.open_container_pos, 0)
             host.swap_dim(dim)
         }
-    } else if pkt.mode == 5 {
-        let creative: bool = slots[actor_idx].conn.game_mode == 1
-        drag_click(block, size, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt.slot, pkt.button, creative, host.books.recipes)
     } else {
-        click(block, size, mut cells, mut cursor, pkt.slot, pkt.button, pkt.mode, host.books.recipes)
+        let creative = slots[actor_idx].conn.game_mode == 1
+        let kind = window_of(block, parts.len() == 2u64).0
+        let n = cells.len()
+        thrown = menu_transaction(kind, size, n, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes)
     }
     note_taken(mut slots[actor_idx].conn, mut host, size, had.view_of(), held, cells.view_of(), cursor)
     // A different input has a different list of cuts.
@@ -1081,8 +807,9 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     slots[actor_idx].conn.carried = cursor
     store_cells(mut slots[actor_idx].conn, mut host, parts.view_of(), cells.view_of())
     send_window(mut slots[actor_idx].conn, host)
-    if is_station(block) || block == BLOCK_MENU_ENDER_CHEST { return }
-    tell_lookers(mut slots, actor_idx, parts.view_of(), host)
+    if !is_station(block) && block != BLOCK_MENU_ENDER_CHEST {
+        tell_lookers(mut slots, actor_idx, parts.view_of(), host)
+    }
     if !thrown.is_empty() {
         let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
         throw_item(mut slots, actor_idx, thrown, hs, mut host)
