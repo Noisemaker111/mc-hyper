@@ -18,10 +18,16 @@ priv fn Asking.offer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     slots[1].conn.held_slot = 0i16
     for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
     slots[1].conn.hotbar[0] = tool
+    host.block_entities = BlockEntityStore.new()
+    if block_entity_kind_for_state(state) is .Some(kind) {
+        let _ = host.block_entities.ensure_at(pos, kind)
+    }
     let before = asked_wearing(slots[1].conn, mut host.books)
+    observed_contents(host, pos, mut before)
     let result = give_to_block(mut slots, 1u64, pos, NORTH, (0.5f32, 0.6f32, 0.0f32), state, mut host)
     send_world_notes(mut slots, mut host)
     let now = asked_wearing(slots[1].conn, mut host.books)
+    observed_contents(host, pos, mut now)
     asked_difference(before, now, mut seen)
     let heard = heard_at_block(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
@@ -54,7 +60,7 @@ fn Asking.route_block_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<S
         if !among.is_empty() {
             if result != .Pass || !seen.is_empty() { yes.push(held.clone()) }
         } else {
-            let answer = if result == .Consume { "CONSUME" } else if result == .Pass { "PASS_TO_DEFAULT_BLOCK_INTERACTION" } else { "SKIP_DEFAULT_BLOCK_INTERACTION" }
+            let answer = if result == .Success { "SUCCESS" } else if result == .Consume { "CONSUME" } else if result == .Pass { "PASS_TO_DEFAULT_BLOCK_INTERACTION" } else { "SKIP_DEFAULT_BLOCK_INTERACTION" }
             seen.insert("answer", answer.clone())
             asked_say(seen, mut out)
         }
