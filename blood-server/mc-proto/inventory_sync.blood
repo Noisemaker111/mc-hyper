@@ -226,6 +226,9 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, bo
         return
     }
     let prev_carried = conn.carried
+    let grid: Vec<ItemStack> = conn.craft_grid.clone()
+    let recipe: Option<(str, ItemStack)> = if pkt.slot == 0i16 { grid_recipe(grid.view_of(), if pkt.window_id == 0u8 { 2u64 } else { 3u64 }, books.recipes) } else { .None }
+    let had: i32 = if recipe is .Some((_, made)) { held_of(made, conn.hotbar.view_of(), 0u64, prev_carried) } else { 0 }
     let new_carried = apply_container_click(
         mut conn.hotbar,
         mut conn.craft_grid,
@@ -237,5 +240,6 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, bo
         books.recipes,
     )
     conn.carried = new_carried
+    if recipe is .Some((name, made)) { crafted_by(mut conn, name, made, held_of(made, conn.hotbar.view_of(), 0u64, new_carried) - had, grid, books.recipes) }
     sync_container_window(mut conn, pkt.window_id, false, books)
 }

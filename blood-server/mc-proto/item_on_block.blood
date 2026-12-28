@@ -16,18 +16,42 @@ priv const SET_NOW: u32 = 11u32
 fn click_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), state: u32, sequence: i32, lifts: bool, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let side: u64 = if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() }
     if slots[actor_idx].conn.game_mode != 3 {
+        let held: ItemStack = held_stack(slots[actor_idx].conn)
         if give_to_block(mut slots, actor_idx, pos, side, cursor, state, mut host) is .Some(stops) {
-            if stops { acknowledge(mut slots[actor_idx].conn, sequence) }
+            if stops {
+                acknowledge(mut slots[actor_idx].conn, sequence)
+                if spends_item(state) { used(mut slots[actor_idx].conn, held) }
+                if short_name(state) == "flower_pot" { count(mut slots[actor_idx].conn, "pot_flower", 1) }
+                click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
+            }
             return stops
         }
         if !lifts { return false }
         if touch_block(mut slots, actor_idx, pos, side, cursor, state, mut host) is .Some(stops) {
-            if stops { reject_block_change(mut slots, actor_idx, pos, sequence, host) }
+            if stops {
+                reject_block_change(mut slots, actor_idx, pos, sequence, host)
+                click_counts(mut slots[actor_idx].conn, mut host, "default_block_use", pos, held)
+            }
             return stops
         }
     } else if !lifts { return false }
-    use_lectern(mut slots, actor_idx, pos, state, sequence, mut host) || open_block_menu(mut slots, actor_idx, pos, state, sequence, mut host)
+    let held: ItemStack = held_stack(slots[actor_idx].conn)
+    let used_it: bool = use_lectern(mut slots, actor_idx, pos, state, sequence, mut host) || open_block_menu(mut slots, actor_idx, pos, state, sequence, mut host)
         || try_use_block(mut slots, actor_idx, pos, state, sequence, mut host) || use_block(mut slots, actor_idx, pos, state, sequence, mut host)
+    if used_it && slots[actor_idx].conn.game_mode != 3 { click_counts(mut slots[actor_idx].conn, mut host, "default_block_use", pos, held) }
+    used_it
+}
+
+/// The blocks that count the item they take as used. A cauldron counts for itself.
+///
+/// @derived net/minecraft/world/level/block/ComposterBlock.useItemOn
+/// @derived net/minecraft/world/level/block/BeehiveBlock.useItemOn
+priv fn spends_item(state: u32) -> bool {
+    match short_name(state) {
+        "beehive" | "bee_nest" | "cake" | "pumpkin" | "tnt" => true,
+        "composter" => number_prop(state, "level") < 7,
+        _ => false,
+    }
 }
 
 /// Sets a block of dimension `dim` with all that follows.
@@ -299,10 +323,15 @@ priv fn use_cauldron(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
                 slots[actor_idx].conn.hotbar[at].data.dye = 0
                 sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
                 change_in(mut host, dim, pos, lowered(state), 3u32)
+                count(mut slots[actor_idx].conn, "clean_armor", 1)
                 return true
             } else { return false }
             (lowered(state), washed, "")
         },
+    }
+    if sound == "" { count(mut slots[actor_idx].conn, if item.ends_with("_banner") { "clean_banner" } else { "clean_shulker_box" }, 1) } else {
+        count(mut slots[actor_idx].conn, if item.ends_with("_bucket") { "fill_cauldron" } else { "use_cauldron" }, 1)
+        used(mut slots[actor_idx].conn, held)
     }
     turn_held(mut slots[actor_idx].conn, made, host)
     change_in(mut host, dim, pos, next, 3u32)
@@ -393,6 +422,7 @@ priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.B
             host.swap_dim(dim)
             block_sound(mut host, pos, sound_id("block.bell.use"), 2.0f32, 1.0f32, 0)
             host.swap_dim(dim)
+            count(mut slots[actor_idx].conn, "bell_ring", 1)
             .Some(true)
         },
         "respawn_anchor" => {
@@ -501,6 +531,15 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
         host.swap_dim(dim)
         let lit: bool = set_fire(mut host, pos, side, state, item == "fire_charge", who)
         host.swap_dim(dim)
+        if lit {
+            let flame: mc_world.BlockPos = step(pos, side)
+            if item == "flint_and_steel" && short_name(block_at(host, dim, flame)).ends_with("fire") && short_name(state) != "campfire" && short_name(state) != "soul_campfire" {
+                let put = block_feat(mut host, "placed_block", dim, flame, block_at(host, dim, flame), held)
+                did(mut slots[actor_idx].conn, move put)
+            }
+            used(mut slots[actor_idx].conn, held)
+            click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
+        }
         if lit { if item == "fire_charge" { spend_held(mut slots[actor_idx].conn, host.books) } else { wear_click(mut slots[actor_idx].conn, host) } }
         return true
     }
@@ -512,6 +551,8 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
         if fed is .None { return false }
         acknowledge(mut slots[actor_idx].conn, sequence)
         spend_held(mut slots[actor_idx].conn, host.books)
+        used(mut slots[actor_idx].conn, held)
+        click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
         return true
     }
     if is_water_bottle(held) {
@@ -524,6 +565,8 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
         for _ in 0i32..10i32 { let _ = next_double(mut host.dice) }
         sound_in(mut host, dim, pos, "item.bottle.empty", 1.0f32, 0)
         change_in(mut host, dim, pos, block_named("mud"), 3u32)
+        used(mut slots[actor_idx].conn, held)
+        click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
         return true
     }
     let axe: bool = item.ends_with("_axe")
@@ -540,6 +583,8 @@ fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
     let .Some(did) = worked else { return false }
     acknowledge(mut slots[actor_idx].conn, sequence)
     if did.drops != "" { pop_from_face(mut host, dim, pos, side, stack_named(did.drops, 1)) }
+    used(mut slots[actor_idx].conn, held)
+    click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
     if item == "honeycomb" { spend_held(mut slots[actor_idx].conn, host.books) } else { wear_click(mut slots[actor_idx].conn, host) }
     true
 }

@@ -1078,6 +1078,8 @@ pub struct DiskBlockEntity {
     pub burn_time: i16
     pub cook_time: i16
     pub cook_time_total: i16
+    /// What a furnace has cooked since it was last emptied: recipes and how often.
+    pub cooked: Vec<(str, i32)> = []
     pub transfer_cooldown: i32
     pub loot_table: str
     pub loot_table_seed: i64
@@ -1290,6 +1292,10 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             compound_short_or(bc, "CookTimeTotal", 200i16)
         }
 
+        let cooked: Vec<(str, i32)> = []
+        if bc.find_index("RecipesUsed") is .Some(at) && bc.entries[at].tag is .Compound { compound: list } {
+            for e in list.entries.view_of() { if e.tag is .Int { v } { cooked.push((e.name.clone(), v)) } }
+        }
         let front_lines: Vec<str> = Vec.with_capacity<str>(4u64)
         if bc.find_index("front_text") is .Some(ft_idx) {
             if bc.entries[ft_idx].tag is .Compound { compound: ft } {
@@ -1324,6 +1330,7 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             burn_time,
             cook_time,
             cook_time_total: cook_total,
+            cooked: move cooked,
             transfer_cooldown,
             loot_table: move loot_table,
             loot_table_seed,
@@ -1400,6 +1407,9 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
             c.push("BurnTime", anvil.NbtTag.Short { v: be.burn_time })
             c.push("CookTime", anvil.NbtTag.Short { v: be.cook_time })
             c.push("CookTimeTotal", anvil.NbtTag.Short { v: be.cook_time_total })
+            let cooked = anvil.NbtCompound.new()
+            for (name, times) in be.cooked.view_of() { cooked.push(name.clone(), anvil.NbtTag.Int { v: times }) }
+            c.push("RecipesUsed", anvil.NbtTag.Compound { compound: move cooked })
         } else if be.id == "minecraft:brewing_stand" {
             c.push("BrewTime", anvil.NbtTag.Short { v: be.cook_time })
             c.push("Fuel", anvil.NbtTag.Byte { v: be.burn_time.to_i8() })

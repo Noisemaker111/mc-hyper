@@ -1,0 +1,79 @@
+/// The statistics as they are counted, kept in a file, told to a client and followed by the scoreboard.
+namespace mc_proto
+
+test "a move counts by what the player was in and how they went" {
+    let slot = empty_session_slot()
+    slot.conn.on_ground = true
+    count_move(mut slot.conn, false, 0.3, 0.0, 0.4)
+    slot.conn.sprinting = true
+    count_move(mut slot.conn, false, 0.3, 0.0, 0.4)
+    slot.conn.surroundings = Surroundings { eyes_under: true, in_water: true }
+    count_move(mut slot.conn, false, 0.0, 1.0, 0.0)
+    slot.conn.surroundings = Surroundings {}
+    count_move(mut slot.conn, true, 0.0, 0.25, 0.0)
+    slot.conn.on_ground = false
+    // A quarter of a block in the air is not flight.
+    count_move(mut slot.conn, false, 0.25, 0.0, 0.0)
+    count_move(mut slot.conn, false, 0.26, 0.0, 0.0)
+    let want: [(str, i32); 5] = [("walk_one_cm", 50), ("sprint_one_cm", 50), ("walk_under_water_one_cm", 100), ("climb_one_cm", 25), ("fly_one_cm", 26)]
+    for (what, n) in want { assert slot.conn.tallies.counts.lookup("minecraft:custom minecraft:$what") == .Some(n) }
+    assert slot.conn.tallies.counts.len() == 5u64
+}
+
+test "the file of a player's statistics is read back as it was written" {
+    let slot = empty_session_slot()
+    count(mut slot.conn, "jump", 3)
+    count_of(mut slot.conn, "mined", "minecraft:stone", 7)
+    count_of(mut slot.conn, "killed", "minecraft:zombie", 1)
+    count_anew(mut slot.conn, "time_since_rest")
+    let text: str = slot.conn.tallies.written()
+    let again = Tallies {}
+    assert again.read(std.bytes.of_str(text).view_of())
+    assert again.counts.len() == 4u64 && again.changed.len() == 4u64
+    assert again.counts.lookup("minecraft:mined minecraft:stone") == .Some(7)
+    assert again.counts.lookup("minecraft:custom minecraft:time_since_rest") == .Some(0)
+    assert again.written() == text
+    assert !Tallies.read(mut again, std.bytes.of_str("{").view_of())
+}
+
+test "each kind of statistic has the numbers a client knows it by" {
+    let books = BookStore {}
+    assert stat_number("minecraft:custom minecraft:leave_game", books) == .Some((8, 0))
+    assert stat_number("minecraft:custom minecraft:interact_with_smithing_table", books) == .Some((8, 74))
+    assert stat_number("minecraft:mined minecraft:stone", books) == .Some((0, 1))
+    assert stat_number("minecraft:killed_by minecraft:player", books) == .Some((7, ENTITY_TYPE_PLAYER))
+    assert stat_number("minecraft:used minecraft:stone", books) == .Some((2, 1))
+    assert stat_number("minecraft:custom minecraft:nothing", books).is_none()
+}
+
+test "taking planks from the grid counts them, names their recipe and teaches it" {
+    let books = BookStore {}
+    books.recipes = RecipeBook.stock()
+    let slot = empty_session_slot()
+    for i in 0u64..slot.conn.hotbar.len() { slot.conn.hotbar[i] = ItemStack.empty() }
+    slot.conn.craft_grid[0] = ItemStack { item_id: item_id_1211("oak_log") ?? 0, count: 2 }
+    apply_conn_container_click(mut slot.conn, ClickContainerPacket { window_id: 0u8, state_id: 0, slot: 0i16, button: 0i8, mode: 1 }, books)
+    name_items(mut slot.conn, books)
+    assert slot.conn.tallies.counts.lookup("minecraft:crafted minecraft:oak_planks") == .Some(8)
+    assert slot.conn.unlocked.known.contains("minecraft:oak_planks")
+    let told: bool = for f in slot.conn.feats.view_of() { if f.trigger == "recipe_crafted" && f.about == "minecraft:oak_planks" && f.items.len() == 1u64 { break true } } else { false }
+    assert told
+}
+
+test "every coded recipe the grid names is one of the game's" {
+    let book = RecipeBook.stock()
+    for name in ["repair_item", "tipped_arrow", "decorated_pot", "armor_dye", "firework_rocket", "firework_star", "firework_star_fade", "banner_duplicate", "shield_decoration", "map_cloning", "book_cloning", "shulker_box_coloring", "suspicious_stew"] {
+        assert book.special.contains("minecraft:$name")
+    }
+    assert book.cook_experience("minecraft:iron_ingot_from_smelting_iron_ore") == 0.7f32
+}
+
+test "a totem gives itself for its holder once, and never against the void" {
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    for i in 0u64..slots[0].conn.hotbar.len() { slots[0].conn.hotbar[i] = ItemStack.empty() }
+    slots[0].conn.offhand = ItemStack { item_id: item_id_1211("totem_of_undying") ?? 0, count: 1 }
+    assert !saved_by_totem(mut slots, 0u64, DAMAGE_TYPE_OUT_OF_WORLD)
+    assert saved_by_totem(mut slots, 0u64, DAMAGE_TYPE_FALL)
+    assert slots[0].conn.offhand.is_empty() && slots[0].conn.effects.len() == 3u64
+    assert !saved_by_totem(mut slots, 0u64, DAMAGE_TYPE_FALL)
+}

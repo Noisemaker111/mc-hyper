@@ -110,6 +110,21 @@ pub fn is_swimming(host: WorldHost, conn: ConnState) -> bool {
     conn.sprinting && (facts_at(host, conn.dimension, conn.x, conn.y + 0.001, conn.z) & FACT_WATER) != 0u16
 }
 
+/// What is round a player's body, for how a move of theirs is counted.
+///
+/// @derived net/minecraft/world/entity/Entity.updateSwimming
+/// @derived net/minecraft/world/entity/Entity.updateFluidOnEyes
+pub fn surroundings(host: WorldHost, conn: ConnState) -> Surroundings {
+    let swims: bool = is_swimming(host, conn)
+    let eye_y: f64 = conn.y + (if swims { 0.4 } else if conn.sneaking { 1.27 } else { 1.62 })
+    Surroundings { swims, eyes_under: eyes_in_water(host, conn, eye_y), in_water: (inside(host, conn) & FACT_WATER) != 0u16 }
+}
+
+/// Whether a player's feet are in something to climb.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.onClimbable
+pub fn on_climbable(host: WorldHost, conn: ConnState) -> bool { conn.game_mode != 3 && (facts_at(host, conn.dimension, conn.x, conn.y, conn.z) & FACT_CLIMBABLE) != 0u16 }
+
 /// Three blocks fall free, one more for each level of jump boost; hay, honey and beds soften it, and
 /// slime takes it all from a player who is not sneaking.
 ///
@@ -239,6 +254,7 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
             slots[si].conn.fall_distance = 0.0f32
             if (body & FACT_WATER) != 0u16 { slots[si].conn.gliding = false }
         } else if landed > 0.0f32 && falls {
+            if landed >= 2.0f32 { count(mut slots[si].conn, "fall_one_cm", (landed.to_f64() * 100.0 + 0.5).floor().to_i64().to_i32()) }
             let lost: i32 = fall_damage(slots[si].conn, landed, underfoot(host, slots[si].conn))
             if lost > 0 {
                 let how: str = if landed > 5.0f32 { "fell from a high place" } else { "hit the ground too hard" }

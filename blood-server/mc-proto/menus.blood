@@ -883,6 +883,7 @@ priv fn enchant(mut conn: ConnState, button: u8, mut host: WorldHost) {
     if item.item_id == ITEM_BOOK { conn.menu.inputs[0].item_id = ITEM_ENCHANTED_BOOK }
     set_enchants(mut conn.menu.inputs[0].data, list.view_of())
     conn.enchant_seed = java_next_int(mut r, 2147483647)
+    count(mut conn, "enchant_item", 1)
     did(mut conn, Feat { trigger: "enchanted_item", item: held_item(conn.menu.inputs[0], host.books), counts: [("levels", price.to_f64())] })
     let epos = conn.open_container_pos
     note_sound(mut host, conn.dimension, (epos.x.to_f64() + 0.5, epos.y.to_f64() + 0.5, epos.z.to_f64() + 0.5), sound_id("block.enchantment_table.use"), SOURCE_BLOCKS, (1.0f32, 1.0f32), 0)
@@ -958,6 +959,12 @@ pub fn open_block_menu(
     let parts = menu_parts(host, dim, pos, state)
     if lid_blocked(host, dim, state, block, parts.view_of()) { return true }
     if menu_block_entity(block) is .Some(kind) {
+        host.swap_dim(dim)
+        for part in parts.view_of() {
+            let .Some(at) = host.block_entities.get_index(part) else { continue }
+            if host.block_entities.entries[at].loot_table != "" { did(mut slots[actor_idx].conn, Feat { trigger: "player_generates_container_loot", about: host.block_entities.entries[at].loot_table.clone() }) }
+        }
+        host.swap_dim(dim)
         let rolled: u64 = if dim == DIM_NETHER {
             ensure_parts(mut host.nether.block_entities, parts.view_of(), kind, mut host.loot)
         } else if dim == DIM_END {
@@ -967,6 +974,8 @@ pub fn open_block_menu(
         }
         host.loot_chests_resolved += rolled
     }
+    let stat: str = block_use_stat(short_name(state))
+    if stat != "" { count(mut slots[actor_idx].conn, stat, 1) }
     let wid: u8 = next_window(mut slots[actor_idx].conn)
     slots[actor_idx].conn.open_window_id = wid
     slots[actor_idx].conn.open_container_pos = pos
@@ -1038,6 +1047,7 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     let cursor: ItemStack = slots[actor_idx].conn.carried
     let input: i32 = if cells.is_empty() || cells[0].is_empty() { 0 } else { cells[0].item_id }
     let pattern: i32 = if block != BLOCK_MENU_LOOM || cells[2].is_empty() { 0 } else { cells[2].item_id }
+    let (had, held): (Vec<ItemStack>, ItemStack) = (cells.clone(), cursor)
     let thrown: ItemStack = take_thrown(mut cells, mut cursor, pkt)
     if !thrown.is_empty() {
         // Already taken out; it goes into the world once the window is stored.
@@ -1057,6 +1067,7 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     } else {
         click(block, size, mut cells, mut cursor, pkt.slot, pkt.button, pkt.mode, host.books.recipes)
     }
+    note_taken(mut slots[actor_idx].conn, mut host, size, had.view_of(), held, cells.view_of(), cursor)
     // A different input has a different list of cuts.
     if block == BLOCK_MENU_STONECUTTER && input != (if cells[0].is_empty() { 0 } else { cells[0].item_id }) {
         slots[actor_idx].conn.menu.pick = -1
@@ -1082,6 +1093,61 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     if !thrown.is_empty() {
         let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
         throw_item(mut slots, actor_idx, thrown, hs, mut host)
+    }
+}
+
+/// What a click took out of the slots things are made in: it is counted, and a furnace gives the experience of all it cooked
+/// since it was last emptied.
+///
+/// @derived net/minecraft/world/inventory/FurnaceResultSlot.checkTakeAchievements
+/// @derived net/minecraft/world/inventory/StonecutterMenu.onTake
+/// @derived net/minecraft/world/inventory/SmithingMenu.onTake
+/// @derived net/minecraft/world/inventory/BrewingStandMenu$PotionSlot.onTake
+priv fn note_taken(mut conn: ConnState, mut host: WorldHost, size: u64, had: [ItemStack], held: ItemStack, cells: [ItemStack], cursor: ItemStack) {
+    let block: u8 = conn.menu.block
+    if block == BLOCK_MENU_BREWING_STAND {
+        for i in 0u64..3u64 {
+            if had[i].is_empty() || !cells[i].is_empty() || had[i].data.potion == 0 { continue }
+            did(mut conn, Feat { trigger: "brewed_potion", about: potion_name(had[i].data.potion) })
+        }
+        return
+    }
+    if block == BLOCK_MENU_STONECUTTER || block == BLOCK_MENU_SMITHING_TABLE {
+        let made: ItemStack = had[size - 1u64]
+        if made.is_empty() { return }
+        let recipe: str = if block == BLOCK_MENU_STONECUTTER { host.books.recipes.cut_name(had[0u64].item_id, conn.menu.pick) } else { host.books.recipes.smith_name(had[0u64].item_id, had[1u64].item_id, had[2u64].item_id) }
+        let from: Vec<ItemStack> = []
+        for i in 0u64..size - 1u64 { from.push(had[i]) }
+        crafted_by(mut conn, recipe, made, held_of(made, cells, size, cursor) - held_of(made, had, size, held), from, host.books.recipes)
+        return
+    }
+    if !is_cooker(block) || had[2u64].is_empty() { return }
+    let count: i32 = had[2u64].count - (if cells[2u64].is_empty() { 0 } else { cells[2u64].count })
+    if count <= 0 { return }
+    count_item(mut conn, "crafted", had[2u64].item_id, count)
+    let dim: u8 = conn.dimension
+    host.swap_dim(dim)
+    let cooked: Vec<(str, i32)> = if host.block_entities.get_index(conn.open_container_pos) is .Some(at) { std.mem.take(mut host.block_entities.entries[at].cooked) } else { [] }
+    host.swap_dim(dim)
+    give_cooking_experience(mut host, dim, (conn.x, conn.y, conn.z), cooked.view_of())
+    for (recipe, _) in cooked.view_of() {
+        let _ = unlock_recipes(mut conn, [recipe.clone()], host.books.recipes)
+        let items: Vec<ItemStack> = []
+        for i in 0u64..3u64 { if !had[i].is_empty() { items.push(had[i]) } }
+        did(mut conn, Feat { trigger: "recipe_crafted", about: recipe.clone(), items: move items })
+    }
+}
+
+/// The experience of everything cooked: the whole points of each recipe, and one more as often as what is left says.
+///
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.createExperience
+pub fn give_cooking_experience(mut host: WorldHost, dim: u8, at: (f64, f64, f64), cooked: [(str, i32)]) {
+    for (recipe, times) in cooked {
+        let whole: f32 = times.to_f32() * host.books.recipes.cook_experience(recipe)
+        let points: i32 = whole.to_i64().to_i32()
+        let rest: f32 = whole - points.to_f32()
+        if rest != 0.0f32 && next_double(mut host.dice) < rest.to_f64() { points += 1 }
+        award_orbs(mut host.mech, mut host.dice, mut host.mobs.next_entity_id, dim, at.0, at.1, at.2, points)
     }
 }
 
