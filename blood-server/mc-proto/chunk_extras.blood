@@ -30,6 +30,12 @@ priv const PARTS_TOLD_SINCE: i32 = 4435
 /// @derived net/minecraft/world/level/block/entity/StructureBlockEntity.saveAdditional
 priv const STRICT_SINCE: i32 = 4325
 
+/// `DataVersion` of 1.18, which put a spawner's mob under `entity`, and of 1.19, whose spawners start with none.
+///
+/// @derived net/minecraft/world/level/BaseSpawner.save
+priv const SPAWN_DATA_WRAPPED_SINCE: i32 = 2860
+priv const SPAWNS_NOTHING_SINCE: i32 = 3105
+
 /// What a block entity of this type tells clients before anybody has touched it; none for one that
 /// tells them nothing.
 ///
@@ -58,6 +64,14 @@ pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
     let .Some(tag) = untouched_tag(type_id, host.books.pack.blocks.release) else { return }
     if tile_data(dim, pos, mut host) is .Some(kept) {
         for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
+    }
+    // 1.18 to 1.18.2 gave a spawner told nothing a pig to make, and said so.
+    if type_id == 9u8 && host.begun_in >= SPAWN_DATA_WRAPPED_SINCE && host.begun_in < SPAWNS_NOTHING_SINCE && !tag.contains("SpawnData") {
+        let pig = anvil.NbtCompound.with_capacity(1u64)
+        pig.push("id", anvil.NbtTag.String { v: "minecraft:pig" })
+        let data = anvil.NbtCompound.with_capacity(1u64)
+        data.push("entity", anvil.NbtTag.Compound { compound: move pig })
+        tag.push("SpawnData", anvil.NbtTag.Compound { compound: move data })
     }
     // A trial spawner nobody set up makes up its mind on its first tick and says so.
     if type_id == 42u8 && tag.is_empty() { host.updates.spawners.push((dim, pos)) }
