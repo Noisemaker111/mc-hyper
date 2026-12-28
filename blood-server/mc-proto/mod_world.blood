@@ -1371,6 +1371,45 @@ pub fn pack_click(mut slots: Vec<SessionSlot>, idx: u64, clicked: mc_world.Block
     true
 }
 
+/// A command only a mod knows, typed where no player is (the console, RCON): the game's own console source runs it, and
+/// what it was told is the answer. None when the command is the game's own.
+///
+/// @derived net/minecraft/server/dedicated/DedicatedServer.runCommand
+pub fn pack_console_command(mut slots: Vec<SessionSlot>, line: str, mut host: WorldHost) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() || host.pack.side.levels.is_empty() || command_level(line.split(" ").view_of()[0u64]).is_some() { return .None }
+    let said = try pack_run_console(mut slots, line, mut host)
+    host.pack.let_go()
+    match said {
+        .Ok(out) => .Some(out)
+        .Err(.Stopped { why }) => {
+            host.pack.error = why.clone()
+            std.sys.Stdio.eprintln("mchyper-blood: the mods could not run /$line: $why")
+            .None
+        }
+    }
+}
+
+/// @derived net/minecraft/server/rcon/RconConsoleSource.createCommandSourceStack, net/minecraft/commands/Commands.performPrefixedCommand
+priv fn pack_run_console(mut slots: Vec<SessionSlot>, line: str, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync_blocks(mut host)?
+    let server = host.pack.vm.view_of()[0u64].state.image.server
+    host.pack.game_class("net/minecraft/class_3350")?
+    let console = host.pack.temporary("net/minecraft/class_3350", "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
+    let _cleared = pack_call(mut host, console, "method_14702", "()V", [])?
+    let source = host.pack.hold(pack_object(mut host, console, "method_14700", "()Lnet/minecraft/class_2168;", [])?)
+    let commands = pack_object(mut host, server, "method_3734", "()Lnet/minecraft/class_2170;", [])?
+    let wire = std.bytes.Bytes.with_capacity(line.len() + 4u64)
+    write_string(mut wire, line)
+    let buffer = host.pack.buffer(wire.view_of())?
+    let text = host.pack.hold(pack_object(mut host, buffer, "method_19772", "()Ljava/lang/String;", [])?)
+    let _ran = pack_call(mut host, commands, "method_44252", "(Lnet/minecraft/class_2168;Ljava/lang/String;)V", [.Ref { id: source }, .Ref { id: text }])?
+    let answer = pack_object(mut host, console, "method_14701", "()Ljava/lang/String;", [])?
+    let out: str = host.pack.vm.view_of()[0u64].text_of(answer)
+    pack_take_world(mut slots, mut host)?
+    pack_pass_packets(mut slots, mut host)?
+    out
+}
+
 /// A mod's item used on nothing. False when it is not a mod's.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItem
