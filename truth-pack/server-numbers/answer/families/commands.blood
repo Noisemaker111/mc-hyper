@@ -159,6 +159,17 @@ priv fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots
     asked_clear(mut host, mut slots)
 }
 
+/// Watch.start keeps the same second entity even if the command takes its tag away.
+priv fn asked_command_tags(conn: ConnState, host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
+    let saved = anvil.NbtCompound.new()
+    write_command_tags(mut saved, conn.command_tags.view_of())
+    if saved.get_view("Tags") is .Some(tags) { asked_flat_one("Tags", tags, mut out) }
+    if other is .Some(id) && host.mobs.find_index_by_id(id) is .Some(mi) {
+        let data = mob_tags(host, mi)
+        if data.get_view("Tags") is .Some(tags) { asked_flat_one("other.Tags", tags, mut out) }
+    }
+}
+
 fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
@@ -211,6 +222,11 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     let world = asked_command_world(host)
     let holders = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
+    let other: Option<i32> = .None
+    for i in 0u64..host.mobs.len() {
+        if read_command_tags(mob_tags(host, i)).contains("foe") { other = .Some(host.mobs.mobs.view_of().id[i]) }
+    }
+    asked_command_tags(slots[1].conn, host, other, mut before)
     let known: Set<i32> = Set.new()
     for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
     for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
@@ -232,6 +248,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         if old[i] != host.rules.values[i] { seen.insert("world.rule.${host.rules.names[i]}", host.rules.values[i].clone()) }
     }
     let now = asked_wearing(slots[1].conn, mut host.books)
+    asked_command_tags(slots[1].conn, host, other, mut now)
     asked_difference(before, now, mut seen)
     slots[0].active = true
     send_world_notes(mut slots, mut host)
