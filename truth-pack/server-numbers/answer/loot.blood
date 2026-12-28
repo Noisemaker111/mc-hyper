@@ -1,4 +1,4 @@
-/// Rolls the loot tables vanilla was asked for (`ask/AskLoot.java`) with the server's own `LootData.roll`.
+/// Rolls the loot tables vanilla was asked for (`ask/AskLoot.java`) with the server's own `LootData.roll_with`.
 namespace mc_proto
 
 /// A stack as a question names one: `diamond_pickaxe+fortune:3`.
@@ -40,7 +40,7 @@ priv fn asked_carries(d: ItemData, extras: ItemExtras) -> str {
 fn asked_stack(st: ItemStack, extras: ItemExtras) -> str { "${item_name_1211(st.item_id)}*${st.count}${asked_carries(st.data, extras)}" }
 
 /// One table rolled as the rest of the line says, its stacks in the order they fall.
-fn Asking.loot(mut a: Asking, mut data: LootData, extras: ItemExtras, table: str, mut out: std.bytes.Bytes) {
+fn Asking.loot(mut a: Asking, mut data: LootData, mut extras: ItemExtras, table: str, mut out: std.bytes.Bytes) {
     let ctx = LootContext { rng: JavaRandom.from_long(0i64) }
     let seed: i64 = 0i64
     let again = false
@@ -69,14 +69,17 @@ fn Asking.loot(mut a: Asking, mut data: LootData, extras: ItemExtras, table: str
                 ctx.attacker = value.clone()
                 ctx.by_player = value == "player"
             },
-            // What the server's own roll has no word for: whose frog, lightning, a raid's captain, a hook in open water.
+            "captain" => { ctx.captain = true },
+            "open" => { ctx.open_water = n == 1i64 },
+            "frog" => { ctx.frog = value.clone() },
+            "lightning" => { ctx.source = 24 },
             _ => {},
         }
     }
     // Its own dice begin where the world's seed, vanilla's test level's 0, puts them.
     if seed == 0i64 && !again { data.sequences = Map.new() }
     let first = true
-    for st in data.roll("minecraft:$table", seed, mut ctx).view_of() {
+    for st in data.roll_with(mut extras, "minecraft:$table", seed, mut ctx).view_of() {
         if st.is_empty() { continue }
         if !first { out.push_byte(32u8) }
         first = false
