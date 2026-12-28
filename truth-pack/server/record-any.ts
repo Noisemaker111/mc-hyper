@@ -14,7 +14,7 @@ import { discoverServerNeoforgeChannels } from "../../tools/bot/bot.ts";
 import { deserializeNfChannels, serializeNfChannels } from "../../tools/bot/neoforge.ts";
 import { harvestModsDir } from "../../tools/bot/harvest.ts";
 import { resolveMods } from "../../tools/lib/fetch.ts";
-import { both, GRACE, reliable, TICKS } from "./compare.ts";
+import { both, GRACE, reliable, TICKS, type Expected } from "./compare.ts";
 import { folder, installed, javaFor, stacks, type File, type Loader, type Stack } from "./folders.ts";
 import { CACHE, HERE, PACK, RAW, frames, lines, marks, onClockOf, onTicks, save, type Line, type WideRecorded } from "./pack.ts";
 import { Player } from "./player.ts";
@@ -252,11 +252,26 @@ function settled(all: Line[], close: string): Line[] {
   return out;
 }
 
+/** A trace with commands given on each other's heels, and the client told nothing between them, in one tick: stock ran them all before it told
+ * of any, so a lever something knocks off three milliseconds later was never seen, whichever side of a tick's edge each command was written on. */
+function together(all: Line[]): Line[] {
+  let last: Line | undefined, given = 0;
+  return all.map((l) => {
+    if (l.kind === "S") last = undefined;
+    if (l.kind !== "R") return l;
+    const near = last && l.at - given <= HEELS && Math.floor(l.at / 50) > Math.floor(last.at / 50);
+    given = l.at;
+    return (last = near ? { ...l, at: last!.at } : l);
+  });
+}
+/** How soon after one command the console gives the next when it waits for nothing but the answer. */
+const HEELS = 5;
+
 /** The replayed player's own packets and commands, its console's heights lowered by `lift`. */
 function input(all: Line[], v: ReturnType<typeof version>, lift = 0): string {
   let playing = v.protocol < 764;
   const need = new Set(["spawn_entity", "spawn_entity_living", "open_window"].map((n) => v.id("play", "toClient", n)));
-  const kept = settled(all, v.id("play", "toServer", "close_window").toString(16).padStart(2, "0")).flatMap((l) => {
+  const kept = settled(together(all), v.id("play", "toServer", "close_window").toString(16).padStart(2, "0")).flatMap((l) => {
     if (l.kind === "C") return [`${l.at} C ${l.rest}`];
     if (l.kind === "R") return [`${l.at} R ${l.rest.replace(/@(-?\d+)/g, (_, y) => String(Number(y) - lift))}`];
     if (l.kind !== "S") return [];
@@ -328,6 +343,15 @@ function steady(takes: Line[][][]): Line[][][] {
   return [best, ...takes.filter((t) => t !== best)];
 }
 
+/** The mobs whose `aiStep` asks `Mob.isSunBurnTick`, which by day and under open sky throws a die each tick (`nextFloat() * 30 < (light - 0.4) * 2`):
+ * about one in three catches fire in the half second it stands, so a few takes may show none. All of these stand under the sky by day. */
+const BURNS = /^spawned (zombie|zombie_villager|drowned|skeleton|stray|bogged|phantom)$/;
+/** The steps, allowed what the sun may do to who came in them: the flag of being on fire, the hurt, and the health it was called up with. */
+const inTheSun = (steps: Expected[]) => steps.map((step) => {
+  const burn = step.must.flatMap((m) => BURNS.exec(m[1])?.[1] ?? []), health = (k: string) => step.must.filter((m) => m[1].startsWith(`${k} data `) && m[2] === "20").map((m) => m[1]);
+  return burn.length ? { ...step, may: [...new Set([...step.may, "damage event", ...burn.flatMap((k) => [`${k} data 0`, ...health(k)])])].sort() } : step;
+});
+
 function derive(round: string) {
   const w = WIDE[round], source = w.of ?? round, v = version(w.client), plain = w.family === "clients";
   const read = (r: string) => { const kept = join(traces, r); return readdirSync(kept).filter((f) => f.endsWith("-0.trace.gz")).map((f) => f.split("-")[0]).sort()
@@ -339,7 +363,7 @@ function derive(round: string) {
   const sessions = Array.from({ length: w.sessions }, (_, s) => {
     const all = takes.map((t) => t[s]), own = steps(all, v);
     // Before 1.17 a client's world starts at 0 and Refract shows it 1.21.1's from -64 up.
-    if (!plain) return { input: input(all[0], v), steps: own };
+    if (!plain) return { input: input(all[0], v), steps: inTheSun(own) };
     const as = saidAs(all[0], home[0][s]);
     return { input: input(as.lines, v, v.protocol < 755 ? 64 : 0), steps: both(own, steps(home.map((t) => t[s]), version(HOME)), as.steps).filter((e) => as.steps.has(e.name)) };
   });
