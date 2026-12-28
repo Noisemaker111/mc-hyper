@@ -64,7 +64,7 @@ async function build(): Promise<string> {
 }
 
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
-type Result = { right: number; wrong: number; first: Wrong[] };
+type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean };
 
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
 async function judge(binary: string, family: string, out: Map<string, Result>) {
@@ -82,6 +82,7 @@ async function judge(binary: string, family: string, out: Map<string, Result>) {
     const end = line.indexOf(" ", 2), thing = line.slice(2, end < 0 ? undefined : end);
     let t = out.get(thing);
     if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
+    if (vanilla[n]) t.stirred = true;
     if (ours[n] === vanilla[n]) t.right++;
     else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
     n++;
@@ -94,6 +95,8 @@ async function main() {
   const out = new Map<string, Result>();
   const families = readdirSync(RECORDED).filter((f) => f.endsWith(".asked.gz")).map((f) => f.slice(0, -9));
   await Promise.all(families.map((f) => judge(binary, f, out)));
+  // What vanilla never did anything about proves nothing, however right we are.
+  for (const [t, r] of out) if (!r.stirred) out.delete(t);
   const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));
   for (const t of out.keys()) if (!names.has(t)) throw new Error(`${t} was asked about and is not on the list`);
   const features = Object.fromEntries([...out].map(([t, r]) => [t, r.wrong === 0]));

@@ -17,7 +17,11 @@ import net.minecraft.world.level.levelgen.structure.BoundingBox;
 final class Scene {
     /** The middle, in a chunk that ticks with nobody near, and how far a scene may reach from it. */
     static final BlockPos MID = new BlockPos(16, 200, 16);
-    static final int DOWN = 6, UP = 38;
+    static int DOWN = 6, UP = 38;
+    /** Whether light is waited for; only where something reads it. */
+    static boolean lights = true;
+    /** Looks over fewer layers, for a family whose scenes are flat. */
+    static void flat(int down, int up) { DOWN = down; UP = up; LOW = MID.getY() - down; HIGH = MID.getY() + up; was = new BlockState[(HIGH - LOW + 1) * 1024]; }
     static final int QUIET = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
 
     static final ServerLevel level = Vanilla.level;
@@ -57,10 +61,17 @@ final class Scene {
         cells.forEach((p, s) -> { if (level.getBlockState(p) != s) level.setBlock(p, s, QUIET); });
         laid.putAll(cells);
         was = stands();
-        settle();
+        if (lights) settle();
+        forget(); // what laying it out woke
         untouched();
-        asked.write(text.toString()); asked.write('\n');
+        told = false;
     }
+    private static String last = "";
+    private boolean told;
+    /** Writes the scene down, once, before the first question about it. */
+    void tell() throws IOException { if (!told && !text.toString().equals(last)) { last = text.toString(); asked.write(last); asked.write('\n'); } told = true; }
+    /** How to lay a scene that something is still to be put in. */
+    interface Laid { Scene scene(); }
 
     static void clear() throws Exception {
         for (BlockPos p : List.copyOf(laid.keySet())) level.setBlock(p, Blocks.AIR.defaultBlockState(), QUIET);
@@ -72,7 +83,7 @@ final class Scene {
     static void forget() {
         var all = new BoundingBox(-64, -64, -64, 64, 319, 64);
         level.getBlockTicks().clearArea(all); level.getFluidTicks().clearArea(all);
-        for (Entity e : List.copyOf((Collection<Entity>) net.minecraft.Util.make(new ArrayList<Entity>(), l -> level.getAllEntities().forEach(l::add)))) e.discard();
+        if (level.getAllEntities().iterator().hasNext()) for (Entity e : List.copyOf((Collection<Entity>) net.minecraft.Util.make(new ArrayList<Entity>(), l -> level.getAllEntities().forEach(l::add)))) e.discard();
     }
     /** Waits until light has reached where it goes. */
     static void settle() throws Exception {
@@ -82,7 +93,7 @@ final class Scene {
     }
 
     /** The box as it was laid, a chunk section's worth at a time, so that thousands of rolls can be looked over. */
-    private static final int LOW = MID.getY() - DOWN, HIGH = MID.getY() + UP;
+    private static int LOW = MID.getY() - DOWN, HIGH = MID.getY() + UP;
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
     private static BlockState[] was = new BlockState[(HIGH - LOW + 1) * 1024];
     private static BlockState[] stands() {
@@ -107,6 +118,19 @@ final class Scene {
             out.append((i & 31) - MID.getX()).append(',').append((i >> 10) + LOW - MID.getY()).append(',').append((i >> 5 & 31) - MID.getZ()).append(',').append(id(now[i]));
         }
         return out == null ? "" : out.toString();
+    }
+    /** The ticks waited for, as `~x,y,z,b or f,ticks from now,priority`, in the order of the text. */
+    static String waits() {
+        var out = new TreeSet<String>();
+        for (int c = 0; c < 4; c++) {
+            var chunk = level.getChunk(c & 1, c >> 1);
+            for (int fluid = 0; fluid < 2; fluid++) {
+                var of = (net.minecraft.world.ticks.LevelChunkTicks<?>) (fluid == 1 ? chunk.getFluidTicks() : chunk.getBlockTicks());
+                String kind = fluid == 1 ? "f" : "b";
+                of.getAll().forEach(t -> out.add("~" + (t.pos().getX() - MID.getX()) + "," + (t.pos().getY() - MID.getY()) + "," + (t.pos().getZ() - MID.getZ()) + "," + kind + "," + (t.triggerTick() - level.getGameTime()) + "," + t.priority().getValue()));
+            }
+        }
+        return String.join(" ", out);
     }
     /** Whether any block changed since the scene was last as it was laid: a chunk something was put in wants saving. */
     private static boolean touched() { for (int c = 0; c < 4; c++) if (level.getChunk(c & 1, c >> 1).isUnsaved()) return true; return false; }

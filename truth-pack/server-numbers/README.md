@@ -22,7 +22,9 @@ The total is the list, not what has been asked: `recorded/list.tsv.gz` holds the
 |---|---|---|
 | `random-ticks` | Which blocks stand otherwise after one random tick | Every block that takes them, a dozen of its states, on each ground it can stand on, dry and wet, open and covered, dark and lit, alone and among its own, hanging, under water |
 
-A scene (`S` in an `.asked` file) is blocks laid in open air 260 blocks over a flat world; the questions (`Q`) after it are about its middle block. Where vanilla rolls a die both sides' dice are set to the same seed, and ours has to draw the same rolls in the same order: `java.util.Random` as vanilla has it, not dice of our own. A rare outcome is looked for, up to 600 seeds, so that growth and decay are among the answers and not only "nothing happened". The recorder names every thing for which nothing ever came, because an answer nobody can get wrong proves nothing: those are asked better or not at all.
+| `block-updates` | Whether a block can stay, what shape it takes, and what it does when it hears of a neighbour, has just been put there, or has its tick come: the blocks that change and the ticks then waited for | Every block with such a method, up to 6 states, on up to 3 supports and in the open air, with 7 different blocks on each of its 6 sides |
+
+A scene (`S` in an `.asked` file) is blocks laid in open air 260 blocks over a flat world; the questions (`Q`) after it are about its middle block. Where vanilla rolls a die both sides' dice are set to the same seed, and ours has to draw the same rolls in the same order: `java.util.Random` as vanilla has it, not dice of our own. A rare outcome is looked for, up to 600 seeds, so that growth and decay are among the answers and not only "nothing happened". The recorder names every thing for which nothing ever came, because an answer nobody can get wrong proves nothing: the scorer does not count those, whatever we answer.
 
 Not in it yet: what falls to the ground, what is heard and seen, and every kind the score's table does not name.
 
