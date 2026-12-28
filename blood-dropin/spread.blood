@@ -10,6 +10,8 @@ const HOLDS: i32 = 4
 const HOLDS_OWN: i32 = 8
 const WATER_SOURCE: i32 = 16
 const IS_WATER: i32 = 32
+/// Water over it may flow another way: only the game can say.
+const TURNS_WATER: i32 = 64
 
 // What a cell is to the search.
 const FLOWS: u8 = 1
@@ -43,6 +45,7 @@ priv fn water_cell(maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> 
     if c & EMPTY_SHAPE == 0 || c & HOLDS_OWN != 0 { return ASKS }
     if c & HOLDS == 0 { return 0 }
     let b = water_code(maps, at, w, x, y - 1, z)
+    if b & TURNS_WATER != 0 { return ASKS }
     if b & WHOLE_SHAPE != 0 { return FLOWS }
     if b & EMPTY_SHAPE == 0 { return ASKS }
     if b & IS_WATER != 0 { return FLOWS | DOWN }
@@ -56,7 +59,7 @@ priv fn water_cell(maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> 
 /// @derived net/minecraft/world/level/material/FlowingFluid.getSlopeDistance
 /// @derived net/minecraft/world/level/material/WaterFluid.getSlopeFindDistance
 pub fn water_slopes(maps: [u64], at: [i32], w: [i32], x: i32, y: i32, z: i32) -> i64 {
-    if water_code(maps, at, w, x, y, z) & EMPTY_SHAPE == 0 { return 1 }
+    if water_code(maps, at, w, x, y, z) & EMPTY_SHAPE == 0 || water_code(maps, at, w, x, y - 1, z) & TURNS_WATER != 0 { return 1 }
     let step: [i32; 4] = [-11, 1, 11, -1] // in an 11 x 11 square around it
     let cells: [u8; 121] = [UNREAD; 121]
     let edge: [i32; 48] = [0i32; 48]
