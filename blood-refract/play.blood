@@ -560,7 +560,15 @@ priv fn play_down(t: Tables, mut s: Session, body: [u8]) fails { Bad } {
         let out = std.bytes.Bytes.with_capacity(body.len() + 2)
         put_var(mut out, t.client.packets[at].id)
         out.push_bytes(body[r.id_len..body.len()])
-        s.send_down(out.view_of())
+        if name == "entity_destroy" && s.removal_ticks > 0 {
+            let ahead = std.mem.replace(mut s.to_client, std.bytes.Bytes.new())
+            s.send_down(out.view_of())
+            let frame = std.mem.replace(mut s.to_client, ahead)
+            // No block's place: nothing done to a block takes it back.
+            s.late.push((s.removal_ticks, std.bytes.Bytes.into_vec(move frame), [0, -100000, 0]))
+        } else {
+            s.send_down(out.view_of())
+        }
         s.forwarded += 1
         if name == "position" { offer_pack(t, mut s) }
         return
