@@ -176,7 +176,7 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
         if (p == Around.PATH && name.equals(NODES)) {
             MethodNode m = Hooks.method(c, "checkNeighbourBlocks", BESIDE);
             c.methods.add(copy(m, "mchyper$neighbours"));
-            open(Hooks.method(c, "getPathTypeFromState", "(L" + W + "level/BlockGetter;" + POS + ")" + TYPE));
+            Hooks.door(c, Hooks.method(c, "getPathTypeFromState", "(L" + W + "level/BlockGetter;" + POS + ")" + TYPE));
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
             args(l, m);
@@ -278,7 +278,6 @@ public final class AroundPatch extends FamilyPatch implements Opcodes {
         throw new Exception("the test of the blocks is not the code it was ported from");
     }
 
-    private static void open(MethodNode m) { m.access = m.access & ~(ACC_PRIVATE | ACC_PROTECTED) | ACC_PUBLIC; }
 
     static MethodNode copy(MethodNode m, String name) {
         MethodNode own = new MethodNode(ACC_PUBLIC | (m.access & ACC_STATIC) | ACC_SYNTHETIC, name, m.desc, null, null);
