@@ -52,12 +52,12 @@ pub fn take_thrown(mut cells: Vec<ItemStack>, mut cursor: ItemStack, pkt: ClickC
 /// One click in window 0 or a crafting table's window.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
-pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let outside: bool = pkt.slot == 0i16 - 999i16 && pkt.mode == 0
     let dragged: bool = pkt.mode == 5
     let keyed: bool = pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 && pkt.slot > 0i16 && !(pkt.window_id == 0u8 && (pkt.slot >= 5i16 && pkt.slot <= 8i16 || pkt.slot == 45i16))
     if !outside && !dragged && !keyed && pkt.mode != 4 && pkt.mode != 6 {
-        apply_conn_container_click(mut slots[actor_idx].conn, pkt, host.books)
+        apply_conn_container_click(mut slots[actor_idx].conn, pkt, mut host)
         return
     }
     // The window's slots as the client numbers them; the result slot is never one to move.
@@ -86,6 +86,7 @@ pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCo
     for i in 0u64..HOTBAR_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[size + PLAYER_INV_SLOTS - HOTBAR_SLOTS + i] }
     if pkt.window_id == 0u8 { slots[actor_idx].conn.offhand = cells[size + PLAYER_INV_SLOTS] }
     slots[actor_idx].conn.carried = cursor
+    ask_table_craft(mut slots[actor_idx].conn, pkt.window_id, mut host)
     sync_container_window(mut slots[actor_idx].conn, pkt.window_id, false, host.books)
     if !thrown.is_empty() {
         let from: u64 = if pkt.slot >= 36i16 && pkt.slot <= 44i16 { pkt.slot.to_u64() - 36u64 } else { slots[actor_idx].conn.held_slot.to_u64() }
