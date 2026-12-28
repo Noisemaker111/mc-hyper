@@ -489,8 +489,16 @@ priv const HEALTH_CAPPED_SINCE: i32 = 3837
 ///
 /// @derived net/minecraft/server/commands/SummonCommand.createEntity
 pub fn dress_summoned(mut host: WorldHost, eid: i32, kind: str, command: str) {
-    let at: u64 = command.find("{") catch { NotFound => return }
+    let at: u64 = command.find("{") catch { NotFound => {
+        if host.begun_in < OWN_STARTS_SINCE && host.mobs.find_index_by_id(eid) is .Some(mi) {
+            set_mob_tag(mut host, mi, "Fire", .Short { v: 0i16 })
+        }
+        return
+    } }
     let .Some(tags) = read_snbt(command[at..command.len()].clone()) else { return }
+    // Entity.load reads a missing short as zero. Conversion only constructs
+    // a new entity and never goes through this load.
+    if host.begun_in < OWN_STARTS_SINCE && !tags.contains("Fire") { tags.push("Fire", .Short { v: 0i16 }) }
     tags.set("id", anvil.NbtTag.String { v: "minecraft:$kind" })
     if !tags.contains("UUID") {
         let own: Vec<i32> = [0x4D43_4859, 0x4000_1211, eid, eid ^ 0x5A5A_1357]
