@@ -15,6 +15,24 @@ priv const LOCKED_KINDS: str = " furnace chest trapped_chest dispenser dropper b
 
 priv const NAMED_KINDS: str = " enchanting_table banner "
 
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.loadWithComponents
+/// @derived net/minecraft/world/level/block/entity/BaseContainerBlockEntity.loadAdditional
+fn holder_metadata(id: str, fields: [anvil.NbtEntry]) -> anvil.NbtCompound {
+    let kind = id.replace("minecraft:", "")
+    let locks = LOCKED_KINDS.contains(" $kind ")
+    let own = anvil.NbtCompound.new()
+    for e in fields {
+        if e.name == "components" && e.tag is .Compound { compound } && !compound.is_empty() {
+            own.set(e.name.clone(), e.tag.clone())
+        } else if e.tag is .String { v } && !v.is_empty() {
+            if e.name == "Lock" && locks || e.name == "CustomName" && (locks || NAMED_KINDS.contains(" $kind ")) && component_tag(v).is_some() {
+                own.set(e.name.clone(), e.tag.clone())
+            }
+        }
+    }
+    move own
+}
+
 /// Gives the block just put down at `pos` the block entity data and the name its item had. Whether the
 /// data was taken.
 ///
@@ -55,18 +73,12 @@ priv fn block_data_in_dim(mut host: WorldHost, pos: mc_world.BlockPos, held: Ite
     }
     if given.is_empty() { return taken }
     if block_entity_kind_for_state(state) is .Some(modelled) {
-        let at: u64 = host.block_entities.ensure_at(pos, modelled)
+        let _ = host.block_entities.ensure_at(pos, modelled)
         let raw: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
         let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return false }
         let whole: anvil.NbtCompound = root.value.clone()
         for e in given.entries.view_of() { whole.set(e.name.clone(), e.tag.clone()) }
-        if host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move whole)).view_of(), mut host.books) && host.block_entities.get_index(pos) is .Some(put) {
-            let own = anvil.NbtCompound.with_capacity(2u64)
-            for key in ["CustomName", "Lock"] { if given.find_index(key) is .Some(g) { own.push(key.clone(), given.entries[g].tag.clone()) } }
-            host.block_entities.entries[put].named = move own
-        } else {
-            let _ = at
-        }
+        if !host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move whole)).view_of(), mut host.books) { return false }
     } else {
         given.push("id", anvil.NbtTag.String { v: "minecraft:$kind" })
         given.push("x", anvil.NbtTag.Int { v: pos.x })
