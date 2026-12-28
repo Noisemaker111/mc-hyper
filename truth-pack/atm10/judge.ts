@@ -35,6 +35,20 @@ export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, s
     if (got && answers.every((a, i) => a === null || fits(a, got[i] ?? ""))) right.add(thing);
     else wrong.push(thing);
   }
+  // A mod that makes recipes as the server starts numbers them in an order stock does not keep from one boot to the
+  // next (Sawmill walks a map keyed by objects): names that differ only in their last number are one set, and ours is right
+  // where it gives one of the set's answers that no other name of ours has taken.
+  const series = (thing: string) => /^recipe\/.*_\d+$/.test(thing) ? thing.replace(/\d+$/, "") : undefined;
+  const spare = new Map<string, Map<string, number>>();
+  for (const thing of wrong) {
+    const of = series(thing);
+    if (of) { const held = spare.get(of) ?? new Map<string, number>(); spare.set(of, held); const a = JSON.stringify(stock.get(thing)); held.set(a, (held.get(a) ?? 0) + 1); }
+  }
+  for (let i = wrong.length - 1; i >= 0; i--) {
+    const thing = wrong[i]!, held = spare.get(series(thing) ?? ""), a = JSON.stringify(ours.get(thing)), left = held?.get(a) ?? 0;
+    if (!left) continue;
+    held!.set(a, left - 1), right.add(thing), wrong.splice(i, 1);
+  }
   // A kind of block entity is judged by the blocks that have it.
   const having = new Map<string, string[]>();
   for (const t of list) if (t.kind === "block" && t.more[0]) having.set(t.more[0], [...(having.get(t.more[0]) ?? []), `block/${t.name}`]);

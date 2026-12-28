@@ -17,6 +17,8 @@ The same commands go to both servers over RCON (`questions.ts`): no window, no p
 
 A recipe no block of the game takes (every mod's own type, stonecutting, smithing, a grid that cannot be laid) is asked with `/mhask recipe <id>` (`ask/Asker.java`, beside the mods on both servers): what the mods' own code holds, assembles and writes of it. It says nothing of the machine that uses it.
 
+Recipes a mod makes as the server starts and numbers (`..._0`, `..._1`) are compared as a set: stock gives the numbers to different recipes from one boot to the next.
+
 A machine (a block that ticks) is filled with power, water, lava and common items through the ports every mod shares (`/mhask feed`), run exactly 60 ticks (`/tick step`), and read back (`/mhask holds`, `data get block`).
 
 A command that takes arguments is typed with the first thing the command itself suggests for each, else the first example of its kind (`/mhask try`).
