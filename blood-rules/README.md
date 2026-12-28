@@ -12,7 +12,7 @@
 * `hand_change` applies immediate clicks to doors, gates, trapdoors, buttons, repeaters and comparators. The server also handles sound, later ticks and inventory changes.
 * `shape_boxes` returns a range of collision or outline boxes in world coordinates. Read each with `at_box` or use `push_boxes` to collect them. The server supplies its own shapes for modded blocks.
 * `Placing.java`, `Boxes.java`, `Updates.java`, `Light.java` and `use.cjs` in `blood-server/oracle` produce the corresponding shared tables.
-* The existing generators in `blood-server/oracle` write `shapes_1211.blood` and `support_1211.blood` here. Keep game jars outside the repository.
+* The existing generators in `blood-server/oracle` write `shapes_1211.blood` and `support_1211.blood` here. `Digging.java` writes `digging_1211.blood`: each state's hardness and how fast and well each tool digs it. Keep game jars outside the repository.
 
 ## Inventory
 
