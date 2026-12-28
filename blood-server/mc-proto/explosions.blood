@@ -164,7 +164,7 @@ priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
         let cart = host.mech.minecarts[i]
         if felt(host, b, cart.x, cart.y, cart.z, 0.98, 0.7) is .Some((damage, _, _, _)) && damage > 4.0f32 {
             // 1.8 tells how hard the cart was hit before it tells that it is gone.
-            if host.begun_in < VERSIONED_SINCE { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(cart.entity_id, damage * 10.0f32).view_of()) }
+            if host.begun_in < VERSIONED_SINCE { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(cart.entity_id, -1, damage * 10.0f32).view_of()) }
             let _gone = try host.mech.minecarts.remove(i)
             broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, encode_remove_entity(cart.entity_id).view_of())
             // The item lies there at once: a blast this one set off takes it again.
@@ -192,25 +192,6 @@ priv fn blast_items(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
             i += 1u64
         }
     }
-}
-
-/// The rocking of a cart that was hit: how long, which way and how hard.
-///
-/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
-priv fn cart_hit_data(id: i32, damage: f32) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(24u64)
-    write_varint(mut out, id)
-    out.push_byte(8u8)
-    write_varint(mut out, 1)
-    write_varint(mut out, 10)
-    out.push_byte(9u8)
-    write_varint(mut out, 1)
-    write_varint(mut out, -1)
-    out.push_byte(10u8)
-    write_varint(mut out, 3)
-    write_f32_be(mut out, damage)
-    out.push_byte(0xffu8)
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Damages and shoves mobs and players, and tells each player what blew up.

@@ -1,0 +1,258 @@
+/// Blows to what is not alive: boats and minecarts rock and fall apart, frames, paintings and knots come off, a crystal and a cart
+/// of TNT go off.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+namespace mc_proto
+
+/// Damage a boat or a minecart takes before it falls apart, each blow counting tenfold.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+priv const VEHICLE_HOLDS: f32 = 40.0f32
+
+/// @derived net/minecraft/world/entity/vehicle/MinecartTNT.primeFuse
+priv const EVENT_FUSE_LIT: u8 = 10u8
+
+/// @derived net/minecraft/sounds/SoundSource.BLOCKS
+priv const HEARD_AS_BLOCKS: i32 = 4
+
+/// What the thing in slot `mi` is as an item: nothing for what leaves none.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.getDropItem
+priv fn thing_as_item(kind: str, tags: anvil.NbtCompound) -> ItemStack {
+    let wood: str = if tags.contains("Type") { pd_str(tags, "Type") } else { "oak" }
+    let craft: str = if wood == "bamboo" { "raft" } else { "boat" }
+    let own: str = match kind {
+        "spawner_minecart" | "command_block_minecart" => "minecart",
+        "boat" => "${wood}_$craft",
+        "chest_boat" => "${wood}_chest_$craft",
+        // Since 1.21.2 each wood's boat is a kind of its own.
+        _ => kind.clone(),
+    }
+    let .Some(id) = parse_item_name_1211(own) else { return ItemStack.empty() }
+    ItemStack { item_id: id, count: 1 }
+}
+
+/// How many places there are to put things in it.
+///
+/// @derived net/minecraft/world/entity/vehicle/ContainerEntity.getItemStacks
+priv fn places_in(kind: str) -> u64 {
+    if kind == "hopper_minecart" { return 5u64 }
+    if kind == "chest_minecart" || is_boat(kind) && kind.contains("chest") { 27u64 } else { 0u64 }
+}
+
+/// A blow to something that is not alive: `None` when nothing came of it, otherwise whether it is gone.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+/// @derived net/minecraft/world/entity/decoration/BlockAttachedEntity.hurt
+/// @derived net/minecraft/world/entity/boss/enderdragon/EndCrystal.hurt
+/// @derived net/minecraft/world/entity/projectile/ShulkerBullet.hurt
+pub fn strike_thing(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>) -> Option<bool> {
+    let mv = host.mobs.mobs.view_of()
+    let kind: str = mc_tick.mob_kind_name(mv.kind[mi])
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let creative: bool = if killer is .Some(who) { slots[who].conn.game_mode == 1 } else { false }
+    match kind {
+        "end_crystal" => {
+            remove_mob_at(mut slots, mut host, mi)
+            if !mc_world.harm_is(hit.source, mc_world.HARM_IS_EXPLOSION_1211) { host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: 6.0f32, source: 0 }) }
+            return .Some(true)
+        },
+        "shulker_bullet" => {
+            thing_says(mut slots, host, mi, "entity.shulker_bullet.hurt")
+            remove_mob_at(mut slots, mut host, mi)
+            return .Some(true)
+        },
+        "item_frame" | "glow_item_frame" | "painting" | "leash_knot" => return strike_hanging(mut slots, mut host, mi, kind, hit, creative),
+        _ => {},
+    }
+    if !is_boat(kind) && !kind.contains("minecart") { return .None }
+    let tags = mob_tags(host, mi)
+    // It holds what nobody has rolled yet, which would be lost.
+    if tags.contains("LootTable") { return .None }
+    let rocks = host.mobs.mobs.view_of_mut()
+    rocks.last_hurt[mi] += hit.dmg * 10.0f32
+    rocks.hurt_cooldown[mi] = 10u8
+    rocks.rocks_left[mi] = 1u8 - rocks.rocks_left[mi]
+    let ignites: bool = kind == "tnt_minecart" && (mc_world.harm_is(hit.source, mc_world.HARM_IS_FIRE_1211) || mc_world.harm_is(hit.source, mc_world.HARM_IS_EXPLOSION_1211))
+    let breaks: bool = ignites || !creative && rocks.last_hurt[mi] > VEHICLE_HOLDS
+    let speed: f64 = rocks.vx[mi] * rocks.vx[mi] + rocks.vz[mi] * rocks.vz[mi]
+    if breaks && kind == "tnt_minecart" && (ignites || speed >= 0.009999999776482582) {
+        light_cart(mut slots, mut host, mi)
+        breaks = false
+        creative = false
+    }
+    if !breaks && !creative {
+        let told = host.mobs.mobs.view_of()
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(told.id[mi], if told.rocks_left[mi] != 0u8 { -1 } else { 1 }, told.last_hurt[mi]).view_of())
+        return .Some(false)
+    }
+    // What it holds falls first, whoever broke it.
+    let held: Vec<ItemStack> = read_stacks(tags, "Items", mut host.books)
+    while held.len() < places_in(kind) { held.push(ItemStack.empty()) }
+    remove_mob_at(mut slots, mut host, mi)
+    for st in held.view_of() { scatter(mut slots, mut host, DIM_OVERWORLD, x, y, z, st) }
+    if !creative && host.rules.is_on("doEntityDrops") {
+        let own = anvil.NbtCompound.new()
+        let whole: ItemStack = thing_as_item(kind, tags)
+        own.push("id", anvil.NbtTag.String { v: item_name_1211(whole.item_id) })
+        own.push("count", anvil.NbtTag.Int { v: 1 })
+        if tags.get_view("CustomName") is .Some(called) {
+            let more = anvil.NbtCompound.new()
+            more.push("minecraft:custom_name", called.to_owned())
+            own.push("components", anvil.NbtTag.Compound { compound: move more })
+            whole = read_slot(own, mut host.books)
+        }
+        thing_falls(mut slots, mut host, whole, x, y, z)
+    }
+    .Some(true)
+}
+
+/// @derived net/minecraft/world/entity/Entity.playSound
+priv fn thing_says(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, name: str) {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, 0)
+}
+
+/// @derived net/minecraft/world/entity/Entity.spawnAtLocation
+priv fn thing_falls(mut slots: Vec<SessionSlot>, mut host: WorldHost, st: ItemStack, x: f64, y: f64, z: f64) {
+    if st.is_empty() { return }
+    host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y, z)
+    broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+}
+
+/// A frame gives up what it shows before it comes down itself; a painting and a knot come off at once.
+///
+/// @derived net/minecraft/world/entity/decoration/ItemFrame.hurt
+priv fn strike_hanging(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: str, hit: MobHit, creative: bool) -> Option<bool> {
+    let tags = mob_tags(host, mi)
+    if tag_is_on(tags, "Fixed") && !creative && !mc_world.harm_is(hit.source, mc_world.HARM_BYPASSES_INVULNERABILITY_1211) { return .None }
+    let shown = tag_compound(tags, "Item")
+    if kind.ends_with("item_frame") && !shown.is_empty() && !tag_is_on(tags, "Fixed") && !mc_world.harm_is(hit.source, mc_world.HARM_IS_EXPLOSION_1211) {
+        frame_empties(mut slots, mut host, mi, tags, creative)
+        thing_says(mut slots, host, mi, "entity.$kind.remove_item")
+        return .Some(false)
+    }
+    hanging_falls(mut slots, mut host, mi, creative)
+    .Some(true)
+}
+
+/// Where what falls from the hanging thing in slot `mi` appears: a little off the wall.
+///
+/// @derived net/minecraft/world/entity/decoration/HangingEntity.spawnAtLocation
+priv fn off_the_wall(host: WorldHost, mi: u64) -> [f64; 3] {
+    let mv = host.mobs.mobs.view_of()
+    let side: i32 = if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { look.facing ?? 0i32 } else { 0i32 }
+    let dx: i32 = if side == 5 { 1 } else if side == 4 { -1 } else { 0 }
+    let dz: i32 = if side == 3 { 1 } else if side == 2 { -1 } else { 0 }
+    [mv.x[mi] + dx.to_f64() * 0.15000000596046448, mv.y[mi], mv.z[mi] + dz.to_f64() * 0.15000000596046448]
+}
+
+/// What a frame shows drops, as seldom as it was told to, and the frame is empty.
+///
+/// @derived net/minecraft/world/entity/decoration/ItemFrame.dropItem
+priv fn frame_empties(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, tags: anvil.NbtCompound, creative: bool) {
+    let held: ItemStack = read_slot(tag_compound(tags, "Item"), mut host.books)
+    let left = anvil.NbtCompound.new()
+    for e in tags.entries.view_of() { if e.name != "Item" { left.push(e.name.clone(), e.tag.clone()) } }
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let look = look_from_tags(kind, left, mut host.books)
+    host.mech.looks.insert(eid, look)
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move left)))
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(8u8)
+    write_varint(mut out, 7)
+    write_varint(mut out, 0)
+    out.push_byte(0xffu8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, out.view_of())
+    if creative || !host.rules.is_on("doEntityDrops") { return }
+    let dice = mob_dice(host, mi)
+    let falls: bool = next_float(mut dice) < (pd_float(tags, "ItemDropChance") ?? 1.0).to_f32()
+    keep_dice(mut host, mi, dice)
+    let at: [f64; 3] = off_the_wall(host, mi)
+    if falls { thing_falls(mut slots, mut host, held, at[0u64], at[1u64], at[2u64]) }
+}
+
+/// The hanging thing in slot `mi` comes off its wall, heard, and leaves itself and what it showed.
+///
+/// @derived net/minecraft/world/entity/decoration/HangingEntity.dropItem
+pub fn hanging_falls(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, creative: bool) {
+    let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    let tags = mob_tags(host, mi)
+    let drops: bool = host.rules.is_on("doEntityDrops")
+    if kind == "leash_knot" || kind != "painting" || drops { thing_says(mut slots, host, mi, "entity.$kind.break") }
+    let at: [f64; 3] = off_the_wall(host, mi)
+    if drops && !creative && kind != "leash_knot" && !tag_is_on(tags, "Fixed") {
+        thing_falls(mut slots, mut host, thing_as_item(kind, tags), at[0u64], at[1u64], at[2u64])
+        if kind != "painting" && !tag_compound(tags, "Item").is_empty() { frame_empties(mut slots, mut host, mi, tags, false) }
+    }
+    remove_mob_at(mut slots, mut host, mi)
+}
+
+/// The rocking of a boat or a cart that was hit: how long, which way and how hard.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+pub fn cart_hit_data(id: i32, way: i32, damage: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    write_varint(mut out, id)
+    out.push_byte(8u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, 10)
+    out.push_byte(9u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, way)
+    out.push_byte(10u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, damage)
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Lights the TNT in the cart in slot `mi`, unless it burns already.
+///
+/// @derived net/minecraft/world/entity/vehicle/MinecartTNT.primeFuse
+priv fn light_cart(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if host.mobs.mobs.view_of().fuse_ticks[mi] != 0u16 { return }
+    let mv = host.mobs.mobs.view_of()
+    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_FUSE_LIT).view_of())
+    if mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 { play_named(mut slots, DIM_OVERWORLD, "entity.tnt.primed", HEARD_AS_BLOCKS, x, y, z, 1.0f32, 1.0f32, 0) }
+    let dice = mob_dice(host, mi)
+    let burns: i32 = java_next_int(mut dice, 20) + java_next_int(mut dice, 20)
+    keep_dice(mut host, mi, dice)
+    // One more than is left, so that none is a fuse not lit.
+    let lit = host.mobs.mobs.view_of_mut()
+    lit.fuse_ticks[mi] = (burns + 1).to_u16()
+}
+
+/// One tick of the thing in slot `mi`: it comes to rest from its last blow, and a lit cart burns down and goes off. Whether it is
+/// still there.
+///
+/// @derived net/minecraft/world/entity/vehicle/Boat.tick
+/// @derived net/minecraft/world/entity/vehicle/MinecartTNT.tick
+pub fn step_thing(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of_mut()
+    if mv.last_hurt[mi] > 0.0f32 { mv.last_hurt[mi] -= 1.0f32 }
+    if mv.fuse_ticks[mi] == 0u16 { return true }
+    if mv.fuse_ticks[mi] > 1u16 {
+        mv.fuse_ticks[mi] -= 1u16
+        return true
+    }
+    let speed: f64 = std.f64.sqrt(mv.vx[mi] * mv.vx[mi] + mv.vz[mi] * mv.vz[mi])
+    cart_goes_off(mut slots, mut host, mi, speed)
+    false
+}
+
+/// A cart of TNT goes off, the harder the faster it went.
+///
+/// @derived net/minecraft/world/entity/vehicle/MinecartTNT.explode
+pub fn cart_goes_off(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, speed: f64) {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let dice = mob_dice(host, mi)
+    let power: f64 = 4.0 + next_double(mut dice) * 1.5 * std.num.min(speed, 5.0)
+    remove_mob_at(mut slots, mut host, mi)
+    host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power: power.to_f32(), source: 0 })
+}

@@ -55,16 +55,57 @@ pub fn drop_orb(mut mech: MechanicalState, mut ids: i32, dim: u8, x: f64, y: f64
     mech.orbs.push(ExperienceOrb { entity_id: id, dim, x, y, z, vx, vy, vz, value })
 }
 
-/// `amount` of experience in as few orbs as stock's eleven sizes make of it.
+/// How often two orbs of one value may flow together: when their numbers are this far apart, or a multiple of it.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.canMerge
+priv const ORBS_APART: i32 = 40
+
+/// `amount` of experience in as few orbs as stock's eleven sizes make of it. One may flow into an orb of its value that lies there
+/// already, as the world's dice say.
 ///
 /// @derived net/minecraft/world/entity/ExperienceOrb.award
-pub fn award_orbs(mut mech: MechanicalState, mut ids: i32, dim: u8, x: f64, y: f64, z: f64, amount: i32) {
+pub fn award_orbs(mut mech: MechanicalState, mut dice: JavaRandom, mut ids: i32, dim: u8, x: f64, y: f64, z: f64, amount: i32) {
     let left: i32 = amount
     for size in [2477i32, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1] {
         while left >= size {
             left -= size
-            drop_orb(mut mech, mut ids, dim, x, y, z, size)
+            let mark: i32 = java_next_int(mut dice, ORBS_APART)
+            let into: Option<u64> = orb_like(mech.orbs.view_of(), dim, [x - 0.5, y - 0.5, z - 0.5], [x + 0.5, y + 0.5, z + 0.5], mark, size)
+            if into is .Some(at) {
+                mech.orbs[at].count += 1
+                mech.orbs[at].age = 0
+            } else {
+                drop_orb(mut mech, mut ids, dim, x, y, z, size)
+            }
         }
+    }
+}
+
+/// The first orb worth `value` in the box from `lo` to `hi` whose number goes with `mark`.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.canMerge
+priv fn orb_like(orbs: [ExperienceOrb], dim: u8, lo: [f64; 3], hi: [f64; 3], mark: i32, value: i32) -> Option<u64> {
+    for i in 0u64..orbs.len() {
+        let o: ExperienceOrb = orbs[i]
+        if o.dim != dim || o.value != value || o.count <= 0 || (o.entity_id - mark) % ORBS_APART != 0 { continue }
+        if o.x + ORB_HALF_WIDE <= lo[0u64] || o.x - ORB_HALF_WIDE >= hi[0u64] || o.y + 0.5 <= lo[1u64] || o.y >= hi[1u64] || o.z + ORB_HALF_WIDE <= lo[2u64] || o.z - ORB_HALF_WIDE >= hi[2u64] { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Once a second an orb takes up those of its value beside it whose numbers go with its own.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.scanForEntities
+priv fn orb_gathers(mut host: WorldHost, oi: u64, mut o: ExperienceOrb) {
+    let far: f64 = ORB_HALF_WIDE + 0.5
+    // It is not one of those it takes.
+    host.mech.orbs[oi].count = 0
+    loop {
+        let .Some(at) = orb_like(host.mech.orbs.view_of(), o.dim, [o.x - far, o.y - 0.5, o.z - far], [o.x + far, o.y + 1.0, o.z + far], o.entity_id, o.value) else { break }
+        o.count += host.mech.orbs[at].count
+        o.age = std.num.min(o.age, host.mech.orbs[at].age)
+        host.mech.orbs[at].count = 0
     }
 }
 
@@ -117,6 +158,11 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         oi -= 1u64
         let o: ExperienceOrb = host.mech.orbs[oi]
         let dim: u8 = o.dim
+        // Another took it up in this tick.
+        if o.count <= 0 {
+            orb_goes(mut slots, mut host, oi)
+            continue
+        }
         if o.seen.id == 0 { o.seen = Tracked.of(o.entity_id, orb_now(o), 20) }
         look_and_tell(mut slots, dim, mut o.seen, orb_now(o))
         if !host.ticking {
@@ -126,6 +172,7 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         // Unloaded ground holds it, as it does an item: it neither flies nor grows older.
         let held: bool = (try host.get_block_in_dim(dim, falling_place(o.x, o.y, o.z))) is .Err(_)
         if !held {
+            if (o.age + 1) % 20 == 1 { orb_gathers(mut host, oi, mut o) }
             host.swap_dim(dim)
             move_orb(slots, mut host, mut o)
             host.swap_dim(dim)
@@ -136,12 +183,17 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.mech.orbs[oi] = o
             continue
         }
-        let gone = encode_remove_entity(o.entity_id)
-        send_in_dim(mut slots, dim, S2C_REMOVE_ENTITIES, gone.view_of())
-        let last: u64 = host.mech.orbs.len() - 1u64
-        if oi != last { host.mech.orbs[oi] = host.mech.orbs[last] }
-        let _ = try host.mech.orbs.pop()
+        orb_goes(mut slots, mut host, oi)
     }
+}
+
+/// @derived net/minecraft/world/entity/Entity.discard
+priv fn orb_goes(mut slots: Vec<SessionSlot>, mut host: WorldHost, oi: u64) {
+    let gone = encode_remove_entity(host.mech.orbs[oi].entity_id)
+    send_in_dim(mut slots, host.mech.orbs[oi].dim, S2C_REMOVE_ENTITIES, gone.view_of())
+    let last: u64 = host.mech.orbs.len() - 1u64
+    if oi != last { host.mech.orbs[oi] = host.mech.orbs[last] }
+    let _ = try host.mech.orbs.pop()
 }
 
 /// @derived net/minecraft/world/entity/ExperienceOrb

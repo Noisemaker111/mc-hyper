@@ -247,7 +247,12 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             continue
         }
         if mv.lived[mi] == FIRST_TICK_TOLD_AT { tell_first_tick(mut slots, mi, eid, mc_tick.mob_kind_name(kind), host.begun_in) }
-        if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
+        let lifeless: bool = mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8
+        if lifeless && (mv.last_hurt[mi] > 0.0f32 || mv.fuse_ticks[mi] > 0u16) {
+            let _ = step_thing(mut slots, mut host, mi)
+            continue
+        }
+        if lifeless {
             if mv.lived[mi] == FIRST_TICK_TOLD_AT && lifeless_event(mc_tick.mob_kind_name(kind)) is .Some(event) && (event != EVENT_SPAWNER_WAITS || host.begun_in >= EMPTY_SPAWNER_SINCE && host.begun_in < OWN_STARTS_SINCE && spawner_wakes(slots, mv.x[mi], mv.y[mi], mv.z[mi])) { send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, encode_entity_event(eid, event).view_of()) }
             // A summoned rocket has no flight in it; before 1.13 a summoned falling block, not standing in its own
             // block, was gone on its first tick.

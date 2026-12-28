@@ -171,6 +171,8 @@ priv fn pushable_mob(host: WorldHost, mi: u64) -> Option<Shoved> {
     let mv = host.mobs.mobs.view_of()
     if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return .None }
     if !mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), mc_world.KIND_PUSHED) { return .None }
+    // Nobody bumps into a dragon, and nobody shifts a shulker.
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "ender_dragon" || never_moves(mc_tick.mob_kind_name(mv.kind[mi])) { return .None }
     .Some(Shoved { at: mi, player: false, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], half: mob_width(mv.kind[mi]) / 2.0, tall: mob_height(mv.kind[mi]) })
 }
 
@@ -268,8 +270,23 @@ priv fn pushed(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Shoved, vx: 
         slots[b.at].conn.seen.impulse = true
         return
     }
+    push_mob(mut slots, mut host, b.at, vx, 0.0, vz)
+}
+
+/// The mob in slot `mi` is pushed: what hangs on a wall comes off it.
+///
+/// @derived net/minecraft/world/entity/Entity.push
+/// @derived net/minecraft/world/entity/decoration/BlockAttachedEntity.push
+pub fn push_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, vx: f64, vy: f64, vz: f64) {
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if never_moves(name) { return }
+    if name.ends_with("item_frame") || name == "painting" || name == "leash_knot" {
+        if vx * vx + vy * vy + vz * vz > 0.0 && !tag_is_on(mob_tags(host, mi), "Fixed") { hanging_falls(mut slots, mut host, mi, false) }
+        return
+    }
     let mv = host.mobs.mobs.view_of_mut()
-    mv.vx[b.at] += vx
-    mv.vz[b.at] += vz
-    if b.at < host.mech.mob_seen.len() { host.mech.mob_seen[b.at].impulse = true }
+    mv.vx[mi] += vx
+    mv.vy[mi] += vy
+    mv.vz[mi] += vz
+    if mi < host.mech.mob_seen.len() { host.mech.mob_seen[mi].impulse = true }
 }
