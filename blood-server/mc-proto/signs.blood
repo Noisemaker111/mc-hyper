@@ -1,0 +1,197 @@
+/// Editing signs in the world. The editor belongs to this block entity and
+/// the player keeps the side of the sign for the lifetime of the edit.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.isFacingFrontText
+/// @derived net/minecraft/world/level/block/WallSignBlock.getSignHitboxCenterPosition
+fn sign_front(conn: ConnState, pos: mc_world.BlockPos, state: u32) -> bool {
+    let dx = conn.x - pos.x.to_f64() - 0.5
+    let dz = conn.z - pos.z.to_f64() - 0.5
+    // A wall sign's centre is one sixteenth out from its support.
+    let inset = if short_name(state).ends_with("_wall_sign") { 0.4375 } else { 0.0 }
+    match shape_prop(state, "facing") {
+        "north" => dz <= inset,
+        "south" => dz >= -inset,
+        "east" => dx >= -inset,
+        "west" => dx <= inset,
+        _ => {
+            let yaw = number_prop(state, "rotation").to_f64() * std.f64.PI / 8.0
+            dz * std.f64.cos(yaw) - dx * std.f64.sin(yaw) >= -1e-12
+        },
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.playerIsTooFarAwayToEdit
+fn can_still_edit(conn: ConnState, dim: u8, pos: mc_world.BlockPos) -> bool {
+    if conn.dimension != dim || conn.is_dead { return false }
+    let limit = if conn.game_mode == 1 { 9.0 } else { 8.5 }
+    let dx = off_cube(conn.x, pos.x)
+    let dy = off_cube(conn.y + (if conn.sneaking { 1.27 } else { 1.62 }), pos.y)
+    let dz = off_cube(conn.z, pos.z)
+    dx * dx + dy * dy + dz * dz < limit * limit
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.openTextEdit
+fn start_sign_edit(mut conn: ConnState, mut sign: LiveBlockEntity, front: bool) {
+    sign.editor = .Some(conn.entity_id)
+    conn.editing_sign = .Some((conn.dimension, sign.pos, front))
+    let packet = encode_open_sign_editor(sign.pos, front)
+    send_packet(mut conn, S2C_OPEN_SIGN_EDITOR, packet.view_of())
+}
+
+/// @derived net/minecraft/world/level/block/SignBlock.hasEditableText
+fn editable_words(sign: LiveBlockEntity, front: bool) -> bool {
+    let side = tag_compound(sign.named, if front { "front_text" } else { "back_text" })
+    if side.get_view("messages") is .Some(.List { list }) {
+        for line in list.items.view_of() {
+            let .String { v } = line else { return false }
+            let .Some(text) = component_tag(v) else { return false }
+            if text is .String { .. } { continue }
+            if text is .Compound { compound } && compound.contains("text") { continue }
+            return false
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/SignBlock.otherPlayerIsEditingSign
+fn sign_busy(sign: LiveBlockEntity, slots: Vec<SessionSlot>, si: u64) -> bool {
+    let .Some(owner) = sign.editor else { return false }
+    for i in 0u64..slots.len() {
+        if !slots[i].active || i == si || slots[i].conn.entity_id != owner { continue }
+        if slots[i].conn.editing_sign is .Some((d, p, _)) && p == sign.pos && d == slots[si].conn.dimension && can_still_edit(slots[i].conn, d, p) { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/SignBlock.useWithoutItem
+fn use_sign(mut slots: Vec<SessionSlot>, si: u64, pos: mc_world.BlockPos, state: u32, mut host: WorldHost) -> bool {
+    let dim = slots[si].conn.dimension
+    let front = sign_front(slots[si].conn, pos, state)
+    host.swap_dim(dim)
+    let i = host.block_entities.ensure_at(pos, BlockEntityKind.Sign)
+    let hanging = short_name(state).ends_with("_hanging_sign")
+    host.block_entities.entries[i].hanging_sign = hanging
+    let waxed = tag_is_on(host.block_entities.entries[i].named, "is_waxed")
+    if waxed {
+        let name = if hanging { "block.hanging_sign.waxed_interact_fail" } else { "block.sign.waxed_interact_fail" }
+        block_sound(mut host, pos, sound_id(name), 1.0f32, 1.0f32, 0)
+    } else if slots[si].conn.game_mode >= 2 || sign_busy(host.block_entities.entries[i], slots, si) || !editable_words(host.block_entities.entries[i], front) {
+        host.swap_dim(dim)
+        return false
+    } else {
+        start_sign_edit(mut slots[si].conn, mut host.block_entities.entries[i], front)
+    }
+    host.swap_dim(dim)
+    swing_arm(mut slots, si, false, true)
+    true
+}
+
+/// Replacing the words retains the old line's style, without its siblings.
+///
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.setMessages
+fn sign_line(side: anvil.NbtCompound, i: u64, line: str) -> str {
+    let .Some(.List { list }) = side.get_view("messages") else { return json_string(line) }
+    if i >= list.items.len() { return json_string(line) }
+    let .String { v } = list.items[i] else { return json_string(line) }
+    let .Some(.Compound { compound }) = component_tag(v) else { return json_string(line) }
+    let styled = anvil.NbtCompound.new()
+    styled.push("text", nbt_word(line))
+    for key in ["bold", "italic", "underlined", "strikethrough", "obfuscated", "color", "insertion", "clickEvent", "hoverEvent", "font"] {
+        if compound.find_index(key) is .Some(at) { styled.push(key.clone(), compound.entries[at].tag.clone()) }
+    }
+    if styled.len() == 1u64 { return json_string(line) }
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, .Compound { compound: move styled })
+    out.to_str() catch { _ => json_string(line) }
+}
+
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.setMessages
+fn write_sign_side(mut sign: LiveBlockEntity, front: bool, lines: [str]) {
+    let key = if front { "front_text" } else { "back_text" }
+    let side = tag_compound(sign.named, key)
+    if !side.contains("color") { side.push("color", nbt_word("black")) }
+    if !side.contains("has_glowing_text") { side.push("has_glowing_text", nbt_flag(false)) }
+    let messages: Vec<anvil.NbtTag> = []
+    for i in 0u64..4u64 {
+        let line = if i < lines.len() { lines[i].clone() } else { "" }
+        if front { sign.front_lines[i] = line.clone() }
+        messages.push(nbt_word(sign_line(side, i, line)))
+    }
+    if side.find_index("filtered_messages") is .Some(at) { let _ = try side.entries.remove(at) }
+    side.set("messages", .List { list: anvil.NbtList.new(anvil.TAG_STRING, move messages) })
+    sign.named.set(key.clone(), .Compound { compound: move side })
+    sign.dirty_save = true
+}
+
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.updateSignText
+fn may_write_sign(mut host: WorldHost, conn: ConnState, pkt: SignUpdatePacket) -> bool {
+    let .Some((dim, pos, front)) = conn.editing_sign else { return false }
+    if pkt.pos != pos || pkt.is_front != front || !can_still_edit(conn, dim, pos) { return false }
+    if !mc_world.is_sign_state(peek(host, dim, pos)) { return false }
+    host.swap_dim(dim)
+    let ok = host.block_entities.get_index(pos) is .Some(i) && host.block_entities.entries[i].editor == .Some(conn.entity_id) && !tag_is_on(host.block_entities.entries[i].named, "is_waxed")
+    host.swap_dim(dim)
+    ok
+}
+
+/// A plugin may have replaced the sign during the change event.
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.updateSignText
+fn submit_sign(mut host: WorldHost, mut conn: ConnState, lines: Option<Vec<str>>) {
+    let .Some((dim, pos, front)) = conn.editing_sign else { return }
+    conn.editing_sign = .None
+    host.swap_dim(dim)
+    if host.block_entities.get_index(pos) is .Some(i) && host.block_entities.entries[i].editor == .Some(conn.entity_id) {
+        host.block_entities.entries[i].editor = .None
+        if lines is .Some(words) && !tag_is_on(host.block_entities.entries[i].named, "is_waxed") {
+            write_sign_side(mut host.block_entities.entries[i], front, words.view_of())
+            host.mark_chunk_dirty_save(pos.chunk_pos())
+        }
+        host.updates.changed.push((dim, pos))
+    }
+    host.swap_dim(dim)
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSignUpdate
+fn finish_sign_edit(mut host: WorldHost, mut slots: Vec<SessionSlot>, si: u64, pkt: SignUpdatePacket) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    if !may_write_sign(mut host, slots[si].conn, pkt) { return }
+    let lines = plugin_sign_lines(mut host, mut slots, si, pkt.pos, pkt.is_front, pkt.lines.view_of())
+    submit_sign(mut host, mut slots[si].conn, lines)
+}
+
+test "a sign keeps its other face and only its editor can submit the opened side" {
+    let host = WorldHost.generate(0, 42u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot(), empty_session_slot()]
+    let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let state = block_named("oak_hanging_sign")
+    let _ = try host.set_block(pos, state)
+    for i in 0u64..2u64 {
+        slots[i].active = true
+        slots[i].conn.entity_id = 10 + i.to_i64().to_i32()
+        slots[i].conn.phase = ConnPhase.Play
+        slots[i].conn.game_mode = 0
+        slots[i].conn.x = 8.5
+        slots[i].conn.y = 100.0
+        slots[i].conn.z = 6.5
+    }
+    let idx = host.block_entities.ensure_at(pos, .Sign)
+    write_sign_side(mut host.block_entities.entries[idx], true, ["front"])
+    assert use_sign(mut slots, 0u64, pos, state, mut host)
+    assert !use_sign(mut slots, 1u64, pos, state, mut host)
+    assert slots[0].conn.editing_sign == .Some((DIM_OVERWORLD, pos, false))
+    let packet = SignUpdatePacket { pos, is_front: false, lines: ["back", "", "", ""] }
+    assert !may_write_sign(mut host, slots[1].conn, packet)
+    assert !host.block_entities.entries[idx].named.contains("back_text")
+    assert may_write_sign(mut host, slots[0].conn, packet)
+    submit_sign(mut host, mut slots[0].conn, .Some(packet.lines.clone()))
+    assert slots[0].conn.editing_sign.is_none()
+    let raw = host.block_entities.nbt_at(pos, host.books)
+    let copy = BlockEntityStore.new()
+    assert copy.load_at(pos, raw.view_of(), mut host.books)
+    assert copy.entries[0].front_lines[0] == "front" && copy.entries[0].hanging_sign
+    let back = tag_compound(copy.entries[0].named, "back_text")
+    assert back.get_view("messages") is .Some(.List { list }) && list.items[0] is .String { v } && v == "\"back\""
+    slots[0].conn.z = 30.0
+    assert !can_still_edit(slots[0].conn, DIM_OVERWORLD, pos)
+    host.release()
+}

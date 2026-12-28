@@ -22,7 +22,9 @@ fn holder_metadata(id: str, fields: [anvil.NbtEntry]) -> anvil.NbtCompound {
     let locks = LOCKED_KINDS.contains(" $kind ")
     let own = anvil.NbtCompound.new()
     for e in fields {
-        if e.name == "components" && e.tag is .Compound { compound } && !compound.is_empty() {
+        if (kind == "sign" || kind == "hanging_sign") && (e.name == "front_text" || e.name == "back_text" || e.name == "is_waxed") {
+            own.set(e.name.clone(), e.tag.clone())
+        } else if e.name == "components" && e.tag is .Compound { compound } && !compound.is_empty() {
             own.set(e.name.clone(), e.tag.clone())
         } else if e.tag is .String { v } && !v.is_empty() {
             if e.name == "Lock" && locks || e.name == "CustomName" && (locks || NAMED_KINDS.contains(" $kind ")) && component_tag(v).is_some() {
@@ -41,13 +43,13 @@ fn holder_metadata(id: str, fields: [anvil.NbtEntry]) -> anvil.NbtCompound {
 pub fn give_block_data(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, held: ItemStack, master: bool) -> bool {
     host.swap_dim(dim)
     let took: bool = block_data_in_dim(mut host, pos, held, master)
-    let sign: bool = block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(BlockEntityKind.Sign)
-    host.swap_dim(dim)
-    // A sign that came without words is opened for them.
-    if !took && sign {
-        let open_sign = encode_open_sign_editor(pos, true)
-        send_packet(mut slots[si].conn, S2C_OPEN_SIGN_EDITOR, open_sign.view_of())
+    let state = get_block_or_air(host, pos)
+    if mc_world.is_sign_state(state) {
+        let i = host.block_entities.ensure_at(pos, BlockEntityKind.Sign)
+        host.block_entities.entries[i].hanging_sign = short_name(state).ends_with("_hanging_sign")
+        if !took { start_sign_edit(mut slots[si].conn, mut host.block_entities.entries[i], true) }
     }
+    host.swap_dim(dim)
     took
 }
 

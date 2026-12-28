@@ -36,6 +36,8 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 ### Containers and signs
 
+A bare click opens the side of a sign facing the player. Standing, wall and hanging signs keep both sides across saves. Wax prevents edits. Only the player editing that side can submit text, while still within reach and in the same dimension. Commands attached to a sign do not run yet.
+
 Saving a changed chest, furnace, other container, lectern or sign writes over the stored record: custom names, locks, a sign's back text, wax and dye, item components and unreadable items stay. A block broken and replaced starts clean. A stack carried from one block to another still keeps only the components the server models.
 
 Commands answer with stock's own message keys, so a client words them in its language and the console hears English. Targets take `@a @e @n @p @r @s` with type, name, tag, distance, limit, sort, game mode, level and a box. Use `/tag` to add, remove and list tags. A selector can require a tag, exclude one, or select entities with no tags. `/execute` has `as at in positioned align if unless run` (block, loaded, dimension, entity, data and a player's items). `/data get` reads blocks, entities and command storage by path. A player query includes the selected stack, current motion, UUID and saved warden warnings. When container entries repeat a slot, the last entry wins even if it clears the slot. Blocks, command storage and mobs support merge, modify and remove. The server refuses player edits and cannot yet write movement or environmental fields on live mobs. Edits to dropped entities, `/execute store`, score filters and block tags are still missing.
