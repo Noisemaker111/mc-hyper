@@ -601,6 +601,59 @@ priv fn interpolate(g: [i32], corners: [f64], c: u64, whole: bool, d: u64, mut m
     }
 }
 
+/// Whether nothing presses on a cell's blocks.
+@inline(always)
+priv fn unpressed(beard: [f64], at: u64, size: u64) -> bool {
+    let i: u64 = 0
+    while i < size {
+        if std.simd.boolx4.any(std.simd.f64x4.load_slice(beard, at + i) != vs(0.0)) { return false }
+        i += 4
+    }
+    true
+}
+
+/// Bits of `have`, one entry a corner: its values are in `corners`; the density there is surely below 0.
+const EXACT: u8 = 1
+const LOW: u8 = 2
+
+/// The eight corners of a cell: bit 0 of `i` one row up, bit 1 one column along z, bit 2 along x.
+@inline(always)
+priv fn corner_of(cell: u64, i: u64, nz: u64, ny: u64) -> u64 { cell + (i & 1) + ((i >> 1) & 1) * ny + (i >> 2) * nz * ny }
+
+/// Computes the corners a cell needs that were left out because their sign was enough.
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.fillSlice
+priv fn whole_corners(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], flats: [f64], mut corners: [f64], mut have: [u8],
+    cell: u64, mut m: [f64], mut w: [i32]) {
+    let nz = u(g[6])
+    let ny = u(g[7])
+    let cap = u(g[0])
+    let b = u(regions[4 + 2])
+    let wb = u(regions[4 + 3])
+    let at: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    for i in 0u64..8u64 {
+        let p = corner_of(cell, i, nz, ny)
+        if (have[p] & EXACT) == 0 {
+            have[p] |= EXACT
+            at[n] = p
+            w[wb + 1 + n] = n.to_i32()
+            m[b + n] = (g[11] + (p / (nz * ny)).to_i32() * g[4]).to_f64()
+            m[b + cap + n] = (g[12] + (p % ny).to_i32() * g[5]).to_f64()
+            m[b + 2 * cap + n] = (g[13] + (p / ny % nz).to_i32() * g[4]).to_f64()
+            n += 1
+        }
+    }
+    if n == 0 { return }
+    w[wb] = n.to_i32()
+    let none: [f64; 1] = [0.0]
+    run(g, code, k, regions, noise, tab, perm, sp, sf, flats, none[0..1], 0, 1, n, mut m, mut w)
+    let slot = (u(g[8]) + 1) * nz * ny
+    for s in 0u64..u(outs[1]) {
+        let o = u(outs[2 + u(outs[0]) + s])
+        for i in 0u64..n { corners[s * slot + at[i]] = m[o + i] }
+    }
+}
+
 /// Every node of a graph at the given points, for checking against the game's own `compute`: region 0 holds the points' x, y, z.
 /// @derived net/minecraft/world/level/levelgen/DensityFunction.compute
 pub fn probe(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], n: u64, mut m: [f64], mut w: [i32]) {
@@ -643,12 +696,14 @@ priv fn cell_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i3
 /// the final density. `g` goes on: cells along x, along z, along y, first block x, y, z, whether blocks need coordinates.
 /// `density` receives every block in the order the game's loop visits them, except in cells whose corners settle it: `kind` is 1 where
 /// no block is solid, 2 where all are, 0 where the densities were written. `sign`: the interpolator the density's sign follows (-1 none),
-/// one that must stay in the range `sure` for a solid cell (-1 none).
+/// one that must stay in the range `sure` for a solid cell (-1 none), the region that gives the most the density can be at a corner (-1 none)
+/// and its register. `have`: what is known of each corner, see EXACT; a column with nothing known starts as zeroes. `g[15]`: compute every corner.
+/// Returns 1 when a corner breaks its bound, which stops this graph from being used.
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.fillSlice
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.selectCellYZ
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
 pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], beard: [f64], sign: [i32], sure: [f64],
-    mut flats: [f64], mut corners: [f64], mut m: [f64], mut w: [i32], mut density: [f64], mut kind: [u8]) {
+    mut flats: [f64], mut corners: [f64], mut have: [u8], mut m: [f64], mut w: [i32], mut density: [f64], mut kind: [u8]) -> i64 {
     let cap = u(g[0])
     let side = u(g[3])
     let nflat = u(outs[0])
@@ -679,26 +734,91 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
         }
     }
     let slot = nx * nz * ny
+    let size = (cw * cw * ch).to_u64()
+    let every = g[15] != 0 || sign[2] < 0
+    if sign[2] >= 0 {
+        // where even the largest noise leaves the density below 0
+        let r = u(sign[2])
+        let b = u(regions[r * 4 + 2])
+        let wb = u(regions[r * 4 + 3])
+        for ix in 0u64..nx {
+            let n: u64 = 0
+            let runs: u64 = 0
+            for iz in 0u64..nz {
+                if have[(ix * nz + iz) * ny] != 0 || have[(ix * nz + iz) * ny + ny - 1] != 0 { continue }
+                runs += 1
+                w[wb + runs] = n.to_i32()
+                for iy in 0u64..ny {
+                    m[b + n] = (g[11] + ix.to_i32() * cw).to_f64()
+                    m[b + cap + n] = (g[12] + iy.to_i32() * ch).to_f64()
+                    m[b + 2 * cap + n] = (g[13] + iz.to_i32() * cw).to_f64()
+                    n += 1
+                }
+            }
+            w[wb] = runs.to_i32()
+            run(g, code, k, regions, noise, tab, perm, sp, sf, flats, empty[0..1], 0, r, n, mut m, mut w)
+            let i: u64 = 0
+            for iz in 0u64..nz {
+                if have[(ix * nz + iz) * ny] != 0 || have[(ix * nz + iz) * ny + ny - 1] != 0 { continue }
+                for iy in 0u64..ny {
+                    if m[u(sign[3]) + i] < -0.000001 { have[(ix * nz + iz) * ny + iy] |= LOW }
+                    i += 1
+                }
+            }
+        }
+    }
+    // the corners of every cell that is not settled by them; 4 marks one wanted
+    let cell_at: u64 = 0
+    for cx in 0u64..u(g[8]) {
+        for cz in 0u64..u(g[9]) {
+            for t in 0u64..u(g[10]) {
+                let cell = (cx * nz + cz) * ny + u(g[10]) - 1 - t
+                let low: u8 = LOW
+                for i in 0u64..8u64 { low &= have[corner_of(cell, i, nz, ny)] }
+                if every || low == 0 || (beard.len() > 0 && !unpressed(beard, cell_at, size)) {
+                    for i in 0u64..8u64 { have[corner_of(cell, i, nz, ny)] |= 4 }
+                }
+                cell_at += size
+            }
+        }
+    }
     for ix in 0u64..nx {
         let b = u(regions[4 + 2])
         let wb = u(regions[4 + 3])
-        w[wb] = nz.to_i32()
+        let n: u64 = 0
+        let runs: u64 = 0
         for iz in 0u64..nz {
-            w[wb + 1 + iz] = (iz * ny).to_i32()
+            let first = n
             for iy in 0u64..ny {
-                let i = iz * ny + iy
-                m[b + i] = (g[11] + ix.to_i32() * cw).to_f64()
-                m[b + cap + i] = (g[12] + iy.to_i32() * ch).to_f64()
-                m[b + 2 * cap + i] = (g[13] + iz.to_i32() * cw).to_f64()
+                let p = (ix * nz + iz) * ny + iy
+                if (have[p] & 5) != 4 { continue }
+                m[b + n] = (g[11] + ix.to_i32() * cw).to_f64()
+                m[b + cap + n] = (g[12] + iy.to_i32() * ch).to_f64()
+                m[b + 2 * cap + n] = (g[13] + iz.to_i32() * cw).to_f64()
+                n += 1
+            }
+            if n > first {
+                runs += 1
+                w[wb + runs] = first.to_i32()
             }
         }
-        run(g, code, k, regions, noise, tab, perm, sp, sf, flats, empty[0..1], 0, 1, nz * ny, mut m, mut w)
-        for s in 0u64..ncorner {
-            let o = u(outs[2 + nflat + s])
-            for i in 0u64..nz * ny { corners[s * slot + ix * nz * ny + i] = m[o + i] }
+        if n == 0 { continue }
+        w[wb] = runs.to_i32()
+        run(g, code, k, regions, noise, tab, perm, sp, sf, flats, empty[0..1], 0, 1, n, mut m, mut w)
+        let i: u64 = 0
+        for p in ix * nz * ny..(ix + 1) * nz * ny {
+            if (have[p] & 5) == 4 {
+                have[p] |= EXACT
+                for s in 0u64..ncorner { corners[s * slot + p] = m[u(outs[2 + nflat + s]) + i] }
+                i += 1
+            }
         }
     }
-    let size = (cw * cw * ch).to_u64()
+    for p in 0u64..slot {
+        have[p] &= 3
+        // only where every corner is computed: the bounds must hold
+        if every && have[p] == 3 && corners[u(sign[0]) * slot + p] >= 0.0 { return 1 }
+    }
     let o = u(outs[2 + nflat + ncorner])
     let at: u64 = 0
     for cx in 0u64..u(g[8]) {
@@ -707,7 +827,10 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
                 let cy = u(g[10]) - 1 - t
                 let what: u8 = 0
                 let cell = (cx * nz + cz) * ny + cy
-                if beard.len() == 0 && sign[0] >= 0 {
+                let free = beard.len() == 0 || unpressed(beard, at, size)
+                let low: u8 = LOW
+                for i in 0u64..8u64 { low &= have[corner_of(cell, i, nz, ny)] }
+                if low != 0 && free { what = 1 } else if free && sign[0] >= 0 {
                     let (lo, hi) = cell_range(g, corners, sign[0], cell)
                     if hi < 0.0 { what = 1 } else if lo > 0.0 {
                         what = 2
@@ -720,7 +843,7 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
                 kind[at / size] = what
                 if what == 0 {
                     cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, o, cx.to_i32(), cy.to_i32(), cz.to_i32(), at, mut m, mut w, mut density)
-                    if beard.len() > 0 {
+                    if !free {
                         let i: u64 = 0
                         while i < size { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(density, at + i) + std.simd.f64x4.load_slice(beard, at + i), mut density, at + i); i += 4 }
                     }
@@ -729,6 +852,7 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
             }
         }
     }
+    0
 }
 
 /// Coordinates of a cell's blocks for region `r`, each its own run.
@@ -959,7 +1083,7 @@ priv fn slope(y: i32, la: i32, lb: i32) -> f64 {
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 /// @derived net/minecraft/world/level/levelgen/OreVeinifier.create
 /// @derived net/minecraft/world/level/levelgen/material/MaterialRuleList.calculate
-pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], flats: [f64], corners: [f64],
+pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], flats: [f64], mut corners: [f64], mut have: [u8],
     mut m: [f64], mut w: [i32], mut density: [f64], kind: [u8], out: i32, q: [i32], y0: i32, centre: [i32], status: [i32], global: [u8], flags: [u8], ore: [i32], seeds: [i64], barrier: i32, mut ids: [u8]) {
     let cw = g[4]
     let ch = g[5]
@@ -979,7 +1103,14 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
                 let solid: u64 = 0
                 let first = at
                 let what = kind[at / size]
-                if what == 1 && !open_cell(g, q, b, global, flags, status, y0, cx, cy, cz, mut seen, mut clear) {
+                let shut: u8 = if what == 1 { open_cell(g, q, b, global, flags, status, y0, cx, cy, cz, mut seen, mut clear) } else { 0 }
+                if shut == 1 {
+                    // fluid here and there, and no pressure: how far below 0 the density is does not matter
+                    let i: u64 = 0
+                    while i < size { std.simd.f64x4.store_slice(vs(-1.0), mut density, at + i); i += 4 }
+                    what = 0
+                } else if shut == 2 {
+                    whole_corners(g, code, k, regions, noise, tab, perm, sp, sf, outs, flats, mut corners, mut have, (cx.to_u64() * nz + cz.to_u64()) * ny + cy.to_u64(), mut m, mut w)
                     cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, u(out), cx, cy, cz, at, mut m, mut w, mut density)
                     what = 0
                 }
@@ -1159,11 +1290,13 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
     }
 }
 
-/// Whether every block of a cell without solid blocks is lava of the global fluid or clear air above all fluid levels around it.
+/// What a cell without solid blocks is: 0 when all of it is lava of the global fluid or clear air above all fluid levels around it, 1 when some may be
+/// a fluid but only one level is near, 2 when levels press on each other.
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 /// @derived net/minecraft/world/level/levelgen/Aquifer$FluidStatus.at
-priv fn open_cell(g: [i32], q: [i32], b: Boxes, global: [u8], flags: [u8], status: [i32], y0: i32, cx: i32, cy: i32, cz: i32, mut seen: [u8], mut clear: [i32]) -> bool {
-    if q.len() == 0 { return true }
+priv fn open_cell(g: [i32], q: [i32], b: Boxes, global: [u8], flags: [u8], status: [i32], y0: i32, cx: i32, cy: i32, cz: i32, mut seen: [u8], mut clear: [i32]) -> u8 {
+    if q.len() == 0 { return 0 }
+    let most: u8 = 0
     let x = u(cx * g[4])
     let z = u(cz * g[4])
     let end = u(g[4]) - 1
@@ -1174,11 +1307,14 @@ priv fn open_cell(g: [i32], q: [i32], b: Boxes, global: [u8], flags: [u8], statu
             for sz in b.z[z]..b.z[z + end] + 1 {
                 let box = band + sx.to_u64() * 2 + sz.to_u64()
                 if seen[box] == 0 { look(b, status, box, mut seen, mut clear) }
-                if y < clear[box] { return false }
+                if y < clear[box] {
+                    if seen[box] != 2 { return 2 }
+                    most = 1
+                }
             }
         }
     }
-    true
+    most
 }
 
 /// Finds from which height up every block of a box that is not solid is air: where the twelve levels around it are one, from that level;

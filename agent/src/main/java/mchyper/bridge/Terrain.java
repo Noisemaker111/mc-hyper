@@ -6,6 +6,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
+import java.nio.DoubleBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -206,6 +207,7 @@ public final class Terrain {
         MethodHandle status, centreAt, nextInt, pack, column, known, put, surface;
         int[][] offsets;
         Field level, type;
+        final Edge[] edges = new Edge[EDGES];
         final Spot[] spots = new Spot[SPOTS * 2];
         /** 0: nothing kept; heights below -32766 or above 32767 are not. */
         final long[] columns = new long[COLUMNS];
@@ -235,7 +237,18 @@ public final class Terrain {
         static boolean flat(int x, int z, int qx, int qz, int n) { int i = (x >> 2) - qx, j = (z >> 2) - qz; return i >= 0 && i < n && j >= 0 && j < n; }
     }
 
-    private static final int SPOTS = 1 << 15, COLUMNS = 1 << 16, COLUMN_BITS = 24;
+    /** The corners of a chunk's edge at one x and z, which the chunks beside it have too: every interpolator's values from the bottom up, and what `have` says of each. */
+    private static final class Edge {
+        final int x, z;
+        final double[] values;
+        final byte[] have;
+
+        Edge(int x, int z, double[] values, byte[] have) { this.x = x; this.z = z; this.values = values; this.have = have; }
+
+        static int at(int x, int z) { return ((x >> 2) * 0x9E3779B1 ^ (z >> 2) * 0x85EBCA77) >>> 13 & EDGES - 1; }
+    }
+
+    private static final int EDGES = 1 << 11, SPOTS = 1 << 15, COLUMNS = 1 << 16, COLUMN_BITS = 24;
 
     /** Where the surface height of a column (on the game's grid of 4) is kept, and the word it is kept as: the column and the height in one, so threads need no lock. */
     private static int columnAt(int x, int z) { return ((x >> 2) * 0x9E3779B1 ^ (z >> 2) * 0x85EBCA77) >>> 16 & COLUMNS - 1; }
@@ -254,7 +267,7 @@ public final class Terrain {
         /** The buffer's address, and its first one a cache line starts at; where in it the last chunk's blocks are. */
         long at0, at;
         int ids;
-        Mem centre, status, q, g, columns, levels, keep;
+        Mem centre, status, q, g, columns, levels, keep, have;
         int slots;
         final LongSet asked = new LongSet();
     }
@@ -628,10 +641,50 @@ public final class Terrain {
 
     public static void refuseHeights(String why) { Heights.refuse(why); }
 
+    /** Tells Blood which corners of the chunk's edge are known from the chunks beside it. */
+    private static void known(World w, Scratch s, long co, int points, int x0, int z0, boolean none) {
+        if (s.have == null || s.have.n < points) s.have = new Mem(points, 1);
+        for (int i = 0; i < points; i++) s.have.b.put(i, (byte) 0);
+        if (none) return;
+        int nxz = w.cellsXZ + 1, ny = w.cellsY + 1, slots = w.program.cornerCount;
+        DoubleBuffer to = null;
+        for (int x = 0; x < nxz; x++) for (int z = 0; z < nxz; z++) {
+            if (x > 0 && x < nxz - 1 && z > 0 && z < nxz - 1) continue;
+            int bx = x0 + x * w.cellW, bz = z0 + z * w.cellW, at = (x * nxz + z) * ny;
+            Edge e = w.edges[Edge.at(bx, bz)];
+            if (e == null || e.x != bx || e.z != bz) continue;
+            if (to == null) to = doubles(s, co);
+            for (int i = 0; i < slots; i++) { to.position(i * points + at); to.put(e.values, i * ny, ny); }
+            for (int y = 0; y < ny; y++) s.have.b.put(at + y, e.have[y]);
+        }
+    }
+
+    /** Keeps the corners of the chunk's edge for the chunks beside it. */
+    private static void keep(World w, Scratch s, long co, int points, int x0, int z0) {
+        int nxz = w.cellsXZ + 1, ny = w.cellsY + 1, slots = w.program.cornerCount;
+        DoubleBuffer from = doubles(s, co);
+        for (int x = 0; x < nxz; x++) for (int z = 0; z < nxz; z++) {
+            if (x > 0 && x < nxz - 1 && z > 0 && z < nxz - 1) continue;
+            int bx = x0 + x * w.cellW, bz = z0 + z * w.cellW, at = (x * nxz + z) * ny, i = Edge.at(bx, bz);
+            Edge e = w.edges[i];
+            if (e != null && e.x == bx && e.z == bz) continue;
+            e = new Edge(bx, bz, new double[slots * ny], new byte[ny]);
+            for (int k = 0; k < slots; k++) { from.position(k * points + at); from.get(e.values, k * ny, ny); }
+            for (int y = 0; y < ny; y++) e.have[y] = s.have.b.get(at + y);
+            w.edges[i] = e;
+        }
+    }
+
+    private static DoubleBuffer doubles(Scratch s, long at) {
+        ByteBuffer d = s.b.duplicate().order(java.nio.ByteOrder.nativeOrder());
+        d.position((int) (at - s.at0));
+        return d.asDoubleBuffer();
+    }
+
     private static boolean fill(World w, Object noise, boolean check, boolean live) throws Throwable {
         TerrainGraph.Program p = w.program;
         int blocks = 256 * w.cellsY * w.cellH, side = 5, nxz = w.cellsXZ + 1, ny = w.cellsY + 1;
-        int flats = Math.max(1, p.flatCount * side * side), corners = Math.max(1, p.cornerCount * nxz * nxz * ny);
+        int flats = Math.max(1, p.flatCount * side * side), points = nxz * nxz * ny, corners = Math.max(1, p.cornerCount * points);
         Scratch s = SCRATCH.get();
         // doubles: flats, corners, registers, beard, density; then ints; then ids
         long doubles = (long) flats + corners + p.doubles + 2L * blocks, bytes = doubles * 8 + p.ints * 4L + blocks + w.cellsXZ * w.cellsXZ * w.cellsY;
@@ -644,20 +697,22 @@ public final class Terrain {
         long fl = s.at, co = fl + flats * 8L, m = co + corners * 8L, be = m + p.doubles * 8L, de = be + blocks * 8L, wi = de + blocks * 8L, id = wi + p.ints * 4L, ki = id + blocks;
         int cells = w.cellsXZ * w.cellsXZ * w.cellsY;
         int x0 = integer(noise, "firstCellX") * w.cellW, z0 = integer(noise, "firstCellZ") * w.cellW, y0 = w.minCellY * w.cellH;
-        int[] g = {p.cap, integer(noise, "firstNoiseX"), integer(noise, "firstNoiseZ"), side, w.cellW, w.cellH, nxz, ny, w.cellsXZ, w.cellsXZ, w.cellsY, x0, y0, z0, p.blockCoords ? 1 : 0, 0};
+        int[] g = {p.cap, integer(noise, "firstNoiseX"), integer(noise, "firstNoiseZ"), side, w.cellW, w.cellH, nxz, ny, w.cellsXZ, w.cellsXZ, w.cellsY, x0, y0, z0, p.blockCoords ? 1 : 0, check ? 1 : 0};
         for (int i = 0; i < 16; i++) s.g.b.putInt(i * 4, g[i]);
         Object structures = field(noise, "beardifier");
         String shaped = shapedByMod(structures, x0, y0, z0, w.cellsY * w.cellH);
         if (shaped != null) { stay("a mod shapes its structures through " + shaped); return false; }
         boolean beard = beard(w, structures, s.b, (int) (be - s.at0), x0, y0, z0);
-        TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 2, p.sure.at, 2, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells));
+        known(w, s, co, points, x0, z0, check);
+        if (TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 4, p.sure.at, 2, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells)) != 0) throw new Unsupported("a corner is denser than its bound");
+        keep(w, s, co, points, x0, z0);
         if (check) corners(w, s.b, (int) (co - s.at0), x0, y0, z0);
         if (s.q == null) s.q = new Mem(6, 4);
         s.fresh = true;
         int slots = w.aquifer ? levels(w, noise, field(noise, "aquifer"), s, y0 - 1, de, blocks, ki, cells, m, wi, live) : 0;
         TerrainNative.done(TerrainNative.blocks(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells, p.result[0], s.q.at, w.aquifer ? 6 : 0, y0 - 1,
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells, p.result[0], s.q.at, w.aquifer ? 6 : 0, y0 - 1,
             s.centre == null ? s.q.at : s.centre.at, slots * 3L, s.status == null ? s.q.at : s.status.at, slots * 2L, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n,
             w.ore.at, w.ore.n, w.seeds.at, w.seeds.n, w.aquifer ? p.top[4] : 0, id, blocks));
         s.ids = (int) (id - s.at0);
