@@ -72,7 +72,7 @@ pub fn works_in(spell: std.json.Cursor, place: str) -> bool fails { std.json.Bad
 pub fn weapon_behind(slots: Vec<SessionSlot>, mut host: WorldHost, by: i32, direct: i32) -> ItemStack {
     if by == 0 { return ItemStack.empty() }
     if by != direct {
-        for a in host.mech.arrows.view_of() { if a.entity_id == direct { return if a.trident { ItemStack { item_id: a.item_id, count: 1, data: a.held } } else { ItemStack.empty() } } }
+        for a in host.mech.arrows.view_of() { if a.entity_id == direct { return shot_weapon(a) } }
         return ItemStack.empty()
     }
     if slot_of(slots, by) is .Some(si) { return held_stack(slots[si].conn) }
@@ -80,6 +80,47 @@ pub fn weapon_behind(slots: Vec<SessionSlot>, mut host: WorldHost, by: i32, dire
     if !host.preserved_entity_nbt.contains(by) { return ItemStack.empty() }
     let saved = mob_gear_in(mob_tags(host, mi), 0u64)
     if saved.is_empty() { ItemStack.empty() } else { read_slot(saved, mut host.books) }
+}
+
+/// What a shot was loosed from; a trident is its own weapon.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.getWeaponItem
+pub fn shot_weapon(a: ArrowEntity) -> ItemStack {
+    if a.trident { ItemStack { item_id: a.item_id, count: 1, data: a.held } } else if a.fired_from != 0 { ItemStack { item_id: a.fired_from, count: 1, data: a.held } } else { ItemStack.empty() }
+}
+
+/// What the enchantments on `weapon` make of `value` when it is used on nobody yet.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.itemContext
+pub fn weapon_gives(mut host: WorldHost, weapon: ItemStack, what: str, value: f32) -> f32 {
+    let r: JavaRandom = host.dice
+    let now: f32 = enchanted_alone(host.loot, weapon, what, value, mut r)
+    host.dice = r
+    now
+}
+
+/// How many ticks a shot burns for as it leaves; 0 when nothing lights it.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.onProjectileSpawned
+pub fn leaves_burning(data: LootData, weapon: ItemStack) -> i32 {
+    let most: i32 = 0
+    for e in enchant_list(weapon.data).view_of() {
+        let .Some(raw) = enchantment_json(data, e.id) else { continue }
+        let ticks: i32 = lit_by(std.json.Cursor.new(raw.view_of()), e.level) catch { std.json.Bad { .. } => 0 }
+        most = std.num.max(most, ticks)
+    }
+    most
+}
+
+priv fn lit_by(spell: std.json.Cursor, level: i32) -> i32 fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return 0 }
+    let .Some(list) = effects.opt_field("minecraft:projectile_spawned")? else { return 0 }
+    let most: i32 = 0
+    loop {
+        let .Some(one) = list.next_elem()? else { return most }
+        let effect = one.field("effect")?
+        if plain_name(effect.field("type")?.as_str()?) == "ignite" { most = std.num.max(most, (by_level(effect.field("duration")?, level)? * 20.0f32).to_i32()) }
+    }
 }
 
 /// What the enchantments on `weapon` make of `value` in this blow.

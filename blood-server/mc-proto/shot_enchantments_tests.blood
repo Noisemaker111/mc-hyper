@@ -1,0 +1,67 @@
+namespace mc_proto
+
+/// A shot by the player in slot 0 on its way to `eid`, a block off.
+priv fn shot_at(host: WorldHost, eid: i32, weapon: ItemStack) -> ArrowEntity {
+    let mi: u64 = mob_with_id(host, eid) ?? 0u64
+    let mv = host.mobs.mobs.view_of()
+    ArrowEntity { entity_id: 0, x: mv.x[mi] - 1.0, y: mv.y[mi] + 0.5, z: mv.z[mi], vx: 3.0, vy: 0.0, vz: 0.0, age_ticks: 0u16, active: true, owner: 900001, fired_from: weapon.item_id, held: weapon.data }
+}
+
+test "a shot carries its weapon's enchantments: power, fire, piercing and the bolts of a crossbow" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.loot.know_enchantments()
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.spawn_guard = 0
+        slots[0].conn.game_mode = 0
+        slots[0].conn.entity_id = 900001
+        slots[0].conn.held_slot = 0
+        slots[0].conn.x = 0.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 4.5
+        let cow: i32 = host.spawn_mob(mc_tick.parse_mob_kind("cow") ?? 0u8, 5.5, 200.0, 4.5, 0)
+        let b = Landed { victim: cow, by: 900001, direct: 0, source: DAMAGE_TYPE_ARROW, dim: 0u8 }
+
+        // Two points at three blocks a tick make six; Power V adds three to the two.
+        let plain: ItemStack = stack_named("bow", 1)
+        let strong: ItemStack = enchanted_stack("bow", [("power", 5), ("flame", 1), ("infinity", 1)])
+        shoot_arrow(mut slots, mut host, shot_at(host, cow, plain))
+        shoot_arrow(mut slots, mut host, shot_at(host, cow, strong))
+        let first: ArrowEntity = host.mech.arrows[0u64]
+        let second: ArrowEntity = host.mech.arrows[1u64]
+        b.direct = first.entity_id
+        assert shot_points(slots, mut host, first, b) == 6.0f32
+        b.direct = second.entity_id
+        assert shot_points(slots, mut host, second, b) == 15.0f32
+        assert first.burning == 0 && second.burning == 2000
+        assert !spares_arrow(mut host, plain) && spares_arrow(mut host, strong)
+
+        // It is gone in the one it struck, who burns.
+        host.mech.arrows.clear()
+        shoot_arrow(mut slots, mut host, shot_at(host, cow, strong))
+        step_arrows(mut slots, mut host)
+        assert host.mech.arrows.is_empty()
+        let ci: u64 = mob_with_id(host, cow) ?? 0u64
+        assert host.mech.mob_exposure[ci].fire_ticks == 100
+
+        // A piercing bolt goes on.
+        let pig: i32 = host.spawn_mob(mc_tick.parse_mob_kind("pig") ?? 0u8, 9.5, 200.0, 4.5, 0)
+        let keen: ItemStack = enchanted_stack("crossbow", [("piercing", 1)])
+        shoot_arrow(mut slots, mut host, shot_at(host, pig, keen))
+        step_arrows(mut slots, mut host)
+        assert host.mech.arrows.len() == 1u64 && host.mech.arrows[0u64].went_into == 1 && host.mech.arrows[0u64].vx > 2.0
+        host.mech.arrows.clear()
+
+        // Quick Charge winds five ticks faster a level; Multishot takes one arrow and looses three.
+        assert winding_ticks(mut host, stack_named("crossbow", 1)) == 25 && winding_ticks(mut host, enchanted_stack("crossbow", [("quick_charge", 3)])) == 10
+        slots[0].conn.hotbar[0] = enchanted_stack("crossbow", [("multishot", 1)])
+        slots[0].conn.hotbar[1] = stack_named("arrow", 5)
+        load_crossbow(mut slots, 0u64, 25, mut host)
+        assert slots[0].conn.hotbar[0].data.loaded == 3 && slots[0].conn.hotbar[1].count == 4
+        assert use_crossbow(mut slots, 0u64, mut host)
+        assert host.mech.arrows.len() == 3u64 && slots[0].conn.hotbar[0].data.damage == 3
+        host.release()
+    }
+}
