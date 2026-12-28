@@ -227,7 +227,6 @@ final class AskCommands {
         for (var h : List.copyOf(s.getTrackedPlayers())) s.resetAllPlayerScores(h);
         for (var b : List.copyOf(server.getCustomBossEvents().getEvents())) { b.removeAllPlayers(); server.getCustomBossEvents().remove(b); }
         for (var k : server.getCommandStorage().keys().toList()) server.getCommandStorage().set(k, new CompoundTag());
-        ((Map<?, ?>) Vanilla.get(net.minecraft.world.level.storage.CommandStorage.class, server.getCommandStorage(), "namespaces")).clear();
         for (long c : level.getForcedChunks().toLongArray()) level.setChunkForced(ChunkPos.getX(c), ChunkPos.getZ(c), false);
         var l = server.getPlayerList();
         for (Object of : List.of(l.getWhiteList(), l.getBans(), l.getIpBans(), l.getOps())) ((Map<?, ?>) Vanilla.get(net.minecraft.server.players.StoredUserList.class, of, "map")).clear();
@@ -388,7 +387,7 @@ final class AskCommands {
         Vanilla.boot(Path.of(System.getProperty("java.io.tmpdir"), "world"));
         level = AskMobs.level = Scene.level; server = Vanilla.server;
         Watch.times = 2; only = System.getProperty("only");
-        Scene.open("commands", args[0]);
+        String family = "commands" + (System.getProperty("part") == null ? "" : "-" + System.getProperty("part")); Scene.open(family, args[0]);
         start();
         Watch.deep = true;
         new Scene().fill(-4, -1, -4, 4, -1, 4, Blocks.STONE.defaultBlockState()).lay();
@@ -402,7 +401,7 @@ final class AskCommands {
         System.out.println("never works: " + String.join(" | ", fails));
         Watch.refused.forEach((k, n) -> System.out.println("vanilla cannot: " + n + "x " + k));
         System.out.println(Watch.unsteady + " values hang on dice no seed reaches");
-        Scene.close("commands");
+        Scene.close(family);
         Runtime.getRuntime().halt(0);
     }
 }

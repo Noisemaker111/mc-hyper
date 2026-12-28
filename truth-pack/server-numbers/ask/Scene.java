@@ -142,6 +142,8 @@ final class Scene {
         }
         return out == null ? "" : out.toString();
     }
+    /** The same of something that may put blocks straight into the ground (an ore), which marks no chunk as changed. */
+    static String changesUnderneath() { for (int c = 0; c < 4; c++) level.getChunk(c & 1, c >> 1).setUnsaved(true); return changes(); }
     /** The ticks waited for, as `~x,y,z,b or f,ticks from now,priority`, in the order of the text. */
     static String waits() {
         var out = new TreeSet<String>();

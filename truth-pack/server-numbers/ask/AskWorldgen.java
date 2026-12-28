@@ -98,17 +98,24 @@ final class AskWorldgen {
         for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++) text.append(states(c, x, z, w.tall.getMinBuildHeight(), w.tall.getHeight())).append(';');
         return "columns=" + states(c, 0, 0, w.tall.getMinBuildHeight(), w.tall.getHeight()) + ";" + states(c, 7, 9, w.tall.getMinBuildHeight(), w.tall.getHeight()) + ";" + states(c, 15, 15, w.tall.getMinBuildHeight(), w.tall.getHeight()) + " all=" + sum(text);
     }
+    /** The land alone, with no structure for it to make room for. The level's own would wait for this very thread to look one up. */
+    static final StructureManager BARE = new StructureManager(level(), null, null) { @Override public List<StructureStart> startsForStructure(ChunkPos at, Predicate<Structure> which) { return List.of(); } };
+    static ServerLevel level() { return Scene.level; }
     static ProtoChunk chunk(World w, ChunkPos at, boolean surface) throws Exception {
         var c = new ProtoChunk(at, UpgradeData.EMPTY, w.tall, Vanilla.registries.registryOrThrow(Registries.BIOME), null);
-        w.gen.createBiomes(w.dice, Blender.empty(), level.structureManager(), c).get();
-        w.gen.fillFromNoise(Blender.empty(), w.dice, level.structureManager(), c).get();
-        if (surface) w.gen.buildSurface(c, new WorldGenerationContext(w.gen, w.tall), w.dice, level.structureManager(), biomes(w), Vanilla.registries.registryOrThrow(Registries.BIOME), Blender.empty());
+        w.gen.createBiomes(w.dice, Blender.empty(), BARE, c).get();
+        c.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES);
+        w.gen.fillFromNoise(Blender.empty(), w.dice, BARE, c).get();
+        if (surface) w.gen.buildSurface(c, new WorldGenerationContext(w.gen, w.tall), w.dice, BARE, biomes(w), Vanilla.registries.registryOrThrow(Registries.BIOME), Blender.empty());
         return c;
     }
     static BiomeManager biomes(World w) { return new BiomeManager((x, y, z) -> w.gen.getBiomeSource().getNoiseBiome(x, y, z, w.dice.sampler()), BiomeManager.obfuscateSeed(w.seed)); }
     static final int[][] CHUNKS = { { 0, 0 }, { 40, -25 }, { -300, 180 } };
+    /** Whole chunks take minutes, so each of `-Dpart=<n>/<of>` runs asks its share of them. */
+    static final int[] PART = Arrays.stream(System.getProperty("part", "0/1").split("/")).mapToInt(Integer::parseInt).toArray(); static int turn;
+    static boolean mine() { return turn++ % PART[1] == PART[0]; }
     static void terrain() throws Exception {
-        for (var h : all(Registries.NOISE_SETTINGS)) for (long seed : SEEDS) for (int[] at : CHUNKS) each("terrain/" + name(h), () -> {
+        for (var h : all(Registries.NOISE_SETTINGS)) for (long seed : SEEDS) if (mine()) for (int[] at : CHUNKS) each("terrain/" + name(h), () -> {
             World w = world(h.key(), seed);
             String told = "world=" + seed + " chunk=" + at[0] + "," + at[1];
             var c = chunk(w, new ChunkPos(at[0], at[1]), false);
@@ -118,7 +125,7 @@ final class AskWorldgen {
             ask("terrain", name(h), told + " asked=stone", whole(c, w));
             ask("terrain", name(h), told + " asked=surface", whole(chunk(w, new ChunkPos(at[0], at[1]), true), w));
         });
-        for (var h : all(Registries.CONFIGURED_CARVER)) for (long seed : SEEDS) for (int[] at : CHUNKS) each("carver/" + name(h), () -> {
+        for (var h : all(Registries.CONFIGURED_CARVER)) for (long seed : SEEDS) if (mine()) for (int[] at : CHUNKS) each("carver/" + name(h), () -> {
             World w = world(name(h).startsWith("nether") ? NoiseGeneratorSettings.NETHER : NoiseGeneratorSettings.OVERWORLD, seed);
             var c = chunk(w, new ChunkPos(at[0], at[1]), true);
             var before = new BlockState[16 * 16 * w.tall.getHeight()];
@@ -170,21 +177,40 @@ final class AskWorldgen {
         GROUNDS.put("cave-water", new Scene().fill(-12, -6, -12, 12, 12, 12, block("stone")).fill(-5, 0, -5, 5, 6, 5, block("water")));
         GROUNDS.put("air", new Scene().put(12, -6, 12, block("stone")));
     }
+    /** Height maps only new land keeps are made when first asked for and never again: what they say must not hang on an earlier question. */
+    static void freshHeights() {
+        for (int x = 0; x < 3; x++) for (int z = 0; z < 3; z++) { var maps = (Map<?, ?>) Vanilla.get(ChunkAccess.class, level.getChunk(x, z), "heightmaps"); maps.remove(Heightmap.Types.WORLD_SURFACE_WG); maps.remove(Heightmap.Types.OCEAN_FLOOR_WG); }
+    }
+    /** Makes a biome of all the land about the scene. */
+    static void allOf(Holder<Biome> b) {
+        for (int x = 0; x < 3; x++) for (int z = 0; z < 3; z++) { var chunk = level.getChunk(x, z); for (int y = -64; y < 320; y += 16) chunk.getSection(chunk.getSectionIndex(y)).fillBiomesFromNoise((qx, q, qz, climate) -> b, null, 0, 0, 0); }
+    }
+    /** The side of its trunk a bee nest hangs on is shuffled by dice no world has a say in, so of a nest only the height is said, at the end. */
+    static String nests(String blocks) {
+        String nest = "," + Block.getId(Blocks.BEE_NEST.defaultBlockState().setValue(BeehiveBlock.FACING, Direction.SOUTH));
+        var out = new ArrayList<String>(); var last = new ArrayList<String>();
+        for (String b : blocks.split(" ")) if (b.endsWith(nest)) last.add("~," + b.split(",")[1] + ",~" + nest); else out.add(b);
+        out.addAll(last); return String.join(" ", out);
+    }
+    /** This run's share of the features. */
+    static List<Holder.Reference<ConfiguredFeature<?, ?>>> share() { var all = all(Registries.CONFIGURED_FEATURE); return IntStream.range(0, all.size()).filter(i -> i % PART[1] == PART[0]).<Holder.Reference<ConfiguredFeature<?, ?>>>mapToObj(all::get).toList(); }
     static void features(ChunkGenerator flat) throws Exception {
+        // Down to the bottom of the world: a spike of ice goes on under the scene, and what is not seen is not put back either.
+        Scene.flat(264, 38);
         grounds();
         var found = new HashMap<String, Integer>();
         // Each ground is laid once, and every feature tried on it.
         for (var g : GROUNDS.entrySet()) {
             g.getValue().lay();
-            for (var h : all(Registries.CONFIGURED_FEATURE)) {
+            for (var h : share()) {
                 if (found.getOrDefault(name(h), 0) >= 12) continue;
                 int here = 0;
                 for (int n = 0; n < 4 && here < 3; n++) for (int y : g.getKey().startsWith("cave") ? new int[] { 0, 6 } : g.getKey().startsWith("solid") ? new int[] { 4 } : g.getKey().equals("lake") || g.getKey().equals("sea") ? new int[] { 0, -4 } : new int[] { 0 }) {
                     long seed = Scene.seed(n);
                     String[] said = { null };
                     each("feature/" + name(h), () -> {
-                        try { Watch.dice(seed); boolean did = h.value().place(level, flat, RandomSource.create(seed), Scene.MID.above(y)); String blocks = Scene.changes(); if (did || !blocks.isEmpty()) said[0] = "did=" + did + (blocks.isEmpty() ? "" : " blocks=" + blocks.replace(' ', '+')); }
-                        finally { AskMobs.clean(); }
+                        try { Watch.dice(seed); freshHeights(); boolean did = h.value().place(level, flat, RandomSource.create(seed), Scene.MID.above(y)); String blocks = nests(did ? Scene.changesUnderneath() : Scene.changes()); if (did || !blocks.isEmpty()) said[0] = "did=" + did + (blocks.isEmpty() ? "" : " blocks=" + blocks.replace(' ', '+')); }
+                        finally { AskMobs.clean(); if (said[0] != null) Scene.settle(); }
                     });
                     if (said[0] == null) continue;
                     here++; found.merge(name(h), 1, Integer::sum);
@@ -192,7 +218,45 @@ final class AskWorldgen {
                 }
             }
         }
-        System.out.println("features that grow on no ground: " + all(Registries.CONFIGURED_FEATURE).stream().map(AskWorldgen::name).filter(n -> !found.containsKey(n)).toList());
+        rare(flat, found);
+        System.out.println("features that grow on no ground: " + share().stream().map(AskWorldgen::name).filter(n -> !found.containsKey(n)).toList());
+    }
+    /** What none of the grounds suits is tried at every height and from a corner of these, which have a wall with one hole, dirt laid
+     *  bare, a shore, ice in the sea, a corridor and a deep hill. */
+    static void rare(ChunkGenerator flat, Map<String, Integer> found) throws Exception {
+        Scene.raise(40); Scene.flat(104, 38);
+        var grounds = new ArrayList<Scene>();
+        for (String b : List.of("stone", "netherrack", "packed_ice")) grounds.add(new Scene().fill(-12, -6, -12, 12, 14, 12, block(b)).fill(0, 0, 0, 1, 0, 0, block("air")));
+        for (String b : List.of("dirt", "netherrack", "basalt")) grounds.add(new Scene().fill(-12, -6, -12, 12, -1, 12, block(b)));
+        grounds.add(new Scene().fill(-12, -6, -12, 12, -1, 12, block("sand")).fill(-12, -1, 1, 12, -1, 1, block("water")));
+        grounds.add(new Scene().fill(-12, -6, -12, 12, -5, 12, block("gravel")).fill(-12, -4, -12, 12, 6, 12, block("water")).fill(1, -4, -12, 2, 6, 12, block("packed_ice")));
+        grounds.add(new Scene().fill(-12, -6, -12, 12, 14, 12, block("stone")).fill(-12, 0, 0, 12, 1, 0, block("air")));
+        grounds.add(new Scene().fill(-12, -26, -12, 12, 6, 12, block("stone")));
+        var left = share().stream().filter(h -> !found.containsKey(name(h))).toList();
+        for (Scene g : grounds) {
+            g.lay();
+            for (var h : left) {
+                int here = 0;
+                for (int side : new int[] { 0, -8 }) for (int y = 6; y >= -6 && here < 4; y--) for (int n = 0; n < 6 && here < 4; n++) {
+                    if (found.getOrDefault(name(h), 0) >= 12) break;
+                    long seed = Scene.seed(n); int at = y;
+                    String[] said = { null };
+                    each("feature/" + name(h), () -> {
+                        try { Watch.dice(seed); freshHeights(); boolean did = h.value().place(level, flat, RandomSource.create(seed), Scene.MID.offset(side, at, side)); String blocks = nests(did ? Scene.changesUnderneath() : Scene.changes()); if (!blocks.isEmpty()) said[0] = "did=" + did + " blocks=" + blocks.replace(' ', '+'); }
+                        finally { AskMobs.clean(); if (said[0] != null) Scene.settle(); }
+                    });
+                    if (said[0] == null) continue;
+                    here++; found.merge(name(h), 1, Integer::sum);
+                    ask("feature", name(h), "seed=" + seed + " y=" + y + " side=" + side + " height=" + Scene.MID.getY(), said[0]);
+                }
+            }
+        }
+        Scene.raise(200);
+    }
+    /** Flat ground as deep and as high as another world's: rules count heights in the world a feature is for. */
+    static ChunkGenerator flat(ChunkGenerator like, int low, int deep) { return new FlatLevelSource(((FlatLevelSource) like).settings()) { @Override public int getSeaLevel() { return 63; } @Override public int getMinY() { return low; } @Override public int getGenDepth() { return deep; } }; }
+    static void places(ChunkGenerator flat) throws Exception {
+        if (GROUNDS.isEmpty()) grounds();
         // Where a placed one goes: the places its rules pick in the scene's chunk, on two grounds, in a biome that has it.
         for (String g : List.of("grass_block", "cave-stone", "sea")) {
             GROUNDS.get(g).lay();
@@ -200,11 +264,13 @@ final class AskWorldgen {
                 long seed = Scene.seed(n);
                 each("placed-feature/" + name(h), () -> {
                     var in = all(Registries.BIOME).stream().filter(b -> b.value().getGenerationSettings().hasFeature(h.value())).findFirst();
-                    if (in.isPresent()) AskSpawns.biome(in.get());
-                    var with = new PlacementContext(level, flat, Optional.of(h.value())); var dice = RandomSource.create(seed);
-                    Stream<BlockPos> at = Stream.of(new BlockPos(Scene.MID.getX() & ~15, level.getMinBuildHeight(), Scene.MID.getZ() & ~15));
+                    freshHeights(); if (in.isPresent()) allOf(in.get());
+                    int of = in.isEmpty() ? 0 : IntStream.range(0, 3).filter(i -> world(PLACES.get(i), 0).gen.getBiomeSource().possibleBiomes().contains(in.get())).findFirst().orElse(0);
+                    var over = of == 0 ? flat : flat(flat, 0, 128);
+                    var with = new PlacementContext(level, over, Optional.of(h.value())); var dice = RandomSource.create(seed);
+                    Stream<BlockPos> at = Stream.of(new BlockPos(Scene.MID.getX() & ~15, over.getMinY(), Scene.MID.getZ() & ~15));
                     for (PlacementModifier m : h.value().placement()) at = at.flatMap(p -> m.getPositions(with, dice, p));
-                    ask("placed-feature", name(h), "seed=" + seed + " biome=" + in.map(AskWorldgen::name).orElse("any"), "at=" + at.limit(400).map(p -> (p.getX() & 15) + "," + p.getY() + "," + (p.getZ() & 15)).collect(Collectors.joining("+")));
+                    ask("placed-feature", name(h), "seed=" + seed + " in=" + PLACES.get(of).location().getPath() + " biome=" + in.map(AskWorldgen::name).orElse("any"), "at=" + at.limit(400).map(p -> (p.getX() & 15) + "," + p.getY() + "," + (p.getZ() & 15)).collect(Collectors.joining("+")));
                 });
             }
         }
@@ -288,19 +354,19 @@ final class AskWorldgen {
 
     public static void main(String[] args) throws Exception {
         level = AskMobs.level = AskSpawns.level = Scene.level;
-        String part = System.getProperty("only", "");
-        Scene.open("worldgen", args[0]);
+        String part = System.getProperty("only", ""), family = "worldgen" + (part.isEmpty() ? "" : "-" + part) + (PART[1] == 1 ? "" : "-" + PART[0]);
+        Scene.open(family, args[0]);
         ChunkMap map = level.getChunkSource().chunkMap;
         var with = (WorldGenContext) Vanilla.get(ChunkMap.class, map, "worldGenContext");
         // Its flat ground reaches from as low, and its sea stands as high, as the real world's.
         var flat = new FlatLevelSource(((FlatLevelSource) with.generator()).settings()) { @Override public int getSeaLevel() { return 63; } @Override public int getMinY() { return -64; } };
         Vanilla.set(ChunkMap.class, map, "worldGenContext", new WorldGenContext(with.level(), flat, with.structureManager(), with.lightEngine(), with.mainThreadMailBox()));
-        for (var j : new TreeMap<String, Job>(Map.of("a-noises", AskWorldgen::noises, "b-layout", AskWorldgen::layout, "c-terrain", AskWorldgen::terrain, "d-features", () -> features(flat), "e-structures", AskWorldgen::structures)).entrySet()) {
+        for (var j : new TreeMap<String, Job>(Map.of("a-noises", AskWorldgen::noises, "b-layout", AskWorldgen::layout, "c-terrain", AskWorldgen::terrain, "d-features", () -> features(flat), "e-structures", AskWorldgen::structures, "f-places", () -> places(flat))).entrySet()) {
             if (!j.getKey().contains(part)) continue;
             long from = System.nanoTime(); j.getValue().run(); System.out.println(j.getKey() + ": " + (System.nanoTime() - from) / 1_000_000_000 + " s");
         }
         Watch.refused.forEach((k, n) -> System.out.println("vanilla cannot: " + n + "x " + k));
-        Scene.close("worldgen");
+        Scene.close(family);
         Runtime.getRuntime().halt(0);
     }
 }
