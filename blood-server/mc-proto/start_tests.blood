@@ -1,0 +1,19 @@
+/// The server starts and answers one server-list ping, as `blood-server/app` starts it: arguments in, a real socket, a
+/// stop by SIGTERM out.
+namespace mc_proto
+
+test "the server starts, answers a ping and stops" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let answer = "/tmp/mc-hyper-ping-${std.sys.Process.pid()}"
+        // A handshake that asks for the status, then the status request. The caller goes on alone, and stops this process.
+        let ping = "( for i in $(seq 100); do exec 3<>/dev/tcp/127.0.0.1/25599 && break; sleep 0.1; done; [ -e /dev/fd/3 ] || exit; printf '\\x08\\x00\\xff\\x05\\x01a\\x63\\xff\\x01\\x01\\x00' >&3; timeout 5 head -c 100 <&3 > $1; kill -TERM $2 ) >/dev/null 2>&1 &"
+        let cmd = std.sys.command("bash")
+        for a in ["-c", ping, "ping", answer.clone(), "${std.sys.Process.pid()}"] { std.sys.arg(mut cmd, a) }
+        let _asked = std.sys.Process.run(cmd)?
+        let args: Vec<str> = ["server", "--host", "127.0.0.1", "--port", "25599"]
+        assert run_server(args.view_of()) == 0u8
+        let said = std.text.from_utf8_lossy(std.sys.Fs.read(answer.clone())?.view_of())
+        std.sys.Fs.remove(answer)?
+        assert said.contains("\"protocol\":767")
+    }
+}
