@@ -295,7 +295,7 @@ priv fn unpacked(move tag: anvil.NbtCompound) -> anvil.NbtCompound {
 /// An entity's saved form.
 ///
 /// @derived net/minecraft/world/entity/Entity.saveWithoutId
-priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<anvil.NbtCompound> {
+priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<anvil.NbtCompound> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if p.among is .Players { return .Some(player_tags(slots[p.id.to_i64().to_u64()].conn, anvil.NbtCompound.with_capacity(48u64), mut host.books)) }
     for r in entity_records(host, p.dim, entity_chunk(p.x, p.z)) {
         if r.entity_num == p.id && mc_world.save_entity_tag(r) is .Compound { compound: c } {
@@ -305,7 +305,8 @@ priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> 
             return .Some(move own)
         }
     }
-    .None
+    // A mod's creature lives in the mods' world, and says it itself.
+    pack_entity_data(p.id, mut host)
 }
 
 /// @derived net/minecraft/nbt/NumericTag.getAsDouble
@@ -324,7 +325,7 @@ priv fn number_in(tag: anvil.NbtTag) -> Option<f64> {
 /// What a `block <x y z>` or an `entity <target>` holds, how a command names it, and how many words that took.
 ///
 /// @derived net/minecraft/server/commands/data/DataCommands.TARGET_PROVIDERS
-pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(anvil.NbtCompound, Vec<str>, u64), str> {
+pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(anvil.NbtCompound, Vec<str>, u64), str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens[0] == "block" {
         if tokens.len() < 4u64 { return .Err(refused("argument.pos3d.incomplete", [])) }
         let .Some(pos) = block_argument(tokens[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
@@ -341,7 +342,7 @@ pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut hos
 /// How many tags of a block or an entity a path finds.
 ///
 /// @derived net/minecraft/server/commands/ExecuteCommand.checkMatchingData
-pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(u64, u64), str> {
+pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let (data, _, used) = match data_source(asker, tokens, slots, mut host) { .Ok(d) => d, .Err(why) => return .Err(why) }
     if tokens.len() <= used { return .Err(refused("command.unknown.argument", [])) }
     let .Some(steps) = read_path(tokens[used]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
@@ -351,7 +352,7 @@ pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host
 /// `/data get <block|entity> <target> [<path> [<scale>]]`.
 ///
 /// @derived net/minecraft/server/commands/data/DataCommands.getData
-pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 3u64 { return refused("command.unknown.command", []) }
     if tokens[1] != "get" { return cannot("This server can only `/data get` so far") }
     let (data, named, used) = match data_source(asker, tokens[2u64..tokens.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return why }

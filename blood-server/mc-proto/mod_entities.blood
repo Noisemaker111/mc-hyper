@@ -267,6 +267,30 @@ pub fn pack_summon(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut
     }
 }
 
+/// What a mod's entity saves of itself, as its own code writes it. None when the entity is not one of the mods'.
+///
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+pub fn pack_entity_data(id: i32, mut host: WorldHost) -> Option<anvil.NbtCompound> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let object: u32 = for e in host.pack.side.entities.view_of() { if e.id == id { break e.object } } else { return .None }
+    let saved = try pack_saved_entity(object, mut host)
+    host.pack.let_go()
+    match saved {
+        .Ok(tag) => .Some(tag)
+        .Err(.Stopped { why }) => {
+            host.pack.error = why.clone()
+            std.sys.Stdio.eprintln("mchyper-blood: a mod's entity could not say what it holds: $why")
+            .None
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+priv fn pack_saved_entity(object: u32, mut host: WorldHost) -> anvil.NbtCompound needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let tag = host.pack.temporary("net/minecraft/class_2487", "()V", [])?
+    let _saved = pack_call(mut host, object, "method_5647", "(Lnet/minecraft/class_2487;)Lnet/minecraft/class_2487;", [.Ref { id: tag }])?
+    pack_read_tag(mut host, tag)?
+}
+
 /// @derived net/minecraft/world/entity/Entity.kill
 priv fn pack_kill_entities(ids: [i32], mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     pack_sync_blocks(mut host)?
