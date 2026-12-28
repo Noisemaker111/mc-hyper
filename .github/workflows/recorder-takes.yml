@@ -1,0 +1,41 @@
+name: recorder-takes
+# The recorder's new takes of the modded rounds, on clean machines. Lives only on its own branch, which is never merged.
+on:
+  push:
+    branches: [recorder-take-runs]
+permissions:
+  contents: read
+jobs:
+  takes:
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [neoforge, fabric, fabric-few]
+    name: ${{ matrix.round }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Nine takes of the stock server
+        env:
+          ROUND: ${{ matrix.round }}
+          TRUTH_RAW: ${{ runner.temp }}/raw/hyper-server
+        run: |
+          (cd blood-refract/e2e && bun install --ignore-scripts)
+          # Making the world also asks the game for every name it has; the recorded world itself stays.
+          bun truth-pack/server/record-any.ts world "$ROUND"
+          git checkout -q truth-pack
+          for try in 1 2 3 4; do bun truth-pack/server/record-any.ts "$ROUND" 9 && break; done
+          bun truth-pack/server/record-any.ts derive "$ROUND"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.round }}
+          path: |
+            ${{ runner.temp }}/raw/hyper-server-wide/**
+            truth-pack/server/pack/wide-${{ matrix.round }}.json.gz
