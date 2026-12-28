@@ -1,0 +1,35 @@
+/// Clicks with a thing in hand (ask/AskPlacing.java), sent in where a player's own click packet comes in.
+namespace mc_proto
+
+fn Asking.answer_click(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let item: i32 = a.number().to_i32()
+    let count: i32 = a.number().to_i32()
+    let x: i32 = a.number().to_i32()
+    let y: i32 = a.number().to_i32()
+    let z: i32 = a.number().to_i32()
+    let face: i32 = a.number().to_i32()
+    let n: [f32; 5] = [0.0f32; 5]
+    for i in 0u64..5u64 { n[i] = a.number().to_f64().to_f32() / 100.0f32 }
+    let sneaks: bool = a.number() == 1i64
+    host.dice = JavaRandom.from_long(0i64)
+    slots.clear()
+    slots.push(empty_session_slot())
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.game_mode = 0
+    slots[0].conn.x = ASKED_X.to_f64() + 0.5
+    slots[0].conn.y = ASKED_Y.to_f64() + 20.0
+    slots[0].conn.z = ASKED_Z.to_f64() + 0.5
+    slots[0].conn.yaw = n[3]
+    slots[0].conn.pitch = n[4]
+    slots[0].conn.sneaking = sneaks
+    slots[0].conn.held_slot = 0
+    slots[0].conn.hotbar[0] = ItemStack { item_id: item, count }
+    let clicked = mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y + y, z: ASKED_Z + z }
+    dispatch_client_actions(mut slots, 0u64, [ClientAction.PlaceBlock { clicked, face, cursor: (n[0], n[1], n[2]), sequence: 1, offhand: false }], mut host)
+    let before: u64 = out.len()
+    a.changes(mut host, mut out, true)
+    if out.len() == before { return }
+    let left: ItemStack = slots[0].conn.hotbar[0]
+    out.push_str(if left.is_empty() { " =0,0,0" } else { " =${left.item_id},${left.count},${left.data.damage}" })
+}
