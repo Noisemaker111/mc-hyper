@@ -421,7 +421,7 @@ priv fn shift_takes(block: u8, i: u64, item: ItemStack, book: RecipeBook) -> boo
     // A beacon takes a shift-clicked payment only one item at a time.
     if block == BLOCK_MENU_BEACON { return item.count == 1 }
     if is_cooker(block) {
-        let kind: u8 = if block == BLOCK_MENU_FURNACE { COOK_SMELTING } else if block == BLOCK_MENU_BLAST_FURNACE { COOK_BLASTING } else { COOK_SMOKING }
+        let kind: u8 = cooker_kind(block)
         return if book.cooked(item.item_id, kind).is_some() { i == 0u64 } else { i == 1u64 && fuel_ticks(id) > 0i16 }
     }
     true
@@ -1082,18 +1082,49 @@ pub fn menu_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContain
     store_cells(mut slots[actor_idx].conn, mut host, parts.view_of(), cells.view_of())
     send_window(mut slots[actor_idx].conn, host)
     if is_station(block) || block == BLOCK_MENU_ENDER_CHEST { return }
-    // Everyone else looking into the same block sees the change.
+    tell_lookers(mut slots, actor_idx, parts.view_of(), host)
+    if !thrown.is_empty() {
+        let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+        throw_item(mut slots, actor_idx, thrown, hs, mut host)
+    }
+}
+
+/// Everyone else looking into the same block sees the change.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+priv fn tell_lookers(mut slots: Vec<SessionSlot>, actor_idx: u64, parts: [mc_world.BlockPos], host: WorldHost) {
     let dim: u8 = slots[actor_idx].conn.dimension
     for i in 0u64..slots.len() {
         if i == actor_idx || !slots[i].active || slots[i].conn.open_window_id == 0u8 || slots[i].conn.dimension != dim { continue }
         let kind: u8 = slots[i].conn.open_container_kind
         if kind != CONTAINER_STORAGE && kind != CONTAINER_FURNACE && kind != CONTAINER_BREWING_STAND { continue }
-        if parts.contains(slots[i].conn.open_container_pos) { send_window(mut slots[i].conn, host) }
+        if parts.to_vec().contains(slots[i].conn.open_container_pos) { send_window(mut slots[i].conn, host) }
     }
-    if !thrown.is_empty() {
-        let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-        throw_item(mut slots, actor_idx, thrown, hs, mut host)
-    }
+}
+
+/// What a cooker of this block cooks by.
+///
+/// @derived net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.<init>
+fn cooker_kind(block: u8) -> u8 { if block == BLOCK_MENU_FURNACE { COOK_SMELTING } else if block == BLOCK_MENU_BLAST_FURNACE { COOK_BLASTING } else { COOK_SMOKING } }
+
+/// What goes in, the fuel and what came out of the furnace a player looks into.
+///
+/// @derived net/minecraft/world/inventory/AbstractFurnaceMenu.<init>
+fn furnace_slots(conn: ConnState, host: WorldHost) -> Vec<ItemStack> {
+    let parts = open_parts(conn, host)
+    window_cells(conn, host, parts.view_of()).slice(0u64, 3u64)
+}
+
+/// Puts a furnace's three slots back beside the player's inventory as it now is, and shows it to all who look into it.
+///
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+fn store_furnace_slots(mut slots: Vec<SessionSlot>, si: u64, three: [ItemStack], mut host: WorldHost) {
+    let parts = open_parts(slots[si].conn, host)
+    let cells = window_cells(slots[si].conn, host, parts.view_of())
+    for i in 0u64..3u64 { cells[i] = three[i] }
+    store_cells(mut slots[si].conn, mut host, parts.view_of(), cells.view_of())
+    send_window(mut slots[si].conn, host)
+    tell_lookers(mut slots, si, parts.view_of(), host)
 }
 
 /// What a click took out of the slots things are made in: it is counted, and a furnace gives the experience of all it cooked

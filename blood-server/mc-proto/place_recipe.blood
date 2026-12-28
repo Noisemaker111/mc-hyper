@@ -29,7 +29,7 @@ pub struct PlacedRecipe {
 /// as often as there is enough of it.
 ///
 /// @derived net/minecraft/world/entity/player/StackedContents$RecipePicker
-priv struct RecipePicker {
+pub struct RecipePicker {
     stock: Map<i32, i32>
     /// Every ingredient, blank ones too, and those that are not.
     all: Vec<u64>
@@ -42,7 +42,7 @@ priv struct RecipePicker {
 
 /// @derived net/minecraft/world/entity/player/StackedContents$RecipePicker.<init>
 /// @derived net/minecraft/world/entity/player/StackedContents$RecipePicker.getUniqueAvailableIngredientItems
-priv fn RecipePicker.new(stock: Map<i32, i32>, ingredients: [u64], book: RecipeBook) -> RecipePicker {
+pub fn RecipePicker.new(stock: Map<i32, i32>, ingredients: [u64], book: RecipeBook) -> RecipePicker {
     let wants: Vec<u64> = []
     let items: Vec<i32> = []
     for choice in ingredients {
@@ -109,7 +109,7 @@ priv fn RecipePicker.search(mut p: RecipePicker, each: i32) -> bool {
 /// Whether everything is there `each` times over, and then the thing for each ingredient, 0 for a blank one.
 ///
 /// @derived net/minecraft/world/entity/player/StackedContents$RecipePicker.tryPick
-priv fn RecipePicker.pick(mut p: RecipePicker, each: i32) -> Option<Vec<i32>> {
+pub fn RecipePicker.pick(mut p: RecipePicker, each: i32) -> Option<Vec<i32>> {
     if each <= 0 { return .Some([]) }
     let served: u64 = 0u64
     let seen: u64 = p.wants.len() + p.items.len()
@@ -148,7 +148,7 @@ priv fn RecipePicker.pick(mut p: RecipePicker, each: i32) -> Option<Vec<i32>> {
 ///
 /// @derived net/minecraft/world/entity/player/StackedContents$RecipePicker.tryPickAll
 /// @derived net/minecraft/world/entity/player/StackedContents$RecipePicker.getMinIngredientCount
-priv fn RecipePicker.most(mut p: RecipePicker, book: RecipeBook) -> i32 {
+pub fn RecipePicker.most(mut p: RecipePicker, book: RecipeBook) -> i32 {
     let least: i32 = 2147483646
     for choice in p.wants.view_of() {
         let best: i32 = 0
@@ -373,4 +373,62 @@ pub fn place_recipe(mut table: RecipeTable, mut inv: Vec<ItemStack>, mut offhand
     }
     lay_recipe(mut table, mut inv, shape, laid.view_of(), count)
     out
+}
+
+/// A player clicked a recipe in the book of the window that is open. Only what they unlocked counts, and only a recipe of
+/// the window's own kind.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handlePlaceRecipe
+/// @derived net/minecraft/world/inventory/RecipeBookMenu.handlePlacement
+/// @derived net/minecraft/world/inventory/InventoryMenu.recipeMatches
+/// @derived net/minecraft/world/inventory/CraftingMenu.recipeMatches
+/// @derived net/minecraft/world/inventory/AbstractFurnaceMenu.recipeMatches
+pub fn recipe_clicked(mut slots: Vec<SessionSlot>, si: u64, window: u8, name: str, all: bool, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let kind: u8 = slots[si].conn.open_container_kind
+    if window != slots[si].conn.open_window_id || slots[si].conn.game_mode == 3 || !slots[si].conn.unlocked.known.contains(name) { return }
+    let cooks: bool = window != 0u8 && kind == CONTAINER_FURNACE
+    if window != 0u8 && !cooks && kind != CONTAINER_CRAFTING_TABLE { return }
+    let ingredients: Vec<u64> = []
+    let side: u64 = if cooks { 1u64 } else if window == 0u8 { 2u64 } else { 3u64 }
+    let shape: (u64, u64) = (side, side)
+    let there = false
+    let table = RecipeTable { w: side, h: side, made_at: if cooks { 2u64 } else { 0u64 }, cooks, slots: [] }
+    if cooks {
+        table.slots = furnace_slots(slots[si].conn, host)
+        let cooker: u8 = cooker_kind(slots[si].conn.menu.block)
+        for r in host.books.recipes.cooks.view_of() {
+            if r.kind != cooker || host.books.recipes.names[r.name] != name { continue }
+            ingredients.push(r.from)
+            there = !table.slots[0u64].is_empty() && host.books.recipes.accepts(r.from, table.slots[0u64].item_id)
+            break
+        }
+    } else {
+        table.slots.push(ItemStack.empty())
+        for i in 0u64..side * side { table.slots.push(slots[si].conn.craft_grid[i]) }
+        for r in host.books.recipes.crafts.view_of() {
+            if host.books.recipes.names[r.name] != name { continue }
+            for i in 0u64..(if r.w == 0u64 { r.h } else { r.w * r.h }) { ingredients.push(r.at + i) }
+            if r.w != 0u64 { shape = (r.w, r.h) }
+            there = host.books.recipes.recipe_of(slots[si].conn.craft_grid.view_of(), side, [r.clone()]).is_some()
+            break
+        }
+    }
+    if ingredients.is_empty() { return }
+    let held: u64 = slots[si].conn.held_slot.to_i64().to_u64()
+    let creative: bool = slots[si].conn.game_mode == 1
+    let done = place_recipe(mut table, mut slots[si].conn.hotbar, mut slots[si].conn.offhand, held, ingredients.view_of(), shape, there, all, creative, host.books.recipes)
+    for item in done.dropped.view_of() { slots[si].conn.overflow.push(item) }
+    if done.shadow {
+        let out = std.bytes.Bytes.with_capacity(name.len() + 4u64)
+        out.push_byte(window)
+        write_string(mut out, name)
+        send_packet(mut slots[si].conn, S2C_PLACE_GHOST_RECIPE, out.view_of())
+    }
+    if cooks {
+        store_furnace_slots(mut slots, si, table.slots.view_of(), mut host)
+        return
+    }
+    for i in 0u64..side * side { slots[si].conn.craft_grid[i] = table.slots[1u64 + i] }
+    ask_table_craft(mut slots[si].conn, window, mut host)
+    sync_container_window(mut slots[si].conn, window, false, host.books)
 }

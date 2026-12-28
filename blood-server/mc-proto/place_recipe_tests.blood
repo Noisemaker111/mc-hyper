@@ -1,0 +1,73 @@
+namespace mc_proto
+
+priv fn of(name: str, count: i32) -> ItemStack { ItemStack { item_id: item_id_1211(name) ?? 0, count } }
+
+/// A grid or furnace as `name count` by slot, "" for an empty one.
+priv fn said(items: [ItemStack]) -> str {
+    let words: Vec<str> = []
+    for item in items { words.push(if item.is_empty() { "-" } else { "${item_name_1211(item.item_id)} ${item.count}" }) }
+    std.text.join(words, ", ")
+}
+
+test "a recipe clicked in the book is laid out in the grid, more at each click, and shown as a shadow without its things" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.books.recipes = RecipeBook.stock()
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0u64].active = true
+        slots[0u64].conn.phase = ConnPhase.Play
+        slots[0u64].conn.compression_threshold = -1
+        for i in 0u64..slots[0u64].conn.hotbar.len() { slots[0u64].conn.hotbar[i] = ItemStack.empty() }
+        slots[0u64].conn.hotbar[12u64] = of("oak_planks", 5)
+        slots[0u64].conn.hotbar[3u64] = of("stick", 2)
+
+        // Not unlocked, so nothing happens.
+        recipe_clicked(mut slots, 0u64, 0u8, "minecraft:stick", false, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()[0u64..4u64]) == "-, -, -, -")
+        let _ = unlock_recipes(mut slots[0u64].conn, ["minecraft:stick", "minecraft:wooden_pickaxe", "minecraft:iron_pickaxe"], host.books.recipes)
+
+        recipe_clicked(mut slots, 0u64, 0u8, "minecraft:stick", false, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()[0u64..4u64]) == "oak_planks 1, -, oak_planks 1, -")
+        recipe_clicked(mut slots, 0u64, 0u8, "minecraft:stick", false, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()[0u64..4u64]) == "oak_planks 2, -, oak_planks 2, -")
+        assert(slots[0u64].conn.hotbar[12u64].count == 1)
+        // A third would take six.
+        recipe_clicked(mut slots, 0u64, 0u8, "minecraft:stick", false, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()[0u64..4u64]) == "oak_planks 2, -, oak_planks 2, -")
+
+        // In a crafting table a tall recipe stands in the middle.
+        for i in 0u64..9u64 { slots[0u64].conn.craft_grid[i] = ItemStack.empty() }
+        slots[0u64].conn.hotbar[12u64] = of("oak_planks", 5)
+        slots[0u64].conn.open_window_id = 1u8
+        slots[0u64].conn.open_container_kind = CONTAINER_CRAFTING_TABLE
+        recipe_clicked(mut slots, 0u64, 1u8, "minecraft:stick", true, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()) == "-, oak_planks 2, -, -, oak_planks 2, -, -, -, -")
+        recipe_clicked(mut slots, 0u64, 1u8, "minecraft:wooden_pickaxe", true, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()) == "oak_planks 1, oak_planks 1, oak_planks 1, -, stick 1, -, -, stick 1, -")
+
+        slots[0u64].conn.tx.clear()
+        recipe_clicked(mut slots, 0u64, 1u8, "minecraft:iron_pickaxe", false, mut host)
+        assert(said(slots[0u64].conn.craft_grid.view_of()) == "-, -, -, -, -, -, -, -, -")
+        // The sticks' own place was empty by then, so they go to the first free one.
+        assert(said(slots[0u64].conn.hotbar.view_of()[0u64..1u64]) == "stick 2" && slots[0u64].conn.hotbar[12u64].count == 5)
+        let shadow = false
+        for (id, payload) in packets_sent(mut slots[0u64].conn).view_of() { if id == S2C_PLACE_GHOST_RECIPE { shadow = payload[0u64] == 1u8 && lossy(payload.view_of()).contains("minecraft:iron_pickaxe") } }
+        assert(shadow)
+        host.release()
+    }
+}
+
+test "each ingredient gets a thing of its own even when the first would take another's only one" {
+    provide { std.sys.Host } {
+        // Of two stacks, one recipe wants any planks and birch planks beside them.
+        let book = RecipeBook { choices: [(0u64, 2u64), (2u64, 3u64)], items: [36, 38, 36] }
+        let stock: Map<i32, i32> = Map.new()
+        stock.insert(36, 3)
+        stock.insert(38, 5)
+        let picker = RecipePicker.new(stock, [0u64, 1u64], book)
+        assert((picker.pick(3) ?? []) == [38, 36])
+        assert(picker.pick(4).is_none())
+        assert(picker.most(book) == 3)
+        assert((picker.pick(1) ?? []).len() == 2u64)
+    }
+}
