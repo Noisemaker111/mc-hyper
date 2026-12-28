@@ -335,18 +335,55 @@ priv fn unpacked(move tag: anvil.NbtCompound) -> anvil.NbtCompound {
     move own
 }
 
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+fn command_record(c: anvil.NbtCompound, mob: bool, name: str, mut books: BookStore) -> anvil.NbtCompound {
+    let own = c.clone()
+    // Stock keeps the kind apart from the data it shows.
+    if own.find_index("id") is .Some(at) { let _ = try own.entries.remove(at) }
+    if mob {
+        normalize_gear(mut own, mut books)
+        // Zombie.setBaby obtains the attribute even when loading an adult.
+        if age_speed(name).is_some() && mc_world.entity_number(name) is .Some(kind) {
+            change_attribute(mut own, kind, ATTR_MOVEMENT_SPEED) { mut row => () }
+        }
+    }
+    entity_save_order(move own)
+}
+
+/// A command sees a fresh save, even when the entity came from a file.
+/// Java's map keeps insertion order within each hash bucket. Write the
+/// common fields first, then the subclass's own fields and any extensions.
+///
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+/// @derived net/minecraft/world/entity/LivingEntity.addAdditionalSaveData
+/// @derived net/minecraft/world/entity/Mob.addAdditionalSaveData
+/// @derived net/minecraft/world/entity/player/Player.addAdditionalSaveData
+/// @derived net/minecraft/server/level/ServerPlayer.addAdditionalSaveData
+fn entity_save_order(move data: anvil.NbtCompound) -> anvil.NbtCompound {
+    let result = anvil.NbtCompound.with_capacity(data.len())
+    for group in [
+        "Pos Motion Rotation FallDistance Fire Air OnGround Invulnerable PortalCooldown UUID CustomName CustomNameVisible Silent NoGravity Glowing TicksFrozen HasVisualFire Tags",
+        "Health HurtTime HurtByTimestamp DeathTime AbsorptionAmount attributes active_effects FallFlying Brain",
+        "CanPickUpLoot PersistenceRequired ArmorItems ArmorDropChances HandItems HandDropChances body_armor_item body_armor_drop_chance LeftHanded DeathLootTable DeathLootTableSeed NoAI",
+        "DataVersion Inventory SelectedItemSlot SleepTimer XpP XpLevel XpTotal XpSeed Score foodLevel foodTickTimer foodSaturationLevel foodExhaustionLevel abilities EnderItems ShoulderEntityLeft ShoulderEntityRight LastDeathLocation current_explosion_impact_pos ignore_fall_damage_from_current_explosion current_impulse_context_reset_grace_time",
+        "playerGameType previousPlayerGameType seenCredits enteredNetherPosition RootVehicle recipeBook Dimension SpawnX SpawnY SpawnZ SpawnForced SpawnAngle SpawnDimension spawn_extra_particles_on_fall warden_spawn_tracker SelectedItem",
+    ] {
+        for key in group.split(" ") {
+            if data.find_index(key) is .Some(i) && (try data.entries.remove(i)) is .Ok(e) { result.entries.push(move e) }
+        }
+    }
+    for e in data.entries.view_of() { result.entries.push(e.clone()) }
+    move result
+}
+
 /// An entity's saved form.
 ///
 /// @derived net/minecraft/world/entity/Entity.saveWithoutId
 priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<anvil.NbtCompound> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    if p.among is .Players { return .Some(player_tags(slots[p.id.to_i64().to_u64()].conn, anvil.NbtCompound.with_capacity(48u64), mut host.books)) }
+    if p.player_slot() is .Some(i) { return .Some(player_command_data(slots[i].conn, mut host.books)) }
     for r in entity_records(host, p.dim, entity_chunk(p.x, p.z)) {
         if r.entity_num == p.id && mc_world.save_entity_tag(r) is .Compound { compound: c } {
-            let own = c.clone()
-            // Stock keeps the kind apart from the data it shows.
-            if own.find_index("id") is .Some(at) { let _ = try own.entries.remove(at) }
-            if p.among is .Mobs { normalize_gear(mut own, mut host.books) }
-            return .Some(move own)
+            return .Some(command_record(c, p.among is .Mobs, p.kind, mut host.books))
         }
     }
     // A mod's creature lives in the mods' world, and says it itself.

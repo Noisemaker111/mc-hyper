@@ -170,6 +170,8 @@ pub struct LiveBlockEntity {
     pub loot_table: str
     pub loot_table_seed: i64
     pub front_lines: Vec<str>
+    pub hanging_sign: bool = false
+    pub editor: Option<i32> = .None
     pub dirty_save: bool
     pub removed: bool
     /// What the server read from disk, as it would write it back; `""` for one it created.
@@ -320,9 +322,10 @@ pub fn BlockEntityStore.hydrate_from_disk(
                 if books.pack.item_named(it.item_id_str) is .Some(item_id) {
                     let data = read_item_data(it.data, mut books)
                     be.slots[sidx] = books.pack.stack(item_id, it.count, data)
-                }
+                } else { be.slots[sidx] = ItemStack.empty() }
             }
         }
+        be.hanging_sign = dbe.id == "minecraft:hanging_sign"
         be.burn_time = dbe.burn_time
         let fuel_dur: i16 = if be.slots.len() > 1u64 && !be.slots[1].is_empty() { furnace_fuel_burn_ticks(be.slots[1].item_id) } else { 0i16 }
         be.burn_duration = if fuel_dur > 0i16 { fuel_dur } else if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
@@ -375,7 +378,7 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
         lines.push(if li < be.front_lines.len() { be.front_lines[li].clone() } else { "" })
     }
     mc_world.DiskBlockEntity {
-        id: block_entity_kind_id_str(be.kind),
+        id: if be.hanging_sign { "minecraft:hanging_sign" } else { block_entity_kind_id_str(be.kind) },
         x: be.pos.x,
         y: be.pos.y,
         z: be.pos.z,
@@ -407,7 +410,7 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
     for it in r.items.view_of() {
         out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.print}")
     }
-    if mc_world.kept_as_tags(r.id) { for e in r.kept.view_of() { out.push("\n${e.name} ${tag_words(e.tag)}") } }
+    if mc_world.kept_as_tags(r.id) || r.id == "minecraft:sign" || r.id == "minecraft:hanging_sign" { for e in r.kept.view_of() { out.push("\n${e.name} ${tag_words(e.tag)}") } }
     out
 }
 
