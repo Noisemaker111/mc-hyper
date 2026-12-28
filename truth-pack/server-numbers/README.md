@@ -6,6 +6,7 @@ What Minecraft 1.21.1's own server code answers, and how much of it MC Hyper ans
 bun truth-pack/server-numbers/score.ts                   # the score, by kind, and what your change made right or wrong
 bun truth-pack/server-numbers/score.ts sugar_cane        # each wrong answer of whatever has that in its name, vanilla's beside ours
 bun truth-pack/server-numbers/score.ts --json            # {product, matched, total, asked, families: {<kind>: {matched, total}}, features: [{id, pass}]}; with no score, {product, finished: false, error} and exit 1
+bun truth-pack/server-numbers/whole-list.ts out          # what is published: totals, and every thing with why it is not proven
 bun truth-pack/server-numbers/list.ts                    # everything the server has, by kind, and what our sources claim of it
 bun truth-pack/server-numbers/list.ts block-randomTick   # one kind, with what is not claimed and the vanilla method that decides it
 ```
@@ -14,7 +15,11 @@ A first run in a checkout builds the answering program from nothing (under a min
 
 ## The most there is
 
-The total is the list, not what has been asked: `recorded/list.tsv.gz` holds the blocks, items, entities, goals, attributes, enchantments, effects, recipes, loot tables, commands, game rules, packets, spawns and brews of 1.21.1 and the methods each block, item, entity and effect has of its own. `ask/AskList.java` writes it from the server's registries, data and classes, so nothing is on it, or off it, by hand. A thing is right when every answer asked of it is. One nobody has asked about counts as not right. `list.ts` says what our sources claim, by the `@derived` notes over our functions: somebody wrote it, which is not that it is right.
+The total is the list, not what has been asked: `recorded/list.tsv.gz` holds the blocks, items, entities, goals, attributes, enchantments, effects, recipes, loot tables, commands, game rules, packets, spawns and brews of 1.21.1 and the methods each block, item, entity and effect has of its own. `ask/AskList.java` writes it from the server's registries, data and classes, so nothing is on it, or off it, by hand. A thing is right when every answer asked of it is. One nobody has asked about counts as not right. World generation, trades, raids, advancements, statistics and scoreboards are not on it yet, so the list is still too short.
+
+This is the server's main score. After every merge `warm.yml` publishes it on the [`server-list` branch](https://github.com/Noisemaker111/mc-hyper/tree/server-list): `score.json` has `matched` (proven: vanilla was asked and every answer of ours equals it), `present` (proven, or our sources claim it) and `total`; `marks.tsv` has every thing as `proven`, `differs`, `there` or `missing`, with the reason. The recorded score of `../server` is an alarm that a merge broke something and never says how much there is.
+
+`list.ts` says what our sources claim, by the `@derived` notes over our functions: somebody wrote it, which is not that it is right.
 
 ## How it asks
 

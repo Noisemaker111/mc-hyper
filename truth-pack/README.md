@@ -1,6 +1,6 @@
 # Truth pack
 
-What the real game did, recorded once, and the script that counts how much of it MC Hyper does too. The score is the report: nobody describes progress in their own words.
+What the real game did, recorded once, and the script that counts how much of it MC Hyper does too. It is an alarm that a merge broke something. How much of the game the server has is the [whole list](server-numbers/README.md)'s to say, not this one's.
 
 ```
 bun truth-pack/server/score.ts                   # Hyper MC server: N of M recorded features match

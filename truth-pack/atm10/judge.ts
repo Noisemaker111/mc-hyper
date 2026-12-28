@@ -1,5 +1,6 @@
 // Which things match: every answer stock gave the same twice, given the same by ours.
 import type { Thing } from "./questions.ts";
+import { ordered } from "./snbt.ts";
 
 /** Whether stock did anything with the thing: matching a refusal proves nothing. */
 const shows = (thing: string, answers: (string | null)[]) => {
@@ -14,9 +15,13 @@ const shows = (thing: string, answers: (string | null)[]) => {
 /** NeoForge ends each line a command answers over RCON with a new line; the game's own server, and ours, do not. */
 const lineless = (answer: string) => answer.replaceAll("\n", "");
 
+/** A count of the ticks a block has lived says when it was read; only whether it counts at all is compared. */
+const counting = (answer: string) => answer.replace(/(tickCounter:)[1-9]\d*/gi, "$1ticking");
+const plain = (answer: string) => counting(ordered(lineless(answer)));
+
 export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, said: Map<string, string[]>) {
-  const stock = new Map([...recorded].map(([t, answers]) => [t, answers.map((a) => (a === null ? null : lineless(a)))]));
-  const ours = new Map([...said].map(([t, answers]) => [t, answers.map(lineless)]));
+  const stock = new Map([...recorded].map(([t, answers]) => [t, answers.map((a) => (a === null ? null : plain(a)))]));
+  const ours = new Map([...said].map(([t, answers]) => [t, answers.map(plain)]));
   const right = new Set<string>(), wrong: string[] = [], tried = new Set<string>();
   const listed = new Set(list.map((t) => `${t.kind}/${t.name}`));
   for (const [thing, answers] of stock) {

@@ -263,6 +263,15 @@ pub fn try_posix_file_native(
         "java/io/WinNTFileSystem" => unix_file_system_native(name, desc, args, classes, mut state)?
         "sun/nio/fs/UnixNativeDispatcher" => dispatcher_native(name, desc, args, classes, mut state)?
         "sun/nio/fs/LinuxNativeDispatcher" => linux_dispatcher_native(name, desc, args, classes, mut state)?
+        "sun/nio/fs/UnixFileSystem" => {
+            // What `Files.copy` falls to where the kernel will not copy between the two files itself.
+            if name == "bufferedCopy0" && desc == "(IIJIJ)V" {
+                let rc = AotBridgeC.posix_copy(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?)
+                if rc < 0i64 { fail throw_unix_exception(classes, mut state, (-rc).to_i32()) }
+                return done_void(mut state)
+            }
+            .None
+        }
         "sun/nio/ch/UnixFileDispatcherImpl" => channel_native(name, desc, args, classes, mut state)?
         "sun/nio/ch/FileDispatcherImpl" => channel_native(name, desc, args, classes, mut state)?
         "java/nio/MappedMemoryUtils" => {

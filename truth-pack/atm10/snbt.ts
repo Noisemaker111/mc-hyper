@@ -56,7 +56,11 @@ function parse(s: string): [Node, number] {
 const print = (n: Node): string =>
   typeof n === "string" ? n
   : Array.isArray(n) ? `[${n.map(print).join(",")}]`
-  : `{${Object.keys(n).filter((k) => !CHANCE.has(k.replace(/^"|"$/g, ""))).sort().map((k) => `${k}:${print(n[k]!)}`).join(",")}}`;
+  : `{${Object.keys(n).filter((k) => !CHANCE.has(k.replace(/^"|"$/g, ""))).sort().map((k) => `${k}:${field(k, n[k]!)}`).join(",")}}`;
+
+/** The game keeps a creature's attributes and their changes in no order, and prints them as they come. */
+const UNORDERED = new Set(["attributes", "modifiers"]);
+const field = (key: string, value: Node): string => (Array.isArray(value) && UNORDERED.has(key) ? `[${value.map(print).sort().join(",")}]` : print(value));
 
 /**
  * An answer to `data get`, without where it was asked and in one order; any other answer unchanged. A command run by
@@ -68,4 +72,10 @@ export function steady(answer: string): string {
   return parts.slice(1).map((p) => {
     try { return print(parse(p)[0]); } catch { return p; }
   }).sort().join(" ");
+}
+
+/** Data already printed once, in one order. */
+export function ordered(answer: string): string {
+  if (!answer.startsWith("{")) return answer;
+  try { const [node, end] = parse(answer); return end === answer.length ? print(node) : answer; } catch { return answer; }
 }
