@@ -146,7 +146,11 @@ final class TerrainGraph {
             List<String> ops = Arrays.asList("ADD", "MUL", "MIN", "MAX");
             String t = ((Enum<?>) get(f, "type")).name();
             if (!ops.contains(t)) throw new Unsupported("unknown two-argument function " + t);
-            return node(ADD + ops.indexOf(t), f, new Node[]{read(get(f, "argument1")), read(get(f, "argument2"))}, NO, 0, 0, false);
+            Node a = read(get(f, "argument1")), b = read(get(f, "argument2"));
+            // a constant that a pack keeps as a function of its own: the same bits as the game's shorter form, and seen through by all that follows
+            if (t.equals("ADD") && (a.op == CONST || b.op == CONST)) return a.op == CONST ? node(ADDK, f, new Node[]{b}, a.k, 0, 0, false) : node(ADDK, f, new Node[]{a}, b.k, 0, 0, false);
+            if (t.equals("MUL") && a.op == CONST && a.k[0] != 0) return node(MULK, f, new Node[]{b}, a.k, 0, 0, false);      // not with the constant second: there 0 times it is always +0
+            return node(ADD + ops.indexOf(t), f, new Node[]{a, b}, NO, 0, 0, false);
         }
         if (c.equals("Spline")) {
             List<Node> coords = new ArrayList<Node>();
@@ -699,6 +703,7 @@ final class TerrainGraph {
     private boolean follow(Node n, int[] sign, double[] sure) {
         if (n.op == INTERP) { sign[0] = interps.indexOf(n); return true; }
         if (n.op == SQUEEZE || n.op == MULK && n.k[0] >= 0.01) return follow(n.in[0], sign, sure);
+        if (n.op == MUL && n.in[1].op == CONST && n.in[1].k[0] >= 0.01) return follow(n.in[0], sign, sure);
         if (n.op != MIN || sign[1] >= 0) return false;
         for (int i = 0; i < 2; i++) {
             Node c = n.in[i];
