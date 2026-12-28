@@ -676,7 +676,25 @@ pub fn open_block_menu(
     sequence: i32,
     mut host: WorldHost,
 ) -> bool {
-    let block: u8 = block_menu(state)
+    open_window_for(mut slots, actor_idx, pos, state, block_menu(state), sequence, mut host)
+}
+
+/// Spectators ask for the block's menu provider directly. A bare click may instead open
+/// a private inventory (ender chest) or decline an inherited menu (fletching table).
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
+pub fn open_provider(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, sequence: i32, mut host: WorldHost) -> bool {
+    if is_lectern(state) {
+        if !is_on(state, "has_book") { return false }
+        open_lectern(mut slots, actor_idx, pos, sequence, mut host)
+        return true
+    }
+    let block = if is_block(state, "fletching_table") { BLOCK_MENU_CRAFTING_TABLE } else { block_menu(state) }
+    if block == BLOCK_MENU_ENDER_CHEST { return false }
+    open_window_for(mut slots, actor_idx, pos, state, block, sequence, mut host, true)
+}
+
+/// @derived net/minecraft/server/level/ServerPlayer.openMenu
+priv fn open_window_for(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, block: u8, sequence: i32, mut host: WorldHost, provider: bool = false) -> bool {
     if block == 0u8 { return false }
     let dim: u8 = slots[actor_idx].conn.dimension
     let ack = encode_ack_block_change(sequence)
@@ -684,7 +702,8 @@ pub fn open_block_menu(
     let upd = encode_block_update(pos, state, host.books.pack.blocks)
     send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, upd.view_of())
     let parts = menu_parts(host, dim, pos, state)
-    if lid_blocked(host, dim, state, block, parts.view_of()) { return true }
+    // A shulker checks room for its lid in the normal click only. Chests check in their provider.
+    if !(provider && block == BLOCK_MENU_SHULKER_BOX) && lid_blocked(host, dim, state, block, parts.view_of()) { return true }
     if menu_block_entity(block) is .Some(kind) {
         host.swap_dim(dim)
         for part in parts.view_of() {
@@ -702,7 +721,7 @@ pub fn open_block_menu(
         host.loot_chests_resolved += rolled
     }
     let stat: str = block_use_stat(short_name(state))
-    if stat != "" { count(mut slots[actor_idx].conn, stat, 1) }
+    if stat != "" && slots[actor_idx].conn.game_mode != 3 { count(mut slots[actor_idx].conn, stat, 1) }
     let wid: u8 = next_window(mut slots[actor_idx].conn)
     slots[actor_idx].conn.open_window_id = wid
     slots[actor_idx].conn.open_container_pos = pos
