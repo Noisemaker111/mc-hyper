@@ -49,7 +49,7 @@ if (join_) {
   let runs = 0;
   const asking = asker(async () => {
     const { dir, ports } = await folder("score"), log = join(work, `server${++runs}.log`);
-    return start([server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")], dir, ports.rcon, log, 120, { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) });
+    return start(["nice", "-n", "5", server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")], dir, ports.rcon, log, 120, { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) });
   }, Date.now() + 250 * 60_000, held?.stops);
   try {
     await asking.ask(all, 0, ours, (l) => { console.log(l); save(); });
