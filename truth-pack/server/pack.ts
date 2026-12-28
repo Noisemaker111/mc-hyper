@@ -54,7 +54,8 @@ export function onTicks(all: Line[]): Line[] {
   }
   const near = (i: number) => Array.from({ length: SPREAD }, (_, k) => at[(i + k) % 50]).reduce((n, x) => n + x, 0), sums = at.map((_, i) => near(i)), start = sums.indexOf(Math.max(...sums));
   if (sums[start] < at.reduce((n, x) => n + x, 0) / 2) throw new Error("this take's server kept no steady tick");
-  const by = (50 - start) % 50;
+  // An act in the very millisecond of a tick's first word came before that tick: stock answers it at once, and one a millisecond later 49 ms on.
+  const by = (99 - start) % 50;
   let mark = -1;
   return all.map((l) => {
     const at = l.at === mark && l.kind !== "K" && l.kind !== "L" ? l.at + 1 : l.at;

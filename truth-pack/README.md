@@ -68,6 +68,7 @@ Everything stock did every time has to happen in the same order, as often, and a
 | What | How far | Why |
 |---|---|---|
 | When a tick falls | Not at all: every wide take is moved by less than 50 ms, so that stock's ticks fall where the replayed server's do | Stock ticks from whatever moment it was up; an act just before a tick would otherwise be replayed just after it |
+| Which take is played | The one whose steps ran least past their usual length | A server that froze for half a second did in one tick what the replayed one does over ten |
 | The moment of anything | 0.1 s outside stock's own earliest and latest, and as far again as those two lie apart | A packet waits up to a tick to be looked at, on stock and here; five takes show about half of how far chance goes |
 | In a step where the client waited for a mob's blow | Any time in the step | A new zombie finds its target on one roll in five, and otherwise tries again a second later |
 | What stock's takes did not all do | Not asked for, and not held against you in that step or a tick around it | Chance. A feature two of stock's own takes fail when scored against the others is left out in the same way |
