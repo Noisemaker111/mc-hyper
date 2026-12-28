@@ -529,8 +529,8 @@ priv fn lectern_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 priv fn crafter_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
     let .Some(at) = host.block_entities.get_index(pos) else { return 0 }
     let held: i32 = 0
-    for slot in host.block_entities.entries[at].slots.view_of() {
-        if !slot.is_empty() { held += 1 }
+    for n in 0u64..host.block_entities.entries[at].slots.len() {
+        if !host.block_entities.entries[at].slots[n].is_empty() || crafter_disabled(host.block_entities.entries[at], n) { held += 1 }
     }
     held
 }
@@ -540,6 +540,11 @@ priv fn crafter_signal(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getAnalogOutputSignal
 priv fn analog_signal(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
     if update_kind(state) == ACTS_LECTERN { return lectern_signal(host, pos) }
+    if update_kind(state) == ACTS_SCULK || update_kind(state) == ACTS_CALIBRATED {
+        if shape_prop(state, "sculk_sensor_phase") != "active" { return 0 }
+        let .Some(i) = host.block_entities.get_index(pos) else { return 0 }
+        return mc_world.compound_int_or(host.block_entities.entries[i].named, "last_vibration_frequency", 0)
+    }
     if block_entity_kind_for_state(state) is .Some(kind) && kind.holds_stacks() {
         if kind == .Bookshelf {
             let .Some(i) = host.block_entities.get_index(pos) else { return 0 }

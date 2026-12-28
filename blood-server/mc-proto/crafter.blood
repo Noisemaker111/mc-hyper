@@ -4,25 +4,22 @@ namespace mc_proto
 /// Ticks between the power arriving and the crafting.
 const CRAFTER_DELAY: i64 = 4i64
 /// Ticks its mouth stays open afterwards.
-const CRAFTER_OPEN: i64 = 6i64
-/// The tick that shuts the mouth is told from the one that crafts by its priority.
-const CRAFTER_SHUTS: i8 = 1i8
+const CRAFTER_OPEN: i32 = 6
 
 /// @derived net/minecraft/world/level/block/CrafterBlock.neighborChanged
 priv fn crafter_hears(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let on: bool = has_signal(host, pos)
     if on == is_on(state, "triggered") { return }
     if on { tick_later(mut host, pos, state, CRAFTER_DELAY, 0i8) }
+    let at = host.block_entities.ensure_at(pos, .Crafter)
+    host.block_entities.entries[at].named.set("triggered", anvil.NbtTag.Int { v: if on { 1 } else { 0 } })
+    host.block_entities.entries[at].dirty_save = true
     let next: u32 = with_flag(state, "triggered", on)
     let _ = put_state(mut host, pos, if on { next } else { with_flag(next, "crafting", false) }, SET_CLIENTS)
 }
 
 /// @derived net/minecraft/world/level/block/CrafterBlock.dispenseFrom
-priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, priority: i8) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    if priority == CRAFTER_SHUTS {
-        let _ = put_state(mut host, pos, with_flag(state, "crafting", false), SET_CLIENTS)
-        return
-    }
+priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let at: u64 = host.block_entities.ensure_at(pos, .Crafter)
     let grid: Vec<ItemStack> = []
     for i in 0u64..9u64 { grid.push(if i < host.block_entities.entries[at].slots.len() { host.block_entities.entries[at].slots[i] } else { ItemStack.empty() }) }
@@ -39,7 +36,7 @@ priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, pr
     }
     let open: u32 = with_flag(state, "crafting", true)
     let _ = put_state(mut host, pos, open, SET_CLIENTS)
-    tick_later(mut host, pos, open, CRAFTER_OPEN, CRAFTER_SHUTS)
+    host.block_entities.entries[at].named.set("crafting_ticks_remaining", anvil.NbtTag.Int { v: CRAFTER_OPEN })
     if by_mod {
         // The recipe said what the ingredients leave; each cell gives one.
         for i in 0u64..9u64 {
@@ -97,11 +94,38 @@ priv fn crafter_hand(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, st
     let left: ItemStack = stack
     if block_entity_kind_for_state(get_block_or_air(host, front)) is .Some(kind) && kind.holds_stacks() {
         let to: u64 = host.block_entities.ensure_at(front, kind)
-        while left.count > 0 && insert_at_block(mut host, to, ItemStack { item_id: left.item_id, count: 1, data: left.data }, dy == 0) { left.count -= 1 }
+        let face = opposite(way_of(way.split("_")[0]))
+        while left.count > 0 && insert_at_block(mut host, to, ItemStack { item_id: left.item_id, count: 1, data: left.data }, face) { left.count -= 1 }
         if left.count < stack.count { host.mark_chunk_dirty_save(front.chunk_pos()) }
     }
     if left.count <= 0 { return }
     note_drop(mut host, left, pos.x.to_f64() + 0.5 + dx.to_f64() * 0.7, pos.y.to_f64() + 0.5 + dy.to_f64() * 0.7, pos.z.to_f64() + 0.5 + dz.to_f64() * 0.7)
     note_level_event(mut host, 1049, pos, 0)
     note_level_event(mut host, 2010, pos, 0)
+}
+
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.loadAdditional
+fn read_crafter(mut be: LiveBlockEntity, fields: [anvil.NbtEntry]) {
+    let data = anvil.NbtCompound.new()
+    for e in fields { data.set(e.name.clone(), e.tag.clone()) }
+    for key in ["triggered", "crafting_ticks_remaining"] {
+        be.named.set(key.clone(), anvil.NbtTag.Int { v: mc_world.compound_int_or(data, key, 0) })
+    }
+    if data.get_view("disabled_slots") is .Some(.IntArray { items }) {
+        let disabled: Vec<i32> = []
+        for n in 0u64..be.slots.len() {
+            if items.contains(n.to_i32()) && be.slots[n].is_empty() { disabled.push(n.to_i32()) }
+        }
+        if !disabled.is_empty() { be.named.set("disabled_slots", anvil.NbtTag.IntArray { items: move disabled }) }
+    }
+}
+
+/// A powered crafter closes six block-entity ticks after making its item, even across a reload.
+/// @derived net/minecraft/world/level/block/entity/CrafterBlockEntity.serverTick
+fn crafter_countdown(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool {
+    let left = mc_world.compound_int_or(host.block_entities.entries[i].named, "crafting_ticks_remaining", 0)
+    if left <= 0 { return false }
+    host.block_entities.entries[i].named.set("crafting_ticks_remaining", anvil.NbtTag.Int { v: left - 1 })
+    if left == 1 { let _ = put_state(mut host, pos, with_flag(state, "crafting", false), 3u32) }
+    true
 }

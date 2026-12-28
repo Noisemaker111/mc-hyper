@@ -43,6 +43,12 @@ pub enum BlockEntityKind {
     DecoratedPot,
     Comparator,
     DaylightDetector,
+    Bed,
+    EndPortal,
+    EnderChest,
+    SculkSensor,
+    CalibratedSensor,
+    Shrieker,
     Campfire,
     Beacon,
     Conduit,
@@ -53,6 +59,7 @@ pub enum BlockEntityKind {
 /// Whether a block holds stacks others may put in or take out.
 pub fn BlockEntityKind.holds_stacks(kind: BlockEntityKind) -> bool {
     match kind {
+        .Bed | .EndPortal | .EnderChest | .SculkSensor | .CalibratedSensor | .Shrieker => false,
         .Sign | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => false,
         _ => true,
     }
@@ -77,6 +84,12 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Lectern => "minecraft:lectern",
         .DecoratedPot => "minecraft:decorated_pot",
         .Comparator => "minecraft:comparator",
+        .Bed => "minecraft:bed",
+        .EndPortal => "minecraft:end_portal",
+        .EnderChest => "minecraft:ender_chest",
+        .SculkSensor => "minecraft:sculk_sensor",
+        .CalibratedSensor => "minecraft:calibrated_sculk_sensor",
+        .Shrieker => "minecraft:sculk_shrieker",
         .DaylightDetector => "minecraft:daylight_detector",
         .Campfire => "minecraft:campfire",
         .Beacon => "minecraft:beacon",
@@ -97,6 +110,12 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:lectern" => .Some(.Lectern),
         "minecraft:decorated_pot" => .Some(.DecoratedPot),
         "minecraft:comparator" => .Some(.Comparator),
+        "minecraft:bed" => .Some(.Bed),
+        "minecraft:end_portal" => .Some(.EndPortal),
+        "minecraft:ender_chest" => .Some(.EnderChest),
+        "minecraft:sculk_sensor" => .Some(.SculkSensor),
+        "minecraft:calibrated_sculk_sensor" => .Some(.CalibratedSensor),
+        "minecraft:sculk_shrieker" => .Some(.Shrieker),
         "minecraft:daylight_detector" => .Some(.DaylightDetector),
         "minecraft:campfire" => .Some(.Campfire),
         "minecraft:beacon" => .Some(.Beacon),
@@ -203,6 +222,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .TrappedChest | .Barrel | .ShulkerBox => CHEST_SLOT_COUNT,
         .Crafter => DISPENSER_SLOT_COUNT,
         .Bookshelf => 6u64,
+        .Bed | .EndPortal | .EnderChest | .SculkSensor | .CalibratedSensor | .Shrieker => 0u64,
         .Lectern | .DecoratedPot => 1u64,
         .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => 0u64,
     }
@@ -331,12 +351,17 @@ pub fn BlockEntityStore.hydrate_from_disk(
                 } else { be.slots[sidx] = ItemStack.empty() }
             }
         }
+        if kind == .Crafter { read_crafter(mut be, dbe.kept.view_of()) }
         be.hanging_sign = dbe.id == "minecraft:hanging_sign"
         be.burn_time = dbe.burn_time
         let fuel_dur: i16 = if be.slots.len() > 1u64 && !be.slots[1].is_empty() { furnace_fuel_burn_ticks(be.slots[1].item_id) } else { 0i16 }
         be.burn_duration = if fuel_dur > 0i16 { fuel_dur } else if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
         be.cook_time = dbe.cook_time
-        be.page = dbe.page
+        if kind == .Lectern {
+            be.slots[0] = lectern_book(mut books, be.slots[0])
+            let last = page_count(books, be.slots[0]) - 1
+            be.page = if dbe.page < 0 { 0 } else { std.num.min(last, dbe.page) }
+        }
         be.signal = dbe.signal
         be.cook_time_total = dbe.cook_time_total
         be.cooked = dbe.cooked.clone()

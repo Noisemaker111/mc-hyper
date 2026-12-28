@@ -87,6 +87,40 @@ fn use_sign(mut slots: Vec<SessionSlot>, si: u64, pos: mc_world.BlockPos, state:
     true
 }
 
+/// @derived net/minecraft/world/level/block/entity/SignBlockEntity.tick
+fn tick_sign(mut slots: Vec<SessionSlot>, mut sign: LiveBlockEntity, dim: u8) {
+    let .Some(owner) = sign.editor else { return }
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.entity_id != owner { continue }
+        if slots[i].conn.editing_sign is .Some((d, p, _)) && d == dim && p == sign.pos {
+            if can_still_edit(slots[i].conn, dim, p) { return }
+            slots[i].conn.editing_sign = .None
+        }
+        break
+    }
+    sign.editor = .None
+}
+
+/// @derived net/minecraft/world/level/block/entity/SignText.DIRECT_CODEC
+/// @derived net/minecraft/network/chat/ComponentSerialization.flatCodec
+fn saved_sign_side(tag: anvil.NbtTag) -> anvil.NbtTag {
+    let .Compound { compound } = tag else { return tag.clone() }
+    let side = compound.clone()
+    for key in ["messages", "filtered_messages"] {
+        let .Some(.List { list }) = compound.get_view(key) else { continue }
+        let lines: Vec<anvil.NbtTag> = []
+        for line in list.items.view_of() {
+            let .String { v } = line else { return tag.clone() }
+            let .Some(text) = component_tag(v) else { lines.push(line.clone()); continue }
+            let out = std.bytes.Bytes.new()
+            component_json(mut out, text, true)
+            lines.push(nbt_word(out.to_str() catch { _ => v.clone() }))
+        }
+        side.set(key.clone(), anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move lines) })
+    }
+    anvil.NbtTag.Compound { compound: move side }
+}
+
 /// Replacing the words retains the old line's style, without its siblings.
 ///
 /// @derived net/minecraft/world/level/block/entity/SignBlockEntity.setMessages
@@ -102,7 +136,7 @@ fn sign_line(side: anvil.NbtCompound, i: u64, line: str) -> str {
     }
     if styled.len() == 1u64 { return json_string(line) }
     let out = std.bytes.Bytes.new()
-    push_json(mut out, .Compound { compound: move styled })
+    component_json(mut out, .Compound { compound: move styled }, true)
     out.to_str() catch { _ => json_string(line) }
 }
 
@@ -191,7 +225,13 @@ test "a sign keeps its other face and only its editor can submit the opened side
     assert copy.entries[0].front_lines[0] == "front" && copy.entries[0].hanging_sign
     let back = tag_compound(copy.entries[0].named, "back_text")
     assert back.get_view("messages") is .Some(.List { list }) && list.items[0] is .String { v } && v == "\"back\""
+    start_sign_edit(mut slots[0].conn, mut host.block_entities.entries[idx], false)
+    provide { std.sys.Host } { step_kept_block(mut slots, mut host, idx) }
+    assert host.block_entities.entries[idx].editor == .Some(slots[0].conn.entity_id)
     slots[0].conn.z = 30.0
-    assert !can_still_edit(slots[0].conn, DIM_OVERWORLD, pos)
+    provide { std.sys.Host } { step_kept_block(mut slots, mut host, idx) }
+    assert host.block_entities.entries[idx].editor.is_none() && slots[0].conn.editing_sign.is_none()
+    slots[0].conn.z = 6.5
+    assert !may_write_sign(mut host, slots[0].conn, packet)
     host.release()
 }
