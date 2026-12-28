@@ -225,12 +225,14 @@ pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     let kept: Vec<Lid> = []
     for i in 0u64..host.lids.len() {
         let lid: Lid = host.lids[i]
-        if lid.swings && lid.block != BLOCK_ID_BARREL && block_menu(block_at(host, lid.dim, lid.pos)) != 0u8 {
+        let state = block_at(host, lid.dim, lid.pos)
+        if lid.swings && lid_of(block_menu(state)) is .Some((block, _, _)) && block == lid.block
+            && (trigger_block_event(mut host, lid.pos, state, 1, lid.viewers) ?? false) {
             let out = std.bytes.Bytes.with_capacity(16u64)
             out.push_u64_be(pack_block_pos_1211(lid.pos.x, lid.pos.y, lid.pos.z))
             out.push_byte(1u8)
             out.push_byte(lid.viewers.to_i64().to_u64().to_u8())
-            write_varint(mut out, lid.block)
+            write_varint(mut out, block_number(state))
             send_near(mut slots, lid.dim, lid.pos.x.to_f64(), lid.pos.z.to_f64(), 64.0, S2C_BLOCK_EVENT, out.view_of())
         }
         lid.swings = false
