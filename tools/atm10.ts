@@ -1,6 +1,6 @@
 // The whole of ATM10 on the Blood server: every mod the pack's host installs, in one server, from nothing. Builds the
 // server, starts it, says where the time and memory went, and once it has started joins it with a protocol bot.
-// Exit 0 only when the bot joined the whole pack. x86-64 Linux.
+// Exit 0 only when the bot joined the whole pack. x86-64 Linux or Windows.
 //   bun tools/atm10.ts [minutes]      how long it may take to answer (default 40)
 //   bun tools/atm10.ts --memory       under heaptrack until it holds 9 GiB, then which code holds them
 // This is its builder's check, not a score: nothing here is locked, and no real client or Java runs.
@@ -13,7 +13,7 @@ import { jdk, ROOT } from "./lib/fetch.ts";
 import { resolvePack } from "./lib/pack.ts";
 
 const MEMORY = process.argv[2] === "--memory", MINUTES = Number((!MEMORY && process.argv[2]) || 40);
-const work = join(ROOT, ".runs", "atm10"), server = join(work, "mchyper-blood"), LOG = join(work, "server.log");
+const work = join(ROOT, ".runs", "atm10"), server = join(work, `mchyper-blood${process.platform === "win32" ? ".exe" : ""}`), LOG = join(work, "server.log");
 mkdirSync(work, { recursive: true });
 writeFileSync(LOG, "");
 const began = Date.now(), at = () => `${((Date.now() - began) / 1000).toFixed(0).padStart(5)}s`;
@@ -33,7 +33,9 @@ const ports = await freePorts(), dir = await serverFolder(pack, "whole", ports, 
 copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
 say(`ATM10 is installed: ${readdirSync(join(dir, "mods")).length} mod jars`);
 
-const env = { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) };
+// The server starts itself again for huge pages (`jvm_posix_huge_heap`), and heaptrack does not follow that: with the
+// setting already there it goes on as it is.
+const env = { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))), ...(MEMORY && { GLIBC_TUNABLES: "glibc.malloc.hugetlb=1" }) };
 const command = [server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")];
 if (MEMORY) command.unshift("heaptrack", "-o", join(work, "heap"));
 const child = spawn(command[0], command.slice(1), { cwd: dir, env });
@@ -62,6 +64,10 @@ const resident = () => Number(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${pid()}
 /** Resident and swapped GiB and processor seconds of the server, and its resident GiB by kind of mapping. */
 const usage = () => {
   try {
+    if (process.platform === "win32") {
+      const r = spawnSync("powershell.exe", ["-NoProfile", "-Command", `$p = Get-Process -Id ${child.pid}; "{0:N1} GiB resident, {1:N1} GiB committed, {2:N0} processor s" -f ($p.WorkingSet64/1GB), ($p.PrivateMemorySize64/1GB), $p.CPU`], { encoding: "utf8" });
+      return r.stdout.trim() || "gone";
+    }
     const id = pid(), stat = readFileSync(`/proc/${id}/stat`, "utf8"), f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
     const swapped = Number(/VmSwap:\s+(\d+)/.exec(readFileSync(`/proc/${id}/status`, "utf8"))?.[1] ?? 0) / 1048576;
     const kinds = new Map<string, number>();
@@ -90,7 +96,7 @@ for (let next = 30_000; !ended && Date.now() - began < MINUTES * 60_000; await B
 say(up ? `THE SERVER IS UP: ${usage()}` : ended ? `THE SERVER STOPPED (${ended})` : `NO ANSWER after ${MINUTES} min: ${usage()}`);
 
 // Where a server that never answered is: its threads' stacks, three times.
-if (!up && !ended && !MEMORY) for (let i = 0; i < 3; i++, await Bun.sleep(10_000)) {
+if (!up && !ended && !MEMORY && process.platform === "linux") for (let i = 0; i < 3; i++, await Bun.sleep(10_000)) {
   const r = spawnSync("sudo", ["gdb", "-p", String(pid()), "-batch", "-ex", "thread apply all bt 25"], { encoding: "utf8", maxBuffer: 1 << 26 });
   say(`stacks ${i + 1}:\n${(r.stdout ?? String(r.error)).slice(0, 30_000)}`);
 }

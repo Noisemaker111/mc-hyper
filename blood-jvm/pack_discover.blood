@@ -408,6 +408,10 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         sort_strings(mut mod_jars)
     }
 
+    let jmods_dir = find_jmods_dir(jmods_override)
+    let jmod_files = discover_jmod_files(jmods_dir)
+    let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
+
     // 2. Look for args-file launch script (`run.sh` or `libraries/**/*unix_args.txt`) -> NeoForge / Forge
     let args_files: Vec<str> = []
     let run_sh_path = std.path.join(pack_dir, "run.sh")
@@ -426,15 +430,18 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         }
     }
     if args_files.is_empty() && fs_exists(lib_dir) {
-        let found_unix: Vec<str> = []
-        collect_files_recursive(lib_dir, "unix_args.txt", 8u32, mut found_unix)
-        sort_strings(mut found_unix)
-        if !found_unix.is_empty() {
+        let found: Vec<str> = []
+        // The loader writes one for each system: they separate the jars of a path differently.
+        let windows = for bp in base_props.view_of() { if bp.0 == "path.separator" { break bp.1 == ";" } } else { false }
+        let name = if windows { "win_args.txt" } else { "unix_args.txt" }
+        collect_files_recursive(lib_dir, name, 8u32, mut found)
+        sort_strings(mut found)
+        if !found.is_empty() {
             let user_args = std.path.join(pack_dir, "user_jvm_args.txt")
             if fs_exists(user_args) {
                 args_files.push(move user_args)
             }
-            args_files.push(found_unix.view_of()[0u64].clone())
+            args_files.push(found.view_of()[0u64].clone())
         }
     }
 
@@ -648,9 +655,6 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         push_unique_path(mut extra_library_jars, mut seen_jars, j)
     }
 
-    let jmods_dir = find_jmods_dir(jmods_override)
-    let jmod_files = discover_jmod_files(jmods_dir)
-    let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
     // With no launcher to say otherwise, the class path is the server jar and every library. The application
     // loader finds resources, so `ServiceLoader` providers, only along `java.class.path`.
     if loader == .Vanilla && fs_exists(std.path.join(pack_dir, "server.jar")) {
