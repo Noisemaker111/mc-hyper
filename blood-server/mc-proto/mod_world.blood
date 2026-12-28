@@ -687,6 +687,8 @@ pub fn pack_show_tiles(slots: Vec<SessionSlot>, mut host: WorldHost) needs { std
     for p in once(std.mem.replace(mut host.pack.side.shown, []).view_of()).view_of() {
         let dim: u8 = p.dim.to_i64().to_u64().to_u8()
         let pos = mc_world.BlockPos { x: p.x, y: p.y, z: p.z }
+        // Vanilla ChunkHolder.broadcastBlockEntityIfNeeded does not ask a block entity for its update packet when no player watches its chunk.
+        if !pack_has_viewer(slots, dim, pos.chunk_pos(), host) { continue }
         // A chest or a sign is the Blood server's own.
         if block_entity_kind_for_state(peek(host, dim, pos)).is_some() { continue }
         let tile = pack_object(mut host, host.pack.side.levels[dim.to_u64()], "method_8321", TILE_AT, [.Ref { id: pack_pos(mut host, pos)? }])?
@@ -801,6 +803,17 @@ pub fn keep_pack_tile(mut host: WorldHost, pos: mc_world.BlockPos, record: Optio
 /// Sends a packet of the game's through the layer to every player near a block.
 ///
 /// @derived net/minecraft/server/level/ChunkHolder.broadcast
+/// Whether any active Play player in `dim` has `cp` in their sent chunks and a pack join.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
+priv fn pack_has_viewer(slots: Vec<SessionSlot>, dim: u8, cp: mc_world.ChunkPos, host: WorldHost) -> bool {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim || !vec_contains_chunk(slots[i].conn.sent_chunks.view_of(), cp) { continue }
+        if host.pack.join_of(slots[i].conn.id).is_some() { return true }
+    }
+    false
+}
+
 priv fn pack_send_near(slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, packet: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let cp = pos.chunk_pos()
     for i in 0u64..slots.len() {
