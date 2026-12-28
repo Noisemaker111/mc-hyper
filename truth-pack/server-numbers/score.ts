@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { stockFolder } from "../server/pack.ts";
 import { ROOT, things } from "./list.ts";
 
 const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
@@ -67,12 +68,12 @@ type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
 type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean };
 
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
-async function judge(binary: string, family: string, out: Map<string, Result>) {
+async function judge(binary: string, jar: string, family: string, out: Map<string, Result>) {
   const asked = join(DIR, `${family}.asked`), said = join(DIR, `${family}.ours`);
   const questions = gunzipSync(readFileSync(join(RECORDED, `${family}.asked.gz`)));
   writeFileSync(asked, questions);
   rmSync(said, { force: true });
-  const r = await run([binary, asked, said], DIR, 120_000);
+  const r = await run([binary, jar, asked, said], DIR, 120_000);
   if (r.code !== 0) console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
   const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [], vanilla = gunzipSync(readFileSync(join(RECORDED, `${family}.said.gz`))).toString().split("\n");
   let scene = "", n = 0;
@@ -91,10 +92,10 @@ async function judge(binary: string, family: string, out: Map<string, Result>) {
 
 async function main() {
   mkdirSync(DIR, { recursive: true });
-  const from = performance.now(), binary = await build(), built = performance.now();
+  const from = performance.now(), [binary, stock] = await Promise.all([build(), stockFolder()]), jar = join(stock, "versions/1.21.1/server-1.21.1.jar"), built = performance.now();
   const out = new Map<string, Result>();
   const families = readdirSync(RECORDED).filter((f) => f.endsWith(".asked.gz")).map((f) => f.slice(0, -9));
-  await Promise.all(families.map((f) => judge(binary, f, out)));
+  await Promise.all(families.map((f) => judge(binary, jar, f, out)));
   // What vanilla never did anything about proves nothing, however right we are.
   for (const [t, r] of out) if (!r.stirred) out.delete(t);
   const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));

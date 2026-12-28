@@ -119,8 +119,8 @@ fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, 
     asked_quiet(mut host)
 }
 
-/// One line for each question of the file at `asked`, into `said`.
-pub fn answer_questions(asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// One line for each question of the file at `asked`, into `said`; `jar` is the game's own, for the data the server reads from it.
+pub fn answer_questions(jar: str, asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let text = std.sys.Fs.read(asked) catch { std.sys.IoError { .. } => { return 1u8 } }
     let a = Asking { text: move text, laid: Map.new<mc_world.BlockPos, u32>() }
     let host = WorldHost.generate(2, 42u64)
@@ -139,6 +139,12 @@ pub fn answer_questions(asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys
                 host.dice = JavaRandom.from_long(a.number())
                 random_tick(mut host, mid, state)
                 a.changes(mut host, mut out, false)
+            } else if thing.starts_with("loot-table/") {
+                if host.loot.files.is_empty() {
+                    let _ = host.loot.read_jar(jar)
+                    host.use_recipes(RecipeBook.stock())
+                }
+                a.loot(mut host.loot, host.books.extras, thing[11u64..thing.len()].clone(), mut out)
             } else {
                 a.answer_update(mut host, mut out, thing)
             }
