@@ -1,0 +1,119 @@
+/// Tags belong to the entity. Selection, commands and saving see the same set.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/Entity.load
+fn read_command_tags(data: anvil.NbtCompound) -> Vec<str> {
+    let names: Vec<str> = []
+    if data.get_view("Tags") is .Some(.List { list }) {
+        for i in 0u64..std.num.min(1024u64, list.items.len()) {
+            if list.items[i] is .String { v } && !names.contains(v) { names.push(v.clone()) }
+        }
+    }
+    move names
+}
+
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+fn write_command_tags(mut data: anvil.NbtCompound, names: [str]) {
+    if names.is_empty() {
+        if data.find_index("Tags") is .Some(i) { let _ = try data.entries.remove(i) }
+        return
+    }
+    // The saved list follows HashSet iteration order. The list command sorts its reply separately.
+    let buckets = 16u64
+    while names.len() * 4u64 > buckets * 3u64 { buckets *= 2u64 }
+    let by_bucket: Vec<Vec<str>> = []
+    for _ in 0u64..buckets { by_bucket.push([]) }
+    for name in names { by_bucket[java_bucket(name, buckets)].push(name.clone()) }
+    let items: Vec<anvil.NbtTag> = []
+    for group in by_bucket {
+        for name in group.view_of() { items.push(.String { v: name.clone() }) }
+    }
+    data.set("Tags", .List { list: anvil.NbtList.new(anvil.TAG_STRING, move items) })
+}
+
+/// @derived net/minecraft/world/entity/Entity.getTags
+fn picked_tags(p: Picked, slots: Vec<SessionSlot>, host: WorldHost) -> Vec<str> {
+    if p.player_slot() is .Some(i) { return slots[i].conn.command_tags.clone() }
+    if host.preserved_entity_nbt.get_view(p.id) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) {
+        return read_command_tags(root.value)
+    }
+    []
+}
+
+/// @derived net/minecraft/commands/arguments/selector/options/EntitySelectorOptions.bootStrap
+fn matches_tag(names: [str], wanted: str) -> bool {
+    if wanted.is_empty() { names.is_empty() } else { for name in names { if name == wanted { break true } } else { false } }
+}
+
+/// @derived net/minecraft/world/entity/Entity.addTag
+/// @derived net/minecraft/world/entity/Entity.removeTag
+priv fn change_tag(mut names: Vec<str>, name: str, add: bool) -> bool {
+    for i in 0u64..names.len() {
+        if names[i] != name { continue }
+        if add { return false }
+        let _ = try names.remove(i)
+        return true
+    }
+    if !add || names.len() >= 1024u64 { return false }
+    names.push(name.clone())
+    true
+}
+
+/// @derived net/minecraft/server/commands/TagCommand.addTag
+/// @derived net/minecraft/server/commands/TagCommand.removeTag
+/// @derived net/minecraft/server/commands/TagCommand.listTags
+fn tag_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    host.command_value = .Some(0)
+    if tokens.len() < 3u64 { return refused("command.unknown.argument", []) }
+    let op = tokens[2].clone()
+    if !(op == "list" && tokens.len() == 3u64 || (op == "add" || op == "remove") && tokens.len() == 4u64) {
+        return refused("command.unknown.argument", [])
+    }
+    let targets = match entities_named(slots, tokens[1], asker, host) { .Ok(v) => v, .Err(why) => return why }
+    let mode = if targets.len() == 1u64 { "single" } else { "multiple" }
+    let who = if targets.len() == 1u64 { targets[0].name.clone() } else { "${targets.len()}" }
+    if op == "list" {
+        let names: Vec<str> = []
+        for p in targets.view_of() {
+            for name in picked_tags(p, slots, host) { if !names.contains(name) { names.push(name.clone()) } }
+        }
+        host.command_value = .Some(names.len().to_i32())
+        if names.is_empty() { return worded("commands.tag.list.$mode.empty", [who]) }
+        names.sort()
+        return worded("commands.tag.list.$mode.success", [who, "${names.len()}", std.text.join(names, ", ")])
+    }
+    let changed: i32 = 0
+    for p in targets.view_of() {
+        if p.player_slot() is .Some(i) {
+            if change_tag(mut slots[i].conn.command_tags, tokens[3], op == "add") { changed += 1 }
+            continue
+        }
+        let data = anvil.NbtCompound.new()
+        if host.preserved_entity_nbt.get_view(p.id) is .Some(raw) {
+            let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return cannot("Cannot read entity tags") }
+            data = root.value
+        }
+        let names = read_command_tags(data)
+        if !change_tag(mut names, tokens[3], op == "add") { continue }
+        write_command_tags(mut data, names.view_of())
+        host.preserved_entity_nbt.insert(p.id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move data)))
+        host.entities_dirty = true
+        changed += 1
+    }
+    if changed == 0 { return refused("commands.tag.$op.failed", []) }
+    host.command_value = .Some(changed)
+    worded("commands.tag.$op.success.$mode", [tokens[3].clone(), who])
+}
+
+test "command tags keep unrelated data and distinguish empty and named selectors" {
+    let .Some(data) = read_snbt("{Age:4,Tags:['red','red','blue']}") else { assert false; return }
+    let names = read_command_tags(data)
+    assert names.len() == 2u64 && matches_tag(names.view_of(), "red") && !matches_tag(names.view_of(), "")
+    assert !change_tag(mut names, "red", true)
+    assert change_tag(mut names, "red", false)
+    write_command_tags(mut data, names.view_of())
+    assert read_command_tags(data).len() == 1u64
+    assert change_tag(mut names, "blue", false)
+    write_command_tags(mut data, names.view_of())
+    assert !data.contains("Tags") && data.contains("Age") && matches_tag(read_command_tags(data).view_of(), "")
+}
