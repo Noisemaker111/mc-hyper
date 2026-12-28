@@ -62,6 +62,44 @@ pub struct ScorePacket {
     pub body: Vec<u8>
 }
 
+/// The name maps on a board use open addressing and visit occupied slots from the top down.
+/// @derived net/minecraft/world/scores/Scoreboard
+/// @derived it/unimi/dsi/fastutil/objects/Object2ObjectOpenHashMap
+fn board_order(keys: [str], teams: bool) -> Vec<u64> {
+    let size = 32u64
+    while keys.len() * 4u64 > size * (if teams { 3u64 } else { 2u64 }) { size *= 2u64 }
+    let table: Vec<u64> = []
+    for _ in 0u64..size { table.push(keys.len()) }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let hash = 0u64
+        for j in 0u64..key.len() { hash = (hash * 31u64 + key.byte(j).to_u64()) & 0xffff_ffffu64 }
+        let mixed = (hash * 0x9e37_79b9u64) & 0xffff_ffffu64
+        let at = (mixed ^ (mixed >> 16u64)) & (size - 1u64)
+        while table[at] != keys.len() { at = (at + 1u64) & (size - 1u64) }
+        table[at] = i
+    }
+    let out: Vec<u64> = []
+    for i in 0u64..size {
+        let index = table[size - 1u64 - i]
+        if index < keys.len() { out.push(index) }
+    }
+    out
+}
+
+/// The network codec writes a styled component in compound order, regardless of JSON field order.
+/// @derived net/minecraft/network/chat/ComponentSerialization.TRUSTED_STREAM_CODEC
+fn board_component(json: str) -> Vec<u8> {
+    let .Some(tag) = component_tag(json) else { return nbt_plain_text(json) }
+    let out = std.bytes.Bytes.with_capacity(json.len() + 16u64)
+    if tag is .Compound { compound: c } {
+        let ordered = anvil.NbtCompound.new()
+        for at in java_order(c, false) { ordered.push(c.entries[at].name.clone(), c.entries[at].tag.clone()) }
+        write_wire_tag(mut out, .Compound { compound: move ordered })
+    } else { write_wire_tag(mut out, tag.clone()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// @derived net/minecraft/world/scores/DisplaySlot.getSerializedName
 priv fn display_slot(name: str) -> Option<i32> {
     let at: i32 = 0
@@ -139,7 +177,7 @@ fn objective_packet(o: ScoreObjective, method: u8) -> ScorePacket {
     write_string(mut out, o.name)
     out.push_byte(method)
     if method != 1u8 {
-        out.push_bytes((component_wire(o.title) ?? nbt_plain_text(o.title)).view_of())
+        out.push_bytes(board_component(o.title).view_of())
         write_varint(mut out, if o.hearts { 1 } else { 0 })
         write_number_format(mut out, o.format)
     }
@@ -161,7 +199,7 @@ fn score_packet(s: HeldScore) -> ScorePacket {
     write_string(mut out, s.objective)
     write_varint(mut out, s.value)
     write_bool(mut out, !s.display.is_empty())
-    if !s.display.is_empty() { out.push_bytes((component_wire(s.display) ?? nbt_plain_text(s.display)).view_of()) }
+    if !s.display.is_empty() { out.push_bytes(board_component(s.display).view_of()) }
     write_number_format(mut out, s.format)
     ScorePacket { id: S2C_SET_SCORE, body: std.bytes.Bytes.into_vec(move out) }
 }
@@ -306,12 +344,39 @@ priv fn push_words(mut out: str, tag: anvil.NbtTag) {
         .String { v } => out.push(v),
         .List { list } => { for item in list.items.view_of() { push_words(mut out, item) } },
         .Compound { compound } => {
+            if compound.contains("selector") { out.push("selector") }
             for key in ["", "text", "translate", "extra"] {
                 if compound.find_index(key) is .Some(at) { push_words(mut out, compound.entries[at].tag) }
             }
         },
         _ => {},
     }
+}
+
+/// A holder selected as an entity has a display name distinct from its saved UUID.
+/// @derived net/minecraft/world/scores/ScoreHolder.getFeedbackDisplayName
+fn holder_words(token: str, holder: str, host: WorldHost) -> str {
+    if token.starts_with("@") && holder.len() == 36u64 {
+        let mv = host.mobs.mobs.view_of()
+        for mi in 0u64..mv.id.len() {
+            if mob_uuid(host, mv.id[mi]) == holder { return kind_words(mc_tick.mob_kind_name(mv.kind[mi])) }
+        }
+    }
+    holder.clone()
+}
+
+/// The JSON reader stops just after an unquoted object key begins.
+/// @derived net/minecraft/commands/arguments/ComponentArgument.parse
+fn invalid_component(line: str, text: str) -> str {
+    if text.starts_with("{") {
+        let i: u64 = 1u64
+        while i < text.len() && text.byte(i) == 32u8 { i += 1u64 }
+        if i < text.len() && text.byte(i) != 34u8 && text.byte(i) != 125u8 {
+            let cursor = line.len() - text.len() + i + 1u64
+            return argument_failure(line[0u64..cursor], line[cursor..line.len()], "argument.component.invalid", ["Use JsonReader.setLenient(true) to accept malformed JSON at line 1 column ${i + 2u64} path $."])
+        }
+    }
+    argument_failure(line, "", "argument.component.invalid", [text.clone()])
 }
 
 /// An objective as replies name it: its title in brackets.
