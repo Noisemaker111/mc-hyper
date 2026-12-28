@@ -1,0 +1,104 @@
+/// The player before and after calling the held item's method, as in AskItems and Watch.
+namespace mc_proto
+
+/// Preserve the game's inventory order, feet before head, even though server armour is stored head first.
+priv fn asked_wearing(conn: ConnState, mut books: BookStore) -> Map<str, str> {
+    let saved = player_tags(conn, anvil.NbtCompound.new(), mut books)
+    let out: Map<str, str> = Map.new<str, str>()
+    let slots: Map<i64, u64> = Map.new<i64, u64>()
+    if saved.get_view("Inventory") is .Some(.List { list }) {
+        for i in 0u64..list.items.len() {
+            if list.items[i] is .Compound { compound: c } { slots.insert(pd_int(c, "Slot") ?? -1i64, i) }
+        }
+        let index: u64 = 0u64
+        for slot in 0i64..=103i64 {
+            let .Some(i) = slots.lookup(slot) else { continue }
+            asked_flat_one("Inventory.$index", list.items[i], mut out)
+            index += 1u64
+        }
+    }
+    for name in ["Health", "foodLevel", "foodSaturationLevel", "FallDistance"] {
+        if saved.get_view(name) is .Some(t) { asked_flat_one(name.clone(), t, mut out) }
+    }
+    let changes: Vec<AttributeChange> = []
+    for e in conn.effects.view_of() {
+        let name: str = any_effect_name(e.id, books.pack.effects.view_of()).replace("minecraft:", "")
+        let base: str = "effect.$name"
+        out.insert("$base.id", name.clone())
+        out.insert("$base.duration", "${e.ticks}")
+        if e.amplifier != 0 { out.insert("$base.amplifier", "${e.amplifier}") }
+        if e.ambient { out.insert("$base.ambient", "1") }
+        if !e.visible { out.insert("$base.show_particles", "0") }
+        out.insert("$base.show_icon", if e.icon { "1" } else { "0" })
+        effect_changes(mut changes, e)
+    }
+    for i in 0u64..PLAYER_ATTRIBUTES_1211.len() {
+        let id: i32 = PLAYER_ATTRIBUTES_1211[i]
+        let mods: Vec<str> = []
+        for c in changes.view_of() {
+            if c.attribute != id { continue }
+            let op: str = match c.operation { 0u8 => "add_value", 1u8 => "add_multiplied_base", _ => "add_multiplied_total" }
+            mods.push("+${c.id.replace("minecraft:", "")}:${asked_number(c.amount)}:$op")
+        }
+        if mods.is_empty() { continue }
+        mods.sort()
+        let name: str = ATTRIBUTE_NAMES.split(" ")[id.to_i64().to_u64()].clone()
+        out.insert("attribute.$name", "${asked_number(PLAYER_BASES_1211[i])}${std.text.join(mods, "")}")
+    }
+    let flags: u8 = using_flags(conn)
+    if flags != 0u8 { out.insert("told.8", "$flags") }
+    out
+}
+
+fn asked_difference(before: Map<str, str>, now: Map<str, str>, mut seen: Map<str, str>) {
+    for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
+    for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } }
+}
+
+fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i32, asks: str, words: Vec<str>, mut seen: Map<str, str>) -> bool {
+    let finish: bool = asks == "item-finishUsingItem" || asked_word(words, "eaten") == "1"
+    let name: str = item_name_1211(id)
+    let st = ItemStack { item_id: id, count: std.num.min(3, item_max_stack(id)) }
+    if asked_word(words, "riptide") == "1" { st = asked_item("$name+riptide:1") }
+    if asked_word(words, "charged") == "1" { st.data.loaded = 1 }
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5
+    slots[1].conn.health = 10.0f32
+    slots[1].conn.food = (std.num.parse_i64(asked_word(words, "fed")) catch { _ => 10i64 }).to_i32()
+    slots[1].conn.saturation = 2.0f32
+    slots[1].conn.personal = JavaRandom.from_long(seed)
+    slots[1].conn.held_slot = 0i16
+    for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+    slots[1].conn.hotbar[0] = st
+    if asked_word(words, "wears") == "leather" {
+        let pieces = ["leather_helmet", "leather_chestplate", "leather_leggings", "leather_boots"]
+        for i in 0u64..4u64 { slots[1].conn.armor[i] = asked_item(pieces[i]) }
+    }
+    let before = asked_wearing(slots[1].conn, mut host.books)
+    let back: ItemStack = st
+    let accepted: bool = false
+    if finish {
+        if food_nutrition(id).is_none() && name != "milk_bucket" { return false }
+        finish_drink(mut slots, 1u64, mut host)
+        back = slots[1].conn.hotbar[0]
+        // Here the caller has yet to put the returned vessel in the emptied hand.
+        if back.item_id != id { slots[1].conn.hotbar[0] = ItemStack.empty() }
+    } else if !equipment_slot_name(id).is_empty() && equipment_slot_name(id) != "offhand" {
+        accepted = equip_held(mut slots[1].conn, host.books)
+        if accepted {
+            back = slots[1].conn.hotbar[0]
+            slots[1].conn.hotbar[0] = ItemStack.empty()
+        }
+    } else if food_nutrition(id).is_some() || name == "milk_bucket" || name == "potion" {
+        accepted = start_consume(mut slots[1].conn)
+    } else if raise_shield(mut slots[1].conn, false) || start_trident(mut slots[1].conn) {
+        accepted = using_flags(slots[1].conn) != 0u8
+    } else { return false }
+    let result: str = if finish { "" } else if accepted { "CONSUME," } else { "FAIL," }
+    let stack: str = if back.is_empty() { "empty" } else { asked_stack(back, host.books.extras) }
+    seen.insert("answer", "$result$stack")
+    let now = asked_wearing(slots[1].conn, mut host.books)
+    asked_difference(before, now, mut seen)
+    let heard: str = asked_heard(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    true
+}
