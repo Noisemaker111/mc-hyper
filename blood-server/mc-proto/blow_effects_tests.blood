@@ -1,0 +1,86 @@
+namespace mc_proto
+
+priv fn enchanted_stack(name: str, spells: [(str, i32)]) -> ItemStack {
+    let item: ItemStack = stack_named(name, 1)
+    let list: Vec<ItemEnchantment> = []
+    for (spell, level) in spells { list.push(ItemEnchantment { id: enchantment_name_to_id(spell) ?? -1i32, level }) }
+    set_enchants(mut item.data, list.view_of())
+    item
+}
+
+priv fn born(mut host: WorldHost, kind: str) -> i32 {
+    let .Some(k) = mc_tick.parse_mob_kind(kind) else { return 0 }
+    host.spawn_mob(k, 5.5, 200.0, 4.5, 0)
+}
+
+/// How hard the player's next blow on `eid` is with `item` in hand.
+priv fn blow_with(mut slots: Vec<SessionSlot>, mut host: WorldHost, item: ItemStack, eid: i32) -> f32 {
+    slots[0].conn.hotbar[0] = item
+    slots[0].conn.attack_ticks = 1000
+    let victim: Vec<Seen> = see_body(slots, mut host, eid)
+    next_blow(slots[0].conn, mut host, victim).damage
+}
+
+test "a blow is what the weapon's enchantments make of it, on whom they work" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.loot.know_enchantments()
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.spawn_guard = 0
+        slots[0].conn.game_mode = 0
+        slots[0].conn.entity_id = 900001
+        slots[0].conn.held_slot = 0
+        slots[0].conn.x = 4.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 4.5
+        slots[0].conn.on_ground = true
+        let zombie: i32 = born(mut host, "zombie")
+        let spider: i32 = born(mut host, "spider")
+        let cow: i32 = born(mut host, "cow")
+        let plain: f32 = blow_with(mut slots, mut host, stack_named("diamond_sword", 1), cow)
+        assert plain == 7.0f32
+        assert blow_with(mut slots, mut host, enchanted_stack("diamond_sword", [("sharpness", 5)]), cow) == plain + 3.0f32
+        assert blow_with(mut slots, mut host, enchanted_stack("diamond_sword", [("smite", 5)]), zombie) == plain + 12.5f32
+        assert blow_with(mut slots, mut host, enchanted_stack("diamond_sword", [("smite", 5)]), cow) == plain
+        assert blow_with(mut slots, mut host, enchanted_stack("diamond_sword", [("bane_of_arthropods", 5)]), spider) == plain + 12.5f32
+
+        // A mace out of a fall of four blocks, critical; each level of Density gives half a point a block.
+        slots[0].conn.on_ground = false
+        slots[0].conn.fall_distance = 4.0f32
+        assert blow_with(mut slots, mut host, stack_named("mace", 1), cow) == (6.0f32 + 14.0f32) * 1.5f32
+        assert blow_with(mut slots, mut host, enchanted_stack("mace", [("density", 5)]), cow) == (6.0f32 + 14.0f32 + 10.0f32) * 1.5f32
+        slots[0].conn.on_ground = true
+        slots[0].conn.fall_distance = 0.0f32
+
+        // Breach leaves armour fifteen points of a hundred less a level.
+        let b = Landed { victim: cow, by: 900001, direct: 900001, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: 0u8 }
+        let (none, all) = armor_pierced(slots, mut host, enchanted_stack("mace", [("breach", 4)]), b)
+        assert none < 0.0f32 && (all - 0.4f32).abs() < 0.00001f32
+
+        // Fire Aspect sets alight, Bane slows a spider.
+        blow_follows(mut slots, mut host, b, enchanted_stack("diamond_sword", [("fire_aspect", 2)]))
+        let ci: u64 = mob_with_id(host, cow) ?? 0u64
+        assert host.mech.mob_exposure[ci].fire_ticks == 160
+        blow_follows(mut slots, mut host, Landed { victim: spider, by: 900001, direct: 900001, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: 0u8 }, enchanted_stack("diamond_sword", [("bane_of_arthropods", 1)]))
+        let slow: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), spider)
+        assert slow.len() == 1u64 && slow[0u64].id == 1 && slow[0u64].amplifier == 3 && slow[0u64].ticks == 30
+
+        // Thorns answers whoever struck, and wears by two.
+        slots[0].conn.armor[1] = enchanted_stack("diamond_chestplate", [("thorns", 7)])
+        let zi: u64 = mob_with_id(host, zombie) ?? 0u64
+        let had: f32 = host.mobs.mobs.view_of().health[zi]
+        blow_follows(mut slots, mut host, Landed { victim: 900001, by: zombie, direct: zombie, source: DAMAGE_TYPE_MOB_ATTACK, dim: 0u8 }, ItemStack.empty())
+        assert host.mobs.mobs.view_of().health[zi] < had
+        assert slots[0].conn.armor[1].data.damage == 2
+
+        // Wind Burst throws the one who fell on somebody.
+        slots[0].conn.fall_distance = 4.0f32
+        slots[0].conn.on_ground = false
+        slots[0].conn.speed = [0.0, 0.0, 0.0]
+        blow_follows(mut slots, mut host, b, enchanted_stack("mace", [("wind_burst", 1)]))
+        assert slots[0].conn.speed[1u64] > 0.5
+        host.release()
+    }
+}

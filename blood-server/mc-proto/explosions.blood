@@ -26,6 +26,10 @@ pub struct Blast {
     pub by_block: bool = false
     /// Whether water at its middle takes it up.
     pub soaked: bool = false
+    /// How hard a burst of wind throws, which breaks and hurts nothing; 0 for any other blast.
+    pub wind: f32 = 0.0f32
+    /// What a burst of wind sounds like.
+    pub heard: i32 = 0
 }
 
 /// A blast whose blocks are still the plugins' to strike from.
@@ -75,9 +79,9 @@ priv fn blown_blocks(host: WorldHost, b: Blast, mut r: JavaRandom) -> Vec<mc_wor
                     if b.soaked && at.x == floor_f64_i32(b.x) && at.y == floor_f64_i32(b.y) && at.z == floor_f64_i32(b.z) {
                         strength -= 30.09f32
                     } else if !mc_world.is_air_state(state) {
-                        let resists: f32 = state_blast(host.books.pack.facts, state)
+                        let resists: f32 = if b.wind == 0.0f32 { state_blast(host.books.pack.facts, state) } else if short_name(state) == "barrier" || short_name(state) == "bedrock" { 3600000.0f32 } else { -0.3f32 }
                         // Water and lava, on their own or in a waterlogged block, soak up 100.
-                        if (mc_world.is_lava_state(state) || (state_around(host.books.pack.facts, state) & FACT_WATER) != 0u16) && resists < 100.0f32 {
+                        if (mc_world.is_lava_state(state) || (state_around(host.books.pack.facts, state) & FACT_WATER) != 0u16) && b.wind == 0.0f32 && resists < 100.0f32 {
                             resists = 100.0f32
                         }
                         strength -= (resists + 0.3f32) * 0.3f32
@@ -257,6 +261,47 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
     }
 }
 
+/// A burst of wind: it throws whoever is near, moves what a hand can move, and hurts and breaks nothing.
+///
+/// @derived net/minecraft/world/level/SimpleExplosionDamageCalculator
+/// @derived net/minecraft/world/item/enchantment/effects/ExplodeEffect.apply
+pub fn gust(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
+    let r: JavaRandom = host.dice
+    let blocks: Vec<mc_world.BlockPos> = blown_blocks(host, b, mut r)
+    host.dice = r
+    let n: u64 = if b.dim == DIM_OVERWORLD { host.mobs.len() } else { 0u64 }
+    for mi in 0u64..n {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let kind: u8 = mv.kind[mi]
+        let .Some((_, kx, ky, kz)) = felt(host, b, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind)) else { continue }
+        let gives: f64 = b.wind.to_f64() * (1.0 - std.num.clamp(mob_attribute(mut host, mi, ATTR_BLAST_RESISTANCE), 0.0, 1.0))
+        let moved = host.mobs.mobs.view_of_mut()
+        moved.vx[mi] += kx * gives
+        moved.vy[mi] += ky * gives
+        moved.vz[mi] += kz * gives
+    }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != b.dim { continue }
+        let push: [f64; 3] = [0.0, 0.0, 0.0]
+        if slots[si].conn.game_mode != 3 && !slots[si].conn.is_dead && !slots[si].conn.flying
+            && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, if slots[si].conn.sneaking { 1.5 } else { 1.8 }) is .Some((_, kx, ky, kz)) {
+            push = [kx * b.wind.to_f64(), ky * b.wind.to_f64(), kz * b.wind.to_f64()]
+        }
+        slots[si].conn.speed = [slots[si].conn.speed[0u64] + push[0u64], slots[si].conn.speed[1u64] + push[1u64], slots[si].conn.speed[2u64] + push[2u64]]
+        send_packet(mut slots[si].conn, S2C_EXPLODE, encode_explosion(b, blocks.view_of(), false, push[0u64].to_f32(), push[1u64].to_f32(), push[2u64].to_f32()).view_of())
+    }
+    let was: u8 = host.tick_sched.dim
+    host.tick_sched.dim = b.dim
+    host.swap_dim(b.dim)
+    for at in blocks.view_of() {
+        let state: u32 = host.get_block(at) catch { _ => mc_world.AIR_STATE }
+        if !mc_world.is_air_state(state) { gust_reaches(mut host, at, state) }
+    }
+    host.swap_dim(b.dim)
+    host.tick_sched.dim = was
+}
+
 /// @derived net/minecraft/network/protocol/game/ClientboundExplodePacket.write
 priv fn encode_explosion(b: Blast, blocks: [mc_world.BlockPos], decays: bool, kx: f32, ky: f32, kz: f32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64 + blocks.len() * 3u64)
@@ -273,10 +318,11 @@ priv fn encode_explosion(b: Blast, blocks: [mc_world.BlockPos], decays: bool, kx
     write_f32_be(mut out, kx)
     write_f32_be(mut out, ky)
     write_f32_be(mut out, kz)
-    write_varint(mut out, if decays { 2 } else { 1 })
-    write_varint(mut out, PARTICLE_EXPLOSION)
-    write_varint(mut out, PARTICLE_EXPLOSION_EMITTER)
-    write_varint(mut out, SOUND_GENERIC_EXPLODE + 1)
+    let windy: bool = b.wind != 0.0f32
+    write_varint(mut out, if windy { 3 } else if decays { 2 } else { 1 })
+    write_varint(mut out, if windy { PARTICLE_GUST_EMITTER_SMALL } else { PARTICLE_EXPLOSION })
+    write_varint(mut out, if windy { PARTICLE_GUST_EMITTER_LARGE } else { PARTICLE_EXPLOSION_EMITTER })
+    write_varint(mut out, if windy { b.heard + 1 } else { SOUND_GENERIC_EXPLODE + 1 })
     std.bytes.Bytes.into_vec(move out)
 }
 
