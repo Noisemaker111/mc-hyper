@@ -91,9 +91,9 @@ export function families(list: Thing[]): Family[] {
       read: () => [inside("execute if block 8 200 8 minecraft:stone"), ...[-60, -32, 0, 32, 63, 64, 96, 128].flatMap((y) => ["air", "stone", "water"].map((b) => inside(`execute if block 8 ${y} 8 minecraft:${b}`)))],
     };
   });
-  // Only lines that take no argument can be typed from the list alone.
-  const commands: Question[] = of("command").filter((t) => !t.name.includes("<") && !/^(stop|neoforge (tps|tracking|memory|dump)|spark|c2me|observable)\b/.test(t.name)).map((t) => ({
-    thing: `command/${t.name}`, arrange: () => [], read: () => [t.name],
+  // A line that takes arguments is typed by ask/Asker.java, which knows what each one takes.
+  const commands: Question[] = of("command").filter((t) => !/^(stop|neoforge (tps|tracking|memory|dump)|spark|c2me|observable)\b/.test(t.name)).map((t) => ({
+    thing: `command/${t.name}`, arrange: () => [], read: () => [t.name.includes("<") ? `mhask try ${t.name}` : t.name],
   }));
   return ([
     { name: "blocks", wait: 1, batch: 64, questions: blocks },
