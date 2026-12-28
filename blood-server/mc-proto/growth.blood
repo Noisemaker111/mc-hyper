@@ -1,0 +1,686 @@
+/// What grows, spreads, melts, rusts and withers when a random tick finds it. Every roll is the world's own dice (`WorldHost.dice`),
+/// drawn in stock's order, so one seed grows the same garden here and there. Everything here acts on the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.randomTick
+namespace mc_proto
+
+/// The four sides in the order stock goes round them.
+///
+/// @derived net/minecraft/core/Direction$Plane.HORIZONTAL
+priv const ROUND: [u64; 4] = [2u64, 5u64, 3u64, 4u64]
+
+/// @derived net/minecraft/core/Vec3i.offset
+priv fn off(p: mc_world.BlockPos, x: i32, y: i32, z: i32) -> mc_world.BlockPos { mc_world.BlockPos { x: p.x + x, y: p.y + y, z: p.z + z } }
+
+/// @derived net/minecraft/world/level/LevelReader.isEmptyBlock
+priv fn empty_at(host: WorldHost, p: mc_world.BlockPos) -> bool { mc_world.is_air_state(get_block_or_air(host, p)) }
+
+/// The block's name without its namespace.
+///
+/// @derived net/minecraft/core/Registry.getKey
+priv fn short_name(state: u32) -> str {
+    let name: str = mc_world.state_name(state)
+    if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name }
+}
+
+/// @derived net/minecraft/world/level/block/Block.defaultBlockState
+priv fn block_named(name: str) -> u32 { mc_world.block_default_state("minecraft:${name}") ?? mc_world.AIR_STATE }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.setValue
+priv fn aged(state: u32, age: i32) -> u32 { shape_with(state, "age", "${age}") }
+
+/// `name` with whatever properties of `old` it has too.
+///
+/// @derived net/minecraft/world/level/block/Block.withPropertiesOf
+priv fn as_was(name: str, old: u32) -> u32 {
+    let out: u32 = block_named(name)
+    for p in mc_world.state_props(old).view_of() { out = shape_with(out, p.key, p.value) }
+    out
+}
+
+/// One of the four sides.
+///
+/// @derived net/minecraft/core/Direction$Plane.getRandomDirection
+priv fn some_side(mut host: WorldHost) -> u64 { ROUND[java_next_int(mut host.dice, 4).to_i64().to_u64()] }
+
+/// The light of blocks and of the open sky at `pos`.
+///
+/// @derived net/minecraft/world/level/BlockAndTintGetter.getBrightness
+priv fn lit_at(mut host: WorldHost, pos: mc_world.BlockPos) -> (i32, i32) needs { std.sys.Fs } {
+    let dim: u8 = host.tick_sched.dim
+    host.swap_dim(dim)
+    let cp: mc_world.ChunkPos = pos.chunk_pos()
+    if !host.lit.contains((dim, cp)) {
+        if host.lit.len() >= LIT_KEPT { host.lit.clear() }
+        let made = host.layer_light(dim, cp)
+        host.lit.insert((dim, cp), move made)
+    }
+    let (block, sky): (i32, i32) = if host.lit.get_view((dim, cp)) is .Some(light) { (light.at(pos.x, pos.y, pos.z, false), light.at(pos.x, pos.y, pos.z, true)) } else { (0, 0) }
+    host.swap_dim(dim)
+    (block, sky)
+}
+
+/// The chunks whose light is kept at hand.
+priv const LIT_KEPT: u64 = 1024u64
+
+/// Whether nothing stands over `pos`: the sky lights it fully, with no light to work out.
+///
+/// @derived net/minecraft/world/level/BlockAndTintGetter.canSeeSky
+priv fn sees_sky(host: WorldHost, pos: mc_world.BlockPos) -> bool { host.tick_sched.dim == DIM_OVERWORLD && pos.y >= host.surface_y_at(pos.x, pos.z) }
+
+/// Light as plants count it: day and night are one to them.
+///
+/// @derived net/minecraft/world/level/BlockAndTintGetter.getRawBrightness
+priv fn light_for_plants(mut host: WorldHost, pos: mc_world.BlockPos) -> i32 needs { std.sys.Fs } {
+    if sees_sky(host, pos) { return 15 }
+    let (block, sky) = lit_at(mut host, pos)
+    std.num.max(block, sky)
+}
+
+/// Light as it is this hour, night and rain taken off the sky's.
+///
+/// @derived net/minecraft/world/level/LevelReader.getMaxLocalRawBrightness
+priv fn light_now(mut host: WorldHost, pos: mc_world.BlockPos) -> i32 needs { std.sys.Fs } {
+    if sees_sky(host, pos) && sky_dimmed(host) <= 6 { return 15 - sky_dimmed(host) }
+    let (block, sky) = lit_at(mut host, pos)
+    std.num.max(block, sky - sky_dimmed(host))
+}
+
+/// How far round the day is: 0 at noon, a half at midnight.
+///
+/// @derived net/minecraft/world/level/dimension/DimensionType.timeOfDay
+priv fn day_turned(host: WorldHost) -> f64 {
+    let along: f64 = (host.day_time % 24000i64).to_f64() / 24000.0 - 0.25
+    if along < 0.0 { along += 1.0 }
+    let eased: f64 = 0.5 - std.f64.cos(along * 3.141592653589793) / 2.0
+    (along * 2.0 + eased) / 3.0
+}
+
+/// How many levels night and weather take off the sky's light.
+///
+/// @derived net/minecraft/world/level/Level.updateSkyBrightness
+priv fn sky_dimmed(host: WorldHost) -> i32 {
+    if host.tick_sched.dim != DIM_OVERWORLD { return if host.tick_sched.dim == DIM_NETHER { 0 } else { 11 } }
+    let rain: f64 = 1.0 - host.rain_level.to_f64() * 5.0 / 16.0
+    let thunder: f64 = 1.0 - (host.thunder_level * host.rain_level).to_f64() * 5.0 / 16.0
+    let sun: f64 = std.num.clamp(std.f64.cos(day_turned(host) * 6.283185307179586), -0.25, 0.25)
+    ((1.0 - (0.5 + 2.0 * sun) * rain * thunder) * 11.0).to_i32()
+}
+
+/// Whether a crop grows by a random tick: farmland under it and beside that, and wet, makes it likelier; its own kind on two sides or
+/// a corner makes it rarer.
+///
+/// @derived net/minecraft/world/level/block/CropBlock.getGrowthSpeed
+priv fn crop_grows(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    let speed: f32 = 1.0f32
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            let below: u32 = get_block_or_air(host, off(pos, dx, -1, dz))
+            if !mc_world.is_farmland_state(below) { continue }
+            let gives: f32 = if below > mc_world.FARMLAND_MIN_STATE { 3.0f32 } else { 1.0f32 }
+            speed += if dx != 0 || dz != 0 { gives / 4.0f32 } else { gives }
+        }
+    }
+    let own: [bool; 8] = [false; 8]
+    for i in 0u64..4u64 {
+        own[i] = same_kind(get_block_or_air(host, step(pos, ROUND[i])), state)
+        own[i + 4u64] = same_kind(get_block_or_air(host, step(step(pos, ROUND[i]), clockwise(ROUND[i]))), state)
+    }
+    let crowded: bool = (own[1u64] || own[3u64]) && (own[0u64] || own[2u64]) || own[4u64] || own[5u64] || own[6u64] || own[7u64]
+    if crowded { speed /= 2.0f32 }
+    java_next_int(mut host.dice, (25.0f32 / speed).to_i32() + 1) == 0
+}
+
+/// @derived net/minecraft/world/level/block/CropBlock.randomTick
+/// @derived net/minecraft/world/level/block/BeetrootBlock.randomTick
+/// @derived net/minecraft/world/level/block/TorchflowerCropBlock.randomTick
+priv fn grow_crop(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) needs { std.sys.Fs } {
+    let slow: bool = name == "beetroots" || name == "torchflower_crop"
+    if slow && java_next_int(mut host.dice, 3) == 0 { return }
+    if light_for_plants(mut host, pos) < 9 { return }
+    let most: i32 = if name == "beetroots" { 3 } else if name == "torchflower_crop" { 2 } else { 7 }
+    let age: i32 = number_prop(state, "age")
+    if age >= most || !crop_grows(mut host, pos, state) { return }
+    let _ = put_state(mut host, pos, if name == "torchflower_crop" && age == 1 { block_named("torchflower") } else { aged(state, age + 1) }, SET_CLIENTS)
+}
+
+/// A grown stem puts its fruit on open ground beside it and turns to it.
+///
+/// @derived net/minecraft/world/level/block/StemBlock.randomTick
+priv fn grow_stem(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) needs { std.sys.Fs } {
+    if light_for_plants(mut host, pos) < 9 || !crop_grows(mut host, pos, state) { return }
+    let age: i32 = number_prop(state, "age")
+    if age < 7 {
+        let _ = put_state(mut host, pos, aged(state, age + 1), SET_CLIENTS)
+        return
+    }
+    let side: u64 = some_side(mut host)
+    let at: mc_world.BlockPos = step(pos, side)
+    let under: u32 = get_block_or_air(host, step(at, DOWN))
+    if !empty_at(host, at) || !mc_world.is_farmland_state(under) && !is_dirt(under) { return }
+    let _ = put_state(mut host, at, block_named(name[0u64..name.len() - 5u64].clone()), 3u32)
+    let _ = put_state(mut host, pos, shape_with(block_named("attached_${name}"), "facing", way_name(side)), 3u32)
+}
+
+/// @derived net/minecraft/tags/BlockTags.DIRT
+priv fn is_dirt(state: u32) -> bool {
+    match short_name(state) {
+        "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt" | "moss_block" | "mud" | "muddy_mangrove_roots" => true,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/level/block/PitcherCropBlock.randomTick
+/// @derived net/minecraft/world/level/block/PitcherCropBlock.grow
+priv fn grow_pitcher(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if !crop_grows(mut host, pos, state) { return }
+    let age: i32 = std.num.min(number_prop(state, "age") + 1, 4)
+    let above: mc_world.BlockPos = step(pos, UP)
+    let room: u32 = get_block_or_air(host, above)
+    if light_for_plants(mut host, pos) < 8 || age >= 3 && !mc_world.is_air_state(room) && !same_kind(room, state) { return }
+    let next: u32 = aged(state, age)
+    let _ = put_state(mut host, pos, next, SET_CLIENTS)
+    if age >= 3 { let _ = put_state(mut host, above, shape_with(next, "half", "upper"), 3u32) }
+}
+
+/// Cactus and sugar cane stand three high and add a block every sixteen ticks.
+///
+/// @derived net/minecraft/world/level/block/CactusBlock.randomTick
+/// @derived net/minecraft/world/level/block/SugarCaneBlock.randomTick
+priv fn grow_column(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let above: mc_world.BlockPos = step(pos, UP)
+    if !empty_at(host, above) { return }
+    let tall: i32 = 1
+    while same_kind(get_block_or_air(host, off(pos, 0, -tall, 0)), state) { tall += 1 }
+    if tall >= 3 { return }
+    let age: i32 = number_prop(state, "age")
+    if age < 15 {
+        let _ = put_state(mut host, pos, aged(state, age + 1), SET_UNSEEN)
+        return
+    }
+    let _ = put_state(mut host, above, aged(state, 0), 3u32)
+    let _ = put_state(mut host, pos, aged(state, 0), SET_UNSEEN)
+}
+
+/// A change no client is told of.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_INVISIBLE
+priv const SET_UNSEEN: u32 = 4u32
+
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.randomTick
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.growBamboo
+priv fn grow_bamboo(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if shape_prop(state, "stage") != "0" || java_next_int(mut host.dice, 3) != 0 { return }
+    let above: mc_world.BlockPos = step(pos, UP)
+    if !empty_at(host, above) || light_for_plants(mut host, above) < 9 { return }
+    let tall: i32 = 1
+    while tall < 17 && same_kind(get_block_or_air(host, off(pos, 0, -tall, 0)), state) { tall += 1 }
+    if tall >= 16 { return }
+    let one: u32 = get_block_or_air(host, off(pos, 0, -1, 0))
+    let two: u32 = get_block_or_air(host, off(pos, 0, -2, 0))
+    let leaves: str = "small"
+    if same_kind(one, state) && shape_prop(one, "leaves") != "none" {
+        leaves = "large"
+        if same_kind(two, state) {
+            let _ = put_state(mut host, off(pos, 0, -1, 0), shape_with(one, "leaves", "small"), 3u32)
+            let _ = put_state(mut host, off(pos, 0, -2, 0), shape_with(two, "leaves", "none"), 3u32)
+        }
+    }
+    let thick: bool = shape_prop(state, "age") == "1" || same_kind(two, state)
+    let last: bool = tall >= 11 && next_float(mut host.dice) < 0.25f32 || tall == 15
+    let next: u32 = shape_with(shape_with(shape_with(block_named("bamboo"), "age", if thick { "1" } else { "0" }), "leaves", leaves), "stage", if last { "1" } else { "0" })
+    let _ = put_state(mut host, above, next, 3u32)
+}
+
+/// @derived net/minecraft/world/level/block/BambooSaplingBlock.randomTick
+priv fn grow_bamboo_shoot(mut host: WorldHost, pos: mc_world.BlockPos) needs { std.sys.Fs } {
+    if java_next_int(mut host.dice, 3) != 0 { return }
+    let above: mc_world.BlockPos = step(pos, UP)
+    if !empty_at(host, above) || light_for_plants(mut host, above) < 9 { return }
+    let _ = put_state(mut host, above, shape_with(block_named("bamboo"), "leaves", "small"), 3u32)
+}
+
+/// Kelp and the vines that hang and climb.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.randomTick
+/// @derived net/minecraft/world/level/block/CaveVinesBlock.getGrowIntoState
+priv fn grow_tip(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) {
+    let age: i32 = number_prop(state, "age")
+    if age >= 25 || next_double(mut host.dice) >= (if name == "kelp" { 0.14 } else { 0.1 }) { return }
+    let at: mc_world.BlockPos = step(pos, vine_way(state))
+    let there: u32 = get_block_or_air(host, at)
+    if !(if name == "kelp" { mc_world.is_water_state(there) } else { mc_world.is_air_state(there) }) { return }
+    let next: u32 = aged(state, age + 1)
+    if name == "cave_vines" { next = with_flag(next, "berries", next_float(mut host.dice) < 0.11f32) }
+    let _ = put_state(mut host, at, next, 3u32)
+}
+
+/// @derived net/minecraft/world/level/block/BuddingAmethystBlock.randomTick
+priv fn grow_amethyst(mut host: WorldHost, pos: mc_world.BlockPos) {
+    if java_next_int(mut host.dice, 5) != 0 { return }
+    let way: u64 = java_next_int(mut host.dice, 6).to_i64().to_u64()
+    let at: mc_world.BlockPos = step(pos, way)
+    let there: u32 = get_block_or_air(host, at)
+    let name: str = short_name(there)
+    let wet: bool = fluid_of(there).kind == FLUID_WATER
+    let next: str = if mc_world.is_air_state(there) || mc_world.is_water_state(there) && fluid_of(there).amount == 8 {
+        "small_amethyst_bud"
+    } else if way_of(shape_prop(there, "facing")) != way {
+        return
+    } else if name == "small_amethyst_bud" { "medium_amethyst_bud" } else if name == "medium_amethyst_bud" { "large_amethyst_bud" } else if name == "large_amethyst_bud" { "amethyst_cluster" } else { return }
+    let source: bool = wet && fluid_of(there).source
+    let _ = put_state(mut host, at, with_flag(shape_with(block_named(next), "facing", way_name(way)), "waterlogged", source), 3u32)
+}
+
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.getStateWithConnections
+priv fn chorus_stem(host: WorldHost, pos: mc_world.BlockPos) -> u32 {
+    let out: u32 = block_named("chorus_plant")
+    for way in DOWN..(EAST + 1u64) {
+        let name: str = short_name(get_block_or_air(host, step(pos, way)))
+        out = with_flag(out, way_name(way), name == "chorus_plant" || name == "chorus_flower" || way == DOWN && name == "end_stone")
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.allNeighborsEmpty
+priv fn alone_at(host: WorldHost, pos: mc_world.BlockPos, except: u64) -> bool {
+    for side in ROUND { if side != except && !empty_at(host, step(pos, side)) { return false } }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.randomTick
+priv fn grow_chorus(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let above: mc_world.BlockPos = step(pos, UP)
+    let age: i32 = number_prop(state, "age")
+    if !empty_at(host, above) || above.y >= mc_world.CHUNK_MAX_Y || age >= 5 { return }
+    let up: bool = false
+    let rooted: bool = false
+    let below: str = short_name(get_block_or_air(host, step(pos, DOWN)))
+    if below == "end_stone" {
+        up = true
+    } else if below == "chorus_plant" {
+        let tall: i32 = 1
+        for _ in 0u32..4u32 {
+            let next: str = short_name(get_block_or_air(host, off(pos, 0, -(tall + 1), 0)))
+            if next != "chorus_plant" {
+                rooted = next == "end_stone"
+                break
+            }
+            tall += 1
+        }
+        up = tall < 2 || tall <= java_next_int(mut host.dice, if rooted { 5 } else { 4 })
+    } else if mc_world.is_air_state(get_block_or_air(host, step(pos, DOWN))) {
+        up = true
+    }
+    if up && alone_at(host, above, NO_SIDE) && empty_at(host, off(pos, 0, 2, 0)) {
+        let _ = put_state(mut host, pos, chorus_stem(host, pos), SET_CLIENTS)
+        chorus_blooms(mut host, above, age)
+        return
+    }
+    if age >= 4 {
+        chorus_dies(mut host, pos)
+        return
+    }
+    let tries: i32 = java_next_int(mut host.dice, 4) + (if rooted { 1 } else { 0 })
+    let grew: bool = false
+    for _ in 0i32..tries {
+        let side: u64 = some_side(mut host)
+        let at: mc_world.BlockPos = step(pos, side)
+        if empty_at(host, at) && empty_at(host, step(at, DOWN)) && alone_at(host, at, opposite(side)) {
+            chorus_blooms(mut host, at, age + 1)
+            grew = true
+        }
+    }
+    if grew { let _ = put_state(mut host, pos, chorus_stem(host, pos), SET_CLIENTS) } else { chorus_dies(mut host, pos) }
+}
+
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.placeGrownFlower
+priv fn chorus_blooms(mut host: WorldHost, pos: mc_world.BlockPos, age: i32) {
+    let _ = put_state(mut host, pos, aged(block_named("chorus_flower"), age), SET_CLIENTS)
+    note_level_event(mut host, 1033, pos, 0)
+}
+
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.placeDeadFlower
+priv fn chorus_dies(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let _ = put_state(mut host, pos, aged(block_named("chorus_flower"), 5), SET_CLIENTS)
+    note_level_event(mut host, 1034, pos, 0)
+}
+
+/// @derived net/minecraft/world/level/block/VineBlock.isAcceptableNeighbour
+priv fn vine_holds(host: WorldHost, at: mc_world.BlockPos, way: u64) -> bool {
+    let state: u32 = get_block_or_air(host, at)
+    sturdy(host, state, opposite(way)) || fact(host, state, FACT_FULL)
+}
+
+/// Whether fewer than five vines are about already.
+///
+/// @derived net/minecraft/world/level/block/VineBlock.canSpread
+priv fn vine_has_room(host: WorldHost, pos: mc_world.BlockPos, vine: u32) -> bool {
+    let left: i32 = 5
+    for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+        if same_kind(get_block_or_air(host, off(pos, dx, dy, dz)), vine) {
+            left -= 1
+            if left <= 0 { return false }
+        }
+    } } }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/VineBlock.hasHorizontalConnection
+priv fn vine_clings(state: u32) -> bool {
+    for side in ROUND { if is_on(state, way_name(side)) { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/VineBlock.randomTick
+priv fn grow_vine(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !host.rules.is_on("doVinesSpread") || java_next_int(mut host.dice, 4) != 0 { return }
+    let way: u64 = java_next_int(mut host.dice, 6).to_i64().to_u64()
+    let bare: u32 = block_named("vine")
+    let above: mc_world.BlockPos = step(pos, UP)
+    if way > UP && !is_on(state, way_name(way)) {
+        if !vine_has_room(host, pos, state) { return }
+        let at: mc_world.BlockPos = step(pos, way)
+        if !empty_at(host, at) {
+            if vine_holds(host, at, way) { let _ = put_state(mut host, pos, with_flag(state, way_name(way), true), SET_CLIENTS) }
+            return
+        }
+        let right: u64 = clockwise(way)
+        let left: u64 = opposite(right)
+        let on_right: bool = is_on(state, way_name(right))
+        let on_left: bool = is_on(state, way_name(left))
+        let past_right: mc_world.BlockPos = step(at, right)
+        let past_left: mc_world.BlockPos = step(at, left)
+        let back: u64 = opposite(way)
+        if on_right && vine_holds(host, past_right, right) {
+            let _ = put_state(mut host, at, with_flag(bare, way_name(right), true), SET_CLIENTS)
+        } else if on_left && vine_holds(host, past_left, left) {
+            let _ = put_state(mut host, at, with_flag(bare, way_name(left), true), SET_CLIENTS)
+        } else if on_right && empty_at(host, past_right) && vine_holds(host, step(pos, right), back) {
+            let _ = put_state(mut host, past_right, with_flag(bare, way_name(back), true), SET_CLIENTS)
+        } else if on_left && empty_at(host, past_left) && vine_holds(host, step(pos, left), back) {
+            let _ = put_state(mut host, past_left, with_flag(bare, way_name(back), true), SET_CLIENTS)
+        } else if next_float(mut host.dice).to_f64() < 0.05 && vine_holds(host, step(at, UP), UP) {
+            let _ = put_state(mut host, at, with_flag(bare, "up", true), SET_CLIENTS)
+        }
+        return
+    }
+    if way == UP && pos.y < mc_world.CHUNK_MAX_Y - 1 {
+        if vine_holds(host, above, UP) {
+            let _ = put_state(mut host, pos, with_flag(state, "up", true), SET_CLIENTS)
+            return
+        }
+        if empty_at(host, above) {
+            if !vine_has_room(host, pos, state) { return }
+            let next: u32 = state
+            for side in ROUND {
+                if next_bool(mut host.dice) || !vine_holds(host, step(above, side), side) { next = with_flag(next, way_name(side), false) }
+            }
+            if vine_clings(next) { let _ = put_state(mut host, above, next, SET_CLIENTS) }
+            return
+        }
+    }
+    if pos.y <= mc_world.CHUNK_MIN_Y { return }
+    let below: mc_world.BlockPos = step(pos, DOWN)
+    let there: u32 = get_block_or_air(host, below)
+    if !mc_world.is_air_state(there) && !same_kind(there, state) { return }
+    let from: u32 = if mc_world.is_air_state(there) { bare } else { there }
+    let next: u32 = from
+    for side in ROUND {
+        if next_bool(mut host.dice) && is_on(state, way_name(side)) { next = with_flag(next, way_name(side), true) }
+    }
+    if next != from && vine_clings(next) { let _ = put_state(mut host, below, next, SET_CLIENTS) }
+}
+
+/// Whether light gets into the block at `pos` from above.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.getLightBlockInto
+priv fn open_above(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool { host.light_props.gets_down(get_block_or_air(host, step(pos, UP)), state) }
+
+/// @derived net/minecraft/world/level/block/SpreadingSnowyDirtBlock.canBeGrass
+priv fn grass_lives(host: WorldHost, pos: mc_world.BlockPos, grass: u32) -> bool {
+    let above: u32 = get_block_or_air(host, step(pos, UP))
+    if short_name(above) == "snow" && shape_prop(above, "layers") == "1" { return true }
+    fluid_of(above).amount != 8 && open_above(host, pos, grass)
+}
+
+/// @derived net/minecraft/world/level/block/SpreadingSnowyDirtBlock.randomTick
+priv fn spread_grass(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if !grass_lives(host, pos, state) {
+        let _ = put_state(mut host, pos, mc_world.DIRT_STATE, 3u32)
+        return
+    }
+    if light_now(mut host, step(pos, UP)) < 9 { return }
+    let grass: u32 = with_flag(state, "snowy", false)
+    for _ in 0u32..4u32 {
+        let dx: i32 = java_next_int(mut host.dice, 3) - 1
+        let dy: i32 = java_next_int(mut host.dice, 5) - 3
+        let at: mc_world.BlockPos = off(pos, dx, dy, java_next_int(mut host.dice, 3) - 1)
+        if get_block_or_air(host, at) != mc_world.DIRT_STATE || !grass_lives(host, at, grass) { continue }
+        let above: u32 = get_block_or_air(host, step(at, UP))
+        if fluid_of(above).kind == FLUID_WATER { continue }
+        let _ = put_state(mut host, at, with_flag(grass, "snowy", short_name(above) == "snow"), 3u32)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/MushroomBlock.canSurvive
+priv fn mushroom_lives(mut host: WorldHost, pos: mc_world.BlockPos) -> bool needs { std.sys.Fs } {
+    let below: u32 = get_block_or_air(host, step(pos, DOWN))
+    match short_name(below) {
+        "mycelium" | "podzol" | "crimson_nylium" | "warped_nylium" => { return true },
+        "tinted_glass" => { return false },
+        _ => {},
+    }
+    mc_world.state_opacity(below) >= 15u8 && light_for_plants(mut host, pos) < 13
+}
+
+/// @derived net/minecraft/world/level/block/MushroomBlock.randomTick
+priv fn spread_mushroom(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if java_next_int(mut host.dice, 25) != 0 { return }
+    let left: i32 = 5
+    for dy in -1i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+        if same_kind(get_block_or_air(host, off(pos, dx, dy, dz)), state) {
+            left -= 1
+            if left <= 0 { return }
+        }
+    } } }
+    let from: mc_world.BlockPos = pos
+    let at: mc_world.BlockPos = mushroom_steps(mut host, from)
+    for _ in 0u32..4u32 {
+        if empty_at(host, at) && mushroom_lives(mut host, at) { from = at }
+        at = mushroom_steps(mut host, from)
+    }
+    if empty_at(host, at) && mushroom_lives(mut host, at) { let _ = put_state(mut host, at, state, SET_CLIENTS) }
+}
+
+/// @derived net/minecraft/world/level/block/MushroomBlock.randomTick
+priv fn mushroom_steps(mut host: WorldHost, from: mc_world.BlockPos) -> mc_world.BlockPos {
+    let dx: i32 = java_next_int(mut host.dice, 3) - 1
+    let up: i32 = java_next_int(mut host.dice, 2)
+    let dy: i32 = up - java_next_int(mut host.dice, 2)
+    off(from, dx, dy, java_next_int(mut host.dice, 3) - 1)
+}
+
+/// Copper turns by what copper is about: any younger keeps it, older hurries it.
+///
+/// @derived net/minecraft/world/level/block/ChangeOverTimeBlock.changeOverTime
+/// @derived net/minecraft/world/level/block/ChangeOverTimeBlock.getNextState
+priv fn rust(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) {
+    if next_float(mut host.dice) >= 0.05688889f32 { return }
+    let .Some(age) = copper_age(name) else { return }
+    let older: i32 = 0
+    let same: i32 = 0
+    for dy in -4i32..=4i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+        let far: i32 = abs_i32(dx) + abs_i32(dy) + abs_i32(dz)
+        if far == 0 || far > 4 { continue }
+        let .Some(there) = copper_age(short_name(get_block_or_air(host, off(pos, dx, dy, dz)))) else { continue }
+        if there < age { return }
+        if there > age { older += 1 } else { same += 1 }
+    } } }
+    let share: f32 = (older + 1).to_f32() / (older + same + 1).to_f32()
+    if next_float(mut host.dice) >= share * share * (if age == 0 { 0.75f32 } else { 1.0f32 }) { return }
+    let next: str = if age == 0 { if name == "copper_block" { "exposed_copper" } else { "exposed_${name}" } } else if age == 1 { "weathered_${name[8u64..name.len()].clone()}" } else { "oxidized_${name[10u64..name.len()].clone()}" }
+    let _ = put_state(mut host, pos, as_was(next, state), 3u32)
+}
+
+/// How weathered an unwaxed copper block is, 0 to 3.
+///
+/// @derived net/minecraft/world/level/block/WeatheringCopper$WeatherState
+priv fn copper_age(name: str) -> Option<i32> {
+    if !name.contains("copper") || name.starts_with("waxed") || name.ends_with("_ore") || name.starts_with("raw_") { return .None }
+    .Some(if name.starts_with("exposed_") { 1 } else if name.starts_with("weathered_") { 2 } else if name.starts_with("oxidized_") { 3 } else { 0 })
+}
+
+/// @derived net/minecraft/world/level/block/FarmBlock.randomTick
+priv fn soak_farmland(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let wet: u32 = state - mc_world.FARMLAND_MIN_STATE
+    let near: bool = rained_on(host, step(pos, UP))
+    if !near {
+        for dy in 0i32..=1i32 { for dz in -4i32..=4i32 { for dx in -4i32..=4i32 {
+            if !near && fluid_of(get_block_or_air(host, off(pos, dx, dy, dz))).kind == FLUID_WATER { near = true }
+        } } }
+    }
+    if near {
+        if wet < 7u32 { let _ = put_state(mut host, pos, mc_world.FARMLAND_MAX_STATE, SET_CLIENTS) }
+    } else if wet > 0u32 {
+        let _ = put_state(mut host, pos, state - 1u32, SET_CLIENTS)
+    } else {
+        match short_name(get_block_or_air(host, step(pos, UP))) {
+            "pumpkin_stem" | "attached_pumpkin_stem" | "melon_stem" | "attached_melon_stem" | "beetroots" | "carrots" | "potatoes" | "torchflower_crop" | "torchflower" | "pitcher_crop" | "wheat" => {},
+            _ => { let _ = put_state(mut host, pos, mc_world.DIRT_STATE, 3u32) },
+        }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.randomTick
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.shouldUpdateHatchLevel
+priv fn hatch_eggs(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let turned: f32 = day_turned(host).to_f32()
+    if !(turned.to_f64() < 0.69 && turned.to_f64() > 0.65) && java_next_int(mut host.dice, 500) != 0 { return }
+    match short_name(get_block_or_air(host, step(pos, DOWN))) {
+        "sand" | "red_sand" | "suspicious_sand" => {},
+        _ => { return },
+    }
+    let cracks: i32 = number_prop(state, "hatch")
+    let pitch: f32 = 0.9f32 + next_float(mut host.dice) * 0.2f32
+    if cracks < 2 {
+        block_sound(mut host, pos, sound_id("entity.turtle.egg_crack"), 0.7f32, pitch, 0)
+        let _ = put_state(mut host, pos, shape_with(state, "hatch", "${cracks + 1}"), SET_CLIENTS)
+        return
+    }
+    block_sound(mut host, pos, sound_id("entity.turtle.egg_hatch"), 0.7f32, pitch, 0)
+    let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+    for i in 0i32..number_prop(state, "eggs") {
+        note_level_event(mut host, 2001, pos, state.to_i32())
+        if host.tick_sched.dim != DIM_OVERWORLD { continue }
+        let born: i32 = host.spawn_mob(mc_tick.MOB_KIND_TURTLE, pos.x.to_f64() + 0.3 + i.to_f64() * 0.2, pos.y.to_f64(), pos.z.to_f64() + 0.3, 0)
+        if host.mobs.find_index_by_id(born) is .Some(mi) {
+            let mobs = host.mobs.mobs.view_of_mut()
+            mobs.age[mi] = NEWBORN_AGE
+        }
+        host.entities_dirty = true
+    }
+}
+
+/// Ice by a lamp turns to water, or to nothing in the Nether.
+///
+/// @derived net/minecraft/world/level/block/IceBlock.randomTick
+priv fn melt_ice(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if lit_at(mut host, pos).0 <= 11 - mc_world.state_opacity(state).to_i32() { return }
+    if host.tick_sched.dim == DIM_NETHER {
+        let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+        return
+    }
+    let _ = put_state(mut host, pos, mc_world.WATER_STATE, 3u32)
+    update_neighbor(mut host, pos, mc_world.WATER_STATE, pos)
+}
+
+/// @derived net/minecraft/world/level/block/SaplingBlock.randomTick
+/// @derived net/minecraft/world/level/block/MangrovePropaguleBlock.randomTick
+priv fn grow_sapling(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) needs { std.sys.Fs } {
+    if name == "mangrove_propagule" {
+        if is_on(state, "hanging") {
+            let age: i32 = number_prop(state, "age")
+            if age < 4 { let _ = put_state(mut host, pos, aged(state, age + 1), SET_CLIENTS) }
+            return
+        }
+    } else if light_now(mut host, step(pos, UP)) < 9 {
+        return
+    }
+    if java_next_int(mut host.dice, 7) != 0 { return }
+    if shape_prop(state, "stage") == "0" {
+        let _ = put_state(mut host, pos, shape_with(state, "stage", "1"), SET_UNSEEN)
+    } else {
+        let _ = grow_tree(mut host, pos, state)
+    }
+}
+
+/// What a random tick does to `state` at `pos`, with the world's own dice.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.randomTick
+pub fn random_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if host.books.pack.facts.of(state) is .Some(f) {
+        if f.grows { pack_tick_due(mut host, pos, 0u32) }
+        return
+    }
+    if mc_world.is_fire_state(state) { // one loaded from disk takes up burning again
+        schedule_fire(mut host, pos, host.world_age)
+        return
+    }
+    if mc_world.is_lava_state(state) { return lava_random_tick(mut host, pos) }
+    if mc_world.is_farmland_state(state) { return soak_farmland(mut host, pos, state) }
+    let name: str = short_name(state)
+    if name.ends_with("_leaves") {
+        if is_on(state, "persistent") || leaf_distance(state) != 7 { return }
+        drop_resources(mut host, pos, state)
+        let _ = put_state(mut host, pos, if is_on(state, "waterlogged") { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 3u32)
+        return
+    }
+    if name.ends_with("_sapling") && name != "bamboo_sapling" { return grow_sapling(mut host, pos, state, name) }
+    match name {
+        "grass_block" | "mycelium" => spread_grass(mut host, pos, state),
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" => grow_crop(mut host, pos, state, name),
+        "pumpkin_stem" | "melon_stem" => grow_stem(mut host, pos, state, name),
+        "pitcher_crop" => grow_pitcher(mut host, pos, state),
+        "cactus" | "sugar_cane" => grow_column(mut host, pos, state),
+        "bamboo" => grow_bamboo(mut host, pos, state),
+        "bamboo_sapling" => grow_bamboo_shoot(mut host, pos),
+        "kelp" | "cave_vines" | "weeping_vines" | "twisting_vines" => grow_tip(mut host, pos, state, name),
+        "vine" => grow_vine(mut host, pos, state),
+        "mangrove_propagule" => grow_sapling(mut host, pos, state, name),
+        "brown_mushroom" | "red_mushroom" => spread_mushroom(mut host, pos, state),
+        "chorus_flower" => grow_chorus(mut host, pos, state),
+        "budding_amethyst" => grow_amethyst(mut host, pos),
+        "pointed_dripstone" => drip(mut host, pos, state),
+        "turtle_egg" => hatch_eggs(mut host, pos, state),
+        "ice" => melt_ice(mut host, pos, state),
+        "snow" => {
+            if lit_at(mut host, pos).0 <= 11 { return }
+            drop_resources(mut host, pos, state)
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+        },
+        "nether_wart" => {
+            let age: i32 = number_prop(state, "age")
+            if age < 3 && java_next_int(mut host.dice, 10) == 0 { let _ = put_state(mut host, pos, aged(state, age + 1), SET_CLIENTS) }
+        },
+        "cocoa" => {
+            if java_next_int(mut host.dice, 5) != 0 { return }
+            let age: i32 = number_prop(state, "age")
+            if age < 2 { let _ = put_state(mut host, pos, aged(state, age + 1), SET_CLIENTS) }
+        },
+        "sweet_berry_bush" => {
+            let age: i32 = number_prop(state, "age")
+            if age >= 3 || java_next_int(mut host.dice, 5) != 0 || light_for_plants(mut host, step(pos, UP)) < 9 { return }
+            let _ = put_state(mut host, pos, aged(state, age + 1), SET_CLIENTS)
+        },
+        "redstone_ore" | "deepslate_redstone_ore" => {
+            if is_on(state, "lit") { let _ = put_state(mut host, pos, with_flag(state, "lit", false), 3u32) }
+        },
+        "crimson_nylium" | "warped_nylium" => {
+            if !open_above(host, pos, state) { let _ = put_state(mut host, pos, block_named("netherrack"), 3u32) }
+        },
+        _ => {
+            if copper_age(name).is_some() && shape_prop(state, "half") != "upper" || name.ends_with("copper_trapdoor") || name.ends_with("copper_stairs") { rust(mut host, pos, state, name) }
+        },
+    }
+}
