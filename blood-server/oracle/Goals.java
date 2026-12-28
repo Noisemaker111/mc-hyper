@@ -23,6 +23,21 @@ public class Goals {
             return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
                 + "," + ((boolean) field(l, LookAtPlayerGoal.class, "onlyHorizontal") ? 1 : 0);
         }
+        if (g instanceof net.minecraft.world.entity.ai.goal.target.TargetGoal t) {
+            var base = net.minecraft.world.entity.ai.goal.target.TargetGoal.class;
+            String told = ((boolean) field(t, base, "mustSee") ? 1 : 0) + "," + ((boolean) field(t, base, "mustReach") ? 1 : 0) + "," + field(t, base, "unseenMemoryTicks");
+            if (g instanceof net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?> n) {
+                var own = net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal.class;
+                told += "," + ((Class<?>) field(n, own, "targetType")).getSimpleName() + "," + field(n, own, "randomInterval");
+            }
+            if (g instanceof net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal h) {
+                var own = net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal.class;
+                var skip = new StringJoiner("+");
+                for (Class<?> c : (Class<?>[]) field(h, own, "toIgnoreDamage")) skip.add(c.getSimpleName());
+                told += "," + ((boolean) field(h, own, "alertSameType") ? 1 : 0) + "," + skip;
+            }
+            return told;
+        }
         return "";
     }
 

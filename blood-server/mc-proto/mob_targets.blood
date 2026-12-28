@@ -1,0 +1,311 @@
+/// Whom a mob goes after: the goals of its target selector, as the game runs them, over the numbers each was registered with
+/// (`goals_1211`).
+namespace mc_proto
+
+priv const AIM_NEAREST: u8 = 1u8
+priv const AIM_HURT_BY: u8 = 2u8
+priv const AIM_UNIVERSAL_ANGER: u8 = 3u8
+
+/// One target goal as one mob holds it.
+///
+/// @derived net/minecraft/world/entity/ai/goal/target/TargetGoal
+@derive(Copy)
+pub struct Aim {
+    pub sort: u8 = 0u8
+    pub priority: i32 = 0
+    /// The class it looks for, as `whom_is` reads it.
+    pub whom: u8 = 0u8
+    /// One look in this many, on a full tick.
+    pub interval: i32 = 0
+    pub must_see: bool = false
+    pub unseen_memory: i32 = 60
+    pub alerts: bool = false
+    /// Whether a raider's blow is let pass.
+    pub spares_raiders: bool = false
+    pub running: bool = false
+    pub found: i32 = 0
+    pub unseen: i32 = 0
+    /// When the blow it last answered was dealt.
+    pub stamp: u32 = 0u32
+}
+
+priv const WHOM_PLAYER: u8 = 0u8
+priv const WHOM_VILLAGER: u8 = 1u8
+priv const WHOM_IRON_GOLEM: u8 = 2u8
+priv const WHOM_TURTLE: u8 = 3u8
+priv const WHOM_SKELETON: u8 = 4u8
+priv const WHOM_WOLF: u8 = 5u8
+priv const WHOM_FOX: u8 = 6u8
+priv const WHOM_CHICKEN: u8 = 7u8
+priv const WHOM_ENDERMITE: u8 = 8u8
+priv const WHOM_AXOLOTL: u8 = 9u8
+priv const WHOM_PIGLIN: u8 = 10u8
+priv const WHOM_ENEMY: u8 = 11u8
+
+/// The target goal a row of `goals_1211` registers, when it is one built here.
+///
+/// @derived net/minecraft/world/entity/Mob.registerGoals
+pub fn aim_of(kind: str, priority: i32, class: str, told: str) -> Option<Aim> {
+    let words = told.split(",")
+    let sort: u8 = match class {
+        "NearestAttackableTargetGoal" => AIM_NEAREST,
+        "HurtByTargetGoal" => AIM_HURT_BY,
+        "ResetUniversalAngerTargetGoal" => return .Some(Aim { sort: AIM_UNIVERSAL_ANGER, priority }),
+        _ => return .None,
+    }
+    if words.len() < 5u64 { return .None }
+    let aim = Aim { sort, priority, must_see: words[0u64] == "1", unseen_memory: aim_number(words[2u64]) }
+    if sort == AIM_HURT_BY {
+        aim.alerts = words[3u64] == "1"
+        aim.spares_raiders = words[4u64] == "Raider"
+        return .Some(aim)
+    }
+    // A goal that asks whether its mob is angry, or has a test of its own that is not built, is left out.
+    if kind == "enderman" || kind == "wolf" || kind == "zombified_piglin" || kind == "polar_bear" || kind == "bee" { return .None }
+    if kind == "iron_golem" && words[3u64] == "Player" { return .None }
+    aim.whom = match words[3u64] {
+        "Player" => WHOM_PLAYER,
+        "AbstractVillager" => WHOM_VILLAGER,
+        "IronGolem" => WHOM_IRON_GOLEM,
+        "Turtle" => WHOM_TURTLE,
+        "AbstractSkeleton" => WHOM_SKELETON,
+        "Wolf" => WHOM_WOLF,
+        "Fox" => WHOM_FOX,
+        "Chicken" => WHOM_CHICKEN,
+        "Endermite" => WHOM_ENDERMITE,
+        "Axolotl" => WHOM_AXOLOTL,
+        "AbstractPiglin" => WHOM_PIGLIN,
+        "Mob" => if kind == "iron_golem" || kind == "snow_golem" { WHOM_ENEMY } else { return .None },
+        _ => return .None,
+    }
+    // Guardians and drowned choose by tests of their own.
+    if kind == "guardian" || kind == "elder_guardian" || kind == "drowned" && aim.whom == WHOM_PLAYER { return .None }
+    // @derived net/minecraft/world/entity/ai/goal/Goal.reducedTickDelay
+    aim.interval = (aim_number(words[4u64]) + 1) / 2
+    .Some(aim)
+}
+
+priv fn aim_number(text: str) -> i32 { (std.num.parse_i64(text) catch { _ => 0i64 }).to_i32() }
+
+/// @derived net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal
+pub fn aim_seeks_players(aim: Aim) -> bool { aim.sort == AIM_NEAREST && aim.whom == WHOM_PLAYER }
+
+/// Whether the goal is of the game's class of this name.
+///
+/// @derived net/minecraft/world/entity/ai/goal/WrappedGoal.getGoal
+pub fn aim_is(aim: Aim, class: str) -> bool {
+    class == match aim.sort { AIM_NEAREST => "NearestAttackableTargetGoal", AIM_HURT_BY => "HurtByTargetGoal", _ => "ResetUniversalAngerTargetGoal" }
+}
+
+/// Whether a mob of kind `other` is of the class a goal looks for.
+///
+/// @derived net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.findTarget
+priv fn whom_is(whom: u8, other: str, id: i32) -> bool {
+    match whom {
+        WHOM_VILLAGER => other == "villager" || other == "wandering_trader",
+        WHOM_IRON_GOLEM => other == "iron_golem",
+        WHOM_TURTLE => other == "turtle",
+        WHOM_SKELETON => other == "skeleton" || other == "stray" || other == "wither_skeleton" || other == "bogged",
+        WHOM_WOLF => other == "wolf",
+        WHOM_FOX => other == "fox",
+        WHOM_CHICKEN => other == "chicken",
+        WHOM_ENDERMITE => other == "endermite",
+        WHOM_AXOLOTL => other == "axolotl",
+        WHOM_PIGLIN => other == "piglin" || other == "piglin_brute",
+        // @derived net/minecraft/world/entity/monster/Enemy
+        WHOM_ENEMY => mc_world.entity_is(id, "h") && other != "creeper",
+        _ => false,
+    }
+}
+
+/// Whom the mob in slot `mi` is after, by entity id; 0 when nobody.
+///
+/// @derived net/minecraft/world/entity/Mob.getTarget
+pub fn mob_target(host: WorldHost, mi: u64) -> i32 {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return 0 }
+    host.mech.minds[mi].target
+}
+
+/// Sets the mob in slot `mi` after `eid`, as something other than its goals may.
+///
+/// @derived net/minecraft/world/entity/Mob.setTarget
+pub fn set_mob_target(mut host: WorldHost, mi: u64, eid: i32) {
+    if mi < host.mech.minds.len() { host.mech.minds[mi].target = eid }
+}
+
+/// Whether the mob may go for this one at all: a player in creative or out of the game never, anyone at all not on peaceful.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.canAttack
+priv fn may_attack(slots: [SessionSlot], host: WorldHost, eid: i32) -> bool {
+    for si in 0u64..slots.len() {
+        if slots[si].conn.entity_id != eid { continue }
+        return sighted_player(slots, si) is .Some(_) && slots[si].conn.game_mode != 1 && host.rules.difficulty != DIFFICULTY_PEACEFUL
+    }
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+    host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING
+}
+
+/// @derived net/minecraft/world/entity/ai/targeting/TargetingConditions.test
+priv fn aim_sees(host: WorldHost, mi: u64, eyes: f64, s: Sighted) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    clear_between(host, [mv.x[mi], mv.y[mi] + eyes, mv.z[mi]], [s.x, s.y + s.eyes, s.z])
+}
+
+/// Whether `s` is within `reach` of the mob, by how much of it can be made out, and in sight where that is asked.
+///
+/// @derived net/minecraft/world/entity/ai/targeting/TargetingConditions.test
+priv fn aim_reaches(host: WorldHost, mi: u64, eyes: f64, s: Sighted, reach: f64, looks: bool) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let seen_from: f64 = std.num.max(reach * s.plain, 2.0)
+    far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) <= seen_from * seen_from && (!looks || aim_sees(host, mi, eyes, s))
+}
+
+/// The nearest of the class within reach, measured from the mob's eyes to their feet.
+///
+/// @derived net/minecraft/world/level/EntityGetter.getNearestEntity
+priv fn nearest_prey(slots: [SessionSlot], mut host: WorldHost, aim: Aim, mi: u64, eyes: f64) -> i32 {
+    let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)
+    let mv = host.mobs.mobs.view_of()
+    let head: [f64; 3] = [mv.x[mi], mv.y[mi] + eyes, mv.z[mi]]
+    let best: i32 = 0
+    let least: f64 = -1.0
+    if aim.whom == WHOM_PLAYER {
+        for si in 0u64..slots.len() {
+            let .Some(s) = sighted_player(slots, si) else { continue }
+            if !may_attack(slots, host, s.id) { continue }
+            let away: f64 = far_apart(head, [s.x, s.y, s.z])
+            if least >= 0.0 && away >= least || !aim_reaches(host, mi, eyes, s, reach, true) { continue }
+            least = away
+            best = s.id
+        }
+        return best
+    }
+    for other in 0u64..host.mobs.len() {
+        if other == mi || std.f64.abs(mv.x[other] - head[0u64]) > reach + 2.0 || std.f64.abs(mv.z[other] - head[2u64]) > reach + 2.0 || std.f64.abs(mv.y[other] - mv.y[mi]) > 7.0 { continue }
+        let kind: u8 = mv.kind[other]
+        if !whom_is(aim.whom, mc_tick.mob_kind_name(kind), mc_tick.mob_kind_entity_type(kind)) { continue }
+        // @derived net/minecraft/world/entity/animal/Turtle.BABY_ON_LAND_SELECTOR
+        if aim.whom == WHOM_TURTLE && (mv.age[other] >= 0 || mob_is_wet(host, other)) { continue }
+        let .Some(s) = sighted_mob(host, other) else { continue }
+        let away: f64 = far_apart(head, [s.x, s.y, s.z])
+        if least >= 0.0 && away >= least || !aim_reaches(host, mi, eyes, s, reach, true) { continue }
+        least = away
+        best = s.id
+    }
+    best
+}
+
+/// Who hurt the mob and when, while it still holds it against them: they live, and it was at most 100 ticks ago.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getLastHurtByMob
+priv fn held_against(slots: [SessionSlot], host: WorldHost, mi: u64) -> Option<(Sighted, u32)> {
+    let mv = host.mobs.mobs.view_of()
+    if mv.hurt_by[mi] == 0 || mv.lived[mi] - mv.hurt_at[mi] > 100u32 { return .None }
+    let .Some(s) = sighted_again(slots, host, mv.hurt_by[mi]) else { return .None }
+    .Some((s, mv.hurt_at[mi]))
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/target/NearestAttackableTargetGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.canUse
+priv fn aim_begins(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut dice: JavaRandom, mi: u64, eyes: f64) -> bool {
+    if aim.sort == AIM_NEAREST {
+        if aim.interval > 0 && java_next_int(mut dice, aim.interval) != 0 { return false }
+        // @derived net/minecraft/world/entity/monster/Spider$SpiderTargetGoal.canUse
+        aim.found = nearest_prey(slots, mut host, aim, mi, eyes)
+        return aim.found != 0
+    }
+    if aim.sort == AIM_HURT_BY {
+        let .Some((by, when)) = held_against(slots, host, mi) else { return false }
+        if when == aim.stamp { return false }
+        let player: bool = host.mobs.find_index_by_id(by.id).is_none()
+        if player && host.rules.is_on("universalAnger") { return false }
+        if aim.spares_raiders && host.mobs.find_index_by_id(by.id) is .Some(oi) && mc_world.entity_is(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[oi]), "r") { return false }
+        return may_attack(slots, host, by.id)
+    }
+    // @derived net/minecraft/world/entity/ai/goal/target/ResetUniversalAngerTargetGoal.canUse
+    if !host.rules.is_on("universalAnger") { return false }
+    let .Some((by, when)) = held_against(slots, host, mi) else { return false }
+    host.mobs.find_index_by_id(by.id).is_none() && when > aim.stamp
+}
+
+/// Hands the mob's target to the others of its kind about that have none.
+///
+/// @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.alertOthers
+priv fn alert_others(mut host: WorldHost, mi: u64, on: i32) {
+    let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)
+    let mv = host.mobs.mobs.view_of()
+    for other in 0u64..host.mobs.len() {
+        if other == mi || mv.alive[other] != mc_tick.MOB_LIVING || mv.kind[other] != mv.kind[mi] { continue }
+        if std.f64.abs(mv.x[other] - mv.x[mi]) > reach + 1.0 || std.f64.abs(mv.z[other] - mv.z[mi]) > reach + 1.0 || std.f64.abs(mv.y[other] - mv.y[mi]) > 11.0 { continue }
+        if mob_target(host, other) == 0 { set_mob_target(mut host, other, on) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/target/TargetGoal.canContinueToUse
+priv fn aim_goes_on(slots: [SessionSlot], mut host: WorldHost, mut aim: Aim, mut m: Mind, mi: u64) -> bool {
+    if aim.sort == AIM_UNIVERSAL_ANGER { return false }
+    let on: i32 = if m.target != 0 { m.target } else { aim.found }
+    if on == 0 || !may_attack(slots, host, on) { return false }
+    let .Some(s) = sighted_again(slots, host, on) else { return false }
+    let reach: f64 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE)
+    let mv = host.mobs.mobs.view_of()
+    if far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) > reach * reach { return false }
+    if aim.must_see {
+        if aim_sees(host, mi, m.eyes, s) { aim.unseen = 0 } else {
+            aim.unseen += 1
+            if aim.unseen > (aim.unseen_memory + 1) / 2 { return false }
+        }
+    }
+    m.target = on
+    true
+}
+
+/// One full tick of the target selector: all these goals hold the one flag, so a goal gives way only to a smaller number.
+///
+/// @derived net/minecraft/world/entity/ai/goal/GoalSelector.tick
+pub fn run_aims(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut dice: JavaRandom, mi: u64) {
+    for at in 0u64..m.aims.len() {
+        let aim: Aim = m.aims[at]
+        if !aim.running { continue }
+        if !aim_goes_on(slots, mut host, mut aim, mut m, mi) {
+            aim.running = false
+            m.target = 0
+            aim.found = 0
+        }
+        m.aims[at] = aim
+    }
+    for at in 0u64..m.aims.len() {
+        let aim: Aim = m.aims[at]
+        if aim.running { continue }
+        let held = false
+        if aim.sort != AIM_UNIVERSAL_ANGER {
+            for other in m.aims.view_of() { if other.running && other.priority <= aim.priority { held = true } }
+        }
+        if held || !aim_begins(slots, mut host, mut aim, mut dice, mi, m.eyes) {
+            m.aims[at] = aim
+            continue
+        }
+        if aim.sort != AIM_UNIVERSAL_ANGER {
+            for other in 0u64..m.aims.len() {
+                let was: Aim = m.aims[other]
+                if was.running { m.target = 0 }
+                was.running = false
+                was.found = 0
+                m.aims[other] = was
+            }
+        }
+        aim.running = true
+        // @derived net/minecraft/world/entity/ai/goal/target/HurtByTargetGoal.start
+        if aim.sort == AIM_HURT_BY && held_against(slots, host, mi) is .Some((by, when)) {
+            m.target = by.id
+            aim.found = by.id
+            aim.stamp = when
+            aim.unseen_memory = 300
+            if aim.alerts { alert_others(mut host, mi, by.id) }
+        } else if aim.sort == AIM_NEAREST {
+            m.target = aim.found
+        }
+        aim.unseen = 0
+        m.aims[at] = aim
+    }
+}

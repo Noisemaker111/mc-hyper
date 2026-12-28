@@ -329,6 +329,12 @@ pub struct Mob {
     ///
     /// @derived net/minecraft/world/entity/LivingEntity.lastHurtByMob
     pub hurt_by: i32
+    /// The tick of its own life it was last hurt by somebody.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.lastHurtByMobTimestamp
+    pub hurt_at: u32
+    /// Set when its target goals decide whom it hunts, in place of the look about below.
+    pub aimed: u8
     /// Whether a boat or a cart rocked to the left when it was last hit: the next blow rocks it the other way.
     ///
     /// @derived net/minecraft/world/entity/vehicle/VehicleEntity.setHurtDir
@@ -650,6 +656,8 @@ pub fn MobPool.spawn_full(
         mv.dice[reuse_idx] = dice
         mv.unheard[reuse_idx] = 0
         mv.hurt_by[reuse_idx] = 0
+        mv.hurt_at[reuse_idx] = 0u32
+        mv.aimed[reuse_idx] = 0u8
         mv.idle[reuse_idx] = 0u16
         mv.rocks_left[reuse_idx] = 0u8
 
@@ -718,6 +726,8 @@ pub fn MobPool.spawn_full(
             dice,
             unheard: 0,
             hurt_by: 0,
+            hurt_at: 0u32,
+            aimed: 0u8,
             rocks_left: 0u8,
             idle: 0u16,
         })
@@ -879,7 +889,7 @@ pub fn MobPool.tick_zero_alloc(
             }
             if !found {
                 mv.engaged[i] = 0u8
-            } else if mv.engaged[i] == 0u8 && thinks {
+            } else if mv.aimed[i] == 0u8 && mv.engaged[i] == 0u8 && thinks {
                 // One look in five finds the player; going for them is weighed once a second.
                 s ^= s << 13u64
                 s ^= s >> 7u64
