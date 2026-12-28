@@ -1,0 +1,74 @@
+/// Both clicking a fence and clicking an existing knot move nearby leads to the post.
+namespace mc_proto
+
+/// @derived net/minecraft/world/item/LeadItem.leashableInArea
+priv fn leads_at_post(host: WorldHost, owner: [i32], pos: mc_world.BlockPos) -> Vec<u64> {
+    let nearby: Vec<u64> = []
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..host.mobs.len() {
+        if mv.alive[mi] != mc_tick.MOB_LIVING || !host.preserved_entity_nbt.contains(mv.id[mi]) { continue }
+        let .Some(holder) = tied_to(mob_tags(host, mi)) else { continue }
+        if holder.view_of() != owner { continue }
+        let kind = mc_tick.mob_kind_entity_type(mv.kind[mi])
+        let half = mc_world.kind_width(kind) * 0.5
+        if abs_f64(mv.x[mi] - pos.x.to_f64()) >= 7.0 + half || abs_f64(mv.z[mi] - pos.z.to_f64()) >= 7.0 + half { continue }
+        if mv.y[mi] >= pos.y.to_f64() + 7.0 || mv.y[mi] + mc_world.kind_height(kind) <= pos.y.to_f64() - 7.0 { continue }
+        nearby.push(mi)
+    }
+    move nearby
+}
+
+/// @derived net/minecraft/world/entity/decoration/LeashFenceKnotEntity.getOrCreateKnot
+priv fn knot_at(mut host: WorldHost, pos: mc_world.BlockPos) -> Option<u64> {
+    let .Some(kind) = mc_tick.parse_mob_kind("leash_knot") else { return .None }
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] == mc_tick.MOB_LIVING && mv.kind[mi] == kind && floor_i32(mv.x[mi]) == pos.x && floor_i32(mv.y[mi]) == pos.y && floor_i32(mv.z[mi]) == pos.z { return .Some(mi) }
+    }
+    let eid = host.put_mob(kind, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.375, pos.z.to_f64() + 0.5, 0)
+    host.mobs.find_index_by_id(eid)
+}
+
+/// @derived net/minecraft/world/item/LeadItem.bindPlayerMobs
+/// @derived net/minecraft/world/entity/decoration/LeashFenceKnotEntity.interact
+fn bind_to_post(mut slots: Vec<SessionSlot>, si: u64, pos: mc_world.BlockPos, knot: Option<u64>, mut host: WorldHost) -> bool {
+    if slots[si].conn.dimension != DIM_OVERWORLD { return false }
+    let owner = uuid_ints(slots[si].conn.uuid.view_of())
+    let nearby = leads_at_post(host, owner.view_of(), pos)
+    if nearby.is_empty() { return false }
+    let at = if knot is .Some(index) { index } else {
+        let .Some(index) = knot_at(mut host, pos) else { return false }
+        thing_says(mut slots, host, index, "entity.leash_knot.place")
+        index
+    }
+    let eid = host.mobs.mobs.view_of().id[at]
+    for mi in nearby.view_of() {
+        let post: Vec<i32> = [pos.x, pos.y, pos.z]
+        set_mob_tag(mut host, mi, "leash", anvil.NbtTag.IntArray { items: move post })
+        show_lead(mut slots, mi, host.mobs.mobs.view_of().id[mi], eid)
+    }
+    host.entities_dirty = true
+    true
+}
+
+test "a fence takes nearby leads only from their holder and reuses one knot" {
+    let host = WorldHost.generate(0, 42u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    let pos = mc_world.BlockPos { x: 4, y: 100, z: 4 }
+    let owner = uuid_ints(slots[0].conn.uuid.view_of())
+    let cow = mc_tick.parse_mob_kind("cow") ?? 0u8
+    assert !bind_to_post(mut slots, 0u64, pos, .None, mut host)
+    for i in 0u64..3u64 {
+        let _ = host.put_mob(cow, if i == 1u64 { 16.0 } else { 5.0 }, 100.0, 4.5, 0)
+        let leash = anvil.NbtCompound.new()
+        let who = owner.clone()
+        if i == 2u64 { who[0] = who[0] ^ 1 }
+        leash.push("UUID", .IntArray { items: move who })
+        set_mob_tag(mut host, i, "leash", .Compound { compound: move leash })
+    }
+    assert bind_to_post(mut slots, 0u64, pos, .None, mut host)
+    assert tied_post(mob_tags(host, 0u64)) == .Some((4.5, 100.0, 4.5))
+    assert tied_to(mob_tags(host, 1u64)).is_some() && tied_to(mob_tags(host, 2u64)).is_some()
+    assert knot_at(mut host, pos) == .Some(3u64) && host.mobs.len() == 4u64
+    host.release()
+}
