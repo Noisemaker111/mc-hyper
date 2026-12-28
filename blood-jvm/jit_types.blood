@@ -151,9 +151,9 @@ priv fn jt_pop(mut s: Vec<u8>, n: u64) -> bool {
 
 /// The type a constant-pool entry pushes for `ldc`.
 /// @derived JVMS §6.5.ldc
-priv fn jt_constant(pool: [ResolvedCp], idx: u64) -> u8 {
-    if idx >= pool.len() { return JT_TOP }
-    match pool[idx] {
+priv fn jt_constant(pool: [ResolvedCp], slots: [u16], idx: u64) -> u8 {
+    if idx >= slots.len() { return JT_TOP }
+    match pool[slots[idx].to_u64()] {
         .Int { .. } => JT_INT
         .Long { .. } => JT_LONG
         .Float { .. } => JT_FLOAT
@@ -166,9 +166,9 @@ priv fn jt_constant(pool: [ResolvedCp], idx: u64) -> u8 {
 
 /// A field or method descriptor of the member at `idx`; empty when it is none.
 /// @derived JVMS §4.4.2
-priv fn jt_member(pool: [ResolvedCp], idx: u64) -> str {
-    if idx >= pool.len() { return "" }
-    match pool[idx] {
+priv fn jt_member(pool: [ResolvedCp], slots: [u16], idx: u64) -> str {
+    if idx >= slots.len() { return "" }
+    match pool[slots[idx].to_u64()] {
         .MemberRef { descriptor, .. } => descriptor.clone()
         .InvokeDynamic { descriptor, .. } => descriptor.clone()
         _ => ""
@@ -177,16 +177,16 @@ priv fn jt_member(pool: [ResolvedCp], idx: u64) -> str {
 
 /// The calls, field accesses and constants: what they take and leave. False when the stack does not fit.
 /// @derived JVMS §6.5 invokevirtual, getfield, ldc
-priv fn jt_pool_step(code: [u8], pc: u64, pool: [ResolvedCp], mut s: Vec<u8>) -> bool {
+priv fn jt_pool_step(code: [u8], pc: u64, pool: [ResolvedCp], slots: [u16], mut s: Vec<u8>) -> bool {
     let op = code[pc]
     let idx = if op == 0x12u8 { code[pc + 1u64].to_u64() } else { read_be_u16(code, pc + 1u64) }
     if op >= 0x12u8 && op <= 0x14u8 {
-        let t = jt_constant(pool, idx)
+        let t = jt_constant(pool, slots, idx)
         if t == JT_TOP || (op == 0x14u8) != jt_wide(t) { return false }
         s.push(t)
         return true
     }
-    let desc = jt_member(pool, idx)
+    let desc = jt_member(pool, slots, idx)
     if desc.is_empty() { return false }
     if op >= 0xb2u8 && op <= 0xb5u8 {
         let t = jt_of_char(desc.byte(0u64))
@@ -208,7 +208,7 @@ priv fn jt_pool_step(code: [u8], pc: u64, pool: [ResolvedCp], mut s: Vec<u8>) ->
 /// The stack and locals after the instruction at `pc`. False when it is not one this pass knows (`jsr`, `ret`) or
 /// the types do not fit.
 /// @derived JVMS §4.10.2.2, §6.5 instructions
-priv fn jt_step(code: [u8], pc: u64, pool: [ResolvedCp], mut s: Vec<u8>, mut l: Vec<u8>) -> bool {
+priv fn jt_step(code: [u8], pc: u64, pool: [ResolvedCp], slots: [u16], mut s: Vec<u8>, mut l: Vec<u8>) -> bool {
     let op = code[pc]
     if op == 0xc4u8 {
         let inner = code[pc + 1u64]
@@ -231,7 +231,7 @@ priv fn jt_step(code: [u8], pc: u64, pool: [ResolvedCp], mut s: Vec<u8>, mut l: 
         if op == 0x01u8 { s.push(JT_REF) } else if op >= 0x09u8 && op <= 0x0au8 { s.push(JT_LONG) } else if op >= 0x0bu8 && op <= 0x0du8 { s.push(JT_FLOAT) } else if op == 0x0eu8 || op == 0x0fu8 { s.push(JT_DOUBLE) } else if op != 0x00u8 { s.push(JT_INT) }
         return true
     }
-    if (op >= 0x12u8 && op <= 0x14u8) || (op >= 0xb2u8 && op <= 0xbau8) { return jt_pool_step(code, pc, pool, mut s) }
+    if (op >= 0x12u8 && op <= 0x14u8) || (op >= 0xb2u8 && op <= 0xbau8) { return jt_pool_step(code, pc, pool, slots, mut s) }
     if op >= 0x15u8 && op <= 0x2du8 {
         let idx = if op <= 0x19u8 { code[pc + 1u64].to_u64() } else { ((op - 0x1au8) % 4u8).to_u64() }
         if idx >= l.len() { return false }
@@ -367,6 +367,7 @@ priv fn jit_flow(vm: Vm, cidx: u64, midx: u64) -> Option<JitFlow> {
     let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
     let handlers = vm.classes.view_of()[cidx].methods.view_of()[midx].exception_table.view_of()
     let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let slots = vm.classes.view_of()[cidx].cp_at.view_of()
     let n = code.len()
     let ms = vm.classes.view_of()[cidx].methods.view_of()[midx].max_stack.to_u64()
     let ml = vm.classes.view_of()[cidx].methods.view_of()[midx].max_locals.to_u64()
@@ -425,7 +426,7 @@ priv fn jit_flow(vm: Vm, cidx: u64, midx: u64) -> Option<JitFlow> {
                 }
             }
         }
-        if !jt_step(code, pc, pool, mut s, mut l) { return .None }
+        if !jt_step(code, pc, pool, slots, mut s, mut l) { return .None }
         if s.len() > ms { return .None }
         let (targets, falls) = jt_targets(code, pc)
         if falls { targets.push(pc + len) }

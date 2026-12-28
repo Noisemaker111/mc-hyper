@@ -17,7 +17,7 @@ priv fn exec_invoke_op(
 ) -> Option<FrameSwitch> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     gc_safepoint(mut vm.state, sp, next_local_base)
     // Call-heavy code never runs one frame long enough for the loop safepoint to report.
-    if vm.state.ops_executed >= vm.state.next_report { report_progress(mut vm.state, vm.classes.view_of()) }
+    if vm.state.ops_executed >= vm.state.next_report { report_progress(mut vm.state, vm.classes.view_of(), vm.state.heap.gc) }
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
     let site = site_get(vm.state, cidx, idx)
@@ -107,7 +107,7 @@ priv fn virtual_key(cidx: u64, idx: u64, receiver_class: u32) -> u64 {
 /// @derived java/lang/invoke/VarHandleGuards, java/lang/invoke/MethodHandle.linkToStatic
 priv fn drops_result(vm: Vm, cidx: u64, idx: u64, target_cid: u32, target_midx: u64) -> bool {
     if site_get(vm.state, cidx, idx).key != POLY_SITE { return false }
-    let .MemberRef { descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let .MemberRef { descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return false }
     descriptor.ends_with(")V") && !vm.classes.view_of()[target_cid.to_u64()].methods.view_of()[target_midx].descriptor.ends_with(")V")
 }
 
@@ -181,7 +181,7 @@ priv fn resolve_invoke(
 ) -> Option<(u32, u64)> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let idx = read_be_u16(code, pc + 1u64)
     let step_len: u64 = if op == 0xb9u8 { 5u64 } else { 3u64 }
-    let .MemberRef { owner: r_owner, name: r_mname, descriptor: r_mdesc, key: r_mkey } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .MemberRef { owner: r_owner, name: r_mname, descriptor: r_mdesc, key: r_mkey } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
     }
     let leaf = leaf_id(r_owner, r_mname, r_mdesc)
@@ -192,7 +192,7 @@ priv fn resolve_invoke(
         if done != LEAF_MISS {
             site_put(mut vm.state, cidx, idx, SiteCache { key: LEAF_SITE, cid: leaf, slot: 0u32, argc: argc.to_u32() })
             if vm.state.profile_ops {
-                let .MemberRef { owner: o, name: n, descriptor: d, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { fail .TypeMismatch { detail: "invoke non-Methodref" } }
+                let .MemberRef { owner: o, name: n, descriptor: d, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { fail .TypeMismatch { detail: "invoke non-Methodref" } }
                 count_host_call(mut vm.state, "leaf", o, n, d)
             }
             if done == LEAF_CALL {
@@ -206,7 +206,7 @@ priv fn resolve_invoke(
             return .None
         }
     }
-    let .MemberRef { owner: o_view, name: n_view, descriptor: d_view, key: k_view } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .MemberRef { owner: o_view, name: n_view, descriptor: d_view, key: k_view } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
     }
     let owner = o_view.clone()
@@ -236,7 +236,7 @@ priv fn resolve_invoke(
         keep_route(mut vm, cidx, idx, op)
         return .None
     }
-    let .MemberRef { descriptor: again, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .MemberRef { descriptor: again, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
     }
     arg_count = count_method_args(again) + (if op == 0xb8u8 { 0u64 } else { 1u64 })

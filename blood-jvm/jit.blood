@@ -100,6 +100,7 @@ priv fn jit_give_cells(mut vm: Vm, cidx: u64, midx: u64, mut sites: Vec<JitSite>
 priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
     let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.clone()
     let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let slots = vm.classes.view_of()[cidx].cp_at.view_of()
     let sites: Vec<JitSite> = []
     let pc: u64 = 0u64
     while pc < code.len() {
@@ -108,8 +109,8 @@ priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
         let op = code.view_of()[pc]
         let idx: u64 = if op == 0x12u8 { code.view_of()[pc + 1u64].to_u64() } else if len >= 3u64 { read_be_u16(code.view_of(), pc + 1u64) } else { 0u64 }
         let site = JitSite { pc, kind: 0u8, cell: 0u64, argc: 0u64, wide: 0u64, tag: 0i32, bits: 0u64 }
-        if op >= 0x12u8 && op <= 0x14u8 && idx < pool.len() {
-            match pool[idx] {
+        if op >= 0x12u8 && op <= 0x14u8 && idx < slots.len() {
+            match pool[slots[idx].to_u64()] {
                 .Int { v } => { site.kind = SITE_CONST; site.bits = std.i32.cast_unsigned(v).to_u64() }
                 .Long { v } => { site.kind = SITE_CONST; site.tag = 1i32; site.bits = std.i64.cast_unsigned(v) }
                 .Float { bits } => { site.kind = SITE_CONST; site.tag = 2i32; site.bits = bits.to_u64() }
@@ -119,7 +120,7 @@ priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
                     let id = jit_literal_id(vm.state, cidx, idx)
                     if id != 0u32 { site.kind = SITE_CONST; site.tag = 4i32; site.bits = id.to_u64() }
                     // One it has not is read like a static, from the site's own cells once it is.
-                    if id == 0u32 && (pool[idx] is .StringLit { .. } || pool[idx] is .ClassRef { .. }) { site.kind = SITE_STATIC }
+                    if id == 0u32 && (pool[slots[idx].to_u64()] is .StringLit { .. } || pool[slots[idx].to_u64()] is .ClassRef { .. }) { site.kind = SITE_STATIC }
                 }
             }
         } else if op >= 0xb2u8 && op <= 0xb5u8 {
@@ -134,15 +135,15 @@ priv fn jit_read_sites(vm: Vm, cidx: u64, midx: u64) -> Vec<JitSite> {
             site.kind = SITE_ARRAY
             // `newarray` names one of eight types, from `T_BOOLEAN` (4) on.
             if op == 0xbcu8 { site.tag = code.view_of()[pc + 1u64].to_i32() - 3i32 }
-        } else if op == 0xbau8 && idx < pool.len() {
-            if pool[idx] is .InvokeDynamic { bsm_idx, descriptor, .. } && makes_lambda(vm, cidx, bsm_idx.to_u64()) {
+        } else if op == 0xbau8 && idx < slots.len() {
+            if pool[slots[idx].to_u64()] is .InvokeDynamic { bsm_idx, descriptor, .. } && makes_lambda(vm, cidx, bsm_idx.to_u64()) {
                 site.kind = SITE_LAMBDA
                 site.argc = count_method_args(descriptor)
             }
-        } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < pool.len() {
+        } else if op >= 0xb6u8 && op <= 0xb9u8 && idx < slots.len() {
             let known = site_get(vm.state, cidx, idx).key
-            if known != POLY_SITE || jit_polymorphic_call(pool[idx]) {
-                if pool[idx] is .MemberRef { owner, name, descriptor, .. } {
+            if known != POLY_SITE || jit_polymorphic_call(pool[slots[idx].to_u64()]) {
+                if pool[slots[idx].to_u64()] is .MemberRef { owner, name, descriptor, .. } {
                     let math: i32 = if op == 0xb8u8 { jit_math_kind(owner, name, descriptor) } else { 0i32 }
                     let receivers: u64 = if op == 0xb8u8 { 0u64 } else { 1u64 }
                     let argc = count_method_args(descriptor) + receivers
@@ -230,6 +231,7 @@ priv fn jit_inlinable(vm: Vm, cidx: u64, midx: u64, depth: u64) -> bool {
     let code = vm.classes.view_of()[cidx].methods.view_of()[midx].bytecode.view_of()
     if code.is_empty() || code.len() > JIT_INLINE_BYTES { return false }
     let pool = vm.classes.view_of()[cidx].cp_resolved.view_of()
+    let slots = vm.classes.view_of()[cidx].cp_at.view_of()
     let pc: u64 = 0u64
     while pc < code.len() {
         let len = jit_insn_len(code, pc)
@@ -242,14 +244,14 @@ priv fn jit_inlinable(vm: Vm, cidx: u64, midx: u64, depth: u64) -> bool {
         // A literal is a constant once resolved (`jit_sites`); one that is not yet would leave.
         if op == 0x12u8 || op == 0x13u8 {
             let idx = if op == 0x12u8 { code[pc + 1u64].to_u64() } else { read_be_u16(code, pc + 1u64) }
-            if idx >= pool.len() { return false }
-            let numeric = pool[idx] is .Int { .. } || pool[idx] is .Float { .. }
+            if idx >= slots.len() { return false }
+            let numeric = pool[slots[idx].to_u64()] is .Int { .. } || pool[slots[idx].to_u64()] is .Float { .. }
             if !numeric && jit_literal_id(vm.state, cidx, idx) == 0u32 { return false }
         }
         if op >= 0xb6u8 && op <= 0xb9u8 {
             let idx = read_be_u16(code, pc + 1u64)
-            if idx >= pool.len() { return false }
-            let .MemberRef { owner, name, descriptor, .. } = pool[idx] else { return false }
+            if idx >= slots.len() { return false }
+            let .MemberRef { owner, name, descriptor, .. } = pool[slots[idx].to_u64()] else { return false }
             if jit_math_kind(owner, name, descriptor) == 0i32 {
                 let .Some((callee, slot, _)) = jit_call_target(vm, cidx, idx, op) else { return false }
                 if depth + 1u64 >= JIT_INLINE_DEPTH || (callee == cidx && slot == midx) || !jit_inlinable(vm, callee, slot, depth + 1u64) { return false }
@@ -561,7 +563,7 @@ priv fn jit_link(mut vm: Vm, number: u64, pc: u64, sp: u64) -> bool needs { AotB
 /// read from the site's own cells from now on, as a literal is. Class mirrors are never collected.
 /// @derived jdk/internal/misc/UnsafeConstants, java/lang/Integer.TYPE
 priv fn jit_link_constant(mut vm: Vm, site: JitSite, cidx: u64, idx: u64) -> bool needs { AotBridgeC } {
-    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return false }
     let owner = r_owner.clone()
     let name = r_name.clone()
     if owner != "jdk/internal/misc/UnsafeConstants" && !(name == "TYPE" && owner.starts_with("java/lang/")) { return false }

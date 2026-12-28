@@ -17,14 +17,14 @@ priv fn write_own_locks(mut class: LoadedClass) {
         let enter: Vec<u8> = []
         if (flags & ACC_STATIC) != 0u16 {
             // A later class of the same name is not what its name finds: the call locks for that one.
-            if class.handle != class.name || class.cp_resolved.len() >= 65_535u64 { continue }
-            put_pooled(mut enter, 0x13u8, class.cp_resolved.len().to_u16())
+            if class.handle != class.name || class.cp_at.len() >= 65_535u64 { continue }
+            put_pooled(mut enter, 0x13u8, class.cp_at.len().to_u16())
         } else {
             enter.push(0x2au8)
         }
         for b in [0x59u8, 0x3au8, kept.to_u8(), 0xc2u8] { enter.push(b) }
         let .Some(body) = locked_body(class.methods.view_of()[i], enter.view_of()) else { continue }
-        if (flags & ACC_STATIC) != 0u16 { class.cp_resolved.push(.ClassRef { name: class.name.clone() }) }
+        if (flags & ACC_STATIC) != 0u16 { class.add_cp(.ClassRef { name: class.name.clone() }) }
         class.methods[i].bytecode = move body.0
         class.methods[i].exception_table = move body.1
         class.methods[i].max_locals = kept + 1u16
