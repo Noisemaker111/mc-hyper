@@ -1,6 +1,8 @@
 # MC Hyper
 
-**The goal:** one file dropped into any existing modpack makes it much faster and changes nothing else; a Blood server that any mod, plugin, version and client can join, with no Java; a Blood client that looks exactly like Minecraft. A player being able to play a real modpack comes before the last percent of a score. Name which one you are on, take its largest failing family first, and carry on until its score reaches its goal.
+**The goal:** one file dropped into any existing modpack makes it much faster and changes nothing else; a Blood server that any mod, plugin, version and client can join, with no Java; a Blood client that looks exactly like Minecraft. A player being able to play a real modpack comes before the last percent of a score. Name which one you are on.
+
+**How the whole lists move** (`server-list`, `atm10-list`): programs make the entries, nobody writes one. Minecraft's and the mods' own bytecode is at hand with its names, so what a class does is translated or read from it for the whole kind at once, and one general comparer asks vanilla and ours the same. Take the one cause that keeps the most entries open, whatever kind they are of, mend it in the program they share, run that over everything, land it, take the next. When you find yourself writing the second one of a kind by hand, stop and teach the program.
 
 MC Hyper (`hyper-v1` trunk: `blood-jvm/`, `blood-mixin/`, `blood-mod-aot/`, `blood-worldgen/`, `blood-overworld/`, `blood-server/`, `blood-anvil/`, `blood-refract/`): a drop-in for existing modpacks, a Blood server and a Blood client on one Blood engine. Mods reach it two ways, both built now: the drop-in keeps real Java; door two converts the pack to native code once at install. The `blood-jvm` interpreter is a fallback only, with no more speed work. Goals: [README](README.md#goals).
 
