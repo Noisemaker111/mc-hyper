@@ -1,6 +1,6 @@
 // The pack's server folder and the run of one server in it, for the recorder (stock) and the scorer (ours).
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { jdk } from "../../tools/lib/fetch.ts";
 import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
@@ -18,6 +18,8 @@ export async function folder(tag: string) {
   // The heap the pack's host gives it; a few of its mods need no more than a small machine has.
   if (FEW) writeFileSync(join(dir, "user_jvm_args.txt"), "-Xmx3G\n");
   else copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
+  // A few mods answer by the pack's own settings, as they did in the full pack.
+  if (FEW) for (const d of ["config", "defaultconfigs"]) cpSync(join(await resolvePack(pack.from!), d), join(dir, d), { recursive: true });
   appendFileSync(join(dir, "server.properties"), "level-type=minecraft\\:flat\ngenerate-structures=false\nspawn-monsters=false\n");
   beside(dir);
   game.port = ports.game;
