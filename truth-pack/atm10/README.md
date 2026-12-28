@@ -6,6 +6,7 @@ How much of what All the Mods 10's 468 mods register does Hyper MC do as stock N
 bun truth-pack/atm10/record.ts [family,...]   # recorder: ask stock NeoForge (12 GB), write recorded/; named families only, in parts
 bun truth-pack/atm10/score.ts    # ask our server the same, and compare (16 GB and swap, an hour and more)
 bun truth-pack/atm10/record.ts --mods Mekanism-,appliedenergistics2   # a few jars, on this machine: stock's answers into .runs/
+bun truth-pack/atm10/score.ts --mods create-1 --only recipes   # either of the two: chosen families only
 bun truth-pack/atm10/score.ts --mods Mekanism-,appliedenergistics2    # and ours beside them: the builder's quick check
 ```
 
@@ -14,6 +15,8 @@ Both run on GitHub's machines (`.github/workflows/atm10.yml`); trunk's score is 
 The same commands go to both servers over RCON (`questions.ts`): no window, no player, nothing recorded by hand. Stock is asked twice, standing elsewhere the second time, and an answer that differs between the two is not asked for. A thing matches when every other answer is the same. One stock only refused, and one nobody has asked about, does not count.
 
 A recipe no block of the game takes (every mod's own type, stonecutting, smithing, a grid that cannot be laid) is asked with `/mhask recipe <id>` (`ask/Asker.java`, beside the mods on both servers): what the mods' own code holds, assembles and writes of it. It says nothing of the machine that uses it.
+
+A machine (a block that ticks) is filled with power, water, lava and common items through the ports every mod shares (`/mhask feed`), left five seconds, and read back (`/mhask holds`, `data get block`).
 
 | Kind | What is asked so far |
 |---|---|

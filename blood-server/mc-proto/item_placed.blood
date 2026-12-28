@@ -1,0 +1,118 @@
+/// What an item carries over to the block entity of the block it put down, and what is left of one that is destroyed.
+///
+/// @derived net/minecraft/world/item/BlockItem
+namespace mc_proto
+
+/// The block entities only an operator in creative may write by placing.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.onlyOpCanSetNbt
+priv const OP_ONLY_DATA: str = " command_block mob_spawner lectern sign hanging_sign trial_spawner "
+
+/// The block entities that keep a name, and those that keep a lock beside it.
+///
+/// @derived net/minecraft/world/level/block/entity/BaseContainerBlockEntity.applyImplicitComponents
+priv const LOCKED_KINDS: str = " furnace chest trapped_chest dispenser dropper brewing_stand hopper shulker_box barrel smoker blast_furnace crafter beacon "
+
+priv const NAMED_KINDS: str = " enchanting_table banner "
+
+/// Gives the block just put down at `pos` the block entity data and the name its item had. Whether the
+/// data was taken.
+///
+/// @derived net/minecraft/world/item/BlockItem.updateCustomBlockEntityTag
+/// @derived net/minecraft/world/item/component/CustomData.loadInto
+pub fn give_block_data(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, held: ItemStack, master: bool) -> bool {
+    host.swap_dim(dim)
+    let took: bool = block_data_in_dim(mut host, pos, held, master)
+    let sign: bool = block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(BlockEntityKind.Sign)
+    host.swap_dim(dim)
+    // A sign that came without words is opened for them.
+    if !took && sign {
+        let open_sign = encode_open_sign_editor(pos, true)
+        send_packet(mut slots[si].conn, S2C_OPEN_SIGN_EDITOR, open_sign.view_of())
+    }
+    took
+}
+
+priv fn block_data_in_dim(mut host: WorldHost, pos: mc_world.BlockPos, held: ItemStack, master: bool) -> bool {
+    let state: u32 = get_block_or_air(host, pos)
+    let .Some(type_id) = host.books.pack.blocks.block_entity_type(state) else { return false }
+    let kind: str = mc_world.block_entity_name(type_id).replace("minecraft:", "")
+    let comps = anvil.NbtCompound.with_capacity(4u64)
+    push_item_data(mut comps, held, host.books)
+    let data: anvil.NbtCompound = tag_compound(comps, "minecraft:block_entity_data")
+    let name: Option<anvil.NbtTag> = if comps.find_index("minecraft:custom_name") is .Some(at) { .Some(comps.entries[at].tag.clone()) } else { .None }
+    let locks: bool = LOCKED_KINDS.contains(" $kind ")
+    let names: bool = locks || NAMED_KINDS.contains(" $kind ")
+    let taken: bool = !data.is_empty() && pd_str(data, "id").replace("minecraft:", "") == kind && (master || !OP_ONLY_DATA.contains(" $kind "))
+    let given = anvil.NbtCompound.with_capacity(8u64)
+    if names && name is .Some(tag) { given.push("CustomName", tag.clone()) }
+    if taken {
+        for e in data.entries.view_of() {
+            // What the kind has no use for it does not keep.
+            if e.name == "id" || (e.name == "CustomName" && !names) || (e.name == "Lock" && !locks) { continue }
+            given.set(e.name.clone(), e.tag.clone())
+        }
+    }
+    if given.is_empty() { return taken }
+    if block_entity_kind_for_state(state) is .Some(modelled) {
+        let at: u64 = host.block_entities.ensure_at(pos, modelled)
+        let raw: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
+        let .Ok(root) = try anvil.decode_nbt(raw.view_of()) else { return false }
+        let whole: anvil.NbtCompound = root.value.clone()
+        for e in given.entries.view_of() { whole.set(e.name.clone(), e.tag.clone()) }
+        if host.block_entities.load_at(pos, anvil.encode_nbt(anvil.NbtRoot.unnamed(move whole)).view_of(), mut host.books) && host.block_entities.get_index(pos) is .Some(put) {
+            let own = anvil.NbtCompound.with_capacity(2u64)
+            for key in ["CustomName", "Lock"] { if given.find_index(key) is .Some(g) { own.push(key.clone(), given.entries[g].tag.clone()) } }
+            host.block_entities.entries[put].named = move own
+        } else {
+            let _ = at
+        }
+    } else {
+        given.push("id", anvil.NbtTag.String { v: "minecraft:$kind" })
+        given.push("x", anvil.NbtTag.Int { v: pos.x })
+        given.push("y", anvil.NbtTag.Int { v: pos.y })
+        given.push("z", anvil.NbtTag.Int { v: pos.z })
+        keep_pack_tile(mut host, pos, .Some(move given))
+    }
+    taken
+}
+
+/// The items that come with an empty container of their own, the coloured boxes beside.
+///
+/// @derived net/minecraft/world/item/Items
+priv const OWN_PLACES: str = " chiseled_bookshelf chest furnace ender_chest shulker_box hopper dispenser dropper trapped_chest crafter brewing_stand barrel smoker blast_furnace campfire soul_campfire "
+
+/// `st` with its contents gone: what had no place for things before says now that it holds nothing.
+///
+/// @derived net/minecraft/world/item/component/ItemContainerContents.EMPTY
+pub fn contents_taken(mut books: BookStore, st: ItemStack, component: str) -> ItemStack {
+    let rest = anvil.NbtCompound.with_capacity(4u64)
+    if books.extras.at(st.data.extra) is .Some(at) {
+        for e in books.extras.all[at].saved.entries.view_of() { if e.name != component { rest.push(e.name.clone(), e.tag.clone()) } }
+    }
+    let out: ItemStack = st
+    out.data.extra = books.extras.stored(rest)
+    // Where the item comes with an empty place of its own, emptying it says nothing.
+    let name: str = item_name_1211(st.item_id)
+    if component == "minecraft:container" && !name.ends_with("shulker_box") && !OWN_PLACES.contains(" $name ") {
+        let wire = std.bytes.Bytes.with_capacity(4u64)
+        write_varint(mut wire, COMPONENT_CONTAINER)
+        write_varint(mut wire, 0)
+        let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move wire)
+        out.data.extra = books.extras.filled(out.data.extra, anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) }, bytes.view_of())
+    }
+    out
+}
+
+/// The stacks a saved bundle holds.
+///
+/// @derived net/minecraft/world/item/component/BundleContents.items
+pub fn bundled(mut books: BookStore, st: ItemStack) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    let .Some(at) = books.extras.at(st.data.extra) else { return out }
+    let .Some(i) = books.extras.all[at].saved.find_index("minecraft:bundle_contents") else { return out }
+    let tag: anvil.NbtTag = books.extras.all[at].saved.entries[i].tag.clone()
+    let .List { list } = tag else { return out }
+    for entry in list.items.view_of() { if entry is .Compound { compound: one } { out.push(read_slot(one, mut books)) } }
+    out
+}

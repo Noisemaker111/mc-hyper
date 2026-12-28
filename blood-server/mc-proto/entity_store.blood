@@ -270,7 +270,8 @@ pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
     turning_tags(mut extra, host, mi)
     let known: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid
     let e: MobExposure = if known { host.mech.mob_exposure[mi] } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 } }
-    extra.push("Fire", anvil.NbtTag.Short { v: if e.fire_ticks > 0 { e.fire_ticks.to_i16() } else { -1i16 } })
+    // Water, and being proof against it, put a fire out to nothing: not a tick short of catching.
+    extra.push("Fire", anvil.NbtTag.Short { v: if e.fire_ticks > 0 { e.fire_ticks.to_i16() } else if known && e.doused { 0i16 } else { -1i16 } })
     extra.push("FallDistance", anvil.NbtTag.Float { v: e.fallen })
     match mc_tick.mob_kind_name(mv.kind[mi]) {
         // Read from a save it knows its own block; placed, it hangs in the one it is in.
@@ -282,7 +283,7 @@ pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
         _ => {},
     }
     if mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
-        if e.air < MOB_AIR { extra.push("Air", anvil.NbtTag.Short { v: e.air.to_i16() }) }
+        if e.air < most_air(mv.kind[mi]) { extra.push("Air", anvil.NbtTag.Short { v: e.air.to_i16() }) }
         extra.push("HurtTime", anvil.NbtTag.Short { v: mv.hurt_cooldown[mi].to_i16() })
         extra.push("DeathTime", anvil.NbtTag.Short { v: mv.dying[mi].to_i16() })
     }

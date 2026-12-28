@@ -17,6 +17,14 @@ import net.minecraft.world.item.crafting.RecipeInput;
 import net.minecraft.world.item.crafting.SingleItemRecipe;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.level.Level;
+import net.neoforged.neoforge.fluids.capability.IFluidHandler;
+import net.neoforged.neoforge.fluids.FluidStack;
+import net.neoforged.neoforge.capabilities.Capabilities;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.Item;
+import net.minecraft.core.Direction;
+import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -51,7 +59,8 @@ import net.neoforged.neoforge.event.server.ServerStartedEvent;
 
 /**
  * The asking that no command of the game's own can do, run beside the pack's mods on both servers (truth-pack/atm10).
- * `/mhask recipe <id>` answers what one recipe holds and makes, by the mods' own code. With `-Dmhask.list=true`, which
+ * `/mhask recipe <id>` answers what one recipe holds and makes, by the mods' own code; `/mhask feed <pos>` fills a
+ * machine through the ports every mod shares (items, fluids, energy) and `/mhask holds <pos>` says what those ports hold. With `-Dmhask.list=true`, which
  * only the recorder sets on stock, it also writes everything the mods registered to `mhask.tsv`: one line a thing,
  * `kind, name, more`.
  */
@@ -60,12 +69,13 @@ public class Asker {
     private final List<String> lines = new ArrayList<>();
 
     public Asker() {
-        NeoForge.EVENT_BUS.addListener(RegisterCommandsEvent.class, event -> event.getDispatcher().register(
-            Commands.literal("mhask").then(Commands.literal("recipe").then(Commands.argument("id", ResourceLocationArgument.id()).executes(context -> {
-                String said = said(context.getSource(), ResourceLocationArgument.getId(context, "id"));
-                context.getSource().sendSuccess(() -> Component.literal(said), false);
-                return 1;
-            })))));
+        NeoForge.EVENT_BUS.addListener(RegisterCommandsEvent.class, event -> event.getDispatcher().register(Commands.literal("mhask")
+            .then(Commands.literal("recipe").then(Commands.argument("id", ResourceLocationArgument.id())
+                .executes(context -> tell(context.getSource(), said(context.getSource(), ResourceLocationArgument.getId(context, "id"))))))
+            .then(Commands.literal("feed").then(Commands.argument("pos", BlockPosArgument.blockPos())
+                .executes(context -> tell(context.getSource(), feed(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))
+            .then(Commands.literal("holds").then(Commands.argument("pos", BlockPosArgument.blockPos())
+                .executes(context -> tell(context.getSource(), holds(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))));
         if (Boolean.getBoolean("mhask.list")) NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, event -> {
             write(event.getServer());
             try {
@@ -136,6 +146,68 @@ public class Asker {
             if (child.getCommand() != null) add("command", line, "");
             if (depth < 6) commands(child, line, depth + 1);
         }
+    }
+
+    private static int tell(CommandSourceStack source, String said) {
+        source.sendSuccess(() -> Component.literal(said), false);
+        return 1;
+    }
+
+    /** What ports are offered on: no side, then each of the six. */
+    private static final Direction[] SIDES = { null, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST };
+
+    /** Things machines commonly take; each slot gets the first it will have. */
+    private static final Item[] FOOD = { Items.RAW_IRON, Items.IRON_INGOT, Items.COBBLESTONE, Items.OAK_LOG, Items.WHEAT, Items.WHEAT_SEEDS,
+        Items.REDSTONE, Items.SAND, Items.COAL, Items.BONE_MEAL, Items.GLASS_BOTTLE, Items.BUCKET };
+
+    private static String feed(Level level, BlockPos pos) {
+        int energy = 0, fluid = 0, items = 0;
+        for (Direction side : SIDES) {
+            var power = level.getCapability(Capabilities.EnergyStorage.BLOCK, pos, side);
+            if (power != null) energy += power.receiveEnergy(Integer.MAX_VALUE, false);
+            var tanks = level.getCapability(Capabilities.FluidHandler.BLOCK, pos, side);
+            if (tanks != null)
+                for (var poured : new FluidStack[] { new FluidStack(Fluids.WATER, 4000), new FluidStack(Fluids.LAVA, 4000) })
+                    fluid += tanks.fill(poured, IFluidHandler.FluidAction.EXECUTE);
+            var slots = level.getCapability(Capabilities.ItemHandler.BLOCK, pos, side);
+            if (slots != null)
+                for (int slot = 0; slot < Math.min(slots.getSlots(), 54); slot++)
+                    for (Item food : FOOD) {
+                        int taken = 16 - slots.insertItem(slot, new ItemStack(food, 16), false).getCount();
+                        items += taken;
+                        if (taken > 0) break;
+                    }
+        }
+        return "fed energy=" + energy + " fluid=" + fluid + " items=" + items;
+    }
+
+    private static String holds(Level level, BlockPos pos) {
+        StringBuilder out = new StringBuilder("holds");
+        for (Direction side : SIDES) {
+            var power = level.getCapability(Capabilities.EnergyStorage.BLOCK, pos, side);
+            var tanks = level.getCapability(Capabilities.FluidHandler.BLOCK, pos, side);
+            var slots = level.getCapability(Capabilities.ItemHandler.BLOCK, pos, side);
+            if (power == null && tanks == null && slots == null) continue;
+            out.append(' ').append(side == null ? "any" : side.getName()).append('{');
+            if (power != null) out.append("energy=").append(power.getEnergyStored()).append('/').append(power.getMaxEnergyStored()).append(';');
+            if (tanks != null) {
+                out.append("fluids=");
+                for (int tank = 0; tank < tanks.getTanks(); tank++) {
+                    FluidStack in = tanks.getFluidInTank(tank);
+                    out.append(BuiltInRegistries.FLUID.getKey(in.getFluid())).append(':').append(in.getAmount()).append('/').append(tanks.getTankCapacity(tank)).append(',');
+                }
+                out.append(';');
+            }
+            if (slots != null) {
+                out.append("slots=").append(slots.getSlots()).append(':');
+                for (int slot = 0; slot < slots.getSlots(); slot++) {
+                    ItemStack in = slots.getStackInSlot(slot);
+                    if (!in.isEmpty()) out.append(slot).append('=').append(in.getCount()).append('*').append(BuiltInRegistries.ITEM.getKey(in.getItem())).append(',');
+                }
+            }
+            out.append('}');
+        }
+        return out.toString();
     }
 
     /**

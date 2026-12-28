@@ -47,17 +47,20 @@ test "each kind of statistic has the numbers a client knows it by" {
 }
 
 test "taking planks from the grid counts them, names their recipe and teaches it" {
-    let books = BookStore {}
-    books.recipes = RecipeBook.stock()
-    let slot = empty_session_slot()
-    for i in 0u64..slot.conn.hotbar.len() { slot.conn.hotbar[i] = ItemStack.empty() }
-    slot.conn.craft_grid[0] = ItemStack { item_id: item_id_1211("oak_log") ?? 0, count: 2 }
-    apply_conn_container_click(mut slot.conn, ClickContainerPacket { window_id: 0u8, state_id: 0, slot: 0i16, button: 0i8, mode: 1 }, books)
-    name_items(mut slot.conn, books)
-    assert slot.conn.tallies.counts.lookup("minecraft:crafted minecraft:oak_planks") == .Some(8)
-    assert slot.conn.unlocked.known.contains("minecraft:oak_planks")
-    let told: bool = for f in slot.conn.feats.view_of() { if f.trigger == "recipe_crafted" && f.about == "minecraft:oak_planks" && f.items.len() == 1u64 { break true } } else { false }
-    assert told
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.books.recipes = RecipeBook.stock()
+        let slot = empty_session_slot()
+        for i in 0u64..slot.conn.hotbar.len() { slot.conn.hotbar[i] = ItemStack.empty() }
+        slot.conn.craft_grid[0] = ItemStack { item_id: item_id_1211("oak_log") ?? 0, count: 2 }
+        apply_conn_container_click(mut slot.conn, ClickContainerPacket { window_id: 0u8, state_id: 0, slot: 0i16, button: 0i8, mode: 1 }, mut host)
+        name_items(mut slot.conn, host.books)
+        assert slot.conn.tallies.counts.lookup("minecraft:crafted minecraft:oak_planks") == .Some(8)
+        assert slot.conn.unlocked.known.contains("minecraft:oak_planks")
+        let told: bool = for f in slot.conn.feats.view_of() { if f.trigger == "recipe_crafted" && f.about == "minecraft:oak_planks" && f.items.len() == 1u64 { break true } } else { false }
+        assert told
+        host.release()
+    }
 }
 
 test "every coded recipe the grid names is one of the game's" {
