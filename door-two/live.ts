@@ -166,7 +166,7 @@ async function hungry(me: Me): Promise<number> {
 /** Live bombs (`BombEntity` reads `Active`) fall on the player until they are dead; the words of the death, in the order of packets. */
 async function bombed(me: Me): Promise<string[]> {
   const words: string[] = [];
-  me.heard = (packet, body) => { if (/^(death_combat_event|system_chat)$/.test(packet)) for (const m of body.toString("latin1").matchAll(/death\.attack\.[a-z_.]+/g)) words.push(`${packet} ${/bomb/.test(m[0]) ? "of a bomb" : m[0]}`); };
+  me.heard = (packet, body) => { if (/^(death_combat_event|system_chat)$/.test(packet)) for (const m of body.toString("latin1").matchAll(/death\.attack\.[a-z_.]+/g)) words.push(`${packet} ${m[0]}`); };
   for (let i = 0; i < 12 && (await number(me, "Health")) > 0; i++) {
     await me.command("summon supplementaries:bomb 8.5 @103 8.5 {Active:1b,Motion:[0.0,-0.5,0.0]}");
     await Bun.sleep(900);
@@ -200,8 +200,9 @@ async function body(me: Me) {
     await Bun.sleep(3300);
     // What the mobs killed above have dropped is not the player's.
     await me.command("kill @e[type=!minecraft:player]");
-    // BombEntity.onHitEntity hurts for 1 and explodes; ServerPlayer.die tells the player, then everybody.
-    check(`bombs kill, keepInventory ${keep}`, await bombed(me), ["death_combat_event of a bomb", "system_chat of a bomb"]);
+    // BombEntity.onHitEntity hurts for 1 and explodes, as damage type `bomb_explosion`, whose message is the plain explosion's.
+    // ServerPlayer.die tells the player, then everybody.
+    check(`bombs kill, keepInventory ${keep}`, await bombed(me), ["death_combat_event death.attack.explosion", "system_chat death.attack.explosion"]);
     const lies = async (kind: string) => /passed/.test(await me.command(`execute if entity @e[type=minecraft:${kind}]`));
     check("  what lies there: things, experience", [await lies("item"), await lies("experience_orb")], [!keep, !keep]);
     await ground(me);
