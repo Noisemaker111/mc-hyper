@@ -177,7 +177,6 @@ public class GoalFamily {
     java.io.PrintStream out = System.out;
     Land l = land(a);
     String only = System.getProperty("only", "");
-    if (only.equals("odd")) System.err.println("odd cases: " + Long.toHexString(odd()));
     if (only.isEmpty() || only.equals("goals")) goals(l);
     if (only.isEmpty() || only.equals("sight")) sight(l);
     if (only.isEmpty() || only.equals("hunt")) hunt(l);
@@ -260,7 +259,7 @@ public class GoalFamily {
   static void goals(Land l) throws Throwable {
     Meter m = null;
     Set<String> digests = new HashSet<>();
-    long started = 0, odd = odd();
+    long started = 0;
     for (int lap = 0; lap < Integer.getInteger("laps", LAPS); lap++) {
       if (lap <= LAPS / 2) m = new Meter();
       Crowd c = crowd(l);
@@ -305,80 +304,12 @@ public class GoalFamily {
         }
       }
       m.stop0();
-      digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0] * 7 + l.at[3] + odd * 13));
+      digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0] * 7 + l.at[3]));
     }
     System.err.println("goals: outcome " + Long.toHexString(seen) + ", chunks marked " + Long.toHexString(l.marks) + ", last four " + Arrays.toString(l.at));
-    System.err.println("odd cases: " + Long.toHexString(odd));
     System.err.println("goals running, summed over ticks: " + started);
     if (started < MOBS) throw new Error("almost nothing ran");
     m.print("entity-tick.goals", MOBS * TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
-  }
-
-  /** A goal that does what mods' goals may: comes and goes as chance has it, and now and then changes the very selector that is going through it. */
-  static StringBuilder TRACE;
-  static class Odd extends Goal {
-    final GoalSelector in;
-    final List<Goal> all;
-    final Random r;
-    final int id;
-    int deep;
-    Odd(GoalSelector in, List<Goal> all, Random r, int id) { this.in = in; this.all = all; this.r = r; this.id = id; setFlags(some()); }
-    @Override public int hashCode() { return id * 0x9E3779B1; } // where the set keeps it, and so what a change under the loop does, is the same each time
-    EnumSet<Flag> some() { EnumSet<Flag> s = EnumSet.noneOf(Flag.class); for (Flag f : Flag.values()) if (r.nextInt(3) == 0) s.add(f); return s; }
-    void say(int what) { saw(id * 97L + what); if (TRACE != null) TRACE.append(id + ":" + what + " "); }
-    void meddle(int one) {
-      if (r.nextInt(one) != 0) return;
-      int how = r.nextInt(8);
-      say(50 + how);
-      switch (how) {
-        case 0 -> { Goal g = r.nextInt(3) == 0 ? new Own(in, all, r, all.size()) : new Odd(in, all, r, all.size()); all.add(g); in.addGoal(r.nextInt(6), g); }
-        case 1 -> in.removeGoal(all.get(r.nextInt(all.size())));
-        case 2 -> { Goal g = all.get(r.nextInt(all.size())); in.removeAllGoals(x -> x == g); }
-        case 3 -> { if (all.get(r.nextInt(all.size())) instanceof Odd g) g.setFlags(some()); }
-        case 4 -> { EnumSet<Flag> mine = getFlags(); if (!mine.remove(Flag.LOOK)) mine.add(Flag.LOOK); } // the live set, changed behind the goal's back
-        case 5 -> in.setControlFlag(Flag.values()[r.nextInt(4)], r.nextInt(4) != 0);
-        case 6 -> { if (deep++ == 0 && r.nextInt(3) == 0) { if (r.nextBoolean()) in.tick(); else in.tickRunningGoals(true); } deep--; }
-        default -> { for (WrappedGoal g : in.getAvailableGoals()) if (r.nextInt(6) == 0) { if (g.isRunning()) g.stop(); else g.start(); } }
-      }
-    }
-    @Override public boolean canUse() { say(1); meddle(40); return r.nextInt(3) == 0; }
-    @Override public boolean canContinueToUse() { say(2); meddle(40); return r.nextInt(5) != 0; }
-    @Override public boolean isInterruptable() { say(3); return r.nextInt(6) != 0; }
-    @Override public boolean requiresUpdateEveryTick() { say(4); return id % 3 == 0; }
-    @Override public void start() { say(5); meddle(30); }
-    @Override public void stop() { say(6); meddle(30); }
-    @Override public void tick() { say(7); meddle(30); }
-  }
-
-  /** One that says itself which flags it needs. */
-  static final class Own extends Odd {
-    Own(GoalSelector in, List<Goal> all, Random r, int id) { super(in, all, r, id); }
-    @Override public EnumSet<Flag> getFlags() { say(8); return super.getFlags(); }
-  }
-
-  /** What selectors do in the odd cases no creature of the game's own has; every call each goal gets, in order. */
-  static long odd() {
-    long was = seen, said = 1;
-    seen = 0;
-    for (int n = 0; n < Integer.getInteger("cases", 2000); n++) {
-      if (Integer.getInteger("trace", -1) == n) TRACE = new StringBuilder();
-      Random r = new Random(n);
-      GoalSelector s = new GoalSelector(() -> net.minecraft.util.profiling.InactiveProfiler.INSTANCE);
-      List<Goal> all = new ArrayList<>();
-      for (int i = 0; i < 9; i++) { all.add(n % 5 == 0 && i == 4 ? new Own(s, all, r, i) : new Odd(s, all, r, i)); s.addGoal(r.nextInt(6), all.get(i)); }
-      for (int t = 0; t < 60; t++) {
-        try { if (t % 2 == 0) s.tick(); else s.tickRunningGoals(false); } catch (RuntimeException e) { saw(e.getClass().getName().hashCode()); if (TRACE != null) TRACE.append(e); }
-        if (TRACE != null) TRACE.append("\n" + t + " ");
-        for (WrappedGoal g : s.getAvailableGoals()) saw(g.isRunning() ? g.getPriority() : 9);
-        saw(r.nextInt());
-      }
-      if (TRACE != null) { System.err.println(TRACE); TRACE = null; }
-      if (Integer.getInteger("trace", -1) == -2) System.err.println(n + " " + Long.toHexString(seen));
-      said = said * 31 + seen;
-      seen = 0;
-    }
-    seen = was;
-    return said;
   }
 
   static void meter(Meter m, int t) { m.start0(t == 0); }
@@ -431,6 +362,11 @@ public class GoalFamily {
     List<net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?>> hunts = new ArrayList<>();
     for (int i = 0; i < MOBS; i++) if (c.mobs[i].getType() == EntityType.IRON_GOLEM) for (WrappedGoal g : c.targets[i].getAvailableGoals())
       if (g.getGoal() instanceof net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<?> n && type.get(n) == net.minecraft.world.entity.Mob.class) hunts.add(n);
+    // not timed: a flight from one kind only, as mods' creatures have it, finds whom the game finds
+    List<net.minecraft.world.entity.ai.goal.AvoidEntityGoal<LivingEntity>> flights = new ArrayList<>();
+    for (int i = 0; i < MOBS; i += 3) if (c.mobs[i] instanceof PathfinderMob p) flights.add(new net.minecraft.world.entity.ai.goal.AvoidEntityGoal<>(p, LivingEntity.class, e -> e instanceof net.minecraft.world.entity.monster.Creeper, 12, 1, 1, e -> true));
+    java.lang.reflect.Field from = MovementFamily.open(net.minecraft.world.entity.ai.goal.AvoidEntityGoal.class.getDeclaredField("toAvoid"));
+    int fled = 0;
     Meter m = null;
     Set<String> digests = new HashSet<>();
     int times = 400, found = 0;
@@ -446,11 +382,18 @@ public class GoalFamily {
         saw(e == null ? 0 : e.getId());
       }
       m.stop();
-      for (net.minecraft.world.entity.Mob e : c.mobs) e.getSensing().tick();
+      for (net.minecraft.world.entity.Mob e : c.mobs) { e.getSensing().tick(); e.getRandom().setSeed(e.getId()); }
+      fled = 0;
+      for (net.minecraft.world.entity.ai.goal.AvoidEntityGoal<LivingEntity> f : flights) {
+        saw(f.canUse() ? 1 : 0);
+        Entity e = (Entity) from.get(f);
+        saw(e == null ? 0 : e.getId());
+        if (e != null) fled++;
+      }
       digests.add(Long.toHexString(seen * 31 + l.marks + l.at[0]));
     }
     System.err.println(hunts.size() + " golems hunt, found " + found + " of " + hunts.size() * times);
-    if (found == 0) throw new Error("nobody was found");
+    if (found == 0 || fled == 0) throw new Error("nobody was found: " + found + ", " + fled);
     m.print("entity-tick.target-search", hunts.size() * times, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
   }
 

@@ -1,5 +1,5 @@
-// Families "entity-tick.goals", ".long-jump", ".block-search", ".target-search" and ".line-of-sight": how a creature's goals are gone through, and what the
-// game's own goals do inside them (bridge/Goals, src/game/.../HyperGoals, HyperPlaces, HyperBlocks, HyperTargets, HyperRay). Each is stock on its own when a mod changed the code it stands in for.
+// Families "entity-tick.long-jump", ".block-search", ".target-search" and ".line-of-sight": what the game's own goals and behaviours do as they choose and run
+// (bridge/Goals, src/game/.../HyperPlaces, HyperBlocks, HyperTargets, HyperRay). Each is stock on its own when a mod changed the code it stands in for.
 package mchyper.patch;
 
 import java.util.*;
@@ -8,9 +8,9 @@ import org.objectweb.asm.*;
 import org.objectweb.asm.tree.*;
 
 public final class GoalPatch extends FamilyPatch implements Opcodes {
-    private static final String W = "net/minecraft/world/", E = W + "entity/", G = E + "ai/goal/", SELECTOR = G + "GoalSelector", WRAPPED = G + "WrappedGoal", GOAL = G + "Goal", FLAG = GOAL + "$Flag", TO_BLOCK = G + "MoveToBlockGoal", REMOVE = G + "RemoveBlockGoal",
+    private static final String W = "net/minecraft/world/", E = W + "entity/", G = E + "ai/goal/", TO_BLOCK = G + "MoveToBlockGoal", REMOVE = G + "RemoveBlockGoal",
         ATTACK = G + "target/NearestAttackableTargetGoal", CONDITIONS = E + "ai/targeting/TargetingConditions", LEAP = E + "ai/behavior/LongJumpToRandomPos", RANDOM = "net/minecraft/util/random/", LEVEL = W + "level/Level", SERVER = "net/minecraft/server/level/ServerLevel",
-        CACHE = "net/minecraft/server/level/ServerChunkCache", CHUNK = W + "level/chunk/", BRIDGE = "mchyper/bridge/Goals", OBJ = "Ljava/lang/Object;", SET = "Ljava/util/Set;", LIST = "Ljava/util/List;", OPTIONAL = "Ljava/util/Optional;", FLAGS = "Ljava/util/EnumSet;", BLOCK_POS = "Lnet/minecraft/core/BlockPos;",
+        CACHE = "net/minecraft/server/level/ServerChunkCache", CHUNK = W + "level/chunk/", OBJ = "Ljava/lang/Object;", LIST = "Ljava/util/List;", OPTIONAL = "Ljava/util/Optional;", BLOCK_POS = "Lnet/minecraft/core/BlockPos;",
         STATE = "L" + W + "level/block/state/BlockState;", GETTER = "L" + W + "level/BlockGetter;", SOURCE = "Lnet/minecraft/util/RandomSource;", CHUNK_AT = "(IIL" + CHUNK + "status/ChunkStatus;Z)L" + CHUNK + "ChunkAccess;", RULE = "Ljava/util/function/Predicate;", ASKED = "(Ljava/lang/Class;L" + W + "phys/AABB;" + RULE + ")" + LIST,
         LIVING = E + "LivingEntity", VEC = "L" + W + "phys/Vec3;", HIT = "L" + W + "phys/BlockHitResult;", SHAPE = "L" + W + "phys/shapes/VoxelShape;", SIDE = "Lnet/minecraft/core/Direction;",
         BLOCK_SAYS = "net/neoforged/neoforge/common/extensions/IBlockExtension", STATE_SAYS = "net/neoforged/neoforge/common/extensions/IBlockStateExtension";
@@ -26,11 +26,6 @@ public final class GoalPatch extends FamilyPatch implements Opcodes {
     }
 
     static {
-        need(Goals.WALK, GOAL, "<init> ()V 0fec6fcb2a10f8a5", "getFlags ()" + FLAGS + " dabe83bd5dfae76e", "setFlags (" + FLAGS + ")V c71de68a462045cc");
-        need(Goals.WALK, WRAPPED, "start ()V ec010b32a4c56539", "stop ()V f4ea36f550c69a7f", "tick ()V 1a2bdff1a24c643e", "canUse ()Z fbf1f168e294d91e", "canContinueToUse ()Z f628954c4263cd96", "isRunning ()Z 6cfd1c63b6112783", "getFlags ()" + FLAGS + " 584f83f451096a15",
-            "canBeReplacedBy (L" + WRAPPED + ";)Z 2bd880ea792d39e0", "requiresUpdateEveryTick ()Z f3cad1ed6af69ba0", "isInterruptable ()Z ac57f007ed65afe2", "getPriority ()I 793698718d10b4cc");
-        need(Goals.WALK, SELECTOR, "<init> (Ljava/util/function/Supplier;)V dc8818e8203322c0", "tick ()V 94d2fe303fa827ea", "tickRunningGoals (Z)V 2baccca044d7b2b0", "disableControlFlag (L" + FLAG + ";)V a0e2b07389254f61", "enableControlFlag (L" + FLAG + ";)V 4740b8fec43cf9ba",
-            "goalContainsAnyFlags (L" + WRAPPED + ";" + FLAGS + ")Z 127883b13c5a5698", "goalCanBeReplacedForAllFlags (L" + WRAPPED + ";Ljava/util/Map;)Z 1d405577b92f0f7d", "lambda$tick$2 (Ljava/util/Map$Entry;)Z f4695753f7f6465d");
         need(Goals.JUMP, LEAP, "getJumpCandidate (L" + SERVER + ";)" + OPTIONAL + " cd4fb598bb71aefa");
         need(Goals.JUMP, RANDOM + "WeightedRandom", "getTotalWeight (" + LIST + ")I a91b7b3d50b2cdd7", "getRandomItem (" + SOURCE + LIST + ")" + OPTIONAL + " c1a38c21e9300e6d", "getRandomItem (" + SOURCE + LIST + "I)" + OPTIONAL + " cf8f44ced7a4b470", "getWeightedItem (" + LIST + "I)" + OPTIONAL + " 5f79e7c6a435256c");
         need(Goals.JUMP, RANDOM + "WeightedEntry$IntrusiveBase", "getWeight ()L" + RANDOM + "Weight; 0ba2b63072993fec");
@@ -57,7 +52,7 @@ public final class GoalPatch extends FamilyPatch implements Opcodes {
         need(Goals.SIGHT, W + "phys/AABB", "clip (Ljava/lang/Iterable;" + VEC + VEC + BLOCK_POS + ")" + HIT + " 1384aad39a09b14f", "getDirection (L" + W + "phys/AABB;" + VEC + "[D" + SIDE + "DDD)" + SIDE + " 8ae5f60ce29013de", "clipPoint ([D" + SIDE + "DDDDDDDD" + SIDE + "DDD)" + SIDE + " 112b4a31b0701633");
     }
 
-    @Override public String id() { return Goals.WALK.id(); }
+    @Override public String id() { return "entity-tick.goals"; }
 
     @Override public boolean wants(String name, byte[] bytes) {
         for (Map<String, String[]> m : NEEDS.values()) if (m.containsKey(name)) return true;
@@ -100,9 +95,6 @@ public final class GoalPatch extends FamilyPatch implements Opcodes {
 
     /** No class here is in two parts that change it. */
     private static String patch(ClassNode c, String name) throws Exception {
-        if (name.equals(SELECTOR)) return selector(c);
-        if (name.equals(WRAPPED)) return wrapped(c);
-        if (name.equals(GOAL)) return goal(c);
         if (name.equals(LEAP)) {
             MindPatch.field(c, "mchyper$places", OBJ);
             answer(c, "getJumpCandidate", "(L" + SERVER + ";)" + OPTIONAL, 2, new MethodInsnNode(INVOKESTATIC, E + "ai/behavior/HyperPlaces", "draw", "(L" + LEAP + ";L" + SERVER + ";)" + OPTIONAL, false));
@@ -155,103 +147,5 @@ public final class GoalPatch extends FamilyPatch implements Opcodes {
         if (!object) { l.add(new InsnNode(ICONST_1)); l.add(new InsnNode(ISUB)); }
         l.add(new InsnNode(object ? ARETURN : IRETURN));
         AroundPatch.first(m, l, go);
-    }
-
-    private static String selector(ClassNode c) throws Exception {
-        only(c, "lockedFlags", "<init>", "tick");
-        only(c, "disabledFlags", "<init>", "tick", "enableControlFlag", "disableControlFlag");
-        MindPatch.show(c, "lockedFlags", "availableGoals", "profiler", "disabledFlags");
-        MindPatch.field(c, "mchyper$walk", OBJ);
-        MindPatch.field(c, "mchyper$off", "I");
-        int sets = 0;
-        MethodNode init = Hooks.method(c, "<init>", "(Ljava/util/function/Supplier;)V");
-        for (AbstractInsnNode i : init.instructions.toArray()) if (i.getOpcode() == PUTFIELD && ((FieldInsnNode) i).name.equals("availableGoals")) { init.instructions.insertBefore(i, new MethodInsnNode(INVOKESTATIC, BRIDGE, "kept", "(" + SET + ")" + SET, false)); sets++; }
-        if (sets != 1) throw new Exception("its goals are kept in " + sets + " sets");
-        for (int off = 0; off < 2; off++) {
-            MethodNode m = Hooks.method(c, off == 1 ? "disableControlFlag" : "enableControlFlag", "(L" + FLAG + ";)V");
-            for (AbstractInsnNode i : m.instructions.toArray()) if (i.getOpcode() == RETURN) {
-                InsnList l = new InsnList();
-                l.add(new VarInsnNode(ALOAD, 0));
-                l.add(new InsnNode(DUP));
-                l.add(new FieldInsnNode(GETFIELD, SELECTOR, "mchyper$off", "I"));
-                l.add(new InsnNode(ICONST_1));
-                l.add(new VarInsnNode(ALOAD, 1));
-                l.add(new MethodInsnNode(INVOKEVIRTUAL, FLAG, "ordinal", "()I", false));
-                l.add(new InsnNode(ISHL));
-                if (off == 0) { l.add(new InsnNode(ICONST_M1)); l.add(new InsnNode(IXOR)); }
-                l.add(new InsnNode(off == 1 ? IOR : IAND));
-                l.add(new FieldInsnNode(PUTFIELD, SELECTOR, "mchyper$off", "I"));
-                m.instructions.insertBefore(i, l);
-            }
-        }
-        instead(c, "tick", "()V", "tick");
-        instead(c, "tickRunningGoals", "(Z)V", "run");
-        AroundPatch.define(c, "HyperGoalSet HyperGoals", null);
-        InsnList begin = new InsnList();
-        begin.add(new LdcInsnNode(Type.getObjectType(SELECTOR)));
-        begin.add(new MethodInsnNode(INVOKESTATIC, BRIDGE, "begin", "(Ljava/lang/Class;)V", false));
-        InsnList clinit = Hooks.method(c, "<clinit>", "()V").instructions;
-        for (AbstractInsnNode i : clinit) if (i instanceof MethodInsnNode && ((MethodInsnNode) i).name.equals("define") && ((MethodInsnNode) i).owner.equals("mchyper/bridge/Around")) { clinit.insert(i, begin); break; }
-        return "goals are gone through as a list with bits; shadow-verified at run time";
-    }
-
-    private static void instead(ClassNode c, String name, String desc, String ours) {
-        MethodNode m = Hooks.method(c, name, desc);
-        InsnList l = new InsnList();
-        LabelNode go = new LabelNode();
-        AroundPatch.args(l, m);
-        l.add(new MethodInsnNode(INVOKESTATIC, G + "HyperGoals", ours, "(L" + SELECTOR + ";" + desc.substring(1).replace(")V", ")Z"), false));
-        l.add(new JumpInsnNode(IFEQ, go));
-        l.add(new InsnNode(RETURN));
-        AroundPatch.first(m, l, go);
-    }
-
-    private static String wrapped(ClassNode c) throws Exception {
-        MindPatch.field(c, "mchyper$walk", OBJ);
-        MindPatch.field(c, "mchyper$bit", "I");
-        int n = 0;
-        for (MethodNode m : c.methods) for (AbstractInsnNode i : m.instructions.toArray()) if (i.getOpcode() == PUTFIELD && ((FieldInsnNode) i).name.equals("isRunning") && ((FieldInsnNode) i).owner.equals(WRAPPED)) {
-            InsnList l = new InsnList();
-            l.add(new VarInsnNode(ALOAD, 0));
-            l.add(new FieldInsnNode(GETFIELD, WRAPPED, "mchyper$walk", OBJ));
-            l.add(new VarInsnNode(ALOAD, 0));
-            l.add(new FieldInsnNode(GETFIELD, WRAPPED, "mchyper$bit", "I"));
-            l.add(new VarInsnNode(ALOAD, 0));
-            l.add(new FieldInsnNode(GETFIELD, WRAPPED, "isRunning", "Z"));
-            l.add(new MethodInsnNode(INVOKESTATIC, BRIDGE, "ran", "(" + OBJ + "IZ)V", false));
-            m.instructions.insert(i, l);
-            n++;
-        }
-        if (n != 2) throw new Exception("whether it runs is set in " + n + " places");
-        return "whether it runs is reported";
-    }
-
-    private static String goal(ClassNode c) throws Exception {
-        only(c, "flags", "<init>", "getFlags", "setFlags");
-        MindPatch.show(c, "flags");
-        MindPatch.field(c, "mchyper$in", OBJ);
-        MindPatch.field(c, "mchyper$live", "Z");
-        for (String name : new String[] { "getFlags", "setFlags" }) {
-            boolean get = name.equals("getFlags");
-            MethodNode m = Hooks.method(c, name, get ? "()" + FLAGS : "(" + FLAGS + ")V");
-            for (AbstractInsnNode i : m.instructions.toArray()) if (i.getOpcode() == (get ? ARETURN : RETURN)) {
-                InsnList l = new InsnList();
-                if (get) { // its own set is handed out, and may be changed later without a word
-                    l.add(new VarInsnNode(ALOAD, 0));
-                    l.add(new InsnNode(ICONST_1));
-                    l.add(new FieldInsnNode(PUTFIELD, GOAL, "mchyper$live", "Z"));
-                }
-                l.add(new VarInsnNode(ALOAD, 0));
-                l.add(new FieldInsnNode(GETFIELD, GOAL, "mchyper$in", OBJ));
-                l.add(new MethodInsnNode(INVOKESTATIC, BRIDGE, "reflag", "(" + OBJ + ")V", false));
-                m.instructions.insertBefore(i, l);
-            }
-        }
-        return "its flags are reported";
-    }
-
-    /** No other method may touch a field whose every write is followed. */
-    private static void only(ClassNode c, String field, String... by) throws Exception {
-        for (MethodNode m : c.methods) for (AbstractInsnNode i : m.instructions) if (i instanceof FieldInsnNode && ((FieldInsnNode) i).owner.equals(c.name) && ((FieldInsnNode) i).name.equals(field) && !Arrays.asList(by).contains(m.name)) throw new Exception(m.name + " also touches " + field);
     }
 }

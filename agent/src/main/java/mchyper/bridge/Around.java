@@ -77,7 +77,6 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperMesh")) Meshes.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperFlee")) Nears.FLEE.refuse(why);
         else if (n[n.length - 1].equals("HyperRay")) Goals.SIGHT.refuse(why);
-        else if (n[n.length - 1].equals("HyperGoals")) Goals.WALK.refuse(why);
         else if (n[n.length - 1].equals("HyperPlaces")) Goals.JUMP.refuse(why);
         else if (n[n.length - 1].equals("HyperBlocks")) Goals.BLOCKS.refuse(why);
         else if (n[n.length - 1].equals("HyperTargets")) Goals.TARGET.refuse(why);
