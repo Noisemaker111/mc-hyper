@@ -24,7 +24,7 @@ function fetched(f: File): string {
   const to = join(CACHE, "files", f.hash.slice(0, 16), basename(f.to ?? decodeURIComponent(new URL(f.url).pathname)));
   if (existsSync(to)) return to;
   mkdirSync(dirname(to), { recursive: true });
-  const part = `${to}.${process.pid}`;
+  const part = `${to}.${crypto.randomUUID()}`; // rounds are played side by side in one process
   const r = spawnSync("curl", ["-fsSL", "--retry", "3", "-A", "mc-hyper/1.0 (https://github.com/Noisemaker111/mc-hyper)", "-o", part, f.url], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`${f.url}: ${r.stderr}`);
   if (sum(part, f.hash) !== f.hash) throw new Error(`${f.url} is not the file that was recorded`);
