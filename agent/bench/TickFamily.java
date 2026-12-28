@@ -136,6 +136,7 @@ public class TickFamily {
     l.undo = new ArrayList<>();
     l.rate = new TickRateManager();
     l.rules = new GameRules();
+    if (holders) { l.rules.getRule(GameRules.RULE_RANDOMTICKING).set(0, null); l.rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(false, null); }
     TrackingFamily.set(l, Level.class, "random", RandomSource.create(1));
     l.data = (WritableLevelData) Proxy.newProxyInstance(TickFamily.class.getClassLoader(), new Class<?>[] { WritableLevelData.class }, (p, m, x) -> m.getName().equals("getGameTime") ? (Object) l.time : null);
     TrackingFamily.set(l, ServerLevel.class, "customSpawners", List.of((CustomSpawner) (w, enemies, friendlies) -> { saw(enemies ? 3 : 5); return 0; }));
@@ -281,7 +282,7 @@ public class TickFamily {
     }
     System.setOut(out);
     System.err.println("found: spawn attempts, weather, blocks set by ticks, chunks sent, chunks that ticked, that never did " + Arrays.toString(found));
-    for (int i = 0; i < 5; i++) if (found[i] == 0) throw new Error("something never happened: " + Arrays.toString(found));
+    for (int i = holders ? 3 : 0; i < 5; i++) if (found[i] == 0) throw new Error("something never happened: " + Arrays.toString(found));
     m.print(holders ? "chunk-tick.idle-chunks" : "chunk-tick.walk", TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
     System.exit(0);
   }

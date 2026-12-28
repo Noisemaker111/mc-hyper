@@ -12,7 +12,7 @@ import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 
 public class BrightFamily {
-  static final int LAPS = 14, W = LightingFamily.SIDE * 16;
+  static final int LAPS = 60, W = LightingFamily.SIDE * 16;
   static long seen;
   static long set;
   static void saw(long v) { seen = seen * 0x100000001b3L ^ v; }
