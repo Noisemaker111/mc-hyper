@@ -1,6 +1,6 @@
 /// The blocks whose support rule reads further than the six cells beside them, so the one-cell
 /// table in `support_1211.blood` cannot hold it: sugar cane, chorus, pointed dripstone and
-/// scaffolding. Each follows the stock method it cites; `node oracle/support.cjs` compares them.
+/// scaffolding. Each follows the stock method it cites.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
 namespace mc_proto
@@ -32,9 +32,6 @@ pub fn reach_kind(state: u32) -> u8 {
     if name == "minecraft:big_dripleaf_stem" { return REACH_STEM }
     REACH_NONE
 }
-
-/// @derived net/minecraft/world/item/ScaffoldingBlockItem
-pub fn is_scaffolding_item(item: i32) -> bool { parse_item_name_1211("scaffolding") is .Some(id) && id == item }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
 priv fn holds_water(state: u32) -> bool {
@@ -247,54 +244,4 @@ pub fn reach_update(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32
         state
     }
     if next == state { .None } else { .Some(next) }
-}
-
-/// The block one of these items places at `pos`, shaped by what is around it; `.None` for every
-/// other item. Sugar cane and chorus stand on ground the placement recording never tried.
-///
-/// @derived net/minecraft/world/item/BlockItem.getPlacementState
-pub fn reach_blocks(host: WorldHost, dim: u8, pos: mc_world.BlockPos, item: i32, pitch: f32) -> Option<Vec<PlacedBlock>> {
-    let names: [str; 5] = ["sugar_cane", "chorus_plant", "chorus_flower", "pointed_dripstone", "scaffolding"]
-    for i in 0u64..5u64 {
-        if parse_item_name_1211(names[i]) is .Some(id) && id == item {
-            let state: u32 = mc_world.block_default_state("minecraft:${names[i]}") ?? mc_world.AIR_STATE
-            return .Some([PlacedBlock { dx: 0i32, dy: 0i32, dz: 0i32, state: reach_form(host, dim, pos, state, pitch) }])
-        }
-    }
-    .None
-}
-
-/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.getStateForPlacement
-priv fn reach_form(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, pitch: f32) -> u32 {
-    let kind: u8 = reach_kind(state)
-    if kind == REACH_CHORUS_PLANT { return chorus_connections(host, dim, pos, state) }
-    if kind == REACH_SCAFFOLDING { return scaffold_form(host, dim, pos, state, scaffold_distance(host, dim, pos)) }
-    if kind != REACH_DRIPSTONE { return state }
-    // The tip points away from the way the player looks up or down; the other way is tried when
-    // that one has nothing to hold it.
-    let wanted: str = if pitch < 0.0 { "down" } else { "up" }
-    let way: str = if dripstone_survives(host, dim, pos, wanted) { wanted } else if wanted == "up" { "down" } else { "up" }
-    let turned: u32 = mc_world.state_with_prop(state, "vertical_direction", way)
-    mc_world.state_with_prop(turned, "thickness", drip_thickness(host, dim, pos, way, true))
-}
-
-/// Scaffolding used on scaffolding goes on the end of it: up, or the way the player faces when
-/// they click the top. `.None` when there is no room within seven blocks.
-///
-/// @derived net/minecraft/world/item/ScaffoldingBlockItem.updatePlacementContext
-pub fn scaffold_end(host: WorldHost, dim: u8, from: mc_world.BlockPos, face: i32, yaw: f32, sneaking: bool) -> Option<mc_world.BlockPos> {
-    let facing: [u64; 4] = [3u64, 4u64, 2u64, 5u64]
-    let clicked: u64 = if face < 0 || face > 5 { 1u64 } else { face.to_i64().to_u64() }
-    let way: u64 = if sneaking { clicked } else if clicked == 1u64 { facing[yaw_quadrant(yaw)] } else { 1u64 }
-    let at: mc_world.BlockPos = step(from, way)
-    let along: u64 = 0u64
-    while along < 7u64 && at.y < 320i32 {
-        let state: u32 = peek(host, dim, at)
-        if reach_kind(state) != REACH_SCAFFOLDING {
-            return if is_replaceable_state(state) { .Some(at) } else { .None }
-        }
-        at = step(at, way)
-        if way > 1u64 { along += 1u64 }
-    }
-    .None
 }

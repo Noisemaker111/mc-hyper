@@ -34,15 +34,15 @@ const password = 'local-refract-test'
 const host = '127.0.0.1'
 const deadline = AbortSignal.timeout(Number(process.env.REFRACT_DEADLINE ?? 600000))
 
-// What stock places when each block item is used on the top of its support, facing south
-// (context 13 of blood-server/oracle/placement.cjs).
+// What a stock server placed when each block item was used on the top of its support, facing south: item, support,
+// state, then the offset and state of every other cell.
 const placements = []
-for (const [, id, support, runs] of readFileSync(join(__dirname, '../../blood-server/mc-proto/placement_1211.blood'), 'utf8').matchAll(/(?:^|r#")P (\d+) (\S+) ([^\n]+)/gm)) {
-  const values = runs.split(' ').flatMap(w => w.includes('*') ? Array(Number(w.split('*')[0])).fill(w.split('*')[1]) : [w])
-  const [state, ...rest] = values[13].split(':').map(Number)
+for (const line of readFileSync(join(__dirname, 'placed_on_top.txt'), 'utf8').trim().split('\n')) {
+  const [id, support, cells] = line.split(' ')
+  const [state, ...rest] = cells.split(':').map(Number)
   const extras = []
   for (let i = 0; i < rest.length; i += 4) extras.push(rest.slice(i, i + 4))
-  if (state) placements.push({ id: Number(id), support: support.split(',')[0], state, extras })
+  placements.push({ id: Number(id), support, state, extras })
 }
 function translation (data, version) {
   if (version === '1.21.1') return state => state
