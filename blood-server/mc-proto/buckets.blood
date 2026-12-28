@@ -194,3 +194,30 @@ priv fn release_swimmer(mut host: WorldHost, pos: mc_world.BlockPos, kind: u8, h
     tags.set("FromBucket", nbt_flag(true))
     be_as_tagged(mut host, mi, move tags)
 }
+
+test "a bucket restores the swimmer and a removed swimmer leaves room for a lily pad" {
+    let host = WorldHost.generate(0, 42u64)
+    let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let slots: Vec<SessionSlot> = []
+    let stack = stack_named("tropical_fish_bucket", 1)
+    let saved = anvil.NbtCompound.new()
+    saved.push("BucketVariantTag", anvil.NbtTag.Int { v: 65536 })
+    saved.push("Health", anvil.NbtTag.Float { v: 2.0f32 })
+    let components = anvil.NbtCompound.new()
+    components.push("minecraft:bucket_entity_data", anvil.NbtTag.Compound { compound: move saved })
+    stack.data.extra = host.books.extras.stored(components)
+    let kind = bucket_swimmer(stack.item_id)
+    assert kind.is_some()
+    let at = host.mobs.len()
+    release_swimmer(mut host, pos, kind ?? 0u8, stack)
+    assert host.mobs.len() == at + 1u64
+    assert host.mobs.mobs.view_of().health[at] == 2.0f32
+    let tags = mob_tags(host, at)
+    assert tag_is_on(tags, "FromBucket")
+    assert pd_int(tags, "Variant") == .Some(65536i64)
+    let pad = block_named("lily_pad")
+    assert someone_in(slots, host, DIM_OVERWORLD, pos, pad)
+    host.mobs.discard(at)
+    assert !someone_in(slots, host, DIM_OVERWORLD, pos, pad)
+    host.release()
+}
