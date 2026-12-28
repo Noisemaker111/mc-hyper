@@ -63,7 +63,8 @@ final class Scene {
         cells.forEach((p, s) -> { if (level.getBlockState(p) != s) level.setBlock(p, s, QUIET); });
         laid.putAll(cells);
         asTold();
-        if (lights) settle();
+        // What a daylight detector reads hangs on how far the light has got, which another thread sees to.
+        if (lights || cells.values().stream().anyMatch(b -> b.getBlock() instanceof DaylightDetectorBlock)) settle();
         forget(); // what laying it out woke
         untouched();
         told = false;
