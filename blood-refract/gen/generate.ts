@@ -93,7 +93,7 @@ const compose = (path: string[], edge: (from: string, to: string) => number[]) =
   return out;
 };
 // Mojang's own renames (DataFixers), so a renamed block or item is the same thing on both ends.
-const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"], ["cartography", "cartography_table"], ["chain", "iron_chain"]];
+const RENAMES: [string, string][] = [["grass", "short_grass"], ["scute", "turtle_scute"], ["cartography", "cartography_table"], ["chain", "iron_chain"], ["grass_path", "dirt_path"]];
 const renamed = <T>(name: string, find: (n: string) => T | undefined): T | undefined =>
   find(name) ?? RENAMES.flatMap(([a, b]) => (name === a ? [b] : name === b ? [a] : [])).map(find).find((hit) => hit !== undefined);
 const proto = (v: string) => VERSIONS.find((x) => x.name === v)?.proto ?? data[v].version.version as number;

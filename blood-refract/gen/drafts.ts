@@ -70,9 +70,9 @@ export function addDrafts(project: string) {
   const versions: string[] = JSON.parse(readFileSync(join(data, "pc/common/versions.json"), "utf8"));
   for (const { version, ref, commit, from = version, protocol, dataVersion } of DRAFTS) {
     try { git("cat-file", "-e", `${commit}^{commit}`); } catch {
-      git("fetch", "-q", "--depth=1", REPO, ref);
-      const got = git("rev-parse", "FETCH_HEAD");
-      if (!got.startsWith(commit)) throw new Error(`${version}: ${ref} moved to ${got.trim()}; review it and repin`);
+      // The branch may have moved on; the pinned commit is then behind its tip.
+      git("fetch", "-q", "--depth=200", REPO, ref);
+      try { git("cat-file", "-e", `${commit}^{commit}`); } catch { throw new Error(`${version}: ${ref} no longer holds ${commit}; review it and repin`); }
     }
     const show = (path: string) => git("show", `${commit}:data/${path}`);
     const theirs = JSON.parse(show("dataPaths.json")).pc[from];
