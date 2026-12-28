@@ -1,0 +1,352 @@
+/// What a block does to whoever stands in it, and they to it: plates and tripwire feel them, thorns and withering hurt them.
+///
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+namespace mc_proto
+
+/// Anything that takes up room in the world, as a block feels it.
+///
+/// @derived net/minecraft/world/entity/Entity
+@derive(Copy)
+pub struct Standing {
+    dim: u8
+    /// The kind of entity by its number.
+    kind: i32
+    x: f64
+    y: f64
+    z: f64
+    wide: f64
+    high: f64
+    /// Its place in the pool of mobs, or among the players.
+    mob: Option<u64> = .None
+    player: Option<u64> = .None
+    living: bool = false
+    grounded: bool = false
+    /// How far it went since its last tick, east and south.
+    went_x: f64 = 0.0
+    went_z: f64 = 0.0
+}
+
+/// @derived net/minecraft/world/entity/Entity.getBoundingBox
+priv fn room_of(b: Standing) -> Box { box_at(b.x, b.y, b.z, b.wide / 2.0, b.high) }
+
+/// A body with no life of its own, as large as its kind is.
+priv fn lifeless_body(dim: u8, kind: i32, at: [f64; 3]) -> Standing {
+    Standing { dim, kind, x: at[0u64], y: at[1u64], z: at[2u64], wide: mc_world.kind_width(kind), high: mc_world.kind_height(kind) }
+}
+
+/// The mob in slot `mi` as a block feels it; none for one that is gone.
+priv fn mob_body(host: WorldHost, mi: u64) -> Option<Standing> {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] == mc_tick.MOB_GONE { return .None }
+    let kind: u8 = mv.kind[mi]
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    .Some(Standing {
+        dim: DIM_OVERWORLD, kind: id, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi], wide: mob_width(kind), high: mob_height(kind),
+        mob: .Some(mi), living: mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8, grounded: mv.on_ground[mi] != 0u8,
+    })
+}
+
+/// Everything that is in the world and is no mob: players, what lies about, what flies and what rolls.
+///
+/// @derived net/minecraft/world/level/Level.getEntities
+priv fn other_bodies(host: WorldHost) -> Vec<Standing> {
+    let all: Vec<Standing> = host.mech.people.clone()
+    for d in host.drops.items.view_of() { all.push(lifeless_body(d.dimension, ENTITY_TYPE_ITEM, [d.x, d.y, d.z])) }
+    for a in host.mech.arrows.view_of() { all.push(lifeless_body(a.dim, if a.trident { ENTITY_TYPE_TRIDENT } else if a.potion > 0 { ENTITY_TYPE_THROWN_POTION } else { ENTITY_TYPE_ARROW }, [a.x, a.y, a.z])) }
+    for o in host.mech.orbs.view_of() { all.push(lifeless_body(o.dim, ENTITY_TYPE_EXPERIENCE_ORB, [o.x, o.y, o.z])) }
+    for t in host.mech.primed_tnt.view_of() { if t.active { all.push(lifeless_body(DIM_OVERWORLD, ENTITY_TYPE_TNT, [t.x, t.y, t.z])) } }
+    for f in host.mech.falling.view_of() { all.push(lifeless_body(f.dim, ENTITY_TYPE_FALLING_BLOCK, [f.x, f.y, f.z])) }
+    for c in host.mech.minecarts.view_of() { if c.active { all.push(lifeless_body(DIM_OVERWORLD, ENTITY_TYPE_MINECART, [c.x, c.y, c.z])) } }
+    all
+}
+
+/// Where every player is, for what has only the world to ask. Spectators touch nothing.
+///
+/// @derived net/minecraft/world/entity/EntitySelector.NO_SPECTATORS
+pub fn note_people(slots: Vec<SessionSlot>, mut host: WorldHost) {
+    host.mech.people.clear()
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead { continue }
+        host.mech.people.push(Standing {
+            dim: slots[si].conn.dimension, kind: ENTITY_TYPE_PLAYER, x: slots[si].conn.x, y: slots[si].conn.y, z: slots[si].conn.z, wide: 0.6,
+            high: if slots[si].conn.sneaking { 1.5 } else { 1.8 }, player: .Some(si), living: true, grounded: slots[si].conn.on_ground,
+        })
+    }
+}
+
+/// Whom a block that feels bodies feels.
+///
+/// @derived net/minecraft/world/level/block/state/properties/BlockSetType$PressurePlateSensitivity
+@derive(Copy, Eq)
+priv enum Felt { Anything, Living, Arrows, Carts }
+
+/// Bats, markers and the like set nothing off.
+///
+/// @derived net/minecraft/world/entity/Entity.isIgnoringBlockTriggers
+priv fn feels(host: WorldHost, who: Felt, b: Standing) -> bool {
+    match who {
+        .Arrows => b.kind == ENTITY_TYPE_ARROW || b.kind == ENTITY_TYPE_TRIDENT,
+        .Carts => b.kind == ENTITY_TYPE_MINECART || if b.mob is .Some(mi) { mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]).ends_with("minecart") } else { false },
+        _ => {
+            if who == Felt.Living && !b.living { return false }
+            let .Some(mi) = b.mob else { return true }
+            match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+                "bat" | "marker" | "interaction" | "ominous_item_spawner" | "block_display" | "item_display" | "text_display" => false,
+                _ => true,
+            }
+        },
+    }
+}
+
+/// How many of those are in `room`, in the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/BasePressurePlateBlock.getEntityCount
+priv fn bodies_in(host: WorldHost, room: Box, who: Felt) -> i32 {
+    let dim: u8 = host.tick_sched.dim
+    let count: i32 = 0
+    for b in other_bodies(host).view_of() { if b.dim == dim && overlaps(room_of(b), room) && feels(host, who, b) { count += 1 } }
+    if dim != DIM_OVERWORLD { return count }
+    for mi in 0u64..host.mobs.len() {
+        let .Some(b) = mob_body(host, mi) else { continue }
+        if overlaps(room_of(b), room) && feels(host, who, b) { count += 1 }
+    }
+    count
+}
+
+/// Part of the block at `pos`, in sixteenths of it.
+priv fn part_of(pos: mc_world.BlockPos, lo: [f64; 3], hi: [f64; 3]) -> Box {
+    let at: [f64; 3] = [pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64()]
+    let out = Box { lo: at, hi: at }
+    for axis in 0u64..3u64 {
+        out.lo[axis] += lo[axis] / 16.0
+        out.hi[axis] += hi[axis] / 16.0
+    }
+    out
+}
+
+/// The whole room a block's outline takes.
+///
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.bounds
+priv fn outline_room(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> Option<Box> {
+    let parts: Vec<Box> = []
+    push_boxes(mut parts, host.books.pack.facts, state, pos, true)
+    let whole: Option<Box> = .None
+    for part in parts.view_of() {
+        let .Some(so_far) = whole else {
+            whole = .Some(part)
+            continue
+        }
+        for axis in 0u64..3u64 {
+            so_far.lo[axis] = std.num.min(so_far.lo[axis], part.lo[axis])
+            so_far.hi[axis] = std.num.max(so_far.hi[axis], part.hi[axis])
+        }
+        whole = .Some(so_far)
+    }
+    whole
+}
+
+/// The signal a plate has with what stands on it now.
+///
+/// @derived net/minecraft/world/level/block/PressurePlateBlock.getSignalStrength
+/// @derived net/minecraft/world/level/block/WeightedPressurePlateBlock.getSignalStrength
+priv fn plate_strength(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> i32 {
+    let room: Box = part_of(pos, [1.0, 0.0, 1.0], [15.0, 4.0, 15.0])
+    let name: str = short_name(state)
+    if update_kind(state) == ACTS_WEIGHTED {
+        let most: i32 = if name == "light_weighted_pressure_plate" { 15 } else { 150 }
+        let there: i32 = std.num.min(bodies_in(host, room, Felt.Anything), most)
+        return if there > 0 { std.f32.ceil(there.to_f32() / most.to_f32() * 15.0f32).to_i32() } else { 0 }
+    }
+    let stone: bool = name == "stone_pressure_plate" || name == "polished_blackstone_pressure_plate"
+    if bodies_in(host, room, if stone { Felt.Living } else { Felt.Anything }) > 0 { 15 } else { 0 }
+}
+
+/// A plate goes by what stands on it: its signal, its click, and the tick in which it looks again.
+///
+/// @derived net/minecraft/world/level/block/BasePressurePlateBlock.checkPressed
+pub fn weigh_plate(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let weighted: bool = update_kind(state) == ACTS_WEIGHTED
+    let was: i32 = if weighted { number_prop(state, "power") } else if is_on(state, "powered") { 15 } else { 0 }
+    let now: i32 = plate_strength(host, pos, state)
+    if was != now {
+        let _ = put_state(mut host, pos, if weighted { shape_with(state, "power", "$now") } else { with_flag(state, "powered", now > 0) }, SET_CLIENTS)
+        update_neighbors_at(mut host, pos, state, NO_SIDE)
+        update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+    }
+    if (was > 0) != (now > 0) && click_sounds(state) is .Some((on, off)) { block_sound(mut host, pos, if now > 0 { on } else { off }, 1.0f32, 1.0f32, 0) }
+    if now > 0 { tick_later(mut host, pos, state, if weighted { 10i64 } else { 20i64 }, 0i8) }
+}
+
+/// A wooden button is held in by an arrow that sticks in it.
+///
+/// @derived net/minecraft/world/level/block/ButtonBlock.checkPressed
+pub fn feel_button(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let name: str = short_name(state)
+    let held: bool = name != "stone_button" && name != "polished_blackstone_button" && if outline_room(host, pos, state) is .Some(room) { bodies_in(host, room, Felt.Arrows) > 0 } else { false }
+    if held != is_on(state, "powered") {
+        let _ = put_state(mut host, pos, with_flag(state, "powered", held), 3u32)
+        update_stuck(mut host, pos, state)
+        if click_sounds(state) is .Some((on, off)) { block_sound(mut host, pos, if held { on } else { off }, 1.0f32, 1.0f32, 0) }
+    }
+    if held { tick_later(mut host, pos, state, vanilla_release_ticks(state), 0i8) }
+}
+
+/// @derived net/minecraft/world/level/block/TripWireBlock.checkPressed
+pub fn feel_tripwire(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let held: bool = if outline_room(host, pos, state) is .Some(room) { bodies_in(host, room, Felt.Anything) > 0 } else { false }
+    if held != is_on(state, "powered") {
+        let next: u32 = with_flag(state, "powered", held)
+        let _ = put_state(mut host, pos, next, 3u32)
+        wake_hooks(mut host, pos, next)
+    }
+    if held { tick_later(mut host, pos, state, 10i64, 0i8) }
+}
+
+/// A detector rail goes by whether a cart is on it.
+///
+/// @derived net/minecraft/world/level/block/DetectorRailBlock.checkPressed
+pub fn feel_cart(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !supported_at(host, DIM_OVERWORLD, pos, state) { return }
+    let held: bool = bodies_in(host, part_of(pos, [3.2, 0.0, 3.2], [12.8, 12.8, 12.8]), Felt.Carts) > 0
+    if held != is_on(state, "powered") {
+        let _ = put_state(mut host, pos, with_flag(state, "powered", held), 3u32)
+        for end in rail_ends(pos, shape_prop(state, "shape")).view_of() { update_neighbor(mut host, end, get_block_or_air(host, end), pos) }
+        update_neighbors_at(mut host, pos, state, NO_SIDE)
+        update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+    }
+    if held { tick_later(mut host, pos, state, 20i64, 0i8) }
+    update_readers(mut host, pos, state)
+}
+
+/// Hurts whoever the body is, if it is anybody.
+///
+/// @derived net/minecraft/world/entity/Entity.hurt
+priv fn block_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, amount: f32, harm: i32, how: str) {
+    if b.mob is .Some(mi) {
+        let eid: i32 = host.mobs.mobs.view_of().id[mi]
+        scorch(mut slots, mut host, mi, eid, amount, harm)
+    } else if b.player is .Some(si) {
+        let _ = apply_damage_to_player(mut slots, si, amount, harm, 0, how)
+    }
+}
+
+/// What one block does to one body in it, and it to the block. The harm players take from fire, cactus, berries, campfires and
+/// magma, and mobs from fire, cactus and magma, is `step_environment`'s, `step_burning`'s and `step_mob_environment`'s.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.entityInside
+/// @derived net/minecraft/world/level/block/BasePressurePlateBlock.entityInside
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.entityInside
+/// @derived net/minecraft/world/level/block/ButtonBlock.entityInside
+/// @derived net/minecraft/world/level/block/CampfireBlock.entityInside
+/// @derived net/minecraft/world/level/block/CropBlock.entityInside
+/// @derived net/minecraft/world/level/block/DetectorRailBlock.entityInside
+/// @derived net/minecraft/world/level/block/FrogspawnBlock.entityInside
+/// @derived net/minecraft/world/level/block/PitcherCropBlock.entityInside
+/// @derived net/minecraft/world/level/block/SweetBerryBushBlock.entityInside
+/// @derived net/minecraft/world/level/block/TripWireBlock.entityInside
+/// @derived net/minecraft/world/level/block/WaterlilyBlock.entityInside
+/// @derived net/minecraft/world/level/block/WitherRoseBlock.entityInside
+pub fn body_enters(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32) {
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_PLATE {
+        if !is_on(state, "powered") { weigh_plate(mut host, pos, state) }
+        return
+    }
+    if kind == ACTS_WEIGHTED {
+        if number_prop(state, "power") == 0 { weigh_plate(mut host, pos, state) }
+        return
+    }
+    if kind == ACTS_TRIPWIRE {
+        if !is_on(state, "powered") { feel_tripwire(mut host, pos, state) }
+        return
+    }
+    if kind == ACTS_BUTTON {
+        if !is_on(state, "powered") { feel_button(mut host, pos, state) }
+        return
+    }
+    if kind == ACTS_DETECTOR {
+        if !is_on(state, "powered") { feel_cart(mut host, pos, state) }
+        return
+    }
+    if kind == ACTS_BIG_DRIPLEAF {
+        if shape_prop(state, "tilt") == "none" && b.grounded && b.y > pos.y.to_f64() + 0.6875 && !has_signal(host, pos) {
+            // The first dip is silent.
+            let _ = put_state(mut host, pos, shape_with(state, "tilt", "unstable"), SET_CLIENTS)
+            tick_later(mut host, pos, state, 10i64, 0i8)
+        }
+        return
+    }
+    if kind == ACTS_FROGSPAWN {
+        if b.kind == ENTITY_TYPE_FALLING_BLOCK { break_block(mut host, pos, state, false) }
+        return
+    }
+    let who: str = if b.mob is .Some(mi) { mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) } else { "" }
+    match short_name(state) {
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" => if who == "ravager" && host.rules.is_on("mobGriefing") { break_block(mut host, pos, state, true) },
+        "lily_pad" => if who == "boat" || who == "chest_boat" { break_block(mut host, pos, state, true) },
+        "wither_rose" => if b.living && host.rules.difficulty != 0 {
+            let withers = ActiveEffect { id: EFFECT_WITHER, amplifier: 0, ticks: 40 }
+            if b.mob is .Some(mi) {
+                if !mc_world.kind_is_proof(b.kind, DAMAGE_TYPE_WITHER) { add_mob_effect(mut slots, mut host, mi, withers) }
+            } else if b.player is .Some(si) {
+                if slots[si].conn.game_mode != 1 { apply_effect(mut slots, si, withers) }
+            }
+        },
+        "sweet_berry_bush" => if b.living && b.mob.is_some() && who != "fox" && who != "bee" && number_prop(state, "age") > 0 && (std.f64.abs(b.went_x) >= 0.003000000026077032 || std.f64.abs(b.went_z) >= 0.003000000026077032) {
+            block_hurts(mut slots, mut host, b, 1.0f32, DAMAGE_TYPE_SWEET_BERRY, "was poked to death by a sweet berry bush")
+        },
+        "campfire" | "soul_campfire" => if b.living && b.mob.is_some() && is_on(state, "lit") {
+            block_hurts(mut slots, mut host, b, if short_name(state) == "campfire" { 1.0f32 } else { 2.0f32 }, DAMAGE_TYPE_CAMPFIRE, "went up in flames")
+        },
+        _ => {},
+    }
+}
+
+/// Whether a block does anything to what stands in it; nearly none does, and this is asked of every cell a body is in.
+priv fn feels_bodies(state: u32) -> bool {
+    if mc_world.is_air_state(state) { return false }
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_PLATE || kind == ACTS_WEIGHTED || kind == ACTS_TRIPWIRE || kind == ACTS_BUTTON || kind == ACTS_DETECTOR || kind == ACTS_BIG_DRIPLEAF || kind == ACTS_FROGSPAWN { return true }
+    if mc_world.blocks_motion(state) && !short_name(state).ends_with("campfire") { return false }
+    match short_name(state) {
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" | "lily_pad" | "wither_rose" | "sweet_berry_bush" | "campfire" | "soul_campfire" => true,
+        _ => false,
+    }
+}
+
+/// Each block a body is in answers it.
+///
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+pub fn body_in_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing) {
+    let room: Box = room_of(b)
+    host.swap_dim(b.dim)
+    for x in floor_f64_i32(room.lo[0u64] + 1.0e-7)..(floor_f64_i32(room.hi[0u64] - 1.0e-7) + 1) {
+        for y in floor_f64_i32(room.lo[1u64] + 1.0e-7)..(floor_f64_i32(room.hi[1u64] - 1.0e-7) + 1) {
+            for z in floor_f64_i32(room.lo[2u64] + 1.0e-7)..(floor_f64_i32(room.hi[2u64] - 1.0e-7) + 1) {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state: u32 = get_block_or_air(host, pos)
+                if feels_bodies(state) { body_enters(mut slots, mut host, b, pos, state) }
+            }
+        }
+    }
+    host.swap_dim(b.dim)
+}
+
+/// Every body in the world is felt by the blocks it is in.
+///
+/// @derived net/minecraft/world/entity/Entity.tryCheckInsideBlocks
+pub fn step_bodies_in_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    note_people(slots, mut host)
+    for b in other_bodies(host) { body_in_blocks(mut slots, mut host, b) }
+    let mi: u64 = 0u64
+    while mi < host.mobs.len() {
+        if mob_body(host, mi) is .Some(b) {
+            let mv = host.mobs.mobs.view_of()
+            let body: Standing = b
+            body.went_x = mv.vx[mi]
+            body.went_z = mv.vz[mi]
+            body_in_blocks(mut slots, mut host, body)
+        }
+        mi += 1u64
+    }
+}

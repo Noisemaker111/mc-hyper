@@ -288,20 +288,13 @@ priv fn brittle_beside(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
 priv fn kind_ticks(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32) -> bool {
     if kind == ACTS_DETECTOR {
-        release_detector(mut host, pos, state)
+        if is_on(state, "powered") { feel_cart(mut host, pos, state) }
     } else if kind == ACTS_WEIGHTED {
-        if number_prop(state, "power") == 0 { return true }
-        let _ = put_state(mut host, pos, shape_with(state, "power", "0"), SET_CLIENTS)
-        update_neighbors_at(mut host, pos, state, NO_SIDE)
-        update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
-        if click_sounds(state) is .Some((_, off)) { block_sound(mut host, pos, off, 1.0f32, 1.0f32, 0) }
+        if number_prop(state, "power") > 0 { weigh_plate(mut host, pos, state) }
     } else if kind == ACTS_HOOK {
         stretch_wire(mut host, pos, state, false, true, .None)
     } else if kind == ACTS_TRIPWIRE {
-        if !is_on(state, "powered") { return true }
-        let slack: u32 = with_flag(state, "powered", false)
-        let _ = put_state(mut host, pos, slack, 3u32)
-        wake_hooks(mut host, pos, slack)
+        if is_on(state, "powered") { feel_tripwire(mut host, pos, state) }
     } else if kind == ACTS_TARGET {
         if number_prop(state, "power") != 0 { let _ = put_state(mut host, pos, shape_with(state, "power", "0"), 3u32) }
     } else if kind == ACTS_ROD {
@@ -409,20 +402,6 @@ priv fn settle_sculk(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
 priv fn wake_sculk(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     update_neighbors_at(mut host, pos, state, NO_SIDE)
     update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
-}
-
-/// A detector rail nothing stands on any more lets go.
-///
-/// @derived net/minecraft/world/level/block/DetectorRailBlock.checkPressed
-priv fn release_detector(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
-    if !supported_at(host, DIM_OVERWORLD, pos, state) { return }
-    if is_on(state, "powered") {
-        let _ = put_state(mut host, pos, with_flag(state, "powered", false), 3u32)
-        for end in rail_ends(pos, shape_prop(state, "shape")).view_of() { update_neighbor(mut host, end, get_block_or_air(host, end), pos) }
-        update_neighbors_at(mut host, pos, state, NO_SIDE)
-        update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
-    }
-    update_readers(mut host, pos, state)
 }
 
 // ---- tripwire ----
