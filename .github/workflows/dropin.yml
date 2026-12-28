@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       sessions:
-        description: 'JSON list of what each runner plays; a branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]; ["real"] is no replay: plain Java and the drop-in side by side on normal threads, 20 players and 1,300 creatures'
+        description: 'JSON list of what each runner plays; a branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]; ["real-crowd", "real-explore"] are no replays: plain Java and the drop-in side by side on normal threads, 20 players among 1,300 creatures, or six exploring new land'
         default: ''
       pairs:
         description: 'Instead of the score, time each session against plain Java beside it, two pairs a runner: [1]. More runners have not changed which side won'
@@ -104,10 +104,12 @@ jobs:
           key: ${{ needs.build.outputs.pack }}
           fail-on-cache-miss: true
       - name: Replay
+        env:
+          NAME: ${{ matrix.session }}
         run: |
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ matrix.session }}" = real ]; then # the only one on the game's own threads and the real clock: its figures are what a server feels
-            bun tools/bench.ts ab --no-wait --target "pack:$HOME/.mmt/packs/atm10-8.7/server" --scenario crowd --heap 4000 --repeat 2 --b-agent build/mc-hyper.jar 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; exit
+          if [[ "${{ matrix.session }}" == real-* ]]; then # on the game's own threads and the real clock: its figures are what a server feels
+            bun tools/bench.ts ab --no-wait --target "pack:$HOME/.mmt/packs/atm10-8.7/server" --scenario "${NAME#real-}" --heap 4000 --repeat 2 --b-agent build/mc-hyper.jar 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; exit
           fi
           bun agent/${{ inputs.pairs && 'speed.ts run' || 'session.ts score' }} ${{ matrix.session }} ${{ inputs.pairs && '2' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
@@ -128,7 +130,7 @@ jobs:
             ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/manifest.json
   sum: # one score, or one table, from what the runners kept
     needs: [build, run]
-    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.build.outputs.matrix)[1] }} # one runner has said it all
+    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.build.outputs.matrix)[1] && !startsWith(fromJSON(needs.build.outputs.matrix)[0].session, 'real-') }} # one runner has said it all, and a real server's figures are no score
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:

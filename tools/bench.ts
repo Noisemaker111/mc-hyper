@@ -81,7 +81,7 @@ const startServer = (id: string, t: Target, prep: Prepared, dir: string, extraJv
 interface SwarmOpts { channelsFile?: string; adhocChannels?: string[]; packDir?: string }
 
 function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: string, count: number, speed?: number, o: SwarmOpts = {}) {
-  const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii, steps: s.steps };
+  const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii, steps: s.steps, away: s.away };
   const planFile = out.replace(/\.jsonl$/, ".plan.json");
   writeFileSync(planFile, JSON.stringify(plan));
   // Loader handshake and (NeoForge) channel negotiation, reusing the learned set when one is cached for this pack.
