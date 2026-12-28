@@ -371,7 +371,6 @@ pub fn Vm.mixin_hooks(vm: Vm, obj: u32, method: str, descriptor: str) -> Vec<str
     while cur is .Some(cid) {
         if vm.classes.view_of()[cid.to_u64()].method_map.lookup(key) is .Some(at) {
             let code = vm.classes.view_of()[cid.to_u64()].methods.view_of()[at].bytecode.view_of()
-            out.push("?${vm.classes.view_of()[cid.to_u64()].name}.$key:${code.len()}")
             let pc: u64 = 0u64
             while pc < code.len() {
                 let n = jit_insn_len(code, pc)
@@ -380,9 +379,8 @@ pub fn Vm.mixin_hooks(vm: Vm, obj: u32, method: str, descriptor: str) -> Vec<str
                 if code[pc] == 0xb6u8 || code[pc] == 0xb7u8 {
                     let index = read_be_u16(code, pc + 1u64)
                     if vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[index] is .MemberRef { name, descriptor: takes, .. } {
-                        if name.starts_with("handler$") && takes == "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V" {
-                            if !out.contains(name) { out.push(name.clone()) }
-                        } else if name.contains("$$") { out.push("?$name$takes") }
+                        // Sponge Mixin names an injected handler `handler$…`, Blood's own weaver `blood_mixin$h…`.
+                        if (name.starts_with("handler$") || name.starts_with("blood_mixin$$h")) && takes == "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V" && !out.contains(name) { out.push(name.clone()) }
                     }
                 }
                 pc += n
