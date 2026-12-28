@@ -1,0 +1,211 @@
+/// Roll a source once, then distribute the result to the selected destinations.
+/// @derived net/minecraft/server/commands/LootCommand
+namespace mc_proto
+
+/// @derived net/minecraft/server/commands/LootCommand.getSourceHandItem
+fn command_hand(asker: Asker, off: bool, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<ItemStack> {
+    if asker.who is .Some(who) { return .Some(if off { slots[who].conn.offhand } else { held_stack(slots[who].conn) }) }
+    if asker.entity is .Some(p) && p.among is .Mobs && host.mobs.find_index_by_id(p.id) is .Some(mi) {
+        let gear = mob_gear_in(mob_tags(host, mi), if off { 1u64 } else { 0u64 })
+        return .Some(read_slot(gear, mut host.books))
+    }
+    .None
+}
+
+/// @derived net/minecraft/server/commands/LootCommand.dropKillLoot
+/// @derived net/minecraft/server/commands/LootCommand.dropFishingLoot
+/// @derived net/minecraft/server/commands/LootCommand.dropBlockLoot
+priv fn loot_source(asker: Asker, t: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(Vec<ItemStack>, str), str> {
+    let table: str = ""
+    let tool = ItemStack.empty()
+    let mining = t[0] == "mine"
+    if mining || t[0] == "fish" {
+        let first = if mining { 1u64 } else { 2u64 }
+        if t.len() < first + 3u64 || t.len() > first + 4u64 { return .Err(unfinished_command(joined(t, 0u64))) }
+        let .Some(pos) = block_argument(t[first..t.len()], asker) else { return .Err(refused("argument.pos.invalid", [])) }
+        if t.len() == first + 4u64 {
+            let name = t[first + 3u64]
+            if name == "mainhand" || name == "offhand" {
+                let .Some(hand) = command_hand(asker, name == "offhand", slots, mut host) else { return .Err(refused("commands.drop.no_held_items", ["Server"])) }
+                tool = hand
+            } else {
+                tool = match named_stack(t[first + 3u64..t.len()], mut host) { .Ok(st) => st, .Err(why) => return .Err(why) }
+            }
+        }
+        if mining {
+            let state = host.get_block_in_dim(asker.dim, pos) catch { _ => return .Err(refused("argument.pos.unloaded", [])) }
+            let around = over_and_under(host, asker.dim, pos)
+            let id = block_loot_table(host, state)
+            return .Ok((block_loot(mut host, state, around, tool, 0.0f32, false), id))
+        }
+    } else if t.len() != 2u64 { return .Err(unfinished_command(joined(t, 0u64))) }
+    let ctx = LootContext { rng: world_random(mut host.mech), tool }
+    if t[0] == "kill" {
+        let found = match entities_named(slots, t[1], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
+        if found.len() != 1u64 { return .Err(refused("argument.entity.toomany", [])) }
+        let p = found[0]
+        if !(p.among is .Players || p.among is .Mobs) { return .Err(refused("commands.drop.no_loot_table", [p.name.clone()])) }
+        ctx.source = DAMAGE_TYPE_MAGIC
+        ctx.by_player = asker.who.is_some()
+        ctx.attacker = if asker.entity is .Some(e) { plain_name(e.kind) } else if ctx.by_player { "player" } else { "" }
+        ctx.direct = !ctx.attacker.is_empty()
+        ctx.weapon = command_hand(asker, false, slots, mut host) ?? ItemStack.empty()
+        if p.among is .Mobs && host.mobs.find_index_by_id(p.id) is .Some(mi) {
+            mob_drop_context(host, mi, mut ctx)
+            if kept_tag(host, p.id, "DeathLootTable") is .Some(.String { v }) { table = full_id(v) }
+        }
+        if table.is_empty() { table = mob_drop_table(host, plain_name(p.kind), ctx) }
+    } else { table = full_id(t[1]) }
+    let stacks = host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+    .Ok((move stacks, if t[0] == "kill" { table } else { "" }))
+}
+
+/// @derived net/minecraft/server/commands/LootCommand.distributeToContainer
+priv fn insert_loot(mut host: WorldHost, at: u64, stack: ItemStack) -> bool {
+    let left = stack
+    let kind = host.block_entities.entries[at].kind
+    for n in 0u64..host.block_entities.entries[at].slots.len() {
+        if left.is_empty() { break }
+        if !container_takes(host, at, n, left) { continue }
+        let old = host.block_entities.entries[at].slots[n]
+        if !old.is_empty() && !same_item(old, left) { continue }
+        let space = std.num.min(left.limit(), container_limit(kind)) - old.count
+        if space <= 0 { continue }
+        let add = std.num.min(left.count, space)
+        let next = left
+        next.count = old.count + add
+        host.block_entities.entries[at].slots[n] = next
+        left.count -= add
+        if kind == .Bookshelf { shelf_changed(mut host, at, n) }
+    }
+    left.count < stack.count
+}
+
+/// @derived net/minecraft/server/commands/LootCommand.blockReplace
+/// @derived net/minecraft/server/commands/LootCommand.blockDistribute
+priv fn loot_container(mut host: WorldHost, at: u64, start: Option<u64>, count: u64, stacks: [ItemStack], mut done: Vec<ItemStack>) -> Option<str> {
+    let size = host.block_entities.entries[at].slots.len()
+    if start is .Some(first) {
+        if first >= size { return .Some(refused("commands.item.target.no_such_slot", ["$first"])) }
+        for i in 0u64..count {
+            let n = first + i
+            // A range can run past the end after changing the preceding slots.
+            if n >= size {
+                host.command_value = .None
+                return .Some(refused("command.failed", []))
+            }
+            let st = if i < stacks.len() { stacks[i] } else { ItemStack.empty() }
+            if !st.is_empty() && !container_takes(host, at, n, st) { continue }
+            host.block_entities.entries[at].slots[n] = st
+            if host.block_entities.entries[at].kind == .Bookshelf { shelf_changed(mut host, at, n) }
+            done.push(st)
+        }
+    } else {
+        for st in stacks { if insert_loot(mut host, at, st) { done.push(st) } }
+    }
+    .None
+}
+
+/// @derived net/minecraft/server/commands/LootCommand.callback
+priv fn loot_reply(done: [ItemStack], table: str, books: BookStore) -> str {
+    let key: str = if done.len() == 1u64 { "commands.drop.success.single" } else { "commands.drop.success.multiple" }
+    let words: Vec<str> = []
+    if done.len() == 1u64 {
+        words.push("${done[0].count}")
+        words.push(books.stack_words(done[0]))
+    } else { words.push("${done.len()}") }
+    if !table.is_empty() { key.push("_with_table"); words.push(table.clone()) }
+    worded(key, words.view_of())
+}
+
+/// @derived net/minecraft/server/commands/LootCommand.addTargets
+fn loot_command(asker: Asker, line: str, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let n = t.len()
+    if n < 5u64 { return unfinished_command(line) }
+    let source: u64 = 5u64
+    let start: Option<u64> = .None
+    let amount: Option<u64> = .None
+    if t[1] == "replace" {
+        if t[2] != "block" && t[2] != "entity" { return unknown_command(line) }
+        let at = if t[2] == "block" { 6u64 } else { 4u64 }
+        if n <= at + 1u64 { return unfinished_command(line) }
+        start = command_slot(t[at])
+        source = at + 1u64
+        if start.is_none() { return argument_failure(joined(t[0u64..source], 0u64), " ${joined(t, source)}", "slot.unknown", [t[at].clone()]) }
+        amount = try std.num.parse_u64(t[source])
+        if amount.is_some() { source += 1u64 }
+    } else if t[1] == "give" {
+        if selects_nonplayers(t[2]) { return argument_failure("", line, "argument.player.entities", []) }
+        source = 3u64
+    } else if t[1] != "insert" && t[1] != "spawn" { return unknown_command(line) }
+    if n < source + 2u64 { return unfinished_command(line) }
+    if t[source] == "fish" || t[source] == "loot" {
+        let name = full_id(t[source + 1u64])
+        if !host.loot.files.contains(table_file(name)) {
+            let end = source + 2u64
+            let rest = if end == n { "" } else { " ${joined(t, end)}" }
+            return argument_failure(joined(t[0u64..end], 0u64), rest, "argument.resource_or_id.failed_to_parse", ["Failed to get element ResourceKey[minecraft:loot_table / $name]"])
+        }
+    } else if t[source] != "mine" && t[source] != "kill" { return unknown_command(line) }
+    host.command_value = .Some(0)
+    let (stacks, table) = match loot_source(asker, t[source..n], slots, mut host) { .Ok(pair) => pair, .Err(why) => return why }
+    let count = amount ?? stacks.len()
+    let done: Vec<ItemStack> = []
+    if t[1] == "give" {
+        let targets = match players_picked(slots, t[2], asker, host) { .Ok(f) => f, .Err(why) => return why }
+        for who in targets.view_of() {
+            for st in stacks.view_of() {
+                let (added, _) = hotbar_add_stack(mut slots[who].conn.hotbar, st)
+                if added > 0 { done.push(st); slots[who].conn.window_owed = true }
+            }
+        }
+    } else if t[1] == "spawn" {
+        let .Some((x,y,z)) = place_argument(t[2u64..5u64], asker) else { return refused("argument.pos.invalid", []) }
+        for st in stacks.view_of() {
+            let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y, z)
+            host.entities_dirty = true
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(asker.dim), mut host.mob_pkt_scratch, host.books)
+            done.push(st)
+        }
+    } else if t[1] == "replace" && t[2] == "entity" {
+        let targets = match entities_named(slots, t[3], asker, host) { .Ok(f) => f, .Err(why) => return why }
+        let first = start ?? 0u64
+        for p in targets.view_of() {
+            // No entity has a command slot past the last horse storage slot.
+            for i in 0u64..std.num.min(count, 515u64 - first) {
+                let st = if i < stacks.len() { stacks[i] } else { ItemStack.empty() }
+                if write_entity_slot(p, first + i, st, mut slots, mut host) == .Some(true) { done.push(st) }
+            }
+        }
+    } else {
+        let offset = if t[1] == "insert" { 2u64 } else { 3u64 }
+        let .Some(pos) = block_argument(t[offset..source], asker) else { return refused("argument.pos.invalid", []) }
+        let state = host.get_block_in_dim(asker.dim, pos) catch { _ => return refused("argument.pos.unloaded", []) }
+        let bad = refused("commands.item.target.not_a_container", ["${pos.x}", "${pos.y}", "${pos.z}"])
+        let .Some(kind) = block_entity_kind_for_state(state) else { return bad }
+        if !kind.holds_stacks() { return bad }
+        host.swap_dim(asker.dim)
+        let at = host.block_entities.ensure_at(pos, kind)
+        let failure = loot_container(mut host, at, start, count, stacks.view_of(), mut done)
+        if !done.is_empty() { host.block_entities.entries[at].dirty_save = true }
+        host.swap_dim(asker.dim)
+        if !done.is_empty() { refresh_container(mut slots, asker.dim, pos) }
+        if failure is .Some(why) { return why }
+    }
+    host.command_value = .Some(done.len().to_i32())
+    loot_reply(done.view_of(), table, host.books)
+}
+
+test "loot fills stacks in slot order and explicit replacement clears the rest of the range" {
+    let host = WorldHost.generate(0, 42u64)
+    let at = host.block_entities.ensure_at(mc_world.BlockPos { x: 8, y: 100, z: 8 }, .Chest)
+    host.block_entities.entries[at].slots[0] = stack_named("stone", 63)
+    let done: Vec<ItemStack> = []
+    assert loot_container(mut host, at, .None, 1u64, [stack_named("stone", 4)], mut done) is .None
+    assert done.len() == 1u64 && host.block_entities.entries[at].slots[0].count == 64
+    assert host.block_entities.entries[at].slots[1].count == 3
+    done.clear()
+    assert loot_container(mut host, at, command_slot("container.0"), 2u64, [stack_named("apple", 1)], mut done) is .None
+    assert done.len() == 2u64 && host.block_entities.entries[at].slots[1].is_empty()
+    host.release()
+}
