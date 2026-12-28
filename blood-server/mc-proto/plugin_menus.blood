@@ -386,7 +386,8 @@ priv fn plugin_move_items(mut host: WorldHost, mut slots: Vec<SessionSlot>, acto
     let creative: bool = slots[actor_idx].conn.game_mode == 1
     // A drag's end is tried on a copy of the slots it gathered, so a refused one leaves no trace.
     let over = slots[actor_idx].conn.menu.drag.clone()
-    storage_click(size, mut cells, mut cursor, mut over, pkt, creative)
+    let n = cells.len()
+    let thrown = menu_transaction(0, size, n, mut cells, mut cursor, mut over, pkt, creative, host.books.recipes)
     slots[actor_idx].conn.menu.drag = move over
     let changed: Vec<u64> = []
     for i in 0u64..cells.len() {
@@ -410,6 +411,10 @@ priv fn plugin_move_items(mut host: WorldHost, mut slots: Vec<SessionSlot>, acto
     }
     // The window keeps the plugin's own bytes for every slot that did not change.
     let window: bool = changed.len() > 0u64 && changed[0u64] < size
+    if !thrown.is_empty() {
+        let hs = slots[actor_idx].conn.held_slot.to_u64()
+        throw_item(mut slots, actor_idx, thrown, hs, mut host)
+    }
     if !window { return true }
     let out = std.bytes.Bytes.with_capacity(data.len() + 64u64)
     let moved_ends: Vec<u64> = []

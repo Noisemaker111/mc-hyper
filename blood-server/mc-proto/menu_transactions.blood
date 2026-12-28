@@ -1,0 +1,51 @@
+/// The server keeps ownership of component data and the active world's recipes.
+namespace mc_proto
+
+impl mc_rules.MenuStack for ItemStack {
+    fn units(st: ItemStack) -> i32 { if st.is_empty() { 0 } else { st.count } }
+    fn capacity(st: ItemStack) -> i32 { st.limit() }
+    fn number(st: ItemStack) -> i32 { st.item_id }
+    fn amount(st: ItemStack, count: i32) -> ItemStack {
+        if count <= 0 { return ItemStack.empty() }
+        ItemStack { item_id: st.item_id, count, data: st.data }
+    }
+    fn combines(st: ItemStack, other: ItemStack) -> bool { same_item(st, other) }
+}
+
+/// The stock slot predicates use the registry. Ask the active recipe book where a pack can change one.
+/// @derived net/minecraft/world/inventory/AbstractFurnaceMenu.quickMoveStack
+priv fn menu_inputs(kind: i32, st: ItemStack, shift: bool, book: RecipeBook) -> Option<u64> {
+    let id = st.item_id
+    if st.is_empty() { return .None }
+    if kind == mc_rules.GRINDSTONE_MENU && st.data.enchants[0] != 0u32 { return .Some(3u64 | (3u64 << 10u64)) }
+    if kind == 21 {
+        let bits = 0u64
+        for i in 0u64..3u64 {
+            if book.smith_takes(i, id) { bits |= 1u64 << i }
+        }
+        return .Some(bits | (bits << 10u64))
+    }
+    if !shift { return .None }
+    if kind == 24 { return .Some(if book.cuts_of(id).is_empty() { 0u64 } else { 1u64 << 10u64 }) }
+    if kind == WINDOW_TYPE_FURNACE || kind == WINDOW_TYPE_BLAST_FURNACE || kind == WINDOW_TYPE_SMOKER {
+        let how = if kind == WINDOW_TYPE_FURNACE { COOK_SMELTING } else if kind == WINDOW_TYPE_BLAST_FURNACE { COOK_BLASTING } else { COOK_SMOKING }
+        let bits = if book.cooked(id, how).is_some() { 1u64 } else if fuel_ticks(id) > 0i16 { 2u64 } else { 0u64 }
+        return .Some(bits << 10u64)
+    }
+    .None
+}
+
+/// The returned stack must be spawned once, after the changes are committed.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.clicked
+pub fn menu_transaction(kind: i32, first: u64, size: u64, mut cells: Vec<ItemStack>, mut cursor: ItemStack, mut over: Vec<u64>, pkt: ClickContainerPacket, creative: bool, book: RecipeBook) -> ItemStack {
+    let c = mc_rules.MenuClick { slot: pkt.slot.to_i32(), button: pkt.button.to_i32(), mode: pkt.mode, creative }
+    let source = if c.mode == 2 && c.button >= 0 && c.button <= 8 {
+        first + 27u64 + c.button.to_u64()
+    } else if c.mode == 1 && c.slot >= 0 {
+        c.slot.to_u64()
+    } else { cells.len() }
+    let moving = if source < cells.len() { cells[source] } else { cursor }
+    let inputs = menu_inputs(kind, moving, c.mode == 1, book)
+    let layout = mc_rules.MenuLayout { kind, first, slots: size, inputs }
+    mc_rules.transact(layout, mut cells, mut cursor, mut over, c)
+}

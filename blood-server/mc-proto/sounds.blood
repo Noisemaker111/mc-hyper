@@ -183,7 +183,7 @@ pub fn step_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             // In 1.8 and from 1.14 to 1.16 a chest's thud came when its falling lid passed halfway.
             host.lids[i].shuts_at = 0i64
             if lid.voice && lid.viewers == 0 && thuds_late(host.begun_in, lid.block) { host.lids[i].shuts_at = host.world_age + LID_FALL_TICKS }
-            else if lid.voice { lid_sound(mut slots, host, lid, was.viewers == 0) }
+            else if lid.voice { lid_sound(mut slots, mut host, lid, was.viewers == 0) }
         }
         wake_trapped(mut host, lid)
     }
@@ -236,7 +236,7 @@ pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         lid.swings = false
         if lid.shuts_at != 0i64 && lid.shuts_at <= host.world_age {
             // A chest broken while its lid fell is not heard.
-            if block_menu(block_at(host, lid.dim, lid.pos)) != 0u8 { lid_sound(mut slots, host, lid, false) }
+            if block_menu(block_at(host, lid.dim, lid.pos)) != 0u8 { lid_sound(mut slots, mut host, lid, false) }
             lid.shuts_at = 0i64
         }
         if lid.viewers > 0 || lid.recheck || lid.shuts_at != 0i64 { kept.push(lid) }
@@ -255,13 +255,28 @@ priv fn open_barrel(mut host: WorldHost, lid: Lid) {
 }
 
 /// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.playSound
-priv fn lid_sound(mut slots: Vec<SessionSlot>, host: WorldHost, lid: Lid, opening: bool) {
-    let menu: u8 = block_menu(block_at(host, lid.dim, lid.pos))
+priv fn lid_sound(mut slots: Vec<SessionSlot>, mut host: WorldHost, lid: Lid, opening: bool) {
+    let state = block_at(host, lid.dim, lid.pos)
+    let menu = block_menu(state)
     // A broken chest has no lid left to hear.
     let .Some((_, open, close)) = lid_of(menu) else { return }
     let sound: i32 = if opening { open } else { close }
     let (x, y, z): (f64, f64, f64) = (lid.pos.x.to_f64() + 0.5, lid.pos.y.to_f64() + 0.5, lid.pos.z.to_f64() + 0.5)
-    play_sound(mut slots, lid.dim, sound, SOURCE_BLOCKS, x, y, z, 0.5f32, 0.95f32)
+    // The right half sounds at the join, even if a neighbour is missing. The left is silent.
+    if menu == BLOCK_MENU_CHEST || menu == BLOCK_MENU_TRAPPED_CHEST {
+        let half = mc_world.state_prop(state, "type") ?? "single"
+        if half == "left" { return }
+        if half == "right" {
+            let toward = counter_clockwise(side_of(mc_world.state_prop(state, "facing") ?? "north"))
+            let other = step(lid.pos, toward)
+            x += (other.x - lid.pos.x).to_f64() * 0.5
+            z += (other.z - lid.pos.z).to_f64() * 0.5
+        }
+    }
+    host.swap_dim(lid.dim)
+    let pitch = 0.9f32 + next_float(mut host.dice) * 0.1f32
+    host.swap_dim(lid.dim)
+    play_sound(mut slots, lid.dim, sound, SOURCE_BLOCKS, x, y, z, 0.5f32, pitch)
 }
 
 /// @derived net/minecraft/world/level/block/entity/TrappedChestBlockEntity.signalOpenCount

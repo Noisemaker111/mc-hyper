@@ -17,7 +17,9 @@ fn click_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
     let side: u64 = if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() }
     if slots[actor_idx].conn.game_mode != 3 {
         let held: ItemStack = held_stack(slots[actor_idx].conn)
-        if give_to_block(mut slots, actor_idx, pos, side, cursor, state, mut host) is .Some(stops) {
+        let response = give_to_block(mut slots, actor_idx, pos, side, cursor, state, mut host)
+        if response == .Consume || response == .SkipDefault {
+            let stops = response == .Consume
             if stops {
                 acknowledge(mut slots[actor_idx].conn, sequence)
                 if spends_item(state) { used(mut slots[actor_idx].conn, held) }
@@ -122,31 +124,34 @@ priv fn pop_from_face(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, face
 
 // ---- the block takes the item ----
 
-/// What the block does with the item held out to it. `.None` when it has no use for it, `.Some(false)` when only the item's own
-/// use is left, `.Some(true)` when the click is done.
-///
+/// A block with no item-specific handler and one declining this stack both defer to the
+/// ordinary block click in play. Keep them distinct for callers checking which handler ran.
+/// @derived net/minecraft/world/ItemInteractionResult
+@derive(Copy, Eq)
+pub enum BlockItemAction { NoRule, Pass, SkipDefault, Consume }
+
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.useItemOn
-priv fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), state: u32, mut host: WorldHost) -> Option<bool> {
-    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return .None }
+pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), state: u32, mut host: WorldHost) -> BlockItemAction {
+    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return .NoRule }
     let held: ItemStack = held_stack(slots[actor_idx].conn)
     let item: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
     let dim: u8 = slots[actor_idx].conn.dimension
     let name: str = short_name(state)
-    if name.ends_with("cauldron") { return if use_cauldron(mut slots, actor_idx, pos, state, name, held, item, mut host) { .Some(true) } else { .None } }
+    if name.ends_with("cauldron") { return if use_cauldron(mut slots, actor_idx, pos, state, name, held, item, mut host) { .Consume } else { .Pass } }
     if name.ends_with("candle_cake") {
-        if item == "flint_and_steel" || item == "fire_charge" { return .Some(false) }
-        if cursor.1 <= 0.5f32 || item != "" || !is_on(state, "lit") { return .None }
+        if item == "flint_and_steel" || item == "fire_charge" { return .SkipDefault }
+        if cursor.1 <= 0.5f32 || item != "" || !is_on(state, "lit") { return .Pass }
         snuff(mut host, dim, pos, state)
-        return .Some(true)
+        return .Consume
     }
     if name == "candle" || name.ends_with("_candle") {
-        if item != "" || slots[actor_idx].conn.game_mode == 2 || !is_on(state, "lit") { return .None }
+        if item != "" || slots[actor_idx].conn.game_mode == 2 || !is_on(state, "lit") { return .Pass }
         snuff(mut host, dim, pos, state)
-        return .Some(true)
+        return .Consume
     }
     match name {
         "beehive" | "bee_nest" => {
-            if number_prop(state, "honey_level") < 5 || item != "shears" && item != "glass_bottle" { return .None }
+            if number_prop(state, "honey_level") < 5 || item != "shears" && item != "glass_bottle" { return .Pass }
             host.swap_dim(dim)
             if item == "shears" { pop_named(mut host, pos, "honeycomb", 3) }
             block_sound(mut host, pos, sound_id(if item == "shears" { "block.beehive.shear" } else { "item.bottle.fill" }), 1.0f32, 1.0f32, slots[actor_idx].conn.entity_id)
@@ -160,19 +165,19 @@ priv fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world
                     sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
                 } else { hand_over(mut slots[actor_idx].conn, stack_named("honey_bottle", 1), host) }
             }
-            .Some(true)
+            .Consume
         },
         "cake" => {
-            if number_prop(state, "bites") != 0 || item != "candle" && !item.ends_with("_candle") { return .None }
+            if number_prop(state, "bites") != 0 || item != "candle" && !item.ends_with("_candle") { return .Pass }
             spend_held(mut slots[actor_idx].conn, host.books)
             sound_in(mut host, dim, pos, "block.cake.add_candle", 1.0f32, 0)
             change_in(mut host, dim, pos, block_named("${item}_cake"), 3u32)
-            .Some(true)
+            .Consume
         },
         "composter" => {
             let level: i32 = number_prop(state, "level")
-            let .Some(odds) = compost_odds(held) else { return .None }
-            if level >= 8 { return .None }
+            let .Some(odds) = compost_odds(held) else { return .Pass }
+            if level >= 8 { return .Pass }
             if level < 7 {
                 let rises: bool = level == 0 && odds > 0.0f32 || next_double(mut host.dice) < odds.to_f64()
                 if rises { change_in(mut host, dim, pos, shape_with(state, "level", "${level + 1}"), 3u32) }
@@ -181,11 +186,11 @@ priv fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world
                 host.swap_dim(dim)
                 spend_held(mut slots[actor_idx].conn, host.books)
             }
-            .Some(true)
+            .Consume
         },
-        "note_block" => if face == UP && (item.ends_with("_head") || item.ends_with("_skull")) { .Some(false) } else { .None },
+        "note_block" => if face == UP && (item.ends_with("_head") || item.ends_with("_skull")) { .SkipDefault } else { .Pass },
         "pumpkin" => {
-            if item != "shears" { return .None }
+            if item != "shears" { return .Pass }
             let front: u64 = if face < NORTH { opposite(mc_rules.facing_ahead(slots[actor_idx].conn.yaw)) } else { face }
             sound_in(mut host, dim, pos, "block.pumpkin.carve", 1.0f32, 0)
             change_in(mut host, dim, pos, shape_with(block_named("carved_pumpkin"), "facing", side_name(front)), SET_NOW)
@@ -198,40 +203,40 @@ priv fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world
             host.drops.items[last].vz = 0.05 * dz + next_double(mut host.dice) * 0.02
             host.swap_dim(dim)
             wear_click(mut slots[actor_idx].conn, host)
-            .Some(true)
+            .Consume
         },
         "redstone_ore" | "deepslate_redstone_ore" => {
             if !is_on(state, "lit") { change_in(mut host, dim, pos, with_flag(state, "lit", true), 3u32) }
-            .Some(!(!held.is_empty() && mc_rules.placing_row(held.item_id) is .Some(row) && block_would_land(slots[actor_idx].conn, pos, face, cursor, row, mut host)))
+            if !held.is_empty() && mc_rules.placing_row(held.item_id) is .Some(row) && block_would_land(slots[actor_idx].conn, pos, face, cursor, row, mut host) { .SkipDefault } else { .Consume }
         },
         "respawn_anchor" => {
             let charge: i32 = number_prop(state, "charges")
-            if charge >= 4 { return .None }
-            if item != "glowstone" { return if slots[actor_idx].conn.crossed.is_none() && !slots[actor_idx].conn.offhand.is_empty() && item_name_1211(slots[actor_idx].conn.offhand.item_id) == "glowstone" { .Some(false) } else { .None } }
+            if charge >= 4 { return .Pass }
+            if item != "glowstone" { return if slots[actor_idx].conn.crossed.is_none() && !slots[actor_idx].conn.offhand.is_empty() && item_name_1211(slots[actor_idx].conn.offhand.item_id) == "glowstone" { .SkipDefault } else { .Pass } }
             change_in(mut host, dim, pos, shape_with(state, "charges", "${charge + 1}"), 3u32)
             sound_in(mut host, dim, pos, "block.respawn_anchor.charge", 1.0f32, 0)
             spend_held(mut slots[actor_idx].conn, host.books)
-            .Some(true)
+            .Consume
         },
-        "sweet_berry_bush" => if number_prop(state, "age") != 3 && item == "bone_meal" { .Some(false) } else { .None },
+        "sweet_berry_bush" => if number_prop(state, "age") != 3 && item == "bone_meal" { .SkipDefault } else { .Pass },
         "tnt" => {
-            if item != "flint_and_steel" && item != "fire_charge" { return .None }
+            if item != "flint_and_steel" && item != "fire_charge" { return .Pass }
             host.swap_dim(dim)
             prime_tnt(mut host, pos)
             let _ = put_state(mut host, pos, mc_world.AIR_STATE, SET_NOW)
             host.swap_dim(dim)
             if item == "flint_and_steel" { wear_click(mut slots[actor_idx].conn, host) } else { spend_held(mut slots[actor_idx].conn, host.books) }
-            .Some(true)
+            .Consume
         },
         _ => {
-            if name != "flower_pot" && !name.starts_with("potted_") { return .None }
+            if name != "flower_pot" && !name.starts_with("potted_") { return .NoRule }
             let potted: str = potted_name(item)
-            if potted == "" { return .None }
+            if potted == "" { return .Pass }
             if name == "flower_pot" {
                 change_in(mut host, dim, pos, block_named(potted), 3u32)
                 spend_held(mut slots[actor_idx].conn, host.books)
             }
-            .Some(true)
+            .Consume
         },
     }
 }

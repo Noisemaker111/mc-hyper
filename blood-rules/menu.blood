@@ -1,0 +1,276 @@
+/// A container click, shared by the predicting client and the server. Each end owns its stacks,
+/// including mod components, and its recipe data. Only the counts change when stacks split.
+namespace mc_rules
+
+/// Default for a stock item. A stack's own max_stack_size component takes priority.
+/// @derived net/minecraft/world/item/Item.getDefaultMaxStackSize
+pub fn stack_limit(item: i32) -> i32 {
+    let lo = 0u64
+    let hi = STACK_ITEM.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let id = STACK_ITEM[mid].to_i32()
+        if item == id { return STACK_MAX[mid].to_i32() }
+        if item < id { hi = mid } else { lo = mid + 1u64 }
+    }
+    64
+}
+
+pub trait MenuStack {
+    fn units(st: Self) -> i32
+    fn capacity(st: Self) -> i32
+    fn amount(st: Self, count: i32) -> Self
+    fn combines(st: Self, other: Self) -> bool
+    fn number(st: Self) -> i32
+}
+
+@derive(Copy)
+pub struct MenuClick {
+    pub slot: i32
+    pub button: i32
+    pub mode: i32
+    pub creative: bool = false
+}
+
+/// `first` starts the player's three main rows. Hotbar slots follow them. A lectern instead
+/// has its one slot, then nine private hotbar slots for number keys.
+@derive(Copy)
+pub struct MenuLayout {
+    pub kind: i32
+    pub first: u64
+    pub slots: u64
+    /// Optional overrides for the input slots, e.g. recipes from a data pack.
+    pub inputs: Option<u64> = .None
+}
+
+/// Protocol 767 menu type ids.
+/// @derived net/minecraft/world/inventory/MenuType
+pub const CRAFTER_MENU: i32 = 7
+pub const BEACON_MENU: i32 = 9
+pub const BREWING_MENU: i32 = 11
+pub const CRAFTING_MENU: i32 = 12
+pub const GRINDSTONE_MENU: i32 = 15
+pub const HOPPER_MENU: i32 = 16
+pub const LECTERN_MENU: i32 = 17
+pub const MERCHANT_MENU: i32 = 19
+pub const SHULKER_MENU: i32 = 20
+pub const PLAYER_MENU: i32 = -1
+
+/// Item-independent and item-dependent slot rules, compressed into runs by MenuSlots.java.
+pub fn menu_rules(kind: i32, item: i32) -> u64 {
+    if kind < 0 || kind >= 25 || item < 0 { return 0u64 }
+    let row = kind.to_u64()
+    let lo = SLOT_ROWS[row]
+    let hi = SLOT_ROWS[row + 1u64]
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if SLOT_START[mid] <= item.to_u64() { lo = mid } else { hi = mid }
+    }
+    SLOT_RULES[lo]
+}
+
+priv fn menu_storage(kind: i32) -> bool {
+    kind >= 0 && kind <= CRAFTER_MENU || kind == HOPPER_MENU || kind == SHULKER_MENU
+}
+
+/// @derived net/minecraft/world/inventory/Slot.getMaxStackSize
+priv fn room_for<S: Copy + MenuStack>(m: MenuLayout, at: u64, st: S, shift: bool) -> i32 {
+    if at >= m.slots || m.kind == CRAFTER_MENU && at == m.first + 36u64 { return 0 }
+    if at >= m.first { return st.capacity() }
+    if m.kind == PLAYER_MENU && m.inputs.is_none() { return if at > 0u64 && at <= 4u64 && !shift { st.capacity() } else { 0 } }
+    let word = if m.inputs is .Some(bits) { bits } else { menu_rules(m.kind, st.number()) }
+    // The last 17 slots of a shulker box have the same rule as the first.
+    let bit = if at >= 10u64 { 0u64 } else { at }
+    if (word >> (bit + (if shift { 10u64 } else { 0u64 }))) & 1u64 == 0u64 { return 0 }
+    if m.kind == BEACON_MENU && shift && st.units() != 1 { return 0 }
+    if (word >> (bit + 20u64)) & 1u64 != 0u64 { 1 } else { st.capacity() }
+}
+
+/// Like stacks fill before the first vacant slot. A reverse search starts at the last hotbar slot.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.moveItemStackTo
+pub fn move_stack<S: Copy + MenuStack>(m: MenuLayout, mut cells: Vec<S>, at: u64, start: u64, end: u64, reverse: bool) -> bool {
+    if end > m.slots || end > cells.len() || start >= end || at >= cells.len() { return false }
+    let held = cells[at].amount(cells[at].units())
+    let left = held.units()
+    for pass in 0u64..2u64 {
+        for offset in 0u64..(end - start) {
+            if left <= 0 { break }
+            let to = if reverse { end - 1u64 - offset } else { start + offset }
+            if m.kind == BREWING_MENU && end == m.first && to >= 3u64 { to = 7u64 - to }
+            if to == at { continue }
+            let there = cells[to].amount(cells[to].units())
+            let vacant = there.units() == 0
+            if vacant != (pass == 1u64) || !vacant && !held.combines(there) { continue }
+            let n = std.num.min(left, room_for(m, to, held, true) - there.units())
+            if n <= 0 { continue }
+            cells[to] = held.amount(there.units() + n)
+            left -= n
+            if vacant { break }
+        }
+    }
+    if left == held.units() { return false }
+    cells[at] = held.amount(left)
+    true
+}
+
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.quickMoveStack
+priv fn quick_move<S: Copy + MenuStack>(m: MenuLayout, mut cells: Vec<S>, at: u64) {
+    if m.kind == LECTERN_MENU || m.first + 36u64 > m.slots { return }
+    let hot = m.first + 27u64
+    let end = hot + 9u64
+    if at < m.first || at >= end {
+        let _ = move_stack(m, mut cells, at, m.first, end, true)
+        return
+    }
+    if move_stack(m, mut cells, at, 0u64, m.first, false) || menu_storage(m.kind) { return }
+    if m.kind == GRINDSTONE_MENU && (cells[0].units() == 0 || cells[1].units() == 0) { return }
+    let _ = move_stack(m, mut cells, at, if at < hot { hot } else { m.first }, if at < hot { end } else { hot }, false)
+}
+
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+priv fn pickup<S: Copy + MenuStack>(m: MenuLayout, mut cells: Vec<S>, mut cursor: S, at: u64, button: i32) {
+    if button < 0 || button > 1 { return }
+    let there = cells[at].amount(cells[at].units())
+    let have = there.units()
+    if cursor.units() == 0 {
+        let n = if button == 0 { have } else { (have + 1) / 2 }
+        cursor = there.amount(n)
+        cells[at] = there.amount(have - n)
+        return
+    }
+    let cap = room_for(m, at, cursor, false)
+    if cap == 0 {
+        if have > 0 && cursor.combines(there) && have + cursor.units() <= cursor.capacity() {
+            cursor = cursor.amount(cursor.units() + have)
+            cells[at] = there.amount(0)
+        }
+    } else if have == 0 || cursor.combines(there) {
+        let n = std.num.min(cap - have, if button == 0 { cursor.units() } else { 1 })
+        if n <= 0 { return }
+        cells[at] = cursor.amount(have + n)
+        cursor = cursor.amount(cursor.units() - n)
+    } else if cursor.units() <= cap {
+        cells[at] = cursor.amount(cursor.units())
+        cursor = move there
+    }
+}
+
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.canItemQuickReplace
+priv fn can_drag<S: Copy + MenuStack>(m: MenuLayout, cells: [S], cursor: S, at: u64) -> bool {
+    if at >= m.slots || room_for(m, at, cursor, false) <= 0 { return false }
+    cells[at].units() == 0 || cursor.combines(cells[at]) && cells[at].units() <= cursor.capacity()
+}
+
+/// The low two bits select start, add or end. The next two select even, one per slot or creative fill.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.getQuickCraftPlaceCount
+priv fn drag_stack<S: Copy + MenuStack>(m: MenuLayout, mut cells: Vec<S>, mut cursor: S, mut over: Vec<u64>, c: MenuClick) {
+    let stage = c.button & 3
+    let kind = (c.button >> 2) & 3
+    if cursor.units() == 0 || kind > 2 || kind == 2 && !c.creative || stage == 0 || stage == 3 {
+        over.clear()
+        return
+    }
+    if stage == 1 {
+        if c.slot < 0 { return }
+        let at = c.slot.to_u64()
+        if over.contains(at) || !can_drag(m, cells.view_of(), cursor, at) { return }
+        if kind == 2 || cursor.units().to_u64() > over.len() { over.push(at) }
+        return
+    }
+    if over.is_empty() { return }
+    if over.len() == 1u64 {
+        let at = over[0]
+        over.clear()
+        if at < m.slots { pickup(m, mut cells, mut cursor, at, kind) }
+        return
+    }
+    let left = cursor.units()
+    let share = if kind == 0 { left / over.len().to_u32().to_i32() } else if kind == 1 { 1 } else { cursor.capacity() }
+    for at in over.view_of() {
+        if !can_drag(m, cells.view_of(), cursor, at) { continue }
+        let have = cells[at].units()
+        let total = std.num.min(have + share, room_for(m, at, cursor, false))
+        if total <= have { continue }
+        cells[at] = cursor.amount(total)
+        left -= total - have
+    }
+    cursor = cursor.amount(std.num.max(left, 0))
+    over.clear()
+}
+
+/// Empty or partial stacks are scanned before full ones, in the direction of the click.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+priv fn gather<S: Copy + MenuStack>(m: MenuLayout, mut cells: Vec<S>, mut cursor: S, reverse: bool) {
+    // MerchantMenu.canTakeItemForPickAll excludes the entire window, including player slots.
+    if m.kind == MERCHANT_MENU { return }
+    for pass in 0u64..2u64 {
+        for offset in 0u64..m.slots {
+            if cursor.units() >= cursor.capacity() { return }
+            let i = if reverse { m.slots - 1u64 - offset } else { offset }
+            if m.kind == CRAFTER_MENU && i == m.first + 36u64 { continue }
+            if (m.kind == CRAFTING_MENU || m.kind == PLAYER_MENU) && i == 0u64 { continue }
+            // Never collect a computed offer without paying for it.
+            if i + 1u64 == m.first && (m.kind == 8 || m.kind == GRINDSTONE_MENU || m.kind == 18 || m.kind == 21 || m.kind == 23 || m.kind == 24) { continue }
+            let there = cells[i].amount(cells[i].units())
+            if there.units() == 0 || !cursor.combines(there) || pass == 0u64 && there.units() == there.capacity() { continue }
+            let n = std.num.min(cursor.capacity() - cursor.units(), there.units())
+            cursor = cursor.amount(cursor.units() + n)
+            cells[i] = there.amount(there.units() - n)
+        }
+    }
+}
+
+/// Apply one click. Return exactly the stack the world must receive, if anything was thrown.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+pub fn transact<S: Copy + MenuStack>(m: MenuLayout, mut cells: Vec<S>, mut cursor: S, mut over: Vec<u64>, c: MenuClick) -> S {
+    let empty = cursor.amount(0)
+    if m.slots > cells.len() || m.first > m.slots { return empty }
+    if c.mode == 5 {
+        drag_stack(m, mut cells, mut cursor, mut over, c)
+        return empty
+    }
+    over.clear()
+    if c.mode == 0 && c.slot == -999 && cursor.units() > 0 && (c.button == 0 || c.button == 1) {
+        let count = if c.button == 0 { cursor.units() } else { 1 }
+        let dropped = cursor.amount(count)
+        cursor = cursor.amount(cursor.units() - count)
+        return dropped
+    }
+    if c.slot < 0 || c.slot.to_u64() >= m.slots { return empty }
+    let at = c.slot.to_u64()
+    if m.kind == CRAFTER_MENU && at == m.first + 36u64 { return empty }
+    let there = cells[at].amount(cells[at].units())
+    if c.mode == 0 {
+        pickup(m, mut cells, mut cursor, at, c.button)
+    } else if c.mode == 1 && there.units() > 0 {
+        quick_move(m, mut cells, at)
+    } else if c.mode == 2 && c.button >= 0 && c.button <= 8 {
+        let hot = if m.kind == LECTERN_MENU { m.slots } else { m.first + 27u64 }
+        let other = hot + c.button.to_u64()
+        if other >= cells.len() || other == at { return empty }
+        let from = cells[other].amount(cells[other].units())
+        if from.units() == 0 {
+            cells[other] = move there
+            cells[at] = cursor.amount(0)
+        } else {
+            let cap = room_for(m, at, from, false)
+            if cap <= 0 { return empty }
+            if from.units() <= cap {
+                cells[other] = move there
+                cells[at] = move from
+            } else if there.units() == 0 {
+                cells[other] = from.amount(from.units() - cap)
+                cells[at] = from.amount(cap)
+            }
+        }
+    } else if c.mode == 3 && c.creative && cursor.units() == 0 && there.units() > 0 {
+        cursor = there.amount(there.capacity())
+    } else if c.mode == 4 && cursor.units() == 0 && there.units() > 0 && (c.button == 0 || c.button == 1) {
+        let count = if c.button == 0 { 1 } else { there.units() }
+        cells[at] = there.amount(there.units() - count)
+        return there.amount(count)
+    } else if c.mode == 6 && cursor.units() > 0 && there.units() == 0 {
+        gather(m, mut cells, mut cursor, c.button != 0)
+    }
+    empty
+}

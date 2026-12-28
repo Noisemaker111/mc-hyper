@@ -712,6 +712,11 @@ pub fn dispatch_client_actions(
                     0
                 }
                 let denied: i32 = if plugins_hear(host, PLUGIN_EVENT_INTERACT) { plugin_interact(mut host, mut slots, actor_idx, 1i32, clicked, face) } else { 0i32 }
+                if gm == 3 {
+                    if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(state) && open_provider(mut slots, actor_idx, clicked, state, sequence, mut host) { continue }
+                    acknowledge(mut slots[actor_idx].conn, sequence)
+                    continue
+                }
                 if (denied & PLUGIN_DENY_ITEM) != 0i32 {
                     if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && click_block(mut slots, actor_idx, clicked, face, cursor, ex_st, sequence, !offhand, mut host) { continue }
                     refuse_item_use(mut slots, actor_idx, clicked, face, sequence, host)
@@ -758,6 +763,16 @@ pub fn dispatch_client_actions(
             },
             ClientAction.ContainerClick { pkt } => {
                 settle_claims(mut slots[actor_idx].conn, pkt)
+                if slots[actor_idx].conn.game_mode == 3 {
+                    // A spectator can inspect contents but never move them. Discard the predicted changes.
+                    slots[actor_idx].conn.told.stale = true
+                    if slots[actor_idx].conn.open_container_kind == CONTAINER_LECTERN {
+                        send_lectern(mut slots[actor_idx].conn, mut host)
+                    } else {
+                        sync_inventory(mut slots[actor_idx].conn, host)
+                    }
+                    continue
+                }
                 if pkt.window_id == 0u8 {
                     inventory_click(mut slots, actor_idx, pkt, mut host)
                 } else if pkt.window_id == slots[actor_idx].conn.open_window_id {
@@ -767,7 +782,13 @@ pub fn dispatch_client_actions(
                     } else if ckind == CONTAINER_STORAGE || ckind == CONTAINER_FURNACE || ckind == CONTAINER_BREWING_STAND || ckind == CONTAINER_STATION {
                         menu_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_MERCHANT {
-                        handle_merchant_container_click(mut slots[actor_idx].conn, pkt, mut host)
+                        let dropped = handle_merchant_container_click(mut slots[actor_idx].conn, pkt, mut host)
+                        if !dropped.is_empty() {
+                            let hs = slots[actor_idx].conn.held_slot.to_u64()
+                            throw_item(mut slots, actor_idx, dropped, hs, mut host)
+                        }
+                    } else if ckind == CONTAINER_LECTERN {
+                        lectern_click(mut slots, actor_idx, pkt, mut host)
                     } else if ckind == CONTAINER_PLUGIN {
                         plugin_click(mut host, mut slots, actor_idx, pkt)
                     }
@@ -777,14 +798,16 @@ pub fn dispatch_client_actions(
                 if pkt.window_id != 0u8 && host.begun_in < OWN_WINDOW_ONLY_BEFORE { slots[actor_idx].conn.told.held_back = true }
             },
             ClientAction.ContainerButtonClick { window_id, button_id } => {
-                if window_id != slots[actor_idx].conn.open_window_id { continue }
+                if window_id != slots[actor_idx].conn.open_window_id || slots[actor_idx].conn.game_mode == 3 { continue }
                 if slots[actor_idx].conn.open_container_kind == CONTAINER_LECTERN {
                     lectern_button(mut slots, actor_idx, button_id, mut host)
                 } else {
                     menu_button(mut slots[actor_idx].conn, button_id, mut host)
                 }
             },
-            ClientAction.PlaceRecipe { window_id, name, all } => recipe_clicked(mut slots, actor_idx, window_id, name, all, mut host),
+            ClientAction.PlaceRecipe { window_id, name, all } => {
+                if slots[actor_idx].conn.game_mode != 3 { recipe_clicked(mut slots, actor_idx, window_id, name, all, mut host) }
+            },
             ClientAction.ContainerClose { window_id } => {
                 if window_id == slots[actor_idx].conn.open_window_id && slots[actor_idx].conn.open_container_kind == CONTAINER_PLUGIN {
                     plugin_window_closed(mut host, mut slots, actor_idx)
