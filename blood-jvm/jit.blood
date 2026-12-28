@@ -388,8 +388,11 @@ priv fn jit_frame(mut vm: Vm, number: u64, base_local: u64) -> JitFrame needs { 
 /// @derived JVMS §2.6 frames
 priv fn jit_enter_method(mut vm: Vm, cidx: u64, midx: u64, base_local: u64, again: bool) -> JitFrame needs { AotBridgeC } {
     let calls = vm.classes.view_of()[cidx].methods.view_of()[midx].calls
+    if calls < vm.state.jit_after && again {
+        calls += 1u32
+        vm.classes[cidx].methods[midx].calls = calls
+    }
     if calls < vm.state.jit_after {
-        if again { vm.classes[cidx].methods[midx].calls = calls + 1u32 }
         return JitFrame { handle: 0u32, method: 0u64, locals: 0u64, stack: 0u64 }
     }
     let number = jit_force(mut vm, cidx, midx)
