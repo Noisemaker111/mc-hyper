@@ -86,7 +86,8 @@ export function diff(left: string, right: string) {
   return grouped.size;
 }
 
-/** Stock 1.21.1 upgrades, loads and saves a copy of a world, with time stopped. */
+/** Stock 1.21.1 loads and saves a copy of a world, with time stopped. Not `--forceUpgrade`: that runs some fixers on
+ * entities twice (a donkey's chest moves two slots too far, an arrow loses its potion colour). */
 export async function stock(old: string, dir: string) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
@@ -94,7 +95,7 @@ export async function stock(old: string, dir: string) {
   rmSync(join(dir, "world/session.lock"), { force: true });
   const port = 29000 + Math.floor(Math.random() * 3000);
   properties(dir, "1.21.1", port);
-  const server = await boot("1.21.1", dir, ["--forceUpgrade"]);
+  const server = await boot("1.21.1", dir);
   await server.command("tick freeze");
   await server.command("forceload add -64 -64 80 80");
   const me = await join_("1.21.1", port, server);
