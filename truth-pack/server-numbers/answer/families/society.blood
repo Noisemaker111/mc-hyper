@@ -130,10 +130,30 @@ fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<Ses
     asked_say(seen, mut out)
 }
 
+priv fn society_trade(words: Vec<str>, name: str, books: BookStore, mut out: std.bytes.Bytes) {
+    let parts = name.split("~")
+    if parts.len() < 4u64 { out.push_byte(63u8); return }
+    let job: str = parts[0u64].clone()
+    let level: i32 = made_int(parts[1u64]).to_i32()
+    let index: i32 = made_int(parts[2u64]).to_i32()
+    let land: str = asked_word(words, "land")
+    let dice = JavaRandom.from_long(made_int(asked_word(words, "seed")))
+    let .Some(t) = roll_trade_listing(job, level, index, land, mut dice) else {
+        out.push_str("offer=none")
+        return
+    }
+    let a: str = asked_stack(t.cost_a, books.extras)
+    let b: str = if t.cost_b.is_empty() { "" } else { ",${asked_stack(t.cost_b, books.extras)}" }
+    let res: str = asked_stack(t.output, books.extras)
+    out.push_str("offer=$a$b>$res|uses:${t.max_uses}|xp:${t.xp}|dearer:${asked_number(t.price_multiplier.to_f64())}|pays-xp:true")
+}
+
 fn Asking.route_society(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
-    if !thing.starts_with("gossip/") && !thing.starts_with("villager/") { return false }
+    if !thing.starts_with("gossip/") && !thing.starts_with("villager/") && !thing.starts_with("trade/") { return false }
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
-    if thing.starts_with("gossip/") { society_gossip(words, thing[7u64..thing.len()].clone(), mut out) } else { a.answer_villager(mut host, mut slots, mut out, thing[9u64..thing.len()].clone(), words) }
+    if thing.starts_with("gossip/") { society_gossip(words, thing[7u64..thing.len()].clone(), mut out) }
+    else if thing.starts_with("trade/") { society_trade(words, thing[6u64..thing.len()].clone(), host.books, mut out) }
+    else { a.answer_villager(mut host, mut slots, mut out, thing[9u64..thing.len()].clone(), words) }
     true
 }
