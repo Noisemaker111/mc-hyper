@@ -133,13 +133,12 @@ pub fn step_digging(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { st
     }
 }
 
-/// Whether what is held may break blocks in `mode`: in creative the game's swords, trident, mace and debug
-/// stick do not.
+/// The debug stick never breaks blocks. Swords, the trident and the mace spare them in creative.
 ///
 /// @derived net/minecraft/world/item/Item.canAttackBlock
 pub fn may_attack_block(item_id: i32, mode: i32) -> bool {
     let name: str = item_name_1211(item_id)
-    mode != 1 || !(name.ends_with("_sword") || name == "trident" || name == "mace" || name == "debug_stick")
+    name != "debug_stick" && (mode != 1 || !(name.ends_with("_sword") || name == "trident" || name == "mace"))
 }
 
 /// Breaks the block, unless what is in a creative hand is a weapon or the player may only look.
@@ -148,9 +147,8 @@ pub fn may_attack_block(item_id: i32, mode: i32) -> bool {
 priv fn dig_out(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos, sequence: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let mode: i32 = slots[idx].conn.game_mode
     let held: ItemStack = held_stack(slots[idx].conn)
-    // The game's own items that may not break blocks in creative are its sword, trident, mace and debug stick; a mod's item says so itself.
     let state: u32 = host.get_block_in_dim(slots[idx].conn.dimension, pos) catch { _ => mc_world.AIR_STATE }
-    let refuses: bool = mode == 1 && (if host.pack.runs() && !held.is_empty() && host.books.pack.at(held.item_id).is_some() { !pack_may_break(mut slots, idx, pos, state, mut host) } else { !held.is_empty() && !may_attack_block(held.item_id, mode) })
+    let refuses: bool = if host.pack.runs() && !held.is_empty() && host.books.pack.at(held.item_id).is_some() { mode == 1 && !pack_may_break(mut slots, idx, pos, state, mut host) } else { !held.is_empty() && !may_attack_block(held.item_id, mode) }
     if mode > 1 || refuses {
         reject_block_change(mut slots, idx, pos, sequence, host)
         return

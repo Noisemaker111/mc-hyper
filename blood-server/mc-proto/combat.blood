@@ -426,7 +426,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
 }
 
 /// Handles eating held food (`UseItemC2S 0x39`), restoring hunger & saturation and syncing `SetHealthS2C`.
-pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books: BookStore) -> bool {
+pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books: BookStore, mut world: JavaRandom) -> bool {
     if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
         return false
     }
@@ -455,8 +455,8 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     slots[actor_idx].conn.food = next_food
     slots[actor_idx].conn.saturation = next_sat
 
-    let dice = JavaRandom { seed: slots[actor_idx].conn.lived.to_u64() ^ slots[actor_idx].conn.entity_id.to_u32().to_u64() }
-    for e in eat_effects(item_id, mut dice).view_of() { apply_effect(mut slots, actor_idx, e) }
+    let effects = eat_effects(item_id, mut slots[actor_idx].conn.personal)
+    for e in effects.view_of() { apply_effect(mut slots, actor_idx, e) }
 
     if slots[actor_idx].conn.game_mode == 0 {
         slots[actor_idx].conn.hotbar[hs].count -= 1
@@ -477,8 +477,13 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     send_packet(mut slots[actor_idx].conn, S2C_SET_HEALTH, hp_pkt.view_of())
     let (ex, ey, ez): (f64, f64, f64) = (slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z)
     let edim: u8 = slots[actor_idx].conn.dimension
-    play_sound(mut slots, edim, sound_id("entity.generic.eat"), SOURCE_NEUTRAL, ex, ey, ez, 0.5f32, 1.0f32)
-    play_sound(mut slots, edim, sound_id("entity.player.burp"), SOURCE_PLAYERS, ex, ey, ez, 0.5f32, 1.0f32)
+    // Player.eat plays the burp before LivingEntity.eat plays the item's own sound.
+    let burp: f32 = next_float(mut world) * 0.1f32 + 0.9f32
+    let high: f32 = next_float(mut world)
+    let pitch: f32 = 1.0f32 + (high - next_float(mut world)) * 0.4f32
+    let sound: str = if item_name_1211(item_id) == "honey_bottle" { "item.honey_bottle.drink" } else { "entity.generic.eat" }
+    play_sound(mut slots, edim, sound_id("entity.player.burp"), SOURCE_PLAYERS, ex, ey, ez, 0.5f32, burp)
+    play_sound(mut slots, edim, sound_id(sound), SOURCE_NEUTRAL, ex, ey, ez, 1.0f32, pitch)
     true
 }
 
