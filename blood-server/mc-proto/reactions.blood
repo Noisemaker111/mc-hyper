@@ -409,13 +409,11 @@ priv fn swing(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, on: bool)
     let _ = put_state(mut host, pos, with_flag(with_flag(state, "powered", on), "open", on), SET_CLIENTS)
 }
 
-/// @derived net/minecraft/world/level/block/NoteBlock.triggerEvent
+/// Check the cover now. The event reads the final pitch when the level runs it.
+/// @derived net/minecraft/world/level/block/NoteBlock.playNote
 pub fn play_note(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
-    let name: str = shape_prop(state, "instrument")
-    let on_top = head_instrument(name)
-    if name == "custom_head" || !on_top && !mc_world.is_air_state(get_block_or_air(host, step(pos, UP))) { return }
-    note_block_event(mut host, host.tick_sched.dim, pos, 0, 0, state)
-    sound_note(mut host, pos, name, on_top, state)
+    if !head_instrument(shape_prop(state, "instrument")) && !mc_world.is_air_state(get_block_or_air(host, step(pos, UP))) { return }
+    queue_block_event(mut host, pos, state, 0, 0)
 }
 
 /// Dispatch a queued event only to the block that owns it. A declined event is
@@ -720,4 +718,26 @@ priv fn start_fuse(mut host: WorldHost, pos: mc_world.BlockPos, audible: bool) {
     let dim: u8 = host.tick_sched.dim
     host.updates.packets.push((dim, chunk_of(pos), S2C_ADD_ENTITY, std.bytes.Bytes.into_vec(move out)))
     if audible { note_sound(mut host, dim, (x, y, z), sound_id("entity.tnt.primed"), SOURCE_BLOCKS, (1.0f32, 1.0f32), 0) }
+}
+
+test "a note plays once at the final pitch and disappears if the block went away" {
+    let host = WorldHost.generate(0, 42u64)
+    let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let state = block_named("note_block")
+    let _ = try host.set_block(pos, state)
+    let _ = try host.set_block(step(pos, UP), mc_world.AIR_STATE)
+    play_note(mut host, pos, state)
+    let tuned = shape_with(state, "note", "12")
+    let _ = try host.set_block(pos, tuned)
+    play_note(mut host, pos, tuned)
+    assert host.updates.events.len() == 1u64 && host.updates.notes.is_empty()
+    run_block_events(mut host)
+    assert host.updates.notes.len() == 2u64
+    assert host.updates.notes[0].kind == NOTE_SOUND && host.updates.notes[0].pitch == 1.0f32
+    assert host.updates.notes[1].kind == NOTE_BLOCK_EVENT
+    play_note(mut host, pos, tuned)
+    let _ = try host.set_block(pos, mc_world.AIR_STATE)
+    run_block_events(mut host)
+    assert host.updates.notes.len() == 2u64
+    host.release()
 }
