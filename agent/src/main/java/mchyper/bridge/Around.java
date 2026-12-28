@@ -86,6 +86,8 @@ public final class Around {
         else if (n[n.length - 1].equals("HyperSpread")) Spreads.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperLongs")) Longs.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperSave")) Saves.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperHeld")) Held.PART.refuse(why);
+        else if (n[n.length - 1].equals("HyperSight")) Sights.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperTags")) Tags.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperQueue")) Queues.PART.refuse(why);
         else if (n[n.length - 1].equals("HyperLeaves")) Leaves.PART.refuse(why);

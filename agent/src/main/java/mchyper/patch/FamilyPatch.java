@@ -13,6 +13,7 @@ public abstract class FamilyPatch {
         new ClimatePatch(),
         new SavePatch(), // before the patches that write PalettedContainer again
         new CollidePatch(),
+        new HeldPatch(),
         new LanePatch(),
         new LightPatch(),
         new MindPatch(),
@@ -34,6 +35,7 @@ public abstract class FamilyPatch {
         new ZoomPatch(),
         new SpreadPatch(),
         new SkyPatch(),
+        new SightPatch(),
         new CullPatch(), // after NearPatch, whose boxes it looks at
         new CacheSweepPatch(),
         new MeshPatch(),
