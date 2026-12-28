@@ -454,7 +454,13 @@ pub fn try_use_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
         }
         if (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) {
             broadcast_block_update(mut slots, actor_idx, pos, next, sequence, host)
-            settle_change(mut host, dim, pos, state, next)
+            // A door tells its other half, not the redstone round it.
+            settle_change(mut host, dim, pos, state, next, SET_CLIENTS)
+            if kind_of(state) != KIND_DOOR && is_on(next, "waterlogged") {
+                host.swap_dim(dim)
+                tick_fluid_later(mut host, pos, mc_world.WATER_STATE)
+                host.swap_dim(dim)
+            }
             if click_sounds(state) is .Some((opened, shut)) {
                 let actor: i32 = slots[actor_idx].conn.entity_id
                 let pitch: f32 = note_roll(mut host) * 0.1f32 + 0.9f32

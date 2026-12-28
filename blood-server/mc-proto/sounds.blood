@@ -23,8 +23,8 @@ pub struct Lid {
     pub voice: bool = false
     /// The tick its closing is heard, for a release that waited for the lid to fall; 0 when none is due.
     pub shuts_at: i64 = 0i64
-    /// The tick that counts the viewers again, 0 when none is due, and whether the lid is to be told of.
-    pub recheck: i64 = 0
+    /// Whether a block tick that counts the viewers again is on its way, and whether the lid is to be told of.
+    pub recheck: bool = false
     pub swings: bool = false
 }
 
@@ -193,7 +193,12 @@ pub fn step_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         host.lids[i].swings = true
         if was.viewers == 0 {
             host.lids[i].voice = seen.voice
-            if was.recheck == 0i64 && was.block != BLOCK_ID_SHULKER_BOX { host.lids[i].recheck = host.world_age + LID_RECHECK_TICKS }
+            if !was.recheck && was.block != BLOCK_ID_SHULKER_BOX {
+                host.lids[i].recheck = true
+                host.swap_dim(was.dim)
+                tick_later(mut host, was.pos, get_block_or_air(host, was.pos), LID_RECHECK_TICKS, 0i8)
+                host.swap_dim(was.dim)
+            }
         }
         let lid: Lid = host.lids[i]
         if was.viewers == 0 || lid.viewers == 0 {
@@ -222,20 +227,27 @@ priv const LID_FALL_TICKS: i64 = 5i64
 /// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter.CHECK_TICK_DELAY
 priv const LID_RECHECK_TICKS: i64 = 5i64
 
-/// Swings every lid whose viewers changed, and says again what every open one shows each five ticks,
-/// the last time after it has closed.
+/// The block tick of a chest or barrel someone looked into: its lid says again what it shows, every five ticks while it is
+/// open and once after it has closed. False for a block with no lid.
 ///
 /// @derived net/minecraft/world/level/block/entity/ContainerOpenersCounter.recheckOpeners
+priv fn lid_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    if lid_of(block_menu(state)) is .None { return false }
+    let .Some(at) = lid_at(host.lids.view_of(), host.tick_sched.dim, pos) else { return true }
+    host.lids[at].swings = true
+    host.lids[at].recheck = host.lids[at].viewers > 0
+    if host.lids[at].recheck { tick_later(mut host, pos, state, LID_RECHECK_TICKS, 0i8) }
+    true
+}
+
+/// Swings every lid whose viewers changed or that is due to be told of again.
+///
 /// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.signalOpenCount
 pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     if host.lids.is_empty() { return }
     let kept: Vec<Lid> = []
     for i in 0u64..host.lids.len() {
         let lid: Lid = host.lids[i]
-        if lid.recheck != 0i64 && lid.recheck <= host.world_age {
-            lid.swings = true
-            lid.recheck = if lid.viewers > 0 { host.world_age + LID_RECHECK_TICKS } else { 0i64 }
-        }
         if lid.swings && lid.block != BLOCK_ID_BARREL && block_menu(block_at(host, lid.dim, lid.pos)) != 0u8 {
             let out = std.bytes.Bytes.with_capacity(16u64)
             out.push_u64_be(pack_block_pos_1211(lid.pos.x, lid.pos.y, lid.pos.z))
@@ -250,7 +262,7 @@ pub fn swing_lids(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if block_menu(block_at(host, lid.dim, lid.pos)) != 0u8 { lid_sound(mut slots, host, lid, false) }
             lid.shuts_at = 0i64
         }
-        if lid.viewers > 0 || lid.recheck != 0i64 || lid.shuts_at != 0i64 { kept.push(lid) }
+        if lid.viewers > 0 || lid.recheck || lid.shuts_at != 0i64 { kept.push(lid) }
     }
     host.lids = move kept
 }

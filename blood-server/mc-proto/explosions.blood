@@ -20,6 +20,10 @@ pub struct Blast {
     pub z: f64
     pub power: f32
     pub source: i32
+    /// Whether it leaves fires, as a bed or an anchor in the wrong world does.
+    pub burns: bool = false
+    /// Whether water at its middle takes it up.
+    pub soaked: bool = false
 }
 
 /// A blast whose blocks are still the plugins' to strike from.
@@ -64,7 +68,9 @@ priv fn blown_blocks(host: WorldHost, b: Blast, mut r: JavaRandom) -> Vec<mc_wor
                 while strength > 0.0f32 {
                     let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
                     let state: u32 = host.get_block_in_dim(b.dim, at) catch { _ => mc_world.AIR_STATE }
-                    if state != mc_world.AIR_STATE {
+                    if b.soaked && at.x == floor_f64_i32(b.x) && at.y == floor_f64_i32(b.y) && at.z == floor_f64_i32(b.z) {
+                        strength -= 30.09f32
+                    } else if state != mc_world.AIR_STATE {
                         let resists: f32 = state_blast(host.books.pack.facts, state)
                         // Water and lava, on their own or in a waterlogged block, soak up 100.
                         if (mc_world.is_lava_state(state) || (state_around(host.books.pack.facts, state) & FACT_WATER) != 0u16) && resists < 100.0f32 {
@@ -317,6 +323,11 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
     }
     host.swap_dim(b.dim)
     for (at, was) in gone.view_of() { after_change(mut host, at, was, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS) }
+    if b.burns {
+        for at in blocks {
+            if java_next_int(mut r, 3) == 0 && empty_at(host, at) && conducts(host, get_block_or_air(host, step(at, DOWN))) { let _ = put_state(mut host, at, fire_for(host, at, 0u32), 3u32) }
+        }
+    }
     host.swap_dim(b.dim)
 }
 

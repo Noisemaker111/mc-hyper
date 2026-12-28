@@ -217,7 +217,15 @@ pub fn try_use_bed(
     let ack = encode_ack_block_change(sequence)
     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
     send_animate_self_and_watchers(mut slots, actor_idx, 0u8)
-    if dim != DIM_OVERWORLD { return true }
+    if dim != DIM_OVERWORLD {
+        let (hx, hz) = facing_dx_dz(shape_prop(state, "facing"))
+        let head: mc_world.BlockPos = if shape_prop(state, "part") == "foot" { mc_world.BlockPos { x: pos.x + hx, y: pos.y, z: pos.z + hz } } else { pos }
+        let foot = mc_world.BlockPos { x: head.x - hx, y: head.y, z: head.z - hz }
+        change_in(mut host, dim, head, mc_world.AIR_STATE, 3u32)
+        if kind_of(peek(host, dim, foot)) == KIND_BED { change_in(mut host, dim, foot, mc_world.AIR_STATE, 3u32) }
+        bad_spawn_bursts(mut host, dim, head, false)
+        return true
+    }
 
     let (dx, dz) = facing_dx_dz(shape_prop(state, "facing"))
     let head_pos: mc_world.BlockPos = if shape_prop(state, "part") == "foot" {
