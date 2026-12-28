@@ -32,6 +32,7 @@ priv fn asked_command_packet(id: i32) -> str {
     if id == S2C_SET_SCORE { return "set_score" }
     if id == S2C_RESET_SCORE { return "reset_score" }
     if id == S2C_SET_DISPLAY_OBJECTIVE { return "set_display_objective" }
+    if id == S2C_SET_PLAYER_TEAM { return "set_player_team" }
     if id == S2C_INITIALIZE_BORDER { return "initialize_border" }
     if id == S2C_TICKING_STATE { return "ticking_state" }
     if id == S2C_TICKING_STEP { return "ticking_step" }
@@ -51,7 +52,7 @@ priv fn asked_command_packet(id: i32) -> str {
     ""
 }
 
-priv fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
+fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
     let lines: Vec<str> = []
     let at: u64 = 0u64
     while at < sent.len() {
@@ -98,8 +99,16 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
         world.insert("$key.0", "${r.seed_lo.to_i64()}")
         world.insert("$key.1", "${r.seed_hi.to_i64()}")
     }
+    for space in host.storage.spaces.keys_view() {
+        let .Some(held) = host.storage.spaces.get_view(space) else { continue }
+        for entry in held.entries.view_of() {
+            let name = plain_name("$space:${entry.name}")
+            asked_flat_one("world.store.$name", entry.tag, mut world)
+        }
+    }
     let rt = host.random_ticks
     world.insert("world.weather", "clear:${rt.clear_weather_ticks},rain:${rt.rain_ticks},${yes_no(host.weather_rain)},thunder:${rt.thunder_ticks},${yes_no(host.weather_thunder)}")
+    asked_board(host.scores, mut world)
     world
 }
 
@@ -118,7 +127,14 @@ priv fn command_holders(mut host: WorldHost) -> Map<str, str> {
         }
     }
     for pos in positions.view_of() {
-        let data = asked_tile(mut host, pos)
+        // Watch.held reads saveCustomOnly, without the holder’s own component map.
+        // Components of the individual items inside it remain part of Items.
+        let .Some(tags) = tile_data(DIM_OVERWORLD, pos, mut host) else { continue }
+        let data: Map<str, str> = Map.new()
+        for e in tags.entries.view_of() {
+            if e.name == "components" || e.name == "id" || e.name == "x" || e.name == "y" || e.name == "z" { continue }
+            asked_flat_one(e.name, e.tag, mut data)
+        }
         let at = "at:${pos.x - ASKED_X},${pos.y - ASKED_Y},${pos.z - ASKED_Z}"
         for key in data.keys_view() { out.insert("$at.$key", data.lookup(key) ?? "") }
     }
@@ -135,6 +151,11 @@ priv fn command_born(host: WorldHost, known: Set<i32>) -> str {
         let where = "${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}"
         born.push("${asked_stack(st, host.books.extras)}@$where~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
     }
+    for f in host.mech.falling.view_of() {
+        if known.contains(f.entity_id) { continue }
+        let where = "${asked_number(f.x - ASKED_X.to_f64() - 0.5)},${asked_number(f.y - ASKED_Y.to_f64())},${asked_number(f.z - ASKED_Z.to_f64() - 0.5)}"
+        born.push("falling_block@$where~0,${asked_number(f.vy)},0")
+    }
     let mv = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() {
         if known.contains(mv.id[i]) || mv.alive[i] == mc_tick.MOB_GONE { continue }
@@ -145,11 +166,22 @@ priv fn command_born(host: WorldHost, known: Set<i32>) -> str {
     std.text.join(born, "+")
 }
 
-priv fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>) {
     let discard = std.bytes.Bytes.new()
     a.changes(mut host, mut discard, false)
     host.block_entities = BlockEntityStore.new()
     asked_clear(mut host, mut slots)
+}
+
+/// Watch.start keeps the same second entity even if the command takes its tag away.
+priv fn asked_command_tags(conn: ConnState, host: WorldHost, other: Option<i32>, mut out: Map<str, str>) {
+    let saved = anvil.NbtCompound.new()
+    write_command_tags(mut saved, conn.command_tags.view_of())
+    if saved.get_view("Tags") is .Some(tags) { asked_flat_one("Tags", tags, mut out) }
+    if other is .Some(id) && host.mobs.find_index_by_id(id) is .Some(mi) {
+        let state = asked_state(host, mi)
+        for key in state.keys_view() { out.insert("other.$key", state.lookup(key) ?? "") }
+    }
 }
 
 fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
@@ -169,11 +201,17 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     // Watch.count resets the counter to 1000 before making the first player.
     slots[1].conn.entity_id = 1001
     slots[1].conn.username = "hero"
+    // AskMobs.make gives the player UUID(7, seed ^ EntityType.getKey(PLAYER).hashCode()).
+    let player = std.bytes.Bytes.with_capacity(16u64)
+    write_i64_be(mut player, 7i64)
+    write_i64_be(mut player, seed ^ -913320236i64)
+    slots[1].conn.uuid = std.bytes.Bytes.into_vec(move player)
     slots[1].conn.x = ASKED_X.to_f64() + 0.5
     for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
     host.local_only = true
     host.world_read_only = true
     // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
+    host.storage = CommandStorage {}
     host.rules = GameRules.new()
     host.rules.difficulty = DIFFICULTY_NORMAL
     host.set_day_time(6000i64)
@@ -203,6 +241,11 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     let world = asked_command_world(host)
     let holders = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
+    let other: Option<i32> = .None
+    for i in 0u64..host.mobs.len() {
+        if read_command_tags(mob_tags(host, i)).contains("foe") { other = .Some(host.mobs.mobs.view_of().id[i]) }
+    }
+    asked_command_tags(slots[1].conn, host, other, mut before)
     let known: Set<i32> = Set.new()
     for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
     for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
@@ -224,6 +267,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         if old[i] != host.rules.values[i] { seen.insert("world.rule.${host.rules.names[i]}", host.rules.values[i].clone()) }
     }
     let now = asked_wearing(slots[1].conn, mut host.books)
+    asked_command_tags(slots[1].conn, host, other, mut now)
     asked_difference(before, now, mut seen)
     slots[0].active = true
     send_world_notes(mut slots, mut host)
