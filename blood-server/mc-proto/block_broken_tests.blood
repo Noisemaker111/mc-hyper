@@ -1,0 +1,77 @@
+namespace mc_proto
+
+/// A block of this name put at `pos` and gone again by a player's hand with `tool`, in survival.
+priv fn mined(mut host: WorldHost, pos: mc_world.BlockPos, name: str, tool: ItemStack) {
+    let state: u32 = block_named(name)
+    let _ = put_state(mut host, pos, state, SET_CLIENTS)
+    let was: u32 = before_break(mut host, pos, state, tool, false, true)
+    let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+    after_break(mut host, pos, was, tool, true)
+    left_behind(mut host, pos, was, tool)
+}
+
+priv fn orbs_worth(host: WorldHost) -> i32 {
+    let sum: i32 = 0
+    for o in host.mech.orbs.view_of() { sum += o.value * o.count }
+    sum
+}
+
+test "ore gives experience, infested stone a silverfish, ice its water, and silk touch none of them" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let at = mc_world.BlockPos { x: 3, y: 100, z: 3 }
+        let _ = host.ensure_chunk_loaded(at.chunk_pos())
+        let _ = put_state(mut host, step(at, DOWN), block_named("stone"), 3u32)
+        let pick = ItemStack { item_id: item_id_1211("diamond_pickaxe") ?? 0, count: 1 }
+        let silken: ItemStack = pick
+        set_enchants(mut silken.data, [ItemEnchantment { id: enchantment_name_to_id("silk_touch") ?? 0, level: 1 }])
+
+        mined(mut host, at, "diamond_ore", pick)
+        let got: i32 = orbs_worth(host)
+        assert(got >= 3 && got <= 7)
+        mined(mut host, at, "iron_ore", pick)
+        mined(mut host, at, "diamond_ore", silken)
+        assert(orbs_worth(host) == got)
+
+        let before: u64 = host.mobs.len()
+        mined(mut host, at, "infested_stone", silken)
+        assert(host.mobs.len() == before)
+        mined(mut host, at, "infested_stone", pick)
+        assert(host.mobs.len() == before + 1u64 && mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[before]) == "silverfish")
+
+        mined(mut host, at, "ice", silken)
+        assert(get_block_or_air(host, at) == mc_world.AIR_STATE)
+        mined(mut host, at, "ice", pick)
+        assert(get_block_or_air(host, at) == mc_world.WATER_STATE)
+        host.release()
+    }
+}
+
+test "a door broken from above in creative leaves no half and no drop, and a fall tramples a field and an egg" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let at = mc_world.BlockPos { x: 3, y: 100, z: 3 }
+        let _ = host.ensure_chunk_loaded(at.chunk_pos())
+        let _ = put_state(mut host, step(at, DOWN), block_named("stone"), 3u32)
+        let lower: u32 = block_named("oak_door")
+        let upper: u32 = shape_with(lower, "half", "upper")
+        let _ = put_state(mut host, at, lower, SET_CLIENTS | SET_KNOWN_SHAPE)
+        let _ = put_state(mut host, step(at, UP), upper, SET_CLIENTS | SET_KNOWN_SHAPE)
+        let _ = before_break(mut host, step(at, UP), upper, ItemStack.empty(), true, true)
+        assert(get_block_or_air(host, at) == mc_world.AIR_STATE && host.drops.items.is_empty())
+
+        let walker = Standing { dim: DIM_OVERWORLD, kind: ENTITY_TYPE_PLAYER, x: 3.5, y: 101.0, z: 3.5, wide: 0.6, high: 1.8, player: .Some(0u64), living: true, grounded: true }
+        let field: u32 = block_named("farmland")
+        let _ = put_state(mut host, at, field, SET_CLIENTS)
+        fallen_on(mut host, walker, at, field, 0.4f32)
+        assert(get_block_or_air(host, at) == field)
+        fallen_on(mut host, walker, at, field, 2.0f32)
+        assert(get_block_or_air(host, at) == mc_world.DIRT_STATE)
+
+        let eggs: u32 = shape_with(block_named("turtle_egg"), "eggs", "3")
+        let _ = put_state(mut host, at, eggs, SET_CLIENTS)
+        egg_breaks(mut host, at, eggs)
+        assert(number_prop(get_block_or_air(host, at), "eggs") == 2)
+        host.release()
+    }
+}

@@ -25,6 +25,11 @@ fn complete_block_break(
     let around = over_and_under(host, dim, pos)
     // What the drops ask of the tool, they ask before the block wears it.
     let tool: ItemStack = held_stack(slots[actor_idx].conn)
+    host.swap_dim(dim)
+    let was: u32 = get_block_or_air(host, pos)
+    let fits: bool = gm != 0 || can_harvest_block(mut host, was, tool)
+    let _ = before_break(mut host, pos, was, tool, gm == 1, fits)
+    host.swap_dim(dim)
     let res = try host.set_block_in_dim(dim, pos, mc_world.AIR_STATE)
     if res is .Ok(old_state) {
         host.metrics.blocks_broken += 1u64
@@ -52,7 +57,7 @@ fn complete_block_break(
                 wear_held(mut slots[actor_idx].conn, wear_pts, seed, host.books)
             }
         }
-        if gm == 0 && (!enforce_harvest || can_harvest_block(mut host, old_state, tool)) {
+        if gm == 0 && (!enforce_harvest || fits) {
             add_exhaustion(mut slots[actor_idx].conn, 0.005f32)
             // Rolled whether or not it may fall, as stock does.
             let bare = block_loot(mut host, old_state, around, tool, 0.0f32, false)
@@ -65,6 +70,10 @@ fn complete_block_break(
                 }
                 host.swap_dim(dim)
             }
+            host.swap_dim(dim)
+            after_break(mut host, pos, old_state, tool, true)
+            left_behind(mut host, pos, old_state, tool)
+            host.swap_dim(dim)
         }
     } else {
         acknowledge(mut slots[actor_idx].conn, sequence)
