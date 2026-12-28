@@ -1,7 +1,7 @@
 name: queue
 # Merges a pull request once its own checks are green: the `merge` job, in seconds. The recordings are
 # an alarm that a merge broke something, so the newest trunk is scored at most every 20 minutes and never per merge. A change of
-# the recordings or the scorer is scored at that turn, before it merges. Whose merge lost what is looked for at most once an hour,
+# the recordings or the scorer can be scored as soon as its checks pass, before it merges. Whose merge lost what is looked for at most once an hour,
 # in another third of the hour than the other games' repos: all share GitHub's 20 free machines, and a pull request's checks go
 # first. Every turn of this queue starts what has rested long enough since it was last started (the refs `clock/*`): GitHub's own
 # clock fires hours late or never here, so it only catches a quiet hour. Draft ones are left alone.
@@ -93,21 +93,28 @@ jobs:
           . "$RUNNER_TEMP/clock.sh"
           plays=$(jq -c 'map(select(.find | not))' <<<"$RUNS")
           if [ "$plays" != '[]' ] && rested judge 1200; then started judge && echo "runs=$plays" >>"$GITHUB_OUTPUT"; exit; fi
-          # This repo's third of the hour, the second; mc-client-hyper has the last, OpenARK the first.
-          [ $((10#$(date +%M) / 20)) = 1 ] && rested search 3000 || exit 0
-          # One play may lose something by chance: only what the play before the newest one lost as well is looked for.
-          git fetch -q origin score
+          # A scorer waiting for its own proof need not wait for another trunk run.
+          # The score job serializes starts by job. Older helpers send no first flag.
           runs='[]'
-          while IFS= read -r job; do
-            at() { git show "$1:score.json" | jq -r --arg job "$job" '.judged[$job]'; }
-            ids() { git show "$1:score.json" | jq -r --arg job "$job" '.missing[] | select(.tracing and (.job // "") == $job) | .ids[]?' | sort; }
-            for c in $(git log --format=%h -60 origin/score); do
-              [ "$(at "$c")" != "$(at origin/score)" ] || continue
-              [ -z "$(comm -12 <(ids origin/score) <(ids "$c"))" ] || runs=$(jq -c --arg job "$job" '. + [{job: $job, find: "find"}]' <<<"$runs")
-              break
-            done
-          done < <(jq -r '.[] | select(.find) | .job // ""' <<<"$RUNS")
-          [ "$runs" != '[]' ] && started search || exit 0
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            runs=$(jq -c 'map(select(.first == true))' <<<"$plays")
+          fi
+          # This repo's third of the hour, the second; mc-client-hyper has the last, OpenARK the first.
+          if [ $((10#$(date +%M) / 20)) = 1 ] && rested search 3000; then
+            before=$runs
+            # One play may lose something by chance: only what the play before the newest one lost as well is looked for.
+            git fetch -q origin score
+            while IFS= read -r job; do
+              at() { git show "$1:score.json" | jq -r --arg job "$job" '.judged[$job]'; }
+              ids() { git show "$1:score.json" | jq -r --arg job "$job" '.missing[] | select(.tracing and (.job // "") == $job) | .ids[]?' | sort; }
+              for c in $(git log --format=%h -60 origin/score); do
+                [ "$(at "$c")" != "$(at origin/score)" ] || continue
+                [ -z "$(comm -12 <(ids origin/score) <(ids "$c"))" ] || runs=$(jq -c --arg job "$job" '. + [{job: $job, find: "find"}]' <<<"$runs")
+                break
+              done
+            done < <(jq -r '.[] | select(.find) | .job // ""' <<<"$RUNS")
+            if [ "$runs" != "$before" ] && ! started search; then runs=$before; fi
+          fi
           echo "runs=$runs" >>"$GITHUB_OUTPUT"
       - name: Mark the whole list, at most every ten minutes, and keep what trunk compiled
         if: ${{ !cancelled() }}
