@@ -1,4 +1,5 @@
-// Family "fluid-random-tick.water-spread": where a block of water flows to is found in Blood (src/game/.../HyperSpread, blood-dropin/spread.blood).
+// Family "fluid-random-tick.water-spread": what a ticked block of water does (src/game/.../HyperSpread, blood-dropin/spread.blood): whether it lies still, what it
+// becomes and where it flows to, each on by itself.
 // All the code the search stands in for must be the game's own; what a block is to water is asked of it, block by block.
 package mchyper.patch;
 
@@ -12,7 +13,18 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
         READ = "L" + L + "LevelReader;", PAIR = "Lcom/mojang/datafixers/util/Pair;", SHAPE = "Lnet/minecraft/world/phys/shapes/VoxelShape;", SPREAD = "(L" + L + "Level;" + POS + STATE + ")Ljava/util/Map;";
     /** "name descriptor hash"; a second hash is Mojang's build of what NeoForge built again. */
     private static final Map<String, String> SHAPES = new HashMap<String, String>();
+    /** The code that says what water becomes ({@link Spreads#NEXT}), and what more there is to a tick that does nothing ({@link Spreads#STILL}). */
+    private static final Map<String, String> NEXT = new HashMap<String, String>(), STILL = new HashMap<String, String>();
+    private static final String HOOKS = "net/neoforged/neoforge/event/EventHooks", LEVEL = "L" + L + "Level;", KIND = "L" + M + "FluidState;", NEW = "(" + LEVEL + POS + STATE + ")" + KIND, RUN = "(" + LEVEL + POS + KIND + ")V",
+        TO = "(" + GET + POS + STATE + WAY + POS + STATE + KIND + FLUID + ")Z";
     static {
+        NEXT.put(FLOWING, "getNewLiquid " + NEW + " 2aa9176a02ac1f4e;;canConvertToSource (" + KIND + LEVEL + POS + ")Z 67faf3e503f6c0ac;;getFlowing (IZ)" + KIND + " fab4b184d5c7f1cd;;getSource (Z)" + KIND + " 2f33db5a64733c68");
+        NEXT.put(M + "WaterFluid", "canConvertToSource (" + LEVEL + ")Z 3ec729d09c148df6;;getDropOff (" + READ + ")I 718d38a0687a320a");
+        NEXT.put(HOOKS, "canCreateFluidSource (" + LEVEL + POS + STATE + ")Z 5d35d8bec96f9dff");
+        STILL.put(FLOWING, "spread " + RUN + " ab449977b95c769a;;spreadToSides " + RUN.replace(")", STATE + ")") + " bde81e6afc50cd7d;;canSpreadTo " + TO + " f1053e11b4c1a954");
+        STILL.put(M + "WaterFluid", "canBeReplacedWith (" + KIND + GET + POS + FLUID + WAY + ")Z c3c09593269171ab");
+        Spreads.NEXT.needed = NEXT.size();
+        Spreads.STILL.needed = STILL.size();
         SHAPES.put(FLOWING, "getSpread " + SPREAD + " 8f7dfd9a9c6c3df5,c4c5a3272e09f5ad;;getSlopeDistance (" + READ + POS + "I" + WAY + STATE + POS + "Lit/unimi/dsi/fastutil/shorts/Short2ObjectMap;Lit/unimi/dsi/fastutil/shorts/Short2BooleanMap;)I 06ba9d0cd608ffaf,627d33e55223ce28"
             + ";;canPassThrough (" + GET + FLUID + POS + STATE + WAY + POS + STATE + "L" + M + "FluidState;)Z bf3014d8609cdd2d;;canPassThroughWall (" + WAY + GET + POS + STATE + POS + STATE + ")Z 97c906106b671b31,21b09ed55026ba18;;isWaterHole (" + GET + FLUID + POS + STATE + POS + STATE + ")Z f1e8330e38107eea,501fcde7f0f0f9a8"
             + ";;canHoldFluid (" + GET + POS + STATE + FLUID + ")Z b90829dc3398b234,5337ac9e774fdc6d;;isSourceBlockOfThisType (L" + M + "FluidState;)Z cd2b81723efafd80;;lambda$getSpread$4 (L" + L + "Level;" + POS + POS + STATE + "S)Z db6ca2bf1441f452;;lambda$getSpread$3 (L" + L + "Level;" + POS + "S)" + PAIR + " e601771bbe7c0dd1"
@@ -24,20 +36,56 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
 
     @Override public String id() { return Spreads.PART.id(); }
 
-    @Override public boolean wants(String name, byte[] bytes) { return SHAPES.containsKey(name); }
+    @Override public boolean wants(String name, byte[] bytes) { return SHAPES.containsKey(name) || NEXT.containsKey(name); }
+
+    /** Whether all of a class a part leans on is the game's; the part stays stock otherwise. */
+    private static boolean own(mchyper.bridge.Around.Part part, Map<String, String> of, ClassLoader loader, String name, byte[] in) {
+        String why = of.containsKey(name) ? other(of.get(name), loader, name, in) : "";
+        if (!why.isEmpty()) part.refuse(name.substring(name.lastIndexOf('/') + 1) + ": " + why);
+        else if (of.containsKey(name)) part.proved(name);
+        return why.isEmpty();
+    }
+
+    private static String other(String pins, ClassLoader loader, String name, byte[] in) {
+        for (String one : pins.split(";;(?=[\\w<])")) {
+            String[] p = one.split(" ");
+            String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
+            if (!why.isEmpty()) return why;
+        }
+        return "";
+    }
+
+    /** Puts a question to HyperSpread before a method's own code: with an answer, that is all it does. */
+    private static void ask(MethodNode m, String name, String answers) {
+        InsnList l = new InsnList();
+        LabelNode go = new LabelNode();
+        boolean nothing = answers.equals("Z");
+        AroundPatch.args(l, m);
+        l.add(new MethodInsnNode(INVOKESTATIC, M + "HyperSpread", name, "(L" + FLOWING + ";" + m.desc.substring(1, m.desc.indexOf(')') + 1) + answers, false));
+        if (!nothing) l.add(new InsnNode(DUP));
+        l.add(new JumpInsnNode(nothing ? IFEQ : IFNULL, go));
+        l.add(new InsnNode(nothing ? RETURN : ARETURN));
+        l.add(go);
+        Type[] t = Type.getArgumentTypes(m.desc);
+        Object[] has = new Object[t.length + 1];
+        has[0] = FLOWING;
+        for (int i = 0; i < t.length; i++) has[i + 1] = t[i].getInternalName();
+        l.add(new FrameNode(F_NEW, has.length, has, nothing ? 0 : 1, nothing ? new Object[0] : new Object[] { M + "FluidState" }));
+        l.add(new InsnNode(nothing ? NOP : POP));
+        m.instructions.insert(l);
+    }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
+        boolean next = own(Spreads.NEXT, NEXT, loader, name, in), still = own(Spreads.STILL, STILL, loader, name, in);
+        if (!SHAPES.containsKey(name)) return new ZipSwap.Result(next ? in : null, next ? "shape proved unchanged" : "not the code this was written from");
         try {
-            for (String one : SHAPES.get(name).split(";;(?=[\\w<])")) {
-                String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], Arrays.asList(p[2].split(",")));
-                if (!why.isEmpty()) throw new Exception(why);
-            }
+            String other = other(SHAPES.get(name), loader, name, in);
+            if (!other.isEmpty()) throw new Exception(other);
             if (!name.equals(FLOWING)) { Spreads.PART.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
             ClassNode c = new ClassNode();
             new ClassReader(in).accept(c, ClassReader.EXPAND_FRAMES); // what its exit expects is read below
             MethodNode m = Hooks.method(c, "getSpread", SPREAD);
-            for (MethodNode o : new ArrayList<MethodNode>(c.methods)) if (o.name.equals("canHoldFluid") || o.name.equals("canPassThrough")) Hooks.door(c, o);
+            for (MethodNode o : new ArrayList<MethodNode>(c.methods)) if (o.name.equals("canHoldFluid") || o.name.equals("canPassThrough") || o.name.equals("canSpreadTo")) Hooks.door(c, o);
             // what a sampled answer is compared with is the game's own, without what mods do to it on the way out: they do that to ours
             byte[] jar = Hooks.original(loader, name);
             c.methods.add(AroundPatch.copy(jar == null ? m : Hooks.method(Hooks.node(jar), "getSpread", SPREAD), "mchyper$spread"));
@@ -49,6 +97,12 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
             AbstractInsnNode f = out;
             while (f != null && !(f instanceof FrameNode)) f = f.getNext();
             if (f == null) throw new Exception("its exit has no frame");
+            MethodNode becomes = Hooks.method(c, "getNewLiquid", NEW);
+            if (next) {
+                c.methods.add(AroundPatch.copy(becomes, "mchyper$next"));
+                ask(becomes, "next", KIND);
+                if (still) ask(Hooks.method(c, "spread", RUN), "still", "Z");
+            }
             InsnList l = new InsnList();
             LabelNode go = new LabelNode();
             AroundPatch.args(l, m);
@@ -74,7 +128,7 @@ public final class SpreadPatch extends FamilyPatch implements Opcodes {
             Spreads.PART.proved(name);
             ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             c.accept(w);
-            return new ZipSwap.Result(w.toByteArray(), "where water flows to is found in Blood; shadow-verified at run time");
+            return new ZipSwap.Result(w.toByteArray(), "what water does is found by the drop-in; shadow-verified at run time");
         } catch (Exception e) {
             String why = name.substring(name.lastIndexOf('/') + 1) + ": " + e.getMessage();
             Spreads.PART.refuse(why);

@@ -25,6 +25,7 @@ public abstract class FamilyPatch {
         new RecipePatch(),
         new RidersPatch(),
         new SidePatch(), // after LanePatch, which moves other steps of the same class
+        new LandPatch(), // after SidePatch, which reads the same classes
         new SweepPatch(),
         new StackPatch(),
         new TagPatch(),

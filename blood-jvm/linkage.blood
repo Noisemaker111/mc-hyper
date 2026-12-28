@@ -365,7 +365,7 @@ priv fn link_method_site(
 ) -> LinkedCall needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let key = (cidx << 32u64) | idx
     if vm.state.linked_sites.lookup(key) is .Some(found) { return found }
-    let .MemberRef { owner: r_owner, name: r_name, descriptor: r_desc, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .MemberRef { owner: r_owner, name: r_name, descriptor: r_desc, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "invoke non-Methodref" }
     }
     let owner = r_owner.clone()
@@ -407,7 +407,7 @@ pub fn link_constant(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: 
 
 /// @derived JVMS §5.4.3.6 dynamically-computed constant resolution
 priv fn link_constant_body(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
+    match vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] {
         .MethodTypeLit { desc } => {
             let d = desc.clone()
             method_type_of(mut vm, d, sp, next_local_base)?
@@ -437,7 +437,7 @@ priv fn link_constant_body(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_
 /// A constant as a bootstrap argument: primitives boxed.
 /// @derived JVMS §5.4.3.6
 priv fn box_constant(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> JvmVal needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
-    let desc: str = match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
+    let desc: str = match vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] {
         .Dynamic { descriptor, .. } => descriptor.clone()
         _ => "Ljava/lang/Object;"
     }

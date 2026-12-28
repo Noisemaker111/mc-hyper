@@ -7,23 +7,23 @@ namespace jvm
 @inline(never)
 priv fn exec_ldc(mut vm: Vm, cidx: u64, idx: u64, sp: u64, next_local_base: u64) -> () needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     // Number constants are read in place; the other entries own strings, so matching one copies it.
-    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Int { v } {
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] is .Int { v } {
         vm.state.eval_stack[sp] = jval_int(v)
         return
     }
-    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Float { bits } {
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] is .Float { bits } {
         vm.state.eval_stack[sp] = JvmVal.Float { bits }
         return
     }
-    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Long { v } {
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] is .Long { v } {
         vm.state.eval_stack[sp] = jval_long(v)
         return
     }
-    if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .Double { bits } {
+    if vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] is .Double { bits } {
         vm.state.eval_stack[sp] = JvmVal.Double { bits }
         return
     }
-    let v: JvmVal = match vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] {
+    let v: JvmVal = match vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] {
         .StringLit { text } => {
             let id = vm.state.heap.intern_string(text.clone())
             remember_literal(mut vm.state, cidx, idx, id)
@@ -163,7 +163,7 @@ priv fn exec_checkcast_op(
     let idx = read_be_u16(code, pc + 1u64)
     let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
     if obj_ref != 0u32 {
-        if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
+        if vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] is .ClassRef { name: r_target } {
             let target = handle_for(mut vm, r_target.clone())?
             if checkcast_failure(mut vm, obj_ref, target)? is .Some(sub_cn) {
                 let ex = vm.state.heap.alloc_host_exception("java/lang/ClassCastException", "${sub_cn} cannot be cast to ${plain_name(target)}")
@@ -207,7 +207,7 @@ priv fn exec_instanceof_op(
     let obj_ref = jval_as_ref(vm.state.eval_stack.view_of()[sp - 1u64])?
     let matched: i32 = if obj_ref == 0u32 {
         0i32
-    } else if vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] is .ClassRef { name: r_target } {
+    } else if vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] is .ClassRef { name: r_target } {
         let target = handle_for(mut vm, r_target.clone())?
         let ok = instance_of(mut vm, obj_ref, target)?
         remember_type_answer(mut vm.state, cidx, idx, obj_ref, ok)
@@ -237,7 +237,7 @@ priv fn exec_multianewarray_op(
     if dims == 0u64 {
         fail .TypeMismatch { detail: "multianewarray dims == 0" }
     }
-    let .ClassRef { name: r_adesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .ClassRef { name: r_adesc } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "multianewarray non-Class" }
     }
     let adesc = r_adesc.clone()

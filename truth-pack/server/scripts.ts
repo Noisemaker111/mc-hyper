@@ -59,8 +59,20 @@ async function stage(me: Player, s: Said) {
   await me.step("stage-is-built", 900);
 }
 
-// Fluids and fire spread, a portal carries off, and a lectern controller set by command stops Create's own server.
-const FLUID = /(^|:)(flowing_|still_)?(water|lava|fire|soul_fire|bubble_column|tnt|air|cave_air|void_air|piston_head|piston_extension|moving_piston|end_portal|nether_portal|portal|end_gateway|(repeating_|chain_)?command_block)$|^create:lectern_controller$/;
+// Fluids and fire spread (lumisene by a shuffle no seed holds), a portal carries off, and a lectern controller set by command stops Create's own server.
+const FLUID = /(^|:)(flowing_|still_)?(water|lava|fire|soul_fire|bubble_column|tnt|air|cave_air|void_air|piston_head|piston_extension|moving_piston|lumisene|end_portal|nether_portal|portal|end_gateway|(repeating_|chain_)?command_block)$|^create:lectern_controller$/;
+/** Goes there in hops short enough that stock takes every one: whether it takes more than ten blocks at once depends on
+ * where its tick stood. Two hops may still land in one tick. */
+async function hop(me: Player, x: number, y: number, z: number) {
+  const from = [me.x, me.y, me.z], n = Math.ceil(Math.hypot(x - from[0], y - from[1], z - from[2]) / 6);
+  for (let i = 1; i < n; i++) {
+    // Over the blocks, not through them.
+    me.walk(from[0] + ((x - from[0]) * i) / n, 101.5, from[2] + ((z - from[2]) * i) / n);
+    await Bun.sleep(60);
+  }
+  me.walk(x, y, z);
+}
+
 /** Every block, 64 at a time, seen as it stands; `use` also has each clicked with an empty hand. */
 async function sweepBlocks(me: Player, s: Said, name: string, blocks: string[], use: boolean) {
   for (const [n, some] of parts(blocks.filter((b) => !FLUID.test(b)), 64).entries()) {
@@ -74,12 +86,12 @@ async function sweepBlocks(me: Player, s: Said, name: string, blocks: string[], 
     for (const i of some.keys()) {
       const [x, z] = FIELD[i];
       // Within reach of each in turn.
-      me.walk(x + 0.5, 101.5, z + 1.9);
+      await hop(me, x + 0.5, 101.5, z + 1.9);
       me.useOn(x, 100, z, 1);
       await Bun.sleep(50);
       if (me.window) { me.shut(); await Bun.sleep(25); }
     }
-    me.walk(8.5, 100, 16.5);
+    await hop(me, 8.5, 100, 16.5);
     await me.step(`${name}blocks-${n + 1}-are-used`, 400);
   }
   await me.command(s.fill(-1, 100, -1, 17, 112, 17, "air"));
@@ -99,6 +111,8 @@ async function sweepItems(me: Player, s: Said, name: string, items: string[]) {
     await me.step(`${name}items-${n + 1}-are-held`, 300);
   }
   me.shut();
+  // A chest closed as it is taken away is told of or not as stock's tick stands.
+  await Bun.sleep(150);
   await me.command(`clear ${NAME}`);
   await me.command(s.fill(7, 100, 14, 8, 100, 14, "air"));
   await me.command(s.clearMobs());

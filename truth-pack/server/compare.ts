@@ -102,6 +102,8 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
   // taken last, or a step would take as its extra what the next one is owed; and each looks among its own step's before a neighbour's.
   const all = expected.flatMap((step, i) => step.must.map((demand) => ({ step, i, demand })));
   const extra: (() => void)[] = [];
+  /** What else would have done for the demand that took an event. */
+  const spare = new Map<Happening, Happening[]>();
   for (const { step, i, demand } of all) {
     const [facet, key, value, lo, hi, least = 1, most = 1] = demand;
     const feature = nameOf(round, step, facet);
@@ -113,8 +115,14 @@ export function score(round: string, expected: Expected[], ours: Timeline, shown
     // A few takes show about half of how far a moment can stray, so it may stray as far again as they did.
     // A step that waited spans all of the wait already, and must not reach back for what the step before it is owed.
     const slack = step.waits ? TICKS : TICKS + hi - lo, fits = (h: Happening) => h.at >= step.from + lo - slack && h.at <= step.from + hi + slack, own = (h: Happening) => h.at > step.from && h.at <= step.to;
-    const due = [...free.filter((h) => fits(h) && own(h)), ...free.filter((h) => fits(h) && !own(h))].slice(0, least);
+    const fitting = [...free.filter((h) => fits(h) && own(h)), ...free.filter((h) => fits(h) && !own(h))];
+    const due = fitting.slice(0, least);
     due.forEach((h) => claimed.add(h));
+    // One event short of a single one: an earlier demand that took one this could use moves to another of its own.
+    if (least === 1 && !due.length) {
+      const h = mine.find((h) => same(value, h.value) && fits(h) && spare.get(h)?.some((x) => !claimed.has(x)));
+      if (h) { const other = spare.get(h)!.find((x) => !claimed.has(x))!; claimed.add(other); spare.set(other, spare.get(h)!); spare.delete(h); due.push(h); }
+    } else if (least === 1) spare.set(due[0], fitting);
     if (most > least) extra.push(() => free.filter((h) => fits(h) && !claimed.has(h)).slice(0, most - least).forEach((h) => claimed.add(h)));
     if (due.length >= least) continue;
     stray?.(i, key, demand);

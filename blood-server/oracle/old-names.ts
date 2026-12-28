@@ -37,7 +37,7 @@ const items = RELEASES.map((r, i) => {
 });
 const mobs = new Set(langs.flatMap((l) => [...l.keys()]).filter((k) => /^entity\.[A-Z]\w*\.name$/.test(k)).map((k) => k.split(".")[1]));
 // The ids 1.8 gave that its language file has no name for.
-for (const e of ["ThrownEgg", "ThrownEnderpearl", "ThrownExpBottle", "ThrownPotion", "EyeOfEnderSignal", "LeashKnot", "EnderCrystal", "SpectralArrow", "ShulkerBullet", "LlamaSpit", "EvocationFangs", "MinecartCommandBlock", "MinecartFurnace", "MinecartRideable", "MinecartSpawner", "MinecartTNT"]) mobs.add(e);
+for (const e of ["ThrownEgg", "ThrownEnderpearl", "ThrownExpBottle", "ThrownPotion", "EyeOfEnderSignal", "LeashKnot", "EnderCrystal", "SpectralArrow", "ShulkerBullet", "LlamaSpit", "EvocationFangs", "MinecartCommandBlock", "MinecartFurnace", "MinecartRideable", "MinecartSpawner", "MinecartTNT", "ItemFrame", "WitherSkull", "FireworksRocketEntity"]) mobs.add(e);
 
 const input = join(tmpdir(), "old-names.txt");
 writeFileSync(input, items.flatMap((m, i) => [...m.keys()].map((n) => `item ${n} ${WROTE[i]}`)).concat([...mobs].map((e) => `entity ${e} 99`), [...renamed.keys()].map((e) => `entity ${e} 1343`)).join("\n"));

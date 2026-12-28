@@ -63,6 +63,8 @@ priv struct ReplayClient {
     /// Whether the last teleport told is still unanswered, and the tick it was told in.
     pub owes: bool
     pub told_at: u64
+    /// The tick the recording answered a teleport this server had not sent yet, or 0.
+    pub early: u64
     pub recorded: Vec<ReplayEntity>
     pub ours: Vec<ReplayEntity>
     /// The entities this server said were gone.
@@ -272,6 +274,9 @@ priv fn replay_drain(mut slot: SessionSlot, mut client: ReplayClient, now: u64, 
             client.teleport = tid
             client.owes = true
             client.told_at = client.played
+            // Stock sent this one sooner than we did: its answer is already here, and is given at once.
+            if client.early > 0u64 && client.played < client.early + REPLAY_CONFIRM_TICKS { client.told_at = 0u64 }
+            client.early = 0u64
         }
         if playing && (id == ids.added || id == ids.added_living) && replay_added(frame.payload.view_of(), ids.identity) is .Some(e) { client.ours.push(e) }
         if playing && id == ids.window && (try read_varint(frame.payload.view_of(), 0u64)) is .Ok((wid, _)) { client.windows.push(wid) }
@@ -443,16 +448,20 @@ pub fn run_replay(
         while slots.len() <= lane {
             let n: u64 = slots.len() + 1u64
             slots.push(SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(n, n.to_i64().to_i32(), host.spawn_x, host.spawn_y, host.spawn_z) })
-            clients.push(ReplayClient { teleport: 0, owes: false, told_at: 0u64, recorded: [], ours: [], gone: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, mornings: 0u64, day: 0i64, ids: ids })
+            clients.push(ReplayClient { teleport: 0, owes: false, told_at: 0u64, early: 0u64, recorded: [], ours: [], gone: [], recorded_windows: [], windows: [], state: 0, health: 20.0f32, hurt: false, played: played, hurt_at: 0u64, burst: false, burst_at: 0u64, food: 20, arrivals: 0u64, mornings: 0u64, day: 0i64, ids: ids })
         }
         if kind == 67u8 || kind == 68u8 { // C, D
             if slots[lane].conn.should_close { continue }
             let packet: Vec<u8> = replay_hex(rest)
             replay_queue(mut slots[lane].conn, clients[lane], packet.view_of())
-            if packet.len() > 0u64 && slots[lane].conn.phase == ConnPhase.Play && packet[0u64].to_i32() == ids.confirm { clients[lane].owes = false }
+            if packet.len() > 0u64 && slots[lane].conn.phase == ConnPhase.Play && packet[0u64].to_i32() == ids.confirm {
+                if !clients[lane].owes { clients[lane].early = clients[lane].played + 1u64 }
+                clients[lane].owes = false
+            }
             let _ = drive_connection(lib, mut slots, lane, local, shared, mut host, true, mut actions)
             let _ = pack_joins_turn(mut slots, mut host)
-            for s in 0u64..slots.len() { replay_drain(mut slots[s], mut clients[s], now, s, mut out) }
+            // An answer is later than its question, as with a command below.
+            for s in 0u64..slots.len() { replay_drain(mut slots[s], mut clients[s], now + 1u64, s, mut out) }
         } else if kind == 83u8 || kind == 90u8 { // S, Z
             let packet: Vec<u8> = replay_hex(rest)
             if packet.len() > 1u64 && (packet[0u64].to_i32() == ids.added || packet[0u64].to_i32() == ids.added_living) && replay_added(packet.view_of()[1u64..packet.len()], ids.identity) is .Some(e) {

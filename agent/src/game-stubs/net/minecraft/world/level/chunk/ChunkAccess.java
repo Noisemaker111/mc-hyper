@@ -7,6 +7,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
 public abstract class ChunkAccess implements net.minecraft.world.level.BlockGetter {
     public int mchyper$row;
     public net.minecraft.world.level.ChunkPos getPos() { return null; }
+    public boolean isUpgrading() { return false; }
     public LevelChunkSection[] getSections() { return null; }
     public LevelChunkSection getSection(int at) { return null; }
     public int getSectionIndex(int y) { return 0; }
