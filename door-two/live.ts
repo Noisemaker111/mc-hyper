@@ -260,6 +260,43 @@ async function suit(me: Me) {
   }
   await me.command(`clear ${NAME}`);
 }
+/** A death the Blood server brings about is told to the mods: Waystones' `EpitaphDeathHandler` hears it and uses up one
+ *  of the epitaphs the dead one carries. */
+async function epitaph(me: Me) {
+  for (const c of ["gamerule keepInventory true", `clear ${NAME}`, `item replace entity ${NAME} hotbar.3 with waystones:epitaph 2`]) await me.command(c);
+  await Bun.sleep(600);
+  await me.command(`kill ${NAME}`);
+  await Bun.sleep(1500);
+  check("a death the Blood server brings uses up an epitaph", await number(me, "Inventory[{Slot:3b}].count"), 1);
+  let told = false;
+  me.heard = (packet, body) => { if (packet === "custom_payload" && body.toString("latin1").includes("mekanism:reset_client")) told = true; };
+  me.respawn();
+  await Bun.sleep(1500);
+  me.heard = undefined;
+  // CommonPlayerTracker.respawnEvent sends it on NeoForge's PlayerRespawnEvent.
+  if (def.loader === "neoforge") check("  Mekanism is told of the rising", told, true);
+  for (const c of ["gamerule keepInventory false", `clear ${NAME}`, `tp ${NAME} 8.5 @100 8.5`]) await me.command(c);
+  await Bun.sleep(1500);
+  await ground(me);
+  me.walk(8.5, 100, 8.5);
+}
+/** `CommonPlayerTickHandler.onEntityAttacked`: a scuba mask and a tank that holds oxygen cancel magic damage. */
+async function scuba(me: Me) {
+  const magic = async () => {
+    await me.command(`effect give ${NAME} minecraft:instant_health 1 10`);
+    await Bun.sleep(600);
+    await me.command(`effect give ${NAME} minecraft:instant_damage`);
+    await Bun.sleep(600);
+    return number(me, "Health");
+  };
+  await me.command("gamerule naturalRegeneration false");
+  check("magic takes six points", await magic(), 14);
+  await me.command(`item replace entity ${NAME} armor.head with mekanism:scuba_mask`);
+  await me.command(`item replace entity ${NAME} armor.chest with mekanism:scuba_tank[mekanism:chemicals={chemical_tanks:[{id:"mekanism:oxygen",amount:20000L}]},mekanism:scuba_tank_mode=true]`);
+  await Bun.sleep(600);
+  check("  and nothing through a scuba mask and tank", await magic(), 20);
+  for (const c of ["gamerule naturalRegeneration true", `clear ${NAME}`]) await me.command(c);
+}
 /** After a restart: what the mods gave is still there and still works. */
 async function again(me: Me) {
   check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
@@ -295,6 +332,7 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("the client is told its speed", amounts.get("techreborn:nano_saber_attack_speed"), 3);
     await suit(me);
     await body(me);
+    await epitaph(me);
     await warp(me);
     // RebornCoreCommands.flySpeed: a twentieth for each.
     me.type("/reborncore flyspeed 3");
@@ -315,6 +353,8 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("an empty one's blow", await blow(me), 5);
     check("  and it digs nothing", (await dig(me, "minecraft:stone", 1000)).gone, false);
     await body(me);
+    await epitaph(me);
+    await scuba(me);
     await warp(me);
     await me.command("fill 7 @100 7 9 @102 9 minecraft:water");
     await Bun.sleep(3000);

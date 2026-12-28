@@ -98,6 +98,8 @@ pub struct PackSide {
     difficulty: Option<u8> = .None
     /// What the held item said to the last question whether it lets a creative player break a block.
     may: bool = true
+    /// The amount of a blow as the mods left it when they were last told of harm, below 0 when they refused it.
+    harmed: f32 = 0.0f32
 }
 
 /// @derived JVMS §6.5 invokevirtual
@@ -999,6 +1001,8 @@ priv enum PackDeed {
     Struck { client: Option<u64> },
     /// Whether the tool in hand lets its player break `state` at `pos` in creative.
     May { pos: mc_world.BlockPos, state: u32 },
+    /// The Blood server is harming the player, or has raised them.
+    Harmed { harm: PackHarm },
 }
 
 /// The double's arm is as far into its swing as the player's: the game starts no new one in the first half of the last, and
@@ -1061,6 +1065,13 @@ priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host:
             let broken = pack_block_state(mut host, state)?
             let where_at = pack_pos(mut host, pos)?
             host.pack.side.may = pack_call(mut host, item, "method_7885", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_1657;)Z", [.Ref { id: broken }, .Ref { id: level }, .Ref { id: where_at }, .Ref { id: player }])? is .Some(.Int { v }) && v != 0i32
+        }
+        .Harmed { harm } => {
+            let told = harm
+            for s in 0u64..slots.len() {
+                if slots[s].active && slots[s].conn.entity_id == harm.attacker && pack_player_at(host, slots[s].conn.id) is .Some(by) { told.by = host.pack.side.players[by].player }
+            }
+            pack_harm(player, told, mut host)?
         }
     }
     pack_take_swing(mut slots[idx].conn, player, host)
