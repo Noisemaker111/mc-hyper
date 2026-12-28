@@ -100,3 +100,68 @@ test "a kill counts by what was killed, from how far, and with what" {
         host.release()
     }
 }
+
+/// One advancement for being in a structure.
+priv fn asks_for(mut host: WorldHost, name: str) {
+    data_file(mut host, "advancement/find/$name", r#"{"criteria":{"in":{"trigger":"minecraft:location","conditions":{"player":[{"condition":"minecraft:entity_properties","entity":"this","predicate":{"location":{"structures":"minecraft:NAME"}}}]}}}}"#.replace("NAME", name))
+}
+
+/// A player who stands somewhere, long enough to be asked where.
+priv fn stand(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, x: i32, y: i32, z: i32) needs { std.sys.Fs } {
+    slots[0u64].conn.dimension = dim
+    slots[0u64].conn.x = x.to_f64() + 0.5
+    slots[0u64].conn.y = y.to_f64()
+    slots[0u64].conn.z = z.to_f64() + 0.5
+    for _ in 0u64..20u64 {
+        host.world_age += 1i64
+        step_advancements(mut slots, mut host)
+    }
+}
+
+test "a player is in a structure where one of its pieces is, be it saved with the chunk or laid out by the generator" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(1, 1u64)
+        asks_for(mut host, "stronghold")
+        asks_for(mut host, "fortress")
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0u64].active = true
+        slots[0u64].conn.phase = ConnPhase.Play
+
+        // Chunk 0, 0 was saved as reached by a stronghold that begins in chunk 1, 0.
+        let here = anvil.NbtCompound.new()
+        let reaching = anvil.NbtCompound.new()
+        reaching.push("minecraft:stronghold", .LongArray { items: [1i64] })
+        here.push("References", .Compound { compound: reaching })
+        let piece = anvil.NbtCompound.new()
+        piece.push("BB", .IntArray { items: [2, 10, 2, 20, 14, 6] })
+        let start = anvil.NbtCompound.new()
+        start.push("Children", .List { list: anvil.NbtList { element_type: 10u8, items: [.Compound { compound: piece }] } })
+        let starts = anvil.NbtCompound.new()
+        starts.push("minecraft:stronghold", .Compound { compound: start })
+        let there = anvil.NbtCompound.new()
+        there.push("starts", .Compound { compound: starts })
+        let told: [(i32, anvil.NbtCompound); 2] = [(0, here), (1, there)]
+        for (cx, what) in told {
+            let chunk = anvil.NbtCompound.new()
+            chunk.push("structures", .Compound { compound: what.clone() })
+            let at = host.ensure_chunk_loaded(mc_world.ChunkPos { x: cx, z: 0 })
+            host.chunk_cache[at].base_nbt_bytes = anvil.encode_nbt(anvil.NbtRoot.unnamed(chunk))
+        }
+        stand(mut slots, mut host, DIM_OVERWORLD, 3, 15, 3)
+        assert(!done_with(slots[0u64].conn, "minecraft:find/stronghold"))
+        stand(mut slots, mut host, DIM_OVERWORLD, 3, 14, 3)
+        assert(done_with(slots[0u64].conn, "minecraft:find/stronghold"))
+
+        let fortress: u64 = for i in 0u64..overworld.STRUCTURE_NAMES.len() { if overworld.STRUCTURE_NAMES[i] == "fortress" { break i } } else { 0u64 }
+        host.nether_gen.make_ready()
+        let (fx, fz) = host.nether_gen.land.nearest(fortress, false, 0, 0, 20) ?? (0, 0)
+        let pieces = host.nether_gen.land.pieces_over(fx >> 4, fz >> 4)
+        let b: overworld.Box = for (which, b) in pieces.view_of() { if which == fortress { break b } } else { overworld.Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 } }
+        assert(b.y1 > 0)
+        stand(mut slots, mut host, DIM_NETHER, b.x0, 200, b.z0)
+        assert(!done_with(slots[0u64].conn, "minecraft:find/fortress"))
+        stand(mut slots, mut host, DIM_NETHER, b.x0, b.y0, b.z0)
+        assert(done_with(slots[0u64].conn, "minecraft:find/fortress"))
+        host.release()
+    }
+}
