@@ -52,6 +52,9 @@ final class AskSociety {
                 for (String k : was.keySet()) if (!now.containsKey(k)) out.put("world." + k, "gone");
                 if (more != null) more.say(out);
                 AskCommands.sent(out);
+                // The game keeps scores by hash, so who is told first means nothing.
+                if (out.get("sent.set_score") instanceof String s) out.put("sent.set_score", Stream.of(s.split("\\+")).sorted().collect(Collectors.joining("+")));
+                if (scoresOnly) out.keySet().removeIf(k -> !k.equals("answer") && !k.equals("heard") && !k.startsWith("world.score."));
                 return out;
             } finally { of[0] = null; Vanilla.server.getPlayerList().getPlayers().clear(); AskCommands.undo(); AskCommands.hero = null; AskHolders.again(); raids().clear(); }
         });
@@ -127,7 +130,8 @@ final class AskSociety {
             ask("villager/eatAndDigestFood", "has=" + food + " fed=" + full, 1, fed, me, () -> { ((Villager) me[0]).eatAndDigestFood(); return null; }, null); ask("villager/canBreed", "has=" + food + " fed=" + full, 1, fed, me, () -> ((Villager) me[0]).canBreed(), null);
         }
         ask("villager/canBreed", "has=bread:3 fed=12 age=-100", 1, () -> { var v = folk(1, 1); me[0] = v; Vanilla.set(Villager.class, v, "foodLevel", 12); v.setAge(-100); }, me, () -> ((Villager) me[0]).canBreed(), null);
-        for (int s = 0; s < 3; s++) for (long last : new long[] { 0, 5000 }) ask("villager/gossip", "other=minor_positive:25,major_negative:30 last=" + last + " at=5100", Scene.seed(s), () -> { me[0] = folk(1, 1); var o = folk(2, 1); o.getGossips().add(hero.getUUID(), GossipType.MINOR_POSITIVE, 25); o.getGossips().add(hero.getUUID(), GossipType.MAJOR_NEGATIVE, 30); Vanilla.set(Villager.class, me[0], "lastGossipTime", last); }, me, () -> { ((Villager) me[0]).gossip(level, (Villager) AskMobs.made.getLast(), 5100); return null; }, null);
+        // One kind at a time: the game keeps them by address, so which of two is passed on differs from one run to the next.
+        for (var kind : GossipType.values()) for (int much : new int[] { 3, 20 }) for (long last : new long[] { 0, 5000 }) ask("villager/gossip", "other=" + kind.getSerializedName() + ":" + much + " last=" + last + " at=5100", 1, () -> { me[0] = folk(1, 1); var o = folk(2, 1); o.getGossips().add(hero.getUUID(), kind, much); Vanilla.set(Villager.class, me[0], "lastGossipTime", last); }, me, () -> { ((Villager) me[0]).gossip(level, (Villager) AskMobs.made.getLast(), 5100); return null; }, null);
         for (int n : new int[] { 1, 2, 3, 5 }) for (int s = 0; s < 2; s++) for (boolean slept : new boolean[] { true, false }) ask("villager/spawnGolemIfNeeded", "villagers=" + n + " want=3 slept=" + slept, Scene.seed(s), () -> { for (int i = 0; i < n; i++) { var v = folk(i, 1); if (i == 0) me[0] = v; if (slept) { v.getBrain().setMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.LAST_SLEPT, 900L); v.getBrain().setMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.LAST_WORKED_AT_POI, 900L); } } }, me, () -> { ((Villager) me[0]).spawnGolemIfNeeded(level, 1000, 3); return null; }, null);
         for (var job : BuiltInRegistries.VILLAGER_PROFESSION.holders().toList()) { String got = Watch.thrice("wants", () -> { try { var v = folk(1, 1); v.setVillagerData(new VillagerData(VillagerType.PLAINS, job.value(), 1)); return new TreeMap<>(Map.of("yes", BuiltInRegistries.ITEM.holders().filter(i -> v.wantsToPickUp(new ItemStack(i.value()))).map(i -> i.key().location().getPath()).sorted().collect(Collectors.joining(",")))); } finally { AskMobs.clean(); } }); Scene.question("villager/wantsToPickUp", "job=" + job.key().location().getPath() + " among=every-item", got); }
         for (String by : List.of("player", "zombie")) ask("villager/setLastHurtByMob", "by=" + by, 1, () -> me[0] = folk(1, 1), me, () -> { ((Villager) me[0]).setLastHurtByMob(by.equals("player") ? hero : (LivingEntity) AskMobs.helper(EntityType.ZOMBIE, 3, 0)); return ((Villager) me[0]).getPlayerReputation(hero); }, null);
@@ -135,6 +139,9 @@ final class AskSociety {
     static final Entity[] me2 = { null };
 
     // ---- scoreboards ----
+
+    /** Set where a whole tick or a death of the player's is lived through for what it scores: what else those do is asked of players themselves. */
+    static boolean scoresOnly;
 
     static ServerScoreboard board() { return Vanilla.server.getScoreboard(); }
     static Objective goal(String name, String by) { return board().addObjective(name, ObjectiveCriteria.byName(by).orElseThrow(), Component.literal("Shown"), ObjectiveCriteria.byName(by).orElseThrow().getDefaultRenderType(), false, null); }
@@ -155,6 +162,7 @@ final class AskSociety {
         ask("scoreboard/loadPlayerScores", "", 1, one, me, () -> { var l = (ListTag) call(Scoreboard.class, board(), "savePlayerScores", Vanilla.registries); board().resetAllPlayerScores(a); board().resetAllPlayerScores(hero); call(Scoreboard.class, board(), "loadPlayerScores", l, Vanilla.registries); return null; }, null);
         for (var f : new TreeMap<>(Map.of("blank", BlankFormat.INSTANCE, "fixed", new FixedFormat(Component.literal("much")), "styled", new StyledFormat(net.minecraft.network.chat.Style.EMPTY.withColor(ChatFormatting.RED)))).entrySet()) ask("scoreboard-number/" + f.getKey(), "", 1, seen, me, () -> { board().getObjective("points").setNumberFormat(f.getValue()); board().getOrCreatePlayerScore(a, board().getObjective("points")).numberFormatOverride(f.getValue()); return Watch.said(f.getValue().format(12)); }, null);
         // Each thing a score can count by itself, and what makes it count.
+        scoresOnly = true;
         for (String by : ObjectiveCriteria.getCustomCriteriaNames().stream().sorted().toList()) {
             var c = ObjectiveCriteria.byName(by).orElseThrow();
             for (String act : List.of("tick", "hurt", "die", "kill", "level", "team-kill", "killed-by-team")) {
@@ -171,6 +179,7 @@ final class AskSociety {
         }
         // Who sees whose name, and who pushes whom.
         for (var v : Team.Visibility.values()) for (boolean same : new boolean[] { true, false }) for (boolean sees : new boolean[] { true, false }) ask("team-rule/visibility~" + v.name, "same=" + same + " sees-friends=" + sees, 1, () -> { var t = board().addPlayerTeam("reds"); t.setNameTagVisibility(v); t.setDeathMessageVisibility(v); t.setSeeFriendlyInvisibles(sees); board().addPlayerToTeam(hero.getScoreboardName(), t); AskMobs.called = new UUID(8, 1); var o = AskMobs.make(EntityType.PLAYER, 3, 2, 0); AskMobs.called = null; if (same) board().addPlayerToTeam("ear", t); hero.setInvisible(true); }, me, () -> { hero.die(level.damageSources().fall()); return "options:" + board().getPlayerTeam("reds").packOptions(); }, null);
+        scoresOnly = false;
         for (var c : Team.CollisionRule.values()) for (String o : List.of("reds", "blues", "none")) ask("team-rule/collision~" + c.name, "other=" + o, 1, () -> { var t = board().addPlayerTeam("reds"); t.setCollisionRule(c); board().addPlayerTeam("blues"); var x = AskMobs.helper(EntityType.COW, 0.2, 0); me[0] = AskMobs.helper(EntityType.PIG, 0, 0); board().addPlayerToTeam(me[0].getScoreboardName(), t); if (!o.equals("none")) board().addPlayerToTeam(x.getScoreboardName(), board().getPlayerTeam(o)); }, me, () -> level.getEntities(me[0], me[0].getBoundingBox().inflate(1), EntitySelector.pushableBy(me[0])).stream().map(Watch::kind).sorted().collect(Collectors.joining(",", "pushes:", "")), null);
     }
 
