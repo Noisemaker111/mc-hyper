@@ -125,6 +125,58 @@ priv struct Found {
     used: u64
 }
 
+/// A selector in a single score position must promise at most one result,
+/// even when no entity in this particular world matches it.
+/// @derived net/minecraft/commands/arguments/ScoreHolderArgument.parse
+priv fn many_holders(token: str) -> bool {
+    if !token.starts_with("@") { return false }
+    if token.len() > 3u64 && token.ends_with("]") {
+        for part in split_outside(token[3u64..token.len() - 1u64].clone(), ',') {
+            let bits = part.split("=")
+            if bits.len() == 2u64 && bits[0].trim() == "limit" { return bits[1].trim() != "1" }
+        }
+    }
+    token.starts_with("@a") || token.starts_with("@e")
+}
+
+/// Resolve both arguments even if the first score has never been assigned.
+/// @derived net/minecraft/server/commands/ExecuteCommand.checkScore
+priv fn read_score(asker: Asker, who: str, objective: str, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Option<i32>, str> {
+    let names = match score_holders(who, asker, slots, host) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    if names.len() != 1u64 { return .Err(refused("argument.entity.toomany", [])) }
+    if host.scores.objective_at(objective).is_none() { return .Err(refused("arguments.objective.notFound", [objective.clone()])) }
+    let .Some(i) = host.scores.score_at(names[0], objective) else { return .Ok(.None) }
+    .Ok(.Some(host.scores.scores[i].value))
+}
+
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds$Ints.fromReader
+priv fn score_bounds(written: str) -> Option<(i32, i32)> {
+    let parts = written.split("..")
+    if parts.len() > 2u64 || written == ".." || written.is_empty() { return .None }
+    let low: i64 = if parts[0].is_empty() { -2147483648i64 } else { std.num.parse_i64(parts[0]) catch { _ => return .None } }
+    let high: i64 = if parts.len() == 1u64 { low } else if parts[1].is_empty() { 2147483647i64 } else { std.num.parse_i64(parts[1]) catch { _ => return .None } }
+    if low < -2147483648i64 || high > 2147483647i64 || low > high { return .None }
+    .Some((low.to_i32(), high.to_i32()))
+}
+
+/// @derived net/minecraft/world/level/Level.isInWorldBounds
+fn outside_world(pos: mc_world.BlockPos) -> bool {
+    pos.y < mc_world.CHUNK_MIN_Y || pos.y >= mc_world.CHUNK_MAX_Y || pos.x < -30000000 || pos.x >= 30000000 || pos.z < -30000000 || pos.z >= 30000000
+}
+
+/// The parser consumes these arguments even when a selector finds nobody.
+priv fn condition_length(words: [str]) -> u64 {
+    match words[0] {
+        "score" => if words.len() > 3u64 && words[3] == "matches" { 5u64 } else { 6u64 },
+        "items" => if words.len() > 1u64 && words[1] == "block" { 7u64 } else { 5u64 },
+        "data" => if words.len() > 1u64 && words[1] == "block" { 6u64 } else { 4u64 },
+        "block" | "biome" => 5u64,
+        "blocks" => 11u64,
+        "loaded" => 4u64,
+        _ => 2u64,
+    }
+}
+
 /// @derived net/minecraft/server/commands/ExecuteCommand.addConditionals
 priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<Found, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let cut: str = refused("command.unknown.command", [])
@@ -132,6 +184,7 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
         "block" => {
             if words.len() < 5u64 { return .Err(cut) }
             let .Some(pos) = block_argument(words[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
+            if outside_world(pos) { return .Err(refused("argument.pos.outofworld", [])) }
             let here = try host.get_block_in_dim(asker.dim, pos)
             let .Ok(state) = here else { return .Err(refused("argument.pos.unloaded", [])) }
             let spec: str = words[4]
@@ -193,7 +246,25 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
             }
             .Ok(Found { many: .Some(many), yes: many > 0u64, used: 5u64 })
         },
-        "blocks" | "score" | "predicate" | "biome" | "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
+        "score" => {
+            if words.len() < 5u64 { return .Err(cut) }
+            let left = match read_score(asker, words[1], words[2], slots, host) { .Ok(n) => n, .Err(why) => return .Err(why) }
+            if words[3] == "matches" {
+                let .Some((low, high)) = score_bounds(words[4]) else { return .Err(refused("argument.range.empty", [])) }
+                let yes = left is .Some(n) && n >= low && n <= high
+                return .Ok(Found { many: .None, yes, used: 5u64 })
+            }
+            if words.len() < 6u64 { return .Err(cut) }
+            let right = match read_score(asker, words[4], words[5], slots, host) { .Ok(n) => n, .Err(why) => return .Err(why) }
+            let yes = if left is .Some(a) && right is .Some(b) {
+                match words[3] {
+                    "=" => a == b, "<" => a < b, ">" => a > b, "<=" => a <= b, ">=" => a >= b,
+                    _ => return .Err(refused("command.unknown.argument", [])),
+                }
+            } else { false }
+            .Ok(Found { many: .None, yes, used: 6u64 })
+        },
+        "blocks" | "predicate" | "biome" | "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
         _ => .Err(refused("command.unknown.argument", [])),
     }
 }
@@ -267,14 +338,33 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 at += 2u64
             },
             "if" | "unless" => {
-                let used: u64 = 1u64
+                if rest[0] == "score" {
+                    for arg in [1u64, 4u64] {
+                        if rest.len() <= arg || arg == 4u64 && rest[3] == "matches" { break }
+                        if many_holders(rest[arg]) {
+                            let end = at + 2u64 + arg
+                            return (argument_failure(std.text.join(tokens[0u64..end].to_vec(), " "), " ${std.text.join(tokens[end..tokens.len()].to_vec(), " ")}", "argument.entity.toomany", []), false)
+                        }
+                    }
+                }
+                let used: u64 = condition_length(rest)
                 let reply: str = ""
                 for one in now.view_of() {
-                    let found = match look(one, rest, slots, mut host) { .Ok(f) => f, .Err(why) => return (if why == refused("command.unknown.command", []) { unknown_command(line) } else { why }, false) }
+                    let found = match look(one, rest, slots, mut host) {
+                        .Ok(f) => f,
+                        .Err(why) => {
+                            if why == refused("command.unknown.command", []) { return (unknown_command(line), false) }
+                            // A failed redirect drops this source without calling the final command.
+                            if why.starts_with("$REFUSED_MARK$WORDED_MARK") && rest.len() > used { continue }
+                            host.command_value = .Some(0)
+                            return (why, false)
+                        },
+                    }
                     used = found.used
                     let yes: bool = found.yes == (word == "if")
                     if yes { next.push(one.clone()) }
                     if at + 1u64 + used < tokens.len() { continue }
+                    host.command_value = .Some(if !yes { 0 } else if word == "if" { (found.many ?? 1u64).to_i32() } else { 1 })
                     reply = also(reply, match found.many {
                         .Some(many) => if word == "if" {
                             if yes { worded("commands.execute.conditional.pass_count", ["$many"]) } else { refused("commands.execute.conditional.fail", []) }

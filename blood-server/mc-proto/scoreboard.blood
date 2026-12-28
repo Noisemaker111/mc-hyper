@@ -73,7 +73,7 @@ priv fn display_slot(name: str) -> Option<i32> {
 }
 
 /// @derived net/minecraft/world/scores/Scoreboard.getObjective
-priv fn ScoreBoard.objective_at(board: ScoreBoard, name: str) -> Option<u64> {
+fn ScoreBoard.objective_at(board: ScoreBoard, name: str) -> Option<u64> {
     for i in 0u64..board.objectives.len() {
         if board.objectives[i].name == name { return .Some(i) }
     }
@@ -461,21 +461,27 @@ priv fn number_format(words: str) -> Result<Option<anvil.NbtTag>, str> {
     .Err("Usage: <blank|fixed <text>|styled <style>>")
 }
 
-/// Whose scores `targets` means: `*` for everybody with one, a selector for players, any other word for
+/// Whose scores `targets` means: `*` for everybody with one, a selector for entities, any other word for
 /// itself, so that a score can be held by no player at all.
 ///
 /// @derived net/minecraft/commands/arguments/ScoreHolderArgument.getNames
 fn holders_named(token: str, actor: Option<u64>, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<str>, str> {
+    score_holders(token, asker_of(slots, actor, host), slots, host)
+}
+
+/// Players keep scores under their name, every other entity under its UUID.
+/// @derived net/minecraft/world/entity/Entity.getScoreboardName
+fn score_holders(token: str, asker: Asker, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<str>, str> {
     if token == "*" {
         let all: Vec<str> = []
         for s in host.scores.scores.view_of() { if !all.contains(s.holder) { all.push(s.holder.clone()) } }
         return if all.is_empty() { .Err("No relevant score holders could be found") } else { .Ok(move all) }
     }
     if !token.starts_with("@") { return .Ok([token.clone()]) }
-    match players_named(slots, token, actor, host) {
+    match entities_named(slots, token, asker, host) {
         .Ok(found) => {
             let names: Vec<str> = []
-            for who in found.view_of() { names.push(slots[who].conn.username.clone()) }
+            for p in found.view_of() { names.push(if p.player_slot().is_some() { p.name.clone() } else { mob_uuid(host, p.id) }) }
             .Ok(move names)
         },
         .Err(why) => .Err(why.clone()),
