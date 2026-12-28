@@ -265,6 +265,19 @@ fn looks_at(pos: mc_world.BlockPos, x: f64, z: f64) -> f32 {
     round.to_f32()
 }
 
+/// @derived net/minecraft/server/level/ServerPlayer.isReachableBedBlock
+priv fn bed_in_range(conn: ConnState, pos: mc_world.BlockPos) -> bool {
+    std.f64.abs(conn.x - pos.x.to_f64() - 0.5) <= 3.0
+        && std.f64.abs(conn.y - pos.y.to_f64()) <= 2.0
+        && std.f64.abs(conn.z - pos.z.to_f64() - 0.5) <= 3.0
+}
+
+/// @derived net/minecraft/world/level/block/BedBlock.useWithoutItem
+priv fn bed_message(mut conn: ConnState, reason: str) {
+    let bar = encode_overlay_translated("block.minecraft.bed.$reason")
+    send_packet(mut conn, S2C_SYSTEM_CHAT, bar.view_of())
+}
+
 /// Handles right-clicking a bed block (`BedBlock.useWithoutItem`).
 ///
 /// @derived net/minecraft/world/level/block/BedBlock.useWithoutItem
@@ -279,22 +292,35 @@ pub fn try_use_bed(
     let dim: u8 = slots[actor_idx].conn.dimension
     let ack = encode_ack_block_change(sequence)
     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-    send_animate_self_and_watchers(mut slots, actor_idx, 0u8)
-    if dim != DIM_OVERWORLD {
-        let (hx, hz) = facing_dx_dz(shape_prop(state, "facing"))
-        let head: mc_world.BlockPos = if shape_prop(state, "part") == "foot" { mc_world.BlockPos { x: pos.x + hx, y: pos.y, z: pos.z + hz } } else { pos }
-        let foot = mc_world.BlockPos { x: head.x - hx, y: head.y, z: head.z - hz }
-        change_in(mut host, dim, head, mc_world.AIR_STATE, 3u32)
-        if kind_of(peek(host, dim, foot)) == KIND_BED { change_in(mut host, dim, foot, mc_world.AIR_STATE, 3u32) }
-        bad_spawn_bursts(mut host, dim, head, false)
-        return true
-    }
-
     let (dx, dz) = facing_dx_dz(shape_prop(state, "facing"))
     let head_pos: mc_world.BlockPos = if shape_prop(state, "part") == "foot" {
         mc_world.BlockPos { x: pos.x + dx, y: pos.y, z: pos.z + dz }
-    } else {
-        pos
+    } else { pos }
+    let head = peek(host, dim, head_pos)
+    // A foot left without the other half consumes the click silently.
+    if short_name(head) != short_name(state) { return true }
+    let foot = mc_world.BlockPos { x: head_pos.x - dx, y: head_pos.y, z: head_pos.z - dz }
+    swing_arm(mut slots, actor_idx, false, true)
+    if dim != DIM_OVERWORLD {
+        change_in(mut host, dim, head_pos, mc_world.AIR_STATE, 3u32)
+        if short_name(peek(host, dim, foot)) == short_name(state) { change_in(mut host, dim, foot, mc_world.AIR_STATE, 3u32) }
+        bad_spawn_bursts(mut host, dim, head_pos, false)
+        return true
+    }
+    if is_on(head, "occupied") {
+        bed_message(mut slots[actor_idx].conn, "occupied")
+        return true
+    }
+    if slots[actor_idx].conn.sleeping || slots[actor_idx].conn.is_dead { return true }
+    if !bed_in_range(slots[actor_idx].conn, head_pos) && !bed_in_range(slots[actor_idx].conn, foot) {
+        bed_message(mut slots[actor_idx].conn, "too_far_away")
+        return true
+    }
+    for half in [head_pos, foot] {
+        if state_around(host.books.pack.facts, peek(host, dim, step(half, UP))) & FACT_SUFFOCATES != 0u16 {
+            bed_message(mut slots[actor_idx].conn, "obstructed")
+            return true
+        }
     }
 
     // Set spawn point to bed head if changed
@@ -312,8 +338,7 @@ pub fn try_use_bed(
     }
 
     if !can_sleep_now(host) {
-        let bar = encode_overlay_translated("block.minecraft.bed.no_sleep")
-        send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, bar.view_of())
+        bed_message(mut slots[actor_idx].conn, "no_sleep")
         return true
     }
 
@@ -410,4 +435,31 @@ pub fn step_sleep(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             }
         }
     }
+}
+
+test "a bed only changes spawn after checking its head, occupation and clearance" {
+    let host = WorldHost.generate(0, 42u64)
+    host.day_time = 6000i64
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    let foot = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let head = step(foot, NORTH)
+    let state = shape_with(shape_with(block_named("red_bed"), "facing", "north"), "part", "foot")
+    let pillow = shape_with(state, "part", "head")
+    slots[0].conn.x = 8.5
+    slots[0].conn.y = 100.0
+    slots[0].conn.z = 10.5
+    let _ = try host.set_block(foot, state)
+    assert try_use_bed(mut slots, 0u64, foot, state, NO_SEQUENCE, mut host)
+    assert slots[0].conn.respawn_pos.is_none() && slots[0].conn.swing.is_none()
+    let _ = try host.set_block(head, with_flag(pillow, "occupied", true))
+    assert try_use_bed(mut slots, 0u64, foot, state, NO_SEQUENCE, mut host)
+    assert slots[0].conn.respawn_pos.is_none() && slots[0].conn.swing.is_some()
+    let _ = try host.set_block(head, pillow)
+    let _ = try host.set_block(step(foot, UP), mc_world.STONE_STATE)
+    assert try_use_bed(mut slots, 0u64, foot, state, NO_SEQUENCE, mut host)
+    assert slots[0].conn.respawn_pos.is_none()
+    let _ = try host.set_block(step(foot, UP), mc_world.AIR_STATE)
+    assert try_use_bed(mut slots, 0u64, foot, state, NO_SEQUENCE, mut host)
+    assert slots[0].conn.respawn_pos == .Some(head) && !slots[0].conn.sleeping
+    host.release()
 }
