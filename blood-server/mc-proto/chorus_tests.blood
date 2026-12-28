@@ -1,0 +1,30 @@
+namespace mc_proto
+
+test "chorus lands on dry ground with room and the item stays on cooldown for twenty ticks" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.x = 8.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 8.5
+        slots[0].conn.fall_distance = 9.0f32
+        slots[0].conn.personal = JavaRandom.from_long(1i64)
+        let ground = mc_world.BlockPos { x: 8, y: 199, z: 8 }
+        let _ = try host.set_block(ground, block_named("stone"))
+        assert fruit_landing(host, slots[0].conn, 8.5, 206.0, 8.5) == .Some(200.0)
+        let _ = try host.set_block(step(ground, UP), block_named("water"))
+        assert fruit_landing(host, slots[0].conn, 8.5, 206.0, 8.5) is .None
+        let _ = try host.set_block(step(ground, UP), mc_world.AIR_STATE)
+        let _ = try host.set_block(off(ground, 0, 2, 0), block_named("stone"))
+        assert fruit_landing(host, slots[0].conn, 8.5, 200.0, 8.5) is .None
+        eat_chorus(mut slots, 0u64, host, ITEM_CHORUS_FRUIT)
+        assert slots[0].conn.x != 8.5 && slots[0].conn.fall_distance == 0.0f32
+        for _ in 0u64..19u64 { step_item_delays(mut slots[0].conn) }
+        assert cooling(slots[0].conn, ITEM_CHORUS_FRUIT)
+        step_item_delays(mut slots[0].conn)
+        assert !cooling(slots[0].conn, ITEM_CHORUS_FRUIT)
+        host.release()
+    }
+}
