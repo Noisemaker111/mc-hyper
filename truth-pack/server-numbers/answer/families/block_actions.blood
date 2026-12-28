@@ -66,7 +66,11 @@ priv fn observed_contents(host: WorldHost, pos: mc_world.BlockPos, mut keys: Map
     let bytes = host.block_entities.nbt_at(pos, host.books)
     if bytes.is_empty() { return }
     let .Ok(saved) = try anvil.decode_nbt(bytes.view_of()) else { return }
-    if saved.value.get_view("Items") is .Some(items) { asked_flat_one("at:0,0,0.Items", items, mut keys) }
+    let tags = unpacked(saved.value.clone())
+    for entry in tags.entries.view_of() {
+        if entry.name == "x" || entry.name == "y" || entry.name == "z" || entry.name == "id" { continue }
+        asked_flat_one("at:0,0,0.${entry.name}", entry.tag, mut keys)
+    }
 }
 
 fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
@@ -87,6 +91,8 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
     let side = way_of(asked_word(words, "face"))
     if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     asked_scene(mut host, mut slots, seed)
+    // Watch resets the id counter before making the player. Orb merging uses the id.
+    host.mobs.next_entity_id = 1002
     slots[1].conn.x = ASKED_X.to_f64() + 0.5
     slots[1].conn.z = ASKED_Z.to_f64() - 1.5
     slots[1].conn.personal = JavaRandom.from_long(seed)
@@ -116,6 +122,7 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
             }
         }
     }
+    let exhausted = slots[1].conn.exhaustion
     let before = asked_wearing(slots[1].conn, mut host.books)
     let seen: Map<str, str> = Map.new<str, str>()
     observed_contents(host, pos, mut before)
@@ -151,19 +158,22 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
         seen.insert("answer", if changed { "true" } else { "false" })
     } else {
         let around = over_and_under(host, DIM_OVERWORLD, pos)
-        let drops = block_loot(mut host, state, around, tool, 0.0f32, false)
+        let inside: Vec<ItemStack> = []
+        if host.block_entities.get_index(pos) is .Some(i) { inside = host.block_entities.entries[i].slots.clone() }
         if method == "block-getDrops" {
+            let bare = block_loot(mut host, state, around, tool, 0.0f32, false)
+            let drops = boxes_filled(mut host.books, bare.view_of(), inside.view_of())
             let names: Vec<str> = []
-            for drop in drops.view_of() { names.push(asked_stack(drop, host.books.extras)) }
+            for drop in drops.view_of() { names.push(asked_stack(drop, host.books.extras).replace("minecraft:", "")) }
             seen.insert("answer", if names.is_empty() { "nothing" } else { std.text.join(names, "+") })
         } else {
-            add_exhaustion(mut slots[1].conn, 0.005f32)
-            for drop in drops.view_of() { pop_out(mut host, pos, drop) }
+            player_harvest(mut slots[1].conn, mut host, DIM_OVERWORLD, pos, state, around, tool, inside.view_of())
             after_break(mut host, pos, state, tool, true)
             left_behind(mut host, pos, state, tool)
         }
     }
     send_world_notes(mut slots, mut host)
+    if slots[1].conn.exhaustion != exhausted { seen.insert("foodExhaustionLevel", asked_number(slots[1].conn.exhaustion.to_f64())) }
     let now = asked_wearing(slots[1].conn, mut host.books)
     observed_contents(host, pos, mut now)
     asked_difference(before, now, mut seen)
@@ -178,7 +188,7 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     let waits = asked_waits(host)
     if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
-    let born = asked_born_at_block(host)
+    let born = observed_spawns(host)
     if !born.is_empty() { seen.insert("came", born.clone()) }
     let diff = std.bytes.Bytes.with_capacity(256u64)
     a.changes(mut host, mut diff, false)
