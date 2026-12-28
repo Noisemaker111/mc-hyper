@@ -1,0 +1,116 @@
+// What is asked of a server about each thing on the list, in commands the game has: the recorder asks stock NeoForge
+// and the scorer asks ours, the same commands in the same order.
+import { gunzipSync } from "node:zlib";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Rcon } from "./rcon.ts";
+import { steady } from "./snbt.ts";
+
+export const RECORDED = join(import.meta.dir, "recorded");
+export type Thing = { kind: string; name: string; more: string[] };
+export const readList = (text: string): Thing[] => text.split("\n").filter(Boolean).map((l) => { const [kind, name, ...more] = l.split("\t"); return { kind: kind!, name: name!, more }; });
+export const recordedList = () => readList(gunzipSync(readFileSync(join(RECORDED, "list.tsv.gz"))).toString());
+
+/** One cell of the stage: its commands, in the order of a batch. `read` answers are what is compared. */
+type At = { x: number; z: number };
+type Question = { thing: string; arrange: (a: At) => string[]; read: (a: At) => string[] };
+/** `ticks`: how long the game is given between arranging a batch and reading it. */
+export type Family = { name: string; wait: number; batch: number; dimension?: boolean; questions: Question[] };
+
+const Y = 100;
+const at = (a: At, dy = 0, dx = 0, dz = 0) => `${a.x + dx} ${Y + dy} ${a.z + dz}`;
+const near = (type: string, a: At) => `@e[type=${type},x=${a.x},y=${Y},z=${a.z},distance=..2.5,limit=1,sort=nearest]`;
+
+export function families(list: Thing[]): Family[] {
+  const of = (kind: string) => list.filter((t) => t.kind === kind);
+  const blocks: Question[] = of("block").map((t) => ({
+    thing: `block/${t.name}`,
+    arrange: (a) => [`setblock ${at(a, -1)} minecraft:stone`, `setblock ${at(a)} ${t.name}`],
+    read: (a) => [
+      `execute if block ${at(a)} ${t.name}`,
+      `data get block ${at(a)}`,
+      // What it drops, by its own loot table and code, put into a barrel beside it.
+      `setblock ${at(a, 0, 2)} minecraft:barrel`,
+      `loot insert ${at(a, 0, 2)} mine ${at(a)} minecraft:netherite_pickaxe`,
+      `data get block ${at(a, 0, 2)} Items`,
+    ],
+  }));
+  const items: Question[] = of("item").map((t) => ({
+    thing: `item/${t.name}`,
+    arrange: (a) => [`summon minecraft:item ${at(a)} {NoGravity:1b,PickupDelay:32767,Item:{id:"${t.name}",count:1}}`],
+    read: (a) => [`data get entity ${near("minecraft:item", a)} Item`],
+  }));
+  const creatures: Question[] = [...of("mob"), ...of("entity")].map((t) => ({
+    thing: `${t.kind}/${t.name}`,
+    arrange: (a) => [`summon ${t.name} ${at(a)} {NoAI:1b,NoGravity:1b,Silent:1b,PersistenceRequired:1b}`],
+    read: (a) => [`data get entity ${near(t.name, a)}`],
+  }));
+  const crafts: Question[] = [], cooks: Question[] = [];
+  const COOKERS: Record<string, string> = { "minecraft:smelting": "minecraft:furnace", "minecraft:blasting": "minecraft:blast_furnace", "minecraft:smoking": "minecraft:smoker" };
+  for (const t of of("recipe")) {
+    const [type = "", grid = ""] = t.more, thing = `recipe/${t.name}`;
+    if (!grid) continue;
+    const put = grid.split(",").map((g) => g.split("=") as [string, string]);
+    if (type === "minecraft:crafting") crafts.push({
+      thing,
+      // A crafter drops what it makes into the barrel it faces, when redstone reaches it.
+      arrange: (a) => [`setblock ${at(a, 0, 0, -1)} minecraft:barrel`, `setblock ${at(a)} minecraft:crafter[orientation=north_up]`,
+        ...put.map(([slot, item]) => `item replace block ${at(a)} container.${slot} with ${item}`), `setblock ${at(a, 0, 1)} minecraft:redstone_block`],
+      read: (a) => [`data get block ${at(a, 0, 0, -1)} Items`],
+    });
+    else if (COOKERS[type]) cooks.push({
+      thing,
+      arrange: (a) => [`setblock ${at(a)} ${COOKERS[type]}`, `item replace block ${at(a)} container.0 with ${put[0]![1]}`, `item replace block ${at(a)} container.1 with minecraft:coal`],
+      read: (a) => [`data get block ${at(a)} Items`],
+    });
+  }
+  const dimensions: Question[] = of("dimension").map((t) => {
+    const inside = (line: string) => `execute in ${t.name} run ${line}`;
+    return {
+      thing: `dimension/${t.name}`,
+      arrange: () => [inside("forceload add 0 0"), inside("setblock 8 200 8 minecraft:stone")],
+      read: () => [inside("execute if block 8 200 8 minecraft:stone"), ...[-60, -32, 0, 32, 63, 64, 96, 128].flatMap((y) => ["air", "stone", "water"].map((b) => inside(`execute if block 8 ${y} 8 minecraft:${b}`)))],
+    };
+  });
+  // Only lines that take no argument can be typed from the list alone.
+  const commands: Question[] = of("command").filter((t) => !t.name.includes("<") && !/^(stop|neoforge (tps|tracking|memory|dump)|spark|c2me|observable)\b/.test(t.name)).map((t) => ({
+    thing: `command/${t.name}`, arrange: () => [], read: () => [t.name],
+  }));
+  return [
+    { name: "blocks", wait: 1, batch: 64, questions: blocks },
+    { name: "items", wait: 0.25, batch: 256, questions: items },
+    { name: "creatures", wait: 0.5, batch: 64, questions: creatures },
+    { name: "crafting", wait: 1, batch: 64, questions: crafts },
+    { name: "cooking", wait: 12, batch: 256, questions: cooks },
+    { name: "dimensions", wait: 5, batch: 1, dimension: true, questions: dimensions },
+    { name: "commands", wait: 0, batch: 64, questions: commands },
+  ];
+}
+
+const clear = [`fill -2 ${Y - 1} -2 62 ${Y + 2} 62 minecraft:air`, "kill @e[type=!minecraft:player]"];
+
+/**
+ * Asks every question and hands each thing's answers to `said` as they come. `shift` moves the stage, so that a second
+ * asking stands elsewhere. It goes on until the server stops answering; what was not reached has no answer.
+ */
+export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing: string, answers: string[]) => void, log: (line: string) => void) {
+  for (const line of ["forceload add -16 -16 80 80", "gamerule doMobSpawning false", "gamerule doDaylightCycle false", "gamerule doWeatherCycle false", "gamerule randomTickSpeed 0", "gamerule sendCommandFeedback true"]) await rcon.command(line);
+  for (const family of all) {
+    const from = performance.now();
+    let n = 0;
+    for (let first = 0; first < family.questions.length; first += family.batch) {
+      const batch = family.questions.slice(first, first + family.batch), side = Math.ceil(Math.sqrt(family.batch));
+      const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
+      for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await rcon.command(line);
+      await Bun.sleep(family.wait * 1000);
+      for (const [i, q] of batch.entries()) {
+        const answers: string[] = [];
+        for (const line of q.read(cell(i))) answers.push(steady(await rcon.command(line)));
+        said(q.thing, answers), n++;
+      }
+      if (!family.dimension) for (const line of clear) await rcon.command(line);
+      if (first && first % (family.batch * 20) === 0) log(`${family.name}: ${n} of ${family.questions.length}`);
+    }
+    log(`${family.name}: ${n} asked in ${((performance.now() - from) / 1000).toFixed(0)} s`);
+  }
+}
