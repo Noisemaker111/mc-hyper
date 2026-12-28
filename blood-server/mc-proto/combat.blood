@@ -156,11 +156,17 @@ pub fn take_damage(
     source_type_id: i32,
     attacker_eid: i32,
     death_reason: str,
-    taken: f32,
+    after_armor: f32,
     glancing: bool,
 ) -> bool {
     let target_eid: i32 = slots[target_idx].conn.entity_id
     wear_armor(mut slots[target_idx].conn, damage, source_type_id)
+    let absorbed = std.num.min(slots[target_idx].conn.absorption, std.num.max(after_armor, 0.0f32))
+    if absorbed > 0.0f32 {
+        slots[target_idx].conn.absorption -= absorbed
+        count(mut slots[target_idx].conn, "damage_absorbed", tenths(absorbed))
+    }
+    let taken = after_armor - absorbed
     let next_hp: f32 = slots[target_idx].conn.health - taken
     if next_hp < 0.0f32 {
         next_hp = 0.0f32

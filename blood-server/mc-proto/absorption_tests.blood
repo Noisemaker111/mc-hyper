@@ -1,0 +1,29 @@
+namespace mc_proto
+
+test "absorption takes the hit before health and disappears on expiry or milk" {
+    let slots: Vec<SessionSlot> = []
+    slots.push(empty_session_slot())
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.spawn_guard = 0
+    slots[0].conn.game_mode = 0
+    slots[0].conn.health = 20.0f32
+    let effect = ActiveEffect { id: EFFECT_ABSORPTION, amplifier: 0, ticks: 2 }
+    carry_effect(mut slots, 0u64, effect)
+    tell_body(mut slots, 0u64)
+    assert slots[0].conn.shown_absorption == 4.0f32
+    assert !apply_damage_to_player(mut slots, 0u64, 3.0f32, DAMAGE_TYPE_MAGIC, 0, "")
+    assert slots[0].conn.health == 20.0f32 && slots[0].conn.absorption == 1.0f32
+    carry_effect(mut slots, 0u64, effect)
+    assert slots[0].conn.absorption == 1.0f32
+    slots[0].conn.hurt_cooldown = 0u8
+    assert !apply_damage_to_player(mut slots, 0u64, 3.0f32, DAMAGE_TYPE_MAGIC, 0, "")
+    assert slots[0].conn.health == 18.0f32 && slots[0].conn.absorption == 0.0f32
+    carry_effect(mut slots, 0u64, ActiveEffect { id: EFFECT_ABSORPTION, amplifier: 3, ticks: 1 })
+    assert slots[0].conn.absorption == 16.0f32
+    step_effects(mut slots)
+    assert slots[0].conn.absorption == 0.0f32
+    carry_effect(mut slots, 0u64, effect)
+    clear_effects(mut slots[0].conn)
+    assert slots[0].conn.absorption == 0.0f32
+}

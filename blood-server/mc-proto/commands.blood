@@ -408,10 +408,16 @@ priv fn is_pairing_chest(state: u32) -> bool {
 /// @derived net/minecraft/commands/arguments/blocks/BlockInput.place
 priv fn put_block_data(spec: str, state: u32, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> bool {
     let at: u64 = spec.find("{") catch { NotFound => return false }
+    let .Some(tags) = read_snbt(spec[at..spec.len()].clone()) else { return false }
+    install_block_data(tags, state, dim, pos, mut host)
+}
+
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.loadWithComponents
+fn install_block_data(source: anvil.NbtCompound, state: u32, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> bool {
+    let tags = source.clone()
     let kind: Option<BlockEntityKind> = block_entity_kind_for_state(state)
     // What the server does not run itself, a banner or a head say, is kept beside its chunk as written.
     if kind.is_none() && host.books.pack.blocks.block_entity_type(state).is_none() { return false }
-    let .Some(tags) = read_snbt(spec[at..spec.len()].clone()) else { return false }
     tags.set("x", anvil.NbtTag.Int { v: pos.x })
     tags.set("y", anvil.NbtTag.Int { v: pos.y })
     tags.set("z", anvil.NbtTag.Int { v: pos.z })
@@ -421,6 +427,12 @@ priv fn put_block_data(spec: str, state: u32, dim: u8, pos: mc_world.BlockPos, m
         // A saved block entity says what it is, and every colour and shape of one says the same.
         for (ends, id) in [("_banner", "minecraft:banner"), ("_head", "minecraft:skull"), ("_skull", "minecraft:skull")] {
             if block.ends_with(ends) { tags.set("id", anvil.NbtTag.String { v: id.clone() }) }
+        }
+        if block == "minecraft:jigsaw" {
+            // Older templates omit priorities. Loaded joints serialize both.
+            for priority in ["selection_priority", "placement_priority"] {
+                if tags.find_index(priority).is_none() { tags.set(priority.clone(), anvil.NbtTag.Int { v: 0 }) }
+            }
         }
         keep_pack_tile(mut host, pos, .Some(tags))
         host.swap_dim(dim)
@@ -604,6 +616,9 @@ pub fn run_command(
         }
     } else if head == "locate" {
         reply = locate_command(tokens.view_of(), actor_idx_opt, slots.view_of(), mut host)
+    } else if head == "place" {
+        reply = place_command(asker, tokens.view_of(), mut host)
+        pack_settle(mut slots, mut host)
     } else if head == "setblock" || head == "fill" {
         reply = set_blocks_command(asker, tokens.view_of(), head == "fill", mut slots, mut host)
         pack_settle(mut slots, mut host)

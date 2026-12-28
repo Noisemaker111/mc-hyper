@@ -41,6 +41,7 @@ const EFFECT_RESISTANCE: i32 = 10
 const EFFECT_WEAKNESS: i32 = 17
 priv const EFFECT_POISON: i32 = 18
 priv const EFFECT_WITHER: i32 = 19
+priv const EFFECT_ABSORPTION: i32 = 21
 const DAMAGE_TYPE_MAGIC: i32 = 25
 const DAMAGE_TYPE_INDIRECT_MAGIC: i32 = 22
 const DAMAGE_TYPE_WITHER: i32 = 45
@@ -238,6 +239,11 @@ pub fn apply_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
     carry_effect(mut slots, target, e)
 }
 
+/// @derived net/minecraft/world/entity/LivingEntity.getMaxAbsorption
+priv fn absorption_limit(conn: ConnState) -> f32 {
+    std.num.clamp(attribute_value(player_changes(conn), ATTR_MAX_ABSORPTION, 0.0), 0.0, 2048.0).to_f32()
+}
+
 /// The effect as carried, an instant one too: `/effect give` shows it, and it does its work on the
 /// next tick.
 ///
@@ -252,6 +258,11 @@ pub fn carry_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
         found = true
     }
     if !found { slots[target].conn.effects.push(e) }
+    // An accepted effect grants its full allowance. A rejected or weaker
+    // effect must not refill hearts that the player has spent.
+    if e.id == EFFECT_ABSORPTION {
+        slots[target].conn.absorption = absorption_limit(slots[target].conn)
+    }
     did(mut slots[target].conn, Feat { trigger: "effects_changed" })
     let pkt = effect_packet(slots[target].conn.entity_id, e, !found)
     send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
@@ -280,6 +291,7 @@ pub fn forget_effect(mut conn: ConnState, id: i32) {
         let last: u64 = conn.effects.len() - 1u64
         conn.effects[i] = conn.effects[last]
         let _popped = try conn.effects.pop()
+        if id == EFFECT_ABSORPTION { conn.absorption = std.num.min(conn.absorption, absorption_limit(conn)) }
         did(mut conn, Feat { trigger: "effects_changed" })
         return
     }
@@ -321,6 +333,7 @@ pub fn clear_effects(mut conn: ConnState) {
         send_packet(mut conn, S2C_REMOVE_MOB_EFFECT, pkt.view_of())
     }
     conn.effects.clear()
+    conn.absorption = std.num.min(conn.absorption, absorption_limit(conn))
     did(mut conn, Feat { trigger: "effects_changed" })
 }
 
@@ -354,6 +367,7 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.effects.is_empty() || !slots[si].conn.acts { continue }
         if slots[si].conn.is_dead {
             slots[si].conn.effects.clear()
+            slots[si].conn.absorption = 0.0f32
             continue
         }
         let i: u64 = slots[si].conn.effects.len()
@@ -377,17 +391,7 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
             if e.ticks < 0 { continue }
             slots[si].conn.effects[i].ticks -= 1
             if slots[si].conn.effects[i].ticks <= 0 {
-                let out = std.bytes.Bytes.with_capacity(8u64)
-                write_varint(mut out, slots[si].conn.entity_id)
-                write_varint(mut out, e.id)
-                let pkt = std.bytes.Bytes.into_vec(move out)
-                send_packet(mut slots[si].conn, S2C_REMOVE_MOB_EFFECT, pkt.view_of())
-                did(mut slots[si].conn, Feat { trigger: "effects_changed" })
-                let last: u64 = slots[si].conn.effects.len() - 1u64
-                if i != last { slots[si].conn.effects[i] = slots[si].conn.effects[last] }
-                let _gone: ActiveEffect = slots[si].conn.effects.pop() catch {
-                    NotFound { .. } => e,
-                }
+                remove_effect(mut slots[si].conn, e.id)
             } else if slots[si].conn.effects[i].ticks % EFFECT_TOLD_EVERY == 0 {
                 let pkt = effect_packet(slots[si].conn.entity_id, slots[si].conn.effects[i], false)
                 send_packet(mut slots[si].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
