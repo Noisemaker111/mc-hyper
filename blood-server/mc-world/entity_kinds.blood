@@ -80,3 +80,158 @@ pub fn entity_is_kept(name: str) -> bool {
         _ => own.ends_with("_boat") || own.ends_with("_raft"),
     }
 }
+
+/// What is true of a kind: a bit of `KIND_FACTS_1211`.
+///
+/// @derived net/minecraft/world/entity/Entity
+pub const KIND_LIVES: u32 = 1u32
+pub const KIND_FIREPROOF: u32 = 2u32
+pub const KIND_UNDEAD: u32 = 4u32
+pub const KIND_DROWNS: u32 = 8u32
+pub const KIND_PUSHED: u32 = 16u32
+pub const KIND_HIT: u32 = 32u32
+pub const KIND_SOLID: u32 = 64u32
+pub const KIND_TELLS_SPEED: u32 = 128u32
+pub const KIND_SAVED: u32 = 256u32
+pub const KIND_SUMMONED: u32 = 512u32
+pub const KIND_SPAWNS_FAR: u32 = 1024u32
+/// It goes when everybody is far away.
+pub const KIND_LEFT_BEHIND: u32 = 2048u32
+pub const KIND_ANIMAL: u32 = 4096u32
+pub const KIND_DROPS_EXPERIENCE: u32 = 8192u32
+pub const KIND_YOUNG_DROP_EXPERIENCE: u32 = 16384u32
+pub const KIND_YOUNG_DROP_LOOT: u32 = 32768u32
+
+/// The row of the generated tables kind `id` is in; none for what a later release added.
+///
+/// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
+priv fn kind_row(id: i32) -> Option<u64> { if id >= 0 && id < OWN_KINDS { .Some(id.to_i64().to_u64()) } else { .None } }
+
+/// @derived none
+priv fn field_number(id: i32, field: u64) -> f32 { (std.num.parse_f64(entity_field(id, field)) catch { _ => 0.0 }).to_f32() }
+
+/// Whether `fact` is true of kind `id`. Of a later release's, whether it lives, is undead or fireproof is known; it is taken
+/// to be like most that live in the rest.
+///
+/// @derived net/minecraft/world/entity/EntityType
+pub fn kind_is(id: i32, fact: u32) -> bool {
+    if kind_row(id) is .Some(at) { return KIND_FACTS_1211[at] & fact != 0u32 }
+    if fact == KIND_UNDEAD { return entity_is(id, "u") }
+    if fact == KIND_FIREPROOF { return entity_is(id, "i") }
+    if fact == KIND_DROWNS { return entity_is(id, "l") && !entity_is(id, "u") }
+    if fact == KIND_ANIMAL { return entity_is(id, "a") }
+    if fact == KIND_SOLID || fact == KIND_LEFT_BEHIND || fact == KIND_YOUNG_DROP_EXPERIENCE || fact == KIND_YOUNG_DROP_LOOT { return false }
+    entity_is(id, "l")
+}
+
+/// @derived net/minecraft/world/entity/EntityType.getWidth
+pub fn kind_width(id: i32) -> f64 { (if kind_row(id) is .Some(at) { KIND_WIDTHS_1211[at] } else { field_number(id, 2u64) }).to_f64() }
+
+/// @derived net/minecraft/world/entity/EntityType.getHeight
+pub fn kind_height(id: i32) -> f64 { (if kind_row(id) is .Some(at) { KIND_HEIGHTS_1211[at] } else { field_number(id, 3u64) }).to_f64() }
+
+/// @derived net/minecraft/world/entity/Entity.getEyeHeight
+pub fn kind_eyes(id: i32) -> f64 { (if kind_row(id) is .Some(at) { KIND_EYES_1211[at] } else { field_number(id, 9u64) }).to_f64() }
+
+/// @derived net/minecraft/world/entity/Entity.maxUpStep
+pub fn kind_step(id: i32) -> f64 { (if kind_row(id) is .Some(at) { KIND_STEPS_1211[at] } else { 0.6f32 }).to_f64() }
+
+/// How many chunks away clients see it.
+///
+/// @derived net/minecraft/world/entity/EntityType.clientTrackingRange
+pub fn kind_seen_from(id: i32) -> i32 { if kind_row(id) is .Some(at) { KIND_SEEN_FROM_1211[at] } else { field_number(id, 4u64).to_i32() } }
+
+/// Every how many ticks clients are told where it is.
+///
+/// @derived net/minecraft/world/entity/EntityType.updateInterval
+pub fn kind_told_every(id: i32) -> i32 { if kind_row(id) is .Some(at) { KIND_TOLD_EVERY_1211[at] } else { field_number(id, 5u64).to_i32() } }
+
+/// The group whose room under the mob cap it takes.
+///
+/// @derived net/minecraft/world/entity/EntityType.getCategory
+pub fn kind_group(id: i32) -> str {
+    let .Some(at) = kind_row(id) else { return if entity_is(id, "a") { "creature" } else { "misc" } }
+    KIND_GROUP_NAMES_1211.split(" ")[KIND_GROUPS_1211[at].to_u64()].clone()
+}
+
+/// What attribute number `attribute` is for kind `id` to begin with; none when it has no such attribute.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/DefaultAttributes.getSupplier
+pub fn kind_attribute(id: i32, attribute: i32) -> Option<f64> {
+    let .Some(at) = kind_row(id) else {
+        for one in entity_field(id, 7u64).split(",") {
+            if one.starts_with("$attribute:") { return .Some(std.num.parse_f64(one.split(":")[1u64]) catch { _ => 0.0 }) }
+        }
+        return .None
+    }
+    let has: u32 = KIND_ATTRIBUTES_1211[at]
+    let bit: u32 = 1u32 << attribute.to_u32()
+    if has & bit == 0u32 { return .None }
+    let before: u32 = has & (bit - 1u32)
+    let n: u64 = KIND_BASES_FROM_1211[at].to_u64()
+    while before != 0u32 {
+        before = before & (before - 1u32)
+        n += 1u64
+    }
+    .Some(ATTRIBUTE_BASES_1211[n])
+}
+
+/// Whether effect number `effect` can take hold of kind `id`.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.canBeAffected
+pub fn kind_takes_effect(id: i32, effect: i32) -> bool {
+    let .Some(at) = kind_row(id) else { return !(entity_is(id, "u") && (effect == 9 || effect == 18)) }
+    (KIND_EFFECT_PROOF_1211[at] >> effect.to_i64().to_u64()) & 1u64 == 0u64
+}
+
+/// Whether damage of type number `harm` does kind `id` nothing whatever.
+///
+/// @derived net/minecraft/world/entity/Entity.isInvulnerableTo
+pub fn kind_is_proof(id: i32, harm: i32) -> bool {
+    let .Some(at) = kind_row(id) else { return false }
+    (KIND_HARM_PROOF_1211[at] >> harm.to_i64().to_u64()) & 1u64 != 0u64
+}
+
+/// The experience a kind is worth, -1 for one to three, and whether what it wears adds to it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getBaseExperienceReward
+pub fn kind_worth(id: i32) -> (i32, bool) {
+    if kind_row(id) is .Some(at) { (KIND_WORTH_1211[at], KIND_GEAR_WORTH_1211[at]) } else if entity_is(id, "a") { (-1, false) } else { (0, false) }
+}
+
+/// How loud its voice is and how many ticks it is quiet after it was heard.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getSoundVolume
+/// @derived net/minecraft/world/entity/Mob.getAmbientSoundInterval
+pub fn kind_loudness(id: i32) -> (f32, i32) { if kind_row(id) is .Some(at) { (KIND_LOUDNESS_1211[at], KIND_QUIET_1211[at]) } else { (1.0f32, 120) } }
+
+/// The slider its sounds are under, by number.
+///
+/// @derived net/minecraft/world/entity/Entity.getSoundSource
+pub fn kind_sound_source(id: i32) -> i32 { if kind_row(id) is .Some(at) { KIND_SOUND_SOURCES_1211[at].to_i32() } else { 6 } }
+
+/// What a kind sounds like when it is hurt (0), dies (1) or is let be (2), on land and at peace; empty for a silence.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getHurtSound
+pub fn kind_voice(id: i32, what: u64) -> str {
+    let .Some(at) = kind_row(id) else {
+        let asks: [str; 3] = ["hurt", "death", "ambient"]
+        return "entity.${entity_field(id, 0u64)}.${asks[what]}"
+    }
+    let said = KIND_VOICES_1211.split("|")[at].split(" ")
+    if what < said.len() { said[what].clone() } else { "" }
+}
+
+/// Whether `item` is food to kind `id`: what it breeds, heals or is tamed on.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.isFood
+pub fn kind_eats(id: i32, item: str) -> bool {
+    let start: str = "${entity_field(id, 0u64)}="
+    for row in ANIMAL_FOODS_1211.split("|") {
+        if !row.starts_with(start) { continue }
+        let foods: str = row[start.len()..row.len()].clone()
+        for food in foods.split(" ") { if food == item { return true } }
+        return false
+    }
+    false
+}

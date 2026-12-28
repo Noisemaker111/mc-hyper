@@ -23,32 +23,28 @@ pub fn send_to_mob_watchers(mut slots: Vec<SessionSlot>, mi: u64, packet_id: i32
     }
 }
 
-/// @derived net/minecraft/world/entity/monster/Monster.getSoundSource
-priv fn mob_sound_source(kind: u8) -> i32 {
-    if mc_tick.mob_kind_is_hostile(kind) || kind == mc_tick.MOB_KIND_ENDERMAN { SOURCE_HOSTILE } else { SOURCE_NEUTRAL }
-}
-
-/// The voice of the mob in slot `mi`: `hurt`, `death`.
+/// What a player sounds like dying or hurt by damage of type `source`: burning, drowning, freezing, pricked or plain.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.playHurtSound
-/// @derived net/minecraft/world/entity/LivingEntity.getVoicePitch
-pub fn mob_cries(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, what: str) {
-    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
-    let pitch: f32 = (note_roll(mut host) - note_roll(mut host)) * 0.2f32 + if host.mobs.mobs.view_of().age[mi] < 0 { 1.5f32 } else { 1.0f32 }
-    let mv = host.mobs.mobs.view_of()
-    let kind: u8 = mv.kind[mi]
-    let loud: f32 = if kind == mc_tick.MOB_KIND_COW || kind == mc_tick.MOB_KIND_WOLF { 0.4f32 } else { 1.0f32 }
-    play_named(mut slots, DIM_OVERWORLD, "entity.${mc_tick.mob_kind_name(kind)}.$what", mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], loud, pitch, 0)
+/// @derived net/minecraft/world/entity/player/Player.getHurtSound
+/// @derived net/minecraft/world/damagesource/DamageEffects
+pub fn player_cry(source: i32, died: bool) -> str {
+    if died { return "entity.player.death" }
+    let types = vanilla_1_21_1_damage_type_ids()
+    match if source < 0 || source.to_u64() >= types.len() { "" } else { types[source.to_u64()].clone() } {
+        "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" | "fireball" | "unattributed_fireball" => "entity.player.hurt_on_fire",
+        "drown" => "entity.player.hurt_drown",
+        "freeze" => "entity.player.hurt_freeze",
+        "sweet_berry_bush" => "entity.player.hurt_sweet_berry_bush",
+        "thorns" => "enchant.thorns.hit",
+        _ => "entity.player.hurt",
+    }
 }
 
 /// What everyone but the hurt player hears: their own client makes the sound itself.
 ///
-/// @derived net/minecraft/world/entity/player/Player.getHurtSound
+/// @derived net/minecraft/world/entity/LivingEntity.playHurtSound
 pub fn player_cries(mut slots: Vec<SessionSlot>, si: u64, source: i32, died: bool) {
-    let name: str = if died { "entity.player.death" }
-        else if source == DAMAGE_TYPE_IN_FIRE || source == DAMAGE_TYPE_ON_FIRE || source == DAMAGE_TYPE_LAVA { "entity.player.hurt_on_fire" }
-        else if source == DAMAGE_TYPE_DROWN { "entity.player.hurt_drown" }
-        else { "entity.player.hurt" }
+    let name: str = player_cry(source, died)
     let dim: u8 = slots[si].conn.dimension
     let x: f64 = slots[si].conn.x
     let y: f64 = slots[si].conn.y
@@ -115,43 +111,12 @@ priv fn is_fleeting(kind: u8) -> bool {
 /// How tall each kind stands.
 ///
 /// @derived net/minecraft/world/entity/EntityType
-pub fn mob_height(kind: u8) -> f64 {
-    match kind {
-        0u8 => 1.4,
-        1u8 => 1.3,
-        2u8 => 0.9,
-        3u8 | 7u8 => 1.95,
-        4u8 => 1.99,
-        5u8 => 1.7,
-        6u8 => 0.7,
-        8u8 => 0.85,
-        9u8 => 1.6,
-        10u8 => 0.5,
-        11u8 => 0.65,
-        12u8 => 0.4,
-        13u8 => 0.9,
-        14u8 => 0.7,
-        15u8 => 2.9,
-        16u8 => 2.7,
-        _ => row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 3u64)),
-    }
-}
+pub fn mob_height(kind: u8) -> f64 { mc_world.kind_height(mc_tick.mob_kind_entity_type(kind)) }
 
 /// How wide each kind is.
 ///
 /// @derived net/minecraft/world/entity/EntityType
-pub fn mob_width(kind: u8) -> f64 {
-    match kind {
-        3u8 | 4u8 | 5u8 | 7u8 | 8u8 | 14u8 | 15u8 => 0.6,
-        6u8 | 10u8 => 0.4,
-        9u8 => 1.3964844,
-        11u8 => 0.7,
-        12u8 => 1.2,
-        13u8 => 0.5,
-        16u8 => 1.4,
-        _ => row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 2u64)),
-    }
-}
+pub fn mob_width(kind: u8) -> f64 { mc_world.kind_width(mc_tick.mob_kind_entity_type(kind)) }
 
 /// Mob flags (index 15): bit four is the raised arms of one going for a player.
 ///
@@ -265,6 +230,7 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     jostle(mut slots, mut host)
     step_animals(mut slots, mut host)
     if host.begun_in < VERSIONED_SINCE { say_attributes_again(mut slots, host) }
+    step_idle_voices(mut slots, mut host)
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of_mut()
         if mv.alive[mi] == mc_tick.MOB_GONE { continue }

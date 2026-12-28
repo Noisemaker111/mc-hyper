@@ -38,10 +38,7 @@ pub fn mob_effect_list(rows: [MobEffect], mob_id: i32) -> Vec<ActiveEffect> {
 /// Zombies and skeletons: poison and regeneration do nothing to them, and healing harms them.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.isInvertedHealAndHarm
-pub fn mob_is_undead(kind: u8) -> bool {
-    kind == mc_tick.MOB_KIND_ZOMBIE || kind == mc_tick.MOB_KIND_SKELETON
-        || kind >= mc_tick.MOB_KIND_OTHERS && mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "u")
-}
+pub fn mob_is_undead(kind: u8) -> bool { mc_world.kind_is(mc_tick.mob_kind_entity_type(kind), mc_world.KIND_UNDEAD) }
 
 /// What a mob's blow is worth with the strength and weakness it carries.
 ///
@@ -147,7 +144,7 @@ priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
 pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect) {
     let kind: u8 = host.mobs.mobs.view_of().kind[mi]
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return }
-    if mob_is_undead(kind) && (e.id == EFFECT_POISON || e.id == EFFECT_REGENERATION) { return }
+    if !mc_world.kind_takes_effect(mc_tick.mob_kind_entity_type(kind), e.id) { return }
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     let found = false
     for i in 0u64..host.mech.mob_effects.len() {

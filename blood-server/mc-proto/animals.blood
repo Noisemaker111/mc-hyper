@@ -54,16 +54,17 @@ fn panic_pace(kind: u8) -> f64 {
 /// Whether the animal `kind` breeds when it eats `item`.
 ///
 /// @derived net/minecraft/world/entity/animal/Animal.isFood
-priv fn eats(kind: u8, item: str) -> bool {
-    let .Some(row) = attribute_row(ANIMAL_FOODS_1211, mc_tick.mob_kind_name(kind)) else { return false }
-    for food in row.split(" ") {
-        if food == item { return true }
-    }
-    false
-}
+priv fn eats(kind: u8, item: str) -> bool { breeds(kind) && mc_world.kind_eats(mc_tick.mob_kind_entity_type(kind), item) }
 
+/// The animals this server lets breed. The rest have to be tamed first, lay eggs or carry their young in ways it does not know yet.
+///
 /// @derived net/minecraft/world/entity/animal/Animal
-priv fn breeds(kind: u8) -> bool { attribute_row(ANIMAL_FOODS_1211, mc_tick.mob_kind_name(kind)).is_some() }
+priv fn breeds(kind: u8) -> bool {
+    match mc_tick.mob_kind_name(kind) {
+        "cow" | "sheep" | "pig" | "chicken" | "rabbit" | "armadillo" => true,
+        _ => false,
+    }
+}
 
 /// @derived net/minecraft/world/item/DyeColor.byName
 priv fn dye_number(item: str) -> Option<u8> {
@@ -376,15 +377,6 @@ pub fn animal_tags(mut extra: anvil.NbtCompound, host: WorldHost, mi: u64) {
         extra.push("Sheared", anvil.NbtTag.Byte { v: if mv.coat[mi] & COAT_SHORN != 0u8 { 1i8 } else { 0i8 } })
     }
     if mv.kind[mi] == mc_tick.MOB_KIND_PIG { extra.push("Saddle", anvil.NbtTag.Byte { v: mv.saddled[mi].to_i8() }) }
-}
-
-/// What the mob in slot `mi` is worth to the player who killed it; its young are worth nothing.
-///
-/// @derived net/minecraft/world/entity/LivingEntity.getExperienceReward
-pub fn mob_worth(mut host: WorldHost, mi: u64) -> i32 {
-    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
-    if host.mobs.mobs.view_of().age[mi] < 0 || kind == mc_tick.MOB_KIND_VILLAGER || kind == mc_tick.MOB_KIND_IRON_GOLEM { return 0 }
-    if mc_tick.mob_kind_is_hostile(kind) || kind == mc_tick.MOB_KIND_ENDERMAN { 5 } else { 1 + world_roll(mut host, 3u64) }
 }
 
 /// @derived net/minecraft/util/RandomSource.nextInt
