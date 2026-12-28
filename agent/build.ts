@@ -55,7 +55,7 @@ async function windowsLibs(): Promise<string> {
   try {
     console.error("[fetch] Windows import libraries, once for this machine");
     await $`tar -xzf ${await pinnedFile("xwin-0.10.0-x86_64-linux.tar.gz")} -C ${work} --strip-components=1`;
-    await $`./xwin --accept-license --arch x86_64 --cache-dir cache splat --output sdk`.cwd(work).quiet();
+    await $`./xwin --accept-license --http-retry 6 --arch x86_64 --cache-dir cache splat --output sdk`.cwd(work).quiet();
     for (const from of ["crt/lib/x86_64", "sdk/lib/um/x86_64", "sdk/lib/ucrt/x86_64"].map((d) => join(work, "sdk", d)))
       for (const f of readdirSync(from)) { const n = WINDOWS_LIBS.find((l) => f.toLowerCase() === `${l}.lib`); if (n) copyFileSync(join(from, f), join(kept, `${n}.lib`)); }
     const missing = WINDOWS_LIBS.filter((n) => !existsSync(join(kept, `${n}.lib`)));
