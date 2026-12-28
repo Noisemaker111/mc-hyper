@@ -1,0 +1,53 @@
+/// Replay the slot sequence in AskMenus against the same transaction the server applies.
+namespace mc_proto
+
+priv fn menu_int(word: str) -> i32 { (std.num.parse_i64(word) catch { _ => -1i64 }).to_i32() }
+
+priv fn menu_text(st: ItemStack) -> str {
+    if st.is_empty() { "-" } else { "${st.item_id}*${st.count}" }
+}
+
+fn Asking.route_menus(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("menu-click/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let kind = menu_int(asked_word(words, "type"))
+    let mode = menu_int(asked_word(words, "mode"))
+    let n = menu_int(asked_word(words, "slots"))
+    let first = menu_int(asked_word(words, "first"))
+    let hidden = menu_int(asked_word(words, "hot")) < 0
+    if kind < 0 || kind >= 25 || mode < 0 || mode > 6 || n < 1 || n > 512 || first > n {
+        out.push_byte(63u8)
+        return true
+    }
+    let size = n.to_u64()
+    let top = if first < 0 { size } else { first.to_u64() }
+    let creative = asked_word(words, "creative") == "1"
+    let cells = Vec.filled<ItemStack>(size + (if hidden { 9u64 } else { 0u64 }), ItemStack.empty())
+    let cursor = ItemStack.empty()
+    let over: Vec<u64> = []
+    for word in asked_word(words, "before").split(",") {
+        if word == "-" { continue }
+        let kv = word.split("=")
+        let pair = kv[kv.len() - 1u64].split("*")
+        let st = ItemStack { item_id: menu_int(pair[0]), count: menu_int(pair[1]) }
+        if kv.len() == 1u64 {
+            cursor = st
+        } else {
+            let at = if kv[0].starts_with("h") { size + menu_int(kv[0][1u64..kv[0].len()]).to_u64() } else { menu_int(kv[0]).to_u64() }
+            if at < cells.len() { cells[at] = st }
+        }
+    }
+    for step in asked_word(words, "clicks").split(",") {
+        let pair = step.split(":")
+        let pkt = ClickContainerPacket { window_id: 1u8, state_id: 0, mode, slot: menu_int(pair[0]).to_i16(), button: menu_int(pair[1]).to_i8() }
+        let _ = menu_transaction(kind, top, size, mut cells, mut cursor, mut over, pkt, creative, host.books.recipes)
+    }
+    out.push_str(menu_text(cursor))
+    for i in 0u64..cells.len() {
+        if cells[i].is_empty() { continue }
+        let key = if i < size { "$i" } else { "h${i - size}" }
+        out.push_str(",$key=${menu_text(cells[i])}")
+    }
+    true
+}
