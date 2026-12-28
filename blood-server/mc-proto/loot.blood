@@ -73,6 +73,14 @@ pub struct LootContext {
     /// For an advancement's conditions: who is asked about, where the player stands, and the places round where it
     /// happened by how far off they are.
     pub this: Vec<Seen> = []
+    /// For an enchantment's: whose blow it is and what struck, how strong the enchantment is, whether it is at work, and the
+    /// weather.
+    pub by: Vec<Seen> = []
+    pub by_what: Vec<Seen> = []
+    pub spell_level: i32 = 0
+    pub spell_active: bool = false
+    pub raining: bool = false
+    pub thundering: bool = false
     pub seen_from: Spot = Spot {}
     pub around: Vec<((i32, i32, i32), Spot)> = []
 }
@@ -120,11 +128,11 @@ priv fn loot_file(name: str) -> str {
     let rest: str = name[from..name.len() - 5u64].clone()
     let cut: u64 = rest.find("/") catch { NotFound => return "" }
     let kind: str = rest[cut + 1u64..rest.len()].clone()
-    let folders: [(str, str); 15] = [
+    let folders: [(str, str); 16] = [
         ("loot_table/", "loot_table/"), ("loot_tables/", "loot_table/"), ("tags/item/", "tags/item/"), ("tags/items/", "tags/item/"),
         ("tags/entity_type/", "tags/entity_type/"), ("tags/entity_types/", "tags/entity_type/"), ("tags/enchantment/", "tags/enchantment/"), ("tags/instrument/", "tags/instrument/"), ("predicate/", "predicate/"),
         ("tags/block/", "tags/block/"), ("tags/blocks/", "tags/block/"), ("tags/worldgen/biome/", "tags/worldgen/biome/"), ("tags/worldgen/structure/", "tags/worldgen/structure/"),
-        ("advancement/", "advancement/"), ("advancements/", "advancement/"),
+        ("advancement/", "advancement/"), ("advancements/", "advancement/"), ("enchantment/", "enchantment/"),
     ]
     for (theirs, ours) in folders {
         if kind.starts_with(theirs) { return "${rest[0u64..cut]}:$ours${kind[theirs.len()..kind.len()]}" }
@@ -227,6 +235,7 @@ priv fn number(c: std.json.Cursor, mut ctx: LootContext) -> f32 fails { std.json
             if low >= high { low } else { next_float(mut ctx.rng) * (high - low) + low }
         },
         "binomial" => whole(c, mut ctx)?.to_f32(),
+        "enchantment_level" => by_level(c.field("amount")?, ctx.spell_level)?,
         other => {
             ctx.unbuilt.push("number $other")
             0.0f32
@@ -559,9 +568,12 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
             }
         },
         "entity_properties" => {
-            if !ctx.this.is_empty() {
+            if !ctx.this.is_empty() || !ctx.by.is_empty() || !ctx.by_what.is_empty() {
                 let .Some(want) = c.opt_field("predicate")? else { return true }
-                let who: Seen = ctx.this[0u64].clone()
+                let asked: str = c.str_or("entity", "this")?
+                let whom: Vec<Seen> = if asked == "attacker" { ctx.by.clone() } else if asked == "direct_attacker" { ctx.by_what.clone() } else { ctx.this.clone() }
+                if whom.is_empty() { return false }
+                let who: Seen = whom[0u64].clone()
                 return seen_fits(data, want, who, mut ctx)?
             }
             if ctx.nobody && c.str_or("entity", "this")? == "this" && c.opt_field("predicate")?.is_some() { return false }
@@ -583,6 +595,7 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
                     if mc_world.harm_is(ctx.source, kinds) != tag.bool_or("expected", true)? { return false }
                 }
             }
+            if want.opt_field("is_direct")? is .Some(direct) && direct.as_bool()? != ctx.direct { return false }
             match want.opt_field("source_entity")? {
                 .Some(who) => entity_fits(data, "attacker", who, mut ctx)?,
                 .None => true,
@@ -597,6 +610,12 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
             }
         },
         "all_of" => each_holds(data, c.field("terms")?, mut ctx)?,
+        "enchantment_active_check" => c.field("active")?.as_bool()? == ctx.spell_active,
+        "weather_check" => {
+            if c.opt_field("raining")? is .Some(rain) && rain.as_bool()? != ctx.raining { return false }
+            if c.opt_field("thundering")? is .Some(thunder) && thunder.as_bool()? != ctx.thundering { return false }
+            true
+        },
         other => {
             ctx.unbuilt.push("condition $other")
             false
@@ -654,12 +673,6 @@ priv fn level_of(c: std.json.Cursor, item: ItemStack) -> i32 fails { std.json.Ba
 /// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getMobLooting
 priv fn looting(ctx: LootContext) -> i32 {
     if enchantment_name_to_id("looting") is .Some(id) { enchant_level(ctx.weapon.data, id) } else { 0 }
-}
-
-/// @derived net/minecraft/world/item/enchantment/LevelBasedValue$Linear.calculate
-priv fn by_level(c: std.json.Cursor, level: i32) -> f32 fails { std.json.Bad } {
-    if c.kind()? is .Number { return c.as_f64()?.to_f32() }
-    c.f64_or("base", 0.0)?.to_f32() + c.f64_or("per_level_above_first", 0.0)?.to_f32() * (level - 1).to_f32()
 }
 
 // ---- functions --------------------------------------------------------------------
