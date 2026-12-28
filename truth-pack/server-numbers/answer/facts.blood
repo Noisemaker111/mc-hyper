@@ -1,0 +1,27 @@
+/// What the server's own tables say of brewing and of attributes (`ask/AskFacts.java`).
+namespace mc_proto
+
+fn Asking.brewing(mut a: Asking, books: BookStore, mut out: std.bytes.Bytes) {
+    let bottle = asked_item(a.word())
+    bottle.data.potion = potion_by_name("minecraft:${a.word()}")
+    let with = asked_item(a.word())
+    if brewed(bottle, with.item_id) is .Some(made) { out.push_str(asked_stack(made, books.extras)) }
+}
+
+/// What the server gives a kind to begin with. It holds walking speed, health and blow in one table; the rest it has no answer for,
+/// whatever its physics take for granted. Whoever gives it one tells the recorder.
+fn Asking.attribute(mut a: Asking, mut out: std.bytes.Bytes) {
+    let kind: str = a.word()
+    // By the registry's numbers.
+    let at: u64 = match a.number() {
+        21i64 => 0u64, // movement_speed
+        18i64 => 1u64, // max_health
+        2i64 => 2u64, // attack_damage
+        _ => return,
+    }
+    for row in LIVING_ATTRIBUTES_1211.split("|") {
+        if !row.starts_with("$kind=") { continue }
+        let v: f64 = std.num.parse_f64(row[kind.len() + 1u64..row.len()].clone().split(" ")[at]) catch { _ => return }
+        out.push_str(tag_words(anvil.NbtTag.Double { v }))
+    }
+}
