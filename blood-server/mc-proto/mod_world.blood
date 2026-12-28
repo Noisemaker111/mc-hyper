@@ -459,7 +459,8 @@ priv fn pack_player_at(host: WorldHost, conn_id: u64) -> Option<u64> {
     .None
 }
 
-/// @derived net/minecraft/world/entity/Entity.absMoveTo, setShiftKeyDown, net/minecraft/server/level/ServerPlayer.setGameMode
+/// @derived net/minecraft/world/entity/Entity.absMoveTo, setShiftKeyDown, net/minecraft/server/level/ServerPlayer.setGameMode,
+/// net/minecraft/world/entity/player/Player.aiStep
 priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     // Who rides is where what carries them is, until the Blood server puts them elsewhere.
     let stays: bool = conn.rides && (for p in host.pack.side.players.view_of() { if p.player == player { break p.x == conn.x && p.y == conn.y && p.z == conn.z } } else { false })
@@ -468,6 +469,8 @@ priv fn pack_sync_place(conn: ConnState, player: u32, mut host: WorldHost) needs
         let _turned = pack_call(mut host, player, "method_36456", "(F)V", [jvm.jval_float(conn.yaw)])?
         let _raised = pack_call(mut host, player, "method_36457", "(F)V", [jvm.jval_float(conn.pitch)])?
     } else { let _moved = pack_call(mut host, player, "method_5641", "(DDDFF)V", [jvm.jval_double(conn.x), jvm.jval_double(conn.y), jvm.jval_double(conn.z), jvm.jval_float(conn.yaw), jvm.jval_float(conn.pitch)])? }
+    // The head looks where the player does (`Player.aiStep`): what a mod asks about a player's gaze reads the head.
+    let _faced = pack_call(mut host, player, "method_5847", "(F)V", [jvm.jval_float(conn.yaw)])?
     let _sneaks = pack_call(mut host, player, "method_5660", "(Z)V", [.Int { v: if conn.sneaking { 1i32 } else { 0i32 } }])?
     let mode = host.pack.static_call("net/minecraft/class_1934", "method_8384", "(I)Lnet/minecraft/class_1934;", [.Int { v: conn.game_mode }])? ?? jvm.JvmVal.Ref { id: 0u32 }
     let _plays = pack_call(mut host, player, "method_7336", "(Lnet/minecraft/class_1934;)Z", [mode])?
