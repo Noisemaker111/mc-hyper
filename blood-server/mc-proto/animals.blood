@@ -248,7 +248,7 @@ priv fn lamb_coat(mut host: WorldHost, a: u8, b: u8) -> u8 {
 /// The young one is born where the first parent stands, with a little experience.
 ///
 /// @derived net/minecraft/world/entity/animal/Animal.finalizeSpawnChildFromBreeding
-priv fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
+fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
     let mv = host.mobs.mobs.view_of_mut()
     let kind: u8 = mv.kind[mi]
     let eid: i32 = mv.id[mi]
@@ -296,7 +296,8 @@ pub fn step_animals(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             continue
         }
         mv.in_love[mi] -= 1u16
-        if mv.in_love[mi] == 0u16 || mv.no_ai[mi] & mc_tick.STILL_AT_ALL != 0u8 { continue }
+        // One whose courting is a goal of its own is left to it.
+        if mv.in_love[mi] == 0u16 || mv.no_ai[mi] & mc_tick.STILL_AT_ALL != 0u8 || mv.roams[mi] & 4u8 != 0u8 { continue }
         let .Some(pi) = partner_of(host, mi) else {
             let alone = host.mobs.mobs.view_of_mut()
             alone.courting[mi] = 0u8
@@ -323,6 +324,7 @@ pub fn read_animal(data: anvil.NbtCompound, mut mobs: mc_tick.MobPool, mi: u64) 
     mv.age[mi] = (pd_int(data, "Age") ?? 0i64).to_i32()
     mv.in_love[mi] = std.num.max(pd_int(data, "InLove") ?? 0i64, 0i64).to_u64().to_u16()
     mv.coat[mi] = ((pd_int(data, "Color") ?? 0i64) & 15i64).to_u64().to_u8() | (if (pd_int(data, "Sheared") ?? 0i64) != 0i64 { COAT_SHORN } else { 0u8 })
+    mv.egg_in[mi] = (pd_int(data, "EggLayTime") ?? 0i64).to_i32()
     mv.saddled[mi] = if (pd_int(data, "Saddle") ?? 0i64) != 0i64 { 1u8 } else { 0u8 }
 }
 
@@ -338,6 +340,7 @@ pub fn animal_tags(mut extra: anvil.NbtCompound, host: WorldHost, mi: u64) {
         extra.push("Color", anvil.NbtTag.Byte { v: (mv.coat[mi] & 15u8).to_i8() })
         extra.push("Sheared", anvil.NbtTag.Byte { v: if mv.coat[mi] & COAT_SHORN != 0u8 { 1i8 } else { 0i8 } })
     }
+    if mc_tick.mob_kind_name(mv.kind[mi]) == "chicken" && mv.egg_in[mi] != 0 { extra.push("EggLayTime", anvil.NbtTag.Int { v: mv.egg_in[mi] }) }
     if mv.kind[mi] == mc_tick.MOB_KIND_PIG { extra.push("Saddle", anvil.NbtTag.Byte { v: mv.saddled[mi].to_i8() }) }
 }
 
