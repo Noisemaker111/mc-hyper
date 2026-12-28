@@ -79,11 +79,6 @@ struct Laid {
     seed: i64
 }
 
-/// The folders of templates that are used.
-///
-/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
-const FOLDERS: [str; 13] = ["fossil/", "igloo/", "shipwreck/", "underwater_ruin/", "ruined_portal/", "village/", "pillager_outpost/", "ancient_city/", "trail_ruins/", "trial_chambers/", "bastion/", "nether_fossils/", "end_city/"]
-
 /// Takes the templates out of a server jar.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager.loadFromResource
@@ -93,9 +88,6 @@ pub fn Land.learn(mut l: Land, jar: worldgen.JarArchive) {
     for i in 0u64..jar.names.len() {
         let name = jar.names[i]
         if !name.starts_with("data/minecraft/structure/") || !name.ends_with(".nbt") { continue }
-        let used = false
-        for k in 0u64..FOLDERS.len() { if name[25u64..name.len()].starts_with(FOLDERS[k]) { used = true } }
-        if !used { continue }
         let packed = jar.read_entry(name) catch { _ => continue }
         l.templates.push(Template { id: name[25u64..name.len() - 4u64].clone(), packed: move packed, raw: [], size: (0i32, 0i32, 0i32), mobs: [], palettes: [] })
     }
@@ -111,6 +103,35 @@ fn Land.template(mut l: Land, id: str) -> Option<u64> {
         return .Some(i)
     }
     .None
+}
+
+/// A template as it stands by itself: its size, every block, what each of them holds, and how many are in it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate$Palette.blocks
+pub struct Stood {
+    pub size: (i32, i32, i32)
+    pub blocks: Vec<((i32, i32, i32), u16)>
+    pub holds: Vec<((i32, i32, i32), Vec<u8>)>
+    pub mobs: u64
+}
+
+/// The template `id` in one of its sets of materials, flipped and turned about its corner; `.None` for one the game has not.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.getSize
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.calculateRelativePosition
+pub fn Land.stood(mut l: Land, id: str, palette: u64, turn: worldgen.StructureRotation, flip: worldgen.StructureMirror) -> Option<Stood> {
+    let .Some(t) = l.template(id) else { return .None }
+    if palette >= l.templates[t].palettes.len() { return .None }
+    let (long, high, wide) = l.templates[t].size
+    let s = Setting { turn, flip, pivot: (0i32, 0i32, 0i32), box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps: 0u64, how: 1u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, foot: 0, soaks: false, falls: false }
+    let out = Stood { size: if turn == .Cw90 || turn == .Ccw90 { (wide, high, long) } else { (long, high, wide) }, blocks: [], holds: [], mobs: l.templates[t].mobs.len() }
+    for i in 0u64..l.templates[t].palettes[palette].len() {
+        let c = l.templates[t].palettes[palette][i]
+        let at = s.turned(c.at)
+        out.blocks.push((at, worldgen.rotate_mirror_state_1211(c.state, turn, flip)))
+        if c.data != 0u64 { out.holds.push((at, l.templates[t].cut(c.data))) }
+    }
+    .Some(out)
 }
 
 /// @derived net/minecraft/nbt/IntTag

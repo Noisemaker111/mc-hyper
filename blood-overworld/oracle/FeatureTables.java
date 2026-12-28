@@ -883,6 +883,16 @@ public final class FeatureTables {
         ClimateTables.array("BONE_MEAL_FEATURES", "u64", "What bone meal grows: grass on a grass block, then the features of moss, crimson nylium, warped nylium and its sprouts and twisting vines, crimson and warped fungus, and brown and red mushrooms.", fed);
         ClimateTables.array("BIOME_FLOWERS", "u64", "The flower bone meal grows in each biome, as `BIOME_NAMES`; 0 for none.", flowers);
         ClimateTables.source = "core/registries/Registries";
+        // Biomes no world's map has, which a flat world can still be given.
+        var mapped = new HashSet<Holder<Biome>>(order);
+        mapped.addAll(MultiNoiseBiomeSource.createFromPreset(all.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST).getOrThrow(MultiNoiseBiomeSourceParameterLists.NETHER)).possibleBiomes());
+        mapped.addAll(TheEndBiomeSource.create(all.lookupOrThrow(Registries.BIOME)).possibleBiomes());
+        List<String> unmapped = new ArrayList<>();
+        all.lookupOrThrow(Registries.BIOME).listElements().filter(h -> !mapped.contains(h)).forEach(h -> {
+            var in = h.value().getGenerationSettings().features();
+            for (int n = 0; n < in.size(); n++) for (var f : in.get(n)) for (String w : List.of(h.key().location().getPath(), GenerationStep.Decoration.values()[n].getName(), names.get(f.value()))) unmapped.add('"' + w + '"');
+        });
+        ClimateTables.array("UNMAPPED_FEATURES", "str", "What grows in the biomes no world's map has: of each its biome, its step and its name.", unmapped);
         GroundTables.low = -64; GroundTables.high = 319;
         named(all, "CONFIGURED", Registries.CONFIGURED_FEATURE, h -> feature(h.value()));
         named(all, "PLACED", Registries.PLACED_FEATURE, FeatureTables::placed);
