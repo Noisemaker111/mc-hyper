@@ -258,9 +258,9 @@ pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, flags:
     let .Ok(old) = try host.set_block(pos, state) else { return false }
     if old == state { return false }
     if state_acts(host.books.pack.facts, old) & 1024u16 != 0u16 && !same_kind(old, state) {
-        for held in host.block_entities.remove_at(pos).view_of() {
-            pop_out(mut host, pos, held)
-        }
+        // Only a shulker box takes what is in it along.
+        let spills: bool = !short_name(old).ends_with("shulker_box")
+        for held in host.block_entities.remove_at(pos).view_of() { if spills { pop_out(mut host, pos, held) } }
     }
     after_change(mut host, pos, old, state, flags)
     true
@@ -359,7 +359,12 @@ pub fn break_block(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, drop
 /// @derived net/minecraft/world/level/block/Block.dropResources
 pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let around = over_and_under(host, host.tick_sched.dim, pos)
-    let loot = block_loot(mut host, state, around, ItemStack.empty(), 0.0f32, true)
+    let dim: u8 = host.tick_sched.dim
+    host.swap_dim(dim)
+    let boxed: Vec<ItemStack> = box_contents(mut host, dim, pos)
+    host.swap_dim(dim)
+    let bare = block_loot(mut host, state, around, ItemStack.empty(), 0.0f32, true)
+    let loot = boxes_filled(mut host.books, bare.view_of(), boxed.view_of())
     if !host.rules.is_on("doTileDrops") { return }
     for st in loot.view_of() {
         pop_out(mut host, pos, st)

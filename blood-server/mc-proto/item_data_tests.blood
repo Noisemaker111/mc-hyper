@@ -179,3 +179,48 @@ test "what the mods said of the held item stands for the game's own table" {
     assert attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0) == 37.5
     assert gear_sweeps(conn) == .Some(false)
 }
+
+test "a shulker box keeps what it holds, broken, sent, saved, put down and burnt" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let at = mc_world.BlockPos { x: 1, y: 100, z: 1 }
+        let _ = host.ensure_chunk_loaded(at.chunk_pos())
+        let box: u32 = block_named("red_shulker_box")
+        let sword = ItemStack { item_id: item_id_1211("diamond_sword") ?? 0, count: 1, data: ItemData { damage: 7 } }
+        let _ = put_state(mut host, at, box, 3u32)
+        let i: u64 = host.block_entities.ensure_at(at, BlockEntityKind.ShulkerBox)
+        host.block_entities.entries[i].slots[0] = ItemStack { item_id: ITEM_DIRT, count: 5 }
+        host.block_entities.entries[i].slots[20] = sword
+
+        // Broken: nothing spills, and one box has it all, each in its place.
+        break_block(mut host, at, box, true)
+        let held: Vec<ItemStack> = []
+        for d in host.drops.items.view_of() { held.push(dropped_stack(d)) }
+        assert(held.len() == 1u64)
+        let item: ItemStack = held[0]
+        let inside = contents_of(mut host.books, item)
+        assert(inside.len() == 21u64 && inside[0].count == 5 && inside[20] == sword && inside[1].is_empty())
+
+        // To the client and back it is the same item, and from disk it holds the same.
+        let wire = std.bytes.Bytes.with_capacity(64u64)
+        write_wire_slot(mut wire, item, host.books)
+        let (back, end) = read_wire_slot_full(wire.view_of(), 0u64, mut host.books) catch { _ => (ItemStack.empty(), 0u64) }
+        assert(end == wire.len() && back == item)
+        let saved = anvil.NbtCompound.new()
+        push_item_data(mut saved, item, host.books)
+        let again = read_item_data(saved, mut host.books)
+        assert(again.extra == item.data.extra)
+
+        // Put down it has it again; the item burnt leaves it lying there.
+        let _ = put_state(mut host, at, box, 3u32)
+        let n: u64 = host.block_entities.ensure_at(at, BlockEntityKind.ShulkerBox)
+        unpack_item(mut host, at, item)
+        assert(host.block_entities.entries[n].slots[20] == sword)
+        let drop: DroppedItem = host.drops.items[0]
+        host.drops.items.clear()
+        item_destroyed(mut slots, mut host, drop)
+        assert(host.drops.items.len() == 2u64)
+        host.release()
+    }
+}
