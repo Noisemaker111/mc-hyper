@@ -151,6 +151,14 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
   const of = async (line: string) => {
     try { return await rcon.command(line); } catch (e) { throw new Stopped(stage, (e as Error).message); }
   };
+  const gametime = async () => Number(/\d+/.exec(await of("time query gametime"))![0]);
+  /** A slow server has not run its ticks in so many seconds: what is arranged is read once the ticks themselves ran. */
+  const ticked = async (from: number, ticks: number) => {
+    for (let i = 0; (await gametime()) - from < ticks; i++) {
+      if (i > 1500) throw new Stopped(stage, "the game stopped ticking");
+      await Bun.sleep(200);
+    }
+  };
   for (const line of ["gamerule spawnChunkRadius 8", "forceload add -16 -16 80 80", "gamerule doMobSpawning false", "gamerule doDaylightCycle false", "gamerule doWeatherCycle false", "gamerule randomTickSpeed 0", "gamerule sendCommandFeedback true"]) await of(line);
   for (const family of all) {
     const from = performance.now();
@@ -169,8 +177,10 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
       const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
       if (family.ticks) await of("tick freeze");
       for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await of(line);
+      const from = family.wait ? await gametime() : 0;
       if (family.ticks) await of(`tick step ${family.ticks}`);
       await Bun.sleep(family.wait * 1000);
+      if (family.wait) await ticked(from, family.ticks ?? family.wait * 20);
       for (const [i, q] of batch.entries()) {
         const answers: string[] = [];
         for (const line of q.read(cell(i))) answers.push(steady(await of(line)));
