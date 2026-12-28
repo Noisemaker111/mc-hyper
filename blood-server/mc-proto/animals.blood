@@ -128,30 +128,6 @@ priv fn show_hearts(mut slots: Vec<SessionSlot>, mi: u64, eid: i32) {
     send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, hearts.view_of())
 }
 
-/// A held bucket is filled from a cow.
-///
-/// @derived net/minecraft/world/entity/animal/Cow.mobInteract
-priv fn milk(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) {
-    let own: i32 = slots[si].conn.entity_id
-    let (x, y, z): (f64, f64, f64) = (slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
-    play_named(mut slots, DIM_OVERWORLD, "entity.cow.milk", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, own)
-    let full = ItemStack { item_id: parse_item_name_1211("milk_bucket") ?? 0, count: 1 }
-    let at: u64 = slots[si].conn.held_slot.to_u64()
-    if slots[si].conn.game_mode == 1 {
-        for i in 0u64..slots[si].conn.hotbar.len() {
-            if slots[si].conn.hotbar[i].item_id == full.item_id { return }
-        }
-    } else if slots[si].conn.hotbar[at].count == 1 {
-        slots[si].conn.hotbar[at] = full
-        sync_hotbar_slot(mut slots[si].conn, at, host.books)
-        return
-    } else {
-        slots[si].conn.hotbar[at].count -= 1
-    }
-    give_back(mut slots[si].conn, full)
-    sync_inventory(mut slots[si].conn, host)
-}
-
 /// The wool comes off, one to three pieces of it.
 ///
 /// @derived net/minecraft/world/entity/animal/Sheep.shear
@@ -178,57 +154,22 @@ priv fn shear(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
 /// @derived net/minecraft/world/entity/player/Player.interactOn
 priv fn use_held_on(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, mut host: WorldHost) -> bool {
     let at: u64 = slots[si].conn.held_slot.to_u64()
-    if at >= slots[si].conn.hotbar.len() || slots[si].conn.hotbar[at].is_empty() { return false }
-    let item: str = item_name_1211(slots[si].conn.hotbar[at].item_id)
-    let mv = host.mobs.mobs.view_of_mut()
-    let kind: u8 = mv.kind[mi]
-    let eid: i32 = mv.id[mi]
-    let age: i32 = mv.age[mi]
-    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-    let own: i32 = slots[si].conn.entity_id
-    if kind == mc_tick.MOB_KIND_COW && item == "bucket" && age >= 0 {
-        milk(mut slots, si, host)
-        return true
-    }
-    if kind == mc_tick.MOB_KIND_SHEEP && item == "shears" {
-        if age < 0 || mv.coat[mi] & COAT_SHORN != 0u8 { return true }
-        shear(mut slots, mut host, mi)
-        wear_held(mut slots[si].conn, 1, world_roll(mut host, 1000000u64), host.books)
-        swing_arm(mut slots, si, offhand, true)
-        return true
-    }
-    if eats(kind, item) {
-        if age == 0 && mv.in_love[mi] == 0u16 {
-            mv.in_love[mi] = LOVE_TICKS
-            mv.fed_by[mi] = own
-            spend_held(mut slots[si].conn, host.books)
-            show_hearts(mut slots, mi, eid)
-            swing_arm(mut slots, si, offhand, true)
-            return true
-        }
-        if age < 0 {
-            // A tenth of what is left to grow, in whole seconds.
-            mv.age[mi] = std.num.min(age + ((-age / 20).to_f32() * 0.1f32).to_i32() * 20, 0)
-            if mv.age[mi] == 0 { show_animal(mut slots, host, mi, 16u8, 8, 0u8) }
-            spend_held(mut slots[si].conn, host.books)
-            return true
-        }
-    }
-    if kind == mc_tick.MOB_KIND_SHEEP && dye_number(item) is .Some(dye) && mv.coat[mi] & COAT_SHORN == 0u8 && mv.coat[mi] != dye {
+    if at >= slots[si].conn.hotbar.len() { return false }
+    let coat: u8 = host.mobs.mobs.view_of().coat[mi]
+    let item: str = if slots[si].conn.hotbar[at].is_empty() { "" } else { item_name_1211(slots[si].conn.hotbar[at].item_id) }
+    // A dye colours a sheep through the dye itself, not the sheep.
+    if host.mobs.mobs.view_of().kind[mi] == mc_tick.MOB_KIND_SHEEP && dye_number(item) is .Some(dye) && coat & COAT_SHORN == 0u8 && coat != dye {
+        let mv = host.mobs.mobs.view_of_mut()
         mv.coat[mi] = dye
-        play_named_on(mut slots, DIM_OVERWORLD, eid, "item.dye.use", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, own)
+        play_named_on(mut slots, DIM_OVERWORLD, mv.id[mi], "item.dye.use", SOURCE_PLAYERS, mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, slots[si].conn.entity_id)
         show_animal(mut slots, host, mi, 17u8, 0, dye)
         spend_held(mut slots[si].conn, host.books)
         return true
     }
-    if kind == mc_tick.MOB_KIND_PIG && item == "saddle" && mv.saddled[mi] == 0u8 && age >= 0 {
-        mv.saddled[mi] = 1u8
-        play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.pig.saddle", SOURCE_NEUTRAL, x, y, z, 0.5f32, 1.0f32, 0)
-        show_animal(mut slots, host, mi, 17u8, 8, 1u8)
-        spend_held(mut slots[si].conn, host.books)
-        return true
-    }
-    false
+    let done: str = click_mob(mut slots, si, mi, offhand, mut host)
+    if done == CLICK_PASS || done == CLICK_FAIL { return false }
+    swing_arm(mut slots, si, offhand, true)
+    true
 }
 
 /// A right click on a mob with either hand; whether the item in it was of use.
