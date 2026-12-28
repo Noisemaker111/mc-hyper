@@ -14,12 +14,16 @@ public final class Around {
         public int needed;
         private volatile String refused;
         private volatile boolean ready;
+        /** Our class in the game that does the work, and the last one it was found waiting for. */
+        private volatile String helper, waits;
 
         Part(String id) { shadow = Shadow.of(id); }
 
         public String id() { return shadow.id; }
 
         public void proved(String cls) { proved.add(cls); }
+
+        void helper(String name) { helper = name; }
 
         public void refuse(String why) {
             if (refused != null) return;
@@ -31,6 +35,11 @@ public final class Around {
         public boolean on() {
             if (!ready) {
                 if (refused != null || proved.size() < needed) return false;
+                String not = helper == null ? null : GameClasses.missing(helper);
+                if (not != null) {
+                    if (!not.equals(waits)) { waits = not; Log.info(shadow.id + " is the game's while " + not + ", which it calls, is not in place"); }
+                    return false;
+                }
                 ready = true;
                 Log.info(shadow.id + ": answered by the drop-in");
             }
@@ -67,34 +76,42 @@ public final class Around {
     /** Run by a patched class's initialiser: defines the class beside it; where that fails its parts stay stock. */
     public static void define(java.lang.invoke.MethodHandles.Lookup in, String names) {
         String[] n = names.split(" ");
+        Part[] by = parts(n[n.length - 1]);
+        for (Part p : by) p.helper(n[n.length - 1]);
         String why = GameClasses.all(in, n);
-        if (why == null) return;
-        if (n[n.length - 1].equals("HyperShapes")) OVERLAP.refuse(why);
-        else if (n[n.length - 1].equals("HyperPoi")) POI.refuse(why);
-        else if (n[n.length - 1].equals("HyperPath")) SEARCH.refuse(why);
-        else if (n[n.length - 1].equals("HyperNear")) Nears.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperCull")) Culls.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperMesh")) Meshes.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperFlee")) Nears.FLEE.refuse(why);
-        else if (n[n.length - 1].equals("HyperRay")) Goals.SIGHT.refuse(why);
-        else if (n[n.length - 1].equals("HyperPlaces")) Goals.JUMP.refuse(why);
-        else if (n[n.length - 1].equals("HyperBlocks")) Goals.BLOCKS.refuse(why);
-        else if (n[n.length - 1].equals("HyperTargets")) Goals.TARGET.refuse(why);
-        else if (n[n.length - 1].equals("HyperMind")) Minds.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperRecipes")) Recipes.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperPack")) Packs.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperSpread")) Spreads.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperLongs")) Longs.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperSave")) Saves.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperHeld")) Held.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperSight")) Sights.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperTags")) Tags.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperQueue")) Queues.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperLeaves")) Leaves.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperUpdates")) Leaves.TOLD.refuse(why);
-        else if (n[n.length - 1].equals("HyperStacks")) Stacks.PART.refuse(why);
-        else if (n[n.length - 1].equals("HyperTick")) Ticks.PART.refuse(why);
-        else for (Part p : new Part[] { FLUID, FIRE, INSIDE, WALL, PATH }) p.refuse(why);
+        if (why != null) for (Part p : by) p.refuse(why);
+    }
+
+    /** What a class of ours does the work of. */
+    private static Part[] parts(String helper) {
+        switch (helper) {
+            case "HyperShapes": return new Part[] { OVERLAP };
+            case "HyperPoi": return new Part[] { POI };
+            case "HyperPath": return new Part[] { SEARCH };
+            case "HyperNear": return new Part[] { Nears.PART };
+            case "HyperCull": return new Part[] { Culls.PART };
+            case "HyperMesh": return new Part[] { Meshes.PART };
+            case "HyperFlee": return new Part[] { Nears.FLEE };
+            case "HyperRay": return new Part[] { Goals.SIGHT };
+            case "HyperPlaces": return new Part[] { Goals.JUMP };
+            case "HyperBlocks": return new Part[] { Goals.BLOCKS };
+            case "HyperTargets": return new Part[] { Goals.TARGET };
+            case "HyperMind": return new Part[] { Minds.PART };
+            case "HyperRecipes": return new Part[] { Recipes.PART };
+            case "HyperPack": return new Part[] { Packs.PART };
+            case "HyperSpread": return new Part[] { Spreads.PART, Spreads.NEXT, Spreads.STILL };
+            case "HyperLongs": return new Part[] { Longs.PART };
+            case "HyperSave": return new Part[] { Saves.PART };
+            case "HyperHeld": return new Part[] { Held.PART };
+            case "HyperSight": return new Part[] { Sights.PART };
+            case "HyperTags": return new Part[] { Tags.PART };
+            case "HyperQueue": return new Part[] { Queues.PART };
+            case "HyperLeaves": return new Part[] { Leaves.PART };
+            case "HyperUpdates": return new Part[] { Leaves.TOLD };
+            case "HyperStacks": return new Part[] { Stacks.PART };
+            case "HyperTick": return new Part[] { Ticks.PART };
+            default: return new Part[] { FLUID, FIRE, INSIDE, WALL, PATH };
+        }
     }
 
     /** The game bound its tags again: what they say of a block may have changed. */
