@@ -1,0 +1,27 @@
+/// The material a body lands on. Damage and rebound are separate operations.
+namespace mc_rules
+
+@derive(Copy, Eq)
+pub enum Landing { Hard, Soft, Bed, Slime, Spike }
+
+/// @derived net/minecraft/world/level/block/BedBlock.fallOn
+/// @derived net/minecraft/world/level/block/SlimeBlock.fallOn
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.fallOn
+pub fn landing_impact(surface: Landing, distance: f32, sneaking: bool) -> (f32, f32) {
+    match surface {
+        .Bed => (distance * 0.5f32, 1.0f32),
+        .Slime => (distance, if sneaking { 1.0f32 } else { 0.0f32 }),
+        .Soft => (distance, 0.2f32),
+        .Spike => (distance + 2.0f32, 2.0f32),
+        .Hard => (distance, 1.0f32),
+    }
+}
+
+/// @derived net/minecraft/world/level/block/SlimeBlock.bounceUp
+/// @derived net/minecraft/world/level/block/BedBlock.bounceUp
+pub fn landing_speed(surface: Landing, speed: f64, sneaking: bool, living: bool) -> f64 {
+    if sneaking || surface != .Slime && surface != .Bed { return speed * 0.0 }
+    if speed >= 0.0 { return speed }
+    let rebound = if surface == .Bed { -speed * (0.66f32).to_f64() } else { -speed }
+    if living { rebound } else { rebound * 0.8 }
+}

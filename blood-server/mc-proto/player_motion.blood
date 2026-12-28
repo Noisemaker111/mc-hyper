@@ -156,7 +156,7 @@ priv fn travel(mut conn: ConnState, host: WorldHost) -> [f64; 3] {
             conn.on_ground = got[1u64] != way[1u64] && way[1u64] < 0.0
             if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
             if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
-            if got[1u64] != way[1u64] { v[1u64] = if conn.on_ground && !conn.sneaking { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
+            if got[1u64] != way[1u64] { v[1u64] = if conn.on_ground { mc_rules.landing_speed(landing_surface(state_around(host.books.pack.facts, under)), way[1u64], conn.sneaking, true) } else { 0.0 } }
             let sinks: f64 = if web == "minecraft:soul_sand" || !wet && drags(mc_world.state_name(under)) { 0.4 } else { 1.0 }
             v[0u64] *= sinks
             v[2u64] *= sinks
@@ -217,13 +217,13 @@ priv fn on_ladder(v: [f64; 3], sneaks: bool) -> [f64; 3] {
     [std.num.clamp(v[0u64], 0.0 - LADDER_SLIDE, LADDER_SLIDE), std.num.max(v[1u64], down), std.num.clamp(v[2u64], 0.0 - LADDER_SLIDE, LADDER_SLIDE)]
 }
 
-/// How much of a landing a block throws back.
-///
-/// @derived net/minecraft/world/level/block/SlimeBlock.bounceUp
-/// @derived net/minecraft/world/level/block/BedBlock.bounceUp
-priv fn springs(state: u32) -> f64 {
-    let name: str = mc_world.state_name(state)
-    if name == "minecraft:slime_block" { 1.0 } else if name.ends_with("_bed") { 0.6600000262260437 } else { 0.0 }
+/// Convert the server's environment flags to the landing rule shared with prediction.
+/// @derived net/minecraft/world/level/block/Block.fallOn
+priv fn landing_surface(facts: u16) -> mc_rules.Landing {
+    if facts & FACT_SLIME != 0u16 { return .Slime }
+    if facts & FACT_BED != 0u16 { return .Bed }
+    if facts & FACT_SOFT != 0u16 { return .Soft }
+    .Hard
 }
 
 /// @derived net/minecraft/world/level/block/Block.getSpeedFactor
