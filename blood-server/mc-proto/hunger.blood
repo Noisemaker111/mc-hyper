@@ -44,7 +44,7 @@ pub fn send_difficulty(mut conn: ConnState, difficulty: u8) {
 /// @derived net/minecraft/commands/Commands.<init>
 pub fn rule_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs } {
     if tokens[0] == "difficulty" { difficulty_command(tokens, mut slots, mut host) }
-    else if tokens[0] == "effect" { effect_command(actor_idx_opt, tokens, mut slots) }
+    else if tokens[0] == "effect" { effect_command(actor_idx_opt, tokens, mut slots, host.books.pack.effects.view_of()) }
     else { gamerule_command(tokens, mut slots, mut host) }
 }
 
@@ -196,7 +196,7 @@ priv fn restore(mut conn: ConnState, amount: f32) {
 /// `/effect give <player> <effect> [<seconds>] [<amplifier>]` and `/effect clear [<player>]`.
 ///
 /// @derived net/minecraft/server/commands/EffectCommands
-priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>) -> str {
+priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mods: [str]) -> str {
     let usage: str = "Usage: /effect <give <player> <effect> [seconds] [amplifier]|clear [player]>"
     if tokens.len() < 2u64 { return usage }
     let named: str = if tokens.len() >= 3u64 { tokens[2] } else { "@s" }
@@ -208,8 +208,8 @@ priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec
         return "Removed every effect from ${player}"
     }
     if tokens[1] != "give" || tokens.len() < 4u64 { return usage }
-    let wanted: str = if tokens[3].starts_with("minecraft:") { tokens[3] } else { "minecraft:${tokens[3]}" }
-    let .Some(id) = effect_by_name(wanted) else { return "Unknown effect '${tokens[3]}'" }
+    let wanted: str = if tokens[3].contains(":") { tokens[3] } else { "minecraft:${tokens[3]}" }
+    let .Some(id) = any_effect_by_name(wanted, mods) else { return "Unknown effect '${tokens[3]}'" }
     let lasting: Option<u64> = try std.num.parse_u64(if tokens.len() >= 5u64 { tokens[4] } else { "30" })
     let level: Option<u64> = try std.num.parse_u64(if tokens.len() >= 6u64 { tokens[5] } else { "0" })
     let seconds: u64 = lasting ?? 30u64
@@ -221,6 +221,7 @@ priv fn effect_command(actor_idx_opt: Option<u64>, tokens: [str], mut slots: Vec
     let shows: bool = !(tokens.len() >= 7u64 && tokens[6] == "true")
     carry_effect(mut slots, who, ActiveEffect { id, amplifier: std.num.min(amplifier, 255u64).to_i32(), ticks, ambient: false, visible: shows, icon: shows })
     let titles = EFFECT_TITLES.split("|")
-    let title: str = titles[id.to_i64().to_u64()].clone()
+    // A mod's effect has no English name here: it is told by its own.
+    let title: str = if id.to_i64().to_u64() < titles.len() { titles[id.to_i64().to_u64()].clone() } else { any_effect_name(id, mods) }
     "Applied effect ${title} to ${player}"
 }

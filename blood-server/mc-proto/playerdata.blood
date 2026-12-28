@@ -294,13 +294,18 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     }
     let food: i64 = pd_int(data, "foodLevel") ?? 20i64
     conn.food = food.to_i32()
-    read_effects(data, mut conn.effects)
+    read_effects(data, books.pack.effects.view_of(), mut conn.effects)
     let saturation: f64 = pd_float(data, "foodSaturationLevel") ?? 5.0
     conn.saturation = saturation.to_f32()
     conn.exhaustion = (pd_float(data, "foodExhaustionLevel") ?? 0.0).to_f32()
     conn.food_ticks = (pd_int(data, "foodTickTimer") ?? 0i64).to_u32().to_u16()
     conn.fire_ticks = (pd_int(data, "Fire") ?? (0 - FIRE_IMMUNE_TICKS).to_i64()).to_i32()
     conn.air = (pd_int(data, "Air") ?? MAX_AIR.to_i64()).to_i32()
+    // What the file says they may do gives way to their game mode; how fast stays.
+    if data.find_index("abilities") is .Some(at) && data.entries[at].tag is .Compound { compound: may } {
+        conn.fly_speed = (pd_float(may, "flySpeed") ?? FLY_SPEED.to_f64()).to_f32()
+        conn.walk_speed = (pd_float(may, "walkSpeed") ?? WALK_SPEED.to_f64()).to_f32()
+    }
     conn.fall_distance = (pd_float(data, "FallDistance") ?? 0.0).to_f32()
     let levels: i64 = pd_int(data, "XpLevel") ?? 0i64
     conn.xp_level = levels.to_i32()
@@ -528,7 +533,7 @@ pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: Boo
     data.set("SelectedItemSlot", anvil.NbtTag.Int { v: conn.held_slot.to_i32() })
     data.set("Health", anvil.NbtTag.Float { v: conn.health })
     data.set("foodLevel", anvil.NbtTag.Int { v: conn.food })
-    data.set("active_effects", effects_tag(conn.effects.view_of()))
+    data.set("active_effects", effects_tag(conn.effects.view_of(), books.pack.effects.view_of()))
     data.set("foodSaturationLevel", anvil.NbtTag.Float { v: conn.saturation })
     data.set("foodExhaustionLevel", anvil.NbtTag.Float { v: conn.exhaustion })
     data.set("foodTickTimer", anvil.NbtTag.Int { v: conn.food_ticks.to_i32() })
@@ -601,7 +606,7 @@ pub fn save_playerdata(conn: ConnState, dir: str, mut books: BookStore) -> bool 
 priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
     data.set("OnGround", anvil.NbtTag.Byte { v: if conn.on_ground { 1i8 } else { 0i8 } })
     data.set("FallFlying", anvil.NbtTag.Byte { v: if conn.gliding { 1i8 } else { 0i8 } })
-    data.set("abilities", abilities_tag(data, conn.game_mode))
+    data.set("abilities", abilities_tag(data, conn))
     keep_or(mut data, "AbsorptionAmount", anvil.NbtTag.Float { v: 0.0f32 })
     keep_or(mut data, "DeathTime", anvil.NbtTag.Short { v: 0i16 })
     keep_or(mut data, "HurtTime", anvil.NbtTag.Short { v: 0i16 })
@@ -628,21 +633,20 @@ priv fn keep_or(mut data: anvil.NbtCompound, key: str, move fresh: anvil.NbtTag)
 /// @derived net/minecraft/nbt/CompoundTag.putBoolean
 priv fn byte_flag(on: bool) -> anvil.NbtTag { anvil.NbtTag.Byte { v: if on { 1i8 } else { 0i8 } } }
 
-/// What the game mode lets a player do; whether they are flying is kept from the file.
+/// What a player may do; whether they are flying in creative is kept from the file.
 ///
 /// @derived net/minecraft/world/level/GameType.updatePlayerAbilities
-priv fn abilities_tag(data: anvil.NbtCompound, mode: i32) -> anvil.NbtTag {
+priv fn abilities_tag(data: anvil.NbtCompound, conn: ConnState) -> anvil.NbtTag {
     let flew: bool = data.find_index("abilities") is .Some(at) && data.entries[at].tag is .Compound { compound: was } && pd_int(was, "flying") == .Some(1i64)
-    let creative: bool = mode == 1
-    let spectator: bool = mode == 3
+    let may: Abilities = conn.abilities()
     let c = anvil.NbtCompound.with_capacity(7u64)
-    c.push("flying", byte_flag(spectator || creative && flew))
-    c.push("instabuild", byte_flag(creative))
-    c.push("invulnerable", byte_flag(creative || spectator))
-    c.push("mayBuild", byte_flag(mode != 2 && !spectator))
-    c.push("mayfly", byte_flag(creative || spectator))
-    c.push("flySpeed", anvil.NbtTag.Float { v: 0.05f32 })
-    c.push("walkSpeed", anvil.NbtTag.Float { v: 0.1f32 })
+    c.push("flying", byte_flag(may.flying || conn.game_mode == 1 && flew))
+    c.push("instabuild", byte_flag(may.instant))
+    c.push("invulnerable", byte_flag(may.invulnerable))
+    c.push("mayBuild", byte_flag(conn.game_mode < 2))
+    c.push("mayfly", byte_flag(may.may_fly))
+    c.push("flySpeed", anvil.NbtTag.Float { v: may.fly_speed })
+    c.push("walkSpeed", anvil.NbtTag.Float { v: may.walk_speed })
     anvil.NbtTag.Compound { compound: move c }
 }
 
