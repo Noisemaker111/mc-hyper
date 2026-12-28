@@ -244,6 +244,49 @@ priv fn drawn_from(pool: u64) -> Vec<u64> {
     out
 }
 
+/// The pool of a name.
+///
+/// @derived net/minecraft/core/Registry.getHolder
+pub fn pool_named(name: str) -> Option<u64> {
+    for i in 0u64..POOL_NAMES.len() { if POOL_NAMES[i] == name { return if POOLS[i * 4u64] < 0 { .None } else { .Some(i) } } }
+    .None
+}
+
+/// The pieces of a pool in the order they are tried: each once for each of its weight, shuffled.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool.getShuffledTemplates
+pub fn pool_shuffled(pool: u64, mut r: worldgen.LegacyRandomSource) -> Vec<u64> {
+    let out = drawn_from(pool)
+    shuffle(mut out, mut r)
+    out
+}
+
+/// One piece of a pool, the likelier the more it weighs.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool.getRandomTemplate
+pub fn pool_pick(pool: u64, mut r: worldgen.LegacyRandomSource) -> u64 {
+    let of = drawn_from(pool)
+    of[r.next_int_bound(of.len().to_u32()).to_u64()]
+}
+
+/// What becomes of blocks that go through one of the game's lists of steps on their way to `at`: where, which, and whether loot is in it.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.processBlockInfos
+pub fn Land.wear_down(l: Land, list: str, blocks: [((i32, i32, i32), u16)], at: (i32, i32, i32)) -> Option<Vec<((i32, i32, i32), u16, bool)>> {
+    let found: Option<u64> = for i in 0u64..WEAR_NAMES.len() { if WEAR_NAMES[i] == list { break .Some(WEAR_AT[i]) } } else { .None }
+    let .Some(steps) = found else { return .None }
+    let s = Setting { turn: .None, flip: .None, pivot: (0i32, 0i32, 0i32), box: Box { x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0 }, steps, how: 7u8, wear: 1.0f32, look: Look { stand: 0, cold: false }, foot: at.1, soaks: false, falls: false }
+    let laid: Vec<Laid> = []
+    for (to, state) in blocks {
+        let one = Laid { at: to, state, data: 0u64, loot: .None, seed: 0i64 }
+        if l.worn(0u64, s, 0, mut one) { laid.push(one) }
+    }
+    l.change_few(mut laid, at, steps, at.1)
+    let out: Vec<((i32, i32, i32), u16, bool)> = []
+    for c in laid.view_of() { out.push((c.at, c.state, c.loot.is_some())) }
+    .Some(out)
+}
+
 /// Draws which pools the other names of a structure stand for, from the `at`th number of `ALIASES` on, and says where the next is.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/pools/alias/PoolAliasLookup.create
@@ -310,9 +353,8 @@ fn Land.lay_joined(mut l: Land, which: u64, cx: i32, cz: i32) -> Option<Start> {
     }
     let turn = TURNS[r.next_int_bound(4u32).to_u64()]
     let .Some(pool) = meant(.Some(JIGSAWS[k + 1u64].to_i64().to_u64()), names) else { return .None }
-    let drawn = drawn_from(pool)
-    if drawn.len() == 0u64 { return .None }
-    let part: u64 = drawn[r.next_int_bound(drawn.len().to_u32()).to_u64()]
+    if POOLS[pool * 4u64 + 2u64] == 0 { return .None }
+    let part: u64 = pool_pick(pool, mut r)
     let off: (i32, i32, i32) = (0i32, 0i32, 0i32)
     if !JIGSAW_ANCHORS[row].is_empty() {
         let joints = l.joints_of(part, at, turn, mut r)
@@ -389,11 +431,9 @@ priv fn Land.join_to(mut l: Land, mut s: Start, k: u64, piece: u64, room: u64, d
         } else { room }
         let tried: Vec<u64> = []
         if deep != JIGSAWS[k + 2u64] {
-            tried = drawn_from(pool)
-            shuffle(mut tried, mut r)
+            tried = pool_shuffled(pool, mut r)
         }
-        let last = drawn_from(POOLS[pool * 4u64].to_i64().to_u64())
-        shuffle(mut last, mut r)
+        let last = pool_shuffled(POOLS[pool * 4u64].to_i64().to_u64(), mut r)
         for t in 0u64..last.len() { tried.push(last[t]) }
         for t in 0u64..tried.len() {
             if PARTS[tried[t] * 5u64] == 0 { break }

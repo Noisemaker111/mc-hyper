@@ -199,6 +199,9 @@ final class JigsawTables {
             for (Object o : (List<?>) get(p, "rawTemplates")) { var e = (com.mojang.datafixers.util.Pair<?, ?>) o; StructurePoolElement q = (StructurePoolElement) e.getFirst(); entries.add(part(q)); entries.add((Integer) e.getSecond()); count++; most = Math.max(most, tall(q)); }
             rows.addAll(List.of(pools.indexOf(name(p.getFallback().unwrapKey().get())), from, count, most));
         }
+        // Every list of steps by its name, those of pools first in `wear`.
+        TreeMap<String, Integer> lists = new TreeMap<>();
+        all.lookupOrThrow(Registries.PROCESSOR_LIST).listElements().forEach(h -> lists.put(name(h.key()), wear(h)));
         List<String> faces = new ArrayList<>();
         for (BlockState s : Blocks.JIGSAW.getStateDefinition().getPossibleStates()) { faces.add("" + JigsawBlock.getFrontFacing(s).get3DDataValue()); faces.add("" + JigsawBlock.getTopFacing(s).get3DDataValue()); }
 
@@ -215,9 +218,12 @@ final class JigsawTables {
         ClimateTables.source = "levelgen/structure/pools/StructurePoolElement";
         ClimateTables.array("PARTS", "i32", "Pieces, five numbers each: 0 nothing, 1 a template, 2 one whose air is left out, 3 several at one place, 4 a feature; 1 if it does not follow the ground; then a template's place in `PART_TEMPLATES`, its wear in `WEAR`, and 1 if it takes in water, 0 if not, -1 as its structure says; or the first and count of several in `PART_LISTS`; or a feature.", said(parts));
         ClimateTables.array("PART_LISTS", "i32", "The pieces that go at one place.", said(listed));
+        ClimateTables.array("PART_FEATURES", "str", "The placed features that are pieces.", quoted(features));
         ClimateTables.array("PART_TEMPLATES", "str", "The templates of the pieces.", quoted(templates));
         ClimateTables.source = "levelgen/structure/templatesystem/StructureProcessorList";
         ClimateTables.array("WEAR", "i32", "What the blocks of pieces go through: how many steps, and each after its length. 0 rots: what stays, as the bits of a float, and the states it is for. 1 changes by rules: how many, and each after its length: a chance and the states it is for, a chance and those it is put on, what it becomes, its loot or -1, and for one that hangs on the height over the structure's foot its least and most chance and the heights of those. 2 keeps states that are there. 3 does the step after it for so many blocks. States are a count of runs and the ends of each; a chance is the bits of a float, -1 for none drawn.", said(wear));
+        ClimateTables.array("WEAR_NAMES", "str", "What those lists of steps are called.", quoted(List.copyOf(lists.keySet())));
+        ClimateTables.array("WEAR_AT", "u64", "Where each of `WEAR_NAMES` is in `WEAR`.", said(List.copyOf(lists.values())));
         ClimateTables.source = "block/JigsawBlock";
         ClimateTables.array("JIGSAW_FACES", "u8", "The way each state of a jigsaw block faces, and the way its top is.", faces);
         Files.writeString(to, ClimateTables.out.substring(mark).stripTrailing() + "\n");
