@@ -224,6 +224,9 @@ priv fn bed_shape<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, st
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
 pub fn updated_shape<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, state: u32, from: u64) -> u32 {
     if from != NO_SIDE && fallen_state(host, dim, pos, state, from) is .Some(left) { return left }
+    if from == UP || from == DOWN {
+        if grown_over(dim, host, pos, state, from) is .Some(body) { return body }
+    }
     let kind: u64 = block_kind(state)
     if from == UP && state_name(state) == "minecraft:bamboo_sapling" && state_name(peek(host, dim, step(pos, UP))) == "minecraft:bamboo" {
         return block_named("bamboo")
@@ -242,6 +245,21 @@ pub fn updated_shape<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos,
         links[dir] = host.connection_bits(other)
     }
     connected(vanilla_state(state), Neighbors { states, links }, from).to_u32()
+}
+
+/// The tip of a climbing or hanging plant becomes its stem once the plant goes on past it.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.updateShape
+/// @derived net/minecraft/world/level/block/CaveVinesBlock.updateBodyAfterConvertedFromHead
+priv fn grown_over<W: ?Discard + BlockAccess>(dim: u8, host: W, pos: BlockPos, state: u32, from: u64) -> Option<u32> {
+    let tip: str = state_name(state)
+    let upward: bool = tip == "minecraft:kelp" || tip == "minecraft:twisting_vines"
+    let downward: bool = tip == "minecraft:weeping_vines" || tip == "minecraft:cave_vines"
+    if !(upward && from == UP || downward && from == DOWN) { return .None }
+    let other: str = state_name(peek(host, dim, step(pos, from)))
+    if other != tip && other != "${tip}_plant" { return .None }
+    let body: u32 = block_named("${if tip == "minecraft:kelp" { "kelp" } else if tip == "minecraft:twisting_vines" { "twisting_vines" } else if tip == "minecraft:weeping_vines" { "weeping_vines" } else { "cave_vines" }}_plant")
+    .Some(if tip == "minecraft:cave_vines" { set_property(body, "berries", property_of(state, "berries")) } else { body })
 }
 
 /// @derived net/minecraft/world/level/block/Block

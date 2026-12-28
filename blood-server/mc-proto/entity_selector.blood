@@ -15,6 +15,7 @@ pub struct Picked {
     x: f64
     y: f64
     z: f64
+    look: [f32; 2] = [0.0f32; 2]
 }
 
 /// The slot of a player.
@@ -34,6 +35,7 @@ pub struct Asker {
     pub x: f64
     pub y: f64
     pub z: f64
+    pub look: [f32; 2] = [0.0f32; 2]
 }
 
 /// A player asks from where they stand, the console from the world's spawn.
@@ -41,7 +43,7 @@ pub struct Asker {
 /// @derived net/minecraft/world/entity/Entity.createCommandSourceStack
 pub fn asker_of(slots: Vec<SessionSlot>, actor: Option<u64>, host: WorldHost) -> Asker {
     let .Some(who) = actor else { return Asker { x: host.spawn_x.floor(), y: host.spawn_y.floor(), z: host.spawn_z.floor(), dim: DIM_OVERWORLD } }
-    Asker { who: actor, dim: slots[who].conn.dimension, x: slots[who].conn.x, y: slots[who].conn.y, z: slots[who].conn.z }
+    Asker { who: actor, dim: slots[who].conn.dimension, x: slots[who].conn.x, y: slots[who].conn.y, z: slots[who].conn.z, look: [slots[who].conn.yaw, slots[who].conn.pitch] }
 }
 
 /// @derived net/minecraft/world/entity/EntityType.getDescription
@@ -53,13 +55,13 @@ priv fn kind_words(kind: str) -> str { keyed("entity.minecraft.$kind", if kind =
 priv fn everything(slots: Vec<SessionSlot>, host: WorldHost) -> Vec<Picked> {
     let out: Vec<Picked> = []
     for i in players_in_play(slots).view_of() {
-        out.push(Picked { among: .Players, id: i.to_i64().to_i32(), kind: "player", name: slots[i].conn.username.clone(), dim: slots[i].conn.dimension, x: slots[i].conn.x, y: slots[i].conn.y, z: slots[i].conn.z })
+        out.push(Picked { among: .Players, id: i.to_i64().to_i32(), kind: "player", name: slots[i].conn.username.clone(), dim: slots[i].conn.dimension, x: slots[i].conn.x, y: slots[i].conn.y, z: slots[i].conn.z, look: [slots[i].conn.yaw, slots[i].conn.pitch] })
     }
     let mv = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() {
         if mv.alive[i] != mc_tick.MOB_LIVING { continue }
         let kind: str = mc_tick.mob_kind_name(mv.kind[i])
-        out.push(Picked { among: .Mobs, id: mv.id[i], name: kind_words(kind), kind, dim: DIM_OVERWORLD, x: mv.x[i], y: mv.y[i], z: mv.z[i] })
+        out.push(Picked { among: .Mobs, id: mv.id[i], name: kind_words(kind), kind, dim: DIM_OVERWORLD, x: mv.x[i], y: mv.y[i], z: mv.z[i], look: [mv.yaw[i], mv.pitch[i]] })
     }
     for d in host.drops.items.view_of() {
         out.push(Picked { among: .Drops, id: d.entity_id, kind: "item", name: host.books.item_words(ItemStack { item_id: d.item_id, count: d.count, data: d.data }), dim: d.dimension, x: d.x, y: d.y, z: d.z })

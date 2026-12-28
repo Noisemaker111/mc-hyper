@@ -2,9 +2,10 @@ name: warm
 # Keeps trunk's compiled Blood in GitHub's cache, so a branch compiles only what it changed. Not a check: nobody waits for it
 # and nothing reads its result.
 on:
-  push:
-    branches: [hyper-v1]
-  workflow_dispatch: # the queue starts it after a merge: its merges start no push run, and a workflow_run may save no cache
+  workflow_dispatch: # queue.yml starts it at most once an hour, never per merge: a pull request's checks need the machines more. Nothing is made while the sources are the same.
+    inputs:
+      hourly: # the queue's tool starts this file after every merge as well; without this word GitHub refuses that
+        required: true
 permissions:
   contents: read
   actions: write # to delete old builds
@@ -88,46 +89,3 @@ jobs:
         run: |
           echo "// not trunk" >> blood-server/mc-proto/session.blood
           bun truth-pack/server/score.ts --against HEAD flat
-  # The server's main score: everything 1.21.1 has, and for each thing whether it is proven, there or missing and why
-  # (truth-pack/server-numbers/whole-list.ts). On a branch of its own where HQ reads it, never mixed with the recorded one.
-  list:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: hyper-v1
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/mc-hyper/truth/files
-            ~/.cache/mc-hyper/truth/folders
-            ~/.cache/mc-hyper/truth/stock-1.21.1
-            ~/.mmt
-          key: score-files-${{ hashFiles('truth-pack/server/**') }}
-          restore-keys: score-files-
-      - name: Blood
-        run: |
-          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
-          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: |
-          set -o pipefail
-          bun truth-pack/server-numbers/whole-list.ts "$RUNNER_TEMP/list" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Publish
-        run: |
-          cd "$RUNNER_TEMP/list"
-          commit=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
-          said=$(jq -r '"\(.matched) of \(.total) proven, \(.present) there"' score.json)
-          jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" '. + {commit: $commit, at: $at}' score.json > dated && mv dated score.json
-          export GIT_DIR="$GITHUB_WORKSPACE/.git"
-          tree=$(for f in badge.json marks.tsv score.json; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$f"; done | git mktree)
-          git fetch -q origin server-list && parent=$(git rev-parse FETCH_HEAD) || parent=
-          new=$(git -c user.name=server-list -c user.email=server-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Server, whole list: $said at ${commit:0:9}")
-          git push -q origin "$new:refs/heads/server-list"
