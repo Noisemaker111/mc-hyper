@@ -362,6 +362,11 @@ pub fn drop_resources(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     }
 }
 
+/// How many ticks a block that falls waits before it does.
+///
+/// @derived net/minecraft/world/level/block/DragonEggBlock.getDelayAfterPlace
+pub fn fall_delay(state: u32) -> i64 { if mc_world.state_name(state) == "minecraft:dragon_egg" { 5i64 } else { 2i64 } }
+
 /// What a block is once all six neighbours have shaped it.
 ///
 /// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
@@ -387,14 +392,14 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         return state
     }
     // Of all that stands in water only tall seagrass never wakes it.
-    // Seagrass looks to its hold first and, gone for want of one, wakes nothing; the rest wake it and then look.
-    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" && (mc_world.state_name(state) != "minecraft:seagrass" || supported_at(host, DIM_OVERWORLD, pos, state)) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+    // Seagrass and sea pickles look to their hold first and, gone for want of one, wake nothing; the rest wake it and then look.
+    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" && (mc_world.state_name(state) != "minecraft:seagrass" && mc_world.state_name(state) != "minecraft:sea_pickle" || supported_at(host, DIM_OVERWORLD, pos, state)) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
     if kind == ACTS_FIRE && mc_world.is_fire_state(state) {
         return if fire_can_stand(host, pos) { fire_for(host, pos, mc_world.fire_age(state)) } else { mc_world.AIR_STATE }
     }
     if kind == ACTS_FALLING {
         if hardened_powder(host, pos, state) is .Some(solid) { return solid }
-        tick_later(mut host, pos, state, 2i64, 0i8)
+        tick_later(mut host, pos, state, fall_delay(state), 0i8)
     }
     if kind == ACTS_LEAVES {
         let far: i32 = log_distance(other) + 1
