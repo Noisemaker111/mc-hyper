@@ -38,27 +38,28 @@ public class TerrainFamily {
       RandomState random = RandomState.create(reg.asGetterLookup(), key, 12345L);
       Meter t = new Meter();
       ChunkAccess[] made = new ChunkAccess[SIDE * SIDE];
-      for (int pass = 0; pass < 4; pass++) {
-        for (int i = 0; i < made.length; i++) made[i] = new ProtoChunk(new ChunkPos(i / SIDE * 3 - 11, i % SIDE * 3 - 7), UpgradeData.EMPTY, height, biomes, null);
+      MessageDigest d = MessageDigest.getInstance("SHA-256");
+      ByteBuffer b = ByteBuffer.allocate(16384);
+      // each lap is a square of land nobody has seen, chunk next to chunk, as players find it
+      for (int lap = 0; lap < 4; lap++) {
+        for (int i = 0; i < made.length; i++) made[i] = new ProtoChunk(new ChunkPos(lap * 61 - 87 + i / SIDE, lap * -37 + 23 + i % SIDE), UpgradeData.EMPTY, height, biomes, null);
         t.start();
         for (ChunkAccess c : made) fill.invoke(gen, Blender.empty(), none, random, c, Math.floorDiv(n.minY(), n.getCellHeight()), Math.floorDiv(n.height(), n.getCellHeight()));
         t.stop();
-      }
-      MessageDigest d = MessageDigest.getInstance("SHA-256");
-      ByteBuffer b = ByteBuffer.allocate(16384);
-      for (ChunkAccess c : made) {
-        for (LevelChunkSection s : c.getSections()) {
-          b.clear();
-          for (int i = 0; i < 4096; i++) b.putInt(Block.getId(s.getBlockState(i & 15, i >> 8, i >> 4 & 15)));
-          d.update(b.array());
-          // the palette's order is what the chunk's file and packet carry
-          var buf = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
-          s.getStates().write(buf);
-          d.update((byte) (s.hasOnlyAir() ? 1 : 0));
-          d.update(buf.array(), 0, buf.writerIndex());
+        for (ChunkAccess c : made) {
+          for (LevelChunkSection s : c.getSections()) {
+            b.clear();
+            for (int i = 0; i < 4096; i++) b.putInt(Block.getId(s.getBlockState(i & 15, i >> 8, i >> 4 & 15)));
+            d.update(b.array());
+            // the palette's order is what the chunk's file and packet carry
+            var buf = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+            s.getStates().write(buf);
+            d.update((byte) (s.hasOnlyAir() ? 1 : 0));
+            d.update(buf.array(), 0, buf.writerIndex());
+          }
+          for (var h : c.getHeightmaps()) for (long v : h.getValue().getRawData()) d.update(ByteBuffer.allocate(8).putLong(0, v).array());
+          for (var l : c.getPostProcessing()) d.update((l == null ? "-" : l.toString()).getBytes());
         }
-        for (var h : c.getHeightmaps()) for (long v : h.getValue().getRawData()) d.update(ByteBuffer.allocate(8).putLong(0, v).array());
-        for (var l : c.getPostProcessing()) d.update((l == null ? "-" : l.toString()).getBytes());
       }
       t.print("worldgen-chunks.terrain-" + key.location().getPath(), made.length, HexFormat.of().formatHex(d.digest()));
     }

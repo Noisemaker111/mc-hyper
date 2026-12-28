@@ -626,7 +626,9 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
     state.heap.gc.since = 0u64
     state.heap.gc.live_bytes = live_bytes
     let spare = std.num.min(live_bytes * 4u64, std.u64.saturating_sub(state.heap.gc.most / 2u64, live_bytes))
-    state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, std.num.max(live_bytes, spare))
+    // Waiting for the heap to double must not take it past its limit, as HotSpot collects instead of passing `-Xmx`.
+    let room = if state.heap.gc.most == 0u64 { std.u64.MAX } else { std.u64.saturating_sub(state.heap.gc.most, live_bytes) }
+    state.heap.gc.budget = std.num.max(GC_MIN_BUDGET, std.num.min(room, std.num.max(live_bytes, spare)))
     state.heap.gc.collections += 1u64
     let pause = std.perf.now_ns() - started
     state.heap.gc.pause_ns += pause

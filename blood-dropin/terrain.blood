@@ -50,6 +50,21 @@ priv fn jmax(a: f64, b: f64) -> f64 {
     if a > b { a } else if b > a { b } else if a == 0.0 && 1.0 / a < 0.0 { b } else { a }
 }
 
+/// `Math.min` of four pairs. Of two zeroes the lower is the one with a minus, which `-(-a - b)` gives.
+/// @derived java/lang/Math.min
+@inline(always)
+priv fn vmin(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let tie = std.simd.f64x4.select(b == vs(0.0), std.simd.f64x4.neg(std.simd.f64x4.neg(a) - b), b)
+    std.simd.f64x4.select(a < b, a, std.simd.f64x4.select(b < a, b, tie))
+}
+
+/// @derived java/lang/Math.max
+@inline(always)
+priv fn vmax(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let tie = std.simd.f64x4.select(b == vs(0.0), a + b, b)
+    std.simd.f64x4.select(a > b, a, std.simd.f64x4.select(b > a, b, tie))
+}
+
 /// `gradient . (x, y, z)` for every gradient, without its y term, for the four x/z corners of a lattice column (x low, high; then z high).
 /// No gradient has three non-zero parts, so adding the y term last gives the game's own double.
 /// @derived net/minecraft/world/level/levelgen/synth/SimplexNoise.dot
@@ -395,9 +410,9 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
                     i += 4
                 }
             } else if op == 4 {
-                while i < n { m[d + i] = jmin(m[a + i], m[b + i]); i += 1 }
+                while i < n { std.simd.f64x4.store_slice(vmin(std.simd.f64x4.load_slice(m, a + i), std.simd.f64x4.load_slice(m, b + i)), mut m, d + i); i += 4 }
             } else if op == 5 {
-                while i < n { m[d + i] = jmax(m[a + i], m[b + i]); i += 1 }
+                while i < n { std.simd.f64x4.store_slice(vmax(std.simd.f64x4.load_slice(m, a + i), std.simd.f64x4.load_slice(m, b + i)), mut m, d + i); i += 4 }
             } else if op == 6 {
                 let c = vs(k[kk])
                 while i < n { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(m, a + i) + c, mut m, d + i); i += 4 }
@@ -415,17 +430,25 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
                 while i < n { let x = std.simd.f64x4.load_slice(m, a + i); std.simd.f64x4.store_slice(std.simd.f64x4.select(x > vs(0.0), x, x * c), mut m, d + i); i += 4 }
             } else if op == 13 {
                 while i < n {
-                    let x = m[a + i]
-                    let c = if x < -1.0 { -1.0 } else { jmin(x, 1.0) }
-                    m[d + i] = c / 2.0 - c * c * c / 24.0
-                    i += 1
+                    let x = std.simd.f64x4.load_slice(m, a + i)
+                    let c = std.simd.f64x4.select(x < vs(-1.0), vs(-1.0), std.simd.f64x4.select(x < vs(1.0), x, vs(1.0)))
+                    std.simd.f64x4.store_slice(c / vs(2.0) - c * c * c / vs(24.0), mut m, d + i)
+                    i += 4
                 }
             } else if op == 14 {
-                let lo = k[kk]
-                let hi = k[kk + 1]
-                while i < n { let x = m[a + i]; m[d + i] = if x < lo { lo } else { jmin(x, hi) }; i += 1 }
+                let lo = vs(k[kk])
+                let hi = vs(k[kk + 1])
+                while i < n { let x = std.simd.f64x4.load_slice(m, a + i); std.simd.f64x4.store_slice(std.simd.f64x4.select(x < lo, lo, vmin(x, hi)), mut m, d + i); i += 4 }
             } else {
-                while i < n { m[d + i] = clamped_map(m[yb + i], k[kk], k[kk + 1], k[kk + 2], k[kk + 3]); i += 1 }
+                let lo = vs(k[kk])
+                let wide = vs(k[kk + 1] - k[kk])
+                let a = vs(k[kk + 2])
+                let b = vs(k[kk + 3])
+                while i < n {
+                    let t = (std.simd.f64x4.load_slice(m, yb + i) - lo) / wide
+                    std.simd.f64x4.store_slice(std.simd.f64x4.select(t < vs(0.0), a, std.simd.f64x4.select(t > vs(1.0), b, lerp(t, a, b))), mut m, d + i)
+                    i += 4
+                }
             }
         } else if op == 16 || op == 18 || op == 17 {
             // noise over columns: 16 plain, 17 scaled per point by a rarity, 18 old blended noise
@@ -468,7 +491,14 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
             let lo = k[kk]
             let hi = k[kk + 1]
             if cb >= 0 && cc >= 0 {
-                for i in 0u64..n { let x = m[a + i]; m[d + i] = if x >= lo && x < hi { m[u(cb) + i] } else { m[u(cc) + i] } }
+                let i: u64 = 0
+                while i < n {
+                    let x = std.simd.f64x4.load_slice(m, a + i)
+                    let other = std.simd.f64x4.load_slice(m, u(cc) + i)
+                    let v = std.simd.f64x4.select(x < vs(hi), std.simd.f64x4.load_slice(m, u(cb) + i), other)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.select(x >= vs(lo), v, other), mut m, d + i)
+                    i += 4
+                }
             } else {
                 branch(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, r, n, a, lo, hi, true, cb, d, u(e0), mut m, mut w)
                 branch(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, r, n, a, lo, hi, false, cc, d, u(e1), mut m, mut w)
@@ -601,6 +631,59 @@ priv fn interpolate(g: [i32], corners: [f64], c: u64, whole: bool, d: u64, mut m
     }
 }
 
+/// Whether nothing presses on a cell's blocks.
+@inline(always)
+priv fn unpressed(beard: [f64], at: u64, size: u64) -> bool {
+    let i: u64 = 0
+    while i < size {
+        if std.simd.boolx4.any(std.simd.f64x4.load_slice(beard, at + i) != vs(0.0)) { return false }
+        i += 4
+    }
+    true
+}
+
+/// Bits of `have`, one entry a corner: its values are in `corners`; the density there is surely below 0.
+const EXACT: u8 = 1
+const LOW: u8 = 2
+
+/// The eight corners of a cell: bit 0 of `i` one row up, bit 1 one column along z, bit 2 along x.
+@inline(always)
+priv fn corner_of(cell: u64, i: u64, nz: u64, ny: u64) -> u64 { cell + (i & 1) + ((i >> 1) & 1) * ny + (i >> 2) * nz * ny }
+
+/// Computes the corners a cell needs that were left out because their sign was enough.
+/// @derived net/minecraft/world/level/levelgen/NoiseChunk.fillSlice
+priv fn whole_corners(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], flats: [f64], mut corners: [f64], mut have: [u8],
+    cell: u64, mut m: [f64], mut w: [i32]) {
+    let nz = u(g[6])
+    let ny = u(g[7])
+    let cap = u(g[0])
+    let b = u(regions[4 + 2])
+    let wb = u(regions[4 + 3])
+    let at: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    for i in 0u64..8u64 {
+        let p = corner_of(cell, i, nz, ny)
+        if (have[p] & EXACT) == 0 {
+            have[p] |= EXACT
+            at[n] = p
+            w[wb + 1 + n] = n.to_i32()
+            m[b + n] = (g[11] + (p / (nz * ny)).to_i32() * g[4]).to_f64()
+            m[b + cap + n] = (g[12] + (p % ny).to_i32() * g[5]).to_f64()
+            m[b + 2 * cap + n] = (g[13] + (p / ny % nz).to_i32() * g[4]).to_f64()
+            n += 1
+        }
+    }
+    if n == 0 { return }
+    w[wb] = n.to_i32()
+    let none: [f64; 1] = [0.0]
+    run(g, code, k, regions, noise, tab, perm, sp, sf, flats, none[0..1], 0, 1, n, mut m, mut w)
+    let slot = (u(g[8]) + 1) * nz * ny
+    for s in 0u64..u(outs[1]) {
+        let o = u(outs[2 + u(outs[0]) + s])
+        for i in 0u64..n { corners[s * slot + at[i]] = m[o + i] }
+    }
+}
+
 /// Every node of a graph at the given points, for checking against the game's own `compute`: region 0 holds the points' x, y, z.
 /// @derived net/minecraft/world/level/levelgen/DensityFunction.compute
 pub fn probe(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], n: u64, mut m: [f64], mut w: [i32]) {
@@ -643,12 +726,14 @@ priv fn cell_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i3
 /// the final density. `g` goes on: cells along x, along z, along y, first block x, y, z, whether blocks need coordinates.
 /// `density` receives every block in the order the game's loop visits them, except in cells whose corners settle it: `kind` is 1 where
 /// no block is solid, 2 where all are, 0 where the densities were written. `sign`: the interpolator the density's sign follows (-1 none),
-/// one that must stay in the range `sure` for a solid cell (-1 none).
+/// one that must stay in the range `sure` for a solid cell (-1 none), the region that gives the most the density can be at a corner (-1 none)
+/// and its register (tables without bounds may leave both out). `have`: what is known of each corner, see EXACT; a column with nothing known starts as zeroes. `g[15]`: compute every corner.
+/// Returns 1 when a corner breaks its bound, which stops this graph from being used.
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.fillSlice
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.selectCellYZ
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
 pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], beard: [f64], sign: [i32], sure: [f64],
-    mut flats: [f64], mut corners: [f64], mut m: [f64], mut w: [i32], mut density: [f64], mut kind: [u8]) {
+    mut flats: [f64], mut corners: [f64], mut have: [u8], mut m: [f64], mut w: [i32], mut density: [f64], mut kind: [u8]) -> i64 {
     let cap = u(g[0])
     let side = u(g[3])
     let nflat = u(outs[0])
@@ -679,26 +764,92 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
         }
     }
     let slot = nx * nz * ny
+    let size = (cw * cw * ch).to_u64()
+    let bounded = sign.len() > 2 && sign[2] >= 0
+    let every = g[15] != 0 || !bounded
+    if bounded {
+        // where even the largest noise leaves the density below 0
+        let r = u(sign[2])
+        let b = u(regions[r * 4 + 2])
+        let wb = u(regions[r * 4 + 3])
+        for ix in 0u64..nx {
+            let n: u64 = 0
+            let runs: u64 = 0
+            for iz in 0u64..nz {
+                if have[(ix * nz + iz) * ny] != 0 || have[(ix * nz + iz) * ny + ny - 1] != 0 { continue }
+                runs += 1
+                w[wb + runs] = n.to_i32()
+                for iy in 0u64..ny {
+                    m[b + n] = (g[11] + ix.to_i32() * cw).to_f64()
+                    m[b + cap + n] = (g[12] + iy.to_i32() * ch).to_f64()
+                    m[b + 2 * cap + n] = (g[13] + iz.to_i32() * cw).to_f64()
+                    n += 1
+                }
+            }
+            w[wb] = runs.to_i32()
+            run(g, code, k, regions, noise, tab, perm, sp, sf, flats, empty[0..1], 0, r, n, mut m, mut w)
+            let i: u64 = 0
+            for iz in 0u64..nz {
+                if have[(ix * nz + iz) * ny] != 0 || have[(ix * nz + iz) * ny + ny - 1] != 0 { continue }
+                for iy in 0u64..ny {
+                    if m[u(sign[3]) + i] < -0.000001 { have[(ix * nz + iz) * ny + iy] |= LOW }
+                    i += 1
+                }
+            }
+        }
+    }
+    // the corners of every cell that is not settled by them; 4 marks one wanted
+    let cell_at: u64 = 0
+    for cx in 0u64..u(g[8]) {
+        for cz in 0u64..u(g[9]) {
+            for t in 0u64..u(g[10]) {
+                let cell = (cx * nz + cz) * ny + u(g[10]) - 1 - t
+                let low: u8 = LOW
+                for i in 0u64..8u64 { low &= have[corner_of(cell, i, nz, ny)] }
+                if every || low == 0 || (beard.len() > 0 && !unpressed(beard, cell_at, size)) {
+                    for i in 0u64..8u64 { have[corner_of(cell, i, nz, ny)] |= 4 }
+                }
+                cell_at += size
+            }
+        }
+    }
     for ix in 0u64..nx {
         let b = u(regions[4 + 2])
         let wb = u(regions[4 + 3])
-        w[wb] = nz.to_i32()
+        let n: u64 = 0
+        let runs: u64 = 0
         for iz in 0u64..nz {
-            w[wb + 1 + iz] = (iz * ny).to_i32()
+            let first = n
             for iy in 0u64..ny {
-                let i = iz * ny + iy
-                m[b + i] = (g[11] + ix.to_i32() * cw).to_f64()
-                m[b + cap + i] = (g[12] + iy.to_i32() * ch).to_f64()
-                m[b + 2 * cap + i] = (g[13] + iz.to_i32() * cw).to_f64()
+                let p = (ix * nz + iz) * ny + iy
+                if (have[p] & 5) != 4 { continue }
+                m[b + n] = (g[11] + ix.to_i32() * cw).to_f64()
+                m[b + cap + n] = (g[12] + iy.to_i32() * ch).to_f64()
+                m[b + 2 * cap + n] = (g[13] + iz.to_i32() * cw).to_f64()
+                n += 1
+            }
+            if n > first {
+                runs += 1
+                w[wb + runs] = first.to_i32()
             }
         }
-        run(g, code, k, regions, noise, tab, perm, sp, sf, flats, empty[0..1], 0, 1, nz * ny, mut m, mut w)
-        for s in 0u64..ncorner {
-            let o = u(outs[2 + nflat + s])
-            for i in 0u64..nz * ny { corners[s * slot + ix * nz * ny + i] = m[o + i] }
+        if n == 0 { continue }
+        w[wb] = runs.to_i32()
+        run(g, code, k, regions, noise, tab, perm, sp, sf, flats, empty[0..1], 0, 1, n, mut m, mut w)
+        let i: u64 = 0
+        for p in ix * nz * ny..(ix + 1) * nz * ny {
+            if (have[p] & 5) == 4 {
+                have[p] |= EXACT
+                for s in 0u64..ncorner { corners[s * slot + p] = m[u(outs[2 + nflat + s]) + i] }
+                i += 1
+            }
         }
     }
-    let size = (cw * cw * ch).to_u64()
+    for p in 0u64..slot {
+        have[p] &= 3
+        // only where every corner is computed: the bounds must hold
+        if every && have[p] == 3 && corners[u(sign[0]) * slot + p] >= 0.0 { return 1 }
+    }
     let o = u(outs[2 + nflat + ncorner])
     let at: u64 = 0
     for cx in 0u64..u(g[8]) {
@@ -707,7 +858,10 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
                 let cy = u(g[10]) - 1 - t
                 let what: u8 = 0
                 let cell = (cx * nz + cz) * ny + cy
-                if beard.len() == 0 && sign[0] >= 0 {
+                let free = beard.len() == 0 || unpressed(beard, at, size)
+                let low: u8 = LOW
+                for i in 0u64..8u64 { low &= have[corner_of(cell, i, nz, ny)] }
+                if low != 0 && free { what = 1 } else if free && sign[0] >= 0 {
                     let (lo, hi) = cell_range(g, corners, sign[0], cell)
                     if hi < 0.0 { what = 1 } else if lo > 0.0 {
                         what = 2
@@ -720,7 +874,7 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
                 kind[at / size] = what
                 if what == 0 {
                     cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, o, cx.to_i32(), cy.to_i32(), cz.to_i32(), at, mut m, mut w, mut density)
-                    if beard.len() > 0 {
+                    if !free {
                         let i: u64 = 0
                         while i < size { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(density, at + i) + std.simd.f64x4.load_slice(beard, at + i), mut density, at + i); i += 4 }
                     }
@@ -729,6 +883,7 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
             }
         }
     }
+    0
 }
 
 /// Coordinates of a cell's blocks for region `r`, each its own run.
@@ -763,52 +918,81 @@ priv fn fdiv(a: i32, b: i32) -> i32 { if a >= 0 { a / b } else { -((b - 1 - a) /
 const LEVEL_UNKNOWN: i32 = -2147483648
 const LEVEL_WANTED: i32 = -2147483647
 
-/// The 12 grid slots around a block, counted from its smallest: x, z and y neighbours.
+/// Where a chunk's blocks lie in the aquifer's grid. A block looks at 12 grid slots, and whole boxes of blocks look at the same 12: a chunk has
+/// two such boxes along x and along z, and one every 12 blocks up. A box is `band * 4 + x side * 2 + z side`; the tallest world has under 1,408.
+struct Boxes {
+    /// Which side each x and each z (from the chunk's first) is on, and the grid column of side 0.
+    x: [u8; 16],
+    z: [u8; 16],
+    /// The smallest slot of box 0, and slots a grid row and a grid layer hold.
+    base: i64,
+    row: u64,
+    layer: u64,
+    /// Grid row of band 0.
+    low: i32,
+}
+
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
+priv fn boxes(g: [i32], q: [i32]) -> Boxes {
+    let b = Boxes { x: [0; 16], z: [0; 16], base: 0, row: u(q[3]), layer: u(q[3] * q[4]), low: fdiv(g[12] + 1, 12) - 1 }
+    let gx = fdiv(g[11] - 5, 16)
+    let gz = fdiv(g[13] - 5, 16)
+    for i in 0u64..16u64 {
+        b.x[i] = (fdiv(g[11] + i.to_i32() - 5, 16) - gx).to_u8()
+        b.z[i] = (fdiv(g[13] + i.to_i32() - 5, 16) - gz).to_u8()
+    }
+    b.base = (((b.low - q[1]) * q[4] + gz - q[2]) * q[3] + gx - q[0]).to_i64()
+    b
+}
+
+/// The smallest of the 12 slots of box `i`; the others are one more along x, a row along z, one or two layers up.
 @inline(always)
-priv fn around(q: [i32], x: i32, y: i32, z: i32) -> u64 {
-    u((((fdiv(y + 1, 12) - 1 - q[1]) * q[4]) + fdiv(z - 5, 16) - q[2]) * q[3] + fdiv(x - 5, 16) - q[0])
+priv fn smallest(b: Boxes, i: u64) -> u64 {
+    b.base.cast_unsigned() + (i / 4) * b.layer + (i & 1) * b.row + (i >> 1 & 1)
 }
 
 /// Marks as LEVEL_WANTED in `status` (level, id per grid slot) the fluid levels `fill_blocks` can ask for. Returns how many.
 /// `q`: smallest grid x, y, z, grid columns x, z, first y of `global`. `global[y]` is the global fluid's id at y; `flags[id]` bit 0 = lava.
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 pub fn aquifer_wants(g: [i32], q: [i32], global: [u8], flags: [u8], density: [f64], kind: [u8], mut status: [i32]) -> i64 {
-    let cw = g[4]
+    let cw = u(g[4])
     let ch = g[5]
-    let size = (cw * cw * ch).to_u64()
-    let at: u64 = 0
+    let area = cw * cw
+    let size = area * u(ch)
     let total: i64 = 0
-    let last: u64 = std.u64.MAX
-    for cx in 0i32..g[8] {
-        for cz in 0i32..g[9] {
+    let b = boxes(g, q)
+    let done: [bool; 1408] = [false; 1408]
+    let at: u64 = 0
+    for cx in 0u64..u(g[8]) {
+        for cz in 0u64..u(g[9]) {
+            let x0 = b.x[cx * cw].to_u64()
+            let x1 = b.x[cx * cw + cw - 1].to_u64()
+            let z0 = b.z[cz * cw].to_u64()
+            let z1 = b.z[cz * cw + cw - 1].to_u64()
             for t in 0i32..g[10] {
                 let what = kind[at / size]
+                if what == 2 { at += size; continue }
                 let y0 = g[12] + (g[10] - 1 - t) * ch
-                if what == 2 { at += size } else {
-                    for v in 0i32..ch {
-                        let y = y0 + ch - 1 - v
-                        if (flags[global[u(y - q[5])].to_u64()] & 1) != 0 { at += (cw * cw).to_u64() } else {
-                            for x in 0i32..cw {
-                                for z in 0i32..cw {
-                                    if what == 1 || density[at] <= 0.0 {
-                                        let base = around(q, g[11] + cx * cw + x, y, g[13] + cz * cw + z)
-                                        if base != last {
-                                            last = base
-                                            for i in 0u64..12u64 {
-                                                let s = (base + (i & 1) + ((i >> 1) & 1) * u(q[3]) + (i >> 2) * u(q[3] * q[4])) * 2
-                                                if status[s] == LEVEL_UNKNOWN {
-                                                    status[s] = LEVEL_WANTED
-                                                    total += 1
-                                                }
-                                            }
-                                        }
-                                    }
-                                    at += 1
+                for v in 0i32..ch {
+                    let y = y0 + ch - 1 - v
+                    let band = u(fdiv(y + 1, 12) - 1 - b.low) * 4
+                    let all = done[band + x0 * 2 + z0] && done[band + x0 * 2 + z1] && done[band + x1 * 2 + z0] && done[band + x1 * 2 + z1]
+                    if all || (flags[global[u(y - q[5])].to_u64()] & 1) != 0 { at += area; continue }
+                    for i in 0u64..area {
+                        let box = band + b.x[cx * cw + i / cw].to_u64() * 2 + b.z[cz * cw + i % cw].to_u64()
+                        if !done[box] && (what == 1 || density[at + i] <= 0.0) {
+                            done[box] = true
+                            let base = smallest(b, box)
+                            for j in 0u64..12u64 {
+                                let s = (base + (j & 1) + ((j >> 1) & 1) * b.row + (j >> 2) * b.layer) * 2
+                                if status[s] == LEVEL_UNKNOWN {
+                                    status[s] = LEVEL_WANTED
+                                    total += 1
                                 }
                             }
                         }
                     }
+                    at += area
                 }
             }
         }
@@ -930,7 +1114,7 @@ priv fn slope(y: i32, la: i32, lb: i32) -> f64 {
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 /// @derived net/minecraft/world/level/levelgen/OreVeinifier.create
 /// @derived net/minecraft/world/level/levelgen/material/MaterialRuleList.calculate
-pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], flats: [f64], corners: [f64],
+pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], outs: [i32], flats: [f64], mut corners: [f64], mut have: [u8],
     mut m: [f64], mut w: [i32], mut density: [f64], kind: [u8], out: i32, q: [i32], y0: i32, centre: [i32], status: [i32], global: [u8], flags: [u8], ore: [i32], seeds: [i64], barrier: i32, mut ids: [u8]) {
     let cw = g[4]
     let ch = g[5]
@@ -939,9 +1123,10 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
     let size = (cw * cw * ch).to_u64()
     let none: [f64; 1] = [0.0]
     let at: u64 = 0
-    // highest fluid level around the current grid cell; a block 5 above it is air whatever is nearest
-    let last: u64 = std.u64.MAX
-    let top: i32 = 0
+    let b = if q.len() == 0 { Boxes { x: [0; 16], z: [0; 16], base: 0, row: 0, layer: 0, low: 0 } } else { boxes(g, q) }
+    // for each box of blocks that look at the same fluid levels: whether that is known here (2 where all twelve are one), from where up all is air
+    let seen: [u8; 1408] = [0; 1408]
+    let clear: [i32; 1408] = [0; 1408]
     for cx in 0i32..g[8] {
         for cz in 0i32..g[9] {
             for t in 0i32..g[10] {
@@ -949,7 +1134,14 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
                 let solid: u64 = 0
                 let first = at
                 let what = kind[at / size]
-                if what == 1 && !open_cell(g, q, global, flags, status, y0, cx, cy, cz) {
+                let shut: u8 = if what == 1 { open_cell(g, q, b, global, flags, status, y0, cx, cy, cz, mut seen, mut clear) } else { 0 }
+                if shut == 1 {
+                    // fluid here and there, and no pressure: how far below 0 the density is does not matter
+                    let i: u64 = 0
+                    while i < size { std.simd.f64x4.store_slice(vs(-1.0), mut density, at + i); i += 4 }
+                    what = 0
+                } else if shut == 2 {
+                    whole_corners(g, code, k, regions, noise, tab, perm, sp, sf, outs, flats, mut corners, mut have, (cx.to_u64() * nz + cz.to_u64()) * ny + cy.to_u64(), mut m, mut w)
                     cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, u(out), cx, cy, cz, at, mut m, mut w, mut density)
                     what = 0
                 }
@@ -978,104 +1170,103 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
                         }
                         at += (cw * cw).to_u64()
                     } else {
+                        let band = u(fdiv(y + 1, 12) - 1 - b.low) * 4
                         for dx in 0i32..cw {
                             let x = g[11] + cx * cw + dx
-                            for dz in 0i32..cw {
-                                let den = density[at]
-                                let id: u8 = 1
-                                if den <= 0.0 {
-                                    let z = g[13] + cz * cw + dz
-                                    let row = u(q[3])
-                                    let layer = row * u(q[4])
-                                    let base = around(q, x, y, z)
-                                    if base != last {
-                                        last = base
-                                        top = highest(q, status, base)
-                                    }
-                                    id = if y >= top && top != std.i32.MAX { 0 } else {
-                                        let s1: u64 = 0
-                                        let s2: u64 = 0
-                                        let s3: u64 = 0
-                                        let d1: i32 = std.i32.MAX
-                                        let d2: i32 = std.i32.MAX
-                                        let d3: i32 = std.i32.MAX
-                                        for a in 0u64..2u64 {
-                                            for b in 0u64..3u64 {
-                                                for c in 0u64..2u64 {
-                                                    let s = base + a + c * row + b * layer
-                                                    let ex = centre[s * 3] - x
-                                                    let ey = centre[s * 3 + 1] - y
-                                                    let ez = centre[s * 3 + 2] - z
-                                                    let d = ex * ex + ey * ey + ez * ez
-                                                    if d1 >= d {
-                                                        s3 = s2
-                                                        s2 = s1
-                                                        s1 = s
-                                                        d3 = d2
-                                                        d2 = d1
-                                                        d1 = d
-                                                    } else if d2 >= d {
-                                                        s3 = s2
-                                                        s2 = s
-                                                        d3 = d2
-                                                        d2 = d
-                                                    } else if d3 >= d {
-                                                        s3 = s
-                                                        d3 = d
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let l1 = status[s1 * 2]
-                                        let st = if y < l1 { status[s1 * 2 + 1].to_u8() } else { 0 }
-                                        let sim12 = similarity(d1, d2)
-                                        if sim12 <= 0.0 {
-                                            fluid(st, sim12 >= similarity(100, 144), flags)
-                                        } else if (flags[st.to_u64()] & 2) != 0 && (flags[below.to_u64()] & 1) != 0 {
-                                            fluid(st, true, flags)
-                                        } else {
-                                            let sim13 = similarity(d1, d3)
-                                            let sim23 = similarity(d2, d3)
-                                            let l2 = status[s2 * 2]
-                                            let l3 = status[s3 * 2]
-                                            let t2 = if y < l2 { status[s2 * 2 + 1].to_u8() } else { 0 }
-                                            let t3 = if y < l3 { status[s3 * 2 + 1].to_u8() } else { 0 }
-                                            let bar: f64 = 0.0
-                                            let known = false
-                                            let hard = false
-                                            for step in 0u64..3u64 {
-                                                if hard || (step == 1 && !(sim13 > 0.0)) || (step == 2 && !(sim23 > 0.0)) { continue }
-                                                let ta = if step == 2 { t2 } else { st }
-                                                let tb = if step == 0 { t2 } else { t3 }
-                                                let la = if step == 2 { l2 } else { l1 }
-                                                let lb = if step == 0 { l2 } else { l3 }
-                                                let fa = flags[ta.to_u64()]
-                                                let fb = flags[tb.to_u64()]
-                                                let p: f64 = 2.0
-                                                if !((fa & 1) != 0 && (fb & 2) != 0) && !((fa & 2) != 0 && (fb & 1) != 0) {
-                                                    if la == lb { p = 0.0 } else {
-                                                        let s = slope(y, la, lb)
-                                                        let extra: f64 = 0.0
-                                                        if !(s < -2.0) && !(s > 2.0) {
-                                                            if !known {
-                                                                known = true
-                                                                bar = at_point(g, code, k, regions, noise, tab, perm, sp, sf, flats, u(barrier), x, y, z, mut m, mut w)
-                                                            }
-                                                            extra = bar
-                                                        }
-                                                        p = 2.0 * (extra + s)
-                                                    }
-                                                }
-                                                let scale = if step == 0 { sim12 } else if step == 1 { sim12 * sim13 } else { sim12 * sim23 }
-                                                if den + scale * p > 0.0 { hard = true }
-                                            }
-                                            if hard { 1 } else { fluid(st, true, flags) }
-                                        }
-                                    }
+                            let side = band + b.x[u(cx * cw + dx)].to_u64() * 2
+                            let dz: i32 = 0
+                            while dz < cw {
+                                let den = std.simd.f64x4.load_slice(density, at)
+                                let open = std.simd.boolx4.bitmask(den <= vs(0.0))
+                                if open == 0 {
+                                    for i in 0u64..4u64 { ids[at + i] = 1 }
+                                    solid += 4
+                                    at += 4
+                                    dz += 4
+                                    continue
                                 }
-                                if id == 1 { solid += 1 }
-                                ids[at] = id
-                                at += 1
+                                // the four blocks are in one box, or in two
+                                let one = side + b.z[u(cz * cw + dz)].to_u64()
+                                let two = side + b.z[u(cz * cw + dz + 3)].to_u64()
+                                if seen[one] == 0 { look(b, status, one, mut seen, mut clear) }
+                                if seen[two] == 0 { look(b, status, two, mut seen, mut clear) }
+                                if y >= clear[one] && y >= clear[two] {
+                                    for i in 0u64..4u64 {
+                                        if (open >> i.to_u32() & 1) != 0 { ids[at + i] = 0 } else {
+                                            ids[at + i] = 1
+                                            solid += 1
+                                        }
+                                    }
+                                    at += 4
+                                    dz += 4
+                                    continue
+                                }
+                                let near = nearest(b, centre, one, x, y, g[13] + cz * cw + dz)
+                                let far = if two == one { near } else { nearest(b, centre, two, x, y, g[13] + cz * cw + dz) }
+                                for i in 0u64..4u64 {
+                                    let id: u8 = 1
+                                    if (open >> i.to_u32() & 1) != 0 {
+                                        let box = side + b.z[u(cz * cw + dz) + i].to_u64()
+                                        let n = if box == one { near } else { far }
+                                        id = if y >= clear[box] { 0 } else if seen[box] == 2 {
+                                            // every level around is the same one: no pressure between them
+                                            fluid(status[smallest(b, box) * 2 + 1].to_u8(), n.d2[i] - n.d1[i] <= 44, flags)
+                                        } else {
+                                            let s1 = u(n.s1[i])
+                                            let s2 = u(n.s2[i])
+                                            let s3 = u(n.s3[i])
+                                            let l1 = status[s1 * 2]
+                                            let st = if y < l1 { status[s1 * 2 + 1].to_u8() } else { 0 }
+                                            let sim12 = similarity(n.d1[i], n.d2[i])
+                                            if sim12 <= 0.0 {
+                                                fluid(st, sim12 >= similarity(100, 144), flags)
+                                            } else if (flags[st.to_u64()] & 2) != 0 && (flags[below.to_u64()] & 1) != 0 {
+                                                fluid(st, true, flags)
+                                            } else {
+                                                let sim13 = similarity(n.d1[i], n.d3[i])
+                                                let sim23 = similarity(n.d2[i], n.d3[i])
+                                                let l2 = status[s2 * 2]
+                                                let l3 = status[s3 * 2]
+                                                let t2 = if y < l2 { status[s2 * 2 + 1].to_u8() } else { 0 }
+                                                let t3 = if y < l3 { status[s3 * 2 + 1].to_u8() } else { 0 }
+                                                let bar: f64 = 0.0
+                                                let known = false
+                                                let hard = false
+                                                for step in 0u64..3u64 {
+                                                    if hard || (step == 1 && !(sim13 > 0.0)) || (step == 2 && !(sim23 > 0.0)) { continue }
+                                                    let ta = if step == 2 { t2 } else { st }
+                                                    let tb = if step == 0 { t2 } else { t3 }
+                                                    let la = if step == 2 { l2 } else { l1 }
+                                                    let lb = if step == 0 { l2 } else { l3 }
+                                                    let fa = flags[ta.to_u64()]
+                                                    let fb = flags[tb.to_u64()]
+                                                    let p: f64 = 2.0
+                                                    if !((fa & 1) != 0 && (fb & 2) != 0) && !((fa & 2) != 0 && (fb & 1) != 0) {
+                                                        if la == lb { p = 0.0 } else {
+                                                            let s = slope(y, la, lb)
+                                                            let extra: f64 = 0.0
+                                                            if !(s < -2.0) && !(s > 2.0) {
+                                                                if !known {
+                                                                    known = true
+                                                                    bar = at_point(g, code, k, regions, noise, tab, perm, sp, sf, flats, u(barrier), x, y, g[13] + cz * cw + dz + i.to_i32(), mut m, mut w)
+                                                                }
+                                                                extra = bar
+                                                            }
+                                                            p = 2.0 * (extra + s)
+                                                        }
+                                                    }
+                                                    let scale = if step == 0 { sim12 } else if step == 1 { sim12 * sim13 } else { sim12 * sim23 }
+                                                    if density[at + i] + scale * p > 0.0 { hard = true }
+                                                }
+                                                if hard { 1 } else { fluid(st, true, flags) }
+                                            }
+                                        }
+                                    }
+                                    if id == 1 { solid += 1 }
+                                    ids[at + i] = id
+                                }
+                                at += 4
+                                dz += 4
                             }
                         }
                     }
@@ -1130,36 +1321,88 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
     }
 }
 
-/// Whether every block of a cell without solid blocks is lava of the global fluid or clear air above all fluid levels around it.
+/// What a cell without solid blocks is: 0 when all of it is lava of the global fluid or clear air above all fluid levels around it, 1 when some may be
+/// a fluid but only one level is near, 2 when levels press on each other.
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 /// @derived net/minecraft/world/level/levelgen/Aquifer$FluidStatus.at
-priv fn open_cell(g: [i32], q: [i32], global: [u8], flags: [u8], status: [i32], y0: i32, cx: i32, cy: i32, cz: i32) -> bool {
-    if q.len() == 0 { return true }
-    let last: u64 = std.u64.MAX
-    let top: i32 = 0
+priv fn open_cell(g: [i32], q: [i32], b: Boxes, global: [u8], flags: [u8], status: [i32], y0: i32, cx: i32, cy: i32, cz: i32, mut seen: [u8], mut clear: [i32]) -> u8 {
+    if q.len() == 0 { return 0 }
+    let most: u8 = 0
+    let x = u(cx * g[4])
+    let z = u(cz * g[4])
+    let end = u(g[4]) - 1
     for y in g[12] + cy * g[5]..g[12] + (cy + 1) * g[5] {
         if (flags[global[u(y - y0)].to_u64()] & 1) != 0 { continue }
-        for x in 0i32..g[4] {
-            for z in 0i32..g[4] {
-                let base = around(q, g[11] + cx * g[4] + x, y, g[13] + cz * g[4] + z)
-                if base != last {
-                    last = base
-                    top = highest(q, status, base)
+        let band = u(fdiv(y + 1, 12) - 1 - b.low) * 4
+        for sx in b.x[x]..b.x[x + end] + 1 {
+            for sz in b.z[z]..b.z[z + end] + 1 {
+                let box = band + sx.to_u64() * 2 + sz.to_u64()
+                if seen[box] == 0 { look(b, status, box, mut seen, mut clear) }
+                if y < clear[box] {
+                    if seen[box] != 2 { return 2 }
+                    most = 1
                 }
-                if y < top || top == std.i32.MAX { return false }
             }
         }
     }
-    true
+    most
 }
 
-/// Five above the highest fluid level around grid slot `base`: from there up a block that is not solid is air, whichever level is nearest.
+/// Finds from which height up every block of a box that is not solid is air: where the twelve levels around it are one, from that level;
+/// else five above the highest, whichever is nearest.
 /// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
 /// @derived net/minecraft/world/level/levelgen/Aquifer$FluidStatus.at
-priv fn highest(q: [i32], status: [i32], base: u64) -> i32 {
-    let top: i32 = std.i32.MIN
-    for i in 0u64..12u64 { top = std.num.max(top, status[(base + (i & 1) + ((i >> 1) & 1) * u(q[3]) + (i >> 2) * u(q[3] * q[4])) * 2]) }
-    if top >= 2147483642 { std.i32.MAX } else { top + 5 }
+priv fn look(b: Boxes, status: [i32], box: u64, mut seen: [u8], mut clear: [i32]) {
+    let base = smallest(b, box)
+    let level = status[base * 2]
+    let id = status[base * 2 + 1]
+    let top: i32 = level
+    let same = true
+    for i in 1u64..12u64 {
+        let s = (base + (i & 1) + ((i >> 1) & 1) * b.row + (i >> 2) * b.layer) * 2
+        same = same && status[s] == level && status[s + 1] == id
+        top = std.num.max(top, status[s])
+    }
+    seen[box] = if same { 2 } else { 1 }
+    clear[box] = if same { level } else if top >= 2147483642 { std.i32.MAX } else { top + 5 }
+}
+
+/// The three nearest of a box's twelve centres for four blocks in a row along z, nearest first: squared distances and slots.
+@derive(Copy)
+struct Near { d1: [i32; 4], d2: [i32; 4], d3: [i32; 4], s1: [i32; 4], s2: [i32; 4], s3: [i32; 4] }
+
+/// @derived net/minecraft/world/level/levelgen/Aquifer$NoiseBasedAquifer.computeSubstance
+@inline(always) @overflow(wrap)
+priv fn nearest(b: Boxes, centre: [i32], box: u64, x: i32, y: i32, z: i32) -> Near {
+    let base = smallest(b, box)
+    let far = std.simd.i32x4.splat(std.i32.MAX)
+    let d1 = far
+    let d2 = far
+    let d3 = far
+    let s1 = std.simd.i32x4.splat(0)
+    let s2 = s1
+    let s3 = s1
+    let zs = std.simd.i32x4.from_array([z, z + 1, z + 2, z + 3])
+    for i in 0u64..12u64 {
+        // the game's order: x outermost, then y, then z
+        let s = base + i / 6 + (i / 2 % 3) * b.layer + (i & 1) * b.row
+        let ex = centre[s * 3] - x
+        let ey = centre[s * 3 + 1] - y
+        let ez = std.simd.i32x4.splat(centre[s * 3 + 2]) - zs
+        let d = std.simd.i32x4.splat(ex * ex + ey * ey) + ez * ez
+        let v = std.simd.i32x4.splat(s.to_i32())
+        let first = d1 >= d
+        let second = d2 >= d
+        let third = d3 >= d
+        // d1 <= d2 <= d3, so a block that beats one beats those after it
+        d3 = std.simd.i32x4.select(second, d2, std.simd.i32x4.select(third, d, d3))
+        s3 = std.simd.i32x4.select(second, s2, std.simd.i32x4.select(third, v, s3))
+        d2 = std.simd.i32x4.select(first, d1, std.simd.i32x4.select(second, d, d2))
+        s2 = std.simd.i32x4.select(first, s1, std.simd.i32x4.select(second, v, s2))
+        d1 = std.simd.i32x4.select(first, d, d1)
+        s1 = std.simd.i32x4.select(first, v, s1)
+    }
+    Near { d1: std.simd.i32x4.to_array(d1), d2: std.simd.i32x4.to_array(d2), d3: std.simd.i32x4.to_array(d3), s1: std.simd.i32x4.to_array(s1), s2: std.simd.i32x4.to_array(s2), s3: std.simd.i32x4.to_array(s3) }
 }
 
 /// A fluid's id, with the update bit when stock would schedule one.
@@ -1185,4 +1428,91 @@ priv fn at_point(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], 
     let none: [f64; 1] = [0.0]
     run(g, code, k, regions, noise, tab, perm, sp, sf, flats, none[0..1], 0, r, 1, mut m, mut w)
     m[b + 3 * cap]
+}
+
+/// Kinds of blocks beside air a section may hold here: with air they fill the game's first palette, 4 bits a block.
+const PALETTE: u64 = 15
+/// Ints per section in `kinds`: how many, then id, first block and number of blocks of each.
+const KIND_ROW: u64 = 46
+
+/// What the game's writes of a chunk's blocks leave behind, for sections that were all air. `ids` is what `fill_blocks` made (0 is never written).
+/// `raw`: 256 words a section, 4 bits a block: 0 air, else the kind's place in the order the loop meets them. `kinds`: see KIND_ROW.
+/// `traits[id]`: 1 stops the first height map, 2 the second, 4 holds a fluid. `tops`: per map and column (x, z) the place in `ids` of the
+/// highest block that stops it, or -1. `marks`: places in `ids` of the blocks that ask for a fluid update. Returns their number, or -1 when
+/// a section has more kinds, or there are more marks, than fit.
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
+/// @derived net/minecraft/world/level/levelgen/Heightmap.update
+pub fn fill_sections(g: [i32], ids: [u8], traits: [u8], mut raw: [i64], mut kinds: [i32], mut tops: [i32], mut marks: [i32]) -> i64
+    requires traits.len() == 128 && tops.len() == 512
+{
+    let cw = u(g[4])
+    let area = cw * cw
+    let rows = u(g[10]) * u(g[5])
+    let sections = rows / 16
+    let i: u64 = 0
+    while i < raw.len() { raw[i] = 0; i += 1 }
+    i = 0
+    while i < kinds.len() { kinds[i] = 0; i += 1 }
+    for t in 0u64..512u64 { tops[t] = -1 }
+    let total: i64 = 0
+    let at: u64 = 0
+    // the place of each id in each section's palette
+    let palettes: [[u8; 128]; 32] = [[0; 128]; 32]
+    if sections > 32 { return -1 }
+    for cx in 0u64..u(g[8]) {
+        for cz in 0u64..u(g[9]) {
+            let open: u64 = 2 * area
+            for t in 0u64..rows {
+                let y = rows - 1 - t
+                let s = y / 16
+                let words = s * 256 + (y & 15) * 16 + cz * cw
+                let a = ids[at]
+                let mixed: u8 = 0
+                for j in 0u64..area { mixed |= ids[at + j] ^ a }
+                if mixed == 0 && (a & 127) == 0 { at += area; continue }
+                if mixed == 0 && (a & 128) == 0 && open == 0 && palettes[s][a.to_u64()] != 0 {
+                    let p = palettes[s][a.to_u64()].to_u64()
+                    kinds[s * KIND_ROW + p * 3] += area.to_i32()
+                    let line = ((p * 0x1111111111111111) & ((1 << (4 * cw)) - 1)) << (4 * cx * cw)
+                    for z in 0u64..cw { raw[words + z] |= line.cast_signed() }
+                    at += area
+                    continue
+                }
+                for j in 0u64..area {
+                    let full = ids[at + j]
+                    let id = (full & 127).to_u64()
+                    if id == 0 { continue }
+                    let x = cx * cw + j / cw
+                    let z = cz * cw + j % cw
+                    let p = palettes[s][id].to_u64()
+                    if p == 0 {
+                        p = u(kinds[s * KIND_ROW]) + 1
+                        if p > PALETTE { return -1 }
+                        kinds[s * KIND_ROW] = p.to_i32()
+                        palettes[s][id] = p.to_u8()
+                        kinds[s * KIND_ROW + p * 3 - 2] = id.to_i32()
+                        kinds[s * KIND_ROW + p * 3 - 1] = ((y & 15) * 256 + z * 16 + x).to_i32()
+                    }
+                    kinds[s * KIND_ROW + p * 3] += 1
+                    raw[s * 256 + (y & 15) * 16 + z] |= (p << (4 * x)).cast_signed()
+                    if open > 0 {
+                        for h in 0u64..2u64 {
+                            if (traits[id].to_u64() >> h & 1) != 0 && tops[h * 256 + x * 16 + z] < 0 {
+                                tops[h * 256 + x * 16 + z] = (at + j).to_i32()
+                                open -= 1
+                            }
+                        }
+                    }
+                    if full >= 128 && (traits[id] & 4) != 0 {
+                        if total >= marks.len().to_i64() { return -1 }
+                        marks[total.cast_unsigned()] = (at + j).to_i32()
+                        total += 1
+                    }
+                }
+                at += area
+            }
+        }
+    }
+    total
 }
