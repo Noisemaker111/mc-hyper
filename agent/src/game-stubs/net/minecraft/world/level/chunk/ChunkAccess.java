@@ -16,6 +16,7 @@ public abstract class ChunkAccess implements net.minecraft.world.level.BlockGett
     public java.util.Collection<java.util.Map.Entry<Heightmap.Types, Heightmap>> getHeightmaps() { return null; }
     public int mchyper$row;
     public net.minecraft.world.level.ChunkPos getPos() { return null; }
+    public boolean isUpgrading() { return false; }
     public LevelChunkSection[] getSections() { return null; }
     public int getHeight(Heightmap.Types t, int x, int z) { return 0; }
     public Heightmap getOrCreateHeightmapUnprimed(Heightmap.Types t) { return null; }

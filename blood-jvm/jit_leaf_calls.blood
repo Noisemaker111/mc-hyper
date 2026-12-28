@@ -29,7 +29,7 @@ priv fn jit_link_leaf(mut vm: Vm, site: JitSite, op: u8, cidx: u64, idx: u64, sp
         return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_THREAD))
     }
     if leaf == LEAF_ARRAYCOPY { return jit_set_cell(site.cell, 0u64, jit_stub(vm, STUB_ARRAYCOPY)) }
-    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let .MemberRef { owner, name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return false }
     let key = "$name$descriptor"
     let receiver_class: u32 = 0u32
     let start: u32 = if op == 0xb6u8 || op == 0xb9u8 {
@@ -139,7 +139,7 @@ priv fn jit_value_call(key: str) -> i32 {
 /// other receiver or method. A `Class` answers `hashCode` and `equals` by identity, as a box does by value.
 /// @derived java/lang/Integer.hashCode, java/lang/Short.hashCode, java/lang/Byte.hashCode, java/lang/Character.hashCode
 priv fn jit_link_value(mut vm: Vm, site: JitSite, cidx: u64, idx: u64, id: u32) -> bool needs { AotBridgeC } {
-    let .MemberRef { name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return false }
+    let .MemberRef { name, descriptor, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return false }
     let key = "$name$descriptor"
     let cls = jit_object_class(vm.state.heap, id)
     if cls == JIT_VM_STRING {

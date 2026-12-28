@@ -6,5 +6,5 @@ public class Heightmap {
     public int mchyper$row;
     public long[] getRawData() { return null; }
     public int getFirstAvailable(int x, int z) { return 0; }
-    public enum Types { WORLD_SURFACE, WORLD_SURFACE_WG }
+    public enum Types { WORLD_SURFACE, WORLD_SURFACE_WG, MOTION_BLOCKING }
 }

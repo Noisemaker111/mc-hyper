@@ -92,7 +92,9 @@ pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_
     }
 
     // Pre-resolve constant pool entries for zero-parse dispatch
-    let cp_resolved: Vec<ResolvedCp> = Vec.with_capacity(cp_view.len())
+    // Most slots hold nothing the VM reads (names, descriptors) and an entry is a hundred bytes: those share the first.
+    let cp_resolved: Vec<ResolvedCp> = [.None]
+    let cp_at: Vec<u16> = Vec.with_capacity(cp_view.len())
     for i in 0u64..cp_view.len() {
         let idx16 = i.to_u16()
         let entry: ResolvedCp = try {
@@ -135,7 +137,12 @@ pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_
         } catch {
             err => fail .ClassFormat { err }
         }
-        cp_resolved.push(move entry)
+        if entry is .None {
+            cp_at.push(0u16)
+        } else {
+            cp_at.push(cp_resolved.len().to_u16())
+            cp_resolved.push(move entry)
+        }
     }
 
     // Pre-resolve BootstrapMethods attribute
@@ -228,6 +235,7 @@ pub fn Vm.load_class_as(mut vm: Vm, cf: ClassFile, move handle: str, move super_
         interface_names: move interface_names,
         access_flags: cf.access_flags,
         cp_resolved: move cp_resolved,
+        cp_at: move cp_at,
         bootstrap_methods: move bootstrap_methods,
         fields_meta: move fields_meta,
         own_instance_fields: move own_instance_fields,
