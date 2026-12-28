@@ -36,9 +36,12 @@ did not write again (`chunks.dat`, 1.20.1's `random_sequences.dat`).
 These runs converted with HotSpot running the same class; its output on the Blood JVM was identical on a 1,155 chunk
 world.
 
+After the Blood server has opened a converted 1.8.9 world, had a player in it and saved, stock reads the same
+things from it, chance aside (37 of 39); of a 1.20.6 world, all but what moved in the seconds it ran.
+
 Known gaps:
 
-- Saving: the Blood server's own save of a converted world still changes some entities.
+- The Blood server lets items, arrows and experience orbs marked `NoGravity` fall.
 - Villages, temples and other structures of worlds before 1.13 are not carried over.
 - Advancements and statistics files are not converted.
 - Stock cannot upgrade a chunk that holds a flower pot or note block *item* carrying a tile entity; neither can this,

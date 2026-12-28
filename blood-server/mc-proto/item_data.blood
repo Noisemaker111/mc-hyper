@@ -48,6 +48,8 @@ pub struct ItemData {
     pub worn: u64 = 0u64
     /// How long a mod's item lasts and what it costs (`ToolFacts`); 0 for what is not a mod's. Never sent or saved.
     pub tool: u64 = 0u64
+    /// Its enchantments are kept out of the tooltip.
+    pub quiet: bool = false
     /// Enchantments (stored ones on a book) as `(id + 1) << 16 | level`, by id; 0 ends the list.
     pub enchants: [u32; 16] = [0u32; 16]
 }
@@ -338,7 +340,7 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack, books: BookStore
             write_varint(mut out, enchants[i].id)
             write_varint(mut out, enchants[i].level)
         }
-        write_bool(mut out, true) // show_in_tooltip
+        write_bool(mut out, !st.data.quiet) // show_in_tooltip
     }
     if extra is .Some(at) { out.push_bytes(books.extras.all[at].wire.view_of()) }
 }
@@ -410,6 +412,7 @@ pub fn push_item_data(mut comps: anvil.NbtCompound, item: ItemStack, books: Book
         }
         let ench = anvil.NbtCompound.with_capacity(1u64)
         ench.push("levels", anvil.NbtTag.Compound { compound: move levels })
+        if data.quiet { ench.push("show_in_tooltip", anvil.NbtTag.Byte { v: 0i8 }) }
         let kept: str = if item.item_id == ITEM_ENCHANTED_BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
         comps.push(kept, anvil.NbtTag.Compound { compound: move ench })
     }
