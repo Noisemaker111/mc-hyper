@@ -20,6 +20,7 @@ public abstract class Level implements LevelAccessor {
     public final boolean isDebug() { return false; }
     public net.minecraft.world.level.chunk.ChunkSource getChunkSource() { return null; }
     public net.minecraft.world.level.chunk.LevelChunk getChunk(int x, int z) { return null; }
+    public net.minecraft.world.level.chunk.ChunkAccess getChunk(int x, int z, net.minecraft.world.level.chunk.status.ChunkStatus s, boolean make) { return null; }
     public boolean hasChunksAt(int ax, int ay, int az, int bx, int by, int bz) { return false; }
     public BlockGetter getChunkForCollisions(int x, int z) { return null; }
     public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return null; }
