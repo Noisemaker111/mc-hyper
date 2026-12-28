@@ -44,6 +44,11 @@ priv fn send_item_entity(mut conn: ConnState, drop: DroppedItem, mut scratch: st
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 priv const PAIRS_AS_LAST_TOLD_SINCE: i32 = 3953
 
+/// The `DataVersion` of 1.14, from which a moving item looks for others to join on even ticks only.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.tick
+priv const MERGES_EVERY_OTHER_TICK_SINCE: i32 = 1952
+
 /// @derived net/minecraft/world/entity/EntityType.ITEM
 priv const ITEM_LOOK_TICKS: i32 = 20
 
@@ -234,7 +239,9 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             send_near(mut slots, drop.dimension, drop.x, drop.z, 160.0, S2C_SET_ENTITY_DATA, item_shown(drop, host.books).view_of())
         }
         let moved: bool = move_drop(mut host, mut drop)
-        if drop.ticks % (if moved { 2 } else { 40 }) == 0 {
+        // Before 1.14 one looked round the moment it crossed into another block, and else every 25 ticks.
+        let looks: bool = if host.begun_in < MERGES_EVERY_OTHER_TICK_SINCE { moved || drop.ticks % 25 == 0 } else { drop.ticks % (if moved { 2 } else { 40 }) == 0 }
+        if looks {
             host.drops.items[i] = drop
             i = merge_drop(mut slots, mut host, i)
             if i == host.drops.items.len() || host.drops.items[i].entity_id != drop.entity_id { continue }
