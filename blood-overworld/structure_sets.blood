@@ -171,6 +171,69 @@ pub fn Land.nearest(mut l: Land, which: u64, any: bool, cx: i32, cz: i32, reach:
     .None
 }
 
+/// The kinds of fortress pieces as they are saved, in the order of `fort_parts`.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/pieces/StructurePieceType.<clinit>
+priv const FORT_IDS: [str; 14] = ["NeBS", "NeBCr", "NeRC", "NeSR", "NeMT", "NeCE", "NeSC", "NeSCSC", "NeSCRT", "NeSCLT", "NeCCS", "NeCTB", "NeCSR", "NeBEF"]
+
+/// A piece of a structure as it is saved: its kind, where it is, how far from the first it was made, the way it goes, how it is turned,
+/// and the template or the piece of a pool it is made from.
+///
+/// @derived net/minecraft/world/level/levelgen/structure/StructurePiece.createTag
+pub struct PieceSaid {
+    pub id: str
+    pub box: Box
+    pub depth: i32
+    pub way: Option<u64>
+    pub turn: Option<worldgen.StructureRotation>
+    pub template: str
+    pub part: Option<u64>
+}
+
+/// Lays out a structure in a chunk whatever the biome, and says its pieces: none where the ground has no place for it, `.None` when it is
+/// not one this makes or not of this world.
+///
+/// @derived net/minecraft/server/commands/PlaceCommand.placeStructure
+pub fn Land.laid_out(mut l: Land, name: str, cx: i32, cz: i32) -> Option<Vec<PieceSaid>> {
+    let found: Option<u64> = for i in 0u64..STRUCTURE_NAMES.len() { if STRUCTURE_NAMES[i] == name { break .Some(i) } } else { .None }
+    let .Some(which) = found else { return .None }
+    let kind = STRUCTURE_KINDS[which]
+    if kind == 0u64 || STRUCTURE_WORLDS[which] != l.world { return .None }
+    l.anywhere = true
+    let made = l.lay(which.cast_signed().to_i32(), cx, cz)
+    l.anywhere = false
+    let out: Vec<PieceSaid> = []
+    let .Some(s) = made else { return .Some(out) }
+    for i in 0u64..s.pieces.len() {
+        let p = s.pieces[i]
+        let one = PieceSaid { id: "", box: p.box, depth: p.depth, way: .Some(p.way), turn: .Some(p.turning().0), template: "", part: .None }
+        if kind == JOINED {
+            one.id = "jigsaw"
+            one.way = .None
+            one.turn = .Some(s.placed[i].turn)
+            one.part = .Some(s.placed[i].part)
+        } else if s.casts.len() > 0u64 {
+            one.id = if kind == IGLOO { "Iglu" } else if kind == SHIP { "Shipwreck" } else if kind == RUIN { "ORP" } else if kind == PORTAL { "RUPO" } else if kind == CITY { "ECP" } else { "NeFos" }
+            one.turn = .Some(s.casts[i].s.turn)
+            one.template = l.templates[s.casts[i].template].id.clone()
+        } else if kind == FORT { one.id = FORT_IDS[p.kind.to_u64()].clone() } else if kind == SHAFT {
+            one.id = if p.kind == ROOM { "MSRoom" } else if p.kind == CORRIDOR { "MSCorridor" } else if p.kind == CROSSING { "MSCrossing" } else { "MSStairs" }
+            if p.kind == ROOM || p.kind == CROSSING {
+                one.way = .None
+                one.turn = .None
+            }
+        } else {
+            one.id = if kind == HUT { "TeSH" } else if kind == PYRAMID { "TeDP" } else if kind == TEMPLE { "TeJP" } else { "BTP" }
+            if kind == TREASURE {
+                one.way = .None
+                one.turn = .None
+            }
+        }
+        out.push(move one)
+    }
+    .Some(out)
+}
+
 /// Lays out one structure in a chunk, if it can be there.
 ///
 /// @derived net/minecraft/world/level/levelgen/structure/Structure.generate
