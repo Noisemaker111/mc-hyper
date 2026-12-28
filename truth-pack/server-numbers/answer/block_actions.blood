@@ -41,10 +41,38 @@ priv fn asked_born_at_block(host: WorldHost) -> str {
     std.text.join(born, "+")
 }
 
+/// Menu names in the order of the protocol 767 registry.
+priv fn observed_window(conn: ConnState) -> str {
+    let names = "generic_9x1 generic_9x2 generic_9x3 generic_9x4 generic_9x5 generic_9x6 generic_3x3 crafter_3x3 anvil beacon blast_furnace brewing_stand crafting enchantment furnace grindstone hopper lectern loom merchant shulker_box smithing smoker cartography_table stonecutter".split(" ")
+    let sent = conn.tx.view_of()
+    let at = 0u64
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { break }
+        let end = from + len.to_u64()
+        let .Ok((id, body)) = try read_varint(sent, from) else { break }
+        if id == S2C_OPEN_SCREEN {
+            let .Ok((_, mid)) = try read_varint(sent, body) else { break }
+            let .Ok((kind, begin)) = try read_varint(sent, mid) else { break }
+            let .Ok(title) = try anvil.decode_network_nbt(sent[begin..end]) else { break }
+            let key = pd_str(title, "translate")
+            if kind >= 0 && kind.to_u64() < names.len() { return "${names[kind.to_u64()]},$key" }
+        }
+        at = end
+    }
+    ""
+}
+
+priv fn observed_contents(host: WorldHost, pos: mc_world.BlockPos, mut keys: Map<str, str>) {
+    let bytes = host.block_entities.nbt_at(pos, host.books)
+    if bytes.is_empty() { return }
+    let .Ok(saved) = try anvil.decode_nbt(bytes.view_of()) else { return }
+    if saved.value.get_view("Items") is .Some(items) { asked_flat_one("at:0,0,0.Items", items, mut keys) }
+}
+
 fn Asking.answer_block_action(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let method = thing.split("/")[0].clone()
     let known = match method {
-        "block-useWithoutItem" | "block-attack" | "block-getDestroyProgress" | "block-playerWillDestroy" | "block-spawnAfterBreak" | "block-setPlacedBy" | "block-onRemove" | "block-getDrops" | "block-playerDestroy" => true,
+        "block-getMenuProvider" | "block-useWithoutItem" | "block-attack" | "block-getDestroyProgress" | "block-playerWillDestroy" | "block-spawnAfterBreak" | "block-setPlacedBy" | "block-onRemove" | "block-getDrops" | "block-playerDestroy" => true,
         _ => false,
     }
     if !known { return false }
@@ -70,9 +98,32 @@ fn Asking.answer_block_action(mut a: Asking, mut host: WorldHost, mut slots: Vec
     slots[1].conn.held_slot = 0i16
     for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
     slots[1].conn.hotbar[0] = tool
+    host.lids.clear()
+    let _ = host.block_entities.remove_at(pos)
+    if block_entity_kind_for_state(state) is .Some(kind) {
+        let at = host.block_entities.ensure_at(pos, kind)
+        if asked_word(words, "holds") == "1" {
+            let block = block_menu(state)
+            let menu = window_of(block, false).0
+            let fill = ["diamond", "iron_sword", "oak_log"]
+            for i in 0u64..3u64 {
+                if i >= host.block_entities.entries[at].slots.len() { break }
+                let st = asked_item(fill[i])
+                st.count = if i == 0u64 { 3 } else { st.limit() }
+                if (mc_rules.menu_rules(menu, st.item_id) >> i) & 1u64 != 0u64 {
+                    host.block_entities.entries[at].slots[i] = st
+                }
+            }
+        }
+    }
     let before = asked_wearing(slots[1].conn, mut host.books)
     let seen: Map<str, str> = Map.new<str, str>()
-    if method == "block-useWithoutItem" {
+    observed_contents(host, pos, mut before)
+    if method == "block-getMenuProvider" {
+        let _ = open_provider(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
+        let title = observed_window(slots[1].conn)
+        seen.insert("answer", if title.is_empty() { "none" } else { "menu:$title,${slots[1].conn.told.open.len()}" })
+    } else if method == "block-useWithoutItem" {
         let cursor = if side == UP { (0.5f32, 1.1f32, 0.5f32) } else { (0.5f32, 0.6f32, 0.0f32) }
         let used_it = if touch_block(mut slots, 1u64, pos, side, cursor, state, mut host) is .Some(stops) { stops } else {
             use_lectern(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
@@ -80,7 +131,7 @@ fn Asking.answer_block_action(mut a: Asking, mut host: WorldHost, mut slots: Vec
                 || try_use_block(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
                 || use_block(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
         }
-        seen.insert("answer", if used_it { "CONSUME" } else { "PASS" })
+        seen.insert("answer", if !used_it { "PASS" } else if slots[1].conn.swing.is_some() { "SUCCESS" } else { "CONSUME" })
     } else if method == "block-attack" {
         hand_strikes(mut host, pos, state)
     } else if method == "block-getDestroyProgress" {
@@ -114,8 +165,16 @@ fn Asking.answer_block_action(mut a: Asking, mut host: WorldHost, mut slots: Vec
     }
     send_world_notes(mut slots, mut host)
     let now = asked_wearing(slots[1].conn, mut host.books)
+    observed_contents(host, pos, mut now)
     asked_difference(before, now, mut seen)
     let heard = heard_at_block(slots[0].conn.tx.view_of())
+    if method == "block-useWithoutItem" {
+        let title = observed_window(slots[1].conn)
+        if !title.is_empty() {
+            if !heard.is_empty() { heard.push("+") }
+            heard.push("opens:$title")
+        }
+    }
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     let waits = asked_waits(host)
     if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
