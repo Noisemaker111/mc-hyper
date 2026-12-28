@@ -1,0 +1,303 @@
+/// What a blow takes from a mob, how it is thrown, and what it leaves when it dies: its armour, its attributes with what it wears
+/// and carries, the drops of its table, what it wore and held, and its experience.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+namespace mc_proto
+
+/// The chance that a mob drops a thing it wears or holds, when nothing says otherwise.
+///
+/// @derived net/minecraft/world/entity/Mob.DEFAULT_EQUIPMENT_DROP_CHANCE
+priv const GEAR_DROPS: f32 = 0.085f32
+
+/// What is left of `damage` after armour of so many points and so tough.
+///
+/// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterAbsorb
+pub fn past_armor(damage: f32, armor: f32, toughness: f32, source: i32) -> f32 {
+    if mc_world.harm_is(source, mc_world.HARM_BYPASSES_ARMOR_1211) { return damage }
+    let held: f32 = armor - damage / (2.0f32 + toughness / 4.0f32)
+    if held < armor * 0.2f32 { held = armor * 0.2f32 }
+    if held > 20.0f32 { held = 20.0f32 }
+    damage * (1.0f32 - held / 25.0f32)
+}
+
+/// What is left of `damage` after enchantments worth so many points.
+///
+/// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterMagicAbsorb
+pub fn past_enchantments(damage: f32, points: i32, source: i32) -> f32 {
+    if points <= 0 || mc_world.harm_is(source, mc_world.HARM_BYPASSES_EFFECTS_1211 | mc_world.HARM_BYPASSES_ENCHANTMENTS_1211) { return damage }
+    damage * (1.0f32 - std.num.min(points, 20).to_f32() / 25.0f32)
+}
+
+/// What an attribute of the mob in slot `mi` is now: its kind's or its own, changed by what it wears, holds and has in its blood.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getAttributeValue
+pub fn mob_attribute(mut host: WorldHost, mi: u64, attribute: i32) -> f64 {
+    let mv = host.mobs.mobs.view_of()
+    let base: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(mv.kind[mi]), attribute) ?? 0.0
+    let changes: Vec<AttributeChange> = []
+    for e in mob_effect_list(host.mech.mob_effects.view_of(), mv.id[mi]).view_of() { effect_changes(mut changes, e) }
+    if host.preserved_entity_nbt.contains(mv.id[mi]) {
+        let tags = mob_tags(host, mi)
+        let on = read_stacks(tags, "ArmorItems", mut host.books)
+        let places: [str; 4] = ["feet", "legs", "chest", "head"]
+        for i in 0u64..std.num.min(on.len(), 4u64) { if !on[i].is_empty() { stack_changes(mut changes, on[i], places[i]) } }
+        let held = read_stacks(tags, "HandItems", mut host.books)
+        if !held.is_empty() && !held[0u64].is_empty() { stack_changes(mut changes, held[0u64], "mainhand") }
+        if own_attribute(tags, attribute, mut changes) is .Some(own) { base = own }
+    }
+    attribute_value(changes, attribute, base)
+}
+
+/// What one stack changes where it is worn: a mod's armour says so itself.
+///
+/// @derived net/minecraft/world/item/ItemStack.forEachModifier
+priv fn stack_changes(mut out: Vec<AttributeChange>, st: ItemStack, place: str) {
+    if worn_facts(st) is .Some(w) {
+        out.push(AttributeChange { attribute: ATTR_ARMOR, id: "armor", amount: w.defence.to_f64(), operation: 0u8 })
+        out.push(AttributeChange { attribute: ATTR_ARMOR_TOUGHNESS, id: "armor", amount: w.toughness.to_f64(), operation: 0u8 })
+        return
+    }
+    item_changes(mut out, st.item_id, place)
+}
+
+/// The base a mob's own tags give an attribute, and what they add to it.
+///
+/// @derived net/minecraft/world/entity/ai/attributes/AttributeMap.load
+priv fn own_attribute(tags: anvil.NbtCompound, attribute: i32, mut changes: Vec<AttributeChange>) -> Option<f64> {
+    let .Some(.List { list }) = tags.get_view("attributes") else { return .None }
+    let names = ATTRIBUTE_NAMES.split(" ")
+    let base: Option<f64> = .None
+    for one in list.items.view_of() {
+        let .Compound { compound: c } = one else { continue }
+        if pd_str(c, "id").replace("minecraft:", "") != names[attribute.to_u32().to_u64()] { continue }
+        base = pd_float(c, "base")
+        let .Some(.List { list: mods }) = c.get_view("modifiers") else { continue }
+        for m in mods.items.view_of() {
+            let .Compound { compound: how } = m else { continue }
+            let operation: u8 = match pd_str(how, "operation") {
+                "add_multiplied_base" => 1u8,
+                "add_multiplied_total" => 2u8,
+                _ => 0u8,
+            }
+            changes.push(AttributeChange { attribute, id: pd_str(how, "id"), amount: pd_float(how, "amount") ?? 0.0, operation })
+        }
+    }
+    base
+}
+
+/// What is left of `damage` of type `source` to the mob in slot `mi` after its armour, resistance and enchantments.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterArmorAbsorb
+/// @derived net/minecraft/world/entity/LivingEntity.getDamageAfterMagicAbsorb
+pub fn mob_reduced(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
+    let armor: f64 = mob_attribute(mut host, mi, ATTR_ARMOR)
+    let left: f32 = past_armor(damage, floor_f64_i32(armor).to_f32(), mob_attribute(mut host, mi, ATTR_ARMOR_TOUGHNESS).to_f32(), source)
+    if mc_world.harm_is(source, mc_world.HARM_BYPASSES_EFFECTS_1211) { return left }
+    if !mc_world.harm_is(source, mc_world.HARM_BYPASSES_RESISTANCE_1211) { left = mob_resisted(host.mech.mob_effects.view_of(), eid, left) }
+    let points: i32 = 0
+    if host.preserved_entity_nbt.contains(eid) {
+        for piece in read_stacks(mob_tags(host, mi), "ArmorItems", mut host.books).view_of() { points += protection_of(piece, source) }
+    }
+    left = past_enchantments(left, points, source)
+    if mc_tick.mob_kind_name(kind) == "witch" && mc_world.harm_is(source, mc_world.HARM_WITCH_RESISTANT_TO_1211) { left *= 0.15f32 }
+    left
+}
+
+/// Takes `damage` from the mob in slot `mi`: what it can absorb first, then its health. What its health has lost.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.actuallyHurt
+pub fn mob_loses(mut host: WorldHost, mi: u64, damage: f32, source: i32) -> f32 {
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    if mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[mi]), source) { return 0.0f32 }
+    let left: f32 = mob_reduced(mut host, mi, damage, source)
+    if !host.preserved_entity_nbt.contains(eid) { return left }
+    let tags = mob_tags(host, mi)
+    let soft: f32 = (pd_float(tags, "AbsorptionAmount") ?? 0.0).to_f32()
+    if soft <= 0.0f32 { return left }
+    let past: f32 = std.num.max(left - soft, 0.0f32)
+    // What gets past it takes from it again.
+    set_mob_tag(mut host, mi, "AbsorptionAmount", anvil.NbtTag.Float { v: std.num.max(soft - (left - past) - past, 0.0f32) })
+    past
+}
+
+/// Changes one of the tags the mob in slot `mi` is saved with.
+///
+/// @derived net/minecraft/world/entity/Mob.addAdditionalSaveData
+pub fn set_mob_tag(mut host: WorldHost, mi: u64, key: str, move tag: anvil.NbtTag) {
+    let tags = mob_tags(host, mi)
+    tags.set(key.clone(), move tag)
+    host.preserved_entity_nbt.insert(host.mobs.mobs.view_of().id[mi], anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+}
+
+/// The push of a hit that comes from `dx`, `dz` away: 0.4 from there, or anywhere when it comes from nowhere.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn knock_from(mut dice: JavaRandom, dx: f64, dz: f64) -> (f64, f64) {
+    let x: f64 = dx
+    let z: f64 = dz
+    while x * x + z * z < 0.000009999999747378752 {
+        x = (next_double(mut dice) - next_double(mut dice)) * 0.01
+        z = (next_double(mut dice) - next_double(mut dice)) * 0.01
+    }
+    let far: f64 = std.f64.sqrt(x * x + z * z)
+    (0.0 - x / far * HIT_LIFT, 0.0 - z / far * HIT_LIFT)
+}
+
+/// A shulker sits where it is, whatever pushes it, and a charge of wind flies on.
+///
+/// @derived net/minecraft/world/entity/monster/Shulker.setDeltaMovement
+pub fn never_moves(name: str) -> bool { name == "shulker" || name.ends_with("wind_charge") }
+
+/// The speed of the mob in slot `mi` after a push of `kx`, `kz` that lifts it by `lift`: half of what it had, less the harder it is
+/// to move.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn knocked(mut host: WorldHost, mi: u64, kx: f64, lift: f64, kz: f64) -> [f64; 3] {
+    let gives: f64 = 1.0 - mob_attribute(mut host, mi, ATTR_KNOCKBACK_RESISTANCE)
+    let now: Moving = mob_now(host, mi)
+    if gives <= 0.0 || never_moves(mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])) { return [now.vx, now.vy, now.vz] }
+    [now.vx / 2.0 + kx * gives, if now.grounded { std.num.min(0.4, now.vy / 2.0 + lift * gives) } else { now.vy }, now.vz / 2.0 + kz * gives]
+}
+
+/// The mob in slot `mi` comes down `fallen` blocks onto ground that gives as `ground` says. Whether that hurt it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.causeFallDamage
+pub fn mob_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, fallen: f32, ground: u16) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
+        if fallen >= 3.0f32 && mc_tick.mob_kind_name(mv.kind[mi]) == "tnt_minecart" { cart_goes_off(mut slots, mut host, mi, (fallen / 10.0f32).to_f64()) }
+        return false
+    }
+    let (eid, kind, x, y, z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    let name: str = mc_tick.mob_kind_name(kind)
+    let source: i32 = mob_sound_source(kind)
+    let steed: bool = match name {
+        "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "camel" => true,
+        _ => false,
+    }
+    let llama: bool = name == "llama" || name == "trader_llama"
+    if steed && fallen > 1.0f32 && !silent { play_named(mut slots, DIM_OVERWORLD, "entity.horse.land", source, x, y, z, 0.4f32, 1.0f32, 0) }
+    if name == "breeze" && fallen > 3.0f32 && !silent { play_named(mut slots, DIM_OVERWORLD, "entity.breeze.land", source, x, y, z, 1.0f32, 1.0f32, 0) }
+    let taken: i32 = mob_fall_damage(kind, fallen, ground)
+    if taken <= 0 { return false }
+    if !steed && !llama {
+        let own: str = mc_world.kind_voice(mc_tick.mob_kind_entity_type(kind), if taken > 4 { 4u64 } else { 3u64 })
+        if !silent && !own.is_empty() { play_named(mut slots, DIM_OVERWORLD, own, source, x, y, z, 1.0f32, 1.0f32, 0) }
+        if !silent { block_thuds(mut slots, host, x, y, z, source) }
+    }
+    if !llama || fallen >= 6.0f32 { hurt_mob(mut slots, mut host, mi, eid, taken.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_FALL, 0, 0, .None) }
+    if (steed || llama) && !silent { block_thuds(mut slots, host, x, y, z, source) }
+    true
+}
+
+/// The ground under a fall is heard.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.playBlockFallSound
+priv fn block_thuds(mut slots: Vec<SessionSlot>, host: WorldHost, x: f64, y: f64, z: f64, source: i32) {
+    let state: u32 = mob_block(host, x, y - 0.20000000298023224, z)
+    if mc_world.is_air_state(state) { return }
+    let (step, loud, pitch) = step_sound(state)
+    let fall: str = if step == "block.vine.step" { "block.grass.fall" } else { step.replace(".step", ".fall") }
+    play_named(mut slots, DIM_OVERWORLD, fall, source, x, y, z, loud * 0.5f32, pitch * 0.75f32, 0)
+}
+
+/// Everything the mob in slot `mi` leaves where it lies, killed by `hit`: what a fox carries in its mouth, its table, what it wore
+/// and held, its saddle and its bags, a wither's star, and experience.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropAllDeathLoot
+pub fn mob_leaves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by_player: bool) {
+    let mv = host.mobs.mobs.view_of()
+    let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    let name: str = mc_tick.mob_kind_name(kind)
+    let looted: bool = host.rules.is_on("doMobLoot") && (mv.age[mi] >= 0 || mc_world.kind_is(id, mc_world.KIND_YOUNG_DROP_LOOT))
+    let fell: Vec<ItemStack> = []
+    if name == "fox" { fell.push(let_go(mut host, mi, "HandItems", 0u64)) }
+    for st in mob_loot(mut host, mi, hit, weapon, by_player).view_of() { fell.push(st) }
+    if looted && mc_world.entity_is(id, "m") {
+        gear_falls(mut host, mi, weapon, by_player, mut fell)
+        if name == "wither" { fell.push(ItemStack { item_id: parse_item_name_1211("nether_star") ?? 0, count: 1 }) }
+    }
+    what_it_carried(mut host, mi, name, mut fell)
+    for st in fell.view_of() {
+        if st.is_empty() { continue }
+        host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y, z)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    }
+    if by_player && host.rules.is_on("doMobLoot") {
+        let worth: i32 = mob_worth(mut host, mi)
+        award_orbs(mut host.mech, mut host.dice, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, worth)
+    }
+}
+
+/// Takes the thing in place `at` of a list of the mob's out of it.
+///
+/// @derived net/minecraft/world/entity/Mob.setItemSlot
+priv fn let_go(mut host: WorldHost, mi: u64, key: str, at: u64) -> ItemStack {
+    if !host.preserved_entity_nbt.contains(host.mobs.mobs.view_of().id[mi]) { return ItemStack.empty() }
+    let tags = mob_tags(host, mi)
+    let on = read_stacks(tags, key, mut host.books)
+    if at >= on.len() || on[at].is_empty() { return ItemStack.empty() }
+    let kept: Vec<anvil.NbtTag> = []
+    if tags.get_view(key) is .Some(.List { list }) {
+        for i in 0u64..list.items.len() { kept.push(if i == at { anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() } } else { list.items[i].clone() }) }
+    }
+    set_mob_tag(mut host, mi, key, anvil.NbtTag.List { list: anvil.NbtList.new(10u8, move kept) })
+    on[at]
+}
+
+/// What it held and wore falls, seldom and worn down, or for certain and whole when it was picked up or given: hands first, then
+/// from the feet up.
+///
+/// @derived net/minecraft/world/entity/Mob.dropCustomDeathLoot
+priv fn gear_falls(mut host: WorldHost, mi: u64, weapon: ItemStack, by_player: bool, mut fell: Vec<ItemStack>) {
+    if !host.preserved_entity_nbt.contains(host.mobs.mobs.view_of().id[mi]) { return }
+    let tags = mob_tags(host, mi)
+    let looting: i32 = if weapon.is_empty() { 0 } else { enchant_level(weapon.data, ENCHANT_LOOTING) }
+    for (key, chances, places) in [("HandItems", "HandDropChances", 2u64), ("ArmorItems", "ArmorDropChances", 4u64)] {
+        let on = read_stacks(tags, key, mut host.books)
+        for i in 0u64..std.num.min(on.len(), places) {
+            let chance: f32 = GEAR_DROPS
+            if tags.get_view(chances) is .Some(.List { list }) && i < list.items.len() && list.items[i] is .Float { v } { chance = v }
+            if chance == 0.0f32 || on[i].is_empty() { continue }
+            let sure: bool = chance > 1.0f32
+            if by_player { chance += 0.01f32 * looting.to_f32() }
+            if !(by_player || sure) || enchant_level(on[i].data, ENCHANT_VANISHING) > 0 { continue }
+            let dice = mob_dice(host, mi)
+            let falls: bool = next_float(mut dice) < chance
+            let st: ItemStack = on[i]
+            let lasts: i32 = max_damage(st.item_id)
+            if falls && !sure && lasts > 0 { st.data.damage = lasts - java_next_int(mut dice, 1 + java_next_int(mut dice, std.num.max(lasts - 3, 1))) }
+            keep_dice(mut host, mi, dice)
+            if !falls { continue }
+            let _ = let_go(mut host, mi, key, i)
+            fell.push(st)
+        }
+    }
+}
+
+/// A saddle, a chest and what is in it, and what an allay has picked up.
+///
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.dropEquipment
+priv fn what_it_carried(mut host: WorldHost, mi: u64, name: str, mut fell: Vec<ItemStack>) {
+    let saddle = ItemStack { item_id: parse_item_name_1211("saddle") ?? 0, count: 1 }
+    if host.mobs.mobs.view_of().saddled[mi] != 0u8 { fell.push(saddle) }
+    if !host.preserved_entity_nbt.contains(host.mobs.mobs.view_of().id[mi]) { return }
+    let tags = mob_tags(host, mi)
+    match name {
+        "strider" => { if tag_is_on(tags, "Saddle") { fell.push(saddle) } },
+        "allay" | "piglin" => {
+            for st in read_stacks(tags, "Inventory", mut host.books).view_of() { fell.push(st) }
+            if name == "allay" { fell.push(let_go(mut host, mi, "HandItems", 0u64)) }
+        },
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" | "camel" => {
+            if tags.get_view("SaddleItem") is .Some(.Compound { compound }) { fell.push(read_slot(compound, mut host.books)) }
+            for st in read_stacks(tags, "Items", mut host.books).view_of() { fell.push(st) }
+            if tag_is_on(tags, "ChestedHorse") { fell.push(ItemStack { item_id: parse_item_name_1211("chest") ?? 0, count: 1 }) }
+        },
+        _ => {},
+    }
+}

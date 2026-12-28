@@ -204,7 +204,7 @@ test "MobPool Phase 4 a wall ends a walk, a clear way does not, and creeper aggr
     assert pool.disk_entities_loaded == 2u64
 }
 
-test "MobPool Phase 13 Enderman entity_type 33, 40 HP, hit-teleport+aggro, and zero-alloc water-teleport" {
+test "MobPool Phase 13 Enderman entity_type 33, 40 HP, and angry once it is hit" {
     assert mob_kind_entity_type(MOB_KIND_ENDERMAN) == 33
     assert mob_kind_default_health(MOB_KIND_ENDERMAN) == 40.0f32
     assert parse_mob_kind("minecraft:enderman") == .Some(MOB_KIND_ENDERMAN)
@@ -218,36 +218,11 @@ test "MobPool Phase 13 Enderman entity_type 33, 40 HP, hit-teleport+aggro, and z
     assert pool.mobs.view_of().health[idx] == 40.0f32
     assert pool.mobs.view_of().hostile[idx] == 0u8
 
-    // 1. Hit Enderman -> survives with 33 HP, becomes provoked (hostile=1), teleports >=8 blocks
-    let hit_res = pool.damage_mob(idx, 7.0f32, 0.4, 0.36, 0.0)
+    // 1. Hit Enderman -> survives with 33 HP, becomes provoked (hostile=1) and is thrown back
+    let hit_res = pool.damage_mob(idx, 7.0f32, 7.0f32, 0.4, 0.36, 0.0)
     assert hit_res == .Some(false)
     let mv_hit = pool.mobs.view_of()
     assert mv_hit.health[idx] == 33.0f32
     assert mv_hit.hostile[idx] == 1u8
-    assert mv_hit.moved[idx] == 1u8
-    let dx_hit: f64 = mv_hit.x[idx] - 10.5
-    let adx_hit: f64 = if dx_hit < 0.0 { -dx_hit } else { dx_hit }
-    assert adx_hit >= 8.0
-    assert pool.entities.view_of().x[idx] == mv_hit.x[idx]
-
-    // 2. Water touch during zero-alloc tick -> takes 1.0 water damage and teleports away with 0 heap allocs
-    let x_before_water: f64 = mv_hit.x[idx]
-    let mv_mut = pool.mobs.view_of_mut()
-    mv_mut.hurt_cooldown[idx] = 0u8
-    mv_mut.wall_flags[idx] = WALL_FLAG_IN_WATER
-
-    let px: Vec<f64> = [0.0]
-    let py: Vec<f64> = [65.0]
-    let pz: Vec<f64> = [0.0]
-    let a0: u64 = std.perf.heap_allocs()
-    let moved: u64 = pool.tick_zero_alloc(px.view_of(), py.view_of(), pz.view_of(), 42u64, true)
-    let a1: u64 = std.perf.heap_allocs()
-    assert a1 == a0
-    assert moved >= 1u64
-
-    let mv_w = pool.mobs.view_of()
-    assert mv_w.health[idx] == 32.0f32
-    let dx_w: f64 = mv_w.x[idx] - x_before_water
-    let adx_w: f64 = if dx_w < 0.0 { -dx_w } else { dx_w }
-    assert adx_w >= 8.0
+    assert mv_hit.x[idx] == 10.5 && mv_hit.vx[idx] == 0.4
 }

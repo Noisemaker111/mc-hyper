@@ -1,0 +1,352 @@
+/// What single kinds of mob make of a blow, before it is dealt and after: who is not hurt by what, what falls apart, and what a
+/// blow sets off.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+namespace mc_proto
+
+/// @derived net/minecraft/core/particles/ParticleTypes.SQUID_INK
+priv const PARTICLE_SQUID_INK: i32 = 60
+/// @derived net/minecraft/core/particles/ParticleTypes.GLOW_SQUID_INK
+priv const PARTICLE_GLOW_SQUID_INK: i32 = 93
+/// @derived net/minecraft/core/particles/ParticleTypes.BLOCK
+priv const PARTICLE_BLOCK: i32 = 1
+
+/// A blow as its kind takes it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+pub enum Taken {
+    /// It is dealt with: `None` when nothing came of it, otherwise whether it was the end.
+    Over { struck: Option<bool> }
+    /// It goes on, worth this much.
+    Goes { damage: f32 }
+}
+
+/// Whether the entity `eid` is a player's.
+///
+/// @derived net/minecraft/world/damagesource/DamageSource.getEntity
+priv fn is_players(slots: [SessionSlot], eid: i32) -> bool {
+    if eid == 0 { return false }
+    for i in 0u64..slots.len() { if slots[i].active && slots[i].conn.entity_id == eid { return true } }
+    false
+}
+
+/// A blow to the mob in slot `mi` before anything is taken from it.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.hurt
+/// @derived net/minecraft/world/entity/monster/Shulker.hurt
+/// @derived net/minecraft/world/entity/boss/enderdragon/EnderDragon.hurt
+pub fn own_way(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str, hit: MobHit, killer: Option<u64>) -> Taken {
+    let shot: bool = hit.direct_eid != 0 && (hit.source == DAMAGE_TYPE_ARROW || hit.source == DAMAGE_TYPE_TRIDENT)
+    match name {
+        "armor_stand" => return .Over { struck: strike_stand(mut slots, mut host, mi, hit, killer) },
+        "ender_dragon" => {
+            // Whatever hits the body: only its head takes the whole of it.
+            let left: f32 = hit.dmg / 4.0f32 + std.num.min(hit.dmg, 1.0f32)
+            if left < 0.01f32 { return .Over { struck: .None } }
+            if !is_players(slots.view_of(), hit.cause_eid) && !mc_world.harm_is(hit.source, mc_world.HARM_ALWAYS_HURTS_ENDER_DRAGONS_1211) { return .Over { struck: .Some(false) } }
+            return .Goes { damage: left }
+        },
+        "bat" => if bat_hangs(host, mi) { bat_lets_go(mut slots, mut host, mi) },
+        "wither" => {
+            if mc_world.harm_is(hit.source, mc_world.HARM_WITHER_IMMUNE_TO_1211) { return .Over { struck: .None } }
+            if (pd_int(mob_tags(host, mi), "Invul") ?? 0i64) > 0i64 && !mc_world.harm_is(hit.source, mc_world.HARM_BYPASSES_INVULNERABILITY_1211) { return .Over { struck: .None } }
+            let most: f64 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH)
+            if shot && host.mobs.mobs.view_of().health[mi] <= most.to_f32() / 2.0f32 { return .Over { struck: .None } }
+            // The undead are its friends, another wither among them.
+            if host.mobs.find_index_by_id(hit.cause_eid) is .Some(by)
+                && mc_world.kind_is(mc_tick.mob_kind_entity_type(host.mobs.mobs.view_of().kind[by]), mc_world.KIND_UNDEAD) { return .Over { struck: .None } }
+        },
+        "shulker" => if shot && (pd_int(mob_tags(host, mi), "Peek") ?? 0i64) == 0i64 { return .Over { struck: .None } },
+        "enderman" => if mc_world.harm_is(hit.source, mc_world.HARM_IS_PROJECTILE_1211) {
+            for _ in 0i32..64i32 { if enderman_jumps(mut slots, mut host, mi) { return .Over { struck: .Some(false) } } }
+            return .Over { struck: .None }
+        },
+        _ => {},
+    }
+    .Goes { damage: hit.dmg }
+}
+
+/// What the kind of the mob in slot `mi` does once it has been hurt, that had `before` health.
+///
+/// @derived net/minecraft/world/entity/animal/IronGolem.hurt
+/// @derived net/minecraft/world/entity/animal/Squid.hurt
+/// @derived net/minecraft/world/entity/monster/EnderMan.hurt
+pub fn after_blow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str, hit: MobHit, before: f32) {
+    match name {
+        "iron_golem" => {
+            let most: f32 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+            let mv = host.mobs.mobs.view_of()
+            if golem_cracks(before / most) != golem_cracks(mv.health[mi] / most) && mv.no_ai[mi] & mc_tick.STILL_SILENT == 0u8 {
+                let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+                play_named(mut slots, DIM_OVERWORLD, "entity.iron_golem.damage", mob_sound_source(kind), x, y, z, 1.0f32, 1.0f32, 0)
+            }
+        },
+        "squid" | "glow_squid" => if host.mobs.mobs.view_of().hurt_by[mi] != 0 { spray_ink(mut slots, mut host, mi, name) },
+        "enderman" => if hit.cause_eid == 0 {
+            let dice = mob_dice(host, mi)
+            let jumps: bool = java_next_int(mut dice, 10) != 0
+            keep_dice(mut host, mi, dice)
+            if jumps && host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_LIVING { let _ = enderman_jumps(mut slots, mut host, mi) }
+        },
+        _ => {},
+    }
+}
+
+/// Whether the bat in slot `mi` hangs asleep: one new to the world does until it has found out whether there is a ceiling.
+///
+/// @derived net/minecraft/world/entity/ambient/Bat.isResting
+pub fn bat_hangs(host: WorldHost, mi: u64) -> bool {
+    (pd_int(mob_tags(host, mi), "BatFlags") ?? (if host.mobs.mobs.view_of().lived[mi] == 0u32 { 1i64 } else { 0i64 })) & 1i64 != 0i64
+}
+
+/// @derived net/minecraft/world/entity/ambient/Bat.setResting
+priv fn bat_lets_go(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    set_mob_tag(mut host, mi, "BatFlags", anvil.NbtTag.Byte { v: 0i8 })
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    write_varint(mut out, host.mobs.mobs.view_of().id[mi])
+    out.push_byte(16u8)
+    write_varint(mut out, 0)
+    out.push_byte(0u8)
+    out.push_byte(0xffu8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// How cracked a golem looks with this share of its health.
+///
+/// @derived net/minecraft/world/entity/Crackiness.byFraction
+priv fn golem_cracks(share: f32) -> i32 {
+    if share < 0.25f32 { 3 } else if share < 0.5f32 { 2 } else if share < 0.75f32 { 1 } else { 0 }
+}
+
+/// A squid squirts, and thirty puffs of ink drift from under it.
+///
+/// @derived net/minecraft/world/entity/animal/Squid.spawnInk
+priv fn spray_ink(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
+    mob_says(mut slots, mut host, mi, "entity.$name.squirt")
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi] - 1.0, mv.z[mi])
+    let turn: f64 = 0.0 - mv.yaw[mi].to_f64() * std.f64.PI / 180.0
+    let dice = mob_dice(host, mi)
+    for _ in 0i32..30i32 {
+        let across: f64 = next_float(mut dice).to_f64() * 0.6 - 0.3
+        let along: f64 = next_float(mut dice).to_f64() * 0.6 - 0.3
+        let fast: f64 = 0.3 + (next_float(mut dice) * 2.0f32).to_f64()
+        let vx: f64 = across * std.f64.cos(turn) + along * std.f64.sin(turn)
+        let vz: f64 = along * std.f64.cos(turn) - across * std.f64.sin(turn)
+        send_drift(mut slots, DIM_OVERWORLD, if name == "squid" { PARTICLE_SQUID_INK } else { PARTICLE_GLOW_SQUID_INK }, [x, y + 0.5, z], [vx * fast, 0.0 - fast, vz * fast], 0.1f32)
+    }
+    keep_dice(mut host, mi, dice)
+}
+
+/// One particle that flies the way it is told.
+///
+/// @derived net/minecraft/server/level/ServerLevel.sendParticles
+priv fn send_drift(mut slots: Vec<SessionSlot>, dim: u8, kind: i32, at: [f64; 3], way: [f64; 3], speed: f32) {
+    let out = std.bytes.Bytes.with_capacity(56u64)
+    out.push_byte(0u8)
+    for v in at { write_f64_be(mut out, v) }
+    for v in way { write_f32_be(mut out, v.to_f32()) }
+    write_f32_be(mut out, speed)
+    write_i32_be(mut out, 0)
+    write_varint(mut out, kind)
+    for i in 0u64..slots.len() {
+        if in_earshot(slots, i, dim, at[0u64], at[1u64], at[2u64], 2.0f32) { send_packet(mut slots[i].conn, S2C_LEVEL_PARTICLES, out.view_of()) }
+    }
+}
+
+/// An enderman tries for a spot up to 32 blocks off: onto the first ground below it, if there is room and it is dry. Whether it went.
+///
+/// @derived net/minecraft/world/entity/monster/EnderMan.teleport
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+pub fn enderman_jumps(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mv.alive[mi] != mc_tick.MOB_LIVING { return false }
+    let (eid, kind, was_x, was_y, was_z): (i32, u8, f64, f64, f64) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let silent: bool = mv.no_ai[mi] & mc_tick.STILL_SILENT != 0u8
+    let dice = mob_dice(host, mi)
+    let x: f64 = was_x + (next_double(mut dice) - 0.5) * 64.0
+    let y: f64 = was_y + (java_next_int(mut dice, 64) - 32).to_f64()
+    let z: f64 = was_z + (next_double(mut dice) - 0.5) * 64.0
+    keep_dice(mut host, mi, dice)
+    let (bx, bz): (i32, i32) = (floor_f64_i32(x), floor_f64_i32(z))
+    if host.chunk_index.lookup(mc_world.ChunkPos { x: mc_world.floor_div_16(bx), z: mc_world.floor_div_16(bz) }).is_none() { return false }
+    let under: i32 = floor_f64_i32(y)
+    while under > WORLD_FLOOR && !mc_world.blocks_motion(get_block_or_air(host, mc_world.BlockPos { x: bx, y: under, z: bz })) { under -= 1 }
+    let ground: u32 = get_block_or_air(host, mc_world.BlockPos { x: bx, y: under, z: bz })
+    if !mc_world.blocks_motion(ground) || mc_world.stands_in_water(ground) { return false }
+    let at: i32 = floor_f64_i32(y)
+    let to: f64 = y
+    while at > WORLD_FLOOR && !mc_world.blocks_motion(get_block_or_air(host, mc_world.BlockPos { x: bx, y: at - 1, z: bz })) {
+        to -= 1.0
+        at -= 1
+    }
+    if at <= WORLD_FLOOR { return false }
+    let half: f64 = mob_width(kind) / 2.0
+    let body = Box { lo: [x - half, to, z - half], hi: [x + half, to + mob_height(kind), z + half] }
+    if !solids_in(host, DIM_OVERWORLD, body).is_empty() || is_wet_box(host, body) { return false }
+    let mv_to = host.mobs.mobs.view_of_mut()
+    mv_to.x[mi] = x
+    mv_to.y[mi] = to
+    mv_to.z[mi] = z
+    mv_to.last_sent_x[mi] = x
+    mv_to.last_sent_y[mi] = to
+    mv_to.last_sent_z[mi] = z
+    mv_to.moved[mi] = 0u8
+    let (yaw, pitch): (f32, f32) = (mv_to.yaw[mi], mv_to.pitch[mi])
+    let ev = host.mobs.entities.view_of_mut()
+    ev.x[mi] = x
+    ev.y[mi] = to
+    ev.z[mi] = z
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_TELEPORTS).view_of())
+    broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, encode_teleport_entity(eid, x, to, z, yaw, pitch, true).view_of())
+    if !silent {
+        for (sx, sy, sz) in [(was_x, was_y, was_z), (x, to, z)] { play_named(mut slots, DIM_OVERWORLD, "entity.enderman.teleport", mob_sound_source(kind), sx, sy, sz, 1.0f32, 1.0f32, 0) }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+priv const EVENT_TELEPORTS: u8 = 46u8
+
+/// The lowest block there is in the overworld.
+///
+/// @derived net/minecraft/world/level/LevelHeightAccessor.getMinBuildHeight
+priv const WORLD_FLOOR: i32 = -64
+
+/// Whether water or lava stands anywhere in `area`.
+///
+/// @derived net/minecraft/world/level/BlockGetter.containsAnyLiquid
+priv fn is_wet_box(host: WorldHost, area: Box) -> bool {
+    for x in floor_f64_i32(area.lo[0u64])..=floor_f64_i32(area.hi[0u64]) {
+        for y in floor_f64_i32(area.lo[1u64])..=floor_f64_i32(area.hi[1u64]) {
+            for z in floor_f64_i32(area.lo[2u64])..=floor_f64_i32(area.hi[2u64]) {
+                let state: u32 = get_block_or_air(host, mc_world.BlockPos { x, y, z })
+                if mc_world.is_fluid_state(state) || mc_world.stands_in_water(state) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A blow to an armour stand, which is not hurt like the living: fire eats it, a player knocks it once and takes it down with a
+/// second blow, a blast scatters it. What it says of `hurt`: the end of it is not always a hurt.
+///
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.hurt
+priv fn strike_stand(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>) -> Option<bool> {
+    let tags = mob_tags(host, mi)
+    let mv = host.mobs.mobs.view_of()
+    let (eid, health): (i32, f32) = (mv.id[mi], mv.health[mi])
+    if mc_world.harm_is(hit.source, mc_world.HARM_BYPASSES_INVULNERABILITY_1211) {
+        remove_mob_at(mut slots, mut host, mi)
+        return .None
+    }
+    if tag_is_on(tags, "Invisible") || tag_is_on(tags, "Marker") { return .None }
+    if mc_world.harm_is(hit.source, mc_world.HARM_IS_EXPLOSION_1211) {
+        stand_breaks(mut slots, mut host, mi, hit)
+        return .None
+    }
+    let burns: bool = mc_world.harm_is(hit.source, mc_world.HARM_BURNS_ARMOR_STANDS_1211) && health > 0.5f32
+    if mc_world.harm_is(hit.source, mc_world.HARM_IGNITES_ARMOR_STANDS_1211) {
+        let lit: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid && host.mech.mob_exposure[mi].fire_ticks > 0
+        if !lit { set_mob_alight(mut host, mi, 100) } else { stand_chars(mut slots, mut host, mi, hit, 0.15f32) }
+        return .None
+    }
+    if burns {
+        stand_chars(mut slots, mut host, mi, hit, 4.0f32)
+        return .None
+    }
+    let felled: bool = mc_world.harm_is(hit.source, mc_world.HARM_ALWAYS_KILLS_ARMOR_STANDS_1211)
+    if !felled && !mc_world.harm_is(hit.source, mc_world.HARM_CAN_BREAK_ARMOR_STAND_1211) { return .None }
+    let mode: i32 = if killer is .Some(who) { slots[who].conn.game_mode } else { 0 }
+    if mode == 2 || mode == 3 { return .None }
+    if mode == 1 {
+        stand_cracks(mut slots, host, mi)
+        stand_splinters(mut slots, host, mi)
+        remove_mob_at(mut slots, mut host, mi)
+        return .Some(true)
+    }
+    // A second blow within five ticks of the last; a new world's first five count as one.
+    if !felled && (host.mech.struck.lookup(eid) ?? 5i64) < host.world_age {
+        broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(eid, EVENT_STAND_WOBBLES).view_of())
+        host.mech.struck.insert(eid, host.world_age + 5i64)
+        return .Some(false)
+    }
+    let own = anvil.NbtCompound.new()
+    own.push("id", anvil.NbtTag.String { v: "minecraft:armor_stand" })
+    own.push("count", anvil.NbtTag.Int { v: 1 })
+    if tags.get_view("CustomName") is .Some(called) {
+        let more = anvil.NbtCompound.new()
+        more.push("minecraft:custom_name", called.to_owned())
+        own.push("components", anvil.NbtTag.Compound { compound: move more })
+    }
+    let whole: ItemStack = read_slot(own, mut host.books)
+    pop_out(mut host, feet_of(host, mi), whole)
+    stand_splinters(mut slots, host, mi)
+    stand_breaks(mut slots, mut host, mi, hit)
+    .Some(true)
+}
+
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.hurt
+priv const EVENT_STAND_WOBBLES: u8 = 32u8
+
+/// The block the mob in slot `mi` has its feet in.
+///
+/// @derived net/minecraft/world/entity/Entity.blockPosition
+priv fn feet_of(host: WorldHost, mi: u64) -> mc_world.BlockPos {
+    let mv = host.mobs.mobs.view_of()
+    mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]), z: floor_f64_i32(mv.z[mi]) }
+}
+
+/// Fire takes `much` from an armour stand, and all of it once half a point is left.
+///
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.causeDamage
+priv fn stand_chars(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, much: f32) {
+    let left: f32 = host.mobs.mobs.view_of().health[mi] - much
+    if left <= 0.5f32 {
+        stand_breaks(mut slots, mut host, mi, hit)
+        return
+    }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.health[mi] = left
+    health_changed(mut host.mech, hit.target_eid)
+}
+
+/// An armour stand comes apart: what it wore and held lies where its chest was.
+///
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.brokenByAnything
+priv fn stand_breaks(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit) {
+    stand_cracks(mut slots, host, mi)
+    let above: mc_world.BlockPos = feet_of(host, mi)
+    above.y += 1
+    let tags = mob_tags(host, mi)
+    mob_leaves(mut slots, mut host, mi, hit, ItemStack.empty(), false)
+    for key in ["HandItems", "ArmorItems"] {
+        for st in read_stacks(tags, key, mut host.books).view_of() { if !st.is_empty() { pop_out(mut host, above, st) } }
+    }
+    remove_mob_at(mut slots, mut host, mi)
+}
+
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.playBrokenSound
+priv fn stand_cracks(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    play_named(mut slots, DIM_OVERWORLD, "entity.armor_stand.break", mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, 0)
+}
+
+/// Ten splinters of oak.
+///
+/// @derived net/minecraft/world/entity/decoration/ArmorStand.showBreakingParticles
+priv fn stand_splinters(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let (wide, tall): (f64, f64) = (mob_width(kind), mob_height(kind))
+    let out = std.bytes.Bytes.with_capacity(60u64)
+    out.push_byte(0u8)
+    for v in [x, y + tall * 0.6666666666666666, z] { write_f64_be(mut out, v) }
+    for v in [wide / 4.0, tall / 4.0, wide / 4.0, 0.05] { write_f32_be(mut out, v.to_f32()) }
+    write_i32_be(mut out, 10)
+    write_varint(mut out, PARTICLE_BLOCK)
+    write_varint(mut out, block_named("oak_planks").to_i64().to_i32())
+    for i in 0u64..slots.len() {
+        if in_earshot(slots, i, DIM_OVERWORLD, x, y, z, 2.0f32) { send_packet(mut slots[i].conn, S2C_LEVEL_PARTICLES, out.view_of()) }
+    }
+}

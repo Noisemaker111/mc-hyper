@@ -289,39 +289,61 @@ pub fn hurt_mob(
 /// A mob's speed after a hit: a blast adds to it, a blow halves it and knocks.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.knockback
-priv fn speed_after(host: WorldHost, mi: u64, hit: MobHit) -> [f64; 3] {
-    let now: Moving = mob_now(host, mi)
-    if (NO_KNOCKBACK_1211 >> hit.source.to_u64()) & 1u64 != 0u64 || hit.kb_y == 0.0 { return [now.vx + hit.kb_x, now.vy + hit.kb_y, now.vz + hit.kb_z] }
-    [now.vx / 2.0 + hit.kb_x, if now.grounded { std.num.min(0.4, now.vy / 2.0 + hit.kb_y) } else { now.vy }, now.vz / 2.0 + hit.kb_z]
+priv fn speed_after(mut host: WorldHost, mi: u64, hit: MobHit) -> [f64; 3] {
+    if mc_world.harm_is(hit.source, mc_world.HARM_NO_KNOCKBACK_1211) {
+        let now: Moving = mob_now(host, mi)
+        return [now.vx + hit.kb_x, now.vy + hit.kb_y, now.vz + hit.kb_z]
+    }
+    if hit.kb_x != 0.0 || hit.kb_z != 0.0 { return knocked(mut host, mi, hit.kb_x, hit.kb_y, hit.kb_z) }
+    let (kx, kz): (f64, f64) = knock_from(mut host.chance, 0.0, 0.0)
+    knocked(mut host, mi, kx, HIT_LIFT, kz)
 }
 
 /// The flash, the knockback and, when the mob dies, its drops and the killer's experience (the caller's
-/// business when `own_loot` is false). Whether it died.
+/// business when `own_loot` is false). `None` when it was not hurt, otherwise whether it died.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.PLAYER_HURT_EXPERIENCE_TIME
 priv const HURT_BY_PLAYER_TICKS: i64 = 100i64
 
 /// @derived net/minecraft/world/entity/LivingEntity.hurt
-pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> bool {
+pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit: MobHit, killer: Option<u64>, own_loot: bool) -> Option<bool> {
     let target_eid: i32 = hit.target_eid
     let kb_y: f64 = hit.kb_y
     if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_PROOF != 0u8 && hit.source != DAMAGE_TYPE_GENERIC_KILL && hit.source != DAMAGE_TYPE_OUT_OF_WORLD
         && !(killer is .Some(by) && slots[by].conn.game_mode == 1) {
-        return false
-    }
-    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 {
-        return break_thing(mut slots, mut host, mi, hit, killer)
+        return .None
     }
     let mob_kind: u8 = host.mobs.mobs.view_of().kind[mi]
-    if mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return false }
+    // What a dragon is proof against does nothing to it, yet counts as a blow.
+    if mc_tick.mob_kind_name(mob_kind) != "ender_dragon" && mc_world.kind_is_proof(mc_tick.mob_kind_entity_type(mob_kind), hit.source) { return .None }
+    if host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { return strike_thing(mut slots, mut host, mi, hit, killer) }
+    let name: str = mc_tick.mob_kind_name(mob_kind)
     let mx: f64 = host.mobs.mobs.view_of().x[mi]
     let my: f64 = host.mobs.mobs.view_of().y[mi]
     let mz: f64 = host.mobs.mobs.view_of().z[mi]
-    let left: f32 = if hit.source == DAMAGE_TYPE_GENERIC_KILL || hit.source == DAMAGE_TYPE_OUT_OF_WORLD { hit.dmg } else { mob_resisted(host.mech.mob_effects.view_of(), target_eid, hit.dmg) }
+    let id: i32 = mc_tick.mob_kind_entity_type(mob_kind)
+    if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return .None }
+    if mc_world.harm_is(hit.source, mc_world.HARM_IS_FIRE_1211) && mob_effect_level(host.mech.mob_effects.view_of(), target_eid, EFFECT_FIRE_RESISTANCE) > 0 { return .None }
+    let dealt: f32 = match own_way(mut slots, mut host, mi, name, hit, killer) {
+        .Over { struck } => return struck,
+        .Goes { damage } => damage,
+    }
+    let had: f32 = host.mobs.mobs.view_of().health[mi]
+    if mc_world.harm_is(hit.source, mc_world.HARM_IS_FREEZING_1211) && mc_world.kind_is(id, mc_world.KIND_FROST_HURTS_MORE) { dealt *= 5.0f32 }
+    if mc_world.harm_is(hit.source, mc_world.HARM_DAMAGES_HELMET_1211) && host.preserved_entity_nbt.contains(target_eid) {
+        let on = read_stacks(mob_tags(host, mi), "ArmorItems", mut host.books)
+        if on.len() > 3u64 && !on[3u64].is_empty() { dealt *= 0.75f32 }
+    }
     let glancing: bool = host.mobs.mobs.view_of().hurt_cooldown[mi] > 0u8
-    let after: [f64; 3] = speed_after(host, mi, hit)
-    let .Some(killed) = host.mobs.damage_mob(mi, left, after[0u64], after[1u64], after[2u64]) else {
-        return false
+    let before: f32 = host.mobs.mobs.view_of().last_hurt[mi]
+    if glancing && dealt <= before { return if name == "ender_dragon" { .Some(false) } else { .None } }
+    let after: [f64; 3] = if glancing { let now: Moving = mob_now(host, mi)
+        [now.vx, now.vy, now.vz] } else { speed_after(mut host, mi, hit) }
+    let taken: f32 = mob_loses(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source)
+    let .Some(killed) = host.mobs.damage_mob(mi, dealt, taken, after[0u64], after[1u64], after[2u64]) else { return .None }
+    if hit.cause_eid != 0 {
+        let mv_by = host.mobs.mobs.view_of_mut()
+        mv_by.hurt_by[mi] = hit.cause_eid
     }
     host.entities_dirty = true
     // Stock remembers who hurt it: a death soon after is that player's, even by /kill or a fall.
@@ -348,63 +370,14 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         mob_falls(mut slots, target_eid)
         if killer is .Some(who) { did(mut slots[who].conn, "player_killed_entity", mc_tick.mob_kind_name(mob_kind)) }
 
-        if host.mobs.mobs.view_of().saddled[mi] != 0u8 {
-            let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, parse_item_name_1211("saddle") ?? 0, 1, mx, my, mz)
-            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
-        }
-        if !own_loot { return true }
-        let weapon: ItemStack = weapon_of(slots.view_of(), killer)
-        for st in mob_loot(mut host, mi, hit, weapon, by_player).view_of() {
-            if st.is_empty() { continue }
-            host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, mx, my, mz)
-            broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
-        }
-        if by_player && host.rules.is_on("doMobLoot") {
-            let worth: i32 = mob_worth(mut host, mi)
-            award_orbs(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, mx, my, mz, worth)
-        }
-    } else if glancing {
-        return false
-    } else if mob_kind == mc_tick.MOB_KIND_ENDERMAN {
-        // Enderman teleported on hit: ground on loaded terrain and broadcast TeleportEntity (0x70)
-        let mv_ro = host.mobs.mobs.view_of()
-        let tx: f64 = mv_ro.x[mi]
-        let ty_cur: f64 = mv_ro.y[mi]
-        let tz: f64 = mv_ro.z[mi]
-        let tyaw: f32 = mv_ro.yaw[mi]
-        let tpitch: f32 = mv_ro.pitch[mi]
-        let tcx: i32 = mc_world.floor_div_16(floor_f64_i32(tx))
-        let tcz: i32 = mc_world.floor_div_16(floor_f64_i32(tz))
-        let ty: f64 = if host.chunk_index.lookup(mc_world.ChunkPos { x: tcx, z: tcz }).is_some() {
-            (host.surface_y_at(floor_f64_i32(tx), floor_f64_i32(tz)) + 1).to_f64()
-        } else {
-            ty_cur
-        }
-        let mv_tp = host.mobs.mobs.view_of_mut()
-        mv_tp.y[mi] = ty
-        mv_tp.last_sent_x[mi] = tx
-        mv_tp.last_sent_y[mi] = ty
-        mv_tp.last_sent_z[mi] = tz
-        mv_tp.moved[mi] = 0u8
-        let ev_tp = host.mobs.entities.view_of_mut()
-        ev_tp.y[mi] = ty
-        let tp_pkt = encode_teleport_entity(
-            target_eid,
-            tx,
-            ty,
-            tz,
-            tyaw,
-            tpitch,
-            true,
-        )
-        broadcast_to_all_play(mut slots, S2C_TELEPORT_ENTITY, tp_pkt.view_of())
-    } else {
-        if mi < host.mech.mob_seen.len() {
-            host.mech.mob_seen[mi].hurt = hit.source != DAMAGE_TYPE_DROWN
-            if kb_y != 0.0 { host.mech.mob_seen[mi].impulse = true }
-        }
+        if !own_loot { return .Some(true) }
+        mob_leaves(mut slots, mut host, mi, hit, weapon_of(slots.view_of(), killer), by_player)
+    } else if !glancing && mi < host.mech.mob_seen.len() {
+        host.mech.mob_seen[mi].hurt = hit.source != DAMAGE_TYPE_DROWN
+        if kb_y != 0.0 { host.mech.mob_seen[mi].impulse = true }
     }
-    killed
+    after_blow(mut slots, mut host, mi, name, hit, had)
+    .Some(killed)
 }
 
 /// Handles eating held food (`UseItemC2S 0x39`), restoring hunger & saturation and syncing `SetHealthS2C`.

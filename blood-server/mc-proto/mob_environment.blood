@@ -63,6 +63,11 @@ priv fn show_flames(mut slots: Vec<SessionSlot>, eid: i32, lit: bool) {
     broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, pkt.view_of())
 }
 
+/// Whether water and rain hurt it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.isSensitiveToWater
+priv fn hates_water(name: str) -> bool { name == "enderman" || name == "blaze" || name == "strider" || name == "snow_golem" }
+
 /// Whether daylight sets this kind alight. Husks bear it; the undead horse and nautilus burn since 1.21.11.
 ///
 /// @derived net/minecraft/world/entity/monster/Zombie.isSunSensitive
@@ -105,7 +110,7 @@ priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y:
 }
 
 /// What a fall of `fallen` blocks takes from a kind that lands on something as hard as `ground` says: nothing from the light and
-/// sure-footed, less from frogs and goats, and from llamas nothing under six blocks.
+/// sure-footed, less from frogs and goats.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.calculateFallDamage
 pub fn mob_fall_damage(kind: u8, fallen: f32, ground: u16) -> i32 {
@@ -117,7 +122,6 @@ pub fn mob_fall_damage(kind: u8, fallen: f32, ground: u16) -> i32 {
     let whole: i32 = 0 - floor_f64_i32(0.0 - past)
     let name: str = mc_tick.mob_kind_name(kind)
     let spared: i32 = if name == "goat" { 10 } else if name == "frog" { 5 } else { 0 }
-    if fallen < 6.0f32 && (name == "llama" || name == "trader_llama") { return 0 }
     std.num.max(whole - spared, 0)
 }
 
@@ -172,11 +176,11 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 
         if wet || (facts & FACT_COBWEB) != 0u16 {
             e.fallen = 0.0f32
-        } else if y < e.last_y && (!grounded || e.fallen > 0.0f32) {
+        } else if grounded && y < e.last_y && e.fallen > 0.0f32 {
+            // The last of the way down counts too: a fall is seen here only once it is over.
             e.fallen += (e.last_y - y).to_f32()
         }
-        let drop: i32 = if grounded && e.fallen > 0.0f32 { mob_fall_damage(kind, e.fallen, ground) } else { 0 }
-        if grounded { e.fallen = 0.0f32 }
+        let went: f64 = if wet || (facts & FACT_COBWEB) != 0u16 { 0.0 } else { y - e.last_y }
         e.last_y = y
 
         let lava: bool = mc_world.is_lava_state(feet) || mc_world.is_lava_state(head)
@@ -201,13 +205,34 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         // Said again on each beat, so a player who just came near sees the flames.
         if lit != was_lit || beat { show_flames(mut slots, eid, lit) }
         if drowning { scorch(mut slots, mut host, mi, eid, 2.0f32, DAMAGE_TYPE_DROWN) }
-        if drop > 0 { scorch(mut slots, mut host, mi, eid, drop.to_f32(), DAMAGE_TYPE_FALL) }
+        mob_comes_down(mut slots, mut host, mi, went, grounded, ground)
+        if hates_water(mc_tick.mob_kind_name(kind)) && (wet || rained_on(host, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })) {
+            scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_DROWN)
+        }
         if lava { scorch(mut slots, mut host, mi, eid, 4.0f32, DAMAGE_TYPE_LAVA) }
         if flame && !wet { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_IN_FIRE) }
         if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
         if (facts & FACT_CACTUS) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_CACTUS) }
         if grounded && (ground & FACT_MAGMA) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_HOT_FLOOR) }
     }
+}
+
+/// The mob in slot `mi` went `went` up or down in this tick: what it has fallen adds up until it lands, onto ground as hard as
+/// `ground` says. What flies has no fall to speak of.
+///
+/// @derived net/minecraft/world/entity/Entity.checkFallDamage
+pub fn mob_comes_down(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, went: f64, landed: bool, ground: u16) {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "allay" | "bat" | "bee" | "parrot" | "ghast" | "phantom" => return,
+        _ => {},
+    }
+    let fallen: f32 = host.mech.mob_exposure[mi].fallen
+    if !landed {
+        if went < 0.0 { host.mech.mob_exposure[mi].fallen = fallen - went.to_f32() }
+        return
+    }
+    host.mech.mob_exposure[mi].fallen = 0.0f32
+    if fallen > 0.0f32 { let _ = mob_lands(mut slots, mut host, mi, fallen, ground) }
 }
 
 /// Sets a mob burning for `ticks` more, unless it already burns longer.

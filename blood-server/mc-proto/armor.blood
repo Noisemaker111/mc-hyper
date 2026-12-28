@@ -8,6 +8,8 @@ pub const ARMOR_SLOTS: u64 = 4u64
 const DAMAGE_TYPE_GENERIC: i32 = 17
 priv const ENCHANT_FEATHER_FALLING: i32 = 9
 priv const ENCHANT_FIRE_PROTECTION: i32 = 11
+priv const ENCHANT_PROJECTILE_PROTECTION: i32 = 26
+priv const ENCHANT_VANISHING: i32 = 40
 
 /// The worn slot `item_id` goes in.
 ///
@@ -95,25 +97,19 @@ priv fn defence_given(st: ItemStack) -> (i32, f32) {
 /// The damage types armour does nothing against.
 ///
 /// @derived net/minecraft/world/damagesource/DamageSource.is
-priv fn bypasses_armor(source: i32) -> bool {
-    // generic, on_fire, magic, wither, drown, fall, in_wall, out_of_world, starve, generic_kill
-    source == DAMAGE_TYPE_GENERIC || source == DAMAGE_TYPE_ON_FIRE || source == DAMAGE_TYPE_MAGIC || source == DAMAGE_TYPE_INDIRECT_MAGIC || source == DAMAGE_TYPE_WITHER
-        || source == DAMAGE_TYPE_DROWN || source == DAMAGE_TYPE_FALL || source == DAMAGE_TYPE_IN_WALL
-        || source == DAMAGE_TYPE_OUT_OF_WORLD || source == DAMAGE_TYPE_STARVE || source == DAMAGE_TYPE_GENERIC_KILL
-}
+priv fn bypasses_armor(source: i32) -> bool { mc_world.harm_is(source, mc_world.HARM_BYPASSES_ARMOR_1211) }
 
-/// What an enchantment adds against this damage: Protection against all of it, Feather Falling
-/// against a fall, Fire Protection against heat.
+/// What an enchantment adds against this damage: Protection against all of it, and the others against theirs; none of them
+/// against the void and `/kill`.
 ///
 /// @derived net/minecraft/world/item/enchantment/Enchantments
 priv fn protection_of(piece: ItemStack, source: i32) -> i32 {
+    if piece.is_empty() || mc_world.harm_is(source, mc_world.HARM_BYPASSES_INVULNERABILITY_1211) { return 0 }
     let points: i32 = enchant_level(piece.data, ENCHANT_PROTECTION)
-    if source == DAMAGE_TYPE_FALL { points += 3 * enchant_level(piece.data, ENCHANT_FEATHER_FALLING) }
-    if (source == DAMAGE_TYPE_EXPLOSION || source == DAMAGE_TYPE_PLAYER_EXPLOSION) { points += 2 * enchant_level(piece.data, ENCHANT_BLAST_PROTECTION) }
-    if source == DAMAGE_TYPE_IN_FIRE || source == DAMAGE_TYPE_ON_FIRE || source == DAMAGE_TYPE_LAVA
-        || source == DAMAGE_TYPE_HOT_FLOOR || source == DAMAGE_TYPE_CAMPFIRE {
-        points += 2 * enchant_level(piece.data, ENCHANT_FIRE_PROTECTION)
-    }
+    if mc_world.harm_is(source, mc_world.HARM_IS_FALL_1211) { points += 3 * enchant_level(piece.data, ENCHANT_FEATHER_FALLING) }
+    if mc_world.harm_is(source, mc_world.HARM_IS_EXPLOSION_1211) { points += 2 * enchant_level(piece.data, ENCHANT_BLAST_PROTECTION) }
+    if mc_world.harm_is(source, mc_world.HARM_IS_FIRE_1211) { points += 2 * enchant_level(piece.data, ENCHANT_FIRE_PROTECTION) }
+    if mc_world.harm_is(source, mc_world.HARM_IS_PROJECTILE_1211) { points += 2 * enchant_level(piece.data, ENCHANT_PROJECTILE_PROTECTION) }
     points
 }
 
@@ -121,7 +117,6 @@ priv fn protection_of(piece: ItemStack, source: i32) -> i32 {
 ///
 /// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterAbsorb
 pub fn armor_absorb(conn: ConnState, damage: f32, source: i32) -> f32 {
-    if source == DAMAGE_TYPE_GENERIC_KILL || source == DAMAGE_TYPE_STARVE || source == DAMAGE_TYPE_OUT_OF_WORLD { return damage }
     let armor: i32 = 0
     let toughness: f32 = 0.0f32
     let protection: i32 = 0
@@ -132,15 +127,7 @@ pub fn armor_absorb(conn: ConnState, damage: f32, source: i32) -> f32 {
         toughness += tough
         protection += protection_of(piece, source)
     }
-    let after: f32 = damage
-    if !bypasses_armor(source) {
-        let cut: f32 = armor.to_f32() - damage / (2.0f32 + toughness / 4.0f32)
-        let least: f32 = armor.to_f32() * 0.2f32
-        if cut < least { cut = least }
-        if cut > 20.0f32 { cut = 20.0f32 }
-        after = damage * (1.0f32 - cut / 25.0f32)
-    }
-    after * (1.0f32 - std.num.min(protection, 20).to_f32() / 25.0f32)
+    past_enchantments(past_armor(damage, armor.to_f32(), toughness, source), protection, source)
 }
 
 /// Each armour piece loses a quarter of the hit, at least one point; Unbreaking spares some.
