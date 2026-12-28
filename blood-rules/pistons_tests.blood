@@ -1,0 +1,47 @@
+namespace mc_rules
+
+test "air accepts a push at the ceiling but not outside the level" {
+    assert can_push(319, -64, 319, true, 0u16, 1u64, false, 1u64)
+    assert !can_push(320, -64, 319, true, 0u16, 1u64, false, 1u64)
+    assert !can_push(319, -64, 319, false, 0u16, 1u64, false, 1u64)
+    assert !can_push(0, 0, 255, false, 0u16, 0u64, false, 0u64)
+}
+
+test "reaction takes precedence over the block entity check" {
+    assert !can_push(5, 0, 255, false, BLOCK_ENTITY, 4u64, true, 4u64)
+    assert can_push(5, 0, 255, false, BLOCK_ENTITY | DESTROY, 4u64, true, 4u64)
+    assert !can_push(5, 0, 255, false, BLOCK_ENTITY | DESTROY, 4u64, false, 4u64)
+    assert !can_push(5, 0, 255, false, IMMOVABLE | DESTROY, 4u64, true, 4u64)
+    assert can_push(5, 0, 255, false, 4u16, 4u64, false, 4u64)
+    assert !can_push(5, 0, 255, false, 4u16, 5u64, false, 4u64)
+}
+
+test "landing drains water without disturbing any other property" {
+    let wet = 0u64
+    for id in 0u16..26684u16 {
+        let dry = landed(id)
+        if state_get_prop_1211(id, "waterlogged") == .Some("true") {
+            wet += 1u64
+            assert state_get_prop_1211(dry, "waterlogged") == .Some("false")
+            assert state_with_prop_1211(dry, "waterlogged", "true") == id
+        } else { assert dry == id }
+    }
+    assert wet > 0u64
+}
+
+test "a stair that loses its neighbour straightens before it dries" {
+    let wet = state_with_prop_1211(2874u16, "shape", "outer_left")
+    let air: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    assert state_get_prop_1211(wet, "shape") == .Some("outer_left")
+    assert connected_1211(wet, air) == 2874u16
+    assert landed(connected_1211(wet, air)) == 2875u16
+}
+
+test "a carried waterlogged plant awaits the server when its floor disappears" {
+    let around: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let wet = 12815u16
+    assert arrival_1211(wet, around) == wet
+    around[0u64] = 1u16
+    assert arrival_1211(wet, around) == landed(wet)
+    assert landed(wet) != wet
+}
