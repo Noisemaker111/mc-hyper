@@ -4,8 +4,8 @@ import { Bot, discoverServerNeoforgeChannels } from "../../tools/bot/bot.ts";
 import { PROTO_PLAY, PROTO_CONFIGURATION } from "../../tools/bot/neoforge.ts";
 import { Writer } from "../../tools/bot/proto.ts";
 
-/** The game port of the server last made ready (server.ts). */
-export const game = { port: 0 };
+/** The game port of the server last made ready (server.ts), and how many players ask at once. */
+export const game = { port: 0, players: 8 };
 const VERSION = "1.21.1", CLIENTBOUND = 1;
 
 export async function network(things: string[]): Promise<[string, string[]][]> {
@@ -21,7 +21,7 @@ export async function network(things: string[]): Promise<[string, string[]][]> {
   const out: [string, string[]][] = [];
   // Several players at once, each its own: a message that drops one leaves the others on.
   const left = [...named];
-  await Promise.all(Array.from({ length: 8 }, async () => {
+  await Promise.all(Array.from({ length: game.players }, async () => {
     let joined: Bot | undefined;
     for (let next = left.shift(); next; next = left.shift()) {
       const { thing, protocol, id } = next, offered = channels.get(protocol)?.get(id);
@@ -31,7 +31,7 @@ export async function network(things: string[]): Promise<[string, string[]][]> {
         if ((!joined || joined.closed) && failed < 24) (joined = await join()), (failed = joined ? 0 : failed + 1);
         if (joined && !joined.closed) {
           joined.send("custom_payload", new Writer().str(id).push(Buffer.alloc(8)));
-          for (let i = 0; !joined.closed && i < 6; i++) await Bun.sleep(50);
+          for (let i = 0; !joined.closed && i < 20; i++) await Bun.sleep(50);
           answers.push(joined.closed ? "dropped" : "kept");
         }
       }

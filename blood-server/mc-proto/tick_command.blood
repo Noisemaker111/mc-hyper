@@ -75,8 +75,11 @@ priv const CLOCKS_SINCE: i32 = 4786
 pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let reply: str = ""
     if tokens.len() >= 3u64 && tokens[1] == "set" {
-        if parse_time_value(tokens[2]) is .Some(tv) {
+        let amount = parse_time_value(tokens[2])
+        if amount.is_none() && parse_time_argument(tokens[2]) is .Some(n) { amount = .Some(n.to_i64()) }
+        if amount is .Some(tv) {
             host.set_day_time(tv)
+            host.command_value = .Some(host.day_time.to_i32())
             // Since 26.1 a time belongs to a named clock.
             let numbered: Option<i64> = try std.num.parse_i64(tokens[2])
             reply = if host.begun_in >= CLOCKS_SINCE && numbered is .Some(_) {
@@ -85,19 +88,18 @@ pub fn time_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldH
                 worded("commands.time.set", ["$tv"])
             }
         } else {
-            reply = "Invalid time '${tokens[2]}'. Use day, noon, sunset, night, midnight, or ticks."
+            return bad_time(tokens)
         }
     } else if tokens.len() >= 3u64 && tokens[1] == "add" {
-        let delta: i64 = std.num.parse_i64(tokens[2]) catch {
-            std.Malformed { .. } => 0i64,
-            std.Overflow { .. } => 0i64,
-        }
-        host.set_day_time(host.full_day_time() + delta)
-        reply = "Set the time to ${host.day_time}"
+        let .Some(delta) = parse_time_argument(tokens[2]) else { return bad_time(tokens) }
+        host.set_day_time(host.full_day_time() + delta.to_i64())
+        host.command_value = .Some(host.day_time.to_i32())
+        reply = worded("commands.time.set", ["${host.day_time}"])
     } else if tokens.len() >= 2u64 && tokens[1] == "query" {
         // @derived net/minecraft/server/commands/TimeCommand.queryTime
         let asked: str = if tokens.len() >= 3u64 { tokens[2].clone() } else { "daytime" }
         let time: i64 = if asked == "gametime" { host.world_age % 2147483647i64 } else if asked == "day" { host.full_day_time() / 24000i64 } else { host.day_time }
+        host.command_value = .Some(time.to_i32())
         reply = worded("commands.time.query", ["$time"])
     } else {
         reply = "Usage: /time set <day|noon|night|midnight|ticks> | /time add <ticks> | /time query"
@@ -114,4 +116,16 @@ priv fn parse_time_argument(text: str) -> Option<i32> {
     let .Ok(n) = try std.num.parse_f64(digits) else { return .None }
     if n < 0.0 || n * unit > 2147483647.0 { return .None }
     .Some((n * unit + 0.5).to_i32())
+}
+
+/// @derived net/minecraft/commands/arguments/TimeArgument.parse
+priv fn bad_time(tokens: [str]) -> str {
+    let line = std.text.join(tokens.to_vec(), " ")
+    let text = tokens[2]
+    if text.starts_with("-") {
+        if parse_time_argument(text[1u64..text.len()].clone()) is .Some(ticks) {
+            return argument_failure(line, "", "argument.time.tick_count_too_low", ["0", "-$ticks"])
+        }
+    }
+    argument_failure("time ${tokens[1]} ", text, "parsing.float.expected", [])
 }
