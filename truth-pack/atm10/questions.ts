@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Rcon } from "./rcon.ts";
 import { steady } from "./snbt.ts";
+import { network } from "./network.ts";
 
 /** `--mods a,b`: only the jars whose names start so, with what they require. */
 export const FEW = process.argv.indexOf("--mods") < 0 ? undefined : process.argv[process.argv.indexOf("--mods") + 1]!.split(",");
@@ -23,7 +24,7 @@ export const recordedList = () => readList(gunzipSync(readFileSync(join(RECORDED
 type At = { x: number; z: number };
 type Question = { thing: string; arrange: (a: At) => string[]; read: (a: At) => string[] };
 /** `wait`: seconds between arranging a batch and reading it. `ticks`: the game is held still and run exactly so far. */
-export type Family = { name: string; wait: number; batch: number; dimension?: boolean; ticks?: number; questions: Question[] };
+export type Family = { name: string; wait: number; batch: number; dimension?: boolean; ticks?: number; direct?: (things: string[]) => Promise<[string, string[]][]>; questions: Question[] };
 
 const Y = 100;
 const at = (a: At, dy = 0, dx = 0, dz = 0) => `${a.x + dx} ${Y + dy} ${a.z + dz}`;
@@ -103,6 +104,7 @@ export function families(list: Thing[]): Family[] {
     { name: "cooking", wait: 12, batch: 256, questions: cooks },
     { name: "recipes", wait: 0, batch: 256, questions: recipes },
     { name: "machines", wait: 5, ticks: 60, batch: 64, questions: machines },
+    { name: "network", wait: 0, batch: 100_000, direct: network, questions: of("network").map((t) => ({ thing: `network/${t.name}`, arrange: () => [], read: () => [] })) },
     { name: "dimensions", wait: 5, batch: 1, dimension: true, questions: dimensions },
     { name: "commands", wait: 0, batch: 64, questions: commands },
   ] as Family[]).filter((f) => !ONLY || ONLY.includes(f.name));
@@ -134,6 +136,10 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
     for (let first = 0; first < rest.length; first += family.batch) batches.push(rest.slice(first, first + family.batch));
     for (const [at_, batch] of batches.entries()) {
       stage = batch.map((q) => q.thing);
+      if (family.direct) {
+        for (const [thing, answers] of await family.direct(stage)) said(thing, answers), n++;
+        continue;
+      }
       const side = Math.ceil(Math.sqrt(family.batch));
       const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
       if (family.ticks) await of("tick freeze");

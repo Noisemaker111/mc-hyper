@@ -21,6 +21,8 @@ A machine (a block that ticks) is filled with power, water, lava and common item
 
 A command that takes arguments is typed with the first thing the command itself suggests for each, else the first example of its kind (`/mhask try`).
 
+A network message is asked by joining as a NeoForge client does (`network.ts`): how the server offers it, and whether eight empty bytes of one a client may send leave the player on the server. That reaches the mod's reader, not what its handler does with a good message.
+
 | Kind | What is asked so far |
 |---|---|
 | block | Placed by command: that it stands there, its block entity's data, what its loot gives |

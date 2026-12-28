@@ -10,6 +10,7 @@ const shows = (thing: string, answers: (string | null)[]) => {
   if (kind === "recipe") return said.some((a) => a.includes(" data=") || a.includes("Slot:2b") || (a.includes("id:") && !a.includes("minecraft:coal")));
   // A machine that offers no port and saves nothing has not been seen to do anything.
   if (kind === "machine") return said.some((a) => a.startsWith("holds ") || a.startsWith("{"));
+  if (kind === "network") return said.some((a) => a.startsWith("offered"));
   if (kind === "command") return said.some((a) => a !== "" && !a.startsWith("Unknown or incomplete") && !a.startsWith("unrunnable"));
   return said.some((a) => a.startsWith("{") || a.startsWith("["));
 };
