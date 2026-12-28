@@ -108,6 +108,14 @@ priv fn firework_dye(rgb: i32) -> Option<u64> {
     .None
 }
 
+/// A trim of the two named, as `ItemData.trim` holds it.
+///
+/// @derived net/minecraft/world/item/armortrim/ArmorTrim.CODEC
+pub fn trim_named(material: str, pattern: str) -> Option<i32> {
+    let (.Some(m), .Some(p)) = (word_at(TRIM_MATERIAL_NAMES, material), word_at(TRIM_PATTERN_NAMES, pattern)) else { return .None }
+    .Some((m.to_u32().to_i32() + 1) | (p.to_u32().to_i32() + 1) << 8)
+}
+
 /// @derived net/minecraft/world/item/DyeColor.getSerializedName
 priv fn nth_word(list: str, i: u64) -> str {
     let words = list.split(" ")
@@ -483,9 +491,8 @@ pub fn read_decor_nbt(comps: anvil.NbtCompound, mut data: ItemData) {
         if whole { data.banner = banner }
     }
     if comps.find_index("minecraft:trim") is .Some(at) && comps.entries[at].tag is .Compound { compound: one }
-        && word_at(TRIM_MATERIAL_NAMES, field_str(one, "material")) is .Some(m) && word_at(TRIM_PATTERN_NAMES, field_str(one, "pattern")) is .Some(p)
     {
-        data.trim = (m.to_u32().to_i32() + 1) | (p.to_u32().to_i32() + 1) << 8
+        if trim_named(field_str(one, "material"), field_str(one, "pattern")) is .Some(trim) { data.trim = trim }
     }
     let sherds = list_of(comps, "minecraft:pot_decorations")
     if sherds.len() == 4u64 {
