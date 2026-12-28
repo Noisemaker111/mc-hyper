@@ -26,29 +26,26 @@ jobs:
         # Blood keeps a test's result while the files it was built from keep their dates, and a checkout dates every file today.
         run: |
           git ls-files -sz | perl -0ne 'chomp; utime hex $1, hex $1, $2 if /^\d+ (\w{7})\w* 0\t(.*)/s'
-      - id: blood # warm.yml saves it on trunk once these very files have passed: the same ones are not tested again
-        uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v4 # warm.yml saves it on trunk; one a branch saves is seen by no other branch
         with:
           path: |
             ~/.blood
             ~/.cache/blood
             .blood
-          key: blood-for-${{ hashFiles('blood-*/**', 'workspace.blood', 'package.lock', '.github/blood-tests.sh') }}
+          key: blood-for-${{ github.sha }}
           restore-keys: blood-for-
       - uses: actions/cache@v4
         with:
           path: ~/.mmt/mc-hyper/vanilla/1.21.1
           key: minecraft-server-1.21.1
       - name: Tools, recorded results and Blood tests
-        env:
-          PASSED: ${{ steps.blood.outputs.cache-hit }}
         run: |
           (
             # The Rust runtime is kept for reference: its tests run only when something they read or are run by changed.
             rust=$(git diff --name-only origin/hyper-v1...HEAD -- crates native lib Cargo.toml Cargo.lock .cargo 'rust-toolchain*' tools/edit-check.ts tools/check.ts tools/lib tools/parity package.json .github/workflows/checks.yml)
             CARGO_NET_GIT_FETCH_WITH_CLI=true bun run check tools ${rust:+rust} && bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
           ) > "$RUNNER_TEMP/tools.log" 2>&1 & tools=$!
-          [ "$PASSED" = true ] || bash .github/blood-tests.sh; blood=$?
+          git diff --quiet origin/hyper-v1...HEAD -- 'blood-*' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml || bash .github/blood-tests.sh; blood=$?
           wait $tools; fail=$?
           cat "$RUNNER_TEMP/tools.log"
           exit $((fail | blood))
