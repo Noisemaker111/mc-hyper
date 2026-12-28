@@ -78,14 +78,57 @@ pub fn mob_swings(mut slots: Vec<SessionSlot>, mi: u64, eid: i32) {
     send_to_mob_watchers(mut slots, mi, S2C_ANIMATE, out.view_of())
 }
 
-/// What a mob's own feet sound like, and how loud; none for one heard by the ground it treads.
+/// What a mob's own feet sound like, and how loud; none for one heard by the ground it treads, and an empty name for one
+/// whose feet are never heard.
 ///
-/// @derived net/minecraft/world/entity/animal/Cow.playStepSound
+/// @derived net/minecraft/world/entity/Entity.playStepSound
+/// @derived net/minecraft/world/entity/Entity.getMovementEmission
 priv fn mob_step(kind: u8) -> Option<(str, f32)> {
-    if kind == mc_tick.MOB_KIND_ENDERMAN || kind == mc_tick.MOB_KIND_CREEPER || kind == mc_tick.MOB_KIND_VILLAGER
-        || kind == mc_tick.MOB_KIND_CAT || kind == mc_tick.MOB_KIND_RABBIT { return .None }
-    if kind == mc_tick.MOB_KIND_TURTLE { return .Some(("entity.turtle.shamble", 0.15f32)) }
-    .Some(("entity.${mc_tick.mob_kind_name(kind)}.step", if kind == mc_tick.MOB_KIND_IRON_GOLEM { 1.0f32 } else { 0.15f32 }))
+    let own: str = match mc_tick.mob_kind_name(kind) {
+        // Their movement makes no sound, or their step does nothing.
+        "allay" | "bat" | "bee" | "breeze" | "cod" | "elder_guardian" | "endermite" | "glow_squid" | "guardian" | "pufferfish" | "salmon"
+            | "shulker" | "silverfish" | "squid" | "tadpole" | "tropical_fish" => return .Some(("", 0.0f32)),
+        "turtle" => return .Some(("entity.turtle.shamble", 0.15f32)),
+        "iron_golem" => return .Some(("entity.iron_golem.step", 1.0f32)),
+        "camel" => return .Some(("entity.camel.step", 1.0f32)),
+        "strider" => return .Some(("entity.strider.step", 1.0f32)),
+        "warden" => return .Some(("entity.warden.step", 10.0f32)),
+        "cave_spider" => "spider",
+        "mooshroom" => "cow",
+        "trader_llama" => "llama",
+        "donkey" | "mule" | "skeleton_horse" | "zombie_horse" => "horse",
+        "zombified_piglin" => "zombie",
+        "armadillo" => "armadillo",
+        "bogged" => "bogged",
+        "chicken" => "chicken",
+        "cow" => "cow",
+        "drowned" => "drowned",
+        "frog" => "frog",
+        "goat" => "goat",
+        "hoglin" => "hoglin",
+        "horse" => "horse",
+        "husk" => "husk",
+        "llama" => "llama",
+        "panda" => "panda",
+        "parrot" => "parrot",
+        "pig" => "pig",
+        "piglin" => "piglin",
+        "piglin_brute" => "piglin_brute",
+        "polar_bear" => "polar_bear",
+        "ravager" => "ravager",
+        "sheep" => "sheep",
+        "skeleton" => "skeleton",
+        "sniffer" => "sniffer",
+        "spider" => "spider",
+        "stray" => "stray",
+        "wither_skeleton" => "wither_skeleton",
+        "wolf" => "wolf",
+        "zoglin" => "zoglin",
+        "zombie" => "zombie",
+        "zombie_villager" => "zombie_villager",
+        _ => return .None,
+    }
+    .Some(("entity.$own.step", 0.15f32))
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.setArrowCount
@@ -308,6 +351,7 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         return
     }
     if mob_step(kind) is .Some((name, loud)) {
+        if name.is_empty() { return }
         play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud, 1.0f32, 0)
         return
     }
