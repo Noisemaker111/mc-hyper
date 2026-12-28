@@ -361,17 +361,19 @@ priv fn try_extended_host_native_f(
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move res) }))
         }
         if name == "toLowerCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
-            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let text = jval_as_ref(args[0u64])?
             // One with nothing to change is itself (java/lang/StringLatin1.toLowerCase).
+            if text != 0u32 && state.heap.kinds.view_of()[text.to_u64() - 1u64] is .StringObj { idx } && !has_letter(state.heap.strings.view_of()[idx.to_u64()], 65u8) { return .Some(.Some(args[0u64])) }
+            let s = heap_read_string(state.heap, text)?
             let changed = ascii_to_lower(s)
-            if changed == s { return .Some(.Some(args[0u64])) }
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move changed) }))
         }
         if name == "toUpperCase" && (desc == "()Ljava/lang/String;" || desc == "(Ljava/util/Locale;)Ljava/lang/String;") {
-            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let text = jval_as_ref(args[0u64])?
             // One with nothing to change is itself (java/lang/StringLatin1.toUpperCase).
+            if text != 0u32 && state.heap.kinds.view_of()[text.to_u64() - 1u64] is .StringObj { idx } && !has_letter(state.heap.strings.view_of()[idx.to_u64()], 97u8) { return .Some(.Some(args[0u64])) }
+            let s = heap_read_string(state.heap, text)?
             let changed = ascii_to_upper(s)
-            if changed == s { return .Some(.Some(args[0u64])) }
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move changed) }))
         }
         if name == "trim" && desc == "()Ljava/lang/String;" {
@@ -499,21 +501,28 @@ priv fn try_extended_host_native_g(
             return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move arr) }))
         }
         if name == "getChars" && desc == "(II[CI)V" {
-            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
-            let sbeg = jval_as_int(args[1u64])?.to_u64()
-            let send = jval_as_int(args[2u64])?.to_u64()
+            let from = jval_as_int(args[1u64])?
+            let end = jval_as_int(args[2u64])?
             let dst_r = jval_as_ref(args[3u64])?
-            let dbeg = jval_as_int(args[4u64])?.to_u64()
-            let units = str_to_utf16_units(s)
-            if jval_as_int(args[1u64])? < 0i32 || jval_as_int(args[2u64])? < 0i32 || send < sbeg || send > units.len() { return .None }
-            if dst_r != 0u32 && state.heap.kinds.view_of()[dst_r.to_u64() - 1u64] is .CharArray { idx: ci } {
-                let k = sbeg
-                let di = dbeg
-                while k < send && k < units.len() && di < state.heap.char_arrays.view_of()[ci.to_u64()].len() {
-                    state.heap.char_arrays[ci.to_u64()][di] = units.view_of()[k]
-                    k += 1u64
-                    di += 1u64
-                }
+            let dbeg = jval_as_int(args[4u64])?
+            let source = jval_as_ref(args[0u64])?
+            if source == 0u32 || dst_r == 0u32 { return .None }
+            let .StringObj { idx } = state.heap.kinds.view_of()[source.to_u64() - 1u64] else { return .None }
+            let .CharArray { idx: ci } = state.heap.kinds.view_of()[dst_r.to_u64() - 1u64] else { return .None }
+            // Readers take a long text a part at a time, so only the part asked for is looked at.
+            let info = state.heap.str_info(idx)
+            let room = state.heap.char_arrays.view_of()[ci.to_u64()].len()
+            // The JDK's own code throws what is thrown here.
+            if from < 0i32 || end < from || end.to_u32() > info.units || dbeg < 0i32 || dbeg.to_u64() + (end - from).to_u64() > room { return .None }
+            if end == from { return .Some(.None) }
+            let (first, last, to) = (from.to_u64(), end.to_u64(), dbeg.to_u64())
+            if info.ascii {
+                let text: [u8] = state.heap.strings.view_of()[idx.to_u64()]
+                for k in first..last { state.heap.char_arrays[ci.to_u64()][to + k - first] = text[k].to_u16() }
+            } else {
+                let _held = state.heap.str_unit(idx, from)
+                let .Some(units) = state.heap.str_units.get_view(idx) else { return .None }
+                std.slice.copy_from(mut state.heap.char_arrays[ci.to_u64()][to..to + last - first], units.view_of()[first..last])
             }
             return .Some(.None)
         }
