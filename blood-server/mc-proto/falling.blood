@@ -129,7 +129,7 @@ priv fn hardened_powder(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> 
 }
 
 /// @derived net/minecraft/world/level/block/FallingBlock.tick
-priv fn start_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+pub fn start_fall(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     if pos.y >= mc_world.CHUNK_MIN_Y && falls_into(host, get_block_or_air(host, step(pos, DOWN))) { let_fall(mut host, pos, state) }
 }
 
@@ -204,7 +204,10 @@ priv fn fall_on(mut host: WorldHost, was: FallingBlock) -> Option<FallingBlock> 
     if grounded || wet {
         if update_kind(here) == ACTS_MOVING { return .Some(f) }
         let rests: bool = wet || !falls_into(host, get_block_or_air(host, step(pos, DOWN)))
-        if rests && falls_into(host, here) && supported_at(host, DIM_OVERWORLD, pos, f.state) {
+        // Suspicious sand and gravel break where they land, with nothing left of what they hid.
+        if update_kind(f.state) == ACTS_BRUSHABLE {
+            note_level_event(mut host, 2001, pos, f.state.to_i32())
+        } else if rests && falls_into(host, here) && supported_at(host, DIM_OVERWORLD, pos, f.state) {
             let _ = put_state(mut host, pos, hardened_powder(host, pos, f.state) ?? f.state, 3u32)
             if mc_world.state_name(f.state).ends_with("anvil") { note_level_event(mut host, 1031, pos, 0) }
         } else {
@@ -222,6 +225,7 @@ priv fn fall_on(mut host: WorldHost, was: FallingBlock) -> Option<FallingBlock> 
 
 /// @derived net/minecraft/world/entity/Entity.spawnAtLocation
 priv fn drop_fallen(mut host: WorldHost, f: FallingBlock) {
+    if update_kind(f.state) == ACTS_BRUSHABLE { return }
     if !host.rules.is_on("doEntityDrops") { return }
     if block_state_to_drop_item(f.state) is .Some(item) { note_drop(mut host, ItemStack { item_id: item, count: 1 }, f.x, f.y, f.z) }
 }

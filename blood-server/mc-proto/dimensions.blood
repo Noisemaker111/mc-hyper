@@ -566,164 +566,98 @@ priv fn set_block_dim_best_effort(mut host: WorldHost, dim: u8, pos: mc_world.Bl
 // Nether Portal (Obsidian Frame + Flint & Steel) & 1:8 Coordinate Scaling
 // ---------------------------------------------------------------------------
 
-priv fn is_portal_replaceable(st: u32) -> bool {
-    mc_world.is_air_state(st) || st == 2391u16 // air or fire
+/// @derived net/minecraft/world/level/portal/PortalShape.isEmpty
+priv fn is_portal_room(state: u32) -> bool {
+    mc_world.is_air_state(state) || update_kind(state) == ACTS_FIRE || update_kind(state) == ACTS_PORTAL
 }
 
-/// Checks if `inside_pos` lies inside a valid Vanilla Obsidian Nether Portal frame along
-/// `axis_x` (`true` => interior spans X and Y; `false` => interior spans Z and Y).
-/// Returns `(min_h, max_h, min_y, max_y)` of the interior rectangle if valid (`w in 2..=21, h in 3..=21`).
-priv fn detect_nether_portal_rect(
-    host: WorldHost,
-    dim: u8,
-    inside_pos: mc_world.BlockPos,
-    axis_x: bool,
-) -> Option<(i32, i32, i32, i32)> {
-    let start_st: u32 = get_block_dim_or(host, dim, inside_pos, mc_world.STONE_STATE)
-    if !is_portal_replaceable(start_st) {
-        return .None
-    }
+/// The room inside an obsidian frame: its lowest corner, the way it widens, its size, and how much of it is portal already.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape
+priv struct PortalRoom {
+    corner: mc_world.BlockPos
+    right: u64
+    width: i32
+    height: i32
+    filled: i32
+}
 
-    // Walk downward to find the obsidian floor beneath `inside_pos`
-    let bot_y: i32 = inside_pos.y
-    let steps_down: i32 = 0
-    while steps_down < 22 {
-        let below_st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.STONE_STATE)
-        if below_st == mc_world.OBSIDIAN_1211_STATE {
-            break
-        }
-        if !is_portal_replaceable(below_st) {
-            return .None
-        }
-        bot_y -= 1
-        steps_down += 1
-    }
-    let floor_st: u32 = get_block_dim_or(host, dim, mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: inside_pos.z }, mc_world.AIR_STATE)
-    if floor_st != mc_world.OBSIDIAN_1211_STATE {
-        return .None
-    }
+/// @derived net/minecraft/core/BlockPos.relative
+priv fn along(pos: mc_world.BlockPos, side: u64, far: i32) -> mc_world.BlockPos {
+    let d: mc_world.BlockPos = step(mc_world.BlockPos { x: 0i32, y: 0i32, z: 0i32 }, side)
+    mc_world.BlockPos { x: pos.x + d.x * far, y: pos.y + d.y * far, z: pos.z + d.z * far }
+}
 
-    let h_origin: i32 = if axis_x { inside_pos.x } else { inside_pos.z }
+/// Ground that is not loaded is neither frame nor room.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.FRAME
+priv fn portal_cell(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> u32 { get_block_dim_or(host, dim, pos, mc_world.STONE_STATE) }
 
-    // Expand left (-1) and right (+1) along the portal axis to find obsidian side pillars
-    let min_h: i32 = h_origin
-    let left_steps: i32 = 0
-    while left_steps < 22 {
-        let p = if axis_x {
-            mc_world.BlockPos { x: min_h - 1, y: bot_y, z: inside_pos.z }
-        } else {
-            mc_world.BlockPos { x: inside_pos.x, y: bot_y, z: min_h - 1 }
-        }
-        let st: u32 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
-        if st == mc_world.OBSIDIAN_1211_STATE {
-            break
-        }
-        if !is_portal_replaceable(st) {
-            return .None
-        }
-        min_h -= 1
-        left_steps += 1
+/// How far the room runs from `from` on `side` over a floor of frame until frame ends it; 0 when something else does.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.getDistanceUntilEdgeAboveFrame
+priv fn portal_run(host: WorldHost, dim: u8, from: mc_world.BlockPos, side: u64) -> i32 {
+    for far in 0i32..=21i32 {
+        let at: mc_world.BlockPos = along(from, side, far)
+        let here: u32 = portal_cell(host, dim, at)
+        if !is_portal_room(here) { return if here == mc_world.OBSIDIAN_1211_STATE { far } else { 0 } }
+        if portal_cell(host, dim, step(at, DOWN)) != mc_world.OBSIDIAN_1211_STATE { return 0 }
     }
+    0
+}
 
-    let max_h: i32 = h_origin
-    let right_steps: i32 = 0
-    while right_steps < 22 {
-        let p = if axis_x {
-            mc_world.BlockPos { x: max_h + 1, y: bot_y, z: inside_pos.z }
-        } else {
-            mc_world.BlockPos { x: inside_pos.x, y: bot_y, z: max_h + 1 }
-        }
-        let st: u32 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
-        if st == mc_world.OBSIDIAN_1211_STATE {
-            break
-        }
-        if !is_portal_replaceable(st) {
-            return .None
-        }
-        max_h += 1
-        right_steps += 1
-    }
-
-    let width: i32 = max_h - min_h + 1
-    if width < 2 || width > 21 {
-        return .None
-    }
-
-    // Walk upward from `bot_y` checking each horizontal row is replaceable and flanked by obsidian
-    let max_y: i32 = bot_y - 1
-    for dy in 0i32..21i32 {
-        let cy: i32 = bot_y + dy
-        // Check if this entire row is the obsidian top bar
-        let all_obs: bool = for ch in min_h..=max_h {
-            let p = if axis_x {
-                mc_world.BlockPos { x: ch, y: cy, z: inside_pos.z }
-            } else {
-                mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
-            }
-            let st: u32 = get_block_dim_or(host, dim, p, mc_world.AIR_STATE)
-            if st != mc_world.OBSIDIAN_1211_STATE {
-                break false
-            }
+/// The room of the frame round `inside` that stands along the X axis or, not `axis_x`, along Z.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.<init>
+priv fn portal_room(host: WorldHost, dim: u8, inside: mc_world.BlockPos, axis_x: bool) -> Option<PortalRoom> {
+    let right: u64 = if axis_x { WEST } else { SOUTH }
+    let low: mc_world.BlockPos = inside
+    let floor: i32 = std.num.max(mc_world.CHUNK_MIN_Y, inside.y - 21)
+    while low.y > floor && is_portal_room(portal_cell(host, dim, step(low, DOWN))) { low = step(low, DOWN) }
+    let back: i32 = portal_run(host, dim, low, opposite(right)) - 1
+    if back < 0 { return .None }
+    let corner: mc_world.BlockPos = along(low, opposite(right), back)
+    let width: i32 = portal_run(host, dim, corner, right)
+    if width < 2 { return .None }
+    let filled: i32 = 0
+    let height: i32 = 0
+    while height < 21 {
+        let row: mc_world.BlockPos = along(corner, UP, height)
+        if portal_cell(host, dim, along(row, right, -1)) != mc_world.OBSIDIAN_1211_STATE || portal_cell(host, dim, along(row, right, width)) != mc_world.OBSIDIAN_1211_STATE { break }
+        let open: bool = for i in 0i32..width {
+            let here: u32 = portal_cell(host, dim, along(row, right, i))
+            if !is_portal_room(here) { break false }
+            if update_kind(here) == ACTS_PORTAL { filled += 1 }
         } else { true }
-        if all_obs {
-            break
-        }
-
-        // Otherwise row must be replaceable interior with obsidian walls on both sides
-        let left_p = if axis_x {
-            mc_world.BlockPos { x: min_h - 1, y: cy, z: inside_pos.z }
-        } else {
-            mc_world.BlockPos { x: inside_pos.x, y: cy, z: min_h - 1 }
-        }
-        let right_p = if axis_x {
-            mc_world.BlockPos { x: max_h + 1, y: cy, z: inside_pos.z }
-        } else {
-            mc_world.BlockPos { x: inside_pos.x, y: cy, z: max_h + 1 }
-        }
-        let lst: u32 = get_block_dim_or(host, dim, left_p, mc_world.AIR_STATE)
-        let rst: u32 = get_block_dim_or(host, dim, right_p, mc_world.AIR_STATE)
-        if lst != mc_world.OBSIDIAN_1211_STATE || rst != mc_world.OBSIDIAN_1211_STATE {
-            return .None
-        }
-        for ch in min_h..=max_h {
-            let p = if axis_x {
-                mc_world.BlockPos { x: ch, y: cy, z: inside_pos.z }
-            } else {
-                mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
-            }
-            let st: u32 = get_block_dim_or(host, dim, p, mc_world.STONE_STATE)
-            if !is_portal_replaceable(st) {
-                return .None
-            }
-        }
-        max_y = cy
+        if !open { break }
+        height += 1
     }
-
-    let height: i32 = max_y - bot_y + 1
-    if height < 3 || height > 21 {
-        return .None
+    if height < 3 { return .None }
+    for i in 0i32..width {
+        if portal_cell(host, dim, along(along(corner, UP, height), right, i)) != mc_world.OBSIDIAN_1211_STATE { return .None }
     }
+    .Some(PortalRoom { corner, right, width, height, filled })
+}
 
-    // Verify full obsidian bottom bar & top bar (corners are optional in Vanilla!)
-    for ch in min_h..=max_h {
-        let bp = if axis_x {
-            mc_world.BlockPos { x: ch, y: bot_y - 1, z: inside_pos.z }
-        } else {
-            mc_world.BlockPos { x: inside_pos.x, y: bot_y - 1, z: ch }
-        }
-        let tp = if axis_x {
-            mc_world.BlockPos { x: ch, y: max_y + 1, z: inside_pos.z }
-        } else {
-            mc_world.BlockPos { x: inside_pos.x, y: max_y + 1, z: ch }
-        }
-        let bst: u32 = get_block_dim_or(host, dim, bp, mc_world.AIR_STATE)
-        let tst: u32 = get_block_dim_or(host, dim, tp, mc_world.AIR_STATE)
-        if bst != mc_world.OBSIDIAN_1211_STATE || tst != mc_world.OBSIDIAN_1211_STATE {
-            return .None
-        }
+/// Whether the portal block at `pos` still stands in a whole frame filled with portal.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.isComplete
+pub fn portal_is_whole(host: WorldHost, dim: u8, pos: mc_world.BlockPos, axis_x: bool) -> bool {
+    portal_room(host, dim, pos, axis_x) is .Some(r) && r.filled == r.width * r.height
+}
+
+/// The cells a fire at `inside` turns to portal, and the portal they turn to.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.findEmptyPortalShape
+pub fn portal_to_light(host: WorldHost, dim: u8, inside: mc_world.BlockPos) -> Option<(Vec<mc_world.BlockPos>, u32)> {
+    for axis_x in [true, false] {
+        let .Some(r) = portal_room(host, dim, inside, axis_x) else { continue }
+        if r.filled != 0 { continue }
+        let cells: Vec<mc_world.BlockPos> = []
+        for up in 0i32..r.height { for i in 0i32..r.width { cells.push(along(along(r.corner, UP, up), r.right, i)) } }
+        return .Some((move cells, if axis_x { mc_world.NETHER_PORTAL_X_STATE } else { mc_world.NETHER_PORTAL_Z_STATE }))
     }
-
-    .Some((min_h, max_h, bot_y, max_y))
+    .None
 }
 
 /// Attempts to ignite a Nether Portal at `inside_pos` in `slots[actor_idx].conn.dimension`.
@@ -738,28 +672,9 @@ pub fn try_ignite_nether_portal(
     if dim == DIM_END {
         return false
     }
-    let found_x = detect_nether_portal_rect(host, dim, inside_pos, true)
-    let axis_x = true
-    let rect_opt = found_x
-    if rect_opt.is_none() {
-        rect_opt = detect_nether_portal_rect(host, dim, inside_pos, false)
-        axis_x = false
-    }
-    let .Some((min_h, max_h, min_y, max_y)) = rect_opt else {
-        return false
-    }
-    let portal_st: u32 = if axis_x { mc_world.NETHER_PORTAL_X_STATE } else { mc_world.NETHER_PORTAL_Z_STATE }
-    for cy in min_y..=max_y {
-        for ch in min_h..=max_h {
-            let p = if axis_x {
-                mc_world.BlockPos { x: ch, y: cy, z: inside_pos.z }
-            } else {
-                mc_world.BlockPos { x: inside_pos.x, y: cy, z: ch }
-            }
-            if (try host.set_block_in_dim(dim, p, portal_st)) is .Ok(_) {
-                broadcast_block_update_in_dim(mut slots, dim, p, portal_st, host)
-            }
-        }
+    let .Some((cells, portal)) = portal_to_light(host, dim, inside_pos) else { return false }
+    for p in cells.view_of() {
+        if (try host.set_block_in_dim(dim, p, portal)) is .Ok(_) { broadcast_block_update_in_dim(mut slots, dim, p, portal, host) }
     }
     true
 }

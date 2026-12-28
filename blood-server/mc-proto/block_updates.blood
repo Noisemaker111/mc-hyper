@@ -76,6 +76,8 @@ pub struct UpdateState {
     pub moving: Vec<MovingPiece>
     /// When each redstone torch last went out.
     pub burnt: Vec<(u8, mc_world.BlockPos, i64)>
+    /// The command blocks a signal reaches.
+    pub commanded: Vec<(u8, mc_world.BlockPos)>
     /// The changes that may alter light since it was last told of, and what stood there.
     pub light_moves: Vec<(u8, mc_world.BlockPos, u32)>
     /// The light last worked out round the chunks at the edge of what players hold, and which of it goes next.
@@ -109,6 +111,7 @@ pub fn UpdateState.new() -> UpdateState {
         events: [],
         moving: [],
         burnt: [],
+        commanded: [],
         light_moves: [],
         light_seen: [],
         light_at: 0u64,
@@ -392,9 +395,7 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         if fluid_of(state).source || fluid_of(other).source { tick_fluid_later(mut host, pos, state) }
         return state
     }
-    // Of all that stands in water only tall seagrass never wakes it.
-    // Seagrass and sea pickles look to their hold first and, gone for want of one, wake nothing; the rest wake it and then look.
-    if mc_world.stands_in_water(state) && mc_world.state_name(state) != "minecraft:tall_seagrass" && (mc_world.state_name(state) != "minecraft:seagrass" && mc_world.state_name(state) != "minecraft:sea_pickle" || supported_at(host, DIM_OVERWORLD, pos, state)) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+    if mc_world.stands_in_water(state) && wakes_water(host, pos, kind, state, side) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
     if kind == ACTS_FIRE && mc_world.is_fire_state(state) {
         return if fire_can_stand(host, pos) { fire_for(host, pos, mc_world.fire_age(state)) } else { mc_world.AIR_STATE }
     }
@@ -435,8 +436,9 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         }
     }
     // One of these with nothing to hold it waits for its tick, whichever neighbour changed.
-    if reach_kind(state) != 0u8 && !supported_at(host, DIM_OVERWORLD, pos, state) { return state }
-    if kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY { return vine_shape(mut host, kind, state, side, other) }
+    if reach_kind(state) != 0u8 && kind != ACTS_DRIPSTONE && !supported_at(host, DIM_OVERWORLD, pos, state) { return state }
+    if shaped_by_kind(mut host, pos, kind, state, side, other) is .Some(next) { return next }
+    if kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY { return vine_shape(mut host, pos, kind, state, side, other) }
     // A stem, a chorus flower and a stalactite seen from the side wait for their tick, whichever side told them.
     if kind == ACTS_DRIPLEAF_STEM || kind == ACTS_CHORUS_FLOWER || kind == ACTS_DRIPSTONE && side != UP && side != DOWN { return state }
     let next: u32 = updated_shape(host, DIM_OVERWORLD, pos, state, side)
@@ -444,6 +446,19 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         return with_flag(next, "locked", diode_sides(host, pos, next) > 0)
     }
     next
+}
+
+/// Whether what stands in water wakes it as a neighbour changes. Tall seagrass never does and kelp sees to it itself
+/// (`vine_shape`); some look to their hold first and, gone for want of one, wake nothing; the rest wake it whatever comes.
+///
+/// @derived net/minecraft/world/level/block/SeagrassBlock.updateShape
+/// @derived net/minecraft/world/level/block/CoralPlantBlock.updateShape
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.updateShape
+priv fn wakes_water(host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, side: u64) -> bool {
+    if kind == ACTS_TALL_SEAGRASS || kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY { return false }
+    let name: str = mc_world.state_name(state)
+    let looks_first: bool = (kind == ACTS_BIG_DRIPLEAF || is_live_coral(kind)) && side == coral_root(kind, state) || name == "minecraft:seagrass" || name == "minecraft:sea_pickle"
+    !looks_first || supported_at(host, DIM_OVERWORLD, pos, state)
 }
 
 /// Whether a block of `kind` asks for a tick, and not to be taken at once, when the neighbour on
@@ -458,7 +473,7 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
 /// @derived net/minecraft/world/level/block/PointedDripstoneBlock.updateShape
 /// @derived net/minecraft/world/level/block/FarmBlock.updateShape
 priv fn gives_way_later(kind: u16, state: u32, side: u64) -> bool {
-    if kind < ACTS_BAMBOO { return false }
+    if kind < ACTS_BAMBOO || kind > ACTS_SCAFFOLDING { return false }
     if kind == ACTS_BAMBOO || kind == ACTS_CACTUS || kind == ACTS_CANE || kind == ACTS_CHORUS_PLANT { return true }
     if kind == ACTS_CHORUS_FLOWER { return side != UP }
     if kind == ACTS_DRIPLEAF_STEM { return side == UP || side == DOWN }
@@ -480,13 +495,16 @@ priv fn vine_way(state: u32) -> u64 {
 ///
 /// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.updateShape
 /// @derived net/minecraft/world/level/block/GrowingPlantBodyBlock.updateShape
-priv fn vine_shape(mut host: WorldHost, kind: u16, state: u32, side: u64, other: u32) -> u32 {
-    if side != vine_way(state) { return state }
+priv fn vine_shape(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, side: u64, other: u32) -> u32 {
     let name: str = mc_world.state_name(state)
     let tip: str = if name.ends_with("_plant") { name[0u64..name.len() - 6u64].clone() } else { name.clone() }
     let past: str = mc_world.state_name(other)
     let more: bool = past == tip || past == "${tip}_plant"
-    if more == (kind == ACTS_VINE_BODY) { return state }
+    if side != vine_way(state) || more == (kind == ACTS_VINE_BODY) {
+        // Kelp that stays what it was wakes its water; turning from tip to stem or back it does not.
+        if mc_world.stands_in_water(state) { tick_fluid_later(mut host, pos, mc_world.WATER_STATE) }
+        return state
+    }
     let next: u32 = mc_world.block_default_state(if more { "${tip}_plant" } else { tip }) ?? state
     if !more { next = shape_with(next, "age", "${java_next_int(mut host.dice, 25)}") }
     let berries: str = shape_prop(state, "berries")

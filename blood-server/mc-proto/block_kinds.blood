@@ -1,0 +1,525 @@
+/// What the blocks past redstone, plants and ground do about their neighbours, coming, going and the ticks they asked for:
+/// corals that dry out, sponges, tripwire, sculk, dripleaves, ice that breaks up, and the like. Everything here acts on
+/// the dimension swapped in, and is called from `reactions.blood` and `block_updates.blood` by the block's class.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour
+namespace mc_proto
+
+// ---- light, for what asks whether it is bright without waiting for the light of the chunk ----
+
+/// @derived net/minecraft/world/level/BlockAndTintGetter.getBrightness
+priv struct LitCell {
+    pos: mc_world.BlockPos
+    lost: i32
+}
+
+/// Whether the light at `pos` is at least `need`, counting `dimmed` off the sky's. Light is followed back from `pos` to
+/// what gives it, no further than `need` lets it come.
+///
+/// @derived net/minecraft/world/level/LevelReader.getRawBrightness
+pub fn lit_to(host: WorldHost, dim: u8, pos: mc_world.BlockPos, need: i32, dimmed: i32) -> bool {
+    if need <= 0 { return true }
+    let sky: bool = dim == DIM_OVERWORLD && host.tick_sched.dim == DIM_OVERWORLD
+    let cells: Vec<LitCell> = [LitCell { pos, lost: 0 }]
+    let at: u64 = 0u64
+    while at < cells.len() {
+        let cell: LitCell = cells[at]
+        at += 1u64
+        let here: u32 = peek(host, dim, cell.pos)
+        if host.light_props.shines(here) - cell.lost >= need { return true }
+        if sky && 15 - dimmed - cell.lost >= need && open_to_sky(host, dim, cell.pos) { return true }
+        for side in DOWN..(EAST + 1u64) {
+            let beside: mc_world.BlockPos = step(cell.pos, side)
+            let .Some(loss) = host.light_props.lost(peek(host, dim, beside), here, opposite(side).to_u32()) else { continue }
+            let lost: i32 = cell.lost + std.num.max(loss, 1)
+            if 15 - lost < need { continue }
+            let known: bool = for i in 0u64..cells.len() { if cells[i].pos == beside && cells[i].lost <= lost { break true } } else { false }
+            if !known { cells.push(LitCell { pos: beside, lost }) }
+        }
+    }
+    false
+}
+
+/// Whether the sky's full light comes straight down to `pos`, through glass or not.
+///
+/// @derived net/minecraft/world/level/lighting/SkyLightSectionStorage.getLightValue
+priv fn open_to_sky(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> bool {
+    let top: i32 = host.surface_y_at(pos.x, pos.z)
+    let at: mc_world.BlockPos = pos
+    while at.y < top {
+        let over: mc_world.BlockPos = step(at, UP)
+        if host.light_props.lost(peek(host, dim, over), peek(host, dim, at), 0u32) != .Some(0) { return false }
+        at = over
+    }
+    host.light_props.lost(mc_world.AIR_STATE, peek(host, dim, at), 0u32) == .Some(0)
+}
+
+// ---- corals ----
+
+/// @derived net/minecraft/world/level/block/BaseCoralPlantTypeBlock
+priv fn is_live_coral(kind: u16) -> bool { kind >= ACTS_CORAL_BLOCK && kind <= ACTS_CORAL_WALL_FAN }
+
+/// The side a coral, or a dripleaf, is held from.
+///
+/// @derived net/minecraft/world/level/block/CoralWallFanBlock.updateShape
+priv fn coral_root(kind: u16, state: u32) -> u64 { if kind == ACTS_CORAL_WALL_FAN { opposite(facing_of(state)) } else { DOWN } }
+
+/// @derived net/minecraft/world/level/block/BaseCoralPlantTypeBlock.scanForWater
+priv fn coral_is_wet(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    if mc_world.stands_in_water(state) { return true }
+    for side in DOWN..(EAST + 1u64) { if fluid_of(get_block_or_air(host, step(pos, side))).kind == FLUID_WATER { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/BaseCoralPlantTypeBlock.tryScheduleDieTick
+priv fn coral_dries(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !coral_is_wet(host, pos, state) { tick_later(mut host, pos, state, 60i64 + java_next_int(mut host.dice, 40).to_i64(), 0i8) }
+}
+
+// ---- shapes ----
+
+/// What the neighbour on `side`, now `other`, makes of a block whose class has a rule of its own; `.None` for one shaped
+/// by what holds it.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+priv fn shaped_by_kind(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, side: u64, other: u32) -> Option<u32> {
+    if kind == ACTS_CHORUS_PLANT {
+        let joins: bool = same_kind(other, state) || update_kind(other) == ACTS_CHORUS_FLOWER || side == DOWN && short_name(other) == "end_stone"
+        return .Some(with_flag(state, way_name(side), joins))
+    }
+    if kind < ACTS_RAIL { return .None }
+    if kind == ACTS_SNOWY_DIRT {
+        // Before 1.13 the player's own game worked out the snow.
+        if side != UP || host.begun_in < NAMED_SINCE { return .Some(state) }
+        let on: str = short_name(other)
+        return .Some(with_flag(state, "snowy", on == "snow" || on == "snow_block" || on == "powder_snow"))
+    }
+    if kind == ACTS_CAMPFIRE { return .Some(if side == DOWN { with_flag(state, "signal_fire", short_name(other) == "hay_block") } else { state }) }
+    if kind == ACTS_BRUSHABLE {
+        tick_later(mut host, pos, state, 2i64, 0i8)
+        return .Some(state)
+    }
+    if kind == ACTS_HUGE_MUSHROOM { return .Some(if same_kind(other, state) { with_flag(state, way_name(side), false) } else { state }) }
+    if is_live_coral(kind) {
+        if kind != ACTS_CORAL_BLOCK && side == coral_root(kind, state) && !supported_at(host, DIM_OVERWORLD, pos, state) { return .Some(mc_world.AIR_STATE) }
+        coral_dries(mut host, pos, state)
+        return .Some(state)
+    }
+    if kind == ACTS_BIG_DRIPLEAF {
+        if side == DOWN && !supported_at(host, DIM_OVERWORLD, pos, state) { return .Some(mc_world.AIR_STATE) }
+        return .Some(if side == UP && same_kind(other, state) { as_was("big_dripleaf_stem", state) } else { state })
+    }
+    if kind == ACTS_TRIPWIRE {
+        if side < NORTH { return .Some(state) }
+        let joins: bool = same_kind(other, state) || update_kind(other) == ACTS_HOOK && facing_of(other) == opposite(side)
+        return .Some(with_flag(state, way_name(side), joins))
+    }
+    if kind == ACTS_ATTACHED_STEM && side == facing_of(state) {
+        let melon: bool = short_name(state) == "attached_melon_stem"
+        if short_name(other) != (if melon { "melon" } else { "pumpkin" }) { return .Some(aged(block_named(if melon { "melon_stem" } else { "pumpkin_stem" }), 7)) }
+    }
+    if kind == ACTS_PORTAL {
+        let along_x: bool = shape_prop(state, "axis") == "x"
+        let across: bool = side >= NORTH && (side == NORTH || side == SOUTH) == along_x
+        return .Some(if across || same_kind(other, state) || portal_is_whole(host, DIM_OVERWORLD, pos, along_x) { state } else { mc_world.AIR_STATE })
+    }
+    .None
+}
+
+// ---- coming and going ----
+
+/// A fire in an empty frame of obsidian lights the portal; one with nothing to burn on is gone at once.
+///
+/// @derived net/minecraft/world/level/block/BaseFireBlock.onPlace
+priv fn fire_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if host.tick_sched.dim != DIM_END {
+        if portal_to_light(host, DIM_OVERWORLD, pos) is .Some((cells, portal)) {
+            for at in cells.view_of() { let _ = put_state(mut host, at, portal, SET_CLIENTS | SET_KNOWN_SHAPE) }
+            return
+        }
+    }
+    let stands: bool = if mc_world.is_fire_state(state) { fire_can_stand(host, pos) } else { supported_at(host, DIM_OVERWORLD, pos, state) }
+    if !stands { let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32) }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.onPlace
+priv fn kind_placed(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, new_here: bool) {
+    if kind == ACTS_BRUSHABLE {
+        tick_later(mut host, pos, state, 2i64, 0i8)
+    } else if kind == ACTS_FROSTED_ICE {
+        tick_later(mut host, pos, state, 60i64 + java_next_int(mut host.dice, 61).to_i64(), 0i8)
+    } else if kind == ACTS_FROGSPAWN {
+        tick_later(mut host, pos, state, 3600i64 + java_next_int(mut host.dice, 8400).to_i64(), 0i8)
+    } else if kind == ACTS_SNIFFER_EGG {
+        let warm: bool = short_name(get_block_or_air(host, step(pos, DOWN))) == "moss_block"
+        if warm { note_level_event(mut host, 3009, pos, 0) }
+        tick_later(mut host, pos, state, (if warm { 4000i64 } else { 8000i64 }) + java_next_int(mut host.dice, 300).to_i64(), 0i8)
+    } else if is_live_coral(kind) && kind != ACTS_CORAL_BLOCK {
+        coral_dries(mut host, pos, state)
+    } else if kind == ACTS_WET_SPONGE {
+        if host.tick_sched.dim != DIM_NETHER { return }
+        let _ = put_state(mut host, pos, block_named("sponge"), 3u32)
+        note_level_event(mut host, 2009, pos, 0)
+        block_sound(mut host, pos, sound_id("block.wet_sponge.dries"), 1.0f32, (1.0f32 + next_float(mut host.dice) * 0.2f32) * 0.7f32, 0)
+    } else if !new_here {
+        return
+    } else if kind == ACTS_SPONGE {
+        soak(mut host, pos)
+    } else if kind == ACTS_TRIPWIRE {
+        wake_hooks(mut host, pos, state)
+    } else if kind == ACTS_TARGET || kind == ACTS_SCULK || kind == ACTS_CALIBRATED {
+        if number_prop(state, "power") > 0 && !waits_for_tick(host, pos, state) { let _ = put_state(mut host, pos, shape_with(state, "power", "0"), SET_CLIENTS | SET_KNOWN_SHAPE) }
+    } else if kind == ACTS_ROD {
+        if is_on(state, "powered") && !waits_for_tick(host, pos, state) { let _ = put_state(mut host, pos, with_flag(state, "powered", false), SET_CLIENTS | SET_KNOWN_SHAPE) }
+    }
+}
+
+/// What a block that is gone, and not merely pushed, leaves to be told. True when that is all there is to do.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.onRemove
+priv fn kind_removed(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, moved: bool) -> bool {
+    if kind == ACTS_ROD {
+        if is_on(state, "powered") { update_neighbors_at(mut host, step(pos, opposite(facing_of(state))), state, NO_SIDE) }
+    } else if kind == ACTS_SCULK || kind == ACTS_CALIBRATED {
+        if shape_prop(state, "sculk_sensor_phase") == "active" { wake_sculk(mut host, pos, state) }
+    } else if kind == ACTS_COMMAND {
+        let dim: u8 = host.tick_sched.dim
+        host.updates.commanded.retain({ c => c.0 != dim || c.1 != pos })
+    } else if kind == ACTS_TRIPWIRE {
+        if !moved { wake_hooks(mut host, pos, with_flag(state, "powered", true)) }
+    } else if kind == ACTS_HOOK {
+        if moved { return true }
+        let powered: bool = is_on(state, "powered")
+        if powered || is_on(state, "attached") { stretch_wire(mut host, pos, state, true, false, .None) }
+        if powered { wake_hook(mut host, pos, state, facing_of(state)) }
+    } else {
+        return kind >= ACTS_RAIL && kind != ACTS_RAIL
+    }
+    true
+}
+
+// ---- neighbours changing ----
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.handleNeighborChanged
+priv fn kind_hears(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, block: u32) {
+    if kind == ACTS_SKULL {
+        let on: bool = has_signal(host, pos)
+        // Heads took no power before 1.20.
+        if !shape_prop(state, "powered").is_empty() && on != is_on(state, "powered") { let _ = put_state(mut host, pos, with_flag(state, "powered", on), SET_CLIENTS) }
+    } else if kind == ACTS_SPONGE {
+        soak(mut host, pos)
+    } else if kind == ACTS_COMMAND {
+        let dim: u8 = host.tick_sched.dim
+        let was: bool = host.updates.commanded.contains((dim, pos))
+        let on: bool = has_signal(host, pos)
+        if on && !was { host.updates.commanded.push((dim, pos)) }
+        if !on && was { host.updates.commanded.retain({ c => c.0 != dim || c.1 != pos }) }
+        if on && !was && short_name(state) != "chain_command_block" { tick_later(mut host, pos, state, 1i64, 0i8) }
+    } else if kind == ACTS_CRAFTER {
+        let on: bool = has_signal(host, pos)
+        if on == is_on(state, "triggered") { return }
+        if on { tick_later(mut host, pos, state, 4i64, 0i8) }
+        let next: u32 = with_flag(state, "triggered", on)
+        let _ = put_state(mut host, pos, if on { next } else { with_flag(next, "crafting", false) }, SET_CLIENTS)
+    } else if kind == ACTS_FROSTED_ICE {
+        if same_kind(block, state) && brittle_beside(host, pos) < 2 { melt(mut host, pos) }
+    } else if kind == ACTS_BIG_DRIPLEAF {
+        if has_signal(host, pos) { tilt_leaf(mut host, pos, state, "none", 0i64) }
+    }
+}
+
+/// A dry sponge drinks the water within six steps, up to 64 blocks of it, and is wet.
+///
+/// @derived net/minecraft/world/level/block/SpongeBlock.removeWaterBreadthFirstSearch
+priv fn soak(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let cells: Vec<(mc_world.BlockPos, u64)> = [(pos, 0u64)]
+    let seen = Set.new<mc_world.BlockPos>()
+    let _ = seen.insert(pos)
+    let drunk: u64 = 0u64
+    let at: u64 = 0u64
+    while at < cells.len() {
+        let (cell, far) = cells[at]
+        at += 1u64
+        if at > 1u64 && !drinks(mut host, cell) { continue }
+        drunk += 1u64
+        if drunk >= 65u64 { break }
+        if far >= 6u64 { continue }
+        for side in DOWN..(EAST + 1u64) { if seen.insert(step(cell, side)) { cells.push((step(cell, side), far + 1u64)) } }
+    }
+    if drunk < 2u64 { return }
+    let _ = put_state(mut host, pos, block_named("wet_sponge"), SET_CLIENTS)
+    block_sound(mut host, pos, sound_id("block.sponge.absorb"), 1.0f32, 1.0f32, 0)
+}
+
+/// Takes the water from `pos`; false when there is none to take.
+///
+/// @derived net/minecraft/world/level/block/BucketPickup.pickupBlock
+priv fn drinks(mut host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    let state: u32 = get_block_or_air(host, pos)
+    if fluid_of(state).kind != FLUID_WATER && update_kind(state) != ACTS_BUBBLES { return false }
+    let kind: u16 = update_kind(state)
+    if shape_prop(state, "waterlogged") == "true" {
+        let _ = put_state(mut host, pos, with_flag(state, "waterlogged", false), 3u32)
+        if !supported_at(host, DIM_OVERWORLD, pos, state) { break_block(mut host, pos, with_flag(state, "waterlogged", false), true) }
+        return true
+    }
+    if mc_world.is_water_state(state) || kind == ACTS_BUBBLES {
+        let _ = put_state(mut host, pos, mc_world.AIR_STATE, if state == mc_world.WATER_STATE || kind == ACTS_BUBBLES { 11u32 } else { 3u32 })
+        return true
+    }
+    let name: str = short_name(state)
+    if name != "kelp" && name != "kelp_plant" && name != "seagrass" && name != "tall_seagrass" { return false }
+    drop_resources(mut host, pos, state)
+    let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+    true
+}
+
+/// @derived net/minecraft/world/level/block/FrostedIceBlock.fewerNeigboursThan
+priv fn brittle_beside(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    let out: i32 = 0
+    for side in DOWN..(EAST + 1u64) { if update_kind(get_block_or_air(host, step(pos, side))) == ACTS_FROSTED_ICE { out += 1 } }
+    out
+}
+
+// ---- ticks ----
+
+/// The tick a block of these classes asked for; false for any other.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
+priv fn kind_ticks(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32) -> bool {
+    if kind == ACTS_DETECTOR {
+        release_detector(mut host, pos, state)
+    } else if kind == ACTS_WEIGHTED {
+        if number_prop(state, "power") == 0 { return true }
+        let _ = put_state(mut host, pos, shape_with(state, "power", "0"), SET_CLIENTS)
+        update_neighbors_at(mut host, pos, state, NO_SIDE)
+        update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+        if click_sounds(state) is .Some((_, off)) { block_sound(mut host, pos, off, 1.0f32, 1.0f32, 0) }
+    } else if kind == ACTS_HOOK {
+        stretch_wire(mut host, pos, state, false, true, .None)
+    } else if kind == ACTS_TRIPWIRE {
+        if !is_on(state, "powered") { return true }
+        let slack: u32 = with_flag(state, "powered", false)
+        let _ = put_state(mut host, pos, slack, 3u32)
+        wake_hooks(mut host, pos, slack)
+    } else if kind == ACTS_TARGET {
+        if number_prop(state, "power") != 0 { let _ = put_state(mut host, pos, shape_with(state, "power", "0"), 3u32) }
+    } else if kind == ACTS_ROD {
+        let _ = put_state(mut host, pos, with_flag(state, "powered", false), 3u32)
+        update_neighbors_at(mut host, step(pos, opposite(facing_of(state))), state, NO_SIDE)
+    } else if kind == ACTS_SCULK || kind == ACTS_CALIBRATED {
+        settle_sculk(mut host, pos, state)
+    } else if kind == ACTS_CATALYST {
+        if is_on(state, "bloom") { let _ = put_state(mut host, pos, with_flag(state, "bloom", false), 3u32) }
+    } else if kind == ACTS_SHRIEKER {
+        if is_on(state, "shrieking") { let _ = put_state(mut host, pos, with_flag(state, "shrieking", false), 3u32) }
+    } else if kind == ACTS_BRUSHABLE {
+        start_fall(mut host, pos, state)
+    } else if is_live_coral(kind) {
+        if coral_is_wet(host, pos, state) { return true }
+        let dead: u32 = block_named("dead_${short_name(state)}")
+        let facing: str = shape_prop(state, "facing")
+        if kind != ACTS_CORAL_BLOCK { dead = with_flag(dead, "waterlogged", false) }
+        let _ = put_state(mut host, pos, if facing.is_empty() { dead } else { shape_with(dead, "facing", facing) }, SET_CLIENTS)
+    } else if kind == ACTS_FROSTED_ICE {
+        break_up(mut host, pos, state)
+    } else if kind == ACTS_SNIFFER_EGG {
+        let cracks: i32 = number_prop(state, "hatch")
+        let pitch: f32 = 0.9f32 + next_float(mut host.dice) * 0.2f32
+        block_sound(mut host, pos, sound_id(if cracks < 2 { "block.sniffer_egg.crack" } else { "block.sniffer_egg.hatch" }), 0.7f32, pitch, 0)
+        if cracks < 2 { let _ = put_state(mut host, pos, shape_with(state, "hatch", "${cracks + 1}"), SET_CLIENTS) } else { break_block(mut host, pos, state, false) }
+    } else if kind == ACTS_FROGSPAWN {
+        let hatches: bool = supported_at(host, DIM_OVERWORLD, pos, state)
+        break_block(mut host, pos, state, false)
+        if hatches { block_sound(mut host, pos, sound_id("block.frogspawn.hatch"), 1.0f32, 1.0f32, 0) }
+    } else if kind == ACTS_BIG_DRIPLEAF {
+        let tilt: str = shape_prop(state, "tilt")
+        if has_signal(host, pos) || tilt == "full" {
+            tilt_leaf(mut host, pos, state, "none", 0i64)
+        } else if tilt == "unstable" {
+            tilt_leaf(mut host, pos, state, "partial", 10i64)
+        } else if tilt == "partial" {
+            tilt_leaf(mut host, pos, state, "full", 100i64)
+        }
+    } else {
+        return kind >= ACTS_RAIL
+    }
+    true
+}
+
+/// A leaf tips to `tilt`, or back up, and asks for a tick `stays` on.
+///
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.setTiltAndScheduleTick
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.resetTilt
+priv fn tilt_leaf(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, tilt: str, stays: i64) {
+    let _ = put_state(mut host, pos, shape_with(state, "tilt", tilt), SET_CLIENTS)
+    let up: bool = tilt == "none"
+    if !up || shape_prop(state, "tilt") != "none" {
+        block_sound(mut host, pos, sound_id(if up { "block.big_dripleaf.tilt_up" } else { "block.big_dripleaf.tilt_down" }), 1.0f32, 0.8f32 + next_float(mut host.dice) * 0.4f32, 0)
+    }
+    if !up { tick_later(mut host, pos, state, stays, 0i8) }
+}
+
+/// Ice a frost walker left cracks a step further where it is light or lies open, and what it leaves alone waits on.
+///
+/// @derived net/minecraft/world/level/block/FrostedIceBlock.tick
+priv fn break_up(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let cracks: bool = java_next_int(mut host.dice, 3) == 0 || brittle_beside(host, pos) < 4
+    let need: i32 = 12 - number_prop(state, "age") - mc_world.state_opacity(state).to_i32()
+    if !cracks || !lit_to(host, DIM_OVERWORLD, pos, need, sky_dimmed(host)) || !crack(mut host, pos, state) {
+        tick_later(mut host, pos, state, 20i64 + java_next_int(mut host.dice, 21).to_i64(), 0i8)
+        return
+    }
+    for side in DOWN..(EAST + 1u64) {
+        let at: mc_world.BlockPos = step(pos, side)
+        let beside: u32 = get_block_or_air(host, at)
+        if same_kind(beside, state) && !crack(mut host, at, beside) { tick_later(mut host, at, state, 20i64 + java_next_int(mut host.dice, 21).to_i64(), 0i8) }
+    }
+}
+
+/// True when that was the last of it.
+///
+/// @derived net/minecraft/world/level/block/FrostedIceBlock.slightlyMelt
+priv fn crack(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    let age: i32 = number_prop(state, "age")
+    if age >= 3 {
+        melt(mut host, pos)
+        return true
+    }
+    let _ = put_state(mut host, pos, aged(state, age + 1), SET_CLIENTS)
+    false
+}
+
+/// A sensor that has rung falls quiet for ten ticks, and then listens again.
+///
+/// @derived net/minecraft/world/level/block/SculkSensorBlock.tick
+priv fn settle_sculk(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let phase: str = shape_prop(state, "sculk_sensor_phase")
+    if phase == "active" {
+        let _ = put_state(mut host, pos, shape_with(shape_with(state, "sculk_sensor_phase", "cooldown"), "power", "0"), 3u32)
+        tick_later(mut host, pos, state, 10i64, 0i8)
+        wake_sculk(mut host, pos, state)
+    } else if phase == "cooldown" {
+        let _ = put_state(mut host, pos, shape_with(state, "sculk_sensor_phase", "inactive"), 3u32)
+        if !mc_world.stands_in_water(state) { block_sound(mut host, pos, sound_id("block.sculk_sensor.clicking_stop"), 1.0f32, next_float(mut host.dice) * 0.2f32 + 0.8f32, 0) }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/SculkSensorBlock.updateNeighbours
+priv fn wake_sculk(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    update_neighbors_at(mut host, pos, state, NO_SIDE)
+    update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+}
+
+/// A detector rail nothing stands on any more lets go.
+///
+/// @derived net/minecraft/world/level/block/DetectorRailBlock.checkPressed
+priv fn release_detector(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !supported_at(host, DIM_OVERWORLD, pos, state) { return }
+    if is_on(state, "powered") {
+        let _ = put_state(mut host, pos, with_flag(state, "powered", false), 3u32)
+        for end in rail_ends(pos, shape_prop(state, "shape")).view_of() { update_neighbor(mut host, end, get_block_or_air(host, end), pos) }
+        update_neighbors_at(mut host, pos, state, NO_SIDE)
+        update_neighbors_at(mut host, step(pos, DOWN), state, NO_SIDE)
+    }
+    update_readers(mut host, pos, state)
+}
+
+// ---- tripwire ----
+
+/// The furthest a hook looks for the one across from it.
+///
+/// @derived net/minecraft/world/level/block/TripWireHookBlock.WIRE_DIST_MAX
+priv const WIRE_REACH: i32 = 42
+
+/// A hook looks along its wire for the one facing it: with nothing but wire between, both are attached, and pulled while
+/// something stands in any wire that is not cut. `gone` for a hook already taken away, `wake` to tell its neighbours, and
+/// `seen` the wire `.0` away that has just become `.1`.
+///
+/// @derived net/minecraft/world/level/block/TripWireHookBlock.calculateState
+priv fn stretch_wire(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, gone: bool, wake: bool, seen: Option<(i32, u32)>) {
+    let facing: u64 = facing_of(state)
+    let was_attached: bool = is_on(state, "attached")
+    let was_pulled: bool = is_on(state, "powered")
+    let attached: bool = !gone
+    let pulled: bool = false
+    let across: i32 = 0
+    let wires: Vec<Option<u32>> = [.None]
+    for far in 1i32..WIRE_REACH {
+        let there: u32 = get_block_or_air(host, along(pos, facing, far))
+        if update_kind(there) == ACTS_HOOK {
+            if facing_of(there) == opposite(facing) { across = far }
+            break
+        }
+        let just: bool = seen is .Some(s) && s.0 == far
+        if update_kind(there) != ACTS_TRIPWIRE && !just {
+            wires.push(.None)
+            attached = false
+            continue
+        }
+        if seen is .Some(s) && s.0 == far { there = s.1 }
+        let whole: bool = !is_on(there, "disarmed")
+        if whole && is_on(there, "powered") { pulled = true }
+        wires.push(.Some(there))
+        if just {
+            tick_later(mut host, pos, state, 10i64, 0i8)
+            attached = attached && whole
+        }
+    }
+    attached = attached && across > 1
+    pulled = pulled && attached
+    let hook: u32 = with_flag(with_flag(block_named("tripwire_hook"), "attached", attached), "powered", pulled)
+    if across > 0 {
+        let at: mc_world.BlockPos = along(pos, facing, across)
+        let _ = put_state(mut host, at, shape_with(hook, "facing", way_name(opposite(facing))), 3u32)
+        wake_hook(mut host, at, state, opposite(facing))
+        hook_sounds(mut host, at, attached, pulled, was_attached, was_pulled)
+    }
+    hook_sounds(mut host, pos, attached, pulled, was_attached, was_pulled)
+    if !gone {
+        let _ = put_state(mut host, pos, shape_with(hook, "facing", way_name(facing)), 3u32)
+        if wake { wake_hook(mut host, pos, state, facing) }
+    }
+    if was_attached == attached { return }
+    for far in 1i32..across {
+        if wires[far.to_i64().to_u64()] is .Some(wire) { let _ = put_state(mut host, along(pos, facing, far), with_flag(wire, "attached", attached), 3u32) }
+    }
+}
+
+/// Wakes what is round a hook and round the block it hangs on.
+///
+/// @derived net/minecraft/world/level/block/TripWireHookBlock.notifyNeighbors
+priv fn wake_hook(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, facing: u64) {
+    update_neighbors_at(mut host, pos, state, NO_SIDE)
+    update_neighbors_at(mut host, step(pos, opposite(facing)), state, NO_SIDE)
+}
+
+/// @derived net/minecraft/world/level/block/TripWireHookBlock.emitState
+priv fn hook_sounds(mut host: WorldHost, pos: mc_world.BlockPos, attached: bool, pulled: bool, was_attached: bool, was_pulled: bool) {
+    if pulled && !was_pulled {
+        block_sound(mut host, pos, sound_id("block.tripwire.click_on"), 0.4f32, 0.6f32, 0)
+    } else if !pulled && was_pulled {
+        block_sound(mut host, pos, sound_id("block.tripwire.click_off"), 0.4f32, 0.5f32, 0)
+    } else if attached && !was_attached {
+        block_sound(mut host, pos, sound_id("block.tripwire.attach"), 0.4f32, 0.7f32, 0)
+    } else if !attached && was_attached {
+        block_sound(mut host, pos, sound_id("block.tripwire.detach"), 0.4f32, 1.2f32 / (next_float(mut host.dice) * 0.2f32 + 0.9f32), 0)
+    }
+}
+
+/// The hooks south and west along a wire look at it anew, `state` being what it has just become.
+///
+/// @derived net/minecraft/world/level/block/TripWireBlock.updateSource
+priv fn wake_hooks(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    for side in [SOUTH, WEST] {
+        for far in 1i32..WIRE_REACH {
+            let at: mc_world.BlockPos = along(pos, side, far)
+            let there: u32 = get_block_or_air(host, at)
+            if update_kind(there) == ACTS_HOOK {
+                if facing_of(there) == opposite(side) { stretch_wire(mut host, at, there, false, true, .Some((far, state))) }
+                break
+            }
+            if update_kind(there) != ACTS_TRIPWIRE { break }
+        }
+    }
+}

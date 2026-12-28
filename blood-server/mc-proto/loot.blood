@@ -356,7 +356,7 @@ priv fn enchants_fit(data: LootData, want: std.json.Cursor, item: ItemStack) -> 
         let ids = either(one, "enchantments", "enchantment")?
         let found = false
         for e in enchant_list(item.data).view_of() {
-            if ids is .Some(names) && !is_named(data, "enchantment", names, "minecraft:${enchantment_id_to_name(e.id)}")? { continue }
+            if ids is .Some(names) && !is_named(data, "enchantment", names, enchantment_id_to_name(e.id))? { continue }
             if one.opt_field("levels")? is .Some(levels) && !in_bounds(levels, e.level)? { continue }
             found = true
         }
@@ -647,13 +647,14 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
     if !all_hold(data, f, mut ctx)? { return }
     match said_kind(f, "function")? {
         "set_count" => {
-            let held: i32 = if f.bool_or("add", false)? { st.count } else { 0 }
+            let held: i32 = if f.bool_or("add", false)? { std.num.max(st.count, 0) } else { 0 }
             st.count = held + whole(f.field("count")?, mut ctx)?
         },
         "enchanted_count_increase" | "looting_enchant" => {
             let level: i32 = if f.opt_field("enchantment")?.is_some() { level_of(f, ctx.weapon)? } else { looting(ctx) }
             if level == 0 { return }
-            st.count += round_half_up(level.to_f32() * number(f.field("count")?, mut ctx)?)
+            // A stack of fewer than none counts as none before it is raised.
+            st.count = std.num.max(st.count, 0) + round_half_up(level.to_f32() * number(f.field("count")?, mut ctx)?)
             let most: i32 = f.i64_or("limit", 0i64)?.to_i32()
             if most > 0 && st.count > most { st.count = most }
         },
@@ -723,7 +724,7 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
                 let .Some(e) = effects.next_elem()? else { break }
                 if i != pick { continue }
                 st.data.stew_ticks = whole(e.field("duration")?, mut ctx)? * 20
-                if effect_by_name(plain_name(e.field("type")?.as_str()?)) is .Some(id) { st.data.stew = id + 1 }
+                if effect_by_name("minecraft:${plain_name(e.field("type")?.as_str()?)}") is .Some(id) { st.data.stew = id + 1 }
             }
         },
         "set_nbt" => {

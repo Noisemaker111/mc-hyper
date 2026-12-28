@@ -5,6 +5,7 @@ namespace mc_proto
 pub const COOK_SMELTING: u8 = 1u8
 pub const COOK_BLASTING: u8 = 2u8
 pub const COOK_SMOKING: u8 = 3u8
+pub const COOK_CAMPFIRE: u8 = 4u8
 
 /// Recipe kinds by their number in the registry.
 ///
@@ -12,7 +13,6 @@ pub const COOK_SMOKING: u8 = 3u8
 priv const KIND_SHAPED: i32 = 0
 priv const KIND_SHAPELESS: i32 = 1
 priv const KIND_SMELTING: i32 = 15
-priv const KIND_CAMPFIRE: i32 = 18
 priv const KIND_STONECUTTING: i32 = 19
 priv const KIND_SMITHING: i32 = 20
 priv const KIND_TRIM: i32 = 21
@@ -156,7 +156,8 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
         // The experience, four bytes.
         p += 4u64
         let ticks: i32 = read_count(wire, mut p)?
-        if kind < KIND_CAMPFIRE { book.cooks.push(CookRecipe { kind: (kind - KIND_SMELTING + 1).to_i64().to_u64().to_u8(), from, made, ticks }) }
+        // `COOK_*` count on from smelting as the registry does.
+        book.cooks.push(CookRecipe { kind: (kind - KIND_SMELTING + 1).to_i64().to_u64().to_u8(), from, made, ticks })
         return true
     }
     let w: u64 = if kind == KIND_SHAPED { read_count(wire, mut p)?.to_i64().to_u64() } else { 0u64 }
@@ -363,7 +364,7 @@ pub fn RecipeBook.smith_takes(book: RecipeBook, slot: u64, item_id: i32) -> bool
 test "every stock recipe is read from the packet a stock server sends" {
     let book = RecipeBook.stock()
     assert book.crafts.len() == 887u64
-    assert book.cooks.len() == 103u64
+    assert book.cooks.len() == 112u64
     assert book.cuts.len() == 250u64
     assert book.coded.is_empty()
 }
