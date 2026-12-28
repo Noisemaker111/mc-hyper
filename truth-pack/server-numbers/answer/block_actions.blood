@@ -1,0 +1,133 @@
+/// Block method questions from AskBlocks. Run just the requested part of a click or break.
+/// Watch compares state changes, scheduled ticks, entities and the packets heard nearby.
+namespace mc_proto
+
+priv fn asked_event_int(b: [u8], i: u64) -> i32 {
+    ((b[i].to_u32() << 24u32) | (b[i + 1u64].to_u32() << 16u32) | (b[i + 2u64].to_u32() << 8u32) | b[i + 3u64].to_u32()).to_i32()
+}
+
+priv fn heard_at_block(sent: [u8]) -> str {
+    let at = 0u64
+    let lines: Vec<str> = []
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { break }
+        let end = from + len.to_i64().to_u64()
+        let .Ok((id, body)) = try read_varint(sent, from) else { break }
+        if id == S2C_LEVEL_EVENT {
+            lines.push("event:${asked_event_int(sent, body)},${asked_event_int(sent, body + 12u64)}")
+        } else if id == S2C_SOUND || id == S2C_SOUND_ENTITY {
+            lines.push(asked_heard(sent[at..end]))
+        }
+        at = end
+    }
+    std.text.join(lines, "+")
+}
+
+priv fn asked_born_at_block(host: WorldHost) -> str {
+    let born: Vec<str> = []
+    for o in host.mech.orbs.view_of() { born.push("orb*${o.value}") }
+    for d in host.drops.items.view_of() {
+        let st = ItemStack { item_id: d.item_id, count: d.count, data: d.data }
+        let where = "${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}"
+        born.push("${asked_stack(st, host.books.extras)}@$where~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
+    }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] == mc_tick.MOB_GONE { continue }
+        let where = "${asked_number(mv.x[i] - ASKED_X.to_f64() - 0.5)},${asked_number(mv.y[i] - ASKED_Y.to_f64())},${asked_number(mv.z[i] - ASKED_Z.to_f64() - 0.5)}"
+        born.push("${mc_tick.mob_kind_name(mv.kind[i])}@$where~${asked_number(mv.vx[i])},${asked_number(mv.vy[i])},${asked_number(mv.vz[i])}")
+    }
+    born.sort()
+    std.text.join(born, "+")
+}
+
+fn Asking.answer_block_action(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let method = thing.split("/")[0].clone()
+    let known = match method {
+        "block-useWithoutItem" | "block-attack" | "block-getDestroyProgress" | "block-playerWillDestroy" | "block-spawnAfterBreak" | "block-setPlacedBy" | "block-onRemove" | "block-getDrops" | "block-playerDestroy" => true,
+        _ => false,
+    }
+    if !known { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let seed = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state = get_block_or_air(host, pos)
+    let held = asked_word(words, "held")
+    let tool = if held.is_empty() { ItemStack.empty() } else { asked_item(if asked_word(words, "silk") == "1" { "$held+silk_touch:1" } else { held.clone() }) }
+    let creative = asked_word(words, "mode") == "creative"
+    let side = way_of(asked_word(words, "face"))
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    asked_scene(mut host, mut slots, seed)
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5
+    slots[1].conn.z = ASKED_Z.to_f64() - 1.5
+    slots[1].conn.personal = JavaRandom.from_long(seed)
+    slots[1].conn.food = 10
+    slots[1].conn.health = 10.0f32
+    slots[1].conn.saturation = 2.0f32
+    slots[1].conn.on_ground = true
+    slots[1].conn.game_mode = if creative { 1 } else { 0 }
+    slots[1].conn.held_slot = 0i16
+    for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+    slots[1].conn.hotbar[0] = tool
+    let before = asked_wearing(slots[1].conn, mut host.books)
+    let seen: Map<str, str> = Map.new<str, str>()
+    if method == "block-useWithoutItem" {
+        let cursor = if side == UP { (0.5f32, 1.1f32, 0.5f32) } else { (0.5f32, 0.6f32, 0.0f32) }
+        let used_it = if touch_block(mut slots, 1u64, pos, side, cursor, state, mut host) is .Some(stops) { stops } else {
+            use_lectern(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
+                || open_block_menu(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
+                || try_use_block(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
+                || use_block(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
+        }
+        seen.insert("answer", if used_it { "CONSUME" } else { "PASS" })
+    } else if method == "block-attack" {
+        hand_strikes(mut host, pos, state)
+    } else if method == "block-getDestroyProgress" {
+        seen.insert("answer", asked_number((dig_step(mut host, slots[1].conn, state) * 100.0f32).to_f64()))
+    } else if method == "block-playerWillDestroy" {
+        let fits = creative || can_harvest_block(mut host, state, tool)
+        let left = before_break(mut host, pos, state, tool, creative, fits)
+        send_world_notes(mut slots, mut host)
+        broadcast_block_broken(mut slots, 1u64, pos, state, host)
+        seen.insert("answer", "$left")
+    } else if method == "block-spawnAfterBreak" {
+        after_break(mut host, pos, state, tool, true)
+    } else if method == "block-setPlacedBy" {
+        placed_by_hand(mut host, pos, state)
+    } else if method == "block-onRemove" {
+        let changed = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+        seen.insert("answer", if changed { "true" } else { "false" })
+    } else {
+        let around = over_and_under(host, DIM_OVERWORLD, pos)
+        let drops = block_loot(mut host, state, around, tool, 0.0f32, false)
+        if method == "block-getDrops" {
+            let names: Vec<str> = []
+            for drop in drops.view_of() { names.push(asked_stack(drop, host.books.extras)) }
+            seen.insert("answer", if names.is_empty() { "nothing" } else { std.text.join(names, "+") })
+        } else {
+            add_exhaustion(mut slots[1].conn, 0.005f32)
+            for drop in drops.view_of() { pop_out(mut host, pos, drop) }
+            after_break(mut host, pos, state, tool, true)
+            left_behind(mut host, pos, state, tool)
+        }
+    }
+    send_world_notes(mut slots, mut host)
+    let now = asked_wearing(slots[1].conn, mut host.books)
+    asked_difference(before, now, mut seen)
+    let heard = heard_at_block(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
+    let born = asked_born_at_block(host)
+    if !born.is_empty() { seen.insert("came", born.clone()) }
+    let diff = std.bytes.Bytes.with_capacity(256u64)
+    a.changes(mut host, mut diff, false)
+    if diff.len() != 0u64 {
+        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+    true
+}
