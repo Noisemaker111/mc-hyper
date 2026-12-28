@@ -1242,6 +1242,15 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     }
 }
 
+/// A container changed by a command is shown with everything else its tick changed, not as the command runs.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.tick
+priv fn step_owed_windows(mut slots: Vec<SessionSlot>, host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && std.mem.replace(mut slots[i].conn.window_owed, false) { sync_inventory(mut slots[i].conn, host) }
+    }
+}
+
 /// Executes one 20 TPS server tick: advances world time/daylight cycle, steps item drops,
 /// steps `@derive(std.SoA)` mobs with zero-alloc AI + AVX2 SIMD AOI broadcast, runs player
 /// SIMD `trackXZ` movement sync, emits periodic `SetTime` / `PlayKeepAlive`, and records MSPT/TPS.
@@ -1283,6 +1292,7 @@ pub fn step_server_tick(
     step_advancements(mut slots, mut host)
     step_xp(mut slots)
     step_player_looks(mut slots, host.books, host.begun_in)
+    step_owed_windows(mut slots, host)
     step_item_drops(mut slots, mut host)
     step_orbs(mut slots, mut host)
     step_level_rings(mut slots)
