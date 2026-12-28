@@ -168,17 +168,17 @@ final class AskLevel {
         rule("doEntityDrops doMobLoot", "a minecart breaks", () -> thing = AskMobs.make(EntityType.MINECART, 5, 2, 0), () -> thing.hurt(level.damageSources().playerAttack(hero), 100));
         rule("projectilesCanBreakBlocks", "an arrow hits a chorus flower", () -> { set(2, 0, 0, b(Blocks.CHORUS_FLOWER)); thing = AskMobs.make(EntityType.ARROW, 5, 1, 0); }, () -> { level.getBlockState(AT.offset(2, 0, 0)).onProjectileHit(level, level.getBlockState(AT.offset(2, 0, 0)), new net.minecraft.world.phys.BlockHitResult(Vec3.atCenterOf(AT.offset(2, 0, 0)), Direction.WEST, AT.offset(2, 0, 0), false), (Projectile) thing); return null; });
         rule("doTileDrops", "a stone is broken", NONE, () -> level.destroyBlock(AT.offset(1, -1, 0), true, hero));
-        rule("commandBlockOutput", "a command block runs", () -> set(1, 0, 0, b(Blocks.COMMAND_BLOCK)), () -> { var c = ((net.minecraft.world.level.block.entity.CommandBlockEntity) level.getBlockEntity(AT.east())).getCommandBlock(); c.setCommand("time set 5"); return c.performCommand(level) + "," + c.getSuccessCount(); });
+        rule("commandBlockOutput", "a command block runs before an operator", () -> { set(1, 0, 0, b(Blocks.COMMAND_BLOCK)); Vanilla.server.getPlayerList().op(hero.getGameProfile()); }, () -> { try { var c = ((net.minecraft.world.level.block.entity.CommandBlockEntity) level.getBlockEntity(AT.east())).getCommandBlock(); c.setCommand("time set 5"); return c.performCommand(level) + "," + c.getSuccessCount(); } finally { Vanilla.server.getPlayerList().deop(hero.getGameProfile()); } });
         rule("naturalRegeneration", "eighty hungry ticks, well fed", () -> hero.setHealth(10), () -> { for (int n = 0; n < 80; n++) hero.getFoodData().tick(hero); return null; });
         rule("doDaylightCycle", "the time goes on", NONE, () -> call(ServerLevel.class, level, "tickTime"));
         rule("randomTickSpeed", "a chunk of ripening wheat ticks", () -> { for (int x = -4; x < 5; x++) for (int z = -4; z < 5; z++) { set(x, -1, z, b(Blocks.FARMLAND).setValue(FarmBlock.MOISTURE, 7)); set(x, 0, z, b(Blocks.WHEAT)); } }, () -> { level.tickChunk(level.getChunkAt(AT), level.getGameRules().getInt(GameRules.RULE_RANDOMTICKING)); return null; });
         rule("sendCommandFeedback logAdminCommands", "a command is run", NONE, () -> { command("time set 5"); return null; });
         rule("spectatorsGenerateChunks", "a spectator is passed over", () -> hero.setGameMode(GameType.SPECTATOR), () -> call(ChunkMap.class, level.getChunkSource().chunkMap, "skipPlayer", hero));
         rule("spawnRadius", "a newcomer's place is found", NONE, () -> hero.adjustSpawnLocation(level, new BlockPos(16, 200, 16)));
-        rule("maxEntityCramming", "thirty in one place push", () -> { for (int n = 0; n < 30; n++) { AskMobs.called = new UUID(8, n); make(EntityType.CHICKEN, 0, 0); } AskMobs.called = null; make(EntityType.PIG, 0, 0); }, () -> { call(LivingEntity.class, mob, "pushEntities"); return Watch.number(mob.getHealth()); });
+        rule("maxEntityCramming", "thirty in one place push", () -> { for (int n = 0; n < 30; n++) { AskMobs.called = new UUID(8, n); make(EntityType.CHICKEN, 0, 0); } AskMobs.called = null; make(EntityType.PIG, 0, 0); }, () -> { mob.getRandom().setSeed(level.random.nextLong()); call(LivingEntity.class, mob, "pushEntities"); return Watch.number(mob.getHealth()); });
         rule("doWeatherCycle", "the weather goes on", () -> data.setRainTime(1), () -> call(ServerLevel.class, level, "advanceWeatherCycle"));
         rule("doLimitedCrafting", "an unknown recipe is laid out", NONE, () -> new net.minecraft.world.inventory.ResultContainer().setRecipeUsed(level, hero, Vanilla.server.getRecipeManager().byKey(net.minecraft.resources.ResourceLocation.parse("bread")).orElseThrow()));
-        rule("maxCommandChainLength", "a hundred commands in a row", NONE, () -> { AskCommands.functions().put(net.minecraft.resources.ResourceLocation.parse("asked:long"), net.minecraft.commands.functions.CommandFunction.fromLines(net.minecraft.resources.ResourceLocation.parse("asked:long"), Vanilla.server.getCommands().getDispatcher(), hero.createCommandSourceStack(), Collections.nCopies(100, "time add 1"))); command("function asked:long"); return null; });
+        rule("maxCommandChainLength", "a hundred commands in a row", NONE, () -> { AskCommands.functions().put(net.minecraft.resources.ResourceLocation.parse("asked:long"), net.minecraft.commands.functions.CommandFunction.fromLines(net.minecraft.resources.ResourceLocation.parse("asked:long"), Vanilla.server.getCommands().getDispatcher(), hero.createCommandSourceStack().withPermission(4), Collections.nCopies(100, "time add 1"))); command("function asked:long"); return null; });
         rule("maxCommandForkCount", "nine at once", () -> { for (int n = 0; n < 2; n++) { AskMobs.called = new UUID(8, n); make(EntityType.CHICKEN, n, 2); } AskMobs.called = null; }, () -> { command("execute as @e as @e run time add 1"); return null; });
         rule("commandModificationBlockLimit", "a fill of twenty-seven", NONE, () -> { command("fill ~-1 ~2 ~-1 ~1 ~4 ~1 stone"); return null; });
         rule("announceAdvancements", "something is achieved", NONE, () -> { var a = Vanilla.server.getAdvancements().get(net.minecraft.resources.ResourceLocation.parse("story/mine_stone")); try { return hero.getAdvancements().award(a, "get_stone"); } finally { hero.getAdvancements().revoke(a, "get_stone"); } });
@@ -188,7 +188,7 @@ final class AskLevel {
         rule("drowningDamage fallDamage fireDamage freezeDamage", "who is proof against drowning, falling, fire, frost", NONE, () -> Stream.of(level.damageSources().drown(), level.damageSources().fall(), level.damageSources().onFire(), level.damageSources().freeze()).map(s -> "" + hero.isInvulnerableTo(s)).collect(Collectors.joining(",")));
         rule("doWardenSpawning", "a fourth warning", () -> { set(2, 0, 0, b(Blocks.SCULK_SHRIEKER).setValue(SculkShriekerBlock.CAN_SUMMON, true)); Vanilla.set(net.minecraft.world.level.block.entity.SculkShriekerBlockEntity.class, level.getBlockEntity(AT.offset(2, 0, 0)), "warningLevel", 4); }, () -> { ((net.minecraft.world.level.block.entity.SculkShriekerBlockEntity) level.getBlockEntity(AT.offset(2, 0, 0))).tryRespond(level); return null; });
         rule("forgiveDeadPlayers", "whom a piglin hates dies", () -> { make(EntityType.ZOMBIFIED_PIGLIN, 2, 0); var m = (NeutralMob) mob; m.setPersistentAngerTarget(hero.getUUID()); m.setRemainingPersistentAngerTime(200); }, () -> { ((NeutralMob) mob).playerDied(hero); return ((NeutralMob) mob).getRemainingPersistentAngerTime(); });
-        rule("universalAnger", "an angry piglin meets a stranger", () -> { make(EntityType.ZOMBIFIED_PIGLIN, 2, 0); ((NeutralMob) mob).setPersistentAngerTarget(new UUID(3, 3)); ((NeutralMob) mob).setRemainingPersistentAngerTime(200); }, () -> ((NeutralMob) mob).isAngryAt(hero));
+        rule("universalAnger", "an angry piglin meets a stranger", () -> { make(EntityType.ZOMBIFIED_PIGLIN, 2, 0); ((NeutralMob) mob).setPersistentAngerTarget(null); ((NeutralMob) mob).setRemainingPersistentAngerTime(200); }, () -> ((NeutralMob) mob).isAngryAt(hero));
         rule("playersSleepingPercentage", "how many of 1 to 10 must sleep", NONE, () -> IntStream.rangeClosed(1, 10).mapToObj(n -> { var s = new SleepStatus(); Vanilla.set(SleepStatus.class, s, "activePlayers", n); return "" + s.sleepersNeeded(level.getGameRules().getInt(GameRules.RULE_PLAYERS_SLEEPING_PERCENTAGE)); }).collect(Collectors.joining(",")));
         for (var by : List.of(Level.ExplosionInteraction.BLOCK, Level.ExplosionInteraction.MOB, Level.ExplosionInteraction.TNT)) rule("blockExplosionDropDecay mobExplosionDropDecay tntExplosionDropDecay", "a blast by " + by.getSerializedName(), () -> { hero.setPos(AT.getX() + 12, AT.getY(), AT.getZ()); for (int x = 0; x < 3; x++) for (int z = 0; z < 3; z++) set(x, 0, z, b(Blocks.DIRT)); }, () -> { level.explode(null, AT.getX() + 1.5, AT.getY() + 1.5, AT.getZ() + 1.5, 3, by); return null; });
         rule("snowAccumulationHeight", "it snows on snow", () -> { land("snowy_plains"); set(2, 0, 0, b(Blocks.SNOW)); data.setRaining(true); level.setRainLevel(1); }, () -> { for (int n = 0; n < 12; n++) level.tickPrecipitation(AT.offset(2, 0, 0)); return null; });
@@ -211,12 +211,13 @@ final class AskLevel {
             String usual = new GameRules().getRule((GameRules.Key) key).serialize(); boolean yes = usual.equals("true") || usual.equals("false");
             var now = level.getGameRules().getRule((GameRules.Key) key); String was = now.serialize();
             // As the command sets it: what comes of each word, and what everybody is sent.
-            String said = Watch.thrice(name, () -> { try { return once(1, NONE, () -> { var out = new ArrayList<String>(); for (String v : yes ? List.of("true", "false", "7") : List.of("0", "7", "-1", "33", "x")) { command("gamerule " + name + " " + v); out.add(v + ":" + ((GameRules.Value<?>) level.getGameRules().getRule((GameRules.Key) key)).serialize()); } return key.getCategory() + "," + usual + "," + String.join(",", out); }); } finally { put(key, was); } });
+            String said = Watch.thrice(name, () -> { try { return once(1, NONE, () -> { var out = new ArrayList<String>(); for (String v : yes ? List.of("true", "false", "7") : List.of("0", "7", "-1", "33", "x")) { command("gamerule " + name + " " + v); out.add(v + ":" + ((GameRules.Value<?>) level.getGameRules().getRule((GameRules.Key) key)).serialize()); } return usual + "," + String.join(",", out); }); } finally { put(key, was); } });
             if (said != null) Scene.question("game-rule/" + name, "asked=what", said);
             for (Act a : RULES.getOrDefault(name, List.of())) {
                 List<String> values = yes ? List.of("true", "false") : switch (name) { case "maxCommandChainLength" -> List.of("65536", "20", "0"); case "maxCommandForkCount" -> List.of("65536", "4"); case "commandModificationBlockLimit" -> List.of("32768", "27", "26"); case "playersSleepingPercentage" -> List.of("100", "50", "0", "1", "150"); case "maxEntityCramming" -> List.of("24", "0", "31", "5"); case "snowAccumulationHeight" -> List.of("1", "0", "4", "8"); case "randomTickSpeed" -> List.of("3", "0", "100"); default -> List.of(usual, "0", "5"); };
                 try {
-                    long seed = -1;
+                    // A seed for which the value tells; else one for which something comes of it.
+                    long seed = tells(name.equals("doMobSpawning") ? 6000 : 200, key, values, a);
                     for (String v : values) if (seed < 0) { put(key, v); seed = stirs(name.equals("doMobSpawning") ? 3000 : 60, a.first, a.act); }
                     if (seed < 0) { System.out.println("nothing came of " + name + ": " + a.what); continue; }
                     long s = seed; var all = new HashSet<String>();
@@ -227,6 +228,14 @@ final class AskLevel {
             }
             if (!RULES.containsKey(name)) System.out.println("no act for " + name);
         }
+    }
+    static long tells(int tries, GameRules.Key<?> key, List<String> values, Act a) throws Exception {
+        for (int n = 0; n < tries; n++) {
+            var said = new HashSet<Map<String, String>>();
+            for (String v : values) { put(key, v); said.add(once(Scene.seed(n), a.first, a.act)); }
+            if (said.size() > 1) return Scene.seed(n);
+        }
+        return -1;
     }
     static void put(GameRules.Key<?> k, String v) { call(k, v); }
     private static void call(GameRules.Key<?> k, String v) { var r = level.getGameRules().getRule((GameRules.Key) k); if (r instanceof GameRules.BooleanValue b) b.set(v.equals("true"), null); else ((GameRules.IntegerValue) r).set(Integer.parseInt(v), null); }

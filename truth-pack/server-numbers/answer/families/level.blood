@@ -1,0 +1,402 @@
+/// What the world does by itself and what each game rule changes in it, as AskLevel asks it.
+namespace mc_proto
+
+priv fn scene_at(x: i32, y: i32, z: i32) -> mc_world.BlockPos { mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y + y, z: ASKED_Z + z } }
+priv fn level_set(mut host: WorldHost, x: i32, y: i32, z: i32, state: u32) { let _ = try host.set_block(scene_at(x, y, z), state) }
+priv fn level_place(p: mc_world.BlockPos) -> str { "${p.x - ASKED_X},${p.y - ASKED_Y},${p.z - ASKED_Z}" }
+priv fn level_whole(said: str) -> i64 { std.num.parse_i64(said) catch { _ => 0i64 } }
+
+priv fn level_rule(rules: GameRules, name: str) -> Option<u64> { for i in 0u64..rules.names.len() { if rules.names[i] == name { break .Some(i) } } else { .None } }
+
+/// The biome of every chunk round the scene.
+priv fn level_land(mut host: WorldHost, name: str) {
+    let id: u16 = 0u16
+    let names = mc_world.BIOME_IDS_1211.split(" ")
+    for i in 0u64..names.len() { if names[i] == name { id = i.to_u16() } }
+    let .Some(bucket) = host.regions.share_bucket(scene_at(0, 0, 0).region_pos()) else { return }
+    Shared.with_mutex(bucket.handle) { mut r =>
+        for c in 0u64..r.chunks.len() { for s in 0u64..r.chunks[c].sections.len() {
+            r.chunks[c].sections[s].biome_id = id
+            r.chunks[c].sections[s].biome_cells = []
+        } }
+    }
+    bucket.release()
+}
+
+priv fn level_sky(host: WorldHost) -> Map<str, str> {
+    let world = asked_command_world(host)
+    let was: str = world.lookup("world.weather") ?? ""
+    world.insert("world.weather", "$was,wet:${asked_number(host.rain_level.to_f64())},${asked_number((host.thunder_level * host.rain_level).to_f64())}")
+    world.insert("world.dim", "${sky_dimmed(host)}")
+    world
+}
+
+/// Which of the two weathers a word such as `rain:1,thunder:0` turns on.
+priv fn level_wet(mut host: WorldHost, rain: bool, thunder: bool) {
+    host.rain_level = if rain { 1.0f32 } else { 0.0f32 }
+    host.thunder_level = if thunder { 1.0f32 } else { 0.0f32 }
+}
+
+/// The part of `a:1,b:2` after `name`.
+priv fn level_part(what: str, name: str) -> str {
+    for part in what.split(",") { if part.starts_with("$name:") { return part[name.len() + 1u64..part.len()].clone() } }
+    ""
+}
+
+/// Those who sleep in a row of beds, and those beside them who do not.
+priv fn level_people(mut host: WorldHost, mut slots: Vec<SessionSlot>, asleep: i32, awake: i32) {
+    let base = asked_slot_like(slots[1])
+    if asleep + awake == 0 { return }
+    while slots.len() > 1u64 { let _ = try slots.pop() }
+    for n in 0i32..asleep + awake {
+        slots.push(asked_slot_like(base))
+        let i: u64 = slots.len() - 1u64
+        slots[i].conn.entity_id = 1001 + n
+        slots[i].conn.x = ASKED_X.to_f64() + 0.5 + n.to_f64()
+        slots[i].conn.z = ASKED_Z.to_f64() + 1.5
+        if n >= asleep { continue }
+        let bed = scene_at(n - 1, 0, 3)
+        level_set(mut host, n - 1, 0, 3, block_named("red_bed"))
+        set_bed_occupied(mut slots, mut host, DIM_OVERWORLD, bed, true)
+        slots[i].conn.sleeping = true
+        slots[i].conn.sleep_pos = bed
+        slots[i].conn.sleep_ticks = 100
+    }
+}
+
+priv fn asked_slot_like(s: SessionSlot) -> SessionSlot {
+    let out = empty_session_slot()
+    out.active = true
+    out.conn.phase = ConnPhase.Play
+    out.conn.game_mode = 0
+    out.conn.username = "hero"
+    out.conn.y = s.conn.y
+    out
+}
+
+/// A field of ripening wheat.
+priv fn level_field(mut host: WorldHost) {
+    for x in -4i32..5i32 { for z in -4i32..5i32 {
+        level_set(mut host, x, -1, z, shape_with(block_named("farmland"), "moisture", "7"))
+        level_set(mut host, x, 0, z, block_named("wheat"))
+    } }
+}
+
+priv fn level_mob(mut host: WorldHost, name: str, x: f64, z: f64) -> u64 {
+    let id: i32 = asked_helper(mut host, name, x, z)
+    let .Some(mi) = host.mobs.find_index_by_id(id) else { return 0u64 }
+    mi
+}
+
+/// Lays out one of the level's own acts, or, once `ready`, does it. None when this server has nothing that does it.
+priv fn level_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str, ready: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let kinds = what.split(",")
+    let first: str = kinds[0].clone()
+    let second: str = kinds.get_cloned(1u64) ?? ""
+    match name {
+        "advanceWeatherCycle" => {
+            if ready { let _ = step_weather_cycle(mut slots, mut host); return .Some("") }
+            host.random_ticks.clear_weather_ticks = level_whole(level_part(what, "clear")).to_i32()
+            host.random_ticks.rain_ticks = level_whole(level_part(what, "rain")).to_i32()
+            host.random_ticks.thunder_ticks = level_whole(level_part(what, "thunder")).to_i32()
+            host.weather_rain = kinds[2u64] == "1"
+            host.weather_thunder = kinds[4u64] == "1"
+        },
+        "tickTime" => {
+            if ready { host.advance_day_time(); return .Some("") }
+            host.set_day_time(level_whole(level_part(what, "from")))
+        },
+        "updateSkyBrightness" => {
+            // The sky is counted when asked for, so what it was before is what a dry noon gives.
+            if ready { host.set_day_time(level_whole(level_part(what, "at"))); level_wet(mut host, level_part(what, "rain") == "1", level_part(what, "thunder") == "1"); return .Some("${sky_dimmed(host)}") }
+        },
+        "announceSleepStatus" | "wakeUpAllPlayers" => {
+            if !ready { level_people(mut host, mut slots, level_whole(level_part(what, "asleep")).to_i32(), level_whole(level_part(what, "awake")).to_i32()); return .Some("") }
+            if name == "announceSleepStatus" { announce_sleep_status(mut slots, host.rules); return .Some("") }
+            for i in 1u64..slots.len() { wake_player(mut slots, i, mut host) }
+            let still: i32 = 0
+            for i in 1u64..slots.len() { if slots[i].conn.sleeping { still += 1 } }
+            return .Some("$still")
+        },
+        "findLightningTargetAround" => {
+            if ready { return .Some(level_place(lightning_target(slots, mut host, ASKED_X + 3, ASKED_Z + 3))) }
+            if what == "rod" { level_set(mut host, -4, 0, 4, block_named("lightning_rod")) }
+            if what == "cow" { let _ = level_mob(mut host, "cow", 4.0, 3.0) }
+        },
+        "runBlockEvents" => {
+            if ready { run_block_events(mut host); return .Some("") }
+            let block: str = if what == "piston" { "piston" } else { "note_block" }
+            let state: u32 = if what == "piston" { shape_with(block_named("piston"), "facing", "east") } else { block_named("note_block") }
+            level_set(mut host, 1, 0, 0, state)
+            if what == "piston" { level_set(mut host, 2, 0, 0, block_named("oak_log")); level_set(mut host, 1, 0, 1, block_named("redstone_block")) }
+            note_block_event(mut host, DIM_OVERWORLD, scene_at(1, 0, 0), 0, if what == "piston" { 5 } else { 0 }, block_named(block))
+            if what == "gone" { level_set(mut host, 1, 0, 0, block_named("stone")) }
+        },
+        "tickBlock" => {
+            if !ready { level_set(mut host, 1, 1, 0, if first == "stone_button" { shape_with(block_named(first), "powered", "true") } else { block_named(first) }); return .Some("") }
+            run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: scene_at(1, 1, 0), kind: TICK_KIND_BLOCK, dim: DIM_OVERWORLD, what: block_named(level_part(what, "asked")) })
+        },
+        "tickFluid" => {
+            let there = what.split(":")
+            if !ready { level_set(mut host, 1, 0, 0, shape_with(block_named(there[1u64]), "level", there[2u64])); return .Some("") }
+            let fluid: u32 = match first { "water" => 1u32, "flowing_water" => 2u32, "lava" => 3u32, _ => 4u32 }
+            run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: scene_at(1, 0, 0), kind: TICK_KIND_FLUID, dim: DIM_OVERWORLD, what: fluid })
+        },
+        "tickPrecipitation" => {
+            if ready { weather_column(mut slots, mut host, ASKED_X + 2, ASKED_Z); return .Some("") }
+            level_land(mut host, first)
+            if second == "water" { level_set(mut host, 2, -1, 0, block_named("water")) } else if second != "stone" { level_set(mut host, 2, 0, 0, block_named(second)) }
+            if kinds.contains("rain") { host.weather_rain = true; level_wet(mut host, true, false) }
+        },
+        "tickChunk" => {
+            if ready { let _ = tick_chunk(mut slots, mut host, DIM_OVERWORLD, scene_at(0, 0, 0).chunk_pos(), level_whole(level_part(what, "speed")).to_u64().to_u32()); return .Some("") }
+            level_field(mut host)
+            if second == "storm" { host.weather_rain = true; host.weather_thunder = true; level_wet(mut host, true, true); level_land(mut host, "snowy_plains") }
+        },
+        _ => return level_sender(mut host, mut slots, name, what, ready),
+    }
+    .Some("")
+}
+
+/// Those who send mobs now and then, their wait just over.
+priv fn level_sender(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str, ready: bool) -> Option<str> needs { std.sys.Fs } {
+    if !ready {
+        slots[1].conn.tallies.counts.insert("minecraft:custom minecraft:time_since_rest", 200000)
+        host.world_age = 168000i64
+        if what == "night" || what == "midnight" { host.set_day_time(18000i64) }
+        if name == "PatrolSpawner" { host.set_day_time(if what == "early" { 1000i64 } else { 145000i64 }) }
+        if what == "village" || what == "midnight" { for n in 0i32..6i32 { level_set(mut host, n * 2 - 6, 0, 5, shape_with(block_named("red_bed"), "part", "head")) } }
+        return .Some("")
+    }
+    match name {
+        "PhantomSpawner" => .Some("${phantoms_come(slots, mut host, true)}"),
+        "PatrolSpawner" => .Some("${patrol_comes(slots, mut host, true)}"),
+        "WanderingTraderSpawner" => {
+            let high: i64 = next_bits(mut host.dice, 32u64).to_u32().cast_signed().to_i64() * 4294967296i64
+            host.visitors.trader_dice = JavaRandom.from_long(high + next_bits(mut host.dice, 32u64).to_u32().cast_signed().to_i64())
+            host.visitors.trader_looks = 1
+            host.visitors.trader_wait = 0
+            host.visitors.trader_chance = 75
+            let came: i32 = trader_comes(slots, mut host)
+            .Some("$came,${host.visitors.trader_kept_wait},${host.visitors.trader_kept_chance}")
+        },
+        "CatSpawner" => .Some("${cat_comes(slots, mut host, true)}"),
+        "VillageSiege" => {
+            let came: i32 = 0
+            for _ in 0i32..6i32 { came += siege_comes(slots, mut host, true) }
+            let state: str = match host.visitors.siege { .CanCome => "SIEGE_CAN_ACTIVATE", .Tonight => "SIEGE_TONIGHT", .Done => "SIEGE_DONE" }
+            .Some("$came,$state")
+        },
+        "tickCustomSpawners" => { step_visitors(mut slots, mut host); .Some("5") },
+        _ => .None,
+    }
+}
+
+/// The same for what a game rule is tried on.
+priv fn level_ruled(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str, what: str, ready: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let cfg = ServerConfig.default()
+    match what {
+        "the_time_goes_on" => { if ready { host.advance_day_time() } },
+        "the_weather_goes_on" => { if ready { let _ = step_weather_cycle(mut slots, mut host) } else { host.random_ticks.rain_ticks = 1 } },
+        "how_many_of_1_to_10_must_sleep" => {
+            if !ready { return .Some("") }
+            let said: Vec<str> = []
+            for n in 1i32..=10i32 { said.push("${sleepers_needed(host.rules, n)}") }
+            return .Some(std.text.join(said, ","))
+        },
+        "how_long_a_portal_takes" | "how_long_a_portal_takes_a_creative_one" => {
+            if !ready { slots[1].conn.game_mode = if what == "how_long_a_portal_takes" { 0 } else { 1 }; return .Some("") }
+            return .Some("${portal_delay(host.rules, slots[1].conn)}")
+        },
+        "a_chunk_of_ripening_wheat_ticks" => {
+            if !ready { level_field(mut host); return .Some("") }
+            let _ = tick_chunk(mut slots, mut host, DIM_OVERWORLD, scene_at(0, 0, 0).chunk_pos(), host.rules.number("randomTickSpeed").to_u32())
+        },
+        "it_snows_on_snow" => {
+            if ready { for _ in 0i32..12i32 { weather_column(mut slots, mut host, ASKED_X + 2, ASKED_Z) }; return .Some("") }
+            level_land(mut host, "snowy_plains")
+            level_set(mut host, 2, 0, 0, block_named("snow"))
+            host.weather_rain = true
+            level_wet(mut host, true, false)
+        },
+        "water_between_two_sources" | "lava_between_two_sources" => {
+            let water: bool = what.starts_with("water")
+            let source: u32 = block_named(if water { "water" } else { "lava" })
+            if !ready {
+                level_set(mut host, 1, 0, 0, source)
+                level_set(mut host, 3, 0, 0, source)
+                level_set(mut host, 2, 0, 0, shape_with(source, "level", "1"))
+                return .Some("")
+            }
+            run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: scene_at(2, 0, 0), kind: TICK_KIND_FLUID, dim: DIM_OVERWORLD, what: if water { 2u32 } else { 4u32 } })
+        },
+        "a_fire_by_wood_ticks" => {
+            if !ready { level_set(mut host, 1, -1, 0, block_named("oak_planks")); level_set(mut host, 1, 0, 0, block_named("fire")); return .Some("") }
+            run_tick(mut slots, mut host, ScheduledBlockTick { trigger_tick: host.world_age, priority: 0i8, seq: 0u64, pos: scene_at(1, 0, 0), kind: TICK_KIND_BLOCK, dim: DIM_OVERWORLD, what: block_named("fire") })
+        },
+        "a_vine_ticks" => {
+            let vine: u32 = shape_with(block_named("vine"), "south", "true")
+            if ready { random_tick(mut host, scene_at(1, 2, 2), vine); return .Some("") }
+            for y in 0i32..4i32 { for x in -1i32..3i32 { level_set(mut host, x, y, 3, block_named("stone")) } }
+            level_set(mut host, 1, 2, 2, vine)
+        },
+        "a_portal_ticks" => {
+            if ready { random_tick(mut host, scene_at(2, 0, 0), block_named("nether_portal")); return .Some("") }
+            level_set(mut host, 2, -1, 0, block_named("obsidian"))
+            level_set(mut host, 2, 0, 0, block_named("nether_portal"))
+        },
+        "a_stone_is_broken" => {
+            if !ready { return .Some("") }
+            break_block(mut host, scene_at(1, -1, 0), block_named("stone"), true)
+            return .Some("true")
+        },
+        "a_command_is_run" | "a_fill_of_twenty-seven" => {
+            if !ready { return .Some("") }
+            let line: str = if what == "a_command_is_run" { "time set 5" } else { "fill ~-1 ~2 ~-1 ~1 ~4 ~1 stone" }
+            let (reply, _) = execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
+            tell_answer(mut slots[1].conn, reply)
+        },
+        "a_blast_by_block" | "a_blast_by_mob" | "a_blast_by_tnt" => {
+            if !ready {
+                slots[1].conn.x = ASKED_X.to_f64() + 12.0
+                slots[1].conn.z = ASKED_Z.to_f64()
+                for x in 0i32..3i32 { for z in 0i32..3i32 { level_set(mut host, x, 0, z, block_named("dirt")) } }
+                return .Some("")
+            }
+            host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x: ASKED_X.to_f64() + 1.5, y: ASKED_Y.to_f64() + 1.5, z: ASKED_Z.to_f64() + 1.5, power: 3.0f32, source: if what == "a_blast_by_mob" { 999999 } else { 0 }, by_block: what == "a_blast_by_block" })
+            step_explosions(mut slots, mut host)
+        },
+        "a_night_for_phantoms" => {
+            if !ready { return level_sender(mut host, mut slots, "PhantomSpawner", "night", false) }
+            let came: i32 = phantoms_come(slots, mut host, true)
+            return .Some(if came == 0 { "" } else { "$came" })
+        },
+        "a_day_for_a_patrol" => {
+            if !ready { host.set_day_time(145000i64); return .Some("") }
+            let _ = patrol_comes(slots, mut host, true)
+            return .Some("${host.visitors.patrol}")
+        },
+        "a_trader_is_due" => {
+            if !ready { return .Some("") }
+            host.visitors.trader_dice = JavaRandom.from_long(3i64)
+            host.visitors.trader_looks = 1
+            host.visitors.trader_wait = 0
+            host.visitors.trader_chance = 25
+            host.visitors.trader_kept_wait = 0
+            host.visitors.trader_kept_chance = 25
+            let _ = trader_comes(slots, mut host)
+            return .Some("${host.visitors.trader_kept_wait},${host.visitors.trader_kept_chance}")
+        },
+        "eighty_hungry_ticks,_well_fed" => {
+            if !ready { slots[1].conn.health = 10.0f32; return .Some("") }
+            slots[1].conn.acts = true
+            for _ in 0i32..80i32 { step_hunger(mut slots, host) }
+        },
+        _ => return .None,
+    }
+    .Some("")
+}
+
+/// A rule as it is to begin with, and what comes of each word given to it.
+priv fn level_words(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let .Some(i) = level_rule(host.rules, name) else { return .None }
+    let usual: str = host.rules.values[i].clone()
+    let said: Vec<str> = [usual.clone()]
+    let words: str = if usual == "true" || usual == "false" { "true false 7" } else { "0 7 -1 33 x" }
+    for v in words.split(" ") {
+        let (reply, _) = execute_admin_command(.Some(1u64), "gamerule $name $v", ServerConfig.default(), mut slots, mut host)
+        tell_answer(mut slots[1].conn, reply)
+        said.push("$v:${host.rules.values[i]}")
+    }
+    .Some(std.text.join(said, ","))
+}
+
+/// The one question on this line, in a world as it is between questions: noon, dry, and somebody in the middle.
+fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let ruled: bool = thing.starts_with("game-rule/")
+    let name: str = if ruled { thing[10u64..thing.len()].clone() } else { thing[11u64..thing.len()].clone() }
+    let seed: i64 = if words.contains("asked=what") { 1i64 } else { level_whole(asked_word(words, "seed")) }
+    let what: str = asked_word(words, "do")
+    a.asked_floor(mut host, if thing.contains("Spawner") || thing.contains("Siege") || what.starts_with("a_day_for") || what.starts_with("a_trader") || what.starts_with("a_night") { "far" } else { "near" })
+    host.block_entities = BlockEntityStore.new()
+    asked_scene(mut host, mut slots, seed)
+    slots[0].active = false
+    slots[1].conn.entity_id = 1001
+    slots[1].conn.username = "hero"
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5
+    for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+    host.local_only = true
+    host.world_read_only = true
+    host.rules = GameRules.new()
+    host.rules.difficulty = DIFFICULTY_NORMAL
+    host.set_day_time(6000i64)
+    host.world_age = 1000i64
+    host.tick_rate = TickRate.new()
+    host.weather_rain = false
+    host.weather_thunder = false
+    level_wet(mut host, false, false)
+    host.random_ticks.clear_weather_ticks = 0
+    host.random_ticks.rain_ticks = 0
+    host.random_ticks.thunder_ticks = 0
+    host.storm = Storm.new()
+    host.visitors = Visitors { trader_dice: JavaRandom.from_long(seed) }
+    let value: str = asked_word(words, "value")
+    if !value.is_empty() && level_rule(host.rules, name) is .Some(i) { host.rules.values[i] = value.clone() }
+    let laid: Option<str> = if words.contains("asked=what") { .Some("") } else if ruled { level_ruled(mut host, mut slots, name, what, false) } else { level_act(mut host, mut slots, name, what, false) }
+    if laid.is_none() { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
+    slots[1].conn.personal = JavaRandom.from_long(seed)
+    host.dice = JavaRandom.from_long(seed)
+    host.chance = JavaRandom.from_long(seed)
+    host.random_ticks.rng_state = seed.to_u64() & 0xFFFF_FFFFu64
+    for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+    let world = level_sky(host)
+    let before = asked_wearing(slots[1].conn, mut host.books)
+    let known: Set<i32> = Set.new()
+    for i in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[i]) }
+    let answer: Option<str> = if words.contains("asked=what") { level_words(mut host, mut slots, name) } else if ruled { level_ruled(mut host, mut slots, name, what, true) } else { level_act(mut host, mut slots, name, what, true) }
+    let .Some(told) = answer else { level_land(mut host, "plains"); a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
+    let seen: Map<str, str> = Map.new<str, str>()
+    if !told.is_empty() { seen.insert("answer", told.clone()) }
+    asked_difference(world, level_sky(host), mut seen)
+    let born = command_born(host, known)
+    if !born.is_empty() { seen.insert("came", born.clone()) }
+    slots[0].active = true
+    send_world_notes(mut slots, mut host)
+    let sent = std.bytes.Bytes.new()
+    for i in 1u64..slots.len() { sent.push_bytes(slots[i].conn.tx.view_of()) }
+    let heard = asked_messages(sent.view_of(), mut seen)
+    let sounds = heard_at_block(slots[0].conn.tx.view_of())
+    if !heard.is_empty() && !sounds.is_empty() { heard = "$sounds+$heard" } else if heard.is_empty() { heard = sounds.clone() }
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() > 0u64 { seen.insert("blocks", (std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }).replace(" ", "+")) }
+    level_land(mut host, "plains")
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+}
+
+/// The floor these are asked on, and for who comes from afar the flat land under it.
+fn Asking.asked_floor(mut a: Asking, mut host: WorldHost, place: str) {
+    if a.place == "level $place" { return }
+    a.place = "level $place"
+    for p in a.laid.keys_view() { let _ = try host.set_block(p, mc_world.AIR_STATE) }
+    a.laid = Map.new<mc_world.BlockPos, u32>()
+    for x in -6i32..=6i32 { for z in -6i32..=6i32 { for y in -2i32..=-1i32 { a.laid.insert(scene_at(x, y, z), block_named("stone")) } } }
+    if place == "far" { for x in -80i32..128i32 { for z in -80i32..128i32 { a.laid.insert(mc_world.BlockPos { x, y: -61, z }, block_named("grass_block")) } } }
+    for p in a.laid.keys_view() { let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE) }
+    asked_quiet(mut host)
+}
+
+fn Asking.route_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("game-rule/") && !thing.starts_with("level-tick/") { return false }
+    host.template_jar = jar.clone()
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    a.answer_level(mut host, mut slots, mut out, thing)
+    true
+}

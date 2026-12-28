@@ -49,8 +49,6 @@ priv fn some_player(slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<u64>
     .Some(all[java_next_int(mut host.dice, all.len().to_u32().to_i32()).to_u32().to_u64()])
 }
 
-priv fn feet_of(conn: ConnState) -> mc_world.BlockPos { mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y), z: floor_f64_i32(conn.z) } }
-
 /// One tick of all five, in the game's order.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickCustomSpawners
@@ -73,7 +71,7 @@ fn phantoms_come(slots: Vec<SessionSlot>, mut host: WorldHost, monsters: bool) -
     let came: i32 = 0
     for i in overworld_players(slots).view_of() {
         if slots[i].conn.game_mode == 3 { continue }
-        let at = feet_of(slots[i].conn)
+        let at = stood_on(slots[i].conn)
         if at.y < SEA_LEVEL || !sees_sky(host, at) { continue }
         if difficulty_here(host) <= next_float(mut host.dice) * 3.0f32 { continue }
         let awake: i32 = std.num.max(slots[i].conn.tallies.counts.lookup("minecraft:custom minecraft:time_since_rest") ?? 0, 1)
@@ -103,8 +101,8 @@ fn patrol_comes(slots: Vec<SessionSlot>, mut host: WorldHost, monsters: bool) ->
     let all = overworld_players(slots)
     if all.is_empty() { return 0 }
     let who: u64 = all[java_next_int(mut host.dice, all.len().to_u32().to_i32()).to_u32().to_u64()]
-    if slots[who].conn.game_mode == 3 || near_village(host, feet_of(slots[who].conn), 2) { return 0 }
-    let at = beside_somebody(mut host, feet_of(slots[who].conn), 24)
+    if slots[who].conn.game_mode == 3 || near_village(host, stood_on(slots[who].conn), 2) { return 0 }
+    let at = beside_somebody(mut host, stood_on(slots[who].conn), 24)
     if !ground_is_there(host, at) || biome_at(host, at) == "minecraft:mushroom_fields" { return 0 }
     let came: i32 = 0
     for n in 0i32..std.f32.ceil(difficulty_here(host)).to_i32() + 1 {
@@ -168,7 +166,7 @@ priv fn trader_arrives(slots: Vec<SessionSlot>, mut host: WorldHost) -> bool {
     let .Some(who) = some_player(slots, mut host) else { return true }
     if java_next_int(mut host.visitors.trader_dice, 10) != 0 { return false }
     // The bell of a village would draw it, were bells remembered.
-    let by = feet_of(slots[who].conn)
+    let by = stood_on(slots[who].conn)
     let .Some(at) = place_about(mut host, by, 48) else { return false }
     for dx in 0i32..=1i32 { for dy in 0i32..=2i32 { for dz in 0i32..=1i32 { if !vanilla_passable(get_block_or_air(host, off(at, dx, dy, dz))) { return false } } } }
     if biome_at(host, at) == "minecraft:the_void" { return false }
@@ -212,7 +210,7 @@ fn cat_comes(slots: Vec<SessionSlot>, mut host: WorldHost, animals: bool) -> i32
     if host.visitors.cats > 0 { return 0 }
     host.visitors.cats = 1200
     let .Some(who) = some_player(slots, mut host) else { return 0 }
-    let at = beside_somebody(mut host, feet_of(slots[who].conn), 8)
+    let at = beside_somebody(mut host, stood_on(slots[who].conn), 8)
     if !ground_is_there(host, at) || !ground_takes(host, at) || !near_village(host, at, 2) { return 0 }
     let beds: i32 = 0
     for bed in claims(host, "minecraft:home").view_of() { if far_squared(bed, at) <= 2304i64 { beds += 1 } }
@@ -270,7 +268,7 @@ fn siege_comes(slots: Vec<SessionSlot>, mut host: WorldHost, monsters: bool) -> 
 priv fn siege_sets_up(slots: Vec<SessionSlot>, mut host: WorldHost) -> bool needs { std.sys.Fs } {
     for i in overworld_players(slots).view_of() {
         if slots[i].conn.game_mode == 3 { continue }
-        let at = feet_of(slots[i].conn)
+        let at = stood_on(slots[i].conn)
         if !near_village(host, at, 1) || biome_at(host, at) == "minecraft:mushroom_fields" { continue }
         for _ in 0i32..10i32 {
             let way: f64 = (next_float(mut host.dice) * 6.2831855f32).to_f64()
@@ -296,6 +294,11 @@ priv fn siege_place(mut host: WorldHost, round: mc_world.BlockPos) -> Option<mc_
     }
     .None
 }
+
+/// The block a player's feet are in.
+///
+/// @derived net/minecraft/world/entity/Entity.blockPosition
+priv fn stood_on(conn: ConnState) -> mc_world.BlockPos { mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y), z: floor_f64_i32(conn.z) } }
 
 /// Whether a monster of the overworld comes at `at` for the dark there; two dice are rolled for it.
 ///
