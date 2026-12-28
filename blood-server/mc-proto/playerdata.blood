@@ -260,6 +260,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
     if mc_world.compound_int_or(data, "DataVersion", 0) != DROP_IN_DATA_VERSION { books.held_back = "players' things" }
     conn.bukkit_values = bukkit_values_of(data)
     conn.command_tags = read_command_tags(data)
+    conn.warnings = WardenWarnings.read(data)
     for t in inventory_list(data).view_of() {
         let .Some(slot) = inventory_slot(t, PLAYERDATA_SLOTS) else { continue }
         let .Compound { compound: c } = t else { continue }
@@ -548,6 +549,7 @@ priv fn armor_entry(tag: anvil.NbtTag) -> Option<u64> {
 /// @derived net/minecraft/world/entity/player/Player.addAdditionalSaveData
 pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: BookStore) -> anvil.NbtCompound {
     write_command_tags(mut data, conn.command_tags.view_of())
+    data.set("warden_spawn_tracker", conn.warnings.saved())
     let items = merge_inventory(conn, inventory_list(data).view_of(), mut books)
     if !conn.bukkit_values.is_empty() { set_bukkit_values(mut data, conn.bukkit_values.view_of()) }
 
@@ -688,11 +690,11 @@ priv fn abilities_tag(data: anvil.NbtCompound, conn: ConnState) -> anvil.NbtTag 
     let flew: bool = data.find_index("abilities") is .Some(at) && data.entries[at].tag is .Compound { compound: was } && pd_int(was, "flying") == .Some(1i64)
     let may: Abilities = conn.abilities()
     let c = anvil.NbtCompound.with_capacity(7u64)
-    c.push("flying", byte_flag(may.flying || conn.game_mode == 1 && flew))
-    c.push("instabuild", byte_flag(may.instant))
     c.push("invulnerable", byte_flag(may.invulnerable))
-    c.push("mayBuild", byte_flag(conn.game_mode < 2))
+    c.push("flying", byte_flag(may.flying || conn.game_mode == 1 && flew))
     c.push("mayfly", byte_flag(may.may_fly))
+    c.push("instabuild", byte_flag(may.instant))
+    c.push("mayBuild", byte_flag(conn.game_mode < 2))
     c.push("flySpeed", anvil.NbtTag.Float { v: may.fly_speed })
     c.push("walkSpeed", anvil.NbtTag.Float { v: may.walk_speed })
     anvil.NbtTag.Compound { compound: move c }
