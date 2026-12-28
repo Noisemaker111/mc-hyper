@@ -7,6 +7,7 @@ on:
   workflow_dispatch: # the queue starts it after a merge: its merges start no push run, and a workflow_run may save no cache
 permissions:
   contents: read
+  actions: write # to delete old builds
 concurrency:
   group: warm
   cancel-in-progress: false # one cut off keeps nothing: 13 of a day's were, and the next made it all again
@@ -59,6 +60,11 @@ jobs:
             ~/.mmt
           key: score-files-${{ hashFiles('truth-pack/server/**') }}
           restore-keys: score-files-
+      - name: Make room
+        # A build is 1.3 GB and only the newest is restored. GitHub keeps 10 GB, and past that every branch fetched its games and libraries again.
+        run: gh cache list --key score-build-v2- --sort created_at --json id --jq '.[1:][].id' | xargs -rn1 gh cache delete
+        env:
+          GH_TOKEN: ${{ github.token }}
       - id: kept
         uses: actions/cache@v4
         with:
