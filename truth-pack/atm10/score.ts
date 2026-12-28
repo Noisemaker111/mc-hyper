@@ -8,8 +8,8 @@ import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { CACHE } from "../../door-two/pack.ts";
 import { jdk, ROOT } from "../../tools/lib/fetch.ts";
-import { ask, families, recordedList, RECORDED, Stopped } from "./questions.ts";
-import { folder, start } from "./server.ts";
+import { families, recordedList, RECORDED } from "./questions.ts";
+import { asker, folder, start } from "./server.ts";
 import { judge } from "./judge.ts";
 
 const argv = process.argv.slice(2), out = argv.indexOf("--out") < 0 ? undefined : argv[argv.indexOf("--out") + 1]!;
@@ -24,27 +24,19 @@ const stock = new Map(gunzipSync(readFileSync(join(RECORDED, "said.tsv.gz"))).to
   const [thing, answers] = l.split("\t");
   return [thing!, JSON.parse(answers!) as (string | null)[]];
 }));
-const ours = new Map<string, string[]>(), RUNS = 4;
-// A thing that takes the server down is wrong, and the rest are asked of a fresh one, a few times over.
-const skip = new Set<string>(), stops: string[] = [];
-for (let run = 1; run <= RUNS; run++) {
-  const { dir, ports } = await folder("score"), log = join(work, `server${run}.log`);
-  const running = await start([server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")], dir, ports.rcon, log, 120, { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) });
-  let done = false;
-  try {
-    await ask(running.rcon, all, 0, (thing, answers) => (ours.set(thing, answers), skip.add(thing)), (l) => console.log(l), skip);
-    done = true;
-  } catch (e) {
-    if (!(e instanceof Stopped)) throw e;
-    const why = `${e.thing}: ${e.message}${running.ended() ? ` (${running.ended()})` : ""}`;
-    stops.push(why);
-    console.log(`THE SERVER STOPPED ANSWERING after ${ours.size} things, at ${why}`);
-    if (e.thing) skip.add(e.thing);
-  } finally {
-    await running.stop();
-  }
-  if (done) break;
+const ours = new Map<string, string[]>();
+// A thing that takes the server down is wrong, and the rest are asked of a fresh one.
+let runs = 0;
+const asking = asker(async () => {
+  const { dir, ports } = await folder("score"), log = join(work, `server${++runs}.log`);
+  return start([server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")], dir, ports.rcon, log, 120, { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) });
+}, Date.now() + 250 * 60_000);
+try {
+  await asking.ask(all, 0, ours, (l) => console.log(l));
+} finally {
+  await asking.stop();
 }
+const stops = asking.stops;
 if (!ours.size) throw new Error(`our server answered nothing: ${stops.join("; ")}`);
 
 const { passed, parts, wrong, asked } = judge(list, stock, ours);

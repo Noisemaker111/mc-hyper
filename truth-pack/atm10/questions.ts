@@ -89,39 +89,42 @@ export function families(list: Thing[]): Family[] {
 }
 
 export class Stopped extends Error {
-  constructor(readonly thing: string | undefined, why: string) { super(why); }
+  constructor(readonly stage: string[], why: string) { super(why); }
 }
 
 const clear = [`fill -2 ${Y - 1} -2 62 ${Y + 2} 62 minecraft:air`, "kill @e[type=!minecraft:player]"];
 
 /**
  * Asks every question and hands each thing's answers to `said` as they come. `shift` moves the stage, so that a second
- * asking stands elsewhere. Things in `skip` are left out. When the server stops answering it throws a `Stopped` that
- * names the thing whose command was under way.
+ * asking stands elsewhere. Things in `skip` are left out, and things in `alone` are asked one at a time, first. When the
+ * server stops answering it throws a `Stopped` that names the things that stood on the stage.
  */
-export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing: string, answers: string[]) => void, log: (line: string) => void, skip: ReadonlySet<string> = new Set()) {
-  let at_: string | undefined;
-  const of = async (thing: string, line: string) => {
-    at_ = thing;
-    try { return await rcon.command(line); } catch (e) { throw new Stopped(at_, (e as Error).message); }
+export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing: string, answers: string[]) => void, log: (line: string) => void, skip: ReadonlySet<string> = new Set(), alone: ReadonlySet<string> = new Set()) {
+  let stage: string[] = [];
+  const of = async (line: string) => {
+    try { return await rcon.command(line); } catch (e) { throw new Stopped(stage, (e as Error).message); }
   };
   for (const line of ["forceload add -16 -16 80 80", "gamerule doMobSpawning false", "gamerule doDaylightCycle false", "gamerule doWeatherCycle false", "gamerule randomTickSpeed 0", "gamerule sendCommandFeedback true"]) await rcon.command(line);
   for (const family of all) {
     const from = performance.now();
     let n = 0;
     const questions = family.questions.filter((q) => !skip.has(q.thing));
-    for (let first = 0; first < questions.length; first += family.batch) {
-      const batch = questions.slice(first, first + family.batch), side = Math.ceil(Math.sqrt(family.batch));
+    const single = questions.filter((q) => alone.has(q.thing)), rest = questions.filter((q) => !alone.has(q.thing));
+    const batches = single.map((q) => [q]);
+    for (let first = 0; first < rest.length; first += family.batch) batches.push(rest.slice(first, first + family.batch));
+    for (const [at_, batch] of batches.entries()) {
+      stage = batch.map((q) => q.thing);
+      const side = Math.ceil(Math.sqrt(family.batch));
       const cell = (i: number) => ({ x: (i % side) * 4 + shift, z: Math.floor(i / side) * 4 + shift });
-      for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await of(q.thing, line);
+      for (const [i, q] of batch.entries()) for (const line of q.arrange(cell(i))) await of(line);
       await Bun.sleep(family.wait * 1000);
       for (const [i, q] of batch.entries()) {
         const answers: string[] = [];
-        for (const line of q.read(cell(i))) answers.push(steady(await of(q.thing, line)));
+        for (const line of q.read(cell(i))) answers.push(steady(await of(line)));
         said(q.thing, answers), n++;
       }
-      if (!family.dimension) for (const line of clear) await rcon.command(line);
-      if (first && first % (family.batch * 20) === 0) log(`${family.name}: ${n} of ${questions.length}`);
+      if (!family.dimension) for (const line of clear) await of(line);
+      if (at_ && at_ % 20 === 0) log(`${family.name}: ${n} of ${questions.length}`);
     }
     log(`${family.name}: ${n} asked in ${((performance.now() - from) / 1000).toFixed(0)} s`);
   }

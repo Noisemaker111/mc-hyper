@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
 import { resolvePack } from "../../tools/lib/pack.ts";
 import { Rcon } from "./rcon.ts";
+import { ask, Stopped, type Family } from "./questions.ts";
 
 export async function folder(tag: string) {
   const pack = packs().find((p) => p.name === "atm10")!;
@@ -38,4 +39,38 @@ export async function start(command: string[], dir: string, port: number, log: s
     if (!ended) child.kill("SIGKILL");
   };
   return { rcon, stop, ended: () => ended };
+}
+
+type Running = Awaited<ReturnType<typeof start>>;
+
+/**
+ * One asking of every question, over as many servers as it takes. When a server stops answering, what stood on the stage
+ * is asked one thing at a time on the next one, and a thing that was alone there is left unanswered and named in `stops`.
+ * It gives up after `until`, so that what there is can still be written down.
+ */
+export function asker(boot: () => Promise<Running>, until: number) {
+  let running: Running | undefined, restarts = 0;
+  const stops: string[] = [], killers = new Set<string>(), alone = new Set<string>();
+  return {
+    stops,
+    async ask(all: Family[], shift: number, answers: Map<string, string[]>, log: (line: string) => void) {
+      while (Date.now() < until && restarts <= 60) {
+        running ??= await boot();
+        try {
+          await ask(running.rcon, all, shift, (thing, said) => void answers.set(thing, said), log, new Set([...answers.keys(), ...killers]), alone);
+          return;
+        } catch (e) {
+          if (!(e instanceof Stopped)) throw e;
+          const why = `${e.stage.length === 1 ? e.stage[0] : `one of ${e.stage.length} from ${e.stage[0]}`}: ${e.message}${running.ended() ? ` (${running.ended()})` : ""}`;
+          log(`THE SERVER STOPPED ANSWERING after ${answers.size} things, at ${why}`);
+          if (e.stage.length === 1) killers.add(e.stage[0]!), stops.push(why);
+          else for (const thing of e.stage) alone.add(thing);
+          if (!e.stage.length) stops.push(why);
+          await running.stop();
+          running = undefined, restarts++;
+        }
+      }
+    },
+    stop: async () => running?.stop(),
+  };
 }
