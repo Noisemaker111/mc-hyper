@@ -266,3 +266,16 @@ test "block data keeps the holder's components separate from its contents across
     assert pd_str(after.named, "Lock") == "key" && pd_str(after.named, "CustomName") == "\"Box\""
     assert pd_int(tag_compound(tag_compound(after.named, "components"), "minecraft:custom_data"), "a") == .Some(3i64)
 }
+
+test "each container row replaces its slot even when the last stack cannot load" {
+    let .Some(data) = read_snbt("{id:'minecraft:chest',Items:[{id:'stick'},{Slot:1b,id:'apple'},{Slot:2b,id:'bread'},{Slot:258,id:'diamond',count:100},{Slot:1b,id:'missing:item'},{}]}") else { assert false; return }
+    let store = BlockEntityStore.new()
+    let books = BookStore {}
+    let pos = mc_world.BlockPos { x: 8, y: 64, z: 12 }
+    let raw = anvil.encode_nbt(anvil.NbtRoot.unnamed(move data))
+    assert store.load_at(pos, raw.view_of(), mut books)
+    let .Some(i) = store.get_index(pos) else { assert false; return }
+    let row = store.entries[i]
+    assert row.slots[0].is_empty() && row.slots[1].is_empty()
+    assert row.slots[2].count == 1 && row.slots[2].item_id == (books.pack.item_named("diamond") ?? -1)
+}

@@ -1268,11 +1268,11 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             if bc.entries[it_idx].tag is .List { list: item_list } {
                 for j in 0u64..item_list.items.len() {
                     let .Compound { compound: ic } = item_list.items[j] else { continue }
-                    let slot_i: i32 = compound_int_or(ic, "Slot", 0)
+                    let slot_i: i32 = compound_int_or(ic, "Slot", 0) & 255
                     let item_id: str = compound_str_or(ic, "id", "")
                     // ItemStack's optional count defaults to one, including when the
                     // field is not a number. The number codec accepts all numeric tags.
-                    let final_cnt: i32 = if ic.contains("count") {
+                    let raw_count: i32 = if ic.contains("count") {
                         match ic.get_view("count") {
                             .Some(.Float { v }) => v.to_i32(),
                             .Some(.Double { v }) => v.to_i32(),
@@ -1280,7 +1280,17 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
                             _ => compound_int_or(ic, "count", 1),
                         }
                     } else { compound_int_or(ic, "Count", 1) }
-                    if slot_i >= 0 && slot_i <= 255 && item_id != "" && final_cnt > 0 {
+                    // ItemStack.CODEC applies orElse(1) to the whole count field.
+                    let final_cnt = if raw_count >= 1 && raw_count <= 99 { raw_count } else { 1 }
+                    // ContainerHelper.loadAllItems writes every slot, even
+                    // when parsing the new stack yields ItemStack.EMPTY.
+                    if item_id.is_empty() {
+                        let k = items.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            if items[k].slot == slot_i.to_u8() { let _ = try items.remove(k) }
+                        }
+                    } else {
                         let entry = DiskSlotItem {
                             slot: slot_i.to_u8(),
                             item_id_str: move item_id,
