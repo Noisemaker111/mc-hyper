@@ -707,7 +707,7 @@ public final class Terrain {
         boolean beard = beard(w, structures, s.b, (int) (be - s.at0), x0, y0, z0);
         known(w, s, co, points, x0, z0, check);
         if (TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 4, p.sure.at, 2, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells)) != 0) throw new Unsupported("a corner is denser than its bound");
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 6, p.sure.at, 2, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells)) != 0) throw new Unsupported("a corner is denser than its bound");
         keep(w, s, co, points, x0, z0);
         if (check) corners(w, s.b, (int) (co - s.at0), x0, y0, z0);
         if (s.q == null) s.q = new Mem(6, 4);
@@ -724,15 +724,18 @@ public final class Terrain {
     /** Whether a mod put its own structures into the game's structure density. Its code may expect the game's order of blocks, so such a chunk stays stock. */
     private static String shapedByMod(Object beard, int x0, int y0, int z0, int height) throws Exception {
         String number = null;
+        Object[] fluids = new Object[1];
+        boolean pieces = ((Iterator<?>) field(beard, "pieceIterator")).hasNext() || ((Iterator<?>) field(beard, "junctionIterator")).hasNext();
         for (Map.Entry<String, Field> e : FIELDS.get(beard.getClass()).entrySet()) {
             if (e.getKey().equals("pieceIterator") || e.getKey().equals("junctionIterator") || Modifier.isStatic(e.getValue().getModifiers())) continue;
             Object v = e.getValue().get(beard);
             if (v == null || v instanceof Collection && ((Collection<?>) v).isEmpty() || v instanceof Iterator && !((Iterator<?>) v).hasNext() || v.getClass().getName().equals(P + "NoiseChunk")) continue;
+            if (v instanceof Collection && terms(v, fluids) != null) { pieces = true; continue; }
             // a number says where or how much; without pieces next to it there should be nothing to shape, which is asked below
             if (v instanceof Number || v instanceof Boolean) { number = e.getKey(); continue; }
             return e.getKey() + " (" + v.getClass().getName() + ")";
         }
-        if (number == null || ((Iterator<?>) field(beard, "pieceIterator")).hasNext() || ((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return null;
+        if (number == null || pieces) return null;
         Constructor<?> point = Class.forName(P + "DensityFunction$SinglePointContext", false, beard.getClass().getClassLoader()).getDeclaredConstructor(int.class, int.class, int.class);
         point.setAccessible(true);
         Method compute = TerrainGraph.method(beard.getClass(), "compute", 1);
@@ -745,8 +748,16 @@ public final class Terrain {
         String c = beard.getClass().getName();
         if (c.equals(P + "DensityFunctions$BeardifierMarker")) return false;
         if (!c.equals(P + "Beardifier")) throw new Unsupported("unknown structure density " + c);
-        if (!((Iterator<?>) field(beard, "pieceIterator")).hasNext() && !((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return false;
-        if (beard instanceof Beard) return near(w, beard, (Beard) beard, b, at, x0, y0, z0);
+        List<Added> added = null;
+        for (Field f : FIELDS.get(beard.getClass()).values()) {
+            Object v = Modifier.isStatic(f.getModifiers()) ? null : f.get(beard);
+            if (!(v instanceof Collection) || ((Collection<?>) v).isEmpty()) continue;
+            if (added == null) added = new ArrayList<Added>();
+            List<Object[]> t = terms(v, new Object[1]);
+            if (t != null) added.add(new Added(f, (Collection<?>) v, t));
+        }
+        if (added == null && !((Iterator<?>) field(beard, "pieceIterator")).hasNext() && !((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return false;
+        if (beard instanceof Beard && w.cellW <= 8) return near(w, beard, (Beard) beard, added, b, at, x0, y0, z0);
         ClassLoader l = beard.getClass().getClassLoader();
         Constructor<?> k = Class.forName(P + "DensityFunction$SinglePointContext", false, l).getDeclaredConstructor(int.class, int.class, int.class);
         k.setAccessible(true);
@@ -758,42 +769,150 @@ public final class Terrain {
         return true;
     }
 
+    /** Classes of mods whose code is the one that was read (structure-terms.txt, patch/BeardPatch). */
+    private static final Map<String, Boolean> READ = new ConcurrentHashMap<String, Boolean>();
+    /** What a mod's structures are made of -> the classes that say how much such a piece presses on a block. */
+    private static final Map<String, String[]> TERMS = new ConcurrentHashMap<String, String[]>();
+
+    public static void term(String piece, String[] code) { TERMS.put(piece, code); }
+
+    public static void read(String code, boolean asRead) { READ.put(code, asRead); }
+
+    /**
+     * The pieces a mod adds to the structure density, each with what it presses with, or null where that is not known. Known pieces press on nothing
+     * past their padding and their kernel. While they work out a block they also mark it for the fluids, with one mark of a kind kept per chunk: the
+     * whole chunk is asked before the first fluid, so all must keep the same kind, {@code kept}.
+     */
+    private static List<Object[]> terms(Object list, Object[] kept) throws Exception {
+        List<Object[]> out = new ArrayList<Object[]>();
+        for (Object piece : (Collection<?>) list) {
+            String[] code = piece == null ? null : TERMS.get(piece.getClass().getName());
+            if (code == null) return null;
+            for (String c : code) if (READ.get(c) != Boolean.TRUE) return null;
+            Object by = field(piece, "pieceTerrainAdaptation");
+            if (READ.get(TerrainGraph.method(by.getClass(), "computeDensityFactor", 4).getDeclaringClass().getName()) != Boolean.TRUE) return null;
+            Object fluid = field(by, "aquiferOverride");
+            if (fluid != field(fluid, "NONE")) { if (kept[0] != null && kept[0] != fluid) return null; kept[0] = fluid; }
+            out.add(new Object[]{piece, by});
+        }
+        return out;
+    }
+
     /** How far a piece's or a junction's formula reaches: beyond it the game's answer is exactly 0 (patch/BeardPatch pins the code that says so). */
     private static final int REACH = 12;
 
     /** The same for a formula known to be the game's: only blocks within reach of a piece or a junction are asked, in the same order. */
-    private static boolean near(World w, Object beard, Beard ask, ByteBuffer b, int at, int x0, int y0, int z0) throws Exception {
-        int high = w.cellsY * w.cellH, blocks = 256 * high, any = 0;
-        long[] in = new long[(blocks + 63) >> 6];
+    private static boolean near(World w, Object beard, Beard ask, List<Added> added, ByteBuffer b, int at, int x0, int y0, int z0) throws Exception {
+        int high = w.cellsY * w.cellH, area = w.cellW * w.cellW;
+        // a row is the blocks of one height in a column of cells; a bit is a block of it, along z first
+        long[] in = new long[w.cellsXZ * w.cellsXZ * high];
+        boolean any = false;
         for (String list : new String[]{"pieceIterator", "junctionIterator"}) {
             ListIterator<?> it = (ListIterator<?>) field(beard, list);
             int n = 0;
             for (; it.hasNext(); n++) {
                 Object o = it.next();
-                int ax, ay, az, bx, by, bz;
                 if (list.equals("pieceIterator")) {
                     Object box = field(o, "box");
-                    ax = integer(box, "minX"); ay = integer(box, "minY"); az = integer(box, "minZ"); bx = integer(box, "maxX"); by = integer(box, "maxY"); bz = integer(box, "maxZ");
-                    int ground = ay + integer(o, "groundLevelDelta");
-                    ay = Math.min(ay, ground); by = Math.max(by, ground);
-                } else {
-                    ax = bx = integer(o, "sourceX"); ay = by = integer(o, "sourceGroundY"); az = bz = integer(o, "sourceZ");
-                }
-                ax = Math.max(ax - REACH - x0, 0); az = Math.max(az - REACH - z0, 0); ay = Math.max(ay - REACH - y0, 0);
-                bx = Math.min(bx + REACH - x0, 15); bz = Math.min(bz + REACH - z0, 15); by = Math.min(by + REACH - y0, high - 1);
-                for (int x = ax; x <= bx; x++) for (int z = az; z <= bz; z++) for (int y = ay; y <= by; y++) {
-                    int i = (((x / w.cellW * w.cellsXZ + z / w.cellW) * w.cellsY + w.cellsY - 1 - y / w.cellH) * w.cellH + w.cellH - 1 - y % w.cellH) * w.cellW * w.cellW + x % w.cellW * w.cellW + z % w.cellW;
-                    in[i >> 6] |= 1L << i;
-                    any = 1;
-                }
+                    int low = integer(box, "minY"), ground = low + integer(o, "groundLevelDelta");
+                    any |= mark(w, in, integer(box, "minX") - REACH - x0, Math.min(low, ground) - REACH - y0, integer(box, "minZ") - REACH - z0,
+                        integer(box, "maxX") + REACH - x0, Math.max(integer(box, "maxY"), ground) + REACH - y0, integer(box, "maxZ") + REACH - z0);
+                } else any |= around(w, in, o, REACH, 0, x0, y0, z0);
             }
             while (n-- > 0) it.previous();      // the game's own calls start at the front
         }
-        if (any == 0) return false;
-        int i = 0;
-        for (int cx = 0; cx < w.cellsXZ; cx++) for (int cz = 0; cz < w.cellsXZ; cz++) for (int cy = w.cellsY - 1; cy >= 0; cy--)
-            for (int y = w.cellH - 1; y >= 0; y--) for (int x = 0; x < w.cellW; x++) for (int z = 0; z < w.cellW; z++, i++, at += 8)
-                b.putDouble(at, (in[i >> 6] >>> i & 1) == 0 ? 0.0 : ask.mchyper$at(x0 + cx * w.cellW + x, y0 + cy * w.cellH + y, z0 + cz * w.cellW + z));
+        if (added != null) for (Added a : added) any |= a.mark(w, in, x0, y0, z0);
+        if (!any) return false;
+        int row = 0;
+        try {
+            for (int column = 0; column < w.cellsXZ * w.cellsXZ; column++) for (int cell = 0; cell < w.cellsY; cell++) {
+                boolean asked = false;
+                for (int r = 0; r < w.cellH; r++) asked |= in[row + r] != 0;
+                int x = column / w.cellsXZ * w.cellW, y = high - 1 - cell * w.cellH, z = column % w.cellsXZ * w.cellW;
+                if (asked && added != null) for (Added a : added) a.only(beard, x, y - w.cellH + 1, z, x + w.cellW - 1, y, z + w.cellW - 1);
+                for (int r = 0; r < w.cellH; r++, y--) {
+                    long bits = in[row++];
+                    for (int i = 0; i < area; i++, at += 8) b.putDouble(at, (bits >>> i & 1) == 0 ? 0.0 : ask.mchyper$at(x0 + x + i / w.cellW, y0 + y, z0 + z + i % w.cellW));
+                }
+            }
+        } finally {
+            if (added != null) for (Added a : added) a.field.set(beard, a.all);
+        }
+        return true;
+    }
+
+    /** A list of pieces a mod adds. For the blocks of a cell its own code is given only those that reach into it: the others would add exactly 0. */
+    private static final class Added {
+        final Field field;
+        final Collection<?> all;
+        final List<Object[]> terms;
+        final int[][] boxes;
+        final Constructor<?> list;
+        BitSet given;
+
+        Added(Field field, Collection<?> all, List<Object[]> terms) throws Exception {
+            this.field = field; this.all = all; this.terms = terms;
+            boxes = new int[terms.size()][];
+            list = all.getClass().getName().equals("it.unimi.dsi.fastutil.objects.ObjectArrayList") && !Modifier.isFinal(field.getModifiers()) ? all.getClass().getConstructor(Collection.class) : null;
+        }
+
+        boolean mark(World w, long[] in, int x0, int y0, int z0) {
+            boolean any = false;
+            for (int i = 0; i < boxes.length; i++) {
+                Object piece = terms.get(i)[0], by = terms.get(i)[1];
+                // the kernel holds distances from -(size / 2) up to what is left; a distance from a box is never below 0
+                int size = integer(by, "kernelSize"), low = size / 2, far = size - low - 1, up = (int) ((Number) Terrain.field(by, "bottomOffset")).doubleValue();
+                int[] m;
+                if (FIELDS.get(piece.getClass()).containsKey("jigsawJunction")) {
+                    Object j = Terrain.field(piece, "jigsawJunction");
+                    int x = integer(j, "sourceX"), y = integer(j, "sourceGroundY") + up, z = integer(j, "sourceZ");
+                    m = new int[]{x - low, y - low, z - low, x + far, y + far, z + far};
+                } else {
+                    Object box = Terrain.field(piece, "pieceBoundingBox"), wide = Terrain.field(by, "padding");
+                    // which way the padding lies depends on how the piece is turned: the larger covers both
+                    int side = far + Math.max(0, Math.max(integer(wide, "x"), integer(wide, "z")));
+                    m = new int[]{integer(box, "minX") - side, integer(box, "minY") + up - Math.max(0, integer(wide, "bottom")) - far, integer(box, "minZ") - side,
+                        integer(box, "maxX") + side, integer(box, "maxY") + up + Math.max(0, integer(wide, "top")) + far, integer(box, "maxZ") + side};
+                }
+                for (int k = 0; k < 6; k++) m[k] -= k % 3 == 0 ? x0 : k % 3 == 1 ? y0 : z0;
+                boxes[i] = m;
+                any |= Terrain.mark(w, in, m[0], m[1], m[2], m[3], m[4], m[5]);
+            }
+            return any;
+        }
+
+        void only(Object beard, int ax, int ay, int az, int bx, int by, int bz) throws Exception {
+            if (list == null) return;
+            BitSet want = new BitSet(boxes.length);
+            for (int i = 0; i < boxes.length; i++) {
+                int[] m = boxes[i];
+                if (m[0] <= bx && m[3] >= ax && m[1] <= by && m[4] >= ay && m[2] <= bz && m[5] >= az) want.set(i);
+            }
+            if (want.equals(given)) return;
+            given = want;
+            List<Object> some = new ArrayList<Object>();
+            for (int i = want.nextSetBit(0); i >= 0; i = want.nextSetBit(i + 1)) some.add(terms.get(i)[0]);
+            field.set(beard, list.newInstance(some));
+        }
+    }
+
+    private static boolean around(World w, long[] in, Object junction, int r, int up, int x0, int y0, int z0) {
+        int x = integer(junction, "sourceX") - x0, y = integer(junction, "sourceGroundY") + up - y0, z = integer(junction, "sourceZ") - z0;
+        return mark(w, in, x - r, y - r, z - r, x + r, y + r, z + r);
+    }
+
+    /** Marks a box of blocks, both ends in it, counted from the chunk's lowest corner. */
+    private static boolean mark(World w, long[] in, int ax, int ay, int az, int bx, int by, int bz) {
+        int high = w.cellsY * w.cellH, size = w.cellW;
+        ax = Math.max(ax, 0); ay = Math.max(ay, 0); az = Math.max(az, 0); bx = Math.min(bx, 15); by = Math.min(by, high - 1); bz = Math.min(bz, 15);
+        if (ax > bx || ay > by || az > bz) return false;
+        for (int cx = ax / size; cx <= bx / size; cx++) for (int cz = az / size; cz <= bz / size; cz++) {
+            long bits = 0;
+            for (int x = Math.max(ax - cx * size, 0); x <= Math.min(bx - cx * size, size - 1); x++)
+                for (int z = Math.max(az - cz * size, 0); z <= Math.min(bz - cz * size, size - 1); z++) bits |= 1L << x * size + z;
+            int from = (cx * w.cellsXZ + cz) * high + high - 1;
+            for (int y = ay; y <= by; y++) in[from - y] |= bits;
+        }
         return true;
     }
 }

@@ -362,6 +362,13 @@ priv fn rarity(kind: i32, v: f64) -> f64 {
 /// Instruction: op, target register, a, b, c, first constant, two extra operands. Registers are offsets into `m`, `cap` doubles each.
 const OP: u64 = 8
 
+/// Set in a region's end where nothing in it or in its branches looks at coordinates.
+const PLAIN: i32 = 1073741824
+
+/// Whether region `r` looks at its points' coordinates.
+@inline(always)
+priv fn placed(regions: [i32], r: u64) -> bool { regions[r * 4 + 1] < PLAIN }
+
 /// Runs region `r` on the `n` points whose coordinates its memory holds. `g`: cap, first quart x, first quart z, quart columns per side,
 /// cell width, cell height, corner columns along z, corner rows; `cell` is the corner index of the cell being filled.
 /// Region entry: first instruction, end, memory base (x, y, z, then registers), work base (run count, run starts, picked points).
@@ -379,7 +386,7 @@ priv fn run(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: 
     if n == 0 { return }
     let cap = u(g[0])
     let pc = u(regions[r * 4]) * OP
-    let end = u(regions[r * 4 + 1]) * OP
+    let end = u(regions[r * 4 + 1] & (PLAIN - 1)) * OP
     let xb = u(regions[r * 4 + 2])
     let yb = xb + cap
     let zb = yb + cap
@@ -576,6 +583,16 @@ priv fn branch(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], ta
     let idx = cw + cap + 2
     let count: u64 = 0
     let runs: u64 = 0
+    if !placed(regions, c) {
+        for i in 0u64..n {
+            let v = m[a + i]
+            w[idx + count] = i.to_i32()
+            count += if (v >= lo && v < hi) == inside { 1 } else { 0 }
+        }
+        run(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, c, count, mut m, mut w)
+        for i in 0u64..count { m[d + u(w[idx + i])] = m[out + i] }
+        return
+    }
     for i in 0u64..n {
         let v = m[a + i]
         if (v >= lo && v < hi) == inside {
@@ -615,19 +632,33 @@ priv fn interpolate(g: [i32], corners: [f64], c: u64, whole: bool, d: u64, mut m
     let n101 = corners[c + sx + ny]
     let n111 = corners[c + sx + ny + 1]
     let o: u64 = d
+    if cw != 4 {
+        for t in 0u64..ch {
+            let dy = (ch - 1 - t).to_f64() / ch.to_f64()
+            for x in 0u64..cw {
+                let dx = x.to_f64() / cw.to_f64()
+                let z0 = if whole { mix(dy, mix(dx, n000, n100), mix(dx, n010, n110)) } else { mix(dx, mix(dy, n000, n010), mix(dy, n100, n110)) }
+                let z1 = if whole { mix(dy, mix(dx, n001, n101), mix(dx, n011, n111)) } else { mix(dx, mix(dy, n001, n011), mix(dy, n101, n111)) }
+                for z in 0u64..cw { m[o + z] = mix(z.to_f64() / cw.to_f64(), z0, z1) }
+                o += cw
+            }
+        }
+        return
+    }
+    // the four x at once
+    let part = std.simd.f64x4.from_array([0.0, 0.25, 0.5, 0.75])
+    let a0 = lerp(part, vs(n000), vs(n100))
+    let a1 = lerp(part, vs(n010), vs(n110))
+    let b0 = lerp(part, vs(n001), vs(n101))
+    let b1 = lerp(part, vs(n011), vs(n111))
     for t in 0u64..ch {
         let dy = (ch - 1 - t).to_f64() / ch.to_f64()
-        for x in 0u64..cw {
-            let dx = x.to_f64() / cw.to_f64()
-            let z0 = if whole { mix(dy, mix(dx, n000, n100), mix(dx, n010, n110)) } else { mix(dx, mix(dy, n000, n010), mix(dy, n100, n110)) }
-            let z1 = if whole { mix(dy, mix(dx, n001, n101), mix(dx, n011, n111)) } else { mix(dx, mix(dy, n001, n011), mix(dy, n101, n111)) }
-            if cw == 4 {
-                std.simd.f64x4.store_slice(vs(z0) + std.simd.f64x4.from_array([0.0, 0.25, 0.5, 0.75]) * vs(z1 - z0), mut m, o)
-            } else {
-                for z in 0u64..cw { m[o + z] = mix(z.to_f64() / cw.to_f64(), z0, z1) }
-            }
-            o += cw
-        }
+        let z0 = if whole { lerp(vs(dy), a0, a1) } else { lerp(part, vs(mix(dy, n000, n010)), vs(mix(dy, n100, n110))) }
+        let z1 = if whole { lerp(vs(dy), b0, b1) } else { lerp(part, vs(mix(dy, n001, n011)), vs(mix(dy, n101, n111))) }
+        let from = std.simd.f64x4.to_array(z0)
+        let step = std.simd.f64x4.to_array(z1 - z0)
+        for x in 0u64..4u64 { std.simd.f64x4.store_slice(vs(from[x]) + part * vs(step[x]), mut m, o + x * 4) }
+        o += 16
     }
 }
 
@@ -711,13 +742,13 @@ priv fn cell_range(g: [i32], corners: [f64], slot: i32, cell: u64) -> (f64, f64)
     (lo - e, hi + e)
 }
 
-/// The density of one cell's blocks, into `density` at `at`.
+/// The density of one cell's blocks, into `density` at `at`, by region `r`, whose value is in register `out`.
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.selectCellYZ
 priv fn cell_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], tab: [f64], perm: [u8], sp: [i32], sf: [f32], flats: [f64], corners: [f64],
-    out: u64, cx: i32, cy: i32, cz: i32, at: u64, mut m: [f64], mut w: [i32], mut density: [f64]) {
-    if g[14] != 0 { cell_points(g, regions, 2, cx, cy, cz, mut m, mut w) }
+    r: u64, out: u64, cx: i32, cy: i32, cz: i32, at: u64, mut m: [f64], mut w: [i32], mut density: [f64]) {
+    if g[14] != 0 && placed(regions, r) { cell_points(g, regions, r, cx, cy, cz, mut m, mut w) }
     let size = (g[4] * g[4] * g[5]).to_u64()
-    run(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, u((cx * g[6] + cz) * g[7] + cy), 2, size, mut m, mut w)
+    run(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, u((cx * g[6] + cz) * g[7] + cy), r, size, mut m, mut w)
     let i: u64 = 0
     while i < size { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(m, out + i) + vs(0.0), mut density, at + i); i += 4 }
 }
@@ -727,7 +758,7 @@ priv fn cell_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i3
 /// `density` receives every block in the order the game's loop visits them, except in cells whose corners settle it: `kind` is 1 where
 /// no block is solid, 2 where all are, 0 where the densities were written. `sign`: the interpolator the density's sign follows (-1 none),
 /// one that must stay in the range `sure` for a solid cell (-1 none), the region that gives the most the density can be at a corner (-1 none)
-/// and its register (tables without bounds may leave both out). `have`: what is known of each corner, see EXACT; a column with nothing known starts as zeroes. `g[15]`: compute every corner.
+/// and its register, and the region of the block density for a cell where that range choice is its constant (-1 none), and its register (tables without bounds may leave all four out). `have`: what is known of each corner, see EXACT; a column with nothing known starts as zeroes. `g[15]`: compute every corner.
 /// Returns 1 when a corner breaks its bound, which stops this graph from being used.
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.fillSlice
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.selectCellYZ
@@ -873,7 +904,13 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
                 }
                 kind[at / size] = what
                 if what == 0 {
-                    cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, o, cx.to_i32(), cy.to_i32(), cz.to_i32(), at, mut m, mut w, mut density)
+                    // where the range choice is its constant in the whole cell, a shorter region gives the same
+                    let spare = false
+                    if sign.len() > 4 && sign[4] >= 0 {
+                        let (a, b) = cell_range(g, corners, sign[1], cell)
+                        spare = a >= sure[0] && b < sure[1]
+                    }
+                    cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, if spare { u(sign[4]) } else { 2 }, if spare { u(sign[5]) } else { o }, cx.to_i32(), cy.to_i32(), cz.to_i32(), at, mut m, mut w, mut density)
                     if !free {
                         let i: u64 = 0
                         while i < size { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(density, at + i) + std.simd.f64x4.load_slice(beard, at + i), mut density, at + i); i += 4 }
@@ -1142,7 +1179,7 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
                     what = 0
                 } else if shut == 2 {
                     whole_corners(g, code, k, regions, noise, tab, perm, sp, sf, outs, flats, mut corners, mut have, (cx.to_u64() * nz + cz.to_u64()) * ny + cy.to_u64(), mut m, mut w)
-                    cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, u(out), cx, cy, cz, at, mut m, mut w, mut density)
+                    cell_density(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, 2, u(out), cx, cy, cz, at, mut m, mut w, mut density)
                     what = 0
                 }
                 if what == 2 {
@@ -1281,7 +1318,7 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
                 }
                 if vein && ore.len() > 0 && solid > 0 && ((low <= ore[7] && low + ch > ore[6]) || (low <= ore[9] && low + ch > ore[8])) {
                     let cell = (cx.to_u64() * nz + cz.to_u64()) * ny + cy.to_u64()
-                    if g[14] != 0 { cell_points(g, regions, u(ore[0]), cx, cy, cz, mut m, mut w) }
+                    if g[14] != 0 && placed(regions, u(ore[0])) { cell_points(g, regions, u(ore[0]), cx, cy, cz, mut m, mut w) }
                     run(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, u(ore[0]), size, mut m, mut w)
                     let ridge = false
                     for i in 0u64..size {
@@ -1300,7 +1337,7 @@ pub fn fill_blocks(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32]
                                 if !(next_float(mut r) > 0.7) {
                                     if !ridge {
                                         ridge = true
-                                        if g[14] != 0 { cell_points(g, regions, u(ore[1]), cx, cy, cz, mut m, mut w) }
+                                        if g[14] != 0 && placed(regions, u(ore[1])) { cell_points(g, regions, u(ore[1]), cx, cy, cz, mut m, mut w) }
                                         run(g, code, k, regions, noise, tab, perm, sp, sf, flats, corners, cell, u(ore[1]), size, mut m, mut w)
                                     }
                                     if m[u(ore[4]) + i] < 0.0 {
