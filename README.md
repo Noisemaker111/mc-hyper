@@ -1,8 +1,8 @@
 # Hyper MC server: 1706 of 1708 recorded features match
 
-# Hyper MC server against vanilla's own code: 23444 of 29677 recorded features match
+# Hyper MC server against vanilla's own code: 24004 of 29677 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`e684d0abf`](https://github.com/Noisemaker111/mc-hyper/commit/e684d0abfb7807704e659ac459427f7b3b4f2b78), 2026-12-28 22:09 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`8602b96cc`](https://github.com/Noisemaker111/mc-hyper/commit/8602b96cce94f61a7f9f80f745d3e119bfef7456), 2026-12-28 22:20 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -14,4 +14,3 @@ Written by the merge queue from the locked scorer's own output at [`e684d0abf`](
 Trunk is missing, and still expected to have:
 
 - version-1-8-9.mobs-3-appear#entities, version-1-8-9.mobs-3-appear#player, truth-pack/server-numbers/score.ts: statistic/sleep_in_bed, since a merge that is being looked for
-- a build that plays, since a merge that is being looked for
