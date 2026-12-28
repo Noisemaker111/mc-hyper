@@ -1,6 +1,6 @@
 // The pack's server folder and the run of one server in it, for the recorder (stock) and the scorer (ours).
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { jdk } from "../../tools/lib/fetch.ts";
 import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
@@ -18,6 +18,8 @@ export async function folder(tag: string) {
   // The heap the pack's host gives it; a few of its mods need no more than a small machine has.
   if (FEW) writeFileSync(join(dir, "user_jvm_args.txt"), "-Xmx3G\n");
   else copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
+  // A few mods answer by the pack's own settings, as they did in the full pack.
+  if (FEW) for (const d of ["config", "defaultconfigs"]) cpSync(join(await resolvePack(pack.from!), d), join(dir, d), { recursive: true });
   appendFileSync(join(dir, "server.properties"), "level-type=minecraft\\:flat\ngenerate-structures=false\nspawn-monsters=false\n");
   beside(dir);
   game.port = ports.game;
@@ -53,10 +55,11 @@ export async function start(command: string[], dir: string, port: number, log: s
     rcon = await Rcon.open(port, RCON_PASSWORD).catch(() => undefined);
   }
   console.log(`the server answers after ${((Date.now() - from) / 1000).toFixed(0)} s`);
+  // The world is thrown away after, and a server that crashed or hangs never ends by itself.
   const stop = async () => {
     rcon!.close();
     child.kill("SIGTERM");
-    for (let i = 0; i < 600 && !ended; i++) await Bun.sleep(1000);
+    for (let i = 0; i < 15 && !ended; i++) await Bun.sleep(1000);
     if (!ended) child.kill("SIGKILL");
   };
   return { rcon, stop, ended: () => ended };
@@ -69,12 +72,15 @@ type Running = Awaited<ReturnType<typeof start>>;
  * is asked one thing at a time on the next one, and a thing that was alone there is left unanswered and named in `stops`.
  * It gives up after `until`, so that what there is can still be written down.
  */
-export function asker(boot: () => Promise<Running>, until: number) {
+export function asker(boot: () => Promise<Running>, until: number, stopped: string[] = []) {
   let running: Running | undefined, restarts = 0;
-  const stops: string[] = [], killers = new Set<string>(), alone = new Set<string>();
+  // What took a server down before, as `thing: why`, is not asked of it again.
+  const stops = [...stopped], killers = new Set<string>(stops.map((s) => s.slice(0, s.indexOf(": ")))), alone = new Set<string>();
   return {
     stops,
     async ask(all: Family[], shift: number, answers: Map<string, string[]>, log: (line: string) => void) {
+      // A server takes long to start: none is started when every answer is already held.
+      if (all.every((f) => f.questions.every((q) => answers.has(q.thing) || killers.has(q.thing)))) return;
       while (Date.now() < until && restarts <= 60) {
         running ??= await boot();
         try {

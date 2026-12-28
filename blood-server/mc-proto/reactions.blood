@@ -412,10 +412,43 @@ priv fn swing(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, on: bool)
 /// @derived net/minecraft/world/level/block/NoteBlock.triggerEvent
 pub fn play_note(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let name: str = shape_prop(state, "instrument")
-    let on_top: bool = name == "zombie" || name == "skeleton" || name == "creeper" || name == "dragon" || name == "wither_skeleton" || name == "piglin" || name == "custom_head"
+    let on_top = head_instrument(name)
     if name == "custom_head" || !on_top && !mc_world.is_air_state(get_block_or_air(host, step(pos, UP))) { return }
-    let dim: u8 = host.tick_sched.dim
-    note_block_event(mut host, dim, pos, 0, 0, state)
+    note_block_event(mut host, host.tick_sched.dim, pos, 0, 0, state)
+    sound_note(mut host, pos, name, on_top, state)
+}
+
+/// Dispatch a queued event only to the block that owns it. A declined event is
+/// different from one whose owner is unknown. No event goes out in either case.
+/// @derived net/minecraft/world/level/block/BaseEntityBlock.triggerEvent
+pub fn trigger_block_event(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, id: i32, param: i32) -> Option<bool> {
+    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return .None }
+    let kind = update_kind(state)
+    if kind == ACTS_PISTON { return .Some(piston_event(mut host, pos, state, id, param)) }
+    if kind == ACTS_NOTE {
+        let name = shape_prop(state, "instrument")
+        if name == "custom_head" { return .None }
+        sound_note(mut host, pos, name, head_instrument(name), state)
+        return .Some(true)
+    }
+    let .Some(tile) = mc_world.block_entity_type_1211(state) else { return .Some(false) }
+    // The block entity handles a viewer count, bell direction, reset or pot wobble.
+    // Other block entities inherit the base rejection.
+    match mc_world.block_entity_name(tile) {
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:ender_chest" | "minecraft:shulker_box"
+        | "minecraft:bell" | "minecraft:mob_spawner" | "minecraft:end_gateway" => .Some(id == 1),
+        "minecraft:decorated_pot" => .Some(id == 1 && (param == 0 || param == 1)),
+        _ => .Some(false),
+    }
+}
+
+priv fn head_instrument(name: str) -> bool {
+    name == "zombie" || name == "skeleton" || name == "creeper" || name == "dragon" || name == "wither_skeleton" || name == "piglin" || name == "custom_head"
+}
+
+/// @derived net/minecraft/world/level/block/NoteBlock.triggerEvent
+priv fn sound_note(mut host: WorldHost, pos: mc_world.BlockPos, name: str, on_top: bool, state: u32) {
+    let dim = host.tick_sched.dim
     let sound: str = if name == "dragon" { "block.note_block.imitate.ender_dragon" } else if on_top { "block.note_block.imitate.$name" } else { "block.note_block.$name" }
     let pitch: f32 = if on_top { 1.0f32 } else { std.f64.pow(2.0, (number_prop(state, "note") - 12).to_f64() / 12.0).to_f32() }
     note_sound(mut host, dim, (pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5), sound_id(sound), SOURCE_RECORDS, (3.0f32, pitch), 0)

@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [blocks, 'items,creatures,dimensions,commands,network', 'crafting,cooking', 'recipes,machines']
+        part: [blocks, 'items,creatures,dimensions,commands,network', 'crafting,cooking', recipes, machines]
     concurrency:
       group: atm10-score-${{ matrix.part }}
       cancel-in-progress: false
@@ -67,6 +67,12 @@ jobs:
         with:
           path: ~/.mmt
           key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      # Our answers, held while the sources of the server and of the score are unchanged: only what is missing is asked.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .runs/atm10-kept.json
+          key: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
+          restore-keys: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-
       - name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
@@ -76,7 +82,12 @@ jobs:
       - name: Room past this machine's 16 GB
         run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
       - name: Ask our server
-        run: bun truth-pack/atm10/score.ts --only "${{ matrix.part }}"
+        run: mkdir -p .runs && bun truth-pack/atm10/score.ts --only "${{ matrix.part }}" --keep .runs/atm10-kept.json
+      - if: always() && hashFiles('.runs/atm10-kept.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .runs/atm10-kept.json
+          key: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -109,5 +120,5 @@ jobs:
         if: github.ref_name == 'hyper-v1'
         run: |
           cd "$RUNNER_TEMP/out"
-          git init -q -b score-atm10 . && git add . && git -c user.name=atm10 -c user.email=atm10@localhost commit -qm "ATM10 score at ${GITHUB_SHA::9}"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" score-atm10
+          git init -q -b atm10-list . && git add . && git -c user.name=atm10 -c user.email=atm10@localhost commit -qm "ATM10 score at ${GITHUB_SHA::9}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" atm10-list
