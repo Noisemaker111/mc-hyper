@@ -29,7 +29,7 @@ priv fn write_mod_scan(mut class: LoadedClass) {
     let old = class.methods.view_of()[i].bytecode.clone()
     // `new ModFileScanData` in slot 1, `addModFileInfo`, then from 19 `fileToScan.scanFile(..)` and `return`.
     if old.len() != 35u64 || old[7u64] != 0x4cu8 || old[16u64] != 0xb6u8 || old[19u64] != 0x2au8 || old[20u64] != 0xb4u8 || old[30u64] != 0xb6u8 || old[33u64] != 0x2bu8 || old[34u64] != 0xb0u8 { return }
-    if class.cp_resolved.len() + 16u64 > 65_535u64 { return }
+    if class.cp_at.len() + 16u64 > 65_535u64 { return }
     let data = "net/neoforged/neoforgespi/language/ModFileScanData"
     let code: Vec<u8> = []
     for k in 0u64..19u64 { code.push(old[k]) }
@@ -44,13 +44,13 @@ priv fn write_mod_scan(mut class: LoadedClass) {
     // `astore_3; aload_3; ifnull <done>`
     for b in [0x4eu8, 0x2du8, 0xc6u8, 0u8, 0u8] { code.push(b) }
     let done = code.len() - 3u64
-    class.cp_resolved.push(.ClassRef { name: CLASS_VISITOR.clone() })
-    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    class.add_cp(.ClassRef { name: CLASS_VISITOR.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_at.len() - 1u64).to_u16())
     code.push(0x59u8)
     put_pooled(mut code, 0xb7u8, pool_member(mut class, CLASS_VISITOR, "<init>", "()V"))
     for b in [0x3au8, 4u8] { code.push(b) }
-    class.cp_resolved.push(.ClassRef { name: CLASS_READER.clone() })
-    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    class.add_cp(.ClassRef { name: CLASS_READER.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_at.len() - 1u64).to_u16())
     for b in [0x59u8, 0x2du8] { code.push(b) }
     put_pooled(mut code, 0xb7u8, pool_member(mut class, CLASS_READER, "<init>", "([B)V"))
     for b in [0x19u8, 4u8, 0x06u8] { code.push(b) }

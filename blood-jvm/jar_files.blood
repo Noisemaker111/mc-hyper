@@ -31,15 +31,15 @@ priv fn write_jar_open(mut class: LoadedClass) {
     let old = class.methods.view_of()[i].bytecode.clone()
     // `aload_0; getfield jar; aload_1`, then calls.
     if old.len() != 28u64 || old[0u64] != 0x2au8 || old[1u64] != 0xb4u8 || old[4u64] != 0x2bu8 || old[27u64] != 0xb0u8 { return }
-    if class.cp_resolved.len() + 8u64 > 65_535u64 { return }
+    if class.cp_at.len() + 8u64 > 65_535u64 { return }
     let code: Vec<u8> = []
     for k in 0u64..5u64 { code.push(old[k]) }
     put_pooled(mut code, 0xb8u8, pool_member(mut class, JAR_PROVIDER, FILE_OF, "(Ljava/lang/Object;Ljava/lang/String;)[B"))
     // `astore_2; aload_2; ifnull <NeoForge's way>`
     for b in [0x4du8, 0x2cu8, 0xc6u8, 0u8, 15u8] { code.push(b) }
     let stream = "java/io/ByteArrayInputStream"
-    class.cp_resolved.push(.ClassRef { name: stream.clone() })
-    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    class.add_cp(.ClassRef { name: stream.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_at.len() - 1u64).to_u16())
     for b in [0x59u8, 0x2cu8] { code.push(b) }
     put_pooled(mut code, 0xb7u8, pool_member(mut class, stream, "<init>", "([B)V"))
     put_pooled(mut code, 0xb8u8, pool_member(mut class, "java/util/Optional", "of", "(Ljava/lang/Object;)Ljava/util/Optional;"))
@@ -55,7 +55,7 @@ priv fn write_jar_open(mut class: LoadedClass) {
 /// @derived cpw/mods/jarhandling/impl/JarContentsImpl.findFile
 priv fn write_find_file(mut class: LoadedClass) {
     let .Some(i) = class.method_map.lookup(FIND_FILE) else { return }
-    if class.cp_resolved.len() + 4u64 > 65_535u64 || !class.methods.view_of()[i].exception_table.is_empty() { return }
+    if class.cp_at.len() + 4u64 > 65_535u64 || !class.methods.view_of()[i].exception_table.is_empty() { return }
     let code: Vec<u8> = [0x2au8, 0x2bu8]
     put_pooled(mut code, 0xb8u8, pool_member(mut class, JAR_CONTENTS, LACKS_FILE, "(Ljava/lang/Object;Ljava/lang/String;)Z"))
     // `ifeq <NeoForge's way>`
