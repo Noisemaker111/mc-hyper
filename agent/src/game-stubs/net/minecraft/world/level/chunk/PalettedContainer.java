@@ -7,6 +7,7 @@ public class PalettedContainer<T> {
     public net.minecraft.util.BitStorage mchyper$storage() { return null; }
     public Palette<T> mchyper$palette() { return null; }
     public Data<T> data;
+    public boolean maybeHas(java.util.function.Predicate<T> p) { return false; }
     public void acquire() {}
     public void release() {}
     public PalettedContainerRO.PackedData<T> mchyper$pack(net.minecraft.core.IdMap<T> ids, Strategy s) { return null; }
