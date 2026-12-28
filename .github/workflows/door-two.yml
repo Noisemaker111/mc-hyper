@@ -1,11 +1,15 @@
 name: door-two
-# Door two's locked score, started by hand on a branch: `gh workflow run door-two.yml --ref <branch>`.
-# The queue scores only the plain server.
-# `score` is the number to report. The others play one pack each, alone on their machine, and say what differs.
-# It is red when a pack cannot be scored, not when a feature differs.
+# Door two's locked score, started by hand: `gh workflow run door-two.yml --ref <branch>`.
+# A branch plays one pack; name others with `-f jobs='["neoforge", "live neoforge"]'`. Trunk plays everything.
+# `score` plays every pack in one job: its total is the number to report, and it says what differs. (The scorer calls any run with names a
+# quick check of a part; with every mod pack named it counts the same features.) It is red when a pack cannot be scored, not when a feature differs.
 # `live` plays with mods' things no recording has, on the real pack, and is red when one differs from what its mod says.
 on:
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'JSON list of fabric-few, fabric, neoforge, mods (every pack: the score), live fabric, live neoforge'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -13,19 +17,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   play:
-    name: ${{ matrix.round || 'score' }}
+    name: ${{ matrix.round == 'mods' && 'score' || matrix.round }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # `max-parallel` caps one run and the group caps the whole repository (one job of a round at a time, the others wait their turn),
-    # so drop-in and door two together leave about half the account's machines to everything else.
-    concurrency:
-      group: door-two-${{ matrix.round || 'score' }}
-      queue: max
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
-        round: ["", fabric-few, fabric, neoforge, live fabric, live neoforge]
+        round: ${{ fromJSON(inputs.jobs || (github.ref_name == 'hyper-v1' && '["mods", "live fabric", "live neoforge"]' || '["fabric-few"]')) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -59,15 +57,15 @@ jobs:
           ROUND: ${{ matrix.round }}
         run: |
           set -o pipefail
-          # The scorer throws away what the server sent; a second name for each file keeps it.
+          # The scorer throws away what the server sent; a second name for each file, in its pack's folder, keeps it.
           mkdir -p "$RUNNER_TEMP/sent"
-          ( while sleep 0.2; do find ~/.cache/mc-hyper -name '*.answers' -exec ln {} "$RUNNER_TEMP/sent/" ';' 2>/dev/null || true; done ) &
+          ( while sleep 0.2; do for f in ~/.cache/mc-hyper/truth/installed/*/*/server/*.answers; do pack=${f#*/installed/}; pack=${pack%%/*}; to="$RUNNER_TEMP/sent/${pack%-*}"; mkdir -p "$to" && ln "$f" "$to/" || true; done 2>/dev/null; done ) &
           trap "kill $! || true" EXIT
           bun truth-pack/server/score.ts --door-two $ROUND 2>&1 | tee "$RUNNER_TEMP/score.txt"
           { echo '```'; tail -n 12 "$RUNNER_TEMP/score.txt" | cut -c1-400; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           ! grep -E 'did not get through it in time|the server stopped \(' "$RUNNER_TEMP/score.txt"
       - name: What the server sent, packet by packet
-        if: always() && matrix.round != '' && !startsWith(matrix.round, 'live ')
+        if: always() && !startsWith(matrix.round, 'live ')
         uses: actions/upload-artifact@v4
         with:
           name: sent-${{ matrix.round }}
@@ -75,5 +73,8 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
       - name: The whole log of a pack that stops
-        if: failure() && matrix.round != '' && !startsWith(matrix.round, 'live ')
-        run: bun door-two/start.ts ${{ matrix.round }}-1.21.1
+        if: failure() && !startsWith(matrix.round, 'live ')
+        run: |
+          for pack in $(awk '/^(match |DIFFER) /{split($2, f, "[./]"); sub(/(-reopened|-other)+$/, "", f[1]); pack = f[1]} /did not get through it in time|the server stopped \(/{print pack}' "$RUNNER_TEMP/score.txt" | sort -u); do
+            bun door-two/start.ts "$pack-1.21.1"
+          done
