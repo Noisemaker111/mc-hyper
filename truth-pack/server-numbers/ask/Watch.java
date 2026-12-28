@@ -200,9 +200,12 @@ final class Watch {
     static int unsteady;
     /** Asks three times. What comes out otherwise each time hangs on dice vanilla throws as a creature is made, which no seed reaches: that is not asked for,
      *  and what is left is written down. Null when vanilla itself cannot do it. */
-    static String thrice(String what, Act act) {
-        Map<String, String> sure = null;
-        for (int n = 0; n < 3; n++) {
+    static String thrice(String what, Act act) { return thrice(what, null, act); }
+    /** With what came of it once already. */
+    static String thrice(String what, Map<String, String> once, Act act) {
+        Map<String, String> sure = once == null ? null : new TreeMap<>(once);
+        // Where one value wavers others may, that came out alike three times by chance: then it is asked ten times.
+        for (int n = once == null ? 0 : 1; n < 3 || n < 10 && sure.containsValue("?"); n++) {
             Map<String, String> got;
             try { got = act.run(); }
             catch (Throwable t) { var c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t; refused.merge(what + ": " + c.getClass().getSimpleName() + " " + String.valueOf(c.getMessage()).split("\n")[0], 1, Integer::sum); return null; }
