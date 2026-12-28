@@ -164,7 +164,31 @@ priv fn lift_patch(mut host: WorldHost, at: mc_world.BlockPos, were: [u32], flag
         if now != 0u32 { host.groves[0u64].put(x, y, z, 0u16) }
     } } }
     for (p, was, now) in put.view_of() {
-        if breaks && !mc_world.is_air_state(was) && !mc_world.is_fluid_state(was) { break_block(mut host, p, was, true) }
+        // The plant being grown is consumed. Only other blocks it displaces break.
+        if breaks && p != at && !mc_world.is_air_state(was) && !mc_world.is_fluid_state(was) { break_block(mut host, p, was, true) }
         let _ = put_state(mut host, p, now, flags)
+    }
+    if flags == SET_TREE { join_tree_edges(mut host, put.view_of()) }
+}
+
+/// The grove already settled the tree's internal faces. Once every cell is
+/// installed, let the normal shape rules meet on both sides of its boundary.
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.updateShapeAtEdge
+priv fn join_tree_edges(mut host: WorldHost, put: [(mc_world.BlockPos, u32, u32)]) {
+    let changed = Set.new<mc_world.BlockPos>()
+    for (p, _, state) in put {
+        // Distance seven marks leaves the trunk's distance walk never reached.
+        if update_kind(state) != ACTS_LEAVES || leaf_distance(state) < 7 { let _ = changed.insert(p) }
+    }
+    for (p, _, _) in put {
+        if !changed.contains(p) { continue }
+        for side in SHAPE_ORDER {
+            let near = step(p, side)
+            if changed.contains(near) { continue }
+            let outside = get_block_or_air(host, near)
+            tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: p, from: near, block: outside, side, flags: SET_CLIENTS })
+            let inside = get_block_or_air(host, p)
+            tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: near, from: p, block: inside, side: opposite(side), flags: SET_CLIENTS })
+        }
     }
 }
