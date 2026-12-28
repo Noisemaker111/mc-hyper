@@ -1,0 +1,402 @@
+/// A player's body in the layer. The Blood server lives it: it runs the health, food, breath, experience and effects of every
+/// player and tells the clients. The mods' code sees and changes a double (`ServerPlayer`) that has no ticks of its own. So
+/// before that code runs the double is made as the player is, and after it whatever moved is the player's.
+/// Not built: a mod that hooks the game's own `Player.tick` is never called, and what a mod's effect does to the attributes
+/// stays with the double.
+namespace mc_proto
+
+/// A player's body, as the double and the player both have it.
+@derive(Copy, Eq, Show)
+struct Body {
+    health: f32
+    food: i32
+    saturation: f32
+    exhaustion: f32
+    level: i32
+    progress: f32
+    points: i32
+    air: i32
+    may: Abilities
+    /// Ticks left in which nothing hurts who has just come in.
+    guard: i32
+    /// Ticks since a blow that spare them the next, and what that blow was worth.
+    sore: i32
+    last_hurt: f32
+    speed: [f64; 3]
+}
+
+/// The game counts twenty ticks from a blow and lets the next one land after ten of them; the Blood server counts the ten.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+priv const SORE_AFTER: i32 = 10
+
+/// @derived net/minecraft/world/entity/player/Player.addAdditionalSaveData
+priv fn body_of(conn: ConnState) -> Body {
+    Body {
+        health: conn.health,
+        food: conn.food,
+        saturation: conn.saturation,
+        exhaustion: conn.exhaustion,
+        level: conn.xp_level,
+        progress: conn.xp_progress,
+        points: conn.xp_total,
+        air: conn.air,
+        may: conn.abilities(),
+        guard: conn.spawn_guard,
+        sore: if conn.hurt_cooldown > 0u8 { conn.hurt_cooldown.to_i32() + SORE_AFTER } else { 0 },
+        last_hurt: conn.last_hurt,
+        speed: conn.speed,
+    }
+}
+
+/// @derived net/minecraft/world/entity/player/Player.getAbilities
+priv fn double_may(host: WorldHost, player: u32) -> Abilities {
+    let vm = host.pack.vm.view_of()
+    let may = vm[0u64].object_field(player, "field_7503")
+    Abilities {
+        invulnerable: vm[0u64].number_of(may, "field_7480") != 0,
+        flying: vm[0u64].number_of(may, "field_7479") != 0,
+        may_fly: vm[0u64].number_of(may, "field_7478") != 0,
+        instant: vm[0u64].number_of(may, "field_7477") != 0,
+        fly_speed: vm[0u64].float_of(may, "field_7481"),
+        walk_speed: vm[0u64].float_of(may, "field_7482"),
+    }
+}
+
+/// @derived net/minecraft/world/entity/player/Player
+priv fn body_in_layer(host: WorldHost, player: u32) -> Body {
+    let vm = host.pack.vm.view_of()
+    let eaten = vm[0u64].object_field(player, "field_7493")
+    // Of the entity's data the second is its breath and the tenth its health.
+    let items = vm[0u64].objects_of(vm[0u64].object_field(vm[0u64].object_field(player, "field_6011"), "field_13331"))
+    let moves = vm[0u64].object_field(player, "field_18276")
+    Body {
+        health: if items.len() > 9u64 { vm[0u64].boxed_float(vm[0u64].object_field(items[9u64], "field_13338")) } else { 0.0f32 },
+        food: vm[0u64].number_of(eaten, "field_7756"),
+        saturation: vm[0u64].float_of(eaten, "field_7753"),
+        exhaustion: vm[0u64].float_of(eaten, "field_7752"),
+        level: vm[0u64].number_of(player, "field_7520"),
+        progress: vm[0u64].float_of(player, "field_7510"),
+        points: vm[0u64].number_of(player, "field_7495"),
+        air: if items.len() > 1u64 { vm[0u64].boxed_int(vm[0u64].object_field(items[1u64], "field_13338")) } else { 0 },
+        may: double_may(host, player),
+        guard: vm[0u64].number_of(player, "field_13998"),
+        sore: vm[0u64].number_of(player, "field_6008"),
+        last_hurt: vm[0u64].float_of(player, "field_6253"),
+        speed: [vm[0u64].decimal_of(moves, "field_1352"), vm[0u64].decimal_of(moves, "field_1351"), vm[0u64].decimal_of(moves, "field_1350")],
+    }
+}
+
+/// Makes the double as the player is now. What the layer writes to its client meanwhile is not sent on, the client has it
+/// from the Blood server.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.setHealth, net/minecraft/world/food/FoodData.setFoodLevel
+fn pack_sync_body(conn: ConnState, at: u64, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let now: Body = body_of(conn)
+    let told: Option<Body> = host.pack.side.players[at].body
+    let first: bool = told.is_none()
+    let had: Body = told ?? now
+    host.pack.vm[0u64].set_number_field(player, "field_6012", conn.lived.to_i32())
+    host.pack.vm[0u64].set_number_field(host.pack.vm.view_of()[0u64].object_field(player, "field_6256"), "field_5874", if conn.in_combat { 1i32 } else { 0i32 })
+    // The game itself sets these by the game mode, so they are compared with what is there.
+    if double_may(host, player) != now.may {
+        let may = host.pack.vm.view_of()[0u64].object_field(player, "field_7503")
+        host.pack.vm[0u64].set_number_field(may, "field_7480", if now.may.invulnerable { 1i32 } else { 0i32 })
+        host.pack.vm[0u64].set_number_field(may, "field_7479", if now.may.flying { 1i32 } else { 0i32 })
+        host.pack.vm[0u64].set_number_field(may, "field_7478", if now.may.may_fly { 1i32 } else { 0i32 })
+        host.pack.vm[0u64].set_number_field(may, "field_7477", if now.may.instant { 1i32 } else { 0i32 })
+        host.pack.vm[0u64].set_float_field(may, "field_7481", now.may.fly_speed)
+        host.pack.vm[0u64].set_float_field(may, "field_7482", now.may.walk_speed)
+    }
+    if first || had != now {
+        let eaten = host.pack.vm.view_of()[0u64].object_field(player, "field_7493")
+        if first || had.health != now.health { let _hurt = pack_call(mut host, player, "method_6033", "(F)V", [jvm.jval_float(now.health)])? }
+        if first || had.food != now.food { let _fed = pack_call(mut host, eaten, "method_7580", "(I)V", [.Int { v: now.food }])? }
+        if first || had.saturation != now.saturation { let _filled = pack_call(mut host, eaten, "method_7581", "(F)V", [jvm.jval_float(now.saturation)])? }
+        if first || had.exhaustion != now.exhaustion { host.pack.vm[0u64].set_float_field(eaten, "field_7752", now.exhaustion) }
+        if first || had.level != now.level { host.pack.vm[0u64].set_number_field(player, "field_7520", now.level) }
+        if first || had.progress != now.progress { host.pack.vm[0u64].set_float_field(player, "field_7510", now.progress) }
+        if first || had.points != now.points { host.pack.vm[0u64].set_number_field(player, "field_7495", now.points) }
+        if first || had.air != now.air { let _breathed = pack_call(mut host, player, "method_5855", "(I)V", [.Int { v: now.air }])? }
+        if first || had.guard != now.guard { host.pack.vm[0u64].set_number_field(player, "field_13998", now.guard) }
+        if first || had.sore != now.sore { host.pack.vm[0u64].set_number_field(player, "field_6008", now.sore) }
+        if first || had.last_hurt != now.last_hurt { host.pack.vm[0u64].set_float_field(player, "field_6253", now.last_hurt) }
+        if first || had.speed != now.speed { let _moves = pack_call(mut host, player, "method_18800", "(DDD)V", [jvm.jval_double(now.speed[0u64]), jvm.jval_double(now.speed[1u64]), jvm.jval_double(now.speed[2u64])])? }
+        host.pack.side.players[at].body = .Some(now)
+    }
+    pack_sync_effects(conn, at, player, mut host)?
+}
+
+/// `ClientboundSetEquipmentPacket`, `ClientboundUpdateMobEffectPacket` and `ClientboundRemoveMobEffectPacket`.
+priv const EQUIPMENT_PACKET: str = "net/minecraft/class_2744"
+priv const OWN_EFFECT_PACKETS: [str; 2] = ["net/minecraft/class_2783", "net/minecraft/class_2718"]
+
+/// What the double holds and wears works on it: armour protects it, and the mods hear of the change.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.detectEquipmentUpdates
+fn pack_dress(at: u64, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.pack.side.players[at].dressed { return }
+    host.pack.side.players[at].dressed = true
+    // Clients see it from the Blood server.
+    host.pack.vm[0u64].state.image.world.muted.insert(EQUIPMENT_PACKET.clone())
+    let done = try pack_call(mut host, player, "method_30128", "()V", [])
+    let _unmuted = host.pack.vm[0u64].state.image.world.muted.remove(EQUIPMENT_PACKET)
+    let _dressed = done?
+}
+
+/// Puts the effects on the double that came to the player or were given anew, takes off those that went, and gives every
+/// other as much time as it has left. A mod that gives one again is answered by that time, as the game compares the two.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance.update
+priv fn pack_sync_effects(conn: ConnState, at: u64, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let told: Vec<ActiveEffect> = host.pack.side.players[at].effects.clone()
+    if told == conn.effects { return }
+    let gone: Vec<i32> = []
+    let given: Vec<ActiveEffect> = []
+    for t in told.view_of() {
+        let kept: bool = false
+        for c in conn.effects.view_of() {
+            if c.id != t.id { continue }
+            kept = true
+            if c.amplifier != t.amplifier || c.ambient != t.ambient || c.visible != t.visible || c.icon != t.icon || c.ticks > t.ticks {
+                gone.push(t.id)
+                given.push(c)
+            } else if c.ticks != t.ticks {
+                let holder = pack_effect_holder(c.id, mut host)?
+                let carried = if holder != 0u32 { pack_object(mut host, player, "method_6112", "(Lnet/minecraft/class_6880;)Lnet/minecraft/class_1293;", [.Ref { id: holder }])? } else { 0u32 }
+                if carried != 0u32 { host.pack.vm[0u64].set_number_field(carried, "field_5895", c.ticks) }
+            }
+        }
+        if !kept { gone.push(t.id) }
+    }
+    for c in conn.effects.view_of() {
+        let known: bool = false
+        for t in told.view_of() { if t.id == c.id { known = true } }
+        if !known { given.push(c) }
+    }
+    if !gone.is_empty() || !given.is_empty() {
+        for name in OWN_EFFECT_PACKETS { host.pack.vm[0u64].state.image.world.muted.insert(name.clone()) }
+        let done = try pack_put_effects(player, gone.view_of(), given.view_of(), mut host)
+        for name in OWN_EFFECT_PACKETS { let _unmuted = host.pack.vm[0u64].state.image.world.muted.remove(name) }
+        done?
+    }
+    host.pack.side.players[at].effects = conn.effects.clone()
+}
+
+/// The effect `id` as the game's registry holds it, 0 when no mod made one by that number.
+///
+/// @derived net/minecraft/core/Registry.getHolder
+priv fn pack_effect_holder(id: i32, mut host: WorldHost) -> u32 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.pack.side.effects.lookup(id) is .Some(known) { return known }
+    let registry = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_7923", "field_41174")
+    let kind = pack_object(mut host, registry, "method_10200", "(I)Ljava/lang/Object;", [.Int { v: id }])?
+    if kind == 0u32 { return 0u32 }
+    // The registry holds it for as long as the layer lives.
+    let holder = pack_object(mut host, registry, "method_47983", "(Ljava/lang/Object;)Lnet/minecraft/class_6880;", [.Ref { id: kind }])?
+    host.pack.side.effects.insert(id, holder)
+    holder
+}
+
+/// Takes the effects off the double and puts the others on it, as the game's own `removeEffect` and `forceAddEffect` do.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.forceAddEffect
+priv fn pack_put_effects(player: u32, gone: [i32], given: [ActiveEffect], mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    for id in gone {
+        let holder = pack_effect_holder(id, mut host)?
+        if holder != 0u32 { let _off = pack_call(mut host, player, "method_6016", "(Lnet/minecraft/class_6880;)Z", [.Ref { id: holder }])? }
+    }
+    for e in given {
+        let holder = pack_effect_holder(e.id, mut host)?
+        if holder == 0u32 { continue }
+        let flags: [jvm.JvmVal] = [.Ref { id: holder }, .Int { v: e.ticks }, .Int { v: e.amplifier }, .Int { v: if e.ambient { 1i32 } else { 0i32 } }, .Int { v: if e.visible { 1i32 } else { 0i32 } }, .Int { v: if e.icon { 1i32 } else { 0i32 } }]
+        let made = host.pack.temporary("net/minecraft/class_1293", "(Lnet/minecraft/class_6880;IIZZZ)V", flags)?
+        let _on = pack_call(mut host, player, "method_26082", "(Lnet/minecraft/class_1293;Lnet/minecraft/class_1297;)V", [.Ref { id: made }, .Ref { id: 0u32 }])?
+    }
+}
+
+/// The mods' own effects do on the double what they do each tick; the game's own do theirs on the player.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance.tick
+fn pack_effect_turns(conn: ConnState, player: u32, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if conn.is_dead { return }
+    for e in conn.effects.view_of() {
+        if e.id < own_effects() { continue }
+        let holder = pack_effect_holder(e.id, mut host)?
+        if holder == 0u32 { continue }
+        let kind = pack_object(mut host, holder, "comp_349", "()Ljava/lang/Object;", [])?
+        // The game asks before it counts the tick, which the Blood server has counted; one without end goes by the body's age.
+        let time: i32 = if e.ticks < 0 { conn.lived.to_i32() } else { e.ticks + 1 }
+        if host.pack.number(kind, "method_5552", "(II)Z", [.Int { v: time }, .Int { v: e.amplifier }])? == 0i32 { continue }
+        let stays = pack_call(mut host, kind, "method_5572", "(Lnet/minecraft/class_1309;I)Z", [.Ref { id: player }, .Int { v: e.amplifier }])?
+        if stays is .Some(.Int { v: 0i32 }) { let _off = pack_call(mut host, player, "method_6016", "(Lnet/minecraft/class_6880;)Z", [.Ref { id: holder }])? }
+    }
+}
+
+/// An effect packet the layer wrote for the player: the Blood server holds the effect as the mods left it, flags and all.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.onEffectAdded
+fn pack_take_effect(mut conn: ConnState, packet_id: i32, payload: [u8], mut host: WorldHost) {
+    let .Some(at) = pack_player_at(host, conn.id) else { return }
+    if packet_id == S2C_UPDATE_MOB_EFFECT {
+        let .Some((entity, e)) = read_effect_packet(payload) else { return }
+        if entity != conn.entity_id { return }
+        take_effect(mut conn, e)
+        for i in 0u64..host.pack.side.players[at].effects.len() {
+            if host.pack.side.players[at].effects[i].id == e.id {
+                host.pack.side.players[at].effects[i] = e
+                return
+            }
+        }
+        host.pack.side.players[at].effects.push(e)
+    } else {
+        let .Some((entity, id)) = read_effect_removal(payload) else { return }
+        if entity != conn.entity_id { return }
+        forget_effect(mut conn, id)
+        let mirror: Vec<ActiveEffect> = []
+        for t in host.pack.side.players[at].effects.view_of() { if t.id != id { mirror.push(t) } }
+        host.pack.side.players[at].effects = move mirror
+    }
+}
+
+/// Takes over what the mods' code did to a player's body. Health and food are taken by how much they moved from what the
+/// double was told, so that what the Blood server did meanwhile stays.
+///
+/// @derived net/minecraft/world/food/FoodData.eat, net/minecraft/world/entity/LivingEntity.heal, net/minecraft/world/entity/player/Player.giveExperiencePoints
+fn pack_take_body(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
+    let player: u32 = host.pack.side.players[at].player
+    let .Some(told) = host.pack.side.players[at].body else { return }
+    let now: Body = body_in_layer(host, player)
+    // Something hurt or shoved it, which is when a client is told its speed.
+    let shoved: bool = host.pack.vm.view_of()[0u64].number_of(player, "field_6037") != 0i32
+    if now == told && !shoved { return }
+    host.pack.side.players[at].body = .Some(now)
+    if shoved {
+        host.pack.vm[0u64].set_number_field(player, "field_6037", 0i32)
+        slots[idx].conn.speed = now.speed
+        slots[idx].conn.seen.hurt = true
+        slots[idx].conn.seen.impulse = true
+    }
+    if now.food != told.food || now.saturation != told.saturation {
+        let food: i32 = std.num.min(std.num.max(slots[idx].conn.food + now.food - told.food, 0), 20)
+        let filled: f32 = slots[idx].conn.saturation + now.saturation - told.saturation
+        slots[idx].conn.food = food
+        slots[idx].conn.saturation = if filled < 0.0f32 { 0.0f32 } else if filled > food.to_f32() { food.to_f32() } else { filled }
+        slots[idx].conn.health_untold = true
+    }
+    if now.exhaustion != told.exhaustion {
+        let spent: f32 = slots[idx].conn.exhaustion + now.exhaustion - told.exhaustion
+        slots[idx].conn.exhaustion = if spent < 0.0f32 { 0.0f32 } else if spent > 40.0f32 { 40.0f32 } else { spent }
+    }
+    if now.level != told.level || now.progress != told.progress || now.points != told.points {
+        slots[idx].conn.xp_level = now.level
+        slots[idx].conn.xp_progress = now.progress
+        slots[idx].conn.xp_total = now.points
+        slots[idx].conn.xp_untold = true
+    }
+    if now.air != told.air { show_air(mut slots[idx].conn, now.air) }
+    // A mod that wants the client to know of these has the game say so, in a packet that goes on as it is.
+    if now.may.may_fly != told.may.may_fly { slots[idx].conn.may_fly = .Some(now.may.may_fly) }
+    if now.may.invulnerable != told.may.invulnerable { slots[idx].conn.invulnerable = .Some(now.may.invulnerable) }
+    slots[idx].conn.flying = now.may.flying
+    slots[idx].conn.fly_speed = now.may.fly_speed
+    slots[idx].conn.walk_speed = now.may.walk_speed
+    slots[idx].conn.spawn_guard = now.guard
+    if now.sore != told.sore { slots[idx].conn.hurt_cooldown = std.num.min(std.num.max(now.sore - SORE_AFTER, 0), 255).to_i64().to_u64().to_u8() }
+    slots[idx].conn.last_hurt = now.last_hurt
+    let change: f32 = now.health - told.health
+    if change > 0.0f32 {
+        heal_player(mut slots[idx].conn, change)
+    } else if change < 0.0f32 && !slots[idx].conn.is_dead {
+        let left: f32 = if now.health <= 0.0f32 { 0.0f32 } else { slots[idx].conn.health + change }
+        lose_health(mut slots[idx].conn, left, host)
+    }
+}
+
+/// Health the layer's double has lost. Where it was a blow, the game there has told everybody of it, taken what armour
+/// spared, and in a death written the words, dropped the things and the points by the game rules, and told that too: what is
+/// left is the player's own state.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.die, net/minecraft/world/damagesource/CombatTracker.recordDamage
+priv fn lose_health(mut conn: ConnState, left: f32, host: WorldHost) {
+    let fought = host.pack.vm.view_of()[0u64].object_field(host.pack.side.players[pack_player_at(host, conn.id) ?? 0u64].player, "field_6256")
+    conn.health = if left < 0.0f32 { 0.0f32 } else { left }
+    conn.taking_damage = true
+    conn.last_hurt_at = conn.lived
+    if !conn.in_combat && host.pack.vm.view_of()[0u64].number_of(fought, "field_5874") != 0i32 {
+        conn.in_combat = true
+        conn.combat_began = conn.lived
+    }
+    let told = encode_set_health(conn.health, conn.food, conn.saturation)
+    send_packet(mut conn, S2C_SET_HEALTH, told.view_of())
+    if conn.health > 0.0f32 { return }
+    conn.is_dead = true
+    conn.in_combat = false
+    conn.taking_damage = false
+    // Nothing of theirs is left to drop: the layer has dropped it, or keeps it.
+    conn.death_keeps = .Some(true)
+    if !host.rules.is_on("keepInventory") && conn.game_mode != 3 { forget_learning(mut conn) }
+}
+
+/// Tells the layer the game rules and the difficulty where they have changed, for the mods and the game's code there ask it.
+///
+/// @derived net/minecraft/world/level/GameRules.assignFrom, net/minecraft/world/level/storage/PrimaryLevelData.setDifficulty
+fn pack_sync_rules(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if host.pack.side.difficulty != .Some(host.rules.difficulty) {
+        host.pack.side.difficulty = .Some(host.rules.difficulty)
+        let level = host.pack.static_call("net/minecraft/class_1267", "method_5462", "(I)Lnet/minecraft/class_1267;", [.Int { v: host.rules.difficulty.to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
+        let data = host.pack.vm.view_of()[0u64].object_field(host.pack.vm.view_of()[0u64].state.image.server, "field_24372")
+        let _set = pack_call(mut host, data, "method_208", "(Lnet/minecraft/class_1267;)V", [level])?
+    }
+    if host.pack.side.rules == host.rules.values { return }
+    let rules = pack_object(mut host, host.pack.side.levels[0u64], "method_8450", "()Lnet/minecraft/class_1928;", [])?
+    let all = host.pack.vm.view_of()[0u64].object_field(rules, "field_9196")
+    for key in host.pack.listed(pack_object(mut host, all, "keySet", "()Ljava/util/Set;", [])?)?.view_of() {
+        let name = host.pack.vm.view_of()[0u64].text_of(host.pack.vm.view_of()[0u64].object_field(key, "field_19413"))
+        for i in 0u64..host.rules.names.len() {
+            if host.rules.names[i] != name || i < host.pack.side.rules.len() && host.pack.side.rules[i] == host.rules.values[i] { continue }
+            let rule = pack_object(mut host, all, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: key }])?
+            let text = host.pack.hold(host.pack.vm[0u64].state.heap.alloc_string(host.rules.values[i].clone()))
+            let _set = pack_call(mut host, rule, "method_20777", "(Ljava/lang/String;)V", [.Ref { id: text }])?
+        }
+    }
+    host.pack.side.rules = host.rules.values.clone()
+}
+
+test "a mod's effect is saved by its name and read back, and one no mod names is left out" {
+    let mods: [str] = ["farmersdelight:comfort", "farmersdelight:nourishment"]
+    let fed = ActiveEffect { id: own_effects() + 1, amplifier: 0, ticks: 900 }
+    assert any_effect_name(fed.id, mods) == "farmersdelight:nourishment"
+    assert any_effect_by_name("farmersdelight:nourishment", mods) == .Some(fed.id)
+    assert any_effect_by_name("minecraft:speed", mods) == .Some(0)
+    let root = anvil.NbtCompound.new()
+    root.push("active_effects", effects_tag([fed, ActiveEffect { id: own_effects() + 2, amplifier: 0, ticks: 9 }], mods))
+    let read: Vec<ActiveEffect> = []
+    read_effects(root, mods, mut read)
+    assert read.len() == 1u64 && read[0u64].id == fed.id && read[0u64].ticks == 900
+}
+
+test "a player may do what the game mode says until a mod says otherwise" {
+    let conn = new_conn_state(1u64, 7, 0.0, 64.0, 0.0)
+    conn.game_mode = 0
+    conn.flying = true
+    assert encode_player_abilities(conn.abilities())[0u64] == 0u8
+    conn.may_fly = .Some(true)
+    assert encode_player_abilities(conn.abilities())[0u64] == 6u8
+    conn.game_mode = 1
+    conn.invulnerable = .Some(false)
+    assert encode_player_abilities(conn.abilities())[0u64] == 14u8
+    conn.forget_abilities()
+    assert encode_player_abilities(conn.abilities())[0u64] == 13u8
+    conn.game_mode = 3
+    assert encode_player_abilities(conn.abilities())[0u64] == 7u8
+}
+
+test "the double counts twenty ticks from a blow where the player counts ten" {
+    let conn = new_conn_state(1u64, 7, 0.0, 64.0, 0.0)
+    assert body_of(conn).sore == 0
+    conn.hurt_cooldown = 10u8
+    assert body_of(conn).sore == 20
+    conn.hurt_cooldown = 1u8
+    assert body_of(conn).sore == 11
+}
