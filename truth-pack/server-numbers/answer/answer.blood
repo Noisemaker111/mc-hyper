@@ -137,7 +137,6 @@ pub fn answer_questions(jar: str, asked: str, said: str) -> u8 needs { std.sys.F
     host.day_time = 6000i64
     host.use_recipes(RecipeBook.stock())
     let out = std.bytes.Bytes.with_capacity(1_048_576u64)
-    let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     while a.at < a.text.len() {
         let kind: u8 = a.text[a.at]
         a.at += 1u64
@@ -146,35 +145,8 @@ pub fn answer_questions(jar: str, asked: str, said: str) -> u8 needs { std.sys.F
             a.place = ""
         } else if kind == 81u8 { // Q
             let thing: str = a.word()
-            if thing.starts_with("block/") { a.answer_block(host, mut out, thing) } else if thing.starts_with("block-randomTick/") {
-                let state: u32 = a.number().to_u32()
-                host.dice = JavaRandom.from_long(a.number())
-                random_tick(mut host, mid, state)
-                a.changes(mut host, mut out, false)
-            } else if thing.starts_with("loot-table/") {
-                if host.loot.files.is_empty() {
-                    let _ = host.loot.read_jar(jar)
-                }
-                a.loot(mut host.loot, mut host.books.extras, thing[11u64..thing.len()].clone(), mut out)
-            } else if thing.starts_with("brewing/") {
-                a.brewing(host.books, mut out)
-            } else if thing.starts_with("attribute/") {
-                a.attribute(mut out)
-            } else if thing.starts_with("recipe/") {
-                a.recipe(host.books, mut out)
-            } else if thing.starts_with("item/") || thing.starts_with("item-use/") || thing.starts_with("item-getUseDuration/") || thing.starts_with("item-finishUsingItem/") || thing.starts_with("item-canAttackBlock/") || thing.starts_with("item-hurtEnemy/") || thing.starts_with("item-postHurtEnemy/") || thing.starts_with("item-onDestroyed/") || thing.starts_with("item-updateCustomBlockEntityTag/") {
-                a.answer_item(mut host, mut slots, mut out, thing)
-            } else if thing.starts_with("effect-attribute/") || thing.starts_with("effect-shouldApplyEffectTickThisTick/") {
-                a.answer_power(mut out, thing)
-            } else if thing.starts_with("item-useOn/") {
-                a.answer_click(mut host, mut slots, mut out)
-            } else if thing.starts_with("advancement") && a.answer_progress(mut host, mut slots, jar, mut out, thing) {
-            } else if thing.starts_with("entity") && a.answer_mob(mut host, mut slots, jar, mut out, thing) {
-            } else if a.answer_word(mut host, mut out, thing) {
-            } else if thing.starts_with("block-canSurvive/") || thing.starts_with("block-neighborChanged/") || thing.starts_with("block-onPlace/") || thing.starts_with("block-tick/") || thing.starts_with("block-updateShape/") {
-                a.answer_update(mut host, mut out, thing)
-            } else {
-                // The server has no function to ask, or nobody has said which: never right, not even where vanilla does nothing.
+            if !a.dispatch(mut host, mut slots, jar, mut out, thing) {
+                // Unknown questions stay wrong even where vanilla does nothing.
                 out.push_byte(63u8)
             }
             out.push_byte(10u8)

@@ -99,14 +99,22 @@ public class Digging {
                 ///
                 /// @derived net/minecraft/world/entity/player/Player.hasCorrectToolForDrops
                 pub fn digs_1211(state: u16, item: i32) -> (f32, bool) {
+                    let (speed, correct, free) = tool_rule_1211(state, item)
+                    (speed, free || correct)
+                }
+
+                /// Speed, the tool's own suitability for drops, and whether even an empty hand gets the drops.
+                ///
+                /// @derived net/minecraft/world/item/component/Tool.isCorrectForDrops
+                pub fn tool_rule_1211(state: u16, item: i32) -> (f32, bool, bool) {
                     let row: u64 = DIG_RUN_KIND[dig_run(state)].to_u64() * %du64
                     let free: bool = DIG_KINDS[row] == 0u8
                     for i in 0u64..%du64 {
                         if DIG_TOOLS[i] != item { continue }
                         let how: u8 = DIG_KINDS[row + 1u64 + i]
-                        return ((how / 2u8).to_f32() / 2.0f32, free || how %% 2u8 == 1u8)
+                        return ((how / 2u8).to_f32() / 2.0f32, how %% 2u8 == 1u8, free)
                     }
-                    (1.0f32, free)
+                    (1.0f32, false, free)
                 }
                 """.formatted(starts.size(), tools.size() + 1, tools.size()));
         Files.writeString(Path.of(args[0]), out);
