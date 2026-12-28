@@ -685,9 +685,34 @@ pub fn pack_keep_tiles(all: bool, mut host: WorldHost) needs { std.sys.Fs, jvm.A
 ///
 /// @derived net/minecraft/server/commands/data/BlockDataAccessor.getData
 pub fn pack_ready_tiles(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    if host.pack.side.stale.is_empty() { return }
-    if (try pack_keep_tiles(true, mut host)) is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block entity could not be read: $why") }
+    let ready = try {
+        pack_stale_unsaved(mut host)?
+        pack_keep_tiles(true, mut host)?
+    }
+    if ready is .Err(.Stopped { why }) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block entity could not be read: $why") }
     host.pack.let_go()
+}
+
+/// A mod may say no more of a change to its block entity than that the chunk wants saving (Mekanism's machines do), and
+/// stock then writes every block entity of that chunk.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.setUnsaved, net/minecraft/server/level/ChunkMap.save
+priv fn pack_stale_unsaved(mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    if !host.pack.runs() { return }
+    let chunks: Vec<(jvm.PackPlace, u32)> = []
+    for at in host.pack.vm.view_of()[0u64].state.image.world.chunks.keys().view_of() { chunks.push((at, host.pack.vm.view_of()[0u64].state.image.world.chunks.lookup(at) ?? 0u32)) }
+    for (at, chunk) in chunks {
+        if host.pack.vm.view_of()[0u64].number_of(chunk, "field_34537") == 0i32 { continue }
+        host.pack.vm[0u64].set_number_field(chunk, "field_34537", 0i32)
+        let tiles = host.pack.vm.view_of()[0u64].object_field(chunk, "field_34543")
+        let keys = host.pack.object(tiles, "keySet", "()Ljava/util/Set;", [])?
+        for place in host.pack.listed(keys)?.view_of() {
+            let x: i32 = host.pack.number(place, "method_10263", "()I", [])?
+            let y: i32 = host.pack.number(place, "method_10264", "()I", [])?
+            let z: i32 = host.pack.number(place, "method_10260", "()I", [])?
+            host.pack.side.stale.push(jvm.PackPlace { dim: at.dim, x, y, z })
+        }
+    }
 }
 
 /// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer.write
