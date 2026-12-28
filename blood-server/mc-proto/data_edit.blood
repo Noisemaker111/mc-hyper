@@ -12,6 +12,11 @@ priv fn edit_list(mut tag: anvil.NbtTag, change: DataEdit) -> Result<i32, str> {
     let .List { list } = tag.clone() else { return .Err(refused("commands.data.modify.expected_list", [compact_tag(tag)])) }
     let n = list.items.len().to_i64()
     let index = if change.index < 0i64 { n + change.index + 1i64 } else { change.index }
+    // A typed list rejects an incompatible value before touching the index.
+    if list.element_type != anvil.TAG_END {
+        let fits = for v in change.values.view_of() { if v.id() == list.element_type { break true } } else { false }
+        if !fits { return .Ok(0) }
+    }
     if index < 0i64 || index > n { return .Err(refused("commands.data.modify.invalid_index", ["$index"])) }
     let all: Vec<anvil.NbtTag> = []
     for i in 0u64..index.to_u64() { all.push(list.items[i].clone()) }

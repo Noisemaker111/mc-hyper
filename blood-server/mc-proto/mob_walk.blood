@@ -1,0 +1,299 @@
+/// How a walker gets somewhere: a random place worth going to, the way there (`mc_rules.find_path`), the following of it,
+/// and the push the legs give.
+namespace mc_proto
+
+priv const MOVE_WAITS: u8 = 0u8
+priv const MOVE_TO: u8 = 1u8
+priv const MOVE_JUMPS: u8 = 2u8
+
+/// What one mob's navigation and move control hold.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation
+/// @derived net/minecraft/world/entity/ai/control/MoveControl
+pub struct Walk {
+    pub path: Vec<mc_rules.BlockPos> = []
+    pub next: u64 = 0u64
+    pub pace: f64 = 0.0
+    pub ticks: i32 = 0
+    pub checked_at: i32 = 0
+    pub checked: [f64; 3] = [0.0; 3]
+    pub op: u8 = 0u8
+    pub wanted: [f64; 3] = [0.0; 3]
+    /// How hard the legs push forward this tick, which is also the mob's speed.
+    pub forward: f32 = 0.0f32
+}
+
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isDone
+pub fn walk_done(w: Walk) -> bool { w.next >= w.path.len() }
+
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.stop
+pub fn walk_stop(mut w: Walk) {
+    w.path = []
+    w.next = 0u64
+}
+
+/// What the kind's navigation can do, from its row of `walkers_1211`; nothing for one that does not walk on the ground.
+///
+/// @derived net/minecraft/world/entity/Mob.createNavigation
+pub fn walker_of(mut host: WorldHost, mi: u64) -> Option<mc_rules.Walker> {
+    let mv = host.mobs.mobs.view_of()
+    let kind: u8 = mv.kind[mi]
+    let mine: str = "${mc_tick.mob_kind_name(kind)} "
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    let wet: bool = mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0
+    for row in walkers_1211().split("|") {
+        if !row.starts_with(mine) { continue }
+        let told = row[mine.len()..row.len()].clone().split(",")
+        let costs: [f32; 26] = mc_rules.path_costs()
+        for i in 3u64..told.len() {
+            let pair = told[i].split(":")
+            let at: u64 = row_number(pair[0u64]).to_i64().to_u64()
+            costs[at] = row_number(pair[1u64]).to_f32()
+        }
+        return .Some(mc_rules.Walker {
+            x, y, z, width: mob_width(kind).to_f32(), height: mob_height(kind).to_f32(), max_fall: row_number(told[2u64]).to_i64().to_i32(),
+            on_ground: grounded, in_water: wet, floats: told[0u64] == "1", opens_doors: told[1u64] == "1", costs,
+        })
+    }
+    .None
+}
+
+/// @derived net/minecraft/util/Mth.sin
+@overflow(wrap)
+fn game_sin(f: f32) -> f32 {
+    let step: i32 = (f * 10430.378f32).to_i64().to_i32() & 65535
+    std.f64.sin(step.to_f64() * std.f64.PI * 2.0 / 65536.0).to_f32()
+}
+
+/// @derived net/minecraft/util/Mth.cos
+@overflow(wrap)
+fn game_cos(f: f32) -> f32 {
+    let step: i32 = (f * 10430.378f32 + 16384.0f32).to_i64().to_i32() & 65535
+    std.f64.sin(step.to_f64() * std.f64.PI * 2.0 / 65536.0).to_f32()
+}
+
+priv fn walk_block(host: WorldHost, x: i32, y: i32, z: i32) -> u32 { host.get_block_in_dim(DIM_OVERWORLD, mc_world.BlockPos { x, y, z }) catch { _ => mc_world.AIR_STATE } }
+
+priv fn walk_boxes(state: u32) -> Vec<mc_rules.Box> {
+    let boxes: Vec<mc_rules.Box> = []
+    if state != mc_world.AIR_STATE { mc_rules.push_boxes(mut boxes, state, mc_rules.BlockPos { x: 0, y: 0, z: 0 }, false) }
+    move boxes
+}
+
+/// Whether a block is one a mob cannot be put inside.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isSolid
+priv fn walk_solid(state: u32) -> bool { !walk_boxes(state).is_empty() }
+
+/// Whether a walker can end up on this block: a whole, opaque one.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isStableDestination
+priv fn stable_ground(state: u32) -> bool {
+    let boxes = walk_boxes(state)
+    if boxes.len() != 1u64 { return false }
+    let b: mc_rules.Box = boxes[0u64]
+    let name: str = mc_world.state_name(state)
+    b.lo[0u64] == 0.0 && b.lo[1u64] == 0.0 && b.lo[2u64] == 0.0 && b.hi[0u64] == 1.0 && b.hi[1u64] == 1.0 && b.hi[2u64] == 1.0
+        && !name.ends_with("glass") && !name.ends_with("_leaves") && !name.ends_with("ice")
+}
+
+/// How much a mob likes a place: an animal grass, then light; a monster the dark.
+///
+/// @derived net/minecraft/world/entity/animal/Animal.getWalkTargetValue
+/// @derived net/minecraft/world/entity/monster/Monster.getWalkTargetValue
+priv fn liked(mut host: WorldHost, kind: u8, x: i32, y: i32, z: i32) -> f32 {
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    let monster: bool = mc_world.entity_is(id, "h")
+    let animal: bool = !monster && mc_world.entity_is(id, "a")
+    if !monster && !animal { return 0.0f32 }
+    let under: u32 = walk_block(host, x, y - 1, z)
+    if animal && (under == mc_world.GRASS_BLOCK_STATE || under + 1u32 == mc_world.GRASS_BLOCK_STATE) { return 10.0f32 }
+    let open: bool = y >= host.surface_y_at(x, z)
+    let level: u8 = std.num.max(if open { overworld_sky_light_for_time(host.day_time) } else { 0u8 }, compute_block_light_at(host, mc_world.BlockPos { x, y, z }))
+    let part: f32 = level.to_i32().to_f32() / 15.0f32
+    let cost: f32 = part / (4.0f32 - 3.0f32 * part) - 0.5f32
+    if monster { 0.0f32 - cost } else { cost }
+}
+
+/// The best liked of ten places picked at random within `reach` to the side and `climb` up or down. On `land` a place inside
+/// a block is lifted out of it.
+///
+/// @derived net/minecraft/world/entity/ai/util/LandRandomPos.getPos
+/// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPos
+pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool) -> Option<[f64; 3]> {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let best: f32 = 0.0f32
+    let found: Option<[f64; 3]> = .None
+    for _ in 0i32..10i32 {
+        let dx: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
+        let dy: i32 = java_next_int(mut dice, 2 * climb + 1) - climb
+        let dz: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
+        let x: i32 = floor_f64_i32(dx.to_f64() + who.x)
+        let y: i32 = floor_f64_i32(dy.to_f64() + who.y)
+        let z: i32 = floor_f64_i32(dz.to_f64() + who.z)
+        if y < who.lowest || y > 320 || host.chunk_index.lookup(mc_world.BlockPos { x, y, z }.chunk_pos()).is_none() { continue }
+        if !stable_ground(walk_block(host, x, y - 1, z)) { continue }
+        if land {
+            while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
+            let state: u32 = walk_block(host, x, y, z)
+            if mc_world.is_water_state(state) { continue }
+        }
+        let under_cost: u8 = mc_rules.path_kind_at(host, DIM_OVERWORLD, x, y, z, who.lowest)
+        if who.costs[under_cost.to_u64()] != 0.0f32 { continue }
+        let worth: f32 = liked(mut host, kind, x, y, z)
+        if found.is_none() || worth > best {
+            best = worth
+            found = .Some([x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5])
+        }
+    }
+    found
+}
+
+/// Finds the way to a place and sets off along it at `pace` times the mob's speed.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/GroundPathNavigation.createPath
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
+pub fn walk_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64) -> bool {
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    if !who.on_ground && !who.in_water && mob_fluid_height(host, mi, FLUID_LAVA_KIND) <= 0.0 { return false }
+    let x: i32 = floor_f64_i32(to[0u64])
+    let y: i32 = floor_f64_i32(to[1u64])
+    let z: i32 = floor_f64_i32(to[2u64])
+    if walk_block(host, x, y, z) == mc_world.AIR_STATE {
+        let under: i32 = y - 1
+        while under > who.lowest && walk_block(host, x, under, z) == mc_world.AIR_STATE { under -= 1 }
+        if under > who.lowest { y = under + 1 }
+    } else {
+        while y < 320 && walk_solid(walk_block(host, x, y, z)) { y += 1 }
+    }
+    let range: f32 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE).to_f32()
+    let found = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x, y, z }, 1, range)
+    let same: bool = found.nodes.len() == w.path.len() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
+    if !same {
+        w.path = found.nodes.clone()
+        w.next = 0u64
+    }
+    if walk_done(w) { return false }
+    w.pace = pace
+    w.checked_at = w.ticks
+    w.checked = [who.x, std.f64.floor(who.y + 0.5), who.z]
+    true
+}
+
+/// The point the mob makes for while its next place is this node.
+///
+/// @derived net/minecraft/world/level/pathfinder/Path.getEntityPosAtNode
+priv fn node_point(node: mc_rules.BlockPos, kind: u8) -> [f64; 3] {
+    let middle: f64 = std.f64.floor(mob_width(kind) + 1.0) * 0.5
+    [node.x.to_f64() + middle, node.y.to_f64(), node.z.to_f64() + middle]
+}
+
+/// One tick of the navigation: on to the next place once near enough to this one, and the move control told where.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.tick
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.followThePath
+pub fn walk_tick(host: WorldHost, mut w: Walk, mi: u64) {
+    w.ticks += 1
+    if walk_done(w) { return }
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    let feet: [f64; 3] = [x, std.f64.floor(y + 0.5), z]
+    let wide: f32 = mob_width(kind).to_f32()
+    let near: f64 = (if wide > 0.75f32 { wide / 2.0f32 } else { 0.75f32 - wide / 2.0f32 }).to_f64()
+    let node: mc_rules.BlockPos = w.path[w.next]
+    if grounded || mob_fluid_height(host, mi, FLUID_WATER_KIND) > 0.0 {
+        let close: bool = std.f64.abs(x - (node.x.to_f64() + 0.5)) < near && std.f64.abs(z - (node.z.to_f64() + 0.5)) < near && std.f64.abs(y - node.y.to_f64()) < 1.0
+        if close || passed_node(w, node, feet) { w.next += 1u64 }
+        if w.ticks - w.checked_at > 100 {
+            let speed: f32 = if w.forward >= 1.0f32 { w.forward } else { w.forward * w.forward }
+            let least: f64 = (speed * 100.0f32 * 0.25f32).to_f64()
+            if far_apart(feet, w.checked) < least * least { walk_stop(mut w) }
+            w.checked_at = w.ticks
+            w.checked = feet
+        }
+    }
+    if walk_done(w) { return }
+    let point: [f64; 3] = node_point(w.path[w.next], kind)
+    let under: u32 = walk_block(host, floor_f64_i32(point[0u64]), floor_f64_i32(point[1u64]) - 1, floor_f64_i32(point[2u64]))
+    let height: f64 = if under == mc_world.AIR_STATE { point[1u64] } else {
+        let top: f64 = 0.0
+        for b in walk_boxes(under).view_of() { top = std.f64.max(top, b.hi[1u64]) }
+        std.f64.floor(point[1u64]) - 1.0 + top
+    }
+    w.wanted = [point[0u64], height, point[2u64]]
+    if w.op != MOVE_JUMPS { w.op = MOVE_TO }
+}
+
+/// Whether the node is behind the mob already: close, and the one after it lies the other way.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.shouldTargetNextNodeInDirection
+priv fn passed_node(w: Walk, node: mc_rules.BlockPos, feet: [f64; 3]) -> bool {
+    if w.next + 1u64 >= w.path.len() { return false }
+    let here: [f64; 3] = [node.x.to_f64() + 0.5, node.y.to_f64(), node.z.to_f64() + 0.5]
+    if far_apart(feet, here) >= 4.0 { return false }
+    let after: mc_rules.BlockPos = w.path[w.next + 1u64]
+    let a: [f64; 3] = [here[0u64] - feet[0u64], here[1u64] - feet[1u64], here[2u64] - feet[2u64]]
+    let b: [f64; 3] = [after.x.to_f64() + 0.5 - feet[0u64], after.y.to_f64() - feet[1u64], after.z.to_f64() + 0.5 - feet[2u64]]
+    let far_here: f64 = a[0u64] * a[0u64] + a[1u64] * a[1u64] + a[2u64] * a[2u64]
+    let far_after: f64 = b[0u64] * b[0u64] + b[1u64] * b[1u64] + b[2u64] * b[2u64]
+    (far_after < far_here || far_here < 0.5) && a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] < 0.0
+}
+
+/// One tick of the move control: turns to where it is wanted and sets the legs going; true when it must jump to get there.
+///
+/// @derived net/minecraft/world/entity/ai/control/MoveControl.tick
+pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
+    let speed: f32 = (w.pace * walking_speed(mut host, mi)).to_f32()
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let yaw: f32 = mv.yaw[mi]
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    if w.op == MOVE_JUMPS {
+        w.forward = speed
+        if grounded { w.op = MOVE_WAITS }
+        return false
+    }
+    if w.op != MOVE_TO {
+        w.forward = 0.0f32
+        return false
+    }
+    w.op = MOVE_WAITS
+    let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
+    if dx * dx + dy * dy + dz * dz < 2.5000003e-7 {
+        w.forward = 0.0f32
+        return false
+    }
+    let degrees: f64 = 180.0 / std.f32.to_f64(std.f64.PI.to_f32())
+    let wanted: f32 = (game_atan2(dz, dx) * degrees).to_f32() - 90.0f32
+    let turned: f32 = turned_towards(yaw, wanted, 90.0f32)
+    if turned < 0.0f32 { turned += 360.0f32 } else if turned > 360.0f32 { turned -= 360.0f32 }
+    let turn = host.mobs.mobs.view_of_mut()
+    turn.yaw[mi] = turned
+    w.forward = speed
+    let (bx, by, bz): (i32, i32, i32) = (floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z))
+    let state: u32 = walk_block(host, bx, by, bz)
+    let top: f64 = -1.0
+    for b in walk_boxes(state).view_of() { top = std.f64.max(top, b.hi[1u64]) }
+    let name: str = mc_world.state_name(state)
+    let climbs: bool = dy > 0.6 && dx * dx + dz * dz < std.num.max(1.0, mob_width(kind))
+    if climbs || top >= 0.0 && y < top + by.to_f64() && !name.ends_with("_door") && !name.ends_with("_fence") {
+        w.op = MOVE_JUMPS
+        return true
+    }
+    false
+}
+
+/// What the legs of the mob in slot `mi` give it to travel by, and the speed that goes with it.
+///
+/// @derived net/minecraft/world/entity/Entity.moveRelative
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+pub fn walk_push(host: WorldHost, mi: u64) -> Option<([f64; 3], f32)> {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].id != host.mobs.mobs.view_of().id[mi] { return .None }
+    let forward: f32 = host.mech.minds[mi].walk.forward
+    if forward == 0.0f32 { return .None }
+    let turn: f32 = host.mobs.mobs.view_of().yaw[mi] * (std.f64.PI.to_f32() / 180.0f32)
+    let ahead: f64 = (forward * 0.98f32).to_f64()
+    .Some(([0.0 - ahead * std.f32.to_f64(game_sin(turn)), 0.0, ahead * std.f32.to_f64(game_cos(turn))], forward))
+}
