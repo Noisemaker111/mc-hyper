@@ -770,8 +770,11 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
             for i in 0i32..=pick {
                 let .Some(e) = effects.next_elem()? else { break }
                 if i != pick { continue }
-                st.data.stew_ticks = whole(e.field("duration")?, mut ctx)? * 20
-                if effect_by_name("minecraft:${plain_name(e.field("type")?.as_str()?)}") is .Some(id) { st.data.stew = id + 1 }
+                let kind: str = plain_name(e.field("type")?.as_str()?)
+                // Seconds, but for an effect that acts at once the number is the ticks themselves.
+                let each: i32 = if kind == "instant_health" || kind == "instant_damage" || kind == "saturation" { 1 } else { 20 }
+                st.data.stew_ticks = whole(e.field("duration")?, mut ctx)? * each
+                if effect_by_name("minecraft:$kind") is .Some(id) { st.data.stew = id + 1 }
             }
         },
         "set_nbt" => {
@@ -786,6 +789,20 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
         "set_data" => {
             let number: i32 = whole(f.field("data")?, mut ctx)?
             if item_of_any(data, ctx.old_item, number) is .Some(item) { st.item_id = item }
+        },
+        // The game's own tables set only a trim this way.
+        "set_components" => {
+            let comps = f.field("components")?
+            loop {
+                let .Some(e) = comps.next_field()? else { break }
+                if plain_name(e.key_str()?) == "trim"
+                    && trim_named(e.value.field("material")?.as_str()?, e.value.field("pattern")?.as_str()?) is .Some(trim)
+                {
+                    st.data.trim = trim
+                } else {
+                    ctx.unbuilt.push("component ${e.key_str()?}")
+                }
+            }
         },
         "copy_components" | "copy_name" | "copy_nbt" | "set_contents" => {},
         other => { ctx.unbuilt.push("function $other") },
