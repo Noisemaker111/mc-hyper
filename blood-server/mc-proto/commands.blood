@@ -285,7 +285,7 @@ priv fn locate_command(tokens: [str], actor_idx_opt: Option<u64>, slots: [Sessio
 /// `/setblock <x y z> <block>` and `/fill <x y z> <x y z> <block>`, absolute coordinates.
 ///
 /// @derived net/minecraft/server/commands/FillCommand.fillBlocks
-priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let dim: u8 = asker.dim
     let line: str = std.text.join(tokens.to_vec(), " ")
     let corners: u64 = if fill { 2u64 } else { 1u64 }
@@ -332,9 +332,11 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 let broke: bool = how == "destroy" && !mc_world.is_air_state(old)
                 if broke {
                     host.swap_dim(dim)
-                    drop_block_contents(mut slots, mut host, dim, pos)
+                    // A mod's block is broken by the mod's code, contents and all.
+                    let by_mod: bool = pack_shatter(mut slots, dim, pos, mut host)
+                    if !by_mod { drop_block_contents(mut slots, mut host, dim, pos) }
                     host.swap_dim(dim)
-                    break_block(mut host, pos, old, true)
+                    if !by_mod { break_block(mut host, pos, old, true) }
                     old = get_block_or_air(host, pos)
                 }
                 let shaped: u32 = shaped_by_neighbors(mut host, pos, state)

@@ -1252,6 +1252,33 @@ priv fn pack_deed(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut hos
     }
 }
 
+/// A command breaks a mod's block, with nobody digging: the mod's own code says what drops and what goes with it.
+/// False when it is not a mod's.
+///
+/// @derived net/minecraft/world/level/Level.destroyBlock
+pub fn pack_shatter(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let there: u32 = (try host.get_block_in_dim(dim, pos)) .unwrap_or(mc_world.AIR_STATE)
+    if !is_pack_state(host, there) || host.pack.side.levels.is_empty() { return false }
+    let done = try pack_shatter_block(mut slots, dim, pos, mut host)
+    host.pack.let_go()
+    if done is .Err(.Stopped { why }) {
+        host.pack.error = why.clone()
+        std.sys.Stdio.eprintln("mchyper-blood: the pack could not break the block at ${pos.x} ${pos.y} ${pos.z}: $why")
+        return false
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/LevelWriter.destroyBlock
+priv fn pack_shatter_block(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack_sync_blocks(mut host)?
+    let level: u32 = host.pack.side.levels[dim.to_u64()]
+    let where_at = pack_pos(mut host, pos)?
+    let _broke = pack_call(mut host, level, "method_22352", "(Lnet/minecraft/class_2338;Z)Z", [.Ref { id: where_at }, .Int { v: 1i32 }])?
+    pack_take_world(mut slots, mut host)?
+    pack_pass_packets(mut slots, mut host)?
+}
+
 /// The game's own object for a state of the Blood server's.
 ///
 /// @derived net/minecraft/world/level/block/Block.stateById
