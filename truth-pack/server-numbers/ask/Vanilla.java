@@ -18,19 +18,38 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 final class Vanilla {
     /** The test server insists on a test; this one is never run. */
     static final TestFunction NOTHING = new TestFunction("none", "none", "none", 1, 0L, false, t -> {});
-    static GameTestServer server;
+    static net.minecraft.server.MinecraftServer server;
     static ServerLevel level;
     static RegistryAccess.Frozen registries;
 
     static void boot(Path scratch) throws Exception {
+        published();
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         Files.createDirectories(scratch);
         var access = LevelStorageSource.createDefault(scratch).validateAndCreateAccess("asked");
-        server = GameTestServer.create(Thread.currentThread(), access, vanillaOnly(ServerPacksSource.createPackRepository(access)), List.of(NOTHING), new BlockPos(0, 100, 0));
-        if (!server.initServer()) throw new IllegalStateException("vanilla's level was not made");
+        server = Maker.make(access);
         level = server.overworld();
         registries = server.registryAccess();
+    }
+
+    /** In a class of its own, so that the test server is not loaded before it is changed. */
+    private static final class Maker {
+        static net.minecraft.server.MinecraftServer make(LevelStorageSource.LevelStorageAccess access) throws Exception {
+            var made = GameTestServer.create(Thread.currentThread(), access, vanillaOnly(ServerPacksSource.createPackRepository(access)), List.of(NOTHING), new BlockPos(0, 100, 0));
+            if (!made.initServer()) throw new IllegalStateException("vanilla's level was not made");
+            return made;
+        }
+    }
+
+    /** A server people play on is open to others and dedicated, and commands ask (a reload builds those of a dedicated one only then): the test server says no twice, and is made to say yes before it is loaded. */
+    private static void published() throws Exception {
+        var file = java.lang.classfile.ClassFile.of();
+        byte[] was; try (var in = Vanilla.class.getResourceAsStream("/net/minecraft/gametest/framework/GameTestServer.class")) { was = in.readAllBytes(); }
+        byte[] now = file.transformClass(file.parse(was), java.lang.classfile.ClassTransform.transformingMethodBodies(m -> m.methodName().equalsString("isPublished") || m.methodName().equalsString("isDedicatedServer"), new java.lang.classfile.CodeTransform() {
+            @Override public void accept(java.lang.classfile.CodeBuilder b, java.lang.classfile.CodeElement e) { if (e instanceof java.lang.classfile.instruction.ConstantInstruction) b.iconst_1(); else b.with(e); }
+        }));
+        java.lang.invoke.MethodHandles.privateLookupIn(TestFunction.class, java.lang.invoke.MethodHandles.lookup()).defineClass(now);
     }
 
     /** The test server switches on every pack it is offered, those of the experiments too, which a world has off. */
