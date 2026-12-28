@@ -47,7 +47,10 @@ final class Watch {
 
     static String number(double v) {
         if (Double.isNaN(v) || Double.isInfinite(v)) return String.valueOf(v);
-        String s = String.format(Locale.ROOT, "%.4f", v).replaceAll("0+$", "").replaceAll("\\.$", "");
+        if (v == Math.rint(v) && Math.abs(v) < 1e15) return String.valueOf((long) v);
+        String s = String.format(Locale.ROOT, "%.4f", v);
+        int end = s.length(); while (s.charAt(end - 1) == '0') end--; if (s.charAt(end - 1) == '.') end--;
+        s = s.substring(0, end);
         return s.equals("-0") ? "0" : s;
     }
     static String word(String s) { return s.replace("minecraft:", "").replaceAll("\\s", "_"); }
@@ -57,7 +60,7 @@ final class Watch {
             case CompoundTag c -> { for (String k : c.getAllKeys()) flat(at.isEmpty() ? word(k) : at + "." + word(k), c.get(k), out); }
             case CollectionTag<?> l when !l.isEmpty() || !(l instanceof ListTag) -> { for (int i = 0; i < l.size(); i++) flat(at + "." + i, (Tag) l.get(i), out); }
             case NumericTag n -> out.put(at, n instanceof DoubleTag || n instanceof FloatTag ? number(n.getAsDouble()) : n.getAsNumber().toString());
-            case StringTag s -> out.put(at, word(s.getAsString()));
+            case StringTag s -> out.put(at, word(s.getAsString()).replaceAll("\\[\\d\\d:\\d\\d:\\d\\d\\]", "[clock]"));
             default -> {}
         }
     }
@@ -69,6 +72,8 @@ final class Watch {
     static void strengths(Entity e, CompoundTag tag, Map<String, String> out) {
         // Effects likewise.
         if (tag.get("active_effects") instanceof ListTag all) { for (Tag one : all) flat("effect." + word(((CompoundTag) one).getString("id")), one, out); tag.remove("active_effects"); }
+        // What is said of somebody lies in the order of where its kinds lie in memory.
+        if (tag.get("Gossips") instanceof ListTag all) { var by = new ArrayList<Tag>(all); by.sort(Comparator.comparing(Tag::toString)); all.clear(); all.addAll(by); }
         // An attribute is written once somebody has looked it up; said only when it is not what its kind starts with.
         if (e instanceof LivingEntity l && tag.get("attributes") instanceof ListTag list) {
             var born = net.minecraft.world.entity.ai.attributes.DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) l.getType());
@@ -122,6 +127,8 @@ final class Watch {
     /** Sets every die an act can throw but a creature's own: the level's, the one all sensors share, each loot table's sequence, and Java's. */
     static void dice(long seed) {
         level.random.setSeed(seed);
+        // Which column of a chunk is ticked goes by a number of the level's own, begun by a die no seed reaches.
+        Vanilla.set(net.minecraft.world.level.Level.class, level, "randValue", (int) seed);
         ((net.minecraft.util.RandomSource) Vanilla.get(net.minecraft.world.entity.ai.sensing.Sensor.class, null, "RANDOM")).setSeed(seed);
         level.getRandomSequences().clear();
         level.getRandomSequences().setSeedDefaults((int) seed, false, false);
@@ -220,6 +227,8 @@ final class Watch {
     interface Act { Map<String, String> run() throws Throwable; }
     static final Map<String, Integer> refused = new TreeMap<>();
     static int unsteady;
+    /** How often one is asked before it is believed; a family too long for three asks twice, and the second recording is what else would show it. */
+    static int times = 3;
     /** Asks three times. What comes out otherwise each time hangs on dice vanilla throws as a creature is made, which no seed reaches: that is not asked for,
      *  and what is left is written down. Null when vanilla itself cannot do it. */
     static String thrice(String what, Act act) { return thrice(what, null, act); }
@@ -227,7 +236,7 @@ final class Watch {
     static String thrice(String what, Map<String, String> once, Act act) {
         Map<String, String> sure = once == null ? null : new TreeMap<>(once);
         // Where one value wavers others may, that came out alike three times by chance: then it is asked ten times.
-        for (int n = once == null ? 0 : 1; n < 3 || n < 10 && sure.containsValue("?"); n++) {
+        for (int n = once == null ? 0 : 1; n < times || n < 10 && sure.containsValue("?"); n++) {
             Map<String, String> got;
             try { got = act.run(); }
             catch (Throwable t) { var c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null ? t.getCause() : t; refused.merge(what + ": " + c.getClass().getSimpleName() + " " + String.valueOf(c.getMessage()).split("\n")[0], 1, Integer::sum); return null; }
