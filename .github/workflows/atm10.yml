@@ -46,15 +46,18 @@ jobs:
             .runs/atm10-record/server.log
           include-hidden-files: true
           if-no-files-found: warn
+  # The parts of the score are asked side by side, each on a machine of its own, and judged together.
   score:
     if: github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [blocks, 'items,creatures,dimensions,commands', 'crafting,cooking', 'recipes,machines']
     concurrency:
-      group: atm10-score
+      group: atm10-score-${{ matrix.part }}
       cancel-in-progress: false
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -73,19 +76,38 @@ jobs:
       - name: Room past this machine's 16 GB
         run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
       - name: Ask our server
-        run: bun truth-pack/atm10/score.ts --out "$RUNNER_TEMP/out"
+        run: bun truth-pack/atm10/score.ts --only "${{ matrix.part }}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atm10-ours-${{ strategy.job-index }}
+          path: |
+            .runs/atm10-score/server*.log
+            .runs/atm10-score/ours.json
+            .runs/atm10-score/stops.json
+          include-hidden-files: true
+          if-no-files-found: warn
+  publish:
+    needs: score
+    if: always() && needs.score.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: atm10-ours-*
+          path: ${{ runner.temp }}/parts
+      - name: Judge the parts together
+        run: bun truth-pack/atm10/score.ts --join "$RUNNER_TEMP/parts" --out "$RUNNER_TEMP/out"
       - name: Publish trunk's score
         if: github.ref_name == 'hyper-v1'
         run: |
           cd "$RUNNER_TEMP/out"
           git init -q -b score-atm10 . && git add . && git -c user.name=atm10 -c user.email=atm10@localhost commit -qm "ATM10 score at ${GITHUB_SHA::9}"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" score-atm10
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: atm10-ours
-          path: |
-            .runs/atm10-score/server*.log
-            .runs/atm10-score/ours.json
-          include-hidden-files: true
-          if-no-files-found: warn
