@@ -242,7 +242,12 @@ pub fn ModPack.serve(mut pack: ModPack, mut conn: ConnState) needs { std.sys.Fs,
         pack.joins.active.push(join)
     }
     let .Some(mine) = pack.join_of(conn.id) else { return }
-    for p in pack.joins.inbound.view_of() { if p.conn_id == conn.id { pack.feed(mine, p.packet_id, p.payload.view_of())? } }
+    for p in pack.joins.inbound.view_of() {
+        if p.conn_id != conn.id { continue }
+        // Netty reads nothing more from a channel the game has closed; what it wrote before closing still goes out.
+        if pack.must(mine.channel, "isOpen", "()Z", [])? is .Some(.Int { v }) && v == 0i32 { break }
+        pack.feed(mine, p.packet_id, p.payload.view_of())?
+    }
     let _tick = pack.must(mine.connection, "method_10754", "()V", [])?
     for p in pack.drain(mine)?.view_of() { send_packet(mut conn, p.packet_id, p.payload.view_of()) }
     let gone = pack.hung_up(mine)?

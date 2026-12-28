@@ -3,6 +3,7 @@
 // Exit 0 only when the bot joined the whole pack, flew through it, and was on disk after the server stopped. x86-64 Linux or Windows.
 //   bun tools/atm10.ts [minutes]      how long it may take to answer (default 40)
 //   bun tools/atm10.ts --memory       under heaptrack until it holds 9 GiB, then which code holds them
+//   bun tools/atm10.ts --mods <a,b>   only the jars whose names start so, with what they require: minutes instead of the whole pack
 // This is its builder's check, not a score: nothing here is locked, and no real client or Java runs.
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -11,8 +12,10 @@ import { dirname, join } from "node:path";
 import { CACHE, freePorts, installed, packs, serverFolder } from "../door-two/pack.ts";
 import { jdk, ROOT } from "./lib/fetch.ts";
 import { resolvePack } from "./lib/pack.ts";
+import { withRequired } from "./lib/mods.ts";
 
-const MEMORY = process.argv[2] === "--memory", MINUTES = Number((!MEMORY && process.argv[2]) || 40);
+const argv = process.argv.slice(2), only = argv.indexOf("--mods"), FEW = only < 0 ? undefined : argv.splice(only, 2)[1].split(",");
+const MEMORY = argv[0] === "--memory", MINUTES = Number((!MEMORY && argv[0]) || 40);
 const work = join(ROOT, ".runs", "atm10"), server = join(work, `mchyper-blood${process.platform === "win32" ? ".exe" : ""}`), LOG = join(work, "server.log");
 mkdirSync(work, { recursive: true });
 writeFileSync(LOG, "");
@@ -26,7 +29,12 @@ must(["blood", "pkg", "fetch"], ROOT);
 must(["blood", "build", "mchyper_blood.main", "--dev", "--opt", "1", "--symbols", "-o", server], join(ROOT, "blood-server", "app"));
 say("the server is built");
 
-const pack = packs().find((p) => p.name === "atm10")!;
+let pack = packs().find((p) => p.name === "atm10")!;
+if (FEW) {
+  const mods = withRequired(join((await resolvePack(pack.from!)), "mods"), FEW);
+  pack = { ...pack, name: `atm10-${new Bun.CryptoHasher("sha1").update(mods.join()).digest("hex").slice(0, 8)}`, mods };
+  say(`only ${mods.length} of its jars: ${mods.join(" ")}`);
+}
 await installed(pack);
 const ports = await freePorts(), dir = await serverFolder(pack, "whole", ports, false);
 // The heap the pack's host gives it.
@@ -104,7 +112,7 @@ if (!up && !ended && !MEMORY && process.platform === "linux") for (let i = 0; i 
 let joined = false;
 if (up) {
   // Not spawnSync: a server whose log nobody reads stops at its next line.
-  const bot = Bun.spawn([process.execPath, join(ROOT, "tools", "bot", "join-check.ts"), "--attach", `127.0.0.1:${ports.game}`, "--bots", "1", "--seconds", "30"], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 600_000 });
+  const bot = Bun.spawn([process.execPath, join(ROOT, "tools", "bot", "join-check.ts"), "--attach", `127.0.0.1:${ports.game}`, "--pack", dir, "--bots", "1", "--seconds", "30"], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 600_000 });
   const [out, err, status] = await Promise.all([new Response(bot.stdout).text(), new Response(bot.stderr).text(), bot.exited]);
   joined = status === 0;
   say(`the bot ${joined ? "joined" : "did NOT get in"}: ${usage()}\n${(out + err).slice(-6000)}`);

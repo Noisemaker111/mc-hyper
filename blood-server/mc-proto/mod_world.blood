@@ -253,6 +253,29 @@ pub fn ModPack.written(mut pack: ModPack, buffer: u32) -> Vec<u8> needs { std.sy
 /// @derived net/minecraft/world/level/Level
 priv const LEVEL_KEYS: [str; 3] = ["field_25179", "field_25180", "field_25181"]
 
+/// The server's player list, which it has before any level.
+///
+/// @derived net/minecraft/server/dedicated/DedicatedServer.initServer
+priv fn ModPack.list_players(mut pack: ModPack, server: u32) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    pack.game_class("net/minecraft/class_3174")?
+    let registries = pack.vm.view_of()[0u64].object_field(server, "field_25132")
+    let files = pack.vm.view_of()[0u64].object_field(server, "field_24371")
+    let list = pack.temporary("net/minecraft/class_3174", "(Lnet/minecraft/class_3176;Lnet/minecraft/class_7780;Lnet/minecraft/class_29;)V", [.Ref { id: server }, .Ref { id: registries }, .Ref { id: files }])?
+    let _listed = pack.must(server, "method_3846", "(Lnet/minecraft/class_3324;)V", [.Ref { id: list }])?
+}
+
+/// NeoForge tells its mods the server is about to start before any level is there: it knows the server from then on and
+/// reads the mods' server settings. Mods answer for their items out of both, so this comes before the items are read.
+///
+/// @derived net/neoforged/neoforge/server/ServerLifecycleHooks.handleServerAboutToStart
+pub fn ModPack.about_to_start(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let server = pack.vm.view_of()[0u64].state.image.server
+    pack.list_players(server)?
+    let hooks: str = "net/neoforged/neoforge/server/ServerLifecycleHooks"
+    pack.game_class(hooks)?
+    let _told = pack.static_call(hooks, "handleServerAboutToStart", "(Lnet/minecraft/server/MinecraftServer;)V", [.Ref { id: server }])?
+}
+
 /// Makes the levels the mods work in, on the Blood world, and tells the mods the server has started.
 ///
 /// @derived net/minecraft/server/dedicated/DedicatedServer.initServer, net/minecraft/server/MinecraftServer.loadLevel
@@ -263,11 +286,8 @@ priv fn pack_levels(mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.
     host.pack.let_go()
     pack_number_entities(mut host)?
     if !host.pack.neoforge { pack_event(mut host, "SERVER_STARTING", "ServerStarting", server)? }
-    let registries = host.pack.vm.view_of()[0u64].object_field(server, "field_25132")
-    let files = host.pack.vm.view_of()[0u64].object_field(server, "field_24371")
-    let list = host.pack.temporary("net/minecraft/class_3174", "(Lnet/minecraft/class_3176;Lnet/minecraft/class_7780;Lnet/minecraft/class_29;)V", [.Ref { id: server }, .Ref { id: registries }, .Ref { id: files }])?
-    let _listed = pack_call(mut host, server, "method_3846", "(Lnet/minecraft/class_3324;)V", [.Ref { id: list }])?
-    if host.pack.neoforge { pack_hook(mut host, "handleServerAboutToStart", server)? }
+    // NeoForge's has had its player list and heard it is about to start, before its items were asked about.
+    if !host.pack.neoforge { host.pack.list_players(server)? }
     // The Blood server has placed the spawn.
     let data = pack_object(mut host, host.pack.vm.view_of()[0u64].object_field(server, "field_24372"), "method_27859", "()Lnet/minecraft/class_5268;", [])?
     host.pack.vm[0u64].pin(data)
