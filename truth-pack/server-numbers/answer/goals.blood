@@ -1,0 +1,135 @@
+/// What one goal makes a mob do (`ask/AskGoals.java`): the mob keeps that goal alone and lives forty ticks in the yard.
+namespace mc_proto
+
+/// Somebody in the scene besides the mob: a player who can be looked at, or a still and silent mob.
+fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str) -> bool {
+    let at = one.split("@")
+    if at.len() != 2u64 { return false }
+    let place = at[1u64].split(":")[0u64].split(",")
+    if place.len() != 2u64 { return false }
+    let x: f64 = std.num.parse_f64(place[0u64]) catch { _ => return false }
+    let z: f64 = std.num.parse_f64(place[1u64]) catch { _ => return false }
+    if at[0u64] == "player" {
+        slots[1].conn.game_mode = 0
+        slots[1].conn.x = ASKED_X.to_f64() + 0.5 + x
+        slots[1].conn.z = ASKED_Z.to_f64() + 0.5 + z
+        return true
+    }
+    let other: i32 = asked_helper(mut host, at[0u64], x, z)
+    let .Some(oi) = host.mobs.find_index_by_id(other) else { return false }
+    set_mob_tag(mut host, oi, "Silent", nbt_flag(true))
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.no_ai[oi] |= mc_tick.STILL_TOLD
+    mv.on_ground[oi] = 1u8
+    true
+}
+
+/// Whether `thing` was a question about a goal whose goal the server has, now answered.
+fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) -> bool {
+    if !thing.starts_with("goal/") { return false }
+    let asked: str = thing[5u64..thing.len()].clone()
+    let parts = asked.split("~")
+    if parts.len() != 4u64 { return false }
+    let words: Vec<str> = []
+    while a.more() {
+        let w: str = a.word()
+        if !w.is_empty() { words.push(w) }
+    }
+    let name: str = parts[0u64].clone()
+    let .Some(id) = mc_world.entity_number(name) else { return false }
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
+    let priority: i32 = (std.num.parse_i64(parts[2u64]) catch { _ => return false }).to_i32()
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    host.mech.minds = []
+    host.mobs.next_entity_id = 1001
+    let eid: i32 = host.put_mob(kind, ASKED_X.to_f64() + 0.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5, 0)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.on_ground[mi] = 1u8
+    mv.lived[mi] = 200u32
+    if mc_world.entity_is(id, "m") {
+        let tags = mob_tags(host, mi)
+        tags.set("PersistenceRequired", nbt_flag(true))
+        be_as_tagged(mut host, mi, move tags)
+    }
+    if !keep_one_goal(mut host, mi, priority, parts[3u64]) {
+        asked_clear(mut host, mut slots)
+        return false
+    }
+    asked_scene(mut host, mut slots, seed)
+    // Nobody in this scene is there unless the question says so.
+    slots[0].conn.game_mode = 3
+    slots[1].conn.game_mode = 3
+    keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    set_mob_alight(mut host, mi, 0)
+    host.rules.difficulty = DIFFICULTY_EASY
+    let known = true
+    for one in asked_word(words, "with").split("+") { if one != "" && !asked_somebody(mut host, mut slots, one) { known = false } }
+    let night = false
+    for is in asked_word(words, "is").split(",") {
+        match is {
+            "" | "target" | "stared" | "own" => {},
+            "night" => { night = true },
+            "young" => { make_young(mut host, mi) },
+            "fire" => { set_mob_alight(mut host, mi, 200) },
+            "hurt" => {
+                let types = vanilla_1_21_1_damage_type_ids()
+                let by: str = if asked_word(words, "with").starts_with("player") { "player_attack" } else { "mob_attack" }
+                let source: i32 = -1
+                for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
+                let cause: i32 = if by == "player_attack" { slots[1].conn.entity_id } else { 1002 }
+                let hit = MobHit { target_eid: eid, dmg: 1.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source, cause_eid: cause, direct_eid: cause }
+                let hunted: Option<u64> = if by == "player_attack" { .Some(1u64) } else { .None }
+                let _ = strike_mob(mut slots, mut host, mi, hit, hunted, true)
+            },
+            _ => { known = false },
+        }
+    }
+    host.day_time = if night { 18000i64 } else { 1000i64 }
+    if !known {
+        asked_clear(mut host, mut slots)
+        return false
+    }
+    keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    host.dice = JavaRandom.from_long(seed)
+    let before = asked_state(host, mi)
+    for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+    let ran: Vec<bool> = []
+    for _ in 0i32..40i32 {
+        let mv_tick = host.mobs.mobs.view_of_mut()
+        mv_tick.lived[mi] += 1u32
+        if mv_tick.hurt_cooldown[mi] > 0u8 { mv_tick.hurt_cooldown[mi] -= 1u8 }
+        step_mob_environment(mut slots, mut host)
+        step_mob_effects(mut slots, mut host)
+        step_idle_voices(mut slots, mut host)
+        step_animals(mut slots, mut host)
+        step_minds(slots.view_of(), mut host)
+        ran.push(mind_runs(host, mi))
+        let _ = move_mobs(mut host)
+    }
+    let seen: Map<str, str> = Map.new<str, str>()
+    let now = asked_state(host, mi)
+    // One that was never alight says nothing of fire.
+    if (now.lookup("Fire") ?? "") == "0" { let _ = now.remove("Fire") }
+    for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
+    if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
+    let spans: Vec<str> = []
+    let from: u64 = 0u64
+    while from < ran.len() {
+        if !ran[from] { from += 1u64
+            continue }
+        let to: u64 = from
+        while to + 1u64 < ran.len() && ran[to + 1u64] { to += 1u64 }
+        spans.push(if from == to { "${from + 1u64}" } else { "${from + 1u64}-${to + 1u64}" })
+        from = to + 1u64
+    }
+    seen.insert("ran", if spans.is_empty() { "never" } else { std.text.join(spans, ",") })
+    let head: f32 = if mi < host.mech.minds.len() { host.mech.minds[mi].head } else { 0.0f32 }
+    seen.insert("looks", "${asked_number(std.f32.to_f64(head))},${asked_number(std.f32.to_f64(host.mobs.mobs.view_of().pitch[mi]))}")
+    let heard: str = asked_heard(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard) }
+    asked_clear(mut host, mut slots)
+    host.mech.minds = []
+    asked_say(seen, mut out)
+    true
+}
