@@ -379,6 +379,26 @@ priv fn Ground.carve_ravine(mut g: Ground, mut climate: Climate, field: BiomeFie
     }
 }
 
+/// Cuts what one carver begins in one chunk, when it begins anything there. 0 is caves, 1 the deeper ones, 2 ravines.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/ConfiguredWorldCarver.isStartChunk
+/// @derived net/minecraft/world/level/levelgen/carver/ConfiguredWorldCarver.carve
+priv fn Ground.carve_from(mut g: Ground, mut climate: Climate, field: BiomeField, which: u64, seed: i64, cx: i32, cz: i32) {
+    let chance: [f32; 3] = [0.15f32, 0.07f32, 0.01f32]
+    let r = large_feature_random(seed, cx, cz)
+    if r.next_float() > chance[which] { return }
+    if which == 2u64 { g.carve_ravine(mut climate, field, mut r, cx, cz) } else { g.carve_caves(mut climate, field, mut r, cx, cz, if which == 0u64 { 180 } else { 47 }) }
+}
+
+/// Cuts what one carver alone digs into the chunk, with the dice of the seed itself.
+///
+/// @derived net/minecraft/world/level/levelgen/carver/ConfiguredWorldCarver.carve
+pub fn Ground.carve_one(mut g: Ground, mut climate: Climate, field: BiomeField, which: u64) {
+    for i in 0u64..98304u64 { g.carved[i] = false }
+    g.running = false
+    for cx in g.cx - 8..g.cx + 9 { for cz in g.cz - 8..g.cz + 9 { g.carve_from(mut climate, field, which, g.seed, cx, cz) } }
+}
+
 /// Cuts every cave and ravine that reaches the chunk. All overworld biomes carve the same three kinds.
 ///
 /// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.applyCarvers
@@ -387,12 +407,7 @@ pub fn Ground.carve(mut g: Ground, mut climate: Climate, field: BiomeField) {
     g.running = false
     for cx in g.cx - 8..g.cx + 9 {
         for cz in g.cz - 8..g.cz + 9 {
-            let caves = large_feature_random(g.seed, cx, cz)
-            if caves.next_float() <= 0.15f32 { g.carve_caves(mut climate, field, mut caves, cx, cz, 180) }
-            let deep = large_feature_random(g.seed + 1i64, cx, cz)
-            if deep.next_float() <= 0.07f32 { g.carve_caves(mut climate, field, mut deep, cx, cz, 47) }
-            let ravine = large_feature_random(g.seed + 2i64, cx, cz)
-            if ravine.next_float() <= 0.01f32 { g.carve_ravine(mut climate, field, mut ravine, cx, cz) }
+            for which in 0u64..3u64 { g.carve_from(mut climate, field, which, g.seed + which.to_i64(), cx, cz) }
         }
     }
 }

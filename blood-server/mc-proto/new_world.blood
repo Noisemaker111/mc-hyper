@@ -140,7 +140,10 @@ pub fn create_world(pack_dir: str, cfg: ServerConfig) -> Result<str, str> needs 
     let asked: str = ascii_lower(prop(props, "level-type", "minecraft:normal"))
     let kind: str = if asked.contains(":") { asked.clone() } else { "minecraft:$asked" }
     let flat: bool = kind == "minecraft:flat"
-    if !flat && kind != "minecraft:normal" && kind != "minecraft:default" { return .Err("this server cannot make a new '$asked' world yet, only normal and flat ones") }
+    // `amplified` and `large_biomes` are named as the settings they use; so is the usual world, but for its two names here.
+    let settings_of: str = if kind == "minecraft:normal" || kind == "minecraft:default" { "minecraft:overworld" } else if kind == "minecraft:largebiomes" { "minecraft:large_biomes" } else { kind.clone() }
+    let land = overworld.land_kind(settings_of)
+    if !flat && land.is_none() { return .Err("this server cannot make a new '$asked' world yet, only normal, large_biomes, amplified and flat ones") }
     let structures: bool = prop(props, "generate-structures", "true") != "false"
     if !flat && !structures { return .Err("this server cannot make a new world without structures yet (generate-structures=false)") }
     // With no seed asked for, one nobody could know.
@@ -154,10 +157,10 @@ pub fn create_world(pack_dir: str, cfg: ServerConfig) -> Result<str, str> needs 
         spawn.y += layers.len().to_i32()
         nbt_group([("generator", nbt_group([("settings", settings.clone()), ("type", nbt_word("minecraft:flat"))])), ("type", nbt_word("minecraft:overworld"))])
     } else {
-        let eng = mc_world.OverworldGenEngine.new(seed)
+        let eng = mc_world.OverworldGenEngine.of_kind(seed, land ?? .Usual)
         let _ = eng.load_structures(game_jar(pack_dir))
         spawn = first_spawn(mut eng)
-        noise_dimension("minecraft:overworld", "minecraft:overworld", [("preset", nbt_word("minecraft:overworld")), ("type", nbt_word("minecraft:multi_noise"))])
+        noise_dimension("minecraft:overworld", settings_of, [("preset", nbt_word("minecraft:overworld")), ("type", nbt_word("minecraft:multi_noise"))])
     }
     let dimensions = nbt_group([
         ("minecraft:overworld", move overworld),
