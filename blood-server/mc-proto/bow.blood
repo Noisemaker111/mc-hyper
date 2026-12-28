@@ -467,6 +467,7 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         item_id: if trident { parse_item_name_1211("trident") ?? 0 } else { 0 },
         held,
         dealt: (pd_int(tags, "DealtDamage") ?? 0i64) != 0i64,
+        weightless: (pd_int(tags, "NoGravity") ?? 0i64) != 0i64,
         yaw: e.yaw,
         pitch: e.pitch,
         in_x: floor_f64_i32(e.x + std.f64.sin(yaw) * std.f64.cos(pitch) * 0.1),
@@ -648,7 +649,7 @@ priv fn bounce_trident(mut a: ArrowEntity, from: ArrowEntity) {
     a.y = from.y + a.vy
     a.z = from.z + a.vz
     a.vx *= 0.99
-    a.vy = a.vy * 0.99 - 0.05
+    a.vy = a.vy * 0.99 - (if a.weightless { 0.0 } else { 0.05 })
     a.vz *= 0.99
     aim_shot(mut a)
 }
@@ -728,7 +729,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             a.in_y = floor_f64_i32(ny)
             a.in_z = floor_f64_i32(nz)
             a.vx = gone[0u64] * 0.99
-            a.vy = gone[1u64] * 0.99 - 0.05
+            a.vy = gone[1u64] * 0.99 - (if a.weightless { 0.0 } else { 0.05 })
             a.vz = gone[2u64] * 0.99
             let heard: ArrowEntity = from
             if step > 0.0001 {
@@ -763,7 +764,7 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     let wet: bool = !a.trident && (facts_at(host, a.dim, from.x, from.y, from.z) & FACT_WATER) != 0u16
     let drag: f64 = if !wet { 0.99 } else if a.potion > 0 { 0.8 } else { 0.6 }
     a.vx *= drag
-    a.vy = a.vy * drag - 0.05
+    a.vy = a.vy * drag - (if a.weightless { 0.0 } else { 0.05 })
     a.vz *= drag
     aim_shot(mut a)
     false

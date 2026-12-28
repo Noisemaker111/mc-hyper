@@ -82,7 +82,7 @@ priv fn falling_shown(f: FallingBlock, host: WorldHost) -> Vec<(i32, Vec<u8>)> {
 priv fn falling_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32, dim: u8, names: mc_world.ModBlocks) -> Option<FallingBlock> {
     let .Some(at) = tags.find_index("BlockState") else { return .None }
     let .Some(state) = mc_world.palette_tag_state(tags.entries[at].tag, names) else { return .None }
-    .Some(FallingBlock { entity_id: id, dim, x: e.x, y: e.y, z: e.z, vy: e.vy, state, time: (pd_int(tags, "Time") ?? 0i64).to_i32() })
+    .Some(FallingBlock { entity_id: id, dim, x: e.x, y: e.y, z: e.z, vy: e.vy, state, time: (pd_int(tags, "Time") ?? 0i64).to_i32(), weightless: (pd_int(tags, "NoGravity") ?? 0i64) != 0i64 })
 }
 
 /// @derived net/minecraft/world/entity/item/FallingBlockEntity.addAdditionalSaveData
@@ -108,6 +108,8 @@ pub struct FallingBlock {
     state: u32
     time: i32 = 0
     seen: Tracked = Tracked {}
+    /// It was saved with `NoGravity`: nothing pulls it down.
+    weightless: bool = false
 }
 
 /// @derived net/minecraft/world/level/block/FallingBlock.isFree
@@ -186,7 +188,7 @@ pub fn step_falling_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 priv fn fall_on(mut host: WorldHost, was: FallingBlock) -> Option<FallingBlock> {
     let f: FallingBlock = was
     f.time += 1
-    f.vy -= 0.04
+    if !f.weightless { f.vy -= 0.04 }
     let x: i32 = floor_f64_i32(f.x)
     let z: i32 = floor_f64_i32(f.z)
     let to: f64 = f.y + f.vy

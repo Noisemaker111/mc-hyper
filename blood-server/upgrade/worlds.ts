@@ -136,7 +136,7 @@ async function make(release: string, dir: string) {
   await server.stop();
   server = await boot(release, dir);
   for (const rule of ["randomTickSpeed 0", "doMobSpawning false", "doTileDrops false", "doFireTick false", "mobGriefing false", "doDaylightCycle false", "doEntityDrops false", "commandBlockOutput false"]) await server.command(`gamerule ${rule}`);
-  if (release === "1.14.4" || minor > 14 || (minor === 13 && patch > 0)) await server.command("forceload add -64 -64 80 80");
+  if (minor > 13 || (minor === 13 && patch > 0)) await server.command("forceload add -64 -64 80 80");
   const me = WITH_PLAYER.includes(release) ? await join_(release, port, server) : undefined;
   if (me) { await server.command(`tp ${NAME} 8 30 8`); await Bun.sleep(3000); }
 
