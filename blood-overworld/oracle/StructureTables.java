@@ -93,10 +93,10 @@ public final class StructureTables {
         }
         ClimateTables.array("SHAFT_TURNED", "u16", "For a corridor to the north, south, west, east: rails along and across it, a torch on its near and far side, and the fences on its left and right, common then badlands.", turned);
         // What each is a kind of; those of kind 0 are not ported.
-        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure", "JigsawStructure", "NetherFortressStructure", "EndCityStructure", "NetherFossilStructure", "StrongholdStructure"), kind = new ArrayList<>();
+        List<String> kinds = List.of("-", "MineshaftStructure", "SwampHutStructure", "DesertPyramidStructure", "JungleTempleStructure", "BuriedTreasureStructure", "IglooStructure", "ShipwreckStructure", "OceanRuinStructure", "RuinedPortalStructure", "JigsawStructure", "NetherFortressStructure", "EndCityStructure", "NetherFossilStructure"), kind = new ArrayList<>();
         for (String n : said) kind.add("" + Math.max(0, kinds.indexOf(byFile.get(n.replace("\"", "") + ".json").getClass().getSimpleName())));
         ClimateTables.source = "levelgen/structure/StructureType";
-        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal, 10 one put together from pools, 11 a fortress, 12 an End city, 13 a Nether fossil, 14 a stronghold.", kind);
+        ClimateTables.array("STRUCTURE_KINDS", "u64", "What each is: 0 not ported yet, 1 a mineshaft, 2 a swamp hut, 3 a desert pyramid, 4 a jungle temple, 5 a buried treasure, 6 an igloo, 7 a shipwreck, 8 an ocean ruin, 9 a ruined portal, 10 one put together from pools, 11 a fortress, 12 an End city, 13 a Nether fossil.", kind);
 
         Map<net.minecraft.world.level.levelgen.structure.StructureSet, String> named = new IdentityHashMap<>();
         TreeMap<String, net.minecraft.world.level.levelgen.structure.StructureSet> sets = new TreeMap<>();
@@ -142,19 +142,6 @@ public final class StructureTables {
         ClimateTables.array("FORT_STEPS", "i32", "How the pieces of a Nether fortress are built, one after the other in the order of `FORT_PARTS`.", fort);
         ClimateTables.array("FORT_STEP_AT", "u64", "Where the steps of each begin among them.", from);
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.END_CITY_TREASURE);
-        ClimateTables.source = "levelgen/structure/structures/StrongholdPieces";
-        List<String> hold = new ArrayList<>(), holdFrom = new ArrayList<>(List.of("0")), doors = new ArrayList<>(), doorFrom = new ArrayList<>(List.of("0"));
-        for (var one : net.minecraft.world.level.levelgen.structure.structures.StrongholdSteps.all(PieceSteps::loot)) { for (int[] v : one) for (int x : v) hold.add("" + x); holdFrom.add("" + hold.size()); }
-        for (var one : net.minecraft.world.level.levelgen.structure.structures.StrongholdSteps.doors()) { for (int[] v : one) for (int x : v) doors.add("" + x); doorFrom.add("" + doors.size()); }
-        ClimateTables.array("HOLD_STEPS", "i32", "How the pieces of a stronghold are built, each in every way it can be (layout and order: `oracle/StrongholdSteps.java`).", hold);
-        ClimateTables.array("HOLD_STEP_AT", "u64", "Where the steps of each begin among them.", holdFrom);
-        ClimateTables.array("DOOR_STEPS", "i32", "The doors of a stronghold: an opening, a wooden door, a grate and an iron door, from the corner each is put at.", doors);
-        ClimateTables.array("DOOR_STEP_AT", "u64", "Where the steps of each begin among them.", doorFrom);
-        ClimateTables.source = "levelgen/structure/placement/ConcentricRingsStructurePlacement";
-        var rings = (net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement) sets.get("strongholds.json").placement();
-        ClimateTables.array("HOLD_RINGS", "i32", "How far apart the rings of strongholds are, in chunks, how many the first has, and how many there are in all.", List.of("" + rings.distance(), "" + rings.spread(), "" + rings.count()));
-        Set<String> liked = new HashSet<>(); biomes("stronghold_biased_to", liked);
-        GroundTables.one("HOLD_LIKES", "u64", "The biomes a stronghold is moved to when one is near.", Long.parseLong(mask(names, liked)));
         for (String s : new String[]{"IGLOO_CHEST", "SHIPWRECK_MAP", "SHIPWRECK_TREASURE", "SHIPWRECK_SUPPLY", "UNDERWATER_RUIN_BIG", "UNDERWATER_RUIN_SMALL", "OCEAN_RUIN_WARM_ARCHAEOLOGY", "OCEAN_RUIN_COLD_ARCHAEOLOGY", "RUINED_PORTAL"}) PieceSteps.loot((net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable>) net.minecraft.world.level.storage.loot.BuiltInLootTables.class.getField(s).get(null));
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.BURIED_TREASURE); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.DESERT_PYRAMID_ARCHAEOLOGY);
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.SPAWN_BONUS_CHEST);
