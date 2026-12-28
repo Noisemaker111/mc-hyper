@@ -153,8 +153,13 @@ priv fn instant_on_player(mut slots: Vec<SessionSlot>, ti: u64, e: ActiveEffect,
 priv fn instant_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect, near: f64, owner: i32, source: i32, x: f64, z: f64) {
     let target: i32 = host.mobs.mobs.view_of().id[mi]
     let heals: bool = (e.id == EFFECT_HEAL) != mob_is_undead(host.mobs.mobs.view_of().kind[mi])
-    let base: i32 = if e.id == EFFECT_HEAL { 4 << e.amplifier } else { 6 << e.amplifier }
+    let base: i32 = if heals { 4 << e.amplifier } else { 6 << e.amplifier }
     let amount: i32 = (near * base.to_f64() + 0.5).to_i64().to_i32()
+    if !heals && source == 0 {
+        // Out of nothing, it is magic of nobody's.
+        hurt_mob(mut slots, mut host, mi, target, amount.to_f32(), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
+        return
+    }
     if !heals {
         let (dx, dz): (f64, f64) = (host.mobs.mobs.view_of().x[mi] - x, host.mobs.mobs.view_of().z[mi] - z)
         let push: f64 = 0.4 / std.num.max(std.f64.sqrt(dx * dx + dz * dz), 0.0001)

@@ -320,6 +320,14 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.walk_speed = (pd_float(may, "walkSpeed") ?? WALK_SPEED.to_f64()).to_f32()
     }
     conn.fall_distance = (pd_float(data, "FallDistance") ?? 0.0).to_f32()
+    conn.softens = (pd_int(data, "ignore_fall_damage_from_current_explosion") ?? 0i64) != 0i64
+    conn.softens_for = (pd_int(data, "current_impulse_context_reset_grace_time") ?? 0i64).to_i32()
+    conn.burst_at = .None
+    if data.get_view("current_explosion_impact_pos") is .Some(.List { list }) && list.items.len() == 3u64 {
+        let at: [f64; 3] = [0.0, 0.0, 0.0]
+        for i in 0u64..3u64 { if list.items[i] is .Double { v } { at[i] = v } }
+        conn.burst_at = .Some(at)
+    }
     if pd_int(data, "SpawnX") is .Some(x) && pd_int(data, "SpawnY") is .Some(y) && pd_int(data, "SpawnZ") is .Some(z) {
         conn.respawn_pos = .Some(mc_world.BlockPos { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() })
         conn.respawn_yaw = (pd_float(data, "SpawnAngle") ?? 0.0).to_f32()
@@ -667,8 +675,11 @@ priv fn stamp_stock_tags(mut data: anvil.NbtCompound, conn: ConnState) {
     keep_or(mut data, "Invulnerable", anvil.NbtTag.Byte { v: 0i8 })
     keep_or(mut data, "PortalCooldown", anvil.NbtTag.Int { v: 0 })
     keep_or(mut data, "SleepTimer", anvil.NbtTag.Short { v: 0i16 })
-    keep_or(mut data, "current_impulse_context_reset_grace_time", anvil.NbtTag.Int { v: 0 })
-    keep_or(mut data, "ignore_fall_damage_from_current_explosion", anvil.NbtTag.Byte { v: 0i8 })
+    data.set("current_impulse_context_reset_grace_time", anvil.NbtTag.Int { v: conn.softens_for })
+    data.set("ignore_fall_damage_from_current_explosion", anvil.NbtTag.Byte { v: if conn.softens { 1i8 } else { 0i8 } })
+    if conn.burst_at is .Some(at) {
+        data.set("current_explosion_impact_pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, [anvil.NbtTag.Double { v: at[0u64] }, anvil.NbtTag.Double { v: at[1u64] }, anvil.NbtTag.Double { v: at[2u64] }]) })
+    } else if data.find_index("current_explosion_impact_pos") is .Some(i) { let _ = try data.entries.remove(i) }
     keep_or(mut data, "seenCredits", anvil.NbtTag.Byte { v: 0i8 })
     keep_or(mut data, "spawn_extra_particles_on_fall", anvil.NbtTag.Byte { v: 0i8 })
     let brain = anvil.NbtCompound.with_capacity(1u64)

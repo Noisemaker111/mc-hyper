@@ -258,7 +258,10 @@ pub fn knock_back(mut slots: Vec<SessionSlot>, target_idx: u64, from_idx: u64, h
 priv fn smash_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, actor_idx: u64, target_eid: i32) {
     let .Some(at) = reached(slots, host, target_eid) else { return }
     let (dim, x, y, z): (u8, f64, f64, f64) = (slots[actor_idx].conn.dimension, slots[actor_idx].conn.x, slots[actor_idx].conn.y, slots[actor_idx].conn.z)
-    slots[actor_idx].conn.caught_at = .Some(if slots[actor_idx].conn.caught_at is .Some(high) && high <= y { high } else { y })
+    // One caught lower down already still falls from there.
+    let lower: Option<[f64; 3]> = if slots[actor_idx].conn.softens && slots[actor_idx].conn.burst_at is .Some(at) && at[1u64] <= y { .Some(at) } else { .None }
+    caught(mut slots[actor_idx].conn, true)
+    if lower.is_some() { slots[actor_idx].conn.burst_at = lower }
     slots[actor_idx].conn.speed[1u64] = 0.009999999776482582
     let speed: [f64; 3] = slots[actor_idx].conn.speed
     let own: i32 = slots[actor_idx].conn.entity_id

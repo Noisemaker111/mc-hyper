@@ -278,6 +278,25 @@ priv fn see_shot(mut host: WorldHost, id: i32) -> Vec<Seen> {
 /// @derived net/minecraft/util/Mth.randomBetween
 priv fn rolled_between(mut r: JavaRandom, low: f32, high: f32) -> f32 { next_float(mut r) * (high - low) + low }
 
+/// The dice of the one an effect is on; the world's own when that is no living thing.
+///
+/// @derived net/minecraft/world/entity/Entity.getRandom
+priv fn dice_of(slots: Vec<SessionSlot>, host: WorldHost, id: i32) -> JavaRandom {
+    let .Some(who) = bearer(slots, host, id) else { return host.dice }
+    own_dice(slots, host, who)
+}
+
+priv fn keep_dice_of(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, r: JavaRandom) {
+    if bearer(slots, host, id) is .Some(who) { return_dice(mut slots, mut host, who, r) } else { host.dice = r }
+}
+
+priv fn rolled_for(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, low: f32, high: f32) -> f32 {
+    let r: JavaRandom = dice_of(slots, host, id)
+    let n: f32 = rolled_between(mut r, low, high)
+    keep_dice_of(mut slots, mut host, id, r)
+    n
+}
+
 /// @derived net/minecraft/world/item/enchantment/effects/EnchantmentEntityEffect.apply
 priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.json.Cursor, level: i32, at: Reached, item: ItemStack, place: str, side: str, b: Landed) fails { std.json.Bad } {
     let whom: i32 = at.id
@@ -293,13 +312,17 @@ priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.
         "apply_mob_effect" => {
             let name: str = effect.field("to_apply")?.as_str()?
             let .Some(id) = effect_by_name(name) else { return }
-            let ticks: f32 = rolled_between(mut host.dice, by_level(effect.field("min_duration")?, level)?, by_level(effect.field("max_duration")?, level)?) * 20.0f32
-            let strong: f32 = rolled_between(mut host.dice, by_level(effect.field("min_amplifier")?, level)?, by_level(effect.field("max_amplifier")?, level)?)
+            // Which of the effects named it is, is rolled for even where it is one.
+            let r: JavaRandom = dice_of(slots, host, whom)
+            let _ = java_next_int(mut r, 1)
+            keep_dice_of(mut slots, mut host, whom, r)
+            let ticks: f32 = rolled_for(mut slots, mut host, whom, by_level(effect.field("min_duration")?, level)?, by_level(effect.field("max_duration")?, level)?) * 20.0f32
+            let strong: f32 = rolled_for(mut slots, mut host, whom, by_level(effect.field("min_amplifier")?, level)?, by_level(effect.field("max_amplifier")?, level)?)
             let e = ActiveEffect { id, amplifier: std.num.max(0, floor_f64_i32(strong.to_f64() + 0.5)), ticks: floor_f64_i32(ticks.to_f64() + 0.5) }
             if slot_of(slots, whom) is .Some(si) { apply_effect(mut slots, si, e) } else if mob_with_id(host, whom) is .Some(mi) { add_mob_effect(mut slots, mut host, mi, e) }
         },
         "damage_entity" => {
-            let hard: f32 = rolled_between(mut host.dice, by_level(effect.field("min_damage")?, level)?, by_level(effect.field("max_damage")?, level)?)
+            let hard: f32 = rolled_for(mut slots, mut host, whom, by_level(effect.field("min_damage")?, level)?, by_level(effect.field("max_damage")?, level)?)
             let kind: str = plain_name(effect.field("damage_type")?.as_str()?)
             let kinds = vanilla_1_21_1_damage_type_ids()
             let source: i32 = for i in 0u64..kinds.len() { if kinds[i] == kind { break i.to_i64().to_i32() } } else { return }
@@ -308,8 +331,10 @@ priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.
         },
         "damage_item" => wear_worn(mut slots, mut host, if side == "victim" { b.victim } else { b.by }, item, place, by_level(effect.field("amount")?, level)?.to_i32()),
         "play_sound" => {
-            let volume: f32 = by_roll(effect.field("volume")?, mut host.dice)?
-            let pitch: f32 = by_roll(effect.field("pitch")?, mut host.dice)?
+            let r: JavaRandom = dice_of(slots, host, whom)
+            let volume: f32 = by_roll(effect.field("volume")?, mut r)?
+            let pitch: f32 = by_roll(effect.field("pitch")?, mut r)?
+            keep_dice_of(mut slots, mut host, whom, r)
             let source: i32 = if slot_of(slots, whom).is_some() { SOURCE_PLAYERS } else { SOURCE_HOSTILE }
             play_named(mut slots, b.dim, plain_name(effect.field("sound")?.as_str()?), source, at.x, at.y, at.z, volume, pitch, 0)
         },

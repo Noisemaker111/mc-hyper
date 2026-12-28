@@ -60,6 +60,28 @@ pub fn track_fall(mut conn: ConnState, dy: f64, on_ground: bool) {
     }
 }
 
+/// A blast or a mace's blow has caught a player where they are: with `softens`, a fall that follows counts only from there.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.onExplosionHit
+/// @derived net/minecraft/world/entity/player/Player.setIgnoreFallDamageFromCurrentImpulse
+pub fn caught(mut conn: ConnState, softens: bool) {
+    conn.burst_at = .Some([conn.x, conn.y, conn.z])
+    conn.softens = softens
+    conn.softens_for = if softens { 40 } else { 0 }
+}
+
+/// They stand, swim, climb or fly again: over, unless it has only just happened.
+///
+/// @derived net/minecraft/world/entity/player/Player.tryResetCurrentImpulseContext
+priv fn no_longer_caught(mut conn: ConnState) { if conn.softens_for == 0 { forget_caught(mut conn) } }
+
+/// @derived net/minecraft/world/entity/player/Player.resetCurrentImpulseContext
+pub fn forget_caught(mut conn: ConnState) {
+    conn.burst_at = .None
+    conn.softens = false
+    conn.softens_for = 0
+}
+
 /// @derived net/minecraft/world/level/Level.getBlockState
 priv fn facts_at(host: WorldHost, dim: u8, x: f64, y: f64, z: f64) -> u16 {
     let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
@@ -217,6 +239,7 @@ priv fn harm(mut slots: Vec<SessionSlot>, si: u64, amount: f32, kind: i32, death
 pub fn player_lands(mut slots: Vec<SessionSlot>, si: u64, landed: f32, floor: u16) {
     let lost = fall_damage(slots[si].conn, landed, floor)
     if lost <= 0 { return }
+    forget_caught(mut slots[si].conn)
     let sound = if lost > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }
     let (dim, x, y, z, id) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, slots[si].conn.entity_id)
     play_named(mut slots, dim, sound, SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, id)
@@ -242,11 +265,11 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
         }
         let landed: f32 = slots[si].conn.landed_fall
         slots[si].conn.landed_fall = 0.0f32
+        let fell: f32 = landed
         // A mace that came down on somebody took the fall down to where it did.
-        if landed > 0.0f32 && slots[si].conn.caught_at is .Some(high) {
-            landed = std.num.min(landed, std.num.max(high - slots[si].conn.y, 0.0).to_f32())
-            slots[si].conn.caught_at = .None
-        }
+        if landed > 0.0f32 && slots[si].conn.softens && slots[si].conn.burst_at is .Some(at) { landed = std.num.min(landed, std.num.max(at[1u64] - slots[si].conn.y, 0.0).to_f32()) }
+        if slots[si].conn.on_ground || slots[si].conn.flying || slots[si].conn.gliding || slots[si].conn.game_mode == 3 { no_longer_caught(mut slots[si].conn) }
+        if slots[si].conn.softens_for > 0 { slots[si].conn.softens_for -= 1 }
         let mode: i32 = slots[si].conn.game_mode
         if mode != 3 && slots[si].conn.y < void_floor(slots[si].conn.dimension) {
             harm(mut slots, si, 4.0f32, DAMAGE_TYPE_OUT_OF_WORLD, "fell out of the world")
@@ -264,8 +287,9 @@ pub fn step_environment(mut slots: Vec<SessionSlot>, host: WorldHost) {
         if cushioned {
             slots[si].conn.fall_distance = 0.0f32
             if (body & FACT_WATER) != 0u16 { slots[si].conn.gliding = false }
-        } else if landed > 0.0f32 && falls {
-            if landed >= 2.0f32 { count(mut slots[si].conn, "fall_one_cm", (landed.to_f64() * 100.0 + 0.5).floor().to_i64().to_i32()) }
+            if (body & (FACT_WATER | FACT_COBWEB)) != 0u16 || (feet & FACT_CLIMBABLE) != 0u16 { no_longer_caught(mut slots[si].conn) }
+        } else if fell > 0.0f32 && falls {
+            if fell >= 2.0f32 { count(mut slots[si].conn, "fall_one_cm", (fell.to_f64() * 100.0 + 0.5).floor().to_i64().to_i32()) }
             let floor = underfoot(host, slots[si].conn)
             player_lands(mut slots, si, landed, floor)
         }

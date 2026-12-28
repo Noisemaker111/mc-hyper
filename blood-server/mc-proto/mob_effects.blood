@@ -159,7 +159,10 @@ pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
     for i in 0u64..host.mech.mob_effects.len() {
         let row: MobEffect = host.mech.mob_effects[i]
         if row.mob_id != eid || row.e.id != e.id { continue }
-        if e.amplifier < row.e.amplifier || e.amplifier == row.e.amplifier && !outlasts(e, row.e) { return }
+        if e.amplifier < row.e.amplifier || e.amplifier == row.e.amplifier && !outlasts(e, row.e) {
+            if e.id == EFFECT_ABSORPTION { mob_shielded(mut host, mi, e.amplifier) }
+            return
+        }
         host.mech.mob_effects[i] = MobEffect { mob_id: eid, e }
         found = true
     }
@@ -168,8 +171,23 @@ pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
         let mv = host.mobs.mobs.view_of()
         if effect_sound(e.id) is .Some(sound) { play_named(mut slots, DIM_OVERWORLD, sound, mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, 0) }
     }
+    if e.id == EFFECT_ABSORPTION { mob_shielded(mut host, mi, e.amplifier) }
     host.entities_dirty = true
     refresh_mob(mut slots, mut host, mi)
+}
+
+/// Absorption gives its hearts each time it comes over somebody, as far as they can hold them.
+///
+/// @derived net/minecraft/world/effect/AbsorptionMobEffect.onEffectStarted
+priv fn mob_shielded(mut host: WorldHost, mi: u64, amplifier: i32) {
+    let had: f32 = (pd_float(mob_tags(host, mi), "AbsorptionAmount") ?? 0.0).to_f32()
+    mob_absorbs(mut host, mi, std.num.max(had, (4 * (1 + amplifier)).to_f32()))
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.setAbsorptionAmount
+priv fn mob_absorbs(mut host: WorldHost, mi: u64, much: f32) {
+    let most: f32 = mob_attribute(mut host, mi, ATTR_MAX_ABSORPTION).to_f32()
+    set_mob_tag(mut host, mi, "AbsorptionAmount", anvil.NbtTag.Float { v: std.num.clamp(much, 0.0f32, most) })
 }
 
 /// Tells everyone the health and swirls that changed since the last tick began, before the world
@@ -215,18 +233,24 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     while i < host.mech.mob_effects.len() {
         let row: MobEffect = host.mech.mob_effects[i]
         let e: ActiveEffect = row.e
+        // Spent, absorption ends on its next beat.
+        let spent: bool = e.id == EFFECT_ABSORPTION && host.mobs.find_index_by_id(row.mob_id) is .Some(mi) && (pd_float(mob_tags(host, mi), "AbsorptionAmount") ?? 0.0) <= 0.0
         if host.mobs.find_index_by_id(row.mob_id) is .Some(mi) {
             if effect_beats(e.id, e.amplifier, e.ticks) || e.ticks < 0 && beats_forever(e, host.mobs.mobs.view_of().lived[mi].to_i64()) { effect_beat_on_mob(mut slots, mut host, mi, e) }
         }
         // A dead one keeps them until its body is gone.
         let live: Option<u64> = host.mobs.find_body_by_id(row.mob_id)
-        if live is .Some(_) && (e.ticks > 1 || e.ticks < 0) {
+        if live is .Some(_) && !spent && (e.ticks > 1 || e.ticks < 0) {
             if e.ticks > 0 { e.ticks -= 1 }
             host.mech.mob_effects[i] = MobEffect { mob_id: row.mob_id, e }
             i += 1u64
             continue
         }
         let _ = try host.mech.mob_effects.remove(i)
-        if live is .Some(mi) { refresh_mob(mut slots, mut host, mi) }
+        if live is .Some(mi) {
+            // What is over what they can hold without it goes with it.
+            if e.id == EFFECT_ABSORPTION { mob_absorbs(mut host, mi, (pd_float(mob_tags(host, mi), "AbsorptionAmount") ?? 0.0).to_f32()) }
+            refresh_mob(mut slots, mut host, mi)
+        }
     }
 }

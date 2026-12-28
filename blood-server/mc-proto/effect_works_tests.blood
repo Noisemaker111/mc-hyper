@@ -74,3 +74,56 @@ test "effects work at their beats, when their bearer is hurt and when they are g
         host.release()
     }
 }
+
+test "a bottle heals and harms by its own measure, a mace softens the fall after it, and Frost Walker crosses magma" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.loot.know_enchantments()
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.spawn_guard = 0
+        slots[0].conn.game_mode = 0
+        slots[0].conn.entity_id = 900001
+        slots[0].conn.x = 40.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 40.5
+        let zombie: i32 = placed(mut host, "zombie", 10.0f32)
+        let zi: u64 = host.mobs.find_index_by_id(zombie) ?? 0u64
+        instant_on_mob(mut slots, mut host, zi, ActiveEffect { id: 6, amplifier: 0, ticks: 1 }, 1.0, 0, 0, 4.5, 4.5)
+        assert health_of(host, zombie) == 14.0f32
+        instant_on_mob(mut slots, mut host, zi, ActiveEffect { id: 5, amplifier: 0, ticks: 1 }, 1.0, 0, 0, 4.5, 4.5)
+        assert health_of(host, zombie) == 8.0f32
+
+        // Hearts of absorption go before its own, and with the effect.
+        add_mob_effect(mut slots, mut host, zi, ActiveEffect { id: 21, amplifier: 0, ticks: 2 })
+        assert (pd_float(mob_tags(host, zi), "AbsorptionAmount") ?? 0.0) == 4.0
+        for _ in 0i32..3i32 { step_mob_effects(mut slots, mut host) }
+        assert (pd_float(mob_tags(host, zi), "AbsorptionAmount") ?? 0.0) == 0.0
+
+        // Caught three blocks up, a fall of twenty hurts no more than those three; once caught by a plain blast it hurts in full.
+        slots[0].conn.y = 203.0
+        caught(mut slots[0].conn, true)
+        slots[0].conn.y = 200.0
+        slots[0].conn.landed_fall = 20.0f32
+        step_environment(mut slots, host)
+        assert slots[0].conn.health == 20.0f32
+        slots[0].conn.y = 203.0
+        caught(mut slots[0].conn, false)
+        slots[0].conn.y = 200.0
+        slots[0].conn.landed_fall = 13.0f32
+        step_environment(mut slots, host)
+        assert slots[0].conn.health == 10.0f32
+
+        let boots = enchanted_stack("diamond_boots", [("frost_walker", 1)])
+        let dice = JavaRandom.from_long(1i64)
+        assert enchanted_immunity(host.loot, [boots], harm_named("hot_floor"), mut dice)
+        assert !enchanted_immunity(host.loot, [boots], harm_named("lava"), mut dice)
+        host.release()
+    }
+}
+
+priv fn harm_named(name: str) -> i32 {
+    let kinds = vanilla_1_21_1_damage_type_ids()
+    for i in 0u64..kinds.len() { if kinds[i] == name { break i.to_i64().to_i32() } } else { -1i32 }
+}
