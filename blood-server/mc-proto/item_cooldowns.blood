@@ -1,0 +1,44 @@
+/// A delay follows the item type across both hands and every inventory slot.
+namespace mc_proto
+
+/// @derived net/minecraft/world/item/ItemCooldowns.isOnCooldown
+fn cooling(conn: ConnState, item: i32) -> bool {
+    for (id, _) in conn.cooldowns.view_of() { if id == item { return true } }
+    false
+}
+
+/// @derived net/minecraft/world/item/ServerItemCooldowns.onCooldownStarted
+/// @derived net/minecraft/world/item/ServerItemCooldowns.onCooldownEnded
+priv fn tell_cooldown(mut conn: ConnState, item: i32, ticks: i32) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, item)
+    write_varint(mut out, ticks)
+    send_packet(mut conn, S2C_COOLDOWN, out.view_of())
+}
+
+/// @derived net/minecraft/world/item/ItemCooldowns.addCooldown
+fn delay_item(mut conn: ConnState, item: i32, ticks: i32) {
+    tell_cooldown(mut conn, item, ticks)
+    for i in 0u64..conn.cooldowns.len() {
+        if conn.cooldowns[i].0 == item {
+            conn.cooldowns[i] = (item, ticks)
+            return
+        }
+    }
+    conn.cooldowns.push((item, ticks))
+}
+
+/// @derived net/minecraft/world/item/ItemCooldowns.tick
+fn step_item_delays(mut conn: ConnState) {
+    let i = 0u64
+    while i < conn.cooldowns.len() {
+        let (item, left) = conn.cooldowns[i]
+        if left <= 1 {
+            let _ = try conn.cooldowns.remove(i)
+            tell_cooldown(mut conn, item, 0)
+        } else {
+            conn.cooldowns[i] = (item, left - 1)
+            i += 1u64
+        }
+    }
+}

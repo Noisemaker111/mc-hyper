@@ -1,0 +1,49 @@
+namespace mc_proto
+
+/// Find the first supporting block below a proposed destination. Keep the
+/// fractional part of the height and check the player's whole body there.
+/// @derived net/minecraft/world/entity/LivingEntity.randomTeleport
+priv fn fruit_landing(host: WorldHost, conn: ConnState, x: f64, y: f64, z: f64) -> Option<f64> {
+    let dim = conn.dimension
+    let below = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y) - 1, z: floor_f64_i32(z) }
+    let feet = y
+    while below.y >= dim_min_y(dim) {
+        let .Ok(state) = try host.get_block_in_dim(dim, below) else { return .None }
+        if mc_world.blocks_motion(state) { break }
+        below.y -= 1
+        feet -= 1.0
+    }
+    if below.y < dim_min_y(dim) { return .None }
+    let box = shifted(player_box(conn), [x - conn.x, feet - conn.y, z - conn.z])
+    if !solids_in(host, dim, box).is_empty() { return .None }
+    for bx in floor_f64_i32(box.lo[0])..=floor_f64_i32(box.hi[0]) {
+        for bz in floor_f64_i32(box.lo[2])..=floor_f64_i32(box.hi[2]) {
+            for by in floor_f64_i32(box.lo[1])..=floor_f64_i32(box.hi[1]) {
+                let .Ok(state) = try host.get_block_in_dim(dim, mc_world.BlockPos { x: bx, y: by, z: bz }) else { return .None }
+                if mc_world.is_fluid_state(state) || mc_world.stands_in_water(state) { return .None }
+            }
+        }
+    }
+    .Some(feet)
+}
+
+/// @derived net/minecraft/world/item/ChorusFruitItem.finishUsingItem
+fn eat_chorus(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, item: i32) {
+    let dim = slots[si].conn.dimension
+    let (ox, oy, oz) = (slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+    for _ in 0u64..16u64 {
+        let x = ox + (next_double(mut slots[si].conn.personal) - 0.5) * 16.0
+        let y = std.num.clamp(oy + (java_next_int(mut slots[si].conn.personal, 16) - 8).to_f64(), dim_min_y(dim).to_f64(), dim_max_y(dim).to_f64())
+        let z = oz + (next_double(mut slots[si].conn.personal) - 0.5) * 16.0
+        let .Some(feet) = fruit_landing(host, slots[si].conn, x, y, z) else { continue }
+        slots[si].conn.x = x
+        slots[si].conn.y = feet
+        slots[si].conn.z = z
+        slots[si].conn.fall_distance = 0.0f32
+        send_back(mut slots[si].conn)
+        let sound = sound_id("item.chorus_fruit.teleport")
+        play_sound(mut slots, dim, sound, SOURCE_PLAYERS, x, feet, z, 1.0f32, 1.0f32)
+        break
+    }
+    delay_item(mut slots[si].conn, item, 20)
+}
