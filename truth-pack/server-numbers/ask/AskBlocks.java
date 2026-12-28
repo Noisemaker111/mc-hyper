@@ -211,21 +211,24 @@ final class AskBlocks {
     }
 
     public static void main(String[] args) throws Exception { run("blocks", args); }
-    /** What each block is and what hands do to it; or (AskTouches) what mobs, shots, blasts, rain, falls and bone meal do. */
+    /** What each block is (AskProperties), what hands do to it, or (AskTouches) what mobs, shots, blasts, rain, falls and bone meal do. */
     static void run(String family, String[] args) throws Exception {
-        boolean touches = family.equals("touches");
+        boolean touches = family.equals("touches"), is = family.equals("properties");
         Vanilla.boot(Path.of(System.getProperty("java.io.tmpdir"), "world"));
         AT = Scene.MID; in = ItemStack.EMPTY;
         level = AskItems.level = AskMobs.level = Scene.level;
-        Scene.open(family, args[0]);
+        // Hands and touches take minutes: each of `-Dpart=<n>/<of>` runs asks its share of the blocks.
+        int[] part = Arrays.stream(System.getProperty("part", "0/1").split("/")).mapToInt(Integer::parseInt).toArray();
+        String file = family + (part[1] == 1 ? "" : "-" + part[0]);
+        Scene.open(file, args[0]);
         Watch.listen(); Watch.deep = true;
         Scene.lights = false;
         String only = args.length > 1 ? args[1] : "";
         for (Block b : BuiltInRegistries.BLOCK) {
             block = b; name = Scene.name(b);
-            if (!name.contains(only)) continue;
+            if (!name.contains(only) || BuiltInRegistries.BLOCK.getId(b) % part[1] != part[0]) continue;
             state = b.defaultBlockState();
-            if (!touches) whatItIs();
+            if (is) { whatItIs(); continue; }
             for (BlockState s : AskBlockUpdates.states(b)) {
                 state = s;
                 if (b == Blocks.MOVING_PISTON && s != b.defaultBlockState()) break;
@@ -245,7 +248,7 @@ final class AskBlocks {
         }
         Watch.refused.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(40).forEach(e -> System.out.println("vanilla cannot: " + e.getValue() + "x " + e.getKey()));
         System.out.println(Watch.unsteady + " values hang on dice no seed reaches");
-        Scene.close(family);
+        Scene.close(file);
         Runtime.getRuntime().halt(0);
     }
 }

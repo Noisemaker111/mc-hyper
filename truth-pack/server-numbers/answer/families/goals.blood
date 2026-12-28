@@ -18,27 +18,10 @@ fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str) ->
     let other: i32 = asked_helper(mut host, at[0u64], x, z)
     let .Some(oi) = host.mobs.find_index_by_id(other) else { return false }
     set_mob_tag(mut host, oi, "Silent", nbt_flag(true))
-    let hushed = host.mobs.mobs.view_of_mut()
-    hushed.no_ai[oi] |= mc_tick.STILL_SILENT
     let mv = host.mobs.mobs.view_of_mut()
     mv.no_ai[oi] |= mc_tick.STILL_TOLD
     mv.on_ground[oi] = 1u8
     true
-}
-
-/// The id of the first one the question puts in the scene.
-fn asked_first(host: WorldHost, slots: Vec<SessionSlot>, words: Vec<str>) -> i32 {
-    if asked_word(words, "with").starts_with("player") { return slots[1].conn.entity_id }
-    1002
-}
-
-/// The kind of whom the mob is after; empty when nobody.
-fn asked_target(host: WorldHost, slots: Vec<SessionSlot>, mi: u64) -> str {
-    let on: i32 = mob_target(host, mi)
-    if on == 0 { return "" }
-    if on == slots[1].conn.entity_id { return "player" }
-    let .Some(oi) = host.mobs.find_index_by_id(on) else { return "" }
-    mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[oi])
 }
 
 /// Whether `thing` was a question about a goal whose goal the server has, now answered.
@@ -85,8 +68,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let night = false
     for is in asked_word(words, "is").split(",") {
         match is {
-            "" | "stared" | "own" => {},
-            "target" => { set_mob_target(mut host, mi, asked_first(host, slots, words)) },
+            "" | "target" | "stared" | "own" => {},
             "night" => { night = true },
             "young" => { make_young(mut host, mi) },
             "fire" => { set_mob_alight(mut host, mi, 200) },
@@ -96,13 +78,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 let source: i32 = -1
                 for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
                 let cause: i32 = if by == "player_attack" { slots[1].conn.entity_id } else { 1002 }
-                let from = asked_word(words, "with").split("@")
-                let off: str = if from.len() > 1u64 { from[1u64].split(":")[0u64].split("+")[0u64] } else { "" }
-                let place = off.split(",")
-                let (kx, kz): (f64, f64) = if place.len() != 2u64 { (0.0, 0.0) } else {
-                    knock_from(mut host.chance, std.num.parse_f64(place[0u64]) catch { _ => 0.0 }, std.num.parse_f64(place[1u64]) catch { _ => 0.0 })
-                }
-                let hit = MobHit { target_eid: eid, dmg: 1.0f32, kb_x: kx, kb_y: if kx != 0.0 || kz != 0.0 { HIT_LIFT } else { 0.0 }, kb_z: kz, source, cause_eid: cause, direct_eid: cause }
+                let hit = MobHit { target_eid: eid, dmg: 1.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source, cause_eid: cause, direct_eid: cause }
                 let hunted: Option<u64> = if by == "player_attack" { .Some(1u64) } else { .None }
                 let _ = strike_mob(mut slots, mut host, mi, hit, hunted, true)
             },
@@ -117,7 +93,6 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     host.dice = JavaRandom.from_long(seed)
     let before = asked_state(host, mi)
-    let held: str = asked_target(host, slots, mi)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let ran: Vec<bool> = []
     for _ in 0i32..40i32 {
@@ -126,7 +101,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         if mv_tick.hurt_cooldown[mi] > 0u8 { mv_tick.hurt_cooldown[mi] -= 1u8 }
         step_mob_environment(mut slots, mut host)
         step_mob_effects(mut slots, mut host)
-        step_mob_life(mut slots, mut host)
+        step_idle_voices(mut slots, mut host)
+        step_animals(mut slots, mut host)
         step_minds(slots.view_of(), mut host)
         ran.push(mind_runs(host, mi))
         let _ = move_mobs(mut host)
@@ -134,10 +110,7 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let seen: Map<str, str> = Map.new<str, str>()
     let now = asked_state(host, mi)
     // One that was never alight says nothing of fire.
-    if (now.lookup("Fire") ?? "") == "0" {
-        let _ = now.remove("Fire")
-        if (before.lookup("Fire") ?? "") == "0" { let _ = before.remove("Fire") }
-    }
+    if (now.lookup("Fire") ?? "") == "0" { let _ = now.remove("Fire") }
     for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
     if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     let spans: Vec<str> = []
@@ -150,8 +123,6 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         spans.push(if from == to { "${from + 1u64}" } else { "${from + 1u64}-${to + 1u64}" })
         from = to + 1u64
     }
-    let holds: str = asked_target(host, slots, mi)
-    if holds != held { seen.insert("target", if holds == "" { "gone" } else { holds }) }
     seen.insert("ran", if spans.is_empty() { "never" } else { std.text.join(spans, ",") })
     let head: f32 = if mi < host.mech.minds.len() { host.mech.minds[mi].head } else { 0.0f32 }
     seen.insert("looks", "${asked_number(std.f32.to_f64(head))},${asked_number(std.f32.to_f64(host.mobs.mobs.view_of().pitch[mi]))}")

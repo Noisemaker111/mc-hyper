@@ -1,0 +1,88 @@
+/// Ask just the action named by AskTouches. The level owns randomness and updates.
+namespace mc_proto
+
+priv fn observed_spawns(host: WorldHost) -> str {
+    let born: Vec<str> = []
+    let other = asked_born_at_block(host)
+    if !other.is_empty() { for line in other.split("+") { born.push(line.clone()) } }
+    for t in host.mech.primed_tnt.view_of() {
+        if !t.active { continue }
+        let pos = "${asked_number(t.x - ASKED_X.to_f64() - 0.5)},${asked_number(t.y - ASKED_Y.to_f64())},${asked_number(t.z - ASKED_Z.to_f64() - 0.5)}"
+        born.push("tnt@$pos~${asked_number(t.vx)},${asked_number(t.vy)},${asked_number(t.vz)}")
+    }
+    born.sort()
+    std.text.join(born, "+")
+}
+
+fn Asking.route_impacts(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let op = thing.split("/")[0].clone()
+    let known = match op {
+        "block-onExplosionHit" | "block-wasExploded" | "block-onLand" | "block-onBrokenAfterFall" | "block-onProjectileHit" | "block-performBonemeal" => true,
+        _ => false,
+    }
+    if !known { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state = get_block_or_air(host, pos)
+    let seed = std.num.parse_i64(asked_word(words, "seed")) catch { _ => { out.push_byte(63u8); return true } }
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    asked_scene(mut host, mut slots, seed)
+    let seen: Map<str, str> = Map.new()
+    if op == "block-onExplosionHit" {
+        let how = asked_word(words, "how")
+        let stacks: Vec<str> = []
+        if how == "trigger_block" {
+            gust_reaches(mut host, pos, state)
+        } else if how == "destroy" || how == "destroy_with_decay" {
+            let share = if how == "destroy" { 1.0f32 } else { 1.0f32 / 3.0f32 }
+            let loot = blast_loot(mut host, DIM_OVERWORLD, pos, state, share)
+            for st in loot.view_of() { stacks.push(if st.is_empty() { "empty" } else { asked_stack(st, host.books.extras) }) }
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, SET_NEIGHBORS | SET_CLIENTS)
+        } else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        seen.insert("answer", if stacks.is_empty() { "nothing" } else { std.text.join(stacks, "+") })
+    } else if op == "block-wasExploded" {
+        if !mc_world.is_tnt_state(state) { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        let r = world_random(mut host.mech)
+        blast_primes(mut host, pos, mut r)
+    } else if op == "block-onLand" {
+        let .Some(there) = mc_world.block_default_state("minecraft:${asked_word(words, "into")}") else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        falling_lands(mut host, pos, state, there)
+    } else if op == "block-onBrokenAfterFall" {
+        falling_breaks(mut host, pos, state)
+    } else if op == "block-onProjectileHit" {
+        let by = asked_word(words, "by")
+        let face = way_of(asked_word(words, "face"))
+        let blow = Striking {
+            x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + (if face == UP { 1.1 } else { 0.6 }),
+            z: pos.z.to_f64() + (if face == NORTH { 0.0 } else { 0.5 }), face,
+            burning: asked_word(words, "burning") == "1", arrow: by == "arrow" || by == "trident",
+            trident: by == "trident", speed: 1.5, breaks: host.rules.is_on("projectilesCanBreakBlocks"),
+        }
+        shot_strikes(mut host, pos, state, blow)
+    } else {
+        let name = short_name(state)
+        match asked_word(words, "asked") {
+            "takes" => seen.insert("answer", yes_no(takes_meal(mut host, pos, state, name))),
+            "works" => seen.insert("answer", yes_no(meal_works(mut host, state, name))),
+            "" => grow_by_meal(mut host, pos, state, name),
+            _ => { asked_clear(mut host, mut slots); out.push_byte(63u8); return true },
+        }
+    }
+    send_world_notes(mut slots, mut host)
+    let born = observed_spawns(host)
+    if !born.is_empty() { seen.insert("came", born.clone()) }
+    let heard = heard_at_block(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() != 0u64 {
+        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+    true
+}

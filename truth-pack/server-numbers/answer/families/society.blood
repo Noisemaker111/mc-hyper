@@ -1,0 +1,137 @@
+/// What villagers hold of a player, ask of them and do about it (`ask/AskSociety.java`, `ask/AskTrades.java`).
+namespace mc_proto
+
+/// Somebody's gossip about one player, as `AskTrades.word`.
+priv fn society_word(all: Vec<Gossip>) -> str {
+    let said: Vec<str> = []
+    for k in 0u8..5u8 { for g in all.view_of() { if g.kind == k { said.push("${gossip_name(k)}:${g.value}") } } }
+    "[${std.text.join(said, ",")}]"
+}
+
+priv fn society_gossip(words: Vec<str>, name: str, mut out: std.bytes.Bytes) {
+    let .Some(kind) = gossip_kind(name) else {
+        out.push_byte(63u8)
+        return
+    }
+    let me: [i32; 4] = [0, 1, 0, 1]
+    let all: Vec<Gossip> = []
+    let said: Vec<str> = []
+    for _ in 0i64..made_int(asked_word(words, "times")) {
+        add_gossip(mut all, me, kind, made_int(asked_word(words, "amount")).to_i32())
+        said.push(society_word(all))
+    }
+    match asked_word(words, "asked") {
+        "add" => out.push_str("${std.text.join(said, "+")}=${reputation(all.view_of(), me)}"),
+        "fade" => {
+            said.clear()
+            for _ in 0i64..made_int(asked_word(words, "days")) {
+                fade_gossip(mut all)
+                said.push(society_word(all))
+            }
+            out.push_str(std.text.join(said, "+"))
+        },
+        _ => {
+            let to: Vec<Gossip> = []
+            let dice = JavaRandom.from_long(made_int(asked_word(words, "seed")))
+            hear_gossip(mut to, all.view_of(), mut dice, made_int(asked_word(words, "most")).to_i32())
+            out.push_str(society_word(to))
+        },
+    }
+}
+
+/// An offer, as `AskTrades.said` and what `AskSociety` adds to it.
+priv fn society_offer(t: MerchantTrade, books: BookStore) -> str {
+    let price: ItemStack = t.price()
+    let one = [t.cost_a, t.output, price]
+    let said: Vec<str> = []
+    for s in one { said.push("${books.pack.item_name(s.item_id).replace("minecraft:", "")}*${s.count}") }
+    let second: str = if t.cost_b.is_empty() { "" } else { "+${books.pack.item_name(t.cost_b.item_id).replace("minecraft:", "")}*${t.cost_b.count}" }
+    "${said[0u64]}$second>${said[1u64]}|uses:${t.max_uses}|xp:${t.xp}|dearer:${asked_number(t.price_multiplier.to_f64())}|pays-xp:true|used:${t.uses}|wanted:${t.demand}|off:${t.special}|asks:${said[2u64]}"
+}
+
+fn Asking.answer_villager(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, asks: str, words: Vec<str>) {
+    if !["getPlayerReputation", "onReputationEventFrom", "updateSpecialPrices", "shouldRestock", "restock", "gossip", "setLastHurtByMob"].contains(asks) {
+        out.push_byte(63u8)
+        return
+    }
+    let seed: i64 = made_int(asked_word(words, "seed"))
+    a.asked_ground(mut host, "")
+    asked_scene(mut host, mut slots, seed)
+    host.mobs.next_entity_id = 1001
+    let low: i64 = seed ^ -913320236i64
+    let about: [i32; 4] = [0, 7, (low >> 32i64).to_i32(), ((low << 32i64) >> 32i64).to_i32()]
+    let uuid: Vec<u8> = []
+    for n in about { for i in 0u32..4u32 { uuid.push(((n.cast_unsigned() >> (24u32 - i * 8u32)) & 255u32).to_u8()) } }
+    slots[1u64].conn.uuid = move uuid
+    let eid: i32 = asked_helper(mut host, "villager", 1.0, 0.0)
+    let v = VillagerTradeState.new()
+    v.job = place_of(VILLAGER_JOBS_1211, "farmer")
+    let offers: bool = asks == "updateSpecialPrices" || asks == "shouldRestock" || asks == "restock"
+    if offers {
+        if asks == "updateSpecialPrices" { v.level = 2 }
+        let dice = JavaRandom.from_long(5i64)
+        add_offers(mut v, mut dice)
+    }
+    let now: i64 = 20000i64
+    match asks {
+        "getPlayerReputation" => {
+            let g = asked_word(words, "gossip").split(":")
+            add_gossip(mut v.gossips, about, gossip_kind(g[0u64]) ?? 0u8, made_int(g[1u64]).to_i32())
+        },
+        "updateSpecialPrices" => {
+            let liked: i32 = made_int(asked_word(words, "reputation")).to_i32()
+            if liked > 0 { add_gossip(mut v.gossips, about, GOSSIP_TRADING, std.num.min(25, liked)) }
+            if liked == 100 { add_gossip(mut v.gossips, about, GOSSIP_MAJOR_POSITIVE, 20) }
+            if liked < 0 { add_gossip(mut v.gossips, about, GOSSIP_MAJOR_NEGATIVE, 20) }
+        },
+        "shouldRestock" | "restock" => {
+            for i in 0u64..v.trades.len() { v.trades[i].uses = made_int(asked_word(words, "used")).to_i32() }
+            v.restocks = made_int(asked_word(words, "today")).to_i32()
+            v.last_restock = now - (if asks == "restock" { 100i64 } else { made_int(asked_word(words, "since")) })
+            v.last_check = 6000i64
+        },
+        _ => {},
+    }
+    host.mech.villagers.insert(eid, move v)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    let before = asked_state(host, mi)
+    let seen: Map<str, str> = Map.new<str, str>()
+    if asks == "setLastHurtByMob" && asked_word(words, "by") == "player" {
+        host.mobs.mobs.view_of_mut().hurt_by[mi] = slots[1u64].conn.entity_id
+        villager_wronged(mut slots, mut host, mi, 1u64, false)
+    }
+    let .Some(w) = host.mech.villagers.remove(eid) else { return }
+    match asks {
+        "onReputationEventFrom" => for _ in 0i64..made_int(asked_word(words, "times")) { w.thinks(about, asked_word(words, "event")) },
+        "updateSpecialPrices" => w.greet(about, made_int(asked_word(words, "hero-of-the-village")).to_i32() + 1),
+        "shouldRestock" => { seen.insert("answer", yes_no(w.should_restock(now, 6000i64))) },
+        "restock" => w.restock(now),
+        "gossip" => {
+            let other = VillagerTradeState.new()
+            for g in asked_word(words, "other").split(",").view_of() {
+                let p = g.split(":")
+                add_gossip(mut other.gossips, about, gossip_kind(p[0u64]) ?? 0u8, made_int(p[1u64]).to_i32())
+            }
+            other.last_gossip = 0i64
+            w.last_gossip = made_int(asked_word(words, "last"))
+            let dice = JavaRandom.from_long(seed)
+            w.chat(mut other, mut dice, made_int(asked_word(words, "at")))
+        },
+        _ => {},
+    }
+    if ["getPlayerReputation", "onReputationEventFrom", "setLastHurtByMob"].contains(asks) { seen.insert("answer", "${reputation(w.gossips.view_of(), about)}") }
+    if offers { for i in 0u64..w.trades.len() { seen.insert("offer.$i", society_offer(w.trades[i], host.books)) } }
+    host.mech.villagers.insert(eid, move w)
+    asked_difference(before, asked_state(host, mi), mut seen)
+    asked_clear(mut host, mut slots)
+    asked_say(seen, mut out)
+}
+
+fn Asking.route_society(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("gossip/") && !thing.starts_with("villager/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    if thing.starts_with("gossip/") { society_gossip(words, thing[7u64..thing.len()].clone(), mut out) } else { a.answer_villager(mut host, mut slots, mut out, thing[9u64..thing.len()].clone(), words) }
+    true
+}

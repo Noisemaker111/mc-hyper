@@ -81,7 +81,7 @@ ${calls.join("\n")}
 }
 
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
-type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean };
+type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean; ruleless?: boolean };
 
 /** Whether ours is vanilla's answer. What vanilla itself said otherwise each time it was asked is written `name=?`, and is not compared. */
 function same(ours: string | undefined, vanilla: string): boolean {
@@ -111,6 +111,7 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
       let t = out.get(thing);
       if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
       if (vanilla[n]) t.stirred = true;
+      if (ours[n] === "?") t.ruleless = true;
       if (same(ours[n], vanilla[n]!)) t.right++;
       else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
     }
@@ -134,7 +135,7 @@ async function main() {
     // As the queue reads a score: how much of each kind, the whole list counted, and each thing asked about.
     const families: Record<string, { matched: number; total: number }> = {};
     for (const t of list) { const f = (families[t.kind] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(features[`${t.kind}/${t.name}`] === true); }
-    return console.log(JSON.stringify({ product: PRODUCT, matched, total: list.length, asked: out.size, families, features: Object.entries(features).map(([id, pass]) => ({ id, pass })) }));
+    return console.log(JSON.stringify({ product: PRODUCT, matched, total: list.length, asked: out.size, families, features: Object.entries(features).map(([id, pass]) => ({ id, pass })), ruleless: [...out].filter(([, r]) => r.ruleless).map(([id]) => id) }));
   }
 
   const shown = [...out].filter(([t, r]) => r.wrong && wanted.length && wanted.some((w) => t.includes(w)));
