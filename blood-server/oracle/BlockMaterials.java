@@ -12,6 +12,8 @@ import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.tags.*;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.pathfinder.PathComputationType;
 
@@ -42,7 +44,24 @@ public class BlockMaterials {
         List<Integer> items = new ArrayList<>(), sounds = new ArrayList<>(), events = new ArrayList<>();
         List<Float> speed = new ArrayList<>(), jump = new ArrayList<>(), volume = new ArrayList<>(), pitch = new ArrayList<>();
         Map<SoundType,Integer> types = new LinkedHashMap<>();
+        // Relationships held by the blocks, independent of the click that uses them.
+        var head = GrowingPlantBlock.class.getDeclaredMethod("getHeadBlock");
+        head.setAccessible(true);
+        var seed = AttachedStemBlock.class.getDeclaredField("seed");
+        seed.setAccessible(true);
+        List<Integer> redirects = new ArrayList<>(), sources = new ArrayList<>();
         for (Block b : BuiltInRegistries.BLOCK) {
+            Item source = b.asItem();
+            if (b instanceof FlowerPotBlock pot && pot.getPotted() != Blocks.AIR) source = pot.getPotted().asItem();
+            if (b instanceof GrowingPlantBodyBlock) source = ((Block) head.invoke(b)).asItem();
+            if (b instanceof AttachedStemBlock) source = BuiltInRegistries.ITEM.get(((ResourceKey<?>) seed.get(b)).location());
+            if (b instanceof BambooSaplingBlock) source = Blocks.BAMBOO.asItem();
+            if (b instanceof TallSeagrassBlock) source = Blocks.SEAGRASS.asItem();
+            if (b instanceof CandleCakeBlock) source = Blocks.CAKE.asItem();
+            if (source != b.asItem()) {
+                redirects.add(BuiltInRegistries.BLOCK.getId(b));
+                sources.add(BuiltInRegistries.ITEM.getId(source));
+            }
             items.add(BuiltInRegistries.ITEM.getId(b.asItem()));
             speed.add(b.getSpeedFactor());
             jump.add(b.getJumpFactor());
@@ -71,6 +90,8 @@ public class BlockMaterials {
             namespace mc_rules
             """);
         array(out, "BLOCK_ITEM", "u16", items, "block/Block.asItem");
+        array(out, "SOURCE_BLOCK", "u16", redirects, "block/Block");
+        array(out, "SOURCE_ITEM", "u16", sources, "block/Block.asItem");
         array(out, "BLOCK_SPEED", "f32", speed, "block/Block.getSpeedFactor");
         array(out, "BLOCK_JUMP", "f32", jump, "block/Block.getJumpFactor");
         array(out, "BLOCK_SOUND", "u8", sounds, "block/state/BlockBehaviour.getSoundType");
