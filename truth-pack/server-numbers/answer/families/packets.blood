@@ -1,0 +1,347 @@
+/// Wire format of packets our server encodes or decodes, as AskPackets records them from ProtocolInfo.
+namespace mc_proto
+
+priv fn packet_wire_out(packet_id: i32, payload: [u8], mut out: std.bytes.Bytes) {
+    let raw = std.bytes.Bytes.with_capacity(payload.len() + 5u64)
+    write_varint(mut raw, packet_id)
+    raw.push_bytes(payload)
+    out.push_str("wire=")
+    replay_push_hex(mut out, raw.view_of())
+}
+
+priv fn packet_unhex(hex: str) -> Vec<u8> {
+    let b = std.bytes.of_str(hex)
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        let hi: u8 = if b[i] >= 97u8 { b[i] - 87u8 } else if b[i] >= 65u8 { b[i] - 55u8 } else { b[i] - 48u8 }
+        let lo: u8 = if b[i + 1u64] >= 97u8 { b[i + 1u64] - 87u8 } else if b[i + 1u64] >= 65u8 { b[i + 1u64] - 55u8 } else { b[i + 1u64] - 48u8 }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn packet_uuid_a() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    write_i64_be(mut b, 7i64)
+    write_i64_be(mut b, 11i64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn packet_parse_i32(words: Vec<str>, key: str) -> i32 {
+    (std.num.parse_i64(asked_word(words, key)) catch { _ => 0i64 }).to_i32()
+}
+
+priv fn packet_parse_i64(words: Vec<str>, key: str) -> i64 {
+    std.num.parse_i64(asked_word(words, key)) catch { _ => 0i64 }
+}
+
+priv fn packet_parse_f64(words: Vec<str>, key: str) -> f64 {
+    std.num.parse_f64(asked_word(words, key)) catch { _ => 0.0 }
+}
+
+priv fn packet_parse_pos(words: Vec<str>, key: str) -> mc_world.BlockPos {
+    let parts = asked_word(words, key).split(",")
+    if parts.len() != 3u64 { return mc_world.BlockPos { x: 0, y: 0, z: 0 } }
+    mc_world.BlockPos {
+        x: (std.num.parse_i64(parts[0u64]) catch { _ => 0i64 }).to_i32(),
+        y: (std.num.parse_i64(parts[1u64]) catch { _ => 0i64 }).to_i32(),
+        z: (std.num.parse_i64(parts[2u64]) catch { _ => 0i64 }).to_i32(),
+    }
+}
+
+priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, mut out: std.bytes.Bytes) -> bool {
+    match key {
+        "play/to-client/add_entity" => {
+            let b = std.bytes.Bytes.with_capacity(64u64)
+            encode_add_entity_into(
+                mut b,
+                packet_parse_i32(words, "id"),
+                ENTITY_TYPE_ZOMBIE,
+                packet_parse_f64(words, "x"),
+                packet_parse_f64(words, "y"),
+                packet_parse_f64(words, "z"),
+                packet_parse_f64(words, "yaw").to_f32(),
+                packet_parse_f64(words, "pitch").to_f32(),
+                packet_parse_i32(words, "data"),
+            )
+            packet_wire_out(S2C_ADD_ENTITY, b.view_of(), mut out)
+            true
+        },
+        "play/to-client/add_experience_orb" => {
+            let payload = encode_add_experience_orb(
+                packet_parse_i32(words, "id"),
+                packet_parse_f64(words, "x"),
+                packet_parse_f64(words, "y"),
+                packet_parse_f64(words, "z"),
+                packet_parse_i32(words, "value").to_i16(),
+            )
+            packet_wire_out(S2C_ADD_EXPERIENCE_ORB, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/block_changed_ack" => {
+            let payload = encode_ack_block_change(packet_parse_i32(words, "seq"))
+            packet_wire_out(S2C_ACK_BLOCK_CHANGE, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/block_update" => {
+            let pos = packet_parse_pos(words, "pos")
+            let st: u32 = packet_parse_i32(words, "state").to_u32()
+            let payload = encode_block_update(pos, st, host.books.pack.blocks)
+            packet_wire_out(S2C_BLOCK_UPDATE, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/boss_event" => {
+            let payload = encode_boss_event_remove(packet_uuid_a().view_of())
+            packet_wire_out(S2C_BOSS_EVENT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/container_set_data" => {
+            let payload = encode_container_set_data(
+                packet_parse_i32(words, "window").to_u8(),
+                packet_parse_i32(words, "prop").to_i16(),
+                packet_parse_i32(words, "value").to_i16(),
+            )
+            packet_wire_out(S2C_CONTAINER_SET_DATA, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/container_set_slot" => {
+            let item = asked_item(asked_word(words, "item"))
+            let payload = encode_container_set_slot(
+                packet_parse_i32(words, "window").to_u8(),
+                packet_parse_i32(words, "state"),
+                packet_parse_i32(words, "slot").to_i16(),
+                packet_parse_i32(words, "count"),
+                item.item_id,
+                host.books,
+            )
+            packet_wire_out(S2C_CONTAINER_SET_SLOT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/damage_event" => {
+            let payload = encode_damage_event(
+                packet_parse_i32(words, "id"),
+                11, // DamageTypes.GENERIC in 1.21.1 registry order
+                packet_parse_i32(words, "cause"),
+                packet_parse_i32(words, "direct"),
+            )
+            packet_wire_out(S2C_DAMAGE_EVENT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/disguised_chat" => {
+            let payload = encode_disguised_chat(0, asked_word(words, "sender"), asked_word(words, "text"), "")
+            packet_wire_out(S2C_DISGUISED_CHAT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/entity_event" => {
+            let payload = encode_entity_event(packet_parse_i32(words, "id"), packet_parse_i32(words, "status").to_u8())
+            packet_wire_out(S2C_ENTITY_EVENT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/forget_level_chunk" => {
+            let payload = encode_forget_level_chunk(packet_parse_i32(words, "cx"), packet_parse_i32(words, "cz"))
+            packet_wire_out(S2C_FORGET_LEVEL_CHUNK, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/game_event" => {
+            let payload = encode_game_event(packet_parse_i32(words, "event").to_u8(), packet_parse_f64(words, "value").to_f32())
+            packet_wire_out(S2C_GAME_EVENT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/hurt_animation" => {
+            let payload = encode_hurt_animation(packet_parse_i32(words, "id"), packet_parse_f64(words, "yaw").to_f32())
+            packet_wire_out(S2C_HURT_ANIMATION, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/move_entity_pos_rot" => {
+            let payload = encode_move_entity_pos_rot(
+                packet_parse_i32(words, "id"),
+                packet_parse_i32(words, "dx").to_i16(),
+                packet_parse_i32(words, "dy").to_i16(),
+                packet_parse_i32(words, "dz").to_i16(),
+                (packet_parse_f64(words, "yaw") * 360.0 / 256.0).to_f32(),
+                (packet_parse_f64(words, "pitch") * 360.0 / 256.0).to_f32(),
+                asked_word(words, "ground") == "true",
+            )
+            packet_wire_out(S2C_MOVE_ENTITY_POS_ROT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/open_screen" => {
+            let payload = encode_open_screen(packet_parse_i32(words, "window"), packet_parse_i32(words, "type"), asked_word(words, "title"))
+            packet_wire_out(S2C_OPEN_SCREEN, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/open_sign_editor" => {
+            let payload = encode_open_sign_editor(packet_parse_pos(words, "pos"), asked_word(words, "front") == "true")
+            packet_wire_out(S2C_OPEN_SIGN_EDITOR, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/player_abilities" => {
+            let a = Abilities { invulnerable: true, flying: true, may_fly: true, instant: true, fly_speed: 0.05f32, walk_speed: 0.1f32 }
+            let payload = encode_player_abilities(a)
+            packet_wire_out(S2C_PLAYER_ABILITIES, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/player_info_remove" => {
+            let payload = encode_player_info_remove(packet_uuid_a().view_of())
+            packet_wire_out(S2C_PLAYER_INFO_REMOVE, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/remove_entities" => {
+            let b = std.bytes.Bytes.with_capacity(16u64)
+            let ids: Vec<i32> = [42, 43]
+            encode_remove_entities_into(mut b, ids.view_of())
+            packet_wire_out(S2C_REMOVE_ENTITIES, b.view_of(), mut out)
+            true
+        },
+        "play/to-client/rotate_head" => {
+            let payload = encode_rotate_head(packet_parse_i32(words, "id"), 90.0f32)
+            packet_wire_out(S2C_ROTATE_HEAD, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/server_data" => {
+            let payload = encode_server_data(asked_word(words, "motd"))
+            packet_wire_out(S2C_SERVER_DATA, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_chunk_cache_center" => {
+            let payload = encode_set_center_chunk(packet_parse_i32(words, "cx"), packet_parse_i32(words, "cz"))
+            packet_wire_out(S2C_SET_CENTER_CHUNK, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_entity_motion" => {
+            let payload = encode_set_entity_motion(
+                packet_parse_i32(words, "id"),
+                packet_parse_f64(words, "vx"),
+                packet_parse_f64(words, "vy"),
+                packet_parse_f64(words, "vz"),
+            )
+            packet_wire_out(S2C_SET_ENTITY_MOTION, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_experience" => {
+            let payload = encode_set_experience(
+                packet_parse_f64(words, "bar").to_f32(),
+                packet_parse_i32(words, "level"),
+                packet_parse_i32(words, "total"),
+            )
+            packet_wire_out(S2C_SET_EXPERIENCE, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_health" => {
+            let payload = encode_set_health(
+                packet_parse_f64(words, "health").to_f32(),
+                packet_parse_i32(words, "food"),
+                packet_parse_f64(words, "sat").to_f32(),
+            )
+            packet_wire_out(S2C_SET_HEALTH, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/set_time" => {
+            let payload = encode_set_time(packet_parse_i64(words, "age"), packet_parse_i64(words, "time"))
+            packet_wire_out(S2C_SET_TIME, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/sound" => {
+            let payload = encode_sound(
+                packet_parse_i32(words, "sound"),
+                packet_parse_i32(words, "source"),
+                packet_parse_f64(words, "x"),
+                packet_parse_f64(words, "y"),
+                packet_parse_f64(words, "z"),
+                packet_parse_f64(words, "vol").to_f32(),
+                packet_parse_f64(words, "pitch").to_f32(),
+                packet_parse_i64(words, "seed"),
+            )
+            packet_wire_out(S2C_SOUND, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/system_chat" => {
+            let payload = encode_system_chat(asked_word(words, "text"))
+            packet_wire_out(S2C_SYSTEM_CHAT, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/teleport_entity" => {
+            let payload = encode_teleport_entity(
+                packet_parse_i32(words, "id"),
+                packet_parse_f64(words, "x"),
+                packet_parse_f64(words, "y"),
+                packet_parse_f64(words, "z"),
+                packet_parse_f64(words, "yaw").to_f32(),
+                packet_parse_f64(words, "pitch").to_f32(),
+                asked_word(words, "ground") == "true",
+            )
+            packet_wire_out(S2C_TELEPORT_ENTITY, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/ticking_state" => {
+            let r = TickRate { frozen: asked_word(words, "frozen") == "true", steps: 0 }
+            let payload = encode_ticking_state(r)
+            packet_wire_out(S2C_TICKING_STATE, payload.view_of(), mut out)
+            true
+        },
+        "play/to-client/ticking_step" => {
+            let r = TickRate { frozen: true, steps: packet_parse_i32(words, "steps") }
+            let payload = encode_ticking_step(r)
+            packet_wire_out(S2C_TICKING_STEP, payload.view_of(), mut out)
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn answer_to_server_packet(key: str, payload: [u8], mut host: WorldHost, mut out: std.bytes.Bytes) -> bool {
+    match key {
+        "configuration/to-server/select_known_packs" => {
+            let .Ok(has_core) = try client_selected_vanilla_core_pack(payload) else { return false }
+            out.push_str("core=${if has_core { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/container_click" => {
+            let .Ok((pkt, _)) = try decode_click_container(payload, mut host.books) else { return false }
+            out.push_str("window=${pkt.window_id} state=${pkt.state_id} slot=${pkt.slot} button=${pkt.button} mode=${pkt.mode}")
+            true
+        },
+        "play/to-server/edit_book" => {
+            let .Ok(pkt) = try decode_edit_book(payload) else { return false }
+            let title: str = pkt.title ?? ""
+            out.push_str("slot=${pkt.slot} pages=${pkt.pages.len()} title=$title")
+            true
+        },
+        "play/to-server/interact" => {
+            let .Ok(pkt) = try decode_interact(payload) else { return false }
+            let kind: str = if pkt.action_type == 1 { "attack" } else if pkt.action_type == 0 { "interact" } else { "interact_at" }
+            out.push_str("entity=${pkt.entity_id} kind=$kind sneak=${if pkt.sneaking { "true" } else { "false" }}")
+            true
+        },
+        "play/to-server/set_creative_mode_slot" => {
+            let .Ok((slot, st)) = try decode_set_creative_mode_slot(payload, mut host.books) else { return false }
+            let name: str = plain_name(item_name_1211(st.item_id))
+            out.push_str("slot=$slot item=$name count=${st.count}")
+            true
+        },
+        "play/to-server/sign_update" => {
+            let .Ok(pkt) = try decode_sign_update(payload) else { return false }
+            out.push_str("pos=${pkt.pos.x},${pkt.pos.y},${pkt.pos.z} front=${if pkt.is_front { "true" } else { "false" }} lines=${std.text.join(pkt.lines, "|")}")
+            true
+        },
+        _ => false,
+    }
+}
+
+fn Asking.route_packets(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("packet/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let key: str = thing[7u64..thing.len()].clone().split("~")[0u64].clone()
+    if key.contains("/to-client/") {
+        if !answer_to_client_packet(key, words, mut host, mut out) { out.push_byte(63u8) }
+        return true
+    }
+    let hex = asked_word(words, "wire")
+    let raw = packet_unhex(hex)
+    let .Ok((_, body)) = try read_varint(raw.view_of(), 0u64) else { out.push_byte(63u8); return true }
+    if !answer_to_server_packet(key, raw.view_of()[body..raw.len()], mut host, mut out) { out.push_byte(63u8) }
+    true
+}

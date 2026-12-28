@@ -280,3 +280,21 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, mu
     ask_table_craft(mut conn, pkt.window_id, mut host)
     sync_container_window(mut conn, pkt.window_id, false, host.books)
 }
+
+/// A newly constructed inventory has no listener until the initial contents are sent.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.broadcastChanges
+fn broadcast_inventory_changes(mut conn: ConnState, host: WorldHost) {
+    if conn.told.own.is_empty() { conn.window_owed = true } else { sync_inventory(mut conn, host) }
+}
+
+/// Clearing inventory also changes the player's own crafting grid. The result is sent even if empty.
+/// @derived net/minecraft/world/inventory/InventoryMenu.slotsChanged
+/// @derived net/minecraft/world/inventory/CraftingMenu.slotChangedCraftingGrid
+fn refresh_craft_result(mut conn: ConnState, host: WorldHost) {
+    let result = own_cells(conn, host.books)[0]
+    if !conn.told.own.is_empty() { conn.told.own[0] = result }
+    broadcast_inventory_changes(mut conn, host)
+    conn.inv_state_id = (conn.inv_state_id + 1) & 32767
+    let pkt = encode_container_set_slot_stack(0u8, conn.inv_state_id, 0i16, result, host.books)
+    send_packet(mut conn, S2C_CONTAINER_SET_SLOT, pkt.view_of())
+}

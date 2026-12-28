@@ -228,7 +228,7 @@ priv fn give_item_to_slot(mut slots: Vec<SessionSlot>, target_idx: u64, stack: I
     if added == stack.count {
         show_given(mut slots, target_idx, stack, mut host)
     }
-    sync_inventory(mut slots[target_idx].conn, host)
+    broadcast_inventory_changes(mut slots[target_idx].conn, host)
     if added < stack.count {
         let rest: ItemStack = stack
         rest.count -= added
@@ -458,27 +458,32 @@ fn install_block_data(source: anvil.NbtCompound, state: u32, dim: u8, pos: mc_wo
 }
 
 /// @derived net/minecraft/server/commands/KillCommand.register
-priv fn clear_or_damage(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+priv fn clear_or_damage(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     if tokens[0] == "damage" { return damage_command(tokens, mut slots) }
-    clear_command(asker, tokens, mut slots, host)
+    clear_command(asker, tokens, mut slots, mut host)
 }
 
 /// `/clear [<targets> [<item> [<most>]]]`: takes a player's things, or with none to take only counts them.
 ///
 /// @derived net/minecraft/server/commands/ClearInventoryCommands.clearInventory
-priv fn clear_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+priv fn clear_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    if tokens.len() >= 2u64 && selects_nonplayers(tokens[1]) { return argument_failure("", joined(tokens, 0u64), "argument.player.entities", []) }
+    host.command_value = .Some(0)
     let targets = match players_picked(slots, if tokens.len() >= 2u64 { tokens[1] } else { "@s" }, asker, host) { .Ok(w) => w, .Err(why) => return why }
-    let wanted = match items_wanted(host.books, if tokens.len() >= 3u64 { tokens[2] } else { "*" }) { .Ok(w) => w, .Err(why) => return why }
+    let wanted = match item_filter(host.books, if tokens.len() >= 3u64 { tokens[2] } else { "*" }) { .Ok(w) => w, .Err(why) => return why }
     let most: i64 = if tokens.len() >= 4u64 { std.num.parse_i64(tokens[3]) catch { std.Malformed { .. } => return refused("parsing.int.expected", []), std.Overflow { .. } => return refused("parsing.int.invalid", [tokens[3].clone()]) } } else { -1i64 }
     let total: i64 = 0i64
     for who in targets.view_of() {
         let left: i64 = if most < 0i64 { 9223372036854775807i64 } else { most }
-        for i in 0u64..slots[who].conn.hotbar.len() { total += take_wanted(mut slots[who].conn.hotbar[i], wanted.view_of(), mut left, most == 0i64) }
-        for i in 0u64..ARMOR_SLOTS { total += take_wanted(mut slots[who].conn.armor[i], wanted.view_of(), mut left, most == 0i64) }
-        total += take_wanted(mut slots[who].conn.offhand, wanted.view_of(), mut left, most == 0i64)
+        for i in 0u64..slots[who].conn.hotbar.len() { total += take_wanted(mut slots[who].conn.hotbar[i], wanted, host, mut left, most == 0i64) }
+        for i in [3u64, 2u64, 1u64, 0u64] { total += take_wanted(mut slots[who].conn.armor[i], wanted, host, mut left, most == 0i64) }
+        total += take_wanted(mut slots[who].conn.offhand, wanted, host, mut left, most == 0i64)
+        for i in 0u64..4u64 { total += take_wanted(mut slots[who].conn.craft_grid[i], wanted, host, mut left, most == 0i64) }
+        total += take_wanted(mut slots[who].conn.carried, wanted, host, mut left, most == 0i64)
         if most != 0i64 { stop_using(mut slots[who].conn) }
-        sync_inventory(mut slots[who].conn, host)
+        refresh_craft_result(mut slots[who].conn, host)
     }
+    host.command_value = .Some(total.to_i32())
     if total == 0i64 { return if targets.len() == 1u64 { refused("clear.failed.single", [slots[targets[0]].conn.username.clone()]) } else { refused("clear.failed.multiple", ["${targets.len()}"]) } }
     told_each(slots, targets.view_of(), if most == 0i64 { "commands.clear.test" } else { "commands.clear.success" }, ["$total", "%"])
 }
@@ -486,8 +491,8 @@ priv fn clear_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
 /// Takes up to `left` from one stack when it is wanted, and gives how many that was.
 ///
 /// @derived net/minecraft/world/ContainerHelper.clearOrCountMatchingItems
-priv fn take_wanted(mut st: ItemStack, wanted: [i32], mut left: i64, only_count: bool) -> i64 {
-    if !is_wanted(st, wanted) { return 0i64 }
+priv fn take_wanted(mut st: ItemStack, wanted: ItemFilter, host: WorldHost, mut left: i64, only_count: bool) -> i64 {
+    if !accepts_item(wanted, st, host) { return 0i64 }
     if only_count { return st.count.to_i64() }
     let took: i64 = std.num.min(left, st.count.to_i64())
     left -= took
@@ -661,7 +666,7 @@ pub fn run_command(
         reply = kill_command(asker, tokens.view_of(), mut slots, mut host)
         pack_settle_killed(mut slots, mut host)
     } else if head == "clear" || head == "damage" {
-        reply = clear_or_damage(asker, tokens.view_of(), mut slots, host)
+        reply = clear_or_damage(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "give" {
         reply = give_command(asker, tokens.view_of(), mut slots, mut host)
     } else if head == "dim" || head == "dimension" {

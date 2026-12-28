@@ -43,7 +43,7 @@ fn Asking.route_powers(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
         if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
         let words: Vec<str> = []
         while a.more() { words.push(a.word()) }
-        if thing.starts_with("enchantment/") { asked_enchantment(host, thing[12u64..thing.len()], words, mut out) } else { asked_spell(mut host, mut slots, thing[19u64..thing.len()], words, mut out) }
+        if thing.starts_with("enchantment/") { asked_enchantment(host, thing[12u64..thing.len()], words, mut out) } else { a.asked_spell(mut host, mut slots, thing[19u64..thing.len()], words, mut out) }
         return true
     }
     false
@@ -99,7 +99,7 @@ fn asked_enchantment(host: WorldHost, name: str, words: Vec<str>, mut out: std.b
 }
 
 /// What an enchantment does to a number, by the rule the server uses in play.
-fn asked_spell(mut host: WorldHost, mut slots: Vec<SessionSlot>, thing: str, words: Vec<str>, mut out: std.bytes.Bytes) {
+fn Asking.asked_spell(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, thing: str, words: Vec<str>, mut out: std.bytes.Bytes) {
     let parts = thing.split("~")
     let what: str = parts[1u64].clone()
     let level: i32 = (std.num.parse_i64(asked_word(words, "level")) catch { _ => 1i64 }).to_i32()
@@ -162,6 +162,7 @@ fn asked_spell(mut host: WorldHost, mut slots: Vec<SessionSlot>, thing: str, wor
             let from: f32 = match what { "projectile_count" => 1.0f32, "block_experience" | "mob_experience" => 5.0f32, "repair_with_xp" => 7.0f32, "crossbow_charge_time" => 1.25f32, _ => 0.0f32 }
             out.push_str("answer=${asked_number(enchanted_alone(host.loot, item, what, from, mut r).to_f64())}")
         },
+        "post_attack" | "hit_block" | "location_changed" | "tick" => a.asked_spell_works(mut host, mut slots, what, item, words, mut out),
         _ => out.push_byte(63u8),
     }
 }

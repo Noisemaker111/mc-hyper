@@ -1,0 +1,225 @@
+/// What effects do to whoever bears them, and what enchantments do to those around their bearer, as AskPowers asks: one body in
+/// the middle of the floor with ten health, and what is otherwise about it afterwards.
+namespace mc_proto
+
+/// The one asked about: a creature, or the second player.
+struct AskedBearer { id: i32, mob: Option<u64> }
+
+fn asked_bearer(mut host: WorldHost, mut slots: Vec<SessionSlot>, who: str, seed: i64) -> Option<AskedBearer> {
+    asked_scene(mut host, mut slots, seed)
+    if who == "player" {
+        slots[1u64].conn.x = ASKED_X.to_f64() + 0.5
+        slots[1u64].conn.health = 10.0f32
+        slots[1u64].conn.food = 10
+        slots[1u64].conn.saturation = 2.0f32
+        slots[1u64].conn.personal = JavaRandom.from_long(seed)
+        slots[1u64].conn.on_ground = true
+        slots[1u64].conn.step_x = slots[1u64].conn.x
+        slots[1u64].conn.step_y = slots[1u64].conn.y
+        slots[1u64].conn.step_z = slots[1u64].conn.z
+        for i in 0u64..slots[1u64].conn.hotbar.len() { slots[1u64].conn.hotbar[i] = ItemStack.empty() }
+        return .Some(AskedBearer { id: slots[1u64].conn.entity_id, mob: .None })
+    }
+    slots[1u64].active = false
+    let id: i32 = asked_helper(mut host, who, 0.0, 0.0)
+    let .Some(mi) = host.mobs.find_index_by_id(id) else { return .None }
+    keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.health[mi] = 10.0f32
+    mv.on_ground[mi] = 1u8
+    .Some(AskedBearer { id, mob: .Some(mi) })
+}
+
+fn AskedBearer.state(b: AskedBearer, mut host: WorldHost, slots: Vec<SessionSlot>) -> Map<str, str> {
+    if b.mob is .Some(mi) {
+        let out = asked_state(host, mi)
+        // The swirls of what has just come over it are told with its next tick.
+        if host.mech.swirls_due.contains(b.id) { let _ = out.remove("told.10") }
+        return out
+    }
+    let out = asked_other_player(slots[1u64].conn, mut host.books)
+    let c = slots[1u64].conn
+    if c.health != 1.0f32 { out.insert("told.9", asked_number(c.health.to_f64())) }
+    out.insert("foodExhaustionLevel", asked_number(c.exhaustion.to_f64()))
+    out
+}
+
+fn asked_carried(host: WorldHost, slots: Vec<SessionSlot>, b: AskedBearer) -> Vec<ActiveEffect> {
+    if b.mob.is_some() { return mob_effect_list(host.mech.mob_effects.view_of(), b.id) }
+    slots[1u64].conn.effects.clone()
+}
+
+/// How strong each burst was that this player was told of.
+fn asked_blasts(sent: [u8], mut heard: Vec<str>) {
+    let at: u64 = 0u64
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { return }
+        let .Ok((id, body)) = try read_varint(sent, from) else { return }
+        at = from + len.to_i64().to_u64()
+        if id == S2C_EXPLODE { heard.push("blast:${asked_number(asked_f32(sent, body + 24u64))}") }
+    }
+}
+
+/// Everything that came of it besides the bearer's own state. The first player stands by and hears for all.
+fn Asking.asked_came_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, near: [u64], mut seen: Map<str, str>) {
+    send_world_notes(mut slots, mut host)
+    let born = observed_spawns(host)
+    if !born.is_empty() { seen.insert("came", born.clone()) }
+    let heard: Vec<str> = []
+    let told = heard_at_block(slots[0u64].conn.tx.view_of())
+    if !told.is_empty() { heard.push(told.clone()) }
+    for i in near { asked_blasts(slots[i].conn.tx.view_of(), mut heard) }
+    if !heard.is_empty() { seen.insert("heard", std.text.join(heard, "+")) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() != 0u64 { seen.insert("blocks", (std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }).replace(" ", "+")) }
+}
+
+fn Asking.route_effects(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let asks = thing.split("/")[0u64].clone()
+    if asks != "effect" && asks != "effect-applyEffectTick" && asks != "effect-applyInstantenousEffect" && asks != "effect-onEffectStarted" && asks != "effect-onMobHurt" && asks != "effect-onMobRemoved" { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let .Some(id) = effect_by_name("minecraft:${thing.split("/")[1u64]}") else { out.push_byte(63u8); return true }
+    if words.is_empty() {
+        out.push_str("colour=${effect_colour(id)} at-once=${effect_at_once(id)}")
+        return true
+    }
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    let amplifier: i32 = (std.num.parse_i64(asked_word(words, "strength")) catch { _ => 0i64 }).to_i32()
+    let who: str = asked_word(words, "who")
+    let .Some(b) = asked_bearer(mut host, mut slots, who, seed) else { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+    let e = ActiveEffect { id, amplifier, ticks: 20 }
+    if asked_word(words, "health") == "1" {
+        if b.mob is .Some(mi) { let mv = host.mobs.mobs.view_of_mut(); mv.health[mi] = 1.0f32 } else { slots[1u64].conn.health = 1.0f32 }
+    }
+    if asks == "effect-onEffectStarted" {
+        // It comes over them again after what it gave is spent.
+        asked_gives(mut host, mut slots, b, e)
+        if b.mob is .Some(mi) { set_mob_tag(mut host, mi, "AbsorptionAmount", anvil.NbtTag.Float { v: 0.0f32 }) } else { slots[1u64].conn.absorption = 0.0f32 }
+    }
+    let seen: Map<str, str> = Map.new<str, str>()
+    let before = b.state(mut host, slots)
+    match asks {
+        "effect" => {
+            let ticks: i32 = (std.num.parse_i64(asked_word(words, "ticks")) catch { _ => 0i64 }).to_i32()
+            e.ticks = (std.num.parse_i64(asked_word(words, "given")) catch { _ => 1i64 }).to_i32()
+            let had: Vec<ActiveEffect> = asked_carried(host, slots, b)
+            asked_gives(mut host, mut slots, b, e)
+            if ticks == 0 { seen.insert("answer", "${asked_carried(host, slots, b) != had}") }
+            for _ in 0i32..ticks { if b.mob.is_some() { step_mob_effects(mut slots, mut host) } else { step_effects(mut slots) } }
+        },
+        "effect-applyEffectTick" => {
+            seen.insert("answer", "${id != EFFECT_ABSORPTION}")
+            if b.mob is .Some(mi) { effect_beat_on_mob(mut slots, mut host, mi, e) } else { effect_beat_on_player(mut slots, 1u64, e) }
+        },
+        "effect-applyInstantenousEffect" => {
+            let near: f64 = std.num.parse_f64(asked_word(words, "near")) catch { _ => 1.0 }
+            let (x, z): (f64, f64) = (ASKED_X.to_f64() + 0.5, ASKED_Z.to_f64() + 0.5)
+            if b.mob is .Some(mi) { instant_on_mob(mut slots, mut host, mi, e, near, 0, 0, x, z) } else { instant_on_player(mut slots, 1u64, e, near, 0, x, z) }
+        },
+        "effect-onEffectStarted" => asked_gives(mut host, mut slots, b, e),
+        "effect-onMobHurt" => effects_when_hurt(mut slots, mut host, b.id, [e]),
+        // One that is only taken away leaves nothing: the server asks what it died under, and it did not die.
+        _ => if asked_word(words, "why") == "killed" { effects_when_gone(mut slots, mut host, b.id, DIM_OVERWORLD, [e]) },
+    }
+    asked_difference(before, b.state(mut host, slots), mut seen)
+    if b.mob is .Some(mi) { host.mobs.discard(mi) }
+    let near: Vec<u64> = []
+    if b.mob is .None { near.push(1u64) }
+    a.asked_came_of(mut host, mut slots, near.view_of(), mut seen)
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+    true
+}
+
+fn asked_gives(mut host: WorldHost, mut slots: Vec<SessionSlot>, b: AskedBearer, e: ActiveEffect) {
+    if b.mob is .Some(mi) { add_mob_effect(mut slots, mut host, mi, e) } else { carry_effect(mut slots, 1u64, e) }
+}
+
+/// What an enchantment does besides changing a number: after a blow, on the block a shot ran into, where its bearer steps, each tick.
+fn Asking.asked_spell_works(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, what: str, item: ItemStack, words: Vec<str>, mut out: std.bytes.Bytes) {
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    let .Some(b) = asked_bearer(mut host, mut slots, "player", seed) else { return }
+    let slot: str = equipment_slot_name(item.item_id)
+    let place: str = if slot.is_empty() { "mainhand" } else { slot.clone() }
+    let places = WORN_PLACES.split(" ")
+    let at: u64 = for i in 0u64..places.len() { if places[i] == place { break i } } else { 0u64 }
+    if at < 2u64 { slots[1u64].conn.hotbar[0u64] = item } else { slots[1u64].conn.armor[5u64 - at] = item }
+    let seen: Map<str, str> = Map.new<str, str>()
+    let near: Vec<u64> = [1u64]
+    match what {
+        "post_attack" => {
+            let whom: str = asked_word(words, "whom")
+            let foe: AskedBearer = if whom == "player" {
+                slots[0u64].conn.y = ASKED_Y.to_f64()
+                slots[0u64].conn.z = ASKED_Z.to_f64() + 2.5
+                near.push(0u64)
+                AskedBearer { id: slots[0u64].conn.entity_id, mob: .None }
+            } else {
+                let id: i32 = asked_helper(mut host, whom, 0.0, 2.0)
+                if host.mobs.find_index_by_id(id) is .Some(mi) {
+                    // Still, silent and standing.
+                    keep_dice(mut host, mi, JavaRandom.from_long(5i64))
+                    let mv = host.mobs.mobs.view_of_mut()
+                    mv.on_ground[mi] = 1u8
+                    mv.no_ai[mi] = mv.no_ai[mi] | mc_tick.STILL_SILENT | mc_tick.STILL_MINDLESS
+                }
+                AskedBearer { id, mob: host.mobs.find_index_by_id(id) }
+            }
+            let mine = b.state(mut host, slots)
+            slots[1u64].conn.fall_distance = 5.0f32
+            let theirs: Map<str, str> = if foe.mob.is_some() { foe.state(mut host, slots) } else { asked_other_player(slots[0u64].conn, mut host.books) }
+            if asked_word(words, "struck") == "1" {
+                let kind: i32 = asked_damage_kind("mob_attack")
+                blow_follows(mut slots, mut host, Landed { victim: b.id, by: foe.id, direct: foe.id, source: kind, dim: DIM_OVERWORLD }, ItemStack.empty())
+            } else {
+                blow_follows(mut slots, mut host, Landed { victim: foe.id, by: b.id, direct: b.id, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: DIM_OVERWORLD }, item)
+            }
+            asked_difference(mine, b.state(mut host, slots), mut seen)
+            let changed: Map<str, str> = Map.new<str, str>()
+            asked_difference(theirs, if foe.mob.is_some() { foe.state(mut host, slots) } else { asked_other_player(slots[0u64].conn, mut host.books) }, mut changed)
+            // What has just caught fire is seen to burn with its next tick.
+            let _ = changed.remove("told.0")
+            for k in changed.keys_view() { seen.insert("other.$k", changed.lookup(k) ?? "") }
+            if foe.mob is .Some(mi) { host.mobs.discard(mi) }
+        },
+        "hit_block" => {
+            let storm: f32 = if asked_word(words, "thunder") == "1" { 1.0f32 } else { 0.0f32 }
+            let (rain, thunder): (f32, f32) = (host.rain_level, host.thunder_level)
+            host.rain_level = storm
+            host.thunder_level = storm
+            let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z + 1 }
+            let _ = put_state(mut host, pos, block_named("lightning_rod"), 2u32)
+            let by: Vec<Seen> = see_body(slots, mut host, b.id)
+            block_answers(mut slots, mut host, item, by, Landed { victim: 0, by: b.id, direct: b.id, source: -1, dim: DIM_OVERWORLD }, pos, [pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5])
+            host.rain_level = rain
+            host.thunder_level = thunder
+        },
+        _ => {
+            let over: u32 = block_named(asked_word(words, "over"))
+            let wide: i32 = if what == "tick" { 0 } else { 2 }
+            for x in (0 - wide)..=wide { for z in (0 - wide)..=wide { let _ = put_state(mut host, mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y - 1, z: ASKED_Z + z }, over, 18u32) } }
+            let before = b.state(mut host, slots)
+            gear_works(mut slots, mut host, 1u64, item, at, place, what)
+            asked_difference(before, b.state(mut host, slots), mut seen)
+        },
+    }
+    a.asked_came_of(mut host, mut slots, near.view_of(), mut seen)
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+}
+
+fn asked_other_player(conn: ConnState, mut books: BookStore) -> Map<str, str> {
+    let out = asked_wearing(conn, mut books)
+    if conn.burst_at is .Some(at) { for i in 0u64..3u64 { out.insert("current_explosion_impact_pos.$i", asked_number(at[i])) } }
+    if conn.fire_ticks > 0 { out.insert("Fire", "${conn.fire_ticks}") }
+    for i in 0u64..3u64 { if conn.speed[i] != 0.0 { out.insert("Motion.$i", asked_number(conn.speed[i])) } }
+    out
+}
+
+fn asked_damage_kind(name: str) -> i32 {
+    let kinds = vanilla_1_21_1_damage_type_ids()
+    for i in 0u64..kinds.len() { if kinds[i] == name { break i.to_i64().to_i32() } } else { -1i32 }
+}
