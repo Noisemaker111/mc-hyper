@@ -12,12 +12,20 @@ priv fn local_place(tokens: [str], asker: Asker) -> Option<(f64, f64, f64)> {
             by[i] = std.num.parse_f64(tokens[i][1u64..tokens[i].len()].clone()) catch { _ => return .None }
         }
     }
-    let yaw = asker.look[0u64].to_f64() * std.f64.PI / 180.0
-    let pitch = asker.look[1u64].to_f64() * std.f64.PI / 180.0
-    let along = by[2u64] * std.f64.cos(pitch) + by[1u64] * std.f64.sin(pitch)
-    .Some((asker.x + by[0u64] * std.f64.cos(yaw) - along * std.f64.sin(yaw),
-           asker.y + by[1u64] * std.f64.cos(pitch) - by[2u64] * std.f64.sin(pitch),
-           asker.z + by[0u64] * std.f64.sin(yaw) + along * std.f64.cos(yaw)))
+    let yaw = (asker.look[0] + 90.0f32) * 0.017453292f32
+    let pitch = -asker.look[1] * 0.017453292f32
+    let above = (90.0f32 - asker.look[1]) * 0.017453292f32
+    let (c, s) = (game_cos(yaw), game_sin(yaw))
+    let forward = [(c * game_cos(pitch)).to_f64(), game_sin(pitch).to_f64(), (s * game_cos(pitch)).to_f64()]
+    let up = [(c * game_cos(above)).to_f64(), game_sin(above).to_f64(), (s * game_cos(above)).to_f64()]
+    let place = [asker.x, asker.y + asker.eye_offset, asker.z]
+    for i in 0u64..3u64 {
+        let j = (i + 1u64) % 3u64
+        let k = (i + 2u64) % 3u64
+        let left = up[j] * forward[k] - up[k] * forward[j]
+        place[i] += forward[i] * by[2] + up[i] * by[1] + left * by[0]
+    }
+    .Some((place[0], place[1], place[2]))
 }
 
 /// A block position: each number may be `~` and how far from who asked.
@@ -161,7 +169,7 @@ priv fn score_bounds(written: str) -> Option<(i32, i32)> {
 
 /// @derived net/minecraft/world/level/Level.isInWorldBounds
 fn outside_world(pos: mc_world.BlockPos) -> bool {
-    pos.y < mc_world.CHUNK_MIN_Y || pos.y >= mc_world.CHUNK_MAX_Y || pos.x < -30000000 || pos.x >= 30000000 || pos.z < -30000000 || pos.z >= 30000000
+    pos.y < mc_world.CHUNK_MIN_Y || pos.y > mc_world.CHUNK_MAX_Y || pos.x < -30000000 || pos.x >= 30000000 || pos.z < -30000000 || pos.z >= 30000000
 }
 
 /// The parser consumes these arguments even when a selector finds nobody.
@@ -178,7 +186,7 @@ priv fn condition_length(words: [str]) -> u64 {
 }
 
 /// @derived net/minecraft/server/commands/ExecuteCommand.addConditionals
-priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<Found, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+priv fn look(asker: Asker, words: [str], distance: i32, slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<Found, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let cut: str = refused("command.unknown.command", [])
     match words[0] {
         "block" => {
@@ -199,8 +207,7 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
         "loaded" => {
             if words.len() < 4u64 { return .Err(cut) }
             let .Some(pos) = block_argument(words[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
-            let there = try host.get_block_in_dim(asker.dim, pos)
-            .Ok(Found { many: .None, yes: there.is_ok(), used: 4u64 })
+            .Ok(Found { many: .None, yes: command_chunk_loaded(asker.dim, pos.chunk_pos(), distance, slots, host), used: 4u64 })
         },
         "dimension" => {
             if words.len() < 2u64 { return .Err(cut) }
@@ -251,7 +258,24 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
             } else { false }
             .Ok(Found { many: .None, yes, used: 6u64 })
         },
-        "predicate" | "biome" | "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
+        "biome" => {
+            if words.len() < 5u64 { return .Err(cut) }
+            let .Some(pos) = block_argument(words[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
+            if outside_world(pos) || pos.y < dim_min_y(asker.dim) || pos.y > dim_max_y(asker.dim) { return .Err(refused("argument.pos.outofworld", [])) }
+            if (try host.get_block_in_dim(asker.dim, pos)).is_err() { return .Err(refused("argument.pos.unloaded", [])) }
+            host.swap_dim(asker.dim)
+            let name = biome_at(host, pos)
+            host.swap_dim(asker.dim)
+            let id = std.bytes.of_str(json_string(words[4]))
+            let yes = is_named(host.loot, "worldgen/biome", std.json.Cursor.new(id.view_of()), name) catch { _ => return .Err(cannot("Could not read biome tag")) }
+            .Ok(Found { many: .None, yes, used: 5u64 })
+        },
+        "predicate" => {
+            if words.len() < 2u64 { return .Err(cut) }
+            let yes = match command_predicate(asker, words[1], slots, mut host) { .Ok(pass) => pass, .Err(why) => return .Err(why) }
+            .Ok(Found { many: .None, yes, used: 2u64 })
+        },
+        "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
         _ => .Err(refused("command.unknown.argument", [])),
     }
 }
@@ -269,7 +293,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
         let rest = tokens[at + 1u64..tokens.len()]
         let next: Vec<Asker> = []
         // Splitting by this very word counts already, unless it only moves.
-        let split: bool = forked || word == "as" || word == "at" || word == "if" || word == "unless" || word == "positioned" && rest.len() > 0u64 && rest[0] == "as"
+        let split: bool = forked || word == "rotated" && !rest.is_empty() && rest[0] == "as" || word == "facing" && !rest.is_empty() && rest[0] == "entity" || word == "as" || word == "at" || word == "if" || word == "unless" || word == "positioned" && rest.len() > 0u64 && rest[0] == "as"
         if rest.is_empty() { return (unknown_command(line), false) }
         match word {
             "run" => {
@@ -289,7 +313,19 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     let found = match entities_named(slots, rest[0], one, host) { .Ok(f) => f, .Err(_) => continue }
                     for p in found.view_of() {
-                        next.push(if word == "at" { Asker { stores: one.stores.clone(), look: p.look, who: one.who, entity: one.entity.clone(), dim: p.dim, x: p.x, y: p.y, z: p.z } } else { Asker { stores: one.stores.clone(), look: one.look, who: p.player_slot(), entity: if p.player_slot() is .Some(_) { .None } else { .Some(p.clone()) }, dim: one.dim, x: one.x, y: one.y, z: one.z } })
+                        let source = one.clone()
+                        if word == "at" {
+                            source.x = p.x
+                            source.y = p.y
+                            source.z = p.z
+                            source.look = p.look
+                            source.dim = p.dim
+                        } else {
+                            source.who = p.player_slot()
+                            source.entity = if source.who.is_some() { .None } else { .Some(p.clone()) }
+                            source.eye_offset = source_eyes(source, slots, host)
+                        }
+                        next.push(move source)
                     }
                 }
                 at += 2u64
@@ -299,29 +335,41 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     // A block in the nether is eight anywhere else.
                     let scale: f64 = if one.dim == DIM_NETHER && dim != DIM_NETHER { 8.0 } else if one.dim != DIM_NETHER && dim == DIM_NETHER { 0.125 } else { 1.0 }
-                    next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
+                    next.push(Asker { eyes: one.eyes, eye_offset: one.eye_offset, stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
                 }
                 at += 2u64
             },
             "positioned" => {
-                if rest[0] == "over" { return (cannot("This server cannot `/execute positioned over` yet"), false) }
-                let by_entity: bool = rest[0] == "as"
-                if rest.len() < (if by_entity { 2u64 } else { 3u64 }) { return (unknown_command(line), false) }
-                for one in now.view_of() {
-                    if by_entity {
-                        let found = match entities_named(slots, rest[1], one, host) { .Ok(f) => f, .Err(_) => continue }
-                        for p in found.view_of() { next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
-                    } else {
-                        let .Some(place) = place_argument(rest, one) else { return (refused("argument.pos.missing.double", []), false) }
-                        next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
+                if rest[0] == "over" {
+                    if rest.len() < 2u64 { return (unknown_command(line), false) }
+                    for one in now.view_of() {
+                        let source = one.clone()
+                        match command_surface(source, rest[1], host) {
+                            .Ok(height) => source.y = height.to_f64(),
+                            .Err(why) => { if forked { continue }; return (why, false) },
+                        }
+                        next.push(move source)
                     }
+                    at += 3u64
+                } else {
+                    let by_entity: bool = rest[0] == "as"
+                    if rest.len() < (if by_entity { 2u64 } else { 3u64 }) { return (unknown_command(line), false) }
+                    for one in now.view_of() {
+                        if by_entity {
+                            let found = match entities_named(slots, rest[1], one, host) { .Ok(f) => f, .Err(_) => continue }
+                            for p in found.view_of() { next.push(Asker { eyes: one.eyes, eye_offset: one.eye_offset, stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
+                        } else {
+                            let .Some(place) = place_argument(rest, one) else { return (refused("argument.pos.missing.double", []), false) }
+                            next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
+                        }
+                    }
+                    if by_entity { forked = true }
+                    at += if by_entity { 3u64 } else { 4u64 }
                 }
-                if by_entity { forked = true }
-                at += if by_entity { 3u64 } else { 4u64 }
             },
             "align" => {
                 for one in now.view_of() {
-                    next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
+                    next.push(Asker { eyes: one.eyes, eye_offset: one.eye_offset, stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
                 }
                 at += 2u64
             },
@@ -338,6 +386,14 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                         return (why, false)
                     }
                 }
+                if rest[0] == "predicate" && rest.len() >= 2u64 && !rest[1].starts_with("{") && !rest[1].starts_with("[") {
+                    let id = full_id(rest[1])
+                    if !host.loot.files.contains(id.replace(":", ":predicate/")) {
+                        let end = at + 3u64
+                        let after = if end == tokens.len() { "" } else { " ${joined(tokens, end)}" }
+                        return (argument_failure(joined(tokens[0u64..end], 0u64), after, "argument.resource_or_id.failed_to_parse", ["Failed to get element ResourceKey[minecraft:predicate / $id]"]), false)
+                    }
+                }
                 if rest[0] == "score" {
                     for arg in [1u64, 4u64] {
                         if rest.len() <= arg || arg == 4u64 && rest[3] == "matches" { break }
@@ -350,7 +406,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 let used: u64 = condition_length(rest)
                 let reply: str = ""
                 for one in now.view_of() {
-                    let found = match look(one, rest, slots, mut host) {
+                    let found = match look(one, rest, cfg.simulation_distance, slots, mut host) {
                         .Ok(f) => f,
                         .Err(why) => {
                             if why == refused("command.unknown.command", []) { return (unknown_command(line), false) }
@@ -400,7 +456,47 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 }
                 at += 1u64 + used
             },
-            "anchored" | "facing" | "rotated" | "on" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
+            "anchored" => {
+                if rest[0] != "eyes" && rest[0] != "feet" { return (refused("argument.anchor.invalid", [rest[0].clone()]), false) }
+                for one in now.view_of() {
+                    let source = one.clone()
+                    source.eyes = rest[0] == "eyes"
+                    source.eye_offset = source_eyes(source, slots, host)
+                    next.push(move source)
+                }
+                at += 2u64
+            },
+            "rotated" | "facing" => {
+                let turn = word == "rotated"
+                let by_entity = rest[0] == (if turn { "as" } else { "entity" })
+                let used = if turn { 2u64 } else { 3u64 }
+                if rest.len() < used { return (unknown_command(line), false) }
+                if by_entity && !turn && rest[2] != "eyes" && rest[2] != "feet" { return (refused("argument.anchor.invalid", [rest[2].clone()]), false) }
+                for one in now.view_of() {
+                    let origin = (one.x, one.y + one.eye_offset, one.z)
+                    if by_entity {
+                        let found = match entities_named(slots, rest[1], one, host) { .Ok(f) => f, .Err(_) => continue }
+                        for p in found.view_of() {
+                            let source = one.clone()
+                            source.look = if turn { p.look } else { looking_from(origin, facing_entity(p, rest[2] == "eyes", slots, host)) }
+                            next.push(move source)
+                        }
+                    } else {
+                        let source = one.clone()
+                        if turn {
+                            let (.Some(yaw), .Some(pitch)) = (coordinate(rest[0], one.look[0].to_f64(), false), coordinate(rest[1], one.look[1].to_f64(), false)) else { return (refused("argument.rotation.incomplete", []), false) }
+                            source.look = [yaw.to_f32(), pitch.to_f32()]
+                        } else {
+                            let .Some((x, y, z)) = place_argument(rest, one) else { return (refused("argument.pos.missing.double", []), false) }
+                            source.look = looking_from(origin, Facing { x, y, z })
+                        }
+                        next.push(move source)
+                    }
+                }
+                if by_entity { forked = true }
+                at += used + 1u64
+            },
+            "on" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
             _ => return (unknown_command(line), false),
         }
         // Going on in as many places as the rule names, or more, it goes on in none; a command that has split says nothing of it.
