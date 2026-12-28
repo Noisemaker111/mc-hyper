@@ -6,8 +6,6 @@ namespace mc_proto
 
 /// @derived net/minecraft/network/protocol/game/ClientboundExplodePacket
 priv const S2C_EXPLODE: i32 = 0x20
-/// @derived net/minecraft/world/item/enchantment/Enchantments.BLAST_PROTECTION
-const ENCHANT_BLAST_PROTECTION: i32 = 3
 
 /// One explosion waiting to happen. `source` is the creeper that burst, or 0 for TNT.
 ///
@@ -234,11 +232,7 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         let mode: i32 = slots[si].conn.game_mode
         if mode != 3 && !slots[si].conn.is_dead
             && felt(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 0.6, 1.8) is .Some((damage, sx, sy, sz)) {
-            let guard: i32 = 0
-            for piece in slots[si].conn.armor.view_of() {
-                if !piece.is_empty() { guard = std.num.max(guard, enchant_level(piece.data, ENCHANT_BLAST_PROTECTION)) }
-            }
-            let kept: f64 = std.num.max(0i32, 100i32 - guard * 15i32).to_f64() / 100.0
+            let kept: f64 = 1.0 - std.num.clamp(attribute_value(player_changes(slots[si].conn), ATTR_BLAST_RESISTANCE, 0.0), 0.0, 1.0)
             // A creative player is shoved unless flying, and never hurt.
             if mode != 1 || !slots[si].conn.flying {
                 kx = sx * kept

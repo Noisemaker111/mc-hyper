@@ -1,0 +1,89 @@
+namespace mc_proto
+
+priv fn worn(name: str, spells: [(str, i32)]) -> ItemStack {
+    let item: ItemStack = stack_named(name, 1)
+    let list: Vec<ItemEnchantment> = []
+    for (spell, level) in spells { list.push(ItemEnchantment { id: enchantment_name_to_id(spell) ?? -1i32, level }) }
+    set_enchants(mut item.data, list.view_of())
+    item
+}
+
+priv fn has(conn: ConnState, attribute: i32, id: str) -> bool {
+    for c in player_changes(conn).view_of() { if c.attribute == attribute && c.id == id { return true } }
+    false
+}
+
+test "enchanted gear works as its bearer walks, burns, is blown away and spins" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.loot.know_enchantments()
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.spawn_guard = 0
+        slots[0].conn.game_mode = 0
+        slots[0].conn.entity_id = 900001
+        slots[0].conn.held_slot = 0i16
+        slots[0].conn.x = 4.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 4.5
+        slots[0].conn.on_ground = true
+        let water: u32 = mc_world.WATER_STATE
+        for x in 0i32..10i32 { for z in 0i32..10i32 { let _ = try host.set_block(mc_world.BlockPos { x, y: 199, z }, water) } }
+
+        // Frost Walker II: ice within four blocks, never on what is not water.
+        slots[0].conn.armor[3] = worn("diamond_boots", [("frost_walker", 2), ("depth_strider", 3)])
+        slots[0].conn.armor[2] = worn("diamond_leggings", [("swift_sneak", 3), ("fire_protection", 4)])
+        slots[0].conn.armor[1] = worn("diamond_chestplate", [("blast_protection", 4)])
+        step_gear(mut slots, mut host)
+        assert short_name(get_block_or_air(host, mc_world.BlockPos { x: 4, y: 199, z: 4 })) == "frosted_ice"
+        assert short_name(get_block_or_air(host, mc_world.BlockPos { x: 7, y: 199, z: 4 })) == "frosted_ice"
+        assert get_block_or_air(host, mc_world.BlockPos { x: 9, y: 199, z: 4 }) == water
+        assert get_block_or_air(host, mc_world.BlockPos { x: 4, y: 198, z: 4 }) == mc_world.AIR_STATE
+        assert has(slots[0].conn, 30, "minecraft:enchantment.depth_strider/feet")
+        assert has(slots[0].conn, 25, "minecraft:enchantment.swift_sneak/legs")
+
+        // Fire Protection IV burns 60 of a hundred shorter; Blast Protection IV keeps 60 of a hundred of the push off.
+        assert burns_for(slots[0].conn, 100) == 40
+        assert (attribute_value(player_changes(slots[0].conn), 8, 0.0) - 0.6).abs() < 0.00001
+
+        // Soul Speed holds on soul sand, and goes when they step off it.
+        let _ = try host.set_block(mc_world.BlockPos { x: 4, y: 199, z: 4 }, mc_world.block_default_state("minecraft:soul_sand") ?? 0u32)
+        slots[0].conn.armor[3] = worn("diamond_boots", [("soul_speed", 3)])
+        step_gear(mut slots, mut host)
+        assert has(slots[0].conn, 21, "minecraft:enchantment.soul_speed/feet")
+        slots[0].conn.x = 5.5
+        step_gear(mut slots, mut host)
+        assert !has(slots[0].conn, 21, "minecraft:enchantment.soul_speed/feet")
+
+        // Riptide does nothing in the dry; out of water it carries them off, and strikes whom they touch with eight.
+        let trident: ItemStack = worn("trident", [("riptide", 3)])
+        slots[0].conn.hotbar[0] = trident
+        assert start_trident(mut slots[0].conn, host)
+        assert slots[0].conn.draw_ticks < 0
+        let _ = try host.set_block(mc_world.BlockPos { x: 5, y: 200, z: 4 }, water)
+        assert start_trident(mut slots[0].conn, host)
+        assert slots[0].conn.draw_ticks == 0
+        slots[0].conn.draw_ticks = 10
+        slots[0].conn.speed = [0.0, 0.0, 0.0]
+        slots[0].conn.yaw = 0.0f32
+        slots[0].conn.pitch = 0.0f32
+        release_bow(mut slots, 0u64, mut host)
+        assert slots[0].conn.spin_ticks == 20
+        assert (slots[0].conn.speed[2u64] - 3.0).abs() < 0.0001
+        assert slots[0].conn.hotbar[0].item_id == trident.item_id && slots[0].conn.hotbar[0].data.damage == 1
+        slots[0].conn.step_x = slots[0].conn.x
+        slots[0].conn.step_y = slots[0].conn.y
+        slots[0].conn.step_z = slots[0].conn.z
+        step_spins(mut slots, mut host)
+        assert slots[0].conn.spin_ticks == 19
+        let cow: i32 = if mc_tick.parse_mob_kind("cow") is .Some(k) { host.spawn_mob(k, 5.5, 200.0, 5.0, 0) } else { 0 }
+        slots[0].conn.attack_ticks = 1000
+        step_spins(mut slots, mut host)
+        let ci: u64 = mob_with_id(host, cow) ?? 0u64
+        assert host.mobs.mobs.view_of().health[ci] == 2.0f32
+        assert slots[0].conn.spin_ticks == 0
+        assert (slots[0].conn.speed[2u64] + 0.6).abs() < 0.0001
+        host.release()
+    }
+}

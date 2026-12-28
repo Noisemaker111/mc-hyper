@@ -1,0 +1,254 @@
+/// What the enchantments on a player's gear do while it is worn: what they change about them (how fast a tool digs, how fast they
+/// sneak or swim), and what they do as their bearer walks (ice under the feet, a run over soul sand). All of it is read from the
+/// enchantments' own data files, so none is known here by name.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.runLocationChangedEffects
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.tickEffects
+namespace mc_proto
+
+/// An effect that holds for as long as its bearer stands where it does: which one, and what it changes meanwhile.
+pub struct Holding {
+    /// The place it is worn in, the enchantment and which of its effects.
+    pub place: u64
+    pub spell: i32
+    pub nth: i32
+    pub changes: Vec<AttributeChange> = []
+}
+
+/// A number that is another one whenever the enchantments in hand or on the body are.
+priv fn gear_mark(conn: ConnState) -> u64 {
+    let mark: u64 = 14695981039346656037u64
+    for item in gear_of(conn) {
+        mark = mixed(mark, item.item_id.to_u32().to_u64())
+        if item.is_empty() || item.data.enchants[0u64] == 0u32 { continue }
+        for word in item.data.enchants { mark = mixed(mark, word.to_u64()) }
+    }
+    mark
+}
+
+@overflow(wrap)
+priv fn mixed(mark: u64, word: u64) -> u64 { (mark ^ word) * 1099511628211u64 }
+
+/// By `WORN_PLACES`.
+priv fn gear_of(conn: ConnState) -> [ItemStack; 6] { [held_stack(conn), conn.offhand, conn.armor[3u64], conn.armor[2u64], conn.armor[1u64], conn.armor[0u64]] }
+
+/// One tick of every player's enchanted gear.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+/// @derived net/minecraft/world/entity/LivingEntity.onEquippedItemBroken
+pub fn step_gear(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let places = WORN_PLACES.split(" ")
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { continue }
+        let mark: u64 = gear_mark(slots[si].conn)
+        let other: bool = mark != slots[si].conn.gear_mark
+        if other {
+            slots[si].conn.gear_mark = mark
+            slots[si].conn.enchanted = gear_enchanted(slots[si].conn, host.loot)
+            slots[si].conn.holding = []
+        }
+        let cell: [i32; 3] = [floor_f64_i32(slots[si].conn.x), floor_f64_i32(slots[si].conn.y), floor_f64_i32(slots[si].conn.z)]
+        let moved: bool = other || cell != slots[si].conn.stood_in
+        slots[si].conn.stood_in = cell
+        let gear: [ItemStack; 6] = gear_of(slots[si].conn)
+        for at in 0u64..6u64 {
+            if gear[at].is_empty() || gear[at].data.enchants[0u64] == 0u32 { continue }
+            if moved && enchanted_with(host.loot, gear[at], "location_changed") { gear_works(mut slots, mut host, si, gear[at], at, places[at], "location_changed") }
+            if enchanted_with(host.loot, gear[at], "tick") { gear_works(mut slots, mut host, si, gear[at], at, places[at], "tick") }
+        }
+    }
+}
+
+/// What one worn thing does where its bearer now is, or with each tick.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.locationContext
+pub fn gear_works(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, item: ItemStack, at: u64, place: str, what: str) {
+    let dim: u8 = slots[si].conn.dimension
+    let id: i32 = slots[si].conn.entity_id
+    let was: u8 = host.tick_sched.dim
+    for e in enchant_list(item.data).view_of() {
+        let .Some(kept) = enchantment_json(host.loot, e.id) else { continue }
+        let raw: Vec<u8> = kept.to_owned()
+        let ctx = LootContext { rng: host.dice, this: [see_player(slots[si].conn, mut host)], spell_level: e.level }
+        host.tick_sched.dim = dim
+        spell_works(mut slots, mut host, si, std.json.Cursor.new(raw.view_of()), e, item, at, place, what, Landed { victim: 0, by: id, direct: id, source: -1, dim }, mut ctx) catch { std.json.Bad { .. } => {} }
+        host.tick_sched.dim = was
+    }
+}
+
+priv fn spell_works(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, spell: std.json.Cursor, e: ItemEnchantment, item: ItemStack, at: u64, place: str, what: str, b: Landed, mut ctx: LootContext) fails { std.json.Bad } {
+    if !works_in(spell, place)? { return }
+    let .Some(effects) = spell.opt_field("effects")? else { return }
+    let .Some(list) = effects.opt_field("minecraft:$what")? else { return }
+    let nth: i32 = -1
+    loop {
+        let .Some(one) = list.next_elem()? else { return }
+        nth += 1
+        let held: Option<u64> = .None
+        for i in 0u64..slots[si].conn.holding.len() {
+            if slots[si].conn.holding[i].place == at && slots[si].conn.holding[i].spell == e.id && slots[si].conn.holding[i].nth == nth { held = .Some(i) }
+        }
+        ctx.spell_active = held.is_some()
+        ctx.rng = host.dice
+        let holds: bool = if one.opt_field("requirements")? is .Some(asked) { requirement_holds(host.loot, asked, mut ctx)? } else { true }
+        host.dice = ctx.rng
+        if !holds {
+            if held is .Some(i) { let _ = try slots[si].conn.holding.remove(i) }
+            continue
+        }
+        let effect = one.field("effect")?
+        let changes: Vec<AttributeChange> = []
+        let changes_them: bool = plain_name(effect.field("type")?.as_str()?) == "attribute"
+        if changes_them && held.is_none() { if one_attribute(effect, e.level, place)? is .Some(c) { changes.push(c) } }
+        if what == "location_changed" && held.is_none() { slots[si].conn.holding.push(Holding { place: at, spell: e.id, nth, changes: move changes }) }
+        if changes_them { continue }
+        let there = Reached { id: b.by, x: slots[si].conn.x, y: slots[si].conn.y, z: slots[si].conn.z }
+        carry_out(mut slots, mut host, effect, e.level, there, item, place, "attacker", b)?
+    }
+}
+
+/// Lays a round floor of a block, wherever the effect's own conditions let it.
+///
+/// @derived net/minecraft/world/item/enchantment/effects/ReplaceDisk.apply
+pub fn replace_disk(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.json.Cursor, level: i32, at: Reached, dim: u8) fails { std.json.Bad } {
+    let reach: i32 = by_level(effect.field("radius")?, level)?.to_i32()
+    let tall: i32 = by_level(effect.field("height")?, level)?.to_i32()
+    let off: [i32; 3] = three_numbers(effect.opt_field("offset")?)?
+    let laid = effect.field("block_state")?
+    let .Some(state) = state_said(if laid.opt_field("state")? is .Some(s) { s } else { laid })? else { return }
+    let mid = mc_world.BlockPos { x: floor_f64_i32(at.x) + off[0u64], y: floor_f64_i32(at.y) + off[1u64], z: floor_f64_i32(at.z) + off[2u64] }
+    let round: f64 = (reach * reach).to_f64()
+    host.swap_dim(dim)
+    for z in (mid.z - reach)..=(mid.z + reach) {
+        for y in mid.y..=(mid.y + std.num.min(tall - 1, 0)) {
+            for x in (mid.x - reach)..=(mid.x + reach) {
+                let dx: f64 = x.to_f64() + 0.5 - at.x
+                let dz: f64 = z.to_f64() + 0.5 - at.z
+                if dx * dx + dz * dz >= round { continue }
+                let pos = mc_world.BlockPos { x, y, z }
+                let fits: bool = if effect.opt_field("predicate")? is .Some(asked) { cell_fits(host.loot, slots, host, asked, pos, dim) catch { std.json.Bad { .. } => false } } else { true }
+                if fits { let _ = put_state(mut host, pos, state, 3u32) }
+            }
+        }
+    }
+    host.swap_dim(dim)
+}
+
+priv fn three_numbers(c: Option<std.json.Cursor>) -> [i32; 3] fails { std.json.Bad } {
+    let .Some(list) = c else { return [0, 0, 0] }
+    let out: [i32; 3] = [0, 0, 0]
+    for i in 0u64..3u64 { if list.next_elem()? is .Some(n) { out[i] = n.as_f64()?.to_i32() } }
+    out
+}
+
+/// A block as a data file writes it.
+///
+/// @derived net/minecraft/world/level/block/state/BlockState.CODEC
+priv fn state_said(c: std.json.Cursor) -> Option<u32> fails { std.json.Bad } {
+    let .Some(state) = mc_world.block_default_state(c.field("Name")?.as_str()?) else { return .None }
+    if c.opt_field("Properties")? is .Some(props) {
+        loop {
+            let .Some(p) = props.next_field()? else { break }
+            state = shape_with(state, p.key_str()?, p.value.as_str()?)
+        }
+    }
+    .Some(state)
+}
+
+/// Whether a block is what a data file asks of it, in the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/levelgen/blockpredicates/BlockPredicate.test
+priv fn cell_fits(data: LootData, slots: Vec<SessionSlot>, host: WorldHost, c: std.json.Cursor, pos: mc_world.BlockPos, dim: u8) -> bool fails { std.json.Bad } {
+    let off: [i32; 3] = three_numbers(c.opt_field("offset")?)?
+    let at = mc_world.BlockPos { x: pos.x + off[0u64], y: pos.y + off[1u64], z: pos.z + off[2u64] }
+    match plain_name(c.field("type")?.as_str()?) {
+        "all_of" => {
+            let list = c.field("predicates")?
+            loop {
+                let .Some(one) = list.next_elem()? else { return true }
+                if !cell_fits(data, slots, host, one, pos, dim)? { return false }
+            }
+        },
+        "any_of" => {
+            let list = c.field("predicates")?
+            loop {
+                let .Some(one) = list.next_elem()? else { return false }
+                if cell_fits(data, slots, host, one, pos, dim)? { return true }
+            }
+        },
+        "not" => !cell_fits(data, slots, host, c.field("predicate")?, pos, dim)?,
+        "true" => true,
+        "matching_block_tag" => is_named(data, "block", std.json.Cursor.new(std.bytes.of_str("\"#${c.field("tag")?.as_str()?}\"").view_of()), mc_world.state_name(get_block_or_air(host, at)))?,
+        "matching_blocks" => is_named(data, "block", c.field("blocks")?, mc_world.state_name(get_block_or_air(host, at)))?,
+        "matching_fluids" => is_named(data, "fluid", c.field("fluids")?, fluid_here(get_block_or_air(host, at)))?,
+        "unobstructed" => nobody_in(slots, host, at, dim),
+        _ => false,
+    }
+}
+
+/// The fluid in a block by its name; a source, as against one that flows.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+priv fn fluid_here(state: u32) -> str {
+    if mc_world.stands_in_water(state) || state == mc_world.WATER_STATE { return "minecraft:water" }
+    if mc_world.is_lava_state(state) { return if number_prop(state, "level") == 0 { "minecraft:lava" } else { "minecraft:flowing_lava" } }
+    if mc_world.is_fluid_state(state) { "minecraft:flowing_water" } else { "minecraft:empty" }
+}
+
+/// @derived net/minecraft/world/level/EntityGetter.isUnobstructed
+priv fn nobody_in(slots: Vec<SessionSlot>, host: WorldHost, pos: mc_world.BlockPos, dim: u8) -> bool {
+    let (x, y, z): (f64, f64, f64) = (pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != dim || slots[si].conn.game_mode == 3 || slots[si].conn.is_dead { continue }
+        if (slots[si].conn.x - x - 0.5).abs() < 0.8 && (slots[si].conn.z - z - 0.5).abs() < 0.8 && slots[si].conn.y < y + 1.0 && slots[si].conn.y + 1.8 > y { return false }
+    }
+    if dim != DIM_OVERWORLD { return true }
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..host.mobs.len() {
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let half: f64 = mob_width(mv.kind[mi]) / 2.0 + 0.5
+        if (mv.x[mi] - x - 0.5).abs() < half && (mv.z[mi] - z - 0.5).abs() < half && mv.y[mi] < y + 1.0 && mv.y[mi] + mob_height(mv.kind[mi]) > y { return false }
+    }
+    true
+}
+
+/// Particles that come off whoever wears it.
+///
+/// @derived net/minecraft/world/item/enchantment/effects/SpawnParticlesEffect.apply
+pub fn spell_particles(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.json.Cursor, at: Reached, dim: u8) fails { std.json.Bad } {
+    let name: str = plain_name(effect.field("particle")?.field("type")?.as_str()?)
+    let names = PARTICLES_1211.split(" ")
+    let kind: i32 = for i in 0u64..names.len() { if names[i] == name { break i.to_i64().to_i32() } } else { return }
+    let went: [f64; 3] = [0.0, 0.0, 0.0]
+    let (wide, high): (f64, f64) = if slot_of(slots, at.id) is .Some(si) {
+        went = [slots[si].conn.x - slots[si].conn.step_x, slots[si].conn.y - slots[si].conn.step_y, slots[si].conn.z - slots[si].conn.step_z]
+        (0.6, if slots[si].conn.sneaking { 1.5 } else { 1.8 })
+    } else { (0.6, 1.8) }
+    let flat = effect.field("horizontal_position")?
+    let tall = effect.field("vertical_position")?
+    let along = effect.opt_field("horizontal_velocity")?
+    let up = effect.opt_field("vertical_velocity")?
+    let x: f64 = particle_place(flat, at.x, at.x, wide, mut host.dice)?
+    let y: f64 = particle_place(tall, at.y, at.y + high / 2.0, high, mut host.dice)?
+    let z: f64 = particle_place(flat, at.z, at.z, wide, mut host.dice)?
+    let vx: f64 = particle_speed(along, went[0u64], mut host.dice)?
+    let vy: f64 = particle_speed(up, went[1u64], mut host.dice)?
+    let vz: f64 = particle_speed(along, went[2u64], mut host.dice)?
+    let fast: f32 = if effect.opt_field("speed")? is .Some(s) { by_roll(s, mut host.dice)? } else { 0.0f32 }
+    send_particles(mut slots, dim, kind, x, y, z, vx.to_f32(), vy.to_f32(), vz.to_f32(), fast, 0)
+}
+
+/// @derived net/minecraft/world/item/enchantment/effects/SpawnParticlesEffect$PositionSource.getCoordinate
+priv fn particle_place(c: std.json.Cursor, foot: f64, middle: f64, size: f64, mut r: JavaRandom) -> f64 fails { std.json.Bad } {
+    let off: f64 = if c.opt_field("offset")? is .Some(o) { o.as_f64()? } else { 0.0 }
+    let scale: f64 = if c.opt_field("scale")? is .Some(s) { s.as_f64()? } else { 1.0 }
+    if plain_name(c.field("type")?.as_str()?) == "in_bounding_box" { middle + (next_double(mut r) - 0.5) * size * scale + off } else { foot + off }
+}
+
+/// @derived net/minecraft/world/item/enchantment/effects/SpawnParticlesEffect$VelocitySource.getVelocity
+priv fn particle_speed(c: Option<std.json.Cursor>, went: f64, mut r: JavaRandom) -> f64 fails { std.json.Bad } {
+    let .Some(from) = c else { return 0.0 }
+    let scale: f64 = if from.opt_field("movement_scale")? is .Some(s) { s.as_f64()? } else { 0.0 }
+    let base: f64 = if from.opt_field("base")? is .Some(b) { by_roll(b, mut r)?.to_f64() } else { 0.0 }
+    went * scale + base
+}
