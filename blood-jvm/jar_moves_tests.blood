@@ -1,0 +1,47 @@
+/// `jar-relocator` as plugins bring it: the VM must know the real library, or every jar is moved through ASM instead.
+namespace jvm
+
+/// Maven Central's jar-relocator 1.7, where `.github/blood-tests.sh` puts it.
+priv fn relocator_jar() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { JvmError } {
+    let path = "${std.sys.Env.var("HOME") ?? ""}/.mmt/mc-hyper/libraries/jar-relocator-1.7.jar"
+    let .Ok(raw) = try std.sys.Fs.read(path) else { fail .TypeMismatch { detail: "$path is missing: .github/blood-tests.sh fetches it from Maven Central" } }
+    raw
+}
+
+/// A VM with the library's classes, `changed` said to be compiled from other code, and the class with `run`.
+priv fn with_relocator(raw: [u8], changed: str) -> (Vm, u32) fails { JvmError, zip.Error } {
+    let vm = Vm.new()
+    let whose = 0u32
+    let dir = scan_zip_central_dir(raw)?
+    for e in dir.1.view_of() {
+        if !e.path.ends_with(".class") { continue }
+        let cid = vm.load_class_bytes(extract_zip_entry(raw, e, false)?.view_of())?
+        if e.path == "$JAR_RELOCATOR.class" { whose = cid }
+        if e.path == changed { vm.classes[cid.to_u64()].add_cp(.StringLit { text: "another release" }) }
+    }
+    (move vm, whose)
+}
+
+test "the real jar-relocator is the one the VM moves jars for" {
+    provide { std.sys.Host, AotBridgeC, HostLibs.None } {
+        let raw = relocator_jar()?
+        let (vm, whose) = with_relocator(raw.view_of(), "")?
+        assert(known_relocator(mut vm, whose)?)
+        assert(vm.state.own_code_kept.is_empty())
+        let .Some(one) = PackageMove.of("me.lucko.jarrelocator", "test.moved") else { fail JvmError.TypeMismatch { detail: "no move" } }
+        let .Some(made) = moved_jar(raw.view_of(), [one], 0u32) else { fail JvmError.TypeMismatch { detail: "the VM turns jar-relocator's own jar down" } }
+        let names = scan_zip_central_dir(made.view_of())?
+        let moved = false
+        for e in names.1.view_of() { if e.path == "test/moved/JarRelocator.class" { moved = true } }
+        assert(moved)
+    }
+}
+
+test "another release of jar-relocator does its own work, and the log says so" {
+    provide { std.sys.Host, AotBridgeC, HostLibs.None } {
+        let raw = relocator_jar()?
+        let (vm, whose) = with_relocator(raw.view_of(), "me/lucko/jarrelocator/Relocation.class")?
+        assert(!known_relocator(mut vm, whose)?)
+        assert(vm.state.own_code_kept.contains(JAR_RELOCATOR))
+    }
+}
