@@ -58,7 +58,7 @@ priv fn hello(mut conn: ConnState, name: str, cfg: ServerConfig, shared: SharedP
     login_packet(mut conn, 0x00, start.view_of(), cfg, shared, mut host)
 }
 
-priv fn said(tx: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(tx.view_of()) }
+priv fn told_in(tx: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(tx.view_of()) }
 
 priv fn one_slot(id: u64) -> SessionSlot {
     SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(id, id.to_i64().to_i32(), 0.0f64, 0.0f64, 0.0f64) }
@@ -77,9 +77,10 @@ test "an online login asks for the key, deciphers and waits for the session serv
         host.sign.key = .Some(move key)
         let (questions, verdicts) = host.share_sign_work()
         let slots: Vec<SessionSlot> = [one_slot(1u64)]
+        slots[0].conn.login.challenge = [1u8, 2u8, 3u8, 4u8]
         hello(mut slots[0].conn, "Alex", cfg, shared, mut host)
         assert slots[0].conn.login.step == LoginStep.Key
-        assert said(slots[0].conn.tx).len() > 162u64
+        assert told_in(slots[0].conn.tx).len() > 162u64
         slots[0].conn.tx.clear()
 
         let secret: Vec<u8> = []
@@ -110,7 +111,7 @@ test "an online login asks for the key, deciphers and waits for the session serv
         assert verdicts.try_send(JoinAnswer { conn_id: 1u64, verdict: .Joined { uuid: uuid.clone(), properties: move properties } }).is_ok()
         assert login_turn(mut slots, cfg, mut host)
         assert slots[0].conn.login.step == LoginStep.Switching && slots[0].conn.uuid == uuid
-        assert said(slots[0].conn.tx).contains("textures")
+        assert told_in(slots[0].conn.tx).contains("textures")
         std.sync.Channel.release(move questions)
         std.sync.Sink.release(move verdicts)
         host.release()
@@ -170,7 +171,7 @@ test "a second login of a profile puts the first out before it is let in, and a 
 
         hello(mut slots[1].conn, "Alex", cfg, shared, mut host)
         let _ = login_turn(mut slots, cfg, mut host)
-        assert slots[0].conn.should_close && said(slots[0].conn.tx).contains("multiplayer.disconnect.duplicate_login")
+        assert slots[0].conn.should_close && told_in(slots[0].conn.tx).contains("multiplayer.disconnect.duplicate_login")
         assert slots[1].conn.login.step == LoginStep.WaitingForDuplicate
         slots[0].active = false
         let _ = login_turn(mut slots, cfg, mut host)
@@ -180,11 +181,11 @@ test "a second login of a profile puts the first out before it is let in, and a 
         for _ in 0u32..600u32 { login_tick(mut slots) }
         assert !slots[2].conn.should_close
         login_tick(mut slots)
-        assert slots[2].conn.should_close && said(slots[2].conn.tx).contains("multiplayer.disconnect.slow_login")
+        assert slots[2].conn.should_close && told_in(slots[2].conn.tx).contains("multiplayer.disconnect.slow_login")
 
         let bad = one_slot(4u64)
         hello(mut bad.conn, "no spaces", cfg, shared, mut host)
-        assert bad.conn.should_close && said(bad.conn.tx).contains("Invalid characters in username")
+        assert bad.conn.should_close && told_in(bad.conn.tx).contains("Invalid characters in username")
         host.release()
     }
 }

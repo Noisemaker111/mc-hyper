@@ -194,7 +194,7 @@ priv fn flush_link(raw_fd: i32, mut link: Option<Link>, mut waiting: std.bytes.B
 /// @derived net/minecraft/server/players/PlayerList.saveAll
 priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, lib: refract.Library,
     cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost, mut actions: Vec<ClientAction>,
-) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let i: u64 = 0u64
     while i < slots.len() {
         if slots[i].active {
@@ -430,6 +430,8 @@ pub fn serve_live_20tps_with_rcon(
                             conn: new_conn_state(cid, 0, host.spawn_x, host.spawn_y, host.spawn_z),
                         }
                         slots[idx].conn.peer = peer_of(raw_fd)
+                        // Stock's challenge is four bytes drawn for each connection.
+                        slots[idx].conn.login.challenge = try { std.sys.Random.bytes(4u64)? } catch { std.os.Errno { .. } => [] }
                         slots[idx].relay.motd = cfg.motd.clone()
                         slots[idx].relay.max_players = cfg.max_players
                         let tok = std.sys.Token { raw: idx + TOKEN_CONN_BASE }

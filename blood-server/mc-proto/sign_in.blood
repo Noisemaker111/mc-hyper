@@ -246,7 +246,7 @@ priv fn read_byte_array(payload: [u8], at: u64) -> (Vec<u8>, u64) fails { WireEr
 }
 
 /// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl
-fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) needs { std.sys.Random, std.os.Libc, std.sys.Stdio } fails { WireError } {
+fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) needs { std.sys.Stdio } fails { WireError } {
     if packet_id == 0x00 {
         handle_hello(mut conn, payload, cfg, host)?
     } else if packet_id == 0x01 {
@@ -276,7 +276,7 @@ fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerC
 }
 
 /// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleHello
-priv fn handle_hello(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: WorldHost) needs { std.sys.Random, std.sys.Stdio } fails { WireError } {
+priv fn handle_hello(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: WorldHost) needs { std.sys.Stdio } fails { WireError } {
     if conn.login.step != LoginStep.Hello {
         login_fault(mut conn, "Unexpected hello packet")
         return
@@ -298,13 +298,11 @@ priv fn handle_hello(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host
         conn.login.step = LoginStep.Verifying
         return
     }
-    let drawn = try std.sys.Random.bytes(4u64)
-    let .Ok(challenge) = drawn else {
+    if conn.login.challenge.is_empty() {
         std.sys.Stdio.eprintln("mchyper-blood: no random bytes for a login challenge")
         conn.should_close = true
         return
     }
-    conn.login.challenge = move challenge
     conn.login.step = LoginStep.Key
     if host.sign.key is .Some(key) {
         let body = std.bytes.Bytes.with_capacity(200u64)
@@ -322,7 +320,7 @@ priv fn handle_hello(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host
 /// asked whether this player told it of this server.
 ///
 /// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleKey
-priv fn handle_key(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: WorldHost) needs { std.os.Libc } fails { WireError } {
+priv fn handle_key(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: WorldHost) fails { WireError } {
     if conn.login.step != LoginStep.Key {
         login_fault(mut conn, "Unexpected key packet")
         return
@@ -337,7 +335,7 @@ priv fn handle_key(mut conn: ConnState, payload: [u8], cfg: ServerConfig, host: 
 }
 
 /// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl.handleKey
-priv fn take_secret(mut conn: ConnState, key: SignInKey, sealed_secret: [u8], sealed_challenge: [u8], cfg: ServerConfig, host: WorldHost) needs { std.os.Libc } {
+priv fn take_secret(mut conn: ConnState, key: SignInKey, sealed_secret: [u8], sealed_challenge: [u8], cfg: ServerConfig, host: WorldHost) {
     let challenge: Option<Vec<u8>> = key.decrypt(sealed_challenge)
     let secret: Option<Vec<u8>> = key.decrypt(sealed_secret)
     let sound: bool = challenge is .Some(c) && c.view_of() == conn.login.challenge.view_of()
