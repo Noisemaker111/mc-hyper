@@ -40,17 +40,19 @@ console.log(`the mods registered ${list.length} things: ${[...counts].map(([k, n
 
 const takes: Map<string, string[]>[] = [new Map(), new Map()];
 const named = ONLY ?? (process.argv[2]?.startsWith("--") ? undefined : process.argv[2]?.split(",").filter(Boolean));
-const asked = families(list).filter((f) => !named?.length || named.includes(f.name));
-if (named?.length && asked.length !== named.length) throw new Error(`no such family among: ${named.join(", ")}`);
-const said = join(RECORDED, "said.tsv.gz"), things = new Set(asked.flatMap((f) => f.questions.map((q) => q.thing)));
-const before = named?.length && existsSync(said) ? gunzipSync(readFileSync(said)).toString().split("\n").filter((l) => l && !things.has(l.slice(0, l.indexOf("\t")))) : [];
+const asked = families(list).filter((f) => !named?.length || named.includes(f.name) || named.includes(f.part ?? ""));
+if (named?.some((n) => !asked.some((f) => f.name === n || f.part === n))) throw new Error(`no such family among: ${named.join(", ")}`);
+// What a server uses of each item and block is its own file: the answer key for the loader.
+const said = join(RECORDED, "said.tsv.gz"), facts = join(RECORDED, "facts.tsv.gz"), isFacts = (line: string) => /^(item|block)-facts\//.test(line), things = new Set(asked.flatMap((f) => f.questions.map((q) => q.thing)));
+const before = named?.length ? [said, facts].flatMap((f) => (existsSync(f) ? gunzipSync(readFileSync(f)).toString().split("\n").filter((l) => l && !things.has(l.slice(0, l.indexOf("\t")))) : [])) : [];
 /** What there is so far, so that a run cut short still leaves its answers. */
 const keep = () => {
   const lines = [...takes[0]!].flatMap(([thing, first]) => {
     const second = takes[1]!.get(thing);
     return second ? [`${thing}\t${JSON.stringify(first.map((a, i) => (second[i] === a ? a : second[i] === undefined ? null : agreed(a, second[i]!))))}`] : [];
   });
-  writeFileSync(said, gzipSync([...before, ...lines].sort().join("\n") + "\n", { level: 9 }));
+  const all = [...before, ...lines].sort();
+  for (const [file, of] of [[said, all.filter((l) => !isFacts(l))], [facts, all.filter(isFacts)]] as const) writeFileSync(file, gzipSync(of.join("\n") + "\n", { level: 9 }));
 };
 try {
   for (const family of asked) for (const [take, shift] of [0, 2].entries()) {

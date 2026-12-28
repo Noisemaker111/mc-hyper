@@ -27,12 +27,25 @@ export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, s
   const ours = new Map([...said].map(([t, answers]) => [t, answers.map(plain)]));
   const right = new Set<string>(), wrong: string[] = [], tried = new Set<string>();
   const listed = new Set(list.map((t) => `${t.kind}/${t.name}`));
+  // An item or block is proven only when everything a server uses of it is stock's too (`-facts`); its class is stock's
+  // own naming, kept to rank by and not compared.
+  const unlike = new Set<string>(), factual = new Set<string>();
+  for (const [thing, answers] of stock) {
+    const of = /^(item|block)-facts\/(.*)$/.exec(thing);
+    if (!of) continue;
+    const name = `${of[1]}/${of[2]}`, got = ours.get(thing);
+    stock.delete(thing);
+    factual.add(name);
+    if (!got || !answers.every((a, i) => a === null || a.startsWith("class=") || got[i] === a)) unlike.add(name);
+  }
   for (const [thing, answers] of stock) {
     if (thing.startsWith("command/") && !listed.has(thing)) continue;
     if (!shows(thing, answers)) continue;
     tried.add(thing);
     const got = ours.get(thing);
-    if (got && answers.every((a, i) => a === null || fits(a, got[i] ?? ""))) right.add(thing);
+    const same = got && answers.every((a, i) => a === null || fits(a, got[i] ?? ""));
+    // Facts stock gave are asked of every item and block: one without them is not proven.
+    if (same && !unlike.has(thing) && (factual.has(thing) || !/^(item|block)\//.test(thing))) right.add(thing);
     else wrong.push(thing);
   }
   // A mod that makes recipes as the server starts numbers them in an order stock does not keep from one boot to the

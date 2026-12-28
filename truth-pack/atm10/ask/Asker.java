@@ -8,7 +8,14 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import com.mojang.serialization.Codec;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.ResourceLocationArgument;
 import net.minecraft.core.HolderLookup;
@@ -78,6 +85,8 @@ public class Asker {
                 .executes(context -> tell(context.getSource(), feed(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))
             .then(Commands.literal("holds").then(Commands.argument("pos", BlockPosArgument.blockPos())
                 .executes(context -> tell(context.getSource(), holds(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))
+            .then(Commands.literal("facts").then(Commands.argument("kind", StringArgumentType.word()).then(Commands.argument("ids", StringArgumentType.greedyString())
+                .executes(context -> tell(context.getSource(), facts(context.getSource().getServer(), StringArgumentType.getString(context, "kind"), StringArgumentType.getString(context, "ids")))))))
             .then(Commands.literal("try").then(Commands.argument("command", StringArgumentType.greedyString())
                 .executes(context -> attempt(context.getSource(), StringArgumentType.getString(context, "command")))))));
         if (Boolean.getBoolean("mhask.list")) NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, event -> {
@@ -185,6 +194,106 @@ public class Asker {
             tell(source, "threw " + e.getClass().getName());
         }
         return 1;
+    }
+
+    /** Everything a server uses of each item or block named: `id~field=value~...` a thing, `|` between things. */
+    private static String facts(MinecraftServer server, String kind, String ids) {
+        StringBuilder out = new StringBuilder();
+        for (String id : ids.split(" ")) {
+            ResourceLocation name = ResourceLocation.parse(id);
+            out.append(out.isEmpty() ? "" : "|").append(id);
+            if (kind.equals("item")) item(out, server, BuiltInRegistries.ITEM.get(name));
+            else block(out, server, BuiltInRegistries.BLOCK.get(name));
+        }
+        return out.toString();
+    }
+
+    private static void fact(StringBuilder out, String field, Supplier<String> ask) {
+        out.append('~').append(field).append('=').append(tried(ask));
+    }
+
+    /** The class and those above it up to the game's own base: who shares what using the thing does. */
+    private static String classes(Object thing, Class<?> base) {
+        StringBuilder out = new StringBuilder();
+        for (Class<?> c = thing.getClass(); c != base && c != null; c = c.getSuperclass()) out.append(c.getName()).append('>');
+        return out.append(base.getSimpleName()).toString();
+    }
+
+    private static String sorted(java.util.stream.Stream<String> all) {
+        return all.sorted().collect(java.util.stream.Collectors.joining(","));
+    }
+
+    private static <T> String encoded(Codec<T> codec, T value, HolderLookup.Provider registries) {
+        return codec.encodeStart(registries.createSerializationContext(NbtOps.INSTANCE), value).getOrThrow().toString();
+    }
+
+    private static String short_(String text) {
+        return digest(text).substring(0, 12);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void item(StringBuilder out, MinecraftServer server, Item item) {
+        var registries = server.registryAccess();
+        ItemStack stack = new ItemStack(item);
+        fact(out, "class", () -> classes(item, Item.class));
+        fact(out, "stack", () -> "" + stack.getMaxStackSize());
+        fact(out, "durability", () -> "" + stack.getMaxDamage());
+        fact(out, "enchantability", () -> "" + stack.getEnchantmentValue());
+        fact(out, "burn", () -> "" + stack.getBurnTime(RecipeType.SMELTING));
+        fact(out, "remainder", () -> stack.hasCraftingRemainingItem() ? saved(stack.getCraftingRemainingItem(), registries) : "nothing");
+        fact(out, "use", () -> stack.getUseAnimation() + ":" + tried(() -> "" + stack.getUseDuration(null)));
+        fact(out, "tags", () -> short_(sorted(stack.getTags().map(tag -> tag.location().toString()))));
+        // Food, tool rules, attributes and the rest are components: each by name, so a difference says which.
+        fact(out, "components", () -> sorted(stack.getComponents().stream().map(held -> {
+            var type = (DataComponentType<Object>) held.type();
+            var key = BuiltInRegistries.DATA_COMPONENT_TYPE.getKey(type);
+            String is = type.codec() == null ? "" : ":" + tried(() -> short_(encoded(type.codec(), held.value(), registries)));
+            return key + is;
+        })));
+    }
+
+    private static void block(StringBuilder out, MinecraftServer server, Block block) {
+        var registries = server.registryAccess();
+        var states = block.getStateDefinition().getPossibleStates();
+        var at = BlockPos.ZERO;
+        var nowhere = EmptyBlockGetter.INSTANCE;
+        fact(out, "class", () -> classes(block, Block.class));
+        fact(out, "states", () -> states.size() + ":" + short_(sorted(block.getStateDefinition().getProperties().stream()
+            .map(p -> p.getName() + p.getPossibleValues().size()))));
+        fact(out, "default", () -> "" + states.indexOf(block.defaultBlockState()));
+        over(out, states, "shape", s -> s.getShape(nowhere, at).toAabbs().toString());
+        over(out, states, "collision", s -> s.getCollisionShape(nowhere, at).toAabbs().toString());
+        over(out, states, "hardness", s -> "" + s.getDestroySpeed(nowhere, at));
+        over(out, states, "light", s -> "" + s.getLightEmission(nowhere, at));
+        over(out, states, "shade", s -> s.getLightBlock(nowhere, at) + " " + s.propagatesSkylightDown(nowhere, at) + " " + s.canOcclude());
+        over(out, states, "tool", s -> "" + s.requiresCorrectToolForDrops());
+        over(out, states, "push", s -> "" + s.getPistonPushReaction());
+        over(out, states, "sound", s -> {
+            var sound = s.getSoundType();
+            return sound.getVolume() + " " + sound.getPitch() + " " + sound.getBreakSound().getLocation() + " " + sound.getStepSound().getLocation()
+                + " " + sound.getPlaceSound().getLocation() + " " + sound.getHitSound().getLocation() + " " + sound.getFallSound().getLocation();
+        });
+        over(out, states, "solidity", s -> s.canBeReplaced() + " " + s.isSignalSource() + " " + s.hasAnalogOutputSignal() + " " + s.isRandomlyTicking()
+            + " " + BuiltInRegistries.FLUID.getKey(s.getFluidState().getType()) + " " + s.instrument() + " " + s.ignitedByLava());
+        over(out, states, "map", s -> "" + s.getMapColor(nowhere, at).id);
+        fact(out, "resistance", () -> "" + block.getExplosionResistance());
+        fact(out, "friction", () -> "" + block.getFriction());
+        fact(out, "speed", () -> block.getSpeedFactor() + " " + block.getJumpFactor());
+        over(out, states, "fire", s -> s.getFlammability(nowhere, at, Direction.UP) + " " + s.getFireSpreadSpeed(nowhere, at, Direction.UP));
+        fact(out, "tags", () -> short_(sorted(block.defaultBlockState().getTags().map(tag -> tag.location().toString()))));
+        fact(out, "loot", () -> {
+            var key = block.getLootTable();
+            return key.location() + ":" + short_(encoded(LootTable.DIRECT_CODEC, server.reloadableRegistries().getLootTable(key), server.reloadableRegistries().get()));
+        });
+    }
+
+    /** One fact of a block, over every state it can be in, in the game's order. */
+    private static void over(StringBuilder out, List<BlockState> states, String field, Function<BlockState, String> ask) {
+        fact(out, field, () -> {
+            StringBuilder all = new StringBuilder();
+            for (BlockState state : states) all.append(ask.apply(state)).append(';');
+            return short_(all.toString());
+        });
     }
 
     private static int tell(CommandSourceStack source, String said) {
