@@ -21,3 +21,28 @@ test "throwing from an ender chest removes one stack and spawns it once" {
         host.release()
     }
 }
+
+test "a spectator can inspect a chest but cannot take its contents" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 3
+        slots[0].conn.compression_threshold = -1
+        let pos = mc_world.BlockPos { x: 1, y: 200, z: 1 }
+        let state = block_named("chest")
+        let _ = try host.set_block(pos, state)
+        let at = host.block_entities.ensure_at(pos, .Chest)
+        host.block_entities.entries[at].slots[0] = ItemStack { item_id: 1, count: 7 }
+        assert !open_provider(mut slots, 0u64, pos, block_named("ender_chest"), NO_SEQUENCE, mut host)
+        assert open_provider(mut slots, 0u64, pos, state, NO_SEQUENCE, mut host)
+        assert slots[0].conn.told.open[0].count == 7
+        let pkt = ClickContainerPacket { window_id: slots[0].conn.open_window_id, state_id: 0, slot: 0i16, button: 0i8, mode: 0 }
+        let actions: Vec<ClientAction> = [ClientAction.ContainerClick { pkt }]
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        assert slots[0].conn.carried.is_empty()
+        assert host.block_entities.entries[at].slots[0].count == 7
+        host.release()
+    }
+}

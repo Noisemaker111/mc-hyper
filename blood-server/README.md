@@ -46,6 +46,8 @@ A folder with no world gets one on its first start, as stock makes it from `serv
 
 The console and operators can speak and show things as on stock: `/say`, `/me`, `/msg` (`/tell`, `/w`), `/tellraw`, `/title`, `/playsound`, `/stopsound`, `/scoreboard` (objectives, scores, operations, number formats and every display slot; kept in `data/scoreboard.dat`) and `/item replace ... with`. Every client release from 1.8 on hears chat by its kind, worded as its own game words it. Not built yet, and said so when asked: objectives the game counts by itself (`deathCount`, `health` and so on), teams (kept in the file, not played by), selectors with `[...]`, copying items from another slot, and reaching into ender chests.
 
+Spectators can inspect a block’s menu without moving any items. Their click asks the block for a menu directly, so it cannot open an ender chest or trigger a normal block action.
+
 A pickup that only partly fits leaves the rest on the ground, and what a closing window or a trade cannot put back in a full inventory drops at the player's feet.
 
 ### Unreadable chunks
