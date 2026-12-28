@@ -1,0 +1,98 @@
+/// Command storage is shared across dimensions. Each namespace has its own
+/// saved data file, opened on first use and saved with the rest of the world.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/storage/CommandStorage
+pub struct CommandStorage {
+    pub spaces: Map<str, anvil.NbtCompound> = Map.new<str, anvil.NbtCompound>()
+    dirty: Set<str> = Set.new<str>()
+}
+
+/// Only the namespace goes into a file name. The path remains a key in the file.
+/// @derived net/minecraft/resources/ResourceLocation
+priv fn store_key(name: str) -> Option<(str, str)> {
+    let id = full_id(name)
+    let split = id.find(":") catch { _ => return .None }
+    if split == 0u64 || split + 1u64 >= id.len() { return .None }
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        if i == split || c == '/' && i > split { continue }
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') { return .None }
+    }
+    .Some((id[0u64..split].clone(), id[split + 1u64..id.len()].clone()))
+}
+
+/// @derived net/minecraft/world/level/storage/CommandStorage.get
+priv fn CommandStorage.open(mut store: CommandStorage, world: str, space: str) -> bool needs { std.sys.Fs } {
+    if store.spaces.contains(space) { return true }
+    let contents = anvil.NbtCompound.new()
+    if !world.is_empty() {
+        let path = std.path.join(saved_dir(world), "command_storage_$space.dat")
+        let exists = std.sys.Fs.exists(path) catch { _ => return false }
+        if exists {
+            let .Some(data) = saved_data(path) else { return false }
+            let .Some(.Compound { compound: held }) = data.get_view("contents") else { return false }
+            contents = held.clone()
+        }
+    }
+    store.spaces.insert(space.clone(), move contents)
+    true
+}
+
+/// @derived net/minecraft/world/level/storage/CommandStorage.Container.get
+fn CommandStorage.read(mut store: CommandStorage, world: str, name: str) -> Option<anvil.NbtCompound> needs { std.sys.Fs } {
+    let .Some((space, key)) = store_key(name) else { return .None }
+    if !store.open(world, space) { return .None }
+    let .Some(held) = store.spaces.lookup(space) else { return .None }
+    .Some(compound_at(held, key))
+}
+
+/// @derived net/minecraft/world/level/storage/CommandStorage.Container.put
+fn CommandStorage.put(mut store: CommandStorage, name: str, move value: anvil.NbtCompound) -> bool {
+    let .Some((space, key)) = store_key(name) else { return false }
+    let .Some(held) = store.spaces.lookup(space) else { return false }
+    if value.is_empty() {
+        if held.find_index(key) is .Some(i) { let _ = try held.entries.remove(i) }
+    } else {
+        held.set(key.clone(), anvil.NbtTag.Compound { compound: move value })
+    }
+    store.spaces.insert(space.clone(), move held)
+    let _ = store.dirty.insert(space.clone())
+    true
+}
+
+/// @derived net/minecraft/world/level/storage/CommandStorage.Container.save
+fn CommandStorage.save(mut store: CommandStorage, world: str) -> bool needs { std.sys.Fs } {
+    if world.is_empty() || store.dirty.is_empty() { return true }
+    let dir = saved_dir(world)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return false }
+    for space in store.spaces.keys_view() {
+        if !store.dirty.contains(space) { continue }
+        let .Some(held) = store.spaces.lookup(space) else { return false }
+        let root = anvil.NbtCompound.new()
+        root.push("contents", anvil.NbtTag.Compound { compound: move held })
+        if !write_saved(std.path.join(dir, "command_storage_$space.dat"), move root) { return false }
+    }
+    store.dirty = Set.new<str>()
+    true
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.merge
+priv fn merge_tags(mut into: anvil.NbtCompound, from: anvil.NbtCompound) -> bool {
+    let changed = false
+    for entry in from.entries.view_of() {
+        if into.find_index(entry.name) is .Some(i) {
+            if into.entries[i].tag == entry.tag { continue }
+            if entry.tag is .Compound { compound: other } && into.entries[i].tag is .Compound { compound: old } {
+                let next = old.clone()
+                if !merge_tags(mut next, other) { continue }
+                into.entries[i].tag = anvil.NbtTag.Compound { compound: move next }
+                changed = true
+                continue
+            }
+        }
+        into.set(entry.name.clone(), entry.tag.clone())
+        changed = true
+    }
+    changed
+}
