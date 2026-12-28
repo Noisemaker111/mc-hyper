@@ -138,18 +138,40 @@ final class Watch {
     // ---- an act ----
 
     static Iterable<Entity> all() { var out = new ArrayList<Entity>(); level.getAllEntities().forEach(out::add); return out; }
-    static void start(Entity of) { before.clear(); if (of != null) before.putAll(state(of)); there.clear(); all().forEach(there::add); sent.clear(); }
+    /** Whether what blocks hold and what ticks are waited for is watched too; and who else is, said as `other.<name>`. */
+    static boolean deep;
+    static Entity beside;
+    private static Map<String, String> held() {
+        var out = new TreeMap<String, String>();
+        for (int c = 0; c < 4; c++) for (var b : level.getChunk(c & 1, c >> 1).getBlockEntities().values()) {
+            var tag = b.saveCustomOnly(Vanilla.registries);
+            flat("at:" + rel(b.getBlockPos()), tag, out);
+        }
+        String waits = Scene.waits();
+        if (!waits.isEmpty()) out.put("waits", waits.replace(' ', '+'));
+        return out;
+    }
+    static void start(Entity of) { start(of, null); }
+    static void start(Entity of, Entity other) { beside = other; before.clear(); if (deep) before.putAll(held()); if (other != null) state(other).forEach((k, v) -> before.put("other." + k, v)); if (of != null) before.putAll(state(of)); there.clear(); all().forEach(there::add); sent.clear(); }
     /** What is otherwise since `start`; `answer` is what the call itself gave back, or null. */
     static Map<String, String> seen(Entity of, Object answer) {
         var out = new TreeMap<String, String>();
         if (answer != null) out.put("answer", answer instanceof Double || answer instanceof Float ? number(((Number) answer).doubleValue()) : word(String.valueOf(answer)));
-        if (of != null) {
-            var now = state(of);
+        if (of != null || deep || beside != null) {
+            var now = of == null ? new TreeMap<String, String>() : state(of);
+            if (deep) now.putAll(held());
+            if (beside != null) state(beside).forEach((k, v) -> now.put("other." + k, v));
             now.forEach((k, v) -> { if (!v.equals(before.get(k))) out.put(k, v); });
             for (String k : before.keySet()) if (!now.containsKey(k)) out.put(k, "gone");
         }
+        // One that jumped off the scene stands on the flat world far below, where nobody else has a floor.
+        if (of != null && of.getY() - AT.y < -60) for (String k : List.of("x", "y", "z")) out.put(k, "?");
         var born = new ArrayList<String>();
-        for (Entity e : all()) if (!there.contains(e) && !e.isRemoved()) born.add(born(e));
+        var flung = new ArrayList<String>();
+        // How far a shot strays is by its own dice: how it flies is said apart from what came and where.
+        for (Entity e : all()) if (!there.contains(e) && !e.isRemoved()) { String one = born(e); int at = one.indexOf('~'); if (deep && at > 0 && e instanceof net.minecraft.world.entity.projectile.Projectile) { flung.add(one.substring(at + 1)); one = one.substring(0, at); } born.add(one); }
+        Collections.sort(flung);
+        if (!flung.isEmpty()) out.put("flies", String.join("+", flung));
         Collections.sort(born);
         if (!born.isEmpty()) out.put("came", String.join("+", born));
         for (Entity e : there) if (e != of && e.isRemoved()) out.merge("went", kind(e), (a, b) -> a + "+" + b);

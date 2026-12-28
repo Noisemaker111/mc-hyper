@@ -59,6 +59,7 @@ final class Scene {
 
     /** Clears the scene before and lays this one out as it is told: nothing hears of it, nothing drops. */
     void lay() throws Exception {
+        lies = this;
         clear();
         cells.forEach((p, s) -> { if (level.getBlockState(p) != s) level.setBlock(p, s, QUIET); });
         laid.putAll(cells);
@@ -83,6 +84,7 @@ final class Scene {
             was[i] = told;
         }
     }
+    private static Scene lies;
     private static String last = "";
     private boolean told;
     /** Writes the scene down, once, before the first question about it. */
@@ -156,8 +158,13 @@ final class Scene {
     private static void untouched() { for (int c = 0; c < 4; c++) level.getChunk(c & 1, c >> 1).setUnsaved(false); }
     static void putBack() {
         if (!touched()) { forget(); return; }
-        var now = stands();
-        for (int i = 0; i < now.length; i++) if (now[i] != was[i]) level.setBlock(new BlockPos(i & 31, (i >> 10) + LOW, i >> 5 & 31), was[i], QUIET);
+        // Lava put back beside water that is still to go turns to stone: until all stands as it was.
+        for (int again = 0; again < 6; again++) {
+            var now = stands();
+            boolean right = true;
+            for (int i = 0; i < now.length; i++) if (now[i] != was[i]) { right = false; level.setBlock(new BlockPos(i & 31, (i >> 10) + LOW, i >> 5 & 31), was[i], QUIET); }
+            if (right) break;
+        }
         forget();
         untouched();
     }
@@ -167,6 +174,7 @@ final class Scene {
     static long seed(int n) { return net.minecraft.world.level.levelgen.RandomSupport.mixStafford13(n + 1L) & 0xFFFFFFFFFFFFL; }
 
     static void question(String thing, String rest, String answer) throws IOException {
+        if (lies != null) lies.tell();
         asked.write("Q " + thing + (rest.isEmpty() ? "" : " " + rest)); asked.write('\n');
         said.write(answer); said.write('\n');
         questions++;

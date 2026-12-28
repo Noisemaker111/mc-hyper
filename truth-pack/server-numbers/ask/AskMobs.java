@@ -104,6 +104,8 @@ final class AskMobs {
     }
     /** What a creature rolls for itself as it is made, by dice nobody can set: put where the roll begins. */
     static void settle(Entity e) {
+        // A trader makes up its offers when it is first asked for them, and saving asks.
+        if (e instanceof net.minecraft.world.entity.npc.AbstractVillager v) { v.getRandom().setSeed(7); v.getOffers(); }
         if (e instanceof net.minecraft.world.entity.animal.Chicken c) c.eggTime = 6000;
         if (e instanceof net.minecraft.world.entity.animal.armadillo.Armadillo) Vanilla.set(net.minecraft.world.entity.animal.armadillo.Armadillo.class, e, "scuteTime", 6000);
         if (e instanceof LivingEntity l) for (Object sense : ((Map<?, ?>) Vanilla.get(net.minecraft.world.entity.ai.Brain.class, l.getBrain(), "sensors")).values()) Vanilla.set(net.minecraft.world.entity.ai.sensing.Sensor.class, sense, "timeToTick", 1L);
@@ -143,6 +145,8 @@ final class AskMobs {
                     if (back instanceof SpawnGroupData) back = "group";
                     var seen = Watch.seen(e, back);
                     other.forEach((k, v) -> seen.put("new." + k, v));
+                    // One gene in 32 is another than its parents', by the cub's own dice.
+                    if (kind.equals("panda") && !other.isEmpty()) for (String k : List.of("HiddenGene", "MainGene", "told.20", "told.21")) seen.put("new." + k, "?");
                     return seen;
                 } finally { clean(); }
             });
