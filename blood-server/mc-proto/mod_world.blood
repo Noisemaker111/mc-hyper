@@ -1505,17 +1505,31 @@ priv fn pack_set_blocks(mut slots: Vec<SessionSlot>, sets: [PackSet], mut host: 
         let state = pack_static(mut host, "net/minecraft/class_2248", "method_9531", "(I)Lnet/minecraft/class_2680;", [.Int { v: host.books.pack.blocks.number_sent(s.state).to_i32() }])? ?? jvm.JvmVal.Ref { id: 0u32 }
         let pos = pack_pos(mut host, s.pos)?
         if s.told {
-            // What it held goes with it.
-            let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pos }])?
-            let _cleared = pack_static(mut host, "net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
-            let shaped = pack_static(mut host, "net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])?
+            // What it held goes with it. Isolate getBlockEntity/tryClear so a block whose BlockEntity
+            // constructor throws (e.g. copycats:wrapped_copycat) cannot prevent replacing that position.
+            let cleared = try {
+                let tile = pack_object(mut host, level, "method_8321", TILE_AT, [.Ref { id: pos }])?
+                let _cleared = pack_static(mut host, "net/minecraft/class_3829", "method_16825", "(Ljava/lang/Object;)V", [.Ref { id: tile }])?
+            }
+            if cleared is .Err(.Stopped { why }) {
+                if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block entity could not be cleared: $why") }
+            }
+            let shaped = try pack_static(mut host, "net/minecraft/class_2248", "method_9510", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1936;Lnet/minecraft/class_2338;)Lnet/minecraft/class_2680;", [state, .Ref { id: level }, .Ref { id: pos }])
             // What has nothing to hold it is put there all the same.
-            if shaped is .Some(.Ref { id }) && id != 0u32 && host.pack.number(id, "method_26215", "()Z", [])? == 0i32 { state = .Ref { id: host.pack.hold(id) } }
+            if shaped is .Ok(.Some(.Ref { id })) && id != 0u32 && host.pack.number(id, "method_26215", "()Z", [])? == 0i32 { state = .Ref { id: host.pack.hold(id) } }
         }
-        if pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])? is .Some(.Int { v: 0i32 }) { continue }
+        let placed = try pack_call(mut host, level, "method_8652", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2680;I)Z", [.Ref { id: pos }, state, .Int { v: s.flags.to_i32() }])
+        match placed {
+            .Ok(.Some(.Int { v: 0i32 })) => continue,
+            .Ok(_) => {},
+            .Err(.Stopped { why }) => {
+                if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod's block could not be changed: $why") }
+                continue
+            },
+        }
         if s.told { told.push((level, pos, pack_object(mut host, jval_ref(state), "method_26204", "()Lnet/minecraft/class_2248;", [])?)) }
     }
-    for (level, pos, block) in told.view_of() { let _told = pack_call(mut host, level, "method_8408", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2248;)V", [.Ref { id: pos }, .Ref { id: block }])? }
+    for (level, pos, block) in told.view_of() { let _told = try pack_call(mut host, level, "method_8408", "(Lnet/minecraft/class_2338;Lnet/minecraft/class_2248;)V", [.Ref { id: pos }, .Ref { id: block }]) }
     pack_take_world(mut slots, mut host)?
     pack_pass_packets(mut slots, mut host)?
 }
