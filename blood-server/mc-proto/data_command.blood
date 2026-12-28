@@ -345,6 +345,7 @@ priv fn entity_data(p: Picked, slots: Vec<SessionSlot>, mut host: WorldHost) -> 
             let own = c.clone()
             // Stock keeps the kind apart from the data it shows.
             if own.find_index("id") is .Some(at) { let _ = try own.entries.remove(at) }
+            if p.among is .Mobs { normalize_gear(mut own, mut host.books) }
             return .Some(move own)
         }
     }
@@ -368,53 +369,67 @@ priv fn number_in(tag: anvil.NbtTag) -> Option<f64> {
 /// What a `block <x y z>` or an `entity <target>` holds, how a command names it, and how many words that took.
 ///
 /// @derived net/minecraft/server/commands/data/DataCommands.TARGET_PROVIDERS
-pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(anvil.NbtCompound, Vec<str>, u64), str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn data_source(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(anvil.NbtCompound, Vec<str>, u64, Option<Picked>), str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens[0] == "block" {
         if tokens.len() < 4u64 { return .Err(refused("argument.pos3d.incomplete", [])) }
         let .Some(pos) = block_argument(tokens[1u64..4u64], asker) else { return .Err(refused("argument.pos.missing.int", [])) }
         let .Some(data) = tile_data(asker.dim, pos, mut host) else { return .Err(refused("commands.data.block.invalid", [])) }
-        return .Ok((data, ["${pos.x}", "${pos.y}", "${pos.z}"], 4u64))
+        return .Ok((data, ["${pos.x}", "${pos.y}", "${pos.z}"], 4u64, .None))
     }
     if tokens[0] == "storage" && tokens.len() >= 2u64 {
         let .Some(data) = host.storage.read(host.world_dir, tokens[1]) else { return .Err(cannot("Cannot read command storage")) }
-        return .Ok((data, [full_id(tokens[1])], 2u64))
+        return .Ok((data, [full_id(tokens[1])], 2u64, .None))
     }
     if tokens[0] != "entity" || tokens.len() < 2u64 { return .Err(refused("command.unknown.argument", [])) }
     let found = match entities_named(slots, tokens[1], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
     if found.len() > 1u64 { return .Err(refused("argument.entity.toomany", [])) }
     let .Some(data) = entity_data(found[0], slots, mut host) else { return .Err(cannot("This server cannot show that entity's data yet")) }
-    .Ok((data, [found[0].name.clone()], 2u64))
+    .Ok((data, [found[0].name.clone()], 2u64, .Some(found[0].clone())))
 }
 
 /// How many tags of a block or an entity a path finds.
 ///
 /// @derived net/minecraft/server/commands/ExecuteCommand.checkMatchingData
 pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    let (data, _, used) = match data_source(asker, tokens, slots, mut host) { .Ok(d) => d, .Err(why) => return .Err(why) }
+    let (data, _, used, _) = match data_source(asker, tokens, slots, mut host) { .Ok(d) => d, .Err(why) => return .Err(why) }
     if tokens.len() <= used { return .Err(refused("command.unknown.argument", [])) }
     let .Some(steps) = read_path(tokens[used]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
     .Ok((follow(data, steps.view_of()).len(), used + 1u64))
 }
 
-/// Read and edit a block or command storage, or read an entity.
+/// Read and edit a block, entity or command storage.
 ///
 /// @derived net/minecraft/server/commands/data/DataCommands.getData
-pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+pub fn data_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 3u64 { return refused("command.unknown.command", []) }
-    if tokens[1] != "get" && tokens[2] != "storage" && tokens[2] != "block" { return cannot("Cannot write this kind of data yet") }
     host.command_value = .Some(0)
-    let (data, named, used) = match data_source(asker, tokens[2u64..tokens.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return why }
-    let key: str = "commands.data.${tokens[2]}"
-    let args: Vec<str> = named.clone()
-    let at: u64 = used + 2u64
+    // Resolve a modification's source before its destination. In particular an
+    // invalid source path wins over a missing block at the destination.
+    let at = if tokens[2] == "block" { 6u64 } else { 4u64 }
+    let change: Option<DataEdit> = .None
     if tokens[1] != "get" {
         if tokens.len() <= at { return refused("command.unknown.argument", []) }
-        let count = match change_data(asker, tokens, at, slots, mut host, mut data) {
+        change = match prepare_change(asker, tokens, at, slots, mut host) {
+            .Ok(edit) => .Some(move edit),
+            .Err(why) => return why,
+        }
+    }
+    let (data, named, _, target) = match data_source(asker, tokens[2u64..tokens.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return why }
+    let key: str = "commands.data.${tokens[2]}"
+    let args: Vec<str> = named.clone()
+    if change is .Some(edit) {
+        let before = if target.is_some() { data.clone() } else { anvil.NbtCompound.new() }
+        let count = match apply_data_change(edit, mut data) {
             .Ok(n) => n,
             .Err(why) => return why,
         }
         if count == 0 { return refused("commands.data.merge.failed", []) }
-        if tokens[2] == "block" {
+        if target is .Some(picked) {
+            match edit_entity(picked, before, move data, mut slots, mut host) {
+                .Err(why) => return why,
+                .Ok(name) => { named[0] = name },
+            }
+        } else if tokens[2] == "block" {
             let .Some(pos) = block_argument(tokens[3u64..6u64], asker) else { return refused("argument.pos.missing.int", []) }
             let state = peek(host, asker.dim, pos)
             if !install_block_data(data, state, asker.dim, pos, mut host) { return cannot("Cannot write this block entity") }
