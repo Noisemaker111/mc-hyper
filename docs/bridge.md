@@ -17,7 +17,7 @@ The library is Blood ([`blood-dropin/`](../blood-dropin/README.md)); the Java si
 
 ## Terrain tables
 
-`bridge/TerrainGraph` turns a world's density functions into flat tables once, on its first chunk; `terrain.blood` runs them. Before use every node is computed at 512 points on both sides and every bit must agree.
+`bridge/TerrainGraph` turns a world's density functions into flat tables once, on its first chunk; `terrain.blood` runs them. Before use every node is computed at 512 points (sums, products and the like at 64) on both sides and every bit must agree.
 
 - **Program:** 8 ints an instruction (operation, target register, three operands, constant, two extras). Registers are columns of doubles, one per point of the batch. A region is one run of instructions for one set of points: flat caches, cell corners, block density, each vein function, the aquifer barrier, and each side of a range choice.
 - **`density`:** the corner values of the chunk, then the density of every block in the order the game's loop visits them. Where the corners alone settle a cell it is only marked: 1 no solid block, 2 all solid. One more region gives the most the density can be at each corner; corners below 0 there are left out unless a cell needs them. `have` says of each corner what is known, and carries the edge of a chunk to the chunks beside it.
