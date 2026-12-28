@@ -312,19 +312,7 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
                 if c.kind == "strider" { click_sound(mut slots, c, "entity.strider.eat", SOURCE_NEUTRAL, 1.0f32, spread_pitch(mut host, c.mi)) }
                 return done
             }
-            let worn: bool = host.mobs.mobs.view_of().saddled[c.mi] != 0u8
-            if c.item != "saddle" || worn || !grown { return CLICK_PASS }
-            let mv = host.mobs.mobs.view_of_mut()
-            mv.saddled[c.mi] = 1u8
-            click_sound(mut slots, c, "entity.${c.kind}.saddle", SOURCE_NEUTRAL, 0.5f32, 1.0f32)
-            if c.kind == "pig" {
-                show_animal(mut slots, host, c.mi, 17u8, 8, 1u8)
-            } else {
-                flag(mut host, c.mi, "Saddle", true)
-                retell(mut slots, mut host, c.mi)
-            }
-            take_one(mut slots, c, host)
-            CLICK_CONSUME
+            if c.item == "saddle" { saddle_animal(mut slots, c, mut host) } else { CLICK_PASS }
         },
         "snow_golem" => {
             if c.item != "shears" || tag_said(host, c.mi, "Pumpkin") == 0i64 { return CLICK_PASS }
@@ -724,22 +712,63 @@ pub fn mob_own_click(mut slots: Vec<SessionSlot>, si: u64, mi: u64, mut host: Wo
     mob_click(mut slots, c, mut host)
 }
 
-/// A whole right click on the mob in slot `mi` with what is in hand.
+/// The item's part of the interaction. A mob can also accept a click in
+/// its own right, for example when it eats or the player shears it.
 ///
-/// @derived net/minecraft/world/entity/Mob.interact
-pub fn click_mob(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, mut host: WorldHost) -> str {
+/// @derived net/minecraft/world/item/NameTagItem.interactLivingEntity
+/// @derived net/minecraft/world/item/DyeItem.interactLivingEntity
+/// @derived net/minecraft/world/item/SaddleItem.interactLivingEntity
+pub fn item_on_living(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, mut host: WorldHost) -> Option<str> {
     let c = click_of(slots.view_of(), si, mi, offhand, host)
-    if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return CLICK_PASS }
+    if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return .Some(CLICK_PASS) }
     if c.item == "name_tag" {
         let at: u64 = slots[si].conn.held_slot.to_u64()
         let name: str = host.books.name_of(slots[si].conn.hotbar[at].data.name)
         if name != "" {
             set_mob_tag(mut host, mi, "CustomName", anvil.NbtTag.String { v: "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"" })
             flag(mut host, mi, "PersistenceRequired", true)
+            retell(mut slots, mut host, mi)
             take_one(mut slots, c, host)
-            return CLICK_CONSUME
+            return .Some(CLICK_CONSUME)
         }
+        return .Some(CLICK_PASS)
     }
+    if c.item == "saddle" { return .Some(saddle_animal(mut slots, c, mut host)) }
+    let .Some(dye) = dye_number(c.item) else { return .None }
+    let coat = host.mobs.mobs.view_of().coat[mi]
+    if c.kind != "sheep" || coat & COAT_SHORN != 0u8 || coat == dye { return .Some(CLICK_PASS) }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.coat[mi] = dye
+    play_named_on(mut slots, DIM_OVERWORLD, c.eid, "item.dye.use", SOURCE_PLAYERS, c.x, c.y, c.z, 1.0f32, 1.0f32, slots[si].conn.entity_id)
+    show_animal(mut slots, host, mi, 17u8, 0, dye)
+    take_one(mut slots, c, host)
+    .Some(CLICK_CONSUME)
+}
+
+/// @derived net/minecraft/world/item/SaddleItem.interactLivingEntity
+priv fn saddle_animal(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    if c.age < 0 || host.mobs.mobs.view_of().saddled[c.mi] != 0u8 { return CLICK_PASS }
+    if c.kind == "pig" || c.kind == "strider" {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.saddled[c.mi] = 1u8
+        click_sound(mut slots, c, "entity.${c.kind}.saddle", SOURCE_NEUTRAL, 0.5f32, 1.0f32)
+        if c.kind == "pig" { show_animal(mut slots, host, c.mi, 17u8, 8, 1u8) }
+        else {
+            flag(mut host, c.mi, "Saddle", true)
+            retell(mut slots, mut host, c.mi)
+        }
+    } else { return CLICK_PASS }
+    take_one(mut slots, c, host)
+    CLICK_CONSUME
+}
+
+/// A whole right click on the mob in slot `mi` with what is in hand.
+///
+/// @derived net/minecraft/world/entity/Mob.interact
+pub fn click_mob(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, mut host: WorldHost) -> str {
+    let c = click_of(slots.view_of(), si, mi, offhand, host)
+    if host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING { return CLICK_PASS }
+    if c.item == "name_tag" && item_on_living(mut slots, si, mi, offhand, mut host) is .Some(done) && done != CLICK_PASS { return done }
     if lead_click(mut slots, c, mut host) is .Some(done) { return done }
     mob_click(mut slots, c, mut host)
 }

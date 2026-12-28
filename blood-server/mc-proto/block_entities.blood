@@ -41,6 +41,19 @@ pub enum BlockEntityKind {
     Lectern,
     Comparator,
     DaylightDetector,
+    Campfire,
+    Beacon,
+    Conduit,
+    Spawner,
+    Beehive,
+}
+
+/// Whether a block holds stacks others may put in or take out.
+pub fn BlockEntityKind.holds_stacks(kind: BlockEntityKind) -> bool {
+    match kind {
+        .Sign | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => false,
+        _ => true,
+    }
 }
 
 pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
@@ -61,6 +74,11 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Lectern => "minecraft:lectern",
         .Comparator => "minecraft:comparator",
         .DaylightDetector => "minecraft:daylight_detector",
+        .Campfire => "minecraft:campfire",
+        .Beacon => "minecraft:beacon",
+        .Conduit => "minecraft:conduit",
+        .Spawner => "minecraft:mob_spawner",
+        .Beehive => "minecraft:beehive",
     }
 }
 
@@ -74,6 +92,11 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:lectern" => .Some(.Lectern),
         "minecraft:comparator" => .Some(.Comparator),
         "minecraft:daylight_detector" => .Some(.DaylightDetector),
+        "minecraft:campfire" => .Some(.Campfire),
+        "minecraft:beacon" => .Some(.Beacon),
+        "minecraft:conduit" => .Some(.Conduit),
+        "minecraft:mob_spawner" => .Some(.Spawner),
+        "minecraft:beehive" => .Some(.Beehive),
         "minecraft:furnace" => .Some(.Furnace),
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
         "minecraft:smoker" => .Some(.Smoker),
@@ -89,7 +112,10 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
 
 pub fn block_entity_kind_for_state(state_id: u32) -> Option<BlockEntityKind> {
     if mc_world.is_sign_state(state_id) { return .Some(.Sign) }
-    menu_block_entity(block_menu(state_id))
+    if menu_block_entity(block_menu(state_id)) is .Some(kind) { return .Some(kind) }
+    let .Some(type_id) = mc_world.block_entity_type_1211(state_id) else { return .None }
+    let id: str = mc_world.block_entity_name(type_id)
+    if mc_world.kept_as_tags(id) { block_entity_kind_from_id_str(id) } else { .None }
 }
 
 pub fn furnace_window_type(kind: BlockEntityKind) -> i32 {
@@ -144,6 +170,8 @@ pub struct LiveBlockEntity {
     pub loot_table: str
     pub loot_table_seed: i64
     pub front_lines: Vec<str>
+    pub hanging_sign: bool = false
+    pub editor: Option<i32> = .None
     pub dirty_save: bool
     pub removed: bool
     /// What the server read from disk, as it would write it back; `""` for one it created.
@@ -152,6 +180,8 @@ pub struct LiveBlockEntity {
     pub loaded_as: str
     /// Name, lock and components loaded from disk, placement or commands.
     pub named: anvil.NbtCompound
+    /// What it is doing and never saves.
+    pub busy: Busy = Busy {}
 }
 
 priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBlockEntity {
@@ -168,7 +198,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .TrappedChest | .Barrel | .ShulkerBox => CHEST_SLOT_COUNT,
         .Crafter => DISPENSER_SLOT_COUNT,
         .Lectern => 1u64,
-        .Comparator | .DaylightDetector => 0u64,
+        .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => 0u64,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
     for _ in 0u64..n_slots {
@@ -194,7 +224,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         dirty_save: false,
         removed: false,
         loaded_as: "",
-        named: anvil.NbtCompound.new(),
+        named: untouched_tags(kind),
     }
 }
 
@@ -284,7 +314,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             continue
         }
         let be = make_empty_be(pos, kind)
-        be.named = holder_metadata(dbe.id, dbe.kept.view_of())
+        be.named = if mc_world.kept_as_tags(dbe.id) { loaded_tags(kind, dbe.kept.view_of(), books) } else { holder_metadata(dbe.id, dbe.kept.view_of()) }
         for j in 0u64..dbe.items.len() {
             let it = dbe.items[j]
             let sidx: u64 = it.slot.to_u64()
@@ -292,9 +322,10 @@ pub fn BlockEntityStore.hydrate_from_disk(
                 if books.pack.item_named(it.item_id_str) is .Some(item_id) {
                     let data = read_item_data(it.data, mut books)
                     be.slots[sidx] = books.pack.stack(item_id, it.count, data)
-                }
+                } else { be.slots[sidx] = ItemStack.empty() }
             }
         }
+        be.hanging_sign = dbe.id == "minecraft:hanging_sign"
         be.burn_time = dbe.burn_time
         let fuel_dur: i16 = if be.slots.len() > 1u64 && !be.slots[1].is_empty() { furnace_fuel_burn_ticks(be.slots[1].item_id) } else { 0i16 }
         be.burn_duration = if fuel_dur > 0i16 { fuel_dur } else if dbe.burn_time > 0i16 { dbe.burn_time } else { 0i16 }
@@ -347,7 +378,7 @@ priv fn disk_record(be: LiveBlockEntity, books: BookStore) -> mc_world.DiskBlock
         lines.push(if li < be.front_lines.len() { be.front_lines[li].clone() } else { "" })
     }
     mc_world.DiskBlockEntity {
-        id: block_entity_kind_id_str(be.kind),
+        id: if be.hanging_sign { "minecraft:hanging_sign" } else { block_entity_kind_id_str(be.kind) },
         x: be.pos.x,
         y: be.pos.y,
         z: be.pos.z,
@@ -379,6 +410,7 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
     for it in r.items.view_of() {
         out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.print}")
     }
+    if mc_world.kept_as_tags(r.id) || r.id == "minecraft:sign" || r.id == "minecraft:hanging_sign" { for e in r.kept.view_of() { out.push("\n${e.name} ${tag_words(e.tag)}") } }
     out
 }
 

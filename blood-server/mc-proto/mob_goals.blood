@@ -1,7 +1,7 @@
 /// What a mob has in mind: the goals its kind registers (`goals_1211`), run as the game's selector runs them, by the mob's own
 /// dice, and the turning of its head and body after them.
-/// The goals built so far are floating, running when hurt, following food, parents and mates, strolling (`mob_walk` finds and walks the path), the two that look about and, in
-/// `mob_targets`, those that choose whom to go after. Keeping away and the chase are still decided elsewhere (`mob_strolls`,
+/// The goals built so far are floating, running when hurt, keeping away, following food, parents and mates, strolling (`mob_walk` finds and walks the path), the two that look about and, in
+/// `mob_targets`, those that choose whom to go after. The chase are still decided elsewhere (`mob_strolls`,
 /// `MobPool.tick_zero_alloc`), and count here as holding the flags their goals would hold.
 namespace mc_proto
 
@@ -13,6 +13,7 @@ priv const PANIC: u8 = 5u8
 priv const TEMPT: u8 = 6u8
 priv const BREED: u8 = 7u8
 priv const FOLLOW: u8 = 8u8
+priv const AVOID: u8 = 9u8
 
 /// What a goal takes for itself.
 ///
@@ -82,6 +83,8 @@ pub struct Mind {
     pub grazing: i32 = 0
     pub relook: bool = false
     pub laid: bool = false
+    /// Whom each goal of keeping away is from, by the goal's `whom`.
+    pub shunned: Vec<str> = []
     /// The things that tempt this kind.
     pub lures: str = ""
     /// Set when one goal is watched by itself: nothing not built as a goal then moves its head.
@@ -141,6 +144,7 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
     let mine: str = "${name} "
     let goals: Vec<Goal> = []
     let listed = false
+    let shy: u8 = 0u8
     for row in goals_1211().split("|") {
         if !row.starts_with(mine) { continue }
         listed = true
@@ -156,6 +160,13 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
             let told = words[4u64].split(",")
             let wide: u8 = if words[3u64].ends_with("TurtlePanicGoal") { 1u8 } else { 0u8 }
             goals.push(Goal { sort: PANIC, priority, whom: wide, reach: row_number(told[0u64]), left: row_number(told[1u64]).to_i64().to_i32(), way: row_number(told[2u64]) })
+        }
+        if words[3u64].ends_with("AvoidEntityGoal") {
+            // How near is too near, the two paces; whom is in `shunned_by`, in the same order.
+            let told = words[4u64].split(",")
+            let nth: u8 = shy
+            shy += 1u8
+            goals.push(Goal { sort: AVOID, priority, whom: nth, reach: row_number(told[1u64]), way: row_number(told[2u64]), chance: row_number(told[0u64]).to_f32() })
         }
         if words[3u64].ends_with("TemptGoal") {
             let told = words[4u64].split(",")
@@ -185,6 +196,18 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
     if rank >= 0 { goals.push(Goal { sort: LOOK_AT, priority: rank, reach: row_number(looks[0u64]), chance: row_number(looks[1u64]).to_f32() }) }
     if around >= 0 { goals.push(Goal { sort: LOOK_AROUND, priority: around }) }
     goals
+}
+
+/// @derived net/minecraft/world/entity/ai/goal/AvoidEntityGoal.canUse
+priv fn shunned_by(kind: u8) -> Vec<str> {
+    let mine: str = "${mc_tick.mob_kind_name(kind)} does "
+    let shunned: Vec<str> = []
+    for row in goals_1211().split("|") {
+        if !row.starts_with(mine) || !row.contains("AvoidEntityGoal ") { continue }
+        let told = row.split(" ")[4u64].split(",")
+        shunned.push(if told.len() == 4u64 { told[3u64].clone() } else { "" })
+    }
+    shunned
 }
 
 /// @derived net/minecraft/world/entity/animal/Animal.isFood
@@ -227,6 +250,7 @@ priv fn new_mind(id: i32, kind: u8, yaw: f32, x: f64, z: f64) -> Mind {
         eyes: row_number(mc_world.entity_field(mc_tick.mob_kind_entity_type(kind), 9u64)),
         goals: goals_of(kind),
         lures: lures_of(kind),
+        shunned: shunned_by(kind),
     }
 }
 
@@ -241,7 +265,7 @@ pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) ->
         "FloatGoal" => FLOAT,
         "BreedGoal" | "Fox$$FoxBreedGoal" => BREED,
         "RandomStrollGoal" | "WaterAvoidingRandomStrollGoal" => STROLL,
-        _ => if class.ends_with("PanicGoal") { PANIC } else if class.ends_with("TemptGoal") { TEMPT } else if class.ends_with("FollowParentGoal") { FOLLOW } else { 0u8 },
+        _ => if class.ends_with("AvoidEntityGoal") { AVOID } else if class.ends_with("PanicGoal") { PANIC } else if class.ends_with("TemptGoal") { TEMPT } else if class.ends_with("FollowParentGoal") { FOLLOW } else { 0u8 },
     }
     let mv = host.mobs.mobs.view_of()
     let m: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
@@ -390,7 +414,7 @@ priv fn goal_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, at: u6
 /// @derived net/minecraft/world/entity/ai/goal/LookAtPlayerGoal.canContinueToUse
 /// @derived net/minecraft/world/entity/ai/goal/RandomLookAroundGoal.canContinueToUse
 priv fn goes_on(slots: [SessionSlot], host: WorldHost, mut m: Mind, goal: Goal, mi: u64) -> bool {
-    if goal.sort == STROLL || goal.sort == PANIC { return !walk_done(m.walk) }
+    if goal.sort == STROLL || goal.sort == PANIC || goal.sort == AVOID { return !walk_done(m.walk) }
     if goal.sort == TEMPT || goal.sort == BREED || goal.sort == FOLLOW { return keeps_company(slots, host, mut m, goal, mi) }
     if goal.sort == LOOK_AROUND { return goal.left >= 0 }
     if goal.sort == FLOAT { return floats(host, mi) }
@@ -433,7 +457,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
-            let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && (hunts || goal.sort == LOOK_AROUND && walks)
+            let gives_way: bool = goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID && (hunts || goal.sort == LOOK_AROUND && walks)
             if gives_way || !goes_on(slots, host, mut m, goal, mi) {
                 ends(mut m, mut goal)
                 m.goals[at] = goal
@@ -441,7 +465,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
-            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT && goal.sort != PANIC { continue }
+            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT && goal.sort != PANIC && goal.sort != AVOID { continue }
             // A goal gives way only to one of a smaller number that holds some of what it holds.
             let held = false
             for other in m.goals.view_of() { if other.running && goal_holds(other.sort) & goal_holds(goal.sort) != 0u8 && other.priority <= goal.priority { held = true } }
@@ -449,6 +473,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             let starts: bool = match goal.sort {
                 STROLL => sets_out(mut host, mut m, goal, mut dice, mi),
                 PANIC => takes_fright(mut host, mut m, goal, mut dice, mi),
+                AVOID => shies(slots, mut host, mut m, mut goal, mut dice, mi),
                 TEMPT | BREED | FOLLOW => seeks_company(slots, host, mut m, mut goal, mi),
                 _ => begins(slots, host, mut goal, mut dice, mi, m.eyes),
             }
@@ -468,11 +493,19 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
                 let to: [f64; 3] = m.stroll_to
                 let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
             }
+            if goal.sort == AVOID {
+                let to: [f64; 3] = m.stroll_to
+                let _ = walk_within(mut host, mut m.walk, mi, to, goal.reach, 0)
+            }
         }
         keep_dice(mut host, mi, dice)
     }
     for at in 0u64..m.goals.len() {
         if !m.goals[at].running || m.goals[at].sort == STROLL || m.goals[at].sort == PANIC { continue }
+        if m.goals[at].sort == AVOID {
+            if full { hurries(slots, host, mut m, m.goals[at], mi) }
+            continue
+        }
         if m.goals[at].sort == FLOAT {
             // @derived net/minecraft/world/entity/ai/goal/FloatGoal.tick
             let dice = mob_dice(host, mi)
@@ -490,7 +523,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
 fn goal_holds(sort: u8) -> u8 {
     match sort {
         FLOAT => JUMPS,
-        STROLL | PANIC => MOVES,
+        STROLL | PANIC | AVOID => MOVES,
         LOOK_AT => LOOKS,
         FOLLOW => 0u8,
         _ => MOVES | LOOKS,
@@ -561,6 +594,58 @@ priv fn water_near(host: WorldHost, mi: u64, reach: i32) -> Option<[f64; 3]> {
         }
     }
     .None
+}
+
+/// Whether someone it keeps away from is near, and there is a way from them; the nearest is remembered.
+///
+/// @derived net/minecraft/world/entity/ai/goal/AvoidEntityGoal.canUse
+priv fn shies(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal: Goal, mut dice: JavaRandom, mi: u64) -> bool {
+    let at: u64 = goal.whom.to_u64()
+    if at >= m.shunned.len() { return false }
+    let mv = host.mobs.mobs.view_of()
+    let feet: [f64; 3] = [mv.x[mi], mv.y[mi], mv.z[mi]]
+    let head: [f64; 3] = [mv.x[mi], mv.y[mi] + m.eyes, mv.z[mi]]
+    let out: f64 = std.f32.to_f64(goal.chance)
+    let tall: f64 = mob_height(mv.kind[mi])
+    let found: Vec<Sighted> = []
+    for kind in m.shunned[at].split("+") {
+        if kind == "player" {
+            for si in 0u64..slots.len() { if slots[si].conn.game_mode == 0 || slots[si].conn.game_mode == 2 { if sighted_player(slots, si) is .Some(s) { found.push(s) } } }
+            continue
+        }
+        for other in 0u64..host.mobs.len() {
+            if other != mi && mc_tick.mob_kind_name(mv.kind[other]) == kind && sighted_mob(host, other) is .Some(s) { found.push(s) }
+        }
+    }
+    let best: Option<Sighted> = .None
+    let least: f64 = 0.0
+    for s in found.view_of() {
+        let span: f64 = out + 1.0
+        if std.f64.abs(s.x - feet[0u64]) > span || std.f64.abs(s.z - feet[2u64]) > span || std.f64.abs(s.y - feet[1u64]) > 3.0 + tall { continue }
+        let seen_from: f64 = std.num.max(out * s.plain, 2.0)
+        let far: f64 = far_apart(feet, [s.x, s.y, s.z])
+        if far > seen_from * seen_from || best.is_some() && far >= least { continue }
+        if !clear_between(host, head, [s.x, s.y + s.eyes, s.z]) { continue }
+        least = far
+        best = .Some(s)
+    }
+    let .Some(s) = best else { return false }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let from: (f64, f64) = (feet[0u64] - s.x, feet[2u64] - s.z)
+    let .Some(to) = place_towards(mut host, mut dice, mi, who, 16, 7, false, .Some(from)) else { return false }
+    if far_apart([s.x, s.y, s.z], to) < least || !who.on_ground && !who.in_water { return false }
+    goal.seen = s.id
+    m.stroll_to = to
+    true
+}
+
+/// It runs faster while they are close.
+///
+/// @derived net/minecraft/world/entity/ai/goal/AvoidEntityGoal.tick
+priv fn hurries(slots: [SessionSlot], host: WorldHost, mut m: Mind, goal: Goal, mi: u64) {
+    let .Some(s) = sighted_again(slots, host, goal.seen) else { return }
+    let mv = host.mobs.mobs.view_of()
+    m.walk.pace = if far_apart([mv.x[mi], mv.y[mi], mv.z[mi]], [s.x, s.y, s.z]) < 49.0 { goal.way } else { goal.reach }
 }
 
 /// Whether this stroll begins, and where to.

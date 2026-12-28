@@ -1223,6 +1223,11 @@ pub fn put_chunk_ticks(mut root: anvil.NbtRoot, ticks: [SavedTick]) {
 /// Block entities whose contents MC Hyper reads; every other one stays as its NBT.
 priv const BLOCK_ENTITY_IDS: str = "minecraft:chest minecraft:trapped_chest minecraft:barrel minecraft:shulker_box minecraft:crafter minecraft:furnace minecraft:blast_furnace minecraft:smoker minecraft:brewing_stand minecraft:hopper minecraft:dispenser minecraft:dropper minecraft:sign minecraft:hanging_sign minecraft:lectern"
 
+/// Block entities that live by their ticks and are kept as the tags they are saved with.
+priv const KEPT_AS_TAGS: str = "minecraft:campfire minecraft:beacon minecraft:conduit minecraft:mob_spawner minecraft:beehive"
+
+pub fn kept_as_tags(id: str) -> bool { KEPT_AS_TAGS.split(" ").contains(id) }
+
 /// Decodes all supported Minecraft 1.21.1 block entities (`chest`, `furnace`,
 /// `blast_furnace`, `smoker`, `sign`) from a chunk's raw uncompressed NBT bytes.
 pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fails { anvil.NbtError } {
@@ -1239,23 +1244,35 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             continue
         }
         let id_str: str = compound_str_or(bc, "id", "")
-        if !BLOCK_ENTITY_IDS.split(" ").contains(id_str) {
+        let whole: bool = kept_as_tags(id_str)
+        if !whole && !BLOCK_ENTITY_IDS.split(" ").contains(id_str) {
             continue
         }
         let bx: i32 = compound_int_or(bc, "x", 0)
         let by: i32 = compound_int_or(bc, "y", 0)
         let bz: i32 = compound_int_or(bc, "z", 0)
+        if whole {
+            let kept: Vec<anvil.NbtEntry> = []
+            for e in bc.entries.view_of() {
+                if e.name != "id" && e.name != "x" && e.name != "y" && e.name != "z" && e.name != "keepPacked" { kept.push(e.clone()) }
+            }
+            out.push(DiskBlockEntity {
+                id: move id_str, x: bx, y: by, z: bz, items: [], burn_time: 0i16, cook_time: 0i16, cook_time_total: 0i16, transfer_cooldown: 0,
+                loot_table: "", loot_table_seed: 0i64, front_lines: [], removed: false, kept: move kept,
+            })
+            continue
+        }
 
         let items: Vec<DiskSlotItem> = []
         if bc.find_index("Items") is .Some(it_idx) {
             if bc.entries[it_idx].tag is .List { list: item_list } {
                 for j in 0u64..item_list.items.len() {
                     let .Compound { compound: ic } = item_list.items[j] else { continue }
-                    let slot_i: i32 = compound_int_or(ic, "Slot", 0)
+                    let slot_i: i32 = compound_int_or(ic, "Slot", 0) & 255
                     let item_id: str = compound_str_or(ic, "id", "")
                     // ItemStack's optional count defaults to one, including when the
                     // field is not a number. The number codec accepts all numeric tags.
-                    let final_cnt: i32 = if ic.contains("count") {
+                    let raw_count: i32 = if ic.contains("count") {
                         match ic.get_view("count") {
                             .Some(.Float { v }) => v.to_i32(),
                             .Some(.Double { v }) => v.to_i32(),
@@ -1263,7 +1280,17 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
                             _ => compound_int_or(ic, "count", 1),
                         }
                     } else { compound_int_or(ic, "Count", 1) }
-                    if slot_i >= 0 && slot_i <= 255 && item_id != "" && final_cnt > 0 {
+                    // ItemStack.CODEC applies orElse(1) to the whole count field.
+                    let final_cnt = if raw_count >= 1 && raw_count <= 99 { raw_count } else { 1 }
+                    // ContainerHelper.loadAllItems writes every slot, even
+                    // when parsing the new stack yields ItemStack.EMPTY.
+                    if item_id.is_empty() {
+                        let k = items.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            if items[k].slot == slot_i.to_u8() { let _ = try items.remove(k) }
+                        }
+                    } else {
                         let entry = DiskSlotItem {
                             slot: slot_i.to_u8(),
                             item_id_str: move item_id,
@@ -1331,6 +1358,11 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
 
         // The block's own name, lock and components are separate from the stacks it holds.
         let kept: Vec<anvil.NbtEntry> = []
+        if id_str == "minecraft:sign" || id_str == "minecraft:hanging_sign" {
+            for key in ["front_text", "back_text", "is_waxed"] {
+                if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
+            }
+        }
         for key in ["CustomName", "Lock", "components"] {
             if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
         }
@@ -1372,6 +1404,7 @@ priv fn block_entity_nbt_of_fields(be: DiskBlockEntity) -> anvil.NbtTag {
     c.push("y", anvil.NbtTag.Int { v: be.y })
     c.push("z", anvil.NbtTag.Int { v: be.z })
     c.push("keepPacked", anvil.NbtTag.Byte { v: 0i8 })
+    if kept_as_tags(be.id) { return anvil.NbtTag.Compound { compound: move c } }
 
     if be.id == "minecraft:sign" || be.id == "minecraft:hanging_sign" {
         let msgs: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(4u64)
@@ -1566,7 +1599,7 @@ pub fn apply_block_entities_to_nbt(
         if updates[ui].removed { continue }
         let built = build_block_entity_nbt_tag(updates[ui])
         // Replaced entries were left in `existing`.
-        if updates[ui].over_stored && stored_block_entity(existing.view_of(), updates[ui]) is .Some(at) && existing[at] is .Compound { compound: was } && built is .Compound { compound: now } {
+        if updates[ui].over_stored && !kept_as_tags(updates[ui].id) && stored_block_entity(existing.view_of(), updates[ui]) is .Some(at) && existing[at] is .Compound { compound: was } && built is .Compound { compound: now } {
             merged.push(over_stored_block_entity(was, now, updates[ui].kept.view_of()))
         } else {
             merged.push(move built)

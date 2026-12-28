@@ -1,0 +1,44 @@
+namespace mc_proto
+
+test "powder snow freezes who stands in it, leather and a rule spare them, and out of it they thaw" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.spawn_guard = 0
+        slots[0].conn.game_mode = 0
+        slots[0].conn.x = 4.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 4.5
+        let _ = put_state(mut host, mc_world.BlockPos { x: 4, y: 199, z: 4 }, block_named("stone"), SET_NOW)
+        let _ = put_state(mut host, mc_world.BlockPos { x: 4, y: 200, z: 4 }, block_named("powder_snow"), SET_NOW)
+        let rule: u64 = for i in 0u64..host.rules.names.len() { if host.rules.names[i] == "freezeDamage" { break i } } else { 0u64 }
+        assert rules_spare(host.rules, DAMAGE_TYPE_FREEZE) == false
+        let full: f32 = slots[0].conn.health
+        for n in 1i64..=139i64 { slots[0].conn.lived = n; step_freezing(mut slots, mut host) }
+        assert slots[0].conn.frozen == 139 && slots[0].conn.health == full
+
+        // Stiff: slowed the whole way, and hurt every two seconds where the rules have it.
+        host.rules.values[rule] = "false"
+        for n in 140i64..=160i64 { slots[0].conn.lived = n; step_freezing(mut slots, mut host) }
+        assert slots[0].conn.frozen == FROZEN_STIFF && slots[0].conn.health == full
+        assert (slots[0].conn.frost + 0.05).abs() < 0.000001
+        host.rules.values[rule] = "true"
+        slots[0].conn.lived = 200i64
+        step_freezing(mut slots, mut host)
+        assert slots[0].conn.health == full - 1.0f32
+
+        // Leather boots keep it out.
+        slots[0].conn.armor[3] = stack_named("leather_boots", 1)
+        step_freezing(mut slots, mut host)
+        assert slots[0].conn.frozen == FROZEN_STIFF - 2
+
+        // Alight, they thaw at once and the snow is gone.
+        slots[0].conn.fire_ticks = 100
+        step_freezing(mut slots, mut host)
+        assert slots[0].conn.frozen == 0
+        assert get_block_or_air(host, mc_world.BlockPos { x: 4, y: 200, z: 4 }) == mc_world.AIR_STATE
+        host.release()
+    }
+}

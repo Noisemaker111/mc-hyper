@@ -165,9 +165,8 @@ fn company_tick(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mut goal
     }
 }
 
-/// What the minds left to be done among the players: young to be born, eggs laid and heads that went down or up.
+/// What the minds left to be done among the players: eggs laid and heads that went down or up.
 ///
-/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.breed
 /// @derived net/minecraft/world/entity/animal/Chicken.aiStep
 pub fn after_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..std.num.min(host.mobs.len(), host.mech.minds.len()) {
@@ -187,11 +186,19 @@ pub fn after_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             let _ = host.drops.spawn(mut host.dice, mut host.mobs.next_entity_id, parse_item_name_1211("egg") ?? 0, 1, x, y, z)
             broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
         }
-        let due: i32 = host.mech.minds[mi].due
-        if due == 0 { continue }
-        host.mech.minds[mi].due = 0
-        if host.mobs.mobs.view_of().in_love[mi] == 0u16 { continue }
-        let .Some(pi) = host.mobs.find_index_by_id(due) else { continue }
-        if host.mobs.mobs.view_of().in_love[pi] != 0u16 { breed(mut slots, mut host, mi, pi) }
     }
+}
+
+/// Brings the young of one whose courting goal has run its time. It is born as the mobs' tick begins, so that clients are
+/// told of it before it has moved, and then of how it falls.
+///
+/// @derived net/minecraft/world/entity/ai/goal/BreedGoal.breed
+fn birth_due(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    if mi >= host.mech.minds.len() || host.mech.minds[mi].due == 0 { return }
+    let due: i32 = host.mech.minds[mi].due
+    host.mech.minds[mi].due = 0
+    let mv = host.mobs.mobs.view_of()
+    if host.mech.minds[mi].id != mv.id[mi] || mv.in_love[mi] == 0u16 { return }
+    let .Some(pi) = host.mobs.find_index_by_id(due) else { return }
+    if host.mobs.mobs.view_of().in_love[pi] != 0u16 { breed(mut slots, mut host, mi, pi) }
 }

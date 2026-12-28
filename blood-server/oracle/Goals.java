@@ -27,6 +27,20 @@ public class Goals {
             return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
                 + "," + ((boolean) field(l, LookAtPlayerGoal.class, "onlyHorizontal") ? 1 : 0);
         }
+        // How near is too near, the two paces, and every kind of those it keeps away from.
+        if (g instanceof AvoidEntityGoal<?> avoid) {
+            var base = AvoidEntityGoal.class;
+            var whom = (Class<?>) field(avoid, base, "avoidClass");
+            @SuppressWarnings("unchecked") var kind = (java.util.function.Predicate<LivingEntity>) field(avoid, base, "avoidPredicate");
+            @SuppressWarnings("unchecked") var on = (java.util.function.Predicate<LivingEntity>) field(avoid, base, "predicateOnAvoidEntity");
+            var shunned = new StringJoiner("+");
+            if (whom.isAssignableFrom(net.minecraft.world.entity.player.Player.class)) shunned.add("player");
+            for (EntityType<?> other : BuiltInRegistries.ENTITY_TYPE) {
+                if (other == EntityType.PLAYER || !(other.create(Vanilla.level) instanceof LivingEntity it) || !whom.isInstance(it)) continue;
+                if (kind.test(it) && on.test(it)) shunned.add(BuiltInRegistries.ENTITY_TYPE.getKey(other).getPath());
+            }
+            return field(avoid, base, "maxDist") + "," + field(avoid, base, "walkSpeedModifier") + "," + field(avoid, base, "sprintSpeedModifier") + "," + shunned;
+        }
         // Speed, whether a sudden move scares it off, and everything that lures it.
         if (g instanceof TemptGoal tempt) {
             @SuppressWarnings("unchecked") var items = (java.util.function.Predicate<net.minecraft.world.item.ItemStack>) field(g, TemptGoal.class, "items");

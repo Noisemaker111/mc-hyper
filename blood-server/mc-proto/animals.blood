@@ -170,18 +170,10 @@ priv fn shear(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
 priv fn use_held_on(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, mut host: WorldHost) -> bool {
     let at: u64 = slots[si].conn.held_slot.to_u64()
     if at >= slots[si].conn.hotbar.len() { return false }
-    let coat: u8 = host.mobs.mobs.view_of().coat[mi]
-    let item: str = if slots[si].conn.hotbar[at].is_empty() { "" } else { item_name_1211(slots[si].conn.hotbar[at].item_id) }
-    // A dye colours a sheep through the dye itself, not the sheep.
-    if host.mobs.mobs.view_of().kind[mi] == mc_tick.MOB_KIND_SHEEP && dye_number(item) is .Some(dye) && coat & COAT_SHORN == 0u8 && coat != dye {
-        let mv = host.mobs.mobs.view_of_mut()
-        mv.coat[mi] = dye
-        play_named_on(mut slots, DIM_OVERWORLD, mv.id[mi], "item.dye.use", SOURCE_PLAYERS, mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, slots[si].conn.entity_id)
-        show_animal(mut slots, host, mi, 17u8, 0, dye)
-        spend_held(mut slots[si].conn, host.books)
-        return true
-    }
     let done: str = click_mob(mut slots, si, mi, offhand, mut host)
+    if done == CLICK_PASS && dye_number(held_name(slots[si].conn)).is_some() {
+        return item_on_living(mut slots, si, mi, offhand, mut host) == .Some(CLICK_CONSUME)
+    }
     if done == CLICK_PASS || done == CLICK_FAIL { return false }
     // `handleInteract` swings only for a result that says to; a use the server answers with `CONSUME` is
     // swung by the player's own game.
@@ -287,6 +279,7 @@ fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64) {
 /// @derived net/minecraft/world/entity/animal/Animal.aiStep
 pub fn step_animals(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
+        birth_due(mut slots, mut host, mi)
         let mv = host.mobs.mobs.view_of_mut()
         if mv.alive[mi] != mc_tick.MOB_LIVING || mv.age[mi] == 0 && mv.in_love[mi] == 0u16 { continue }
         if mv.age[mi] != 0 {

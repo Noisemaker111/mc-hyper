@@ -276,6 +276,17 @@ priv fn same_kind(a: u32, b: u32) -> bool {
     mc_world.state_block_idx(a) == mc_world.state_block_idx(b)
 }
 
+/// A block that lives by its ticks begins to with the block, and ends with it.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunk.setBlockState
+priv fn keep_block_entity(mut host: WorldHost, pos: mc_world.BlockPos, old: u32, new: u32) {
+    if same_kind(old, new) { return }
+    let was: Option<BlockEntityKind> = block_entity_kind_for_state(old)
+    let now: Option<BlockEntityKind> = block_entity_kind_for_state(new)
+    if was is .Some(kind) && was != now && mc_world.kept_as_tags(block_entity_kind_id_str(kind)) { let _ = host.block_entities.remove_at(pos) }
+    if now is .Some(kind) && mc_world.kept_as_tags(block_entity_kind_id_str(kind)) { let _ = host.block_entities.ensure_at(pos, kind) }
+}
+
 /// All that `put_state` does once the block is in the world.
 ///
 /// @derived net/minecraft/world/level/Level.setBlock
@@ -287,6 +298,7 @@ pub fn after_change(mut host: WorldHost, pos: mc_world.BlockPos, old: u32, new: 
     // Since 1.21.9 a jukebox that is taken away stops its song, one playing or not.
     if host.begun_in >= SILENCED_SINCE && !same_kind(old, new) && mc_world.block_entity_type_1211(old) is .Some(4u8) { note_level_event(mut host, 1011, pos, 0) }
     if !same_kind(get_block_or_air(host, pos), new) { return }
+    keep_block_entity(mut host, pos, old, new)
     on_placed(mut host, pos, new, old, moved)
     if get_block_or_air(host, pos) != new { return }
     if flags & SET_CLIENTS != 0u32 { host.updates.changed.push((host.tick_sched.dim, pos)) }

@@ -1,0 +1,77 @@
+/// What commands can read from the player currently in the world.
+namespace mc_proto
+
+/// @derived net/minecraft/commands/arguments/selector/EntitySelectorParser.getEntityDataToCompare
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+fn player_command_data(conn: ConnState, mut books: BookStore) -> anvil.NbtCompound {
+    let data = player_tags(conn, anvil.NbtCompound.with_capacity(48u64), mut books)
+    data.set("DataVersion", .Int { v: DROP_IN_DATA_VERSION })
+    data.set("Motion", double_list([conn.speed[0], conn.speed[1], conn.speed[2]]))
+    data.set("UUID", .IntArray { items: uuid_ints(conn.uuid.view_of()) })
+    let at = conn.held_slot.to_u64()
+    if at < conn.hotbar.len() && !conn.hotbar[at].is_empty() {
+        data.set("SelectedItem", stack_tag(conn.hotbar[at], books))
+    }
+    if conn.effects.is_empty() && data.find_index("active_effects") is .Some(i) { let _ = try data.entries.remove(i) }
+    // A freshly created player has no instantiated attributes. In particular
+    // carrying a tool is not itself an update of the player's attributes.
+    let rows: Vec<anvil.NbtTag> = []
+    let names = ATTRIBUTE_NAMES.split(" ")
+    for i in 0u64..PLAYER_ATTRIBUTES_1211.len() {
+        let id = PLAYER_ATTRIBUTES_1211[i]
+        if knows_attribute(conn, id) { rows.push(attribute_tag(names[id.to_u32().to_u64()], PLAYER_BASES_1211[i])) }
+    }
+    data.set("attributes", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move rows) })
+    entity_save_order(move data)
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/WardenSpawnTracker
+pub struct WardenWarnings {
+    elapsed: i32 = 0
+    level: i32 = 0
+    cooldown: i32 = 0
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/WardenSpawnTracker.CODEC
+fn WardenWarnings.read(player: anvil.NbtCompound) -> WardenWarnings {
+    let data = tag_compound(player, "warden_spawn_tracker")
+    WardenWarnings {
+        elapsed: mc_world.compound_int_or(data, "ticks_since_last_warning", 0),
+        level: mc_world.compound_int_or(data, "warning_level", 0),
+        cooldown: mc_world.compound_int_or(data, "cooldown_ticks", 0),
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/WardenSpawnTracker.CODEC
+fn WardenWarnings.saved(w: WardenWarnings) -> anvil.NbtTag {
+    let data = anvil.NbtCompound.with_capacity(3u64)
+    data.push("ticks_since_last_warning", .Int { v: w.elapsed })
+    data.push("warning_level", .Int { v: w.level })
+    data.push("cooldown_ticks", .Int { v: w.cooldown })
+    .Compound { compound: move data }
+}
+
+/// @derived net/minecraft/world/entity/monster/warden/WardenSpawnTracker.tick
+fn WardenWarnings.step(mut w: WardenWarnings) {
+    if w.elapsed >= 12000 {
+        w.elapsed = 0
+        w.level = std.num.max(0, w.level - 1)
+    } else { w.elapsed += 1 }
+    if w.cooldown > 0 { w.cooldown -= 1 }
+}
+
+test "player data reads the hand, motion and a saved warning across its decay tick" {
+    let slot = empty_session_slot()
+    let books = BookStore {}
+    slot.conn.speed[0] = 0.375
+    slot.conn.hotbar[0] = ItemStack { item_id: ITEM_DIRT, count: 3 }
+    slot.conn.warnings = WardenWarnings { elapsed: 11999, level: 2, cooldown: 1 }
+    slot.conn.warnings.step()
+    let data = player_command_data(slot.conn, mut books)
+    assert pd_int(tag_compound(data, "SelectedItem"), "count") == .Some(3i64)
+    assert data.get_view("Motion") is .Some(.List { list }) && list.items[0] is .Double { v } && v == 0.375
+    let saved = WardenWarnings.read(data)
+    assert saved.level == 2 && saved.cooldown == 0 && saved.elapsed == 12000
+    saved.step()
+    assert saved.level == 1 && saved.elapsed == 0
+}

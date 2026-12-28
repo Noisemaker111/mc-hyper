@@ -1,0 +1,616 @@
+/// Blocks that live by their ticks and are kept as the tags they are saved with: campfires cook, beacons and conduits give
+/// their powers, spawners call mobs up and beehives let their bees out again.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickBlockEntities
+namespace mc_proto
+
+/// What such a block is doing and never saves.
+@derive(Copy, Eq, Show)
+pub struct Busy {
+    /// How high a beacon's beam has been followed, and whether it has got through so far; whether the last one got through.
+    checked: i32 = -2147483647
+    clear: bool = false
+    beam: bool = false
+    /// Whether a conduit is at work, in how many blocks of frame, when it hums next and what it hunts.
+    active: bool = false
+    frame: i32 = 0
+    hums_after: i64 = 0i64
+    prey: i32 = 0
+}
+
+/// The powers a beacon may give.
+///
+/// @derived net/minecraft/world/level/block/entity/BeaconBlockEntity.VALID_EFFECTS
+priv const BEACON_POWERS: str = " speed haste resistance jump_boost strength regeneration "
+
+/// What a block of this kind saves before anybody has touched it.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveAdditional
+fn untouched_tags(kind: BlockEntityKind) -> anvil.NbtCompound {
+    let out = anvil.NbtCompound.new()
+    match kind {
+        .Campfire => {
+            out.push("Items", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) })
+            out.push("CookingTimes", anvil.NbtTag.IntArray { items: [0, 0, 0, 0] })
+            out.push("CookingTotalTimes", anvil.NbtTag.IntArray { items: [0, 0, 0, 0] })
+        },
+        .Beacon => out.push("Levels", anvil.NbtTag.Int { v: 0 }),
+        .Spawner => {
+            for (key, v) in SPAWNER_NUMBERS { out.push(key.clone(), anvil.NbtTag.Short { v }) }
+            out.push("SpawnPotentials", one_potential(anvil.NbtCompound.new()))
+        },
+        .Beehive => out.push("bees", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) }),
+        _ => {},
+    }
+    move out
+}
+
+/// @derived net/minecraft/world/level/BaseSpawner.save
+priv const SPAWNER_NUMBERS: [(str, i16); 7] = [
+    ("Delay", 20i16), ("MinSpawnDelay", 200i16), ("MaxSpawnDelay", 800i16), ("SpawnCount", 4i16),
+    ("MaxNearbyEntities", 6i16), ("RequiredPlayerRange", 16i16), ("SpawnRange", 4i16),
+]
+
+/// @derived net/minecraft/util/random/SimpleWeightedRandomList.single
+priv fn one_potential(data: anvil.NbtCompound) -> anvil.NbtTag {
+    let one = anvil.NbtCompound.with_capacity(2u64)
+    one.push("data", anvil.NbtTag.Compound { compound: data.clone() })
+    one.push("weight", anvil.NbtTag.Int { v: 1 })
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [anvil.NbtTag.Compound { compound: move one }]) }
+}
+
+/// What such a block makes of the tags it is given: what it has no use for goes, what is missing is as in a new one.
+///
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.loadAdditional
+fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore) -> anvil.NbtCompound {
+    let given = anvil.NbtCompound.with_capacity(saved.len())
+    for e in saved { given.set(e.name.clone(), e.tag.clone()) }
+    let out: anvil.NbtCompound = untouched_tags(kind)
+    if given.get_view("components") is .Some(tag) { out.set("components", tag.to_owned()) }
+    match kind {
+        .Campfire => {
+            if given.get_view("Items") is .Some(.List { list }) { out.set("Items", anvil.NbtTag.List { list: list.clone() }) }
+            for key in ["CookingTimes", "CookingTotalTimes"] {
+                let times: Vec<i32> = [0, 0, 0, 0]
+                if given.get_view(key) is .Some(.IntArray { items }) { for i in 0u64..std.num.min(items.len(), 4u64) { times[i] = items[i] } }
+                out.set(key.clone(), anvil.NbtTag.IntArray { items: move times })
+            }
+        },
+        .Beacon => {
+            for key in ["primary_effect", "secondary_effect"] {
+                let power: str = pd_str(given, key).replace("minecraft:", "")
+                if !power.is_empty() && BEACON_POWERS.contains(" $power ") { out.set(key.clone(), anvil.NbtTag.String { v: "minecraft:$power" }) }
+            }
+            for key in ["CustomName", "Lock"] { if !pd_str(given, key).is_empty() { out.set(key.clone(), anvil.NbtTag.String { v: pd_str(given, key) }) } }
+        },
+        .Conduit => if given.get_view("Target") is .Some(tag) { out.set("Target", tag.to_owned()) },
+        .Spawner => {
+            out.set("Delay", anvil.NbtTag.Short { v: (pd_int(given, "Delay") ?? 0i64).to_i16() })
+            // Three go by whether the first is there, two by the fourth.
+            for (by, keys) in [("MinSpawnDelay", "MinSpawnDelay MaxSpawnDelay SpawnCount"), ("MaxNearbyEntities", "MaxNearbyEntities RequiredPlayerRange"), ("SpawnRange", "SpawnRange")] {
+                if pd_int(given, by).is_none() { continue }
+                for key in keys.split(" ") { out.set(key.clone(), anvil.NbtTag.Short { v: (pd_int(given, key) ?? 0i64).to_i16() }) }
+            }
+            if given.get_view("SpawnData") is .Some(tag) { out.set("SpawnData", tag.to_owned()) }
+            if given.get_view("SpawnPotentials") is .Some(.List { list }) { out.set("SpawnPotentials", anvil.NbtTag.List { list: list.clone() }) }
+            else { out.set("SpawnPotentials", one_potential(tag_compound(given, "SpawnData"))) }
+        },
+        .Beehive => {
+            if given.get_view("bees") is .Some(.List { list }) { out.set("bees", anvil.NbtTag.List { list: list.clone() }) }
+            if given.get_view("flower_pos") is .Some(.IntArray { items }) && items.len() == 3u64 { out.set("flower_pos", anvil.NbtTag.IntArray { items: items.clone() }) }
+        },
+        _ => {},
+    }
+    move out
+}
+
+/// One tick of every such block of every world. It comes after clients were told what else the tick changed: a block just put
+/// down is told as it was put down, what these say is heard at once, and what they change is told with the next tick.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tick
+pub fn tick_kept_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    for dim in 0u8..3u8 {
+        host.swap_dim(dim)
+        step_kept_blocks(mut slots, mut host)
+        host.swap_dim(dim)
+    }
+    let changed: Vec<(u8, mc_world.BlockPos)> = std.mem.replace(mut host.updates.changed, [])
+    send_world_notes(mut slots, mut host)
+    host.updates.changed = move changed
+}
+
+/// The same in the world `host` is turned to, where its ground is loaded.
+///
+/// @derived net/minecraft/world/level/Level.tickBlockEntities
+pub fn step_kept_blocks(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    for i in 0u64..host.block_entities.entries.len() { step_kept_block(mut slots, mut host, i) }
+}
+
+/// The tick of the block entity in place `i`, if its kind is one of these.
+fn step_kept_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) needs { std.sys.Fs } {
+    if host.block_entities.entries[i].removed { return }
+    let kind: BlockEntityKind = host.block_entities.entries[i].kind
+    if !mc_world.kept_as_tags(block_entity_kind_id_str(kind)) { return }
+    let pos: mc_world.BlockPos = host.block_entities.entries[i].pos
+    if host.chunk_index.lookup(pos.chunk_pos()).is_none() { return }
+    let state: u32 = get_block_or_air(host, pos)
+    if block_entity_kind_for_state(state) != .Some(kind) { return }
+    let changed: bool = match kind {
+        .Campfire => campfire_ticks(mut host, i, pos, state),
+        .Beacon => beacon_ticks(mut slots, mut host, i, pos),
+        .Conduit => conduit_ticks(mut slots, mut host, i, pos),
+        .Spawner => spawner_ticks(mut slots, mut host, i, pos),
+        _ => beehive_ticks(mut host, i, pos, state),
+    }
+    if changed {
+        host.block_entities.entries[i].dirty_save = true
+        host.mark_chunk_dirty_save(pos.chunk_pos())
+    }
+}
+
+/// The four times under `key`.
+priv fn four_times(tags: anvil.NbtCompound, key: str) -> Vec<i32> {
+    if tags.get_view(key) is .Some(.IntArray { items }) && items.len() == 4u64 { return items.clone() }
+    [0, 0, 0, 0]
+}
+
+/// What lies on a lit campfire cooks and rolls off when it is done; on one that is out it cools twice as fast.
+///
+/// @derived net/minecraft/world/level/block/entity/CampfireBlockEntity.cookTick
+/// @derived net/minecraft/world/level/block/entity/CampfireBlockEntity.cooldownTick
+priv fn campfire_ticks(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool {
+    let tags: anvil.NbtCompound = host.block_entities.entries[i].named.clone()
+    let times: Vec<i32> = four_times(tags, "CookingTimes")
+    let whole: Vec<i32> = four_times(tags, "CookingTotalTimes")
+    let changed: bool = false
+    if !is_on(state, "lit") {
+        for n in 0u64..4u64 { if times[n] > 0 { times[n] = std.num.clamp(times[n] - 2, 0, whole[n]); changed = true } }
+        if changed { host.block_entities.entries[i].named.set("CookingTimes", anvil.NbtTag.IntArray { items: move times }) }
+        return changed
+    }
+    let .Some(.List { list }) = tags.get_view("Items") else { return false }
+    let left: Vec<anvil.NbtTag> = []
+    let done: Vec<ItemStack> = []
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        let n: u64 = (pd_int(c, "Slot") ?? 0i64).to_u64()
+        if n >= 4u64 { continue }
+        changed = true
+        times[n] += 1
+        if times[n] < whole[n] { left.push(t.clone()); continue }
+        let raw: ItemStack = read_slot(c, mut host.books)
+        done.push(if host.books.recipes.cooked(raw.item_id, COOK_CAMPFIRE) is .Some(r) { r.made } else { raw })
+    }
+    if !changed { return false }
+    host.block_entities.entries[i].named.set("CookingTimes", anvil.NbtTag.IntArray { items: move times })
+    if done.is_empty() { return true }
+    host.block_entities.entries[i].named.set("Items", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move left) })
+    let dim: u8 = host.tick_sched.dim
+    for st in done.view_of() { scatter_items(mut host, dim, pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64(), st) }
+    host.updates.changed.push((dim, pos))
+    true
+}
+
+/// Lays one of a stack that cooks over a campfire on the first free place of the one at `pos`. None when it does not cook there,
+/// false when no place is free.
+///
+/// @derived net/minecraft/world/level/block/entity/CampfireBlockEntity.placeFood
+fn lay_on_campfire(mut host: WorldHost, pos: mc_world.BlockPos, food: ItemStack) -> Option<bool> {
+    let .Some(recipe) = host.books.recipes.cooked(food.item_id, COOK_CAMPFIRE) else { return .None }
+    let i: u64 = host.block_entities.ensure_at(pos, .Campfire)
+    let tags: anvil.NbtCompound = host.block_entities.entries[i].named.clone()
+    let laid: Vec<anvil.NbtTag> = if tags.get_view("Items") is .Some(.List { list }) { list.items.clone() } else { [] }
+    let taken: [bool; 4] = [false; 4]
+    for t in laid.view_of() { if t is .Compound { compound: c } && pd_int(c, "Slot") is .Some(n) && n >= 0i64 && n < 4i64 { taken[n.to_u64()] = true } }
+    let free: u64 = for n in 0u64..4u64 { if !taken[n] { break n } } else { return .Some(false) }
+    let one = anvil.NbtCompound.with_capacity(4u64)
+    one.push("Slot", anvil.NbtTag.Byte { v: free.to_u8().to_i8() })
+    one.push("id", anvil.NbtTag.String { v: item_name_1211(food.item_id) })
+    one.push("count", anvil.NbtTag.Int { v: 1 })
+    push_item_data(mut one, food, host.books)
+    laid.push(anvil.NbtTag.Compound { compound: move one })
+    let times: Vec<i32> = four_times(tags, "CookingTimes")
+    let whole: Vec<i32> = four_times(tags, "CookingTotalTimes")
+    times[free] = 0
+    whole[free] = recipe.ticks
+    host.block_entities.entries[i].named.set("Items", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move laid) })
+    host.block_entities.entries[i].named.set("CookingTimes", anvil.NbtTag.IntArray { items: move times })
+    host.block_entities.entries[i].named.set("CookingTotalTimes", anvil.NbtTag.IntArray { items: move whole })
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    host.updates.changed.push((host.tick_sched.dim, pos))
+    .Some(true)
+}
+
+/// A beacon follows its beam ten blocks a tick, counts the steps under it every eighty and gives its powers to whoever is near.
+///
+/// @derived net/minecraft/world/level/block/entity/BeaconBlockEntity.tick
+priv fn beacon_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, pos: mc_world.BlockPos) -> bool {
+    let busy: Busy = host.block_entities.entries[i].busy
+    if busy.checked < pos.y {
+        busy.checked = pos.y - 1
+        busy.clear = false
+    }
+    let top: i32 = host.surface_y_at(pos.x, pos.z) + 1
+    for _ in 0i32..10i32 {
+        let y: i32 = busy.checked + 1
+        if y > top { break }
+        let state: u32 = get_block_or_air(host, mc_world.BlockPos { x: pos.x, y, z: pos.z })
+        let name: str = short_name(state)
+        if name == "beacon" || name.ends_with("stained_glass") || name.ends_with("stained_glass_pane") {
+            busy.clear = true
+        } else if !busy.clear || mc_world.state_opacity(state) >= 15u8 && name != "bedrock" {
+            busy.clear = false
+            busy.checked = top
+            break
+        }
+        busy.checked += 1
+    }
+    let was: i32 = (pd_int(host.block_entities.entries[i].named, "Levels") ?? 0i64).to_i32()
+    let levels: i32 = was
+    if host.world_age % 80i64 == 0i64 {
+        if busy.beam { levels = beacon_steps(host, pos) }
+        if levels > 0 && busy.beam {
+            let (first, second): (str, str) = (pd_str(host.block_entities.entries[i].named, "primary_effect"), pd_str(host.block_entities.entries[i].named, "secondary_effect"))
+            beacon_gives(mut slots, host, pos, levels, first, second)
+            block_sound(mut host, pos, sound_id("block.beacon.ambient"), 1.0f32, 1.0f32, 0)
+        }
+    }
+    if busy.checked >= top {
+        busy.checked = -2147483647
+        busy.beam = busy.clear
+        if was <= 0 && levels > 0 {
+            block_sound(mut host, pos, sound_id("block.beacon.activate"), 1.0f32, 1.0f32, 0)
+            for si in 0u64..slots.len() {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != host.tick_sched.dim { continue }
+                if !stands_within(slots[si].conn, pos.x.to_f64() - 10.0, pos.y.to_f64() - 9.0, pos.z.to_f64() - 10.0, pos.x.to_f64() + 10.0, pos.y.to_f64() + 5.0, pos.z.to_f64() + 10.0) { continue }
+                did(mut slots[si].conn, Feat { trigger: "construct_beacon", counts: [("level", levels.to_f64())] })
+            }
+        } else if was > 0 && levels <= 0 {
+            block_sound(mut host, pos, sound_id("block.beacon.deactivate"), 1.0f32, 1.0f32, 0)
+        }
+    }
+    host.block_entities.entries[i].busy = busy
+    if levels == was { return false }
+    host.block_entities.entries[i].named.set("Levels", anvil.NbtTag.Int { v: levels })
+    true
+}
+
+/// How many whole steps of metal or gem lie under a beacon, four at most.
+///
+/// @derived net/minecraft/world/level/block/entity/BeaconBlockEntity.updateBase
+priv fn beacon_steps(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    for down in 1i32..=4i32 {
+        for x in -down..=down { for z in -down..=down {
+            match short_name(get_block_or_air(host, off(pos, x, -down, z))) {
+                "iron_block" | "gold_block" | "diamond_block" | "emerald_block" | "netherite_block" => {},
+                _ => return down - 1,
+            }
+        } }
+    }
+    4
+}
+
+/// @derived net/minecraft/world/level/block/entity/BeaconBlockEntity.applyEffects
+priv fn beacon_gives(mut slots: Vec<SessionSlot>, host: WorldHost, pos: mc_world.BlockPos, levels: i32, first: str, second: str) {
+    let .Some(power) = effect_by_name(first) else { return }
+    let reach: f64 = (levels * 10 + 10).to_f64()
+    let ticks: i32 = (9 + levels * 2) * 20
+    let twice: bool = levels >= 4 && first == second
+    let near: Vec<u64> = players_over(slots, host, pos, reach)
+    for si in near.view_of() { apply_effect(mut slots, si, ActiveEffect { id: power, amplifier: if twice { 1 } else { 0 }, ticks, ambient: true }) }
+    if levels < 4 || twice { return }
+    let .Some(other) = effect_by_name(second) else { return }
+    for si in near.view_of() { apply_effect(mut slots, si, ActiveEffect { id: other, amplifier: 0, ticks, ambient: true }) }
+}
+
+/// Whoever is within `reach` of a block to every side, or anywhere above.
+priv fn players_over(slots: Vec<SessionSlot>, host: WorldHost, pos: mc_world.BlockPos, reach: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (x, y, z): (f64, f64, f64) = (pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+    let tall: f64 = if host.tick_sched.dim == DIM_OVERWORLD { 384.0 } else { 256.0 }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != host.tick_sched.dim || slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
+        if stands_within(slots[si].conn, x - reach, y - reach, z - reach, x + 1.0 + reach, y + 1.0 + reach + tall, z + 1.0 + reach) { out.push(si) }
+    }
+    out
+}
+
+/// Whether a player's body reaches into a box.
+///
+/// @derived net/minecraft/world/phys/AABB.intersects
+priv fn stands_within(conn: ConnState, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
+    let b: Box = player_box(conn)
+    b.lo[0u64] < x1 && b.hi[0u64] > x0 && b.lo[1u64] < y1 && b.hi[1u64] > y0 && b.lo[2u64] < z1 && b.hi[2u64] > z0
+}
+
+/// A conduit looks at its water and its frame every other second, lets swimmers near it breathe, and with a whole frame strikes
+/// one enemy in the water.
+///
+/// @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.serverTick
+priv fn conduit_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, pos: mc_world.BlockPos) -> bool {
+    let busy: Busy = host.block_entities.entries[i].busy
+    let changed: bool = false
+    let now: i64 = host.world_age
+    if now % 40i64 == 0i64 {
+        busy.frame = conduit_frame(host, pos)
+        let active: bool = busy.frame >= 16
+        if active != busy.active { block_sound(mut host, pos, sound_id(if active { "block.conduit.activate" } else { "block.conduit.deactivate" }), 1.0f32, 1.0f32, 0) }
+        busy.active = active
+        if active {
+            let reach: f64 = (busy.frame / 7 * 16).to_f64()
+            for si in players_over(slots, host, pos, reach).view_of() {
+                let (dx, dy, dz): (f64, f64, f64) = ((floor_f64_i32(slots[si].conn.x) - pos.x).to_f64(), (floor_f64_i32(slots[si].conn.y) - pos.y).to_f64(), (floor_f64_i32(slots[si].conn.z) - pos.z).to_f64())
+                if dx * dx + dy * dy + dz * dz >= reach * reach { continue }
+                let (_, water, _) = touching(host, slots[si].conn)
+                let head = mc_world.BlockPos { x: floor_f64_i32(slots[si].conn.x), y: floor_f64_i32(slots[si].conn.y + 1.8), z: floor_f64_i32(slots[si].conn.z) }
+                if water || rained_on(host, mc_world.BlockPos { x: head.x, y: floor_f64_i32(slots[si].conn.y), z: head.z }) || rained_on(host, head) {
+                    apply_effect(mut slots, si, ActiveEffect { id: EFFECT_CONDUIT_POWER, amplifier: 0, ticks: 260, ambient: true })
+                }
+            }
+            if host.tick_sched.dim == DIM_OVERWORLD {
+                let was: i32 = busy.prey
+                busy.prey = conduit_hunts(mut slots, mut host, pos, busy.frame, was)
+                if busy.prey != was {
+                    changed = true
+                    if busy.prey != 0 { host.block_entities.entries[i].named.set("Target", anvil.NbtTag.IntArray { items: mob_uuid_words(host, busy.prey) }) }
+                    else if host.block_entities.entries[i].named.find_index("Target") is .Some(at) { let _ = try host.block_entities.entries[i].named.entries.remove(at) }
+                    host.updates.changed.push((host.tick_sched.dim, pos))
+                }
+            }
+        }
+    }
+    if busy.active {
+        if now % 80i64 == 0i64 { block_sound(mut host, pos, sound_id("block.conduit.ambient"), 1.0f32, 1.0f32, 0) }
+        if now > busy.hums_after {
+            busy.hums_after = now + 60i64 + java_next_int(mut host.dice, 40).to_i64()
+            block_sound(mut host, pos, sound_id("block.conduit.ambient.short"), 1.0f32, 1.0f32, 0)
+        }
+    }
+    host.block_entities.entries[i].busy = busy
+    changed
+}
+
+/// How many blocks of its frame stand; none unless water is all round it.
+///
+/// @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.updateShape
+priv fn conduit_frame(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
+    for x in -1i32..=1i32 { for y in -1i32..=1i32 { for z in -1i32..=1i32 {
+        if fluid_of(get_block_or_air(host, off(pos, x, y, z))).kind != FLUID_WATER { return 0 }
+    } } }
+    let found: i32 = 0
+    for x in -2i32..=2i32 { for y in -2i32..=2i32 { for z in -2i32..=2i32 {
+        let (a, b, c): (i32, i32, i32) = (abs_i32(x), abs_i32(y), abs_i32(z))
+        if a <= 1 && b <= 1 && c <= 1 || !(x == 0 && (b == 2 || c == 2) || y == 0 && (a == 2 || c == 2) || z == 0 && (a == 2 || b == 2)) { continue }
+        match short_name(get_block_or_air(host, off(pos, x, y, z))) {
+            "prismarine" | "prismarine_bricks" | "sea_lantern" | "dark_prismarine" => { found += 1 },
+            _ => {},
+        }
+    } } }
+    found
+}
+
+/// Whom a conduit strikes now, having struck; 0 for nobody.
+///
+/// @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.updateDestroyTarget
+priv fn conduit_hunts(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, frame: i32, was: i32) -> i32 {
+    if frame < 42 { return 0 }
+    let prey: i32 = was
+    if prey == 0 {
+        let found: Vec<i32> = []
+        let mv = host.mobs.mobs.view_of()
+        let (x, y, z): (f64, f64, f64) = (pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+        for mi in 0u64..host.mobs.len() {
+            if mv.alive[mi] != mc_tick.MOB_LIVING || !mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), "h") { continue }
+            if mv.x[mi] < x - 8.3 || mv.x[mi] > x + 9.3 || mv.y[mi] < y - 9.9 || mv.y[mi] > y + 9.0 || mv.z[mi] < z - 8.3 || mv.z[mi] > z + 9.3 || !mob_is_wet(host, mi) { continue }
+            found.push(mv.id[mi])
+        }
+        if found.is_empty() { return 0 }
+        prey = found[java_next_int(mut host.dice, found.len().to_i64().to_i32()).to_i64().to_u64()]
+    }
+    let .Some(mi) = host.mobs.find_index_by_id(prey) else { return 0 }
+    let mv = host.mobs.mobs.view_of()
+    let (mx, my, mz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let (dx, dy, dz): (i32, i32, i32) = (floor_f64_i32(mx) - pos.x, floor_f64_i32(my) - pos.y, floor_f64_i32(mz) - pos.z)
+    if was != 0 && (mv.alive[mi] != mc_tick.MOB_LIVING || dx * dx + dy * dy + dz * dz >= 64) { return 0 }
+    play_named(mut slots, DIM_OVERWORLD, "block.conduit.attack.target", SOURCE_BLOCKS, mx, my, mz, 1.0f32, 1.0f32, 0)
+    hurt_mob(mut slots, mut host, mi, prey, 4.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
+    prey
+}
+
+/// A number a spawner is set to.
+priv fn spawner_number(tags: anvil.NbtCompound, key: str) -> i32 { (pd_int(tags, key) ?? 0i64).to_i32() }
+
+/// With somebody near, a spawner counts down and then calls up its mob, so many times over, wherever there is room and it may be.
+/// Mobs live only in the overworld here, and so do the spawners that work.
+///
+/// @derived net/minecraft/world/level/BaseSpawner.serverTick
+priv fn spawner_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64, pos: mc_world.BlockPos) -> bool needs { std.sys.Fs } {
+    if host.tick_sched.dim != DIM_OVERWORLD { return false }
+    let tags: anvil.NbtCompound = host.block_entities.entries[i].named.clone()
+    let far: f64 = spawner_number(tags, "RequiredPlayerRange").to_f64()
+    let near: bool = for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD || slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
+        let (dx, dy, dz): (f64, f64, f64) = (slots[si].conn.x - pos.x.to_f64() - 0.5, slots[si].conn.y - pos.y.to_f64() - 0.5, slots[si].conn.z - pos.z.to_f64() - 0.5)
+        if far < 0.0 || dx * dx + dy * dy + dz * dz < far * far { break true }
+    } else { false }
+    if !near { return false }
+    if spawner_number(tags, "Delay") == -1 { spawner_rests(mut host, i, pos) }
+    let left: i32 = spawner_number(host.block_entities.entries[i].named, "Delay")
+    if left > 0 {
+        host.block_entities.entries[i].named.set("Delay", anvil.NbtTag.Short { v: (left - 1).to_i16() })
+        return true
+    }
+    if !host.block_entities.entries[i].named.contains("SpawnData") {
+        let next: anvil.NbtCompound = potential_drawn(mut host, tags) ?? anvil.NbtCompound.new()
+        host.block_entities.entries[i].named.set("SpawnData", anvil.NbtTag.Compound { compound: move next })
+        host.updates.changed.push((host.tick_sched.dim, pos))
+    }
+    let data: anvil.NbtCompound = tag_compound(host.block_entities.entries[i].named, "SpawnData")
+    let mob: anvil.NbtCompound = tag_compound(data, "entity")
+    let name: str = pd_str(mob, "id").replace("minecraft:", "")
+    let reach: f64 = spawner_number(tags, "SpawnRange").to_f64()
+    let called: bool = false
+    for _ in 0i32..spawner_number(tags, "SpawnCount") {
+        let .Some(kind) = mc_tick.parse_mob_kind(name) else { spawner_rests(mut host, i, pos); return true }
+        let set: Vec<f64> = []
+        if mob.get_view("Pos") is .Some(.List { list }) { for t in list.items.view_of() { if t is .Double { v } { set.push(v) } } }
+        let x: f64 = if set.len() >= 1u64 { set[0] } else { let a = next_double(mut host.dice); pos.x.to_f64() + (a - next_double(mut host.dice)) * reach + 0.5 }
+        let y: f64 = if set.len() >= 2u64 { set[1] } else { (pos.y + java_next_int(mut host.dice, 3) - 1).to_f64() }
+        let z: f64 = if set.len() >= 3u64 { set[2] } else { let a = next_double(mut host.dice); pos.z.to_f64() + (a - next_double(mut host.dice)) * reach + 0.5 }
+        let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
+        if !solids_in(host, DIM_OVERWORLD, shrunk(body)).is_empty() { continue }
+        let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+        let own: anvil.NbtCompound = tag_compound(data, "custom_spawn_rules")
+        if !own.is_empty() {
+            let (block, sky) = lit_at(mut host, at)
+            if host.rules.difficulty == 0u8 && mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "h") { continue }
+            if !light_within(own, "block_light_limit", block) || !light_within(own, "sky_light_limit", sky) { continue }
+        } else if !spawner_may_call(mut host, kind, at) { continue }
+        let crowd: i32 = 0
+        let mv = host.mobs.mobs.view_of()
+        let half: f64 = mob_width(kind) / 2.0
+        for mi in 0u64..host.mobs.len() {
+            if mv.alive[mi] == mc_tick.MOB_GONE || mv.kind[mi] != kind { continue }
+            if mv.x[mi] + half > pos.x.to_f64() - reach && mv.x[mi] - half < pos.x.to_f64() + 1.0 + reach && mv.y[mi] + mob_height(kind) > pos.y.to_f64() - reach && mv.y[mi] < pos.y.to_f64() + 1.0 + reach && mv.z[mi] + half > pos.z.to_f64() - reach && mv.z[mi] - half < pos.z.to_f64() + 1.0 + reach { crowd += 1 }
+        }
+        if crowd >= spawner_number(tags, "MaxNearbyEntities") { spawner_rests(mut host, i, pos); return true }
+        let yaw: f32 = next_float(mut host.dice) * 360.0f32
+        if is_wet_box(host, body) && !mc_world.kind_is(mc_tick.mob_kind_entity_type(kind), mc_world.KIND_FIREPROOF) && !lives_in_water(kind) { continue }
+        let none: Option<Litter> = .None
+        let eid: i32 = 0
+        if mob.len() == 1u64 {
+            eid = visitor(mut host, name, x, y, z, .Spawner, mut none)
+        } else {
+            eid = host.put_mob(kind, x, y, z, 0)
+            dress_summoned(mut host, eid, name, tag_words(anvil.NbtTag.Compound { compound: mob.clone() }))
+        }
+        if host.mobs.find_index_by_id(eid) is .Some(mi) { let now = host.mobs.mobs.view_of_mut(); now.yaw[mi] = yaw }
+        note_level_event(mut host, 2004, pos, 0)
+        host.entities_dirty = true
+        called = true
+    }
+    if called { spawner_rests(mut host, i, pos) }
+    true
+}
+
+/// How long it is until the next, and what that will be.
+///
+/// @derived net/minecraft/world/level/BaseSpawner.delay
+priv fn spawner_rests(mut host: WorldHost, i: u64, pos: mc_world.BlockPos) {
+    let tags: anvil.NbtCompound = host.block_entities.entries[i].named.clone()
+    let (least, most): (i32, i32) = (spawner_number(tags, "MinSpawnDelay"), spawner_number(tags, "MaxSpawnDelay"))
+    let wait: i32 = if most <= least { least } else { least + java_next_int(mut host.dice, most - least) }
+    host.block_entities.entries[i].named.set("Delay", anvil.NbtTag.Short { v: wait.to_i16() })
+    if potential_drawn(mut host, tags) is .Some(next) {
+        host.block_entities.entries[i].named.set("SpawnData", anvil.NbtTag.Compound { compound: move next })
+        host.updates.changed.push((host.tick_sched.dim, pos))
+    }
+    host.updates.events.push(BlockEvent { dim: host.tick_sched.dim, pos, block: mc_world.state_block_idx(get_block_or_air(host, pos)), first: 1, second: 0 })
+}
+
+/// One of the mobs a spawner may call up next, by their weights.
+///
+/// @derived net/minecraft/util/random/SimpleWeightedRandomList.getRandomValue
+priv fn potential_drawn(mut host: WorldHost, tags: anvil.NbtCompound) -> Option<anvil.NbtCompound> {
+    let .Some(.List { list }) = tags.get_view("SpawnPotentials") else { return .None }
+    let total: i32 = 0
+    for t in list.items.view_of() { if t is .Compound { compound: c } { total += (pd_int(c, "weight") ?? 1i64).to_i32() } }
+    if total <= 0 { return .None }
+    let at: i32 = java_next_int(mut host.dice, total)
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        at -= (pd_int(c, "weight") ?? 1i64).to_i32()
+        if at < 0 { return .Some(tag_compound(c, "data")) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/util/InclusiveRange.isValueInRange
+priv fn light_within(rules: anvil.NbtCompound, key: str, light: i32) -> bool {
+    if pd_int(rules, key) is .Some(only) { return light.to_i64() == only }
+    let range: anvil.NbtCompound = tag_compound(rules, key)
+    if range.is_empty() { return light >= 0 && light <= 15 }
+    light.to_i64() >= (pd_int(range, "min_inclusive") ?? 0i64) && light.to_i64() <= (pd_int(range, "max_inclusive") ?? 15i64)
+}
+
+/// Whether a spawner may put this kind there: monsters want it dark and the game not peaceful, animals want grass and light.
+///
+/// @derived net/minecraft/world/entity/SpawnPlacements.checkSpawnRules
+/// @derived net/minecraft/world/entity/monster/Monster.checkMonsterSpawnRules
+/// @derived net/minecraft/world/entity/animal/Animal.checkAnimalSpawnRules
+priv fn spawner_may_call(mut host: WorldHost, kind: u8, at: mc_world.BlockPos) -> bool needs { std.sys.Fs } {
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    if mc_world.entity_is(id, "h") {
+        if host.rules.difficulty == 0u8 { return false }
+        let name: str = mc_tick.mob_kind_name(kind)
+        // These do not mind the light.
+        if name == "blaze" || name == "breeze" || name == "vindicator" || name == "evoker" || name == "wither" || name == "magma_cube" || name == "zombified_piglin" { return true }
+        return dark_enough(mut host, at)
+    }
+    if !mc_world.kind_is(id, mc_world.KIND_ANIMAL) { return true }
+    let (block, sky) = lit_at(mut host, at)
+    get_block_or_air(host, step(at, DOWN)) != mc_world.AIR_STATE && short_name(get_block_or_air(host, step(at, DOWN))) == "grass_block" && std.num.max(block, sky) > 8
+}
+
+/// What a bee leaves behind on its way into a hive.
+///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.IGNORED_BEE_TAGS
+priv const NOT_THE_BEES: str = "Air ArmorDropChances ArmorItems Brain CanPickUpLoot DeathTime FallDistance FallFlying Fire HandDropChances HandItems HurtByTimestamp HurtTime LeftHanded Motion NoGravity OnGround PortalCooldown Pos Rotation SleepingX SleepingY SleepingZ CannotEnterHiveTicks TicksSincePollination CropsGrownSincePollination hive_pos Passengers leash UUID"
+
+/// Each bee in a hive waits its time and leaves by the front, by day and in the dry; one that brought nectar leaves honey.
+///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.serverTick
+priv fn beehive_ticks(mut host: WorldHost, i: u64, pos: mc_world.BlockPos, state: u32) -> bool {
+    let tags: anvil.NbtCompound = host.block_entities.entries[i].named.clone()
+    let .Some(.List { list }) = tags.get_view("bees") else { return false }
+    if list.items.is_empty() { return false }
+    let still: Vec<anvil.NbtTag> = []
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        let waited: i64 = pd_int(c, "ticks_in_hive") ?? 0i64
+        let bee: anvil.NbtCompound = tag_compound(c, "entity_data")
+        if waited > (pd_int(c, "min_ticks_in_hive") ?? 0i64) && bee_leaves(mut host, pos, state, bee, waited + 1i64, tags) { continue }
+        let more = c.clone()
+        more.set("ticks_in_hive", anvil.NbtTag.Int { v: (waited + 1i64).to_i32() })
+        still.push(anvil.NbtTag.Compound { compound: move more })
+    }
+    let any: bool = !still.is_empty()
+    host.block_entities.entries[i].named.set("bees", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move still) })
+    if any && next_double(mut host.dice) < 0.005 { block_sound(mut host, pos, sound_id("block.beehive.work"), 1.0f32, 1.0f32, 0) }
+    true
+}
+
+/// Whether the bee got out.
+///
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity.releaseOccupant
+priv fn bee_leaves(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, saved: anvil.NbtCompound, waited: i64, hive: anvil.NbtCompound) -> bool {
+    if host.tick_sched.dim != DIM_OVERWORLD || sky_dimmed(host) >= 4 || host.rains() { return false }
+    let (fx, fz): (i32, i32) = facing_dx_dz(shape_prop(state, "facing"))
+    if !walk_boxes(get_block_or_air(host, off(pos, fx, 0, fz))).is_empty() { return false }
+    if pd_str(saved, "id").replace("minecraft:", "") != "bee" { return false }
+    let bee = anvil.NbtCompound.with_capacity(saved.len() + 4u64)
+    for e in saved.entries.view_of() { if !NOT_THE_BEES.split(" ").contains(e.name) { bee.set(e.name.clone(), e.tag.clone()) } }
+    bee.set("NoGravity", anvil.NbtTag.Byte { v: 1i8 })
+    bee.set("hive_pos", anvil.NbtTag.IntArray { items: [pos.x, pos.y, pos.z] })
+    let age: i64 = pd_int(bee, "Age") ?? 0i64
+    if age != 0i64 { bee.set("Age", anvil.NbtTag.Int { v: (if age < 0i64 { std.num.min(0i64, age + waited) } else { std.num.max(0i64, age - waited) }).to_i32() }) }
+    if pd_int(bee, "InLove") is .Some(love) { bee.set("InLove", anvil.NbtTag.Int { v: std.num.max(0i64, love - waited).to_i32() }) }
+    if hive.get_view("flower_pos") is .Some(flower) && !bee.contains("flower_pos") && next_float(mut host.dice) < 0.9f32 { bee.set("flower_pos", flower.to_owned()) }
+    if tag_is_on(bee, "HasNectar") {
+        bee.set("HasNectar", anvil.NbtTag.Byte { v: 0i8 })
+        let honey: i32 = number_prop(state, "honey_level")
+        if honey < 5 {
+            let more: i32 = if java_next_int(mut host.dice, 100) == 0 { 2 } else { 1 }
+            if honey + more > 5 { more -= 1 }
+            let _ = put_state(mut host, pos, shape_with(state, "honey_level", "${honey + more}"), SET_NOW)
+        }
+    }
+    let .Some(kind) = mc_tick.parse_mob_kind("bee") else { return false }
+    let out: f64 = 0.55 + mob_width(kind) / 2.0
+    let eid: i32 = host.put_mob(kind, pos.x.to_f64() + 0.5 + out * fx.to_f64(), pos.y.to_f64() + 0.5 - mob_height(kind) / 2.0, pos.z.to_f64() + 0.5 + out * fz.to_f64(), 0)
+    dress_summoned(mut host, eid, "bee", tag_words(anvil.NbtTag.Compound { compound: move bee }))
+    block_sound(mut host, pos, sound_id("block.beehive.exit"), 1.0f32, 1.0f32, 0)
+    host.entities_dirty = true
+    true
+}
