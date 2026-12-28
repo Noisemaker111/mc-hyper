@@ -298,52 +298,71 @@ async function playWide(round: string, binary: string, shown: number, engines: R
 }
 
 /** One round on one throw of the dice; `wanted` says, when its turn comes, whether anybody still asks. */
-type Play = { round: string; luck: number; wanted?: () => boolean };
+type Play = { round: string; luck: number; shown: number; wanted?: () => boolean };
 /** Plays rounds into one server. */
 async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0, times: Record<string, Times> = {}): Promise<Result[]> {
   const out = new Map<string, Result[]>();
-  await playEach(binary, stock, from, rounds.map((round) => ({ round, luck })), shown, ({ round }, got) => out.set(round, got), engines, times);
+  await playEach(binary, stock, from, rounds.map((round) => ({ round, luck, shown })), ({ round }, got) => { out.set(round, got); }, engines, times);
   return rounds.flatMap((r) => out.get(r)!);
 }
-/** All of a machine's cores at it but for two while a round is played in real time. */
-async function playEach(binary: string, stock: string, from: string, plays: Play[], shown: number, done: (play: Play, got: Result[]) => void, engines: Record<string, Engines> = {}, times: Record<string, Times> = {}) {
+/** All of a machine's cores at it but for two while a round is played in real time. What `done` answers is played too, ahead of what waits. */
+async function playEach(binary: string, stock: string, from: string, plays: Play[], done: (play: Play, got: Result[]) => Play[] | void, engines: Record<string, Engines> = {}, times: Record<string, Times> = {}) {
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
   const queue = [...plays].sort((a, b) => a.luck - b.luck || size(b.round) - size(a.round));
-  const live = new Set(plays.filter((p) => ROUNDS[p.round]?.socket)), workers = Math.min(availableParallelism(), 12, plays.length);
-  let quiet = () => {};
-  const played = new Promise<void>((done) => { quiet = done; });
+  const isLive = (p: Play) => !!ROUNDS[p.round]?.socket, live = new Set(plays.filter(isLive)), workers = Math.min(availableParallelism(), 12), idle = new Set<() => void>();
+  let playing = 0, quiet = () => {};
+  const played = new Promise<void>((over) => { quiet = over; });
   if (!live.size) quiet();
+  // A core with nothing to do waits for as long as another is playing: what that one misses may be played again.
+  const wake = () => { for (const go of [...idle]) { idle.delete(go); go(); } };
   await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((end, fail) => {
     const worker = new Worker(new URL(import.meta.url));
     let at: Play | undefined;
     const over = (p: Play) => { if (live.delete(p) && !live.size) quiet(); };
     const next = () => {
       while ((at = queue.shift()) && at.wanted?.() === false) over(at);
-      if (at) worker.postMessage([at.round, binary, stock, from, shown, at.luck]); else worker.terminate().then(() => end());
+      if (at) { playing++; worker.postMessage([at.round, binary, stock, from, at.shown, at.luck]); } else if (playing) idle.add(next); else { worker.terminate().then(() => end()); wake(); }
     };
     worker.on("error", fail);
-    worker.on("message", ([got, spent, took]: [Result[], Record<string, Engines>, Record<string, Times>]) => { done(at!, got); Object.assign(engines, spent); Object.assign(times, took); over(at!); next(); });
+    worker.on("message", ([got, spent, took]: [Result[], Record<string, Engines>, Record<string, Times>]) => {
+      const more = done(at!, got) ?? [];
+      for (const p of more) if (isLive(p)) live.add(p);
+      queue.unshift(...more);
+      Object.assign(engines, spent);
+      Object.assign(times, took);
+      playing--;
+      over(at!);
+      wake();
+      next();
+    });
     if (i > 1 && i >= workers - 2) played.then(next); else next();
   })));
 }
 
 /** How many throws a missed feature gets, the first counted, and on how many of them it has to match. */
 const THROWS = 6, ENOUGH = 3;
-async function onOtherDice(first: Result[], again: (plays: Play[], done: (play: Play, got: Result[]) => void) => Promise<unknown>): Promise<Result[]> {
-  const hits = new Map(first.filter((r) => !r.matched).map((r) => [r.feature, 0])), thrown = new Map<string, number>();
-  if (!hits.size) return first;
-  // What has reached it, or cannot any more, needs no other throw.
-  const open = (round: string) => [...hits].some(([f, n]) => family(f) === round && n < ENOUGH && n + THROWS - 1 - (thrown.get(round) ?? 0) >= ENOUGH);
-  const rounds = [...new Set([...hits.keys()].map(family))], plays = rounds.flatMap((round) => Array.from({ length: THROWS - 1 }, (_, n): Play => ({ round, luck: n + 1, wanted: () => open(round) })));
-  // All of a feature's throws count or the score is none: were they cut short by the clock, a slow machine would find less right than a fast one.
-  await phase(`throwing the dice again for ${hits.size} missed features`, () => again(plays, ({ round }, got) => {
-    thrown.set(round, (thrown.get(round) ?? 0) + 1);
-    for (const r of got) if (r.matched && hits.has(r.feature)) hits.set(r.feature, hits.get(r.feature)! + 1);
-  }));
-  const by = [...hits].filter(([, n]) => n >= ENOUGH).map(([f]) => f);
-  if (by.length) console.error(`matched on other throws, not on the first: ${by.join(" ")}`);
-  return first.map((r) => ((hits.get(r.feature) ?? 0) >= ENOUGH ? { ...r, matched: true, wrong: [] } : r));
+/** What misses on the first throw of the dice, and how it does on the others. */
+class OtherDice {
+  hits = new Map<string, number>();
+  thrown = new Map<string, number>();
+  /** The throws a round's misses ask for. What has reached it, or cannot any more, needs no other throw. */
+  ask(round: string, got: Result[]): Play[] {
+    const missed = got.filter((r) => !r.matched).map((r) => r.feature);
+    for (const f of missed) this.hits.set(f, 0);
+    const open = () => missed.some((f) => this.hits.get(f)! < ENOUGH && this.hits.get(f)! + THROWS - 1 - (this.thrown.get(round) ?? 0) >= ENOUGH);
+    return missed.length ? Array.from({ length: THROWS - 1 }, (_, n): Play => ({ round, luck: n + 1, shown: 0, wanted: open })) : [];
+  }
+  count(round: string, got: Result[]) {
+    this.thrown.set(round, (this.thrown.get(round) ?? 0) + 1);
+    for (const r of got) if (r.matched && this.hits.has(r.feature)) this.hits.set(r.feature, this.hits.get(r.feature)! + 1);
+  }
+  /** All of a feature's throws count or the score is none: were they cut short by the clock, a slow machine would find less right than a fast one. */
+  settle(first: Result[]): Result[] {
+    const by = [...this.hits].filter(([, n]) => n >= ENOUGH).map(([f]) => f);
+    if (by.length) console.error(`matched on other throws, not on the first: ${by.join(" ")}`);
+    return first.map((r) => ((this.hits.get(r.feature) ?? 0) >= ENOUGH ? { ...r, matched: true, wrong: [] } : r));
+  }
 }
 
 /** Another commit's files in `to`, or null if it is from before the driver could play recordings. */
@@ -389,16 +408,20 @@ async function main() {
     phase("building this commit's server", () => (named.length && !against ? buildHere() : build(ROOT, own, CANDIDATES))),
     differs && phase("building trunk's server", () => build(theirs, own, TRUNK)), phase("fetching Mojang's server", stockFolder)]);
   const from = worlds(own);
-  let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines, 0, times));
-  // Late among all the others may be this machine; late by itself is the server, and counts.
-  const late = [...new Set(all.filter((r) => r.wrong.some((w) => w.startsWith(LATE))).map((r) => family(r.feature)))];
-  if (!doorTwo && late.length) {
-    const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], named.length ? 1000 : 6, engines, 0, times)); return out; });
-    all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
-  }
   // One throw of the dice is one of many things the game may do, and stock's takes show only some of the others: what misses is thrown again,
-  // and counts if it matches on at least half of the throws. What the server does wrong it does wrong on all. Door two's servers take minutes to start again.
-  if (!doorTwo) all = await onOtherDice(all, (plays, done) => playEach(server.binary, stock, from, plays, 0, done));
+  // as soon as it has missed, and counts if it matches on at least half of the throws. What the server does wrong it does wrong on all.
+  // Door two's servers take minutes to start again.
+  const full = named.length ? 1000 : 6, dice = new OtherDice(), first = new Map<string, Result[]>(), isLate = (got: Result[]) => got.some((r) => r.wrong.some((w) => w.startsWith(LATE)));
+  const played = (alone: boolean) => ({ round, luck }: Play, got: Result[]): Play[] | void => {
+    if (luck) return dice.count(round, got);
+    first.set(round, got);
+    if (!doorTwo && (alone || !isLate(got))) return dice.ask(round, got);
+  };
+  await phase("playing the recordings, and again on other dice what missed", () => playEach(server.binary, stock, from, rounds.map((round) => ({ round, luck: 0, shown: full })), played(false), engines, times));
+  // Late among all the others may be this machine; late by itself is the server, and counts.
+  const late = rounds.filter((r) => isLate(first.get(r)!));
+  if (!doorTwo && late.length) await phase(`playing ${late.join(" ")} again, alone`, async () => { for (const round of late) await playEach(server.binary, stock, from, [{ round, luck: 0, shown: full }], played(true), engines, times); });
+  const all = dice.settle(rounds.flatMap((r) => first.get(r)!));
   const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
   // A server that plays nothing here has no score here: it is this machine, or it does not start.
   if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);
