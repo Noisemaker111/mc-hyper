@@ -94,6 +94,27 @@ priv fn store_bits(mut state: VmState, base: u32, offset: i64, width: u64, bits:
     true
 }
 
+/// Where `count` bytes at `[base, offset]` lie: off-heap, or inside one primitive array. `.None` for a range that
+/// leaves the array.
+/// @derived jdk/internal/misc/Unsafe `[base, offset]` addressing
+priv fn raw_range(heap: JvmHeap, base: u32, offset: i64, count: u64) -> Option<u64> needs { AotBridgeC } {
+    if base == 0u32 { return .Some(offset.to_u64()) }
+    let layout = primitive_layout(heap, base)?
+    let size = layout.0 * layout.1
+    if offset < 16i64 || (offset - 16i64).to_u64() > size || count > size - (offset - 16i64).to_u64() { return .None }
+    let start = match heap.kinds.view_of()[base.to_u64() - 1u64] {
+        .ByteArray { idx } => AotBridgeC.jit_bytes_addr(heap.byte_arrays.view_of()[idx.to_u64()].view_of())
+        .CharArray { idx } => AotBridgeC.jit_chars_addr(heap.char_arrays.view_of()[idx.to_u64()].view_of())
+        .ShortArray { idx } => AotBridgeC.jit_shorts_addr(heap.short_arrays.view_of()[idx.to_u64()].view_of())
+        .IntArray { idx } => AotBridgeC.jit_ints_addr(heap.int_arrays.view_of()[idx.to_u64()].view_of())
+        .FloatArray { idx } => AotBridgeC.jit_floats_addr(heap.float_arrays.view_of()[idx.to_u64()].view_of())
+        .LongArray { idx } => AotBridgeC.jit_longs_addr(heap.long_arrays.view_of()[idx.to_u64()].view_of())
+        .DoubleArray { idx } => AotBridgeC.jit_doubles_addr(heap.double_arrays.view_of()[idx.to_u64()].view_of())
+        _ => return .None
+    }
+    .Some(start + (offset - 16i64).to_u64())
+}
+
 /// `count` bytes from off-heap memory or a primitive array. A `byte[]` or off-heap range is one pass; other
 /// arrays go element by element.
 /// @derived jdk/internal/misc/Unsafe.copyMemory
@@ -189,8 +210,8 @@ priv fn try_bulk(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Op
         let count = jval_as_long(args[at + 1u64])?
         let byte = (jval_as_int(args[at + 2u64])? & 0xffi32).to_u8()
         if count <= 0i64 { return .Some(.None) }
-        if base == 0u32 {
-            AotBridgeC.mem_set(offset.to_u64(), count.to_u64(), byte)
+        if raw_range(state.heap, base, offset, count.to_u64()) is .Some(at) {
+            AotBridgeC.mem_set(at, count.to_u64(), byte)
         } else {
             for k in 0u64..count.to_u64() { let _ok = store_bits(mut state, base, offset + k.to_i64(), 1u64, byte.to_u64()) }
         }
@@ -208,8 +229,9 @@ priv fn try_bulk(name: str, desc: str, args: [JvmVal], mut state: VmState) -> Op
         if count <= 0i64 { return .Some(.None) }
         // `copySwapMemory` reverses the bytes of each element.
         let element: u64 = if swapping { jval_as_long(args[6u64])?.to_u64() } else { 1u64 }
-        if src == 0u32 && dst == 0u32 && element == 1u64 {
-            AotBridgeC.mem_copy(src_off.to_u64(), dst_off.to_u64(), count.to_u64())
+        if element == 1u64 && raw_range(state.heap, src, src_off, count.to_u64()) is .Some(from)
+            && raw_range(state.heap, dst, dst_off, count.to_u64()) is .Some(to) {
+            AotBridgeC.mem_copy(from, to, count.to_u64())
             return .Some(.None)
         }
         let tmp = read_bytes(state, src, src_off, count.to_u64())

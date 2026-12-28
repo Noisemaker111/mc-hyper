@@ -5,7 +5,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 
 /** The mchyper member is added by patch/MovePatch. */
-public abstract class Level implements CollisionGetter {
+public abstract class Level implements LevelAccessor {
     public Object mchyper$solids;
     public final boolean isClientSide = hashCode() == 0;
     public int randValue;

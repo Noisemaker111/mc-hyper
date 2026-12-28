@@ -63,6 +63,37 @@ pub struct HeldDamage {
 /// @derived net/minecraft/network/NetHandlerPlayServer.processPlayer
 pub const MOVES_KEPT: i32 = 20
 
+/// @derived net/minecraft/world/entity/player/Abilities.flyingSpeed, walkingSpeed
+pub const FLY_SPEED: f32 = 0.05f32
+pub const WALK_SPEED: f32 = 0.1f32
+
+/// What the player may do: by their game mode, but for what a mod's code has set.
+///
+/// @derived net/minecraft/world/level/GameType.updatePlayerAbilities
+pub fn ConnState.abilities(conn: ConnState) -> Abilities {
+    let floats: bool = conn.game_mode == 3
+    let may_fly: bool = conn.may_fly ?? (conn.game_mode == 1 || floats)
+    Abilities {
+        invulnerable: conn.invulnerable ?? (conn.game_mode == 1 || floats),
+        flying: floats || conn.flying && may_fly,
+        may_fly,
+        instant: conn.game_mode == 1,
+        fly_speed: conn.fly_speed,
+        walk_speed: conn.walk_speed,
+    }
+}
+
+/// A new body may do what its game mode says and no more.
+///
+/// @derived net/minecraft/server/players/PlayerList.respawn
+pub fn ConnState.forget_abilities(mut conn: ConnState) {
+    conn.may_fly = .None
+    conn.invulnerable = .None
+    conn.flying = false
+    conn.fly_speed = FLY_SPEED
+    conn.walk_speed = WALK_SPEED
+}
+
 pub struct ConnState {
     pub id: u64
     pub entity_id: i32
@@ -92,6 +123,8 @@ pub struct ConnState {
     pub sneaking: bool
     /// An entity of a mod carries the player: where they are is its to say.
     pub rides: bool = false
+    /// What the mods say of the things in this player's hands and on their body; empty without a pack.
+    pub pack_gear: Vec<PackGear> = []
     /// What watchers were last told this player holds and whether they sneak.
     pub shown_held: ItemStack
     /// What the other hand holds and what watchers last saw there.
@@ -116,6 +149,8 @@ pub struct ConnState {
     pub sent_chunks: Vec<mc_world.ChunkPos>
     /// Chunks the client has whose contents it has yet to be shown (`lies_unseen`).
     pub unseen_chunks: Vec<UnseenChunk> = []
+    /// What it has open was changed from outside; it is shown as the tick ends.
+    pub window_owed: bool = false
     /// It has said where it stands since the last tick.
     pub looks_about: bool = false
     /// The section it stood in as the last tick ended.
@@ -200,6 +235,12 @@ pub struct ConnState {
     pub shown_swirls: Vec<Swirl> = []
     /// The swirls as this player's own tick last left them: told at the start of the next.
     pub due_swirls: Vec<Swirl> = []
+    /// Flying at will and no harm but the void's, where a mod's code has set them other than the game mode does.
+    pub may_fly: Option<bool> = .None
+    pub invulnerable: Option<bool> = .None
+    /// How fast they fly and walk, as told to the client.
+    pub fly_speed: f32 = FLY_SPEED
+    pub walk_speed: f32 = WALK_SPEED
     /// Whether every effect they carry is ambient or shows nothing (entity data 11), as told and as it is due to be.
     pub shown_ambient: bool = false
     pub due_ambient: bool = false
