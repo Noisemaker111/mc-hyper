@@ -294,6 +294,25 @@ priv fn client_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
         start_client_config(t, mut s)
         return
     }
+    if r.name == "encryption_begin" {
+        let x = decode_packet(t.client, r.at, body[r.id_len..body.len()])?
+        let d = x.doc
+        // 1.19 to 1.19.2 send the challenge back in a choice of two forms; the signed one is not read yet.
+        if d.find(x.root, "hasVerifyToken") is .Some(_) {
+            let plain: Option<u32> = if d.num(x.root, "hasVerifyToken") != 0 && d.find(x.root, "crypto") is .Some(choice) {
+                d.find(choice, "verifyToken")
+            } else {
+                .None
+            }
+            let .Some(token) = plain else {
+                refuse(lib, mut s, "A signed sign-in reply from Minecraft 1.19 to 1.19.2 is not read yet. Join with another version.")
+                return
+            }
+            d.set(x.root, "verifyToken", token)
+        }
+        emit(lib.client(SERVER_PROTO).server, mut s, false, "login", "encryption_begin", d, x.root)
+        return
+    }
     if r.name != "login_start" { return }
     let x = decode_packet(t.client, r.at, body[r.id_len..body.len()])?
     s.name = x.doc.string(x.root, "username")
@@ -326,7 +345,8 @@ priv fn server_login(lib: Library, mut s: Session, body: [u8]) fails { Bad } {
     } else if r.name == "disconnect" {
         refuse(lib, mut s, "Server refused the login: ${d.string(root, "reason")}")
     } else if r.name == "encryption_begin" {
-        refuse(lib, mut s, "Refract needs the server in offline mode (online-mode=false).")
+        // The server asks for a shared secret; the socket under this session does the enciphering.
+        emit(t.client, mut s, true, "login", "encryption_begin", d, root)
     } else if r.name == "login_plugin_request" {
         let out = d.object()
         d.set_int(out, "messageId", d.num(root, "messageId"))

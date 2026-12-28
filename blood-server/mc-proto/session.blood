@@ -148,7 +148,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     }
 
     // 10. Self PlayerInfoUpdate (0x3E) so client tab list has own entry immediately
-    let self_info = encode_player_info_add(conn.uuid.view_of(), conn.username, conn.game_mode, 0)
+    let self_info = encode_player_info_add(conn.uuid.view_of(), conn.username, conn.login.properties.view_of(), conn.game_mode, 0)
     send_packet(mut conn, S2C_PLAYER_INFO_UPDATE, self_info.view_of())
 
     // 11. SynchronizePlayerPosition (0x40)
@@ -443,7 +443,7 @@ pub fn process_conn_rx(
     online: i32,
     mut host: WorldHost,
     mut actions: Vec<ClientAction>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     while !conn.should_close && conn.rx.len() > 0u64 {
         let decoded = try {
             try_decode_frame(conn.rx.view_of(), conn.compression_threshold)?
@@ -479,7 +479,7 @@ pub fn process_conn_rx(
             match conn.phase {
                 ConnPhase.Handshaking => {
                     if frame.packet_id == 0x00 {
-                        handle_handshake(mut conn, raw_payload)?
+                        handle_intention(mut conn, raw_payload, cfg)?
                     } else {
                         conn.should_close = true
                     }
@@ -543,7 +543,7 @@ priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
     let actor_name: str = slots[actor_idx].conn.username.clone()
     let actor_uuid: Vec<u8> = slots[actor_idx].conn.uuid.clone()
     let actor_gm: i32 = slots[actor_idx].conn.game_mode
-    let actor_info = encode_player_info_add(actor_uuid.view_of(), actor_name, actor_gm, 0)
+    let actor_info = encode_player_info_add(actor_uuid.view_of(), actor_name, slots[actor_idx].conn.login.properties.view_of(), actor_gm, 0)
 
     let n: u64 = slots.len()
     for i in 0u64..n {
@@ -561,6 +561,7 @@ priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
             let peer_info = encode_player_info_add(
                 slots[i].conn.uuid.view_of(),
                 slots[i].conn.username,
+                slots[i].conn.login.properties.view_of(),
                 slots[i].conn.game_mode,
                 0,
             )
@@ -952,6 +953,7 @@ pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldH
                     let info = encode_player_info_add(
                         slots[target_slot].conn.uuid.view_of(),
                         slots[target_slot].conn.username,
+                        slots[target_slot].conn.login.properties.view_of(),
                         slots[target_slot].conn.game_mode,
                         0,
                     )

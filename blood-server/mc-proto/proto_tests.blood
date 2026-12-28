@@ -29,7 +29,7 @@ priv fn drive_client_to_play(
     cfg: ServerConfig,
     shared: SharedPayloads,
     mut host: WorldHost,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let actions: Vec<ClientAction> = []
 
     // 1. Handshake (nextState = 2 -> Login)
@@ -49,6 +49,7 @@ priv fn drive_client_to_play(
 
     let online0: i32 = count_online_players(slots.view_of())
     process_conn_rx(mut slots[slot_idx].conn, cfg, shared, online0, mut host, mut actions)
+    let _ = login_turn(mut slots, cfg, mut host)
     assert slots[slot_idx].conn.phase == ConnPhase.Login
     assert slots[slot_idx].conn.compression_threshold == cfg.compression_threshold
     slots[slot_idx].conn.tx.clear()
@@ -179,7 +180,7 @@ test "rich 5x5 Overworld generates varied terrain across 4 regions and streams 2
     assert saw_bedrock && saw_stone && saw_grass && saw_water_or_sand && saw_tree
 }
 
-priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } fails { WireError, mc_world.WorldError } {
+priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } fails { WireError, mc_world.WorldError } {
     let cfg = ServerConfig.default()
     host.local_only = true
     let shared = build_shared_payloads()
@@ -323,7 +324,7 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Stdio, std
 }
 
 test "multiplayer join, mc_tick SIMD movement sync, block break/place in WorldRegions, /tps, and disconnect" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let host = WorldHost.generate(2, 42u64)
         let ok: Option<()> = try run_multiplayer_scenario(mut host)
         host.release()
@@ -378,7 +379,7 @@ priv fn exercise_world_persistence(world_dir: str) needs { std.sys.Stdio, std.sy
 }
 
 test "WorldHost --world persistence saves edited chunks atomically to .mca and reloads exact blocks" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let tmp = std.r#test.TempDir.with_prefix("mchyper-blood-world")?
         let world_dir: str = tmp.path().clone()
         let outcome: Option<()> = try exercise_world_persistence(world_dir)
@@ -394,7 +395,7 @@ priv fn send_test_cmd(
     cfg: ServerConfig,
     shared: SharedPayloads,
     mut host: WorldHost,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     host.local_only = true
     let cb = std.bytes.Bytes.new()
     write_string(mut cb, c)
@@ -493,7 +494,7 @@ priv fn send_move_pos_test(
     cfg: ServerConfig,
     shared: SharedPayloads,
     mut host: WorldHost,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     slots[si].conn.confirmed_teleport = slots[si].conn.teleport_id // as a client does before moving
     let mv = std.bytes.Bytes.new()
     write_f64_be(mut mv, x)
@@ -517,7 +518,7 @@ priv fn send_use_item_on_test(
     cfg: ServerConfig,
     shared: SharedPayloads,
     mut host: WorldHost,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     let uio = std.bytes.Bytes.new()
     write_varint(mut uio, 0)
     uio.push_u64_be(pack_block_pos_1211(x, y, z))
@@ -538,7 +539,7 @@ priv fn run_phase8_end_dragon_and_enchanting(
     mut host: WorldHost,
     cfg: ServerConfig,
     shared: SharedPayloads,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } fails { WireError, mc_world.WorldError, WorldSaveError } {
+) needs { std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } fails { WireError, mc_world.WorldError, WorldSaveError } {
     let slots: Vec<SessionSlot> = []
     slots.push(SessionSlot {
         active: true,
@@ -732,7 +733,7 @@ priv fn run_phase8_end_dragon_and_enchanting(
 }
 
 test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit portal, and level-30 Enchanting Table persistence" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let tmp = std.r#test.TempDir.with_prefix("mchyper-p8-boss-")?
         let world_dir: str = tmp.path().clone()
         let cfg = ServerConfig.default()
@@ -774,7 +775,7 @@ test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit po
 }
 
 test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .mca persistence" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let tmp = std.r#test.TempDir.with_prefix("mchyper-p9-loot-")?
         let world_dir: str = tmp.path().clone()
         let cfg = ServerConfig.default()
@@ -850,7 +851,7 @@ test "Phase 9 Vanilla 1.21.1 Loot Table Chest Resolver determinism and atomic .m
 }
 
 test "Phase 9 RCON auth/exec protocol, slash commands (/seed /list /locate /summon /stop), and CommandsS2C (0x11)" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         // 1. Verify Protocol 767 CommandsS2C (0x11) Brigadier tree encodes cleanly
         let cmd_bytes = encode_commands_packet(true, [])
         let (node_cnt, _) = read_varint(cmd_bytes.view_of(), 0u64)?
@@ -937,7 +938,7 @@ priv fn bench_mod_world_tick_zero_alloc(mut rt: ModRuntimeHost) -> u64 needs { j
 }
 
 test "Phase 10 composite BLAKE3 modpack cache key, /mods Brigadier + RCON + chat command, and zero-alloc tick dispatch" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         // 1. Deterministic composite BLAKE3 cache key sensitive to mod order, mod hash, target JAR, and compiler version
         let d1: Vec<ModJarDigest> = [
             ModJarDigest { filename: "ferritecore.jar", path: "/mods/ferritecore.jar", blake3_hex: "aaaa1111", size: 120u64 },
@@ -1035,7 +1036,7 @@ test "Phase 10 composite BLAKE3 modpack cache key, /mods Brigadier + RCON + chat
 }
 
 test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvents, ServerTickEvents, Registry, commands)" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let rt = ModRuntimeHost.empty()
         rt.enabled = true
         rt.mods.push(LoadedModInfo {
@@ -1219,7 +1220,7 @@ test "Phase 11 Fabric/NeoForge mod_api shims (FabricLoader, ServerLifecycleEvent
 
 @tag("terrain")
 test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monument) & LootTable chests" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let cfg = ServerConfig.default()
         let shared = build_shared_payloads()
         let host = WorldHost.generate(1, 42u64)
@@ -1267,7 +1268,7 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
 }
 
 test "Phase 12 Optional.orElseThrow(Supplier), FabricLoader config Path/Files VFS, and real mod initializer shim parity" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         let rt = ModRuntimeHost.empty()
         rt.enabled = true
         let sample_mods: Vec<LoadedModInfo> = [
@@ -1387,7 +1388,7 @@ priv fn bytes_contains_ascii(hay: [u8], needle: str) -> bool {
 
 @tag("terrain") // a job that asks for a single test builds it by itself and reuses nothing of trunk's
 test "Phase 13 Enderman AI/summon/combat, Phase 6 /locate + Brigadier + Trial Chamber/Mansion/Igloo LootTables" {
-    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
         // 1. Verify Brigadier CommandsS2C wire payload is stock's operator tree
         let cmd_tree = encode_commands_packet(true, [])
         let (node_cnt, _) = read_varint(cmd_tree.view_of(), 0u64)?
