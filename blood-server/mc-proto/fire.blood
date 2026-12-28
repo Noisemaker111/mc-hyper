@@ -37,12 +37,7 @@ priv fn beside(p: mc_world.BlockPos, side: u32) -> mc_world.BlockPos {
 }
 
 /// @derived net/minecraft/util/RandomSource.nextInt
-@overflow(wrap)
-priv fn fire_roll(mut host: WorldHost, bound: u32) -> u32 {
-    let r: u64 = rt_next_u64(host.random_ticks.rng_state)
-    host.random_ticks.rng_state = r
-    ((r >> 16u64) % bound.to_u64()).to_u32()
-}
+priv fn fire_roll(mut host: WorldHost, bound: u32) -> u32 { java_next_int(mut host.dice, bound.to_i32()).to_u32() }
 
 /// @derived net/minecraft/world/level/block/FireBlock.isValidFireLocation
 priv fn has_fuel_beside(host: WorldHost, pos: mc_world.BlockPos) -> bool {
@@ -212,7 +207,7 @@ priv fn lava_random_tick(mut host: WorldHost, pos: mc_world.BlockPos) {
             if mc_world.is_air_state(state) {
                 for side in 0u32..6u32 {
                     if fire_fact(get_block_or_air(host, beside(at, side)), 16u32) {
-                        rt_queue_change(mut host, at, fire_for(host, at, 0u32))
+                        let _ = put_state(mut host, at, fire_for(host, at, 0u32), 3u32)
                         return
                     }
                 }
@@ -231,7 +226,7 @@ priv fn lava_random_tick(mut host: WorldHost, pos: mc_world.BlockPos) {
         let .Ok(state) = try host.get_block(at) else { return }
         let above = beside(at, 3u32)
         if fire_fact(state, 16u32) && mc_world.is_air_state(get_block_or_air(host, above)) {
-            rt_queue_change(mut host, above, fire_for(host, at, 0u32))
+            let _ = put_state(mut host, above, fire_for(host, at, 0u32), 3u32)
         }
     }
 }

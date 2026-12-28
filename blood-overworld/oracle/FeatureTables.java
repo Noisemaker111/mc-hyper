@@ -372,8 +372,20 @@ public final class FeatureTables {
         return put(l);
     }
 
+    static com.mojang.serialization.DynamicOps<com.google.gson.JsonElement> files;
+    static final Map<ConfiguredFeature<?, ?>, String> fileOf = new IdentityHashMap<>();
+    /** A feature as a server has it: from its data file, which does not say all that the code behind it says (a cherry's corner holes). */
+    static ConfiguredFeature<?, ?> asServed(ConfiguredFeature<?, ?> f) {
+        String name = fileOf.get(f);
+        if (name == null) return f;
+        try (var in = new java.io.InputStreamReader(Block.class.getResourceAsStream("/data/minecraft/worldgen/configured_feature/" + name + ".json"))) {
+            return ConfiguredFeature.DIRECT_CODEC.parse(files, com.google.gson.JsonParser.parseReader(in)).getOrThrow();
+        } catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+    }
+
     @SuppressWarnings("unchecked")
-    static int feature(ConfiguredFeature<?, ?> f) {
+    static int feature(ConfiguredFeature<?, ?> built) {
+        ConfiguredFeature<?, ?> f = asServed(built);
         String n = BuiltInRegistries.FEATURE.getKey(f.feature()).getPath();
         Object c = f.config();
         switch (n) {
@@ -579,6 +591,8 @@ public final class FeatureTables {
         Bootstrap.bootStrap();
         for (Block b : BuiltInRegistries.BLOCK) states.addAll(b.getStateDefinition().getPossibleStates());
         var all = VanillaRegistries.createLookup();
+        files = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, all);
+        all.lookupOrThrow(Registries.CONFIGURED_FEATURE).listElements().forEach(h -> fileOf.put(h.value(), h.key().location().getPath()));
         var param = all.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST).getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD);
         BiomeSource source = MultiNoiseBiomeSource.createFromPreset(param);
         List<Holder<Biome>> order = List.copyOf(source.possibleBiomes());
@@ -821,6 +835,17 @@ public final class FeatureTables {
         ClimateTables.array("PIECE_FEATURES", "u64", "Where the features are that structures have for pieces, by name.", pieces);
         GroundTables.one("FEATURE_WORDS", "u64", "How many words a biome's features take.", words);
         ClimateTables.array("BIOME_FEATURES", "u64", "The features of each biome, as `BIOME_NAMES`, a bit each.", has);
+        // last, so that no feature before it moves
+        List<String> grown = new ArrayList<>();
+        for (var g : List.of(net.minecraft.world.level.block.grower.TreeGrower.OAK, net.minecraft.world.level.block.grower.TreeGrower.SPRUCE, net.minecraft.world.level.block.grower.TreeGrower.BIRCH, net.minecraft.world.level.block.grower.TreeGrower.JUNGLE, net.minecraft.world.level.block.grower.TreeGrower.ACACIA, net.minecraft.world.level.block.grower.TreeGrower.CHERRY, net.minecraft.world.level.block.grower.TreeGrower.DARK_OAK, net.minecraft.world.level.block.grower.TreeGrower.MANGROVE, net.minecraft.world.level.block.grower.TreeGrower.AZALEA)) {
+            grown.add("" + real((Float) get(g, "secondaryChance")));
+            for (String which : List.of("megaTree", "secondaryMegaTree", "tree", "secondaryTree", "flowers", "secondaryFlowers")) {
+                @SuppressWarnings("unchecked") var key = (Optional<ResourceKey<ConfiguredFeature<?, ?>>>) get(g, which);
+                grown.add("" + (key.isEmpty() ? 0 : feature(all.lookupOrThrow(Registries.CONFIGURED_FEATURE).getOrThrow(key.get()).value())));
+            }
+        }
+        ClimateTables.source = "block/grower/TreeGrower";
+        ClimateTables.array("SAPLING_TREES", "u64", "What oak, spruce, birch, jungle, acacia, cherry, dark oak, mangrove and azalea saplings grow into: the place of a chance in `FEATURE_REALS`, then four saplings' tree and its rarer one, one's tree and its rarer one, and both by flowers; 0 for none.", grown);
         ClimateTables.source = "levelgen/placement/PlacedFeature.placeWithContext";
         ClimateTables.array("FEATURES", "i32", "Features, their rules of placement, numbers, tests and blocks (layout: `features.blood`).", pool.stream().map(String::valueOf).toList());
         ClimateTables.array("FEATURE_REALS", "f64", "Their fractions.", reals.stream().map(ClimateTables::real).toList());

@@ -4,24 +4,35 @@
 /// each a kind and its operands; an operand that is one of those itself is its place in `FEATURES`, a fraction its place in `FEATURE_REALS`.
 namespace overworld
 
-/// The random features draw from: the newer generator behind the older one's way of cutting its bits up.
+/// The random features draw from: the newer generator behind the older one's way of cutting its bits up, or, for what grows in a
+/// world already made, the older one itself.
 ///
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom
 pub struct Dice {
     source: worldgen.Xoroshiro128PlusPlus
+    /// The older one's 48 bits; -1 while the newer is drawn from.
+    pub old: i64
     /// The second of a pair of normal numbers. The game does not forget it between a chunk's features.
     spare: Option<f64>
 }
 
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom.<init>
-pub fn Dice.new() -> Dice { Dice { source: worldgen.Xoroshiro128PlusPlus.from_seed(0i64), spare: .None } }
+pub fn Dice.new() -> Dice { Dice { source: worldgen.Xoroshiro128PlusPlus.from_seed(0i64), old: -1i64, spare: .None } }
 
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom.setSeed
 pub fn Dice.set(mut d: Dice, seed: i64) { d.source = worldgen.Xoroshiro128PlusPlus.from_seed(seed) }
 
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom.next
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
 @inline(always)
-priv fn Dice.bits(mut d: Dice, n: u32) -> i64 { (d.source.next_long() >> (64u32 - n)).cast_signed() }
+@overflow(wrap)
+priv fn Dice.bits(mut d: Dice, n: u32) -> i64 {
+    if d.old >= 0i64 {
+        d.old = (d.old * 25214903917i64 + 11i64) & 281474976710655i64
+        return d.old >> (48u32 - n).to_i64()
+    }
+    (d.source.next_long() >> (64u32 - n)).cast_signed()
+}
 
 /// @derived net/minecraft/world/level/levelgen/BitRandomSource.nextInt
 pub fn Dice.under(mut d: Dice, bound: i32) -> i32 {

@@ -1,0 +1,102 @@
+/// Saplings becoming trees: which tree, and the same trees new land gets (`blood-overworld/trees.blood`) grown in the living world.
+/// Everything here acts on the dimension swapped in.
+///
+/// @derived net/minecraft/world/level/block/grower/TreeGrower
+namespace mc_proto
+
+/// The saplings in the order of `overworld.SAPLING_TREES`.
+///
+/// @derived net/minecraft/world/level/block/Blocks
+priv const SAPLINGS: [str; 9] = ["oak_sapling", "spruce_sapling", "birch_sapling", "jungle_sapling", "acacia_sapling", "cherry_sapling", "dark_oak_sapling", "mangrove_propagule", "azalea"]
+
+/// How far round and under a sapling, and how far over it, its tree can reach or look.
+priv const TREE_REACH: i32 = 15
+priv const TREE_DEPTH: i32 = 20
+priv const TREE_HEIGHT: i32 = 50
+
+/// What a tree's blocks are put down with: neighbours and clients hear of them, shapes are already right.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/TreeFeature.setBlockKnownShape
+priv const SET_TREE: u32 = 19u32
+
+/// Grows the sapling `state` at `pos` into its tree; false, with the sapling left, when there is no room.
+///
+/// @derived net/minecraft/world/level/block/grower/TreeGrower.growTree
+pub fn grow_tree(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    let name: str = short_name(state)
+    let kind: Option<u64> = for i in 0u64..SAPLINGS.len() {
+        if name == SAPLINGS[i] || i == 8u64 && name == "flowering_azalea" { break .Some(i) }
+    } else { .None }
+    let .Some(which) = kind else { return false }
+    let trees = overworld.sapling_trees(which)
+    let big: u64 = if trees.four_rare != 0u64 && next_float(mut host.dice) < trees.rare { trees.four_rare } else { trees.four }
+    if big != 0u64 {
+        for dx in [0i32, -1i32] {
+            for dz in [0i32, -1i32] {
+                let at: mc_world.BlockPos = off(pos, dx, 0, dz)
+                let four: [mc_world.BlockPos; 4] = [at, off(at, 1, 0, 0), off(at, 0, 0, 1), off(at, 1, 0, 1)]
+                let all: bool = for p in four { if !same_kind(get_block_or_air(host, p), state) { break false } } else { true }
+                if !all { continue }
+                for p in four { let _ = put_state(mut host, p, mc_world.AIR_STATE, SET_UNSEEN) }
+                if stand_tree(mut host, big, at) { return true }
+                for p in four { let _ = put_state(mut host, p, state, SET_UNSEEN) }
+                return false
+            }
+        }
+    }
+    let flowers: bool = flowers_near(host, pos)
+    let rare: bool = next_float(mut host.dice) < trees.rare
+    let tree: u64 = if rare && flowers && trees.flowers_rare != 0u64 { trees.flowers_rare } else if rare && trees.one_rare != 0u64 { trees.one_rare } else if flowers && trees.flowers != 0u64 { trees.flowers } else { trees.one }
+    if tree == 0u64 { return false }
+    let left: u32 = if fluid_of(state).kind == FLUID_WATER { mc_world.WATER_STATE } else { mc_world.AIR_STATE }
+    let _ = put_state(mut host, pos, left, SET_UNSEEN)
+    if stand_tree(mut host, tree, pos) {
+        if get_block_or_air(host, pos) == left { host.updates.changed.push((host.tick_sched.dim, pos)) }
+        return true
+    }
+    let _ = put_state(mut host, pos, state, SET_UNSEEN)
+    false
+}
+
+/// @derived net/minecraft/world/level/block/grower/TreeGrower.hasFlowers
+priv fn flowers_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    for dy in -1i32..=1i32 { for dz in -2i32..=2i32 { for dx in -2i32..=2i32 {
+        match short_name(get_block_or_air(host, off(pos, dx, dy, dz))) {
+            "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "torchflower" => { return true },
+            "sunflower" | "lilac" | "peony" | "rose_bush" | "pitcher_plant" | "flowering_azalea_leaves" | "flowering_azalea" | "mangrove_propagule" | "cherry_leaves" | "pink_petals" | "chorus_flower" | "spore_blossom" => { return true },
+            _ => {},
+        }
+    } } }
+    false
+}
+
+/// Copies the land about `at` out, grows the tree on the copy, and puts down what is different.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature.place
+priv fn stand_tree(mut host: WorldHost, tree: u64, at: mc_world.BlockPos) -> bool {
+    if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
+    host.groves[0u64].centre_on(at.x, at.z)
+    let low: i32 = std.num.max(at.y - TREE_DEPTH, mc_world.CHUNK_MIN_Y)
+    let high: i32 = std.num.min(at.y + TREE_HEIGHT, mc_world.CHUNK_MAX_Y - 1)
+    let were: Vec<u32> = []
+    for y in low..=high { for z in at.z - TREE_REACH..=at.z + TREE_REACH { for x in at.x - TREE_REACH..=at.x + TREE_REACH {
+        let there: u32 = get_block_or_air(host, mc_world.BlockPos { x, y, z })
+        were.push(there)
+        // A mod's block is in the way like stone.
+        if there != mc_world.AIR_STATE { host.groves[0u64].put(x, y, z, if there.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { there.to_u16() } else { mc_world.STONE_STATE.to_u16() }) }
+    } } }
+    host.groves[0u64].dice.old = host.dice.seed.to_i64()
+    let grew: bool = host.groves[0u64].tree(tree, at.x, at.y, at.z)
+    host.dice.seed = host.groves[0u64].dice.old.to_u64()
+    let i: u64 = 0u64
+    let put: Vec<(mc_world.BlockPos, u32)> = []
+    for y in low..=high { for z in at.z - TREE_REACH..=at.z + TREE_REACH { for x in at.x - TREE_REACH..=at.x + TREE_REACH {
+        let now: u32 = host.groves[0u64].block(x, y, z).to_u32()
+        let was: u32 = were[i]
+        i += 1u64
+        if now != (if was.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { was } else { mc_world.STONE_STATE }) { put.push((mc_world.BlockPos { x, y, z }, now)) }
+        if now != 0u32 { host.groves[0u64].put(x, y, z, 0u16) }
+    } } }
+    for (p, now) in put.view_of() { let _ = put_state(mut host, p, now, SET_TREE) }
+    grew
+}

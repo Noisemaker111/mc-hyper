@@ -1,0 +1,125 @@
+/// Pointed dripstone: what drips through it, and how it grows.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock
+namespace mc_proto
+
+/// Whether `state` is dripstone pointing `way`.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isPointedDripstoneWithDirection
+priv fn points(state: u32, way: u64) -> bool { short_name(state) == "pointed_dripstone" && way_of(shape_prop(state, "vertical_direction")) == way }
+
+/// A tip that has not grown together with another, pointing `way`.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isUnmergedTipWithDirection
+priv fn free_tip(state: u32, way: u64) -> bool { points(state, way) && shape_prop(state, "thickness") == "tip" }
+
+/// The tip `state` at `pos` runs out into, fewer than `far` blocks on.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.findTip
+priv fn tip_of(host: WorldHost, pos: mc_world.BlockPos, state: u32, far: i32) -> Option<mc_world.BlockPos> {
+    if shape_prop(state, "thickness") == "tip" { return .Some(pos) }
+    let way: u64 = way_of(shape_prop(state, "vertical_direction"))
+    let at: mc_world.BlockPos = pos
+    for _ in 1i32..far {
+        at = step(at, way)
+        let there: u32 = get_block_or_air(host, at)
+        if short_name(there) == "pointed_dripstone" && shape_prop(there, "thickness") == "tip" { return .Some(at) }
+        if !points(there, way) { return .None }
+    }
+    .None
+}
+
+/// Whether a drop falls through a block.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.canDripThrough
+priv fn drips_through(state: u32) -> bool { mc_world.is_air_state(state) || fluid_of(state).kind == 0u8 && !mc_world.blocks_motion(state) }
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.randomTick
+priv fn drip(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    drip_fluid(mut host, pos, state, next_float(mut host.dice))
+    if next_float(mut host.dice) < 0.011377778f32 && points(state, DOWN) && short_name(get_block_or_air(host, step(pos, UP))) != "pointed_dripstone" { grow_dripstone(mut host, pos, state) }
+}
+
+/// Water or lava over the block a stalactite hangs from comes through it: mud over it dries to clay, and a cauldron under it fills.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.maybeTransferFluid
+priv fn drip_fluid(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, roll: f32) {
+    if roll > 0.17578125f32 || !points(state, DOWN) || short_name(get_block_or_air(host, step(pos, UP))) == "pointed_dripstone" { return }
+    let over: mc_world.BlockPos = off(pos, 0, 2, 0)
+    let above: u32 = get_block_or_air(host, over)
+    let muddy: bool = short_name(above) == "mud" && host.tick_sched.dim != DIM_NETHER
+    let f: Fluid = fluid_of(above)
+    let water: bool = muddy || f.kind == FLUID_WATER && f.source
+    if !water && !(f.kind == FLUID_LAVA && f.source) || roll >= (if water { 0.17578125f32 } else { 0.05859375f32 }) { return }
+    let .Some(tip) = tip_of(host, pos, state, 11) else { return }
+    if muddy {
+        let _ = put_state(mut host, over, block_named("clay"), 3u32)
+        note_level_event(mut host, 1504, tip, 0)
+        return
+    }
+    let at: mc_world.BlockPos = tip
+    for fell in 1i32..11i32 {
+        at = step(at, DOWN)
+        let there: u32 = get_block_or_air(host, at)
+        let name: str = short_name(there)
+        if name == "cauldron" || name == "water_cauldron" && water && shape_prop(there, "level") != "3" {
+            note_level_event(mut host, 1504, tip, 0)
+            tick_later(mut host, at, there, (50 + fell).to_i64(), 0i8)
+            return
+        }
+        if !drips_through(there) { return }
+    }
+}
+
+/// Under dripstone with a water source on it the stalactite grows down, or a stalagmite up to meet it.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.growStalactiteOrStalagmiteIfPossible
+priv fn grow_dripstone(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if short_name(get_block_or_air(host, step(pos, UP))) != "dripstone_block" || get_block_or_air(host, off(pos, 0, 2, 0)) != mc_world.WATER_STATE { return }
+    let .Some(tip) = tip_of(host, pos, state, 7) else { return }
+    let end: u32 = get_block_or_air(host, tip)
+    if !free_tip(end, DOWN) || is_on(end, "waterlogged") || !tip_has_room(host, tip, DOWN) { return }
+    if next_bool(mut host.dice) { grow_tip_of_stone(mut host, tip, DOWN) } else { grow_stalagmite(mut host, tip) }
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.canTipGrow
+priv fn tip_has_room(host: WorldHost, tip: mc_world.BlockPos, way: u64) -> bool {
+    let there: u32 = get_block_or_air(host, step(tip, way))
+    fluid_of(there).kind == 0u8 && (mc_world.is_air_state(there) || free_tip(there, opposite(way)))
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.growStalagmiteBelow
+priv fn grow_stalagmite(mut host: WorldHost, tip: mc_world.BlockPos) {
+    let at: mc_world.BlockPos = tip
+    for _ in 0u32..10u32 {
+        at = step(at, DOWN)
+        let there: u32 = get_block_or_air(host, at)
+        if fluid_of(there).kind != 0u8 { return }
+        if free_tip(there, UP) && tip_has_room(host, at, UP) { return grow_tip_of_stone(mut host, at, UP) }
+        let below: mc_world.BlockPos = step(at, DOWN)
+        let floor: u32 = get_block_or_air(host, below)
+        if (sturdy(host, floor, UP) || points(floor, UP)) && fluid_of(floor).kind != FLUID_WATER { return grow_tip_of_stone(mut host, below, UP) }
+        if !drips_through(there) { return }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.grow
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.createMergedTips
+priv fn grow_tip_of_stone(mut host: WorldHost, from: mc_world.BlockPos, way: u64) {
+    let at: mc_world.BlockPos = step(from, way)
+    let there: u32 = get_block_or_air(host, at)
+    if free_tip(there, opposite(way)) {
+        let up_at: mc_world.BlockPos = if way == DOWN { at } else { step(at, DOWN) }
+        put_dripstone(mut host, step(up_at, UP), DOWN, "tip_merge")
+        put_dripstone(mut host, up_at, UP, "tip_merge")
+    } else if mc_world.is_air_state(there) || mc_world.is_water_state(there) {
+        put_dripstone(mut host, at, way, "tip")
+    }
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.createDripstone
+priv fn put_dripstone(mut host: WorldHost, at: mc_world.BlockPos, way: u64, thickness: str) {
+    let f: Fluid = fluid_of(get_block_or_air(host, at))
+    let state: u32 = shape_with(shape_with(block_named("pointed_dripstone"), "vertical_direction", way_name(way)), "thickness", thickness)
+    let _ = put_state(mut host, at, with_flag(state, "waterlogged", f.kind == FLUID_WATER && f.source), 3u32)
+}
