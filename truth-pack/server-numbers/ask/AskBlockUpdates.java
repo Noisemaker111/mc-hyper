@@ -24,7 +24,7 @@ public class AskBlockUpdates {
         for (Block b : BuiltInRegistries.BLOCK) {
             boolean shape = has(b, "updateShape"), stays = has(b, "canSurvive"), hears = has(b, "neighborChanged"), ticks = has(b, "tick"), placed = has(b, "onPlace");
             if (!shape && !stays && !hears && !ticks && !placed) continue;
-            Scene.lights = b instanceof BushBlock;
+            Scene.lights = b instanceof BushBlock || b instanceof FrostedIceBlock;
             for (BlockState s : states(b)) for (Scene.Laid at : stands(s)) {
                 String name = Scene.name(b);
                 try {
