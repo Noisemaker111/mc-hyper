@@ -401,11 +401,13 @@ pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut ho
     let at: u64 = used + 2u64
     if tokens[1] != "get" {
         if tokens.len() <= at { return refused("command.unknown.argument", []) }
-        if tokens[1] != "merge" { return cannot("Unsupported storage edit") }
-        let .Some(other) = read_snbt(joined(tokens, at)) else { return refused("argument.nbt.expected.compound", []) }
-        if !merge_tags(mut data, other) { return refused("commands.data.merge.failed", []) }
+        let count = match change_data(asker, tokens, at, slots, mut host, mut data) {
+            .Ok(n) => n,
+            .Err(why) => return why,
+        }
+        if count == 0 { return refused("commands.data.merge.failed", []) }
         if !host.storage.put(named[0], move data) { return cannot("Cannot write command storage") }
-        host.command_value = .Some(1)
+        host.command_value = .Some(count)
         return worded("$key.modified", named.view_of())
     }
     if tokens.len() == at {
