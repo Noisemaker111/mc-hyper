@@ -62,6 +62,25 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
         let w: str = a.word()
         if !w.is_empty() { words.push(w) }
     }
+    if (asks == "interact" || asks == "mobInteract") && asked_word(words, "among") != "" {
+        let does: Vec<str> = []
+        for held in asked_word(words, "among").split(",") {
+            let with: Vec<str> = ["seed=1", "held=${if held == "nothing" { "" } else { held }}"]
+            let tried = std.bytes.Bytes.with_capacity(256u64)
+            let _ = a.answer_mob_of(mut host, mut slots, jar, mut tried, thing, with)
+            let said = std.bytes.Bytes.into_vec(move tried)
+            if (std.text.from_utf8_slice(said.view_of()) catch { std.Malformed { .. } => "" }) != "answer=PASS" { does.push(held.clone()) }
+        }
+        out.push_str("yes=${if does.is_empty() { "none" } else { std.text.join(does, ",") }}")
+        return true
+    }
+    a.answer_mob_of(mut host, mut slots, jar, mut out, thing, words)
+}
+
+fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str, words: Vec<str>) -> bool needs { std.sys.Fs } {
+    let slash: u64 = thing.find("/") catch { NotFound => return false }
+    let asks: str = if slash > 7u64 { thing[7u64..slash].clone() } else { "" }
+    let name: str = thing[slash + 1u64..thing.len()].clone()
     let .Some(id) = mc_world.entity_number(name) else { return false }
     match asks {
         "" => {
@@ -217,12 +236,103 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
     if asks == "checkFallDamage" {
         host.mech.mob_exposure[mi].fallen = far
     }
+    if asks == "travel" {
+        let mv_go = host.mobs.mobs.view_of_mut()
+        if asked_word(words, "in") != "ground" { mv_go.on_ground[mi] = 0u8 }
+        mv_go.vx[mi] = 0.1
+        mv_go.vy[mi] = 0.2
+    }
+    let ticking: bool = asks == "tick" || asks == "baseTick" || asks == "aiStep"
+    if ticking {
+        let mv_t = host.mobs.mobs.view_of_mut()
+        if !asked_word(words, "young").is_empty() && mc_world.entity_is(id, "m") { make_young(mut host, mi) }
+        if !asked_word(words, "health").is_empty() { let mv_h = host.mobs.mobs.view_of_mut()
+            mv_h.health[mi] = 1.0f32 }
+        for one in asked_word(words, "effects").split(",") {
+            if one == "" { continue }
+            let parts = one.split(":")
+            let which: i32 = if parts[0u64] == "poison" { 18 } else if parts[0u64] == "speed" { 0 } else { 9 }
+            add_mob_effect(mut slots, mut host, mi, ActiveEffect { id: which, amplifier: if parts[1u64] == "1" { 1 } else { 0 }, ticks: 25 })
+        }
+        if asked_word(words, "fire") == "100" { set_mob_alight(mut host, mi, 100) }
+        if asked_word(words, "mindless") == "1" { let mv_m = host.mobs.mobs.view_of_mut()
+            mv_m.no_ai[mi] |= mc_tick.STILL_TOLD }
+    }
+    let asked_target: u64 = 0u64
+    if asks == "doHurtTarget" && asked_word(words, "whom") != "player" {
+        let other: i32 = asked_helper(mut host, asked_word(words, "whom"), 0.0, 1.0)
+        asked_target = host.mobs.find_index_by_id(other) ?? 0u64
+        // The one struck is made silent, as the scene's helpers are.
+        let tags = mob_tags(host, asked_target)
+        tags.push("Silent", anvil.NbtTag.Byte { v: 1i8 })
+        be_as_tagged(mut host, asked_target, move tags)
+    }
+    if asks == "doHurtTarget" && asked_word(words, "held") != "" {
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, 0u64, one_item("diamond_sword"))
+        be_as_tagged(mut host, mi, move tags)
+    }
     let before = asked_state(host, mi)
+    // Java sets the flames and the swirls its clients see in the tick itself.
+    if ticking && asks != "aiStep" { let _ = before.remove("told.0")
+        let _ = before.remove("told.10") }
     let drops: u64 = host.drops.items.len()
     let orbs: u64 = host.mech.orbs.len()
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let turned: Option<u64> = .None
+    let born: Vec<str> = []
     let answer: str = match asks {
+        "interact" | "mobInteract" => {
+            let uuid: Vec<u8> = []
+            for v in [0i32, 7, -1, -913320239] { for shift in [24i32, 16, 8, 0] { uuid.push((v >> shift & 255).to_u32().to_u8()) } }
+            slots[1].conn.uuid = move uuid
+            let held: str = asked_word(words, "held")
+            slots[1].conn.hotbar[0u64] = ItemStack.empty()
+            if held != "" {
+                slots[1].conn.hotbar[0u64] = ItemStack { item_id: item_id_1211(held) ?? 0, count: 1 }
+                if held == "name_tag" { slots[1].conn.hotbar[0u64].data.name = host.books.name_id("Bob") }
+            }
+            slots[1].conn.held_slot = 0i16
+            let had: Set<i32> = Set.new()
+            for i in 0u64..host.mobs.len() { if host.mobs.mobs.view_of().alive[i] != mc_tick.MOB_GONE { had.insert(host.mobs.mobs.view_of().id[i]) } }
+            let done: str = if asks == "interact" { click_mob(mut slots, 1u64, mi, false, mut host) } else { mob_own_click(mut slots, 1u64, mi, mut host) }
+            for i in 0u64..host.mobs.len() {
+                let mv_new = host.mobs.mobs.view_of()
+                if mv_new.alive[i] != mc_tick.MOB_GONE && !had.contains(mv_new.id[i]) { born.push("${mc_tick.mob_kind_name(mv_new.kind[i])}@0,0,0~0,0,0") }
+            }
+            done
+        },
+        "tick" | "baseTick" | "aiStep" => {
+            let times: i64 = std.num.parse_i64(asked_word(words, "ticks")) catch { _ => 1i64 }
+            for _ in 0i64..times {
+                if asks != "aiStep" {
+                    step_mob_environment(mut slots, mut host)
+                    step_mob_effects(mut slots, mut host)
+                    step_idle_voices(mut slots, mut host)
+                }
+                if asks != "baseTick" {
+                    step_animals(mut slots, mut host)
+                    let _ = move_mobs(mut host)
+                }
+            }
+            ""
+        },
+        "travel" => {
+            let ax: f64 = std.num.parse_f64(asked_word(words, "x")) catch { _ => 0.0 }
+            let az: f64 = std.num.parse_f64(asked_word(words, "z")) catch { _ => 0.0 }
+            let _ = mob_travel(mut host, mi, [ax, 0.0, az], 0.25f32)
+            ""
+        },
+        "doHurtTarget" => {
+            let whom: str = asked_word(words, "whom")
+            if name == "creeper" { "true" } else if name == "armor_stand" || name == "player" { "false" } else if !mob_can_strike(kind) { "cannot" } else {
+                // The player in the scene has only just come and cannot be hurt.
+                if whom == "player" {
+                    mob_winds_up(mut slots, mut host, mi)
+                    "false"
+                } else { yes_no(mob_hurts(mut slots, mut host, mi, asked_target)) }
+            }
+        },
         "hurt" => yes_no(strike_mob(mut slots, mut host, mi, hit, hunted, true) is .Some(_)),
         "actuallyHurt" => {
             let left: f32 = mob_loses(mut host, mi, much, source)
@@ -282,8 +392,8 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
         },
         _ => "?",
     }
-    if answer == "?" {
-        out.push_str("?")
+    if answer == "?" || answer == "cannot" {
+        out.push_str(answer)
         asked_clear(mut host, mut slots)
         return true
     }
@@ -292,11 +402,14 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
     let came_apart: bool = host.drops.items.len() > drops
     if asks == "remove" { seen.insert("removed", asked_word(words, "why")) } else {
         let now = asked_state(host, mi)
+        // Only a tick sets the flames clients see.
+        if !ticking { let _ = now.remove("told.0") }
         for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert(k.clone(), now.lookup(k) ?? "") } }
         if now.contains("removed") && name == "armor_stand" && came_apart { for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } } }
         if !now.contains("removed") { for k in before.keys_view() { if !now.contains(k) { seen.insert(k.clone(), "gone") } } }
     }
     let came: Vec<str> = []
+    for one in born.view_of() { came.push(one.clone()) }
     if turned is .Some(ni) {
         for (k, v) in asked_pairs(asked_state(host, ni)) { seen.insert("new.$k", v.clone()) }
         for k in before.keys_view() { if k.starts_with("ArmorItems") { seen.insert(k.clone(), "gone") } }
@@ -312,6 +425,7 @@ fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionS
     if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
     let heard: str = asked_heard(slots[0].conn.tx.view_of())
     if !heard.is_empty() { seen.insert("heard", heard) }
+    if (asks == "interact" || asks == "mobInteract") && seen.contains("removed") { seen.insert("removed", "discarded") }
     asked_clear(mut host, mut slots)
     asked_say(seen, mut out)
     true
@@ -413,6 +527,13 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     let mv = host.mobs.mobs.view_of()
     let b = std.bytes.Bytes.new()
     write_animal_data(mut b, host, mi)
+    if mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] {
+        if host.mech.mob_exposure[mi].fire_ticks > 0 { out.insert("told.0", "1") }
+        if host.mech.mob_exposure[mi].air != 300 { out.insert("told.1", "${host.mech.mob_exposure[mi].air}") }
+    }
+    let swirls: Vec<str> = []
+    for row in host.mech.mob_effects.view_of() { if row.mob_id == mv.id[mi] { swirls.push("ColorParticleOption") } }
+    if !swirls.is_empty() { out.insert("told.10", "[${std.text.join(swirls, ",")}]") }
     let flags: u8 = hand_flag(host, mv.id[mi]) | (if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 })
     if flags != 0u8 { out.insert("told.15", "$flags") }
     if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { b.push_bytes(look.values.view_of()) }
@@ -436,6 +557,12 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
             let (len, from) = read_varint(raw, at) catch { _ => return }
             said = std.text.from_utf8_slice(raw[from..from + len.to_i64().to_u64()]) catch { _ => "?" }
             at = from + len.to_i64().to_u64()
+        } else if what == 7 {
+            // A stack with nothing beside its item: count, item, and no components added or taken off.
+            let (count, from) = read_varint(raw, at) catch { _ => return }
+            let (item, rest) = read_varint(raw, from) catch { _ => return }
+            said = "${item_name_1211(item)}*$count"
+            at = rest + 2u64
         } else if what == 6 {
             // A name: what it reads as is in the tags.
             out.insert("told.2", pd_str(mob_tags(host, mi), "CustomName").replace("\"", ""))

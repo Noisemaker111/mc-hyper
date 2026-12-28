@@ -1,5 +1,7 @@
 package mhask;
 
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import java.nio.charset.StandardCharsets;
@@ -75,7 +77,9 @@ public class Asker {
             .then(Commands.literal("feed").then(Commands.argument("pos", BlockPosArgument.blockPos())
                 .executes(context -> tell(context.getSource(), feed(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))
             .then(Commands.literal("holds").then(Commands.argument("pos", BlockPosArgument.blockPos())
-                .executes(context -> tell(context.getSource(), holds(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))));
+                .executes(context -> tell(context.getSource(), holds(context.getSource().getLevel(), BlockPosArgument.getBlockPos(context, "pos"))))))
+            .then(Commands.literal("try").then(Commands.argument("command", StringArgumentType.greedyString())
+                .executes(context -> attempt(context.getSource(), StringArgumentType.getString(context, "command")))))));
         if (Boolean.getBoolean("mhask.list")) NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, event -> {
             write(event.getServer());
             try {
@@ -146,6 +150,41 @@ public class Asker {
             if (child.getCommand() != null) add("command", line, "");
             if (depth < 6) commands(child, line, depth + 1);
         }
+    }
+
+    /**
+     * Runs a command as the list names it, `<name>` where it takes an argument: each argument is the first thing the
+     * command itself suggests there, else the first example of its kind. What the command says follows.
+     */
+    private static int attempt(CommandSourceStack source, String listed) {
+        var dispatcher = source.getServer().getCommands().getDispatcher();
+        CommandNode<CommandSourceStack> node = dispatcher.getRoot();
+        StringBuilder line = new StringBuilder();
+        for (String word : listed.split(" ")) {
+            boolean argument = word.startsWith("<");
+            node = node.getChild(argument ? word.substring(1, word.length() - 1) : word);
+            if (node == null) return tell(source, "unrunnable: no " + word);
+            String said = word;
+            if (argument) {
+                String from = line.isEmpty() ? "" : line + " ";
+                said = dispatcher.getCompletionSuggestions(dispatcher.parse(from, source)).join().getList().stream()
+                    .map(suggestion -> suggestion.getText()).sorted().findFirst()
+                    .orElse(((ArgumentCommandNode<CommandSourceStack, ?>) node).getType().getExamples().stream().findFirst().orElse("0"));
+            }
+            line.append(line.isEmpty() ? "" : " ").append(said);
+        }
+        var parsed = dispatcher.parse(line.toString(), source);
+        if (parsed.getReader().canRead() || parsed.getContext().getCommand() == null) return tell(source, "unrunnable: " + line);
+        tell(source, "ran " + line + ": ");
+        // Run here and now: one queued behind this command says its piece after the answer has gone.
+        try {
+            dispatcher.execute(parsed);
+        } catch (CommandSyntaxException e) {
+            tell(source, "refused: " + e.getMessage());
+        } catch (RuntimeException e) {
+            tell(source, "threw " + e.getClass().getName());
+        }
+        return 1;
     }
 
     private static int tell(CommandSourceStack source, String said) {

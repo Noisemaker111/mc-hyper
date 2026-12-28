@@ -2,8 +2,10 @@
 // same answers. The most there is to reach is the list; a thing nobody has asked about does not count.
 //   bun truth-pack/atm10/score.ts                 # build, start the pack on our server, ask, score by kind and by mod
 //   bun truth-pack/atm10/score.ts --out <folder>  # also write score.json, badge.json and README.md there
+//   bun truth-pack/atm10/score.ts --only <families> # ask those only and leave the answers in .runs/atm10-score/
+//   bun truth-pack/atm10/score.ts --join <folder>   # ask nothing: judge the answers of several such parts together
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { CACHE } from "../../door-two/pack.ts";
@@ -12,31 +14,43 @@ import { families, recordedList, RECORDED } from "./questions.ts";
 import { asker, folder, start } from "./server.ts";
 import { judge } from "./judge.ts";
 
-const argv = process.argv.slice(2), out = argv.indexOf("--out") < 0 ? undefined : argv[argv.indexOf("--out") + 1]!;
+const argv = process.argv.slice(2), after = (flag: string) => (argv.indexOf(flag) < 0 ? undefined : argv[argv.indexOf(flag) + 1]!);
+const out = after("--out"), join_ = after("--join");
 const work = join(ROOT, ".runs", "atm10-score"), server = join(work, "mchyper-blood");
 mkdirSync(work, { recursive: true });
 const must = (args: string[], cwd: string) => { if (spawnSync(args[0]!, args.slice(1), { cwd, stdio: "inherit" }).status !== 0) throw new Error(`${args.join(" ")} failed`); };
-must(["blood", "pkg", "fetch"], ROOT);
-must(["blood", "build", "mchyper_blood.main", "--dev", "--opt", "1", "--symbols", "-o", server], join(ROOT, "blood-server", "app"));
+if (!join_) {
+  must(["blood", "pkg", "fetch"], ROOT);
+  must(["blood", "build", "mchyper_blood.main", "--dev", "--opt", "1", "--symbols", "-o", server], join(ROOT, "blood-server", "app"));
+}
 
 const list = recordedList(), all = families(list);
 const stock = new Map(gunzipSync(readFileSync(join(RECORDED, "said.tsv.gz"))).toString().split("\n").filter(Boolean).map((l) => {
   const [thing, answers] = l.split("\t");
   return [thing!, JSON.parse(answers!) as (string | null)[]];
 }));
-const ours = new Map<string, string[]>();
-// A thing that takes the server down is wrong, and the rest are asked of a fresh one.
-let runs = 0;
-const asking = asker(async () => {
-  const { dir, ports } = await folder("score"), log = join(work, `server${++runs}.log`);
-  return start([server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")], dir, ports.rcon, log, 120, { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) });
-}, Date.now() + 250 * 60_000);
-try {
-  await asking.ask(all, 0, ours, (l) => console.log(l));
-} finally {
-  await asking.stop();
+const ours = new Map<string, string[]>(), stops: string[] = [];
+if (join_) {
+  for (const part of new Bun.Glob("**/ours.json").scanSync({ cwd: join_, absolute: true })) {
+    for (const [thing, answers] of JSON.parse(readFileSync(part, "utf8")) as [string, string[]][]) ours.set(thing, answers);
+    const stopped = join(dirname(part), "stops.json");
+    if (existsSync(stopped)) stops.push(...(JSON.parse(readFileSync(stopped, "utf8")) as string[]));
+  }
+} else {
+  // A thing that takes the server down is wrong, and the rest are asked of a fresh one.
+  let runs = 0;
+  const asking = asker(async () => {
+    const { dir, ports } = await folder("score"), log = join(work, `server${++runs}.log`);
+    return start([server, "--pack", dir, "--host", "127.0.0.1", "--port", String(ports.game), "--write-world", "--aot-cache", join(CACHE, "atm10-compiled")], dir, ports.rcon, log, 120, { ...process.env, JAVA_HOME: dirname(dirname(jdk(21))) });
+  }, Date.now() + 250 * 60_000);
+  try {
+    await asking.ask(all, 0, ours, (l) => console.log(l));
+  } finally {
+    await asking.stop();
+  }
+  stops.push(...asking.stops);
+  writeFileSync(join(work, "stops.json"), JSON.stringify(stops));
 }
-const stops = asking.stops;
 if (!ours.size) throw new Error(`our server answered nothing: ${stops.join("; ")}`);
 
 const { passed, parts, wrong, asked } = judge(list, stock, ours);

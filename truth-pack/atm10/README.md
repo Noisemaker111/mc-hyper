@@ -5,6 +5,7 @@ How much of what All the Mods 10's 468 mods register does Hyper MC do as stock N
 ```
 bun truth-pack/atm10/record.ts [family,...]   # recorder: ask stock NeoForge (12 GB), write recorded/; named families only, in parts
 bun truth-pack/atm10/score.ts    # ask our server the same, and compare (16 GB and swap, an hour and more)
+bun truth-pack/atm10/score.ts --join <folder>   # judge the answers of parts asked with --only
 bun truth-pack/atm10/record.ts --mods Mekanism-,appliedenergistics2   # a few jars, on this machine: stock's answers into .runs/
 bun truth-pack/atm10/score.ts --mods create-1 --only recipes   # either of the two: chosen families only
 bun truth-pack/atm10/score.ts --mods Mekanism-,appliedenergistics2    # and ours beside them: the builder's quick check
@@ -17,6 +18,8 @@ The same commands go to both servers over RCON (`questions.ts`): no window, no p
 A recipe no block of the game takes (every mod's own type, stonecutting, smithing, a grid that cannot be laid) is asked with `/mhask recipe <id>` (`ask/Asker.java`, beside the mods on both servers): what the mods' own code holds, assembles and writes of it. It says nothing of the machine that uses it.
 
 A machine (a block that ticks) is filled with power, water, lava and common items through the ports every mod shares (`/mhask feed`), run exactly 60 ticks (`/tick step`), and read back (`/mhask holds`, `data get block`).
+
+A command that takes arguments is typed with the first thing the command itself suggests for each, else the first example of its kind (`/mhask try`).
 
 A network message is asked by joining as a NeoForge client does (`network.ts`): how the server offers it, and whether eight empty bytes of one a client may send leave the player on the server. That reaches the mod's reader, not what its handler does with a good message.
 
