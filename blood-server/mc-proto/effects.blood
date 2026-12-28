@@ -299,28 +299,37 @@ priv fn uncover(mut conn: ConnState, at: u64, id: i32) {
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.addEffect
 pub fn carry_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
-    let found = false
-    for i in 0u64..slots[target].conn.effects.len() {
-        let have: ActiveEffect = slots[target].conn.effects[i]
+    if takes_effect(mut slots[target].conn, e) is .Some(fresh) {
+        did(mut slots[target].conn, Feat { trigger: "effects_changed" })
+        let pkt = effect_packet(slots[target].conn.entity_id, e, fresh)
+        send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
+        if fresh && effect_sound(e.id) is .Some(sound) { play_named(mut slots, slots[target].conn.dimension, sound, SOURCE_PLAYERS, slots[target].conn.x, slots[target].conn.y, slots[target].conn.z, 1.0f32, 1.0f32, 0) }
+    }
+    // Given again, an effect grants its hearts again, even when what they carry already is stronger or longer.
+    if e.id == EFFECT_ABSORPTION {
+        let grants: f32 = std.num.max(slots[target].conn.absorption, (4 * (1 + e.amplifier)).to_f32())
+        slots[target].conn.absorption = std.num.min(grants, absorption_limit(slots[target].conn))
+    }
+}
+
+/// Lays an effect with those a player carries: whether it is a new one, none when they carry a better one already.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance.update
+priv fn takes_effect(mut conn: ConnState, e: ActiveEffect) -> Option<bool> {
+    for i in 0u64..conn.effects.len() {
+        let have: ActiveEffect = conn.effects[i]
         if have.id != e.id { continue }
         if e.amplifier < have.amplifier {
-            if outlasts(e, have) { under_effect(mut slots[target].conn, e) }
-            return
+            if outlasts(e, have) { under_effect(mut conn, e) }
+            return .None
         }
-        if e.amplifier == have.amplifier && !outlasts(e, have) { return }
-        if outlasts(have, e) { under_effect(mut slots[target].conn, have) }
-        slots[target].conn.effects[i] = e
-        found = true
+        if e.amplifier == have.amplifier && !outlasts(e, have) { return .None }
+        if outlasts(have, e) { under_effect(mut conn, have) }
+        conn.effects[i] = e
+        return .Some(false)
     }
-    if !found { slots[target].conn.effects.push(e) }
-    // An accepted effect grants its full allowance. A rejected or weaker
-    // effect must not refill hearts that the player has spent.
-    if e.id == EFFECT_ABSORPTION {
-        slots[target].conn.absorption = absorption_limit(slots[target].conn)
-    }
-    did(mut slots[target].conn, Feat { trigger: "effects_changed" })
-    let pkt = effect_packet(slots[target].conn.entity_id, e, !found)
-    send_packet(mut slots[target].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
+    conn.effects.push(e)
+    .Some(true)
 }
 
 /// An effect the mods' own code left on the player's double, held as it left it: the layer wrote the packet, which goes on to
@@ -415,6 +424,11 @@ pub fn effect_beats(id: i32, amplifier: i32, left: i32) -> bool {
     left % std.num.max(1, every >> std.num.min(amplifier, 31)) == 0
 }
 
+/// Whether an effect without end works on this tick: it counts its bearer's own ticks instead of its own.
+///
+/// @derived net/minecraft/world/effect/MobEffectInstance.tick
+pub fn beats_forever(e: ActiveEffect, lived: i64) -> bool { effect_beats(e.id, e.amplifier, (lived & 2147483647i64).to_i32()) }
+
 /// How often the time left of a long effect is told again.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.tickEffects
@@ -427,6 +441,8 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.effects.is_empty() || !slots[si].conn.acts { continue }
         if slots[si].conn.is_dead {
+            // The body lies for twenty ticks more, and what still holds then does its last (`effects_when_gone`).
+            for e in slots[si].conn.effects.view_of() { if e.ticks < 0 || e.ticks > BODY_GONE_AFTER.to_i32() { slots[si].conn.died_under.push(e) } }
             slots[si].conn.effects.clear()
             slots[si].conn.hidden_effects.clear()
             slots[si].conn.absorption = 0.0f32
@@ -443,17 +459,7 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
                 remove_effect(mut slots[si].conn, e.id)
                 continue
             }
-            let shift: i32 = std.num.min(e.amplifier, 5)
-            if e.id == EFFECT_REGENERATION && effect_beats(e.id, e.amplifier, e.ticks) { heal_player(mut slots[si].conn, 1.0f32) }
-            if e.id == EFFECT_POISON && effect_beats(e.id, e.amplifier, e.ticks) && slots[si].conn.health > 1.0f32 {
-                let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_MAGIC, 0, "was killed by magic")
-            }
-            if e.id == EFFECT_WITHER && effect_beats(e.id, e.amplifier, e.ticks) {
-                let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_WITHER, 0, "withered away")
-            }
-            if e.id == EFFECT_HEAL { heal_player(mut slots[si].conn, (4 << shift).to_f32()) }
-            if e.id == EFFECT_HARM { let _ = apply_damage_to_player(mut slots, si, (6 << shift).to_f32(), DAMAGE_TYPE_MAGIC, 0, "was killed by magic") }
-            if e.id == EFFECT_HUNGER { add_exhaustion(mut slots[si].conn, 0.005f32 * (e.amplifier + 1).to_f32()) }
+            if effect_beats(e.id, e.amplifier, e.ticks) || e.ticks < 0 && beats_forever(e, slots[si].conn.lived) { effect_beat_on_player(mut slots, si, e) }
             if i >= slots[si].conn.effects.len() { continue }
             // An infinite effect never runs down.
             if e.ticks < 0 { continue }

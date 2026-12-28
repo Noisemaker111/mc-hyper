@@ -159,11 +159,15 @@ pub fn add_mob_effect(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64,
     for i in 0u64..host.mech.mob_effects.len() {
         let row: MobEffect = host.mech.mob_effects[i]
         if row.mob_id != eid || row.e.id != e.id { continue }
-        if e.amplifier < row.e.amplifier || e.amplifier == row.e.amplifier && e.ticks <= row.e.ticks { return }
+        if e.amplifier < row.e.amplifier || e.amplifier == row.e.amplifier && !outlasts(e, row.e) { return }
         host.mech.mob_effects[i] = MobEffect { mob_id: eid, e }
         found = true
     }
-    if !found { host.mech.mob_effects.push(MobEffect { mob_id: eid, e }) }
+    if !found {
+        host.mech.mob_effects.push(MobEffect { mob_id: eid, e })
+        let mv = host.mobs.mobs.view_of()
+        if effect_sound(e.id) is .Some(sound) { play_named(mut slots, DIM_OVERWORLD, sound, mob_sound_source(kind), mv.x[mi], mv.y[mi], mv.z[mi], 1.0f32, 1.0f32, 0) }
+    }
     host.entities_dirty = true
     refresh_mob(mut slots, mut host, mi)
 }
@@ -212,23 +216,13 @@ pub fn step_mob_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let row: MobEffect = host.mech.mob_effects[i]
         let e: ActiveEffect = row.e
         if host.mobs.find_index_by_id(row.mob_id) is .Some(mi) {
-            let health: f32 = host.mobs.mobs.view_of().health[mi]
-            let full: f32 = mc_tick.mob_kind_default_health(host.mobs.mobs.view_of().kind[mi])
-            if e.id == EFFECT_REGENERATION && effect_beats(e.id, e.amplifier, e.ticks) && health < full {
-                let mv = host.mobs.mobs.view_of_mut()
-                mv.health[mi] = std.num.min(full, health + 1.0f32)
-                health_changed(mut host.mech, row.mob_id)
-            }
-            if e.id == EFFECT_POISON && effect_beats(e.id, e.amplifier, e.ticks) && health > 1.0f32 {
-                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
-            }
-            if e.id == EFFECT_WITHER && effect_beats(e.id, e.amplifier, e.ticks) {
-                hurt_mob(mut slots, mut host, mi, row.mob_id, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_WITHER, 0, 0, .None)
-            }
+            if effect_beats(e.id, e.amplifier, e.ticks) || e.ticks < 0 && beats_forever(e, host.mobs.mobs.view_of().lived[mi].to_i64()) { effect_beat_on_mob(mut slots, mut host, mi, e) }
         }
-        let live: Option<u64> = host.mobs.find_index_by_id(row.mob_id)
-        if live is .Some(_) && e.ticks > 1 {
-            host.mech.mob_effects[i] = MobEffect { mob_id: row.mob_id, e: ActiveEffect { id: e.id, amplifier: e.amplifier, ticks: e.ticks - 1 } }
+        // A dead one keeps them until its body is gone.
+        let live: Option<u64> = host.mobs.find_body_by_id(row.mob_id)
+        if live is .Some(_) && (e.ticks > 1 || e.ticks < 0) {
+            if e.ticks > 0 { e.ticks -= 1 }
+            host.mech.mob_effects[i] = MobEffect { mob_id: row.mob_id, e }
             i += 1u64
             continue
         }
