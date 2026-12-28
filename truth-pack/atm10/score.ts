@@ -14,6 +14,7 @@ import { jdk, ROOT } from "../../tools/lib/fetch.ts";
 import { families, recordedList, RECORDED } from "./questions.ts";
 import { asker, folder, start } from "./server.ts";
 import { judge } from "./judge.ts";
+import { game } from "./network.ts";
 
 const argv = process.argv.slice(2), after = (flag: string) => (argv.indexOf(flag) < 0 ? undefined : argv[argv.indexOf(flag) + 1]!);
 const out = after("--out"), join_ = after("--join"), keep = after("--keep");
@@ -42,6 +43,8 @@ if (join_) {
   const held = keep && existsSync(keep) ? (JSON.parse(readFileSync(keep, "utf8")) as { ours: [string, string[]][]; stops: string[] }) : undefined;
   for (const [thing, answers] of held?.ours ?? []) ours.set(thing, answers);
   const save = () => { if (keep) writeFileSync(keep, JSON.stringify({ ours: [...ours], stops: asking.stops })); };
+  // A join stalls our server for longer than a drop is waited for, so one player asks at a time: another's join would hide it.
+  game.players = 1;
   // A thing that takes the server down is wrong, and the rest are asked of a fresh one.
   let runs = 0;
   const asking = asker(async () => {
