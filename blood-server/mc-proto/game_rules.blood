@@ -16,6 +16,8 @@ pub struct GameRules {
     pub flat: bool
     /// The flat preset's blocks, one per height from the bottom of the world.
     pub layers: Vec<u32>
+    /// Which of the game's overworlds the ground is, when it is not flat.
+    pub land: overworld.LandKind
     /// What `server.properties` lets be in the world at all: animals, villagers and traders, and new monsters.
     pub animals: bool = true
     pub npcs: bool = true
@@ -32,7 +34,7 @@ pub fn GameRules.new() -> GameRules {
         names.push(all_names[i].clone())
         values.push(all_values[i].clone())
     }
-    GameRules { names, values, difficulty: DIFFICULTY_EASY, flat: false, layers: [] }
+    GameRules { names, values, difficulty: DIFFICULTY_EASY, flat: false, layers: [], land: .Usual }
 }
 
 /// @derived net/minecraft/nbt/CompoundTag.getCompound
@@ -57,7 +59,7 @@ pub fn GameRules.load(world_dir: str) -> GameRules needs { std.sys.Fs } {
     }
     let generator = compound_at(compound_at(compound_at(compound_at(data, "WorldGenSettings"), "dimensions"), "minecraft:overworld"), "generator")
     rules.flat = mc_world.compound_str_or(generator, "type", "") == "minecraft:flat"
-    if rules.flat { read_flat_layers(compound_at(generator, "settings"), mut rules.layers) }
+    if rules.flat { read_flat_layers(compound_at(generator, "settings"), mut rules.layers) } else { rules.land = overworld.land_kind(mc_world.compound_str_or(generator, "settings", "minecraft:overworld")) ?? .Usual }
     move rules
 }
 

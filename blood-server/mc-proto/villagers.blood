@@ -20,6 +20,9 @@ pub struct MerchantTrade {
     pub max_uses: i32
     pub xp: i32
     pub price_multiplier: f32
+    /// How much more it is wanted than it was, and what this customer pays more or less for it.
+    pub demand: i32 = 0
+    pub special: i32 = 0
 }
 
 /// @derived net/minecraft/world/entity/npc/VillagerData
@@ -39,6 +42,15 @@ pub struct VillagerTradeState {
     pub site: Option<mc_world.BlockPos> = .None
     /// The world's age when it may next say what it thinks of an offered payment.
     pub quiet_until: i64 = 0i64
+    pub gossips: Vec<Gossip> = []
+    /// When it last forgot, filled its shelves and looked at them, and how often it filled them today.
+    pub last_fade: i64 = 0i64
+    pub last_gossip: i64 = 0i64
+    pub last_restock: i64 = 0i64
+    pub last_check: i64 = 0i64
+    pub restocks: i32 = 0
+    /// What it has eaten.
+    pub food: i32 = 0
 }
 
 /// How long a villager keeps quiet between two answers.
@@ -61,7 +73,7 @@ priv fn registry_word(words: str, at: i32) -> str {
 }
 
 /// @derived net/minecraft/core/Registry.getId
-priv fn place_of(words: str, name: str) -> i32 {
+fn place_of(words: str, name: str) -> i32 {
     let short: str = name.replace("minecraft:", "")
     let at: i32 = 0
     for w in words.split(" ") {
@@ -92,7 +104,7 @@ priv fn table_stack(text: str) -> ItemStack {
 /// Two more offers of the villager's own level, drawn without repeats.
 ///
 /// @derived net/minecraft/world/entity/npc/AbstractVillager.addOffersFromItemListings
-priv fn add_offers(mut v: VillagerTradeState, mut r: JavaRandom) {
+fn add_offers(mut v: VillagerTradeState, mut r: JavaRandom) {
     let rows: Vec<str> = []
     for line in VILLAGER_TRADES_1211.split("\n") {
         if line.starts_with("${v.job}|${v.level}|") { rows.push(line.clone()) }
@@ -172,7 +184,7 @@ pub fn reward_trade(mut host: WorldHost, villager_eid: i32, mut v: VillagerTrade
 }
 
 /// @derived net/minecraft/world/entity/npc/AbstractVillager.isTrading
-priv fn is_trading(slots: Vec<SessionSlot>, villager_eid: i32) -> bool {
+fn is_trading(slots: Vec<SessionSlot>, villager_eid: i32) -> bool {
     for i in 0u64..slots.len() {
         if slots[i].active && slots[i].conn.open_container_kind == CONTAINER_MERCHANT && slots[i].conn.open_merchant_eid == villager_eid { return true }
     }
@@ -266,6 +278,7 @@ priv fn give_jobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
 /// @derived net/minecraft/world/entity/npc/Villager.customServerAiStep
 pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     if host.world_age % JOB_EVERY_TICKS == 0i64 { give_jobs(mut slots, mut host) }
+    step_villager_stock(mut slots, mut host)
     for i in 0u64..slots.len() {
         let eid: i32 = slots[i].conn.last_merchant
         if !slots[i].active || eid == 0 { continue }
@@ -278,6 +291,8 @@ pub fn step_villagers(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let .Some(v) = host.mech.villagers.remove(eid) else { continue }
         let thanks: bool = v.thanks
         v.thanks = false
+        if thanks { v.thinks(gossip_about(slots[i].conn.uuid.view_of()), "trade") }
+        if !trading { v.see_off() }
         let risen: bool = v.rising == 1 && !trading
         if v.rising > 0 && !trading { v.rising -= 1 }
         if risen {
@@ -351,6 +366,21 @@ pub fn villager_from_tags(tags: anvil.NbtCompound, mut books: BookStore) -> Vill
         v.level = std.num.clamp((pd_int(data, "level") ?? 1i64).to_i32(), 1, 5)
     }
     v.xp = (pd_int(tags, "Xp") ?? 0i64).to_i32()
+    v.food = (pd_int(tags, "FoodLevel") ?? 0i64).to_i32()
+    v.last_restock = pd_int(tags, "LastRestock") ?? 0i64
+    v.last_fade = pd_int(tags, "LastGossipDecay") ?? 0i64
+    v.restocks = (pd_int(tags, "RestocksToday") ?? 0i64).to_i32()
+    if tags.find_index("Gossips") is .Some(gi) && tags.entries[gi].tag is .List { list: said } {
+        for one in said.items.view_of() {
+            let .Compound { compound: g } = one else { continue }
+            let .Some(kind) = gossip_kind(pd_str(g, "Type")) else { continue }
+            let .Some(ti) = g.find_index("Target") else { continue }
+            let .IntArray { items: who } = g.entries[ti].tag else { continue }
+            if who.len() == 4u64 { put_gossip(mut v.gossips, Gossip { about: [who[0u64], who[1u64], who[2u64], who[3u64]], kind, value: (pd_int(g, "Value") ?? 0i64).to_i32() }) }
+        }
+    }
+    let kept_site = tag_compound(tag_compound(tag_compound(tag_compound(tags, "Brain"), "memories"), "minecraft:job_site"), "value")
+    if kept_site.find_index("pos") is .Some(pi) && kept_site.entries[pi].tag is .IntArray { items: p } && p.len() == 3u64 { v.site = .Some(mc_world.BlockPos { x: p[0u64], y: p[1u64], z: p[2u64] }) }
     let offers = tag_compound(tags, "Offers")
     let .Some(at) = offers.find_index("Recipes") else { return v }
     let .List { list } = offers.entries[at].tag else { return v }
@@ -367,6 +397,8 @@ pub fn villager_from_tags(tags: anvil.NbtCompound, mut books: BookStore) -> Vill
             max_uses: (pd_int(c, "maxUses") ?? 4i64).to_i32(),
             xp: (pd_int(c, "xp") ?? 1i64).to_i32(),
             price_multiplier: (pd_float(c, "priceMultiplier") ?? 0.0).to_f32(),
+            demand: (pd_int(c, "demand") ?? 0i64).to_i32(),
+            special: (pd_int(c, "specialPrice") ?? 0i64).to_i32(),
         })
     }
     v
@@ -393,6 +425,16 @@ pub fn push_villager_tags(mut out: anvil.NbtCompound, v: VillagerTradeState, boo
     data.push("level", anvil.NbtTag.Int { v: v.level })
     out.push("VillagerData", anvil.NbtTag.Compound { compound: move data })
     out.push("Xp", anvil.NbtTag.Int { v: v.xp })
+    out.push("FoodLevel", anvil.NbtTag.Byte { v: v.food.to_i8() })
+    out.push("LastRestock", anvil.NbtTag.Long { v: v.last_restock })
+    out.push("LastGossipDecay", anvil.NbtTag.Long { v: v.last_fade })
+    out.push("RestocksToday", anvil.NbtTag.Int { v: v.restocks })
+    let said: Vec<anvil.NbtTag> = []
+    for g in v.gossips.view_of() {
+        let who: Vec<i32> = [g.about[0u64], g.about[1u64], g.about[2u64], g.about[3u64]]
+        said.push(nbt_group([("Target", anvil.NbtTag.IntArray { items: move who }), ("Type", nbt_word(gossip_name(g.kind))), ("Value", anvil.NbtTag.Int { v: g.value })]))
+    }
+    out.push("Gossips", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move said) })
     if v.trades.is_empty() { return }
     let rows: Vec<anvil.NbtTag> = []
     for i in 0u64..v.trades.len() {
@@ -406,8 +448,8 @@ pub fn push_villager_tags(mut out: anvil.NbtCompound, v: VillagerTradeState, boo
         c.push("rewardExp", anvil.NbtTag.Byte { v: 1i8 })
         c.push("xp", anvil.NbtTag.Int { v: t.xp })
         c.push("priceMultiplier", anvil.NbtTag.Float { v: t.price_multiplier })
-        c.push("specialPrice", anvil.NbtTag.Int { v: 0 })
-        c.push("demand", anvil.NbtTag.Int { v: 0 })
+        c.push("specialPrice", anvil.NbtTag.Int { v: t.special })
+        c.push("demand", anvil.NbtTag.Int { v: t.demand })
         rows.push(anvil.NbtTag.Compound { compound: move c })
     }
     let offers = anvil.NbtCompound.with_capacity(1u64)

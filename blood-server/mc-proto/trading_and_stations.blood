@@ -33,9 +33,9 @@ pub fn encode_merchant_offers(
         write_i32_be(mut out, tr.uses)
         write_i32_be(mut out, tr.max_uses)
         write_i32_be(mut out, tr.xp)
-        write_i32_be(mut out, 0) // special_price
+        write_i32_be(mut out, tr.special)
         write_f32_be(mut out, tr.price_multiplier)
-        write_i32_be(mut out, 0) // demand
+        write_i32_be(mut out, tr.demand)
     }
     write_varint(mut out, state.level)
     write_varint(mut out, state.xp)
@@ -85,12 +85,21 @@ pub fn open_villager_trading(
         return false
     }
 
+    // One customer at a time.
+    if is_trading(slots, villager_eid) { return false }
     count(mut slots[actor_idx].conn, "talked_to_villager", 1)
     if !ready_offers(mut host, villager_eid) {
         // Without a job it only shakes its head.
         note_sound(mut host, DIM_OVERWORLD, (mv.x[midx], mv.y[midx], mv.z[midx]), sound_id("entity.villager.no"), SOURCE_NEUTRAL, (1.0f32, 1.0f32), 0)
         return false
     }
+    // It names its prices to whoever comes.
+    if host.mech.villagers.remove(villager_eid) is .Some(v) {
+        v.see_off()
+        v.greet(gossip_about(slots[actor_idx].conn.uuid.view_of()), effect_level(slots[actor_idx].conn, EFFECT_HERO_OF_THE_VILLAGE))
+        host.mech.villagers.insert(villager_eid, move v)
+    }
+    slots[actor_idx].conn.last_merchant = villager_eid
     let .Some(vt) = host.mech.villagers.get_view(villager_eid) else {
         return false
     }
@@ -127,7 +136,7 @@ priv fn refresh_merchant_output(mut conn: ConnState, host: WorldHost) {
     }
     let s0 = conn.station_slots[0]
     let s1 = conn.station_slots[1]
-    let ok_a: bool = s0.item_id == tr.cost_a.item_id && s0.count >= tr.cost_a.count
+    let ok_a: bool = s0.item_id == tr.cost_a.item_id && s0.count >= tr.price().count
     let ok_b: bool = tr.cost_b.is_empty() || (s1.item_id == tr.cost_b.item_id && s1.count >= tr.cost_b.count)
     if ok_a && ok_b {
         conn.station_slots[2] = tr.output
@@ -236,7 +245,7 @@ pub fn handle_merchant_container_click(mut conn: ConnState, pkt: ClickContainerP
                     && conn.carried.count + out_st.count <= out_st.limit()
             }
             if can_take && tr.uses < tr.max_uses {
-                conn.station_slots[0].count -= tr.cost_a.count
+                conn.station_slots[0].count -= tr.price().count
                 if conn.station_slots[0].count <= 0 {
                     conn.station_slots[0] = ItemStack.empty()
                 }

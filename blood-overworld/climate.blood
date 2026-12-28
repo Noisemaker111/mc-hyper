@@ -4,6 +4,7 @@ namespace overworld
 
 /// The climate of one world.
 pub struct Climate {
+    plan: ClimatePlan
     noises: NoiseTable
     /// The search tree as `dropin.climate_search` reads it.
     bounds: Vec<f64>
@@ -28,7 +29,11 @@ priv fn widen(mut bounds: Vec<f64>, over: u64, from: u64) {
 }
 
 /// @derived net/minecraft/world/level/levelgen/RandomState.<init>
-pub fn Climate.new(seed: i64) -> Climate {
+pub fn Climate.new(seed: i64) -> Climate { Climate.of_kind(seed, .Usual) }
+
+/// @derived net/minecraft/world/level/levelgen/RandomState.<init>
+pub fn Climate.of_kind(seed: i64, kind: LandKind) -> Climate {
+    let plan = climate_plan(kind)
     let nodes: u64 = TREE_NEXT.len()
     let bounds: Vec<f64> = Vec.filled<f64>(nodes * 16u64, 0.0)
     let next: Vec<i32> = Vec.with_capacity<i32>(nodes)
@@ -59,15 +64,16 @@ pub fn Climate.new(seed: i64) -> Climate {
         }
     }
     Climate {
-        noises: NoiseTable.new(world_random(seed), CLIMATE_NOISES[0..CLIMATE_NOISES.len()]),
+        noises: NoiseTable.new(world_random(seed), plan.noises.view_of()),
         bounds,
         next,
         biome,
-        m: Vec.filled<f64>(CLIMATE_DOUBLES, 0.0),
-        w: Vec.filled<i32>(CLIMATE_INTS, 0),
+        m: Vec.filled<f64>(plan.doubles, 0.0),
+        w: Vec.filled<i32>(plan.ints, 0),
         last: -1i64,
         kept: Vec.filled<u8>(1572864u64, 0u8),
         kept_keys: Vec.filled<i64>(1024u64, std.i64.MIN),
+        plan: move plan,
     }
 }
 
@@ -94,11 +100,11 @@ pub fn Climate.columns(mut c: Climate, xs: [i32; 16], zs: [i32; 16]) -> [f64; 96
         c.m[32u64 + i] = zs[i].to_f64()
     }
     let g: [i32; 8] = [16, 0, 0, 0, 4, 8, 0, 0]
-    dropin.probe(g, CLIMATE_CODE, CLIMATE_K, CLIMATE_REGIONS, CLIMATE_NOISE, c.noises.octaves.view_of(), c.noises.permutations.view_of(), CLIMATE_SPLINES, CLIMATE_SPLINE_VALUES,
+    dropin.probe(g, c.plan.code.view_of(), c.plan.k.view_of(), c.plan.regions.view_of(), c.plan.noise.view_of(), c.noises.octaves.view_of(), c.noises.permutations.view_of(), c.plan.splines.view_of(), c.plan.spline_values.view_of(),
         16u64, mut c.m, mut c.w)
     let out: [f64; 96] = [0.0; 96]
     for i in 0u64..16u64 {
-        for v in 0u64..6u64 { out[i * 6u64 + v] = c.m[CLIMATE_OUT[v].to_i64().to_u64() + i] }
+        for v in 0u64..6u64 { out[i * 6u64 + v] = c.m[c.plan.out[v].to_i64().to_u64() + i] }
     }
     out
 }
