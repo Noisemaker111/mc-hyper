@@ -1,0 +1,286 @@
+/// What effects do besides changing attributes: at each of their beats, at once out of a bottle, when their bearer is hurt, and when
+/// their bearer is dead and gone.
+///
+/// @derived net/minecraft/world/effect/MobEffect
+namespace mc_proto
+
+priv const EFFECT_WIND_CHARGED: i32 = 35
+priv const EFFECT_WEAVING: i32 = 36
+priv const EFFECT_OOZING: i32 = 37
+priv const EFFECT_INFESTED: i32 = 38
+
+/// What is heard as an effect comes over somebody.
+///
+/// @derived net/minecraft/world/effect/MobEffect.onEffectAdded
+pub fn effect_sound(id: i32) -> Option<str> {
+    match id {
+        30 => .Some("event.mob_effect.bad_omen"),
+        33 => .Some("event.mob_effect.trial_omen"),
+        34 => .Some("event.mob_effect.raid_omen"),
+        _ => .None,
+    }
+}
+
+/// One beat of an effect on a player.
+///
+/// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/RegenerationMobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/PoisonMobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/WitherMobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/HungerMobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/SaturationMobEffect.applyEffectTick
+pub fn effect_beat_on_player(mut slots: Vec<SessionSlot>, si: u64, e: ActiveEffect) {
+    match e.id {
+        9 => heal_player(mut slots[si].conn, 1.0f32),
+        18 => if slots[si].conn.health > 1.0f32 { let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_MAGIC, 0, "was killed by magic") },
+        19 => { let _ = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_WITHER, 0, "withered away") },
+        5 => heal_player(mut slots[si].conn, doubled(4, e.amplifier)),
+        6 => { let _ = apply_damage_to_player(mut slots, si, doubled(6, e.amplifier), DAMAGE_TYPE_MAGIC, 0, "was killed by magic") },
+        16 => add_exhaustion(mut slots[si].conn, 0.005f32 * (e.amplifier + 1).to_f32()),
+        22 => {
+            let more: i32 = e.amplifier + 1
+            slots[si].conn.food = std.num.min(slots[si].conn.food + more, 20)
+            slots[si].conn.saturation = std.num.min(slots[si].conn.saturation + more.to_f32() * 2.0f32, slots[si].conn.food.to_f32())
+        },
+        _ => {},
+    }
+}
+
+/// Java's `<<`: the count wraps at thirty-two.
+///
+/// @derived net/minecraft/world/effect/HealOrHarmMobEffect.applyEffectTick
+@overflow(wrap)
+priv fn doubled(base: i32, by: i32) -> f32 { std.num.max(base << (by & 31), 0).to_f32() }
+
+/// One beat of an effect on the mob in slot `mi`. Healing harms the undead, and harming heals them.
+///
+/// @derived net/minecraft/world/effect/MobEffect.applyEffectTick
+/// @derived net/minecraft/world/effect/HealOrHarmMobEffect.applyEffectTick
+pub fn effect_beat_on_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, e: ActiveEffect) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, health): (i32, u8, f32) = (mv.id[mi], mv.kind[mi], mv.health[mi])
+    match e.id {
+        9 => mob_heals(mut host, mi, 1.0f32),
+        18 => if health > 1.0f32 { hurt_mob(mut slots, mut host, mi, eid, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None) },
+        19 => hurt_mob(mut slots, mut host, mi, eid, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_WITHER, 0, 0, .None),
+        5 | 6 => {
+            if (e.id == EFFECT_HARM) == mob_is_undead(kind) { mob_heals(mut host, mi, doubled(4, e.amplifier)) } else {
+                hurt_mob(mut slots, mut host, mi, eid, doubled(6, e.amplifier), 0.0, 0.0, 0.0, DAMAGE_TYPE_MAGIC, 0, 0, .None)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A mob gets some health back, never past its most.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.heal
+pub fn mob_heals(mut host: WorldHost, mi: u64, much: f32) {
+    let most: f32 = mob_attribute(mut host, mi, ATTR_MAX_HEALTH).to_f32()
+    let mv = host.mobs.mobs.view_of_mut()
+    let had: f32 = mv.health[mi]
+    if had <= 0.0f32 || had >= most { return }
+    mv.health[mi] = std.num.min(most, had + much)
+    let eid: i32 = mv.id[mi]
+    host.entities_dirty = true
+    health_changed(mut host.mech, eid)
+}
+
+/// Somebody under effects: how tall they are, where they look, and whose dice they roll.
+priv struct Bearer {
+    at: Reached
+    tall: f64
+    yaw: f64
+    pitch: f64
+    player: Option<u64>
+    mob: Option<u64>
+}
+
+priv fn bearer(slots: Vec<SessionSlot>, host: WorldHost, id: i32) -> Option<Bearer> {
+    let .Some(at) = reached(slots, host, id) else { return .None }
+    if slot_of(slots, id) is .Some(si) {
+        return .Some(Bearer { at, tall: if slots[si].conn.sneaking { 1.5 } else { 1.8 }, yaw: slots[si].conn.yaw.to_f64(), pitch: slots[si].conn.pitch.to_f64(), player: .Some(si), mob: .None })
+    }
+    let .Some(mi) = mob_with_id(host, id) else { return .None }
+    let mv = host.mobs.mobs.view_of()
+    .Some(Bearer { at, tall: mob_height(mv.kind[mi]), yaw: mv.yaw[mi].to_f64(), pitch: mv.pitch[mi].to_f64(), player: .None, mob: .Some(mi) })
+}
+
+priv fn own_dice(slots: Vec<SessionSlot>, host: WorldHost, who: Bearer) -> JavaRandom {
+    if who.player is .Some(si) { return slots[si].conn.personal }
+    if who.mob is .Some(mi) { mob_dice(host, mi) } else { host.dice }
+}
+
+priv fn return_dice(mut slots: Vec<SessionSlot>, mut host: WorldHost, who: Bearer, r: JavaRandom) {
+    if who.player is .Some(si) { slots[si].conn.personal = r }
+    if who.mob is .Some(mi) { keep_dice(mut host, mi, r) }
+}
+
+/// Whoever carries Infested may shed silverfish when hurt.
+///
+/// @derived net/minecraft/world/effect/InfestedMobEffect.onMobHurt
+pub fn effects_when_hurt(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, carried: [ActiveEffect]) {
+    for e in carried {
+        if e.id != EFFECT_INFESTED { continue }
+        let .Some(who) = bearer(slots, host, id) else { return }
+        let r: JavaRandom = own_dice(slots, host, who)
+        let n: i32 = if next_float(mut r) <= 0.1f32 { 1 + java_next_int(mut r, 2) } else { 0 }
+        for _ in 0i32..n {
+            let turn: f64 = (next_float(mut r) * 3.1415927f32 - 1.5707964f32).to_f64()
+            let (yaw, pitch): (f64, f64) = (who.yaw * DEG, who.pitch * DEG)
+            let ahead: [f64; 3] = [0.0 - std.f64.sin(yaw) * std.f64.cos(pitch) * 0.3, 0.0 - std.f64.sin(pitch) * 0.45, std.f64.cos(yaw) * std.f64.cos(pitch) * 0.3]
+            let .Some(kind) = mc_tick.parse_mob_kind("silverfish") else { return }
+            let faces: f32 = next_float(mut host.dice) * 360.0f32
+            let born: i32 = host.put_mob(kind, who.at.x, who.at.y + who.tall / 2.0, who.at.z, 0)
+            let .Some(ni) = host.mobs.find_index_by_id(born) else { continue }
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.yaw[ni] = faces
+            mv.vx[ni] = ahead[0u64] * std.f64.cos(turn) + ahead[2u64] * std.f64.sin(turn)
+            mv.vy[ni] = ahead[1u64]
+            mv.vz[ni] = ahead[2u64] * std.f64.cos(turn) - ahead[0u64] * std.f64.sin(turn)
+            play_named(mut slots, DIM_OVERWORLD, "entity.silverfish.hurt", mob_sound_source(kind), who.at.x, who.at.y + who.tall / 2.0, who.at.z, 1.0f32, 1.0f32, 0)
+        }
+        return_dice(mut slots, mut host, who, r)
+    }
+}
+
+/// What the effects somebody died under leave where they lay, once the body is gone: a burst of wind, cobwebs, slimes.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.triggerOnDeathMobEffects
+pub fn effects_when_gone(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, dim: u8, carried: [ActiveEffect]) {
+    for e in carried {
+        let .Some(who) = bearer(slots, host, id) else { return }
+        match e.id {
+            EFFECT_WIND_CHARGED => {
+                let r: JavaRandom = own_dice(slots, host, who)
+                let power: f32 = 3.0f32 + next_float(mut r) * 2.0f32
+                return_dice(mut slots, mut host, who, r)
+                gust(mut slots, mut host, Blast { dim, x: who.at.x, y: who.at.y + who.tall / 2.0, z: who.at.z, source: 0, power, wind: 1.0f32, heard: sound_id("entity.breeze.wind_burst") })
+            },
+            EFFECT_WEAVING => if who.player.is_some() || host.rules.is_on("mobGriefing") { weave(mut slots, mut host, who, dim) },
+            EFFECT_OOZING => ooze(mut slots, mut host, who, dim),
+            _ => {},
+        }
+    }
+}
+
+/// Two or three cobwebs on firm ground around the body, out of fifteen places looked at.
+///
+/// @derived net/minecraft/world/effect/WeavingMobEffect.spawnCobwebsRandomlyAround
+priv fn weave(mut slots: Vec<SessionSlot>, mut host: WorldHost, who: Bearer, dim: u8) {
+    let r: JavaRandom = own_dice(slots, host, who)
+    let most: u64 = (2 + java_next_int(mut r, 2)).to_i64().to_u64()
+    let under = mc_world.BlockPos { x: floor_f64_i32(who.at.x), y: floor_f64_i32(who.at.y - 0.00001), z: floor_f64_i32(who.at.z) }
+    let webs: Vec<mc_world.BlockPos> = []
+    let was: u8 = host.tick_sched.dim
+    host.swap_dim(dim)
+    host.tick_sched.dim = dim
+    for _ in 0i32..15i32 {
+        let x: i32 = under.x - 1 + java_next_int(mut r, 3)
+        let y: i32 = under.y - 1 + java_next_int(mut r, 3)
+        let z: i32 = under.z - 1 + java_next_int(mut r, 3)
+        let at = mc_world.BlockPos { x, y, z }
+        if webs.contains(at) || !gives_place(host, get_block_or_air(host, at)) || !sturdy(host, get_block_or_air(host, mc_world.BlockPos { x, y: y - 1, z }), UP) { continue }
+        webs.push(at)
+        if webs.len() >= most { break }
+    }
+    for at in webs.view_of() {
+        let _ = put_state(mut host, at, block_named("cobweb"), 3u32)
+        note_level_event(mut host, 3018, at, 0)
+    }
+    host.tick_sched.dim = was
+    host.swap_dim(dim)
+    return_dice(mut slots, mut host, who, r)
+}
+
+/// Two slimes of the middle size, as far as the cramming rule leaves room for them.
+///
+/// @derived net/minecraft/world/effect/OozingMobEffect.numberOfSlimesToSpawn
+priv fn ooze(mut slots: Vec<SessionSlot>, mut host: WorldHost, who: Bearer, dim: u8) {
+    if dim != DIM_OVERWORLD { return }
+    let r: JavaRandom = own_dice(slots, host, who)
+    let room: i32 = host.rules.number("maxEntityCramming").to_i64().to_i32()
+    let near: i32 = 0
+    let mv = host.mobs.mobs.view_of()
+    let half: f64 = if who.mob is .Some(mi) { mob_width(mv.kind[mi]) / 2.0 } else { 0.3 }
+    for i in 0u64..host.mobs.len() {
+        if mv.alive[i] == mc_tick.MOB_GONE || mv.id[i] == who.at.id || mc_tick.mob_kind_name(mv.kind[i]) != "slime" { continue }
+        let reach: f64 = half + 2.0 + mob_width(mv.kind[i]) / 2.0
+        if (mv.x[i] - who.at.x).abs() < reach && (mv.z[i] - who.at.z).abs() < reach && mv.y[i] < who.at.y + who.tall + 2.0 && mv.y[i] + mob_height(mv.kind[i]) > who.at.y - 2.0 { near += 1 }
+    }
+    let n: i32 = if room < 1 { 2 } else { std.num.clamp(room - near, 0, 2) }
+    for _ in 0i32..n {
+        let faces: f32 = next_float(mut r) * 360.0f32
+        if new_cube(mut host, "slime", 2, who.at.x, who.at.y + 0.5, who.at.z) is .Some(ni) {
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.yaw[ni] = faces
+        }
+    }
+    return_dice(mut slots, mut host, who, r)
+}
+
+/// A slime or a magma cube of a size, put in the world.
+///
+/// @derived net/minecraft/world/entity/monster/Slime.setSize
+priv fn new_cube(mut host: WorldHost, name: str, size: i32, x: f64, y: f64, z: f64) -> Option<u64> {
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return .None }
+    let eid: i32 = host.put_mob(kind, x, y, z, 0)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return .None }
+    let tags = mob_tags(host, mi)
+    tags.set("Size", anvil.NbtTag.Int { v: size - 1 })
+    size_strengths(mut tags, name)
+    tags.set("Health", anvil.NbtTag.Float { v: (size * size).to_f32() })
+    be_as_tagged(mut host, mi, move tags)
+    .Some(mi)
+}
+
+/// A dead slime or magma cube bigger than the smallest falls apart into two to four of half its size.
+///
+/// @derived net/minecraft/world/entity/monster/Slime.remove
+pub fn cube_splits(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    if name != "slime" && name != "magma_cube" { return }
+    let (eid, x, y, z): (i32, f64, f64, f64) = (mv.id[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let size: i32 = cube_size(host, eid)
+    if size <= 1 { return }
+    let was = mob_tags(host, mi)
+    let apart: f32 = 0.52f32 * size.to_f32() / 2.0f32
+    let r: JavaRandom = mob_dice(host, mi)
+    let n: i32 = 2 + java_next_int(mut r, 3)
+    for i in 0i32..n {
+        let dx: f32 = ((i % 2).to_f32() - 0.5f32) * apart
+        let dz: f32 = ((i / 2).to_f32() - 0.5f32) * apart
+        let faces: f32 = next_float(mut r) * 360.0f32
+        let .Some(ni) = new_cube(mut host, name, size / 2, x + dx.to_f64(), y + 0.5, z + dz.to_f64()) else { continue }
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.yaw[ni] = faces
+        let tags = mob_tags(host, ni)
+        for key in ["CustomName", "CustomNameVisible", "NoAI", "Invulnerable", "PersistenceRequired"] { if was.get_view(key) is .Some(tag) { tags.set(key.clone(), tag.to_owned()) } }
+        be_as_tagged(mut host, ni, move tags)
+    }
+    keep_dice(mut host, mi, r)
+}
+
+/// What a tick owes to players' effects: silverfish for the blows they took, and what is left once a dead one is gone.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.remove
+pub fn step_players_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        let due: u32 = std.mem.replace(mut slots[si].conn.hurt_infested, 0u32)
+        let id: i32 = slots[si].conn.entity_id
+        for _ in 0u32..due { effects_when_hurt(mut slots, mut host, id, [ActiveEffect { id: EFFECT_INFESTED, amplifier: 0, ticks: 1 }]) }
+        if slots[si].conn.is_dead && slots[si].conn.lived - slots[si].conn.last_hurt_at >= BODY_GONE_AFTER { player_gone(mut slots, mut host, si) }
+    }
+}
+
+/// A dead player's body is gone: what they died under does its last.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.triggerOnDeathMobEffects
+pub fn player_gone(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64) {
+    let last: Vec<ActiveEffect> = std.mem.replace(mut slots[si].conn.died_under, [])
+    if last.is_empty() { return }
+    let (id, dim): (i32, u8) = (slots[si].conn.entity_id, slots[si].conn.dimension)
+    effects_when_gone(mut slots, mut host, id, dim, last.view_of())
+}

@@ -165,6 +165,7 @@ pub fn take_damage(
         count(mut slots[target_idx].conn, "damage_absorbed", tenths(absorbed))
     }
     let taken = after_armor - absorbed
+    if effect_level(slots[target_idx].conn, EFFECT_INFESTED) > 0 { slots[target_idx].conn.hurt_infested += 1u32 }
     let next_hp: f32 = slots[target_idx].conn.health - taken
     if next_hp < 0.0f32 {
         next_hp = 0.0f32
@@ -468,6 +469,8 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         if kb_y != 0.0 { host.mech.mob_seen[mi].impulse = true }
     }
     after_blow(mut slots, mut host, mi, name, hit, had)
+    let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), target_eid)
+    effects_when_hurt(mut slots, mut host, target_eid, carried.view_of())
     .Some(killed)
 }
 
@@ -552,6 +555,7 @@ pub fn step_hurt_cooldowns(mut slots: Vec<SessionSlot>) {
 pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     step_hunger(mut slots, host)
     step_gear(mut slots, mut host)
+    step_players_effects(mut slots, mut host)
     step_burning(mut slots, host)
     step_ground_under_players(mut slots, mut host)
     step_environment(mut slots, host)
