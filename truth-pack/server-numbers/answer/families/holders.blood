@@ -11,7 +11,7 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let middle = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     let at: mc_world.BlockPos = middle
     for up in 0i32..3i32 { if peek(host, DIM_OVERWORLD, off(middle, 0, up, 0)) == state { at = off(middle, 0, up, 0); break } }
-    if holds != "{}" {
+    if holds != "{}" || block_entity_kind_for_state(state).is_some() {
         let .Some(tags) = read_snbt(holds) else { out.push_byte(63u8); return true }
         if !install_block_data(tags, state, DIM_OVERWORLD, at, mut host) { out.push_byte(63u8); return true }
     }
@@ -25,9 +25,38 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let told = told_of_block(mut host, DIM_OVERWORLD, at)
     seen.insert("tells", "${told.is_some()}")
     if told is .Some((_, tag)) { for e in tag.entries.view_of() { asked_flat_one("told.${e.name}", e.tag, mut seen) } }
+    if host.block_entities.get_index(at) is .Some(i) { container_questions(host, i, mut seen) }
     asked_say(seen, mut out)
     host.block_entities.empty_at(at)
     keep_pack_tile(mut host, at, .None)
     host.block_entities = BlockEntityStore.new()
     true
+}
+/// AskHolders.keeps uses the container, then its sided interface when present.
+priv fn container_questions(host: WorldHost, at: u64, mut seen: Map<str, str>) {
+    let be = host.block_entities.entries[at]
+    if !be.kind.holds_stacks() || be.kind == .Lectern { return }
+    seen.insert("places", "${be.slots.len()}")
+    seen.insert("most", "${container_limit(be.kind)}")
+    let tests: Vec<str> = []
+    for name in ["diamond", "coal", "bucket", "potion", "blaze_powder", "nether_wart", "raw_iron", "shulker_box", "book", "written_book", "music_disc_cat", "lava_bucket"] {
+        let item = asked_item(name)
+        let bits = "$name:"
+        for slot in 0u64..be.slots.len() { bits.push(if container_takes(host, at, slot, item) { "1" } else { "0" }) }
+        tests.push(move bits)
+    }
+    seen.insert("takes", std.text.join(tests, ","))
+    let coal = asked_item("coal")
+    let bucket = asked_item("bucket")
+    for face in DOWN..(EAST + 1u64) {
+        let .Some(order) = face_slots(be, face) else { continue }
+        let slots: Vec<str> = []
+        for n in order.view_of() {
+            let part = "$n"
+            if through_face(host, at, n, coal) { part.push("+") }
+            if out_of_face(be.kind, n, bucket.item_id, face) { part.push("-") }
+            slots.push(move part)
+        }
+        seen.insert("side-${way_name(face)}", std.text.join(slots, ","))
+    }
 }
