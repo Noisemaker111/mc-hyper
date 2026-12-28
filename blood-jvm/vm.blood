@@ -156,7 +156,9 @@ pub struct LoadedClass {
     pub super_id: Option<u32>
     pub interface_names: Vec<str>
     pub access_flags: u16
+    /// The constants the VM reads, and the place of each constant-pool index among them (`cp_slot`).
     pub cp_resolved: Vec<ResolvedCp>
+    pub cp_at: Vec<u16>
     pub bootstrap_methods: Vec<ResolvedBsm>
     pub fields_meta: Vec<LoadedFieldMeta>
     pub own_instance_fields: Vec<OwnFieldSpec>
@@ -173,6 +175,17 @@ pub struct LoadedClass {
     pub source_file: str
     /// Annotation and `Exceptions` attributes (`annotations.blood`).
     pub reflect: ReflectAttrs
+}
+
+/// Where `cp_resolved` has the constant at constant-pool index `idx`.
+/// @derived JVMS §4.4
+pub fn LoadedClass.cp_slot(c: LoadedClass, idx: u64) -> u64 { c.cp_at.view_of()[idx].to_u64() }
+
+/// A constant the class file does not have, at the next constant-pool index.
+/// @derived JVMS §4.4
+pub fn LoadedClass.add_cp(mut c: LoadedClass, move entry: ResolvedCp) {
+    c.cp_at.push(c.cp_resolved.len().to_u16())
+    c.cp_resolved.push(move entry)
 }
 
 // ── Mutable VM execution state ──────────────────────────────────────────────

@@ -388,7 +388,7 @@ pub fn str_utf16_char_at(s: str, idx: i32) -> i32 fails { JvmError } {
 /// obfuscated jars) never shadows it. Layouts are prefix-inherited: the slot holds for every subclass.
 /// @derived JVMS §5.4.3.2
 priv fn field_slot(mut vm: Vm, cidx: u64, idx: u64) -> u64 needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
-    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .MemberRef { owner: r_owner, name: r_name, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "field access non-Fieldref" }
     }
     let symbolic = r_owner.clone()
@@ -596,7 +596,7 @@ pub fn instance_of(mut vm: Vm, obj_ref: u32, target: str) -> bool needs { HostLi
 /// The class `anewarray` makes: an array of the constant pool's class as this frame's loader knows it.
 /// @derived JVMS §6.5.anewarray
 pub fn anewarray_class(mut vm: Vm, cidx: u64, idx: u64) -> str needs { HostLibs, std.sys.Fs, AotBridgeC } fails { JvmError } {
-    let .ClassRef { name } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .ClassRef { name } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "anewarray non-Class" }
     }
     array_of(handle_for(mut vm, name.clone())?)
@@ -1003,7 +1003,7 @@ priv fn exec_new_op(
         pc += 3u64
         return
     }
-    let .ClassRef { name: r_cname } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else {
+    let .ClassRef { name: r_cname } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else {
         fail .TypeMismatch { detail: "new non-Class" }
     }
     let cname = handle_for(mut vm, r_cname.clone())?
