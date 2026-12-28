@@ -62,11 +62,12 @@ public class AskList {
         }
     }
 
+    static String plain(String printed) { return printed.replaceAll("\\$\\$Lambda/0x[0-9a-f]+(@[0-9a-f]+)?", "").replaceAll("@[0-9a-f]{5,8}\\b", ""); }
     static final Set<String> behaviors = new HashSet<>();
     /** A behaviour made in place prints where in memory it lies, which is another place every time: that is left off, and those then
      *  alike are numbered. */
     static void behavior(String printed, String where) {
-        String said = printed.replaceAll("\\$\\$Lambda/0x[0-9a-f]+(@[0-9a-f]+)?", "").replaceAll("@[0-9a-f]{5,8}\\b", ""), name = said;
+        String said = plain(printed), name = said;
         for (int n = 2; !behaviors.add(name); n++) name = said + " (" + n + ")";
         add("goal", name, where);
     }
@@ -99,6 +100,8 @@ public class AskList {
             add("entity", name, path(c));
             for (String m : ENTITY) {
                 Class<?> own = Vanilla.owner(c, Entity.class, m);
+                // Vanilla falls over when one with no strength to hit with is told to hit: it never tells it.
+                if (m.equals("doHurtTarget") && own == Mob.class && !DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) t).hasAttribute(net.minecraft.world.entity.ai.attributes.Attributes.ATTACK_DAMAGE)) continue;
                 if (own != null) add("entity-" + m, name, path(own) + "." + m);
             }
             if (e instanceof Mob mob) {

@@ -68,6 +68,15 @@ async function build(): Promise<string> {
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
 type Result = { right: number; wrong: number; first: Wrong[]; stirred?: boolean };
 
+/** Whether ours is vanilla's answer. What vanilla itself said otherwise each time it was asked is written `name=?`, and is not compared. */
+function same(ours: string | undefined, vanilla: string): boolean {
+  if (ours === vanilla) return true;
+  const loose = [...vanilla.matchAll(/(?:^| )([^ =]+)=\?(?= |$)/g)].map((m) => m[1]!);
+  if (!loose.length || ours === undefined || ours === "?") return false;
+  const rest = (line: string) => line.split(" ").filter((w) => !loose.some((k) => w.startsWith(`${k}=`))).join(" ").replace(/^nothing$/, "");
+  return rest(ours) === rest(vanilla);
+}
+
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
 async function judge(binary: string, jar: string, family: string, out: Map<string, Result>) {
   const asked = join(DIR, `${family}.asked`), said = join(DIR, `${family}.ours`);
@@ -87,7 +96,7 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
       let t = out.get(thing);
       if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
       if (vanilla[n]) t.stirred = true;
-      if (ours[n] === vanilla[n]) t.right++;
+      if (same(ours[n], vanilla[n]!)) t.right++;
       else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
     }
     n++;
