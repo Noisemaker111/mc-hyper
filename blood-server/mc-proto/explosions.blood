@@ -143,7 +143,8 @@ priv fn felt(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, width: f64, heig
     let len: f64 = std.f64.sqrt(fx * fx + ey * ey + fz * fz)
     if len == 0.0 { return .None }
     let impact: f64 = (1.0 - far) * exposure(host, b, x, y, z, width, height).to_f64()
-    let damage: f32 = floor_f64_i32((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0).to_f32()
+    let weight: f64 = if host.begun_in < VERSIONED_SINCE { 8.0 } else { 7.0 }
+    let damage: f32 = floor_f64_i32((impact * impact + impact) / 2.0 * weight * reach + 1.0).to_f32()
     .Some((damage, fx / len * impact, ey / len * impact, fz / len * impact))
 }
 
@@ -160,7 +161,27 @@ priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
             if host.begun_in < VERSIONED_SINCE { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(cart.entity_id, damage * 10.0f32).view_of()) }
             let _gone = try host.mech.minecarts.remove(i)
             broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, encode_remove_entity(cart.entity_id).view_of())
-            if host.rules.is_on("doEntityDrops") { note_drop(mut host, ItemStack { item_id: ITEM_MINECART, count: 1 }, cart.x, cart.y, cart.z) }
+            // The item lies there at once: a blast this one set off takes it again.
+            if host.rules.is_on("doEntityDrops") {
+                host.drops.spawn_stack(mut host.mobs.next_entity_id, ItemStack { item_id: ITEM_MINECART, count: 1 }, cart.x, cart.y, cart.z)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(b.dim), mut host.mob_pkt_scratch, host.books)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// An item has five points of health; all but a nether star are taken by a blast that does that much.
+///
+/// @derived net/minecraft/world/entity/item/ItemEntity.hurt
+priv fn blast_items(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) {
+    let i: u64 = 0u64
+    while i < host.drops.items.len() {
+        let lies = host.drops.items[i]
+        if lies.dimension == b.dim && item_name_1211(lies.item_id) != "nether_star"
+            && felt(host, b, lies.x, lies.y, lies.z, 0.25, 0.25) is .Some((damage, _, _, _)) && damage >= 5.0f32 {
+            remove_drop_at(mut slots, mut host, i)
         } else {
             i += 1u64
         }
@@ -207,6 +228,7 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         }
         hurt_mob(mut slots, mut host, mi, eid, damage, kx, ky, kz, DAMAGE_TYPE_EXPLOSION, b.source, b.source, .None)
     }
+    blast_items(mut slots, mut host, b)
     blast_carts(mut slots, mut host, b)
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != b.dim { continue }
