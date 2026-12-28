@@ -44,7 +44,7 @@ fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, re
     let killer: str = ""
     if attacker != 0 {
         for i in 0u64..slots.len() {
-            if slots[i].active && slots[i].conn.entity_id == attacker { killer = slots[i].conn.username.clone() }
+            if slots[i].active && slots[i].conn.entity_id == attacker { killer = shown_name(slots[i].conn) }
         }
         if killer.is_empty() && !slots[si].conn.striker.is_empty() { killer = "#entity.minecraft.${slots[si].conn.striker}" }
     }
@@ -55,7 +55,7 @@ fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, re
             silent = said.is_empty()
             nbt_plain_text(said)
         },
-        .None => death_message(slots[si].conn.username, kind, killer, reason),
+        .None => death_message(shown_name(slots[si].conn), kind, killer, reason),
     }
     let kill = std.bytes.Bytes.with_capacity(message.len() + 8u64)
     write_varint(mut kill, eid)
@@ -63,7 +63,13 @@ fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, re
     send_packet(mut slots[si].conn, S2C_PLAYER_COMBAT_KILL, kill.view_of())
     if !silent {
         message.push(0u8)
-        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, message.view_of())
+        let heard: i32 = if slots[si].conn.side is .Some(t) { t.deaths } else { SEEN_ALWAYS }
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+            let own: bool = same_side(slots[si].conn, slots[i].conn)
+            if heard == SEEN_NEVER || heard == HIDDEN_FROM_OTHERS && (!own || i == si) || heard == HIDDEN_FROM_OWN && own { continue }
+            send_packet(mut slots[i].conn, S2C_SYSTEM_CHAT, message.view_of())
+        }
     }
     // Before 1.13 only a mob was laid down by it: a player's health tells.
     if slots[si].conn.begun_in < NAMED_SINCE { return }

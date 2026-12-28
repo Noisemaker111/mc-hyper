@@ -86,9 +86,15 @@ priv fn everything(slots: Vec<SessionSlot>, host: WorldHost) -> Vec<Picked> {
 ///
 /// @derived net/minecraft/world/entity/Entity.getStringUUID
 priv fn picked_uuid(p: Picked, slots: Vec<SessionSlot>, host: WorldHost) -> str {
-    if p.among is .Players { return dashed_uuid(slots[p.id.to_i64().to_u64()].conn.uuid.view_of()) }
-    let words: [i32; 4] = [0x4D43_4859, 0x4000_1211, p.id, p.id ^ 0x5A5A_1357]
-    if host.preserved_entity_nbt.get_view(p.id) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) && root.value.find_index("UUID") is .Some(at) && root.value.entries[at].tag is .IntArray { items } && items.len() == 4u64 {
+    if p.among is .Players { dashed_uuid(slots[p.id.to_i64().to_u64()].conn.uuid.view_of()) } else { mob_uuid(host, p.id) }
+}
+
+/// The same for the entity with this number that is no player.
+///
+/// @derived net/minecraft/world/entity/Entity.getStringUUID
+fn mob_uuid(host: WorldHost, id: i32) -> str {
+    let words: [i32; 4] = [0x4D43_4859, 0x4000_1211, id, id ^ 0x5A5A_1357]
+    if host.preserved_entity_nbt.get_view(id) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) && root.value.find_index("UUID") is .Some(at) && root.value.entries[at].tag is .IntArray { items } && items.len() == 4u64 {
         for i in 0u64..4u64 { words[i] = items[i] }
     }
     let bytes = std.bytes.Bytes.with_capacity(16u64)
