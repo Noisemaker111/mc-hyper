@@ -5,23 +5,14 @@ namespace mc_proto
 pub const NIGHT_HOSTILE_SPAWN_INTERVAL: u64 = 20u64 // once per second during night
 pub const MAX_HOSTILE_MOBS: u64 = 70u64
 
-/// Vanilla 1.21.1 food nutrition `(food_points, saturation_gain)` for edible items.
+/// The food points and saturation eating an item gives.
+///
+/// @derived net/minecraft/world/food/FoodData.eat
 pub fn food_nutrition(item_id: i32) -> Option<(i32, f32)> {
-    match item_id {
-        800 => .Some((4, 2.4f32)), // apple
-        855 => .Some((5, 6.0f32)), // bread
-        881 => .Some((3, 1.8f32)), // raw porkchop
-        882 => .Some((8, 12.8f32)), // cooked porkchop
-        884 => .Some((4, 9.6f32)), // golden apple
-        988 => .Some((3, 1.8f32)), // raw beef
-        989 => .Some((8, 12.8f32)), // cooked beef (steak)
-        990 => .Some((2, 1.2f32)), // raw chicken
-        991 => .Some((6, 7.2f32)), // cooked chicken
-        992 => .Some((4, 0.8f32)), // rotten flesh
-        1131 => .Some((2, 1.2f32)), // raw mutton
-        1132 => .Some((6, 9.6f32)), // cooked mutton
-        _ => .None,
-    }
+    let points: str = item_default(item_id, "food.nutrition")
+    if points.is_empty() { return .None }
+    let full: f64 = std.num.parse_f64(item_default(item_id, "food.saturation")) catch { std.Malformed { .. } => 0.0 }
+    .Some(((std.num.parse_f64(points) catch { std.Malformed { .. } => 0.0 }).to_i32(), full.to_f32()))
 }
 
 priv fn fast_sqrt_combat(x: f64) -> f64 {
@@ -406,8 +397,7 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     let .Some((add_food, add_sat)) = food_nutrition(item_id) else {
         return false
     }
-    let is_gapple: bool = item_id == ITEM_GOLDEN_APPLE
-    if !is_gapple && slots[actor_idx].conn.food >= 20 {
+    if !can_always_eat(item_id) && slots[actor_idx].conn.food >= 20 {
         return false
     }
 
@@ -420,15 +410,16 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     slots[actor_idx].conn.food = next_food
     slots[actor_idx].conn.saturation = next_sat
 
-    if is_gapple {
-        let next_hp: f32 = slots[actor_idx].conn.health + 4.0f32
-        slots[actor_idx].conn.health = if next_hp > 20.0f32 { 20.0f32 } else { next_hp }
-    }
+    let dice = JavaRandom { seed: slots[actor_idx].conn.lived.to_u64() ^ slots[actor_idx].conn.entity_id.to_u32().to_u64() }
+    for e in eat_effects(item_id, mut dice).view_of() { apply_effect(mut slots, actor_idx, e) }
 
     if slots[actor_idx].conn.game_mode == 0 {
         slots[actor_idx].conn.hotbar[hs].count -= 1
+        let left: i32 = eating_leaves(item_id)
         if slots[actor_idx].conn.hotbar[hs].count <= 0 {
-            slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+            slots[actor_idx].conn.hotbar[hs] = if left == ITEM_AIR { ItemStack.empty() } else { ItemStack { item_id: left, count: 1 } }
+        } else if left != ITEM_AIR {
+            let _ = hotbar_add_item(mut slots[actor_idx].conn.hotbar, left, 1)
         }
         sync_hotbar_slot(mut slots[actor_idx].conn, hs, books)
     }
