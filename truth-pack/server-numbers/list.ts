@@ -10,9 +10,7 @@ import { gunzipSync } from "node:zlib";
 export const ROOT = join(import.meta.dir, "../..");
 export type Thing = { kind: string; name: string; where: string };
 export const things = (): Thing[] => gunzipSync(readFileSync(join(import.meta.dir, "recorded/list.tsv.gz"))).toString().trimEnd().split("\n")
-  .map((l) => { const [kind, name, where] = l.split("\t"); return { kind: kind!, name: name!, where: where! }; })
-  // Listed, and the reason with it, but nothing the server does: no server code calls it.
-  .filter((t) => !t.where.endsWith(" uncalled"));
+  .map((l) => { const [kind, name, where] = l.split("\t"); return { kind: kind!, name: name!, where: where! }; });
 
 /** Whether our sources say they do a thing. */
 export function claims(): (t: Thing) => boolean {
