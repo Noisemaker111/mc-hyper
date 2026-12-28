@@ -65,18 +65,22 @@ pub fn stop_using(mut conn: ConnState) {
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.hurtCurrentlyUsedShield
 /// @derived net/minecraft/world/entity/LivingEntity.blockedByShield
-pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f64, damage: f32, bodily: bool, books: BookStore) -> bool {
+pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f64, damage: f32, bodily: bool, source: i32, by: i32, books: BookStore) -> bool {
     if !slots[ti].conn.blocking || slots[ti].conn.draw_ticks < SHIELD_RAISE_TICKS || damage <= 0.0f32 { return false }
     let yaw: f64 = slots[ti].conn.yaw.to_f64() * 0.017453292519943295
     let dot: f64 = (slots[ti].conn.x - from_x) * (0.0 - std.f64.sin(yaw)) + (slots[ti].conn.z - from_z) * std.f64.cos(yaw)
     if dot >= 0.0 { return false }
+    let raised: ItemStack = if slots[ti].conn.using_offhand { slots[ti].conn.offhand } else { held_stack(slots[ti].conn) }
+    used(mut slots[ti].conn, raised)
+    count(mut slots[ti].conn, "damage_blocked_by_shield", tenths(damage))
+    slots[ti].conn.suffered.push(Suffered { source, by, dealt: damage, blocked: true })
     if damage >= 3.0f32 && slots[ti].conn.game_mode == 0 {
         let points: i32 = 1 + damage.to_i64().to_i32()
         let offhand: bool = slots[ti].conn.using_offhand
         let at: u64 = slots[ti].conn.held_slot.to_u64()
-        let used: ItemStack = if offhand { slots[ti].conn.offhand } else { slots[ti].conn.hotbar[at] }
-        let r = JavaRandom.new(slots[ti].conn.entity_id * 31 + used.data.damage)
-        let worn: ItemStack = worn_stack(used, points, enchant_level(used.data, ENCHANT_UNBREAKING), mut r)
+        let whole: ItemStack = if offhand { slots[ti].conn.offhand } else { slots[ti].conn.hotbar[at] }
+        let r = JavaRandom.new(slots[ti].conn.entity_id * 31 + whole.data.damage)
+        let worn: ItemStack = worn_stack(whole, points, enchant_level(whole.data, ENCHANT_UNBREAKING), mut r)
         if offhand {
             slots[ti].conn.offhand = worn
             sync_offhand(mut slots[ti].conn, books)
@@ -84,6 +88,7 @@ pub fn shield_stops(mut slots: Vec<SessionSlot>, ti: u64, from_x: f64, from_z: f
             slots[ti].conn.hotbar[at] = worn
             sync_hotbar_slot(mut slots[ti].conn, at, books)
         }
+        wore(mut slots[ti].conn, whole, worn)
         if worn.is_empty() { stop_using(mut slots[ti].conn) }
     }
     if bodily { shove(mut slots[ti].conn, 0.5, from_x - slots[ti].conn.x, from_z - slots[ti].conn.z) }

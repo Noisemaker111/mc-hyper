@@ -228,12 +228,21 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, mu
     }
     if pkt.slot == 0i16 && host.pack.runs() {
         ask_table_craft(mut conn, pkt.window_id, mut host)
+        let made: ItemStack = conn.table_craft.made
+        let grid: Vec<ItemStack> = conn.craft_grid.clone()
+        // The mods' code says what comes out; its recipe has a name here when the book knows it too.
+        let recipe: str = if grid_recipe(grid.view_of(), if pkt.window_id == 0u8 { 2u64 } else { 3u64 }, host.books.recipes) is .Some((name, own)) && same_item(own, made) { name } else { "" }
+        let had: i32 = if made.is_empty() { 0 } else { held_of(made, conn.hotbar.view_of(), 0u64, conn.carried) }
         take_table_craft(mut conn, pkt, mut host)
+        if !made.is_empty() { crafted_by(mut conn, recipe, made, held_of(made, conn.hotbar.view_of(), 0u64, conn.carried) - had, grid, host.books.recipes) }
         ask_table_craft(mut conn, pkt.window_id, mut host)
         sync_container_window(mut conn, pkt.window_id, false, host.books)
         return
     }
     let prev_carried = conn.carried
+    let grid: Vec<ItemStack> = conn.craft_grid.clone()
+    let recipe: Option<(str, ItemStack)> = if pkt.slot == 0i16 { grid_recipe(grid.view_of(), if pkt.window_id == 0u8 { 2u64 } else { 3u64 }, host.books.recipes) } else { .None }
+    let had: i32 = if recipe is .Some((_, made)) { held_of(made, conn.hotbar.view_of(), 0u64, prev_carried) } else { 0 }
     let new_carried = apply_container_click(
         mut conn.hotbar,
         mut conn.craft_grid,
@@ -245,6 +254,7 @@ fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket, mu
         host.books.recipes,
     )
     conn.carried = new_carried
+    if recipe is .Some((name, made)) { crafted_by(mut conn, name, made, held_of(made, conn.hotbar.view_of(), 0u64, new_carried) - had, grid, host.books.recipes) }
     ask_table_craft(mut conn, pkt.window_id, mut host)
     sync_container_window(mut conn, pkt.window_id, false, host.books)
 }

@@ -143,6 +143,7 @@ priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, targe
     if lands && blow.sweeping { sweep(mut slots, actor_idx, target_eid, x, y, z, mut host) }
     show_blow(mut slots, actor_idx, blow, lands, target_eid)
     if !lands { return }
+    count(mut slots[actor_idx].conn, "damage_dealt", tenths(lost))
     let half: f64 = mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
     show_damage(mut slots, slots[actor_idx].conn.dimension, x, y + half, z, lost)
     spend_weapon(mut slots, actor_idx, .None, target_eid, mut host)
@@ -153,7 +154,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     let ax: f64 = slots[actor_idx].conn.x
     let az: f64 = slots[actor_idx].conn.z
     let target_eid: i32 = slots[ti].conn.entity_id
-    if shield_stops(mut slots, ti, ax, az, blow.damage, true, host.books) {
+    if shield_stops(mut slots, ti, ax, az, blow.damage, true, DAMAGE_TYPE_PLAYER_ATTACK, slots[actor_idx].conn.entity_id, host.books) {
         // An axe takes the shield down.
         let held: ItemStack = held_stack(slots[actor_idx].conn)
         if if tool_facts(held) is .Some(t) { t.shields } else { !held.is_empty() && item_name_1211(held.item_id).ends_with("_axe") } { disable_shield(mut slots, ti) }
@@ -172,6 +173,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     if unhurt && slots[ti].conn.hurt_cooldown > 0u8 && !slots[ti].conn.damage_heard { knock_back(mut slots, ti, actor_idx, blow.shove) }
     show_blow(mut slots, actor_idx, blow, lands, target_eid)
     if !lands { return }
+    count(mut slots[actor_idx].conn, "damage_dealt", tenths(before - slots[ti].conn.health))
     show_damage(mut slots, slots[ti].conn.dimension, slots[ti].conn.x, slots[ti].conn.y + 0.9, slots[ti].conn.z, before - slots[ti].conn.health)
     spend_weapon(mut slots, actor_idx, .Some(slots[ti].conn.id), target_eid, mut host)
 }

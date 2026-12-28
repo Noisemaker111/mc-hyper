@@ -1,0 +1,220 @@
+/// What players do that both advancements and statistics ask about, and is only known once their tick is over: the blows
+/// they took, the falls and flights they began, the blocks they stand in, and what their clicks and their crafting came to.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.doTick
+namespace mc_proto
+
+/// A blow a player took, or their shield did.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+@derive(Copy)
+pub struct Suffered {
+    pub source: i32
+    /// The body that dealt it, 0 for none.
+    pub by: i32
+    pub dealt: f32
+    pub taken: f32 = 0.0f32
+    pub blocked: bool = false
+    /// Who is to be thanked for the death it was; 0 for one who lived or whom nobody killed.
+    pub killer: i32 = 0
+}
+
+/// Where what a player is going through began.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.trackStartFallingPosition
+pub struct Journeys {
+    pub fell_from: Option<[f64; 3]> = .None
+    pub rose_from: Option<[f64; 3]> = .None
+    pub rose_at: i64 = 0i64
+    pub entered_nether: Option<[f64; 3]> = .None
+    /// The blocks the body was in when it was last looked at.
+    pub stands_in: Vec<u32> = []
+}
+
+/// How long after a blow a death is still its dealer's.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getKillCredit
+pub const KILL_CREDIT_TICKS: i64 = 100i64
+
+/// The blocks a player stays in are told again this often; the ones they step into at once.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.onInsideBlock
+priv const INSIDE_EVERY: i64 = 20i64
+
+/// Uses an item once, for the count.
+///
+/// @derived net/minecraft/stats/Stats.ITEM_USED
+pub fn used(mut conn: ConnState, item: ItemStack) { if !item.is_empty() { count_item(mut conn, "used", item.item_id, 1) } }
+
+/// A click on a block that came to something; `held` is what was in hand before it.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn
+pub fn click_counts(mut conn: ConnState, mut host: WorldHost, trigger: str, pos: mc_world.BlockPos, held: ItemStack) {
+    let dim: u8 = conn.dimension
+    let feat = block_feat(mut host, trigger, dim, pos, block_at(host, dim, pos), held)
+    let any = feat.clone()
+    any.trigger = "any_block_use"
+    did(mut conn, move feat)
+    did(mut conn, move any)
+}
+
+/// How many of `made` a window's cells from `from` on and the cursor hold.
+///
+/// @derived net/minecraft/world/inventory/ResultSlot.onQuickCraft
+pub fn held_of(made: ItemStack, cells: [ItemStack], from: u64, cursor: ItemStack) -> i32 {
+    let n: i32 = if same_item(cursor, made) { cursor.count } else { 0 }
+    for i in from..cells.len() { if !cells[i].is_empty() && same_item(cells[i], made) { n += cells[i].count } }
+    n
+}
+
+/// Something was made: it is counted, its recipe is known from now on, and its ingredients are told to who asks.
+///
+/// @derived net/minecraft/world/inventory/RecipeCraftingHolder.awardUsedRecipes
+/// @derived net/minecraft/world/item/ItemStack.onCraftedBy
+pub fn crafted_by(mut conn: ConnState, recipe: str, made: ItemStack, count: i32, from: [ItemStack], book: RecipeBook) {
+    if count <= 0 { return }
+    count_item(mut conn, "crafted", made.item_id, count)
+    if recipe == "" { return }
+    let _ = unlock_recipes(mut conn, [recipe.clone()], book)
+    let items: Vec<ItemStack> = []
+    for st in from { if !st.is_empty() { items.push(st) } }
+    did(mut conn, Feat { trigger: "recipe_crafted", about: recipe.clone(), items: move items })
+}
+
+/// A tool, a weapon or armour wore: how much is left of it, and whether it broke.
+///
+/// @derived net/minecraft/world/item/ItemStack.hurtAndBreak
+pub fn wore(mut conn: ConnState, was: ItemStack, now: ItemStack) {
+    if was == now { return }
+    let most: i32 = stack_max_damage(was)
+    let after: i32 = if now.is_empty() { most } else { now.data.damage }
+    did(mut conn, Feat { trigger: "item_durability_changed", item: Held { item: was }, counts: [("durability", (most - after).to_f64()), ("delta", (was.data.damage - after).to_f64())] })
+    if now.is_empty() { count_item(mut conn, "broken", was.item_id, 1) }
+}
+
+/// A body with this number, player or mob, as it is now.
+///
+/// @derived net/minecraft/server/level/ServerLevel.getEntity
+priv fn see_body(slots: Vec<SessionSlot>, mut host: WorldHost, id: i32) -> Vec<Seen> {
+    if id == 0 { return [] }
+    if slot_of(slots, id) is .Some(si) { return [see_player(slots[si].conn, mut host)] }
+    if mob_with_id(host, id) is .Some(mi) { return [see_mob(mut host, mi)] }
+    []
+}
+
+/// Tells the blows a player took to their own advancements, and to those of the players who dealt them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.hurt
+/// @derived net/minecraft/server/level/ServerPlayer.awardKillScore
+priv fn tell_suffered(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
+    for s in std.mem.take(mut slots[si].conn.suffered).view_of() {
+        let by: Vec<Seen> = see_body(slots, mut host, s.by)
+        let shot: str = if s.source == DAMAGE_TYPE_ARROW { "arrow" } else if s.source == DAMAGE_TYPE_TRIDENT { "trident" } else { "" }
+        let direct: Vec<Seen> = if shot == "" { by.clone() } else { [see_thing(mut host, shot, slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)] }
+        let blow = Strike { source: s.source, dealt: s.dealt, taken: s.taken, blocked: s.blocked, direct: move direct, by: by.clone() }
+        did(mut slots[si].conn, Feat { trigger: "entity_hurt_player", blow: blow.clone() })
+        if slot_of(slots, s.by) is .Some(at) {
+            let victim = see_player(slots[si].conn, mut host)
+            did(mut slots[at].conn, Feat { trigger: "player_hurt_entity", who: [("entity", [move victim])], blow: blow.clone() })
+        }
+        if s.killer == 0 { continue }
+        let killer: Vec<Seen> = see_body(slots, mut host, s.killer)
+        let own: Option<u64> = slot_of(slots, s.killer)
+        if own == .Some(si) { continue }
+        did(mut slots[si].conn, Feat { trigger: "entity_killed_player", who: [("entity", move killer)], blow: blow.clone() })
+        if own is .Some(at) {
+            let victim = see_player(slots[si].conn, mut host)
+            did(mut slots[at].conn, Feat { trigger: "player_killed_entity", who: [("entity", [move victim])], blow: move blow })
+        }
+    }
+}
+
+/// A place in the world a player is in, by its corner alone.
+priv fn spot_of(mut host: WorldHost, dim: u8, at: [f64; 3]) -> Option<Spot> { .Some(spot_at(mut host, dim, at[0u64], at[1u64], at[2u64])) }
+
+/// What a player is in the middle of: using something, falling, floating up, standing in blocks.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.doTick
+priv fn watch_player(mut conn: ConnState, mut host: WorldHost) {
+    let dim: u8 = conn.dimension
+    let here: [f64; 3] = [conn.x, conn.y, conn.z]
+    if conn.draw_ticks >= 0 || conn.blocking {
+        let item: Held = held_item(if conn.using_offhand { conn.offhand } else { held_stack(conn) }, host.books)
+        did(mut conn, Feat { trigger: "using_item", item: move item })
+    }
+    if conn.fall_distance > 0.0f32 {
+        if conn.journeys.fell_from.is_none() { conn.journeys.fell_from = .Some(here) }
+    } else if conn.journeys.fell_from is .Some(from) {
+        conn.journeys.fell_from = .None
+        if !conn.is_dead { did(mut conn, Feat { trigger: "fall_from_height", began: spot_of(mut host, dim, from) }) }
+    }
+    if effect_level(conn, EFFECT_LEVITATION) == 0 { conn.journeys.rose_from = .None } else {
+        if conn.journeys.rose_from.is_none() {
+            conn.journeys.rose_from = .Some(here)
+            conn.journeys.rose_at = conn.lived
+        }
+        if conn.journeys.rose_from is .Some(from) { did(mut conn, Feat { trigger: "levitation", began: spot_of(mut host, dim, from), counts: [("duration", (conn.lived - conn.journeys.rose_at).to_f64())] }) }
+    }
+    if conn.game_mode == 3 || conn.is_dead { return }
+    let states: Vec<u32> = []
+    let high: f64 = if conn.sneaking { 1.5 } else { 1.8 }
+    for bx in floor_f64_i32(conn.x - 0.2999999)..=floor_f64_i32(conn.x + 0.2999999) {
+        for by in floor_f64_i32(conn.y + 0.0000001)..=floor_f64_i32(conn.y + high - 0.0000001) {
+            for bz in floor_f64_i32(conn.z - 0.2999999)..=floor_f64_i32(conn.z + 0.2999999) {
+                let state: u32 = block_at(host, dim, mc_world.BlockPos { x: bx, y: by, z: bz })
+                if !states.contains(state) { states.push(state) }
+            }
+        }
+    }
+    for state in states.view_of() {
+        if conn.journeys.stands_in.contains(state) && conn.lived % INSIDE_EVERY != 0i64 { continue }
+        did(mut conn, Feat { trigger: "enter_block", about: mc_world.state_name(state), spot: .Some(Spot { x: here[0u64], y: here[1u64], z: here[2u64], dim: dim_resource_name(dim), block: state }) })
+    }
+    conn.journeys.stands_in = move states
+}
+
+/// Gathers what the tick left to tell, before the advancements are judged.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.doTick
+pub fn step_deeds(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+        if slots[si].conn.hands_untold {
+            slots[si].conn.hands_untold = false
+            sync_inventory(mut slots[si].conn, host)
+            sync_offhand(mut slots[si].conn, host.books)
+        }
+        tell_suffered(mut slots, si, mut host)
+        watch_player(mut slots[si].conn, mut host)
+    }
+    for (si, feat) in std.mem.take(mut host.witnessed).view_of() { if si < slots.len() && slots[si].active { did(mut slots[si].conn, feat.clone()) } }
+}
+
+/// @derived net/minecraft/world/item/Items.TOTEM_OF_UNDYING
+priv fn is_totem(st: ItemStack) -> bool { !st.is_empty() && item_name_1211(st.item_id) == "totem_of_undying" }
+
+/// A totem in either hand gives itself for the life of who holds it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkTotemDeathProtection
+pub fn saved_by_totem(mut slots: Vec<SessionSlot>, si: u64, source: i32) -> bool {
+    if source == DAMAGE_TYPE_OUT_OF_WORLD || source == DAMAGE_TYPE_GENERIC_KILL { return false }
+    let at: u64 = slots[si].conn.held_slot.to_u64()
+    let main: ItemStack = held_stack(slots[si].conn)
+    let other: ItemStack = slots[si].conn.offhand
+    let held: ItemStack = if is_totem(main) { main } else if is_totem(other) { other } else { return false }
+    let left: ItemStack = held
+    left.count -= 1
+    if left.count <= 0 { left = ItemStack.empty() }
+    if is_totem(main) { slots[si].conn.hotbar[at] = left } else { slots[si].conn.offhand = left }
+    slots[si].conn.hands_untold = true
+    used(mut slots[si].conn, held)
+    did(mut slots[si].conn, Feat { trigger: "used_totem", item: Held { item: held } })
+    clear_effects(mut slots[si].conn)
+    let given: [(str, i32, i32); 3] = [("regeneration", 1, 900), ("absorption", 1, 100), ("fire_resistance", 0, 800)]
+    for (name, amplifier, ticks) in given {
+        if effect_by_name("minecraft:$name") is .Some(id) { carry_effect(mut slots, si, ActiveEffect { id, amplifier, ticks }) }
+    }
+    broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, encode_entity_event(slots[si].conn.entity_id, 35u8).view_of())
+    true
+}

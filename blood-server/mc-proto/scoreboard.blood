@@ -58,7 +58,7 @@ pub struct ScoreBoard {
 /// One packet, by its number.
 ///
 /// @derived net/minecraft/network/protocol/Packet
-priv struct ScorePacket {
+pub struct ScorePacket {
     pub id: i32
     pub body: Vec<u8>
 }
@@ -276,6 +276,18 @@ priv fn push_words(mut out: str, tag: anvil.NbtTag) {
 ///
 /// @derived net/minecraft/world/scores/Objective.getFormattedDisplayName
 priv fn formatted(o: ScoreObjective) -> str { "[${component_words(o.title)}]" }
+
+/// Every objective that follows `criterion` takes up what it came to for `holder`: `n` more, or `n` itself.
+///
+/// @derived net/minecraft/world/scores/Scoreboard.forAllObjectives
+pub fn ScoreBoard.follow(mut board: ScoreBoard, holder: str, criterion: str, adds: bool, n: i32, mut out: Vec<ScorePacket>) {
+    for o in 0u64..board.objectives.len() {
+        if board.objectives[o].criteria != criterion { continue }
+        let name: str = board.objectives[o].name.clone()
+        let had: i32 = if board.score_at(holder, name) is .Some(at) { board.scores[at].value } else { 0 }
+        board.put(holder, name, if adds { had.wrapping_add(n) } else { n }, mut out)
+    }
+}
 
 /// `/scoreboard objectives ...` and `/scoreboard players ...`.
 ///
