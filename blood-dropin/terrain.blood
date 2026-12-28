@@ -727,7 +727,7 @@ priv fn cell_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i3
 /// `density` receives every block in the order the game's loop visits them, except in cells whose corners settle it: `kind` is 1 where
 /// no block is solid, 2 where all are, 0 where the densities were written. `sign`: the interpolator the density's sign follows (-1 none),
 /// one that must stay in the range `sure` for a solid cell (-1 none), the region that gives the most the density can be at a corner (-1 none)
-/// and its register. `have`: what is known of each corner, see EXACT; a column with nothing known starts as zeroes. `g[15]`: compute every corner.
+/// and its register (tables without bounds may leave both out). `have`: what is known of each corner, see EXACT; a column with nothing known starts as zeroes. `g[15]`: compute every corner.
 /// Returns 1 when a corner breaks its bound, which stops this graph from being used.
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.fillSlice
 /// @derived net/minecraft/world/level/levelgen/NoiseChunk.selectCellYZ
@@ -765,8 +765,9 @@ pub fn fill_density(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32
     }
     let slot = nx * nz * ny
     let size = (cw * cw * ch).to_u64()
-    let every = g[15] != 0 || sign[2] < 0
-    if sign[2] >= 0 {
+    let bounded = sign.len() > 2 && sign[2] >= 0
+    let every = g[15] != 0 || !bounded
+    if bounded {
         // where even the largest noise leaves the density below 0
         let r = u(sign[2])
         let b = u(regions[r * 4 + 2])

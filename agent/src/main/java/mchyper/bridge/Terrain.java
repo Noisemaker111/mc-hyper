@@ -17,8 +17,8 @@ import mchyper.bridge.TerrainNative.Mem;
 public final class Terrain {
     public static final String ID = "worldgen-chunks.terrain";
     private static final Shadow SHADOW = Shadow.of(ID);
-    /** Chunks that run both ways and are compared block by block: the first ones, then one in EVERY. */
-    private static final int WARMUP = 8, EVERY = 64;
+    /** Chunks that run both ways and are compared block by block: the first ones, then one in EVERY. The game's way takes ten times as long, so one in 64 would be an eighth of all the work. */
+    private static final int WARMUP = 8, EVERY = 256;
     private static final AtomicLong CHUNKS = new AtomicLong();
 
     /** True: the game's per-block calls are skipped and blocks come from {@link #next}. False: stock runs and is compared. */
@@ -285,7 +285,7 @@ public final class Terrain {
         try {
             w = world(noise, generator, random, minCellY, cellCountY);
             if (w == null) return null;
-            boolean live = n > WARMUP && n % Math.min(EVERY, Shadow.every) != 0;     // shadow=all checks every chunk
+            boolean live = n > WARMUP && n % (Shadow.every < 64 ? Shadow.every : EVERY) != 0;     // shadow=all checks every chunk
             if (!fill(w, noise, n <= WARMUP, live)) return null;
             SHADOW.count();
             Terrain t = new Terrain(live, w, SCRATCH.get(), (TerrainChunk) noise);
@@ -668,10 +668,12 @@ public final class Terrain {
             int bx = x0 + x * w.cellW, bz = z0 + z * w.cellW, at = (x * nxz + z) * ny, i = Edge.at(bx, bz);
             Edge e = w.edges[i];
             if (e != null && e.x == bx && e.z == bz) continue;
-            e = new Edge(bx, bz, new double[slots * ny], new byte[ny]);
-            for (int k = 0; k < slots; k++) { from.position(k * points + at); from.get(e.values, k * ny, ny); }
-            for (int y = 0; y < ny; y++) e.have[y] = s.have.b.get(at + y);
-            w.edges[i] = e;
+            // filled before the Edge is made: its final fields then show other threads whole arrays
+            double[] values = new double[slots * ny];
+            byte[] have = new byte[ny];
+            for (int k = 0; k < slots; k++) { from.position(k * points + at); from.get(values, k * ny, ny); }
+            for (int y = 0; y < ny; y++) have[y] = s.have.b.get(at + y);
+            w.edges[i] = new Edge(bx, bz, values, have);
         }
     }
 
