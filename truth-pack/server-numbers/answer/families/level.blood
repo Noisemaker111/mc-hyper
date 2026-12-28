@@ -51,6 +51,7 @@ priv fn level_body(conn: ConnState, mut out: Map<str, str>) {
     out.insert("y", asked_number(conn.y - ASKED_Y.to_f64()))
     out.insert("z", asked_number(conn.z - ASKED_Z.to_f64() - 0.5))
     out.insert("Rotation.0", asked_number(conn.yaw.to_f64()))
+    out.insert("OnGround", if conn.on_ground { "1" } else { "0" })
     if !conn.sleeping { return }
     out.insert("SleepingX", "${conn.sleep_pos.x}")
     out.insert("SleepingY", "${conn.sleep_pos.y}")
@@ -325,7 +326,10 @@ priv fn level_ruled(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str,
 
 /// What is achieved, and what dies, breaks or bursts, under a rule.
 priv fn level_ended(mut host: WorldHost, mut slots: Vec<SessionSlot>, what: str, ready: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    let mi: u64 = host.mobs.len() - std.num.min(host.mobs.len(), 1u64)
+    // The one put there for this is the newest.
+    let mi: u64 = 0u64
+    let ids = host.mobs.mobs.view_of()
+    for i in 1u64..host.mobs.len() { if ids.id[i] > ids.id[mi] { mi = i } }
     match what {
         "something_is_achieved" => {
             if !ready { return .Some("") }
@@ -402,9 +406,11 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let seed: i64 = if words.contains("asked=what") { 1i64 } else { level_whole(asked_word(words, "seed")) }
     let what: str = asked_word(words, "do")
     a.asked_floor(mut host)
+    host.mech.falling = []
     host.block_entities = BlockEntityStore.new()
     asked_scene(mut host, mut slots, seed)
     slots[0].active = false
+    slots[1].conn.on_ground = true
     slots[1].conn.entity_id = 1001
     slots[1].conn.username = "hero"
     slots[1].conn.x = ASKED_X.to_f64() + 0.5
@@ -458,7 +464,8 @@ fn Asking.answer_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     let now = asked_wearing(slots[1].conn, mut host.books)
     level_body(slots[1].conn, mut now)
     asked_difference(before, now, mut seen)
-    let waits = asked_waits(host)
+    // A fire laid down already waits for its next tick; that it waits on is nothing new.
+    let waits = if what == "a_fire_by_wood_ticks" { "" } else { asked_waits(host) }
     if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
@@ -495,6 +502,7 @@ fn Asking.route_level(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     if !thing.starts_with("game-rule/") && !thing.starts_with("level-tick/") { return false }
     host.template_jar = jar.clone()
     if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    let _ = host.know_advancements()
     a.answer_level(mut host, mut slots, mut out, thing)
     true
 }
