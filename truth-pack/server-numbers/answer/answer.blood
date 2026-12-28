@@ -50,6 +50,7 @@ priv fn asked_quiet(mut host: WorldHost) {
     let _ = light.len()
     host.updates = UpdateState.new()
     host.drops = ItemDropPool.new()
+    for i in 0u64..host.chunk_cache.len() { host.chunk_cache[i].pending_edits.clear() }
 }
 
 /// Clears the scene before and lays out the one on this line: nothing hears of it.
@@ -77,7 +78,13 @@ priv fn Asking.lay(mut a: Asking, mut host: WorldHost) {
 priv fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes) {
     let spots: Vec<i64> = []
     let seen: Set<mc_world.BlockPos> = Set.new<mc_world.BlockPos>()
-    for (_, p) in host.updates.changed.view_of() { if seen.insert(p) { spots.push(((p.y + 64).to_i64() * 1024i64 + (p.z + 512).to_i64()) * 1024i64 + (p.x + 512).to_i64()) } }
+    for i in 0u64..host.chunk_cache.len() {
+        let (cx, cz): (i32, i32) = (host.chunk_cache[i].cx * 16, host.chunk_cache[i].cz * 16)
+        for e in host.chunk_cache[i].pending_edits.view_of() {
+            let p = mc_world.BlockPos { x: cx + e.x.to_i32(), y: e.y, z: cz + e.z.to_i32() }
+            if seen.insert(p) { spots.push(((p.y + 64).to_i64() * 1024i64 + (p.z + 512).to_i64()) * 1024i64 + (p.x + 512).to_i64()) }
+        }
+    }
     spots.sort()
     let first = true
     for spot in spots.view_of() {

@@ -28,7 +28,7 @@ Not in it yet: what falls to the ground, what is heard and seen, and every kind 
 
 ## For builders
 
-`ask/`, `answer/`, `recorded/` and the scripts belong to the recorder: a change to them is a pull request of its own with no product code in it. The answering program calls our real functions by name, so one that is renamed or takes other arguments has to be told to the recorder.
+`ask/`, `answer/`, `recorded/` and the scripts belong to the recorder: a change to them is a pull request of its own with no product code in it. A family can answer in a file of its own in `answer/`. The answering program calls our real functions by name, so one that is renamed or takes other arguments has to be told to the recorder.
 
 ## For the recorder
 
