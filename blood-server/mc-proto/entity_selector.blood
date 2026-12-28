@@ -210,7 +210,7 @@ pub fn entities_named(slots: Vec<SessionSlot>, token: str, asker: Asker, host: W
             match key {
                 "type" => if !bare.contains(":") && mc_world.entity_number(bare).is_none() { return .Err(refused("argument.entity.options.type.invalid", [wanted.clone()])) },
                 "gamemode" => if parse_game_mode(wanted).is_none() { return .Err(refused("argument.entity.options.mode.invalid", [wanted.clone()])) },
-                "name" => (),
+                "name" | "tag" => (),
                 "distance" | "level" => if range.is_none() { return .Err(refused("parsing.float.expected", [])) },
                 "limit" => {
                     limit = std.num.parse_u64(value) catch { std.Malformed { .. } => return .Err(refused("parsing.int.expected", [])), std.Overflow { .. } => return .Err(refused("parsing.int.invalid", [value.clone()])) }
@@ -222,7 +222,7 @@ pub fn entities_named(slots: Vec<SessionSlot>, token: str, asker: Asker, host: W
                     sort = value.clone()
                     continue
                 },
-                "tag" | "team" | "scores" | "nbt" | "predicate" | "advancements" | "x_rotation" | "y_rotation" => return .Err(cannot("This server cannot narrow $base by '$key' yet")),
+                "team" | "scores" | "nbt" | "predicate" | "advancements" | "x_rotation" | "y_rotation" => return .Err(cannot("This server cannot narrow $base by '$key' yet")),
                 _ => return .Err(refused("argument.entity.options.unknown", [key.clone()])),
             }
             let (near, far) = range ?? (0.0, 0.0)
@@ -231,6 +231,7 @@ pub fn entities_named(slots: Vec<SessionSlot>, token: str, asker: Asker, host: W
                 let fits: bool = match key {
                     "type" => (p.kind == bare) != not,
                     "name" => (reply_in_english(p.name) == bare) != not,
+                    "tag" => matches_tag(picked_tags(p, slots, host).view_of(), wanted) != not,
                     "gamemode" => p.among is .Players && (parse_game_mode(wanted) == .Some(slots[p.id.to_i64().to_u64()].conn.game_mode)) != not,
                     "level" => p.among is .Players && slots[p.id.to_i64().to_u64()].conn.xp_level.to_f64() >= near && slots[p.id.to_i64().to_u64()].conn.xp_level.to_f64() <= far,
                     _ => {
