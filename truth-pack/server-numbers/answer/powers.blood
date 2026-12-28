@@ -1,0 +1,35 @@
+/// The effect questions the server has one rule for: what each changes, and on which ticks it works.
+namespace mc_proto
+
+fn Asking.answer_power(mut a: Asking, mut out: std.bytes.Bytes, thing: str) {
+    let cut: u64 = thing.find("/") catch { NotFound => return }
+    let asks: str = thing[0u64..cut].clone()
+    let rest: str = thing[cut + 1u64..thing.len()].clone()
+    let name: str = if rest.contains("~") { rest.split("~")[0u64].clone() } else { rest.clone() }
+    let strength: i32 = 0
+    let from: i32 = 1
+    let to: i32 = 120
+    while a.more() {
+        let word: str = a.word()
+        if word.starts_with("strength=") { strength = (std.num.parse_i64(word[9u64..word.len()]) catch { _ => 0i64 }).to_i32() }
+    }
+    let .Some(id) = effect_by_name("minecraft:$name") else { out.push_byte(63u8); return }
+    let said: Vec<str> = []
+    if asks == "effect-attribute" {
+        for level in 0i32..=4i32 {
+            let changes: Vec<AttributeChange> = []
+            effect_changes(mut changes, ActiveEffect { id, amplifier: level, ticks: 1 })
+            let names = ATTRIBUTE_NAMES.split(" ")
+            for c in changes.view_of() {
+                if names[c.attribute.to_i64().to_u64()] != rest.split("~")[1u64] { continue }
+                let how: str = match c.operation { 0u8 => "add_value", 1u8 => "add_multiplied_base", _ => "add_multiplied_total" }
+                said.push("${asked_number(c.amount)}:$how:${c.id.replace("minecraft:", "")}")
+            }
+        }
+        if said.is_empty() { out.push_byte(63u8); return }
+        out.push_str(std.text.join(said, ","))
+    } else {
+        for left in from..=to { if effect_beats(id, strength, left) { said.push("$left") } }
+        out.push_str(if said.is_empty() { "yes=none" } else { "yes=${std.text.join(said, ",")}" })
+    }
+}
