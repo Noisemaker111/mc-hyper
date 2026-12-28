@@ -3,9 +3,13 @@
 /// can touch any other block is the game's.
 namespace dropin
 
-/// Planes of a section's map after the three `collide` reads: whole cubes, and blocks whose shape only the game can say.
+/// Planes of a section's map after the three `collide` reads: whole cubes, blocks whose shape only the game can say, and fluids.
 const WHOLE: u64 = 3
 const OTHER: u64 = 4
+const FLUID: u64 = 5
+
+/// Added to `standing_in`'s answer when a fluid is in or beside the box.
+const WET: i64 = 65536
 
 /// Most cubes one box may touch, and the numbers each takes (x, y, z).
 pub const CUBES: u64 = 192
@@ -89,6 +93,70 @@ pub fn cubes(maps: [u64], at: [i32], b: Bounds, mut out: [i32]) -> i64 {
         }
     }
     n.to_i64()
+}
+
+/// Whether anything whole stands in the box. Answers -1 when it or what is near is too much to look at, else how many blocks are left whose
+/// shape only the game can say, plus `WET` for a fluid in or beside the box, plus 2 `WET` for a whole cube in it. `found` gets that cube's
+/// x, y, z, then those of the blocks left.
+/// @derived net/minecraft/world/level/CollisionGetter.noCollision
+/// @derived net/minecraft/world/level/BlockCollisions.computeNext
+pub fn standing_in(maps: [u64], at: [i32], b: Bounds, mut found: [i32]) -> i64 {
+    let x0 = floor_int(b.ax - EPS) - 1
+    let y0 = floor_int(b.ay - EPS) - 1
+    let z0 = floor_int(b.az - EPS) - 1
+    let w: u64 = (floor_int(b.bx + EPS) + 2 - x0).to_u64()
+    let h: u64 = (floor_int(b.by + EPS) + 2 - y0).to_u64()
+    let d: u64 = (floor_int(b.bz + EPS) + 2 - z0).to_u64()
+    let bx: u64 = (x0 - at[0] * 16).to_u64()
+    let by: u64 = (y0 - at[1] * 16).to_u64()
+    let bz: u64 = (z0 - at[2] * 16).to_u64()
+    if w > 16 || bx + w > 32 || by + h > 32 || bz + d > 32 { return -1 }
+    let all: u64 = (1u64 << w) - 1
+    let ends: u64 = 1u64 | (1u64 << (w - 1))
+    let most = found.len() / 3
+    let n: u64 = 0
+    let wet: u64 = 0
+    for k in 0u64..d {
+        let z: u64 = bz + k
+        for j in 0u64..h {
+            let y: u64 = by + j
+            let edge: u64 = (if j == 0 || j == h - 1 { 1u64 } else { 0u64 }) + (if k == 0 || k == d - 1 { 1u64 } else { 0u64 })
+            let s: u64 = 3 + y / 16 * 4 + z / 16 * 2
+            let p: u64 = at[s].to_u64()
+            let q: u64 = at[s + 1].to_u64()
+            if p + q == 0 { continue }
+            let row: u64 = y % 16 * 16 + z % 16
+            let cy = y0 + j.to_i32()
+            let cz = z0 + k.to_i32()
+            wet = wet | (((plane_row(maps, p, FLUID, row) | (plane_row(maps, q, FLUID, row) << 16)) >> bx) & all)
+            if edge == 0 {
+                let hit = ((plane_row(maps, p, WHOLE, row) | (plane_row(maps, q, WHOLE, row) << 16)) >> bx) & all & ~ends
+                while hit != 0 {
+                    let x = x0 + hit.trailing_zeros().to_i32()
+                    hit = hit & (hit - 1)
+                    if b.ax < x.to_f64() + 1.0 && b.bx > x.to_f64() && b.ay < cy.to_f64() + 1.0 && b.by > cy.to_f64() && b.az < cz.to_f64() + 1.0 && b.bz > cz.to_f64() {
+                        found[0] = x
+                        found[1] = cy
+                        found[2] = cz
+                        return 2 * WET + (if wet != 0 { WET } else { 0 })
+                    }
+                }
+            }
+            let inside: u64 = if edge == 0 { OTHER } else { edge }
+            let odd = ((plane_row(maps, p, inside, row) | (plane_row(maps, q, inside, row) << 16)) >> bx) & all & ~ends
+            let far = if edge == 2 { 0u64 } else { ((plane_row(maps, p, edge + 1, row) | (plane_row(maps, q, edge + 1, row) << 16)) >> bx) & ends }
+            let ask = odd | far
+            while ask != 0 {
+                if n + 1 >= most { return -1 }
+                n += 1
+                found[n * 3] = x0 + ask.trailing_zeros().to_i32()
+                found[n * 3 + 1] = cy
+                found[n * 3 + 2] = cz
+                ask = ask & (ask - 1)
+            }
+        }
+    }
+    n.to_i64() + (if wet != 0 { WET } else { 0 })
 }
 
 /// Whether a span lies within one block's width at `c`, seen as the game's shape grid sees it.
@@ -220,7 +288,8 @@ pub fn move_step(maps: [u64], at: [i32], q: [f64], ground: bool, mut out: [f64],
 /// @derived net/minecraft/core/Vec3i.distToCenterSqr
 pub fn stands_on(maps: [u64], at: [i32], q: [f64], mut found: [i32]) -> i64 {
     let n = cubes(maps, at, Bounds { ax: q[0], ay: q[1], az: q[2], bx: q[3], by: q[4], bz: q[5] }, mut found)
-    if n <= 0 { return n }
+    if n < 0 { return n }
+    if n == 0 { return 0 }
     let best: u64 = 0
     let near: f64 = 0.0
     for i in 0u64..n.to_u64() {

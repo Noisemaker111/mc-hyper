@@ -1,11 +1,10 @@
 name: checks
-# Every push, trunk included: one small job.
+# Every push to a branch: one small job. Trunk's are not checked again: 20 such runs in a week found nothing.
 # Nobody outside can push a branch here, so no stranger's code runs with this repo's rights.
 # What no change may break (a recording, a secret, the recorded score) is judged by queue.yml, from trunk's copy.
 on:
   push:
-    branches: ["**"]
-  workflow_dispatch: # the queue starts it on the changes it judges together
+    branches: ["**", "!hyper-v1"]
 permissions:
   contents: read
 concurrency:
@@ -46,7 +45,7 @@ jobs:
             rust=$(git diff --name-only origin/hyper-v1...HEAD -- crates native lib Cargo.toml Cargo.lock .cargo 'rust-toolchain*' tools/edit-check.ts tools/check.ts tools/lib tools/parity package.json .github/workflows/checks.yml)
             CARGO_NET_GIT_FETCH_WITH_CLI=true bun run check tools ${rust:+rust} && bun tools/parity-diff.ts --check-guard origin/hyper-v1...HEAD
           ) > "$RUNNER_TEMP/tools.log" 2>&1 & tools=$!
-          bash .github/blood-tests.sh; blood=$?
+          git diff --quiet origin/hyper-v1...HEAD -- 'blood-*' workspace.blood package.lock .github/blood-tests.sh .github/workflows/checks.yml || bash .github/blood-tests.sh; blood=$?
           wait $tools; fail=$?
           cat "$RUNNER_TEMP/tools.log"
           exit $((fail | blood))

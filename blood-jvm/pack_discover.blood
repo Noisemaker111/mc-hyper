@@ -528,15 +528,18 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         }
     }
     if args_files.is_empty() && fs_exists(lib_dir) {
-        let found_unix: Vec<str> = []
-        collect_files_recursive(lib_dir, "unix_args.txt", 8u32, mut found_unix)
-        sort_strings(mut found_unix)
-        if !found_unix.is_empty() {
+        let found: Vec<str> = []
+        // The loader writes one for each system: they separate the jars of a path differently.
+        let windows = (std.sys.Env.var("OS") ?? "") == "Windows_NT"
+        let name = if windows { "win_args.txt" } else { "unix_args.txt" }
+        collect_files_recursive(lib_dir, name, 8u32, mut found)
+        sort_strings(mut found)
+        if !found.is_empty() {
             let user_args = std.path.join(pack_dir, "user_jvm_args.txt")
             if fs_exists(user_args) {
                 args_files.push(move user_args)
             }
-            args_files.push(found_unix.view_of()[0u64].clone())
+            args_files.push(found.view_of()[0u64].clone())
         }
     }
 

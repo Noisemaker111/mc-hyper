@@ -11,7 +11,11 @@ public class BlockState extends BlockBehaviour.BlockStateBase {
     public boolean isRandomlyTicking() { return false; }
     public boolean canOcclude() { return false; }
     public VoxelShape getFaceOcclusionShape(BlockGetter l, BlockPos p, net.minecraft.core.Direction d) { return null; }
+    public boolean blocksMotion() { return false; }
+    public boolean isSolid() { return false; }
     public boolean isAir() { return false; }
+    public boolean canBeReplaced() { return false; }
+    public boolean isFaceSturdy(BlockGetter l, BlockPos p, net.minecraft.core.Direction d) { return false; }
     public boolean isRedstoneConductor(BlockGetter l, BlockPos p) { return false; }
     public boolean isCollisionShapeFullBlock(BlockGetter l, BlockPos p) { return false; }
     public void randomTick(net.minecraft.server.level.ServerLevel l, BlockPos p, net.minecraft.util.RandomSource r) { }

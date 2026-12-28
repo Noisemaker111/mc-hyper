@@ -27,6 +27,14 @@ pub struct ExperienceOrb {
     /// Clients have been told of it.
     pub shown: bool = false
     pub seen: Tracked = Tracked {}
+    /// The player it is drawn to by their place among the players, or -1; which of their bodies that
+    /// was; where that body was last; and the orb's tick in which it last looked.
+    pub follows: i32 = -1
+    pub body: u32 = 0u32
+    pub to_x: f64 = 0.0
+    pub to_y: f64 = 0.0
+    pub to_z: f64 = 0.0
+    pub looked: i32 = 0
 }
 
 /// @derived net/minecraft/util/RandomSource.nextDouble
@@ -113,10 +121,14 @@ pub fn step_orbs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.mech.orbs[oi] = o
             continue
         }
-        host.swap_dim(dim)
-        move_orb(slots, mut host, mut o)
-        host.swap_dim(dim)
-        o.age += 1
+        // Unloaded ground holds it, as it does an item: it neither flies nor grows older.
+        let held: bool = (try host.get_block_in_dim(dim, falling_place(o.x, o.y, o.z))) is .Err(_)
+        if !held {
+            host.swap_dim(dim)
+            move_orb(slots, mut host, mut o)
+            host.swap_dim(dim)
+            o.age += 1
+        }
         if touch_orb(mut slots, mut host, o) { o.count -= 1 }
         if o.count > 0 && o.age < ORB_LIFE_TICKS && o.y > -128.0 {
             host.mech.orbs[oi] = o
@@ -176,6 +188,69 @@ priv fn against_wall(from: f64, by: f64) -> f64 {
     if gap * by <= 0.0 { 0.0 } else { gap }
 }
 
+/// The `DataVersion` of 1.17, from which an orb looks round every twentieth tick and lets the dead go.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.tick
+priv const LETS_THE_DEAD_GO_SINCE: i32 = 2724
+
+/// How far `o` is from where it is drawn to, squared.
+///
+/// @derived net/minecraft/world/entity/Entity.distanceToSqr
+priv fn orb_far(o: ExperienceOrb, x: f64, y: f64, z: f64) -> f64 { (x - o.x) * (x - o.x) + (y - o.y) * (y - o.y) + (z - o.z) * (z - o.z) }
+
+/// What draws an orb this tick. It chooses a player only now and then and stays with them while they
+/// are within eight blocks. Before 1.17 that may be a dead one, and it flies on to where they fell
+/// after they have risen elsewhere.
+///
+/// @derived net/minecraft/world/entity/ExperienceOrb.tick
+priv fn orb_pull(slots: Vec<SessionSlot>, host: WorldHost, mut o: ExperienceOrb) -> (f64, f64, f64) {
+    let lets_go: bool = host.begun_in >= LETS_THE_DEAD_GO_SINCE
+    // Its own tick count, which starts at one.
+    let now: i32 = o.age + 1
+    if o.follows >= 0 {
+        let si: u64 = o.follows.to_i64().to_u64()
+        if si < slots.len() && slots[si].active && slots[si].conn.bodies == o.body {
+            o.to_x = slots[si].conn.x
+            o.to_y = slots[si].conn.y
+            o.to_z = slots[si].conn.z
+        }
+    }
+    let due: bool = if lets_go { now % 20 == 1 } else { o.looked < now - 20 + o.entity_id % 100 }
+    if due {
+        if o.follows < 0 || orb_far(o, o.to_x, o.to_y, o.to_z) > 64.0 {
+            o.follows = -1
+            let near: f64 = 64.0
+            for si in 0u64..slots.len() {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != o.dim || slots[si].conn.game_mode == 3 { continue }
+                let far: f64 = orb_far(o, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+                if far >= near { continue }
+                near = far
+                o.follows = si.to_i64().to_i32()
+                o.body = slots[si].conn.bodies
+                o.to_x = slots[si].conn.x
+                o.to_y = slots[si].conn.y
+                o.to_z = slots[si].conn.z
+            }
+        }
+        o.looked = now
+    }
+    if o.follows < 0 { return (0.0, 0.0, 0.0) }
+    let si: u64 = o.follows.to_i64().to_u64()
+    let there: bool = si < slots.len() && slots[si].active && slots[si].conn.bodies == o.body
+    if there && (slots[si].conn.game_mode == 3 || lets_go && slots[si].conn.is_dead) {
+        o.follows = -1
+        return (0.0, 0.0, 0.0)
+    }
+    let dx: f64 = o.to_x - o.x
+    let dy: f64 = o.to_y + 0.81 - o.y
+    let dz: f64 = o.to_z - o.z
+    let far: f64 = dx * dx + dy * dy + dz * dz
+    if far >= 64.0 || far < 0.000001 { return (0.0, 0.0, 0.0) }
+    let long: f64 = std.f64.sqrt(far)
+    let tug: f64 = (1.0 - long / 8.0) * (1.0 - long / 8.0) * 0.1 / long
+    (dx * tug, dy * tug, dz * tug)
+}
+
 /// @derived net/minecraft/world/entity/ExperienceOrb.tick
 priv fn move_orb(slots: Vec<SessionSlot>, mut host: WorldHost, mut o: ExperienceOrb) {
     o.vy -= 0.03
@@ -190,21 +265,7 @@ priv fn move_orb(slots: Vec<SessionSlot>, mut host: WorldHost, mut o: Experience
         o.vy = out[1u64]
         o.vz = out[2u64]
     }
-    let near: f64 = 64.0
-    let pull: (f64, f64, f64) = (0.0, 0.0, 0.0)
-    for si in 0u64..slots.len() {
-        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != o.dim { continue }
-        if slots[si].conn.is_dead || slots[si].conn.game_mode == 3 { continue }
-        let dx: f64 = slots[si].conn.x - o.x
-        let dy: f64 = slots[si].conn.y + 0.81 - o.y
-        let dz: f64 = slots[si].conn.z - o.z
-        let far: f64 = dx * dx + dy * dy + dz * dz
-        if far >= near || far < 0.000001 { continue }
-        near = far
-        let long: f64 = std.f64.sqrt(far)
-        let tug: f64 = (1.0 - long / 8.0) * (1.0 - long / 8.0) * 0.1 / long
-        pull = (dx * tug, dy * tug, dz * tug)
-    }
+    let pull: (f64, f64, f64) = orb_pull(slots, host, mut o)
     let (px, py, pz): (f64, f64, f64) = pull
     o.vx += px
     o.vy += py

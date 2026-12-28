@@ -137,6 +137,7 @@ pub fn try_define_class(mname: str, call_args: [JvmVal], mut vm: Vm) -> Option<O
     let handle = new_handle(vm, name)
     if handle != name { vm.state.shadowed_classes += 1u64 }
     let cid = vm.load_class_as(cf, handle.clone(), move super_handle, move interface_handles)?
+    say_own_code(mut vm.state)
     vm.link_single_class(cid)
     vm.needs_link = false
     if vm.state.image.ready { bind_native_class(mut vm, cid, name, bytes.view_of())? }
@@ -258,6 +259,7 @@ pub fn define_hidden_class(mut vm: Vm, args: [JvmVal], sp: u64, next_local_base:
     let interface_handles: Vec<str> = []
     for i in cf.interface_names.view_of() { interface_handles.push(supertype_handle(mut vm, loader, i)?) }
     let cid = vm.load_class_as(cf, handle.clone(), move super_handle, move interface_handles)?
+    say_own_code(mut vm.state)
     if hidden { rename_self_references(mut vm, cid.to_u64(), spelled, handle) }
     vm.link_single_class(cid)
     vm.needs_link = false
@@ -283,14 +285,14 @@ pub fn define_hidden_class(mut vm: Vm, args: [JvmVal], sp: u64, next_local_base:
 /// The class's own constant pool names itself by the spelled name.
 /// @derived JEP 371
 priv fn rename_self_references(mut vm: Vm, cid: u64, spelled: str, handle: str) {
-    for i in 0u64..vm.classes.view_of()[cid].cp_resolved.len() {
-        let renamed: ResolvedCp = match vm.classes.view_of()[cid].cp_resolved.view_of()[i] {
+    for i in 0u64..vm.classes.view_of()[cid].cp_at.len() {
+        let renamed: ResolvedCp = match vm.classes.view_of()[cid].cp_resolved.view_of()[vm.classes.view_of()[cid].cp_slot(i)] {
             .ClassRef { name } => if name == spelled { .ClassRef { name: handle.clone() } } else { continue }
             .MemberRef { owner, name, descriptor, key } => if owner == spelled {
                 .MemberRef { owner: handle.clone(), name: name.clone(), descriptor: descriptor.clone(), key: key.clone() }
             } else { continue }
             _ => continue
         }
-        vm.classes[cid].cp_resolved[i] = move renamed
+        vm.classes[cid].cp_resolved[vm.classes[cid].cp_slot(i)] = move renamed
     }
 }

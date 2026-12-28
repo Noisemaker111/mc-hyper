@@ -40,7 +40,7 @@ priv fn mapped_path(maps: str, address: u64) -> str {
     ""
 }
 
-const START_MAGIC: str = "mc-hyper start 2"
+const START_MAGIC: str = "mc-hyper start 3"
 
 @derive(bind.Pack)
 priv struct StartFile {
@@ -81,7 +81,10 @@ impl bind.Pack for Green {
         let green = Green.new()
         green.next_slot = bind.Pack.unpack(bytes, mut r)?
         let waiting: Vec<(u32, u32)> = bind.Pack.unpack(bytes, mut r)?
-        for t in waiting.view_of() { green.threads.push(new_green_thread(t.0, t.1)) }
+        for t in waiting.view_of() {
+            let made = new_green_thread(t.0, t.1, mut green.spare)
+            green.threads.push(move made)
+        }
         green.permits = bind.Pack.unpack(bytes, mut r)?
         green.embedded = bind.Pack.unpack(bytes, mut r)?
         green
@@ -252,70 +255,290 @@ pub fn start_keep(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs,
     let used = AotBridgeC.mem_kept()
     facts.memory = zeroed(used)
     AotBridgeC.mem_read(AotBridgeC.mem_keep(0i32, 0u64), mut facts.memory.items.slice_mut(0u64, used))
+    // Most of what a start makes is dead by its end, and what is read back costs every later start its time.
+    gc_collect(mut vm.state, 0u64, 0u64)
+    let living = living_objects(vm.state.heap)
     find_folder(vm, mut facts)
+    facts.strings = places_among(facts.strings, living.strings)
+    facts.arrays = places_among(facts.arrays, living.bytes)
+    // Room for frames, which the next frames make again.
+    for c in 0u64..vm.classes.len() {
+        for m in 0u64..vm.classes.view_of()[c].methods.len() {
+            if !vm.classes.view_of()[c].methods.view_of()[m].spare_code.is_empty() { vm.classes[c].methods[m].spare_code = [] }
+        }
+    }
     let out = std.buf.new<u8>()
-    bind.Pack.pack(START_MAGIC, mut out)
     bind.Pack.pack(facts, mut out)
     bind.Pack.pack(vm.classes, mut out)
+    // `renew_process` starts these again, so they are not read back only to be dropped.
+    let compiled = std.mem.replace(mut vm.state.jit_methods, [])
+    let pools = std.mem.replace(mut vm.state.jit_pools, [])
+    let shelves = std.mem.replace(mut vm.state.jit_shelves, [])
+    let unlinked = std.mem.replace(mut vm.state.jit_unlinked, [])
     // Most of it is what objects hold; that is written whole after the rest.
-    let plain = PlainHeap {
-        pages: std.mem.replace(mut vm.state.heap.fields.pages, []),
-        bytes: std.mem.replace(mut vm.state.heap.byte_arrays, []),
-        refs: std.mem.replace(mut vm.state.heap.ref_arrays, []),
-    }
+    let apart = take_apart(mut vm.state.heap, living)
     bind.Pack.pack(vm.state, mut out)
-    plain.written(mut out)
-    let PlainHeap { pages, bytes, refs } = move plain
-    vm.state.heap.fields.pages = move pages
-    vm.state.heap.byte_arrays = move bytes
-    vm.state.heap.ref_arrays = move refs
-    std.sys.Fs.write_atomic(path, out.view_of()) catch { std.sys.IoError { .. } => return "$path cannot be written" }
+    put_together(mut vm.state.heap, move apart)
+    vm.state.jit_methods = move compiled
+    vm.state.jit_pools = move pools
+    vm.state.jit_shelves = move shelves
+    vm.state.jit_unlinked = move unlinked
+    let whole = std.buf.new<u8>()
+    put_raw(mut whole, std.bytes.of_str(START_MAGIC).view_of())
+    put_ids(mut whole, [out.len().to_u32()])
+    put_raw(mut whole, out.view_of())
+    living.write(vm.state.heap, mut whole)
+    std.sys.Fs.write_atomic(path, whole.view_of()) catch { std.sys.IoError { .. } => return "$path cannot be written" }
     ""
 }
 
-/// The parts of the heap that are only numbers.
-priv struct PlainHeap {
-    pages: Vec<Vec<JvmVal>>
-    bytes: Vec<Vec<i8>>
-    refs: Vec<Vec<u32>>
+/// What an object is in `Living.kinds`: a free id, an object with fields, a string, an array, or anything else.
+priv const IS_FREE: u8 = 0u8
+priv const IS_OBJECT: u8 = 1u8
+priv const IS_STRING: u8 = 2u8
+priv const IS_BYTES: u8 = 3u8
+priv const IS_REFS: u8 = 4u8
+priv const IS_INTS: u8 = 5u8
+priv const IS_LONGS: u8 = 6u8
+priv const IS_CHARS: u8 = 7u8
+priv const IS_OTHER: u8 = 8u8
+
+/// The living objects by id. Their ids stay (Java's identity hashes are made of them); what they hold is written in the
+/// order of the ids, so its new place is its number among its like and the dead leave no gaps.
+priv struct Living {
+    /// By id.
+    kinds: Vec<u8>
+    others: Vec<HeapKind>
+    /// Where the heap has what each holds, in the order of their ids.
+    objects: Vec<u32>
+    strings: Vec<u32>
+    bytes: Vec<u32>
+    refs: Vec<u32>
+    ints: Vec<u32>
+    longs: Vec<u32>
+    chars: Vec<u32>
 }
 
-/// How many pages, byte arrays and reference arrays there are and the length of each, then all they hold: a page as the
-/// kind of each value, the low half of each, and the high half of those that have one.
 /// @derived none
-priv fn PlainHeap.written(p: PlainHeap, mut out: buf<u8>) needs { AotBridgeC } {
-    let sizes: Vec<u32> = [p.pages.len().to_u32(), p.bytes.len().to_u32(), p.refs.len().to_u32()]
-    for v in p.pages.view_of() { sizes.push(v.len().to_u32()) }
-    for v in p.bytes.view_of() { sizes.push(v.len().to_u32()) }
-    for v in p.refs.view_of() { sizes.push(v.len().to_u32()) }
-    bind.Pack.pack(sizes, mut out)
-    for v in p.pages.view_of() {
-        let kinds: Vec<u8> = Vec.with_capacity(v.len())
-        let low: Vec<u32> = Vec.with_capacity(v.len())
-        let high: Vec<u32> = []
-        for value in v.view_of() {
-            let (kind, bits): (u8, u64) = match value {
-                .Int { v } => (0u8, std.i32.cast_unsigned(v).to_u64())
-                .Long { v } => (1u8, std.i64.cast_unsigned(v))
-                .Float { bits } => (2u8, bits.to_u64())
-                .Double { bits } => (3u8, bits)
-                .Ref { id } => (4u8, id.to_u64())
-            }
-            kinds.push(kind)
-            low.push((bits & 0xffffffffu64).to_u32())
-            if kind == 1u8 || kind == 3u8 { high.push((bits >> 32u64).to_u32()) }
+priv fn living_objects(h: JvmHeap) -> Living {
+    let l = Living { kinds: Vec.with_capacity(h.kinds.len()), others: [], objects: [], strings: [], bytes: [], refs: [], ints: [], longs: [], chars: [] }
+    let last = h.kinds.len()
+    while last > 0u64 && h.kinds.view_of()[last - 1u64] is .Free { last -= 1u64 }
+    for kind in h.kinds.view_of()[0u64..last] {
+        match kind {
+            .Free => l.kinds.push(IS_FREE)
+            .Instance { idx } => { l.kinds.push(IS_OBJECT)
+                l.objects.push(idx) }
+            .StringObj { idx } => { l.kinds.push(IS_STRING)
+                l.strings.push(idx) }
+            .ByteArray { idx } => { l.kinds.push(IS_BYTES)
+                l.bytes.push(idx) }
+            .RefArray { idx } => { l.kinds.push(IS_REFS)
+                l.refs.push(idx) }
+            .IntArray { idx } => { l.kinds.push(IS_INTS)
+                l.ints.push(idx) }
+            .LongArray { idx } => { l.kinds.push(IS_LONGS)
+                l.longs.push(idx) }
+            .CharArray { idx } => { l.kinds.push(IS_CHARS)
+                l.chars.push(idx) }
+            _ => { l.kinds.push(IS_OTHER)
+                l.others.push(kind) }
         }
-        put_raw(mut out, kinds.view_of())
-        put_ids(mut out, low.view_of())
-        put_ids(mut out, high.view_of())
     }
-    for v in p.bytes.view_of() {
+    l
+}
+
+/// Where in `order` the `found` are.
+/// @derived none
+priv fn places_among(found: Vec<u32>, order: Vec<u32>) -> Vec<u32> {
+    let wanted: Set<u32> = Set.new()
+    for f in found.view_of() { let _new = wanted.insert(f) }
+    let out: Vec<u32> = []
+    for i in 0u64..order.len() { if wanted.contains(order.view_of()[i]) { out.push(i.to_u32()) } }
+    out
+}
+
+/// The parts of the heap that are not written as they are.
+priv struct Apart {
+    kinds: Vec<HeapKind>
+    instances: Vec<HeapInstance>
+    fields: FieldPages
+    byte_arrays: Vec<Vec<i8>>
+    ref_arrays: Vec<Vec<u32>>
+    ref_array_classes: Vec<u32>
+    int_arrays: Vec<Vec<i32>>
+    long_arrays: Vec<Vec<i64>>
+    char_arrays: Vec<Vec<u16>>
+    strings: Vec<str>
+    str_infos: Vec<StrInfo>
+    str_units: Map<u32, Vec<u16>>
+    string_value_refs: Map<u32, u32>
+    string_coders: Map<u32, i32>
+    free_slots: Vec<u32>
+    free_instances: Vec<u32>
+    free_strings: Vec<u32>
+    free_bytes: Vec<u32>
+    free_refs: Vec<u32>
+    free_ints: Vec<u32>
+    free_longs: Vec<u32>
+    free_chars: Vec<u32>
+}
+
+/// The few and small ones among them are left in the heap as the woken program has them: the living in their order.
+/// @derived none
+priv fn take_apart(mut h: JvmHeap, l: Living) -> Apart {
+    let strings: Vec<str> = Vec.with_capacity(l.strings.len())
+    let infos: Vec<StrInfo> = Vec.with_capacity(l.strings.len())
+    let units: Map<u32, Vec<u16>> = Map.new()
+    let values: Map<u32, u32> = Map.new()
+    let coders: Map<u32, i32> = Map.new()
+    for i in 0u64..l.strings.len() {
+        let at = l.strings.view_of()[i]
+        strings.push(h.strings.view_of()[at.to_u64()].clone())
+        infos.push(if at.to_u64() < h.str_infos.len() { h.str_infos.view_of()[at.to_u64()] } else { str_unknown() })
+        if h.str_units.get_view(at) is .Some(held) { units.insert(i.to_u32(), held.to_owned()) }
+        if h.string_value_refs.lookup(at) is .Some(held) { values.insert(i.to_u32(), held) }
+        if h.string_coders.lookup(at) is .Some(held) { coders.insert(i.to_u32(), held) }
+    }
+    let classes: Vec<u32> = Vec.with_capacity(l.refs.len())
+    for at in l.refs.view_of() { classes.push(h.ref_array_classes.view_of()[at.to_u64()]) }
+    let ints: Vec<Vec<i32>> = Vec.with_capacity(l.ints.len())
+    for at in l.ints.view_of() { ints.push(h.int_arrays.view_of()[at.to_u64()].clone()) }
+    let longs: Vec<Vec<i64>> = Vec.with_capacity(l.longs.len())
+    for at in l.longs.view_of() { longs.push(h.long_arrays.view_of()[at.to_u64()].clone()) }
+    let chars: Vec<Vec<u16>> = Vec.with_capacity(l.chars.len())
+    for at in l.chars.view_of() { chars.push(h.char_arrays.view_of()[at.to_u64()].clone()) }
+    Apart {
+        kinds: std.mem.replace(mut h.kinds, []),
+        instances: std.mem.replace(mut h.instances, []),
+        fields: std.mem.replace(mut h.fields, FieldPages.new()),
+        byte_arrays: std.mem.replace(mut h.byte_arrays, []),
+        ref_arrays: std.mem.replace(mut h.ref_arrays, []),
+        ref_array_classes: std.mem.replace(mut h.ref_array_classes, move classes),
+        int_arrays: std.mem.replace(mut h.int_arrays, move ints),
+        long_arrays: std.mem.replace(mut h.long_arrays, move longs),
+        char_arrays: std.mem.replace(mut h.char_arrays, move chars),
+        strings: std.mem.replace(mut h.strings, move strings),
+        str_infos: std.mem.replace(mut h.str_infos, move infos),
+        str_units: std.mem.replace(mut h.str_units, move units),
+        string_value_refs: std.mem.replace(mut h.string_value_refs, move values),
+        string_coders: std.mem.replace(mut h.string_coders, move coders),
+        free_slots: std.mem.replace(mut h.free.slots, []),
+        free_instances: std.mem.replace(mut h.free.instances, []),
+        free_strings: std.mem.replace(mut h.free.strings, []),
+        free_bytes: std.mem.replace(mut h.free.byte_arrays, []),
+        free_refs: std.mem.replace(mut h.free.ref_arrays, []),
+        free_ints: std.mem.replace(mut h.free.int_arrays, []),
+        free_longs: std.mem.replace(mut h.free.long_arrays, []),
+        free_chars: std.mem.replace(mut h.free.char_arrays, []),
+    }
+}
+
+/// @derived none
+priv fn put_together(mut h: JvmHeap, move a: Apart) {
+    let Apart {
+        kinds, instances, fields, byte_arrays, ref_arrays, ref_array_classes, int_arrays, long_arrays, char_arrays, strings, str_infos, str_units,
+        string_value_refs, string_coders, free_slots, free_instances, free_strings, free_bytes, free_refs, free_ints, free_longs, free_chars,
+    } = move a
+    h.kinds = move kinds
+    h.instances = move instances
+    h.fields = move fields
+    h.byte_arrays = move byte_arrays
+    h.ref_arrays = move ref_arrays
+    h.ref_array_classes = move ref_array_classes
+    h.int_arrays = move int_arrays
+    h.long_arrays = move long_arrays
+    h.char_arrays = move char_arrays
+    h.strings = move strings
+    h.str_infos = move str_infos
+    h.str_units = move str_units
+    h.string_value_refs = move string_value_refs
+    h.string_coders = move string_coders
+    h.free.slots = move free_slots
+    h.free.instances = move free_instances
+    h.free.strings = move free_strings
+    h.free.byte_arrays = move free_bytes
+    h.free.ref_arrays = move free_refs
+    h.free.int_arrays = move free_ints
+    h.free.long_arrays = move free_longs
+    h.free.char_arrays = move free_chars
+}
+
+/// Where the next object's `n` values go when objects are put one behind the other: none lies across two pages.
+/// @derived none
+priv fn next_place(mut pages: u64, mut used: u64, n: u64) -> u32 {
+    if n == 0u64 { return 0u32 }
+    if used + n > PAGE_VALUES {
+        pages += 1u64
+        used = 0u64
+    }
+    let at = ((pages - 1u64) * PAGE_VALUES + used).to_u32()
+    used += n
+    at
+}
+
+/// How many there are of each, then each kind's objects whole: class and size, or length, of all, then what they hold.
+/// @derived none
+priv fn Living.write(l: Living, h: JvmHeap, mut out: buf<u8>) needs { AotBridgeC } {
+    put_ids(mut out, [l.kinds.len().to_u32(), l.others.len().to_u32(), l.objects.len().to_u32(), l.bytes.len().to_u32(), l.refs.len().to_u32()])
+    put_raw(mut out, l.kinds.view_of())
+    let others = std.buf.new<u8>()
+    bind.Pack.pack(l.others, mut others)
+    put_ids(mut out, [others.len().to_u32()])
+    put_raw(mut out, others.view_of())
+    let classes: Vec<u32> = Vec.with_capacity(l.objects.len())
+    let sizes: Vec<u32> = Vec.with_capacity(l.objects.len())
+    for at in l.objects.view_of() {
+        classes.push(h.instances.view_of()[at.to_u64()].class_id)
+        sizes.push(h.instances.view_of()[at.to_u64()].count)
+    }
+    put_ids(mut out, classes.view_of())
+    put_ids(mut out, sizes.view_of())
+    let page: Vec<JvmVal> = Vec.with_capacity(PAGE_VALUES)
+    for at in l.objects.view_of() {
+        let fields = h.fields_of(at.to_u64())
+        if page.len() + fields.len() > PAGE_VALUES {
+            put_values(mut out, page.view_of())
+            page.clear()
+        }
+        for v in fields { page.push(v) }
+    }
+    put_values(mut out, page.view_of())
+    sizes.clear()
+    for at in l.bytes.view_of() { sizes.push(h.byte_arrays.view_of()[at.to_u64()].len().to_u32()) }
+    for at in l.refs.view_of() { sizes.push(h.ref_arrays.view_of()[at.to_u64()].len().to_u32()) }
+    put_ids(mut out, sizes.view_of())
+    for at in l.bytes.view_of() {
+        let v = h.byte_arrays.view_of()[at.to_u64()]
         if v.is_empty() { continue }
         let room = zeroed(v.len())
         AotBridgeC.mem_copy(AotBridgeC.jit_bytes_addr(v.view_of()), AotBridgeC.jit_text_addr(room.view_of()), v.len())
         put_raw(mut out, room.view_of())
     }
-    for v in p.refs.view_of() { put_ids(mut out, v.view_of()) }
+    for at in l.refs.view_of() { put_ids(mut out, h.ref_arrays.view_of()[at.to_u64()].view_of()) }
+}
+
+/// Values as the kind of each, the low half of each, and the high half of those that have one.
+/// @derived none
+priv fn put_values(mut out: buf<u8>, values: [JvmVal]) needs { AotBridgeC } {
+    let kinds: Vec<u8> = Vec.with_capacity(values.len())
+    let low: Vec<u32> = Vec.with_capacity(values.len())
+    let high: Vec<u32> = []
+    for value in values {
+        let (kind, bits): (u8, u64) = match value {
+            .Int { v } => (0u8, std.i32.cast_unsigned(v).to_u64())
+            .Long { v } => (1u8, std.i64.cast_unsigned(v))
+            .Float { bits } => (2u8, bits.to_u64())
+            .Double { bits } => (3u8, bits)
+            .Ref { id } => (4u8, id.to_u64())
+        }
+        kinds.push(kind)
+        low.push((bits & 0xffffffffu64).to_u32())
+        if kind == 1u8 || kind == 3u8 { high.push((bits >> 32u64).to_u32()) }
+    }
+    put_raw(mut out, kinds.view_of())
+    put_ids(mut out, low.view_of())
+    put_ids(mut out, high.view_of())
 }
 
 /// @derived none
@@ -333,63 +556,152 @@ priv fn put_ids(mut out: buf<u8>, ids: [u32]) needs { AotBridgeC } {
     put_raw(mut out, room.view_of())
 }
 
-/// `n` numbers from `at` on, which moves past them.
+/// A kept start read from front to back. What it holds goes straight where it belongs, so the file is never in memory as
+/// a whole beside it.
+priv struct Inflow {
+    fd: i32
+    /// What was read and not yet taken: `held[at..end]`.
+    held: Vec<u8>
+    at: u64
+    end: u64
+}
+
+priv const INFLOW_BYTES: u64 = 262144u64
+
+/// The next `len` bytes to `address`.
 /// @derived none
-priv fn take_ids(held: [u8], mut at: u64, n: u64) -> Vec<u32> needs { AotBridgeC } fails { Malformed } {
-    if n * 4u64 > held.len() - at { fail Malformed { at } }
-    let v = Vec.filled<u32>(n, 0u32)
-    if n != 0u64 { AotBridgeC.mem_copy(AotBridgeC.jit_text_addr(held[at..held.len()]), AotBridgeC.jit_ids_addr(v.view_of()), n * 4u64) }
-    at += n * 4u64
+priv fn Inflow.fill(mut f: Inflow, address: u64, len: u64) needs { AotBridgeC } fails { Malformed } {
+    let done: u64 = 0u64
+    while done < len {
+        if f.at < f.end {
+            let n = std.num.min(len - done, f.end - f.at)
+            AotBridgeC.mem_copy(AotBridgeC.jit_text_addr(f.held.view_of()[f.at..f.end]), address + done, n)
+            f.at += n
+            done += n
+        } else if len - done >= INFLOW_BYTES {
+            let got = AotBridgeC.posix_read_at(f.fd, address + done, len - done, -1i64)
+            if got <= 0i64 { fail Malformed { at: done } }
+            done += got.to_u64()
+        } else {
+            let got = AotBridgeC.posix_read(f.fd, mut f.held.items.slice_mut(0u64, INFLOW_BYTES), -1i64)
+            if got <= 0i64 { fail Malformed { at: done } }
+            f.at = 0u64
+            f.end = got.to_u64()
+        }
+    }
+}
+
+/// @derived none
+priv fn Inflow.raw(mut f: Inflow, n: u64) -> Vec<u8> needs { AotBridgeC } fails { Malformed } {
+    let v = zeroed(n)
+    if n != 0u64 { f.fill(AotBridgeC.jit_text_addr(v.view_of()), n)? }
     move v
 }
 
-/// What `written` wrote.
 /// @derived none
-priv fn plain_heap(held: [u8], mut r: bind.Reader) -> PlainHeap needs { AotBridgeC } fails { Malformed } {
-    let sizes: Vec<u32> = bind.Pack.unpack(held, mut r)?
-    let n = sizes.view_of()
-    if n.len() < 3u64 || n.len() != 3u64 + n[0u64].to_u64() + n[1u64].to_u64() + n[2u64].to_u64() { fail Malformed { at: r.at } }
-    let first_bytes = 3u64 + n[0u64].to_u64()
-    let first_refs = first_bytes + n[1u64].to_u64()
-    let p = PlainHeap { pages: Vec.with_capacity(n[0u64].to_u64()), bytes: Vec.with_capacity(n[1u64].to_u64()), refs: Vec.with_capacity(n[2u64].to_u64()) }
-    let at = r.at
-    for i in 3u64..first_bytes {
-        let count = n[i].to_u64()
-        if count > held.len() - at { fail Malformed { at } }
-        let kinds = held[at..at + count]
-        at += count
-        let low = take_ids(held, mut at, count)?
-        let wide: u64 = 0u64
-        for k in kinds { if k == 1u8 || k == 3u8 { wide += 1u64 } }
-        let high = take_ids(held, mut at, wide)?
-        let page: Vec<JvmVal> = Vec.with_capacity(count)
-        let next: u64 = 0u64
-        for k in 0u64..count {
-            let bits = low.view_of()[k]
-            if kinds[k] == 4u8 {
-                page.push(.Ref { id: bits })
-            } else if kinds[k] == 0u8 {
-                page.push(.Int { v: std.u32.cast_signed(bits) })
-            } else if kinds[k] == 2u8 {
-                page.push(.Float { bits })
-            } else {
-                let whole = (high.view_of()[next].to_u64() << 32u64) | bits.to_u64()
-                next += 1u64
-                page.push(if kinds[k] == 1u8 { .Long { v: std.u64.cast_signed(whole) } } else { .Double { bits: whole } })
-            }
+priv fn Inflow.ids(mut f: Inflow, n: u64) -> Vec<u32> needs { AotBridgeC } fails { Malformed } {
+    let v = Vec.filled<u32>(n, 0u32)
+    if n != 0u64 { f.fill(AotBridgeC.jit_ids_addr(v.view_of()), n * 4u64)? }
+    move v
+}
+
+/// The next page: what `put_values` wrote, `count` values, and nulls up to a whole page.
+/// @derived none
+priv fn Inflow.page(mut f: Inflow, count: u64, mut kinds: Vec<u8>, mut low: Vec<u32>, mut high: Vec<u32>) -> Vec<JvmVal> needs { AotBridgeC } fails { Malformed } {
+    f.fill(AotBridgeC.jit_text_addr(kinds.view_of()), count)?
+    f.fill(AotBridgeC.jit_ids_addr(low.view_of()), count * 4u64)?
+    let wide: u64 = 0u64
+    for k in kinds.view_of()[0u64..count] { if k == 1u8 || k == 3u8 { wide += 1u64 } }
+    f.fill(AotBridgeC.jit_ids_addr(high.view_of()), wide * 4u64)?
+    let page: Vec<JvmVal> = Vec.with_capacity(PAGE_VALUES)
+    let next: u64 = 0u64
+    for k in 0u64..count {
+        let kind = kinds.view_of()[k]
+        let bits = low.view_of()[k]
+        if kind == 4u8 {
+            page.push(.Ref { id: bits })
+        } else if kind == 0u8 {
+            page.push(.Int { v: std.u32.cast_signed(bits) })
+        } else if kind == 2u8 {
+            page.push(.Float { bits })
+        } else {
+            let whole = (high.view_of()[next].to_u64() << 32u64) | bits.to_u64()
+            next += 1u64
+            page.push(if kind == 1u8 { .Long { v: std.u64.cast_signed(whole) } } else { .Double { bits: whole } })
         }
-        p.pages.push(move page)
     }
-    for i in first_bytes..first_refs {
-        let count = n[i].to_u64()
-        if count > held.len() - at { fail Malformed { at } }
-        let v = Vec.filled<i8>(count, 0i8)
-        if count != 0u64 { AotBridgeC.mem_copy(AotBridgeC.jit_text_addr(held[at..held.len()]), AotBridgeC.jit_bytes_addr(v.view_of()), count) }
-        at += count
-        p.bytes.push(move v)
+    for _ in count..PAGE_VALUES { page.push(jval_null()) }
+    move page
+}
+
+/// Put what `Living.write` wrote into the heap.
+/// @derived none
+priv fn Inflow.heap(mut f: Inflow, mut h: JvmHeap) needs { AotBridgeC } fails { Malformed } {
+    let counts = f.ids(5u64)?
+    let tags = f.raw(counts.view_of()[0u64].to_u64())?
+    let packed = f.ids(1u64)?
+    let raw = f.raw(packed.view_of()[0u64].to_u64())?
+    let r = bind.reader_with_budget(0u64, std.u64.MAX, std.u64.MAX)
+    let others: Vec<HeapKind> = bind.Pack.unpack(raw.view_of(), mut r)?
+    if others.len() != counts.view_of()[1u64].to_u64() { fail Malformed { at: r.at } }
+    // The next object of each kind is the next place.
+    let next = Vec.filled<u32>(9u64, 0u32)
+    let kinds: Vec<HeapKind> = Vec.with_capacity(tags.len())
+    for tag in tags.view_of() {
+        if tag > IS_OTHER { fail Malformed { at: kinds.len() } }
+        let idx = next.view_of()[tag.to_u64()]
+        next[tag.to_u64()] = idx + 1u32
+        kinds.push(match tag {
+            0u8 => .Free
+            1u8 => .Instance { idx }
+            2u8 => .StringObj { idx }
+            3u8 => .ByteArray { idx }
+            4u8 => .RefArray { idx }
+            5u8 => .IntArray { idx }
+            6u8 => .LongArray { idx }
+            7u8 => .CharArray { idx }
+            _ => if idx.to_u64() < others.len() { others.view_of()[idx.to_u64()] } else { fail Malformed { at: idx.to_u64() } }
+        })
     }
-    for i in first_refs..n.len() { p.refs.push(take_ids(held, mut at, n[i].to_u64())?) }
-    move p
+    // The lowest free id is given out first.
+    let slots: Vec<u32> = Vec.with_capacity(next.view_of()[IS_FREE.to_u64()].to_u64())
+    let at = tags.len()
+    while at > 0u64 {
+        at -= 1u64
+        if tags.view_of()[at] == IS_FREE { slots.push(at.to_u32()) }
+    }
+    let objects = counts.view_of()[2u64].to_u64()
+    let classes = f.ids(objects)?
+    let sizes = f.ids(objects)?
+    let instances: Vec<HeapInstance> = Vec.with_capacity(objects)
+    let filled: Vec<u64> = []
+    let (pages, used): (u64, u64) = (0u64, PAGE_VALUES)
+    for i in 0u64..objects {
+        let count = sizes.view_of()[i]
+        let before = (pages, used)
+        let place = next_place(mut pages, mut used, count.to_u64())
+        if pages != before.0 && before.0 != 0u64 { filled.push(before.1) }
+        instances.push(HeapInstance { class_id: classes.view_of()[i], at: place, count })
+    }
+    if pages != 0u64 { filled.push(used) }
+    let (kind_room, low, high): (Vec<u8>, Vec<u32>, Vec<u32>) = (zeroed(PAGE_VALUES), Vec.filled(PAGE_VALUES, 0u32), Vec.filled(PAGE_VALUES, 0u32))
+    for count in filled.view_of() {
+        if count > PAGE_VALUES { fail Malformed { at: count } }
+        h.fields.pages.push(f.page(count, mut kind_room, mut low, mut high)?)
+    }
+    h.fields.used = used
+    let arrays = counts.view_of()[3u64].to_u64()
+    let lengths = f.ids(arrays + counts.view_of()[4u64].to_u64())?
+    for i in 0u64..arrays {
+        let n = lengths.view_of()[i].to_u64()
+        let v = Vec.filled<i8>(n, 0i8)
+        if n != 0u64 { f.fill(AotBridgeC.jit_bytes_addr(v.view_of()), n)? }
+        h.byte_arrays.push(move v)
+    }
+    for i in arrays..lengths.len() { h.ref_arrays.push(f.ids(lengths.view_of()[i].to_u64())?) }
+    h.kinds = move kinds
+    h.instances = move instances
+    h.free.slots = move slots
 }
 
 /// The strings and byte arrays that name the folder the program started in.
@@ -448,10 +760,11 @@ pub fn start_settle(mut vm: Vm, from: str, folder: str) -> str needs { std.sys.F
 /// Empty, or why it cannot; `vm` is then as it was.
 /// @derived none
 pub fn start_wake(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs, AotBridgeC } {
-    let .Ok(bytes) = try std.sys.Fs.read(path) else { return "$path cannot be read" }
-    // The whole file is one this engine wrote, so what it may take is what it says it takes.
-    let r = bind.reader_with_budget(0u64, std.u64.MAX, std.u64.MAX)
-    let read: Result<(StartFacts, Vec<LoadedClass>, VmState), Malformed> = try read_start(bytes.view_of(), mut r)
+    let fd = AotBridgeC.posix_open(std.bytes.of_str(path).view_of(), 0i32, 0i32)
+    if fd < 0i64 { return "$path cannot be read" }
+    let f = Inflow { fd: fd.to_i32(), held: zeroed(INFLOW_BYTES), at: 0u64, end: 0u64 }
+    let read: Result<(StartFacts, Vec<LoadedClass>, VmState), Malformed> = try read_start(mut f)
+    let _rc = AotBridgeC.posix_close(f.fd)
     let .Ok(kept) = read else { return "$path is damaged" }
     if AotBridgeC.mem_keep(1i32, kept.0.memory.len()) == 0u64 { return "the memory it needs is taken" }
     AotBridgeC.mem_write(AotBridgeC.mem_keep(0i32, 0u64), kept.0.memory.view_of())
@@ -469,16 +782,17 @@ pub fn start_wake(mut vm: Vm, path: str, folder: str) -> str needs { std.sys.Fs,
 }
 
 /// @derived none
-priv fn read_start(bytes: [u8], mut r: bind.Reader) -> (StartFacts, Vec<LoadedClass>, VmState) needs { AotBridgeC } fails { Malformed } {
-    let magic: str = bind.Pack.unpack(bytes, mut r)?
-    if magic != START_MAGIC { fail Malformed { at: 0u64 } }
-    let facts: StartFacts = bind.Pack.unpack(bytes, mut r)?
-    let classes: Vec<LoadedClass> = bind.Pack.unpack(bytes, mut r)?
-    let state: VmState = bind.Pack.unpack(bytes, mut r)?
-    let PlainHeap { pages, bytes: arrays, refs } = plain_heap(bytes, mut r)?
-    state.heap.fields.pages = move pages
-    state.heap.byte_arrays = move arrays
-    state.heap.ref_arrays = move refs
+priv fn read_start(mut f: Inflow) -> (StartFacts, Vec<LoadedClass>, VmState) needs { AotBridgeC } fails { Malformed } {
+    let magic = std.bytes.of_str(START_MAGIC)
+    if f.raw(magic.len())? != magic { fail Malformed { at: 0u64 } }
+    let size = f.ids(1u64)?
+    let bytes = f.raw(size.view_of()[0u64].to_u64())?
+    // The whole file is one this engine wrote, so what it may take is what it says it takes.
+    let r = bind.reader_with_budget(0u64, std.u64.MAX, std.u64.MAX)
+    let facts: StartFacts = bind.Pack.unpack(bytes.view_of(), mut r)?
+    let classes: Vec<LoadedClass> = bind.Pack.unpack(bytes.view_of(), mut r)?
+    let state: VmState = bind.Pack.unpack(bytes.view_of(), mut r)?
+    f.heap(mut state.heap)?
     (move facts, move classes, move state)
 }
 

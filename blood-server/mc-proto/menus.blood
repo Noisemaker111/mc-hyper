@@ -921,8 +921,17 @@ priv fn ensure_parts(mut store: BlockEntityStore, parts: [mc_world.BlockPos], ki
     rolled
 }
 
-/// @derived net/minecraft/server/level/ServerPlayer.nextContainerCounter
+/// @derived net/minecraft/server/level/ServerPlayer.nextContainerCounter, ServerPlayer.openMenu
 fn next_window(mut conn: ConnState) -> u8 {
+    // A mod's window is numbered by the layer, which this count does not see. Stock has one count, and closes
+    // the open window before the next one.
+    if conn.open_container_kind == CONTAINER_PACK && conn.open_window_id != 0u8 {
+        let was: u8 = conn.open_window_id
+        let shut = std.bytes.Bytes.with_capacity(1u64)
+        shut.push_byte(was)
+        send_packet(mut conn, S2C_CONTAINER_CLOSE, shut.view_of())
+        conn.next_window_id = if was >= 100u8 { 1u8 } else { was + 1u8 }
+    }
     let wid: u8 = conn.next_window_id
     conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
     wid

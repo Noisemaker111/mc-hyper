@@ -6,6 +6,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
+import java.nio.DoubleBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -16,20 +17,128 @@ import mchyper.bridge.TerrainNative.Mem;
 public final class Terrain {
     public static final String ID = "worldgen-chunks.terrain";
     private static final Shadow SHADOW = Shadow.of(ID);
-    /** Chunks that run both ways and are compared block by block: the first ones, then one in EVERY. */
-    private static final int WARMUP = 8, EVERY = 64;
+    /** Chunks that run both ways and are compared block by block: the first ones, then one in EVERY. The game's way takes ten times as long, so one in 64 would be an eighth of all the work. */
+    private static final int WARMUP = 8, EVERY = 256;
     private static final AtomicLong CHUNKS = new AtomicLong();
 
     /** True: the game's per-block calls are skipped and blocks come from {@link #next}. False: stock runs and is compared. */
     public final boolean live;
-    private final byte[] ids;
-    private final Object[] states;
+    /** What each id is; null stands for {@link #block}, the generator's default. */
+    public final Object[] states;
+    public final Object block;
+    /** The lowest block, how many blocks high, and the cells' size. */
+    public final int minY, rows, cellW, cellH;
+    /** Whether mods hook the game's block rule, and must be asked for every block. */
+    public final boolean hooked;
+    /** Set by {@link Fills}: the chunk was all air when its filling began. */
+    public boolean untouched;
+    private final World world;
+    private final Scratch room;
+    /** The blocks for the game's own loop; until {@link #ids} they are only in Blood's memory. */
+    private byte[] ids;
+    private final int blocks;
     private int at, id;
     private String wrong;
 
     private final TerrainChunk chunk;
 
-    private Terrain(boolean live, byte[] ids, Object[] states, TerrainChunk chunk) { this.live = live; this.ids = ids; this.states = states; this.chunk = chunk; }
+    private Terrain(boolean live, World w, Scratch room, TerrainChunk chunk) {
+        this.live = live; this.world = w; this.room = room; this.chunk = chunk;
+        states = w.states; block = w.block; minY = w.minCellY * w.cellH; rows = w.cellsY * w.cellH; cellW = w.cellW; cellH = w.cellH; blocks = 256 * rows; hooked = asked;
+    }
+
+    // ------------------------------------------------------------------ the chunk written whole
+
+    /** Writes a chunk's blocks in place of the game's loop (src/game/.../HyperFill). */
+    public interface Fills {
+        boolean whole(Terrain t, Object noise, Object chunk) throws Throwable;
+        void check(Terrain t, Object noise, Object chunk) throws Throwable;
+    }
+
+    private static volatile Fills fills;
+    private static volatile String loop;
+    /** True until the block rule is found to be the game's own, with nothing of a mod in it. */
+    private static volatile boolean asked = true;
+    private static final Set<String> WRITES = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final int NEEDED = 4;
+
+    public static void rule(boolean hooked) { asked = hooked; }
+
+    /** The patcher found the code of a class the whole writing stands in for to be the game's own (why empty), or not. */
+    public static void writes(String cls, String why) {
+        if (why.isEmpty()) WRITES.add(cls);
+        else if (loop == null) { loop = why; Log.info("new chunks are written block by block: " + why); }
+    }
+
+    /** Run by the generator's class initialiser: defines the class that writes chunks beside it. */
+    public static void define(MethodHandles.Lookup in) {
+        String why = GameClasses.all(in, "HyperFill");
+        if (why == null) try {
+            fills = (Fills) Class.forName("net.minecraft.world.level.levelgen.HyperFill", true, in.lookupClass().getClassLoader()).getDeclaredConstructor().newInstance();
+        } catch (Throwable t) { why = String.valueOf(t.getCause() != null ? t.getCause() : t); }
+        if (why != null) writes("HyperFill", why);
+    }
+
+    /** Whether the chunk is filled and the loop has nothing left to do. */
+    public static boolean whole(Terrain t, Object noise, Object chunk) {
+        if (t == null) return false;
+        try {
+            Fills f = fills;
+            if (f == null || loop != null || WRITES.size() < NEEDED) return t.live && t.leave(null);
+            if (!f.whole(t, noise, chunk)) return false;
+        } catch (Throwable e) { throw new IllegalStateException("writing a chunk whole", e); }
+        t.chunk.mchyper$terrain(null);
+        return true;
+    }
+
+    /** Called where the loop has ended. */
+    public static void check(Terrain t, Object noise, Object chunk) {
+        if (t == null || t.live || !t.untouched || SHADOW.disabled()) return;
+        try { fills.check(t, noise, chunk); } catch (Throwable e) { SHADOW.mismatch("comparing a chunk written whole: " + e); }
+    }
+
+    /** The game's loop places the blocks. */
+    public boolean leave(String why) {
+        ids();
+        if (why != null && SAID.size() < 32 && SAID.add(why)) Log.info("a chunk is written block by block: " + why);
+        return false;
+    }
+
+    public void wrong(String why) { SHADOW.mismatch(why); }
+
+    /** The blocks in the loop's order, to read and change; {@link #put} hands changes back to Blood. */
+    public byte[] ids() {
+        if (ids == null) {
+            ids = new byte[blocks];
+            ByteBuffer d = room.b.duplicate();
+            d.position(room.ids);
+            d.get(ids);
+        }
+        return ids;
+    }
+
+    public void put(byte[] ids) {
+        ByteBuffer d = room.b.duplicate();
+        d.position(room.ids);
+        d.put(ids);
+    }
+
+    public byte at(int i) { return room.b.get(room.ids + i); }
+
+    public void again() { at = 0; }
+
+    /** The id of a state a mod put in place of the game's; -1 when there is no room for it. */
+    public int id(Object state) {
+        if (state == null || state == block) return 1;
+        try { return state(world, state, Class.forName("net.minecraft.world.level.block.Blocks", false, state.getClass().getClassLoader())); } catch (Exception e) { return -1; }
+    }
+
+    /** `fill_sections` over the chunk's blocks: how many ask for a fluid update, or -1. */
+    public int sections(ByteBuffer traits, ByteBuffer raw, int words, ByteBuffer kinds, int numbers, ByteBuffer tops, ByteBuffer marks, int most) {
+        return (int) TerrainNative.done(TerrainNative.sections(room.g.at, 16, room.at0 + room.ids, blocks, Native.address(traits), 128, Native.address(raw), words, Native.address(kinds), numbers, Native.address(tops), 512, Native.address(marks), most)) - 1;
+    }
+
+    // ------------------------------------------------------------------ the chunk written by the game's loop
 
     /** The next block's state in the loop's order; null means the generator's default block, as from the game's own rule. */
     public Object next() { return states[(id = ids[at++]) & 127]; }
@@ -91,13 +200,62 @@ public final class Terrain {
         int cellW, cellH, cellsY, cellsXZ, minCellY;
         boolean aquifer;
         Object[] states;
+        Object block;
         byte[] flags = new byte[128];
         Mem global, flagMem, ore, seeds;
         Object picker;
         MethodHandle status, centreAt, nextInt, pack, column, known, put, surface;
         int[][] offsets;
         Field level, type;
-        long centreLo, centreHi;
+        final Edge[] edges = new Edge[EDGES];
+        final Spot[] spots = new Spot[SPOTS * 2];
+        /** 0: nothing kept; heights below -32766 or above 32767 are not. */
+        final long[] columns = new long[COLUMNS];
+    }
+
+    /** One slot of a world's aquifer grid, which the chunks around it all ask for: its centre and the game's own fluid level there. The level depends on who asks in one way: a chunk
+     * reads erosion and depth from its flat cache, four blocks to a value, where that covers them, and at the very block outside it. */
+    private static final class Spot {
+        final int gx, gy, gz, x, y, z, level, id;
+        final boolean flat;
+        final Object status;
+
+        Spot(int gx, int gy, int gz, boolean flat, int x, int y, int z, Object status, int level, int id) { this.flat = flat; this.gx = gx; this.gy = gy; this.gz = gz; this.x = x; this.y = y; this.z = z; this.status = status; this.level = level; this.id = id; }
+
+        static int at(int gx, int gy, int gz) { return ((gx * 0x9E3779B1 ^ gz * 0x85EBCA77) >>> 7) + gy * 1031 & SPOTS - 1; }
+
+        /** What is kept for a grid slot, for a chunk whose flat cache is n by n quarts from qx, qz; null when it is not known. */
+        static Spot of(Spot[] all, int gx, int gy, int gz, int qx, int qz, int n) {
+            int i = at(gx, gy, gz);
+            for (int k = 0; k < 2; k++) {
+                Spot t = all[i + k * SPOTS];
+                if (t != null && t.gx == gx && t.gy == gy && t.gz == gz && t.flat == (k == 1) && t.flat == flat(t.x, t.z, qx, qz, n)) return t;
+            }
+            return null;
+        }
+
+        static boolean flat(int x, int z, int qx, int qz, int n) { int i = (x >> 2) - qx, j = (z >> 2) - qz; return i >= 0 && i < n && j >= 0 && j < n; }
+    }
+
+    /** The corners of a chunk's edge at one x and z, which the chunks beside it have too: every interpolator's values from the bottom up, and what `have` says of each. */
+    private static final class Edge {
+        final int x, z;
+        final double[] values;
+        final byte[] have;
+
+        Edge(int x, int z, double[] values, byte[] have) { this.x = x; this.z = z; this.values = values; this.have = have; }
+
+        static int at(int x, int z) { return ((x >> 2) * 0x9E3779B1 ^ (z >> 2) * 0x85EBCA77) >>> 13 & EDGES - 1; }
+    }
+
+    private static final int EDGES = 1 << 11, SPOTS = 1 << 15, COLUMNS = 1 << 16, COLUMN_BITS = 24;
+
+    /** Where the surface height of a column (on the game's grid of 4) is kept, and the word it is kept as: the column and the height in one, so threads need no lock. */
+    private static int columnAt(int x, int z) { return ((x >> 2) * 0x9E3779B1 ^ (z >> 2) * 0x85EBCA77) >>> 16 & COLUMNS - 1; }
+
+    private static long column(int x, int z, int level) {
+        long c = ((long) (x >> 2) & (1 << COLUMN_BITS) - 1) << 40 | ((long) (z >> 2) & (1 << COLUMN_BITS) - 1) << 16;
+        return c | (level == Integer.MAX_VALUE ? 0x8001 : level & 0xffff);
     }
 
     static final Map<Object, Object> WORLDS = Collections.synchronizedMap(new WeakHashMap<Object, Object>());
@@ -106,8 +264,10 @@ public final class Terrain {
         /** No fluid level is known yet. */
         boolean fresh;
         ByteBuffer b;
-        long at;
-        Mem centre, status, q, g, columns, levels, keep;
+        /** The buffer's address, and its first one a cache line starts at; where in it the last chunk's blocks are. */
+        long at0, at;
+        int ids;
+        Mem centre, status, q, g, columns, levels, keep, have;
         int slots;
         final LongSet asked = new LongSet();
     }
@@ -125,11 +285,11 @@ public final class Terrain {
         try {
             w = world(noise, generator, random, minCellY, cellCountY);
             if (w == null) return null;
-            boolean live = n > WARMUP && n % Math.min(EVERY, Shadow.every) != 0;     // shadow=all checks every chunk
-            byte[] ids = fill(w, noise, n <= WARMUP, live);
-            if (ids == null) return null;
+            boolean live = n > WARMUP && n % (Shadow.every < 64 ? Shadow.every : EVERY) != 0;     // shadow=all checks every chunk
+            if (!fill(w, noise, n <= WARMUP, live)) return null;
             SHADOW.count();
-            Terrain t = new Terrain(live, ids, w.states, (TerrainChunk) noise);
+            Terrain t = new Terrain(live, w, SCRATCH.get(), (TerrainChunk) noise);
+            if (!live) t.ids();
             t.chunk.mchyper$terrain(t);
             return t;
         } catch (Unsupported e) {
@@ -223,6 +383,7 @@ public final class Terrain {
         Class<?> blocks = Class.forName("net.minecraft.world.level.block.Blocks", true, l);
         Object air = TerrainGraph.call(constant(blocks, "AIR"), "defaultBlockState");
         w.states[0] = air;
+        w.block = TerrainGraph.call(settings, "defaultBlock");
         if (veins) {
             Class<?> vein = Class.forName(P + "OreVeinifier$VeinType", true, l);
             int[] ore = {w.program.top[1], w.program.top[2], w.program.top[3], w.program.result[1], w.program.result[2], 0, 0, 0, 0, 0, w.program.toggle};
@@ -386,6 +547,14 @@ public final class Terrain {
                     int cx = x + o[0] * 16 & -4, cz = z + o[1] * 16 & -4;
                     long key = (long) w.column.invokeExact(cx, cz);
                     if (!s.asked.add(key) || (boolean) w.known.invokeExact(cache, key)) continue;
+                    if (live) {
+                        long kept = w.columns[columnAt(cx, cz)];
+                        if ((kept & 0xffff) != 0 && (kept ^ column(cx, cz, 0)) >>> 16 == 0) {
+                            short level = (short) kept;
+                            int old = (int) w.put.invokeExact(cache, key, level == -0x7fff ? Integer.MAX_VALUE : level - 1);
+                            continue;
+                        }
+                    }
                     s.columns.b.putInt(n * 8, cx); s.columns.b.putInt(n * 8 + 4, cz);
                     if (++n == max) { batch(w, noise, cache, s, n, m, wi, live); n = 0; }
                 }
@@ -400,6 +569,8 @@ public final class Terrain {
             p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.surface.at, p.surface.n, p.surfaceOuts.at, p.surfaceOuts.n, s.columns.at, n * 2L, s.keep.at, p.surfaceValues, m, p.doubles, wi, p.ints, s.levels.at, n));
         for (int i = 0; i < n; i++) {
             int x = s.columns.b.getInt(i * 8), z = s.columns.b.getInt(i * 8 + 4), level = s.levels.b.getInt(i * 4);
+            // one more than the height, so that no height is 0
+            if (level == Integer.MAX_VALUE || level > -32766 && level < 32767) w.columns[columnAt(x, z)] = column(x, z, level == Integer.MAX_VALUE ? level : level + 1);
             if (live) { int old = (int) w.put.invokeExact(cache, (long) w.column.invokeExact(x, z), level); continue; }
             int game = (int) w.surface.invokeExact(noise, x, z);
             if (game != level) throw new Unsupported("surface height at " + x + " " + z + ": game " + game + ", Blood " + level);
@@ -427,21 +598,36 @@ public final class Terrain {
         int k = 0;
         Object factory = field(aq, "positionalRandomFactory");
         Class<?> blockClass = Class.forName("net.minecraft.world.level.block.Blocks", false, w.states[0].getClass().getClassLoader());
+        Object[] own = (Object[]) field(aq, "aquiferCache");
+        int qx = integer(noise, "firstNoiseX"), qz = integer(noise, "firstNoiseZ"), side = integer(noise, "noiseSizeXZ") + 1;
         for (int i = 0; i < slots; i++) if (s.status.b.getInt(i * 8) == WANTED) {
-            wanted[k++] = i;
             int cx = gx + i % sx, cz = gz + i / sx % sz, cy = gy + i / (sx * sz);
+            Spot t = live ? Spot.of(w.spots, cx, cy, cz, qx, qz, side) : null;
+            if (t != null) {
+                s.centre.b.putInt(i * 12, t.x); s.centre.b.putInt(i * 12 + 4, t.y); s.centre.b.putInt(i * 12 + 8, t.z);
+                s.status.b.putInt(i * 8, t.level); s.status.b.putInt(i * 8 + 4, t.id);
+                if (own[i] == null) own[i] = t.status;      // the carvers ask the aquifer again
+                continue;
+            }
+            wanted[k++] = i;
             // the centre stock draws for this grid cell, in stock's order
             Object r = (Object) w.centreAt.invokeExact(factory, cx, cy, cz);
             int x = cx * 16 + (int) w.nextInt.invokeExact(r, 10), y = cy * 12 + (int) w.nextInt.invokeExact(r, 9), z = cz * 16 + (int) w.nextInt.invokeExact(r, 10);
             s.centre.b.putInt(i * 12, x); s.centre.b.putInt(i * 12 + 4, y); s.centre.b.putInt(i * 12 + 8, z);
         }
-        if (w.program.surface != null) surfaces(w, noise, s, wanted, k, m, wi, live);
-        for (int i : wanted) {
-            int x = s.centre.b.getInt(i * 12), y = s.centre.b.getInt(i * 12 + 4), z = s.centre.b.getInt(i * 12 + 8);
+        if (w.program.surface != null && k > 0) surfaces(w, noise, s, wanted, k, m, wi, live);
+        for (int n = 0; n < k; n++) {
+            int i = wanted[n], x = s.centre.b.getInt(i * 12), y = s.centre.b.getInt(i * 12 + 4), z = s.centre.b.getInt(i * 12 + 8);
             // the game's own method decides the level, and keeps it for the carvers
             Object st = (Object) w.status.invokeExact(aq, (long) w.pack.invokeExact(x, y, z));
-            s.status.b.putInt(i * 8, w.level.getInt(st));
-            s.status.b.putInt(i * 8 + 4, state(w, w.type.get(st), blockClass));
+            int level = w.level.getInt(st), id = state(w, w.type.get(st), blockClass), cx = gx + i % sx, cz = gz + i / sx % sz, cy = gy + i / (sx * sz);
+            s.status.b.putInt(i * 8, level);
+            s.status.b.putInt(i * 8 + 4, id);
+            boolean flat = Spot.flat(x, z, qx, qz, side);
+            Spot had = live ? null : Spot.of(w.spots, cx, cy, cz, qx, qz, side);
+            if (had != null && (had.x != x || had.y != y || had.z != z || had.level != level || had.id != id))
+                throw new Unsupported("fluid level around " + x + " " + y + " " + z + ": game " + level + ", kept " + had.level);
+            w.spots[Spot.at(cx, cy, cz) + (flat ? SPOTS : 0)] = new Spot(cx, cy, cz, flat, x, y, z, st, level, id);
         }
         return slots;
     }
@@ -455,56 +641,101 @@ public final class Terrain {
 
     public static void refuseHeights(String why) { Heights.refuse(why); }
 
-    private static byte[] fill(World w, Object noise, boolean check, boolean live) throws Throwable {
+    /** Tells Blood which corners of the chunk's edge are known from the chunks beside it. */
+    private static void known(World w, Scratch s, long co, int points, int x0, int z0, boolean none) {
+        if (s.have == null || s.have.n < points) s.have = new Mem(points, 1);
+        for (int i = 0; i < points; i++) s.have.b.put(i, (byte) 0);
+        if (none) return;
+        int nxz = w.cellsXZ + 1, ny = w.cellsY + 1, slots = w.program.cornerCount;
+        DoubleBuffer to = null;
+        for (int x = 0; x < nxz; x++) for (int z = 0; z < nxz; z++) {
+            if (x > 0 && x < nxz - 1 && z > 0 && z < nxz - 1) continue;
+            int bx = x0 + x * w.cellW, bz = z0 + z * w.cellW, at = (x * nxz + z) * ny;
+            Edge e = w.edges[Edge.at(bx, bz)];
+            if (e == null || e.x != bx || e.z != bz) continue;
+            if (to == null) to = doubles(s, co);
+            for (int i = 0; i < slots; i++) { to.position(i * points + at); to.put(e.values, i * ny, ny); }
+            for (int y = 0; y < ny; y++) s.have.b.put(at + y, e.have[y]);
+        }
+    }
+
+    /** Keeps the corners of the chunk's edge for the chunks beside it. */
+    private static void keep(World w, Scratch s, long co, int points, int x0, int z0) {
+        int nxz = w.cellsXZ + 1, ny = w.cellsY + 1, slots = w.program.cornerCount;
+        DoubleBuffer from = doubles(s, co);
+        for (int x = 0; x < nxz; x++) for (int z = 0; z < nxz; z++) {
+            if (x > 0 && x < nxz - 1 && z > 0 && z < nxz - 1) continue;
+            int bx = x0 + x * w.cellW, bz = z0 + z * w.cellW, at = (x * nxz + z) * ny, i = Edge.at(bx, bz);
+            Edge e = w.edges[i];
+            if (e != null && e.x == bx && e.z == bz) continue;
+            // filled before the Edge is made: its final fields then show other threads whole arrays
+            double[] values = new double[slots * ny];
+            byte[] have = new byte[ny];
+            for (int k = 0; k < slots; k++) { from.position(k * points + at); from.get(values, k * ny, ny); }
+            for (int y = 0; y < ny; y++) have[y] = s.have.b.get(at + y);
+            w.edges[i] = new Edge(bx, bz, values, have);
+        }
+    }
+
+    private static DoubleBuffer doubles(Scratch s, long at) {
+        ByteBuffer d = s.b.duplicate().order(java.nio.ByteOrder.nativeOrder());
+        d.position((int) (at - s.at0));
+        return d.asDoubleBuffer();
+    }
+
+    private static boolean fill(World w, Object noise, boolean check, boolean live) throws Throwable {
         TerrainGraph.Program p = w.program;
         int blocks = 256 * w.cellsY * w.cellH, side = 5, nxz = w.cellsXZ + 1, ny = w.cellsY + 1;
-        int flats = Math.max(1, p.flatCount * side * side), corners = Math.max(1, p.cornerCount * nxz * nxz * ny);
+        int flats = Math.max(1, p.flatCount * side * side), points = nxz * nxz * ny, corners = Math.max(1, p.cornerCount * points);
         Scratch s = SCRATCH.get();
         // doubles: flats, corners, registers, beard, density; then ints; then ids
         long doubles = (long) flats + corners + p.doubles + 2L * blocks, bytes = doubles * 8 + p.ints * 4L + blocks + w.cellsXZ * w.cellsXZ * w.cellsY;
         if (s.b == null || s.b.capacity() < bytes + 64) {
             s.b = ByteBuffer.allocateDirect((int) (bytes + 64)).order(java.nio.ByteOrder.nativeOrder());
-            s.at = (Native.address(s.b) + 63) & -64L;
+            s.at0 = Native.address(s.b);
+            s.at = (s.at0 + 63) & -64L;
             s.g = new Mem(16, 4);
         }
         long fl = s.at, co = fl + flats * 8L, m = co + corners * 8L, be = m + p.doubles * 8L, de = be + blocks * 8L, wi = de + blocks * 8L, id = wi + p.ints * 4L, ki = id + blocks;
         int cells = w.cellsXZ * w.cellsXZ * w.cellsY;
         int x0 = integer(noise, "firstCellX") * w.cellW, z0 = integer(noise, "firstCellZ") * w.cellW, y0 = w.minCellY * w.cellH;
-        int[] g = {p.cap, integer(noise, "firstNoiseX"), integer(noise, "firstNoiseZ"), side, w.cellW, w.cellH, nxz, ny, w.cellsXZ, w.cellsXZ, w.cellsY, x0, y0, z0, p.blockCoords ? 1 : 0, 0};
+        int[] g = {p.cap, integer(noise, "firstNoiseX"), integer(noise, "firstNoiseZ"), side, w.cellW, w.cellH, nxz, ny, w.cellsXZ, w.cellsXZ, w.cellsY, x0, y0, z0, p.blockCoords ? 1 : 0, check ? 1 : 0};
         for (int i = 0; i < 16; i++) s.g.b.putInt(i * 4, g[i]);
         Object structures = field(noise, "beardifier");
         String shaped = shapedByMod(structures, x0, y0, z0, w.cellsY * w.cellH);
-        if (shaped != null) return stay("a mod shapes its structures through " + shaped);
-        boolean beard = beard(w, structures, s.b, (int) (be - Native.address(s.b)), x0, y0, z0);
-        TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 2, p.sure.at, 2, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells));
-        if (check) corners(w, s.b, (int) (co - Native.address(s.b)), x0, y0, z0);
+        if (shaped != null) { stay("a mod shapes its structures through " + shaped); return false; }
+        boolean beard = beard(w, structures, s.b, (int) (be - s.at0), x0, y0, z0);
+        known(w, s, co, points, x0, z0, check);
+        if (TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 6, p.sure.at, 2, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells)) != 0) throw new Unsupported("a corner is denser than its bound");
+        keep(w, s, co, points, x0, z0);
+        if (check) corners(w, s.b, (int) (co - s.at0), x0, y0, z0);
         if (s.q == null) s.q = new Mem(6, 4);
         s.fresh = true;
         int slots = w.aquifer ? levels(w, noise, field(noise, "aquifer"), s, y0 - 1, de, blocks, ki, cells, m, wi, live) : 0;
         TerrainNative.done(TerrainNative.blocks(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells, p.result[0], s.q.at, w.aquifer ? 6 : 0, y0 - 1,
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells, p.result[0], s.q.at, w.aquifer ? 6 : 0, y0 - 1,
             s.centre == null ? s.q.at : s.centre.at, slots * 3L, s.status == null ? s.q.at : s.status.at, slots * 2L, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n,
             w.ore.at, w.ore.n, w.seeds.at, w.seeds.n, w.aquifer ? p.top[4] : 0, id, blocks));
-        byte[] ids = new byte[blocks];
-        ByteBuffer d = s.b.duplicate();
-        d.position((int) (id - Native.address(s.b)));
-        d.get(ids);
-        return ids;
+        s.ids = (int) (id - s.at0);
+        return true;
     }
 
     /** Whether a mod put its own structures into the game's structure density. Its code may expect the game's order of blocks, so such a chunk stays stock. */
     private static String shapedByMod(Object beard, int x0, int y0, int z0, int height) throws Exception {
         String number = null;
+        Object[] fluids = new Object[1];
+        boolean pieces = ((Iterator<?>) field(beard, "pieceIterator")).hasNext() || ((Iterator<?>) field(beard, "junctionIterator")).hasNext();
         for (Map.Entry<String, Field> e : FIELDS.get(beard.getClass()).entrySet()) {
             if (e.getKey().equals("pieceIterator") || e.getKey().equals("junctionIterator") || Modifier.isStatic(e.getValue().getModifiers())) continue;
             Object v = e.getValue().get(beard);
             if (v == null || v instanceof Collection && ((Collection<?>) v).isEmpty() || v instanceof Iterator && !((Iterator<?>) v).hasNext() || v.getClass().getName().equals(P + "NoiseChunk")) continue;
+            if (v instanceof Collection && terms(v, fluids) != null) { pieces = true; continue; }
             // a number says where or how much; without pieces next to it there should be nothing to shape, which is asked below
             if (v instanceof Number || v instanceof Boolean) { number = e.getKey(); continue; }
             return e.getKey() + " (" + v.getClass().getName() + ")";
         }
-        if (number == null || ((Iterator<?>) field(beard, "pieceIterator")).hasNext() || ((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return null;
+        if (number == null || pieces) return null;
         Constructor<?> point = Class.forName(P + "DensityFunction$SinglePointContext", false, beard.getClass().getClassLoader()).getDeclaredConstructor(int.class, int.class, int.class);
         point.setAccessible(true);
         Method compute = TerrainGraph.method(beard.getClass(), "compute", 1);
@@ -517,8 +748,16 @@ public final class Terrain {
         String c = beard.getClass().getName();
         if (c.equals(P + "DensityFunctions$BeardifierMarker")) return false;
         if (!c.equals(P + "Beardifier")) throw new Unsupported("unknown structure density " + c);
-        if (!((Iterator<?>) field(beard, "pieceIterator")).hasNext() && !((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return false;
-        if (beard instanceof Beard) return near(w, beard, (Beard) beard, b, at, x0, y0, z0);
+        List<Added> added = null;
+        for (Field f : FIELDS.get(beard.getClass()).values()) {
+            Object v = Modifier.isStatic(f.getModifiers()) ? null : f.get(beard);
+            if (!(v instanceof Collection) || ((Collection<?>) v).isEmpty()) continue;
+            if (added == null) added = new ArrayList<Added>();
+            List<Object[]> t = terms(v, new Object[1]);
+            if (t != null) added.add(new Added(f, (Collection<?>) v, t));
+        }
+        if (added == null && !((Iterator<?>) field(beard, "pieceIterator")).hasNext() && !((Iterator<?>) field(beard, "junctionIterator")).hasNext()) return false;
+        if (beard instanceof Beard && w.cellW <= 8) return near(w, beard, (Beard) beard, added, b, at, x0, y0, z0);
         ClassLoader l = beard.getClass().getClassLoader();
         Constructor<?> k = Class.forName(P + "DensityFunction$SinglePointContext", false, l).getDeclaredConstructor(int.class, int.class, int.class);
         k.setAccessible(true);
@@ -530,42 +769,150 @@ public final class Terrain {
         return true;
     }
 
+    /** Classes of mods whose code is the one that was read (structure-terms.txt, patch/BeardPatch). */
+    private static final Map<String, Boolean> READ = new ConcurrentHashMap<String, Boolean>();
+    /** What a mod's structures are made of -> the classes that say how much such a piece presses on a block. */
+    private static final Map<String, String[]> TERMS = new ConcurrentHashMap<String, String[]>();
+
+    public static void term(String piece, String[] code) { TERMS.put(piece, code); }
+
+    public static void read(String code, boolean asRead) { READ.put(code, asRead); }
+
+    /**
+     * The pieces a mod adds to the structure density, each with what it presses with, or null where that is not known. Known pieces press on nothing
+     * past their padding and their kernel. While they work out a block they also mark it for the fluids, with one mark of a kind kept per chunk: the
+     * whole chunk is asked before the first fluid, so all must keep the same kind, {@code kept}.
+     */
+    private static List<Object[]> terms(Object list, Object[] kept) throws Exception {
+        List<Object[]> out = new ArrayList<Object[]>();
+        for (Object piece : (Collection<?>) list) {
+            String[] code = piece == null ? null : TERMS.get(piece.getClass().getName());
+            if (code == null) return null;
+            for (String c : code) if (READ.get(c) != Boolean.TRUE) return null;
+            Object by = field(piece, "pieceTerrainAdaptation");
+            if (READ.get(TerrainGraph.method(by.getClass(), "computeDensityFactor", 4).getDeclaringClass().getName()) != Boolean.TRUE) return null;
+            Object fluid = field(by, "aquiferOverride");
+            if (fluid != field(fluid, "NONE")) { if (kept[0] != null && kept[0] != fluid) return null; kept[0] = fluid; }
+            out.add(new Object[]{piece, by});
+        }
+        return out;
+    }
+
     /** How far a piece's or a junction's formula reaches: beyond it the game's answer is exactly 0 (patch/BeardPatch pins the code that says so). */
     private static final int REACH = 12;
 
     /** The same for a formula known to be the game's: only blocks within reach of a piece or a junction are asked, in the same order. */
-    private static boolean near(World w, Object beard, Beard ask, ByteBuffer b, int at, int x0, int y0, int z0) throws Exception {
-        int high = w.cellsY * w.cellH, blocks = 256 * high, any = 0;
-        long[] in = new long[(blocks + 63) >> 6];
+    private static boolean near(World w, Object beard, Beard ask, List<Added> added, ByteBuffer b, int at, int x0, int y0, int z0) throws Exception {
+        int high = w.cellsY * w.cellH, area = w.cellW * w.cellW;
+        // a row is the blocks of one height in a column of cells; a bit is a block of it, along z first
+        long[] in = new long[w.cellsXZ * w.cellsXZ * high];
+        boolean any = false;
         for (String list : new String[]{"pieceIterator", "junctionIterator"}) {
             ListIterator<?> it = (ListIterator<?>) field(beard, list);
             int n = 0;
             for (; it.hasNext(); n++) {
                 Object o = it.next();
-                int ax, ay, az, bx, by, bz;
                 if (list.equals("pieceIterator")) {
                     Object box = field(o, "box");
-                    ax = integer(box, "minX"); ay = integer(box, "minY"); az = integer(box, "minZ"); bx = integer(box, "maxX"); by = integer(box, "maxY"); bz = integer(box, "maxZ");
-                    int ground = ay + integer(o, "groundLevelDelta");
-                    ay = Math.min(ay, ground); by = Math.max(by, ground);
-                } else {
-                    ax = bx = integer(o, "sourceX"); ay = by = integer(o, "sourceGroundY"); az = bz = integer(o, "sourceZ");
-                }
-                ax = Math.max(ax - REACH - x0, 0); az = Math.max(az - REACH - z0, 0); ay = Math.max(ay - REACH - y0, 0);
-                bx = Math.min(bx + REACH - x0, 15); bz = Math.min(bz + REACH - z0, 15); by = Math.min(by + REACH - y0, high - 1);
-                for (int x = ax; x <= bx; x++) for (int z = az; z <= bz; z++) for (int y = ay; y <= by; y++) {
-                    int i = (((x / w.cellW * w.cellsXZ + z / w.cellW) * w.cellsY + w.cellsY - 1 - y / w.cellH) * w.cellH + w.cellH - 1 - y % w.cellH) * w.cellW * w.cellW + x % w.cellW * w.cellW + z % w.cellW;
-                    in[i >> 6] |= 1L << i;
-                    any = 1;
-                }
+                    int low = integer(box, "minY"), ground = low + integer(o, "groundLevelDelta");
+                    any |= mark(w, in, integer(box, "minX") - REACH - x0, Math.min(low, ground) - REACH - y0, integer(box, "minZ") - REACH - z0,
+                        integer(box, "maxX") + REACH - x0, Math.max(integer(box, "maxY"), ground) + REACH - y0, integer(box, "maxZ") + REACH - z0);
+                } else any |= around(w, in, o, REACH, 0, x0, y0, z0);
             }
             while (n-- > 0) it.previous();      // the game's own calls start at the front
         }
-        if (any == 0) return false;
-        int i = 0;
-        for (int cx = 0; cx < w.cellsXZ; cx++) for (int cz = 0; cz < w.cellsXZ; cz++) for (int cy = w.cellsY - 1; cy >= 0; cy--)
-            for (int y = w.cellH - 1; y >= 0; y--) for (int x = 0; x < w.cellW; x++) for (int z = 0; z < w.cellW; z++, i++, at += 8)
-                b.putDouble(at, (in[i >> 6] >>> i & 1) == 0 ? 0.0 : ask.mchyper$at(x0 + cx * w.cellW + x, y0 + cy * w.cellH + y, z0 + cz * w.cellW + z));
+        if (added != null) for (Added a : added) any |= a.mark(w, in, x0, y0, z0);
+        if (!any) return false;
+        int row = 0;
+        try {
+            for (int column = 0; column < w.cellsXZ * w.cellsXZ; column++) for (int cell = 0; cell < w.cellsY; cell++) {
+                boolean asked = false;
+                for (int r = 0; r < w.cellH; r++) asked |= in[row + r] != 0;
+                int x = column / w.cellsXZ * w.cellW, y = high - 1 - cell * w.cellH, z = column % w.cellsXZ * w.cellW;
+                if (asked && added != null) for (Added a : added) a.only(beard, x, y - w.cellH + 1, z, x + w.cellW - 1, y, z + w.cellW - 1);
+                for (int r = 0; r < w.cellH; r++, y--) {
+                    long bits = in[row++];
+                    for (int i = 0; i < area; i++, at += 8) b.putDouble(at, (bits >>> i & 1) == 0 ? 0.0 : ask.mchyper$at(x0 + x + i / w.cellW, y0 + y, z0 + z + i % w.cellW));
+                }
+            }
+        } finally {
+            if (added != null) for (Added a : added) a.field.set(beard, a.all);
+        }
+        return true;
+    }
+
+    /** A list of pieces a mod adds. For the blocks of a cell its own code is given only those that reach into it: the others would add exactly 0. */
+    private static final class Added {
+        final Field field;
+        final Collection<?> all;
+        final List<Object[]> terms;
+        final int[][] boxes;
+        final Constructor<?> list;
+        BitSet given;
+
+        Added(Field field, Collection<?> all, List<Object[]> terms) throws Exception {
+            this.field = field; this.all = all; this.terms = terms;
+            boxes = new int[terms.size()][];
+            list = all.getClass().getName().equals("it.unimi.dsi.fastutil.objects.ObjectArrayList") && !Modifier.isFinal(field.getModifiers()) ? all.getClass().getConstructor(Collection.class) : null;
+        }
+
+        boolean mark(World w, long[] in, int x0, int y0, int z0) {
+            boolean any = false;
+            for (int i = 0; i < boxes.length; i++) {
+                Object piece = terms.get(i)[0], by = terms.get(i)[1];
+                // the kernel holds distances from -(size / 2) up to what is left; a distance from a box is never below 0
+                int size = integer(by, "kernelSize"), low = size / 2, far = size - low - 1, up = (int) ((Number) Terrain.field(by, "bottomOffset")).doubleValue();
+                int[] m;
+                if (FIELDS.get(piece.getClass()).containsKey("jigsawJunction")) {
+                    Object j = Terrain.field(piece, "jigsawJunction");
+                    int x = integer(j, "sourceX"), y = integer(j, "sourceGroundY") + up, z = integer(j, "sourceZ");
+                    m = new int[]{x - low, y - low, z - low, x + far, y + far, z + far};
+                } else {
+                    Object box = Terrain.field(piece, "pieceBoundingBox"), wide = Terrain.field(by, "padding");
+                    // which way the padding lies depends on how the piece is turned: the larger covers both
+                    int side = far + Math.max(0, Math.max(integer(wide, "x"), integer(wide, "z")));
+                    m = new int[]{integer(box, "minX") - side, integer(box, "minY") + up - Math.max(0, integer(wide, "bottom")) - far, integer(box, "minZ") - side,
+                        integer(box, "maxX") + side, integer(box, "maxY") + up + Math.max(0, integer(wide, "top")) + far, integer(box, "maxZ") + side};
+                }
+                for (int k = 0; k < 6; k++) m[k] -= k % 3 == 0 ? x0 : k % 3 == 1 ? y0 : z0;
+                boxes[i] = m;
+                any |= Terrain.mark(w, in, m[0], m[1], m[2], m[3], m[4], m[5]);
+            }
+            return any;
+        }
+
+        void only(Object beard, int ax, int ay, int az, int bx, int by, int bz) throws Exception {
+            if (list == null) return;
+            BitSet want = new BitSet(boxes.length);
+            for (int i = 0; i < boxes.length; i++) {
+                int[] m = boxes[i];
+                if (m[0] <= bx && m[3] >= ax && m[1] <= by && m[4] >= ay && m[2] <= bz && m[5] >= az) want.set(i);
+            }
+            if (want.equals(given)) return;
+            given = want;
+            List<Object> some = new ArrayList<Object>();
+            for (int i = want.nextSetBit(0); i >= 0; i = want.nextSetBit(i + 1)) some.add(terms.get(i)[0]);
+            field.set(beard, list.newInstance(some));
+        }
+    }
+
+    private static boolean around(World w, long[] in, Object junction, int r, int up, int x0, int y0, int z0) {
+        int x = integer(junction, "sourceX") - x0, y = integer(junction, "sourceGroundY") + up - y0, z = integer(junction, "sourceZ") - z0;
+        return mark(w, in, x - r, y - r, z - r, x + r, y + r, z + r);
+    }
+
+    /** Marks a box of blocks, both ends in it, counted from the chunk's lowest corner. */
+    private static boolean mark(World w, long[] in, int ax, int ay, int az, int bx, int by, int bz) {
+        int high = w.cellsY * w.cellH, size = w.cellW;
+        ax = Math.max(ax, 0); ay = Math.max(ay, 0); az = Math.max(az, 0); bx = Math.min(bx, 15); by = Math.min(by, high - 1); bz = Math.min(bz, 15);
+        if (ax > bx || ay > by || az > bz) return false;
+        for (int cx = ax / size; cx <= bx / size; cx++) for (int cz = az / size; cz <= bz / size; cz++) {
+            long bits = 0;
+            for (int x = Math.max(ax - cx * size, 0); x <= Math.min(bx - cx * size, size - 1); x++)
+                for (int z = Math.max(az - cz * size, 0); z <= Math.min(bz - cz * size, size - 1); z++) bits |= 1L << x * size + z;
+            int from = (cx * w.cellsXZ + cz) * high + high - 1;
+            for (int y = ay; y <= by; y++) in[from - y] |= bits;
+        }
         return true;
     }
 }

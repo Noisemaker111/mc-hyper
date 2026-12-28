@@ -3,11 +3,14 @@
 namespace jvm
 
 priv const REFERENCE: str = "java/lang/ref/Reference"
+/// What Maven's resolver keeps between the requests of one user, and where it would keep what they learn.
+const RESOLVER_SESSION: str = "org/eclipse/aether/DefaultRepositorySystemSession"
+priv const RESOLVER_CACHE: str = "org/eclipse/aether/DefaultRepositoryCache"
 
 /// @derived JVMS §4.4 the constant pool
 priv fn pool_member(mut class: LoadedClass, owner: str, name: str, descriptor: str) -> u16 {
-    class.cp_resolved.push(.MemberRef { owner: owner.clone(), name: name.clone(), descriptor: descriptor.clone(), key: "$name$descriptor" })
-    (class.cp_resolved.len() - 1u64).to_u16()
+    class.add_cp(.MemberRef { owner: owner.clone(), name: name.clone(), descriptor: descriptor.clone(), key: "$name$descriptor" })
+    (class.cp_at.len() - 1u64).to_u16()
 }
 
 /// @derived JVMS §4.7.3 Code
@@ -21,49 +24,94 @@ priv fn put_pooled(mut code: Vec<u8>, op: u8, index: u16) {
 /// @derived JVMS §6.5.if_cond
 priv fn put_unless(mut code: Vec<u8>, op: u8) { for b in [op, 0u8, 5u8, 0x03u8, 0xacu8] { code.push(b) } }
 
-/// Give the methods of class `cid` their bodies.
-/// @derived java/lang/runtime/ObjectMethods.bootstrap, HotSpot jvm.cpp JVM_ReferenceRefersTo
-priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
-    let c = cid.to_u64()
+/// Give a class the VM knows by name its bodies. False: it is not one.
+/// @derived HotSpot jvm.cpp JVM_ReferenceRefersTo
+priv fn write_named_bodies(mut vm: Vm, c: u64) -> bool {
     if vm.classes.view_of()[c].name == REFERENCE || vm.classes.view_of()[c].name == "java/lang/ref/PhantomReference" {
         write_reference_bodies(mut vm.classes[c])
-        return
+        return true
     }
     let whose = vm.classes.view_of()[c].name.clone()
     if whose == POINT_MULTIPLIER || whose == P256_MULTIPLIER || whose == LADDER || whose == MODULAR {
         write_curve_bodies(mut vm.classes[c])
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == MIXIN_BYTECODE {
         answer_opcode_names(mut vm, c)
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == JAR_RELOCATOR {
         answer_jar_moves(mut vm, c)
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == STATE_HOLDER || vm.classes.view_of()[c].name == MAPPING_FILE {
         call_host_bodies(mut vm, c)
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == MOD_SCANNER {
         write_mod_scan(mut vm.classes[c])
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == JAR_PROVIDER {
         write_jar_open(mut vm.classes[c])
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == JAR_CONTENTS {
         write_find_file(mut vm.classes[c])
-        return
+        return true
     }
     if vm.classes.view_of()[c].name == MIXIN_PROCESSOR {
         write_config_loops(mut vm.classes[c])
-        return
+        return true
+    }
+    if vm.classes.view_of()[c].name == RESOLVER_SESSION {
+        write_resolver_cache(mut vm.classes[c])
+        return true
     }
     if vm.classes.view_of()[c].name == MODULE_RESOLVER {
         write_graph_tail(mut vm.classes[c])
+        return true
+    }
+    false
+}
+
+/// Notes, once a class, that it is not the release the VM's body for it was made from and runs its own code: slower, and
+/// as good. A jar may well hold another release, so it is a line in the log and no error.
+/// @derived none
+priv fn keeps_own_code(mut state: VmState, class: str, expected: str, found: str) {
+    if !state.own_code_kept.insert(class.clone()) { return }
+    state.own_code_lines.push("PACK_OWN_CODE $class runs its own code, not the VM's: expected $expected, found $found")
+}
+
+/// Whether what `says` tells of a class is the release the VM's body for it was made from.
+/// @derived none
+priv fn known_release(mut state: VmState, class: str, expected: str, found: str) -> bool {
+    if found == expected { return true }
+    keeps_own_code(mut state, class, expected, found)
+    false
+}
+
+/// Classes are loaded where nothing can be written; whoever asked for one says what was noted.
+/// @derived none
+priv fn say_own_code(mut state: VmState) needs { AotBridgeC } {
+    if state.own_code_lines.is_empty() { return }
+    for line in state.own_code_lines.view_of() { AotBridgeC.trace_line(std.bytes.of_str(line).view_of()) }
+    state.own_code_lines.clear()
+}
+
+/// Give the methods of class `cid` their bodies.
+/// @derived java/lang/runtime/ObjectMethods.bootstrap
+priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
+    let c = cid.to_u64()
+    // Every body asks for a constant or adds a method, so a class with no more of either was not as its body expects.
+    let before = vm.classes.view_of()[c].cp_at.len() + vm.classes.view_of()[c].methods.len()
+    if write_named_bodies(mut vm, c) {
+        if vm.classes.view_of()[c].cp_at.len() + vm.classes.view_of()[c].methods.len() == before && vm.classes.view_of()[c].name != STATE_HOLDER && vm.classes.view_of()[c].name != MAPPING_FILE {
+            let all = std.hash.Blake3.new()
+            says(vm.classes.view_of()[c], mut all)
+            let class = vm.classes.view_of()[c].name.clone()
+            keeps_own_code(mut vm.state, class, "a method of a known shape", bytes32_to_hex(all.finish(), 32u64))
+        }
         return
     }
     if vm.classes.view_of()[c].super_name != "java/lang/Record" { return }
@@ -73,14 +121,49 @@ priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
         let code = vm.classes.view_of()[c].methods.view_of()[i].bytecode.view_of()
         // `aload_0`, `aload_1` for `equals`, `invokedynamic`, `ireturn`: a body a mod has changed runs as it is.
         if code.len() != from + 6u64 || code[0u64] != 0x2au8 || (equal && code[1u64] != 0x2bu8) || code[from] != 0xbau8 || code[from + 5u64] != 0xacu8 { continue }
-        let .InvokeDynamic { bsm_idx, name, .. } = vm.classes.view_of()[c].cp_resolved.view_of()[read_be_u16(code, from + 1u64)] else { continue }
+        let .InvokeDynamic { bsm_idx, name, .. } = vm.classes.view_of()[c].cp_resolved.view_of()[vm.classes.view_of()[c].cp_slot(read_be_u16(code, from + 1u64))] else { continue }
         if name != (if equal { "equals" } else { "hashCode" }) || vm.classes.view_of()[c].bootstrap_methods.view_of()[bsm_idx.to_u64()].owner != "java/lang/runtime/ObjectMethods" { continue }
         let parts = record_components(vm.classes.view_of(), c, bsm_idx.to_u64())?
-        if vm.classes.view_of()[c].cp_resolved.len() + parts.len() * 2u64 + 1u64 > 65535u64 { continue }
+        if vm.classes.view_of()[c].cp_at.len() + parts.len() * 2u64 + 1u64 > 65535u64 { continue }
         let body = if equal { record_equals_body(mut vm.classes[c], parts.view_of()) } else { record_hash_body(mut vm.classes[c], parts.view_of()) }
         vm.classes[c].methods[i].bytecode = move body
         vm.classes[c].methods[i].max_stack = 4u16
     }
+}
+
+/// Has a session that is finished being set up without a cache get the resolver's own, as Maven gives each of its. With
+/// none the resolver opens a new connection, handshake and all, for every file it fetches, and reads a parent's file
+/// again for every child. It also gets the resolver's other way to walk a library's dependencies (`bf`), unless it has
+/// chosen one: the same libraries in the same order, but what they depend on is fetched side by side, not one by one.
+/// @derived org/eclipse/aether/DefaultRepositorySystemSession.setReadOnly, org/eclipse/aether/internal/impl/collect/bf/BfDependencyCollector, org/apache/maven/cli/MavenCli.repository
+priv fn write_resolver_cache(mut class: LoadedClass) {
+    let .Some(i) = class.method_map.lookup("setReadOnly()V") else { return }
+    let old = class.methods.view_of()[i].bytecode.clone()
+    // `aload_0; iconst_1; putfield readOnly; return`: a body that does more runs as it is.
+    if old.len() != 6u64 || old[0u64] != 0x2au8 || old[1u64] != 0x04u8 || old[2u64] != 0xb5u8 || old[5u64] != 0xb1u8 { return }
+    if class.cp_at.len() + 8u64 > 65_535u64 { return }
+    let cache = pool_member(mut class, RESOLVER_SESSION, "cache", "Lorg/eclipse/aether/RepositoryCache;")
+    // `aload_0; getfield cache; ifnonnull <the old body>; aload_0; new; dup; invokespecial <init>; putfield cache`
+    let code: Vec<u8> = [0x2au8]
+    put_pooled(mut code, 0xb4u8, cache)
+    for b in [0xc7u8, 0u8, 30u8, 0x2au8] { code.push(b) }
+    class.add_cp(.ClassRef { name: RESOLVER_CACHE.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_at.len() - 1u64).to_u16())
+    code.push(0x59u8)
+    put_pooled(mut code, 0xb7u8, pool_member(mut class, RESOLVER_CACHE, "<init>", "()V"))
+    put_pooled(mut code, 0xb5u8, cache)
+    // `aload_0; getfield configProperties; ldc_w; ldc_w; invokeinterface putIfAbsent; pop`
+    code.push(0x2au8)
+    put_pooled(mut code, 0xb4u8, pool_member(mut class, RESOLVER_SESSION, "configProperties", "Ljava/util/Map;"))
+    for word in ["aether.dependencyCollector.impl", "bf"] {
+        class.add_cp(.StringLit { text: word.clone() })
+        put_pooled(mut code, 0x13u8, (class.cp_at.len() - 1u64).to_u16())
+    }
+    put_interface_call(mut code, pool_member(mut class, "java/util/Map", "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"), 3u8)
+    code.push(0x57u8)
+    for b in old.view_of() { code.push(b) }
+    class.methods[i].bytecode = move code
+    class.methods[i].max_stack = 3u16
 }
 
 /// `this == o`, or `o` is one of these records and each pair of components is equal: `Objects.equals` for references,
@@ -89,8 +172,8 @@ priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
 priv fn record_equals_body(mut class: LoadedClass, parts: [RecordComponent]) -> Vec<u8> {
     let owner = class.name.clone()
     let code: Vec<u8> = [0x2au8, 0x2bu8, 0xa6u8, 0u8, 5u8, 0x04u8, 0xacu8, 0x2bu8]
-    class.cp_resolved.push(.ClassRef { name: owner.clone() })
-    put_pooled(mut code, 0xc1u8, (class.cp_resolved.len() - 1u64).to_u16())
+    class.add_cp(.ClassRef { name: owner.clone() })
+    put_pooled(mut code, 0xc1u8, (class.cp_at.len() - 1u64).to_u16())
     put_unless(mut code, 0x9au8)
     for p in parts {
         let field = pool_member(mut class, owner, p.field, p.desc)

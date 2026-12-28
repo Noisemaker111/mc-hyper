@@ -249,6 +249,79 @@ async function warp(me: Me) {
   me.walk(8.5, 100, 8.5);
   await me.command(`clear ${NAME}`);
 }
+/** Tech Reborn's Quantum chestplate flies only on energy: `QuantumSuitItem.tickArmor`, which RebornCore calls from
+ *  its own mixin in `Player.tick`, allows flight above `quantumSuitFlyingCost` and takes it away without. */
+async function suit(me: Me) {
+  const mayFly = () => number(me, "abilities.mayfly");
+  for (const [energy, may] of [[100_000_000, 1], [0, 0], [100_000_000, 1], [0, 0]]) {
+    await me.command(`item replace entity ${NAME} armor.chest with techreborn:quantum_chestplate[team_reborn_energy:energy=${energy}L]`);
+    await Bun.sleep(600);
+    check(`a Quantum chestplate with ${energy ? "energy" : "none"} lets them fly`, await mayFly(), may);
+  }
+  await me.command(`clear ${NAME}`);
+}
+/** A death the Blood server brings about is told to the mods: Waystones' `EpitaphDeathHandler` hears it and uses up one
+ *  of the epitaphs the dead one carries. */
+async function epitaph(me: Me) {
+  for (const c of ["gamerule keepInventory true", `clear ${NAME}`]) await me.command(c);
+  // An epitaph does not stack, so two lie side by side.
+  for (const slot of [3, 4]) {
+    const said = await me.command(`item replace entity ${NAME} hotbar.${slot} with waystones:epitaph`);
+    if (!/Replaced/.test(said)) throw new Error(`waystones:epitaph: ${said}`);
+  }
+  const epitaphs = async () => [await number(me, "Inventory[{Slot:3b}].count"), await number(me, "Inventory[{Slot:4b}].count")].filter((n) => n === 1).length;
+  await Bun.sleep(600);
+  check("the dead one carries epitaphs", await epitaphs(), 2);
+  await me.command(`kill ${NAME}`);
+  await Bun.sleep(1500);
+  check("a death the Blood server brings uses up an epitaph", await epitaphs(), 1);
+  let told = false;
+  me.heard = (packet, body) => { if (packet === "custom_payload" && body.toString("latin1").includes("mekanism:reset_client")) told = true; };
+  me.respawn();
+  await Bun.sleep(1500);
+  me.heard = undefined;
+  // CommonPlayerTracker.respawnEvent sends it on NeoForge's PlayerRespawnEvent.
+  if (def.loader === "neoforge") check("  Mekanism is told of the rising", told, true);
+  for (const c of ["gamerule keepInventory false", `clear ${NAME}`, `tp ${NAME} 8.5 @100 8.5`]) await me.command(c);
+  await Bun.sleep(1500);
+  await ground(me);
+  me.walk(8.5, 100, 8.5);
+}
+/** `CommonPlayerTickHandler.onEntityAttacked`: a scuba mask and a tank that holds oxygen cancel magic damage. */
+async function scuba(me: Me) {
+  const magic = async () => {
+    await me.command(`effect give ${NAME} minecraft:instant_health 1 10`);
+    await Bun.sleep(600);
+    await me.command(`effect give ${NAME} minecraft:instant_damage`);
+    await Bun.sleep(600);
+    return number(me, "Health");
+  };
+  await me.command("gamerule naturalRegeneration false");
+  check("magic takes six points", await magic(), 14);
+  await me.command(`item replace entity ${NAME} armor.head with mekanism:scuba_mask`);
+  await me.command(`item replace entity ${NAME} armor.chest with mekanism:scuba_tank[mekanism:chemicals={chemical_tanks:[{id:"mekanism:oxygen",amount:20000L}]},mekanism:scuba_tank_mode=true]`);
+  await Bun.sleep(600);
+  check("  and nothing through a scuba mask and tank", await magic(), 20);
+  for (const c of ["gamerule naturalRegeneration true", `clear ${NAME}`]) await me.command(c);
+}
+/** A struck mob is there for the weapon's own `hurtEnemy`. */
+async function struckMob(me: Me) {
+  const golem = async (path: string) => parseFloat(await me.data(`${GOLEM} ${path}`));
+  if (def.loader === "fabric") {
+    // OmniToolItem.hurtEnemy hurts the target for 8 more, which the blow before it leaves as 8 in all.
+    await hold(me, "techreborn:omni_tool[team_reborn_energy:energy=1000000L]");
+    check("a charged Omni Tool takes from a golem", await blow(me), 8);
+  } else {
+    // EntropyManipulatorItem.hurtEnemy spends 1600 AE and sets the target alight for 8 seconds.
+    await hold(me, "ae2:entropy_manipulator[ae2:stored_energy=100000.0d]");
+    await blow(me);
+    const then = await golem("Health");
+    await Bun.sleep(2500);
+    check("a golem an Entropy Manipulator has struck burns", (await golem("Health")) < then, true);
+  }
+  await me.command("kill @e[type=minecraft:iron_golem]");
+  await me.command(`clear ${NAME}`);
+}
 /** After a restart: what the mods gave is still there and still works. */
 async function again(me: Me) {
   check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
@@ -282,7 +355,10 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("on, its blow is stronger by", near((await blow(me)) - off), 20);
     check("  and costs", await component(me, energy), 1000000 - 300);
     check("the client is told its speed", amounts.get("techreborn:nano_saber_attack_speed"), 3);
+    await struckMob(me);
+    await suit(me);
     await body(me);
+    await epitaph(me);
     await warp(me);
     // RebornCoreCommands.flySpeed: a twentieth for each.
     me.type("/reborncore flyspeed 3");
@@ -302,7 +378,10 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     await hold(me, "mekanism:atomic_disassembler");
     check("an empty one's blow", await blow(me), 5);
     check("  and it digs nothing", (await dig(me, "minecraft:stone", 1000)).gone, false);
+    await struckMob(me);
     await body(me);
+    await epitaph(me);
+    await scuba(me);
     await warp(me);
     await me.command("fill 7 @100 7 9 @102 9 minecraft:water");
     await Bun.sleep(3000);
@@ -333,6 +412,7 @@ try {
       check("the server stops cleanly", await server.stop(), 0);
       const wrong = server.said().split("\n").filter((l) => l.startsWith("mchyper-blood:") && /could not|failed|cannot/.test(l));
       check("nothing a mod did failed", wrong, []);
+      for (const line of server.said().split("\n").filter((l) => l.includes("on the player's tick"))) console.log(line);
     }
   };
   await play(async (me) => {

@@ -63,7 +63,7 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 ## On GitHub's runners, 2026-12-27
 
-`gh workflow run dropin.yml --ref BRANCH` plays all five on three runners, about six minutes; the pack is fetched each time. `level.dat` keeps when the world was last played, on the harness's counted clock, which went 190 to 546 ms further on the recording machine than on a runner; that one field is left out of the outcome, and all eight sessions were recorded again with it left out (every packet, input and other saved record came out as before). The workflow sets the recorder's time zone, which the game saves.
+A pull request that changes the drop-in plays `journey` beside plain Java by itself; so does `gh workflow run dropin.yml --ref BRANCH`, and `-f sessions='["journey", "night crowd", "base rough"]'` plays all five on three runners, as `--ref hyper-v1` does without being asked. One job builds the jar and fetches the pack for the rest. `level.dat` keeps when the world was last played, on the harness's counted clock, which went 190 to 546 ms further on the recording machine than on a runner; that one field is left out of the outcome, and all eight sessions were recorded again with it left out (every packet, input and other saved record came out as before). The workflow sets the recorder's time zone, which the game saves.
 
 `journey`, plain Java over drop-in, both at the same time, each row the runs of one version on separate 4-core runners:
 
@@ -76,9 +76,23 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 The first start that costs less than plain Java's. What it was: HotSpot's own log of one start and session had the class reader's `readCode` compiled 17 times, 18.3 s of processor time, where the drop-in's whole extra compiling was 11 s.
 
+## Speed of all five sessions, 2026-12-28
+
+`gh workflow run dropin.yml --ref hyper-v1 -f pairs='[1]'`: plain Java and the drop-in at the same moment on one runner, two pairs a session; CPU time, plain Java over drop-in. Each column is a run of its own on other runners, so small differences between columns mean nothing.
+
+| session | server thread, a tick: before | with features and still water, `c2b16288` | with terrain and light too, `0eef7074` | whole process, last run | start-up, last run |
+| --- | --- | --- | --- | --- | --- |
+| `night` | 1.36x | 1.64x | **1.77x** (236.5 -> 133.8 ms) | 1.18x | 1.08x |
+| `crowd` | 1.38x | 1.62x | **1.72x** (116.8 -> 68.1 ms) | 1.13x | 1.06x |
+| `base` | 1.34x | 1.54x | **1.69x** (67.2 -> 39.8 ms) | 1.19x | 1.11x |
+| `rough` | 1.26x | 1.44x | **1.57x** (82.1 -> 52.4 ms) | 1.10x | 1.09x |
+| `journey` | 1.27x | 1.40x | **1.56x** (83.8 -> 53.7 ms) | 1.13x | 1.06x |
+
+Runs: [before](https://github.com/Noisemaker111/mc-hyper/actions/runs/52191693086), [with features and still water](https://github.com/Noisemaker111/mc-hyper/actions/runs/52217587128), [with terrain and light](https://github.com/Noisemaker111/mc-hyper/actions/runs/52219344953); the last code gives plain Java's outcome in [all five](https://github.com/Noisemaker111/mc-hyper/actions/runs/52219966380). The whole process gains far less than the tick: 1.12x to 1.18x before, 1.10x to 1.19x now.
+
 ## Result, 2026-12-26
 
-**30 of 30, and the outcome is the same as plain Java's in all five.** Trunk at `c05f39e5`; `journey` read 1.05x on the whole server process (one run, busy machine). `night` was 0 of 4 when it was first recorded: natural spawning and random ticks in Blood changed the world from tick 81 on, which `journey` could not see and the part's own 3,117 checks did not find. #100 fixed it.
+**30 of 30, and the outcome is the same as plain Java's in all five.** Again on trunk at `1d520e0f`, on GitHub's runners ([run](https://github.com/Noisemaker111/mc-hyper/actions/runs/52209373591), 2026-12-28), with everything the drop-in replaces up to #241; first at `c05f39e5`; `journey` read 1.05x on the whole server process (one run, busy machine). `night` was 0 of 4 when it was first recorded: natural spawning and random ticks in Blood changed the world from tick 81 on, which `journey` could not see and the part's own 3,117 checks did not find. #100 fixed it.
 
 ## Result of `journey` alone, 2026-12-25
 

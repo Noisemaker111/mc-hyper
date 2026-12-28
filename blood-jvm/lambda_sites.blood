@@ -31,7 +31,7 @@ priv fn makes_lambda(vm: Vm, cidx: u64, bi: u64) -> bool {
 /// the site when `LambdaMetafactory` linked it and `made` is what the factory's class makes.
 /// @derived java/lang/invoke/InnerClassLambdaMetafactory, JVMS §6.5 invokedynamic
 priv fn learn_lambda_site(mut vm: Vm, cidx: u64, idx: u64, argc: u64, made: JvmVal) {
-    let .InvokeDynamic { bsm_idx, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[idx] else { return }
+    let .InvokeDynamic { bsm_idx, .. } = vm.classes.view_of()[cidx].cp_resolved.view_of()[vm.classes.view_of()[cidx].cp_slot(idx)] else { return }
     if !makes_lambda(vm, cidx, bsm_idx.to_u64()) { return }
     let .Ref { id } = made else { return }
     if id == 0u32 { return }
@@ -76,8 +76,8 @@ priv fn lambda_constructor_stores(vm: Vm, cid: u64, argc: u64) -> bool {
         pc += 1u64 + len
         if pc + 3u64 > code.len() || code[pc] != 0xb5u8 { return false }
         let at = read_be_u16(code, pc + 1u64)
-        if at >= pool.len() { return false }
-        let .MemberRef { name, .. } = pool[at] else { return false }
+        if at >= c.cp_at.len() { return false }
+        let .MemberRef { name, .. } = pool[c.cp_slot(at)] else { return false }
         if name != "arg$$${k + 1u64}" { return false }
         pc += 3u64
     }

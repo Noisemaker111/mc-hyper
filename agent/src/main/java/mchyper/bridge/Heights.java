@@ -169,8 +169,10 @@ final class Heights {
         long fl = s.at, co = fl + flats * 8L, m = co + corners * 8L, de = m + p.doubles * 8L, wi = de + blocks * 8L, id = wi + p.ints * 4L, ki = id + blocks;
         int[] g = {p.cap, x0 >> 2, z0 >> 2, side, w.cellW, w.cellH, 2, ny, 1, 1, k, x0, y0, z0, p.blockCoords ? 1 : 0, 0};
         for (int i = 0; i < 16; i++) shared.g.b.putInt(i * 4, g[i]);
+        if (shared.have == null) shared.have = new Mem(4 * (LOOK + 1), 1);
+        for (int i = 0; i < 4 * ny; i++) shared.have.b.put(i, (byte) 0);
         TerrainNative.done(TerrainNative.density(shared.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, de, 0, p.sign.at, 2, p.sure.at, 2, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, n, ki, k));
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, de, 0, p.sign.at, 6, p.sure.at, 2, fl, flats, co, corners, shared.have.at, 4 * ny, m, p.doubles, wi, p.ints, de, n, ki, k));
         int slots = 0, below = w.minCellY * w.cellH - 1;
         Terrain.Scratch f = shared;
         if (w.aquifer) {
@@ -179,7 +181,7 @@ final class Heights {
             slots = Terrain.levels(w, noise, a.aquifer, f, below, de, n, ki, k, m, wi, true);
         } else if (f.q == null) f.q = new Mem(6, 4);
         TerrainNative.done(TerrainNative.blocks(shared.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, n, ki, k, p.result[0], f.q.at, w.aquifer ? 6 : 0, below,
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, fl, flats, co, corners, shared.have.at, 4 * ny, m, p.doubles, wi, p.ints, de, n, ki, k, p.result[0], f.q.at, w.aquifer ? 6 : 0, below,
             f.centre == null ? f.q.at : f.centre.at, slots * 3L, f.status == null ? f.q.at : f.status.at, slots * 2L, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n,
             w.ore.at, 0, w.seeds.at, 0, w.aquifer ? p.top[4] : 0, id, n));
         ByteBuffer d = s.b.duplicate();

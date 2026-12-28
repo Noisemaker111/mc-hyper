@@ -21,6 +21,7 @@ final class TerrainGraph {
         Object spline;             // [coordinate index, float[] locations, float[] derivatives, Object[] values (Float or nested Object[])]
         boolean y;                 // may depend on y
         Object stock;              // a game object this node equals
+        boolean eager;             // made of cheap things only: a range choice computes both sides at every point
         String once;               // non-null: holds a cache whose stock value depends on call order outside a cell corner
     }
 
@@ -145,7 +146,11 @@ final class TerrainGraph {
             List<String> ops = Arrays.asList("ADD", "MUL", "MIN", "MAX");
             String t = ((Enum<?>) get(f, "type")).name();
             if (!ops.contains(t)) throw new Unsupported("unknown two-argument function " + t);
-            return node(ADD + ops.indexOf(t), f, new Node[]{read(get(f, "argument1")), read(get(f, "argument2"))}, NO, 0, 0, false);
+            Node a = read(get(f, "argument1")), b = read(get(f, "argument2"));
+            // a constant that a pack keeps as a function of its own: the same bits as the game's shorter form, and seen through by all that follows
+            if (t.equals("ADD") && (a.op == CONST || b.op == CONST)) return a.op == CONST ? node(ADDK, f, new Node[]{b}, a.k, 0, 0, false) : node(ADDK, f, new Node[]{a}, b.k, 0, 0, false);
+            if (t.equals("MUL") && a.op == CONST && a.k[0] != 0) return node(MULK, f, new Node[]{b}, a.k, 0, 0, false);      // not with the constant second: there 0 times it is always +0
+            return node(ADD + ops.indexOf(t), f, new Node[]{a, b}, NO, 0, 0, false);
         }
         if (c.equals("Spline")) {
             List<Node> coords = new ArrayList<Node>();
@@ -268,6 +273,10 @@ final class TerrainGraph {
                 regs.put(n, r);
                 return r;
             }
+            if (n == blended && !flatten && root() == lazyIn) {
+                regs.put(n, r = emit(lazy));
+                return r;
+            }
             if (columns != null && !n.y && n.op != CONST) {              // the same at every height of a column
                 r = op(COLUMN, 0, 0, 0, 0, slot(columns, n), COLUMNS);
                 regs.put(n, r);
@@ -294,7 +303,7 @@ final class TerrainGraph {
             }
             int k = consts.n;
             for (double d : n.k) consts.add(d);
-            if (n.op == CHOICE && !flatten) {
+            if (n.op == CHOICE && !flatten && !n.eager) {
                 int a = emit(n.in[0]);
                 int[] side = new int[2], out = new int[2];
                 for (int i = 0; i < 2; i++) {
@@ -318,6 +327,171 @@ final class TerrainGraph {
             regs.put(n, r);
             return r;
         }
+    }
+
+    // ------------------------------------------------------------------ what need not be computed
+
+    /** Nothing an octave of the old blended noise gives is larger: 1.5353 is the most its eight corners can add up to with any gradients, found on a grid. */
+    private static final double OCTAVE = 1.6;
+    private static final double INF = Double.POSITIVE_INFINITY;
+    private final Map<Node, Node> ups = new IdentityHashMap<Node, Node>(), downs = new IdentityHashMap<Node, Node>(), asks = new IdentityHashMap<Node, Node>();
+    /** The one old blended noise of the corners, what stands in for it there, and that scope: it is by far the dearest, and counts only near the ground. */
+    private Node blended, lazy;
+    private Scope lazyIn;
+
+    /** A node of a bound: worked out where it is a constant, left out where it changes nothing. */
+    private Node cheap(int op, double[] k, Node... in) {
+        Node a = in.length > 0 ? in[0] : null, b = in.length > 1 ? in[1] : null;
+        double x = a != null && a.op == CONST ? a.k[0] : Double.NaN, y = b != null && b.op == CONST ? b.k[0] : Double.NaN;
+        if (op == CHOICE && b == in[2]) return b;
+        if (op == CHOICE && x == x) return x >= k[0] && x < k[1] ? b : in[2];
+        if ((op == MIN || op == MAX) && a == b) return a;
+        if (x == x && y == y) return constant(op == ADD ? x + y : op == MUL ? x * y : op == MIN ? Math.min(x, y) : Math.max(x, y));
+        if (op == ADD && (x == x || y == y)) return cheap(ADDK, new double[]{x == x ? x : y}, x == x ? b : a);
+        if (op == ADDK && a.op == ADDK) return cheap(ADDK, new double[]{k[0] + a.k[0]}, a.in[0]);
+        if (op == MULK && a.op == MULK) return cheap(MULK, new double[]{k[0] * a.k[0]}, a.in[0]);
+        if (op == MULK && k[0] == 1) return a;
+        if (x == x && op == ADDK) return constant(x + k[0]);
+        if (x == x && op == MULK) return constant(x * k[0]);
+        if (x == x && op == CLAMP) return constant(Math.max(k[0], Math.min(k[1], x)));
+        if (x == x && (op == ABS || op == SQUARE)) return constant(op == ABS ? Math.abs(x) : x * x);
+        int had = nodes.size();
+        Node n = node(op, null, in, k, 0, 0, false);
+        if (nodes.size() > had) n.eager = true;
+        return n;
+    }
+
+    private Node constant(double v) { return cheap(CONST, new double[]{v}); }
+
+    private static boolean sampled(Node n) {
+        if (n.op == FLAT) return false;
+        if (n.op == NOISE || n.op == WEIRD || n.op == BLENDED || n.op == SHIFTED || n.op == SHIFT) return true;
+        for (Node c : n.in) if (sampled(c)) return true;
+        return false;
+    }
+
+    private static boolean holds(Node n, Node what) {
+        if (n == what) return true;
+        if (n.op != FLAT) for (Node c : n.in) if (holds(c, what)) return true;
+        return false;
+    }
+
+    /** Room for what rounding can do to a bound next to {@code v}. */
+    private static double slack(double v) { return 1e-6 * Math.max(1, Math.abs(v)); }
+
+    /** `then` where t is surely in [lo, hi), `other` where it surely is not, `unsure` elsewhere. */
+    private Node sure(Node t, double lo, double hi, Node then, Node other, Node unsure) {
+        Node low = edge(t, false), high = edge(t, true);
+        if (t.stock != null) {
+            // the game's own word for how far this can go
+            if (((Number) call(t.stock, "minValue")).doubleValue() > lo + slack(lo)) lo = -INF;
+            if (((Number) call(t.stock, "maxValue")).doubleValue() < hi - slack(hi)) hi = INF;
+        }
+        if (low == high) return cheap(CHOICE, new double[]{lo, hi}, t, then, other);
+        Node in = hi == INF ? then : cheap(CHOICE, new double[]{-INF, hi - slack(hi)}, high, then, unsure);
+        if (lo != -INF) in = cheap(CHOICE, new double[]{-INF, lo - slack(lo)}, high, other, cheap(CHOICE, new double[]{lo + slack(lo), INF}, low, in, unsure));
+        return hi == INF ? in : cheap(CHOICE, new double[]{hi + slack(hi), INF}, low, other, in);
+    }
+
+    /** A cheap node that is nowhere below (up) or above (down) `n`, but for rounding: every noise is as large as it can get. */
+    private Node edge(Node n, boolean up) {
+        if (!sampled(n)) return n;
+        Map<Node, Node> known = up ? ups : downs;
+        Node r = known.get(n);
+        if (r != null) return r;
+        switch (n.op) {
+            case NOISE: case WEIRD: case SHIFTED: r = constant(((Number) call(n.stock, up ? "maxValue" : "minValue")).doubleValue()); break;
+            case BLENDED: {
+                double most = 0;
+                for (int p = 0; p < 2; p++) {
+                    double sum = 0;
+                    for (int i = 0; i < 16; i++) if (noise.a[n.e0 + 8 + p * 16 + i] >= 0) sum += Math.pow(2, i);
+                    most = Math.max(most, sum * OCTAVE / 512 / 128);
+                }
+                double smear = n.k[1] * n.k[4];
+                if (!(smear >= 0 && smear < 50000)) throw new Unsupported("a smear of " + smear);
+                r = constant(up ? most : -most);
+                break;
+            }
+            case ADD: case MIN: case MAX: r = cheap(n.op, NO, edge(n.in[0], up), edge(n.in[1], up)); break;
+            case ADDK: case CUBE: case HALF_NEG: case QUARTER_NEG: case SQUEEZE: case CLAMP: r = cheap(n.op, n.k, edge(n.in[0], up)); break;
+            case MULK: r = cheap(MULK, n.k, edge(n.in[0], up == n.k[0] >= 0)); break;
+            case ABS: {
+                Node far = cheap(MULK, new double[]{-1}, edge(n.in[0], !up));
+                r = cheap(MAX, NO, edge(n.in[0], up), far);
+                if (!up) r = cheap(MAX, NO, r, constant(0));
+                break;
+            }
+            case SQUARE: r = cheap(SQUARE, NO, edge(cheap(ABS, NO, n.in[0]), up)); break;
+            case MUL: {
+                for (int i = 0; i < 4; i++) {
+                    Node p = cheap(MUL, NO, edge(n.in[0], (i & 1) == 0), edge(n.in[1], (i & 2) == 0));
+                    r = r == null ? p : cheap(up ? MAX : MIN, NO, r, p);
+                }
+                break;
+            }
+            case CHOICE: {
+                Node in = edge(n.in[1], up), out = edge(n.in[2], up);
+                r = sure(n.in[0], n.k[0], n.k[1], in, out, cheap(up ? MAX : MIN, NO, in, out));
+                break;
+            }
+            default: throw new Unsupported("no bounds for op " + n.op);
+        }
+        known.put(n, r);
+        return r;
+    }
+
+    /** The larger of two that are 0 or 1. */
+    private Node either(Node a, Node b) {
+        if (a.op == CONST) return a.k[0] == 1 ? a : b;
+        if (b.op == CONST) return b.k[0] == 1 ? b : a;
+        return cheap(MAX, NO, a, b);
+    }
+
+    /** A cheap node that is 1 wherever the value of `n` can depend on `what`, 0 where it surely does not. */
+    private Node asks(Node n, Node what) {
+        if (n == what) return constant(1);
+        if (!holds(n, what)) return constant(0);
+        Node r = asks.get(n);
+        if (r != null) return r;
+        Node a = n.in.length > 0 ? asks(n.in[0], what) : null, b = n.in.length > 1 ? asks(n.in[1], what) : null;
+        switch (n.op) {
+            case ADDK: case MULK: case ABS: case SQUARE: case CUBE: case HALF_NEG: case QUARTER_NEG: case SQUEEZE: r = a; break;
+            case CLAMP: r = cheap(CHOICE, new double[]{n.k[1] + slack(n.k[1]), INF}, edge(n.in[0], false), constant(0),
+                cheap(CHOICE, new double[]{-INF, n.k[0] - slack(n.k[0])}, edge(n.in[0], true), constant(0), a)); break;
+            case ADD: case MUL: r = either(a, b); break;
+            case MIN: case MAX: {
+                boolean least = n.op == MIN;
+                // how far one side surely is on the losing side of the other
+                Node first = cheap(ADD, NO, edge(n.in[0], least), cheap(MULK, new double[]{-1}, edge(n.in[1], !least))), second = cheap(ADD, NO, edge(n.in[1], least), cheap(MULK, new double[]{-1}, edge(n.in[0], !least)));
+                double[] wins = least ? new double[]{-INF, -1e-4} : new double[]{1e-4, INF};
+                r = cheap(CHOICE, wins, first, a, cheap(CHOICE, wins, second, b, either(a, b)));
+                break;
+            }
+            case CHOICE: {
+                Node c = asks(n.in[2], what);
+                r = sure(n.in[0], n.k[0], n.k[1], b, c, holds(n.in[0], what) ? constant(1) : either(b, c));
+                break;
+            }
+            default: r = constant(1);
+        }
+        asks.put(n, r);
+        return r;
+    }
+
+    /** Lets the corners do without the old blended noise wherever no corner value can depend on it. */
+    private void spare(Scope corner) {
+        blended = null;
+        lazyIn = null;
+        for (Node n : nodes) if (n.op == BLENDED) { if (blended != null) { blended = null; return; } blended = n; }
+        if (blended == null) return;
+        try {
+            Node all = constant(0);
+            for (Node i : interps) all = either(all, asks(i.in[0], blended));
+            Node twin = node(BLENDED, null, NONE, blended.k, blended.e0, 1, true);
+            lazy = node(CHOICE, null, new Node[]{all, twin, constant(0)}, new double[]{0.5, INF}, 0, 0, false);
+            lazyIn = corner;
+        } catch (Unsupported e) { mchyper.agent.Log.info("terrain computes the old noise at every corner: " + e.getMessage()); }
     }
 
     private final List<Scope> scopes = new ArrayList<Scope>();
@@ -376,6 +550,17 @@ final class TerrainGraph {
             start[s.id] = code.n / 8;
             for (int i = 0; i < s.code.n; i++) code.add(s.code.a[i]);
             regions[s.id * 4] = start[s.id]; regions[s.id * 4 + 1] = code.n / 8; regions[s.id * 4 + 2] = base[s.id]; regions[s.id * 4 + 3] = work[s.id];
+        }
+        // a region that looks at no coordinates says so, and is not given any; a branch comes after the scope it is in
+        boolean[] placed = new boolean[scopes.size()];
+        for (int i = scopes.size() - 1; i >= 0; i--) {
+            Scope s = scopes.get(i);
+            for (int k = 0; k < s.code.n; k += 8) {
+                int op = s.code.a[k];
+                placed[i] |= op == YGRAD || op >= NOISE && op <= BLENDED || op == FLAT || op == SHIFTED || op == SHIFT;
+            }
+            if (placed[i] && s.up != null) placed[s.up.id] = true;
+            if (!placed[i]) regions[i * 4 + 1] |= 1 << 30;
         }
         for (int i = 0; i < code.n; i += 8) {
             int op = code.a[i];
@@ -440,6 +625,25 @@ final class TerrainGraph {
         }
         List<Integer> outs = new ArrayList<Integer>();
         List<Integer> cornerRegs = new ArrayList<Integer>();
+        int[] sign = {-1, -1, -1, -1, -1, -1};
+        double[] sure = {0, 0};
+        if (!follow(density, sign, sure)) sign[0] = sign[1] = -1;
+        Scope bound = null;
+        if (sign[0] >= 0) try {
+            Node most = edge(interps.get(sign[0]).in[0], true);
+            bound = new Scope(null);
+            sign[2] = bound.id;
+            sign[3] = bound.emit(most);
+        } catch (Unsupported e) { mchyper.agent.Log.info("terrain computes every corner: " + e.getMessage()); sign[2] = -1; }
+        if (sign[1] >= 0) {
+            Node less = settled(density, interps.get(sign[1]), sure);
+            if (less != density) {
+                Scope s = new Scope(null);
+                sign[4] = s.id;
+                sign[5] = s.emit(less);
+            }
+        }
+        spare(corner);
         for (int i = 0; i < interps.size(); i++) {
             int before = interps.size();
             cornerRegs.add(corner.emit(interps.get(i).in[0]));
@@ -470,7 +674,7 @@ final class TerrainGraph {
         boolean coords = false;
         for (Scope s : scopes) {
             Scope root = s.root();
-            if (root == flat || root == corner || root == perColumn || root == perHeight) continue;
+            if (root == flat || root == corner || root == bound || root.id == sign[4] || root == perColumn || root == perHeight) continue;
             for (int i = 0; i < s.code.n; i += 8) {
                 int op = s.code.a[i];
                 if (op == INTERP && (extra.length > 2 && root.id == top[3] || extra.length > 3 && root.id == top[4])) throw new Unsupported("an interpolator where single blocks are asked for");
@@ -485,9 +689,7 @@ final class TerrainGraph {
             for (int i = 0; i < sr[1]; i++) so[i] = at(so[i], base, cap);
             p.surface = Mem.of(sr); p.surfaceOuts = Mem.of(so); p.surfaceValues = so.length * COLUMNS;
         }
-        int[] sign = {-1, -1};
-        double[] sure = {0, 0};
-        if (!follow(density, sign, sure)) sign[0] = sign[1] = -1;
+        for (int i = 2; i < 6; i += 2) if (sign[i] >= 0) sign[i + 1] = p.regions.b.getInt((sign[i] * 4 + 2) * 4) + (sign[i + 1] & 0xffff) * cap;
         p.sign = Mem.of(sign); p.sure = Mem.of(sure);
         p.toggle = extra[0] != null && extra[0].op == INTERP ? interps.indexOf(extra[0]) : -1;
         p.flatCount = o[0]; p.cornerCount = o[1]; p.blockCoords = coords;
@@ -501,6 +703,7 @@ final class TerrainGraph {
     private boolean follow(Node n, int[] sign, double[] sure) {
         if (n.op == INTERP) { sign[0] = interps.indexOf(n); return true; }
         if (n.op == SQUEEZE || n.op == MULK && n.k[0] >= 0.01) return follow(n.in[0], sign, sure);
+        if (n.op == MUL && n.in[1].op == CONST && n.in[1].k[0] >= 0.01) return follow(n.in[0], sign, sure);
         if (n.op != MIN || sign[1] >= 0) return false;
         for (int i = 0; i < 2; i++) {
             Node c = n.in[i];
@@ -509,6 +712,16 @@ final class TerrainGraph {
             return follow(n.in[1 - i], sign, sure);
         }
         return false;
+    }
+
+    /** The density where the range choice on `by` that {@link #follow} went past is its constant. */
+    private Node settled(Node n, Node by, double[] sure) {
+        if (n.op == CHOICE && n.in[0] == by && n.k[0] == sure[0] && n.k[1] == sure[1]) return n.in[1];
+        if (n.op == INTERP || n.op == FLAT || n.in.length == 0) return n;
+        Node[] in = n.in.clone();
+        boolean other = false;
+        for (int i = 0; i < in.length; i++) { in[i] = settled(in[i], by, sure); other |= in[i] != n.in[i]; }
+        return other && n.op != SPLINE ? node(n.op, n.stock, in, n.k, n.e0, n.e1, false) : n;
     }
 
     private int flatEmit(Scope s, Node n) {
@@ -537,7 +750,8 @@ final class TerrainGraph {
         Method compute = method(df, "compute", 1);
         Object[] ctx = new Object[n];
         for (int i = 0; i < n; i++) ctx[i] = point.newInstance(at[i][0], at[i][1], at[i][2]);
-        for (Node node : nodes) for (int i = 0; i < n; i++) {
+        // a sum, a product or the like is read wrong everywhere or nowhere, and the game works out all that is under it again at each point
+        for (Node node : nodes) for (int i = 0; i < (node.op >= ADD && node.op <= SQUEEZE ? n / 8 : n); i++) {
             double want = (Double) compute.invoke(node.stock, ctx[i]), got = m.b.getDouble((p.result[node.id] + i) * 8);
             if (Double.doubleToRawLongBits(want) != Double.doubleToRawLongBits(got))
                 throw new Unsupported(node.stock.getClass().getName() + " (op " + node.op + ") at " + Arrays.toString(at[i]) + ": game " + want + ", Blood " + got);

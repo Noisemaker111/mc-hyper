@@ -144,6 +144,17 @@ pub fn nearest_first(mut conn: ConnState) {
     }
 }
 
+/// Shows every client what its move brought into view. Stock does so in the level's tick, before
+/// any player picks up what lies at its feet, so it sees a thing before it takes it.
+///
+/// @derived net/minecraft/server/level/ChunkMap.tick
+pub fn step_sight(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        look_about(mut slots[i].conn, slots[i].relay.loading > 0, mut host)
+    }
+}
+
 /// Sends every player their next batch, once a tick and after the world has run, so a chunk that began to run this tick is in it.
 ///
 /// @derived net/minecraft/server/MinecraftServer.tickChildren
@@ -151,7 +162,6 @@ pub fn step_chunk_batches(mut slots: Vec<SessionSlot>, mut host: WorldHost) need
     step_ground(slots.view_of(), mut host)
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
-        look_about(mut slots[i].conn, slots[i].relay.loading > 0, mut host)
         if !may_send(slots[i].conn) { continue }
         let n = next_batch(slots[i].conn)
         slots[i].conn.chunk_quota = quota_now(slots[i].conn)
