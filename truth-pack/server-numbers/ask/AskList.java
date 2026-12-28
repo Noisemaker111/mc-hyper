@@ -62,11 +62,12 @@ public class AskList {
         }
     }
 
+    static String plain(String printed) { return printed.replaceAll("\\$\\$Lambda/0x[0-9a-f]+(@[0-9a-f]+)?", "").replaceAll("@[0-9a-f]{5,8}\\b", ""); }
     static final Set<String> behaviors = new HashSet<>();
     /** A behaviour made in place prints where in memory it lies, which is another place every time: that is left off, and those then
      *  alike are numbered. */
     static void behavior(String printed, String where) {
-        String said = printed.replaceAll("\\$\\$Lambda/0x[0-9a-f]+(@[0-9a-f]+)?", "").replaceAll("@[0-9a-f]{5,8}\\b", ""), name = said;
+        String said = plain(printed), name = said;
         for (int n = 2; !behaviors.add(name); n++) name = said + " (" + n + ")";
         add("goal", name, where);
     }
