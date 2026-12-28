@@ -138,7 +138,8 @@ public class AskList {
                 Class<?> own = Vanilla.owner(b.getClass(), Block.class, m);
                 // One that vanilla never calls for any state of the block is not something the block does.
                 if (m.equals("randomTick") && b.getStateDefinition().getPossibleStates().stream().noneMatch(BlockBehaviour.BlockStateBase::isRandomlyTicking)) continue;
-                if (own != null) add("block-" + m, name, path(own) + "." + m);
+                // Which item a player picks off a block is a client's to work out: in the whole server jar only blocks' own versions of it call it.
+                if (own != null) add("block-" + m, name, path(own) + "." + m + (m.equals("getCloneItemStack") ? " uncalled" : ""));
             }
         }
         for (Item i : BuiltInRegistries.ITEM) {
