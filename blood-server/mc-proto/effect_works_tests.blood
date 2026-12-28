@@ -1,0 +1,76 @@
+namespace mc_proto
+
+priv fn count_kind(host: WorldHost, name: str) -> i32 {
+    let n: i32 = 0
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() { if mv.alive[i] == mc_tick.MOB_LIVING && mc_tick.mob_kind_name(mv.kind[i]) == name { n += 1 } }
+    n
+}
+
+priv fn placed(mut host: WorldHost, name: str, health: f32) -> i32 {
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return 0 }
+    let id: i32 = host.put_mob(kind, 4.5, 200.0, 4.5, 0)
+    if host.mobs.find_index_by_id(id) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.health[mi] = health
+    }
+    id
+}
+
+priv fn health_of(host: WorldHost, id: i32) -> f32 {
+    if host.mobs.find_body_by_id(id) is .Some(mi) { host.mobs.mobs.view_of().health[mi] } else { -1.0f32 }
+}
+
+test "effects work at their beats, when their bearer is hurt and when they are gone" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.spawn_guard = 0
+        slots[0].conn.game_mode = 0
+        slots[0].conn.entity_id = 900001
+        slots[0].conn.x = 40.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 40.5
+        for x in 0i32..9i32 { for z in 0i32..9i32 { let _ = try host.set_block(mc_world.BlockPos { x, y: 199, z }, block_named("stone")) } }
+
+        // Healing harms the undead and harm heals them; poison leaves the last point.
+        let zombie: i32 = placed(mut host, "zombie", 10.0f32)
+        let zi: u64 = host.mobs.find_index_by_id(zombie) ?? 0u64
+        effect_beat_on_mob(mut slots, mut host, zi, ActiveEffect { id: 6, amplifier: 0, ticks: 1 })
+        assert health_of(host, zombie) == 14.0f32
+        effect_beat_on_mob(mut slots, mut host, zi, ActiveEffect { id: 5, amplifier: 0, ticks: 1 })
+        assert health_of(host, zombie) == 8.0f32
+
+        // An effect without end stays.
+        add_mob_effect(mut slots, mut host, zi, ActiveEffect { id: 0, amplifier: 0, ticks: -1 })
+        for _ in 0i32..3i32 { step_mob_effects(mut slots, mut host) }
+        assert mob_effect_list(host.mech.mob_effects.view_of(), zombie).len() == 1u64
+
+        // Saturation feeds a player.
+        slots[0].conn.food = 10
+        slots[0].conn.saturation = 2.0f32
+        effect_beat_on_player(mut slots, 0u64, ActiveEffect { id: 22, amplifier: 1, ticks: 1 })
+        assert slots[0].conn.food == 12 && slots[0].conn.saturation == 6.0f32
+
+        // What a dead one leaves: two slimes, two or three cobwebs.
+        effects_when_gone(mut slots, mut host, zombie, 0u8, [ActiveEffect { id: 37, amplifier: 0, ticks: 1 }, ActiveEffect { id: 36, amplifier: 0, ticks: 1 }])
+        assert count_kind(host, "slime") == 2
+        let webs: i32 = 0
+        for x in 3i32..6i32 { for z in 3i32..6i32 { if short_name(get_block_or_air(host, mc_world.BlockPos { x, y: 200, z })) == "cobweb" { webs += 1 } } }
+        assert webs == 2 || webs == 3
+
+        // Of sixty blows on one who carries Infested, about six shed silverfish.
+        for _ in 0i32..60i32 { effects_when_hurt(mut slots, mut host, zombie, [ActiveEffect { id: 38, amplifier: 0, ticks: 1 }]) }
+        assert count_kind(host, "silverfish") > 0 && count_kind(host, "silverfish") < 40
+
+        // A big slime falls apart into two to four of half its size.
+        let before: i32 = count_kind(host, "slime")
+        let big: u64 = new_cube(mut host, "slime", 4, 4.5, 200.0, 4.5) ?? 0u64
+        cube_splits(mut host, big)
+        let more: i32 = count_kind(host, "slime") - before - 1
+        assert more >= 2 && more <= 4
+        host.release()
+    }
+}
