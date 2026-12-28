@@ -1,0 +1,428 @@
+/// Machine code for the ciphers and digests of `crypto_intrinsics.blood` and `intrinsics.blood`, on the processor's own
+/// AES, carry-less multiply and SHA instructions, as HotSpot has. Besides being fast they look nothing up in tables, so
+/// their time does not depend on the key. x86-64 with the System V calling convention; anywhere else, and where the
+/// processor lacks an instruction, the address stays 0 and the Blood body runs.
+///
+/// Each is called with its arguments from `rsi` on (`jvm_aot_call_direct_reg6`), uses only registers its caller does
+/// not keep, and starts by pointing `rdi` at the constants.
+namespace jvm
+
+/// Addresses of the machine code, 0 for what this processor cannot run.
+@derive(Copy)
+pub struct CipherCode {
+    /// The processor has been asked.
+    pub asked: bool
+    /// `(state, blocks, how many)`: 64-byte blocks folded into the digest's words.
+    pub sha1: u64
+    pub sha256: u64
+    /// `(in, out, how many, key words, counter, last round's byte offset in the key)`: 16-byte blocks combined with
+    /// the encrypted counter, which it steps.
+    pub counter: u64
+    /// `(in, out, 1, key words, last round's byte offset in the key)`: one block encrypted.
+    pub block: u64
+    /// `(sum, blocks, how many, key)`: 16-byte blocks folded into the sum; the key is two words, from `ghash_key`.
+    pub ghash: u64
+}
+
+/// @derived none
+pub fn CipherCode.none() -> CipherCode { CipherCode { asked: false, sha1: 0u64, sha256: 0u64, counter: 0u64, block: 0u64, ghash: 0u64 } }
+
+/// A kept program may wake on another processor, which is asked again.
+impl bind.Pack for CipherCode {
+    fn pack(_x: CipherCode, mut _out: buf<u8>) {}
+    fn unpack(_bytes: [u8], mut _r: bind.Reader) -> CipherCode fails { Malformed } { CipherCode.none() }
+}
+
+/// Where the constants lie from the start of the code.
+const CIPHER_REVERSE: i32 = 0i32
+const CIPHER_WORDS: i32 = 16i32
+const CIPHER_FOLD: i32 = 32i32
+const CIPHER_SHA256_K: i32 = 48i32
+
+/// The code for this process, made at its first use.
+/// @derived Intel SDM vol. 2 (CPUID)
+priv fn cipher_code(mut state: VmState) -> CipherCode needs { AotBridgeC } {
+    if !state.cipher_code.asked { state.cipher_code = cipher_install() }
+    state.cipher_code
+}
+
+/// @derived Intel SDM vol. 2 (CPUID)
+priv fn cipher_install() -> CipherCode needs { AotBridgeC } {
+    let asks = cipher_features()
+    let probe = AotBridgeC.jit_install(asks.view_of(), [JIT_NOT_NATIVE], 0u32)
+    cipher_install_for(if probe == 0u32 { 0u64 } else { AotBridgeC.call_direct_reg6(AotBridgeC.jit_entry(probe), CIPHER_CALL, 0u64, 0u64, 0u64, 0u64, 0u64) })
+}
+
+/// The code for a processor with the features `has`, as `cipher_features` answers them.
+/// @derived Intel SDM vol. 2 (CPUID)
+priv fn cipher_install_for(has: u64) -> CipherCode needs { AotBridgeC } {
+    let made = CipherCode.none()
+    made.asked = true
+    // SSSE3, SSE4.1, and AVX that the system has turned on (`vzeroupper`).
+    if ((has >> 9u64) & (has >> 19u64) & (has >> 27u64) & (has >> 28u64) & 1u64) == 0u64 { return made }
+    let out: Vec<u8> = []
+    cipher_constants(mut out)
+    let sha1 = out.len()
+    sha1_code(mut out)
+    let sha256 = out.len()
+    sha256_code(mut out)
+    let counter = out.len()
+    counter_code(mut out)
+    let block = out.len()
+    block_code(mut out)
+    let ghash = out.len()
+    ghash_code(mut out)
+    let handle = AotBridgeC.jit_install(out.view_of(), [JIT_NOT_NATIVE], 0u32)
+    if handle == 0u32 { return made }
+    let at = AotBridgeC.jit_entry(handle)
+    if ((has >> 61u64) & 1u64) != 0u64 {
+        made.sha1 = at + sha1
+        made.sha256 = at + sha256
+    }
+    if ((has >> 25u64) & 1u64) != 0u64 {
+        made.counter = at + counter
+        made.block = at + block
+    }
+    if ((has >> 1u64) & 1u64) != 0u64 { made.ghash = at + ghash }
+    made
+}
+
+/// What `cipher_features` expects as its argument: another calling convention would not bring it in `rsi`.
+const CIPHER_CALL: u64 = 0x5afe_c0deu64
+
+/// Leaf 1's `ecx`, and leaf 7's `ebx` above it; 0 when called another way.
+/// @derived Intel SDM vol. 2 (CPUID)
+priv fn cipher_features() -> Vec<u8> {
+    let out: Vec<u8> = []
+    emit(mut out, [0x31u8, 0xc0u8, 0xb9u8]) // xor eax, eax; mov ecx, CIPHER_CALL
+    emit_u32(mut out, CIPHER_CALL.to_u32())
+    emit(mut out, [0x48u8, 0x39u8, 0xceu8]) // cmp rsi, rcx
+    let other = jcc_fwd(mut out, CC_NE)
+    emit(mut out, [0x53u8, 0xffu8, 0xc0u8, 0x31u8, 0xc9u8, 0x0fu8, 0xa2u8]) // push rbx; inc eax; xor ecx, ecx; cpuid
+    emit(mut out, [0x41u8, 0x89u8, 0xc8u8]) // mov r8d, ecx
+    emit(mut out, [0xb8u8, 7u8, 0u8, 0u8, 0u8, 0x31u8, 0xc9u8, 0x0fu8, 0xa2u8]) // mov eax, 7; xor ecx, ecx; cpuid
+    emit(mut out, [0x89u8, 0xd8u8, 0x48u8, 0xc1u8, 0xe0u8, 32u8, 0x4cu8, 0x09u8, 0xc0u8, 0x5bu8]) // mov eax, ebx; shl rax, 32; or rax, r8; pop rbx
+    let end = out.len()
+    patch_rel(mut out, other, end)
+    out.push(0xc3u8)
+    out
+}
+
+/// @derived FIPS 180-4 §4.2.2, NIST SP 800-38D §6.3
+priv fn cipher_constants(mut out: Vec<u8>) {
+    for i in 0u8..16u8 { out.push(15u8 - i) }
+    for i in 0u8..16u8 { out.push(i ^ 3u8) }
+    for word in [1u32, 0u32, 0u32, 0xc200_0000u32] { emit_u32(mut out, word) }
+    for i in 0u64..64u64 { emit_u32(mut out, SHA256_K[i]) }
+}
+
+// ── Encodings ───────────────────────────────────────────────────────────────
+
+/// An instruction on two `xmm` registers: `prefix` (0 for none), then `0x0F`, `map` (0 for none) and the opcode.
+/// @derived Intel SDM vol. 2 (instruction encoding)
+priv fn xmm(mut out: Vec<u8>, prefix: u8, map: u8, opcode: u8, reg: u8, rm: u8) {
+    if prefix != 0u8 { out.push(prefix) }
+    let rex = (if reg >= 8u8 { 4u8 } else { 0u8 }) | (if rm >= 8u8 { 1u8 } else { 0u8 })
+    if rex != 0u8 { out.push(0x40u8 | rex) }
+    out.push(0x0fu8)
+    if map != 0u8 { out.push(map) }
+    out.push(opcode)
+    out.push(0xc0u8 | ((reg & 7u8) << 3u8) | (rm & 7u8))
+}
+
+/// The same with a byte that says how.
+/// @derived Intel SDM vol. 2 (instruction encoding)
+priv fn xmm_how(mut out: Vec<u8>, prefix: u8, map: u8, opcode: u8, reg: u8, rm: u8, how: u8) {
+    xmm(mut out, prefix, map, opcode, reg, rm)
+    out.push(how)
+}
+
+/// @derived Intel SDM vol. 2 (MOVDQA)
+priv fn xmm_copy(mut out: Vec<u8>, to: u8, from: u8) { xmm(mut out, 0x66u8, 0u8, 0x6fu8, to, from) }
+/// @derived Intel SDM vol. 2 (PXOR)
+priv fn xmm_xor(mut out: Vec<u8>, to: u8, from: u8) { xmm(mut out, 0x66u8, 0u8, 0xefu8, to, from) }
+/// @derived Intel SDM vol. 2 (PADDD)
+priv fn xmm_add(mut out: Vec<u8>, to: u8, from: u8) { xmm(mut out, 0x66u8, 0u8, 0xfeu8, to, from) }
+/// @derived Intel SDM vol. 2 (PSHUFB)
+priv fn xmm_bytes(mut out: Vec<u8>, to: u8, order: u8) { xmm(mut out, 0x66u8, 0x38u8, 0u8, to, order) }
+/// @derived Intel SDM vol. 2 (PSHUFD)
+priv fn xmm_words(mut out: Vec<u8>, to: u8, from: u8, order: u8) { xmm_how(mut out, 0x66u8, 0u8, 0x70u8, to, from, order) }
+/// @derived Intel SDM vol. 2 (PALIGNR)
+priv fn xmm_join(mut out: Vec<u8>, high: u8, low: u8, bytes: u8) { xmm_how(mut out, 0x66u8, 0x3au8, 0x0fu8, high, low, bytes) }
+/// @derived Intel SDM vol. 2 (PSLLDQ)
+priv fn xmm_up(mut out: Vec<u8>, x: u8, bytes: u8) { xmm_how(mut out, 0x66u8, 0u8, 0x73u8, 7u8, x, bytes) }
+/// @derived Intel SDM vol. 2 (PSRLDQ)
+priv fn xmm_down(mut out: Vec<u8>, x: u8, bytes: u8) { xmm_how(mut out, 0x66u8, 0u8, 0x73u8, 3u8, x, bytes) }
+/// @derived Intel SDM vol. 2 (PCLMULQDQ)
+priv fn xmm_carryless(mut out: Vec<u8>, to: u8, by: u8, halves: u8) { xmm_how(mut out, 0x66u8, 0x3au8, 0x44u8, to, by, halves) }
+/// @derived Intel SDM vol. 2 (MOVDQU)
+priv fn xmm_load(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0xf3u8, false, true, 0x6fu8, x, base, disp) }
+/// @derived Intel SDM vol. 2 (MOVDQU)
+priv fn xmm_store(mut out: Vec<u8>, x: u8, base: u8, disp: i32) { mem(mut out, 0xf3u8, false, true, 0x7fu8, x, base, disp) }
+
+const R8: u8 = 8u8
+const R9: u8 = 9u8
+const R10: u8 = 10u8
+const R11: u8 = 11u8
+
+/// `vzeroupper; lea rdi, [constants]`: the caller may have left the registers' upper halves in use.
+/// @derived Intel SDM vol. 1 §14.3 mixing AVX with SSE code
+priv fn cipher_start(mut out: Vec<u8>) {
+    emit(mut out, [0xc5u8, 0xf8u8, 0x77u8, 0x48u8, 0x8du8, 0x3du8])
+    let at = out.len()
+    emit_u32(mut out, 0u32)
+    patch_rel(mut out, at, 0u64)
+}
+
+/// `dec rcx; jnz start; ret`.
+/// @derived Intel SDM vol. 2 (instruction encoding)
+priv fn cipher_repeat(mut out: Vec<u8>, start: u64) {
+    emit(mut out, [0x48u8, 0xffu8, 0xc9u8])
+    let again = jcc_fwd(mut out, CC_NE)
+    patch_rel(mut out, again, start)
+}
+
+// ── Digests ─────────────────────────────────────────────────────────────────
+
+/// @derived FIPS 180-4 §6.1, Intel SDM vol. 2 (SHA1RNDS4, SHA1NEXTE, SHA1MSG1, SHA1MSG2)
+priv fn sha1_code(mut out: Vec<u8>) {
+    // xmm0: a to d, xmm1: e, xmm2: a to d before the last four rounds, xmm3 to xmm6: the last sixteen words.
+    cipher_start(mut out)
+    xmm_load(mut out, 7u8, RDI, CIPHER_REVERSE)
+    xmm_load(mut out, 0u8, RSI, 0i32)
+    xmm_words(mut out, 0u8, 0u8, 0x1bu8)
+    mem(mut out, 0x66u8, false, true, 0x6eu8, 1u8, RSI, 16i32) // movd
+    xmm_up(mut out, 1u8, 12u8)
+    let start = out.len()
+    xmm_copy(mut out, 8u8, 0u8)
+    xmm_copy(mut out, 9u8, 1u8)
+    for four in 0u8..20u8 {
+        let w = 3u8 + (four & 3u8)
+        if four < 4u8 {
+            xmm_load(mut out, w, RDX, four.to_i32() * 16i32)
+            xmm_bytes(mut out, w, 7u8)
+        } else {
+            xmm(mut out, 0u8, 0x38u8, 0xc9u8, w, 3u8 + ((four + 1u8) & 3u8)) // sha1msg1
+            xmm_xor(mut out, w, 3u8 + ((four + 2u8) & 3u8))
+            xmm(mut out, 0u8, 0x38u8, 0xcau8, w, 3u8 + ((four + 3u8) & 3u8)) // sha1msg2
+        }
+        if four == 0u8 { xmm_add(mut out, 1u8, w) } else { xmm(mut out, 0u8, 0x38u8, 0xc8u8, 1u8, w) } // sha1nexte
+        xmm_copy(mut out, 2u8, 0u8)
+        xmm_how(mut out, 0u8, 0x3au8, 0xccu8, 0u8, 1u8, four / 5u8) // sha1rnds4
+        xmm_copy(mut out, 1u8, 2u8)
+    }
+    xmm(mut out, 0u8, 0x38u8, 0xc8u8, 1u8, 9u8) // sha1nexte
+    xmm_add(mut out, 0u8, 8u8)
+    add_imm(mut out, RDX, 64i32)
+    cipher_repeat(mut out, start)
+    xmm_words(mut out, 0u8, 0u8, 0x1bu8)
+    xmm_store(mut out, 0u8, RSI, 0i32)
+    xmm_down(mut out, 1u8, 12u8)
+    mem(mut out, 0x66u8, false, true, 0x7eu8, 1u8, RSI, 16i32) // movd
+    out.push(0xc3u8)
+}
+
+/// @derived FIPS 180-4 §6.2, Intel SDM vol. 2 (SHA256RNDS2, SHA256MSG1, SHA256MSG2)
+priv fn sha256_code(mut out: Vec<u8>) {
+    // xmm1: a, b, e, f, xmm2: c, d, g, h, xmm3 to xmm6: the last sixteen words, xmm0: words with their constants.
+    cipher_start(mut out)
+    xmm_load(mut out, 7u8, RDI, CIPHER_WORDS)
+    xmm_load(mut out, 1u8, RSI, 0i32)
+    xmm_load(mut out, 2u8, RSI, 16i32)
+    xmm_words(mut out, 0u8, 1u8, 0xb1u8)
+    xmm_words(mut out, 2u8, 2u8, 0x1bu8)
+    xmm_copy(mut out, 1u8, 0u8)
+    xmm_join(mut out, 1u8, 2u8, 8u8)
+    xmm_how(mut out, 0x66u8, 0x3au8, 0x0eu8, 2u8, 0u8, 0xf0u8) // pblendw
+    let start = out.len()
+    xmm_copy(mut out, 8u8, 1u8)
+    xmm_copy(mut out, 9u8, 2u8)
+    for four in 0u8..16u8 {
+        let w = 3u8 + (four & 3u8)
+        if four < 4u8 {
+            xmm_load(mut out, w, RDX, four.to_i32() * 16i32)
+            xmm_bytes(mut out, w, 7u8)
+        } else {
+            let last = 3u8 + ((four + 3u8) & 3u8)
+            xmm(mut out, 0u8, 0x38u8, 0xccu8, w, 3u8 + ((four + 1u8) & 3u8)) // sha256msg1
+            xmm_copy(mut out, 10u8, last)
+            xmm_join(mut out, 10u8, 3u8 + ((four + 2u8) & 3u8), 4u8)
+            xmm_add(mut out, w, 10u8)
+            xmm(mut out, 0u8, 0x38u8, 0xcdu8, w, last) // sha256msg2
+        }
+        xmm_load(mut out, 0u8, RDI, CIPHER_SHA256_K + four.to_i32() * 16i32)
+        xmm_add(mut out, 0u8, w)
+        xmm(mut out, 0u8, 0x38u8, 0xcbu8, 2u8, 1u8) // sha256rnds2
+        xmm_words(mut out, 0u8, 0u8, 0x0eu8)
+        xmm(mut out, 0u8, 0x38u8, 0xcbu8, 1u8, 2u8) // sha256rnds2
+    }
+    xmm_add(mut out, 1u8, 8u8)
+    xmm_add(mut out, 2u8, 9u8)
+    add_imm(mut out, RDX, 64i32)
+    cipher_repeat(mut out, start)
+    xmm_words(mut out, 0u8, 1u8, 0x1bu8)
+    xmm_words(mut out, 2u8, 2u8, 0xb1u8)
+    xmm_copy(mut out, 1u8, 0u8)
+    xmm_how(mut out, 0x66u8, 0x3au8, 0x0eu8, 1u8, 2u8, 0xf0u8) // pblendw
+    xmm_join(mut out, 2u8, 0u8, 8u8)
+    xmm_store(mut out, 1u8, RSI, 0i32)
+    xmm_store(mut out, 2u8, RSI, 16i32)
+    out.push(0xc3u8)
+}
+
+// ── AES-GCM ─────────────────────────────────────────────────────────────────
+
+/// Encrypts `xmm0` and up, a block each, with the key from `r10` to `r11`.
+/// @derived FIPS 197 §5.1, Intel SDM vol. 2 (AESENC, AESENCLAST)
+priv fn aes_rounds(mut out: Vec<u8>, lanes: u8) {
+    xmm_load(mut out, 8u8, R10, 0i32)
+    for x in 0u8..lanes { xmm_xor(mut out, x, 8u8) }
+    emit(mut out, [0x4cu8, 0x89u8, 0xd0u8]) // mov rax, r10
+    let round = out.len()
+    add_imm(mut out, RAX, 16i32)
+    xmm_load(mut out, 8u8, RAX, 0i32)
+    emit(mut out, [0x4cu8, 0x39u8, 0xd8u8]) // cmp rax, r11
+    let last = jcc_fwd(mut out, CC_E)
+    for x in 0u8..lanes { xmm(mut out, 0x66u8, 0x38u8, 0xdcu8, x, 8u8) } // aesenc
+    let next = jmp_fwd(mut out)
+    patch_rel(mut out, next, round)
+    let ending = out.len()
+    patch_rel(mut out, last, ending)
+    for x in 0u8..lanes { xmm(mut out, 0x66u8, 0x38u8, 0xddu8, x, 8u8) } // aesenclast
+}
+
+/// `lanes` blocks at once: the counter for each, all rounds, and the text.
+/// @derived FIPS 197 §5.1, NIST SP 800-38A §6.5
+priv fn counter_blocks(mut out: Vec<u8>, lanes: u8) {
+    for x in 0u8..lanes {
+        emit(mut out, [0x4cu8, 0x89u8, 0xc0u8, 0x48u8, 0x0fu8, 0xc8u8]) // mov rax, r8; bswap rax
+        emit(mut out, [0x66u8, 0x48u8, 0x0fu8, 0x6eu8, 0xc0u8 | (x << 3u8)]) // movq x, rax
+        emit(mut out, [0x48u8, 0x89u8, 0xf8u8, 0x48u8, 0x0fu8, 0xc8u8]) // mov rax, rdi; bswap rax
+        emit(mut out, [0x66u8, 0x48u8, 0x0fu8, 0x3au8, 0x22u8, 0xc0u8 | (x << 3u8), 1u8]) // pinsrq x, rax, 1
+        emit(mut out, [0x48u8, 0x83u8, 0xc7u8, 1u8, 0x49u8, 0x83u8, 0xd0u8, 0u8]) // add rdi, 1; adc r8, 0
+    }
+    aes_rounds(mut out, lanes)
+    for x in 0u8..lanes {
+        xmm_load(mut out, 8u8, RSI, x.to_i32() * 16i32)
+        xmm_xor(mut out, x, 8u8)
+        xmm_store(mut out, x, RDX, x.to_i32() * 16i32)
+    }
+    add_imm(mut out, RSI, lanes.to_i32() * 16i32)
+    add_imm(mut out, RDX, lanes.to_i32() * 16i32)
+    add_imm(mut out, RCX, 0i32 - lanes.to_i32())
+}
+
+/// Makes room on the stack for the key at `r8`, whose last round lies `rax` bytes in, and puts it there: from `r10`
+/// to `r11`.
+/// @derived com/sun/crypto/provider/AESCrypt.K
+priv fn aes_key_code(mut out: Vec<u8>) {
+    add_imm(mut out, RSP, -248i32)
+    emit(mut out, [0x49u8, 0x89u8, 0xe2u8]) // mov r10, rsp
+    // The key's words are Java ints; the instructions take its bytes in order.
+    let ready: Vec<u64> = []
+    for k in 0i32..15i32 {
+        xmm_load(mut out, 8u8, R8, k * 16i32)
+        xmm_bytes(mut out, 8u8, 9u8)
+        xmm_store(mut out, 8u8, R10, k * 16i32)
+        if k == 10i32 || k == 12i32 {
+            out.push(0x3du8) // cmp eax, imm32
+            emit_u32(mut out, (k * 16i32).to_u32())
+            ready.push(jcc_fwd(mut out, CC_E))
+        }
+    }
+    let expanded = out.len()
+    for at in ready.view_of() { patch_rel(mut out, at, expanded) }
+    emit(mut out, [0x4du8, 0x8du8, 0x1cu8, 0x02u8]) // lea r11, [r10 + rax]
+}
+
+/// @derived com/sun/crypto/provider/AESCrypt.implEncryptBlock
+priv fn block_code(mut out: Vec<u8>) {
+    cipher_start(mut out)
+    xmm_load(mut out, 9u8, RDI, CIPHER_WORDS)
+    emit(mut out, [0x4cu8, 0x89u8, 0xc8u8]) // mov rax, r9
+    aes_key_code(mut out)
+    xmm_load(mut out, 0u8, RSI, 0i32)
+    aes_rounds(mut out, 1u8)
+    xmm_store(mut out, 0u8, RDX, 0i32)
+    add_imm(mut out, RSP, 248i32)
+    out.push(0xc3u8)
+}
+
+/// @derived com/sun/crypto/provider/CounterMode.implCrypt
+priv fn counter_code(mut out: Vec<u8>) {
+    cipher_start(mut out)
+    xmm_load(mut out, 9u8, RDI, CIPHER_WORDS)
+    emit(mut out, [0x48u8, 0x8bu8, 0x44u8, 0x24u8, 8u8]) // mov rax, [rsp + 8]
+    aes_key_code(mut out)
+    load64(mut out, R8, R9, 0i32)
+    load64(mut out, RDI, R9, 8i32)
+    emit(mut out, [0x49u8, 0x0fu8, 0xc8u8, 0x48u8, 0x0fu8, 0xcfu8]) // bswap r8; bswap rdi
+    let eight = out.len()
+    emit(mut out, [0x48u8, 0x83u8, 0xf9u8, 8u8]) // cmp rcx, 8
+    let few = jcc_fwd(mut out, CC_B)
+    counter_blocks(mut out, 8u8)
+    let more = jmp_fwd(mut out)
+    patch_rel(mut out, more, eight)
+    let one = out.len()
+    patch_rel(mut out, few, one)
+    emit(mut out, [0x48u8, 0x85u8, 0xc9u8]) // test rcx, rcx
+    let done = jcc_fwd(mut out, CC_E)
+    counter_blocks(mut out, 1u8)
+    let another = jmp_fwd(mut out)
+    patch_rel(mut out, another, one)
+    let end = out.len()
+    patch_rel(mut out, done, end)
+    emit(mut out, [0x49u8, 0x0fu8, 0xc8u8, 0x48u8, 0x0fu8, 0xcfu8]) // bswap r8; bswap rdi
+    store64(mut out, R8, R9, 0i32)
+    store64(mut out, RDI, R9, 8i32)
+    add_imm(mut out, RSP, 248i32)
+    out.push(0xc3u8)
+}
+
+/// The key times x, which spares shifting every product: GHASH numbers bits from the other end than the carry-less
+/// multiply does. Low half first, as the machine code loads it.
+/// @derived RFC 8452 appendix A
+priv fn ghash_key(high: u64, low: u64) -> (u64, u64) {
+    let mask = std.u64.wrapping_sub(0u64, high >> 63u64)
+    ((low << 1u64) ^ (mask & 1u64), ((high << 1u64) | (low >> 63u64)) ^ (mask & 0xc200_0000_0000_0000u64))
+}
+
+/// @derived NIST SP 800-38D §6.4, RFC 8452 appendix A
+priv fn ghash_code(mut out: Vec<u8>) {
+    cipher_start(mut out)
+    xmm_load(mut out, 7u8, RDI, CIPHER_REVERSE)
+    xmm_load(mut out, 6u8, RDI, CIPHER_FOLD)
+    emit(mut out, [0x66u8, 0x49u8, 0x0fu8, 0x6eu8, 0xc8u8, 0x66u8, 0x49u8, 0x0fu8, 0x3au8, 0x22u8, 0xc9u8, 1u8]) // movq xmm1, r8; pinsrq xmm1, r9, 1
+    xmm_load(mut out, 0u8, RSI, 0i32)
+    xmm_words(mut out, 0u8, 0u8, 0x4eu8) // the sum's high half comes first in Java
+    let start = out.len()
+    xmm_load(mut out, 2u8, RDX, 0i32)
+    xmm_bytes(mut out, 2u8, 7u8)
+    xmm_xor(mut out, 0u8, 2u8)
+    xmm_copy(mut out, 2u8, 0u8)
+    xmm_copy(mut out, 3u8, 0u8)
+    xmm_copy(mut out, 4u8, 0u8)
+    xmm_carryless(mut out, 2u8, 1u8, 0x00u8)
+    xmm_carryless(mut out, 3u8, 1u8, 0x11u8)
+    xmm_carryless(mut out, 4u8, 1u8, 0x01u8)
+    xmm_carryless(mut out, 0u8, 1u8, 0x10u8)
+    xmm_xor(mut out, 4u8, 0u8)
+    xmm_copy(mut out, 5u8, 4u8)
+    xmm_up(mut out, 4u8, 8u8)
+    xmm_down(mut out, 5u8, 8u8)
+    xmm_xor(mut out, 2u8, 4u8)
+    xmm_xor(mut out, 3u8, 5u8)
+    for _ in 0u8..2u8 {
+        xmm_copy(mut out, 4u8, 2u8)
+        xmm_carryless(mut out, 4u8, 6u8, 0x10u8)
+        xmm_words(mut out, 2u8, 2u8, 0x4eu8)
+        xmm_xor(mut out, 2u8, 4u8)
+    }
+    xmm_copy(mut out, 0u8, 3u8)
+    xmm_xor(mut out, 0u8, 2u8)
+    add_imm(mut out, RDX, 16i32)
+    cipher_repeat(mut out, start)
+    xmm_words(mut out, 0u8, 0u8, 0x4eu8)
+    xmm_store(mut out, 0u8, RSI, 0i32)
+    out.push(0xc3u8)
+}
