@@ -163,12 +163,12 @@ async function hungry(me: Me): Promise<number> {
   await Bun.sleep(3300);
   return number(me, "foodLevel");
 }
-/** Bombs fall on the player until they are dead; the words of the death, in the order of packets. */
+/** Live bombs (`BombEntity` reads `Active`) fall on the player until they are dead; the words of the death, in the order of packets. */
 async function bombed(me: Me): Promise<string[]> {
   const words: string[] = [];
-  me.heard = (packet, body) => { if (/^(death_combat_event|system_chat)$/.test(packet)) for (const m of body.toString("latin1").matchAll(/death\.attack\.[a-z_.]+/g)) words.push(`${packet} ${m[0].replace(/^death\.attack\.(thrown|explosion)$/, "of a bomb")}`); };
+  me.heard = (packet, body) => { if (/^(death_combat_event|system_chat)$/.test(packet)) for (const m of body.toString("latin1").matchAll(/death\.attack\.[a-z_.]+/g)) words.push(`${packet} ${/bomb/.test(m[0]) ? "of a bomb" : m[0]}`); };
   for (let i = 0; i < 12 && (await number(me, "Health")) > 0; i++) {
-    await me.command("summon supplementaries:bomb 8.5 @103 8.5 {Motion:[0.0,-0.5,0.0]}");
+    await me.command("summon supplementaries:bomb 8.5 @103 8.5 {Active:1b,Motion:[0.0,-0.5,0.0]}");
     await Bun.sleep(900);
   }
   me.heard = undefined;
@@ -198,12 +198,14 @@ async function body(me: Me) {
   for (const keep of [true, false]) {
     for (const c of [`gamerule keepInventory ${keep}`, `effect clear ${NAME}`, `clear ${NAME}`, "kill @e[type=!minecraft:player]", `item replace entity ${NAME} hotbar.3 with minecraft:diamond 5`, `experience set ${NAME} 10 levels`]) await me.command(c);
     await Bun.sleep(3300);
+    // What the mobs killed above have dropped is not the player's.
+    await me.command("kill @e[type=!minecraft:player]");
     // BombEntity.onHitEntity hurts for 1 and explodes; ServerPlayer.die tells the player, then everybody.
     check(`bombs kill, keepInventory ${keep}`, await bombed(me), ["death_combat_event of a bomb", "system_chat of a bomb"]);
     const lies = async (kind: string) => /passed/.test(await me.command(`execute if entity @e[type=minecraft:${kind}]`));
     check("  what lies there: things, experience", [await lies("item"), await lies("experience_orb")], [!keep, !keep]);
     await ground(me);
-    me.respawn();
+    if ((await number(me, "Health")) <= 0) me.respawn();
     await Bun.sleep(800);
     check("  what they rise with: diamonds, levels, health", [await number(me, "Inventory[{Slot:3b}].count"), await number(me, "XpLevel"), await number(me, "Health")], keep ? [5, 10, 20] : [NaN, 0, 20]);
     await me.command("kill @e[type=!minecraft:player]");
@@ -249,6 +251,8 @@ async function warp(me: Me) {
 /** After a restart: what the mods gave is still there and still works. */
 async function again(me: Me) {
   check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
+  // It leaves a hurt player's food to heal them.
+  await me.command(`effect give ${NAME} minecraft:instant_health 1 10`);
   check("  and keeps a hungry player fed", await hungry(me), 20);
   if (def.loader === "fabric") check("RebornCore's flyspeed is kept", near(await number(me, "abilities.flySpeed")), 0.15);
 }
