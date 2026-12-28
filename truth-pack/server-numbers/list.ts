@@ -26,12 +26,14 @@ export function claims(): (t: Thing) => boolean {
     if (/command/.test(f)) commands += t;
     if (!f.endsWith("game_rules.blood")) hand += t;
   }
-  const says = (word: string) => hand.includes(`"${word}"`) || hand.includes(`"minecraft:${word}"`);
+  const quoted = new Set([...hand.matchAll(/"(?:minecraft:)?([a-zA-Z_]+)"/g)].map((m) => m[1]!));
+  const says = (word: string) => quoted.has(word);
+  const ordered = new Set([...commands.matchAll(/"([a-z-]+)"/g), ...hand.matchAll(/== "([a-z-]+)"/g)].map((m) => m[1]!));
   const constant = (name: string) => hand.includes(`MOB_KIND_${name.toUpperCase()}`);
   return ({ kind, name, where }) => {
     const first = name.split(" ")[0]!;
     if (kind === "packet") return name.startsWith("play/") ? packets.has(`${name.split("/")[1]} ${name.split(" ")[1]}`) : true;
-    if (kind === "command") return commands.includes(`"${first}"`) || hand.includes(`== "${first}"`);
+    if (kind === "command") return ordered.has(first);
     if (kind === "game-rule") return says(name);
     if (kind === "recipe" || kind === "loot-table") return true; // both are read whole from the game's own data
     if (kind === "block" || kind === "item") return true; // every one is in the tables of states and items

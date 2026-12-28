@@ -1,0 +1,127 @@
+/// Asks the server's own functions the questions vanilla was asked (truth-pack/server-numbers) and writes down what they do.
+/// The scorer compiles this file into a copy of the server; it decides nothing.
+namespace mc_proto
+
+/// Where a scene's middle is, as `ask/Scene.java` has it.
+const ASKED_X: i32 = 16
+const ASKED_Y: i32 = 200
+const ASKED_Z: i32 = 16
+
+priv struct Asking {
+    text: Vec<u8>
+    at: u64 = 0u64
+    /// The scene as it was laid, in the order it was told.
+    laid: Map<mc_world.BlockPos, u32>
+}
+
+/// Whether anything is left on the line.
+priv fn Asking.more(a: Asking) -> bool { a.at < a.text.len() && a.text[a.at] != 10u8 }
+
+/// The next number, past what stands before it.
+priv fn Asking.number(mut a: Asking) -> i64 {
+    while a.more() && a.text[a.at] != 45u8 && (a.text[a.at] < 48u8 || a.text[a.at] > 57u8) { a.at += 1u64 }
+    let below: bool = a.more() && a.text[a.at] == 45u8
+    if below { a.at += 1u64 }
+    let n: i64 = 0i64
+    while a.more() && a.text[a.at] >= 48u8 && a.text[a.at] <= 57u8 {
+        n = n * 10i64 + (a.text[a.at] - 48u8).to_i64()
+        a.at += 1u64
+    }
+    if below { -n } else { n }
+}
+
+/// The next word, up to a space or the line's end.
+priv fn Asking.word(mut a: Asking) -> str {
+    while a.more() && a.text[a.at] == 32u8 { a.at += 1u64 }
+    let from: u64 = a.at
+    while a.more() && a.text[a.at] != 32u8 { a.at += 1u64 }
+    std.text.from_utf8_slice(a.text.view_of()[from..a.at]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn Asking.next_line(mut a: Asking) {
+    while a.more() { a.at += 1u64 }
+    a.at += 1u64
+}
+
+/// Nothing waits, lies about or moves any more.
+priv fn asked_quiet(mut host: WorldHost) {
+    host.tick_sched = BlockTickScheduler.new()
+    let light = std.mem.replace(mut host.updates.light_moves, [])
+    let _ = light.len()
+    host.updates = UpdateState.new()
+    host.drops = ItemDropPool.new()
+}
+
+/// Clears the scene before and lays out the one on this line: nothing hears of it.
+priv fn Asking.lay(mut a: Asking, mut host: WorldHost) {
+    for p in a.laid.keys_view() { let _ = try host.set_block(p, mc_world.AIR_STATE) }
+    a.laid = Map.new<mc_world.BlockPos, u32>()
+    while a.more() {
+        while a.more() && a.text[a.at] == 32u8 { a.at += 1u64 }
+        if !a.more() { break }
+        let n: [i32; 7] = [0; 7]
+        for i in 0u64..7u64 { n[i] = a.number().to_i32() }
+        for y in n[1u64]..=n[4u64] {
+            for z in n[2u64]..=n[5u64] {
+                for x in n[0u64]..=n[3u64] {
+                    a.laid.insert(mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y + y, z: ASKED_Z + z }, n[6u64].to_u32())
+                }
+            }
+        }
+    }
+    for p in a.laid.keys_view() { let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE) }
+    asked_quiet(mut host)
+}
+
+/// Writes what stands otherwise than it was laid, lowest and then northmost and westmost first, and puts it back.
+priv fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes) {
+    let spots: Vec<i64> = []
+    let seen: Set<mc_world.BlockPos> = Set.new<mc_world.BlockPos>()
+    for (_, p) in host.updates.changed.view_of() { if seen.insert(p) { spots.push(((p.y + 64).to_i64() * 1024i64 + (p.z + 512).to_i64()) * 1024i64 + (p.x + 512).to_i64()) } }
+    spots.sort()
+    let first = true
+    for spot in spots.view_of() {
+        let x: i32 = (spot % 1024i64).to_i32() - 512
+        let y: i32 = (spot / 1048576i64).to_i32() - 64
+        let z: i32 = (spot / 1024i64 % 1024i64).to_i32() - 512
+        let p = mc_world.BlockPos { x, y, z }
+        let was: u32 = a.laid.lookup(p) ?? mc_world.AIR_STATE
+        let now: u32 = get_block_or_air(host, p)
+        if now == was { continue }
+        if !first { out.push_byte(32u8) }
+        first = false
+        out.push_str("${x - ASKED_X},${y - ASKED_Y},${z - ASKED_Z},${now}")
+        let _ = try host.set_block(p, was)
+    }
+    asked_quiet(mut host)
+}
+
+/// One line for each question of the file at `asked`, into `said`.
+pub fn answer_questions(asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read(asked) catch { std.sys.IoError { .. } => { return 1u8 } }
+    let a = Asking { text: move text, laid: Map.new<mc_world.BlockPos, u32>() }
+    let host = WorldHost.generate(2, 42u64)
+    host.day_time = 6000i64
+    let out = std.bytes.Bytes.with_capacity(1_048_576u64)
+    let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    while a.at < a.text.len() {
+        let kind: u8 = a.text[a.at]
+        a.at += 1u64
+        if kind == 83u8 { // S
+            a.lay(mut host)
+        } else if kind == 81u8 { // Q
+            let thing: str = a.word()
+            if thing.starts_with("block-randomTick/") {
+                let state: u32 = a.number().to_u32()
+                host.dice = JavaRandom.from_long(a.number())
+                random_tick(mut host, mid, state)
+                a.changes(mut host, mut out)
+            }
+            out.push_byte(10u8)
+        }
+        a.next_line()
+    }
+    host.release()
+    let wrote = try std.sys.Fs.write(said, std.bytes.Bytes.into_vec(move out))
+    if wrote is .Ok(_) { 0u8 } else { 1u8 }
+}

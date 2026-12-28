@@ -1,0 +1,131 @@
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.GZIPOutputStream;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+
+/** A few blocks in the open air, high over the flat ground, what is asked of them, and what vanilla did to them.
+ *  A family is two files: `.asked`, where a line `S` lays a scene out and the lines `Q` after it ask of it, and `.said`, one line for
+ *  each `Q`. A `Q` begins with the thing on the list it is about. */
+final class Scene {
+    /** The middle, in a chunk that ticks with nobody near, and how far a scene may reach from it. */
+    static final BlockPos MID = new BlockPos(16, 200, 16);
+    static final int DOWN = 6, UP = 38;
+    static final int QUIET = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
+
+    static final ServerLevel level = Vanilla.level;
+    static final Map<BlockPos, BlockState> laid = new LinkedHashMap<>();
+    static BufferedWriter asked, said;
+    static int questions;
+
+    static void open(String family, String dir) throws IOException {
+        asked = gz(Path.of(dir, family + ".asked.gz")); said = gz(Path.of(dir, family + ".said.gz"));
+        level.getGameRules().getRule(net.minecraft.world.level.GameRules.RULE_RANDOMTICKING).set(0, Vanilla.server);
+        // The test server turns these off; a world has them on.
+        for (var rule : List.of(net.minecraft.world.level.GameRules.RULE_DOFIRETICK, net.minecraft.world.level.GameRules.RULE_DO_VINES_SPREAD, net.minecraft.world.level.GameRules.RULE_DOBLOCKDROPS, net.minecraft.world.level.GameRules.RULE_MOBGRIEFING)) level.getGameRules().getRule(rule).set(true, Vanilla.server);
+        level.setDayTime(6000);
+        level.updateSkyBrightness();
+    }
+    private static BufferedWriter gz(Path p) throws IOException { return new BufferedWriter(new OutputStreamWriter(new GZIPOutputStream(Files.newOutputStream(p)), "UTF-8")); }
+    static void close(String family) throws IOException { asked.close(); said.close(); idle.removeAll(stirred); if (!idle.isEmpty()) System.out.println("NOTHING EVER CAME of " + idle); System.out.println(family + ": " + questions + " questions"); }
+
+    static String name(Block b) { return BuiltInRegistries.BLOCK.getKey(b).getPath(); }
+    static int id(BlockState s) { return Block.getId(s); }
+
+    private final StringBuilder text = new StringBuilder("S");
+    private final Map<BlockPos, BlockState> cells = new LinkedHashMap<>();
+    boolean lit;
+    /** Fills a box, both corners in it, counted from the middle. */
+    Scene fill(int x0, int y0, int z0, int x1, int y1, int z1, BlockState s) {
+        for (int y = y0; y <= y1; y++) for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) cells.put(MID.offset(x, y, z), s);
+        text.append(' ').append(x0).append(',').append(y0).append(',').append(z0).append(',').append(x1).append(',').append(y1).append(',').append(z1).append(',').append(id(s));
+        return this;
+    }
+    Scene put(int x, int y, int z, BlockState s) { return fill(x, y, z, x, y, z, s); }
+    String key() { return text.toString(); }
+
+    /** Clears the scene before and lays this one out as it is told: nothing hears of it, nothing drops. */
+    void lay() throws Exception {
+        clear();
+        cells.forEach((p, s) -> { if (level.getBlockState(p) != s) level.setBlock(p, s, QUIET); });
+        laid.putAll(cells);
+        was = stands();
+        settle();
+        untouched();
+        asked.write(text.toString()); asked.write('\n');
+    }
+
+    static void clear() throws Exception {
+        for (BlockPos p : List.copyOf(laid.keySet())) level.setBlock(p, Blocks.AIR.defaultBlockState(), QUIET);
+        var now = stands();
+        for (int i = 0; i < now.length; i++) if (!now[i].isAir()) level.setBlock(new BlockPos(i & 31, (i >> 10) + LOW, i >> 5 & 31), Blocks.AIR.defaultBlockState(), QUIET);
+        laid.clear();
+        forget();
+    }
+    static void forget() {
+        var all = new BoundingBox(-64, -64, -64, 64, 319, 64);
+        level.getBlockTicks().clearArea(all); level.getFluidTicks().clearArea(all);
+        for (Entity e : List.copyOf((Collection<Entity>) net.minecraft.Util.make(new ArrayList<Entity>(), l -> level.getAllEntities().forEach(l::add)))) e.discard();
+    }
+    /** Waits until light has reached where it goes. */
+    static void settle() throws Exception {
+        var light = (ThreadedLevelLightEngine) level.getChunkSource().getLightEngine();
+        var done = light.waitForPendingTasks(0, 0);
+        while (!done.isDone()) { light.tryScheduleUpdate(); Thread.onSpinWait(); }
+    }
+
+    /** The box as it was laid, a chunk section's worth at a time, so that thousands of rolls can be looked over. */
+    private static final int LOW = MID.getY() - DOWN, HIGH = MID.getY() + UP;
+    private static final BlockState AIR = Blocks.AIR.defaultBlockState();
+    private static BlockState[] was = new BlockState[(HIGH - LOW + 1) * 1024];
+    private static BlockState[] stands() {
+        var out = new BlockState[was.length];
+        for (int c = 0; c < 4; c++) {
+            var chunk = level.getChunk(c & 1, c >> 1);
+            for (int y = LOW; y <= HIGH; y++) {
+                var section = chunk.getSection(chunk.getSectionIndex(y));
+                boolean air = section.hasOnlyAir();
+                for (int z = 0; z < 16; z++) for (int x = 0, i = (y - LOW) << 10 | (z + (c >> 1) * 16) << 5 | (c & 1) * 16; x < 16; x++) out[i + x] = air ? AIR : section.getBlockState(x, y & 15, z);
+            }
+        }
+        return out;
+    }
+    /** What stands otherwise than it was laid, lowest and then northmost and westmost first: `x,y,z,state`. */
+    static String changes() {
+        if (!touched()) return "";
+        var now = stands(); StringBuilder out = null;
+        for (int i = 0; i < now.length; i++) {
+            if (now[i] == was[i]) continue;
+            if (out == null) out = new StringBuilder(); else out.append(' ');
+            out.append((i & 31) - MID.getX()).append(',').append((i >> 10) + LOW - MID.getY()).append(',').append((i >> 5 & 31) - MID.getZ()).append(',').append(id(now[i]));
+        }
+        return out == null ? "" : out.toString();
+    }
+    /** Whether any block changed since the scene was last as it was laid: a chunk something was put in wants saving. */
+    private static boolean touched() { for (int c = 0; c < 4; c++) if (level.getChunk(c & 1, c >> 1).isUnsaved()) return true; return false; }
+    private static void untouched() { for (int c = 0; c < 4; c++) level.getChunk(c & 1, c >> 1).setUnsaved(false); }
+    static void putBack() {
+        var now = stands();
+        for (int i = 0; i < now.length; i++) if (now[i] != was[i]) level.setBlock(new BlockPos(i & 31, (i >> 10) + LOW, i >> 5 & 31), was[i], QUIET);
+        forget();
+        untouched();
+    }
+    /** Things vanilla did something for, and those it was only ever asked about: an answer nobody can get wrong proves nothing. */
+    static final Set<String> stirred = new HashSet<>(), idle = new TreeSet<>();
+    /** The nth seed. Seeds next to each other give nearly the same first roll, so these lie far apart. */
+    static long seed(int n) { return net.minecraft.world.level.levelgen.RandomSupport.mixStafford13(n + 1L) & 0xFFFFFFFFFFFFL; }
+
+    static void question(String thing, String rest, String answer) throws IOException {
+        asked.write("Q " + thing + (rest.isEmpty() ? "" : " " + rest)); asked.write('\n');
+        said.write(answer); said.write('\n');
+        questions++;
+        if (answer.isEmpty()) idle.add(thing); else stirred.add(thing);
+    }
+}
