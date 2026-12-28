@@ -11,6 +11,8 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, old: 
     if composter_level(state) == 7 { tick_later(mut host, pos, state, 20i64, 0i8) }
     if is_any_rail(state) {
         if !same_kind(state, old) { rail_placed(mut host, pos, state) }
+        let now: u32 = get_block_or_air(host, pos)
+        if !same_kind(state, old) && update_kind(now) == ACTS_DETECTOR { release_detector(mut host, pos, now) }
         return
     }
     if kind == 0u16 { return }
@@ -25,7 +27,12 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, old: 
     } else if kind == ACTS_FALLING {
         tick_later(mut host, pos, state, fall_delay(state), 0i8)
     } else if kind == ACTS_FIRE {
+        if new_here { fire_placed(mut host, pos, state) }
         if mc_world.is_fire_state(state) { schedule_fire(mut host, pos, host.world_age) }
+    } else if kind == ACTS_SCAFFOLDING {
+        tick_later(mut host, pos, state, 1i64, 0i8)
+    } else if kind >= ACTS_RAIL || kind == ACTS_TARGET || kind == ACTS_ROD || kind == ACTS_SCULK || kind == ACTS_CALIBRATED {
+        kind_placed(mut host, pos, kind, state, new_here)
     } else if !new_here {
         return
     } else if kind == ACTS_LAMP && host.begun_in < NAMED_SINCE {
@@ -66,6 +73,7 @@ priv fn on_removed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, new:
         return
     }
     if !gone { return }
+    if kind_removed(mut host, pos, kind, state, moved) { return }
     if kind == ACTS_OBSERVER {
         if is_on(state, "powered") && waits_for_tick(host, pos, state) { update_in_front(mut host, pos, with_flag(state, "powered", false)) }
     } else if kind == ACTS_MOVING {
@@ -101,14 +109,16 @@ priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32
     let kind: u16 = update_kind(state)
     if is_any_rail(state) && rail_falls(host, pos, state) {
         drop_resources(mut host, pos, state)
-        let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+        let _ = put_state(mut host, pos, if mc_world.stands_in_water(state) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 3u32)
         return
     }
     if mc_world.is_regular_rail_state(state) {
         rail_switch(mut host, pos, state, block)
         return
     }
-    if kind == ACTS_WIRE {
+    if kind >= ACTS_RAIL {
+        kind_hears(mut host, pos, kind, state, block)
+    } else if kind == ACTS_WIRE {
         if supported_at(host, DIM_OVERWORLD, pos, state) {
             update_wire(mut host, pos, state)
         } else {
@@ -196,6 +206,7 @@ priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
 priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let kind: u16 = update_kind(state)
+    if kind_ticks(mut host, pos, kind, state) { return }
     if kind == ACTS_REPEATER {
         if diode_sides(host, pos, state) > 0 { return }
         let on: bool = diode_back(host, pos, state) > 0
@@ -237,11 +248,13 @@ priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
         settle_scaffolding(mut host, pos, state)
     } else if kind == ACTS_DRIPSTONE && shape_prop(state, "vertical_direction") == "down" {
         drop_stalactite(mut host, pos)
-    } else if kind == ACTS_FARMLAND || kind == ACTS_PATH {
+    } else if kind == ACTS_PATH {
+        let _ = put_state(mut host, pos, dirt(), 3u32)
+    } else if kind == ACTS_FARMLAND {
         if !supported_at(host, DIM_OVERWORLD, pos, state) { let _ = put_state(mut host, pos, dirt(), 3u32) }
     } else if is_hanging_moss(host, state) && !moss_held(host, DIM_OVERWORLD, pos) {
         break_block(mut host, pos, state, true)
-    } else if kind >= ACTS_BAMBOO && !supported_at(host, DIM_OVERWORLD, pos, state) {
+    } else if kind >= ACTS_BAMBOO && kind <= ACTS_SCAFFOLDING && !supported_at(host, DIM_OVERWORLD, pos, state) {
         break_block(mut host, pos, state, true)
     }
 }
