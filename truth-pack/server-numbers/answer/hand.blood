@@ -41,8 +41,10 @@ priv fn asked_wearing(conn: ConnState, mut books: BookStore) -> Map<str, str> {
         out.insert("$base.show_icon", if e.icon { "1" } else { "0" })
         effect_changes(mut changes, e)
     }
-    for i in 0u64..PLAYER_ATTRIBUTES_1211.len() {
-        let id: i32 = PLAYER_ATTRIBUTES_1211[i]
+    // How hard they hit is the one attribute no client is told of.
+    for i in 0u64..=PLAYER_ATTRIBUTES_1211.len() {
+        let hits: bool = i == PLAYER_ATTRIBUTES_1211.len()
+        let id: i32 = if hits { ATTR_ATTACK_DAMAGE } else { PLAYER_ATTRIBUTES_1211[i] }
         let mods: Vec<str> = []
         for c in changes.view_of() {
             if c.attribute != id { continue }
@@ -52,7 +54,7 @@ priv fn asked_wearing(conn: ConnState, mut books: BookStore) -> Map<str, str> {
         if mods.is_empty() { continue }
         mods.sort()
         let name: str = ATTRIBUTE_NAMES.split(" ")[id.to_i64().to_u64()].clone()
-        out.insert("attribute.$name", "${asked_number(PLAYER_BASES_1211[i])}${std.text.join(mods, "")}")
+        out.insert("attribute.$name", "${asked_number(if hits { 1.0 } else { PLAYER_BASES_1211[i] })}${std.text.join(mods, "")}")
     }
     if conn.absorption > 0.0f32 { out.insert("told.15", asked_number(conn.absorption.to_f64())) }
     let flags: u8 = using_flags(conn)
