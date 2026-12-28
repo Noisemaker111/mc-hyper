@@ -201,7 +201,11 @@ public final class Collide {
     /** What {@link #planes} said of each state, until what the game says may have changed ({@link #again}). Read and written under the maps' lock. */
     private static final IdentityHashMap<Object, Integer> KNOWN = new IdentityHashMap<Object, Integer>();
 
+    /** Whether path hazards were answered when these were asked: until they are, and once they no longer are, every block counts as one. */
+    private static boolean hazardsKnown;
+
     private static int known(Object state) throws Throwable {
+        if (hazardsKnown != Around.PATH.on()) { KNOWN.clear(); hazardsKnown = !hazardsKnown; }
         Integer had = KNOWN.get(state);
         if (had != null) return had;
         int is = planes(state);
@@ -253,10 +257,10 @@ public final class Collide {
     private static void fill(Object states, int slot) throws Throwable {
         boolean done = false;
         if (!FILLS.disabled()) {
-            boolean check = FILLS.sample();
+            boolean check = FILLS.sample(), hazards = Around.PATH.on();
             done = packed(states, slot);
             if (!done) FILLS.fallback();
-            else if (check) {
+            else if (check && hazards == Around.PATH.on()) {
                 for (int i = 0; i < 4096 && done; i++) {
                     Object s = (Object) Ops.AT.invokeExact(states, i);
                     if (mapped(slot, i) == planes(s)) continue;
