@@ -144,6 +144,32 @@ priv fn write_level_dat(world_dir: str, root: anvil.NbtRoot) -> bool needs { std
     wrote.is_ok()
 }
 
+/// Changing these three rules updates every connected player's client, even if the value was already set.
+/// @derived net/minecraft/world/level/GameRules.<clinit>
+fn notify_rule(mut slots: Vec<SessionSlot>, name: str, enabled: bool) {
+    if name != "doImmediateRespawn" && name != "doLimitedCrafting" && name != "reducedDebugInfo" { return }
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
+        if name == "reducedDebugInfo" {
+            let event = encode_entity_event(slots[i].conn.entity_id, if enabled { 22u8 } else { 23u8 })
+            send_packet(mut slots[i].conn, S2C_ENTITY_EVENT, event.view_of())
+        } else {
+            let event = encode_game_event(if name == "doImmediateRespawn" { 11u8 } else { 12u8 }, if enabled { 1.0f32 } else { 0.0f32 })
+            send_packet(mut slots[i].conn, S2C_GAME_EVENT, event.view_of())
+        }
+    }
+}
+
+/// The rule's value is also the command's return value, including zero on success.
+/// @derived net/minecraft/world/level/GameRules$Value.getCommandResult
+fn rule_value(value: str) -> Option<i32> {
+    if value == "true" { return .Some(1) }
+    if value == "false" { return .Some(0) }
+    let n: i64 = std.num.parse_i64(value) catch { _ => return .None }
+    if n < -2147483648i64 || n > 2147483647i64 { return .None }
+    .Some(n.to_i32())
+}
+
 /// `/gamerule <rule> [value]`.
 ///
 /// @derived net/minecraft/server/commands/GameRuleCommand.register
@@ -151,13 +177,29 @@ pub fn gamerule_command(tokens: [str], mut slots: Vec<SessionSlot>, mut host: Wo
     if tokens.len() < 2u64 { return "Usage: /gamerule <rule> [value]" }
     let .Some(i) = host.rules.index(tokens[1]) else { return "Unknown gamerule '${tokens[1]}'" }
     let name: str = host.rules.names[i].clone()
-    if tokens.len() < 3u64 { return worded("commands.gamerule.query", [name.clone(), host.rules.values[i].clone()]) }
+    let old: str = host.rules.values[i].clone()
+    if tokens.len() < 3u64 {
+        host.command_value = rule_value(old)
+        return worded("commands.gamerule.query", [name.clone(), old.clone()])
+    }
     let value: str = tokens[2].clone()
-    let boolean: bool = host.rules.values[i] == "true" || host.rules.values[i] == "false"
-    let number: Option<u64> = try std.num.parse_u64(value)
-    if boolean && value != "true" && value != "false" { return "Invalid boolean '${value}' for ${name}" }
-    if !boolean && number.is_none() { return "Invalid integer '${value}' for ${name}" }
+    let before: str = "${tokens[0]} $name "
+    let boolean: bool = old == "true" || old == "false"
+    if boolean {
+        if value != "true" && value != "false" { return argument_failure(before, value, "parsing.bool.invalid", [value.clone()]) }
+    } else {
+        let first: u8 = value.byte(0u64)
+        if first != 45u8 && first != 46u8 && (first < 48u8 || first > 57u8) { return argument_failure(before, value, "parsing.int.expected", []) }
+        let .Some(n) = rule_value(value) else { return argument_failure(before, value, "parsing.int.invalid", [value.clone()]) }
+        // GameRules registers only the spawn chunk radius with explicit bounds.
+        if name == "spawnChunkRadius" && n < 0 { return argument_failure(before, value, "argument.integer.low", ["0", "$n"]) }
+        if name == "spawnChunkRadius" && n > 32 { return argument_failure(before, value, "argument.integer.big", ["32", "$n"]) }
+        value = "$n"
+    }
+    if tokens.len() > 3u64 { return argument_failure("$before${tokens[2]} ", joined(tokens, 3u64), "command.unknown.argument", []) }
     host.rules.values[i] = value.clone()
+    host.command_value = rule_value(value)
+    notify_rule(mut slots, name, value == "true")
     let _saved: bool = !host.world_read_only && save_game_rules(host.rules, host.world_dir)
     worded("commands.gamerule.set", [name.clone(), value.clone()])
 }

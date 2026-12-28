@@ -316,6 +316,13 @@ priv fn RecipeBook.assign(book: RecipeBook, r: CraftRecipe, items: [i32], next: 
 ///
 /// @derived net/minecraft/world/item/crafting/RecipeManager.getRecipeFor
 pub fn RecipeBook.crafted(book: RecipeBook, grid: [ItemStack], dim: u64) -> Option<(str, ItemStack)> {
+    if book.recipe_of(grid, dim, book.crafts.view_of()) is .Some(r) { .Some((book.names[r.name].clone(), r.made)) } else { .None }
+}
+
+/// The first of these recipes a `dim` x `dim` grid is laid out for.
+///
+/// @derived net/minecraft/world/item/crafting/ShapedRecipe.matches
+pub fn RecipeBook.recipe_of(book: RecipeBook, grid: [ItemStack], dim: u64, among: [CraftRecipe]) -> Option<CraftRecipe> {
     if grid.len() < dim * dim { return .None }
     let (top, left, bottom, right): (u64, u64, u64, u64) = (dim, dim, 0u64, 0u64)
     let items = Vec.with_capacity<i32>(9u64)
@@ -333,9 +340,9 @@ pub fn RecipeBook.crafted(book: RecipeBook, grid: [ItemStack], dim: u64) -> Opti
     if items.is_empty() { return .None }
     let w: u64 = right - left + 1u64
     let h: u64 = bottom - top + 1u64
-    for r in book.crafts.view_of() {
+    for r in among {
         let makes: bool = if r.w == 0u64 { r.h == items.len() && book.assign(r, items.view_of(), 0u64, 0u64) } else { r.w == w && r.h == h && (book.fits(r, grid, dim, top, left, false) || book.fits(r, grid, dim, top, left, true)) }
-        if makes { return .Some((book.names[r.name].clone(), r.made)) }
+        if makes { return .Some(r.clone()) }
     }
     .None
 }

@@ -312,6 +312,11 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (wid, p1) = read_u8(payload, 0u64)?
         let (bid, _end) = read_u8(payload, p1)?
         actions.push(ClientAction.ContainerButtonClick { window_id: wid, button_id: bid })
+    } else if packet_id == C2S_PLACE_RECIPE {
+        let (window_id, p1) = read_u8(payload, 0u64)?
+        let (name, p2) = read_string(payload, p1)?
+        let (all, _end) = read_bool(payload, p2)?
+        actions.push(ClientAction.PlaceRecipe { window_id, name, all })
     } else if packet_id == C2S_CONTAINER_CLICK {
         let (pkt, claim) = decode_click_container(payload, mut host.books)?
         conn.told.claims.push(move claim)
@@ -779,6 +784,7 @@ pub fn dispatch_client_actions(
                     menu_button(mut slots[actor_idx].conn, button_id, mut host)
                 }
             },
+            ClientAction.PlaceRecipe { window_id, name, all } => recipe_clicked(mut slots, actor_idx, window_id, name, all, mut host),
             ClientAction.ContainerClose { window_id } => {
                 if window_id == slots[actor_idx].conn.open_window_id && slots[actor_idx].conn.open_container_kind == CONTAINER_PLUGIN {
                     plugin_window_closed(mut host, mut slots, actor_idx)

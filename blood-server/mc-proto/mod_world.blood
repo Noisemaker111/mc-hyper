@@ -1273,6 +1273,12 @@ priv fn pack_deed(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut hos
     if done is .Err(.Stopped { why }) {
         host.pack.error = why.clone()
         std.sys.Stdio.eprintln("mchyper-blood: the pack could not do what ${slots[idx].conn.username} asked: $why")
+        // The mods' connection has hung up, as on a message it cannot read: theirs is the player's, so it ends too.
+        if why.starts_with("disconnected") {
+            let chat = encode_system_chat(why)
+            send_packet(mut slots[idx].conn, S2C_DISCONNECT, chat.view_of()[0u64..chat.len() - 1u64])
+            slots[idx].conn.should_close = true
+        }
     }
 }
 
