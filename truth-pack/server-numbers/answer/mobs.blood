@@ -1,0 +1,127 @@
+/// What the server says of its mobs (`ask/AskMobs.java`).
+namespace mc_proto
+
+/// As `Watch.number` writes one: four places, no trailing noughts.
+fn asked_number(v: f64) -> str {
+    let below: bool = v < 0.0
+    let whole: u64 = std.f64.floor((if below { -v } else { v }) * 10000.0 + 0.5).to_i64().to_u64()
+    let left: u64 = whole % 10000u64
+    let text: str = "${whole / 10000u64}"
+    if left != 0u64 {
+        let digits: str = "${10000u64 + left}"
+        let end: u64 = 5u64
+        while digits.byte(end - 1u64) == 48u8 { end -= 1u64 }
+        text = "$text.${digits[1u64..end].clone()}"
+    }
+    if below && whole != 0u64 { "-$text" } else { text }
+}
+
+/// `name=value` of the question's own words; empty when it does not say.
+fn asked_word(words: Vec<str>, name: str) -> str {
+    let start: str = "$name="
+    for w in words.view_of() { if w.starts_with(start) { return w[start.len()..w.len()].clone() } }
+    ""
+}
+
+fn yes_no(b: bool) -> str { if b { "true" } else { "false" } }
+
+fn asked_list(said: Vec<str>) -> str { if said.is_empty() { "yes=none" } else { "yes=${std.text.join(said, ",")}" } }
+
+/// The armour `AskMobs.dress` puts on it, feet first.
+fn asked_dress(mut host: WorldHost, eid: i32) {
+    let on: Vec<anvil.NbtTag> = []
+    for piece in ["golden_boots feather_falling", "iron_leggings", "diamond_chestplate protection", "iron_helmet"] {
+        let parts = piece.split(" ")
+        let st = anvil.NbtCompound.new()
+        st.push("id", anvil.NbtTag.String { v: "minecraft:${parts[0u64]}" })
+        st.push("count", anvil.NbtTag.Int { v: 1 })
+        if parts.len() > 1u64 {
+            let levels = anvil.NbtCompound.new()
+            levels.push("minecraft:${parts[1u64]}", anvil.NbtTag.Int { v: 4 })
+            let enchants = anvil.NbtCompound.new()
+            enchants.push("levels", anvil.NbtTag.Compound { compound: move levels })
+            let more = anvil.NbtCompound.new()
+            more.push("minecraft:enchantments", anvil.NbtTag.Compound { compound: move enchants })
+            st.push("components", anvil.NbtTag.Compound { compound: move more })
+        }
+        on.push(anvil.NbtTag.Compound { compound: move st })
+    }
+    let tags = anvil.NbtCompound.new()
+    tags.push("ArmorItems", anvil.NbtTag.List { list: anvil.NbtList.new(10u8, move on) })
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+}
+
+/// Whether `thing` was a question about a mob, now answered.
+fn Asking.answer_mob(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, thing: str) -> bool {
+    if !thing.starts_with("entity") { return false }
+    let slash: u64 = thing.find("/") catch { NotFound => return false }
+    let asks: str = if slash > 7u64 { thing[7u64..slash].clone() } else { "" }
+    let name: str = thing[slash + 1u64..thing.len()].clone()
+    let words: Vec<str> = []
+    while a.more() {
+        let w: str = a.word()
+        if !w.is_empty() { words.push(w) }
+    }
+    let .Some(id) = mc_world.entity_number(name) else { return false }
+    match asks {
+        "" => {
+            out.push_str("width=${asked_number(mc_world.kind_width(id))} height=${asked_number(mc_world.kind_height(id))} eyes=${asked_number(mc_world.kind_eyes(id))} group=${mc_world.kind_group(id)}")
+            out.push_str(" fireproof=${yes_no(mc_world.kind_is(id, mc_world.KIND_FIREPROOF))} seen-from=${mc_world.kind_seen_from(id)} told-every=${mc_world.kind_told_every(id)}")
+            out.push_str(" tells-speed=${yes_no(mc_world.kind_is(id, mc_world.KIND_TELLS_SPEED))} saved=${yes_no(mc_world.kind_is(id, mc_world.KIND_SAVED))} summoned=${yes_no(mc_world.kind_is(id, mc_world.KIND_SUMMONED))}")
+            out.push_str(" spawns-far=${yes_no(mc_world.kind_is(id, mc_world.KIND_SPAWNS_FAR))} pushable=${yes_no(mc_world.kind_is(id, mc_world.KIND_PUSHED))} hit=${yes_no(mc_world.kind_is(id, mc_world.KIND_HIT))} solid=${yes_no(mc_world.kind_is(id, mc_world.KIND_SOLID))}")
+            out.push_str(" step=${asked_number(mc_world.kind_step(id))}")
+            if mc_world.kind_is(id, mc_world.KIND_LIVES) {
+                out.push_str(" health=${asked_number(mc_world.kind_attribute(id, 18) ?? 0.0)} undead=${yes_no(mc_world.kind_is(id, mc_world.KIND_UNDEAD))} drowns=${yes_no(mc_world.kind_is(id, mc_world.KIND_DROWNS))}")
+            }
+            return true
+        },
+        "canBeAffected" => {
+            let said: Vec<str> = []
+            for e in 0i32..39i32 { if mc_world.kind_takes_effect(id, e) { said.push(effect_name(e).replace("minecraft:", "")) } }
+            out.push_str(asked_list(said))
+            return true
+        },
+        "isInvulnerableTo" => {
+            let said: Vec<str> = []
+            let types = vanilla_1_21_1_damage_type_ids()
+            for i in 0u64..types.len() { if mc_world.kind_is_proof(id, i.to_i64().to_i32()) { said.push(types[i].clone()) } }
+            out.push_str(asked_list(said))
+            return true
+        },
+        "isFood" => {
+            let said: Vec<str> = []
+            for item in ITEM_NAMES_1211.split(" ") { if mc_world.kind_eats(id, item) { said.push(item.clone()) } }
+            out.push_str(asked_list(said))
+            return true
+        },
+        _ => {},
+    }
+    if name == "player" && (asks == "getHurtSound" || asks == "getDeathSound") {
+        let types = vanilla_1_21_1_damage_type_ids()
+        let by: str = asked_word(words, "by")
+        let source: i32 = -1
+        for i in 0u64..types.len() { if types[i] == by { source = i.to_i64().to_i32() } }
+        out.push_str("answer=${player_cry(source, asks == "getDeathSound")}")
+        return true
+    }
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return false }
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    let eid: i32 = host.mobs.spawn(kind, ASKED_X.to_f64() + 0.5, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.on_ground[mi] = 1u8
+    host.dice = JavaRandom.from_long(seed)
+    keep_dice(mut host, mi, JavaRandom.from_long(seed))
+    if !asked_word(words, "armour").is_empty() { asked_dress(mut host, eid) }
+    let said: str = match asks {
+        "getHurtSound" => "answer=${mob_cry(host, mi, false)}",
+        "getDeathSound" => "answer=${mob_cry(host, mi, true)}",
+        "getAmbientSound" => { let v: str = mob_idle_voice(mut host, mi)
+            if v.is_empty() { "answer=none" } else { "answer=$v" } },
+        "getBaseExperienceReward" | "getExperienceReward" => "answer=${mob_experience(mut host, mi)}",
+        _ => "?",
+    }
+    host.mobs.discard(mi)
+    out.push_str(said)
+    true
+}
