@@ -77,6 +77,12 @@ export function families(list: Thing[]): Family[] {
       read: (a) => [`data get block ${at(a)} Items`],
     });
   }
+  // A block that ticks: filled through the ports every mod shares, left to run, and read back.
+  const machines: Question[] = of("machine").map((t) => ({
+    thing: `machine/${t.name}`,
+    arrange: (a) => [`setblock ${at(a, -1)} minecraft:stone`, `setblock ${at(a)} ${t.name}`, `mhask feed ${at(a)}`],
+    read: (a) => [`mhask holds ${at(a)}`, `data get block ${at(a)}`],
+  }));
   const dimensions: Question[] = of("dimension").map((t) => {
     const inside = (line: string) => `execute in ${t.name} run ${line}`;
     return {
@@ -96,6 +102,7 @@ export function families(list: Thing[]): Family[] {
     { name: "crafting", wait: 1, batch: 64, questions: crafts },
     { name: "cooking", wait: 12, batch: 256, questions: cooks },
     { name: "recipes", wait: 0, batch: 256, questions: recipes },
+    { name: "machines", wait: 5, batch: 64, questions: machines },
     { name: "dimensions", wait: 5, batch: 1, dimension: true, questions: dimensions },
     { name: "commands", wait: 0, batch: 64, questions: commands },
   ] as Family[]).filter((f) => !ONLY || ONLY.includes(f.name));

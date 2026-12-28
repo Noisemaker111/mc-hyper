@@ -16,6 +16,8 @@ The same commands go to both servers over RCON (`questions.ts`): no window, no p
 
 A recipe no block of the game takes (every mod's own type, stonecutting, smithing, a grid that cannot be laid) is asked with `/mhask recipe <id>` (`ask/Asker.java`, beside the mods on both servers): what the mods' own code holds, assembles and writes of it. It says nothing of the machine that uses it.
 
+A machine (a block that ticks) is filled with power, water, lava and common items through the ports every mod shares (`/mhask feed`), left five seconds, and read back (`/mhask holds`, `data get block`).
+
 | Kind | What is asked so far |
 |---|---|
 | block | Placed by command: that it stands there, its block entity's data, what its loot gives |
