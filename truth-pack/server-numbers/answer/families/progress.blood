@@ -1,0 +1,409 @@
+/// The questions about advancements (`ask/AskProgress.java`): which steps a thing that happened was, what each step and each
+/// whole advancement gives, and what an advancement is. A trigger no part of the server ever sets off is left unanswered,
+/// however well its conditions could be judged.
+namespace mc_proto
+
+/// Who does it all: a player alone in the middle of the scene, with nothing on and nothing done.
+fn asked_hero(mut slots: Vec<SessionSlot>) {
+    slots.clear()
+    slots.push(empty_session_slot())
+    slots[0u64].active = true
+    slots[0u64].conn.phase = ConnPhase.Play
+    slots[0u64].conn.game_mode = 0
+    slots[0u64].conn.entity_id = 900000
+    slots[0u64].conn.username = "hero"
+    slots[0u64].conn.compression_threshold = -1
+    slots[0u64].conn.x = ASKED_X.to_f64() + 0.5
+    slots[0u64].conn.y = ASKED_Y.to_f64()
+    slots[0u64].conn.z = ASKED_Z.to_f64() + 0.5
+    for i in 0u64..slots[0u64].conn.hotbar.len() { slots[0u64].conn.hotbar[i] = ItemStack.empty() }
+    slots[0u64].conn.held_slot = 0i16
+}
+
+priv fn asked_int(words: Vec<str>, name: str) -> i32 {
+    let said: str = asked_word(words, name)
+    (std.num.parse_i64(said) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }).to_i32()
+}
+
+/// `a*1,b*2` as stacks; what a stack carries is not told apart.
+priv fn asked_stacks(said: str) -> Vec<ItemStack> {
+    let out: Vec<ItemStack> = []
+    if said.is_empty() { return out }
+    for one in said.split(",").view_of() {
+        let parts = one.split("*")
+        out.push(asked_item(parts[0u64]))
+    }
+    out
+}
+
+/// One of a kind, `far` to the east: a mob where the server has it as one.
+priv fn asked_seen(mut host: WorldHost, kind: str, far: f64) -> Seen {
+    let eid: i32 = asked_helper(mut host, kind, far, 0.0)
+    if eid != 0 && host.mobs.find_index_by_id(eid) is .Some(mi) { return see_mob(mut host, mi) }
+    see_thing(mut host, kind, DIM_OVERWORLD, ASKED_X.to_f64() + 0.5 + far, ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5)
+}
+
+/// The blow a player gives in the way asked.
+priv fn asked_strike(mut host: WorldHost, conn: ConnState, how: str, far: f64, much: f32) -> Strike {
+    let me: Vec<Seen> = [see_player(conn, mut host)]
+    let (source, thing): (i32, str) = match how {
+        "arrow" => (DAMAGE_TYPE_ARROW, "arrow"),
+        "trident" => (DAMAGE_TYPE_TRIDENT, "trident"),
+        "fireball" => (DAMAGE_TYPE_FIREBALL_ASKED, "fireball"),
+        "fall" => { return Strike { source: DAMAGE_TYPE_FALL, dealt: much, taken: much } },
+        _ => (DAMAGE_TYPE_PLAYER_ATTACK, ""),
+    }
+    let direct: Vec<Seen> = if thing.is_empty() { me.clone() } else { [see_thing(mut host, thing, DIM_OVERWORLD, ASKED_X.to_f64() + 0.5 + (if how == "arrow" || how == "fireball" { far } else { 0.0 }), ASKED_Y.to_f64(), ASKED_Z.to_f64() + 0.5)] }
+    Strike { source, dealt: much, taken: much, direct: move direct, by: move me }
+}
+
+/// The number the game gives `minecraft:fireball` among its kinds of harm.
+priv const DAMAGE_TYPE_FIREBALL_ASKED: i32 = 13
+
+/// What the question says happened, as the server notes such a thing; none for what it never notes.
+priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<str>, mut me: Option<Seen>) -> Option<Feat> {
+    let trigger: str = asked_word(words, "event")
+    let item: str = asked_word(words, "item")
+    let held: ItemStack = if item.is_empty() { ItemStack.empty() } else { asked_item(item) }
+    let who: str = asked_word(words, "who")
+    let block: str = asked_word(words, "block")
+    let beside = mc_world.BlockPos { x: ASKED_X + 1, y: ASKED_Y, z: ASKED_Z }
+    let here: [f64; 3] = [slots[0u64].conn.x, slots[0u64].conn.y, slots[0u64].conn.z]
+    match trigger {
+        "tick" | "slept_in_bed" => .Some(Feat { trigger }),
+        "inventory_changed" => {
+            let had: Vec<ItemStack> = asked_stacks(asked_word(words, "has"))
+            for i in 0u64..had.len() { slots[0u64].conn.hotbar[i] = had[i] }
+            let all: Vec<ItemStack> = []
+            for st in slots[0u64].conn.hotbar.view_of() { all.push(st) }
+            .Some(Feat { trigger, item: held_item(had[had.len() - 1u64], host.books), items: move all })
+        },
+        "recipe_unlocked" => .Some(Feat { trigger, about: "minecraft:${asked_word(words, "recipe")}" }),
+        "recipe_crafted" | "crafter_recipe_crafted" => .Some(Feat { trigger, about: "minecraft:${asked_word(words, "recipe")}", items: asked_stacks(asked_word(words, "of")) }),
+        "player_killed_entity" | "player_hurt_entity" | "entity_killed_player" => {
+            let far: f64 = if asked_word(words, "far").is_empty() { 2.0 } else { asked_int(words, "far").to_f64() }
+            let much: f32 = if asked_word(words, "much").is_empty() { 5.0f32 } else { asked_int(words, "much").to_f32() }
+            let met: Seen = asked_seen(mut host, who, far)
+            if asked_word(words, "wears") == "ominous_banner" {
+                let saved: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(std.bytes.of_str(ASKED_BANNER).view_of()), 0u64)
+                if saved is .Some(.Compound { compound: banner }) && met.worn.len() > 5u64 { met.worn[5u64] = Held { item: read_slot(banner, mut host.books), saved: banner.clone() } }
+            }
+            if asked_word(words, "by") == "mace" { slots[0u64].conn.hotbar[0u64] = asked_item("mace") }
+            let blow = asked_strike(mut host, slots[0u64].conn, asked_word(words, "by"), far, much)
+            .Some(Feat { trigger, who: [("entity", [move met])], blow: move blow })
+        },
+        "entity_hurt_player" => {
+            let _ = asked_seen(mut host, who, 2.0)
+            let blow = asked_strike(mut host, slots[0u64].conn, asked_word(words, "by"), asked_int(words, "far").to_f64(), 5.0f32)
+            blow.taken = 0.0f32
+            blow.blocked = true
+            .Some(Feat { trigger, blow: move blow })
+        },
+        "killed_by_crossbow" => {
+            let kinds: Set<str> = Set.new<str>()
+            let victims: Vec<Seen> = []
+            let parts = who.split("*")
+            let names: Vec<str> = if parts.len() == 2u64 {
+                let again: Vec<str> = []
+                let n: i64 = std.num.parse_i64(parts[1u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+                for _ in 0i64..n { again.push(parts[0u64].clone()) }
+                again
+            } else { who.split(",") }
+            for name in names.view_of() {
+                let _ = kinds.insert(name.clone())
+                victims.push(asked_seen(mut host, name, 2.0))
+            }
+            let n: f64 = kinds.len().to_f64()
+            .Some(Feat { trigger, who: [("victims", move victims)], counts: [("unique_entity_types", n)] })
+        },
+        "location" => {
+            if !asked_word(words, "height").is_empty() { slots[0u64].conn.y = asked_int(words, "height").to_f64() }
+            if !asked_word(words, "on").is_empty() {
+                let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z }, block_named(asked_word(words, "on")))
+                slots[0u64].conn.armor[3u64] = asked_item(asked_word(words, "wears"))
+                slots[0u64].conn.on_ground = true
+            }
+            let seen = see_player(slots[0u64].conn, mut host)
+            // Which land or structure a place is in is read off the world elsewhere; here it is said.
+            if !asked_word(words, "biome").is_empty() { seen.spot.biome = "minecraft:${asked_word(words, "biome")}" }
+            if !asked_word(words, "in").is_empty() { seen.spot.structures = ["minecraft:${asked_word(words, "in")}"] }
+            me = .Some(move seen)
+            .Some(Feat { trigger })
+        },
+        "enter_block" => {
+            let state: u32 = block_named(block)
+            .Some(Feat { trigger, about: mc_world.state_name(state), spot: .Some(Spot { x: here[0u64], y: here[1u64], z: here[2u64], dim: dim_resource_name(DIM_OVERWORLD), block: state }) })
+        },
+        "placed_block" | "default_block_use" | "any_block_use" | "item_used_on_block" => {
+            let state: u32 = block_named(block)
+            if block == "respawn_anchor" && !asked_word(words, "charge").is_empty() { state = shape_with(state, "charges", asked_word(words, "charge")) }
+            if !asked_word(words, "smoke").is_empty() {
+                state = shape_with(state, "honey_level", "5")
+                if asked_word(words, "smoke") == "true" { let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X + 1, y: ASKED_Y - 1, z: ASKED_Z }, block_named("campfire")) }
+            }
+            let _ = try host.set_block(beside, state)
+            let hand: ItemStack = if trigger == "placed_block" { asked_item(block) } else { held }
+            .Some(block_feat(mut host, trigger, DIM_OVERWORLD, beside, state, hand))
+        },
+        "consume_item" | "filled_bucket" | "shot_crossbow" | "used_totem" => .Some(Feat { trigger, item: held_item(held, host.books) }),
+        "enchanted_item" => .Some(Feat { trigger, item: held_item(held, host.books), counts: [("levels", asked_int(words, "levels").to_f64())] }),
+        "player_generates_container_loot" => .Some(Feat { trigger, about: "minecraft:${asked_word(words, "table")}" }),
+        "player_interacted_with_entity" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            if asked_word(words, "wears") == "wolf_armor" && met.worn.len() > 6u64 { met.worn[6u64] = held_item(asked_item("wolf_armor"), host.books) }
+            .Some(Feat { trigger, item: held_item(held, host.books), who: [("entity", [move met])] })
+        },
+        "using_item" => {
+            let _ = asked_seen(mut host, who, 0.0)
+            if host.mobs.find_index_by_id(asked_helper(mut host, who, 0.0, 3.0)) is .Some(_) {}
+            slots[0u64].conn.hotbar[0u64] = held
+            .Some(Feat { trigger, item: held_item(held, host.books) })
+        },
+        "bred_animals" => {
+            let kinds = who.split(",")
+            let one: Seen = asked_seen(mut host, kinds[0u64], 2.0)
+            let other: Seen = asked_seen(mut host, kinds[kinds.len() - 1u64], 3.0)
+            let .Some(kind) = mc_tick.parse_mob_kind(kinds[0u64]) else { return .None }
+            .Some(Feat { trigger, who: [("parent", [move one]), ("partner", [move other]), ("child", see_litter(kind))] })
+        },
+        "villager_trade" => {
+            slots[0u64].conn.y = asked_int(words, "height").to_f64()
+            .Some(Feat { trigger, item: held_item(asked_item("emerald"), host.books), who: [("villager", [asked_seen(mut host, who, 2.0)])] })
+        },
+        "brewed_potion" => .Some(Feat { trigger, about: "minecraft:${asked_word(words, "potion")}" }),
+        "changed_dimension" => .Some(Feat { trigger, about: "minecraft:${asked_word(words, "to")}", from: "minecraft:${asked_word(words, "from")}" }),
+        "nether_travel" => .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64] + asked_int(words, "far").to_f64(), here[1u64], here[2u64])) }),
+        "levitation" => .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64], here[1u64] - asked_int(words, "up").to_f64(), here[2u64])), counts: [("duration", asked_int(words, "ticks").to_f64())] }),
+        "fall_from_height" => {
+            let high: f64 = asked_int(words, "height").to_f64()
+            slots[0u64].conn.y = high
+            let up: str = asked_word(words, "from").replace("-higher", "")
+            let more: i64 = std.num.parse_i64(up) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            .Some(Feat { trigger, began: .Some(spot_at(mut host, DIM_OVERWORLD, here[0u64], high + more.to_f64(), here[2u64])) })
+        },
+        "target_hit" => {
+            let shot: Seen = asked_seen(mut host, "arrow", 1.0)
+            slots[0u64].conn.x += asked_int(words, "from").to_f64()
+            .Some(Feat { trigger, who: [("projectile", [move shot])], counts: [("signal_strength", asked_int(words, "signal").to_f64())] })
+        },
+        "item_durability_changed" => {
+            let left: i32 = asked_int(words, "left")
+            .Some(Feat { trigger, item: Held { item: held }, counts: [("durability", (max_damage(held.item_id) - left).to_f64()), ("delta", (-left).to_f64())] })
+        },
+        "effects_changed" => {
+            let names: Vec<str> = if asked_word(words, "effects") == "all" {
+                let all: Vec<str> = []
+                for id in 0i32..39i32 { all.push(plain_name(effect_name(id))) }
+                all
+            } else { asked_word(words, "effects").split(",") }
+            for name in names.view_of() {
+                for id in 0i32..39i32 { if plain_name(effect_name(id)) == name { slots[0u64].conn.effects.push(ActiveEffect { id, amplifier: 0, ticks: 100 }) } }
+            }
+            .Some(Feat { trigger })
+        },
+        _ => .None,
+    }
+}
+
+/// What a raid's captain wears on their head.
+priv const ASKED_BANNER: str = "{\"id\":\"minecraft:white_banner\",\"count\":1,\"components\":{\"minecraft:banner_patterns\":[{\"pattern\":\"minecraft:rhombus\",\"color\":\"cyan\"},{\"pattern\":\"minecraft:stripe_bottom\",\"color\":\"light_gray\"},{\"pattern\":\"minecraft:stripe_center\",\"color\":\"gray\"},{\"pattern\":\"minecraft:border\",\"color\":\"light_gray\"},{\"pattern\":\"minecraft:stripe_middle\",\"color\":\"black\"},{\"pattern\":\"minecraft:half_horizontal\",\"color\":\"light_gray\"},{\"pattern\":\"minecraft:circle\",\"color\":\"light_gray\"},{\"pattern\":\"minecraft:border\",\"color\":\"black\"}],\"minecraft:hide_additional_tooltip\":{},\"minecraft:item_name\":\"{\\\"color\\\":\\\"gold\\\",\\\"translate\\\":\\\"block.minecraft.ominous_banner\\\"}\"}}"
+
+/// Each step the thing that happened was, by advancement and name.
+priv fn asked_steps(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<str>, mut out: std.bytes.Bytes) {
+    asked_hero(mut slots)
+    let me: Option<Seen> = .None
+    let asked: str = asked_word(words, "event")
+    // Nothing sets it off, and nothing may.
+    if asked == "impossible" {
+        out.push_str(if host.advancements.by_trigger.contains("impossible") { "done=none" } else { "?" })
+        return
+    }
+    let feat = asked_feat(mut host, mut slots, words, mut me)
+    let .Some(happened) = feat else {
+        out.push_byte(63u8)
+        return
+    }
+    let player: Seen = me ?? see_player(slots[0u64].conn, mut host)
+    let met: Vec<str> = []
+    if host.advancements.by_trigger.lookup(asked) is .Some(list) {
+        for (ai, ci) in list.view_of() {
+            if criterion_met(host.advancements, mut host.loot, ai, ci, happened, player, mut host.dice) { met.push("${asked_plain(host.advancements.all[ai].id)} ${host.advancements.all[ai].criteria[ci].name}") }
+        }
+    }
+    met.sort()
+    out.push_str("done=${if met.is_empty() { "none" } else { std.text.join(met, ",").replace(" ", "~") }}")
+}
+
+/// A text as `Watch.said` tells it, out of the chat packet's own body.
+priv fn asked_said(words: anvil.NbtTag) -> str {
+    match words {
+        .String { v } => v.replace("minecraft:", "").replace(" ", "_"),
+        .Compound { compound: c } => {
+            let key: str = pd_str(c, "translate")
+            if key.is_empty() { return pd_str(c, "text").replace("minecraft:", "").replace(" ", "_") }
+            let .Some(.List { list }) = c.get_view("with") else { return key }
+            let all: Vec<str> = []
+            for one in list.items.view_of() { all.push(asked_said(one)) }
+            if all.is_empty() { key } else { "$key(${std.text.join(all, ",")})" }
+        },
+        _ => "",
+    }
+}
+
+/// What the hero was told in chat, in order.
+priv fn asked_chat(sent: [u8]) -> str {
+    let all: Vec<str> = []
+    let at: u64 = 0u64
+    loop {
+        let .Ok(next) = (try try_decode_frame(sent[at..sent.len()], -1)) else { break }
+        let .Some(frame) = next else { break }
+        at += frame.consumed
+        if frame.packet_id != S2C_SYSTEM_CHAT || frame.payload.len() < 2u64 { continue }
+        // A named root's two bytes of name, which the network leaves out, and at the end whether it goes over the hotbar.
+        let named = std.bytes.Bytes.with_capacity(frame.payload.len() + 2u64)
+        named.push_byte(frame.payload[0u64])
+        named.push_u16_be(0u16)
+        named.push_bytes(frame.payload.view_of()[1u64..frame.payload.len() - 1u64])
+        let read = try anvil.decode_nbt(named.view_of())
+        if read is .Ok(root) { all.push("says:${asked_said(anvil.NbtTag.Compound { compound: root.value.clone() })}") }
+    }
+    std.text.join(all, "+")
+}
+
+/// All of an advancement's steps, one after the other until it is done, and what that gave.
+priv fn asked_given(mut host: WorldHost, mut slots: Vec<SessionSlot>, ai: u64, mut out: std.bytes.Bytes) {
+    asked_hero(mut slots)
+    let names: Vec<(str, u64)> = []
+    let steps: Vec<str> = []
+    for ci in 0u64..host.advancements.all[ai].criteria.len() {
+        let name: str = host.advancements.all[ai].criteria[ci].name.clone()
+        steps.push(name.clone())
+        names.push((move name, ci))
+    }
+    steps.sort()
+    let given: i32 = 0
+    for step in steps.view_of() {
+        let ci: u64 = for (name, at) in names.view_of() { if name == step { break at } } else { continue }
+        given += 1
+        if award(mut slots, 0u64, mut host, ai, ci) { break }
+    }
+    let seen: Map<str, str> = Map.new<str, str>()
+    seen.insert("answer", "$given")
+    let conn = slots[0u64].conn
+    if conn.xp_total != 0 { seen.insert("XpTotal", "${conn.xp_total}") }
+    if conn.xp_level != 0 { seen.insert("XpLevel", "${conn.xp_level}") }
+    if asked_number(conn.xp_progress.to_f64()) != "0" { seen.insert("XpP", asked_number(conn.xp_progress.to_f64())) }
+    if conn.score != 0 {
+        seen.insert("Score", "${conn.score}")
+        seen.insert("told.16", "${conn.score}")
+    }
+    for (kept, book) in [("recipes", conn.unlocked.known.items_view().to_vec()), ("toBeDisplayed", conn.unlocked.fresh.items_view().to_vec())] {
+        for i in 0u64..book.len() { seen.insert("recipeBook.$kept.$i", asked_plain(book[i])) }
+    }
+    let heard: str = asked_chat(slots[0u64].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard) }
+    asked_say(seen, mut out)
+}
+
+/// An advancement as the server holds it, laid flat as it would be written.
+priv fn asked_whole(host: WorldHost, ai: u64, mut out: std.bytes.Bytes) {
+    let a = host.advancements.all[ai]
+    let seen: Map<str, str> = Map.new<str, str>()
+    let young: Vec<str> = []
+    for c in a.children.view_of() { young.push(asked_plain(host.advancements.all[c].id)) }
+    young.sort()
+    seen.insert("children", "[${std.text.join(young, ",")}]")
+    if a.parent is .Some(p) { seen.insert("parent", asked_plain(host.advancements.all[p].id)) }
+    if a.counted { seen.insert("sends_telemetry_event", "1") }
+    for g in 0u64..a.needs.len() { for n in 0u64..a.needs[g].len() { seen.insert("requirements.$g.$n", a.needs[g][n].replace("minecraft:", "").replace(" ", "_")) } }
+    if a.experience != 0 { seen.insert("rewards.experience", "${a.experience}") }
+    for i in 0u64..a.recipes.len() { seen.insert("rewards.recipes.$i", asked_plain(a.recipes[i])) }
+    if a.look is .Some(look) {
+        asked_flat_one("display.title", look.title, mut seen)
+        asked_flat_one("display.description", look.description, mut seen)
+        if slot_tag(0u64, look.icon, host.books) is .Compound { compound: icon } {
+            for e in icon.entries.view_of() { if e.name != "Slot" { asked_flat_one("display.icon.${asked_plain(e.name)}", e.tag, mut seen) } }
+        }
+        if look.frame != "task" { seen.insert("display.frame", look.frame.clone()) }
+        if !look.background.is_empty() { seen.insert("display.background", asked_plain(look.background)) }
+        if look.hidden { seen.insert("display.hidden", "1") }
+        if !look.toast { seen.insert("display.show_toast", "0") }
+        if !look.announced { seen.insert("display.announce_to_chat", "0") }
+    }
+    for c in a.criteria.view_of() {
+        let at: str = "criteria.${c.name.replace("minecraft:", "").replace(" ", "_")}"
+        seen.insert("$at.trigger", c.trigger.clone())
+        if !c.asks { continue }
+        // What it asks is judged out of the file itself.
+        let .Some(file) = host.loot.files.get_view(a.id.replace(":", ":advancement/")) else { continue }
+        let asked: Option<anvil.NbtTag> = try { json_to_nbt(std.json.Cursor.new(file.view_of()).field("criteria")?.field(c.name)?.field("conditions")?, 0u64)? }
+        if asked is .Some(tag) { asked_flat_one("$at.conditions", tag, mut seen) }
+    }
+    asked_say(seen, mut out)
+}
+
+/// Whether `thing` was a question about advancements, now answered.
+fn Asking.answer_progress(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs } {
+    if !thing.starts_with("advancement") { return false }
+    if host.loot.files.is_empty() {
+        let _ = host.loot.read_jar(jar)
+    }
+    let words: Vec<str> = []
+    while a.more() {
+        let w: str = a.word()
+        if !w.is_empty() { words.push(w) }
+    }
+    if !host.know_advancements() {
+        out.push_byte(63u8)
+        return true
+    }
+    host.dice = JavaRandom.from_long(1i64)
+    if thing.starts_with("advancement-trigger/") {
+        asked_steps(mut host, mut slots, words, mut out)
+        asked_clear(mut host, mut slots)
+        for p in [mc_world.BlockPos { x: ASKED_X + 1, y: ASKED_Y, z: ASKED_Z }, mc_world.BlockPos { x: ASKED_X + 1, y: ASKED_Y - 1, z: ASKED_Z }, mc_world.BlockPos { x: ASKED_X, y: ASKED_Y - 1, z: ASKED_Z }] {
+            let _ = try host.set_block(p, a.laid.lookup(p) ?? mc_world.AIR_STATE)
+        }
+        asked_quiet(mut host)
+        return true
+    }
+    if thing.starts_with("advancement/") {
+        let .Some(ai) = host.advancements.places.lookup("minecraft:${thing[12u64..thing.len()]}") else {
+            out.push_byte(63u8)
+            return true
+        }
+        if words.is_empty() { asked_whole(host, ai, mut out) } else { asked_given(mut host, mut slots, ai, mut out) }
+        return true
+    }
+    // One step: `<advancement>~<step>`.
+    let said: str = thing[17u64..thing.len()].clone()
+    let cut: u64 = said.find("~") catch { NotFound => return false }
+    let .Some(ai) = host.advancements.places.lookup("minecraft:${said[0u64..cut]}") else {
+        out.push_byte(63u8)
+        return true
+    }
+    let name: str = said[cut + 1u64..said.len()].clone().replace("~", " ")
+    let ci: u64 = for i in 0u64..host.advancements.all[ai].criteria.len() { if host.advancements.all[ai].criteria[i].name == name { break i } } else {
+        out.push_byte(63u8)
+        return true
+    }
+    asked_hero(mut slots)
+    let id: str = host.advancements.all[ai].id.clone()
+    let _ = award(mut slots, 0u64, mut host, ai, ci)
+    let once: u64 = steps_met(slots[0u64].conn, id)
+    let _ = award(mut slots, 0u64, mut host, ai, ci)
+    let twice: u64 = steps_met(slots[0u64].conn, id)
+    let whole: bool = for p in slots[0u64].conn.progress.view_of() { if p.id == id { break p.done } } else { false }
+    let back: bool = revoke(mut slots[0u64].conn, host.advancements, ai, name)
+    out.push_str("new=${yes_no(once == 1u64)} again=${yes_no(twice > once)} whole=${yes_no(whole)} back=${yes_no(back)}")
+    true
+}
+
+priv fn steps_met(conn: ConnState, id: str) -> u64 {
+    for p in conn.progress.view_of() { if p.id == id { return p.met.len() } }
+    0u64
+}
+
+fn Asking.route_progress(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    thing.starts_with("advancement") && a.answer_progress(mut host, mut slots, jar, mut out, thing)
+}
