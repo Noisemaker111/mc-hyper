@@ -319,11 +319,20 @@ function paced(takes: Line[][][], home: Line[][][]): Line[][][] {
   return [best, ...takes.filter((t) => t !== best)];
 }
 
+/** The takes, the one played first: the one whose steps ran least past the length they usually have. A server that froze for half a second
+ * did in one tick what the replayed one does over ten, and what is told tick by tick then cannot be the same. */
+function steady(takes: Line[][][]): Line[][][] {
+  const lengths = takes.map((take) => take.flatMap((all) => marks([all], 0)[0].map((m) => m.to - m.from)));
+  const usual = lengths[0].map((_, i) => lengths.map((l) => l[i]).sort((a, b) => a - b)[lengths.length >> 1]);
+  const over = lengths.map((l) => l.reduce((n, long, i) => n + Math.max(0, long - usual[i] - TICKS / 2), 0)), best = takes[over.indexOf(Math.min(...over))];
+  return [best, ...takes.filter((t) => t !== best)];
+}
+
 function derive(round: string) {
   const w = WIDE[round], source = w.of ?? round, v = version(w.client), plain = w.family === "clients";
   const read = (r: string) => { const kept = join(traces, r); return readdirSync(kept).filter((f) => f.endsWith("-0.trace.gz")).map((f) => f.split("-")[0]).sort()
     .map((t) => Array.from({ length: WIDE[r].sessions }, (_, s) => onTicks(lines(gunzipSync(readFileSync(join(kept, `${t}-${s}.trace.gz`))).toString())))); };
-  const home = plain ? read(versionRound(HOME)) : [], takes = plain ? paced(read(source), home) : read(source);
+  const home = plain ? read(versionRound(HOME)) : [], takes = plain ? paced(read(source), home) : steady(read(source));
   const learned = w.script === "modded" ? learn(takes[0].flat(), v) : undefined;
   const steps = (all: Line[][], of: ReturnType<typeof version>) => { const cut = marks(all, 0), alive = of.id("play", "toServer", "keep_alive").toString(16).padStart(2, "0");
     return reliable(all.map((l) => observeAny(frames(l, 0), of, { plain, learned })), cut, (t, other) => onClockOf({ all: all[t], marks: cut[t] }, { all: all[other], marks: cut[other] }, 0, alive)); };
