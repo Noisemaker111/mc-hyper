@@ -4,7 +4,8 @@ name: door-two
 # `score` plays every pack in one job: its total is the number to report, and it says what differs. (The scorer calls any run with names a
 # quick check of a part; with every mod pack named it counts the same features.) It is red when a pack cannot be scored, not when a feature differs.
 # `live` plays with mods' things no recording has, on the real pack, and is red when one differs from what its mod says.
-# `-f atm10=true` instead starts all of ATM10 and joins it (tools/atm10.ts), red until a player can.
+# `-f atm10=Create,Waystones` instead starts those jars of ATM10 with what they require and joins them (tools/atm10.ts); `-f atm10=all`, the whole
+# pack, takes 40 minutes and more: for the last word, not for looking.
 on:
   workflow_dispatch:
     inputs:
@@ -12,9 +13,8 @@ on:
         description: 'JSON list of fabric-few, fabric, neoforge, mods (every pack: the score), live fabric, live neoforge'
         default: ''
       atm10:
-        description: Start all of ATM10 and join it, instead of the score
-        type: boolean
-        default: false
+        description: Start and join these jars of ATM10 (starts of their names, with commas) or `all`, instead of the score
+        default: ''
       memory:
         description: With atm10, find which code holds the memory
         type: boolean
@@ -52,8 +52,10 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq heaptrack
       - name: Room for what does not fit in this machine's 16 GB, to see what comes after
         run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
-      - name: Start all of ATM10 and join it
-        run: bun tools/atm10.ts ${{ inputs.memory && '--memory' || '90' }}
+      - name: Start ATM10 and join it
+        env:
+          ASKED: ${{ inputs.memory && '--memory' || inputs.atm10 == 'all' && '90' || format('--mods {0}', inputs.atm10) }}
+        run: bun tools/atm10.ts $ASKED
       - if: always()
         uses: actions/upload-artifact@v4
         with:
