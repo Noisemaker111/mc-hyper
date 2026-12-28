@@ -53,6 +53,9 @@ public final class HyperLand {
         return l;
     }
 
+    /** How many chunks away its features may write, or -1 when that also goes by height (a chunk of an older, lower world). */
+    public static int reach(WorldGenRegion r) { return r.center.isUpgrading() ? -1 : r.generatingStep.blockStateWriteRadius(); }
+
     private Near at(int x, int z) {
         int i = x - west, j = z - north;
         if ((i | j) < 0 || i > 2 || j > 2) return null;

@@ -1,8 +1,9 @@
-// Four families under the features of new land, both "No Blood": what is left of each is reads of the game's own objects.
+// Five families under the features of new land, both "No Blood": what is left of each is reads of the game's own objects.
 // "worldgen-chunks.land-reads": the nine chunks a chunk's features can reach are found once, and blocks read straight from them (src/game/.../HyperLand).
 // "worldgen-chunks.ground-layers": "so many on every layer of ground" goes down each column once, not once a layer (src/game/.../HyperLayers).
 // "worldgen-chunks.face-spread": of the faces sculk veins and lichen could grow on, the places where nothing may grow are passed over first (src/game/.../HyperFaces).
 // "worldgen-chunks.placement-walk": the rules that say where a feature goes are gone through one inside the other, not as streams (src/game/.../HyperPlaced).
+// "worldgen-chunks.ore-vein": what holds for a whole layer, chunk or section of a vein is asked once, not of every block (src/game/.../HyperOre).
 package mchyper.patch;
 
 import java.util.*;
@@ -17,12 +18,13 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
         FLUID = "L" + W + "material/FluidState;", TYPE = "L" + W + "levelgen/Heightmap$Types;", STREAM = "Ljava/util/stream/Stream;", WHERE = "(L" + CONTEXT + ";L" + N + "util/RandomSource;L" + N + "core/BlockPos;)" + STREAM,
         B = W + "block/", SPREADER = B + "MultifaceSpreader", LEVEL = "L" + W + "BlockGetter;", POS = "L" + N + "core/BlockPos;", SIDE = "L" + N + "core/Direction;", TO = "L" + SPREADER + "$SpreadPos;",
         SPREAD = "(" + STATE + "L" + W + "LevelAccessor;" + POS + "Z)J", CUBE = "(L" + N + "world/phys/shapes/VoxelShape;)Z", SHAPES_OF = N + "world/phys/shapes/Shapes", BRIDGE = "mchyper/bridge/Lands",
-        P = W + "levelgen/placement/", PLACE = P + "PlacedFeature", RANDOM = "L" + N + "util/RandomSource;", WALK = "(L" + CONTEXT + ";" + RANDOM + POS + ")Z", OWN = "mchyper$own$placeWithContext";
+        P = W + "levelgen/placement/", PLACE = P + "PlacedFeature", RANDOM = "L" + N + "util/RandomSource;", WALK = "(L" + CONTEXT + ";" + RANDOM + POS + ")Z", OWN = "mchyper$own$placeWithContext",
+        ORE = W + "levelgen/feature/OreFeature", VEIN = "(L" + W + "WorldGenLevel;" + RANDOM + "L" + W + "levelgen/feature/configurations/OreConfiguration;DDDDDDIIIII)Z";
     /** "name descriptor hash": the same code in the game's jar and in NeoForge's. */
     private static final Map<String, String[]> SHAPES = new HashMap<String, String[]>(), FACES = new HashMap<String, String[]>(), PLACES = new HashMap<String, String[]>();
     static {
         SHAPES.put(REGION, new String[] { "getChunk (II)" + ACCESS + " 0bd429d9c2d195cb", "getChunk (IIL" + C + "status/ChunkStatus;Z)" + ACCESS + " 3352a61946b9fe7a", "getBlockState " + AT + STATE + " 30a5bb59b6f4efa0",
-            "getFluidState " + AT + FLUID + " 83d213a96398c45e", "getHeight (" + TYPE + "II)I ca6a32828078e317", "getMinBuildHeight ()I b6e821a22482cd10" });
+            "getFluidState " + AT + FLUID + " 83d213a96398c45e", "getHeight (" + TYPE + "II)I ca6a32828078e317", "getMinBuildHeight ()I b6e821a22482cd10", "ensureCanWrite " + AT + "Z 1bb0a622a375f344" });
         SHAPES.put(C + "ProtoChunk", new String[] { "getBlockState " + AT + STATE + " 8f8cf3daad880341", "getFluidState " + AT + FLUID + " 9efacb7f5b4be123" });
         SHAPES.put(C + "ChunkAccess", new String[] { "getSection (I)" + SECTION + " 115c023a8b66cce3", "getSections ()[" + SECTION + " 8cfd290b02bd4568", "getMinBuildHeight ()I 3bc16c24cf260b34",
             "getHeight ()I 2b93f93aa8cf614e", "getHeight (" + TYPE + "II)I afdf2750396ccff8" });
@@ -51,6 +53,9 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
         PLACES.put(P + "RepeatingPlacement", new String[] { "getPositions " + WHERE + " bda8bb171bed0524", "lambda$getPositions$0 (" + POS + "I)" + POS + " 4616e2a4358ccf3e" });
         Lands.PLACED.needed = PLACES.size();
         SHAPES.putAll(PLACES);
+        SHAPES.put(ORE, new String[] { "doPlace " + VEIN + " 5cb8788087d6f651" });
+        SHAPES.put(C + "BulkSectionAccess", new String[] { "getSection (" + POS + ")" + SECTION + " b127c18540d7c9e3", "lambda$getSection$0 (" + POS + "IJ)" + SECTION + " 7266754fc93c7903" });
+        Lands.ORES.needed = 2;
         SHAPES.put(B + "Block", new String[] { "isShapeFullBlock " + CUBE + " 3e96a81f26ee7bf7" });
     }
 
@@ -59,7 +64,7 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
     @Override public boolean wants(String name, byte[] bytes) { return SHAPES.containsKey(name); }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
-        Around.Part part = name.equals(RULE) || name.equals(CONTEXT) ? Lands.LAYERS : FACES.containsKey(name) ? Lands.FACES : PLACES.containsKey(name) ? Lands.PLACED : name.equals(B + "Block") ? null : Lands.READS;
+        Around.Part part = name.equals(RULE) || name.equals(CONTEXT) ? Lands.LAYERS : FACES.containsKey(name) ? Lands.FACES : PLACES.containsKey(name) ? Lands.PLACED : name.equals(ORE) || name.equals(C + "BulkSectionAccess") ? Lands.ORES : name.equals(B + "Block") ? null : Lands.READS;
         try {
             for (String one : SHAPES.get(name)) {
                 String[] p = one.split(" ");
@@ -67,7 +72,7 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
                 String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
                 if (!why.isEmpty()) throw new Exception(why);
             }
-            if (part != null && !name.equals(REGION) && !name.equals(RULE) && !name.equals(SPREADER) && !name.equals(PLACE)) { part.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
+            if (part != null && !name.equals(REGION) && !name.equals(RULE) && !name.equals(SPREADER) && !name.equals(PLACE) && !name.equals(ORE)) { part.proved(name); return new ZipSwap.Result(in, "shape proved unchanged"); }
             ClassNode c = Hooks.node(in);
             if (name.equals(RULE)) {
                 open(c, "count");
@@ -89,19 +94,11 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
                 Hooks.method(c, "isShapeFullBlock", CUBE).instructions.insert(l);
             } else if (name.equals(PLACE)) {
                 MethodNode m = Hooks.method(c, OWN, WALK);
-                if (m == null) m = Hooks.method(c, "placeWithContext", WALK);
-                InsnList l = new InsnList();
-                LabelNode go = new LabelNode();
-                AroundPatch.args(l, m);
-                l.add(new MethodInsnNode(INVOKESTATIC, P + "HyperPlaced", "place", "(L" + PLACE + ";" + WALK.substring(1).replace(")Z", ")I"), false));
-                l.add(new InsnNode(DUP));
-                l.add(new JumpInsnNode(IFLT, go));
-                l.add(new InsnNode(IRETURN));
-                l.add(go);
-                l.add(new FrameNode(F_SAME1, 0, null, 1, new Object[] { INTEGER }));
-                l.add(new InsnNode(POP));
-                m.instructions.insert(l);
+                yes(m == null ? Hooks.method(c, "placeWithContext", WALK) : m, P + "HyperPlaced", "(L" + PLACE + ";" + WALK.substring(1), true);
                 define(c, "HyperPlaced");
+            } else if (name.equals(ORE)) {
+                yes(Hooks.method(c, "doPlace", VEIN), W + "levelgen/feature/HyperOre", VEIN, false);
+                define(c, "HyperOre");
             } else if (name.equals(SPREADER)) {
                 open(c, "config");
                 InsnList l = new InsnList();
@@ -121,6 +118,7 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
                 define(c, "HyperFaces");
             } else {
                 open(c, "generatingStep");
+                open(c, "center");
                 c.fields.add(new FieldNode(ACC_PUBLIC | ACC_SYNTHETIC | ACC_TRANSIENT, "mchyper$land", "Ljava/lang/Object;", null, null));
                 String land = N + "server/level/HyperLand", self = "(L" + REGION + ";";
                 ahead(Hooks.method(c, "getChunk", "(II)" + ACCESS), land, "chunk", self + "II)" + ACCESS, null, C + "ChunkAccess");
@@ -131,7 +129,7 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
             if (part != null) part.proved(name);
             ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             c.accept(w);
-            return new ZipSwap.Result(w.toByteArray(), part == null ? "a whole cube and an empty shape are told apart at sight" : name.equals(PLACE) ? "rules are gone through one inside the other" : name.equals(SPREADER) ? "places where nothing may grow are passed over first" : name.equals(RULE) ? "each column is gone down once" : "the chunks in reach are found once; shadow-verified at run time");
+            return new ZipSwap.Result(w.toByteArray(), part == null ? "a whole cube and an empty shape are told apart at sight" : name.equals(PLACE) ? "rules are gone through one inside the other" : name.equals(ORE) ? "what holds for a whole section is asked once" : name.equals(SPREADER) ? "places where nothing may grow are passed over first" : name.equals(RULE) ? "each column is gone down once" : "the chunks in reach are found once; shadow-verified at run time");
         } catch (Exception e) {
             String why = name.substring(name.lastIndexOf('/') + 1) + ": " + e.getMessage();
             if (part != null) part.refuse(why);
@@ -160,8 +158,29 @@ public final class LandPatch extends FamilyPatch implements Opcodes {
         m.instructions.insert(l);
     }
 
+    /** For a yes or no: ours answers -1 when the game's own code is to run. */
+    private static void yes(MethodNode m, String owner, String desc, boolean self) {
+        InsnList l = new InsnList();
+        LabelNode go = new LabelNode();
+        AroundPatch.args(l, m);
+        if (!self) l.remove(l.getFirst());
+        l.add(new MethodInsnNode(INVOKESTATIC, owner, "place", desc.replace(")Z", ")I"), false));
+        l.add(new InsnNode(DUP));
+        l.add(new JumpInsnNode(IFLT, go));
+        l.add(new InsnNode(IRETURN));
+        l.add(go);
+        l.add(new FrameNode(F_SAME1, 0, null, 1, new Object[] { INTEGER }));
+        l.add(new InsnNode(POP));
+        m.instructions.insert(l);
+    }
+
     private static void define(ClassNode c, String name) {
         MethodNode init = Hooks.method(c, "<clinit>", "()V");
+        if (init == null) {
+            init = new MethodNode(ACC_STATIC, "<clinit>", "()V", null, null);
+            init.instructions.add(new InsnNode(RETURN));
+            c.methods.add(init);
+        }
         InsnList l = new InsnList();
         l.add(new MethodInsnNode(INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup", "()Ljava/lang/invoke/MethodHandles$Lookup;", false));
         l.add(new LdcInsnNode(name));
