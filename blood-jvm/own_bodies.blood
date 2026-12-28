@@ -133,24 +133,34 @@ priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
 
 /// Has a session that is finished being set up without a cache get the resolver's own, as Maven gives each of its. With
 /// none the resolver opens a new connection, handshake and all, for every file it fetches, and reads a parent's file
-/// again for every child.
-/// @derived org/eclipse/aether/DefaultRepositorySystemSession.setReadOnly, org/apache/maven/cli/MavenCli.repository
+/// again for every child. It also gets the resolver's other way to walk a library's dependencies (`bf`), unless it has
+/// chosen one: the same libraries in the same order, but what they depend on is fetched side by side, not one by one.
+/// @derived org/eclipse/aether/DefaultRepositorySystemSession.setReadOnly, org/eclipse/aether/internal/impl/collect/bf/BfDependencyCollector, org/apache/maven/cli/MavenCli.repository
 priv fn write_resolver_cache(mut class: LoadedClass) {
     let .Some(i) = class.method_map.lookup("setReadOnly()V") else { return }
     let old = class.methods.view_of()[i].bytecode.clone()
     // `aload_0; iconst_1; putfield readOnly; return`: a body that does more runs as it is.
     if old.len() != 6u64 || old[0u64] != 0x2au8 || old[1u64] != 0x04u8 || old[2u64] != 0xb5u8 || old[5u64] != 0xb1u8 { return }
-    if class.cp_at.len() + 4u64 > 65_535u64 { return }
+    if class.cp_at.len() + 8u64 > 65_535u64 { return }
     let cache = pool_member(mut class, RESOLVER_SESSION, "cache", "Lorg/eclipse/aether/RepositoryCache;")
     // `aload_0; getfield cache; ifnonnull <the old body>; aload_0; new; dup; invokespecial <init>; putfield cache`
     let code: Vec<u8> = [0x2au8]
     put_pooled(mut code, 0xb4u8, cache)
-    for b in [0xc7u8, 0u8, 14u8, 0x2au8] { code.push(b) }
+    for b in [0xc7u8, 0u8, 30u8, 0x2au8] { code.push(b) }
     class.add_cp(.ClassRef { name: RESOLVER_CACHE.clone() })
     put_pooled(mut code, 0xbbu8, (class.cp_at.len() - 1u64).to_u16())
     code.push(0x59u8)
     put_pooled(mut code, 0xb7u8, pool_member(mut class, RESOLVER_CACHE, "<init>", "()V"))
     put_pooled(mut code, 0xb5u8, cache)
+    // `aload_0; getfield configProperties; ldc_w; ldc_w; invokeinterface putIfAbsent; pop`
+    code.push(0x2au8)
+    put_pooled(mut code, 0xb4u8, pool_member(mut class, RESOLVER_SESSION, "configProperties", "Ljava/util/Map;"))
+    for word in ["aether.dependencyCollector.impl", "bf"] {
+        class.add_cp(.StringLit { text: word.clone() })
+        put_pooled(mut code, 0x13u8, (class.cp_at.len() - 1u64).to_u16())
+    }
+    put_interface_call(mut code, pool_member(mut class, "java/util/Map", "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"), 3u8)
+    code.push(0x57u8)
     for b in old.view_of() { code.push(b) }
     class.methods[i].bytecode = move code
     class.methods[i].max_stack = 3u16
