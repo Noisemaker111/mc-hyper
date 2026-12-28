@@ -304,7 +304,7 @@ pub fn falling_place(x: f64, y: f64, z: f64) -> mc_world.BlockPos { mc_world.Blo
 /// How high the fluid in a block stands, up to 1; 0 with none.
 ///
 /// @derived net/minecraft/world/level/material/FlowingFluid.getHeight
-priv fn fluid_top(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> f64 {
+fn fluid_top(host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> f64 {
     let f = fluid_of(state)
     if f.kind == 0u8 { return 0.0 }
     let over: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }) catch { _ => mc_world.AIR_STATE }
@@ -415,4 +415,29 @@ pub fn thrown_from(yaw: f32, pitch: f32, mut dice: JavaRandom) -> (f64, f64, f64
     (0.0 - std.f64.sin(turn) * std.f64.cos(tilt) * 0.3 + std.f64.cos(way) * off,
         0.1 - std.f64.sin(tilt) * 0.3 + (next_double(mut dice) - next_double(mut dice)) * 0.1,
         std.f64.cos(turn) * std.f64.cos(tilt) * 0.3 + std.f64.sin(way) * off)
+}
+
+pub const FLUID_WATER_KIND: u8 = 1u8
+pub const FLUID_LAVA_KIND: u8 = 2u8
+
+/// How far up the body of the mob in slot `mi` the fluid of one kind stands; 0 with none.
+///
+/// @derived net/minecraft/world/entity/Entity.updateFluidHeightAndDoFluidPushing
+pub fn mob_fluid_height(host: WorldHost, mi: u64, kind: u8) -> f64 {
+    let mv = host.mobs.mobs.view_of()
+    let half: f64 = mob_width(mv.kind[mi]) / 2.0 - 0.001
+    let low: f64 = mv.y[mi] + 0.001
+    let most: f64 = 0.0
+    for y in floor_f64_i32(low)..=floor_f64_i32(mv.y[mi] + mob_height(mv.kind[mi]) - 0.001) {
+        for x in floor_f64_i32(mv.x[mi] - half)..=floor_f64_i32(mv.x[mi] + half) {
+            for z in floor_f64_i32(mv.z[mi] - half)..=floor_f64_i32(mv.z[mi] + half) {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state: u32 = host.get_block_in_dim(DIM_OVERWORLD, pos) catch { _ => continue }
+                if fluid_of(state).kind != kind { continue }
+                let top: f64 = y.to_f64() + fluid_top(host, DIM_OVERWORLD, pos, state)
+                if top >= low { most = std.num.max(most, top - low) }
+            }
+        }
+    }
+    most
 }

@@ -179,6 +179,7 @@ pub fn start_consume(mut conn: ConnState) -> bool {
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
     let item: i32 = conn.hotbar[at].item_id
     let name: str = item_name_1211(item)
+    if cooling(conn, item) { return false }
     let food: bool = food_nutrition(item) is .Some(_) && (conn.food < 20 || can_always_eat(item))
     if name != "potion" && name != "milk_bucket" && name != "ominous_bottle" && !food { return false }
     conn.draw_ticks = 0
@@ -216,7 +217,7 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) 
     let held: ItemStack = slots[si].conn.hotbar[at]
     let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
     let food: bool = !held.is_empty() && (food_nutrition(held.item_id) is .Some(_))
-    if name != "potion" && name != "milk_bucket" && name != "ominous_bottle" && !food { return }
+    if !is_potion_bottle(held.item_id) && name != "milk_bucket" && name != "ominous_bottle" && !food { return }
     slots[si].conn.draw_ticks = -1
     let done = encode_entity_event(slots[si].conn.entity_id, ENTITY_EVENT_USED_ITEM)
     send_packet(mut slots[si].conn, S2C_ENTITY_EVENT, done.view_of())
@@ -225,7 +226,12 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) 
         return
     }
     if food {
-        if handle_player_eat_food(mut slots, si, host.books, mut host.dice) && name == "honey_bottle" {
+        if !handle_player_eat_food(mut slots, si, host.books, mut host.dice) { return }
+        if name == "chorus_fruit" { eat_chorus(mut slots, si, host, held.item_id) }
+        if name == "suspicious_stew" && held.data.stew > 0 {
+            carry_effect(mut slots, si, ActiveEffect { id: held.data.stew - 1, amplifier: 0, ticks: held.data.stew_ticks })
+        }
+        if name == "honey_bottle" {
             // Honey cures poison even if the drinker is in creative.
             remove_effect(mut slots[si].conn, EFFECT_POISON)
             if slots[si].conn.game_mode != 1 {

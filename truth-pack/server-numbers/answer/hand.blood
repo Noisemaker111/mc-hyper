@@ -20,6 +20,15 @@ priv fn asked_wearing(conn: ConnState, mut books: BookStore) -> Map<str, str> {
     for name in ["Health", "AbsorptionAmount", "foodLevel", "foodSaturationLevel", "FallDistance"] {
         if saved.get_view(name) is .Some(t) { asked_flat_one(name.clone(), t, mut out) }
     }
+    if saved.get_view("active_effects") is .Some(.List { list }) {
+        for t in list.items.view_of() {
+            let .Compound { compound: c } = t else { continue }
+            if c.get_view("hidden_effect") is .Some(hidden) {
+                let name = plain_name(pd_str(c, "id"))
+                asked_flat_one("effect.$name.hidden_effect", hidden, mut out)
+            }
+        }
+    }
     let changes: Vec<AttributeChange> = []
     for e in conn.effects.view_of() {
         let name: str = any_effect_name(e.id, books.pack.effects.view_of()).replace("minecraft:", "")
@@ -60,6 +69,15 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
     let finish: bool = asks == "item-finishUsingItem" || asked_word(words, "eaten") == "1"
     let name: str = item_name_1211(id)
     let st = ItemStack { item_id: id, count: std.num.min(3, item_max_stack(id)) }
+    // AskItems.rest supplies these components before finishing the stack.
+    if asks == "item-finishUsingItem" {
+        if is_potion_bottle(id) { st.data.potion = potion_by_name("minecraft:swiftness") }
+        if name == "suspicious_stew" {
+            let .Some(blind) = effect_by_name("minecraft:blindness") else { return false }
+            st.data.stew = blind + 1
+            st.data.stew_ticks = 160
+        }
+    }
     if asked_word(words, "riptide") == "1" { st = asked_item("$name+riptide:1") }
     if asked_word(words, "charged") == "1" { st.data.loaded = 1 }
     slots[1].conn.x = ASKED_X.to_f64() + 0.5
@@ -87,17 +105,20 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
         let amplifier: i32 = (std.num.parse_i64(pair[1]) catch { _ => 0i64 }).to_i32()
         carry_effect(mut slots, 1u64, ActiveEffect { id: power, amplifier, ticks: 200 })
     }
+    let (ox, oy, oz) = (slots[1].conn.x, slots[1].conn.y, slots[1].conn.z)
     let before = asked_wearing(slots[1].conn, mut host.books)
     let back: ItemStack = st
     let accepted: bool = false
     let action: str = ""
     if finish {
-        if food_nutrition(id).is_none() && name != "milk_bucket" { return false }
+        if food_nutrition(id).is_none() && name != "milk_bucket" && !is_potion_bottle(id) { return false }
         finish_drink(mut slots, 1u64, mut host)
         back = slots[1].conn.hotbar[0]
         // Here the caller has yet to put the returned vessel in the emptied hand.
         if back.item_id != id { slots[1].conn.hotbar[0] = ItemStack.empty() }
-    } else if use_spawn_egg(mut slots[1].conn, mut host) is .Some(result) {
+    } else if is_boat(name) || name.ends_with("_spawn_egg") {
+        let tried = if is_boat(name) { use_boat(mut slots, 1u64, mut host) } else { use_spawn_egg(mut slots[1].conn, mut host) }
+        let .Some(result) = tried else { return false }
         action = result.clone()
         back = slots[1].conn.hotbar[0]
         let came: Vec<str> = []
@@ -126,6 +147,21 @@ fn asked_hand(mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i
     let now = asked_wearing(slots[1].conn, mut host.books)
     asked_difference(before, now, mut seen)
     let heard: str = asked_heard(slots[0].conn.tx.view_of())
+    for (key, old, new) in [("x", ox, slots[1].conn.x), ("y", oy, slots[1].conn.y), ("z", oz, slots[1].conn.z)] {
+        if new != old { seen.insert(key.clone(), asked_number(new - old)) }
+    }
+    let sent = slots[1].conn.tx.view_of()
+    let at = 0u64
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { break }
+        at = from + len.to_i64().to_u64()
+        let .Ok((packet, body)) = try read_varint(sent, from) else { break }
+        if packet != S2C_COOLDOWN { continue }
+        let .Ok((item, start)) = try read_varint(sent, body) else { break }
+        let .Ok((ticks, _)) = try read_varint(sent, start) else { break }
+        if !heard.is_empty() { heard.push("+") }
+        heard.push("waits:${item_name_1211(item)},$ticks")
+    }
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     asked_clear(mut host, mut slots)
     true

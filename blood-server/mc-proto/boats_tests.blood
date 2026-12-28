@@ -1,0 +1,32 @@
+namespace mc_proto
+
+test "a chest raft launched on water keeps its wood and blocks a second launch" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.x = 8.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 8.5
+        slots[0].conn.pitch = 30.0f32
+        slots[0].conn.yaw = 0.0f32
+        slots[0].conn.held_slot = 0i16
+        let raft = stack_named("bamboo_chest_raft", 1)
+        slots[0].conn.hotbar[0] = raft
+        let _ = try host.set_block(mc_world.BlockPos { x: 8, y: 199, z: 11 }, block_named("water"))
+        let before = host.mobs.len()
+        assert use_boat(mut slots, 0u64, mut host) == .Some(CLICK_CONSUME)
+        assert host.mobs.len() == before + 1u64
+        assert slots[0].conn.hotbar[0].is_empty()
+        let mv = host.mobs.mobs.view_of()
+        assert mv.z[before] > 11.0 && mv.z[before] < 11.5
+        assert mv.y[before] > 199.8 && mv.y[before] < 200.0
+        assert thing_as_item(mc_tick.mob_kind_name(mv.kind[before]), mob_tags(host, before)) == raft
+        slots[0].conn.hotbar[0] = raft
+        assert use_boat(mut slots, 0u64, mut host) == .Some(CLICK_FAIL)
+        assert slots[0].conn.hotbar[0] == raft
+        host.release()
+    }
+}

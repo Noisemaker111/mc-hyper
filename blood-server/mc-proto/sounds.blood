@@ -60,8 +60,8 @@ priv fn send_near(mut slots: Vec<SessionSlot>, dim: u8, x: f64, z: f64, reach: f
 ///
 /// @derived net/minecraft/server/level/ServerLevel.playSeededSound
 pub fn play_sound(mut slots: Vec<SessionSlot>, dim: u8, sound: i32, source: i32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
-    let loud: f64 = if volume > 1.0f32 { volume.to_f64() } else { 1.0 }
-    send_near(mut slots, dim, x, z, 16.0 * loud, S2C_SOUND, encode_sound(sound, source, x, y, z, volume, pitch, sound_seed(slots, x)).view_of())
+    let nobody = slots.len()
+    play_sound_except(mut slots, nobody, dim, sound, source, x, y, z, volume, pitch)
 }
 
 /// A sound at a point heard by every nearby player except `except_idx` (`Level.playSound(Player except, ...)`).
@@ -74,8 +74,9 @@ pub fn play_sound_except(mut slots: Vec<SessionSlot>, except_idx: u64, dim: u8, 
     for i in 0u64..slots.len() {
         if i == except_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim { continue }
         let dx: f64 = slots[i].conn.x - x
+        let dy = slots[i].conn.y - y
         let dz: f64 = slots[i].conn.z - z
-        if dx * dx + dz * dz <= reach * reach { send_packet(mut slots[i].conn, S2C_SOUND, pkt.view_of()) }
+        if dx * dx + dy * dy + dz * dz < reach * reach { send_packet(mut slots[i].conn, S2C_SOUND, pkt.view_of()) }
     }
 }
 

@@ -44,7 +44,7 @@ pub fn raise_shield(mut conn: ConnState, offhand: bool) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     let used: ItemStack = if offhand { conn.offhand } else if at < conn.hotbar.len() { conn.hotbar[at] } else { ItemStack.empty() }
     if !is_shield(used) { return false }
-    if conn.shield_cooldown > 0 { return true }
+    if cooling(conn, used.item_id) { return true }
     conn.blocking = true
     conn.using_offhand = offhand
     conn.draw_ticks = 0
@@ -134,13 +134,8 @@ priv const S2C_COOLDOWN: i32 = 0x17
 ///
 /// @derived net/minecraft/world/entity/player/Player.disableShield
 pub fn disable_shield(mut slots: Vec<SessionSlot>, ti: u64) {
-    slots[ti].conn.shield_cooldown = SHIELD_DISABLE_TICKS
     stop_using(mut slots[ti].conn)
-    let out = std.bytes.Bytes.with_capacity(8u64)
-    write_varint(mut out, parse_item_name_1211("shield") ?? 0)
-    write_varint(mut out, SHIELD_DISABLE_TICKS)
-    let pkt = std.bytes.Bytes.into_vec(move out)
-    send_packet(mut slots[ti].conn, S2C_COOLDOWN, pkt.view_of())
+    if parse_item_name_1211("shield") is .Some(id) { delay_item(mut slots[ti].conn, id, SHIELD_DISABLE_TICKS) }
     let down = encode_entity_event(slots[ti].conn.entity_id, 30u8)
     broadcast_to_all_play(mut slots, S2C_ENTITY_EVENT, down.view_of())
 }
