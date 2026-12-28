@@ -1,0 +1,41 @@
+namespace mc_rules
+
+priv fn path_number(text: str) -> f64 { std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 } }
+
+test "a walker finds the ways vanilla's own navigation finds" {
+    let wrong: u64 = 0u64
+    let first: str = ""
+    let n: u64 = 0u64
+    for row in path_cases().split("|") {
+        let parts = row.split(";")
+        let body = parts[1u64].split(",")
+        let world = WorldHost.new(0u8)
+        for cell in parts[6u64].split(" ") {
+            let c = cell.split(",")
+            let pos = BlockPos { x: path_number(c[0u64]).to_i64().to_i32(), y: 100 + path_number(c[1u64]).to_i64().to_i32(), z: path_number(c[2u64]).to_i64().to_i32() }
+            let state: u32 = path_number(c[3u64]).to_i64().to_u64().to_u32()
+            if state == AIR_STATE { let _ = world.cells.remove(pos) } else { let _ = world.cells.insert(pos, state) }
+        }
+        let costs: [f32; 26] = path_costs()
+        let told = parts[2u64].split(",")
+        for i in 0u64..PATH_TYPES { costs[i] = path_number(told[i]).to_f32() }
+        let who = Walker {
+            x: 0.5, y: 100.0, z: 0.5, width: path_number(body[0u64]).to_f32(), height: path_number(body[1u64]).to_f32(),
+            step_up: path_number(body[2u64]).to_f32(), max_fall: path_number(body[3u64]).to_i64().to_i32(), costs,
+            floats: body[5u64] == "1", opens_doors: body[6u64] == "1", passes_doors: body[7u64] == "1",
+        }
+        let aim = parts[3u64].split(",")
+        let target = BlockPos { x: path_number(aim[0u64]).to_i64().to_i32(), y: 100, z: path_number(aim[2u64]).to_i64().to_i32() }
+        let found = find_path(world, 0u8, who, target, path_number(aim[3u64]).to_i64().to_i32(), path_number(body[4u64]).to_f32())
+        let way: Vec<str> = []
+        for p in found.nodes.view_of() { way.push("${p.x},${p.y - 100},${p.z}") }
+        let said: str = std.text.join(way, " ")
+        if said != parts[5u64] || found.reached != (parts[4u64] == "1") {
+            if wrong == 0u64 { first = "case $n ${parts[0u64]} to ${parts[3u64]}: ours [$said] ${found.reached}, vanilla [${parts[5u64]}] ${parts[4u64]}" }
+            wrong += 1u64
+        }
+        n += 1u64
+    }
+    assert first == ""
+    assert wrong == 0u64
+}
