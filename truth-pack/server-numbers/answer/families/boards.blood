@@ -102,7 +102,7 @@ priv fn board_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, thing: str, 
         "forAllObjectives" => host.scores.follow("somebody", "dummy", true, 2, mut out),
         "savePlayerScores" => {
             let rows: Vec<str> = []
-            for s in host.scores.scores.view_of() { rows.push("{Locked=${if s.locked { 1 } else { 0 }},Name=${s.holder},Objective=${s.objective},Score=${s.value}}") }
+            for s in host.scores.scores.view_of() { rows.push("{Locked=${if s.locked { 1i32 } else { 0i32 }},Name=${s.holder},Objective=${s.objective},Score=${s.value}}") }
             rows.sort()
             return .Some(std.text.join(rows, "+"))
         },
@@ -129,6 +129,12 @@ priv fn board_counts(mut host: WorldHost, mut slots: Vec<SessionSlot>, criterion
     let line: str = "team modify them color $team"
     let _ = team_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
     if act.contains("team") { host.scores.join_team(mob_uuid(host, eid), at, mut told) }
+    slots[0u64].conn.tx.clear()
+    // Only a tick of the player's own looks at how they are.
+    if act != "tick" && act != "hurt" && act != "level" {
+        score_condition(mut slots[0u64].conn)
+        slots[0u64].conn.tallies.due.clear()
+    }
     match act {
         "tick" => {},
         "hurt" => {
@@ -137,7 +143,10 @@ priv fn board_counts(mut host: WorldHost, mut slots: Vec<SessionSlot>, criterion
             slots[0u64].conn.air = 58
             slots[0u64].conn.armor[2u64] = asked_item("diamond_chestplate")
         },
-        "die" | "killed-by-team" => count_death(mut slots, 0u64, 0),
+        "die" | "killed-by-team" => {
+            tell_death(mut slots, 0u64, DAMAGE_TYPE_GENERIC, 0, "")
+            count_death(mut slots, 0u64, 0)
+        },
         "level" => award_player_xp(mut slots[0u64].conn, 100),
         "kill" | "team-kill" => {
             let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
@@ -162,6 +171,25 @@ fn Asking.route_boards(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     host.scores = ScoreBoard {}
     let ready: Vec<ScorePacket> = []
     if thing.starts_with("team-rule/") {
+        if thing.starts_with("team-rule/visibility~") {
+            let _ = host.scores.add_team("reds", mut ready)
+            for (rule, how) in [("nametagVisibility", thing[21u64..thing.len()].clone()), ("deathMessageVisibility", thing[21u64..thing.len()].clone()), ("seeFriendlyInvisibles", asked_word(words, "sees-friends"))] {
+                let line: str = "team modify reds $rule $how"
+                let _ = team_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+            }
+            host.scores.join_team("hero", 0u64, mut ready)
+            host.scores.tell_sides(mut slots)
+            slots[0u64].conn.tx.clear()
+            tell_death(mut slots, 0u64, DAMAGE_TYPE_GENERIC, 0, "")
+            let sent: Vec<u8> = slots[0u64].conn.tx.view_of().to_vec()
+            let unused: Map<str, str> = Map.new()
+            let heard: str = asked_messages(sent.view_of(), mut unused)
+            out.push_str("answer=options:${host.scores.teams[0u64].options()}")
+            if !heard.is_empty() { out.push_str(" heard=$heard") }
+            host.scores = ScoreBoard {}
+            asked_clear(mut host, mut slots)
+            return true
+        }
         if !thing.starts_with("team-rule/collision~") {
             out.push_byte(63u8)
             return true
@@ -191,6 +219,10 @@ fn Asking.route_boards(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
         asked_board(host.scores, mut after)
         let seen: Map<str, str> = Map.new()
         for key in after.keys_view() { if key.starts_with("world.score.") && before.lookup(key) != after.lookup(key) { seen.insert(key.clone(), after.lookup(key) ?? "") } }
+        let sent: Vec<u8> = slots[0u64].conn.tx.view_of().to_vec()
+        let unused: Map<str, str> = Map.new()
+        let heard: str = asked_messages(sent.view_of(), mut unused)
+        if !heard.is_empty() { seen.insert("heard", heard.clone()) }
         if known { asked_say(seen, mut out) } else { out.push_byte(63u8) }
         host.scores = ScoreBoard {}
         asked_clear(mut host, mut slots)
@@ -222,6 +254,11 @@ fn Asking.route_boards(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
     for key in before.keys_view() { if !after.contains(key) { seen.insert(key.clone(), "gone") } }
     let sent: Vec<u8> = slots[0u64].conn.tx.view_of().to_vec()
     let _ = asked_messages(sent.view_of(), mut seen)
+    if seen.lookup("sent.set_score") is .Some(scores) {
+        let each = scores.split("+")
+        each.sort()
+        seen.insert("sent.set_score", std.text.join(each, "+"))
+    }
     if answer is .Some(said) {
         if said != "nothing" { seen.insert("answer", said.clone()) }
         asked_say(seen, mut out)
