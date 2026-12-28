@@ -1,0 +1,30 @@
+namespace mc_proto
+
+test "command storage keeps neighbouring keys over reload and rejects unsafe namespaces" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let dir = "/tmp/mc-hyper-store-${std.sys.Process.pid()}"
+        assert !std.sys.Fs.exists(dir)?
+        let store = CommandStorage {}
+        assert store.read(dir, "../other:box").is_none()
+        let .Some(boxed) = store.read(dir, "demo:box") else { assert false; return }
+        let .Some(items) = read_snbt("{inside:{n:2,word:'kept'}}") else { assert false; return }
+        let .Some(edit) = read_snbt("{inside:{n:5}}") else { assert false; return }
+        assert merge_tags(mut boxed, items)
+        assert merge_tags(mut boxed, edit)
+        assert !merge_tags(mut boxed, edit)
+        assert store.put("demo:box", move boxed)
+        assert store.put("demo:other/key", items.clone())
+        assert store.save(dir)
+        let read = CommandStorage {}
+        let .Some(back) = read.read(dir, "demo:box") else { assert false; return }
+        let inside = compound_at(back, "inside")
+        assert pd_int(inside, "n") == .Some(5i64)
+        assert pd_str(inside, "word") == "kept"
+        assert read.put("demo:box", anvil.NbtCompound.new())
+        assert read.save(dir)
+        let again = CommandStorage {}
+        assert again.read(dir, "demo:box") == .Some(anvil.NbtCompound.new())
+        assert again.read(dir, "demo:other/key") == .Some(items)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
