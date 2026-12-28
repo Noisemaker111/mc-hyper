@@ -1,0 +1,217 @@
+/// The item questions: what a destroyed item leaves, and what a put-down block takes from its item.
+namespace mc_proto
+
+/// One thing in a saved list: its id and how many.
+priv fn saved_one(id: str, count: i32) -> anvil.NbtCompound {
+    let one = anvil.NbtCompound.new()
+    one.push("id", anvil.NbtTag.String { v: "minecraft:$id" })
+    one.push("count", anvil.NbtTag.Int { v: count })
+    one
+}
+
+priv fn saved_list(move all: Vec<anvil.NbtTag>) -> anvil.NbtTag { anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move all) } }
+
+/// A diamond and log in a box or a bundle, as `AskItems` fills them.
+priv fn asked_filled(mut books: BookStore, st: ItemStack, bundle: bool) -> ItemStack {
+    let comps = anvil.NbtCompound.new()
+    let all: Vec<anvil.NbtTag> = []
+    for (slot, id, count) in [(0i32, "diamond", 3i32), (1i32, "oak_log", if bundle { 32i32 } else { 64i32 })] {
+        if bundle { all.push(anvil.NbtTag.Compound { compound: saved_one(id, count) }) } else {
+            let place = anvil.NbtCompound.new()
+            place.push("slot", anvil.NbtTag.Int { v: slot })
+            place.push("item", anvil.NbtTag.Compound { compound: saved_one(id, count) })
+            all.push(anvil.NbtTag.Compound { compound: move place })
+        }
+    }
+    comps.push(if bundle { "minecraft:bundle_contents" } else { "minecraft:container" }, saved_list(move all))
+    let out: ItemStack = st
+    out.data.extra = stored_beside(mut books, comps)
+    out
+}
+
+priv fn asked_tile(mut host: WorldHost, pos: mc_world.BlockPos) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    if tile_data(DIM_OVERWORLD, pos, mut host) is .Some(tags) { asked_flat("", tags, mut out) }
+    for k in ["id", "x", "y", "z"] { let _ = out.remove(k) }
+    out
+}
+
+/// An item's facts, each from where the server keeps it.
+priv fn asked_facts(id: i32, mut seen: Map<str, str>) {
+    let name: str = item_name_1211(id)
+    if id == ITEM_AIR {
+        seen.insert("used-as", "none")
+        seen.insert("used-for", "0")
+        return
+    }
+    for word in ITEM_DEFAULTS_1211[id.to_i64().to_u64()].split(" ") {
+        let at: u64 = word.find("=") catch { NotFound => continue }
+        seen.insert(word[0u64..at].clone(), word[at + 1u64..word.len()].clone())
+    }
+    if !seen.contains("rarity") { seen.insert("rarity", "common") }
+    seen.insert("max_stack_size", "${item_max_stack(id)}")
+    seen.insert("repair_cost", "0")
+    if max_damage(id) > 0 {
+        seen.insert("damage", "0")
+        seen.insert("max_damage", "${max_damage(id)}")
+        let mends: Vec<str> = []
+        for other in 0i32..ITEM_DEFAULTS_1211.len().to_i64().to_i32() { if repairs_with(id, other) { mends.push(item_name_1211(other)) } }
+        if !mends.is_empty() { seen.insert("mended-with", std.text.join(mends, ",")) }
+    }
+    let n: u64 = 0u64
+    let names = ATTRIBUTE_NAMES.split(" ")
+    // Armour's own numbers come from what it is, not from what it starts with.
+    for slot in ["mainhand"] {
+        let changes: Vec<AttributeChange> = []
+        item_changes(mut changes, id, slot.clone())
+        for c in changes.view_of() {
+            let at: str = "attribute_modifiers.modifiers.$n"
+            seen.insert("$at.amount", asked_number(c.amount))
+            seen.insert("$at.id", c.id.replace("minecraft:", ""))
+            seen.insert("$at.operation", match c.operation { 0u8 => "add_value", 1u8 => "add_multiplied_base", _ => "add_multiplied_total" })
+            seen.insert("$at.slot", slot.clone())
+            seen.insert("$at.type", names[c.attribute.to_i64().to_u64()].clone())
+            n += 1u64
+        }
+    }
+    if fuel_ticks(id) > 0i16 { seen.insert("burns", "${fuel_ticks(id)}") }
+    if compost_odds(ItemStack { item_id: id, count: 1 }) is .Some(odds) { seen.insert("composts", asked_number(odds.to_f64())) }
+    if crafting_remainder(id) > 0 { seen.insert("leaves", item_name_1211(crafting_remainder(id))) }
+    seen.insert("used-as", use_animation(id))
+    seen.insert("used-for", "${use_ticks(id)}")
+    if enchant_value(id) > 0 { seen.insert("enchants-by", "${enchant_value(id)}") }
+    if name.ends_with("shulker_box") { seen.insert("no-box", "1") }
+    if !equipment_slot_name(id).is_empty() {
+        seen.insert("worn-on", equipment_slot_name(id))
+        seen.insert("worn-sound", equip_sound_name(id))
+    }
+}
+
+priv fn asked_enchants(id: i32, table: bool) -> str {
+    let names: Vec<str> = []
+    for e in 0i32..ENCHANT_COUNT { if if table { enchant_offered(e, id) } else { enchant_supports(e, id) } { names.push(enchantment_id_to_name(e).replace("minecraft:", "")) } }
+    names.sort()
+    std.text.join(names, ",")
+}
+
+/// The speed it breaks each block at, `+` where the block then drops something it would not by hand.
+priv fn asked_breaks(id: i32) -> str {
+    let by: Map<str, str> = Map.new<str, str>()
+    let last: str = ""
+    for state in 0u32..worldgen.VANILLA_1211_STATE_COUNT.to_u32() {
+        let name: str = mc_world.state_name(state)
+        if name == last { continue }
+        last = name.clone()
+        let at: u32 = mc_world.block_default_state(name) ?? state
+        let (speed, _) = vanilla_digs(at, id)
+        let key: str = "${asked_number(speed.to_f64())}${if correct_tool_for(at, id) { "+" } else { "" }}"
+        if key == "1" { continue }
+        let short: str = name.replace("minecraft:", "")
+        by.insert(key.clone(), if by.lookup(key) is .Some(had) { "$had,$short" } else { short })
+    }
+    let keys: Vec<str> = []
+    for k in by.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let said: Vec<str> = []
+    for k in keys.view_of() { said.push("$k=${by.lookup(k) ?? ""}") }
+    std.text.join(said, " ")
+}
+
+fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) {
+    let cut: u64 = thing.find("/") catch { NotFound => return }
+    let asks: str = thing[0u64..cut].clone()
+    let name: str = thing[cut + 1u64..thing.len()].clone()
+    let seed: i64 = 0i64
+    let holds: bool = false
+    let told: str = ""
+    let plain: bool = true
+    let what: str = ""
+    let mode: i32 = 0
+    while a.more() {
+        let word: str = a.word()
+        if !word.is_empty() { plain = false }
+        if word == "mode=creative" { mode = 1 }
+        if word.starts_with("asked=") { what = word[6u64..word.len()].clone() }
+        if word.starts_with("seed=") { seed = std.num.parse_i64(word[5u64..word.len()]) catch { _ => 0i64 } }
+        if word.starts_with("holds=") { holds = true }
+        if word.starts_with("told=") { told = word[5u64..word.len()].clone() }
+    }
+    let .Some(id) = item_id_1211(name) else { out.push_byte(63u8); return }
+    asked_scene(mut host, mut slots, seed)
+    host.drops = ItemDropPool.new()
+    let st = ItemStack { item_id: id, count: 1 }
+    let seen: Map<str, str> = Map.new<str, str>()
+    if asks == "item" {
+        if plain { asked_facts(id, mut seen) } else if what == "enchantments" {
+            out.push_str("takes=${asked_enchants(id, false)} at-table=${asked_enchants(id, true)}")
+            return
+        } else if what == "breaks" {
+            out.push_str(asked_breaks(id))
+            return
+        } else { out.push_byte(63u8); return }
+    } else if asks == "item-canAttackBlock" {
+        seen.insert("answer", yes_no(may_attack_block(id, mode)))
+    } else if asks == "item-hurtEnemy" {
+        // It says it struck where a blow wears it.
+        seen.insert("answer", yes_no(attack_wear(st) > 0))
+    } else if asks == "item-postHurtEnemy" {
+        slots[1].conn.game_mode = 0
+        slots[1].conn.held_slot = 0i16
+        slots[1].conn.hotbar[0u64] = st
+        wear_held(mut slots[1].conn, attack_wear(st), seed.to_u64().to_u32().to_i32(), host.books)
+        if slots[1].conn.hotbar[0u64].data.damage != 0 { seen.insert("Inventory.0.components.damage", "${slots[1].conn.hotbar[0u64].data.damage}") }
+    } else if asks == "item-onDestroyed" {
+        let bundle: bool = name == "bundle"
+        if holds { st = asked_filled(mut host.books, st, bundle) }
+        let x: f64 = ASKED_X.to_f64() + 0.5
+        let drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, ASKED_Y.to_f64(), x)
+        drop.data = st.data
+        host.drops = ItemDropPool.new()
+        host.dice = JavaRandom.from_long(seed)
+        let left: ItemStack = item_destroyed(mut slots, mut host, drop)
+        let came: Vec<str> = []
+        for i in 0u64..host.drops.items.len() {
+            let d = host.drops.items[i]
+            came.push("${asked_stack(ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books.extras)}@${asked_number(d.x - x)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - x)}~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
+        }
+        came.sort()
+        if !came.is_empty() { seen.insert("came", std.text.join(came, "+")) }
+        if left.data != st.data {
+            seen.insert("other.told.8", asked_stack(left, host.books.extras))
+            // What it held is no longer in the entity.
+            let held: u64 = if bundle { bundled(mut host.books, st).len() } else { contents_of(mut host.books, st).len() }
+            let still: u64 = if bundle { bundled(mut host.books, left).len() } else { contents_of(mut host.books, left).len() }
+            for i in still..held {
+                if bundle { for k in ["count", "id"] { seen.insert("other.Item.components.bundle_contents.$i.$k", "gone") } }
+                else { for k in ["item.count", "item.id", "slot"] { seen.insert("other.Item.components.container.$i.$k", "gone") } }
+            }
+        }
+    } else {
+        let .Some(state) = item_block_state(id) else { out.push_byte(63u8); return }
+        let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y + 1, z: ASKED_Z }
+        let _ = try host.set_block(pos, state)
+        if told != "none" {
+            let data = anvil.NbtCompound.new()
+            let kind: str = if host.books.pack.blocks.block_entity_type(state) is .Some(t) { mc_world.block_entity_name(t).replace("minecraft:", "") } else { "chest" }
+            data.push("id", anvil.NbtTag.String { v: "minecraft:$kind" })
+            data.push("Lock", anvil.NbtTag.String { v: "key" })
+            data.push("CustomName", anvil.NbtTag.String { v: "\"Bob\"" })
+            let comps = anvil.NbtCompound.new()
+            comps.push("minecraft:block_entity_data", anvil.NbtTag.Compound { compound: move data })
+            st.data.extra = stored_beside(mut host.books, comps)
+        }
+        let before = asked_tile(mut host, pos)
+        for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+        seen.insert("answer", yes_no(give_block_data(mut slots, 1u64, mut host, DIM_OVERWORLD, pos, st, false)))
+        let now = asked_tile(mut host, pos)
+        for k in now.keys_view() { if before.lookup(k) != now.lookup(k) { seen.insert("at:0,1,0.$k", now.lookup(k) ?? "") } }
+        if slots[1].conn.tx.len() > 0u64 { seen.insert("heard", "opens:sign") }
+        if !mc_world.is_air_state(get_block_or_air(host, pos)) { seen.insert("blocks", "0,1,0,${get_block_or_air(host, pos)}") }
+        host.block_entities.empty_at(pos)
+        let _ = host.block_entities.remove_at(pos)
+        keep_pack_tile(mut host, pos, .None)
+        let _ = try host.set_block(pos, mc_world.AIR_STATE)
+    }
+    asked_say(seen, mut out)
+    host.drops = ItemDropPool.new()
+}
