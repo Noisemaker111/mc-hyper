@@ -69,7 +69,7 @@ The player is our own packet player, not Mojang's client, and stock Minecraft do
 
 ## Why a feature is missed
 
-A run on GitHub keeps what the server sent for each pack. `gh run download <run> -n sent-neoforge -D <folder>`, then `bun door-two/causes.ts neoforge <folder> [step]` lines it up with the recording and names a cause for each thing the scorer holds against us: three that lie in the replay driver (`deaf`, `window`, `refused`), or `ours`. It goes by moments, so a row can be put under the wrong one: read the step before believing it.
+A run on GitHub keeps what the server sent for each pack. `gh run download <run> -n sent-mods -D <folder>` (`sent-neoforge` for a run of that pack alone), then `bun door-two/causes.ts neoforge <folder>/neoforge [step]` lines it up with the recording and names a cause for each thing the scorer holds against us: three that lie in the replay driver (`deaf`, `window`, `refused`), or `ours`. It goes by moments, so a row can be put under the wrong one: read the step before believing it.
 
 ## For the recorder
 
