@@ -385,7 +385,7 @@ fn plugin_watch(mut host: WorldHost) {
 /// the old text.
 ///
 /// @derived net/minecraft/world/level/block/entity/SignBlockEntity.updateSignText
-fn plugin_write_sign(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, be_idx: u64, pos: mc_world.BlockPos, is_front: bool, typed: [str]) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+fn plugin_sign_lines(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, is_front: bool, typed: [str]) -> Option<Vec<str>> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let lines: Vec<str> = []
     for li in 0u64..4u64 {
         lines.push(if li < typed.len() { typed[li].clone() } else { "" })
@@ -404,15 +404,13 @@ fn plugin_write_sign(mut host: WorldHost, mut slots: Vec<SessionSlot>, actor_idx
         let ran = plugin_fire(mut host, mut slots, "sign", "(Ljava/lang/String;IIIILjava/lang/String;I)Ljava/lang/String;", args.view_of())
         if ran is .Some(.Ref { id }) {
             // Null is a cancelled change.
-            if id == 0u32 { return }
+            if id == 0u32 { return .None }
             let reply: str = heap_string_or_empty(host.plugin_vm, id)
             let said = reply.split("\u{1}")
             if said.len() == 4u64 { lines = move said }
         }
     }
-    for li in 0u64..4u64 {
-        host.block_entities.entries[be_idx].front_lines[li] = lines[li].clone()
-    }
+    .Some(move lines)
 }
 
 /// A loaded chunk as one number: its dimension, then its x and z counted from far enough west and north.
