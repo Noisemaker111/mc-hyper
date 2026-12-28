@@ -36,7 +36,7 @@ priv fn death_message(who: str, kind: i32, killer: str, reason: str) -> Vec<u8> 
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Tells the dead player and everybody else. A death listener may have worded it, or left it unsaid.
+/// Tells the dead player and everybody else, unless `showDeathMessages` is off. A death listener may have worded it, or left it unsaid.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.die
 fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, reason: str) {
@@ -49,14 +49,14 @@ fn tell_death(mut slots: Vec<SessionSlot>, si: u64, kind: i32, attacker: i32, re
         if killer.is_empty() && !slots[si].conn.striker.is_empty() { killer = "#entity.minecraft.${slots[si].conn.striker}" }
     }
     let worded: Option<str> = std.mem.replace(mut slots[si].conn.death_said, .None)
-    let silent = false
-    let message: Vec<u8> = match worded {
+    let silent: bool = slots[si].conn.dies_untold
+    let message: Vec<u8> = if silent { nbt_plain_text("") } else { match worded {
         .Some(said) => {
             silent = said.is_empty()
             nbt_plain_text(said)
         },
         .None => death_message(shown_name(slots[si].conn), kind, killer, reason),
-    }
+    } }
     let kill = std.bytes.Bytes.with_capacity(message.len() + 8u64)
     write_varint(mut kill, eid)
     kill.push_bytes(message.view_of())

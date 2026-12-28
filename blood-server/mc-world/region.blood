@@ -262,6 +262,23 @@ pub fn Region.chunk_surface_y(r: Region, pos: ChunkPos, lx: u8, lz: u8) -> Optio
     .Some(r.chunks[idx.to_u64()].surface_y(lx, lz))
 }
 
+/// The lightning rods of a chunk with nothing over them.
+///
+/// @derived net/minecraft/server/level/ServerLevel.findLightningRod
+pub fn Region.rods_under_the_sky(r: Region, pos: ChunkPos) -> Vec<BlockPos> {
+    let out: Vec<BlockPos> = []
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 { return out }
+    let .Some(rod) = block_default_state("minecraft:lightning_rod") else { return out }
+    for lz in 0u8..16u8 { for lx in 0u8..16u8 {
+        let y: i32 = r.chunks[idx.to_u64()].surface_y(lx, lz)
+        if y < CHUNK_MIN_Y { continue }
+        let at = BlockPos { x: pos.x * 16 + lx.to_i32(), y, z: pos.z * 16 + lz.to_i32() }
+        if (try r.get_block(at)) is .Ok(state) && state_block_idx(state) == state_block_idx(rod) { out.push(at) }
+    } }
+    out
+}
+
 /// Returns the highest solid Y coordinate in `[min_y, max_y]` for `(lx, lz)` inside chunk `pos`.
 pub fn Region.chunk_surface_y_in_range(
     r: Region,
@@ -344,7 +361,13 @@ pub struct RandomTickSample {
     pub state_id: u32
 }
 
-/// Samples `speed` random blocks per non-empty section of chunk `pos` inside this region,
+/// The next place in a level's own row of them: two bits down, four each for x, z and y with four between.
+///
+/// @derived net/minecraft/world/level/Level.getBlockRandomPos
+@overflow(wrap)
+pub fn next_place(row: u64) -> u64 { (row * 3u64 + 1013904223u64) & 0xFFFF_FFFFu64 }
+
+/// Samples `speed` random blocks of each section of chunk `pos` that has any to tick, bottom first,
 /// writing any random-tickable hits (`crops`, `farmland`, `saplings`, `grass_block`, `mycelium`,
 /// non-persistent `leaves`, `ice`) into pre-allocated `out` with **ZERO heap allocations**.
 /// Returns `(updated_rng_state, samples_drawn, hits_written)`.
@@ -368,22 +391,18 @@ pub fn Region.sample_chunk_random_ticks_zero_alloc(
     let cidx: u64 = idx.to_u64()
     let base_wx: i32 = pos.x * 16i32
     let base_wz: i32 = pos.z * 16i32
-    let rng: u64 = if rng_in == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { rng_in }
+    let rng: u64 = rng_in
     let drawn: u64 = 0u64
     let used: u64 = out_used
     let cap: u64 = out.len()
     let n_sec: u64 = r.chunks[cidx].sections.len()
 
     for si in 0u64..n_sec {
-        if r.chunks[cidx].sections[si].non_air_count == 0u16 {
-            continue
-        }
+        if r.chunks[cidx].sections[si].non_air_count == 0u16 || !r.chunks[cidx].sections[si].blocks.may_tick() { continue }
         let sec_base_y: i32 = r.chunks[cidx].sections[si].section_y.to_i32() * 16i32
         for _ in 0u32..speed {
-            rng ^= rng << 13u64
-            rng ^= rng >> 7u64
-            rng ^= rng << 17u64
-            let local_idx: u64 = rng & 4095u64
+            rng = next_place(rng)
+            let local_idx: u64 = ((rng >> 2u64) & 15u64) | (((rng >> 10u64) & 15u64) << 4u64) | (((rng >> 18u64) & 15u64) << 8u64)
             drawn += 1u64
             let st: u32 = r.chunks[cidx].sections[si].blocks.get(local_idx)
             if (is_random_tickable_state(st) || st.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT) && used < cap {

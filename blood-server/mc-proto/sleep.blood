@@ -126,12 +126,20 @@ priv fn count_overworld_sleepers(slots: [SessionSlot]) -> (i32, i32) {
     (sleeping, total)
 }
 
-/// Announces current sleep status to every Overworld player via the action bar.
+/// How many of `active` players have to sleep, at least one.
+///
+/// @derived net/minecraft/server/players/SleepStatus.sleepersNeeded
+fn sleepers_needed(rules: GameRules, active: i32) -> i32 {
+    std.num.max(1, std.f32.ceil((active * rules.number("playersSleepingPercentage").to_i64().to_i32()).to_f32() / 100.0f32).to_i32())
+}
+
+/// Announces current sleep status to every Overworld player via the action bar, unless no number of sleepers could end the night.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.announceSleepStatus
-priv fn announce_sleep_status(mut slots: Vec<SessionSlot>) {
+fn announce_sleep_status(mut slots: Vec<SessionSlot>, rules: GameRules) {
+    if rules.number("playersSleepingPercentage") > 100u64 { return }
     let (sleeping, total) = count_overworld_sleepers(slots.view_of())
-    let needed: i32 = if total <= 0 { 1 } else { total }
+    let needed: i32 = sleepers_needed(rules, total)
     let pkt = if sleeping >= needed {
         encode_overlay_translated("sleep.skipping_night")
     } else {
@@ -264,7 +272,7 @@ pub fn try_use_bed(
     count(mut slots[actor_idx].conn, "sleep_in_bed", 1)
     count_anew(mut slots[actor_idx].conn, "time_since_rest")
     did(mut slots[actor_idx].conn, Feat { trigger: "slept_in_bed" })
-    announce_sleep_status(mut slots)
+    announce_sleep_status(mut slots, host.rules)
     true
 }
 
@@ -288,6 +296,10 @@ pub fn wake_player(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
     slots[si].conn.x = wx
     slots[si].conn.y = wy
     slots[si].conn.z = wz
+    // They get up looking at the bed.
+    let (to_x, to_z): (f64, f64) = (head_pos.x.to_f64() + 0.5 - wx, head_pos.z.to_f64() + 0.5 - wz)
+    slots[si].conn.yaw = (std.f64.atan2(to_z, to_x) * 57.2957763671875 - 90.0).to_f32()
+    slots[si].conn.pitch = 0.0f32
     slots[si].conn.teleport_id += 1
     let tid: i32 = slots[si].conn.teleport_id
     let tp = std.bytes.Bytes.with_capacity(40u64)
@@ -307,7 +319,7 @@ pub fn wake_player(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
 pub fn stop_sleeping_early(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) {
     if !slots[actor_idx].conn.sleeping { return }
     wake_player(mut slots, actor_idx, mut host)
-    announce_sleep_status(mut slots)
+    announce_sleep_status(mut slots, host.rules)
 }
 
 /// Advances sleeping players each server tick and skips the night after 100 sleep ticks.
@@ -325,9 +337,11 @@ pub fn step_sleep(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if slots[i].conn.sleep_ticks >= 100 { deep += 1 }
         }
     }
-    if total > 0 && deep >= total {
-        let rem: i64 = ((host.day_time % 24000i64) + 24000i64) % 24000i64
-        host.day_time += 24000i64 - rem
+    if deep >= sleepers_needed(host.rules, total) {
+        if host.rules.is_on("doDaylightCycle") {
+            let morning: i64 = (host.full_day_time() / 24000i64 + 1i64) * 24000i64
+            host.set_day_time(morning)
+        }
         if host.rules.is_on("doWeatherCycle") && host.rains() {
             host.weather_rain = false
             host.weather_thunder = false

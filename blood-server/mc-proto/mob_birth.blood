@@ -33,15 +33,21 @@ priv struct Newborn {
 /// born there.
 ///
 /// @derived net/minecraft/world/DifficultyInstance.getSpecialMultiplier
-/// @derived net/minecraft/world/DifficultyInstance.calculateDifficulty
 pub fn birth_luck(difficulty: u8, day_time: i64, lived_in: i64, moon: f32) -> f32 {
+    let all: f32 = regional_difficulty(difficulty, day_time, lived_in, moon)
+    if all < 2.0f32 { 0.0f32 } else if all > 4.0f32 { 1.0f32 } else { (all - 2.0f32) / 2.0f32 }
+}
+
+/// How hard a place is, up to 6.75: nothing where there is peace.
+///
+/// @derived net/minecraft/world/DifficultyInstance.calculateDifficulty
+fn regional_difficulty(difficulty: u8, day_time: i64, lived_in: i64, moon: f32) -> f32 {
     if difficulty == DIFFICULTY_PEACEFUL { return 0.0f32 }
     let days: f32 = std.num.clamp((day_time.to_f32() - 72000.0f32) / 1440000.0f32, 0.0f32, 1.0f32) * 0.25f32
     let more: f32 = std.num.clamp(lived_in.to_f32() / 3600000.0f32, 0.0f32, 1.0f32) * (if difficulty == DIFFICULTY_HARD { 1.0f32 } else { 0.75f32 })
     more += std.num.clamp(moon * 0.25f32, 0.0f32, days)
     if difficulty == DIFFICULTY_EASY { more *= 0.5f32 }
-    let all: f32 = difficulty.to_i32().to_f32() * (0.75f32 + days + more)
-    if all < 2.0f32 { 0.0f32 } else if all > 4.0f32 { 1.0f32 } else { (all - 2.0f32) / 2.0f32 }
+    difficulty.to_i32().to_f32() * (0.75f32 + days + more)
 }
 
 /// How bright the moon is, by the day.
@@ -736,7 +742,7 @@ pub fn give_birth(mut host: WorldHost, mi: u64, why: Birth, luck: f32, litter: O
     let at = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]), z: floor_f64_i32(mv.z[mi]) }
     let home = mc_world.biome_kinds(biome_at(host, at).replace("minecraft:", ""))
     let b = newborn(host, mi, luck)
-    let l = b.is_born(why, litter, at, home.view_of(), host.day_time, host.world_age)
+    let l = b.is_born(why, litter, at, home.view_of(), host.full_day_time(), host.world_age)
     settle_born(mut host, mi, move b)
     l
 }
@@ -774,7 +780,12 @@ pub fn grow_strong(mut host: WorldHost, mi: u64, luck: f32, breaks_doors: bool) 
 /// How lucky one born now is. How long players have been about in a place is not kept yet, and counts as not at all.
 ///
 /// @derived net/minecraft/world/level/Level.getCurrentDifficultyAt
-pub fn luck_now(host: WorldHost) -> f32 { birth_luck(host.rules.difficulty, host.day_time, 0i64, moon_brightness(host.day_time)) }
+pub fn luck_now(host: WorldHost) -> f32 { birth_luck(host.rules.difficulty, host.full_day_time(), 0i64, moon_brightness(host.full_day_time())) }
+
+/// How hard it is here now, by the same.
+///
+/// @derived net/minecraft/world/DifficultyInstance.getEffectiveDifficulty
+pub fn difficulty_here(host: WorldHost) -> f32 { regional_difficulty(host.rules.difficulty, host.full_day_time(), 0i64, moon_brightness(host.full_day_time())) }
 
 // ---- one becoming another ---------------------------------------------------------
 

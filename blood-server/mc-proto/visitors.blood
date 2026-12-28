@@ -1,0 +1,422 @@
+/// Who comes to a world by itself, now and then: phantoms over the sleepless, patrols, the wandering trader, a village's cats and the
+/// zombies that lay siege to it.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickCustomSpawners
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/ai/village/VillageSiege$State
+@derive(Copy, Eq, Show)
+pub enum Siege { CanCome, Tonight, Done }
+
+/// How long until each looks about again.
+///
+/// @derived net/minecraft/world/level/CustomSpawner
+pub struct Visitors {
+    phantoms: i32 = 0
+    patrol: i32 = 0
+    cats: i32 = 0
+    /// The trader's own wait and chance are kept with the world, and it rolls dice of its own.
+    trader_looks: i32 = 1200
+    trader_wait: i32 = 24000
+    trader_chance: i32 = 25
+    trader_dice: JavaRandom
+    /// The wait and chance as the world's own file last heard them.
+    trader_kept_wait: i32 = 24000
+    trader_kept_chance: i32 = 25
+    siege: Siege = Siege.CanCome
+    siege_set: bool = false
+    siege_wait: i32 = 0
+    zombies: i32 = 0
+    siege_at: mc_world.BlockPos = mc_world.BlockPos { x: 0, y: 0, z: 0 }
+}
+
+/// Every overworld player in play, alive or not, in the order they came.
+///
+/// @derived net/minecraft/server/level/ServerLevel.players
+priv fn overworld_players(slots: Vec<SessionSlot>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..slots.len() { if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == DIM_OVERWORLD { out.push(i) } }
+    out
+}
+
+/// One of those alive, by the world's dice.
+///
+/// @derived net/minecraft/server/level/ServerLevel.getRandomPlayer
+priv fn some_player(slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<u64> {
+    let all: Vec<u64> = []
+    for i in overworld_players(slots).view_of() { if !slots[i].conn.is_dead { all.push(i) } }
+    if all.is_empty() { return .None }
+    .Some(all[java_next_int(mut host.dice, all.len().to_u32().to_i32()).to_u32().to_u64()])
+}
+
+priv fn feet_of(conn: ConnState) -> mc_world.BlockPos { mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y), z: floor_f64_i32(conn.z) } }
+
+/// One tick of all five, in the game's order.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickCustomSpawners
+/// @derived net/minecraft/server/MinecraftServer.createLevels
+pub fn step_visitors(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    let monsters: bool = host.rules.monsters && host.rules.difficulty != DIFFICULTY_PEACEFUL
+    let came: i32 = phantoms_come(slots, mut host, monsters) + patrol_comes(slots, mut host, monsters) + cat_comes(slots, mut host, host.rules.animals) + siege_comes(slots, mut host, monsters) + trader_comes(slots, mut host)
+    if came > 0 { host.entities_dirty = true }
+}
+
+/// Phantoms circle over whoever has not slept for three days, at night under the open sky.
+///
+/// @derived net/minecraft/world/level/levelgen/PhantomSpawner.tick
+fn phantoms_come(slots: Vec<SessionSlot>, mut host: WorldHost, monsters: bool) -> i32 {
+    if !monsters || !host.rules.is_on("doInsomnia") { return 0 }
+    host.visitors.phantoms -= 1
+    if host.visitors.phantoms > 0 { return 0 }
+    host.visitors.phantoms += (60 + java_next_int(mut host.dice, 60)) * 20
+    if sky_dimmed(host) < 5 { return 0 }
+    let came: i32 = 0
+    for i in overworld_players(slots).view_of() {
+        if slots[i].conn.game_mode == 3 { continue }
+        let at = feet_of(slots[i].conn)
+        if at.y < SEA_LEVEL || !sees_sky(host, at) { continue }
+        if difficulty_here(host) <= next_float(mut host.dice) * 3.0f32 { continue }
+        let awake: i32 = std.num.max(slots[i].conn.tallies.counts.lookup("minecraft:custom minecraft:time_since_rest") ?? 0, 1)
+        if java_next_int(mut host.dice, awake) < 72000 { continue }
+        let up: i32 = 20 + java_next_int(mut host.dice, 15)
+        let east: i32 = java_next_int(mut host.dice, 21) - 10
+        let sky = off(at, east, up, java_next_int(mut host.dice, 21) - 10)
+        if !leaves_room(host, sky) { continue }
+        let litter: Option<Litter> = .None
+        for _ in 0i32..java_next_int(mut host.dice, host.rules.difficulty.to_i32() + 1) + 1 {
+            let _ = visitor(mut host, "phantom", sky.x.to_f64(), sky.y.to_f64(), sky.z.to_f64(), .Natural, mut litter)
+            came += 1
+        }
+    }
+    came
+}
+
+/// Pillagers on patrol, by day from the fifth on, away from villages.
+///
+/// @derived net/minecraft/world/level/levelgen/PatrolSpawner.tick
+fn patrol_comes(slots: Vec<SessionSlot>, mut host: WorldHost, monsters: bool) -> i32 needs { std.sys.Fs } {
+    if !monsters || !host.rules.is_on("doPatrolSpawning") { return 0 }
+    host.visitors.patrol -= 1
+    if host.visitors.patrol > 0 { return 0 }
+    host.visitors.patrol += 12000 + java_next_int(mut host.dice, 1200)
+    if host.day_count < 5i64 || sky_dimmed(host) >= 4 || java_next_int(mut host.dice, 5) != 0 { return 0 }
+    let all = overworld_players(slots)
+    if all.is_empty() { return 0 }
+    let who: u64 = all[java_next_int(mut host.dice, all.len().to_u32().to_i32()).to_u32().to_u64()]
+    if slots[who].conn.game_mode == 3 || near_village(host, feet_of(slots[who].conn), 2) { return 0 }
+    let at = beside_somebody(mut host, feet_of(slots[who].conn), 24)
+    if !ground_is_there(host, at) || biome_at(host, at) == "minecraft:mushroom_fields" { return 0 }
+    let came: i32 = 0
+    for n in 0i32..std.f32.ceil(difficulty_here(host)).to_i32() + 1 {
+        came += 1
+        at = mc_world.BlockPos { x: at.x, y: walk_height(host, at.x, at.z), z: at.z }
+        if !patroller_comes(mut host, at, n == 0) && n == 0 { break }
+        let dx: i32 = java_next_int(mut host.dice, 5)
+        dx -= java_next_int(mut host.dice, 5)
+        let dz: i32 = java_next_int(mut host.dice, 5)
+        dz -= java_next_int(mut host.dice, 5)
+        at = off(at, dx, 0, dz)
+    }
+    came
+}
+
+/// @derived net/minecraft/world/level/levelgen/PatrolSpawner.spawnPatrolMember
+/// @derived net/minecraft/world/entity/monster/PatrollingMonster.checkPatrollingMonsterSpawnRules
+priv fn patroller_comes(mut host: WorldHost, at: mc_world.BlockPos, leads: bool) -> bool needs { std.sys.Fs } {
+    if !leaves_room(host, at) || lit_at(mut host, at).0 > 8 || !stands_to_spawn(host, step(at, DOWN)) { return false }
+    let .Some(kind) = mc_tick.parse_mob_kind("pillager") else { return false }
+    let eid: i32 = host.put_mob(kind, at.x.to_f64(), at.y.to_f64(), at.z.to_f64(), 0)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+    if leads {
+        set_mob_tag(mut host, mi, "PatrolLeader", nbt_flag(true))
+        // It looks for where to go before it is put where it stands.
+        let own = mob_dice(host, mi)
+        let x: i32 = java_next_int(mut own, 1000) - 500
+        let z: i32 = java_next_int(mut own, 1000) - 500
+        keep_dice(mut host, mi, own)
+        set_mob_tag(mut host, mi, "patrol_target", anvil.NbtTag.IntArray { items: [x, 0, z] })
+    }
+    let luck: f32 = luck_now(host)
+    let _ = give_birth(mut host, mi, .Patrol, luck, .None)
+    true
+}
+
+/// The wandering trader and its two llamas: it looks about once a minute, comes no more than once a day, and is likelier each day it
+/// did not.
+///
+/// @derived net/minecraft/world/entity/npc/WanderingTraderSpawner.tick
+fn trader_comes(slots: Vec<SessionSlot>, mut host: WorldHost) -> i32 {
+    if !host.rules.is_on("doTraderSpawning") { return 0 }
+    host.visitors.trader_looks -= 1
+    if host.visitors.trader_looks > 0 { return 0 }
+    host.visitors.trader_looks = 1200
+    host.visitors.trader_wait -= 1200
+    host.visitors.trader_kept_wait = host.visitors.trader_wait
+    if host.visitors.trader_wait > 0 { return 0 }
+    host.visitors.trader_wait = 24000
+    if !host.rules.is_on("doMobSpawning") { return 0 }
+    let chance: i32 = host.visitors.trader_chance
+    host.visitors.trader_chance = std.num.clamp(chance + 25, 25, 75)
+    host.visitors.trader_kept_chance = host.visitors.trader_chance
+    if java_next_int(mut host.visitors.trader_dice, 100) > chance || !trader_arrives(slots, mut host) { return 0 }
+    host.visitors.trader_chance = 25
+    1
+}
+
+/// @derived net/minecraft/world/entity/npc/WanderingTraderSpawner.spawn
+priv fn trader_arrives(slots: Vec<SessionSlot>, mut host: WorldHost) -> bool {
+    let .Some(who) = some_player(slots, mut host) else { return true }
+    if java_next_int(mut host.visitors.trader_dice, 10) != 0 { return false }
+    // The bell of a village would draw it, were bells remembered.
+    let by = feet_of(slots[who].conn)
+    let .Some(at) = place_about(mut host, by, 48) else { return false }
+    for dx in 0i32..=1i32 { for dy in 0i32..=2i32 { for dz in 0i32..=1i32 { if !vanilla_passable(get_block_or_air(host, off(at, dx, dy, dz))) { return false } } } }
+    if biome_at(host, at) == "minecraft:the_void" { return false }
+    let none: Option<Litter> = .None
+    let trader: i32 = visitor(mut host, "wandering_trader", at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, .Event, mut none)
+    for _ in 0i32..2i32 {
+        let .Some(spot) = place_about(mut host, at, 4) else { continue }
+        let llama: i32 = visitor(mut host, "trader_llama", spot.x.to_f64() + 0.5, spot.y.to_f64(), spot.z.to_f64() + 0.5, .Event, mut none)
+        let .Some(mi) = host.mobs.find_index_by_id(llama) else { continue }
+        let tie = anvil.NbtCompound.with_capacity(1u64)
+        tie.push("UUID", anvil.NbtTag.IntArray { items: mob_uuid_words(host, trader) })
+        set_mob_tag(mut host, mi, "leash", anvil.NbtTag.Compound { compound: move tie })
+    }
+    if host.mobs.find_index_by_id(trader) is .Some(mi) {
+        set_mob_tag(mut host, mi, "DespawnDelay", anvil.NbtTag.Int { v: 48000 })
+        set_mob_tag(mut host, mi, "wander_target", anvil.NbtTag.IntArray { items: [by.x, by.y, by.z] })
+    }
+    true
+}
+
+/// Ten tries for ground a trader could stand on, within `far` of a place.
+///
+/// @derived net/minecraft/world/entity/npc/WanderingTraderSpawner.findSpawnPositionNear
+priv fn place_about(mut host: WorldHost, by: mc_world.BlockPos, far: i32) -> Option<mc_world.BlockPos> {
+    for _ in 0i32..10i32 {
+        let x: i32 = by.x + java_next_int(mut host.visitors.trader_dice, far * 2) - far
+        let z: i32 = by.z + java_next_int(mut host.visitors.trader_dice, far * 2) - far
+        let at = mc_world.BlockPos { x, y: host.surface_y_at(x, z) + 1, z }
+        if ground_takes(host, at) { return .Some(at) }
+    }
+    .None
+}
+
+/// A cat for a village with beds enough and few cats.
+///
+/// @derived net/minecraft/world/entity/npc/CatSpawner.tick
+/// @derived net/minecraft/world/entity/npc/CatSpawner.spawnInVillage
+fn cat_comes(slots: Vec<SessionSlot>, mut host: WorldHost, animals: bool) -> i32 {
+    if !animals || !host.rules.is_on("doMobSpawning") { return 0 }
+    host.visitors.cats -= 1
+    if host.visitors.cats > 0 { return 0 }
+    host.visitors.cats = 1200
+    let .Some(who) = some_player(slots, mut host) else { return 0 }
+    let at = beside_somebody(mut host, feet_of(slots[who].conn), 8)
+    if !ground_is_there(host, at) || !ground_takes(host, at) || !near_village(host, at, 2) { return 0 }
+    let beds: i32 = 0
+    for bed in claims(host, "minecraft:home").view_of() { if far_squared(bed, at) <= 2304i64 { beds += 1 } }
+    if beds <= 4 { return 0 }
+    let cats: i32 = 0
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (at.x.to_f64(), at.y.to_f64(), at.z.to_f64())
+    for mi in 0u64..mv.id.len() {
+        if mv.alive[mi] == mc_tick.MOB_LIVING && mc_tick.mob_kind_name(mv.kind[mi]) == "cat" && mv.x[mi] > x - 48.3 && mv.x[mi] < x + 49.3 && mv.z[mi] > z - 48.3 && mv.z[mi] < z + 49.3 && mv.y[mi] > y - 8.7 && mv.y[mi] < y + 9.0 { cats += 1 }
+    }
+    if cats >= 5 { return 0 }
+    let none: Option<Litter> = .None
+    let _ = visitor(mut host, "cat", x, y, z, .Natural, mut none)
+    1
+}
+
+/// A siege: one midnight in ten, twenty zombies one after another at the edge of a village somebody is in.
+///
+/// @derived net/minecraft/world/entity/ai/village/VillageSiege.tick
+fn siege_comes(slots: Vec<SessionSlot>, mut host: WorldHost, monsters: bool) -> i32 needs { std.sys.Fs } {
+    if sky_dimmed(host) < 4 || !monsters {
+        host.visitors.siege = .Done
+        host.visitors.siege_set = false
+        return 0
+    }
+    if day_turned(host).to_f32() == 0.5f32 { host.visitors.siege = if java_next_int(mut host.dice, 10) == 0 { Siege.Tonight } else { Siege.Done } }
+    if host.visitors.siege == .Done { return 0 }
+    if !host.visitors.siege_set {
+        if !siege_sets_up(slots, mut host) { return 0 }
+        host.visitors.siege_set = true
+    }
+    if host.visitors.siege_wait > 0 {
+        host.visitors.siege_wait -= 1
+        return 0
+    }
+    host.visitors.siege_wait = 2
+    if host.visitors.zombies <= 0 {
+        host.visitors.siege = .Done
+        return 1
+    }
+    host.visitors.zombies -= 1
+    let round: mc_world.BlockPos = host.visitors.siege_at
+    let .Some(at) = siege_place(mut host, round) else { return 1 }
+    let none: Option<Litter> = .None
+    let eid: i32 = visitor(mut host, "zombie", at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, .Event, mut none)
+    let yaw: f32 = next_float(mut host.dice) * 360.0f32
+    if host.mobs.find_index_by_id(eid) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.yaw[mi] = yaw
+    }
+    1
+}
+
+/// @derived net/minecraft/world/entity/ai/village/VillageSiege.tryToSetupSiege
+priv fn siege_sets_up(slots: Vec<SessionSlot>, mut host: WorldHost) -> bool needs { std.sys.Fs } {
+    for i in overworld_players(slots).view_of() {
+        if slots[i].conn.game_mode == 3 { continue }
+        let at = feet_of(slots[i].conn)
+        if !near_village(host, at, 1) || biome_at(host, at) == "minecraft:mushroom_fields" { continue }
+        for _ in 0i32..10i32 {
+            let way: f64 = (next_float(mut host.dice) * 6.2831855f32).to_f64()
+            host.visitors.siege_at = off(at, floor_f64_i32(std.f64.cos(way) * 32.0), 0, floor_f64_i32(std.f64.sin(way) * 32.0))
+            let round: mc_world.BlockPos = host.visitors.siege_at
+            if siege_place(mut host, round).is_none() { continue }
+            host.visitors.siege_wait = 0
+            host.visitors.zombies = 20
+            break
+        }
+        return true
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/ai/village/VillageSiege.findRandomSpawnPos
+priv fn siege_place(mut host: WorldHost, round: mc_world.BlockPos) -> Option<mc_world.BlockPos> needs { std.sys.Fs } {
+    for _ in 0i32..10i32 {
+        let x: i32 = round.x + java_next_int(mut host.dice, 16) - 8
+        let z: i32 = round.z + java_next_int(mut host.dice, 16) - 8
+        let at = mc_world.BlockPos { x, y: host.surface_y_at(x, z) + 1, z }
+        if near_village(host, at, 1) && dark_enough(mut host, at) && stands_to_spawn(host, step(at, DOWN)) { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether a monster of the overworld comes at `at` for the dark there; two dice are rolled for it.
+///
+/// @derived net/minecraft/world/entity/monster/Monster.isDarkEnoughToSpawn
+fn dark_enough(mut host: WorldHost, at: mc_world.BlockPos) -> bool needs { std.sys.Fs } {
+    let (block, sky) = lit_at(mut host, at)
+    if sky > java_next_int(mut host.dice, 32) || block > 0 { return false }
+    let seen: i32 = std.num.max(block, sky - (if host.thunders() { 10 } else { sky_dimmed(host) }))
+    seen <= java_next_int(mut host.dice, 8)
+}
+
+// ---- what they ask of a place -----------------------------------------------------
+
+/// @derived net/minecraft/world/level/dimension/DimensionType.OVERWORLD
+priv const SEA_LEVEL: i32 = 63
+
+/// One more in the world, finished as its kind is when it comes this way.
+///
+/// @derived net/minecraft/world/entity/Mob.finalizeSpawn
+priv fn visitor(mut host: WorldHost, name: str, x: f64, y: f64, z: f64, why: Birth, mut litter: Option<Litter>) -> i32 {
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return 0 }
+    let eid: i32 = host.put_mob(kind, x, y, z, 0)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return 0 }
+    let luck: f32 = luck_now(host)
+    litter = give_birth(mut host, mi, why, luck, litter)
+    eid
+}
+
+/// A step of `least` to `least` and 23 more to either side of somebody, both ways.
+///
+/// @derived net/minecraft/world/level/levelgen/PatrolSpawner.tick
+priv fn beside_somebody(mut host: WorldHost, at: mc_world.BlockPos, least: i32) -> mc_world.BlockPos {
+    let dx: i32 = least + java_next_int(mut host.dice, 24)
+    if next_bool(mut host.dice) { dx = -dx }
+    let dz: i32 = least + java_next_int(mut host.dice, 24)
+    if next_bool(mut host.dice) { dz = -dz }
+    off(at, dx, 0, dz)
+}
+
+/// @derived net/minecraft/world/level/LevelReader.hasChunksAt
+priv fn ground_is_there(host: WorldHost, at: mc_world.BlockPos) -> bool {
+    for x in mc_world.floor_div_16(at.x - 10)..mc_world.floor_div_16(at.x + 10) + 1 { for z in mc_world.floor_div_16(at.z - 10)..mc_world.floor_div_16(at.z + 10) + 1 {
+        if host.chunk_index.lookup(mc_world.ChunkPos { x, z }).is_none() { return false }
+    } }
+    true
+}
+
+/// The lowest free place over what stops a body, leaves aside.
+///
+/// @derived net/minecraft/world/level/levelgen/Heightmap$Types.MOTION_BLOCKING_NO_LEAVES
+fn walk_height(host: WorldHost, x: i32, z: i32) -> i32 {
+    let y: i32 = rain_lands(host, x, z)
+    while y > mc_world.CHUNK_MIN_Y {
+        let state: u32 = get_block_or_air(host, mc_world.BlockPos { x, y: y - 1, z })
+        if mc_world.stops_rain(state) && !short_name(state).ends_with("_leaves") { return y }
+        y -= 1
+    }
+    y
+}
+
+/// Whether a body fits in a block: nothing solid all through, no power, no water, no rail, and nothing that hurts.
+///
+/// @derived net/minecraft/world/level/NaturalSpawner.isValidEmptySpawnBlock
+/// @derived net/minecraft/world/entity/EntityType.isBlockDangerous
+fn leaves_room(host: WorldHost, at: mc_world.BlockPos) -> bool {
+    let state: u32 = get_block_or_air(host, at)
+    if mc_world.is_air_state(state) { return true }
+    if fact(host, state, FACT_FULL) || gives_signals(state) || fluid_of(state).kind != 0u8 { return false }
+    let name: str = short_name(state)
+    match name {
+        "wither_rose" | "sweet_berry_bush" | "cactus" | "powder_snow" | "magma_block" | "fire" | "soul_fire" | "lava" => false,
+        "campfire" | "soul_campfire" => shape_prop(state, "lit") != "true",
+        _ => !name.ends_with("rail"),
+    }
+}
+
+/// Whether a block is ground to come into the world on: a full top that gives little light.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isValidSpawn
+fn stands_to_spawn(host: WorldHost, below: mc_world.BlockPos) -> bool {
+    let state: u32 = get_block_or_air(host, below)
+    let name: str = short_name(state)
+    if name == "soul_sand" { return true }
+    if name == "bedrock" || name == "barrier" || name == "ice" || name == "frosted_ice" || name == "magma_block" || name.ends_with("glass") || name.ends_with("_leaves") || name.ends_with("trapdoor") || name.ends_with("copper_grate") { return false }
+    sturdy(host, state, 1u64) && mc_world.block_light_emission(state) < 14u8
+}
+
+/// @derived net/minecraft/world/entity/SpawnPlacementTypes.ON_GROUND
+fn ground_takes(host: WorldHost, at: mc_world.BlockPos) -> bool { stands_to_spawn(host, step(at, DOWN)) && leaves_room(host, at) && leaves_room(host, step(at, UP)) }
+
+/// The places villagers hold as theirs, by what they are to them.
+///
+/// @derived net/minecraft/world/entity/ai/village/poi/PoiManager.getInRange
+priv fn claims(host: WorldHost, what: str) -> Vec<mc_world.BlockPos> {
+    let out: Vec<mc_world.BlockPos> = []
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..mv.id.len() {
+        if mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER || mv.alive[mi] == mc_tick.MOB_GONE { continue }
+        if what == "minecraft:job_site" && host.mech.villagers.get_view(mv.id[mi]) is .Some(v) && v.site is .Some(at) {
+            out.push(at)
+            continue
+        }
+        let kept = tag_compound(tag_compound(tag_compound(tag_compound(mob_tags(host, mi), "Brain"), "memories"), what), "value")
+        if kept.get_view("pos") is .Some(.IntArray { items }) && items.len() == 3u64 { out.push(mc_world.BlockPos { x: items[0u64], y: items[1u64], z: items[2u64] }) }
+    }
+    out
+}
+
+priv fn far_squared(a: mc_world.BlockPos, b: mc_world.BlockPos) -> i64 {
+    let (x, y, z): (i64, i64, i64) = ((a.x - b.x).to_i64(), (a.y - b.y).to_i64(), (a.z - b.z).to_i64())
+    x * x + y * y + z * z
+}
+
+/// Whether some villager's bed, bell or workplace is within `sections` sections of sixteen.
+///
+/// @derived net/minecraft/server/level/ServerLevel.isCloseToVillage
+fn near_village(host: WorldHost, at: mc_world.BlockPos, sections: i32) -> bool {
+    for what in ["minecraft:job_site", "minecraft:home", "minecraft:meeting_point"] {
+        for c in claims(host, what).view_of() {
+            if abs_i32((c.x >> 4) - (at.x >> 4)) <= sections && abs_i32((c.y >> 4) - (at.y >> 4)) <= sections && abs_i32((c.z >> 4) - (at.z >> 4)) <= sections { return true }
+        }
+    }
+    false
+}
