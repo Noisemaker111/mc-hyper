@@ -149,6 +149,7 @@ priv fn write_level_dat(world_dir: str, root: anvil.NbtRoot) -> bool needs { std
 /// Changing these three rules updates every connected player's client, even if the value was already set.
 /// @derived net/minecraft/world/level/GameRules.<clinit>
 fn notify_rule(mut slots: Vec<SessionSlot>, name: str, enabled: bool) {
+    if name == "showDeathMessages" { for i in 0u64..slots.len() { slots[i].conn.dies_untold = !enabled } }
     if name != "doImmediateRespawn" && name != "doLimitedCrafting" && name != "reducedDebugInfo" { return }
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play { continue }
@@ -220,11 +221,13 @@ pub fn save_level_clock(host: WorldHost) -> bool needs { std.sys.Fs } {
     data.set("rainTime", anvil.NbtTag.Int { v: host.random_ticks.rain_ticks })
     data.set("thunderTime", anvil.NbtTag.Int { v: host.random_ticks.thunder_ticks })
     data.set("clearWeatherTime", anvil.NbtTag.Int { v: host.random_ticks.clear_weather_ticks })
+    data.set("WanderingTraderSpawnDelay", anvil.NbtTag.Int { v: host.visitors.trader_kept_wait })
+    data.set("WanderingTraderSpawnChance", anvil.NbtTag.Int { v: host.visitors.trader_kept_chance })
     root.value.set("Data", anvil.NbtTag.Compound { compound: move data })
     write_level_dat(host.world_dir, root)
 }
 
-/// Takes up the weather the folder was saved in.
+/// Takes up the weather the folder was saved in, and when its trader is due.
 ///
 /// @derived net/minecraft/world/level/storage/PrimaryLevelData.parse
 priv fn load_weather(mut host: WorldHost) needs { std.sys.Fs } {
@@ -243,6 +246,13 @@ priv fn load_weather(mut host: WorldHost) needs { std.sys.Fs } {
     host.random_ticks.clear_weather_ticks = clear
     host.random_ticks.rain_ticks = rain
     host.random_ticks.thunder_ticks = thunder
+    let wait: i32 = (pd_int(data, "WanderingTraderSpawnDelay") ?? 0i64).to_i32()
+    let chance: i32 = (pd_int(data, "WanderingTraderSpawnChance") ?? 0i64).to_i32()
+    // A world that never had one starts with a day's wait.
+    host.visitors.trader_wait = if wait == 0 && chance == 0 { 24000 } else { wait }
+    host.visitors.trader_chance = if wait == 0 && chance == 0 { 25 } else { chance }
+    host.visitors.trader_kept_wait = host.visitors.trader_wait
+    host.visitors.trader_kept_chance = host.visitors.trader_chance
 }
 
 /// Days since the world began and the time of this one, as stock's `DayTime` counts them.
@@ -259,10 +269,11 @@ pub fn WorldHost.set_day_time(mut host: WorldHost, full: i64) {
     host.day_time = kept % 24_000i64
 }
 
-/// The time of day moves only while `doDaylightCycle` is on.
+/// The world grows a tick older; the time of day moves only while `doDaylightCycle` is on.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickTime
 pub fn WorldHost.advance_day_time(mut host: WorldHost) {
+    host.world_age += 1i64
     if host.rules.is_on("doDaylightCycle") { host.set_day_time(host.full_day_time() + 1i64) }
 }
 

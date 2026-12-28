@@ -1,0 +1,460 @@
+/// What the sky does to the ground: snow settles, water freezes, cauldrons fill, and lightning strikes.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+namespace mc_proto
+
+/// @derived net/minecraft/world/damagesource/DamageTypes.LIGHTNING_BOLT
+pub const DAMAGE_TYPE_LIGHTNING: i32 = 24
+
+/// @derived net/minecraft/world/level/biome/Biome$Precipitation
+@derive(Copy, Eq, Show)
+pub enum Falls { Nothing, Rain, Snow }
+
+/// A bolt still in the sky: how long this flash lasts, how many are to come, and whom it has struck.
+///
+/// @derived net/minecraft/world/entity/LightningBolt
+pub struct Bolt {
+    eid: i32
+    life: i32 = 2
+    flashes: i32
+    /// Strikes nothing: the bolt that brings a skeleton horse.
+    only_seen: bool = false
+    changed: Vec<i32> = []
+}
+
+/// The storm over the overworld.
+pub struct Storm {
+    warmth: overworld.Warmth
+    bolts: Vec<Bolt>
+}
+
+pub fn Storm.new() -> Storm { Storm { warmth: overworld.Warmth.new(), bolts: [] } }
+
+/// Whether it rains or snows at `pos` in a biome when the sky is grey: deserts, savannas and badlands, the hottest, stay dry.
+///
+/// @derived net/minecraft/world/level/biome/Biome.getPrecipitationAt
+/// @derived net/minecraft/world/level/biome/Biome.warmEnoughToRain
+fn sky_gives(host: WorldHost, pos: mc_world.BlockPos) -> Falls {
+    let name: str = biome_at(host, pos)
+    for i in 0u64..overworld.BIOME_NAMES.len() {
+        if overworld.BIOME_NAMES[i] != name { continue }
+        if overworld.BIOME_TEMPERATURE[i] == 2.0f32 { return .Nothing }
+        return if host.storm.warmth.at(i.to_u8(), pos.x, pos.y, pos.z) >= 0.15f32 { .Rain } else { .Snow }
+    }
+    .Nothing
+}
+
+/// The lowest place in a column that rain reaches: over the topmost block that stops a body or holds water.
+///
+/// @derived net/minecraft/world/level/Level.getHeightmapPos
+fn rain_lands(host: WorldHost, x: i32, z: i32) -> i32 {
+    let y: i32 = host.surface_y_at(x, z)
+    while y >= mc_world.CHUNK_MIN_Y {
+        if mc_world.stops_rain(get_block_or_air(host, mc_world.BlockPos { x, y, z })) { return y + 1 }
+        y -= 1
+    }
+    mc_world.CHUNK_MIN_Y
+}
+
+/// Snow lies on whatever has a full top, but not on ice.
+///
+/// @derived net/minecraft/world/level/block/SnowLayerBlock.canSurvive
+priv fn holds_snow(host: WorldHost, below: mc_world.BlockPos) -> bool {
+    let state: u32 = get_block_or_air(host, below)
+    match short_name(state) {
+        "ice" | "packed_ice" | "barrier" => false,
+        "honey_block" | "soul_sand" | "mud" => true,
+        "snow" => shape_prop(state, "layers") == "8",
+        _ => sturdy(host, state, 1u64),
+    }
+}
+
+/// Ice and snow for the column of `at`, and what the rain does to a cauldron at its top.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickPrecipitation
+/// @derived net/minecraft/world/level/biome/Biome.shouldFreeze
+/// @derived net/minecraft/world/level/biome/Biome.shouldSnow
+pub fn weather_column(mut slots: Vec<SessionSlot>, mut host: WorldHost, x: i32, z: i32) needs { std.sys.Fs } {
+    let top = mc_world.BlockPos { x, y: rain_lands(host, x, z), z }
+    let below = step(top, DOWN)
+    let given: Falls = sky_gives(host, below)
+    let cold: bool = given == .Snow
+    if cold && below.y >= mc_world.CHUNK_MIN_Y && short_name(get_block_or_air(host, below)) == "water" && fluid_of(get_block_or_air(host, below)).source && lit_at(mut host, below).0 < 10 {
+        let open: bool = for side in ROUND { if fluid_of(get_block_or_air(host, step(below, side))).kind != FLUID_WATER { break true } } else { false }
+        if open { let _ = put_state(mut host, below, block_named("ice"), 3u32) }
+    }
+    if !host.rains() { return }
+    let most: i32 = std.num.min(host.rules.number("snowAccumulationHeight"), 8u64).to_u32().to_i32()
+    let here: u32 = get_block_or_air(host, top)
+    let snowed: bool = short_name(here) == "snow"
+    if most > 0 && sky_gives(host, top) == .Snow && top.y <= mc_world.CHUNK_MAX_Y && (snowed || mc_world.is_air_state(here)) && holds_snow(host, below) && lit_at(mut host, top).0 < 10 {
+        if !snowed {
+            let _ = put_state(mut host, top, block_named("snow"), 3u32)
+        } else {
+            let deep: i32 = row_number(shape_prop(here, "layers")).to_i64().to_i32()
+            if deep < most {
+                lift_out_of_snow(mut slots, mut host, top, deep)
+                let _ = put_state(mut host, top, shape_with(here, "layers", "${deep + 1}"), 3u32)
+            }
+        }
+    }
+    if given != .Nothing { fill_cauldron(mut host, below, given) }
+}
+
+/// Whoever stands in the snow is raised by the layer that has just fallen.
+///
+/// @derived net/minecraft/world/level/block/Block.pushEntitiesUp
+priv fn lift_out_of_snow(mut slots: Vec<SessionSlot>, mut host: WorldHost, at: mc_world.BlockPos, deep: i32) needs { std.sys.Fs } {
+    // What is solid of `deep` layers is one less than what is seen.
+    let (was, now): (f64, f64) = (at.y.to_f64() + (deep - 1).to_f64() * 0.125, at.y.to_f64() + deep.to_f64() * 0.125)
+    let (x, z): (f64, f64) = (at.x.to_f64(), at.z.to_f64())
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 { continue }
+        let (px, py, pz): (f64, f64, f64) = (slots[i].conn.x, slots[i].conn.y, slots[i].conn.z)
+        if px + 0.3 <= x || px - 0.3 >= x + 1.0 || pz + 0.3 <= z || pz - 0.3 >= z + 1.0 || py < was || py >= now { continue }
+        teleport_player_slot(mut slots, i, px, now + 0.001, pz, mut host)
+    }
+    let mv = host.mobs.mobs.view_of_mut()
+    for mi in 0u64..mv.id.len() {
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let half: f64 = mob_width(mv.kind[mi]) / 2.0
+        if mv.x[mi] + half <= x || mv.x[mi] - half >= x + 1.0 || mv.z[mi] + half <= z || mv.z[mi] - half >= z + 1.0 || mv.y[mi] < was || mv.y[mi] >= now { continue }
+        mv.y[mi] = now + 0.001
+    }
+}
+
+/// Rain fills an open cauldron one time in twenty, snow one in ten, a level at a time.
+///
+/// @derived net/minecraft/world/level/block/CauldronBlock.handlePrecipitation
+/// @derived net/minecraft/world/level/block/LayeredCauldronBlock.handlePrecipitation
+priv fn fill_cauldron(mut host: WorldHost, at: mc_world.BlockPos, given: Falls) {
+    let state: u32 = get_block_or_air(host, at)
+    let name: str = short_name(state)
+    if name != "cauldron" && name != "water_cauldron" && name != "powder_snow_cauldron" { return }
+    if next_float(mut host.dice) >= (if given == .Rain { 0.05f32 } else { 0.1f32 }) { return }
+    let filled: str = if given == .Rain { "water_cauldron" } else { "powder_snow_cauldron" }
+    if name == "cauldron" {
+        let _ = put_state(mut host, at, block_named(filled), 3u32)
+    } else if name == filled && shape_prop(state, "level") != "3" {
+        let _ = put_state(mut host, at, shape_with(state, "level", "${(std.num.parse_u64(shape_prop(state, "level")) catch { _ => 0u64 }) + 1u64}"), 3u32)
+    }
+}
+
+/// The weather's part in a chunk's tick, before its blocks have theirs.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+pub fn weather_chunk(mut slots: Vec<SessionSlot>, mut host: WorldHost, cp: mc_world.ChunkPos, speed: u32) needs { std.sys.Fs } {
+    if host.thunders() && java_next_int(mut host.dice, 100_000) == 0 {
+        let (x, z) = host.random_ticks.somewhere(cp)
+        let at = lightning_target(slots, mut host, x, z)
+        if sees_sky(host, at) && rain_lands(host, at.x, at.z) <= at.y && sky_gives(host, at) == .Rain { strike_ground(mut host, at) }
+    }
+    for _ in 0u32..speed {
+        if java_next_int(mut host.dice, 48) != 0 { continue }
+        let (x, z) = host.random_ticks.somewhere(cp)
+        weather_column(mut slots, mut host, x, z)
+    }
+}
+
+/// Where a bolt meant for a column goes: to a rod within 128 blocks that nothing covers, to someone standing about there under the open
+/// sky, or to the ground.
+///
+/// @derived net/minecraft/server/level/ServerLevel.findLightningTargetAround
+/// @derived net/minecraft/server/level/ServerLevel.findLightningRod
+fn lightning_target(slots: Vec<SessionSlot>, mut host: WorldHost, x: i32, z: i32) -> mc_world.BlockPos {
+    let ground = mc_world.BlockPos { x, y: rain_lands(host, x, z), z }
+    let (cx, cz): (i32, i32) = (mc_world.floor_div_16(x), mc_world.floor_div_16(z))
+    let nearest: Option<mc_world.BlockPos> = .None
+    let least: i64 = 128i64 * 128i64
+    for dx in -8i32..=8i32 { for dz in -8i32..=8i32 {
+        let cp = mc_world.ChunkPos { x: cx + dx, z: cz + dz }
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
+        let rods: Vec<mc_world.BlockPos> = Shared.with_mutex(bucket.handle) { mut r => r.rods_under_the_sky(cp) }
+        bucket.release()
+        for rod in rods.view_of() {
+            let (ax, ay, az): (i64, i64, i64) = ((rod.x - ground.x).to_i64(), (rod.y - ground.y).to_i64(), (rod.z - ground.z).to_i64())
+            let far: i64 = ax * ax + ay * ay + az * az
+            if far > least || far == least && nearest.is_some() { continue }
+            least = far
+            nearest = .Some(rod)
+        }
+    } }
+    if nearest is .Some(rod) { return step(rod, UP) }
+    let about: Vec<mc_world.BlockPos> = []
+    let reach: f64 = 4.0
+    let (mx, mz): (f64, f64) = (x.to_f64() + 0.5, z.to_f64() + 0.5)
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.is_dead { continue }
+        let (px, py, pz): (f64, f64, f64) = (slots[i].conn.x, slots[i].conn.y, slots[i].conn.z)
+        if abs_f64(px - mx) >= reach - 0.5 + 0.3 || abs_f64(pz - mz) >= reach - 0.5 + 0.3 || py + 1.8 <= ground.y.to_f64() - 3.0 { continue }
+        let at = mc_world.BlockPos { x: floor_f64_i32(px), y: floor_f64_i32(py), z: floor_f64_i32(pz) }
+        if sees_sky(host, at) { about.push(at) }
+    }
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..mv.id.len() {
+        if mv.alive[mi] != mc_tick.MOB_LIVING || !mc_world.entity_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), "l") { continue }
+        let wide: f64 = reach - 0.5 + mob_width(mv.kind[mi]) / 2.0
+        if abs_f64(mv.x[mi] - mx) >= wide || abs_f64(mv.z[mi] - mz) >= wide || mv.y[mi] + mob_height(mv.kind[mi]) <= ground.y.to_f64() - 3.0 { continue }
+        let at = mc_world.BlockPos { x: floor_f64_i32(mv.x[mi]), y: floor_f64_i32(mv.y[mi]), z: floor_f64_i32(mv.z[mi]) }
+        if sees_sky(host, at) { about.push(at) }
+    }
+    if !about.is_empty() { return about[java_next_int(mut host.dice, about.len().to_u32().to_i32()).to_u32().to_u64()] }
+    if ground.y == mc_world.CHUNK_MIN_Y { return off(ground, 0, 1, 0) }
+    ground
+}
+
+/// A bolt comes down at `at`; now and then, the harder the likelier, it only brings a skeleton horse.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+priv fn strike_ground(mut host: WorldHost, at: mc_world.BlockPos) {
+    let trap: bool = host.rules.is_on("doMobSpawning") && next_double(mut host.dice) < difficulty_here(host).to_f64() * 0.01 && short_name(get_block_or_air(host, step(at, DOWN))) != "lightning_rod"
+    if trap && mc_tick.parse_mob_kind("skeleton_horse") is .Some(horse) {
+        let eid: i32 = host.put_mob(horse, at.x.to_f64(), at.y.to_f64(), at.z.to_f64(), 0)
+        if host.mobs.find_index_by_id(eid) is .Some(mi) { set_mob_tag(mut host, mi, "SkeletonTrap", nbt_flag(true)) }
+    }
+    let _ = summon_bolt(mut host, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, trap)
+    host.entities_dirty = true
+}
+
+/// @derived net/minecraft/world/entity/LightningBolt.<init>
+priv fn summon_bolt(mut host: WorldHost, x: f64, y: f64, z: f64, only_seen: bool) -> i32 {
+    let .Some(kind) = mc_tick.parse_mob_kind("lightning_bolt") else { return 0 }
+    let eid: i32 = host.put_mob(kind, x, y, z, 0)
+    host.storm.bolts.push(Bolt { eid, flashes: java_next_int(mut host.dice, 3) + 1, only_seen })
+    eid
+}
+
+/// Every bolt there is: it strikes as it comes, flashes up to three times more and is gone.
+///
+/// @derived net/minecraft/world/entity/LightningBolt.tick
+pub fn step_bolts(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let .Some(kind) = mc_tick.parse_mob_kind("lightning_bolt") else { return }
+    let mv = host.mobs.mobs.view_of()
+    let due: Vec<i32> = []
+    for mi in 0u64..mv.id.len() { if mv.kind[mi] == kind && mv.alive[mi] != mc_tick.MOB_GONE { due.push(mv.id[mi]) } }
+    if due.is_empty() {
+        if !host.storm.bolts.is_empty() { host.storm.bolts.clear() }
+        return
+    }
+    for eid in due.view_of() {
+        // One made by a command or read from a file is not known here yet.
+        let bi: u64 = for i in 0u64..host.storm.bolts.len() { if host.storm.bolts[i].eid == eid { break i } } else {
+            host.storm.bolts.push(Bolt { eid, flashes: java_next_int(mut host.dice, 3) + 1 })
+            host.storm.bolts.len() - 1u64
+        }
+        step_bolt(mut slots, mut host, bi)
+    }
+}
+
+/// @derived net/minecraft/world/entity/LightningBolt.tick
+priv fn step_bolt(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64) {
+    let eid: i32 = host.storm.bolts[bi].eid
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return }
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    if host.storm.bolts[bi].life == 2 {
+        if host.rules.difficulty >= 2u8 { bolt_lights(mut host, bi, x, y, z, 4) }
+        let struck = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.000001), z: floor_f64_i32(z) }
+        power_rod(mut host, struck)
+        clean_copper(mut host, struck)
+    }
+    host.storm.bolts[bi].life -= 1
+    if host.storm.bolts[bi].life < 0 {
+        if host.storm.bolts[bi].flashes == 0 {
+            remove_mob_at(mut slots, mut host, mi)
+            let _ = try host.storm.bolts.remove(bi)
+            return
+        }
+        if host.storm.bolts[bi].life < 0 - java_next_int(mut host.dice, 10) {
+            host.storm.bolts[bi].flashes -= 1
+            host.storm.bolts[bi].life = 1
+            bolt_lights(mut host, bi, x, y, z, 0)
+        }
+    }
+    if host.storm.bolts[bi].life >= 0 && !host.storm.bolts[bi].only_seen { bolt_hits(mut slots, mut host, bi, x, y, z) }
+}
+
+/// Fire where the bolt stands, and in `more` places beside it.
+///
+/// @derived net/minecraft/world/entity/LightningBolt.spawnFire
+priv fn bolt_lights(mut host: WorldHost, bi: u64, x: f64, y: f64, z: f64, more: i32) {
+    if host.storm.bolts[bi].only_seen || !host.rules.is_on("doFireTick") { return }
+    let at = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
+    for n in 0i32..=more {
+        let spot: mc_world.BlockPos = if n == 0 { at } else {
+            let dx: i32 = java_next_int(mut host.dice, 3) - 1
+            let dy: i32 = java_next_int(mut host.dice, 3) - 1
+            off(at, dx, dy, java_next_int(mut host.dice, 3) - 1)
+        }
+        if empty_at(host, spot) && fire_can_stand(host, spot) { let _ = put_state(mut host, spot, fire_for(host, spot, 0u32), 3u32) }
+    }
+}
+
+/// A rod gives power for eight ticks.
+///
+/// @derived net/minecraft/world/level/block/LightningRodBlock.onLightningStrike
+priv fn power_rod(mut host: WorldHost, at: mc_world.BlockPos) {
+    let state: u32 = get_block_or_air(host, at)
+    if short_name(state) != "lightning_rod" { return }
+    let on: u32 = with_flag(state, "powered", true)
+    let _ = put_state(mut host, at, on, 3u32)
+    update_neighbors_at(mut host, step(at, facing_of(state) ^ 1u64), mc_world.state_block_idx(on).to_u32(), NO_SIDE)
+    tick_later(mut host, at, on, 8i64, 0i8)
+    note_level_event(mut host, 3002, at, match shape_prop(state, "facing") { "west" | "east" => 0, "down" | "up" => 1, _ => 2 })
+}
+
+/// Lightning takes the green off the copper it strikes, and off some of the copper around by a few random walks.
+///
+/// @derived net/minecraft/world/entity/LightningBolt.clearCopperOnLightningStrike
+priv fn clean_copper(mut host: WorldHost, struck: mc_world.BlockPos) {
+    let state: u32 = get_block_or_air(host, struck)
+    let at: mc_world.BlockPos = if short_name(state) == "lightning_rod" { step(struck, facing_of(state) ^ 1u64) } else { struck }
+    let there: u32 = get_block_or_air(host, at)
+    let .Some(age) = copper_age(short_name(there)) else { return }
+    let bright: u32 = there
+    for _ in 0i32..age { bright = younger_copper(bright) }
+    let _ = put_state(mut host, at, bright, 3u32)
+    for _ in 0i32..java_next_int(mut host.dice, 3) + 3 {
+        let walk: mc_world.BlockPos = at
+        for _ in 0i32..java_next_int(mut host.dice, 8) + 1 {
+            let .Some(next) = clean_beside(mut host, walk) else { break }
+            walk = next
+        }
+    }
+}
+
+/// @derived net/minecraft/world/entity/LightningBolt.randomStepCleaningCopper
+priv fn clean_beside(mut host: WorldHost, from: mc_world.BlockPos) -> Option<mc_world.BlockPos> {
+    for _ in 0i32..10i32 {
+        let dx: i32 = java_next_int(mut host.dice, 3) - 1
+        let dy: i32 = java_next_int(mut host.dice, 3) - 1
+        let at = off(from, dx, dy, java_next_int(mut host.dice, 3) - 1)
+        let state: u32 = get_block_or_air(host, at)
+        let .Some(age) = copper_age(short_name(state)) else { continue }
+        if age > 0 { let _ = put_state(mut host, at, younger_copper(state), 3u32) }
+        note_level_event(mut host, 3002, at, -1)
+        return .Some(at)
+    }
+    .None
+}
+
+/// Sets a mob alight for `ticks`, unless it burns for longer already.
+///
+/// @derived net/minecraft/world/entity/Entity.igniteForTicks
+priv fn set_alight(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ticks: i32) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind, y): (i32, u8, f64) = (mv.id[mi], mv.kind[mi], mv.y[mi])
+    while host.mech.mob_exposure.len() <= mi { host.mech.mob_exposure.push(MobExposure { mob_id: 0, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 }) }
+    let held: MobExposure = host.mech.mob_exposure[mi]
+    let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: y, air: most_air(kind) } }
+    if e.fire_ticks >= ticks { return }
+    let was_lit: bool = e.fire_ticks > 0
+    e.fire_ticks = ticks
+    host.mech.mob_exposure[mi] = e
+    if !was_lit { show_flames(mut slots, eid, true) }
+}
+
+/// Copper one step brighter than it is.
+///
+/// @derived net/minecraft/world/level/block/WeatheringCopper.getPrevious
+priv fn younger_copper(state: u32) -> u32 {
+    let name: str = short_name(state)
+    let bare: str = name.replace("exposed_", "").replace("weathered_", "").replace("oxidized_", "")
+    let next: str = match copper_age(name) ?? 0 {
+        3 => "weathered_$bare",
+        2 => "exposed_$bare",
+        _ => if bare == "copper" { "copper_block" } else { bare.clone() },
+    }
+    as_was(next, state)
+}
+
+/// Whoever is within three blocks, up to six above, is struck.
+///
+/// @derived net/minecraft/world/entity/Entity.thunderHit
+priv fn bolt_hits(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64, x: f64, y: f64, z: f64) {
+    let bolt: i32 = host.storm.bolts[bi].eid
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.is_dead || slots[i].conn.game_mode == 3 { continue }
+        let (px, py, pz): (f64, f64, f64) = (slots[i].conn.x, slots[i].conn.y, slots[i].conn.z)
+        if abs_f64(px - x) >= 3.3 || abs_f64(pz - z) >= 3.3 || py >= y + 9.0 || py + 1.8 <= y - 3.0 { continue }
+        slots[i].conn.fire_ticks += 1
+        if slots[i].conn.fire_ticks == 0 { slots[i].conn.fire_ticks = 160 }
+        let _died: bool = apply_damage_to_player(mut slots, i, 5.0f32, DAMAGE_TYPE_LIGHTNING, 0, "was struck by lightning")
+    }
+    let near: Vec<i32> = []
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..mv.id.len() {
+        if mv.id[mi] == bolt || mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let wide: f64 = 3.0 + mob_width(mv.kind[mi]) / 2.0
+        if abs_f64(mv.x[mi] - x) >= wide || abs_f64(mv.z[mi] - z) >= wide || mv.y[mi] >= y + 9.0 || mv.y[mi] + mob_height(mv.kind[mi]) <= y - 3.0 { continue }
+        near.push(mv.id[mi])
+    }
+    for eid in near.view_of() { if host.mobs.find_index_by_id(eid) is .Some(mi) { bolt_hits_mob(mut slots, mut host, bi, mi, eid) } }
+    for di in 0u64..host.drops.items.len() {
+        let d = host.drops.items[di]
+        if d.dimension != DIM_OVERWORLD || abs_f64(d.x - x) >= 3.125 || abs_f64(d.z - z) >= 3.125 || d.y >= y + 9.0 || d.y + 0.25 <= y - 3.0 { continue }
+        host.drops.items[di].age_ticks = ITEM_DROP_LIFETIME_TICKS - 1
+    }
+}
+
+/// What a bolt makes of a mob: pigs become piglins, villagers witches, creepers are charged, a mooshroom changes colour, a turtle dies,
+/// and all others burn.
+///
+/// @derived net/minecraft/world/entity/animal/Pig.thunderHit
+/// @derived net/minecraft/world/entity/npc/Villager.thunderHit
+/// @derived net/minecraft/world/entity/monster/Creeper.thunderHit
+/// @derived net/minecraft/world/entity/animal/MushroomCow.thunderHit
+/// @derived net/minecraft/world/entity/animal/Turtle.thunderHit
+priv fn bolt_hits_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64, mi: u64, eid: i32) {
+    let bolt: i32 = host.storm.bolts[bi].eid
+    let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    let peace: bool = host.rules.difficulty == DIFFICULTY_PEACEFUL
+    match name {
+        "pig" => if !peace {
+            if turn_into(mut slots, mut host, mi, "zombified_piglin", false) is .Some(ni) {
+                let b = newborn(host, ni, 0.0f32)
+                set_gear(mut b.tags, MAIN_HAND, one_item("golden_sword"))
+                b.tags.set("PersistenceRequired", nbt_flag(true))
+                settle_born(mut host, ni, move b)
+            }
+            return
+        },
+        "villager" => if !peace {
+            if turn_into(mut slots, mut host, mi, "witch", false) is .Some(ni) {
+                let luck: f32 = luck_now(host)
+                let _ = give_birth(mut host, ni, .Conversion, luck, .None)
+                set_mob_tag(mut host, ni, "PersistenceRequired", nbt_flag(true))
+            }
+            return
+        },
+        "mooshroom" => {
+            if host.storm.bolts[bi].changed.contains(eid) { return }
+            host.storm.bolts[bi].changed.push(eid)
+            let kind: str = if pd_str(mob_tags(host, mi), "Type") == "brown" { "red" } else { "brown" }
+            set_mob_tag(mut host, mi, "Type", nbt_word(kind))
+            let out = std.bytes.Bytes.with_capacity(16u64)
+            write_varint(mut out, eid)
+            out.push_byte(17u8)
+            write_varint(mut out, 4)
+            write_string(mut out, kind)
+            out.push_byte(0xffu8)
+            send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+            let mv = host.mobs.mobs.view_of()
+            play_sound(mut slots, DIM_OVERWORLD, sound_id("entity.mooshroom.convert"), mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], 2.0f32, 1.0f32)
+            return
+        },
+        _ => {},
+    }
+    let deadly: f32 = if name == "turtle" { 1.0e30f32 } else { 5.0f32 }
+    if name != "turtle" { set_alight(mut slots, mut host, mi, 160) }
+    let hit = MobHit { target_eid: eid, dmg: deadly, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_LIGHTNING, cause_eid: 0, direct_eid: bolt }
+    let _ = strike_mob(mut slots, mut host, mi, hit, .None, true)
+    if name != "creeper" { return }
+    let .Some(now) = host.mobs.find_index_by_id(eid) else { return }
+    set_mob_tag(mut host, now, "powered", nbt_flag(true))
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, eid)
+    say_yes(mut out, 17u8)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, now, S2C_SET_ENTITY_DATA, out.view_of())
+}

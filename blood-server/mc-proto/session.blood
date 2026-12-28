@@ -109,8 +109,9 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
     // 1. VanillaPlayLoginS2C (0x2B) + Brigadier CommandsS2C (0x11) for stock tab completion
-    let login = encode_play_login_in(conn.entity_id, cfg.max_players, cfg.chunk_radius, conn.game_mode.to_u8(), host.rules.flat, conn.dimension, cfg.simulation_distance, host.seed)
+    let login = encode_play_login_in(conn.entity_id, cfg.max_players, cfg.chunk_radius, conn.game_mode.to_u8(), host.rules.flat, conn.dimension, cfg.simulation_distance, host.seed, host.rules)
     send_packet(mut conn, S2C_LOGIN, login.view_of())
+    conn.dies_untold = !host.rules.is_on("showDeathMessages")
     send_difficulty(mut conn, host.rules.difficulty)
     send_own_abilities(mut conn)
     send_permission_level(mut conn, host)
@@ -1260,7 +1261,6 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tick
 priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Stdio, std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
-    host.world_age += 1i64
     host.advance_day_time()
     let _mod_ticks: u64 = host.mods.fire_world_tick(host.world_age)
 
@@ -1284,6 +1284,7 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     step_falling_blocks(mut slots, mut host)
     step_moving_pieces(mut host)
     step_leaving(mut slots, mut host)
+    step_bolts(mut slots, mut host)
     // A mob feels what a bottle or a cloud did to it on its own next tick.
     step_mob_effects(mut slots, mut host)
     // Clients are told how every mob is before a bottle, a cloud or an arrow does anything to it.
@@ -1299,6 +1300,7 @@ priv fn step_running_world(mut slots: Vec<SessionSlot>, mut host: WorldHost) nee
     if night_spawned > 0u64 {
         host.entities_dirty = true
     }
+    step_visitors(mut slots, mut host)
 }
 
 /// A container changed by a command is shown with everything else its tick changed, not as the command runs.

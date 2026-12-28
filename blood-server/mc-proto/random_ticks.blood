@@ -86,12 +86,20 @@ pub fn WorldHost.rains(host: WorldHost) -> bool { host.rain_level.to_f64() > 0.2
 /// @derived net/minecraft/world/level/Level.isThundering
 pub fn WorldHost.thunders(host: WorldHost) -> bool { (host.thunder_level * host.rain_level).to_f64() > 0.9 }
 
-/// Counts down to the next change of weather and says what it should be now.
+/// A column of a chunk, by the level's own row of places.
+///
+/// @derived net/minecraft/world/level/Level.getBlockRandomPos
+fn RandomTickState.somewhere(mut rt: RandomTickState, cp: mc_world.ChunkPos) -> (i32, i32) {
+    rt.rng_state = mc_world.next_place(rt.rng_state)
+    (cp.x * 16 + ((rt.rng_state >> 2u64) & 15u64).to_i32(), cp.z * 16 + ((rt.rng_state >> 10u64) & 15u64).to_i32())
+}
+
+/// Counts down to the next change of weather and says what it should be now: rain keeps off for half a day to a week and lasts half a
+/// day to a day, thunder as long to come and three to thirteen minutes to go.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.advanceWeatherCycle
 @budget(max_heap_allocs: 0)
-@overflow(wrap)
-priv fn RandomTickState.turn_weather(mut rt: RandomTickState, raining: bool, thundering: bool) -> (bool, bool) {
+priv fn RandomTickState.turn_weather(mut rt: RandomTickState, mut dice: JavaRandom, raining: bool, thundering: bool) -> (bool, bool) {
     if rt.clear_weather_ticks > 0 {
         rt.clear_weather_ticks -= 1
         rt.thunder_ticks = if thundering { 0 } else { 1 }
@@ -103,15 +111,13 @@ priv fn RandomTickState.turn_weather(mut rt: RandomTickState, raining: bool, thu
         rt.thunder_ticks -= 1
         if rt.thunder_ticks == 0 { thunder = !thunder }
     } else {
-        rt.rng_state = rt_next_u64(rt.rng_state)
-        rt.thunder_ticks = if thunder { 3_600 + (rt.rng_state % 12_001u64).to_i32() } else { 12_000 + (rt.rng_state % 168_001u64).to_i32() }
+        rt.thunder_ticks = if thunder { 3_600 + java_next_int(mut dice, 12_001) } else { 12_000 + java_next_int(mut dice, 168_001) }
     }
     if rt.rain_ticks > 0 {
         rt.rain_ticks -= 1
         if rt.rain_ticks == 0 { rain = !rain }
     } else {
-        rt.rng_state = rt_next_u64(rt.rng_state)
-        rt.rain_ticks = if rain { 12_000 + (rt.rng_state % 12_001u64).to_i32() } else { 12_000 + (rt.rng_state % 168_001u64).to_i32() }
+        rt.rain_ticks = if rain { 12_000 + java_next_int(mut dice, 12_001) } else { 12_000 + java_next_int(mut dice, 168_001) }
     }
     (rain, thunder)
 }
@@ -134,7 +140,7 @@ priv fn send_weather(mut conn: ConnState, host: WorldHost) {
 pub fn step_weather_cycle(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> bool {
     let rained: bool = host.rains()
     if host.rules.is_on("doWeatherCycle") {
-        let (rain, thunder) = host.random_ticks.turn_weather(host.weather_rain, host.weather_thunder)
+        let (rain, thunder) = host.random_ticks.turn_weather(mut host.dice, host.weather_rain, host.weather_thunder)
         host.weather_rain = rain
         host.weather_thunder = thunder
     }
@@ -192,40 +198,50 @@ pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost)
     applied
 }
 
+/// What a chunk of dimension `dim`, which is the one swapped in, does in a tick by itself: the weather's part, then its blocks'.
+///
+/// @derived net/minecraft/server/level/ServerLevel.tickChunk
+fn tick_chunk(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, cp: mc_world.ChunkPos, speed: u32) -> u64 needs { std.sys.Fs } {
+    if dim == DIM_OVERWORLD { weather_chunk(mut slots, mut host, cp, speed) }
+    if speed == 0u32 { return 0u64 }
+    let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { return 0u64 }
+    let (next_rng, drawn, hits): (u64, u64, u64) = Shared.with_mutex(bucket.handle) { mut r =>
+        r.sample_chunk_random_ticks_zero_alloc(
+            cp,
+            speed,
+            host.random_ticks.rng_state,
+            mut host.random_ticks.sample_buf.slice_mut(0u64, RANDOM_TICK_SAMPLE_CAP),
+            0u64,
+        )
+    }
+    bucket.release()
+    host.random_ticks.rng_state = next_rng
+    host.random_ticks.total_random_ticks += drawn
+    let done: u64 = 0u64
+    for i in 0u64..hits {
+        let hit = host.random_ticks.sample_buf[i]
+        // An earlier one may have changed it.
+        let now: u32 = get_block_or_air(host, hit.pos)
+        if now != hit.state_id && !mc_world.is_random_tickable_state(now) { continue }
+        random_tick(mut host, hit.pos, now)
+        done += 1u64
+    }
+    done
+}
+
 /// `randomTickSpeed` samples per non-empty section of the chunks around `dim`'s players, which is
 /// the dimension swapped in.
 ///
 /// @derived net/minecraft/server/level/ServerChunkCache.tickChunks
 priv fn random_ticks_here(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8) -> u64 needs { std.sys.Fs } {
     let speed: u32 = std.num.min(host.rules.number("randomTickSpeed"), 4096u64).to_u32()
-    if speed == 0u32 || host.chunk_cache.len() == 0u64 {
-        return 0u64
-    }
+    if host.chunk_cache.len() == 0u64 { return 0u64 }
 
     let done: u64 = 0u64
     for ci in 0u64..host.chunk_cache.len() {
         let cp = mc_world.ChunkPos { x: host.chunk_cache[ci].cx, z: host.chunk_cache[ci].cz }
         if !chunk_near_a_player(slots.view_of(), dim, cp.x, cp.z) { continue }
-        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
-        let (next_rng, drawn, hits): (u64, u64, u64) = Shared.with_mutex(bucket.handle) { mut r =>
-            r.sample_chunk_random_ticks_zero_alloc(
-                cp,
-                speed,
-                host.random_ticks.rng_state,
-                mut host.random_ticks.sample_buf.slice_mut(0u64, RANDOM_TICK_SAMPLE_CAP),
-                0u64,
-            )
-        }
-        bucket.release()
-        host.random_ticks.rng_state = next_rng
-        host.random_ticks.total_random_ticks += drawn
-        for i in 0u64..hits {
-            let hit = host.random_ticks.sample_buf[i]
-            // An earlier one may have changed it.
-            if get_block_or_air(host, hit.pos) != hit.state_id { continue }
-            random_tick(mut host, hit.pos, hit.state_id)
-            done += 1u64
-        }
+        done += tick_chunk(mut slots, mut host, dim, cp, speed)
     }
     done
 }
