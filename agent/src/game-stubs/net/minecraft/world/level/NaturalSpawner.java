@@ -20,6 +20,6 @@ public final class NaturalSpawner {
         public final LocalMobCapCalculator localMobCapCalculator = null;
         public boolean mchyper$may(EntityType<?> t, BlockPos p, ChunkAccess c) { return false; }
         public void mchyper$spawned(Mob m, ChunkAccess c) { }
-        public boolean canSpawnForCategory(MobCategory c, ChunkPos p) { return false; }
+        public boolean mchyper$open$canSpawnForCategory(MobCategory c, ChunkPos p) { return false; }
     }
 }
