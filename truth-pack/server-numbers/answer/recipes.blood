@@ -1,0 +1,40 @@
+/// Crafts, cooks, cuts and smiths what vanilla was asked for (`ask/AskRecipes.java`) with the server's own recipe book.
+namespace mc_proto
+
+/// The rest of a recipe question, answered from the book the world crafts by.
+fn Asking.recipe(mut a: Asking, books: BookStore, mut out: std.bytes.Bytes) {
+    let book = books.recipes
+    let how: str = a.word()
+    if how == "craft" {
+        let side: u64 = a.number().to_u64()
+        let grid: Vec<ItemStack> = []
+        for name in a.word().split(",") { grid.push(asked_cell(name)) }
+        let .Some(made) = evaluate_crafting_grid(grid.view_of(), side, book) else { return }
+        out.push_str(asked_stack(made, books.extras))
+        // Taking it leaves a bucket or a bottle where one was used up.
+        consume_grid(mut grid, side * side, mut [])
+        for i in 0u64..side * side { if !grid[i].is_empty() { out.push_str(" | $i ${asked_stack(grid[i], books.extras)}") } }
+    } else if how == "cook" {
+        let cooker: u8 = match a.word() {
+            "smelting" => COOK_SMELTING,
+            "blasting" => COOK_BLASTING,
+            "smoking" => COOK_SMOKING,
+            // The book has no kind for a campfire yet.
+            _ => 0u8,
+        }
+        if book.cooked(asked_cell(a.word()).item_id, cooker) is .Some(r) { out.push_str("${asked_stack(r.made, books.extras)} ${r.ticks}") }
+    } else if how == "cut" {
+        let all = book.cuts_of(asked_cell(a.word()).item_id)
+        for i in 0u64..all.len() {
+            if i > 0u64 { out.push_byte(32u8) }
+            out.push_str(asked_stack(all[i], books.extras))
+        }
+    } else if how == "smith" {
+        let (template, base, addition) = (asked_cell(a.word()), asked_cell(a.word()), asked_cell(a.word()))
+        // As the smithing window does: a recipe that makes something, else a trim.
+        let made: ItemStack = if book.smithed(template.item_id, base.item_id, addition.item_id) is .Some(st) { ItemStack { item_id: st.item_id, count: st.count, data: base.data } } else { trimmed(template, base, addition) }
+        if !made.is_empty() { out.push_str(asked_stack(made, books.extras)) }
+    }
+}
+
+priv fn asked_cell(name: str) -> ItemStack { if name == "-" { ItemStack.empty() } else { asked_item(name) } }
