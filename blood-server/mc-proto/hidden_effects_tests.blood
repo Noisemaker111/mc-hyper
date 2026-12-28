@@ -1,0 +1,29 @@
+namespace mc_proto
+
+test "weaker potions count down while hidden and resume across a save" {
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    carry_effect(mut slots, 0u64, ActiveEffect { id: 0, amplifier: 1, ticks: 4 })
+    carry_effect(mut slots, 0u64, ActiveEffect { id: 0, amplifier: 0, ticks: 7 })
+    carry_effect(mut slots, 0u64, ActiveEffect { id: 0, amplifier: 2, ticks: 2 })
+    step_effects(mut slots)
+    assert effect_level(slots[0].conn, 0) == 3
+    let root = anvil.NbtCompound.new()
+    root.push("active_effects", player_effects_tag(slots[0].conn, []))
+    clear_effects(mut slots[0].conn)
+    assert slots[0].conn.hidden_effects.is_empty()
+    read_effects(root, [], mut slots[0].conn.effects)
+    read_hidden_effects(root, [], mut slots[0].conn)
+    step_effects(mut slots)
+    assert effect_level(slots[0].conn, 0) == 2
+    assert slots[0].conn.effects[0].ticks == 2
+    step_effects(mut slots)
+    step_effects(mut slots)
+    assert effect_level(slots[0].conn, 0) == 1
+    assert slots[0].conn.effects[0].ticks == 3
+    carry_effect(mut slots, 0u64, ActiveEffect { id: 0, amplifier: 1, ticks: -1 })
+    step_effects(mut slots)
+    assert slots[0].conn.effects[0].ticks == -1
+    assert slots[0].conn.hidden_effects.is_empty()
+}
