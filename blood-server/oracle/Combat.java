@@ -1,5 +1,6 @@
 // Writes ../mc-proto/combat_1211.blood: each block's step sound, the
-// attribute changes each item makes when held or worn, and a player's own attributes, as 1.21.1's own code gives them.
+// attribute changes each item makes when held or worn, and the walking speed and health every living thing
+// starts with, and a player's own, as 1.21.1's own code gives them.
 //   java -cp <mojang-named 1.21.1 jar>:<server libraries> Combat.java <out.blood>
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -8,17 +9,20 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.component.ItemAttributeModifiers;
 import net.minecraft.world.level.block.Block;
 
 public class Combat {
+    @SuppressWarnings("unchecked")
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        List<String> steps = new ArrayList<>(), items = new ArrayList<>();
+        List<String> steps = new ArrayList<>(), items = new ArrayList<>(), living = new ArrayList<>();
         Map<String, List<String>> bySound = new TreeMap<>();
         for (Block block : BuiltInRegistries.BLOCK) {
             var type = block.defaultBlockState().getSoundType();
@@ -36,6 +40,13 @@ public class Combat {
                     + " " + e.modifier().operation().id() + " " + e.slot().getSerializedName());
             }
             if (!made.isEmpty()) items.add(BuiltInRegistries.ITEM.getKey(item).getPath() + "=" + String.join(",", made));
+        }
+        for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+            if (!DefaultAttributes.hasSupplier(type)) continue;
+            var base = DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) type);
+            living.add(EntityType.getKey(type).getPath() + "=" + (base.hasAttribute(Attributes.MOVEMENT_SPEED) ? base.getBaseValue(Attributes.MOVEMENT_SPEED) : 0)
+                + " " + base.getBaseValue(Attributes.MAX_HEALTH)
+                + " " + (base.hasAttribute(Attributes.ATTACK_DAMAGE) ? base.getBaseValue(Attributes.ATTACK_DAMAGE) : 0));
         }
         var own = DefaultAttributes.getSupplier(EntityType.PLAYER);
         List<String> ids = new ArrayList<>(), bases = new ArrayList<>();
@@ -59,6 +70,11 @@ public class Combat {
                 /// @derived net/minecraft/world/item/component/ItemAttributeModifiers
                 const ITEM_ATTRIBUTES_1211: str = "%s"
 
+                /// `kind=walking-speed health attack-damage` for everything that lives.
+                ///
+                /// @derived net/minecraft/world/entity/ai/attributes/DefaultAttributes
+                const LIVING_ATTRIBUTES_1211: str = "%s"
+
                 /// The attributes of a player that clients are told of, and what each is to begin with.
                 ///
                 /// @derived net/minecraft/world/entity/player/Player.createAttributes
@@ -66,9 +82,9 @@ public class Combat {
 
                 /// @derived net/minecraft/world/entity/player/Player.createAttributes
                 const PLAYER_BASES_1211: [f64; %d] = [%s]
-                """.formatted(String.join("|", steps), String.join("|", items),
+                """.formatted(String.join("|", steps), String.join("|", items), String.join("|", living),
                     ids.size(), String.join(", ", ids), bases.size(), String.join(", ", bases));
         Files.writeString(Path.of(args[0]), out);
-        System.out.println(steps.size() + " step sounds, " + items.size() + " items");
+        System.out.println(steps.size() + " step sounds, " + items.size() + " items, " + living.size() + " living things");
     }
 }
