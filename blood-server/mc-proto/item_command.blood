@@ -1,4 +1,4 @@
-/// `/item replace`: puts a stack in one slot of a player or of a container.
+/// Command slots, copying and modifying items on entities and in containers.
 ///
 /// @derived net/minecraft/server/commands/ItemCommands
 namespace mc_proto
@@ -28,7 +28,7 @@ priv fn named_stack(tokens: [str], mut host: WorldHost) -> Result<ItemStack, str
     if name == "air" || name == "minecraft:air" { return .Ok(ItemStack.empty()) }
     let .Some(item_id) = host.books.pack.item_named(name) else { return .Err(refused("argument.item.id.invalid", [name.clone()])) }
     let stack = host.books.pack.stack(item_id, count.to_i32(), data)
-    if stack.count > stack.limit() { return .Err("${full_id(name)} can only stack up to ${stack.limit()}") }
+    if stack.count > stack.limit() { return .Err(refused("arguments.item.overstacked", [full_id(name), "${stack.limit()}"])) }
     .Ok(stack)
 }
 
@@ -99,72 +99,6 @@ fn write_entity_slot(p: Picked, id: u64, stack: ItemStack, mut slots: Vec<Sessio
     .Some(true)
 }
 
-/// `/item replace entity <players> <slot> with <item> [<count>]` and `/item replace block <x y z> ...`.
-///
-/// @derived net/minecraft/server/commands/ItemCommands.setEntityItem
-pub fn item_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
-    let usage: str = "Usage: /item replace <entity <targets>|block <x> <y> <z>> <slot> with <item> [<count>]"
-    if tokens.len() < 7u64 || tokens[1] != "replace" { return usage }
-    let block: bool = tokens[2] == "block"
-    if !block && tokens[2] != "entity" { return usage }
-    let slot_word: u64 = if block { 6u64 } else { 4u64 }
-    if tokens.len() < slot_word + 3u64 || tokens.len() > slot_word + 4u64 { return usage }
-    if tokens[slot_word + 1u64] != "with" { return "This server cannot copy from another slot yet: use `with <item>`" }
-    let slot: str = tokens[slot_word]
-    let stack: ItemStack = match named_stack(tokens[slot_word + 2u64..tokens.len()], mut host) {
-        .Ok(st) => st,
-        .Err(why) => return why.clone(),
-    }
-    let shown: str = host.books.stack_words(stack)
-    if block { return fill_block_slot(actor, tokens, slot, stack, shown, mut slots, mut host) }
-    let targets = match players_named(slots, tokens[3], actor, host) {
-        .Ok(found) => found.clone(),
-        .Err(why) => return why.clone(),
-    }
-    let done: Vec<u64> = []
-    let has_slot = false
-    for who in targets.view_of() {
-        let .Some(id) = command_slot(slot) else { continue }
-        let .Some(took) = write_player_slot(mut slots[who].conn, id, stack) else { continue }
-        has_slot = true
-        if !took { continue }
-        done.push(who)
-        if (id < 36u64 || id == 98u64) && slots[who].conn.open_window_id == 0u8 {
-            let at = if id == 98u64 { slots[who].conn.held_slot.to_u64() } else { id }
-            sync_hotbar_slot(mut slots[who].conn, at, host.books)
-        } else { sync_inventory(mut slots[who].conn, host) }
-    }
-    if !has_slot { return if slot.starts_with("enderchest.") { "This server cannot reach into an ender chest yet" } else { refused("commands.item.target.no_such_slot", [slot.clone()]) } }
-    if done.is_empty() { return refused("commands.item.target.no_changed.known_item", [shown.clone(), slot.clone()]) }
-    told_each(slots, done.view_of(), "commands.item.entity.set.success", ["%", shown])
-}
-
-/// @derived net/minecraft/server/commands/ItemCommands.setBlockItem
-priv fn fill_block_slot(actor: Option<u64>, tokens: [str], slot: str, stack: ItemStack, shown: str, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
-    let (bx, by, bz, dim): (f64, f64, f64, u8) = match actor {
-        .Some(who) => (slots[who].conn.x.floor(), slots[who].conn.y.floor(), slots[who].conn.z.floor(), slots[who].conn.dimension),
-        .None => (host.spawn_x.floor(), host.spawn_y.floor(), host.spawn_z.floor(), DIM_OVERWORLD),
-    }
-    let (.Some(x), .Some(y), .Some(z)) = (coordinate(tokens[3], bx, false), coordinate(tokens[4], by, false), coordinate(tokens[5], bz, false)) else { return "Expected a block position" }
-    let pos = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }
-    let read = try host.get_block_in_dim(dim, pos)
-    let .Ok(state) = read else { return "That position is not loaded" }
-    let .Some(kind) = block_entity_kind_for_state(state) else { return refused("commands.item.target.not_a_container", ["${pos.x}", "${pos.y}", "${pos.z}"]) }
-    host.swap_dim(dim)
-    let e: u64 = host.block_entities.ensure_at(pos, kind)
-    let at: Option<u64> = slot_in(slot, "container.", host.block_entities.entries[e].slots.len())
-    let empty: bool = host.block_entities.entries[e].slots.is_empty()
-    if at is .Some(i) {
-        host.block_entities.entries[e].slots[i] = stack
-        host.block_entities.entries[e].dirty_save = true
-    }
-    host.swap_dim(dim)
-    if empty { return refused("commands.item.target.not_a_container", ["${pos.x}", "${pos.y}", "${pos.z}"]) }
-    if at.is_none() { return refused("commands.item.target.no_such_slot", [slot.clone()]) }
-    refresh_container(mut slots, dim, pos)
-    worded("commands.item.block.set.success", ["${pos.x}", "${pos.y}", "${pos.z}", shown.clone()])
-}
-
 fn refresh_container(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos) {
     // Whoever has it open sees it, from either half of a double chest.
     for i in 0u64..slots.len() {
@@ -173,4 +107,223 @@ fn refresh_container(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPo
         let apart: i64 = (open.x - pos.x).to_i64() * (open.x - pos.x).to_i64() + (open.z - pos.z).to_i64() * (open.z - pos.z).to_i64()
         if open.y == pos.y && apart <= 1i64 { slots[i].conn.window_owed = true }
     }
+}
+
+/// @derived net/minecraft/world/entity/player/Player.getSlot
+fn read_entity_slot(p: Picked, id: u64, slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<ItemStack> {
+    if p.player_slot() is .Some(i) {
+        let conn = slots[i].conn
+        if id < 36u64 { return .Some(conn.hotbar[id]) }
+        if id == 98u64 { return .Some(held_stack(conn)) }
+        if id == 99u64 { return .Some(conn.offhand) }
+        if id >= 100u64 && id <= 103u64 { return .Some(conn.armor[103u64 - id]) }
+        if id >= 200u64 && id - 200u64 < conn.menu.ender.len() { return .Some(conn.menu.ender[id - 200u64]) }
+        if id == 499u64 { return .Some(conn.carried) }
+        if id >= 500u64 && id < 504u64 { return .Some(conn.craft_grid[id - 500u64]) }
+    } else if p.among is .Mobs && id >= 98u64 && id <= 103u64 && host.mobs.find_index_by_id(p.id) is .Some(mi) {
+        let gear = mob_gear_in(mob_tags(host, mi), id - 98u64)
+        return .Some(read_slot(gear, mut host.books))
+    }
+    .None
+}
+
+/// @derived net/minecraft/server/commands/ItemCommands.getContainer
+fn command_container(asker: Asker, t: [str], source: bool, mut host: WorldHost) -> Result<(mc_world.BlockPos, u64), str> {
+    let .Some(pos) = block_argument(t, asker) else { return .Err(refused("argument.pos.invalid", [])) }
+    let state = host.get_block_in_dim(asker.dim, pos) catch { _ => return .Err(refused("argument.pos.unloaded", [])) }
+    if block_entity_kind_for_state(state) is .Some(kind) && kind.holds_stacks() {
+        host.swap_dim(asker.dim)
+        let at = host.block_entities.ensure_at(pos, kind)
+        host.swap_dim(asker.dim)
+        return .Ok((pos, at))
+    }
+    let side = if source { "source" } else { "target" }
+    .Err(refused("commands.item.$side.not_a_container", ["${pos.x}", "${pos.y}", "${pos.z}"]))
+}
+
+/// @derived net/minecraft/server/commands/ItemCommands.getBlockItem
+/// @derived net/minecraft/server/commands/ItemCommands.getEntityItem
+fn copy_slot(asker: Asker, t: [str], id: u64, slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<ItemStack, str> {
+    if t[0] == "entity" {
+        let found = match entities_named(slots, t[1], asker, host) { .Ok(f) => f, .Err(why) => return .Err(why) }
+        if found.len() != 1u64 { return .Err(refused("argument.entity.toomany", [])) }
+        if read_entity_slot(found[0], id, slots, mut host) is .Some(stack) { return .Ok(stack) }
+    } else {
+        let (_, at) = match command_container(asker, t[1u64..t.len()], true, mut host) { .Ok(pair) => pair, .Err(why) => return .Err(why) }
+        host.swap_dim(asker.dim)
+        let cells = host.block_entities.entries[at].slots
+        let stack: Option<ItemStack> = if id < cells.len() { .Some(cells[id]) } else { .None }
+        host.swap_dim(asker.dim)
+        if stack is .Some(st) { return .Ok(st) }
+    }
+    .Err(refused("commands.item.source.no_such_slot", ["$id"]))
+}
+
+/// Inline modifiers use the same functions as a data pack, written as SNBT on the command line.
+/// @derived net/minecraft/commands/arguments/ResourceOrIdArgument
+priv fn item_modifier(text: str, data: LootData) -> Option<Vec<u8>> {
+    if text.starts_with("{") || text.starts_with("[") {
+        let cursor = 0u64
+        let .Some(tag) = snbt_value(text, mut cursor, 0u64) else { return .None }
+        if cursor != text.len() { return .None }
+        let raw = std.bytes.Bytes.new()
+        push_json(mut raw, tag)
+        return .Some(std.bytes.Bytes.into_vec(move raw))
+    }
+    let key = full_id(text).replace(":", ":item_modifier/")
+    if data.files.get_view(key) is .Some(raw) { return .Some(raw.view_of().to_vec()) }
+    .None
+}
+
+/// @derived net/minecraft/world/level/storage/loot/functions/SequenceFunction.run
+priv fn apply_modifier(data: LootData, raw: [u8], mut stack: ItemStack, mut ctx: LootContext) fails { std.json.Bad } {
+    let f = std.json.Cursor.new(raw)
+    if f.kind()? == std.json.Kind.Array {
+        loop {
+            let .Some(one) = f.next_elem()? else { break }
+            apply(data, one, mut stack, mut ctx)?
+        }
+    } else { apply(data, f, mut stack, mut ctx)? }
+}
+
+/// @derived net/minecraft/server/commands/ItemCommands.applyModifier
+priv fn modify_slot(stack: ItemStack, raw: [u8], mut host: WorldHost) -> Result<ItemStack, str> {
+    if raw.is_empty() { return .Ok(stack) }
+    let ctx = LootContext { rng: world_random(mut host.mech) }
+    let made = stack
+    let result = try apply_modifier(host.loot, raw, mut made, mut ctx)
+    if result.is_err() || !ctx.unbuilt.is_empty() { return .Err(cannot("Unsupported item modifier")) }
+    if made.is_empty() { return .Ok(ItemStack.empty()) }
+    made.count = std.num.min(made.count, made.limit())
+    if made.data.extra < 0 { made.data.extra = host.books.extras.stored(ctx.carried[(-made.data.extra - 1).to_i64().to_u64()]) }
+    .Ok(made)
+}
+
+/// @derived net/minecraft/commands/arguments/SlotArgument.parse
+fn unknown_slot(t: [str], at: u64) -> str {
+    let rest = if at + 1u64 == t.len() { "" } else { " ${joined(t, at + 1u64)}" }
+    argument_failure(joined(t[0u64..at + 1u64], 0u64), rest, "slot.unknown", [t[at].clone()])
+}
+
+/// @derived net/minecraft/server/commands/ItemCommands.register
+pub fn item_command(asker: Asker, t: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let n = t.len()
+    let line = joined(t, 0u64)
+    if n < 6u64 { return unfinished_command(line) }
+    let modify = t[1] == "modify"
+    if !modify && t[1] != "replace" || t[2] != "block" && t[2] != "entity" { return unknown_command(line) }
+    let block = t[2] == "block"
+    let dest = if block { 6u64 } else { 4u64 }
+    if n < dest + 2u64 { return unfinished_command(line) }
+    let .Some(id) = command_slot(t[dest]) else { return unknown_slot(t, dest) }
+    let next = dest + 1u64
+    let raw: Vec<u8> = []
+    let stack = ItemStack.empty()
+    let source: Option<(u64, u64)> = .None
+    if !modify && t[next] == "with" {
+        if n < next + 2u64 || n > next + 3u64 { return unfinished_command(line) }
+        let item = t[next + 1u64].split("[")[0].clone()
+        if host.books.pack.item_named(item).is_none() && plain_name(item) != "air" {
+            return argument_failure("${joined(t[0u64..next + 1u64], 0u64)} ", joined(t, next + 1u64), "argument.item.id.invalid", [full_id(item)])
+        }
+        if n == next + 3u64 {
+            let number = t[next + 2u64]
+            let amount = std.num.parse_i64(number) catch { _ => return argument_failure(line, "", "parsing.int.invalid", [number.clone()]) }
+            if amount < 1i64 || amount > 99i64 {
+                let low = amount < 1i64
+                return argument_failure("${joined(t[0u64..next + 2u64], 0u64)} ", number, if low { "argument.integer.low" } else { "argument.integer.big" }, [if low { "1" } else { "99" }, number.clone()])
+            }
+        }
+        host.command_value = .Some(0)
+        stack = match named_stack(t[next + 1u64..n], mut host) { .Ok(st) => st, .Err(why) => return why }
+    } else {
+        let modifier = next
+        let src_id = 0u64
+        if !modify {
+            if t[next] != "from" || n <= next + 1u64 { return unfinished_command(line) }
+            let kind = t[next + 1u64]
+            if kind != "block" && kind != "entity" { return unknown_command(line) }
+            let src = next + (if kind == "block" { 5u64 } else { 3u64 })
+            if src >= n { return unfinished_command(line) }
+            let .Some(place) = command_slot(t[src]) else { return unknown_slot(t, src) }
+            src_id = place
+            modifier = src + 1u64
+        }
+        if modifier < n {
+            let word = joined(t, modifier)
+            let .Some(data) = item_modifier(word, host.loot) else {
+                return argument_failure(line, "", "argument.resource_or_id.failed_to_parse", ["Failed to get element ResourceKey[minecraft:item_modifier / ${full_id(word)}]"])
+            }
+            raw = move data
+        }
+        host.command_value = .Some(0)
+        if !modify { source = .Some((src_id, modifier)) }
+    }
+    // Destination selectors resolve before reading a source slot, even when that slot does not exist.
+    let targets: Vec<Picked> = []
+    if !block {
+        targets = match entities_named(slots, t[3], asker, host) { .Ok(f) => f, .Err(why) => return why }
+    }
+    if source is .Some((src_id, end)) {
+        let copy = match copy_slot(asker, t[next + 1u64..end], src_id, slots, mut host) { .Ok(st) => st, .Err(why) => return why }
+        stack = match modify_slot(copy, raw.view_of(), mut host) { .Ok(st) => st, .Err(why) => return why }
+    }
+    if block {
+        let (pos, at) = match command_container(asker, t[3u64..dest], false, mut host) { .Ok(pair) => pair, .Err(why) => return why }
+        host.swap_dim(asker.dim)
+        if id >= host.block_entities.entries[at].slots.len() {
+            host.swap_dim(asker.dim)
+            return refused("commands.item.target.no_such_slot", ["$id"])
+        }
+        if modify {
+            let old = host.block_entities.entries[at].slots[id]
+            stack = match modify_slot(old, raw.view_of(), mut host) {
+                .Ok(st) => st,
+                .Err(why) => { host.swap_dim(asker.dim); return why },
+            }
+        }
+        host.block_entities.entries[at].slots[id] = stack
+        host.block_entities.entries[at].dirty_save = true
+        if host.block_entities.entries[at].kind == .Bookshelf { shelf_changed(mut host, at, id) }
+        host.swap_dim(asker.dim)
+        refresh_container(mut slots, asker.dim, pos)
+        host.command_value = .Some(1)
+        return worded("commands.item.block.set.success", ["${pos.x}", "${pos.y}", "${pos.z}", host.books.stack_words(stack)])
+    }
+    let changed = 0i32
+    let name: str = ""
+    for p in targets.view_of() {
+        if modify {
+            let .Some(old) = read_entity_slot(p, id, slots, mut host) else { continue }
+            stack = match modify_slot(old, raw.view_of(), mut host) { .Ok(st) => st, .Err(why) => return why }
+        }
+        if write_entity_slot(p, id, stack, mut slots, mut host) != .Some(true) { continue }
+        name = p.name.clone()
+        changed += 1
+    }
+    host.command_value = .Some(changed)
+    let shown = host.books.stack_words(stack)
+    if changed == 0 {
+        if modify { return refused("commands.item.target.no_changes", ["$id"]) }
+        return refused("commands.item.target.no_changed.known_item", [shown, "$id"])
+    }
+    if changed == 1 { return worded("commands.item.entity.set.success.single", [name, shown]) }
+    worded("commands.item.entity.set.success.multiple", ["$changed", shown])
+}
+
+test "item copies a held stack through a named modifier without changing the source" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.username = "builder"
+    slots[0].conn.hotbar[0] = stack_named("apple", 2)
+    let who = asker_of(slots, .Some(0u64), host)
+    host.loot.files.insert("demo:item_modifier/more", std.bytes.of_str(r#"[{"function":"minecraft:set_count","count":4,"add":true}]"#))
+    let line = "item replace entity @s inventory.0 from entity @s weapon.mainhand demo:more"
+    let reply = item_command(who, line.split(" ").view_of(), mut slots, mut host)
+    assert !is_refused(reply) && host.command_value == .Some(1)
+    assert slots[0].conn.hotbar[9].count == 6
+    assert slots[0].conn.hotbar[0].count == 2
+    host.release()
 }
