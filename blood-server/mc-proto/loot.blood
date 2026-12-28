@@ -8,7 +8,7 @@ namespace mc_proto
 ///
 /// @derived net/minecraft/world/RandomSequences
 pub struct LootData {
-    /// JSON by `<namespace>:<kind>/<path>`: `minecraft:loot_table/blocks/wheat`, `minecraft:tags/item/...`.
+    /// JSON by `<namespace>:<kind>/<path>`: `minecraft:loot_table/blocks/wheat`, `minecraft:tags/item/...`, `minecraft:advancement/story/root`.
     pub files: Map<str, Vec<u8>>
     pub world_seed: u64
     pub sequences: Map<str, worldgen.Xoroshiro128PlusPlus>
@@ -68,6 +68,11 @@ pub struct LootContext {
     /// What the rolled stacks hold beside what `ItemData` does: a stack's `extra` of -n is the n-th here
     /// until `LootData.roll_with` has a store to put it in.
     pub carried: Vec<anvil.NbtCompound> = []
+    /// For an advancement's conditions: who is asked about, where the player stands, and the places round where it
+    /// happened by how far off they are.
+    pub this: Vec<Seen> = []
+    pub seen_from: Spot = Spot {}
+    pub around: Vec<((i32, i32, i32), Spot)> = []
 }
 
 /// One entry a pool may pick.
@@ -113,9 +118,11 @@ priv fn loot_file(name: str) -> str {
     let rest: str = name[from..name.len() - 5u64].clone()
     let cut: u64 = rest.find("/") catch { NotFound => return "" }
     let kind: str = rest[cut + 1u64..rest.len()].clone()
-    let folders: [(str, str); 9] = [
+    let folders: [(str, str); 15] = [
         ("loot_table/", "loot_table/"), ("loot_tables/", "loot_table/"), ("tags/item/", "tags/item/"), ("tags/items/", "tags/item/"),
         ("tags/entity_type/", "tags/entity_type/"), ("tags/entity_types/", "tags/entity_type/"), ("tags/enchantment/", "tags/enchantment/"), ("tags/instrument/", "tags/instrument/"), ("predicate/", "predicate/"),
+        ("tags/block/", "tags/block/"), ("tags/blocks/", "tags/block/"), ("tags/worldgen/biome/", "tags/worldgen/biome/"), ("tags/worldgen/structure/", "tags/worldgen/structure/"),
+        ("advancement/", "advancement/"), ("advancements/", "advancement/"),
     ]
     for (theirs, ours) in folders {
         if kind.starts_with(theirs) { return "${rest[0u64..cut]}:$ours${kind[theirs.len()..kind.len()]}" }
@@ -123,7 +130,7 @@ priv fn loot_file(name: str) -> str {
     ""
 }
 
-/// Takes the loot tables, tags and predicates out of the jar of any release, over any of the same name;
+/// Takes the loot tables, tags, predicates and advancements out of the jar of any release, over any of the same name;
 /// returns how many tables it had.
 ///
 /// @derived net/minecraft/server/ReloadableServerRegistries.reload
@@ -397,6 +404,10 @@ priv fn item_fits(data: LootData, want: std.json.Cursor, item: ItemStack, mut ct
     let .Some(parts) = want.opt_field("predicates")? else { return true }
     loop {
         let .Some(part) = parts.next_field()? else { return true }
+        if part.key_str()? == "minecraft:jukebox_playable" {
+            if !item_name_1211(item.item_id).starts_with("music_disc_") { return false }
+            continue
+        }
         if part.key_str()? != "minecraft:enchantments" {
             ctx.unbuilt.push("item predicate ${part.key_str()?}")
             return false
@@ -520,6 +531,7 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
             }
         },
         "location_check" => {
+            if !ctx.around.is_empty() { return spot_checked(data, c, mut ctx)? }
             let dy: i64 = c.i64_or("offsetY", 0i64)?
             let there: u32 = if dy > 0i64 { ctx.above } else if dy < 0i64 { ctx.below } else { ctx.block }
             let .Some(want) = c.field("predicate")?.opt_field("block")? else {
@@ -534,6 +546,11 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
             }
         },
         "entity_properties" => {
+            if !ctx.this.is_empty() {
+                let .Some(want) = c.opt_field("predicate")? else { return true }
+                let who: Seen = ctx.this[0u64].clone()
+                return seen_fits(data, want, who, mut ctx)?
+            }
             if ctx.nobody && c.str_or("entity", "this")? == "this" && c.opt_field("predicate")?.is_some() { return false }
             if c.opt_field("properties")? is .Some(old) { return old.bool_or("on_fire", ctx.on_fire)? == ctx.on_fire }
             match c.opt_field("predicate")? {

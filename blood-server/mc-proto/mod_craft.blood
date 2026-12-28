@@ -43,11 +43,121 @@ priv fn pack_crafts_grid(grid: [ItemStack], mut host: WorldHost) -> Option<(Item
     let left: Vec<ItemStack> = []
     let list = host.pack.hold(pack_object(mut host, recipe, "method_8111", "(Lnet/minecraft/class_9695;)Lnet/minecraft/class_2371;", [.Ref { id: input }])?)
     for stack in host.pack.listed(list)?.view_of() {
-        let st: ItemStack = pack_read_stack(mut host, stack)?
-        if !st.is_empty() { left.push(st) }
+        // One for each cell of the grid as trimmed to what is in it, empty or not.
+        left.push(pack_read_stack(mut host, stack)?)
     }
     .Some((made, left))
 }
 
 /// @derived none
 priv fn jval_ref_or_none(v: Option<jvm.JvmVal>) -> u32 { if v is .Some(.Ref { id }) { id } else { 0u32 } }
+
+/// What the pack's game makes of a player's grid, and what its ingredients leave in each cell of it.
+pub struct TableCraft {
+    pub grid: Vec<ItemStack>,
+    pub made: ItemStack,
+    pub left: Vec<ItemStack>,
+}
+
+/// @derived net/minecraft/world/inventory/InventoryMenu, net/minecraft/world/inventory/CraftingMenu
+priv fn table_side(window: u8) -> u64 { if window == 0u8 { 2u64 } else { 3u64 } }
+
+/// Whether the player's kept answer is for the grid as it now lies.
+///
+/// @derived net/minecraft/world/inventory/CraftingMenu.slotsChanged
+pub fn table_answers(conn: ConnState, window: u8) -> bool {
+    let cells: u64 = table_side(window) * table_side(window)
+    if conn.table_craft.grid.len() != cells { return false }
+    for i in 0u64..cells {
+        if conn.table_craft.grid[i] != conn.craft_grid[i] { return false }
+    }
+    true
+}
+
+/// Asks the mods' own recipes what the player's grid makes, if it changed since it was last asked. In a pack the game's
+/// recipe manager holds every recipe, the game's own with the mods', so its answer is the whole answer.
+///
+/// @derived net/minecraft/world/inventory/CraftingMenu.slotChangedCraftingGrid
+pub fn ask_table_craft(mut conn: ConnState, window: u8, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !host.pack.runs() || table_answers(conn, window) { return }
+    let side: u64 = table_side(window)
+    let kept: Vec<ItemStack> = []
+    for i in 0u64..side * side { kept.push(conn.craft_grid[i]) }
+    let full: Vec<ItemStack> = []
+    for i in 0u64..9u64 {
+        full.push(if i % 3u64 < side && i / 3u64 < side { kept[i / 3u64 * side + i % 3u64] } else { ItemStack.empty() })
+    }
+    let none: Vec<ItemStack> = []
+    let (made, trimmed) = if pack_crafts(full.view_of(), mut host) is .Some(out) { out } else { (ItemStack.empty(), none) }
+    // The rectangle of filled cells: what is left over is told by place within it.
+    let top: u64 = side
+    let from: u64 = side
+    let to: u64 = 0u64
+    for i in 0u64..side * side {
+        if kept[i].is_empty() { continue }
+        if i / side < top { top = i / side }
+        if i % side < from { from = i % side }
+        if i % side + 1u64 > to { to = i % side + 1u64 }
+    }
+    let left: Vec<ItemStack> = []
+    for _ in 0u64..side * side { left.push(ItemStack.empty()) }
+    for k in 0u64..trimmed.len() {
+        let width: u64 = to - from
+        let at: u64 = (top + k / width) * side + from + k % width
+        if at < left.len() { left[at] = trimmed[k] }
+    }
+    conn.table_craft = TableCraft { grid: kept, made, left }
+}
+
+/// One of each ingredient goes, and what it leaves takes its cell, or goes to the player.
+///
+/// @derived net/minecraft/world/inventory/ResultSlot.onTake
+priv fn spend_table(mut conn: ConnState, window: u8) {
+    let cells: u64 = table_side(window) * table_side(window)
+    let left: Vec<ItemStack> = []
+    for i in 0u64..conn.table_craft.left.len() { left.push(conn.table_craft.left[i]) }
+    for i in 0u64..cells {
+        if !conn.craft_grid[i].is_empty() {
+            conn.craft_grid[i].count -= 1
+            if conn.craft_grid[i].count <= 0 { conn.craft_grid[i] = ItemStack.empty() }
+        }
+        if i >= left.len() || left[i].is_empty() { continue }
+        let back: ItemStack = left[i]
+        if conn.craft_grid[i].is_empty() {
+            conn.craft_grid[i] = back
+        } else if conn.craft_grid[i].item_id == back.item_id && conn.craft_grid[i].data == back.data {
+            conn.craft_grid[i].count += back.count
+        } else {
+            let _added = take_to_inventory(mut conn.hotbar, back)
+        }
+    }
+}
+
+/// A click on the result of a grid the mods' recipes answer for: one craft into the cursor, or with shift as many as
+/// the inventory takes while the same thing comes out.
+///
+/// @derived net/minecraft/world/inventory/CraftingMenu.quickMoveStack, net/minecraft/world/inventory/ResultSlot.onTake
+pub fn take_table_craft(mut conn: ConnState, pkt: ClickContainerPacket, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if !table_answers(conn, pkt.window_id) { return }
+    let result: ItemStack = conn.table_craft.made
+    if result.is_empty() { return }
+    if pkt.mode == 1 {
+        for _ in 0u64..64u64 {
+            ask_table_craft(mut conn, pkt.window_id, mut host)
+            let now: ItemStack = conn.table_craft.made
+            if now.item_id != result.item_id || now.data != result.data { break }
+            if take_to_inventory(mut conn.hotbar, now) < now.count { break }
+            spend_table(mut conn, pkt.window_id)
+        }
+        return
+    }
+    let held: ItemStack = conn.carried
+    if held.is_empty() {
+        conn.carried = result
+    } else if held.item_id == result.item_id && held.data == result.data && held.count + result.count <= result.limit() {
+        conn.carried = ItemStack { item_id: held.item_id, count: held.count + result.count, data: held.data }
+    } else {
+        return
+    }
+    spend_table(mut conn, pkt.window_id)
+}

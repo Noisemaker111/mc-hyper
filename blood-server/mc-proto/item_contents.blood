@@ -148,13 +148,21 @@ pub fn unpack_item(mut host: WorldHost, pos: mc_world.BlockPos, held: ItemStack)
 }
 
 /// A dropped item that something destroyed, not one that was picked up or grew old, leaves what it held lying there.
+/// What is left of the item itself.
 ///
 /// @derived net/minecraft/world/item/BlockItem.onDestroyed
+/// @derived net/minecraft/world/item/BundleItem.onDestroyed
 /// @derived net/minecraft/world/item/ItemUtils.onContainerDestroyed
-pub fn item_destroyed(mut slots: Vec<SessionSlot>, mut host: WorldHost, drop: DroppedItem) {
-    for st in contents_of(mut host.books, dropped_stack(drop)).view_of() {
-        if st.is_empty() { continue }
-        let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, drop.x, drop.y, drop.z)
+pub fn item_destroyed(mut slots: Vec<SessionSlot>, mut host: WorldHost, drop: DroppedItem) -> ItemStack {
+    let st: ItemStack = dropped_stack(drop)
+    let bundle: bool = item_name_1211(st.item_id) == "bundle"
+    if !bundle && item_block_state(st.item_id).is_none() { return st }
+    let inside: Vec<ItemStack> = if bundle { bundled(mut host.books, st) } else { contents_of(mut host.books, st) }
+    for held in inside.view_of() {
+        if held.is_empty() { continue }
+        let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, held, drop.x, drop.y, drop.z)
         broadcast_item_drop_spawn(mut slots, host.drops.last_in(drop.dimension), mut host.mob_pkt_scratch, host.books)
     }
+    if bundle && inside.is_empty() { return st }
+    contents_taken(mut host.books, st, if bundle { "minecraft:bundle_contents" } else { "minecraft:container" })
 }
