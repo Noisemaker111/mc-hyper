@@ -238,6 +238,16 @@ fn entity_chunk(x: f64, z: f64) -> mc_world.ChunkPos {
     mc_world.ChunkPos { x: mc_world.floor_div_16(floor_f64_i32_wh(x)), z: mc_world.floor_div_16(floor_f64_i32_wh(z)) }
 }
 
+/// What plugins keep on a mob or a dropped item: what they last put there, else what its chunk held.
+///
+/// @derived org/bukkit/craftbukkit/entity/CraftEntity.readBukkitValues
+fn entity_plugin_data(host: WorldHost, eid: i32) -> Vec<u8> {
+    if host.entity_plugin_values.get_view(eid) is .Some(values) { return values.to_owned() }
+    let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return [] }
+    let .Ok(root) = try anvil.decode_nbt(kept.view_of()) else { return [] }
+    bukkit_values_of(root.value)
+}
+
 /// What lives in chunk `cp` of `dim` now, as records to write.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
@@ -260,6 +270,7 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
             if !carried.is_empty() { extra.push("active_effects", effects_tag(carried.view_of())) }
             if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { extra.push("NoAI", anvil.NbtTag.Byte { v: 1i8 }) }
             if host.mech.villagers.get_view(eid) is .Some(v) { push_villager_tags(mut extra, v, host.books) }
+            if host.entity_plugin_values.get_view(eid) is .Some(values) { set_bukkit_values(mut extra, values.view_of()) }
             recs.push(mc_world.SaveEntityRecord {
                 extra: move extra,
                 entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
@@ -291,6 +302,7 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
         let tags = anvil.NbtCompound.with_capacity(2u64)
         tags.set("Age", anvil.NbtTag.Short { v: d.age_ticks.to_i16() })
         tags.set("PickupDelay", anvil.NbtTag.Short { v: d.pickup_delay.to_i16() })
+        if host.entity_plugin_values.get_view(d.entity_id) is .Some(values) { set_bukkit_values(mut tags, values.view_of()) }
         let held = anvil.NbtCompound.with_capacity(2u64)
         push_item_data(mut held, ItemStack { item_id: d.item_id, count: d.count, data: d.data }, host.books)
         recs.push(mc_world.SaveEntityRecord {

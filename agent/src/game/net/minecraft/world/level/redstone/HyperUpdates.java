@@ -9,11 +9,14 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
 public final class HyperUpdates {
+    private static int told; // may miss some of another level's thread: a count for the report
+
     /** Whether the update has run; not when others wait, or a server allows none. */
     static boolean shape(CollectingNeighborUpdater u, Direction side, BlockState by, BlockPos at, BlockPos from, int flags, int left) {
         if (u.count != 0 || u.maxChainedNeighborUpdates == 0 || !Leaves.TOLD.on()) return false;
         at = at.immutable();
         from = from.immutable();
+        if ((++told & 63) == 0) Leaves.TOLD.count(64);
         u.count = 1;
         boolean more = false;
         try {
@@ -27,6 +30,7 @@ public final class HyperUpdates {
     static boolean around(CollectingNeighborUpdater u, BlockPos of, Block by, Direction not) {
         if (u.count != 0 || u.maxChainedNeighborUpdates == 0 || !Leaves.TOLD.on()) return false;
         of = of.immutable();
+        if ((++told & 63) == 0) Leaves.TOLD.count(64);
         u.count = 1;
         Direction[] all = NeighborUpdater.UPDATE_ORDER;
         boolean more = false;

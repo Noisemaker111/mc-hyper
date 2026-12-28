@@ -9,18 +9,40 @@ priv const S2C_PLAYER_COMBAT_END: i32 = 0x3a
 priv const USING_ITEM: u8 = 1u8
 priv const USING_OTHER_HAND: u8 = 2u8
 
-/// The swirls of `effects`, as entity data index 10 has them.
+/// The swirls of `effects` that show, as entity data index 10 has them.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.updateSynchronizedMobEffectParticles
 pub fn write_swirls(mut out: std.bytes.Bytes, effects: [ActiveEffect]) {
+    let shown: Vec<Swirl> = visible_swirls(effects)
+    write_swirl_list(mut out, shown.view_of())
+}
+
+/// A list of swirls, as entity data index 10 has it: a particle's colour carries its alpha, 255, or 38 when it is ambient.
+///
+/// @derived net/minecraft/world/effect/MobEffect.createParticleOptions
+pub fn write_swirl_list(mut out: std.bytes.Bytes, swirls: [Swirl]) {
     out.push_byte(10u8)
     write_varint(mut out, 18) // PARTICLES
-    write_varint(mut out, effects.len().to_i64().to_i32())
-    for e in effects {
+    write_varint(mut out, swirls.len().to_i64().to_i32())
+    for s in swirls {
         write_varint(mut out, 20) // minecraft:entity_effect
-        write_i32_be(mut out, effect_colour(e.id) - 16777216)
+        write_i32_be(mut out, effect_colour(s.id) + (if s.ambient { AMBIENT_ALPHA << 24 } else { -16777216 }))
     }
 }
+
+/// Entity data index 11: whether the body shows no particles that are not ambient.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.DATA_EFFECT_AMBIENCE_ID
+pub fn write_ambience(mut out: std.bytes.Bytes, ambient: bool) {
+    out.push_byte(11u8)
+    write_varint(mut out, 8) // BOOLEAN
+    out.push_byte(if ambient { 1u8 } else { 0u8 })
+}
+
+/// How faint an ambient swirl is, of 255.
+///
+/// @derived net/minecraft/world/effect/MobEffect.AMBIENT_ALPHA
+priv const AMBIENT_ALPHA: i32 = 38
 
 /// Arrows stuck in a body, entity data index 12.
 ///
@@ -73,7 +95,8 @@ pub fn player_body_packet(conn: ConnState) -> Vec<u8> {
     out.push_byte(9u8)
     write_varint(mut out, 3)
     write_f32_be(mut out, conn.health)
-    if !conn.effects.is_empty() { write_swirls(mut out, conn.effects.view_of()) }
+    if !visible_swirls(conn.effects.view_of()).is_empty() { write_swirls(mut out, conn.effects.view_of()) }
+    if conn.shown_ambient { write_ambience(mut out, true) }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -105,11 +128,11 @@ pub fn step_player_data(mut slots: Vec<SessionSlot>) {
 pub fn settle_swirls(mut slots: Vec<SessionSlot>) {
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || !slots[i].conn.acts { continue }
-        slots[i].conn.due_swirls.clear()
-        for k in 0u64..slots[i].conn.effects.len() {
-            let id: i32 = slots[i].conn.effects[k].id
-            if id != EFFECT_HEAL && id != EFFECT_HARM { slots[i].conn.due_swirls.push(id) }
-        }
+        slots[i].conn.due_swirls = visible_swirls(slots[i].conn.effects.view_of())
+        // With no effect left the ambience is left as it was, as the game leaves it.
+        let any: bool = false
+        for e in slots[i].conn.effects.view_of() { if e.id != EFFECT_HEAL && e.id != EFFECT_HARM { any = true } }
+        if any { slots[i].conn.due_ambient = all_ambient(slots[i].conn.effects.view_of()) }
     }
 }
 
@@ -143,12 +166,15 @@ pub fn tell_body(mut slots: Vec<SessionSlot>, i: u64) {
             slots[i].conn.arrow_ticks = arrow_falls_after(slots[i].conn.arrows)
         }
     }
-    let swirls: Vec<i32> = slots[i].conn.due_swirls.clone()
+    let swirls: Vec<Swirl> = slots[i].conn.due_swirls.clone()
     if swirls != slots[i].conn.shown_swirls {
-        let shown: Vec<ActiveEffect> = []
-        for id in swirls.view_of() { shown.push(ActiveEffect { id, amplifier: 0, ticks: 1 }) }
-        write_swirls(mut out, shown.view_of())
+        write_swirl_list(mut out, swirls.view_of())
         slots[i].conn.shown_swirls = move swirls
+    }
+    let ambient: bool = slots[i].conn.due_ambient
+    if ambient != slots[i].conn.shown_ambient {
+        slots[i].conn.shown_ambient = ambient
+        write_ambience(mut out, ambient)
     }
     if slots[i].conn.arrows != slots[i].conn.shown_arrows {
         slots[i].conn.shown_arrows = slots[i].conn.arrows

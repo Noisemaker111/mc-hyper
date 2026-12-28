@@ -35,6 +35,7 @@ const sha = (...parts: (string | Buffer)[]) => parts.reduce((h, p) => h.update(p
 
 /** A shell ends a command after five minutes without a word; this says first what it was doing. */
 const LIMIT = 285_000;
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const doing = new Map<string, number>(), since = (t: number) => `${((performance.now() - t) / 1000).toFixed(1)} s`;
 /** A part of the work by its name: how long it took, or that it was this that failed. */
 async function phase<T>(name: string, work: () => Promise<T>): Promise<T> {
@@ -56,16 +57,33 @@ function sweep() {
   }
 }
 
-function run(cmd: string[], cwd: string, env: Record<string, string> = {}, patience = 110_000): Promise<{ code: number | null; text: string }> {
+/** How long a server may take to begin its recording, plugins and mods loaded, and how long to play it. */
+type Limits = { start: number; play: number };
+type Ran = { code: number | null; text: string; startMs?: number; playMs?: number };
+/** With `limits`, `patience` is not asked: the clock starts again as the replay begins, and the times come back. */
+function run(cmd: string[], cwd: string, env: Record<string, string> = {}, patience = 110_000, limits?: Limits): Promise<Ran> {
+  const signal = cmd[1]?.endsWith("engines.ts") ? "SIGTERM" : "SIGKILL"; // the sampler takes its server with it
   return new Promise((done) => {
-    const p = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, ...env }, timeout: patience, killSignal: cmd[1]?.endsWith("engines.ts") ? "SIGTERM" : "SIGKILL" }); // the sampler takes its server with it
+    const p = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, ...env }, ...(!limits && { timeout: patience }), killSignal: signal });
+    const from = performance.now(), cut = (ms: number) => setTimeout(() => p.kill(signal), ms);
+    let begun: number | undefined, clock = limits && cut(limits.start);
     // A recording is played on its own clock, so it can stand back for the one played in real time.
     try { if (p.pid) setPriority(p.pid, 10); } catch { /* it has ended already */ }
     let text = "";
     p.stdout.on("data", (d) => (text += d));
-    p.stderr.on("data", (d) => (text += d));
+    p.stderr.on("data", (d) => {
+      text += d;
+      if (!limits || begun !== undefined || !text.includes(BEGINS)) return;
+      begun = performance.now();
+      clearTimeout(clock);
+      clock = cut(limits.play);
+    });
     p.on("error", (e) => done({ code: 127, text: String(e) }));
-    p.on("close", (code) => done({ code: p.killed ? null : code, text }));
+    p.on("close", (code) => {
+      clearTimeout(clock);
+      const now = performance.now();
+      done({ code: p.killed ? null : code, text, ...(limits && { startMs: Math.round((begun ?? now) - from), ...(begun !== undefined && { playMs: Math.round(now - begun) }) }) });
+    });
   });
 }
 
@@ -221,13 +239,21 @@ async function play(round: string, binary: string, stock: string, from: string, 
   }
 }
 
-const LATE = "the server did not get through it in time";
-/** A server that has not begun to play by then never will in a day's work: plugins and mods are to start in seconds. */
-const PATIENCE = 20_000;
-/** Mods on their first start are compiled. */
-const INSTALL = 240_000;
+const LATE = "out of time ";
+/** What the server says as its first recorded packet goes in (replay.blood). */
+const BEGINS = "mchyper-blood: the replay begins";
+/** A server that has not begun to play by then never will in a day's work: it is to start in seconds. */
+const START = 20_000;
+/** Mods and plugins on their first start are compiled, translated and kept for the next: that start is given longer, and how long it took is reported.
+ * Plugins count in the score that is held to `LIMIT`, so theirs has to leave room for the rest. */
+const FIRST_START: Record<string, number> = { mods: 240_000, plugins: 180_000 };
+/** How long a session may take to play, however much of what differs is asked for. */
+const PLAY = 110_000;
+const limitsOf = (group: string): Limits => ({ start: FIRST_START[group] ?? START, play: group === "mods" ? FIRST_START.mods : PLAY });
+/** How long one session's server took to begin, and to play. */
+type Times = { startMs: number; playMs?: number };
 /** A round of wide.ts: another release, loader, mods, plugins or client. */
-async function playWide(round: string, binary: string, shown: number, engines: Record<string, Engines>, luck: number): Promise<Result[]> {
+async function playWide(round: string, binary: string, shown: number, engines: Record<string, Engines>, times: Record<string, Times>, luck: number): Promise<Result[]> {
   const w = WIDE[round], v = version(w.client), pack = load<WideRecorded>(`wide-${round}`), mods = w.family === "mods";
   // What a host's first start leaves, the compiled mods and the game as Fabric renames it, is kept for the next run of the same
   // weaver and compiler. The server knows them again by where its folder lies.
@@ -245,18 +271,21 @@ async function playWide(round: string, binary: string, shown: number, engines: R
     folder(stacks()[w.stack], dir, settings(v.protocol, w.family), "StockBot", `world-${w.stack}`);
     let died = "";
     const out: Result[] = [];
-    const env: Record<string, string> = mods ? { JAVA_HOME: dirname(dirname(javaFor(stacks()[w.stack].mc))), BLOOD_JVM_IMAGE_KEY: compiler } : {};
+    // Mods and plugins run on the Java they were recorded on, whatever the machine's own JAVA_HOME says.
+    const env: Record<string, string> = { ...((mods || w.family === "plugins") && { JAVA_HOME: dirname(dirname(javaFor(stacks()[w.stack].mc))) }), ...(mods && { BLOOD_JVM_IMAGE_KEY: compiler }) };
     if (existsSync(renamed)) cpSync(renamed, here, { recursive: true });
     for (const [s, session] of pack.sessions.entries()) {
       const trace = join(dir, `${s}.trace`), answers = join(dir, `${s}.answers`);
       writeFileSync(trace, `${dice(luck)}${session.input}\n`);
       const command = [binary, "--pack", dir, "--host", "127.0.0.1", "--port", "0", "--replay", trace, "--replay-out", answers, "--replay-save"], spent = join(dir, `${s}.engines`);
-      const r = died ? null : await run(mods ? [process.execPath, join(HERE, "engines.ts"), spent, ...command, "--write-world", "--aot-cache", image] : command, dir, env, mods ? INSTALL : shown > 100 ? 110_000 : PATIENCE);
-      if (existsSync(spent)) engines[s ? `${round}-reopened` : round] = JSON.parse(readFileSync(spent, "utf8"));
-      if (r && (r.code !== 0 || !existsSync(answers))) died = r.code === null ? LATE : `the server stopped (${r.code}): ${r.text.trim().split("\n").at(-1)}`;
+      const limits = limitsOf(w.family), label = s ? `${round}-reopened` : round;
+      const r = died ? null : await run(mods ? [process.execPath, join(HERE, "engines.ts"), spent, ...command, "--write-world", "--aot-cache", image] : command, dir, env, 0, limits);
+      if (r) times[label] = { startMs: r.startMs!, ...(r.playMs !== undefined && { playMs: r.playMs }) };
+      if (existsSync(spent)) engines[label] = JSON.parse(readFileSync(spent, "utf8"));
+      if (r && (r.code !== 0 || !existsSync(answers))) died = r.code === null ? `${LATE}${r.playMs === undefined ? `while starting: the replay had not begun after ${seconds(r.startMs!)}` : `while playing: it began after ${seconds(r.startMs!)} and was not through ${seconds(r.playMs)} later`}` : `the server stopped (${r.code}): ${r.text.trim().split("\n").at(-1)}`;
       const ours = died ? [] : answered(readFileSync(answers, "utf8"));
       const all = [...lines(session.input).filter((l) => l.kind === "C"), ...ours].sort((a, b) => a.at - b.at);
-      const got = score(s ? `${round}-reopened` : round, session.steps, new Timeline(died ? [] : observeAny(frames(all, 0), v, { plain: w.family === "clients", learned: pack.learned })), shown);
+      const got = score(label, session.steps, new Timeline(died ? [] : observeAny(frames(all, 0), v, { plain: w.family === "clients", learned: pack.learned })), shown);
       if (died) for (const g of got) { g.matched = false; g.wrong = [died]; }
       out.push(...got);
     }
@@ -268,7 +297,7 @@ async function playWide(round: string, binary: string, shown: number, engines: R
 }
 
 /** Plays rounds into one server, all of a machine's cores at it but for two while a round is played in real time. */
-async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0): Promise<Result[]> {
+async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0, times: Record<string, Times> = {}): Promise<Result[]> {
   const out = new Map<string, Result[]>();
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
@@ -281,7 +310,7 @@ async function playAll(binary: string, stock: string, from: string, rounds: stri
     const worker = new Worker(new URL(import.meta.url));
     const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown, luck]); else worker.terminate().then(() => done()); };
     worker.on("error", fail);
-    worker.on("message", ([r, got, spent]: [string, Result[], Record<string, Engines>]) => { out.set(r, got); Object.assign(engines, spent); if (live.delete(r) && !live.size) quiet(); next(); });
+    worker.on("message", ([r, got, spent, took]: [string, Result[], Record<string, Engines>, Record<string, Times>]) => { out.set(r, got); Object.assign(engines, spent); Object.assign(times, took); if (live.delete(r) && !live.size) quiet(); next(); });
     if (i > 1 && i >= workers - 2) played.then(next); else next();
   })));
   return rounds.flatMap((r) => out.get(r)!);
@@ -319,7 +348,7 @@ async function main() {
   mkdirSync(CACHE, { recursive: true });
   sweep();
   // Door two is its own product with its own number: a round with mods counts there and nowhere else.
-  const rounds = [...recorded(), ...recordedWide()].filter((r) => (WIDE[r]?.family === "mods") === doorTwo && (!named.length || named.some((n) => r === family(n) || (n === "vanilla" ? !WIDE[r] : WIDE[r]?.family === n)))), engines: Record<string, Engines> = {};
+  const rounds = [...recorded(), ...recordedWide()].filter((r) => (WIDE[r]?.family === "mods") === doorTwo && (!named.length || named.some((n) => r === family(n) || (n === "vanilla" ? !WIDE[r] : WIDE[r]?.family === n)))), engines: Record<string, Engines> = {}, times: Record<string, Times> = {};
   if (!rounds.length) throw new Error(`no recorded round or family ${named.join(" ")}; recorded: ${[...recorded(), ...recordedWide()].join(" ")}`);
   const own = mkdtempSync(join(tmpdir(), "truth-"));
   process.on("exit", () => rmSync(own, { recursive: true, force: true }));
@@ -330,11 +359,12 @@ async function main() {
     phase("building this commit's server", () => (named.length && !against ? buildHere() : build(ROOT, own, CANDIDATES))),
     differs && phase("building trunk's server", () => build(theirs, own, TRUNK)), phase("fetching Mojang's server", stockFolder)]);
   const from = worlds(own);
-  let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines));
+  let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines, 0, times));
   // Late among all the others may be this machine; late by itself is the server, and counts.
-  const late = [...new Set(all.filter((r) => r.wrong.includes(LATE)).map((r) => family(r.feature)))];
-  if (!named.length && !doorTwo && late.length) {
-    const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], 6)); return out; });
+  const late = [...new Set(all.filter((r) => r.wrong.some((w) => w.startsWith(LATE))).map((r) => family(r.feature)))];
+  // Without time for another whole start, what it did stands.
+  if (!doorTwo && late.length && performance.now() + Math.max(...late.map((r) => limitsOf(groupOf(r)).start)) < LIMIT - 20_000) {
+    const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], named.length ? 1000 : 6, engines, 0, times)); return out; });
     all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
   }
   const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
@@ -349,6 +379,9 @@ async function main() {
     for (const [k, [n, m]] of by) { const g = groupOf(k); groups.set(g, [...(groups.get(g) ?? []), `${k} ${n}/${m}`]); }
     for (const [g, l] of groups) { const some = features.filter((r) => groupOf(family(r.feature)) === g); say(`${g}: ${some.filter((r) => r.matched).length} of ${some.length}\n  ${l.join("  ")}`); }
   }
+  // Starting is told apart from playing, so a server that is slow to come up is not taken for one that plays wrong. The recording begins once every plugin and mod is loaded.
+  for (const [r, t] of Object.entries(times)) if (WIDE[family(r)].family === "mods" || WIDE[family(r)].family === "plugins" || t.playMs === undefined)
+    say(`${r}: ${t.playMs === undefined ? `did not start in ${seconds(t.startMs)}` : `started, everything loaded, in ${seconds(t.startMs)}; played in ${seconds(t.playMs)}`}`);
   if (doorTwo) for (const r of rounds) {
     const spent = Object.entries(engines).filter(([k]) => family(k) === r).map(([, e]) => e), sum = (k: keyof Engines) => spent.reduce((n, e) => n + e[k], 0), whole = sum("java") + sum("vm") + sum("server");
     const part = (n: number) => `${((n / whole) * 100).toFixed(1)}%`;
@@ -357,7 +390,7 @@ async function main() {
   // Whoever reads this line may stop at 128 KB: a family's name is said once, not beside every feature.
   const families: Record<string, { matched: number; total: number }> = {};
   for (const r of shown) { const f = (families[groupOf(family(r.feature))] ??= { matched: 0, total: 0 }); f.total++; f.matched += Number(r.matched); }
-  if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
+  if (json) console.log(JSON.stringify({ product, ...(doorTwo && { engines }), times, matched: shown.filter((r) => r.matched).length, total: shown.length, families, features: shown.map((r) => ({ id: idOf(r.feature), pass: r.matched })) }));
   else say(`${product}: ${shown.filter((r) => r.matched).length} of ${shown.length} recorded features match${named.length ? " (a quick check of a part, not the score)" : ""}`);
   if (against) {
     // The same server matches the same. Of another, only rounds with something wrong now can show a loss.
@@ -392,7 +425,7 @@ if (isMainThread) {
 } else {
   const names = load<Names>("names");
   parentPort!.on("message", async ([r, binary, stock, from, shown, luck]) => {
-    const engines: Record<string, Engines> = {};
-    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, luck)), engines]);
+    const engines: Record<string, Engines> = {}, times: Record<string, Times> = {};
+    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, times, luck)), engines, times]);
   });
 }
