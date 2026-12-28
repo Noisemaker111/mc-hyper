@@ -1,16 +1,16 @@
 name: dropin
 # The drop-in's locked score, on a change that can move it: five recorded sessions on a 66-mod server, beside plain Java.
-# Each runner has room for two servers. Heavy, so it runs for nothing else.
+# Heavy, so it runs for nothing else.
 # Started by hand (`gh workflow run dropin.yml --ref BRANCH`) until the recording is played back the same here: level.dat keeps when the world was last
 # played, on the harness's counted clock, and the machine that recorded counted a little further. All else matches. Then: on every push to the drop-in.
 on:
   workflow_dispatch:
     inputs:
       sessions:
-        description: JSON list of the sessions each runner plays
-        default: '["journey", "night crowd", "base rough"]'
+        description: 'JSON list of what each runner plays; a branch plays journey, trunk all five: ["journey", "night crowd", "base rough"]'
+        default: ''
       pairs:
-        description: Instead of the score, time every session against plain Java beside it, two pairs on each of these runners, as [1, 2, 3]
+        description: 'Instead of the score, time each session against plain Java beside it, two pairs a runner: [1]. More runners have not changed which side won'
         default: ''
 permissions:
   contents: read
@@ -20,19 +20,18 @@ concurrency:
 env: # the recorder's machine, on both sides: the game saves dates with their time zone, and gives out work by the number of processors
   TZ: Europe/Paris
   MCHYPER_SESSION_JAVA: -XX:ActiveProcessorCount=12
+  MCHYPER_JAR: ${{ github.workspace }}/build/mc-hyper.jar # built once, by `build`; its path is part of a score's key, so every job says the same
 defaults:
   run:
     shell: bash # with pipefail: a failing score must fail through `tee`
 jobs:
-  play:
-    if: ${{ !inputs.pairs }}
-    strategy:
-      fail-fast: false
-      matrix:
-        sessions: ${{ fromJSON(inputs.sessions || '["journey", "night crowd", "base rough"]') }}
-    name: play ${{ matrix.sessions }}
+  build: # once a run: the jar, the pack cut to the recorded mods, and the harness, each kept by what it is made from
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      jar: ${{ steps.plan.outputs.jar }}
+      pack: ${{ steps.plan.outputs.pack }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -40,32 +39,82 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - name: The pack, and Blood
+      - id: plan
+        env:
+          SESSIONS: ${{ inputs.sessions || (github.ref_name == 'hyper-v1' && '["journey", "night crowd", "base rough"]' || '["journey"]') }}
+          PAIRS: ${{ inputs.pairs }}
+        run: |
+          echo "jar=dropin-jar-${{ hashFiles('agent/src/**', 'agent/tools/**', 'agent/build.ts', 'blood-dropin/**', 'tools/lib/**', 'tools/manifest.toml', 'workspace.blood', 'package.lock', '.github/workflows/dropin.yml') }}" >> "$GITHUB_OUTPUT"
+          echo "pack=dropin-pack-${{ hashFiles('agent/session/pack.json', 'agent/session/java/**', 'agent/session/base/**', 'tools/lib/**', 'tools/manifest.toml') }}" >> "$GITHUB_OUTPUT"
+          bun -e 'const all = JSON.parse(process.env.SESSIONS), pairs = JSON.parse(process.env.PAIRS || "null"); console.log("matrix=" + JSON.stringify((pairs ? all.flatMap((s) => s.split(" ")) : all).flatMap((session) => (pairs || [""]).map((runner) => ({ session, runner })))))' >> "$GITHUB_OUTPUT"
+      - id: jar
+        uses: actions/cache@v4
+        with:
+          path: build/mc-hyper.jar
+          key: ${{ steps.plan.outputs.jar }}
+      - id: pack
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.mmt/packs/atm10-8.7/server
+            build/session
+          key: ${{ steps.plan.outputs.pack }}
+      - if: steps.jar.outputs.cache-hit != 'true'
         run: |
           (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19 & blood=$!
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          PATH="$HOME/.blood/bin:$PATH" bun agent/build.ts build
+      - if: steps.pack.outputs.cache-hit != 'true'
+        # Two sides that start at once on a clean machine break each other's build of the harness, so one is started here until its server is.
+        run: |
           bun -e 'import { resolvePack } from "./tools/lib/pack.ts"; console.log(await resolvePack("atm10-8.7"))'
-          wait $blood
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Drop-in
-        run: bun agent/build.ts build
+          bun -e 'import { readdirSync, readFileSync, rmSync } from "node:fs"; const all = JSON.parse(readFileSync("agent/session/pack.json", "utf8")), dir = process.env.HOME + "/.mmt/packs/atm10-8.7/server";
+            for (const f of [...readdirSync(dir).filter((f) => f !== "mods" && f !== "libraries"), ...readdirSync(dir + "/mods").filter((f) => !(f in all.mods) && !(f in all.large)).map((f) => "mods/" + f)]) rmSync(dir + "/" + f, { recursive: true, force: true });'
+          bun agent/session.ts control journey > /dev/null 2>&1 &
+          until ls ~/.cache/mc-hyper/dropin-session/runs/*/control-journey/server.log > /dev/null 2>&1; do kill -0 $!; sleep 1; done
+          kill -9 $!; pkill -9 java || true
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.matrix) }}
+    name: ${{ inputs.pairs && 'time' || 'play' }} ${{ matrix.session }} ${{ matrix.runner }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/mc-hyper.jar
+          key: ${{ needs.build.outputs.jar }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.mmt/packs/atm10-8.7/server
+            build/session
+          key: ${{ needs.build.outputs.pack }}
+          fail-on-cache-miss: true
       - name: Replay
         run: |
-          # Again when a side did not get going (on a clean machine two servers can trip over the harness's first build); a finished session is kept, not played twice.
-          (bun agent/session.ts score ${{ matrix.sessions }} || bun agent/session.ts score ${{ matrix.sessions }}) | tee score.txt && code=0 || code=$?
-          { echo '```'; cat score.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit $code
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          bun agent/${{ inputs.pairs && 'speed.ts run' || 'session.ts score' }} ${{ matrix.session }} ${{ inputs.pairs && '2' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: scores ${{ matrix.sessions }}
-          path: ~/.cache/mc-hyper/dropin-session/scores
-          if-no-files-found: ignore
+          name: kept ${{ matrix.session }} ${{ matrix.runner }}
+          path: ${{ inputs.pairs && 'build/speed' || '~/.cache/mc-hyper/dropin-session/scores' }}
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: logs ${{ matrix.sessions }}
+          name: logs ${{ matrix.session }} ${{ matrix.runner }}
           path: |
             ~/.cache/mc-hyper/dropin-session/runs/*/*/server.log
             ~/.cache/mc-hyper/dropin-session/runs/*/*/crash-reports
@@ -73,10 +122,9 @@ jobs:
             ~/.cache/mc-hyper/dropin-session/runs/*/*/world/advancements
             ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/*.log
             ~/.cache/mc-hyper/dropin-session/runs/*/*/mc-hyper/manifest.json
-          if-no-files-found: ignore
-  score:
-    needs: play
-    if: ${{ !cancelled() && !inputs.pairs && (!inputs.sessions || inputs.sessions == '["journey", "night crowd", "base rough"]') }}
+  sum: # one score, or one table, from what the runners kept
+    needs: [build, run]
+    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.build.outputs.matrix)[1] }} # one runner has said it all
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -88,62 +136,12 @@ jobs:
           bun-version: 1.4.5
       - uses: actions/download-artifact@v5
         with:
-          pattern: scores *
+          pattern: kept *
           merge-multiple: true
-          path: ~/.cache/mc-hyper/dropin-session/scores
-      - name: One score from what the runners kept
-        # A session that is not there failed on its runner: this one has no pack to play it with.
+          path: ${{ inputs.pairs && 'speed' || '~/.cache/mc-hyper/dropin-session/scores' }}
+      - env:
+          NAMES: ${{ join(fromJSON(needs.build.outputs.matrix).*.session, ' ') }}
         run: |
-          test "$(ls ~/.cache/mc-hyper/dropin-session/scores | wc -l)" = 5 || { echo "a session did not finish; see its runner"; exit 1; }
-          bun agent/session.ts score --json | tee -a "$GITHUB_STEP_SUMMARY"
-  time:
-    if: ${{ inputs.pairs }}
-    strategy:
-      fail-fast: false
-      matrix:
-        session: [journey, night, crowd, base, rough]
-        runner: ${{ fromJSON(inputs.pairs || '[1]') }}
-    name: time ${{ matrix.session }} ${{ matrix.runner }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - name: The pack, and Blood
-        run: |
-          (command -v ld.lld && command -v lld-link) || for t in ld.lld lld-link; do sudo ln -sf "$(ls /usr/bin/$t-* | tail -1)" /usr/local/bin/$t; done
-          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19 & blood=$!
-          bun -e 'import { resolvePack } from "./tools/lib/pack.ts"; console.log(await resolvePack("atm10-8.7"))'
-          wait $blood
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Drop-in
-        run: bun agent/build.ts build
-      - name: Pairs
-        run: bun agent/speed.ts run ${{ matrix.session }} 2 | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: speed ${{ matrix.session }} ${{ matrix.runner }}
-          path: build/speed
-  speed:
-    needs: time
-    if: ${{ !cancelled() && inputs.pairs }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: speed *
-          path: speed
-      - run: |
-          { echo '```'; bun agent/speed.ts sum speed; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "${{ inputs.pairs }}" ]; then { echo '```'; bun agent/speed.ts sum speed; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"; exit; fi
+          [ "$(wc -w <<< "$NAMES")" = 5 ] || echo "A quick check of $NAMES, not the score." | tee -a "$GITHUB_STEP_SUMMARY"
+          bun agent/session.ts score $NAMES --json | tee -a "$GITHUB_STEP_SUMMARY"
