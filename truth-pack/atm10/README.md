@@ -6,6 +6,7 @@ How much of what All the Mods 10's 468 mods register does Hyper MC do as stock N
 bun truth-pack/atm10/record.ts [family,...]   # recorder: ask stock NeoForge (12 GB), write recorded/; named families only, in parts
 bun truth-pack/atm10/score.ts    # ask our server the same, and compare (16 GB and swap, an hour and more)
 bun truth-pack/atm10/record.ts --mods Mekanism-,appliedenergistics2   # a few jars, on this machine: stock's answers into .runs/
+bun truth-pack/atm10/score.ts --mods create-1 --only recipes   # either of the two: chosen families only
 bun truth-pack/atm10/score.ts --mods Mekanism-,appliedenergistics2    # and ours beside them: the builder's quick check
 ```
 
