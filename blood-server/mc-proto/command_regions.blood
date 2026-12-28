@@ -1,0 +1,255 @@
+/// A single selection for command block tests, copying and comparing volumes.
+namespace mc_proto
+
+struct BlockFilter {
+    name: str = ""
+    ids: Option<Vec<i32>> = .None
+    properties: Vec<str> = []
+    like: Option<anvil.NbtCompound> = .None
+}
+
+/// Resolve the registry and parse properties and NBT once per command.
+/// @derived net/minecraft/commands/arguments/blocks/BlockPredicateArgument
+fn block_filter(host: WorldHost, spec: str) -> Result<BlockFilter, str> {
+    let brace = spec.find("{") catch { NotFound => spec.len() }
+    let block = spec[0u64..brace].clone()
+    let open = block.find("[") catch { NotFound => block.len() }
+    let want = BlockFilter {}
+    if block.starts_with("#") {
+        let name = block[1u64..open].clone()
+        let raw = if host.books.pack.tags.is_empty() { hex_bytes(TAGS_HEX_1211) } else { host.books.pack.tags.clone() }
+        let .Ok(ids) = try read_tag(raw.view_of(), "minecraft:block", full_id(name)) else { return .Err(refused("arguments.block.tag.unknown", [name])) }
+        want.ids = .Some(move ids)
+    } else {
+        let .Some(state) = host.books.pack.blocks.state_written(block) else { return .Err(refused("argument.block.id.invalid", [block])) }
+        want.name = host.books.pack.blocks.name_of(state)
+    }
+    if open < block.len() {
+        if !block.ends_with("]") { return .Err(refused("argument.block.property.unclosed", [])) }
+        for pair in block[open + 1u64..block.len() - 1u64].clone().split(",") {
+            if !pair.trim().is_empty() { want.properties.push(pair.trim()) }
+        }
+    }
+    if brace < spec.len() {
+        let .Some(tag) = read_snbt(spec[brace..spec.len()].clone()) else { return .Err(refused("argument.nbt.expected.value", [])) }
+        want.like = .Some(move tag)
+    }
+    .Ok(move want)
+}
+
+/// @derived net/minecraft/commands/arguments/blocks/BlockPredicateArgument$TagPredicate.test
+fn selected_block(want: BlockFilter, dim: u8, pos: mc_world.BlockPos, state: u32, mut host: WorldHost) -> bool {
+    if want.ids is .Some(ids) {
+        let id = if host.books.pack.blocks.at(state) is .Some(row) { (mc_rules.BLK_BASE_ID.len() + row).to_i32() } else { block_number(state) }
+        if !ids.contains(id) { return false }
+    } else if !want.name.is_empty() && host.books.pack.blocks.name_of(state) != want.name { return false }
+    if !want.properties.is_empty() {
+        let props = host.books.pack.blocks.props_of(state)
+        for pair in want.properties.view_of() {
+            let hit = for p in props.view_of() { if pair == "${p.key}=${p.value}" { break true } } else { false }
+            if !hit { return false }
+        }
+    }
+    if want.like is .Some(tag) { return tile_data(dim, pos, mut host) is .Some(data) && nbt_holds(data, tag) }
+    true
+}
+
+priv struct RegionPair {
+    from: u8
+    to: u8
+    low: mc_world.BlockPos
+    high: mc_world.BlockPos
+    delta: mc_world.BlockPos
+}
+
+priv fn region_offset(pos: mc_world.BlockPos, delta: mc_world.BlockPos) -> mc_world.BlockPos {
+    mc_world.BlockPos { x: pos.x + delta.x, y: pos.y + delta.y, z: pos.z + delta.z }
+}
+
+/// Check the three command arguments before overlap and size. Reject a gap
+/// between loaded corners before changing even the first block.
+/// @derived net/minecraft/server/commands/CloneCommands.clone
+/// @derived net/minecraft/server/commands/ExecuteCommand.checkRegions
+priv fn region_pair(asker: Asker, from: u8, to: u8, ends: [str], dest: [str], overlap: bool, copying: bool, host: WorldHost) -> Result<RegionPair, str> {
+    let (.Some(a), .Some(b), .Some(start)) = (block_argument(ends[0u64..3u64], asker), block_argument(ends[3u64..6u64], asker), block_argument(dest, asker)) else { return .Err(refused("argument.pos.missing.int", [])) }
+    let unloaded = refused("argument.pos.unloaded", [])
+    for (dim, pos) in [(from, a), (from, b), (to, start)] {
+        if outside_world(pos) { return .Err(refused("argument.pos.outofworld", [])) }
+        if (try host.get_block_in_dim(dim, pos)) is .Err(_) { return .Err(unloaded) }
+    }
+    let low = mc_world.BlockPos { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+    let high = mc_world.BlockPos { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    let delta = mc_world.BlockPos { x: start.x - low.x, y: start.y - low.y, z: start.z - low.z }
+    let end = region_offset(high, delta)
+    if from == to && !overlap && start.x <= high.x && start.y <= high.y && start.z <= high.z && end.x >= low.x && end.y >= low.y && end.z >= low.z {
+        return .Err(refused("commands.clone.overlap", []))
+    }
+    let volume = (high.x - low.x + 1).to_u64() * (high.y - low.y + 1).to_u64() * (high.z - low.z + 1).to_u64()
+    let limit = if copying { host.rules.number("commandModificationBlockLimit") } else { 32768u64 }
+    if volume > limit { return .Err(refused(if copying { "commands.clone.toobig" } else { "commands.execute.blocks.toobig" }, ["$limit", "$volume"])) }
+    for (dim, first, last) in [(from, low, high), (to, start, end)] {
+        for cx in first.chunk_pos().x..=last.chunk_pos().x {
+            for cz in first.chunk_pos().z..=last.chunk_pos().z {
+                if (try host.get_block_in_dim(dim, mc_world.BlockPos { x: cx * 16, y: first.y, z: cz * 16 })) is .Err(_) { return .Err(unloaded) }
+            }
+        }
+    }
+    .Ok(RegionPair { from, to, low, high, delta })
+}
+
+/// The saved contents and components, excluding the absolute location.
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.saveCustomOnly
+priv fn region_data(dim: u8, pos: mc_world.BlockPos, state: u32, mut host: WorldHost) -> Option<anvil.NbtCompound> {
+    if host.books.pack.blocks.block_entity_type(state).is_none() { return .None }
+    let .Some(data) = tile_data(dim, pos, mut host) else { return .None }
+    let out = anvil.NbtCompound.new()
+    for e in data.entries.view_of() {
+        if e.name != "x" && e.name != "y" && e.name != "z" { out.push(e.name.clone(), e.tag.clone()) }
+    }
+    .Some(move out)
+}
+
+/// An empty masked comparison is a match of zero blocks.
+/// @derived net/minecraft/server/commands/ExecuteCommand.checkRegions
+fn compare_regions(asker: Asker, args: [str], mut host: WorldHost) -> Result<Option<u64>, str> {
+    let r = match region_pair(asker, asker.dim, asker.dim, args[0u64..6u64], args[6u64..9u64], true, false, host) { .Ok(pair) => pair, .Err(why) => return .Err(why) }
+    let count = 0u64
+    for z in r.low.z..=r.high.z {
+        for y in r.low.y..=r.high.y {
+            for x in r.low.x..=r.high.x {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state = peek(host, r.from, pos)
+                if args[9] == "masked" && mc_world.is_air_state(state) { continue }
+                let target = region_offset(pos, r.delta)
+                if peek(host, r.to, target) != state { return .Ok(.None) }
+                let left = region_data(r.from, pos, state, mut host)
+                let right = region_data(r.to, target, state, mut host)
+                if left != right { return .Ok(.None) }
+                count += 1u64
+            }
+        }
+    }
+    .Ok(.Some(count))
+}
+
+priv struct CopyCell {
+    pos: mc_world.BlockPos
+    state: u32
+    data: Option<anvil.NbtCompound>
+}
+
+/// @derived net/minecraft/world/ticks/LevelTicks.copyAreaFrom
+priv fn copy_ticks(r: RegionPair, mut sched: BlockTickScheduler) {
+    let due: Vec<ScheduledBlockTick> = []
+    for tick in sched.heap.view_of() { if in_source(r, tick) { due.push(tick) } }
+    for tick in sched.asleep.view_of() { if in_source(r, tick) { due.push(tick) } }
+    due.sort_by { a, b => if a.seq < b.seq { .Less } else if a.seq == b.seq { .Equal } else { .Greater } }
+    for t in due.view_of() { let _ = sched.schedule_for(t.trigger_tick, t.priority, region_offset(t.pos, r.delta), t.kind, t.what) }
+}
+
+priv fn in_source(r: RegionPair, t: ScheduledBlockTick) -> bool {
+    let p = t.pos
+    t.dim == r.from && t.kind == TICK_KIND_BLOCK && p.x >= r.low.x && p.x <= r.high.x && p.y >= r.low.y && p.y <= r.high.y && p.z >= r.low.z && p.z <= r.high.z
+}
+
+/// Replace the old contents without dropping a duplicate inventory.
+/// @derived net/minecraft/server/commands/CloneCommands.clone
+priv fn prepare_copy(mut host: WorldHost, pos: mc_world.BlockPos, barrier: u32) {
+    let was = get_block_or_air(host, pos)
+    if block_entity_kind_for_state(was).is_some() { let _ = host.block_entities.remove_at(pos) }
+    else if host.books.pack.blocks.block_entity_type(was).is_some() { keep_pack_tile(mut host, pos, .None) }
+    let _ = put_state(mut host, pos, barrier, SET_CLIENTS)
+}
+
+/// Read the entire source first so a forced overlap never reads its own writes.
+/// @derived net/minecraft/server/commands/CloneCommands.clone
+priv fn copy_region(r: RegionPair, moving: bool, masked: bool, predicate: BlockFilter, mut host: WorldHost) -> i32 {
+    let solid: Vec<CopyCell> = []
+    let tiles: Vec<CopyCell> = []
+    let loose: Vec<CopyCell> = []
+    for z in r.low.z..=r.high.z {
+        for y in r.low.y..=r.high.y {
+            for x in r.low.x..=r.high.x {
+                let pos = mc_world.BlockPos { x, y, z }
+                let state = peek(host, r.from, pos)
+                if masked && mc_world.is_air_state(state) || !selected_block(predicate, r.from, pos, state, mut host) { continue }
+                let data = region_data(r.from, pos, state, mut host)
+                let cell = CopyCell { pos, state, data }
+                if cell.data.is_some() { tiles.push(move cell) }
+                else if fact(host, state, FACT_FULL) { solid.push(move cell) }
+                else { loose.push(move cell) }
+            }
+        }
+    }
+    for cell in tiles { solid.push(cell.clone()) }
+    let split = solid.len()
+    for cell in loose { solid.push(cell.clone()) }
+    let barrier = block_named("barrier")
+    if moving {
+        host.swap_dim(r.from)
+        for n in 0u64..solid.len() {
+            let i = if n < solid.len() - split { solid.len() - 1u64 - n } else { n - (solid.len() - split) }
+            prepare_copy(mut host, solid[i].pos, barrier)
+        }
+        for cell in solid.view_of() { let _ = put_state(mut host, cell.pos, mc_world.AIR_STATE, SET_CLIENTS | SET_NEIGHBORS) }
+        host.swap_dim(r.from)
+    }
+    host.swap_dim(r.to)
+    for n in 0u64..solid.len() { prepare_copy(mut host, region_offset(solid[solid.len() - 1u64 - n].pos, r.delta), barrier) }
+    let changed = 0i32
+    for cell in solid.view_of() {
+        if put_state(mut host, region_offset(cell.pos, r.delta), cell.state, SET_CLIENTS) { changed += 1 }
+    }
+    host.swap_dim(r.to)
+    for cell in solid.view_of() {
+        if cell.data is .Some(tag) { let _ = install_block_data(tag, cell.state, r.to, region_offset(cell.pos, r.delta), mut host) }
+    }
+    host.swap_dim(r.to)
+    for n in 0u64..solid.len() {
+        let cell = solid[solid.len() - 1u64 - n]
+        update_neighbors_at(mut host, region_offset(cell.pos, r.delta), cell.state, NO_SIDE)
+    }
+    copy_ticks(r, mut host.tick_sched)
+    host.swap_dim(r.to)
+    changed
+}
+
+/// @derived net/minecraft/server/commands/CloneCommands.register
+fn clone_command(asker: Asker, words: [str], mut host: WorldHost) -> str {
+    let line = std.text.join(words.to_vec(), " ")
+    let at = 1u64
+    let from = asker.dim
+    let to = asker.dim
+    host.command_value = .Some(0)
+    if words.len() > 2u64 && words[1] == "from" {
+        let .Some(dim) = parse_dimension_name(words[2]) else { return refused("argument.dimension.invalid", [words[2].clone()]) }
+        from = dim
+        at += 2u64
+    }
+    if words.len() < at + 9u64 { return unknown_command(line) }
+    let ends = words[at..at + 6u64]
+    at += 6u64
+    if words[at] == "to" {
+        let .Some(dim) = parse_dimension_name(words[at + 1u64]) else { return refused("argument.dimension.invalid", [words[at + 1u64].clone()]) }
+        to = dim
+        at += 2u64
+    }
+    if words.len() < at + 3u64 { return unknown_command(line) }
+    let dest = words[at..at + 3u64]
+    at += 3u64
+    let how = if at < words.len() { words[at].clone() } else { "replace" }
+    at += 1u64
+    let filter = BlockFilter {}
+    if how == "filtered" {
+        if at >= words.len() { return unknown_command(line) }
+        filter = match block_filter(host, words[at]) { .Ok(f) => f, .Err(why) => return why }
+        at += 1u64
+    } else if how != "masked" && how != "replace" { return unknown_command(line) }
+    let mode = if at < words.len() { words[at].clone() } else { "normal" }
+    if at + 1u64 < words.len() || mode != "normal" && mode != "force" && mode != "move" { return unknown_command(line) }
+    let r = match region_pair(asker, from, to, ends, dest, mode != "normal", true, host) { .Ok(pair) => pair, .Err(why) => return why }
+    let changed = copy_region(r, mode == "move", how == "masked", filter, mut host)
+    if changed == 0 { return refused("commands.clone.failed", []) }
+    host.command_value = .Some(changed)
+    worded("commands.clone.success", ["$changed"])
+}

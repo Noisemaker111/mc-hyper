@@ -45,12 +45,12 @@ priv fn place_argument(tokens: [str], asker: Asker) -> Option<(f64, f64, f64)> {
 priv fn tagged_items(books: BookStore, name: str) -> Option<Vec<i32>> {
     let raw: Vec<u8> = if books.pack.tags.is_empty() { hex_bytes(TAGS_HEX_1211) } else { books.pack.tags.clone() }
     let wanted: str = if name.contains(":") { name.clone() } else { "minecraft:$name" }
-    let found: Option<Vec<i32>> = try read_tag(raw.view_of(), wanted)
+    let found: Option<Vec<i32>> = try read_tag(raw.view_of(), "minecraft:item", wanted)
     found
 }
 
 /// @derived net/minecraft/tags/TagNetworkSerialization.NetworkPayload.read
-priv fn read_tag(raw: [u8], wanted: str) -> Vec<i32> fails { WireError } {
+priv fn read_tag(raw: [u8], registry: str, wanted: str) -> Vec<i32> fails { WireError } {
     let (kinds, at) = read_varint(raw, 0u64)?
     for _ in 0i32..kinds {
         let (kind, after_kind) = read_string(raw, at)?
@@ -66,7 +66,7 @@ priv fn read_tag(raw: [u8], wanted: str) -> Vec<i32> fails { WireError } {
                 at = next
                 ids.push(id)
             }
-            if kind == "minecraft:item" && tag == wanted { return ids }
+            if kind == registry && tag == wanted { return ids }
         }
     }
     fail .Truncated
@@ -187,27 +187,14 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
             if outside_world(pos) { return .Err(refused("argument.pos.outofworld", [])) }
             let here = try host.get_block_in_dim(asker.dim, pos)
             let .Ok(state) = here else { return .Err(refused("argument.pos.unloaded", [])) }
-            let spec: str = words[4]
-            if spec.starts_with("#") { return .Err(cannot("This server cannot look for a block by its tag yet")) }
-            let brace: u64 = spec.find("{") catch { NotFound => spec.len() }
-            let block: str = spec[0u64..brace].clone()
-            let .Some(want) = host.books.pack.blocks.state_written(block) else { return .Err(refused("argument.block.id.invalid", [block.clone()])) }
-            let same: bool = host.books.pack.blocks.name_of(state) == host.books.pack.blocks.name_of(want)
-            if same && block.contains("[") {
-                // Only what is written has to match.
-                let have = host.books.pack.blocks.props_of(state)
-                let open: u64 = block.find("[") catch { NotFound => 0u64 }
-                let asked: str = block[open + 1u64..block.len()].clone().replace("]", "")
-                for one in asked.split(",") {
-                    let hit: bool = for p in have.view_of() { if one.trim() == "${p.key}=${p.value}" { break true } } else { one.trim().is_empty() }
-                    if !hit { same = false }
-                }
-            }
-            if same && brace < spec.len() {
-                let .Some(like) = read_snbt(spec[brace..spec.len()].clone()) else { return .Err(refused("argument.nbt.expected.value", [])) }
-                same = tile_data(asker.dim, pos, mut host) is .Some(data) && nbt_holds(data, like)
-            }
-            .Ok(Found { many: .None, yes: same, used: 5u64 })
+            let filter = match block_filter(host, words[4]) { .Ok(f) => f, .Err(why) => return .Err(why) }
+            .Ok(Found { many: .None, yes: selected_block(filter, asker.dim, pos, state, mut host), used: 5u64 })
+        },
+        "blocks" => {
+            if words.len() < 11u64 { return .Err(cut) }
+            if words[10] != "all" && words[10] != "masked" { return .Err(refused("command.unknown.argument", [])) }
+            let count = match compare_regions(asker, words[1u64..11u64], mut host) { .Ok(n) => n, .Err(why) => return .Err(why) }
+            .Ok(Found { many: .Some(count ?? 0u64), yes: count.is_some(), used: 11u64 })
         },
         "loaded" => {
             if words.len() < 4u64 { return .Err(cut) }
@@ -264,7 +251,7 @@ priv fn look(asker: Asker, words: [str], slots: Vec<SessionSlot>, mut host: Worl
             } else { false }
             .Ok(Found { many: .None, yes, used: 6u64 })
         },
-        "blocks" | "predicate" | "biome" | "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
+        "predicate" | "biome" | "function" => .Err(cannot("This server cannot `/execute if ${words[0]}` yet")),
         _ => .Err(refused("command.unknown.argument", [])),
     }
 }
@@ -339,6 +326,18 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 at += 2u64
             },
             "if" | "unless" => {
+                if rest[0] == "block" && rest.len() >= 5u64 && rest[4].starts_with("#") {
+                    let spec = rest[4]
+                    if block_filter(host, spec) is .Err(why) {
+                        let end = at + 5u64
+                        let before = std.text.join(tokens[0u64..end].to_vec(), " ")
+                        let after = std.text.join(tokens[end..tokens.len()].to_vec(), " ")
+                        if why == refused("arguments.block.tag.unknown", [spec[1u64..spec.len()].clone()]) {
+                            return (argument_failure("$before ", after, "arguments.block.tag.unknown", [spec[1u64..spec.len()].clone()]), false)
+                        }
+                        return (why, false)
+                    }
+                }
                 if rest[0] == "score" {
                     for arg in [1u64, 4u64] {
                         if rest.len() <= arg || arg == 4u64 && rest[3] == "matches" { break }
