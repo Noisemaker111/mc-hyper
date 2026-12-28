@@ -21,3 +21,21 @@ test "execute compares a mob score to a player score and does not create missing
         host.release()
     }
 }
+
+test "scoreboard returns the sum across holders and a failed operation leaves the score intact" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = []
+    for (line, result) in [("scoreboard objectives add points dummy", 1i32), ("scoreboard players set a points 5", 5i32),
+                            ("scoreboard players set b points -1", -1i32), ("scoreboard players add * points 2", 8i32)] {
+        let _ = scoreboard_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+        assert host.command_value == .Some(result)
+    }
+    let line = "scoreboard players operation a points /= missing points"
+    let why = scoreboard_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+    assert why == "Cannot divide by zero"
+    assert host.command_value == .Some(0)
+    assert host.scores.scores[0].value == 7
+    let duplicate = "scoreboard objectives add points dummy"
+    assert scoreboard_command(.None, duplicate, duplicate.split(" ").view_of(), mut slots, mut host) == "An objective already exists by that name"
+    host.release()
+}
