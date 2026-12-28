@@ -15,6 +15,9 @@ on:
     paths: ['blood-*/**', 'truth-pack/atm10/**', '.github/workflows/atm10.yml']
 permissions:
   contents: read
+concurrency: # each holds its machine for hours: one records and one scores at a time, and only the newest waits
+  group: atm10-${{ (github.ref_name == 't3/atm10-record' || inputs.job == 'record') && 'record' || 'score' }}
+  cancel-in-progress: false
 jobs:
   record:
     if: github.ref_name == 't3/atm10-record' || inputs.job == 'record'
@@ -46,18 +49,16 @@ jobs:
             .runs/atm10-record/server.log
           include-hidden-files: true
           if-no-files-found: warn
-  # The parts of the score are asked side by side, each on a machine of its own, and judged together.
+  # The parts of the score are asked one after the other and judged together.
   score:
     if: github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         part: [blocks, 'items,creatures,dimensions,commands,network', 'crafting,cooking', recipes, machines]
-    concurrency:
-      group: atm10-score-${{ matrix.part }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
