@@ -3,6 +3,9 @@
 namespace jvm
 
 priv const REFERENCE: str = "java/lang/ref/Reference"
+/// What Maven's resolver keeps between the requests of one user, and where it would keep what they learn.
+const RESOLVER_SESSION: str = "org/eclipse/aether/DefaultRepositorySystemSession"
+priv const RESOLVER_CACHE: str = "org/eclipse/aether/DefaultRepositoryCache"
 
 /// @derived JVMS §4.4 the constant pool
 priv fn pool_member(mut class: LoadedClass, owner: str, name: str, descriptor: str) -> u16 {
@@ -62,6 +65,10 @@ priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
         write_config_loops(mut vm.classes[c])
         return
     }
+    if vm.classes.view_of()[c].name == RESOLVER_SESSION {
+        write_resolver_cache(mut vm.classes[c])
+        return
+    }
     if vm.classes.view_of()[c].name == MODULE_RESOLVER {
         write_graph_tail(mut vm.classes[c])
         return
@@ -81,6 +88,31 @@ priv fn write_own_bodies(mut vm: Vm, cid: u32) fails { JvmError } {
         vm.classes[c].methods[i].bytecode = move body
         vm.classes[c].methods[i].max_stack = 4u16
     }
+}
+
+/// Has a session that is finished being set up without a cache get the resolver's own, as Maven gives each of its. With
+/// none the resolver opens a new connection, handshake and all, for every file it fetches, and reads a parent's file
+/// again for every child.
+/// @derived org/eclipse/aether/DefaultRepositorySystemSession.setReadOnly, org/apache/maven/cli/MavenCli.repository
+priv fn write_resolver_cache(mut class: LoadedClass) {
+    let .Some(i) = class.method_map.lookup("setReadOnly()V") else { return }
+    let old = class.methods.view_of()[i].bytecode.clone()
+    // `aload_0; iconst_1; putfield readOnly; return`: a body that does more runs as it is.
+    if old.len() != 6u64 || old[0u64] != 0x2au8 || old[1u64] != 0x04u8 || old[2u64] != 0xb5u8 || old[5u64] != 0xb1u8 { return }
+    if class.cp_resolved.len() + 3u64 > 65_535u64 { return }
+    let cache = pool_member(mut class, RESOLVER_SESSION, "cache", "Lorg/eclipse/aether/RepositoryCache;")
+    // `aload_0; getfield cache; ifnonnull <the old body>; aload_0; new; dup; invokespecial <init>; putfield cache`
+    let code: Vec<u8> = [0x2au8]
+    put_pooled(mut code, 0xb4u8, cache)
+    for b in [0xc7u8, 0u8, 14u8, 0x2au8] { code.push(b) }
+    class.cp_resolved.push(.ClassRef { name: RESOLVER_CACHE.clone() })
+    put_pooled(mut code, 0xbbu8, (class.cp_resolved.len() - 1u64).to_u16())
+    code.push(0x59u8)
+    put_pooled(mut code, 0xb7u8, pool_member(mut class, RESOLVER_CACHE, "<init>", "()V"))
+    put_pooled(mut code, 0xb5u8, cache)
+    for b in old.view_of() { code.push(b) }
+    class.methods[i].bytecode = move code
+    class.methods[i].max_stack = 3u16
 }
 
 /// `this == o`, or `o` is one of these records and each pair of components is equal: `Objects.equals` for references,
