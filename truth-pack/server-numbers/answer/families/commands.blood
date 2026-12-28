@@ -98,6 +98,13 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
         world.insert("$key.0", "${r.seed_lo.to_i64()}")
         world.insert("$key.1", "${r.seed_hi.to_i64()}")
     }
+    for space in host.storage.spaces.keys_view() {
+        let .Some(held) = host.storage.spaces.get_view(space) else { continue }
+        for entry in held.entries.view_of() {
+            let name = plain_name("$space:${entry.name}")
+            asked_flat_one("world.store.$name", entry.tag, mut world)
+        }
+    }
     let rt = host.random_ticks
     world.insert("world.weather", "clear:${rt.clear_weather_ticks},rain:${rt.rain_ticks},${yes_no(host.weather_rain)},thunder:${rt.thunder_ticks},${yes_no(host.weather_thunder)}")
     world
@@ -174,6 +181,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.local_only = true
     host.world_read_only = true
     // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
+    host.storage = CommandStorage {}
     host.rules = GameRules.new()
     host.rules.difficulty = DIFFICULTY_NORMAL
     host.set_day_time(6000i64)
