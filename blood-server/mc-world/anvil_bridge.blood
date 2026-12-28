@@ -1251,10 +1251,18 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             if bc.entries[it_idx].tag is .List { list: item_list } {
                 for j in 0u64..item_list.items.len() {
                     let .Compound { compound: ic } = item_list.items[j] else { continue }
-                    let slot_i: i32 = compound_int_or(ic, "Slot", -1)
+                    let slot_i: i32 = compound_int_or(ic, "Slot", 0)
                     let item_id: str = compound_str_or(ic, "id", "")
-                    let cnt: i32 = compound_int_or(ic, "count", 0)
-                    let final_cnt: i32 = if cnt > 0 { cnt } else { compound_int_or(ic, "Count", 0) }
+                    // ItemStack's optional count defaults to one, including when the
+                    // field is not a number. The number codec accepts all numeric tags.
+                    let final_cnt: i32 = if ic.contains("count") {
+                        match ic.get_view("count") {
+                            .Some(.Float { v }) => v.to_i32(),
+                            .Some(.Double { v }) => v.to_i32(),
+                            .Some(.Long { v }) => v.to_i32(),
+                            _ => compound_int_or(ic, "count", 1),
+                        }
+                    } else { compound_int_or(ic, "Count", 1) }
                     if slot_i >= 0 && slot_i <= 255 && item_id != "" && final_cnt > 0 {
                         let entry = DiskSlotItem {
                             slot: slot_i.to_u8(),
@@ -1321,7 +1329,13 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
         let loot_table: str = compound_str_or(bc, "LootTable", "")
         let loot_table_seed: i64 = compound_long_or(bc, "LootTableSeed", 0i64)
 
+        // The block's own name, lock and components are separate from the stacks it holds.
+        let kept: Vec<anvil.NbtEntry> = []
+        for key in ["CustomName", "Lock", "components"] {
+            if bc.find_index(key) is .Some(i) { kept.push(bc.entries[i].clone()) }
+        }
         out.push(DiskBlockEntity {
+            kept: move kept,
             id: move id_str,
             x: bx,
             y: by,

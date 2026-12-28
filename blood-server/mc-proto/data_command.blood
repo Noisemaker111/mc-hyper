@@ -322,9 +322,17 @@ pub fn tile_data(dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> Option
 ///
 /// @derived net/minecraft/world/level/chunk/ChunkAccess.getBlockEntityNbtForSaving
 priv fn unpacked(move tag: anvil.NbtCompound) -> anvil.NbtCompound {
-    let own = tag
-    if own.find_index("keepPacked") is .Some(at) { let _ = try own.entries.remove(at) }
-    own
+    // saveWithFullMetadata writes the block's own fields first, then the
+    // type and coordinates. That order breaks ties in the displayed map.
+    let own = anvil.NbtCompound.with_capacity(tag.len())
+    for e in tag.entries.view_of() {
+        if e.name == "keepPacked" || e.name == "id" || e.name == "x" || e.name == "y" || e.name == "z" { continue }
+        own.push(e.name.clone(), e.tag.clone())
+    }
+    for key in ["id", "x", "y", "z"] {
+        if tag.find_index(key) is .Some(i) { own.push(key.clone(), tag.entries[i].tag.clone()) }
+    }
+    move own
 }
 
 /// An entity's saved form.
@@ -388,12 +396,12 @@ pub fn count_data(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host
     .Ok((follow(data, steps.view_of()).len(), used + 1u64))
 }
 
-/// `/data get <block|entity> <target> [<path> [<scale>]]`.
+/// Read and edit a block or command storage, or read an entity.
 ///
 /// @derived net/minecraft/server/commands/data/DataCommands.getData
 pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> str needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens.len() < 3u64 { return refused("command.unknown.command", []) }
-    if tokens[1] != "get" && tokens[2] != "storage" { return cannot("Cannot write this kind of data yet") }
+    if tokens[1] != "get" && tokens[2] != "storage" && tokens[2] != "block" { return cannot("Cannot write this kind of data yet") }
     host.command_value = .Some(0)
     let (data, named, used) = match data_source(asker, tokens[2u64..tokens.len()], slots, mut host) { .Ok(d) => d, .Err(why) => return why }
     let key: str = "commands.data.${tokens[2]}"
@@ -406,7 +414,16 @@ pub fn data_command(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut ho
             .Err(why) => return why,
         }
         if count == 0 { return refused("commands.data.merge.failed", []) }
-        if !host.storage.put(named[0], move data) { return cannot("Cannot write command storage") }
+        if tokens[2] == "block" {
+            let .Some(pos) = block_argument(tokens[3u64..6u64], asker) else { return refused("argument.pos.missing.int", []) }
+            let state = peek(host, asker.dim, pos)
+            if !install_block_data(data, state, asker.dim, pos, mut host) { return cannot("Cannot write this block entity") }
+            host.swap_dim(asker.dim)
+            host.mark_chunk_dirty_save(pos.chunk_pos())
+            update_readers(mut host, pos, state)
+            host.swap_dim(asker.dim)
+            host.updates.changed.push((asker.dim, pos))
+        } else if !host.storage.put(named[0], move data) { return cannot("Cannot write command storage") }
         host.command_value = .Some(count)
         return worded("$key.modified", named.view_of())
     }
