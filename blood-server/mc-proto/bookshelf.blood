@@ -76,13 +76,17 @@ fn shelved_book(mut conn: ConnState, mut host: WorldHost, pos: mc_world.BlockPos
 }
 
 /// @derived net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity.canPlaceItem
+fn shelf_accepts(host: WorldHost, at: u64, slot: u64, book: ItemStack) -> bool {
+    book.count == 1 && host.block_entities.entries[at].slots[slot].is_empty() && shelf_book(host.loot, book)
+}
+
+/// A hopper, dropper or crafter offers one item at a time.
 fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, side: bool) -> bool {
     if host.block_entities.entries[at].kind != .Bookshelf { return try_insert_one_into_be(mut host.block_entities, at, stack, side) }
-    if !shelf_book(host.loot, stack) { return false }
+    let one = stack
+    one.count = 1
     for n in 0u64..6u64 {
-        if !host.block_entities.entries[at].slots[n].is_empty() { continue }
-        let one = stack
-        one.count = 1
+        if !shelf_accepts(host, at, n, one) { continue }
         host.block_entities.entries[at].slots[n] = one
         shelf_changed(mut host, at, n)
         return true
@@ -108,6 +112,7 @@ test "books in the six recesses keep their position and the last comparator sign
     }
     assert !insert_at_block(mut host, at, stack_named("book", 1), true)
     let player = empty_session_slot()
+    for i in 0u64..player.conn.hotbar.len() { player.conn.hotbar[i] = ItemStack.empty() }
     let full = get_block_or_air(host, pos)
     assert shelved_book(mut player.conn, mut host, pos, full, NORTH, (0.5f32, 0.9f32, 0.0f32))
     assert player.conn.hotbar[0].count == 1
