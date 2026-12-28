@@ -290,6 +290,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 let seen = false
                 for one in now.view_of() {
                     let (said, vis) = run_command(one, std.text.join(rest.to_vec(), " "), cfg, mut slots, mut host)
+                    if rest[0] != "execute" { store_outcome(one, !is_refused(said), mut slots, mut host) }
                     seen = seen || vis
                     // Of many, those it fails for say nothing.
                     if !forked || !is_refused(said) { reply = also(reply, said) }
@@ -301,7 +302,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     let found = match entities_named(slots, rest[0], one, host) { .Ok(f) => f, .Err(_) => continue }
                     for p in found.view_of() {
-                        next.push(if word == "at" { Asker { look: p.look, who: one.who, entity: one.entity.clone(), dim: p.dim, x: p.x, y: p.y, z: p.z } } else { Asker { look: one.look, who: p.player_slot(), entity: if p.player_slot() is .Some(_) { .None } else { .Some(p.clone()) }, dim: one.dim, x: one.x, y: one.y, z: one.z } })
+                        next.push(if word == "at" { Asker { stores: one.stores.clone(), look: p.look, who: one.who, entity: one.entity.clone(), dim: p.dim, x: p.x, y: p.y, z: p.z } } else { Asker { stores: one.stores.clone(), look: one.look, who: p.player_slot(), entity: if p.player_slot() is .Some(_) { .None } else { .Some(p.clone()) }, dim: one.dim, x: one.x, y: one.y, z: one.z } })
                     }
                 }
                 at += 2u64
@@ -311,7 +312,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     // A block in the nether is eight anywhere else.
                     let scale: f64 = if one.dim == DIM_NETHER && dim != DIM_NETHER { 8.0 } else if one.dim != DIM_NETHER && dim == DIM_NETHER { 0.125 } else { 1.0 }
-                    next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
+                    next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim, x: one.x * scale, y: one.y, z: one.z * scale })
                 }
                 at += 2u64
             },
@@ -322,10 +323,10 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 for one in now.view_of() {
                     if by_entity {
                         let found = match entities_named(slots, rest[1], one, host) { .Ok(f) => f, .Err(_) => continue }
-                        for p in found.view_of() { next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
+                        for p in found.view_of() { next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: p.x, y: p.y, z: p.z }) }
                     } else {
                         let .Some(place) = place_argument(rest, one) else { return (refused("argument.pos.missing.double", []), false) }
-                        next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
+                        next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: place.0, y: place.1, z: place.2 })
                     }
                 }
                 if by_entity { forked = true }
@@ -333,7 +334,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
             },
             "align" => {
                 for one in now.view_of() {
-                    next.push(Asker { look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
+                    next.push(Asker { stores: one.stores.clone(), look: one.look, who: one.who, entity: one.entity.clone(), dim: one.dim, x: if rest[0].contains("x") { one.x.floor() } else { one.x }, y: if rest[0].contains("y") { one.y.floor() } else { one.y }, z: if rest[0].contains("z") { one.z.floor() } else { one.z } })
                 }
                 at += 2u64
             },
@@ -357,6 +358,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                             // A failed redirect drops this source without calling the final command.
                             if why.starts_with("$REFUSED_MARK$WORDED_MARK") && rest.len() > used { continue }
                             host.command_value = .Some(0)
+                            store_outcome(one, false, mut slots, mut host)
                             return (why, false)
                         },
                     }
@@ -365,6 +367,7 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                     if yes { next.push(one.clone()) }
                     if at + 1u64 + used < tokens.len() { continue }
                     host.command_value = .Some(if !yes { 0 } else if word == "if" { (found.many ?? 1u64).to_i32() } else { 1 })
+                    store_outcome(one, yes, mut slots, mut host)
                     reply = also(reply, match found.many {
                         .Some(many) => if word == "if" {
                             if yes { worded("commands.execute.conditional.pass_count", ["$many"]) } else { refused("commands.execute.conditional.fail", []) }
@@ -375,7 +378,30 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 at += 1u64 + used
                 if at >= tokens.len() { return (reply, false) }
             },
-            "anchored" | "facing" | "rotated" | "on" | "store" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
+            "store" => {
+                if rest.len() < 2u64 || rest[0] != "success" && rest[0] != "result" { return (unknown_command(line), false) }
+                let used = match rest[1] {
+                    "score" => 4u64, "block" => 8u64, "storage" | "entity" => 6u64,
+                    "bossbar" => return (cannot("This server cannot store results in boss bars yet"), false),
+                    _ => return (unknown_command(line), false),
+                }
+                if rest.len() <= used { return (unknown_command(line), false) }
+                if rest[1] == "entity" && many_holders(rest[2]) { return (argument_failure("", line, "argument.entity.toomany", []), false) }
+                for one in now.view_of() {
+                    let dest = match store_target(one, rest[0u64..used], slots, mut host) {
+                        .Ok(d) => d,
+                        .Err(why) => {
+                            if forked { continue }
+                            return (why, false)
+                        },
+                    }
+                    let bound = one.clone()
+                    bound.stores.push(move dest)
+                    next.push(move bound)
+                }
+                at += 1u64 + used
+            },
+            "anchored" | "facing" | "rotated" | "on" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
             _ => return (unknown_command(line), false),
         }
         // Going on in as many places as the rule names, or more, it goes on in none; a command that has split says nothing of it.

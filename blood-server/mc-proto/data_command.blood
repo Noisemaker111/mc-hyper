@@ -469,13 +469,7 @@ pub fn data_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mu
             }
         } else if tokens[2] == "block" {
             let .Some(pos) = block_argument(tokens[3u64..6u64], asker) else { return refused("argument.pos.missing.int", []) }
-            let state = peek(host, asker.dim, pos)
-            if !install_block_data(data, state, asker.dim, pos, mut host) { return cannot("Cannot write this block entity") }
-            host.swap_dim(asker.dim)
-            host.mark_chunk_dirty_save(pos.chunk_pos())
-            update_readers(mut host, pos, state)
-            host.swap_dim(asker.dim)
-            host.updates.changed.push((asker.dim, pos))
+            if !write_block_data(asker.dim, pos, data, mut host) { return cannot("Cannot write this block entity") }
         } else if !host.storage.put(named[0], move data) { return cannot("Cannot write command storage") }
         host.command_value = .Some(count)
         return worded("$key.modified", named.view_of())
@@ -567,4 +561,16 @@ priv fn missing_data(root: anvil.NbtCompound, path: str, steps: [PathStep]) -> s
         if follow(root, steps[0u64..i + 1u64]).is_empty() { break }
     }
     refused("arguments.nbtpath.nothing_found", [path[0u64..std.num.min(end, path.len())].clone()])
+}
+
+/// @derived net/minecraft/server/commands/data/BlockDataAccessor.setData
+fn write_block_data(dim: u8, pos: mc_world.BlockPos, data: anvil.NbtCompound, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let state = peek(host, dim, pos)
+    if !install_block_data(data, state, dim, pos, mut host) { return false }
+    host.swap_dim(dim)
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    update_readers(mut host, pos, state)
+    host.swap_dim(dim)
+    host.updates.changed.push((dim, pos))
+    true
 }
