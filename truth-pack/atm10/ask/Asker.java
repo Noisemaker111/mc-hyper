@@ -2,6 +2,22 @@ package mhask;
 
 import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.function.Supplier;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.ResourceLocationArgument;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.crafting.CraftingInput;
+import net.minecraft.world.item.crafting.RecipeInput;
+import net.minecraft.world.item.crafting.SingleItemRecipe;
+import net.minecraft.world.item.crafting.SingleRecipeInput;
+import net.minecraft.world.level.Level;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -34,15 +50,23 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 
 /**
- * Writes down everything the pack's mods registered, as the running game holds it, to `mhask.tsv`: one line a thing,
- * `kind, name, more`. Runs on stock NeoForge only, for the recorder (truth-pack/atm10); it asks nothing of our server.
+ * The asking that no command of the game's own can do, run beside the pack's mods on both servers (truth-pack/atm10).
+ * `/mhask recipe <id>` answers what one recipe holds and makes, by the mods' own code. With `-Dmhask.list=true`, which
+ * only the recorder sets on stock, it also writes everything the mods registered to `mhask.tsv`: one line a thing,
+ * `kind, name, more`.
  */
 @Mod("mhask")
 public class Asker {
     private final List<String> lines = new ArrayList<>();
 
     public Asker() {
-        NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, event -> {
+        NeoForge.EVENT_BUS.addListener(RegisterCommandsEvent.class, event -> event.getDispatcher().register(
+            Commands.literal("mhask").then(Commands.literal("recipe").then(Commands.argument("id", ResourceLocationArgument.id()).executes(context -> {
+                String said = said(context.getSource(), ResourceLocationArgument.getId(context, "id"));
+                context.getSource().sendSuccess(() -> Component.literal(said), false);
+                return 1;
+            })))));
+        if (Boolean.getBoolean("mhask.list")) NeoForge.EVENT_BUS.addListener(ServerStartedEvent.class, event -> {
             write(event.getServer());
             try {
                 // Under its name only once it is whole.
@@ -106,11 +130,70 @@ public class Asker {
     /** Every command line that does something: its words, with `<name>` where it takes an argument. */
     private void commands(CommandNode<CommandSourceStack> node, String said, int depth) {
         for (CommandNode<CommandSourceStack> child : node.getChildren()) {
+            if (depth == 0 && child.getName().equals("mhask")) continue;
             String word = child instanceof ArgumentCommandNode ? "<" + child.getName() + ">" : child.getName();
             String line = said.isEmpty() ? word : said + " " + word;
             if (child.getCommand() != null) add("command", line, "");
             if (depth < 6) commands(child, line, depth + 1);
         }
+    }
+
+    /**
+     * A recipe as the running game has it: its type, the stack it names as its result, what it makes of the first thing
+     * each of its places takes (for the game's own inputs), and a digest of everything its own serializer writes of it.
+     */
+    private static String said(CommandSourceStack source, ResourceLocation id) {
+        var held = source.getServer().getRecipeManager().byKey(id);
+        if (held.isEmpty()) return "no such recipe";
+        Recipe<?> recipe = held.get().value();
+        var registries = source.getServer().registryAccess();
+        var names = registries.createSerializationContext(NbtOps.INSTANCE);
+        String type = String.valueOf(BuiltInRegistries.RECIPE_TYPE.getKey(recipe.getType()));
+        return type + " result=" + tried(() -> saved(recipe.getResultItem(registries), registries))
+            + " made=" + tried(() -> made(recipe, source.getLevel()))
+            + " data=" + tried(() -> digest(Recipe.CODEC.encodeStart(names, recipe).getOrThrow().toString()));
+    }
+
+    private static String tried(Supplier<String> ask) {
+        try {
+            return ask.get();
+        } catch (Throwable e) {
+            return "threw " + e.getClass().getName();
+        }
+    }
+
+    private static String saved(ItemStack stack, HolderLookup.Provider registries) {
+        return stack.isEmpty() ? "nothing" : stack.save(registries).toString();
+    }
+
+    private static String digest(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String made(Recipe<?> recipe, Level level) {
+        List<ItemStack> put = new ArrayList<>();
+        for (Ingredient ingredient : recipe.getIngredients()) {
+            ItemStack[] any = ingredient.isEmpty() ? new ItemStack[0] : ingredient.getItems();
+            put.add(any.length == 0 ? ItemStack.EMPTY : any[0].copy());
+        }
+        if (put.isEmpty()) return "unasked";
+        RecipeInput input;
+        if (recipe instanceof CraftingRecipe) {
+            int width = recipe instanceof ShapedRecipe shaped ? shaped.getWidth() : 3;
+            while (put.size() % width != 0) put.add(ItemStack.EMPTY);
+            input = CraftingInput.of(width, put.size() / width, put);
+        } else if (recipe instanceof SingleItemRecipe || recipe instanceof AbstractCookingRecipe) {
+            input = new SingleRecipeInput(put.get(0));
+        } else {
+            return "unasked";
+        }
+        var asked = (Recipe<RecipeInput>) recipe;
+        return asked.matches(input, level) ? saved(asked.assemble(input, level.registryAccess()), level.registryAccess()) : "refused";
     }
 
     /** A recipe, with one thing to put in each place where the game's own ingredients allow it. */

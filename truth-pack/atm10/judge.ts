@@ -7,7 +7,7 @@ const shows = (thing: string, answers: (string | null)[]) => {
   const said = answers.filter((a): a is string => a !== null);
   const kind = thing.slice(0, thing.indexOf("/"));
   if (kind === "block" || kind === "dimension") return said.includes("Test passed");
-  if (kind === "recipe") return said.some((a) => a.includes("Slot:2b") || (a.includes("id:") && !a.includes("minecraft:coal")));
+  if (kind === "recipe") return said.some((a) => a.includes(" data=") || a.includes("Slot:2b") || (a.includes("id:") && !a.includes("minecraft:coal")));
   if (kind === "command") return said.some((a) => a !== "" && !a.startsWith("Unknown or incomplete"));
   return said.some((a) => a.startsWith("{") || a.startsWith("["));
 };

@@ -1,7 +1,8 @@
 // The pack's server folder and the run of one server in it, for the recorder (stock) and the scorer (ours).
-import { spawn } from "node:child_process";
-import { appendFileSync, copyFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync, copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
+import { jdk } from "../../tools/lib/fetch.ts";
 import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
 import { resolvePack } from "../../tools/lib/pack.ts";
 import { withRequired } from "../../tools/lib/mods.ts";
@@ -17,7 +18,21 @@ export async function folder(tag: string) {
   if (FEW) writeFileSync(join(dir, "user_jvm_args.txt"), "-Xmx3G\n");
   else copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
   appendFileSync(join(dir, "server.properties"), "level-type=minecraft\\:flat\ngenerate-structures=false\nspawn-monsters=false\n");
+  beside(dir);
   return { dir, ports };
+}
+
+/** Puts `ask/Asker.java` among the pack's mods, compiled against the game as this folder has it. */
+function beside(dir: string) {
+  const source = join(import.meta.dir, "ask"), classes = join(dir, "mhask-classes");
+  // The game as NeoForge patched it, then as named; not the obfuscated jars, whose classes go by the same names.
+  const rank = (jar: string) => (/neoforge-[\d.]+-server\.jar$/.test(jar) ? 0 : jar.endsWith("-srg.jar") ? 1 : 2);
+  const jars = [...new Bun.Glob("libraries/**/*.jar").scanSync({ cwd: dir, absolute: true })].filter((j) => !/net\/minecraft\/server\/.*(-slim|-unpacked|server-1\.21\.1)\.jar$/.test(j)).sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
+  const must = (args: string[]) => { if (spawnSync(args[0]!, args.slice(1), { stdio: "inherit" }).status !== 0) throw new Error(`${args[0]} failed`); };
+  mkdirSync(classes);
+  writeFileSync(join(dir, "mhask.args"), `-nowarn -proc:none -d ${classes} -cp ${jars.join(delimiter)} ${join(source, "Asker.java")}\n`);
+  must([join(dirname(jdk(21)), "javac"), `@${join(dir, "mhask.args")}`]);
+  must([join(dirname(jdk(21)), "jar"), "cf", join(dir, "mods", "mhask.jar"), "-C", classes, ".", "-C", source, "META-INF"]);
 }
 
 /** Starts a server, keeps its log in `log`, and waits until it answers RCON. */

@@ -13,6 +13,8 @@ Both run on GitHub's machines (`.github/workflows/atm10.yml`); trunk's score is 
 
 The same commands go to both servers over RCON (`questions.ts`): no window, no player, nothing recorded by hand. Stock is asked twice, standing elsewhere the second time, and an answer that differs between the two is not asked for. A thing matches when every other answer is the same. One stock only refused, and one nobody has asked about, does not count.
 
+A recipe no block of the game takes (every mod's own type, stonecutting, smithing, a grid that cannot be laid) is asked with `/mhask recipe <id>` (`ask/Asker.java`, beside the mods on both servers): what the mods' own code holds, assembles and writes of it. It says nothing of the machine that uses it.
+
 | Kind | What is asked so far |
 |---|---|
 | block | Placed by command: that it stands there, its block entity's data, what its loot gives |
