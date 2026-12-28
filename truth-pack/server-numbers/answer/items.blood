@@ -124,12 +124,13 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let seed: i64 = 0i64
     let holds: bool = false
     let told: str = ""
+    let words: Vec<str> = []
     let plain: bool = true
     let what: str = ""
     let mode: i32 = 0
     while a.more() {
         let word: str = a.word()
-        if !word.is_empty() { plain = false }
+        if !word.is_empty() { plain = false; words.push(word.clone()) }
         if word == "mode=creative" { mode = 1 }
         if word.starts_with("asked=") { what = word[6u64..word.len()].clone() }
         if word.starts_with("seed=") { seed = std.num.parse_i64(word[5u64..word.len()]) catch { _ => 0i64 } }
@@ -141,7 +142,12 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     host.drops = ItemDropPool.new()
     let st = ItemStack { item_id: id, count: 1 }
     let seen: Map<str, str> = Map.new<str, str>()
-    if asks == "item" {
+    if asks == "item-getUseDuration" {
+        let quick: i32 = (std.num.parse_i64(asked_word(words, "quick_charge")) catch { _ => 0i64 }).to_i32()
+        seen.insert("answer", "${held_ticks(id, quick)}")
+    } else if asks == "item-use" || asks == "item-finishUsingItem" || (asks == "item" && (asked_word(words, "used") == "1" || asked_word(words, "eaten") == "1")) {
+        if !asked_hand(mut host, mut slots, seed, id, asks, words, mut seen) { out.push_byte(63u8); return }
+    } else if asks == "item" {
         if plain { asked_facts(id, mut seen) } else if what == "enchantments" {
             out.push_str("takes=${asked_enchants(id, false)} at-table=${asked_enchants(id, true)}")
             return
@@ -186,10 +192,10 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
                 else { for k in ["item.count", "item.id", "slot"] { seen.insert("other.Item.components.container.$i.$k", "gone") } }
             }
         }
-    } else {
+    } else if asks == "item-updateCustomBlockEntityTag" {
         let .Some(state) = item_block_state(id) else { out.push_byte(63u8); return }
         let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y + 1, z: ASKED_Z }
-        let _ = try host.set_block(pos, state)
+        let _ = put_state(mut host, pos, state, SET_CLIENTS | SET_KNOWN_SHAPE | SET_NO_DROPS)
         if told != "none" {
             let data = anvil.NbtCompound.new()
             let kind: str = if host.books.pack.blocks.block_entity_type(state) is .Some(t) { mc_world.block_entity_name(t).replace("minecraft:", "") } else { "chest" }
@@ -211,7 +217,7 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         let _ = host.block_entities.remove_at(pos)
         keep_pack_tile(mut host, pos, .None)
         let _ = try host.set_block(pos, mc_world.AIR_STATE)
-    }
+    } else { out.push_byte(63u8); return }
     asked_say(seen, mut out)
     host.drops = ItemDropPool.new()
 }
