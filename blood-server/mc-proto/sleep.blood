@@ -170,44 +170,83 @@ priv fn set_bed_occupied(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
     }
 }
 
-/// Finds the Vanilla 1.21.1 stand-up position around a bed head.
+/// Where somebody getting out of a bed stands: round it from the side they do not face, then on it, and on one bed over another
+/// round the lower too. What burns or pricks is stood on only when nothing else is left.
 ///
 /// @derived net/minecraft/world/level/block/BedBlock.findStandUpPosition
-priv fn find_bed_stand_up(host: WorldHost, dim: u8, head_pos: mc_world.BlockPos) -> (f64, f64, f64) {
-    let head_state: u32 = host.get_block_in_dim(dim, head_pos) catch { _ => mc_world.AIR_STATE }
-    let (bdx, bdz): (i32, i32) = if kind_of(head_state) == KIND_BED {
-        facing_dx_dz(shape_prop(head_state, "facing"))
-    } else {
-        (1i32, 0i32)
-    }
-    // Counter-clockwise of bed direction: (bdz, -bdx)
-    let sdx: i32 = bdz
-    let sdz: i32 = 0 - bdx
-    let offsets: [(i32, i32); 10] = [
-        (sdx, sdz),
-        (sdx - bdx, sdz - bdz),
-        (sdx - bdx * 2, sdz - bdz * 2),
-        (0 - bdx * 2, 0 - bdz * 2),
-        (0 - sdx - bdx * 2, 0 - sdz - bdz * 2),
-        (0 - sdx - bdx, 0 - sdz - bdz),
-        (0 - sdx, 0 - sdz),
-        (0 - sdx + bdx, 0 - sdz + bdz),
-        (bdx, bdz),
-        (sdx + bdx, sdz + bdz),
+/// @derived net/minecraft/world/level/block/BedBlock.findBunkBedStandUpPosition
+priv fn find_bed_stand_up(host: WorldHost, dim: u8, head_pos: mc_world.BlockPos, yaw: f32) -> Option<(f64, f64, f64)> {
+    let (bx, bz): (i32, i32) = facing_dx_dz(shape_prop(peek(host, dim, head_pos), "facing"))
+    let turned: f64 = yaw.to_f64() * 0.017453292519943295
+    let faces: bool = std.f64.sin(turned) * bz.to_f64() + std.f64.cos(turned) * bx.to_f64() > 0.0
+    let (sx, sz): (i32, i32) = if faces { (bz, 0 - bx) } else { (0 - bz, bx) }
+    let round: Vec<(i32, i32, i32)> = [
+        (sx, 0, sz), (sx - bx, 0, sz - bz), (sx - bx * 2, 0, sz - bz * 2), (0 - bx * 2, 0, 0 - bz * 2),
+        (0 - sx - bx * 2, 0, 0 - sz - bz * 2), (0 - sx - bx, 0, 0 - sz - bz), (0 - sx, 0, 0 - sz), (bx - sx, 0, bz - sz),
+        (bx, 0, bz), (sx + bx, 0, sz + bz),
     ]
-    for i in 0u64..10u64 {
-        let (ox, oz) = offsets[i]
-        let cx: i32 = head_pos.x + ox
-        let cy: i32 = head_pos.y
-        let cz: i32 = head_pos.z + oz
-        let feet: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: cx, y: cy, z: cz }) catch { _ => mc_world.AIR_STATE }
-        let head: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: cx, y: cy + 1, z: cz }) catch { _ => mc_world.AIR_STATE }
-        let floor: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: cx, y: cy - 1, z: cz }) catch { _ => mc_world.AIR_STATE }
-        if mc_world.is_passable_state(feet) && mc_world.is_passable_state(head) && !mc_world.is_passable_state(floor) {
-            return (cx.to_f64() + 0.5, cy.to_f64(), cz.to_f64() + 0.5)
-        }
+    let over: Vec<(i32, i32, i32)> = [(0, 0, 0), (0 - bx, 0, 0 - bz)]
+    let tries: Vec<Vec<(i32, i32, i32)>> = if kind_of(peek(host, dim, step(head_pos, DOWN))) == KIND_BED {
+        let under: Vec<(i32, i32, i32)> = []
+        for (x, _, z) in round.view_of() { under.push((x, -1, z)) }
+        [move round, move under, move over]
+    } else {
+        for spot in over.view_of() { round.push(spot) }
+        [move round]
     }
-    (head_pos.x.to_f64() + 0.5, head_pos.y.to_f64() + 1.0, head_pos.z.to_f64() + 0.5)
+    for careful in [true, false] { for ring in tries.view_of() { for (x, y, z) in ring.view_of() {
+        let at: mc_world.BlockPos = off(head_pos, x, y, z)
+        if safe_to_stand(host, dim, at, careful) is .Some(high) { return .Some((at.x.to_f64() + 0.5, high, at.z.to_f64() + 0.5)) }
+    } } }
+    .None
+}
+
+/// How high a player's feet would be in this block, if they fit there.
+///
+/// @derived net/minecraft/world/entity/vehicle/DismountHelper.findSafeDismountLocation
+priv fn safe_to_stand(host: WorldHost, dim: u8, at: mc_world.BlockPos, careful: bool) -> Option<f64> {
+    let here: u32 = peek(host, dim, at)
+    if careful && hurts_to_touch(here) { return .None }
+    let floor: f64 = floor_of(here) ?? (floor_of(peek(host, dim, step(at, DOWN))) ?? -9.0) - 1.0
+    if floor_of(here).is_none() && floor < 0.0 || floor >= 1.0 { return .None }
+    if careful && floor <= 0.0 && hurts_to_touch(peek(host, dim, step(at, DOWN))) { return .None }
+    for y in -1i32..3i32 { for x in -1i32..2i32 { for z in -1i32..2i32 {
+        for b in walk_boxes(peek(host, dim, off(at, x, y, z))).view_of() {
+            let (dx, dy, dz): (f64, f64, f64) = (x.to_f64(), y.to_f64(), z.to_f64())
+            if b.lo[0] + dx < 0.8 && b.hi[0] + dx > 0.2 && b.lo[2] + dz < 0.8 && b.hi[2] + dz > 0.2 && b.lo[1] + dy < floor + 1.8 && b.hi[1] + dy > floor + 0.0000001 { return .None }
+        }
+    } } }
+    .Some(at.y.to_f64() + floor)
+}
+
+/// The top of what stops a body in a block; none when nothing does, or it can be climbed.
+///
+/// @derived net/minecraft/world/entity/vehicle/DismountHelper.nonClimbableShape
+priv fn floor_of(state: u32) -> Option<f64> {
+    let name: str = short_name(state)
+    if name == "ladder" || name == "scaffolding" || name.ends_with("vines") || name.ends_with("vines_plant") || name == "vine" || name.ends_with("trapdoor") && shape_prop(state, "open") == "true" { return .None }
+    let top: Option<f64> = .None
+    for b in walk_boxes(state).view_of() { if top is .Some(t) && t >= b.hi[1] { continue }; top = .Some(b.hi[1]) }
+    top
+}
+
+/// @derived net/minecraft/world/entity/EntityType.isBlockDangerous
+priv fn hurts_to_touch(state: u32) -> bool {
+    let name: str = short_name(state)
+    match name {
+        "wither_rose" | "sweet_berry_bush" | "cactus" | "powder_snow" | "magma_block" | "fire" | "soul_fire" | "lava" | "lava_cauldron" => true,
+        "campfire" | "soul_campfire" => shape_prop(state, "lit") == "true",
+        _ => false,
+    }
+}
+
+/// The way somebody at (`x`, `z`) looks who looks at the middle of `pos`.
+///
+/// @derived net/minecraft/server/level/ServerPlayer$RespawnPosAngle.calculateLookAtYaw
+fn looks_at(pos: mc_world.BlockPos, x: f64, z: f64) -> f32 {
+    let turned: f64 = game_atan2(pos.z.to_f64() + 0.5 - z, pos.x.to_f64() + 0.5 - x) * 57.2957763671875 - 90.0
+    let round: f64 = turned - std.f64.floor((turned + 180.0) / 360.0) * 360.0
+    round.to_f32()
 }
 
 /// Handles right-clicking a bed block (`BedBlock.useWithoutItem`).
@@ -250,6 +289,7 @@ pub fn try_use_bed(
     if spawn_changed {
         slots[actor_idx].conn.respawn_pos = .Some(head_pos)
         slots[actor_idx].conn.respawn_dim = dim
+        slots[actor_idx].conn.respawn_yaw = slots[actor_idx].conn.yaw
         let msg = encode_system_translated("block.minecraft.set_spawn")
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, msg.view_of())
     }
@@ -292,13 +332,12 @@ pub fn wake_player(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) {
     send_to_watchers(mut slots, eid, S2C_SET_ENTITY_DATA, meta.view_of())
     send_animate_self_and_watchers(mut slots, si, 2u8)
 
-    let (wx, wy, wz) = find_bed_stand_up(host, dim, head_pos)
+    let (wx, wy, wz) = find_bed_stand_up(host, dim, head_pos, slots[si].conn.yaw) ?? (head_pos.x.to_f64() + 0.5, head_pos.y.to_f64() + 1.1, head_pos.z.to_f64() + 0.5)
     slots[si].conn.x = wx
     slots[si].conn.y = wy
     slots[si].conn.z = wz
     // They get up looking at the bed.
-    let (to_x, to_z): (f64, f64) = (head_pos.x.to_f64() + 0.5 - wx, head_pos.z.to_f64() + 0.5 - wz)
-    slots[si].conn.yaw = (std.f64.atan2(to_z, to_x) * 57.2957763671875 - 90.0).to_f32()
+    slots[si].conn.yaw = looks_at(head_pos, wx, wz)
     slots[si].conn.pitch = 0.0f32
     slots[si].conn.teleport_id += 1
     let tid: i32 = slots[si].conn.teleport_id

@@ -300,6 +300,20 @@ priv fn siege_place(mut host: WorldHost, round: mc_world.BlockPos) -> Option<mc_
 /// @derived net/minecraft/world/entity/Entity.blockPosition
 priv fn stood_on(conn: ConnState) -> mc_world.BlockPos { mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y), z: floor_f64_i32(conn.z) } }
 
+/// Now and then a zombified piglin steps out of a portal in the overworld, oftener the harder the game is.
+///
+/// @derived net/minecraft/world/level/block/NetherPortalBlock.randomTick
+fn portal_sends(mut host: WorldHost, pos: mc_world.BlockPos) {
+    if host.tick_sched.dim != DIM_OVERWORLD || !host.rules.is_on("doMobSpawning") || java_next_int(mut host.dice, 2000) >= host.rules.difficulty.to_i32() { return }
+    let below: mc_world.BlockPos = pos
+    while short_name(get_block_or_air(host, below)) == "nether_portal" { below = step(below, DOWN) }
+    if !stands_to_spawn(host, below) { return }
+    let none: Option<Litter> = .None
+    let eid: i32 = visitor(mut host, "zombified_piglin", below.x.to_f64() + 0.5, below.y.to_f64() + 1.0, below.z.to_f64() + 0.5, .Structure, mut none)
+    // It does not go straight back in.
+    if host.mobs.find_index_by_id(eid) is .Some(mi) { set_mob_tag(mut host, mi, "PortalCooldown", anvil.NbtTag.Int { v: 300 }) }
+}
+
 /// Whether a monster of the overworld comes at `at` for the dark there; two dice are rolled for it.
 ///
 /// @derived net/minecraft/world/entity/monster/Monster.isDarkEnoughToSpawn

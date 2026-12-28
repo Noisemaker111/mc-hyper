@@ -172,7 +172,7 @@ fn WorldHost.spawn_place(mut host: WorldHost, salt: i32) -> (f64, f64, f64) need
 priv fn own_bed(host: WorldHost, conn: ConnState) -> Option<(f64, f64, f64)> {
     let .Some(pos) = conn.respawn_pos else { return .None }
     if conn.respawn_dim != DIM_OVERWORLD || kind_of(peek(host, DIM_OVERWORLD, pos)) != KIND_BED { return .None }
-    .Some(find_bed_stand_up(host, DIM_OVERWORLD, pos))
+    find_bed_stand_up(host, DIM_OVERWORLD, pos, conn.respawn_yaw)
 }
 
 /// Takes every entity out of this client's view, and this player out of everybody else's, as a body
@@ -259,6 +259,7 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
         send_packet(mut slots[si].conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_NO_RESPAWN_BLOCK, 0.0f32).view_of())
     }
     let (x, y, z) = bed ?? host.spawn_place(slots[si].conn.entity_id)
+    if bed.is_some() && slots[si].conn.respawn_pos is .Some(pos) { slots[si].conn.yaw = looks_at(pos, x, z) }
     if slots[si].conn.dimension != DIM_OVERWORLD {
         transition_player_dimension(mut slots, si, DIM_OVERWORLD, x, y, z, mut host)
         send_own_abilities(mut slots[si].conn)
@@ -266,7 +267,7 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     }
 
     leave_view(mut slots, si, host)
-    let resp = encode_respawn_for_dim(0, "minecraft:overworld", host.seed, slots[si].conn.game_mode.to_u8(), 0u8, host.rules.flat)
+    let resp = encode_respawn_for_dim(0, "minecraft:overworld", host.seed, slots[si].conn.game_mode.to_u8(), 0u8, host.rules.flat, slots[si].conn.last_death)
     send_packet(mut slots[si].conn, S2C_RESPAWN, resp.view_of())
     slots[si].conn.x = x
     slots[si].conn.y = y

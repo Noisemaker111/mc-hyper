@@ -318,6 +318,17 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.walk_speed = (pd_float(may, "walkSpeed") ?? WALK_SPEED.to_f64()).to_f32()
     }
     conn.fall_distance = (pd_float(data, "FallDistance") ?? 0.0).to_f32()
+    if pd_int(data, "SpawnX") is .Some(x) && pd_int(data, "SpawnY") is .Some(y) && pd_int(data, "SpawnZ") is .Some(z) {
+        conn.respawn_pos = .Some(mc_world.BlockPos { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() })
+        conn.respawn_yaw = (pd_float(data, "SpawnAngle") ?? 0.0).to_f32()
+        conn.respawn_dim = dimension_named(pd_str(data, "SpawnDimension"))
+    }
+    if data.find_index("LastDeathLocation") is .Some(_) {
+        let died = compound_at(data, "LastDeathLocation")
+        if died.get_view("pos") is .Some(.IntArray { items: p }) && p.len() == 3u64 {
+            conn.last_death = .Some((dimension_named(pd_str(died, "dimension")), mc_world.BlockPos { x: p[0], y: p[1], z: p[2] }))
+        }
+    }
     let levels: i64 = pd_int(data, "XpLevel") ?? 0i64
     conn.xp_level = levels.to_i32()
     conn.xp_total = (pd_int(data, "XpTotal") ?? 0i64).to_i32()
@@ -559,6 +570,22 @@ pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: Boo
     data.set("Score", anvil.NbtTag.Int { v: conn.score })
     data.set("XpP", anvil.NbtTag.Float { v: conn.xp_progress })
     data.set("XpSeed", anvil.NbtTag.Int { v: conn.enchant_seed })
+    if conn.last_death is .Some((where, at)) {
+        let died = anvil.NbtCompound.with_capacity(2u64)
+        died.push("pos", anvil.NbtTag.IntArray { items: [at.x, at.y, at.z] })
+        died.push("dimension", anvil.NbtTag.String { v: dim_resource_name(where) })
+        data.set("LastDeathLocation", anvil.NbtTag.Compound { compound: move died })
+    }
+    if conn.respawn_pos is .Some(bed) {
+        data.set("SpawnX", anvil.NbtTag.Int { v: bed.x })
+        data.set("SpawnY", anvil.NbtTag.Int { v: bed.y })
+        data.set("SpawnZ", anvil.NbtTag.Int { v: bed.z })
+        data.set("SpawnAngle", anvil.NbtTag.Float { v: conn.respawn_yaw })
+        if !data.contains("SpawnForced") { data.set("SpawnForced", anvil.NbtTag.Byte { v: 0i8 }) }
+        data.set("SpawnDimension", anvil.NbtTag.String { v: dim_resource_name(conn.respawn_dim) })
+    } else {
+        for key in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnForced", "SpawnDimension"] { if data.find_index(key) is .Some(at) { let _ = try data.entries.remove(at) } }
+    }
     let dim: str = if conn.dimension == DIM_NETHER {
         "minecraft:the_nether"
     } else if conn.dimension == DIM_END {
