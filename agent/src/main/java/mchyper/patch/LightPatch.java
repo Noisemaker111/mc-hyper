@@ -98,11 +98,73 @@ public final class LightPatch extends FamilyPatch {
             "getDataLayer");
     }
 
+    /** What finds a chunk's lamps ({@link Light#lamps}): NeoForge's build, which asks a block where it stands, and Mojang's, which does not. */
+    private static final String ACCESS = ROOT + "chunk/ChunkAccess", STATE = "L" + ROOT + "block/state/BlockState;", GET = "L" + ROOT + "BlockGetter;Lnet/minecraft/core/BlockPos;", TO = "(Ljava/util/function/BiConsumer;)V", EXT = "net/neoforged/neoforge/common/extensions/";
+    private static final String FIND = "(Ljava/util/function/Predicate;Ljava/util/function/BiConsumer;)V";
+    private static final String[][] MOJANGS = {
+        { ACCESS, "findBlockLightSources", TO, "9536c36d4debffb2" },
+        { ACCESS, "findBlocks", FIND, "3c647bcc59da006a" },
+        { ACCESS, "lambda$findBlockLightSources$2", "(" + STATE + ")Z", "192d687c7c9c1246" },
+    };
+    private static final String[][] LAMPS = {
+        { ACCESS, "findBlockLightSources", TO, "f54785c654c8c68f" },
+        { ACCESS, "findBlocks", "(Ljava/util/function/Predicate;Ljava/util/function/BiPredicate;Ljava/util/function/BiConsumer;)V", "0bd1d2aa0d18ec78" },
+        { ACCESS, "lambda$findBlockLightSources$3", "(" + STATE + "Lnet/minecraft/core/BlockPos;)Z", "20c035329119ef16" },
+        { ACCESS, "lambda$findBlockLightSources$2", "(" + STATE + ")Z", "ece1ba15aaf47459" },
+        { ROOT + "chunk/ImposterProtoChunk", "findBlocks", "(Ljava/util/function/Predicate;Ljava/util/function/BiPredicate;Ljava/util/function/BiConsumer;)V", "d88b5201cbdaca25" },
+        { EXT + "IBlockStateExtension", "getLightEmission", "(" + GET + ")I", "615bd9d06213a5cb" },
+        { EXT + "IBlockExtension", "getLightEmission", "(" + STATE + GET + ")I", "f32ba92a663247b5" },
+    };
+
+    /** Refuses the lamp search when a class it leans on is another than it was written from. */
+    private static boolean lamps(ClassLoader loader, String name, byte[] in) {
+        if (name.equals(ACCESS)) {
+            boolean mojangs = true;
+            for (String[] p : MOJANGS) mojangs &= Hooks.pinned(loader, in, name, p[1], p[2], p[3]).isEmpty();
+            Light.standing = !mojangs;
+            if (mojangs) return true;
+        }
+        if (name.endsWith("ImposterProtoChunk")) { // hands on to the chunk it stands for, by whichever of the two there is
+            String why = Hooks.pinned(loader, in, name, "findBlocks", FIND, "82a94df665cc949c");
+            if (!why.isEmpty()) { Light.refuseLamps("ImposterProtoChunk: " + why); return false; }
+            if (Hooks.method(Hooks.node(in), LAMPS[4][1], LAMPS[4][2]) == null) return true;
+        }
+        for (String[] p : LAMPS) if (p[0].equals(name)) {
+            String why = Hooks.pinned(loader, in, name, p[1], p[2], p[3]);
+            if (!why.isEmpty()) { Light.refuseLamps(name.substring(name.lastIndexOf('/') + 1) + ": " + why); return false; }
+        }
+        return true;
+    }
+
+    private static ZipSwap.Result lampPatch(ClassLoader loader, String name, byte[] in) {
+        if (!lamps(loader, name, in)) return new ZipSwap.Result(null, "not the code the lamp search was written from");
+        if (!name.equals(ACCESS)) return new ZipSwap.Result(in, "shape proved unchanged");
+        org.objectweb.asm.tree.ClassNode c = Hooks.node(in);
+        org.objectweb.asm.tree.MethodNode m = Hooks.method(c, "findBlockLightSources", TO);
+        c.methods.add(AroundPatch.copy(m, "mchyper$lamps"));
+        org.objectweb.asm.tree.InsnList l = new org.objectweb.asm.tree.InsnList();
+        org.objectweb.asm.tree.LabelNode go = new org.objectweb.asm.tree.LabelNode();
+        AroundPatch.args(l, m);
+        l.add(new org.objectweb.asm.tree.MethodInsnNode(Opcodes.INVOKESTATIC, "mchyper/bridge/Light", "lamps", "(Ljava/lang/Object;Ljava/util/function/BiConsumer;)Z", false));
+        l.add(new org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFEQ, go));
+        l.add(new org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        AroundPatch.first(m, l, go);
+        ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        c.accept(w);
+        return new ZipSwap.Result(w.toByteArray(), "a chunk's lamps are found by kind; shadow-verified at run time");
+    }
+
     @Override public String id() { return "lighting.increase"; }
 
-    @Override public boolean wants(String internalName, byte[] bytes) { return SHAPES.containsKey(internalName); }
+    @Override public boolean wants(String internalName, byte[] bytes) { 
+        if (SHAPES.containsKey(internalName)) return true;
+        for (String[] p : LAMPS) if (p[0].equals(internalName)) return true;
+        return false;
+    }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String internalName, byte[] bytes) {
+        if (!SHAPES.containsKey(internalName)) return lampPatch(loader, internalName, bytes);
+        lamps(loader, internalName, bytes);
         Set<String> declared = new HashSet<String>();
         new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9) {
             @Override public MethodVisitor visitMethod(int a, String n, String d, String s, String[] e) { declared.add(n); return null; }
