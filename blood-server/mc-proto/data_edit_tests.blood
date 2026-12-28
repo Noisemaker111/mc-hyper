@@ -1,0 +1,24 @@
+namespace mc_proto
+
+test "command edits descend through selected holders and count only changed values" {
+    let .Some(start) = read_snbt("{boxes:[{id:'a',n:1},{id:'b',n:2}],list:[2,5]}") else { assert false; return }
+    let root = anvil.NbtTag.Compound { compound: start }
+    let .Some(select) = read_path("boxes[{id:'a'}].n") else { assert false; return }
+    let change = DataEdit { op: "set", values: [anvil.NbtTag.Int { v: 6 }] }
+    assert edit_path(mut root, select.view_of(), change) is .Ok(1)
+    assert edit_path(mut root, select.view_of(), change) is .Ok(0)
+    let .Some(all) = read_path("boxes[].n") else { assert false; return }
+    assert edit_path(mut root, all.view_of(), DataEdit { op: "remove" }) is .Ok(2)
+    let .Some(list) = read_path("list") else { assert false; return }
+    let insert = DataEdit { op: "insert", index: -2i64, values: [anvil.NbtTag.Int { v: 3 }] }
+    assert edit_path(mut root, list.view_of(), insert) is .Ok(1)
+    let bad = DataEdit { op: "append", index: -1i64, values: [anvil.NbtTag.String { v: "wrong type" }] }
+    assert edit_path(mut root, list.view_of(), bad) is .Ok(0)
+    bad.index = 30i64
+    assert edit_path(mut root, list.view_of(), bad) is .Ok(0)
+    insert.index = 30i64
+    assert edit_path(mut root, list.view_of(), insert) is .Err(_)
+    let .Compound { compound: back } = root else { assert false; return }
+    assert follow(back, all.view_of()).is_empty()
+    assert compact_tag(follow(back, list.view_of())[0]) == "[2,3,5]"
+}

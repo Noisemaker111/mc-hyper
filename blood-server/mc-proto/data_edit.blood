@@ -1,0 +1,260 @@
+/// One path operation across blocks, entities and command storage.
+namespace mc_proto
+
+priv struct DataEdit {
+    op: str
+    index: i64 = 0i64
+    values: Vec<anvil.NbtTag> = []
+}
+
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.NbtPath.insert
+priv fn edit_list(mut tag: anvil.NbtTag, change: DataEdit) -> Result<i32, str> {
+    let .List { list } = tag.clone() else { return .Err(refused("commands.data.modify.expected_list", [compact_tag(tag)])) }
+    let n = list.items.len().to_i64()
+    let index = if change.index < 0i64 { n + change.index + 1i64 } else { change.index }
+    // A typed list rejects an incompatible value before touching the index.
+    if list.element_type != anvil.TAG_END {
+        let fits = for v in change.values.view_of() { if v.id() == list.element_type { break true } } else { false }
+        if !fits { return .Ok(0) }
+    }
+    if index < 0i64 || index > n { return .Err(refused("commands.data.modify.invalid_index", ["$index"])) }
+    let all: Vec<anvil.NbtTag> = []
+    for i in 0u64..index.to_u64() { all.push(list.items[i].clone()) }
+    let kind = list.element_type
+    for v in change.values.view_of() {
+        if kind == anvil.TAG_END { kind = v.id() }
+        if v.id() == kind { all.push(v.clone()) }
+    }
+    if all.len() == index.to_u64() { return .Ok(0) }
+    for i in index.to_u64()..list.items.len() { all.push(list.items[i].clone()) }
+    tag = .List { list: anvil.NbtList.new(kind, move all) }
+    .Ok(1)
+}
+
+/// @derived net/minecraft/server/commands/data/DataCommands.manipulateData
+priv fn edit_at(mut tag: anvil.NbtTag, change: DataEdit) -> Result<i32, str> {
+    if change.op == "set" {
+        if change.values.is_empty() { return .Ok(0) }
+        let last = change.values[change.values.len() - 1u64].clone()
+        if last == tag { return .Ok(0) }
+        tag = move last
+        return .Ok(1)
+    }
+    if change.op != "merge" { return edit_list(mut tag, change) }
+    let .Compound { compound: held } = tag.clone() else { return .Err(refused("commands.data.modify.expected_object", [compact_tag(tag)])) }
+    let joined = anvil.NbtCompound.new()
+    for value in change.values.view_of() {
+        let .Compound { compound: from } = value else { return .Err(refused("commands.data.modify.expected_object", [compact_tag(value)])) }
+        let _ = merge_tags(mut joined, from)
+    }
+    if !merge_tags(mut held, joined) { return .Ok(0) }
+    tag = .Compound { compound: move held }
+    .Ok(1)
+}
+
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.Node.createPreferredParentTag
+priv fn initial_tag(steps: [PathStep], change: DataEdit) -> anvil.NbtTag {
+    if steps.is_empty() {
+        if change.op == "set" { return .End }
+        if change.op == "merge" { return .Compound { compound: anvil.NbtCompound.new() } }
+    } else if steps[0] is .Key { .. } || steps[0] is .KeyLike { .. } {
+        return .Compound { compound: anvil.NbtCompound.new() }
+    }
+    .List { list: anvil.NbtList.empty(anvil.TAG_END) }
+}
+
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.CompoundChildNode
+priv fn edit_key(mut tag: anvil.NbtTag, key: str, like: Option<anvil.NbtCompound>, rest: [PathStep], change: DataEdit) -> Result<i32, str> {
+    let .Compound { compound: held } = tag.clone() else { return .Ok(0) }
+    let was = held.find_index(key)
+    if was.is_none() && change.op == "remove" { return .Ok(0) }
+    let child = if was is .Some(i) { held.entries[i].tag.clone() } else if like is .Some(pattern) {
+        anvil.NbtTag.Compound { compound: pattern.clone() }
+    } else { initial_tag(rest, change) }
+    if like is .Some(pattern) && !tag_holds(child, .Compound { compound: pattern.clone() }) { return .Ok(0) }
+    let n: i32 = 1
+    if change.op == "remove" && rest.is_empty() {
+        if was is .Some(i) { let _ = try held.entries.remove(i) }
+    } else {
+        n = match edit_path(mut child, rest, change) { .Ok(count) => count, .Err(err) => return .Err(err) }
+        if n == 0 { return .Ok(0) }
+        held.set(key.clone(), move child)
+    }
+    tag = .Compound { compound: move held }
+    .Ok(n)
+}
+
+/// @derived net/minecraft/commands/arguments/NbtPathArgument.NbtPath
+priv fn edit_path(mut tag: anvil.NbtTag, steps: [PathStep], change: DataEdit) -> Result<i32, str> {
+    if steps.is_empty() { return edit_at(mut tag, change) }
+    let rest = steps[1u64..steps.len()]
+    match steps[0] {
+        .Key { name } => return edit_key(mut tag, name, .None, rest, change),
+        .KeyLike { name, like } => return edit_key(mut tag, name, .Some(like.clone()), rest, change),
+        .RootLike { like } => {
+            if rest.is_empty() || !tag_holds(tag, .Compound { compound: like.clone() }) { return .Ok(0) }
+            return edit_path(mut tag, rest, change)
+        },
+        _ => {},
+    }
+    let .List { list } = tag.clone() else { return .Ok(0) }
+    let all: Vec<anvil.NbtTag> = []
+    let changes: i32 = 0
+    let found = false
+    for i in 0u64..list.items.len() {
+        let child = list.items[i].clone()
+        let chosen = match steps[0] {
+            .Every => true,
+            .Index { at } => i.to_i64() == (if at < 0i64 { list.items.len().to_i64() + at } else { at }),
+            .EveryLike { like } => tag_holds(child, .Compound { compound: like.clone() }),
+            _ => false,
+        }
+        if chosen {
+            found = true
+            if rest.is_empty() && change.op == "remove" { changes += 1; continue }
+            let n = match edit_path(mut child, rest, change) { .Ok(count) => count, .Err(err) => return .Err(err) }
+            if child.id() != list.element_type && !(steps[0] is .Every && rest.is_empty()) { return .Ok(0) }
+            changes += n
+        }
+        all.push(move child)
+    }
+    if !found && change.op != "remove" {
+        if steps[0] is .Index { .. } { return .Ok(0) }
+        let child = if steps[0] is .EveryLike { like } { anvil.NbtTag.Compound { compound: like.clone() } } else { initial_tag(rest, change) }
+        changes = match edit_path(mut child, rest, change) { .Ok(count) => count, .Err(err) => return .Err(err) }
+        if !all.is_empty() && child.id() != list.element_type { return .Ok(0) }
+        all.push(move child)
+    }
+    if changes > 0 {
+        let kind = if all.is_empty() { anvil.TAG_END } else { all[0].id() }
+        tag = .List { list: anvil.NbtList.new(kind, move all) }
+    }
+    .Ok(changes)
+}
+
+/// @derived net/minecraft/nbt/StringTagVisitor
+priv fn compact_tag(tag: anvil.NbtTag) -> str {
+    if tag is .Compound { compound: c } {
+        let keys: Vec<str> = []
+        for e in c.entries.view_of() { keys.push(e.name.clone()) }
+        keys.sort()
+        let parts: Vec<str> = []
+        for key in keys.view_of() {
+            let .Some(child) = c.get_view(key) else { continue }
+            let plain = !key.is_empty() && for k in 0u64..key.len() { if !snbt_unquoted(key.byte(k)) { break false } } else { true }
+            let name = if plain { key.clone() } else { quoted(key) }
+            parts.push("$name:${compact_tag(child)}")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    if tag is .List { list } {
+        let parts: Vec<str> = []
+        for t in list.items.view_of() { parts.push(compact_tag(t)) }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if tag is .String { v } { return quoted(v) }
+    tag_words(tag).replace(" ", "")
+}
+
+/// Translate Java UTF-16 offsets into the byte offsets of a Blood string.
+priv fn string_index(text: str, units: i64) -> Option<u64> {
+    let left = units
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c >= 128u8 && c < 192u8 { continue }
+        if left == 0i64 { return .Some(i) }
+        left -= if c >= 240u8 { 2i64 } else { 1i64 }
+    }
+    if left == 0i64 { .Some(text.len()) } else { .None }
+}
+
+/// @derived net/minecraft/server/commands/data/DataCommands.substring
+priv fn data_string(tag: anvil.NbtTag, positions: [str]) -> Result<anvil.NbtTag, str> {
+    let text = if tag is .String { v } { v.clone() } else if number_in(tag).is_some() { tag_words(tag) } else {
+        return .Err(refused("commands.data.modify.expected_value", [compact_tag(tag)]))
+    }
+    if positions.is_empty() { return .Ok(.String { v: text }) }
+    let size = data_value(.String { v: text.clone() }).to_i64()
+    let ends = [0i64, size]
+    for i in 0u64..std.num.min(2u64, positions.len()) {
+        let n = std.num.parse_i64(positions[i]) catch { _ => return .Err(refused("parsing.int.invalid", [positions[i].clone()])) }
+        ends[i] = if n < 0i64 { size + n } else { n }
+    }
+    if ends[0] <= ends[1] && string_index(text, ends[0]) is .Some(a) && string_index(text, ends[1]) is .Some(b) {
+        return .Ok(.String { v: text[a..b].clone() })
+    }
+    .Err(refused("commands.data.modify.invalid_substring", ["${ends[0]}", "${ends[1]}"]))
+}
+
+/// @derived net/minecraft/server/commands/data/DataCommands.decorateModificationNode
+priv fn change_from(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<Vec<anvil.NbtTag>, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if tokens.len() < 2u64 { return .Err(refused("command.unknown.argument", [])) }
+    if tokens[0] == "value" {
+        let value = joined(tokens, 1u64)
+        let cursor = 0u64
+        let .Some(tag) = snbt_value(value, mut cursor, 0u64) else {
+            host.command_value = .None
+            return .Err(refused("argument.nbt.expected.value", []))
+        }
+        if cursor != value.len() { return .Err(refused("command.unknown.argument", [])) }
+        return .Ok([tag.clone()])
+    }
+    if tokens[0] != "from" && tokens[0] != "string" { return .Err(refused("command.unknown.argument", [])) }
+    let (root, _, used) = match data_source(asker, tokens[1u64..tokens.len()], slots, mut host) { .Ok(ok) => ok, .Err(err) => return .Err(err) }
+    let at = used + 1u64
+    let values: Vec<anvil.NbtTag> = []
+    if tokens.len() == at { values.push(.Compound { compound: move root }) }
+    else {
+        let .Some(steps) = read_path(tokens[at]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
+        values = follow(root, steps.view_of())
+        if values.is_empty() { return .Err(missing_data(root, tokens[at], steps.view_of())) }
+    }
+    if tokens[0] == "string" {
+        let start = std.num.min(tokens.len(), at + 1u64)
+        for i in 0u64..values.len() {
+            let made = match data_string(values[i], tokens[start..tokens.len()]) { .Ok(v) => v, .Err(err) => return .Err(err) }
+            values[i] = move made
+        }
+    }
+    .Ok(move values)
+}
+
+/// @derived net/minecraft/server/commands/data/DataCommands.manipulateData
+fn change_data(asker: Asker, tokens: [str], at: u64, slots: Vec<SessionSlot>, mut host: WorldHost, mut data: anvil.NbtCompound) -> Result<i32, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    if tokens[1] == "merge" {
+        let .Some(other) = read_snbt(joined(tokens, at)) else { return .Err(refused("argument.nbt.expected.compound", [])) }
+        return .Ok(if merge_tags(mut data, other) { 1 } else { 0 })
+    }
+    let .Some(steps) = read_path(tokens[at]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
+    if steps.len() > 512u64 { return .Err(refused("arguments.nbtpath.too_deep", [])) }
+    let edit = DataEdit { op: "remove" }
+    if tokens[1] == "modify" {
+        if tokens.len() <= at + 2u64 { return .Err(refused("command.unknown.argument", [])) }
+        edit.op = tokens[at + 1u64].clone()
+        let start = at + 2u64
+        match edit.op {
+            "set" | "merge" | "prepend" => {},
+            "append" => { edit.index = -1i64 },
+            "insert" => {
+                edit.index = std.num.parse_i64(tokens[start]) catch { _ => return .Err(refused("parsing.int.invalid", [tokens[start].clone()])) }
+                start += 1u64
+            },
+            _ => return .Err(refused("command.unknown.argument", [])),
+        }
+        edit.values = match change_from(asker, tokens[start..tokens.len()], slots, mut host) {
+            .Ok(values) => values,
+            .Err(why) => {
+                if host.command_value.is_none() && tokens[start] == "value" {
+                    return .Err(argument_failure(std.text.join(tokens.to_vec(), " "), "", "parsing.expected", [":"]))
+                }
+                return .Err(why)
+            },
+        }
+    } else if tokens[1] != "remove" || tokens.len() != at + 1u64 {
+        return .Err(refused("command.unknown.argument", []))
+    }
+    let root = anvil.NbtTag.Compound { compound: data.clone() }
+    let n = match edit_path(mut root, steps.view_of(), edit) { .Ok(count) => count, .Err(err) => return .Err(err) }
+    if root is .Compound { compound } { data = compound.clone() }
+    .Ok(n)
+}
