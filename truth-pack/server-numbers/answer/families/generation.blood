@@ -359,6 +359,37 @@ fn Asking.answer_pool(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
     made_row(all, mut out)
 }
 
+/// A structure laid out in a chunk in any biome: every piece as `AskWorldgen` says it.
+fn Asking.answer_structure(mut a: Asking, jar: str, mut out: std.bytes.Bytes, name: str) needs { std.sys.Fs } {
+    let land = overworld.Land.of_world(made_int(a.said("world")), made_world(a.said("in")))
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_mc_1211(jar)
+    if opened is .Some(archive) { land.learn(archive) }
+    let at: Vec<str> = a.said("chunk").split(",")
+    let .Some(pieces) = land.laid_out(name, made_int(at[0u64]).to_i32(), made_int(at[1u64]).to_i32()) else {
+        out.push_byte(63u8)
+        return
+    }
+    if pieces.is_empty() {
+        out.push_str("none")
+        return
+    }
+    let ways = ["down", "up", "north", "south", "west", "east"]
+    let all: Vec<str> = []
+    for i in 0u64..pieces.len() {
+        let .Some(p) = pieces.get_view(i) else { break }
+        let b = p.box
+        let way: str = if p.way is .Some(w) { ways[w] } else { "null" }
+        let turn: str = if p.turn is .Some(t) { match t { .None => "none", .Cw90 => "clockwise_90", .Cw180 => "clockwise_180", .Ccw90 => "counterclockwise_90" } } else { "null" }
+        let line: str = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:$way:$turn"
+        if p.part is .Some(part) { line.push(":${made_part(part)}") } else if !p.template.is_empty() {
+            // Cast pieces face north whatever their turn; a city's leave out the folder they are in.
+            line = "${ascii_lower(p.id)}:${b.x0},${b.y0},${b.z0},${b.x1},${b.y1},${b.z1}:${p.depth}:north:$turn:${p.template.replace("end_city/", "")}:none"
+        }
+        all.push(line.clone())
+    }
+    out.push_str(std.text.join(all, "+"))
+}
+
 /// What a list of steps makes of 48 blocks of one kind.
 fn Asking.answer_weathering(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, name: str) {
     if a.place != "land" {
@@ -392,6 +423,10 @@ fn Asking.route_generation(mut a: Asking, mut host: WorldHost, mut slots: Vec<Se
     }
     if thing.starts_with("structure-piece/") {
         a.answer_piece(mut host, jar, mut out, thing[16u64..thing.len()].clone())
+        return true
+    }
+    if thing.starts_with("structure/") {
+        a.answer_structure(jar, mut out, thing[10u64..thing.len()].clone())
         return true
     }
     if thing.starts_with("structure-pool/") {

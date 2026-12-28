@@ -111,7 +111,7 @@ final class AskWorldgen {
     }
     static BiomeManager biomes(World w) { return new BiomeManager((x, y, z) -> w.gen.getBiomeSource().getNoiseBiome(x, y, z, w.dice.sampler()), BiomeManager.obfuscateSeed(w.seed)); }
     static final int[][] CHUNKS = { { 0, 0 }, { 40, -25 }, { -300, 180 } };
-    /** Whole chunks take minutes, so each of `-Dpart=<n>/<of>` runs asks its share of them. */
+    /** Whole chunks, features and structures take minutes, so each of `-Dpart=<n>/<of>` runs asks its share of them. */
     static final int[] PART = Arrays.stream(System.getProperty("part", "0/1").split("/")).mapToInt(Integer::parseInt).toArray(); static int turn;
     static boolean mine() { return turn++ % PART[1] == PART[0]; }
     static void terrain() throws Exception {
@@ -281,16 +281,16 @@ final class AskWorldgen {
     static String box(BoundingBox b) { return b.minX() + "," + b.minY() + "," + b.minZ() + "," + b.maxX() + "," + b.maxY() + "," + b.maxZ(); }
     static String plain(Object o) { return o.toString().replaceAll("minecraft:", "").replaceAll("@[0-9a-f]{5,8}\\b", "").replace(' ', '_'); }
     /** A piece of a pool by its kind and what it is made from. */
-    static String part(net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement e) {
-        if (e instanceof net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement) return "empty";
-        if (e instanceof net.minecraft.world.level.levelgen.structure.pools.FeaturePoolElement) return "feature:" + name((Holder<?>) Vanilla.get(net.minecraft.world.level.levelgen.structure.pools.FeaturePoolElement.class, e, "feature"));
-        if (e instanceof net.minecraft.world.level.levelgen.structure.pools.ListPoolElement) { var in = (List<?>) Vanilla.get(net.minecraft.world.level.levelgen.structure.pools.ListPoolElement.class, e, "elements"); return "list:" + in.stream().map(c -> part((net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement) c)).collect(Collectors.joining("&")); }
-        var of = (com.mojang.datafixers.util.Either<?, ?>) Vanilla.get(net.minecraft.world.level.levelgen.structure.pools.SinglePoolElement.class, e, "template");
-        return (e instanceof net.minecraft.world.level.levelgen.structure.pools.LegacySinglePoolElement ? "legacy:" : "single:") + ((ResourceLocation) of.left().get()).getPath();
+    static String part(StructurePoolElement e) {
+        if (e instanceof EmptyPoolElement) return "empty";
+        if (e instanceof FeaturePoolElement) return "feature:" + name((Holder<?>) Vanilla.get(FeaturePoolElement.class, e, "feature"));
+        if (e instanceof ListPoolElement) { var in = (List<?>) Vanilla.get(ListPoolElement.class, e, "elements"); return "list:" + in.stream().map(c -> part((StructurePoolElement) c)).collect(Collectors.joining("&")); }
+        var of = (com.mojang.datafixers.util.Either<?, ?>) Vanilla.get(SinglePoolElement.class, e, "template");
+        return (e instanceof LegacySinglePoolElement ? "legacy:" : "single:") + ((ResourceLocation) of.left().get()).getPath();
     }
     static void structures() throws Exception {
         var made = level.getStructureManager();
-        for (var h : all(Registries.STRUCTURE_SET)) for (long seed : SEEDS) for (var of : PLACES) each("structure-set/" + name(h), () -> {
+        for (var h : all(Registries.STRUCTURE_SET)) if (mine()) for (long seed : SEEDS) for (var of : PLACES) each("structure-set/" + name(h), () -> {
             World w = world(of, seed);
             var state = states.computeIfAbsent(of.location().getPath() + seed, k -> ChunkGeneratorStructureState.createForNormal(w.dice, seed, w.gen.getBiomeSource(), Vanilla.registries.lookupOrThrow(Registries.STRUCTURE_SET)));
             if (!state.possibleStructureSets().contains(h)) return;
@@ -300,6 +300,7 @@ final class AskWorldgen {
             ask("structure-set", name(h), "world=" + seed + " in=" + of.location().getPath() + " chunks=-60..60", h.value().structures().stream().map(s -> name(s.structure()) + ":" + s.weight()).collect(Collectors.joining(",", "of=", "")) + " at=" + String.join("+", out));
         });
         for (var h : all(Registries.STRUCTURE)) {
+            if (!mine()) continue;
             int had = 0;
             for (var of : PLACES) for (long seed : SEEDS) for (int[] at : new int[][] { { 0, 0 }, { 40, -25 }, { -300, 180 }, { 77, 501 } }) {
                 if (had >= 5) continue;
@@ -318,13 +319,14 @@ final class AskWorldgen {
             if (had == 0) System.out.println("begins nowhere: " + name(h));
         }
         for (var h : all(Registries.TEMPLATE_POOL)) {
+            if (!mine()) continue;
             var p = h.value();
             ask("structure-pool", name(h), "asked=what", "size=" + p.size() + " highest=" + p.getMaxSize(made) + " else=" + name(p.getFallback()));
             for (int n = 0; n < 3; n++) { long seed = Scene.seed(n); if (p.size() == 0) continue; ask("structure-pool", name(h), "asked=shuffled seed=" + seed, row(p.getShuffledTemplates(RandomSource.create(seed)).stream().map(AskWorldgen::part).toList())); var dice = RandomSource.create(seed); ask("structure-pool", name(h), "asked=picks seed=" + seed + " times=20", row(IntStream.range(0, 20).mapToObj(i -> part(p.getRandomTemplate(dice))).toList())); }
         }
-        for (String piece : made.listTemplates().filter(t -> t.getNamespace().equals("minecraft")).map(ResourceLocation::getPath).sorted().toList()) each("structure-piece", () -> piece(piece, made.get(ResourceLocation.withDefaultNamespace(piece)).orElseThrow()));
+        for (String piece : made.listTemplates().filter(t -> t.getNamespace().equals("minecraft")).map(ResourceLocation::getPath).sorted().toList()) if (mine()) each("structure-piece", () -> piece(piece, made.get(ResourceLocation.withDefaultNamespace(piece)).orElseThrow()));
         new Scene().fill(-12, -1, -12, 12, -1, 12, block("stone")).fill(-12, 0, 0, 12, 0, 12, block("water")).lay();
-        for (var h : all(Registries.PROCESSOR_LIST)) each("structure-weathering/" + name(h), () -> weathered(name(h), h.value()));
+        for (var h : all(Registries.PROCESSOR_LIST)) if (mine()) each("structure-weathering/" + name(h), () -> weathered(name(h), h.value()));
     }
     static final Map<String, ChunkGeneratorStructureState> states = new HashMap<>();
     static void piece(String name, StructureTemplate t) throws Exception {

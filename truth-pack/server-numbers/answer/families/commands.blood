@@ -1,0 +1,151 @@
+/// The command dispatcher and the replies a player received, as AskCommands and Watch read them.
+namespace mc_proto
+
+priv fn asked_text(t: anvil.NbtCompound) -> str {
+    let key = pd_str(t, "translate")
+    let words: str = if !key.is_empty() { key.clone() } else { pd_str(t, "text") }
+    if words.is_empty() { words = pd_str(t, "") }
+    if words.is_empty() && pd_int(t, "") is .Some(n) { words = "$n" }
+    for field in ["with", "extra"] {
+        let .Some(.List { list }) = t.get_view(field) else { continue }
+        let parts: Vec<str> = []
+        for child in list.items.view_of() {
+            if child is .Compound { compound: c } { parts.push(asked_text(c)) }
+            else if child is .String { v } { parts.push(v.clone()) }
+        }
+        if field == "with" { words.push("(${std.text.join(parts, ",")})") } else { words.push(std.text.join(parts, "")) }
+    }
+    words.replace("minecraft:", "").replace(" ", "_").replace("\n", "_")
+}
+
+/// Compare the packet ID and payload, before stream framing.
+priv fn asked_command_packet(id: i32) -> str {
+    if id == S2C_SET_TITLE { return "set_title_text" }
+    if id == S2C_SET_SUBTITLE { return "set_subtitle_text" }
+    if id == S2C_SET_ACTION_BAR { return "set_action_bar_text" }
+    if id == S2C_CLEAR_TITLES { return "clear_titles" }
+    if id == S2C_SET_TITLE_TIMES { return "set_titles_animation" }
+    if id == S2C_STOP_SOUND { return "stop_sound" }
+    if id == S2C_LEVEL_PARTICLES { return "level_particles" }
+    if id == S2C_BOSS_EVENT { return "boss_event" }
+    if id == S2C_SET_OBJECTIVE { return "set_objective" }
+    if id == S2C_SET_SCORE { return "set_score" }
+    if id == S2C_RESET_SCORE { return "reset_score" }
+    if id == S2C_SET_DISPLAY_OBJECTIVE { return "set_display_objective" }
+    if id == S2C_INITIALIZE_BORDER { return "initialize_border" }
+    if id == S2C_TICKING_STATE { return "ticking_state" }
+    if id == S2C_TICKING_STEP { return "ticking_step" }
+    if id == S2C_PLAYER_ABILITIES { return "player_abilities" }
+    if id == S2C_DISCONNECT { return "disconnect" }
+    if id == S2C_CHANGE_DIFFICULTY { return "change_difficulty" }
+    if id == S2C_SET_DEFAULT_SPAWN { return "set_default_spawn_position" }
+    if id == S2C_SET_EXPERIENCE { return "set_experience" }
+    if id == S2C_SET_TIME { return "set_time" }
+    if id == S2C_GAME_EVENT { return "game_event" }
+    if id == S2C_ENTITY_EVENT { return "entity_event" }
+    if id == S2C_SYNC_PLAYER_POS { return "player_position" }
+    if id == S2C_DISGUISED_CHAT { return "disguised_chat" }
+    if id == S2C_SOUND { return "sound" }
+    if id == S2C_DAMAGE_EVENT { return "damage_event" }
+    if id == S2C_CONTAINER_SET_SLOT { return "container_set_slot" }
+    ""
+}
+
+priv fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
+    let lines: Vec<str> = []
+    let at: u64 = 0u64
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { break }
+        let end: u64 = from + len.to_i64().to_u64()
+        let .Ok((id, body)) = try read_varint(sent, from) else { break }
+        let start = at
+        at = end
+        let packet = asked_command_packet(id)
+        if !packet.is_empty() {
+            let key = "sent.$packet"
+            let raw = std.bytes.Bytes.with_capacity((end - from) * 2u64)
+            replay_push_hex(mut raw, sent[from..end])
+            let hex = std.text.from_utf8_slice(raw.view_of()) catch { _ => continue }
+            seen.insert(key.clone(), if seen.lookup(key) is .Some(was) { "$was+$hex" } else { hex.clone() })
+            if id == S2C_SOUND {
+                let .Ok((sound, next)) = try read_varint(sent, body) else { continue }
+                if sound == 0 {
+                    let .Ok((name, _)) = try read_string(sent, next) else { continue }
+                    let v = end - 16u64
+                    lines.push("sound:${name.replace("minecraft:", "")},${asked_number(asked_f32(sent, v))},${asked_number(asked_f32(sent, v + 4u64))}")
+                } else { lines.push(asked_heard(sent[start..end])) }
+            }
+            if id == S2C_GAME_EVENT { lines.push("game:${asked_number(asked_f32(sent, body + 1u64))}") }
+        } else if id == S2C_SYSTEM_CHAT {
+            let .Ok((msg, _)) = try anvil.decode_network_nbt_prefix(sent[body..end]) else { continue }
+            lines.push("says:${asked_text(msg)}")
+        }
+    }
+    std.text.join(lines, "+")
+}
+
+priv fn asked_line(text: str) -> str { text.replace("%20", " ").replace("%3B", ";").replace("%25", "%") }
+
+fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let head: str = thing[8u64..thing.len()].clone().split("~")[0].clone()
+    if asked_word(words, "asked") == "may" {
+        if command_level(head) is .Some(n) { out.push_str("from=$n") } else { out.push_byte(63u8) }
+        return
+    }
+    let line = asked_line(asked_word(words, "run"))
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    if line.is_empty() { out.push_byte(63u8); return }
+    asked_scene(mut host, mut slots, seed)
+    slots[0].active = false
+    // Watch.count resets the counter to 1000 before making the first player.
+    slots[1].conn.entity_id = 1001
+    slots[1].conn.username = "hero"
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5
+    for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+    host.local_only = true
+    host.world_read_only = true
+    // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
+    host.rules = GameRules.new()
+    for (key, value) in [("doMobSpawning", "false"), ("doWeatherCycle", "false"), ("randomTickSpeed", "0")] {
+        for i in 0u64..host.rules.names.len() { if host.rules.names[i] == key { host.rules.values[i] = value.clone() } }
+    }
+    let cfg = ServerConfig.default()
+    for setup in asked_word(words, "first").split(";") {
+        if setup.is_empty() { continue }
+        let (said, _) = execute_admin_command(.Some(1u64), asked_line(setup), cfg, mut slots, mut host)
+        if is_refused(said) { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
+    }
+    slots[1].conn.tx.clear()
+    let old = host.rules.values.clone()
+    let before = asked_wearing(slots[1].conn, mut host.books)
+    let (reply, _) = execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
+    // A plain refusal from cannot() means that the server lacks the operation. Keep a
+    // translated failure from refused() as an answer, for example a genuinely missing target.
+    if is_unknown(reply) || is_refused(reply) && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
+    tell_answer(mut slots[1].conn, reply)
+    let seen: Map<str, str> = Map.new<str, str>()
+    if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }
+    let heard = asked_messages(slots[1].conn.tx.view_of(), mut seen)
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    for i in 0u64..old.len() {
+        if old[i] != host.rules.values[i] { seen.insert("world.rule.${host.rules.names[i]}", host.rules.values[i].clone()) }
+    }
+    let now = asked_wearing(slots[1].conn, mut host.books)
+    asked_difference(before, now, mut seen)
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() > 0u64 {
+        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+}
+
+fn Asking.route_commands(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("command/") { return false }
+    a.answer_command(mut host, mut slots, mut out, thing)
+    true
+}
