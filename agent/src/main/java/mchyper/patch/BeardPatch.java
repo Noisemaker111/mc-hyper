@@ -1,6 +1,7 @@
 // Part of "worldgen-chunks.terrain": the game's structure density can be asked for one block directly, and only where a structure reaches (bridge/Terrain.beard).
 package mchyper.patch;
 
+import java.io.*;
 import java.util.*;
 import mchyper.bridge.Terrain;
 import mchyper.map.ShapeHash;
@@ -13,11 +14,46 @@ public final class BeardPatch extends FamilyPatch {
     /** The formula: past 12 blocks from every piece and junction it is exactly 0. NeoForge ships its own build of one of them, with the same sums. */
     private static final String[][] PINS = {{"compute", COMPUTE, "8987955dbbcd656c"}, {"getBuryContribution", "(DDD)D", "23c33656f96e67ad"}, {"getBeardContribution", "(IIII)D", "e5e8f621c177b93e 7365eba47c193a19"}, {"isInKernelRange", "(I)Z", "68184edf432dcf10"}};
 
+    /** Classes of mods that add to the formula -> "name desc hash" of the methods that were read (structure-terms.txt). */
+    private static final Map<String, List<String>> TERMS = new HashMap<String, List<String>>();
+
+    static {
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(mchyper.agent.Resources.open("mchyper/structure-terms.txt"), "UTF-8"));
+            for (String l; (l = r.readLine()) != null; ) {
+                if (l.isEmpty() || l.startsWith("#")) continue;
+                String[] p = l.split(" ", 2);
+                if (p[0].equals("piece")) {
+                    String[] all = p[1].replace('/', '.').split(" ");
+                    Terrain.term(all[0], Arrays.copyOfRange(all, 1, all.length));
+                    continue;
+                }
+                if (!TERMS.containsKey(p[0])) TERMS.put(p[0], new ArrayList<String>());
+                TERMS.get(p[0]).add(p[1]);
+            }
+            r.close();
+        } catch (Exception e) {
+            throw new IllegalStateException("structure-terms.txt", e);
+        }
+    }
+
     @Override public String id() { return Terrain.ID; }
 
-    @Override public boolean wants(String name, byte[] bytes) { return name.equals(BEARD); }
+    @Override public boolean wants(String name, byte[] bytes) { return name.equals(BEARD) || TERMS.containsKey(name); }
+
+    @Override public boolean leansOn(String name) { return TERMS.containsKey(name); }
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] bytes) {
+        if (TERMS.containsKey(name)) {
+            String other = "";
+            for (String t : TERMS.get(name)) {
+                String[] m = t.split(" ");
+                String h = String.valueOf(ShapeHash.ofMethod(bytes, m[0], m[1]));
+                if (!m[2].equals(h)) other += (other.isEmpty() ? "" : "; ") + m[0] + " differs (" + h + ")";
+            }
+            Terrain.read(name.replace('/', '.'), other.isEmpty());
+            return new ZipSwap.Result(null, other.isEmpty() ? "checked: how far a mod's structures press is known; nothing to rewrite here" : "chunks with this mod's structures stay stock: " + other);
+        }
         byte[] jar = Hooks.original(loader, name);
         if (jar == null) return new ZipSwap.Result(null, "every block is asked: the original is not at hand");
         ClassNode stock = Hooks.node(jar), now = Hooks.node(bytes);

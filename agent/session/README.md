@@ -76,6 +76,20 @@ A pull request that changes the drop-in plays `journey` beside plain Java by its
 
 The first start that costs less than plain Java's. What it was: HotSpot's own log of one start and session had the class reader's `readCode` compiled 17 times, 18.3 s of processor time, where the drop-in's whole extra compiling was 11 s.
 
+## Speed of all five sessions, 2026-12-28
+
+`gh workflow run dropin.yml --ref hyper-v1 -f pairs='[1]'`: plain Java and the drop-in at the same moment on one runner, two pairs a session; CPU time, plain Java over drop-in. Each column is a run of its own on other runners, so small differences between columns mean nothing.
+
+| session | server thread, a tick: before | with features and still water, `c2b16288` | with terrain and light too, `0eef7074` | whole process, last run | start-up, last run |
+| --- | --- | --- | --- | --- | --- |
+| `night` | 1.36x | 1.64x | **1.77x** (236.5 -> 133.8 ms) | 1.18x | 1.08x |
+| `crowd` | 1.38x | 1.62x | **1.72x** (116.8 -> 68.1 ms) | 1.13x | 1.06x |
+| `base` | 1.34x | 1.54x | **1.69x** (67.2 -> 39.8 ms) | 1.19x | 1.11x |
+| `rough` | 1.26x | 1.44x | **1.57x** (82.1 -> 52.4 ms) | 1.10x | 1.09x |
+| `journey` | 1.27x | 1.40x | **1.56x** (83.8 -> 53.7 ms) | 1.13x | 1.06x |
+
+Runs: [before](https://github.com/Noisemaker111/mc-hyper/actions/runs/52191693086), [with features and still water](https://github.com/Noisemaker111/mc-hyper/actions/runs/52217587128), [with terrain and light](https://github.com/Noisemaker111/mc-hyper/actions/runs/52219344953); the last code gives plain Java's outcome in [all five](https://github.com/Noisemaker111/mc-hyper/actions/runs/52219966380). The whole process gains far less than the tick: 1.12x to 1.18x before, 1.10x to 1.19x now.
+
 ## Result, 2026-12-26
 
 **30 of 30, and the outcome is the same as plain Java's in all five.** Again on trunk at `1d520e0f`, on GitHub's runners ([run](https://github.com/Noisemaker111/mc-hyper/actions/runs/52209373591), 2026-12-28), with everything the drop-in replaces up to #241; first at `c05f39e5`; `journey` read 1.05x on the whole server process (one run, busy machine). `night` was 0 of 4 when it was first recorded: natural spawning and random ticks in Blood changed the world from tick 81 on, which `journey` could not see and the part's own 3,117 checks did not find. #100 fixed it.

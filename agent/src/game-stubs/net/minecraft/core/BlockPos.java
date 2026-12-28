@@ -13,5 +13,8 @@ public class BlockPos {
     public static class MutableBlockPos extends BlockPos {
         public MutableBlockPos() { super(0, 0, 0); }
         public MutableBlockPos set(int x, int y, int z) { return this; }
+        public MutableBlockPos setX(int x) { return this; }
+        public MutableBlockPos setY(int y) { return this; }
+        public MutableBlockPos setZ(int z) { return this; }
     }
 }

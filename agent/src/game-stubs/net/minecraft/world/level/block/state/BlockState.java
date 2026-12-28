@@ -11,6 +11,7 @@ public class BlockState extends BlockBehaviour.BlockStateBase {
     public boolean isRandomlyTicking() { return false; }
     public boolean canOcclude() { return false; }
     public VoxelShape getFaceOcclusionShape(BlockGetter l, BlockPos p, net.minecraft.core.Direction d) { return null; }
+    public boolean blocksMotion() { return false; }
     public boolean isSolid() { return false; }
     public boolean isAir() { return false; }
     public boolean canBeReplaced() { return false; }
