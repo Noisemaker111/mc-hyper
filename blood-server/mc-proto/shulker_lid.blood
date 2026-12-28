@@ -1,0 +1,137 @@
+/// A shulker box extends half a block while its lid opens. Its push each
+/// tick uses the full change of progress, not the final collision shape.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/monster/Shulker.getProgressDeltaAabb
+priv fn lid_sweep(pos: mc_world.BlockPos, state: u32, old: f64, now: f64) -> (Box, [f64; 3]) {
+    let facing = shulker_facing(state).to_u64()
+    let axis = [2u64, 0u64, 2u64, 0u64, 1u64, 1u64][facing]
+    let positive = facing == 1u64 || facing == 2u64 || facing == 4u64
+    let slab = part_of(pos, [0.0; 3], [16.0; 3])
+    let push: [f64; 3] = [0.0; 3]
+    if positive {
+        slab.lo[axis] = slab.hi[axis] + old
+        slab.hi[axis] += now
+        push[axis] = now - old + 0.01
+    } else {
+        slab.hi[axis] = slab.lo[axis] - old
+        slab.lo[axis] -= now
+        push[axis] = old - now - 0.01
+    }
+    (slab, push)
+}
+
+priv fn lid_progress(store: BlockEntityStore, pos: mc_world.BlockPos) -> f32 {
+    let .Some(i) = store.get_index(pos) else { return 0.0f32 }
+    store.entries[i].lid_progress
+}
+
+/// @derived net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.getBoundingBox
+fn lid_extension(host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> f32 {
+    if dim == host.tick_sched.dim { return lid_progress(host.block_entities, pos) }
+    if dim == DIM_NETHER { return lid_progress(host.nether.block_entities, pos) }
+    if dim == DIM_END { return lid_progress(host.the_end.block_entities, pos) }
+    if host.tick_sched.dim == DIM_NETHER { lid_progress(host.nether.block_entities, pos) } else { lid_progress(host.the_end.block_entities, pos) }
+}
+
+/// A lid can overlap the query even when the cell it belongs to is outside it.
+/// @derived net/minecraft/world/level/block/ShulkerBoxBlock.getShape
+fn extra_lids(host: WorldHost, dim: u8, area: Box, mut found: Vec<Box>) {
+    for lid in host.lids.view_of() {
+        if lid.dim != dim || lid.block != BLOCK_ID_SHULKER_BOX { continue }
+        let length = lid_extension(host, dim, lid.pos).to_f64() * 0.5
+        if length <= 0.0 { continue }
+        let state = peek(host, dim, lid.pos)
+        if block_menu(state) != BLOCK_MENU_SHULKER_BOX { continue }
+        let (box, _) = lid_sweep(lid.pos, state, 0.0, length)
+        if overlaps(box, area) { found.push(box) }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.moveCollidedEntities
+priv fn push_lid(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, slab: Box, by: [f64; 3]) {
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != dim || slots[i].conn.game_mode == 3 || slots[i].conn.is_dead { continue }
+        let body = player_box(slots[i].conn)
+        if !overlaps(body, slab) { continue }
+        let moved = moved_among(host, dim, body, by, slots[i].conn.on_ground)
+        slots[i].conn.x += moved[0]
+        slots[i].conn.y += moved[1]
+        slots[i].conn.z += moved[2]
+    }
+    for i in 0u64..host.drops.items.len() {
+        let item = host.drops.items[i]
+        if item.dimension != dim { continue }
+        let box = box_at(item.x, item.y, item.z, 0.125, 0.25)
+        if !overlaps(box, slab) { continue }
+        let moved = moved_among(host, dim, box, by, false)
+        host.drops.items[i].x += moved[0]
+        host.drops.items[i].y += moved[1]
+        host.drops.items[i].z += moved[2]
+    }
+    if dim != DIM_OVERWORLD { return }
+    for i in 0u64..host.mobs.len() {
+        let .Some(body) = mob_body(host, i) else { continue }
+        let room = room_of(body)
+        if !overlaps(room, slab) { continue }
+        let moved = moved_among(host, dim, room, by, body.grounded)
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.x[i] += moved[0]
+        mv.y[i] += moved[1]
+        mv.z[i] += moved[2]
+        mv.moved[i] = 1u8
+        let bodies = host.mobs.entities.view_of_mut()
+        bodies.x[i] = mv.x[i]
+        bodies.y[i] = mv.y[i]
+        bodies.z[i] = mv.z[i]
+    }
+}
+
+/// Called with the block's dimension swapped in. The lid is transient and
+/// reverses from its present position when the last viewer leaves or returns.
+/// @derived net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.updateAnimation
+fn tick_shulker_lid(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) {
+    let pos = host.block_entities.entries[i].pos
+    let old = host.block_entities.entries[i].lid_progress
+    let opening = lid_viewers(host, pos) > 0
+    let now = if opening { std.num.min(1.0f32, old + 0.1f32) } else { std.num.max(0.0f32, old - 0.1f32) }
+    if now == old { return }
+    let state = get_block_or_air(host, pos)
+    if block_menu(state) != BLOCK_MENU_SHULKER_BOX { return }
+    host.block_entities.entries[i].lid_progress = now
+    if old == 0.0f32 || old == 1.0f32 || now == 0.0f32 || now == 1.0f32 { update_neighbors_at(mut host, pos, state, NO_SIDE) }
+    if !opening { return }
+    let (slab, by) = lid_sweep(pos, state, old.to_f64(), now.to_f64())
+    let dim = host.tick_sched.dim
+    host.swap_dim(dim)
+    push_lid(mut slots, mut host, dim, slab, by)
+    host.swap_dim(dim)
+}
+
+test "a shulker lid pushes up, takes half a block of room, and closes again" {
+    let host = WorldHost.generate(0, 42u64)
+    let pos = mc_world.BlockPos { x: 8, y: 200, z: 8 }
+    let state = shape_with(block_named("red_shulker_box"), "facing", "up")
+    assert (try host.set_block(pos, state)) is .Ok(_)
+    let i = host.block_entities.ensure_at(pos, .ShulkerBox)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.x = 8.5
+    slots[0].conn.y = 201.0
+    slots[0].conn.z = 8.5
+    let above = box_at(8.5, 201.49, 8.5, 0.2, 0.2)
+    assert solids_in(host, DIM_OVERWORLD, above).is_empty()
+    host.lids.push(Lid { dim: DIM_OVERWORLD, pos, block: BLOCK_ID_SHULKER_BOX, viewers: 1 })
+    for _ in 0u64..10u64 { tick_shulker_lid(mut slots, mut host, i) }
+    assert slots[0].conn.y > 201.5 && slots[0].conn.y < 202.2
+    assert host.block_entities.entries[i].lid_progress == 1.0f32
+    assert !solids_in(host, DIM_OVERWORLD, above).is_empty()
+    assert solids_in(host, DIM_OVERWORLD, box_at(8.5, 201.51, 8.5, 0.2, 0.2)).is_empty()
+    host.lids[0].viewers = 0
+    for _ in 0u64..10u64 { tick_shulker_lid(mut slots, mut host, i) }
+    assert host.block_entities.entries[i].lid_progress == 0.0f32
+    assert solids_in(host, DIM_OVERWORLD, above).is_empty()
+    assert !solids_in(host, DIM_OVERWORLD, box_at(8.5, 200.8, 8.5, 0.2, 0.2)).is_empty()
+    host.release()
+}
