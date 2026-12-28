@@ -13,6 +13,13 @@ fn asked_somebody(mut host: WorldHost, mut slots: Vec<SessionSlot>, one: str) ->
         slots[1].conn.game_mode = 0
         slots[1].conn.x = ASKED_X.to_f64() + 0.5 + x
         slots[1].conn.z = ASKED_Z.to_f64() + 0.5 + z
+        let held = at[1u64].split(":")
+        if held.len() == 2u64 {
+            let hand: u64 = slots[1].conn.held_slot.to_u64()
+            let item: i32 = parse_item_name_1211(held[1u64]) ?? 0
+            if item == 0 || hand >= slots[1].conn.hotbar.len() { return false }
+            slots[1].conn.hotbar[hand] = ItemStack { item_id: item, count: 1 }
+        }
         return true
     }
     let other: i32 = asked_helper(mut host, at[0u64], x, z)
@@ -85,11 +92,42 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     let night = false
     for is in asked_word(words, "is").split(",") {
         match is {
-            "" | "stared" | "own" => {},
+            "" | "stared" => {},
+            "own" => {
+                // As vanilla's asker sets up each kind: most that walk are given a home nine blocks off.
+                let kind: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+                if keeps_home(kind) {
+                    let mv_home = host.mobs.mobs.view_of_mut()
+                    mv_home.home_x[mi] = ASKED_X + 9
+                    mv_home.home_y[mi] = ASKED_Y
+                    mv_home.home_z[mi] = ASKED_Z
+                    mv_home.home_reach[mi] = 3
+                }
+            },
             "target" => { set_mob_target(mut host, mi, asked_first(host, slots, words)) },
             "night" => { night = true },
             "young" => { make_young(mut host, mi) },
-            "fire" => { set_mob_alight(mut host, mi, 200) },
+            "love" => {
+                // The mob and the first of the others are grown and have been fed.
+                let mut_love = host.mobs.mobs.view_of_mut()
+                mut_love.age[mi] = 0
+                mut_love.in_love[mi] = 600u16
+                if host.mobs.find_index_by_id(asked_first(host, slots, words)) is .Some(oi) {
+                    let both = host.mobs.mobs.view_of_mut()
+                    both.age[oi] = 0
+                    both.in_love[oi] = 600u16
+                }
+            },
+            "fire" => {
+                // Set alight and burnt once at once, as vanilla's asker does.
+                set_mob_alight(mut host, mi, 200)
+                let types = vanilla_1_21_1_damage_type_ids()
+                let source: i32 = -1
+                for i in 0u64..types.len() { if types[i] == "on_fire" { source = i.to_i64().to_i32() } }
+                let hit = MobHit { target_eid: eid, dmg: 1.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source, cause_eid: 0, direct_eid: 0 }
+                let _ = strike_mob(mut slots, mut host, mi, hit, .None, true)
+                for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
+            },
             "hurt" => {
                 let types = vanilla_1_21_1_damage_type_ids()
                 let by: str = if asked_word(words, "with").starts_with("player") { "player_attack" } else { "mob_attack" }
@@ -117,6 +155,8 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     keep_dice(mut host, mi, JavaRandom.from_long(seed))
     host.dice = JavaRandom.from_long(seed)
     let before = asked_state(host, mi)
+    // Vanilla shows it alight only once it has ticked.
+    if asked_word(words, "is").split(",").contains("fire") { let _ = before.remove("told.0") }
     let held: str = asked_target(host, slots, mi)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
     let ran: Vec<bool> = []
@@ -165,4 +205,13 @@ fn Asking.answer_goal(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
 
 fn Asking.route_goals(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     a.answer_goal(mut host, mut slots, mut out, thing)
+}
+
+/// Whether vanilla's asker gives this kind a home: it walks and has nothing else of its own to be given.
+priv fn keeps_home(kind: str) -> bool {
+    match kind {
+        "enderman" | "bee" | "turtle" | "drowned" | "skeleton" | "stray" | "wither_skeleton" | "bogged" | "illusioner" | "pillager" | "piglin" | "vindicator" | "wandering_trader" | "villager" | "panda" | "rabbit" | "dolphin" | "goat" | "allay" => false,
+        "bat" | "ender_dragon" | "ghast" | "magma_cube" | "phantom" | "slime" => false,
+        _ => true,
+    }
 }
