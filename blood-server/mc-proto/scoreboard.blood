@@ -47,8 +47,7 @@ pub struct ScoreBoard {
     pub scores: Vec<HeldScore> = []
     /// Slot number and objective.
     pub shown: Map<i32, str> = Map.new()
-    /// The world's teams, which this server keeps but does not yet play by.
-    pub teams: Option<anvil.NbtTag> = .None
+    pub teams: Vec<Team> = []
     /// The file was there and could not be read: never write over it.
     pub unreadable: bool = false
     /// From 1.13 to 1.20.2 a new score was shown at 0 before it was set.
@@ -82,7 +81,7 @@ priv fn ScoreBoard.objective_at(board: ScoreBoard, name: str) -> Option<u64> {
 }
 
 /// @derived net/minecraft/world/scores/Scoreboard.getPlayerScoreInfo
-priv fn ScoreBoard.score_at(board: ScoreBoard, holder: str, objective: str) -> Option<u64> {
+fn ScoreBoard.score_at(board: ScoreBoard, holder: str, objective: str) -> Option<u64> {
     for i in 0u64..board.scores.len() {
         if board.scores[i].holder == holder && board.scores[i].objective == objective { return .Some(i) }
     }
@@ -127,7 +126,7 @@ priv fn write_number_format(mut out: std.bytes.Bytes, format: Option<anvil.NbtTa
 }
 
 /// @derived net/minecraft/nbt/CompoundTag.getString
-priv fn nbt_text(c: anvil.NbtCompound, key: str) -> str {
+fn nbt_text(c: anvil.NbtCompound, key: str) -> str {
     let .Some(at) = c.find_index(key) else { return "" }
     if c.entries[at].tag is .String { v } { v.clone() } else { "" }
 }
@@ -135,7 +134,7 @@ priv fn nbt_text(c: anvil.NbtCompound, key: str) -> str {
 /// `method` is 0 for a new objective, 1 for one gone and 2 for one changed.
 ///
 /// @derived net/minecraft/network/protocol/game/ClientboundSetObjectivePacket.write
-priv fn objective_packet(o: ScoreObjective, method: u8) -> ScorePacket {
+fn objective_packet(o: ScoreObjective, method: u8) -> ScorePacket {
     let out = std.bytes.Bytes.with_capacity(o.name.len() + o.title.len() + 16u64)
     write_string(mut out, o.name)
     out.push_byte(method)
@@ -156,7 +155,7 @@ priv fn display_packet(slot: i32, objective: str) -> ScorePacket {
 }
 
 /// @derived net/minecraft/network/protocol/game/ClientboundSetScorePacket
-priv fn score_packet(s: HeldScore) -> ScorePacket {
+fn score_packet(s: HeldScore) -> ScorePacket {
     let out = std.bytes.Bytes.with_capacity(s.holder.len() + s.objective.len() + 16u64)
     write_string(mut out, s.holder)
     write_string(mut out, s.objective)
@@ -192,11 +191,13 @@ priv fn ScoreBoard.start_packets(board: ScoreBoard, name: str, mut out: Vec<Scor
     }
 }
 
-/// Tells a player who joins what shows.
+/// Tells a player who joins the teams and what shows.
 ///
 /// @derived net/minecraft/server/players/PlayerList.updateEntireScoreboard
 pub fn send_scoreboard(mut conn: ConnState, board: ScoreBoard) {
+    board.take_side(mut conn)
     let packets: Vec<ScorePacket> = []
+    board.team_packets(mut packets)
     let told: Set<str> = Set.new()
     for slot in 0i32..19i32 {
         if board.shown.lookup(slot) is .Some(name) && told.insert(name.clone()) { board.start_packets(name, mut packets) }
@@ -207,7 +208,7 @@ pub fn send_scoreboard(mut conn: ConnState, board: ScoreBoard) {
 /// Shows an objective in a slot, or nothing for "".
 ///
 /// @derived net/minecraft/server/ServerScoreboard.setDisplayObjective
-priv fn ScoreBoard.show(mut board: ScoreBoard, slot: i32, name: str, mut out: Vec<ScorePacket>) {
+fn ScoreBoard.show(mut board: ScoreBoard, slot: i32, name: str, mut out: Vec<ScorePacket>) {
     let before: str = board.shown.lookup(slot) ?? ""
     let known: bool = !name.is_empty() && board.is_shown(name)
     if name.is_empty() { let _ = board.shown.remove(slot) } else { board.shown.insert(slot, name.clone()) }
@@ -230,7 +231,7 @@ pub const SCORES_SET_WHOLE_SINCE: i32 = 3698
 /// The score of a holder, made at 0 when there is none, set to `value`.
 ///
 /// @derived net/minecraft/world/scores/ScoreAccess.set
-priv fn ScoreBoard.put(mut board: ScoreBoard, holder: str, objective: str, value: i32, mut out: Vec<ScorePacket>) {
+fn ScoreBoard.put(mut board: ScoreBoard, holder: str, objective: str, value: i32, mut out: Vec<ScorePacket>) {
     let fresh = false
     let at: u64 = match board.score_at(holder, objective) {
         .Some(i) => i,
@@ -246,6 +247,47 @@ priv fn ScoreBoard.put(mut board: ScoreBoard, holder: str, objective: str, value
     board.scores[at].value = value
     if board.objective_at(objective) is .Some(o) && board.objectives[o].auto_update { board.scores[at].display = json_string(holder) }
     if board.is_shown(objective) { out.push(score_packet(board.scores[at])) }
+}
+
+/// @derived net/minecraft/world/scores/Scoreboard.removeObjective
+fn ScoreBoard.remove_objective(mut board: ScoreBoard, name: str, mut out: Vec<ScorePacket>) {
+    for slot in 0i32..19i32 {
+        if board.shown.lookup(slot) is .Some(held) && held == name { board.show(slot, "", mut out) }
+    }
+    let kept: Vec<ScoreObjective> = []
+    for o in board.objectives.view_of() { if o.name != name { kept.push(o.clone()) } }
+    board.objectives = move kept
+    let left: Vec<HeldScore> = []
+    for s in board.scores.view_of() { if s.objective != name { left.push(s.clone()) } }
+    board.scores = move left
+}
+
+/// @derived net/minecraft/server/ServerScoreboard.onPlayerScoreRemoved
+fn ScoreBoard.forget_score(mut board: ScoreBoard, holder: str, objective: str, mut out: Vec<ScorePacket>) {
+    let .Some(i) = board.score_at(holder, objective) else { return }
+    let _ = try board.scores.remove(i)
+    let more: bool = for s in board.scores.view_of() { if s.holder == holder { break true } } else { false }
+    // With the last of them the holder goes too.
+    if !more { out.push(reset_packet(holder, "")) } else if board.is_shown(objective) { out.push(reset_packet(holder, objective)) }
+}
+
+/// Every score of one holder; nobody is told of one who had none.
+///
+/// @derived net/minecraft/server/ServerScoreboard.onPlayerRemoved
+fn ScoreBoard.forget_scores(mut board: ScoreBoard, holder: str, mut out: Vec<ScorePacket>) {
+    let left: Vec<HeldScore> = []
+    for s in board.scores.view_of() { if s.holder != holder { left.push(s.clone()) } }
+    if left.len() == board.scores.len() { return }
+    board.scores = move left
+    out.push(reset_packet(holder, ""))
+}
+
+/// Who died and was no player has no scores and no team any more.
+///
+/// @derived net/minecraft/world/scores/Scoreboard.entityRemoved
+pub fn ScoreBoard.forget_entity(mut board: ScoreBoard, uuid: str, mut out: Vec<ScorePacket>) {
+    board.forget_scores(uuid, mut out)
+    let _ = board.leave_team(uuid, mut out)
 }
 
 /// The words of a JSON text component, without its style.
@@ -295,7 +337,7 @@ pub fn ScoreBoard.follow(mut board: ScoreBoard, holder: str, criterion: str, add
 pub fn scoreboard_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let packets: Vec<ScorePacket> = []
     let reply: str = if tokens.len() >= 3u64 && tokens[1] == "objectives" {
-        objectives_command(line, tokens, mut host.scores, mut packets)
+        objectives_command(line, tokens, mut host.scores, host.books, mut packets)
     } else if tokens.len() >= 3u64 && tokens[1] == "players" {
         scores_command(actor, line, tokens, slots, mut host, mut packets)
     } else {
@@ -305,8 +347,24 @@ pub fn scoreboard_command(actor: Option<u64>, line: str, tokens: [str], mut slot
     reply
 }
 
+/// Whether an objective can follow this: something of its own, or a statistic by the name `Stat.buildName` gives it.
+///
+/// @derived net/minecraft/world/scores/criteria/ObjectiveCriteria.byName
+fn is_criterion(name: str, books: BookStore) -> bool {
+    if "dummy trigger deathCount playerKillCount totalKillCount health food air armor xp level".split(" ").contains(name) { return true }
+    for how in ["teamkill.", "killedByTeam."] { if name.starts_with(how) { return is_text_color(name[how.len()..name.len()].clone()) } }
+    let parts = name.split(":")
+    if parts.len() != 2u64 { return false }
+    let whole: Vec<str> = []
+    for part in parts.view_of() {
+        let cut: u64 = part.find(".") catch { NotFound => return false }
+        whole.push("${part[0u64..cut]}:${part[cut + 1u64..part.len()]}")
+    }
+    stat_number(std.text.join(whole, " "), books).is_some()
+}
+
 /// @derived net/minecraft/server/commands/ScoreboardCommand.addObjective
-priv fn objectives_command(line: str, tokens: [str], mut board: ScoreBoard, mut out: Vec<ScorePacket>) -> str {
+priv fn objectives_command(line: str, tokens: [str], mut board: ScoreBoard, books: BookStore, mut out: Vec<ScorePacket>) -> str {
     let usage: str = "Usage: /scoreboard objectives <list|add <name> <criterion> [<title>]|remove <name>|modify <name> <what> <value>|setdisplay <slot> [<name>]>"
     let verb: str = tokens[2]
     if verb == "list" {
@@ -319,11 +377,11 @@ priv fn objectives_command(line: str, tokens: [str], mut board: ScoreBoard, mut 
     if verb == "add" {
         if tokens.len() < 5u64 { return usage }
         if board.objective_at(tokens[3]) is .Some(_) { return "An objective already exists by that name" }
-        if tokens[4] != "dummy" && tokens[4] != "trigger" { return "This server does not count '${tokens[4]}' yet: use dummy or trigger" }
+        if !is_criterion(tokens[4], books) { return "Unknown criterion '${tokens[4]}'" }
         let title: str = after_words(line, 5u64)
         if title.is_empty() { title = json_string(tokens[3]) }
         if component_tag(title).is_none() { return "Invalid chat component: $title" }
-        board.objectives.push(ScoreObjective { name: tokens[3].clone(), criteria: tokens[4].clone(), title })
+        board.objectives.push(ScoreObjective { name: tokens[3].clone(), criteria: tokens[4].clone(), title, hearts: tokens[4] == "health" })
         return "Created new objective ${formatted(board.objectives[board.objectives.len() - 1u64])}"
     }
     if verb == "setdisplay" {
@@ -342,16 +400,8 @@ priv fn objectives_command(line: str, tokens: [str], mut board: ScoreBoard, mut 
     let name: str = tokens[3]
     let .Some(at) = board.objective_at(name) else { return "Unknown scoreboard objective '$name'" }
     if verb == "remove" {
-        for slot in 0i32..19i32 {
-            if board.shown.lookup(slot) is .Some(held) && held == name { board.show(slot, "", mut out) }
-        }
         let gone: str = formatted(board.objectives[at])
-        let kept: Vec<ScoreObjective> = []
-        for o in board.objectives.view_of() { if o.name != name { kept.push(o.clone()) } }
-        board.objectives = move kept
-        let left: Vec<HeldScore> = []
-        for s in board.scores.view_of() { if s.objective != name { left.push(s.clone()) } }
-        board.scores = move left
+        board.remove_objective(name, mut out)
         return "Removed objective $gone"
     }
     if verb != "modify" || tokens.len() < 5u64 { return usage }
@@ -415,7 +465,7 @@ priv fn number_format(words: str) -> Result<Option<anvil.NbtTag>, str> {
 /// itself, so that a score can be held by no player at all.
 ///
 /// @derived net/minecraft/commands/arguments/ScoreHolderArgument.getNames
-priv fn holders_named(token: str, actor: Option<u64>, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<str>, str> {
+fn holders_named(token: str, actor: Option<u64>, slots: Vec<SessionSlot>, host: WorldHost) -> Result<Vec<str>, str> {
     if token == "*" {
         let all: Vec<str> = []
         for s in host.scores.scores.view_of() { if !all.contains(s.holder) { all.push(s.holder.clone()) } }
@@ -487,10 +537,7 @@ priv fn scores_command(actor: Option<u64>, line: str, tokens: [str], slots: Vec<
         return "$who has ${rows.len()} score(s):${if actor.is_none() { "" } else { "\n" }}${std.text.join(rows, if actor.is_none() { "" } else { "\n" })}"
     }
     if verb == "reset" && tokens.len() == 4u64 {
-        let left: Vec<HeldScore> = []
-        for s in host.scores.scores.view_of() { if !holders.contains(s.holder) { left.push(s.clone()) } }
-        host.scores.scores = move left
-        for h in holders.view_of() { out.push(reset_packet(h, "")) }
+        for h in holders.view_of() { host.scores.forget_scores(h, mut out) }
         return if one { "Reset all scores for $who" } else { "Reset all scores for ${holders.len()} entities" }
     }
     if tokens.len() <= first + 1u64 { return usage }
@@ -505,9 +552,7 @@ priv fn scores_command(actor: Option<u64>, line: str, tokens: [str], slots: Vec<
     }
     if verb == "reset" {
         for h in holders.view_of() {
-            let .Some(i) = host.scores.score_at(h, name) else { continue }
-            let _ = try host.scores.scores.remove(i)
-            if host.scores.is_shown(name) { out.push(reset_packet(h, name)) }
+            host.scores.forget_score(h, name, mut out)
         }
         return if one { "Reset $titled for $who" } else { "Reset $titled for ${holders.len()} entities" }
     }
@@ -636,7 +681,7 @@ pub fn ScoreBoard.load(mut board: ScoreBoard, world_dir: str) needs { std.sys.Fs
             if display_slot(e.name) is .Some(slot) && e.tag is .String { v } { board.shown.insert(slot, v.clone()) }
         }
     }
-    board.teams = nbt_kept(held, "Teams")
+    for tag in map_list(held, "Teams").view_of() { if tag is .Compound { compound: one } { board.teams.push(team_from(one)) } }
 }
 
 /// False when the file could not be written.
@@ -646,7 +691,7 @@ pub fn ScoreBoard.save(board: ScoreBoard, world_dir: str) -> bool needs { std.sy
     if world_dir.is_empty() { return true }
     if board.unreadable { return false }
     let path: str = std.path.join(saved_dir(world_dir), "scoreboard.dat")
-    if board.objectives.is_empty() && board.scores.is_empty() && board.teams.is_none() && !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) { return true }
+    if board.objectives.is_empty() && board.scores.is_empty() && board.teams.is_empty() && !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) { return true }
     let objectives: Vec<anvil.NbtTag> = []
     for o in board.objectives.view_of() {
         let one = anvil.NbtCompound.new()
@@ -672,7 +717,9 @@ pub fn ScoreBoard.save(board: ScoreBoard, world_dir: str) -> bool needs { std.sy
     let held = anvil.NbtCompound.new()
     held.push("Objectives", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move objectives) })
     held.push("PlayerScores", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move scores) })
-    if board.teams is .Some(t) { held.push("Teams", t.clone()) }
+    let teams: Vec<anvil.NbtTag> = []
+    for t in board.teams.view_of() { teams.push(t.saved()) }
+    held.push("Teams", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move teams) })
     let at = anvil.NbtCompound.new()
     let names = DISPLAY_SLOTS.split(" ")
     for slot in 0i32..19i32 {

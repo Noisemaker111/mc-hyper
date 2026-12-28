@@ -269,6 +269,11 @@ priv fn pushable_player(slots: [SessionSlot], si: u64, dim: u8) -> Option<Shoved
     .Some(Shoved { at: si, player: true, x: c.x, y: c.y, z: c.z, half: 0.3, tall: if c.sneaking { 1.5 } else { 1.8 } })
 }
 
+/// What the scoreboard calls a body.
+///
+/// @derived net/minecraft/world/entity/Entity.getScoreboardName
+priv fn board_name(slots: Vec<SessionSlot>, host: WorldHost, b: Shoved) -> str { if b.player { slots[b.at].conn.username.clone() } else { mob_uuid(host, host.mobs.mobs.view_of().id[b.at]) } }
+
 /// The player in slot `si` pushes whoever is where their speed has just taken them.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.pushEntities
@@ -293,6 +298,7 @@ pub fn player_shoves(mut slots: Vec<SessionSlot>, mut host: WorldHost, si: u64, 
     for b in others.view_of() {
         let (dx, dz): (f64, f64) = (b.x - me.x, b.z - me.z)
         if abs_f64(dx) >= me.half + b.half || abs_f64(dz) >= me.half + b.half || me.y >= b.y + b.tall || b.y >= me.y + me.tall { continue }
+        if !host.scores.teams.is_empty() && !host.scores.shoves(board_name(slots, host, me), board_name(slots, host, b)) { continue }
         let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
         pushed(mut slots, mut host, me, 0.0 - px, 0.0 - pz)
         pushed(mut slots, mut host, b, px, pz)
@@ -326,6 +332,7 @@ pub fn jostle(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             if dx >= a.half + widest + 0.01 { break }
             let dz: f64 = b.z - a.z
             if a.player && b.player || abs_f64(dx) >= a.half + b.half || abs_f64(dz) >= a.half + b.half || a.y >= b.y + b.tall || b.y >= a.y + a.tall { continue }
+            if !host.scores.teams.is_empty() && !host.scores.shoves(board_name(slots, host, a), board_name(slots, host, b)) { continue }
             crowds[i] += 1
             crowds[j] += 1
             let .Some((px, pz)) = shove_apart(dx, dz) else { continue }
