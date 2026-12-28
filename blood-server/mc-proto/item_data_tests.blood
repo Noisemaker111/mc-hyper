@@ -246,3 +246,23 @@ test "a crafter drops by hand but wood and gold are not its correct tools" {
     }
     assert correct_tool_for(state, item_id_1211("iron_pickaxe") ?? 0)
 }
+
+test "block data keeps the holder's components separate from its contents across reloads" {
+    let .Some(data) = read_snbt("{id:'minecraft:chest',Lock:'key',CustomName:'\"Box\"',components:{'minecraft:custom_data':{a:3}},Items:[{id:'stick',count:4.0f},{Slot:1b,id:'diamond'}]}") else { assert false; return }
+    let store = BlockEntityStore.new()
+    let books = BookStore {}
+    let pos = mc_world.BlockPos { x: 8, y: 12, z: 13 }
+    let raw = anvil.encode_nbt(anvil.NbtRoot.unnamed(move data))
+    assert store.load_at(pos, raw.view_of(), mut books)
+    let .Some(i) = store.get_index(pos) else { assert false; return }
+    assert store.entries[i].slots[0].count == 4 && store.entries[i].slots[1].count == 1
+    store.entries[i].slots[0] = ItemStack.empty()
+    let saved = store.nbt_at(pos, books)
+    let fresh = BlockEntityStore.new()
+    assert fresh.load_at(pos, saved.view_of(), mut books)
+    let .Some(j) = fresh.get_index(pos) else { assert false; return }
+    let after = fresh.entries[j]
+    assert after.slots[0].is_empty() && after.slots[1].count == 1
+    assert pd_str(after.named, "Lock") == "key" && pd_str(after.named, "CustomName") == "\"Box\""
+    assert pd_int(tag_compound(tag_compound(after.named, "components"), "minecraft:custom_data"), "a") == .Some(3i64)
+}
