@@ -13,4 +13,4 @@ Written by the merge queue from the locked scorer's own output at [`e44977a29`](
 
 Trunk is missing, and still expected to have:
 
-- animals.a-cow-is-milked#player, animals.a-pig-takes-a-saddle#entities, since a merge that is being looked for
+- animals.a-cow-is-milked#player, animals.a-pig-takes-a-saddle#entities, since #355
