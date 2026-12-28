@@ -15,9 +15,9 @@ priv fn is_lectern(state: u32) -> bool { state >= LECTERN_FIRST && state <= LECT
 /// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.getPageCount
 priv fn page_count(books: BookStore, book: ItemStack) -> i32 { content(books, book.data).pages.len().to_u32().to_i32() }
 
-/// Puts the held book on an empty lectern, or opens the one that lies there.
+/// Opens the book that lies on a lectern.
 ///
-/// @derived net/minecraft/world/item/WrittenBookItem.useOn
+/// @derived net/minecraft/world/level/block/LecternBlock.useWithoutItem
 pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, sequence: i32, mut host: WorldHost) -> bool {
     if !is_lectern(state) { return false }
     if (state - LECTERN_FIRST) % 4u32 < 2u32 {
@@ -25,16 +25,19 @@ pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bl
         count(mut slots[actor_idx].conn, "interact_with_lectern", 1)
         return true
     }
-    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
-    if hs >= slots[actor_idx].conn.hotbar.len() { return false }
-    let held: ItemStack = slots[actor_idx].conn.hotbar[hs]
-    if held.is_empty() { return false }
-    let name: str = item_name_1211(held.item_id)
-    if name != "writable_book" && name != "written_book" { return false }
+    false
+}
 
+/// @derived net/minecraft/world/level/block/LecternBlock.useItemOn
+/// @derived net/minecraft/world/level/block/LecternBlock.placeBook
+fn offer_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, held: ItemStack, mut host: WorldHost) -> BlockItemAction {
+    if is_on(state, "has_book") { return .Pass }
+    if held.is_empty() && slots[actor_idx].conn.crossed.is_none() { return .SkipDefault }
+    let name = item_name_1211(held.item_id)
+    if name != "writable_book" && name != "written_book" { return .Pass }
     let dim: u8 = slots[actor_idx].conn.dimension
-    let next: u32 = mc_world.state_with_prop(state, "has_book", "true")
-    if (try host.set_block_in_dim(dim, pos, next)) is .Err(_) { return true }
+    let next = with_flag(with_flag(state, "powered", false), "has_book", true)
+    if (try host.set_block_in_dim(dim, pos, next)) is .Err(_) { return .SkipDefault }
     host.swap_dim(dim)
     let at: u64 = host.block_entities.ensure_at(pos, BlockEntityKind.Lectern)
     host.block_entities.entries[at].slots[0] = ItemStack { item_id: held.item_id, count: 1, data: held.data }
@@ -43,13 +46,9 @@ pub fn use_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.Bl
     block_sound(mut host, pos, sound_id("item.book.put"), 1.0f32, 1.0f32, 0)
     host.swap_dim(dim)
     host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
-    if slots[actor_idx].conn.game_mode != 1 {
-        slots[actor_idx].conn.hotbar[hs].count -= 1
-        if slots[actor_idx].conn.hotbar[hs].count <= 0 { slots[actor_idx].conn.hotbar[hs] = ItemStack.empty() }
-        sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
-    }
-    broadcast_block_update(mut slots, actor_idx, pos, next, sequence, host)
-    true
+    spend_held(mut slots[actor_idx].conn, host.books)
+    broadcast_block_update(mut slots, actor_idx, pos, next, NO_SEQUENCE, host)
+    .Consume
 }
 
 /// @derived net/minecraft/server/level/ServerPlayer.openMenu
