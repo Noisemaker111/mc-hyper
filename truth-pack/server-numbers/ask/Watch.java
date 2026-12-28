@@ -20,7 +20,7 @@ import net.minecraft.world.phys.Vec3;
  *  Said as `name=value` in the order of the names, no spaces, decimals to four places; what did not change is not said. */
 final class Watch {
     static final ServerLevel level = Scene.level;
-    static final Vec3 AT = new Vec3(Scene.MID.getX() + 0.5, Scene.MID.getY(), Scene.MID.getZ() + 0.5);
+    static Vec3 AT = new Vec3(Scene.MID.getX() + 0.5, Scene.MID.getY(), Scene.MID.getZ() + 0.5);
     /** What the listening player was sent since `start`. */
     static final List<Packet<?>> sent = new ArrayList<>();
     private static final Map<String, String> before = new TreeMap<>();

@@ -16,10 +16,12 @@ import net.minecraft.world.level.levelgen.structure.BoundingBox;
  *  each `Q`. A `Q` begins with the thing on the list it is about, or several with `+` between, when what was asked runs them all. */
 final class Scene {
     /** The middle, in a chunk that ticks with nobody near, and how far a scene may reach from it. */
-    static final BlockPos MID = new BlockPos(16, 200, 16);
+    static BlockPos MID = new BlockPos(16, 200, 16);
     static int DOWN = 6, UP = 38;
     /** Whether light is waited for; only where something reads it. */
     static boolean lights = true;
+    /** Asks from another height: some mobs come only below the sea. What was laid before is cleared first. */
+    static void raise(int y) throws Exception { clear(); MID = new BlockPos(16, y, 16); Watch.AT = new net.minecraft.world.phys.Vec3(16.5, y, 16.5); flat(DOWN, UP); last = ""; }
     /** Looks over fewer layers, for a family whose scenes are flat. */
     static void flat(int down, int up) { DOWN = down; UP = up; LOW = MID.getY() - down; HIGH = MID.getY() + up; was = new BlockState[(HIGH - LOW + 1) * 1024]; }
     static final int QUIET = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
