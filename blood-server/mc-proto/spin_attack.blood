@@ -1,0 +1,97 @@
+/// Riptide: a trident that takes its thrower along, spinning, and strikes the first body they touch.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkAutoSpinAttack
+namespace mc_proto
+
+/// How long a spin lasts, and how hard it strikes.
+///
+/// @derived net/minecraft/world/item/TridentItem.releaseUsing
+priv const SPIN_TICKS: i32 = 20
+priv const SPIN_DAMAGE: f32 = 8.0f32
+
+/// How far the trident in hand carries its thrower; 0 for one that leaves the hand.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getTridentSpinAttackStrength
+priv fn spin_strength(host: WorldHost, trident: ItemStack) -> f32 {
+    let r: JavaRandom = host.dice
+    enchanted_alone(host.loot, trident, "trident_spin_attack_strength", 0.0f32, mut r)
+}
+
+/// Whether water or rain touches a player.
+///
+/// @derived net/minecraft/world/entity/Entity.isInWaterOrRain
+pub fn in_water_or_rain(host: WorldHost, conn: ConnState) -> bool {
+    let (_, water, _) = touching(host, conn)
+    if water { return true }
+    if conn.dimension != DIM_OVERWORLD { return false }
+    let feet = mc_world.BlockPos { x: floor_f64_i32(conn.x), y: floor_f64_i32(conn.y), z: floor_f64_i32(conn.z) }
+    let top = mc_world.BlockPos { x: feet.x, y: floor_f64_i32(conn.y + (if conn.sneaking { 1.5 } else { 1.8 })), z: feet.z }
+    rained_on(host, feet) || rained_on(host, top)
+}
+
+/// The trident in hand takes its thrower along the way they look. Their own client moves them; the server keeps the speed.
+///
+/// @derived net/minecraft/world/entity/player/Player.startAutoSpinAttack
+priv fn spin_away(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, strength: f32, trident: ItemStack) {
+    let yaw: f64 = slots[si].conn.yaw.to_f64() * DEG
+    let pitch: f64 = slots[si].conn.pitch.to_f64() * DEG
+    let hard: f64 = strength.to_f64()
+    let was: [f64; 3] = slots[si].conn.speed
+    slots[si].conn.speed = [was[0u64] - std.f64.sin(yaw) * std.f64.cos(pitch) * hard, was[1u64] - std.f64.sin(pitch) * hard, was[2u64] + std.f64.cos(yaw) * std.f64.cos(pitch) * hard]
+    slots[si].conn.seen.impulse = true
+    slots[si].conn.spin_ticks = SPIN_TICKS
+    slots[si].conn.spin_place = slots[si].conn.held_slot
+    let sound: str = plain_name(enchanted_pick(host.loot, trident, "trident_sound") ?? "item.trident.throw")
+    play_named_on(mut slots, slots[si].conn.dimension, slots[si].conn.entity_id, sound, SOURCE_PLAYERS, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 1.0f32, 1.0f32, 0)
+}
+
+/// What a player strikes with: what they hold, or the trident they spin with, wherever their hand is now.
+///
+/// @derived net/minecraft/world/entity/player/Player.getWeaponItem
+priv fn striking_stack(conn: ConnState) -> ItemStack {
+    let at: u64 = conn.spin_place.to_u64()
+    if conn.spin_ticks > 0 && at < conn.hotbar.len() { conn.hotbar[at] } else { held_stack(conn) }
+}
+
+/// One tick of every spin: the first body in its way is struck, and stops it.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkAutoSpinAttack
+/// @derived net/minecraft/world/entity/player/Player.doAutoAttackOnTouch
+pub fn step_spins(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.spin_ticks <= 0 { continue }
+        slots[si].conn.spin_ticks -= 1
+        let struck: i32 = body_in_way(slots, host, si)
+        if struck == 0 { continue }
+        // The last tick of a spin still strikes with it.
+        slots[si].conn.spin_ticks = std.num.max(slots[si].conn.spin_ticks, 1)
+        handle_player_attack_entity(mut slots, si, struck, mut host)
+        slots[si].conn.spin_ticks = 0
+        let was: [f64; 3] = slots[si].conn.speed
+        slots[si].conn.speed = [was[0u64] * -0.2, was[1u64] * -0.2, was[2u64] * -0.2]
+    }
+}
+
+/// Who a player has run into since the last tick; 0 for nobody.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.checkAutoSpinAttack
+priv fn body_in_way(slots: Vec<SessionSlot>, host: WorldHost, si: u64) -> i32 {
+    let (x, y, z): (f64, f64, f64) = (slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+    let (wx, wy, wz): (f64, f64, f64) = (slots[si].conn.step_x, slots[si].conn.step_y, slots[si].conn.step_z)
+    let low: [f64; 3] = [std.num.min(x, wx) - 0.3, std.num.min(y, wy), std.num.min(z, wz) - 0.3]
+    let high: [f64; 3] = [std.num.max(x, wx) + 0.3, std.num.max(y, wy) + 1.8, std.num.max(z, wz) + 0.3]
+    for ti in 0u64..slots.len() {
+        if ti == si || !slots[ti].active || slots[ti].conn.phase != ConnPhase.Play || slots[ti].conn.dimension != slots[si].conn.dimension || slots[ti].conn.is_dead || slots[ti].conn.game_mode == 3 { continue }
+        if box_meets(low, high, slots[ti].conn.x, slots[ti].conn.y, slots[ti].conn.z, 0.3, 1.8) { return slots[ti].conn.entity_id }
+    }
+    if slots[si].conn.dimension != DIM_OVERWORLD { return 0 }
+    let mv = host.mobs.mobs.view_of()
+    for mi in 0u64..host.mobs.len() {
+        if mv.alive[mi] == mc_tick.MOB_LIVING && box_meets(low, high, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) / 2.0, mob_height(mv.kind[mi])) { return mv.id[mi] }
+    }
+    0
+}
+
+priv fn box_meets(low: [f64; 3], high: [f64; 3], x: f64, y: f64, z: f64, half: f64, tall: f64) -> bool {
+    x - half < high[0u64] && x + half > low[0u64] && y < high[1u64] && y + tall > low[1u64] && z - half < high[2u64] && z + half > low[2u64]
+}

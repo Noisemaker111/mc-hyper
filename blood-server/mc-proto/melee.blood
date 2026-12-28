@@ -56,7 +56,7 @@ priv fn fall_bonus(held: ItemStack, fallen: f32, data: LootData, mut ctx: LootCo
 ///
 /// @derived net/minecraft/world/item/MaceItem.canSmashAttack
 priv fn smashes(conn: ConnState) -> bool {
-    let held: ItemStack = held_stack(conn)
+    let held: ItemStack = striking_stack(conn)
     !held.is_empty() && item_name_1211(held.item_id) == "mace" && conn.fall_distance > 1.5f32 && !conn.gliding
 }
 
@@ -65,8 +65,8 @@ priv fn smashes(conn: ConnState) -> bool {
 /// @derived net/minecraft/world/entity/player/Player.attack
 pub fn next_blow(conn: ConnState, mut host: WorldHost, victim: Vec<Seen>) -> Blow {
     let back: f32 = attack_strength(conn)
-    let held: ItemStack = held_stack(conn)
-    let base: f32 = std.num.max(0.0f32, attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0).to_f32())
+    let held: ItemStack = striking_stack(conn)
+    let base: f32 = if conn.spin_ticks > 0 { SPIN_DAMAGE } else { std.num.max(0.0f32, attribute_value(player_changes(conn), ATTR_ATTACK_DAMAGE, 1.0).to_f32()) }
     let own: Vec<Seen> = if held.is_empty() || held.data.enchants[0u64] == 0u32 { [] } else { [see_player(conn, mut host)] }
     let ctx = (BlowScene { victim: victim.clone(), by: own.clone(), direct: move own, source: DAMAGE_TYPE_PLAYER_ATTACK }).context(host.dice)
     let bonus: f32 = (enchanted(host.loot, held, "damage", base, mut ctx) - base) * back
@@ -110,7 +110,7 @@ pub fn handle_player_attack_entity(
 ) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play || slots[actor_idx].conn.is_dead { return }
     if slots[actor_idx].conn.game_mode == 3 { return }
-    let victim: Vec<Seen> = if held_stack(slots[actor_idx].conn).data.enchants[0u64] == 0u32 { [] } else { see_body(slots, mut host, target_eid) }
+    let victim: Vec<Seen> = if striking_stack(slots[actor_idx].conn).data.enchants[0u64] == 0u32 { [] } else { see_body(slots, mut host, target_eid) }
     let blow: Blow = next_blow(slots[actor_idx].conn, mut host, victim)
     if handle_end_boss_attack(mut slots, actor_idx, target_eid, blow.damage, mut host) {
         slots[actor_idx].conn.attack_ticks = 0
@@ -174,7 +174,7 @@ priv fn strike_a_mob(mut slots: Vec<SessionSlot>, actor_idx: u64, mi: u64, targe
     let half: f64 = mob_height(host.mobs.mobs.view_of().kind[mi]) * 0.5
     show_damage(mut slots, slots[actor_idx].conn.dimension, x, y + half, z, lost)
     if smashes(slots[actor_idx].conn) { smash_lands(mut slots, mut host, actor_idx, target_eid) }
-    let weapon: ItemStack = held_stack(slots[actor_idx].conn)
+    let weapon: ItemStack = striking_stack(slots[actor_idx].conn)
     blow_follows(mut slots, mut host, Landed { victim: target_eid, by: own, direct: own, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: slots[actor_idx].conn.dimension }, weapon)
     spend_weapon(mut slots, actor_idx, .None, target_eid, mut host)
     if smashes(slots[actor_idx].conn) { slots[actor_idx].conn.fall_distance = 0.0f32 }
@@ -187,7 +187,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     let target_eid: i32 = slots[ti].conn.entity_id
     if shield_stops(mut slots, ti, ax, az, blow.damage, true, DAMAGE_TYPE_PLAYER_ATTACK, slots[actor_idx].conn.entity_id, host.books) {
         // An axe takes the shield down.
-        let held: ItemStack = held_stack(slots[actor_idx].conn)
+        let held: ItemStack = striking_stack(slots[actor_idx].conn)
         if if tool_facts(held) is .Some(t) { t.shields } else { !held.is_empty() && item_name_1211(held.item_id).ends_with("_axe") } { disable_shield(mut slots, ti) }
         show_blow(mut slots, actor_idx, blow, false, target_eid)
         return
@@ -197,7 +197,7 @@ priv fn strike_a_player(mut slots: Vec<SessionSlot>, actor_idx: u64, ti: u64, bl
     let name: str = slots[actor_idx].conn.username.clone()
     let own: i32 = slots[actor_idx].conn.entity_id
     struck_along(mut slots[ti].conn, slots[ti].conn.x - ax, slots[ti].conn.z - az)
-    let weapon: ItemStack = held_stack(slots[actor_idx].conn)
+    let weapon: ItemStack = striking_stack(slots[actor_idx].conn)
     let b = Landed { victim: target_eid, by: own, direct: own, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: slots[actor_idx].conn.dimension }
     slots[ti].conn.pierced = armor_pierced(slots, mut host, weapon, b)
     let _ = apply_damage_to_player(mut slots, ti, blow.damage, DAMAGE_TYPE_PLAYER_ATTACK, own, "was slain by ${name}")
@@ -306,7 +306,7 @@ priv fn smash_lands(mut slots: Vec<SessionSlot>, mut host: WorldHost, actor_idx:
 /// @derived net/minecraft/world/entity/player/Player.attack
 priv fn sweep(mut slots: Vec<SessionSlot>, actor_idx: u64, blow: Blow, struck: i32, x: f64, y: f64, z: f64, mut host: WorldHost) {
     let own: i32 = slots[actor_idx].conn.entity_id
-    let weapon: ItemStack = held_stack(slots[actor_idx].conn)
+    let weapon: ItemStack = striking_stack(slots[actor_idx].conn)
     let share: f32 = attribute_value(gear_enchanted(slots[actor_idx].conn, host.loot), ATTR_SWEEPING_SHARE, 0.0).to_f32()
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
@@ -346,7 +346,7 @@ priv fn show_blow(mut slots: Vec<SessionSlot>, actor_idx: u64, blow: Blow, lands
         let x: f64 = slots[actor_idx].conn.x + dx
         let y: f64 = slots[actor_idx].conn.y + 0.9
         let z: f64 = slots[actor_idx].conn.z + dz
-        send_particles(mut slots, dim, PARTICLE_SWEEP_ATTACK, x, y, z, dx.to_f32(), dz.to_f32(), 0.0f32, 0)
+        send_particles(mut slots, dim, PARTICLE_SWEEP_ATTACK, x, y, z, dx.to_f32(), 0.0f32, dz.to_f32(), 0.0f32, 0)
     }
     if blow.critical {
         sound_at_player(mut slots, actor_idx, "entity.player.attack.crit", SOURCE_PLAYERS, 1.0f32, 1.0f32)
@@ -373,12 +373,12 @@ priv fn show_mark(mut slots: Vec<SessionSlot>, actor_idx: u64, target_eid: i32, 
 /// @derived net/minecraft/world/entity/player/Player.attack
 priv fn show_damage(mut slots: Vec<SessionSlot>, dim: u8, x: f64, y: f64, z: f64, lost: f32) {
     if lost <= 2.0f32 { return }
-    send_particles(mut slots, dim, PARTICLE_DAMAGE_INDICATOR, x, y, z, 0.1f32, 0.1f32, 0.2f32, (lost * 0.5f32).to_i64().to_i32())
+    send_particles(mut slots, dim, PARTICLE_DAMAGE_INDICATOR, x, y, z, 0.1f32, 0.0f32, 0.1f32, 0.2f32, (lost * 0.5f32).to_i64().to_i32())
 }
 
 /// @derived net/minecraft/world/item/ItemStack.postHurtEnemy
 priv fn spend_weapon(mut slots: Vec<SessionSlot>, idx: u64, struck: Option<u64>, seed: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    let held: ItemStack = held_stack(slots[idx].conn)
+    let held: ItemStack = striking_stack(slots[idx].conn)
     if held.is_empty() { return }
     // A mod's own `hurtEnemy` or `postHurtEnemy` says what a blow costs, in whatever it spends; it runs in the layer.
     if host.pack.runs() && tool_facts(held) is .Some(t) && t.hits {

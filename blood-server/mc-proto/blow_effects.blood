@@ -161,13 +161,28 @@ pub fn gear_enchanted(conn: ConnState, data: LootData) -> Vec<AttributeChange> {
     let places = WORN_PLACES.split(" ")
     let worn: [ItemStack; 6] = [held_stack(conn), conn.offhand, conn.armor[3u64], conn.armor[2u64], conn.armor[1u64], conn.armor[0u64]]
     for i in 0u64..6u64 {
-        if worn[i].is_empty() || worn[i].data.enchants[0u64] == 0u32 { continue }
-        for (group, change) in enchanted_attributes(data, worn[i]).view_of() {
-            let hand: bool = i < 2u64
-            if group == "any" || group == places[i] || group == "hand" && hand || group == "armor" && !hand { out.push(change.clone()) }
-        }
+        spells_change(mut out, data, worn[i], places[i])
     }
     out
+}
+
+/// What the enchantments on one thing change about whoever wears it at `place`.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.forEachModifier
+priv fn spells_change(mut out: Vec<AttributeChange>, data: LootData, item: ItemStack, place: str) {
+    if item.is_empty() || item.data.enchants[0u64] == 0u32 { return }
+    let hand: bool = place == "mainhand" || place == "offhand"
+    for (group, change) in enchanted_attributes(data, item).view_of() {
+        if group == "any" || group == place || group == "hand" && hand || group == "armor" && !hand { out.push(AttributeChange { attribute: change.attribute, id: in_place(change.id, place), amount: change.amount, operation: change.operation }) }
+    }
+}
+
+/// What an enchantment changes is told by where it is worn.
+///
+/// @derived net/minecraft/world/item/enchantment/effects/EnchantmentAttributeEffect.idForSlot
+priv fn in_place(id: str, place: str) -> str {
+    let cut: u64 = id.find("/") catch { NotFound => id.len() }
+    "${id[0u64..cut]}/$place"
 }
 
 /// Everything enchanted on either side of a blow does its part: first what the one struck wears, then what they were struck with.
@@ -303,6 +318,8 @@ priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.
             if b.dim != DIM_OVERWORLD || plain_name(effect.field("entity")?.as_str()?) != "lightning_bolt" { return }
             let _ = summon_bolt(mut host, at.x, at.y, at.z, false)
         },
+        "replace_disk" => replace_disk(mut slots, mut host, effect, level, at, b.dim)?,
+        "spawn_particles" => spell_particles(mut slots, mut host, effect, at, b.dim)?,
         "explode" => {
             let burst = Blast {
                 dim: b.dim, x: at.x, y: at.y, z: at.z, source: 0,
@@ -328,11 +345,21 @@ priv fn by_roll(c: std.json.Cursor, mut r: JavaRandom) -> f32 fails { std.json.B
 /// @derived net/minecraft/world/entity/Entity.igniteForTicks
 pub fn set_burning(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, ticks: i32) {
     if slot_of(slots, id) is .Some(si) {
-        if slots[si].conn.fire_ticks < ticks { slots[si].conn.fire_ticks = ticks }
+        let lit: i32 = burns_for(slots[si].conn, ticks)
+        if slots[si].conn.fire_ticks < lit { slots[si].conn.fire_ticks = lit }
     } else if mob_with_id(host, id) is .Some(mi) {
-        set_alight(mut slots, mut host, mi, ticks)
+        let lit: i32 = ticks_alight(mob_attribute(mut host, mi, ATTR_BURNING_TIME), ticks)
+        set_alight(mut slots, mut host, mi, lit)
     }
 }
+
+/// How long `ticks` of fire last on a player: Fire Protection shortens them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.igniteForTicks
+pub fn burns_for(conn: ConnState, ticks: i32) -> i32 { ticks_alight(attribute_value(player_changes(conn), ATTR_BURNING_TIME, 1.0), ticks) }
+
+/// @derived net/minecraft/world/entity/LivingEntity.igniteForTicks
+priv fn ticks_alight(share: f64, ticks: i32) -> i32 { std.f64.ceil(ticks.to_f64() * std.num.max(share, 0.0)).to_i32() }
 
 /// Somebody is hurt by what `owner` wears.
 ///

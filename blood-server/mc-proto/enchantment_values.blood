@@ -240,20 +240,26 @@ pub fn enchanted_attributes(data: LootData, item: ItemStack) -> Vec<(str, Attrib
 priv fn attributes_of(spell: std.json.Cursor, level: i32, mut out: Vec<(str, AttributeChange)>) fails { std.json.Bad } {
     let .Some(effects) = spell.opt_field("effects")? else { return }
     let .Some(list) = effects.opt_field("minecraft:attributes")? else { return }
-    let names = ATTRIBUTE_NAMES.split(" ")
     loop {
         let .Some(one) = list.next_elem()? else { return }
-        let attribute: str = plain_name(one.field("attribute")?.as_str()?)
-        let number: i32 = for i in 0u64..names.len() { if names[i] == attribute { break i.to_u32().to_i32() } } else { continue }
-        let operation: u8 = match one.field("operation")?.as_str()? { "add_value" => 0u8, "add_multiplied_base" => 1u8, _ => 2u8 }
-        let amount: f64 = by_level(one.field("amount")?, level)?.to_f64()
         let slots = spell.field("slots")?
         loop {
             let .Some(slot) = slots.next_elem()? else { break }
             let group: str = slot.as_str()?
-            out.push((group.clone(), AttributeChange { attribute: number, id: "${one.field("id")?.as_str()?}/$group", amount, operation }))
+            if one_attribute(one, level, group)? is .Some(change) { out.push((group.clone(), change)) }
         }
     }
+}
+
+/// What one attribute effect of an enchantment changes at a level, named for where it is worn.
+///
+/// @derived net/minecraft/world/item/enchantment/effects/EnchantmentAttributeEffect.getModifier
+priv fn one_attribute(one: std.json.Cursor, level: i32, place: str) -> Option<AttributeChange> fails { std.json.Bad } {
+    let names = ATTRIBUTE_NAMES.split(" ")
+    let attribute: str = plain_name(one.field("attribute")?.as_str()?)
+    let number: i32 = for i in 0u64..names.len() { if names[i] == attribute { break i.to_u32().to_i32() } } else { return .None }
+    let operation: u8 = match one.field("operation")?.as_str()? { "add_value" => 0u8, "add_multiplied_base" => 1u8, _ => 2u8 }
+    .Some(AttributeChange { attribute: number, id: "${one.field("id")?.as_str()?}/$place", amount: by_level(one.field("amount")?, level)?.to_f64(), operation })
 }
 
 /// Before 1.21 enchantments were the game's own code, and its jar says nothing of them: then they do what 1.21.1's files say.
