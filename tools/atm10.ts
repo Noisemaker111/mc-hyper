@@ -1,5 +1,5 @@
 // The whole of ATM10 on the Blood server: every mod the pack's host installs, in one server, from nothing. Builds the
-// server, starts it, says where the time and memory went, and once the port answers joins it with a protocol bot.
+// server, starts it, says where the time and memory went, and once it has started joins it with a protocol bot.
 // Exit 0 only when the bot joined the whole pack. x86-64 Linux.
 //   bun tools/atm10.ts [minutes]      how long it may take to answer (default 40)
 // This is its builder's check, not a score: nothing here is locked, and no real client or Java runs.
@@ -11,8 +11,8 @@ import { CACHE, freePorts, installed, packs, serverFolder } from "../door-two/pa
 import { jdk, ROOT } from "./lib/fetch.ts";
 
 const MINUTES = Number(process.argv[2] ?? 40);
-const out = join(ROOT, ".runs", "atm10"), server = join(out, "mchyper-blood"), LOG = join(out, "server.log");
-mkdirSync(out, { recursive: true });
+const work = join(ROOT, ".runs", "atm10"), server = join(work, "mchyper-blood"), LOG = join(work, "server.log");
+mkdirSync(work, { recursive: true });
 writeFileSync(LOG, "");
 const began = Date.now(), at = () => `${((Date.now() - began) / 1000).toFixed(0).padStart(5)}s`;
 const say = (line: string) => { const l = `${at()} ${line}`; console.log(l); appendFileSync(LOG, `${l}\n`); };
@@ -21,7 +21,7 @@ const must = (args: string[], cwd: string) => {
   if (spawnSync(args[0], args.slice(1), { cwd, stdio: "inherit" }).status !== 0) throw new Error(`${args.join(" ")} failed`);
 };
 must(["blood", "pkg", "fetch"], ROOT);
-must(["blood", "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", server], join(ROOT, "blood-server", "app"));
+must(["blood", "build", "mchyper_blood.main", "--dev", "--opt", "1", "--symbols", "-o", server], join(ROOT, "blood-server", "app"));
 say("the server is built");
 
 const pack = packs().find((p) => p.name === "atm10")!;
@@ -58,7 +58,8 @@ const usage = () => {
   } catch { return "gone"; }
 };
 const answers = () => new Promise<boolean>((done) => {
-  const s = connect(ports.game, "127.0.0.1", () => (s.destroy(), done(true)));
+  // The game's port opens before the pack loads; the server opens RCON last.
+  const s = connect(ports.rcon, "127.0.0.1", () => (s.destroy(), done(true)));
   s.on("error", () => done(false));
 });
 
@@ -67,7 +68,7 @@ for (let next = 30_000; !ended && Date.now() - began < MINUTES * 60_000; await B
   if ((up = await answers())) break;
   if (Date.now() - began > next) (next += 30_000), say(`still starting: ${usage()}`);
 }
-say(up ? `THE PORT ANSWERS: ${usage()}` : ended ? `THE SERVER STOPPED (${ended})` : `NO ANSWER after ${MINUTES} min: ${usage()}`);
+say(up ? `THE SERVER IS UP: ${usage()}` : ended ? `THE SERVER STOPPED (${ended})` : `NO ANSWER after ${MINUTES} min: ${usage()}`);
 
 // Where a server that never answered is: its threads' stacks, three times.
 if (!up && !ended) for (let i = 0; i < 3; i++, await Bun.sleep(10_000)) {
@@ -77,9 +78,11 @@ if (!up && !ended) for (let i = 0; i < 3; i++, await Bun.sleep(10_000)) {
 
 let joined = false;
 if (up) {
-  const r = spawnSync(process.execPath, [join(ROOT, "tools", "bot", "join-check.ts"), "--attach", `127.0.0.1:${ports.game}`, "--bots", "1", "--seconds", "30"], { cwd: ROOT, encoding: "utf8", timeout: 600_000 });
-  joined = r.status === 0;
-  say(`the bot ${joined ? "joined" : "did NOT get in"}: ${usage()}\n${(r.stdout + r.stderr).slice(-6000)}`);
+  // Not spawnSync: a server whose log nobody reads stops at its next line.
+  const bot = Bun.spawn([process.execPath, join(ROOT, "tools", "bot", "join-check.ts"), "--attach", `127.0.0.1:${ports.game}`, "--bots", "1", "--seconds", "30"], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 600_000 });
+  const [out, err, status] = await Promise.all([new Response(bot.stdout).text(), new Response(bot.stderr).text(), bot.exited]);
+  joined = status === 0;
+  say(`the bot ${joined ? "joined" : "did NOT get in"}: ${usage()}\n${(out + err).slice(-6000)}`);
 }
 child.kill("SIGTERM");
 for (let i = 0; i < 120 && !ended; i++) await Bun.sleep(1000);
