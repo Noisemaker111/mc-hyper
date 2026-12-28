@@ -1,7 +1,8 @@
 /// One path operation across blocks, entities and command storage.
 namespace mc_proto
 
-priv struct DataEdit {
+struct DataEdit {
+    steps: Vec<PathStep> = []
     op: str
     index: i64 = 0i64
     values: Vec<anvil.NbtTag> = []
@@ -41,12 +42,12 @@ priv fn edit_at(mut tag: anvil.NbtTag, change: DataEdit) -> Result<i32, str> {
         return .Ok(1)
     }
     if change.op != "merge" { return edit_list(mut tag, change) }
-    let .Compound { compound: held } = tag.clone() else { return .Err(refused("commands.data.modify.expected_object", [compact_tag(tag)])) }
     let joined = anvil.NbtCompound.new()
     for value in change.values.view_of() {
         let .Compound { compound: from } = value else { return .Err(refused("commands.data.modify.expected_object", [compact_tag(value)])) }
         let _ = merge_tags(mut joined, from)
     }
+    let .Compound { compound: held } = tag.clone() else { return .Err(refused("commands.data.modify.expected_object", [compact_tag(tag)])) }
     if !merge_tags(mut held, joined) { return .Ok(0) }
     tag = .Compound { compound: move held }
     .Ok(1)
@@ -200,7 +201,7 @@ priv fn change_from(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut ho
         return .Ok([tag.clone()])
     }
     if tokens[0] != "from" && tokens[0] != "string" { return .Err(refused("command.unknown.argument", [])) }
-    let (root, _, used) = match data_source(asker, tokens[1u64..tokens.len()], slots, mut host) { .Ok(ok) => ok, .Err(err) => return .Err(err) }
+    let (root, _, used, _) = match data_source(asker, tokens[1u64..tokens.len()], slots, mut host) { .Ok(ok) => ok, .Err(err) => return .Err(err) }
     let at = used + 1u64
     let values: Vec<anvil.NbtTag> = []
     if tokens.len() == at { values.push(.Compound { compound: move root }) }
@@ -220,14 +221,14 @@ priv fn change_from(asker: Asker, tokens: [str], slots: Vec<SessionSlot>, mut ho
 }
 
 /// @derived net/minecraft/server/commands/data/DataCommands.manipulateData
-fn change_data(asker: Asker, tokens: [str], at: u64, slots: Vec<SessionSlot>, mut host: WorldHost, mut data: anvil.NbtCompound) -> Result<i32, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+fn prepare_change(asker: Asker, tokens: [str], at: u64, slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<DataEdit, str> needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     if tokens[1] == "merge" {
         let .Some(other) = read_snbt(joined(tokens, at)) else { return .Err(refused("argument.nbt.expected.compound", [])) }
-        return .Ok(if merge_tags(mut data, other) { 1 } else { 0 })
+        return .Ok(DataEdit { op: "merge", values: [anvil.NbtTag.Compound { compound: move other }] })
     }
     let .Some(steps) = read_path(tokens[at]) else { return .Err(refused("arguments.nbtpath.node.invalid", [])) }
     if steps.len() > 512u64 { return .Err(refused("arguments.nbtpath.too_deep", [])) }
-    let edit = DataEdit { op: "remove" }
+    let edit = DataEdit { op: "remove", steps: move steps }
     if tokens[1] == "modify" {
         if tokens.len() <= at + 2u64 { return .Err(refused("command.unknown.argument", [])) }
         edit.op = tokens[at + 1u64].clone()
@@ -241,6 +242,7 @@ fn change_data(asker: Asker, tokens: [str], at: u64, slots: Vec<SessionSlot>, mu
             },
             _ => return .Err(refused("command.unknown.argument", [])),
         }
+        if start >= tokens.len() { return .Err(refused("command.unknown.argument", [])) }
         edit.values = match change_from(asker, tokens[start..tokens.len()], slots, mut host) {
             .Ok(values) => values,
             .Err(why) => {
@@ -253,8 +255,19 @@ fn change_data(asker: Asker, tokens: [str], at: u64, slots: Vec<SessionSlot>, mu
     } else if tokens[1] != "remove" || tokens.len() != at + 1u64 {
         return .Err(refused("command.unknown.argument", []))
     }
+    .Ok(move edit)
+}
+
+/// @derived net/minecraft/server/commands/data/DataCommands.manipulateData
+fn apply_data_change(edit: DataEdit, mut data: anvil.NbtCompound) -> Result<i32, str> {
+    // Vanilla combines the sources before asking for the destination at the path.
+    if edit.op == "merge" {
+        for value in edit.values.view_of() {
+            if !(value is .Compound { .. }) { return .Err(refused("commands.data.modify.expected_object", [compact_tag(value)])) }
+        }
+    }
     let root = anvil.NbtTag.Compound { compound: data.clone() }
-    let n = match edit_path(mut root, steps.view_of(), edit) { .Ok(count) => count, .Err(err) => return .Err(err) }
+    let n = match edit_path(mut root, edit.steps.view_of(), edit) { .Ok(count) => count, .Err(err) => return .Err(err) }
     if root is .Compound { compound } { data = compound.clone() }
     .Ok(n)
 }

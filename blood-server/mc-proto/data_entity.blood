@@ -1,0 +1,110 @@
+/// The live side of entity data commands.
+namespace mc_proto
+
+/// Hands and armour have a fixed number of slots. An item is saved with its
+/// registry name even if the summon command omitted the default namespace.
+/// @derived net/minecraft/world/entity/Mob.readAdditionalSaveData
+/// @derived net/minecraft/world/entity/Mob.addAdditionalSaveData
+fn normalize_gear(mut data: anvil.NbtCompound, mut books: BookStore) {
+    for (key, count) in [("HandItems", 2u64), ("ArmorItems", 4u64)] {
+        if !data.contains(key) { continue }
+        let gear = read_stacks(data, key, mut books)
+        let items: Vec<anvil.NbtTag> = []
+        for i in 0u64..count {
+            if i < gear.len() && !gear[i].is_empty() {
+                let st = gear[i]
+                let stack = anvil.NbtCompound.new()
+                stack.push("id", .String { v: books.pack.item_name(st.item_id) })
+                let count = st.count
+                if data.get_view(key) is .Some(.List { list }) && list.items[i] is .Compound { compound: old } {
+                    if old.find_index("count") is .Some(at) && number_in(old.entries[at].tag) is .Some(n) { count = n.to_i32() }
+                    if old.find_index("components") is .Some(at) { stack.push("components", old.entries[at].tag.clone()) }
+                }
+                stack.push("count", .Int { v: count })
+                items.push(.Compound { compound: move stack })
+            } else { items.push(.Compound { compound: anvil.NbtCompound.new() }) }
+        }
+        data.set(key.clone(), .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) })
+    }
+}
+
+/// @derived net/minecraft/server/commands/data/EntityDataAccessor.setData
+fn edit_entity(p: Picked, before: anvil.NbtCompound, move data: anvil.NbtCompound, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Result<str, str> {
+    if p.player_slot().is_some() { return .Err(refused("commands.data.entity.invalid", [])) }
+    let .Some(mi) = host.mobs.find_index_by_id(p.id) else { return .Err(cannot("Cannot edit this kind of entity")) }
+    // These are owned by the movement and environment ticks, not the saved mob
+    // record. Refuse edits until the live state can be updated with them.
+    for key in ["Pos", "Motion", "Rotation", "Fire", "Air", "OnGround", "FallDistance"] {
+        if before.find_index(key) is .Some(i) {
+            if data.find_index(key) is .Some(j) && data.entries[j].tag == before.entries[i].tag { continue }
+        } else if !data.contains(key) { continue }
+        return .Err(cannot("Cannot edit a live entity's $key yet"))
+    }
+    let old = mob_tags(host, mi)
+    let kind = host.mobs.mobs.view_of().kind[mi]
+    // load reads the fields owned by the entity. Preserve existing extensions
+    // but do not turn arbitrary keys into new persistent fields.
+    let optional: Vec<str> = ["Tags", "CustomName", "CustomNameVisible", "NoAI", "Silent", "NoGravity", "Glowing", "Invisible", "Invulnerable", "LeftHanded", "active_effects", "attributes"]
+    let kept = anvil.NbtCompound.new()
+    for field in data.entries.view_of() {
+        if before.contains(field.name) || optional.contains(field.name) { kept.push(field.name.clone(), field.tag.clone()) }
+    }
+    data = move kept
+    if data.find_index("Health") is .Some(i) && number_in(data.entries[i].tag) is .Some(n) {
+        data.set("Health", .Float { v: std.num.max(n, 0.0).to_f32() })
+    }
+    // Loading must never reassign the entity's identity.
+    let id = mob_uuid_words(host, p.id)
+    data.set("UUID", .IntArray { items: move id })
+    data.set("id", .String { v: "minecraft:${p.kind}" })
+    let names = read_command_tags(data)
+    write_command_tags(mut data, names.view_of())
+    normalize_gear(mut data, mut host.books)
+    let changed: Vec<u8> = []
+    let stacks: Vec<ItemStack> = []
+    for i in 0u64..6u64 {
+        let was = read_slot(mob_gear_in(old, i), mut host.books)
+        let now = read_slot(mob_gear_in(data, i), mut host.books)
+        if was != now { changed.push(i.to_u8()); stacks.push(now) }
+    }
+    let named = pd_str(data, "CustomName")
+    let previous = pd_str(old, "CustomName")
+    let valid = component_tag(named).is_some()
+    let name = if valid { custom_name_text(named) } else { "" }
+    if !valid && data.find_index("CustomName") is .Some(i) { let _ = try data.entries.remove(i) }
+    let health = host.mobs.mobs.view_of().health[mi]
+    settle_read(mut data, p.kind)
+    // The normal load path appends effects to a new mob. Here the mob already exists.
+    let effects: Vec<MobEffect> = []
+    for row in std.mem.replace(mut host.mech.mob_effects, []) { if row.mob_id != p.id { effects.push(row) } }
+    host.mech.mob_effects = move effects
+    be_as_tagged(mut host, mi, move data)
+    host.entities_dirty = true
+    if host.mobs.mobs.view_of().health[mi] != health { health_changed(mut host.mech, p.id) }
+    if named != previous {
+        let out = std.bytes.Bytes.new()
+        write_varint(mut out, p.id)
+        out.push_byte(2u8)
+        write_varint(mut out, 6)
+        if component_wire(named) is .Some(json) {
+            out.push_byte(1u8)
+            out.push_bytes(json.view_of())
+        } else { out.push_byte(0u8) }
+        out.push_byte(0xffu8)
+        broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, out.view_of())
+    }
+    if !changed.is_empty() {
+        let packet = encode_equipment_pairs(p.id, changed.view_of(), stacks.view_of(), host.books)
+        broadcast_to_all_play(mut slots, S2C_SET_EQUIPMENT, packet.view_of())
+    }
+    .Ok(if name.is_empty() { kind_words(mc_tick.mob_kind_name(kind)) } else { move name })
+}
+
+test "loaded equipment has fixed slots and a full registry name" {
+    let books = BookStore {}
+    let .Some(data) = read_snbt("{HandItems:[{id:'iron_sword'},{},{id:'stone'}]}") else { assert false; return }
+    normalize_gear(mut data, mut books)
+    assert pd_str(mob_gear_in(data, 0u64), "id") == "minecraft:iron_sword"
+    assert pd_int(mob_gear_in(data, 0u64), "count") == .Some(1i64)
+    assert data.get_view("HandItems") is .Some(.List { list }) && list.items.len() == 2u64
+}
