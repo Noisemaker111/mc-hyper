@@ -116,6 +116,7 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     conn.paper = host.plugin_vm.started
     send_command_tree(mut conn, host)
     send_recipes(mut conn, host.books.recipes)
+    send_unlocked_recipes(mut conn)
     send_scoreboard(mut conn, host.scores)
 
     // 3. SetHeldItemS2C (0x53) + the whole inventory (0x13) + SetHealthS2C (0x5D)
@@ -404,6 +405,18 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         }
     } else if packet_id == C2S_USE_ITEM_ON {
         queue_use_item_on(mut conn, payload, mut actions)?
+    } else if packet_id == C2S_RECIPE_BOOK_SETTINGS {
+        set_recipe_page(mut conn, payload)?
+    } else if packet_id == C2S_RECIPE_SEEN {
+        let (name, _end) = read_string(payload, 0u64)?
+        let _ = conn.unlocked.fresh.remove(name)
+    } else if packet_id == C2S_SEEN_ADVANCEMENTS {
+        let (action, p1) = read_varint(payload, 0u64)?
+        // 0 opens a tab; 1 shuts the screen, which says nothing more.
+        if action == 0 {
+            let (tab, _end) = read_string(payload, p1)?
+            open_advancement_tab(mut conn, host, tab)
+        }
     } else if packet_id == C2S_PLAYER_ABILITIES {
         // Whom a plugin lets fly only the plugins' side knows.
         if payload.len() > 0u64 { conn.flying = (payload[0u64] & 2u8) != 0u8 && (conn.abilities().may_fly || conn.paper) }
@@ -418,7 +431,7 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (hand, _end) = read_varint(payload, 0u64)?
         actions.push(ClientAction.SwingArm { offhand: hand == 1 })
     }
-    // Benign Play C2S packets (0x0A ClientInformation, 0x12 CustomPayload, 0x22 PlayerAbilities,
+    // Benign Play C2S packets (0x0A ClientInformation, 0x12 CustomPayload, 0x23 PlayerAbilities,
     // etc.) are accepted cleanly without disconnecting.
 }
 

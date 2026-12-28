@@ -1,0 +1,648 @@
+/// What the conditions of advancements ask, answered from what happened. The conditions are read as the game's own
+/// data files have them; nothing here knows any one advancement.
+///
+/// @derived net/minecraft/advancements/critereon/ContextAwarePredicate
+namespace mc_proto
+
+/// A place, as conditions look at it.
+///
+/// @derived net/minecraft/advancements/critereon/LocationPredicate
+pub struct Spot {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub dim: str = "minecraft:overworld"
+    pub biome: str = ""
+    pub block: u32 = 0u32
+    pub smokey: bool = false
+    /// The structures with a piece here, of those any advancement asks for.
+    pub structures: Vec<str> = []
+}
+
+/// An item somebody wears or holds, and the item as it is saved, which has every component of it.
+///
+/// @derived net/minecraft/advancements/critereon/ItemPredicate
+pub struct Held {
+    pub item: ItemStack = ItemStack { item_id: 0, count: 0 }
+    pub saved: anvil.NbtCompound = anvil.NbtCompound.new()
+}
+
+/// The places of `Seen.worn`.
+///
+/// @derived net/minecraft/advancements/critereon/EntityEquipmentPredicate
+priv const WORN_PLACES: str = "mainhand offhand feet legs chest head body"
+
+/// An entity, as conditions look at it.
+///
+/// @derived net/minecraft/advancements/critereon/EntityPredicate
+pub struct Seen {
+    pub kind: str = ""
+    pub spot: Spot = Spot {}
+    /// The ground it stands on.
+    pub ground: Spot = Spot {}
+    /// Its tags as saved, which say what it is a variant of.
+    pub tags: anvil.NbtCompound = anvil.NbtCompound.new()
+    /// By `WORN_PLACES`; empty for what wears nothing.
+    pub worn: Vec<Held> = []
+    pub effects: Vec<ActiveEffect> = []
+    pub baby: bool = false
+    pub on_ground: bool = false
+    pub on_fire: bool = false
+    pub crouching: bool = false
+    pub sprinting: bool = false
+    pub swimming: bool = false
+    pub flying: bool = false
+    pub vehicle: Vec<Seen> = []
+    pub riders: Vec<Seen> = []
+    /// What a player looks at, and what a lightning bolt hit.
+    pub looks_at: Vec<Seen> = []
+    pub struck: Vec<Seen> = []
+    pub set_on_fire: i32 = 0
+}
+
+/// A blow: what it was of, who gave it with what, and what it did.
+///
+/// @derived net/minecraft/advancements/critereon/DamagePredicate
+pub struct Strike {
+    pub source: i32 = -1
+    pub dealt: f32 = 0.0f32
+    pub taken: f32 = 0.0f32
+    pub blocked: bool = false
+    /// The thing that hit and whose it was; empty when there was none.
+    pub direct: Vec<Seen> = []
+    pub by: Vec<Seen> = []
+}
+
+/// Something a player just did, by the game's trigger name, with all that conditions may ask about it.
+///
+/// @derived net/minecraft/advancements/CriteriaTriggers
+pub struct Feat {
+    pub trigger: str
+    /// The recipe, loot table, block or dimension it was about, by full name, and the dimension left.
+    pub about: str = ""
+    pub from: str = ""
+    pub item: Held = Held {}
+    /// Every item there was: the inventory, what was crafted from, or what was fished up.
+    pub items: Vec<ItemStack> = []
+    /// The entities in it, by the word conditions have for each.
+    pub who: Vec<(str, Vec<Seen>)> = []
+    /// Where it was, the blocks round there by how far off they are, and where it began.
+    pub spot: Option<Spot> = .None
+    pub around: Vec<((i32, i32, i32), Spot)> = []
+    pub began: Option<Spot> = .None
+    pub blow: Strike = Strike {}
+    /// What is counted, by the word conditions have for it.
+    pub counts: Vec<(str, f64)> = []
+}
+
+// ---- bounds -----------------------------------------------------------------------
+
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds$Doubles.matches
+priv fn within(want: std.json.Cursor, v: f64) -> bool fails { std.json.Bad } {
+    if want.kind()? is .Number { return want.as_f64()? == v }
+    if want.opt_field("min")? is .Some(low) && low.as_f64()? > v { return false }
+    if want.opt_field("max")? is .Some(high) && high.as_f64()? < v { return false }
+    true
+}
+
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds$Doubles.matchesSqr
+priv fn within_squared(want: std.json.Cursor, v: f64) -> bool fails { std.json.Bad } {
+    if want.kind()? is .Number { return want.as_f64()? * want.as_f64()? == v }
+    if want.opt_field("min")? is .Some(low) && low.as_f64()? * low.as_f64()? > v { return false }
+    if want.opt_field("max")? is .Some(high) && high.as_f64()? * high.as_f64()? < v { return false }
+    true
+}
+
+/// @derived net/minecraft/advancements/critereon/DistancePredicate.matches
+priv fn distance_fits(want: std.json.Cursor, a: Spot, b: Spot, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let dx: f32 = (a.x - b.x).to_f32()
+    let dy: f32 = (a.y - b.y).to_f32()
+    let dz: f32 = (a.z - b.z).to_f32()
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let ok: bool = match part.key_str()? {
+            "x" => within(part.value, std.f64.abs(dx.to_f64()))?,
+            "y" => within(part.value, std.f64.abs(dy.to_f64()))?,
+            "z" => within(part.value, std.f64.abs(dz.to_f64()))?,
+            "horizontal" => within_squared(part.value, (dx * dx + dz * dz).to_f64())?,
+            "absolute" => within_squared(part.value, (dx * dx + dy * dy + dz * dz).to_f64())?,
+            other => not_built(mut ctx, "distance $other"),
+        }
+        if !ok { return false }
+    }
+}
+
+/// A condition of a data pack's that this server cannot judge is never met, and is told in the log.
+///
+/// @derived none
+priv fn not_built(mut ctx: LootContext, what: str) -> bool {
+    ctx.unbuilt.push("advancement condition $what")
+    false
+}
+
+// ---- items ------------------------------------------------------------------------
+
+/// Whether two tags say the same, whatever sizes their numbers have and whatever order their names.
+///
+/// @derived net/minecraft/core/component/DataComponentPredicate.test
+priv fn says_same(a: anvil.NbtTag, b: anvil.NbtTag) -> bool {
+    match (a, b) {
+        (.Compound { compound: x }, .Compound { compound: y }) => {
+            if x.len() != y.len() { return false }
+            for e in x.entries.view_of() {
+                let .Some(at) = y.find_index(e.name) else { return false }
+                if !says_same(e.tag, y.entries[at].tag) { return false }
+            }
+            true
+        },
+        (.List { list: x }, .List { list: y }) => {
+            if x.len() != y.len() { return false }
+            for i in 0u64..x.len() { if !says_same(x.items[i], y.items[i]) { return false } }
+            true
+        },
+        (.String { v: x }, .String { v: y }) => {
+            if x == y { return true }
+            // Text is saved as JSON inside a string, whose names have no order.
+            let one: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(std.bytes.of_str(x).view_of()), 0u64)
+            let other: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(std.bytes.of_str(y).view_of()), 0u64)
+            if one is .Some(.Compound { compound: p }) && other is .Some(.Compound { compound: q }) {
+                return says_same(anvil.NbtTag.Compound { compound: p.clone() }, anvil.NbtTag.Compound { compound: q.clone() })
+            }
+            false
+        },
+        _ => tag_number(a) is .Some(x) && tag_number(b) == .Some(x),
+    }
+}
+
+/// @derived net/minecraft/nbt/NumericTag.getAsDouble
+priv fn tag_number(t: anvil.NbtTag) -> Option<f64> {
+    match t {
+        .Byte { v } => .Some(v.to_f64()),
+        .Short { v } => .Some(v.to_f64()),
+        .Int { v } => .Some(v.to_f64()),
+        .Long { v } => .Some(v.to_f64()),
+        .Float { v } => .Some(v.to_f64()),
+        .Double { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+/// What a component is when an item has none of its own saved.
+///
+/// @derived net/minecraft/core/component/DataComponents.COMMON_ITEM_COMPONENTS
+priv fn unsaved_component(item: ItemStack, key: str) -> Option<str> {
+    match key {
+        "damage" | "repair_cost" => .Some("0"),
+        "lore" => .Some("[]"),
+        "enchantments" => .Some("{\"levels\":{}}"),
+        "max_stack_size" => .Some("${item_max_stack(item.item_id)}"),
+        "attribute_modifiers" => if max_damage(item.item_id) == 0 { .Some("{\"modifiers\":[]}") } else { .None },
+        "rarity" => if max_damage(item.item_id) == 0 { .Some("\"common\"") } else { .None },
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/core/component/DataComponentPredicate.test
+priv fn components_fit(want: std.json.Cursor, held: Held, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let have = compound_at(held.saved, "components")
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let key: str = part.key_str()?
+        let read: Option<anvil.NbtTag> = try json_to_nbt(part.value, 0u64)
+        let .Some(asked) = read else { return not_built(mut ctx, "component $key") }
+        if have.find_index(key) is .Some(at) {
+            if !says_same(asked, have.entries[at].tag) { return false }
+            continue
+        }
+        let .Some(plain) = unsaved_component(held.item, plain_name(key)) else { return false }
+        let bare: Option<anvil.NbtTag> = try json_to_nbt(std.json.Cursor.new(std.bytes.of_str(plain).view_of()), 0u64)
+        let .Some(usual) = bare else { return false }
+        if !says_same(asked, usual) { return false }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/ItemPredicate.test
+priv fn held_fits(data: LootData, want: std.json.Cursor, held: Held, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    if !item_fits(data, want, held.item, mut ctx)? { return false }
+    match want.opt_field("components")? {
+        .Some(asked) => components_fit(asked, held, mut ctx)?,
+        .None => true,
+    }
+}
+
+// ---- places -----------------------------------------------------------------------
+
+/// @derived net/minecraft/advancements/critereon/LocationPredicate.matches
+priv fn spot_fits(data: LootData, want: std.json.Cursor, spot: Spot, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let ok: bool = match part.key_str()? {
+            "position" => {
+                if v.opt_field("x")? is .Some(b) && !within(b, spot.x)? { return false }
+                if v.opt_field("y")? is .Some(b) && !within(b, spot.y)? { return false }
+                if v.opt_field("z")? is .Some(b) && !within(b, spot.z)? { return false }
+                true
+            },
+            "dimension" => plain_name(v.as_str()?) == plain_name(spot.dim),
+            "biome" | "biomes" => is_named(data, "worldgen/biome", v, spot.biome)?,
+            "structure" | "structures" => {
+                let any: bool = for s in spot.structures.view_of() { if is_named(data, "worldgen/structure", v, s)? { break true } } else { false }
+                any
+            },
+            "smokey" => v.as_bool()? == spot.smokey,
+            "block" => {
+                if either(v, "blocks", "block")? is .Some(names) && !is_named(data, "block", names, mc_world.state_name(spot.block))? { return false }
+                match v.opt_field("state")? {
+                    .Some(props) => state_fits(spot.block, props)?,
+                    .None => true,
+                }
+            },
+            other => not_built(mut ctx, "location $other"),
+        }
+        if !ok { return false }
+    }
+}
+
+/// A `location_check`: the place asked about is the one it happened at, or so far off from it.
+///
+/// @derived net/minecraft/world/level/storage/loot/predicates/LocationCheck.test
+priv fn spot_checked(data: LootData, c: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let off: (i32, i32, i32) = (c.i64_or("offsetX", 0i64)?.to_i32(), c.i64_or("offsetY", 0i64)?.to_i32(), c.i64_or("offsetZ", 0i64)?.to_i32())
+    let there: Spot = for (d, s) in ctx.around.view_of() { if d == off { break s.clone() } } else { return not_built(mut ctx, "location_check that far off") }
+    match c.opt_field("predicate")? {
+        .Some(want) => spot_fits(data, want, there, mut ctx)?,
+        .None => true,
+    }
+}
+
+// ---- entities ---------------------------------------------------------------------
+
+/// The names of the variants that are saved by number.
+///
+/// @derived net/minecraft/advancements/critereon/EntitySubPredicates
+priv fn numbered_variant(kind: str, n: i64) -> str {
+    let names: str = match kind {
+        "axolotl" => "lucy wild gold cyan blue",
+        "parrot" => "red_blue blue green yellow_blue gray",
+        "llama" | "trader_llama" => "creamy white brown gray",
+        "horse" => "white creamy chestnut brown black gray dark_brown",
+        "rabbit" => if n == 99i64 { return "evil" } else { "brown white black white_splotched gold salt" },
+        _ => return "",
+    }
+    let list = names.split(" ")
+    let at: u64 = (if kind == "horse" { n & 255i64 } else { n }).to_u64()
+    if at < list.len() { list[at].clone() } else { "" }
+}
+
+/// Which variant of its kind an entity is.
+///
+/// @derived net/minecraft/advancements/critereon/EntitySubPredicates
+pub fn variant_of(seen: Seen) -> str {
+    let kind: str = plain_name(seen.kind)
+    for key in ["variant", "Variant", "Type", "RabbitType"] {
+        let .Some(at) = seen.tags.find_index(key) else { continue }
+        if seen.tags.entries[at].tag is .String { v } { return plain_name(v) }
+        if pd_int(seen.tags, key) is .Some(n) { return numbered_variant(kind, n) }
+    }
+    if kind == "villager" || kind == "zombie_villager" { return plain_name(pd_str(compound_at(seen.tags, "VillagerData"), "type")) }
+    match kind {
+        "wolf" => "pale",
+        "cat" => "black",
+        "frog" => "temperate",
+        "fox" => "red",
+        "mooshroom" => "red",
+        "painting" => "kebab",
+        _ => numbered_variant(kind, 0i64),
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/EntitySubPredicate.matches
+priv fn nature_fits(data: LootData, want: std.json.Cursor, seen: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let of: str = plain_name(want.field("type")?.as_str()?)
+    let kind: str = plain_name(seen.kind)
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let ok: bool = match part.key_str()? {
+            "type" => match of {
+                "lightning" => kind == "lightning_bolt",
+                "fishing_hook" => kind == "fishing_bobber",
+                "slime" => kind == "slime" || kind == "magma_cube",
+                "raider" => is_named(data, "entity_type", std.json.Cursor.new(std.bytes.of_str("\"#minecraft:raiders\"").view_of()), seen.kind)?,
+                _ => kind == of,
+            },
+            "variant" => {
+                let mine: str = variant_of(seen)
+                if v.kind()? is .Array {
+                    let list = v
+                    let any: bool = loop {
+                        let .Some(one) = list.next_elem()? else { break false }
+                        if plain_name(one.as_str()?) == mine { break true }
+                    }
+                    any
+                } else { plain_name(v.as_str()?) == mine }
+            },
+            "looking_at" => {
+                let any: bool = for s in seen.looks_at.view_of() { if seen_fits(data, v, s, mut ctx)? { break true } } else { false }
+                any
+            },
+            "blocks_set_on_fire" => within(v, seen.set_on_fire.to_f64())?,
+            "entity_struck" => {
+                let any: bool = for s in seen.struck.view_of() { if seen_fits(data, v, s, mut ctx)? { break true } } else { false }
+                any
+            },
+            "size" => within(v, ((pd_int(seen.tags, "Size") ?? 0i64) + 1i64).to_f64())?,
+            "is_captain" => v.as_bool()? == tag_is_on(seen.tags, "PatrolLeader"),
+            other => not_built(mut ctx, "$of $other"),
+        }
+        if !ok { return false }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/MobEffectsPredicate.matches
+priv fn effects_fit(want: std.json.Cursor, effects: [ActiveEffect], mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let asked = want
+    loop {
+        let .Some(one) = asked.next_field()? else { return true }
+        let name: str = plain_name(one.key_str()?)
+        let at: ActiveEffect = for e in effects { if effect_name(e.id) == name { break e } } else { return false }
+        let parts = one.value
+        loop {
+            let .Some(part) = parts.next_field()? else { break }
+            let ok: bool = match part.key_str()? {
+                "amplifier" => within(part.value, at.amplifier.to_f64())?,
+                "duration" => within(part.value, at.ticks.to_f64())?,
+                "ambient" => part.value.as_bool()? == at.ambient,
+                "visible" => part.value.as_bool()? == at.visible,
+                other => not_built(mut ctx, "effect $other"),
+            }
+            if !ok { return false }
+        }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/EntityFlagsPredicate.matches
+priv fn flags_fit(want: std.json.Cursor, seen: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let have: bool = match part.key_str()? {
+            "is_on_ground" => seen.on_ground,
+            "is_on_fire" => seen.on_fire,
+            "is_sneaking" => seen.crouching,
+            "is_sprinting" => seen.sprinting,
+            "is_swimming" => seen.swimming,
+            "is_flying" => seen.flying,
+            // Only what lives can be young, and what cannot is not asked.
+            "is_baby" => if seen.worn.is_empty() { continue } else { seen.baby },
+            other => return not_built(mut ctx, "flag $other"),
+        }
+        if part.value.as_bool()? != have { return false }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
+pub fn seen_fits(data: LootData, want: std.json.Cursor, seen: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let ok: bool = match part.key_str()? {
+            "type" => is_named(data, "entity_type", v, seen.kind)?,
+            "distance" => distance_fits(v, ctx.seen_from, seen.spot, mut ctx)?,
+            "location" => spot_fits(data, v, seen.spot, mut ctx)?,
+            "stepping_on" => spot_fits(data, v, seen.ground, mut ctx)?,
+            "effects" => effects_fit(v, seen.effects.view_of(), mut ctx)?,
+            "flags" => flags_fit(v, seen, mut ctx)?,
+            "equipment" => {
+                if seen.worn.is_empty() { return false }
+                let places = WORN_PLACES.split(" ")
+                for i in 0u64..places.len() {
+                    if v.opt_field(places[i])? is .Some(asked) && !held_fits(data, asked, seen.worn[i], mut ctx)? { return false }
+                }
+                true
+            },
+            "type_specific" => nature_fits(data, v, seen, mut ctx)?,
+            "vehicle" => !seen.vehicle.is_empty() && seen_fits(data, v, seen.vehicle[0u64], mut ctx)?,
+            "passenger" => {
+                let any: bool = for s in seen.riders.view_of() { if seen_fits(data, v, s, mut ctx)? { break true } } else { false }
+                any
+            },
+            other => not_built(mut ctx, "entity $other"),
+        }
+        if !ok { return false }
+    }
+}
+
+/// Whether an entity is one `want` asks for: a list of loot conditions, or before those one predicate.
+///
+/// @derived net/minecraft/advancements/critereon/ContextAwarePredicate.matches
+priv fn one_fits(data: LootData, want: std.json.Cursor, seen: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    if want.kind()? is .Object { return seen_fits(data, want, seen, mut ctx)? }
+    ctx.this = [seen.clone()]
+    each_holds(data, want, mut ctx)?
+}
+
+/// @derived net/minecraft/advancements/critereon/ContextAwarePredicate.matches
+priv fn any_fits(data: LootData, want: std.json.Cursor, all: [Seen], mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    for s in all { if one_fits(data, want, s, mut ctx)? { return true } }
+    false
+}
+
+// ---- blows ------------------------------------------------------------------------
+
+/// @derived net/minecraft/advancements/critereon/DamageSourcePredicate.matches
+priv fn source_fits(data: LootData, want: std.json.Cursor, blow: Strike, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let ok: bool = match part.key_str()? {
+            "tags" => {
+                let tags = v
+                loop {
+                    let .Some(tag) = tags.next_elem()? else { break }
+                    let name: str = plain_name(tag.field("id")?.as_str()?)
+                    let .Some(kinds) = harm_tag(name) else { return not_built(mut ctx, "damage tag $name") }
+                    if mc_world.harm_is(blow.source, kinds) != tag.field("expected")?.as_bool()? { return false }
+                }
+                true
+            },
+            "direct_entity" => !blow.direct.is_empty() && seen_fits(data, v, blow.direct[0u64], mut ctx)?,
+            "source_entity" => !blow.by.is_empty() && seen_fits(data, v, blow.by[0u64], mut ctx)?,
+            other => not_built(mut ctx, "damage source $other"),
+        }
+        if !ok { return false }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/DamagePredicate.matches
+priv fn blow_fits(data: LootData, want: std.json.Cursor, blow: Strike, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let ok: bool = match part.key_str()? {
+            "dealt" => within(v, blow.dealt.to_f64())?,
+            "taken" => within(v, blow.taken.to_f64())?,
+            "blocked" => v.as_bool()? == blow.blocked,
+            "source_entity" => !blow.by.is_empty() && seen_fits(data, v, blow.by[0u64], mut ctx)?,
+            "type" => source_fits(data, v, blow, mut ctx)?,
+            other => not_built(mut ctx, "damage $other"),
+        }
+        if !ok { return false }
+    }
+}
+
+// ---- one criterion ------------------------------------------------------------------
+
+/// Each of `want` must be met by an item of its own.
+///
+/// @derived net/minecraft/advancements/critereon/RecipeCraftedTrigger$TriggerInstance.matches
+priv fn each_own_item(data: LootData, want: std.json.Cursor, items: [ItemStack], mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let left: Vec<ItemStack> = items.to_vec()
+    let asked = want
+    loop {
+        let .Some(one) = asked.next_elem()? else { return true }
+        let at: u64 = for i in 0u64..left.len() { if item_fits(data, one, left[i], mut ctx)? { break i } } else { return false }
+        let _ = try left.remove(at)
+    }
+}
+
+/// @derived com/google/gson/JsonArray.size
+priv fn how_many(list: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let each = list
+    let n: u64 = 0u64
+    loop {
+        let .Some(_) = each.next_elem()? else { return n }
+        n += 1u64
+    }
+}
+
+/// One thing asked for must be what changed; more must each be somewhere in the inventory.
+///
+/// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger$TriggerInstance.matches
+priv fn inventory_fits(data: LootData, want: std.json.Cursor, feat: Feat, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let count: u64 = how_many(want)?
+    let asked = want
+    loop {
+        let .Some(one) = asked.next_elem()? else { return true }
+        if count == 1u64 { return held_fits(data, one, feat.item, mut ctx)? }
+        let any: bool = for i in 0u64..feat.items.len() { if item_fits(data, one, feat.items[i], mut ctx)? { break true } } else { false }
+        if !any { return false }
+    }
+}
+
+/// How many places of an inventory are full, taken and empty.
+///
+/// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger$TriggerInstance$Slots.matches
+priv fn places_fit(want: std.json.Cursor, items: [ItemStack]) -> bool fails { std.json.Bad } {
+    let (full, taken): (i32, i32) = (0, 0)
+    for i in 0u64..items.len() {
+        if items[i].is_empty() { continue }
+        taken += 1
+        if items[i].count >= items[i].limit() { full += 1 }
+    }
+    if want.opt_field("full")? is .Some(b) && !within(b, full.to_f64())? { return false }
+    if want.opt_field("empty")? is .Some(b) && !within(b, (items.len().to_i32() - taken).to_f64())? { return false }
+    if want.opt_field("occupied")? is .Some(b) && !within(b, taken.to_f64())? { return false }
+    true
+}
+
+/// Two parents, whichever way round.
+///
+/// @derived net/minecraft/advancements/critereon/BredAnimalsTrigger$TriggerInstance.matches
+priv fn parents_fit(data: LootData, want: std.json.Cursor, feat: Feat, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let one = named_of(feat, "parent")
+    let other = named_of(feat, "partner")
+    for turned in [false, true] {
+        let a: Vec<Seen> = if turned { other.clone() } else { one.clone() }
+        let b: Vec<Seen> = if turned { one.clone() } else { other.clone() }
+        let first: bool = match want.opt_field("parent")? {
+            .Some(p) => any_fits(data, p, a.view_of(), mut ctx)?,
+            .None => true,
+        }
+        let second: bool = match want.opt_field("partner")? {
+            .Some(p) => any_fits(data, p, b.view_of(), mut ctx)?,
+            .None => true,
+        }
+        if first && second { return true }
+    }
+    false
+}
+
+/// The entities a feat has under a word.
+///
+/// @derived net/minecraft/advancements/critereon/EntityPredicate.createContext
+priv fn named_of(feat: Feat, word: str) -> Vec<Seen> {
+    for i in 0u64..feat.who.len() { if feat.who[i].0 == word { return feat.who[i].1.clone() } }
+    []
+}
+
+/// Whether what a player did is what a criterion asks for. `want` is its `conditions` as the data file has them.
+///
+/// @derived net/minecraft/advancements/critereon/SimpleCriterionTrigger.trigger
+pub fn feat_fits(data: LootData, want: std.json.Cursor, feat: Feat, player: Seen, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    ctx.seen_from = player.spot.clone()
+    ctx.around.clear()
+    if feat.spot is .Some(spot) {
+        ctx.block = spot.block
+        ctx.around.push(((0, 0, 0), spot.clone()))
+        for i in 0u64..feat.around.len() { ctx.around.push((feat.around[i].0, feat.around[i].1.clone())) }
+    }
+    ctx.tool = feat.item.item
+    if feat.trigger == "bred_animals" && !parents_fit(data, want, feat, mut ctx)? { return false }
+    let parts = want
+    loop {
+        let .Some(part) = parts.next_field()? else { return true }
+        let v = part.value
+        let word: str = part.key_str()?
+        let ok: bool = match word {
+            "player" => one_fits(data, v, player, mut ctx)?,
+            "location" => if feat.spot.is_some() { one_fits(data, v, player, mut ctx)? } else { spot_fits(data, v, player.spot, mut ctx)? },
+            "parent" | "partner" => true,
+            "victims" => {
+                let left: Vec<Seen> = named_of(feat, word)
+                let asked = v
+                loop {
+                    let .Some(one) = asked.next_elem()? else { break }
+                    let at: u64 = for i in 0u64..left.len() { if one_fits(data, one, left[i], mut ctx)? { break i } } else { return false }
+                    // Two shot with one bolt are two; lightning may answer twice with one.
+                    if feat.trigger == "killed_by_crossbow" { let _ = try left.remove(at) }
+                }
+                true
+            },
+            "entity" | "child" | "villager" | "zombie" | "projectile" | "lightning" | "bystander" | "source" | "cause" => any_fits(data, v, named_of(feat, word).view_of(), mut ctx)?,
+            "item" => if feat.trigger == "fishing_rod_hooked" {
+                let any: bool = for i in 0u64..feat.items.len() { if item_fits(data, v, feat.items[i], mut ctx)? { break true } } else { false }
+                any
+            } else { held_fits(data, v, feat.item, mut ctx)? },
+            "rod" => held_fits(data, v, feat.item, mut ctx)?,
+            "items" => inventory_fits(data, v, feat, mut ctx)?,
+            "slots" => places_fit(v, feat.items.view_of())?,
+            "ingredients" => each_own_item(data, v, feat.items.view_of(), mut ctx)?,
+            "recipe" | "recipe_id" | "loot_table" | "potion" | "to" | "block" => plain_name(v.as_str()?) == plain_name(feat.about),
+            "state" => feat.spot is .Some(spot) && state_fits(spot.block, v)?,
+            "from" => plain_name(v.as_str()?) == plain_name(feat.from),
+            "damage" => blow_fits(data, v, feat.blow, mut ctx)?,
+            "killing_blow" => source_fits(data, v, feat.blow, mut ctx)?,
+            "start_position" => feat.began is .Some(spot) && spot_fits(data, v, spot, mut ctx)?,
+            "effects" => effects_fit(v, player.effects.view_of(), mut ctx)?,
+            "distance" => if feat.began is .Some(spot) { distance_fits(v, spot, player.spot, mut ctx)? } else { counted(v, feat, word)? },
+            "level" | "levels" | "signal_strength" | "num_bees_inside" | "unique_entity_types" | "durability" | "delta" | "duration" => counted(v, feat, word)?,
+            other => not_built(mut ctx, "$other of ${feat.trigger}"),
+        }
+        if !ok { return false }
+    }
+}
+
+/// @derived net/minecraft/advancements/critereon/MinMaxBounds$Ints.matches
+priv fn counted(want: std.json.Cursor, feat: Feat, word: str) -> bool fails { std.json.Bad } {
+    for (name, n) in feat.counts.view_of() { if name == word { return within(want, n)? } }
+    false
+}

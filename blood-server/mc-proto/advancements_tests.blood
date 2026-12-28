@@ -1,0 +1,102 @@
+namespace mc_proto
+
+/// The numbers of the packets a player has been sent, and what each carried.
+priv fn packets_sent(mut conn: ConnState) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    let at: u64 = 0u64
+    loop {
+        let .Ok(next) = (try try_decode_frame(conn.tx.view_of()[at..conn.tx.len()], -1)) else { break }
+        let .Some(frame) = next else { break }
+        out.push((frame.packet_id, frame.payload.clone()))
+        at += frame.consumed
+    }
+    conn.tx.clear()
+    out
+}
+
+priv fn data_file(mut host: WorldHost, name: str, json: str) { host.loot.files.insert("minecraft:$name", std.bytes.of_str(json)) }
+
+/// A world with a small tree: a root, one under it, a hidden one, and a recipe's unlock.
+priv fn small_tree(mut host: WorldHost) {
+    host.books.recipes = RecipeBook.stock()
+    data_file(mut host, "tags/item/logs", r#"{"values":["minecraft:oak_log",{"id":"minecraft:birch_log","required":true}]}"#)
+    data_file(mut host, "advancement/story/root", r##"{"criteria":{"log":{"trigger":"minecraft:inventory_changed","conditions":{"items":[{"items":"#minecraft:logs"}]}}},"display":{"icon":{"id":"minecraft:grass_block"},"title":{"translate":"a.root"},"description":{"translate":"a.root.d"},"background":"minecraft:b.png","show_toast":false,"announce_to_chat":false}}"##)
+    data_file(mut host, "advancement/story/hunt", r#"{"parent":"minecraft:story/root","criteria":{"far":{"trigger":"minecraft:player_killed_entity","conditions":{"entity":[{"condition":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:skeleton","distance":{"horizontal":{"min":50.0}}}}],"killing_blow":{"tags":[{"expected":true,"id":"minecraft:is_projectile"}]}}}},"rewards":{"experience":50},"display":{"icon":{"id":"minecraft:arrow"},"title":{"translate":"a.hunt"},"description":"plain","frame":"challenge"}}"#)
+    data_file(mut host, "advancement/story/secret", r#"{"parent":"minecraft:story/root","criteria":{"never":{"trigger":"minecraft:impossible"}},"display":{"icon":{"id":"minecraft:stone"},"title":"s","description":"s","hidden":true}}"#)
+    data_file(mut host, "advancement/recipes/root", r#"{"criteria":{"impossible":{"trigger":"minecraft:impossible"}}}"#)
+    data_file(mut host, "advancement/recipes/oak_planks", r##"{"parent":"minecraft:recipes/root","criteria":{"has_logs":{"trigger":"minecraft:inventory_changed","conditions":{"items":[{"items":"#minecraft:logs"}]}},"has_the_recipe":{"trigger":"minecraft:recipe_unlocked","conditions":{"recipe":"minecraft:oak_planks"}}},"requirements":[["has_the_recipe","has_logs"]],"rewards":{"recipes":["minecraft:oak_planks"]}}"##)
+}
+
+priv fn done_with(conn: ConnState, id: str) -> bool {
+    for i in 0u64..conn.progress.len() { if conn.progress[i].id == id { return conn.progress[i].done } }
+    false
+}
+
+test "a log in hand finishes what asks for one, unlocks its recipe, and the client is told what it may now see" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        small_tree(mut host)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0u64].active = true
+        slots[0u64].conn.phase = ConnPhase.Play
+        slots[0u64].conn.compression_threshold = -1
+        for i in 0u64..slots[0u64].conn.hotbar.len() { slots[0u64].conn.hotbar[i] = ItemStack.empty() }
+        step_advancements(mut slots, mut host)
+        assert(host.advancements.all.len() == 5u64)
+        assert(slots[0u64].conn.progress.is_empty())
+
+        slots[0u64].conn.hotbar[3u64] = ItemStack { item_id: item_id_1211("birch_log") ?? 0, count: 1 }
+        let _ = packets_sent(mut slots[0u64].conn)
+        step_advancements(mut slots, mut host)
+        assert(done_with(slots[0u64].conn, "minecraft:story/root") && done_with(slots[0u64].conn, "minecraft:recipes/oak_planks"))
+        assert(slots[0u64].conn.unlocked.known.contains("minecraft:oak_planks") && slots[0u64].conn.unlocked.fresh.contains("minecraft:oak_planks"))
+
+        let book: Option<Vec<u8>> = .None
+        let tree: Option<Vec<u8>> = .None
+        for (id, payload) in packets_sent(mut slots[0u64].conn).view_of() {
+            if id == S2C_RECIPE_BOOK { book = .Some(payload.clone()) }
+            if id == S2C_UPDATE_ADVANCEMENTS { tree = .Some(payload.clone()) }
+        }
+        let added: Vec<u8> = book ?? []
+        assert(added[0u64] == 1u8 && added[9u64] == 1u8)
+        let seen: Vec<u8> = tree ?? []
+        // The root, the one after it, the recipe's and the root it hangs from; the hidden one is not.
+        assert(seen[1u64] == 4u8)
+        let text: str = lossy(seen.view_of())
+        assert(text.contains("minecraft:story/hunt") && text.contains("minecraft:recipes/root") && !text.contains("story/secret"))
+
+        step_advancements(mut slots, mut host)
+        for (id, _) in packets_sent(mut slots[0u64].conn).view_of() { assert(id != S2C_UPDATE_ADVANCEMENTS && id != S2C_RECIPE_BOOK) }
+
+        // The book is kept with the player.
+        let saved = anvil.NbtCompound.new()
+        saved.push("recipeBook", unlocked_recipes_tag(slots[0u64].conn.unlocked))
+        let again = read_unlocked_recipes(saved, host.books.recipes)
+        assert(again.known.contains("minecraft:oak_planks") && again.fresh.contains("minecraft:oak_planks"))
+        host.release()
+    }
+}
+
+/// The letters among some bytes.
+priv fn lossy(bytes: [u8]) -> str {
+    let plain: Vec<u8> = []
+    for b in bytes { plain.push(if b >= 32u8 && b < 127u8 { b } else { 32u8 }) }
+    std.text.from_utf8(plain) catch { std.Malformed { .. } => "" }
+}
+
+test "a kill counts by what was killed, from how far, and with what" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        small_tree(mut host)
+        assert(host.know_advancements())
+        let ai: u64 = host.advancements.places.lookup("minecraft:story/hunt") ?? 0u64
+        let me = Seen { kind: "minecraft:player" }
+        let cases: [(str, f64, i32, bool); 4] = [("skeleton", 60.0, DAMAGE_TYPE_ARROW, true), ("skeleton", 40.0, DAMAGE_TYPE_ARROW, false), ("zombie", 60.0, DAMAGE_TYPE_ARROW, false), ("skeleton", 60.0, DAMAGE_TYPE_DROWN, false)]
+        for (kind, far, source, met) in cases {
+            let feat = Feat { trigger: "player_killed_entity", who: [("entity", [Seen { kind: "minecraft:$kind", spot: Spot { x: far } }])], blow: Strike { source } }
+            assert(criterion_met(host.advancements, mut host.loot, ai, 0u64, feat, me, mut host.dice) == met)
+        }
+        assert(host.loot.unbuilt.is_empty())
+        host.release()
+    }
+}

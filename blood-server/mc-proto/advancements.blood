@@ -1,31 +1,60 @@
 /// Advancements: what a player has done, told to everybody and kept in `advancements/<uuid>.json`.
-/// Anything a player does is noted with `did`, and judged once a tick.
+/// Every one the game's own data files hold is known, recipe unlocks among them. Anything a player does is noted with
+/// `did`, and judged once a tick by what `advancement_conditions.blood` makes of the file's conditions.
 ///
 /// @derived net/minecraft/server/PlayerAdvancements
 namespace mc_proto
 
-/// One thing an advancement asks for.
+/// One thing an advancement asks for. What it asks stays in the file, but for the commonest kind.
 ///
 /// @derived net/minecraft/advancements/Criterion
 pub struct Criterion {
     pub name: str
     pub trigger: str
-    /// What it must be about, any of these; empty is anything.
-    pub about: Vec<str>
-    /// For `inventory_changed`: sets of items, one of each of which must be held.
-    pub held: Vec<Vec<i32>>
+    /// Whether it asks anything beyond that the trigger went off.
+    pub asks: bool
+    /// The items of a criterion that only asks for one of these to come to hand.
+    pub any_of: Vec<i32>
+}
+
+/// How an advancement is drawn, and where in its tree.
+///
+/// @derived net/minecraft/advancements/DisplayInfo
+pub struct AdvancementLook {
+    pub title: anvil.NbtTag
+    pub description: anvil.NbtTag
+    pub icon: ItemStack
+    pub frame: str
+    pub background: str
+    pub toast: bool
+    pub announced: bool
+    pub hidden: bool
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
 }
 
 /// @derived net/minecraft/advancements/Advancement
 pub struct Advancement {
     pub id: str
-    pub title: str
-    pub frame: str
-    pub announced: bool
+    /// Its parent and its children by their places in `AdvancementBook.all`.
+    pub parent: Option<u64>
+    pub children: Vec<u64>
+    pub look: Option<AdvancementLook>
     pub experience: i32
+    pub recipes: Vec<str>
     /// Done when one criterion of each group is.
     pub needs: Vec<Vec<str>>
     pub criteria: Vec<Criterion>
+    /// Whether the game counts it in what it reports home, which a client is told.
+    pub counted: bool
+}
+
+/// @derived net/minecraft/server/ServerAdvancementManager
+pub struct AdvancementBook {
+    pub all: Vec<Advancement> = []
+    pub places: Map<str, u64> = Map.new()
+    /// Every criterion a trigger may meet: the advancement, and which of its criteria.
+    pub by_trigger: Map<str, Vec<(u64, u64)>> = Map.new()
 }
 
 /// How far one player is with one advancement, ones this server does not know included.
@@ -38,152 +67,316 @@ pub struct Progress {
     pub met: Vec<(str, str)>
 }
 
-/// Something a player just did, by stock's trigger name, and what it was about.
+/// What a client has been told of its player's advancements.
 ///
-/// @derived net/minecraft/advancements/CriteriaTriggers
-pub struct Feat {
-    pub trigger: str
-    pub about: str
+/// @derived net/minecraft/server/PlayerAdvancements.flushDirty
+pub struct AdvancementsTold {
+    pub begun: bool = false
+    /// By advancement: whether the client has it, and whether how far it is has changed since.
+    pub seen: Vec<bool> = []
+    pub changed: Vec<bool> = []
+    pub any: bool = false
+    /// Something was finished, so more may be seen.
+    pub finished: bool = false
+    pub tab: str = ""
 }
 
 /// @derived net/minecraft/advancements/critereon/SimpleCriterionTrigger.trigger
-fn did(mut conn: ConnState, trigger: str, about: str) {
-    conn.feats.push(Feat { trigger: trigger.clone(), about: about.clone() })
-}
+fn did(mut conn: ConnState, move feat: Feat) { conn.feats.push(move feat) }
 
-/// @derived net/minecraft/server/ServerAdvancementManager.apply
-pub fn known_advancements() -> Vec<Advancement> {
-    let out: Vec<Advancement> = []
-    for line in ADVANCEMENTS_1211.split("\n") {
-        if line.starts_with(" ") {
-            let row: str = line[1u64..line.len()].clone()
-            let part = row.split("|")
-            let inventory: bool = part[1] == "inventory_changed"
-            let held: Vec<Vec<i32>> = []
-            let about: Vec<str> = []
-            if inventory {
-                for set in part[2].split("+") {
-                    let ids: Vec<i32> = []
-                    for id in set.split(".") { ids.push(whole_number(id)) }
-                    held.push(move ids)
-                }
-            } else if part[1] == "consume_item" || part[1] == "shot_crossbow" || part[1] == "used_totem" {
-                if !part[2].is_empty() { for id in part[2].split(".") { about.push(item_name_1211(whole_number(id)).clone()) } }
-            } else if !part[2].is_empty() {
-                about = part[2].split(".")
-            }
-            let last: u64 = out.len() - 1u64
-            out[last].criteria.push(Criterion { name: part[0].clone(), trigger: part[1].clone(), about: move about, held: move held })
-            continue
-        }
-        let part = line.split("|")
-        let needs: Vec<Vec<str>> = []
-        for group in part[5].split(";") { needs.push(group.split(",")) }
-        out.push(Advancement {
-            id: "minecraft:${part[0]}",
-            title: part[1].clone(),
-            frame: part[2].clone(),
-            announced: part[3] == "1",
-            experience: whole_number(part[4]),
-            needs: move needs,
-            criteria: [],
-        })
+// ---- reading them -----------------------------------------------------------------
+
+/// The items a criterion takes when it asks for nothing but one of some items to come to hand.
+///
+/// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger$TriggerInstance.hasItems
+priv fn plain_items(data: LootData, want: std.json.Cursor) -> Vec<i32> fails { std.json.Bad } {
+    let out: Vec<i32> = []
+    let parts = want
+    let asked: u64 = 0u64
+    loop {
+        let .Some(part) = parts.next_field()? else { break }
+        asked += 1u64
+        if part.key_str()? != "items" { return [] }
     }
+    if asked != 1u64 { return [] }
+    let list = want.field("items")?
+    if how_many(list)? != 1u64 { return [] }
+    let .Some(only) = list.next_elem()? else { return [] }
+    if only.kind()? is .Str { return [] }
+    let fields = only
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        if field.key_str()? != "items" { return [] }
+    }
+    let names: Vec<str> = []
+    let ids = only.field("items")?
+    if ids.kind()? is .Str {
+        push_names(data, ids.as_str()?, mut names)?
+    } else {
+        loop {
+            let .Some(id) = ids.next_elem()? else { break }
+            push_names(data, id.as_str()?, mut names)?
+        }
+    }
+    for name in names.view_of() { if item_of_any(data, name, 0) is .Some(id) { out.push(id) } }
     out
 }
 
-/// @derived java/lang/Integer.parseInt
-priv fn whole_number(text: str) -> i32 {
-    let v: Option<i64> = try std.num.parse_i64(text)
-    (v ?? 0i64).to_i32()
+/// @derived net/minecraft/core/RegistryCodecs.homogeneousList
+priv fn push_names(data: LootData, id: str, mut names: Vec<str>) fails { std.json.Bad } {
+    if id.starts_with("#") { tag_names(data, "item", id[1u64..id.len()].clone(), mut names)? } else { names.push(id.clone()) }
 }
+
+/// @derived net/minecraft/advancements/DisplayInfo.CODEC
+priv fn read_look(c: std.json.Cursor, mut books: BookStore) -> AdvancementLook fails { std.json.Bad, WireError } {
+    let icon: ItemStack = if json_to_nbt(c.field("icon")?, 0u64)? is .Compound { compound: saved } {
+        // Before 1.20.5 the icon's item was called that.
+        let whole = saved.clone()
+        if !whole.contains("id") { whole.set("id", anvil.NbtTag.String { v: pd_str(saved, "item") }) }
+        read_slot(whole, mut books)
+    } else { ItemStack.empty() }
+    AdvancementLook {
+        title: json_to_nbt(c.field("title")?, 0u64)?,
+        description: json_to_nbt(c.field("description")?, 0u64)?,
+        icon,
+        frame: c.str_or("frame", "task")?,
+        background: c.str_or("background", "")?,
+        toast: c.bool_or("show_toast", true)?,
+        announced: c.bool_or("announce_to_chat", true)?,
+        hidden: c.bool_or("hidden", false)?,
+    }
+}
+
+/// @derived net/minecraft/advancements/Advancement.CODEC
+priv fn read_advancement(data: LootData, id: str, raw: [u8], mut books: BookStore) -> (Advancement, str) fails { std.json.Bad, WireError } {
+    let c = std.json.Cursor.new(raw)
+    let criteria: Vec<Criterion> = []
+    let list = c.field("criteria")?
+    loop {
+        let .Some(one) = list.next_field()? else { break }
+        let trigger: str = plain_name(one.value.field("trigger")?.as_str()?)
+        let want = one.value.opt_field("conditions")?
+        let any_of: Vec<i32> = if trigger == "inventory_changed" && want is .Some(w) { plain_items(data, w)? } else { [] }
+        criteria.push(Criterion { name: one.key_str()?, trigger, asks: want.is_some(), any_of: move any_of })
+    }
+    let needs: Vec<Vec<str>> = []
+    if c.opt_field("requirements")? is .Some(groups) {
+        let each = groups
+        loop {
+            let .Some(group) = each.next_elem()? else { break }
+            let names: Vec<str> = []
+            let words = group
+            loop {
+                let .Some(word) = words.next_elem()? else { break }
+                names.push(word.as_str()?)
+            }
+            needs.push(move names)
+        }
+    } else {
+        for i in 0u64..criteria.len() { needs.push([criteria[i].name.clone()]) }
+    }
+    let (experience, recipes): (i32, Vec<str>) = (0, [])
+    if c.opt_field("rewards")? is .Some(gives) {
+        experience = gives.i64_or("experience", 0i64)?.to_i32()
+        if gives.opt_field("recipes")? is .Some(names) {
+            let each = names
+            loop {
+                let .Some(name) = each.next_elem()? else { break }
+                recipes.push(name.as_str()?)
+            }
+        }
+    }
+    let look: Option<AdvancementLook> = match c.opt_field("display")? {
+        .Some(shown) => .Some(read_look(shown, mut books)?),
+        .None => .None,
+    }
+    let parent: str = c.str_or("parent", "")?
+    (Advancement { id: id.clone(), parent: .None, children: [], look: move look, experience, recipes: move recipes, needs: move needs, criteria: move criteria, counted: c.bool_or("sends_telemetry_event", false)? }, parent)
+}
+
+/// Every advancement among the game's data files, each under its parent. One whose parent is missing is left out, as
+/// the game does, and one that cannot be read is told in the log.
+///
+/// @derived net/minecraft/server/ServerAdvancementManager.apply
+/// @derived net/minecraft/advancements/AdvancementTree.addAll
+pub fn AdvancementBook.read(mut data: LootData, mut books: BookStore) -> AdvancementBook {
+    let book = AdvancementBook {}
+    let parents: Vec<str> = []
+    let keys: Vec<str> = []
+    for key in data.files.keys_view() { if key.contains(":advancement/") { keys.push(key.clone()) } }
+    keys.sort()
+    for key in keys.view_of() {
+        let .Some(raw) = data.files.get_view(key) else { continue }
+        let id: str = key.replace(":advancement/", ":")
+        let read: Option<(Advancement, str)> = try read_advancement(data, id, raw.view_of(), mut books)
+        let .Some((one, parent)) = read else {
+            data.unbuilt.push("advancement $id")
+            continue
+        }
+        book.places.insert(move id, book.all.len())
+        book.all.push(move one)
+        parents.push(move parent)
+    }
+    for i in 0u64..book.all.len() {
+        if parents[i].is_empty() { continue }
+        let full: str = if parents[i].contains(":") { parents[i].clone() } else { "minecraft:${parents[i]}" }
+        let .Some(at) = book.places.lookup(full) else { continue }
+        book.all[i].parent = .Some(at)
+        book.all[at].children.push(i)
+    }
+    for i in 0u64..book.all.len() {
+        if !parents[i].is_empty() && book.all[i].parent.is_none() { continue }
+        for c in 0u64..book.all[i].criteria.len() {
+            let trigger: str = book.all[i].criteria[c].trigger.clone()
+            let list = book.by_trigger.lookup(trigger) ?? []
+            list.push((i, c))
+            book.by_trigger.insert(move trigger, move list)
+        }
+    }
+    for i in 0u64..book.all.len() { if book.all[i].parent.is_none() && book.all[i].look.is_some() { book.lay_out(i) } }
+    book
+}
+
+// ---- judging ----------------------------------------------------------------------
 
 /// The data version of 1.12, whose advancements took the place of achievements.
 ///
 /// @derived net/minecraft/util/datafix/fixes/AdvancementsFix
 priv const ADVANCEMENTS_SINCE: i32 = 1139
 
-/// Judges what every player did or came to hold since the last tick.
+/// How often where a player is gets judged, in ticks.
 ///
-/// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger.trigger
+/// @derived net/minecraft/server/level/ServerPlayer.tick
+priv const PLACE_EVERY: i64 = 20
+
+/// The advancements of a world that has them, read when first asked for.
+///
+/// @derived net/minecraft/server/ReloadableServerResources.getAdvancements
+pub fn WorldHost.know_advancements(mut host: WorldHost) -> bool {
+    if host.begun_in < ADVANCEMENTS_SINCE { return false }
+    if host.advancements.all.is_empty() && !host.loot.files.is_empty() { host.advancements = AdvancementBook.read(mut host.loot, mut host.books) }
+    !host.advancements.all.is_empty()
+}
+
+/// Whether a feat meets one criterion of one advancement.
+///
+/// @derived net/minecraft/advancements/critereon/SimpleCriterionTrigger.trigger
+pub fn criterion_met(book: AdvancementBook, mut data: LootData, ai: u64, ci: u64, feat: Feat, player: Seen, mut dice: JavaRandom) -> bool {
+    let c = book.all[ai].criteria[ci]
+    if c.trigger != feat.trigger || c.trigger == "impossible" { return false }
+    if !c.asks { return true }
+    if !c.any_of.is_empty() { return !feat.item.item.is_empty() && vec_contains_i32(c.any_of.view_of(), feat.item.item.item_id) }
+    let ctx = LootContext { rng: dice }
+    let judged = try {
+        let .Some(raw) = data.files.get_view(book.all[ai].id.replace(":", ":advancement/")) else { return false }
+        let want = std.json.Cursor.new(raw.view_of()).field("criteria")?.field(c.name)?.field("conditions")?
+        feat_fits(data, want, feat, player, mut ctx)?
+    }
+    dice = ctx.rng
+    for what in ctx.unbuilt.view_of() { if data.told.insert(what.clone()) { data.unbuilt.push(what.clone()) } }
+    judged is .Ok(yes) && yes
+}
+
+/// Where a player's progress with an advancement is among their own, begun if it was not.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.getOrStartProgress
+priv fn progress_at(mut conn: ConnState, id: str) -> u64 {
+    if conn.progress_places.lookup(id) is .Some(at) { return at }
+    conn.progress.push(Progress { id: id.clone(), done: false, met: [] })
+    conn.progress_places.insert(id.clone(), conn.progress.len() - 1u64)
+    conn.progress.len() - 1u64
+}
+
+/// Judges what every player did or came to hold since the last tick, and tells their clients how far they are.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.doTick
 pub fn step_advancements(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
-    if host.begun_in < ADVANCEMENTS_SINCE { return }
+    if !host.know_advancements() { return }
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
-        let held: Vec<i32> = []
-        for i in 0u64..slots[si].conn.hotbar.len() {
-            if !slots[si].conn.hotbar[i].is_empty() { held.push(slots[si].conn.hotbar[i].item_id) }
-        }
-        for i in 0u64..ARMOR_SLOTS {
-            if !slots[si].conn.armor[i].is_empty() { held.push(slots[si].conn.armor[i].item_id) }
-        }
-        if !slots[si].conn.offhand.is_empty() { held.push(slots[si].conn.offhand.item_id) }
-        let away: bool = slots[si].conn.told.held_back && slots[si].conn.open_window_id != 0u8
-        let changed: bool = !away && held != slots[si].conn.seen_items
-        if !changed && slots[si].conn.feats.len() == 0u64 { continue }
-        let feats: Vec<Feat> = std.mem.take(mut slots[si].conn.feats)
-        if host.advancements.len() == 0u64 { host.advancements = known_advancements() }
+        note_carried(mut slots[si].conn, host.books)
+        did(mut slots[si].conn, Feat { trigger: "tick" })
+        if (host.world_age + si.to_i64()) % PLACE_EVERY == 0i64 { did(mut slots[si].conn, Feat { trigger: "location" }) }
+        let player: Option<Seen> = .None
         let earned: bool = false
-        for ai in 0u64..host.advancements.len() {
-            for ci in 0u64..host.advancements[ai].criteria.len() {
-                let hit: bool = if host.advancements[ai].criteria[ci].trigger == "inventory_changed" {
-                    changed && holds_all(held.view_of(), host.advancements[ai].criteria[ci].held.view_of())
-                } else {
-                    met_by(host.advancements[ai].criteria[ci], feats.view_of())
+        // What is finished can unlock recipes, which is a feat of its own.
+        while slots[si].conn.feats.len() > 0u64 {
+            for feat in std.mem.take(mut slots[si].conn.feats).view_of() {
+                let open: Vec<(u64, u64)> = []
+                let .Some(list) = host.advancements.by_trigger.get_view(feat.trigger) else { continue }
+                for (ai, ci) in list.view_of() {
+                    if slots[si].conn.progress_places.lookup(host.advancements.all[ai].id) is .Some(at) {
+                        let p = slots[si].conn.progress[at]
+                        if p.done || has_met(p, host.advancements.all[ai].criteria[ci].name) { continue }
+                    }
+                    open.push((ai, ci))
                 }
-                if hit && award(mut slots, si, host, ai, ci) { earned = true }
+                if open.is_empty() { continue }
+                if player.is_none() { player = .Some(see_player(slots[si].conn, mut host)) }
+                let .Some(me) = player else { continue }
+                for (ai, ci) in open.view_of() {
+                    if criterion_met(host.advancements, mut host.loot, ai, ci, feat, me, mut host.dice) && award(mut slots, si, mut host, ai, ci) { earned = true }
+                }
             }
         }
         // Every advancement gives experience, if only none, and what it comes to is told.
         if earned { slots[si].conn.xp_untold = true }
-        if !away { slots[si].conn.seen_items = move held }
+        tell_advancements(mut slots[si].conn, host)
     }
 }
 
-/// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger$TriggerInstance.matches
-priv fn holds_all(held: [i32], sets: [Vec<i32>]) -> bool {
-    for i in 0u64..sets.len() {
-        let any: bool = for id in sets[i].view_of() {
-            if vec_contains_i32(held, id) { break true }
-        } else { false }
-        if !any { return false }
+/// Notes each item that newly came to a player's hands.
+///
+/// @derived net/minecraft/advancements/critereon/InventoryChangeTrigger.trigger
+priv fn note_carried(mut conn: ConnState, books: BookStore) {
+    if conn.told.held_back && conn.open_window_id != 0u8 { return }
+    let all: Vec<ItemStack> = []
+    for i in 0u64..conn.hotbar.len() { all.push(conn.hotbar[i]) }
+    for i in 0u64..ARMOR_SLOTS { all.push(conn.armor[i]) }
+    all.push(conn.offhand)
+    let told = conn.seen_items.len() == all.len()
+    for i in 0u64..all.len() {
+        if told && conn.seen_items[i] == all[i] || !told && all[i].is_empty() { continue }
+        did(mut conn, Feat { trigger: "inventory_changed", item: held_item(all[i], books), items: all.clone() })
     }
-    sets.len() > 0u64
+    conn.seen_items = move all
 }
 
-/// @derived net/minecraft/advancements/critereon/SimpleCriterionTrigger$SimpleInstance
-priv fn met_by(c: Criterion, feats: [Feat]) -> bool {
-    for i in 0u64..feats.len() {
-        if feats[i].trigger == c.trigger && (c.about.is_empty() || c.about.contains(feats[i].about)) { return true }
-    }
-    false
-}
-
-/// Notes one criterion met; the last one needed finishes the advancement, gives its experience and
-/// tells everybody. True when it is finished.
+/// Notes one criterion met; the last one needed finishes the advancement, gives what it gives and tells everybody.
+/// True when it is finished.
 ///
 /// @derived net/minecraft/server/PlayerAdvancements.award
-priv fn award(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, ai: u64, ci: u64) -> bool {
-    let id: str = host.advancements[ai].id.clone()
-    let at: u64 = for i in 0u64..slots[si].conn.progress.len() {
-        if slots[si].conn.progress[i].id == id { break i }
-    } else { slots[si].conn.progress.len() }
-    if at == slots[si].conn.progress.len() { slots[si].conn.progress.push(Progress { id, done: false, met: [] }) }
-    let name: str = host.advancements[ai].criteria[ci].name.clone()
+/// @derived net/minecraft/advancements/AdvancementRewards.grant
+priv fn award(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, ai: u64, ci: u64) -> bool {
+    let at: u64 = progress_at(mut slots[si].conn, host.advancements.all[ai].id)
+    let name: str = host.advancements.all[ai].criteria[ci].name.clone()
     if slots[si].conn.progress[at].done || has_met(slots[si].conn.progress[at], name) { return false }
     slots[si].conn.progress[at].met.push((move name, stamp(host.wall_s)))
     slots[si].conn.progress_unsaved = true
-    for g in 0u64..host.advancements[ai].needs.len() {
-        let any: bool = for want in host.advancements[ai].needs[g].view_of() {
-            if has_met(slots[si].conn.progress[at], want) { break true }
-        } else { false }
-        if !any { return false }
-    }
+    note_changed(mut slots[si].conn, ai, host.advancements.all.len())
+    if !needs_met(host.advancements.all[ai], slots[si].conn.progress[at]) { return false }
     slots[si].conn.progress[at].done = true
-    give_points(mut slots[si].conn, host.advancements[ai].experience)
-    if host.advancements[ai].announced && host.rules.is_on("announceAdvancements") {
-        let chat = encode_advancement_chat(slots[si].conn.username, host.advancements[ai].title, host.advancements[ai].frame, host.begun_in)
+    slots[si].conn.advancements_told.finished = true
+    give_points(mut slots[si].conn, host.advancements.all[ai].experience)
+    let recipes: Vec<str> = host.advancements.all[ai].recipes.clone()
+    let _ = unlock_recipes(mut slots[si].conn, recipes.view_of(), host.books.recipes)
+    if host.advancements.all[ai].look is .Some(look) && look.announced && host.rules.is_on("announceAdvancements") {
+        let title: str = match look.title {
+            .Compound { compound: words } => if words.contains("translate") { "#${pd_str(words, "translate")}" } else { pd_str(words, "text") },
+            .String { v } => v.clone(),
+            _ => "",
+        }
+        let chat = encode_advancement_chat(slots[si].conn.username, title, look.frame, host.begun_in)
         broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, chat.view_of())
+    }
+    true
+}
+
+/// @derived net/minecraft/advancements/AdvancementRequirements.test
+priv fn needs_met(a: Advancement, p: Progress) -> bool {
+    for g in 0u64..a.needs.len() {
+        let any: bool = for want in a.needs[g].view_of() { if has_met(p, want) { break true } } else { false }
+        if !any { return false }
     }
     true
 }
@@ -193,8 +386,7 @@ priv fn award(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost, ai: u64, ci
 ///
 /// @derived net/minecraft/server/PlayerAdvancements.award
 pub fn note_progress(mut conn: ConnState, id: str, met: [str], done: bool, now: i64) {
-    let at: u64 = for i in 0u64..conn.progress.len() { if conn.progress[i].id == id { break i } } else { conn.progress.len() }
-    if at == conn.progress.len() { conn.progress.push(Progress { id: id.clone(), done: false, met: [] }) }
+    let at: u64 = progress_at(mut conn, id)
     for name in met { if !has_met(conn.progress[at], name) { conn.progress[at].met.push((name.clone(), stamp(now))) } }
     if done && !conn.progress[at].done { conn.xp_untold = true }
     conn.progress[at].done = done
@@ -222,14 +414,14 @@ priv fn encode_advancement_chat(player: str, title: str, frame: str, release: i3
     nbt_str(mut out, "text", player)
     nbt_end_compound(mut out)
     if release >= NAMED_SINCE {
-        nbt_worded(mut out, "chat.square_brackets", ["#$title"])
+        nbt_worded(mut out, "chat.square_brackets", [title.clone()])
     } else {
         // Until 1.13 the brackets were texts of their own.
         nbt_str(mut out, "text", "[")
         nbt_write_key(mut out, 9u8, "extra")
         out.push_byte(10u8)
         write_i32_be(mut out, 2)
-        nbt_str(mut out, "translate", title)
+        nbt_str(mut out, "translate", title.replace("#", ""))
         nbt_end_compound(mut out)
         nbt_str(mut out, "text", "]")
         nbt_end_compound(mut out)
@@ -292,6 +484,7 @@ pub fn load_advancements(mut conn: ConnState, dir: str) needs { std.sys.Fs } {
             for c in 0u64..list.entries.len() {
                 if list.entries[c].tag is .String { v: when } { met.push((list.entries[c].name.clone(), when.clone())) }
             }
+            conn.progress_places.insert(file.entries[i].name.clone(), conn.progress.len())
             conn.progress.push(Progress { id: file.entries[i].name.clone(), done: (pd_int(one, "done") ?? 0i64) != 0i64, met: move met })
         }
     }

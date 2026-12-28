@@ -1,0 +1,370 @@
+/// What a client is told of advancements: which it may see, how far its player is, and where each stands in its tree.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateAdvancementsPacket
+namespace mc_proto
+
+// ---- the trees --------------------------------------------------------------------
+
+/// One advancement being given its place. Others are named by their place in the list of all in the tree.
+///
+/// @derived net/minecraft/advancements/TreeNodePosition
+priv struct TreeSpot {
+    pub of: u64
+    pub parent: Option<u64>
+    pub before: Option<u64>
+    pub nth: i32
+    pub children: Vec<u64>
+    pub ancestor: u64
+    pub thread: Option<u64>
+    pub x: i32
+    pub y: f32 = -1.0f32
+    pub mod: f32 = 0.0f32
+    pub change: f32 = 0.0f32
+    pub shift: f32 = 0.0f32
+}
+
+/// @derived net/minecraft/advancements/TreeNodePosition.<init>
+priv fn AdvancementBook.sprout(book: AdvancementBook, mut t: Vec<TreeSpot>, of: u64, parent: Option<u64>, before: Option<u64>, nth: i32, x: i32) -> u64 {
+    let me: u64 = t.len()
+    t.push(TreeSpot { of, parent, before, nth, children: [], ancestor: me, thread: .None, x })
+    let last: Option<u64> = .None
+    for child in book.all[of].children.view_of() { last = book.branch(mut t, me, child, last) }
+    me
+}
+
+/// One with nothing to show hands its children on to whom it hangs from.
+///
+/// @derived net/minecraft/advancements/TreeNodePosition.addChild
+priv fn AdvancementBook.branch(book: AdvancementBook, mut t: Vec<TreeSpot>, me: u64, child: u64, before: Option<u64>) -> Option<u64> {
+    if book.all[child].look.is_some() {
+        let made: u64 = book.sprout(mut t, child, .Some(me), before, t[me].children.len().to_i32() + 1, t[me].x + 1)
+        t[me].children.push(made)
+        return .Some(made)
+    }
+    let last: Option<u64> = before
+    for grandchild in book.all[child].children.view_of() { last = book.branch(mut t, me, grandchild, last) }
+    last
+}
+
+/// @derived net/minecraft/advancements/TreeNodePosition.previousOrThread
+priv fn first_below(t: [TreeSpot], i: u64) -> Option<u64> { if t[i].thread is .Some(to) { .Some(to) } else { t[i].children.get_cloned(0u64) } }
+
+/// @derived net/minecraft/advancements/TreeNodePosition.nextOrThread
+priv fn last_below(t: [TreeSpot], i: u64) -> Option<u64> {
+    if t[i].thread is .Some(to) { return .Some(to) }
+    if t[i].children.is_empty() { .None } else { .Some(t[i].children[t[i].children.len() - 1u64]) }
+}
+
+/// @derived net/minecraft/advancements/TreeNodePosition.firstWalk
+/// @derived net/minecraft/advancements/TreeNodePosition.executeShifts
+priv fn first_walk(mut t: Vec<TreeSpot>, i: u64) {
+    let after: f32 = if t[i].before is .Some(b) { t[b].y + 1.0f32 } else { 0.0f32 }
+    let below: Vec<u64> = t[i].children.clone()
+    if below.is_empty() {
+        t[i].y = after
+        return
+    }
+    let reach: Option<u64> = .None
+    for c in below.view_of() {
+        first_walk(mut t, c)
+        reach = .Some(apportion(mut t, c, reach ?? c))
+    }
+    let (moved, change): (f32, f32) = (0.0f32, 0.0f32)
+    for k in 0u64..below.len() {
+        let c: u64 = below[below.len() - 1u64 - k]
+        t[c].y += moved
+        t[c].mod += moved
+        change += t[c].change
+        moved += t[c].shift + change
+    }
+    let middle: f32 = (t[below[0u64]].y + t[below[below.len() - 1u64]].y) / 2.0f32
+    if t[i].before.is_some() {
+        t[i].y = after
+        t[i].mod = after - middle
+    } else {
+        t[i].y = middle
+    }
+}
+
+/// Moves a branch clear of the ones before it.
+///
+/// @derived net/minecraft/advancements/TreeNodePosition.apportion
+/// @derived net/minecraft/advancements/TreeNodePosition.moveSubtree
+/// @derived net/minecraft/advancements/TreeNodePosition.getAncestor
+priv fn apportion(mut t: Vec<TreeSpot>, i: u64, reach: u64) -> u64 {
+    let .Some(before) = t[i].before else { return reach }
+    let .Some(parent) = t[i].parent else { return reach }
+    let (a, b, c, d): (u64, u64, u64, u64) = (i, i, before, t[parent].children[0u64])
+    let (ma, mb, mc, md): (f32, f32, f32, f32) = (t[i].mod, t[i].mod, t[c].mod, t[d].mod)
+    loop {
+        let .Some(c2) = last_below(t.view_of(), c) else { break }
+        let .Some(a2) = first_below(t.view_of(), a) else { break }
+        let .Some(d2) = first_below(t.view_of(), d) else { break }
+        let .Some(b2) = last_below(t.view_of(), b) else { break }
+        c = c2
+        a = a2
+        d = d2
+        b = b2
+        t[b].ancestor = i
+        let over: f32 = t[c].y + mc - (t[a].y + ma) + 1.0f32
+        if over > 0.0f32 {
+            let from: u64 = if t[parent].children.contains(t[c].ancestor) { t[c].ancestor } else { reach }
+            let apart: f32 = (t[i].nth - t[from].nth).to_f32()
+            if apart != 0.0f32 {
+                t[i].change -= over / apart
+                t[from].change += over / apart
+            }
+            t[i].shift += over
+            t[i].y += over
+            t[i].mod += over
+            ma += over
+            mb += over
+        }
+        mc += t[c].mod
+        ma += t[a].mod
+        md += t[d].mod
+        mb += t[b].mod
+    }
+    if last_below(t.view_of(), c) is .Some(to) && last_below(t.view_of(), b).is_none() {
+        t[b].thread = .Some(to)
+        t[b].mod += mc - mb
+        return reach
+    }
+    if first_below(t.view_of(), a) is .Some(to) && first_below(t.view_of(), d).is_none() {
+        t[d].thread = .Some(to)
+        t[d].mod += ma - md
+    }
+    i
+}
+
+/// @derived net/minecraft/advancements/TreeNodePosition.secondWalk
+priv fn second_walk(mut t: Vec<TreeSpot>, i: u64, down: f32, x: i32, least: f32) -> f32 {
+    t[i].y += down
+    t[i].x = x
+    let low: f32 = if t[i].y < least { t[i].y } else { least }
+    let further: f32 = down + t[i].mod
+    for c in t[i].children.clone().view_of() { low = second_walk(mut t, c, further, x + 1, low) }
+    low
+}
+
+/// Gives every advancement of a tree its place on the screen.
+///
+/// @derived net/minecraft/advancements/TreeNodePosition.run
+pub fn AdvancementBook.lay_out(mut book: AdvancementBook, root: u64) {
+    let t: Vec<TreeSpot> = []
+    let _ = book.sprout(mut t, root, .None, .None, 1, 0)
+    first_walk(mut t, 0u64)
+    let top: f32 = t[0u64].y
+    let low: f32 = second_walk(mut t, 0u64, 0.0f32, 0, top)
+    for s in t.view_of() {
+        if book.all[s.of].look is .Some(was) {
+            let look = was.clone()
+            look.x = s.x.to_f32()
+            look.y = if low < 0.0f32 { s.y - low } else { s.y }
+            book.all[s.of].look = .Some(move look)
+        }
+    }
+}
+
+// ---- what may be seen ---------------------------------------------------------------
+
+priv const RULE_NONE: u8 = 0u8
+priv const RULE_SHOW: u8 = 1u8
+priv const RULE_HIDE: u8 = 2u8
+
+/// How many steps past a finished advancement the next ones are shown.
+///
+/// @derived net/minecraft/server/advancements/AdvancementVisibilityEvaluator.VISIBILITY_DEPTH
+priv const SEEN_AHEAD: u64 = 2u64
+
+/// Whether anything from here down is finished; what may be seen goes into `out`.
+///
+/// @derived net/minecraft/server/advancements/AdvancementVisibilityEvaluator.evaluateVisibility
+priv fn AdvancementBook.weigh(book: AdvancementBook, i: u64, done: [bool], mut above: Vec<u8>, mut out: Vec<bool>) -> bool {
+    let any: bool = done[i]
+    above.push(match book.all[i].look {
+        .None => RULE_HIDE,
+        .Some(look) => if done[i] { RULE_SHOW } else if look.hidden { RULE_HIDE } else { RULE_NONE },
+    })
+    for child in book.all[i].children.view_of() { if book.weigh(child, done, mut above, mut out) { any = true } }
+    let near: bool = for k in 0u64..=SEEN_AHEAD {
+        let rule: u8 = above[above.len() - 1u64 - k]
+        if rule != RULE_NONE { break rule == RULE_SHOW }
+    } else { false }
+    let _ = try above.pop()
+    out[i] = any || near
+    any
+}
+
+/// Which advancements a player who has finished these may see.
+///
+/// @derived net/minecraft/server/advancements/AdvancementVisibilityEvaluator.evaluateVisibility
+pub fn AdvancementBook.may_see(book: AdvancementBook, done: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0u64..book.all.len() { out.push(false) }
+    for i in 0u64..book.all.len() {
+        if book.all[i].parent.is_some() { continue }
+        let above: Vec<u8> = [RULE_NONE, RULE_NONE, RULE_NONE]
+        let _ = book.weigh(i, done, mut above, mut out)
+    }
+    out
+}
+
+// ---- telling the client -------------------------------------------------------------
+
+/// Text as a packet carries it: a compound, or a bare string.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.TRUSTED_STREAM_CODEC
+priv fn write_words(mut out: std.bytes.Bytes, words: anvil.NbtTag) {
+    match words {
+        .Compound { compound } => network_nbt(compound, mut out),
+        .String { v } => {
+            out.push_byte(8u8)
+            nbt_write_str_payload(mut out, v)
+        },
+        _ => {
+            out.push_byte(8u8)
+            nbt_write_str_payload(mut out, "")
+        },
+    }
+}
+
+/// @derived net/minecraft/advancements/Advancement.write
+/// @derived net/minecraft/advancements/DisplayInfo.serializeToNetwork
+priv fn AdvancementBook.write_one(book: AdvancementBook, mut out: std.bytes.Bytes, i: u64, books: BookStore) {
+    let a = book.all[i]
+    write_string(mut out, a.id)
+    write_bool(mut out, a.parent.is_some())
+    if a.parent is .Some(p) { write_string(mut out, book.all[p].id) }
+    write_bool(mut out, a.look.is_some())
+    if a.look is .Some(look) {
+        write_words(mut out, look.title)
+        write_words(mut out, look.description)
+        write_wire_slot(mut out, look.icon, books)
+        write_varint(mut out, match look.frame { "challenge" => 1, "goal" => 2, _ => 0 })
+        write_i32_be(mut out, (if look.background.is_empty() { 0 } else { 1 }) + (if look.toast { 2 } else { 0 }) + (if look.hidden { 4 } else { 0 }))
+        if !look.background.is_empty() { write_string(mut out, look.background) }
+        write_f32_be(mut out, look.x)
+        write_f32_be(mut out, look.y)
+    }
+    write_varint(mut out, a.needs.len().to_i32())
+    for group in a.needs.view_of() {
+        write_varint(mut out, group.len().to_i32())
+        for name in group.view_of() { write_string(mut out, name) }
+    }
+    write_bool(mut out, a.counted)
+}
+
+/// Milliseconds since 1970 of a time `stamp` wrote.
+///
+/// @derived net/minecraft/advancements/CriterionProgress.serializeToNetwork
+priv fn stamped_ms(when: str) -> i64 {
+    if when.len() < 19u64 { return 0i64 }
+    let n: [i64; 6] = [0i64; 6]
+    let at: [(u64, u64); 6] = [(0u64, 4u64), (5u64, 7u64), (8u64, 10u64), (11u64, 13u64), (14u64, 16u64), (17u64, 19u64)]
+    for i in 0u64..6u64 { n[i] = std.num.parse_i64(when[at[i].0..at[i].1]) catch { std.Malformed { .. } => return 0i64, std.Overflow { .. } => return 0i64 } }
+    // Days from a civil date, in years that start in March.
+    let y: i64 = if n[1u64] <= 2i64 { n[0u64] - 1i64 } else { n[0u64] }
+    let m: i64 = if n[1u64] > 2i64 { n[1u64] - 3i64 } else { n[1u64] + 9i64 }
+    let era: i64 = y / 400i64
+    let yoe: i64 = y - era * 400i64
+    let days: i64 = era * 146_097i64 + yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + (153i64 * m + 2i64) / 5i64 + n[2u64] - 1i64 - 719_468i64
+    let zone: i64 = if when.len() >= 25u64 {
+        let hours: i64 = std.num.parse_i64(when[21u64..23u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        let minutes: i64 = std.num.parse_i64(when[23u64..25u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        (hours * 60i64 + minutes) * (if when.byte(20u64) == '-' { -60i64 } else { 60i64 })
+    } else { 0i64 }
+    ((days * 24i64 + n[3u64]) * 3600i64 + n[4u64] * 60i64 + n[5u64] - zone) * 1000i64
+}
+
+/// Notes that a client is to hear again how far its player is with one.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.progressChanged
+priv fn note_changed(mut conn: ConnState, ai: u64, count: u64) {
+    while conn.advancements_told.changed.len() < count {
+        conn.advancements_told.changed.push(false)
+        conn.advancements_told.seen.push(false)
+    }
+    conn.advancements_told.changed[ai] = true
+    conn.advancements_told.any = true
+}
+
+/// Sends what a client may newly see, no longer see, and how far its player is with what changed. The first time all
+/// they had done before counts as changed.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.flushDirty
+pub fn tell_advancements(mut conn: ConnState, host: WorldHost) {
+    let first: bool = !conn.advancements_told.begun
+    let count: u64 = host.advancements.all.len()
+    if first {
+        for i in 0u64..conn.progress.len() {
+            if conn.progress[i].met.is_empty() { continue }
+            if host.advancements.places.lookup(conn.progress[i].id) is .Some(ai) { note_changed(mut conn, ai, count) }
+        }
+        conn.advancements_told.finished = true
+        conn.advancements_told.begun = true
+    }
+    if !conn.advancements_told.any && !conn.advancements_told.finished { return }
+    let added: Vec<u64> = []
+    let removed: Vec<u64> = []
+    if conn.advancements_told.finished && conn.advancements_told.changed.len() == count {
+        let done: Vec<bool> = []
+        for _ in 0u64..count { done.push(false) }
+        for i in 0u64..conn.progress.len() { if conn.progress[i].done && host.advancements.places.lookup(conn.progress[i].id) is .Some(ai) { done[ai] = true } }
+        let may = host.advancements.may_see(done.view_of())
+        for i in 0u64..count {
+            if may[i] == conn.advancements_told.seen[i] { continue }
+            conn.advancements_told.seen[i] = may[i]
+            if may[i] {
+                added.push(i)
+                if conn.progress_places.contains(host.advancements.all[i].id) { conn.advancements_told.changed[i] = true }
+            } else { removed.push(i) }
+        }
+    }
+    let told: Vec<u64> = []
+    for i in 0u64..conn.advancements_told.changed.len() {
+        if conn.advancements_told.changed[i] && conn.advancements_told.seen[i] { told.push(i) }
+        conn.advancements_told.changed[i] = false
+    }
+    conn.advancements_told.any = false
+    conn.advancements_told.finished = false
+    if added.is_empty() && removed.is_empty() && told.is_empty() { return }
+    let out = std.bytes.Bytes.with_capacity(256u64 + added.len() * 256u64)
+    write_bool(mut out, first)
+    write_varint(mut out, added.len().to_i32())
+    for i in added.view_of() { host.advancements.write_one(mut out, i, host.books) }
+    write_varint(mut out, removed.len().to_i32())
+    for i in removed.view_of() { write_string(mut out, host.advancements.all[i].id) }
+    write_varint(mut out, told.len().to_i32())
+    for i in told.view_of() {
+        let a = host.advancements.all[i]
+        write_string(mut out, a.id)
+        // The game lists the criteria of an advancement that has none of them met too.
+        let names: Vec<str> = []
+        for group in a.needs.view_of() { for name in group.view_of() { if !names.contains(name) { names.push(name.clone()) } } }
+        write_varint(mut out, names.len().to_i32())
+        for name in names.view_of() {
+            write_string(mut out, name)
+            let when: Option<i64> = if conn.progress_places.lookup(a.id) is .Some(at) {
+                for (met, at_time) in conn.progress[at].met.view_of() { if met == name { break .Some(stamped_ms(at_time)) } } else { .None }
+            } else { .None }
+            write_bool(mut out, when.is_some())
+            if when is .Some(ms) { write_i64_be(mut out, ms) }
+        }
+    }
+    send_packet(mut conn, S2C_UPDATE_ADVANCEMENTS, out.view_of())
+}
+
+/// The tab of the advancement screen a player opened, which is the one shown next time.
+///
+/// @derived net/minecraft/server/PlayerAdvancements.setSelectedTab
+pub fn open_advancement_tab(mut conn: ConnState, host: WorldHost, id: str) {
+    let root: bool = host.advancements.places.lookup(id) is .Some(i) && host.advancements.all[i].parent.is_none() && host.advancements.all[i].look.is_some()
+    let tab: str = if root { id.clone() } else { "" }
+    if tab == conn.advancements_told.tab { return }
+    let out = std.bytes.Bytes.with_capacity(tab.len() + 2u64)
+    write_bool(mut out, !tab.is_empty())
+    if !tab.is_empty() { write_string(mut out, tab) }
+    conn.advancements_told.tab = tab
+    send_packet(mut conn, S2C_SELECT_ADVANCEMENTS_TAB, out.view_of())
+}
