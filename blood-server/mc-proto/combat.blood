@@ -366,11 +366,19 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     let mv_hit = host.mobs.mobs.view_of_mut()
     if hit.cause_eid != 0 && mv_hit.engaged[mi] == 0u8 { mv_hit.engaged[mi] = mc_tick.MOB_TARGETING }
 
+    let blow: Strike = if killer is .Some(who) { see_strike(slots[who].conn, mut host, hit, taken) } else { Strike {} }
+    if killer is .Some(who) {
+        let victim = see_mob(mut host, mi)
+        did(mut slots[who].conn, Feat { trigger: "player_hurt_entity", who: [("entity", [move victim])], blow: blow.clone() })
+    }
     if killed {
         let by_player: bool = (host.mech.struck.remove(target_eid) ?? 0i64) > host.world_age
         let _ = host.mech.villagers.remove(target_eid)
         mob_falls(mut slots, target_eid)
-        if killer is .Some(who) { did(mut slots[who].conn, "player_killed_entity", mc_tick.mob_kind_name(mob_kind)) }
+        if killer is .Some(who) {
+            let victim = see_mob(mut host, mi)
+            did(mut slots[who].conn, Feat { trigger: "player_killed_entity", who: [("entity", [move victim])], blow: move blow })
+        }
 
         if !own_loot { return .Some(true) }
         mob_leaves(mut slots, mut host, mi, hit, weapon_of(slots.view_of(), killer), by_player)
@@ -408,7 +416,7 @@ pub fn handle_player_eat_food(mut slots: Vec<SessionSlot>, actor_idx: u64, books
     let next_sat: f32 = slots[actor_idx].conn.saturation + add_sat
     let max_sat: f32 = next_food.to_f32()
     if next_sat > max_sat { next_sat = max_sat }
-    did(mut slots[actor_idx].conn, "consume_item", item_name_1211(item_id))
+    did(mut slots[actor_idx].conn, Feat { trigger: "consume_item", item: Held { item: ItemStack { item_id, count: 1 } } })
     slots[actor_idx].conn.food = next_food
     slots[actor_idx].conn.saturation = next_sat
 

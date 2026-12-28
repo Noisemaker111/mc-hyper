@@ -62,6 +62,9 @@ pub struct RecipeBook {
     pub stuck: str = ""
     /// Recipes whose items carry data only a mod can read: they are told to clients, and not worked by the server.
     pub unread: Vec<str> = []
+    /// Every recipe by name, and those among them the game's own code works, which no recipe book shows.
+    pub names: Vec<str> = []
+    pub special: Vec<str> = []
     last: str = ""
     /// The recipe read next, where it starts, and how many there are.
     next: u64 = 0u64
@@ -123,6 +126,7 @@ priv fn read_name(wire: [u8], mut p: u64) -> str fails { WireError } {
 priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut books: BookStore) -> bool fails { WireError } {
     let name: str = read_name(wire, mut p)?
     book.last = name.clone()
+    book.names.push(name.clone())
     let kind: i32 = read_count(wire, mut p)?
     if kind < 0 || kind > KIND_LAST {
         book.coded.push(name)
@@ -139,6 +143,7 @@ priv fn RecipeBook.read_one(mut book: RecipeBook, wire: [u8], mut p: u64, mut bo
     if kind > KIND_SHAPELESS && kind < KIND_SMELTING || kind == KIND_LAST {
         // The game's own coded recipes are only named: `special_result` makes them.
         let _category: i32 = read_count(wire, mut p)?
+        book.special.push(name)
         return true
     }
     let _group: str = read_name(wire, mut p)?

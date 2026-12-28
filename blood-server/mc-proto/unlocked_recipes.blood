@@ -1,0 +1,121 @@
+/// The recipes a player has unlocked, which their recipe book shows, and how they left the book.
+///
+/// @derived net/minecraft/stats/ServerRecipeBook
+namespace mc_proto
+
+/// The recipe book's four pages, each open or shut and showing all or only what can be made, as they are saved.
+///
+/// @derived net/minecraft/stats/RecipeBookSettings.TAG_FIELDS
+priv const PAGE_TAGS: [str; 8] = [
+    "isGuiOpen", "isFilteringCraftable", "isFurnaceGuiOpen", "isFurnaceFilteringCraftable",
+    "isBlastingFurnaceGuiOpen", "isBlastingFurnaceFilteringCraftable", "isSmokerGuiOpen", "isSmokerFilteringCraftable",
+]
+
+pub struct UnlockedRecipes {
+    pub known: Set<str> = Set.new()
+    /// Those the player has not looked at yet.
+    pub fresh: Set<str> = Set.new()
+    pub pages: [bool; 8] = [false; 8]
+}
+
+priv const RECIPES_ALL: i32 = 0
+priv const RECIPES_ADDED: i32 = 1
+priv const RECIPES_TAKEN: i32 = 2
+
+/// @derived net/minecraft/network/protocol/game/ClientboundRecipePacket.write
+priv fn tell_recipes(mut conn: ConnState, what: i32, names: [str]) {
+    let out = std.bytes.Bytes.with_capacity(16u64 + names.len() * 32u64)
+    write_varint(mut out, what)
+    for i in 0u64..8u64 { write_bool(mut out, conn.unlocked.pages[i]) }
+    write_varint(mut out, names.len().to_i32())
+    for name in names { write_string(mut out, name) }
+    if what == RECIPES_ALL {
+        write_varint(mut out, conn.unlocked.fresh.len().to_i32())
+        for name in conn.unlocked.fresh.items_view() { write_string(mut out, name) }
+    }
+    send_packet(mut conn, S2C_RECIPE_BOOK, out.view_of())
+}
+
+/// Everything a joining player's book holds.
+///
+/// @derived net/minecraft/stats/ServerRecipeBook.sendInitialRecipeBook
+pub fn send_unlocked_recipes(mut conn: ConnState) {
+    let names: Vec<str> = conn.unlocked.known.items_view().to_vec()
+    tell_recipes(mut conn, RECIPES_ALL, names.view_of())
+}
+
+/// Unlocks recipes for a player and tells their client; how many were new. What only the game's code makes is in no book.
+///
+/// @derived net/minecraft/stats/ServerRecipeBook.addRecipes
+pub fn unlock_recipes(mut conn: ConnState, names: [str], book: RecipeBook) -> u64 {
+    let added: Vec<str> = []
+    for name in names {
+        if conn.unlocked.known.contains(name) || !book.names.contains(name) || book.special.contains(name) { continue }
+        let _ = conn.unlocked.known.insert(name.clone())
+        let _ = conn.unlocked.fresh.insert(name.clone())
+        did(mut conn, Feat { trigger: "recipe_unlocked", about: name.clone() })
+        added.push(name.clone())
+    }
+    if !added.is_empty() { tell_recipes(mut conn, RECIPES_ADDED, added.view_of()) }
+    added.len()
+}
+
+/// Takes recipes out of a player's book again; how many it held.
+///
+/// @derived net/minecraft/stats/ServerRecipeBook.removeRecipes
+pub fn lock_recipes(mut conn: ConnState, names: [str]) -> u64 {
+    let taken: Vec<str> = []
+    for name in names {
+        if !conn.unlocked.known.remove(name) { continue }
+        let _ = conn.unlocked.fresh.remove(name)
+        taken.push(name.clone())
+    }
+    tell_recipes(mut conn, RECIPES_TAKEN, taken.view_of())
+    taken.len()
+}
+
+/// A player shut or opened a page of the book, or had it show less.
+///
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleRecipeBookChangeSettingsPacket
+pub fn set_recipe_page(mut conn: ConnState, payload: [u8]) fails { WireError } {
+    let (page, p1) = read_varint(payload, 0u64)?
+    let (open, p2) = read_bool(payload, p1)?
+    let (filtering, _end) = read_bool(payload, p2)?
+    if page < 0 || page > 3 { fail WireError.InvalidData }
+    let at: u64 = page.to_i64().to_u64() * 2u64
+    conn.unlocked.pages[at] = open
+    conn.unlocked.pages[at + 1u64] = filtering
+}
+
+/// A player's book as it is saved with them.
+///
+/// @derived net/minecraft/stats/ServerRecipeBook.toNbt
+pub fn unlocked_recipes_tag(book: UnlockedRecipes) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(10u64)
+    for i in 0u64..8u64 { c.push(PAGE_TAGS[i].clone(), nbt_flag(book.pages[i])) }
+    c.push("recipes", nbt_words(book.known.items_view()))
+    c.push("toBeDisplayed", nbt_words(book.fresh.items_view()))
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// Reads the book saved with a player; a recipe the world no longer has is dropped.
+///
+/// @derived net/minecraft/stats/ServerRecipeBook.fromNbt
+pub fn read_unlocked_recipes(data: anvil.NbtCompound, book: RecipeBook) -> UnlockedRecipes {
+    let out = UnlockedRecipes {}
+    let saved = compound_at(data, "recipeBook")
+    for i in 0u64..8u64 { out.pages[i] = tag_is_on(saved, PAGE_TAGS[i]) }
+    let there: Set<str> = Set.new()
+    for name in book.names.view_of() { let _ = there.insert(name.clone()) }
+    for special in book.special.view_of() { let _ = there.remove(special) }
+    for (key, fresh) in [("recipes", false), ("toBeDisplayed", true)] {
+        let .Some(at) = saved.find_index(key) else { continue }
+        let .List { list } = saved.entries[at].tag else { continue }
+        for t in list.items.view_of() {
+            let .String { v: name } = t else { continue }
+            if !there.contains(name) { continue }
+            let _ = if fresh { out.fresh.insert(name.clone()) } else { out.known.insert(name.clone()) }
+        }
+    }
+    out
+}
