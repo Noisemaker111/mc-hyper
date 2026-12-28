@@ -1,0 +1,128 @@
+/// Place the server's configured features and saved templates into loaded chunks.
+namespace mc_proto
+
+/// A living patch keeps the templates once read, including those used by fossils.
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager
+fn load_place_templates(mut host: WorldHost) needs { std.sys.Fs } {
+    if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
+    if !host.groves[0].templates.is_empty() || host.template_jar.is_empty() { return }
+    let opened: Option<worldgen.JarArchive> = try worldgen.JarArchive.open_game(host.template_jar)
+    if opened is .Some(jar) { host.groves[0].learn(jar) }
+}
+
+/// @derived net/minecraft/server/commands/PlaceCommand.placeFeature
+/// @derived net/minecraft/server/commands/PlaceCommand.placeTemplate
+fn place_command(asker: Asker, tokens: [str], mut host: WorldHost) -> str needs { std.sys.Fs } {
+    if tokens.len() < 3u64 { return unfinished_command(std.text.join(tokens.to_vec(), " ")) }
+    let kind = tokens[1]
+    if kind != "feature" && kind != "template" { return cannot("Unsupported placement kind") }
+    let name = plain_name(tokens[2])
+    let pos = mc_world.BlockPos { x: floor_f64_i32(asker.x), y: floor_f64_i32(asker.y), z: floor_f64_i32(asker.z) }
+    if tokens.len() > 3u64 {
+        if tokens.len() < 6u64 { return unfinished_command(std.text.join(tokens.to_vec(), " ")) }
+        for i in 3u64..6u64 {
+            let n = tokens[i]
+            if !n.starts_with("^") && !n.starts_with("~") && n.contains(".") {
+                let prefix = std.text.join(tokens[0u64..i].to_vec(), " ")
+                return argument_failure("$prefix ", joined(tokens, i), "parsing.int.invalid", [n.clone()])
+            }
+        }
+        let .Some(at) = block_argument(tokens[3u64..6u64], asker) else { return refused("argument.pos.missing.int", []) }
+        pos = at
+    }
+    let key = "commands.place.$kind"
+    host.command_value = .Some(0)
+    if pos.y < mc_world.CHUNK_MIN_Y || pos.y >= mc_world.CHUNK_MAX_Y || pos.x < -30000000 || pos.x >= 30000000 || pos.z < -30000000 || pos.z >= 30000000 {
+        return refused("argument.pos.outofworld", [])
+    }
+    if (try host.get_block_in_dim(asker.dim, pos)) is .Err(_) { return refused("argument.pos.unloaded", []) }
+    load_place_templates(mut host)
+    if kind == "feature" {
+        if tokens.len() > 6u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
+        host.swap_dim(asker.dim)
+        let placed = place_feature(mut host, name, pos)
+        host.swap_dim(asker.dim)
+        let .Some(ok) = placed else { return refused("$key.invalid", [full_id(name)]) }
+        if !ok { return refused("$key.failed", []) }
+    } else {
+        let why = place_template(mut host, asker.dim, pos, name, tokens)
+        if !why.is_empty() { return why }
+    }
+    host.command_value = .Some(1)
+    worded("$key.success", [full_id(name), "${pos.x}", "${pos.y}", "${pos.z}"])
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.placeInWorld
+priv fn place_template(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, name: str, tokens: [str]) -> str {
+    if host.groves[0].templates.is_empty() { return cannot("No template archive loaded") }
+    let turn: worldgen.StructureRotation = match if tokens.len() > 6u64 { tokens[6] } else { "none" } {
+        "none" => .None, "clockwise_90" => .Cw90, "180" => .Cw180, "counterclockwise_90" => .Ccw90,
+        _ => return unknown_command(std.text.join(tokens.to_vec(), " ")),
+    }
+    let flip: worldgen.StructureMirror = match if tokens.len() > 7u64 { tokens[7] } else { "none" } {
+        "none" => .None, "left_right" => .LeftRight, "front_back" => .FrontBack,
+        _ => return unknown_command(std.text.join(tokens.to_vec(), " ")),
+    }
+    let integrity = if tokens.len() > 8u64 { std.num.parse_f64(tokens[8]) catch { _ => -1.0 } } else { 1.0 }
+    if integrity < 0.0 || integrity > 1.0 || tokens.len() > 10u64 { return unknown_command(std.text.join(tokens.to_vec(), " ")) }
+    let seed = if tokens.len() > 9u64 { std.num.parse_i64(tokens[9]) catch { _ => return unknown_command(std.text.join(tokens.to_vec(), " ")) } } else { 0i64 }
+    let dice = worldgen.LegacyRandomSource.from_seed(seed)
+    let .Some(build) = host.groves[0].stood_at(name, (pos.x, pos.y, pos.z), turn, flip, integrity < 1.0, mut dice) else {
+        return refused("commands.place.template.invalid", [full_id(name)])
+    }
+    if build.mobs > 0u64 { return cannot("Cannot place a template containing entities yet") }
+    let placed: Set<mc_world.BlockPos> = Set.new()
+    // Check the entire target before making the first edit.
+    for (offset, _) in build.blocks.view_of() {
+        let at = off(pos, offset.0, offset.1, offset.2)
+        if at.y < mc_world.CHUNK_MIN_Y || at.y >= mc_world.CHUNK_MAX_Y { continue }
+        if (try host.get_block_in_dim(dim, at)) is .Err(_) { return refused("argument.pos.unloaded", []) }
+        if integrity >= 1.0 || dice.next_float() <= integrity.to_f32() { let _ = placed.insert(at) }
+    }
+    host.swap_dim(dim)
+    for (offset, state) in build.blocks.view_of() {
+        let at = off(pos, offset.0, offset.1, offset.2)
+        if !placed.contains(at) { continue }
+        let _ = host.block_entities.remove_at(at)
+        let _ = put_state(mut host, at, state.to_u32(), SET_CLIENTS)
+    }
+    host.swap_dim(dim)
+    for (offset, raw) in build.holds.view_of() {
+        let at = off(pos, offset.0, offset.1, offset.2)
+        if !placed.contains(at) { continue }
+        let .Ok(nbt) = try anvil.decode_nbt(raw.view_of()) else { continue }
+        let .Ok(state) = try host.get_block_in_dim(dim, at) else { continue }
+        let _ = install_block_data(nbt.value, state, dim, at, mut host)
+    }
+    host.swap_dim(dim)
+    for (offset, _) in build.blocks.view_of() {
+        let at = off(pos, offset.0, offset.1, offset.2)
+        if !placed.contains(at) { continue }
+        // An exposed face takes its new shape directly. Only a neighbour
+        // responding to that edit may break and drop its item.
+        for side in SHAPE_ORDER {
+            let near = step(at, side)
+            if placed.contains(near) { continue }
+            fit_template_face(mut host, at, side, near)
+            fit_template_face(mut host, near, opposite(side), at)
+        }
+    }
+    for (offset, _) in build.blocks.view_of() {
+        let at = off(pos, offset.0, offset.1, offset.2)
+        if !placed.contains(at) { continue }
+        let state = get_block_or_air(host, at)
+        let shaped = shaped_by_neighbors(mut host, at, state)
+        if shaped != state { let _ = put_state(mut host, at, shaped, SET_CLIENTS | SET_KNOWN_SHAPE) }
+        update_neighbors_at(mut host, at, shaped, NO_SIDE)
+    }
+    host.swap_dim(dim)
+    ""
+}
+
+/// @derived net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.updateShapeAtEdge
+priv fn fit_template_face(mut host: WorldHost, at: mc_world.BlockPos, side: u64, near: mc_world.BlockPos) {
+    let state = get_block_or_air(host, at)
+    let other = get_block_or_air(host, near)
+    let shaped = reshape(mut host, at, state, side, other)
+    if shaped != state { let _ = put_state(mut host, at, shaped, SET_CLIENTS) }
+}
