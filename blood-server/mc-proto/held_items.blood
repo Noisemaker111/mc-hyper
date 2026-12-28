@@ -1,0 +1,98 @@
+/// Items used without a block or target. During use the session places the selected hand in the active slot.
+namespace mc_proto
+
+/// @derived net/minecraft/world/item/Instruments.bootstrap
+priv const HORN_TYPES: str = "ponder_goat_horn sing_goat_horn seek_goat_horn feel_goat_horn admire_goat_horn call_goat_horn yearn_goat_horn dream_goat_horn"
+
+/// @derived net/minecraft/world/item/InstrumentItem.getInstrument
+priv fn horn_sound(held: ItemStack, books: BookStore) -> Option<i32> {
+    if books.extras.at(held.data.extra) is .Some(at) {
+        let saved = books.extras.all[at].saved
+        if saved.contains("minecraft:instrument") { return choice(HORN_TYPES, plain_name(pd_str(saved, "minecraft:instrument"))) }
+    }
+    .Some(0)
+}
+
+/// A knowledge book is spent before validation. A missing recipe prevents the whole award.
+/// @derived net/minecraft/world/item/KnowledgeBookItem.use
+priv fn read_recipes(mut conn: ConnState, held: ItemStack, books: BookStore) -> str {
+    let at = conn.held_slot.to_u64()
+    if conn.game_mode != 1 {
+        conn.hotbar[at].count -= 1
+        if conn.hotbar[at].count <= 0 { conn.hotbar[at] = ItemStack.empty() }
+        sync_hotbar_slot(mut conn, at, books)
+    }
+    let .Some(extra) = books.extras.at(held.data.extra) else { return "FAIL" }
+    let saved = books.extras.all[extra].saved
+    let .Some(.List { list }) = saved.get_view("minecraft:recipes") else { return "FAIL" }
+    let recipes: Vec<str> = []
+    for row in list.items.view_of() {
+        let .String { v } = row else { return "FAIL" }
+        let key = full_id(v)
+        if !books.recipes.names.contains(key) { return "FAIL" }
+        recipes.push(key)
+    }
+    if recipes.is_empty() { return "FAIL" }
+    let _ = unlock_recipes(mut conn, recipes.view_of(), books.recipes)
+    used(mut conn, held)
+    "CONSUME"
+}
+
+/// @derived net/minecraft/world/item/SpyglassItem.use
+/// @derived net/minecraft/world/item/InstrumentItem.use
+/// @derived net/minecraft/world/item/WrittenBookItem.use
+fn use_handheld(mut slots: Vec<SessionSlot>, si: u64, host: WorldHost) -> Option<str> {
+    let held = held_stack(slots[si].conn)
+    if held.is_empty() { return .None }
+    if open_held_book(mut slots[si].conn) { return .Some("CONSUME") }
+    let name = item_name_1211(held.item_id)
+    if name == "knowledge_book" { return .Some(read_recipes(mut slots[si].conn, held, host.books)) }
+    if name == "goat_horn" {
+        if cooling(slots[si].conn, held.item_id) { return .Some("FAIL") }
+        let .Some(sound) = horn_sound(held, host.books) else { return .Some("FAIL") }
+        delay_item(mut slots[si].conn, held.item_id, use_ticks(held.item_id))
+        sound_at_player(mut slots, si, "item.goat_horn.sound.$sound", SOURCE_PLAYERS, 16.0f32, 1.0f32)
+    } else if name == "spyglass" {
+        sound_at_player(mut slots, si, "item.spyglass.use", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+    } else { return .None }
+    slots[si].conn.draw_ticks = 0
+    used(mut slots[si].conn, held)
+    .Some("CONSUME")
+}
+
+/// @derived net/minecraft/world/item/SpyglassItem.releaseUsing
+/// @derived net/minecraft/world/item/SpyglassItem.finishUsingItem
+fn end_handheld(mut slots: Vec<SessionSlot>, si: u64) -> bool {
+    let name = item_name_1211(held_stack(slots[si].conn).item_id)
+    if name != "spyglass" && name != "goat_horn" { return false }
+    if name == "spyglass" && slots[si].conn.draw_ticks >= 0 {
+        sound_at_player(mut slots, si, "item.spyglass.stop_using", SOURCE_PLAYERS, 1.0f32, 1.0f32)
+    }
+    stop_using(mut slots[si].conn)
+    true
+}
+
+test "an instrument cools across slots and a spyglass stays in use for its full duration" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    let horn = stack_named("goat_horn", 1)
+    slots[0].conn.hotbar[0] = horn
+    assert use_handheld(mut slots, 0u64, host) == .Some("CONSUME")
+    assert end_handheld(mut slots, 0u64)
+    slots[0].conn.hotbar[1] = horn
+    slots[0].conn.held_slot = 1i16
+    assert use_handheld(mut slots, 0u64, host) == .Some("FAIL")
+    assert cooling(slots[0].conn, horn.item_id)
+    slots[0].conn.hotbar[1] = stack_named("spyglass", 1)
+    assert use_handheld(mut slots, 0u64, host) == .Some("CONSUME")
+    slots[0].conn.draw_ticks = 1199
+    step_drinking(mut slots, mut host)
+    assert using_flags(slots[0].conn) == 1u8
+    slots[0].conn.draw_ticks += 1
+    step_drinking(mut slots, mut host)
+    assert using_flags(slots[0].conn) == 0u8
+    assert slots[0].conn.hotbar[1].count == 1
+    host.release()
+}
