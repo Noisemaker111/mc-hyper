@@ -80,6 +80,13 @@ pub fn retell_using(mut conn: ConnState) {
     send_packet(mut conn, S2C_SET_ENTITY_DATA, out.view_of())
 }
 
+/// @derived net/minecraft/world/entity/player/Player.DATA_PLAYER_ABSORPTION_ID
+priv fn write_absorption(mut out: std.bytes.Bytes, amount: f32) {
+    out.push_byte(15u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, amount)
+}
+
 /// Health, and the hand in use and the swirls when there are any, for someone who has just come to
 /// see this player.
 ///
@@ -97,6 +104,7 @@ pub fn player_body_packet(conn: ConnState) -> Vec<u8> {
     write_f32_be(mut out, conn.health)
     if !visible_swirls(conn.effects.view_of()).is_empty() { write_swirls(mut out, conn.effects.view_of()) }
     if conn.shown_ambient { write_ambience(mut out, true) }
+    if conn.absorption != 0.0f32 { write_absorption(mut out, conn.absorption) }
     out.push_byte(0xffu8)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -179,6 +187,10 @@ pub fn tell_body(mut slots: Vec<SessionSlot>, i: u64) {
     if slots[i].conn.arrows != slots[i].conn.shown_arrows {
         slots[i].conn.shown_arrows = slots[i].conn.arrows
         write_arrow_count(mut out, slots[i].conn.arrows)
+    }
+    if slots[i].conn.absorption != slots[i].conn.shown_absorption {
+        slots[i].conn.shown_absorption = slots[i].conn.absorption
+        write_absorption(mut out, slots[i].conn.absorption)
     }
     if out.len() > bare {
         out.push_byte(0xffu8)
