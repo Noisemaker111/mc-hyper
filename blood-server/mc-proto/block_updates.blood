@@ -442,8 +442,8 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
         }
     }
     // One of these with nothing to hold it waits for its tick, whichever neighbour changed.
-    if reach_kind(state) != 0u8 && kind != ACTS_DRIPSTONE && !supported_at(host, DIM_OVERWORLD, pos, state) { return state }
-    if shaped_by_kind(mut host, pos, kind, state, side, other) is .Some(next) { return next }
+    if mc_rules.reach_kind(state) != 0u8 && kind != ACTS_DRIPSTONE && !supported_at(host, DIM_OVERWORLD, pos, state) { return state }
+    if mc_rules.shaped_by_kind(mut host, rule_pos(pos), kind, state, side, other) is .Some(next) { return next }
     if kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY { return vine_shape(mut host, pos, kind, state, side, other) }
     // A stem, a chorus flower and a stalactite seen from the side wait for their tick, whichever side told them.
     if kind == ACTS_DRIPLEAF_STEM || kind == ACTS_CHORUS_FLOWER || kind == ACTS_DRIPSTONE && side != UP && side != DOWN { return state }
@@ -463,7 +463,7 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
 priv fn wakes_water(host: WorldHost, pos: mc_world.BlockPos, kind: u16, state: u32, side: u64) -> bool {
     if kind == ACTS_TALL_SEAGRASS || kind == ACTS_VINE_HEAD || kind == ACTS_VINE_BODY { return false }
     let name: str = mc_world.state_name(state)
-    let looks_first: bool = (kind == ACTS_BIG_DRIPLEAF || is_live_coral(kind)) && side == coral_root(kind, state) || name == "minecraft:seagrass" || name == "minecraft:sea_pickle"
+    let looks_first: bool = (kind == ACTS_BIG_DRIPLEAF || mc_rules.is_live_coral(kind)) && side == mc_rules.coral_root(kind, state) || name == "minecraft:seagrass" || name == "minecraft:sea_pickle"
     !looks_first || supported_at(host, DIM_OVERWORLD, pos, state)
 }
 
@@ -520,23 +520,7 @@ priv fn vine_shape(mut host: WorldHost, pos: mc_world.BlockPos, kind: u16, state
 /// What a note block at `pos` plays: the head on it, or else the block under it.
 ///
 /// @derived net/minecraft/world/level/block/NoteBlock.setInstrument
-pub fn note_tune(host: WorldHost, pos: mc_world.BlockPos) -> str {
-    let above: str = tune_of(get_block_or_air(host, step(pos, UP)))
-    if above.ends_with("+") { return above[0u64..above.len() - 1u64].clone() }
-    let below: str = tune_of(get_block_or_air(host, step(pos, DOWN)))
-    if below.ends_with("+") { "harp" } else { below }
-}
-
-/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.instrument
-priv fn tune_of(state: u32) -> str {
-    let lo: u64 = 0u64
-    let hi: u64 = NOTE_RUN_START.len()
-    while lo + 1u64 < hi {
-        let mid: u64 = (lo + hi) / 2u64
-        if NOTE_RUN_START[mid] <= state { lo = mid } else { hi = mid }
-    }
-    nth_word(NOTE_TUNES_1211, NOTE_RUN_TUNE[lo].to_u64())
-}
+pub fn note_tune(host: WorldHost, pos: mc_world.BlockPos) -> str { mc_rules.note_tune(host, rule_pos(pos)) }
 
 /// Schedules a tick for the block at `pos`, unless it already waits for one.
 ///

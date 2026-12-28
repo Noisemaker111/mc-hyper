@@ -16,12 +16,12 @@ pub struct LightProps {
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLightBlock
 pub fn LightProps.new() -> LightProps {
     let table: Vec<u64> = Vec.filled<u64>(65536u64, 0u64)
-    let runs: u64 = LIGHT_RUN_START.len()
+    let runs: u64 = mc_rules.LIGHT_RUN_START.len()
     for r in 0u64..runs {
-        let from: u64 = LIGHT_RUN_START[r].to_u64()
-        let to: u64 = if r + 1u64 < runs { LIGHT_RUN_START[r + 1u64].to_u64() } else { 26684u64 }
+        let from: u64 = mc_rules.LIGHT_RUN_START[r].to_u64()
+        let to: u64 = if r + 1u64 < runs { mc_rules.LIGHT_RUN_START[r + 1u64].to_u64() } else { 26684u64 }
         for id in from..to {
-            table[id] = LIGHT_RUN_PROPS[r]
+            table[id] = mc_rules.LIGHT_RUN_PROPS[r]
         }
     }
     LightProps { table }
@@ -43,7 +43,7 @@ pub fn LightProps.differ(p: LightProps, a: u32, b: u32) -> bool {
 /// @derived net/minecraft/world/level/lighting/LightEngine.getLightBlockInto
 pub fn LightProps.gets_down(p: LightProps, above: u32, below: u32) -> bool {
     let over: u64 = p.table[above.to_u64()]
-    (over >> 4u32) & 15u64 < 15u64 && !closes(over, p.table[below.to_u64()], 0u32)
+    (over >> 4u32) & 15u64 < 15u64 && !mc_rules.closes(over, p.table[below.to_u64()], 0u32)
 }
 
 /// How bright the block itself shines.
@@ -56,7 +56,7 @@ pub fn LightProps.shines(p: LightProps, state: u32) -> i32 { (p.table[state.to_u
 /// @derived net/minecraft/world/level/lighting/LightEngine.getOpacity
 pub fn LightProps.lost(p: LightProps, from: u32, into: u32, dir: u32) -> Option<i32> {
     let to: u64 = p.table[into.to_u64()]
-    if closes(p.table[from.to_u64()], to, dir) { return .None }
+    if mc_rules.closes(p.table[from.to_u64()], to, dir) { return .None }
     .Some(((to >> 4u32) & 15u64).to_u32().to_i32())
 }
 
@@ -106,16 +106,6 @@ pub fn LightVolume.set_section(mut v: LightVolume, dx: u64, dz: u64, section_y: 
             }
         }
     }
-}
-
-/// Whether the faces two states turn to each other close the edge between them. `dir` points from
-/// the first to the second: down, up, north, south, west, east.
-///
-/// @derived net/minecraft/world/level/lighting/LightEngine.shapeOccludes
-priv fn closes(from: u64, to: u64, dir: u32) -> bool {
-    let a: u64 = (from >> (8u32 + 6u32 * dir)) & 63u64
-    let b: u64 = (to >> (8u32 + 6u32 * (dir ^ 1u32))) & 63u64
-    (a != 0u64 || b != 0u64) && (LIGHT_OCCLUDES[a] >> b.to_u32()) & 1u64 != 0u64
 }
 
 /// A queued cell: `y << 12 | z << 6 | x` in the volume.
@@ -174,7 +164,7 @@ priv fn spread(mut light: Vec<u8>, states: [u32], props: [u64], mut queue: Vec<u
             let cost: u8 = ((to >> 4u32) & 15u64).to_u8()
             let step: u8 = if cost == 0u8 { 1u8 } else { cost }
             if level <= step || level - step <= held { continue }
-            if closes(from, to, dir) { continue }
+            if mc_rules.closes(from, to, dir) { continue }
             light[n] = level - step
             queue.push(queued(nx, ny, nz))
         }
@@ -196,7 +186,7 @@ pub fn LightVolume.run(mut v: LightVolume, p: LightProps, has_sky: bool) {
             while y > 0u64 {
                 let i: u64 = (y - 1u64) * LIGHT_AREA + c
                 let here: u64 = p.table[v.states[i].to_u64()]
-                if (here >> 4u32) & 15u64 != 0u64 || closes(above, here, 0u32) { break }
+                if (here >> 4u32) & 15u64 != 0u64 || mc_rules.closes(above, here, 0u32) { break }
                 v.sky[i] = 15u8
                 above = here
                 y -= 1u64
@@ -285,7 +275,7 @@ pub fn sky_floor(sections: [LightSection], p: LightProps) -> i32 {
             s -= 1u64
             for down in 0u64..16u64 {
                 let here: u64 = p.table[sections[s].states[((15u64 - down) << 8u32) | c].to_u64()]
-                if (here >> 4u32) & 15u64 != 0u64 || closes(above, here, 0u32) {
+                if (here >> 4u32) & 15u64 != 0u64 || mc_rules.closes(above, here, 0u32) {
                     floor = sections[s].y * 16 + 16 - down.to_i64().to_i32()
                     break
                 }
@@ -380,7 +370,7 @@ priv fn open_down_to(v: LightVolume, p: LightProps, c: u64, height: u64) -> u64 
     let above: u64 = 0u64
     while y > 0u64 {
         let here: u64 = p.table[v.states[(y - 1u64) * LIGHT_AREA + c].to_u64()]
-        if (here >> 4u32) & 15u64 != 0u64 || closes(above, here, 0u32) { break }
+        if (here >> 4u32) & 15u64 != 0u64 || mc_rules.closes(above, here, 0u32) { break }
         above = here
         y -= 1u64
     }

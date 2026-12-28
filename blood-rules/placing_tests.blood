@@ -1,0 +1,30 @@
+namespace mc_rules
+
+test "placement reads support and the local collision shape" {
+    let world = WorldHost.new(0u8)
+    let floor = BlockPos { x: 8, y: 63, z: 8 }
+    let _ = world.cells.insert(floor, STONE_STATE)
+    let placed = predict_placing(mut world, Use { item: BLOCK_ITEM[1].to_i32(), pos: floor, face: UP, hit: (0.5, 1.0, 0.5), yaw: 0.0f32, pitch: 0.0f32, sneaking: false })
+    assert placed.len() == 1u64
+    assert placed[0].pos == step(floor, UP) && placed[0].state == STONE_STATE
+    assert put_in_body(world, placed.view_of(), [8.2, 64.0, 8.2], [8.8, 65.8, 8.8])
+    let torch = block_named("torch")
+    assert torch != AIR_STATE && supported_at(world, 0u8, step(floor, UP), torch)
+    let _ = world.cells.remove(floor)
+    assert !supported_at(world, 0u8, step(floor, UP), torch)
+}
+
+test "a gate swings away from the player and a button stays down" {
+    let gate = state_with_prop(block_named("oak_fence_gate"), "facing", "north")
+    let opened = hand_change(gate, 0.0f32) ?? AIR_STATE
+    assert property_of(opened, "open") == "true"
+    assert property_of(opened, "facing") == "south"
+    let shut = hand_change(opened, 180.0f32) ?? AIR_STATE
+    assert property_of(shut, "open") == "false" && property_of(shut, "facing") == "south"
+    let button = block_named("stone_button")
+    let pressed = hand_change(button, 0.0f32) ?? AIR_STATE
+    assert property_of(pressed, "powered") == "true"
+    assert release_ticks_1211(pressed.to_u16()) == 20i64
+    assert hand_change(pressed, 0.0f32) == .Some(pressed)
+    assert hand_change(block_named("iron_door"), 0.0f32) is .None
+}

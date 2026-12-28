@@ -1,0 +1,33 @@
+/// Immediate block changes on a player's first use, before trying the item in hand.
+namespace mc_rules
+
+/// A gate opens away from the player. Doors and trapdoors retain their facing.
+/// @derived net/minecraft/world/level/block/FenceGateBlock.useWithoutItem
+pub fn swing_open(state: u32, yaw: f32) -> u32 {
+    let open = is_on(state, "open")
+    let next = set_flag(state, "open", !open)
+    if block_kind(state) == KIND_GATE && !open {
+        let looking = facing_ahead(yaw)
+        if side_of(property_of(state, "facing")) == opposite(looking) {
+            next = set_property(next, "facing", side_name(looking))
+        }
+    }
+    next
+}
+
+/// Only changes the client makes immediately. The server owns e.g. a lever's power and a note block's note.
+/// @derived net/minecraft/world/level/block/ButtonBlock.useWithoutItem
+/// @derived net/minecraft/world/level/block/RepeaterBlock.useWithoutItem
+/// @derived net/minecraft/world/level/block/ComparatorBlock.useWithoutItem
+pub fn hand_change(state: u32, yaw: f32) -> Option<u32> {
+    if state.to_u64() >= VANILLA_1211_STATE_COUNT { return .None }
+    if (vanilla_shape_facts(state) >> FACT_HAND_OPENS) & 1u64 != 0u64 {
+        return .Some(swing_open(state, yaw))
+    }
+    let kind = update_kind(state)
+    if kind == ACTS_BUTTON || kind == ACTS_REPEATER || kind == ACTS_COMPARATOR {
+        let (next, stops) = use_result_1211(state.to_u16())
+        if stops { return .Some(next.to_u32()) }
+    }
+    .None
+}

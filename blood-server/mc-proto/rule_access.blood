@@ -1,0 +1,40 @@
+/// Bridge between the live world (including modded states) and shared placement.
+namespace mc_proto
+
+fn rule_pos(pos: mc_world.BlockPos) -> mc_rules.BlockPos {
+    mc_rules.BlockPos { x: pos.x, y: pos.y, z: pos.z }
+}
+
+fn server_pos(pos: mc_rules.BlockPos) -> mc_world.BlockPos {
+    mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z }
+}
+
+impl mc_rules.BlockAccess for WorldHost {
+    fn cell(host: WorldHost, dim: u8, pos: mc_rules.BlockPos) -> Option<u32> {
+        let .Ok(state) = try host.get_block_in_dim(dim, server_pos(pos)) else { return .None }
+        .Some(state)
+    }
+    fn current_cell(host: WorldHost, pos: mc_rules.BlockPos) -> u32 { get_block_or_air(host, server_pos(pos)) }
+    fn dimension_id(host: WorldHost) -> u8 { host.tick_sched.dim }
+    fn world_version(host: WorldHost) -> i32 { host.begun_in }
+    fn connection_bits(host: WorldHost, state: u32) -> u64 { state_links(host.books.pack.facts, state) }
+    fn action_bits(host: WorldHost, state: u32) -> u16 { state_acts(host.books.pack.facts, state) }
+    fn collision_at_origin(host: WorldHost, mut boxes: Vec<mc_rules.Box>, state: u32) {
+        if host.books.pack.facts.of(state) is .Some(_) {
+            let local: Vec<Box> = []
+            push_boxes(mut local, host.books.pack.facts, state, mc_world.BlockPos { x: 0, y: 0, z: 0 }, false)
+            for b in local.view_of() { boxes.push(mc_rules.Box { lo: b.lo, hi: b.hi }) }
+        } else {
+            mc_rules.push_boxes(mut boxes, state, mc_rules.BlockPos { x: 0, y: 0, z: 0 }, false)
+        }
+    }
+    fn comparator(host: WorldHost, pos: mc_rules.BlockPos) -> i32 { comparator_output(host, server_pos(pos)) }
+    fn viewers(host: WorldHost, pos: mc_rules.BlockPos) -> i32 { lid_viewers(host, server_pos(pos)) }
+    fn surface(host: WorldHost, x: i32, z: i32) -> i32 { host.surface_y_at(x, z) }
+    fn emission(host: WorldHost, state: u32) -> i32 { host.light_props.shines(state) }
+    fn light_loss(host: WorldHost, from: u32, into: u32, dir: u32) -> Option<i32> { host.light_props.lost(from, into, dir) }
+    fn roll(mut host: WorldHost, bound: i32) -> i32 { java_next_int(mut host.dice, bound) }
+    fn schedule(mut host: WorldHost, pos: mc_rules.BlockPos, state: u32, delay: i64, priority: i8) {
+        tick_later(mut host, server_pos(pos), state, delay, priority)
+    }
+}

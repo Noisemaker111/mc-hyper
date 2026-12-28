@@ -16,8 +16,8 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
     if existing_res is .Ok(under) && use_item_on(mut slots, actor_idx, clicked, face, under, sequence, mut host) { return }
     let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
     let held: ItemStack = if hs < slots[actor_idx].conn.hotbar.len() { slots[actor_idx].conn.hotbar[hs] } else { ItemStack.empty() }
-    let row: Option<u64> = if held.is_empty() { .None } else { placing_row(held.item_id) }
-    if row is .Some(at) && nth_word(PLACING_CLASSES, PLACING_HOW[at].to_u64()) != "PlaceOnWaterBlockItem" && put_block(mut slots, actor_idx, clicked, face, cursor, sequence, at, held, mut host) {
+    let row: Option<u64> = if held.is_empty() { .None } else { mc_rules.placing_row(held.item_id) }
+    if row is .Some(at) && nth_word(mc_rules.PLACING_CLASSES, mc_rules.PLACING_HOW[at].to_u64()) != "PlaceOnWaterBlockItem" && put_block(mut slots, actor_idx, clicked, face, cursor, sequence, at, held, mut host) {
         used(mut slots[actor_idx].conn, held)
         click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", clicked, held)
         return
@@ -34,8 +34,8 @@ fn place_held_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_wor
 fn place_on_water(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let held: ItemStack = held_stack(slots[actor_idx].conn)
     if held.is_empty() { return false }
-    let .Some(row) = placing_row(held.item_id) else { return false }
-    if nth_word(PLACING_CLASSES, PLACING_HOW[row].to_u64()) != "PlaceOnWaterBlockItem" { return false }
+    let .Some(row) = mc_rules.placing_row(held.item_id) else { return false }
+    if nth_word(mc_rules.PLACING_CLASSES, mc_rules.PLACING_HOW[row].to_u64()) != "PlaceOnWaterBlockItem" { return false }
     let .Some(met) = looked_at(slots[actor_idx].conn, host, true) else { return true }
     let _ = put_block(mut slots, actor_idx, step(met.pos, UP), met.side.to_i64().to_i32(), (0.5f32, 0.5f32, 0.5f32), NO_SEQUENCE, row, held, mut host)
     true
@@ -45,22 +45,22 @@ fn place_on_water(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
 priv fn put_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), sequence: i32, row: u64, held: ItemStack, mut host: WorldHost) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let dim: u8 = slots[actor_idx].conn.dimension
     let creative: bool = slots[actor_idx].conn.game_mode == 1
-    let click = Placing {
-        pos: clicked,
+    let click = mc_rules.Placing {
+        pos: rule_pos(clicked),
         face: if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() },
         hit: (cursor.0.to_f64(), cursor.1.to_f64(), cursor.2.to_f64()),
         yaw: slots[actor_idx].conn.yaw,
         pitch: slots[actor_idx].conn.pitch,
         sneaking: slots[actor_idx].conn.sneaking,
         into: true,
-        held: PLACING_BLOCK[row].to_u32(),
+        held: mc_rules.PLACING_BLOCK[row].to_u32(),
     }
     let master: bool = creative && host.is_operator(slots[actor_idx].conn)
     host.swap_dim(dim)
-    let formed: Option<(Placing, u32)> = if lands_at(host, click) is .Some(landed) { put_down(mut host, landed, row, master) } else { .None }
+    let formed: Option<(mc_rules.Placing, u32)> = if mc_rules.lands_at(host, click) is .Some(landed) { mc_rules.put_down(mut host, landed, row, master) } else { .None }
     host.swap_dim(dim)
     let .Some((spot, form)) = formed else { return false }
-    let pos: mc_world.BlockPos = spot.pos
+    let pos: mc_world.BlockPos = server_pos(spot.pos)
     let state: u32 = placed_as_held(mut host.books, host.begun_in, held, form)
     if someone_in(slots, host, dim, pos, state) { return false }
     let .Ok(was) = try host.get_block_in_dim(dim, pos) else { return false }
@@ -102,7 +102,7 @@ priv fn put_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world
         let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
         slots[actor_idx].conn.hotbar[hs].count -= 1
         if slots[actor_idx].conn.hotbar[hs].count <= 0 { slots[actor_idx].conn.hotbar[hs] = ItemStack.empty() }
-        if nth_word(PLACING_CLASSES, PLACING_HOW[row].to_u64()) == "SolidBucketItem" { slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id: ITEM_BUCKET, count: 1 } }
+        if nth_word(mc_rules.PLACING_CLASSES, mc_rules.PLACING_HOW[row].to_u64()) == "SolidBucketItem" { slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id: ITEM_BUCKET, count: 1 } }
         sync_hotbar_slot(mut slots[actor_idx].conn, hs, host.books)
     }
     broadcast_block_update(mut slots, actor_idx, pos, placed, sequence, host)

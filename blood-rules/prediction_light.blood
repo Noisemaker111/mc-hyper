@@ -1,0 +1,24 @@
+/// The client's small prediction world looks up the few cells it visits without expanding a whole level's light table.
+namespace mc_rules
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLightBlock
+fn light_at(state: u32) -> u64 {
+    if state.to_u64() >= VANILLA_1211_STATE_COUNT { return 0u64 }
+    let lo = 0u64
+    let hi = LIGHT_RUN_START.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if LIGHT_RUN_START[mid].to_u32() <= state { lo = mid } else { hi = mid }
+    }
+    LIGHT_RUN_PROPS[lo]
+}
+
+/// Whether the faces two states turn to each other close the edge between them. `dir` points from
+/// the first to the second: down, up, north, south, west, east.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.shapeOccludes
+pub fn closes(from: u64, to: u64, dir: u32) -> bool {
+    let a: u64 = (from >> (8u32 + 6u32 * dir)) & 63u64
+    let b: u64 = (to >> (8u32 + 6u32 * (dir ^ 1u32))) & 63u64
+    (a != 0u64 || b != 0u64) && (LIGHT_OCCLUDES[a] >> b.to_u32()) & 1u64 != 0u64
+}
