@@ -1,0 +1,91 @@
+name: atm10
+# ATM10's own list and score (truth-pack/atm10), each on a 16 GB machine of GitHub's.
+# `record` asks stock NeoForge and keeps its answers as an artifact; the recorder commits them in a pull request of their own.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: record or score
+        default: score
+      families:
+        description: record only these families (comma-separated); all when empty
+        default: ''
+  push:
+    branches: [hyper-v1, t3/atm10-record]
+    paths: ['blood-*/**', 'truth-pack/atm10/**', '.github/workflows/atm10.yml']
+permissions:
+  contents: read
+jobs:
+  record:
+    if: github.ref_name == 't3/atm10-record' || inputs.job == 'record'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.mmt
+          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      - name: Room past this machine's 16 GB
+        run: sudo fallocate -l 16G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
+      - name: Ask stock NeoForge
+        env:
+          FAMILIES: ${{ inputs.families }}
+        run: bun truth-pack/atm10/record.ts "$FAMILIES"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atm10-recorded
+          path: |
+            truth-pack/atm10/recorded
+            .runs/atm10-record/server.log
+          include-hidden-files: true
+          if-no-files-found: warn
+  score:
+    if: github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    concurrency:
+      group: atm10-score
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.mmt
+          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      - name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Room past this machine's 16 GB
+        run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
+      - name: Ask our server
+        run: bun truth-pack/atm10/score.ts --out "$RUNNER_TEMP/out"
+      - name: Publish trunk's score
+        if: github.ref_name == 'hyper-v1'
+        run: |
+          cd "$RUNNER_TEMP/out"
+          git init -q -b score-atm10 . && git add . && git -c user.name=atm10 -c user.email=atm10@localhost commit -qm "ATM10 score at ${GITHUB_SHA::9}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" score-atm10
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atm10-ours
+          path: |
+            .runs/atm10-score/server*.log
+            .runs/atm10-score/ours.json
+          include-hidden-files: true
+          if-no-files-found: warn
