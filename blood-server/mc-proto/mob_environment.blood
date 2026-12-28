@@ -22,14 +22,7 @@ pub struct MobExposure {
 priv const MOB_AIR: i32 = 300
 
 /// @derived net/minecraft/world/entity/LivingEntity.canBreatheUnderwater
-priv fn breathes_water(kind: u8) -> bool {
-    if mob_is_undead(kind) { return true }
-    match mc_tick.mob_kind_name(kind) {
-        "axolotl" | "frog" | "guardian" | "elder_guardian" | "turtle" | "glow_squid" | "cod" | "pufferfish" | "salmon" | "squid"
-        | "tropical_fish" | "tadpole" | "armor_stand" | "iron_golem" | "dolphin" => true,
-        _ => false,
-    }
-}
+priv fn breathes_water(kind: u8) -> bool { !mc_world.kind_is(mc_tick.mob_kind_entity_type(kind), mc_world.KIND_DROWNS) }
 
 /// Air runs out under water and comes back four times as fast above it. Every change is told, and
 /// brings a fresh look at the mob with it. Whether it is drowning.
@@ -111,21 +104,21 @@ priv fn catches_sun(mut host: WorldHost, mi: u64, eid: i32, kind: u8, x: f64, y:
     on.len() < 4u64 || on[3u64].is_empty()
 }
 
-/// Blocks fallen beyond what the mob can take: the light and the sure-footed take nothing, horses
-/// half.
+/// What a fall of `fallen` blocks takes from a kind that lands on something as hard as `ground` says: nothing from the light and
+/// sure-footed, less from frogs and goats, and from llamas nothing under six blocks.
 ///
-/// @derived net/minecraft/world/entity/LivingEntity.causeFallDamage
-priv fn mob_fall_damage(kind: u8, fallen: f32, ground: u16) -> i32 {
-    if kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_CAT || kind == mc_tick.MOB_KIND_PARROT
-        || kind == mc_tick.MOB_KIND_IRON_GOLEM {
-        return 0
-    }
-    let softness: f32 = if (ground & FACT_SLIME) != 0u16 { 0.0f32 } else if (ground & FACT_SOFT) != 0u16 { 0.2f32 } else { 1.0f32 }
-    let felt: f32 = if kind == mc_tick.MOB_KIND_HORSE { fallen * 0.5f32 } else { fallen }
-    let past: f32 = (felt - 3.0f32) * softness
-    if past <= 0.0f32 { return 0 }
-    let whole: i32 = floor_f64_i32(past.to_f64())
-    if whole.to_f32() < past { whole + 1 } else { whole }
+/// @derived net/minecraft/world/entity/LivingEntity.calculateFallDamage
+pub fn mob_fall_damage(kind: u8, fallen: f32, ground: u16) -> i32 {
+    let id: i32 = mc_tick.mob_kind_entity_type(kind)
+    if mc_world.kind_is_proof(id, DAMAGE_TYPE_FALL) { return 0 }
+    let hardness: f32 = if ground & FACT_SLIME != 0u16 { 0.0f32 } else if ground & FACT_SOFT != 0u16 { 0.2f32 } else { 1.0f32 }
+    let safe: f32 = (mc_world.kind_attribute(id, ATTR_SAFE_FALL) ?? 3.0).to_f32()
+    let past: f64 = ((fallen - safe) * hardness).to_f64() * (mc_world.kind_attribute(id, ATTR_FALL_DAMAGE) ?? 1.0)
+    let whole: i32 = 0 - floor_f64_i32(0.0 - past)
+    let name: str = mc_tick.mob_kind_name(kind)
+    let spared: i32 = if name == "goat" { 10 } else if name == "frog" { 5 } else { 0 }
+    if fallen < 6.0f32 && (name == "llama" || name == "trader_llama") { return 0 }
+    std.num.max(whole - spared, 0)
 }
 
 /// @derived net/minecraft/world/level/Level.getBlockState

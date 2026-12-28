@@ -16,6 +16,8 @@ priv const ATTR_MAX_ABSORPTION: i32 = 17
 priv const ATTR_MAX_HEALTH: i32 = 18
 priv const ATTR_MOVEMENT_SPEED: i32 = 21
 priv const ATTR_OXYGEN_BONUS: i32 = 22
+priv const ATTR_FALL_DAMAGE: i32 = 10
+priv const ATTR_SAFE_FALL: i32 = 23
 
 /// One change to one attribute: added to the base (0), adding a share of that sum (1), or multiplying the total (2).
 ///
@@ -184,7 +186,7 @@ pub fn step_player_attributes(mut slots: Vec<SessionSlot>, si: u64) {
 ///
 /// @derived net/minecraft/server/level/ServerEntity.sendPairingData
 pub fn attributes_at_sight(begun_in: i32, kind: u8, lived: u32) -> bool {
-    if begun_in < VERSIONED_SINCE { return attribute_row(LIVING_ATTRIBUTES_1211, mc_tick.mob_kind_name(kind)).is_some() }
+    if begun_in < VERSIONED_SINCE { return mc_world.kind_is(mc_tick.mob_kind_entity_type(kind), mc_world.KIND_LIVES) }
     lived >= MOB_SPEED_TOLD_AT && kind < mc_tick.MOB_KIND_OTHERS
 }
 
@@ -194,6 +196,6 @@ pub fn attributes_at_sight(begun_in: i32, kind: u8, lived: u32) -> bool {
 pub fn mob_attributes_packet(eid: i32, kind: u8, rows: [MobEffect], wet: bool) -> Vec<u8> {
     let changes: Vec<AttributeChange> = []
     for e in mob_effect_list(rows, eid).view_of() { effect_changes(mut changes, e) }
-    let base: f64 = row_number((attribute_row(LIVING_ATTRIBUTES_1211, mc_tick.mob_kind_name(kind)) ?? "0.2 10 0").split(" ")[0])
+    let base: f64 = mc_world.kind_attribute(mc_tick.mob_kind_entity_type(kind), ATTR_MOVEMENT_SPEED) ?? 0.7
     attributes_packet(eid, [attribute_bytes(changes, ATTR_MOVEMENT_SPEED, base), if wet { attribute_bytes(changes, ATTR_OXYGEN_BONUS, 0.0) } else { [] }])
 }

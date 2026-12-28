@@ -1,0 +1,211 @@
+/// What a mob sounds like as it is, what it is worth, and the dice it rolls for itself. What each kind is to begin with is in
+/// `mc_world`'s tables; here is what its state makes of that.
+///
+/// @derived net/minecraft/world/entity/Mob
+namespace mc_proto
+
+/// The mob's own dice; `keep_dice` puts back what has been rolled.
+///
+/// @derived net/minecraft/world/entity/Entity.random
+pub fn mob_dice(host: WorldHost, mi: u64) -> JavaRandom { JavaRandom { seed: host.mobs.mobs.view_of().dice[mi] } }
+
+/// @derived net/minecraft/world/entity/Entity.random
+pub fn keep_dice(mut host: WorldHost, mi: u64, dice: JavaRandom) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.dice[mi] = dice.seed
+}
+
+/// The tags the mob came with or was given, those this server keeps no other way.
+///
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+pub fn mob_tags(host: WorldHost, mi: u64) -> anvil.NbtCompound {
+    let .Some(kept) = host.preserved_entity_nbt.get_view(host.mobs.mobs.view_of().id[mi]) else { return anvil.NbtCompound.new() }
+    let root = anvil.decode_nbt(kept.view_of()) catch { _ => return anvil.NbtCompound.new() }
+    root.value.clone()
+}
+
+/// Whether the mob in slot `mi` stands in water.
+///
+/// @derived net/minecraft/world/entity/Entity.isInWater
+priv fn mob_in_water(host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    state_around(host.books.pack.facts, mob_block(host, mv.x[mi], mv.y[mi], mv.z[mi])) & FACT_WATER != 0u16
+}
+
+/// What the mob in slot `mi` sounds like hurt or dying: the drowned and guardians by whether they are in water, a slime by its
+/// size, a turtle by its age.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getHurtSound
+/// @derived net/minecraft/world/entity/LivingEntity.getDeathSound
+pub fn mob_cry(host: WorldHost, mi: u64, died: bool) -> str {
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    let plain: str = mc_world.kind_voice(mc_tick.mob_kind_entity_type(kind), if died { 1u64 } else { 0u64 })
+    let what: str = if died { "death" } else { "hurt" }
+    match mc_tick.mob_kind_name(kind) {
+        "drowned" => if mob_in_water(host, mi) { "${plain}_water" } else { plain },
+        "guardian" | "elder_guardian" => if mob_in_water(host, mi) { plain.replace("_land", "") } else { plain },
+        "slime" | "magma_cube" => if cube_size(host, host.mobs.mobs.view_of().id[mi]) > 1 { plain.replace("_small", "") } else { plain },
+        "turtle" => if host.mobs.mobs.view_of().age[mi] < 0 { "${plain}_baby" } else { plain },
+        "goat" => if tag_is_on(mob_tags(host, mi), "IsScreamingGoat") { "entity.goat.screaming.$what" } else { plain },
+        _ => plain,
+    }
+}
+
+/// What the mob in slot `mi` is heard to say when nothing happens to it; empty when it holds its tongue. Some roll for it.
+///
+/// @derived net/minecraft/world/entity/Mob.getAmbientSound
+pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
+    let mv = host.mobs.mobs.view_of()
+    let plain: str = mc_world.kind_voice(mc_tick.mob_kind_entity_type(mv.kind[mi]), 2u64)
+    let young: bool = mv.age[mi] < 0
+    let in_love: bool = mv.in_love[mi] != 0u16
+    let health: f32 = mv.health[mi]
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        "drowned" | "dolphin" => if mob_in_water(host, mi) { "${plain}_water" } else { plain },
+        "guardian" | "elder_guardian" => if mob_in_water(host, mi) { plain.replace("_land", "") } else { plain },
+        "axolotl" => if mob_in_water(host, mi) { "entity.axolotl.idle_water" } else { plain },
+        "skeleton_horse" => if mob_in_water(host, mi) { "entity.skeleton_horse.ambient_water" } else { plain },
+        "turtle" => if grounded && !young && !mob_in_water(host, mi) { plain } else { "" },
+        "breeze" => if grounded { plain } else { "entity.breeze.idle_air" },
+        "polar_bear" => if young { "entity.polar_bear.ambient_baby" } else { plain },
+        "goat" => if tag_is_on(mob_tags(host, mi), "IsScreamingGoat") { "entity.goat.screaming.ambient" } else { plain },
+        "allay" => {
+            let held = read_stacks(mob_tags(host, mi), "HandItems", mut host.books)
+            if !held.is_empty() && !held[0u64].is_empty() { "entity.allay.ambient_with_item" } else { plain }
+        },
+        "bat" => {
+            // One new to the world hangs from the ceiling until it has found out whether there is one.
+            let flags: i64 = pd_int(mob_tags(host, mi), "BatFlags") ?? (if mv.lived[mi] == 0u32 { 1i64 } else { 0i64 })
+            if flags & 1i64 == 0i64 { return plain }
+            let dice = mob_dice(host, mi)
+            let still: bool = java_next_int(mut dice, 4) != 0
+            keep_dice(mut host, mi, dice)
+            if still { "" } else { plain }
+        },
+        "wolf" => {
+            let tags = mob_tags(host, mi)
+            if (pd_int(tags, "AngerTime") ?? 0i64) > 0i64 { return "entity.wolf.growl" }
+            let dice = mob_dice(host, mi)
+            let pants: bool = java_next_int(mut dice, 3) == 0
+            keep_dice(mut host, mi, dice)
+            if !pants { plain } else if tags.contains("Owner") && health < 20.0f32 { "entity.wolf.whine" } else { "entity.wolf.pant" }
+        },
+        "cat" => {
+            if !mob_tags(host, mi).contains("Owner") { return plain }
+            if in_love { return "entity.cat.purr" }
+            let dice = mob_dice(host, mi)
+            let purrs: bool = java_next_int(mut dice, 4) == 0
+            keep_dice(mut host, mi, dice)
+            if purrs { "entity.cat.purreow" } else { "entity.cat.ambient" }
+        },
+        "villager" => if mob_tags(host, mi).contains("SleepingX") { "" } else { plain },
+        _ => plain,
+    }
+}
+
+/// How loud the mob in slot `mi` is, and at what pitch this time: higher when young, a bat's a little lower than it rolled.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getVoicePitch
+/// @derived net/minecraft/world/entity/LivingEntity.getSoundVolume
+pub fn mob_pitch(mut host: WorldHost, mi: u64) -> (f32, f32) {
+    let mv = host.mobs.mobs.view_of()
+    let (kind, eid, young): (u8, i32, bool) = (mv.kind[mi], mv.id[mi], mv.age[mi] < 0)
+    let dice = mob_dice(host, mi)
+    let name: str = mc_tick.mob_kind_name(kind)
+    let cube: bool = name == "slime" || name == "magma_cube"
+    let swing: f32 = (next_float(mut dice) - next_float(mut dice)) * 0.2f32
+    keep_dice(mut host, mi, dice)
+    let (loud, _): (f32, i32) = mc_world.kind_loudness(mc_tick.mob_kind_entity_type(kind))
+    let pitch: f32 = swing + if young { 1.5f32 } else { 1.0f32 }
+    (if cube { 0.4f32 * cube_size(host, eid).to_f32() } else { loud }, if name == "bat" { pitch * 0.95f32 } else { pitch })
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.makeSound
+priv fn mob_says(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str) {
+    if name.is_empty() || host.mobs.mobs.view_of().no_ai[mi] & mc_tick.STILL_SILENT != 0u8 { return }
+    let (loud, pitch): (f32, f32) = mob_pitch(mut host, mi)
+    let mv = host.mobs.mobs.view_of()
+    play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(mv.kind[mi]), mv.x[mi], mv.y[mi], mv.z[mi], loud, pitch, 0)
+}
+
+/// @derived net/minecraft/world/entity/Entity.getSoundSource
+priv fn mob_sound_source(kind: u8) -> i32 { mc_world.kind_sound_source(mc_tick.mob_kind_entity_type(kind)) }
+
+/// Its cry as it is hurt or dies; one that was hurt is quiet for a while.
+///
+/// @derived net/minecraft/world/entity/Mob.playHurtSound
+pub fn mob_cries(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, died: bool) {
+    if !died { hush(mut host, mi) }
+    let cry: str = mob_cry(host, mi, died)
+    mob_says(mut slots, mut host, mi, cry)
+}
+
+/// @derived net/minecraft/world/entity/Mob.resetAmbientSoundTime
+priv fn hush(mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of_mut()
+    let (_, quiet): (f32, i32) = mc_world.kind_loudness(mc_tick.mob_kind_entity_type(mv.kind[mi]))
+    mv.unheard[mi] = -quiet
+}
+
+/// Every mob is heard now and then, the likelier the longer it has not been.
+///
+/// @derived net/minecraft/world/entity/Mob.baseTick
+priv fn step_idle_voices(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of_mut()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+        let dice = JavaRandom { seed: mv.dice[mi] }
+        let speaks: bool = java_next_int(mut dice, 1000) < mv.unheard[mi]
+        mv.dice[mi] = dice.seed
+        mv.unheard[mi] += 1
+        if !speaks { continue }
+        hush(mut host, mi)
+        let name: str = mob_idle_voice(mut host, mi)
+        mob_says(mut slots, mut host, mi, name)
+    }
+}
+
+/// The experience in the mob in slot `mi`: animals roll the world's dice for one to three, a slime is worth its size, a young
+/// zombie two and a half times a grown one, and each piece a monster wears one to three more unless it is sure to drop.
+///
+/// @derived net/minecraft/world/entity/Mob.getBaseExperienceReward
+pub fn mob_experience(mut host: WorldHost, mi: u64) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    let (kind, eid, young): (u8, i32, bool) = (mv.kind[mi], mv.id[mi], mv.age[mi] < 0)
+    let name: str = mc_tick.mob_kind_name(kind)
+    let (own, gear_counts): (i32, bool) = mc_world.kind_worth(mc_tick.mob_kind_entity_type(kind))
+    if own < 0 { return 1 + java_next_int(mut host.dice, 3) }
+    let worth: i32 = own
+    match name {
+        "slime" | "magma_cube" => {
+            // It is worth nothing until it has been given a size.
+            if mv.lived[mi] > 0u32 || mob_tags(host, mi).contains("Size") { worth = cube_size(host, eid) }
+        },
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => { if young { worth = (worth.to_f64() * 2.5).to_i32() } },
+        _ => {},
+    }
+    if worth == 0 || !gear_counts { return worth }
+    let tags = mob_tags(host, mi)
+    let chances: Vec<f32> = []
+    if tags.get_view("ArmorDropChances") is .Some(.List { list }) {
+        for c in list.items.view_of() { chances.push(if c is .Float { v } { v } else { 0.085f32 }) }
+    }
+    let on = read_stacks(tags, "ArmorItems", mut host.books)
+    let dice = mob_dice(host, mi)
+    for i in 0u64..on.len() {
+        if !on[i].is_empty() && (chances.get_cloned(i) ?? 0.085f32) <= 1.0f32 { worth += 1 + java_next_int(mut dice, 3) }
+    }
+    keep_dice(mut host, mi, dice)
+    worth
+}
+
+/// What the mob in slot `mi` leaves the player who killed it: its young nothing, but for the monsters'.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.dropExperience
+pub fn mob_worth(mut host: WorldHost, mi: u64) -> i32 {
+    let mv = host.mobs.mobs.view_of()
+    let fact: u32 = if mv.age[mi] < 0 { mc_world.KIND_YOUNG_DROP_EXPERIENCE } else { mc_world.KIND_DROPS_EXPERIENCE }
+    if !mc_world.kind_is(mc_tick.mob_kind_entity_type(mv.kind[mi]), fact) { return 0 }
+    mob_experience(mut host, mi)
+}

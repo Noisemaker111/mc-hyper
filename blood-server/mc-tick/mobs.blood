@@ -319,6 +319,12 @@ pub struct Mob {
     pub coat: u8
     /// Whether a pig wears a saddle.
     pub saddled: u8
+    /// Its own dice, as `java.util.Random` keeps them.
+    pub dice: u64
+    /// Ticks since it was last heard, from below zero while it is quiet.
+    ///
+    /// @derived net/minecraft/world/entity/Mob.ambientSoundTime
+    pub unheard: i32
 }
 
 /// `Mob.alive`: gone and its slot free, living, or lying dead for its last second.
@@ -610,6 +616,7 @@ pub fn MobPool.spawn_full(
     let place: u64 = std.f64.to_bits(x) ^ std.u64.rotate_left(std.f64.to_bits(z), 21u64)
     let rseed: u64 = pool.spawn_rng.next() ^ (place ^ (place >> 29u64))
     let ai_seed: u64 = if rseed == 0u64 { 0xCAFE_BABE_1234_5678u64 } else { rseed }
+    let dice: u64 = (ai_seed ^ (ai_seed >> 31u64)) & 0xFFFF_FFFF_FFFFu64
     let hostile: u8 = if mob_kind_is_hostile(kind) { 1u8 } else { 0u8 }
     let etype: i32 = mob_kind_entity_type(kind)
     let stillness: u8 = mob_kind_stillness(kind)
@@ -675,6 +682,8 @@ pub fn MobPool.spawn_full(
         mv.courting[reuse_idx] = 0u8
         mv.coat[reuse_idx] = coat
         mv.saddled[reuse_idx] = 0u8
+        mv.dice[reuse_idx] = dice
+        mv.unheard[reuse_idx] = 0
 
         let ev = pool.entities.view_of_mut()
         ev.id[reuse_idx] = eid.to_u32()
@@ -738,6 +747,8 @@ pub fn MobPool.spawn_full(
             courting: 0u8,
             coat,
             saddled: 0u8,
+            dice,
+            unheard: 0,
         })
         pool.entities.push(Entity {
             id: eid.to_u32(),
