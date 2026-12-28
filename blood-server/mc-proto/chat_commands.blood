@@ -149,7 +149,7 @@ pub fn coordinate(token: str, base: f64, middle: bool) -> Option<f64> {
 /// reply, since everybody hears it.
 ///
 /// @derived net/minecraft/commands/Commands.performCommand
-pub fn chat_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> Option<str> needs { std.sys.Clock } {
+pub fn chat_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<str> needs { std.sys.Clock } {
     let head: str = tokens[0]
     if head == "say" || head == "me" {
         let msg: str = after_words(line, 1u64)
@@ -172,8 +172,13 @@ pub fn chat_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec
         return .Some("")
     }
     if head == "title" { return .Some(title_command(actor, line, tokens, mut slots, host)) }
-    if head == "playsound" { return .Some(playsound_command(actor, tokens, mut slots, host)) }
-    if head == "stopsound" { return .Some(stopsound_command(actor, tokens, mut slots, host)) }
+    if head == "playsound" || head == "stopsound" {
+        let which = if head == "playsound" { 3u64 } else { 1u64 }
+        if which < tokens.len() && selects_nonplayers(tokens[which]) { return .Some(argument_failure("", line, "argument.player.entities", [])) }
+        host.command_value = .Some(0)
+        if head == "playsound" { return .Some(playsound_command(actor, tokens, mut slots, mut host)) }
+        return .Some(stopsound_command(actor, tokens, mut slots, mut host))
+    }
     .None
 }
 
@@ -252,11 +257,33 @@ priv fn sound_source(name: str) -> Option<i32> {
 /// @derived net/minecraft/resources/ResourceLocation.parse
 priv fn full_id(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
 
+/// A player argument rejects selectors which can include other entities, before
+/// looking up their targets. An explicit player type narrows an entity selector.
+/// @derived net/minecraft/commands/arguments/EntityArgument.parse
+priv fn selects_nonplayers(token: str) -> bool {
+    if token == "@e" || token == "@n" { return true }
+    if !(token.starts_with("@e[") || token.starts_with("@n[")) || !token.ends_with("]") { return false }
+    for option in split_outside(token[3u64..token.len() - 1u64].clone(), ',') {
+        let part = option.trim()
+        if part == "type=player" || part == "type=minecraft:player" { return false }
+    }
+    true
+}
+
+/// Both halves of a Java long are signed. Draw once for all listeners.
+/// @derived net/minecraft/util/RandomSource.nextLong
+@overflow(wrap)
+priv fn command_sound_seed(mut r: JavaRandom) -> i64 {
+    let hi = next_bits(mut r, 32u64)
+    let lo = next_bits(mut r, 32u64).to_u32().to_i32().to_i64()
+    (hi << 32u64).to_i64() + lo
+}
+
 /// `/playsound <sound> [<source> [<targets> [<x y z> [<volume> [<pitch> [<least volume>]]]]]]`. The
 /// sound goes by its name, so a resource pack's own sounds play too.
 ///
 /// @derived net/minecraft/server/commands/PlaySoundCommand.playSound
-priv fn playsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+priv fn playsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let usage: str = "Usage: /playsound <sound> <source> <targets> [<x> <y> <z>] [<volume>] [<pitch>] [<minVolume>]"
     if tokens.len() < 2u64 || tokens.len() == 5u64 || tokens.len() == 6u64 || tokens.len() > 10u64 { return usage }
     let .Some(source) = sound_source(if tokens.len() > 2u64 { tokens[2] } else { "master" }) else { return usage }
@@ -269,7 +296,7 @@ priv fn playsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<Sess
         .None => (host.spawn_x.floor(), host.spawn_y.floor(), host.spawn_z.floor()),
     }
     if tokens.len() > 6u64 {
-        let (.Some(ax), .Some(ay), .Some(az)) = (coordinate(tokens[4], x, true), coordinate(tokens[5], y, false), coordinate(tokens[6], z, true)) else { return usage }
+        let .Some((ax, ay, az)) = place_argument(tokens[4u64..7u64], asker_of(slots, actor, host)) else { return usage }
         x = ax
         y = ay
         z = az
@@ -281,6 +308,7 @@ priv fn playsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<Sess
     let (volume, pitch, least): (f64, f64, f64) = (set[0], set[1], set[2])
     if volume < 0.0 || pitch < 0.0 || pitch > 2.0 || least < 0.0 || least > 1.0 { return usage }
     let reach: f64 = if volume > 1.0 { 16.0 * volume } else { 16.0 }
+    let seed = command_sound_seed(mut host.dice)
     let heard: Vec<u64> = []
     for who in targets.view_of() {
         let dx: f64 = x - slots[who].conn.x
@@ -306,19 +334,20 @@ priv fn playsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<Sess
         write_i32_be(mut out, floor_f64_i32(az * 8.0))
         write_f32_be(mut out, loud.to_f32())
         write_f32_be(mut out, pitch.to_f32())
-        write_i64_be(mut out, sound_seed(slots, ax))
+        write_i64_be(mut out, seed)
         let packet = std.bytes.Bytes.into_vec(move out)
         send_packet(mut slots[who].conn, S2C_SOUND, packet.view_of())
         heard.push(who)
     }
-    if heard.is_empty() { return "The sound is too far away to be heard" }
-    told_of(slots, targets.view_of(), "Played sound ${full_id(tokens[1])} to %", "Played sound ${full_id(tokens[1])} to % players")
+    if heard.is_empty() { return refused("commands.playsound.failed", []) }
+    host.command_value = .Some(heard.len().to_i64().to_i32())
+    told_each(slots, targets.view_of(), "commands.playsound.success", [full_id(tokens[1]), "%"])
 }
 
 /// `/stopsound <targets> [<source>|*] [<sound>]`.
 ///
 /// @derived net/minecraft/server/commands/StopSoundCommand.stopSound
-priv fn stopsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, host: WorldHost) -> str {
+priv fn stopsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let usage: str = "Usage: /stopsound <targets> [<source>|*] [<sound>]"
     if tokens.len() < 2u64 || tokens.len() > 4u64 { return usage }
     let targets = match players_named(slots, tokens[1], actor, host) {
@@ -337,7 +366,10 @@ priv fn stopsound_command(actor: Option<u64>, tokens: [str], mut slots: Vec<Sess
     if !sound.is_empty() { write_string(mut out, sound) }
     let packet = std.bytes.Bytes.into_vec(move out)
     for who in targets.view_of() { send_packet(mut slots[who].conn, S2C_STOP_SOUND, packet.view_of()) }
+    host.command_value = .Some(targets.len().to_i64().to_i32())
     if one is .Some(_) {
-        if sound.is_empty() { "Stopped all '${tokens[2]}' sounds" } else { "Stopped sound '$sound' on source '${tokens[2]}'" }
-    } else if sound.is_empty() { "Stopped all sounds" } else { "Stopped sound '$sound'" }
+        if sound.is_empty() { worded("commands.stopsound.success.source.any", [tokens[2].clone()]) }
+        else { worded("commands.stopsound.success.source.sound", [sound.clone(), tokens[2].clone()]) }
+    } else if sound.is_empty() { worded("commands.stopsound.success.sourceless.any", []) }
+    else { worded("commands.stopsound.success.sourceless.sound", [sound.clone()]) }
 }
