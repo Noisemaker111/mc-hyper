@@ -1,0 +1,51 @@
+/// The block's liquid operations, separate from the sound and stack change of the bucket.
+namespace mc_proto
+
+fn Asking.route_liquids(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let op = thing.split("/")[0].clone()
+    if op != "block-canBeReplaced" && op != "block-placeLiquid" && op != "block-pickupBlock" { return false }
+    let start = a.at
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state = get_block_or_air(host, pos)
+    if op == "block-canBeReplaced" {
+        let by = asked_word(words, "by")
+        if by.is_empty() { a.at = start; return false }
+        let yes: Vec<str> = []
+        for name in by.split(",") {
+            if name != "water" && name != "lava" { out.push_byte(63u8); return true }
+            if drowned_by(host, state) { yes.push(name.clone()) }
+        }
+        out.push_str(asked_list(yes))
+        return true
+    }
+    let seed = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    asked_scene(mut host, mut slots, seed)
+    let seen: Map<str, str> = Map.new()
+    if op == "block-placeLiquid" {
+        let name = asked_word(words, "fluid")
+        if name != "water" && name != "lava" { asked_clear(mut host, mut slots); out.push_byte(63u8); return true }
+        let fluid = if name == "water" { FLUID_WATER } else { FLUID_LAVA }
+        let accepts = accepts_liquid(state, fluid, false)
+        let changed = place_liquid(mut host, pos, fluid, false)
+        seen.insert("answer", "${yes_no(accepts)},${yes_no(changed)}")
+    } else {
+        let id = pick_up_liquid(mut host, pos, false)
+        seen.insert("answer", if id == 0 { "empty" } else { "${item_name_1211(id)}*1" })
+    }
+    send_world_notes(mut slots, mut host)
+    let heard = heard_at_block(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() != 0u64 {
+        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+    true
+}
