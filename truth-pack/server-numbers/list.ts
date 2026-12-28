@@ -3,7 +3,9 @@
  * this repository says it has of it. A claim is only that: the `@derived` note over a function that names the vanilla one, a
  * packet's number, a rule that is read somewhere. What is right is for the answers to say (score.ts).
  */
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
@@ -45,6 +47,32 @@ export function claims(): (t: Thing) => boolean {
     if (kind === "block-entity" || kind === "block-entity-tick") return classes.has(where);
     return derived.has(where);
   };
+}
+
+/**
+ * Whether what we have of a thing is called by the server when it runs: `uncalled` when every function of ours that names the
+ * deciding vanilla method is one the compiler finds no way to from the server's `main`, `called` when there is a way to one of
+ * them (that it is taken for this very thing is not shown), and `unknown` when no function names that method.
+ */
+export function reach(): (t: Thing) => "called" | "uncalled" | "unknown" {
+  const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
+  if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
+  const r = spawnSync(blood, ["lint", "--dead", "--entry", "mchyper_blood.main"], { cwd: join(ROOT, "blood-server"), encoding: "utf8", maxBuffer: 1 << 28, timeout: 600_000 });
+  // `  <name>  <file>:<line> (<n> lines)`: a definition from its notes on, both those nothing uses and those only tests do.
+  const dead = new Map<string, [number, number][]>();
+  for (const m of r.stdout.matchAll(/^  \S.*?  (\S+\.blood):(\d+) \((\d+) lines?\)/gm)) dead.set(m[1]!, [...(dead.get(m[1]!) ?? []), [Number(m[2]), Number(m[2]) + Number(m[3])]]);
+  if (!/^(dead: |no dead )/m.test(r.stdout)) throw new Error(`the compiler does not say what the server calls (${r.status ?? "out of time"}):\n${(r.stdout + r.stderr).slice(-2000)}`);
+  const called = new Map<string, boolean>();
+  for (const dir of ["blood-server", "blood-worldgen", "blood-overworld"])
+    for (const f of new Bun.Glob("**/*.blood").scanSync(join(ROOT, dir))) {
+      if (f.endsWith("_tests.blood")) continue;
+      const ranges = [...dead].filter(([d]) => `${dir}/${f}`.endsWith(d)).flatMap(([, spans]) => spans);
+      readFileSync(join(ROOT, dir, f), "utf8").split("\n").forEach((line, i) => {
+        for (const m of line.matchAll(/net\/minecraft\/[\w/$.<>]+/g)) if (line.includes("@derived") && m[0].includes("."))
+          called.set(m[0], called.get(m[0]) || !ranges.some(([from, to]) => i + 1 >= from && i + 1 < to));
+      });
+    }
+  return ({ where }) => (called.has(where) ? (called.get(where) ? "called" : "uncalled") : "unknown");
 }
 
 if (import.meta.main) {
