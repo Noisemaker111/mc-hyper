@@ -1,6 +1,6 @@
 // The pack's server folder and the run of one server in it, for the recorder (stock) and the scorer (ours).
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, cpSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { jdk } from "../../tools/lib/fetch.ts";
 import { freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../../door-two/pack.ts";
@@ -39,12 +39,31 @@ function beside(dir: string) {
   must([join(dirname(jdk(21)), "jar"), "cf", join(dir, "mods", "mhask.jar"), "-C", classes, ".", "-C", source, "META-INF"]);
 }
 
+/** GB of this machine still free (with swap) and GB swapped out, on Linux. */
+function memory() {
+  let text: string;
+  try { text = readFileSync("/proc/meminfo", "utf8"); } catch { return undefined; }
+  const gb = (name: string) => Number(new RegExp(`${name}:\\s+(\\d+)`).exec(text)?.[1] ?? 0) / 1024 / 1024;
+  return { free: gb("MemAvailable") + gb("SwapFree"), swapped: gb("SwapTotal") - gb("SwapFree") };
+}
+
 /** Starts a server, keeps its log in `log`, and waits until it answers RCON. */
 export async function start(command: string[], dir: string, port: number, log: string, minutes: number, env: NodeJS.ProcessEnv = process.env) {
   writeFileSync(log, "");
   const child = spawn(command[0]!, command.slice(1), { cwd: dir, env });
   let ended: string | undefined;
   child.on("exit", (code, signal) => (ended = signal ?? `status ${code}`));
+  // A server that fills the machine takes GitHub's runner with it, and every answer held. It is killed while there is
+  // still room, and what it held is logged as it grows.
+  let starved = false, seen = 0;
+  const watch = setInterval(() => {
+    if (ended) return clearInterval(watch);
+    const held = memory();
+    if (!held) return;
+    if (Date.now() - seen > 120_000) (seen = Date.now()), console.log(`memory: ${held.free.toFixed(1)} GB free, ${held.swapped.toFixed(1)} GB swapped`);
+    if (held.free < 1.5 || held.swapped > 14) (starved = true), console.log(`the server is killed: ${held.free.toFixed(1)} GB free, ${held.swapped.toFixed(1)} GB swapped`), child.kill("SIGKILL");
+  }, 5000);
+  watch.unref();
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (d: Buffer) => appendFileSync(log, d));
   const from = Date.now();
   let rcon: Rcon | undefined;
@@ -62,7 +81,7 @@ export async function start(command: string[], dir: string, port: number, log: s
     for (let i = 0; i < 15 && !ended; i++) await Bun.sleep(1000);
     if (!ended) child.kill("SIGKILL");
   };
-  return { rcon, stop, ended: () => ended };
+  return { rcon, stop, ended: () => ended, starved: () => starved };
 }
 
 type Running = Awaited<ReturnType<typeof start>>;
@@ -90,9 +109,11 @@ export function asker(boot: () => Promise<Running>, until: number, stopped: stri
           if (!(e instanceof Stopped)) throw e;
           const why = `${e.stage.length === 1 ? e.stage[0] : `one of ${e.stage.length} from ${e.stage[0]}`}: ${e.message}${running.ended() ? ` (${running.ended()})` : ""}`;
           log(`THE SERVER STOPPED ANSWERING after ${answers.size} things, at ${why}`);
-          if (e.stage.length === 1) killers.add(e.stage[0]!), stops.push(why);
+          // A server out of room has held too much for too long: nothing on the stage is to blame.
+          if (running.starved()) log("out of memory: a fresh server goes on where this one stopped");
+          else if (e.stage.length === 1) killers.add(e.stage[0]!), stops.push(why);
           else for (const thing of e.stage) alone.add(thing);
-          if (!e.stage.length) stops.push(why);
+          if (!e.stage.length && !running.starved()) stops.push(why);
           await running.stop();
           running = undefined, restarts++;
         }
