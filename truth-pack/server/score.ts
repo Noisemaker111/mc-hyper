@@ -12,7 +12,7 @@
 // same server again without building it.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { arch, availableParallelism, homedir, platform, setPriority, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
@@ -30,11 +30,12 @@ import { overSocket, wireFacts } from "./socket.ts";
 
 const ROOT = resolve(HERE, "../.."), DRIVER = "blood-server/mc-proto/replay.blood";
 // Each round writes its own world; in memory where there is any, for the disk is shared.
-const SCRATCH = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+const SCRATCH = existsSync("/dev/shm") && statfsSync("/dev/shm").bavail * statfsSync("/dev/shm").bsize > 1 << 30 ? "/dev/shm" : tmpdir(); // a box's may hold 64 MB, which a few worlds fill
 const sha = (...parts: (string | Buffer)[]) => parts.reduce((h, p) => h.update(p), createHash("sha1")).digest("hex").slice(0, 16);
 
-/** A shell ends a command after five minutes without a word; this says first what it was doing. */
-const LIMIT = 285_000;
+/** A builder's shell ends a command after five minutes without a word; this says first what it was doing. GitHub's runners do not, and there a
+ * slow one is given the time to finish: a score is whole or it is none. */
+const LIMIT = process.env.GITHUB_ACTIONS ? 900_000 : 285_000;
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const doing = new Map<string, number>(), since = (t: number) => `${((performance.now() - t) / 1000).toFixed(1)} s`;
 /** A part of the work by its name: how long it took, or that it was this that failed. */
@@ -296,39 +297,50 @@ async function playWide(round: string, binary: string, shown: number, engines: R
   }
 }
 
-/** Plays rounds into one server, all of a machine's cores at it but for two while a round is played in real time. */
+/** One round on one throw of the dice; `wanted` says, when its turn comes, whether anybody still asks. */
+type Play = { round: string; luck: number; wanted?: () => boolean };
+/** Plays rounds into one server. */
 async function playAll(binary: string, stock: string, from: string, rounds: string[], shown: number, engines: Record<string, Engines> = {}, luck = 0, times: Record<string, Times> = {}): Promise<Result[]> {
   const out = new Map<string, Result[]>();
+  await playEach(binary, stock, from, rounds.map((round) => ({ round, luck })), shown, ({ round }, got) => out.set(round, got), engines, times);
+  return rounds.flatMap((r) => out.get(r)!);
+}
+/** All of a machine's cores at it but for two while a round is played in real time. */
+async function playEach(binary: string, stock: string, from: string, plays: Play[], shown: number, done: (play: Play, got: Result[]) => void, engines: Record<string, Engines> = {}, times: Record<string, Times> = {}) {
   // Each core plays and compares a round at a time, the longest first; one played in real time is as long as any.
   const size = (r: string) => (ROUNDS[r]?.socket ? Infinity : statSync(join(PACK, `${ROUNDS[r] ? "round" : "wide"}-${r}.json.gz`)).size);
-  const queue = [...rounds].sort((a, b) => size(b) - size(a) || 0);
-  const live = new Set(rounds.filter((r) => ROUNDS[r]?.socket)), workers = Math.min(availableParallelism(), 12, rounds.length);
+  const queue = [...plays].sort((a, b) => a.luck - b.luck || size(b.round) - size(a.round));
+  const live = new Set(plays.filter((p) => ROUNDS[p.round]?.socket)), workers = Math.min(availableParallelism(), 12, plays.length);
   let quiet = () => {};
   const played = new Promise<void>((done) => { quiet = done; });
   if (!live.size) quiet();
-  await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((done, fail) => {
+  await Promise.all(Array.from({ length: workers }, (_, i) => new Promise<void>((end, fail) => {
     const worker = new Worker(new URL(import.meta.url));
-    const next = () => { const r = queue.shift(); if (r) worker.postMessage([r, binary, stock, from, shown, luck]); else worker.terminate().then(() => done()); };
+    let at: Play | undefined;
+    const over = (p: Play) => { if (live.delete(p) && !live.size) quiet(); };
+    const next = () => {
+      while ((at = queue.shift()) && at.wanted?.() === false) over(at);
+      if (at) worker.postMessage([at.round, binary, stock, from, shown, at.luck]); else worker.terminate().then(() => end());
+    };
     worker.on("error", fail);
-    worker.on("message", ([r, got, spent, took]: [string, Result[], Record<string, Engines>, Record<string, Times>]) => { out.set(r, got); Object.assign(engines, spent); Object.assign(times, took); if (live.delete(r) && !live.size) quiet(); next(); });
+    worker.on("message", ([got, spent, took]: [Result[], Record<string, Engines>, Record<string, Times>]) => { done(at!, got); Object.assign(engines, spent); Object.assign(times, took); over(at!); next(); });
     if (i > 1 && i >= workers - 2) played.then(next); else next();
   })));
-  return rounds.flatMap((r) => out.get(r)!);
 }
 
 /** How many throws a missed feature gets, the first counted, and on how many of them it has to match. */
 const THROWS = 6, ENOUGH = 3;
-async function onOtherDice(first: Result[], again: (rounds: string[], luck: number) => Promise<Result[]>): Promise<Result[]> {
-  const hits = new Map(first.filter((r) => !r.matched).map((r) => [r.feature, 0])), began = performance.now();
-  for (let luck = 1; luck < THROWS; luck++) {
-    // What cannot reach it any more, or has, needs no other throw.
-    const open = [...hits].filter(([, n]) => n < ENOUGH && n + THROWS - luck >= ENOUGH).map(([f]) => f);
-    if (!open.length) break;
-    // The score has its limit: what there is no time to throw again stands as it fell first.
-    if (performance.now() + (performance.now() - began) / Math.max(1, luck - 1) > LIMIT - 40_000) { console.error(`no time for throw ${luck + 1}: ${open.length} missed features stand as they fell`); break; }
-    const got = new Map((await phase(`throw ${luck + 1} for ${open.length} missed features`, () => again([...new Set(open.map(family))], luck))).map((r) => [r.feature, r.matched]));
-    for (const f of open) if (got.get(f)) hits.set(f, hits.get(f)! + 1);
-  }
+async function onOtherDice(first: Result[], again: (plays: Play[], done: (play: Play, got: Result[]) => void) => Promise<unknown>): Promise<Result[]> {
+  const hits = new Map(first.filter((r) => !r.matched).map((r) => [r.feature, 0])), thrown = new Map<string, number>();
+  if (!hits.size) return first;
+  // What has reached it, or cannot any more, needs no other throw.
+  const open = (round: string) => [...hits].some(([f, n]) => family(f) === round && n < ENOUGH && n + THROWS - 1 - (thrown.get(round) ?? 0) >= ENOUGH);
+  const rounds = [...new Set([...hits.keys()].map(family))], plays = rounds.flatMap((round) => Array.from({ length: THROWS - 1 }, (_, n): Play => ({ round, luck: n + 1, wanted: () => open(round) })));
+  // All of a feature's throws count or the score is none: were they cut short by the clock, a slow machine would find less right than a fast one.
+  await phase(`throwing the dice again for ${hits.size} missed features`, () => again(plays, ({ round }, got) => {
+    thrown.set(round, (thrown.get(round) ?? 0) + 1);
+    for (const r of got) if (r.matched && hits.has(r.feature)) hits.set(r.feature, hits.get(r.feature)! + 1);
+  }));
   const by = [...hits].filter(([, n]) => n >= ENOUGH).map(([f]) => f);
   if (by.length) console.error(`matched on other throws, not on the first: ${by.join(" ")}`);
   return first.map((r) => ((hits.get(r.feature) ?? 0) >= ENOUGH ? { ...r, matched: true, wrong: [] } : r));
@@ -380,14 +392,13 @@ async function main() {
   let all = await phase("playing the recordings", () => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, engines, 0, times));
   // Late among all the others may be this machine; late by itself is the server, and counts.
   const late = [...new Set(all.filter((r) => r.wrong.some((w) => w.startsWith(LATE))).map((r) => family(r.feature)))];
-  // Without time for another whole start, what it did stands.
-  if (!doorTwo && late.length && performance.now() + Math.max(...late.map((r) => limitsOf(groupOf(r)).start)) < LIMIT - 20_000) {
+  if (!doorTwo && late.length) {
     const alone = await phase(`playing ${late.join(" ")} again, alone`, async () => { const out: Result[] = []; for (const r of late) out.push(...await playAll(server.binary, stock, from, [r], named.length ? 1000 : 6, engines, 0, times)); return out; });
     all = [...all.filter((r) => !late.includes(family(r.feature))), ...alone];
   }
   // One throw of the dice is one of many things the game may do, and stock's takes show only some of the others: what misses is thrown again,
   // and counts if it matches on at least half of the throws. What the server does wrong it does wrong on all. Door two's servers take minutes to start again.
-  if (!doorTwo) all = await onOtherDice(all, (rounds, luck) => playAll(server.binary, stock, from, rounds, named.length ? 1000 : 6, {}, luck));
+  if (!doorTwo) all = await onOtherDice(all, (plays, done) => playEach(server.binary, stock, from, plays, 0, done));
   const features = distinct(all.map((r) => ({ ...r, wrong: [...r.wrong] })), (f) => (groupOf(family(f)) === "plugins" ? "plugins" : "")); // a plugin that is missing is not the game's miss
   // A server that plays nothing here has no score here: it is this machine, or it does not start.
   if (!named.length && !doorTwo && !features.some((r) => r.matched)) throw new Error(`FAILED while playing the recordings: nothing matched. ${features[0].feature}: ${features[0].wrong[0]}`);
@@ -447,6 +458,6 @@ if (isMainThread) {
   const names = load<Names>("names");
   parentPort!.on("message", async ([r, binary, stock, from, shown, luck]) => {
     const engines: Record<string, Engines> = {}, times: Record<string, Times> = {};
-    parentPort!.postMessage([r, await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, times, luck)), engines, times]);
+    parentPort!.postMessage([await (ROUNDS[r] ? play(r, binary, stock, from, names, shown, luck) : playWide(r, binary, shown, engines, times, luck)), engines, times]);
   });
 }
