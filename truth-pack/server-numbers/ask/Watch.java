@@ -47,7 +47,10 @@ final class Watch {
 
     static String number(double v) {
         if (Double.isNaN(v) || Double.isInfinite(v)) return String.valueOf(v);
-        String s = String.format(Locale.ROOT, "%.4f", v).replaceAll("0+$", "").replaceAll("\\.$", "");
+        if (v == Math.rint(v) && Math.abs(v) < 1e15) return String.valueOf((long) v);
+        String s = String.format(Locale.ROOT, "%.4f", v);
+        int end = s.length(); while (s.charAt(end - 1) == '0') end--; if (s.charAt(end - 1) == '.') end--;
+        s = s.substring(0, end);
         return s.equals("-0") ? "0" : s;
     }
     static String word(String s) { return s.replace("minecraft:", "").replaceAll("\\s", "_"); }
