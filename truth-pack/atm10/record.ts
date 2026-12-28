@@ -48,7 +48,7 @@ const before = named?.length && existsSync(said) ? gunzipSync(readFileSync(said)
 const keep = () => {
   const lines = [...takes[0]!].flatMap(([thing, first]) => {
     const second = takes[1]!.get(thing);
-    return second ? [`${thing}\t${JSON.stringify(first.map((a, i) => (second[i] === a ? a : agreed(a, second[i]!))))}`] : [];
+    return second ? [`${thing}\t${JSON.stringify(first.map((a, i) => (second[i] === a ? a : second[i] === undefined ? null : agreed(a, second[i]!))))}`] : [];
   });
   writeFileSync(said, gzipSync([...before, ...lines].sort().join("\n") + "\n", { level: 9 }));
 };
