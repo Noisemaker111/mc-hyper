@@ -1,0 +1,82 @@
+/// Rolls the loot tables vanilla was asked for (`ask/AskLoot.java`) with the server's own `LootData.roll`.
+namespace mc_proto
+
+/// A stack as a question names one: `diamond_pickaxe+fortune:3`.
+priv fn asked_item(said: str) -> ItemStack {
+    let parts = said.split("+")
+    let st = ItemStack { item_id: item_id_1211(parts[0u64]) ?? 0i32, count: 1 }
+    let list: Vec<ItemEnchantment> = []
+    for i in 1u64..parts.len() {
+        let e = parts[i].split(":")
+        let level: i32 = (std.num.parse_i64(e[1u64]) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }).to_i32()
+        if enchantment_name_to_id(e[0u64]) is .Some(id) { list.push(ItemEnchantment { id, level }) }
+    }
+    set_enchants(mut st.data, list.view_of())
+    st
+}
+
+/// `id` without the game's own `minecraft:` before it.
+priv fn asked_plain(id: str) -> str { if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id } }
+
+/// What a stack carries beside its item and count, by name, as `AskLoot.carries` writes it.
+priv fn asked_carries(d: ItemData, extras: ItemExtras) -> str {
+    let all: Vec<str> = []
+    if d.damage != 0 { all.push("damage=${d.damage}") }
+    let names: Vec<str> = []
+    for e in enchant_list(d).view_of() { names.push("${asked_plain(enchantment_id_to_name(e.id))}:${e.level}") }
+    names.sort()
+    if !names.is_empty() { all.push("enchants=${std.text.join(names, ",")}") }
+    if d.potion != 0 { all.push("potion=${asked_plain(potion_name(d.potion))}") }
+    if d.stew != 0 { all.push("stew=${asked_plain(effect_name(d.stew - 1))}:${d.stew_ticks}") }
+    if d.trim != 0 { all.push("trim=${d.trim & 255}:${d.trim >> 8}") }
+    if extras.at(d.extra) is .Some(at) {
+        for e in extras.all[at].saved.entries.view_of() { all.push("${asked_plain(e.name)}=${tag_words(e.tag).replace(" ", "_")}") }
+    }
+    all.sort()
+    if all.is_empty() { "" } else { "[${std.text.join(all, ";")}]" }
+}
+
+/// One table rolled as the rest of the line says, its stacks in the order they fall.
+fn Asking.loot(mut a: Asking, mut data: LootData, extras: ItemExtras, table: str, mut out: std.bytes.Bytes) {
+    let ctx = LootContext { rng: JavaRandom.from_long(0i64) }
+    let seed: i64 = 0i64
+    let again = false
+    loop {
+        let word: str = a.word()
+        if word.is_empty() { break }
+        let cut: u64 = word.find("=") catch { NotFound => break }
+        let value: str = word[cut + 1u64..word.len()].clone()
+        let n: i64 = std.num.parse_i64(value) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        let f: f32 = (std.num.parse_f64(value) catch { _ => 0.0 }).to_f32()
+        match word[0u64..cut].clone() {
+            "seed" => { seed = n },
+            "again" => { again = true },
+            "luck" => { ctx.luck = f },
+            "block" => { ctx.block = n.to_u32() },
+            "above" => { ctx.above = n.to_u32() },
+            "below" => { ctx.below = n.to_u32() },
+            "blast" => { ctx.explosion = f },
+            "nobody" => { ctx.nobody = true },
+            "fire" => { ctx.on_fire = true },
+            "direct" => { ctx.direct = true },
+            "size" => { ctx.size = n.to_i32() },
+            "tool" => { ctx.tool = asked_item(value) },
+            "weapon" => { ctx.weapon = asked_item(value) },
+            "by" => {
+                ctx.attacker = value.clone()
+                ctx.by_player = value == "player"
+            },
+            // What the server's own roll has no word for: whose frog, lightning, a raid's captain, a hook in open water.
+            _ => {},
+        }
+    }
+    // Its own dice begin where the world's seed, vanilla's test level's 0, puts them.
+    if seed == 0i64 && !again { data.sequences = Map.new() }
+    let first = true
+    for st in data.roll("minecraft:$table", seed, mut ctx).view_of() {
+        if st.is_empty() { continue }
+        if !first { out.push_byte(32u8) }
+        first = false
+        out.push_str("${item_name_1211(st.item_id)}*${st.count}${asked_carries(st.data, extras)}")
+    }
+}
