@@ -8,7 +8,66 @@ pub struct EntityLook {
     pub values: Vec<u8> = []
     /// Everything after the entity's number in `SetEquipment`.
     pub worn: Vec<u8> = []
+    pub left_handed: bool = false
+    /// Whether the tags were a whole save, so that `values` leaves nothing for its kind to add.
+    pub whole: bool = false
 }
+
+/// A cat's coats in the order of their numbers; the last is seen only at full moon.
+///
+/// @derived net/minecraft/world/entity/animal/CatVariant
+pub const CAT_COATS: str = "tabby,black,red,siamese,british_shorthair,calico,persian,ragdoll,white,jellie,all_black"
+
+/// `kind tag index serializer usual [words]`: what clients are told of a kind from one of its tags, when it is not the usual; with
+/// words, the number told is the word's place among them.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.define
+priv const TOLD_TAGS: str = "axolotl Variant 17 1 0|axolotl FromBucket 19 8 0|cod FromBucket 16 8 0|salmon FromBucket 16 8 0|tropical_fish FromBucket 16 8 0|pufferfish FromBucket 16 8 0|pufferfish PuffState 17 1 0|tropical_fish Variant 17 1 0|cat variant 19 22 1 tabby,black,red,siamese,british_shorthair,calico,persian,ragdoll,white,jellie,all_black|cat CollarColor 22 1 14|wolf CollarColor 20 1 14|wolf AngerTime 21 1 0|wolf variant 22 23 3 ashen,black,chestnut,pale,rusty,snowy,spotted,striped,woods|frog variant 17 24 0 temperate,warm,cold|fox Type 17 1 0 red,snow|ocelot Trusting 17 8 0|panda MainGene 20 0 0 normal,lazy,worried,playful,brown,weak,aggressive|panda HiddenGene 21 0 0 normal,lazy,worried,playful,brown,weak,aggressive|parrot Variant 19 1 0|rabbit RabbitType 17 1 0|snow_golem Pumpkin 16 0 1|turtle HasEgg 18 8 0|goat IsScreamingGoat 17 8 0|goat HasLeftHorn 18 8 1|goat HasRightHorn 19 8 1|horse Variant 18 1 0|donkey ChestedHorse 18 8 0|mule ChestedHorse 18 8 0|llama ChestedHorse 18 8 0|trader_llama ChestedHorse 18 8 0|llama Strength 19 1 0|trader_llama Strength 19 1 0|llama Variant 20 1 0|trader_llama Variant 20 1 0|hoglin IsImmuneToZombification 17 8 0|piglin IsImmuneToZombification 16 8 0|piglin_brute IsImmuneToZombification 16 8 0|piglin IsBaby 17 8 0|zoglin IsBaby 16 8 0|bogged sheared 16 8 0|creeper powered 17 8 0|creeper ignited 18 8 0|shulker AttachFace 16 12 0|shulker Peek 17 0 0|shulker Color 18 0 16|strider Saddle 19 8 0|bee AngerTime 18 1 0|iron_golem PlayerCreated 16 0 0|allay CanDuplicate 17 8 1|armadillo state 17 28 0 idle,rolling,scared,unrolling"
+
+/// What `TOLD_TAGS` has for the tags of a `kind`, and the few it holds in one number or as a place.
+///
+/// @derived net/minecraft/network/syncher/SynchedEntityData.getNonDefaultValues
+priv fn say_tags(mut out: std.bytes.Bytes, kind: str, tags: anvil.NbtCompound) {
+    for row in TOLD_TAGS.split("|").view_of() {
+        let part = row.split(" ")
+        if part[0u64] != kind || !tags.contains(part[1u64]) { continue }
+        let v: i32 = if part.len() > 5u64 { place_of(part[5u64].replace(",", " "), pd_str(tags, part[1u64]).replace("minecraft:", "")) } else { (pd_int(tags, part[1u64]) ?? 0i64).to_i32() }
+        let serializer: i32 = row_number(part[3u64]).to_i64().to_i32()
+        if v == row_number(part[4u64]).to_i64().to_i32() { continue }
+        out.push_byte(row_number(part[2u64]).to_i64().to_u64().to_u8())
+        write_varint(mut out, serializer)
+        if serializer == 0 || serializer == 8 { out.push_byte((v & 255).to_u32().to_u8()) } else { write_varint(mut out, v) }
+    }
+    let flags: u8 = 0u8
+    match kind {
+        "mooshroom" => if pd_str(tags, "Type") == "brown" {
+            out.push_byte(17u8)
+            write_varint(mut out, 4)
+            write_string(mut out, "brown")
+        },
+        "turtle" => {
+            let (x, y, z): (i32, i32, i32) = (mc_world.compound_int_or(tags, "HomePosX", 0), mc_world.compound_int_or(tags, "HomePosY", 0), mc_world.compound_int_or(tags, "HomePosZ", 0))
+            if x == 0 && y == 0 && z == 0 { return }
+            out.push_byte(17u8)
+            write_varint(mut out, 10)
+            out.push_u64_be(pack_block_pos_1211(x, y, z))
+        },
+        "fox" => flags = (if tag_is_on(tags, "Sitting") { 1u8 } else { 0u8 }) | (if tag_is_on(tags, "Crouching") { 4u8 } else { 0u8 }) | (if tag_is_on(tags, "Sleeping") { 32u8 } else { 0u8 }),
+        "cat" | "wolf" | "parrot" => flags = (if tag_is_on(tags, "Sitting") { 1u8 } else { 0u8 }) | (if tags.contains("Owner") { 4u8 } else { 0u8 }),
+        "bee" => flags = (if tag_is_on(tags, "HasStung") { 4u8 } else { 0u8 }) | (if tag_is_on(tags, "HasNectar") { 8u8 } else { 0u8 }),
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" => flags = (if tag_is_on(tags, "Tame") { 2u8 } else { 0u8 }) | (if tags.contains("SaddleItem") { 4u8 } else { 0u8 }) | (if tag_is_on(tags, "Bred") { 8u8 } else { 0u8 }) | (if tag_is_on(tags, "EatingHaystack") { 16u8 } else { 0u8 }),
+        _ => {},
+    }
+    if flags == 0u8 { return }
+    out.push_byte(if kind == "fox" { 18u8 } else { 17u8 })
+    write_varint(mut out, 0)
+    out.push_byte(flags)
+}
+
+/// The bit clients are told for a left-handed mob.
+///
+/// @derived net/minecraft/world/entity/Mob.setLeftHanded
+pub fn hand_flag(host: WorldHost, eid: i32) -> u8 { if host.mech.looks.get_view(eid) is .Some(look) && look.left_handed { 2u8 } else { 0u8 } }
 
 /// Boats in the order of their number.
 ///
@@ -134,7 +193,12 @@ pub fn look_from_tags(kind: u8, tags: anvil.NbtCompound, mut books: BookStore) -
         "boat" | "chest_boat" => if tags.contains("Type") { say_int(mut out, 11u8, place_of(BOAT_WOODS, pd_str(tags, "Type")), 0) },
         "slime" | "magma_cube" => say_int(mut out, 16u8, std.num.clamp((pd_int(tags, "Size") ?? 0i64).to_i32(), 0, 126) + 1, 1),
         "phantom" => say_int(mut out, 16u8, (pd_int(tags, "Size") ?? 0i64).to_i32(), 0),
-        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => if tag_is_on(tags, "IsBaby") { say_yes(mut out, 16u8) },
+        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => {
+            if tag_is_on(tags, "IsBaby") { say_yes(mut out, 16u8) }
+            if (pd_int(tags, "DrownedConversionTime") ?? -1i64) > -1i64 { say_yes(mut out, 18u8) }
+            if (pd_int(tags, "ConversionTime") ?? -1i64) > -1i64 { say_yes(mut out, 19u8) }
+        },
+        "skeleton" => if (pd_int(tags, "StrayConversionTime") ?? -1i64) > -1i64 { say_yes(mut out, 16u8) },
         "armor_stand" => {
             let built: u8 = (if tag_is_on(tags, "Small") { 1u8 } else { 0u8 }) | (if tag_is_on(tags, "ShowArms") { 4u8 } else { 0u8 })
                 | (if tag_is_on(tags, "NoBasePlate") { 8u8 } else { 0u8 }) | (if tag_is_on(tags, "Marker") { 16u8 } else { 0u8 })
@@ -166,7 +230,10 @@ pub fn look_from_tags(kind: u8, tags: anvil.NbtCompound, mut books: BookStore) -
         },
         _ => {},
     }
+    say_tags(mut out, name, tags)
     look.values = std.bytes.Bytes.into_vec(move out)
+    look.left_handed = tag_is_on(tags, "LeftHanded")
+    look.whole = tags.contains("HurtTime")
     if !mc_world.entity_is(id, "l") { return look }
 
     // Hands are slots 0 and 1, then feet to head; all but the last say another follows.

@@ -82,10 +82,14 @@ priv fn hydrate_disk_entities_into(
                 mc_tick.MobSpawnOrigin.FromDisk,
             )
             if (try anvil.decode_nbt(e.raw_compound_nbt.view_of())) is .Ok(root) {
-                read_mob_nature(root.value, eid, mut mobs, mut mech, mut books)
-            }
-            if e.raw_compound_nbt.len() > 0u64 {
-                preserved_nbt.insert(eid, e.raw_compound_nbt.clone())
+                let tags = root.value.clone()
+                settle_read(mut tags, mc_tick.mob_kind_name(kind))
+                read_mob_nature(tags, eid, mut mobs, mut mech, mut books)
+                if pd_float(tags, "Health") is .Some(h) && mobs.find_index_by_id(eid) is .Some(mi) {
+                    let mv = mobs.mobs.view_of_mut()
+                    mv.health[mi] = h.to_f32()
+                }
+                preserved_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
             }
         }
     }
@@ -250,6 +254,62 @@ fn entity_plugin_data(host: WorldHost, eid: i32) -> Vec<u8> {
     bukkit_values_of(root.value)
 }
 
+/// The mob in slot `mi` as it is written: what it came with, and over that what is so now.
+///
+/// @derived net/minecraft/world/entity/Entity.saveWithoutId
+pub fn mob_record(host: WorldHost, mi: u64) -> mc_world.SaveEntityRecord {
+    let mv = host.mobs.mobs.view_of()
+    let eid: i32 = mv.id[mi]
+    let pres: Vec<u8> = []
+    if host.preserved_entity_nbt.get_view(eid) is .Some(pb) {
+        pres.push_bytes(pb.view_of())
+    }
+    let extra = anvil.NbtCompound.new()
+    let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
+    animal_tags(mut extra, host, mi)
+    turning_tags(mut extra, host, mi)
+    let known: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == eid
+    let e: MobExposure = if known { host.mech.mob_exposure[mi] } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 } }
+    extra.push("Fire", anvil.NbtTag.Short { v: if e.fire_ticks > 0 { e.fire_ticks.to_i16() } else { -1i16 } })
+    extra.push("FallDistance", anvil.NbtTag.Float { v: e.fallen })
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        // Read from a save it knows its own block; placed, it hangs in the one it is in.
+        "item_frame" | "glow_item_frame" | "painting" => if !mob_tags(host, mi).contains("TileX") {
+            for (key, v) in [("TileX", mv.x[mi]), ("TileY", mv.y[mi]), ("TileZ", mv.z[mi])] { extra.push(key.clone(), anvil.NbtTag.Int { v: floor_f64_i32(v) }) }
+        },
+        // Only one with something in hand goes after more of it.
+        "allay" => extra.push("CanPickUpLoot", nbt_flag(!mob_gear_in(mob_tags(host, mi), 0u64).is_empty())),
+        _ => {},
+    }
+    if mv.no_ai[mi] & mc_tick.STILL_LIFELESS == 0u8 {
+        if e.air < MOB_AIR { extra.push("Air", anvil.NbtTag.Short { v: e.air.to_i16() }) }
+        extra.push("HurtTime", anvil.NbtTag.Short { v: mv.hurt_cooldown[mi].to_i16() })
+        extra.push("DeathTime", anvil.NbtTag.Short { v: mv.dying[mi].to_i16() })
+    }
+    if !carried.is_empty() { extra.push("active_effects", effects_tag(carried.view_of(), host.books.pack.effects.view_of())) }
+    if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { extra.push("NoAI", anvil.NbtTag.Byte { v: 1i8 }) }
+    if host.mech.villagers.get_view(eid) is .Some(v) { push_villager_tags(mut extra, v, host.books) }
+    if host.entity_plugin_values.get_view(eid) is .Some(values) { set_bukkit_values(mut extra, values.view_of()) }
+    mc_world.SaveEntityRecord {
+        extra: move extra,
+        entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
+        entity_num: eid,
+        x: mv.x[mi],
+        y: mv.y[mi],
+        z: mv.z[mi],
+        vx: mv.vx[mi],
+        vy: mv.vy[mi],
+        vz: mv.vz[mi],
+        yaw: mv.yaw[mi],
+        pitch: mv.pitch[mi],
+        health: mv.health[mi],
+        on_ground: mv.on_ground[mi] != 0u8,
+        item_id_str: "",
+        item_count: 0,
+        preserved_nbt: move pres,
+    }
+}
+
 /// What lives in chunk `cp` of `dim` now, as records to write.
 ///
 /// @derived net/minecraft/world/level/chunk/storage/EntityStorage.storeEntities
@@ -261,36 +321,7 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
             if mv.alive[mi] != mc_tick.MOB_LIVING || entity_chunk(mv.x[mi], mv.z[mi]) != cp { continue }
             // A bolt or a shot nobody steers here is gone with the server.
             if !mc_world.entity_is_kept(mc_tick.mob_kind_name(mv.kind[mi])) { continue }
-            let eid: i32 = mv.id[mi]
-            let pres: Vec<u8> = []
-            if host.preserved_entity_nbt.get_view(eid) is .Some(pb) {
-                pres.push_bytes(pb.view_of())
-            }
-            let extra = anvil.NbtCompound.new()
-            let carried: Vec<ActiveEffect> = mob_effect_list(host.mech.mob_effects.view_of(), eid)
-            animal_tags(mut extra, host, mi)
-            if !carried.is_empty() { extra.push("active_effects", effects_tag(carried.view_of(), host.books.pack.effects.view_of())) }
-            if mv.no_ai[mi] & mc_tick.STILL_TOLD != 0u8 { extra.push("NoAI", anvil.NbtTag.Byte { v: 1i8 }) }
-            if host.mech.villagers.get_view(eid) is .Some(v) { push_villager_tags(mut extra, v, host.books) }
-            if host.entity_plugin_values.get_view(eid) is .Some(values) { set_bukkit_values(mut extra, values.view_of()) }
-            recs.push(mc_world.SaveEntityRecord {
-                extra: move extra,
-                entity_id_str: "minecraft:${mc_tick.mob_kind_name(mv.kind[mi])}",
-                entity_num: eid,
-                x: mv.x[mi],
-                y: mv.y[mi],
-                z: mv.z[mi],
-                vx: mv.vx[mi],
-                vy: mv.vy[mi],
-                vz: mv.vz[mi],
-                yaw: mv.yaw[mi],
-                pitch: mv.pitch[mi],
-                health: mv.health[mi],
-                on_ground: mv.on_ground[mi] != 0u8,
-                item_id_str: "",
-                item_count: 0,
-                preserved_nbt: move pres,
-            })
+            recs.push(mob_record(host, mi))
         }
     }
     for di in 0u64..host.drops.items.len() {

@@ -121,12 +121,12 @@ pub fn mob_width(kind: u8) -> f64 { mc_world.kind_width(mc_tick.mob_kind_entity_
 /// Mob flags (index 15): bit four is the raised arms of one going for a player.
 ///
 /// @derived net/minecraft/world/entity/Mob.setAggressive
-priv fn show_aggressive(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, on: bool) {
+priv fn show_aggressive(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, eid: i32, on: bool) {
     let out = std.bytes.Bytes.with_capacity(12u64)
     write_varint(mut out, eid)
     out.push_byte(15u8)
     write_varint(mut out, 0)
-    out.push_byte(if on { 4u8 } else { 0u8 })
+    out.push_byte((if on { 4u8 } else { 0u8 }) | hand_flag(host, eid))
     out.push_byte(0xffu8)
     send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
 }
@@ -209,7 +209,7 @@ priv fn say_attributes_again(mut slots: Vec<SessionSlot>, host: WorldHost) {
         if mc_tick.mob_kind_name(kind) == "armor_stand" { continue }
         let at_sight: bool = attributes_at_sight(host.begun_in, kind, mv.lived[mi])
         if !at_sight && !look_tells_attributes(host, mi) { continue }
-        let speeds = if at_sight { mob_attributes_packet(eid, kind, host.mech.mob_effects.view_of(), mob_is_wet(host, mi)) } else { kind_attributes_packet(eid, kind) }
+        let speeds = if at_sight { mob_attributes_packet(host, mi) } else { kind_attributes_packet(eid, kind) }
         send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speeds.view_of())
     }
 }
@@ -282,10 +282,10 @@ pub fn step_mob_life(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         mv.aggressive[mi] = if up { 1u8 } else { 0u8 }
         let told: bool = mv.lived[mi] == MOB_SPEED_TOLD_AT && host.begun_in >= VERSIONED_SINCE
         if told && kind < mc_tick.MOB_KIND_OTHERS {
-            let speed = mob_attributes_packet(eid, kind, host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
+            let speed = mob_attributes_packet(host, mi)
             send_to_mob_watchers(mut slots, mi, S2C_UPDATE_ATTRIBUTES, speed.view_of())
         }
-        if up != shown || starts { show_aggressive(mut slots, mi, eid, up) }
+        if up != shown || starts { show_aggressive(mut slots, host, mi, eid, up) }
         mob_footfall(mut slots, mut host, mi)
     }
 }
