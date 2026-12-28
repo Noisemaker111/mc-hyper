@@ -94,6 +94,7 @@ public final class Agent {
             Log.info("bridge classes: " + Bridge.hiddenStatus());
             if (!Bridge.active() && !backend.equals("off")) Log.say("ENGINE OFF, the game runs at stock speed: " + Bridge.status() + "; bridge classes " + Bridge.hiddenStatus());
             if (Bridge.active() && fault == null) mchyper.bridge.Warm.start();
+            if (mode.equals("patch")) mchyper.bridge.Limits.start();
             mchyper.patch.Shared reads = new mchyper.patch.Shared();
             mchyper.bridge.Lanes.judge = reads;
             mchyper.bridge.Side.judge = reads;

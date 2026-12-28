@@ -40,6 +40,7 @@ public final class Tests {
         if (classes != null) run("streams: an empty list answers as the JDK would, and only where the stream is finished on the spot", () -> quietStreams(new File(classes)));
         run("surface lane: a mod that writes what another chunk reads keeps the step in its queue, one that keeps to its chunk or thread does not", Tests::surfaceLane);
         run("biome list: the kept list follows every change of the one it came from, and no caller gets another's", Tests::biomeList);
+        run("compiler limits: changed while a server starts, as Java itself reports them, and put back", Tests::limits);
         run("huge pages: Java's heap is asked for where Linux lets a program ask, and the reason is given where not", Tests::hugePages);
         run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
         run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
@@ -995,6 +996,21 @@ public final class Tests {
             got.clear();
         }
         check(mchyper.bridge.Asks.KINDS.mismatches() == 0, "a kept list was wrong");
+    }
+
+    static void limits() throws Exception {
+        com.sun.management.HotSpotDiagnosticMXBean vm = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+        String[] names = {"FreqInlineSize", "Tier4InvocationThreshold", "Tier4MinInvocationThreshold", "Tier4CompileThreshold"};
+        String before = "", during = "", after = "";
+        for (String n : names) before += vm.getVMOption(n).getValue() + " ";
+        long[] at = new long[4], was = new long[4];
+        String why = mchyper.bridge.Limits.change(at, was);
+        for (String n : names) during += vm.getVMOption(n).getValue() + " ";
+        if (!mchyper.bridge.NativeLib.loaded()) { check(why.equals("no Blood library") && during.equals(before), why); return; }
+        check(why.isEmpty(), why);
+        mchyper.bridge.Limits.back(at, was);
+        for (String n : names) after += vm.getVMOption(n).getValue() + " ";
+        check(during.equals("50 15000 2000 40000 ") && after.equals(before) && !before.equals(during), before + "then " + during + "then " + after);
     }
 
     static void hugePages() throws Exception {

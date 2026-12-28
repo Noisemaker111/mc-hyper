@@ -1,0 +1,127 @@
+/// Java's own compiler limits, found and changed while it runs. HotSpot publishes where its settings lie for debuggers (`gHotSpotVMStructs`, the
+/// same on Java 8 to 25): a table of its fields, one of them the list of every setting with its name and address.
+namespace dropin
+
+/// `@ptr`: one pointer each, as C has them.
+extern service Hotspot {
+    fn copy(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memmove"
+    fn store(to: u64, @ptr from: [u64], n: u64) -> u64 = "memmove"
+}
+
+extern service LinuxSymbols {
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+extern service WindowsSymbols {
+    fn library(name: std.ffi.CStr) -> u64 = "GetModuleHandleA"
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+}
+
+fn word(at: u64) -> u64 needs { Hotspot } {
+    let w: [u64; 1] = [0]
+    let _ = Hotspot.copy(mut w, at, 8)
+    w[0]
+}
+
+fn byte(at: u64) -> u8 needs { Hotspot } {
+    let w: [u64; 1] = [0]
+    let _ = Hotspot.copy(mut w, at, 1)
+    (w[0] & 255).to_u8()
+}
+
+/// Whether the C text at `at` is `name`.
+fn says(at: u64, name: [u8]) -> bool needs { Hotspot } {
+    if at == 0 { return false }
+    for i in 0u64..name.len() { if byte(at + i) != name[i] { return false } }
+    byte(at + name.len()) == 0
+}
+
+/// The table's own description, as HotSpot exports it.
+@derive(Copy)
+struct Table {
+    first: u64
+    step: u64
+    type_name: u64
+    field_name: u64
+    offset: u64
+    address: u64
+    types: u64
+    type_step: u64
+    type_type_name: u64
+    type_size: u64
+}
+
+fn symbol(name: std.ffi.CStr) -> u64 needs { LinuxSymbols, WindowsSymbols } {
+    if std.os.target() is .Linux { return LinuxSymbols.find(0, name) }
+    if std.os.target() is .Windows {
+        let jvm = WindowsSymbols.library(c"jvm.dll")
+        if jvm != 0 { return WindowsSymbols.find(jvm, name) }
+    }
+    0
+}
+
+fn table() -> Option<Table> needs { Hotspot, LinuxSymbols, WindowsSymbols } {
+    let at: [u64; 10] = [
+        symbol(c"gHotSpotVMStructs"), symbol(c"gHotSpotVMStructEntryArrayStride"), symbol(c"gHotSpotVMStructEntryTypeNameOffset"),
+        symbol(c"gHotSpotVMStructEntryFieldNameOffset"), symbol(c"gHotSpotVMStructEntryOffsetOffset"), symbol(c"gHotSpotVMStructEntryAddressOffset"),
+        symbol(c"gHotSpotVMTypes"), symbol(c"gHotSpotVMTypeEntryArrayStride"), symbol(c"gHotSpotVMTypeEntryTypeNameOffset"), symbol(c"gHotSpotVMTypeEntrySizeOffset"),
+    ]
+    for a in at { if a == 0 { return .None } }
+    .Some(Table {
+        first: word(at[0]), step: word(at[1]), type_name: word(at[2]), field_name: word(at[3]), offset: word(at[4]), address: word(at[5]),
+        types: word(at[6]), type_step: word(at[7]), type_type_name: word(at[8]), type_size: word(at[9]),
+    })
+}
+
+fn is_flag(at: u64) -> bool needs { Hotspot } { says(at, b"JVMFlag") || says(at, b"Flag") }
+
+/// Where the setting `name` is kept, 0 when this Java does not say.
+fn setting(name: [u8]) -> u64 needs { Hotspot, LinuxSymbols, WindowsSymbols } {
+    let .Some(t) = table() else { return 0 }
+    let flags: u64 = 0
+    let count: u64 = 0
+    let name_at: u64 = 0
+    let value_at: u64 = 0
+    let found: u64 = 0
+    let e = t.first
+    while word(e + t.type_name) != 0 {
+        if is_flag(word(e + t.type_name)) {
+            let field = word(e + t.field_name)
+            if says(field, b"flags") { flags = word(word(e + t.address)); found += 1 }
+            if says(field, b"numFlags") { count = word(word(e + t.address)); found += 1 }
+            if says(field, b"_name") { name_at = word(e + t.offset); found += 1 }
+            if says(field, b"_addr") { value_at = word(e + t.offset); found += 1 }
+        }
+        e += t.step
+    }
+    let size: u64 = 0
+    e = t.types
+    while word(e + t.type_type_name) != 0 {
+        if is_flag(word(e + t.type_type_name)) { size = word(e + t.type_size) }
+        e += t.type_step
+    }
+    if found != 4 || size == 0 || count > 10000 { return 0 }
+    for i in 0u64..count {
+        let f = flags + i * size
+        if says(word(f + name_at), name) { return word(f + value_at) }
+    }
+    0
+}
+
+/// 1 when this Java does not say where the setting is, else its address.
+@export("Java_mchyper_bridge_HotspotNative_find")
+pub fn hotspot_find(env: u64, cls: u64, name: [u8]) -> i64 needs { Hotspot, LinuxSymbols, WindowsSymbols } {
+    let at = setting(name)
+    if at == 0 { 1 } else { at.to_i64() }
+}
+
+/// 2 more than what the setting at `at` was; with `set` it is `value` from now on.
+@export("Java_mchyper_bridge_HotspotNative_swap")
+pub fn hotspot_swap(env: u64, cls: u64, at: i64, value: i64, set: i32) -> i64 needs { Hotspot } {
+    let was = word(at.to_u64())
+    if set != 0 {
+        let w: [u64; 1] = [value.to_u64()]
+        let _ = Hotspot.store(at.to_u64(), w, 8)
+    }
+    was.to_i64() + 2
+}
