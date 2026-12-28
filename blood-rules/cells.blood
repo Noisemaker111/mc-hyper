@@ -1,0 +1,397 @@
+/// Block properties, fluid states and coordinates used during placement.
+namespace mc_rules
+
+pub const VANILLA_1211_STATE_COUNT: u64 = 26684u64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockPos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Common Minecraft 1.21.1 global block state IDs.
+pub const AIR_STATE: u32 = 0u32
+
+pub const WATER_STATE: u32 = 80u32
+
+pub const LAVA_STATE: u32 = 96u32
+
+/// Whether `state_id` is a lava block (`96..=111`, level `0..=15`).
+@inline(always)
+pub fn is_lava_state(state_id: u32) -> bool {
+    state_id >= 96u32 && state_id <= 111u32
+}
+
+/// Whether `state_id` is a water block (`80..=95`, level `0..=15`).
+@inline(always)
+pub fn is_water_state(state_id: u32) -> bool {
+    state_id >= 80u32 && state_id <= 95u32
+}
+
+pub const CHUNK_MAX_Y: i32 = 319i32
+
+pub const STONE_STATE: u32 = 1u32
+
+/// Whether `state_id` is a fluid (`minecraft:water` 80..=95 or `minecraft:lava` 96..=111).
+@inline(always)
+pub fn is_fluid_state(state_id: u32) -> bool {
+    state_id >= 80u32 && state_id <= 111u32
+}
+
+pub fn vanilla_state(state: u32) -> u16 { if state < 26684u32 { state.to_u16() } else { FOREIGN_STATE } }
+
+pub const CHUNK_MIN_Y: i32 = -64i32
+
+/// What the game's own tables answer for a state: its number, or `FOREIGN_STATE` for any block the game does not have.
+/// Code that knows only the game's blocks takes this, so a pack's block of any number reads there as one no table has
+/// an entry for; code that has to tell a pack's blocks apart keeps the whole number.
+pub const FOREIGN_STATE: u16 = 26684u16
+
+pub const OBSIDIAN_1211_STATE: u32 = 2354u32
+
+/// Whether `state_id` is one of Minecraft's three air block states.
+@inline(always)
+pub fn is_air_state(state_id: u32) -> bool {
+    state_id == AIR_STATE || state_id == CAVE_AIR_STATE || state_id == VOID_AIR_STATE
+}
+
+/// Extracts power level `0..=15` from any `minecraft:redstone_wire` state ID.
+@inline(always)
+pub fn redstone_wire_power(state_id: u32) -> u8 {
+    if !is_redstone_wire_state(state_id) {
+        return 0u8
+    }
+    (((state_id - REDSTONE_WIRE_MIN_STATE) / 9u32) % 16u32).to_u8()
+}
+
+pub const CAVE_AIR_STATE: u32 = 12959u32
+
+pub const REDSTONE_WIRE_MIN_STATE: u32 = 2978u32
+
+pub const VOID_AIR_STATE: u32 = 12958u32
+
+/// Whether `state_id` is a Vanilla `minecraft:redstone_wire` block (`2978..=4273`).
+@inline(always)
+pub fn is_redstone_wire_state(state_id: u32) -> bool {
+    state_id >= REDSTONE_WIRE_MIN_STATE && state_id <= REDSTONE_WIRE_MAX_STATE
+}
+
+pub const REDSTONE_WIRE_MAX_STATE: u32 = 4273u32
+
+/// @derived net/minecraft/core/Registry.getKey
+pub fn state_name(state: u32) -> str { state_id_to_block_name_1211(vanilla_state(state)) }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
+pub fn state_prop(state: u32, key: str) -> Option<str> { state_get_prop_1211(vanilla_state(state), key) }
+
+/// @derived net/minecraft/world/level/block/Block.defaultBlockState
+pub fn block_default_state(name: str) -> Option<u32> {
+    let .Some(state) = block_default_state_1211(name) else { return .None }
+    .Some(state.to_u32())
+}
+
+/// @derived net/minecraft/core/Registry.getId
+pub fn state_block_idx(state: u32) -> u64 { state_id_to_block_idx_1211(vanilla_state(state)) }
+
+/// A state of a pack's is left as it is: the game's tables know no property of it.
+///
+/// @derived net/minecraft/world/level/block/state/StateHolder.setValue
+pub fn state_with_prop(state: u32, key: str, value: str) -> u32 {
+    if state.to_u64() >= VANILLA_1211_STATE_COUNT { return state }
+    state_with_prop_1211(state.to_u16(), key, value).to_u32()
+}
+
+/// Whether a block that is not water itself stands in a water source: waterlogged, kelp, seagrass.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+pub fn stands_in_water(state_id: u32) -> bool {
+    state_id.to_u64() < VANILLA_1211_STATE_COUNT && (STANDS_IN_WATER[(state_id >> 6u32).to_u64()] >> (state_id & 63u32).to_u64() & 1u64) != 0u64
+}
+
+/// One bit a state: not water itself, but it stands in a water source.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+priv const STANDS_IN_WATER: [u64; 417] = [
+    0xaaaaaa8000000000u64, 0x2aaau64, 0x4000000u64, 0xaaaaa00000000000u64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xau64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x5555555555000000u64, 0x7000055u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x5400000000000000u64, 0x5555555555555555u64, 0x155555555u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x5555555555554000u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x155555555555u64,
+    0x5555400000000000u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x155555555555555u64, 0x0u64, 0x0u64,
+    0x6600000000000000u64, 0x666666u64, 0x0u64, 0xaaaaaaaaaaaaaa00u64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0xaau64, 0x0u64, 0x0u64, 0x9aa6666666600000u64, 0x1999999u64, 0x6666666666600000u64,
+    0x6666666666666666u64, 0xaaa0000000066666u64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0x6666660aaaaaaaaau64,
+    0xaaaaaaaaaaaaaa66u64, 0xaaaaaau64, 0xaaaaaaaaaaaaaa80u64, 0xaa2aaaaau64, 0x0u64, 0x5554000000000000u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x38e3800155555555u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64,
+    0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64,
+    0x38e38e38e38e38e3u64, 0xe38e38e38e38eu64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x2aaaaa80000000u64, 0x0u64,
+    0x5555555555000000u64, 0x5555555555555555u64, 0x3333333330000000u64, 0x3333333333333333u64, 0x3333333333333333u64, 0x3333333333333333u64,
+    0x3333333333333333u64, 0x3333333333333333u64, 0x3333333333333333u64, 0x3333333333333333u64, 0x5555555553333333u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0xa555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0x555555542aaaaaaau64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x555555555u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x5555555555555400u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x15555555555u64, 0x0u64, 0x0u64, 0x0u64,
+    0xccccc00000000000u64, 0xccccccccccccccccu64, 0xccccccccccccccccu64, 0xccccccccccccccccu64, 0xcccccccccccu64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64,
+    0x0u64, 0x4000000000000000u64, 0x5555555555555555u64, 0x1555u64, 0x0u64, 0x0u64,
+    0x0u64, 0x7ffffff000000u64, 0xaaaaaaaaaaaaa000u64, 0xaaaaaaaaaaaaaaaau64, 0x5555555700004aaau64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x1c71c71c71c75555u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x555555551u64,
+    0x0u64, 0xaaaaaaaaaaaaaa80u64, 0x2aaau64, 0x3055500000000000u64, 0x5333333333333333u64, 0x5555555555555555u64,
+    0x555555555555555u64, 0x5000000000000000u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555u64, 0x0u64,
+    0x0u64, 0x5555555555555000u64, 0x5555555u64, 0x0u64, 0xaaaaaaaaaaaaaaa0u64, 0x8e38e38e38eaaaaau64,
+    0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xaaaaaaa82a38e38eu64, 0x8eaaaaaaaaaaaaaau64,
+    0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0x438e38e38e38e38eu64, 0x5555555555555555u64,
+    0x1c71c00000055555u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xaaa071c71c71c71cu64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaa000000000au64, 0x5555555554aaaaaau64,
+    0x71c7555555555555u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0xaaa1c71c71c71c71u64,
+    0xaaaaaaaaaaaaaaaau64, 0x38e38e38e38e3aaau64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64,
+    0xaaaaaaaaaaaa0e38u64, 0x8e38e3aaaaaaaaaau64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64,
+    0xaaaa80e38e38e38eu64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0x3333333333332aaau64, 0x3333333333333333u64, 0x5555500001543333u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555005u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x555555555u64, 0x0u64, 0x0u64,
+    0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x0u64, 0x5555555000000000u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555u64, 0x5555555555500000u64, 0x0u64, 0x5555555555555000u64, 0x5555555555555015u64,
+    0x1c71c71d55555555u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xaaaaaa871c71c71cu64,
+    0xeaaaaaaaaaaaaaaau64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64,
+    0x5555555555555554u64, 0x71c71c71c7555555u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64,
+    0xaaaaaaaaa1c71c71u64, 0x8e3aaaaaaaaaaaaau64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64,
+    0xe38e38e38e38eu64, 0x15554000u64, 0x400000000000000u64,
+]
+
+pub const VANILLA_1211_BLOCK_COUNT: u64 = 1060u64
+
+/// @derived net/minecraft/world/level/block/Block.BLOCK_STATE_REGISTRY
+pub fn vanilla_shape_facts(state: u32) -> u64 { shape_facts_1211(vanilla_state(state)) }
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
+pub fn vanilla_support_rule(state: u32) -> (u64, u64) { support_rule_1211(vanilla_state(state)) }
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
+pub fn vanilla_passable(state: u32) -> bool { passable_1211(vanilla_state(state)) }
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.canSurvive
+pub fn vanilla_support_allows(at: u64, neighbour: u32) -> bool { support_allows_1211(at, vanilla_state(neighbour)) }
+
+/// Whether a state nothing holds goes at once when the neighbour on `side` changes.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.updateShape
+pub fn vanilla_support_goes(state: u32, side: u64) -> bool { support_goes_1211(vanilla_state(state), side) }
+
+pub const DIM_OVERWORLD: u8 = 0u8
+
+pub fn dim_max_y(dim: u8) -> i32 {
+    if dim == DIM_OVERWORLD { CHUNK_MAX_Y } else { 255i32 }
+}
+
+/// Whether the portal block at `pos` still stands in a whole frame filled with portal.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.isComplete
+pub fn portal_is_whole<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, axis_x: bool) -> bool {
+    portal_room(host, dim, pos, axis_x) is .Some(r) && r.filled == r.width * r.height
+}
+
+pub fn dim_min_y(dim: u8) -> i32 {
+    if dim == DIM_OVERWORLD { CHUNK_MIN_Y } else { 0i32 }
+}
+
+/// The room of the frame round `inside` that stands along the X axis or, not `axis_x`, along Z.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.<init>
+priv fn portal_room<W: ?Discard + BlockAccess>(host: W, dim: u8, inside: BlockPos, axis_x: bool) -> Option<PortalRoom> {
+    let right: u64 = if axis_x { WEST } else { SOUTH }
+    let low: BlockPos = inside
+    let floor: i32 = std.num.max(CHUNK_MIN_Y, inside.y - 21)
+    while low.y > floor && is_portal_room(portal_cell(host, dim, step(low, DOWN))) { low = step(low, DOWN) }
+    let back: i32 = portal_run(host, dim, low, opposite(right)) - 1
+    if back < 0 { return .None }
+    let corner: BlockPos = along(low, opposite(right), back)
+    let width: i32 = portal_run(host, dim, corner, right)
+    if width < 2 { return .None }
+    let filled: i32 = 0
+    let height: i32 = 0
+    while height < 21 {
+        let row: BlockPos = along(corner, UP, height)
+        if portal_cell(host, dim, along(row, right, -1)) != OBSIDIAN_1211_STATE || portal_cell(host, dim, along(row, right, width)) != OBSIDIAN_1211_STATE { break }
+        let open: bool = for i in 0i32..width {
+            let here: u32 = portal_cell(host, dim, along(row, right, i))
+            if !is_portal_room(here) { break false }
+            if update_kind(here) == ACTS_PORTAL { filled += 1 }
+        } else { true }
+        if !open { break }
+        height += 1
+    }
+    if height < 3 { return .None }
+    for i in 0i32..width {
+        if portal_cell(host, dim, along(along(corner, UP, height), right, i)) != OBSIDIAN_1211_STATE { return .None }
+    }
+    .Some(PortalRoom { corner, right, width, height, filled })
+}
+
+/// The room inside an obsidian frame: its lowest corner, the way it widens, its size, and how much of it is portal already.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape
+priv struct PortalRoom {
+    corner: BlockPos
+    right: u64
+    width: i32
+    height: i32
+    filled: i32
+}
+
+/// @derived net/minecraft/core/BlockPos.relative
+priv fn along(pos: BlockPos, side: u64, far: i32) -> BlockPos {
+    let d: BlockPos = step(BlockPos { x: 0i32, y: 0i32, z: 0i32 }, side)
+    BlockPos { x: pos.x + d.x * far, y: pos.y + d.y * far, z: pos.z + d.z * far }
+}
+
+/// @derived net/minecraft/world/level/portal/PortalShape.isEmpty
+priv fn is_portal_room(state: u32) -> bool {
+    is_air_state(state) || update_kind(state) == ACTS_FIRE || update_kind(state) == ACTS_PORTAL
+}
+
+/// Ground that is not loaded is neither frame nor room.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.FRAME
+priv fn portal_cell<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos) -> u32 { get_block_dim_or(host, dim, pos, STONE_STATE) }
+
+/// How far the room runs from `from` on `side` over a floor of frame until frame ends it; 0 when something else does.
+///
+/// @derived net/minecraft/world/level/portal/PortalShape.getDistanceUntilEdgeAboveFrame
+priv fn portal_run<W: ?Discard + BlockAccess>(host: W, dim: u8, from: BlockPos, side: u64) -> i32 {
+    for far in 0i32..=21i32 {
+        let at: BlockPos = along(from, side, far)
+        let here: u32 = portal_cell(host, dim, at)
+        if !is_portal_room(here) { return if here == OBSIDIAN_1211_STATE { far } else { 0 } }
+        if portal_cell(host, dim, step(at, DOWN)) != OBSIDIAN_1211_STATE { return 0 }
+    }
+    0
+}
+
+@inline(always)
+priv fn get_block_dim_or<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, fallback: u32) -> u32 {
+    let r = host.cell(dim, pos)
+    r ?? fallback
+}
+
+/// @derived net/minecraft/world/level/block/ConcretePowderBlock.concrete
+priv fn hard_concrete(powder: u32) -> u32 { block_named(short_name(powder).replace("_powder", "")) }
+
+/// @derived net/minecraft/world/level/block/ConcretePowderBlock.touchesLiquid
+priv fn hardened_powder<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, state: u32) -> Option<u32> {
+    let name: str = state_name(state)
+    if !name.ends_with("_concrete_powder") { return .None }
+    for way in UP..(EAST + 1u64) {
+        let other: u32 = host.current_cell(step(pos, way))
+        if fluid_of(other).kind == FLUID_WATER && !sturdy(host, other, opposite(way)) {
+            return .Some(hard_concrete(state))
+        }
+    }
+    .None
+}
+
+/// The block's name without its namespace.
+///
+/// @derived net/minecraft/core/Registry.getKey
+priv fn short_name(state: u32) -> str {
+    let name: str = state_name(state)
+    if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name }
+}
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.setValue
+priv fn aged(state: u32, age: i32) -> u32 { set_property(state, "age", "${age}") }
+
+/// `name` with whatever properties of `old` it has too.
+///
+/// @derived net/minecraft/world/level/block/Block.withPropertiesOf
+priv fn as_was(name: str, old: u32) -> u32 {
+    let out: u32 = block_named(name)
+    let arch: u64 = BLK_ARCH_ID[state_block_idx(old)].to_u64()
+    for i in 0u64..ARCH_LEN[arch].to_u64() {
+        let key = prop_def_key(ARCH_PIDS[ARCH_OFF[arch].to_u64() + i])
+        if state_prop(old, key) is .Some(value) { out = set_property(out, key, value) }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/Block.defaultBlockState
+priv fn block_named(name: str) -> u32 { block_default_state("minecraft:${name}") ?? AIR_STATE }
+
+/// @derived net/minecraft/world/item/DyeColor.getSerializedName
+priv fn nth_word(list: str, i: u64) -> str {
+    let words = list.split(" ")
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+/// How far a block is from a log, as the leaves beside it count: 0 for a log, 7 for what is neither.
+///
+/// @derived net/minecraft/world/level/block/LeavesBlock.getDistanceAt
+priv fn log_distance(state: u32) -> i32 {
+    if update_kind(state) == ACTS_LEAVES { return leaf_distance(state) }
+    let name: str = state_name(state)
+    if name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("crimson_stem") || name.ends_with("warped_stem") || name.ends_with("_hyphae") { 0 } else { 7 }
+}
+
+/// @derived net/minecraft/world/level/block/LeavesBlock.DISTANCE
+priv fn leaf_distance(state: u32) -> i32 { property_of(state, "distance").byte(0u64).to_i32() - 48 }
+
+/// Water and lava by their level; waterlogged blocks, seagrass and kelp stand in a source.
+///
+/// @derived net/minecraft/world/level/block/LiquidBlock.getFluidState
+priv fn fluid_of(st: u32) -> Fluid {
+    let water: bool = is_water_state(st)
+    if !water && !is_lava_state(st) {
+        return if stands_in_water(st) { Fluid { kind: FLUID_WATER, amount: 8, source: true } } else { Fluid {} }
+    }
+    let level: i32 = (st - (if water { WATER_STATE } else { LAVA_STATE })).to_i32()
+    let kind: u8 = if water { FLUID_WATER } else { FLUID_LAVA }
+    Fluid { kind, amount: if level == 0 || level >= 8 { 8 } else { 8 - level }, falling: level >= 8, source: level == 0 }
+}
+
+priv const FLUID_LAVA: u8 = 2u8
+
+priv const FLUID_WATER: u8 = 1u8
+
+/// What fluid a block holds: `kind` 0 none, 1 water, 2 lava; `amount` 8 for a source or a falling
+/// column, 1 to 7 while flowing.
+@derive(Copy, Eq, Show)
+priv struct Fluid {
+    kind: u8 = 0u8
+    amount: i32 = 0
+    falling: bool = false
+    source: bool = false
+}
+
+pub const TICK_KIND_BLOCK: u8 = 2u8
+
+/// `DataVersion` of 1.13, which named blocks and items where numbers and damage values had told them apart.
+const NAMED_SINCE: i32 = 1451
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isRedstoneConductor
+priv fn conducts<W: ?Discard + BlockAccess>(host: W, state: u32) -> bool { fact(host, state, FACT_CONDUCTOR) }

@@ -1,0 +1,191 @@
+/// Signing in, without a socket. Vanilla's own classes join a running server in `blood-server/sign-in`.
+namespace mc_proto
+
+test "the server hash is Java's signed hex of the SHA-1" {
+    assert java_signed_hex(std.crypto.sha1(std.bytes.of_str("Notch"))) == "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"
+    assert java_signed_hex(std.crypto.sha1(std.bytes.of_str("jeb_"))) == "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"
+    assert java_signed_hex(std.crypto.sha1(std.bytes.of_str("simon"))) == "88e16a1019277b15d58faf0541e11910eb756f6"
+}
+
+// The bytes `Cipher.getInstance("AES/CFB8/NoPadding")` gives for the key 00 11 22 .. ff.
+test "the connection cipher gives Java's bytes and takes them back" {
+    let secret: Vec<u8> = []
+    for i in 0u32..16u32 { secret.push((i * 17u32).to_u8()) }
+    let text = std.bytes.Bytes.new()
+    text.push_str("made-up packet bytes, two blocks and more")
+    let wanted = std.bytes.Bytes.new()
+    let _ = try wanted.push_hex_decoded("0ff866549bfd2e1cd49dfe896cea6e12164f02a8912d3a7098dbf240570f8f61851870e88e8d01642c")
+    let sealing = Cfb8.new(secret.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(text.view_of())
+    // In two pieces, as packets come.
+    sealing.seal(mut out.slice_mut(0u64, 7u64))
+    sealing.seal(mut out.slice_mut(7u64, out.len()))
+    assert out.view_of() == wanted.view_of()
+    let opening = Cfb8.new(secret.view_of())
+    opening.open(mut out.slice_mut(0u64, out.len()))
+    assert out.view_of() == text.view_of()
+}
+
+/// Encrypts as `Cipher.getInstance("RSA")` does: a type 2 block raised to 65537.
+priv fn sealed_to(key: SignInKey, message: [u8]) -> Vec<u8> {
+    let block: Vec<u8> = [0u8, 2u8]
+    while block.len() < 127u64 - message.len() { block.push(0xa5u8) }
+    block.push(0u8)
+    for b in message { block.push(b) }
+    let n = modulus_of(key.n.view_of())
+    let exponent: [u64] = [65537u64]
+    let m = big_from_be(block.view_of(), 16u64)
+    big_to_be(mod_power(m.view_of(), exponent, n).view_of(), 128u64).clone()
+}
+
+priv fn login_packet(mut conn: ConnState, id: i32, body: [u8], cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    encode_frame(mut conn.rx, id, body, conn.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut conn, cfg, shared, 0, mut host, mut actions)
+}
+
+priv fn hello(mut conn: ConnState, name: str, cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let handshake = std.bytes.Bytes.new()
+    write_varint(mut handshake, 767)
+    write_string(mut handshake, "made-up")
+    handshake.push_u16_be(25565u16)
+    write_varint(mut handshake, 2)
+    login_packet(mut conn, 0x00, handshake.view_of(), cfg, shared, mut host)
+    let start = std.bytes.Bytes.new()
+    write_string(mut start, name)
+    for _ in 0u64..16u64 { start.push_byte(0u8) }
+    login_packet(mut conn, 0x00, start.view_of(), cfg, shared, mut host)
+}
+
+priv fn told_in(tx: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(tx.view_of()) }
+
+priv fn one_slot(id: u64) -> SessionSlot {
+    SessionSlot { active: true, raw_fd: -1, want_write: false, conn: new_conn_state(id, id.to_i64().to_i32(), 0.0f64, 0.0f64, 0.0f64) }
+}
+
+test "an online login asks for the key, deciphers and waits for the session service" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let cfg = ServerConfig.default()
+        let shared = build_shared_payloads()
+        let host = WorldHost.load_or_generate("", 1, 42u64, PackContent {})
+        let made = try SignInKey.generate()
+        let .Ok(key) = made else {
+            assert false
+            return
+        }
+        host.sign.key = .Some(move key)
+        let (questions, verdicts) = host.share_sign_work()
+        let slots: Vec<SessionSlot> = [one_slot(1u64)]
+        slots[0].conn.login.challenge = [1u8, 2u8, 3u8, 4u8]
+        hello(mut slots[0].conn, "Alex", cfg, shared, mut host)
+        assert slots[0].conn.login.step == LoginStep.Key
+        assert told_in(slots[0].conn.tx).len() > 162u64
+        slots[0].conn.tx.clear()
+
+        let secret: Vec<u8> = []
+        for i in 0u32..16u32 { secret.push((i + 1u32).to_u8()) }
+        let answer = std.bytes.Bytes.new()
+        if host.sign.key is .Some(k) {
+            for part in [sealed_to(k, secret.view_of()), sealed_to(k, slots[0].conn.login.challenge.view_of())] {
+                write_varint(mut answer, part.len().to_i64().to_i32())
+                answer.push_bytes(part.view_of())
+            }
+        }
+        login_packet(mut slots[0].conn, 0x01, answer.view_of(), cfg, shared, mut host)
+        assert slots[0].conn.login.step == LoginStep.Authenticating && slots[0].conn.link.is_some()
+        assert !slots[0].conn.should_close
+        let .Ok(question) = questions.try_recv() else {
+            assert false
+            return
+        }
+        assert question.name == "Alex" && question.ip.is_empty()
+        if host.sign.key is .Some(k) {
+            let none: [u8] = []
+            assert question.server_hash == server_hash(none, secret.view_of(), k.public_der.view_of())
+        }
+
+        let uuid: Vec<u8> = []
+        for i in 0u32..16u32 { uuid.push(i.to_u8()) }
+        let properties: Vec<ProfileProperty> = [ProfileProperty { name: "textures", value: "made-up", signature: .Some("signed") }]
+        assert verdicts.try_send(JoinAnswer { conn_id: 1u64, verdict: .Joined { uuid: uuid.clone(), properties: move properties } }).is_ok()
+        assert login_turn(mut slots, cfg, mut host)
+        assert slots[0].conn.login.step == LoginStep.Switching && slots[0].conn.uuid == uuid
+        assert told_in(slots[0].conn.tx).contains("textures")
+        std.sync.Channel.release(move questions)
+        std.sync.Sink.release(move verdicts)
+        host.release()
+    }
+}
+
+priv fn refusal_of(doors: Doors, operators: [Operator], uuid: str, address: str, online: u64) -> str {
+    login_refusal(doors, operators, uuid, address, online, 2, 1_800_000_000i64) ?? ""
+}
+
+test "a login is refused for the reasons stock refuses one, in stock's words" {
+    let doors = Doors {
+        bans: [Ban { who: "banned", reason: "griefing", expires: ban_expiry("2099-03-04 05:06:07 +0100") }, Ban { who: "served", reason: "old", expires: ban_expiry("2001-01-01 00:00:00 +0000") }],
+        ip_bans: [Ban { who: "10.1.2.3", reason: "spam", expires: .None }],
+        whitelist_on: true,
+        whitelist: ["banned", "served", "friend"],
+    }
+    let operators: [Operator] = [Operator { name: "Op", uuid: "op", level: 4u8, bypasses_limit: true }]
+    assert refusal_of(doors, operators, "banned", "1.1.1.1", 0u64) == "{\"translate\":\"multiplayer.disconnect.banned.reason\",\"with\":[\"griefing\"],\"extra\":[{\"translate\":\"multiplayer.disconnect.banned.expiration\",\"with\":[\"2099-03-04 at 04:06:07 UTC\"]}]}"
+    assert refusal_of(doors, operators, "served", "1.1.1.1", 0u64).is_empty()
+    assert refusal_of(doors, operators, "stranger", "1.1.1.1", 0u64).contains("multiplayer.disconnect.not_whitelisted")
+    assert refusal_of(doors, operators, "friend", "10.1.2.3", 0u64) == "{\"translate\":\"multiplayer.disconnect.banned_ip.reason\",\"with\":[\"spam\"]}"
+    assert refusal_of(doors, operators, "friend", "1.1.1.1", 2u64).contains("multiplayer.disconnect.server_full")
+    assert refusal_of(doors, operators, "op", "1.1.1.1", 2u64).is_empty()
+}
+
+priv fn verdict_of(status: u16, body: str) -> str {
+    match session_verdict(status, std.bytes.of_str(body)) {
+        .Joined { uuid, .. } => "joined ${uuid.len()}",
+        .Unverified => "unverified",
+        .Unavailable => "unavailable",
+    }
+}
+
+test "the session service's answers mean what authlib takes them to mean" {
+    assert verdict_of(200u16, "{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"x\"}") == "joined 16"
+    assert verdict_of(204u16, "") == "unverified"
+    assert verdict_of(200u16, "{}") == "unverified"
+    assert verdict_of(200u16, "not json") == "unavailable"
+    assert verdict_of(403u16, "{\"error\":\"ForbiddenOperationException\"}") == "unverified"
+    assert verdict_of(500u16, "") == "unavailable"
+    assert verdict_of(503u16, "{\"error\":\"down\"}") == "unavailable"
+    assert has_joined_url("s", JoinQuestion { conn_id: 0u64, name: "a&b", server_hash: "-1f", ip: "10.0.0.1" }) == "s/session/minecraft/hasJoined?username=a%26b&serverId=-1f&ip=10.0.0.1"
+}
+
+test "a second login of a profile puts the first out before it is let in, and a slow one is given up" {
+    provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let cfg = ServerConfig.default()
+        cfg.offline_uuids = true
+        let shared = build_shared_payloads()
+        let host = WorldHost.load_or_generate("", 1, 42u64, PackContent {})
+        let slots: Vec<SessionSlot> = [one_slot(1u64), one_slot(2u64), one_slot(3u64)]
+        hello(mut slots[0].conn, "Alex", cfg, shared, mut host)
+        let _ = login_turn(mut slots, cfg, mut host)
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.tx.clear()
+
+        hello(mut slots[1].conn, "Alex", cfg, shared, mut host)
+        let _ = login_turn(mut slots, cfg, mut host)
+        assert slots[0].conn.should_close && told_in(slots[0].conn.tx).contains("multiplayer.disconnect.duplicate_login")
+        assert slots[1].conn.login.step == LoginStep.WaitingForDuplicate
+        slots[0].active = false
+        let _ = login_turn(mut slots, cfg, mut host)
+        assert slots[1].conn.login.step == LoginStep.Switching
+
+        slots[2].conn.phase = ConnPhase.Login
+        for _ in 0u32..600u32 { login_tick(mut slots) }
+        assert !slots[2].conn.should_close
+        login_tick(mut slots)
+        assert slots[2].conn.should_close && told_in(slots[2].conn.tx).contains("multiplayer.disconnect.slow_login")
+
+        let bad = one_slot(4u64)
+        hello(mut bad.conn, "no spaces", cfg, shared, mut host)
+        assert bad.conn.should_close && told_in(bad.conn.tx).contains("Invalid characters in username")
+        host.release()
+    }
+}

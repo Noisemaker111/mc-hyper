@@ -13,7 +13,7 @@ bun truth-pack/atm10/score.ts --mods Mekanism-,appliedenergistics2    # and ours
 
 Both run on GitHub's machines (`.github/workflows/atm10.yml`); trunk's score is on the [`score-atm10` branch](https://github.com/Noisemaker111/mc-hyper/blob/score-atm10/README.md).
 
-The same commands go to both servers over RCON (`questions.ts`): no window, no player, nothing recorded by hand. Stock is asked twice, standing elsewhere the second time, and an answer that differs between the two is not asked for. A thing matches when every other answer is the same. One stock only refused, and one nobody has asked about, does not count.
+The same commands go to both servers over RCON (`questions.ts`): no window, no player, nothing recorded by hand. Stock is asked twice, standing elsewhere the second time, and an answer that differs between the two is not asked for; of saved data, only the fields that differ are not. A thing matches when every other answer is the same. One stock only refused, and one nobody has asked about, does not count.
 
 A recipe no block of the game takes (every mod's own type, stonecutting, smithing, a grid that cannot be laid) is asked with `/mhask recipe <id>` (`ask/Asker.java`, beside the mods on both servers): what the mods' own code holds, assembles and writes of it. It says nothing of the machine that uses it.
 

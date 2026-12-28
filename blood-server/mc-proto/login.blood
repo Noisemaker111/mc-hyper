@@ -1,23 +1,6 @@
 /// The phases before play: handshake, status, login and configuration.
 namespace mc_proto
 
-/// @derived net/minecraft/server/network/ServerHandshakePacketListenerImpl.handleIntention
-priv fn handle_handshake(mut conn: ConnState, payload: [u8]) fails { WireError } {
-    let (proto, p1) = read_varint(payload, 0u64)?
-    let (_addr, p2) = read_string(payload, p1)?
-    let (_port, p3) = read_u16_be(payload, p2)?
-    let (next_state, _p4) = read_varint(payload, p3)?
-    conn.protocol_version = proto
-    if next_state == 1 {
-        conn.phase = ConnPhase.Status
-    } else if next_state == 2 {
-        conn.phase = ConnPhase.Login
-    } else {
-        conn.should_close = true
-        conn.phase = ConnPhase.Closed
-    }
-}
-
 /// @derived net/minecraft/server/network/ServerStatusPacketListenerImpl
 priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, online: i32) fails { WireError } {
     if packet_id == 0x00 {
@@ -30,55 +13,6 @@ priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: S
         let body = std.bytes.Bytes.with_capacity(8u64)
         write_i64_be(mut body, ping_val)
         send_packet(mut conn, 0x01, body.view_of())
-    }
-}
-
-/// @derived net/minecraft/server/network/ServerLoginPacketListenerImpl
-priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads, mut host: WorldHost) fails { WireError } {
-    if packet_id == 0x00 {
-        let (name, p1) = read_string(payload, 0u64)?
-        if p1 + 16u64 > payload.len() {
-            fail WireError.Truncated
-        }
-        conn.username = name.clone()
-        conn.uuid.clear()
-        if cfg.offline_uuids {
-            conn.uuid = offline_player_uuid(name)
-        } else {
-            for i in 0u64..16u64 {
-                conn.uuid.push(payload[p1 + i])
-            }
-        }
-
-        // Optional SetCompression (0x03) before enabling threshold for LoginSuccess onward
-        if cfg.compression_threshold >= 0 {
-            let comp = std.bytes.Bytes.with_capacity(8u64)
-            write_varint(mut comp, cfg.compression_threshold)
-            send_packet(mut conn, 0x03, comp.view_of())
-            conn.compression_threshold = cfg.compression_threshold
-        }
-
-        // LoginSuccess (0x02): 16-byte UUID + username + 0 properties + strict=false
-        let ls = std.bytes.Bytes.with_capacity(32u64 + name.len())
-        ls.push_bytes(conn.uuid.view_of())
-        write_string(mut ls, name)
-        write_varint(mut ls, 0)
-        write_bool(mut ls, false)
-        send_packet(mut conn, 0x02, ls.view_of())
-    } else if packet_id == 0x03 && host.pack.runs() {
-        ask_pack_to_configure(mut conn, mut host)
-    } else if packet_id == 0x03 {
-        // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
-        conn.phase = ConnPhase.ConfigWaitKnownPacks
-        let brand = std.bytes.Bytes.with_capacity(32u64)
-        write_string(mut brand, "minecraft:brand")
-        write_string(mut brand, "vanilla")
-        send_packet(mut conn, 0x01, brand.view_of())
-        let features = std.bytes.Bytes.with_capacity(24u64)
-        write_varint(mut features, 1)
-        write_string(mut features, "minecraft:vanilla")
-        send_packet(mut conn, 0x0c, features.view_of())
-        send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
     }
 }
 
@@ -119,14 +53,18 @@ priv fn handle_config(
             }
         } else if packet_id == 0x00 {
             conn.locale = read_string(payload, 0u64)?.0
+        } else if packet_id == 0x01 {
+            refuse_cookie(mut conn)
         }
-        // Benign Configuration C2S packets (0x01 CookieResponse, 0x04 KeepAlive, 0x05 Pong,
+        // Benign Configuration C2S packets (0x04 KeepAlive, 0x05 Pong,
         // 0x06 ResourcePackResponse) are accepted cleanly.
     } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
         if packet_id == 0x03 {
             conn.phase = ConnPhase.Play
             emit_play_join_burst(mut conn, cfg, mut host)
             actions.push(ClientAction.EnteredPlay)
+        } else if packet_id == 0x01 {
+            refuse_cookie(mut conn)
         } else if packet_id == 0x02 {
             let (ch, rest) = read_string(payload, 0u64)?
             if ch == "minecraft:register" || ch == "neoforge:register" {
@@ -137,4 +75,21 @@ priv fn handle_config(
             }
         }
     }
+}
+
+/// No cookie was asked for, so a client that answers with one is turned away.
+///
+/// @derived net/minecraft/server/network/ServerCommonPacketListenerImpl.handleCookieResponse
+priv fn refuse_cookie(mut conn: ConnState) {
+    let key: str = "multiplayer.disconnect.unexpected_query_response"
+    let tag = std.bytes.Bytes.with_capacity(64u64)
+    tag.push_byte(10u8)
+    tag.push_byte(8u8)
+    tag.push_u16_be(9u16)
+    tag.push_str("translate")
+    tag.push_u16_be(key.len().to_u16())
+    tag.push_str(key)
+    tag.push_byte(0u8)
+    send_packet(mut conn, 0x02, tag.view_of())
+    conn.should_close = true
 }

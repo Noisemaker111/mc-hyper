@@ -1,0 +1,278 @@
+/// The signals, block events and instruments that affect a placement.
+namespace mc_rules
+
+// The block classes that answer updates, numbered by `oracle/Updates.java`.
+pub const ACTS_WIRE: u16 = 1
+pub const ACTS_WALL_TORCH: u16 = 2
+pub const ACTS_TORCH: u16 = 3
+pub const ACTS_REPEATER: u16 = 4
+pub const ACTS_COMPARATOR: u16 = 5
+pub const ACTS_LEVER: u16 = 6
+pub const ACTS_BUTTON: u16 = 7
+pub const ACTS_OBSERVER: u16 = 8
+pub const ACTS_POWER_BLOCK: u16 = 9
+pub const ACTS_LAMP: u16 = 10
+pub const ACTS_DOOR: u16 = 11
+pub const ACTS_TRAPDOOR: u16 = 12
+pub const ACTS_GATE: u16 = 13
+pub const ACTS_PISTON: u16 = 14
+pub const ACTS_PISTON_HEAD: u16 = 15
+pub const ACTS_MOVING: u16 = 16
+pub const ACTS_DISPENSER: u16 = 17
+pub const ACTS_HOPPER: u16 = 18
+pub const ACTS_POWERED_RAIL: u16 = 19
+pub const ACTS_DETECTOR: u16 = 20
+pub const ACTS_TNT: u16 = 21
+pub const ACTS_NOTE: u16 = 22
+pub const ACTS_BULB: u16 = 23
+pub const ACTS_BELL: u16 = 24
+pub const ACTS_PLATE: u16 = 25
+pub const ACTS_WEIGHTED: u16 = 26
+pub const ACTS_TRAPPED_CHEST: u16 = 27
+pub const ACTS_DAYLIGHT: u16 = 28
+pub const ACTS_TARGET: u16 = 29
+pub const ACTS_HOOK: u16 = 30
+pub const ACTS_ROD: u16 = 31
+pub const ACTS_CALIBRATED: u16 = 32
+pub const ACTS_SCULK: u16 = 33
+pub const ACTS_LECTERN: u16 = 34
+pub const ACTS_FLUID: u16 = 35
+pub const ACTS_FALLING: u16 = 36
+pub const ACTS_FIRE: u16 = 37
+pub const ACTS_LEAVES: u16 = 38
+pub const ACTS_MAGMA: u16 = 39
+pub const ACTS_SOUL_SAND: u16 = 40
+pub const ACTS_BUBBLES: u16 = 41
+pub const ACTS_BAMBOO: u16 = 42
+pub const ACTS_DRIPLEAF_STEM: u16 = 43
+pub const ACTS_CACTUS: u16 = 44
+pub const ACTS_CHORUS_FLOWER: u16 = 45
+pub const ACTS_CHORUS_PLANT: u16 = 46
+pub const ACTS_VINE_BODY: u16 = 47
+pub const ACTS_VINE_HEAD: u16 = 48
+pub const ACTS_DRIPSTONE: u16 = 49
+pub const ACTS_CANE: u16 = 50
+pub const ACTS_FARMLAND: u16 = 51
+pub const ACTS_PATH: u16 = 52
+pub const ACTS_SCAFFOLDING: u16 = 53
+pub const ACTS_RAIL: u16 = 54
+pub const ACTS_SKULL: u16 = 55
+pub const ACTS_CORAL_BLOCK: u16 = 56
+pub const ACTS_CORAL_PLANT: u16 = 57
+pub const ACTS_CORAL_FAN: u16 = 58
+pub const ACTS_CORAL_WALL_FAN: u16 = 59
+pub const ACTS_SNIFFER_EGG: u16 = 60
+pub const ACTS_FROGSPAWN: u16 = 61
+pub const ACTS_FROSTED_ICE: u16 = 62
+pub const ACTS_BIG_DRIPLEAF: u16 = 63
+pub const ACTS_COMMAND: u16 = 64
+pub const ACTS_CRAFTER: u16 = 65
+pub const ACTS_SPONGE: u16 = 66
+pub const ACTS_SNOWY_DIRT: u16 = 67
+pub const ACTS_CAMPFIRE: u16 = 68
+pub const ACTS_VINE: u16 = 69
+pub const ACTS_TRIPWIRE: u16 = 70
+pub const ACTS_ATTACHED_STEM: u16 = 71
+pub const ACTS_PORTAL: u16 = 72
+pub const ACTS_BRUSHABLE: u16 = 73
+pub const ACTS_MULTIFACE: u16 = 74
+pub const ACTS_HUGE_MUSHROOM: u16 = 75
+pub const ACTS_CATALYST: u16 = 76
+pub const ACTS_SHRIEKER: u16 = 77
+pub const ACTS_MUSHROOM: u16 = 78
+pub const ACTS_TALL_SEAGRASS: u16 = 79
+pub const ACTS_WET_SPONGE: u16 = 80
+
+/// Which of the classes above `state` is, 0 for a block that answers nothing.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getBlock
+pub fn update_kind(state: u32) -> u16 {
+    if state.to_u64() >= VANILLA_1211_STATE_COUNT { return 0u16 }
+    let facts: u16 = update_facts(state)
+    facts & 63u16 | (facts >> 7u16) & 64u16
+}
+
+/// @derived net/minecraft/world/level/block/DiodeBlock.getAlternateSignal
+pub fn diode_sides<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, state: u32) -> i32 {
+    let facing: u64 = facing_of(state)
+    let only: bool = update_kind(state) == ACTS_REPEATER
+    let one: u64 = clockwise(facing)
+    let two: u64 = opposite(one)
+    std.num.max(side_signal(host, step(pos, one), one, only), side_signal(host, step(pos, two), two, only))
+}
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
+priv fn facing_of(state: u32) -> u64 { way_of(property_of(state, "facing")) }
+
+/// @derived net/minecraft/world/level/SignalGetter.hasNeighborSignal
+pub fn has_signal<W: ?Discard + BlockAccess>(host: W, pos: BlockPos) -> bool {
+    for way in DOWN..(EAST + 1u64) {
+        if signal_from(host, step(pos, way), way, true) > 0 { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
+priv fn is_on(state: u32, key: str) -> bool { property_of(state, key) == "true" }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
+priv fn number_prop(state: u32, key: str) -> i32 {
+    (std.num.parse_i64(property_of(state, key)) catch {
+        std.Malformed { .. } => 0i64,
+        std.Overflow { .. } => 0i64,
+    }).to_i32()
+}
+
+/// @derived net/minecraft/world/level/block/Block.BLOCK_STATE_REGISTRY
+pub fn update_facts(number: u32) -> u16 {
+    let state: u16 = vanilla_state(number)
+    let lo: u64 = 0u64
+    let hi: u64 = UPDATE_RUN_START.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if UPDATE_RUN_START[mid] <= state { lo = mid } else { hi = mid }
+    }
+    UPDATE_RUN_FACTS[lo]
+}
+
+/// @derived net/minecraft/core/Direction.getSerializedName
+priv fn way_name(way: u64) -> str {
+    if way == DOWN { "down" } else if way == UP { "up" } else { side_name(way) }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canBeReplaced
+priv fn gives_place<W: ?Discard + BlockAccess>(host: W, state: u32) -> bool { host.action_bits(state) & 4096u16 != 0u16 }
+
+/// Whether a block counts as solid the way the game once counted it by material: farmland, cactus and paths ask.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isSolid
+priv fn is_solid<W: ?Discard + BlockAccess>(host: W, state: u32) -> bool {
+    if state.to_u64() < VANILLA_1211_STATE_COUNT { return update_facts(state) & 16384u16 != 0u16 }
+    fact(host, state, FACT_FULL)
+}
+
+/// What a diode takes from its side: for a repeater only other diodes, for a comparator also wire
+/// and power blocks.
+///
+/// @derived net/minecraft/world/level/SignalGetter.getControlInputSignal
+priv fn side_signal<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, way: u64, diodes_only: bool) -> i32 {
+    let state: u32 = host.current_cell(pos)
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_REPEATER || kind == ACTS_COMPARATOR { return strong_signal(host, pos, state, way, true) }
+    if diodes_only { return 0 }
+    if kind == ACTS_POWER_BLOCK { return 15 }
+    if kind == ACTS_WIRE { return redstone_wire_power(state).to_i32() }
+    strong_signal(host, pos, state, way, true)
+}
+
+/// The signal from the block at `pos` toward whoever asks from the far side of `way`.
+///
+/// @derived net/minecraft/world/level/SignalGetter.getSignal
+pub fn signal_from<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, way: u64, wires: bool) -> i32 {
+    let state: u32 = host.current_cell(pos)
+    if is_air_state(state) { return 0 }
+    let own: i32 = weak_signal(host, pos, state, way, wires)
+    if own < 15 && conducts(host, state) { std.num.max(own, strong_signal_into(host, pos, wires)) } else { own }
+}
+
+/// @derived net/minecraft/core/Direction.byName
+priv fn way_of(name: str) -> u64 {
+    if name == "down" { DOWN } else if name == "up" { UP } else { side_of(name) }
+}
+
+/// What it gives strongly: enough to go through a solid block.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getDirectSignal
+pub fn strong_signal<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, state: u32, way: u64, wires: bool) -> i32 {
+    let kind: u16 = update_kind(state)
+    let goes: bool = if kind == ACTS_WIRE || kind == ACTS_REPEATER || kind == ACTS_COMPARATOR || kind == ACTS_OBSERVER {
+        true
+    } else if kind == ACTS_LEVER || kind == ACTS_BUTTON {
+        stuck_way(state) == way
+    } else if kind == ACTS_TORCH || kind == ACTS_WALL_TORCH {
+        way == DOWN
+    } else if kind == ACTS_HOOK || kind == ACTS_ROD {
+        facing_of(state) == way
+    } else {
+        way == UP && (kind == ACTS_PLATE || kind == ACTS_WEIGHTED || kind == ACTS_DETECTOR || kind == ACTS_TRAPPED_CHEST || kind == ACTS_LECTERN || kind == ACTS_SCULK || kind == ACTS_CALIBRATED)
+    }
+    if goes { weak_signal(host, pos, state, way, wires) } else { 0 }
+}
+
+/// The strongest signal pushed into the block at `pos`.
+///
+/// @derived net/minecraft/world/level/SignalGetter.getDirectSignalTo
+priv fn strong_signal_into<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, wires: bool) -> i32 {
+    let best: i32 = 0
+    for way in DOWN..(EAST + 1u64) {
+        let at: BlockPos = step(pos, way)
+        let got: i32 = strong_signal(host, at, host.current_cell(at), way, wires)
+        if got > best { best = got }
+        if best >= 15 { break }
+    }
+    best
+}
+
+/// What the block `state` at `pos` gives weakly to whoever asks from the far side of `way`. A
+/// wire working out its own strength does not count other wires.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getSignal
+pub fn weak_signal<W: ?Discard + BlockAccess>(host: W, pos: BlockPos, state: u32, way: u64, wires: bool) -> i32 {
+    let kind: u16 = update_kind(state)
+    if kind == 0u16 || kind >= ACTS_FLUID { return 0 }
+    if kind == ACTS_POWER_BLOCK { return 15 }
+    if kind == ACTS_WIRE {
+        if !wires || way == DOWN { return 0 }
+        let power: i32 = redstone_wire_power(state).to_i32()
+        if power == 0 || way == UP { return power }
+        let joined: u32 = wire_connections(host, DIM_OVERWORLD, pos, state)
+        return if property_of(joined, side_name(opposite(way))) == "none" { 0 } else { power }
+    }
+    if kind == ACTS_LEVER || kind == ACTS_BUTTON || kind == ACTS_PLATE || kind == ACTS_DETECTOR || kind == ACTS_HOOK || kind == ACTS_ROD || kind == ACTS_LECTERN {
+        return if is_on(state, "powered") { 15 } else { 0 }
+    }
+    if kind == ACTS_TORCH { return if is_on(state, "lit") && way != UP { 15 } else { 0 } }
+    if kind == ACTS_WALL_TORCH { return if is_on(state, "lit") && facing_of(state) != way { 15 } else { 0 } }
+    if kind == ACTS_REPEATER || kind == ACTS_OBSERVER { return if is_on(state, "powered") && facing_of(state) == way { 15 } else { 0 } }
+    if kind == ACTS_COMPARATOR { return if is_on(state, "powered") && facing_of(state) == way { host.comparator(pos) } else { 0 } }
+    if kind == ACTS_WEIGHTED || kind == ACTS_DAYLIGHT || kind == ACTS_TARGET || kind == ACTS_SCULK { return number_prop(state, "power") }
+    if kind == ACTS_CALIBRATED { return if facing_of(state) != way { number_prop(state, "power") } else { 0 } }
+    if kind == ACTS_TRAPPED_CHEST { return std.num.min(host.viewers(pos), 15) }
+    0
+}
+
+/// The way out of the block a lever or button is stuck to.
+///
+/// @derived net/minecraft/world/level/block/FaceAttachedHorizontalDirectionalBlock.getConnectedDirection
+priv fn stuck_way(state: u32) -> u64 {
+    let face: str = property_of(state, "face")
+    if face == "ceiling" { DOWN } else if face == "floor" { UP } else { facing_of(state) }
+}
+
+/// What a note block at `pos` plays: the head on it, or else the block under it.
+///
+/// @derived net/minecraft/world/level/block/NoteBlock.setInstrument
+pub fn note_tune<W: ?Discard + BlockAccess>(host: W, pos: BlockPos) -> str {
+    let above: str = tune_of(host.current_cell(step(pos, UP)))
+    if above.ends_with("+") { return above[0u64..above.len() - 1u64].clone() }
+    let below: str = tune_of(host.current_cell(step(pos, DOWN)))
+    if below.ends_with("+") { "harp" } else { below }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+priv fn same_kind(a: u32, b: u32) -> bool {
+    // A mod's block has none of the game's own rules, so any other state of it is a new block here.
+    if std.num.max(a, b).to_u64() >= VANILLA_1211_STATE_COUNT { return a == b }
+    state_block_idx(a) == state_block_idx(b)
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.instrument
+pub fn tune_of(state: u32) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = NOTE_RUN_START.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if NOTE_RUN_START[mid] <= state { lo = mid } else { hi = mid }
+    }
+    nth_word(NOTE_TUNES_1211, NOTE_RUN_TUNE[lo].to_u64())
+}

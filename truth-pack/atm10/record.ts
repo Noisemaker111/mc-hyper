@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { jdk, ROOT } from "../../tools/lib/fetch.ts";
+import { agreed } from "./snbt.ts";
 import { families, ONLY, readList, RECORDED } from "./questions.ts";
 import { asker, folder, start } from "./server.ts";
 
@@ -47,7 +48,7 @@ const before = named?.length && existsSync(said) ? gunzipSync(readFileSync(said)
 const keep = () => {
   const lines = [...takes[0]!].flatMap(([thing, first]) => {
     const second = takes[1]!.get(thing);
-    return second ? [`${thing}\t${JSON.stringify(first.map((a, i) => (second[i] !== a ? null : a)))}`] : [];
+    return second ? [`${thing}\t${JSON.stringify(first.map((a, i) => (second[i] === a ? a : agreed(a, second[i]!))))}`] : [];
   });
   writeFileSync(said, gzipSync([...before, ...lines].sort().join("\n") + "\n", { level: 9 }));
 };
