@@ -73,6 +73,7 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
     let data = ItemData {}
     let enchants: Vec<ItemEnchantment> = []
     let extras: Vec<(i32, Vec<u8>)> = []
+    let removed: Vec<i32> = []
     let inside: Vec<ItemStack> = []
     let (count, p1) = read_varint(buf, pos)?
     if count < 0 {
@@ -110,15 +111,21 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
             for _ in 0i32..ecnt {
                 let (eid, ep1) = read_varint(buf, ep)?
                 let (level, ep2) = read_varint(buf, ep1)?
-                if !enchantment_id_to_name(eid).is_empty() && level > 0 && level <= 255 { enchants.push(ItemEnchantment { id: eid, level }) }
+                if !books.extras.measuring && !enchantment_id_to_name(eid).is_empty() && level > 0 && level <= 255 { enchants.push(ItemEnchantment { id: eid, level }) }
                 ep = ep2
             }
             let (_show, ep3) = read_bool(buf, ep)?
             cur = ep3
+            // Modpacks have data-driven enchantment registries whose numeric IDs differ from vanilla's table;
+            // keep the raw wire bytes in extras so the pack's own codec resolves and saves them.
+            if books.extras.measuring { extras.push((comp_id, buf[from..cur].to_vec())) }
         } else if read_book_component(buf, np1, comp_id, mut books, mut data)? is .Some(end) {
             cur = end
         } else if read_data_component(buf, np1, comp_id, mut data)? is .Some(end) {
             cur = end
+            if books.extras.measuring && comp_id == COMPONENT_POTION_CONTENTS && data.potion == 0 {
+                extras.push((comp_id, buf[from..cur].to_vec()))
+            }
         } else if comp_id == COMPONENT_CONTAINER {
             let (held, end) = read_wire_contents(buf, np1, mut books)?
             inside = held
@@ -135,11 +142,12 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
         }
     }
     for _ in 0i32..rem_c {
-        let (_rid, np1) = read_varint(buf, cur)?
+        let (rid, np1) = read_varint(buf, cur)?
+        removed.push(rid)
         cur = np1
     }
     set_enchants(mut data, enchants.view_of())
-    data.extra = books.extras.sent(mut extras)
+    data.extra = books.extras.sent_with_removed(mut extras, mut removed)
     let bare: ItemStack = books.pack.stack(item_id, count, data)
     (filled_with(mut books, bare, inside.view_of()), cur)
 }
