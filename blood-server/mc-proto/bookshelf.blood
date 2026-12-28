@@ -1,0 +1,118 @@
+/// Each of the six recesses has a separate occupied property. A comparator remembers
+/// which recess changed even when the shelf is empty again.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/block/ChiseledBookShelfBlock.getHitSlot
+priv fn shelf_slot(state: u32, face: u64, hit: (f32, f32, f32)) -> Option<u64> {
+    if face != facing_of(state) || face < NORTH { return .None }
+    let x = if face == NORTH { 1.0f32 - hit.0 } else if face == SOUTH { hit.0 } else if face == WEST { hit.2 } else { 1.0f32 - hit.2 }
+    let column = if x < 0.375f32 { 0u64 } else if x < 0.6875f32 { 1u64 } else { 2u64 }
+    .Some(if hit.1 >= 0.5f32 { column } else { column + 3u64 })
+}
+
+/// @derived net/minecraft/tags/ItemTags.BOOKSHELF_BOOKS
+priv fn shelf_book(data: LootData, stack: ItemStack) -> bool {
+    if stack.is_empty() { return false }
+    let name = item_name_1211(stack.item_id)
+    if data.files.contains("minecraft:tags/item/bookshelf_books") {
+        let books: Vec<str> = []
+        if (try tag_names(data, "item", "bookshelf_books", mut books)) is .Err(_) { return false }
+        return books.contains("minecraft:$name")
+    }
+    // 1.21.1's built-in tag when running without a data pack.
+    match name {
+        "book" | "written_book" | "enchanted_book" | "writable_book" | "knowledge_book" => true,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity.updateState
+fn shelf_changed(mut host: WorldHost, at: u64, slot: u64) {
+    let pos = host.block_entities.entries[at].pos
+    host.block_entities.entries[at].named.set("last_interacted_slot", anvil.NbtTag.Int { v: slot.to_i32() })
+    host.block_entities.entries[at].dirty_save = true
+    let next = get_block_or_air(host, pos)
+    for n in 0u64..6u64 {
+        next = with_flag(next, "slot_${n}_occupied", !host.block_entities.entries[at].slots[n].is_empty())
+    }
+    let _ = put_state(mut host, pos, next, 3u32)
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+}
+
+/// @derived net/minecraft/world/level/block/ChiseledBookShelfBlock.useItemOn
+fn offer_book(mut conn: ConnState, mut host: WorldHost, pos: mc_world.BlockPos, state: u32, face: u64, hit: (f32, f32, f32), held: ItemStack) -> BlockItemAction {
+    if !shelf_book(host.loot, held) { return .Pass }
+    let .Some(slot) = shelf_slot(state, face, hit) else { return .SkipDefault }
+    if is_on(state, "slot_${slot}_occupied") { return .Pass }
+    host.swap_dim(conn.dimension)
+    let at = host.block_entities.ensure_at(pos, .Bookshelf)
+    let book = held
+    book.count = 1
+    host.block_entities.entries[at].slots[slot] = book
+    shelf_changed(mut host, at, slot)
+    let sound = if item_name_1211(book.item_id) == "enchanted_book" { "block.chiseled_bookshelf.insert.enchanted" } else { "block.chiseled_bookshelf.insert" }
+    block_sound(mut host, pos, sound_id(sound), 1.0f32, 1.0f32, 0)
+    host.swap_dim(conn.dimension)
+    spend_held(mut conn, host.books)
+    .Consume
+}
+
+/// @derived net/minecraft/world/level/block/ChiseledBookShelfBlock.useWithoutItem
+fn shelved_book(mut conn: ConnState, mut host: WorldHost, pos: mc_world.BlockPos, state: u32, face: u64, hit: (f32, f32, f32)) -> bool {
+    let .Some(slot) = shelf_slot(state, face, hit) else { return false }
+    if !is_on(state, "slot_${slot}_occupied") { return true }
+    host.swap_dim(conn.dimension)
+    let at = host.block_entities.ensure_at(pos, .Bookshelf)
+    let book = host.block_entities.entries[at].slots[slot]
+    if !book.is_empty() {
+        host.block_entities.entries[at].slots[slot] = ItemStack.empty()
+        shelf_changed(mut host, at, slot)
+    }
+    let sound = if item_name_1211(book.item_id) == "enchanted_book" { "block.chiseled_bookshelf.pickup.enchanted" } else { "block.chiseled_bookshelf.pickup" }
+    block_sound(mut host, pos, sound_id(sound), 1.0f32, 1.0f32, 0)
+    host.swap_dim(conn.dimension)
+    if !book.is_empty() { hand_over(mut conn, book, host) }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/entity/ChiseledBookShelfBlockEntity.canPlaceItem
+fn insert_at_block(mut host: WorldHost, at: u64, stack: ItemStack, side: bool) -> bool {
+    if host.block_entities.entries[at].kind != .Bookshelf { return try_insert_one_into_be(mut host.block_entities, at, stack, side) }
+    if !shelf_book(host.loot, stack) { return false }
+    for n in 0u64..6u64 {
+        if !host.block_entities.entries[at].slots[n].is_empty() { continue }
+        let one = stack
+        one.count = 1
+        host.block_entities.entries[at].slots[n] = one
+        shelf_changed(mut host, at, n)
+        return true
+    }
+    false
+}
+
+test "books in the six recesses keep their position and the last comparator signal" {
+    let host = WorldHost.generate(0, 42u64)
+    let pos = mc_world.BlockPos { x: 8, y: 100, z: 8 }
+    let state = block_named("chiseled_bookshelf")
+    let _ = try host.set_block(pos, state)
+    let at = host.block_entities.ensure_at(pos, .Bookshelf)
+    assert analog_signal(host, pos, state) == 0
+    assert !insert_at_block(mut host, at, stack_named("stick", 1), false)
+    for i in 0u64..6u64 {
+        let x = [0.8f32, 0.5f32, 0.2f32][i % 3u64]
+        let y = if i < 3u64 { 0.5f32 } else { 0.25f32 }
+        assert shelf_slot(state, NORTH, (x, y, 0.0f32)) == .Some(i)
+        assert insert_at_block(mut host, at, stack_named("book", 12), false)
+        assert host.block_entities.entries[at].slots[i].count == 1
+        assert analog_signal(host, pos, state) == i.to_i32() + 1
+    }
+    assert !insert_at_block(mut host, at, stack_named("book", 1), true)
+    let player = empty_session_slot()
+    let full = get_block_or_air(host, pos)
+    assert shelved_book(mut player.conn, mut host, pos, full, NORTH, (0.5f32, 0.9f32, 0.0f32))
+    assert player.conn.hotbar[0].count == 1
+    let raw = host.block_entities.nbt_at(pos, host.books)
+    assert host.block_entities.load_at(pos, raw.view_of(), mut host.books)
+    assert analog_signal(host, pos, state) == 2
+    host.release()
+}
