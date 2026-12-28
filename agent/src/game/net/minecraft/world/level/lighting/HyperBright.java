@@ -24,25 +24,47 @@ public final class HyperBright implements Brights.Asker {
         }
     };
 
+    /** The level and engine asked last that were found to be the game's own kinds. */
+    private static Class<?> level, engine;
+    /** Questions since the last one that was checked; threads may lose a few. */
+    private static int since;
+
     @Override public int atLeast(Object of, Object at, int less, int want) {
-        if (!Brights.PART.on() || !OWN.get(of.getClass())) return -1;
-        LevelReader level = (LevelReader) of;
+        if (of.getClass() != level && !known(of) || !Brights.PART.on()) return -1;
+        LevelReader l = (LevelReader) of;
         BlockPos p = (BlockPos) at;
-        LevelLightEngine e = level.getLightEngine();
-        int x = p.getX(), z = p.getZ();
-        if (e == null || !ENGINE.get(e.getClass()) || x < -29000000 || z < -29000000 || x >= 29000000 || z >= 29000000) { Brights.PART.fallback(); return -1; } // far out the game has a word of its own
-        int off = less == Integer.MIN_VALUE ? level.getSkyDarken() : less;
-        int got = look(e, p, off, want);
-        if (Brights.PART.sample()) {
-            for (int i = 0; ; i++) { // another thread may have lit the place between the two looks
-                boolean real = level.getRawBrightness(p, off) >= want;
-                if (real == got > 0) break;
-                if (i == 3) { Brights.PART.mismatch("light at " + p.getX() + " " + p.getY() + " " + p.getZ() + " less " + off + " is " + (real ? "" : "not ") + "at least " + want); got = real ? 15 : 0; break; }
-                got = look(e, p, off, want);
+        LevelLightEngine e = l.getLightEngine();
+        int x = p.getX() + 29000000, z = p.getZ() + 29000000;
+        if (e == null || e.getClass() != engine && !lit(e) || (x | z) < 0 || x >= 58000000 || z >= 58000000) { Brights.PART.fallback(); return -1; } // far out the game has a word of its own
+        int off = less == Integer.MIN_VALUE ? l.getSkyDarken() : less;
+        if ((++since & 63) == 0) return checked(l, e, p, off, want);
+        return look(e, p, off, want);
+    }
+
+    private static boolean known(Object of) {
+        if (!OWN.get(of.getClass())) return false;
+        level = of.getClass();
+        return true;
+    }
+
+    private static boolean lit(LevelLightEngine e) {
+        if (!ENGINE.get(e.getClass())) return false;
+        engine = e.getClass();
+        return true;
+    }
+
+    private static int checked(LevelReader l, LevelLightEngine e, BlockPos p, int off, int want) {
+        Brights.PART.count(64);
+        for (int i = 0; ; i++) { // another thread may have lit the place between the two looks
+            int got = look(e, p, off, want);
+            boolean real = l.getRawBrightness(p, off) >= want;
+            if (real != got > 0) {
+                if (i < 3) continue;
+                Brights.PART.mismatch("light at " + p.getX() + " " + p.getY() + " " + p.getZ() + " less " + off + " is " + (real ? "" : "not ") + "at least " + want);
             }
             Brights.PART.verified();
+            return real ? 15 : 0;
         }
-        return got;
     }
 
     private static int look(LevelLightEngine e, BlockPos p, int less, int want) {
