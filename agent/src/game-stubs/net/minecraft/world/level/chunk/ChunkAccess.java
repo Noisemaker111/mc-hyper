@@ -18,6 +18,9 @@ public abstract class ChunkAccess implements net.minecraft.world.level.BlockGett
     public net.minecraft.world.level.ChunkPos getPos() { return null; }
     public boolean isUpgrading() { return false; }
     public LevelChunkSection[] getSections() { return null; }
+    public LevelChunkSection getSection(int at) { return null; }
+    public int getSectionIndex(int y) { return 0; }
+    public static it.unimi.dsi.fastutil.shorts.ShortList getOrCreateOffsetList(it.unimi.dsi.fastutil.shorts.ShortList[] of, int at) { return null; }
     public int getHeight(Heightmap.Types t, int x, int z) { return 0; }
     public Heightmap getOrCreateHeightmapUnprimed(Heightmap.Types t) { return null; }
     public void incrementInhabitedTime(long by) { }

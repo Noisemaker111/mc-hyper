@@ -6,6 +6,7 @@ public class PalettedContainer<T> implements PalettedContainerRO<T> {
     public PalettedContainer<T> recreate() { return null; }
     public int onResize(int bits, T t) { return 0; }
     public T get(int x, int y, int z) { return null; }
+    public PalettedContainer(net.minecraft.core.IdMap<T> ids, T all, Strategy s) { }
     public int mchyper$slot, mchyper$tick;
     public net.minecraft.util.BitStorage mchyper$storage() { return null; }
     public Palette<T> mchyper$palette() { return null; }

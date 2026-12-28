@@ -2,6 +2,7 @@
 // the kernel asks for out of the game, and writes the changed light back the way setStoredLevel does.
 package mchyper.bridge;
 
+import java.lang.invoke.*;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -89,22 +90,90 @@ public final class Light {
         return m;
     }
 
-    /** getDataLayer(long, boolean): the storage has a second two-argument overload. */
-    private static Method layerGetter(Object storage) throws Exception {
-        String key = storage.getClass().getName() + "#getDataLayer(long,boolean)";
-        Method m = METHODS.get(key);
-        for (Class<?> k = storage.getClass(); m == null && k != null; k = k.getSuperclass()) {
-            try { m = k.getDeclaredMethod("getDataLayer", long.class, boolean.class); } catch (NoSuchMethodException e) { continue; }
-            open(k);
-            m.setAccessible(true);
-            METHODS.put(key, m);
-        }
-        return m;
-    }
-
     private static Object get(Object o, String name) throws Exception { return field(o.getClass(), name).get(o); }
 
     private static Object call(Object o, String name, Object... args) throws Exception { return method(o.getClass(), name, args.length).invoke(o, args); }
+
+    /** The members every call reads, as constants the JIT folds. Initialised on the first queue taken, when all of these classes exist and were proved. */
+    private static final class Ops {
+        static final MethodHandle INCREASES, STORAGE, SOURCE, RING, START, END, CLEAR, LEVEL, MIN_SECTION, SECTIONS, LAYER_AT, UPDATING, CHANGED, AFFECTED, ADD, COPY_LAYER, LOWEST, BYTES, VALUE, GET_BYTES,
+            CHUNK, SECTION, ONLY_AIR, STATES, DATA, BITS, PALETTE, RAW, WIDTH, VALUE_FOR, SIZE, LIGHT_BLOCK, POS, DEBUG;
+        static final Class<?> FULL, PACKED, ONE_KIND, SKY, BLOCK;
+
+        static {
+            try {
+                ClassLoader l = game;
+                String w = "net.minecraft.world.level.";
+                Class<?> engine = of(l, w + "lighting.LightEngine"), storage = of(l, w + "lighting.LayerLightSectionStorage"), map = of(l, w + "lighting.DataLayerStorageMap"), layer = of(l, w + "chunk.DataLayer"),
+                    access = of(l, w + "chunk.ChunkAccess"), section = of(l, w + "chunk.LevelChunkSection"), container = of(l, w + "chunk.PalettedContainer"), data = of(l, w + "chunk.PalettedContainer$Data"),
+                    bits = of(l, "net.minecraft.util.BitStorage"), palette = of(l, w + "chunk.Palette"), state = of(l, w + "block.state.BlockBehaviour$BlockStateBase"), getter = of(l, w + "BlockGetter"),
+                    pos = of(l, "net.minecraft.core.BlockPos"), source = of(l, w + "chunk.LightChunkGetter"), heights = of(l, w + "LevelHeightAccessor");
+                SKY = of(l, w + "lighting.SkyLightEngine");
+                BLOCK = of(l, w + "lighting.BlockLightEngine");
+                FULL = of(l, w + "chunk.LevelChunk");
+                PACKED = of(l, "net.minecraft.util.SimpleBitStorage");
+                ONE_KIND = of(l, "net.minecraft.util.ZeroBitStorage");
+                INCREASES = read(engine, "increaseQueue", Object.class); STORAGE = read(engine, "storage", Object.class); SOURCE = read(engine, "chunkSource", Object.class);
+                Class<?> queue = engine.getDeclaredField("increaseQueue").getType(), set = storage.getDeclaredField("changedSections").getType();
+                RING = read(queue, "array", long[].class); START = read(queue, "start", int.class); END = read(queue, "end", int.class);
+                CLEAR = ask(queue, "clear", void.class);
+                LEVEL = ask(source, "getLevel", Object.class);
+                MIN_SECTION = ask(heights, "getMinSection", int.class); SECTIONS = ask(heights, "getSectionsCount", int.class);
+                LAYER_AT = ask(storage, "getDataLayer", Object.class, long.class, boolean.class);
+                UPDATING = read(storage, "updatingSectionData", Object.class); CHANGED = read(storage, "changedSections", Object.class); AFFECTED = read(storage, "sectionsAffectedByLightUpdates", Object.class);
+                ADD = ask(set, "add", boolean.class, long.class);
+                COPY_LAYER = ask(map, "copyDataLayer", Object.class, long.class);
+                LOWEST = read(of(l, w + "lighting.SkyLightSectionStorage$SkyDataLayerStorageMap"), "currentLowestY", int.class);
+                BYTES = read(layer, "data", byte[].class); VALUE = read(layer, "defaultValue", int.class); GET_BYTES = ask(layer, "getData", byte[].class);
+                CHUNK = ask(source, "getChunkForLighting", Object.class, int.class, int.class);
+                SECTION = ask(access, "getSection", Object.class, int.class);
+                ONLY_AIR = ask(section, "hasOnlyAir", boolean.class);
+                STATES = ask(section, "getStates", Object.class);
+                DATA = read(container, "data", Object.class);
+                BITS = read(data, "storage", Object.class); PALETTE = read(data, "palette", Object.class);
+                RAW = ask(bits, "getRaw", long[].class); WIDTH = ask(bits, "getBits", int.class);
+                VALUE_FOR = ask(palette, "valueFor", Object.class, int.class); SIZE = ask(palette, "getSize", int.class);
+                LIGHT_BLOCK = ask(state, "getLightBlock", int.class, getter, pos);
+                POS = MethodHandles.lookup().unreflectConstructor(pos.getConstructor(int.class, int.class, int.class)).asType(MethodType.methodType(Object.class, int.class, int.class, int.class));
+                DEBUG = ask(of(l, w + "Level"), "isDebug", boolean.class);
+            } catch (Throwable t) { throw new ExceptionInInitializerError(t); }
+        }
+
+        private static Class<?> of(ClassLoader l, String name) throws Exception { return Class.forName(name, false, l); }
+
+        private static MethodHandle read(Class<?> c, String name, Class<?> type) throws Exception {
+            return MethodHandles.lookup().unreflectGetter(field(c, name)).asType(MethodType.methodType(type, Object.class));
+        }
+
+        private static MethodHandle ask(Class<?> c, String name, Class<?> returns, Class<?>... args) throws Exception {
+            Method m = null;
+            for (Class<?> k = c; m == null && k != null; k = k.getSuperclass()) try { m = k.getDeclaredMethod(name, args); } catch (NoSuchMethodException e) { }
+            if (m == null) m = c.getMethod(name, args);
+            open(m.getDeclaringClass());
+            m.setAccessible(true);
+            Class<?>[] all = new Class<?>[args.length + 1];
+            all[0] = Object.class;
+            for (int i = 0; i < args.length; i++) all[i + 1] = args[i].isPrimitive() ? args[i] : Object.class;
+            return MethodHandles.lookup().unreflect(m).asType(MethodType.methodType(returns, all));
+        }
+    }
+
+    private static volatile ClassLoader game;
+    /** Every class the kernel was ported from was proved, and {@link Ops} is there. */
+    private static volatile boolean ready;
+
+    private static String start(ClassLoader l) {
+        for (String n : new String[] {"lighting.LightEngine", "lighting.SkyLightEngine", "lighting.BlockLightEngine", "lighting.LayerLightSectionStorage", "lighting.SkyLightSectionStorage", "lighting.BlockLightSectionStorage",
+                "lighting.DataLayerStorageMap", "chunk.DataLayer", "chunk.PalettedContainer", "chunk.LevelChunkSection", "block.state.BlockBehaviour$BlockStateBase"})
+            if (!PROVED.contains("net.minecraft.world.level." + n)) return n + " was not proved unchanged";
+        synchronized (Light.class) {
+            if (game == null) game = l;
+            if (game != l) return "a second copy of the game";
+            try { if (Ops.SKY == null) return "no engine"; } catch (Throwable t) { return "the game's members: " + (t.getCause() != null ? t.getCause() : t); }
+        }
+        ready = true;
+        return null;
+    }
 
     // ---- per-thread buffers ----
 
@@ -121,7 +190,6 @@ public final class Light {
         /** States whose faces have the same boxes occlude alike, so they share a shape index, and a class at equal opacity. */
         final Map<String, Integer> geometry = new HashMap<String, Integer>(), shapedClasses = new HashMap<String, Integer>();
         int nextClass = 16;
-        java.lang.reflect.Constructor<?> pos;
         final long[] drained = new long[2 * QUEUE / 4];
         final byte[] air = new byte[4096];
 
@@ -172,53 +240,53 @@ public final class Light {
     public static int increases(Object engine) {
         if (!Bridge.active() || SHADOW.disabled()) return 0;
         try {
-            Class<?> kind = engine.getClass();
-            Object queue = get(engine, "increaseQueue");
-            int size = (Integer) call(queue, "size") / 2;
-            if (size < MIN_ENTRIES) return 0;
-            String why = refused;
-            if (why != null) return stock(why);
-            boolean sky = kind.getName().equals("net.minecraft.world.level.lighting.SkyLightEngine");
-            if (!sky && !kind.getName().equals("net.minecraft.world.level.lighting.BlockLightEngine")) return stock("unknown engine " + kind.getName());
-            Object storage = get(engine, "storage");
-            for (String n : new String[] {"LightEngine", sky ? "SkyLightEngine" : "BlockLightEngine", "LayerLightSectionStorage",
-                    sky ? "SkyLightSectionStorage" : "BlockLightSectionStorage", "DataLayerStorageMap"})
-                if (!PROVED.contains("net.minecraft.world.level.lighting." + n)) return stock(n + " was not proved unchanged");
-            for (String n : new String[] {"chunk.DataLayer", "chunk.PalettedContainer", "chunk.LevelChunkSection", "block.state.BlockBehaviour$BlockStateBase"})
-                if (!PROVED.contains("net.minecraft.world.level." + n)) return stock(n + " was not proved unchanged");
+            if (!ready) {
+                if (((Number) call(get(engine, "increaseQueue"), "size")).intValue() == 0) return 0;
+                String why = refused != null ? refused : start(engine.getClass().getClassLoader());
+                if (why != null) return stock(why);
+            }
+            Object queue = (Object) Ops.INCREASES.invokeExact(engine);
+            long[] ring = (long[]) Ops.RING.invokeExact(queue);
+            int start = (int) Ops.START.invokeExact(queue), end = (int) Ops.END.invokeExact(queue), size = (end >= start ? end - start : end - start + ring.length) / 2;
+            if (size == 0 || size < MIN_ENTRIES && !bright(ring, start, size)) return 0;
+            boolean sky = engine.getClass() == Ops.SKY;
+            if (!sky && engine.getClass() != Ops.BLOCK) return stock("unknown engine " + engine.getClass().getName());
             if (size > QUEUE / 4) return stock("more than " + QUEUE / 4 + " queued entries");
-            return run(engine, storage, sky, queue, size);
+            Scratch s = SCRATCH.get();
+            long[] in = s.drained;
+            int first = end >= start ? end - start : ring.length - start;
+            System.arraycopy(ring, start, in, 0, first);
+            if (end < start) System.arraycopy(ring, 0, in, first, end);
+            int done = propagate(engine, (Object) Ops.STORAGE.invokeExact(engine), sky, s, in, size);
+            if (done > 0) Ops.CLEAR.invokeExact(queue);
+            return done;
         } catch (Throwable t) {
             // the queue is only emptied after every write has landed
             return stock(t.toString());
         }
     }
 
-    /** The queue's ring as (position, data) pairs in order, read without taking anything out of it. */
-    private static int run(Object engine, Object storage, boolean sky, Object queue, int size) throws Exception {
-        Scratch s = SCRATCH.get();
-        long[] in = s.drained, ring = (long[]) get(queue, "array");
-        int start = (Integer) get(queue, "start"), end = (Integer) get(queue, "end");
-        int first = end >= start ? end - start : ring.length - start;
-        System.arraycopy(ring, start, in, 0, first);
-        if (end < start) System.arraycopy(ring, 0, in, first, end);
-        int done = propagate(engine, storage, sky, s, in, size);
-        if (done > 0) call(queue, "clear");
-        return done;
+    /** Whether a short queue still is a lot of work: a lamp of level 8 and more lights over two thousand blocks. */
+    private static boolean bright(long[] ring, int start, int size) {
+        for (int i = 0; i < size; i++) {
+            int at = start + 2 * i + 1;
+            long data = ring[at >= ring.length ? at - ring.length : at];
+            if ((data & 2048) != 0 && (data & 15) >= 8) return true;
+        }
+        return false;
     }
 
     private static long sectionKey(int x, int y, int z) { return (x & 4194303L) << 42 | (y & 1048575L) | (z & 4194303L) << 20; }
 
-    private static int propagate(Object engine, Object storage, boolean sky, Scratch s, long[] in, int size) throws Exception {
+    private static int propagate(Object engine, Object storage, boolean sky, Scratch s, long[] in, int size) throws Throwable {
         int minX = Integer.MAX_VALUE, minZ = minX, maxX = Integer.MIN_VALUE, maxZ = maxX;
         for (int i = 0; i < size; i++) {
             long pos = in[2 * i];
             int x = (int) (pos >> 38), z = (int) (pos << 26 >> 38);
             minX = Math.min(minX, x); maxX = Math.max(maxX, x); minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
         }
-        Object source = get(engine, "chunkSource");
-        Object level = call(source, "getLevel");
-        int minSection = (Integer) call(level, "getMinSection"), levelSections = (Integer) call(level, "getSectionsCount");
+        Object source = (Object) Ops.SOURCE.invokeExact(engine), level = (Object) Ops.LEVEL.invokeExact(source);
+        int minSection = (int) Ops.MIN_SECTION.invokeExact(level), levelSections = (int) Ops.SECTIONS.invokeExact(level);
         // one section past the queued blocks: light reaches 15 blocks
         int x0 = (minX >> 4) - 1, z0 = (minZ >> 4) - 1, y0 = minSection - 1;
         int nx = (maxX >> 4) - x0 + 2, nz = (maxZ >> 4) - z0 + 2, ny = levelSections + 2;
@@ -226,8 +294,9 @@ public final class Light {
         if (sections > MAX_SECTIONS) return stock("queued entries span " + nx + "x" + nz + " chunks");
         int n = (int) sections, seenKeys = (nx + 2) * (ny + 2) * (nz + 2);
         s.size(n, seenKeys);
-        for (int i = 0; i < n; i++) { s.state.put(i, (byte) 0); s.changed.put(i, (byte) 0); }
-        for (int i = 0; i < seenKeys; i++) s.seen.put(i, (byte) 0);
+        zero(s.state, n);
+        zero(s.changed, n);
+        zero(s.seen, seenKeys);
         LongBuffer q = s.queue.asLongBuffer(), p = s.p.asLongBuffer();
         for (int i = 0; i < size; i++) {
             long pos = in[2 * i], data = in[2 * i + 1];
@@ -237,10 +306,9 @@ public final class Light {
             q.put(i, section << 12 | (y & 15) << 8 | (z & 15) << 4 | (x & 15) | data << 40);
         }
         long lowest = 0;
-        if (sky) lowest = (Integer) get(get(storage, "updatingSectionData"), "currentLowestY") - (long) y0;
+        if (sky) lowest = (int) Ops.LOWEST.invokeExact((Object) Ops.UPDATING.invokeExact(storage)) - (long) y0;
         long[] init = {nx, ny, nz, 0, size, lowest, sky ? 1 : 0, 0, 0, 0};
         for (int i = 0; i < init.length; i++) p.put(i, init[i]);
-        Method layerAt = layerGetter(storage);
         while (true) {
             long r = LightNative.increases(Native.address(s.p), 10, Native.address(s.queue), QUEUE,
                 Native.address(s.state), n, Native.address(s.cells), n * 4096L, Native.address(s.light), n * 2048L,
@@ -250,7 +318,7 @@ public final class Light {
             if (r == -1) break;
             if (r == -2) return stock("queue full");
             int i = (int) r, sx = x0 + i % nx, sy = y0 + i / (nx * nz), sz = z0 + i / nx % nz;
-            Object layer = layerAt.invoke(storage, sectionKey(sx, sy, sz), true);
+            Object layer = (Object) Ops.LAYER_AT.invokeExact(storage, sectionKey(sx, sy, sz), true);
             if (layer == null) { s.state.put(i, (byte) 1); continue; }
             copyLight(layer, s.light, i * 2048);
             try {
@@ -284,39 +352,30 @@ public final class Light {
         return done;
     }
 
-    private static void write(Object storage, Scratch s, int x0, int y0, int z0, int nx, int nz, int changed, int affected) throws Exception {
-        Object changedSections = get(storage, "changedSections"), affectedSections = get(storage, "sectionsAffectedByLightUpdates"),
-            map = get(storage, "updatingSectionData");
-        Method add = method(changedSections.getClass(), "add", 1), copy = method(map.getClass(), "copyDataLayer", 1),
-            layerAt = layerGetter(storage);
-        if (add.getParameterTypes()[0] != long.class) add = longAdd(changedSections);
+    private static void write(Object storage, Scratch s, int x0, int y0, int z0, int nx, int nz, int changed, int affected) throws Throwable {
+        Object changedSections = (Object) Ops.CHANGED.invokeExact(storage), affectedSections = (Object) Ops.AFFECTED.invokeExact(storage), map = (Object) Ops.UPDATING.invokeExact(storage);
         IntBuffer order = s.order.asIntBuffer(), keys = s.affected.asIntBuffer();
+        ByteBuffer b = s.light.duplicate();
         for (int k = 0; k < changed; k++) {
             int i = order.get(k);
             long key = sectionKey(x0 + i % nx, y0 + i / (nx * nz), z0 + i / nx % nz);
-            Object layer = (Boolean) add.invoke(changedSections, key) ? copy.invoke(map, key) : layerAt.invoke(storage, key, true);
-            byte[] data = (byte[]) method(layer.getClass(), "getData", 0).invoke(layer);
-            ByteBuffer b = s.light.duplicate();
+            Object layer = (boolean) Ops.ADD.invokeExact(changedSections, key) ? (Object) Ops.COPY_LAYER.invokeExact(map, key) : (Object) Ops.LAYER_AT.invokeExact(storage, key, true);
+            byte[] data = (byte[]) Ops.GET_BYTES.invokeExact(layer);
             b.position(i * 2048);
             b.get(data);
         }
-        Method mark = longAdd(affectedSections);
         for (int k = 0; k < affected; k++) {
             int c = keys.get(k), ax = nx + 2, az = nz + 2;
-            mark.invoke(affectedSections, sectionKey(x0 - 1 + c % ax, y0 - 1 + c / (ax * az), z0 - 1 + c / ax % az));
+            boolean ignored = (boolean) Ops.ADD.invokeExact(affectedSections, sectionKey(x0 - 1 + c % ax, y0 - 1 + c / (ax * az), z0 - 1 + c / ax % az));
         }
     }
 
-    private static Method longAdd(Object set) throws Exception {
-        String key = set.getClass().getName() + "#add(long)";
-        Method m = METHODS.get(key);
-        if (m == null) {
-            m = set.getClass().getMethod("add", long.class);
-            open(set.getClass());
-            m.setAccessible(true);
-            METHODS.put(key, m);
-        }
-        return m;
+    private static final byte[] ZEROS = new byte[8192];
+
+    private static void zero(ByteBuffer b, int n) {
+        ByteBuffer d = b.duplicate();
+        d.clear();
+        for (int i = 0; i < n; i += ZEROS.length) d.put(ZEROS, 0, Math.min(ZEROS.length, n - i));
     }
 
     /** Called where propagateIncreases returns: compares a sampled call's stock result with what Blood computed. */
@@ -325,11 +384,9 @@ public final class Light {
         if (w == null) return;
         PENDING.remove();
         try {
-            Object engine = w.engine;
-            Object storage = get(engine, "storage");
-            Method layerAt = layerGetter(storage);
+            Object storage = (Object) Ops.STORAGE.invokeExact(w.engine);
             for (int k = 0; k < w.sections.size(); k++) {
-                Object layer = layerAt.invoke(storage, w.sections.get(k), true);
+                Object layer = (Object) Ops.LAYER_AT.invokeExact(storage, (long) w.sections.get(k), true);
                 ByteBuffer stockLight = ByteBuffer.allocate(2048);
                 copyLight(layer, stockLight, 0);
                 if (!Arrays.equals(stockLight.array(), w.light.get(k))) {
@@ -343,19 +400,152 @@ public final class Light {
         }
     }
 
+    // ---- the lamps of a chunk ----
+
+    private static final Shadow LAMPS = Shadow.of("lighting.lamps");
+    private static volatile String noLamps;
+    /** This build of the game asks a block how it shines where it stands (NeoForge), not only what its state says. */
+    public static volatile boolean standing;
+
+    /** Something the lamp search stands in for is not the code it was written from. */
+    public static void refuseLamps(String why) { if (noLamps == null) { noLamps = why; Log.info("lighting.lamps stays stock: " + why); } }
+
+    private static final class Emits {
+        static final MethodHandle DYNAMIC, AT, LEVEL, BLOCK, CHUNK_POS, X, Z, MUTABLE, SET, STOCK, PACKED_POS;
+        static final Object NOWHERE, ZERO;
+        static final Class<?>[] ARGS;
+        static {
+            try {
+                ClassLoader l = game;
+                String w = "net.minecraft.world.level.";
+                Class<?> state = Ops.of(l, w + "block.state.BlockState"), getter = Ops.of(l, w + "BlockGetter"), pos = Ops.of(l, "net.minecraft.core.BlockPos"), mutable = Ops.of(l, "net.minecraft.core.BlockPos$MutableBlockPos"),
+                    access = Ops.of(l, w + "chunk.ChunkAccess"), at = Ops.of(l, w + "ChunkPos"), base = Ops.of(l, w + "block.state.BlockBehaviour$BlockStateBase");
+                DYNAMIC = standing ? Ops.ask(state, "hasDynamicLightEmission", boolean.class) : null;
+                AT = standing ? Ops.ask(state, "getLightEmission", int.class, getter, pos) : null;
+                LEVEL = Ops.ask(base, "getLightEmission", int.class);
+                BLOCK = Ops.ask(base, "getBlock", Object.class);
+                CHUNK_POS = Ops.ask(access, "getPos", Object.class);
+                X = Ops.read(at, "x", int.class); Z = Ops.read(at, "z", int.class);
+                MUTABLE = MethodHandles.lookup().unreflectConstructor(mutable.getConstructor()).asType(MethodType.methodType(Object.class));
+                SET = Ops.ask(mutable, "set", Object.class, int.class, int.class, int.class);
+                PACKED_POS = Ops.ask(pos, "asLong", long.class);
+                STOCK = Ops.ask(access, "mchyper$lamps", void.class, java.util.function.BiConsumer.class);
+                NOWHERE = field(Ops.of(l, w + "EmptyBlockGetter"), "INSTANCE").get(null);
+                ZERO = field(pos, "ZERO").get(null);
+                ARGS = new Class<?>[] { state, getter, pos };
+            } catch (Throwable t) { throw new ExceptionInInitializerError(t); }
+        }
+    }
+
+    /** Whether a class of block shines as its state says, wherever it is: NeoForge's default, which looks at nothing else. */
+    private static final ClassValue<Boolean> STEADY = new ClassValue<Boolean>() {
+        @Override protected Boolean computeValue(Class<?> c) {
+            try { return c.getMethod("getLightEmission", Emits.ARGS).getDeclaringClass().getName().equals("net.neoforged.neoforge.common.extensions.IBlockExtension"); } catch (Throwable t) { return false; }
+        }
+    };
+    private static final int DARK = 0, LIT = 1, ASK = 2;
+
+    private static int shines(Object state) throws Throwable {
+        Object block = (Object) Emits.BLOCK.invokeExact(state);
+        return standing && !STEADY.get(block.getClass()) ? ASK : (int) Emits.LEVEL.invokeExact(state) != 0 ? LIT : DARK;
+    }
+
+    /**
+     * Stands in for {@code ChunkAccess.findBlockLightSources}: hands on every block that shines, in the game's order. The game asks each of a section's 4096
+     * blocks; here each of its kinds is asked once, and only the packed words that hold one that may shine are opened.
+     */
+    public static boolean lamps(Object chunk, java.util.function.BiConsumer<Object, Object> to) {
+        if (noLamps != null || !ready || LAMPS.disabled()) return false;
+        long[] at = new long[16];
+        Object[] what = new Object[16];
+        int n = 0;
+        Object pos;
+        try {
+            pos = (Object) Emits.MUTABLE.invokeExact();
+            Object where = (Object) Emits.CHUNK_POS.invokeExact(chunk);
+            int x0 = (int) Emits.X.invokeExact(where) << 4, z0 = (int) Emits.Z.invokeExact(where) << 4, low = (int) Ops.MIN_SECTION.invokeExact(chunk), count = (int) Ops.SECTIONS.invokeExact(chunk);
+            byte[] kinds = new byte[256];
+            for (int i = 0; i < count; i++) {
+                Object data = (Object) Ops.DATA.invokeExact((Object) Ops.STATES.invokeExact((Object) Ops.SECTION.invokeExact(chunk, i)));
+                Object bits = (Object) Ops.BITS.invokeExact(data), palette = (Object) Ops.PALETTE.invokeExact(data);
+                boolean one = bits.getClass() == Ops.ONE_KIND;
+                if (!one && bits.getClass() != Ops.PACKED) { LAMPS.fallback(); return false; }
+                int width = one ? 0 : (int) Ops.WIDTH.invokeExact(bits), states = (int) Ops.SIZE.invokeExact(palette);
+                if (width > 8 || states > 256) { LAMPS.fallback(); return false; } // the palette is every block there is
+                boolean any = false, open = false;
+                for (int id = 0; id < states; id++) {
+                    Object state = (Object) Ops.VALUE_FOR.invokeExact(palette, id);
+                    int k = shines(state);
+                    kinds[id] = (byte) k;
+                    open |= k != DARK;
+                    any |= k == LIT || standing && (boolean) Emits.DYNAMIC.invokeExact(state) || k == ASK && (int) Emits.AT.invokeExact(state, Emits.NOWHERE, Emits.ZERO) != 0;
+                }
+                if (!any || !open) continue; // what the game's own first look decides
+                long[] raw = one ? null : (long[]) Ops.RAW.invokeExact(bits);
+                int per = one ? 4096 : 64 / width;
+                long ones = 0, mask = one ? 0 : (1L << width) - 1;
+                if (!one) for (int k = 0; k < per; k++) ones |= 1L << k * width;
+                for (int word = 0, cell = 0; cell < 4096; word++, cell += per) {
+                    long v = one ? 0 : raw[word];
+                    if (!one) {
+                        long hit = 0;
+                        for (int id = 0; id < states && hit == 0; id++) if (kinds[id] != DARK) { long x = v ^ ones * id; hit = x - ones & ~x & ones << width - 1; }
+                        if (hit == 0) continue;
+                    }
+                    for (int k = 0; k < per && cell + k < 4096; k++, v >>>= width) {
+                        int id = (int) (v & mask), c = cell + k;
+                        if (kinds[id] == DARK) continue;
+                        Object state = (Object) Ops.VALUE_FOR.invokeExact(palette, id), p = (Object) Emits.SET.invokeExact(pos, x0 + (c & 15), (low + i << 4) + (c >> 8), z0 + (c >> 4 & 15));
+                        if (kinds[id] == ASK && (int) Emits.AT.invokeExact(state, chunk, p) == 0) continue;
+                        if (n == at.length) { at = Arrays.copyOf(at, n * 2); what = Arrays.copyOf(what, n * 2); }
+                        at[n] = (long) (c | i << 12);
+                        what[n++] = state;
+                    }
+                }
+            }
+            if (LAMPS.sample()) {
+                final long[] mine = new long[n];
+                for (int i = 0; i < n; i++) {
+                    Object p = (Object) Emits.SET.invokeExact(pos, x0 + (int) (at[i] & 15), (low << 4) + (int) (at[i] >> 8), z0 + (int) (at[i] >> 4 & 15));
+                    mine[i] = (long) Emits.PACKED_POS.invokeExact(p);
+                }
+                final Object[] kept = what;
+                final int[] seen = { 0, 0 };
+                java.util.function.BiConsumer<Object, Object> check = new java.util.function.BiConsumer<Object, Object>() {
+                    @Override public void accept(Object p, Object s) {
+                        try { if (seen[0] >= mine.length || mine[seen[0]] != (long) Emits.PACKED_POS.invokeExact(p) || kept[seen[0]] != s) seen[1] = 1; } catch (Throwable t) { seen[1] = 1; }
+                        seen[0]++;
+                    }
+                };
+                Emits.STOCK.invokeExact(chunk, (Object) check);
+                LAMPS.verified();
+                if (seen[0] != n || seen[1] != 0) { LAMPS.mismatch(n + " lamps found in the chunk at " + x0 + " " + z0 + ", " + seen[0] + " by the game"); return false; }
+            }
+            for (int i = 0; i < n; i++) at[i] = (long) Emits.PACKED_POS.invokeExact((Object) Emits.SET.invokeExact(pos, x0 + (int) (at[i] & 15), (low << 4) + (int) (at[i] >> 8), z0 + (int) (at[i] >> 4 & 15)));
+        } catch (Throwable t) {
+            refuseLamps(t.toString());
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            try { Object p = (Object) Emits.SET.invokeExact(pos, (int) (at[i] >> 38), (int) (at[i] << 52 >> 52), (int) (at[i] << 26 >> 38)); } catch (Throwable t) { throw new IllegalStateException(t); }
+            to.accept(pos, what[i]);
+        }
+        return true;
+    }
+
     // ---- reading the game ----
 
-    private static void copyLight(Object layer, ByteBuffer to, int at) throws Exception {
-        byte[] data = (byte[]) get(layer, "data"); // not getData(): that would turn a one-value layer into an array
+    /** Sections of one level throughout, as the game keeps them until a block of them changes. */
+    private static final byte[][] EVEN = new byte[16][];
+    static {
+        for (int v = 0; v < 16; v++) Arrays.fill(EVEN[v] = new byte[2048], (byte) (v | v << 4));
+    }
+
+    private static void copyLight(Object layer, ByteBuffer to, int at) throws Throwable {
+        byte[] data = (byte[]) Ops.BYTES.invokeExact(layer); // not getData(): that would turn a one-value layer into an array
         ByteBuffer b = to.duplicate();
         b.position(at);
-        if (data == null) {
-            int v = (Integer) get(layer, "defaultValue");
-            byte both = (byte) (v | v << 4);
-            data = new byte[2048];
-            Arrays.fill(data, both);
-        }
-        b.put(data);
+        b.put(data != null ? data : EVEN[(int) Ops.VALUE.invokeExact(layer) & 15]);
     }
 
     private static void fill(ByteBuffer cells, int at, byte[] air, int cls) {
@@ -365,49 +555,48 @@ public final class Light {
         b.put(air);
     }
 
+    private static final ClassValue<Boolean> KNOWN_CHUNK = new ClassValue<Boolean>() { @Override protected Boolean computeValue(Class<?> c) { return PROVED.contains(c.getName()); } };
+
     /** The class of every block of one section, read the way LightEngine.getState reads it. */
-    private static void copyCells(Object source, Object level, Scratch s, int at, int x, int index, int z, int count) throws Exception {
-        Object chunk = method(source.getClass(), "getChunkForLighting", 2).invoke(source, x, z);
+    private static void copyCells(Object source, Object level, Scratch s, int at, int x, int index, int z, int count) throws Throwable {
+        Object chunk = (Object) Ops.CHUNK.invokeExact(source, x, z);
         if (chunk == null) { fill(s.cells, at, s.air, 15); return; } // the engine reads bedrock
-        String kind = chunk.getClass().getName();
-        if (!PROVED.contains(kind)) throw new Unsupported("chunk class " + kind + " was not proved unchanged");
-        if (kind.endsWith(".LevelChunk") && (Boolean) call(level, "isDebug")) throw new Unsupported("the debug world");
+        if (!KNOWN_CHUNK.get(chunk.getClass())) throw new Unsupported("chunk class " + chunk.getClass().getName() + " was not proved unchanged");
+        if (chunk.getClass() == Ops.FULL && (boolean) Ops.DEBUG.invokeExact(level)) throw new Unsupported("the debug world");
         if (index < 0 || index >= count) { fill(s.cells, at, s.air, 0); return; }
-        Object section = method(chunk.getClass(), "getSection", 1).invoke(chunk, index);
-        if ((Boolean) call(section, "hasOnlyAir")) { fill(s.cells, at, s.air, 0); return; }
-        Object data = get(call(section, "getStates"), "data");
-        Object bits = get(data, "storage"), palette = get(data, "palette");
-        Method valueFor = method(palette.getClass(), "valueFor", 1);
-        String layout = bits.getClass().getName();
-        if (layout.equals("net.minecraft.util.ZeroBitStorage")) {
-            int only = classOf(s, valueFor.invoke(palette, 0), level);
+        Object section = (Object) Ops.SECTION.invokeExact(chunk, index);
+        if ((boolean) Ops.ONLY_AIR.invokeExact(section)) { fill(s.cells, at, s.air, 0); return; }
+        Object data = (Object) Ops.DATA.invokeExact((Object) Ops.STATES.invokeExact(section));
+        Object bits = (Object) Ops.BITS.invokeExact(data), palette = (Object) Ops.PALETTE.invokeExact(data);
+        if (bits.getClass() == Ops.ONE_KIND) {
+            int only = classOf(s, (Object) Ops.VALUE_FOR.invokeExact(palette, 0), level);
             if (only == BY_POSITION) throw new Unsupported("a section of nothing but blocks whose shape depends on their place");
             fill(s.cells, at, s.air, only);
             return;
         }
-        if (!layout.equals("net.minecraft.util.SimpleBitStorage")) throw new Unsupported("block storage " + layout);
-        long[] raw = (long[]) call(bits, "getRaw");
-        int width = (Integer) call(bits, "getBits");
+        if (bits.getClass() != Ops.PACKED) throw new Unsupported("block storage " + bits.getClass().getName());
+        long[] raw = (long[]) Ops.RAW.invokeExact(bits);
+        int width = (int) Ops.WIDTH.invokeExact(bits);
         // wider palettes are the whole block registry: not worth a table per section
         if (width > 8 || raw.length > 1024) throw new Unsupported("a section with more than 256 block states");
-        int states = (Integer) call(palette, "getSize");
-        for (int id = 0; id < 1 << width; id++) s.palette.put(id, (byte) (id < states ? classOf(s, valueFor.invoke(palette, id), level) : 0));
+        int states = (int) Ops.SIZE.invokeExact(palette);
+        for (int id = 0; id < 1 << width; id++) s.palette.put(id, (byte) (id < states ? classOf(s, (Object) Ops.VALUE_FOR.invokeExact(palette, id), level) : 0));
         LongBuffer to = s.raw.asLongBuffer();
         to.put(raw);
         if (LightNative.unpack(Native.address(s.raw), raw.length, width, Native.address(s.palette), 1 << width, Native.address(s.cells) + at, 4096) < 1) throw new Unsupported("Blood stopped inside the call");
         boolean byPosition = false;
         for (int id = 0; id < states; id++) byPosition |= s.palette.get(id) == (byte) BY_POSITION;
-        if (byPosition) positioned(s, at, x, index + (Integer) call(level, "getMinSection"), z, raw, width, palette, valueFor, level);
+        if (byPosition) positioned(s, at, x, index + (int) Ops.MIN_SECTION.invokeExact(level), z, raw, width, palette, level);
     }
 
     /** Blocks without a light cache (pointed dripstone, whose shape shifts from place to place) are asked where they stand, as the game asks them. */
-    private static void positioned(Scratch s, int at, int x, int y, int z, long[] raw, int width, Object palette, Method valueFor, Object level) throws Exception {
+    private static void positioned(Scratch s, int at, int x, int y, int z, long[] raw, int width, Object palette, Object level) throws Throwable {
         int perLong = 64 / width;
         for (int i = 0; i < 4096; i++) {
             if (s.cells.get(at + i) != (byte) BY_POSITION) continue;
-            Object state = valueFor.invoke(palette, (int) (raw[i / perLong] >>> i % perLong * width & (1L << width) - 1));
-            Object pos = s.pos.newInstance(x * 16 + (i & 15), y * 16 + (i >> 8), z * 16 + (i >> 4 & 15));
-            int opacity = Math.max(1, (Integer) call(state, "getLightBlock", level, pos));
+            Object state = (Object) Ops.VALUE_FOR.invokeExact(palette, (int) (raw[i / perLong] >>> i % perLong * width & (1L << width) - 1));
+            Object pos = (Object) Ops.POS.invokeExact(x * 16 + (i & 15), y * 16 + (i >> 8), z * 16 + (i >> 4 & 15));
+            int opacity = Math.max(1, (int) Ops.LIGHT_BLOCK.invokeExact(state, level, pos));
             if (opacity > 15) throw new Unsupported("light block " + opacity);
             s.cells.put(at + i, (byte) opacity);
         }
@@ -422,7 +611,6 @@ public final class Light {
         if (get(state, "cache") == null) {
             if ((Boolean) call(state, "canOcclude") && (Boolean) call(state, "useShapeForLightOcclusion")) throw new Unsupported("a block whose light-blocking faces depend on its place: " + state);
             if ((Boolean) call(state, "hasBlockEntity")) throw new Unsupported("a block whose shape depends on what is stored in it: " + state);
-            if (s.pos == null) s.pos = zero.getClass().getConstructor(int.class, int.class, int.class);
             s.classes.put(state, BY_POSITION);
             return BY_POSITION;
         }
