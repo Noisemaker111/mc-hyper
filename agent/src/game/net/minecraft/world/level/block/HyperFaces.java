@@ -27,6 +27,8 @@ final class HyperFaces {
     private final MultifaceBlock block;
     private final boolean check;
     private final BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+    /** Of the 27 places around the block: 0 not looked at yet, 1 nothing may grow there, 2 it may. Forgotten whenever something was placed. */
+    private byte[] room = new byte[27];
 
     private HyperFaces(WorldGenRegion level, BlockPos from, MultifaceSpreader.SpreadConfig rule) {
         this.level = level;
@@ -50,6 +52,7 @@ final class HyperFaces {
             if (to.getAxis() == side.getAxis() || !rule.isOtherBlockValidAsSource(state) && (!rule.hasFace(state, side) || rule.hasFace(state, to))) continue;
             for (MultifaceSpreader.SpreadType t : rule.getSpreadTypes()) if (h.can(t, to, side)) {
                 if (s.spreadToFace(in, t.getSpreadPos(pos, to, side), later).isPresent()) n++;
+                h.room = new byte[27];
                 break;
             }
         }
@@ -76,11 +79,10 @@ final class HyperFaces {
     }
 
     private boolean can(int x, int y, int z, Direction face) {
+        int i = (x - from.getX() + 1) * 9 + (y - from.getY() + 1) * 3 + z - from.getZ() + 1;
+        if (room[i] == 1) return false;
         BlockState at = level.getBlockState(p.set(x, y, z));
-        if (kind == 2) {
-            FluidState f = at.getFluidState();
-            if (!f.isEmpty() && !f.is(Fluids.WATER) || at.is(BlockTags.FIRE) || !at.canBeReplaced() && !free(at)) return false;
-        } else if (!free(at)) return false;
+        if (room[i] == 0 && (room[i] = (byte) (room(at) ? 2 : 1)) == 1) return false;
         if (at.is(block) && MultifaceBlock.hasFace(at, face)) return false;
         BlockPos on = new BlockPos(x + face.getStepX(), y + face.getStepY(), z + face.getStepZ());
         BlockState holds = level.getBlockState(on);
@@ -92,6 +94,13 @@ final class HyperFaces {
             }
         }
         return MultifaceBlock.canAttachTo(level, face, on, holds);
+    }
+
+    /** Whether anything may grow in the place of this block, whatever the face. */
+    private boolean room(BlockState s) {
+        if (kind == 1) return free(s);
+        FluidState f = s.getFluidState();
+        return (f.isEmpty() || f.is(Fluids.WATER)) && !s.is(BlockTags.FIRE) && (s.canBeReplaced() || free(s));
     }
 
     private boolean free(BlockState s) { return s.isAir() || s.is(block) || s.is(Blocks.WATER) && s.getFluidState().isSource(); }
