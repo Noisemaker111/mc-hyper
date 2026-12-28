@@ -28,6 +28,12 @@ priv fn on_placed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, old: 
         if mc_world.is_fire_state(state) { schedule_fire(mut host, pos, host.world_age) }
     } else if !new_here {
         return
+    } else if kind == ACTS_LAMP && host.begun_in < NAMED_SINCE {
+        // Before 1.13 a lamp put down lit or dark against its power was set right there and then.
+        let on: bool = has_signal(host, pos)
+        if on != is_on(state, "lit") { let _ = put_state(mut host, pos, with_flag(state, "lit", on), SET_CLIENTS) }
+    } else if kind == ACTS_DAYLIGHT {
+        let _ = host.block_entities.ensure_at(pos, .DaylightDetector)
     } else if kind == ACTS_WIRE {
         update_wire(mut host, pos, state)
         update_neighbors_at(mut host, step(pos, UP), state, NO_SIDE)
@@ -581,6 +587,45 @@ priv fn watch_containers(mut host: WorldHost) {
         host.block_entities.entries[i].read = now
         if now != was && now >= 0 && was >= 0 { check_diode(mut host, pos, state) }
     }
+}
+
+/// Every twentieth tick a daylight detector takes the strength of the sky over it.
+///
+/// @derived net/minecraft/world/level/block/DaylightDetectorBlock.updateSignalStrength
+priv fn tick_daylight(mut host: WorldHost) needs { std.sys.Fs } {
+    if host.world_age % 20i64 != 0i64 || host.tick_sched.dim != DIM_OVERWORLD { return }
+    for i in 0u64..host.block_entities.entries.len() {
+        if host.block_entities.entries[i].kind != .DaylightDetector || host.block_entities.entries[i].removed { continue }
+        let pos: mc_world.BlockPos = host.block_entities.entries[i].pos
+        let state: u32 = get_block_or_air(host, pos)
+        if update_kind(state) != ACTS_DAYLIGHT { continue }
+        let (_, sky) = host.light_at(DIM_OVERWORLD, pos)
+        let want: i32 = daylight_strength(host, sky.to_i32(), is_on(state, "inverted"))
+        let now: str = shape_prop(state, "power")
+        if now == "$want" { continue }
+        let _ = put_state(mut host, pos, shape_with(state, "power", "$want"), 3u32)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/DaylightDetectorBlock.updateSignalStrength
+/// @derived net/minecraft/world/level/dimension/DimensionType.timeOfDay
+/// @derived net/minecraft/world/level/Level.updateSkyBrightness
+priv fn daylight_strength(host: WorldHost, sky: i32, inverted: bool) -> i32 {
+    let pi: f64 = 3.141592653589793
+    let turn: f64 = (host.day_time % 24000i64).to_f64() / 24000.0 - 0.25
+    let part: f64 = if turn < 0.0 { turn + 1.0 } else { turn }
+    let time_of_day: f64 = (part * 2.0 + (0.5 - std.f64.cos(part * pi) / 2.0)) / 3.0
+    let height: f64 = std.num.clamp(std.f64.cos(time_of_day * pi * 2.0) * 2.0 + 0.5, 0.0, 1.0)
+    let rain: f64 = 1.0 - host.rain_level.to_f64() * 5.0 / 16.0
+    let thunder: f64 = 1.0 - host.thunder_level.to_f64() * 5.0 / 16.0
+    let darken: i32 = ((1.0 - height * rain * thunder) * 11.0).to_i32()
+    let strength: i32 = sky - darken
+    if inverted { return std.num.clamp(15 - strength, 0, 15) }
+    if strength <= 0 { return 0 }
+    let angle: f64 = time_of_day * pi * 2.0
+    let toward: f64 = if angle < pi { 0.0 } else { pi * 2.0 }
+    let leant: f64 = angle + (toward - angle) * 0.2
+    std.num.clamp((strength.to_f64() * std.f64.cos(leant) + 0.5).to_i32(), 0, 15)
 }
 
 // ---- rails, TNT ----

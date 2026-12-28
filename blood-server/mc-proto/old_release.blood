@@ -56,12 +56,34 @@ priv fn state_number(name: str, data: str) -> Option<str> {
     for id in 0u64..names.len() {
         if names[id] != wanted { continue }
         if wanted == "skull" && mc_world.numbered_block_state(wanted, value % 16u64) is .Some(head) { return .Some("#$head") }
+        if state_as_set(wanted, value % 16u64) is .Some(kept) { return .Some("#$kept") }
         let states = mc_world.numbered_states()
         let at: u64 = id * 16u64 + mc_world.placed_data(wanted, value % 16u64)
         let state: u32 = if states[at] == 0u32 && id != 0u64 { states[id * 16u64] } else { states[at] }
         return .Some("#$state")
     }
     .None
+}
+
+/// The blocks a command puts down as themselves, where reading a saved world of them makes something else: a pot
+/// with nothing told of what it holds is empty and not a potted cactus, a purple shulker box stays purple, and a
+/// powered comparator is one that is powered.
+///
+/// @derived net/minecraft/util/datafix/fixes/BlockStateData.<clinit>
+priv fn state_as_set(name: str, data: u64) -> Option<u32> {
+    let states = mc_world.numbered_states()
+    match name {
+        "flower_pot" => mc_world.block_default_state("minecraft:flower_pot"),
+        // The same way round as the undyed box the flattening made of it.
+        "purple_shulker_box" => {
+            let purple = mc_world.block_default_state("minecraft:purple_shulker_box")?
+            let undyed = mc_world.block_default_state("minecraft:shulker_box")?
+            .Some(states[229u64 * 16u64 + data] + purple - undyed)
+        },
+        // A comparator's powered state is numbered just before its unpowered one.
+        "powered_comparator" => .Some(states[149u64 * 16u64 + data % 8u64] - 1u32),
+        _ => .None,
+    }
 }
 
 /// The block name a `/setblock` or `/fill` wrote that the release has no block of: 1.8 stops at number 197, and what
