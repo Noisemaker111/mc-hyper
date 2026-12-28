@@ -1,0 +1,161 @@
+import com.google.gson.*;
+import com.mojang.brigadier.tree.CommandNode;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.GZIPOutputStream;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.*;
+import net.minecraft.core.registries.*;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.configuration.ConfigurationProtocols;
+import net.minecraft.network.protocol.game.GameProtocols;
+import net.minecraft.network.protocol.handshake.HandshakeProtocols;
+import net.minecraft.network.protocol.login.LoginProtocols;
+import net.minecraft.network.protocol.status.StatusProtocols;
+import net.minecraft.world.effect.*;
+import net.minecraft.world.entity.*;
+import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
+import net.minecraft.world.entity.ai.goal.*;
+import net.minecraft.world.item.*;
+import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.level.GameRules;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+
+/** Everything the 1.21.1 server has, one line each: `<kind> TAB <thing> TAB <the vanilla code or data that decides it>`. */
+public class AskList {
+    static final TreeSet<String> lines = new TreeSet<>();
+    static void add(String kind, String thing, String where) { lines.add(kind + "\t" + thing + "\t" + where); }
+    static String path(Class<?> c) { return c.getName().replace('.', '/'); }
+
+    /** What a block can do beyond standing there. */
+    static final String[] BLOCK = { "randomTick", "tick", "neighborChanged", "updateShape", "canSurvive", "onPlace", "onRemove", "useWithoutItem", "useItemOn",
+        "attack", "entityInside", "stepOn", "fallOn", "updateEntityAfterFallOn", "onProjectileHit", "getSignal", "getDirectSignal", "getAnalogOutputSignal", "setPlacedBy",
+        "getStateForPlacement", "performBonemeal", "handlePrecipitation", "wasExploded", "spawnAfterBreak", "triggerEvent", "playerWillDestroy", "playerDestroy",
+        "canBeReplaced", "onLand", "onBrokenAfterFall", "onExplosionHit", "getDestroyProgress", "rotate", "mirror", "getMenuProvider", "getCloneItemStack", "pickupBlock", "placeLiquid", "getDrops" };
+    static final String[] ITEM = { "use", "useOn", "interactLivingEntity", "finishUsingItem", "releaseUsing", "onUseTick", "inventoryTick", "hurtEnemy", "postHurtEnemy", "mineBlock",
+        "getUseDuration", "getAttackDamageBonus", "canAttackBlock", "overrideStackedOnOther", "overrideOtherStackedOnMe", "onCraftedBy", "onCraftedPostProcess", "onDestroyed", "getDestroySpeed", "isCorrectToolForDrops", "asProjectile", "place", "updateCustomBlockEntityTag" };
+    static final String[] ENTITY = { "tick", "baseTick", "aiStep", "customServerAiStep", "hurt", "die", "dropCustomDeathLoot", "dropAllDeathLoot", "doHurtTarget", "mobInteract", "interact", "interactAt",
+        "finalizeSpawn", "populateDefaultEquipmentSlots", "checkFallDamage", "causeFallDamage", "thunderHit", "playerTouch", "performRangedAttack", "canBeAffected", "travel", "getBreedOffspring", "isFood", "removeWhenFarAway", "isInvulnerableTo",
+        "onHitEntity", "onHitBlock", "onHit", "push", "remove", "rideTick", "positionRider", "convertTo", "actuallyHurt", "getAmbientSound", "getHurtSound", "getDeathSound", "addAdditionalSaveData", "readAdditionalSaveData", "handleEntityEvent", "igniteForSeconds", "getExperienceReward", "getBaseExperienceReward" };
+    static final String[] EFFECT = { "applyEffectTick", "applyInstantenousEffect", "shouldApplyEffectTickThisTick", "onEffectStarted", "onEffectAdded", "onMobRemoved", "onMobHurt" };
+
+    static void walk(CommandNode<CommandSourceStack> node, String so_far, Set<CommandNode<?>> above) {
+        for (var child : node.getChildren()) {
+            String at = so_far + (so_far.isEmpty() ? "" : " ") + (child instanceof com.mojang.brigadier.tree.LiteralCommandNode ? child.getName() : "<" + child.getName() + ">");
+            if (child.getCommand() != null) add("command", at, "data");
+            if (child.getRedirect() != null) add("command", at + " ...", "redirect");
+            else if (above.add(child)) { walk(child, at, above); above.remove(child); }
+        }
+    }
+
+    static void packets(String phase, net.minecraft.network.ProtocolInfo.Unbound<?, ?> p) {
+        p.listPackets((type, id) -> add("packet", phase + "/" + (type.flow() == PacketFlow.CLIENTBOUND ? "to-client" : "to-server") + "/" + type.id().getPath() + " " + id, "net/minecraft/network/protocol"));
+    }
+
+    static void goals(String who, String list, GoalSelector of) {
+        for (WrappedGoal g : of.getAvailableGoals()) {
+            Class<?> c = g.getGoal().getClass();
+            add("goal", who + " " + list + " " + g.getPriority() + " " + c.getName().replaceAll(".*\\.", ""), path(c));
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.boot(Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "world"));
+        var level = Vanilla.level;
+        for (Block b : BuiltInRegistries.BLOCK) {
+            String name = BuiltInRegistries.BLOCK.getKey(b).getPath();
+            add("block", name, path(b.getClass()));
+            for (String m : BLOCK) {
+                Class<?> own = Vanilla.owner(b.getClass(), Block.class, m);
+                if (own != null) add("block-" + m, name, path(own) + "." + m);
+            }
+        }
+        for (Item i : BuiltInRegistries.ITEM) {
+            String name = BuiltInRegistries.ITEM.getKey(i).getPath();
+            add("item", name, path(i.getClass()));
+            for (String m : ITEM) {
+                Class<?> own = Vanilla.owner(i.getClass(), Item.class, m);
+                if (own != null) add("item-" + m, name, path(own) + "." + m);
+            }
+        }
+        for (EntityType<?> t : BuiltInRegistries.ENTITY_TYPE) {
+            String name = BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath();
+            Entity e = t == EntityType.PLAYER ? null : t.create(level);
+            Class<?> c = e == null ? net.minecraft.server.level.ServerPlayer.class : e.getClass();
+            add("entity", name, path(c));
+            for (String m : ENTITY) {
+                Class<?> own = Vanilla.owner(c, Entity.class, m);
+                if (own != null) add("entity-" + m, name, path(own) + "." + m);
+            }
+            if (e instanceof Mob mob) {
+                goals(name, "does", (GoalSelector) Vanilla.get(Mob.class, mob, "goalSelector"));
+                goals(name, "targets", (GoalSelector) Vanilla.get(Mob.class, mob, "targetSelector"));
+                var brain = mob.getBrain();
+                @SuppressWarnings("unchecked") var byPriority = (Map<Integer, Map<?, Set<?>>>) Vanilla.get(net.minecraft.world.entity.ai.Brain.class, brain, "availableBehaviorsByPriority");
+                byPriority.forEach((priority, m) -> m.forEach((activity, set) -> set.forEach(b -> add("goal", name + " brain " + priority + " " + activity + " " + ((net.minecraft.world.entity.ai.behavior.BehaviorControl<?>) b).debugString(), path(b.getClass())))));
+            }
+            if (e instanceof LivingEntity l && DefaultAttributes.hasSupplier(t)) {
+                @SuppressWarnings("unchecked") var type = (EntityType<? extends LivingEntity>) t;
+                for (var a : BuiltInRegistries.ATTRIBUTE.holders().toList())
+                    if (DefaultAttributes.getSupplier(type).hasAttribute(a)) add("attribute", name + " " + a.key().location().getPath(), "data");
+            }
+        }
+        BuiltInRegistries.BLOCK_ENTITY_TYPE.keySet().forEach(k -> {
+            BlockEntityType<?> t = BuiltInRegistries.BLOCK_ENTITY_TYPE.get(k);
+            for (Block b : BuiltInRegistries.BLOCK) {
+                if (!t.isValid(b.defaultBlockState())) continue;
+                var ticker = ((EntityBlock) b).getTicker(level, b.defaultBlockState(), t);
+                add(ticker == null ? "block-entity" : "block-entity-tick", k.getPath() + " " + BuiltInRegistries.BLOCK.getKey(b).getPath(), path(t.create(BlockPos.ZERO, b.defaultBlockState()).getClass()));
+            }
+        });
+        for (MobEffect e : BuiltInRegistries.MOB_EFFECT) {
+            String name = BuiltInRegistries.MOB_EFFECT.getKey(e).getPath();
+            add("effect", name, path(e.getClass()));
+            for (String m : EFFECT) {
+                Class<?> own = Vanilla.owner(e.getClass(), MobEffect.class, m);
+                if (own != null) add("effect-" + m, name, path(own) + "." + m);
+            }
+            e.createModifiers(0, (a, m) -> add("effect-attribute", name + " " + a.unwrapKey().get().location().getPath(), "data"));
+        }
+        for (var e : Vanilla.registries.registryOrThrow(Registries.ENCHANTMENT).holders().toList()) {
+            add("enchantment", e.key().location().getPath(), "data");
+            for (var c : e.value().effects()) add("enchantment-effect", e.key().location().getPath() + " " + BuiltInRegistries.ENCHANTMENT_EFFECT_COMPONENT_TYPE.getKey(c.type()).getPath(), "data");
+        }
+        for (RecipeHolder<?> r : Vanilla.server.getRecipeManager().getRecipes())
+            add("recipe", r.id().getPath(), "data " + BuiltInRegistries.RECIPE_TYPE.getKey(r.value().getType()).getPath() + " " + BuiltInRegistries.RECIPE_SERIALIZER.getKey(r.value().getSerializer()).getPath());
+        for (var k : Vanilla.server.reloadableRegistries().getKeys(Registries.LOOT_TABLE)) add("loot-table", k.getPath(), "data");
+        walk(Vanilla.server.getCommands().getDispatcher().getRoot(), "", Collections.newSetFromMap(new IdentityHashMap<>()));
+        GameRules.visitGameRuleTypes(new GameRules.GameRuleTypeVisitor() {
+            @Override public <T extends GameRules.Value<T>> void visit(GameRules.Key<T> key, GameRules.Type<T> type) { add("game-rule", key.getId(), "net/minecraft/world/level/GameRules"); }
+        });
+        packets("handshake", HandshakeProtocols.SERVERBOUND_TEMPLATE);
+        packets("status", StatusProtocols.SERVERBOUND_TEMPLATE); packets("status", StatusProtocols.CLIENTBOUND_TEMPLATE);
+        packets("login", LoginProtocols.SERVERBOUND_TEMPLATE); packets("login", LoginProtocols.CLIENTBOUND_TEMPLATE);
+        packets("configuration", ConfigurationProtocols.SERVERBOUND_TEMPLATE); packets("configuration", ConfigurationProtocols.CLIENTBOUND_TEMPLATE);
+        packets("play", GameProtocols.SERVERBOUND_TEMPLATE); packets("play", GameProtocols.CLIENTBOUND_TEMPLATE);
+        for (var b : Vanilla.registries.registryOrThrow(Registries.BIOME).holders().toList())
+            for (MobCategory c : MobCategory.values())
+                for (MobSpawnSettings.SpawnerData s : b.value().getMobSettings().getMobs(c).unwrap())
+                    add("spawn", b.key().location().getPath() + " " + c.getName() + " " + BuiltInRegistries.ENTITY_TYPE.getKey(s.type).getPath() + " " + s.getWeight() + " " + s.minCount + "-" + s.maxCount, "data");
+        var brewing = Vanilla.server.potionBrewing();
+        for (var p : BuiltInRegistries.POTION.holders().toList())
+            for (Item i : BuiltInRegistries.ITEM) {
+                ItemStack bottle = net.minecraft.world.item.alchemy.PotionContents.createItemStack(Items.POTION, p), with = new ItemStack(i);
+                if (brewing.hasPotionMix(bottle, with)) add("brewing", p.key().location().getPath() + " + " + BuiltInRegistries.ITEM.getKey(i).getPath(), "net/minecraft/world/item/alchemy/PotionBrewing.mix");
+            }
+        // What the level itself does each tick, whoever stands in it.
+        for (String m : List.of("tickTime", "tickCustomSpawners", "tickChunk", "tickPrecipitation", "tickFluid", "tickBlock", "advanceWeatherCycle", "runBlockEvents", "updateSkyBrightness", "announceSleepStatus", "wakeUpAllPlayers", "findLightningTargetAround"))
+            add("level-tick", m, "net/minecraft/server/level/ServerLevel." + m);
+        for (Object s : (List<?>) Vanilla.get(net.minecraft.server.level.ServerLevel.class, Vanilla.server.overworld(), "customSpawners")) add("level-tick", s.getClass().getSimpleName(), path(s.getClass()) + ".tick");
+
+        Path out = Path.of(args[0], "list.tsv.gz");
+        try (var w = new GZIPOutputStream(Files.newOutputStream(out))) { w.write((String.join("\n", lines) + "\n").getBytes("UTF-8")); }
+        var count = new TreeMap<String, Integer>();
+        for (String l : lines) count.merge(l.substring(0, l.indexOf('\t')), 1, Integer::sum);
+        System.out.println(lines.size() + " things: " + count);
+        Runtime.getRuntime().halt(0);
+    }
+}
