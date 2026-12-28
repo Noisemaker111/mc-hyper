@@ -1,0 +1,73 @@
+/// When a method counts as run: `jit_enter_method` compiles one after `VmState.jit_after` runs of its code.
+namespace jvm
+
+/// Runs counted for `Runs.<name>` so far.
+priv fn runs_of(vm: Vm, cid: u64, name: str) -> u32 {
+    for m in vm.classes.view_of()[cid].methods.view_of() { if m.name == name { return m.calls } }
+    0u32
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(1u8)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+}
+
+/// A static method of `Runs`: its name and descriptor in the constant pool, and its code.
+priv fn push_method(mut out: std.bytes.Bytes, name: u16, desc: u16, code: [u8]) {
+    for half in [9u16, name, desc, 1u16, 9u16] { out.push_u16_be(half) }
+    out.push_u32_be((code.len() + 12u64).to_u32())
+    out.push_u16_be(1u16)
+    out.push_u16_be(1u16)
+    out.push_u32_be(code.len().to_u32())
+    out.push_bytes(code)
+    out.push_u32_be(0u32)
+}
+
+/// @derived JVMS §4 class file
+priv fn runs_class() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0xcafebabeu32)
+    for half in [0u16, 65u16, 13u16] { out.push_u16_be(half) }
+    push_name(mut out, "test/Runs")
+    out.push_bytes([7u8, 0u8, 1u8])
+    push_name(mut out, "java/lang/Object")
+    out.push_bytes([7u8, 0u8, 3u8])
+    push_name(mut out, "leaf")
+    push_name(mut out, "()V")
+    out.push_bytes([12u8, 0u8, 5u8, 0u8, 6u8, 10u8, 0u8, 2u8, 0u8, 7u8]) // 7: leaf()V, 8: Runs.leaf()V
+    push_name(mut out, "Code")
+    push_name(mut out, "straight")
+    push_name(mut out, "loop")
+    push_name(mut out, "(I)V")
+    for half in [0x21u16, 2u16, 4u16, 0u16, 0u16, 3u16] { out.push_u16_be(half) }
+    push_method(mut out, 5u16, 6u16, [0xb1u8])
+    // leaf(); leaf(); leaf(); leaf();
+    push_method(mut out, 10u16, 6u16, [0xb8u8, 0u8, 8u8, 0xb8u8, 0u8, 8u8, 0xb8u8, 0u8, 8u8, 0xb8u8, 0u8, 8u8, 0xb1u8])
+    // while (n > 0) { leaf(); leaf(); n--; }
+    push_method(mut out, 11u16, 12u16, [
+        0x1au8, 0x9eu8, 0u8, 15u8,                  // 0: iload_0; ifle -> 16
+        0xb8u8, 0u8, 8u8, 0xb8u8, 0u8, 8u8,         // 4: leaf(); leaf()
+        0x84u8, 0u8, 0xffu8, 0xa7u8, 0xffu8, 0xf3u8, // 10: n--; goto -> 0
+        0xb1u8,                                     // 16: return
+    ])
+    out.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a return into a method is not a run of it, a loop come round to a call is" {
+    provide { std.sys.MemFs, AotBridgeC, HostLibs.None } {
+        let vm = Vm.new()
+        vm.state.jit_after = 1000u32
+        let cid = vm.load_class_bytes(runs_class().view_of())?.to_u64()
+
+        let _a = vm.invoke_static("test/Runs", "straight", "()V", [])?
+        assert(runs_of(vm, cid, "straight") == 1u32)
+        assert(runs_of(vm, cid, "leaf") == 4u32)
+
+        let ten: Vec<JvmVal> = [jval_int(10i32)]
+        let _b = vm.invoke_static("test/Runs", "loop", "(I)V", ten.view_of())?
+        assert(runs_of(vm, cid, "loop") == 10u32)
+        assert(runs_of(vm, cid, "leaf") == 24u32)
+    }
+}

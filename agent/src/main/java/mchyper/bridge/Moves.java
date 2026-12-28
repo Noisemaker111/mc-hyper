@@ -28,6 +28,7 @@ public final class Moves {
     public interface Solids {
         void added(Object entity);
         void removed(Object entity);
+        int free(Object level, Object entity, Object box);
     }
 
     public static volatile Solids solids;
@@ -80,6 +81,12 @@ public final class Moves {
 
     /** After a section was asked to give one up. */
     public static boolean removed(boolean was, Object entity) { Solids s = solids; if (was && s != null) s.removed(entity); return was; }
+
+    /** Whether nothing is in a box: the parts of {@code CollisionGetter.noCollision}. */
+    public static final Around.Part SPACE = new Around.Part("entity-tick.free-space");
+
+    /** Stands in front of {@code level.noCollision(entity, box)}: 1 yes, 0 no, -1 when the game must look. */
+    public static int free(Object level, Object entity, Object box) { Solids s = solids; return s == null ? -1 : s.free(level, entity, box); }
 
     public static long maps() { return Collide.maps(); }
 

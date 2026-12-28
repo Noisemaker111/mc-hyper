@@ -454,10 +454,12 @@ pub fn boot_jdk(mut vm: Vm) needs { std.sys.Fs, AotBridgeC, HostLibs } fails { J
 /// A VM for the commands that load loose classes or one jar: the installed JDK is on its class path and started,
 /// since lambdas and method handles run its `java.lang.invoke`. `.Err` says why there is none.
 /// @derived java/lang/System.initPhase1
-pub fn new_jdk_vm() -> Result<Vm, str> needs { std.sys.Fs, std.sys.Env, AotBridgeC, HostLibs } {
-    let jmods_dir = find_jmods_dir("")
+pub fn new_jdk_vm() -> Result<Vm, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, AotBridgeC, HostLibs } {
+    let java = find_java("", MinecraftJava { version: "", java: 0u32 })
+    if !java.problem.is_empty() { return .Err(java.problem.clone()) }
+    if java.passed_over { std.sys.Stdio.eprintln("blood-jvm: ${java.said}") }
+    let jmods_dir = java.library.clone()
     let jmods = discover_jmod_files(jmods_dir)
-    if jmods.is_empty() { return .Err("no JDK found (install one or set JAVA_HOME; its jmods/ supply the Java classes)") }
     let cp = ClassPathIndex.new()
     let stats = ClassPathStats {
         archives_indexed: 0u64,

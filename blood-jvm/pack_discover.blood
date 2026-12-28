@@ -198,48 +198,151 @@ priv fn jdk_library(java_home: str) -> str needs { std.sys.Fs } {
     if fs_exists(std.path.join(java_home, "lib/modules")) { java_home.clone() } else { "" }
 }
 
-/// The JDK's classes: `override_dir`, else `$JAVA_HOME`'s, else those of a JDK installed where installers put them. Of
-/// several, Java 21 (what Minecraft 1.20.5 to 1.21 runs on) or else the oldest newer one.
-/// @derived JDK `release` file
-pub fn find_jmods_dir(override_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    if !override_dir.is_empty() && fs_exists(override_dir) {
-        return override_dir.clone()
+/// The oldest Java whose own library this VM has the native half of: 17 asks for others and runs nothing.
+/// @derived JDK 21 `java.base` natives
+const OLDEST_JAVA: u32 = 21u32
+
+/// The release of the JDK at `java_home`: 21 for "21.0.8", 8 for "1.8.0_402", 0 when it does not say.
+/// @derived JDK `release` file JAVA_VERSION
+priv fn jdk_feature(java_home: str) -> u32 needs { std.sys.Fs } {
+    let parts = release_value(java_home, "JAVA_VERSION").split(".")
+    let at: u64 = if parts.len() > 1u64 && parts.view_of()[0u64] == "1" { 1u64 } else { 0u64 }
+    std.num.parse_u32(parts.view_of()[at]) catch { _ => 0u32 }
+}
+
+/// What a folder's Minecraft says of itself; `version` is "" when no jar has a `version.json` (before 1.14), `java` 0
+/// when that names no Java (before 1.17).
+/// @derived version.json
+pub struct MinecraftJava { pub version: str, pub java: u32 }
+
+/// The value of `key` in the flat part of `version.json`, without its quotes.
+/// @derived version.json
+priv fn version_value(text: str, key: str) -> str {
+    let parts = text.split("\"$key\"")
+    if parts.len() < 2u64 { return "" }
+    let value = parts.view_of()[1u64].split(",").view_of()[0u64].split("}").view_of()[0u64].trim()
+    if value.starts_with(":") { value[1u64..value.len()].trim().replace("\"", "") } else { "" }
+}
+
+/// What the first of `jars` with a `version.json` says.
+/// @derived version.json `id`, `java_version`
+pub fn minecraft_java(jars: [str]) -> MinecraftJava needs { std.sys.Fs } {
+    for jar in jars {
+        let raw = std.sys.Fs.read(jar) catch { std.sys.IoError { .. } => continue }
+        let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { continue }
+        for e in scanned.1.view_of() {
+            if e.path != "version.json" { continue }
+            let .Ok(said) = try extract_zip_entry(raw.view_of(), e, scanned.0) else { break }
+            let text = std.bytes.to_str(said.view_of()) catch { _ => break }
+            return MinecraftJava { version: version_value(text, "id"), java: std.num.parse_u32(version_value(text, "java_version")) catch { _ => 0u32 } }
+        }
     }
-    if std.sys.Env.var("JAVA_HOME") is .Some(jh) && !jh.is_empty() {
-        let own = jdk_library(jh)
-        if !own.is_empty() { return own }
+    MinecraftJava { version: "", java: 0u32 }
+}
+
+/// The Java a folder runs on.
+pub struct JavaChoice {
+    /// Where its classes are, as `discover_jmod_files` takes it; "" when there is none to run on.
+    pub library: str
+    /// Which Java was asked for and which is used, from where.
+    pub said: str
+    /// Why there is none to run on.
+    pub problem: str
+    /// `$JAVA_HOME` names another one than is used.
+    pub passed_over: bool
+}
+
+/// The Java for `game`, of `$JAVA_HOME`'s (`own`, "" when it is not set) and those installed under `roots`.
+///
+/// Minecraft gets the release it asks for, and an older one's gets 21. No newer one stands in: on Java 25 Mojang's 1.21.1
+/// server stops, and of a Paper server's plugins those that protect it are among the ones that do not load. Classes that
+/// say nothing of a Minecraft run on `$JAVA_HOME`'s from 21 on, else on 21, else on the oldest newer one.
+/// @derived version.json `java_version`, JDK `release` file
+pub fn choose_java(game: MinecraftJava, own: str, roots: [str]) -> JavaChoice needs { std.sys.Fs } {
+    let known = !game.version.is_empty()
+    let need = std.num.max(game.java, OLDEST_JAVA)
+    let has_own = !own.is_empty() && jdk_feature(own) != 0u32
+    let own_said: str = if own.is_empty() {
+        "JAVA_HOME is not set"
+    } else if has_own {
+        "JAVA_HOME is Java ${release_value(own, "JAVA_VERSION")} in $own"
+    } else {
+        "JAVA_HOME is $own, which has no Java in it"
     }
-    let roots: Vec<str> = ["/usr/lib/jvm", "/opt/java", "/Library/Java/JavaVirtualMachines", "C:/Program Files/Eclipse Adoptium", "C:/Program Files/Java", "C:/Program Files/Microsoft", "C:/Program Files/Zulu"]
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        for under in [".sdkman/candidates/java", ".local/share/mise/installs/java", ".mmt/jdks", ".jdks", "Library/Java/JavaVirtualMachines"] { roots.push(std.path.join(home, under)) }
+    let asks: str = if !known {
+        "this runs on Java $OLDEST_JAVA or newer"
+    } else if game.java == 0u32 {
+        "Minecraft ${game.version} names no Java and runs here on Java $need"
+    } else if game.java < need {
+        "Minecraft ${game.version} asks for Java ${game.java} and runs here on Java $need"
+    } else {
+        "Minecraft ${game.version} asks for Java $need"
     }
-    if std.sys.Env.var("USERPROFILE") is .Some(home) && !home.is_empty() { roots.push(std.path.join(home, ".jdks")) }
     let best: str = ""
-    let best_feature = 0u32
-    for root in roots.view_of() {
+    let best_feature: u32 = 0u32
+    if has_own && !jdk_library(own).is_empty() {
+        let feature = jdk_feature(own)
+        if feature == need || (!known && feature > need) { return JavaChoice { library: jdk_library(own), said: "$asks: using ${release_value(own, "JAVA_VERSION")} in $own (JAVA_HOME)", problem: "", passed_over: false } }
+    }
+    let seen: Set<str> = Set.new()
+    let others: Vec<str> = []
+    if has_own { let _new = seen.insert(std.sys.Fs.resolve(own) catch { std.sys.IoError { .. } => own.clone() }) }
+    for root in roots {
         let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => continue }
         for e in entries.view_of() {
             let dir = std.path.join(root, e.name)
             let bundle = std.path.join(dir, "Contents/Home")
             let java_home = if fs_exists(bundle) { bundle } else { dir }
-            let library = jdk_library(java_home)
-            if library.is_empty() { continue }
-            let feature = std.num.parse_u32(release_value(java_home, "JAVA_VERSION").split(".").view_of()[0u64]) catch { _ => 0u32 }
-            if feature >= 21u32 && (best_feature == 0u32 || feature < best_feature) {
-                best = library
-                best_feature = feature
+            if jdk_feature(java_home) == 0u32 { continue }
+            // Installers leave links of several names to one Java.
+            if !seen.insert(std.sys.Fs.resolve(java_home) catch { std.sys.IoError { .. } => java_home.clone() }) { continue }
+            let feature = jdk_feature(java_home)
+            let whole = !jdk_library(java_home).is_empty()
+            others.push("${release_value(java_home, "JAVA_VERSION")} in $java_home${if whole || feature < 9u32 { "" } else { " (without its classes)" }}")
+            if !whole { continue }
+            if feature == need || (!known && feature > need) {
+                if best_feature == 0u32 || feature < best_feature {
+                    best = java_home.clone()
+                    best_feature = feature
+                }
             }
         }
     }
-    best
+    if !best.is_empty() {
+        let why: str = if own.is_empty() { "" } else { "; $own_said" }
+        return JavaChoice { library: jdk_library(best), said: "$asks: using ${release_value(best, "JAVA_VERSION")} in $best$why", problem: "", passed_over: !own.is_empty() }
+    }
+    let also: str = if others.is_empty() { "no other Java was found" } else { "also found: Java ${std.text.join(others, ", Java ")}" }
+    JavaChoice { library: "", said: "", problem: "$asks, and there is none here: $own_said; $also. Install Java $need or set JAVA_HOME to one", passed_over: false }
 }
 
-/// `KEY="..."` of the JDK home's `release`; a home without it cannot say what it is.
+/// Where installers put a JDK.
+/// @derived none
+priv fn java_roots() -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = ["/usr/lib/jvm", "/opt/java", "/Library/Java/JavaVirtualMachines", "C:/Program Files/Eclipse Adoptium", "C:/Program Files/Java", "C:/Program Files/Microsoft", "C:/Program Files/Zulu"]
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        for under in [".sdkman/candidates/java", ".local/share/mise/installs/java", ".mmt/jdks", ".jdks", "Library/Java/JavaVirtualMachines"] { roots.push(std.path.join(home, under)) }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(home) && !home.is_empty() { roots.push(std.path.join(home, ".jdks")) }
+    roots
+}
+
+/// The Java for `game` on this machine; `override_dir`, when given, is taken as it is.
+/// @derived JDK `release` file
+pub fn find_java(override_dir: str, game: MinecraftJava) -> JavaChoice needs { std.sys.Fs, std.sys.Env } {
+    if !override_dir.is_empty() {
+        if fs_exists(override_dir) { return JavaChoice { library: override_dir.clone(), said: "using the Java classes in $override_dir, as told", problem: "", passed_over: false } }
+        return JavaChoice { library: "", said: "", problem: "there is no $override_dir to take Java's classes from", passed_over: false }
+    }
+    choose_java(game, std.sys.Env.var("JAVA_HOME") ?? "", java_roots().view_of())
+}
+
+/// `KEY="..."` of the JDK home's `release`; "" when it does not say.
 /// @derived JDK `release` file
 priv fn release_value(java_home: str, key: str) -> str needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(java_home, "release")) catch {
-        std.sys.IoError { .. } => { assert(false); return "" }
-        std.Malformed { .. } => { assert(false); return "" }
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
     }
     for line in text.lines().view_of() {
         let prefix = "$key=\""
@@ -247,7 +350,6 @@ priv fn release_value(java_home: str, key: str) -> str needs { std.sys.Fs } {
             return line[prefix.len()..line.len() - 1u64].clone()
         }
     }
-    assert(false)
     ""
 }
 
@@ -648,7 +750,11 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         push_unique_path(mut extra_library_jars, mut seen_jars, j)
     }
 
-    let jmods_dir = find_jmods_dir(jmods_override)
+    let says: Vec<str> = []
+    for jar in server_base_jars.view_of() { says.push(jar.clone()) }
+    says.push(std.path.join(pack_dir, "server.jar"))
+    let java = find_java(jmods_override, minecraft_java(says.view_of()))
+    let jmods_dir = java.library.clone()
     let jmod_files = discover_jmod_files(jmods_dir)
     let base_props = jdk_base_props(jmods_dir, jmod_files.is_empty(), pack_dir)
     // With no launcher to say otherwise, the class path is the server jar and every library. The application
@@ -696,6 +802,8 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         mod_jars: move mod_jars,
         jmod_files: move jmod_files,
         jmods_dir: move jmods_dir,
+        java_said: java.said.clone(),
+        java_problem: java.problem.clone(),
         heap_most,
     }
 }

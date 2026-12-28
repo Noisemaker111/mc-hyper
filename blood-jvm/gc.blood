@@ -637,15 +637,16 @@ pub fn gc_collect(mut state: VmState, stack_top: u64, locals_top: u64) {
 /// @derived JVMS §2.5.3 heap: automatic storage management
 @inline
 pub fn gc_safepoint(mut state: VmState, stack_top: u64, locals_top: u64) {
+    // Java's `System.gc()` makes one due, whether or not they are also forced.
+    let due = state.heap.gc.since >= state.heap.gc.budget
     if state.heap.gc.stress != 0u64 {
         state.heap.gc.tick += 1u64
         if state.heap.gc.tick >= state.heap.gc.stress {
             state.heap.gc.tick = 0u64
-            gc_collect(mut state, stack_top, locals_top)
+            due = true
         }
-    } else if state.heap.gc.since >= state.heap.gc.budget {
-        gc_collect(mut state, stack_top, locals_top)
     }
+    if due { gc_collect(mut state, stack_top, locals_top) }
 }
 
 // ── Host code ───────────────────────────────────────────────────────────────

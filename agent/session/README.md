@@ -63,7 +63,7 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 ## On GitHub's runners, 2026-12-27
 
-`gh workflow run dropin.yml --ref BRANCH` plays all five on three runners, about six minutes; the pack is fetched each time. `level.dat` keeps when the world was last played, on the harness's counted clock, which went 190 to 546 ms further on the recording machine than on a runner; that one field is left out of the outcome, and all eight sessions were recorded again with it left out (every packet, input and other saved record came out as before). The workflow sets the recorder's time zone, which the game saves.
+`gh workflow run dropin.yml --ref BRANCH` plays `journey`; `-f sessions='["journey", "night crowd", "base rough"]'` plays all five on three runners, as trunk does without being asked. One job builds the jar and fetches the pack for the rest. `level.dat` keeps when the world was last played, on the harness's counted clock, which went 190 to 546 ms further on the recording machine than on a runner; that one field is left out of the outcome, and all eight sessions were recorded again with it left out (every packet, input and other saved record came out as before). The workflow sets the recorder's time zone, which the game saves.
 
 `journey`, plain Java over drop-in, both at the same time, each row the runs of one version on separate 4-core runners:
 
