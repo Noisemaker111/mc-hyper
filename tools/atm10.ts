@@ -9,7 +9,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { Bot, discoverServerNeoforgeChannels } from "./bot/bot.ts";
-import { harvestModsDir } from "./bot/harvest.ts";
 import { Writer } from "./bot/proto.ts";
 import { dirname, join } from "node:path";
 import { CACHE, freePorts, installed, packs, RCON_PASSWORD, serverFolder } from "../door-two/pack.ts";
@@ -46,6 +45,15 @@ const ports = await freePorts(), dir = await serverFolder(pack, "whole", ports, 
 if (FEW) writeFileSync(join(dir, "user_jvm_args.txt"), "-Xmx4G\n");
 else copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
 say(`ATM10 is installed: ${readdirSync(join(dir, "mods")).length} mod jars`);
+
+// One jar of ours beside them, so that the server says which channels the player has to declare.
+{
+  const source = join(ROOT, "tools", "atm10-channels"), classes = join(work, "channels");
+  const jar = (name: string) => [...new Bun.Glob(`libraries/net/neoforged/**/${name}`).scanSync({ cwd: dir, absolute: true })][0]!;
+  const against = [jar("loader-*.jar"), jar("bus-*.jar"), jar("neoforge-*-universal.jar")].join(process.platform === "win32" ? ";" : ":");
+  must([join(dirname(jdk(21)), "javac"), "-d", classes, "-cp", against, join(source, "Channels.java")], work);
+  must([join(dirname(jdk(21)), "jar"), "cf", join(dir, "mods", "atm10channels.jar"), "-C", classes, ".", "-C", source, "META-INF"], work);
+}
 
 // The server starts itself again for huge pages (`jvm_posix_huge_heap`), and heaptrack does not follow that: with the
 // setting already there it goes on as it is.
@@ -141,27 +149,16 @@ const check = (what: string, held: boolean, got = "") => {
 };
 let channels: Awaited<ReturnType<typeof discoverServerNeoforgeChannels>> | undefined;
 async function join_(): Promise<Bot> {
-  const candidates = harvestModsDir(join(dir, "mods"));
-  // A channel the jars' code did not give away is named by the server when it refuses to send on it. The server
-  // stays up, so the player declares it and tries again, instead of the whole pack starting over.
-  for (;;) {
-    channels ??= await discoverServerNeoforgeChannels("127.0.0.1", ports.game, "1.21.1", undefined, candidates);
-    const bot = new Bot({ host: "127.0.0.1", port: ports.game, name: NAME, version: "1.21.1", neoforge: channels, viewDistance: 10, chunksPerTick: 25 });
-    let refused: unknown;
-    try {
-      await bot.start();
-      for (const until = Date.now() + 120_000; !bot.spawned; await Bun.sleep(100)) if (bot.closed || Date.now() > until) throw new Error(`the player could not join: ${bot.closeReason || bot.state}`);
-      await Bun.sleep(3000);
-      if (!bot.closed) return bot;
-      refused = new Error(`the player was put out: ${bot.closeReason}`);
-    } catch (e) { refused = e; }
-    const unsent = [...readFileSync(LOG, "utf8").matchAll(/Payload (\S+) may not be sent/g)].map((m) => m[1]!).filter((id) => !candidates.includes(id));
-    if (!unsent.length) throw refused;
-    say(`     the player did not declare ${[...new Set(unsent)].join(", ")}; joining again`);
-    candidates.push(...new Set(unsent));
-    channels = undefined;
-    await Bun.sleep(3000);
-  }
+  const said = /MHCHANNELS (.+)/.exec(readFileSync(LOG, "utf8"))?.[1];
+  if (!said) throw new Error("the server did not say which channels its mods have");
+  channels ??= await discoverServerNeoforgeChannels("127.0.0.1", ports.game, "1.21.1", undefined, said.trim().split(" "));
+  const bot = new Bot({ host: "127.0.0.1", port: ports.game, name: NAME, version: "1.21.1", neoforge: channels, viewDistance: 10, chunksPerTick: 25 });
+  await bot.start();
+  // The whole pack on a machine that swaps takes minutes to let a player in.
+  for (const until = Date.now() + 900_000; !bot.spawned; await Bun.sleep(100)) if (bot.closed || Date.now() > until) throw new Error(`the player could not join: ${bot.closeReason || bot.state}`);
+  await Bun.sleep(3000);
+  if (bot.closed) throw new Error(`the player was put out: ${bot.closeReason}`);
+  return bot;
 }
 /** A block's place as `use_item_on` and `block_dig` pack it. */
 const packed = (x: number, y: number, z: number) => BigInt.asIntN(64, (BigInt(x & 0x3ffffff) << 38n) | (BigInt(z & 0x3ffffff) << 12n) | BigInt(y & 0xfff));
