@@ -1,6 +1,6 @@
 // Which things match: every answer stock gave the same twice, given the same by ours.
 import type { Thing } from "./questions.ts";
-import { ordered } from "./snbt.ts";
+import { fits, ordered } from "./snbt.ts";
 
 /** Whether stock did anything with the thing: matching a refusal proves nothing. */
 const shows = (thing: string, answers: (string | null)[]) => {
@@ -31,7 +31,7 @@ export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, s
     if (!shows(thing, answers)) continue;
     tried.add(thing);
     const got = ours.get(thing);
-    if (got && answers.every((a, i) => a === null || a === got[i])) right.add(thing);
+    if (got && answers.every((a, i) => a === null || fits(a, got[i] ?? ""))) right.add(thing);
     else wrong.push(thing);
   }
   // A kind of block entity is judged by the blocks that have it.

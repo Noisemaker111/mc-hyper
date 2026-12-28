@@ -79,3 +79,42 @@ export function ordered(answer: string): string {
   if (!answer.startsWith("{")) return answer;
   try { const [node, end] = parse(answer); return end === answer.length ? print(node) : answer; } catch { return answer; }
 }
+
+/** What stands where two answers of stock's disagree. */
+const CHANCED = "?";
+const whole = (answer: string): Node | undefined => {
+  if (!answer.startsWith("{")) return undefined;
+  try { const [node, end] = parse(answer); return end === answer.length ? node : undefined; } catch { return undefined; }
+};
+const object = (n: Node): n is { [key: string]: Node } => typeof n !== "string" && !Array.isArray(n);
+
+/**
+ * Data stock gave two ways, as far as the two agree: a field that differs is chance and reads `?`. A creature is born with
+ * a few random fields, and the rest of what it saves is not chance for them. None when the answers are not both data.
+ */
+export function agreed(first: string, second: string): string | null {
+  const a = whole(first), b = whole(second);
+  if (a === undefined || b === undefined) return null;
+  const both = (x: Node | undefined, y: Node | undefined): Node => {
+    if (x === undefined || y === undefined) return CHANCED;
+    if (object(x) && object(y)) return Object.fromEntries([...new Set([...Object.keys(x), ...Object.keys(y)])].map((k) => [k, both(x[k], y[k])]));
+    if (Array.isArray(x) && Array.isArray(y) && x.length === y.length) return x.map((v, i) => both(v, y[i]));
+    return print(x) === print(y) ? x : CHANCED;
+  };
+  return print(both(a, b));
+}
+
+/** Whether `answer` is what `expected` says wherever that says anything. */
+export function fits(expected: string, answer: string): boolean {
+  if (expected === answer) return true;
+  const e = whole(expected), a = whole(answer);
+  if (e === undefined || a === undefined) return false;
+  const like = (x: Node, y: Node | undefined): boolean => {
+    if (x === CHANCED) return true;
+    if (y === undefined) return false;
+    if (object(x)) return object(y) && Object.keys(y).every((k) => k in x || CHANCE.has(k.replace(/^"|"$/g, ""))) && Object.entries(x).every(([k, v]) => like(v, y[k]));
+    if (Array.isArray(x)) return Array.isArray(y) && x.length === y.length && x.every((v, i) => like(v, y[i]));
+    return print(x) === print(y);
+  };
+  return like(e, a);
+}
