@@ -126,7 +126,7 @@ export async function ask(rcon: Rcon, all: Family[], shift: number, said: (thing
   const of = async (line: string) => {
     try { return await rcon.command(line); } catch (e) { throw new Stopped(stage, (e as Error).message); }
   };
-  for (const line of ["gamerule spawnChunkRadius 8", "forceload add -16 -16 80 80", "gamerule doMobSpawning false", "gamerule doDaylightCycle false", "gamerule doWeatherCycle false", "gamerule randomTickSpeed 0", "gamerule sendCommandFeedback true"]) await rcon.command(line);
+  for (const line of ["gamerule spawnChunkRadius 8", "forceload add -16 -16 80 80", "gamerule doMobSpawning false", "gamerule doDaylightCycle false", "gamerule doWeatherCycle false", "gamerule randomTickSpeed 0", "gamerule sendCommandFeedback true"]) await of(line);
   for (const family of all) {
     const from = performance.now();
     let n = 0;
