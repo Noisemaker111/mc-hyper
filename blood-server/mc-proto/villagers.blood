@@ -101,6 +101,110 @@ priv fn table_stack(text: str) -> ItemStack {
     ItemStack { item_id: table_number(parts[0]), count: table_number(parts[1]) }
 }
 
+/// Blends 1..3 dye colours onto an undyed leather item, as `DyedItemColor.applyDyes`.
+///
+/// @derived net/minecraft/world/item/component/DyedItemColor.applyDyes
+priv fn apply_random_dyes(mut r: JavaRandom) -> i32 {
+    let dyes: Vec<i32> = []
+    dyes.push(DYE_DIFFUSE_RGB_1211[java_next_int(mut r, 16).to_u64()])
+    if next_float(mut r) > 0.7f32 { dyes.push(DYE_DIFFUSE_RGB_1211[java_next_int(mut r, 16).to_u64()]) }
+    if next_float(mut r) > 0.8f32 { dyes.push(DYE_DIFFUSE_RGB_1211[java_next_int(mut r, 16).to_u64()]) }
+    let sr: i32 = 0
+    let sg: i32 = 0
+    let sb: i32 = 0
+    let max_sum: i32 = 0
+    for rgb in dyes.view_of() {
+        let dr: i32 = (rgb >> 16) & 255
+        let dg: i32 = (rgb >> 8) & 255
+        let db: i32 = rgb & 255
+        max_sum += std.num.max(dr, std.num.max(dg, db))
+        sr += dr
+        sg += dg
+        sb += db
+    }
+    let n: i32 = dyes.len().to_i64().to_i32()
+    let ar: i32 = sr / n
+    let ag: i32 = sg / n
+    let ab: i32 = sb / n
+    let avg_max: f32 = max_sum.to_f32() / n.to_f32()
+    let max_avg: f32 = std.num.max(ar, std.num.max(ag, ab)).to_f32()
+    let or: i32 = (ar.to_f32() * avg_max / max_avg).to_i32()
+    let og: i32 = (ag.to_f32() * avg_max / max_avg).to_i32()
+    let ob: i32 = (ab.to_f32() * avg_max / max_avg).to_i32()
+    ((or << 16) | (og << 8) | ob) + 1
+}
+
+/// Evaluates one row of `VILLAGER_TRADES_1211` for a villager of `land` (0..6).
+///
+/// @derived net/minecraft/world/entity/npc/VillagerTrades$ItemListing.getOffer
+pub fn roll_trade_row(row: Vec<str>, land: i32, mut r: JavaRandom) -> Option<MerchantTrade> {
+    if row.len() < 11u64 { return .None }
+    let kind: i32 = table_number(row[3])
+    if kind == 7 { return .None } // TreasureMapForEmeralds: no structure in flat world
+    let price: ItemStack = table_stack(row[4])
+    let cost_b: ItemStack = table_stack(row[5])
+    let sold: ItemStack = table_stack(row[6])
+    let max_uses: i32 = table_number(row[7])
+    let xp: i32 = table_number(row[8])
+    let steep: f64 = std.num.parse_f64(row[9]) catch { std.Malformed { .. } => 0.05 }
+    if kind == 1 {
+        let strength: i32 = 5 + java_next_int(mut r, 15)
+        set_enchants(mut sold.data, table_enchantments(mut r, sold.item_id, strength).view_of())
+        price.count = std.num.min(price.count + strength, 64)
+    } else if kind == 2 {
+        sold.data.dye = apply_random_dyes(mut r)
+    } else if kind == 3 {
+        let items = row[10].split(",")
+        let at: u64 = if land >= 0 && land.to_u64() < items.len() { land.to_u64() } else { 0u64 }
+        price = ItemStack { item_id: table_number(items[at]), count: table_number(row[4]) }
+    } else if kind == 4 {
+        let list = TRADEABLE_ENCHANTS_1211.split(" ")
+        let pick: str = list[java_next_int(mut r, list.len().to_i64().to_i32()).to_u64()].clone()
+        let dbl: bool = pick.ends_with("*")
+        let name: str = if dbl { pick[0u64..(pick.len() - 1u64)].clone() } else { pick.clone() }
+        let eid: i32 = enchantment_name_to_id(name) ?? 0
+        let bounds = row[10].split(",")
+        let lo: i32 = std.num.max(1, table_number(bounds[0]))
+        let hi: i32 = std.num.min(ENCH_MAX_LEVEL[eid.to_i64().to_u64()].to_i32(), table_number(bounds[1]))
+        let lvl: i32 = if lo >= hi { lo } else { lo + java_next_int(mut r, hi - lo + 1) }
+        let cost: i32 = 2 + java_next_int(mut r, 5 + lvl * 10) + 3 * lvl
+        if dbl { cost *= 2 }
+        if cost > 64 { cost = 64 }
+        price.count = cost
+        let ench: Vec<ItemEnchantment> = [ItemEnchantment { id: eid, level: lvl }]
+        set_enchants(mut sold.data, ench.view_of())
+    } else if kind == 5 {
+        let parts = row[10].split(",")
+        sold.data.stew = table_number(parts[0]) + 1
+        sold.data.stew_ticks = table_number(parts[1])
+    } else if kind == 6 {
+        let pid: i32 = BREWABLE_POTIONS_1211[java_next_int(mut r, BREWABLE_POTIONS_1211.len().to_i64().to_i32()).to_u64()]
+        sold.data.potion = pid + 1
+    }
+    .Some(MerchantTrade {
+        cost_a: price,
+        cost_b,
+        output: sold,
+        uses: 0,
+        max_uses,
+        xp,
+        price_multiplier: steep.to_f32(),
+    })
+}
+
+/// Evaluates the `index`-th trade listing of `job` at `level` for a villager of `land`.
+///
+/// @derived net/minecraft/world/entity/npc/VillagerTrades.TRADES
+pub fn roll_trade_listing(job: str, level: i32, index: i32, land: str, mut r: JavaRandom) -> Option<MerchantTrade> {
+    let job_id: i32 = place_of(VILLAGER_JOBS_1211, job)
+    let land_id: i32 = place_of(VILLAGER_TYPES_1211, land)
+    let prefix: str = "$job_id|$level|$index|"
+    for line in VILLAGER_TRADES_1211.split("\n") {
+        if line.starts_with(prefix) { return roll_trade_row(line.split("|"), land_id, mut r) }
+    }
+    .None
+}
+
 /// Two more offers of the villager's own level, drawn without repeats.
 ///
 /// @derived net/minecraft/world/entity/npc/AbstractVillager.addOffersFromItemListings
@@ -115,24 +219,10 @@ fn add_offers(mut v: VillagerTradeState, mut r: JavaRandom) {
         let row = rows[at].split("|")
         rows[at] = rows[rows.len() - 1u64].clone()
         let _ = try rows.pop()
-        let price: ItemStack = table_stack(row[2])
-        let sold: ItemStack = table_stack(row[4])
-        if row[8] == "1" {
-            let strength: i32 = 5 + java_next_int(mut r, 15)
-            set_enchants(mut sold.data, table_enchantments(mut r, sold.item_id, strength).view_of())
-            price.count = std.num.min(price.count + strength, 64)
+        if roll_trade_row(row, v.kind, mut r) is .Some(offer) {
+            v.trades.push(offer)
+            added += 1
         }
-        let steep: f64 = std.num.parse_f64(row[7]) catch { std.Malformed { .. } => 0.05 }
-        v.trades.push(MerchantTrade {
-            cost_a: price,
-            cost_b: table_stack(row[3]),
-            output: sold,
-            uses: 0,
-            max_uses: table_number(row[5]),
-            xp: table_number(row[6]),
-            price_multiplier: steep.to_f32(),
-        })
-        added += 1
     }
 }
 
