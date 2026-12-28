@@ -41,9 +41,9 @@ priv const SOUND_SOURCES: str = "master music record weather block hostile neutr
 /// @derived net/minecraft/network/chat/ChatType$Bound
 priv fn write_chat_type(mut out: std.bytes.Bytes, kind: i32, sender: str, target: str) {
     write_varint(mut out, kind + 1)
-    out.push_bytes(nbt_plain_text(sender).view_of())
+    out.push_bytes(name_wire(sender).view_of())
     write_bool(mut out, !target.is_empty())
-    if !target.is_empty() { out.push_bytes(nbt_plain_text(target).view_of()) }
+    if !target.is_empty() { out.push_bytes(name_wire(target).view_of()) }
 }
 
 /// A line no player signed or sent: the console's, or one a plugin worded.
@@ -79,7 +79,7 @@ pub fn encode_player_chat(kind: i32, uuid: [u8], sender: str, msg: str, target: 
 /// @derived net/minecraft/server/players/PlayerList.broadcastChatMessage
 pub fn say_line(mut slots: Vec<SessionSlot>, actor: Option<u64>, to: [u64], kind: i32, msg: str, target: str) needs { std.sys.Clock } {
     let (id, packet) = match actor {
-        .Some(who) => (S2C_PLAYER_CHAT, encode_player_chat(kind, slots[who].conn.uuid.view_of(), slots[who].conn.username, msg, target)),
+        .Some(who) => (S2C_PLAYER_CHAT, encode_player_chat(kind, slots[who].conn.uuid.view_of(), shown_name(slots[who].conn), msg, target)),
         .None => (S2C_DISGUISED_CHAT, encode_disguised_chat(kind, "Rcon", msg, target)),
     }
     for who in to { send_packet(mut slots[who].conn, id, packet.view_of()) }
@@ -196,7 +196,7 @@ priv fn whisper(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<Ses
     for who in targets.view_of() {
         let name: str = slots[who].conn.username.clone()
         match actor {
-            .Some(sender) => say_line(mut slots, actor, [sender], CHAT_WHISPER_OUT, msg, name),
+            .Some(sender) => say_line(mut slots, actor, [sender], CHAT_WHISPER_OUT, msg, shown_name(slots[who].conn)),
             .None => reply.push("You whisper to $name: $msg"),
         }
         say_line(mut slots, actor, [who], CHAT_WHISPER_IN, msg, "")

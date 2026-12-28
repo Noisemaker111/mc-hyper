@@ -23,6 +23,11 @@ public class Goals {
             return whom.getSimpleName() + "," + field(l, LookAtPlayerGoal.class, "lookDistance") + "," + field(l, LookAtPlayerGoal.class, "probability")
                 + "," + ((boolean) field(l, LookAtPlayerGoal.class, "onlyHorizontal") ? 1 : 0);
         }
+        if (g.getClass() == RandomStrollGoal.class || g.getClass() == WaterAvoidingRandomStrollGoal.class) {
+            return field(g, RandomStrollGoal.class, "speedModifier") + "," + field(g, RandomStrollGoal.class, "interval") + ","
+                + ((boolean) field(g, RandomStrollGoal.class, "checkNoActionTime") ? 1 : 0) + ","
+                + (g instanceof WaterAvoidingRandomStrollGoal ? field(g, WaterAvoidingRandomStrollGoal.class, "probability") : "-1");
+        }
         if (g instanceof net.minecraft.world.entity.ai.goal.target.TargetGoal t) {
             var base = net.minecraft.world.entity.ai.goal.target.TargetGoal.class;
             String told = ((boolean) field(t, base, "mustSee") ? 1 : 0) + "," + ((boolean) field(t, base, "mustReach") ? 1 : 0) + "," + field(t, base, "unseenMemoryTicks");
@@ -44,9 +49,17 @@ public class Goals {
     public static void main(String[] args) throws Exception {
         Vanilla.boot(Path.of(System.getProperty("java.io.tmpdir"), "world"));
         var rows = new ArrayList<String>();
+        // What each walker's navigation can do: `kind floats,doors,fall,type:cost…`, the costs that are not the type's own.
+        var walkers = new ArrayList<String>();
         for (EntityType<?> t : BuiltInRegistries.ENTITY_TYPE) {
             if (t == EntityType.PLAYER || !(t.create(Vanilla.level) instanceof Mob m)) continue;
             String name = BuiltInRegistries.ENTITY_TYPE.getKey(t).getPath();
+            if (m.getNavigation().getClass() == net.minecraft.world.entity.ai.navigation.GroundPathNavigation.class) {
+                var told = new StringJoiner(",");
+                told.add(m.getNavigation().canFloat() ? "1" : "0").add(m.getNavigation().getNodeEvaluator().canOpenDoors() ? "1" : "0").add("" + m.getMaxFallDistance());
+                for (var kind : net.minecraft.world.level.pathfinder.PathType.values()) if (m.getPathfindingMalus(kind) != kind.getMalus()) told.add(kind.ordinal() + ":" + m.getPathfindingMalus(kind));
+                walkers.add(name + " " + told);
+            }
             for (String list : List.of("does", "targets")) {
                 var selector = (GoalSelector) field(m, Mob.class, list.equals("does") ? "goalSelector" : "targetSelector");
                 for (WrappedGoal g : selector.getAvailableGoals()) {
@@ -59,7 +72,9 @@ public class Goals {
             "// Written by ../oracle/Goals.java from 1.21.1's own mobs: `kind selector priority class numbers`, one row\n"
             + "// a registration, in the order each mob registers them.\nnamespace mc_proto\n\n"
             + "priv const GOALS_1211: str = \"" + String.join("|", rows).replace("$", "$$") + "\"\n\n"
-            + "/// @derived net/minecraft/world/entity/Mob.registerGoals\nfn goals_1211() -> str { GOALS_1211 }\n");
+            + "/// @derived net/minecraft/world/entity/Mob.registerGoals\nfn goals_1211() -> str { GOALS_1211 }\n\n"
+            + "priv const WALKERS_1211: str = \"" + String.join("|", walkers) + "\"\n\n"
+            + "/// The kinds that walk on the ground, and what their navigation can do.\n///\n/// @derived net/minecraft/world/entity/Mob.createNavigation\nfn walkers_1211() -> str { WALKERS_1211 }\n");
         System.out.println(rows.size() + " goals");
         System.exit(0);
     }

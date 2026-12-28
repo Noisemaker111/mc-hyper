@@ -258,9 +258,12 @@ pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, flags:
     let .Ok(old) = try host.set_block(pos, state) else { return false }
     if old == state { return false }
     if state_acts(host.books.pack.facts, old) & 1024u16 != 0u16 && !same_kind(old, state) {
-        // Only a shulker box takes what is in it along.
-        let spills: bool = !short_name(old).ends_with("shulker_box")
-        for held in host.block_entities.remove_at(pos).view_of() { if spills { pop_out(mut host, pos, held) } }
+        let start = host.drops.items.len()
+        spill_in_world(mut host, pos)
+        for i in start..host.drops.items.len() {
+            let item = host.drops.items[i]
+            host.updates.notes.push(WorldNote { kind: NOTE_DROP, dim: item.dimension, x: item.x, y: item.y, z: item.z, a: item.entity_id, b: 0 })
+        }
     }
     after_change(mut host, pos, old, state, flags)
     true
@@ -342,10 +345,14 @@ pub fn come_off(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
 }
 
-/// The upper half of a pair, and a bed's other end, leave their drop to the first.
+/// A bed's head carries its drop. When the foot goes first the head is
+/// broken by the shape update, even though beds need no support below.
 ///
 /// @derived net/minecraft/world/level/block/DoublePlantBlock.preventDropFromBottomPart
-priv fn falls_whole(state: u32) -> bool { needs_support(state) && shape_prop(state, "half") != "upper" }
+priv fn falls_whole(state: u32) -> bool {
+    if kind_of(state) == KIND_BED { return shape_prop(state, "part") == "head" }
+    needs_support(state) && shape_prop(state, "half") != "upper"
+}
 
 /// Breaks a block nobody dug: its particles and sound, its drop, and the water it stood in stays.
 ///
