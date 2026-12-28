@@ -1,0 +1,67 @@
+/// A rule reads the actual world on either end. Only the server owns ticks.
+namespace mc_rules
+
+pub trait BlockAccess {
+    fn cell(host: Self, dim: u8, pos: BlockPos) -> Option<u32>
+    fn current_cell(host: Self, pos: BlockPos) -> u32
+    fn dimension_id(host: Self) -> u8
+    fn world_version(host: Self) -> i32
+    fn connection_bits(host: Self, state: u32) -> u64
+    fn action_bits(host: Self, state: u32) -> u16
+    fn collision_at_origin(host: Self, mut boxes: Vec<Box>, state: u32)
+    fn comparator(host: Self, pos: BlockPos) -> i32
+    fn viewers(host: Self, pos: BlockPos) -> i32
+    fn surface(host: Self, x: i32, z: i32) -> i32
+    fn emission(host: Self, state: u32) -> i32
+    fn light_loss(host: Self, from: u32, into: u32, dir: u32) -> Option<i32>
+    fn roll(mut host: Self, bound: i32) -> i32
+    fn schedule(mut host: Self, pos: BlockPos, state: u32, delay: i64, priority: i8)
+}
+
+priv fn peek<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos) -> u32 { host.cell(dim, pos) ?? AIR_STATE }
+
+/// Client prediction sees the cells and block entities sent by the server.
+/// A client level never runs scheduled block ticks.
+pub struct WorldHost {
+    pub cells: Map<BlockPos, u32>
+    pub signals: Map<BlockPos, i32>
+    pub open_lids: Map<BlockPos, i32>
+    dim: u8
+    dice: JavaRandom = JavaRandom.new(0)
+}
+
+pub fn WorldHost.new(dim: u8) -> WorldHost {
+    WorldHost { cells: Map.new(), signals: Map.new(), open_lids: Map.new(), dim }
+}
+
+pub fn get_block_or_air(host: WorldHost, pos: BlockPos) -> u32 { host.cells.lookup(pos) ?? AIR_STATE }
+
+impl BlockAccess for WorldHost {
+    fn cell(host: WorldHost, dim: u8, pos: BlockPos) -> Option<u32> {
+        if dim == host.dim { .Some(get_block_or_air(host, pos)) } else { .None }
+    }
+    fn current_cell(host: WorldHost, pos: BlockPos) -> u32 { get_block_or_air(host, pos) }
+    fn dimension_id(host: WorldHost) -> u8 { host.dim }
+    fn world_version(host: WorldHost) -> i32 { 3955 }
+    fn connection_bits(host: WorldHost, state: u32) -> u64 { vanilla_shape_facts(state) }
+    fn action_bits(host: WorldHost, state: u32) -> u16 { update_facts(state) }
+    fn collision_at_origin(host: WorldHost, mut boxes: Vec<Box>, state: u32) {
+        push_boxes(mut boxes, state, BlockPos { x: 0, y: 0, z: 0 }, false)
+    }
+    fn comparator(host: WorldHost, pos: BlockPos) -> i32 { host.signals.lookup(pos) ?? 0i32 }
+    fn viewers(host: WorldHost, pos: BlockPos) -> i32 { host.open_lids.lookup(pos) ?? 0i32 }
+    fn surface(host: WorldHost, x: i32, z: i32) -> i32 {
+        let y = dim_max_y(host.dim)
+        while y > dim_min_y(host.dim) && get_block_or_air(host, BlockPos { x, y, z }) == AIR_STATE { y -= 1 }
+        y
+    }
+    fn emission(host: WorldHost, state: u32) -> i32 { (light_at(state) & 15u64).to_u32().to_i32() }
+    fn light_loss(host: WorldHost, from: u32, into: u32, dir: u32) -> Option<i32> {
+        let to = light_at(into)
+        if closes(light_at(from), to, dir) { return .None }
+        .Some(((to >> 4u32) & 15u64).to_u32().to_i32())
+    }
+    fn roll(mut host: WorldHost, bound: i32) -> i32 { java_next_int(mut host.dice, bound) }
+    /// @derived net/minecraft/world/ticks/BlackholeTickAccess
+    fn schedule(mut host: WorldHost, pos: BlockPos, state: u32, delay: i64, priority: i8) {}
+}
