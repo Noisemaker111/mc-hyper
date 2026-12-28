@@ -39,3 +39,24 @@ pub fn path_modes(state: u16) -> u8 {
     }
     PATH_MODES[lo]
 }
+
+/// The item a player picks from a state. Flower pots point to their plant, attached stems
+/// to their seeds and climbing plants to the item of their head. An empty pick is item 0.
+/// @derived net/minecraft/world/level/block/Block.getCloneItemStack
+pub fn pick_item(state: u32) -> Option<i32> {
+    if state.to_u64() >= VANILLA_1211_STATE_COUNT { return .None }
+    let block = state_block_idx(state)
+    let lo = 0u64
+    let hi = SOURCE_BLOCK.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let at = SOURCE_BLOCK[mid].to_u64()
+        if at == block { return .Some(SOURCE_ITEM[mid].to_i32()) }
+        if at < block { lo = mid + 1u64 } else { hi = mid }
+    }
+    if short_name(state) == "piston_head" {
+        let base = block_named(if property_of(state, "type") == "sticky" { "sticky_piston" } else { "piston" })
+        return .Some(BLOCK_ITEM[state_block_idx(base)].to_i32())
+    }
+    .Some(BLOCK_ITEM[block].to_i32())
+}

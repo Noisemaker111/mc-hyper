@@ -1,0 +1,25 @@
+/// Picking is a client action in 1.21.1. The server can also inspect the stack a bare block
+/// produces without harvesting it or rolling its loot table.
+namespace mc_proto
+
+/// @derived net/minecraft/world/level/block/Block.getCloneItemStack
+pub fn picked_stack(state: u32, mut books: BookStore) -> Option<ItemStack> {
+    let .Some(id) = mc_rules.pick_item(state) else { return .None }
+    if id == ITEM_AIR { return .Some(ItemStack.empty()) }
+    let st = ItemStack { item_id: id, count: 1 }
+    if is_block(state, "light") && number_prop(state, "level") != 15 {
+        let props = anvil.NbtCompound.new()
+        props.push("level", anvil.NbtTag.String { v: mc_world.state_prop(state, "level") ?? "" })
+        let comps = anvil.NbtCompound.new()
+        comps.push("minecraft:block_state", anvil.NbtTag.Compound { compound: move props })
+        st.data.extra = books.extras.stored(comps)
+    }
+    if is_block(state, "decorated_pot") {
+        let wire = std.bytes.Bytes.new()
+        write_varint(mut wire, COMPONENT_CONTAINER)
+        write_varint(mut wire, 0)
+        let empty = anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) }
+        st.data.extra = books.extras.filled(0, move empty, wire.view_of())
+    }
+    .Some(st)
+}
