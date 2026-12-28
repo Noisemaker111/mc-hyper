@@ -1,0 +1,27 @@
+/// Answers for what a block does about the block beside it (ask/AskBlockUpdates.java).
+namespace mc_proto
+
+fn Asking.answer_update(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs } {
+    let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state: u32 = get_block_or_air(host, mid)
+    host.dice = JavaRandom.from_long(0i64)
+    if thing.starts_with("block-canSurvive/") {
+        if supported_at(host, DIM_OVERWORLD, mid, state) { out.push_str("stays") }
+        return
+    }
+    if thing.starts_with("block-updateShape/") {
+        let side: u64 = a.number().to_u64()
+        tell(mut host, BlockUpdate { kind: UPDATE_SHAPE, pos: mid, from: step(mid, side), block: a.number().to_u32(), side, flags: 3u32 })
+    } else if thing.starts_with("block-neighborChanged/") {
+        let side: u64 = a.number().to_u64()
+        update_neighbor(mut host, mid, a.number().to_u32(), step(mid, side))
+    } else if thing.starts_with("block-tick/") {
+        host.dice = JavaRandom.from_long(a.number())
+        if mc_world.is_fire_state(state) { eval_fire_tick(mut host, mid, host.world_age) } else { block_tick(mut host, mid, state) }
+    } else if thing.starts_with("block-onPlace/") {
+        on_placed(mut host, mid, state, mc_world.AIR_STATE, false)
+    } else {
+        return
+    }
+    a.changes(mut host, mut out, true)
+}

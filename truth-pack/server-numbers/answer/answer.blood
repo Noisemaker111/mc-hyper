@@ -7,7 +7,7 @@ const ASKED_X: i32 = 16
 const ASKED_Y: i32 = 200
 const ASKED_Z: i32 = 16
 
-priv struct Asking {
+struct Asking {
     text: Vec<u8>
     at: u64 = 0u64
     /// The scene as it was laid, in the order it was told.
@@ -15,10 +15,10 @@ priv struct Asking {
 }
 
 /// Whether anything is left on the line.
-priv fn Asking.more(a: Asking) -> bool { a.at < a.text.len() && a.text[a.at] != 10u8 }
+fn Asking.more(a: Asking) -> bool { a.at < a.text.len() && a.text[a.at] != 10u8 }
 
 /// The next number, past what stands before it.
-priv fn Asking.number(mut a: Asking) -> i64 {
+fn Asking.number(mut a: Asking) -> i64 {
     while a.more() && a.text[a.at] != 45u8 && (a.text[a.at] < 48u8 || a.text[a.at] > 57u8) { a.at += 1u64 }
     let below: bool = a.more() && a.text[a.at] == 45u8
     if below { a.at += 1u64 }
@@ -31,14 +31,14 @@ priv fn Asking.number(mut a: Asking) -> i64 {
 }
 
 /// The next word, up to a space or the line's end.
-priv fn Asking.word(mut a: Asking) -> str {
+fn Asking.word(mut a: Asking) -> str {
     while a.more() && a.text[a.at] == 32u8 { a.at += 1u64 }
     let from: u64 = a.at
     while a.more() && a.text[a.at] != 32u8 { a.at += 1u64 }
     std.text.from_utf8_slice(a.text.view_of()[from..a.at]) catch { std.Malformed { .. } => "" }
 }
 
-priv fn Asking.next_line(mut a: Asking) {
+fn Asking.next_line(mut a: Asking) {
     while a.more() { a.at += 1u64 }
     a.at += 1u64
 }
@@ -54,7 +54,7 @@ priv fn asked_quiet(mut host: WorldHost) {
 }
 
 /// Clears the scene before and lays out the one on this line: nothing hears of it.
-priv fn Asking.lay(mut a: Asking, mut host: WorldHost) {
+fn Asking.lay(mut a: Asking, mut host: WorldHost) {
     for p in a.laid.keys_view() { let _ = try host.set_block(p, mc_world.AIR_STATE) }
     a.laid = Map.new<mc_world.BlockPos, u32>()
     while a.more() {
@@ -74,8 +74,19 @@ priv fn Asking.lay(mut a: Asking, mut host: WorldHost) {
     asked_quiet(mut host)
 }
 
+/// The ticks waited for, as `Scene.waits` writes them.
+priv fn asked_waits(host: WorldHost) -> str {
+    let out: Vec<str> = []
+    for t in host.tick_sched.heap.view_of() {
+        let kind: str = if t.kind == TICK_KIND_FLUID { "f" } else { "b" }
+        out.push("~${t.pos.x - ASKED_X},${t.pos.y - ASKED_Y},${t.pos.z - ASKED_Z},$kind,${t.trigger_tick - host.world_age},${t.priority}")
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
 /// Writes what stands otherwise than it was laid, lowest and then northmost and westmost first, and puts it back.
-priv fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes) {
+fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, waits: bool) {
     let spots: Vec<i64> = []
     let seen: Set<mc_world.BlockPos> = Set.new<mc_world.BlockPos>()
     for i in 0u64..host.chunk_cache.len() {
@@ -100,6 +111,11 @@ priv fn Asking.changes(mut a: Asking, mut host: WorldHost, mut out: std.bytes.By
         out.push_str("${x - ASKED_X},${y - ASKED_Y},${z - ASKED_Z},${now}")
         let _ = try host.set_block(p, was)
     }
+    if waits {
+        let after: str = asked_waits(host)
+        if !first && !after.is_empty() { out.push_byte(32u8) }
+        out.push_str(after)
+    }
     asked_quiet(mut host)
 }
 
@@ -122,7 +138,9 @@ pub fn answer_questions(asked: str, said: str) -> u8 needs { std.sys.Fs, std.sys
                 let state: u32 = a.number().to_u32()
                 host.dice = JavaRandom.from_long(a.number())
                 random_tick(mut host, mid, state)
-                a.changes(mut host, mut out)
+                a.changes(mut host, mut out, false)
+            } else {
+                a.answer_update(mut host, mut out, thing)
             }
             out.push_byte(10u8)
         }

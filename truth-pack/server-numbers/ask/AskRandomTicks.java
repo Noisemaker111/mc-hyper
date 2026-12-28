@@ -73,6 +73,7 @@ public class AskRandomTicks {
 
     static void ask(Scene scene, Block b, BlockState s) throws Exception {
         scene.lay();
+        scene.tell();
         // Seeds by what came of them: a rare outcome is worth as much as the usual one.
         var outcomes = new HashMap<String, Integer>();
         int kept = 0;
