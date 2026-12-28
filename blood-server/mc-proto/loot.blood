@@ -1175,19 +1175,26 @@ pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: Ite
     if !host.loot.has_blocks {
         return if block_state_to_drop_item(state) is .Some(item) { [ItemStack { item_id: item, count: 1 }] } else { [] }
     }
+    let table = block_loot_table(host, state)
+    if table == "minecraft:empty" { return [] }
+    let ctx = LootContext {
+        rng: world_random(mut host.mech), block: state, above: around.0, below: around.1, tool, explosion, nobody,
+    }
+    host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLootTable
+fn block_loot_table(host: WorldHost, state: u32) -> str {
     // A block newer than 1.21.1 is named by its pack, not by the game's own list.
     let name: str = plain_name(if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { mc_world.state_name(state) } else { host.books.pack.blocks.name_of(state) })
     let table: str = table_of_any(host.loot, "blocks/$name")
     if !host.loot.files.contains(table_file(table)) {
         // On a wall it drops like the one on the ground; the rest without a table drop nothing.
-        if !name.contains("wall_") { return [] }
+        if !name.contains("wall_") { return "minecraft:empty" }
         table = "minecraft:blocks/${name.replace("wall_", "")}"
-        if !host.loot.files.contains(table_file(table)) { return [] }
+        if !host.loot.files.contains(table_file(table)) { return "minecraft:empty" }
     }
-    let ctx = LootContext {
-        rng: world_random(mut host.mech), block: state, above: around.0, below: around.1, tool, explosion, nobody,
-    }
-    host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+    table
 }
 
 /// The blocks over and under one: half of a tall plant asks whether the other is there.
@@ -1244,29 +1251,43 @@ priv fn mob_loot_random(mut host: WorldHost, mi: u64) -> JavaRandom {
 pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by_player: bool) -> Vec<ItemStack> {
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
-    let coat: u8 = mv.coat[mi]
     // No tables at all is a release from before 1.9, whose mobs say their drops in code.
     let in_code: bool = host.loot.files.is_empty() && host.begun_in < VERSIONED_SINCE
     // Until 1.9 a young monster left what a grown one does.
     let young: bool = mv.age[mi] < 0 && !mc_world.kind_is(mc_tick.mob_kind_entity_type(kind), mc_world.KIND_YOUNG_DROP_LOOT) && !(in_code && (kind == mc_tick.MOB_KIND_ZOMBIE || mc_tick.mob_kind_name(kind) == "zombified_piglin"))
     if young || !host.rules.is_on("doMobLoot") || host.loot.files.is_empty() && !in_code { return [] }
-    let on_fire: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
     let name: str = mc_tick.mob_kind_name(kind)
     let attacker: str = if by_player { "player" } else if host.mobs.find_index_by_id(hit.cause_eid) is .Some(ai) {
         mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ai])
     } else { "" }
-    let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid, source: hit.source }
-    if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
-    if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
-    ctx.captain = kept_tag(host, mv.id[mi], "PatrolLeader") is .Some(.Byte { v }) && v != 0i8
+    let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, attacker, weapon, direct: hit.cause_eid == hit.direct_eid, source: hit.source }
+    mob_drop_context(host, mi, mut ctx)
     if ctx.attacker == "frog" && kept_tag(host, hit.cause_eid, "variant") is .Some(.String { v }) { ctx.frog = plain_name(v) }
     if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }
     if in_code { return mob_loot_18(name, mut ctx) }
+    let table = mob_drop_table(host, name, ctx)
+    host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+}
+
+/// The command and a death use the same entity attributes. Only a death checks age and doMobLoot.
+/// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
+fn mob_drop_context(host: WorldHost, mi: u64, mut ctx: LootContext) {
+    let mv = host.mobs.mobs.view_of()
+    let kind = mv.kind[mi]
+    let coat = mv.coat[mi]
+    let name = mc_tick.mob_kind_name(kind)
+    ctx.on_fire = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
+    if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
+    if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
+    ctx.captain = kept_tag(host, mv.id[mi], "PatrolLeader") is .Some(.Byte { v }) && v != 0i8
+}
+
+/// @derived net/minecraft/world/entity/animal/Sheep.getDefaultLootTable
+fn mob_drop_table(host: WorldHost, name: str, ctx: LootContext) -> str {
     // From 1.21.2 the sheep's own table asks for its wool; before that each colour's asked for the sheep's.
     let asks: bool = if host.loot.files.get_view("minecraft:loot_table/entities/sheep") is .Some(raw) { (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("entities/sheep/") } else { false }
     let path: str = if ctx.wool.is_empty() || asks { "entities/$name" } else { "entities/sheep/${ctx.wool}" }
-    let table: str = table_of_any(host.loot, path)
-    host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
+    table_of_any(host.loot, path)
 }
 
 /// The places `0..n` as a shuffle leaves them.

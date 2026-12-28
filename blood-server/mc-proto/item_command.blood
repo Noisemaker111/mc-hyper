@@ -40,34 +40,62 @@ priv fn worn_on(stack: ItemStack) -> Option<u64> {
     if name == "carved_pumpkin" || name.ends_with("_head") || name.ends_with("_skull") { .Some(0u64) } else { worn_slot(stack) }
 }
 
-/// Puts a stack in a player's slot; false when that slot takes no such item, `.None` when they have no
-/// such slot.
-///
+/// @derived net/minecraft/world/inventory/SlotRanges
+fn command_slot(slot: str) -> Option<u64> {
+    for (prefix, first, count) in [("container.", 0u64, 54u64), ("hotbar.", 0u64, 9u64), ("inventory.", 9u64, 27u64),
+                                   ("enderchest.", 200u64, 27u64), ("villager.", 300u64, 8u64), ("horse.", 500u64, 15u64), ("player.crafting.", 500u64, 4u64)] {
+        if slot_in(slot, prefix, count) is .Some(i) && slot == "$prefix$i" { return .Some(first + i) }
+    }
+    match slot {
+        "contents" => .Some(0u64),
+        "weapon" | "weapon.mainhand" => .Some(98u64),
+        "weapon.offhand" => .Some(99u64),
+        "armor.feet" => .Some(100u64),
+        "armor.legs" => .Some(101u64),
+        "armor.chest" => .Some(102u64),
+        "armor.head" => .Some(103u64),
+        "armor.body" => .Some(105u64),
+        "horse.saddle" => .Some(400u64),
+        "horse.chest" | "player.cursor" => .Some(499u64),
+        _ => .None,
+    }
+}
+
 /// @derived net/minecraft/world/entity/player/Player.getSlot
-priv fn put_in_player(mut conn: ConnState, slot: str, stack: ItemStack, host: WorldHost) -> Option<bool> {
-    let at: Option<u64> = .None
-    if slot_in(slot, "hotbar.", 9u64) is .Some(n) { at = .Some(n) }
-    if slot_in(slot, "inventory.", 27u64) is .Some(n) { at = .Some(n + 9u64) }
-    if slot_in(slot, "container.", 36u64) is .Some(n) { at = .Some(n) }
-    if slot == "weapon" || slot == "weapon.mainhand" { at = .Some(conn.held_slot.to_u64()) }
-    if at is .Some(i) {
-        conn.hotbar[i] = stack
-        if conn.open_window_id == 0u8 { sync_hotbar_slot(mut conn, i, host.books) } else { sync_inventory(mut conn, host) }
-        return .Some(true)
+fn write_player_slot(mut conn: ConnState, id: u64, stack: ItemStack) -> Option<bool> {
+    if id < 36u64 || id == 98u64 {
+        let at = if id == 98u64 { conn.held_slot.to_u64() } else { id }
+        conn.hotbar[at] = stack
+    } else if id == 99u64 { conn.offhand = stack }
+    else if id >= 100u64 && id <= 103u64 {
+        let worn = 103u64 - id
+        if !stack.is_empty() && worn_on(stack) != .Some(worn) { return .Some(false) }
+        conn.armor[worn] = stack
+    } else if id >= 200u64 && id - 200u64 < conn.menu.ender.len() { conn.menu.ender[id - 200u64] = stack }
+    else if id == 499u64 { conn.carried = stack }
+    else if id >= 500u64 && id < 504u64 { conn.craft_grid[id - 500u64] = stack }
+    else { return .None }
+    .Some(true)
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.getSlot
+fn write_entity_slot(p: Picked, id: u64, stack: ItemStack, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Option<bool> {
+    if p.player_slot() is .Some(i) {
+        let changed = write_player_slot(mut slots[i].conn, id, stack)
+        if changed == .Some(true) { slots[i].conn.window_owed = true }
+        return changed
     }
-    if slot == "weapon.offhand" {
-        conn.offhand = stack
-        return .Some(true)
-    }
-    let worn: u64 = match slot {
-        "armor.head" => 0u64,
-        "armor.chest" => 1u64,
-        "armor.legs" => 2u64,
-        "armor.feet" => 3u64,
-        _ => return .None,
-    }
-    if !stack.is_empty() && worn_on(stack) != .Some(worn) { return .Some(false) }
-    conn.armor[worn] = stack
+    if !(p.among is .Mobs) || id < 98u64 || id > 103u64 { return .None }
+    let .Some(mi) = host.mobs.find_index_by_id(p.id) else { return .None }
+    if id >= 100u64 && id != 103u64 && !stack.is_empty() && worn_on(stack) != .Some(103u64 - id) { return .Some(false) }
+    let tags = mob_tags(host, mi)
+    let tag: anvil.NbtTag = if stack.is_empty() { .Compound { compound: anvil.NbtCompound.new() } } else { stack_tag(stack, host.books) }
+    set_gear(mut tags, id - 98u64, move tag)
+    let key: str = if id < 100u64 { "HandItems" } else { "ArmorItems" }
+    if tags.find_index(key) is .Some(at) { set_mob_tag(mut host, mi, key, tags.entries[at].tag.clone()) }
+    host.entities_dirty = true
+    let packet = encode_equipment_pairs(p.id, [(id - 98u64).to_u8()], [stack], host.books)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_EQUIPMENT, packet.view_of())
     .Some(true)
 }
 
@@ -96,11 +124,15 @@ pub fn item_command(actor: Option<u64>, tokens: [str], mut slots: Vec<SessionSlo
     let done: Vec<u64> = []
     let has_slot = false
     for who in targets.view_of() {
-        let .Some(took) = put_in_player(mut slots[who].conn, slot, stack, host) else { continue }
+        let .Some(id) = command_slot(slot) else { continue }
+        let .Some(took) = write_player_slot(mut slots[who].conn, id, stack) else { continue }
         has_slot = true
         if !took { continue }
         done.push(who)
-        if (slot.starts_with("armor.") || slot == "weapon.offhand") && slots[who].conn.open_window_id == 0u8 { sync_inventory(mut slots[who].conn, host) }
+        if (id < 36u64 || id == 98u64) && slots[who].conn.open_window_id == 0u8 {
+            let at = if id == 98u64 { slots[who].conn.held_slot.to_u64() } else { id }
+            sync_hotbar_slot(mut slots[who].conn, at, host.books)
+        } else { sync_inventory(mut slots[who].conn, host) }
     }
     if !has_slot { return if slot.starts_with("enderchest.") { "This server cannot reach into an ender chest yet" } else { refused("commands.item.target.no_such_slot", [slot.clone()]) } }
     if done.is_empty() { return refused("commands.item.target.no_changed.known_item", [shown.clone(), slot.clone()]) }
@@ -129,6 +161,11 @@ priv fn fill_block_slot(actor: Option<u64>, tokens: [str], slot: str, stack: Ite
     host.swap_dim(dim)
     if empty { return refused("commands.item.target.not_a_container", ["${pos.x}", "${pos.y}", "${pos.z}"]) }
     if at.is_none() { return refused("commands.item.target.no_such_slot", [slot.clone()]) }
+    refresh_container(mut slots, dim, pos)
+    worded("commands.item.block.set.success", ["${pos.x}", "${pos.y}", "${pos.z}", shown.clone()])
+}
+
+fn refresh_container(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos) {
     // Whoever has it open sees it, from either half of a double chest.
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.open_window_id == 0u8 || slots[i].conn.dimension != dim { continue }
@@ -136,5 +173,4 @@ priv fn fill_block_slot(actor: Option<u64>, tokens: [str], slot: str, stack: Ite
         let apart: i64 = (open.x - pos.x).to_i64() * (open.x - pos.x).to_i64() + (open.z - pos.z).to_i64() * (open.z - pos.z).to_i64()
         if open.y == pos.y && apart <= 1i64 { slots[i].conn.window_owed = true }
     }
-    worded("commands.item.block.set.success", ["${pos.x}", "${pos.y}", "${pos.z}", shown.clone()])
 }
