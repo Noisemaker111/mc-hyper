@@ -314,6 +314,36 @@ priv fn level_ruled(mut host: WorldHost, mut slots: Vec<SessionSlot>, name: str,
             let _ = trader_comes(slots, mut host)
             return .Some("${host.visitors.trader_kept_wait},${host.visitors.trader_kept_chance}")
         },
+        "who_is_proof_against_drowning,_falling,_fire,_frost" => {
+            if !ready { return .Some("") }
+            let said: Vec<str> = []
+            for harm in [DAMAGE_TYPE_DROWN, DAMAGE_TYPE_FALL, DAMAGE_TYPE_ON_FIRE, DAMAGE_TYPE_FREEZE] { said.push("${rules_spare(host.rules, harm)}") }
+            return .Some(std.text.join(said, ","))
+        },
+        "an_unknown_recipe_is_laid_out" => {
+            if !ready { slots[1].conn.unlocked = UnlockedRecipes {}; return .Some("") }
+            slots[1].conn.crafts_only_known = host.rules.is_on("doLimitedCrafting")
+            let may: bool = knows_recipe(slots[1].conn, "minecraft:bread", host.books.recipes)
+            slots[1].conn.crafts_only_known = false
+            return .Some("$may")
+        },
+        "nine_at_once" => {
+            if !ready { for n in 0i32..2i32 { let _ = level_mob(mut host, "chicken", n.to_f64(), 2.0) }; return .Some("") }
+            let (reply, _) = execute_admin_command(.Some(1u64), "execute as @e as @e run time add 1", cfg, mut slots, mut host)
+            tell_answer(mut slots[1].conn, reply)
+        },
+        "a_wither_is_born_far_off" => { if ready { note_level_event_everywhere(mut host, DIM_OVERWORLD, 1023, scene_at(300, 0, 0), 0) } },
+        "thirty_in_one_place_push" => {
+            if !ready {
+                for _ in 0i32..30i32 { let _ = level_mob(mut host, "chicken", 0.0, 0.0) }
+                let _ = level_mob(mut host, "pig", 0.0, 0.0)
+                return .Some("")
+            }
+            let pig: u64 = host.mobs.len() - 1u64
+            keep_dice(mut host, pig, JavaRandom.from_long(command_sound_seed(mut host.dice)))
+            jostle(mut slots, mut host)
+            return .Some("${host.mobs.mobs.view_of().health[pig].to_i64()}")
+        },
         "eighty_hungry_ticks,_well_fed" => {
             if !ready { slots[1].conn.health = 10.0f32; return .Some("") }
             slots[1].conn.acts = true
