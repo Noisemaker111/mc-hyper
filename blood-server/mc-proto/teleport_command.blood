@@ -1,0 +1,167 @@
+/// Moving selected players and mobs, with a destination, rotation or look target.
+namespace mc_proto
+
+priv struct Facing {
+    x: f64
+    y: f64
+    z: f64
+    entity: Option<i32> = .None
+    eyes: bool = false
+}
+
+/// @derived net/minecraft/world/entity/Entity.lookAt
+priv fn looking_from(place: (f64, f64, f64), target: Facing) -> [f32; 2] {
+    let (x, y, z) = (target.x - place.0, target.y - place.1, target.z - place.2)
+    let horizontal = std.f64.sqrt(x * x + z * z)
+    [wrap_degrees((game_atan2(z, x) * 57.2957763671875).to_f32() - 90.0f32),
+     wrap_degrees((0.0 - game_atan2(y, horizontal) * 57.2957763671875).to_f32())]
+}
+
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerLookAtPacket.write
+priv fn turn_player(mut conn: ConnState, target: Facing) {
+    let rotation = looking_from((conn.x, conn.y, conn.z), target)
+    conn.yaw = rotation[0]
+    conn.pitch = rotation[1]
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, 0)
+    write_f64_be(mut out, target.x)
+    write_f64_be(mut out, target.y)
+    write_f64_be(mut out, target.z)
+    write_bool(mut out, target.entity.is_some())
+    if target.entity is .Some(id) {
+        write_varint(mut out, id)
+        write_varint(mut out, if target.eyes { 1 } else { 0 })
+    }
+    send_packet(mut conn, S2C_PLAYER_LOOK_AT, out.view_of())
+}
+
+/// @derived net/minecraft/server/commands/TeleportCommand.performTeleport
+priv fn teleport_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, place: (f64, f64, f64), rotation: [f32; 2]) {
+    let .Some(i) = host.mobs.find_index_by_id(id) else { return }
+    let (x, y, z) = place
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.x[i] = x
+    mv.y[i] = y
+    mv.z[i] = z
+    mv.last_sent_x[i] = x
+    mv.last_sent_y[i] = y
+    mv.last_sent_z[i] = z
+    mv.yaw[i] = rotation[0]
+    mv.pitch[i] = rotation[1]
+    mv.vy[i] = 0.0
+    mv.on_ground[i] = 1u8
+    mv.moved[i] = 0u8
+    let bodies = host.mobs.entities.view_of_mut()
+    bodies.x[i] = x
+    bodies.y[i] = y
+    bodies.z[i] = z
+    if i < host.mech.minds.len() { walk_stop(mut host.mech.minds[i].walk) }
+    host.entities_dirty = true
+    let packet = encode_teleport_entity(id, x, y, z, rotation[0], rotation[1], true)
+    for who in players_in_play(slots).view_of() {
+        if slots[who].conn.dimension == DIM_OVERWORLD { send_packet(mut slots[who].conn, S2C_TELEPORT_ENTITY, packet.view_of()) }
+    }
+}
+
+/// @derived net/minecraft/commands/arguments/EntityAnchorArgument$Anchor.apply
+priv fn facing_entity(p: Picked, eyes: bool, slots: Vec<SessionSlot>, host: WorldHost) -> Facing {
+    let y = p.y
+    let id = p.id
+    if p.player_slot() is .Some(i) {
+        let conn = slots[i].conn
+        id = conn.entity_id
+        if eyes { y += if conn.gliding || is_swimming(host, conn) { 0.4 } else if conn.sneaking { 1.27 } else { 1.62 } }
+    } else if eyes && mc_world.entity_number(p.kind) is .Some(kind) { y += mc_world.kind_eyes(kind) }
+    Facing { x: p.x, y, z: p.z, entity: .Some(id), eyes }
+}
+
+/// @derived net/minecraft/server/commands/TeleportCommand.teleportToPos
+/// @derived net/minecraft/server/commands/TeleportCommand.teleportToEntity
+pub fn tp_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
+    let n = tokens.len()
+    let line = std.text.join(tokens.to_vec(), " ")
+    if n < 2u64 || n == 6u64 || n > 10u64 { return (unknown_command(line), false) }
+    if n == 2u64 && many_holders(tokens[1]) { return (argument_failure(line, "", "command.unknown.command", []), false) }
+    if n == 3u64 && many_holders(tokens[2]) {
+        return (argument_failure("${tokens[0]} ${tokens[1]} ", tokens[2], "command.unknown.argument", []), false)
+    }
+    host.command_value = .Some(0)
+    let movers = if n == 2u64 || n == 4u64 { "@s" } else { tokens[1].clone() }
+    let picked = match entities_named(slots, movers, asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
+    let dim = asker.dim
+    let position: (f64, f64, f64) = (asker.x, asker.y, asker.z)
+    let turn: Option<[f32; 2]> = .None
+    let face: Option<Facing> = .None
+    let relative = 0u8
+    let beside = ""
+    if n <= 3u64 {
+        let to = match entities_named(slots, tokens[n - 1u64], asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
+        if to.len() != 1u64 { return (refused("argument.entity.toomany", []), false) }
+        dim = to[0].dim
+        position = (to[0].x, to[0].y, to[0].z)
+        turn = .Some(to[0].look)
+        beside = to[0].name.clone()
+    } else {
+        let at = if n == 4u64 { 1u64 } else { 2u64 }
+        let .Some(place) = place_argument(tokens[at..at + 3u64], asker) else { return (refused("argument.pos.missing.double", []), false) }
+        position = place
+        for i in 0u64..3u64 {
+            if tokens[at + i].starts_with("~") || tokens[at + i].starts_with("^") { relative |= 1u8 << i.to_u8() }
+        }
+        if n == 7u64 {
+            let (.Some(yaw), .Some(pitch)) = (coordinate(tokens[5], asker.look[0].to_f64(), false), coordinate(tokens[6], asker.look[1].to_f64(), false)) else { return (refused("argument.rotation.incomplete", []), false) }
+            turn = .Some([wrap_degrees(yaw.to_f32()), wrap_degrees(pitch.to_f32())])
+            if tokens[5].starts_with("~") { relative |= 8u8 }
+            if tokens[6].starts_with("~") { relative |= 16u8 }
+        } else { relative |= 24u8 }
+        if n > 7u64 {
+            if tokens[5] != "facing" { return (unknown_command(line), false) }
+            if tokens[6] == "entity" {
+                if n > 9u64 || n == 9u64 && tokens[8] != "feet" && tokens[8] != "eyes" { return (unknown_command(line), false) }
+                let targets = match entities_named(slots, tokens[7], asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
+                if targets.len() != 1u64 { return (refused("argument.entity.toomany", []), false) }
+                face = .Some(facing_entity(targets[0], n == 9u64 && tokens[8] == "eyes", slots, host))
+            } else {
+                if n != 9u64 { return (unknown_command(line), false) }
+                let .Some((x, y, z)) = place_argument(tokens[6u64..9u64], asker) else { return (refused("argument.pos.missing.double", []), false) }
+                face = .Some(Facing { x, y, z })
+            }
+        }
+    }
+    let (x, y, z) = position
+    if x < -30000000.0 || x >= 30000000.0 || z < -30000000.0 || z >= 30000000.0 || y < -20000000.0 || y >= 20000000.0 { return (refused("commands.teleport.invalidPosition", []), false) }
+    for p in picked.view_of() {
+        if p.player_slot().is_none() && (!(p.among is .Mobs) || dim != DIM_OVERWORLD) { return (cannot("This server cannot move that entity there yet"), false) }
+    }
+    for p in picked.view_of() {
+        let rotation = turn ?? p.look
+        if p.player_slot() is .Some(i) {
+            if slots[i].conn.dimension == dim { move_player_to(mut slots, i, position, rotation, relative, mut host) }
+            else {
+                slots[i].conn.yaw = rotation[0]
+                slots[i].conn.pitch = rotation[1]
+                transition_player_dimension(mut slots, i, dim, x, y, z, mut host)
+            }
+            if face is .Some(target) {
+                // A player turns toward the entity after teleporting, including
+                // when the selected destination for the look is the player.
+                let aim = target.clone()
+                if target.entity == .Some(slots[i].conn.entity_id) {
+                    aim.x = x
+                    aim.y = y + (target.y - p.y)
+                    aim.z = z
+                }
+                turn_player(mut slots[i].conn, aim)
+            }
+        } else {
+            if face is .Some(target) { rotation = looking_from(position, target) }
+            teleport_mob(mut slots, mut host, p.id, position, rotation)
+        }
+    }
+    host.command_value = .Some(picked.len().to_i32())
+    let one = picked.len() == 1u64
+    let who = if one { picked[0].name.clone() } else { "${picked.len()}" }
+    let suffix = if one { "single" } else { "multiple" }
+    if n <= 3u64 { return (worded("commands.teleport.success.entity.$suffix", [who, beside]), true) }
+    (worded("commands.teleport.success.location.$suffix", [who, six_places(x), six_places(y), six_places(z)]), true)
+}

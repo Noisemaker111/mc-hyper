@@ -386,46 +386,6 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
     (unknown_command(line), false)
 }
 
-/// `/tp [<targets>] <destination|x y z> [<yaw> <pitch>]`.
-///
-/// @derived net/minecraft/server/commands/TeleportCommand.register
-pub fn tp_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> (str, bool) needs { std.sys.Fs } {
-    let many: u64 = tokens.len()
-    if many < 2u64 || many == 6u64 || many > 7u64 { return (unknown_command(std.text.join(tokens.to_vec(), " ")), false) }
-    let place_at: Option<u64> = if many == 4u64 { .Some(1u64) } else if many >= 5u64 { .Some(2u64) } else { .None }
-    let movers: str = if many == 2u64 || many == 4u64 { "@s" } else { tokens[1] }
-    let picked = match entities_named(slots, movers, asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
-    let going: Vec<u64> = []
-    for p in picked.view_of() { if p.player_slot() is .Some(si) { going.push(si) } }
-    if going.len() != picked.len() { return (cannot("This server can only move players"), false) }
-    let (dim, x, y, z): (u8, f64, f64, f64) = (asker.dim, asker.x, asker.y, asker.z)
-    let beside: str = ""
-    if place_at is .Some(from) {
-        let .Some(place) = place_argument(tokens[from..from + 3u64], asker) else { return (refused("argument.pos.missing.double", []), false) }
-        x = place.0
-        y = place.1
-        z = place.2
-    } else {
-        let to = match entities_named(slots, tokens[many - 1u64], asker, host) { .Ok(f) => f, .Err(why) => return (why, false) }
-        if to.len() > 1u64 { return (refused("argument.entity.toomany", []), false) }
-        dim = to[0].dim
-        x = to[0].x
-        y = to[0].y
-        z = to[0].z
-        beside = to[0].name.clone()
-    }
-    for who in going.view_of() {
-        if many == 7u64 {
-            let (.Some(yaw), .Some(pitch)) = (coordinate(tokens[5], slots[who].conn.yaw.to_f64(), false), coordinate(tokens[6], slots[who].conn.pitch.to_f64(), false)) else { return (refused("argument.rotation.incomplete", []), false) }
-            slots[who].conn.yaw = yaw.to_f32()
-            slots[who].conn.pitch = pitch.to_f32()
-        }
-        if slots[who].conn.dimension == dim { teleport_player_slot(mut slots, who, x, y, z, mut host) } else { transition_player_dimension(mut slots, who, dim, x, y, z, mut host) }
-    }
-    if place_at.is_none() { return (told_each(slots, going.view_of(), "commands.teleport.success.entity", ["%", beside]), true) }
-    (told_each(slots, going.view_of(), "commands.teleport.success.location", ["%", six_places(x), six_places(y), six_places(z)]), true)
-}
-
 /// `/experience add|set <targets> <amount> [levels|points]` and `/experience query <player> levels|points`.
 ///
 /// @derived net/minecraft/server/commands/ExperienceCommand.register
