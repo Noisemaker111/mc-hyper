@@ -52,6 +52,7 @@ final class AskSociety {
                 for (String k : was.keySet()) if (!now.containsKey(k)) out.put("world." + k, "gone");
                 if (more != null) more.say(out);
                 AskCommands.sent(out);
+                if (scoresOnly) out.keySet().removeIf(k -> !k.equals("answer") && !k.equals("heard") && !k.startsWith("world.score."));
                 return out;
             } finally { of[0] = null; Vanilla.server.getPlayerList().getPlayers().clear(); AskCommands.undo(); AskCommands.hero = null; AskHolders.again(); raids().clear(); }
         });
@@ -136,6 +137,9 @@ final class AskSociety {
 
     // ---- scoreboards ----
 
+    /** Set where a whole tick or a death of the player's is lived through for what it scores: what else those do is asked of players themselves. */
+    static boolean scoresOnly;
+
     static ServerScoreboard board() { return Vanilla.server.getScoreboard(); }
     static Objective goal(String name, String by) { return board().addObjective(name, ObjectiveCriteria.byName(by).orElseThrow(), Component.literal("Shown"), ObjectiveCriteria.byName(by).orElseThrow().getDefaultRenderType(), false, null); }
     static void boards() throws Exception {
@@ -155,6 +159,7 @@ final class AskSociety {
         ask("scoreboard/loadPlayerScores", "", 1, one, me, () -> { var l = (ListTag) call(Scoreboard.class, board(), "savePlayerScores", Vanilla.registries); board().resetAllPlayerScores(a); board().resetAllPlayerScores(hero); call(Scoreboard.class, board(), "loadPlayerScores", l, Vanilla.registries); return null; }, null);
         for (var f : new TreeMap<>(Map.of("blank", BlankFormat.INSTANCE, "fixed", new FixedFormat(Component.literal("much")), "styled", new StyledFormat(net.minecraft.network.chat.Style.EMPTY.withColor(ChatFormatting.RED)))).entrySet()) ask("scoreboard-number/" + f.getKey(), "", 1, seen, me, () -> { board().getObjective("points").setNumberFormat(f.getValue()); board().getOrCreatePlayerScore(a, board().getObjective("points")).numberFormatOverride(f.getValue()); return Watch.said(f.getValue().format(12)); }, null);
         // Each thing a score can count by itself, and what makes it count.
+        scoresOnly = true;
         for (String by : ObjectiveCriteria.getCustomCriteriaNames().stream().sorted().toList()) {
             var c = ObjectiveCriteria.byName(by).orElseThrow();
             for (String act : List.of("tick", "hurt", "die", "kill", "level", "team-kill", "killed-by-team")) {
@@ -171,6 +176,7 @@ final class AskSociety {
         }
         // Who sees whose name, and who pushes whom.
         for (var v : Team.Visibility.values()) for (boolean same : new boolean[] { true, false }) for (boolean sees : new boolean[] { true, false }) ask("team-rule/visibility~" + v.name, "same=" + same + " sees-friends=" + sees, 1, () -> { var t = board().addPlayerTeam("reds"); t.setNameTagVisibility(v); t.setDeathMessageVisibility(v); t.setSeeFriendlyInvisibles(sees); board().addPlayerToTeam(hero.getScoreboardName(), t); AskMobs.called = new UUID(8, 1); var o = AskMobs.make(EntityType.PLAYER, 3, 2, 0); AskMobs.called = null; if (same) board().addPlayerToTeam("ear", t); hero.setInvisible(true); }, me, () -> { hero.die(level.damageSources().fall()); return "options:" + board().getPlayerTeam("reds").packOptions(); }, null);
+        scoresOnly = false;
         for (var c : Team.CollisionRule.values()) for (String o : List.of("reds", "blues", "none")) ask("team-rule/collision~" + c.name, "other=" + o, 1, () -> { var t = board().addPlayerTeam("reds"); t.setCollisionRule(c); board().addPlayerTeam("blues"); var x = AskMobs.helper(EntityType.COW, 0.2, 0); me[0] = AskMobs.helper(EntityType.PIG, 0, 0); board().addPlayerToTeam(me[0].getScoreboardName(), t); if (!o.equals("none")) board().addPlayerToTeam(x.getScoreboardName(), board().getPlayerTeam(o)); }, me, () -> level.getEntities(me[0], me[0].getBoundingBox().inflate(1), EntitySelector.pushableBy(me[0])).stream().map(Watch::kind).sorted().collect(Collectors.joining(",", "pushes:", "")), null);
     }
 

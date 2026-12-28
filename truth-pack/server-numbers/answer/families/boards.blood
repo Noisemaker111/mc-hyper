@@ -1,0 +1,232 @@
+/// The questions about scoreboards and teams (`ask/AskSociety.java`), and what stands on the board, as `AskCommands.world` writes it.
+namespace mc_proto
+
+/// A number format as Java writes what it makes of 12.
+priv fn board_format(format: Option<anvil.NbtTag>) -> str {
+    let .Some(.Compound { compound: c }) = format else { return "" }
+    let kind: str = pd_str(c, "type").replace("minecraft:", "")
+    if kind == "blank" { return "empty" }
+    if kind == "fixed" { return "literal{${pd_str(c, "value")}}" }
+    let styles: Vec<str> = []
+    for e in c.entries.view_of() { if e.name != "type" && e.tag is .String { v } { styles.push("${e.name}=$v") } }
+    "literal{12}[style={${std.text.join(styles, ",")}}]"
+}
+
+fn asked_board(board: ScoreBoard, mut out: Map<str, str>) {
+    for o in board.objectives.view_of() {
+        let how: str = board_format(o.format)
+        out.insert("world.objective.${o.name}", "${o.criteria},${component_words(o.title).replace(" ", "_")},${if o.hearts { "hearts" } else { "integer" }},${yes_no(o.auto_update)},${if how.is_empty() { "plain" } else { how }}")
+    }
+    let places = "list sidebar below_name sidebar.team.black sidebar.team.dark_blue sidebar.team.dark_green sidebar.team.dark_aqua sidebar.team.dark_red sidebar.team.dark_purple sidebar.team.gold sidebar.team.gray sidebar.team.dark_gray sidebar.team.blue sidebar.team.green sidebar.team.aqua sidebar.team.red sidebar.team.light_purple sidebar.team.yellow sidebar.team.white".split(" ")
+    for i in 0u64..places.len() { if board.shown.lookup(i.to_i64().to_i32()) is .Some(name) { out.insert("world.shown.${places[i]}", name.clone()) } }
+    for s in board.scores.view_of() {
+        let how: str = board_format(s.format)
+        out.insert("world.score.${s.holder}.${s.objective}", "${s.value},${if s.locked { "locked" } else { "open" }}${if how.is_empty() { "" } else { ",$how" }}")
+    }
+    for t in board.teams.view_of() {
+        let who: Vec<str> = t.members.clone()
+        who.sort()
+        let colors = "black dark_blue dark_green dark_aqua dark_red dark_purple gold gray dark_gray blue green aqua red light_purple yellow white".split(" ")
+        let color: str = if t.color >= 0 && t.color < 16 { colors[t.color.to_u64()].clone() } else { "reset" }
+        let sights = "always never hideForOtherTeams hideForOwnTeam".split(" ")
+        let pushes = "always never pushOtherTeams pushOwnTeam".split(" ")
+        out.insert("world.team.${t.name}", "${component_words(t.title).replace(" ", "_")},$color,${component_words(t.prefix).replace(" ", "_")},${component_words(t.suffix).replace(" ", "_")},${yes_no(t.friendly_fire)},${yes_no(t.sees_friends)},${sights[t.tags.to_u64()]},${sights[t.deaths.to_u64()]},${pushes[t.pushes.to_u64()]},[${std.text.join(who, ",")}]")
+    }
+}
+
+/// Two objectives and who has scores on them, one of them shown where `shown`.
+priv fn board_set(mut board: ScoreBoard, shown: bool) {
+    let told: Vec<ScorePacket> = []
+    for name in ["points", "other"] { board.objectives.push(ScoreObjective { name: name.clone(), criteria: "dummy", title: "\"Shown\"" }) }
+    board.put("hero", "points", 5, mut told)
+    board.put("somebody", "points", 7, mut told)
+    board.put("somebody", "other", 9, mut told)
+    if shown { board.show(1, "points", mut told) }
+}
+
+/// The creature `AskMobs.helper` makes, by the name the board has for it.
+priv fn board_mob(mut host: WorldHost, name: str, code: i32) -> i32 {
+    let eid: i32 = asked_helper(mut host, name, 2.0, 0.0)
+    let tag = anvil.NbtCompound.with_capacity(1u64)
+    tag.push("UUID", anvil.NbtTag.IntArray { items: [0, 7, 0, code] })
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot { name: "", value: move tag }))
+    eid
+}
+
+/// One thing the scoreboard does, and what the call itself gives back; none for what the server has no part for.
+priv fn board_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, thing: str, words: Vec<str>, mut out: Vec<ScorePacket>) -> Option<str> {
+    let what: str = thing[(thing.find("/") catch { NotFound => 0u64 }) + 1u64..thing.len()].clone()
+    let who: str = asked_word(words, "who")
+    if thing.starts_with("scoreboard-place/") {
+        for i in 0i32..19i32 {
+            host.scores.show(i, "points", mut out)
+            let shown: Map<str, str> = Map.new()
+            asked_board(host.scores, mut shown)
+            if shown.contains("world.shown.$what") { return .Some("$i") }
+            host.scores.show(i, "", mut out)
+            out.clear()
+        }
+        return .None
+    }
+    if thing.starts_with("scoreboard-number/") {
+        let line: str = if what == "fixed" { "scoreboard objectives modify points numberformat fixed \"much\"" } else if what == "styled" { "scoreboard objectives modify points numberformat styled {\"color\":\"red\"}" } else { "scoreboard objectives modify points numberformat blank" }
+        let _ = scoreboard_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+        let same: str = line.replace("objectives modify points numberformat", "players display numberformat somebody points")
+        let _ = scoreboard_command(.None, same, same.split(" ").view_of(), mut slots, mut host)
+        return .Some(if what == "fixed" { "much" } else if what == "styled" { "12" } else { "" })
+    }
+    match what {
+        "addObjective" => {
+            let line: str = "scoreboard objectives add points dummy \"Shown\""
+            let said: str = scoreboard_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+            return if said == "An objective already exists by that name" { .Some("refused") } else { .Some("nothing") }
+        },
+        "removeObjective" => host.scores.remove_objective("points", mut out),
+        "resetSinglePlayerScore" => host.scores.forget_score("somebody", "points", mut out),
+        "resetAllPlayerScores" => host.scores.forget_scores("somebody", mut out),
+        "entityRemoved" => {
+            let .Some(mi) = host.mobs.find_index_by_id(1001) else { return .None }
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.alive[mi] = mc_tick.MOB_GONE
+            host.scores.forget_entity(mob_uuid(host, 1001), mut out)
+        },
+        "setDisplayObjective" => host.scores.show(1, if asked_word(words, "none") == "1" { "" } else if asked_word(words, "other") == "1" { "other" } else { "points" }, mut out),
+        "addPlayerTeam" => { let _ = host.scores.add_team("reds", mut out) },
+        "removePlayerTeam" => { if host.scores.team_at("reds") is .Some(at) { host.scores.remove_team(at, mut out) } },
+        "addPlayerToTeam" => {
+            let .Some(at) = host.scores.team_at(asked_word(words, "to")) else { return .None }
+            host.scores.join_team(who, at, mut out)
+            return .Some("true")
+        },
+        "removePlayerFromTeam" => { return .Some(yes_no(host.scores.leave_team(who, mut out))) },
+        "forAllObjectives" => host.scores.follow("somebody", "dummy", true, 2, mut out),
+        "savePlayerScores" => {
+            let rows: Vec<str> = []
+            for s in host.scores.scores.view_of() { rows.push("{Locked=${if s.locked { 1 } else { 0 }},Name=${s.holder},Objective=${s.objective},Score=${s.value}}") }
+            rows.sort()
+            return .Some(std.text.join(rows, "+"))
+        },
+        "loadPlayerScores" => {
+            let kept: Vec<HeldScore> = host.scores.scores.clone()
+            host.scores.forget_scores("somebody", mut out)
+            host.scores.forget_scores("hero", mut out)
+            host.scores.scores = move kept
+        },
+        _ => { return .None },
+    }
+    .Some("nothing")
+}
+
+/// What one act of the player's scores under a criterion.
+priv fn board_counts(mut host: WorldHost, mut slots: Vec<SessionSlot>, criterion: str, act: str) -> bool {
+    let team: str = if criterion.contains(".") { criterion.split(".")[1u64].clone() } else { "red" }
+    let told: Vec<ScorePacket> = []
+    if !is_criterion(criterion, host.books) { return false }
+    host.scores.objectives.push(ScoreObjective { name: "points", criteria: criterion.clone(), title: "\"Shown\"" })
+    host.scores.put("hero", "points", 1, mut told)
+    let eid: i32 = board_mob(mut host, "zombie", 0)
+    let at: u64 = host.scores.add_team("them", mut told)
+    let line: str = "team modify them color $team"
+    let _ = team_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+    if act.contains("team") { host.scores.join_team(mob_uuid(host, eid), at, mut told) }
+    match act {
+        "tick" => {},
+        "hurt" => {
+            slots[0u64].conn.health = 7.0f32
+            slots[0u64].conn.food = 9
+            slots[0u64].conn.air = 58
+            slots[0u64].conn.armor[2u64] = asked_item("diamond_chestplate")
+        },
+        "die" | "killed-by-team" => count_death(mut slots, 0u64, 0),
+        "level" => award_player_xp(mut slots[0u64].conn, 100),
+        "kill" | "team-kill" => {
+            let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+            let mine: i32 = slots[0u64].conn.entity_id
+            let hit = MobHit { target_eid: eid, dmg: 500.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_PLAYER_ATTACK, cause_eid: mine, direct_eid: mine }
+            let _ = strike_mob(mut slots, mut host, mi, hit, .Some(0u64), false)
+        },
+        _ => { return false },
+    }
+    step_statistics(mut slots, mut host)
+    true
+}
+
+fn Asking.route_boards(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("scoreboard") && !thing.starts_with("team-rule/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    asked_clear(mut host, mut slots)
+    asked_hero(mut slots)
+    host.mobs.next_entity_id = 1001
+    host.scores = ScoreBoard {}
+    let ready: Vec<ScorePacket> = []
+    if thing.starts_with("team-rule/") {
+        if !thing.starts_with("team-rule/collision~") {
+            out.push_byte(63u8)
+            return true
+        }
+        let _ = host.scores.add_team("reds", mut ready)
+        let _ = host.scores.add_team("blues", mut ready)
+        let line: str = "team modify reds collisionRule ${thing[20u64..thing.len()]}"
+        let _ = team_command(.None, line, line.split(" ").view_of(), mut slots, mut host)
+        host.scores.join_team("pig", 0u64, mut ready)
+        if host.scores.team_at(asked_word(words, "other")) is .Some(at) { host.scores.join_team("cow", at, mut ready) }
+        let pushed: Vec<str> = []
+        if host.scores.shoves("pig", "cow") { pushed.push("cow") }
+        if host.scores.shoves("pig", "hero") { pushed.push("player") }
+        out.push_str("answer=pushes:${std.text.join(pushed, ",")}")
+        host.scores = ScoreBoard {}
+        return true
+    }
+    let known = true
+    let answer: Option<str> = .None
+    let before: Map<str, str> = Map.new()
+    if thing.starts_with("scoreboard-criterion/") {
+        let act: str = asked_word(words, "act")
+        // What it was before is what `board_counts` puts there.
+        before.insert("world.score.hero.points", "1,locked")
+        known = board_counts(mut host, mut slots, thing[21u64..thing.len()].clone(), act)
+        let after: Map<str, str> = Map.new()
+        asked_board(host.scores, mut after)
+        let seen: Map<str, str> = Map.new()
+        for key in after.keys_view() { if key.starts_with("world.score.") && before.lookup(key) != after.lookup(key) { seen.insert(key.clone(), after.lookup(key) ?? "") } }
+        if known { asked_say(seen, mut out) } else { out.push_byte(63u8) }
+        host.scores = ScoreBoard {}
+        asked_clear(mut host, mut slots)
+        asked_quiet(mut host)
+        return true
+    }
+    let method: str = if thing.starts_with("scoreboard/") { thing[11u64..thing.len()].clone() } else { "" }
+    if method.contains("Team") {
+        if method != "addPlayerTeam" {
+            let _ = host.scores.add_team("reds", mut ready)
+            let _ = host.scores.add_team("blues", mut ready)
+            host.scores.join_team("somebody", 0u64, mut ready)
+        }
+    } else if method != "addObjective" { board_set(mut host.scores, asked_word(words, "shown") == "true" || method == "savePlayerScores" || thing.starts_with("scoreboard-number/") || asked_word(words, "other") == "1" || asked_word(words, "none") == "1") }
+    if asked_word(words, "twice") == "1" { host.scores.objectives.push(ScoreObjective { name: "points", criteria: "dummy", title: "\"Shown\"" }) }
+    if method == "entityRemoved" {
+        let eid: i32 = board_mob(mut host, "cow", 72531323)
+        host.scores.put(mob_uuid(host, eid), "points", 3, mut ready)
+    }
+    asked_board(host.scores, mut before)
+    let told: Vec<ScorePacket> = []
+    slots[0u64].conn.tx.clear()
+    answer = board_act(mut host, mut slots, thing, words, mut told)
+    for p in told.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+    let after: Map<str, str> = Map.new()
+    asked_board(host.scores, mut after)
+    let seen: Map<str, str> = Map.new()
+    for key in after.keys_view() { if before.lookup(key) != after.lookup(key) { seen.insert(key.clone(), after.lookup(key) ?? "") } }
+    for key in before.keys_view() { if !after.contains(key) { seen.insert(key.clone(), "gone") } }
+    let sent: Vec<u8> = slots[0u64].conn.tx.view_of().to_vec()
+    let _ = asked_messages(sent.view_of(), mut seen)
+    if answer is .Some(said) {
+        if said != "nothing" { seen.insert("answer", said.clone()) }
+        asked_say(seen, mut out)
+    } else { out.push_byte(63u8) }
+    host.scores = ScoreBoard {}
+    asked_clear(mut host, mut slots)
+    true
+}

@@ -1,0 +1,392 @@
+/// Teams: who is on which, what a team lets its own do to each other, whose names and deaths are seen, and `/team`.
+///
+/// @derived net/minecraft/world/scores/PlayerTeam
+namespace mc_proto
+
+/// @derived net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket
+priv const S2C_SET_PLAYER_TEAM: i32 = 0x60
+
+/// The colours text has, by their numbers.
+///
+/// @derived net/minecraft/ChatFormatting
+priv const TEXT_COLORS: str = "black dark_blue dark_green dark_aqua dark_red dark_purple gold gray dark_gray blue green aqua red light_purple yellow white"
+
+/// The number of no colour at all.
+///
+/// @derived net/minecraft/ChatFormatting.RESET
+priv const COLORLESS: i32 = 21
+
+/// Who sees a name or hears of a death, and who pushes whom, by their numbers.
+///
+/// @derived net/minecraft/world/scores/Team$Visibility
+priv const TEAM_SIGHTS: str = "always never hideForOtherTeams hideForOwnTeam"
+/// @derived net/minecraft/world/scores/Team$Visibility.displayName
+priv const TEAM_SIGHTS_SAID: str = "Always|Never|Hide for other teams|Hide for own team"
+/// @derived net/minecraft/world/scores/Team$CollisionRule
+priv const TEAM_PUSHES: str = "always never pushOtherTeams pushOwnTeam"
+/// @derived net/minecraft/world/scores/Team$CollisionRule.displayName
+priv const TEAM_PUSHES_SAID: str = "Always|Never|Push other teams|Push own team"
+
+pub const SEEN_ALWAYS: i32 = 0
+pub const SEEN_NEVER: i32 = 1
+pub const HIDDEN_FROM_OTHERS: i32 = 2
+pub const HIDDEN_FROM_OWN: i32 = 3
+priv const PUSHES_NOBODY: i32 = 1
+priv const PUSHES_OTHERS: i32 = 2
+priv const PUSHES_OWN: i32 = 3
+
+/// @derived net/minecraft/world/scores/PlayerTeam
+pub struct Team {
+    pub name: str
+    /// JSON text, as are what stands before and after its members' names.
+    pub title: str
+    pub prefix: str = "\"\""
+    pub suffix: str = "\"\""
+    pub color: i32 = COLORLESS
+    pub friendly_fire: bool = true
+    pub sees_friends: bool = true
+    pub tags: i32 = SEEN_ALWAYS
+    pub deaths: i32 = SEEN_ALWAYS
+    pub pushes: i32 = 0
+    pub members: Vec<str> = []
+}
+
+/// @derived net/minecraft/world/scores/PlayerTeam.packOptions
+pub fn Team.options(t: Team) -> i32 { (if t.friendly_fire { 1 } else { 0 }) | (if t.sees_friends { 2 } else { 0 }) }
+
+/// `how`: 0 a new team, 1 one gone, 2 one changed, 3 and 4 who joined and who left.
+///
+/// @derived net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.write
+priv fn team_packet(t: Team, how: u8, who: [str]) -> ScorePacket {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    write_string(mut out, t.name)
+    out.push_byte(how)
+    if how == 0u8 || how == 2u8 {
+        out.push_bytes((component_wire(t.title) ?? nbt_plain_text(t.title)).view_of())
+        out.push_byte(t.options().to_i64().to_u64().to_u8())
+        write_string(mut out, TEAM_SIGHTS.split(" ")[t.tags.to_u64()])
+        write_string(mut out, TEAM_PUSHES.split(" ")[t.pushes.to_u64()])
+        write_varint(mut out, t.color)
+        out.push_bytes((component_wire(t.prefix) ?? nbt_plain_text(t.prefix)).view_of())
+        out.push_bytes((component_wire(t.suffix) ?? nbt_plain_text(t.suffix)).view_of())
+    }
+    if how == 0u8 || how > 2u8 {
+        write_varint(mut out, who.len().to_i32())
+        for name in who { write_string(mut out, name) }
+    }
+    ScorePacket { id: S2C_SET_PLAYER_TEAM, body: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Every team, for somebody who joins.
+///
+/// @derived net/minecraft/server/players/PlayerList.updateEntireScoreboard
+pub fn ScoreBoard.team_packets(board: ScoreBoard, mut out: Vec<ScorePacket>) { for t in board.teams.view_of() { out.push(team_packet(t, 0u8, t.members.view_of())) } }
+
+/// @derived net/minecraft/world/scores/Scoreboard.getPlayerTeam
+pub fn ScoreBoard.team_at(board: ScoreBoard, name: str) -> Option<u64> {
+    for i in 0u64..board.teams.len() { if board.teams[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The team somebody is on: a player by name, any other by their UUID.
+///
+/// @derived net/minecraft/world/scores/Scoreboard.getPlayersTeam
+pub fn ScoreBoard.team_of(board: ScoreBoard, who: str) -> Option<u64> {
+    for i in 0u64..board.teams.len() { if board.teams[i].members.contains(who) { return .Some(i) } }
+    .None
+}
+
+/// @derived net/minecraft/world/scores/Scoreboard.addPlayerTeam
+pub fn ScoreBoard.add_team(mut board: ScoreBoard, name: str, mut out: Vec<ScorePacket>) -> u64 {
+    if board.team_at(name) is .Some(at) { return at }
+    board.teams.push(Team { name: name.clone(), title: json_string(name) })
+    let at: u64 = board.teams.len() - 1u64
+    out.push(team_packet(board.teams[at], 0u8, []))
+    at
+}
+
+/// @derived net/minecraft/server/ServerScoreboard.onTeamRemoved
+pub fn ScoreBoard.remove_team(mut board: ScoreBoard, at: u64, mut out: Vec<ScorePacket>) {
+    out.push(team_packet(board.teams[at], 1u8, []))
+    let _ = try board.teams.remove(at)
+}
+
+/// Whoever joins a team leaves the one they were on.
+///
+/// @derived net/minecraft/server/ServerScoreboard.addPlayerToTeam
+pub fn ScoreBoard.join_team(mut board: ScoreBoard, who: str, at: u64, mut out: Vec<ScorePacket>) {
+    let _ = board.leave_team(who, mut out)
+    board.teams[at].members.push(who.clone())
+    out.push(team_packet(board.teams[at], 3u8, [who.clone()]))
+}
+
+/// @derived net/minecraft/server/ServerScoreboard.removePlayerFromTeam
+pub fn ScoreBoard.leave_team(mut board: ScoreBoard, who: str, mut out: Vec<ScorePacket>) -> bool {
+    let .Some(at) = board.team_of(who) else { return false }
+    let left: Vec<str> = []
+    for name in board.teams[at].members.view_of() { if name != who { left.push(name.clone()) } }
+    board.teams[at].members = move left
+    out.push(team_packet(board.teams[at], 4u8, [who.clone()]))
+    true
+}
+
+/// @derived net/minecraft/world/entity/EntitySelector.pushableBy
+pub fn may_push(a: Option<view Team>, b: Option<view Team>) -> bool {
+    let (one, other): (i32, i32) = (if a is .Some(t) { t.pushes } else { 0 }, if b is .Some(t) { t.pushes } else { 0 })
+    if one == PUSHES_NOBODY || other == PUSHES_NOBODY { return false }
+    let same: bool = if a is .Some(x) && b is .Some(y) { x.name == y.name } else { false }
+    if (one == PUSHES_OWN || other == PUSHES_OWN) && same { return false }
+    one != PUSHES_OTHERS && other != PUSHES_OTHERS || same
+}
+
+/// @derived net/minecraft/ChatFormatting.getByName
+fn is_text_color(name: str) -> bool { choice(TEXT_COLORS, name).is_some() }
+
+/// Whether two on these teams push each other, each by what the board calls them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.pushEntities
+pub fn ScoreBoard.shoves(board: ScoreBoard, one: str, other: str) -> bool {
+    may_push(if board.team_of(one) is .Some(i) { board.teams.get_view(i) } else { .None }, if board.team_of(other) is .Some(i) { board.teams.get_view(i) } else { .None })
+}
+
+/// The statistic a kill counts for by the team of who was killed, or of who killed; none for a team without a colour.
+///
+/// @derived net/minecraft/world/scores/criteria/ObjectiveCriteria.TEAM_KILL
+pub fn Team.counts_as(t: Team, how: str) -> Option<str> {
+    if t.color < 0 || t.color > 15 { return .None }
+    .Some("$how.${TEXT_COLORS.split(" ")[t.color.to_u64()]}")
+}
+
+/// What a player is called where a team shows: their name alone, or JSON text with what the team puts round it.
+///
+/// @derived net/minecraft/world/scores/PlayerTeam.formatNameForTeam
+pub fn shown_name(conn: ConnState) -> str {
+    let .Some(t) = conn.side else { return conn.username.clone() }
+    let color: str = if t.color >= 0 && t.color <= 15 { ",\"color\":\"${TEXT_COLORS.split(" ")[t.color.to_u64()]}\"" } else { "" }
+    "{\"text\":\"\",\"extra\":[${t.prefix},${json_string(conn.username)},${t.suffix}]$color}"
+}
+
+/// A name as `shown_name` gives it, as packets carry it.
+///
+/// @derived net/minecraft/network/chat/ComponentSerialization.TRUSTED_STREAM_CODEC
+pub fn name_wire(name: str) -> Vec<u8> {
+    if name.starts_with("{") && component_wire(name) is .Some(wire) { return wire.clone() }
+    nbt_plain_text(name)
+}
+
+/// Each player's own team, kept with them: who is hurt, who dies and who speaks is known without the board.
+///
+/// @derived net/minecraft/world/entity/Entity.getTeam
+pub fn ScoreBoard.tell_sides(board: ScoreBoard, mut slots: Vec<SessionSlot>) {
+    for i in 0u64..slots.len() { if slots[i].active { board.take_side(mut slots[i].conn) } }
+}
+
+/// @derived net/minecraft/world/entity/Entity.getTeam
+pub fn ScoreBoard.take_side(board: ScoreBoard, mut conn: ConnState) {
+    conn.side = if board.team_of(conn.username) is .Some(at) {
+        let own = board.teams[at].clone()
+        own.members.clear()
+        .Some(move own)
+    } else { .None }
+}
+
+/// Whether a blow from `other` lands on `one`: friends hurt each other only where their team lets them.
+///
+/// @derived net/minecraft/world/entity/player/Player.canHarmPlayer
+pub fn may_harm(one: ConnState, other: ConnState) -> bool {
+    let .Some(t) = other.side else { return true }
+    t.friendly_fire || !same_side(one, other)
+}
+
+/// @derived net/minecraft/world/scores/Team.isAlliedTo
+pub fn same_side(one: ConnState, other: ConnState) -> bool {
+    if one.side is .Some(a) && other.side is .Some(b) { a.name == b.name } else { false }
+}
+
+// ---- the command --------------------------------------------------------------------
+
+/// @derived net/minecraft/world/scores/PlayerTeam.getFormattedDisplayName
+priv fn team_said(t: Team) -> str { "[${component_words(t.title)}]" }
+
+/// @derived java/util/List.indexOf
+priv fn choice(words: str, word: str) -> Option<i32> {
+    let list = words.split(" ")
+    for i in 0u64..list.len() { if list[i] == word { return .Some(i.to_i64().to_i32()) } }
+    .None
+}
+
+/// @derived net/minecraft/server/commands/TeamCommand.register
+pub fn team_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
+    let packets: Vec<ScorePacket> = []
+    let reply: str = run_team_command(actor, line, tokens, slots, mut host, mut packets)
+    for p in packets.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+    if !packets.is_empty() { host.scores.tell_sides(mut slots) }
+    reply
+}
+
+priv fn run_team_command(actor: Option<u64>, line: str, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost, mut out: Vec<ScorePacket>) -> str {
+    let usage: str = "Usage: /team <list [<team>]|add <team> [<name>]|remove <team>|empty <team>|join <team> [<members>]|leave <members>|modify <team> <what> <value>>"
+    let n: u64 = tokens.len()
+    if n < 2u64 { return usage }
+    let verb: str = tokens[1]
+    if verb == "list" && n == 2u64 {
+        if host.scores.teams.is_empty() { return "There are no teams" }
+        let names: Vec<str> = []
+        for t in host.scores.teams.view_of() { names.push(team_said(t)) }
+        return "There are ${names.len()} team(s): ${std.text.join(names, ", ")}"
+    }
+    if n < 3u64 { return usage }
+    if verb == "add" {
+        if host.scores.team_at(tokens[2]).is_some() { return "A team already exists by that name" }
+        let title: str = after_words(line, 3u64)
+        if !title.is_empty() && component_tag(title).is_none() { return "Invalid chat component: $title" }
+        let at: u64 = host.scores.add_team(tokens[2], mut out)
+        host.scores.teams[at].title = if title.is_empty() { json_string(tokens[2]) } else { title }
+        out.push(team_packet(host.scores.teams[at], 2u8, []))
+        return "Created team ${team_said(host.scores.teams[at])}"
+    }
+    if verb == "leave" {
+        let who = match holders_named(after_words(line, 2u64), actor, slots, host) { .Ok(found) => found.clone(), .Err(why) => return why.clone() }
+        for name in who.view_of() { let _ = host.scores.leave_team(name, mut out) }
+        return if who.len() == 1u64 { "Removed ${who[0u64]} from any team" } else { "Removed ${who.len()} members from any team" }
+    }
+    let .Some(at) = host.scores.team_at(tokens[2]) else { return "Unknown team '${tokens[2]}'" }
+    let said: str = team_said(host.scores.teams[at])
+    match verb {
+        "list" => {
+            let who: Vec<str> = host.scores.teams[at].members.clone()
+            who.sort()
+            if who.is_empty() { "There are no members on team $said" } else { "Team $said has ${who.len()} member(s): ${std.text.join(who, ", ")}" }
+        },
+        "remove" => {
+            host.scores.remove_team(at, mut out)
+            "Removed team $said"
+        },
+        "empty" => {
+            let who: Vec<str> = host.scores.teams[at].members.clone()
+            if who.is_empty() { return "Nothing changed. That team is already empty" }
+            for name in who.view_of() { let _ = host.scores.leave_team(name, mut out) }
+            "Removed ${who.len()} member(s) from team $said"
+        },
+        "join" => {
+            let who: Vec<str> = if n == 3u64 {
+                let .Some(me) = actor else { return "An entity is required to run this command here" }
+                [slots[me].conn.username.clone()]
+            } else {
+                match holders_named(after_words(line, 3u64), actor, slots, host) { .Ok(found) => found.clone(), .Err(why) => return why.clone() }
+            }
+            for name in who.view_of() { host.scores.join_team(name, at, mut out) }
+            if who.len() == 1u64 { "Added ${who[0u64]} to team $said" } else { "Added ${who.len()} members to team $said" }
+        },
+        "modify" => {
+            if n < 5u64 { return usage }
+            let reply: str = change_team(mut host.scores.teams[at], tokens[3], tokens[4], after_words(line, 4u64))
+            // What was refused changed nothing.
+            if !reply.starts_with("Nothing changed") && !reply.starts_with("Unknown") && !reply.starts_with("Invalid") && !reply.starts_with("Usage") { out.push(team_packet(host.scores.teams[at], 2u8, [])) }
+            reply
+        },
+        _ => usage,
+    }
+}
+
+/// `/team modify`: one thing about a team, `rest` being all that stands after its name.
+///
+/// @derived net/minecraft/server/commands/TeamCommand.setDisplayName
+priv fn change_team(mut t: Team, what: str, value: str, rest: str) -> str {
+    let said: str = team_said(t)
+    if what == "displayName" || what == "prefix" || what == "suffix" {
+        if component_tag(rest).is_none() { return "Invalid chat component: $rest" }
+        if what == "prefix" {
+            t.prefix = rest.clone()
+            return "Team prefix set to ${component_words(rest)}"
+        }
+        if what == "suffix" {
+            t.suffix = rest.clone()
+            return "Team suffix set to ${component_words(rest)}"
+        }
+        if component_tag(t.title) == component_tag(rest) { return "Nothing changed. That team already has that name" }
+        t.title = rest.clone()
+        return "Updated the name of team ${team_said(t)}"
+    }
+    if what == "color" {
+        let color: i32 = if value == "reset" { COLORLESS } else if choice(TEXT_COLORS, value) is .Some(c) { c } else { return "Unknown color '$value'" }
+        if t.color == color { return "Nothing changed. That team already has that color" }
+        t.color = color
+        return "Updated the color for team $said to $value"
+    }
+    if what == "friendlyFire" || what == "seeFriendlyInvisibles" {
+        if value != "true" && value != "false" { return "Invalid boolean, expected 'true' or 'false' but found '$value'" }
+        let on: bool = value == "true"
+        if what == "friendlyFire" {
+            if t.friendly_fire == on { return if on { "Nothing changed. Friendly fire is already enabled for that team" } else { "Nothing changed. Friendly fire is already disabled for that team" } }
+            t.friendly_fire = on
+            return if on { "Enabled friendly fire for team $said" } else { "Disabled friendly fire for team $said" }
+        }
+        if t.sees_friends == on { return if on { "Nothing changed. That team can already see invisible teammates" } else { "Nothing changed. That team already can't see invisible teammates" } }
+        t.sees_friends = on
+        return if on { "Team $said can now see invisible teammates" } else { "Team $said can no longer see invisible teammates" }
+    }
+    let usage: str = "Usage: /team modify <team> <displayName|color|friendlyFire|seeFriendlyInvisibles|nametagVisibility|deathMessageVisibility|collisionRule|prefix|suffix> <value>"
+    if what == "collisionRule" {
+        let .Some(rule) = choice(TEAM_PUSHES, value) else { return usage }
+        if t.pushes == rule { return "Nothing changed. Collision rule is already that value" }
+        t.pushes = rule
+        return "Collision rule for team $said is now \"${TEAM_PUSHES_SAID.split("|")[rule.to_u64()]}\""
+    }
+    let .Some(sight) = choice(TEAM_SIGHTS, value) else { return usage }
+    let words: str = TEAM_SIGHTS_SAID.split("|")[sight.to_u64()].clone()
+    if what == "nametagVisibility" {
+        if t.tags == sight { return "Nothing changed. Nametag visibility is already that value" }
+        t.tags = sight
+        return "Nametag visibility for team $said is now \"$words\""
+    }
+    if what != "deathMessageVisibility" { return usage }
+    if t.deaths == sight { return "Nothing changed. Death message visibility is already that value" }
+    t.deaths = sight
+    "Death message visibility for team $said is now \"$words\""
+}
+
+// ---- data/scoreboard.dat ----------------------------------------------------------
+
+/// JSON text kept in a tag, blank where there is none.
+///
+/// @derived net/minecraft/network/chat/CommonComponents.EMPTY
+priv fn text_or_none(c: anvil.NbtCompound, key: str) -> str {
+    let said: str = nbt_text(c, key)
+    if said.is_empty() { "\"\"" } else { said }
+}
+
+/// @derived net/minecraft/world/scores/ScoreboardSaveData.loadTeams
+pub fn team_from(one: anvil.NbtCompound) -> Team {
+    let members: Vec<str> = []
+    for m in map_list(one, "Players").view_of() { if m is .String { v } { members.push(v.clone()) } }
+    Team {
+        name: nbt_text(one, "Name"), title: text_or_none(one, "DisplayName"), prefix: text_or_none(one, "MemberNamePrefix"), suffix: text_or_none(one, "MemberNameSuffix"),
+        color: choice(TEXT_COLORS, nbt_text(one, "TeamColor")) ?? COLORLESS,
+        friendly_fire: !one.contains("AllowFriendlyFire") || map_int(one, "AllowFriendlyFire") != 0,
+        sees_friends: !one.contains("SeeFriendlyInvisibles") || map_int(one, "SeeFriendlyInvisibles") != 0,
+        tags: choice(TEAM_SIGHTS, nbt_text(one, "NameTagVisibility")) ?? SEEN_ALWAYS,
+        deaths: choice(TEAM_SIGHTS, nbt_text(one, "DeathMessageVisibility")) ?? SEEN_ALWAYS,
+        pushes: choice(TEAM_PUSHES, nbt_text(one, "CollisionRule")) ?? 0,
+        members: move members,
+    }
+}
+
+/// @derived net/minecraft/world/scores/ScoreboardSaveData.saveTeams
+pub fn Team.saved(t: Team) -> anvil.NbtTag {
+    let one = anvil.NbtCompound.with_capacity(12u64)
+    one.push("Name", anvil.NbtTag.String { v: t.name.clone() })
+    one.push("DisplayName", anvil.NbtTag.String { v: t.title.clone() })
+    if t.color >= 0 && t.color <= 15 { one.push("TeamColor", anvil.NbtTag.String { v: TEXT_COLORS.split(" ")[t.color.to_u64()].clone() }) }
+    one.push("AllowFriendlyFire", anvil.NbtTag.Byte { v: if t.friendly_fire { 1i8 } else { 0i8 } })
+    one.push("SeeFriendlyInvisibles", anvil.NbtTag.Byte { v: if t.sees_friends { 1i8 } else { 0i8 } })
+    one.push("MemberNamePrefix", anvil.NbtTag.String { v: t.prefix.clone() })
+    one.push("MemberNameSuffix", anvil.NbtTag.String { v: t.suffix.clone() })
+    one.push("NameTagVisibility", anvil.NbtTag.String { v: TEAM_SIGHTS.split(" ")[t.tags.to_u64()].clone() })
+    one.push("DeathMessageVisibility", anvil.NbtTag.String { v: TEAM_SIGHTS.split(" ")[t.deaths.to_u64()].clone() })
+    one.push("CollisionRule", anvil.NbtTag.String { v: TEAM_PUSHES.split(" ")[t.pushes.to_u64()].clone() })
+    let who: Vec<anvil.NbtTag> = []
+    for m in t.members.view_of() { who.push(anvil.NbtTag.String { v: m.clone() }) }
+    one.push("Players", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move who) })
+    anvil.NbtTag.Compound { compound: move one }
+}

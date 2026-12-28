@@ -101,7 +101,7 @@ pub fn nbt_translated(key: str) -> Vec<u8> {
 }
 
 /// The fields of `{translate: key, with: [...]}` inside an open compound. An argument starting with
-/// `#` is itself a translation key; any other is plain text.
+/// `#` is itself a translation key, one starting with `{` is JSON text; any other is plain text.
 ///
 /// @derived net/minecraft/network/chat/Component.translatable
 pub fn nbt_worded(mut out: std.bytes.Bytes, key: str, args: [str]) {
@@ -111,6 +111,10 @@ pub fn nbt_worded(mut out: std.bytes.Bytes, key: str, args: [str]) {
     out.push_byte(10u8)
     write_i32_be(mut out, args.len().to_i32())
     for arg in args {
+        if arg.starts_with("{") && component_wire(arg) is .Some(wire) && wire[0u64] == 10u8 {
+            out.push_bytes(wire.view_of()[1u64..wire.len()])
+            continue
+        }
         if arg.starts_with("#") { nbt_str(mut out, "translate", arg[1u64..arg.len()].clone()) } else { nbt_str(mut out, "text", arg) }
         nbt_end_compound(mut out)
     }

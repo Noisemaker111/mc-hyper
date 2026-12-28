@@ -102,15 +102,13 @@ pub fn apply_damage_to_player(
     let guarded: bool = slots[target_idx].conn.spawn_guard > 0 && (source_type_id != DAMAGE_TYPE_FALL || slots[target_idx].conn.pvp_off)
         && source_type_id != DAMAGE_TYPE_OUT_OF_WORLD && source_type_id != DAMAGE_TYPE_GENERIC_KILL
     if guarded { return false }
+    // With PvP off nothing another player does lands, and friends hurt each other only where their team lets them.
+    if attacker_eid != 0 && (slots[target_idx].conn.pvp_off || slots[target_idx].conn.side.is_some()) && slot_of(slots, attacker_eid) is .Some(by) {
+        if by != target_idx && slots[target_idx].conn.pvp_off || !may_harm(slots[target_idx].conn, slots[by].conn) { return false }
+    }
     // Within ten ticks of a blow only what a harder one adds is taken.
     let glancing: bool = slots[target_idx].conn.hurt_cooldown > 0u8
     if glancing && damage <= slots[target_idx].conn.last_hurt { return false }
-    // With PvP off, nothing another player does lands.
-    if slots[target_idx].conn.pvp_off {
-        for si in 0u64..slots.len() {
-            if si != target_idx && slots[si].active && slots[si].conn.entity_id == attacker_eid { return false }
-        }
-    }
 
     let amount: f32 = if glancing { damage - slots[target_idx].conn.last_hurt } else { damage }
     slots[target_idx].conn.last_hurt = damage
@@ -236,6 +234,8 @@ fn count_death(mut slots: Vec<SessionSlot>, si: u64, killer: i32) {
             count(mut slots[at].conn, "player_kills", 1)
             score_one(mut slots[at].conn, "totalKillCount")
             score_one(mut slots[at].conn, "playerKillCount")
+            if slots[si].conn.side is .Some(t) && t.counts_as("teamkill") is .Some(how) { score_one(mut slots[at].conn, how) }
+            if slots[at].conn.side is .Some(t) && t.counts_as("killedByTeam") is .Some(how) { score_one(mut slots[si].conn, how) }
         }
     }
     slots[si].conn.hurt_by = 0
@@ -310,6 +310,11 @@ pub fn remove_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, eid: i32) {
 /// @derived net/minecraft/world/entity/Entity.discard
 pub fn remove_mob_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    if (!host.scores.scores.is_empty() || !host.scores.teams.is_empty()) && host.mobs.mobs.view_of().alive[mi] != mc_tick.MOB_LIVING {
+        let told: Vec<ScorePacket> = []
+        host.scores.forget_entity(mob_uuid(host, eid), mut told)
+        for p in told.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
+    }
     host.mobs.discard(mi)
     let _ = host.mech.looks.remove(eid)
     let _ = host.mech.turning.remove(eid)
@@ -439,6 +444,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
             let victim = see_mob(mut host, mi)
             count(mut slots[who].conn, "mob_kills", 1)
             count_of(mut slots[who].conn, "killed", "minecraft:$name", 1)
+            if !host.scores.teams.is_empty() && host.scores.team_of(mob_uuid(host, target_eid)) is .Some(at) && host.scores.teams[at].counts_as("teamkill") is .Some(how) { score_one(mut slots[who].conn, how) }
             score_one(mut slots[who].conn, "totalKillCount")
             did(mut slots[who].conn, Feat { trigger: "player_killed_entity", who: [("entity", [move victim])], blow: move blow })
         }
