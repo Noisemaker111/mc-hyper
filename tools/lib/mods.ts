@@ -5,15 +5,17 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-type Jar = { has: string[]; needs: string[] };
+type Jar = { has: string[]; needs: string[]; speaks: string[] };
 
 const entry = (jar: string, name: string) => spawnSync("unzip", ["-p", jar, name], { maxBuffer: 1 << 28 }).stdout;
 
 function read(jar: string, scratch: string, into: Jar) {
   const toml = entry(jar, "META-INF/neoforge.mods.toml").toString();
   if (toml) {
-    const said = Bun.TOML.parse(toml) as { mods?: { modId: string }[]; dependencies?: Record<string, { modId: string; type?: string; side?: string }[]> };
+    const said = Bun.TOML.parse(toml) as { modLoader?: string; mods?: { modId: string }[]; dependencies?: Record<string, { modId: string; type?: string; side?: string }[]> };
     into.has.push(...(said.mods ?? []).map((m) => m.modId));
+    // A language of its own is a library jar with no mod list, known by its name.
+    if (said.modLoader && said.modLoader !== "javafml" && said.modLoader !== "lowcodefml") into.speaks.push(said.modLoader);
     for (const d of Object.values(said.dependencies ?? {}).flat()) if ((d.type ?? "required").toLowerCase() === "required" && d.side !== "CLIENT") into.needs.push(d.modId);
   }
   const list = spawnSync("unzip", ["-Z1", jar, "META-INF/jarjar/*.jar"], { encoding: "utf8" }).stdout.split("\n").filter((n) => n.endsWith(".jar"));
@@ -30,7 +32,7 @@ export function withRequired(dir: string, starts: string[]): string[] {
   try {
     const jars = new Map<string, Jar>();
     for (const name of readdirSync(dir).filter((n) => n.endsWith(".jar"))) {
-      const jar: Jar = { has: [], needs: [] };
+      const jar: Jar = { has: [], needs: [], speaks: [] };
       read(join(dir, name), scratch, jar);
       jars.set(name, jar);
     }
@@ -42,6 +44,8 @@ export function withRequired(dir: string, starts: string[]): string[] {
         const giver = [...jars].find(([, j]) => j.has.includes(id));
         if (giver) take(giver[0]);
       }
+      const plain = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "");
+      for (const language of jars.get(name)!.speaks) for (const other of jars.keys()) if (plain(other).startsWith(plain(language))) take(other);
     };
     for (const start of starts) {
       const found = [...jars.keys()].filter((n) => n.toLowerCase().startsWith(start.toLowerCase()));

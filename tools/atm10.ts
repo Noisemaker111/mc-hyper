@@ -37,8 +37,9 @@ if (FEW) {
 }
 await installed(pack);
 const ports = await freePorts(), dir = await serverFolder(pack, "whole", ports, false);
-// The heap the pack's host gives it.
-copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
+// The heap the pack's host gives it; a few of its mods need no more than a small machine has.
+if (FEW) writeFileSync(join(dir, "user_jvm_args.txt"), "-Xmx4G\n");
+else copyFileSync(join(await resolvePack(pack.from!), "user_jvm_args.txt"), join(dir, "user_jvm_args.txt"));
 say(`ATM10 is installed: ${readdirSync(join(dir, "mods")).length} mod jars`);
 
 // The server starts itself again for huge pages (`jvm_posix_huge_heap`), and heaptrack does not follow that: with the
