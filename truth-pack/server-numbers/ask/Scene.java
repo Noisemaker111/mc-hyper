@@ -105,8 +105,10 @@ final class Scene {
     /** Waits until light has reached where it goes. */
     static void settle() throws Exception {
         var light = (ThreadedLevelLightEngine) level.getChunkSource().getLightEngine();
-        var done = light.waitForPendingTasks(0, 0);
-        while (!done.isDone()) { light.tryScheduleUpdate(); Thread.onSpinWait(); }
+        for (int c = 0; c < 4; c++) {
+            var done = light.waitForPendingTasks(c & 1, c >> 1);
+            while (!done.isDone()) { light.tryScheduleUpdate(); Thread.onSpinWait(); }
+        }
     }
 
     /** The box as it was laid, a chunk section's worth at a time, so that thousands of rolls can be looked over. */
