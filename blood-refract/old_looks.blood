@@ -1,5 +1,6 @@
 /// Before 1.13 a bed's colour, a banner's colour and a head's kind are not in the block's id: each
-/// is told as a block entity, which is worked out from the server's block state.
+/// is told as a block entity, which is worked out from the server's block state. A shulker box had one too,
+/// saying only what and where it is.
 namespace refract
 
 /// First state of each in 1.21.1: 16 colours of bed at 16 states, seven heads at 32 standing and 8
@@ -8,6 +9,10 @@ priv const BEDS: i64 = 1688
 priv const HEADS: i64 = 8827
 priv const BANNERS: i64 = 10759
 priv const WALL_BANNERS: i64 = 11015
+/// The undyed shulker box and the sixteen dyed ones, six ways round each.
+priv const SHULKERS: i64 = 12562
+/// 1.11 brought shulker boxes.
+priv const SHULKERS_SINCE: i32 = 315
 /// 1.12 gave beds their colours.
 priv const BED_COLOURS_SINCE: i32 = 335
 
@@ -19,7 +24,7 @@ priv const PATTERNS: str = "base b square_bottom_left bl square_bottom_right br 
 priv const DYE_NAMES: str = "white orange magenta light_blue yellow lime pink gray light_gray cyan purple blue brown green red black"
 
 pub fn has_look(state: i64) -> bool {
-    state >= BEDS && state < BEDS + 256 || state >= HEADS && state < HEADS + 280 || state >= BANNERS && state < WALL_BANNERS + 64
+    state >= BEDS && state < BEDS + 256 || state >= HEADS && state < HEADS + 280 || state >= BANNERS && state < WALL_BANNERS + 64 || state >= SHULKERS && state < SHULKERS + 102
 }
 
 priv fn place_key(x: i64, y: i64, z: i64) -> i64 {
@@ -47,7 +52,7 @@ pub fn chunk_looks(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad
         let kind = d.num(d.at(list, i), "type")
         if kind < 0 || kind.to_u64() >= t.block_entity_names.len() { continue }
         let name: str = t.block_entity_names[kind.to_u64()].clone()
-        if name == "bed" || name == "banner" || name == "skull" { wanted.push(i) }
+        if name == "bed" || name == "banner" || name == "skull" || name == "shulker_box" { wanted.push(i) }
     }
     if wanted.is_empty() { return }
     let sections = read_sections(d.n[raw.to_u64()].b.view_of())?
@@ -66,11 +71,12 @@ pub fn chunk_looks(t: Tables, mut s: Session, mut d: Doc, root: u32) fails { Bad
     }
 }
 
-/// Sends the block entity of the bed, banner or head at a place; `data` is what the server says of it.
+/// Sends the block entity of the bed, banner, head or shulker box at a place; `data` is what the server says of it.
 ///
 /// @derived net/minecraft/tileentity/TileEntityBanner.writeToNBT
 /// @derived net/minecraft/tileentity/TileEntitySkull.writeToNBT
 /// @derived net/minecraft/tileentity/TileEntityBed.writeToNBT
+/// @derived net/minecraft/tileentity/TileEntityShulkerBox.getUpdatePacket
 pub fn look_told(t: Tables, mut s: Session, mut d: Doc, x: i64, y: i64, z: i64, data: Option<u32>) {
     if y < 0 || y > 255 { return }
     let .Some(state) = s.looks.lookup(place_key(x, y, z)) else { return }
@@ -91,6 +97,10 @@ pub fn look_told(t: Tables, mut s: Session, mut d: Doc, x: i64, y: i64, z: i64, 
         d.nbt_int(nbt, "Rot", 1u8, if turn < 32 { turn % 16 } else { 0 })
         if data is .Some(n) && d.find(n, "profile") is .Some(profile) { owner(mut d, nbt, profile) }
         action = 4
+    } else if state >= SHULKERS {
+        if t.proto < SHULKERS_SINCE { return }
+        d.nbt_str(nbt, "id", "minecraft:shulker_box")
+        action = 10
     } else {
         let colour = if state < WALL_BANNERS { (state - BANNERS) / 16 } else { (state - WALL_BANNERS) / 4 }
         d.nbt_str(nbt, "id", "minecraft:banner")

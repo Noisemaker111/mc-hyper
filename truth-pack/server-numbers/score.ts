@@ -1,0 +1,128 @@
+/**
+ * How many of the things the 1.21.1 server has does ours do as vanilla's own code does them.
+ *
+ * `ask.sh` put questions to vanilla's classes and wrote down what they answered. Here the same questions go to the server's own
+ * functions (answer/answer.blood, compiled over a copy of these sources) and every answer is compared. The most there is to
+ * reach is the list (list.ts), not what has been asked: a thing nobody asked about yet does not count as right.
+ *
+ *   bun truth-pack/server-numbers/score.ts                  # the score, by kind, and what this change made right or wrong
+ *   bun truth-pack/server-numbers/score.ts sugar_cane       # only things with this in their name, each wrong answer beside vanilla's
+ *   bun truth-pack/server-numbers/score.ts --json           # one line for tools
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { ROOT, things } from "./list.ts";
+
+const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
+const sha = (...parts: (string | Buffer)[]) => { const h = createHash("sha256"); for (const p of parts) h.update(p); return h.digest("hex").slice(0, 20); };
+const args = process.argv.slice(2), json = args.includes("--json"), wanted = args.filter((a) => !a.startsWith("--"));
+const DIR = join(process.env.NUMBERS_CACHE ?? join(homedir(), ".cache/mc-hyper/server-numbers"), sha(ROOT));
+
+function run(cmd: string[], cwd: string, patience: number): Promise<{ code: number | null; text: string }> {
+  return new Promise((done) => {
+    const p = spawn(cmd[0]!, cmd.slice(1), { cwd, timeout: patience, killSignal: "SIGKILL", env: { ...process.env, PATH: `${dirname(cmd[0]!)}${delimiter}${process.env.PATH}` } });
+    let text = "";
+    p.stdout.on("data", (d) => (text += d));
+    p.stderr.on("data", (d) => (text += d));
+    p.on("error", (e) => done({ code: 127, text: String(e) }));
+    p.on("close", (code) => done({ code, text }));
+  });
+}
+
+/** The answering program over these sources, built in a copy of them that only this checkout uses. */
+async function build(): Promise<string> {
+  const listed = (cwd: string) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd, encoding: "utf8", maxBuffer: 1 << 28 }).stdout
+    .split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(cwd, f)));
+  const sources = new Map(listed(ROOT).map((f) => [f, readFileSync(join(ROOT, f))]));
+  sources.set("blood-server/mc-proto/answer.blood", readFileSync(join(HERE, "answer/answer.blood")));
+  sources.set("blood-server/app/main.blood", readFileSync(join(HERE, "answer/main.blood")));
+  const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
+  if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
+  const key = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text])), binary = join(DIR, key);
+  if (existsSync(binary)) return binary;
+  const src = join(DIR, "src");
+  mkdirSync(src, { recursive: true });
+  if (!existsSync(join(src, ".git"))) spawnSync("git", ["init", "-q", src]);
+  for (const f of listed(src)) if (!sources.has(f)) rmSync(join(src, f));
+  for (const [f, text] of sources) {
+    const at = join(src, f);
+    if (existsSync(at) && readFileSync(at).equals(text)) continue;
+    mkdirSync(dirname(at), { recursive: true });
+    writeFileSync(at, text);
+  }
+  const fetched = await run([blood, "pkg", "fetch"], src, 120_000);
+  if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
+  const part = `${binary}.part`, r = await run([blood, "--db", join(DIR, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
+  if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
+  for (const f of readdirSync(DIR)) if (/^[0-9a-f]{20}$/.test(f)) rmSync(join(DIR, f));
+  renameSync(part, binary);
+  return binary;
+}
+
+type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
+type Result = { right: number; wrong: number; first: Wrong[] };
+
+/** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
+async function judge(binary: string, family: string, out: Map<string, Result>) {
+  const asked = join(DIR, `${family}.asked`), said = join(DIR, `${family}.ours`);
+  const questions = gunzipSync(readFileSync(join(RECORDED, `${family}.asked.gz`)));
+  writeFileSync(asked, questions);
+  rmSync(said, { force: true });
+  const r = await run([binary, asked, said], DIR, 120_000);
+  if (r.code !== 0) console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
+  const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [], vanilla = gunzipSync(readFileSync(join(RECORDED, `${family}.said.gz`))).toString().split("\n");
+  let scene = "", n = 0;
+  for (const line of questions.toString().split("\n")) {
+    if (line[0] === "S") scene = line.slice(2);
+    if (line[0] !== "Q") continue;
+    const end = line.indexOf(" ", 2), thing = line.slice(2, end < 0 ? undefined : end);
+    let t = out.get(thing);
+    if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
+    if (ours[n] === vanilla[n]) t.right++;
+    else if (++t.wrong <= 200) t.first.push({ scene, asked: end < 0 ? "" : line.slice(end + 1), vanilla: vanilla[n]!, ours: ours[n] ?? "no answer" });
+    n++;
+  }
+}
+
+async function main() {
+  mkdirSync(DIR, { recursive: true });
+  const from = performance.now(), binary = await build(), built = performance.now();
+  const out = new Map<string, Result>();
+  const families = readdirSync(RECORDED).filter((f) => f.endsWith(".asked.gz")).map((f) => f.slice(0, -9));
+  await Promise.all(families.map((f) => judge(binary, f, out)));
+  const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));
+  for (const t of out.keys()) if (!names.has(t)) throw new Error(`${t} was asked about and is not on the list`);
+  const features = Object.fromEntries([...out].map(([t, r]) => [t, r.wrong === 0]));
+  const matched = Object.values(features).filter(Boolean).length;
+  if (json) return console.log(JSON.stringify({ product: "server-numbers", matched, total: list.length, asked: out.size, features }));
+
+  const shown = [...out].filter(([t, r]) => r.wrong && wanted.length && wanted.some((w) => t.includes(w)));
+  for (const [t, r] of shown.slice(0, 40)) {
+    console.log(`\n${t}: ${r.right} of ${r.right + r.wrong} answers right`);
+    for (const w of r.first.slice(0, shown.length > 3 ? 2 : 8)) console.log(`  asked   ${w.asked}   in ${w.scene}\n  vanilla ${w.vanilla || "nothing"}\n  ours    ${w.ours || "nothing"}`);
+  }
+  if (!wanted.length) {
+    const kinds = new Map<string, { all: number; asked: number; right: number }>();
+    for (const t of list) {
+      const k = kinds.get(t.kind) ?? { all: 0, asked: 0, right: 0 }, r = out.get(`${t.kind}/${t.name}`);
+      kinds.set(t.kind, k);
+      k.all++;
+      if (r) { k.asked++; if (!r.wrong) k.right++; }
+    }
+    for (const [kind, k] of kinds) if (k.asked) console.log(`${kind.padEnd(28)} ${String(k.right).padStart(5)} right of ${String(k.asked).padStart(5)} asked of ${String(k.all).padStart(5)}`);
+  }
+  // What the last run in this checkout had otherwise is what the change between touched.
+  const last = join(DIR, "last.json"), before: Record<string, boolean> = existsSync(last) ? JSON.parse(readFileSync(last, "utf8")) : {};
+  const gained = [...out.keys()].filter((t) => features[t] && before[t] === false), lost = [...out.keys()].filter((t) => !features[t] && before[t]);
+  if (gained.length) console.log(`\nright since the last run: ${gained.length}: ${gained.slice(0, 30).join(", ")}`);
+  if (lost.length) console.log(`\nWRONG since the last run: ${lost.length}: ${lost.slice(0, 30).join(", ")}`);
+  writeFileSync(last, JSON.stringify(features));
+  let answers = 0, right = 0;
+  for (const r of out.values()) { answers += r.right + r.wrong; right += r.right; }
+  console.log(`\n${matched} of ${list.length} things match vanilla's own code; ${out.size} have been asked about, ${right} of ${answers} answers right  (built in ${((built - from) / 1000).toFixed(1)} s, asked in ${((performance.now() - built) / 1000).toFixed(1)} s)`);
+}
+main().catch((e) => { if (json) console.log(JSON.stringify({ product: "server-numbers", finished: false, error: String(e.message ?? e).slice(0, 2000) })); else console.error(String(e.message ?? e)); process.exit(1); });

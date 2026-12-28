@@ -156,6 +156,8 @@ priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
     while i < host.mech.minecarts.len() {
         let cart = host.mech.minecarts[i]
         if felt(host, b, cart.x, cart.y, cart.z, 0.98, 0.7) is .Some((damage, _, _, _)) && damage > 4.0f32 {
+            // 1.8 tells how hard the cart was hit before it tells that it is gone.
+            if host.begun_in < VERSIONED_SINCE { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, cart_hit_data(cart.entity_id, damage * 10.0f32).view_of()) }
             let _gone = try host.mech.minecarts.remove(i)
             broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, encode_remove_entity(cart.entity_id).view_of())
             if host.rules.is_on("doEntityDrops") { note_drop(mut host, ItemStack { item_id: ITEM_MINECART, count: 1 }, cart.x, cart.y, cart.z) }
@@ -163,6 +165,25 @@ priv fn blast_carts(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast) 
             i += 1u64
         }
     }
+}
+
+/// The rocking of a cart that was hit: how long, which way and how hard.
+///
+/// @derived net/minecraft/world/entity/vehicle/VehicleEntity.hurt
+priv fn cart_hit_data(id: i32, damage: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    write_varint(mut out, id)
+    out.push_byte(8u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, 10)
+    out.push_byte(9u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, -1)
+    out.push_byte(10u8)
+    write_varint(mut out, 3)
+    write_f32_be(mut out, damage)
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Damages and shoves mobs and players, and tells each player what blew up.
@@ -178,6 +199,12 @@ priv fn blast_bodies(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
         let y: f64 = mv.y[mi]
         let z: f64 = mv.z[mi]
         let .Some((damage, kx, ky, kz)) = felt(host, b, x, y, z, 0.6, 1.8) else { continue }
+        // Any hurt takes an end crystal; it goes off for it, and since 1.9 not for another blast.
+        if mc_tick.mob_kind_name(mv.kind[mi]) == "end_crystal" {
+            remove_mob_at(mut slots, mut host, mi)
+            if host.begun_in < VERSIONED_SINCE { host.mech.blasts.push(Blast { dim: b.dim, x, y, z, power: 6.0f32, source: 0 }) }
+            continue
+        }
         hurt_mob(mut slots, mut host, mi, eid, damage, kx, ky, kz, DAMAGE_TYPE_EXPLOSION, b.source, b.source, .None)
     }
     blast_carts(mut slots, mut host, b)
@@ -276,8 +303,12 @@ pub fn destroy_blown(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Blast,
 ///
 /// @derived net/minecraft/server/level/ServerLevel.explode
 pub fn step_explosions(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    // A blast may set off another, which goes off in the same tick.
     let due: Vec<Blast> = std.mem.replace(mut host.mech.blasts, [])
-    for b in due.view_of() {
+    let next: u64 = 0u64
+    while next < due.len() {
+        let b: Blast = due[next]
+        next += 1u64
         let r = world_random(mut host.mech)
         // A creeper spares the ground with `mobGriefing` off; decay leaves one block in `power`.
         let spares: bool = b.source != 0 && !host.rules.is_on("mobGriefing")
@@ -290,5 +321,6 @@ pub fn step_explosions(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         } else {
             destroy_blown(mut slots, mut host, b, blocks.view_of(), share)
         }
+        for more in std.mem.replace(mut host.mech.blasts, []).view_of() { due.push(more) }
     }
 }

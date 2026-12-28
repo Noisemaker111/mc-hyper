@@ -128,6 +128,8 @@ pub struct MechanicalState {
     /// What each entity that came with tags of its own looks like.
     /// Minecarts nobody has been shown yet, and what else to tell of each.
     pub carts_due: Vec<(i32, Vec<u8>)> = []
+    /// Mobs that were in the world only to be shown: each with the ticks it has left.
+    pub stillborn: Vec<(i32, u8)> = []
     pub looks: Map<i32, EntityLook> = Map.new<i32, EntityLook>()
 }
 
@@ -283,7 +285,7 @@ pub fn try_insert_one_into_be(
                 (3u64, 4u64) // top -> ingredient slot 3
             }
         },
-        .Sign | .Lectern | .Comparator => return false,
+        .Sign | .Lectern | .Comparator | .DaylightDetector => return false,
     }
 
     // Merge into existing partial stack first
@@ -785,6 +787,18 @@ priv fn floor_f64_i32_mech(v: f64) -> i32 {
 
 /// Steps all live Minecarts, Arrows, and Primed TNT at 20 TPS and broadcasts wire updates.
 pub fn step_mechanical_entities(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let doomed: u64 = 0u64
+    while doomed < host.mech.stillborn.len() {
+        let (eid, left) = host.mech.stillborn[doomed]
+        if left > 0u8 {
+            host.mech.stillborn[doomed] = (eid, left - 1u8)
+            doomed += 1u64
+        } else {
+            let _gone = try host.mech.stillborn.remove(doomed)
+            remove_mob(mut slots, mut host, eid)
+        }
+    }
+
     // 1. Minecarts
     for (eid, looks) in std.mem.replace(mut host.mech.carts_due, []) { show_new_cart(mut slots, mut host, eid, looks.view_of()) }
     for i in 0u64..host.mech.minecarts.len() {

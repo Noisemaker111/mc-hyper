@@ -444,6 +444,7 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         host.mech.primed_tnt.push(PrimedTntEntity { entity_id: id, x, y, z, vx: 0.0, vy: 0.0, vz: 0.0, fuse_ticks: fuse, active: true })
         encode_add_entity_into(mut host.mob_pkt_scratch, id, ENTITY_TYPE_TNT, x, y, z, 0.0f32, 0.0f32, 0)
         broadcast_to_all_play(mut slots, S2C_ADD_ENTITY, host.mob_pkt_scratch.view_of())
+        if (pd_int(tags, "Silent") ?? 0i64) != 0i64 { broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, silent_data(id).view_of()) }
     } else if kind == "experience_orb" {
         let id: i32 = host.mobs.next_entity_id
         host.mobs.next_entity_id += 1
@@ -462,8 +463,11 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
         named = host.books.item_words(stack)
     } else if mc_world.entity_known(kind, host.begun_in) && mc_tick.parse_mob_kind(kind) is .Some(mob) {
         if asker.dim != DIM_OVERWORLD { return cannot("This server cannot summon a mob in that dimension yet") }
-        if lost_without_direction(kind, tags, host.begun_in) { return worded("commands.summon.success", [named.clone()]) }
+        let lost: bool = lost_without_direction(kind, tags, host.begun_in)
+        // 1.9 to 1.15 never put it in the world; 1.8 did, and took it out on its first tick.
+        if lost && host.begun_in >= VERSIONED_SINCE { return worded("commands.summon.success", [named.clone()]) }
         let born: i32 = host.spawn_mob(mob, x, y, z, 1)
+        if lost { host.mech.stillborn.push((born, 1u8)) }
         dress_summoned(mut host, born, mc_tick.mob_kind_name(mob), written)
         if kind == "villager" {
             let job: str = summoned_name(kind, written)
@@ -474,6 +478,19 @@ pub fn summon_command(asker: Asker, tokens: [str], mut slots: Vec<SessionSlot>, 
     }
     host.entities_dirty = true
     worded("commands.summon.success", [named.clone()])
+}
+
+/// Entity data saying a thing makes no sound.
+///
+/// @derived net/minecraft/world/entity/Entity.DATA_SILENT
+priv fn silent_data(id: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_varint(mut out, id)
+    out.push_byte(4u8)
+    write_varint(mut out, 8)
+    out.push_byte(1u8)
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Keeps what a summoned thing was given beyond what this server plays by, its UUID above all.
