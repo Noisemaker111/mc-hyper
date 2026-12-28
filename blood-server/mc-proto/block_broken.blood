@@ -1,0 +1,214 @@
+/// What comes of a block being broken, trodden on or fallen on, past the change itself and what it drops: experience, silverfish,
+/// water from ice, the other half of a door, trampled fields and eggs.
+///
+/// @derived net/minecraft/world/level/block/Block
+namespace mc_proto
+
+/// What each ore is worth in experience, from and to; the rest of the ores are worth theirs once smelted.
+///
+/// @derived net/minecraft/world/level/block/Blocks
+/// @derived net/minecraft/world/level/block/DropExperienceBlock.xpRange
+/// @derived net/minecraft/world/level/block/RedStoneOreBlock.spawnAfterBreak
+/// @derived net/minecraft/world/level/block/SculkBlock
+/// @derived net/minecraft/world/level/block/SculkSensorBlock.spawnAfterBreak
+/// @derived net/minecraft/world/level/block/SculkShriekerBlock.spawnAfterBreak
+/// @derived net/minecraft/world/level/block/SculkCatalystBlock.xpRange
+priv fn worth_mining(name: str) -> Option<(i32, i32)> {
+    match name {
+        "coal_ore" | "deepslate_coal_ore" => .Some((0, 2)),
+        "nether_gold_ore" => .Some((0, 1)),
+        "lapis_ore" | "deepslate_lapis_ore" | "nether_quartz_ore" => .Some((2, 5)),
+        "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore" => .Some((3, 7)),
+        "redstone_ore" | "deepslate_redstone_ore" => .Some((1, 5)),
+        "sculk" => .Some((1, 1)),
+        "sculk_sensor" | "calibrated_sculk_sensor" | "sculk_shrieker" | "sculk_catalyst" => .Some((5, 5)),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/tags/EnchantmentTags.PREVENTS_INFESTED_SPAWNS
+/// @derived net/minecraft/tags/EnchantmentTags.PREVENTS_ICE_MELTING
+priv fn is_silken(tool: ItemStack) -> bool { if enchantment_name_to_id("silk_touch") is .Some(id) { enchant_level(tool.data, id) > 0 } else { false } }
+
+/// Once a block's drops are out: the experience in it, if its breaking `counts` for that, and the silverfish that hid in it.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.spawnAfterBreak
+/// @derived net/minecraft/world/level/block/DropExperienceBlock.spawnAfterBreak
+/// @derived net/minecraft/world/level/block/InfestedBlock.spawnAfterBreak
+/// @derived net/minecraft/world/level/block/SpawnerBlock.spawnAfterBreak
+pub fn after_break(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, tool: ItemStack, counts: bool) {
+    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return }
+    let name: str = short_name(state)
+    let falls: bool = host.rules.is_on("doTileDrops")
+    if name.starts_with("infested_") {
+        if !falls || is_silken(tool) || host.tick_sched.dim != DIM_OVERWORLD { return }
+        let .Some(kind) = mc_tick.parse_mob_kind("silverfish") else { return }
+        let born: i32 = host.put_mob(kind, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5, 0)
+        host.entities_dirty = true
+        let puff = encode_entity_event(born, ENTITY_EVENT_SPAWN_PUFF)
+        host.updates.packets.push((DIM_OVERWORLD, chunk_of(pos), S2C_ENTITY_EVENT, move puff))
+        return
+    }
+    if !counts { return }
+    let amount: i32 = 0
+    if name == "spawner" {
+        amount = 15 + java_next_int(mut host.dice, 15) + java_next_int(mut host.dice, 15)
+    } else if worth_mining(name) is .Some((least, most)) {
+        amount = if least == most { least } else { least + java_next_int(mut host.dice, most - least + 1) }
+        if is_silken(tool) { amount = 0 }
+    }
+    if amount > 0 && falls {
+        let dim: u8 = host.tick_sched.dim
+        award_orbs(mut host.mech, mut host.dice, mut host.mobs.next_entity_id, dim, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, amount)
+    }
+}
+
+/// @derived net/minecraft/world/entity/Mob.spawnAnim
+priv const ENTITY_EVENT_SPAWN_PUFF: u8 = 20u8
+
+/// What a player's breaking a block does before it is gone; `creative`, and whether the tool `fits`. The state it is then broken as.
+///
+/// @derived net/minecraft/world/level/block/Block.playerWillDestroy
+/// @derived net/minecraft/world/level/block/BaseFireBlock.playerWillDestroy
+/// @derived net/minecraft/world/level/block/BedBlock.playerWillDestroy
+/// @derived net/minecraft/world/level/block/DoorBlock.playerWillDestroy
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.playerWillDestroy
+/// @derived net/minecraft/world/level/block/TntBlock.playerWillDestroy
+/// @derived net/minecraft/world/level/block/TripWireBlock.playerWillDestroy
+pub fn before_break(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, tool: ItemStack, creative: bool, fits: bool) -> u32 {
+    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return state }
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_TRIPWIRE {
+        if item_name_1211(tool.item_id) != "shears" { return state }
+        // Cut with shears it gives no alarm.
+        let cut: u32 = with_flag(state, "disarmed", true)
+        let _ = put_state(mut host, pos, cut, 4u32)
+        return cut
+    }
+    if mc_world.is_fire_state(state) {
+        note_level_event(mut host, 1009, pos, 0)
+    } else if kind == ACTS_TNT {
+        if !creative && is_on(state, "unstable") { prime_tnt(mut host, pos) }
+    } else if shape_prop(state, "part") == "foot" {
+        let head: mc_world.BlockPos = step(pos, facing_of(state))
+        if creative { half_goes(mut host, head, state, "part", "head") }
+    } else if shape_prop(state, "half") == "upper" && (creative || kind == ACTS_DOOR && !fits) {
+        half_goes(mut host, step(pos, DOWN), state, "half", "lower")
+    }
+    state
+}
+
+/// The other half of `state` at `pos`, if it is that, goes without a drop.
+///
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.preventDropFromBottomPart
+priv fn half_goes(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, key: str, half: str) {
+    let there: u32 = get_block_or_air(host, pos)
+    if !same_kind(there, state) || shape_prop(there, key) != half { return }
+    let _ = put_state(mut host, pos, if mc_world.stands_in_water(there) { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, SET_NEIGHBORS | SET_CLIENTS | 32u32)
+    note_level_event(mut host, 2001, pos, there.to_i32())
+}
+
+/// What a player's breaking a block in survival leaves behind: ice its water, a clutch of eggs all but one.
+///
+/// @derived net/minecraft/world/level/block/IceBlock.playerDestroy
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.playerDestroy
+pub fn left_behind(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, tool: ItemStack) {
+    match short_name(state) {
+        "ice" | "frosted_ice" => {
+            if is_silken(tool) || host.tick_sched.dim == DIM_NETHER { return }
+            let below: u32 = get_block_or_air(host, step(pos, DOWN))
+            if mc_world.blocks_motion(below) || mc_world.is_fluid_state(below) { let _ = put_state(mut host, pos, mc_world.WATER_STATE, 3u32) }
+        },
+        "turtle_egg" => egg_breaks(mut host, pos, state),
+        _ => {},
+    }
+}
+
+/// One egg fewer.
+///
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.decreaseEggs
+pub fn egg_breaks(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let pitch: f32 = 0.9f32 + next_float(mut host.dice) * 0.2f32
+    block_sound(mut host, pos, sound_id("entity.turtle.egg_break"), 0.7f32, pitch, 0)
+    let eggs: i32 = number_prop(state, "eggs")
+    if eggs <= 1 {
+        break_block(mut host, pos, get_block_or_air(host, pos), false)
+        return
+    }
+    let _ = put_state(mut host, pos, shape_with(state, "eggs", "${eggs - 1}"), SET_CLIENTS)
+    note_level_event(mut host, 2001, pos, state.to_i32())
+}
+
+/// Whether this body breaks eggs under it: anyone alive but turtles and bats, and mobs only where they may change the world.
+///
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.canDestroyEgg
+priv fn breaks_eggs(host: WorldHost, b: Standing, who: str) -> bool { b.living && who != "turtle" && who != "bat" && (b.player.is_some() || host.rules.is_on("mobGriefing")) }
+
+/// @derived net/minecraft/world/entity/EntityType.toShortString
+priv fn body_name(host: WorldHost, b: Standing) -> str { if b.mob is .Some(mi) { mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) } else { "" } }
+
+/// A body walks on the block at `pos`.
+///
+/// @derived net/minecraft/world/level/block/Block.stepOn
+/// @derived net/minecraft/world/level/block/RedStoneOreBlock.stepOn
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.stepOn
+pub fn trodden_on(mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32) {
+    match short_name(state) {
+        "redstone_ore" | "deepslate_redstone_ore" => ore_glows(mut host, pos, state),
+        "turtle_egg" => if breaks_eggs(host, b, body_name(host, b)) && java_next_int(mut host.dice, 100) == 0 { egg_breaks(mut host, pos, state) },
+        _ => {},
+    }
+}
+
+/// A body comes down on the block at `pos` after falling `fallen`; what that does to the body is its own to feel.
+///
+/// @derived net/minecraft/world/level/block/Block.fallOn
+/// @derived net/minecraft/world/level/block/FarmBlock.fallOn
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.fallOn
+pub fn fallen_on(mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32, fallen: f32) {
+    if mc_world.is_farmland_state(state) {
+        if next_float(mut host.dice) < fallen - 0.5f32 && b.living && (b.player.is_some() || host.rules.is_on("mobGriefing")) && b.wide * b.wide * b.high > 0.512 {
+            let _ = put_state(mut host, pos, mc_world.DIRT_STATE, 3u32)
+        }
+        return
+    }
+    if short_name(state) != "turtle_egg" { return }
+    match body_name(host, b) {
+        "zombie" | "zombie_villager" | "husk" | "drowned" | "zombified_piglin" => {},
+        who => if breaks_eggs(host, b, who) && java_next_int(mut host.dice, 3) == 0 { egg_breaks(mut host, pos, state) },
+    }
+}
+
+/// The block a body stands on: under its middle, a fifth of a block down.
+///
+/// @derived net/minecraft/world/entity/Entity.getOnPosLegacy
+priv fn ground_of(b: Standing) -> mc_world.BlockPos { mc_world.BlockPos { x: floor_f64_i32(b.x), y: floor_f64_i32(b.y - 0.20000000298023224), z: floor_f64_i32(b.z) } }
+
+/// Players tread on what they walk over, unless they sneak, and trample what they land on.
+///
+/// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/world/entity/Entity.checkFallDamage
+pub fn step_ground_under_players(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    note_people(slots, mut host)
+    let people: Vec<Standing> = host.mech.people.clone()
+    for b in people {
+        let .Some(si) = b.player else { continue }
+        let landed: f32 = slots[si].conn.landed_fall
+        let walks: bool = b.grounded && !slots[si].conn.sneaking && (b.x != slots[si].conn.env_x || b.z != slots[si].conn.env_z)
+        if landed <= 0.0f32 && !walks { continue }
+        host.swap_dim(b.dim)
+        let pos: mc_world.BlockPos = ground_of(b)
+        if walks { trodden_on(mut host, b, pos, get_block_or_air(host, pos)) }
+        if landed > 0.0f32 { fallen_on(mut host, b, pos, get_block_or_air(host, pos), landed) }
+        host.swap_dim(b.dim)
+    }
+}
+
+/// The mob in slot `mi` comes down after falling `fallen`.
+///
+/// @derived net/minecraft/world/entity/Entity.checkFallDamage
+pub fn mob_tramples(mut host: WorldHost, mi: u64, fallen: f32) {
+    let .Some(b) = mob_body(host, mi) else { return }
+    let pos: mc_world.BlockPos = ground_of(b)
+    fallen_on(mut host, b, pos, get_block_or_air(host, pos), fallen)
+}
