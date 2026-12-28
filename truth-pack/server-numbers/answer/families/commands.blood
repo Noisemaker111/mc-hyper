@@ -125,7 +125,14 @@ priv fn command_holders(mut host: WorldHost) -> Map<str, str> {
         }
     }
     for pos in positions.view_of() {
-        let data = asked_tile(mut host, pos)
+        // Watch.held reads saveCustomOnly, without the holder’s own component map.
+        // Components of the individual items inside it remain part of Items.
+        let .Some(tags) = tile_data(DIM_OVERWORLD, pos, mut host) else { continue }
+        let data: Map<str, str> = Map.new()
+        for e in tags.entries.view_of() {
+            if e.name == "components" || e.name == "id" || e.name == "x" || e.name == "y" || e.name == "z" { continue }
+            asked_flat_one(e.name, e.tag, mut data)
+        }
         let at = "at:${pos.x - ASKED_X},${pos.y - ASKED_Y},${pos.z - ASKED_Z}"
         for key in data.keys_view() { out.insert("$at.$key", data.lookup(key) ?? "") }
     }
