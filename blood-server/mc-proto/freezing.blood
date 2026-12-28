@@ -1,0 +1,169 @@
+/// Powder snow: whoever is in it freezes little by little, slows as they do, and is hurt once frozen stiff. Leather keeps the
+/// cold out, and somebody on fire melts the snow round them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+/// @derived net/minecraft/world/level/block/PowderSnowBlock.entityInside
+namespace mc_proto
+
+/// @derived net/minecraft/world/damagesource/DamageTypes.FREEZE
+pub const DAMAGE_TYPE_FREEZE: i32 = 16
+
+/// @derived net/minecraft/world/entity/Entity.getTicksRequiredToFreeze
+pub const FROZEN_STIFF: i32 = 140
+
+/// @derived net/minecraft/world/entity/Entity.DATA_TICKS_FROZEN
+priv const LOOK_FROZEN: u8 = 7u8
+
+/// Whether the rules let harm of this kind reach a player at all.
+///
+/// @derived net/minecraft/world/entity/player/Player.isInvulnerableTo
+pub fn rules_spare(rules: GameRules, harm: i32) -> bool {
+    if mc_world.harm_is(harm, mc_world.HARM_IS_DROWNING_1211) { return !rules.is_on("drowningDamage") }
+    if mc_world.harm_is(harm, mc_world.HARM_IS_FALL_1211) { return !rules.is_on("fallDamage") }
+    if mc_world.harm_is(harm, mc_world.HARM_IS_FIRE_1211) { return !rules.is_on("fireDamage") }
+    mc_world.harm_is(harm, mc_world.HARM_IS_FREEZING_1211) && !rules.is_on("freezeDamage")
+}
+
+/// @derived net/minecraft/tags/ItemTags.FREEZE_IMMUNE_WEARABLES
+priv fn keeps_frost_out(item: str) -> bool {
+    match item.replace("minecraft:", "") {
+        "leather_boots" | "leather_leggings" | "leather_chestplate" | "leather_helmet" | "leather_horse_armor" => true,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.canFreeze
+priv fn player_freezes(conn: ConnState) -> bool {
+    if conn.game_mode == 3 { return false }
+    for i in 0u64..conn.armor.len() {
+        if !conn.armor[i].is_empty() && keeps_frost_out(item_name_1211(conn.armor[i].item_id)) { return false }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.canFreeze
+/// @derived net/minecraft/tags/EntityTypeTags.FREEZE_IMMUNE_ENTITY_TYPES
+priv fn mob_freezes(host: WorldHost, mi: u64) -> bool {
+    match mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) {
+        "stray" | "polar_bear" | "snow_golem" | "wither" => return false,
+        _ => {},
+    }
+    let tags = mob_tags(host, mi)
+    if keeps_frost_out(pd_str(tag_compound(tags, "body_armor_item"), "id")) { return false }
+    let .Some(.List { list }) = tags.get_view("ArmorItems") else { return true }
+    for t in list.items.view_of() { if t is .Compound { compound: c } && keeps_frost_out(pd_str(c, "id")) { return false } }
+    true
+}
+
+/// The powder snow a body reaches into.
+///
+/// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+priv fn snow_round(host: WorldHost, dim: u8, x: f64, y: f64, z: f64, wide: f64, tall: f64, snow: u32) -> Vec<mc_world.BlockPos> {
+    let found: Vec<mc_world.BlockPos> = []
+    let half: f64 = wide / 2.0 - 0.0000001
+    for bx in floor_f64_i32(x - half)..=floor_f64_i32(x + half) {
+        for by in floor_f64_i32(y + 0.0000001)..=floor_f64_i32(y + tall - 0.0000001) {
+            for bz in floor_f64_i32(z - half)..=floor_f64_i32(z + half) {
+                let at = mc_world.BlockPos { x: bx, y: by, z: bz }
+                let state: u32 = host.get_block_in_dim(dim, at) catch { _ => mc_world.AIR_STATE }
+                if state == snow { found.push(at) }
+            }
+        }
+    }
+    found
+}
+
+/// @derived net/minecraft/world/entity/Entity.setTicksFrozen
+priv fn tell_frozen(mut slots: Vec<SessionSlot>, eid: i32, frozen: i32) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(LOOK_FROZEN)
+    write_varint(mut out, 1)
+    write_varint(mut out, frozen)
+    out.push_byte(255u8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// How much slower the cold makes somebody with ground under them.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.tryAddFrost
+priv fn frost_of(frozen: i32, below: u32) -> f64 {
+    if frozen <= 0 || mc_world.is_air_state(below) { return 0.0 }
+    (-0.05f32 * (frozen.to_f32() / FROZEN_STIFF.to_f32())).to_f64()
+}
+
+/// The same for the mob in slot `mi`.
+pub fn mob_frost(host: WorldHost, mi: u64) -> f64 {
+    if mi >= host.mech.mob_exposure.len() { return 0.0 }
+    let e: MobExposure = host.mech.mob_exposure[mi]
+    let mv = host.mobs.mobs.view_of()
+    if e.mob_id != mv.id[mi] || e.frozen == 0 { return 0.0 }
+    frost_of(e.frozen, mob_block(host, mv.x[mi], mv.y[mi] - 0.2, mv.z[mi]))
+}
+
+/// The snow somebody burning stands in is gone.
+priv fn melt_round(mut host: WorldHost, dim: u8, cells: [mc_world.BlockPos], snow: u32) {
+    if cells.is_empty() { return }
+    let was: u8 = host.tick_sched.dim
+    host.tick_sched.dim = dim
+    host.swap_dim(dim)
+    for at in cells { break_block(mut host, at, snow, false) }
+    host.swap_dim(dim)
+    host.tick_sched.dim = was
+}
+
+/// How frozen something is a tick later. Fire thaws it at once.
+priv fn colder(frozen: i32, burning: bool, in_snow: bool) -> i32 {
+    let from: i32 = if burning { 0 } else { frozen }
+    if in_snow { std.num.min(FROZEN_STIFF, from + 1) } else { std.num.max(0, from - 2) }
+}
+
+/// One tick of cold for everybody.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+pub fn step_freezing(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    let snow: u32 = mc_world.block_default_state("minecraft:powder_snow") ?? 0xFFFF_FFFFu32
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { continue }
+        let (dim, x, y, z): (u8, f64, f64, f64) = (slots[si].conn.dimension, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+        let cells: Vec<mc_world.BlockPos> = if slots[si].conn.game_mode == 3 { [] } else { snow_round(host, dim, x, y, z, 0.6, if slots[si].conn.sneaking { 1.5 } else { 1.8 }, snow) }
+        let was: i32 = slots[si].conn.frozen
+        let burning: bool = slots[si].conn.fire_ticks > 0
+        if cells.is_empty() && was == 0 { slots[si].conn.frost = 0.0; continue }
+        let able: bool = player_freezes(slots[si].conn)
+        let now: i32 = colder(was, burning, !cells.is_empty() && able)
+        if burning {
+            if was > 0 {
+                let ticking: u8 = host.tick_sched.dim
+                host.tick_sched.dim = dim
+                note_level_event(mut host, 1009, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }, 1)
+                host.tick_sched.dim = ticking
+            }
+            // Adventurers and spectators change nothing.
+            if slots[si].conn.game_mode < 2 { melt_round(mut host, dim, cells.view_of(), snow) }
+        }
+        slots[si].conn.frozen = now
+        let below: u32 = host.get_block_in_dim(dim, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y - 0.2), z: floor_f64_i32(z) }) catch { _ => mc_world.AIR_STATE }
+        slots[si].conn.frost = frost_of(now, below)
+        if now != was { tell_frozen(mut slots, slots[si].conn.entity_id, now) }
+        if slots[si].conn.lived % 40i64 == 0i64 && now >= FROZEN_STIFF && able && !rules_spare(host.rules, DAMAGE_TYPE_FREEZE) {
+            let _died: bool = apply_damage_to_player(mut slots, si, 1.0f32, DAMAGE_TYPE_FREEZE, 0, "froze to death")
+        }
+    }
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 || mi >= host.mech.mob_exposure.len() { continue }
+        let e: MobExposure = host.mech.mob_exposure[mi]
+        let (eid, kind, lived): (i32, u8, u32) = (mv.id[mi], mv.kind[mi], mv.lived[mi])
+        if e.mob_id != eid { continue }
+        let cells: Vec<mc_world.BlockPos> = snow_round(host, DIM_OVERWORLD, mv.x[mi], mv.y[mi], mv.z[mi], mob_width(kind), mob_height(kind), snow)
+        if cells.is_empty() && e.frozen == 0 { continue }
+        let able: bool = mob_freezes(host, mi)
+        let burning: bool = e.fire_ticks > 0
+        let now: i32 = colder(e.frozen, burning, !cells.is_empty() && able)
+        if burning && host.rules.is_on("mobGriefing") { melt_round(mut host, DIM_OVERWORLD, cells.view_of(), snow) }
+        host.mech.mob_exposure[mi].frozen = now
+        if now != e.frozen { tell_frozen(mut slots, eid, now) }
+        if lived % 40u32 == 0u32 && now >= FROZEN_STIFF && able { hurt_mob(mut slots, mut host, mi, eid, 1.0f32, 0.0, 0.0, 0.0, DAMAGE_TYPE_FREEZE, 0, 0, .None) }
+    }
+}
