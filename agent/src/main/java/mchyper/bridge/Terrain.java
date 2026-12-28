@@ -707,7 +707,7 @@ public final class Terrain {
         boolean beard = beard(w, structures, s.b, (int) (be - s.at0), x0, y0, z0);
         known(w, s, co, points, x0, z0, check);
         if (TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 4, p.sure.at, 2, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells)) != 0) throw new Unsupported("a corner is denser than its bound");
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 6, p.sure.at, 2, fl, flats, co, corners, s.have.at, points, m, p.doubles, wi, p.ints, de, blocks, ki, cells)) != 0) throw new Unsupported("a corner is denser than its bound");
         keep(w, s, co, points, x0, z0);
         if (check) corners(w, s.b, (int) (co - s.at0), x0, y0, z0);
         if (s.q == null) s.q = new Mem(6, 4);

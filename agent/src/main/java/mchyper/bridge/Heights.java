@@ -172,7 +172,7 @@ final class Heights {
         if (shared.have == null) shared.have = new Mem(4 * (LOOK + 1), 1);
         for (int i = 0; i < 4 * ny; i++) shared.have.b.put(i, (byte) 0);
         TerrainNative.done(TerrainNative.density(shared.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
-            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, de, 0, p.sign.at, 4, p.sure.at, 2, fl, flats, co, corners, shared.have.at, 4 * ny, m, p.doubles, wi, p.ints, de, n, ki, k));
+            p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, de, 0, p.sign.at, 6, p.sure.at, 2, fl, flats, co, corners, shared.have.at, 4 * ny, m, p.doubles, wi, p.ints, de, n, ki, k));
         int slots = 0, below = w.minCellY * w.cellH - 1;
         Terrain.Scratch f = shared;
         if (w.aquifer) {
