@@ -1,0 +1,81 @@
+/// AskBlocks.whatItIs. Use the live material, digging, sound, fire, lighting and collision rules.
+namespace mc_proto
+
+priv fn asked_corner(x: [f64; 3]) -> str { "${asked_number(x[0])},${asked_number(x[1])},${asked_number(x[2])}" }
+
+priv fn asked_boxes(host: WorldHost, state: u32, aimed: bool) -> str {
+    let boxes: Vec<Box> = []
+    push_boxes(mut boxes, host.books.pack.facts, state, mc_world.BlockPos { x: 0, y: 0, z: 0 }, aimed)
+    if boxes.is_empty() { return "none" }
+    let lines: Vec<str> = []
+    for b in boxes.view_of() { lines.push("${asked_corner(b.lo)}:${asked_corner(b.hi)}") }
+    lines.sort()
+    std.text.join(lines, "+")
+}
+
+priv fn asked_block(host: WorldHost, state: u32, mut seen: Map<str, str>) {
+    let block: u64 = mc_world.state_block_idx(state)
+    let first: u64 = mc_rules.BLK_BASE_ID[block].to_u64()
+    let end: u64 = if block + 1u64 < mc_rules.BLK_BASE_ID.len() { mc_rules.BLK_BASE_ID[block + 1u64].to_u64() } else { worldgen.VANILLA_1211_STATE_COUNT }
+    seen.insert("states", "$first+${end - first}")
+    seen.insert("usual", "$state")
+    seen.insert("breaks-in", asked_number(vanilla_hardness(state).to_f64()))
+    seen.insert("blast", asked_number(state_blast(host.books.pack.facts, state).to_f64()))
+    seen.insert("slides", asked_number(ground_friction(host, state)))
+    let speed = mc_rules.BLOCK_SPEED[block]
+    let jump = mc_rules.BLOCK_JUMP[block]
+    if speed != 1.0f32 { seen.insert("speed", asked_number(speed.to_f64())) }
+    if jump != 1.0f32 { seen.insert("jump", asked_number(jump.to_f64())) }
+    let (_, free) = vanilla_digs(state, ITEM_AIR)
+    if !free { seen.insert("wants-tool", "1") }
+    if fire_fact(state, 16u32) { seen.insert("lava-burns", "1") }
+    if gives_place(host, state) { seen.insert("gives-way", "1") }
+    if mc_world.is_air_state(state) { seen.insert("air", "1") }
+    let reactions = ["normal", "destroy", "block", "ignore", "push_only"]
+    seen.insert("pushed", reactions[push_reaction(host, state).to_u64()].clone())
+    seen.insert("tune", tune_of(state).replace("+", ""))
+    let t = mc_rules.block_sounds(state.to_u16())
+    let events: Vec<str> = [asked_number(t.volume.to_f64()), asked_number(t.pitch.to_f64())]
+    let names = SOUND_NAMES_1211.split(" ")
+    for id in [t.breaking, t.stepping, t.placing, t.hitting, t.falling] { events.push(names[id.to_i64().to_u64()].clone()) }
+    seen.insert("sounds", std.text.join(events, ","))
+    if catch_odds(state) + burn_odds(state) > 0u32 { seen.insert("burns", "${catch_odds(state)},${burn_odds(state)}") }
+    seen.insert("item", item_name_1211(mc_rules.BLOCK_ITEM[block].to_i32()))
+}
+
+priv fn asked_block_state(host: WorldHost, state: u32, mut seen: Map<str, str>) {
+    seen.insert("light", "${host.light_props.shines(state)}")
+    seen.insert("dims", "${host.light_props.dims(state)}")
+    seen.insert("shape", asked_boxes(host, state, true))
+    seen.insert("walls", asked_boxes(host, state, false))
+    seen.insert("conducts", yes_no(conducts(host, state)))
+    seen.insert("smothers", yes_no(state_around(host.books.pack.facts, state) & FACT_SUFFOCATES != 0u16))
+    let faces: str = ""
+    for i in 0u64..6u64 { faces.push(if sturdy(host, state, i) { "1" } else { "0" }) }
+    seen.insert("full-sides", faces.clone())
+    let mask: u8 = mc_rules.path_modes(state.to_u16())
+    let paths: str = ""
+    for i in 0u8..3u8 { paths.push(if mask & (1u8 << i) != 0u8 { "1" } else { "0" }) }
+    seen.insert("mobs-walk", paths.clone())
+    let f = fluid_of(state)
+    if f.kind != 0u8 {
+        let liquid: str = if f.kind == FLUID_WATER { "water" } else { "lava" }
+        seen.insert("fluid", "${if f.source { "" } else { "flowing_" }}$liquid,${f.amount}")
+    }
+    seen.insert("ticks", yes_no(mc_world.randomly_ticks(state)))
+    let (_, free) = vanilla_digs(state, ITEM_AIR)
+    seen.insert("needs-tool", yes_no(!free))
+}
+
+fn Asking.answer_block(mut a: Asking, host: WorldHost, mut out: std.bytes.Bytes, thing: str) {
+    let name: str = thing[6u64..thing.len()].clone()
+    let .Some(base) = mc_world.block_default_state("minecraft:$name") else { out.push_byte(63u8); return }
+    let seen: Map<str, str> = Map.new<str, str>()
+    if !a.more() { asked_block(host, base, mut seen) }
+    else if a.word() == "asked=state" {
+        let state: u32 = a.number().to_u32()
+        if mc_world.state_block_idx(state) != mc_world.state_block_idx(base) { out.push_byte(63u8); return }
+        asked_block_state(host, state, mut seen)
+    } else { out.push_byte(63u8); return }
+    asked_say(seen, mut out)
+}
