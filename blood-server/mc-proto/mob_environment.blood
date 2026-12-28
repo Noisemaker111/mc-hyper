@@ -14,6 +14,8 @@ pub struct MobExposure {
     pub fallen: f32
     pub last_y: f64
     pub air: i32 = MOB_AIR
+    /// Its last tick found it in water, or proof against fire: whatever burned on it is out to nothing.
+    pub doused: bool = false
 }
 
 /// Ticks of air a mob has.
@@ -24,13 +26,35 @@ priv const MOB_AIR: i32 = 300
 /// @derived net/minecraft/world/entity/LivingEntity.canBreatheUnderwater
 priv fn breathes_water(kind: u8) -> bool { !mc_world.kind_is(mc_tick.mob_kind_entity_type(kind), mc_world.KIND_DROWNS) }
 
+/// @derived net/minecraft/world/entity/animal/WaterAnimal.handleAirSupply
+priv fn lives_in_water(kind: u8) -> bool {
+    match mc_tick.mob_kind_name(kind) {
+        "cod" | "salmon" | "tropical_fish" | "pufferfish" | "squid" | "glow_squid" | "tadpole" | "axolotl" => true,
+        _ => false,
+    }
+}
+
+/// @derived net/minecraft/world/entity/animal/axolotl/Axolotl.getMaxAirSupply
+/// @derived net/minecraft/world/entity/animal/Dolphin.getMaxAirSupply
+pub fn most_air(kind: u8) -> i32 {
+    match mc_tick.mob_kind_name(kind) {
+        "axolotl" => 6000,
+        "dolphin" => 4800,
+        _ => MOB_AIR,
+    }
+}
+
 /// Air runs out under water and comes back four times as fast above it. Every change is told, and
 /// brings a fresh look at the mob with it. Whether it is drowning.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.baseTick
 priv fn mob_breathes(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, eid: i32, kind: u8, mut e: MobExposure, under: bool) -> bool {
-    if !under && e.air >= MOB_AIR || under && breathes_water(kind) { return false }
-    e.air = if under { e.air - 1 } else { std.num.min(e.air + 4, MOB_AIR) }
+    // What lives only in water runs out of air on land instead.
+    let gasps: bool = lives_in_water(kind)
+    let short: bool = if gasps { !under } else { under && !breathes_water(kind) }
+    let most: i32 = most_air(kind)
+    if !short && e.air >= most { return false }
+    e.air = if short { e.air - 1 } else if gasps { most } else { std.num.min(e.air + 4, most) }
     let drowns: bool = e.air <= -20
     if drowns { e.air = 0 }
     let out = std.bytes.Bytes.with_capacity(12u64)
@@ -157,7 +181,8 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.mech.mob_exposure.push(MobExposure { mob_id: 0, fire_ticks: 0, fallen: 0.0f32, last_y: 0.0 })
         }
         let held: MobExposure = host.mech.mob_exposure[mi]
-        let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: y } }
+        let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: y, air: most_air(kind) } }
+        let cooling: u8 = mv.hurt_cooldown[mi]
         let chunk = mc_world.ChunkPos { x: mc_world.floor_div_16(floor_f64_i32(x)), z: mc_world.floor_div_16(floor_f64_i32(z)) }
         if host.chunk_index.lookup(chunk).is_none() { continue }
         if y < MOB_VOID_FLOOR {
@@ -183,7 +208,8 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let went: f64 = if wet || (facts & FACT_COBWEB) != 0u16 { 0.0 } else { y - e.last_y }
         e.last_y = y
 
-        let lava: bool = mc_world.is_lava_state(feet) || mc_world.is_lava_state(head)
+        // As Java, nothing feels lava on the tick it comes into the world.
+        let lava: bool = mv.lived[mi] > 0u32 && (mc_world.is_lava_state(feet) || mc_world.is_lava_state(head))
         let flame: bool = mc_world.is_fire_state(feet) || mc_world.is_fire_state(head)
         if wet {
             e.fire_ticks = 0
@@ -194,10 +220,11 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
                 e.fire_ticks = 160
             }
         }
-        // The fireproof are alight for a quarter of the time, and it takes nothing from them.
+        // Fire is out again on the fireproof by their next tick, and takes nothing from them.
         let proof: bool = mc_world.entity_is(mc_tick.mob_kind_entity_type(kind), "i")
         let beat: bool = !proof && e.fire_ticks > 0 && e.fire_ticks % 20 == 0
-        if e.fire_ticks > 0 { e.fire_ticks = std.num.max(e.fire_ticks - (if proof { 4 } else { 1 }), 0) }
+        if e.fire_ticks > 0 { e.fire_ticks = std.num.max(e.fire_ticks - (if proof { e.fire_ticks } else { 1 }), 0) }
+        e.doused = wet || proof
         let drowning: bool = mob_breathes(mut slots, mut host, mi, eid, kind, mut e, under_water(host, DIM_OVERWORLD, x, y + mob_height(kind) * 0.85, z))
         host.mech.mob_exposure[mi] = e
 
@@ -214,6 +241,9 @@ pub fn step_mob_environment(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         if beat && !lava { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_ON_FIRE) }
         if (facts & FACT_CACTUS) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_CACTUS) }
         if grounded && (ground & FACT_MAGMA) != 0u16 { scorch(mut slots, mut host, mi, eid, 1.0f32, DAMAGE_TYPE_HOT_FLOOR) }
+        // Java counts a tick off a blow's wait after the tick's own blows have landed.
+        let after = host.mobs.mobs.view_of_mut()
+        if after.hurt_cooldown[mi] > cooling { after.hurt_cooldown[mi] -= 1u8 }
     }
 }
 
@@ -244,7 +274,7 @@ pub fn set_mob_alight(mut host: WorldHost, mi: u64, ticks: i32) {
     }
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     let held: MobExposure = host.mech.mob_exposure[mi]
-    let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: host.mobs.mobs.view_of().y[mi] } }
+    let e: MobExposure = if held.mob_id == eid { held } else { MobExposure { mob_id: eid, fire_ticks: 0, fallen: 0.0f32, last_y: host.mobs.mobs.view_of().y[mi], air: most_air(host.mobs.mobs.view_of().kind[mi]) } }
     e.fire_ticks = std.num.max(e.fire_ticks, ticks)
     host.mech.mob_exposure[mi] = e
 }
