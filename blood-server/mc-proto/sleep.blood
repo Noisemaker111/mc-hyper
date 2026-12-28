@@ -201,6 +201,22 @@ priv fn find_bed_stand_up(host: WorldHost, dim: u8, head_pos: mc_world.BlockPos,
     .None
 }
 
+/// Where somebody rises beside a respawn anchor: on its level, then below, then above, then on top of it.
+///
+/// @derived net/minecraft/world/level/block/RespawnAnchorBlock.findStandUpPosition
+fn find_anchor_stand_up(host: WorldHost, dim: u8, anchor: mc_world.BlockPos) -> Option<(f64, f64, f64)> {
+    let round: [(i32, i32); 8] = [(0, -1), (-1, 0), (0, 1), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+    for careful in [true, false] {
+        for y in [0i32, -1i32, 1i32] { for (x, z) in round {
+            let at: mc_world.BlockPos = off(anchor, x, y, z)
+            if safe_to_stand(host, dim, at, careful) is .Some(high) { return .Some((at.x.to_f64() + 0.5, high, at.z.to_f64() + 0.5)) }
+        } }
+        let top: mc_world.BlockPos = step(anchor, UP)
+        if safe_to_stand(host, dim, top, careful) is .Some(high) { return .Some((top.x.to_f64() + 0.5, high, top.z.to_f64() + 0.5)) }
+    }
+    .None
+}
+
 /// How high a player's feet would be in this block, if they fit there.
 ///
 /// @derived net/minecraft/world/entity/vehicle/DismountHelper.findSafeDismountLocation
@@ -290,6 +306,7 @@ pub fn try_use_bed(
         slots[actor_idx].conn.respawn_pos = .Some(head_pos)
         slots[actor_idx].conn.respawn_dim = dim
         slots[actor_idx].conn.respawn_yaw = slots[actor_idx].conn.yaw
+        slots[actor_idx].conn.respawn_forced = false
         let msg = encode_system_translated("block.minecraft.set_spawn")
         send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, msg.view_of())
     }

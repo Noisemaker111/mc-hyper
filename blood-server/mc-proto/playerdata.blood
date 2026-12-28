@@ -322,6 +322,7 @@ pub fn load_playerdata(mut conn: ConnState, dir: str, mut books: BookStore) -> b
         conn.respawn_pos = .Some(mc_world.BlockPos { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() })
         conn.respawn_yaw = (pd_float(data, "SpawnAngle") ?? 0.0).to_f32()
         conn.respawn_dim = dimension_named(pd_str(data, "SpawnDimension"))
+        conn.respawn_forced = (pd_int(data, "SpawnForced") ?? 0i64) != 0i64
     }
     if data.find_index("LastDeathLocation") is .Some(_) {
         let died = compound_at(data, "LastDeathLocation")
@@ -581,7 +582,7 @@ pub fn player_tags(conn: ConnState, move data: anvil.NbtCompound, mut books: Boo
         data.set("SpawnY", anvil.NbtTag.Int { v: bed.y })
         data.set("SpawnZ", anvil.NbtTag.Int { v: bed.z })
         data.set("SpawnAngle", anvil.NbtTag.Float { v: conn.respawn_yaw })
-        if !data.contains("SpawnForced") { data.set("SpawnForced", anvil.NbtTag.Byte { v: 0i8 }) }
+        data.set("SpawnForced", anvil.NbtTag.Byte { v: if conn.respawn_forced { 1i8 } else { 0i8 } })
         data.set("SpawnDimension", anvil.NbtTag.String { v: dim_resource_name(conn.respawn_dim) })
     } else {
         for key in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnForced", "SpawnDimension"] { if data.find_index(key) is .Some(at) { let _ = try data.entries.remove(at) } }

@@ -1,0 +1,33 @@
+/// What a block that holds something keeps, saves and tells, as AskHolders asks it.
+namespace mc_proto
+
+fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("block-entity/") && !thing.starts_with("block-entity-tick/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    if asked_word(words, "ticks") != "0" { return false }
+    let holds: str = asked_word(words, "holds").replace("%20", " ").replace("%25", "%")
+    let state: u32 = level_whole(asked_word(words, "state")).to_u64().to_u32()
+    let middle = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let at: mc_world.BlockPos = middle
+    for up in 0i32..3i32 { if peek(host, DIM_OVERWORLD, off(middle, 0, up, 0)) == state { at = off(middle, 0, up, 0); break } }
+    if holds != "{}" {
+        let .Some(tags) = read_snbt(holds) else { out.push_byte(63u8); return true }
+        if !install_block_data(tags, state, DIM_OVERWORLD, at, mut host) { out.push_byte(63u8); return true }
+    }
+    let seen: Map<str, str> = Map.new()
+    if tile_data(DIM_OVERWORLD, at, mut host) is .Some(kept) {
+        for e in kept.entries.view_of() {
+            if e.name == "components" || e.name == "id" || e.name == "x" || e.name == "y" || e.name == "z" { continue }
+            asked_flat_one("saved.${e.name}", e.tag, mut seen)
+        }
+    }
+    let told = told_of_block(mut host, DIM_OVERWORLD, at)
+    seen.insert("tells", "${told.is_some()}")
+    if told is .Some((_, tag)) { for e in tag.entries.view_of() { asked_flat_one("told.${e.name}", e.tag, mut seen) } }
+    asked_say(seen, mut out)
+    host.block_entities.empty_at(at)
+    keep_pack_tile(mut host, at, .None)
+    host.block_entities = BlockEntityStore.new()
+    true
+}

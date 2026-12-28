@@ -56,12 +56,12 @@ priv fn untouched_tag(type_id: u8, release: i32) -> Option<anvil.NbtCompound> {
     .None
 }
 
-/// Whoever is told of a changed block is told right after of its block entity, if that has anything to say.
+/// What clients are told of the block entity at `pos`; none for a block that has none, or whose tells them nothing.
 ///
-/// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
-pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
-    let .Some(type_id) = host.books.pack.blocks.block_entity_type(peek(host, dim, pos)) else { return }
-    let .Some(tag) = untouched_tag(type_id, host.books.pack.blocks.release) else { return }
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.getUpdateTag
+fn told_of_block(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) -> Option<(u8, anvil.NbtCompound)> {
+    let .Some(type_id) = host.books.pack.blocks.block_entity_type(peek(host, dim, pos)) else { return .None }
+    let .Some(tag) = untouched_tag(type_id, host.books.pack.blocks.release) else { return .None }
     if tile_data(dim, pos, mut host) is .Some(kept) {
         for e in kept.entries.view_of() { if client_sees(type_id, e.name) { tag.set(e.name.clone(), e.tag.clone()) } }
     }
@@ -73,6 +73,14 @@ pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: 
         data.push("entity", anvil.NbtTag.Compound { compound: move pig })
         tag.push("SpawnData", anvil.NbtTag.Compound { compound: move data })
     }
+    .Some((type_id, move tag))
+}
+
+/// Whoever is told of a changed block is told right after of its block entity, if that has anything to say.
+///
+/// @derived net/minecraft/server/level/ChunkHolder.broadcastBlockEntityIfNeeded
+pub fn tell_block_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+    let .Some((type_id, tag)) = told_of_block(mut host, dim, pos) else { return }
     // A trial spawner nobody set up makes up its mind on its first tick and says so.
     if type_id == 42u8 && tag.is_empty() { host.updates.spawners.push((dim, pos)) }
     send_block_entity(mut slots, dim, pos, type_id, move tag)

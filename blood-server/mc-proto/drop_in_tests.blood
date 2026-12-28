@@ -239,6 +239,26 @@ test "playerdata_keeps_what_the_server_does_not_change" {
     }
 }
 
+test "a bed slept in and the last death are there again after leaving" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("pd")?
+        let conn = new_conn_state(1u64, 1, 0.0, 64.0, 0.0)
+        conn.uuid = offline_player_uuid("Alice")
+        let _new = load_playerdata(mut conn, "pd", mut BookStore {})
+        conn.respawn_pos = .Some(mc_world.BlockPos { x: 3, y: 65, z: -7 })
+        conn.respawn_yaw = 90.0f32
+        conn.last_death = .Some((DIM_NETHER, mc_world.BlockPos { x: -12, y: 31, z: 200 }))
+        assert(save_playerdata(conn, "pd", mut BookStore {}))
+
+        let back = new_conn_state(2u64, 2, 0.0, 64.0, 0.0)
+        back.uuid = conn.uuid.clone()
+        assert(load_playerdata(mut back, "pd", mut BookStore {}))
+        assert(back.respawn_pos == conn.respawn_pos)
+        assert(back.respawn_yaw == 90.0f32)
+        assert(back.last_death == conn.last_death)
+    }
+}
+
 test "a_stored_chunk_that_cannot_be_read_is_kept_before_it_is_saved_over" {
     provide { std.sys.Host, std.os.Libc, jvm.AotBridgeC, jvm.HostLibs.None } {
     provide { std.sys.MemFs } {

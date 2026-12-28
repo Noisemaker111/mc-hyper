@@ -166,13 +166,36 @@ fn WorldHost.spawn_place(mut host: WorldHost, salt: i32) -> (f64, f64, f64) need
     (host.spawn_x, host.spawn_y, host.spawn_z)
 }
 
-/// Beside the bed this player last slept in, while it still stands.
+/// Beside the bed or the charged anchor this player last chose, while it still stands, and which way they look there. An anchor
+/// is a charge the poorer for it. A place a command chose needs neither, only room.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.findRespawnAndUseSpawnBlock
-priv fn own_bed(host: WorldHost, conn: ConnState) -> Option<(f64, f64, f64)> {
+priv fn own_place(mut host: WorldHost, conn: ConnState) -> Option<(f64, f64, f64, f32)> needs { std.sys.Fs } {
     let .Some(pos) = conn.respawn_pos else { return .None }
-    if conn.respawn_dim != DIM_OVERWORLD || kind_of(peek(host, DIM_OVERWORLD, pos)) != KIND_BED { return .None }
-    find_bed_stand_up(host, DIM_OVERWORLD, pos, conn.respawn_yaw)
+    let dim: u8 = conn.respawn_dim
+    for dx in [-3i32, 3i32] { for dz in [-3i32, 3i32] {
+        let _ = host.ensure_chunk_loaded_in_dim(dim, off(pos, dx, 0, dz).chunk_pos())
+    } }
+    let state: u32 = peek(host, dim, pos)
+    let charges: i32 = if short_name(state) == "respawn_anchor" { number_prop(state, "charges") } else { 0 }
+    if short_name(state) == "respawn_anchor" && dim == DIM_NETHER && (conn.respawn_forced || charges > 0) {
+        let .Some((x, y, z)) = find_anchor_stand_up(host, dim, pos) else { return .None }
+        if !conn.respawn_forced { change_in(mut host, dim, pos, shape_with(state, "charges", "${charges - 1}"), 3u32) }
+        return .Some((x, y, z, looks_at(pos, x, z)))
+    }
+    if kind_of(state) == KIND_BED && dim == DIM_OVERWORLD {
+        let .Some((x, y, z)) = find_bed_stand_up(host, dim, pos, conn.respawn_yaw) else { return .None }
+        return .Some((x, y, z, looks_at(pos, x, z)))
+    }
+    if !conn.respawn_forced || !room_to_rise(state) || !room_to_rise(peek(host, dim, step(pos, UP))) { return .None }
+    .Some((pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.1, pos.z.to_f64() + 0.5, conn.respawn_yaw))
+}
+
+/// @derived net/minecraft/world/level/block/Block.isPossibleToRespawnInThis
+priv fn room_to_rise(state: u32) -> bool {
+    let name: str = short_name(state)
+    if name.ends_with("_sign") || name.ends_with("_banner") || name.ends_with("_pressure_plate") { return true }
+    !mc_world.blocks_motion(state) && fluid_of(state).kind == 0u8
 }
 
 /// Takes every entity out of this client's view, and this player out of everybody else's, as a body
@@ -253,21 +276,27 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     slots[si].conn.exhaustion = 0.0f32
     slots[si].conn.yaw = 0.0f32
     slots[si].conn.pitch = 0.0f32
-    let bed: Option<(f64, f64, f64)> = own_bed(host, slots[si].conn)
-    if bed.is_none() && slots[si].conn.respawn_pos.is_some() {
+    let chosen: Option<(f64, f64, f64, f32)> = own_place(mut host, slots[si].conn)
+    let dim: u8 = if chosen.is_some() { slots[si].conn.respawn_dim } else { DIM_OVERWORLD }
+    if chosen.is_none() && slots[si].conn.respawn_pos.is_some() {
         slots[si].conn.respawn_pos = .None
+        slots[si].conn.respawn_dim = DIM_OVERWORLD
+        slots[si].conn.respawn_forced = false
         send_packet(mut slots[si].conn, S2C_GAME_EVENT, encode_game_event(GAME_EVENT_NO_RESPAWN_BLOCK, 0.0f32).view_of())
     }
-    let (x, y, z) = bed ?? host.spawn_place(slots[si].conn.entity_id)
-    if bed.is_some() && slots[si].conn.respawn_pos is .Some(pos) { slots[si].conn.yaw = looks_at(pos, x, z) }
-    if slots[si].conn.dimension != DIM_OVERWORLD {
-        transition_player_dimension(mut slots, si, DIM_OVERWORLD, x, y, z, mut host)
+    let (x, y, z, yaw): (f64, f64, f64, f32) = if chosen is .Some(place) { place } else {
+        let (sx, sy, sz) = host.spawn_place(slots[si].conn.entity_id)
+        (sx, sy, sz, 0.0f32)
+    }
+    slots[si].conn.yaw = yaw
+    if slots[si].conn.dimension != dim {
+        change_worlds(mut slots, si, dim, x, y, z, mut host, true)
         send_own_abilities(mut slots[si].conn)
         return
     }
 
     leave_view(mut slots, si, host)
-    let resp = encode_respawn_for_dim(0, "minecraft:overworld", host.seed, slots[si].conn.game_mode.to_u8(), 0u8, host.rules.flat, slots[si].conn.last_death)
+    let resp = encode_respawn_for_dim(dim_registry_type_id(dim), dim_resource_name(dim), host.seed, slots[si].conn.game_mode.to_u8(), 0u8, host.rules.flat && dim == DIM_OVERWORLD, slots[si].conn.last_death)
     send_packet(mut slots[si].conn, S2C_RESPAWN, resp.view_of())
     slots[si].conn.x = x
     slots[si].conn.y = y
@@ -279,7 +308,7 @@ pub fn handle_player_perform_respawn(mut slots: Vec<SessionSlot>, si: u64, mut h
     write_f64_be(mut pos, x)
     write_f64_be(mut pos, y)
     write_f64_be(mut pos, z)
-    write_f32_be(mut pos, 0.0f32)
+    write_f32_be(mut pos, yaw)
     write_f32_be(mut pos, 0.0f32)
     pos.push_byte(0u8)
     write_varint(mut pos, slots[si].conn.teleport_id)
