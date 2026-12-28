@@ -156,6 +156,7 @@ public final class StructureTables {
         GroundTables.one("HOLD_LIKES", "u64", "The biomes a stronghold is moved to when one is near.", Long.parseLong(mask(names, liked)));
         for (String s : new String[]{"IGLOO_CHEST", "SHIPWRECK_MAP", "SHIPWRECK_TREASURE", "SHIPWRECK_SUPPLY", "UNDERWATER_RUIN_BIG", "UNDERWATER_RUIN_SMALL", "OCEAN_RUIN_WARM_ARCHAEOLOGY", "OCEAN_RUIN_COLD_ARCHAEOLOGY", "RUINED_PORTAL"}) PieceSteps.loot((net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable>) net.minecraft.world.level.storage.loot.BuiltInLootTables.class.getField(s).get(null));
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.BURIED_TREASURE); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.DESERT_PYRAMID_ARCHAEOLOGY);
+        PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.SPAWN_BONUS_CHEST);
         ClimateTables.source = "storage/loot/BuiltInLootTables";
         ClimateTables.array("LOOTS", "str", "What chests and their like are filled from.", PieceSteps.loot.stream().map(s -> "\"minecraft:" + s + '"').toList());
         for (String s : PieceSteps.loot) GroundTables.one("LOOT_" + s.replaceAll("^chests/", "").replace('/', '_').toUpperCase(), "u64", "Its place among them.", PieceSteps.loot.indexOf(s));
