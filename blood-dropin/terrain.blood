@@ -1186,3 +1186,90 @@ priv fn at_point(g: [i32], code: [i32], k: [f64], regions: [i32], noise: [i32], 
     run(g, code, k, regions, noise, tab, perm, sp, sf, flats, none[0..1], 0, r, 1, mut m, mut w)
     m[b + 3 * cap]
 }
+
+/// Kinds of blocks beside air a section may hold here: with air they fill the game's first palette, 4 bits a block.
+const PALETTE: u64 = 15
+/// Ints per section in `kinds`: how many, then id, first block and number of blocks of each.
+const KIND_ROW: u64 = 46
+
+/// What the game's writes of a chunk's blocks leave behind, for sections that were all air. `ids` is what `fill_blocks` made (0 is never written).
+/// `raw`: 256 words a section, 4 bits a block: 0 air, else the kind's place in the order the loop meets them. `kinds`: see KIND_ROW.
+/// `traits[id]`: 1 stops the first height map, 2 the second, 4 holds a fluid. `tops`: per map and column (x, z) the place in `ids` of the
+/// highest block that stops it, or -1. `marks`: places in `ids` of the blocks that ask for a fluid update. Returns their number, or -1 when
+/// a section has more kinds, or there are more marks, than fit.
+/// @derived net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.setBlockState
+/// @derived net/minecraft/world/level/levelgen/Heightmap.update
+pub fn fill_sections(g: [i32], ids: [u8], traits: [u8], mut raw: [i64], mut kinds: [i32], mut tops: [i32], mut marks: [i32]) -> i64
+    requires traits.len() == 128 && tops.len() == 512
+{
+    let cw = u(g[4])
+    let area = cw * cw
+    let rows = u(g[10]) * u(g[5])
+    let sections = rows / 16
+    let i: u64 = 0
+    while i < raw.len() { raw[i] = 0; i += 1 }
+    i = 0
+    while i < kinds.len() { kinds[i] = 0; i += 1 }
+    for t in 0u64..512u64 { tops[t] = -1 }
+    let total: i64 = 0
+    let at: u64 = 0
+    // the place of each id in each section's palette
+    let palettes: [[u8; 128]; 32] = [[0; 128]; 32]
+    if sections > 32 { return -1 }
+    for cx in 0u64..u(g[8]) {
+        for cz in 0u64..u(g[9]) {
+            let open: u64 = 2 * area
+            for t in 0u64..rows {
+                let y = rows - 1 - t
+                let s = y / 16
+                let words = s * 256 + (y & 15) * 16 + cz * cw
+                let a = ids[at]
+                let mixed: u8 = 0
+                for j in 0u64..area { mixed |= ids[at + j] ^ a }
+                if mixed == 0 && (a & 127) == 0 { at += area; continue }
+                if mixed == 0 && (a & 128) == 0 && open == 0 && palettes[s][a.to_u64()] != 0 {
+                    let p = palettes[s][a.to_u64()].to_u64()
+                    kinds[s * KIND_ROW + p * 3] += area.to_i32()
+                    let line = ((p * 0x1111111111111111) & ((1 << (4 * cw)) - 1)) << (4 * cx * cw)
+                    for z in 0u64..cw { raw[words + z] |= line.cast_signed() }
+                    at += area
+                    continue
+                }
+                for j in 0u64..area {
+                    let full = ids[at + j]
+                    let id = (full & 127).to_u64()
+                    if id == 0 { continue }
+                    let x = cx * cw + j / cw
+                    let z = cz * cw + j % cw
+                    let p = palettes[s][id].to_u64()
+                    if p == 0 {
+                        p = u(kinds[s * KIND_ROW]) + 1
+                        if p > PALETTE { return -1 }
+                        kinds[s * KIND_ROW] = p.to_i32()
+                        palettes[s][id] = p.to_u8()
+                        kinds[s * KIND_ROW + p * 3 - 2] = id.to_i32()
+                        kinds[s * KIND_ROW + p * 3 - 1] = ((y & 15) * 256 + z * 16 + x).to_i32()
+                    }
+                    kinds[s * KIND_ROW + p * 3] += 1
+                    raw[s * 256 + (y & 15) * 16 + z] |= (p << (4 * x)).cast_signed()
+                    if open > 0 {
+                        for h in 0u64..2u64 {
+                            if (traits[id].to_u64() >> h & 1) != 0 && tops[h * 256 + x * 16 + z] < 0 {
+                                tops[h * 256 + x * 16 + z] = (at + j).to_i32()
+                                open -= 1
+                            }
+                        }
+                    }
+                    if full >= 128 && (traits[id] & 4) != 0 {
+                        if total >= marks.len().to_i64() { return -1 }
+                        marks[total.cast_unsigned()] = (at + j).to_i32()
+                        total += 1
+                    }
+                }
+                at += area
+            }
+        }
+    }
+    total
+}

@@ -28,6 +28,8 @@ final class TerrainNative {
     static native long surface(long g, long ng, long code, long nCode, long k, long nk, long regions, long nr, long noise, long nn, long tab, long nt, long perm, long np,
         long sp, long ns, long sf, long nf, long r, long nrr, long outs, long no, long columns, long nco, long keep, long nke, long m, long nm, long w, long nw, long levels, long nl);
 
+    static native long sections(long g, long ng, long ids, long ni, long traits, long nt, long raw, long nr, long kinds, long nk, long tops, long nto, long marks, long nm);
+
     /** Direct memory with its address, in elements of one size. */
     static final class Mem {
         final ByteBuffer b;

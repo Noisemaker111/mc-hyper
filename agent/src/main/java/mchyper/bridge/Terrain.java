@@ -22,14 +22,122 @@ public final class Terrain {
 
     /** True: the game's per-block calls are skipped and blocks come from {@link #next}. False: stock runs and is compared. */
     public final boolean live;
-    private final byte[] ids;
-    private final Object[] states;
+    /** What each id is; null stands for {@link #block}, the generator's default. */
+    public final Object[] states;
+    public final Object block;
+    /** The lowest block, how many blocks high, and the cells' size. */
+    public final int minY, rows, cellW, cellH;
+    /** Whether mods hook the game's block rule, and must be asked for every block. */
+    public final boolean hooked;
+    /** Set by {@link Fills}: the chunk was all air when its filling began. */
+    public boolean untouched;
+    private final World world;
+    private final Scratch room;
+    /** The blocks for the game's own loop; until {@link #ids} they are only in Blood's memory. */
+    private byte[] ids;
+    private final int blocks;
     private int at, id;
     private String wrong;
 
     private final TerrainChunk chunk;
 
-    private Terrain(boolean live, byte[] ids, Object[] states, TerrainChunk chunk) { this.live = live; this.ids = ids; this.states = states; this.chunk = chunk; }
+    private Terrain(boolean live, World w, Scratch room, TerrainChunk chunk) {
+        this.live = live; this.world = w; this.room = room; this.chunk = chunk;
+        states = w.states; block = w.block; minY = w.minCellY * w.cellH; rows = w.cellsY * w.cellH; cellW = w.cellW; cellH = w.cellH; blocks = 256 * rows; hooked = asked;
+    }
+
+    // ------------------------------------------------------------------ the chunk written whole
+
+    /** Writes a chunk's blocks in place of the game's loop (src/game/.../HyperFill). */
+    public interface Fills {
+        boolean whole(Terrain t, Object noise, Object chunk) throws Throwable;
+        void check(Terrain t, Object noise, Object chunk) throws Throwable;
+    }
+
+    private static volatile Fills fills;
+    private static volatile String loop;
+    /** True until the block rule is found to be the game's own, with nothing of a mod in it. */
+    private static volatile boolean asked = true;
+    private static final Set<String> WRITES = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final int NEEDED = 4;
+
+    public static void rule(boolean hooked) { asked = hooked; }
+
+    /** The patcher found the code of a class the whole writing stands in for to be the game's own (why empty), or not. */
+    public static void writes(String cls, String why) {
+        if (why.isEmpty()) WRITES.add(cls);
+        else if (loop == null) { loop = why; Log.info("new chunks are written block by block: " + why); }
+    }
+
+    /** Run by the generator's class initialiser: defines the class that writes chunks beside it. */
+    public static void define(MethodHandles.Lookup in) {
+        String why = GameClasses.all(in, "HyperFill");
+        if (why == null) try {
+            fills = (Fills) Class.forName("net.minecraft.world.level.levelgen.HyperFill", true, in.lookupClass().getClassLoader()).getDeclaredConstructor().newInstance();
+        } catch (Throwable t) { why = String.valueOf(t.getCause() != null ? t.getCause() : t); }
+        if (why != null) writes("HyperFill", why);
+    }
+
+    /** Whether the chunk is filled and the loop has nothing left to do. */
+    public static boolean whole(Terrain t, Object noise, Object chunk) {
+        if (t == null) return false;
+        try {
+            Fills f = fills;
+            if (f == null || loop != null || WRITES.size() < NEEDED) return t.live && t.leave(null);
+            if (!f.whole(t, noise, chunk)) return false;
+        } catch (Throwable e) { throw new IllegalStateException("writing a chunk whole", e); }
+        t.chunk.mchyper$terrain(null);
+        return true;
+    }
+
+    /** Called where the loop has ended. */
+    public static void check(Terrain t, Object noise, Object chunk) {
+        if (t == null || t.live || !t.untouched || SHADOW.disabled()) return;
+        try { fills.check(t, noise, chunk); } catch (Throwable e) { SHADOW.mismatch("comparing a chunk written whole: " + e); }
+    }
+
+    /** The game's loop places the blocks. */
+    public boolean leave(String why) {
+        ids();
+        if (why != null && SAID.size() < 32 && SAID.add(why)) Log.info("a chunk is written block by block: " + why);
+        return false;
+    }
+
+    public void wrong(String why) { SHADOW.mismatch(why); }
+
+    /** The blocks in the loop's order, to read and change; {@link #put} hands changes back to Blood. */
+    public byte[] ids() {
+        if (ids == null) {
+            ids = new byte[blocks];
+            ByteBuffer d = room.b.duplicate();
+            d.position(room.ids);
+            d.get(ids);
+        }
+        return ids;
+    }
+
+    public void put(byte[] ids) {
+        ByteBuffer d = room.b.duplicate();
+        d.position(room.ids);
+        d.put(ids);
+    }
+
+    public byte at(int i) { return room.b.get(room.ids + i); }
+
+    public void again() { at = 0; }
+
+    /** The id of a state a mod put in place of the game's; -1 when there is no room for it. */
+    public int id(Object state) {
+        if (state == null || state == block) return 1;
+        try { return state(world, state, Class.forName("net.minecraft.world.level.block.Blocks", false, state.getClass().getClassLoader())); } catch (Exception e) { return -1; }
+    }
+
+    /** `fill_sections` over the chunk's blocks: how many ask for a fluid update, or -1. */
+    public int sections(ByteBuffer traits, ByteBuffer raw, int words, ByteBuffer kinds, int numbers, ByteBuffer tops, ByteBuffer marks, int most) {
+        return (int) TerrainNative.done(TerrainNative.sections(room.g.at, 16, room.at0 + room.ids, blocks, Native.address(traits), 128, Native.address(raw), words, Native.address(kinds), numbers, Native.address(tops), 512, Native.address(marks), most)) - 1;
+    }
+
+    // ------------------------------------------------------------------ the chunk written by the game's loop
 
     /** The next block's state in the loop's order; null means the generator's default block, as from the game's own rule. */
     public Object next() { return states[(id = ids[at++]) & 127]; }
@@ -91,6 +199,7 @@ public final class Terrain {
         int cellW, cellH, cellsY, cellsXZ, minCellY;
         boolean aquifer;
         Object[] states;
+        Object block;
         byte[] flags = new byte[128];
         Mem global, flagMem, ore, seeds;
         Object picker;
@@ -106,7 +215,9 @@ public final class Terrain {
         /** No fluid level is known yet. */
         boolean fresh;
         ByteBuffer b;
-        long at;
+        /** The buffer's address, and its first one a cache line starts at; where in it the last chunk's blocks are. */
+        long at0, at;
+        int ids;
         Mem centre, status, q, g, columns, levels, keep;
         int slots;
         final LongSet asked = new LongSet();
@@ -126,10 +237,10 @@ public final class Terrain {
             w = world(noise, generator, random, minCellY, cellCountY);
             if (w == null) return null;
             boolean live = n > WARMUP && n % Math.min(EVERY, Shadow.every) != 0;     // shadow=all checks every chunk
-            byte[] ids = fill(w, noise, n <= WARMUP, live);
-            if (ids == null) return null;
+            if (!fill(w, noise, n <= WARMUP, live)) return null;
             SHADOW.count();
-            Terrain t = new Terrain(live, ids, w.states, (TerrainChunk) noise);
+            Terrain t = new Terrain(live, w, SCRATCH.get(), (TerrainChunk) noise);
+            if (!live) t.ids();
             t.chunk.mchyper$terrain(t);
             return t;
         } catch (Unsupported e) {
@@ -223,6 +334,7 @@ public final class Terrain {
         Class<?> blocks = Class.forName("net.minecraft.world.level.block.Blocks", true, l);
         Object air = TerrainGraph.call(constant(blocks, "AIR"), "defaultBlockState");
         w.states[0] = air;
+        w.block = TerrainGraph.call(settings, "defaultBlock");
         if (veins) {
             Class<?> vein = Class.forName(P + "OreVeinifier$VeinType", true, l);
             int[] ore = {w.program.top[1], w.program.top[2], w.program.top[3], w.program.result[1], w.program.result[2], 0, 0, 0, 0, 0, w.program.toggle};
@@ -455,7 +567,7 @@ public final class Terrain {
 
     public static void refuseHeights(String why) { Heights.refuse(why); }
 
-    private static byte[] fill(World w, Object noise, boolean check, boolean live) throws Throwable {
+    private static boolean fill(World w, Object noise, boolean check, boolean live) throws Throwable {
         TerrainGraph.Program p = w.program;
         int blocks = 256 * w.cellsY * w.cellH, side = 5, nxz = w.cellsXZ + 1, ny = w.cellsY + 1;
         int flats = Math.max(1, p.flatCount * side * side), corners = Math.max(1, p.cornerCount * nxz * nxz * ny);
@@ -464,7 +576,8 @@ public final class Terrain {
         long doubles = (long) flats + corners + p.doubles + 2L * blocks, bytes = doubles * 8 + p.ints * 4L + blocks + w.cellsXZ * w.cellsXZ * w.cellsY;
         if (s.b == null || s.b.capacity() < bytes + 64) {
             s.b = ByteBuffer.allocateDirect((int) (bytes + 64)).order(java.nio.ByteOrder.nativeOrder());
-            s.at = (Native.address(s.b) + 63) & -64L;
+            s.at0 = Native.address(s.b);
+            s.at = (s.at0 + 63) & -64L;
             s.g = new Mem(16, 4);
         }
         long fl = s.at, co = fl + flats * 8L, m = co + corners * 8L, be = m + p.doubles * 8L, de = be + blocks * 8L, wi = de + blocks * 8L, id = wi + p.ints * 4L, ki = id + blocks;
@@ -474,11 +587,11 @@ public final class Terrain {
         for (int i = 0; i < 16; i++) s.g.b.putInt(i * 4, g[i]);
         Object structures = field(noise, "beardifier");
         String shaped = shapedByMod(structures, x0, y0, z0, w.cellsY * w.cellH);
-        if (shaped != null) return stay("a mod shapes its structures through " + shaped);
-        boolean beard = beard(w, structures, s.b, (int) (be - Native.address(s.b)), x0, y0, z0);
+        if (shaped != null) { stay("a mod shapes its structures through " + shaped); return false; }
+        boolean beard = beard(w, structures, s.b, (int) (be - s.at0), x0, y0, z0);
         TerrainNative.done(TerrainNative.density(s.g.at, 16, p.code.at, p.code.n, p.k.at, p.k.n, p.regions.at, p.regions.n, p.noise.at, p.noise.n, p.tab.at, p.tab.n, p.perm.at, p.perm.n,
             p.sp.at, p.sp.n, p.sf.at, p.sf.n, p.outs.at, p.outs.n, be, beard ? blocks : 0, p.sign.at, 2, p.sure.at, 2, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells));
-        if (check) corners(w, s.b, (int) (co - Native.address(s.b)), x0, y0, z0);
+        if (check) corners(w, s.b, (int) (co - s.at0), x0, y0, z0);
         if (s.q == null) s.q = new Mem(6, 4);
         s.fresh = true;
         int slots = w.aquifer ? levels(w, noise, field(noise, "aquifer"), s, y0 - 1, de, blocks, ki, cells, m, wi, live) : 0;
@@ -486,11 +599,8 @@ public final class Terrain {
             p.sp.at, p.sp.n, p.sf.at, p.sf.n, fl, flats, co, corners, m, p.doubles, wi, p.ints, de, blocks, ki, cells, p.result[0], s.q.at, w.aquifer ? 6 : 0, y0 - 1,
             s.centre == null ? s.q.at : s.centre.at, slots * 3L, s.status == null ? s.q.at : s.status.at, slots * 2L, w.global.at, w.global.n, w.flagMem.at, w.flagMem.n,
             w.ore.at, w.ore.n, w.seeds.at, w.seeds.n, w.aquifer ? p.top[4] : 0, id, blocks));
-        byte[] ids = new byte[blocks];
-        ByteBuffer d = s.b.duplicate();
-        d.position((int) (id - Native.address(s.b)));
-        d.get(ids);
-        return ids;
+        s.ids = (int) (id - s.at0);
+        return true;
     }
 
     /** Whether a mod put its own structures into the game's structure density. Its code may expect the game's order of blocks, so such a chunk stays stock. */

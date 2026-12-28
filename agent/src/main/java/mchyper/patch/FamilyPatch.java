@@ -12,6 +12,7 @@ public abstract class FamilyPatch {
         new AskPatch(),
         new ClimatePatch(),
         new SavePatch(), // before the patches that write PalettedContainer again
+        new FillPatch(), // before the patches that follow what is written into PalettedContainer
         new CollidePatch(),
         new HeldPatch(),
         new LanePatch(),
