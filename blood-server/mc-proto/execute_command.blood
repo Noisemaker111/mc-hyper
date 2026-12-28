@@ -295,7 +295,12 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 at += 2u64
             },
             "in" => {
-                let .Some(dim) = parse_dimension_name(rest[0]) else { return (refused("argument.dimension.invalid", [rest[0].clone()]), false) }
+                let .Some(dim) = parse_dimension_name(rest[0]) else {
+                    if host.pack.runs() && !host.pack.side.levels.is_empty() && rest[0].contains(":") && !rest[0].starts_with("minecraft:") {
+                        if pack_console_command_raw(mut slots, line, mut host) is .Some(said) { return (said, false) }
+                    }
+                    return (refused("argument.dimension.invalid", [rest[0].clone()]), false)
+                }
                 for one in now.view_of() {
                     // A block in the nether is eight anywhere else.
                     let scale: f64 = if one.dim == DIM_NETHER && dim != DIM_NETHER { 8.0 } else if one.dim != DIM_NETHER && dim == DIM_NETHER { 0.125 } else { 1.0 }
