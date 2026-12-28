@@ -21,7 +21,7 @@ priv const LEASH_FOLLOWS: f64 = 3.0
 /// The kinds a lead holds: what is alive but the enemies (hoglins and zoglins aside), and boats.
 ///
 /// @derived net/minecraft/world/entity/Mob.canBeLeashed
-priv const NO_LEAD: str = "armor_stand player panda turtle bat villager wandering_trader tadpole cod salmon tropical_fish pufferfish blaze bogged breeze cave_spider creeper drowned elder_guardian enderman endermite evoker ghast giant guardian husk illusioner magma_cube phantom piglin piglin_brute pillager ravager shulker silverfish skeleton slime spider stray vex vindicator warden witch wither wither_skeleton zombie zombie_villager zombified_piglin ender_dragon"
+priv const NO_LEAD: str = "armor_stand player panda turtle interaction leash_knot bat villager wandering_trader tadpole cod salmon tropical_fish pufferfish blaze bogged breeze cave_spider creeper drowned elder_guardian enderman endermite evoker ghast giant guardian husk illusioner magma_cube phantom piglin piglin_brute pillager ravager shulker silverfish skeleton slime spider stray vex vindicator warden witch wither wither_skeleton zombie zombie_villager zombified_piglin ender_dragon"
 
 /// The item tags a click asks about.
 ///
@@ -142,6 +142,31 @@ priv fn has_tag(host: WorldHost, mi: u64, key: str) -> bool { (pd_int(mob_tags(h
 priv fn flag(mut host: WorldHost, mi: u64, key: str, on: bool) {
     set_mob_tag(mut host, mi, key, anvil.NbtTag.Byte { v: if on { 1i8 } else { 0i8 } })
 }
+
+/// What clients are told of the mob's tags, made anew and sent to who sees it.
+///
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn retell(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (eid, kind): (i32, u8) = (mv.id[mi], mv.kind[mi])
+    let look = look_from_tags(kind, mob_tags(host, mi), mut host.books)
+    if !look.values.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(look.values.len() + 8u64)
+        write_varint(mut out, eid)
+        out.push_bytes(look.values.view_of())
+        out.push_byte(0xffu8)
+        send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+    }
+    host.mech.looks.insert(eid, move look)
+}
+
+/// How high a mob's own voice is: a fifth either way of 1, half as high again when young.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getVoicePitch
+priv fn voice_pitch(mut host: WorldHost, c: Click) -> f32 { spread_pitch(mut host, c.mi) + (if c.age < 0 { 0.5f32 } else { 0.0f32 }) }
+
+/// Between 0.8 and 1.2, by the world's dice.
+priv fn world_pitch(mut host: WorldHost) -> f32 { 0.8f32 + next_float(mut host.dice) * 0.4f32 }
 
 priv fn owns(host: WorldHost, mi: u64, uuid: [u8]) -> bool {
     let tags = mob_tags(host, mi)
@@ -265,12 +290,10 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
                 return CLICK_CONSUME
             }
             let done: str = click_feed(mut slots, c, mut host)
-            if done != CLICK_PASS && eats_it(c) {
+            // Java asks the hand again after eating from it: the last one eaten is heard by nobody.
+            if done != CLICK_PASS && held_name(slots[c.si].conn) == c.item {
                 let sound: str = if has_tag(host, c.mi, "IsScreamingGoat") { "entity.goat.screaming.eat" } else { "entity.goat.eat" }
-                let dice = mob_dice(host, c.mi)
-                let pitch: f32 = 0.8f32 + next_float(mut dice) * 0.4f32
-                keep_dice(mut host, c.mi, dice)
-                click_sound(mut slots, c, sound, SOURCE_NEUTRAL, 1.0f32, pitch)
+                click_sound(mut slots, c, sound, SOURCE_NEUTRAL, 1.0f32, world_pitch(mut host))
             }
             done
         },
@@ -294,7 +317,12 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             let mv = host.mobs.mobs.view_of_mut()
             mv.saddled[c.mi] = 1u8
             click_sound(mut slots, c, "entity.${c.kind}.saddle", SOURCE_NEUTRAL, 0.5f32, 1.0f32)
-            show_animal(mut slots, host, c.mi, 17u8, 8, 1u8)
+            if c.kind == "pig" {
+                show_animal(mut slots, host, c.mi, 17u8, 8, 1u8)
+            } else {
+                flag(mut host, c.mi, "Saddle", true)
+                retell(mut slots, mut host, c.mi)
+            }
             take_one(mut slots, c, host)
             CLICK_CONSUME
         },
@@ -302,6 +330,7 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             if c.item != "shears" || tag_said(host, c.mi, "Pumpkin") == 0i64 { return CLICK_PASS }
             click_sound(mut slots, c, "entity.snow_golem.shear", SOURCE_PLAYERS, 1.0f32, 1.0f32)
             flag(mut host, c.mi, "Pumpkin", false)
+            retell(mut slots, mut host, c.mi)
             click_drop(mut slots, c, mut host, "carved_pumpkin", 1.7)
             wear_tool(mut slots, c, mut host, 1)
             CLICK_CONSUME
@@ -320,6 +349,7 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             keep_dice(mut host, c.mi, dice)
             click_sound(mut slots, c, if c.item == "fire_charge" { "item.firecharge.use" } else { "item.flintandsteel.use" }, SOURCE_HOSTILE, 1.0f32, pitch)
             flag(mut host, c.mi, "ignited", true)
+            retell(mut slots, mut host, c.mi)
             if c.item == "fire_charge" { take_one(mut slots, c, host) } else { wear_tool(mut slots, c, mut host, 1) }
             CLICK_CONSUME
         },
@@ -327,6 +357,7 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             if !listed(FISHES, c.item) { return CLICK_PASS }
             click_sound(mut slots, c, "entity.dolphin.eat", SOURCE_NEUTRAL, 1.0f32, 1.0f32)
             flag(mut host, c.mi, "GotFish", true)
+            retell(mut slots, mut host, c.mi)
             take_one(mut slots, c, host)
             CLICK_CONSUME
         },
@@ -340,7 +371,9 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             CLICK_SUCCESS
         },
         "ocelot" => {
-            if has_tag(host, c.mi, "Trusting") || !eats_it(c) { return click_feed(mut slots, c, mut host) }
+            // One drawn to what the player holds is on its way there; it comes to trust them instead of to love.
+            let mv = host.mobs.mobs.view_of()
+            if has_tag(host, c.mi, "Trusting") || !eats_it(c) || mv.way_x[c.mi] == 0.0 && mv.way_z[c.mi] == 0.0 { return click_feed(mut slots, c, mut host) }
             take_one(mut slots, c, host)
             if mob_roll(mut host, c.mi, 3) == 0 {
                 flag(mut host, c.mi, "Trusting", true)
@@ -381,15 +414,54 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
         "bogged" => {
             if c.item != "shears" || has_tag(host, c.mi, "sheared") { return CLICK_PASS }
             click_sound(mut slots, c, "entity.bogged.shear", SOURCE_PLAYERS, 1.0f32, 1.0f32)
-            for _ in 0i32..2i32 {
-                let cap: str = if mob_roll(mut host, c.mi, 2) == 0 { "red_mushroom" } else { "brown_mushroom" }
-                click_drop(mut slots, c, mut host, cap, 1.99)
+            let table: str = table_of_any(host.loot, "shearing/bogged")
+            let ctx = LootContext { rng: world_random(mut host.mech) }
+            for st in host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx).view_of() {
+                let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, c.x, c.y + 1.99, c.z)
+                broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
             }
             flag(mut host, c.mi, "sheared", true)
+            retell(mut slots, mut host, c.mi)
             wear_tool(mut slots, c, mut host, 1)
             CLICK_CONSUME
         },
-        "chicken" | "rabbit" | "turtle" | "bee" | "frog" | "fox" | "hoglin" | "sniffer" | "panda" | "armadillo" => click_feed(mut slots, c, mut host),
+        "chicken" | "rabbit" | "turtle" | "bee" | "frog" | "hoglin" | "panda" => click_feed(mut slots, c, mut host),
+        "fox" => {
+            let done: str = click_feed(mut slots, c, mut host)
+            if done != CLICK_PASS { click_sound(mut slots, c, "entity.fox.eat", SOURCE_NEUTRAL, 1.0f32, 1.0f32) }
+            done
+        },
+        "sniffer" => {
+            let done: str = click_feed(mut slots, c, mut host)
+            if done != CLICK_PASS { click_sound(mut slots, c, "entity.sniffer.eat", SOURCE_NEUTRAL, 1.0f32, world_pitch(mut host)) }
+            done
+        },
+        "armadillo" => {
+            if c.item == "brush" && grown {
+                click_drop(mut slots, c, mut host, "armadillo_scute", 0.0)
+                click_sound(mut slots, c, "entity.armadillo.brush", SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+                wear_tool(mut slots, c, mut host, 16)
+                return CLICK_CONSUME
+            }
+            let tags = mob_tags(host, c.mi)
+            if tags.contains("state") && !tag_is_said(tags, "state", "idle") { return CLICK_FAIL }
+            let done: str = click_feed(mut slots, c, mut host)
+            if done != CLICK_PASS { click_sound(mut slots, c, "entity.armadillo.eat", SOURCE_NEUTRAL, 1.0f32, voice_pitch(mut host, c)) }
+            done
+        },
+        "allay" => allay_click(mut slots, c, mut host),
+        "piglin" => piglin_click(mut slots, c, mut host),
+        "villager" => villager_click(mut slots, c, mut host),
+        "item_frame" | "glow_item_frame" => frame_click(mut slots, c, mut host),
+        "leash_knot" => knot_click(mut slots, c, mut host),
+        "interaction" => {
+            let held = anvil.NbtCompound.new()
+            held.push("player", anvil.NbtTag.IntArray { items: uuid_ints(slots[c.si].conn.uuid.view_of()) })
+            held.push("timestamp", anvil.NbtTag.Long { v: host.world_age })
+            set_mob_tag(mut host, c.mi, "interaction", anvil.NbtTag.Compound { compound: move held })
+            CLICK_CONSUME
+        },
+        "furnace_minecart" => if c.item == "coal" || c.item == "charcoal" { CLICK_PASS } else { CLICK_CONSUME },
         _ => CLICK_PASS,
     }
 }
@@ -405,6 +477,12 @@ priv fn tag_said(host: WorldHost, mi: u64, key: str) -> i64 { pd_int(mob_tags(ho
 /// @derived net/minecraft/world/entity/animal/MushroomCow.mobInteract
 priv fn mooshroom_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
     let grown: bool = c.age >= 0
+    if c.item == "bucket" && grown {
+        let (x, y, z) = (slots[c.si].conn.x, slots[c.si].conn.y, slots[c.si].conn.z)
+        play_named(mut slots, DIM_OVERWORLD, "entity.cow.milk", SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32, slots[c.si].conn.entity_id)
+        fill_held(mut slots, c, host, "milk_bucket")
+        return CLICK_CONSUME
+    }
     if c.item == "bowl" && grown {
         let stew: bool = mob_tags(host, c.mi).contains("stew_effects")
         fill_held(mut slots, c, host, if stew { "suspicious_stew" } else { "mushroom_stew" })
@@ -417,8 +495,7 @@ priv fn mooshroom_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHo
     if c.item == "shears" && grown {
         click_sound(mut slots, c, "entity.mooshroom.shear", SOURCE_PLAYERS, 1.0f32, 1.0f32)
         let red: bool = !tag_is_said(mob_tags(host, c.mi), "Type", "brown")
-        let mv = host.mobs.mobs.view_of_mut()
-        mv.kind[c.mi] = mc_tick.MOB_KIND_COW
+        let _ = turn_into(mut slots, mut host, c.mi, "cow", true)
         for _ in 0i32..5i32 { click_drop(mut slots, c, mut host, if red { "red_mushroom" } else { "brown_mushroom" }, 1.4) }
         wear_tool(mut slots, c, mut host, 1)
         return CLICK_CONSUME
@@ -580,13 +657,19 @@ pub fn step_leads(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] != mc_tick.MOB_LIVING || !host.preserved_entity_nbt.contains(mv.id[mi]) { continue }
-        let .Some(holder) = tied_to(mob_tags(host, mi)) else { continue }
-        let at: Option<u64> = holding(slots.view_of(), holder.view_of())
-        let .Some(si) = at else { continue }
+        if mc_tick.mob_kind_name(mv.kind[mi]) == "piglin" { step_admiring(mut slots, mut host, mi) }
         let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-        let dx: f64 = slots[si].conn.x - x
-        let dy: f64 = slots[si].conn.y - y
-        let dz: f64 = slots[si].conn.z - z
+        let to: (f64, f64, f64) = if tied_post(mob_tags(host, mi)) is .Some(post) {
+            post
+        } else {
+            let .Some(holder) = tied_to(mob_tags(host, mi)) else { continue }
+            let at: Option<u64> = holding(slots.view_of(), holder.view_of())
+            let .Some(si) = at else { continue }
+            (slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+        }
+        let dx: f64 = to.0 - x
+        let dy: f64 = to.1 - y
+        let dz: f64 = to.2 - z
         let far: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
         if far > LEASH_SNAPS {
             untie(mut slots, mut host, mi)
@@ -604,6 +687,13 @@ pub fn step_leads(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             go.way_z[mi] = dz / far
         }
     }
+}
+
+priv fn tied_post(tags: anvil.NbtCompound) -> Option<(f64, f64, f64)> {
+    let .Some(at) = tags.find_index("leash") else { return .None }
+    let .IntArray { items } = tags.entries[at].tag else { return .None }
+    if items.len() != 3u64 { return .None }
+    .Some((items[0u64].to_f64() + 0.5, items[1u64].to_f64(), items[2u64].to_f64() + 0.5))
 }
 
 priv fn signed_square(d: f64) -> f64 { if d < 0.0 { -(d * d * 0.4) } else { d * d * 0.4 } }
@@ -650,3 +740,192 @@ pub fn click_mob(mut slots: Vec<SessionSlot>, si: u64, mi: u64, offhand: bool, m
     if lead_click(mut slots, c, mut host) is .Some(done) { return done }
     mob_click(mut slots, c, mut host)
 }
+
+/// An allay takes what it is handed, to look for more of it, and gives it back to an empty hand.
+///
+/// @derived net/minecraft/world/entity/animal/allay/Allay.mobInteract
+priv fn allay_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    let held = read_stacks(mob_tags(host, c.mi), "HandItems", mut host.books)
+    let full: bool = !held.is_empty() && !held[0u64].is_empty()
+    if !full && c.item != "" {
+        let at: u64 = slots[c.si].conn.held_slot.to_u64()
+        let one: ItemStack = slots[c.si].conn.hotbar[at]
+        one.count = 1
+        let tags = mob_tags(host, c.mi)
+        set_gear(mut tags, 0u64, stack_tag(one, host.books))
+        set_mob_tag(mut host, c.mi, "HandItems", tags.entries[tags.find_index("HandItems") ?? 0u64].tag.clone())
+        set_mob_tag(mut host, c.mi, "CanPickUpLoot", anvil.NbtTag.Byte { v: 1i8 })
+        remember(mut host, c.mi, "minecraft:liked_player", anvil.NbtTag.IntArray { items: uuid_ints(slots[c.si].conn.uuid.view_of()) }, 0i64)
+        take_one(mut slots, c, host)
+        click_sound(mut slots, c, "entity.allay.item_given", SOURCE_NEUTRAL, 2.0f32, 1.0f32)
+        retell(mut slots, mut host, c.mi)
+        return CLICK_SUCCESS
+    }
+    if full && c.item == "" && !c.offhand {
+        let back: ItemStack = held[0u64]
+        set_mob_tag(mut host, c.mi, "HandItems", empty_hands())
+        forget_memory(mut host, c.mi, "minecraft:liked_player")
+        give_back(mut slots[c.si].conn, back)
+        sync_inventory(mut slots[c.si].conn, host)
+        click_sound(mut slots, c, "entity.allay.item_taken", SOURCE_NEUTRAL, 2.0f32, 1.0f32)
+        retell(mut slots, mut host, c.mi)
+        return CLICK_SUCCESS
+    }
+    CLICK_PASS
+}
+
+priv fn empty_hands() -> anvil.NbtTag {
+    let both: Vec<anvil.NbtTag> = [anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }]
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move both) }
+}
+
+priv fn memories(host: WorldHost, mi: u64) -> anvil.NbtCompound {
+    let tags = mob_tags(host, mi)
+    let .Some(at) = tags.find_index("Brain") else { return anvil.NbtCompound.new() }
+    let .Compound { compound: brain } = tags.entries[at].tag else { return anvil.NbtCompound.new() }
+    let .Some(m) = brain.find_index("memories") else { return anvil.NbtCompound.new() }
+    let .Compound { compound } = brain.entries[m].tag else { return anvil.NbtCompound.new() }
+    compound.clone()
+}
+
+priv fn keep_memories(mut host: WorldHost, mi: u64, move all: anvil.NbtCompound) {
+    let brain = anvil.NbtCompound.new()
+    brain.push("memories", anvil.NbtTag.Compound { compound: move all })
+    set_mob_tag(mut host, mi, "Brain", anvil.NbtTag.Compound { compound: move brain })
+}
+
+/// Puts one memory in the mob's brain, for `ttl` ticks or for good.
+///
+/// @derived net/minecraft/world/entity/ai/Brain.setMemory
+priv fn remember(mut host: WorldHost, mi: u64, key: str, move value: anvil.NbtTag, ttl: i64) {
+    let one = anvil.NbtCompound.new()
+    one.push("value", move value)
+    if ttl > 0i64 { one.push("ttl", anvil.NbtTag.Long { v: ttl }) }
+    let all = memories(host, mi)
+    all.set(key.clone(), anvil.NbtTag.Compound { compound: move one })
+    keep_memories(mut host, mi, move all)
+}
+
+priv fn forget_memory(mut host: WorldHost, mi: u64, key: str) {
+    let all = memories(host, mi)
+    let kept = anvil.NbtCompound.new()
+    for e in all.entries.view_of() { if e.name != key { kept.push(e.name.clone(), e.tag.clone()) } }
+    keep_memories(mut host, mi, move kept)
+}
+
+/// A piglin takes gold and looks it over.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.mobInteract
+priv fn piglin_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    if c.item != PIGLIN_LOVED || c.age < 0 || memories(host, c.mi).contains("minecraft:admiring_item") || memories(host, c.mi).contains("minecraft:admiring_disabled") { return CLICK_PASS }
+    let tags = mob_tags(host, c.mi)
+    set_gear(mut tags, 1u64, stack_tag(ItemStack { item_id: parse_item_name_1211(PIGLIN_LOVED) ?? 0, count: 1 }, host.books))
+    set_gear_drops(mut tags, 1u64, 2.0f32)
+    for key in ["HandItems", "HandDropChances"] {
+        if tags.find_index(key) is .Some(at) { set_mob_tag(mut host, c.mi, key, tags.entries[at].tag.clone()) }
+    }
+    remember(mut host, c.mi, "minecraft:admiring_item", anvil.NbtTag.Byte { v: 1i8 }, ADMIRES_FOR)
+    take_one(mut slots, c, host)
+    retell(mut slots, mut host, c.mi)
+    CLICK_CONSUME
+}
+
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.admireGoldItem
+priv const ADMIRES_FOR: i64 = 119i64
+
+/// A piglin done looking its gold over keeps it and throws down what it pays.
+///
+/// @derived net/minecraft/world/entity/monster/piglin/PiglinAi.stopHoldingOffHandItem
+priv fn step_admiring(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let all = memories(host, mi)
+    let .Some(at) = all.find_index("minecraft:admiring_item") else { return }
+    let .Compound { compound: one } = all.entries[at].tag else { return }
+    let left: i64 = (pd_int(one, "ttl") ?? 0i64) - 1i64
+    if left > 0i64 {
+        remember(mut host, mi, "minecraft:admiring_item", anvil.NbtTag.Byte { v: 1i8 }, left)
+        return
+    }
+    forget_memory(mut host, mi, "minecraft:admiring_item")
+    let tags = mob_tags(host, mi)
+    set_gear(mut tags, 1u64, anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() })
+    if tags.find_index("HandItems") is .Some(h) { set_mob_tag(mut host, mi, "HandItems", tags.entries[h].tag.clone()) }
+    retell(mut slots, mut host, mi)
+    if host.loot.files.is_empty() { return }
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let table: str = table_of_any(host.loot, "gameplay/piglin_bartering")
+    let ctx = LootContext { rng: world_random(mut host.mech) }
+    for st in host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx).view_of() {
+        let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y + 1.0, z)
+        broadcast_item_drop_spawn(mut slots, host.drops.last_in(DIM_OVERWORLD), mut host.mob_pkt_scratch, host.books)
+    }
+}
+
+/// A villager with nothing to sell shakes its head; one that has wares is left to the trading screen.
+///
+/// @derived net/minecraft/world/entity/npc/Villager.mobInteract
+priv fn villager_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    let tags = mob_tags(host, c.mi)
+    if tags.contains("Offers") || c.item == "villager_spawn_egg" { return CLICK_PASS }
+    if c.age >= 0 && c.offhand { return CLICK_CONSUME }
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, c.eid)
+    out.push_byte(17u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, 40)
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, c.mi, S2C_SET_ENTITY_DATA, out.view_of())
+    click_sound(mut slots, c, "entity.villager.no", SOURCE_NEUTRAL, 1.0f32, voice_pitch(mut host, c))
+    CLICK_CONSUME
+}
+
+/// Puts what is in hand in an empty frame, or turns what a full one holds.
+///
+/// @derived net/minecraft/world/entity/decoration/ItemFrame.interact
+priv fn frame_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    let tags = mob_tags(host, c.mi)
+    if (pd_int(tags, "Fixed") ?? 0i64) != 0i64 { return CLICK_PASS }
+    if !tags.contains("Item") {
+        if c.item == "" { return CLICK_CONSUME }
+        let at: u64 = slots[c.si].conn.held_slot.to_u64()
+        let one: ItemStack = slots[c.si].conn.hotbar[at]
+        one.count = 1
+        set_mob_tag(mut host, c.mi, "Item", stack_tag(one, host.books))
+        set_mob_tag(mut host, c.mi, "ItemRotation", anvil.NbtTag.Byte { v: 0i8 })
+        set_mob_tag(mut host, c.mi, "ItemDropChance", anvil.NbtTag.Float { v: 1.0f32 })
+        click_sound(mut slots, c, "entity.${if c.kind == "glow_item_frame" { "glow_item_frame" } else { "item_frame" }}.add_item", SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+        take_one(mut slots, c, host)
+    } else {
+        let turned: i64 = ((pd_int(tags, "ItemRotation") ?? 0i64) + 1i64) % 8i64
+        set_mob_tag(mut host, c.mi, "ItemRotation", anvil.NbtTag.Byte { v: turned.to_i8() })
+        click_sound(mut slots, c, "entity.${if c.kind == "glow_item_frame" { "glow_item_frame" } else { "item_frame" }}.rotate_item", SOURCE_NEUTRAL, 1.0f32, 1.0f32)
+    }
+    retell(mut slots, mut host, c.mi)
+    CLICK_CONSUME
+}
+
+/// A knot takes over the leads the player holds nearby; with none to take it comes off.
+///
+/// @derived net/minecraft/world/entity/decoration/LeashFenceKnotEntity.interact
+priv fn knot_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) -> str {
+    let uuid = uuid_ints(slots[c.si].conn.uuid.view_of())
+    let moved = false
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || abs_f64(mv.x[mi] - c.x) > 7.0 || abs_f64(mv.y[mi] - c.y) > 7.0 || abs_f64(mv.z[mi] - c.z) > 7.0 { continue }
+        let .Some(holder) = tied_to(mob_tags(host, mi)) else { continue }
+        if holder[0u64] != uuid[0u64] || holder[1u64] != uuid[1u64] || holder[2u64] != uuid[2u64] || holder[3u64] != uuid[3u64] { continue }
+        let post: Vec<i32> = [floor_i32(c.x), floor_i32(c.y), floor_i32(c.z)]
+        set_mob_tag(mut host, mi, "leash", anvil.NbtTag.IntArray { items: move post })
+        show_lead(mut slots, mi, mv.id[mi], c.eid)
+        moved = true
+    }
+    if !moved {
+        despawn_click(mut slots, c, mut host)
+    }
+    CLICK_CONSUME
+}
+
+priv fn despawn_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) { host.mobs.discard(c.mi) }
+
+priv fn floor_i32(v: f64) -> i32 { std.f64.floor(v).to_i64().to_i32() }
