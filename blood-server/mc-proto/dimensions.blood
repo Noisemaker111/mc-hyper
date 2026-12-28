@@ -1088,10 +1088,17 @@ pub fn transition_player_dimension(
     let _ = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)
 }
 
-/// Counts down portal cooldowns and advances Survival Nether-portal transition timers (80 ticks).
+/// How many ticks somebody has to stand in a Nether portal, at least one.
+///
+/// @derived net/minecraft/world/level/block/NetherPortalBlock.getPortalTransitionTime
+fn portal_delay(rules: GameRules, conn: ConnState) -> u16 {
+    let rule: str = if conn.abilities().invulnerable { "playersNetherPortalCreativeDelay" } else { "playersNetherPortalDefaultDelay" }
+    std.num.clamp(rules.number(rule), 1u64, 65535u64).to_u16()
+}
+
+/// Counts down portal cooldowns, and how long each player has stood in a Nether portal.
 ///
 /// @derived net/minecraft/world/entity/Entity.setAsInsidePortal
-/// @derived net/minecraft/world/level/block/NetherPortalBlock.getPortalTransitionTime
 priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
     for si in 0u64..slots.len() {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.is_dead { continue }
@@ -1114,7 +1121,7 @@ priv fn step_portal_cooldowns(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
         }
         if in_portal && dim != DIM_END {
             slots[si].conn.portal_wait_ticks += 1u16
-            let delay: u16 = if slots[si].conn.game_mode == 1 { 1u16 } else { 80u16 }
+            let delay: u16 = portal_delay(host.rules, slots[si].conn)
             if slots[si].conn.portal_wait_ticks >= delay {
                 slots[si].conn.portal_wait_ticks = 0u16
                 let (target_dim, dest_x, dest_y, dest_z) = scale_nether_portal_coords(

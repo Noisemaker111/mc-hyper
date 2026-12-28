@@ -93,13 +93,20 @@ priv fn picked_uuid(p: Picked, slots: Vec<SessionSlot>, host: WorldHost) -> str 
 ///
 /// @derived net/minecraft/world/entity/Entity.getStringUUID
 fn mob_uuid(host: WorldHost, id: i32) -> str {
-    let words: [i32; 4] = [0x4D43_4859, 0x4000_1211, id, id ^ 0x5A5A_1357]
+    let bytes = std.bytes.Bytes.with_capacity(16u64)
+    for w in mob_uuid_words(host, id).view_of() { write_i32_be(mut bytes, w) }
+    dashed_uuid(bytes.view_of())
+}
+
+/// The same as the four numbers it is saved as.
+///
+/// @derived net/minecraft/core/UUIDUtil.uuidToIntArray
+fn mob_uuid_words(host: WorldHost, id: i32) -> Vec<i32> {
+    let words: Vec<i32> = [0x4D43_4859, 0x4000_1211, id, id ^ 0x5A5A_1357]
     if host.preserved_entity_nbt.get_view(id) is .Some(raw) && (try anvil.decode_nbt(raw.view_of())) is .Ok(root) && root.value.find_index("UUID") is .Some(at) && root.value.entries[at].tag is .IntArray { items } && items.len() == 4u64 {
         for i in 0u64..4u64 { words[i] = items[i] }
     }
-    let bytes = std.bytes.Bytes.with_capacity(16u64)
-    for w in words { write_i32_be(mut bytes, w) }
-    dashed_uuid(bytes.view_of())
+    words
 }
 
 /// `text` cut at each `mark` that no bracket or quote holds.
