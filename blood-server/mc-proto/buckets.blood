@@ -40,7 +40,8 @@ pub fn use_bucket(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHo
         0
     }
     host.swap_dim(dim)
-    if got != 0 { swap_filled(mut slots, actor_idx, at, got, mut host) }
+    // In creative the hand keeps its bucket, and an emptied one gives none back.
+    if got != 0 && (mode != 1 || got != ITEM_BUCKET) { turn_held(mut slots[actor_idx].conn, ItemStack { item_id: got, count: 1 }, host) }
     true
 }
 
@@ -110,26 +111,4 @@ priv fn empty_bucket(mut host: WorldHost, met: RayHit, water: bool, hot: bool, w
     }
     block_sound(mut host, pos, sound_id(if water { "item.bucket.empty" } else { "item.bucket.empty_lava" }), 1.0f32, 1.0f32, who)
     true
-}
-
-/// One bucket becomes `got`: in the hand if it was the last, else wherever there is room. A
-/// creative player keeps theirs, and is given a filled one they do not have yet.
-///
-/// @derived net/minecraft/world/item/ItemUtils.createFilledResult
-priv fn swap_filled(mut slots: Vec<SessionSlot>, actor_idx: u64, at: u64, got: i32, mut host: WorldHost) {
-    let filled = ItemStack { item_id: got, count: 1 }
-    if slots[actor_idx].conn.game_mode == 1 {
-        if got == ITEM_BUCKET { return }
-        for st in slots[actor_idx].conn.hotbar.view_of() { if !st.is_empty() && st.item_id == got { return } }
-        give_item_to_slot(mut slots, actor_idx, filled, mut host)
-        return
-    }
-    slots[actor_idx].conn.hotbar[at].count -= 1
-    if slots[actor_idx].conn.hotbar[at].count <= 0 {
-        slots[actor_idx].conn.hotbar[at] = filled
-        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
-    } else {
-        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
-        give_item_to_slot(mut slots, actor_idx, filled, mut host)
-    }
 }

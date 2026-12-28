@@ -171,16 +171,26 @@ priv fn is_dirt(state: u32) -> bool {
 }
 
 /// @derived net/minecraft/world/level/block/PitcherCropBlock.randomTick
-/// @derived net/minecraft/world/level/block/PitcherCropBlock.grow
 priv fn grow_pitcher(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
-    if !crop_grows(mut host, pos, state) { return }
-    let age: i32 = std.num.min(number_prop(state, "age") + 1, 4)
-    let above: mc_world.BlockPos = step(pos, UP)
-    let room: u32 = get_block_or_air(host, above)
-    if light_for_plants(mut host, pos) < 8 || age >= 3 && !mc_world.is_air_state(room) && !same_kind(room, state) { return }
-    let next: u32 = aged(state, age)
+    if crop_grows(mut host, pos, state) { pitcher_grows(mut host, pos, state) }
+}
+
+/// Whether the pitcher crop whose foot is at `pos` can take its next step: light, and a free block over it once it is two high.
+///
+/// @derived net/minecraft/world/level/block/PitcherCropBlock.canGrow
+priv fn pitcher_has_room(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool needs { std.sys.Fs } {
+    let age: i32 = number_prop(state, "age")
+    if age >= 4 || light_for_plants(mut host, pos) < 8 { return false }
+    let room: u32 = get_block_or_air(host, step(pos, UP))
+    age < 2 || mc_world.is_air_state(room) || same_kind(room, state)
+}
+
+/// @derived net/minecraft/world/level/block/PitcherCropBlock.grow
+priv fn pitcher_grows(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    if !pitcher_has_room(mut host, pos, state) { return }
+    let next: u32 = aged(state, number_prop(state, "age") + 1)
     let _ = put_state(mut host, pos, next, SET_CLIENTS)
-    if age >= 3 { let _ = put_state(mut host, above, shape_with(next, "half", "upper"), 3u32) }
+    if number_prop(next, "age") >= 3 { let _ = put_state(mut host, step(pos, UP), shape_with(next, "half", "upper"), 3u32) }
 }
 
 /// Cactus and sugar cane stand three high and add a block every sixteen ticks.
@@ -215,7 +225,13 @@ priv fn grow_bamboo(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) nee
     if !empty_at(host, above) || light_for_plants(mut host, above) < 9 { return }
     let tall: i32 = 1
     while tall < 17 && same_kind(get_block_or_air(host, off(pos, 0, -tall, 0)), state) { tall += 1 }
-    if tall >= 16 { return }
+    if tall < 16 { lengthen_bamboo(mut host, pos, state, tall) }
+}
+
+/// Puts one more stalk on the bamboo whose top, `tall` high, is at `pos`, and moves its leaves up.
+///
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.growBamboo
+priv fn lengthen_bamboo(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, tall: i32) {
     let one: u32 = get_block_or_air(host, off(pos, 0, -1, 0))
     let two: u32 = get_block_or_air(host, off(pos, 0, -2, 0))
     let leaves: str = "small"
@@ -229,7 +245,7 @@ priv fn grow_bamboo(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) nee
     let thick: bool = shape_prop(state, "age") == "1" || same_kind(two, state)
     let last: bool = tall >= 11 && next_float(mut host.dice) < 0.25f32 || tall == 15
     let next: u32 = shape_with(shape_with(shape_with(block_named("bamboo"), "age", if thick { "1" } else { "0" }), "leaves", leaves), "stage", if last { "1" } else { "0" })
-    let _ = put_state(mut host, above, next, 3u32)
+    let _ = put_state(mut host, step(pos, UP), next, 3u32)
 }
 
 /// @derived net/minecraft/world/level/block/BambooSaplingBlock.randomTick

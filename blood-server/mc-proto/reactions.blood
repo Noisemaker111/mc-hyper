@@ -206,7 +206,7 @@ priv fn neighbor_changed(mut host: WorldHost, pos: mc_world.BlockPos, state: u32
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.tick
 priv fn block_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
     let kind: u16 = update_kind(state)
-    if kind_ticks(mut host, pos, kind, state) { return }
+    if kind_ticks(mut host, pos, kind, state) || lid_tick(mut host, pos, state) { return }
     if kind == ACTS_REPEATER {
         if diode_sides(host, pos, state) > 0 { return }
         let on: bool = diode_back(host, pos, state) > 0
@@ -600,12 +600,17 @@ priv fn tick_daylight(mut host: WorldHost) needs { std.sys.Fs } {
         let pos: mc_world.BlockPos = host.block_entities.entries[i].pos
         let state: u32 = get_block_or_air(host, pos)
         if update_kind(state) != ACTS_DAYLIGHT { continue }
-        let (_, sky) = host.light_at(DIM_OVERWORLD, pos)
-        let want: i32 = daylight_strength(host, sky.to_i32(), is_on(state, "inverted"))
-        let now: str = shape_prop(state, "power")
-        if now == "$want" { continue }
-        let _ = put_state(mut host, pos, shape_with(state, "power", "$want"), 3u32)
+        read_daylight(mut host, pos, state)
     }
+}
+
+/// Sets one detector to the sky over it.
+///
+/// @derived net/minecraft/world/level/block/DaylightDetectorBlock.updateSignalStrength
+priv fn read_daylight(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs } {
+    let (_, sky) = host.light_at(DIM_OVERWORLD, pos)
+    let want: i32 = daylight_strength(host, sky.to_i32(), is_on(state, "inverted"))
+    if shape_prop(state, "power") != "$want" { let _ = put_state(mut host, pos, shape_with(state, "power", "$want"), 3u32) }
 }
 
 /// @derived net/minecraft/world/level/block/DaylightDetectorBlock.updateSignalStrength

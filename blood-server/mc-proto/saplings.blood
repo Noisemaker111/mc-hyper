@@ -73,7 +73,22 @@ priv fn flowers_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
 /// Copies the land about `at` out, grows the tree on the copy, and puts down what is different.
 ///
 /// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature.place
-priv fn stand_tree(mut host: WorldHost, tree: u64, at: mc_world.BlockPos) -> bool {
+priv fn stand_tree(mut host: WorldHost, tree: u64, at: mc_world.BlockPos) -> bool { grow_feature(mut host, tree, at, SET_TREE, false) }
+
+/// Grows any feature of new land at `at` in the living world. `breaks` for one that knocks out the plants in its way.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature.place
+priv fn grow_feature(mut host: WorldHost, feature: u64, at: mc_world.BlockPos, flags: u32, breaks: bool) -> bool {
+    let were: Vec<u32> = lay_patch(mut host, at)
+    let grew: bool = host.groves[0u64].build(feature, at.x, at.y, at.z)
+    lift_patch(mut host, at, were.view_of(), flags, breaks)
+    grew
+}
+
+/// Copies the land about `at` onto the patch, and lends it the world's dice. What stood there is given back.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/FeaturePlaceContext.level
+priv fn lay_patch(mut host: WorldHost, at: mc_world.BlockPos) -> Vec<u32> {
     if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
     host.groves[0u64].centre_on(at.x, at.z)
     let low: i32 = std.num.max(at.y - TREE_DEPTH, mc_world.CHUNK_MIN_Y)
@@ -86,17 +101,27 @@ priv fn stand_tree(mut host: WorldHost, tree: u64, at: mc_world.BlockPos) -> boo
         if there != mc_world.AIR_STATE { host.groves[0u64].put(x, y, z, if there.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { there.to_u16() } else { mc_world.STONE_STATE.to_u16() }) }
     } } }
     host.groves[0u64].dice.old = host.dice.seed.to_i64()
-    let grew: bool = host.groves[0u64].tree(tree, at.x, at.y, at.z)
+    were
+}
+
+/// Puts what changed on the patch into the world, takes the dice back and leaves the patch empty.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/Feature.setBlock
+priv fn lift_patch(mut host: WorldHost, at: mc_world.BlockPos, were: [u32], flags: u32, breaks: bool) {
     host.dice.seed = host.groves[0u64].dice.old.to_u64()
+    let low: i32 = std.num.max(at.y - TREE_DEPTH, mc_world.CHUNK_MIN_Y)
+    let high: i32 = std.num.min(at.y + TREE_HEIGHT, mc_world.CHUNK_MAX_Y - 1)
     let i: u64 = 0u64
-    let put: Vec<(mc_world.BlockPos, u32)> = []
+    let put: Vec<(mc_world.BlockPos, u32, u32)> = []
     for y in low..=high { for z in at.z - TREE_REACH..=at.z + TREE_REACH { for x in at.x - TREE_REACH..=at.x + TREE_REACH {
         let now: u32 = host.groves[0u64].block(x, y, z).to_u32()
         let was: u32 = were[i]
         i += 1u64
-        if now != (if was.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { was } else { mc_world.STONE_STATE }) { put.push((mc_world.BlockPos { x, y, z }, now)) }
+        if now != (if was.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { was } else { mc_world.STONE_STATE }) { put.push((mc_world.BlockPos { x, y, z }, was, now)) }
         if now != 0u32 { host.groves[0u64].put(x, y, z, 0u16) }
     } } }
-    for (p, now) in put.view_of() { let _ = put_state(mut host, p, now, SET_TREE) }
-    grew
+    for (p, was, now) in put.view_of() {
+        if breaks && !mc_world.is_air_state(was) && !mc_world.is_fluid_state(was) { break_block(mut host, p, was, true) }
+        let _ = put_state(mut host, p, now, flags)
+    }
 }

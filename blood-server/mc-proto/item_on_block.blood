@@ -1,0 +1,636 @@
+/// A click on a block, in vanilla's order: the block takes the item in hand or not, then the block's own use, then what the
+/// item does to it. Tools, wax, dyes of mud, fire and bone meal are here; what goes down as a block is `placing.blood`.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
+namespace mc_proto
+
+/// A change every client and neighbour hears of, seen at once by the player who made it.
+///
+/// @derived net/minecraft/world/level/block/Block.UPDATE_ALL_IMMEDIATE
+priv const SET_NOW: u32 = 11u32
+
+/// What a click does to the block itself; true when it stops there. `lifts` for the main hand, whose click also uses a block
+/// that does not take the item.
+///
+/// @derived net/minecraft/server/level/ServerPlayerGameMode.useItemOn
+fn click_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: i32, cursor: (f32, f32, f32), state: u32, sequence: i32, lifts: bool, mut host: WorldHost) -> bool needs { std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let side: u64 = if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() }
+    if slots[actor_idx].conn.game_mode != 3 {
+        if give_to_block(mut slots, actor_idx, pos, side, cursor, state, mut host) is .Some(stops) {
+            if stops { acknowledge(mut slots[actor_idx].conn, sequence) }
+            return stops
+        }
+        if !lifts { return false }
+        if touch_block(mut slots, actor_idx, pos, side, cursor, state, mut host) is .Some(stops) {
+            if stops { reject_block_change(mut slots, actor_idx, pos, sequence, host) }
+            return stops
+        }
+    } else if !lifts { return false }
+    use_lectern(mut slots, actor_idx, pos, state, sequence, mut host) || open_block_menu(mut slots, actor_idx, pos, state, sequence, mut host)
+        || try_use_block(mut slots, actor_idx, pos, state, sequence, mut host) || use_block(mut slots, actor_idx, pos, state, sequence, mut host)
+}
+
+/// Sets a block of dimension `dim` with all that follows.
+///
+/// @derived net/minecraft/world/level/Level.setBlock
+priv fn change_in(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32, flags: u32) {
+    host.swap_dim(dim)
+    let _ = put_state(mut host, pos, state, flags)
+    host.swap_dim(dim)
+}
+
+/// @derived net/minecraft/world/level/Level.playSound
+priv fn sound_in(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, name: str, pitch: f32, except: i32) {
+    host.swap_dim(dim)
+    block_sound(mut host, pos, sound_id(name), 1.0f32, pitch, except)
+    host.swap_dim(dim)
+}
+
+/// Gives a player a stack; what does not fit falls at their feet.
+///
+/// @derived net/minecraft/world/entity/player/Inventory.add
+priv fn hand_over(mut conn: ConnState, stack: ItemStack, host: WorldHost) {
+    give_back(mut conn, stack)
+    sync_inventory(mut conn, host)
+}
+
+/// One of the held stack becomes `made`: in the hand if it was the last, else wherever there is room. In creative the hand
+/// keeps what it has, and `made` is given once.
+///
+/// @derived net/minecraft/world/item/ItemUtils.createFilledResult
+priv fn turn_held(mut conn: ConnState, made: ItemStack, host: WorldHost) {
+    if conn.game_mode == 1 {
+        for st in conn.hotbar.view_of() { if !st.is_empty() && same_item(st, made) { return } }
+        hand_over(mut conn, made, host)
+        return
+    }
+    let at: u64 = conn.held_slot.to_u64()
+    conn.hotbar[at].count -= 1
+    if conn.hotbar[at].count <= 0 {
+        conn.hotbar[at] = made
+        sync_hotbar_slot(mut conn, at, host.books)
+    } else {
+        hand_over(mut conn, made, host)
+    }
+}
+
+/// A stack of `count` of the item `name`.
+///
+/// @derived net/minecraft/world/item/ItemStack.<init>
+priv fn stack_named(name: str, count: i32) -> ItemStack { ItemStack { item_id: item_id_1211(name) ?? 0, count } }
+
+/// Whether the held stack is a potion of water.
+///
+/// @derived net/minecraft/world/item/alchemy/PotionContents.is
+priv fn is_water_bottle(held: ItemStack) -> bool { item_name_1211(held.item_id) == "potion" && potion_name(held.data.potion) == "minecraft:water" }
+
+/// @derived net/minecraft/world/level/block/Block.popResourceFromFace
+priv fn pop_from_face(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, face: u64, stack: ItemStack) {
+    if !host.rules.is_on("doTileDrops") { return }
+    let (dx, dy, dz): (i32, i32, i32) = if face == DOWN { (0, -1, 0) } else if face == UP { (0, 1, 0) } else if face == NORTH { (0, 0, -1) } else if face == SOUTH { (0, 0, 1) } else if face == WEST { (-1, 0, 0) } else { (1, 0, 0) }
+    let spread = [0.0f64; 3]
+    let ways = [dx, dy, dz]
+    for i in 0u64..3u64 { spread[i] = if ways[i] == 0 { next_double(mut host.dice) * 0.5 - 0.25 } else { ways[i].to_f64() * 0.625 } }
+    host.swap_dim(dim)
+    note_drop(mut host, stack, pos.x.to_f64() + 0.5 + spread[0], pos.y.to_f64() + 0.375 + spread[1], pos.z.to_f64() + 0.5 + spread[2])
+    host.swap_dim(dim)
+}
+
+// ---- the block takes the item ----
+
+/// What the block does with the item held out to it. `.None` when it has no use for it, `.Some(false)` when only the item's own
+/// use is left, `.Some(true)` when the click is done.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.useItemOn
+priv fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), state: u32, mut host: WorldHost) -> Option<bool> {
+    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return .None }
+    let held: ItemStack = held_stack(slots[actor_idx].conn)
+    let item: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let name: str = short_name(state)
+    if name.ends_with("cauldron") { return if use_cauldron(mut slots, actor_idx, pos, state, name, held, item, mut host) { .Some(true) } else { .None } }
+    if name.ends_with("candle_cake") {
+        if item == "flint_and_steel" || item == "fire_charge" { return .Some(false) }
+        if cursor.1 <= 0.5f32 || item != "" || !is_on(state, "lit") { return .None }
+        snuff(mut host, dim, pos, state)
+        return .Some(true)
+    }
+    if name == "candle" || name.ends_with("_candle") {
+        if item != "" || slots[actor_idx].conn.game_mode == 2 || !is_on(state, "lit") { return .None }
+        snuff(mut host, dim, pos, state)
+        return .Some(true)
+    }
+    match name {
+        "beehive" | "bee_nest" => {
+            if number_prop(state, "honey_level") < 5 || item != "shears" && item != "glass_bottle" { return .None }
+            host.swap_dim(dim)
+            if item == "shears" { pop_named(mut host, pos, "honeycomb", 3) }
+            block_sound(mut host, pos, sound_id(if item == "shears" { "block.beehive.shear" } else { "item.bottle.fill" }), 1.0f32, 1.0f32, slots[actor_idx].conn.entity_id)
+            let _ = put_state(mut host, pos, shape_with(state, "honey_level", "0"), 3u32)
+            host.swap_dim(dim)
+            if item == "shears" { wear_click(mut slots[actor_idx].conn, host) } else {
+                let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                slots[actor_idx].conn.hotbar[at].count -= 1
+                if slots[actor_idx].conn.hotbar[at].count <= 0 {
+                    slots[actor_idx].conn.hotbar[at] = stack_named("honey_bottle", 1)
+                    sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+                } else { hand_over(mut slots[actor_idx].conn, stack_named("honey_bottle", 1), host) }
+            }
+            .Some(true)
+        },
+        "cake" => {
+            if number_prop(state, "bites") != 0 || item != "candle" && !item.ends_with("_candle") { return .None }
+            spend_held(mut slots[actor_idx].conn, host.books)
+            sound_in(mut host, dim, pos, "block.cake.add_candle", 1.0f32, 0)
+            change_in(mut host, dim, pos, block_named("${item}_cake"), 3u32)
+            .Some(true)
+        },
+        "composter" => {
+            let level: i32 = number_prop(state, "level")
+            let .Some(odds) = compost_odds(held) else { return .None }
+            if level >= 8 { return .None }
+            if level < 7 {
+                let rises: bool = level == 0 && odds > 0.0f32 || next_double(mut host.dice) < odds.to_f64()
+                if rises { change_in(mut host, dim, pos, shape_with(state, "level", "${level + 1}"), 3u32) }
+                host.swap_dim(dim)
+                note_level_event(mut host, 1500, pos, if rises { 1 } else { 0 })
+                host.swap_dim(dim)
+                spend_held(mut slots[actor_idx].conn, host.books)
+            }
+            .Some(true)
+        },
+        "note_block" => if face == UP && (item.ends_with("_head") || item.ends_with("_skull")) { .Some(false) } else { .None },
+        "pumpkin" => {
+            if item != "shears" { return .None }
+            let front: u64 = if face < NORTH { opposite(facing_ahead(slots[actor_idx].conn.yaw)) } else { face }
+            sound_in(mut host, dim, pos, "block.pumpkin.carve", 1.0f32, 0)
+            change_in(mut host, dim, pos, shape_with(block_named("carved_pumpkin"), "facing", side_name(front)), SET_NOW)
+            let (dx, dz): (f64, f64) = if front == WEST { (-1.0, 0.0) } else if front == EAST { (1.0, 0.0) } else if front == NORTH { (0.0, -1.0) } else { (0.0, 1.0) }
+            host.swap_dim(dim)
+            note_drop(mut host, stack_named("pumpkin_seeds", 4), pos.x.to_f64() + 0.5 + dx * 0.65, pos.y.to_f64() + 0.1, pos.z.to_f64() + 0.5 + dz * 0.65)
+            let last: u64 = host.drops.items.len() - 1u64
+            host.drops.items[last].vx = 0.05 * dx + next_double(mut host.dice) * 0.02
+            host.drops.items[last].vy = 0.05
+            host.drops.items[last].vz = 0.05 * dz + next_double(mut host.dice) * 0.02
+            host.swap_dim(dim)
+            wear_click(mut slots[actor_idx].conn, host)
+            .Some(true)
+        },
+        "redstone_ore" | "deepslate_redstone_ore" => {
+            if !is_on(state, "lit") { change_in(mut host, dim, pos, with_flag(state, "lit", true), 3u32) }
+            .Some(!(!held.is_empty() && placing_row(held.item_id) is .Some(row) && block_would_land(slots[actor_idx].conn, pos, face, cursor, row, mut host)))
+        },
+        "respawn_anchor" => {
+            let charge: i32 = number_prop(state, "charges")
+            if charge >= 4 { return .None }
+            if item != "glowstone" { return if slots[actor_idx].conn.crossed.is_none() && !slots[actor_idx].conn.offhand.is_empty() && item_name_1211(slots[actor_idx].conn.offhand.item_id) == "glowstone" { .Some(false) } else { .None } }
+            change_in(mut host, dim, pos, shape_with(state, "charges", "${charge + 1}"), 3u32)
+            sound_in(mut host, dim, pos, "block.respawn_anchor.charge", 1.0f32, 0)
+            spend_held(mut slots[actor_idx].conn, host.books)
+            .Some(true)
+        },
+        "sweet_berry_bush" => if number_prop(state, "age") != 3 && item == "bone_meal" { .Some(false) } else { .None },
+        "tnt" => {
+            if item != "flint_and_steel" && item != "fire_charge" { return .None }
+            host.swap_dim(dim)
+            prime_tnt(mut host, pos)
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, SET_NOW)
+            host.swap_dim(dim)
+            if item == "flint_and_steel" { wear_click(mut slots[actor_idx].conn, host) } else { spend_held(mut slots[actor_idx].conn, host.books) }
+            .Some(true)
+        },
+        _ => {
+            if name != "flower_pot" && !name.starts_with("potted_") { return .None }
+            let potted: str = potted_name(item)
+            if potted == "" { return .None }
+            if name == "flower_pot" {
+                change_in(mut host, dim, pos, block_named(potted), 3u32)
+                spend_held(mut slots[actor_idx].conn, host.books)
+            }
+            .Some(true)
+        },
+    }
+}
+
+/// Wears the tool a click was made with by one.
+///
+/// @derived net/minecraft/world/item/ItemStack.hurtAndBreak
+priv fn wear_click(mut conn: ConnState, host: WorldHost) {
+    let seed: i32 = (host.world_age.to_u64() & 0xffffffu64).to_u32().to_i32() * 31 + conn.entity_id
+    wear_held(mut conn, 1, seed, host.books)
+}
+
+/// Whether the block in hand would find room where the click points.
+///
+/// @derived net/minecraft/world/item/context/BlockPlaceContext.canPlace
+priv fn block_would_land(conn: ConnState, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), row: u64, mut host: WorldHost) -> bool {
+    host.swap_dim(conn.dimension)
+    let lands: bool = lands_at(host, Placing { pos, face, hit: (cursor.0.to_f64(), cursor.1.to_f64(), cursor.2.to_f64()), yaw: conn.yaw, pitch: conn.pitch, sneaking: conn.sneaking, into: true, held: PLACING_BLOCK[row].to_u32() }) is .Some(_)
+    host.swap_dim(conn.dimension)
+    lands
+}
+
+/// The block a flower pot becomes with `item` in it; "" for what goes in none.
+///
+/// @derived net/minecraft/world/level/block/FlowerPotBlock.POTTED_BY_CONTENT
+priv fn potted_name(item: str) -> str {
+    if item == "" { return "" }
+    let potted: str = if item.ends_with("azalea") { "potted_${item}_bush" } else { "potted_${item}" }
+    if mc_world.block_default_state("minecraft:${potted}") is .Some(_) { potted } else { "" }
+}
+
+/// How likely a composter is to rise from the held item.
+///
+/// @derived net/minecraft/world/level/block/ComposterBlock.COMPOSTABLES
+priv fn compost_odds(held: ItemStack) -> Option<f32> {
+    if held.is_empty() { return .None }
+    for i in 0u64..COMPOSTABLE_ITEMS.len() { if COMPOSTABLE_ITEMS[i].to_i32() == held.item_id { return .Some(COMPOSTABLE_ODDS[i].to_f32() / 100.0f32) } }
+    .None
+}
+
+/// Puts out a candle, or the one on a cake.
+///
+/// @derived net/minecraft/world/level/block/AbstractCandleBlock.extinguish
+priv fn snuff(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) {
+    change_in(mut host, dim, pos, with_flag(state, "lit", false), SET_NOW)
+    sound_in(mut host, dim, pos, "block.candle.extinguish", 1.0f32, 0)
+}
+
+/// Fills a cauldron, takes from it, or washes something in it.
+///
+/// @derived net/minecraft/core/cauldron/CauldronInteraction.bootStrap
+priv fn use_cauldron(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, state: u32, name: str, held: ItemStack, item: str, mut host: WorldHost) -> bool {
+    let level: i32 = number_prop(state, "level")
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let empty: u32 = block_named("cauldron")
+    // What it becomes, what the hand gets, and the sound.
+    let (next, made, sound): (u32, ItemStack, str) = match item {
+        "water_bucket" => (shape_with(block_named("water_cauldron"), "level", "3"), stack_named("bucket", 1), "item.bucket.empty"),
+        "lava_bucket" => (block_named("lava_cauldron"), stack_named("bucket", 1), "item.bucket.empty_lava"),
+        "powder_snow_bucket" => (shape_with(block_named("powder_snow_cauldron"), "level", "3"), stack_named("bucket", 1), "item.bucket.empty_powder_snow"),
+        "bucket" => {
+            if name == "lava_cauldron" { (empty, stack_named("lava_bucket", 1), "item.bucket.fill_lava") }
+            else if level == 3 && name == "water_cauldron" { (empty, stack_named("water_bucket", 1), "item.bucket.fill") }
+            else if level == 3 { (empty, stack_named("powder_snow_bucket", 1), "item.bucket.fill_powder_snow") }
+            else { return false }
+        },
+        "potion" => {
+            if !is_water_bottle(held) || name != "cauldron" && name != "water_cauldron" || level == 3 { return false }
+            (shape_with(block_named("water_cauldron"), "level", "${level + 1}"), stack_named("glass_bottle", 1), "item.bottle.empty")
+        },
+        "glass_bottle" => {
+            if name != "water_cauldron" { return false }
+            let water: ItemStack = stack_named("potion", 1)
+            water.data.potion = 1
+            (lowered(state), water, "item.bottle.fill")
+        },
+        _ => {
+            if name != "water_cauldron" { return false }
+            let washed: ItemStack = held
+            washed.count = 1
+            if item.ends_with("_shulker_box") { washed.item_id = item_id_1211("shulker_box") ?? held.item_id }
+            else if item.ends_with("_banner") && held.data.banner != 0u64 {
+                let top: u32 = 0u32
+                while (held.data.banner >> (top + 10u32)) != 0u64 && top < 50u32 { top += 10u32 }
+                washed.data.banner &= ~(1023u64 << top)
+            } else if held.data.dye != 0 && (item.starts_with("leather_") || item == "wolf_armor") {
+                // Washed in the hand, all of the stack.
+                let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                slots[actor_idx].conn.hotbar[at].data.dye = 0
+                sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
+                change_in(mut host, dim, pos, lowered(state), 3u32)
+                return true
+            } else { return false }
+            (lowered(state), washed, "")
+        },
+    }
+    turn_held(mut slots[actor_idx].conn, made, host)
+    change_in(mut host, dim, pos, next, 3u32)
+    if sound != "" { sound_in(mut host, dim, pos, sound, 1.0f32, 0) }
+    true
+}
+
+/// A cauldron with one level less in it.
+///
+/// @derived net/minecraft/world/level/block/LayeredCauldronBlock.lowerFillLevel
+priv fn lowered(state: u32) -> u32 {
+    let level: i32 = number_prop(state, "level") - 1
+    if level <= 0 { block_named("cauldron") } else { shape_with(state, "level", "$level") }
+}
+
+// ---- the block's own use ----
+
+/// What a click does to a block whose use is more than the change `use_1211` lists: picking, taking out, toggling. `.None` for
+/// every other block.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.useWithoutItem
+priv fn touch_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), state: u32, mut host: WorldHost) -> Option<bool> needs { std.sys.Fs } {
+    if state.to_u64() >= worldgen.VANILLA_1211_STATE_COUNT { return .None }
+    let name: str = short_name(state)
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let mode: i32 = slots[actor_idx].conn.game_mode
+    if name.starts_with("potted_") {
+        let bare: str = name[7u64..name.len()].clone()
+        let item: str = if bare.ends_with("_bush") && bare != "dead_bush" { bare[0u64..bare.len() - 5u64].clone() } else { bare }
+        hand_over(mut slots[actor_idx].conn, stack_named(item, 1), host)
+        change_in(mut host, dim, pos, block_named("flower_pot"), 3u32)
+        return .Some(true)
+    }
+    if name.ends_with("candle_cake") {
+        if mode != 1 && slots[actor_idx].conn.food >= 20 { return .Some(false) }
+        eat_slice(mut slots[actor_idx].conn)
+        change_in(mut host, dim, pos, shape_with(block_named("cake"), "bites", "1"), 3u32)
+        host.swap_dim(dim)
+        pop_named(mut host, pos, name[0u64..name.len() - 5u64].clone(), 1)
+        host.swap_dim(dim)
+        swing_arm(mut slots, actor_idx, false, true)
+        return .Some(true)
+    }
+    match name {
+        "cave_vines" | "cave_vines_plant" | "sweet_berry_bush" => {
+            let age: i32 = number_prop(state, "age")
+            let bush: bool = name == "sweet_berry_bush"
+            if if bush { age <= 1 } else { !is_on(state, "berries") } { return .Some(false) }
+            host.swap_dim(dim)
+            if bush { pop_named(mut host, pos, "sweet_berries", 1 + java_next_int(mut host.dice, 2) + (if age == 3 { 1 } else { 0 })) } else { pop_named(mut host, pos, "glow_berries", 1) }
+            let pitch: f32 = 0.8f32 + next_float(mut host.dice) * 0.4f32
+            block_sound(mut host, pos, sound_id(if bush { "block.sweet_berry_bush.pick_berries" } else { "block.cave_vines.pick_berries" }), 1.0f32, pitch, 0)
+            let _ = put_state(mut host, pos, if bush { aged(state, 1) } else { with_flag(state, "berries", false) }, SET_CLIENTS)
+            host.swap_dim(dim)
+            .Some(true)
+        },
+        "daylight_detector" => {
+            if mode == 2 { return .Some(false) }
+            host.swap_dim(dim)
+            let turned: u32 = with_flag(state, "inverted", !is_on(state, "inverted"))
+            let _ = put_state(mut host, pos, turned, SET_CLIENTS)
+            read_daylight(mut host, pos, turned)
+            host.swap_dim(dim)
+            .Some(true)
+        },
+        "dragon_egg" => {
+            host.swap_dim(dim)
+            egg_jumps(mut host, pos, state)
+            host.swap_dim(dim)
+            .Some(true)
+        },
+        "command_block" | "chain_command_block" | "repeating_command_block" | "structure_block" | "jigsaw" => if mode == 1 && host.is_operator(slots[actor_idx].conn) { .None } else { .Some(false) },
+        "light" => {
+            // Only an operator in creative turns it; for everyone else the click stops here.
+            if mode == 1 && host.is_operator(slots[actor_idx].conn) { change_in(mut host, dim, pos, shape_with(state, "level", "${(number_prop(state, "level") + 1) % 16}"), SET_CLIENTS) }
+            .Some(true)
+        },
+        "redstone_wire" => {
+            if mode == 2 { return .Some(false) }
+            host.swap_dim(dim)
+            let turned: bool = turn_wire(mut host, pos, state)
+            host.swap_dim(dim)
+            .Some(turned)
+        },
+        "bell" => {
+            if !bell_rings(state, face, cursor.1) { return .Some(false) }
+            note_block_event(mut host, dim, pos, 1, face.to_i64().to_i32(), state)
+            host.swap_dim(dim)
+            block_sound(mut host, pos, sound_id("block.bell.use"), 2.0f32, 1.0f32, 0)
+            host.swap_dim(dim)
+            .Some(true)
+        },
+        "respawn_anchor" => {
+            if number_prop(state, "charges") == 0 { return .Some(false) }
+            if dim != DIM_NETHER {
+                change_in(mut host, dim, pos, mc_world.AIR_STATE, 3u32)
+                bad_spawn_bursts(mut host, dim, pos, true)
+                step_explosions(mut slots, mut host)
+                return .Some(true)
+            }
+            if slots[actor_idx].conn.respawn_dim != dim || slots[actor_idx].conn.respawn_pos != .Some(pos) {
+                slots[actor_idx].conn.respawn_pos = .Some(pos)
+                slots[actor_idx].conn.respawn_dim = dim
+                send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, encode_system_translated("block.minecraft.set_spawn").view_of())
+                sound_in(mut host, dim, pos, "block.respawn_anchor.set_spawn", 1.0f32, 0)
+            }
+            .Some(true)
+        },
+        _ => .None,
+    }
+}
+
+/// Where a bed or an anchor was used in a world it does not belong in, it blows up and sets fires; water at an anchor
+/// (`drinks`) spares the blocks.
+///
+/// @derived net/minecraft/world/level/block/RespawnAnchorBlock.explode
+priv fn bad_spawn_bursts(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, drinks: bool) {
+    host.swap_dim(dim)
+    let wet: bool = drinks && fluid_of(get_block_or_air(host, step(pos, UP))).kind == FLUID_WATER
+    for side in NORTH..(EAST + 1u64) {
+        let at: mc_world.BlockPos = step(pos, side)
+        let near: Fluid = fluid_of(get_block_or_air(host, at))
+        if drinks && near.kind == FLUID_WATER && (near.source || near.amount >= 2 && fluid_of(get_block_or_air(host, step(at, DOWN))).kind != FLUID_WATER) { wet = true }
+    }
+    host.swap_dim(dim)
+    host.mech.blasts.push(Blast { dim, x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 0.5, z: pos.z.to_f64() + 0.5, power: 5.0f32, source: 0, burns: true, soaked: wet })
+}
+
+/// A dragon egg touched goes to an open place near.
+///
+/// @derived net/minecraft/world/level/block/DragonEggBlock.teleport
+priv fn egg_jumps(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    for _ in 0i32..1000i32 {
+        let dx: i32 = java_next_int(mut host.dice, 16)
+        dx -= java_next_int(mut host.dice, 16)
+        let dy: i32 = java_next_int(mut host.dice, 8)
+        dy -= java_next_int(mut host.dice, 8)
+        let dz: i32 = java_next_int(mut host.dice, 16)
+        dz -= java_next_int(mut host.dice, 16)
+        let to: mc_world.BlockPos = off(pos, dx, dy, dz)
+        let .Ok(there) = try host.get_block(to) else { continue }
+        if !mc_world.is_air_state(there) { continue }
+        let _ = put_state(mut host, to, state, SET_CLIENTS)
+        let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+        return
+    }
+}
+
+/// Wire that is a cross becomes a dot and the reverse, if what is round it lets it.
+///
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.useWithoutItem
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updatesOnShapeChange
+priv fn turn_wire(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
+    let cross: bool = shape_prop(state, "north") != "none" && shape_prop(state, "south") != "none" && shape_prop(state, "west") != "none" && shape_prop(state, "east") != "none"
+    if !cross && !wire_is_dot(state) { return false }
+    let from: u32 = shape_with(block_named("redstone_wire"), "power", shape_prop(state, "power"))
+    let next: u32 = wire_connections(host, DIM_OVERWORLD, pos, if cross { from } else { wire_cross(from) })
+    if next == state { return false }
+    let _ = put_state(mut host, pos, next, 3u32)
+    for side in ROUND {
+        let at: mc_world.BlockPos = step(pos, side)
+        if (shape_prop(state, side_name(side)) != "none") != (shape_prop(next, side_name(side)) != "none") && conducts(host, get_block_or_air(host, at)) {
+            update_neighbors_at(mut host, at, next, opposite(side))
+        }
+    }
+    true
+}
+
+/// Whether a click on this face of a bell, this high, swings it.
+///
+/// @derived net/minecraft/world/level/block/BellBlock.isProperHit
+priv fn bell_rings(state: u32, face: u64, high: f32) -> bool {
+    if face < NORTH || high > 0.8124f32 { return false }
+    let along: bool = side_of(shape_prop(state, "facing")) / 2u64 == face / 2u64
+    match shape_prop(state, "attachment") {
+        "floor" => along,
+        "ceiling" => true,
+        _ => !along,
+    }
+}
+
+// ---- what the item does ----
+
+/// What the item in hand does to the block clicked, when the block did nothing itself; false leaves the click to placing.
+///
+/// @derived net/minecraft/world/item/Item.useOn
+fn use_item_on(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: i32, state: u32, sequence: i32, mut host: WorldHost) -> bool needs { std.sys.Fs } {
+    let held: ItemStack = held_stack(slots[actor_idx].conn)
+    if held.is_empty() || slots[actor_idx].conn.game_mode >= 2 { return false }
+    let item: str = item_name_1211(held.item_id)
+    let dim: u8 = slots[actor_idx].conn.dimension
+    let who: i32 = slots[actor_idx].conn.entity_id
+    let side: u64 = if face < 0 || face > 5 { UP } else { face.to_i64().to_u64() }
+    if item == "flint_and_steel" || item == "fire_charge" {
+        acknowledge(mut slots[actor_idx].conn, sequence)
+        host.swap_dim(dim)
+        let lit: bool = set_fire(mut host, pos, side, state, item == "fire_charge", who)
+        host.swap_dim(dim)
+        if lit { if item == "fire_charge" { spend_held(mut slots[actor_idx].conn, host.books) } else { wear_click(mut slots[actor_idx].conn, host) } }
+        return true
+    }
+    if item == "bone_meal" {
+        host.swap_dim(dim)
+        let fed: Option<mc_world.BlockPos> = feed(mut host, pos, side)
+        if fed is .Some(at) { note_level_event(mut host, 1505, at, 15) }
+        host.swap_dim(dim)
+        if fed is .None { return false }
+        acknowledge(mut slots[actor_idx].conn, sequence)
+        spend_held(mut slots[actor_idx].conn, host.books)
+        return true
+    }
+    if is_water_bottle(held) {
+        let name: str = short_name(state)
+        if side == DOWN || name != "dirt" && name != "coarse_dirt" && name != "rooted_dirt" { return false }
+        acknowledge(mut slots[actor_idx].conn, sequence)
+        sound_in(mut host, dim, pos, "entity.generic.splash", 1.0f32, 0)
+        turn_held(mut slots[actor_idx].conn, stack_named("glass_bottle", 1), host)
+        // The splash is thrown about by the world's dice.
+        for _ in 0i32..10i32 { let _ = next_double(mut host.dice) }
+        sound_in(mut host, dim, pos, "item.bottle.empty", 1.0f32, 0)
+        change_in(mut host, dim, pos, block_named("mud"), 3u32)
+        return true
+    }
+    let axe: bool = item.ends_with("_axe")
+    // With a shield in the other hand an axe is for blows, unless they sneak.
+    if axe && !slots[actor_idx].conn.sneaking && slots[actor_idx].conn.crossed.is_none() && !slots[actor_idx].conn.offhand.is_empty() && item_name_1211(slots[actor_idx].conn.offhand.item_id) == "shield" { return false }
+    host.swap_dim(dim)
+    let worked: Option<ToolWork> = if axe { axe_work(state) } else if item == "honeycomb" { wax_work(state) } else if item.ends_with("_shovel") { shovel_work(host, pos, side, state) } else if item.ends_with("_hoe") { hoe_work(host, pos, side, state) } else if item == "shears" { shear_work(state) } else { .None }
+    if worked is .Some(did) {
+        if did.sound != "" { block_sound(mut host, pos, sound_id(did.sound), 1.0f32, 1.0f32, who) }
+        if did.event != 0 { note_level_event(mut host, did.event, pos, 0) }
+        let _ = put_state(mut host, pos, did.next, if item == "shears" { 3u32 } else { SET_NOW })
+    }
+    host.swap_dim(dim)
+    let .Some(did) = worked else { return false }
+    acknowledge(mut slots[actor_idx].conn, sequence)
+    if did.drops != "" { pop_from_face(mut host, dim, pos, side, stack_named(did.drops, 1)) }
+    if item == "honeycomb" { spend_held(mut slots[actor_idx].conn, host.books) } else { wear_click(mut slots[actor_idx].conn, host) }
+    true
+}
+
+/// What a tool makes of a block: the new state, the sound and level event it makes, and the item it knocks loose.
+///
+/// @derived net/minecraft/world/item/context/UseOnContext
+priv struct ToolWork {
+    next: u32
+    sound: str = ""
+    event: i32 = 0
+    drops: str = ""
+}
+
+/// An axe strips bark, else scrapes copper a stage back, else takes its wax off.
+///
+/// @derived net/minecraft/world/item/AxeItem.evaluateNewBlockState
+/// @derived net/minecraft/world/level/block/WeatheringCopper.getPrevious
+priv fn axe_work(state: u32) -> Option<ToolWork> {
+    let name: str = short_name(state)
+    if mc_world.block_default_state("minecraft:stripped_${name}") is .Some(_) { return .Some(ToolWork { next: as_was("stripped_${name}", state), sound: "item.axe.strip" }) }
+    if name.starts_with("waxed_") { return .Some(ToolWork { next: as_was(name[6u64..name.len()].clone(), state), sound: "item.axe.wax_off", event: 3004 }) }
+    let .Some(age) = copper_age(name) else { return .None }
+    let newer: str = if age == 1 { name[8u64..name.len()].clone() } else if age == 2 { "exposed_${name[10u64..name.len()].clone()}" } else if age == 3 { "weathered_${name[9u64..name.len()].clone()}" } else { return .None }
+    .Some(ToolWork { next: as_was(if newer == "copper" { "copper_block" } else { newer }, state), sound: "item.axe.scrape", event: 3005 })
+}
+
+/// @derived net/minecraft/world/item/HoneycombItem.getWaxed
+priv fn wax_work(state: u32) -> Option<ToolWork> {
+    let waxed: str = "waxed_${short_name(state)}"
+    if mc_world.block_default_state("minecraft:${waxed}") is .None { return .None }
+    .Some(ToolWork { next: as_was(waxed, state), event: 3003 })
+}
+
+/// A shovel treads a path, or puts a campfire out.
+///
+/// @derived net/minecraft/world/item/ShovelItem.useOn
+priv fn shovel_work(host: WorldHost, pos: mc_world.BlockPos, side: u64, state: u32) -> Option<ToolWork> {
+    if side == DOWN { return .None }
+    match short_name(state) {
+        "grass_block" | "dirt" | "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt" => if empty_at(host, step(pos, UP)) { .Some(ToolWork { next: block_named("dirt_path"), sound: "item.shovel.flatten" }) } else { .None },
+        "campfire" | "soul_campfire" => if is_on(state, "lit") { .Some(ToolWork { next: with_flag(state, "lit", false), event: 1009 }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/world/item/HoeItem.useOn
+priv fn hoe_work(host: WorldHost, pos: mc_world.BlockPos, side: u64, state: u32) -> Option<ToolWork> {
+    let name: str = short_name(state)
+    if name == "rooted_dirt" { return .Some(ToolWork { next: block_named("dirt"), sound: "item.hoe.till", drops: "hanging_roots" }) }
+    if side == DOWN || !empty_at(host, step(pos, UP)) { return .None }
+    match name {
+        "grass_block" | "dirt_path" | "dirt" => .Some(ToolWork { next: block_named("farmland"), sound: "item.hoe.till" }),
+        "coarse_dirt" => .Some(ToolWork { next: block_named("dirt"), sound: "item.hoe.till" }),
+        _ => .None,
+    }
+}
+
+/// Shears stop a growing tip.
+///
+/// @derived net/minecraft/world/item/ShearsItem.useOn
+priv fn shear_work(state: u32) -> Option<ToolWork> {
+    match short_name(state) {
+        "kelp" | "twisting_vines" | "weeping_vines" | "cave_vines" => if number_prop(state, "age") < 25 { .Some(ToolWork { next: aged(state, 25), sound: "block.growing_plant.crop" }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Lights a campfire or a candle, else a portal or a flame before the face clicked. A fire charge sounds with two rolls of
+/// the dice, flint and steel with one.
+///
+/// @derived net/minecraft/world/item/FlintAndSteelItem.useOn
+/// @derived net/minecraft/world/item/FireChargeItem.useOn
+/// @derived net/minecraft/world/level/block/BaseFireBlock.canBePlacedAt
+priv fn set_fire(mut host: WorldHost, pos: mc_world.BlockPos, side: u64, state: u32, charge: bool, who: i32) -> bool {
+    let name: str = short_name(state)
+    let wicks: bool = (name.ends_with("campfire") || name == "candle" || name.ends_with("_candle") || name.ends_with("candle_cake")) && shape_prop(state, "lit") == "false" && !is_on(state, "waterlogged")
+    let at: mc_world.BlockPos = if wicks { pos } else { step(pos, side) }
+    let gate: Option<(Vec<mc_world.BlockPos>, u32)> = .None
+    if !wicks {
+        if !empty_at(host, at) { return false }
+        if host.tick_sched.dim != DIM_END { gate = portal_to_light(host, DIM_OVERWORLD, at) }
+        if gate is .None && !fire_can_stand(host, at) { return false }
+    }
+    let first: f32 = next_float(mut host.dice)
+    let pitch: f32 = if charge { (first - next_float(mut host.dice)) * 0.2f32 + 1.0f32 } else { first * 0.4f32 + 0.8f32 }
+    block_sound(mut host, at, sound_id(if charge { "item.firecharge.use" } else { "item.flintandsteel.use" }), 1.0f32, pitch, if charge { 0 } else { who })
+    if wicks { let _ = put_state(mut host, pos, with_flag(state, "lit", true), SET_NOW) } else if gate is .Some((cells, portal)) {
+        for p in cells.view_of() { let _ = put_state(mut host, p, portal, 18u32) }
+    } else {
+        let _ = put_state(mut host, at, fire_for(host, at, 0u32), SET_NOW)
+    }
+    true
+}

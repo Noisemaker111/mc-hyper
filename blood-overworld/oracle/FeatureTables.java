@@ -501,8 +501,7 @@ public final class FeatureTables {
             case "basalt_pillar": return put(43);
             case "weeping_vines": return put(44);
             case "huge_fungus":
-                if ((Boolean) get(c, "planted")) throw new Unported("planted fungus");
-                return put(45, id((BlockState) get(c, "validBaseState")), id((BlockState) get(c, "stemState")), id((BlockState) get(c, "hatState")), id((BlockState) get(c, "decorState")), predicate(get(c, "replaceableBlocks")));
+                return put(45, id((BlockState) get(c, "validBaseState")), id((BlockState) get(c, "stemState")), id((BlockState) get(c, "hatState")), id((BlockState) get(c, "decorState")), predicate(get(c, "replaceableBlocks")), (Boolean) get(c, "planted") ? 1 : 0);
             case "nether_forest_vegetation": return put(46, provider(get(c, "stateProvider"), true), num(c, "spreadWidth"), num(c, "spreadHeight"));
             case "twisting_vines": return put(47, num(c, "spreadWidth"), num(c, "spreadHeight"), num(c, "maxHeight"));
             case "delta_feature": return put(48, id((BlockState) get(c, "contents")), id((BlockState) get(c, "rim")), number(get(c, "size")), number(get(c, "rimSize")));
@@ -846,6 +845,19 @@ public final class FeatureTables {
         }
         ClimateTables.source = "block/grower/TreeGrower";
         ClimateTables.array("SAPLING_TREES", "u64", "What oak, spruce, birch, jungle, acacia, cherry, dark oak, mangrove and azalea saplings grow into: the place of a chance in `FEATURE_REALS`, then four saplings' tree and its rarer one, one's tree and its rarer one, and both by flowers; 0 for none.", grown);
+        List<String> fed = new ArrayList<>(), flowers = new ArrayList<>();
+        fed.add("" + placed(all.lookupOrThrow(Registries.PLACED_FEATURE).getOrThrow(net.minecraft.data.worldgen.placement.VegetationPlacements.GRASS_BONEMEAL)));
+        for (var key : List.of(net.minecraft.data.worldgen.features.CaveFeatures.MOSS_PATCH_BONEMEAL, net.minecraft.data.worldgen.features.NetherFeatures.CRIMSON_FOREST_VEGETATION_BONEMEAL, net.minecraft.data.worldgen.features.NetherFeatures.WARPED_FOREST_VEGETATION_BONEMEAL, net.minecraft.data.worldgen.features.NetherFeatures.NETHER_SPROUTS_BONEMEAL, net.minecraft.data.worldgen.features.NetherFeatures.TWISTING_VINES_BONEMEAL,
+            net.minecraft.data.worldgen.features.TreeFeatures.CRIMSON_FUNGUS_PLANTED, net.minecraft.data.worldgen.features.TreeFeatures.WARPED_FUNGUS_PLANTED, net.minecraft.data.worldgen.features.TreeFeatures.HUGE_BROWN_MUSHROOM, net.minecraft.data.worldgen.features.TreeFeatures.HUGE_RED_MUSHROOM))
+            fed.add("" + feature(all.lookupOrThrow(Registries.CONFIGURED_FEATURE).getOrThrow(key).value()));
+        for (String b : biomes) {
+            Biome v = all.lookupOrThrow(Registries.BIOME).getOrThrow(ResourceKey.create(Registries.BIOME, net.minecraft.resources.ResourceLocation.parse(b))).value();
+            var kinds = v.getGenerationSettings().getFlowerFeatures();
+            flowers.add("" + (kinds.isEmpty() ? 0 : placed(((net.minecraft.world.level.levelgen.feature.configurations.RandomPatchConfiguration) kinds.get(0).config()).feature())));
+        }
+        ClimateTables.source = "block/BonemealableBlock";
+        ClimateTables.array("BONE_MEAL_FEATURES", "u64", "What bone meal grows: grass on a grass block, then the features of moss, crimson nylium, warped nylium and its sprouts and twisting vines, crimson and warped fungus, and brown and red mushrooms.", fed);
+        ClimateTables.array("BIOME_FLOWERS", "u64", "The flower bone meal grows in each biome, as `BIOME_NAMES`; 0 for none.", flowers);
         ClimateTables.source = "levelgen/placement/PlacedFeature.placeWithContext";
         ClimateTables.array("FEATURES", "i32", "Features, their rules of placement, numbers, tests and blocks (layout: `features.blood`).", pool.stream().map(String::valueOf).toList());
         ClimateTables.array("FEATURE_REALS", "f64", "Their fractions.", reals.stream().map(ClimateTables::real).toList());

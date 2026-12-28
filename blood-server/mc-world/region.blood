@@ -570,3 +570,17 @@ pub fn WorldRegions.release(move w: WorldRegions) {
     let WorldRegions { buckets } = move w
     buckets.drain_with({ move b => b.release() })
 }
+
+/// The biome registry id of the cell of four blocks a side at `pos`.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.getNoiseBiome
+pub fn Region.biome_id(r: Region, pos: BlockPos) -> u16 fails { WorldError } {
+    let cp = pos.chunk_pos()
+    if cp.region_pos() != r.pos { fail .ChunkNotFound }
+    let idx: i32 = r.slot_to_idx[cp.region_slot()]
+    if idx < 0i32 { fail .ChunkNotFound }
+    let y: i32 = std.num.clamp(pos.y, CHUNK_MIN_Y, CHUNK_MAX_Y - 1) - CHUNK_MIN_Y
+    let s: view ChunkSection = r.chunks[idx.to_u64()].sections[(y >> 4).to_i64().to_u64()]
+    if s.biome_cells.len() != 64u64 { return s.biome_id }
+    s.biome_cells[((((y >> 2) & 3) << 4) | (((pos.z >> 2) & 3) << 2) | ((pos.x >> 2) & 3)).to_i64().to_u64()].to_u16()
+}

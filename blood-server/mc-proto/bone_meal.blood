@@ -1,0 +1,488 @@
+/// Bone meal: which plants take it, whether it works, and what grows of it. Every roll is the world's own dice, in vanilla's
+/// order. Everything here acts on the dimension swapped in.
+///
+/// @derived net/minecraft/world/item/BoneMealItem
+/// @derived net/minecraft/world/level/block/BonemealableBlock
+namespace mc_proto
+
+/// Feeds the block at `pos`, or the water before the face clicked. `.Some` of where the green sparks show when the meal is spent.
+///
+/// @derived net/minecraft/world/item/BoneMealItem.useOn
+fn feed(mut host: WorldHost, pos: mc_world.BlockPos, face: u64) -> Option<mc_world.BlockPos> needs { std.sys.Fs } {
+    if grow_fed(mut host, pos) { return .Some(pos) }
+    let before: mc_world.BlockPos = step(pos, face)
+    if sturdy(host, get_block_or_air(host, pos), face) && grow_water_plants(mut host, before, face) { return .Some(before) }
+    .None
+}
+
+/// @derived net/minecraft/world/item/BoneMealItem.growCrop
+fn grow_fed(mut host: WorldHost, pos: mc_world.BlockPos) -> bool needs { std.sys.Fs } {
+    let state: u32 = get_block_or_air(host, pos)
+    let name: str = short_name(state)
+    if !takes_meal(mut host, pos, state, name) { return false }
+    if meal_works(mut host, state, name) { grow_by_meal(mut host, pos, state, name) }
+    true
+}
+
+/// @derived net/minecraft/util/Mth.nextInt
+priv fn roll_between(mut host: WorldHost, least: i32, most: i32) -> i32 { least + java_next_int(mut host.dice, most - least + 1) }
+
+/// Whether a block is bamboo's stalk.
+///
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.getHeightAboveUpToMax
+priv fn stalks(host: WorldHost, pos: mc_world.BlockPos, way: i32) -> i32 {
+    let n: i32 = 0
+    while n < 16 && short_name(get_block_or_air(host, off(pos, 0, way * (n + 1), 0))) == "bamboo" { n += 1 }
+    n
+}
+
+/// The tip of a hanging or climbing plant, from anywhere along it.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantBodyBlock.getHeadPos
+/// @derived net/minecraft/util/BlockUtil.getTopConnectedBlock
+priv fn vine_tip(host: WorldHost, pos: mc_world.BlockPos, body: u32, way: u64, tip: str) -> Option<mc_world.BlockPos> {
+    let at: mc_world.BlockPos = step(pos, way)
+    while same_kind(get_block_or_air(host, at), body) { at = step(at, way) }
+    if short_name(get_block_or_air(host, at)) == tip { .Some(at) } else { .None }
+}
+
+/// The tip a stem of a growing plant belongs to, and the way it grows.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantBodyBlock.getHeadBlock
+priv fn grows_from(name: str) -> Option<(str, u64)> {
+    match name {
+        "kelp" | "kelp_plant" => .Some(("kelp", UP)),
+        "twisting_vines" | "twisting_vines_plant" => .Some(("twisting_vines", UP)),
+        "weeping_vines" | "weeping_vines_plant" => .Some(("weeping_vines", DOWN)),
+        _ => .None,
+    }
+}
+
+/// @derived net/minecraft/world/level/block/KelpBlock.canGrowInto
+/// @derived net/minecraft/world/level/block/NetherVines.isValidGrowthState
+priv fn vine_can_grow(host: WorldHost, at: mc_world.BlockPos, tip: str) -> bool {
+    let there: u32 = get_block_or_air(host, at)
+    if tip == "kelp" { mc_world.is_water_state(there) } else { mc_world.is_air_state(there) }
+}
+
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.canPlaceAt
+priv fn dripleaf_room(host: WorldHost, at: mc_world.BlockPos) -> bool {
+    let there: u32 = get_block_or_air(host, at)
+    at.y < mc_world.CHUNK_MAX_Y && (mc_world.is_air_state(there) || mc_world.is_water_state(there) || short_name(there) == "small_dripleaf")
+}
+
+/// @derived net/minecraft/world/level/block/BonemealableBlock.isValidBonemealTarget
+priv fn takes_meal(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) -> bool needs { std.sys.Fs } {
+    let above: mc_world.BlockPos = step(pos, UP)
+    if grows_from(name) is .Some((tip, way)) {
+        let at: Option<mc_world.BlockPos> = if name == tip { .Some(pos) } else { vine_tip(host, pos, state, way, tip) }
+        return at is .Some(end) && vine_can_grow(host, step(end, way), tip)
+    }
+    if name.ends_with("_sapling") && name != "bamboo_sapling" { return true }
+    match name {
+        "wheat" | "carrots" | "potatoes" | "melon_stem" | "pumpkin_stem" => number_prop(state, "age") < 7,
+        "beetroots" | "sweet_berry_bush" => number_prop(state, "age") < 3,
+        "torchflower_crop" | "cocoa" => number_prop(state, "age") < 2,
+        "pitcher_crop" => {
+            let foot: mc_world.BlockPos = if shape_prop(state, "half") == "lower" { pos } else { step(pos, DOWN) }
+            let low: u32 = get_block_or_air(host, foot)
+            same_kind(low, state) && shape_prop(low, "half") == "lower" && pitcher_has_room(mut host, foot, low)
+        },
+        "azalea" | "flowering_azalea" => fluid_of(get_block_or_air(host, above)).kind == 0u8,
+        "bamboo_sapling" | "grass_block" | "moss_block" | "crimson_nylium" | "warped_nylium" => empty_at(host, above),
+        "bamboo" => {
+            let over: i32 = stalks(host, pos, 1)
+            over + stalks(host, pos, -1) + 1 < 16 && shape_prop(get_block_or_air(host, off(pos, 0, over, 0)), "stage") != "1"
+        },
+        "big_dripleaf" => dripleaf_room(host, above),
+        "big_dripleaf_stem" => vine_tip(host, pos, state, UP, "big_dripleaf") is .Some(leaf) && dripleaf_room(host, step(leaf, UP)),
+        "cave_vines" | "cave_vines_plant" => !is_on(state, "berries"),
+        "crimson_fungus" => short_name(get_block_or_air(host, step(pos, DOWN))) == "crimson_nylium",
+        "warped_fungus" => short_name(get_block_or_air(host, step(pos, DOWN))) == "warped_nylium",
+        "glow_lichen" => {
+            for from in DOWN..(EAST + 1u64) { for way in DOWN..(EAST + 1u64) { if lichen_spot(host, pos, state, from, way) is .Some(_) { return true } } }
+            false
+        },
+        "mangrove_leaves" | "rooted_dirt" => empty_at(host, step(pos, DOWN)),
+        "mangrove_propagule" => !is_on(state, "hanging") || number_prop(state, "age") < 4,
+        "netherrack" => {
+            let over: u32 = get_block_or_air(host, above)
+            !fact(host, over, FACT_FULL) && fluid_of(over).kind == 0u8 && nylium_near(host, pos) != (false, false)
+        },
+        "brown_mushroom" | "red_mushroom" | "pink_petals" | "sea_pickle" | "seagrass" | "small_dripleaf" => true,
+        "sunflower" | "lilac" | "rose_bush" | "peony" | "short_grass" | "fern" => true,
+        _ => false,
+    }
+}
+
+/// Whether the meal just spent makes the plant grow. Saplings, mushrooms and fungi do not always.
+///
+/// @derived net/minecraft/world/level/block/BonemealableBlock.isBonemealSuccess
+priv fn meal_works(mut host: WorldHost, state: u32, name: str) -> bool {
+    if is_on(state, "hanging") { return true }
+    if name.ends_with("azalea") || name.ends_with("_sapling") && name != "bamboo_sapling" || name == "mangrove_propagule" { return next_float(mut host.dice).to_f64() < 0.45 }
+    if name.ends_with("_mushroom") || name.ends_with("_fungus") { return next_float(mut host.dice).to_f64() < 0.4 }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/BonemealableBlock.performBonemeal
+priv fn grow_by_meal(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, name: str) needs { std.sys.Fs } {
+    if grows_from(name) is .Some((tip, way)) {
+        let at: mc_world.BlockPos = if name == tip { pos } else { vine_tip(host, pos, state, way, tip) ?? pos }
+        lengthen_tip(mut host, at, way, tip)
+        return
+    }
+    match name {
+        "wheat" | "carrots" | "potatoes" => { let _ = put_state(mut host, pos, aged(state, std.num.min(number_prop(state, "age") + roll_between(mut host, 2, 5), 7)), SET_CLIENTS) },
+        "beetroots" => { let _ = put_state(mut host, pos, aged(state, std.num.min(number_prop(state, "age") + roll_between(mut host, 2, 5) / 3, 3)), SET_CLIENTS) },
+        "torchflower_crop" => { let _ = put_state(mut host, pos, if number_prop(state, "age") >= 1 { block_named("torchflower") } else { aged(state, 1) }, SET_CLIENTS) },
+        "melon_stem" | "pumpkin_stem" => {
+            let age: i32 = std.num.min(number_prop(state, "age") + roll_between(mut host, 2, 5), 7)
+            let _ = put_state(mut host, pos, aged(state, age), SET_CLIENTS)
+            if age == 7 { random_tick(mut host, pos, aged(state, 7)) }
+        },
+        "cocoa" | "sweet_berry_bush" => { let _ = put_state(mut host, pos, aged(state, number_prop(state, "age") + 1), SET_CLIENTS) },
+        "pitcher_crop" => {
+            let foot: mc_world.BlockPos = if shape_prop(state, "half") == "lower" { pos } else { step(pos, DOWN) }
+            pitcher_grows(mut host, foot, get_block_or_air(host, foot))
+        },
+        "azalea" | "flowering_azalea" => { let _ = grow_tree(mut host, pos, state) },
+        "mangrove_propagule" => if is_on(state, "hanging") { let _ = put_state(mut host, pos, aged(state, number_prop(state, "age") + 1), SET_CLIENTS) } else { advance_tree(mut host, pos, state) },
+        "bamboo_sapling" => { let _ = put_state(mut host, step(pos, UP), shape_with(block_named("bamboo"), "leaves", "small"), 3u32) },
+        "bamboo" => feed_bamboo(mut host, pos),
+        "big_dripleaf" => grow_dripleaf(mut host, pos, shape_prop(state, "facing")),
+        "big_dripleaf_stem" => if vine_tip(host, pos, state, UP, "big_dripleaf") is .Some(leaf) { grow_dripleaf(mut host, leaf, shape_prop(state, "facing")) },
+        "small_dripleaf" => rise_dripleaf(mut host, if shape_prop(state, "half") == "lower" { pos } else { step(pos, DOWN) }),
+        "cave_vines" | "cave_vines_plant" => { let _ = put_state(mut host, pos, with_flag(state, "berries", true), SET_CLIENTS) },
+        "crimson_fungus" => { let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[6], pos, 3u32, true) },
+        "warped_fungus" => { let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[7], pos, 3u32, true) },
+        "brown_mushroom" | "red_mushroom" => {
+            let _ = put_state(mut host, pos, mc_world.AIR_STATE, 3u32)
+            if !grow_feature(mut host, overworld.BONE_MEAL_FEATURES[if name == "brown_mushroom" { 8u64 } else { 9u64 }], pos, 3u32, false) { let _ = put_state(mut host, pos, state, 3u32) }
+        },
+        "glow_lichen" => spread_lichen(mut host, pos, state),
+        "grass_block" => green_meadow(mut host, pos, state),
+        "moss_block" => { let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[1], step(pos, UP), SET_CLIENTS, false) },
+        "crimson_nylium" => { let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[2], step(pos, UP), 3u32, false) },
+        "warped_nylium" => {
+            let above: mc_world.BlockPos = step(pos, UP)
+            let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[3], above, 3u32, false)
+            let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[4], above, 3u32, false)
+            if java_next_int(mut host.dice, 8) == 0 { let _ = grow_feature(mut host, overworld.BONE_MEAL_FEATURES[5], above, 3u32, false) }
+        },
+        "netherrack" => {
+            let (crimson, warped) = nylium_near(host, pos)
+            let red: bool = if crimson && warped { java_next_int(mut host.dice, 2) == 0 } else { crimson }
+            let _ = put_state(mut host, pos, block_named(if red { "crimson_nylium" } else { "warped_nylium" }), 3u32)
+        },
+        "mangrove_leaves" => { let _ = put_state(mut host, step(pos, DOWN), aged(with_flag(block_named("mangrove_propagule"), "hanging", true), 0), SET_CLIENTS) },
+        "rooted_dirt" => { let _ = put_state(mut host, step(pos, DOWN), block_named("hanging_roots"), 3u32) },
+        "pink_petals" => {
+            let petals: i32 = number_prop(state, "flower_amount")
+            if petals < 4 { let _ = put_state(mut host, pos, shape_with(state, "flower_amount", "${petals + 1}"), SET_CLIENTS) } else { pop_named(mut host, pos, name, 1) }
+        },
+        "sunflower" | "lilac" | "rose_bush" | "peony" => pop_named(mut host, pos, name, 1),
+        "sea_pickle" => spread_pickles(mut host, pos, state),
+        "seagrass" => heighten_seagrass(mut host, pos),
+        "short_grass" | "fern" => {
+            let tall: u32 = block_named(if name == "fern" { "large_fern" } else { "tall_grass" })
+            if supported_at(host, DIM_OVERWORLD, pos, tall) && empty_at(host, step(pos, UP)) {
+                let _ = put_state(mut host, pos, tall, SET_CLIENTS)
+                let _ = put_state(mut host, step(pos, UP), shape_with(tall, "half", "upper"), SET_CLIENTS)
+            }
+        },
+        _ => if name.ends_with("_sapling") { advance_tree(mut host, pos, state) },
+    }
+}
+
+/// `count` of the item `name` pops out of the block at `pos`.
+///
+/// @derived net/minecraft/world/level/block/Block.popResource
+priv fn pop_named(mut host: WorldHost, pos: mc_world.BlockPos, name: str, count: i32) { pop_out(mut host, pos, ItemStack { item_id: item_id_1211(name) ?? 0, count }) }
+
+/// @derived net/minecraft/world/level/block/SaplingBlock.advanceTree
+priv fn advance_tree(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if shape_prop(state, "stage") == "0" { let _ = put_state(mut host, pos, shape_with(state, "stage", "1"), SET_UNSEEN) } else { let _ = grow_tree(mut host, pos, state) }
+}
+
+/// Vines grow a few blocks at once, each a little less likely than the last; kelp one.
+///
+/// @derived net/minecraft/world/level/block/GrowingPlantHeadBlock.performBonemeal
+/// @derived net/minecraft/world/level/block/NetherVines.getBlocksToGrowWhenBonemealed
+priv fn lengthen_tip(mut host: WorldHost, tip: mc_world.BlockPos, way: u64, name: str) {
+    let state: u32 = get_block_or_air(host, tip)
+    let at: mc_world.BlockPos = step(tip, way)
+    let age: i32 = std.num.min(number_prop(state, "age") + 1, 25)
+    let more: i32 = 0
+    if name == "kelp" { more = 1 } else {
+        let odds: f64 = 1.0
+        while next_double(mut host.dice) < odds {
+            odds *= 0.826
+            more += 1
+        }
+    }
+    for _ in 0i32..more {
+        if !vine_can_grow(host, at, name) { break }
+        let _ = put_state(mut host, at, aged(state, age), 3u32)
+        at = step(at, way)
+        age = std.num.min(age + 1, 25)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/BambooStalkBlock.performBonemeal
+priv fn feed_bamboo(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let over: i32 = stalks(host, pos, 1)
+    let tall: i32 = over + stalks(host, pos, -1) + 1
+    let more: i32 = 1 + java_next_int(mut host.dice, 2)
+    for _ in 0i32..more {
+        let top: mc_world.BlockPos = off(pos, 0, over, 0)
+        let state: u32 = get_block_or_air(host, top)
+        if tall >= 16 || shape_prop(state, "stage") == "1" || !empty_at(host, step(top, UP)) { return }
+        lengthen_bamboo(mut host, top, state, tall)
+        over += 1
+        tall += 1
+    }
+}
+
+/// The leaf rises a block and leaves a stem where it was.
+///
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.performBonemeal
+priv fn grow_dripleaf(mut host: WorldHost, leaf: mc_world.BlockPos, facing: str) {
+    let above: mc_world.BlockPos = step(leaf, UP)
+    if !dripleaf_room(host, above) { return }
+    put_dripleaf(mut host, leaf, "big_dripleaf_stem", facing)
+    put_dripleaf(mut host, above, "big_dripleaf", facing)
+}
+
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.place
+/// @derived net/minecraft/world/level/block/BigDripleafStemBlock.place
+priv fn put_dripleaf(mut host: WorldHost, at: mc_world.BlockPos, name: str, facing: str) {
+    let wet: bool = fluid_of(get_block_or_air(host, at)).kind == FLUID_WATER && fluid_of(get_block_or_air(host, at)).source
+    let _ = put_state(mut host, at, shape_with(with_flag(block_named(name), "waterlogged", wet), "facing", facing), 3u32)
+}
+
+/// A small dripleaf becomes a big one two to five blocks high.
+///
+/// @derived net/minecraft/world/level/block/SmallDripleafBlock.performBonemeal
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.placeWithRandomHeight
+priv fn rise_dripleaf(mut host: WorldHost, foot: mc_world.BlockPos) {
+    let facing: str = shape_prop(get_block_or_air(host, foot), "facing")
+    let above: mc_world.BlockPos = step(foot, UP)
+    let _ = put_state(mut host, above, if fluid_of(get_block_or_air(host, above)).kind == FLUID_WATER { mc_world.WATER_STATE } else { mc_world.AIR_STATE }, 18u32)
+    let most: i32 = roll_between(mut host, 2, 5)
+    let tall: i32 = 0
+    while tall < most && dripleaf_room(host, off(foot, 0, tall, 0)) { tall += 1 }
+    for up in 0i32..tall - 1 { put_dripleaf(mut host, off(foot, 0, up, 0), "big_dripleaf_stem", facing) }
+    put_dripleaf(mut host, off(foot, 0, std.num.max(tall - 1, 0), 0), "big_dripleaf", facing)
+}
+
+/// Whether crimson, and warped, nylium touches the netherrack at `pos`.
+///
+/// @derived net/minecraft/world/level/block/NetherrackBlock.performBonemeal
+priv fn nylium_near(host: WorldHost, pos: mc_world.BlockPos) -> (bool, bool) {
+    let crimson: bool = false
+    let warped: bool = false
+    for dy in -1i32..=1i32 { for dz in -1i32..=1i32 { for dx in -1i32..=1i32 {
+        let name: str = short_name(get_block_or_air(host, off(pos, dx, dy, dz)))
+        if name == "crimson_nylium" { crimson = true }
+        if name == "warped_nylium" { warped = true }
+    } } }
+    (crimson, warped)
+}
+
+/// The six ways in an order the dice give.
+///
+/// @derived net/minecraft/core/Direction.allShuffled
+/// @derived net/minecraft/Util.shuffle
+priv fn shuffled_ways(mut host: WorldHost) -> [u64; 6] {
+    let ways: [u64; 6] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    let left: u64 = 6u64
+    while left > 1u64 {
+        let at: u64 = java_next_int(mut host.dice, left.to_i64().to_i32()).to_i64().to_u64()
+        let kept: u64 = ways[left - 1u64]
+        ways[left - 1u64] = ways[at]
+        ways[at] = kept
+        left -= 1u64
+    }
+    ways
+}
+
+/// Where the lichen's face `from` spreads going `way`: beside itself, onto the next block, or round the corner; and on which side it clings there.
+///
+/// @derived net/minecraft/world/level/block/MultifaceSpreader.getSpreadFromFaceTowardDirection
+/// @derived net/minecraft/world/level/block/MultifaceSpreader$DefaultSpreaderConfig.canSpreadInto
+priv fn lichen_spot(host: WorldHost, pos: mc_world.BlockPos, state: u32, from: u64, way: u64) -> Option<(mc_world.BlockPos, u64)> {
+    if from / 2u64 == way / 2u64 || !is_on(state, way_name(from)) || is_on(state, way_name(way)) { return .None }
+    for (at, side) in [(pos, way), (step(pos, way), from), (step(step(pos, way), from), opposite(way))] {
+        let there: u32 = get_block_or_air(host, at)
+        let more: bool = same_kind(there, state)
+        if !mc_world.is_air_state(there) && !more && there != mc_world.WATER_STATE || more && is_on(there, way_name(side)) { continue }
+        if clings_to(host, get_block_or_air(host, step(at, side)), side) { return .Some((at, side)) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/MultifaceSpreader.spreadFromRandomFaceTowardRandomDirection
+priv fn spread_lichen(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    for from in shuffled_ways(mut host) {
+        if !is_on(state, way_name(from)) { continue }
+        for way in shuffled_ways(mut host) {
+            let .Some((at, side)) = lichen_spot(host, pos, state, from, way) else { continue }
+            let there: u32 = get_block_or_air(host, at)
+            let base: u32 = if same_kind(there, state) { there } else { with_flag(block_named("glow_lichen"), "waterlogged", there == mc_world.WATER_STATE) }
+            if put_state(mut host, at, with_flag(base, way_name(side), true), SET_CLIENTS) { return }
+        }
+    }
+}
+
+/// Grass and flowers spring up around a fed block of grass, further off the longer it is tried.
+///
+/// @derived net/minecraft/world/level/block/GrassBlock.performBonemeal
+priv fn green_meadow(mut host: WorldHost, pos: mc_world.BlockPos, grass: u32) {
+    let start: mc_world.BlockPos = step(pos, UP)
+    let short: u16 = block_named("short_grass").to_u16()
+    let tall: u32 = block_named("tall_grass")
+    let were: Vec<u32> = lay_patch(mut host, start)
+    for tried in 0i32..128i32 {
+        let at: mc_world.BlockPos = start
+        let stays: bool = true
+        for _ in 0i32..tried / 16 {
+            at = meal_step(mut host.groves[0u64].dice, at)
+            if !same_kind(host.groves[0u64].block(at.x, at.y - 1, at.z).to_u32(), grass) || host.groves[0u64].has(at.x, at.y, at.z, overworld.SET_FULL_SHAPE) {
+                stays = false
+                break
+            }
+        }
+        if !stays { continue }
+        let there: u16 = host.groves[0u64].block(at.x, at.y, at.z)
+        if there == short && host.groves[0u64].dice.under(10) == 0 && mc_world.is_air_state(host.groves[0u64].block(at.x, at.y + 1, at.z).to_u32()) {
+            host.groves[0u64].put(at.x, at.y, at.z, tall.to_u16())
+            host.groves[0u64].put(at.x, at.y + 1, at.z, shape_with(tall, "half", "upper").to_u16())
+        }
+        if !mc_world.is_air_state(there.to_u32()) { continue }
+        let grown: u64 = overworld.BONE_MEAL_FEATURES[0]
+        if host.groves[0u64].dice.under(8) == 0 { grown = flower_of(biome_at(host, at)) }
+        if grown != 0u64 { let _ = host.groves[0u64].place(grown, 0u64, at.x, at.y, at.z) }
+    }
+    lift_patch(mut host, start, were.view_of(), SET_CLIENTS, false)
+}
+
+/// @derived net/minecraft/world/level/block/GrassBlock.performBonemeal
+/// @derived net/minecraft/world/item/BoneMealItem.growWaterPlant
+priv fn meal_step(mut dice: overworld.Dice, at: mc_world.BlockPos) -> mc_world.BlockPos {
+    let dx: i32 = dice.under(3) - 1
+    let up: i32 = dice.under(3) - 1
+    let dy: i32 = up * dice.under(3) / 2
+    off(at, dx, dy, dice.under(3) - 1)
+}
+
+/// The flower a biome's fed grass puts up; 0 for none.
+///
+/// @derived net/minecraft/world/level/biome/BiomeGenerationSettings.getFlowerFeatures
+priv fn flower_of(biome: str) -> u64 {
+    for i in 0u64..overworld.BIOME_NAMES.len() { if overworld.BIOME_NAMES[i] == biome { return overworld.BIOME_FLOWERS[i] } }
+    0u64
+}
+
+/// The biome of a block, `minecraft:` and its name.
+///
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+priv fn biome_at(host: WorldHost, pos: mc_world.BlockPos) -> str {
+    let (qx, qy, qz) = overworld.block_cell(overworld.zoom_seed(host.seed.cast_signed()), pos.x, pos.y, pos.z)
+    let .Ok(id) = try host.biome_id(mc_world.BlockPos { x: qx * 4, y: qy * 4, z: qz * 4 }) else { return "minecraft:plains" }
+    "minecraft:${nth_word(mc_world.BIOME_IDS_1211, id.to_u64())}"
+}
+
+/// Sea grass, and coral in a warm ocean, spring up in the water before the face fed.
+///
+/// @derived net/minecraft/world/item/BoneMealItem.growWaterPlant
+priv fn grow_water_plants(mut host: WorldHost, start: mc_world.BlockPos, face: u64) -> bool {
+    if !deep_water(host, start) { return false }
+    for tried in 0i32..128i32 {
+        let at: mc_world.BlockPos = start
+        let stays: bool = true
+        for _ in 0i32..tried / 16 {
+            let dx: i32 = java_next_int(mut host.dice, 3) - 1
+            let up: i32 = java_next_int(mut host.dice, 3) - 1
+            let dy: i32 = up * java_next_int(mut host.dice, 3) / 2
+            at = off(at, dx, dy, java_next_int(mut host.dice, 3) - 1)
+            if fact(host, get_block_or_air(host, at), FACT_FULL) {
+                stays = false
+                break
+            }
+        }
+        if !stays { continue }
+        let plant: u32 = block_named("seagrass")
+        if biome_at(host, at) == "minecraft:warm_ocean" {
+            if tried == 0 && face >= NORTH {
+                plant = shape_with(block_named("${nth_word(CORAL_KINDS, java_next_int(mut host.dice, 5).to_i64().to_u64())}_coral_wall_fan"), "facing", way_name(face))
+            } else if java_next_int(mut host.dice, 4) == 0 {
+                let which: u64 = java_next_int(mut host.dice, 16).to_i64().to_u64()
+                if which > 0u64 { plant = block_named("${nth_word(CORAL_KINDS, (which - 1u64) % 5u64)}_coral${if which < 6u64 { "" } else if which < 11u64 { "_fan" } else { "_wall_fan" }}") }
+            }
+        }
+        if short_name(plant).ends_with("_wall_fan") {
+            for _ in 0i32..4i32 {
+                if supported_at(host, DIM_OVERWORLD, at, plant) { break }
+                plant = shape_with(plant, "facing", way_name(some_side(mut host)))
+            }
+        }
+        if !supported_at(host, DIM_OVERWORLD, at, plant) { continue }
+        if deep_water(host, at) { let _ = put_state(mut host, at, plant, 3u32) } else if short_name(get_block_or_air(host, at)) == "seagrass" && java_next_int(mut host.dice, 10) == 0 { heighten_seagrass(mut host, at) }
+    }
+    true
+}
+
+/// The corals in the order of the game's lists of them.
+///
+/// @derived net/minecraft/tags/BlockTags.WALL_CORALS
+priv const CORAL_KINDS: str = "tube brain bubble fire horn"
+
+/// Water as deep as a source.
+///
+/// @derived net/minecraft/world/level/material/FluidState.getAmount
+priv fn deep_water(host: WorldHost, at: mc_world.BlockPos) -> bool {
+    let there: u32 = get_block_or_air(host, at)
+    mc_world.is_water_state(there) && fluid_of(there).amount == 8
+}
+
+/// @derived net/minecraft/world/level/block/SeagrassBlock.performBonemeal
+priv fn heighten_seagrass(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let above: mc_world.BlockPos = step(pos, UP)
+    if !mc_world.is_water_state(get_block_or_air(host, above)) { return }
+    let tall: u32 = block_named("tall_seagrass")
+    let _ = put_state(mut host, pos, tall, SET_CLIENTS)
+    let _ = put_state(mut host, above, shape_with(tall, "half", "upper"), SET_CLIENTS)
+}
+
+/// @derived net/minecraft/tags/BlockTags.CORAL_BLOCKS
+priv fn is_coral_block(state: u32) -> bool {
+    let name: str = short_name(state)
+    name.ends_with("_coral_block") && !name.starts_with("dead_")
+}
+
+/// Sea pickles spread over the living coral round them, in a diamond.
+///
+/// @derived net/minecraft/world/level/block/SeaPickleBlock.performBonemeal
+priv fn spread_pickles(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !is_on(state, "waterlogged") || !is_coral_block(get_block_or_air(host, step(pos, DOWN))) { return }
+    let wide: i32 = 1
+    let back: i32 = 0
+    for dx in 0i32..5i32 {
+        for dz in 0i32..wide {
+            for dy in -1i32..1i32 {
+                let at: mc_world.BlockPos = off(pos, dx - 2, dy, dz - back)
+                if java_next_int(mut host.dice, 6) != 0 || !mc_world.is_water_state(get_block_or_air(host, at)) || !is_coral_block(get_block_or_air(host, step(at, DOWN))) { continue }
+                let _ = put_state(mut host, at, with_flag(shape_with(block_named("sea_pickle"), "pickles", "${java_next_int(mut host.dice, 4) + 1}"), "waterlogged", true), 3u32)
+            }
+        }
+        if dx < 2 {
+            wide += 2
+            back += 1
+        } else {
+            wide -= 2
+            back -= 1
+        }
+    }
+    let _ = put_state(mut host, pos, shape_with(state, "pickles", "4"), SET_CLIENTS)
+}

@@ -683,7 +683,6 @@ pub fn dispatch_client_actions(
                 let dim: u8 = slots[actor_idx].conn.dimension
                 let existing_res = try host.get_block_in_dim(dim, clicked)
 
-                // Check held item first for End Portal Eye placement & Flint-and-Steel Nether Portal ignition
                 let hs0: u64 = slots[actor_idx].conn.held_slot.to_u64()
                 let held_id0: i32 = if hs0 < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[hs0].is_empty() {
                     slots[actor_idx].conn.hotbar[hs0].item_id
@@ -692,18 +691,18 @@ pub fn dispatch_client_actions(
                 }
                 let denied: i32 = if plugins_hear(host, PLUGIN_EVENT_INTERACT) { plugin_interact(mut host, mut slots, actor_idx, 1i32, clicked, face) } else { 0i32 }
                 if (denied & PLUGIN_DENY_ITEM) != 0i32 {
-                    if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && use_clicked_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
+                    if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && click_block(mut slots, actor_idx, clicked, face, cursor, ex_st, sequence, !offhand, mut host) { continue }
                     refuse_item_use(mut slots, actor_idx, clicked, face, sequence, host)
                     continue
+                }
+                // A click goes to the block first, unless the player sneaks with something in either hand.
+                if (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && (held_id0 != 0 || !slots[actor_idx].conn.offhand.is_empty())) {
+                    if click_block(mut slots, actor_idx, clicked, face, cursor, ex_st, sequence, !offhand, mut host) { continue }
                 }
                 if held_id0 == ITEM_ENDER_EYE && existing_res is .Ok(ex_st) && mc_world.is_end_portal_frame_state(ex_st) {
                     if try_place_eye_of_ender(mut slots, actor_idx, clicked, sequence, mut host) {
                         continue
                     }
-                }
-                if held_id0 == ITEM_FLINT_AND_STEEL || held_id0 == ITEM_FIRE_CHARGE {
-                    use_igniter(mut slots, actor_idx, clicked, face, sequence, mut host)
-                    continue
                 }
                 if held_id0 == ITEM_MINECART && existing_res is .Ok(ex_st) && mc_world.is_rail_state(ex_st) {
                     let ack = encode_ack_block_change(sequence)
@@ -725,11 +724,6 @@ pub fn dispatch_client_actions(
                         sync_hotbar_slot(mut slots[actor_idx].conn, hs0, host.books)
                     }
                     continue
-                }
-
-                // A click goes to the block first, unless the player sneaks with something in hand.
-                if !offhand && (denied & PLUGIN_DENY_BLOCK) == 0i32 && existing_res is .Ok(ex_st) && !(slots[actor_idx].conn.sneaking && held_id0 != 0) {
-                    if use_clicked_block(mut slots, actor_idx, clicked, ex_st, sequence, mut host) { continue }
                 }
 
                 place_held_block(mut slots, actor_idx, clicked, face, cursor, sequence, existing_res, mut host)
