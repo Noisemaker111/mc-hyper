@@ -268,10 +268,10 @@ pub fn tile_data(dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> Option
     let saved: Vec<u8> = if raw.is_empty() && host.chunk_index.lookup(pos.chunk_pos()) is .Some(ci) { host.chunk_cache[ci].base_nbt_bytes.clone() } else { [] }
     let bare: bool = block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(_)
     host.swap_dim(dim)
-    if !raw.is_empty() { return if (try anvil.decode_nbt(raw.view_of())) is .Ok(root) { .Some(root.value.clone()) } else { .None } }
+    if !raw.is_empty() { return if (try anvil.decode_nbt(raw.view_of())) is .Ok(root) { .Some(unpacked(root.value.clone())) } else { .None } }
     if !saved.is_empty() && (try anvil.decode_nbt(saved.view_of())) is .Ok(root) && root.value.find_index("block_entities") is .Some(at) && root.value.entries[at].tag is .List { list } {
         for t in list.items.view_of() {
-            if t is .Compound { compound: c } && mc_world.compound_int_or(c, "x", 0) == pos.x && mc_world.compound_int_or(c, "y", 0) == pos.y && mc_world.compound_int_or(c, "z", 0) == pos.z { return .Some(c.clone()) }
+            if t is .Compound { compound: c } && mc_world.compound_int_or(c, "x", 0) == pos.x && mc_world.compound_int_or(c, "y", 0) == pos.y && mc_world.compound_int_or(c, "z", 0) == pos.z { return .Some(unpacked(c.clone())) }
         }
     }
     if !bare { return .None }
@@ -280,7 +280,16 @@ pub fn tile_data(dim: u8, pos: mc_world.BlockPos, mut host: WorldHost) -> Option
     if block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(kind) { let _at = host.block_entities.ensure_at(pos, kind) }
     let made: Vec<u8> = host.block_entities.nbt_at(pos, host.books)
     host.swap_dim(dim)
-    if (try anvil.decode_nbt(made.view_of())) is .Ok(root) { .Some(root.value.clone()) } else { .None }
+    if (try anvil.decode_nbt(made.view_of())) is .Ok(root) { .Some(unpacked(root.value.clone())) } else { .None }
+}
+
+/// Without the mark a chunk puts on a block entity it saves; the block entity itself has none.
+///
+/// @derived net/minecraft/world/level/chunk/ChunkAccess.getBlockEntityNbtForSaving
+priv fn unpacked(tag: anvil.NbtCompound) -> anvil.NbtCompound {
+    let own = tag
+    if own.find_index("keepPacked") is .Some(at) { let _ = try own.entries.remove(at) }
+    own
 }
 
 /// An entity's saved form.

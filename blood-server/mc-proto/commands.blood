@@ -292,8 +292,8 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
     let spec_at: u64 = 1u64 + corners * 3u64
     if tokens.len() <= spec_at { return unknown_command(line) }
     let how: str = if tokens.len() > spec_at + 1u64 { tokens[spec_at + 1u64] } else { "replace" }
-    if tokens.len() > spec_at + 2u64 || how == "destroy" || how == "hollow" || how == "outline" { return cannot("This server cannot fill that way yet") }
-    if how != "replace" && how != "keep" { return unknown_command(line) }
+    if tokens.len() > spec_at + 2u64 || how == "hollow" || how == "outline" { return cannot("This server cannot fill that way yet") }
+    if how != "replace" && how != "keep" && how != "destroy" { return unknown_command(line) }
     let .Some(first) = block_argument(tokens[1u64..4u64], asker) else { return refused("argument.pos.missing.int", []) }
     let last = first
     if fill {
@@ -328,6 +328,15 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                     host.swap_dim(dim)
                     continue
                 }
+                // `destroy` breaks what stands there first, with what it drops and holds.
+                let broke: bool = how == "destroy" && !mc_world.is_air_state(old)
+                if broke {
+                    host.swap_dim(dim)
+                    drop_block_contents(mut slots, mut host, dim, pos)
+                    host.swap_dim(dim)
+                    break_block(mut host, pos, old, true)
+                    old = get_block_or_air(host, pos)
+                }
                 let shaped: u32 = shaped_by_neighbors(mut host, pos, state)
                 // What has nothing to hold it is put there all the same.
                 if mc_world.is_air_state(shaped) || mc_world.is_fluid_state(shaped) { shaped = state }
@@ -351,7 +360,7 @@ priv fn set_blocks_command(asker: Asker, tokens: [str], fill: bool, mut slots: V
                 let left: bool = host.pack.side.sets.len() != mods_own
                 host.swap_dim(dim)
                 let filled: bool = put_block_data(spec, shaped, dim, pos, mut host)
-                if set || filled {
+                if set || filled || broke {
                     changed += 1i64
                     if !left { origins.push(pos) }
                 }

@@ -1,0 +1,69 @@
+/// The crafter: powered, it makes one of what its grid holds and hands it to what it faces.
+namespace mc_proto
+
+/// Ticks between the power arriving and the crafting.
+const CRAFTER_DELAY: i64 = 4i64
+/// Ticks its mouth stays open afterwards.
+const CRAFTER_OPEN: i64 = 6i64
+/// The tick that shuts the mouth is told from the one that crafts by its priority.
+const CRAFTER_SHUTS: i8 = 1i8
+
+/// @derived net/minecraft/world/level/block/CrafterBlock.neighborChanged
+priv fn crafter_hears(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    let on: bool = has_signal(host, pos)
+    if on == is_on(state, "triggered") { return }
+    if on { tick_later(mut host, pos, state, CRAFTER_DELAY, 0i8) }
+    let next: u32 = with_flag(state, "triggered", on)
+    let _ = put_state(mut host, pos, if on { next } else { with_flag(next, "crafting", false) }, SET_CLIENTS)
+}
+
+/// @derived net/minecraft/world/level/block/CrafterBlock.dispenseFrom
+priv fn crafter_tick(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, priority: i8) {
+    if priority == CRAFTER_SHUTS {
+        let _ = put_state(mut host, pos, with_flag(state, "crafting", false), SET_CLIENTS)
+        return
+    }
+    let at: u64 = host.block_entities.ensure_at(pos, .Crafter)
+    let grid: Vec<ItemStack> = []
+    for i in 0u64..9u64 { grid.push(if i < host.block_entities.entries[at].slots.len() { host.block_entities.entries[at].slots[i] } else { ItemStack.empty() }) }
+    let .Some(made) = evaluate_crafting_grid(grid.view_of(), 3u64, host.books.recipes) else {
+        note_level_event(mut host, 1050, pos, 0)
+        return
+    }
+    let open: u32 = with_flag(state, "crafting", true)
+    let _ = put_state(mut host, pos, open, SET_CLIENTS)
+    tick_later(mut host, pos, open, CRAFTER_OPEN, CRAFTER_SHUTS)
+    // Buckets and bottles the recipe gives back leave with what it made.
+    let left: Vec<ItemStack> = []
+    for _ in 0u64..9u64 { left.push(ItemStack.empty()) }
+    consume_grid(mut grid, 9u64, mut left)
+    for i in 0u64..9u64 {
+        if i < host.block_entities.entries[at].slots.len() { host.block_entities.entries[at].slots[i] = grid[i] }
+    }
+    host.block_entities.entries[at].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    crafter_hand(mut host, pos, open, made)
+    for i in 0u64..left.len() { crafter_hand(mut host, pos, open, left[i]) }
+}
+
+/// Into the container it faces, one at a time, and what does not fit onto the ground before it.
+///
+/// @derived net/minecraft/world/level/block/CrafterBlock.dispenseItem
+priv fn crafter_hand(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, stack: ItemStack) {
+    if stack.is_empty() { return }
+    let way: str = shape_prop(state, "orientation")
+    let dx: i32 = if way.starts_with("west") { 0 - 1 } else if way.starts_with("east") { 1 } else { 0 }
+    let dy: i32 = if way.starts_with("down") { 0 - 1 } else if way.starts_with("up") { 1 } else { 0 }
+    let dz: i32 = if way.starts_with("north") { 0 - 1 } else if way.starts_with("south") { 1 } else { 0 }
+    let front = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+    let left: ItemStack = stack
+    if block_entity_kind_for_state(get_block_or_air(host, front)) is .Some(kind) && kind != .Sign {
+        let to: u64 = host.block_entities.ensure_at(front, kind)
+        while left.count > 0 && try_insert_one_into_be(mut host.block_entities, to, ItemStack { item_id: left.item_id, count: 1, data: left.data }, dy == 0) { left.count -= 1 }
+        if left.count < stack.count { host.mark_chunk_dirty_save(front.chunk_pos()) }
+    }
+    if left.count <= 0 { return }
+    note_drop(mut host, left, pos.x.to_f64() + 0.5 + dx.to_f64() * 0.7, pos.y.to_f64() + 0.5 + dy.to_f64() * 0.7, pos.z.to_f64() + 0.5 + dz.to_f64() * 0.7)
+    note_level_event(mut host, 1049, pos, 0)
+    note_level_event(mut host, 2010, pos, 0)
+}
