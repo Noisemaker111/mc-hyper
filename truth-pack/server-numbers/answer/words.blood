@@ -1,0 +1,44 @@
+/// Answers for what a block says of itself (ask/AskBlockWords.java). An answer that says nothing is left empty.
+namespace mc_proto
+
+/// Whether `thing` was one of these questions, now answered.
+fn Asking.answer_word(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Bytes, thing: str) -> bool {
+    if thing.starts_with("block-rotate/") || thing.starts_with("block-mirror/") {
+        let id: u16 = a.number().to_u32().to_u16()
+        let said: Vec<u16> = if thing.starts_with("block-rotate/") {
+            [worldgen.rotate_mirror_state_1211(id, .Cw90, .None), worldgen.rotate_mirror_state_1211(id, .Cw180, .None), worldgen.rotate_mirror_state_1211(id, .Ccw90, .None)]
+        } else {
+            [worldgen.rotate_mirror_state_1211(id, .None, .LeftRight), worldgen.rotate_mirror_state_1211(id, .None, .FrontBack)]
+        }
+        let turned: bool = for s in said.view_of() { if s != id { break true } } else { false }
+        if turned { for i in 0u64..said.len() { out.push_str(if i == 0u64 { "${said[i]}" } else { " ${said[i]}" }) } }
+        return true
+    }
+    let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state: u32 = get_block_or_air(host, mid)
+    if thing.starts_with("block-getSignal/") || thing.starts_with("block-getDirectSignal/") {
+        let said: [i32; 6] = [0; 6]
+        let any: bool = false
+        for way in DOWN..(EAST + 1u64) {
+            said[way] = if thing.starts_with("block-getSignal/") { weak_signal(host, mid, state, way, true) } else { strong_signal(host, mid, state, way, true) }
+            if said[way] != 0 { any = true }
+        }
+        if any { out.push_str("${said[0]} ${said[1]} ${said[2]} ${said[3]} ${said[4]} ${said[5]}") }
+        return true
+    }
+    if !thing.starts_with("block-getAnalogOutputSignal/") { return false }
+    let slots: u64 = a.number().to_u64()
+    let item: i32 = a.number().to_i32()
+    let count: i32 = a.number().to_i32()
+    if slots > 0u64 {
+        // A block whose contents the server does not keep reads as empty, which is what is wrong with it.
+        if block_entity_kind_for_state(state) is .Some(kind) {
+            let at: u64 = host.block_entities.ensure_at(mid, kind)
+            for i in 0u64..std.num.min(slots, host.block_entities.entries[at].slots.len()) { host.block_entities.entries[at].slots[i] = ItemStack { item_id: item, count } }
+        }
+    }
+    let read: i32 = if read_by_comparators(host, state) { analog_signal(host, mid, state) } else { 0 }
+    if read != 0 { out.push_str("$read") }
+    if slots > 0u64 { let _ = host.block_entities.remove_at(mid) }
+    true
+}

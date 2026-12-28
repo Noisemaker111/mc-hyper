@@ -60,11 +60,25 @@ final class Scene {
         clear();
         cells.forEach((p, s) -> { if (level.getBlockState(p) != s) level.setBlock(p, s, QUIET); });
         laid.putAll(cells);
-        was = stands();
+        asTold();
         if (lights) settle();
         forget(); // what laying it out woke
         untouched();
         told = false;
+    }
+    /** A block that is put down may act at once (a hopper by a redstone block shuts, wire over nothing goes): it is put back as it
+     *  was told, past the level, so that both sides are asked about the same blocks. */
+    private void asTold() {
+        was = stands();
+        for (int i = 0; i < was.length; i++) {
+            BlockPos p = new BlockPos(i & 31, (i >> 10) + LOW, i >> 5 & 31);
+            BlockState told = cells.getOrDefault(p, AIR);
+            if (was[i] == told) continue;
+            var chunk = level.getChunkAt(p);
+            chunk.getSection(chunk.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, told, false);
+            if (!told.hasBlockEntity()) chunk.removeBlockEntity(p); else level.getBlockEntity(p);
+            was[i] = told;
+        }
     }
     private static String last = "";
     private boolean told;

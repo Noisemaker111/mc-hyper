@@ -62,6 +62,15 @@ public class AskList {
         }
     }
 
+    static final Set<String> behaviors = new HashSet<>();
+    /** A behaviour made in place prints where in memory it lies, which is another place every time: that is left off, and those then
+     *  alike are numbered. */
+    static void behavior(String printed, String where) {
+        String said = printed.replaceAll("\\$\\$Lambda/0x[0-9a-f]+(@[0-9a-f]+)?", "").replaceAll("@[0-9a-f]{5,8}\\b", ""), name = said;
+        for (int n = 2; !behaviors.add(name); n++) name = said + " (" + n + ")";
+        add("goal", name, where);
+    }
+
     public static void main(String[] args) throws Exception {
         Vanilla.boot(Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "world"));
         var level = Vanilla.level;
@@ -97,7 +106,7 @@ public class AskList {
                 goals(name, "targets", (GoalSelector) Vanilla.get(Mob.class, mob, "targetSelector"));
                 var brain = mob.getBrain();
                 @SuppressWarnings("unchecked") var byPriority = (Map<Integer, Map<?, Set<?>>>) Vanilla.get(net.minecraft.world.entity.ai.Brain.class, brain, "availableBehaviorsByPriority");
-                byPriority.forEach((priority, m) -> m.forEach((activity, set) -> set.forEach(b -> add("goal", name + " brain " + priority + " " + activity + " " + ((net.minecraft.world.entity.ai.behavior.BehaviorControl<?>) b).debugString(), path(b.getClass())))));
+                byPriority.forEach((priority, m) -> m.forEach((activity, set) -> set.forEach(b -> behavior(name + " brain " + priority + " " + activity + " " + ((net.minecraft.world.entity.ai.behavior.BehaviorControl<?>) b).debugString(), path(b.getClass())))));
             }
             if (e instanceof LivingEntity l && DefaultAttributes.hasSupplier(t)) {
                 @SuppressWarnings("unchecked") var type = (EntityType<? extends LivingEntity>) t;

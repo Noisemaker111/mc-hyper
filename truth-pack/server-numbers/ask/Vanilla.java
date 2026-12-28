@@ -9,6 +9,7 @@ import net.minecraft.gametest.framework.GameTestServer;
 import net.minecraft.gametest.framework.TestFunction;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.world.level.storage.LevelStorageSource;
 
@@ -26,10 +27,16 @@ final class Vanilla {
         Bootstrap.bootStrap();
         Files.createDirectories(scratch);
         var access = LevelStorageSource.createDefault(scratch).validateAndCreateAccess("asked");
-        server = GameTestServer.create(Thread.currentThread(), access, ServerPacksSource.createPackRepository(access), List.of(NOTHING), new BlockPos(0, 100, 0));
+        server = GameTestServer.create(Thread.currentThread(), access, vanillaOnly(ServerPacksSource.createPackRepository(access)), List.of(NOTHING), new BlockPos(0, 100, 0));
         if (!server.initServer()) throw new IllegalStateException("vanilla's level was not made");
         level = server.overworld();
         registries = server.registryAccess();
+    }
+
+    /** The test server switches on every pack it is offered, those of the experiments too, which a world has off. */
+    private static PackRepository vanillaOnly(PackRepository all) {
+        all.reload();
+        return new PackRepository(offer -> all.getAvailablePacks().stream().filter(p -> p.getId().equals("vanilla")).forEach(offer));
     }
 
     /** The nearest class from `c` up that has a method of this name of its own, or null at `stop`. */
