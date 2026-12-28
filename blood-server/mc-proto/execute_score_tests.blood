@@ -1,0 +1,23 @@
+namespace mc_proto
+
+test "execute compares a mob score to a player score and does not create missing scores" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.username = "builder"
+        let cfg = ServerConfig.default()
+        for line in ["summon zombie ~ ~ ~", "scoreboard objectives add n dummy", "scoreboard players set @s n 7", "scoreboard players set @e[type=zombie] n 4"] {
+            let (reply, _) = execute_admin_command(.Some(0u64), line, cfg, mut slots, mut host)
+            assert !is_refused(reply)
+        }
+        for (condition, result) in [("if score @s n > @e[type=zombie,limit=1] n", 1i32), ("if score @s n matches ..6", 0i32), ("unless score absent n matches 0", 1i32), ("if score @s n matches 7..", 1i32)] {
+            let (reply, _) = execute_admin_command(.Some(0u64), "execute $condition", cfg, mut slots, mut host)
+            assert is_refused(reply) == (result == 0)
+            assert host.command_value == .Some(result)
+        }
+        assert host.scores.scores.len() == 2u64
+        host.release()
+    }
+}
