@@ -263,11 +263,18 @@ async function suit(me: Me) {
 /** A death the Blood server brings about is told to the mods: Waystones' `EpitaphDeathHandler` hears it and uses up one
  *  of the epitaphs the dead one carries. */
 async function epitaph(me: Me) {
-  for (const c of ["gamerule keepInventory true", `clear ${NAME}`, `item replace entity ${NAME} hotbar.3 with waystones:epitaph 2`]) await me.command(c);
+  for (const c of ["gamerule keepInventory true", `clear ${NAME}`]) await me.command(c);
+  // An epitaph does not stack, so two lie side by side.
+  for (const slot of [3, 4]) {
+    const said = await me.command(`item replace entity ${NAME} hotbar.${slot} with waystones:epitaph`);
+    if (!/Replaced/.test(said)) throw new Error(`waystones:epitaph: ${said}`);
+  }
+  const epitaphs = async () => [await number(me, "Inventory[{Slot:3b}].count"), await number(me, "Inventory[{Slot:4b}].count")].filter((n) => n === 1).length;
   await Bun.sleep(600);
+  check("the dead one carries epitaphs", await epitaphs(), 2);
   await me.command(`kill ${NAME}`);
   await Bun.sleep(1500);
-  check("a death the Blood server brings uses up an epitaph", await number(me, "Inventory[{Slot:3b}].count"), 1);
+  check("a death the Blood server brings uses up an epitaph", await epitaphs(), 1);
   let told = false;
   me.heard = (packet, body) => { if (packet === "custom_payload" && body.toString("latin1").includes("mekanism:reset_client")) told = true; };
   me.respawn();
@@ -405,6 +412,7 @@ try {
       check("the server stops cleanly", await server.stop(), 0);
       const wrong = server.said().split("\n").filter((l) => l.startsWith("mchyper-blood:") && /could not|failed|cannot/.test(l));
       check("nothing a mod did failed", wrong, []);
+      for (const line of server.said().split("\n").filter((l) => l.includes("on the player's tick"))) console.log(line);
     }
   };
   await play(async (me) => {
