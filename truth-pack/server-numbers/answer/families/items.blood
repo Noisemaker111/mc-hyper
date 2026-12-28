@@ -117,7 +117,7 @@ priv fn asked_breaks(id: i32) -> str {
     std.text.join(said, " ")
 }
 
-fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) {
+fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
     let cut: u64 = thing.find("/") catch { NotFound => return }
     let asks: str = thing[0u64..cut].clone()
     let name: str = thing[cut + 1u64..thing.len()].clone()
@@ -145,6 +145,8 @@ fn Asking.answer_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
     if asks == "item-getUseDuration" {
         let quick: i32 = (std.num.parse_i64(asked_word(words, "quick_charge")) catch { _ => 0i64 }).to_i32()
         seen.insert("answer", "${held_ticks(id, quick)}")
+    } else if asks == "item-use" && water_use(id) {
+        if !a.water_item(mut host, mut slots, seed, id, words, mut seen) { out.push_byte(63u8); return }
     } else if asks == "item-use" || asks == "item-finishUsingItem" || (asks == "item" && (asked_word(words, "used") == "1" || asked_word(words, "eaten") == "1")) {
         if !asked_hand(mut host, mut slots, seed, id, asks, words, mut seen) { out.push_byte(63u8); return }
     } else if asks == "item" {
@@ -250,4 +252,50 @@ fn Asking.route_items(mut a: Asking, mut host: WorldHost, mut slots: Vec<Session
         return true
     }
     false
+}
+
+priv fn water_use(id: i32) -> bool {
+    if id == ITEM_BUCKET || id == ITEM_WATER_BUCKET || id == ITEM_LAVA_BUCKET || bucket_swimmer(id).is_some() { return true }
+    let .Some(row) = mc_rules.placing_row(id) else { return false }
+    nth_word(mc_rules.PLACING_CLASSES, mc_rules.PLACING_HOW[row].to_u64()) == "PlaceOnWaterBlockItem"
+}
+
+/// Watch the returned bucket separately from the original stack. Item.use runs
+/// before the caller replaces an emptied hand with the returned stack.
+fn Asking.water_item(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, seed: i64, id: i32, words: Vec<str>, mut seen: Map<str, str>) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let held = ItemStack { item_id: id, count: std.num.min(3, item_max_stack(id)) }
+    slots[1].conn.x = ASKED_X.to_f64() + 0.5
+    slots[1].conn.personal = JavaRandom.from_long(seed)
+    slots[1].conn.held_slot = 0i16
+    for i in 0u64..slots[1].conn.hotbar.len() { slots[1].conn.hotbar[i] = ItemStack.empty() }
+    slots[1].conn.hotbar[0] = held
+    let look = asked_word(words, "looks").split(",")
+    if look.len() == 2u64 {
+        slots[1].conn.yaw = (std.num.parse_f64(look[0]) catch { _ => 0.0 }).to_f32()
+        slots[1].conn.pitch = (std.num.parse_f64(look[1]) catch { _ => 0.0 }).to_f32()
+    }
+    slots[1].conn.sneaking = asked_word(words, "sneaks") == "1"
+    let before = asked_wearing(slots[1].conn, mut host.books)
+    let used = use_bucket(mut slots, 1u64, mut host)
+    if used.is_none() { used = place_on_water(mut slots, 1u64, mut host) }
+    let .Some(result) = used else { return false }
+    let back = slots[1].conn.hotbar[0]
+    if back.item_id != id { slots[1].conn.hotbar[0] = ItemStack.empty() }
+    seen.insert("answer", "$result,${asked_stack(back, host.books.extras)}")
+    asked_difference(before, asked_wearing(slots[1].conn, mut host.books), mut seen)
+    send_world_notes(mut slots, mut host)
+    let heard = heard_at_block(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    let came = asked_born_at_block(host)
+    if !came.is_empty() { seen.insert("came", came.clone()) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() > 0u64 {
+        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
+    asked_clear(mut host, mut slots)
+    true
 }
