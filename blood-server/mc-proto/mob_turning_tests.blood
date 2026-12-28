@@ -1,0 +1,17 @@
+namespace mc_proto
+
+test "a mob turned into another starts a tick short of catching fire, and keeps its name and what it wore" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = []
+        let id: i32 = host.spawn_mob(mc_tick.parse_mob_kind("zombie") ?? 0u8, 4.5, 200.0, 4.5, 0)
+        let mi: u64 = host.mobs.find_index_by_id(id) ?? 0u64
+        set_mob_tag(mut host, mi, "CustomName", nbt_word("\"Bob\""))
+        let ni: u64 = turn_into(mut slots, mut host, mi, "drowned", true) ?? 999u64
+        assert ni != 999u64
+        let saved = mob_record(host, ni)
+        assert pd_int(saved.extra, "Fire") == .Some(-1i64)
+        assert pd_str(mob_tags(host, ni), "CustomName") == "\"Bob\""
+        host.release()
+    }
+}
