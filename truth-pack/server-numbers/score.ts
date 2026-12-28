@@ -42,6 +42,21 @@ async function build(): Promise<string> {
   const sources = new Map(listed(ROOT).map((f) => [f, readFileSync(join(ROOT, f))]));
   // main.blood is the program; every other file answers for some families.
   for (const f of readdirSync(join(HERE, "answer"))) if (f.endsWith(".blood")) sources.set(f === "main.blood" ? "blood-server/app/main.blood" : `blood-server/mc-proto/asked_${f}`, readFileSync(join(HERE, "answer", f)));
+  // Blood collects files but cannot enumerate their functions. Assemble the dispatcher in the scorer's build copy.
+  const dir = join(HERE, "answer/families");
+  const calls: string[] = [];
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".blood")).sort()) {
+    const name = file.slice(0, -6);
+    sources.set(`blood-server/mc-proto/asked_family_${file}`, readFileSync(join(dir, file)));
+    calls.push(`    if a.route_${name}(mut host, mut slots, jar, mut out, thing) { return true }`);
+  }
+  sources.set("blood-server/mc-proto/asked_dispatch.blood", Buffer.from(`namespace mc_proto
+
+fn Asking.dispatch(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+${calls.join("\n")}
+    false
+}
+`));
   const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
   if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
   const key = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text])), binary = join(DIR, key);
