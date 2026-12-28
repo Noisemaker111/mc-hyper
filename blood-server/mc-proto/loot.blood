@@ -61,6 +61,13 @@ pub struct LootContext {
     pub old_item: str = ""
     /// How big a dead slime or magma cube was; 0 for what has no size.
     pub size: i32 = 0
+    /// The dead raider led its raid, the hook floats in open water, and the variant of the frog that ate it.
+    pub captain: bool = false
+    pub open_water: bool = false
+    pub frog: str = ""
+    /// What the rolled stacks hold beside what `ItemData` does: a stack's `extra` of -n is the n-th here
+    /// until `LootData.roll_with` has a store to put it in.
+    pub carried: Vec<anvil.NbtCompound> = []
 }
 
 /// One entry a pool may pick.
@@ -106,9 +113,9 @@ priv fn loot_file(name: str) -> str {
     let rest: str = name[from..name.len() - 5u64].clone()
     let cut: u64 = rest.find("/") catch { NotFound => return "" }
     let kind: str = rest[cut + 1u64..rest.len()].clone()
-    let folders: [(str, str); 8] = [
+    let folders: [(str, str); 9] = [
         ("loot_table/", "loot_table/"), ("loot_tables/", "loot_table/"), ("tags/item/", "tags/item/"), ("tags/items/", "tags/item/"),
-        ("tags/entity_type/", "tags/entity_type/"), ("tags/entity_types/", "tags/entity_type/"), ("tags/enchantment/", "tags/enchantment/"), ("predicate/", "predicate/"),
+        ("tags/entity_type/", "tags/entity_type/"), ("tags/entity_types/", "tags/entity_type/"), ("tags/enchantment/", "tags/enchantment/"), ("tags/instrument/", "tags/instrument/"), ("predicate/", "predicate/"),
     ]
     for (theirs, ours) in folders {
         if kind.starts_with(theirs) { return "${rest[0u64..cut]}:$ours${kind[theirs.len()..kind.len()]}" }
@@ -438,6 +445,12 @@ priv fn entity_fits(data: LootData, who: str, want: std.json.Cursor, mut ctx: Lo
             part.value.bool_or("sheared", false)? == ctx.wool.is_empty()
         } else if asked == "components" && who == "this" && part.value.opt_str("minecraft:sheep/color")? is .Some(dye) {
             ctx.wool == dye
+        } else if asked == "type_specific" && who == "this" && part.value.opt_field("is_captain")? is .Some(_) {
+            part.value.bool_or("is_captain", false)? == ctx.captain
+        } else if asked == "type_specific" && who == "this" && part.value.opt_field("in_open_water")? is .Some(_) {
+            part.value.bool_or("in_open_water", false)? == ctx.open_water
+        } else if asked == "type_specific" && who != "this" && part.value.opt_str("variant")? is .Some(variant) {
+            ctx.attacker == "frog" && ctx.frog == plain_name(variant)
         } else if asked == "type_specific/sheep" && who == "this" {
             part.value.bool_or("sheared", false)? == ctx.wool.is_empty()
         } else {
@@ -686,8 +699,37 @@ priv fn bonus_count(f: std.json.Cursor, count: i32, level: i32, mut ctx: LootCon
     }
 }
 
-/// Does one function to the stack. What a stack here cannot carry (goat horn tunes, treasure maps, item
-/// names, trims) is said in the log once; what a broken container keeps is `drop_block_contents`' to say.
+/// JSON without the room between its parts.
+///
+/// @derived none
+priv fn compact_json(said: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(said.len())
+    let quoted = false
+    let escaped = false
+    for i in 0u64..said.len() {
+        let c: u8 = said.byte(i)
+        if !quoted && (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) { continue }
+        if c == 34u8 && !escaped { quoted = !quoted }
+        escaped = quoted && c == 92u8 && !escaped
+        out.push_byte(c)
+    }
+    std.text.from_utf8_slice(std.bytes.Bytes.into_vec(move out).view_of()) catch { std.Malformed { .. } => "" }
+}
+
+/// Puts a component on a stack, to be kept when the roll is over.
+///
+/// @derived net/minecraft/world/item/ItemStack.set
+priv fn carry(mut st: ItemStack, mut ctx: LootContext, name: str, move tag: anvil.NbtTag) {
+    if st.data.extra >= 0 {
+        ctx.carried.push(anvil.NbtCompound.new())
+        st.data.extra = -(ctx.carried.len().to_i64().to_i32())
+    }
+    let at: u64 = (-st.data.extra - 1).to_i64().to_u64()
+    ctx.carried[at].push("minecraft:$name", move tag)
+}
+
+/// Does one function to the stack. What a stack here cannot carry (treasure maps, custom names) is said
+/// in the log once; what a broken container keeps is `drop_block_contents`' to say.
 ///
 /// @derived net/minecraft/world/level/storage/loot/functions/LootItemConditionalFunction.apply
 priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: LootContext) fails { std.json.Bad } {
@@ -777,6 +819,45 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
                 if effect_by_name("minecraft:$kind") is .Some(id) { st.data.stew = id + 1 }
             }
         },
+        "set_ominous_bottle_amplifier" => {
+            let level: i32 = std.num.clamp(whole(f.field("amplifier")?, mut ctx)?, 0, 4)
+            // A bottle says 0 already.
+            if level != 0 { carry(mut st, mut ctx, "ominous_bottle_amplifier", anvil.NbtTag.Int { v: level }) }
+        },
+        "set_instrument" => {
+            let options: str = f.field("options")?.as_str()?
+            if !options.starts_with("#") {
+                ctx.unbuilt.push("instruments $options")
+                return
+            }
+            let names: Vec<str> = []
+            tag_names(data, "instrument", options[1u64..options.len()].clone(), mut names)?
+            if names.is_empty() { return }
+            let pick: u64 = java_next_int(mut ctx.rng, names.len().to_i64().to_i32()).to_i64().to_u64()
+            carry(mut st, mut ctx, "instrument", anvil.NbtTag.String { v: names[pick].clone() })
+        },
+        "set_name" => {
+            if f.str_or("target", "custom_name")? != "item_name" {
+                ctx.unbuilt.push("set_name of a custom name")
+                return
+            }
+            let written = f.field("name")?.raw()?
+            let said: str = std.text.from_utf8_slice(written) catch { std.Malformed { .. } => "" }
+            carry(mut st, mut ctx, "item_name", anvil.NbtTag.String { v: compact_json(said) })
+        },
+        "copy_state" => {
+            if !is_block(ctx.block, plain_name(f.field("block")?.as_str()?)) { return }
+            let held = anvil.NbtCompound.new()
+            let wanted = f.field("properties")?
+            loop {
+                let .Some(p) = wanted.next_elem()? else { break }
+                let key: str = p.as_str()?
+                if mc_world.state_prop(ctx.block, key) is .Some(value) { held.push(key, anvil.NbtTag.String { v: value }) }
+            }
+            if !held.entries.is_empty() { carry(mut st, mut ctx, "block_state", anvil.NbtTag.Compound { compound: move held }) }
+        },
+        // Java's own test world has no structures, so its maps stay blank there too.
+        "exploration_map" => {},
         "set_nbt" => {
             let tag: str = f.field("tag")?.as_str()?
             let head: str = "{Potion:\""
@@ -968,6 +1049,21 @@ priv fn roll_table(data: LootData, id: str, mut ctx: LootContext, mut out: Vec<I
 ///
 /// @derived net/minecraft/world/level/storage/loot/LootTable.getRandomItems
 pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContext) -> Vec<ItemStack> {
+    let out = data.rolled(id, seed, mut ctx)
+    for i in 0u64..out.len() { out[i].data.extra = 0 }
+    out
+}
+
+/// `roll`, with what the stacks hold beside what `ItemData` does kept in `extras`.
+pub fn LootData.roll_with(mut data: LootData, mut extras: ItemExtras, id: str, seed: i64, mut ctx: LootContext) -> Vec<ItemStack> {
+    let out = data.rolled(id, seed, mut ctx)
+    for i in 0u64..out.len() {
+        if out[i].data.extra < 0 { out[i].data.extra = extras.stored(ctx.carried[(-out[i].data.extra - 1).to_i64().to_u64()]) }
+    }
+    out
+}
+
+priv fn LootData.rolled(mut data: LootData, id: str, seed: i64, mut ctx: LootContext) -> Vec<ItemStack> {
     let sequence: str = ""
     if seed != 0i64 {
         ctx.rng = JavaRandom.from_long(seed)
@@ -1025,7 +1121,7 @@ pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: Ite
     let ctx = LootContext {
         rng: world_random(mut host.mech), block: state, above: around.0, below: around.1, tool, explosion, nobody,
     }
-    host.loot.roll(table, 0i64, mut ctx)
+    host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
 }
 
 /// The blocks over and under one: half of a tall plant asks whether the other is there.
@@ -1058,6 +1154,16 @@ priv fn cube_size(host: WorldHost, eid: i32) -> i32 {
     (pd_int(root.value, "Size") ?? 0i64).to_i32() + 1
 }
 
+/// One tag of what a mob was saved or summoned with.
+priv fn kept_tag(host: WorldHost, eid: i32, name: str) -> Option<anvil.NbtTag> {
+    let .Some(kept) = host.preserved_entity_nbt.get_view(eid) else { return .None }
+    let root = anvil.decode_nbt(kept.view_of()) catch { _ => return .None }
+    match root.value.find_index(name) {
+        .Some(at) => .Some(root.value.entries[at].tag.clone()),
+        .None => .None,
+    }
+}
+
 /// What a mob's loot is drawn from. Until 1.20 gave each table a sequence, it was the mob's own dice.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.dropFromLootTable
@@ -1086,13 +1192,15 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid, source: hit.source }
     if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
     if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
+    ctx.captain = kept_tag(host, mv.id[mi], "PatrolLeader") is .Some(.Byte { v }) && v != 0i8
+    if ctx.attacker == "frog" && kept_tag(host, hit.cause_eid, "variant") is .Some(.String { v }) { ctx.frog = plain_name(v) }
     if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }
     if in_code { return mob_loot_18(name, mut ctx) }
     // From 1.21.2 the sheep's own table asks for its wool; before that each colour's asked for the sheep's.
     let asks: bool = if host.loot.files.get_view("minecraft:loot_table/entities/sheep") is .Some(raw) { (std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => "" }).contains("entities/sheep/") } else { false }
     let path: str = if ctx.wool.is_empty() || asks { "entities/$name" } else { "entities/sheep/${ctx.wool}" }
     let table: str = table_of_any(host.loot, path)
-    host.loot.roll(table, 0i64, mut ctx)
+    host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
 }
 
 /// The places `0..n` as a shuffle leaves them.
