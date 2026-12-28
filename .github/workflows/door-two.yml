@@ -3,15 +3,53 @@ name: door-two
 # The queue scores only the plain server.
 # `score` is the number to report. The others play one pack each, alone on their machine, and say what differs.
 # It is red when a pack cannot be scored, not when a feature differs.
+# `-f atm10=true` instead starts all of ATM10 and joins it (tools/atm10.ts), red until a player can.
 on:
   workflow_dispatch:
+    inputs:
+      atm10:
+        description: Start all of ATM10 and join it, instead of the score
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
   group: door-two-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  atm10:
+    if: inputs.atm10
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4 # the pack, the loader and Java's class files, each checked by its hash when fetched
+        with:
+          path: ~/.mmt
+          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      - name: Blood, and a debugger
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          command -v gdb || sudo apt-get install -y -qq gdb
+          curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Start all of ATM10 and join it
+        run: bun tools/atm10.ts 40
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atm10-log
+          path: .runs/atm10/server.log
+          if-no-files-found: ignore
+          include-hidden-files: true
   play:
+    if: ${{ !inputs.atm10 }}
     name: ${{ matrix.round || 'score' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
