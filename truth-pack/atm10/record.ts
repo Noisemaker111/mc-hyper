@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { jdk, ROOT } from "../../tools/lib/fetch.ts";
-import { families, readList, RECORDED } from "./questions.ts";
+import { families, ONLY, readList, RECORDED } from "./questions.ts";
 import { asker, folder, start } from "./server.ts";
 
 const work = join(ROOT, ".runs", "atm10-record");
@@ -38,7 +38,7 @@ for (const t of list) counts.set(t.kind, (counts.get(t.kind) ?? 0) + 1);
 console.log(`the mods registered ${list.length} things: ${[...counts].map(([k, n]) => `${n} ${k}`).join(", ")}`);
 
 const takes: Map<string, string[]>[] = [new Map(), new Map()];
-const named = process.argv[2]?.startsWith("--") ? undefined : process.argv[2]?.split(",").filter(Boolean);
+const named = ONLY ?? (process.argv[2]?.startsWith("--") ? undefined : process.argv[2]?.split(",").filter(Boolean));
 const asked = families(list).filter((f) => !named?.length || named.includes(f.name));
 if (named?.length && asked.length !== named.length) throw new Error(`no such family among: ${named.join(", ")}`);
 const said = join(RECORDED, "said.tsv.gz"), things = new Set(asked.flatMap((f) => f.questions.map((q) => q.thing)));
