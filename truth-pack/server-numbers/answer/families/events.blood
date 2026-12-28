@@ -1,0 +1,45 @@
+/// Invoke one event, observing sounds, moving pieces and changes before the next tick.
+namespace mc_proto
+
+fn Asking.route_events(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("block-triggerEvent/") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    let pos = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+    let state = get_block_or_air(host, pos)
+    let event = asked_word(words, "event").split(",")
+    if event.len() != 2u64 { out.push_byte(63u8); return true }
+    let id = std.num.parse_i64(event[0]) catch { _ => { out.push_byte(63u8); return true } }
+    let param = std.num.parse_i64(event[1]) catch { _ => { out.push_byte(63u8); return true } }
+    let seed = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    asked_scene(mut host, mut slots, seed)
+    let seen: Map<str, str> = Map.new()
+    let .Some(accepted) = trigger_block_event(mut host, pos, state, id.to_i32(), param.to_i32()) else {
+        asked_clear(mut host, mut slots)
+        out.push_byte(63u8)
+        return true
+    }
+    seen.insert("answer", yes_no(accepted))
+    for piece in host.updates.moving.view_of() {
+        let key = "at:${piece.pos.x - ASKED_X},${piece.pos.y - ASKED_Y},${piece.pos.z - ASKED_Z}"
+        asked_flat_one("$key.blockState", mc_world.make_palette_entry_tag_for_state(piece.state, mc_world.ModBlocks {}), mut seen)
+        seen.insert("$key.progress", asked_number(piece.progress.to_f64()))
+        seen.insert("$key.source", if piece.source { "1" } else { "0" })
+        seen.insert("$key.extending", if piece.extending { "1" } else { "0" })
+        seen.insert("$key.facing", "${piece.facing}")
+    }
+    send_world_notes(mut slots, mut host)
+    let heard = heard_at_block(slots[0].conn.tx.view_of())
+    if !heard.is_empty() { seen.insert("heard", heard.clone()) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
+    let diff = std.bytes.Bytes.new()
+    a.changes(mut host, mut diff, false)
+    if diff.len() != 0u64 {
+        let blocks = std.text.from_utf8_slice(diff.view_of()) catch { _ => "" }
+        seen.insert("blocks", blocks.replace(" ", "+"))
+    }
+    asked_say(seen, mut out)
+    asked_clear(mut host, mut slots)
+    true
+}

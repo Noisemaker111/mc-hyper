@@ -1,0 +1,137 @@
+/// The land with nothing on it: its noises, its ground, what covers it and what caves take out of it.
+namespace mc_proto
+
+/// The bits of a number, as `AskWorldgen.bits`.
+priv fn land_bits(v: f64) -> str {
+    if v != v { return "7ff8000000000000" }
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let begun = false
+    for i in 0u32..16u32 {
+        let d: u64 = ((if v == 0.0 { 0.0 } else { v }).to_bits() >> (60u32 - i * 4u32)) & 15u64
+        if d == 0u64 && !begun && i < 15u32 { continue }
+        begun = true
+        out.push_byte(digits[d])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn Asking.answer_noise(mut a: Asking, mut out: std.bytes.Bytes, name: str, density: bool) {
+    let n = overworld.NamedNoises.new(made_int(a.said("world")))
+    let said: Vec<str> = []
+    for at in a.said("at").split("+").view_of() {
+        let p: Vec<str> = at.split(",")
+        let (x, y, z): (i32, i32, i32) = (made_int(p[0u64]).to_i32(), made_int(p[1u64]).to_i32(), made_int(p[2u64]).to_i32())
+        let .Some(v) = (if density { n.density(name, x, y, z) } else { n.noise(name, x, y, z) }) else {
+            out.push_byte(63u8)
+            return
+        }
+        said.push(land_bits(v))
+    }
+    out.push_str(std.text.join(said, ","))
+}
+
+/// A column from the bottom up, runs told by their length.
+priv fn land_column(blocks: Vec<u16>, x: u64, z: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let (tall, n): (u64, u64) = (blocks.len() / 256u64, 0u64)
+    for y in 0u64..tall {
+        n += 1u64
+        let state: u16 = blocks[y * 256u64 + z * 16u64 + x]
+        if y + 1u64 < tall && blocks[(y + 1u64) * 256u64 + z * 16u64 + x] == state { continue }
+        if out.len() != 0u64 { out.push_byte(44u8) }
+        out.push_u64(state.to_u64())
+        if n > 1u64 { out.push_byte(42u8); out.push_u64(n) }
+        n = 0u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn land_whole(blocks: Vec<u16>, mut out: std.bytes.Bytes) {
+    let all = std.bytes.Bytes.new()
+    for x in 0u64..16u64 {
+        for z in 0u64..16u64 {
+            all.push_str(land_column(blocks, x, z))
+            all.push_byte(59u8)
+        }
+    }
+    out.push_str("columns=${land_column(blocks, 0u64, 0u64)};${land_column(blocks, 7u64, 9u64)};${land_column(blocks, 15u64, 15u64)} all=${made_sum(all.to_str() catch { std.Malformed { .. } => "" })}")
+}
+
+fn Asking.answer_terrain(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    let seed: i64 = made_int(a.said("world"))
+    let at: Vec<str> = a.said("chunk").split(",")
+    let (cx, cz): (i32, i32) = (made_int(at[0u64]).to_i32(), made_int(at[1u64]).to_i32())
+    let asked = a.said("asked")
+    let biomes: Vec<str> = []
+    if name == "nether" {
+        let g = overworld.NetherGround.new(seed)
+        g.fill(cx, cz, [])
+        if asked == "stone" { return land_whole(g.blocks, mut out) }
+        if asked == "surface" { g.build_surface(); return land_whole(g.blocks, mut out) }
+        for x in 0u64..4u64 { for z in 0u64..4u64 { for _ in 0..32 { biomes.push(overworld.NETHER_BIOMES[g.biomes[(z + 1u64) * 6u64 + x + 1u64].to_u64()].replace("minecraft:", "")) } } }
+        return made_row(biomes, mut out)
+    }
+    if name == "end" {
+        let g = overworld.EndGround.new(seed)
+        g.fill(cx, cz)
+        if asked != "biomes" { return land_whole(g.blocks, mut out) }
+        for _ in 0..512 { biomes.push(overworld.END_BIOMES[g.biome.to_u64()].replace("minecraft:", "")) }
+        return made_row(biomes, mut out)
+    }
+    let .Some(kind) = overworld.land_kind("minecraft:$name") else {
+        out.push_byte(63u8)
+        return
+    }
+    let climate = overworld.Climate.of_kind(seed, kind)
+    if asked == "biomes" {
+        let cells = climate.chunk_biomes(cx, cz)
+        for x in 0u64..4u64 { for z in 0u64..4u64 { for y in 0u64..96u64 { biomes.push(overworld.BIOME_NAMES[cells[y * 16u64 + z * 4u64 + x].to_u64()].replace("minecraft:", "")) } } }
+        return made_row(biomes, mut out)
+    }
+    let g = overworld.Ground.of_kind(seed, kind)
+    g.fill(mut climate, cx, cz)
+    if asked == "surface" { g.build_surface(climate.field(cx, cz)) }
+    land_whole(g.blocks, mut out)
+}
+
+fn Asking.answer_carver(mut a: Asking, mut out: std.bytes.Bytes, name: str) {
+    let seed: i64 = made_int(a.said("world"))
+    let at: Vec<str> = a.said("chunk").split(",")
+    let (cx, cz): (i32, i32) = (made_int(at[0u64]).to_i32(), made_int(at[1u64]).to_i32())
+    let before: Vec<u16> = []
+    let after: Vec<u16> = []
+    let low: i32 = 0
+    if name == "nether_cave" {
+        let g = overworld.NetherGround.new(seed)
+        g.fill(cx, cz, [])
+        g.build_surface()
+        before = g.blocks.clone()
+        g.carve()
+        after = g.blocks.clone()
+    } else {
+        let which: u64 = if name == "cave" { 0u64 } else if name == "cave_extra_underground" { 1u64 } else { 2u64 }
+        low = -64
+        let climate = overworld.Climate.new(seed)
+        let g = overworld.Ground.new(seed)
+        let field = climate.field(cx, cz)
+        g.fill(mut climate, cx, cz)
+        g.build_surface(field)
+        before = g.blocks.clone()
+        g.carve_one(mut climate, field, which)
+        after = g.blocks.clone()
+    }
+    let dug: Vec<str> = []
+    for i in 0u64..before.len() { if before[i] != after[i] { dug.push("${i & 15u64},${(i >> 8u32).to_i32() + low},${(i >> 4u32) & 15u64},${after[i]}") } }
+    let first: Vec<str> = []
+    for i in 0u64..std.num.min(40u64, dug.len()) { first.push(dug[i].clone()) }
+    out.push_str("dug=${dug.len()} first=${std.text.join(first, "+")} all=${made_sum(std.text.join(dug, "+"))}")
+}
+
+fn Asking.route_land(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if thing.starts_with("noise/") { a.answer_noise(mut out, thing[6u64..thing.len()].clone(), false); return true }
+    if thing.starts_with("density/") { a.answer_noise(mut out, thing[8u64..thing.len()].clone(), true); return true }
+    if thing.starts_with("terrain/") { a.answer_terrain(mut out, thing[8u64..thing.len()].clone()); return true }
+    if thing.starts_with("carver/") { a.answer_carver(mut out, thing[7u64..thing.len()].clone()); return true }
+    false
+}
