@@ -209,6 +209,14 @@ priv fn call_on(mut vm: Vm, obj: u32, name: str, desc: str, args: [JvmVal], sp: 
     said
 }
 
+/// Calls the original Java body kept under `blood$$<name>` with the caller's exact name, descriptor, and arguments.
+/// @derived JVMS §6.5 invokevirtual
+priv fn call_own(mut vm: Vm, game_name_of: str, descriptor: str, args: [JvmVal], sp: u64, base: u64) -> Option<JvmVal> needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
+    let said = invoke_receiver_dispatch(mut vm, "$OWN_CODE$game_name_of", descriptor, args, sp, base)?
+    if said is .Some(.Ref { id }) && id != 0u32 { vm.state.heap.gc.roots.push(id) }
+    said
+}
+
 /// @derived JVMS §6.5 new, invokespecial
 priv fn make_loaded(mut vm: Vm, program_class: str, program_desc: str, args: [JvmVal], sp: u64, base: u64) -> u32 needs { std.sys.Fs, AotBridgeC, HostLibs } fails { JvmError } {
     let class_name = game_name(vm, program_class)
@@ -392,11 +400,16 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     }
     // Only chunks the program runs are ticked; `isTicking` says which of the block entities in them are.
     if name == "method_39425" { return .Some(.Some(jval_int(if vm.state.image.world.running.is_empty() { 0i32 } else { 1i32 }))) }
-    if name == "method_37114" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" { return .Some(.Some(jval_int(if chunk_runs(mut vm, owner, this, args[1u64])? { 1i32 } else { 0i32 }))) }
+    if name == "method_37114" || name == "method_37116" || name == "method_37117" || name == "method_37118" || name == "method_39998" || name == "method_39999" {
+        let level = if owner == CHUNK_SOURCE { ref_field(vm, this, "field_13945") } else { this }
+        if level_number(mut vm, level) < 0i32 { return .Some(call_own(mut vm, game_name_of, descriptor, args, sp, base)?) }
+        return .Some(.Some(jval_int(if chunk_runs(mut vm, owner, this, args[1u64])? { 1i32 } else { 0i32 })))
+    }
     if owner == LEVEL_CHUNK || owner == CHUNK_TICKER {
         // The chunk and the place come last, whatever a mod's own method is called on.
         let (chunk, pos) = (jval_as_ref(args[args.len() - 2u64])?, args[args.len() - 1u64])
         let at = place_of(mut vm, ref_field(vm, chunk, "field_12858"), jval_as_ref(pos)?)
+        if at.dim < 0i32 { return .Some(.Some(jval_int(1i32))) }
         if !vm.state.image.world.running.contains(PackPlace { dim: at.dim, x: at.x >> 4, y: 0i32, z: at.z >> 4 }) { return .Some(.Some(jval_int(0i32))) }
         let scope = gc_enter(mut vm.state.heap, args)
         let known = try state_number_at(mut vm, chunk, pos, sp, base)
@@ -411,6 +424,7 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     }
     if owner == CHUNK_SOURCE {
         let level = ref_field(vm, this, "field_13945")
+        if level_number(mut vm, level) < 0i32 { return .Some(call_own(mut vm, game_name_of, descriptor, args, sp, base)?) }
         if name == "method_14128" {
             let at = place_of(mut vm, level, jval_as_ref(args[1u64])?)
             if at.dim >= 0i32 { vm.state.image.world.shown.push(at) }
@@ -431,7 +445,7 @@ priv fn try_world_native(mut vm: Vm, game_owner: str, game_name_of: str, descrip
     if name == ADD_ENTITY {
         let entity = jval_as_ref(args[1u64])?
         let dim = level_number(mut vm, this)
-        if dim < 0i32 { fail image_error("a mod adds an entity to its own world, which the Blood server does not run yet") }
+        if dim < 0i32 { return .Some(call_own(mut vm, game_name_of, descriptor, args, sp, base)?) }
         let kind = layer_class(vm.state, heap_ref_internal_class_name(vm.state.heap, vm.classes.view_of(), entity))
         if kind != "net/minecraft/class_1542" && kind != "net/minecraft/class_1303" {
             // Any but an item and an orb, which the program has its own of, lives here.
