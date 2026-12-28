@@ -101,6 +101,12 @@ pub const KIND_ANIMAL: u32 = 4096u32
 pub const KIND_DROPS_EXPERIENCE: u32 = 8192u32
 pub const KIND_YOUNG_DROP_EXPERIENCE: u32 = 16384u32
 pub const KIND_YOUNG_DROP_LOOT: u32 = 32768u32
+pub const KIND_FROST_HURTS_MORE: u32 = 65536u32
+
+/// Whether damage type number `harm` is in `tag`, one of the `HARM_` masks.
+///
+/// @derived net/minecraft/world/damagesource/DamageSource.is
+pub fn harm_is(harm: i32, tag: u64) -> bool { harm >= 0 && (tag >> harm.to_i64().to_u64()) & 1u64 != 0u64 }
 
 /// The row of the generated tables kind `id` is in; none for what a later release added.
 ///
@@ -120,7 +126,7 @@ pub fn kind_is(id: i32, fact: u32) -> bool {
     if fact == KIND_FIREPROOF { return entity_is(id, "i") }
     if fact == KIND_DROWNS { return entity_is(id, "l") && !entity_is(id, "u") }
     if fact == KIND_ANIMAL { return entity_is(id, "a") }
-    if fact == KIND_SOLID || fact == KIND_LEFT_BEHIND || fact == KIND_YOUNG_DROP_EXPERIENCE || fact == KIND_YOUNG_DROP_LOOT { return false }
+    if fact == KIND_SOLID || fact == KIND_LEFT_BEHIND || fact == KIND_YOUNG_DROP_EXPERIENCE || fact == KIND_YOUNG_DROP_LOOT || fact == KIND_FROST_HURTS_MORE { return false }
     entity_is(id, "l")
 }
 
@@ -210,11 +216,12 @@ pub fn kind_loudness(id: i32) -> (f32, i32) { if kind_row(id) is .Some(at) { (KI
 /// @derived net/minecraft/world/entity/Entity.getSoundSource
 pub fn kind_sound_source(id: i32) -> i32 { if kind_row(id) is .Some(at) { KIND_SOUND_SOURCES_1211[at].to_i32() } else { 6 } }
 
-/// What a kind sounds like when it is hurt (0), dies (1) or is let be (2), on land and at peace; empty for a silence.
+/// What a kind sounds like when it is hurt (0), dies (1), is let be (2) or lands from low (3) or high (4), on land and at peace; empty for a silence.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.getHurtSound
 pub fn kind_voice(id: i32, what: u64) -> str {
     let .Some(at) = kind_row(id) else {
+        if what > 2u64 { return if what == 3u64 { "entity.generic.small_fall" } else { "entity.generic.big_fall" } }
         let asks: [str; 3] = ["hurt", "death", "ambient"]
         return "entity.${entity_field(id, 0u64)}.${asks[what]}"
     }

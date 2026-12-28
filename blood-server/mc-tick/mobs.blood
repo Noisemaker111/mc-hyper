@@ -325,6 +325,14 @@ pub struct Mob {
     ///
     /// @derived net/minecraft/world/entity/Mob.ambientSoundTime
     pub unheard: i32
+    /// Who hurt it last; 0 for nobody.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.lastHurtByMob
+    pub hurt_by: i32
+    /// Whether a boat or a cart rocked to the left when it was last hit: the next blow rocks it the other way.
+    ///
+    /// @derived net/minecraft/world/entity/vehicle/VehicleEntity.setHurtDir
+    pub rocks_left: u8
 }
 
 /// `Mob.alive`: gone and its slot free, living, or lying dead for its last second.
@@ -436,11 +444,12 @@ pub fn MobPool.damage_mob(
     mut pool: MobPool,
     idx: u64,
     damage: f32,
+    taken: f32,
     kb_x: f64,
     kb_y: f64,
     kb_z: f64,
 ) -> Option<bool> {
-    if idx >= pool.mobs.len() || damage <= 0.0f32 {
+    if idx >= pool.mobs.len() || damage < 0.0f32 {
         return .None
     }
     let mv = pool.mobs.view_of_mut()
@@ -448,7 +457,7 @@ pub fn MobPool.damage_mob(
     if mv.alive[idx] != MOB_LIVING || glancing && damage <= mv.last_hurt[idx] {
         return .None
     }
-    let next_hp: f32 = mv.health[idx] - (if glancing { damage - mv.last_hurt[idx] } else { damage })
+    let next_hp: f32 = mv.health[idx] - taken
     mv.last_hurt[idx] = damage
     if !glancing { mv.hurt_cooldown[idx] = 10u8 }
     if next_hp <= 0.0f32 {
@@ -463,47 +472,13 @@ pub fn MobPool.damage_mob(
     mv.health[idx] = next_hp
     if glancing { return .Some(false) }
     if mv.kind[idx] == MOB_KIND_ENDERMAN {
-        // Enderman becomes provoked and teleports 8..16 blocks away on hit
-        let (ns, tdx, tdz) = enderman_teleport_delta(mv.ai_seed[idx])
-        let tx: f64 = mv.x[idx] + tdx
-        let tz: f64 = mv.z[idx] + tdz
-        mv.ai_seed[idx] = ns
         mv.hostile[idx] = 1u8
         mv.engaged[idx] = MOB_TARGETING
-        mv.x[idx] = tx
-        mv.z[idx] = tz
-        mv.vx[idx] = 0.0
-        mv.vy[idx] = 0.0
-        mv.vz[idx] = 0.0
-        mv.moved[idx] = 1u8
-        let ev = pool.entities.view_of_mut()
-        ev.x[idx] = tx
-        ev.z[idx] = tz
-        ev.vx[idx] = 0.0
-        ev.vy[idx] = 0.0
-        ev.vz[idx] = 0.0
-        return .Some(false)
     }
     mv.vx[idx] = kb_x
     mv.vy[idx] = kb_y
     mv.vz[idx] = kb_z
     .Some(false)
-}
-
-/// Deterministic zero-alloc Enderman horizontal teleport offset (`8..=15` X, `4..=15` Z)
-/// so teleports clear water/attackers and emit `TeleportEntity (0x70)`.
-@inline(always)
-@overflow(wrap)
-priv fn enderman_teleport_delta(seed: u64) -> (u64, f64, f64) {
-    let s: u64 = if seed == 0u64 { 0xE1D3_4A11_5EED_0033u64 } else { seed }
-    s ^= s << 13u64
-    s ^= s >> 7u64
-    s ^= s << 17u64
-    let sx: f64 = if (s & 1u64) == 0u64 { 1.0 } else { -1.0 }
-    let sz: f64 = if ((s >> 1u64) & 1u64) == 0u64 { 1.0 } else { -1.0 }
-    let dist_x: f64 = 8.0 + ((s >> 8u64) & 7u64).to_f64()
-    let dist_z: f64 = 4.0 + (((s >> 16u64) % 12u64)).to_f64()
-    (s, sx * dist_x, sz * dist_z)
 }
 
 @inline(always)
@@ -684,6 +659,8 @@ pub fn MobPool.spawn_full(
         mv.saddled[reuse_idx] = 0u8
         mv.dice[reuse_idx] = dice
         mv.unheard[reuse_idx] = 0
+        mv.hurt_by[reuse_idx] = 0
+        mv.rocks_left[reuse_idx] = 0u8
 
         let ev = pool.entities.view_of_mut()
         ev.id[reuse_idx] = eid.to_u32()
@@ -749,6 +726,8 @@ pub fn MobPool.spawn_full(
             saddled: 0u8,
             dice,
             unheard: 0,
+            hurt_by: 0,
+            rocks_left: 0u8,
         })
         pool.entities.push(Entity {
             id: eid.to_u32(),
@@ -881,48 +860,6 @@ pub fn MobPool.tick_zero_alloc(
         let s: u64 = mv.ai_seed[i]
         let way_x: f64 = mv.way_x[i]
         let way_z: f64 = mv.way_z[i]
-
-        // Enderman hates water: take 1.0 water damage and teleport away to dry terrain
-        if kind == MOB_KIND_ENDERMAN && use_probed_terrain && (wflags & WALL_FLAG_IN_WATER) != 0u8 {
-            if hc == 0u8 {
-                let nhp: f32 = mv.health[i] - 1.0f32
-                mv.hurt_cooldown[i] = 10u8
-                if nhp <= 0.0f32 {
-                    mv.health[i] = 0.0f32
-                    mv.alive[i] = 0u8
-                    mv.moved[i] = 0u8
-                    ev.x[i] = 1.0e9
-                    ev.z[i] = 1.0e9
-                    ev.flags[i] = 0u16
-                    continue
-                }
-                mv.health[i] = nhp
-            }
-            let (ns, tdx, tdz) = enderman_teleport_delta(s)
-            let tx: f64 = x + tdx
-            let tz: f64 = z + tdz
-            let h_tp: i32 = mc_world.rich_surface_height(floor_f64_to_i64(tx), floor_f64_to_i64(tz), world_seed)
-            let g_tp: i32 = if h_tp < mc_world.SEA_LEVEL { mc_world.SEA_LEVEL } else { h_tp }
-            let ty: f64 = (g_tp + 1i32).to_f64()
-            mv.x[i] = tx
-            mv.y[i] = ty
-            mv.z[i] = tz
-            mv.vx[i] = 0.0
-            mv.vy[i] = 0.0
-            mv.vz[i] = 0.0
-            mv.on_ground[i] = 1u8
-            mv.moved[i] = 1u8
-            mv.ai_seed[i] = ns
-            mv.wall_flags[i] = 0u8
-            ev.x[i] = tx
-            ev.y[i] = ty
-            ev.z[i] = tz
-            ev.vx[i] = 0.0
-            ev.vy[i] = 0.0
-            ev.vz[i] = 0.0
-            moved_count += 1u64
-            continue
-        }
 
         let chased = false
         let chased_py: f64 = y

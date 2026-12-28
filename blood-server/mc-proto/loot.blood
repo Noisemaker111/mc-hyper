@@ -12,6 +12,12 @@ pub struct LootData {
     pub files: Map<str, Vec<u8>>
     pub world_seed: u64
     pub sequences: Map<str, worldgen.Xoroshiro128PlusPlus>
+    /// What `/random reset *` made new sequences start from: a salt, and whether the world's seed and their own names count.
+    ///
+    /// @derived net/minecraft/world/RandomSequences.setSeedDefaults
+    pub salt: i32 = 0
+    pub by_world: bool = true
+    pub by_name: bool = true
     /// What a table asked for that is not built, each once, for the server log.
     pub unbuilt: Vec<str>
     pub told: Set<str>
@@ -43,6 +49,8 @@ pub struct LootContext {
     pub weapon: ItemStack = ItemStack { item_id: 0, count: 0 }
     /// The attacker struck it itself, with no arrow or potion between.
     pub direct: bool = false
+    /// The kind of damage it died of; -1 when it did not die.
+    pub source: i32 = -1
     /// The `functions` of what is being rolled, outermost first.
     pub scopes: Vec<Vec<u8>> = []
     pub unbuilt: Vec<str> = []
@@ -132,9 +140,9 @@ pub fn LootData.read_jar(mut data: LootData, path: str) -> u64 needs { std.sys.F
 
 /// @derived net/minecraft/world/RandomSequence.createSequence
 @overflow(wrap)
-priv fn new_sequence(seed: u64, id: str) -> worldgen.Xoroshiro128PlusPlus {
-    let (lo, hi) = worldgen.md5_seed_from_hash_of(id)
-    let base: u64 = seed ^ worldgen.SILVER_RATIO_64
+priv fn LootData.new_sequence(data: LootData, id: str) -> worldgen.Xoroshiro128PlusPlus {
+    let (lo, hi): (u64, u64) = if data.by_name { worldgen.md5_seed_from_hash_of(id) } else { (0u64, 0u64) }
+    let base: u64 = (if data.by_world { data.world_seed } else { 0u64 }) ^ data.salt.to_i64().to_u64() ^ worldgen.SILVER_RATIO_64
     worldgen.Xoroshiro128PlusPlus.from_pair(worldgen.mix_stafford_13(base ^ lo), worldgen.mix_stafford_13((base + worldgen.GOLDEN_RATIO_64) ^ hi))
 }
 
@@ -142,6 +150,9 @@ priv fn new_sequence(seed: u64, id: str) -> worldgen.Xoroshiro128PlusPlus {
 pub fn LootData.load_sequences(mut data: LootData, world_dir: str) needs { std.sys.Fs } {
     if world_dir.is_empty() { return }
     let .Some(held) = saved_data(std.path.join(saved_dir(world_dir), "random_sequences.dat")) else { return }
+    data.salt = (pd_int(held, "salt") ?? 0i64).to_i32()
+    data.by_world = (pd_int(held, "include_world_seed") ?? 1i64) != 0i64
+    data.by_name = (pd_int(held, "include_sequence_id") ?? 1i64) != 0i64
     let all = compound_at(held, "sequences")
     for e in all.entries.view_of() {
         let .Compound { compound: one } = e.tag else { continue }
@@ -164,9 +175,9 @@ pub fn LootData.save_sequences(data: LootData, world_dir: str) -> bool needs { s
         all.push(id.clone(), anvil.NbtTag.Compound { compound: move one })
     }
     let held = anvil.NbtCompound.new()
-    held.push("salt", anvil.NbtTag.Int { v: 0 })
-    held.push("include_world_seed", anvil.NbtTag.Byte { v: 1i8 })
-    held.push("include_sequence_id", anvil.NbtTag.Byte { v: 1i8 })
+    held.push("salt", anvil.NbtTag.Int { v: data.salt })
+    held.push("include_world_seed", anvil.NbtTag.Byte { v: if data.by_world { 1i8 } else { 0i8 } })
+    held.push("include_sequence_id", anvil.NbtTag.Byte { v: if data.by_name { 1i8 } else { 0i8 } })
     held.push("sequences", anvil.NbtTag.Compound { compound: move all })
     let dir: str = saved_dir(world_dir)
     if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return false }
@@ -517,6 +528,23 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
                 .None => true,
             }
         },
+        "damage_source_properties" => {
+            let .Some(want) = c.opt_field("predicate")? else { return true }
+            if want.opt_field("tags")? is .Some(tags) {
+                loop {
+                    let .Some(tag) = tags.next_elem()? else { break }
+                    let .Some(kinds) = harm_tag(plain_name(tag.field("id")?.as_str()?)) else {
+                        ctx.unbuilt.push("a damage tag this server does not know")
+                        return false
+                    }
+                    if mc_world.harm_is(ctx.source, kinds) != tag.bool_or("expected", true)? { return false }
+                }
+            }
+            match want.opt_field("source_entity")? {
+                .Some(who) => entity_fits(data, "attacker", who, mut ctx)?,
+                .None => true,
+            }
+        },
         "inverted" => !condition_holds(data, c.field("term")?, mut ctx)?,
         "any_of" | "alternative" => {
             let terms = c.field("terms")?
@@ -530,6 +558,25 @@ priv fn condition_holds(data: LootData, c: std.json.Cursor, mut ctx: LootContext
             ctx.unbuilt.push("condition $other")
             false
         },
+    }
+}
+
+/// The kinds of damage a tag of the game's names.
+///
+/// @derived net/minecraft/tags/DamageTypeTags
+priv fn harm_tag(name: str) -> Option<u64> {
+    match name {
+        "is_fire" => .Some(mc_world.HARM_IS_FIRE_1211),
+        "is_projectile" => .Some(mc_world.HARM_IS_PROJECTILE_1211),
+        "is_explosion" => .Some(mc_world.HARM_IS_EXPLOSION_1211),
+        "is_fall" => .Some(mc_world.HARM_IS_FALL_1211),
+        "is_drowning" => .Some(mc_world.HARM_IS_DROWNING_1211),
+        "is_freezing" => .Some(mc_world.HARM_IS_FREEZING_1211),
+        "is_lightning" => .Some(mc_world.HARM_IS_LIGHTNING_1211),
+        "is_player_attack" => .Some(mc_world.HARM_IS_PLAYER_ATTACK_1211),
+        "bypasses_armor" => .Some(mc_world.HARM_BYPASSES_ARMOR_1211),
+        "bypasses_invulnerability" => .Some(mc_world.HARM_BYPASSES_INVULNERABILITY_1211),
+        _ => .None,
     }
 }
 
@@ -911,7 +958,7 @@ pub fn LootData.roll(mut data: LootData, id: str, seed: i64, mut ctx: LootContex
         sequence = std.json.Cursor.new(raw.view_of()).str_or("random_sequence", "") catch { std.json.Bad { .. } => "" }
     }
     if sequence != "" {
-        ctx.rng.named = .Some(data.sequences.lookup(sequence) ?? new_sequence(data.world_seed, sequence))
+        ctx.rng.named = .Some(data.sequences.lookup(sequence) ?? data.new_sequence(sequence))
     }
     let rolled: Vec<ItemStack> = []
     let ran = try roll_table(data, id, mut ctx, mut rolled)
@@ -1019,7 +1066,7 @@ pub fn mob_loot(mut host: WorldHost, mi: u64, hit: MobHit, weapon: ItemStack, by
     let attacker: str = if by_player { "player" } else if host.mobs.find_index_by_id(hit.cause_eid) is .Some(ai) {
         mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[ai])
     } else { "" }
-    let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid }
+    let ctx = LootContext { rng: mob_loot_random(mut host, mi), by_player, on_fire, attacker, weapon, direct: hit.cause_eid == hit.direct_eid, source: hit.source }
     if kind == mc_tick.MOB_KIND_SHEEP && coat & COAT_SHORN == 0u8 { ctx.wool = dye_name(coat) }
     if name == "slime" || name == "magma_cube" { ctx.size = cube_size(host, mv.id[mi]) }
     if host.begun_in < CUBE_TABLES_SINCE && (name == "slime" && ctx.size != 1 || name == "magma_cube" && ctx.size == 1) { return [] }
