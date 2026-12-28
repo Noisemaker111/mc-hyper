@@ -22,6 +22,14 @@ pub fn Dice.new() -> Dice { Dice { source: worldgen.Xoroshiro128PlusPlus.from_se
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom.setSeed
 pub fn Dice.set(mut d: Dice, seed: i64) { d.source = worldgen.Xoroshiro128PlusPlus.from_seed(seed) }
 
+/// Goes on drawing from a world's own random, whose 48 bits are given.
+///
+/// @derived net/minecraft/world/level/Level.random
+pub fn Dice.lend(mut d: Dice, bits: u64) {
+    d.old = bits.to_i64()
+    d.spare = .None
+}
+
 /// @derived net/minecraft/world/level/levelgen/WorldgenRandom.next
 /// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.next
 @inline(always)
@@ -317,6 +325,10 @@ pub fn Land.survives(l: Land, state: u16, x: i32, y: i32, z: i32) -> bool {
 /// @derived net/minecraft/world/level/levelgen/placement/PlacementModifier.getPositions
 pub fn Land.place(mut l: Land, at: u64, rule: u64, x: i32, y: i32, z: i32) -> bool {
     if rule == f_at(at + 1u64) {
+        if l.noting {
+            l.noted.push((x, y, z))
+            return true
+        }
         // @derived net/minecraft/world/level/levelgen/feature/Feature.place
         return l.spot(x, z).is_some() && l.build(f_at(at), x, y, z)
     }
@@ -418,7 +430,7 @@ priv fn Land.repeat(mut l: Land, at: u64, next: u64, times: i32, x: i32, y: i32,
 ///
 /// @derived net/minecraft/world/level/biome/BiomeGenerationSettings.hasFeature
 @inline(always)
-priv fn Land.wanted_by(l: Land, biome: u64, word: u64) -> u64 {
+fn Land.wanted_by(l: Land, biome: u64, word: u64) -> u64 {
     let at: u64 = biome * FEATURE_WORDS + word
     if l.world == OVERWORLD { BIOME_FEATURES[at] } else if l.world == NETHER { NETHER_BIOME_FEATURES[at] } else { END_BIOME_FEATURES[at] }
 }
@@ -431,7 +443,7 @@ priv fn Land.step_start(l: Land, step: u64) -> u64 { if l.world == OVERWORLD { F
 
 /// @derived net/minecraft/world/level/biome/FeatureSorter$StepFeatureData
 @inline(always)
-priv fn Land.feature_at(l: Land, i: u64) -> u64 { if l.world == OVERWORLD { FEATURE_AT[i] } else if l.world == NETHER { NETHER_FEATURE_AT[i] } else { END_FEATURE_AT[i] } }
+fn Land.feature_at(l: Land, i: u64) -> u64 { if l.world == OVERWORLD { FEATURE_AT[i] } else if l.world == NETHER { NETHER_FEATURE_AT[i] } else { END_FEATURE_AT[i] } }
 
 /// Gives the chunk at `cx`, `cz` its features.
 ///

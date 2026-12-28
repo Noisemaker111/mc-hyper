@@ -92,6 +92,24 @@ pub fn Region.get_block(r: Region, pos: BlockPos) -> u32 fails { WorldError } {
     r.chunks[idx.to_u64()].get_block(floor_mod_16(pos.x), pos.y, floor_mod_16(pos.z))?
 }
 
+/// Every block of a chunk that is not air, from the bottom up: its place, `y` from the bottom then `z` then `x`, and its state.
+///
+/// @derived net/minecraft/world/level/chunk/LevelChunkSection.hasOnlyAir
+pub fn Region.standing(r: Region, cp: ChunkPos) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if cp.region_pos() != r.pos { return out }
+    let idx: i32 = r.slot_to_idx[cp.region_slot()]
+    if idx < 0i32 { return out }
+    for si in 0u64..r.chunks[idx.to_u64()].sections.len() {
+        if r.chunks[idx.to_u64()].sections[si].non_air_count == 0u16 { continue }
+        for k in 0u64..4096u64 {
+            let state: u32 = r.chunks[idx.to_u64()].sections[si].blocks.get(k)
+            if state != AIR_STATE { out.push(((si * 4096u64 + k).to_u32(), state)) }
+        }
+    }
+    out
+}
+
 pub fn Region.set_block(mut r: Region, pos: BlockPos, state_id: u32) -> u32 fails { WorldError } {
     let cp = pos.chunk_pos()
     if cp.region_pos() != r.pos {

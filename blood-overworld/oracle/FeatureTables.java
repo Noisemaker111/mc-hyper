@@ -511,14 +511,37 @@ public final class FeatureTables {
                 if (!((List<?>) get(c, "spikes")).isEmpty() || (Boolean) get(c, "crystalInvulnerable")) throw new Unported("spikes");
                 return put(51);
             case "end_platform": return put(52);
+            case "bonus_chest": return put(56, id(Blocks.CHEST.defaultBlockState()), id(Blocks.TORCH.defaultBlockState()), set(x -> x.isFaceSturdy(new OneBlock(x), BlockPos.ZERO, Direction.UP, SupportType.CENTER)), set(x -> x.isAir() || x.getCollisionShape(new OneBlock(x), BlockPos.ZERO).isEmpty()));
+            case "void_start_platform": return put(57, id(Blocks.STONE.defaultBlockState()), id(Blocks.COBBLESTONE.defaultBlockState()));
             case "end_gateway": {
-                Vec3i v = (Vec3i) ((Optional<?>) get(c, "exit")).get();
+                Vec3i v = (Vec3i) ((Optional<?>) get(c, "exit")).orElse(null);
+                if (v == null) return put(53, 0, 0, 0, 2); // looks for its own way out once someone steps in
                 return put(53, v.getX(), v.getY(), v.getZ(), (Boolean) get(c, "exact") ? 1 : 0);
             }
             case "chorus_plant": return put(54);
             case "end_island": return put(55);
             default: throw new Unported(n);
         }
+    }
+
+    /** A world of one block and air, for what a block is asked about itself. */
+    record OneBlock(BlockState state) implements net.minecraft.world.level.BlockGetter {
+        public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return null; }
+        public BlockState getBlockState(BlockPos p) { return p.equals(BlockPos.ZERO) ? state : Blocks.AIR.defaultBlockState(); }
+        public FluidState getFluidState(BlockPos p) { return getBlockState(p).getFluidState(); }
+        public int getHeight() { return 384; }
+        public int getMinBuildHeight() { return -64; }
+    }
+
+    /** Every feature of one kind by its name, whatever world has it, as `/place feature` and a data pack ask for them. */
+    static <T> void named(HolderLookup.Provider all, String kind, ResourceKey<? extends Registry<T>> of, java.util.function.ToIntFunction<Holder<T>> put) {
+        List<String> names = new ArrayList<>(), at = new ArrayList<>();
+        all.lookupOrThrow(of).listElements().sorted(Comparator.comparing(h -> h.key().location().getPath())).forEach(h -> {
+            String name = h.key().location().getPath(); names.add('"' + name + '"');
+            try { at.add("" + put.applyAsInt(h)); } catch (Unported u) { skipped.put(kind.toLowerCase() + " " + name, u.getMessage()); at.add("0"); }
+        });
+        ClimateTables.array(kind + "_NAMES", "str", "Every " + kind.toLowerCase() + " feature, by name.", names);
+        ClimateTables.array(kind + "_AT", "u64", "Where each of `" + kind + "_NAMES` is in `FEATURES`, with heights as the overworld counts them; 0 for one that is not ported.", at);
     }
 
     /** The features of a world whose biomes are listed by hand in its ground's file, `of` in that order. */
@@ -539,6 +562,7 @@ public final class FeatureTables {
         }
         ClimateTables.source = "biome/FeatureSorter.buildFeaturesPerStep";
         ClimateTables.array(name + "_FEATURE_STEPS", "u64", "As `FEATURE_STEPS`, of " + flat.stream().map(names::get).toList() + ".", starts);
+        ClimateTables.array(name + "_FEATURE_NAMES", "str", "As `FEATURE_NAMES`.", flat.stream().map(p -> '"' + names.get(p) + '"').toList());
         ClimateTables.array(name + "_FEATURE_AT", "u64", "As `FEATURE_AT`.", places);
         ClimateTables.array(name + "_BIOME_FEATURES", "u64", "As `BIOME_FEATURES`, by `" + name + "_BIOMES`.", has);
     }
@@ -858,6 +882,10 @@ public final class FeatureTables {
         ClimateTables.source = "block/BonemealableBlock";
         ClimateTables.array("BONE_MEAL_FEATURES", "u64", "What bone meal grows: grass on a grass block, then the features of moss, crimson nylium, warped nylium and its sprouts and twisting vines, crimson and warped fungus, and brown and red mushrooms.", fed);
         ClimateTables.array("BIOME_FLOWERS", "u64", "The flower bone meal grows in each biome, as `BIOME_NAMES`; 0 for none.", flowers);
+        ClimateTables.source = "core/registries/Registries";
+        GroundTables.low = -64; GroundTables.high = 319;
+        named(all, "CONFIGURED", Registries.CONFIGURED_FEATURE, h -> feature(h.value()));
+        named(all, "PLACED", Registries.PLACED_FEATURE, FeatureTables::placed);
         ClimateTables.source = "levelgen/placement/PlacedFeature.placeWithContext";
         ClimateTables.array("FEATURES", "i32", "Features, their rules of placement, numbers, tests and blocks (layout: `features.blood`).", pool.stream().map(String::valueOf).toList());
         ClimateTables.array("FEATURE_REALS", "f64", "Their fractions.", reals.stream().map(ClimateTables::real).toList());

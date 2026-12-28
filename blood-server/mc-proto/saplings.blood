@@ -75,6 +75,49 @@ priv fn flowers_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
 /// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature.place
 priv fn stand_tree(mut host: WorldHost, tree: u64, at: mc_world.BlockPos) -> bool { grow_feature(mut host, tree, at, SET_TREE, false) }
 
+/// What other features' blocks are put down with: those beside them hear of it at once.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/Feature.setBlock
+priv const SET_FEATURE: u32 = 3u32
+
+/// Puts the configured feature `name` at `at` in the living world, in the chunk of `at` and those round it; none for a name the game has not.
+///
+/// @derived net/minecraft/server/commands/PlaceCommand.placeFeature
+pub fn place_feature(mut host: WorldHost, name: str, at: mc_world.BlockPos) -> Option<bool> {
+    let .Some(feature) = overworld.feature_named(name) else { return .None }
+    lay_chunks(mut host, at)
+    let before = host.groves[0u64].snapshot()
+    host.groves[0u64].dice.lend(host.dice.seed)
+    host.groves[0u64].grew_tree = false
+    let did: bool = host.groves[0u64].build(feature, at.x, at.y, at.z)
+    host.dice.seed = host.groves[0u64].dice.old.to_u64()
+    let flags: u32 = if host.groves[0u64].grew_tree { SET_TREE } else { SET_FEATURE }
+    let changed = host.groves[0u64].changed_since(before)
+    host.groves[0u64].wipe()
+    for c in changed.view_of() { let _ = put_state(mut host, mc_world.BlockPos { x: c.x, y: c.y, z: c.z }, c.state.to_u32(), flags) }
+    .Some(did)
+}
+
+/// Copies the chunk of `at` and those round it onto the empty patch, all the way up and down.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/FeaturePlaceContext.level
+pub fn lay_chunks(mut host: WorldHost, at: mc_world.BlockPos) {
+    if host.groves.is_empty() { host.groves.push(overworld.Land.living_patch()) }
+    host.groves[0u64].centre_on(at.x, at.z)
+    for dz in -1i32..=1i32 { for dx in -1i32..=1i32 {
+        let cp = mc_world.ChunkPos { x: (at.x >> 4) + dx, z: (at.z >> 4) + dz }
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { continue }
+        let standing: Vec<(u32, u32)> = Shared.with_mutex(bucket.handle) { mut r => r.standing(cp) }
+        bucket.release()
+        for (place, state) in standing.view_of() {
+            // A mod's block is in the way like stone.
+            let as_patch: u16 = if state.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { state.to_u16() } else { mc_world.STONE_STATE.to_u16() }
+            host.groves[0u64].put(cp.x * 16 + (place & 15u32).to_i32(), mc_world.CHUNK_MIN_Y + (place >> 8u32).to_i32(), cp.z * 16 + (place >> 4u32 & 15u32).to_i32(), as_patch)
+        }
+    } }
+    host.groves[0u64].settle_patch(host.tick_sched.dim == DIM_OVERWORLD)
+}
+
 /// Grows any feature of new land at `at` in the living world. `breaks` for one that knocks out the plants in its way.
 ///
 /// @derived net/minecraft/world/level/levelgen/feature/ConfiguredFeature.place
@@ -100,7 +143,7 @@ priv fn lay_patch(mut host: WorldHost, at: mc_world.BlockPos) -> Vec<u32> {
         // A mod's block is in the way like stone.
         if there != mc_world.AIR_STATE { host.groves[0u64].put(x, y, z, if there.to_u64() < worldgen.VANILLA_1211_STATE_COUNT { there.to_u16() } else { mc_world.STONE_STATE.to_u16() }) }
     } } }
-    host.groves[0u64].dice.old = host.dice.seed.to_i64()
+    host.groves[0u64].dice.lend(host.dice.seed)
     were
 }
 

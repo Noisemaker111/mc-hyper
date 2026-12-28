@@ -159,8 +159,17 @@ pub fn NetherGround.biome_at(g: NetherGround, qx: i32, qz: i32) -> u8 { g.biome_
 priv fn NetherGround.biome_after(g: NetherGround, qx: i32, qz: i32, back: i32) -> u8 {
     let x: f64 = (qx * 4).to_f64() * 0.25
     let z: f64 = (qz * 4).to_f64() * 0.25
-    let warm: i64 = (g.warmth.at(x, z).to_f32() * 10000.0f32).to_i64()
-    let wet: i64 = (g.wetness.at(x, z).to_f32() * 10000.0f32).to_i64()
+    let (best, equal) = nether_nearest(g.warmth.at(x, z).to_f32(), g.wetness.at(x, z).to_f32())
+    if equal is .Some(other) && back > 0 && g.biome_after(qx, if (qz & 3) == 0 { qz + 3 } else { qz - 1 }, back - 1) == other { return other }
+    best
+}
+
+/// The biome of the Nether nearest to a warmth and a wetness, and another that is as near.
+///
+/// @derived net/minecraft/world/level/biome/Climate$ParameterList.findValue
+pub fn nether_nearest(warmth: f32, wetness: f32) -> (u8, Option<u8>) {
+    let warm: i64 = (warmth * 10000.0f32).to_i64()
+    let wet: i64 = (wetness * 10000.0f32).to_i64()
     let best: u8 = 0u8
     let least: i64 = std.i64.MAX
     let equal: Option<u8> = .None
@@ -173,8 +182,7 @@ priv fn NetherGround.biome_after(g: NetherGround, qx: i32, qz: i32, back: i32) -
             equal = .None
         } else if far == least { equal = .Some(i.to_u8()) }
     }
-    if equal is .Some(other) && back > 0 && g.biome_after(qx, if (qz & 3) == 0 { qz + 3 } else { qz - 1 }, back - 1) == other { return other }
-    best
+    (best, equal)
 }
 
 /// @derived net/minecraft/world/level/levelgen/NoiseRouterData.slideNetherLike
