@@ -1,0 +1,157 @@
+/// The questions about what is counted (`ask/AskProgress.java`): what each statistic is called, and what one act counts. An act
+/// goes the way a client's packet does where one sets it off, and what the server cannot do is left unanswered.
+namespace mc_proto
+
+/// Everything counted, as `AskProgress.tally` writes it.
+priv fn asked_tally(conn: ConnState) -> str {
+    let all: Map<str, i32> = Map.new<str, i32>()
+    for (kind, item, by) in conn.tallies.items.view_of() {
+        let key: str = "$kind:${item_name_1211(item).replace("minecraft:", "")}"
+        all.insert(key.clone(), (all.lookup(key) ?? 0) + by)
+    }
+    for key in conn.tallies.counts.keys_view() {
+        let n: i32 = conn.tallies.counts.lookup(key) ?? 0
+        if n != 0 { all.insert(key.replace("minecraft:", "").replace(" ", ":"), n) }
+    }
+    let said: Vec<str> = []
+    for key in all.keys_view() { said.push("$key=${all.lookup(key) ?? 0}") }
+    said.sort()
+    if said.is_empty() { "nothing" } else { std.text.join(said, " ") }
+}
+
+/// What a statistic is called on the scoreboard, and what a kind of them counts; the server has to know its number too.
+priv fn asked_statistic(books: BookStore, thing: str) -> Option<str> {
+    let slot = empty_session_slot()
+    if thing.starts_with("statistic/") {
+        let name: str = thing[10u64..thing.len()].clone()
+        let .Some(_) = stat_number("minecraft:custom minecraft:$name", books) else { return .None }
+        count(mut slot.conn, name, 1)
+        return .Some("criterion=${slot.conn.tallies.due[0u64].0}")
+    }
+    let kind: str = thing[15u64..thing.len()].clone()
+    for (of, one) in [("item", "minecraft:bread"), ("block", "minecraft:water"), ("entity_type", "minecraft:cow"), ("custom_stat", "minecraft:jump")] {
+        if stat_number("minecraft:$kind $one", books).is_some() { return .Some("of=$of") }
+    }
+    .None
+}
+
+/// A villager with a farmer's trade, two to the east.
+priv fn asked_farmer(mut host: WorldHost) -> i32 {
+    let eid: i32 = asked_helper(mut host, "villager", 2.0, 0.0)
+    let v = VillagerTradeState.new()
+    v.job = place_of(VILLAGER_JOBS_1211, "farmer")
+    host.mech.villagers.insert(eid, move v)
+    eid
+}
+
+/// Does what the question says; false for what the server has no way to do.
+priv fn asked_act(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let beside = mc_world.BlockPos { x: ASKED_X + 1, y: ASKED_Y, z: ASKED_Z }
+    let act: str = asked_word(words, "act")
+    let item: str = asked_word(words, "item")
+    let who: str = asked_word(words, "who")
+    let block: str = asked_word(words, "block")
+    let held: ItemStack = if item.is_empty() { ItemStack.empty() } else { asked_item(item.split("*")[0u64]) }
+    if item.contains("*") { held.count = made_int(item.split("*")[1u64]).to_i32() }
+    if item == "leather_boots" { held.data.dye = 256 }
+    if item == "white_banner" { held.data.banner = 1u64 }
+    if !block.is_empty() { let _ = try host.set_block(beside, mc_world.block_default_state("minecraft:$block") ?? mc_world.AIR_STATE) }
+    match act {
+        "click" | "use" | "drop" | "mine" => { slots[0u64].conn.hotbar[0u64] = held },
+        _ => {},
+    }
+    match act {
+        "click" => dispatch_client_actions(mut slots, 0u64, [ClientAction.PlaceBlock { clicked: beside, face: WEST.to_i64().to_i32(), cursor: (0.5f32, 0.5f32, 0.5f32), sequence: NO_SEQUENCE, offhand: false }], mut host),
+        "use" => if block.is_empty() {
+            slots[0u64].conn.food = 5
+            dispatch_client_actions(mut slots, 0u64, [ClientAction.UseHeldItem { offhand: false }], mut host)
+            if slots[0u64].conn.draw_ticks == 0 {
+                slots[0u64].conn.draw_ticks = 200
+                step_drinking(mut slots, mut host)
+            }
+        } else { dispatch_client_actions(mut slots, 0u64, [ClientAction.PlaceBlock { clicked: beside, face: WEST.to_i64().to_i32(), cursor: (0.5f32, 0.5f32, 0.5f32), sequence: NO_SEQUENCE, offhand: false }], mut host) },
+        "drop" => dispatch_client_actions(mut slots, 0u64, [ClientAction.DropHeldItem { drop_all: true }], mut host),
+        "mine" => {
+            slots[0u64].conn.hotbar[0u64] = asked_item("iron_pickaxe")
+            complete_block_break(mut slots, 0u64, beside, NO_SEQUENCE, slots[0u64].conn.hotbar[0u64].item_id, true, mut host)
+        },
+        "jump" => move_player(mut slots[0u64].conn, host, slots[0u64].conn.x, slots[0u64].conn.y + 0.42, slots[0u64].conn.z, false),
+        "move" => {
+            let how: str = asked_word(words, "how")
+            let here = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
+            let set: Vec<(i32, str)> = match how {
+                "climb" => [(0, "minecraft:ladder")],
+                "wade" => [(0, "minecraft:water")],
+                "dive" | "swim" => [(0, "minecraft:water"), (1, "minecraft:water"), (2, "minecraft:water")],
+                _ => [],
+            }
+            for (up, name) in set.view_of() { let _ = try host.set_block(mc_world.BlockPos { x: here.x, y: here.y + up, z: here.z }, mc_world.block_default_state(name) ?? mc_world.AIR_STATE) }
+            slots[0u64].conn.on_ground = how == "walk" || how == "sprint" || how == "crouch"
+            slots[0u64].conn.sprinting = how == "sprint" || how == "swim"
+            slots[0u64].conn.gliding = how == "glide"
+            // Whoever goes down does so after the server last looked, as the key is told between two ticks.
+            slots[0u64].conn.surroundings = surroundings(host, slots[0u64].conn)
+            slots[0u64].conn.sneaking = how == "crouch"
+            let climbs: bool = on_climbable(host, slots[0u64].conn)
+            count_move(mut slots[0u64].conn, climbs, 1.0, if how == "climb" || how == "fall" { 1.0 } else { 0.0 }, 0.5)
+            for (up, _) in set.view_of() { let _ = try host.set_block(mc_world.BlockPos { x: here.x, y: here.y + up, z: here.z }, mc_world.AIR_STATE) }
+        },
+        "kill" => {
+            let eid: i32 = asked_helper(mut host, who, 2.0, 0.0)
+            let .Some(mi) = host.mobs.find_index_by_id(eid) else { return false }
+            let mine: i32 = slots[0u64].conn.entity_id
+            let hit = MobHit { target_eid: eid, dmg: 500.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_PLAYER_ATTACK, cause_eid: mine, direct_eid: mine }
+            let _ = strike_mob(mut slots, mut host, mi, hit, .Some(0u64), false)
+        },
+        "strike" => {
+            slots[0u64].conn.hotbar[0u64] = asked_item("iron_sword")
+            let eid: i32 = asked_helper(mut host, who, 1.0, 0.0)
+            if eid == 0 { return false }
+            slots[0u64].conn.attack_ticks = 0
+            dispatch_client_actions(mut slots, 0u64, [ClientAction.InteractEntity { pkt: InteractPacket { entity_id: eid, action_type: 1, offhand: false, sneaking: false } }], mut host)
+        },
+        "dies" => count_death(mut slots, 0u64, 0),
+        "break" => wore(mut slots[0u64].conn, held, ItemStack.empty()),
+        "craft" => crafted_by(mut slots[0u64].conn, "", held, held.count, [], host.books.recipes),
+        "sleep" => {
+            host.day_time = 18000i64
+            let _ = try host.set_block(beside, mc_world.block_default_state("minecraft:red_bed") ?? mc_world.AIR_STATE)
+            let _ = try_use_bed(mut slots, 0u64, beside, get_block_or_air(host, beside), NO_SEQUENCE, mut host)
+            host.day_time = 6000i64
+        },
+        "talk" => {
+            let eid: i32 = asked_farmer(mut host)
+            let _ = open_villager_trading(mut slots, 0u64, eid, mut host)
+        },
+        "bell" => {
+            let _ = try host.set_block(beside, mc_world.block_default_state("minecraft:bell") ?? mc_world.AIR_STATE)
+            dispatch_client_actions(mut slots, 0u64, [ClientAction.PlaceBlock { clicked: beside, face: NORTH.to_i64().to_i32(), cursor: (0.5f32, 0.5f32, 0.5f32), sequence: NO_SEQUENCE, offhand: false }], mut host)
+        },
+        "leave" => leave_game(mut slots, 0u64, mut host.books),
+        _ => { return false },
+    }
+    true
+}
+
+fn Asking.route_statistics(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    if !thing.starts_with("statistic") { return false }
+    let words: Vec<str> = []
+    while a.more() { words.push(a.word()) }
+    if asked_word(words, "asked") == "what" {
+        out.push_str(asked_statistic(host.books, thing) ?? "?")
+        return true
+    }
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
+    asked_clear(mut host, mut slots)
+    asked_hero(mut slots)
+    slots[0u64].conn.tallies = Tallies {}
+    slots[0u64].conn.draw_ticks = -1
+    let beside = mc_world.BlockPos { x: ASKED_X + 1, y: ASKED_Y, z: ASKED_Z }
+    let _ = host.block_entities.remove_at(beside)
+    host.dice = JavaRandom.from_long(1i64)
+    out.push_str(if asked_act(mut host, mut slots, words) { asked_tally(slots[0u64].conn) } else { "?" })
+    for x in [0, 1] { let _ = try host.set_block(mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y, z: ASKED_Z }, a.laid.lookup(mc_world.BlockPos { x: ASKED_X + x, y: ASKED_Y, z: ASKED_Z }) ?? mc_world.AIR_STATE) }
+    asked_quiet(mut host)
+    asked_clear(mut host, mut slots)
+    true
+}
