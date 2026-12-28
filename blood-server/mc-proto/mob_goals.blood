@@ -1,7 +1,7 @@
 /// What a mob has in mind: the goals its kind registers (`goals_1211`), run as the game's selector runs them, by the mob's own
 /// dice, and the turning of its head and body after them.
-/// The goals built so far are floating, strolling (`mob_walk` finds and walks the path), the two that look about and, in
-/// `mob_targets`, those that choose whom to go after. Fleeing and the chase are still decided elsewhere (`mob_strolls`,
+/// The goals built so far are floating, running when hurt, strolling (`mob_walk` finds and walks the path), the two that look about and, in
+/// `mob_targets`, those that choose whom to go after. Keeping away and the chase are still decided elsewhere (`mob_strolls`,
 /// `MobPool.tick_zero_alloc`), and count here as holding the flags their goals would hold.
 namespace mc_proto
 
@@ -9,6 +9,7 @@ priv const LOOK_AT: u8 = 1u8
 priv const LOOK_AROUND: u8 = 2u8
 priv const FLOAT: u8 = 3u8
 priv const STROLL: u8 = 4u8
+priv const PANIC: u8 = 5u8
 
 /// Whom a glance is for.
 priv const AT_PLAYER: u8 = 0u8
@@ -129,6 +130,12 @@ priv fn goals_of(kind: u8) -> Vec<Goal> {
             let told = words[4u64].split(",")
             goals.push(Goal { sort: STROLL, priority, reach: row_number(told[0u64]), left: (row_number(told[1u64]).to_i64().to_i32() + 1) / 2, chance: row_number(told[3u64]).to_f32() })
         }
+        if words[3u64].ends_with("PanicGoal") {
+            // Speed, then whether only the world's own harm frightens it, grown (`left`) and young (`way`).
+            let told = words[4u64].split(",")
+            let wide: u8 = if words[3u64].ends_with("TurtlePanicGoal") { 1u8 } else { 0u8 }
+            goals.push(Goal { sort: PANIC, priority, whom: wide, reach: row_number(told[0u64]), left: row_number(told[1u64]).to_i64().to_i32(), way: row_number(told[2u64]) })
+        }
         if words[3u64] == "FloatGoal" { goals.push(Goal { sort: FLOAT, priority }) }
         if words[3u64] == "RandomLookAroundGoal" { goals.push(Goal { sort: LOOK_AROUND, priority }) }
         if words[3u64] != "LookAtPlayerGoal" { continue }
@@ -193,7 +200,7 @@ pub fn keep_one_goal(mut host: WorldHost, mi: u64, priority: i32, class: str) ->
         "RandomLookAroundGoal" => LOOK_AROUND,
         "FloatGoal" => FLOAT,
         "RandomStrollGoal" | "WaterAvoidingRandomStrollGoal" => STROLL,
-        _ => 0u8,
+        _ => if class.ends_with("PanicGoal") { PANIC } else { 0u8 },
     }
     let mv = host.mobs.mobs.view_of()
     let m: Mind = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi])
@@ -377,11 +384,11 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
             if !goal.running { continue }
-            let goes: bool = if goal.sort == STROLL { !hunts && !walk_done(m.walk) } else {
+            let goes: bool = if goal.sort == STROLL { !hunts && !walk_done(m.walk) } else if goal.sort == PANIC { !walk_done(m.walk) } else {
                 !(goal.sort != FLOAT && (hunts || goal.sort == LOOK_AROUND && walks)) && goes_on(slots, host, goal, mi)
             }
             if !goes {
-                if goal.sort == STROLL { walk_stop(mut m.walk) }
+                if walks_by(goal.sort) { walk_stop(mut m.walk) }
                 goal.running = false
                 m.goals[at] = goal
             }
@@ -389,22 +396,24 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         for at in 0u64..m.goals.len() {
             let goal: Goal = m.goals[at]
             // A goal gives way only to one of a smaller number that holds what it holds.
-            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT { continue }
+            if goal.running || goal.sort == LOOK_AROUND && walks || hunts && goal.sort != FLOAT && goal.sort != PANIC { continue }
             let held = false
             for other in m.goals.view_of() { if other.running && goal_holds(other.sort) == goal_holds(goal.sort) && other.priority <= goal.priority { held = true } }
             if held { continue }
-            let starts: bool = if goal.sort == STROLL { sets_out(mut host, mut m, goal, mut dice, mi) } else { begins(slots, host, mut goal, mut dice, mi, m.eyes) }
+            let starts: bool = if goal.sort == STROLL { sets_out(mut host, mut m, goal, mut dice, mi) } else if goal.sort == PANIC {
+                    takes_fright(mut host, mut m, goal, mut dice, mi)
+                } else { begins(slots, host, mut goal, mut dice, mi, m.eyes) }
             if !starts { continue }
             for other in 0u64..m.goals.len() {
                 let was: Goal = m.goals[other]
                 if goal_holds(was.sort) != goal_holds(goal.sort) { continue }
-                if was.running && was.sort == STROLL { walk_stop(mut m.walk) }
+                if was.running && walks_by(was.sort) { walk_stop(mut m.walk) }
                 was.running = false
                 m.goals[other] = was
             }
             goal.running = true
             m.goals[at] = goal
-            if goal.sort == STROLL {
+            if walks_by(goal.sort) {
                 let to: [f64; 3] = m.stroll_to
                 let _ = walk_to(mut host, mut m.walk, mi, to, goal.reach)
             }
@@ -412,7 +421,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         keep_dice(mut host, mi, dice)
     }
     for at in 0u64..m.goals.len() {
-        if !m.goals[at].running || m.goals[at].sort == STROLL { continue }
+        if !m.goals[at].running || walks_by(m.goals[at].sort) { continue }
         if m.goals[at].sort == FLOAT {
             // @derived net/minecraft/world/entity/ai/goal/FloatGoal.tick
             let dice = mob_dice(host, mi)
@@ -427,7 +436,67 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
 /// What of the mob a goal takes for itself: its eyes or its jumping.
 ///
 /// @derived net/minecraft/world/entity/ai/goal/Goal.getFlags
-priv fn goal_holds(sort: u8) -> u8 { if sort == FLOAT { 2u8 } else if sort == STROLL { 3u8 } else { 1u8 } }
+priv fn goal_holds(sort: u8) -> u8 { if sort == FLOAT { 2u8 } else if walks_by(sort) { 3u8 } else { 1u8 } }
+
+/// Whether the goal takes the legs, and goes by the navigation.
+priv fn walks_by(sort: u8) -> bool { sort == STROLL || sort == PANIC }
+
+/// Whether a mob just harmed runs, and where to: to water when it burns, else some place near.
+///
+/// @derived net/minecraft/world/entity/ai/goal/PanicGoal.canUse
+/// @derived net/minecraft/world/entity/ai/goal/PanicGoal.lookForWater
+priv fn takes_fright(mut host: WorldHost, mut m: Mind, goal: Goal, mut dice: JavaRandom, mi: u64) -> bool {
+    if !frightened(host, goal, mi) { return false }
+    let mv = host.mobs.mobs.view_of()
+    let turtle: bool = goal.whom == 1u8
+    let burns: bool = mi < host.mech.mob_exposure.len() && host.mech.mob_exposure[mi].mob_id == mv.id[mi] && host.mech.mob_exposure[mi].fire_ticks > 0
+    if turtle || burns {
+        if water_near(host, mi, if turtle { 7 } else { 5 }) is .Some(to) {
+            m.stroll_to = to
+            return true
+        }
+    }
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    let .Some(to) = random_place(mut host, mut dice, mi, who, 5, 4, false) else { return false }
+    m.stroll_to = to
+    true
+}
+
+/// Whether what it last took, lately, is what frightens its sort.
+///
+/// @derived net/minecraft/world/entity/ai/goal/PanicGoal.shouldPanic
+priv fn frightened(host: WorldHost, goal: Goal, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mv.harm[mi] < 0 || mv.lived[mi] - mv.harmed_at[mi] > PANIC_TICKS.to_u32() { return false }
+    let young: bool = mv.age[mi] < 0
+    let world_only: bool = if young { goal.way != 0.0 } else { goal.left != 0 }
+    is_among(mv.harm[mi], if world_only { PANIC_WORLD_CAUSES_1211 } else { PANIC_CAUSES_1211 })
+}
+
+/// The nearest water within `reach` to the side and a block up or down, none for one standing inside something.
+///
+/// @derived net/minecraft/core/BlockPos.findClosestMatch
+/// @derived net/minecraft/core/BlockPos.withinManhattan
+priv fn water_near(host: WorldHost, mi: u64, reach: i32) -> Option<[f64; 3]> {
+    let mv = host.mobs.mobs.view_of()
+    let (cx, cy, cz): (i32, i32, i32) = (floor_f64_i32(mv.x[mi]), floor_f64_i32(mv.y[mi]), floor_f64_i32(mv.z[mi]))
+    if walk_solid(walk_block(host, cx, cy, cz)) { return .None }
+    for depth in 0i32..(reach * 2 + 2) {
+        let wide: i32 = std.num.min(reach, depth)
+        for x in (0 - wide)..(wide + 1) {
+            let tall: i32 = std.num.min(1, depth - std.num.max(x, 0 - x))
+            for y in (0 - tall)..(tall + 1) {
+                let z: i32 = depth - std.num.max(x, 0 - x) - std.num.max(y, 0 - y)
+                if z > reach { continue }
+                for side in [z, 0 - z] {
+                    if mc_world.is_water_state(walk_block(host, cx + x, cy + y, cz + side)) { return .Some([(cx + x).to_f64(), (cy + y).to_f64(), (cz + side).to_f64()]) }
+                    if z == 0 { break }
+                }
+            }
+        }
+    }
+    .None
+}
 
 /// Whether this stroll begins, and where to.
 ///
@@ -436,7 +505,9 @@ priv fn goal_holds(sort: u8) -> u8 { if sort == FLOAT { 2u8 } else if sort == ST
 priv fn sets_out(mut host: WorldHost, mut m: Mind, goal: Goal, mut dice: JavaRandom, mi: u64) -> bool {
     let mv = host.mobs.mobs.view_of()
     // A hurt animal that runs about is not yet a goal here.
-    if mv.idle[mi] >= 100u16 || mv.panic[mi] > 0u8 && !m.alone { return false }
+    let runs_about = false
+    for other in m.goals.view_of() { if other.sort == PANIC { runs_about = true } }
+    if mv.idle[mi] >= 100u16 || mv.panic[mi] > 0u8 && !m.alone && !runs_about { return false }
     if java_next_int(mut dice, goal.left) != 0 { return false }
     let .Some(who) = walker_of(mut host, mi) else { return false }
     let found: Option<[f64; 3]> = if goal.chance < 0.0f32 {
@@ -539,7 +610,9 @@ pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
         let yaw: f32 = mv.yaw[mi]
         let m: Mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
         if m.id != id { m = new_mind(id, mv.kind[mi], yaw, x, z) }
-        let hunts: bool = engaged && !m.alone
+        let fleeing = false
+        for goal in m.goals.view_of() { if goal.sort == PANIC && goal.running { fleeing = true } }
+        let hunts: bool = engaged && !m.alone && !fleeing
         if hunts {
             // What hunts looks at whom it hunts, ahead of any glance.
             // @derived net/minecraft/world/entity/ai/goal/MeleeAttackGoal.tick
@@ -558,9 +631,9 @@ pub fn step_minds(slots: [SessionSlot], mut host: WorldHost) {
         walk_tick(host, mut m.walk, mi)
         if walk_steer(mut host, mut m.walk, mi) { jump(mut host, mut m, mi) }
         for goal in m.goals.view_of() {
-            if goal.sort != STROLL { continue }
+            if !walks_by(goal.sort) { continue }
             let mv_roams = host.mobs.mobs.view_of_mut()
-            mv_roams.roams[mi] = 1u8
+            mv_roams.roams[mi] |= if goal.sort == STROLL { 1u8 } else { 2u8 }
         }
         if hunts_by_goals(m) { hunt_as_aimed(slots, mut host, m, mi) }
         if m.jump_wait > 0 { m.jump_wait -= 1 }
