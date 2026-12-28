@@ -18,11 +18,12 @@ fn click_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockP
     if slots[actor_idx].conn.game_mode != 3 {
         let held: ItemStack = held_stack(slots[actor_idx].conn)
         let response = give_to_block(mut slots, actor_idx, pos, side, cursor, state, mut host)
-        if response == .Consume || response == .SkipDefault {
-            let stops = response == .Consume
+        if response == .Success || response == .Consume || response == .SkipDefault {
+            let stops = response != .SkipDefault
+            if response == .Success { swing_arm(mut slots, actor_idx, !lifts, true) }
             if stops {
                 acknowledge(mut slots[actor_idx].conn, sequence)
-                if spends_item(state) { used(mut slots[actor_idx].conn, held) }
+                if response == .Success || spends_item(state) { used(mut slots[actor_idx].conn, held) }
                 if short_name(state) == "flower_pot" { count(mut slots[actor_idx].conn, "pot_flower", 1) }
                 click_counts(mut slots[actor_idx].conn, mut host, "item_used_on_block", pos, held)
             }
@@ -128,7 +129,7 @@ priv fn pop_from_face(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, face
 /// ordinary block click in play. Keep them distinct for callers checking which handler ran.
 /// @derived net/minecraft/world/ItemInteractionResult
 @derive(Copy, Eq)
-pub enum BlockItemAction { NoRule, Pass, SkipDefault, Consume }
+pub enum BlockItemAction { NoRule, Pass, SkipDefault, Consume, Success }
 
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.useItemOn
 pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, face: u64, cursor: (f32, f32, f32), state: u32, mut host: WorldHost) -> BlockItemAction {
@@ -137,6 +138,7 @@ pub fn give_to_block(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
     let item: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
     let dim: u8 = slots[actor_idx].conn.dimension
     let name: str = short_name(state)
+    if mc_world.is_sign_state(state) { return apply_to_sign(mut slots, actor_idx, pos, state, item, mut host) }
     if name.ends_with("cauldron") { return if use_cauldron(mut slots, actor_idx, pos, state, name, held, item, mut host) { .Consume } else { .Pass } }
     if name.ends_with("candle_cake") {
         if item == "flint_and_steel" || item == "fire_charge" { return .SkipDefault }

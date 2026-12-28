@@ -36,7 +36,7 @@ Checked on a copy of a real 1.21.1 world: stock vanilla wrote a player (enchante
 
 ### Containers and signs
 
-A bare click opens the side of a sign facing the player. Standing, wall and hanging signs keep both sides across saves. Wax prevents edits. Only the player editing that side can submit text, while still within reach and in the same dimension. Commands attached to a sign do not run yet.
+A bare click opens the side of a sign facing the player. Standing, wall and hanging signs keep both sides across saves. Honeycomb waxes both faces. Dye, glow ink and ink change only the writing on the face the player can see. Wax prevents edits. Only the player editing that side can submit text, while still within reach and in the same dimension. Commands attached to a sign do not run yet.
 
 Saving a changed chest, furnace, other container, lectern or sign writes over the stored record: custom names, locks, a sign's back text, wax and dye, item components and unreadable items stay. A block broken and replaced starts clean. A stack carried from one block to another still keeps only the components the server models.
 
