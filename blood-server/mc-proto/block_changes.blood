@@ -86,21 +86,35 @@ fn complete_block_break(
 ///
 /// @derived net/minecraft/world/Containers.dropContentsOnDestroy
 fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, pos: mc_world.BlockPos) {
+    let start = host.drops.items.len()
     host.swap_dim(dim)
-    let cooked: Vec<(str, i32)> = if host.block_entities.get_index(pos) is .Some(at) { std.mem.take(mut host.block_entities.entries[at].cooked) } else { [] }
+    spill_in_world(mut host, pos)
     host.swap_dim(dim)
+    for i in start..host.drops.items.len() {
+        broadcast_item_drop_spawn(mut slots, host.drops.items[i], mut host.mob_pkt_scratch, host.books)
+    }
+}
+
+/// Drop each occupied stack in handfuls. Empty slots still draw their random
+/// position, so a gap does not change where later stacks are scattered.
+/// @derived net/minecraft/world/Containers.dropContentsOnDestroy
+fn spill_in_world(mut host: WorldHost, pos: mc_world.BlockPos) {
+    let .Some(i) = host.block_entities.get_index(pos) else { return }
+    if host.block_entities.entries[i].removed { return }
+    if host.block_entities.entries[i].kind == BlockEntityKind.ShulkerBox {
+        // Its drops are packed in the box item.
+        let _ = host.block_entities.remove_at(pos)
+        return
+    }
+    let dim = host.tick_sched.dim
+    let cooked = std.mem.take(mut host.block_entities.entries[i].cooked)
+    host.loot_chests_resolved += fill_owed_loot(mut host.block_entities.entries[i], mut host.loot)
+    let contents = std.mem.take(mut host.block_entities.entries[i].slots)
+    let _ = host.block_entities.remove_at(pos)
+    for st in contents.view_of() {
+        scatter_items(mut host, dim, pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64(), st)
+    }
     give_cooking_experience(mut host, dim, (pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5), cooked.view_of())
-    let (rolled, be_drops) = if dim == DIM_NETHER {
-        spill_block_entity(mut host.nether.block_entities, pos, mut host.loot)
-    } else if dim == DIM_END {
-        spill_block_entity(mut host.the_end.block_entities, pos, mut host.loot)
-    } else {
-        spill_block_entity(mut host.block_entities, pos, mut host.loot)
-    }
-    host.loot_chests_resolved += rolled
-    for bi in 0u64..be_drops.len() {
-        if !be_drops[bi].is_empty() { scatter(mut slots, mut host, dim, pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64(), be_drops[bi]) }
-    }
 }
 
 /// One stack out of a container: in handfuls of ten to thirty, all from one spot in the block around `px`, `py`, `pz`. An empty
@@ -108,6 +122,14 @@ fn drop_block_contents(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8
 ///
 /// @derived net/minecraft/world/Containers.dropItemStack
 pub fn scatter(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, px: f64, py: f64, pz: f64, st: ItemStack) {
+    let start = host.drops.items.len()
+    scatter_items(mut host, dim, px, py, pz, st)
+    for i in start..host.drops.items.len() {
+        broadcast_item_drop_spawn(mut slots, host.drops.items[i], mut host.mob_pkt_scratch, host.books)
+    }
+}
+
+priv fn scatter_items(mut host: WorldHost, dim: u8, px: f64, py: f64, pz: f64, st: ItemStack) {
     let (x, y, z) = (std.f64.floor(px) + next_double(mut host.dice) * 0.75 + 0.125, std.f64.floor(py) + next_double(mut host.dice) * 0.75, std.f64.floor(pz) + next_double(mut host.dice) * 0.75 + 0.125)
     let left: ItemStack = st
     while left.count > 0 {
@@ -119,22 +141,9 @@ pub fn scatter(mut slots: Vec<SessionSlot>, mut host: WorldHost, dim: u8, px: f6
         host.drops.items[at].vx = 0.11485000171139836 * (next_double(mut host.dice) - next_double(mut host.dice))
         host.drops.items[at].vy = 0.2 + 0.11485000171139836 * (next_double(mut host.dice) - next_double(mut host.dice))
         host.drops.items[at].vz = 0.11485000171139836 * (next_double(mut host.dice) - next_double(mut host.dice))
-        broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
+        host.drops.items[at].dimension = dim
+        host.entities_dirty = true
     }
-}
-
-/// Takes a broken block's entity out of its store: chests rolled from loot first, then every stack.
-///
-/// @derived net/minecraft/world/Containers.dropContentsOnDestroy
-priv fn spill_block_entity(mut store: BlockEntityStore, pos: mc_world.BlockPos, mut loot: LootData) -> (u64, Vec<ItemStack>) {
-    let rolled: u64 = if store.get_index(pos) is .Some(i) {
-        // A shulker box spills nothing: its item takes it all along (`box_contents`).
-        if store.entries[i].kind == BlockEntityKind.ShulkerBox { return (0u64, []) }
-        fill_owed_loot(mut store.entries[i], mut loot)
-    } else {
-        0u64
-    }
-    (rolled, store.remove_at(pos))
 }
 
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleUseItemOn

@@ -258,9 +258,12 @@ pub fn put_state(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, flags:
     let .Ok(old) = try host.set_block(pos, state) else { return false }
     if old == state { return false }
     if state_acts(host.books.pack.facts, old) & 1024u16 != 0u16 && !same_kind(old, state) {
-        // Only a shulker box takes what is in it along.
-        let spills: bool = !short_name(old).ends_with("shulker_box")
-        for held in host.block_entities.remove_at(pos).view_of() { if spills { pop_out(mut host, pos, held) } }
+        let start = host.drops.items.len()
+        spill_in_world(mut host, pos)
+        for i in start..host.drops.items.len() {
+            let item = host.drops.items[i]
+            host.updates.notes.push(WorldNote { kind: NOTE_DROP, dim: item.dimension, x: item.x, y: item.y, z: item.z, a: item.entity_id, b: 0 })
+        }
     }
     after_change(mut host, pos, old, state, flags)
     true
