@@ -59,7 +59,10 @@ pub fn Land.build(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
             }
             l.place(f_at(at + 1u64), 0u64, x, y, z)
         },
-        16 => l.tree(at, x, y, z),
+        16 => {
+            l.grew_tree = true
+            l.tree(at, x, y, z)
+        },
         17 => {
             let which: u64 = l.dice.under(f_num(at + 1u64)).to_i64().to_u64()
             l.place(f_at(at + 2u64 + which), 0u64, x, y, z)
@@ -105,6 +108,8 @@ pub fn Land.build(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
         53 => l.end_gateway(at, x, y, z),
         54 => l.chorus(x, y, z),
         55 => l.end_island(x, y, z),
+        56 => l.bonus_chest(at, x, z),
+        57 => l.void_platform(at, x, y, z),
         _ => false,
     }
 }
@@ -642,6 +647,49 @@ priv fn Land.monster_room(mut l: Land, x: i32, y: i32, z: i32) -> bool {
     l.put_safe(x, y, z, SPAWNER)
     let mob: u32 = l.dice.under(4).to_i64().to_u32()
     l.keep_spawner(x, y, z, mob)
+    true
+}
+
+/// The chest a player asked for with a new world, somewhere open in the chunk, with a torch on each side that carries one.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/BonusChestFeature.place
+priv fn Land.bonus_chest(mut l: Land, at: u64, x: i32, z: i32) -> bool {
+    let across: Vec<u64> = []
+    let along: Vec<u64> = []
+    for i in 0u64..16u64 {
+        across.push(i)
+        along.push(i)
+    }
+    l.shuffle(mut across)
+    l.shuffle(mut along)
+    for i in across.view_of() { for k in along.view_of() {
+        let cx: i32 = (x >> 4) * 16 + i.to_i64().to_i32()
+        let cz: i32 = (z >> 4) * 16 + k.to_i64().to_i32()
+        let cy: i32 = l.height(BLOCKING + 1u64, cx, cz)
+        if !l.has(cx, cy, cz, f_at(at + 4u64)) { continue }
+        l.put(cx, cy, cz, f_state(at + 1u64))
+        let seed = l.dice.long()
+        l.keep(cx, cy, cz, LOOT_SPAWN_BONUS_CHEST, seed)
+        for w in 0u64..4u64 {
+            let (dx, dz) = ROUND[w]
+            if l.has(cx + dx, cy - 1, cz + dz, f_at(at + 3u64)) { l.put(cx + dx, cy, cz + dz, f_state(at + 2u64)) }
+        }
+        return true
+    } }
+    false
+}
+
+/// What a player in a world of nothing begins on: this chunk's part of it.
+///
+/// @derived net/minecraft/world/level/levelgen/feature/VoidStartPlatformFeature.place
+priv fn Land.void_platform(mut l: Land, at: u64, x: i32, y: i32, z: i32) -> bool {
+    if x >> 4 < -1 || x >> 4 > 1 || z >> 4 < -1 || z >> 4 > 1 { return true }
+    for dz in 0i32..16 { for dx in 0i32..16 {
+        let px: i32 = (x >> 4) * 16 + dx
+        let pz: i32 = (z >> 4) * 16 + dz
+        if px < -8 || px > 24 || pz < -8 || pz > 24 { continue }
+        l.put(px, y + 3, pz, f_state(at + (if px == 8 && pz == 8 { 2u64 } else { 1u64 })))
+    } }
     true
 }
 

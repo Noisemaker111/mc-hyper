@@ -116,6 +116,7 @@ public final class StructureTables {
         firsts.add("" + members.size() / 2);
         for (int i = 5; i < rows.size(); i += 7) if (!rows.get(i).equals("-1")) rows.set(i, "" + kept.indexOf(new ArrayList<>(sets.keySet()).get(Integer.parseInt(rows.get(i)))));
         ClimateTables.source = "levelgen/structure/placement/RandomSpreadStructurePlacement";
+        ClimateTables.array("SET_NAMES", "str", "Sets of structures that share a grid.", kept.stream().map(k -> '"' + k.replace(".json", "") + '"').toList());
         ClimateTables.array("SETS", "i32", "Structures that share a grid, seven numbers a set: spacing, separation, salt, 1 for a triangular spread, how its frequency is drawn, the set it keeps off or -1, and by how many chunks.", rows);
         ClimateTables.array("SET_ODDS", "f64", "How often a set's place is used.", odds);
         ClimateTables.array("SET_FIRST", "u64", "Where the members of each set begin.", firsts);
@@ -143,6 +144,7 @@ public final class StructureTables {
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.END_CITY_TREASURE);
         for (String s : new String[]{"IGLOO_CHEST", "SHIPWRECK_MAP", "SHIPWRECK_TREASURE", "SHIPWRECK_SUPPLY", "UNDERWATER_RUIN_BIG", "UNDERWATER_RUIN_SMALL", "OCEAN_RUIN_WARM_ARCHAEOLOGY", "OCEAN_RUIN_COLD_ARCHAEOLOGY", "RUINED_PORTAL"}) PieceSteps.loot((net.minecraft.resources.ResourceKey<net.minecraft.world.level.storage.loot.LootTable>) net.minecraft.world.level.storage.loot.BuiltInLootTables.class.getField(s).get(null));
         PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.BURIED_TREASURE); PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.DESERT_PYRAMID_ARCHAEOLOGY);
+        PieceSteps.loot(net.minecraft.world.level.storage.loot.BuiltInLootTables.SPAWN_BONUS_CHEST);
         ClimateTables.source = "storage/loot/BuiltInLootTables";
         ClimateTables.array("LOOTS", "str", "What chests and their like are filled from.", PieceSteps.loot.stream().map(s -> "\"minecraft:" + s + '"').toList());
         for (String s : PieceSteps.loot) GroundTables.one("LOOT_" + s.replaceAll("^chests/", "").replace('/', '_').toUpperCase(), "u64", "Its place among them.", PieceSteps.loot.indexOf(s));

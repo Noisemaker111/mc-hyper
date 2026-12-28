@@ -205,23 +205,6 @@ pub struct SharedPayloads {
     pub select_known_packs: Vec<u8>
 }
 
-priv fn build_registry_packet(registry_id: str, entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    write_string(mut out, registry_id)
-    write_varint(mut out, entries.len().to_i32())
-    for i in 0u64..entries.len() {
-        let (id, nbt) = entries[i]
-        write_string(mut out, id)
-        if nbt.len() > 0u64 {
-            write_bool(mut out, true)
-            out.push_bytes(nbt.view_of())
-        } else {
-            write_bool(mut out, false)
-        }
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
 priv fn build_bare_registry_packet(registry_id: str, short_ids: [str]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64 + short_ids.len() * 28u64)
     write_string(mut out, registry_id)
@@ -232,16 +215,6 @@ priv fn build_bare_registry_packet(registry_id: str, short_ids: [str]) -> Vec<u8
         write_bool(mut out, false)
     }
     std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn build_damage_nbt(msg_id: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(128u64)
-    nbt_start_root(mut b)
-    nbt_str(mut b, "message_id", msg_id)
-    nbt_str(mut b, "scaling", "when_caused_by_living_non_player")
-    nbt_f32(mut b, "exhaustion", 0.1f32)
-    nbt_end_compound(mut b)
-    std.bytes.Bytes.into_vec(move b)
 }
 
 /// All 47 official Vanilla 1.21.1 `minecraft:damage_type` short IDs.
@@ -264,60 +237,6 @@ fn vanilla_1_21_1_damage_type_ids() -> Vec<str> {
 /// All 64 official Vanilla 1.21.1 `minecraft:worldgen/biome` short IDs, in registry order.
 priv fn vanilla_1_21_1_biome_ids() -> Vec<str> {
     mc_world.BIOME_IDS_1211.split(" ")
-}
-
-priv fn build_biome_nbt(temp: f32, downfall: f32, sky_color: i32, fog_color: i32) -> Vec<u8> {
-    let bio_nbt = std.bytes.Bytes.with_capacity(200u64)
-    nbt_start_root(mut bio_nbt)
-    nbt_byte(mut bio_nbt, "has_precipitation", 1u8)
-    nbt_f32(mut bio_nbt, "temperature", temp)
-    nbt_f32(mut bio_nbt, "downfall", downfall)
-    nbt_start_compound(mut bio_nbt, "effects")
-    nbt_i32(mut bio_nbt, "sky_color", sky_color)
-    nbt_i32(mut bio_nbt, "water_fog_color", 329_011)
-    nbt_i32(mut bio_nbt, "fog_color", fog_color)
-    nbt_i32(mut bio_nbt, "water_color", 4_159_204)
-    nbt_end_compound(mut bio_nbt)
-    nbt_end_compound(mut bio_nbt)
-    std.bytes.Bytes.into_vec(move bio_nbt)
-}
-
-priv fn build_dim_type_nbt(
-    has_skylight: bool,
-    has_ceiling: bool,
-    ultrawarm: bool,
-    natural: bool,
-    coordinate_scale: f64,
-    bed_works: bool,
-    respawn_anchor_works: bool,
-    min_y: i32,
-    height: i32,
-    logical_height: i32,
-    infiniburn: str,
-    effects: str,
-    ambient_light: f32,
-) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(384u64)
-    nbt_start_root(mut b)
-    nbt_bool(mut b, "has_skylight", has_skylight)
-    nbt_bool(mut b, "has_ceiling", has_ceiling)
-    nbt_bool(mut b, "ultrawarm", ultrawarm)
-    nbt_bool(mut b, "natural", natural)
-    nbt_f64(mut b, "coordinate_scale", coordinate_scale)
-    nbt_bool(mut b, "bed_works", bed_works)
-    nbt_bool(mut b, "respawn_anchor_works", respawn_anchor_works)
-    nbt_i32(mut b, "min_y", min_y)
-    nbt_i32(mut b, "height", height)
-    nbt_i32(mut b, "logical_height", logical_height)
-    nbt_str(mut b, "infiniburn", infiniburn)
-    nbt_str(mut b, "effects", effects)
-    nbt_f32(mut b, "ambient_light", ambient_light)
-    nbt_bool(mut b, "piglin_safe", ultrawarm)
-    nbt_bool(mut b, "has_raids", natural)
-    nbt_i32(mut b, "monster_spawn_light_level", if ultrawarm { 11 } else { 7 })
-    nbt_i32(mut b, "monster_spawn_block_light_limit", if ultrawarm { 15 } else { 0 })
-    nbt_end_compound(mut b)
-    std.bytes.Bytes.into_vec(move b)
 }
 
 /// Every painting, in the order of its number.
@@ -426,174 +345,12 @@ pub fn build_vanilla_1_21_1_registries_known_pack() -> Vec<Vec<u8>> {
     regs
 }
 
-/// Builds all 11 registries with complete valid inline anonymous NBT (fallback for clients
-/// that do not select `minecraft:core:1.21.1` during `SelectKnownPacks`).
+/// Every registry with all its data, for a client that has not the game's own (it did not choose `minecraft:core:1.21.1`).
+///
+/// @derived net/minecraft/server/network/config/SynchronizeRegistriesTask.sendRegistries
 pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
-    let regs = Vec.with_capacity<Vec<u8>>(11u64)
-
-    // 1. minecraft:dimension_type (exact same 4-entry order as KnownPacks: 0=overworld, 1=overworld_caves, 2=the_end, 3=the_nether)
-    let dim_entries = Vec.with_capacity<(str, Vec<u8>)>(4u64)
-    dim_entries.push(("minecraft:overworld", build_dim_type_nbt(
-        true, false, false, true, 1.0, true, false, -64, 384, 384,
-        "#minecraft:infiniburn_overworld", "minecraft:overworld", 0.0f32,
-    )))
-    dim_entries.push(("minecraft:overworld_caves", build_dim_type_nbt(
-        true, true, false, true, 1.0, true, false, -64, 384, 384,
-        "#minecraft:infiniburn_overworld", "minecraft:overworld", 0.0f32,
-    )))
-    dim_entries.push(("minecraft:the_end", build_dim_type_nbt(
-        false, false, false, false, 1.0, false, false, 0, 256, 256,
-        "#minecraft:infiniburn_end", "minecraft:the_end", 0.0f32,
-    )))
-    dim_entries.push(("minecraft:the_nether", build_dim_type_nbt(
-        false, true, true, false, 8.0, false, true, 0, 256, 128,
-        "#minecraft:infiniburn_nether", "minecraft:the_nether", 0.1f32,
-    )))
-    regs.push(build_registry_packet("minecraft:dimension_type", dim_entries))
-
-    // 2. minecraft:worldgen/biome (all 64 in exact KnownPacks index order)
-    let biome_names = vanilla_1_21_1_biome_ids()
-    let bio_entries = Vec.with_capacity<(str, Vec<u8>)>(biome_names.len())
-    for bi in 0u64..biome_names.len() {
-        let bshort = biome_names[bi]
-        let (temp, down, sky, fog): (f32, f32, i32, i32) = if bshort == "nether_wastes" || bshort == "crimson_forest" || bshort == "warped_forest" || bshort == "soul_sand_valley" || bshort == "basalt_deltas" {
-            (2.0f32, 0.0f32, 3_344_392, 3_344_392)
-        } else if bshort == "the_end" || bshort == "end_barrens" || bshort == "end_highlands" || bshort == "end_midlands" || bshort == "small_end_islands" {
-            (0.5f32, 0.5f32, 0, 10_518_688)
-        } else {
-            (0.8f32, 0.4f32, 7_907_327, 12_638_463)
-        }
-        bio_entries.push(("minecraft:$bshort", build_biome_nbt(temp, down, sky, fog)))
-    }
-    regs.push(build_registry_packet("minecraft:worldgen/biome", bio_entries))
-
-    // 3. minecraft:damage_type (all 47 required Vanilla 1.21.1 damage types)
-    let dmg_names = vanilla_1_21_1_damage_type_ids()
-    let dmg_entries = Vec.with_capacity<(str, Vec<u8>)>(dmg_names.len())
-    for di in 0u64..dmg_names.len() {
-        let short = dmg_names[di]
-        dmg_entries.push(("minecraft:$short", build_damage_nbt(short)))
-    }
-    regs.push(build_registry_packet("minecraft:damage_type", dmg_entries))
-
-    // 4. minecraft:wolf_variant
-    let wolf_nbt = std.bytes.Bytes.with_capacity(256u64)
-    nbt_start_root(mut wolf_nbt)
-    nbt_str(mut wolf_nbt, "wild_texture", "minecraft:entity/wolf/wolf_wild")
-    nbt_str(mut wolf_nbt, "tame_texture", "minecraft:entity/wolf/wolf")
-    nbt_str(mut wolf_nbt, "angry_texture", "minecraft:entity/wolf/wolf_angry")
-    let wolf_biomes = ["minecraft:plains"]
-    nbt_string_list(mut wolf_nbt, "biomes", wolf_biomes)
-    nbt_end_compound(mut wolf_nbt)
-    let wolf_entries = Vec.new<(str, Vec<u8>)>()
-    wolf_entries.push(("minecraft:pale", std.bytes.Bytes.into_vec(move wolf_nbt)))
-    regs.push(build_registry_packet("minecraft:wolf_variant", wolf_entries))
-
-    // 5. minecraft:painting_variant
-    let paint_nbt = std.bytes.Bytes.with_capacity(128u64)
-    nbt_start_root(mut paint_nbt)
-    nbt_str(mut paint_nbt, "asset_id", "minecraft:kebab")
-    nbt_i32(mut paint_nbt, "width", 1)
-    nbt_i32(mut paint_nbt, "height", 1)
-    nbt_end_compound(mut paint_nbt)
-    let paint_entries = Vec.new<(str, Vec<u8>)>()
-    paint_entries.push(("minecraft:kebab", std.bytes.Bytes.into_vec(move paint_nbt)))
-    regs.push(build_registry_packet("minecraft:painting_variant", paint_entries))
-
-    // 6. minecraft:chat_type (with required 1.21.1 `parameters` lists)
-    let chat_nbt = std.bytes.Bytes.with_capacity(256u64)
-    let chat_params = ["sender", "content"]
-    nbt_start_root(mut chat_nbt)
-    nbt_start_compound(mut chat_nbt, "chat")
-    nbt_str(mut chat_nbt, "translation_key", "chat.type.text")
-    nbt_string_list(mut chat_nbt, "parameters", chat_params)
-    nbt_end_compound(mut chat_nbt)
-    nbt_start_compound(mut chat_nbt, "narration")
-    nbt_str(mut chat_nbt, "translation_key", "chat.type.narration")
-    nbt_string_list(mut chat_nbt, "parameters", chat_params)
-    nbt_end_compound(mut chat_nbt)
-    nbt_end_compound(mut chat_nbt)
-    let chat_entries = Vec.new<(str, Vec<u8>)>()
-    chat_entries.push(("minecraft:chat", std.bytes.Bytes.into_vec(move chat_nbt)))
-    regs.push(build_registry_packet("minecraft:chat_type", chat_entries))
-
-    // 7. minecraft:trim_pattern
-    let tp_nbt = std.bytes.Bytes.with_capacity(160u64)
-    nbt_start_root(mut tp_nbt)
-    nbt_str(mut tp_nbt, "asset_id", "minecraft:coast")
-    nbt_str(mut tp_nbt, "template_item", "minecraft:iron_axe")
-    nbt_start_compound(mut tp_nbt, "description")
-    nbt_str(mut tp_nbt, "text", "")
-    nbt_end_compound(mut tp_nbt)
-    nbt_bool(mut tp_nbt, "decal", false)
-    nbt_end_compound(mut tp_nbt)
-    let tp_entries = Vec.new<(str, Vec<u8>)>()
-    tp_entries.push(("minecraft:coast", std.bytes.Bytes.into_vec(move tp_nbt)))
-    regs.push(build_registry_packet("minecraft:trim_pattern", tp_entries))
-
-    // 8. minecraft:trim_material
-    let tm_nbt = std.bytes.Bytes.with_capacity(160u64)
-    nbt_start_root(mut tm_nbt)
-    nbt_str(mut tm_nbt, "asset_name", "minecraft:iron")
-    nbt_str(mut tm_nbt, "ingredient", "minecraft:iron_ingot")
-    nbt_f32(mut tm_nbt, "item_model_index", 1.0f32)
-    nbt_start_compound(mut tm_nbt, "description")
-    nbt_str(mut tm_nbt, "text", "")
-    nbt_end_compound(mut tm_nbt)
-    nbt_end_compound(mut tm_nbt)
-    let tm_entries = Vec.new<(str, Vec<u8>)>()
-    tm_entries.push(("minecraft:iron", std.bytes.Bytes.into_vec(move tm_nbt)))
-    regs.push(build_registry_packet("minecraft:trim_material", tm_entries))
-
-    // 9. minecraft:banner_pattern
-    let bp_nbt = std.bytes.Bytes.with_capacity(128u64)
-    nbt_start_root(mut bp_nbt)
-    nbt_str(mut bp_nbt, "asset_id", "minecraft:base")
-    nbt_str(mut bp_nbt, "translation_key", "block.minecraft.banner.base")
-    nbt_end_compound(mut bp_nbt)
-    let bp_entries = Vec.new<(str, Vec<u8>)>()
-    bp_entries.push(("minecraft:base", std.bytes.Bytes.into_vec(move bp_nbt)))
-    regs.push(build_registry_packet("minecraft:banner_pattern", bp_entries))
-
-    // 10. minecraft:enchantment (complete 1.21.1 Enchantment codec fields)
-    let ench_nbt = std.bytes.Bytes.with_capacity(256u64)
-    let ench_slots = ["any"]
-    nbt_start_root(mut ench_nbt)
-    nbt_start_compound(mut ench_nbt, "description")
-    nbt_str(mut ench_nbt, "translate", "enchantment.minecraft.unbreaking")
-    nbt_end_compound(mut ench_nbt)
-    nbt_str(mut ench_nbt, "supported_items", "#minecraft:pickaxes")
-    nbt_i32(mut ench_nbt, "weight", 5)
-    nbt_i32(mut ench_nbt, "max_level", 3)
-    nbt_start_compound(mut ench_nbt, "min_cost")
-    nbt_i32(mut ench_nbt, "base", 5)
-    nbt_i32(mut ench_nbt, "per_level_above_first", 8)
-    nbt_end_compound(mut ench_nbt)
-    nbt_start_compound(mut ench_nbt, "max_cost")
-    nbt_i32(mut ench_nbt, "base", 55)
-    nbt_i32(mut ench_nbt, "per_level_above_first", 8)
-    nbt_end_compound(mut ench_nbt)
-    nbt_i32(mut ench_nbt, "anvil_cost", 2)
-    nbt_string_list(mut ench_nbt, "slots", ench_slots)
-    nbt_end_compound(mut ench_nbt)
-    let ench_entries = Vec.new<(str, Vec<u8>)>()
-    ench_entries.push(("minecraft:unbreaking", std.bytes.Bytes.into_vec(move ench_nbt)))
-    regs.push(build_registry_packet("minecraft:enchantment", ench_entries))
-
-    // 11. minecraft:jukebox_song
-    let jb_nbt = std.bytes.Bytes.with_capacity(160u64)
-    nbt_start_root(mut jb_nbt)
-    nbt_str(mut jb_nbt, "sound_event", "minecraft:music_disc.13")
-    nbt_start_compound(mut jb_nbt, "description")
-    nbt_str(mut jb_nbt, "translate", "jukebox_song.minecraft.13")
-    nbt_end_compound(mut jb_nbt)
-    nbt_f32(mut jb_nbt, "length_in_seconds", 178.0f32)
-    nbt_i32(mut jb_nbt, "comparator_output", 1)
-    nbt_end_compound(mut jb_nbt)
-    let jb_entries = Vec.new<(str, Vec<u8>)>()
-    jb_entries.push(("minecraft:13", std.bytes.Bytes.into_vec(move jb_nbt)))
-    regs.push(build_registry_packet("minecraft:jukebox_song", jb_entries))
-
+    let regs: Vec<Vec<u8>> = []
+    for hex in REGISTRIES_HEX_1211 { regs.push(hex_bytes(hex)) }
     regs
 }
 
