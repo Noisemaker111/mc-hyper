@@ -159,7 +159,7 @@ priv fn shifted(b: Box, by: [f64; 3]) -> Box {
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
 priv fn shape_varies(state: u32) -> bool {
     let block: i32 = block_number(state)
-    block == BLOCK_ID_SCAFFOLDING || block == BLOCK_ID_POWDER_SNOW || block >= BLOCK_ID_SHULKER_BOX && block <= BLOCK_ID_BLACK_SHULKER_BOX
+    block == BLOCK_ID_SCAFFOLDING || block == BLOCK_ID_POWDER_SNOW
 }
 
 /// @derived net/minecraft/world/level/block/Blocks
@@ -202,12 +202,16 @@ pub fn solids_in(host: WorldHost, dim: u8, area: Box) -> Vec<Box> {
                 let state: u32 = states[at]
                 at += 1u64
                 if mc_world.is_air_state(state) || update_kind(state) == ACTS_MOVING || shape_varies(state) { continue }
-                push_boxes(mut near, host.books.pack.facts, state, mc_world.BlockPos { x, y, z }, false)
+                let block = block_number(state)
+                if block >= BLOCK_ID_SHULKER_BOX && block <= BLOCK_ID_BLACK_SHULKER_BOX {
+                    near.push(part_of(mc_world.BlockPos { x, y, z }, [0.0; 3], [16.0; 3]))
+                } else { push_boxes(mut near, host.books.pack.facts, state, mc_world.BlockPos { x, y, z }, false) }
             }
         }
     }
     let out: Vec<Box> = []
     for b in near.view_of() { if overlaps(area, b) { out.push(b) } }
+    extra_lids(host, dim, area, mut out)
     out
 }
 
