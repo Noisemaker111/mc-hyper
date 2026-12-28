@@ -21,8 +21,9 @@ final class AskRecipes {
         for (var held : all().getRecipes().stream().sorted(Comparator.comparing(r -> r.id().toString())).toList()) {
             thing = "recipe/" + held.id().getPath();
             asked.clear();
-            // The test server has the bundle experiment on; a world of 1.21.1 has not.
-            if (!held.value().getResultItem(Vanilla.registries).isItemEnabled(net.minecraft.world.flag.FeatureFlags.VANILLA_SET)) { System.out.println("not in a world without experiments: " + held.id().getPath()); continue; }
+            // The test server reads the packs of experiments too; a world of 1.21.1 has not got them.
+            String pack = Vanilla.server.getResourceManager().getResourceOrThrow(held.id().withPath(p -> "recipe/" + p + ".json")).sourcePackId();
+            if (!pack.equals("vanilla")) { System.out.println("of the pack " + pack + ", not asked: " + held.id().getPath()); continue; }
             var dice = new Random(thing.hashCode());
             switch (held.value()) {
                 case MapExtendingRecipe r -> coded.add(held.id().getPath());
