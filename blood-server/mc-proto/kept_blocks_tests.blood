@@ -1,0 +1,101 @@
+namespace mc_proto
+
+test "a campfire cooks what is laid on it, and a beacon on its steps gives its power" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.x = 8.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 8.5
+
+        // Raw beef lies there for thirty seconds, is saved as it lies, and rolls off cooked.
+        let fire = mc_world.BlockPos { x: 4, y: 200, z: 4 }
+        let _ = put_state(mut host, fire, block_named("campfire"), SET_NOW)
+        let beef = stack_named("beef", 1)
+        assert lay_on_campfire(mut host, fire, beef) == .Some(true)
+        assert lay_on_campfire(mut host, fire, stack_named("diamond", 1)).is_none()
+        for _ in 0i32..599i32 { step_kept_blocks(mut slots, mut host) }
+        let saved: Vec<u8> = host.block_entities.nbt_at(fire, host.books)
+        assert host.block_entities.load_at(fire, saved.view_of(), mut host.books)
+        let before: u64 = host.drops.items.len()
+        step_kept_blocks(mut slots, mut host)
+        assert host.drops.items.len() == before + 1u64
+        assert item_name_1211(host.drops.items[before].item_id) == "cooked_beef"
+
+        // One step of iron under it: speed, eleven seconds of it.
+        let lamp = mc_world.BlockPos { x: 8, y: 202, z: 8 }
+        for x in -1i32..=1i32 { for z in -1i32..=1i32 { let _ = put_state(mut host, off(lamp, x, -1, z), block_named("iron_block"), SET_NOW) } }
+        let _ = put_state(mut host, lamp, block_named("beacon"), SET_NOW)
+        let at: u64 = host.block_entities.ensure_at(lamp, .Beacon)
+        host.block_entities.entries[at].named.set("primary_effect", anvil.NbtTag.String { v: "minecraft:speed" })
+        let speed: i32 = effect_by_name("minecraft:speed") ?? -1
+        for n in 1i64..=160i64 { host.world_age = n; step_kept_blocks(mut slots, mut host) }
+        assert pd_int(host.block_entities.entries[at].named, "Levels") == .Some(1i64)
+        assert effect_level(slots[0].conn, speed) == 1
+
+        // Taken away, it is forgotten.
+        let _ = put_state(mut host, lamp, mc_world.AIR_STATE, SET_NOW)
+        assert host.block_entities.get_index(lamp).is_none()
+        host.release()
+    }
+}
+
+test "a spawner calls up its mob beside a player and rests, and a hive lets its bee out with the honey left behind" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        let cage = mc_world.BlockPos { x: 4, y: 200, z: 4 }
+        let _ = put_state(mut host, cage, block_named("spawner"), SET_NOW)
+        let at: u64 = host.block_entities.ensure_at(cage, .Spawner)
+        let pig = anvil.NbtCompound.new()
+        pig.set("id", anvil.NbtTag.String { v: "minecraft:pig" })
+        let data = anvil.NbtCompound.new()
+        data.set("entity", anvil.NbtTag.Compound { compound: move pig })
+        let light = anvil.NbtCompound.new()
+        let any = anvil.NbtCompound.new()
+        any.set("min_inclusive", anvil.NbtTag.Int { v: 0 })
+        any.set("max_inclusive", anvil.NbtTag.Int { v: 15 })
+        light.set("block_light_limit", anvil.NbtTag.Compound { compound: move any })
+        data.set("custom_spawn_rules", anvil.NbtTag.Compound { compound: move light })
+        host.block_entities.entries[at].named.set("SpawnData", anvil.NbtTag.Compound { compound: move data })
+        host.block_entities.entries[at].named.set("Delay", anvil.NbtTag.Short { v: 1i16 })
+        let mobs: u64 = host.mobs.len()
+
+        // Nobody near: it waits where it was.
+        for _ in 0i32..5i32 { step_kept_blocks(mut slots, mut host) }
+        assert host.mobs.len() == mobs
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.x = 8.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 8.5
+        for _ in 0i32..2i32 { step_kept_blocks(mut slots, mut host) }
+        assert host.mobs.len() > mobs
+        let rest: i64 = pd_int(host.block_entities.entries[at].named, "Delay") ?? 0i64
+        assert rest >= 200i64 && rest < 800i64
+        let _ = put_state(mut host, cage, mc_world.AIR_STATE, SET_NOW)
+
+        // A bee that has been in long enough comes out by day.
+        host.day_time = 1000i64
+        let hive = mc_world.BlockPos { x: 10, y: 200, z: 10 }
+        let _ = put_state(mut host, hive, block_named("beehive"), SET_NOW)
+        let h: u64 = host.block_entities.ensure_at(hive, .Beehive)
+        let bee = anvil.NbtCompound.new()
+        bee.set("id", anvil.NbtTag.String { v: "minecraft:bee" })
+        bee.set("HasNectar", anvil.NbtTag.Byte { v: 1i8 })
+        let guest = anvil.NbtCompound.new()
+        guest.set("entity_data", anvil.NbtTag.Compound { compound: move bee })
+        guest.set("ticks_in_hive", anvil.NbtTag.Int { v: 5 })
+        guest.set("min_ticks_in_hive", anvil.NbtTag.Int { v: 5 })
+        host.block_entities.entries[h].named.set("bees", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, [anvil.NbtTag.Compound { compound: move guest }]) })
+        let before: u64 = host.mobs.len()
+        step_kept_blocks(mut slots, mut host)
+        assert host.mobs.len() == before
+        step_kept_blocks(mut slots, mut host)
+        assert host.mobs.len() == before + 1u64
+        assert number_prop(get_block_or_air(host, hive), "honey_level") >= 1
+        host.release()
+    }
+}

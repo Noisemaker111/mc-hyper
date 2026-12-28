@@ -41,6 +41,19 @@ pub enum BlockEntityKind {
     Lectern,
     Comparator,
     DaylightDetector,
+    Campfire,
+    Beacon,
+    Conduit,
+    Spawner,
+    Beehive,
+}
+
+/// Whether a block holds stacks others may put in or take out.
+pub fn BlockEntityKind.holds_stacks(kind: BlockEntityKind) -> bool {
+    match kind {
+        .Sign | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => false,
+        _ => true,
+    }
 }
 
 pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
@@ -61,6 +74,11 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Lectern => "minecraft:lectern",
         .Comparator => "minecraft:comparator",
         .DaylightDetector => "minecraft:daylight_detector",
+        .Campfire => "minecraft:campfire",
+        .Beacon => "minecraft:beacon",
+        .Conduit => "minecraft:conduit",
+        .Spawner => "minecraft:mob_spawner",
+        .Beehive => "minecraft:beehive",
     }
 }
 
@@ -74,6 +92,11 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:lectern" => .Some(.Lectern),
         "minecraft:comparator" => .Some(.Comparator),
         "minecraft:daylight_detector" => .Some(.DaylightDetector),
+        "minecraft:campfire" => .Some(.Campfire),
+        "minecraft:beacon" => .Some(.Beacon),
+        "minecraft:conduit" => .Some(.Conduit),
+        "minecraft:mob_spawner" => .Some(.Spawner),
+        "minecraft:beehive" => .Some(.Beehive),
         "minecraft:furnace" => .Some(.Furnace),
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
         "minecraft:smoker" => .Some(.Smoker),
@@ -89,7 +112,10 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
 
 pub fn block_entity_kind_for_state(state_id: u32) -> Option<BlockEntityKind> {
     if mc_world.is_sign_state(state_id) { return .Some(.Sign) }
-    menu_block_entity(block_menu(state_id))
+    if menu_block_entity(block_menu(state_id)) is .Some(kind) { return .Some(kind) }
+    let .Some(type_id) = mc_world.block_entity_type_1211(state_id) else { return .None }
+    let id: str = mc_world.block_entity_name(type_id)
+    if mc_world.kept_as_tags(id) { block_entity_kind_from_id_str(id) } else { .None }
 }
 
 pub fn furnace_window_type(kind: BlockEntityKind) -> i32 {
@@ -152,6 +178,8 @@ pub struct LiveBlockEntity {
     pub loaded_as: str
     /// Name, lock and components loaded from disk, placement or commands.
     pub named: anvil.NbtCompound
+    /// What it is doing and never saves.
+    pub busy: Busy = Busy {}
 }
 
 priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBlockEntity {
@@ -168,7 +196,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .TrappedChest | .Barrel | .ShulkerBox => CHEST_SLOT_COUNT,
         .Crafter => DISPENSER_SLOT_COUNT,
         .Lectern => 1u64,
-        .Comparator | .DaylightDetector => 0u64,
+        .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => 0u64,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
     for _ in 0u64..n_slots {
@@ -194,7 +222,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         dirty_save: false,
         removed: false,
         loaded_as: "",
-        named: anvil.NbtCompound.new(),
+        named: untouched_tags(kind),
     }
 }
 
@@ -284,7 +312,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
             continue
         }
         let be = make_empty_be(pos, kind)
-        be.named = holder_metadata(dbe.id, dbe.kept.view_of())
+        be.named = if mc_world.kept_as_tags(dbe.id) { loaded_tags(kind, dbe.kept.view_of(), books) } else { holder_metadata(dbe.id, dbe.kept.view_of()) }
         for j in 0u64..dbe.items.len() {
             let it = dbe.items[j]
             let sidx: u64 = it.slot.to_u64()
@@ -379,6 +407,7 @@ priv fn disk_print(r: mc_world.DiskBlockEntity) -> str {
     for it in r.items.view_of() {
         out.push("\n${it.slot} ${it.item_id_str} ${it.count} ${it.print}")
     }
+    if mc_world.kept_as_tags(r.id) { for e in r.kept.view_of() { out.push("\n${e.name} ${tag_words(e.tag)}") } }
     out
 }
 
