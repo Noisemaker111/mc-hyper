@@ -93,10 +93,33 @@ fn worded_parts(said: str) -> Vec<str> {
     parts
 }
 
+/// Preserve translations inside a comma-separated list of names.
+/// @derived net/minecraft/network/chat/ComponentUtils.formatList
+priv const LIST_MARK: str = "\u{e}"
+fn command_list(entries: [str]) -> str {
+    if entries.len() == 1u64 { return entries[0].clone() }
+    let out: str = ""
+    for entry in entries { out.push(LIST_MARK); out.push(entry) }
+    out
+}
+
 /// The fields of one message, inside an open compound.
 ///
 /// @derived net/minecraft/network/chat/ComponentSerialization.CODEC
 priv fn put_said(mut out: std.bytes.Bytes, said: str) {
+    if said.starts_with(LIST_MARK) {
+        let parts = said.split(LIST_MARK)
+        nbt_str(mut out, "text", "")
+        nbt_write_key(mut out, 9u8, "extra")
+        out.push_byte(10u8)
+        write_i32_be(mut out, (parts.len() - 1u64).to_i32() * 2 - 1)
+        for i in 1u64..parts.len() {
+            if i > 1u64 { nbt_str(mut out, "text", ", "); nbt_end_compound(mut out) }
+            put_said(mut out, parts[i])
+            nbt_end_compound(mut out)
+        }
+        return
+    }
     if said.starts_with(REFUSED_MARK) {
         nbt_str(mut out, "text", "")
         nbt_str(mut out, "color", "red")
@@ -180,6 +203,12 @@ pub fn reply_in_english(said: str) -> str {
 
 /// @derived net/minecraft/network/chat/Component.getString
 priv fn english(said: str) -> str {
+    if said.starts_with(LIST_MARK) {
+        let parts = said.split(LIST_MARK)
+        let names: Vec<str> = []
+        for i in 1u64..parts.len() { names.push(english(parts[i])) }
+        return std.text.join(names, ", ")
+    }
     if said.starts_with(UNKNOWN_MARK) {
         let parts = said.split(UNKNOWN_MARK)
         if parts.len() == 4u64 {
@@ -205,7 +234,7 @@ priv fn english(said: str) -> str {
 }
 
 /// @derived net/minecraft/locale/Language.getOrDefault
-priv fn english_of(key: str) -> str { table_value(COMMAND_ENGLISH, key) ?? key.clone() }
+priv fn english_of(key: str) -> str { table_value(COMMAND_ENGLISH, key) ?? table_value(TEAM_ENGLISH, key) ?? key.clone() }
 
 /// The potion a stack holds, as its name's key has it.
 ///

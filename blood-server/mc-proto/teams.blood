@@ -3,6 +3,9 @@
 /// @derived net/minecraft/world/scores/PlayerTeam
 namespace mc_proto
 
+/// Console wording for the keys sent to the player.
+priv const TEAM_ENGLISH: str = "team.notFound=Unknown team '%s'|commands.team.add.success=Created team %s|commands.team.add.duplicate=A team already exists by that name|commands.team.remove.success=Removed team %s|commands.team.empty.success=Removed %s member(s) from team %s|commands.team.empty.unchanged=Nothing changed. That team is already empty|commands.team.join.success.single=Added %s to team %s|commands.team.join.success.multiple=Added %s members to team %s|commands.team.leave.success.single=Removed %s from any team|commands.team.leave.success.multiple=Removed %s members from any team|commands.team.list.teams.empty=There are no teams|commands.team.list.teams.success=There are %s team(s): %s|commands.team.list.members.success=Team %s has %s member(s): %s|commands.team.list.members.empty=There are no members on team %s|commands.team.option.name.success=Updated the name of team %s|commands.team.option.name.unchanged=Nothing changed. That team already has that name|commands.team.option.color.success=Updated the color for team %s to %s|commands.team.option.color.unchanged=Nothing changed. That team already has that color|commands.team.option.friendlyfire.enabled=Enabled friendly fire for team %s|commands.team.option.friendlyfire.disabled=Disabled friendly fire for team %s|commands.team.option.friendlyfire.alreadyEnabled=Nothing changed. Friendly fire is already enabled for that team|commands.team.option.friendlyfire.alreadyDisabled=Nothing changed. Friendly fire is already disabled for that team|commands.team.option.seeFriendlyInvisibles.enabled=Team %s can now see invisible teammates|commands.team.option.seeFriendlyInvisibles.disabled=Team %s can no longer see invisible teammates|commands.team.option.seeFriendlyInvisibles.alreadyEnabled=Nothing changed. That team can already see invisible teammates|commands.team.option.seeFriendlyInvisibles.alreadyDisabled=Nothing changed. That team already can't see invisible teammates|commands.team.option.collisionRule.success=Collision rule for team %s is now \"%s\"|commands.team.option.nametagVisibility.success=Nametag visibility for team %s is now \"%s\"|commands.team.option.deathMessageVisibility.success=Death message visibility for team %s is now \"%s\"|commands.team.option.collisionRule.unchanged=Nothing changed. Collision rule is already that value|commands.team.option.nametagVisibility.unchanged=Nothing changed. Nametag visibility is already that value|commands.team.option.deathMessageVisibility.unchanged=Nothing changed. Death message visibility is already that value|commands.team.option.prefix.success=Team prefix set to %s|commands.team.option.suffix.success=Team suffix set to %s"
+
 /// @derived net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket
 priv const S2C_SET_PLAYER_TEAM: i32 = 0x60
 
@@ -62,13 +65,13 @@ priv fn team_packet(t: Team, how: u8, who: [str]) -> ScorePacket {
     write_string(mut out, t.name)
     out.push_byte(how)
     if how == 0u8 || how == 2u8 {
-        out.push_bytes((component_wire(t.title) ?? nbt_plain_text(t.title)).view_of())
+        out.push_bytes(board_component(t.title).view_of())
         out.push_byte(t.options().to_i64().to_u64().to_u8())
         write_string(mut out, TEAM_SIGHTS.split(" ")[t.tags.to_u64()])
         write_string(mut out, TEAM_PUSHES.split(" ")[t.pushes.to_u64()])
         write_varint(mut out, t.color)
-        out.push_bytes((component_wire(t.prefix) ?? nbt_plain_text(t.prefix)).view_of())
-        out.push_bytes((component_wire(t.suffix) ?? nbt_plain_text(t.suffix)).view_of())
+        out.push_bytes(board_component(t.prefix).view_of())
+        out.push_bytes(board_component(t.suffix).view_of())
     }
     if how == 0u8 || how > 2u8 {
         write_varint(mut out, who.len().to_i32())
@@ -206,7 +209,7 @@ pub fn same_side(one: ConnState, other: ConnState) -> bool {
 // ---- the command --------------------------------------------------------------------
 
 /// @derived net/minecraft/world/scores/PlayerTeam.getFormattedDisplayName
-priv fn team_said(t: Team) -> str { "[${component_words(t.title)}]" }
+priv fn team_said(t: Team) -> str { worded("chat.square_brackets", [component_words(t.title)]) }
 
 /// @derived java/util/List.indexOf
 priv fn choice(words: str, word: str) -> Option<i32> {
@@ -218,132 +221,131 @@ priv fn choice(words: str, word: str) -> Option<i32> {
 /// @derived net/minecraft/server/commands/TeamCommand.register
 pub fn team_command(actor: Option<u64>, line: str, tokens: [str], mut slots: Vec<SessionSlot>, mut host: WorldHost) -> str {
     let packets: Vec<ScorePacket> = []
-    let reply: str = run_team_command(actor, line, tokens, slots, mut host, mut packets)
+    host.command_value = .Some(0)
+    let reply = run_team_command(actor, line, tokens, slots, mut host, mut packets)
     for p in packets.view_of() { broadcast_to_all_play(mut slots, p.id, p.body.view_of()) }
     if !packets.is_empty() { host.scores.tell_sides(mut slots) }
     reply
 }
 
 priv fn run_team_command(actor: Option<u64>, line: str, tokens: [str], slots: Vec<SessionSlot>, mut host: WorldHost, mut out: Vec<ScorePacket>) -> str {
-    let usage: str = "Usage: /team <list [<team>]|add <team> [<name>]|remove <team>|empty <team>|join <team> [<members>]|leave <members>|modify <team> <what> <value>>"
-    let n: u64 = tokens.len()
-    if n < 2u64 { return usage }
-    let verb: str = tokens[1]
+    let n = tokens.len()
+    if n < 2u64 { return unfinished_command(line) }
+    let verb = tokens[1]
     if verb == "list" && n == 2u64 {
-        if host.scores.teams.is_empty() { return "There are no teams" }
+        if host.scores.teams.is_empty() { return worded("commands.team.list.teams.empty", []) }
         let names: Vec<str> = []
-        for t in host.scores.teams.view_of() { names.push(team_said(t)) }
-        return "There are ${names.len()} team(s): ${std.text.join(names, ", ")}"
+        let keys: Vec<str> = []
+        for t in host.scores.teams.view_of() { keys.push(t.name.clone()) }
+        for i in board_order(keys.view_of(), true) { names.push(team_said(host.scores.teams[i])) }
+        host.command_value = .Some(names.len().to_i32())
+        return worded("commands.team.list.teams.success", ["${names.len()}", command_list(names.view_of())])
     }
-    if n < 3u64 { return usage }
+    if n < 3u64 { return unfinished_command(line) }
+    let title: str = if verb == "add" { after_words(line, 3u64) } else if verb == "modify" && n >= 5u64 && (tokens[3] == "prefix" || tokens[3] == "suffix" || tokens[3] == "displayName") { after_words(line, 4u64) } else { "" }
+    if !title.is_empty() && component_tag(title).is_none() {
+        host.command_value = .None
+        return invalid_component(line, title)
+    }
     if verb == "add" {
-        if host.scores.team_at(tokens[2]).is_some() { return "A team already exists by that name" }
-        let title: str = after_words(line, 3u64)
-        if !title.is_empty() && component_tag(title).is_none() { return "Invalid chat component: $title" }
-        let at: u64 = host.scores.add_team(tokens[2], mut out)
-        host.scores.teams[at].title = if title.is_empty() { json_string(tokens[2]) } else { title }
+        if host.scores.team_at(tokens[2]).is_some() { return refused("commands.team.add.duplicate", []) }
+        let at = host.scores.add_team(tokens[2], mut out)
+        if !title.is_empty() { host.scores.teams[at].title = title }
         out.push(team_packet(host.scores.teams[at], 2u8, []))
-        return "Created team ${team_said(host.scores.teams[at])}"
+        host.command_value = .Some(host.scores.teams.len().to_i32())
+        return worded("commands.team.add.success", [team_said(host.scores.teams[at])])
     }
-    if verb == "leave" {
-        let who = match holders_named(after_words(line, 2u64), actor, slots, host) { .Ok(found) => found.clone(), .Err(why) => return why.clone() }
+    if verb == "leave" || verb == "join" {
+        let joining = verb == "join"
+        let team = host.scores.team_at(tokens[2])
+        if joining && team.is_none() { return refused("team.notFound", [tokens[2].clone()]) }
+        if joining && n == 3u64 && actor.is_none() { return refused("permissions.requires.entity", []) }
+        let token: str = if !joining { tokens[2].clone() } else if n == 3u64 { "@s" } else { tokens[3].clone() }
+        let who = match holders_named(token, actor, slots, host) { .Ok(found) => found, .Err(why) => return why }
+        let one = who.len() == 1u64
+        let key = "commands.team.$verb.success.${if one { "single" } else { "multiple" }}"
+        let shown = if one { holder_words(token, who[0], host) } else { "${who.len()}" }
+        host.command_value = .Some(who.len().to_i32())
+        if joining && team is .Some(at) {
+            for name in who.view_of() { host.scores.join_team(name, at, mut out) }
+            return worded(key, [shown, team_said(host.scores.teams[at])])
+        }
         for name in who.view_of() { let _ = host.scores.leave_team(name, mut out) }
-        return if who.len() == 1u64 { "Removed ${who[0u64]} from any team" } else { "Removed ${who.len()} members from any team" }
+        return worded(key, [shown])
     }
-    let .Some(at) = host.scores.team_at(tokens[2]) else { return "Unknown team '${tokens[2]}'" }
-    let said: str = team_said(host.scores.teams[at])
+    let .Some(at) = host.scores.team_at(tokens[2]) else { return refused("team.notFound", [tokens[2].clone()]) }
+    let said = team_said(host.scores.teams[at])
     match verb {
         "list" => {
-            let who: Vec<str> = host.scores.teams[at].members.clone()
+            let who = host.scores.teams[at].members.clone()
             who.sort()
-            if who.is_empty() { "There are no members on team $said" } else { "Team $said has ${who.len()} member(s): ${std.text.join(who, ", ")}" }
+            host.command_value = .Some(who.len().to_i32())
+            if who.is_empty() { worded("commands.team.list.members.empty", [said]) }
+            else { worded("commands.team.list.members.success", [said, "${who.len()}", command_list(who.view_of())]) }
         },
         "remove" => {
             host.scores.remove_team(at, mut out)
-            "Removed team $said"
+            host.command_value = .Some(host.scores.teams.len().to_i32())
+            worded("commands.team.remove.success", [said])
         },
         "empty" => {
-            let who: Vec<str> = host.scores.teams[at].members.clone()
-            if who.is_empty() { return "Nothing changed. That team is already empty" }
+            let who = host.scores.teams[at].members.clone()
+            if who.is_empty() { return refused("commands.team.empty.unchanged", []) }
             for name in who.view_of() { let _ = host.scores.leave_team(name, mut out) }
-            "Removed ${who.len()} member(s) from team $said"
-        },
-        "join" => {
-            let who: Vec<str> = if n == 3u64 {
-                let .Some(me) = actor else { return "An entity is required to run this command here" }
-                [slots[me].conn.username.clone()]
-            } else {
-                match holders_named(after_words(line, 3u64), actor, slots, host) { .Ok(found) => found.clone(), .Err(why) => return why.clone() }
-            }
-            for name in who.view_of() { host.scores.join_team(name, at, mut out) }
-            if who.len() == 1u64 { "Added ${who[0u64]} to team $said" } else { "Added ${who.len()} members to team $said" }
+            host.command_value = .Some(who.len().to_i32())
+            worded("commands.team.empty.success", ["${who.len()}", said])
         },
         "modify" => {
-            if n < 5u64 { return usage }
-            let reply: str = change_team(mut host.scores.teams[at], tokens[3], tokens[4], after_words(line, 4u64))
-            // What was refused changed nothing.
-            if !reply.starts_with("Nothing changed") && !reply.starts_with("Unknown") && !reply.starts_with("Invalid") && !reply.starts_with("Usage") { out.push(team_packet(host.scores.teams[at], 2u8, [])) }
+            if n < 5u64 { return unfinished_command(line) }
+            let reply = change_team(mut host.scores.teams[at], tokens[3], tokens[4], title)
+            if !is_refused(reply) {
+                out.push(team_packet(host.scores.teams[at], 2u8, []))
+                if tokens[3] == "prefix" || tokens[3] == "suffix" { host.command_value = .Some(1) }
+            }
             reply
         },
-        _ => usage,
+        _ => unknown_command(line),
     }
 }
 
-/// `/team modify`: one thing about a team, `rest` being all that stands after its name.
-///
 /// @derived net/minecraft/server/commands/TeamCommand.setDisplayName
 priv fn change_team(mut t: Team, what: str, value: str, rest: str) -> str {
-    let said: str = team_said(t)
-    if what == "displayName" || what == "prefix" || what == "suffix" {
-        if component_tag(rest).is_none() { return "Invalid chat component: $rest" }
-        if what == "prefix" {
-            t.prefix = rest.clone()
-            return "Team prefix set to ${component_words(rest)}"
-        }
-        if what == "suffix" {
-            t.suffix = rest.clone()
-            return "Team suffix set to ${component_words(rest)}"
-        }
-        if component_tag(t.title) == component_tag(rest) { return "Nothing changed. That team already has that name" }
+    let said = team_said(t)
+    let option: str = if what == "displayName" { "name" } else if what == "friendlyFire" { "friendlyfire" } else { what.clone() }
+    let key = "commands.team.option.$option"
+    if what == "prefix" || what == "suffix" {
+        if what == "prefix" { t.prefix = rest.clone() } else { t.suffix = rest.clone() }
+        return worded("$key.success", [component_words(rest)])
+    }
+    if what == "displayName" {
+        if component_tag(t.title) == component_tag(rest) { return refused("$key.unchanged", []) }
         t.title = rest.clone()
-        return "Updated the name of team ${team_said(t)}"
+        return worded("$key.success", [team_said(t)])
     }
     if what == "color" {
-        let color: i32 = if value == "reset" { COLORLESS } else if choice(TEXT_COLORS, value) is .Some(c) { c } else { return "Unknown color '$value'" }
-        if t.color == color { return "Nothing changed. That team already has that color" }
+        let color = if value == "reset" { COLORLESS } else if choice(TEXT_COLORS, value) is .Some(c) { c } else { return refused("argument.color.invalid", [value.clone()]) }
+        if t.color == color { return refused("$key.unchanged", []) }
         t.color = color
-        return "Updated the color for team $said to $value"
+        return worded("$key.success", [said, value.clone()])
     }
     if what == "friendlyFire" || what == "seeFriendlyInvisibles" {
-        if value != "true" && value != "false" { return "Invalid boolean, expected 'true' or 'false' but found '$value'" }
-        let on: bool = value == "true"
-        if what == "friendlyFire" {
-            if t.friendly_fire == on { return if on { "Nothing changed. Friendly fire is already enabled for that team" } else { "Nothing changed. Friendly fire is already disabled for that team" } }
-            t.friendly_fire = on
-            return if on { "Enabled friendly fire for team $said" } else { "Disabled friendly fire for team $said" }
+        if value != "true" && value != "false" { return refused("parsing.bool.invalid", [value.clone()]) }
+        let on = value == "true"
+        if (if what == "friendlyFire" { t.friendly_fire } else { t.sees_friends }) == on {
+            return refused(if on { "$key.alreadyEnabled" } else { "$key.alreadyDisabled" }, [])
         }
-        if t.sees_friends == on { return if on { "Nothing changed. That team can already see invisible teammates" } else { "Nothing changed. That team already can't see invisible teammates" } }
-        t.sees_friends = on
-        return if on { "Team $said can now see invisible teammates" } else { "Team $said can no longer see invisible teammates" }
+        if what == "friendlyFire" { t.friendly_fire = on } else { t.sees_friends = on }
+        return worded(if on { "$key.enabled" } else { "$key.disabled" }, [said])
     }
-    let usage: str = "Usage: /team modify <team> <displayName|color|friendlyFire|seeFriendlyInvisibles|nametagVisibility|deathMessageVisibility|collisionRule|prefix|suffix> <value>"
-    if what == "collisionRule" {
-        let .Some(rule) = choice(TEAM_PUSHES, value) else { return usage }
-        if t.pushes == rule { return "Nothing changed. Collision rule is already that value" }
-        t.pushes = rule
-        return "Collision rule for team $said is now \"${TEAM_PUSHES_SAID.split("|")[rule.to_u64()]}\""
-    }
-    let .Some(sight) = choice(TEAM_SIGHTS, value) else { return usage }
-    let words: str = TEAM_SIGHTS_SAID.split("|")[sight.to_u64()].clone()
-    if what == "nametagVisibility" {
-        if t.tags == sight { return "Nothing changed. Nametag visibility is already that value" }
-        t.tags = sight
-        return "Nametag visibility for team $said is now \"$words\""
-    }
-    if what != "deathMessageVisibility" { return usage }
-    if t.deaths == sight { return "Nothing changed. Death message visibility is already that value" }
-    t.deaths = sight
-    "Death message visibility for team $said is now \"$words\""
+    let push = what == "collisionRule"
+    if !push && what != "nametagVisibility" && what != "deathMessageVisibility" { return refused("command.unknown.argument", []) }
+    let .Some(rule) = choice(if push { TEAM_PUSHES } else { TEAM_SIGHTS }, value) else { return refused("command.unknown.argument", []) }
+    let before = if push { t.pushes } else if what == "nametagVisibility" { t.tags } else { t.deaths }
+    if before == rule { return refused("$key.unchanged", []) }
+    if push { t.pushes = rule } else if what == "nametagVisibility" { t.tags = rule } else { t.deaths = rule }
+    let words = if push { TEAM_PUSHES_SAID } else { TEAM_SIGHTS_SAID }
+    let group = if push { "collision" } else { "visibility" }
+    worded("$key.success", [said, keyed("team.$group.$value", words.split("|")[rule.to_u64()])])
 }
 
 // ---- data/scoreboard.dat ----------------------------------------------------------
@@ -389,4 +391,16 @@ pub fn Team.saved(t: Team) -> anvil.NbtTag {
     for m in t.members.view_of() { who.push(anvil.NbtTag.String { v: m.clone() }) }
     one.push("Players", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move who) })
     anvil.NbtTag.Compound { compound: move one }
+}
+
+test "team commands report a count and leave the team alone when an option did not change" {
+    let slots: Vec<SessionSlot> = []
+    let host = WorldHost.generate(0, 7u64)
+    let made = team_command(.None, "team add runners", ["team", "add", "runners"], mut slots, mut host)
+    assert host.command_value == .Some(1)
+    assert reply_in_english(made) == "Created team [runners]"
+    let before = team_command(.None, "team modify runners friendlyFire true", ["team", "modify", "runners", "friendlyFire", "true"], mut slots, mut host)
+    assert is_refused(before) && host.command_value == .Some(0)
+    assert host.scores.teams[0].friendly_fire
+    host.release()
 }
