@@ -299,7 +299,7 @@ pub fn try_insert_one_into_be(
                 (3u64, 4u64) // top -> ingredient slot 3
             }
         },
-        .Sign | .Lectern | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => return false,
+        .Bookshelf | .Sign | .Lectern | .Comparator | .DaylightDetector | .Campfire | .Beacon | .Conduit | .Spawner | .Beehive => return false,
     }
 
     // Merge into existing partial stack first
@@ -371,7 +371,7 @@ priv fn dispense(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world
         if block_entity_kind_for_state(front_st) is .Some(fkind) && fkind.holds_stacks() {
             let dst_idx: u64 = host.block_entities.ensure_at(front_pos, fkind)
             let from_side: bool = dy == 0
-            if try_insert_one_into_be(mut host.block_entities, dst_idx, one, from_side) {
+            if insert_at_block(mut host, dst_idx, one, from_side) {
                 host.mark_chunk_dirty_save(front_pos.chunk_pos())
                 inserted = true
             }
@@ -490,7 +490,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
                     if st.is_empty() {
                         continue
                     }
-                    if try_insert_one_into_be(mut host.block_entities, dst_idx, st, from_side) {
+                    if insert_at_block(mut host, dst_idx, st, from_side) {
                         host.block_entities.entries[i].slots[s].count -= 1
                         if host.block_entities.entries[i].slots[s].count <= 0 {
                             host.block_entities.entries[i].slots[s] = ItemStack.empty()
@@ -529,6 +529,7 @@ pub fn step_hopper_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u6
                         if host.block_entities.entries[src_idx].slots[s].count <= 0 {
                             host.block_entities.entries[src_idx].slots[s] = ItemStack.empty()
                         }
+                        if src_kind == .Bookshelf { shelf_changed(mut host, src_idx, s) }
                         host.block_entities.entries[src_idx].dirty_save = true
                         host.block_entities.entries[i].dirty_save = true
                         host.mark_chunk_dirty_save(above_pos.chunk_pos())
