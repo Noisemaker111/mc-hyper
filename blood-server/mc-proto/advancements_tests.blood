@@ -165,3 +165,24 @@ test "a player is in a structure where one of its pieces is, be it saved with th
         host.release()
     }
 }
+
+test "a condition of before 1.13 tells kinds apart by the number beside the name" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        host.loot.numbered = true
+        data_file(mut host, "advancement/nether/skull", r#"{"criteria":{"skull":{"trigger":"minecraft:inventory_changed","conditions":{"items":[{"item":"minecraft:skull","data":1}]}}}}"#)
+        data_file(mut host, "advancement/any/fish", r#"{"criteria":{"fish":{"trigger":"minecraft:inventory_changed","conditions":{"items":[{"item":"minecraft:fish"}]}}}}"#)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0u64].active = true
+        slots[0u64].conn.phase = ConnPhase.Play
+        slots[0u64].conn.compression_threshold = -1
+        let held: [(str, bool, bool); 3] = [("skeleton_skull", false, false), ("salmon", false, true), ("wither_skeleton_skull", true, true)]
+        for (name, skull, fish) in held {
+            slots[0u64].conn.hotbar[3u64] = ItemStack { item_id: item_id_1211(name) ?? 0, count: 1 }
+            step_advancements(mut slots, mut host)
+            assert(done_with(slots[0u64].conn, "minecraft:nether/skull") == skull)
+            assert(done_with(slots[0u64].conn, "minecraft:any/fish") == fish)
+        }
+        host.release()
+    }
+}
