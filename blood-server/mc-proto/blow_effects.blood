@@ -1,0 +1,381 @@
+/// What a blow's enchantments do besides hurting: fire, slowness, thorns, lightning, a burst of wind. Each is carried out from the
+/// enchantment's own data file, the game's or a pack's, so none is known here by name.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.doPostAttackEffects
+/// @derived net/minecraft/world/item/enchantment/effects/EnchantmentEntityEffect
+namespace mc_proto
+
+/// A blow that has landed, by the numbers of those it is between; 0 where there is nobody.
+pub struct Landed {
+    pub victim: i32
+    pub by: i32
+    pub direct: i32
+    pub source: i32
+    pub dim: u8
+}
+
+/// Somewhere an effect happens to somebody.
+@derive(Copy)
+priv struct Reached {
+    id: i32
+    x: f64
+    y: f64
+    z: f64
+}
+
+/// Where a body with this number is; none when it is gone.
+priv fn reached(slots: Vec<SessionSlot>, host: WorldHost, id: i32) -> Option<Reached> {
+    if id == 0 { return .None }
+    if slot_of(slots, id) is .Some(si) { return .Some(Reached { id, x: slots[si].conn.x, y: slots[si].conn.y, z: slots[si].conn.z }) }
+    if mob_with_id(host, id) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        return .Some(Reached { id, x: mv.x[mi], y: mv.y[mi], z: mv.z[mi] })
+    }
+    .None
+}
+
+/// What somebody holds and wears, each with its place by `EquipmentSlot`'s names.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getItemBySlot
+priv fn gear_worn(slots: Vec<SessionSlot>, mut host: WorldHost, id: i32) -> Vec<(ItemStack, str)> {
+    let out: Vec<(ItemStack, str)> = []
+    let places = WORN_PLACES.split(" ")
+    if slot_of(slots, id) is .Some(si) {
+        let worn: [ItemStack; 6] = [held_stack(slots[si].conn), slots[si].conn.offhand, slots[si].conn.armor[3u64], slots[si].conn.armor[2u64], slots[si].conn.armor[1u64], slots[si].conn.armor[0u64]]
+        for i in 0u64..6u64 { if !worn[i].is_empty() { out.push((worn[i], places[i].clone())) } }
+    } else if mob_with_id(host, id) is .Some(mi) && host.preserved_entity_nbt.contains(id) {
+        let tags = mob_tags(host, mi)
+        for i in 0u64..6u64 {
+            let saved = mob_gear_in(tags, i)
+            if !saved.is_empty() { out.push((read_slot(saved, mut host.books), places[i].clone())) }
+        }
+    }
+    out
+}
+
+/// Whether an enchantment works from `place`.
+///
+/// @derived net/minecraft/world/entity/EquipmentSlotGroup.test
+pub fn works_in(spell: std.json.Cursor, place: str) -> bool fails { std.json.Bad } {
+    let .Some(list) = spell.opt_field("slots")? else { return false }
+    loop {
+        let .Some(one) = list.next_elem()? else { return false }
+        let group: str = one.as_str()?
+        let hand: bool = place == "mainhand" || place == "offhand"
+        if group == "any" || group == place || group == "hand" && hand || group == "armor" && !hand { return true }
+    }
+}
+
+/// What struck: the thing in the hand of whoever did it by themselves, or what their shot was shot from.
+///
+/// @derived net/minecraft/world/damagesource/DamageSource.getWeaponItem
+pub fn weapon_behind(slots: Vec<SessionSlot>, mut host: WorldHost, by: i32, direct: i32) -> ItemStack {
+    if by == 0 { return ItemStack.empty() }
+    if by != direct {
+        for a in host.mech.arrows.view_of() { if a.entity_id == direct { return shot_weapon(a) } }
+        return ItemStack.empty()
+    }
+    if slot_of(slots, by) is .Some(si) { return held_stack(slots[si].conn) }
+    let .Some(mi) = mob_with_id(host, by) else { return ItemStack.empty() }
+    if !host.preserved_entity_nbt.contains(by) { return ItemStack.empty() }
+    let saved = mob_gear_in(mob_tags(host, mi), 0u64)
+    if saved.is_empty() { ItemStack.empty() } else { read_slot(saved, mut host.books) }
+}
+
+/// What a shot was loosed from; a trident is its own weapon.
+///
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.getWeaponItem
+pub fn shot_weapon(a: ArrowEntity) -> ItemStack {
+    if a.trident { ItemStack { item_id: a.item_id, count: 1, data: a.held } } else if a.fired_from != 0 { ItemStack { item_id: a.fired_from, count: 1, data: a.held } } else { ItemStack.empty() }
+}
+
+/// What the enchantments on `weapon` make of `value` when it is used on nobody yet.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.itemContext
+pub fn weapon_gives(mut host: WorldHost, weapon: ItemStack, what: str, value: f32) -> f32 {
+    let r: JavaRandom = host.dice
+    let now: f32 = enchanted_alone(host.loot, weapon, what, value, mut r)
+    host.dice = r
+    now
+}
+
+/// How many ticks a shot burns for as it leaves; 0 when nothing lights it.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.onProjectileSpawned
+pub fn leaves_burning(data: LootData, weapon: ItemStack) -> i32 {
+    let most: i32 = 0
+    for e in enchant_list(weapon.data).view_of() {
+        let .Some(raw) = enchantment_json(data, e.id) else { continue }
+        let ticks: i32 = lit_by(std.json.Cursor.new(raw.view_of()), e.level) catch { std.json.Bad { .. } => 0 }
+        most = std.num.max(most, ticks)
+    }
+    most
+}
+
+priv fn lit_by(spell: std.json.Cursor, level: i32) -> i32 fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return 0 }
+    let .Some(list) = effects.opt_field("minecraft:projectile_spawned")? else { return 0 }
+    let most: i32 = 0
+    loop {
+        let .Some(one) = list.next_elem()? else { return most }
+        let effect = one.field("effect")?
+        if plain_name(effect.field("type")?.as_str()?) == "ignite" { most = std.num.max(most, (by_level(effect.field("duration")?, level)? * 20.0f32).to_i32()) }
+    }
+}
+
+/// What the enchantments on `weapon` make of `value` in this blow.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.damageContext
+pub fn hit_with(slots: Vec<SessionSlot>, mut host: WorldHost, weapon: ItemStack, b: Landed, what: str, value: f32) -> f32 {
+    if !enchanted_with(host.loot, weapon, what) { return value }
+    let by: Vec<Seen> = see_body(slots, mut host, b.by)
+    let direct: Vec<Seen> = if b.direct == b.by { by.clone() } else { see_shot(mut host, b.direct) }
+    let ctx = (BlowScene { victim: see_body(slots, mut host, b.victim), by: move by, direct: move direct, source: b.source }).context(host.dice)
+    let now: f32 = enchanted(host.loot, weapon, what, value, mut ctx)
+    host.dice = ctx.rng
+    now
+}
+
+/// What `weapon` leaves of armour that takes nothing off, and of armour that takes everything; between them it goes evenly.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.modifyArmorEffectiveness
+pub fn armor_pierced(slots: Vec<SessionSlot>, mut host: WorldHost, weapon: ItemStack, b: Landed) -> (f32, f32) {
+    if !enchanted_with(host.loot, weapon, "armor_effectiveness") { return UNPIERCED }
+    (hit_with(slots, mut host, weapon, b, "armor_effectiveness", 0.0f32), hit_with(slots, mut host, weapon, b, "armor_effectiveness", 1.0f32))
+}
+
+/// How hard a mob's blow shoves beyond the push of any hit.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.getKnockback
+pub fn shoved_by(slots: Vec<SessionSlot>, mut host: WorldHost, weapon: ItemStack, b: Landed) -> f32 {
+    let .Some(mi) = mob_with_id(host, b.by) else { return 0.0f32 }
+    let own: f32 = mob_attribute(mut host, mi, ATTR_ATTACK_KNOCKBACK).to_f32()
+    hit_with(slots, mut host, weapon, b, "knockback", own)
+}
+
+/// What the enchantments on a player's gear change about them.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.forEachModifier
+pub fn gear_enchanted(conn: ConnState, data: LootData) -> Vec<AttributeChange> {
+    let out: Vec<AttributeChange> = []
+    let places = WORN_PLACES.split(" ")
+    let worn: [ItemStack; 6] = [held_stack(conn), conn.offhand, conn.armor[3u64], conn.armor[2u64], conn.armor[1u64], conn.armor[0u64]]
+    for i in 0u64..6u64 {
+        if worn[i].is_empty() || worn[i].data.enchants[0u64] == 0u32 { continue }
+        for (group, change) in enchanted_attributes(data, worn[i]).view_of() {
+            let hand: bool = i < 2u64
+            if group == "any" || group == places[i] || group == "hand" && hand || group == "armor" && !hand { out.push(change.clone()) }
+        }
+    }
+    out
+}
+
+/// Everything enchanted on either side of a blow does its part: first what the one struck wears, then what they were struck with.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.doPostAttackEffectsWithItemSource
+pub fn blow_follows(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Landed, weapon: ItemStack) {
+    for (item, place) in gear_worn(slots, mut host, b.victim).view_of() { item_answers(mut slots, mut host, b, item, place, "victim") }
+    if b.by != 0 { item_answers(mut slots, mut host, b, weapon, "mainhand", "attacker") }
+}
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.doPostAttack
+priv fn item_answers(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Landed, item: ItemStack, place: str, side: str) {
+    if !enchanted_with(host.loot, item, "post_attack") { return }
+    let direct: Vec<Seen> = if b.direct == b.by { see_body(slots, mut host, b.by) } else { see_shot(mut host, b.direct) }
+    let scene = BlowScene { victim: see_body(slots, mut host, b.victim), by: see_body(slots, mut host, b.by), direct: move direct, source: b.source }
+    let ctx = scene.context(host.dice)
+    ctx.raining = host.rains()
+    ctx.thundering = host.thunders()
+    for e in enchant_list(item.data).view_of() {
+        // Held on its own: what it does changes the world it is read from.
+        let .Some(kept) = enchantment_json(host.loot, e.id) else { continue }
+        let raw: Vec<u8> = kept.to_owned()
+        answers_of(mut slots, mut host, std.json.Cursor.new(raw.view_of()), e.level, item, place, side, b, mut ctx) catch { std.json.Bad { .. } => {} }
+    }
+}
+
+/// What one enchantment does about a blow.
+priv fn answers_of(mut slots: Vec<SessionSlot>, mut host: WorldHost, spell: std.json.Cursor, level: i32, item: ItemStack, place: str, side: str, b: Landed, mut ctx: LootContext) fails { std.json.Bad } {
+    if !works_in(spell, place)? { return }
+    let .Some(effects) = spell.opt_field("effects")? else { return }
+    let .Some(list) = effects.opt_field("minecraft:post_attack")? else { return }
+    loop {
+        let .Some(one) = list.next_elem()? else { return }
+        if one.field("enchanted")?.as_str()? != side { continue }
+        ctx.spell_level = level
+        ctx.rng = host.dice
+        let holds: bool = if one.opt_field("requirements")? is .Some(asked) { requirement_holds(host.loot, asked, mut ctx)? } else { true }
+        host.dice = ctx.rng
+        if !holds { continue }
+        let whom: i32 = match one.field("affected")?.as_str()? { "attacker" => b.by, "damaging_entity" => b.direct, _ => b.victim }
+        if reached(slots, host, whom) is .Some(at) { carry_out(mut slots, mut host, one.field("effect")?, level, at, item, place, side, b)? }
+    }
+}
+
+/// What a shot's weapon does as it runs into a block: lightning on a rod in a storm.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.onHitBlock
+pub fn strikes_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, pos: mc_world.BlockPos, spot: [f64; 3]) {
+    let weapon: ItemStack = shot_weapon(a)
+    if !enchanted_with(host.loot, weapon, "hit_block") { return }
+    let shot: Vec<Seen> = see_shot(mut host, a.entity_id)
+    block_answers(mut slots, mut host, weapon, shot, Landed { victim: 0, by: a.owner, direct: a.entity_id, source: -1, dim: a.dim }, pos, spot)
+}
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.onHitBlock
+pub fn block_answers(mut slots: Vec<SessionSlot>, mut host: WorldHost, weapon: ItemStack, by: Vec<Seen>, b: Landed, pos: mc_world.BlockPos, spot: [f64; 3]) {
+    let there: Spot = block_spot(mut host, b.dim, pos)
+    let ctx = LootContext { rng: host.dice, this: by.clone(), block: there.block, raining: host.rains(), thundering: host.thunders() }
+    ctx.around = [((0, 0, 0), move there)]
+    // It happens inside the block, just where it was struck.
+    let at = Reached { id: 0, x: std.num.clamp(spot[0u64], pos.x.to_f64() + 0.00001, pos.x.to_f64() + 0.99999), y: std.num.clamp(spot[1u64], pos.y.to_f64() + 0.00001, pos.y.to_f64() + 0.99999), z: std.num.clamp(spot[2u64], pos.z.to_f64() + 0.00001, pos.z.to_f64() + 0.99999) }
+    for e in enchant_list(weapon.data).view_of() {
+        let .Some(kept) = enchantment_json(host.loot, e.id) else { continue }
+        let raw: Vec<u8> = kept.to_owned()
+        struck_by(mut slots, mut host, std.json.Cursor.new(raw.view_of()), e.level, weapon, at, b, mut ctx) catch { std.json.Bad { .. } => {} }
+    }
+}
+
+priv fn struck_by(mut slots: Vec<SessionSlot>, mut host: WorldHost, spell: std.json.Cursor, level: i32, weapon: ItemStack, at: Reached, b: Landed, mut ctx: LootContext) fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return }
+    let .Some(list) = effects.opt_field("minecraft:hit_block")? else { return }
+    loop {
+        let .Some(one) = list.next_elem()? else { return }
+        ctx.spell_level = level
+        if one.opt_field("requirements")? is .Some(asked) && !requirement_holds(host.loot, asked, mut ctx)? { continue }
+        carry_out(mut slots, mut host, one.field("effect")?, level, at, weapon, "mainhand", "attacker", b)?
+    }
+}
+
+/// Something flying, by its number.
+priv fn see_shot(mut host: WorldHost, id: i32) -> Vec<Seen> {
+    let shot: Option<(str, u8, f64, f64, f64)> = for a in host.mech.arrows.view_of() {
+        if a.entity_id == id { break .Some((if a.trident { "trident" } else { "arrow" }, a.dim, a.x, a.y, a.z)) }
+    } else { .None }
+    match shot {
+        .Some((kind, dim, x, y, z)) => [see_thing(mut host, kind, dim, x, y, z)],
+        .None => [],
+    }
+}
+
+/// A number between two, as an enchantment rolls it.
+///
+/// @derived net/minecraft/util/Mth.randomBetween
+priv fn rolled_between(mut r: JavaRandom, low: f32, high: f32) -> f32 { next_float(mut r) * (high - low) + low }
+
+/// @derived net/minecraft/world/item/enchantment/effects/EnchantmentEntityEffect.apply
+priv fn carry_out(mut slots: Vec<SessionSlot>, mut host: WorldHost, effect: std.json.Cursor, level: i32, at: Reached, item: ItemStack, place: str, side: str, b: Landed) fails { std.json.Bad } {
+    let whom: i32 = at.id
+    match plain_name(effect.field("type")?.as_str()?) {
+        "all_of" => {
+            let list = effect.field("effects")?
+            loop {
+                let .Some(one) = list.next_elem()? else { return }
+                carry_out(mut slots, mut host, one, level, at, item, place, side, b)?
+            }
+        },
+        "ignite" => set_burning(mut slots, mut host, whom, (by_level(effect.field("duration")?, level)? * 20.0f32).to_f64().floor().to_i64().to_i32()),
+        "apply_mob_effect" => {
+            let name: str = effect.field("to_apply")?.as_str()?
+            let .Some(id) = effect_by_name(name) else { return }
+            let ticks: f32 = rolled_between(mut host.dice, by_level(effect.field("min_duration")?, level)?, by_level(effect.field("max_duration")?, level)?) * 20.0f32
+            let strong: f32 = rolled_between(mut host.dice, by_level(effect.field("min_amplifier")?, level)?, by_level(effect.field("max_amplifier")?, level)?)
+            let e = ActiveEffect { id, amplifier: std.num.max(0, floor_f64_i32(strong.to_f64() + 0.5)), ticks: floor_f64_i32(ticks.to_f64() + 0.5) }
+            if slot_of(slots, whom) is .Some(si) { apply_effect(mut slots, si, e) } else if mob_with_id(host, whom) is .Some(mi) { add_mob_effect(mut slots, mut host, mi, e) }
+        },
+        "damage_entity" => {
+            let hard: f32 = rolled_between(mut host.dice, by_level(effect.field("min_damage")?, level)?, by_level(effect.field("max_damage")?, level)?)
+            let kind: str = plain_name(effect.field("damage_type")?.as_str()?)
+            let kinds = vanilla_1_21_1_damage_type_ids()
+            let source: i32 = for i in 0u64..kinds.len() { if kinds[i] == kind { break i.to_i64().to_i32() } } else { return }
+            let owner: i32 = if side == "victim" { b.victim } else { b.by }
+            pay_back(mut slots, mut host, whom, owner, hard, source)
+        },
+        "damage_item" => wear_worn(mut slots, mut host, if side == "victim" { b.victim } else { b.by }, item, place, by_level(effect.field("amount")?, level)?.to_i32()),
+        "play_sound" => {
+            let volume: f32 = by_roll(effect.field("volume")?, mut host.dice)?
+            let pitch: f32 = by_roll(effect.field("pitch")?, mut host.dice)?
+            let source: i32 = if slot_of(slots, whom).is_some() { SOURCE_PLAYERS } else { SOURCE_HOSTILE }
+            play_named(mut slots, b.dim, plain_name(effect.field("sound")?.as_str()?), source, at.x, at.y, at.z, volume, pitch, 0)
+        },
+        "summon_entity" => {
+            // Only the overworld has creatures.
+            if b.dim != DIM_OVERWORLD || plain_name(effect.field("entity")?.as_str()?) != "lightning_bolt" { return }
+            let _ = summon_bolt(mut host, at.x, at.y, at.z, false)
+        },
+        "explode" => {
+            let burst = Blast {
+                dim: b.dim, x: at.x, y: at.y, z: at.z, source: 0,
+                power: std.num.max(by_level(effect.field("radius")?, level)?, 0.0f32),
+                wind: match effect.opt_field("knockback_multiplier")? { .Some(m) => by_level(m, level)?, .None => 1.0f32 },
+                heard: sound_id(plain_name(effect.field("sound")?.as_str()?)),
+            }
+            gust(mut slots, mut host, burst)
+        },
+        _ => {},
+    }
+}
+
+/// @derived net/minecraft/util/valueproviders/FloatProvider.sample
+priv fn by_roll(c: std.json.Cursor, mut r: JavaRandom) -> f32 fails { std.json.Bad } {
+    if c.kind()? is .Number { return c.as_f64()?.to_f32() }
+    if plain_name(c.field("type")?.as_str()?) == "constant" { return c.field("value")?.as_f64()?.to_f32() }
+    rolled_between(mut r, c.field("min_inclusive")?.as_f64()?.to_f32(), c.field("max_exclusive")?.as_f64()?.to_f32())
+}
+
+/// Sets somebody burning for `ticks`, unless they burn for longer already.
+///
+/// @derived net/minecraft/world/entity/Entity.igniteForTicks
+pub fn set_burning(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, ticks: i32) {
+    if slot_of(slots, id) is .Some(si) {
+        if slots[si].conn.fire_ticks < ticks { slots[si].conn.fire_ticks = ticks }
+    } else if mob_with_id(host, id) is .Some(mi) {
+        set_alight(mut slots, mut host, mi, ticks)
+    }
+}
+
+/// Somebody is hurt by what `owner` wears.
+///
+/// @derived net/minecraft/world/damagesource/DamageSources.thorns
+priv fn pay_back(mut slots: Vec<SessionSlot>, mut host: WorldHost, whom: i32, owner: i32, hard: f32, source: i32) {
+    let .Some(from) = reached(slots, host, owner) else { return }
+    if slot_of(slots, whom) is .Some(si) {
+        let name: str = if slot_of(slots, owner) is .Some(oi) { slots[oi].conn.username.clone() } else if mob_with_id(host, owner) is .Some(mi) { mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) } else { "" }
+        strike_and_shove(mut slots, si, hard, source, owner, "was killed while trying to hurt ${name}", slots[si].conn.x - from.x, slots[si].conn.z - from.z)
+    } else if mob_with_id(host, whom) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        let (kx, kz): (f64, f64) = knock_from(mut host.chance, from.x - mv.x[mi], from.z - mv.z[mi])
+        hurt_mob(mut slots, mut host, mi, whom, hard, kx, HIT_LIFT, kz, source, owner, owner, slot_of(slots, owner))
+    }
+}
+
+/// What somebody wears or holds is worn by `points`.
+///
+/// @derived net/minecraft/world/item/enchantment/effects/DamageItem.apply
+priv fn wear_worn(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, item: ItemStack, place: str, points: i32) {
+    let places = WORN_PLACES.split(" ")
+    let at: u64 = for i in 0u64..places.len() { if places[i] == place { break i } } else { return }
+    let r: JavaRandom = host.dice
+    let now: ItemStack = worn_stack(item, points, enchant_level(item.data, ENCHANT_UNBREAKING), mut r)
+    host.dice = r
+    if slot_of(slots, id) is .Some(si) {
+        if slots[si].conn.game_mode == 1 || now == item { return }
+        wore(mut slots[si].conn, item, now)
+        match at {
+            0u64 => {
+                let held: u64 = slots[si].conn.held_slot.to_u64()
+                slots[si].conn.hotbar[held] = now
+                sync_hotbar_slot(mut slots[si].conn, held, host.books)
+            },
+            1u64 => {
+                slots[si].conn.offhand = now
+                sync_offhand(mut slots[si].conn, host.books)
+            },
+            _ => slots[si].conn.armor[5u64 - at] = now,
+        }
+    } else if mob_with_id(host, id) is .Some(mi) && now != item {
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, at, if now.is_empty() { anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() } } else { stack_tag(now, host.books) })
+        host.preserved_entity_nbt.insert(id, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+    }
+}

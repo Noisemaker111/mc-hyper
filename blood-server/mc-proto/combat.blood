@@ -411,7 +411,9 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if glancing && dealt <= before { return if name == "ender_dragon" { .Some(false) } else { .None } }
     let after: [f64; 3] = if glancing { let now: Moving = mob_now(host, mi)
         [now.vx, now.vy, now.vz] } else { speed_after(mut host, mi, hit) }
-    let taken: f32 = mob_loses(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source)
+    let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
+    let pierced: (f32, f32) = armor_pierced(slots, mut host, weapon, Landed { victim: target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD })
+    let taken: f32 = mob_loses_to(mut host, mi, if glancing { dealt - before } else { dealt }, hit.source, pierced)
     let .Some(killed) = host.mobs.damage_mob(mi, dealt, taken, after[0u64], after[1u64], after[2u64]) else { return .None }
     if hit.cause_eid != 0 {
         let mv_by = host.mobs.mobs.view_of_mut()
@@ -628,9 +630,23 @@ pub fn strike_from_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         } else {
             mob_swings(mut slots, mi, meid)
             mob_winds_up(mut slots, mut host, mi)
-            let blow: f32 = mob_rolled_blow(mut host, mi)
+            let blow: f32 = mob_rolled_blow(mut host, mi, [see_player(slots[best_si].conn, mut host)])
             if blow > 0.0f32 {
+                let own: i32 = slots[best_si].conn.entity_id
+                let weapon: ItemStack = weapon_behind(slots, mut host, meid, meid)
+                let b = Landed { victim: own, by: meid, direct: meid, source: DAMAGE_TYPE_MOB_ATTACK, dim: DIM_OVERWORLD }
+                slots[best_si].conn.pierced = armor_pierced(slots, mut host, weapon, b)
+                let had: f32 = slots[best_si].conn.health + slots[best_si].conn.absorption
                 mob_strikes(mut slots, best_si, host, mi, scaled_damage(host.rules.difficulty, blow), DAMAGE_TYPE_MOB_ATTACK)
+                slots[best_si].conn.pierced = UNPIERCED
+                if slots[best_si].conn.health + slots[best_si].conn.absorption < had {
+                    let harder: f32 = shoved_by(slots, mut host, weapon, b)
+                    if harder > 0.0f32 {
+                        let yaw: f64 = host.mobs.mobs.view_of().yaw[mi].to_f64() * 0.017453292519943295
+                        shove(mut slots[best_si].conn, 0.5 * harder.to_f64(), 0.0 - std.f64.sin(yaw), std.f64.cos(yaw))
+                    }
+                    blow_follows(mut slots, mut host, b, weapon)
+                }
                 mob_landed(mut slots, mut host, mi)
             }
             let mobs = host.mobs.mobs.view_of_mut()

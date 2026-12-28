@@ -1,0 +1,267 @@
+/// What enchantments do to a number: how hard a blow is, how much of one is kept off, how fast a crossbow winds. All of it is read
+/// from the enchantments' own data files, the game's and any a pack adds, so none is known here by name.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper
+namespace mc_proto
+
+/// The people of a blow, as an enchantment's conditions look at them: whom it falls on, whose it is, and what struck.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.damageContext
+pub struct BlowScene {
+    pub victim: Vec<Seen> = []
+    pub by: Vec<Seen> = []
+    pub direct: Vec<Seen> = []
+    pub source: i32 = -1
+}
+
+/// @derived net/minecraft/world/item/enchantment/Enchantment.damageContext
+pub fn BlowScene.context(s: BlowScene, move rng: JavaRandom) -> LootContext {
+    let struck_itself: bool = s.by.len() == 1u64 && s.direct.len() == 1u64 && s.by[0u64].kind == s.direct[0u64].kind
+    LootContext { rng, this: s.victim.clone(), by: s.by.clone(), by_what: s.direct.clone(), source: s.source, direct: struck_itself }
+}
+
+/// An enchantment's data file.
+///
+/// @derived net/minecraft/core/registries/Registries.ENCHANTMENT
+pub fn enchantment_json(data: LootData, id: i32) -> Option<view Vec<u8>> {
+    let name: str = enchantment_id_to_name(id)
+    let cut: u64 = name.find(":") catch { NotFound => 0u64 }
+    data.files.get_view(if cut == 0u64 { "minecraft:enchantment/$name" } else { "${name[0u64..cut]}:enchantment/${name[cut + 1u64..name.len()]}" })
+}
+
+/// @derived net/minecraft/world/item/enchantment/LevelBasedValue.calculate
+pub fn by_level(c: std.json.Cursor, level: i32) -> f32 fails { std.json.Bad } {
+    if c.kind()? is .Number { return c.as_f64()?.to_f32() }
+    match plain_name(c.str_or("type", "linear")?) {
+        "clamped" => std.num.clamp(by_level(c.field("value")?, level)?, c.field("min")?.as_f64()?.to_f32(), c.field("max")?.as_f64()?.to_f32()),
+        "fraction" => {
+            let under: f32 = by_level(c.field("denominator")?, level)?
+            if under == 0.0f32 { 0.0f32 } else { by_level(c.field("numerator")?, level)? / under }
+        },
+        "levels_squared" => (level * level).to_f32() + c.field("added")?.as_f64()?.to_f32(),
+        "lookup" => {
+            let values = c.field("values")?
+            let at: i32 = 1
+            loop {
+                let .Some(v) = values.next_elem()? else { break by_level(c.field("fallback")?, level)? }
+                if at == level { break v.as_f64()?.to_f32() }
+                at += 1
+            }
+        },
+        _ => c.f64_or("base", 0.0)?.to_f32() + c.f64_or("per_level_above_first", 0.0)?.to_f32() * (level - 1).to_f32(),
+    }
+}
+
+/// @derived net/minecraft/world/item/enchantment/effects/EnchantmentValueEffect.process
+priv fn value_changed(effect: std.json.Cursor, level: i32, value: f32, mut ctx: LootContext) -> f32 fails { std.json.Bad } {
+    match plain_name(effect.field("type")?.as_str()?) {
+        "add" => value + by_level(effect.field("value")?, level)?,
+        "multiply" => value * by_level(effect.field("factor")?, level)?,
+        "set" => by_level(effect.field("value")?, level)?,
+        "remove_binomial" => {
+            let chance: f32 = by_level(effect.field("chance")?, level)?
+            let gone: i32 = 0
+            let n: i32 = 0
+            while n.to_f32() < value {
+                if next_float(mut ctx.rng) < chance { gone += 1 }
+                n += 1
+            }
+            value - gone.to_f32()
+        },
+        "all_of" => {
+            let list = effect.field("effects")?
+            let now: f32 = value
+            loop {
+                let .Some(one) = list.next_elem()? else { break }
+                now = value_changed(one, level, now, mut ctx)?
+            }
+            now
+        },
+        other => {
+            ctx.unbuilt.push("enchantment value $other")
+            value
+        },
+    }
+}
+
+/// What one enchantment at this level makes of `value`, by its effects called `what` whose conditions hold.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantment.modifyDamageFilteredValue
+/// @derived net/minecraft/world/item/enchantment/Enchantment.modifyUnfilteredValue
+priv fn one_changes(data: LootData, spell: std.json.Cursor, what: str, level: i32, value: f32, mut ctx: LootContext) -> f32 fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return value }
+    let .Some(found) = effects.opt_field("minecraft:$what")? else { return value }
+    ctx.spell_level = level
+    if found.kind()? is .Object { return value_changed(found, level, value, mut ctx)? }
+    let list = found
+    let now: f32 = value
+    loop {
+        let .Some(one) = list.next_elem()? else { break }
+        if one.opt_field("requirements")? is .Some(asked) && !requirement_holds(data, asked, mut ctx)? { continue }
+        now = value_changed(one.field("effect")?, level, now, mut ctx)?
+    }
+    now
+}
+
+/// @derived net/minecraft/world/item/enchantment/ConditionalEffect.matches
+pub fn requirement_holds(data: LootData, asked: std.json.Cursor, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    if asked.kind()? is .Array { each_holds(data, asked, mut ctx)? } else { condition_holds(data, asked, mut ctx)? }
+}
+
+/// What all the enchantments on `item` make of `value`.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.runIterationOnItem
+pub fn enchanted(data: LootData, item: ItemStack, what: str, value: f32, mut ctx: LootContext) -> f32 {
+    if item.is_empty() || item.data.enchants[0u64] == 0u32 { return value }
+    let now: f32 = value
+    for e in enchant_list(item.data).view_of() {
+        let .Some(raw) = enchantment_json(data, e.id) else { continue }
+        now = one_changes(data, std.json.Cursor.new(raw.view_of()), what, e.level, now, mut ctx) catch { std.json.Bad { .. } => now }
+    }
+    now
+}
+
+/// The same for an effect no condition of a blow is asked about.
+pub fn enchanted_alone(data: LootData, item: ItemStack, what: str, value: f32, mut r: JavaRandom) -> f32 {
+    if item.is_empty() || item.data.enchants[0u64] == 0u32 { return value }
+    let ctx = LootContext { rng: r, tool: item }
+    let now: f32 = enchanted(data, item, what, value, mut ctx)
+    r = ctx.rng
+    now
+}
+
+/// Whether an enchantment on `item` has the effect `what` at all.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.has
+pub fn enchanted_with(data: LootData, item: ItemStack, what: str) -> bool {
+    if item.is_empty() { return false }
+    for e in enchant_list(item.data).view_of() {
+        let .Some(raw) = enchantment_json(data, e.id) else { continue }
+        let has: bool = try { std.json.Cursor.new(raw.view_of()).field("effects")?.opt_field("minecraft:$what")?.is_some() } catch { std.json.Bad { .. } => false }
+        if has { return true }
+    }
+    false
+}
+
+/// What the strongest enchantment on `item` that has the list `what` keeps there for its level.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.pickHighestLevel
+pub fn enchanted_pick(data: LootData, item: ItemStack, what: str) -> Option<str> {
+    let best: i32 = 0
+    let out: Option<str> = .None
+    for e in enchant_list(item.data).view_of() {
+        if e.level <= best { continue }
+        let .Some(raw) = enchantment_json(data, e.id) else { continue }
+        let found: Option<str> = try { nth_of(std.json.Cursor.new(raw.view_of()), what, e.level)? } catch { std.json.Bad { .. } => .None }
+        if found is .Some(said) { best = e.level; out = .Some(said) }
+    }
+    out
+}
+
+priv fn nth_of(spell: std.json.Cursor, what: str, level: i32) -> Option<str> fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return .None }
+    let .Some(list) = effects.opt_field("minecraft:$what")? else { return .None }
+    let last: Option<str> = .None
+    let at: i32 = 1
+    loop {
+        let .Some(one) = list.next_elem()? else { return last }
+        last = .Some(sounds_in(one)?)
+        if at >= level { return last }
+        at += 1
+    }
+}
+
+/// A sound, or a crossbow's three: as it starts to wind, half way and wound.
+///
+/// @derived net/minecraft/world/item/CrossbowItem$ChargingSounds
+priv fn sounds_in(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { return plain_name(c.as_str()?) }
+    if c.opt_field("sound_id")? is .Some(named) { return plain_name(named.as_str()?) }
+    let said: Vec<str> = []
+    for part in ["start", "mid", "end"] { said.push(if c.opt_field(part)? is .Some(sound) { sounds_in(sound)? } else { "none" }) }
+    std.text.join(said, ",")
+}
+
+/// How much of a blow the enchantments on what somebody wears keep off, in twenty-fifths.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.getDamageProtection
+pub fn enchanted_protection(data: LootData, worn: [ItemStack], source: i32, mut r: JavaRandom) -> f32 {
+    let points: f32 = 0.0f32
+    for i in 0u64..worn.len() {
+        if worn[i].is_empty() || worn[i].data.enchants[0u64] == 0u32 { continue }
+        let ctx = LootContext { rng: r, source }
+        points = enchanted(data, worn[i], "damage_protection", points, mut ctx)
+        r = ctx.rng
+    }
+    points
+}
+
+/// Whether something worn lets no harm of this kind through.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.isImmuneToDamage
+pub fn enchanted_immunity(data: LootData, worn: [ItemStack], source: i32, mut r: JavaRandom) -> bool {
+    for i in 0u64..worn.len() {
+        if worn[i].is_empty() || worn[i].data.enchants[0u64] == 0u32 { continue }
+        for e in enchant_list(worn[i].data).view_of() {
+            let .Some(raw) = enchantment_json(data, e.id) else { continue }
+            let ctx = LootContext { rng: r, source }
+            let proof: bool = immune_by(data, std.json.Cursor.new(raw.view_of()), e.level, mut ctx) catch { std.json.Bad { .. } => false }
+            r = ctx.rng
+            if proof { return true }
+        }
+    }
+    false
+}
+
+priv fn immune_by(data: LootData, spell: std.json.Cursor, level: i32, mut ctx: LootContext) -> bool fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return false }
+    let .Some(list) = effects.opt_field("minecraft:damage_immunity")? else { return false }
+    ctx.spell_level = level
+    loop {
+        let .Some(one) = list.next_elem()? else { return false }
+        let .Some(asked) = one.opt_field("requirements")? else { return true }
+        if requirement_holds(data, asked, mut ctx)? { return true }
+    }
+}
+
+/// The attributes the enchantments on an item change, each with the group of slots it does so in.
+///
+/// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.forEachModifier
+pub fn enchanted_attributes(data: LootData, item: ItemStack) -> Vec<(str, AttributeChange)> {
+    let out: Vec<(str, AttributeChange)> = []
+    for e in enchant_list(item.data).view_of() {
+        let .Some(raw) = enchantment_json(data, e.id) else { continue }
+        attributes_of(std.json.Cursor.new(raw.view_of()), e.level, mut out) catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/item/enchantment/effects/EnchantmentAttributeEffect.getModifier
+priv fn attributes_of(spell: std.json.Cursor, level: i32, mut out: Vec<(str, AttributeChange)>) fails { std.json.Bad } {
+    let .Some(effects) = spell.opt_field("effects")? else { return }
+    let .Some(list) = effects.opt_field("minecraft:attributes")? else { return }
+    let names = ATTRIBUTE_NAMES.split(" ")
+    loop {
+        let .Some(one) = list.next_elem()? else { return }
+        let attribute: str = plain_name(one.field("attribute")?.as_str()?)
+        let number: i32 = for i in 0u64..names.len() { if names[i] == attribute { break i.to_u32().to_i32() } } else { continue }
+        let operation: u8 = match one.field("operation")?.as_str()? { "add_value" => 0u8, "add_multiplied_base" => 1u8, _ => 2u8 }
+        let amount: f64 = by_level(one.field("amount")?, level)?.to_f64()
+        let slots = spell.field("slots")?
+        loop {
+            let .Some(slot) = slots.next_elem()? else { break }
+            let group: str = slot.as_str()?
+            out.push((group.clone(), AttributeChange { attribute: number, id: "${one.field("id")?.as_str()?}/$group", amount, operation }))
+        }
+    }
+}
+
+/// Before 1.21 enchantments were the game's own code, and its jar says nothing of them: then they do what 1.21.1's files say.
+///
+/// @derived net/minecraft/world/item/enchantment/Enchantments.bootstrap
+pub fn LootData.know_enchantments(mut data: LootData) {
+    if data.files.contains("minecraft:enchantment/sharpness") { return }
+    for (key, said) in ENCHANTMENT_FILES_1211 {
+        if !data.files.contains(key) { data.files.insert(key.clone(), std.bytes.of_str(said)) }
+    }
+}

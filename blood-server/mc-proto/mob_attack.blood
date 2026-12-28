@@ -10,21 +10,25 @@ priv const BLOW_ATTRIBUTE: i32 = 2
 /// sharpness of its weapon.
 ///
 /// @derived net/minecraft/world/item/enchantment/EnchantmentHelper.modifyDamage
-pub fn mob_blow(mut host: WorldHost, mi: u64) -> f32 {
+pub fn mob_blow(mut host: WorldHost, mi: u64, victim: Vec<Seen>) -> f32 {
     let damage: f32 = std.num.max(0.0f32, mob_attribute(mut host, mi, BLOW_ATTRIBUTE).to_f32())
     let held = read_stacks(mob_tags(host, mi), "HandItems", mut host.books)
-    let sharp: i32 = if held.is_empty() { 0 } else { enchant_level(held[0u64].data, ENCHANT_SHARPNESS) }
-    if damage > 0.0f32 && sharp > 0 { damage + 0.5f32 * sharp.to_f32() + 0.5f32 } else { damage }
+    if held.is_empty() || damage <= 0.0f32 { return damage }
+    let own: Vec<Seen> = [see_mob(mut host, mi)]
+    let ctx = (BlowScene { victim: victim.clone(), by: own.clone(), direct: move own, source: DAMAGE_TYPE_MOB_ATTACK }).context(host.dice)
+    let hard: f32 = enchanted(host.loot, held[0u64], "damage", damage, mut ctx)
+    host.dice = ctx.rng
+    hard
 }
 
 /// What one blow comes to: golems, hoglins and grown zoglins roll theirs, and a golem has no use for a
 /// weapon's sharpness.
 ///
 /// @derived net/minecraft/world/entity/monster/hoglin/HoglinBase.hurtAndThrowTarget
-pub fn mob_rolled_blow(mut host: WorldHost, mi: u64) -> f32 {
+pub fn mob_rolled_blow(mut host: WorldHost, mi: u64, victim: Vec<Seen>) -> f32 {
     let name: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
     let golem: bool = name == "iron_golem"
-    if !golem && name != "hoglin" && name != "zoglin" { return mob_blow(mut host, mi) }
+    if !golem && name != "hoglin" && name != "zoglin" { return mob_blow(mut host, mi, victim) }
     let damage: f32 = std.num.max(0.0f32, mob_attribute(mut host, mi, BLOW_ATTRIBUTE).to_f32())
     let whole: i32 = damage.to_i32()
     if whole <= 0 || (!golem && host.mobs.mobs.view_of().age[mi] < 0) { return damage }
@@ -97,12 +101,16 @@ pub fn mob_hurts(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, ti: 
     // A creeper's blow is its blast, which is not this.
     if name == "creeper" { return true }
     mob_winds_up(mut slots, mut host, mi)
-    let damage: f32 = mob_rolled_blow(mut host, mi)
+    let damage: f32 = mob_rolled_blow(mut host, mi, [see_mob(mut host, ti)])
     let lift: f64 = if name == "iron_golem" { HIT_LIFT + 0.4 } else { HIT_LIFT }
     let mv = host.mobs.mobs.view_of()
     let (kx, kz): (f64, f64) = knock_from(mut host.chance, mv.x[mi] - mv.x[ti], mv.z[mi] - mv.z[ti])
     let hit = MobHit { target_eid: mv.id[ti], dmg: damage, kb_x: kx, kb_y: lift, kb_z: kz, source: DAMAGE_TYPE_MOB_ATTACK, cause_eid: mv.id[mi], direct_eid: mv.id[mi] }
     let hurt: bool = strike_mob(mut slots, mut host, ti, hit, .None, true) is .Some(_)
-    if hurt { mob_landed(mut slots, mut host, mi) }
+    if hurt {
+        let weapon: ItemStack = weapon_behind(slots, mut host, hit.cause_eid, hit.direct_eid)
+        blow_follows(mut slots, mut host, Landed { victim: hit.target_eid, by: hit.cause_eid, direct: hit.direct_eid, source: hit.source, dim: DIM_OVERWORLD }, weapon)
+        if mob_with_id(host, hit.cause_eid) is .Some(now) { mob_landed(mut slots, mut host, now) }
+    }
     hurt
 }
