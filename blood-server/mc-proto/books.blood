@@ -593,17 +593,21 @@ pub fn handle_edit_book(mut conn: ConnState, payload: [u8], mut books: BookStore
     sync_hotbar_slot(mut conn, at, books)
 }
 
-/// Shows a written book used from the main hand; false for any other item. A book and quill
-/// opens on the client alone.
+/// Shows a written book used from the main hand; false for what is no book. A book and quill
+/// opens on the client alone, and counts as used too.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.openItemGui
+/// @derived net/minecraft/world/item/WritableBookItem.use
 pub fn open_held_book(mut conn: ConnState) -> bool {
     let at: u64 = conn.held_slot.to_u64()
     if at >= conn.hotbar.len() || conn.hotbar[at].is_empty() { return false }
-    if item_name_1211(conn.hotbar[at].item_id) != "written_book" { return false }
-    let out = std.bytes.Bytes.with_capacity(1u64)
-    write_varint(mut out, 0)
-    send_packet(mut conn, S2C_OPEN_BOOK, out.view_of())
+    let name: str = item_name_1211(conn.hotbar[at].item_id)
+    if name != "written_book" && name != "writable_book" { return false }
+    if name == "written_book" {
+        let out = std.bytes.Bytes.with_capacity(1u64)
+        write_varint(mut out, 0)
+        send_packet(mut conn, S2C_OPEN_BOOK, out.view_of())
+    }
     used(mut conn, conn.hotbar[at])
     true
 }
