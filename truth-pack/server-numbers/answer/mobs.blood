@@ -258,6 +258,20 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         if asked_word(words, "mindless") == "1" { let mv_m = host.mobs.mobs.view_of_mut()
             mv_m.no_ai[mi] |= mc_tick.STILL_TOLD }
     }
+    let asked_target: u64 = 0u64
+    if asks == "doHurtTarget" && asked_word(words, "whom") != "player" {
+        let other: i32 = asked_helper(mut host, asked_word(words, "whom"), 0.0, 1.0)
+        asked_target = host.mobs.find_index_by_id(other) ?? 0u64
+        // The one struck is made silent, as the scene's helpers are.
+        let tags = mob_tags(host, asked_target)
+        tags.push("Silent", anvil.NbtTag.Byte { v: 1i8 })
+        be_as_tagged(mut host, asked_target, move tags)
+    }
+    if asks == "doHurtTarget" && asked_word(words, "held") != "" {
+        let tags = mob_tags(host, mi)
+        set_gear(mut tags, 0u64, one_item("diamond_sword"))
+        be_as_tagged(mut host, mi, move tags)
+    }
     let before = asked_state(host, mi)
     // Java sets the flames and the swirls its clients see in the tick itself.
     if ticking && asks != "aiStep" { let _ = before.remove("told.0")
@@ -308,6 +322,16 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
             let az: f64 = std.num.parse_f64(asked_word(words, "z")) catch { _ => 0.0 }
             let _ = mob_travel(mut host, mi, [ax, 0.0, az], 0.25f32)
             ""
+        },
+        "doHurtTarget" => {
+            let whom: str = asked_word(words, "whom")
+            if name == "creeper" { "true" } else if name == "armor_stand" || name == "player" { "false" } else if !mob_can_strike(kind) { "cannot" } else {
+                // The player in the scene has only just come and cannot be hurt.
+                if whom == "player" {
+                    mob_winds_up(mut slots, mut host, mi)
+                    "false"
+                } else { yes_no(mob_hurts(mut slots, mut host, mi, asked_target)) }
+            }
         },
         "hurt" => yes_no(strike_mob(mut slots, mut host, mi, hit, hunted, true) is .Some(_)),
         "actuallyHurt" => {
@@ -368,8 +392,8 @@ fn Asking.answer_mob_of(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
         },
         _ => "?",
     }
-    if answer == "?" {
-        out.push_str("?")
+    if answer == "?" || answer == "cannot" {
+        out.push_str(answer)
         asked_clear(mut host, mut slots)
         return true
     }
