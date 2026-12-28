@@ -19,6 +19,8 @@ A recipe no block of the game takes (every mod's own type, stonecutting, smithin
 
 A machine (a block that ticks) is filled with power, water, lava and common items through the ports every mod shares (`/mhask feed`), run exactly 60 ticks (`/tick step`), and read back (`/mhask holds`, `data get block`).
 
+A command that takes arguments is typed with the first thing the command itself suggests for each, else the first example of its kind (`/mhask try`).
+
 | Kind | What is asked so far |
 |---|---|
 | block | Placed by command: that it stands there, its block entity's data, what its loot gives |
