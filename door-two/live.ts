@@ -297,6 +297,24 @@ async function scuba(me: Me) {
   check("  and nothing through a scuba mask and tank", await magic(), 20);
   for (const c of ["gamerule naturalRegeneration true", `clear ${NAME}`]) await me.command(c);
 }
+/** A struck mob is there for the weapon's own `hurtEnemy`. */
+async function struckMob(me: Me) {
+  const golem = async (path: string) => parseFloat(await me.data(`${GOLEM} ${path}`));
+  if (def.loader === "fabric") {
+    // OmniToolItem.hurtEnemy hurts the target for 8 more, which the blow before it leaves as 8 in all.
+    await hold(me, "techreborn:omni_tool[team_reborn_energy:energy=1000000L]");
+    check("a charged Omni Tool takes from a golem", await blow(me), 8);
+  } else {
+    // EntropyManipulatorItem.hurtEnemy spends 1600 AE and sets the target alight for 8 seconds.
+    await hold(me, "ae2:entropy_manipulator[ae2:stored_energy=100000.0d]");
+    await blow(me);
+    const then = await golem("Health");
+    await Bun.sleep(2500);
+    check("a golem an Entropy Manipulator has struck burns", (await golem("Health")) < then, true);
+  }
+  await me.command("kill @e[type=minecraft:iron_golem]");
+  await me.command(`clear ${NAME}`);
+}
 /** After a restart: what the mods gave is still there and still works. */
 async function again(me: Me) {
   check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
@@ -330,6 +348,7 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("on, its blow is stronger by", near((await blow(me)) - off), 20);
     check("  and costs", await component(me, energy), 1000000 - 300);
     check("the client is told its speed", amounts.get("techreborn:nano_saber_attack_speed"), 3);
+    await struckMob(me);
     await suit(me);
     await body(me);
     await epitaph(me);
@@ -352,6 +371,7 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     await hold(me, "mekanism:atomic_disassembler");
     check("an empty one's blow", await blow(me), 5);
     check("  and it digs nothing", (await dig(me, "minecraft:stone", 1000)).gone, false);
+    await struckMob(me);
     await body(me);
     await epitaph(me);
     await scuba(me);
