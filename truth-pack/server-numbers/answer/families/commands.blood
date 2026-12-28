@@ -86,6 +86,17 @@ priv fn asked_messages(sent: [u8], mut seen: Map<str, str>) -> str {
 
 priv fn asked_line(text: str) -> str { text.replace("%20", " ").replace("%3B", ";").replace("%25", "%") }
 
+priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
+    let world: Map<str, str> = Map.new()
+    world.insert("world.age", "${host.world_age}")
+    world.insert("world.time", "${host.full_day_time()}")
+    let difficulties = ["peaceful", "easy", "normal", "hard"]
+    world.insert("world.difficulty", difficulties[host.rules.difficulty.to_u64()].clone())
+    let rt = host.random_ticks
+    world.insert("world.weather", "clear:${rt.clear_weather_ticks},rain:${rt.rain_ticks},${yes_no(host.weather_rain)},thunder:${rt.thunder_ticks},${yes_no(host.weather_thunder)}")
+    world
+}
+
 fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let words: Vec<str> = []
     while a.more() { words.push(a.word()) }
@@ -108,6 +119,15 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     host.world_read_only = true
     // The game test world disables weather and monster spawns, and Scene.open stops random ticks.
     host.rules = GameRules.new()
+    host.rules.difficulty = DIFFICULTY_NORMAL
+    host.set_day_time(6000i64)
+    host.world_age = 1000i64
+    host.tick_rate = TickRate.new()
+    host.weather_rain = false
+    host.weather_thunder = false
+    host.random_ticks.clear_weather_ticks = 0
+    host.random_ticks.rain_ticks = 0
+    host.random_ticks.thunder_ticks = 0
     for (key, value) in [("doMobSpawning", "false"), ("doWeatherCycle", "false"), ("randomTickSpeed", "0")] {
         for i in 0u64..host.rules.names.len() { if host.rules.names[i] == key { host.rules.values[i] = value.clone() } }
     }
@@ -117,8 +137,13 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
         let (said, _) = execute_admin_command(.Some(1u64), asked_line(setup), cfg, mut slots, mut host)
         if is_refused(said) { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
     }
+    // AskMobs.dice resets the player and level again after setup.
+    slots[1].conn.personal = JavaRandom.from_long(seed)
+    host.dice = JavaRandom.from_long(seed)
+    host.chance = JavaRandom.from_long(seed)
     slots[1].conn.tx.clear()
     let old = host.rules.values.clone()
+    let world = asked_command_world(host)
     let before = asked_wearing(slots[1].conn, mut host.books)
     let (reply, _) = execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
     // A plain refusal from cannot() means that the server lacks the operation. Keep a
@@ -127,6 +152,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     tell_answer(mut slots[1].conn, reply)
     let seen: Map<str, str> = Map.new<str, str>()
     if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }
+    asked_difference(world, asked_command_world(host), mut seen)
     let heard = asked_messages(slots[1].conn.tx.view_of(), mut seen)
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     for i in 0u64..old.len() {
