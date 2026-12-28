@@ -20,9 +20,20 @@ bun blood-server/upgrade/compare.ts diff <world> <world>
 
 Run `stock` on the old world and on the converted one, then `diff` the two.
 
-Compared on 1.8.9 (268 of 271 things) and 1.12.2 (194 of 196): what differs is random in stock too (a player's
-enchantment seed, a skin's fetched signature, the profession given a villager that had none) or a tick's timing.
-Those runs converted with HotSpot running the same class; its output on the Blood JVM was identical on a 1,155 chunk
+Things that are the same, of all block entities, entities, players and saved files:
+
+| Release | Same | Release | Same | Release | Same |
+| --- | --- | --- | --- | --- | --- |
+| 1.8.9 | 268 of 271 | 1.13.2 | 229 of 232 | 1.18.2 | 302 of 304 |
+| 1.9.4 | 2291 of 2293 | 1.14.4 | 260 of 263 | 1.19.4 | 318 of 320 |
+| 1.10.2 | 2301 of 2303 | 1.15.2 | 265 of 268 | 1.20.4 | 359 of 363 |
+| 1.11.2 | 2170 of 2172 | 1.16.5 | 267 of 270 | 1.20.6 | 359 of 362 |
+| 1.12.2 | 194 of 196 | 1.17.1 | 300 of 302 | | |
+
+What differs is random in stock too (a player's enchantment seed, a skin's fetched signature or whole profile, the
+profession given a villager that had none), a tick's timing, where the joining player stood, or a file stock read and
+did not write again (`chunks.dat`, 1.20.1's `random_sequences.dat`).
+These runs converted with HotSpot running the same class; its output on the Blood JVM was identical on a 1,155 chunk
 world.
 
 Known gaps:
