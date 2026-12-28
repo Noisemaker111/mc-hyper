@@ -249,6 +249,17 @@ async function warp(me: Me) {
   me.walk(8.5, 100, 8.5);
   await me.command(`clear ${NAME}`);
 }
+/** Tech Reborn's Quantum chestplate flies only on energy: `QuantumSuitItem.tickArmor`, which RebornCore calls from
+ *  its own mixin in `Player.tick`, allows flight above `quantumSuitFlyingCost` and takes it away without. */
+async function suit(me: Me) {
+  const mayFly = () => number(me, "abilities.mayfly");
+  for (const [energy, may] of [[100_000_000, 1], [0, 0], [100_000_000, 1], [0, 0]]) {
+    await me.command(`item replace entity ${NAME} armor.chest with techreborn:quantum_chestplate[team_reborn_energy:energy=${energy}L]`);
+    await Bun.sleep(600);
+    check(`a Quantum chestplate with ${energy ? "energy" : "none"} lets them fly`, await mayFly(), may);
+  }
+  await me.command(`clear ${NAME}`);
+}
 /** After a restart: what the mods gave is still there and still works. */
 async function again(me: Me) {
   check("Nourishment is there after a restart", await me.data(`${NAME} active_effects[{id:"farmersdelight:nourishment"}].id`), `"farmersdelight:nourishment"`);
@@ -282,6 +293,7 @@ const PACKS: Record<string, (me: Me) => Promise<void>> = {
     check("on, its blow is stronger by", near((await blow(me)) - off), 20);
     check("  and costs", await component(me, energy), 1000000 - 300);
     check("the client is told its speed", amounts.get("techreborn:nano_saber_attack_speed"), 3);
+    await suit(me);
     await body(me);
     await warp(me);
     // RebornCoreCommands.flySpeed: a twentieth for each.

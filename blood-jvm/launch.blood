@@ -358,6 +358,28 @@ pub fn Vm.class_giving(vm: Vm, obj: u32, method: str, descriptor: str) -> str {
     vm.classes.view_of()[giver.to_u64()].name.clone()
 }
 
+/// The handlers mixins injected into a method of `class_name` that ask for nothing but the call they were put into, in
+/// the order the method comes to them. They can be called without running the method around them.
+/// @derived org/spongepowered/asm/mixin/injection/callback/CallbackInjector
+pub fn Vm.mixin_hooks(vm: Vm, class_name: str, method: str, descriptor: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(cid) = vm.state.class_map.lookup(game_name(vm, class_name)) else { return out }
+    let .Some(at) = vm.classes.view_of()[cid.to_u64()].method_map.lookup("${game_name(vm, method)}${game_descriptor(vm, descriptor)}") else { return out }
+    let code = vm.classes.view_of()[cid.to_u64()].methods.view_of()[at].bytecode.view_of()
+    let pc: u64 = 0u64
+    while pc < code.len() {
+        let n = jit_insn_len(code, pc)
+        if n == 0u64 || pc + n > code.len() { break }
+        // invokevirtual and invokespecial: an injected handler is a method of the class it was put into.
+        if code[pc] == 0xb6u8 || code[pc] == 0xb7u8 {
+            let index = read_be_u16(code, pc + 1u64)
+            if vm.classes.view_of()[cid.to_u64()].cp_resolved.view_of()[index] is .MemberRef { name, descriptor: takes, .. } && name.starts_with("handler$") && takes == "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V" && !out.contains(name) { out.push(name.clone()) }
+        }
+        pc += n
+    }
+    out
+}
+
 /// The object a field of `obj` holds, 0 when there is none.
 /// @derived JVMS §6.5 getfield
 pub fn Vm.object_field(vm: Vm, obj: u32, field: str) -> u32 { ref_field(vm, obj, game_name(vm, field)) }

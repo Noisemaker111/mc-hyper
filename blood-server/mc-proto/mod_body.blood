@@ -1,8 +1,8 @@
 /// A player's body in the layer. The Blood server lives it: it runs the health, food, breath, experience and effects of every
 /// player and tells the clients. The mods' code sees and changes a double (`ServerPlayer`) that has no ticks of its own. So
 /// before that code runs the double is made as the player is, and after it whatever moved is the player's.
-/// Not built: a mod that hooks the game's own `Player.tick` is never called, and what a mod's effect does to the attributes
-/// stays with the double.
+/// Of the game's own `Player.tick` only what mods mixed into it runs (`pack_tick_hooks`). Not built: what a mod's effect
+/// does to the attributes stays with the double.
 namespace mc_proto
 
 /// A player's body, as the double and the player both have it.
@@ -211,6 +211,38 @@ priv fn pack_put_effects(player: u32, gone: [i32], given: [ActiveEffect], mut ho
         let flags: [jvm.JvmVal] = [.Ref { id: holder }, .Int { v: e.ticks }, .Int { v: e.amplifier }, .Int { v: if e.ambient { 1i32 } else { 0i32 } }, .Int { v: if e.visible { 1i32 } else { 0i32 } }, .Int { v: if e.icon { 1i32 } else { 0i32 } }]
         let made = host.pack.temporary("net/minecraft/class_1293", "(Lnet/minecraft/class_6880;IIZZZ)V", flags)?
         let _on = pack_call(mut host, player, "method_26082", "(Lnet/minecraft/class_1293;Lnet/minecraft/class_1297;)V", [.Ref { id: made }, .Ref { id: 0u32 }])?
+    }
+}
+
+/// The methods that are a player's own tick, class and method, outermost first. The Blood server does what the game does
+/// in them; what mods added to them runs on the double.
+///
+/// @derived net/minecraft/server/level/ServerPlayer.tick, doTick, net/minecraft/world/entity/player/Player.tick, aiStep
+priv const PLAYER_TICKS: str = "class_3222.method_5773 class_3222.method_14226 class_1657.method_5773 class_1309.method_5773 class_1297.method_5773 class_1309.method_5670 class_1297.method_5670 class_1657.method_6007 class_1309.method_6007"
+
+priv const CALLBACK_INFO: str = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo"
+
+/// Runs what mods have mixed into the player's tick (a suit that asks for energy to fly, say). A handler that asks for
+/// more than its `CallbackInfo`, or that changes a step of the game's own, is left out.
+///
+/// @derived org/spongepowered/asm/mixin/injection/Inject
+fn pack_tick_hooks(player: u32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let hooks: Vec<str> = if host.pack.side.hooks is .Some(found) { found.clone() } else {
+        let found: Vec<str> = []
+        for tick in PLAYER_TICKS.split(" ") {
+            let parts = tick.split(".")
+            for h in host.pack.vm.view_of()[0u64].mixin_hooks("net/minecraft/${parts[0u64]}", parts[1u64].clone(), "()V") { found.push(h) }
+        }
+        host.pack.side.hooks = .Some(found.clone())
+        found
+    }
+    for hook in hooks.view_of() {
+        let name = host.pack.hold(host.pack.vm[0u64].state.heap.alloc_string(hook.clone()))
+        let info = host.pack.temporary(CALLBACK_INFO.clone(), "(Ljava/lang/String;Z)V", [.Ref { id: name }, .Int { v: 0i32 }])?
+        // One mod's failure is not the others'.
+        if (try pack_call(mut host, player, hook.clone(), "(L$CALLBACK_INFO;)V", [.Ref { id: info }])) is .Err(.Stopped { why }) {
+            if host.pack.side.time.said.insert(why.clone()) { std.sys.Stdio.eprintln("mchyper-blood: a mod's hook on the player's tick failed: $why") }
+        }
     }
 }
 
