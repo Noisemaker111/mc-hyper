@@ -23,8 +23,6 @@ import net.minecraft.world.level.storage.*;
 public class TickFamily {
   static final int PLAYERS = 20, BEASTS = 60, TICKS = 60, LAPS = 14, TILE = LightingFamily.SIDE, SIDE = TILE * 3; // the saved region side by side with itself: a server ticks far more chunks than fit in a cache
 
-  /** With the game's own holders of chunks instead of ones that only note they were asked: IdleFamily. */
-  static boolean holders;
   /** Everything that happened, in order. */
   static long seen;
   static final long[] found = new long[6];
@@ -72,27 +70,7 @@ public class TickFamily {
       BlockState was = c.getSection(c.getSectionIndex(p.getY())).setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, s);
       c.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE).update(p.getX() & 15, p.getY(), p.getZ() & 15, s);
       undo.add(new Object[] { p, was });
-      if (holders) HOLD[(p.getZ() >> 4) * SIDE + (p.getX() >> 4)].blockChanged(p);
     }
-  }
-
-  static final ChunkHolder[] HOLD = new ChunkHolder[SIDE * SIDE];
-
-  /** A real holder; who its players are is asked only when there is something to tell them, and that is noted. */
-  static ChunkHolder real(LevelChunk c, net.minecraft.world.level.lighting.LevelLightEngine light) throws Exception {
-    ChunkHolder h = TrackingFamily.blank(ChunkHolder.class);
-    TrackingFamily.set(h, GenerationChunkHolder.class, "pos", c.getPos());
-    TrackingFamily.set(h, GenerationChunkHolder.class, "highestAllowedStatus", net.minecraft.world.level.chunk.status.ChunkStatus.FULL);
-    var futures = new java.util.concurrent.atomic.AtomicReferenceArray<Object>(16);
-    for (int i = 0; i < 12; i++) futures.set(i, CompletableFuture.completedFuture(ChunkResult.of(c)));
-    TrackingFamily.set(h, GenerationChunkHolder.class, "futures", futures);
-    TrackingFamily.set(h, ChunkHolder.class, "levelHeightAccessor", LightingFamily.HEIGHTS);
-    TrackingFamily.set(h, ChunkHolder.class, "changedBlocksPerSection", new it.unimi.dsi.fastutil.shorts.ShortSet[LightingFamily.HEIGHTS.getSectionsCount()]);
-    TrackingFamily.set(h, ChunkHolder.class, "skyChangedLightSectionFilter", new BitSet());
-    TrackingFamily.set(h, ChunkHolder.class, "blockChangedLightSectionFilter", new BitSet());
-    TrackingFamily.set(h, ChunkHolder.class, "lightEngine", light);
-    TrackingFamily.set(h, ChunkHolder.class, "playerProvider", (ChunkHolder.PlayerProvider) (p, edge) -> { found[3]++; saw(p.toLong() * 2 + (edge ? 1 : 0)); return List.of(); });
-    return h;
   }
 
   static class Holder1 extends ChunkHolder {
@@ -136,7 +114,6 @@ public class TickFamily {
     l.undo = new ArrayList<>();
     l.rate = new TickRateManager();
     l.rules = new GameRules();
-    if (holders) { l.rules.getRule(GameRules.RULE_RANDOMTICKING).set(0, null); l.rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(false, null); }
     TrackingFamily.set(l, Level.class, "random", RandomSource.create(1));
     l.data = (WritableLevelData) Proxy.newProxyInstance(TickFamily.class.getClassLoader(), new Class<?>[] { WritableLevelData.class }, (p, m, x) -> m.getName().equals("getGameTime") ? (Object) l.time : null);
     TrackingFamily.set(l, ServerLevel.class, "customSpawners", List.of((CustomSpawner) (w, enemies, friendlies) -> { saw(enemies ? 3 : 5); return 0; }));
@@ -185,7 +162,6 @@ public class TickFamily {
     Holder<Biome> only = Holder.direct(biome);
     biomes.add(only);
     l.wide = new LevelChunk[SIDE * SIDE];
-    var light = new net.minecraft.world.level.lighting.LevelLightEngine(l.world, true, true);
     Long2ObjectLinkedOpenHashMap<ChunkHolder> all = new Long2ObjectLinkedOpenHashMap<>();
     for (int z = 0; z < SIDE; z++) for (int x = 0; x < SIDE; x++) {
       LevelChunkSection[] from = l.chunks[z % TILE * TILE + x % TILE].getSections(), own = new LevelChunkSection[from.length];
@@ -199,7 +175,7 @@ public class TickFamily {
       TrackingFamily.set(c, ChunkAccess.class, "heightmaps", new EnumMap<>(Heightmap.Types.class));
       for (LevelChunkSection s : c.getSections()) TrackingFamily.set(s, LevelChunkSection.class, "biomes", new PalettedContainer<>(biomes, only, PalettedContainer.Strategy.SECTION_BIOMES));
       Heightmap.primeHeightmaps(c, EnumSet.of(Heightmap.Types.WORLD_SURFACE));
-      ChunkHolder h = HOLD[z * SIDE + x] = holders ? real(c, light) : TrackingFamily.blank(Holder1.class);
+      Holder1 h = TrackingFamily.blank(Holder1.class);
       TrackingFamily.set(h, ChunkHolder.class, "tickingChunkFuture", CompletableFuture.completedFuture(ChunkResult.of(c)));
       TrackingFamily.set(h, ChunkHolder.class, "fullChunkFuture", CompletableFuture.completedFuture(ChunkResult.of(c)));
       all.put(p.toLong(), h);
@@ -231,7 +207,6 @@ public class TickFamily {
     Set<String> digests = new HashSet<>();
     for (int lap = 0; lap < LAPS; lap++) {
       if (lap <= LAPS / 2) m = new Meter();
-      if (holders) for (int i = 0; i < HOLD.length; i++) HOLD[i].broadcastChanges(l.wide[i]);
       Random r = new Random(5);
       seen = 1;
       Arrays.fill(found, 0);
@@ -265,7 +240,6 @@ public class TickFamily {
           int x = r.nextInt(SIDE * 16), z = r.nextInt(SIDE * 16);
           l.put(new BlockPos(x, i % 4 == 0 ? r.nextInt(120) - 60 : l.getChunk(x >> 4, z >> 4).getHeight(Heightmap.Types.WORLD_SURFACE, x, z) + r.nextInt(2), z), placed[r.nextInt(placed.length)]);
         }
-        if (holders) for (int i = 0; i < 6; i++) HOLD[r.nextInt(SIDE * SIDE)].sectionLightChanged(i % 2 == 0 ? LightLayer.SKY : LightLayer.BLOCK, r.nextInt(20) - 3);
         m.start0(t == 0);
         run.invokeExact((ServerChunkCache) source);
         m.pause();
@@ -282,8 +256,8 @@ public class TickFamily {
     }
     System.setOut(out);
     System.err.println("found: spawn attempts, weather, blocks set by ticks, chunks sent, chunks that ticked, that never did " + Arrays.toString(found));
-    for (int i = holders ? 3 : 0; i < 5; i++) if (found[i] == 0) throw new Error("something never happened: " + Arrays.toString(found));
-    m.print(holders ? "chunk-tick.idle-chunks" : "chunk-tick.walk", TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
+    for (int i = 0; i < 5; i++) if (found[i] == 0) throw new Error("something never happened: " + Arrays.toString(found));
+    m.print("chunk-tick.walk", TICKS, digests.size() == 1 ? digests.iterator().next() : "CHANGED-BETWEEN-LAPS");
     System.exit(0);
   }
 

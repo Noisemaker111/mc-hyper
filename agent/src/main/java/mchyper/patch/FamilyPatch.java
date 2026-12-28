@@ -30,7 +30,6 @@ public abstract class FamilyPatch {
         new TicketPatch(), // before TickPatch, which adds to a method this compares
         new TickPatch(), // after CollidePatch, which finds where a container stores its blocks
         new TicketPatch.Told(), // after TickPatch, for the other half of the same
-        new IdlePatch(),
         new SpawnPatch(), // after TickPatch, which compares other methods of the spawner
         new PackPatch(), // after CollidePatch and TickPatch, which compare other methods of the same class
         new LongsPatch(),
