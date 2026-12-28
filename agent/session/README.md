@@ -63,7 +63,7 @@ So wall-clock behaviour is not what this measures: a real server spreads the sam
 
 ## On GitHub's runners, 2026-12-27
 
-`gh workflow run dropin.yml --ref BRANCH` plays all five on three runners, about six minutes; the pack is fetched each time. All five match the recording there but for `level.dat`; in `journey`, `base` and `rough` its one differing field was worked out: `LastPlayed`, 190 to 546 ms on the harness's counted clock. In `journey` plain Java differs exactly as the drop-in does. That still fails the gate, so **a score from a runner reads 0 until the recording or the harness is changed by its recorder**; its speed is good to use. The workflow sets the recorder's time zone, which the game saves.
+`gh workflow run dropin.yml --ref BRANCH` plays all five on three runners, about six minutes; the pack is fetched each time. `level.dat` keeps when the world was last played, on the harness's counted clock, which went 190 to 546 ms further on the recording machine than on a runner; that one field is left out of the outcome, and all eight sessions were recorded again with it left out (every packet, input and other saved record came out as before). The workflow sets the recorder's time zone, which the game saves.
 
 `journey`, plain Java over drop-in, both at the same time, each row the runs of one version on separate 4-core runners:
 
