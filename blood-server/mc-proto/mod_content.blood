@@ -14,6 +14,8 @@ pub struct PackItem {
     pub most: i32
     /// Where and how it is worn (`WornFacts.packed`), 0 when it is not.
     pub worn: u64 = 0u64
+    /// How long it lasts and what it costs (`ToolFacts.packed`), 0 when it does not wear out or strike.
+    pub tool: u64 = 0u64
 }
 
 pub struct PackContent {
@@ -54,6 +56,7 @@ pub fn PackContent.stack(pack: PackContent, id: i32, count: i32, data: ItemData)
     if pack.at(id) is .Some(i) {
         if pack.items[i].most != MAX_STACK_COUNT { held.most = pack.items[i].most }
         held.worn = pack.items[i].worn
+        held.tool = pack.items[i].tool
     }
     ItemStack { item_id: id, count, data: held }
 }
@@ -119,7 +122,7 @@ priv struct AddedStates {
 }
 
 /// @derived java/util/Collection.toArray
-priv fn ModPack.listed(mut pack: ModPack, list: u32) -> Vec<u32> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+pub fn ModPack.listed(mut pack: ModPack, list: u32) -> Vec<u32> needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let array = pack.hold(pack.object(list, "toArray", "()[Ljava/lang/Object;", [])?)
     pack.vm.view_of()[0u64].objects_of(array)
 }
@@ -143,6 +146,53 @@ priv fn ModPack.read_worn(mut pack: ModPack, item: u32, sounds: u32) -> u64 need
         lasts: pack.number(stack, "method_7936", "()I", [])?,
         sound: pack.number(sounds, "method_10206", "(Ljava/lang/Object;)I", [.Ref { id: sound }])?,
     }.packed()
+}
+
+/// Whether `obj` is of the game's class `class_name`, or of one below it.
+///
+/// @derived JVMS §6.5 instanceof
+pub fn ModPack.is_a(mut pack: ModPack, obj: u32, class_name: str) -> bool needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let said = try jvm.instance_of(mut pack.vm[0u64], obj, jvm.game_name(pack.vm.view_of()[0u64], class_name))
+    if said is .Ok(yes) { yes } else { false }
+}
+
+/// What a blow costs a weapon whose `postHurtEnemy` is given by `giver`, a class of the game: the digger's two, the sword's,
+/// the trident's and the mace's one. The game's `Item` gives none. A class of a mod's own is not read (it may spend its mod's
+/// energy instead), and costs nothing.
+///
+/// @derived net/minecraft/world/item/DiggerItem.postHurtEnemy, net/minecraft/world/item/SwordItem.postHurtEnemy, net/minecraft/world/item/TridentItem.postHurtEnemy, net/minecraft/world/item/MaceItem.postHurtEnemy
+priv fn ModPack.strike_cost(pack: ModPack, giver: str) -> i32 {
+    let vm = pack.vm.view_of()[0u64]
+    if giver == jvm.game_name(vm, "net/minecraft/class_1766") { 2 } else if giver == jvm.game_name(vm, "net/minecraft/class_1829") || giver == jvm.game_name(vm, "net/minecraft/class_1835") || giver == jvm.game_name(vm, "net/minecraft/class_9362") { 1 } else { 0 }
+}
+
+/// How a mod's item wears and strikes, by the game's own questions: how long it lasts; what a block costs it by the tool
+/// component's damage per block, unless a mod's class gives its own `mineBlock`; and what a blow costs it by the class that gives
+/// its `postHurtEnemy`. 0 when it does none of these. What it adds to who holds it is asked in play (`mod_gear.blood`).
+///
+/// @derived net/minecraft/world/item/ItemStack.getMaxDamage, net/minecraft/world/item/Item.mineBlock, net/minecraft/world/item/component/Tool.damagePerBlock
+priv fn ModPack.read_tool(mut pack: ModPack, item: u32) -> u64 needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+    let stack = pack.hold(pack.object(item, "method_7854", "()Lnet/minecraft/class_1799;", [])?)
+    let lasts: i32 = pack.number(stack, "method_7936", "()I", [])?
+    let tool = pack.object(stack, "method_57824", "(Lnet/minecraft/class_9331;)Ljava/lang/Object;", [.Ref { id: pack.vm.view_of()[0u64].static_object("net/minecraft/class_9334", "field_50077") }])?
+    let base: str = jvm.game_name(pack.vm.view_of()[0u64], "net/minecraft/class_1792")
+    let digger: str = pack.vm.view_of()[0u64].class_giving(item, "method_7879", "(Lnet/minecraft/class_1799;Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1309;)Z")
+    let hitter: str = pack.vm.view_of()[0u64].class_giving(item, "method_59978", "(Lnet/minecraft/class_1799;Lnet/minecraft/class_1309;Lnet/minecraft/class_1309;)V")
+    let hurter: str = pack.vm.view_of()[0u64].class_giving(item, "method_7873", "(Lnet/minecraft/class_1799;Lnet/minecraft/class_1309;Lnet/minecraft/class_1309;)Z")
+    // A class of a mod's own for any of the three runs in the layer: it may spend energy rather than durability.
+    let runs: bool = !digger.is_empty() && !digger.starts_with("net/minecraft/") && digger != base
+    let hits: bool = (!hitter.is_empty() && !hitter.starts_with("net/minecraft/")) || (!hurter.is_empty() && !hurter.starts_with("net/minecraft/"))
+    if lasts == 0i32 && tool == 0u32 && !runs && !hits { return 0u64 }
+    let mine: i32 = if tool != 0u32 { pack.number(tool, "comp_2500", "()I", [])? } else { 0i32 }
+    let facts = ToolFacts {
+        lasts,
+        mine,
+        strike: if lasts > 0i32 { pack.strike_cost(hitter) } else { 0i32 },
+        runs,
+        shields: pack.is_a(item, "net/minecraft/class_1743"),
+        hits,
+    }
+    facts.packed()
 }
 
 /// Every block and item after the game's own.
@@ -240,7 +290,10 @@ pub fn ModPack.read_content(mut pack: ModPack) needs { std.sys.Fs, jvm.AotBridge
         let called = pack.text(item, "method_7876")?
         let most = pack.number(item, "method_7882", "()I", [])?
         let worn = pack.read_worn(item, sounds)?
-        out.items.push(PackItem { name, key: called, shown, most, worn })
+        let before: u64 = pack.held_now.len()
+        let tool = pack.read_tool(item)?
+        pack.let_go_after(before)
+        out.items.push(PackItem { name, key: called, shown, most, worn, tool })
     }
     pack.let_go()
     pack.content = move out
