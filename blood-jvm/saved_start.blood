@@ -485,7 +485,7 @@ priv fn read_start(bytes: [u8], mut r: bind.Reader) -> (StartFacts, Vec<LoadedCl
 /// What the engine itself keeps per process: clocks, settings and compiled code. A method that had been compiled is
 /// hot, so it is compiled again at its first call.
 /// @derived none
-priv fn renew_process(mut vm: Vm, was: VmState) needs { AotBridgeC } {
+priv fn renew_process(mut vm: Vm, was: VmState) {
     let fresh = Vm.new()
     vm.state.pack_root = was.pack_root.clone()
     vm.state.started_ns = was.started_ns
@@ -509,9 +509,6 @@ priv fn renew_process(mut vm: Vm, was: VmState) needs { AotBridgeC } {
     if vm.state.eval_stack.len() < fresh.state.eval_stack.len() { vm.state.eval_stack = std.mem.replace(mut fresh.state.eval_stack, []) }
     for c in 0u64..vm.classes.len() {
         for m in 0u64..vm.classes.view_of()[c].methods.len() {
-            let w = AotBridgeC.jit_knob(2i32)
-            if vm.classes.view_of()[c].methods.view_of()[m].calls >= vm.state.jit_after && w != 0u32 { vm.classes[c].methods[m].calls = vm.state.jit_after - w }
-            vm.classes[c].methods[m].true_entries = 0u32
             if vm.classes.view_of()[c].methods.view_of()[m].jit != JIT_NOT_NATIVE { vm.classes[c].methods[m].jit = 0u32 }
         }
     }
