@@ -242,6 +242,56 @@ priv fn absorption_limit(conn: ConnState) -> f32 {
     std.num.clamp(attribute_value(player_changes(conn), ATTR_MAX_ABSORPTION, 0.0), 0.0, 2048.0).to_f32()
 }
 
+/// @derived net/minecraft/world/effect/MobEffectInstance.isShorterDurationThan
+priv fn outlasts(a: ActiveEffect, b: ActiveEffect) -> bool {
+    b.ticks >= 0 && (a.ticks < 0 || a.ticks > b.ticks)
+}
+
+/// Keep only the levels that will have time left when the stronger ones expire.
+/// @derived net/minecraft/world/effect/MobEffectInstance.update
+priv fn under_effect(mut conn: ConnState, e: ActiveEffect) {
+    let keep: Vec<ActiveEffect> = []
+    let added = false
+    for h in conn.hidden_effects.view_of() {
+        if h.id != e.id { keep.push(h); continue }
+        if h.amplifier >= e.amplifier && !outlasts(e, h) { return }
+        if h.amplifier <= e.amplifier {
+            if !added { keep.push(e); added = true }
+            if !outlasts(h, e) { continue }
+        }
+        keep.push(h)
+    }
+    if !added { keep.push(e) }
+    conn.hidden_effects = move keep
+}
+
+/// @derived net/minecraft/world/effect/MobEffectInstance.tickDownDuration
+priv fn tick_hidden(mut conn: ConnState) {
+    let i = conn.hidden_effects.len()
+    while i > 0u64 {
+        i -= 1u64
+        if conn.hidden_effects[i].ticks < 0 { continue }
+        conn.hidden_effects[i].ticks -= 1
+        if conn.hidden_effects[i].ticks <= 0 { let _ = try conn.hidden_effects.remove(i) }
+    }
+}
+
+/// @derived net/minecraft/world/effect/MobEffectInstance.tick
+priv fn uncover(mut conn: ConnState, at: u64, id: i32) {
+    for i in 0u64..conn.hidden_effects.len() {
+        let next = conn.hidden_effects[i]
+        if next.id != id { continue }
+        let _ = try conn.hidden_effects.remove(i)
+        conn.effects[at] = next
+        if id == EFFECT_ABSORPTION { conn.absorption = std.num.min(conn.absorption, absorption_limit(conn)) }
+        let pkt = effect_packet(conn.entity_id, next, false)
+        send_packet(mut conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
+        did(mut conn, Feat { trigger: "effects_changed" })
+        return
+    }
+    remove_effect(mut conn, id)
+}
+
 /// The effect as carried, an instant one too: `/effect give` shows it, and it does its work on the
 /// next tick.
 ///
@@ -251,7 +301,12 @@ pub fn carry_effect(mut slots: Vec<SessionSlot>, target: u64, e: ActiveEffect) {
     for i in 0u64..slots[target].conn.effects.len() {
         let have: ActiveEffect = slots[target].conn.effects[i]
         if have.id != e.id { continue }
-        if e.amplifier < have.amplifier || e.amplifier == have.amplifier && e.ticks <= have.ticks { return }
+        if e.amplifier < have.amplifier {
+            if outlasts(e, have) { under_effect(mut slots[target].conn, e) }
+            return
+        }
+        if e.amplifier == have.amplifier && !outlasts(e, have) { return }
+        if outlasts(have, e) { under_effect(mut slots[target].conn, have) }
         slots[target].conn.effects[i] = e
         found = true
     }
@@ -289,6 +344,11 @@ pub fn forget_effect(mut conn: ConnState, id: i32) {
         let last: u64 = conn.effects.len() - 1u64
         conn.effects[i] = conn.effects[last]
         let _popped = try conn.effects.pop()
+        let j = conn.hidden_effects.len()
+        while j > 0u64 {
+            j -= 1u64
+            if conn.hidden_effects[j].id == id { let _ = try conn.hidden_effects.remove(j) }
+        }
         if id == EFFECT_ABSORPTION { conn.absorption = std.num.min(conn.absorption, absorption_limit(conn)) }
         did(mut conn, Feat { trigger: "effects_changed" })
         return
@@ -331,6 +391,7 @@ pub fn clear_effects(mut conn: ConnState) {
         send_packet(mut conn, S2C_REMOVE_MOB_EFFECT, pkt.view_of())
     }
     conn.effects.clear()
+    conn.hidden_effects.clear()
     conn.absorption = std.num.min(conn.absorption, absorption_limit(conn))
     did(mut conn, Feat { trigger: "effects_changed" })
 }
@@ -365,9 +426,11 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
         if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.effects.is_empty() || !slots[si].conn.acts { continue }
         if slots[si].conn.is_dead {
             slots[si].conn.effects.clear()
+            slots[si].conn.hidden_effects.clear()
             slots[si].conn.absorption = 0.0f32
             continue
         }
+        tick_hidden(mut slots[si].conn)
         let i: u64 = slots[si].conn.effects.len()
         while i > 0u64 {
             i -= 1u64
@@ -389,7 +452,7 @@ pub fn step_effects(mut slots: Vec<SessionSlot>) {
             if e.ticks < 0 { continue }
             slots[si].conn.effects[i].ticks -= 1
             if slots[si].conn.effects[i].ticks <= 0 {
-                remove_effect(mut slots[si].conn, e.id)
+                uncover(mut slots[si].conn, i, e.id)
             } else if slots[si].conn.effects[i].ticks % EFFECT_TOLD_EVERY == 0 {
                 let pkt = effect_packet(slots[si].conn.entity_id, slots[si].conn.effects[i], false)
                 send_packet(mut slots[si].conn, S2C_UPDATE_MOB_EFFECT, pkt.view_of())
@@ -408,29 +471,72 @@ pub fn read_effects(data: anvil.NbtCompound, mods: [str], mut out: Vec<ActiveEff
     for t in list.items.view_of() {
         let .Compound { compound: c } = t else { continue }
         if any_effect_by_name(pd_str(c, "id"), mods) is .Some(id) {
-            let visible: bool = (pd_int(c, "show_particles") ?? 1i64) != 0i64
-            // A file without an icon flag shows it as it shows the particles.
-            let icon: bool = (pd_int(c, "show_icon") ?? (if visible { 1i64 } else { 0i64 })) != 0i64
-            let ambient: bool = (pd_int(c, "ambient") ?? 0i64) != 0i64
-            out.push(ActiveEffect { id, amplifier: (pd_int(c, "amplifier") ?? 0i64).to_i32(), ticks: (pd_int(c, "duration") ?? 0i64).to_i32(), ambient, visible, icon })
+            out.push(effect_fields(c, id))
         }
     }
 }
 
 /// @derived net/minecraft/world/effect/MobEffectInstance.save
 pub fn effects_tag(effects: [ActiveEffect], mods: [str]) -> anvil.NbtTag {
+    save_effects(effects, [], mods)
+}
+
+/// @derived net/minecraft/world/effect/MobEffectInstance.Details
+priv fn effect_fields(c: anvil.NbtCompound, id: i32) -> ActiveEffect {
+    let visible: bool = (pd_int(c, "show_particles") ?? 1i64) != 0i64
+    // A file without an icon flag shows it as it shows the particles.
+    let icon: bool = (pd_int(c, "show_icon") ?? (if visible { 1i64 } else { 0i64 })) != 0i64
+    let ambient: bool = (pd_int(c, "ambient") ?? 0i64) != 0i64
+    ActiveEffect { id, amplifier: (pd_int(c, "amplifier") ?? 0i64).to_i32(), ticks: (pd_int(c, "duration") ?? 0i64).to_i32(), ambient, visible, icon }
+}
+
+/// Nested entries inherit the id of the outermost effect.
+fn read_hidden_effects(data: anvil.NbtCompound, mods: [str], mut conn: ConnState) {
+    conn.hidden_effects.clear()
+    let .Some(.List { list }) = data.get_view("active_effects") else { return }
+    for t in list.items.view_of() {
+        let .Compound { compound: c } = t else { continue }
+        let .Some(id) = any_effect_by_name(pd_str(c, "id"), mods) else { continue }
+        let next = compound_at(c, "hidden_effect")
+        while !next.is_empty() {
+            under_effect(mut conn, effect_fields(next, id))
+            next = compound_at(next, "hidden_effect")
+        }
+    }
+}
+
+/// @derived net/minecraft/world/effect/MobEffectInstance.asDetails
+fn player_effects_tag(conn: ConnState, mods: [str]) -> anvil.NbtTag {
+    save_effects(conn.effects.view_of(), conn.hidden_effects.view_of(), mods)
+}
+
+priv fn effect_details(e: ActiveEffect, outer: bool) -> anvil.NbtCompound {
+    let c = anvil.NbtCompound.with_capacity(7u64)
+    if outer || e.amplifier != 0 { c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() }) }
+    c.push("duration", anvil.NbtTag.Int { v: e.ticks })
+    if outer || e.ambient { c.push("ambient", anvil.NbtTag.Byte { v: if e.ambient { 1i8 } else { 0i8 } }) }
+    if outer || !e.visible { c.push("show_particles", anvil.NbtTag.Byte { v: if e.visible { 1i8 } else { 0i8 } }) }
+    c.push("show_icon", anvil.NbtTag.Byte { v: if e.icon { 1i8 } else { 0i8 } })
+    c
+}
+
+priv fn save_effects(effects: [ActiveEffect], hidden: [ActiveEffect], mods: [str]) -> anvil.NbtTag {
     let items: Vec<anvil.NbtTag> = []
     for e in effects {
-        // An effect no registry names cannot be saved.
-        let named: str = any_effect_name(e.id, mods)
+        let named = any_effect_name(e.id, mods)
         if named.is_empty() { continue }
-        let c = anvil.NbtCompound.with_capacity(6u64)
+        let c = effect_details(e, true)
         c.push("id", anvil.NbtTag.String { v: named })
-        c.push("amplifier", anvil.NbtTag.Byte { v: e.amplifier.to_i8() })
-        c.push("duration", anvil.NbtTag.Int { v: e.ticks })
-        c.push("ambient", anvil.NbtTag.Byte { v: if e.ambient { 1i8 } else { 0i8 } })
-        c.push("show_particles", anvil.NbtTag.Byte { v: if e.visible { 1i8 } else { 0i8 } })
-        c.push("show_icon", anvil.NbtTag.Byte { v: if e.icon { 1i8 } else { 0i8 } })
+        let tail = anvil.NbtCompound.new()
+        let j = hidden.len()
+        while j > 0u64 {
+            j -= 1u64
+            if hidden[j].id != e.id { continue }
+            let node = effect_details(hidden[j], false)
+            if !tail.is_empty() { node.push("hidden_effect", anvil.NbtTag.Compound { compound: move tail }) }
+            tail = move node
+        }
+        if !tail.is_empty() { c.push("hidden_effect", anvil.NbtTag.Compound { compound: move tail }) }
         items.push(anvil.NbtTag.Compound { compound: move c })
     }
     anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move items) }
