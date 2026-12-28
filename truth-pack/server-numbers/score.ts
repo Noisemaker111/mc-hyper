@@ -38,8 +38,8 @@ async function build(): Promise<string> {
   const listed = (cwd: string) => spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z", "--", "blood-*", "workspace.blood", "package.lock"], { cwd, encoding: "utf8", maxBuffer: 1 << 28 }).stdout
     .split("\0").filter((f) => /\.(blood|c|h|lock)$/.test(f) && existsSync(join(cwd, f)));
   const sources = new Map(listed(ROOT).map((f) => [f, readFileSync(join(ROOT, f))]));
-  sources.set("blood-server/mc-proto/answer.blood", readFileSync(join(HERE, "answer/answer.blood")));
-  sources.set("blood-server/app/main.blood", readFileSync(join(HERE, "answer/main.blood")));
+  // main.blood is the program; every other file answers for some families.
+  for (const f of readdirSync(join(HERE, "answer"))) if (f.endsWith(".blood")) sources.set(f === "main.blood" ? "blood-server/app/main.blood" : `blood-server/mc-proto/asked_${f}`, readFileSync(join(HERE, "answer", f)));
   const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find((f) => f && existsSync(f));
   if (!blood) throw new Error("no blood compiler in ~/.blood/bin or on PATH");
   const key = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text])), binary = join(DIR, key);
