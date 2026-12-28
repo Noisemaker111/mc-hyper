@@ -49,84 +49,168 @@ pub fn move_mobs(mut host: WorldHost) -> u64 {
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
         if mv.alive[mi] == mc_tick.MOB_GONE || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 && mv.alive[mi] != mc_tick.MOB_DYING { continue }
-        let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
-        let feet: mc_world.BlockPos = falling_place(x, y, z)
-        if host.chunk_index.lookup(feet.chunk_pos()).is_none() { continue }
-        let kind: u8 = mv.kind[mi]
-        let steers: bool = mv.way_x[mi] != 0.0 || mv.way_z[mi] != 0.0
-        let grounded: bool = mv.on_ground[mi] != 0u8
-        // One that has just come into the world has not felt the water yet.
-        let wet: bool = (if mv.lived[mi] == 1u32 { water_about(host, x, y, z) } else { mv.wall_flags[mi] }) & mc_tick.WALL_FLAG_IN_WATER != 0u8
-        let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
-        for axis in 0u64..3u64 { if std.f64.abs(v[axis]) < 0.003 { v[axis] = 0.0 } }
-        let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
-        if steers {
-            let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
+        if host.chunk_index.lookup(falling_place(mv.x[mi], mv.y[mi], mv.z[mi]).chunk_pos()).is_none() { continue }
+        let (way_x, way_z): (f64, f64) = (mv.way_x[mi], mv.way_z[mi])
+        let v = host.mobs.mobs.view_of_mut()
+        if std.f64.abs(v.vx[mi]) < 0.003 { v.vx[mi] = 0.0 }
+        if std.f64.abs(v.vy[mi]) < 0.003 { v.vy[mi] = 0.0 }
+        if std.f64.abs(v.vz[mi]) < 0.003 { v.vz[mi] = 0.0 }
+        let push: [f64; 3] = [0.0, 0.0, 0.0]
+        let pace: f32 = 0.0f32
+        if way_x != 0.0 || way_z != 0.0 {
             let speed: f64 = walking_speed(mut host, mi)
-            let pace: f64 = std.f64.sqrt(way_x * way_x + way_z * way_z)
-            let slick: f64 = ground_friction(host, under)
-            let grip: f64 = if grounded && !wet { speed * pace * (0.21600002 / (slick * slick * slick)) } else { OFF_GROUND_GRIP }
-            v[0u64] += way_x * speed * WILL * grip
-            v[2u64] += way_z * speed * WILL * grip
+            push = [way_x * speed * WILL, 0.0, way_z * speed * WILL]
+            pace = (speed * std.f64.sqrt(way_x * way_x + way_z * way_z)).to_f32()
         }
-        let way: [f64; 3] = v
-        let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
-        let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, way, grounded)
-        // At rest nothing about it changes but the water it may come to stand in.
-        if grounded && !steers && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
-            let about: u8 = water_about(host, x, y, z)
-            let mv_rest = host.mobs.mobs.view_of_mut()
-            mv_rest.moved[mi] = 0u8
-            mv_rest.vx[mi] = 0.0
-            mv_rest.vz[mi] = 0.0
-            mv_rest.wall_flags[mi] = about
-            if about == 0u8 { continue }
-        }
-        let bumped: bool = std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 || std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5
-        let lands: bool = got[1u64] != way[1u64] && way[1u64] < 0.0
-        let flags: u8 = 0u8
-        if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
-        if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
-        if got[1u64] != way[1u64] { v[1u64] = if lands { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
-        let inside: u32 = peek(host, DIM_OVERWORLD, feet)
-        let keep: f64 = if wet { 0.800000011920929 } else if mc_world.is_lava_state(inside) { 0.5 } else if grounded { ground_friction(host, under) * 0.91 } else { 0.91 }
-        v[0u64] *= keep
-        v[2u64] *= keep
-        v[1u64] = if wet { v[1u64] * 0.800000011920929 - 0.005 } else if mc_world.is_lava_state(inside) { v[1u64] * 0.5 - 0.02 } else { (v[1u64] - 0.08) * 0.9800000190734863 }
-        // Wings slow a hen's or a parrot's fall.
-        if !lands && v[1u64] < 0.0 && !wet && (kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_PARROT) { v[1u64] *= 0.6 }
-        if steers && bumped && (lands || wet) {
-            // One block up is a jump; a wall ends the walk.
-            let over: Box = shifted(body, [0.0, 1.0, 0.0])
-            if solids_in(host, DIM_OVERWORLD, shrunk(stretched(over, [way[0u64], 0.0, way[2u64]]))).is_empty() {
-                v[1u64] = if wet { 0.3 } else { MOB_LEAP }
-            } else {
-                flags = mc_tick.WALL_FLAG_BLOCK_X
-            }
-        }
-        let (nx, ny, nz): (f64, f64, f64) = (x + got[0u64], y + got[1u64], z + got[2u64])
-        flags |= water_about(host, nx, ny, nz)
-        let mv_set = host.mobs.mobs.view_of_mut()
-        // Through the air counts as well; the step is heard once it is down.
-        mv_set.walked[mi] += (0.6 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64])).to_f32()
-        mv_set.x[mi] = nx
-        mv_set.y[mi] = ny
-        mv_set.z[mi] = nz
-        mv_set.vx[mi] = v[0u64]
-        mv_set.vy[mi] = v[1u64]
-        mv_set.vz[mi] = v[2u64]
-        mv_set.on_ground[mi] = if lands { 1u8 } else { 0u8 }
-        mv_set.wall_flags[mi] = flags
-        let moves: bool = got[0u64] != 0.0 || got[1u64] != 0.0 || got[2u64] != 0.0
-        mv_set.moved[mi] = if moves { 1u8 } else { 0u8 }
-        if !moves { continue }
-        went += 1u64
-        let ev = host.mobs.entities.view_of_mut()
-        ev.x[mi] = nx
-        ev.y[mi] = ny
-        ev.z[mi] = nz
+        if mob_travel(mut host, mi, push, pace) { went += 1u64 }
     }
     went
+}
+
+/// How a kind moves itself along: by walking and falling, as the flying mobs drift, as an allay does, or
+/// only as fast as it already goes.
+priv const WALKS: u8 = 0u8
+priv const DRIFTS: u8 = 1u8
+priv const HOVERS: u8 = 2u8
+priv const COASTS: u8 = 3u8
+
+priv fn way_of_going(name: str) -> u8 {
+    match name {
+        "ghast" | "phantom" => DRIFTS,
+        "allay" => HOVERS,
+        "squid" | "glow_squid" => COASTS,
+        _ => WALKS,
+    }
+}
+
+/// How fast a camel may be asked to go while it gets up or lies down.
+///
+/// @derived net/minecraft/world/entity/animal/camel/Camel.refuseToMove
+priv fn camel_refuses(host: WorldHost, mi: u64) -> bool {
+    let last: i64 = pd_int(mob_tags(host, mi), "LastPoseTick") ?? 0i64
+    let since: i64 = host.world_age - (if last < 0i64 { -last } else { last })
+    since < (if last < 0i64 { 40i64 } else { 52i64 })
+}
+
+/// One tick of going for the mob in slot `mi`: `push` is the way it wants to go, at most one long, and
+/// `speed` its pace on the ground. It is stopped by blocks, loses speed to what it goes through and
+/// falls; whether it got anywhere.
+///
+/// @derived net/minecraft/world/entity/LivingEntity.travel
+pub fn mob_travel(mut host: WorldHost, mi: u64, push: [f64; 3], speed: f32) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+    let kind: u8 = mv.kind[mi]
+    let name: str = mc_tick.mob_kind_name(kind)
+    // It holds where it is, and is never said to stand.
+    if name == "shulker" {
+        let still = host.mobs.mobs.view_of_mut()
+        still.on_ground[mi] = 0u8
+        return false
+    }
+    let goes: u8 = way_of_going(name)
+    let feet: mc_world.BlockPos = falling_place(x, y, z)
+    let steers: bool = mv.way_x[mi] != 0.0 || mv.way_z[mi] != 0.0
+    let grounded: bool = mv.on_ground[mi] != 0u8
+    // One that has just come into the world has not felt the water yet.
+    let wet: bool = (if mv.lived[mi] == 1u32 { water_about(host, x, y, z) } else { mv.wall_flags[mi] }) & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    let inside: u32 = peek(host, DIM_OVERWORLD, feet)
+    let lava: bool = !wet && mv.lived[mi] > 0u32 && mc_world.is_lava_state(inside)
+    let under: u32 = peek(host, DIM_OVERWORLD, falling_place(x, y - 0.500001, z))
+    let v: [f64; 3] = [mv.vx[mi], mv.vy[mi], mv.vz[mi]]
+    let want: [f64; 3] = push
+    if name == "camel" && grounded && camel_refuses(host, mi) {
+        v[0u64] = 0.0
+        v[2u64] = 0.0
+        want = [0.0, 0.0, 0.0]
+    }
+    let slick: f32 = ground_friction(host, under).to_f32()
+    let hold: f32 = if grounded { slick * 0.91f32 } else { 0.91f32 }
+    let grip: f32 = if goes == HOVERS {
+        speed
+    } else if wet || lava {
+        0.02f32
+    } else if goes == DRIFTS {
+        if grounded { 0.1f32 * (0.16277137f32 / (hold * hold * hold)) } else { 0.02f32 }
+    } else if grounded {
+        speed * (0.21600002f32 / (slick * slick * slick))
+    } else {
+        0.02f32
+    }
+    let long: f64 = want[0u64] * want[0u64] + want[1u64] * want[1u64] + want[2u64] * want[2u64]
+    if long >= 1.0e-7 && goes != COASTS {
+        let shrink: f64 = if long > 1.0 { 1.0 / std.f64.sqrt(long) } else { 1.0 }
+        for axis in 0u64..3u64 { v[axis] += want[axis] * shrink * grip.to_f64() }
+    }
+    let way: [f64; 3] = v
+    // A dragon goes through what is in its way.
+    let ghost: bool = name == "ender_dragon"
+    let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
+    let got: [f64; 3] = if ghost { way } else { moved_among(host, DIM_OVERWORLD, body, way, grounded) }
+    // At rest nothing about it changes but the water it may come to stand in.
+    if grounded && !steers && way[0u64] == 0.0 && way[2u64] == 0.0 && way[1u64] < 0.0 && got[1u64] == 0.0 && way[1u64] == RESTING_FALL {
+        let about: u8 = water_about(host, x, y, z)
+        let mv_rest = host.mobs.mobs.view_of_mut()
+        mv_rest.moved[mi] = 0u8
+        mv_rest.vx[mi] = 0.0
+        mv_rest.vz[mi] = 0.0
+        mv_rest.wall_flags[mi] = about
+        if about == 0u8 { return false }
+    }
+    let bumped: bool = std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 || std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5
+    let lands: bool = got[1u64] != way[1u64] && way[1u64] < 0.0
+    let flags: u8 = 0u8
+    if std.f64.abs(got[0u64] - way[0u64]) > 1.0e-5 { v[0u64] = 0.0 }
+    if std.f64.abs(got[2u64] - way[2u64]) > 1.0e-5 { v[2u64] = 0.0 }
+    if got[1u64] != way[1u64] { v[1u64] = if lands { 0.0 - way[1u64] * springs(under) } else { 0.0 } }
+    if goes != COASTS {
+        let keep: f64 = if wet { 0.800000011920929 } else if lava { 0.5 } else if goes == HOVERS { 0.91f32.to_f64() } else { hold.to_f64() }
+        v[0u64] *= keep
+        v[2u64] *= keep
+        v[1u64] = if wet {
+            v[1u64] * 0.800000011920929 - (if goes == WALKS { 0.005 } else { 0.0 })
+        } else if lava {
+            v[1u64] * 0.5 - (if goes == WALKS { 0.02 } else { 0.0 })
+        } else if goes != WALKS {
+            v[1u64] * keep
+        } else if name == "bee" || name == "parrot" {
+            (v[1u64] - 0.08) * keep
+        } else {
+            (v[1u64] - 0.08) * 0.9800000190734863
+        }
+        // Wings slow a hen's or a parrot's fall.
+        if !lands && v[1u64] < 0.0 && !wet && (kind == mc_tick.MOB_KIND_CHICKEN || kind == mc_tick.MOB_KIND_PARROT) { v[1u64] *= 0.6 }
+    }
+    if steers && bumped && (lands || wet) {
+        // One block up is a jump; a wall ends the walk.
+        let over: Box = shifted(body, [0.0, 1.0, 0.0])
+        if solids_in(host, DIM_OVERWORLD, shrunk(stretched(over, [way[0u64], 0.0, way[2u64]]))).is_empty() {
+            v[1u64] = if wet { 0.3 } else { MOB_LEAP }
+        } else {
+            flags = mc_tick.WALL_FLAG_BLOCK_X
+        }
+    }
+    let (nx, ny, nz): (f64, f64, f64) = (x + got[0u64], y + got[1u64], z + got[2u64])
+    flags |= water_about(host, nx, ny, nz)
+    let mv_set = host.mobs.mobs.view_of_mut()
+    // Through the air counts as well; the step is heard once it is down.
+    mv_set.walked[mi] += (0.6 * std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64])).to_f32()
+    mv_set.x[mi] = nx
+    mv_set.y[mi] = ny
+    mv_set.z[mi] = nz
+    mv_set.vx[mi] = v[0u64]
+    mv_set.vy[mi] = v[1u64]
+    mv_set.vz[mi] = v[2u64]
+    if !ghost { mv_set.on_ground[mi] = if lands { 1u8 } else { 0u8 } }
+    mv_set.wall_flags[mi] = flags
+    let moves: bool = got[0u64] != 0.0 || got[1u64] != 0.0 || got[2u64] != 0.0
+    mv_set.moved[mi] = if moves { 1u8 } else { 0u8 }
+    if !moves { return false }
+    let ev = host.mobs.entities.view_of_mut()
+    ev.x[mi] = nx
+    ev.y[mi] = ny
+    ev.z[mi] = nz
+    true
 }
 
 /// Whether a place is in water, and deep enough in it to swim. Kelp, seagrass and flooded blocks
