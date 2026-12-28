@@ -39,5 +39,128 @@ fn Asking.route_powers(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessio
         a.answer_power(mut out, thing)
         return true
     }
+    if thing.starts_with("enchantment/") || thing.starts_with("enchantment-effect/") {
+        let words: Vec<str> = []
+        while a.more() { words.push(a.word()) }
+        if thing.starts_with("enchantment/") { asked_enchantment(host, thing[12u64..thing.len()], words, mut out) } else { asked_spell(mut host, mut slots, thing[19u64..thing.len()], words, mut out) }
+        return true
+    }
     false
+}
+
+/// A file of the game's data as the questions tell it, by the names in it.
+priv fn asked_flat_file(at: str, c: std.json.Cursor, mut out: Map<str, str>) fails { std.json.Bad } {
+    match c.kind()? {
+        .Object => {
+            let parts = c
+            loop {
+                let .Some(part) = parts.next_field()? else { return }
+                let key: str = part.key_str()?.replace("minecraft:", "")
+                asked_flat_file(if at.is_empty() { key } else { "$at.$key" }, part.value, mut out)?
+            }
+        },
+        .Array => {
+            let list = c
+            let i: i32 = 0
+            loop {
+                let .Some(one) = list.next_elem()? else { return }
+                asked_flat_file("$at.$i", one, mut out)?
+                i += 1
+            }
+        },
+        .Str => out.insert(at.clone(), c.as_str()?.replace("minecraft:", "").replace(" ", "_")),
+        .Number => out.insert(at.clone(), asked_number(c.as_f64()?)),
+        .Bool => out.insert(at.clone(), if c.as_bool()? { "1" } else { "0" }),
+        _ => {},
+    }
+}
+
+/// An enchantment itself: its file, what a table asks for it, and what it goes together with.
+fn asked_enchantment(host: WorldHost, name: str, words: Vec<str>, mut out: std.bytes.Bytes) {
+    let .Some(id) = enchantment_name_to_id(name) else { out.push_byte(63u8); return }
+    match asked_word(words, "asked") {
+        "cost" => {
+            let (low, high): (i32, i32) = enchant_costs(id, (std.num.parse_i64(asked_word(words, "level")) catch { _ => 1i64 }).to_i32())
+            out.push_str("from=$low to=$high")
+        },
+        "beside" => {
+            let said: Vec<str> = []
+            for other in ENCHANT_NAMES.split(" ").view_of() { if enchantment_name_to_id(other) is .Some(oid) && compatible(id, oid) { said.push(other.clone()) } }
+            said.sort()
+            out.push_str(asked_list(said))
+        },
+        _ => {
+            let all: Map<str, str> = Map.new<str, str>()
+            if enchantment_json(host.loot, id) is .Some(raw) { asked_flat_file("", std.json.Cursor.new(raw.view_of()), mut all) catch { std.json.Bad { .. } => {} } }
+            asked_say(all, mut out)
+        },
+    }
+}
+
+/// What an enchantment does to a number, by the rule the server uses in play.
+fn asked_spell(mut host: WorldHost, mut slots: Vec<SessionSlot>, thing: str, words: Vec<str>, mut out: std.bytes.Bytes) {
+    let parts = thing.split("~")
+    let what: str = parts[1u64].clone()
+    let level: i32 = (std.num.parse_i64(asked_word(words, "level")) catch { _ => 1i64 }).to_i32()
+    let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
+    let item: ItemStack = stack_named(asked_word(words, "held"), 1)
+    let .Some(id) = enchantment_name_to_id(parts[0u64]) else { out.push_byte(63u8); return }
+    set_enchants(mut item.data, [ItemEnchantment { id, level }])
+    let r: JavaRandom = JavaRandom.from_long(seed)
+    match what {
+        "attributes" => {
+            let names = ATTRIBUTE_NAMES.split(" ")
+            let said: Vec<str> = []
+            for (group, c) in enchanted_attributes(host.loot, item).view_of() {
+                let how: str = match c.operation { 0u8 => "add_value", 1u8 => "add_multiplied_base", _ => "add_multiplied_total" }
+                said.push("$group:${names[c.attribute.to_i64().to_u64()]}:${asked_number(c.amount)}:$how:${c.id.replace("minecraft:", "")}")
+            }
+            said.sort()
+            out.push_str(if said.is_empty() { "nothing" } else { std.text.join(said, ",") })
+        },
+        "damage" | "smash_damage_per_fallen_block" | "armor_effectiveness" | "knockback" => {
+            asked_scene(mut host, mut slots, seed)
+            slots[1u64].conn.hotbar[0u64] = item
+            slots[1u64].conn.fall_distance = 5.0f32
+            let whom: str = asked_word(words, "whom")
+            let victim: i32 = if whom == "player" { slots[0u64].conn.entity_id } else { asked_helper(mut host, whom, 0.0, 2.0) }
+            let own: i32 = slots[1u64].conn.entity_id
+            let b = Landed { victim, by: own, direct: own, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: 0u8 }
+            let now: f32 = hit_with(slots, mut host, item, b, what, if what == "damage" { 5.0f32 } else { 1.0f32 })
+            out.push_str("FallDistance=5 answer=${asked_number(now.to_f64())}")
+            asked_clear(mut host, mut slots)
+        },
+        "damage_protection" | "damage_immunity" => {
+            let kinds = vanilla_1_21_1_damage_type_ids()
+            let said: Vec<str> = []
+            for from in asked_word(words, "from").split(",").view_of() {
+                let source: i32 = for i in 0u64..kinds.len() { if kinds[i] == from { break i.to_i64().to_i32() } } else { -1i32 }
+                if what == "damage_protection" { said.push("$from:${asked_number(enchanted_protection(host.loot, [item], source, mut r).to_f64())}") } else if enchanted_immunity(host.loot, [item], source, mut r) { said.push(from.clone()) }
+            }
+            out.push_str(if what == "damage_protection" { "answer=${std.text.join(said, ",")}" } else { "answer=immune:${std.text.join(said, ",")}" })
+        },
+        "item_damage" => {
+            out.push_str("answer=")
+            for _ in 0i32..40i32 { out.push_str("${enchanted_alone(host.loot, item, "item_damage", 1.0f32, mut r).to_i32()}") }
+        },
+        "equipment_drops" => {
+            asked_scene(mut host, mut slots, seed)
+            let own: i32 = slots[1u64].conn.entity_id
+            let b = Landed { victim: own, by: own, direct: own, source: DAMAGE_TYPE_PLAYER_ATTACK, dim: 0u8 }
+            out.push_str("answer=${asked_number(hit_with(slots, mut host, item, b, what, 0.085f32).to_f64())}")
+            asked_clear(mut host, mut slots)
+        },
+        "ammo_use" => {
+            let ctx = LootContext { rng: r, tool: stack_named(asked_word(words, "ammo"), 1) }
+            out.push_str("answer=${enchanted(host.loot, item, what, 1.0f32, mut ctx).to_i32()}")
+        },
+        "projectile_spawned" => out.push_str("other.Fire=${leaves_burning(host.loot, item)}"),
+        "crossbow_charging_sounds" | "trident_sound" => out.push_str("answer=${enchanted_pick(host.loot, item, what) ?? "none"}"),
+        "prevent_equipment_drop" | "prevent_armor_change" => out.push_str("answer=${enchanted_with(host.loot, item, what)}"),
+        "projectile_piercing" | "projectile_spread" | "projectile_count" | "trident_return_acceleration" | "fishing_time_reduction" | "fishing_luck_bonus" | "block_experience" | "mob_experience" | "repair_with_xp" | "crossbow_charge_time" | "trident_spin_attack_strength" => {
+            let from: f32 = match what { "projectile_count" => 1.0f32, "block_experience" | "mob_experience" => 5.0f32, "repair_with_xp" => 7.0f32, "crossbow_charge_time" => 1.25f32, _ => 0.0f32 }
+            out.push_str("answer=${asked_number(enchanted_alone(host.loot, item, what, from, mut r).to_f64())}")
+        },
+        _ => out.push_byte(63u8),
+    }
 }
