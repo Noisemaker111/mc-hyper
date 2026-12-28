@@ -89,6 +89,8 @@ pub struct PackSide {
     item_turns: Map<u32, bool> = Map.new()
     /// How fast an item digs a state and whether it drops for it, as the game said, by item, what it holds and state.
     digs: Map<str, (f32, bool)> = Map.new()
+    /// The handlers mods have hung on the player's own tick, once they have been looked for.
+    hooks: Option<Vec<str>> = .None
     /// The effects of the game's registry, by number.
     effects: Map<i32, u32> = Map.new()
     /// The game rules and the difficulty the layer was last told.
@@ -96,6 +98,8 @@ pub struct PackSide {
     difficulty: Option<u8> = .None
     /// What the held item said to the last question whether it lets a creative player break a block.
     may: bool = true
+    /// The amount of a blow as the mods left it when they were last told of harm, below 0 when they refused it.
+    harmed: f32 = 0.0f32
 }
 
 /// @derived JVMS §6.5 invokevirtual
@@ -846,10 +850,11 @@ priv fn pack_player_changed(host: WorldHost, conn_id: u64) -> bool {
 /// its block has gone, what they came to hold is judged by the mods' own advancements, and the mods' effects and items on them act.
 ///
 /// @derived net/minecraft/server/level/ServerPlayer.tick
-priv fn pack_tick_player(mut conn: ConnState, now: i64, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
+priv fn pack_tick_player(mut conn: ConnState, now: i64, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } fails { PackFault } {
     let .Some(at) = pack_player_at(host, conn.id) else { return }
     let player: u32 = host.pack.side.players[at].player
     if host.pack.neoforge { pack_player_tick_event(mut host, "Pre", player)? }
+    pack_tick_hooks(player, mut host)?
     pack_effect_turns(conn, player, mut host)?
     let own: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7498")
     let menu: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_7512")
@@ -993,9 +998,11 @@ priv enum PackDeed {
     /// The tool in hand has broken `state` at `pos`, which was a block of the Blood server's own.
     Mined { pos: mc_world.BlockPos, state: u32 },
     /// The weapon in hand has struck a mob of the Blood server's own, or the player of this client.
-    Struck { client: Option<u64> },
+    Struck { client: Option<u64>, mob: i32 },
     /// Whether the tool in hand lets its player break `state` at `pos` in creative.
     May { pos: mc_world.BlockPos, state: u32 },
+    /// The Blood server is harming the player, or has raised them.
+    Harmed { harm: PackHarm },
 }
 
 /// The double's arm is as far into its swing as the player's: the game starts no new one in the first half of the last, and
@@ -1038,15 +1045,18 @@ priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host:
             let where_at = pack_pos(mut host, pos)?
             let _mined = pack_call(mut host, stack, "method_7952", "(Lnet/minecraft/class_1937;Lnet/minecraft/class_2680;Lnet/minecraft/class_2338;Lnet/minecraft/class_1657;)V", [.Ref { id: level }, .Ref { id: broken }, .Ref { id: where_at }, .Ref { id: player }])?
         }
-        .Struck { client } => {
+        .Struck { client, mob } => {
             let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
             let player: u32 = host.pack.side.players[at].player
             let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
             let stack = pack_object(mut host, inventory, "method_7391", "()Lnet/minecraft/class_1799;", [])?
-            // The layer has a double of a player who is struck. A mob is the Blood server's, which the layer does not hold: of it the weapon is told nothing.
-            let struck: u32 = if client is .Some(id) && pack_player_at(host, id) is .Some(t) { host.pack.side.players[t].player } else { 0u32 }
+            // A player who is struck has a double; a mob gets one for as long as this takes.
+            let level: u32 = host.pack.vm.view_of()[0u64].object_field(player, "field_6002")
+            let double: Option<MobDouble> = if client is .None && mob_with_id(host, mob) is .Some(mi) { .Some(pack_mob_double(mi, level, mut host)?) } else { .None }
+            let struck: u32 = if double is .Some(d) { d.entity } else if client is .Some(id) && pack_player_at(host, id) is .Some(t) { host.pack.side.players[t].player } else { 0u32 }
             let _hurt = pack_call(mut host, stack, "method_7979", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1657;)Z", [.Ref { id: struck }, .Ref { id: player }])?
             let _after = pack_call(mut host, stack, "method_59979", "(Lnet/minecraft/class_1309;Lnet/minecraft/class_1657;)V", [.Ref { id: struck }, .Ref { id: player }])?
+            if double is .Some(d) { pack_take_mob(mut slots, idx, d, mut host)? }
         }
         .May { pos, state } => {
             let .Some(at) = pack_player_at(host, slots[idx].conn.id) else { return }
@@ -1058,6 +1068,13 @@ priv fn pack_do(mut slots: Vec<SessionSlot>, idx: u64, deed: PackDeed, mut host:
             let broken = pack_block_state(mut host, state)?
             let where_at = pack_pos(mut host, pos)?
             host.pack.side.may = pack_call(mut host, item, "method_7885", "(Lnet/minecraft/class_2680;Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_1657;)Z", [.Ref { id: broken }, .Ref { id: level }, .Ref { id: where_at }, .Ref { id: player }])? is .Some(.Int { v }) && v != 0i32
+        }
+        .Harmed { harm } => {
+            let told = harm
+            for s in 0u64..slots.len() {
+                if slots[s].active && slots[s].conn.entity_id == harm.attacker && pack_player_at(host, slots[s].conn.id) is .Some(by) { told.by = host.pack.side.players[by].player }
+            }
+            pack_harm(player, told, mut host)?
         }
     }
     pack_take_swing(mut slots[idx].conn, player, host)
@@ -1132,8 +1149,8 @@ pub fn pack_mined(mut slots: Vec<SessionSlot>, idx: u64, pos: mc_world.BlockPos,
 /// for it say what that costs.
 ///
 /// @derived net/minecraft/world/item/ItemStack.hurtEnemy, net/minecraft/world/item/ItemStack.postHurtEnemy
-pub fn pack_struck(mut slots: Vec<SessionSlot>, idx: u64, client: Option<u64>, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
-    pack_deed(mut slots, idx, .Struck { client }, mut host)
+pub fn pack_struck(mut slots: Vec<SessionSlot>, idx: u64, client: Option<u64>, mob: i32, mut host: WorldHost) needs { std.sys.Fs, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    pack_deed(mut slots, idx, .Struck { client, mob }, mut host)
 }
 
 /// Whether the held item lets a creative player break `state`, as the item itself answers.
