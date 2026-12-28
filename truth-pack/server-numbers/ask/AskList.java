@@ -72,6 +72,62 @@ public class AskList {
         add("goal", name, where);
     }
 
+    static <T> void registry(String kind, net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<T>> of) { for (var h : Vanilla.registries.registryOrThrow(of).holders().toList()) add(kind, h.key().location().getPath(), "data"); }
+
+    /** What the world is made by: every biome and what it is strewn with in each step, every feature, carver, structure and piece of one, and the noise beneath. */
+    static void generation() {
+        registry("biome", Registries.BIOME); registry("feature", Registries.CONFIGURED_FEATURE); registry("placed-feature", Registries.PLACED_FEATURE); registry("carver", Registries.CONFIGURED_CARVER);
+        registry("structure", Registries.STRUCTURE); registry("structure-set", Registries.STRUCTURE_SET); registry("structure-pool", Registries.TEMPLATE_POOL); registry("structure-weathering", Registries.PROCESSOR_LIST);
+        registry("noise", Registries.NOISE); registry("density", Registries.DENSITY_FUNCTION); registry("terrain", Registries.NOISE_SETTINGS); registry("dimension-type", Registries.DIMENSION_TYPE);
+        registry("world-preset", Registries.WORLD_PRESET); registry("flat-preset", Registries.FLAT_LEVEL_GENERATOR_PRESET); registry("biome-layout", Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST);
+        for (var b : Vanilla.registries.registryOrThrow(Registries.BIOME).holders().toList()) {
+            var steps = b.value().getGenerationSettings().features();
+            for (int n = 0; n < steps.size(); n++) if (steps.get(n).size() > 0) add("biome-decoration", b.key().location().getPath() + " " + net.minecraft.world.level.levelgen.GenerationStep.Decoration.values()[n].getName(), "data");
+        }
+        // Only the game's own: its test server brings none, and a pack switched off is not on it.
+        Vanilla.server.getStructureManager().listTemplates().filter(t -> t.getNamespace().equals("minecraft")).forEach(t -> add("structure-piece", t.getPath(), "data"));
+    }
+
+    /** Every offer a villager of a trade can make at a level, by its place among them, and what villagers think of a player by. */
+    static void trades() {
+        var by = net.minecraft.world.entity.npc.VillagerTrades.TRADES;
+        by.forEach((who, levels) -> levels.int2ObjectEntrySet().forEach(l -> offers(who.name() + " " + l.getIntKey(), l.getValue())));
+        net.minecraft.world.entity.npc.VillagerTrades.WANDERING_TRADER_TRADES.int2ObjectEntrySet().forEach(l -> offers("wandering_trader " + l.getIntKey(), l.getValue()));
+        for (var g : net.minecraft.world.entity.ai.gossip.GossipType.values()) add("gossip", g.getSerializedName(), "net/minecraft/world/entity/ai/gossip/GossipType");
+        for (String m : List.of("getPlayerReputation", "onReputationEventFrom", "updateSpecialPrices", "rewardTradeXp", "increaseMerchantCareer", "shouldRestock", "restock", "eatAndDigestFood", "canBreed", "gossip", "spawnGolemIfNeeded", "wantsToPickUp", "setLastHurtByMob")) add("villager", m, "net/minecraft/world/entity/npc/Villager." + m);
+    }
+    static void offers(String of, net.minecraft.world.entity.npc.VillagerTrades.ItemListing[] all) { for (int n = 0; n < all.length; n++) add("trade", of + " " + n + " " + all[n].getClass().getSimpleName(), path(all[n].getClass())); }
+
+    /** Who comes in each wave, and what else a raid does. */
+    static void raids() throws Exception {
+        Class<?> type = Class.forName("net.minecraft.world.entity.raid.Raid$RaiderType");
+        for (Object t : (Object[]) Vanilla.get(type, null, "VALUES")) {
+            int[] waves = (int[]) Vanilla.get(type, t, "spawnsPerWaveBeforeBonus");
+            for (int n = 1; n < waves.length; n++) add("raid-wave", t.toString().toLowerCase(Locale.ROOT) + " " + n, "net/minecraft/world/entity/raid/Raid.getDefaultNumSpawns");
+            add("raid-bonus", t.toString().toLowerCase(Locale.ROOT), "net/minecraft/world/entity/raid/Raid.getPotentialBonusSpawns");
+        }
+        for (String m : List.of("getNumGroups", "getEnchantOdds", "tick", "absorbRaidOmen", "findRandomSpawnPos", "moveRaidCenterToNearbyVillageSection", "spawnGroup", "joinRaid", "updateRaiders", "updateBossbar", "removeFromRaid", "addHeroOfTheVillage", "stop", "save")) add("raid", m, "net/minecraft/world/entity/raid/Raid." + m);
+        for (String m : List.of("createOrExtendRaid", "getNearbyRaid", "canJoinRaid", "tick")) add("raid", "Raids." + m, "net/minecraft/world/entity/raid/Raids." + m);
+    }
+
+    /** What a player is told they have done: advancements and each thing that counts towards one, statistics, and scoreboards. */
+    static void progress() {
+        for (var a : Vanilla.server.getAdvancements().getAllAdvancements()) {
+            if (!a.id().getNamespace().equals("minecraft")) continue;
+            add("advancement", a.id().getPath(), "data");
+            a.value().criteria().forEach((name, c) -> add("advancement-step", a.id().getPath() + " " + name, "data " + BuiltInRegistries.TRIGGER_TYPES.getKey(c.trigger()).getPath()));
+        }
+        BuiltInRegistries.TRIGGER_TYPES.forEach(t -> add("advancement-trigger", BuiltInRegistries.TRIGGER_TYPES.getKey(t).getPath(), path(t.getClass())));
+        BuiltInRegistries.STAT_TYPE.forEach(t -> add("statistic-kind", BuiltInRegistries.STAT_TYPE.getKey(t).getPath(), "net/minecraft/stats/Stats"));
+        BuiltInRegistries.CUSTOM_STAT.forEach(t -> add("statistic", t.getPath(), "net/minecraft/stats/Stats"));
+        for (String c : net.minecraft.world.scores.criteria.ObjectiveCriteria.getCustomCriteriaNames()) add("scoreboard-criterion", c, "net/minecraft/world/scores/criteria/ObjectiveCriteria");
+        for (var d : net.minecraft.world.scores.DisplaySlot.values()) add("scoreboard-place", d.getSerializedName(), "net/minecraft/world/scores/DisplaySlot");
+        for (var v : net.minecraft.world.scores.Team.Visibility.values()) add("team-rule", "visibility " + v.name, "net/minecraft/world/scores/Team");
+        for (var v : net.minecraft.world.scores.Team.CollisionRule.values()) add("team-rule", "collision " + v.name, "net/minecraft/world/scores/Team");
+        BuiltInRegistries.NUMBER_FORMAT_TYPE.keySet().forEach(k -> add("scoreboard-number", k.getPath(), "net/minecraft/network/chat/numbers"));
+        for (String m : List.of("addObjective", "removeObjective", "setDisplayObjective", "resetSinglePlayerScore", "resetAllPlayerScores", "addPlayerTeam", "removePlayerTeam", "addPlayerToTeam", "removePlayerFromTeam", "forAllObjectives", "entityRemoved", "savePlayerScores", "loadPlayerScores")) add("scoreboard", m, "net/minecraft/world/scores/Scoreboard." + m);
+    }
+
     public static void main(String[] args) throws Exception {
         Vanilla.boot(Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "world"));
         var level = Vanilla.level;
@@ -162,6 +218,8 @@ public class AskList {
         for (String m : List.of("tickTime", "tickCustomSpawners", "tickChunk", "tickPrecipitation", "tickFluid", "tickBlock", "advanceWeatherCycle", "runBlockEvents", "updateSkyBrightness", "announceSleepStatus", "wakeUpAllPlayers", "findLightningTargetAround"))
             add("level-tick", m, "net/minecraft/server/level/ServerLevel." + m);
         for (Object s : (List<?>) Vanilla.get(net.minecraft.server.level.ServerLevel.class, Vanilla.server.overworld(), "customSpawners")) add("level-tick", s.getClass().getSimpleName(), path(s.getClass()) + ".tick");
+
+        generation(); trades(); raids(); progress();
 
         Path out = Path.of(args[0], "list.tsv.gz");
         try (var w = new GZIPOutputStream(Files.newOutputStream(out))) { w.write((String.join("\n", lines) + "\n").getBytes("UTF-8")); }

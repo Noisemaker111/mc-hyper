@@ -44,7 +44,7 @@ The compiled mods are kept between runs in `~/.cache/mc-hyper/truth/installed`, 
 
 ## For builders
 
-Pick failing features, change the server, and run their rounds with `--family`. That check builds in your own checkout, so no other builder's build holds it up, and it plays the same server again without building it. With three builders at once, each with a fresh edit, on a machine at load 24, it took 11 to 12 s where the shared build took 16 to 32 s (2026-12-25); with nothing to build it takes 2 to 4 s. The first build in a new checkout takes about 50 s, once. It is not the score: a total for a part does not add up with others, because the same feature asked for in two rounds counts once in the full score.
+This is the alarm: work is picked from the whole list (`server-list` branch), not from here. When a merge lost a feature, change the server and run its round with `--family`. That check builds in your own checkout, so no other builder's build holds it up, and it plays the same server again without building it. With three builders at once, each with a fresh edit, on a machine at load 24, it took 11 to 12 s where the shared build took 16 to 32 s (2026-12-25); with nothing to build it takes 2 to 4 s. The first build in a new checkout takes about 50 s, once. It is not the score: a total for a part does not add up with others, because the same feature asked for in two rounds counts once in the full score.
 
 You cannot change what is here:
 
