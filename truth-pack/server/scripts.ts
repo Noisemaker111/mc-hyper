@@ -105,11 +105,15 @@ async function sweepItems(me: Player, s: Said, name: string, items: string[]) {
   await me.command(s.set(8, 100, 14, "chest", { state: "facing=south,type=left", data: 3 }));
   await Bun.sleep(100);
   me.useOn(8, 100, 14, 3);
+  const opened = Date.now();
   await me.step(`${name}chest-opens`, 500);
   for (const [n, some] of parts(items.filter((i) => !/(^|:)air$/.test(i)), 90).entries()) {
     for (const [i, item] of some.entries()) await me.command(i < 54 ? s.stow(i < 27 ? 7 : 8, 100, 14, i % 27, item) : i < 81 ? s.put(`inventory.${i - 54}`, item) : s.put(`hotbar.${i - 81}`, item));
     await me.step(`${name}items-${n + 1}-are-held`, 300);
   }
+  // Stock looks again every quarter second after a chest opens who has it open; a close falling on that look is told once or
+  // twice as its tick stands, so this one falls halfway between two looks.
+  await Bun.sleep((375 - ((Date.now() - opened) % 250)) % 250);
   me.shut();
   // A chest closed as it is taken away is told of or not as stock's tick stands.
   await Bun.sleep(150);
