@@ -92,9 +92,64 @@ priv fn asked_command_world(host: WorldHost) -> Map<str, str> {
     world.insert("world.time", "${host.full_day_time()}")
     let difficulties = ["peaceful", "easy", "normal", "hard"]
     world.insert("world.difficulty", difficulties[host.rules.difficulty.to_u64()].clone())
+    for id in host.loot.sequences.keys_view() {
+        let .Some(r) = host.loot.sequences.lookup(id) else { continue }
+        let key = "world.dice.sequences.${plain_name(id)}.source"
+        world.insert("$key.0", "${r.seed_lo.to_i64()}")
+        world.insert("$key.1", "${r.seed_hi.to_i64()}")
+    }
     let rt = host.random_ticks
     world.insert("world.weather", "clear:${rt.clear_weather_ticks},rain:${rt.rain_ticks},${yes_no(host.weather_rain)},thunder:${rt.thunder_ticks},${yes_no(host.weather_thunder)}")
     world
+}
+
+/// The holders Watch inspects before and after the command, excluding unchanged setup.
+priv fn command_holders(mut host: WorldHost) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let positions: Vec<mc_world.BlockPos> = []
+    for b in host.block_entities.entries.view_of() { if !b.removed { positions.push(b.pos) } }
+    // A block the server stores in its chunk, including a template joint, may
+    // have no active entry in the tick store.
+    for chunk in host.chunk_cache.view_of() {
+        for edit in chunk.pending_edits.view_of() {
+            let pos = mc_world.BlockPos { x: chunk.cx * 16 + edit.x.to_i32(), y: edit.y, z: chunk.cz * 16 + edit.z.to_i32() }
+            let state = get_block_or_air(host, pos)
+            if mc_world.block_entity_type_1211(state).is_some() && !positions.contains(pos) { positions.push(pos) }
+        }
+    }
+    for pos in positions.view_of() {
+        let data = asked_tile(mut host, pos)
+        let at = "at:${pos.x - ASKED_X},${pos.y - ASKED_Y},${pos.z - ASKED_Z}"
+        for key in data.keys_view() { out.insert("$at.$key", data.lookup(key) ?? "") }
+    }
+    out
+}
+
+priv fn command_born(host: WorldHost, known: Set<i32>) -> str {
+    let born: Vec<str> = []
+    for o in host.mech.orbs.view_of() { if known.contains(o.entity_id) { continue }
+        born.push("orb*${o.value}") }
+    for d in host.drops.items.view_of() {
+        if known.contains(d.entity_id) { continue }
+        let st = ItemStack { item_id: d.item_id, count: d.count, data: d.data }
+        let where = "${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}"
+        born.push("${asked_stack(st, host.books.extras)}@$where~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
+    }
+    let mv = host.mobs.mobs.view_of()
+    for i in 0u64..host.mobs.len() {
+        if known.contains(mv.id[i]) || mv.alive[i] == mc_tick.MOB_GONE { continue }
+        let where = "${asked_number(mv.x[i] - ASKED_X.to_f64() - 0.5)},${asked_number(mv.y[i] - ASKED_Y.to_f64())},${asked_number(mv.z[i] - ASKED_Z.to_f64() - 0.5)}"
+        born.push("${mc_tick.mob_kind_name(mv.kind[i])}@$where~${asked_number(mv.vx[i])},${asked_number(mv.vy[i])},${asked_number(mv.vz[i])}")
+    }
+    born.sort()
+    std.text.join(born, "+")
+}
+
+priv fn Asking.clear_command_scene(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>) {
+    let discard = std.bytes.Bytes.new()
+    a.changes(mut host, mut discard, false)
+    host.block_entities = BlockEntityStore.new()
+    asked_clear(mut host, mut slots)
 }
 
 fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, mut out: std.bytes.Bytes, thing: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
@@ -108,6 +163,7 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     let line = asked_line(asked_word(words, "run"))
     let seed: i64 = std.num.parse_i64(asked_word(words, "seed")) catch { _ => 0i64 }
     if line.is_empty() { out.push_byte(63u8); return }
+    host.block_entities = BlockEntityStore.new()
     asked_scene(mut host, mut slots, seed)
     slots[0].active = false
     // Watch.count resets the counter to 1000 before making the first player.
@@ -135,24 +191,33 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     for setup in asked_word(words, "first").split(";") {
         if setup.is_empty() { continue }
         let (said, _) = execute_admin_command(.Some(1u64), asked_line(setup), cfg, mut slots, mut host)
-        if is_refused(said) { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
+        if is_refused(said) { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     }
     // AskMobs.dice resets the player and level again after setup.
     slots[1].conn.personal = JavaRandom.from_long(seed)
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
+    host.loot.sequences = Map.new()
     slots[1].conn.tx.clear()
     let old = host.rules.values.clone()
     let world = asked_command_world(host)
+    let holders = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
+    let known: Set<i32> = Set.new()
+    for d in host.drops.items.view_of() { let _ = known.insert(d.entity_id) }
+    for o in host.mech.orbs.view_of() { let _ = known.insert(o.entity_id) }
+    for i in 0u64..host.mobs.len() { let _ = known.insert(host.mobs.mobs.view_of().id[i]) }
     let (reply, _) = execute_admin_command(.Some(1u64), line, cfg, mut slots, mut host)
     // A plain refusal from cannot() means that the server lacks the operation. Keep a
     // translated failure from refused() as an answer, for example a genuinely missing target.
-    if is_unknown(reply) || is_refused(reply) && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { asked_clear(mut host, mut slots); out.push_byte(63u8); return }
+    if is_unknown(reply) || is_refused(reply) && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     tell_answer(mut slots[1].conn, reply)
     let seen: Map<str, str> = Map.new<str, str>()
     if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }
     asked_difference(world, asked_command_world(host), mut seen)
+    asked_difference(holders, command_holders(mut host), mut seen)
+    let born = command_born(host, known)
+    if !born.is_empty() { seen.insert("came", born.clone()) }
     let heard = asked_messages(slots[1].conn.tx.view_of(), mut seen)
     if !heard.is_empty() { seen.insert("heard", heard.clone()) }
     for i in 0u64..old.len() {
@@ -160,6 +225,12 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     }
     let now = asked_wearing(slots[1].conn, mut host.books)
     asked_difference(before, now, mut seen)
+    slots[0].active = true
+    send_world_notes(mut slots, mut host)
+    let sounds = heard_at_block(slots[0].conn.tx.view_of())
+    if !sounds.is_empty() { seen.insert("heard", if heard.is_empty() { sounds.clone() } else { "$sounds+$heard" }) }
+    let waits = asked_waits(host)
+    if !waits.is_empty() { seen.insert("waits", waits.replace(" ", "+")) }
     let diff = std.bytes.Bytes.new()
     a.changes(mut host, mut diff, false)
     if diff.len() > 0u64 {
@@ -172,6 +243,8 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
 
 fn Asking.route_commands(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if !thing.starts_with("command/") { return false }
+    host.template_jar = jar.clone()
+    if host.loot.files.is_empty() { let _ = host.loot.read_jar(jar) }
     a.answer_command(mut host, mut slots, mut out, thing)
     true
 }
