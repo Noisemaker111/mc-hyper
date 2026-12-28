@@ -152,6 +152,7 @@ final class Scene {
     private static boolean touched() { for (int c = 0; c < 4; c++) if (level.getChunk(c & 1, c >> 1).isUnsaved()) return true; return false; }
     private static void untouched() { for (int c = 0; c < 4; c++) level.getChunk(c & 1, c >> 1).setUnsaved(false); }
     static void putBack() {
+        if (!touched()) { forget(); return; }
         var now = stands();
         for (int i = 0; i < now.length; i++) if (now[i] != was[i]) level.setBlock(new BlockPos(i & 31, (i >> 10) + LOW, i >> 5 & 31), was[i], QUIET);
         forget();

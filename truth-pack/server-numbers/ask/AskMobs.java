@@ -64,12 +64,14 @@ final class AskMobs {
     static Entity make(EntityType<?> t, long seed, double x, double z) {
         Watch.dice(seed);
         Entity e = t == EntityType.PLAYER ? Watch.player("hero") : t.create(level);
-        e.setUUID(new UUID(7, seed ^ EntityType.getKey(t).hashCode()));
+        // Before it is added: the level goes by this name when it lets one in and when it lets it go.
+        e.setUUID(called != null ? called : new UUID(7, seed ^ EntityType.getKey(t).hashCode()));
         e.moveTo(Watch.AT.x + x, Watch.AT.y, Watch.AT.z + z, 0, 0);
         e.setYHeadRot(0); e.setYBodyRot(0);
         if (e instanceof Mob m) m.setPersistenceRequired();
         settle(e);
         if (t != EntityType.PLAYER) level.addFreshEntity(e); else level.addNewPlayer((ServerPlayer) e);
+        made.add(e);
         e.setOnGround(true);
         dice(e, seed);
         return e;
@@ -106,7 +108,9 @@ final class AskMobs {
         if (e instanceof net.minecraft.world.entity.animal.armadillo.Armadillo) Vanilla.set(net.minecraft.world.entity.animal.armadillo.Armadillo.class, e, "scuteTime", 6000);
         if (e instanceof LivingEntity l) for (Object sense : ((Map<?, ?>) Vanilla.get(net.minecraft.world.entity.ai.Brain.class, l.getBrain(), "sensors")).values()) Vanilla.set(net.minecraft.world.entity.ai.sensing.Sensor.class, sense, "timeToTick", 1L);
     }
-    static void clean() { for (ServerPlayer p : List.copyOf(level.players())) level.removePlayerImmediately(p, Entity.RemovalReason.DISCARDED); Scene.putBack(); Scene.putBack(); Watch.count(); }
+    /** All that was made since the last clearing: one that has gone where no chunk is loaded is found by nobody else, and the next of its name would be turned away. */
+    static final List<Entity> made = new ArrayList<>();
+    static void clean() { for (Entity e : made) if (!e.isRemoved()) { if (e instanceof ServerPlayer p) level.removePlayerImmediately(p, Entity.RemovalReason.DISCARDED); else e.discard(); } made.clear(); for (ServerPlayer p : List.copyOf(level.players())) level.removePlayerImmediately(p, Entity.RemovalReason.DISCARDED); Scene.putBack(); Scene.putBack(); Watch.count(); }
 
     static Method method(Class<?> c, String name, int takes) {
         Class<?> own = Vanilla.owner(c, Entity.class, name);
@@ -142,6 +146,8 @@ final class AskMobs {
                     return seen;
                 } finally { clean(); }
             });
+            // One with no strength to hit with cannot: vanilla falls over when it is told to.
+            if (said == null && name.equals("doHurtTarget")) said = "cannot";
             if (said == null) return;
             if (n > 0 && !given.add(said)) continue;
             given.add(said); kept++;
@@ -176,6 +182,8 @@ final class AskMobs {
             default -> new DamageSource(harm(s));
         };
     }
+    /** What the next one made is called, where the kind and the seed do not tell it from another. */
+    static UUID called;
     /** Somebody else in the scene: still, silent and of no interest to anybody. */
     static Entity helper(EntityType<?> t, double x, double z) {
         Entity e = make(t, 5, x, z);
@@ -288,6 +296,7 @@ final class AskMobs {
                         method(cls, "addAdditionalSaveData", 1).invoke(e, tag);
                         if (m.startsWith("read")) { Entity other = make(type, 77, 1, 0); way.invoke(other, tag); tag = new CompoundTag(); method(cls, "addAdditionalSaveData", 1).invoke(other, tag); }
                         var out = new TreeMap<String, String>();
+                        Watch.strengths(e, tag, out);
                         Watch.flat("", tag, out);
                         return out;
                     } finally { clean(); }
@@ -319,7 +328,8 @@ final class AskMobs {
             if (where.equals("ground") && !m.equals("customServerAiStep")) {
                 ask(m, 0, "in=ground fire=100", e -> { e.setRemainingFireTicks(100); return new Object[0]; });
                 ask(m, 0, "in=ground young=1", e -> { if (e instanceof AgeableMob a) a.setBaby(true); if (e instanceof net.minecraft.world.entity.monster.Zombie z) z.setBaby(true); return new Object[0]; });
-                ask(m, 0, "in=ground effects=poison:0,regeneration:1,speed:1", e -> { if (e instanceof LivingEntity l) for (var f : List.of(new MobEffectInstance(MobEffects.POISON, 25, 0), new MobEffectInstance(MobEffects.REGENERATION, 25, 1), new MobEffectInstance(MobEffects.MOVEMENT_SPEED, 25, 1))) l.addEffect(f); return new Object[0]; });
+                // One at a time: vanilla works through several in the order of where they lie in memory.
+                for (boolean bad : new boolean[] { true, false }) ask(m, 0, "in=ground effects=" + (bad ? "poison:0,speed:1" : "regeneration:1,speed:1") + (bad ? "" : " health=1"), e -> { if (e instanceof LivingEntity l) { if (!bad) l.setHealth(1); for (var f : List.of(new MobEffectInstance(bad ? MobEffects.POISON : MobEffects.REGENERATION, 25, bad ? 0 : 1), new MobEffectInstance(MobEffects.MOVEMENT_SPEED, 25, 1))) l.addEffect(f); } return new Object[0]; });
             }
         }
         for (Vec3 to : List.of(new Vec3(0, 0, 1), new Vec3(0.5, 0, 0))) ask("travel", 1, "in=" + where + " x=" + Watch.number(to.x) + " z=" + Watch.number(to.z) + " motion=0.1,0.2,0", e -> { e.setDeltaMovement(0.1, 0.2, 0); if (e instanceof LivingEntity l) l.setSpeed(0.25f); if (!where.equals("ground")) { e.setOnGround(false); } return new Object[] { to }; });

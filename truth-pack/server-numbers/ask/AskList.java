@@ -100,8 +100,6 @@ public class AskList {
             add("entity", name, path(c));
             for (String m : ENTITY) {
                 Class<?> own = Vanilla.owner(c, Entity.class, m);
-                // Vanilla falls over when one with no strength to hit with is told to hit: it never tells it.
-                if (m.equals("doHurtTarget") && own == Mob.class && !DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) t).hasAttribute(net.minecraft.world.entity.ai.attributes.Attributes.ATTACK_DAMAGE)) continue;
                 if (own != null) add("entity-" + m, name, path(own) + "." + m);
             }
             if (e instanceof Mob mob) {

@@ -65,13 +65,10 @@ final class Watch {
     static String stack(ItemStack s) { return s.isEmpty() ? "empty" : AskRecipes.said(s); }
     static String kind(Entity e) { return EntityType.getKey(e.getType()).getPath(); }
 
-    /** Everything that can be read off a creature: what it is saved as, what clients are told of it, and what it is up to. Where it is and how
-     *  it moves are told from the scene's middle. */
-    static Map<String, String> state(Entity e) {
-        var out = new TreeMap<String, String>();
-        var tag = new CompoundTag();
-        e.saveWithoutId(tag);
-        for (String k : List.of("UUID", "Pos", "Paper.Origin")) tag.remove(k);
+    /** Takes the attributes and effects out of a tag and says them by name: vanilla lists them in the order of where they lie in memory. */
+    static void strengths(Entity e, CompoundTag tag, Map<String, String> out) {
+        // Effects likewise.
+        if (tag.get("active_effects") instanceof ListTag all) { for (Tag one : all) flat("effect." + word(((CompoundTag) one).getString("id")), one, out); tag.remove("active_effects"); }
         // An attribute is written once somebody has looked it up; said only when it is not what its kind starts with.
         if (e instanceof LivingEntity l && tag.get("attributes") instanceof ListTag list) {
             var born = net.minecraft.world.entity.ai.attributes.DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) l.getType());
@@ -82,6 +79,15 @@ final class Watch {
             }
             tag.remove("attributes");
         }
+    }
+    /** Everything that can be read off a creature: what it is saved as, what clients are told of it, and what it is up to. Where it is and how
+     *  it moves are told from the scene's middle. */
+    static Map<String, String> state(Entity e) {
+        var out = new TreeMap<String, String>();
+        var tag = new CompoundTag();
+        e.saveWithoutId(tag);
+        for (String k : List.of("UUID", "Pos", "Paper.Origin")) tag.remove(k);
+        strengths(e, tag, out);
         flat("", tag, out);
         out.put("x", number(e.getX() - AT.x)); out.put("y", number(e.getY() - AT.y)); out.put("z", number(e.getZ() - AT.z));
         var told = e.getEntityData().getNonDefaultValues();
