@@ -533,16 +533,6 @@ public final class FeatureTables {
         public int getMinBuildHeight() { return -64; }
     }
 
-    /** Which world's biomes have a placed feature, and where it is among that world's. */
-    static final Map<PlacedFeature, int[]> homes = new IdentityHashMap<>();
-    /** A placed feature's numbers, with heights counted in the world that has it: in the overworld for one that no biome has. */
-    static int placedAtHome(Holder<PlacedFeature> h) {
-        int[] home = homes.get(h.value());
-        boolean over = home == null || home[0] == 0;
-        GroundTables.low = over ? -64 : 0; GroundTables.high = over ? 319 : 127;
-        return placed(h);
-    }
-
     /** Every feature of one kind by its name, whatever world has it, as `/place feature` and a data pack ask for them. */
     static <T> void named(HolderLookup.Provider all, String kind, ResourceKey<? extends Registry<T>> of, java.util.function.ToIntFunction<Holder<T>> put) {
         List<String> names = new ArrayList<>(), at = new ArrayList<>();
@@ -551,7 +541,7 @@ public final class FeatureTables {
             try { at.add("" + put.applyAsInt(h)); } catch (Unported u) { skipped.put(kind.toLowerCase() + " " + name, u.getMessage()); at.add("0"); }
         });
         ClimateTables.array(kind + "_NAMES", "str", "Every " + kind.toLowerCase() + " feature, by name.", names);
-        ClimateTables.array(kind + "_AT", "u64", "Where each of `" + kind + "_NAMES` is in `FEATURES`; 0 for one that is not ported.", at);
+        ClimateTables.array(kind + "_AT", "u64", "Where each of `" + kind + "_NAMES` is in `FEATURES`, with heights as the overworld counts them; 0 for one that is not ported.", at);
     }
 
     /** The features of a world whose biomes are listed by hand in its ground's file, `of` in that order. */
@@ -561,7 +551,7 @@ public final class FeatureTables {
         Map<PlacedFeature, Holder<PlacedFeature>> holders = new IdentityHashMap<>(); Map<PlacedFeature, String> names = new IdentityHashMap<>();
         all.lookupOrThrow(Registries.PLACED_FEATURE).listElements().forEach(h -> { holders.put(h.value(), h); names.put(h.value(), h.key().location().getPath()); });
         List<String> starts = new ArrayList<>(), places = new ArrayList<>(), has = new ArrayList<>(); List<PlacedFeature> flat = new ArrayList<>();
-        for (var s : steps) { starts.add("" + flat.size()); for (PlacedFeature p : s.features()) { if (flat.contains(p)) throw new IllegalStateException("in two steps"); homes.put(p, new int[]{name.equals("NETHER") ? 1 : 2, flat.size()}); flat.add(p); places.add("" + placed(holders.get(p))); } }
+        for (var s : steps) { starts.add("" + flat.size()); for (PlacedFeature p : s.features()) { if (flat.contains(p)) throw new IllegalStateException("in two steps"); flat.add(p); places.add("" + placed(holders.get(p))); } }
         while (starts.size() < 12) starts.add("" + flat.size());
         if (flat.size() > words * 64) throw new IllegalStateException("features of " + name);
         for (String b : of) {
@@ -572,6 +562,7 @@ public final class FeatureTables {
         }
         ClimateTables.source = "biome/FeatureSorter.buildFeaturesPerStep";
         ClimateTables.array(name + "_FEATURE_STEPS", "u64", "As `FEATURE_STEPS`, of " + flat.stream().map(names::get).toList() + ".", starts);
+        ClimateTables.array(name + "_FEATURE_NAMES", "str", "As `FEATURE_NAMES`.", flat.stream().map(p -> '"' + names.get(p) + '"').toList());
         ClimateTables.array(name + "_FEATURE_AT", "u64", "As `FEATURE_AT`.", places);
         ClimateTables.array(name + "_BIOME_FEATURES", "u64", "As `BIOME_FEATURES`, by `" + name + "_BIOMES`.", has);
     }
@@ -641,7 +632,7 @@ public final class FeatureTables {
             starts.add("" + flat.size());
             for (PlacedFeature p : s.features()) {
                 if (flat.contains(p)) throw new IllegalStateException("in two steps: " + names.get(p));
-                homes.put(p, new int[]{0, flat.size()}); flat.add(p); said.add('"' + names.get(p) + '"');
+                flat.add(p); said.add('"' + names.get(p) + '"');
                 try { places.add("" + placed(holders.get(p))); } catch (Unported u) { skipped.put(names.get(p), u.getMessage()); places.add("0"); }
             }
         }
@@ -892,11 +883,9 @@ public final class FeatureTables {
         ClimateTables.array("BONE_MEAL_FEATURES", "u64", "What bone meal grows: grass on a grass block, then the features of moss, crimson nylium, warped nylium and its sprouts and twisting vines, crimson and warped fungus, and brown and red mushrooms.", fed);
         ClimateTables.array("BIOME_FLOWERS", "u64", "The flower bone meal grows in each biome, as `BIOME_NAMES`; 0 for none.", flowers);
         ClimateTables.source = "core/registries/Registries";
+        GroundTables.low = -64; GroundTables.high = 319;
         named(all, "CONFIGURED", Registries.CONFIGURED_FEATURE, h -> feature(h.value()));
-        named(all, "PLACED", Registries.PLACED_FEATURE, FeatureTables::placedAtHome);
-        List<String> home = new ArrayList<>();
-        all.lookupOrThrow(Registries.PLACED_FEATURE).listElements().sorted(Comparator.comparing(h -> h.key().location().getPath())).forEach(h -> { int[] w = homes.get(h.value()); home.add("" + (w == null ? -1 : w[0])); home.add("" + (w == null ? -1 : w[1])); });
-        ClimateTables.array("PLACED_HOMES", "i32", "For each of `PLACED_NAMES`, the world whose biomes have it and its place among that world's features; -1 twice for one that only structures or other features use.", home);
+        named(all, "PLACED", Registries.PLACED_FEATURE, FeatureTables::placed);
         ClimateTables.source = "levelgen/placement/PlacedFeature.placeWithContext";
         ClimateTables.array("FEATURES", "i32", "Features, their rules of placement, numbers, tests and blocks (layout: `features.blood`).", pool.stream().map(String::valueOf).toList());
         ClimateTables.array("FEATURE_REALS", "f64", "Their fractions.", reals.stream().map(ClimateTables::real).toList());

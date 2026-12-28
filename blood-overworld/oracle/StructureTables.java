@@ -116,6 +116,7 @@ public final class StructureTables {
         firsts.add("" + members.size() / 2);
         for (int i = 5; i < rows.size(); i += 7) if (!rows.get(i).equals("-1")) rows.set(i, "" + kept.indexOf(new ArrayList<>(sets.keySet()).get(Integer.parseInt(rows.get(i)))));
         ClimateTables.source = "levelgen/structure/placement/RandomSpreadStructurePlacement";
+        ClimateTables.array("SET_NAMES", "str", "Sets of structures that share a grid.", kept.stream().map(k -> '"' + k.replace(".json", "") + '"').toList());
         ClimateTables.array("SETS", "i32", "Structures that share a grid, seven numbers a set: spacing, separation, salt, 1 for a triangular spread, how its frequency is drawn, the set it keeps off or -1, and by how many chunks.", rows);
         ClimateTables.array("SET_ODDS", "f64", "How often a set's place is used.", odds);
         ClimateTables.array("SET_FIRST", "u64", "Where the members of each set begin.", firsts);

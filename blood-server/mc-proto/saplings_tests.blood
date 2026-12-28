@@ -1,0 +1,32 @@
+/// Features put by name into a living world, and the registries a client without the game's own data is given.
+namespace mc_proto
+
+test "features_grow_by_name_where_they_are_put" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        for cz in 0i32..3i32 { for cx in 0i32..3i32 { let _ = host.ensure_chunk_loaded(mc_world.ChunkPos { x: cx, z: cz }) } }
+        let at = mc_world.BlockPos { x: 24, y: 200, z: 24 }
+        for z in 18i32..=30 { for x in 18i32..=30 { let _ = try host.set_block(mc_world.BlockPos { x, y: 199, z }, 9u32) } }
+        host.dice = JavaRandom.from_long(7i64)
+        let oak = place_feature(mut host, "oak", at)
+        let trunk: u32 = get_block_or_air(host, at)
+        let gateway = place_feature(mut host, "end_gateway_delayed", mc_world.BlockPos { x: 24, y: 230, z: 24 })
+        let gate: u32 = get_block_or_air(host, mc_world.BlockPos { x: 24, y: 230, z: 24 })
+        let nothing = place_feature(mut host, "no_such_feature", at)
+        host.release()
+        assert(oak == .Some(true) && short_name(trunk) == "oak_log")
+        assert(gateway == .Some(true) && short_name(gate) == "end_gateway")
+        assert(nothing == .None)
+    }
+}
+
+test "a_client_with_no_data_is_given_every_registry_whole" {
+    let sizes: Vec<str> = []
+    for packet in build_vanilla_1_21_1_registries().view_of() {
+        let .Ok((name, from)) = try read_string(packet.view_of(), 0u64) else { continue }
+        let .Ok((count, _)) = try read_varint(packet.view_of(), from) else { continue }
+        sizes.push("$name $count")
+    }
+    let all: str = std.text.join(sizes, ", ")
+    assert(all == "minecraft:worldgen/biome 64, minecraft:chat_type 7, minecraft:trim_pattern 18, minecraft:trim_material 10, minecraft:wolf_variant 9, minecraft:painting_variant 50, minecraft:dimension_type 4, minecraft:damage_type 47, minecraft:banner_pattern 43, minecraft:enchantment 42, minecraft:jukebox_song 19")
+}
