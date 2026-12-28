@@ -130,6 +130,14 @@ priv fn liked(mut host: WorldHost, kind: u8, x: i32, y: i32, z: i32) -> f32 {
 /// @derived net/minecraft/world/entity/ai/util/LandRandomPos.getPos
 /// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPos
 pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool) -> Option<[f64; 3]> {
+    place_towards(mut host, mut dice, mi, who, reach, climb, land, .None)
+}
+
+/// As `random_place`, keeping to the half that lies along `heading` when there is one.
+///
+/// @derived net/minecraft/world/entity/ai/util/DefaultRandomPos.getPosAway
+/// @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomDirectionWithinRadians
+pub fn place_towards(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_rules.Walker, reach: i32, climb: i32, land: bool, heading: Option<(f64, f64)>) -> Option<[f64; 3]> {
     let mv = host.mobs.mobs.view_of()
     let kind: u8 = mv.kind[mi]
     // @derived net/minecraft/world/entity/Mob.restrictTo
@@ -141,9 +149,25 @@ pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_
     let best: f32 = 0.0f32
     let found: Option<[f64; 3]> = .None
     for _ in 0i32..10i32 {
-        let dx: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
-        let dy: i32 = java_next_int(mut dice, 2 * climb + 1) - climb
-        let dz: i32 = java_next_int(mut dice, 2 * reach + 1) - reach
+        let dx: i32 = 0
+        let dy: i32 = 0
+        let dz: i32 = 0
+        if heading is .Some((ax, az)) {
+            let half: f32 = std.f64.PI.to_f32() / 2.0f32
+            let middle: f64 = game_atan2(az, ax) - std.f32.to_f64(half)
+            let angle: f64 = middle + std.f32.to_f64(2.0f32 * next_float(mut dice) - 1.0f32) * std.f32.to_f64(half)
+            let out: f64 = std.f64.sqrt(next_double(mut dice)) * std.f32.to_f64(std.f64.sqrt(2.0).to_f32()) * reach.to_f64()
+            let east: f64 = 0.0 - out * std.f64.sin(angle)
+            let south: f64 = out * std.f64.cos(angle)
+            if std.f64.abs(east) > reach.to_f64() || std.f64.abs(south) > reach.to_f64() { continue }
+            dy = java_next_int(mut dice, 2 * climb + 1) - climb
+            dx = floor_f64_i32(east)
+            dz = floor_f64_i32(south)
+        } else {
+            dx = java_next_int(mut dice, 2 * reach + 1) - reach
+            dy = java_next_int(mut dice, 2 * climb + 1) - climb
+            dz = java_next_int(mut dice, 2 * reach + 1) - reach
+        }
         // One with a home leans towards it.
         // @derived net/minecraft/world/entity/ai/util/RandomPos.generateRandomPosTowardDirection
         if strays >= 0 && reach > 1 {
@@ -178,7 +202,12 @@ pub fn random_place(mut host: WorldHost, mut dice: JavaRandom, mi: u64, who: mc_
 ///
 /// @derived net/minecraft/world/entity/ai/navigation/GroundPathNavigation.createPath
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.moveTo
-pub fn walk_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64) -> bool {
+pub fn walk_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64) -> bool { walk_within(mut host, mut w, mi, to, pace, 1) }
+
+/// As `walk_to`, ending within `short` blocks of the place.
+///
+/// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.createPath
+pub fn walk_within(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f64, short: i32) -> bool {
     let .Some(who) = walker_of(mut host, mi) else { return false }
     if !who.on_ground && !who.in_water && mob_fluid_height(host, mi, FLUID_LAVA_KIND) <= 0.0 { return false }
     let x: i32 = floor_f64_i32(to[0u64])
@@ -201,7 +230,7 @@ pub fn walk_to(mut host: WorldHost, mut w: Walk, mi: u64, to: [f64; 3], pace: f6
     }
     w.target = [x, y, z]
     let range: f32 = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE).to_f32()
-    let found = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x, y, z }, 1, range)
+    let found = mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x, y, z }, short, range)
     let same: bool = found.nodes.len() == w.path.len() && for i in 0u64..w.path.len() { if found.nodes[i] != w.path[i] { break false } } else { true }
     if !same {
         w.path = found.nodes.clone()
