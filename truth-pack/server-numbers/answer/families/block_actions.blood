@@ -126,6 +126,7 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
     let exhausted = slots[1].conn.exhaustion
     let before = asked_wearing(slots[1].conn, mut host.books)
     let seen: Map<str, str> = Map.new<str, str>()
+    observed_spawn(slots[1].conn, mut host.books, mut before)
     observed_contents(host, pos, mut before)
     if method == "block-getMenuProvider" {
         let _ = open_provider(mut slots, 1u64, pos, state, NO_SEQUENCE, mut host)
@@ -176,10 +177,16 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
     send_world_notes(mut slots, mut host)
     if slots[1].conn.exhaustion != exhausted { seen.insert("foodExhaustionLevel", asked_number(slots[1].conn.exhaustion.to_f64())) }
     let now = asked_wearing(slots[1].conn, mut host.books)
+    observed_spawn(slots[1].conn, mut host.books, mut now)
     observed_contents(host, pos, mut now)
     asked_difference(before, now, mut seen)
     let heard = heard_at_block(slots[0].conn.tx.view_of())
     if method == "block-useWithoutItem" {
+        let chat = asked_chat(slots[1].conn.tx.view_of())
+        if !chat.is_empty() {
+            if !heard.is_empty() { heard.push("+") }
+            heard.push(chat)
+        }
         let title = observed_window(slots[1].conn)
         if !title.is_empty() {
             if !heard.is_empty() { heard.push("+") }
@@ -200,4 +207,14 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
     asked_say(seen, mut out)
     asked_clear(mut host, mut slots)
     true
+}
+
+
+/// A click can set the player's spawn even when it does not put them to sleep.
+priv fn observed_spawn(conn: ConnState, mut books: BookStore, mut keys: Map<str, str>) {
+    if conn.respawn_pos.is_none() { return }
+    let data = player_tags(conn, anvil.NbtCompound.new(), mut books)
+    for key in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnDimension", "SpawnForced"] {
+        if data.get_view(key) is .Some(value) { asked_flat_one(key.clone(), value, mut keys) }
+    }
 }
