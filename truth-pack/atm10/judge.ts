@@ -22,7 +22,7 @@ const lineless = (answer: string) => answer.replaceAll("\n", "");
 const counting = (answer: string) => answer.replace(/(tickCounter:)[1-9]\d*/gi, "$1ticking");
 const plain = (answer: string) => counting(ordered(lineless(answer)));
 
-export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, said: Map<string, string[]>) {
+export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, said: Map<string, string[]>, killed: ReadonlySet<string> = new Set()) {
   const stock = new Map([...recorded].map(([t, answers]) => [t, answers.map((a) => (a === null ? null : plain(a)))]));
   const ours = new Map([...said].map(([t, answers]) => [t, answers.map(plain)]));
   const right = new Set<string>(), wrong: string[] = [], tried = new Set<string>();
@@ -46,8 +46,20 @@ export function judge(list: Thing[], recorded: Map<string, (string | null)[]>, s
     else wrong.push(`block-entity/${name}`);
   }
   const passed = [...right].filter((t) => listed.has(t)).sort();
-  const kinds = [...new Set(list.map((t) => t.kind))].sort();
-  const count = (kind: string, things: Iterable<string>) => [...things].filter((t) => t.startsWith(`${kind}/`) && listed.has(t)).length;
-  const parts = kinds.map((name) => ({ name, matched: count(name, passed), asked: count(name, tried), total: list.filter((t) => t.kind === name).length }));
-  return { passed, parts, wrong: wrong.sort(), asked: [...tried].filter((t) => listed.has(t)).length };
+  // Differing is an answer of ours that is not stock's, or a thing that took our server down; what ours was not asked is unasked.
+  const answered = (t: string) => ours.has(t) || killed.has(t);
+  const differing = new Set(wrong.filter((t) => listed.has(t) && (t.startsWith("block-entity/") ? having.get(t.slice("block-entity/".length))!.some((b) => answered(b) && !right.has(b)) : answered(t))));
+  // There: matched, or our server showed the thing itself, if not as stock does.
+  const there = new Set(passed);
+  for (const [thing, answers] of ours) if (listed.has(thing) && shows(thing, answers)) there.add(thing);
+  const marks = list.map((t) => {
+    const thing = `${t.kind}/${t.name}`;
+    return { kind: t.kind, name: t.name, mark: right.has(thing) ? "proven" : differing.has(thing) ? "differs" : there.has(thing) ? "there" : "missing" };
+  });
+  const tally = (of: typeof marks) => {
+    const matched = of.filter((m) => m.mark === "proven").length, differs = of.filter((m) => m.mark === "differs").length;
+    return { matched, present: of.filter((m) => m.mark === "proven" || there.has(`${m.kind}/${m.name}`)).length, total: of.length, differs, unasked: of.length - matched - differs };
+  };
+  const parts = [...new Set(list.map((t) => t.kind))].sort().map((name) => ({ name, ...tally(marks.filter((m) => m.kind === name)) }));
+  return { passed, marks, whole: tally(marks), parts, wrong: wrong.sort() };
 }

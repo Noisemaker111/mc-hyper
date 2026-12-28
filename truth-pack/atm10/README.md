@@ -11,7 +11,7 @@ bun truth-pack/atm10/score.ts --mods create-1 --only recipes   # either of the t
 bun truth-pack/atm10/score.ts --mods Mekanism-,appliedenergistics2    # and ours beside them: the builder's quick check
 ```
 
-Both run on GitHub's machines (`.github/workflows/atm10.yml`); trunk's score is on the [`score-atm10` branch](https://github.com/Noisemaker111/mc-hyper/blob/score-atm10/README.md).
+Both run on GitHub's machines (`.github/workflows/atm10.yml`); trunk's score is on the [`atm10-list` branch](https://github.com/Noisemaker111/mc-hyper/blob/atm10-list/README.md).
 
 The same commands go to both servers over RCON (`questions.ts`): no window, no player, nothing recorded by hand. Stock is asked twice, standing elsewhere the second time, and an answer that differs between the two is not asked for; of saved data, only the fields that differ are not. A thing matches when every other answer is the same. One stock only refused, and one nobody has asked about, does not count.
 
@@ -23,13 +23,6 @@ A command that takes arguments is typed with the first thing the command itself 
 
 A network message is asked by joining as a NeoForge client does (`network.ts`): how the server offers it, and whether eight empty bytes of one a client may send leave the player on the server. That reaches the mod's reader, not what its handler does with a good message.
 
-| Kind | What is asked so far |
-|---|---|
-| block | Placed by command: that it stands there, its block entity's data, what its loot gives |
-| block-entity | Every block that has it matches |
-| item | The stack it makes, with the data it carries by default |
-| mob, entity | Summoned: the data the game shows of it |
-| recipe | Crafting in a crafter and cooking in the furnaces: what comes out |
-| dimension | A block set in it, and what stands at a column of heights |
-| command | Lines that take no argument: what they answer |
-| machine, network, recipes of mods' own kinds, commands with arguments | Nothing yet, so none counts |
+The score is `score.json`: `matched` (proven: every answer of ours is stock's), `present` (matched, or our server showed the thing), `total`, `differs` and `unasked`, in all and by kind; `marks.tsv.gz` has every thing.
+
+A server takes some 40 minutes to start the whole pack, so the answers are kept with `--keep`: the workflow holds them while the server's and the score's sources are unchanged, and a run then asks only what is missing.
