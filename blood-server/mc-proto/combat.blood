@@ -192,7 +192,7 @@ pub fn take_damage(
 priv fn clear_hostile_mobs(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
     for mi in 0u64..host.mobs.len() {
         let mv = host.mobs.mobs.view_of()
-        if mv.alive[mi] == mc_tick.MOB_GONE || mv.hostile[mi] == 0u8 { continue }
+        if mv.alive[mi] == mc_tick.MOB_GONE || !peace_drives_out(mv.kind[mi]) { continue }
         remove_mob_at(mut slots, mut host, mi)
     }
 }
@@ -254,6 +254,7 @@ pub fn remove_mob_at(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     host.mobs.discard(mi)
     let _ = host.mech.looks.remove(eid)
+    let _ = host.mech.turning.remove(eid)
     let _ = host.preserved_entity_nbt.remove(eid)
     let _ = host.entity_plugin_values.remove(eid)
     host.entities_dirty = true
@@ -344,6 +345,7 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if hit.cause_eid != 0 {
         let mv_by = host.mobs.mobs.view_of_mut()
         mv_by.hurt_by[mi] = hit.cause_eid
+        mv_by.idle[mi] = 0u16
     }
     host.entities_dirty = true
     // Stock remembers who hurt it: a death soon after is that player's, even by /kill or a fall.
@@ -459,6 +461,7 @@ pub fn step_combat_and_hunger(mut slots: Vec<SessionSlot>, mut host: WorldHost) 
     if host.rules.difficulty == DIFFICULTY_PEACEFUL { clear_hostile_mobs(mut slots, mut host) }
     turn_out_barred(mut slots, mut host)
     step_mob_environment(mut slots, mut host)
+    step_turning(mut slots, mut host)
     step_mob_life(mut slots, mut host)
 }
 

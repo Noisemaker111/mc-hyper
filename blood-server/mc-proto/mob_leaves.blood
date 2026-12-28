@@ -1,0 +1,247 @@
+/// How a mob leaves the world without dying: too far from everyone, for peace, or by turning into another kind.
+///
+/// @derived net/minecraft/world/entity/Mob.checkDespawn
+namespace mc_proto
+
+/// How long a mob has been turning: ticks in what turns it, and ticks left once it has begun; below nothing before that.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.conversionTime
+@derive(Copy)
+pub struct Turning {
+    pub been: i32 = 0
+    pub left: i32 = -1
+}
+
+/// Whether the mob in slot `mi` goes when nobody is near: animals, villagers and golems stay, and so does what has been in a bucket,
+/// is carrying on a trade or was tamed. `far` is how far away the nearest player is, squared.
+///
+/// @derived net/minecraft/world/entity/Mob.removeWhenFarAway
+pub fn leaves_when_far(host: WorldHost, mi: u64, far: f64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    let kind: i32 = mc_tick.mob_kind_entity_type(mv.kind[mi])
+    let name: str = mc_tick.mob_kind_name(mv.kind[mi])
+    match name {
+        "cat" | "ocelot" => return mv.lived[mi] > 2400u32 && !(mob_tags(host, mi).contains("Owner") || tag_is_on(mob_tags(host, mi), "Trusting")),
+        "chicken" => return tag_is_on(mob_tags(host, mi), "IsChickenJockey"),
+        _ => {},
+    }
+    if !mc_world.kind_is(kind, mc_world.KIND_LEFT_BEHIND) { return false }
+    match name {
+        "cod" | "salmon" | "pufferfish" | "tropical_fish" | "axolotl" => !(tag_is_on(mob_tags(host, mi), "FromBucket") || mob_tags(host, mi).contains("CustomName")),
+        "piglin" | "hoglin" => !tag_is_on(mob_tags(host, mi), "PersistenceRequired"),
+        "zombie_villager" => (pd_int(mob_tags(host, mi), "ConversionTime") ?? -1i64) < 0i64 && (pd_int(mob_tags(host, mi), "Xp") ?? 0i64) == 0i64,
+        "evoker" | "illusioner" | "pillager" | "ravager" | "vindicator" | "witch" => far > 16384.0 || !tag_is_on(mob_tags(host, mi), "Patrolling"),
+        _ => true,
+    }
+}
+
+/// Whether the mob in slot `mi` never goes by itself, whoever is near: told to stay, or holding a block or out of a bucket.
+///
+/// @derived net/minecraft/world/entity/Mob.requiresCustomPersistence
+priv fn stays_for_good(host: WorldHost, mi: u64) -> bool {
+    let tags = mob_tags(host, mi)
+    tag_is_on(tags, "PersistenceRequired") || tag_is_on(tags, "FromBucket") || tags.contains("carriedBlockState")
+}
+
+/// Whether peace drives it out: every monster but those that are not at war with players by nature.
+///
+/// @derived net/minecraft/world/entity/Mob.shouldDespawnInPeaceful
+pub fn peace_drives_out(kind: u8) -> bool {
+    if mc_world.kind_group(mc_tick.mob_kind_entity_type(kind)) != "monster" { return false }
+    match mc_tick.mob_kind_name(kind) {
+        "piglin" | "hoglin" | "shulker" | "ender_dragon" => false,
+        _ => true,
+    }
+}
+
+/// How far from the nearest player each mob is: one far away goes at once, one a little less far now and then when nothing has
+/// happened to it for half a minute. Monsters tire twice as fast in the light.
+///
+/// @derived net/minecraft/world/entity/Mob.checkDespawn
+/// @derived net/minecraft/world/entity/monster/Monster.updateNoActionTime
+pub fn step_leaving(mut slots: Vec<SessionSlot>, mut host: WorldHost) needs { std.sys.Fs } {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & mc_tick.STILL_LIFELESS != 0u8 { continue }
+        let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+        let acts: bool = mv.no_ai[mi] & mc_tick.STILL_TOLD == 0u8
+        let near: f64 = -1.0
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].conn.phase != ConnPhase.Play || slots[i].conn.dimension != DIM_OVERWORLD || slots[i].conn.game_mode == 3 { continue }
+            let (dx, dy, dz): (f64, f64, f64) = (slots[i].conn.x - x, slots[i].conn.y - y, slots[i].conn.z - z)
+            let far: f64 = dx * dx + dy * dy + dz * dz
+            if near < 0.0 || far < near { near = far }
+        }
+        let idle: u16 = mv.idle[mi]
+        if near >= 0.0 && near < 1024.0 { idle = 0u16 }
+        if near >= 1024.0 {
+            let most: f64 = if mc_world.kind_group(mc_tick.mob_kind_entity_type(kind)) == "water_ambient" { 4096.0 } else { 16384.0 }
+            let goes: bool = near > most
+            if !goes && idle > 600u16 {
+                let dice = mob_dice(host, mi)
+                goes = java_next_int(mut dice, 800) == 0
+                keep_dice(mut host, mi, dice)
+            }
+            if goes && leaves_when_far(host, mi, near) {
+                if stays_for_good(host, mi) { idle = 0u16 } else {
+                    remove_mob_at(mut slots, mut host, mi)
+                    continue
+                }
+            }
+        }
+        if idle < 60000u16 && acts {
+            idle += 1u16
+            if idle <= 600u16 && peace_drives_out(kind) {
+                let (block, sky) = lit_at(mut host, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) })
+                if std.num.max(block, sky - 15 + overworld_sky_light_for_time(host.day_time).to_i32()) >= 12 { idle += 2u16 }
+            }
+        }
+        let after = host.mobs.mobs.view_of_mut()
+        after.idle[mi] = idle
+    }
+}
+
+/// What turns a kind here, the ticks it takes to begin and those it takes from there, and what it becomes, by what sound or event.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.tick
+/// @derived net/minecraft/world/entity/monster/Skeleton.tick
+/// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/hoglin/Hoglin.customServerAiStep
+priv fn turns_to(name: str) -> str {
+    match name {
+        "zombie" => "drowned",
+        "husk" => "zombie",
+        "skeleton" => "stray",
+        "piglin" | "piglin_brute" => "zombified_piglin",
+        "hoglin" => "zoglin",
+        _ => "",
+    }
+}
+
+/// @derived net/minecraft/world/level/dimension/DimensionType.piglinSafe
+priv fn turns_in_overworld(name: str) -> bool { name == "hoglin" || name == "piglin" || name == "piglin_brute" }
+
+/// A zombie with its head under water long enough drowns, a skeleton in powder snow freezes, and what belongs in the Nether rots
+/// outside it.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.tick
+/// @derived net/minecraft/world/entity/monster/Skeleton.tick
+/// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.customServerAiStep
+pub fn step_turning(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] != 0u8 { continue }
+        let (x, y, z, kind, eid): (f64, f64, f64, u8, i32) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi], mv.id[mi])
+        let name: str = mc_tick.mob_kind_name(kind)
+        let into: str = turns_to(name)
+        if into.is_empty() { continue }
+        let t: Turning = host.mech.turning.get_cloned(eid) ?? turning_from(name, mob_tags(host, mi))
+        let turned: bool = false
+        if name == "zombie" || name == "husk" {
+            if t.left >= 0 {
+                t.left -= 1
+                turned = t.left < 0
+            } else if under_water(host, DIM_OVERWORLD, x, y + mc_world.kind_eyes(mc_tick.mob_kind_entity_type(kind)), z) {
+                t.been += 1
+                if t.been >= 600 { begins_turning(mut slots, mut host, mi, mut t, "DrownedConversionTime", 18u8) }
+            } else { t.been = -1 }
+        } else if name == "skeleton" {
+            if short_name(mob_block(host, x, y + 0.001, z)) == "powder_snow" {
+                if t.left >= 0 {
+                    t.left -= 1
+                    turned = t.left < 0
+                } else {
+                    t.been += 1
+                    if t.been >= 140 { begins_turning(mut slots, mut host, mi, mut t, "StrayConversionTime", 16u8) }
+                }
+            } else {
+                if t.left >= 0 { show_turning(mut slots, mi, eid, 16u8, false) }
+                t = Turning { been: -1 }
+            }
+        } else if !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") {
+            t.been += 1
+            turned = t.been > 300
+        }
+        host.mech.turning.insert(eid, t)
+        if turned { turns(mut slots, mut host, mi, name, into) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/monster/Zombie.readAdditionalSaveData
+/// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.readAdditionalSaveData
+priv fn turning_from(name: str, tags: anvil.NbtCompound) -> Turning {
+    if turns_in_overworld(name) { return Turning { been: mc_world.compound_int_or(tags, "TimeInOverworld", 0) } }
+    Turning { been: mc_world.compound_int_or(tags, "InWaterTime", 0), left: mc_world.compound_int_or(tags, if name == "skeleton" { "StrayConversionTime" } else { "DrownedConversionTime" }, -1) }
+}
+
+/// Writes how far along it is into the tags it is saved with.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.addAdditionalSaveData
+/// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.addAdditionalSaveData
+pub fn turning_tags(mut out: anvil.NbtCompound, host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let .Some(t) = host.mech.turning.get_cloned(mv.id[mi]) else { return }
+    match mc_tick.mob_kind_name(mv.kind[mi]) {
+        "zombie" | "husk" => {
+            out.set("InWaterTime", anvil.NbtTag.Int { v: t.been })
+            out.set("DrownedConversionTime", anvil.NbtTag.Int { v: t.left })
+        },
+        "skeleton" => out.set("StrayConversionTime", anvil.NbtTag.Int { v: t.left }),
+        _ => out.set("TimeInOverworld", anvil.NbtTag.Int { v: t.been }),
+    }
+}
+
+/// It begins to shake, for three hundred ticks.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.startUnderWaterConversion
+priv fn begins_turning(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut t: Turning, key: str, index: u8) {
+    t.left = 300
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    show_turning(mut slots, mi, eid, index, true)
+    set_mob_tag(mut host, mi, key, anvil.NbtTag.Int { v: t.left })
+    let kind: u8 = host.mobs.mobs.view_of().kind[mi]
+    host.mech.looks.insert(eid, look_from_tags(kind, mob_tags(host, mi), mut host.books))
+}
+
+/// @derived net/minecraft/server/level/ServerEntity.sendDirtyEntityData
+priv fn show_turning(mut slots: Vec<SessionSlot>, mi: u64, eid: i32, index: u8, on: bool) {
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    write_varint(mut out, eid)
+    out.push_byte(index)
+    write_varint(mut out, 8)
+    out.push_byte(if on { 1u8 } else { 0u8 })
+    out.push_byte(0xffu8)
+    send_to_mob_watchers(mut slots, mi, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// It is another kind from here on.
+///
+/// @derived net/minecraft/world/entity/monster/Zombie.doUnderWaterConversion
+/// @derived net/minecraft/world/entity/monster/Zombie.convertToZombieType
+/// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.finishConversion
+priv fn turns(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, name: str, into: str) {
+    let mv = host.mobs.mobs.view_of()
+    let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
+    let silent: bool = tag_is_on(mob_tags(host, mi), "Silent")
+    let could_break: bool = tag_is_on(mob_tags(host, mi), "CanBreakDoors")
+    let _ = host.mech.turning.remove(mv.id[mi])
+    let nether: bool = turns_in_overworld(name)
+    if nether && !silent {
+        let (loud, pitch): (f32, f32) = mob_pitch(mut host, mi)
+        play_named(mut slots, DIM_OVERWORLD, "entity.$name.converted_to_zombified", mob_sound_source(kind), x, y, z, loud, pitch, 0)
+    }
+    let held = if name == "piglin" { read_stacks(mob_tags(host, mi), "Inventory", mut host.books) } else { [] }
+    for st in held.view_of() { if !st.is_empty() { let _ = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, x, y, z) } }
+    let .Some(ni) = turn_into(mut slots, mut host, mi, into, true) else { return }
+    if nether {
+        add_mob_effect(mut slots, mut host, ni, ActiveEffect { id: 8, amplifier: 0, ticks: 200 })
+        return
+    }
+    if name != "skeleton" { grow_strong(mut host, ni, luck_now(host), could_break) }
+    if silent { return }
+    note_level_event(mut host, match name {
+        "zombie" => 1040,
+        "husk" => 1041,
+        _ => 1048,
+    }, mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y), z: floor_f64_i32(z) }, 0)
+}

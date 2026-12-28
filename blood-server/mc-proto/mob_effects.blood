@@ -97,9 +97,10 @@ priv fn encode_mob_data(eid: i32, health: f32, rows: [MobEffect], flags: u8, mor
 pub fn mob_pairing_packet(host: WorldHost, mi: u64) -> Vec<u8> {
     let mv = host.mobs.mobs.view_of()
     let still: u8 = mv.no_ai[mi]
-    let flags: u8 = (if still & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 })
+    let flags: u8 = (if still & mc_tick.STILL_TOLD != 0u8 { 1u8 } else { 0u8 }) | (if mv.aggressive[mi] != 0u8 { 4u8 } else { 0u8 }) | hand_flag(host, mv.id[mi])
     let own = std.bytes.Bytes.with_capacity(8u64)
-    write_kind_values(mut own, mv.kind[mi], host.begun_in)
+    let says_all: bool = if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { look.whole } else { false }
+    if !says_all { write_kind_values(mut own, mv.kind[mi], host.begun_in) }
     if still & mc_tick.STILL_LIFELESS == 0u8 { write_animal_data(mut own, host, mi) }
     if host.mech.looks.get_view(mv.id[mi]) is .Some(look) { own.push_bytes(look.values.view_of()) }
     if still & mc_tick.STILL_LIFELESS != 0u8 {
@@ -133,7 +134,7 @@ priv fn refresh_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     let eid: i32 = host.mobs.mobs.view_of().id[mi]
     if !host.mech.swirls_due.contains(eid) { host.mech.swirls_due.push(eid) }
     if faster && host.mobs.mobs.view_of().lived[mi] >= MOB_SPEED_TOLD_AT {
-        let speed = mob_attributes_packet(eid, host.mobs.mobs.view_of().kind[mi], host.mech.mob_effects.view_of(), mob_is_wet(host, mi))
+        let speed = mob_attributes_packet(host, mi)
         broadcast_to_all_play(mut slots, S2C_UPDATE_ATTRIBUTES, speed.view_of())
     }
 }

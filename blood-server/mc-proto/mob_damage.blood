@@ -44,6 +44,7 @@ pub fn mob_attribute(mut host: WorldHost, mi: u64, attribute: i32) -> f64 {
         let held = read_stacks(tags, "HandItems", mut host.books)
         if !held.is_empty() && !held[0u64].is_empty() { stack_changes(mut changes, held[0u64], "mainhand") }
         if own_attribute(tags, attribute, mut changes) is .Some(own) { base = own }
+        young_changes(mut changes, mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]), tags)
     }
     attribute_value(changes, attribute, base)
 }
@@ -218,8 +219,7 @@ pub fn mob_leaves(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
     if name == "fox" { fell.push(let_go(mut host, mi, "HandItems", 0u64)) }
     for st in mob_loot(mut host, mi, hit, weapon, by_player).view_of() { fell.push(st) }
     if looted && mc_world.entity_is(id, "m") {
-        gear_falls(mut host, mi, weapon, by_player, mut fell)
-        if name == "wither" { fell.push(ItemStack { item_id: parse_item_name_1211("nether_star") ?? 0, count: 1 }) }
+        own_drops(mut host, mi, weapon, by_player, mut fell)
     }
     what_it_carried(mut host, mi, name, mut fell)
     for st in fell.view_of() {
@@ -247,6 +247,14 @@ priv fn let_go(mut host: WorldHost, mi: u64, key: str, at: u64) -> ItemStack {
     }
     set_mob_tag(mut host, mi, key, anvil.NbtTag.List { list: anvil.NbtList.new(10u8, move kept) })
     on[at]
+}
+
+/// What falls besides its loot: its gear, and a wither's star.
+///
+/// @derived net/minecraft/world/entity/boss/wither/WitherBoss.dropCustomDeathLoot
+pub fn own_drops(mut host: WorldHost, mi: u64, weapon: ItemStack, by_player: bool, mut fell: Vec<ItemStack>) {
+    gear_falls(mut host, mi, weapon, by_player, mut fell)
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "wither" { fell.push(ItemStack { item_id: parse_item_name_1211("nether_star") ?? 0, count: 1 }) }
 }
 
 /// What it held and wore falls, seldom and worn down, or for certain and whole when it was picked up or given: hands first, then

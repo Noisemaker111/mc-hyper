@@ -314,11 +314,11 @@ priv fn breed(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64
         drop_orb(mut host.mech, mut host.mobs.next_entity_id, DIM_OVERWORLD, x, y, z, points)
     }
     let coat: u8 = if kind == mc_tick.MOB_KIND_SHEEP { lamb_coat(mut host, one, other) } else { 0u8 }
-    let child: i32 = host.mobs.spawn(kind, x, y, z)
+    let child: i32 = host.put_mob(kind, x, y, z, 0)
     host.entities_dirty = true
     let .Some(ci) = host.mobs.find_index_by_id(child) else { return }
+    make_young(mut host, ci)
     let born = host.mobs.mobs.view_of_mut()
-    born.age[ci] = NEWBORN_AGE
     born.coat[ci] = coat
 }
 
@@ -369,9 +369,11 @@ pub fn read_animal(data: anvil.NbtCompound, mut mobs: mc_tick.MobPool, mi: u64) 
 /// @derived net/minecraft/world/entity/animal/Animal.addAdditionalSaveData
 pub fn animal_tags(mut extra: anvil.NbtCompound, host: WorldHost, mi: u64) {
     let mv = host.mobs.mobs.view_of()
-    if !breeds(mv.kind[mi]) { return }
+    let kind: i32 = mc_tick.mob_kind_entity_type(mv.kind[mi])
+    let animal: bool = mc_world.kind_is(kind, mc_world.KIND_ANIMAL)
+    if !animal && !mc_world.entity_is(kind, "n") { return }
     extra.push("Age", anvil.NbtTag.Int { v: mv.age[mi] })
-    extra.push("InLove", anvil.NbtTag.Int { v: mv.in_love[mi].to_i32() })
+    if animal { extra.push("InLove", anvil.NbtTag.Int { v: mv.in_love[mi].to_i32() }) }
     if mv.kind[mi] == mc_tick.MOB_KIND_SHEEP {
         extra.push("Color", anvil.NbtTag.Byte { v: (mv.coat[mi] & 15u8).to_i8() })
         extra.push("Sheared", anvil.NbtTag.Byte { v: if mv.coat[mi] & COAT_SHORN != 0u8 { 1i8 } else { 0i8 } })

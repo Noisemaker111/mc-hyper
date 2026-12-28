@@ -333,6 +333,10 @@ pub struct Mob {
     ///
     /// @derived net/minecraft/world/entity/vehicle/VehicleEntity.setHurtDir
     pub rocks_left: u8
+    /// Ticks since anything last happened to it.
+    ///
+    /// @derived net/minecraft/world/entity/LivingEntity.noActionTime
+    pub idle: u16
 }
 
 /// `Mob.alive`: gone and its slot free, living, or lying dead for its last second.
@@ -555,19 +559,6 @@ pub enum MobSpawnOrigin {
     FromDisk,
 }
 
-/// The wool of a sheep nobody bred: mostly white, now and then black, grey, brown or pink.
-///
-/// @derived net/minecraft/world/entity/animal/Sheep.getRandomSheepColor
-priv fn wild_coat(seed: u64) -> u8 {
-    let roll: u64 = (seed >> 7u64) % 100u64
-    if roll < 5u64 { 15u8 }
-    else if roll < 10u64 { 7u8 }
-    else if roll < 15u64 { 8u8 }
-    else if roll < 18u64 { 12u8 }
-    else if (seed >> 23u64) % 500u64 == 0u64 { 6u8 }
-    else { 0u8 }
-}
-
 /// Spawns one mob of `kind` with full pose, velocity, health, and on-ground state
 /// (used both for `/spawnmob` and real `entities/r.*.mca` hydration).
 pub fn MobPool.spawn_full(
@@ -595,7 +586,6 @@ pub fn MobPool.spawn_full(
     let hostile: u8 = if mob_kind_is_hostile(kind) { 1u8 } else { 0u8 }
     let etype: i32 = mob_kind_entity_type(kind)
     let stillness: u8 = mob_kind_stillness(kind)
-    let coat: u8 = if kind == MOB_KIND_SHEEP && origin == MobSpawnOrigin.Live { wild_coat(ai_seed) } else { 0u8 }
 
     // Reuse first dead slot if available so long-running night spawning never grows SoA tables unboundedly.
     let n: u64 = pool.mobs.len()
@@ -655,11 +645,12 @@ pub fn MobPool.spawn_full(
         mv.panic[reuse_idx] = 0u8
         mv.fed_by[reuse_idx] = 0
         mv.courting[reuse_idx] = 0u8
-        mv.coat[reuse_idx] = coat
+        mv.coat[reuse_idx] = 0u8
         mv.saddled[reuse_idx] = 0u8
         mv.dice[reuse_idx] = dice
         mv.unheard[reuse_idx] = 0
         mv.hurt_by[reuse_idx] = 0
+        mv.idle[reuse_idx] = 0u16
         mv.rocks_left[reuse_idx] = 0u8
 
         let ev = pool.entities.view_of_mut()
@@ -722,12 +713,13 @@ pub fn MobPool.spawn_full(
             panic: 0u8,
             fed_by: 0,
             courting: 0u8,
-            coat,
+            coat: 0u8,
             saddled: 0u8,
             dice,
             unheard: 0,
             hurt_by: 0,
             rocks_left: 0u8,
+            idle: 0u16,
         })
         pool.entities.push(Entity {
             id: eid.to_u32(),
