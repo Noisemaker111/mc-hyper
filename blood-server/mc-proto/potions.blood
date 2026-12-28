@@ -7,52 +7,6 @@ priv const ENTITY_TYPE_THROWN_POTION: i32 = 82
 /// A drink takes this long.
 priv const ENTITY_EVENT_USED_ITEM: u8 = 9u8
 
-/// @derived net/minecraft/world/item/ThrowablePotionItem.use
-pub fn throw_potion(mut slots: Vec<SessionSlot>, actor_idx: u64, mut host: WorldHost) -> bool {
-    let at: u64 = slots[actor_idx].conn.held_slot.to_u64()
-    if at >= slots[actor_idx].conn.hotbar.len() || slots[actor_idx].conn.hotbar[at].is_empty() { return false }
-    let held: ItemStack = slots[actor_idx].conn.hotbar[at]
-    let name: str = item_name_1211(held.item_id)
-    if name != "splash_potion" && name != "lingering_potion" { return false }
-    let owner: i32 = slots[actor_idx].conn.entity_id
-    let yaw: f64 = slots[actor_idx].conn.yaw.to_f64() * DEG
-    let pitch: f64 = slots[actor_idx].conn.pitch.to_f64() * DEG
-    // A thrown potion leaves twenty degrees above the eye's line.
-    let dx: f64 = -std.f64.sin(yaw) * std.f64.cos(pitch)
-    let dy: f64 = -std.f64.sin(pitch - 20.0 * DEG)
-    let dz: f64 = std.f64.cos(yaw) * std.f64.cos(pitch)
-    let long: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    let r = world_random(mut host.mech)
-    let vx: f64 = (dx / long + spread(mut r)) * 0.5
-    let vy: f64 = (dy / long + spread(mut r)) * 0.5
-    let vz: f64 = (dz / long + spread(mut r)) * 0.5
-    shoot_arrow(mut slots, mut host, ArrowEntity {
-        entity_id: 0,
-        x: slots[actor_idx].conn.x,
-        y: slots[actor_idx].conn.y + 1.52,
-        z: slots[actor_idx].conn.z,
-        vx,
-        vy,
-        vz,
-        age_ticks: 0u16,
-        active: true,
-        dim: slots[actor_idx].conn.dimension,
-        owner,
-        pickup: 0u8,
-        potion: held.data.potion,
-        item_id: held.item_id,
-    })
-    let splashes: bool = name == "splash_potion"
-    used(mut slots[actor_idx].conn, held)
-    sound_at_player(mut slots, actor_idx, "entity.${name}.throw", if splashes { SOURCE_PLAYERS } else { SOURCE_NEUTRAL }, 0.5f32, 0.4f32 / (note_roll(mut host) * 0.4f32 + 0.8f32))
-    if slots[actor_idx].conn.game_mode != 1 {
-        slots[actor_idx].conn.hotbar[at].count -= 1
-        if slots[actor_idx].conn.hotbar[at].count <= 0 { slots[actor_idx].conn.hotbar[at] = ItemStack.empty() }
-        sync_hotbar_slot(mut slots[actor_idx].conn, at, host.books)
-    }
-    true
-}
-
 /// Every effect's colour, in the order of `EFFECT_NAMES`.
 ///
 /// @derived net/minecraft/world/effect/MobEffects
