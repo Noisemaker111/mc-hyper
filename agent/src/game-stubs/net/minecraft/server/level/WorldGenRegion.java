@@ -2,7 +2,7 @@
 package net.minecraft.server.level;
 
 /** patch/LandPatch adds the mchyper member and opens the step. */
-public abstract class WorldGenRegion implements net.minecraft.world.level.WorldGenLevel, net.minecraft.world.level.LevelAccessor {
+public abstract class WorldGenRegion implements net.minecraft.world.level.WorldGenLevel, net.minecraft.world.level.LevelAccessor, net.minecraft.world.level.biome.BiomeManager.NoiseBiomeSource {
     public Object mchyper$land;
     public net.minecraft.world.level.chunk.status.ChunkStep generatingStep;
     public net.minecraft.world.level.chunk.ChunkAccess center;
