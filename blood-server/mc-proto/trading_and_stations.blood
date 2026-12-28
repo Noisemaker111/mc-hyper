@@ -98,6 +98,7 @@ pub fn open_villager_trading(
     let wid: u8 = next_window(mut slots[actor_idx].conn)
     slots[actor_idx].conn.open_window_id = wid
     slots[actor_idx].conn.open_container_kind = CONTAINER_MERCHANT
+    slots[actor_idx].conn.menu.drag.clear()
     slots[actor_idx].conn.open_merchant_eid = villager_eid
     slots[actor_idx].conn.selected_trade_index = 0
     for si in 0u64..STATION_SLOT_COUNT {
@@ -204,29 +205,23 @@ pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, mut host: Worl
     sync_merchant_window(mut conn, conn.open_window_id, host.books)
 }
 
-/// Applies one `ClickContainerC2S (0x0E)` click inside an open Merchant trading window.
-pub fn handle_merchant_container_click(
-    mut conn: ConnState,
-    pkt: ClickContainerPacket,
-    mut host: WorldHost,
-) {
-    if pkt.slot < 0i16 {
-        return
-    }
-    let s: u64 = pkt.slot.to_u64()
-    if s == 2u64 {
+/// The merchant owns the offer. The other slots, including payment, use the shared transaction.
+/// @derived net/minecraft/world/inventory/MerchantMenu.quickMoveStack
+pub fn handle_merchant_container_click(mut conn: ConnState, pkt: ClickContainerPacket, mut host: WorldHost) -> ItemStack {
+    if pkt.slot == 2i16 && (pkt.mode == 0 || pkt.mode == 1) {
+        conn.menu.drag.clear()
         // Output slot: execute trade!
         refresh_merchant_output(mut conn, host)
         let out_st = conn.station_slots[2]
         if out_st.is_empty() {
             sync_merchant_window(mut conn, pkt.window_id, host.books)
-            return
+            return ItemStack.empty()
         }
         let eid: i32 = conn.open_merchant_eid
         let tidx_i: i32 = conn.selected_trade_index
         let .Some(vt) = host.mech.villagers.remove(eid) else {
             sync_merchant_window(mut conn, pkt.window_id, host.books)
-            return
+            return ItemStack.empty()
         }
         let tidx: u64 = tidx_i.to_u64()
         let traded = false
@@ -237,7 +232,7 @@ pub fn handle_merchant_container_click(
             } else if conn.carried.is_empty() {
                 true
             } else {
-                conn.carried.item_id == out_st.item_id
+                same_item(conn.carried, out_st)
                     && conn.carried.count + out_st.count <= out_st.limit()
             }
             if can_take && tr.uses < tr.max_uses {
@@ -274,41 +269,22 @@ pub fn handle_merchant_container_click(
         }
         refresh_merchant_output(mut conn, host)
         sync_merchant_window(mut conn, pkt.window_id, host.books)
-        return
+        return ItemStack.empty()
     }
 
-    if s < 2u64 {
-        if pkt.mode == 1 {
-            if !conn.station_slots[s].is_empty() {
-                let (added, _) = hotbar_add_item(mut conn.hotbar, conn.station_slots[s].item_id, conn.station_slots[s].count)
-                conn.station_slots[s].count -= added
-                if conn.station_slots[s].count <= 0 {
-                    conn.station_slots[s] = ItemStack.empty()
-                }
-            }
-        } else {
-            let (nt, nc) = apply_slot_pickup_place(conn.station_slots[s], conn.carried, pkt.button)
-            conn.station_slots[s] = nt
-            conn.carried = nc
-        }
+    if pkt.slot == 2i16 && pkt.mode != 3 && pkt.mode != 5 { return ItemStack.empty() }
+    let cells = build_station_window_slots(conn.station_slots.view_of(), conn.hotbar.view_of())
+    let before_a = conn.station_slots[0]
+    let before_b = conn.station_slots[1]
+    let creative = conn.game_mode == 1
+    let thrown = menu_transaction(mc_rules.MERCHANT_MENU, 3u64, 39u64, mut cells, mut conn.carried, mut conn.menu.drag, pkt, creative, host.books.recipes)
+    for i in 0u64..PLAYER_INV_SLOTS { conn.hotbar[inv_index(i)] = cells[3u64 + i] }
+    if cells[0] != before_a || cells[1] != before_b {
+        conn.station_slots[0] = cells[0]
+        conn.station_slots[1] = cells[1]
         refresh_merchant_output(mut conn, host)
         answer_payment(conn, mut host)
-        sync_merchant_window(mut conn, pkt.window_id, host.books)
-        return
     }
-
-    let inv_idx_opt: Option<u64> = if s >= 3u64 && s <= 29u64 {
-        .Some(s + 6u64)
-    } else if s >= 30u64 && s <= 38u64 {
-        .Some(s - 30u64)
-    } else {
-        .None
-    }
-    if inv_idx_opt is .Some(inv_idx) && inv_idx < conn.hotbar.len() {
-        let (nt, nc) = apply_slot_pickup_place(conn.hotbar[inv_idx], conn.carried, pkt.button)
-        conn.hotbar[inv_idx] = nt
-        conn.carried = nc
-    }
-    refresh_merchant_output(mut conn, host)
     sync_merchant_window(mut conn, pkt.window_id, host.books)
+    thrown
 }

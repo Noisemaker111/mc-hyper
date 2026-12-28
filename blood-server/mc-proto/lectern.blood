@@ -60,6 +60,7 @@ priv fn open_lectern(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.
     slots[actor_idx].conn.open_window_id = wid
     slots[actor_idx].conn.open_container_pos = pos
     slots[actor_idx].conn.open_container_kind = CONTAINER_LECTERN
+    slots[actor_idx].conn.menu.drag.clear()
     let open = encode_open_screen(wid.to_i32(), MENU_TYPE_LECTERN, "container.lectern")
     send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open.view_of())
     send_lectern(mut slots[actor_idx].conn, mut host)
@@ -143,11 +144,58 @@ pub fn lectern_button(mut slots: Vec<SessionSlot>, actor_idx: u64, button: u8, m
             broadcast_item_drop_spawn(mut slots, host.drops.last_in(dim), mut host.mob_pkt_scratch, host.books)
         }
     }
+    tell_readers(mut slots, dim, pos, !taken.is_empty(), mut host)
+}
+
+/// A lectern exposes just its book. Number keys still have access to the player's nine private slots.
+/// @derived net/minecraft/world/level/block/entity/LecternBlockEntity.onBookItemRemove
+pub fn lectern_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickContainerPacket, mut host: WorldHost) needs { std.sys.Fs, jvm.AotBridgeC, jvm.HostLibs } {
+    let dim = slots[actor_idx].conn.dimension
+    let pos = slots[actor_idx].conn.open_container_pos
+    let creative = slots[actor_idx].conn.game_mode == 1
+    let book = ItemStack.empty()
+    host.swap_dim(dim)
+    if host.block_entities.get_index(pos) is .Some(at) && host.block_entities.entries[at].kind == .Lectern {
+        book = host.block_entities.entries[at].slots[0]
+    }
+    host.swap_dim(dim)
+    if book.is_empty() { return }
+    let cells: Vec<ItemStack> = [book]
+    for i in 0u64..HOTBAR_SLOTS { cells.push(slots[actor_idx].conn.hotbar[i]) }
+    let cursor = slots[actor_idx].conn.carried
+    let thrown = menu_transaction(mc_rules.LECTERN_MENU, 1u64, 1u64, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes)
+    // A real lectern's container does not allow inserting a stack from the screen.
+    if !cells[0].is_empty() && cells[0] != book { send_lectern(mut slots[actor_idx].conn, mut host); return }
+    slots[actor_idx].conn.carried = cursor
+    for i in 0u64..HOTBAR_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[i + 1u64] }
+    if cells[0].is_empty() {
+        host.swap_dim(dim)
+        if host.block_entities.get_index(pos) is .Some(at) {
+            host.block_entities.entries[at].slots[0] = ItemStack.empty()
+            host.block_entities.entries[at].page = 0
+            host.block_entities.entries[at].dirty_save = true
+        }
+        host.swap_dim(dim)
+        host.mark_chunk_dirty_save_in_dim(dim, pos.chunk_pos())
+        let state: u32 = if (try host.get_block_in_dim(dim, pos)) is .Ok(s) { s } else { 0u32 }
+        let next = mc_world.state_with_prop(state, "has_book", "false")
+        if is_lectern(state) && (try host.set_block_in_dim(dim, pos, next)) is .Ok(_) { broadcast_block_update_in_dim(mut slots, dim, pos, next, host) }
+        tell_readers(mut slots, dim, pos, true, mut host)
+    } else {
+        send_lectern(mut slots[actor_idx].conn, mut host)
+    }
+    if !thrown.is_empty() {
+        let hs = slots[actor_idx].conn.held_slot.to_u64()
+        throw_item(mut slots, actor_idx, thrown, hs, mut host)
+    }
+}
+
+priv fn tell_readers(mut slots: Vec<SessionSlot>, dim: u8, pos: mc_world.BlockPos, taken: bool, mut host: WorldHost) {
     // Everyone reading it sees the turned page; a lectern with no book closes on them.
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].conn.open_container_kind != CONTAINER_LECTERN || slots[i].conn.dimension != dim || slots[i].conn.open_container_pos != pos { continue }
         send_lectern(mut slots[i].conn, mut host)
-        if !taken.is_empty() {
+        if taken {
             let shut: Vec<u8> = [slots[i].conn.open_window_id]
             send_packet(mut slots[i].conn, S2C_CONTAINER_CLOSE, shut.view_of())
             slots[i].conn.open_window_id = 0u8

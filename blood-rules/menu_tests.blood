@@ -1,0 +1,31 @@
+namespace mc_rules
+
+@derive(Copy, Eq)
+priv struct HeldTest {
+    count: i32
+    tag: i32
+}
+
+impl MenuStack for HeldTest {
+    fn units(st: HeldTest) -> i32 { st.count }
+    fn capacity(st: HeldTest) -> i32 { 16 }
+    fn number(st: HeldTest) -> i32 { 1 }
+    fn amount(st: HeldTest, count: i32) -> HeldTest { HeldTest { count, tag: if count > 0 { st.tag } else { 0 } } }
+    fn combines(st: HeldTest, other: HeldTest) -> bool { st.tag == other.tag }
+}
+
+test "a menu moves whole components and respects the held stack limit" {
+    let m = MenuLayout { kind: 0, first: 9u64, slots: 45u64 }
+    let empty = HeldTest { count: 0, tag: 0 }
+    let items = Vec.filled<HeldTest>(45u64, empty)
+    let over: Vec<u64> = []
+    let cursor = empty
+    items[9] = HeldTest { count: 7, tag: 13 }
+    let _ = transact(m, mut items, mut cursor, mut over, MenuClick { slot: 9, button: 1, mode: 0 })
+    assert cursor.count == 4 && items[9].count == 3 && cursor.tag == 13
+    items[10] = HeldTest { count: 15, tag: 13 }
+    let _ = transact(m, mut items, mut cursor, mut over, MenuClick { slot: 10, button: 0, mode: 0 })
+    assert cursor.count == 3 && items[10].count == 16
+    let drop = transact(m, mut items, mut cursor, mut over, MenuClick { slot: -999, button: 1, mode: 0 })
+    assert drop.count == 1 && drop.tag == 13 && cursor.count == 2
+}

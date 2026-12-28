@@ -1,0 +1,23 @@
+namespace mc_proto
+
+test "throwing from an ender chest removes one stack and spawns it once" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.compression_threshold = -1
+        slots[0].conn.open_window_id = 1u8
+        slots[0].conn.open_container_kind = CONTAINER_STORAGE
+        slots[0].conn.menu.block = BLOCK_MENU_ENDER_CHEST
+        slots[0].conn.menu.ender = Vec.filled<ItemStack>(27u64, ItemStack.empty())
+        slots[0].conn.menu.ender[3] = ItemStack { item_id: 1, count: 7 }
+        let pkt = ClickContainerPacket { window_id: 1u8, state_id: 0, slot: 3i16, button: 1i8, mode: 4 }
+        menu_click(mut slots, 0u64, pkt, mut host)
+        assert slots[0].conn.menu.ender[3].is_empty()
+        assert slots[0].conn.carried.is_empty()
+        assert host.drops.items.len() == 1u64
+        assert host.drops.items[0].count == 7 && host.drops.items[0].item_id == 1
+        host.release()
+    }
+}

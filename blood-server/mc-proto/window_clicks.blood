@@ -28,29 +28,6 @@ pub fn throw_item(mut slots: Vec<SessionSlot>, actor_idx: u64, st: ItemStack, fr
     }
 }
 
-/// What a drop click takes out: the cursor when clicked outside the window, else from the slot
-/// under it. Empty for any other click.
-///
-/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
-pub fn take_thrown(mut cells: Vec<ItemStack>, mut cursor: ItemStack, pkt: ClickContainerPacket) -> ItemStack {
-    if pkt.button != 0i8 && pkt.button != 1i8 { return ItemStack.empty() }
-    if pkt.mode == 0 && pkt.slot == 0i16 - 999i16 && !cursor.is_empty() {
-        let out: ItemStack = cursor
-        out.count = if pkt.button == 0i8 { cursor.count } else { 1 }
-        cursor.count -= out.count
-        if cursor.count <= 0 { cursor = ItemStack.empty() }
-        return out
-    }
-    if pkt.mode != 4 || !cursor.is_empty() || pkt.slot < 0i16 || pkt.slot.to_u64() >= cells.len() { return ItemStack.empty() }
-    let at: u64 = pkt.slot.to_u64()
-    if cells[at].is_empty() { return ItemStack.empty() }
-    let out: ItemStack = cells[at]
-    out.count = if pkt.button == 0i8 { 1 } else { cells[at].count }
-    cells[at].count -= out.count
-    if cells[at].count <= 0 { cells[at] = ItemStack.empty() }
-    out
-}
-
 /// One click in window 0 or a crafting table's window.
 ///
 /// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleContainerClick
@@ -58,7 +35,8 @@ pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCo
     let outside: bool = pkt.slot == 0i16 - 999i16 && pkt.mode == 0
     let dragged: bool = pkt.mode == 5
     let keyed: bool = pkt.mode == 2 && pkt.button >= 0i8 && pkt.button <= 8i8 && pkt.slot > 0i16 && !(pkt.window_id == 0u8 && (pkt.slot >= 5i16 && pkt.slot <= 8i16 || pkt.slot == 45i16))
-    if !outside && !dragged && !keyed && pkt.mode != 4 && pkt.mode != 6 {
+    if (pkt.window_id == 0u8 || pkt.slot == 0i16) && !outside && !dragged && !keyed && pkt.mode != 3 && pkt.mode != 4 && pkt.mode != 6 {
+        slots[actor_idx].conn.menu.drag.clear()
         apply_conn_container_click(mut slots[actor_idx].conn, pkt, mut host)
         return
     }
@@ -73,15 +51,10 @@ pub fn inventory_click(mut slots: Vec<SessionSlot>, actor_idx: u64, pkt: ClickCo
     for i in 0u64..HOTBAR_SLOTS { cells.push(slots[actor_idx].conn.hotbar[i]) }
     if pkt.window_id == 0u8 { cells.push(slots[actor_idx].conn.offhand) }
     let cursor: ItemStack = slots[actor_idx].conn.carried
-    let thrown: ItemStack = take_thrown(mut cells, mut cursor, pkt)
-    if thrown.is_empty() {
-        // A drag passes over neither the result nor the armour.
-        let barred: bool = dragged && (pkt.slot == 0i16 || pkt.window_id == 0u8 && pkt.slot >= 5i16 && pkt.slot <= 8i16)
-        if !barred && !outside && pkt.mode != 4 {
-            let creative: bool = slots[actor_idx].conn.game_mode == 1
-            storage_click(size, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative)
-        }
-    }
+    let kind = if pkt.window_id == 0u8 { mc_rules.PLAYER_MENU } else { mc_rules.CRAFTING_MENU }
+    let creative = slots[actor_idx].conn.game_mode == 1
+    let n = cells.len()
+    let thrown = menu_transaction(kind, size, n, mut cells, mut cursor, mut slots[actor_idx].conn.menu.drag, pkt, creative, host.books.recipes)
     for i in 0u64..grid { slots[actor_idx].conn.craft_grid[i] = cells[1u64 + i] }
     for i in 0u64..worn { slots[actor_idx].conn.armor[i] = cells[1u64 + grid + i] }
     for i in HOTBAR_SLOTS..PLAYER_INV_SLOTS { slots[actor_idx].conn.hotbar[i] = cells[size + i - HOTBAR_SLOTS] }
