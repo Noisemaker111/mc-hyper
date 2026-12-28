@@ -80,7 +80,7 @@ async function judge(binary: string, jar: string, family: string, out: Map<strin
   for (const line of questions.toString().split("\n")) {
     if (line[0] === "S") scene = line.slice(2);
     if (line[0] !== "Q") continue;
-    const end = line.indexOf(" ", 2), thing = line.slice(2, end < 0 ? undefined : end);
+    const end = line.indexOf(" ", 2), thing = line.slice(2, end < 0 ? undefined : end).replaceAll("~", " "); // a space of the name is written so
     let t = out.get(thing);
     if (!t) out.set(thing, (t = { right: 0, wrong: 0, first: [] }));
     if (vanilla[n]) t.stirred = true;
