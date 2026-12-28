@@ -6,6 +6,9 @@ namespace jvm
 /// Operand and local slots of a started thread; the primordial thread keeps the VM's larger arenas.
 const GREEN_ARENA: u64 = 65536u64
 
+/// How many finished threads' slots are kept.
+priv const GREEN_SPARE: u64 = 8u64
+
 /// Why a suspended thread is not running.
 @derive(Copy)
 pub enum Block {
@@ -75,6 +78,9 @@ pub struct Green {
     pub scheduling: bool
     pub next_slot: u32
     pub threads: Vec<GreenThread>
+    /// Operand and local slots of threads that have finished, for the next ones: a program starts far more threads than
+    /// it has at a time, and two megabytes made new for each are the most of starting one.
+    pub spare: Vec<(Vec<JvmVal>, Vec<JvmVal>)>
     /// `Thread` objects holding an unpark permit.
     pub permits: Set<u32>
     pub monitors: Map<u64, MonitorState>
@@ -124,7 +130,7 @@ pub struct Green {
 /// @derived JVMS §2.5.1 one `pc` and stack per thread
 pub fn Green.new() -> Green {
     Green {
-        epoch: [0u64; 1], space: 0u64, current: 0u32, scheduling: false, next_slot: 2u32, threads: [], permits: Set.new(),
+        epoch: [0u64; 1], space: 0u64, current: 0u32, scheduling: false, next_slot: 2u32, threads: [], spare: [], permits: Set.new(),
         monitors: Map.new(), clinit_owner: Map.new(), home: [], result: .None, primordial_error: .None, fatal: .None,
         switches: 0u64,
         in_callback: 0u32,
@@ -143,13 +149,8 @@ pub fn Green.new() -> Green {
 }
 
 /// @derived java/lang/Thread.start
-priv fn new_green_thread(slot: u32, thread_ref: u32) -> GreenThread {
-    let eval_stack: Vec<JvmVal> = Vec.with_capacity(GREEN_ARENA)
-    let locals_buf: Vec<JvmVal> = Vec.with_capacity(GREEN_ARENA)
-    for _ in 0u64..GREEN_ARENA {
-        eval_stack.push(jval_int(0i32))
-        locals_buf.push(jval_int(0i32))
-    }
+priv fn new_green_thread(slot: u32, thread_ref: u32, mut spare: Vec<(Vec<JvmVal>, Vec<JvmVal>)>) -> GreenThread {
+    let (eval_stack, locals_buf) = spare.pop() catch { NotFound => (Vec.filled<JvmVal>(GREEN_ARENA, jval_int(0i32)), Vec.filled<JvmVal>(GREEN_ARENA, jval_int(0i32))) }
     GreenThread {
         slot, started: false, block: .Ready, notified: false, eval_stack: move eval_stack, locals_buf: move locals_buf,
         call_stack: [], call_depth: 0u32, roots: [], scanned: 0u64, native: false, in_callback: 0u32, thread_ref, thread_depth: 1u32,
@@ -245,7 +246,8 @@ pub fn green_preempt(mut vm: Vm, sp: u64, locals_top: u64) needs { AotBridgeC } 
 pub fn green_spawn(mut vm: Vm, thread: u32) {
     let slot = vm.state.green.next_slot
     vm.state.green.next_slot += 1u32
-    vm.state.green.threads.push(new_green_thread(slot, thread))
+    let made = new_green_thread(slot, thread, mut vm.state.green.spare)
+    vm.state.green.threads.push(move made)
 }
 
 /// @derived java/lang/Thread.interrupted
@@ -430,7 +432,10 @@ priv fn green_retire(mut vm: Vm) {
         let record = save_thread(mut vm.state, slot, .Ready, 0u64, 0u64)
         vm.state.green.home.push(move record)
     } else {
-        let _done = save_thread(mut vm.state, slot, .Ready, 0u64, 0u64)
+        let done = save_thread(mut vm.state, slot, .Ready, 0u64, 0u64)
+        if vm.state.green.spare.len() < GREEN_SPARE {
+            vm.state.green.spare.push((std.mem.replace(mut done.eval_stack, []), std.mem.replace(mut done.locals_buf, [])))
+        }
     }
     vm.state.green.current = 0u32
 }
