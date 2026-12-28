@@ -95,7 +95,11 @@ pub fn equip_sound_name(item_id: i32) -> str {
 /// left in the hand.
 ///
 /// @derived net/minecraft/world/entity/LivingEntity.addEatEffect
-pub fn can_always_eat(item_id: i32) -> bool { item_default(item_id, "food.can_always_eat") == "1" }
+/// HoneyBottleItem starts a drink directly, even at full hunger.
+/// @derived net/minecraft/world/item/HoneyBottleItem.use
+pub fn can_always_eat(item_id: i32) -> bool {
+    item_name_1211(item_id) == "honey_bottle" || item_default(item_id, "food.can_always_eat") == "1"
+}
 
 /// The effects eating `item_id` brings, each rolled by its own chance.
 ///
@@ -120,14 +124,10 @@ pub fn eat_effects(item_id: i32, mut dice: JavaRandom) -> Vec<ActiveEffect> {
 /// @derived net/minecraft/world/entity/player/Player.eat
 pub fn eating_leaves(item_id: i32) -> i32 { item_id_1211(item_default(item_id, "food.using_converts_to.id")) ?? ITEM_AIR }
 
-/// Whether `item_id` is the tool `state` drops for by its own rules: a sword or shears only for cobweb, a
-/// digging tool for what it digs faster and can take.
+/// A tool can dig a block quickly without qualifying for the drops of that tier.
+/// The block may still drop for anyone. That separate question is answered by vanilla_digs.
 ///
 /// @derived net/minecraft/world/item/Item.isCorrectToolForDrops
 pub fn correct_tool_for(state: u32, item_id: i32) -> bool {
-    let name: str = item_name_1211(item_id)
-    if name == "shears" { return mc_world.state_name(state) == "minecraft:cobweb" }
-    if name.ends_with("_sword") { return mc_world.state_name(state) == "minecraft:cobweb" }
-    let (speed, able) = vanilla_digs(state, item_id)
-    able && speed > 1.0f32
+    tool_rule_1211(mc_world.vanilla_state(state), item_id).1
 }

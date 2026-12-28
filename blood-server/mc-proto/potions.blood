@@ -180,7 +180,7 @@ pub fn start_consume(mut conn: ConnState) -> bool {
     let item: i32 = conn.hotbar[at].item_id
     let name: str = item_name_1211(item)
     let food: bool = food_nutrition(item) is .Some(_) && (conn.food < 20 || can_always_eat(item))
-    if name != "potion" && name != "milk_bucket" && !food { return false }
+    if name != "potion" && name != "milk_bucket" && name != "ominous_bottle" && !food { return false }
     conn.draw_ticks = 0
     true
 }
@@ -216,12 +216,26 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) 
     let held: ItemStack = slots[si].conn.hotbar[at]
     let name: str = if held.is_empty() { "" } else { item_name_1211(held.item_id) }
     let food: bool = !held.is_empty() && (food_nutrition(held.item_id) is .Some(_))
-    if name != "potion" && name != "milk_bucket" && !food { return }
+    if name != "potion" && name != "milk_bucket" && name != "ominous_bottle" && !food { return }
     slots[si].conn.draw_ticks = -1
     let done = encode_entity_event(slots[si].conn.entity_id, ENTITY_EVENT_USED_ITEM)
     send_packet(mut slots[si].conn, S2C_ENTITY_EVENT, done.view_of())
+    if name == "ominous_bottle" {
+        drink_omen(mut slots, si, mut host, held, at)
+        return
+    }
     if food {
-        let _ = handle_player_eat_food(mut slots, si, host.books, mut host.dice)
+        if handle_player_eat_food(mut slots, si, host.books, mut host.dice) && name == "honey_bottle" {
+            // Honey cures poison even if the drinker is in creative.
+            remove_effect(mut slots[si].conn, EFFECT_POISON)
+            if slots[si].conn.game_mode != 1 {
+                let bottle = stack_named("glass_bottle", 1)
+                if slots[si].conn.hotbar[at].is_empty() {
+                    slots[si].conn.hotbar[at] = bottle
+                    sync_hotbar_slot(mut slots[si].conn, at, host.books)
+                } else { hand_over(mut slots[si].conn, bottle, host) }
+            }
+        }
         return
     }
     if name == "milk_bucket" {
@@ -237,6 +251,29 @@ priv fn finish_drink(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost) 
     let empty: str = if name == "milk_bucket" { "minecraft:bucket" } else { "minecraft:glass_bottle" }
     if parse_item_name_1211(empty) is .Some(id) {
         slots[si].conn.hotbar[at] = ItemStack { item_id: id, count: 1 }
+        sync_hotbar_slot(mut slots[si].conn, at, host.books)
+    }
+}
+
+/// The ominous bottle breaks and applies Bad Omen at the level carried by this stack.
+/// @derived net/minecraft/world/item/OminousBottleItem.finishUsingItem
+priv fn drink_omen(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack, at: u64) {
+    used(mut slots[si].conn, held)
+    did(mut slots[si].conn, Feat { trigger: "consume_item", item: held_item(held, host.books) })
+    let dim = slots[si].conn.dimension
+    let (x, y, z) = (slots[si].conn.x, slots[si].conn.y, slots[si].conn.z)
+    play_sound(mut slots, dim, sound_id("item.ominous_bottle.dispose"), SOURCE_PLAYERS, std.f64.floor(x) + 0.5, std.f64.floor(y) + 0.5, std.f64.floor(z) + 0.5, 1.0f32, 1.0f32)
+    if effect_by_name("minecraft:bad_omen") is .Some(id) {
+        let level: i32 = if host.books.extras.at(held.data.extra) is .Some(i) {
+            (pd_int(host.books.extras.all[i].saved, "minecraft:ominous_bottle_amplifier") ?? 0i64).to_i32()
+        } else { 0 }
+        let fresh = effect_level(slots[si].conn, id) == 0
+        carry_effect(mut slots, si, ActiveEffect { id, amplifier: level, ticks: 120000, visible: false, icon: true })
+        if fresh { play_sound(mut slots, dim, sound_id("event.mob_effect.bad_omen"), SOURCE_PLAYERS, x, y, z, 1.0f32, 1.0f32) }
+    }
+    if slots[si].conn.game_mode != 1 {
+        slots[si].conn.hotbar[at].count -= 1
+        if slots[si].conn.hotbar[at].count == 0 { slots[si].conn.hotbar[at] = ItemStack.empty() }
         sync_hotbar_slot(mut slots[si].conn, at, host.books)
     }
 }
