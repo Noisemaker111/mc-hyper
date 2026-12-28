@@ -773,6 +773,7 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
     let inventory = pack_object(mut host, player, "method_31548", "()Lnet/minecraft/class_1661;", [])?
     let codec = host.pack.vm.view_of()[0u64].static_object("net/minecraft/class_1799", "field_49269")
     let slot: u64 = 0u64
+    let behind: bool = false
     for list in ["field_7547", "field_7548", "field_7544"] {
         let stacks = host.pack.vm.view_of()[0u64].object_field(inventory, list)
         let buffer = host.pack.buffer([])?
@@ -787,11 +788,14 @@ priv fn pack_take_player(mut slots: Vec<SessionSlot>, idx: u64, mut host: WorldH
                 if slot >= 36u64 || slot == slots[idx].conn.held_slot.to_i64().to_u64() { host.pack.side.players[at].dressed = false }
                 set_shared_slot(mut slots[idx].conn, slot, st)
                 if slot < 36u64 && slots[idx].conn.open_window_id == 0u8 { sync_hotbar_slot(mut slots[idx].conn, slot, host.books) }
+                if slot < 36u64 && slots[idx].conn.open_window_id != 0u8 { behind = true }
             }
             slot += 1u64
         }
         if p != raw.len() { fail .Stopped { why: "an inventory with data the Blood server does not hold" } }
     }
+    // Behind a window of the Blood server's own the client hears of its inventory through that window; a mod's menu tells it itself.
+    if behind && slots[idx].conn.open_container_kind != CONTAINER_PACK { sync_inventory(mut slots[idx].conn, host) }
     let rides: bool = host.pack.vm.view_of()[0u64].object_field(player, "field_6034") != 0u32
     let (x, y, z): (f64, f64, f64) = (pack_double(mut host, player, "method_23317")?, pack_double(mut host, player, "method_23318")?, pack_double(mut host, player, "method_23321")?)
     if x != host.pack.side.players[at].x || y != host.pack.side.players[at].y || z != host.pack.side.players[at].z {
