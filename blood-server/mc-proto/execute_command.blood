@@ -479,7 +479,36 @@ pub fn execute_command(asker: Asker, tokens: [str], cfg: ServerConfig, mut slots
                 if by_entity { forked = true }
                 at += used + 1u64
             },
-            "on" | "summon" => return (cannot("This server cannot `/execute $word` yet"), false),
+            "summon" => {
+                let kind = plain_name(rest[0])
+                if mc_world.entity_number(kind).is_none() {
+                    return (argument_failure(joined(tokens[0u64..at + 2u64], 0u64), if rest.len() > 1u64 { " ${joined(rest, 1u64)}" } else { "" }, "argument.resource.not_found", [kind, "entity_type"]), false)
+                }
+                for one in now.view_of() {
+                    let id = host.mobs.next_entity_id
+                    let said = summon_command(one, ["summon", rest[0].clone()], mut slots, mut host)
+                    if is_refused(said) {
+                        if forked { continue }
+                        return (said, false)
+                    }
+                    // Redirect to the new entity at the existing command position. An
+                    // empty item can discard itself before the selector sees it.
+                    let source = one.clone()
+                    source.who = .None
+                    source.entity = .None
+                    for p in everything(slots, host).view_of() {
+                        if p.id == id && !(p.among is .Players) { source.entity = .Some(p.clone()); break }
+                    }
+                    if source.entity.is_none() && kind == "item" {
+                        source.entity = .Some(Picked { among: .Drops, id, kind: kind.clone(), name: keyed("block.minecraft.air", "Air"), dim: one.dim, x: one.x, y: one.y, z: one.z })
+                    }
+                    source.eye_offset = source_eyes(source, slots, host)
+                    next.push(move source)
+                }
+                host.command_value = .None
+                at += 2u64
+            },
+            "on" => return (cannot("This server cannot `/execute $word` yet"), false),
             _ => return (unknown_command(line), false),
         }
         // Going on in as many places as the rule names, or more, it goes on in none; a command that has split says nothing of it.

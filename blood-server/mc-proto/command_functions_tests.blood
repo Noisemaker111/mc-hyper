@@ -54,3 +54,25 @@ test "scheduled functions retain tick order and replace or clear through level d
         host.release()
     }
 }
+
+test "an enabled pack loads nested functions and ordered tags before the first tick" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("w/datapacks/demo/data/tasks/function/deep")?
+            std.sys.Fs.make_dir_all("w/datapacks/demo/data/minecraft/tags/function")?
+            std.sys.write_text("w/datapacks/demo/data/tasks/function/deep/open.mcfunction", "data merge storage tasks:seen {opened:1}\n")?
+            std.sys.write_text("w/datapacks/demo/data/minecraft/tags/function/load.json", "{\"values\":[\"tasks:deep/open\"]}")?
+            let host = WorldHost.generate(0, 1u64)
+            host.world_dir = "w"
+            let slots: Vec<SessionSlot> = []
+            let data = read_snbt("{DataPacks:{Enabled:[\"vanilla\",\"file/demo\"]}}") ?? anvil.NbtCompound.new()
+            load_functions(mut host, data)
+            assert host.functions.bodies.contains("tasks:deep/open")
+            assert host.functions.tags.contains("#minecraft:load")
+            step_functions(mut slots, mut host, false)
+            let saved = host.storage.read("w", "tasks:seen") ?? anvil.NbtCompound.new()
+            assert pd_int(saved, "opened") == .Some(1i64)
+            host.release()
+        }
+    }
+}
