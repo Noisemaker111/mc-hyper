@@ -636,8 +636,26 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
                 let id = mob_uuid_words(host, hog)
                 m.brain.known.insert("angry_at", Recollection { entity: hog, until: m.brain.now + 600i64 })
                 brain_remember(mut host, mi, "minecraft:angry_at", anvil.NbtTag.IntArray { items: move id }, 600i64)
+                // StartHuntingHoglin calls setAngerTarget (which calls dontKillAnyMoreHoglinsForAWhile
+                // for Hoglin targets) and then calls dontKillAnyMoreHoglinsForAWhile a second time.
+                let _ = java_next_int(mut host.dice, 1801)
                 let hunt_ttl: i64 = (600 + java_next_int(mut host.dice, 1801)).to_i64()
                 remember_number(mut host, mi, mut m.brain, "hunted_recently", 1i64, hunt_ttl)
+                return true
+            }
+            if kind == "camel" && n.activity == "idle" && a0 == "2.0" {
+                if camel_refuses(host, mi) || m.brain.known.contains("walk_target") { return false }
+                if n.args.len() == 2u64 {
+                    if !m.brain.known.contains("look_target") { return false }
+                    let to = recall(m.brain, "look_target")
+                    remember_walk(mut m.brain, to, behavior_arg(n, 0u64), behavior_arg(n, 1u64).to_i64().to_i32())
+                    return true
+                }
+                let .Some(who) = walker_of(mut host, mi) else { return false }
+                let dice = mob_dice(host, mi)
+                let found = random_place(mut host, mut dice, mi, who, 10, 7, true)
+                keep_dice(mut host, mi, dice)
+                if found is .Some(to) { remember_walk(mut m.brain, Recollection { at: to }, behavior_arg(n, 0u64), 0) }
                 return true
             }
             if kind == "frog" && (n.activity == "idle" || n.activity == "lay_spawn") {
@@ -1429,8 +1447,8 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
     }
     choose_activity(mut host, mi, mut m.brain)
     expire_memories(mut host, mi, mut m.brain)
-    if kind == "warden" {
-        nz_warden_touch_check(mut slots, mut host, mi, mut m)
+    if (kind == "hoglin" || kind == "zoglin" || kind == "warden") && m.strike != 0 {
+        nz_brain_strike(mut slots, mut host, mi, mut m)
     }
     host.mech.minds[mi] = m
     if kind == "piglin" || kind == "villager" || kind == "allay" { gather_items(mut slots, mut host, mi, kind) }

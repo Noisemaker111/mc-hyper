@@ -106,7 +106,7 @@ pub fn nz_strider_lava_approaches(mut host: WorldHost, mi: u64, mut m: Mind, mut
     let in_lava: bool = mob_fluid_height(host, mi, FLUID_LAVA_KIND) > 0.0
     if g.running {
         if in_lava { return false }
-        if g.age >= -g.left || g.age > 1200 { return false }
+        if g.age < -g.left || g.age > 1200 { return false }
         let st = get_block_or_air(host, g.point)
         let above = get_block_or_air(host, step(g.point, UP))
         return mc_world.is_lava_state(st) && mc_world.is_air_state(above)
@@ -310,7 +310,7 @@ pub fn nz_warden_touch_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     for si in 0u64..slots.len() {
         let c = slots[si].conn
         if !slots[si].active || c.phase != ConnPhase.Play || c.game_mode == 3 || c.game_mode == 1 || c.is_dead { continue }
-        if std.f64.abs(c.x - wx) < 0.75 && std.f64.abs(c.z - wz) < 0.75 && std.f64.abs(c.y - wy) < 2.9 {
+        if std.f64.abs(c.x - wx) < 0.85 && std.f64.abs(c.z - wz) < 0.85 && std.f64.abs(c.y - wy) < 2.9 {
             touched_si = .Some(si)
             break
         }
@@ -321,6 +321,10 @@ pub fn nz_warden_touch_check(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     let py: f64 = slots[si].conn.y
     let pz: f64 = slots[si].conn.z
     remember_number(mut host, mi, mut m.brain, "touch_cooldown", 1i64, 21i64)
+    if !m.brain.known.contains("attack_target") {
+        m.brain.known.insert("sniff_cooldown", Recollection { value: 1i64, until: m.brain.now + 101i64 })
+        brain_remember(mut host, mi, "minecraft:sniff_cooldown", anvil.NbtTag.Compound { compound: anvil.NbtCompound.new() }, 100i64)
+    }
     m.brain.known.insert("disturbance_location", Recollection { at: [std.f64.floor(px), std.f64.floor(py), std.f64.floor(pz)] })
     warden_add_anger(mut host, mi, words, 35)
     let tags = mob_tags(host, mi)
@@ -671,44 +675,25 @@ pub fn nz_polar_bear_melee(host: WorldHost, mi: u64, mut m: Mind, mut g: Goal, a
     true
 }
 
-/// @derived net/minecraft/world/entity/animal/Rabbit.customServerAiStep
-/// @derived net/minecraft/world/entity/animal/Rabbit$RabbitMoveControl.tick
-pub fn nz_rabbit_hop(mut host: WorldHost, mi: u64, mut m: Mind) {
-    let (x, y, z, grounded): (f64, f64, f64, bool) = {
-        let mv = host.mobs.mobs.view_of()
-        (mv.x[mi], mv.y[mi], mv.z[mi], mv.on_ground[mi] != 0u8)
+/// Execute a brain MeleeAttack immediately for Hoglin/Zoglin so doHurtTarget runs in brain.tick.
+///
+/// @derived net/minecraft/world/entity/monster/hoglin/Hoglin.doHurtTarget
+/// @derived net/minecraft/world/entity/monster/Zoglin.doHurtTarget
+pub fn nz_brain_strike(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut m: Mind) {
+    let victim: i32 = m.strike
+    if victim == 0 { return }
+    m.strike = 0
+    let eid: i32 = host.mobs.mobs.view_of().id[mi]
+    let kname: str = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi])
+    if host.mobs.find_index_by_id(victim) is .Some(ti) {
+        mob_swings(mut slots, mi, eid)
+        let _ = mob_hurts(mut slots, mut host, mi, ti)
+    } else if slot_of(slots, victim) is .Some(si) {
+        strike_player_in_reach(mut slots, mut host, mi, si)
     }
-    if m.jump_wait > 0 { m.jump_wait -= 1 }
-    if grounded {
-        if m.walk.op == MOVE_JUMPS {
-            m.walk.op = MOVE_WAITS
-            m.walk.forward = 0.0f32
-            m.jump_wait = if m.walk.pace < 2.2 { 10 } else { 1 }
-        }
-        if m.jump_wait == 0 && (!walk_done(m.walk) || m.walk.op == MOVE_TO) {
-            let (wx, wy, wz): (f64, f64, f64) = (m.walk.wanted[0u64], m.walk.wanted[1u64], m.walk.wanted[2u64])
-            let (dx, dz): (f64, f64) = (wx - x, wz - z)
-            if dx * dx + dz * dz > 1.0e-5 {
-                let wanted: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
-                let turn = host.mobs.mobs.view_of_mut()
-                turn.yaw[mi] = wanted
-            }
-            let power: f64 = if wy > y + 0.5 { 0.5 } else if m.walk.pace <= 0.6 { 0.2 } else { 0.3 }
-            let speed: f32 = (m.walk.pace * walking_speed(mut host, mi) * m.walk.speed_factor).to_f32()
-            let mv = host.mobs.mobs.view_of_mut()
-            mv.vy[mi] = power
-            m.walk.op = MOVE_JUMPS
-            m.walk.forward = speed
-            m.spell_cast = 19u8
-        } else {
-            m.walk.forward = 0.0f32
-        }
-    } else if m.walk.op == MOVE_JUMPS {
-        m.walk.forward = (m.walk.pace * walking_speed(mut host, mi) * m.walk.speed_factor).to_f32()
-    } else {
-        m.walk.forward = 0.0f32
+    if kname == "warden" {
+        m.brain.known.insert("sonic_boom_cooldown", Recollection { value: 1i64, until: m.brain.now + 40i64 })
     }
-    if m.swim_jump { jump(mut host, mut m, mi) }
 }
 
 /// Per-tick N-Z mob state maintenance (e.g. GlowSquid DarkTicksRemaining decay).
@@ -716,6 +701,21 @@ pub fn nz_rabbit_hop(mut host: WorldHost, mi: u64, mut m: Mind) {
 /// @derived net/minecraft/world/entity/GlowSquid.aiStep
 pub fn nz_tick_extras(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, kind: u8, eid: i32) {
     let kname = mc_tick.mob_kind_name(kind)
+    if kname == "warden" && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid {
+        let mind = std.mem.replace(mut host.mech.minds[mi], Mind {})
+        nz_warden_touch_check(mut slots, mut host, mi, mut mind)
+        host.mech.minds[mi] = mind
+    }
+    // @derived net/minecraft/world/entity/monster/piglin/PiglinAi.updateActivity
+    // @derived net/minecraft/world/entity/monster/hoglin/HoglinAi.updateActivity
+    if (kname == "piglin" || kname == "hoglin") && mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.now == 1i64 {
+        let act = host.mech.minds[mi].brain.active.clone()
+        if kname == "piglin" && (act.contains("avoid") || act.contains("ride") || act.contains("admire_item") || act.contains("celebrate")) && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") {
+            mob_says(mut slots, mut host, mi, "entity.piglin.retreat")
+        } else if kname == "hoglin" && act.contains("avoid") && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") {
+            mob_says(mut slots, mut host, mi, "entity.hoglin.retreat")
+        }
+    }
     if kname == "glow_squid" {
         let dark: i32 = (pd_int(mob_tags(host, mi), "DarkTicksRemaining") ?? 0i64).to_i32()
         if dark > 0 {
