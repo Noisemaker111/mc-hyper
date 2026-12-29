@@ -11,7 +11,11 @@ bun truth-pack/server-numbers/list.ts                    # everything the server
 bun truth-pack/server-numbers/list.ts block-randomTick   # one kind, with what is not claimed and the vanilla method that decides it
 ```
 
-A first run in a checkout builds the answering program from nothing (under a minute); after an edit it takes 6 to 13 s, nearly all of it the compiler. It needs `bun`, `blood` and `git`, and no Java. Mojang's 1.21.1 jar, whose loot tables our server reads, is fetched once and checked by hash.
+Checkouts share builds by source content. The scorer starts a separate compiled Blood comparer from `compare/` when
+any family needs new answers. It checks every answer and counts exact rows by question. Only differing rows need the
+normalization rules and diagnostics below. The answering program never receives the reference answers. A missing or
+truncated answer file still gets the missing answers wrong and is never cached. Changes to the comparer invalidate
+the verdicts. A first build can take over a minute, mostly in the compiler. It needs `bun`, `blood` and `git`, and no Java. Mojang's 1.21.1 jar, whose loot tables our server reads, is fetched once and checked by hash.
 
 ## The most there is
 

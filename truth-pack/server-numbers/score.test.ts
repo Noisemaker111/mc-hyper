@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { join } from "node:path";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { analyzeFamilyFiles, familyCacheKey, publishOnce } from "./score";
@@ -44,3 +44,29 @@ test("two scorers share one compilation and a failure releases the store", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the compiled comparison keeps question order, uncertain fields and scene details", async () => {
+  const { buildJudge, compared } = await import("./score");
+  const dir = mkdtempSync(join(tmpdir(), "numbers-compare-"));
+  try {
+    const q = Buffer.from("S icy 🌨\nQ a/x+b/y first\nQ a/x second\nQ a/x+b/y third\nQ b/y fourth\n");
+    const v = Buffer.from("ok\ndice=? fixed=y\nexpected\n\n");
+    const a = Buffer.from("ok\ndice=7 fixed=y\nactual\n\n");
+    const binary = await buildJudge();
+    const run = (actual: Buffer, suffix: string) => {
+      const files = ["q", "v", "a", suffix].map(f => join(dir, f));
+      [q, v, actual].forEach((data, i) => writeFileSync(files[i]!, data));
+      const result = Bun.spawnSync([binary, ...files]);
+      expect(result.exitCode).toBe(0);
+      return files[3]!;
+    };
+    const wrong = { scene: "icy 🌨", asked: "third", vanilla: "expected", ours: "actual" };
+    expect(compared(readFileSync(run(a, "report"), "utf8"), q, v, a)).toEqual([
+      ["a/x", { right: 2, wrong: 1, first: [wrong], stirred: true }],
+      ["b/y", { right: 2, wrong: 1, first: [wrong], stirred: true }],
+    ]);
+    expect(existsSync(run(Buffer.from("ok\n"), "short"))).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
