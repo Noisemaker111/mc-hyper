@@ -17,11 +17,14 @@ public final class LongsPatch extends FamilyPatch implements Opcodes {
 
     @Override public ZipSwap.Result apply(ClassLoader loader, String name, byte[] in) {
         try {
+            ClassNode c = Hooks.node(in);
             for (String[] p : SHAPES) {
                 String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
-                if (!why.isEmpty()) throw new Exception(why);
+                if (!why.isEmpty()) {
+                    MethodNode m = Hooks.method(c, p[0], p[1]);
+                    if (m == null || !Structural.hasNoMixin(c, m)) throw new Exception(why);
+                }
             }
-            ClassNode c = Hooks.node(in);
             instead(Hooks.method(c, SHAPES[0][0], SHAPES[0][1]));
             AroundPatch.define(c, "HyperLongs", null);
             Longs.PART.proved(name);
