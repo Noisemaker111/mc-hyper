@@ -122,13 +122,13 @@ priv fn spawn_is_valid_empty_block(host: WorldHost, pos: mc_world.BlockPos, mob:
 /// Whether `mob` may stand on `below_st` as `BlockState.isValidSpawn`.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isValidSpawn
-priv fn block_is_valid_spawn_for(host: WorldHost, below_st: u32, mob: str) -> bool {
+priv fn block_is_valid_spawn_for(host: WorldHost, below_st: u32, mob: str, fire_immune: bool) -> bool {
     let name = mc_world.state_name(below_st)
     if name == "minecraft:bedrock" || name == "minecraft:barrier" || name == "minecraft:glass" || name.ends_with("_stained_glass") || name == "minecraft:tinted_glass" || name == "minecraft:ice" || name == "minecraft:packed_ice" || name == "minecraft:blue_ice" {
         if name == "minecraft:ice" && mob == "polar_bear" { return true }
         return false
     }
-    if name == "minecraft:magma_block" { return mob == "magma_cube" || mob == "zombified_piglin" || mob == "piglin" || mob == "ghast" || mob == "strider" }
+    if name == "minecraft:magma_block" { return fire_immune }
     if name == "minecraft:soul_sand" { return true }
     if spawn_block_in_tag("leaves", spawn_block_id(below_st)) { return mob == "ocelot" || mob == "parrot" }
     // Top face must be sturdy full square (excludes bottom slabs, torches, plants, etc.).
@@ -148,7 +148,7 @@ priv fn placement_ok(host: WorldHost, pos: mc_world.BlockPos, pt: i32, mob: str,
         return spawn_is_lava(here)
     }
     // ON_GROUND
-    if !block_is_valid_spawn_for(host, below, mob) { return false }
+    if !block_is_valid_spawn_for(host, below, mob, fire_immune) { return false }
     spawn_is_valid_empty_block(host, pos, mob, fire_immune) && spawn_is_valid_empty_block(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z }, mob, fire_immune)
 }
 
@@ -228,16 +228,18 @@ priv fn check_spawn_rules_lit(
             false
         },
         "drowned" => {
-            if !spawn_is_water(below) && !spawn_is_water(here) { return false }
-            let deep_ok: bool = spawn_biome_in_tag("more_frequent_drowned_spawns", biome)
-            let chance: i32 = if deep_ok { 15 } else { 40 }
-            if java_next_int(mut r, chance) != 0 { return false }
-            difficulty != 0u8 && ly < 58 && is_dark_enough_lit(block_l, sky_l, sky_dark, mut r)
+            if !spawn_is_water(below) { return false }
+            let ok: bool = difficulty != 0u8 && is_dark_enough_lit(block_l, sky_l, sky_dark, mut r) && spawn_is_water(here)
+            if spawn_biome_in_tag("more_frequent_drowned_spawns", biome) {
+                java_next_int(mut r, 15) == 0 && ok
+            } else {
+                java_next_int(mut r, 40) == 0 && ly < 58 && ok
+            }
         },
         "ghast" => difficulty != 0u8 && java_next_int(mut r, 20) == 0,
         "magma_cube" => difficulty != 0u8,
-        "piglin" => below_name != "minecraft:nether_wart_block",
-        "zombified_piglin" => difficulty != 0u8 && below_name != "minecraft:nether_wart_block",
+        "piglin" => below_name != "minecraft:nether_wart_block" && raw_b <= 11,
+        "zombified_piglin" => difficulty != 0u8 && below_name != "minecraft:nether_wart_block" && raw_b <= 11,
         "hoglin" => below_name != "minecraft:nether_wart_block",
         "strider" => {
             let py: i32 = pos.y
@@ -252,7 +254,7 @@ priv fn check_spawn_rules_lit(
         "frog" => spawn_block_in_tag("frogs_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
         "goat" => spawn_block_in_tag("goats_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
         "mooshroom" => spawn_block_in_tag("mooshrooms_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:mycelium" || raw_b >= 12),
-        "ocelot" => java_next_int(mut r, 3) != 0 && ly >= 63 && (below_name == "minecraft:grass_block" || spawn_block_in_tag("leaves", below_id)),
+        "ocelot" => java_next_int(mut r, 3) != 0 && ly >= 63 && (below_name == "minecraft:grass_block" || spawn_block_in_tag("leaves", below_id) && raw_b >= 12),
         "parrot" => spawn_block_in_tag("parrots_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
         "polar_bear" => {
             if bright <= 8 || (below_name != "minecraft:grass_block" && raw_b < 12) { return false }
@@ -263,7 +265,7 @@ priv fn check_spawn_rules_lit(
             }
         },
         "rabbit" => spawn_block_in_tag("rabbits_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
-        "turtle" => ly < 67 && ly > 59 && below_name == "minecraft:sand" && bright > 8,
+        "turtle" => ly < 67 && spawn_block_in_tag("sand", below_id) && bright > 8,
         "wolf" => spawn_block_in_tag("wolves_spawnable_on", below_id) && bright > 8 && (below_name == "minecraft:grass_block" || raw_b >= 12),
         "bat" => {
             if ly >= 63 { return false }
