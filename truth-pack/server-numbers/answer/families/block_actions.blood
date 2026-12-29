@@ -23,13 +23,33 @@ fn heard_at_block(sent: [u8]) -> str {
     std.text.join(lines, "+")
 }
 
+priv fn heard_at_block_with_blast(sent: [u8]) -> str {
+    let at = 0u64
+    let lines: Vec<str> = []
+    while at < sent.len() {
+        let .Ok((len, from)) = try read_varint(sent, at) else { break }
+        let end = from + len.to_i64().to_u64()
+        let .Ok((id, body)) = try read_varint(sent, from) else { break }
+        if id == S2C_LEVEL_EVENT {
+            lines.push("event:${asked_event_int(sent, body)},${asked_event_int(sent, body + 12u64)}")
+        } else if id == S2C_SOUND || id == S2C_SOUND_ENTITY {
+            lines.push(asked_heard(sent[at..end]))
+        } else if id == S2C_EXPLODE {
+            lines.push("blast:${asked_number(asked_f32(sent, body + 24u64))}")
+        }
+        at = end
+    }
+    std.text.join(lines, "+")
+}
+
 fn asked_born_at_block(host: WorldHost) -> str {
     let born: Vec<str> = []
     for o in host.mech.orbs.view_of() { born.push("orb*${o.value}") }
     for d in host.drops.items.view_of() {
         let st = ItemStack { item_id: d.item_id, count: d.count, data: d.data }
         let where = "${asked_number(d.x - ASKED_X.to_f64() - 0.5)},${asked_number(d.y - ASKED_Y.to_f64())},${asked_number(d.z - ASKED_Z.to_f64() - 0.5)}"
-        born.push("${asked_stack(st, host.books.extras)}@$where~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
+        let what = if st.is_empty() { "empty" } else { asked_stack(st, host.books.extras) }
+        born.push("$what@$where~${asked_number(d.vx)},${asked_number(d.vy)},${asked_number(d.vz)}")
     }
     let mv = host.mobs.mobs.view_of()
     for i in 0u64..host.mobs.len() {
@@ -118,7 +138,7 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
                 if i >= host.block_entities.entries[at].slots.len() { break }
                 let st = asked_item(fill[i])
                 st.count = if i == 0u64 { 3 } else { st.limit() }
-                let accepts = if kind == .Bookshelf { shelf_accepts(host, at, i, st) } else { (mc_rules.menu_rules(menu, st.item_id) >> i) & 1u64 != 0u64 }
+                let accepts = if kind == .Bookshelf { shelf_accepts(host, at, i, st) } else if kind == .DecoratedPot { container_takes(host, at, i, st) } else { (mc_rules.menu_rules(menu, st.item_id) >> i) & 1u64 != 0u64 }
                 if accepts {
                     host.block_entities.entries[at].slots[i] = st
                 }
@@ -183,7 +203,7 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
     observed_spawn(slots[1].conn, mut host.books, mut now)
     observed_contents(host, pos, mut now)
     asked_difference(before, now, mut seen)
-    let heard = heard_at_block(slots[0].conn.tx.view_of())
+    let heard = heard_at_block_with_blast(slots[0].conn.tx.view_of())
     if method == "block-useWithoutItem" {
         let chat = asked_chat(slots[1].conn.tx.view_of())
         if !chat.is_empty() {
@@ -215,6 +235,10 @@ fn Asking.route_block_actions(mut a: Asking, mut host: WorldHost, mut slots: Vec
 
 /// A click can set the player's spawn even when it does not put them to sleep.
 priv fn observed_spawn(conn: ConnState, mut books: BookStore, mut keys: Map<str, str>) {
+    for i in 0u64..3u64 { keys.insert("Motion.$i", asked_number(conn.speed[i])) }
+    if conn.burst_at is .Some(pos) {
+        for i in 0u64..3u64 { keys.insert("current_explosion_impact_pos.$i", asked_number(pos[i])) }
+    }
     if conn.respawn_pos.is_none() { return }
     let data = player_tags(conn, anvil.NbtCompound.new(), mut books)
     for key in ["SpawnX", "SpawnY", "SpawnZ", "SpawnAngle", "SpawnDimension", "SpawnForced"] {
