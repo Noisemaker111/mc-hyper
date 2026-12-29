@@ -406,6 +406,48 @@ pub fn vehicle_attachment_y(name: str) -> f64 {
     }
 }
 
+/// Runs one `Mob.customServerAiStep` tick for the mob in slot `mi`.
+///
+/// @derived net/minecraft/world/entity/Mob.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/piglin/AbstractPiglin.customServerAiStep
+/// @derived net/minecraft/world/entity/monster/hoglin/Hoglin.customServerAiStep
+/// @derived net/minecraft/world/entity/animal/Bee.customServerAiStep
+/// @derived net/minecraft/world/entity/ambient/Bat.customServerAiStep
+pub fn mob_custom_server_ai_step(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let mv = host.mobs.mobs.view_of()
+    let (kind, x, y, z): (u8, f64, f64, f64) = (mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi])
+    let name: str = mc_tick.mob_kind_name(kind)
+    match name {
+        "hoglin" | "piglin" | "piglin_brute" => {
+            let tags = mob_tags(host, mi)
+            if !tag_is_on(tags, "IsImmuneToZombification") {
+                let n: i32 = (pd_int(tags, "TimeInOverworld") ?? 0i64).to_i32() + 1
+                set_mob_tag(mut host, mi, "TimeInOverworld", anvil.NbtTag.Int { v: n })
+            }
+        },
+        "bee" => {
+            let tags = mob_tags(host, mi)
+            let n: i32 = (pd_int(tags, "TicksSincePollination") ?? 0i64).to_i32() + 1
+            set_mob_tag(mut host, mi, "TicksSincePollination", anvil.NbtTag.Int { v: n })
+        },
+        "bat" => {
+            if bat_hangs(host, mi) {
+                let above = mc_world.BlockPos { x: floor_f64_i32(x), y: floor_f64_i32(y) + 1, z: floor_f64_i32(z) }
+                if !fact(host, get_block_or_air(host, above), FACT_CONDUCTOR) {
+                    set_mob_tag(mut host, mi, "BatFlags", anvil.NbtTag.Byte { v: 0i8 })
+                    let ev = std.bytes.Bytes.with_capacity(17u64)
+                    write_i32_be(mut ev, 1025)
+                    ev.push_u64_be(pack_block_pos_1211(floor_f64_i32(x), floor_f64_i32(y), floor_f64_i32(z)))
+                    write_i32_be(mut ev, 0)
+                    ev.push_byte(0u8)
+                    broadcast_to_all_play(mut slots, S2C_LEVEL_EVENT, ev.view_of())
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 /// Runs one riding tick (`Entity.rideTick` + `LivingEntity.rideTick`) for the mob in slot `mi`
 /// seated in a boat at `vehicle_y` (boat passenger attachment Y = `0.1875`).
 ///
@@ -422,6 +464,9 @@ pub fn mob_ride_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, 
         mv.y[mi] = vehicle_y + 0.1875 - vehicle_attachment_y(name)
     }
     step_mob_environment(mut slots, mut host)
+    if name == "piglin" || name == "piglin_brute" {
+        mob_custom_server_ai_step(mut slots, mut host, mi)
+    }
     if name != "allay" {
         let mv = host.mobs.mobs.view_of_mut()
         mv.vy[mi] = -0.0784
