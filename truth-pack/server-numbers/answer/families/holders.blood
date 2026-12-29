@@ -13,7 +13,7 @@ fn Asking.route_holders(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sessi
     let at: mc_world.BlockPos = middle
     for up in 0i32..3i32 { if peek(host, DIM_OVERWORLD, off(middle, 0, up, 0)) == state { at = off(middle, 0, up, 0); break } }
     let kind: Option<BlockEntityKind> = block_entity_kind_for_state(state)
-    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || k == .ShulkerBox || k == .Furnace || k == .Smoker || k == .BlastFurnace || k == .Hopper || k == .BrewingStand || k == .SculkSensor || k == .CalibratedSensor || k == .DaylightDetector || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
+    if ticks > 0i64 && !(kind is .Some(k) && (k == .Sign || k == .Crafter || k == .ShulkerBox || k == .Furnace || k == .Smoker || k == .BlastFurnace || k == .Hopper || k == .BrewingStand || k == .SculkSensor || k == .CalibratedSensor || k == .DaylightDetector || k == .Bell || k == .EndGateway || k == .Spawner || k == .Conduit || mc_world.kept_as_tags(block_entity_kind_id_str(k)))) { out.push_byte(63u8); return true }
     host.block_entities = BlockEntityStore.new()
     if holds.starts_with("{") && (holds != "{}" || kind.is_some()) {
         let .Some(tags) = read_snbt(holds) else { out.push_byte(63u8); return true }
@@ -50,6 +50,8 @@ fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec
     slots[1].conn.z = ASKED_Z.to_f64() + 0.5
     host.set_day_time(if holds == "night" { 18000i64 } else { 6000i64 })
     host.rain_level = 0.0f32
+    host.rules = GameRules.new()
+    for ri in 0u64..host.rules.names.len() { if host.rules.names[ri] == "doMobSpawning" { host.rules.values[ri] = "false" } }
     host.dice = JavaRandom.from_long(seed)
     host.chance = JavaRandom.from_long(seed)
     for i in 0u64..slots.len() { slots[i].conn.tx.clear() }
@@ -57,6 +59,7 @@ fn Asking.answer_holder_ticks(mut a: Asking, mut host: WorldHost, mut slots: Vec
         if block_entity_kind_for_state(get_block_or_air(host, pos)) is .Some(pk) { let _ = host.block_entities.ensure_at(pos, pk) }
     }
     let i: u64 = host.block_entities.ensure_at(at, kind)
+    if holds == "ring" { bell_hit(mut host, at) }
     let held: Map<str, str> = command_holders(mut host)
     let before = asked_wearing(slots[1].conn, mut host.books)
     if holds == "hears" && (kind == .SculkSensor || kind == .CalibratedSensor) {

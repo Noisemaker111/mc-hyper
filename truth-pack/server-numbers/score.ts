@@ -19,6 +19,7 @@ import { stockFolder } from "../server/pack.ts";
 import { ROOT, things } from "./list.ts";
 
 const PRODUCT = "Hyper MC server against vanilla's own code";
+const comparer = readFileSync(import.meta.path);
 const HERE = import.meta.dir, RECORDED = join(HERE, "recorded");
 const sha = (...parts: (string | Buffer)[]) => { const h = createHash("sha256"); for (const p of parts) h.update(p); return h.digest("hex").slice(0, 20); };
 const args = process.argv.slice(2), json = args.includes("--json");
@@ -95,11 +96,10 @@ type BuildInfo = {
   binary: string;
   coreHash: string;
   familyFiles: Map<string, { hash: string; text: string; prefixes: string[]; deps: Set<string> }>;
-  wildcardFiles: string[];
 };
 
 /** Build a static dependency + route-prefix map across `answer/families/*.blood` so editing one family observer only invalidates affected families. */
-function analyzeFamilyFiles(dir: string): { files: BuildInfo["familyFiles"]; wildcards: string[] } {
+export function analyzeFamilyFiles(dir: string): BuildInfo["familyFiles"] {
   const names = readdirSync(dir).filter((f) => f.endsWith(".blood")).sort();
   const files: BuildInfo["familyFiles"] = new Map();
   const exportsByFile = new Map<string, Set<string>>();
@@ -140,8 +140,7 @@ function analyzeFamilyFiles(dir: string): { files: BuildInfo["familyFiles"]; wil
       }
     }
   }
-  const wildcards = [...files.entries()].filter(([, info]) => info.prefixes.length === 0).map(([f]) => f);
-  return { files, wildcards };
+  return files;
 }
 
 /** The answering program over these sources, built in a shared content-addressed cache scoped to `blood-server/app`'s dependencies. */
@@ -164,7 +163,7 @@ async function build(): Promise<BuildInfo> {
   const coreHash = sha(...[...sources].sort((a, b) => (a[0] < b[0] ? -1 : 1)).flatMap(([f, text]) => [f, "\0", text]));
   // Blood collects files but cannot enumerate their functions. Assemble the dispatcher in the scorer's build copy.
   const famDir = join(HERE, "answer/families");
-  const { files: familyFiles, wildcards: wildcardFiles } = analyzeFamilyFiles(famDir);
+  const familyFiles = analyzeFamilyFiles(famDir);
   const calls: string[] = [];
   for (const file of [...familyFiles.keys()].sort()) {
     const name = file.slice(0, -6);
@@ -185,7 +184,7 @@ ${calls.join("\n")}
   const binary = join(BIN_DIR, key);
   if (existsSync(binary)) {
     try { const now = new Date(); utimesSync(binary, now, now); } catch { /* ignore */ }
-    return { binary, coreHash, familyFiles, wildcardFiles };
+    return { binary, coreHash, familyFiles };
   }
   const src = join(WORK, "src");
   mkdirSync(src, { recursive: true });
@@ -208,7 +207,7 @@ ${calls.join("\n")}
   if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
   renameSync(part, binary);
   pruneLru(BIN_DIR, 8, /^[0-9a-f]{20}$/);
-  return { binary, coreHash, familyFiles, wildcardFiles };
+  return { binary, coreHash, familyFiles };
 }
 
 type Wrong = { scene: string; asked: string; vanilla: string; ours: string };
@@ -224,7 +223,7 @@ function same(ours: string | undefined, vanilla: string): boolean {
 }
 
 /** Per-family content key: server core + only the `answer/families/*.blood` files that can handle this family's question kinds. */
-function familyCacheKey(info: BuildInfo, family: string, askedText: string, askedGz: Buffer, saidGz: Buffer, jarSig: string): string {
+export function familyCacheKey(info: BuildInfo, family: string, askedText: string, askedGz: Buffer, saidGz: Buffer, jarSig: string): string {
   const kinds = new Set<string>();
   for (const line of askedText.split("\n")) {
     if (line[0] !== "Q") continue;
@@ -234,20 +233,20 @@ function familyCacheKey(info: BuildInfo, family: string, askedText: string, aske
       kinds.add(slash >= 0 ? thing.slice(0, slash + 1) : thing);
     }
   }
-  const relevant = new Set<string>(info.wildcardFiles);
+  const relevant = new Set<string>();
   for (const [file, meta] of info.familyFiles) {
-    if (meta.prefixes.some((p) => { for (const k of kinds) if (k.startsWith(p) || p.startsWith(k)) return true; return false; })) {
+    // A dynamic route can answer any family. Its helpers can affect all those answers too.
+    if (!meta.prefixes.length || meta.prefixes.some((p) => { for (const k of kinds) if (k.startsWith(p) || p.startsWith(k)) return true; return false; })) {
       for (const dep of meta.deps) relevant.add(dep);
     }
   }
   const famHashes = [...relevant].sort().flatMap((f) => [f, "\0", info.familyFiles.get(f)!.hash, "\0"]);
-  return sha(info.coreHash, "\0", ...famHashes, family, "\0", askedGz, "\0", saidGz, "\0", jarSig);
+  return sha(comparer, "\0", info.coreHash, "\0", ...famHashes, family, "\0", askedGz, "\0", saidGz, "\0", jarSig);
 }
 
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
-async function judge(info: BuildInfo, jar: string, family: string, out: Map<string, Result>) {
+async function judge(info: BuildInfo, jar: string, jarSig: string, family: string, out: Map<string, Result>) {
   const askedGz = readFileSync(join(RECORDED, `${family}.asked.gz`)), saidGz = readFileSync(join(RECORDED, `${family}.said.gz`));
-  const jarStat = statSync(jar), jarSig = `${jarStat.size}:${jarStat.mtimeMs}`;
   const questions = gunzipSync(askedGz), askedText = questions.toString();
   const cacheKey = familyCacheKey(info, family, askedText, askedGz, saidGz, jarSig);
   const cacheFile = join(SCORE_DIR, `${cacheKey}.json`);
@@ -263,7 +262,9 @@ async function judge(info: BuildInfo, jar: string, family: string, out: Map<stri
   };
   if (!process.env.NUMBERS_NO_CACHE && existsSync(cacheFile)) {
     try {
-      merge(JSON.parse(readFileSync(cacheFile, "utf8")) as [string, Result][]);
+      const { entries, digest } = JSON.parse(readFileSync(cacheFile, "utf8"));
+      if (digest !== sha(cacheKey, JSON.stringify(entries))) throw new Error("invalid family cache");
+      merge(entries);
       return;
     } catch { /* corrupt cache entry; recompute */ }
   }
@@ -291,10 +292,10 @@ async function judge(info: BuildInfo, jar: string, family: string, out: Map<stri
   }
   const entries = [...local.entries()];
   merge(entries);
-  if (r.code === 0 && !process.env.NUMBERS_NO_CACHE) {
+  if (r.code === 0 && ours.length === n + 1 && ours[n] === "" && !process.env.NUMBERS_NO_CACHE) {
     mkdirSync(SCORE_DIR, { recursive: true });
     const tmp = `${cacheFile}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(entries));
+    writeFileSync(tmp, JSON.stringify({ entries, digest: sha(cacheKey, JSON.stringify(entries)) }));
     renameSync(tmp, cacheFile);
   }
 }
@@ -312,7 +313,8 @@ async function main() {
     if (wanted.length > 0 && wanted.some((w) => text.includes(w))) return true;
     return false;
   });
-  await Promise.all(families.map((f) => judge(info, jar, f, out)));
+  const jarSig = sha(readFileSync(jar));
+  await Promise.all(families.map((f) => judge(info, jar, jarSig, f, out)));
   // What vanilla never did anything about proves nothing, however right we are.
   for (const [t, r] of out) if (!r.stirred) out.delete(t);
   const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));
@@ -353,4 +355,4 @@ async function main() {
   for (const r of out.values()) { answers += r.right + r.wrong; right += r.right; }
   console.log(`\n${matched} of ${list.length} things match vanilla's own code; ${out.size} have been asked about, ${right} of ${answers} answers right  (built in ${((built - from) / 1000).toFixed(1)} s, asked in ${((performance.now() - built) / 1000).toFixed(1)} s)`);
 }
-main().catch((e) => { if (json) console.log(JSON.stringify({ product: PRODUCT, finished: false, error: String(e.message ?? e).slice(0, 2000) })); else console.error(String(e.message ?? e)); process.exit(1); });
+if (import.meta.main) main().catch((e) => { if (json) console.log(JSON.stringify({ product: PRODUCT, finished: false, error: String(e.message ?? e).slice(0, 2000) })); else console.error(String(e.message ?? e)); process.exit(1); });
