@@ -480,7 +480,13 @@ fn Asking.answer_command(mut a: Asking, mut host: WorldHost, mut slots: Vec<Sess
     if is_unknown(reply) || is_refused(reply) && reply != FAILED_RETURN && !reply.starts_with("$REFUSED_MARK$WORDED_MARK") { a.clear_command_scene(mut host, mut slots); out.push_byte(63u8); return }
     tell_answer(mut slots[1].conn, reply)
     let seen: Map<str, str> = Map.new<str, str>()
-    if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }
+    if !host.profiling.results.is_empty() {
+        let parts: Vec<str> = []
+        for (ok, value) in host.profiling.results.view_of() {
+            parts.push(if ok { "$value" } else { "no:$value" })
+        }
+        seen.insert("gives", std.text.join(parts, ","))
+    } else if host.command_value is .Some(value) { seen.insert("gives", if is_refused(reply) { "no:$value" } else { "$value" }) }
     asked_difference(world, asked_command_world(host, slots), mut seen)
     asked_difference(holders, command_holders(mut host), mut seen)
     let born = command_born(host, known)
