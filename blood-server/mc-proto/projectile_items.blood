@@ -1,0 +1,221 @@
+/// A dispenser makes the projectile before launching it. The two charges already
+/// have their motion at that point and don't get a second push.
+namespace mc_proto
+
+/// @derived net/minecraft/util/RandomSource.triangle
+priv fn scattered(mut r: JavaRandom, mean: f64, spread: f64) -> f64 {
+    let first = next_double(mut r)
+    mean + spread * (first - next_double(mut r))
+}
+
+/// @derived net/minecraft/world/item/ProjectileItem.asProjectile
+/// @derived net/minecraft/world/item/FireChargeItem.asProjectile
+/// @derived net/minecraft/world/item/WindChargeItem.asProjectile
+/// @derived net/minecraft/world/entity/projectile/FireworkRocketEntity
+fn as_projectile(stack: ItemStack, dim: u8, at: [f64; 3], dir: [i32; 3], mut r: JavaRandom) -> Option<ArrowEntity> {
+    if stack.is_empty() { return .None }
+    let name = item_name_1211(stack.item_id)
+    let kind = match name {
+        "arrow" | "tipped_arrow" => "arrow",
+        "splash_potion" | "lingering_potion" => "potion",
+        "fire_charge" => "small_fireball",
+        "spectral_arrow" | "trident" | "snowball" | "egg" | "experience_bottle" | "wind_charge" | "firework_rocket" => name,
+        _ => return .None,
+    }
+    let .Some(number) = mc_world.entity_number(kind) else { return .None }
+    let a = ArrowEntity {
+        entity_id: 0, dim, x: at[0], y: at[1], z: at[2], vx: 0.0, vy: 0.0, vz: 0.0,
+        active: true, age_ticks: 0u16, burning: -1, item_id: stack.item_id,
+    }
+    if kind == "arrow" || kind == "spectral_arrow" {
+        a.ammo = ItemStack { item_id: stack.item_id, count: 1, data: stack.data }
+        if kind == "spectral_arrow" { a.glow_ticks = 200 }
+        return .Some(a)
+    }
+    a.held = stack.data
+    if kind == "trident" { a.trident = true; return .Some(a) }
+    a.thrown = number
+    a.pickup = 0u8
+    if kind == "potion" { a.potion = stack.data.potion }
+    if kind == "small_fireball" || kind == "wind_charge" {
+        let spread = 0.11485000000000001
+        a.vx = scattered(mut r, dir[0].to_f64(), spread)
+        a.vy = scattered(mut r, dir[1].to_f64(), spread)
+        a.vz = scattered(mut r, dir[2].to_f64(), spread)
+        if kind == "small_fireball" { fireball_speed(mut a, 0.1) }
+    } else if kind == "firework_rocket" {
+        a.vx = scattered(mut r, 0.0, 0.002297)
+        a.vy = 0.05
+        a.vz = scattered(mut r, 0.0, 0.002297)
+        let flight = if stack.data.fire_meta == 0u32 { 1 } else { rocket_flight(stack.data).to_i64().to_i32() }
+        a.fuse = 10 * (1 + flight) + java_next_int(mut r, 6) + java_next_int(mut r, 7)
+    }
+    .Some(a)
+}
+
+priv fn fireball_speed(mut a: ArrowEntity, speed: f64) {
+    let length = std.f64.sqrt(a.vx * a.vx + a.vy * a.vy + a.vz * a.vz)
+    if length < 0.0001 { return }
+    a.vx = a.vx / length * speed
+    a.vy = a.vy / length * speed
+    a.vz = a.vz / length * speed
+}
+
+/// @derived net/minecraft/core/dispenser/ProjectileDispenseBehavior.execute
+/// @derived net/minecraft/world/item/FireworkRocketItem.getEntityPokingOutOfBlockPos
+/// @derived net/minecraft/world/entity/projectile/Projectile.getMovementToShoot
+priv fn dispenser_launch(mut a: ArrowEntity, pos: mc_world.BlockPos, dir: [i32; 3], mut r: JavaRandom) -> i32 {
+    let kind = shot_name(a)
+    let rocket = kind == "firework_rocket"
+    let charge = kind == "small_fireball" || kind == "wind_charge"
+    if rocket || charge {
+        let half = if rocket { mc_world.kind_height(a.thrown) / 2.0 } else { 0.0 }
+        let side = if rocket { 0.5000099999997474 - mc_world.kind_width(a.thrown) / 2.0 } else { 1.0 }
+        let rise = if rocket { 0.5000099999997474 - half } else { 1.0 }
+        a.x = pos.x.to_f64() + 0.5 + dir[0].to_f64() * side
+        a.y = pos.y.to_f64() + 0.5 + dir[1].to_f64() * rise - half
+        a.z = pos.z.to_f64() + 0.5 + dir[2].to_f64() * side
+    }
+    if charge { return if kind == "wind_charge" { 1051 } else { 1018 } }
+    let bottle = kind == "potion" || kind == "experience_bottle"
+    let power = if rocket { 0.5 } else if bottle { (1.1f32 * 1.25f32).to_f64() } else { 1.1f32.to_f64() }
+    let spread = 0.0172275 * (if rocket { 1.0 } else if bottle { 3.0 } else { 6.0 })
+    a.vx = scattered(mut r, dir[0].to_f64(), spread) * power
+    a.vy = scattered(mut r, dir[1].to_f64(), spread) * power
+    a.vz = scattered(mut r, dir[2].to_f64(), spread) * power
+    if rocket { 1004 } else { 1002 }
+}
+
+priv fn pickup_stack(a: ArrowEntity) -> ItemStack {
+    if a.trident { return shot_weapon(a) }
+    if !a.ammo.is_empty() { return a.ammo }
+    ItemStack { item_id: ITEM_ARROW, count: 1 }
+}
+
+/// @derived net/minecraft/world/entity/projectile/Arrow.doPostHurtEffects
+/// @derived net/minecraft/world/entity/projectile/SpectralArrow.doPostHurtEffects
+priv fn arrow_effects(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32) {
+    if a.glow_ticks <= 0 && a.ammo.data.potion == 0 { return }
+    let effects = potion_effects(a.ammo.data.potion)
+    for i in 0u64..effects.len() { effects[i].ticks = std.num.max(1, effects[i].ticks / 8) }
+    if a.glow_ticks > 0 { effects.push(ActiveEffect { id: EFFECT_GLOWING, amplifier: 0, ticks: a.glow_ticks }) }
+    for e in effects.view_of() {
+        if slot_of(slots, target) is .Some(si) { apply_effect(mut slots, si, e) }
+        else if mob_with_id(host, target) is .Some(mi) { add_mob_effect(mut slots, mut host, mi, e) }
+    }
+}
+
+fn projectile_record(a: ArrowEntity, books: BookStore, move preserved: Vec<u8>) -> mc_world.SaveEntityRecord {
+    mc_world.SaveEntityRecord {
+        entity_id_str: "minecraft:${shot_name(a)}", entity_num: a.entity_id,
+        x: a.x, y: a.y, z: a.z, vx: a.vx, vy: a.vy, vz: a.vz,
+        yaw: a.yaw, pitch: a.pitch, health: 0.0f32, on_ground: a.stuck,
+        item_id_str: "", item_count: 0, extra: arrow_tags(a, books), preserved_nbt: move preserved,
+    }
+}
+
+test "dispenser launches the whole projectile family with one item per shot" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = []
+    let pos = mc_world.BlockPos { x: 8, y: 200, z: 8 }
+    let st = block_named("dispenser")
+    let index = host.block_entities.ensure_at(pos, BlockEntityKind.Dispenser)
+    for name in ["arrow", "spectral_arrow", "tipped_arrow", "trident", "snowball", "egg", "experience_bottle", "splash_potion", "lingering_potion", "fire_charge", "wind_charge", "firework_rocket"] {
+        let stack = stack_named(name, 1)
+        if name == "tipped_arrow" { stack.data.potion = potion_by_name("minecraft:poison") }
+        host.block_entities.entries[index].slots[0] = stack
+        let before = host.mech.arrows.len()
+        dispense(mut slots, mut host, pos, st)
+        assert host.mech.arrows.len() == before + 1u64
+        assert host.block_entities.entries[index].slots[0].is_empty()
+        let a = host.mech.arrows[before]
+        assert a.vz < 0.0
+        assert mc_world.entity_number(shot_name(a)) == .Some(shot_type(a))
+        if !is_thrown(a) { assert pickup_stack(a) == stack }
+        let rec = projectile_record(a, host.books, [])
+        assert mc_world.saved_projectile(rec.entity_id_str)
+        assert rec.extra.find_index("HasBeenShot") is .Some(_)
+        let records: Vec<mc_world.SaveEntityRecord> = [move rec]
+        let raw = mc_world.patch_entities_chunk_nbt([], 0, 0, records.view_of(), false)
+        let twice = mc_world.patch_entities_chunk_nbt(raw.view_of(), 0, 0, records.view_of(), false)
+        if (try mc_world.decode_entities_chunk_nbt(twice.view_of())) is .Ok(back) {
+            assert back.len() == 1u64
+            if (try anvil.decode_nbt(back[0].raw_compound_nbt.view_of())) is .Ok(tags) {
+                let again = arrow_from_disk(back[0], tags.value, 42, a.dim, mut host.books)
+                assert shot_type(again) == shot_type(a)
+                assert again.fuse == a.fuse
+                assert again.burning == a.burning
+                if !is_thrown(a) { assert pickup_stack(again) == stack }
+                else { assert shown_projectile(again) == shown_projectile(a) }
+            } else { assert false }
+        } else { assert false }
+        if name == "firework_rocket" { assert a.fuse >= 20 && a.fuse <= 31 }
+    }
+    host.release()
+}
+
+/// @derived net/minecraft/world/entity/projectile/SmallFireball.onHitEntity
+priv fn fireball_hit(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, target: i32) {
+    let source = if a.owner == 0 { 43 } else { 13 }
+    if slot_of(slots, target) is .Some(si) {
+        if apply_damage_to_player(mut slots, si, 5.0f32, source, a.owner, "was fireballed") { set_burning(mut slots, mut host, target, 100) }
+    } else if mob_with_id(host, target) is .Some(mi) {
+        let hp = host.mobs.mobs.view_of().health[mi]
+        hurt_mob(mut slots, mut host, mi, target, 5.0f32, 0.0, 0.0, 0.0, source, a.owner, a.entity_id, slot_of(slots, a.owner))
+        if mob_with_id(host, target) is .Some(now) && host.mobs.mobs.view_of().health[now] < hp { set_burning(mut slots, mut host, target, 100) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/projectile/FireworkRocketEntity.dealExplosionDamage
+priv fn star_burst(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity) {
+    send_in_dim(mut slots, a.dim, S2C_ENTITY_EVENT, encode_entity_event(a.entity_id, 17u8).view_of())
+    let stars = rocket_stars(a.held)
+    if stars == 0u64 { return }
+    let b = Blast { dim: a.dim, x: a.x, y: a.y, z: a.z, source: a.entity_id, power: (5u64 + 2u64 * stars).to_f32() }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != a.dim { continue }
+        let points = star_damage(host, b, slots[si].conn.x, slots[si].conn.y, slots[si].conn.z, 1.8)
+        if points > 0.0f32 { let _ = apply_damage_to_player(mut slots, si, points, 14, a.owner, "went off with a bang") }
+    }
+    if a.dim != DIM_OVERWORLD { return }
+    for mi in 0u64..host.mobs.len() {
+        if mi >= host.mobs.len() { break }
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        let target = mv.id[mi]
+        let points = star_damage(host, b, mv.x[mi], mv.y[mi], mv.z[mi], mob_height(mv.kind[mi]))
+        if points > 0.0f32 { hurt_mob(mut slots, mut host, mi, target, points, 0.0, 0.0, 0.0, 14, a.owner, a.entity_id, slot_of(slots, a.owner)) }
+    }
+}
+
+priv fn star_damage(host: WorldHost, b: Blast, x: f64, y: f64, z: f64, height: f64) -> f32 {
+    let distance = std.f64.sqrt(far_apart([b.x, b.y, b.z], [x, y, z])).to_f32()
+    if distance >= 5.0f32 || !(open_line(host, b, x, y, z) || open_line(host, b, x, y + height * 0.5, z)) { return 0.0f32 }
+    b.power * std.f64.sqrt((5.0 - distance.to_f64()) / 5.0).to_f32()
+}
+
+test "fire charges accelerate and ignite the near side of a wall and rockets expire" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = []
+    let wall = mc_world.BlockPos { x: 8, y: 200, z: 6 }
+    let _ = try host.set_block(wall, block_named("stone"))
+    let _ = try host.set_block(step(step(wall, SOUTH), DOWN), block_named("stone"))
+    let pos = mc_world.BlockPos { x: 8, y: 200, z: 9 }
+    let index = host.block_entities.ensure_at(pos, BlockEntityKind.Dispenser)
+    host.block_entities.entries[index].slots[0] = stack_named("fire_charge", 1)
+    dispense(mut slots, mut host, pos, block_named("dispenser"))
+    let speed = -host.mech.arrows[0].vz
+    step_arrows(mut slots, mut host)
+    assert -host.mech.arrows[0].vz > speed
+    for _ in 0u64..8u64 { step_arrows(mut slots, mut host) }
+    assert host.mech.arrows.is_empty()
+    assert is_block(get_block_or_air_mech(host, step(wall, SOUTH)), "fire")
+    host.block_entities.entries[index].slots[0] = stack_named("firework_rocket", 1)
+    dispense(mut slots, mut host, pos, block_named("dispenser"))
+    let fuse = host.mech.arrows[0].fuse
+    for _ in 0i32..fuse { step_arrows(mut slots, mut host) }
+    assert host.mech.arrows.len() == 1u64
+    step_arrows(mut slots, mut host)
+    assert host.mech.arrows.is_empty()
+    host.release()
+}

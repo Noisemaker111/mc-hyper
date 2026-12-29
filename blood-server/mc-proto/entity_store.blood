@@ -50,7 +50,7 @@ priv fn hydrate_disk_entities_into(
                 preserved_nbt.insert(spawned.entity_id, e.raw_compound_nbt.clone())
             }
             items_loaded += 1u64
-        } else if e.entity_id_str == "minecraft:arrow" || e.entity_id_str == "minecraft:trident" {
+        } else if mc_world.saved_projectile(e.entity_id_str) {
             let .Ok(root) = try anvil.decode_nbt(e.raw_compound_nbt.view_of()) else { continue }
             let id: i32 = mobs.next_entity_id
             mobs.next_entity_id += 1
@@ -222,7 +222,7 @@ priv fn entity_chunks_to_save(host: WorldHost, dim: u8) -> Vec<mc_world.ChunkPos
     }
     for i in 0u64..host.mech.arrows.len() {
         let a: ArrowEntity = host.mech.arrows[i]
-        if a.dim != dim || is_thrown(a) { continue }
+        if a.dim != dim { continue }
         let cp = entity_chunk(a.x, a.z)
         if seen.insert(cp) { touched.push(cp) }
     }
@@ -399,29 +399,12 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
     }
     for ai in 0u64..host.mech.arrows.len() {
         let a: ArrowEntity = host.mech.arrows[ai]
-        if a.dim != dim || is_thrown(a) || entity_chunk(a.x, a.z) != cp { continue }
+        if a.dim != dim || entity_chunk(a.x, a.z) != cp { continue }
         let pres: Vec<u8> = []
         if host.preserved_entity_nbt.get_view(a.entity_id) is .Some(pb) {
             pres.push_bytes(pb.view_of())
         }
-        recs.push(mc_world.SaveEntityRecord {
-            entity_id_str: if a.trident { "minecraft:trident" } else { "minecraft:arrow" },
-            entity_num: a.entity_id,
-            x: a.x,
-            y: a.y,
-            z: a.z,
-            vx: a.vx,
-            vy: a.vy,
-            vz: a.vz,
-            yaw: a.yaw,
-            pitch: a.pitch,
-            health: 0.0f32,
-            on_ground: a.stuck,
-            item_id_str: "",
-            item_count: 0,
-            extra: arrow_tags(a, host.books),
-            preserved_nbt: move pres,
-        })
+        recs.push(projectile_record(a, host.books, move pres))
     }
     for oi in 0u64..host.mech.orbs.len() {
         let o: ExperienceOrb = host.mech.orbs[oi]
