@@ -2,15 +2,24 @@
 namespace mc_proto
 
 /// The rest of a recipe question, answered from the book the world crafts by.
-fn Asking.recipe(mut a: Asking, books: BookStore, mut out: std.bytes.Bytes) {
+fn Asking.recipe(mut a: Asking, mut books: BookStore, mut out: std.bytes.Bytes) {
     let book = books.recipes
     let how: str = a.word()
     if how == "craft" {
         let side: u64 = a.number().to_u64()
         let grid: Vec<ItemStack> = []
-        for name in a.word().split(",") { grid.push(asked_cell(name)) }
-        let .Some(made) = evaluate_crafting_grid(grid.view_of(), side, book) else { return }
-        out.push_str(recipe_stack(made, books))
+        for name in a.word().split(",") { grid.push(asked_cell(name, mut books)) }
+        let made_opt: Option<ItemStack> = evaluate_crafting_grid(grid.view_of(), side, book)
+        if made_opt.is_none() && side == 3u64 {
+            let maps = MapStore { last_id: 1 }
+            maps.maps.insert(1, MapData { tracking: false })
+            made_opt = maps.extended(grid.view_of(), books.extras)
+        }
+        if made_opt.is_none() {
+            if special_recipe(grid.view_of(), side) is .Some((_, st)) { made_opt = .Some(st) }
+        }
+        let .Some(made) = made_opt else { return }
+        if !made.is_empty() { out.push_str(recipe_stack(made, books)) }
         // Taking it leaves a bucket or a bottle where one was used up.
         consume_grid(mut grid, side * side, mut [])
         for i in 0u64..side * side { if !grid[i].is_empty() { out.push_str(" | $i ${recipe_stack(grid[i], books)}") } }
@@ -22,15 +31,15 @@ fn Asking.recipe(mut a: Asking, books: BookStore, mut out: std.bytes.Bytes) {
             "campfire_cooking" => COOK_CAMPFIRE,
             _ => 0u8,
         }
-        if book.cooked(asked_cell(a.word()).item_id, cooker) is .Some(r) { out.push_str("${asked_stack(r.made, books.extras)} ${r.ticks}") }
+        if book.cooked(asked_cell(a.word(), mut books).item_id, cooker) is .Some(r) { out.push_str("${asked_stack(r.made, books.extras)} ${r.ticks}") }
     } else if how == "cut" {
-        let all = book.cuts_of(asked_cell(a.word()).item_id)
+        let all = book.cuts_of(asked_cell(a.word(), mut books).item_id)
         for i in 0u64..all.len() {
             if i > 0u64 { out.push_byte(32u8) }
             out.push_str(asked_stack(all[i], books.extras))
         }
     } else if how == "smith" {
-        let (template, base, addition) = (asked_cell(a.word()), asked_cell(a.word()), asked_cell(a.word()))
+        let (template, base, addition) = (asked_cell(a.word(), mut books), asked_cell(a.word(), mut books), asked_cell(a.word(), mut books))
         // As the smithing window does: a recipe that makes something, else a trim.
         let made: ItemStack = if book.smithed(template.item_id, base.item_id, addition.item_id) is .Some(st) { ItemStack { item_id: st.item_id, count: st.count, data: base.data } } else { trimmed(template, base, addition) }
         if !made.is_empty() { out.push_str(asked_stack(made, books.extras)) }
@@ -44,9 +53,14 @@ priv fn recipe_stack(st: ItemStack, books: BookStore) -> str {
     let extra: Vec<str> = []
     for e in comps.entries.view_of() {
         let key = plain_name(e.name)
-        if key == "map_id" || key == "base_color" || key == "banner_patterns" || key == "pot_decorations" || key == "fireworks" || key == "firework_explosion" {
+        if key == "written_book_content" {
+            extra.push("$key=${displayed_tag(e.tag, true, true).replace(" ", "_")}")
+        } else if key == "map_id" || key == "base_color" || key == "banner_patterns" || key == "pot_decorations" || key == "fireworks" || key == "firework_explosion" {
             extra.push("$key=${tag_words(e.tag).replace(" ", "_")}")
         }
+    }
+    if st.data.map_post != MAP_POST_NONE {
+        extra.push("map_post_processing=${if st.data.map_post == MAP_POST_LOCK { "lock" } else { "scale" }}")
     }
     if extra.is_empty() { return base }
     extra.sort()
@@ -54,7 +68,7 @@ priv fn recipe_stack(st: ItemStack, books: BookStore) -> str {
     if base.ends_with("]") { "${base[0u64..base.len() - 1u64]};$joined]" } else { "$base[$joined]" }
 }
 
-priv fn asked_cell(name: str) -> ItemStack {
+priv fn asked_cell(name: str, mut books: BookStore) -> ItemStack {
     if name == "-" { return ItemStack.empty() }
     let parts = name.split("+")
     let st = asked_item(parts[0u64])
@@ -66,9 +80,18 @@ priv fn asked_cell(name: str) -> ItemStack {
             "damage" => { st.data.damage = n },
             "potion" => { st.data.potion = potion_by_name("minecraft:${kv[1u64]}") },
             "map" => { st.data.map_id = n + 1 },
-            "banner" => { st.data.banner = 1u64 | (14u64 << 6u64) },
-            "book" => { st.data.generation = n },
-            "star" => { st.data.fire[0u64] = (11546150u64 << 8u64) | 1u64 },
+            "banner" => {
+                if word_at(PATTERN_NAMES, "stripe_bottom") is .Some(pat) { st.data.banner = banner_add(0u64, pat, 14u64) }
+            },
+            "book" => {
+                st.data.generation = n
+                st.data.book = books.intern(Book { written: true, title: "T", author: "A", resolved: true })
+            },
+            "star" => {
+                let e = Explosion.of(0u64, false, false)
+                let _ = e.add(false, 14u64)
+                set_star(mut st.data, 0u64, e)
+            },
             _ => {},
         }
     }
@@ -77,7 +100,7 @@ priv fn asked_cell(name: str) -> ItemStack {
 
 fn Asking.route_recipes(mut a: Asking, mut host: WorldHost, mut slots: Vec<SessionSlot>, jar: str, mut out: std.bytes.Bytes, thing: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
     if thing.starts_with("recipe/") {
-        a.recipe(host.books, mut out)
+        a.recipe(mut host.books, mut out)
         return true
     }
     false

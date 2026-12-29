@@ -9,6 +9,7 @@
  *   bun truth-pack/server-numbers/score.ts sugar_cane       # only things with this in their name, each wrong answer beside vanilla's
  *   bun truth-pack/server-numbers/score.ts --json           # one line for tools
  */
+import { Database } from "bun:sqlite";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -143,6 +144,25 @@ export function analyzeFamilyFiles(dir: string): BuildInfo["familyFiles"] {
   return files;
 }
 
+// Blood can supersede a running build in the same store. Reserve only the mutable
+// source copy and compiler store. SQLite releases this reservation even after a crash.
+async function withReservation(file: string, work: () => Promise<void>) {
+  const reservation = new Database(file);
+  try {
+    reservation.exec("PRAGMA busy_timeout=300000; BEGIN IMMEDIATE");
+    await work();
+  } finally {
+    reservation.close();
+  }
+}
+
+export async function publishOnce(work: string, binary: string, compile: () => Promise<void>) {
+  if (existsSync(binary)) return;
+  await withReservation(join(work, "build.sqlite"), async () => {
+    if (!existsSync(binary)) await compile();
+  });
+}
+
 /** The answering program over these sources, built in a shared content-addressed cache scoped to `blood-server/app`'s dependencies. */
 async function build(): Promise<BuildInfo> {
   const pkgDirs = reachablePackages(ROOT, "blood-server/app");
@@ -186,27 +206,29 @@ ${calls.join("\n")}
     try { const now = new Date(); utimesSync(binary, now, now); } catch { /* ignore */ }
     return { binary, coreHash, familyFiles };
   }
-  const src = join(WORK, "src");
-  mkdirSync(src, { recursive: true });
-  if (!existsSync(join(src, ".git"))) spawnSync("git", ["init", "-q", src]);
-  for (const f of listed(src, ["blood-*", "workspace.blood", "package.lock"])) if (!sources.has(f)) rmSync(join(src, f));
-  for (const [f, text] of sources) {
-    const at = join(src, f);
-    if (existsSync(at) && readFileSync(at).equals(text)) continue;
-    mkdirSync(dirname(at), { recursive: true });
-    writeFileSync(at, text);
-  }
-  const pkgStampFile = join(src, ".pkg-fetched");
-  const pkgStamp = sha(sources.get("package.lock") ?? "", "\0", sources.get("workspace.blood") ?? "");
-  if (!existsSync(pkgStampFile) || readFileSync(pkgStampFile, "utf8") !== pkgStamp) {
-    const fetched = await run([blood, "pkg", "fetch"], src, 120_000);
-    if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
-    writeFileSync(pkgStampFile, pkgStamp);
-  }
-  const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(WORK, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
-  if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
-  renameSync(part, binary);
-  pruneLru(BIN_DIR, 8, /^[0-9a-f]{20}$/);
+  await publishOnce(WORK, binary, async () => {
+    const src = join(WORK, "src");
+    mkdirSync(src, { recursive: true });
+    if (!existsSync(join(src, ".git"))) spawnSync("git", ["init", "-q", src]);
+    for (const f of listed(src, ["blood-*", "workspace.blood", "package.lock"])) if (!sources.has(f)) rmSync(join(src, f));
+    for (const [f, text] of sources) {
+      const at = join(src, f);
+      if (existsSync(at) && readFileSync(at).equals(text)) continue;
+      mkdirSync(dirname(at), { recursive: true });
+      writeFileSync(at, text);
+    }
+    const pkgStampFile = join(src, ".pkg-fetched");
+    const pkgStamp = sha(sources.get("package.lock") ?? "", "\0", sources.get("workspace.blood") ?? "");
+    if (!existsSync(pkgStampFile) || readFileSync(pkgStampFile, "utf8") !== pkgStamp) {
+      const fetched = await run([blood, "pkg", "fetch"], src, 120_000);
+      if (fetched.code !== 0) throw new Error(`the server's Blood packages do not arrive:\n${fetched.text.slice(-2000)}`);
+      writeFileSync(pkgStampFile, pkgStamp);
+    }
+    const part = `${binary}.${process.pid}.part`, r = await run([blood, "--db", join(WORK, "db"), "build", "mchyper_blood.main", "--dev", "--opt", "1", "-o", part], join(src, "blood-server/app"), 290_000);
+    if (r.code !== 0 || !existsSync(part)) throw new Error(`the server does not build with the answering program (${r.code ?? "out of time"}):\n${r.text.slice(-4000)}`);
+    renameSync(part, binary);
+    pruneLru(BIN_DIR, 8, /^[0-9a-f]{20}$/);
+  });
   return { binary, coreHash, familyFiles };
 }
 
@@ -268,12 +290,19 @@ async function judge(info: BuildInfo, jar: string, jarSig: string, family: strin
       return;
     } catch { /* corrupt cache entry; recompute */ }
   }
-  const asked = join(WORK, `${family}.asked`), said = join(WORK, `${family}.ours`);
+  const asked = join(WORK, `${family}.${process.pid}.asked`), said = join(WORK, `${family}.${process.pid}.ours`);
   writeFileSync(asked, questions);
   rmSync(said, { force: true });
-  const r = await run([info.binary, jar, asked, said], WORK, 120_000);
+  let r: Awaited<ReturnType<typeof run>>, ours: string[];
+  try {
+    r = await run([info.binary, jar, asked, said], WORK, 120_000);
+    ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [];
+  } finally {
+    rmSync(asked, { force: true });
+    rmSync(said, { force: true });
+  }
   if (r.code !== 0) console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
-  const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [], vanilla = gunzipSync(saidGz).toString().split("\n");
+  const vanilla = gunzipSync(saidGz).toString().split("\n");
   const local = new Map<string, Result>();
   let scene = "", n = 0;
   for (const line of askedText.split("\n")) {
@@ -314,7 +343,11 @@ async function main() {
     return false;
   });
   const jarSig = sha(readFileSync(jar));
-  await Promise.all(families.map((f) => judge(info, jar, jarSig, f, out)));
+  // Launch all the families in parallel once. A second full score can then read
+  // each result by its normal content key. Filtered runs stay independent.
+  const compare = async () => { await Promise.all(families.map((f) => judge(info, jar, jarSig, f, out))); };
+  if (filtered || process.env.NUMBERS_NO_CACHE) await compare();
+  else await withReservation(join(WORK, "full-score.sqlite"), compare);
   // What vanilla never did anything about proves nothing, however right we are.
   for (const [t, r] of out) if (!r.stirred) out.delete(t);
   const list = things(), names = new Set(list.map((t) => `${t.kind}/${t.name}`));
@@ -349,7 +382,9 @@ async function main() {
     const gained = [...out.keys()].filter((t) => features[t] && before[t] === false), lost = [...out.keys()].filter((t) => !features[t] && before[t]);
     if (gained.length) console.log(`\nright since the last run: ${gained.length}: ${gained.slice(0, 30).join(", ")}`);
     if (lost.length) console.log(`\nWRONG since the last run: ${lost.length}: ${lost.slice(0, 30).join(", ")}`);
-    writeFileSync(last, JSON.stringify(features));
+    const tmp = `${last}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(features));
+    renameSync(tmp, last);
   }
   let answers = 0, right = 0;
   for (const r of out.values()) { answers += r.right + r.wrong; right += r.right; }
