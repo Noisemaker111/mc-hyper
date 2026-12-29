@@ -1416,9 +1416,6 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
     if (vname == "evoker" || vname == "illusioner") && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].spell_id != 0u8 {
         out.insert("told.17", "${host.mech.minds[mi].spell_id}")
     }
-    if vname == "axolotl" && mv.lived[mi] > 0u32 && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.known.contains("play_dead_ticks") {
-        out.insert("told.18", "true")
-    }
     if vname == "villager" {
         if host.mech.villagers.get_view(mv.id[mi]) is .Some(v) && v.unhappy_ticks > 0 {
             out.insert("told.17", "${v.unhappy_ticks}")
@@ -1491,6 +1488,32 @@ fn asked_told(host: WorldHost, mi: u64, mut out: Map<str, str>) {
         let tflags: u8 = sit_bit | tame_bit
         if tflags != 0u8 { out.insert("told.17", "$tflags") } else { let _ = out.remove("told.17") }
         if tags.contains("Owner") { out.insert("told.18", "somebody") }
+    }
+    if vname == "camel" && has_tag(host, mi, "Tame") {
+        let cur: i32 = (std.num.parse_i64(out.lookup("told.17") ?? "0") catch { _ => 0i64 }).to_i32()
+        out.insert("told.17", "${cur | 2}")
+    }
+    if vname == "bee" && mv.lived[mi] > 0u32 && (pd_int(mob_tags(host, mi), "AngerTime") ?? 0i64) > 0i64 {
+        out.insert("told.17", "2")
+    }
+    if vname == "frog" && mv.lived[mi] > 0u32 && mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.known.contains("attack_target") {
+        out.insert("told.18", "OptionalInt")
+    }
+    if vname == "axolotl" {
+        if mv.lived[mi] == 0u32 {
+            let _ = out.remove("told.18")
+        } else {
+            let pd_mem: bool = mi < host.mech.minds.len() && host.mech.minds[mi].id == mv.id[mi] && host.mech.minds[mi].brain.known.contains("play_dead_ticks")
+            if !pd_mem {
+                let tags_ax = mob_tags(host, mi)
+                if tags_ax.get_view("Brain") is .Some(.Compound { compound: br }) {
+                    if br.get_view("memories") is .Some(.Compound { compound: mems }) {
+                        if mems.get_view("minecraft:play_dead_ticks") is .Some(.Compound { compound: p }) && p.contains("value") { pd_mem = true }
+                    }
+                }
+            }
+            if pd_mem { out.insert("told.18", "true") } else { let _ = out.remove("told.18") }
+        }
     }
 }
 
