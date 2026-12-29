@@ -14,7 +14,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, normalize, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, normalize, relative, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { stockFolder } from "../server/pack.ts";
 import { ROOT, things } from "./list.ts";
@@ -286,11 +286,59 @@ export function familyCacheKey(info: BuildInfo, family: string, askedText: strin
     }
   }
   const famHashes = [...relevant].sort().flatMap((f) => [f, "\0", info.familyFiles.get(f)!.hash, "\0"]);
-  return sha(comparer, "\0", info.coreHash, "\0", ...famHashes, family, "\0", askedGz, "\0", saidGz, "\0", jarSig);
+  return sha(comparer, compareKey, "\0", info.coreHash, "\0", ...famHashes, family, "\0", askedGz, "\0", saidGz, "\0", jarSig);
+}
+
+const compareDir = join(HERE, "compare");
+const compareSources = ["package.blood", "main.blood", "compare.blood"].map(name => ({ name, data: readFileSync(join(compareDir, name)) }));
+const compareKey = sha(...compareSources.flatMap(s => [s.name, "\0", s.data]));
+// A stand-alone judge. The program answering questions never sees vanilla's answers.
+export async function buildJudge() {
+  const work = join(CACHE_ROOT, "judge"), binary = join(work, compareKey);
+  mkdirSync(work, { recursive: true });
+  await publishOnce(work, binary, async () => {
+    for (const { name, data } of compareSources) writeFileSync(join(work, name), data);
+    const part = binary + "." + process.pid + ".part";
+    const blood = [join(homedir(), ".blood/bin/blood"), Bun.which("blood")].find(f => f && existsSync(f));
+    if (!blood) throw new Error("no Blood compiler for the answer comparer");
+    const r = await run([blood, "build", "--release", "-o", part], work, 120_000);
+    if (r.code !== 0) throw new Error("cannot build answer comparer: " + r.text.slice(-2000));
+    renameSync(part, binary);
+  });
+  return binary;
+}
+
+export function compared(data: string, qs: Buffer, expected: Buffer, actual: Buffer) {
+  const local = new Map<string, Result>(), labels: Result[][] = [];
+  if (!data.endsWith("\n") || (data !== "\n" && !data.includes("\n\n"))) throw new Error("incomplete comparison");
+  const [counts, wrong] = data.split("\n\n");
+  for (const row of counts!.split("\n")) {
+    if (!row) continue;
+    const end = row.indexOf(" ", 2), right = Number(row.slice(2, end));
+    const things = row.slice(end + 1).replaceAll("~", " ").split(/\+(?=[\w-]+\/)/);
+    labels.push(things.map(thing => {
+      let t = local.get(thing);
+      if (!t) local.set(thing, (t = { right: 0, wrong: 0, first: [] }));
+      if (row[0] === "1") t.stirred = true;
+      t.right += right;
+      return t;
+    }));
+  }
+  for (const row of (wrong ?? "").split("\n")) {
+    if (!row) continue;
+    const [id, s, se, q, qe, a, ae, b, be] = row.split(" ").map(Number);
+    const vanilla = expected.toString("utf8", a, ae), ours = actual.toString("utf8", b, be);
+    const ok = same(ours, vanilla);
+    for (const t of labels[id!]!) {
+      if (ok) t.right++;
+      else if (++t.wrong <= 200) t.first.push({ scene: qs.toString("utf8", s, se), asked: qs.toString("utf8", q, qe), vanilla, ours });
+    }
+  }
+  return [...local.entries()];
 }
 
 /** One family: vanilla's answers beside ours, by the thing asked about. A server that stops half way gets the rest wrong. */
-async function judge(info: BuildInfo, jar: string, jarSig: string, family: string, out: Map<string, Result>) {
+async function judge(startJudge: () => void, info: BuildInfo, jar: string, jarSig: string, family: string, out: Map<string, Result>) {
   const askedGz = readFileSync(join(RECORDED, `${family}.asked.gz`)), saidGz = readFileSync(join(RECORDED, `${family}.said.gz`));
   const questions = gunzipSync(askedGz), askedText = questions.toString();
   const cacheKey = familyCacheKey(info, family, askedText, askedGz, saidGz, jarSig);
@@ -313,19 +361,44 @@ async function judge(info: BuildInfo, jar: string, jarSig: string, family: strin
       return;
     } catch { /* corrupt cache entry; recompute */ }
   }
-  const asked = join(WORK, `${family}.${process.pid}.asked`), said = join(WORK, `${family}.${process.pid}.ours`);
-  writeFileSync(asked, questions);
-  rmSync(said, { force: true });
-  let r: Awaited<ReturnType<typeof run>>, ours: string[];
+  startJudge();
+  const asked = join(WORK, `${family}.${process.pid}.asked`), said = asked + ".ours";
+  const expected = asked + ".vanilla", report = asked + ".report";
+  const files = [asked, expected, said, report];
+  const clean = () => { for (const f of files) rmSync(f, { force: true }); };
+  clean();
   try {
-    r = await run([info.binary, jar, asked, said], WORK, 120_000);
-    ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [];
-  } finally {
-    rmSync(asked, { force: true });
-    rmSync(said, { force: true });
-  }
-  if (r.code !== 0) console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
-  const vanilla = gunzipSync(saidGz).toString().split("\n");
+    writeFileSync(asked, questions);
+    const r = await run([info.binary, jar, asked, said], WORK, 120_000);
+    const vanilla = gunzipSync(saidGz);
+    if (r.code !== 0 || !existsSync(said)) {
+      console.error(`${family}: our server gave no answers (${r.code ?? "out of time"}) ${r.text.slice(-400)}`);
+      merge(partial(askedText, vanilla, said));
+      clean();
+      return;
+    }
+    writeFileSync(expected, vanilla);
+    return { files, clean, finish() {
+      if (!existsSync(report)) {
+        // Incomplete answer file. Preserve the missing-answer diagnostics, never cache it.
+        merge(partial(askedText, vanilla, said));
+        return;
+      }
+      const entries = compared(readFileSync(report, "utf8"), questions, vanilla, readFileSync(said));
+      merge(entries);
+      if (!process.env.NUMBERS_NO_CACHE) {
+        mkdirSync(SCORE_DIR, { recursive: true });
+        const tmp = `${cacheFile}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({ entries, digest: sha(cacheKey, JSON.stringify(entries)) }));
+        renameSync(tmp, cacheFile);
+      }
+    }};
+  } catch (e) { clean(); throw e; }
+}
+
+function partial(askedText: string, reference: Buffer, said: string) {
+  const vanilla = reference.toString().split("\n");
+  const ours = existsSync(said) ? readFileSync(said, "utf8").split("\n") : [];
   const local = new Map<string, Result>();
   let scene = "", n = 0;
   for (const line of askedText.split("\n")) {
@@ -342,14 +415,7 @@ async function judge(info: BuildInfo, jar: string, jarSig: string, family: strin
     }
     n++;
   }
-  const entries = [...local.entries()];
-  merge(entries);
-  if (r.code === 0 && ours.length === n + 1 && ours[n] === "" && !process.env.NUMBERS_NO_CACHE) {
-    mkdirSync(SCORE_DIR, { recursive: true });
-    const tmp = `${cacheFile}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ entries, digest: sha(cacheKey, JSON.stringify(entries)) }));
-    renameSync(tmp, cacheFile);
-  }
+  return [...local.entries()];
 }
 
 async function main() {
@@ -368,7 +434,28 @@ async function main() {
   const jarSig = sha(readFileSync(jar));
   // Launch all the families in parallel once. A second full score can then read
   // each result by its normal content key. Filtered runs stay independent.
-  const compare = async () => { await Promise.all(families.map((f) => judge(info, jar, jarSig, f, out))); };
+  const compare = async () => {
+    // Start the independent judge on the first miss, while the server runs.
+    let ready: Promise<string> | undefined;
+    const startJudge = () => {
+      if (!ready) {
+        ready = buildJudge();
+        void ready.catch(() => {}); // awaited below after the workers settle
+      }
+    };
+    const pending = await Promise.allSettled(families.map(f => judge(startJudge, info, jar, jarSig, f, out)));
+    const batches = pending.flatMap(r => r.status === "fulfilled" && r.value ? [r.value] : []);
+    try {
+      for (const result of pending) if (result.status === "rejected") throw result.reason;
+      if (!batches.length) return;
+      const binary = await ready!;
+      const r = await run([binary, ...batches.flatMap(b => b.files.map(f => basename(f)))], WORK, 120_000);
+      if (r.code !== 0) throw new Error("answer comparison failed: " + r.text.slice(-2000));
+      for (const b of batches) b.finish();
+    } finally {
+      for (const b of batches) b.clean();
+    }
+  };
   if (filtered || process.env.NUMBERS_NO_CACHE) await compare();
   else await withReservation(join(WORK, "full-score.sqlite"), compare);
   // What vanilla never did anything about proves nothing, however right we are.

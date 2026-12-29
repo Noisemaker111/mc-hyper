@@ -1,0 +1,65 @@
+namespace compare
+
+priv fn end_line(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() && data[i] != 10u8 { i += 1u64 }
+    i
+}
+
+struct Counts {
+    name: str
+    right: u64 = 0u64
+    stirred: bool = false
+}
+
+/// Compare every byte. Return the offsets of unequal rows for normalization and diagnostics.
+pub fn compare_answers(asked: str, said: str, ours: str, result: str) -> u8 needs { std.sys.Fs } {
+    let questions = std.sys.Fs.read(asked) catch { std.sys.IoError { .. } => return 1u8 }
+    let expected = std.sys.Fs.read(said) catch { std.sys.IoError { .. } => return 1u8 }
+    let actual = std.sys.Fs.read(ours) catch { std.sys.IoError { .. } => return 1u8 }
+    let ids: Map<str, u64> = Map.new()
+    let counts: Vec<Counts> = []
+    let different = std.bytes.Bytes.new()
+    let q = 0u64
+    let a = 0u64
+    let b = 0u64
+    let scene = 0u64
+    let scene_end = 0u64
+    while q < questions.len() {
+        let end = end_line(questions.view_of(), q)
+        if questions[q] == 83u8 { scene = q+2u64; scene_end = end }
+        if questions[q] == 81u8 {
+            if q + 2u64 > end || a >= expected.len() || b >= actual.len() { return 2u8 }
+            let pos = q + 2u64
+            while pos < end && questions[pos] != 32u8 { pos += 1u64 }
+            let name = std.text.from_utf8_slice(questions.view_of()[q+2u64..pos]) catch { std.Malformed { .. } => return 2u8 }
+            let id = ids.lookup(name) ?? counts.len()
+            if id == counts.len() {
+                ids.insert(name.clone(), id)
+                counts.push(Counts { name: move name })
+            }
+            let ea = end_line(expected.view_of(), a)
+            let eb = end_line(actual.view_of(), b)
+            if ea > a { counts[id].stirred = true }
+            if expected.view_of()[a..ea] == actual.view_of()[b..eb] {
+                counts[id].right += 1u64
+            } else {
+                let from = if pos < end { pos+1u64 } else { pos }
+                different.push_str("$id $scene $scene_end $from $end $a $ea $b $eb\n")
+            }
+            a = ea+1u64
+            b = eb+1u64
+        }
+        q = end + 1u64
+    }
+    if a != expected.len() || b != actual.len() { return 2u8 }
+    let out = std.bytes.Bytes.new()
+    for row in counts.view_of() {
+        let flag = if row.stirred { "1" } else { "0" }
+        out.push_str("$flag ${row.right} ${row.name}\n")
+    }
+    out.push_byte(10u8)
+    out.push_bytes(different.view_of())
+    let wrote = try std.sys.Fs.write(result, std.bytes.Bytes.into_vec(move out))
+    if wrote is .Ok(_) { 0u8 } else { 1u8 }
+}
