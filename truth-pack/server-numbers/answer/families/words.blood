@@ -16,6 +16,18 @@ fn Asking.answer_word(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Byt
     }
     let mid = mc_world.BlockPos { x: ASKED_X, y: ASKED_Y, z: ASKED_Z }
     let state: u32 = get_block_or_air(host, mid)
+    let saved_at: u64 = a.at
+    let live: bool = a.word() == "live"
+    if live {
+        host.block_entities = BlockEntityStore.new()
+        host.lids.clear()
+        let n: i32 = a.number().to_i32()
+        if n > 0 { host.lids.push(Lid { dim: DIM_OVERWORLD, pos: mid, block: block_number(state), viewers: n }) }
+        let .Some(tags) = read_snbt(a.word()) else { return false }
+        if !install_block_data(tags, state, DIM_OVERWORLD, mid, mut host) { return false }
+    } else {
+        a.at = saved_at
+    }
     if thing.starts_with("block-getSignal/") || thing.starts_with("block-getDirectSignal/") {
         let said: [i32; 6] = [0; 6]
         let any: bool = false
@@ -24,9 +36,20 @@ fn Asking.answer_word(mut a: Asking, mut host: WorldHost, mut out: std.bytes.Byt
             if said[way] != 0 { any = true }
         }
         if any { out.push_str("${said[0]} ${said[1]} ${said[2]} ${said[3]} ${said[4]} ${said[5]}") }
+        if live {
+            host.lids.clear()
+            let _ = host.block_entities.remove_at(mid)
+        }
         return true
     }
     if !thing.starts_with("block-getAnalogOutputSignal/") { return false }
+    if live {
+        let read: i32 = if read_by_comparators(host, state) { analog_signal(host, mid, state) } else { 0 }
+        if read != 0 { out.push_str("$read") }
+        host.lids.clear()
+        let _ = host.block_entities.remove_at(mid)
+        return true
+    }
     let slots: u64 = a.number().to_u64()
     let item: i32 = a.number().to_i32()
     let count: i32 = a.number().to_i32()
