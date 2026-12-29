@@ -46,3 +46,66 @@ test "a spectator can inspect a chest but cannot take its contents" {
         host.release()
     }
 }
+
+priv fn menu_request(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, bytes: [u8]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, jvm.AotBridgeC, jvm.HostLibs } {
+    let actions: Vec<ClientAction> = []
+    let decoded = try handle_play(mut slots[0].conn, id, bytes, mut actions, mut host)
+    assert decoded is .Ok(_) && actions.len() == 1u64
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+}
+
+test "player packets pick hotbar space, disable empty crafter slots and pay for beacon powers" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = .Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.held_slot = 8i16
+        slots[0].conn.hotbar[8] = ItemStack { item_id: 1, count: 2 }
+        slots[0].conn.hotbar[0] = ItemStack.empty()
+        slots[0].conn.hotbar[21] = ItemStack { item_id: 2, count: 3 }
+        menu_request(mut slots, mut host, C2S_PICK_ITEM, [21u8])
+        assert slots[0].conn.held_slot == 0i16 && slots[0].conn.hotbar[0].count == 3
+        assert slots[0].conn.hotbar[21].is_empty() && slots[0].conn.hotbar[8].count == 2
+        let pos = mc_world.BlockPos { x: 1, y: 129, z: 1 }
+        slots[0].conn.y = 130.0
+        let state = block_named("crafter")
+        let _ = try host.set_block(pos, state)
+        assert open_block_menu(mut slots, 0u64, pos, state, NO_SEQUENCE, mut host)
+        let i = host.block_entities.ensure_at(pos, .Crafter)
+        let wid = slots[0].conn.open_window_id
+        menu_request(mut slots, mut host, C2S_CONTAINER_SLOT_STATE_CHANGED, [2u8, 0u8, 0u8])
+        assert !crafter_disabled(host.block_entities.entries[i], 2u64)
+        menu_request(mut slots, mut host, C2S_CONTAINER_SLOT_STATE_CHANGED, [2u8, wid, 0u8])
+        assert crafter_disabled(host.block_entities.entries[i], 2u64) && crafter_signal(host, pos) == 1
+        slots[0].conn.carried = ItemStack { item_id: 1, count: 5 }
+        let pkt = ClickContainerPacket { window_id: wid, state_id: 0, slot: 2i16, button: 0i8, mode: 0 }
+        menu_click(mut slots, 0u64, pkt, mut host)
+        assert slots[0].conn.carried.count == 5
+        menu_request(mut slots, mut host, C2S_CONTAINER_SLOT_STATE_CHANGED, [2u8, wid, 1u8])
+        menu_click(mut slots, 0u64, pkt, mut host)
+        assert slots[0].conn.carried.is_empty() && host.block_entities.entries[i].slots[2].count == 5
+        menu_request(mut slots, mut host, C2S_CONTAINER_SLOT_STATE_CHANGED, [2u8, wid, 0u8])
+        assert !crafter_disabled(host.block_entities.entries[i], 2u64)
+        close_menu(mut slots[0].conn)
+        let beacon = step(pos, EAST)
+        let b = block_named("beacon")
+        let _ = try host.set_block(beacon, b)
+        let j = host.block_entities.ensure_at(beacon, .Beacon)
+        assert open_block_menu(mut slots, 0u64, beacon, b, NO_SEQUENCE, mut host)
+        let speed = effect_by_name("minecraft:speed") ?? -1
+        let choice = [1u8, speed.to_u8(), 1u8, speed.to_u8()]
+        menu_request(mut slots, mut host, C2S_SET_BEACON, choice)
+        assert !host.block_entities.entries[j].named.contains("primary_effect")
+        slots[0].conn.carried = ItemStack { item_id: item_id_1211("diamond") ?? -1, count: 2 }
+        let pay = ClickContainerPacket { window_id: slots[0].conn.open_window_id, state_id: 0, slot: 0i16, button: 0i8, mode: 0 }
+        menu_click(mut slots, 0u64, pay, mut host)
+        assert slots[0].conn.carried.count == 1
+        menu_request(mut slots, mut host, C2S_SET_BEACON, choice)
+        assert slots[0].conn.menu.inputs[0].is_empty()
+        assert pd_str(host.block_entities.entries[j].named, "primary_effect") == "minecraft:speed"
+        assert pd_str(host.block_entities.entries[j].named, "secondary_effect") == "minecraft:speed"
+        host.release()
+    }
+}

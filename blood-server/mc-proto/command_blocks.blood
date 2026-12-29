@@ -35,9 +35,7 @@ priv fn command_success(host: WorldHost, pos: mc_world.BlockPos) -> i32 {
 /// @derived net/minecraft/world/level/block/entity/CommandBlockEntity.scheduleTick
 priv fn schedule_command(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, i: u64) {
     if short_name(state) == "chain_command_block" { return }
-    let behind = step(pos, opposite(facing_of(state)))
-    let met = !is_on(state, "conditional") || command_success(host, behind) > 0
-    host.block_entities.entries[i].named.set("conditionMet", anvil.NbtTag.Byte { v: if met { 1i8 } else { 0i8 } })
+    let _ = mark_command_condition(mut host, pos, state, i)
     tick_later(mut host, pos, state, 1i64, 0i8)
 }
 
@@ -94,4 +92,151 @@ test "a replacement command block sees its own rising edge even at the same posi
         }
         host.release()
     }
+}
+
+/// A chain checks the block directly behind each arrow, which can differ
+/// from the preceding command on a corner.
+/// @derived net/minecraft/world/level/block/entity/CommandBlockEntity.markConditionMet
+priv fn mark_command_condition(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, i: u64) -> bool {
+    let met = !is_on(state, "conditional") || command_success(host, step(pos, opposite(facing_of(state)))) > 0
+    host.block_entities.entries[i].named.set("conditionMet", nbt_flag(met))
+    met
+}
+
+priv fn command_result(mut host: WorldHost, pos: mc_world.BlockPos, i: u64, count: i32) {
+    host.block_entities.entries[i].named.set("SuccessCount", anvil.NbtTag.Int { v: count })
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+}
+
+/// The dispatcher expects dimensions in normal order. Commands can replace
+/// their own block, so look up the holder again after running one.
+/// @derived net/minecraft/world/level/BaseCommandBlock.performCommand
+priv fn perform_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let data = host.block_entities.entries[i].named.clone()
+    if pd_int(data, "LastExecution") == .Some(host.world_age) { return false }
+    let line = pd_str(data, "Command")
+    let count = 0i32
+    let reply = ""
+    let ran = host.command_blocks && !line.is_empty()
+    if ran {
+        let name = pd_str(data, "CustomName")
+        let dim = host.tick_sched.dim
+        let source = Asker { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 0.5, z: pos.z.to_f64() + 0.5, dim }
+        let cfg = ServerConfig.default()
+        cfg.max_players = host.max_players
+        cfg.simulation_distance = host.functions.simulation_distance
+        host.swap_dim(dim)
+        host.functions.block_name = .Some(if name.is_empty() { json_string("@") } else { name.clone() })
+        let (said, _) = run_command(source, line, cfg, mut slots, mut host)
+        host.functions.block_name = .None
+        count = host.functions.successes ?? (if is_refused(said) { 0 } else { 1 })
+        host.functions.successes = .None
+        reply = reply_in_english(said)
+        host.swap_dim(dim)
+    }
+    if host.block_entities.get_index(pos) != .Some(i) || host.block_entities.entries[i].kind != .CommandBlock { return true }
+    command_result(mut host, pos, i, count)
+    if tag_is_on(data, "UpdateLastExecution") {
+        host.block_entities.entries[i].named.set("LastExecution", anvil.NbtTag.Long { v: host.world_age })
+    }
+    if ran {
+        if data.find_index("LastOutput") is .Some(_) && host.block_entities.entries[i].named.find_index("LastOutput") is .Some(at) {
+            let _ = try host.block_entities.entries[i].named.entries.remove(at)
+        }
+        if tag_is_on(data, "TrackOutput") && !reply.is_empty() {
+            let seconds = std.time.wall_ns() / 1_000_000_000i64 % 86400i64
+            let time = "${two_digits(seconds / 3600i64)}:${two_digits(seconds / 60i64 % 60i64)}:${two_digits(seconds % 60i64)}"
+            host.block_entities.entries[i].named.set("LastOutput", nbt_word(json_string("[$time] $reply")))
+        }
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/CommandBlock.executeChain
+priv fn follow_command_chain(mut slots: Vec<SessionSlot>, mut host: WorldHost, start: mc_world.BlockPos, first: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let pos = start
+    let face = first
+    let limit = host.rules.number("maxCommandChainLength")
+    for _ in 0u64..limit {
+        pos = step(pos, face)
+        let state = get_block_or_air(host, pos)
+        if !is_block(state, "chain_command_block") { return }
+        let .Some(i) = host.block_entities.get_index(pos) else { return }
+        if host.block_entities.entries[i].kind != .CommandBlock { return }
+        face = facing_of(state)
+        if !tag_is_on(host.block_entities.entries[i].named, "auto") && !tag_is_on(host.block_entities.entries[i].named, "powered") { continue }
+        if mark_command_condition(mut host, pos, state, i) {
+            if !perform_block(mut slots, mut host, pos, i) { return }
+            update_readers(mut host, pos, state)
+        } else { command_result(mut host, pos, i, 0) }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/CommandBlock.tick
+fn tick_command_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, pos: mc_world.BlockPos, state: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
+    let .Some(i) = host.block_entities.get_index(pos) else { return }
+    if host.block_entities.entries[i].kind != .CommandBlock { return }
+    let repeating = is_block(state, "repeating_command_block")
+    if repeating || is_block(state, "command_block") {
+        let was_met = tag_is_on(host.block_entities.entries[i].named, "conditionMet")
+        if repeating { let _ = mark_command_condition(mut host, pos, state, i) }
+        if was_met {
+            if pd_str(host.block_entities.entries[i].named, "Command").is_empty() { command_result(mut host, pos, i, 0) }
+            else { let _ = perform_block(mut slots, mut host, pos, i) }
+            follow_command_chain(mut slots, mut host, pos, facing_of(state))
+        } else if is_on(state, "conditional") { command_result(mut host, pos, i, 0) }
+        if repeating && host.block_entities.get_index(pos) == .Some(i) && is_block(get_block_or_air(host, pos), "repeating_command_block") {
+            if tag_is_on(host.block_entities.entries[i].named, "powered") || tag_is_on(host.block_entities.entries[i].named, "auto") {
+                tick_later(mut host, pos, state, 1i64, 0i8)
+            }
+        }
+    }
+    update_readers(mut host, pos, state)
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleSetCommandBlock
+fn edit_command_block(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, command: str, mode: i32, flags: u8) -> bool {
+    let old = peek(host, dim, pos)
+    if update_kind(old) != ACTS_COMMAND { return false }
+    let name = if mode == 0 { "chain_command_block" } else if mode == 1 { "repeating_command_block" } else { "command_block" }
+    let state = with_flag(shape_with(block_named(name), "facing", shape_prop(old, "facing")), "conditional", flags & 2u8 != 0u8)
+    host.swap_dim(dim)
+    let before = host.block_entities.ensure_at(pos, .CommandBlock)
+    let tag = command_block_tags(host.block_entities.entries[before].named)
+    let was_auto = tag_is_on(tag, "auto")
+    let auto = flags & 4u8 != 0u8
+    let track = flags & 1u8 != 0u8
+    tag.set("Command", nbt_word(command))
+    tag.set("SuccessCount", anvil.NbtTag.Int { v: 0 })
+    tag.set("TrackOutput", nbt_flag(track))
+    tag.set("auto", nbt_flag(auto))
+    if !track && tag.find_index("LastOutput") is .Some(at) { let _ = try tag.entries.remove(at) }
+    if old != state { let _ = put_state(mut host, pos, state, SET_CLIENTS) }
+    let i = host.block_entities.ensure_at(pos, .CommandBlock)
+    host.block_entities.entries[i].named = move tag
+    host.block_entities.entries[i].dirty_save = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    let powered = tag_is_on(host.block_entities.entries[i].named, "powered")
+    if auto && !was_auto && !powered || mode == 1 && !is_block(old, name) && (powered || auto) {
+        schedule_command(mut host, pos, state, i)
+    }
+    update_readers(mut host, pos, state)
+    host.swap_dim(dim)
+    true
+}
+
+/// Only the player opening the editor receives the stored command.
+/// @derived net/minecraft/world/level/block/CommandBlock.useWithoutItem
+fn show_command_block(mut conn: ConnState, mut host: WorldHost, pos: mc_world.BlockPos) {
+    let state = peek(host, conn.dimension, pos)
+    let .Some(id) = host.books.pack.blocks.block_entity_type(state) else { return }
+    host.swap_dim(conn.dimension)
+    let at = host.block_entities.ensure_at(pos, .CommandBlock)
+    let data = command_block_tags(host.block_entities.entries[at].named)
+    host.swap_dim(conn.dimension)
+    let out = std.bytes.Bytes.new()
+    network_compound(move data, mut out)
+    let packet = encode_block_entity_data(pos, id.to_i32(), out.view_of())
+    send_packet(mut conn, S2C_BLOCK_ENTITY_DATA, packet.view_of())
 }
