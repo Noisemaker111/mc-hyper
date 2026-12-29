@@ -148,22 +148,22 @@ priv fn Ground.steep(g: Ground, at: u64) -> bool {
 /// @derived net/minecraft/world/level/levelgen/SurfaceSystem.getBand
 fn Ground.rule_at(mut g: Ground, field: BiomeField, mut c: Column) -> Option<u16> {
     let biome: Option<u8> = .None
-    let pc: u64 = 0u64
-    while pc < RULES.len() / 7u64 {
-        let op: i32 = RULES[pc * 7u64]
-        let not: bool = RULES[pc * 7u64 + 1u64] != 0
-        let a: i32 = RULES[pc * 7u64 + 2u64]
-        let b: i32 = RULES[pc * 7u64 + 3u64]
-        let d: i32 = RULES[pc * 7u64 + 4u64]
-        let e: i32 = RULES[pc * 7u64 + 5u64]
-        if op == 0 { return .Some(a.to_i64().to_u16()) }
+    let end: u64 = RULES.len()
+    let at: u64 = 0u64
+    while at < end {
+        let op: i32 = RULES[at]
+        if op == 0 { return .Some(RULES[at + 2u64].to_i64().to_u16()) }
         if op == 1 {
             let shift: i64 = std.f64.floor(g.cover(2u64, c.at) * 4.0 + 0.5).to_i64()
             return .Some(g.clay[((c.y.to_i64() + shift + 192i64) % 192i64).to_u64()])
         }
+        let not: bool = RULES[at + 1u64] != 0
+        let a: i32 = RULES[at + 2u64]
+        let b: i32 = RULES[at + 3u64]
+        let d: i32 = RULES[at + 4u64]
+        let e: i32 = RULES[at + 5u64]
         if biome is .None && (op == 2 || op == 7) { biome = .Some(g.biome(field, c.x, c.y, c.z)) }
         let here: u8 = biome ?? 0u8
-        let stone: i32 = if d != 0 { c.above } else { 0 }
         let yes: bool = if op == 2 { (RULE_BIOMES[a.to_i64().to_u64()] >> here.to_i64()) & 1i64 == 1i64 } else if op == 3 {
             let v = g.cover(a.to_i64().to_u64(), c.at)
             v >= RULE_LIMITS[b.to_i64().to_u64()] && v <= RULE_LIMITS[b.to_i64().to_u64() + 1u64]
@@ -172,7 +172,7 @@ fn Ground.rule_at(mut g: Ground, field: BiomeField, mut c: Column) -> Option<u16
                 let own = g.gradients[a.to_i64().to_u64()].at(c.x, c.y, c.z)
                 own.next_float().to_f64() < mapped(c.y.to_f64(), b.to_f64(), d.to_f64(), 1.0, 0.0)
             }
-        } else if op == 5 { c.y + stone >= a + c.depth * b } else if op == 6 { c.water == NO_WATER || c.y + stone >= c.water + a + c.depth * b } else if op == 7 {
+        } else if op == 5 { c.y + (if d != 0 { c.above } else { 0 }) >= a + c.depth * b } else if op == 6 { c.water == NO_WATER || c.y + (if d != 0 { c.above } else { 0 }) >= c.water + a + c.depth * b } else if op == 7 {
             !(g.warmth.at(here, c.x, c.y, c.z) >= 0.15f32)
         } else if op == 8 { g.steep(c.at) } else if op == 9 { c.depth <= 0 } else if op == 10 { c.y >= g.surface_floor(mut c) } else {
             let thick: i32 = if e != 0 { c.below } else { c.above }
@@ -180,7 +180,7 @@ fn Ground.rule_at(mut g: Ground, field: BiomeField, mut c: Column) -> Option<u16
             let second: i32 = if d == 0 { 0 } else { mapped(c.second, -1.0, 1.0, 0.0, d.to_f64()).to_i32() }
             thick <= 1 + a + more + second
         }
-        pc = if yes != not { pc + 1u64 } else { RULES[pc * 7u64 + 6u64].to_i64().to_u64() }
+        at = if yes != not { at + 7u64 } else { RULES[at + 6u64].to_i64().to_u64() * 7u64 }
     }
     .None
 }
