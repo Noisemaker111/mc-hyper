@@ -442,8 +442,11 @@ priv fn reshape(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, side: u
     }
     if (kind == ACTS_MAGMA || kind == ACTS_SOUL_SAND) && side == UP && mc_world.is_water_state(other) { tick_later(mut host, pos, state, 20i64, 0i8) }
     if kind == ACTS_BUBBLES {
-        // Water its bubbles have left turns back when this tick comes.
-        if side == DOWN || side == UP && update_kind(other) != ACTS_BUBBLES && takes_bubbles(other) { tick_later(mut host, pos, state, 5i64, 0i8) }
+        // Any neighbour can wake a column that has lost its source.
+        // @derived net/minecraft/world/level/block/BubbleColumnBlock.updateShape
+        if !supported_at(host, DIM_OVERWORLD, pos, state) || side == DOWN || side == UP && update_kind(other) != ACTS_BUBBLES && takes_bubbles(other) {
+            tick_later(mut host, pos, state, 5i64, 0i8)
+        }
         return state
     }
     if kind == ACTS_OBSERVER && facing_of(state) == side && !is_on(state, "powered") { tick_later(mut host, pos, state, 2i64, 0i8) }
@@ -566,4 +569,22 @@ priv fn ticks_now(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
 /// @derived net/minecraft/world/ticks/LevelTicks.hasScheduledTick
 priv fn waits_for_tick(host: WorldHost, pos: mc_world.BlockPos, state: u32) -> bool {
     host.tick_sched.pending.contains((host.tick_sched.dim, TICK_KIND_BLOCK, mc_world.state_block_idx(state).to_u32(), pos))
+}
+
+test "a shape returns air before water fills the gap and a stranded column hears a side change" {
+    let host = WorldHost.generate(0, 1u64)
+    let pos = mc_world.BlockPos { x: 8, y: 200, z: 8 }
+    for name in ["seagrass", "sea_pickle", "dead_tube_coral_fan"] {
+        let plant = block_named(name)
+        let _ = try host.set_block(pos, plant)
+        let next = reshape(mut host, pos, plant, DOWN, mc_world.AIR_STATE)
+        assert next == mc_world.AIR_STATE
+        become_or_break(mut host, pos, plant, next, SET_NO_DROPS)
+        assert get_block_or_air(host, pos) == mc_world.WATER_STATE
+    }
+    let bubble = block_named("bubble_column")
+    let _ = try host.set_block(pos, bubble)
+    let _ = reshape(mut host, pos, bubble, EAST, mc_world.AIR_STATE)
+    assert waits_for_tick(host, pos, bubble)
+    host.release()
 }

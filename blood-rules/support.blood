@@ -68,7 +68,7 @@ pub fn can_go<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, state:
 }
 
 /// What is left of `state` when the neighbour on side `from` no longer holds it: nothing to
-/// report while it still stands. A waterlogged block leaves its water.
+/// report while it still stands. The level restores water later, when it breaks the block.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
 pub fn fallen_state<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, state: u32, from: u64) -> Option<u32> {
@@ -78,9 +78,7 @@ pub fn fallen_state<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, 
     // A door looks to its hold only when what is under it changes.
     if from != DOWN && block_kind(state) == KIND_DOOR { return .None }
     if !vanilla_support_goes(state, from) || supported_at(host, dim, pos, state) { return .None }
-    let wet: bool = state_prop(state, "waterlogged") is .Some(v) && v == "true"
-    let grows_in_water: bool = name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" || name == "minecraft:kelp" || name == "minecraft:kelp_plant"
-    .Some(if wet || grows_in_water { WATER_STATE } else { AIR_STATE })
+    .Some(AIR_STATE)
 }
 
 /// Whether a vine or lichen can cling to `other`, which lies on `side` of it.
@@ -113,7 +111,7 @@ priv fn lost_faces<W: ?Discard + BlockAccess>(host: W, dim: u8, pos: BlockPos, s
         let holds: bool = if vine { vine_face_held(host, dim, pos, state, side) } else { side != from || clings_to(host, peek(host, dim, step(pos, side)), side) }
         if holds { any = true } else { out = set_flag(out, way_name(side), false) }
     }
-    if !any { return .Some(if stands_in_water(state) { WATER_STATE } else { AIR_STATE }) }
+    if !any { return .Some(AIR_STATE) }
     if out == state { .None } else { .Some(out) }
 }
 
