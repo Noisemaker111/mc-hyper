@@ -2,6 +2,8 @@ name: atm10
 # ATM10's own list and score (truth-pack/atm10), each on a 16 GB machine of GitHub's.
 # `record` asks stock NeoForge and keeps its answers as an artifact; the recorder commits them in a pull request of their own.
 on:
+  schedule:
+    - cron: '0 4 * * *' # full parallel sweep nightly
   workflow_dispatch:
     inputs:
       job:
@@ -34,12 +36,17 @@ jobs:
         with:
           path: ~/.mmt
           key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      - uses: actions/cache@v4
+        with:
+          path: .runs/atm10-stock-hashes.tsv.gz
+          key: atm10-stock-hashes-v1-${{ github.run_id }}
+          restore-keys: atm10-stock-hashes-v1-
       - name: Room past this machine's 16 GB
         run: sudo fallocate -l 16G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
       - name: Ask stock NeoForge
         env:
           FAMILIES: ${{ inputs.families }}
-        run: bun truth-pack/atm10/record.ts "$FAMILIES"
+        run: mkdir -p .runs && bun truth-pack/atm10/record.ts "$FAMILIES" --hash-cache .runs/atm10-stock-hashes.tsv.gz
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -49,51 +56,147 @@ jobs:
             .runs/atm10-record/server.log
           include-hidden-files: true
           if-no-files-found: warn
-  # The parts of the score are asked one after the other and judged together.
-  score:
-    if: github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
+  # Decide affected slices (full sweep nightly or on manual dispatch; affected shards only on merges) and build once.
+  build:
+    if: github.event_name == 'schedule' || github.ref_name == 'hyper-v1' && inputs.job != 'record' || inputs.job == 'score'
     runs-on: ubuntu-latest
-    timeout-minutes: 330
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        # Each part loads the whole pack, some 40 minutes, so there are as few as keep a lost machine from losing all.
-        part: [blocks, 'items,creatures,dimensions,commands,network,crafting,cooking,recipes,machines']
+    timeout-minutes: 20
+    outputs:
+      run_score: ${{ steps.plan.outputs.run_score }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
-      - uses: actions/cache@v4
+          fetch-depth: 2
+          persist-credentials: false
+      - id: plan
+        name: Pick affected shards
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          ALL = [
+              {"name": "blocks-0", "part": "blocks", "shard": "0/3"},
+              {"name": "blocks-1", "part": "blocks", "shard": "1/3"},
+              {"name": "blocks-2", "part": "blocks", "shard": "2/3"},
+              {"name": "items-creatures-network", "part": "items,creatures,network", "shard": ""},
+              {"name": "dimensions-commands", "part": "dimensions,commands", "shard": ""},
+              {"name": "crafting-cooking", "part": "crafting,cooking", "shard": ""},
+              {"name": "recipes", "part": "recipes", "shard": ""},
+              {"name": "machines", "part": "machines", "shard": ""},
+          ]
+          event = os.environ.get("EVENT", "")
+          if event in ("schedule", "workflow_dispatch"):
+              picked = ALL
+          else:
+              before = os.environ.get("BEFORE", "")
+              cmd = ["git", "diff", "--name-only", f"{before}..HEAD"] if before and set(before) != {"0"} else ["git", "diff", "--name-only", "HEAD~1..HEAD"]
+              changed = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()
+              full_triggers = ("blood-jvm/", "blood-mixin/", "blood-mod-aot/", "tools/manifest.toml", "truth-pack/atm10/", ".github/workflows/atm10.yml")
+              if not changed or any(f.startswith(full_triggers) for f in changed):
+                  picked = ALL
+              else:
+                  want = set()
+                  for f in changed:
+                      fl = f.lower()
+                      if any(k in fl for k in ("mod_", "block", "world", "chunk", "tick", "redstone", "fluid", "piston")):
+                          want.update(["blocks-0", "blocks-1", "blocks-2", "machines"])
+                      if any(k in fl for k in ("item", "mob", "entity", "packet", "session", "combat", "loot")):
+                          want.add("items-creatures-network")
+                      if any(k in fl for k in ("command", "execute", "dimension", "scoreboard", "boss")):
+                          want.add("dimensions-commands")
+                      if any(k in fl for k in ("craft", "recipe", "furnace", "smelt", "cook")):
+                          want.update(["crafting-cooking", "recipes"])
+                  picked = [s for s in ALL if s["name"] in want]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"run_score={'true' if picked else 'false'}\n")
+              out.write(f"matrix={json.dumps({'include': picked})}\n")
+          print("Selected shards:", [s["name"] for s in picked])
+          PY
+      - if: steps.plan.outputs.run_score == 'true'
+        uses: actions/cache/restore@v4
         with:
-          path: ~/.mmt
-          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
-      # Our answers, held while the sources of the server and of the score are unchanged: only what is missing is asked.
-      - uses: actions/cache/restore@v4
-        with:
-          path: .runs/atm10-kept.json
-          key: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
-          restore-keys: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-
-      - name: Blood
+          path: ~/.cache/mc-hyper/truth/build
+          key: score-build-v2-none
+          restore-keys: score-build-v2-
+      - if: steps.plan.outputs.run_score == 'true'
+        name: Blood
         run: |
           command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
           curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - if: steps.plan.outputs.run_score == 'true'
+        name: Build server binary
+        run: |
+          blood pkg fetch
+          mkdir -p "$RUNNER_TEMP/bin"
+          (cd blood-server/app && blood build mchyper_blood.main --dev --opt 1 --symbols -o "$RUNNER_TEMP/bin/mchyper-blood")
+      - if: steps.plan.outputs.run_score == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: atm10-server-bin
+          path: ${{ runner.temp }}/bin/mchyper-blood
+          retention-days: 1
+  # The affected parts of the score run in parallel on GitHub's runners and are judged together.
+  score:
+    needs: build
+    if: needs.build.outputs.run_score == 'true'
+    name: score (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@v4
+        with:
+          name: atm10-server-bin
+          path: ${{ runner.temp }}/bin
+      - name: Make binary executable
+        run: chmod +x "$RUNNER_TEMP/bin/mchyper-blood"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.mmt
+          key: atm10-files-${{ hashFiles('tools/manifest.toml') }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/mc-hyper/door-two/atm10-compiled
+          key: atm10-aot-${{ hashFiles('blood-mod-aot/**', 'blood-mixin/**', 'blood-jvm/**', 'tools/manifest.toml') }}
+          restore-keys: atm10-aot-
+      # Our answers, held while the sources of the server and of the score are unchanged: only what is missing is asked.
+      - uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/${{ matrix.name }}.json
+          key: atm10-answers-${{ matrix.name }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
+          restore-keys: atm10-answers-${{ matrix.name }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-
       - name: Room past this machine's 16 GB
         run: sudo fallocate -l 20G /mnt/atm10-swap && sudo chmod 600 /mnt/atm10-swap && sudo mkswap -q /mnt/atm10-swap && sudo swapon /mnt/atm10-swap
       - name: Ask our server
-        run: mkdir -p .runs && bun truth-pack/atm10/score.ts --only "${{ matrix.part }}" --keep .runs/atm10-kept.json
-      - if: always() && hashFiles('.runs/atm10-kept.json') != ''
+        env:
+          NAME: ${{ matrix.name }}
+          PART: ${{ matrix.part }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p .runs/cached
+          args=(--bin "$RUNNER_TEMP/bin/mchyper-blood" --only "$PART" --keep ".runs/cached/$NAME.json")
+          [ -n "$SHARD" ] && args+=(--shard "$SHARD")
+          bun truth-pack/atm10/score.ts "${args[@]}"
+      - if: always() && hashFiles(format('.runs/cached/{0}.json', matrix.name)) != ''
         uses: actions/cache/save@v4
         with:
-          path: .runs/atm10-kept.json
-          key: atm10-answers-${{ strategy.job-index }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
+          path: .runs/cached/${{ matrix.name }}.json
+          key: atm10-answers-${{ matrix.name }}-${{ hashFiles('blood-*/**', 'truth-pack/atm10/**') }}-${{ github.run_id }}
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: atm10-ours-${{ strategy.job-index }}
+          name: atm10-ours-${{ matrix.name }}
           path: |
             .runs/atm10-score/server*.log
             .runs/atm10-score/ours.json
@@ -101,7 +204,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
   publish:
-    needs: score
+    needs: [build, score]
     if: always() && needs.score.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -116,6 +219,73 @@ jobs:
         with:
           pattern: atm10-ours-*
           path: ${{ runner.temp }}/parts
+      - name: Restore cached answers for unchanged shards (blocks-0)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/blocks-0.json
+          key: atm10-answers-blocks-0-none
+          restore-keys: atm10-answers-blocks-0-
+      - name: Restore cached answers for unchanged shards (blocks-1)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/blocks-1.json
+          key: atm10-answers-blocks-1-none
+          restore-keys: atm10-answers-blocks-1-
+      - name: Restore cached answers for unchanged shards (blocks-2)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/blocks-2.json
+          key: atm10-answers-blocks-2-none
+          restore-keys: atm10-answers-blocks-2-
+      - name: Restore cached answers for unchanged shards (items-creatures-network)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/items-creatures-network.json
+          key: atm10-answers-items-creatures-network-none
+          restore-keys: atm10-answers-items-creatures-network-
+      - name: Restore cached answers for unchanged shards (dimensions-commands)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/dimensions-commands.json
+          key: atm10-answers-dimensions-commands-none
+          restore-keys: atm10-answers-dimensions-commands-
+      - name: Restore cached answers for unchanged shards (crafting-cooking)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/crafting-cooking.json
+          key: atm10-answers-crafting-cooking-none
+          restore-keys: atm10-answers-crafting-cooking-
+      - name: Restore cached answers for unchanged shards (recipes)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/recipes.json
+          key: atm10-answers-recipes-none
+          restore-keys: atm10-answers-recipes-
+      - name: Restore cached answers for unchanged shards (machines)
+        uses: actions/cache/restore@v4
+        with:
+          path: .runs/cached/machines.json
+          key: atm10-answers-machines-none
+          restore-keys: atm10-answers-machines-
+      - name: Merge cached unchanged shards beneath fresh artifacts
+        run: |
+          bun -e '
+          import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          const parts = process.env.RUNNER_TEMP + "/parts";
+          mkdirSync(parts, { recursive: true });
+          for (const name of ["blocks-0", "blocks-1", "blocks-2", "items-creatures-network", "dimensions-commands", "crafting-cooking", "recipes", "machines"]) {
+            if (existsSync(join(parts, `atm10-ours-${name}`, "ours.json"))) continue;
+            const kept = join(".runs", "cached", `${name}.json`);
+            if (!existsSync(kept)) continue;
+            const data = JSON.parse(readFileSync(kept, "utf8"));
+            const dir = join(parts, `00-cached-${name}`);
+            mkdirSync(dir, { recursive: true });
+            writeFileSync(join(dir, "ours.json"), JSON.stringify(data.ours ?? []));
+            writeFileSync(join(dir, "stops.json"), JSON.stringify(data.stops ?? []));
+            console.log(`Reused cached shard ${name}: ${(data.ours ?? []).length} answers`);
+          }
+          '
       - name: Judge the parts together
         run: bun truth-pack/atm10/score.ts --join "$RUNNER_TEMP/parts" --out "$RUNNER_TEMP/out"
       - name: Publish trunk's score
