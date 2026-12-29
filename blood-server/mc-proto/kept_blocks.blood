@@ -16,6 +16,7 @@ pub struct Busy {
     frame: i32 = 0
     hums_after: i64 = 0i64
     prey: i32 = 0
+    vault_rejected: i64 = 0i64
 }
 
 /// The powers a beacon may give.
@@ -45,6 +46,8 @@ fn untouched_tags(kind: BlockEntityKind) -> anvil.NbtCompound {
             for (key, v) in SPAWNER_NUMBERS { out.push(key.clone(), anvil.NbtTag.Short { v }) }
             out.push("SpawnPotentials", one_potential(anvil.NbtCompound.new()))
         },
+        .Structure => return untouched_tag(20u8, 0) ?? structure_tags(anvil.NbtCompound.new()),
+        .Vault => return vault_tags(anvil.NbtCompound.new()),
         .Beehive => out.push("bees", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, []) }),
         _ => {},
     }
@@ -102,6 +105,8 @@ fn loaded_tags(kind: BlockEntityKind, saved: [anvil.NbtEntry], books: BookStore)
             if given.get_view("SpawnPotentials") is .Some(.List { list }) { out.set("SpawnPotentials", anvil.NbtTag.List { list: list.clone() }) }
             else { out.set("SpawnPotentials", one_potential(tag_compound(given, "SpawnData"))) }
         },
+        .Structure => return structure_tags(given),
+        .Vault => return vault_tags(given),
         .Beehive => {
             if given.get_view("bees") is .Some(.List { list }) { out.set("bees", anvil.NbtTag.List { list: list.clone() }) }
             if given.get_view("flower_pos") is .Some(.IntArray { items }) && items.len() == 3u64 { out.set("flower_pos", anvil.NbtTag.IntArray { items: items.clone() }) }
@@ -156,6 +161,7 @@ fn step_kept_block(mut slots: Vec<SessionSlot>, mut host: WorldHost, i: u64) nee
         .Beacon => beacon_ticks(mut slots, mut host, i, pos),
         .Conduit => conduit_ticks(mut slots, mut host, i, pos),
         .Spawner => spawner_ticks(mut slots, mut host, i, pos),
+        .Vault => vault_tick(mut slots, mut host, i, pos, state),
         .Beehive => beehive_ticks(mut host, i, pos, state),
         _ => false,
     }

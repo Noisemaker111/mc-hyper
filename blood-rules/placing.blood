@@ -317,8 +317,13 @@ pub fn lies<W: ?Discard + BlockAccess>(mut host: W, p: Placing, state: u32, clas
             let hinge: str = door_hinge(host, DIM_OVERWORLD, pos, ahead, p.hit.0, p.hit.2)
             .Some(set_flag(set_flag(set_property(set_property(state, "facing", side_name(ahead)), "hinge", hinge), "powered", open), "open", open))
         },
-        "DoublePlantBlock" | "SmallDripleafBlock" => {
+        "DoublePlantBlock" | "SmallDripleafBlock" | "TallSeagrassBlock" => {
             if pos.y >= dim_max_y(host.dimension_id()) || !makes_room(host, p, above) { return .None }
+            // @derived net/minecraft/world/level/block/TallSeagrassBlock.getStateForPlacement
+            if class == "TallSeagrassBlock" {
+                let high = fluid_of(above)
+                if high.kind != FLUID_WATER || high.amount != 8 { return .None }
+            }
             // A dripleaf's own rule takes running water for water too.
             .Some(if class == "SmallDripleafBlock" { set_property(waterlogged(state, there.kind == FLUID_WATER), "facing", side_name(opposite(ahead))) } else { state })
         },
@@ -342,6 +347,9 @@ pub fn lies<W: ?Discard + BlockAccess>(mut host: W, p: Placing, state: u32, clas
         },
         "GrowingPlantBlock" | "KelpBlock" => {
             if class == "KelpBlock" && !deep { return .None }
+            // The body supplies its default state, while the head rolls its age.
+            // @derived net/minecraft/world/level/block/GrowingPlantBlock.getStateForPlacement
+            if update_kind(state) == ACTS_VINE_BODY { return .Some(state) }
             let tip: str = short_name(state)
             let on: str = short_name(if tip == "kelp" || tip == "twisting_vines" { above } else { below })
             if on == tip || on == "${tip}_plant" { return .Some(block_named("${tip}_plant")) }

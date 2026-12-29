@@ -8,6 +8,24 @@ priv fn scattered(mut r: JavaRandom, mean: f64, spread: f64) -> f64 {
     mean + spread * (first - next_double(mut r))
 }
 
+/// Droppers, dispensers and vaults eject whole item stacks with a triangular spread.
+/// @derived net/minecraft/core/dispenser/DefaultDispenseItemBehavior.spawnItem
+fn eject_stack(mut host: WorldHost, stack: ItemStack, at: [f64; 3], dir: [i32; 3], scatter: f64) {
+    if stack.is_empty() { return }
+    let low = if dir[1] == 0 { 0.15625 } else { 0.125 }
+    // The item's initial random velocity is replaced. Only the launch uses the level's dice.
+    let rng = host.dice
+    note_drop(mut host, stack, at[0], at[1] - low, at[2])
+    let last = host.drops.items.len() - 1u64
+    let speed = 0.2 + 0.1 * next_double(mut rng)
+    let spread = 0.0172275 * scatter
+    host.drops.items[last].vx = scattered(mut rng, speed * dir[0].to_f64(), spread)
+    host.drops.items[last].vy = scattered(mut rng, 0.2, spread)
+    host.drops.items[last].vz = scattered(mut rng, speed * dir[2].to_f64(), spread)
+    host.drops.items[last].pickup_delay = 0u16
+    host.dice = rng
+}
+
 /// @derived net/minecraft/world/item/ProjectileItem.asProjectile
 /// @derived net/minecraft/world/item/FireChargeItem.asProjectile
 /// @derived net/minecraft/world/item/WindChargeItem.asProjectile

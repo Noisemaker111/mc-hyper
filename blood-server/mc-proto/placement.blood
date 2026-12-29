@@ -55,7 +55,8 @@ priv fn put_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world
         into: true,
         held: mc_rules.PLACING_BLOCK[row].to_u32(),
     }
-    let master: bool = creative && host.is_operator(slots[actor_idx].conn)
+    // @derived net/minecraft/world/entity/player/Player.canUseGameMasterBlocks
+    let master: bool = creative && host.permission_level(slots[actor_idx].conn) >= 2u8
     host.swap_dim(dim)
     let formed: Option<(mc_rules.Placing, u32)> = if mc_rules.lands_at(host, click) is .Some(landed) { mc_rules.put_down(mut host, landed, row, master) } else { .None }
     host.swap_dim(dim)
@@ -107,6 +108,11 @@ priv fn put_block(mut slots: Vec<SessionSlot>, actor_idx: u64, clicked: mc_world
     }
     broadcast_block_update(mut slots, actor_idx, pos, placed, sequence, host)
     let _ = give_block_data(mut slots, actor_idx, mut host, dim, pos, held, master)
+    if short_name(placed) == "structure_block" {
+        host.swap_dim(dim)
+        name_builder(mut host, pos, slots[actor_idx].conn.username)
+        host.swap_dim(dim)
+    }
     tell_block_entity(mut slots, mut host, dim, pos)
     if mc_world.is_air_state(placed) { return true }
     // Before 1.9 the placer's own game made no noise of it, so they are told too.
