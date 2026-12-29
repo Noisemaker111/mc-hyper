@@ -10,17 +10,14 @@ priv const OWN_KINDS: i32 = 130
 ///
 /// @derived net/minecraft/core/registries/BuiltInRegistries.ENTITY_TYPE
 pub fn entity_row(id: i32) -> Option<str> {
-    let at: u64 = 0u64
-    let row: i32 = if id < OWN_KINDS { 0 } else { OWN_KINDS }
-    let text: str = if id < OWN_KINDS { ENTITY_KINDS_1211 } else { NEWER_ENTITY_KINDS }
-    let bar: u8 = '|'
-    for i in 0u64..=text.len() {
-        if i < text.len() && text.byte(i) != bar { continue }
-        if row == id { return .Some(text[at..i].clone()) }
-        row += 1
-        at = i + 1u64
+    if id < 0 { return .None }
+    if id < OWN_KINDS {
+        let i = id.to_i64().to_u64()
+        return .Some(ENTITY_KINDS_1211[ENTITY_KINDS_1211_AT[i].to_u64()..ENTITY_KINDS_1211_AT[i + 1u64].to_u64() - 1u64].clone())
     }
-    .None
+    let i = (id - OWN_KINDS).to_i64().to_u64()
+    if i + 1u64 >= NEWER_ENTITY_KINDS_AT.len() { return .None }
+    .Some(NEWER_ENTITY_KINDS[NEWER_ENTITY_KINDS_AT[i].to_u64()..NEWER_ENTITY_KINDS_AT[i + 1u64].to_u64() - 1u64].clone())
 }
 
 /// The number of the kind called `name`, with or without `minecraft:`.
@@ -28,12 +25,14 @@ pub fn entity_row(id: i32) -> Option<str> {
 /// @derived net/minecraft/world/entity/EntityType.byString
 pub fn entity_number(name: str) -> Option<i32> {
     let bare: str = if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name.clone() }
-    let row: i32 = 0
-    for table in [ENTITY_KINDS_1211, NEWER_ENTITY_KINDS] {
-        for r in table.split("|") {
-            if r == bare || r.starts_with("$bare ") { return .Some(row) }
-            row += 1
-        }
+    let prefix = "$bare "
+    for i in 0u64..(ENTITY_KINDS_1211_AT.len() - 1u64) {
+        let r = ENTITY_KINDS_1211[ENTITY_KINDS_1211_AT[i].to_u64()..ENTITY_KINDS_1211_AT[i + 1u64].to_u64() - 1u64]
+        if r == bare || r.starts_with(prefix) { return .Some(i.to_i32()) }
+    }
+    for i in 0u64..(NEWER_ENTITY_KINDS_AT.len() - 1u64) {
+        let r = NEWER_ENTITY_KINDS[NEWER_ENTITY_KINDS_AT[i].to_u64()..NEWER_ENTITY_KINDS_AT[i + 1u64].to_u64() - 1u64]
+        if r == bare || r.starts_with(prefix) { return .Some(OWN_KINDS + i.to_i32()) }
     }
     .None
 }
