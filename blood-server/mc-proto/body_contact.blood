@@ -1,0 +1,134 @@
+/// A block acts on the actual body. Positions and dimensions are a snapshot for the collision pass.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/Entity.resetFallDistance
+fn forget_fall(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing) {
+    if b.player is .Some(i) { slots[i].conn.fall_distance = 0.0f32 }
+    if b.mob is .Some(i) {
+        set_mob_alight(mut host, i, 0)
+        host.mech.mob_exposure[i].fallen = 0.0f32
+        host.mech.mob_exposure[i].last_y = b.y
+    }
+    if b.shot is .Some(i) { host.mech.arrows[i].fallen = 0.0f32 }
+    if b.drop is .Some(i) { host.drops.items[i].fallen = 0.0f32 }
+}
+
+/// @derived net/minecraft/world/entity/Entity.getRemainingFireTicks
+fn body_fire(slots: Vec<SessionSlot>, host: WorldHost, b: Standing) -> i32 {
+    if b.player is .Some(i) { return slots[i].conn.fire_ticks }
+    if b.mob is .Some(i) && i < host.mech.mob_exposure.len() && host.mech.mob_exposure[i].mob_id == host.mobs.mobs.view_of().id[i] {
+        return host.mech.mob_exposure[i].fire_ticks
+    }
+    if b.shot is .Some(i) { return host.mech.arrows[i].burning }
+    if b.drop is .Some(i) { return host.drops.items[i].burning }
+    0
+}
+
+/// @derived net/minecraft/world/entity/Entity.setRemainingFireTicks
+fn body_heat(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, ticks: i32) {
+    if b.player is .Some(i) { slots[i].conn.fire_ticks = ticks }
+    if b.mob is .Some(i) {
+        set_mob_alight(mut host, i, ticks)
+        host.mech.mob_exposure[i].fire_ticks = ticks
+        host.mech.mob_exposure[i].doused = ticks == 0
+    }
+    if b.shot is .Some(i) {
+        if (host.mech.arrows[i].burning > 0) != (ticks > 0) { shot_flames(mut slots, host.mech.arrows[i], ticks > 0) }
+        host.mech.arrows[i].burning = ticks
+    }
+    if b.drop is .Some(i) { host.drops.items[i].burning = ticks }
+}
+
+/// @derived net/minecraft/world/entity/Entity.getDeltaMovement
+fn body_speed(slots: Vec<SessionSlot>, host: WorldHost, b: Standing) -> [f64; 3] {
+    if b.player is .Some(i) { return slots[i].conn.speed }
+    if b.mob is .Some(i) { let mv = host.mobs.mobs.view_of(); return [mv.vx[i], mv.vy[i], mv.vz[i]] }
+    if b.shot is .Some(i) { let a = host.mech.arrows[i]; return [a.vx, a.vy, a.vz] }
+    if b.drop is .Some(i) { let d = host.drops.items[i]; return [d.vx, d.vy, d.vz] }
+    [0.0; 3]
+}
+
+/// @derived net/minecraft/world/entity/Entity.setDeltaMovement
+fn body_moves(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, v: [f64; 3]) {
+    if b.player is .Some(i) { slots[i].conn.speed = v }
+    if b.mob is .Some(i) {
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.vx[i] = v[0]
+        mv.vy[i] = v[1]
+        mv.vz[i] = v[2]
+    }
+    if b.shot is .Some(i) {
+        host.mech.arrows[i].vx = v[0]
+        host.mech.arrows[i].vy = v[1]
+        host.mech.arrows[i].vz = v[2]
+    }
+    if b.drop is .Some(i) {
+        host.drops.items[i].vx = v[0]
+        host.drops.items[i].vy = v[1]
+        host.drops.items[i].vz = v[2]
+    }
+}
+
+/// @derived net/minecraft/world/level/block/HoneyBlock.isSlidingDown
+/// @derived net/minecraft/world/level/block/HoneyBlock.doSlideMovement
+fn slide_down_honey(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, pos: mc_world.BlockPos) {
+    if b.grounded || b.y > pos.y.to_f64() + 0.9375 - 1.0e-7 { return }
+    let edge = 0.4375 + b.wide * 0.5 - 1.0e-7
+    if std.f64.abs(b.x - pos.x.to_f64() - 0.5) <= edge && std.f64.abs(b.z - pos.z.to_f64() - 0.5) <= edge { return }
+    let v = body_speed(slots, host, b)
+    if v[1] >= -0.08 { return }
+    let scale = if v[1] < -0.13 { -0.05 / v[1] } else { 1.0 }
+    body_moves(mut slots, mut host, b, [v[0] * scale, -0.05, v[2] * scale])
+    forget_fall(mut slots, mut host, b)
+}
+
+/// @derived net/minecraft/world/level/block/AbstractCauldronBlock.isEntityInsideContent
+/// @derived net/minecraft/world/level/block/LayeredCauldronBlock.handleEntityOnFireInside
+/// @derived net/minecraft/world/level/block/LavaCauldronBlock.entityInside
+fn in_cauldron(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32, lava: bool) {
+    let level = if lava { 3 } else { number_prop(state, "level") }
+    let y = b.y - pos.y.to_f64()
+    if y >= (6 + 3 * level).to_f64() / 16.0 || y + b.high <= 0.25 { return }
+    let burning = body_fire(slots, host, b)
+    if lava {
+        if mc_world.entity_is(b.kind, "i") { return }
+        let ticks = if b.player is .Some(i) { burns_for(slots[i].conn, 300) } else { 300 }
+        body_heat(mut slots, mut host, b, std.num.max(ticks, burning))
+        if b.player is .Some(i) { burn(mut slots, i, 4.0f32, DAMAGE_TYPE_LAVA, "tried to swim in lava", host.rules.is_on("fireDamage")) }
+        else { block_hurts(mut slots, mut host, b, 4.0f32, DAMAGE_TYPE_LAVA, "tried to swim in lava") }
+    } else if burning > 0 {
+        body_heat(mut slots, mut host, b, 0)
+        let next = if level <= 1 { block_named("cauldron") } else { shape_with(block_named("water_cauldron"), "level", "${level - 1}") }
+        let _ = put_state(mut host, pos, next, 3u32)
+    }
+}
+
+test "a burning arrow melts a cauldron, a drop leaves a web without its fall, and honey catches a slide" {
+    let host = WorldHost.generate(0, 3u64)
+    let slots: Vec<SessionSlot> = []
+    let vat = mc_world.BlockPos { x: 2, y: 200, z: 3 }
+    let web = mc_world.BlockPos { x: 4, y: 200, z: 3 }
+    let _ = try host.set_block(vat, shape_with(block_named("powder_snow_cauldron"), "level", "3"))
+    let _ = try host.set_block(web, block_named("cobweb"))
+    host.mech.arrows.push(ArrowEntity { entity_id: 20, x: 2.5, y: 200.3, z: 3.5, vx: 0.0, vy: 0.0, vz: 0.0, age_ticks: 1u16, burning: 80, active: true })
+    host.drops.items.push(DroppedItem { entity_id: 21, x: 4.5, y: 200.3, z: 3.5, vy: -0.2, age_ticks: 1, pickup_delay: 0u16, fallen: 7.0f32, item_id: ITEM_COBBLESTONE, count: 1 })
+    step_bodies_in_blocks(mut slots, mut host)
+    assert host.mech.arrows[0].burning == 0
+    assert get_block_or_air(host, vat) == shape_with(block_named("water_cauldron"), "level", "2")
+    assert host.drops.items[0].fallen == 0.0f32
+    let _ = try host.set_block(web, block_named("honey_block"))
+    host.drops.items[0].x = 5.08
+    host.drops.items[0].vx = 0.4
+    host.drops.items[0].fallen = 4.0f32
+    step_bodies_in_blocks(mut slots, mut host)
+    assert host.drops.items[0].fallen == 0.0f32
+    assert host.drops.items[0].vy == -0.05 && host.drops.items[0].vx == 0.1
+    let all = entity_records(host, DIM_OVERWORLD, web.chunk_pos())
+    for record in all.view_of() {
+        let .Compound { compound: nbt } = mc_world.save_entity_tag(record) else { assert false; return }
+        assert pd_float(nbt, "FallDistance") == .Some(0.0)
+        assert pd_int(nbt, "Fire") == .Some(0i64)
+    }
+    assert all.len() == 2u64
+    host.release()
+}

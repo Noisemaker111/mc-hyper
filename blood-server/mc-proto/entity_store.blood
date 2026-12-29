@@ -38,6 +38,8 @@ priv fn hydrate_disk_entities_into(
             drops.items[drops.items.len() - 1u64].vz = e.vz
             drops.items[drops.items.len() - 1u64].grounded = e.on_ground
             if (try anvil.decode_nbt(e.raw_compound_nbt.view_of())) is .Ok(root) {
+                drops.items[drops.items.len() - 1u64].fallen = (pd_float(root.value, "FallDistance") ?? 0.0).to_f32()
+                drops.items[drops.items.len() - 1u64].burning = std.num.max(0i64, pd_int(root.value, "Fire") ?? 0i64).to_i32()
                 drops.items[drops.items.len() - 1u64].age_ticks = (pd_int(root.value, "Age") ?? 0i64).to_i32()
                 drops.items[drops.items.len() - 1u64].weightless = (pd_int(root.value, "NoGravity") ?? 0i64) != 0i64
                 drops.items[drops.items.len() - 1u64].pickup_delay = std.num.max(pd_int(root.value, "PickupDelay") ?? 0i64, 0i64).to_u64().to_u16()
@@ -368,6 +370,8 @@ fn entity_records(host: WorldHost, dim: u8, cp: mc_world.ChunkPos) -> Vec<mc_wor
         }
         let iname: str = host.books.pack.item_name(d.item_id)
         let tags = anvil.NbtCompound.with_capacity(2u64)
+        tags.set("FallDistance", anvil.NbtTag.Float { v: d.fallen })
+        tags.set("Fire", anvil.NbtTag.Short { v: d.burning.to_i16() })
         tags.set("Age", anvil.NbtTag.Short { v: d.age_ticks.to_i16() })
         tags.set("PickupDelay", anvil.NbtTag.Short { v: d.pickup_delay.to_i16() })
         if host.entity_plugin_values.get_view(d.entity_id) is .Some(values) { set_bukkit_values(mut tags, values.view_of()) }

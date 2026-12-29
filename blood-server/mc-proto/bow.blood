@@ -472,6 +472,8 @@ priv fn aim_shot(mut a: ArrowEntity) {
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.addAdditionalSaveData
 priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
     let out = anvil.NbtCompound.with_capacity(8u64)
+    out.push("Fire", anvil.NbtTag.Short { v: a.burning.to_i16() })
+    out.push("FallDistance", anvil.NbtTag.Float { v: a.fallen })
     out.push("life", anvil.NbtTag.Short { v: if a.stuck { a.age_ticks.to_i16() } else { 0i16 } })
     out.push("shake", anvil.NbtTag.Byte { v: 0i8 })
     out.push("inGround", anvil.NbtTag.Byte { v: if a.stuck { 1i8 } else { 0i8 } })
@@ -521,6 +523,7 @@ priv fn arrow_from_disk(e: mc_world.DiskEntity, tags: anvil.NbtCompound, id: i32
         vx: e.vx,
         vy: e.vy,
         vz: e.vz,
+        fallen: (pd_float(tags, "FallDistance") ?? 0.0).to_f32(),
         age_ticks: (pd_int(tags, "life") ?? 0i64).to_u32().to_u16(),
         active: true,
         dim,
@@ -853,16 +856,8 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     if a.burning > 0 {
         a.burning -= 1
         let here = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
-        if (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here) || short_name(get_block_or_air(host, here)) == "powder_snow" { a.burning = 0 }
-        if a.burning == 0 {
-            let out = std.bytes.Bytes.with_capacity(8u64)
-            write_varint(mut out, a.entity_id)
-            out.push_byte(0u8)
-            write_varint(mut out, 0)
-            out.push_byte(0u8)
-            out.push_byte(0xffu8)
-            send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, out.view_of())
-        }
+        if (facts_at(host, a.dim, a.x, a.y, a.z) & FACT_WATER) != 0u16 || a.dim == DIM_OVERWORLD && rained_on(host, here) { a.burning = 0 }
+        if a.burning == 0 { shot_flames(mut slots, a, false) }
     }
     if a.trident && (a.dealt || (a.stuck && a.age_ticks > 4u16)) && enchanted_with(host.loot, shot_weapon(a), "trident_return_acceleration") {
         if slot_of(slots, a.owner) is .Some(si) && !slots[si].conn.is_dead && slots[si].conn.dimension == a.dim {
@@ -1025,4 +1020,16 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
             host.mech.arrows[ai] = a
         }
     }
+}
+
+
+/// @derived net/minecraft/world/entity/Entity.setSharedFlagOnFire
+fn shot_flames(mut slots: Vec<SessionSlot>, a: ArrowEntity, lit: bool) {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut out, a.entity_id)
+    out.push_byte(0u8)
+    write_varint(mut out, 0)
+    out.push_byte(if lit { 1u8 } else { 0u8 })
+    out.push_byte(0xffu8)
+    send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, out.view_of())
 }

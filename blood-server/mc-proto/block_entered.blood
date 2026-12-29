@@ -17,6 +17,8 @@ pub struct Standing {
     wide: f64
     high: f64
     /// Its place in the pool of mobs, or among the players.
+    drop: Option<u64> = .None
+    shot: Option<u64> = .None
     mob: Option<u64> = .None
     player: Option<u64> = .None
     living: bool = false
@@ -51,8 +53,19 @@ priv fn mob_body(host: WorldHost, mi: u64) -> Option<Standing> {
 /// @derived net/minecraft/world/level/Level.getEntities
 priv fn other_bodies(host: WorldHost) -> Vec<Standing> {
     let all: Vec<Standing> = host.mech.people.clone()
-    for d in host.drops.items.view_of() { all.push(lifeless_body(d.dimension, ENTITY_TYPE_ITEM, [d.x, d.y, d.z])) }
-    for a in host.mech.arrows.view_of() { all.push(lifeless_body(a.dim, shot_type(a), [a.x, a.y, a.z])) }
+    for i in 0u64..host.drops.items.len() {
+        let d = host.drops.items[i]
+        let b = lifeless_body(d.dimension, ENTITY_TYPE_ITEM, [d.x, d.y, d.z])
+        b.drop = .Some(i)
+        b.grounded = d.grounded
+        all.push(b)
+    }
+    for i in 0u64..host.mech.arrows.len() {
+        let a = host.mech.arrows[i]
+        let b = lifeless_body(a.dim, shot_type(a), [a.x, a.y, a.z])
+        b.shot = .Some(i)
+        all.push(b)
+    }
     for o in host.mech.orbs.view_of() { all.push(lifeless_body(o.dim, ENTITY_TYPE_EXPERIENCE_ORB, [o.x, o.y, o.z])) }
     for t in host.mech.primed_tnt.view_of() { if t.active { all.push(lifeless_body(DIM_OVERWORLD, ENTITY_TYPE_TNT, [t.x, t.y, t.z])) } }
     for f in host.mech.falling.view_of() { all.push(lifeless_body(f.dim, ENTITY_TYPE_FALLING_BLOCK, [f.x, f.y, f.z])) }
@@ -281,7 +294,16 @@ pub fn body_enters(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing
         return
     }
     let who: str = if b.mob is .Some(mi) { mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) } else { "" }
-    match short_name(state) {
+    let name = short_name(state)
+    if name == "cobweb" || name == "powder_snow" || name == "sweet_berry_bush" && b.living && who != "fox" && who != "bee" {
+        if name != "powder_snow" || !b.living || falling_place(b.x, b.y, b.z) == pos { forget_fall(mut slots, mut host, b) }
+        if name == "powder_snow" && body_fire(slots, host, b) > 0 && (b.player.is_some() || host.rules.is_on("mobGriefing")) {
+            break_block(mut host, pos, state, false)
+        }
+    }
+    match name {
+        "water_cauldron" | "powder_snow_cauldron" | "lava_cauldron" => in_cauldron(mut slots, mut host, b, pos, state, name == "lava_cauldron"),
+        "honey_block" => slide_down_honey(mut slots, mut host, b, pos),
         "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" => if who == "ravager" && host.rules.is_on("mobGriefing") { break_block(mut host, pos, state, true) },
         "lily_pad" => if who == "boat" || who == "chest_boat" { break_block(mut host, pos, state, true) },
         "wither_rose" => if b.living && host.rules.difficulty != 0 {
@@ -307,8 +329,8 @@ priv fn feels_bodies(state: u32) -> bool {
     if mc_world.is_air_state(state) { return false }
     let kind: u16 = update_kind(state)
     if kind == ACTS_PLATE || kind == ACTS_WEIGHTED || kind == ACTS_TRIPWIRE || kind == ACTS_BUTTON || kind == ACTS_DETECTOR || kind == ACTS_BIG_DRIPLEAF || kind == ACTS_FROGSPAWN { return true }
-    if mc_world.blocks_motion(state) && !short_name(state).ends_with("campfire") { return false }
     match short_name(state) {
+        "honey_block" | "water_cauldron" | "powder_snow_cauldron" | "lava_cauldron" | "cobweb" | "powder_snow" => true,
         "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" | "lily_pad" | "wither_rose" | "sweet_berry_bush" | "campfire" | "soul_campfire" => true,
         _ => false,
     }
