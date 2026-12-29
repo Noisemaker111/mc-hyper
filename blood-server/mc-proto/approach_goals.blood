@@ -25,6 +25,22 @@ priv const CAT_RELAX: u8 = 44u8
 priv const BREATH_AIR: u8 = 45u8
 priv const FIND_WATER: u8 = 46u8
 priv const FOLLOW_BOAT: u8 = 47u8
+priv const PANDA_BREED: u8 = 48u8
+priv const PANDA_AVOID: u8 = 49u8
+priv const PANDA_LIE: u8 = 50u8
+priv const PANDA_SNEEZE: u8 = 51u8
+priv const BEE_HIVE: u8 = 52u8
+priv const BEE_FLOWER: u8 = 53u8
+priv const WITHER_IDLE: u8 = 54u8
+priv const BEG: u8 = 55u8
+priv const TRIDENT: u8 = 56u8
+priv const DROWNED_BEACH: u8 = 57u8
+priv const DROWNED_SWIM_UP: u8 = 58u8
+priv const CAST_SPELL: u8 = 59u8
+priv const WOLOLO: u8 = 60u8
+priv const BLINDNESS_SPELL: u8 = 61u8
+priv const TRADE_PLAYER: u8 = 62u8
+priv const LOOK_TRADER: u8 = 63u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -42,7 +58,7 @@ priv fn approach_goal(class: str) -> u8 {
         "SwellGoal" => SWELL,
         "Squid$$SquidRandomMovementGoal" => SQUID_SWIM,
         "Squid$$SquidFleeGoal" => SQUID_FLEE,
-        "MoveThroughVillageGoal" => MOVE_VILLAGE,
+        "MoveThroughVillageGoal" | "MoveBackToVillageGoal" => MOVE_VILLAGE,
         "LlamaFollowCaravanGoal" => CARAVAN,
         "OfferFlowerGoal" => OFFER_FLOWER,
         "LandOnOwnersShoulderGoal" => SHOULDER,
@@ -52,6 +68,22 @@ priv fn approach_goal(class: str) -> u8 {
         "BreathAirGoal" => BREATH_AIR,
         "TryFindWaterGoal" => FIND_WATER,
         "FollowBoatGoal" => FOLLOW_BOAT,
+        "Panda$$PandaBreedGoal" => PANDA_BREED,
+        "Panda$$PandaAvoidGoal" => PANDA_AVOID,
+        "Panda$$PandaLieOnBackGoal" => PANDA_LIE,
+        "Panda$$PandaSneezeGoal" => PANDA_SNEEZE,
+        "Bee$$BeeEnterHiveGoal" => BEE_HIVE,
+        "Bee$$BeeGoToKnownFlowerGoal" => BEE_FLOWER,
+        "WitherBoss$$WitherDoNothingGoal" => WITHER_IDLE,
+        "BegGoal" => BEG,
+        "Drowned$$DrownedTridentAttackGoal" => TRIDENT,
+        "Drowned$$DrownedGoToBeachGoal" => DROWNED_BEACH,
+        "Drowned$$DrownedSwimUpGoal" => DROWNED_SWIM_UP,
+        "Evoker$$EvokerCastingSpellGoal" | "SpellcasterIllager$$SpellcasterCastingSpellGoal" => CAST_SPELL,
+        "Evoker$$EvokerWololoSpellGoal" => WOLOLO,
+        "Illusioner$$IllusionerBlindnessSpellGoal" => BLINDNESS_SPELL,
+        "TradeWithPlayerGoal" => TRADE_PLAYER,
+        "LookAtTradingPlayerGoal" => LOOK_TRADER,
         _ => raider_goal(class),
     }
 }
@@ -206,6 +238,11 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         if tags.contains("leash") { return false }
         let mv = host.mobs.mobs.view_of()
         let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
+        if g.running {
+            let .Some(at) = sighted_again(slots, host, g.seen) else { return false }
+            let d2 = far_apart(me, [at.x, at.y, at.z])
+            return d2 <= 676.0
+        }
         let best: i32 = 0
         let best_d: f64 = 81.0
         for oi in 0u64..host.mobs.len() {
@@ -307,6 +344,93 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
             if oname != "boat" && oname != "chest_boat" { continue }
             if far_apart(me, [mv.x[oi], mv.y[oi], mv.z[oi]]) <= 25.0 && rider_id(slots, host, mv.id[oi]) != 0 {
                 g.seen = mv.id[oi]
+                return true
+            }
+        }
+        return false
+    }
+    if g.sort == PANDA_BREED {
+        if host.mobs.mobs.view_of().in_love[mi] == 0u16 { return false }
+        return false
+    }
+    if g.sort == PANDA_AVOID {
+        let gene = pd_str(mob_tags(host, mi), "MainGene")
+        if gene != "worried" { return false }
+        return false
+    }
+    if g.sort == PANDA_LIE {
+        let gene = pd_str(mob_tags(host, mi), "MainGene")
+        if gene != "lazy" || host.mobs.mobs.view_of().on_ground[mi] == 0u8 { return false }
+        return java_next_int(mut dice, 350) == 0
+    }
+    if g.sort == PANDA_SNEEZE {
+        if host.mobs.mobs.view_of().age[mi] >= 0 { return false }
+        let gene = pd_str(mob_tags(host, mi), "MainGene")
+        let odds: i32 = if gene == "weak" { 500 } else { 6000 }
+        return java_next_int(mut dice, odds) == 0
+    }
+    if g.sort == BEE_HIVE {
+        return mob_tags(host, mi).contains("hive_pos")
+    }
+    if g.sort == BEE_FLOWER {
+        return mob_tags(host, mi).contains("flower_pos")
+    }
+    if g.sort == WITHER_IDLE {
+        return (pd_int(mob_tags(host, mi), "Invul") ?? 0i64) > 0i64
+    }
+    if g.sort == BEG {
+        let me = brain_feet(host, mi)
+        for si in 0u64..slots.len() {
+            let .Some(s) = sighted_player(slots, si) else { continue }
+            if far_apart(me, [s.x, s.y, s.z]) > 64.0 { continue }
+            if lured_by(slots[si].conn, "bone") {
+                g.seen = s.id
+                if !g.running { g.left = 40 + java_next_int(mut dice, 40) }
+                return true
+            }
+        }
+        return false
+    }
+    if g.sort == TRIDENT {
+        let main = read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)
+        let off = read_slot(mob_gear_in(mob_tags(host, mi), 1u64), mut host.books)
+        let has_trident: bool = (!main.is_empty() && host.books.pack.item_name(main.item_id) == "minecraft:trident") || (!off.is_empty() && host.books.pack.item_name(off.item_id) == "minecraft:trident")
+        if !has_trident || m.target == 0 { return false }
+        return sighted_again(slots, host, m.target).is_some()
+    }
+    if g.sort == DROWNED_BEACH {
+        if m.target == 0 || host.day_time % 24000i64 < 12000i64 { return false }
+        return false
+    }
+    if g.sort == DROWNED_SWIM_UP {
+        let mv = host.mobs.mobs.view_of()
+        return host.day_time % 24000i64 >= 12000i64 && (mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8) && mv.y[mi] < 61.0
+    }
+    if g.sort == CAST_SPELL {
+        return (pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64) > 0i64
+    }
+    if g.sort == WOLOLO {
+        if m.target != 0 || !host.rules.is_on("mobGriefing") || (pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64) > 0i64 { return false }
+        let mv = host.mobs.mobs.view_of()
+        let me = [mv.x[mi], mv.y[mi], mv.z[mi]]
+        for oi in 0u64..host.mobs.len() {
+            if oi == mi || mv.alive[oi] != mc_tick.MOB_LIVING { continue }
+            if mc_tick.mob_kind_name(mv.kind[oi]) == "sheep" && (mv.coat[oi] & 15u8) == 11u8 && far_apart(me, [mv.x[oi], mv.y[oi], mv.z[oi]]) <= 256.0 {
+                g.seen = mv.id[oi]
+                return true
+            }
+        }
+        return false
+    }
+    if g.sort == BLINDNESS_SPELL {
+        if m.target == 0 || host.rules.difficulty <= DIFFICULTY_NORMAL || (pd_int(mob_tags(host, mi), "SpellTicks") ?? 0i64) > 0i64 { return false }
+        return sighted_again(slots, host, m.target).is_some()
+    }
+    if g.sort == TRADE_PLAYER || g.sort == LOOK_TRADER {
+        let eid: i32 = host.mobs.mobs.view_of().id[mi]
+        for si in 0u64..slots.len() {
+            if slots[si].active && slots[si].conn.open_container_kind == CONTAINER_MERCHANT && slots[si].conn.open_merchant_eid == eid {
+                g.seen = slots[si].conn.entity_id
                 return true
             }
         }
@@ -497,7 +621,14 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
     }
     if g.sort == CARAVAN {
         if sighted_again(slots, host, g.seen) is .Some(at) {
-            let _ = walk_to(mut host, mut m.walk, mi, [at.x, at.y, at.z], g.reach)
+            let me = brain_feet(host, mi)
+            let (dx, dz): (f64, f64) = (at.x - me[0], at.z - me[2])
+            let dist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+            if dist > 2.0 {
+                let to_x: f64 = me[0] + dx * (dist - 2.0) / dist
+                let to_z: f64 = me[2] + dz * (dist - 2.0) / dist
+                let _ = walk_to(mut host, mut m.walk, mi, [to_x, at.y, to_z], g.reach)
+            }
         }
         return
     }
@@ -519,7 +650,20 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         let _ = walk_to(mut host, mut m.walk, mi, to, 1.0)
         return
     }
-    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT { return }
+    if g.sort == BEG {
+        if sighted_again(slots, host, g.seen) is .Some(at) {
+            look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, m.max_pitch)
+        }
+        g.left -= 1
+        return
+    }
+    if g.sort == LOOK_TRADER {
+        if sighted_again(slots, host, g.seen) is .Some(at) {
+            look_at(mut m, at.x, at.y + at.eyes, at.z, 10.0f32, m.max_pitch)
+        }
+        return
+    }
+    if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER { return }
     if g.sort == CLIMB_SNOW { m.swim_jump = true; return }
     if g.sort == BUCK {
         if mob_roll(mut host, mi, 25) == 0 { m.bucking = g.seen }
