@@ -381,7 +381,16 @@ priv fn mob_click(mut slots: Vec<SessionSlot>, c: Click, mut host: WorldHost) ->
             if host.mobs.mobs.view_of().id[c.mi] != c.eid { return CLICK_PASS }
             if !click_weakened(host, c.eid) { return CLICK_CONSUME }
             take_one(mut slots, c, host)
-            set_mob_tag(mut host, c.mi, "ConversionTime", anvil.NbtTag.Int { v: mob_roll(mut host, c.mi, 2401) + 3600 })
+            let time = mob_roll(mut host, c.mi, 2401) + 3600
+            set_mob_tag(mut host, c.mi, "ConversionTime", .Int { v: time })
+            set_mob_tag(mut host, c.mi, "ConversionPlayer", .IntArray { items: uuid_ints(slots[c.si].conn.uuid.view_of()) })
+            for i in 0u64..host.mech.mob_effects.len() {
+                if host.mech.mob_effects[i].mob_id == c.eid && host.mech.mob_effects[i].e.id == EFFECT_WEAKNESS {
+                    let _ = try host.mech.mob_effects.remove(i)
+                    break
+                }
+            }
+            add_mob_effect(mut slots, mut host, c.mi, ActiveEffect { id: EFFECT_STRENGTH, ticks: time, amplifier: std.num.min(0, host.rules.difficulty.to_i32() - 1) })
             entity_said(mut slots, c, 16u8)
             CLICK_SUCCESS
         },

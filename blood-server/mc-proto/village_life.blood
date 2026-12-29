@@ -1,0 +1,190 @@
+/// A villager eats from its own eight slots. A meal can leave a surplus
+/// because the villager consumes whole items before digesting twelve points.
+namespace mc_proto
+
+/// @derived net/minecraft/world/entity/npc/Villager.FOOD_POINTS
+priv fn food_points(st: ItemStack) -> i32 {
+    match item_name_1211(st.item_id) {
+        "bread" => 4,
+        "potato" | "carrot" | "beetroot" => 1,
+        _ => 0,
+    }
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.canBreed
+pub fn villager_can_breed(v: VillagerTradeState, inventory: [ItemStack], age: i32, sleeping: bool) -> bool {
+    if sleeping || age != 0 { return false }
+    let food = v.food
+    for stack in inventory { if !stack.is_empty() { food += stack.count * food_points(stack) } }
+    food >= 12
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.eatAndDigestFood
+pub fn villager_digest(mut v: VillagerTradeState, mut inventory: Vec<ItemStack>) {
+    for i in 0u64..inventory.len() {
+        if v.food >= 12 { break }
+        let points = food_points(inventory[i])
+        if points == 0 { continue }
+        while inventory[i].count > 0 && v.food < 12 {
+            inventory[i].count -= 1
+            v.food += points
+        }
+        if inventory[i].count <= 0 { inventory[i] = ItemStack.empty() }
+    }
+    v.food -= 12
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.wantsToPickUp
+pub fn villager_wants(job: str, inventory: [ItemStack], item: ItemStack) -> bool {
+    let name = item_name_1211(item.item_id)
+    if item.is_empty() { return false }
+    if food_points(item) == 0 && !listed("wheat wheat_seeds beetroot_seeds torchflower_seeds pitcher_pod", name) &&
+        !(job == "farmer" && name == "bone_meal") { return false }
+    if inventory.len() < 8u64 { return true }
+    for st in inventory {
+        if st.is_empty() || st.item_id == item.item_id && st.data == item.data && st.count < st.limit() { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.increaseMerchantCareer
+pub fn villager_promote(mut v: VillagerTradeState, mut dice: JavaRandom) {
+    v.level += 1
+    add_offers(mut v, mut dice)
+}
+
+/// @derived net/minecraft/world/entity/monster/ZombieVillager.getConversionProgress
+priv fn cure_progress(mut host: WorldHost, mi: u64) -> i32 {
+    let dice = mob_dice(host, mi)
+    let time: i32 = 1
+    if next_float(mut dice) < 0.01f32 {
+        let at = brain_feet(host, mi)
+        let helped: i32 = 0
+        for dx in -4i32..4i32 {
+            for dy in -4i32..4i32 {
+                for dz in -4i32..4i32 {
+                    if helped >= 14 { break }
+                    let state = mob_block(host, (at[0].to_i32() + dx).to_f64(), (at[1].to_i32() + dy).to_f64(), (at[2].to_i32() + dz).to_f64())
+                    if is_block(state, "iron_bars") || short_name(state).ends_with("_bed") {
+                        helped += 1
+                        if next_float(mut dice) < 0.3f32 { time += 1 }
+                    }
+                }
+            }
+        }
+    }
+    keep_dice(mut host, mi, dice)
+    time
+}
+
+/// @derived net/minecraft/world/entity/monster/ZombieVillager.finishConversion
+priv fn cure_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let was = mob_tags(host, mi)
+    let left = (pd_int(was, "ConversionTime") ?? -1i64).to_i32()
+    if left < 0 { return }
+    let remaining = left - cure_progress(mut host, mi)
+    if remaining > 0 {
+        set_mob_tag(mut host, mi, "ConversionTime", .Int { v: remaining })
+        return
+    }
+    let zombie = see_mob(mut host, mi)
+    let at = feet_of(host, mi)
+    let .Some(ni) = turn_into(mut slots, mut host, mi, "villager", false) else { return }
+    let eid = host.mobs.mobs.view_of().id[ni]
+    let tags = mob_tags(host, ni)
+    for key in ["VillagerData", "Offers", "Xp", "Gossips"] {
+        if was.get_view(key) is .Some(value) { tags.set(key.clone(), value.to_owned()) }
+    }
+    let v = villager_from_tags(tags, mut host.books)
+    host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+    if was.get_view("ConversionPlayer") is .Some(.IntArray { items }) {
+        for si in 0u64..slots.len() {
+            if !slots[si].active || uuid_ints(slots[si].conn.uuid.view_of()).view_of() != items.view_of() { continue }
+            v.thinks(gossip_about(slots[si].conn.uuid.view_of()), "zombie_villager_cured")
+            did(mut slots[si].conn, Feat { trigger: "cured_zombie_villager", who: [("zombie", [zombie.clone()]), ("villager", [see_mob(mut host, ni)])] })
+            break
+        }
+    }
+    host.mech.villagers.insert(eid, move v)
+    add_mob_effect(mut slots, mut host, ni, ActiveEffect { id: 8, ticks: 200, amplifier: 0 })
+    if !tag_is_on(was, "Silent") { note_level_event(mut host, 1027, at, 0) }
+}
+
+/// @derived net/minecraft/world/entity/npc/Villager.setLastHurtByMob
+pub fn villager_hurt_by(mut host: WorldHost, mi: u64, by_eid: i32, about: [i32; 4], mut v: VillagerTradeState) {
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.hurt_by[mi] = by_eid
+    mv.hurt_at[mi] = mv.lived[mi]
+    v.thinks(about, "villager_hurt")
+}
+
+priv fn villager_ready(mut host: WorldHost, mi: u64) -> bool {
+    let mv = host.mobs.mobs.view_of()
+    if mv.kind[mi] != mc_tick.MOB_KIND_VILLAGER || mv.alive[mi] != mc_tick.MOB_LIVING || mv.age[mi] != 0 { return false }
+    let tags = mob_tags(host, mi)
+    let v = host.mech.villagers.get_cloned(mv.id[mi]) ?? villager_from_tags(tags, mut host.books)
+    let inventory = read_stacks(tags, "Inventory", mut host.books)
+    villager_can_breed(v, inventory.view_of(), mv.age[mi], tags.contains("SleepingX"))
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerMakeLove.isBreedingPossible
+priv fn village_partner(mut host: WorldHost, mi: u64, m: Mind) -> Option<u64> {
+    let mate = recall(m.brain, "breed_target").entity
+    let .Some(pi) = host.mobs.find_index_by_id(mate) else { return .None }
+    if pi == mi || !villager_ready(mut host, mi) || !villager_ready(mut host, pi) { return .None }
+    let .Some(s) = sighted_mob(host, pi) else { return .None }
+    if !aim_sees(host, mi, m.eyes, s) { return .None }
+    .Some(pi)
+}
+
+priv fn village_event(mut slots: Vec<SessionSlot>, host: WorldHost, mi: u64, event: u8) {
+    let packet = encode_entity_event(host.mobs.mobs.view_of().id[mi], event)
+    send_to_mob_watchers(mut slots, mi, S2C_ENTITY_EVENT, packet.view_of())
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/VillagerMakeLove.tryToGiveBirth
+priv fn village_birth(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, pi: u64, b: MobBrain) {
+    for parent in [mi, pi] {
+        let id = host.mobs.mobs.view_of().id[parent]
+        let tags = mob_tags(host, parent)
+        let v = host.mech.villagers.remove(id) ?? villager_from_tags(tags, mut host.books)
+        let inventory = read_stacks(tags, "Inventory", mut host.books)
+        villager_digest(mut v, mut inventory)
+        store_carried(mut host, parent, inventory.view_of())
+        host.mech.villagers.insert(id, move v)
+    }
+    host.entities_dirty = true
+    let at = brain_feet(host, mi)
+    for bed in home_points(host, feet_of(host, mi), 48).view_of() {
+        if b.known.contains("home") && brain_pos(b, "home") == bed { continue }
+        if !site_has_space(host, mi, "home", bed) || !reaches_site(mut host, mi, bed, 1) { continue }
+        let .Some(ci) = breed_offspring(mut host, mi, pi) else { return }
+        set_rider_at(mut host, ci, (at[0], at[1], at[2]))
+        make_young(mut host, ci)
+        let mv = host.mobs.mobs.view_of_mut()
+        mv.age[mi] = 6000
+        mv.age[pi] = 6000
+        mv.age[ci] = -24000
+        mv.yaw[ci] = 0.0f32
+        let child = mv.id[ci]
+        let home = brain_of("villager")
+        remember_place(mut host, ci, mut home, "home", bed.x, bed.y, bed.z)
+        if host.mob_spawns_heard { host.born_mobs.push((child, 0)) }
+        village_event(mut slots, host, ci, 12u8)
+        return
+    }
+    for parent in [mi, pi] { village_event(mut slots, host, parent, 13u8) }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/BehaviorUtils.lockGazeAndWalkToEachOther
+priv fn court_villager(mut host: WorldHost, mi: u64, pi: u64, mut b: MobBrain) {
+    let mv = host.mobs.mobs.view_of()
+    let mate = Recollection { entity: mv.id[pi] }
+    b.known.insert("look_target", mate)
+    remember_walk(mut b, mate, 0.5, 2)
+    if pi < host.mech.minds.len() && host.mech.minds[pi].id == mv.id[pi] {
+        let me = Recollection { entity: mv.id[mi] }
+        host.mech.minds[pi].brain.known.insert("look_target", me)
+        remember_walk(mut host.mech.minds[pi].brain, me, 0.5, 2)
+    }
+}

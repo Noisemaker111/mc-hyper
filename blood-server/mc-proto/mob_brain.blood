@@ -39,7 +39,13 @@ pub struct MobBrain {
     nodes: Vec<Behavior> = []
     known: Map<str, Recollection> = Map.new()
     now: i64 = 0i64
+    sensed: i64 = -20i64
     ran: bool = false
+    deliver: bool = false
+    pair_event: u8 = 0u8
+    bed_change: i32 = 0
+    gift: Option<[f64; 3]> = .None
+    profession_changed: bool = false
 }
 
 priv fn brain_of(kind: str) -> MobBrain {
@@ -60,6 +66,7 @@ priv fn read_behavior(mut brain: MobBrain, plan: [str], start: u64, activity: st
         low: row_number(p[3]).to_i64().to_i32(), high: row_number(p[4]).to_i64().to_i32(),
         needs: p[5].split(","), args: p[6].split(","),
     }
+    if node.action == "GiveGiftToHero" { node.delay = 600 }
     brain.nodes.push(move node)
     let next = start + 1u64
     for _ in 0u64..row_number(p[0]).to_i64().to_u64() {
@@ -130,9 +137,15 @@ pub fn brain_remember_entity(mut host: WorldHost, mi: u64, key: str, eid: i32) {
 }
 
 pub fn brain_remember_pos(mut host: WorldHost, mi: u64, key: str, x: i32, y: i32, z: i32) {
-    if !host.mech.minds[mi].brain.registered.contains(key) { return }
+    let b = std.mem.replace(mut host.mech.minds[mi].brain, MobBrain {})
+    remember_place(mut host, mi, mut b, key, x, y, z)
+    host.mech.minds[mi].brain = b
+}
+
+priv fn remember_place(mut host: WorldHost, mi: u64, mut b: MobBrain, key: str, x: i32, y: i32, z: i32) {
+    if !b.registered.contains(key) { return }
     let at: [f64; 3] = [x.to_f64() + 0.5, y.to_f64() + (if key == "look_target" { 0.5 } else { 0.0 }), z.to_f64() + 0.5]
-    host.mech.minds[mi].brain.known.insert(key.clone(), Recollection { at })
+    b.known.insert(key.clone(), Recollection { at })
     if !saved_memory(key) { return }
     let pos = anvil.NbtTag.IntArray { items: [x, y, z] }
     if key == "breeze_jump_target" {
@@ -161,6 +174,9 @@ priv fn meets_contract(b: MobBrain, needs: [str]) -> bool {
 
 priv fn tracked(slots: [SessionSlot], host: WorldHost, what: Recollection, eyes: bool) -> Option<[f64; 3]> {
     if what.entity == 0 { return .Some(what.at) }
+    for d in host.drops.items.view_of() {
+        if d.entity_id == what.entity && d.count > 0 && d.dimension == DIM_OVERWORLD { return .Some([d.x, d.y, d.z]) }
+    }
     let .Some(s) = sighted_again(slots, host, what.entity) else { return .None }
     .Some([s.x, s.y + (if eyes { s.eyes } else { 0.0 }), s.z])
 }
@@ -177,6 +193,10 @@ priv fn recall(b: MobBrain, key: str) -> Recollection {
 
 priv fn behavior_built(action: str) -> bool {
     match action {
+        "AcquirePoi" | "YieldJobSite" | "PoiCompetitorScan" | "GiveGiftToHero" | "SleepInBed" | "LocateHidingPlace" | "VillagerPanicTrigger" | "WakeUp" | "ReactToBell" | "SetRaidStatus" | "ResetRaidStatus" | "RingBell" | "SetHiddenState" | "VillagerCalmDown" |
+        "GoToPotentialJobSite" | "ResetProfession" | "AssignProfessionFromJobSite" | "LookAndFollowTradingPlayerSink" | "ShowTradesToPlayer" |
+        "CopyMemoryWithExpiry" | "MeleeAttack" | "StopBeingAngryIfTargetDead" | "StartCelebratingIfTargetDead" |
+        "GoToWantedItem" | "StayCloseToTarget" | "GoAndGiveItemsToTarget" | "StartAdmiringItemIfSeen" | "StopAdmiringIfItemTooFarAway" | "StopAdmiringIfTiredOfTryingToReachItem" |
         "CountDownCooldownTicks" | "LookAtTargetSink" | "MoveToTargetSink" | "Swim" | "DoNothing" | "AnimalMakeLove" | "AnimalPanic" | "FollowTemptation" |
         "RunOne" | "GateBehavior" | "SetEntityLookTargetSometimes" | "SetEntityLookTarget" | "SetLookAndInteract" | "InteractWith" |
         "StartAttacking" | "StopAttackingIfTargetInvalid" | "SetWalkTargetFromAttackTargetIfTargetOutOfReach" | "SetWalkTargetAwayFrom" |
@@ -228,6 +248,16 @@ priv fn nearby(slots: [SessionSlot], host: WorldHost, mi: u64, filter: str, limi
 
 priv fn sense_brain(slots: [SessionSlot], host: WorldHost, mi: u64, mut m: Mind) {
     let mv = host.mobs.mobs.view_of()
+    if m.brain.registered.contains("mobs") {
+        let near = nearby(slots, host, mi, "", 256.0, false)
+        if near != 0 { m.brain.known.insert("mobs", Recollection { entity: near }) }
+        else { let _ = m.brain.known.remove("mobs") }
+    }
+    if m.brain.registered.contains("nearest_visible_player") {
+        let id = nearby(slots, host, mi, "player", 256.0, false)
+        if id != 0 { m.brain.known.insert("nearest_visible_player", Recollection { entity: id }) }
+        else { let _ = m.brain.known.remove("nearest_visible_player") }
+    }
     if m.brain.registered.contains("visible_mobs") {
         m.brain.known.insert("visible_mobs", Recollection { entity: nearby(slots, host, mi, "", 256.0, false) })
     }
@@ -288,7 +318,10 @@ priv fn watch_nearby(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut b: 
     }
     let target = Recollection { entity: id }
     b.known.insert("look_target", target)
-    if interact || n.action == "InteractWith" { b.known.insert("interaction_target", target) }
+    if interact || n.action == "InteractWith" {
+        let memory = if n.needs.contains("=breed_target") { "breed_target" } else { "interaction_target" }
+        b.known.insert(memory, target)
+    }
     if n.action == "InteractWith" { remember_walk(mut b, target, behavior_arg(n, 2u64), behavior_arg(n, 3u64).to_i64().to_i32()) }
     true
 }
@@ -305,6 +338,100 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
     let kind = m.brain.kind.clone()
     match n.action {
         "SetEntityLookTarget" | "SetEntityLookTargetSometimes" | "SetLookAndInteract" | "InteractWith" => return watch_nearby(slots, mut host, mi, mut m.brain, mut n),
+        "AcquirePoi" => return acquire_site(mut host, mi, mut m.brain, mut n),
+        "YieldJobSite" | "PoiCompetitorScan" => return share_work(mut host, mi, mut m.brain, n),
+        "LocateHidingPlace" => locate_shelter(mut host, mi, mut m.brain, behavior_arg(n,0u64).to_i32(), behavior_arg(n,1u64).to_i32(), behavior_arg(n,2u64)),
+        "WakeUp" | "ReactToBell" | "SetRaidStatus" | "ResetRaidStatus" | "RingBell" | "SetHiddenState" | "VillagerCalmDown" =>
+            return village_alarm(mut host, mi, mut m.brain, mut n),
+        "ResetProfession" | "AssignProfessionFromJobSite" => {
+            if !village_job(mut host, mi, mut m.brain, n.action) { return false }
+            m.brain.profession_changed = true
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/CopyMemoryWithExpiry.create
+        "CopyMemoryWithExpiry" => {
+            let key = required_value(n)
+            if key == "nearest_visible_nemesis" && !young { return false }
+            let input = recall(m.brain, key)
+            if key == "nearest_visible_zombified" {
+                let .Some(to) = tracked(slots, host, input, false) else { return false }
+                if far_apart(from,to) >= 36.0 { return false }
+            }
+            if key == "nearest_visible_baby_hoglin" && !young { return false }
+            let dest = for need in n.needs.view_of() { if need.starts_with("-") { break need[1u64..need.len()].clone() } } else { return false }
+            let low = behavior_arg(n,0u64).to_i32()
+            let high = behavior_arg(n,1u64).to_i32()
+            input.until = m.brain.now + (low + java_next_int(mut host.dice, high-low+1)).to_i64()
+            m.brain.known.insert(move dest, input)
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/MeleeAttack.create
+        "MeleeAttack" => {
+            let who = recall(m.brain, "attack_target")
+            let .Some(t) = sighted_again(slots, host, who.entity) else { return false }
+            if !reaches_body(host, mi, t) || !aim_sees(host, mi, m.eyes, t) { return false }
+            if kind == "piglin" && is_crossbow(read_slot(mob_gear_in(mob_tags(host, mi), 0u64), mut host.books)) { return false }
+            m.brain.known.insert("look_target", who)
+            m.strike = who.entity
+            remember_number(mut host, mi, mut m.brain, "attack_cooling_down", 1i64, behavior_arg(n,0u64).to_i64())
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/StopBeingAngryIfTargetDead.create
+        "StopBeingAngryIfTargetDead" => {
+            let target = recall(m.brain, "angry_at").entity
+            if host.mobs.find_index_by_id(target) is .Some(ti) && host.mobs.mobs.view_of().alive[ti] != mc_tick.MOB_LIVING {
+                forget(mut host, mi, mut m.brain, "angry_at")
+            }
+            if host.rules.is_on("forgiveDeadPlayers") {
+                for slot in slots { if slot.conn.entity_id == target && slot.conn.is_dead { forget(mut host, mi, mut m.brain, "angry_at") } }
+            }
+        },
+        // @derived net/minecraft/world/entity/ai/behavior/StartCelebratingIfTargetDead.create
+        "StartCelebratingIfTargetDead" => {
+            let target = recall(m.brain, "attack_target").entity
+            let .Some(ti) = host.mobs.find_index_by_id(target) else { return false }
+            if host.mobs.mobs.view_of().alive[ti] == mc_tick.MOB_LIVING { return false }
+            m.brain.known.insert("celebrate_location", Recollection { at: brain_feet(host, ti), until: m.brain.now + behavior_arg(n,0u64).to_i64() })
+            forget(mut host, mi, mut m.brain, "attack_target")
+            forget(mut host, mi, mut m.brain, "angry_at")
+            m.target = 0
+        },
+        "GoToWantedItem" => {
+            let item = recall(m.brain, "nearest_visible_wanted_item")
+            let .Some(here) = tracked(slots, host, item, false) else { return false }
+            item.at = here
+            let range = behavior_arg(n, 0u64)
+            if m.brain.known.contains("item_pickup_cooldown_ticks") || far_apart(from, item.at) >= range * range { return false }
+            if kind == "allay" && delivery_target(slots, host, mi, m.brain) is .Some(to) && far_apart(to.at,item.at) > 1024.0 { return false }
+            m.brain.known.insert("look_target", item)
+            remember_walk(mut m.brain, item, behavior_arg(n, 1u64), 0)
+        },
+        "StayCloseToTarget" => {
+            let .Some(to) = delivery_target(slots, host, mi, m.brain) else { return false }
+            let range = behavior_arg(n, 0u64)
+            if far_apart(from, to.at) < range * range { return false }
+            m.brain.known.insert("look_target", to)
+            remember_walk(mut m.brain, to, behavior_arg(n, 1u64), behavior_arg(n, 2u64).to_i32())
+        },
+        "StartAdmiringItemIfSeen" => {
+            remember_number(mut host, mi, mut m.brain, "admiring_item", 1i64, behavior_arg(n, 0u64).to_i64())
+        },
+        "StopAdmiringIfItemTooFarAway" | "StopAdmiringIfTiredOfTryingToReachItem" => {
+            if !mob_gear_in(mob_tags(host, mi), 1u64).is_empty() { return false }
+            if n.action == "StopAdmiringIfItemTooFarAway" {
+                let limit = behavior_arg(n, 0u64)
+                if m.brain.known.contains("nearest_visible_wanted_item") &&
+                    tracked(slots, host, recall(m.brain, "nearest_visible_wanted_item"), false) is .Some(here) && far_apart(from, here) < limit * limit { return false }
+                forget(mut host, mi, mut m.brain, "admiring_item")
+            } else {
+                let count = recall(m.brain, "time_trying_to_reach_admire_item").value
+                if count > behavior_arg(n, 0u64).to_i64() {
+                    forget(mut host, mi, mut m.brain, "admiring_item")
+                    forget(mut host, mi, mut m.brain, "time_trying_to_reach_admire_item")
+                    remember_number(mut host, mi, mut m.brain, "disable_walk_to_admire_item", 1i64, behavior_arg(n, 1u64).to_i64())
+                } else {
+                    let next = if m.brain.known.contains("time_trying_to_reach_admire_item") { count + 1i64 } else { 0i64 }
+                    remember_number(mut host, mi, mut m.brain, "time_trying_to_reach_admire_item", next, 0i64)
+                }
+            }
+        },
         "UpdateActivityFromSchedule" => follow_schedule(mut host, mi, mut m.brain),
         "SetWalkTargetFromBlockMemory" => {
             let target = recall(m.brain, required_value(n))
@@ -314,17 +441,17 @@ priv fn trigger_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut
         "ValidateNearbyPoi" => {
             let key = required_value(n)
             let pos = recall(m.brain, key).at
-            if far_apart(from, pos) < 256.0 {
-                let state = mob_block(host, pos[0], pos[1], pos[2])
-                let name = mc_world.state_name(state)
-                let valid = match key {
-                    "home" => name.ends_with("_bed") && shape_prop(state, "part") == "head",
-                    "meeting_point" => name == "minecraft:bell",
-                    "potential_job_site" => job_of_block(name) != 0,
-                    _ => host.mech.villagers.get_view(m.id) is .Some(v) && v.job != 0 && job_of_block(name) == v.job,
-                }
-                if !valid { forget(mut host, mi, mut m.brain, key) }
+            if bed_distance(host, mi, brain_pos(m.brain, key)) >= 256.0 { return false }
+            let state = mob_block(host, pos[0], pos[1], pos[2])
+            let name = mc_world.state_name(state)
+            let valid = match key {
+                "home" => raid_home_block(state) && (shape_prop(state, "occupied") != "true" || mob_tags(host, mi).contains("SleepingX")),
+                "meeting_point" => name == "minecraft:bell",
+                "potential_job_site" => job_of_block(name) != 0,
+                _ => host.mech.villagers.get_view(m.id) is .Some(v) && v.job != 0 && job_of_block(name) == v.job,
             }
+            if !valid && key == "job_site" { release_work(mut host, mi, mut m.brain) }
+            else if !valid { forget(mut host, mi, mut m.brain, key) }
         },
         "StartAttacking" => {
             if m.brain.known.contains("breed_target") || m.brain.known.contains("pacified") || young && (kind == "piglin" || kind == "hoglin") { return false }
@@ -458,6 +585,38 @@ priv fn brain_swims(host: WorldHost, mi: u64) -> bool {
 
 priv fn start_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
     match n.action {
+        "VillagerMakeLove" => {
+            let .Some(pi) = village_partner(mut host, mi, m) else { return false }
+            court_villager(mut host, mi, pi, mut m.brain)
+            m.brain.pair_event = 18u8
+            let dice = mob_dice(host, mi)
+            n.delay = 275 + java_next_int(mut dice, 50)
+            keep_dice(mut host, mi, dice)
+        },
+        "SleepInBed" => {
+            if !can_sleep_at_home(host, mi, m.brain) || n.until >= m.brain.now { return false }
+            m.brain.bed_change = 1
+        },
+        "GiveGiftToHero" => {
+            let .Some(hero) = visible_hero(slots, m.brain) else { return false }
+            if n.delay > 0 { n.delay -= 1; return false }
+            m.brain.known.insert("interaction_target", Recollection { entity: hero.id })
+            m.brain.known.insert("look_target", Recollection { entity: hero.id })
+        },
+        "VillagerPanicTrigger" => { let _ = village_alarm(mut host, mi, mut m.brain, mut n) },
+        "LookAndFollowTradingPlayerSink" => if trade_partner(slots, host, mi) == 0 { return false },
+        "ShowTradesToPlayer" => {
+            if !showing_trades(slots, host, mi, m.brain) { return false }
+            n.delay = 40
+        },
+        "GoToPotentialJobSite" => {
+            if !m.brain.active.contains("idle") && !m.brain.active.contains("work") && !m.brain.active.contains("play") { return false }
+        },
+        "GoAndGiveItemsToTarget" => {
+            if m.brain.known.contains("item_pickup_cooldown_ticks") || read_stacks(mob_tags(host, mi), "Inventory", mut host.books).is_empty() { return false }
+            let .Some(to) = delivery_target(slots, host, mi, m.brain) else { return false }
+            remember_walk(mut m.brain, to, 2.25, 3)
+        },
         "Swim" => if !brain_swims(host, mi) { return false },
         "AnimalMakeLove" => {
             if host.mobs.mobs.view_of().in_love[mi] == 0u16 { return false }
@@ -514,8 +673,66 @@ priv fn try_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: 
 }
 
 priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) -> bool {
-    if m.brain.now > n.until && n.action != "FollowTemptation" && n.action != "CountDownCooldownTicks" { return false }
+    if m.brain.now > n.until && n.action != "SleepInBed" && n.action != "FollowTemptation" && n.action != "CountDownCooldownTicks" { return false }
     match n.action {
+        "VillagerMakeLove" => {
+            if n.delay < 0 { return false }
+            let .Some(pi) = village_partner(mut host, mi, m) else { return false }
+            if far_apart(brain_feet(host, mi), brain_feet(host, pi)) <= 5.0 {
+                court_villager(mut host, mi, pi, mut m.brain)
+                if n.delay == 0 { m.due = host.mobs.mobs.view_of().id[pi] }
+                else {
+                    let dice = mob_dice(host, mi)
+                    if java_next_int(mut dice, 35) == 0 { m.brain.pair_event = 12u8 }
+                    keep_dice(mut host, mi, dice)
+                }
+            }
+            n.delay -= 1
+        },
+        "SleepInBed" => {
+            if m.brain.bed_change > 0 { return true }
+            let pos = brain_pos(m.brain, "home")
+            return m.brain.known.contains("home") && m.brain.active.contains("rest") && brain_feet(host, mi)[1] > pos.y.to_f64() + 0.4 && bed_distance(host, mi, pos) < 1.14 * 1.14
+        },
+        "GiveGiftToHero" => {
+            let .Some(hero) = visible_hero(slots, m.brain) else { return false }
+            if n.delay < 0 { return false }
+            let target = Recollection { entity: hero.id }
+            m.brain.known.insert("look_target", target)
+            if far_squared(feet_of(host,mi), falling_place(hero.x, hero.y, hero.z)) >= 25i64 {
+                remember_walk(mut m.brain, target, 0.5, 5)
+            } else if m.brain.now - (n.until - n.low.to_i64()) > 20i64 {
+                m.brain.gift = .Some([hero.x, hero.y, hero.z])
+                n.delay = -1
+            }
+        },
+        "VillagerPanicTrigger" => return villager_threat(m.brain),
+        "GoToPotentialJobSite" => {
+            if !m.brain.known.contains("potential_job_site") { return false }
+            let target = recall(m.brain, "potential_job_site")
+            m.brain.known.insert("look_target", target)
+            remember_walk(mut m.brain, target, 0.5, 1)
+        },
+        "LookAndFollowTradingPlayerSink" => {
+            let partner = trade_partner(slots, host, mi)
+            if partner == 0 { return false }
+            let target = Recollection { entity: partner }
+            remember_walk(mut m.brain, target, 0.5, 2)
+            m.brain.known.insert("look_target", target)
+        },
+        "ShowTradesToPlayer" => {
+            if n.delay <= 0 || !showing_trades(slots, host, mi, m.brain) { return false }
+            n.delay -= 1
+            let target = recall(m.brain, "interaction_target")
+            m.brain.known.insert("look_target", target)
+        },
+        "GoAndGiveItemsToTarget" => {
+            if m.brain.known.contains("item_pickup_cooldown_ticks") || read_stacks(mob_tags(host, mi), "Inventory", mut host.books).is_empty() { return false }
+            let .Some(to) = delivery_target(slots, host, mi, m.brain) else { return false }
+            m.brain.known.insert("look_target", to)
+            remember_walk(mut m.brain, to, 2.25, 3)
+            m.brain.deliver = true
+        },
         "CountDownCooldownTicks" => {
             let count = recall(m.brain, n.args[0]).value
             if count <= 0i64 { return false }
@@ -578,8 +795,18 @@ priv fn tick_timed(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
     true
 }
 
-priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, n: Behavior) {
+priv fn end_behavior(mut host: WorldHost, mi: u64, mut m: Mind, mut n: Behavior) {
     match n.action {
+        "SleepInBed" => {
+            m.brain.bed_change = -1
+            n.until = m.brain.now + 40i64
+        },
+        "GiveGiftToHero" => {
+            n.delay = 600 + java_next_int(mut host.dice, 6001)
+            for key in ["interaction_target", "walk_target", "look_target"] { forget(mut host, mi, mut m.brain, key) }
+        },
+        "VillagerMakeLove" => forget(mut host, mi, mut m.brain, "breed_target"),
+        "GoToPotentialJobSite" => forget(mut host, mi, mut m.brain, "potential_job_site"),
         "CountDownCooldownTicks" => forget(mut host, mi, mut m.brain, n.args[0]),
         "LookAtTargetSink" => forget(mut host, mi, mut m.brain, "look_target"),
         "MoveToTargetSink" => {
@@ -610,21 +837,26 @@ priv fn tick_behavior(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
     if !n.children.is_empty() {
         for child in n.children.view_of() { if tick_behavior(slots, mut host, mi, mut m, child) { runs = true } }
     } else if n.high > 0 { runs = tick_timed(slots, mut host, mi, mut m, mut n) }
-    if !runs { end_behavior(mut host, mi, mut m, n) }
+    if !runs { end_behavior(mut host, mi, mut m, mut n) }
     n.running = runs
     m.brain.nodes[at] = n
     runs
 }
 
-/// Try all the eligible starts before ticking any running behavior. A one-shot can therefore
-/// supply a memory to a later behavior in this same tick.
-/// @derived net/minecraft/world/entity/ai/Brain.tick
-pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
-    if mi >= host.mobs.len() { return }
+/// Run perception before behaviors. A caller may inspect the memories between
+/// phases. A second call in the same tick keeps the first sample.
+/// @derived net/minecraft/world/entity/ai/Brain.tickSensors
+pub fn step_brain_sensors(slots: [SessionSlot], mut host: WorldHost, mi: u64) {
+    let .Some(m) = prepare_brain(slots, mut host, mi) else { return }
+    host.mech.minds[mi] = m
+}
+
+priv fn prepare_brain(slots: [SessionSlot], mut host: WorldHost, mi: u64) -> Option<Mind> {
+    if mi >= host.mobs.len() { return .None }
     let mv = host.mobs.mobs.view_of()
-    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return }
+    if mv.alive[mi] != mc_tick.MOB_LIVING || mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED | mc_tick.STILL_LIFELESS) != 0u8 { return .None }
     let kind = mc_tick.mob_kind_name(mv.kind[mi])
-    if !BRAIN_KINDS.starts_with("${kind}|") && !BRAIN_KINDS.contains(";${kind}|") { return }
+    if !BRAIN_KINDS.starts_with("${kind}|") && !BRAIN_KINDS.contains(";${kind}|") { return .None }
     while host.mech.minds.len() < host.mobs.len() { host.mech.minds.push(Mind {}) }
     let m = std.mem.replace(mut host.mech.minds[mi], Mind {})
     if m.id != mv.id[mi] { m = new_mind(mv.id[mi], mv.kind[mi], mv.yaw[mi], mv.x[mi], mv.z[mi]) }
@@ -632,10 +864,30 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         m.brain = brain_of(kind)
         install_behaviors(mut m.brain, "")
     }
+    if m.brain.now - m.brain.sensed >= 20i64 {
+        // Sensors and the behaviors they feed share the incoming tick's clock.
+        m.brain.sensed = m.brain.now
+        m.brain.now += 1i64
+        if m.brain.now == 1i64 {
+            restore_memories(host, mi, mut m.brain)
+            if kind == "villager" { follow_schedule(mut host, mi, mut m.brain) }
+        }
+        sense_brain(slots, host, mi, mut m)
+        if kind == "villager" { sense_village(mut host, mi, mut m.brain) }
+        sense_loot(mut host, mi, mut m.brain)
+        m.brain.now -= 1i64
+    }
+    .Some(m)
+}
+
+/// Try all the eligible starts before ticking any running behavior. A one-shot can therefore
+/// supply a memory to a later behavior in this same tick.
+/// @derived net/minecraft/world/entity/ai/Brain.tick
+pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
+    let .Some(m) = prepare_brain(slots.view_of(), mut host, mi) else { return }
+    let kind = m.brain.kind.clone()
     m.brain.ran = false
     m.brain.now += 1i64
-    if m.brain.now == 1i64 { restore_memories(host, mi, mut m.brain) }
-    if m.brain.now % 20i64 == 1i64 { sense_brain(slots.view_of(), host, mi, mut m) }
     for i in 0u64..m.brain.roots.len() {
         let at = m.brain.roots[i]
         if !m.alone && !m.brain.active.contains(m.brain.nodes[at].activity) { continue }
@@ -657,7 +909,31 @@ pub fn step_brain(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) {
         }
         keep_dice(mut host, mi, dice)
     }
+    if kind == "villager" && (m.brain.pair_event != 0u8 || m.due != 0) {
+        if host.mobs.find_index_by_id(recall(m.brain, "breed_target").entity) is .Some(pi) {
+            if m.brain.pair_event != 0u8 {
+                for parent in [mi, pi] { village_event(mut slots, host, parent, m.brain.pair_event) }
+            }
+            if m.due != 0 { village_birth(mut slots, mut host, mi, pi, m.brain) }
+        }
+        m.brain.pair_event = 0u8
+        m.due = 0
+    }
+    if m.brain.bed_change != 0 { village_sleep(mut slots, mut host, mi, mut m.brain) }
+    if m.brain.gift is .Some(to) {
+        m.brain.gift = .None
+        give_gift(mut slots, mut host, mi, to)
+    }
+    if m.brain.profession_changed {
+        m.brain.profession_changed = false
+        show_villager(mut slots, host, mi)
+    }
+    if m.brain.deliver {
+        m.brain.deliver = false
+        deliver_item(mut slots, mut host, mi, mut m.brain)
+    }
     choose_activity(mut host, mi, mut m.brain)
     expire_memories(mut host, mi, mut m.brain)
     host.mech.minds[mi] = m
+    if kind == "piglin" || kind == "villager" || kind == "allay" { gather_items(mut slots, mut host, mi, kind) }
 }

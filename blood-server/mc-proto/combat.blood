@@ -458,8 +458,18 @@ pub fn strike_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, hit
         did(mut slots[who].conn, Feat { trigger: "player_hurt_entity", who: [("entity", [move victim])], blow: blow.clone() })
     }
     if mob_kind == mc_tick.MOB_KIND_VILLAGER && killer is .Some(who) { villager_wronged(mut slots, mut host, mi, who, killed) }
+    if mob_kind == mc_tick.MOB_KIND_VILLAGER && killer.is_none() && host.mobs.find_index_by_id(hit.cause_eid).is_some() {
+        let words = mob_uuid_words(host, hit.cause_eid)
+        let v = host.mech.villagers.remove(target_eid) ?? VillagerTradeState.new()
+        villager_hurt_by(mut host, mi, hit.cause_eid, [words[0], words[1], words[2], words[3]], mut v)
+        host.mech.villagers.insert(target_eid, move v)
+    }
     if killed {
         let by_player: bool = (host.mech.struck.remove(target_eid) ?? 0i64) > host.world_age
+        if raid_of(host, mi) is .Some(ri) {
+            if killer is .Some(who) { raid_hero(mut host.mech.raids[ri], uuid_ints(slots[who].conn.uuid.view_of()).view_of()) }
+            raid_remove(mut host, ri, mi, false)
+        }
         let _ = host.mech.villagers.remove(target_eid)
         mob_falls(mut slots, mi, target_eid)
         if killer is .Some(who) {

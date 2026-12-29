@@ -1,0 +1,230 @@
+namespace mc_proto
+
+priv fn progress_player(id: i32) -> SessionSlot {
+    let slot = empty_session_slot()
+    slot.active = true
+    slot.conn.phase = ConnPhase.Play
+    slot.conn.entity_id = id
+    slot.conn.uuid[0] = id.to_u8()
+    slot.conn.game_mode = 0
+    slot.conn.x = 3.5
+    slot.conn.y = 150.0
+    slot.conn.z = 3.5
+    slot.conn.yaw = 0.0f32
+    slot.conn.pitch = 0.0f32
+    for i in 0u64..slot.conn.hotbar.len() { slot.conn.hotbar[i] = ItemStack.empty() }
+    slot
+}
+
+priv fn reported(conn: ConnState, trigger: str) -> bool {
+    for f in conn.feats.view_of() { if f.trigger == trigger { return true } }
+    false
+}
+
+test "player progress sees an unobstructed target and the passengers of a boat" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let p = progress_player(71)
+        let _ = host.put_mob(mc_tick.MOB_KIND_SKELETON, 3.5, 150.0, 8.5, 0)
+        let gaze = see_player(p.conn, mut host).looks_at
+        assert gaze.len() == 1u64 && gaze[0].kind == "minecraft:skeleton"
+        let _ = try host.set_block(mc_world.BlockPos { x: 3, y: 151, z: 5 }, block_named("stone"))
+        assert see_player(p.conn, mut host).looks_at.is_empty()
+        let boat = host.put_mob(mc_tick.parse_mob_kind("boat") ?? 0u8, 4.5, 150.0, 3.5, 0)
+        let goat = host.put_mob(mc_tick.parse_mob_kind("goat") ?? 0u8, 4.5, 150.0, 3.5, 0)
+        host.mech.riders.push((goat, boat))
+        let mi = host.mobs.find_index_by_id(boat) ?? 999u64
+        let passengers = see_mob(mut host, mi).riders
+        assert passengers.len() == 1u64 && passengers[0].kind == "minecraft:goat"
+        count_ridden(mut p.conn, "boat", 0.3, 0.4, 0.0)
+        assert p.conn.tallies.counts.lookup("minecraft:custom minecraft:boat_one_cm") == .Some(50)
+        host.release()
+    }
+}
+
+test "player progress credits the thrower and recipient only after pickup delay" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = [progress_player(71), progress_player(72)]
+        let drop = DroppedItem { thrower: gossip_about(slots[0].conn.uuid.view_of()), entity_id: 90,
+            item_id: ITEM_STONE, count: 3, x: 3.5, y: 150.0, z: 3.5, vy: 0.0, age_ticks: 1, pickup_delay: 1u16 }
+        assert pick_up_stack(mut slots, mut host, 1u64, drop) == 0
+        assert slots[0].conn.feats.is_empty() && slots[1].conn.feats.is_empty()
+        drop.pickup_delay = 0u16
+        assert pick_up_stack(mut slots, mut host, 1u64, drop) == 3
+        assert reported(slots[0].conn, "thrown_item_picked_up_by_entity")
+        assert reported(slots[1].conn, "thrown_item_picked_up_by_player")
+        name_items(mut slots[1].conn, host.books)
+        assert slots[1].conn.tallies.counts.lookup("minecraft:picked_up minecraft:stone") == .Some(3)
+        host.release()
+    }
+}
+
+test "player progress villagers digest whole items and keep the excess" {
+    let v = VillagerTradeState.new()
+    let food: Vec<ItemStack> = [stack_named("carrot", 2), stack_named("bread", 4)]
+    assert !villager_can_breed(v, food.view_of(), -1, false)
+    assert !villager_can_breed(v, food.view_of(), 0, true)
+    assert villager_can_breed(v, food.view_of(), 0, false)
+    villager_digest(mut v, mut food)
+    assert v.food == 2 && food[0].is_empty() && food[1].count == 1
+    assert !villager_can_breed(v, food.view_of(), 0, false)
+}
+
+test "player progress victory credits a saved hero once then retires the raid" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = [progress_player(71)]
+        host.rules.difficulty = 2u8
+        let pos = mc_world.BlockPos { x: 4, y: 150, z: 3 }
+        let _ = try host.set_block(pos, shape_with(block_named("red_bed"), "part", "head"))
+        let ri = start_raid(mut slots, mut host, 0u64, pos, 1) ?? 999u64
+        assert ri == 0u64 && reported(slots[0].conn, "voluntary_exile")
+        raid_hero(mut host.mech.raids[ri], uuid_ints(slots[0].conn.uuid.view_of()).view_of())
+        host.mech.raids[ri].groups = host.mech.raids[ri].waves + 1
+        host.mech.raids[ri].started = true
+        let loaded = raid_load(raid_save(host.mech.raids[ri]))
+        host.mech.raids = [move loaded]
+        for _ in 0..40 { raid_tick(mut slots, mut host, ri) }
+        assert !reported(slots[0].conn, "hero_of_the_village")
+        raid_tick(mut slots, mut host, ri)
+        assert reported(slots[0].conn, "hero_of_the_village")
+        assert effect_level(slots[0].conn, EFFECT_HERO_OF_THE_VILLAGE) == 2
+        host.mech.raids[ri].celebration = 599
+        let _ = step_raids(mut slots, mut host)
+        let retired = step_raids(mut slots, mut host)
+        assert retired.len() == 1u64 && host.mech.raids.is_empty()
+        assert slots[0].conn.tallies.counts.lookup("minecraft:custom minecraft:raid_win") == .Some(1)
+        host.release()
+    }
+}
+
+test "player progress two villagers share one reachable workstation and release it when broken" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = []
+        for x in 1i32..8 {
+            for z in 1i32..8 {
+                let _ = try host.set_block(mc_world.BlockPos { x, y: 149, z }, block_named("stone"))
+            }
+        }
+        let pos = mc_world.BlockPos { x: 4, y: 150, z: 4 }
+        let _ = try host.set_block(pos, block_named("composter"))
+        let ids: Vec<i32> = []
+        for x in [3.5f64, 5.5] {
+            let id = host.put_mob(mc_tick.MOB_KIND_VILLAGER, x, 150.0, 4.5, 0)
+            ids.push(id)
+            let mi = host.mobs.find_index_by_id(id) ?? 999u64
+            let mv = host.mobs.mobs.view_of_mut()
+            mv.on_ground[mi] = 1u8
+        }
+        host.day_time = 1000i64
+        for tick in 1i32..41 {
+            host.world_age = tick.to_i64()
+            for id in ids.view_of() {
+                let mi = host.mobs.find_index_by_id(id) ?? 999u64
+                step_brain(mut slots, mut host, mi)
+            }
+        }
+        let employed: i32 = 0
+        for id in ids.view_of() {
+            if host.mech.villagers.get_view(id) is .Some(v) && v.job != 0 {
+                assert villager_job_name(v.job) == "farmer" && v.site == .Some(pos)
+                employed += 1
+            }
+        }
+        assert employed == 1
+        let _ = try host.set_block(pos, mc_world.AIR_STATE)
+        for id in ids.view_of() {
+            let mi = host.mobs.find_index_by_id(id) ?? 999u64
+            step_brain(mut slots, mut host, mi)
+            assert !memories(host, mi).contains("minecraft:job_site")
+            if host.mech.villagers.get_view(id) is .Some(v) { assert v.site.is_none() && v.job == 0 }
+        }
+        host.release()
+    }
+}
+
+test "player progress a hero receives one gift after the villager turns" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = [progress_player(71)]
+        slots[0].conn.effects.push(ActiveEffect { id: EFFECT_HERO_OF_THE_VILLAGE, amplifier: 0, ticks: 1000 })
+        let id = host.put_mob(mc_tick.MOB_KIND_VILLAGER, 3.5, 150.0, 6.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        assert keep_one_behavior(mut host, mi, 3, "idle", "GiveGiftToHero")
+        for tick in 1i32..622 {
+            host.world_age = tick.to_i64()
+            step_brain(mut slots, mut host, mi)
+        }
+        assert host.drops.items.is_empty()
+        step_brain(mut slots, mut host, mi)
+        assert host.drops.items.len() == 1u64
+        let d = host.drops.items[0]
+        assert item_name_1211(d.item_id) == "wheat_seeds" && d.thrower != [0; 4] && d.vz < 0.0
+        step_brain(mut slots, mut host, mi)
+        assert host.drops.items.len() == 1u64
+        host.release()
+    }
+}
+
+test "player progress villagers consume food before checking for a free bed" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = []
+        let first = host.put_mob(mc_tick.MOB_KIND_VILLAGER, 3.5, 150.0, 3.5, 0)
+        let second = host.put_mob(mc_tick.MOB_KIND_VILLAGER, 4.5, 150.0, 3.5, 0)
+        let mi = host.mobs.find_index_by_id(first) ?? 999u64
+        let pi = host.mobs.find_index_by_id(second) ?? 999u64
+        let starting = host.mobs.len()
+        let food: Vec<ItemStack> = [stack_named("bread", 3)]
+        for parent in [mi, pi] {
+            store_carried(mut host, parent, food.view_of())
+            assert villager_ready(mut host, parent)
+        }
+        village_birth(mut slots, mut host, mi, pi, brain_of("villager"))
+        assert host.mobs.len() == starting
+        for parent in [mi, pi] { assert !villager_ready(mut host, parent) }
+        host.release()
+    }
+}
+
+test "player progress a moving drop stays the walk target until collected" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = []
+        let id = host.put_mob(mc_tick.MOB_KIND_VILLAGER, 3.5, 150.0, 3.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        let fruit = stack_named("carrot", 3)
+        let drop = host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, fruit, 3.5, 150.0, 6.5)
+        host.drops.items[0].pickup_delay = 0u16
+        let b = brain_of("villager")
+        sense_loot(mut host, mi, mut b)
+        let target = recall(b, "nearest_visible_wanted_item")
+        assert target.entity == drop.entity_id
+        host.drops.items[0].z = 3.75
+        assert tracked(slots.view_of(), host, target, false) == .Some([3.5, 150.0, 3.75])
+        gather_items(mut slots, mut host, mi, "villager")
+        assert host.drops.items.is_empty() && tracked(slots.view_of(), host, target, false).is_none()
+        let items = read_stacks(mob_tags(host, mi), "Inventory", mut host.books)
+        assert items.len() == 1u64 && items[0].count == 3
+        host.release()
+    }
+}
+
+test "player progress perception records a golem before the first behavior and ages it once" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 2u64)
+        let slots: Vec<SessionSlot> = []
+        let id = host.put_mob(mc_tick.MOB_KIND_VILLAGER, 3.5, 150.0, 3.5, 0)
+        let mi = host.mobs.find_index_by_id(id) ?? 999u64
+        let _ = host.put_mob(mc_tick.parse_mob_kind("iron_golem") ?? 0u8, 3.5, 150.0, 7.5, 0)
+        step_brain_sensors(slots.view_of(), mut host, mi)
+        assert host.mech.minds[mi].brain.now == 0i64
+        assert pd_int(tag_compound(memories(host, mi), "minecraft:golem_detected_recently"), "ttl") == .Some(599i64)
+        step_brain(mut slots, mut host, mi)
+        assert host.mech.minds[mi].brain.now == 1i64
+        assert pd_int(tag_compound(memories(host, mi), "minecraft:golem_detected_recently"), "ttl") == .Some(598i64)
+        host.release()
+    }
+}

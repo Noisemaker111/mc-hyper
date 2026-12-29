@@ -161,7 +161,11 @@ struct FunctionResult {
 /// @derived net/minecraft/commands/execution/tasks/CallFunction.execute
 priv fn call_function(asker: Asker, id: str, args: Option<anvil.NbtCompound>, cfg: ServerConfig, mut slots: Vec<SessionSlot>, mut host: WorldHost) -> FunctionResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jvm.AotBridgeC, jvm.HostLibs } {
     let result = FunctionResult {}
-    if host.functions.depth == 0u64 { host.functions.remaining = std.num.max(1u64, host.rules.number("maxCommandChainLength")) }
+    // The outer command has consumed one execution before its queued entries run.
+    if host.functions.depth == 0u64 {
+        let budget = host.rules.number("maxCommandChainLength")
+        host.functions.remaining = if budget == 0u64 { 0u64 } else { budget - 1u64 }
+    }
     if host.functions.depth >= 32u64 || host.functions.remaining == 0u64 { return result }
     let .Some(body) = host.functions.bodies.get_view(id) else { return result }
     let lines: Vec<str> = []

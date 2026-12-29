@@ -1,0 +1,179 @@
+/// Jobs, beds and bells come from loaded chunk palettes. Each living villager's
+/// memories hold its claims, including the walk to an unconfirmed workstation.
+namespace mc_proto
+
+priv fn is_site(state: u32, key: str, job: i32) -> bool {
+    if key == "home" { return raid_home_block(state) }
+    if key == "meeting_point" { return is_block(state, "bell") }
+    let work = job_of_block(mc_world.state_name(state))
+    work != 0 && (job == 0 || job == work)
+}
+
+priv fn home_points(host: WorldHost, center: mc_world.BlockPos, radius: i32) -> Vec<mc_world.BlockPos> {
+    village_points(host, center, radius, "home", 0)
+}
+
+/// PoiManager.getRandom with Occupancy.ANY also sees unclaimed beds. Reject palettes
+/// without a matching site before walking the section's block indices.
+priv fn village_points(host: WorldHost, center: mc_world.BlockPos, radius: i32, key: str, job: i32) -> Vec<mc_world.BlockPos> {
+    let out: Vec<mc_world.BlockPos> = []
+    let low = mc_world.BlockPos { x: center.x - radius, y: center.y - radius, z: center.z - radius }
+    let high = mc_world.BlockPos { x: center.x + radius, y: center.y + radius, z: center.z + radius }
+    for rx in low.region_pos().rx..=high.region_pos().rx {
+        for rz in low.region_pos().rz..=high.region_pos().rz {
+            let .Some(bucket) = host.regions.share_bucket(mc_world.RegionPos { rx, rz }) else { continue }
+            Shared.with_mutex(bucket.handle) { mut r =>
+                for chunk in r.chunks.view_of() {
+                    if chunk.pos.x < low.x >> 4 || chunk.pos.x > high.x >> 4 || chunk.pos.z < low.z >> 4 || chunk.pos.z > high.z >> 4 { continue }
+                    for s in chunk.sections.view_of() {
+                        let sy = s.section_y.to_i32() * 16
+                        if s.non_air_count == 0u16 || sy > high.y || sy + 15 < low.y { continue }
+                        if s.blocks.mode is .SingleValue && !is_site(s.blocks.single_state, key, job) { continue }
+                        let skip = !s.blocks.palette.is_empty()
+                        for state in s.blocks.palette.view_of() { if is_site(state, key, job) { skip = false; break } }
+                        if skip { continue }
+                        for j in 0u64..4096u64 {
+                            if !is_site(s.blocks.get(j), key, job) { continue }
+                            let i = j.to_i64().to_i32()
+                            let p = mc_world.BlockPos { x: chunk.pos.x * 16 + (i & 15), y: sy + (i >> 8), z: chunk.pos.z * 16 + ((i >> 4) & 15) }
+                            if far_squared(center, p) <= (radius * radius).to_i64() { out.push(p) }
+                        }
+                    }
+                }
+            }
+            bucket.release()
+        }
+    }
+    out
+}
+
+priv fn site_claim(host: WorldHost, mi: u64, key: str) -> Option<mc_world.BlockPos> {
+    let eid = host.mobs.mobs.view_of().id[mi]
+    if mi < host.mech.minds.len() && host.mech.minds[mi].id == eid && host.mech.minds[mi].brain.now > 0i64 {
+        let b = host.mech.minds[mi].brain
+        if b.known.contains(key) { return .Some(brain_pos(b, key)) }
+        return .None
+    }
+    let value = tag_compound(tag_compound(memories(host, mi), "minecraft:${key}"), "value")
+    if value.get_view("pos") is .Some(.IntArray { items }) && items.len() == 3u64 {
+        return .Some(mc_world.BlockPos { x: items[0], y: items[1], z: items[2] })
+    }
+    .None
+}
+
+priv fn site_has_space(host: WorldHost, mi: u64, key: str, pos: mc_world.BlockPos) -> bool {
+    let left: i32 = if key == "meeting_point" { 32 } else { 1 }
+    let mv = host.mobs.mobs.view_of()
+    for other in 0u64..host.mobs.len() {
+        if other == mi || mv.kind[other] != mc_tick.MOB_KIND_VILLAGER || mv.alive[other] != mc_tick.MOB_LIVING { continue }
+        if site_claim(host, other, key) == .Some(pos) || key == "job_site" && site_claim(host, other, "potential_job_site") == .Some(pos) {
+            left -= 1
+            if left == 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn reaches_site(mut host: WorldHost, mi: u64, pos: mc_world.BlockPos, within: i32) -> bool {
+    let .Some(who) = walker_of(mut host, mi) else { return false }
+    if !who.on_ground && !who.in_water { return false }
+    let range = mob_attribute(mut host, mi, ATTR_FOLLOW_RANGE).to_f32()
+    mc_rules.find_path(host, DIM_OVERWORLD, who, mc_rules.BlockPos { x: pos.x, y: pos.y, z: pos.z }, within, range).reached
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/AcquirePoi.create
+priv fn acquire_site(mut host: WorldHost, mi: u64, mut b: MobBrain, mut n: Behavior) -> bool {
+    let key = n.needs[0][1u64..n.needs[0].len()].clone()
+    let id = host.mobs.mobs.view_of().id[mi]
+    if n.args[0] == "true" && host.mobs.mobs.view_of().age[mi] < 0 { return false }
+    if key == "job_site" && b.known.contains("potential_job_site") { return false }
+    if n.until == 0i64 {
+        n.until = b.now + java_next_int(mut host.dice, 20).to_i64()
+        return false
+    }
+    if b.now < n.until { return false }
+    n.until = b.now + 20i64 + java_next_int(mut host.dice, 20).to_i64()
+    let job = if host.mech.villagers.get_view(id) is .Some(v) { v.job } else { 0 }
+    let from = feet_of(host, mi)
+    let points = village_points(host, from, 48, key, job)
+    let within = if key == "meeting_point" { 6 } else { 1 }
+    let dest = if key == "job_site" { "potential_job_site" } else { key.clone() }
+    let tries: i32 = 0
+    while tries < 5 && !points.is_empty() {
+        let nearest = 0u64
+        for i in 1u64..points.len() {
+            if far_squared(from, points[i]) < far_squared(from, points[nearest]) { nearest = i }
+        }
+        let pos = points[nearest]
+        let _ = try points.remove(nearest)
+        if !site_has_space(host, mi, key, pos) { continue }
+        tries += 1
+        if !reaches_site(mut host, mi, pos, within) { continue }
+        remember_place(mut host, mi, mut b, dest, pos.x, pos.y, pos.z)
+        break
+    }
+    true
+}
+
+priv fn release_work(mut host: WorldHost, mi: u64, mut b: MobBrain) {
+    forget(mut host, mi, mut b, "job_site")
+    let id = host.mobs.mobs.view_of().id[mi]
+    if host.mech.villagers.remove(id) is .Some(v) {
+        v.site = .None
+        host.mech.villagers.insert(id, move v)
+    }
+}
+
+/// @derived net/minecraft/world/entity/ai/behavior/PoiCompetitorScan.selectWinner
+/// @derived net/minecraft/world/entity/ai/behavior/YieldJobSite.create
+priv fn share_work(mut host: WorldHost, mi: u64, mut b: MobBrain, n: Behavior) -> bool {
+    let yield_site = n.action == "YieldJobSite"
+    let id = host.mobs.mobs.view_of().id[mi]
+    let mine = host.mech.villagers.get_cloned(id) ?? VillagerTradeState.new()
+    if yield_site && (mine.job != 0 || host.mobs.mobs.view_of().age[mi] < 0) { return false }
+    let pos = brain_pos(b, if yield_site { "potential_job_site" } else { "job_site" })
+    let job = job_of_block(mc_world.state_name(get_block_or_air(host, pos)))
+    if job == 0 { return true }
+    let winner = mi
+    let xp = mine.xp
+    for other in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if other == mi || mv.kind[other] != mc_tick.MOB_KIND_VILLAGER || mv.alive[other] != mc_tick.MOB_LIVING { continue }
+        if far_apart(brain_feet(host, mi), brain_feet(host, other)) > 256.0 { continue }
+        let .Some(v) = host.mech.villagers.get_view(mv.id[other]) else { continue }
+        if v.job != job { continue }
+        let site = site_claim(host, other, "job_site")
+        if yield_site {
+            if site_claim(host, other, "potential_job_site").is_some() { continue }
+            if site.is_none() {
+                if !reaches_site(mut host, other, pos, 1) { continue }
+                while host.mech.minds.len() <= other { host.mech.minds.push(Mind {}) }
+                let view = host.mobs.mobs.view_of()
+                if host.mech.minds[other].id != view.id[other] {
+                    host.mech.minds[other] = new_mind(view.id[other], view.kind[other], view.yaw[other], view.x[other], view.z[other])
+                }
+                if host.mech.minds[other].brain.kind.is_empty() {
+                    host.mech.minds[other].brain = brain_of("villager")
+                    install_behaviors(mut host.mech.minds[other].brain, "")
+                }
+                brain_remember_pos(mut host, other, "potential_job_site", pos.x, pos.y, pos.z)
+                let target = recall(b, "potential_job_site")
+                remember_walk(mut host.mech.minds[other].brain, target, behavior_arg(n, 0u64), 1)
+                host.mech.minds[other].brain.known.insert("look_target", target)
+            } else if site != .Some(pos) { continue }
+            for key in ["walk_target", "look_target", "potential_job_site"] { forget(mut host, mi, mut b, key) }
+            break
+        }
+        if site != .Some(pos) { continue }
+        let loser = other
+        if xp <= v.xp { loser = winner; winner = other; xp = v.xp }
+        if loser == mi { release_work(mut host, mi, mut b) }
+        else {
+            let brain = if loser < host.mech.minds.len() { std.mem.replace(mut host.mech.minds[loser].brain, MobBrain {}) } else { MobBrain {} }
+            release_work(mut host, loser, mut brain)
+            forget_memory(mut host, loser, "minecraft:job_site")
+            if loser < host.mech.minds.len() { host.mech.minds[loser].brain = brain }
+        }
+    }
+    true
+}

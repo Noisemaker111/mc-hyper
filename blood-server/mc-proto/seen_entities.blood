@@ -72,6 +72,35 @@ pub fn block_feat(mut host: WorldHost, trigger: str, dim: u8, at: mc_world.Block
     Feat { trigger: trigger.clone(), about, item: held_item(item, host.books), spot: .Some(move spot), around: move around }
 }
 
+priv fn player_eye_level(host: WorldHost, conn: ConnState) -> f64 {
+    if conn.gliding || is_swimming(host, conn) { 0.4f32.to_f64() } else if conn.sneaking { 1.27f32.to_f64() } else { 1.62f32.to_f64() }
+}
+
+/// PlayerPredicate casts a 100 block ray with zero padding. Select the first
+/// intersected body before checking whether the player can see its eyes.
+/// @derived net/minecraft/advancements/critereon/PlayerPredicate.matches
+priv fn player_gaze(conn: ConnState, mut host: WorldHost) -> Vec<Seen> {
+    if conn.dimension != DIM_OVERWORLD || host.mobs.len() == 0u64 { return [] }
+    let from = [conn.x, conn.y + player_eye_level(host, conn), conn.z]
+    let pitch = conn.pitch * DEG.to_f32()
+    let yaw = -conn.yaw * DEG.to_f32()
+    let flat = game_cos(pitch).to_f64() * 100.0
+    let way = [game_sin(yaw).to_f64() * flat, -game_sin(pitch).to_f64() * 100.0, game_cos(yaw).to_f64() * flat]
+    let mv = host.mobs.mobs.view_of()
+    let best = 1.0
+    let found: Option<u64> = .None
+    for mi in 0u64..host.mobs.len() {
+        if mv.alive[mi] != mc_tick.MOB_LIVING || mv.id[mi] == conn.entity_id { continue }
+        let scale = age_scale(host, mi)
+        let body = box_at(mv.x[mi], mv.y[mi], mv.z[mi], mob_width(mv.kind[mi]) * scale * 0.5, mob_height(mv.kind[mi]) * scale)
+        if clip_boxes([body], from, way) is .Some((t, _)) && t < best { best = t; found = .Some(mi) }
+    }
+    let .Some(mi) = found else { return [] }
+    let eyes = mc_world.kind_eyes(mc_tick.mob_kind_entity_type(mv.kind[mi])) * age_scale(host, mi)
+    if !clear_between(host, from, [mv.x[mi], mv.y[mi] + eyes, mv.z[mi]]) { return [] }
+    [see_mob(mut host, mi)]
+}
+
 /// A player as they are now.
 ///
 /// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
@@ -85,6 +114,7 @@ pub fn see_player(conn: ConnState, mut host: WorldHost) -> Seen {
     Seen {
         kind: "minecraft:player",
         vehicle: move vehicle,
+        looks_at: player_gaze(conn, mut host),
         spot: spot_at(mut host, conn.dimension, conn.x, conn.y, conn.z),
         ground: spot_at(mut host, conn.dimension, conn.x, conn.y - 0.00001, conn.z),
         worn: move worn,
@@ -105,6 +135,15 @@ pub fn see_player(conn: ConnState, mut host: WorldHost) -> Seen {
 ///
 /// @derived net/minecraft/advancements/critereon/EntityPredicate.matches
 pub fn see_mob(mut host: WorldHost, mi: u64) -> Seen {
+    let seen = mob_snapshot(mut host, mi)
+    let eid = host.mobs.mobs.view_of().id[mi]
+    for (passenger, vehicle) in host.mech.riders.view_of() {
+        if vehicle == eid && mob_with_id(host, passenger) is .Some(ri) { seen.riders.push(mob_snapshot(mut host, ri)) }
+    }
+    seen
+}
+
+priv fn mob_snapshot(mut host: WorldHost, mi: u64) -> Seen {
     let mv = host.mobs.mobs.view_of()
     let (id, kind, x, y, z, age): (i32, u8, f64, f64, f64, i32) = (mv.id[mi], mv.kind[mi], mv.x[mi], mv.y[mi], mv.z[mi], mv.age[mi])
     let tags = mob_tags(host, mi)

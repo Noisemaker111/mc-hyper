@@ -16,7 +16,7 @@ javac -proc:none -d "$work" -cp "$classes" truth-pack/server-numbers/ask/*.java 
   java -Djava.io.tmpdir="$work" -cp "$classes" Brains "$out/brains_1211.blood"
   java -Djava.io.tmpdir="$work" --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes" EntityLifecycle "$out/entity_lifecycle_1211.blood"
 )
-blood test mc_proto -k registered -k "single entity tick" -k "raider "
+blood test mc_proto -k registered -k "single entity tick" -k "raider " -k "player progress " -k shield
 bun truth-pack/server-numbers/score.ts --json
 ```
 
@@ -24,4 +24,6 @@ bun truth-pack/server-numbers/score.ts --json
 
 `EntityLifecycle` walks the entity registry to find the ageable mobs and each projectile’s flight class and gravity. Accelerating projectiles also supply their burning policy and inertia in air and water. The generated lookup returns no profile for an unregistered projectile. Blood implements the motion and collisions.
 
-Implement behavior execution in `mc-proto`. The live tick and the single-behavior interface share the same scheduler, movement controls and memory operations. The isolated interface selects an installed registration and leaves the other behaviors out of that mob's tick.
+Implement behavior execution in `mc-proto`. The live tick and the single-behavior interface share the same scheduler, movement controls and memory operations. `step_brain_sensors` runs perception before behavior selection. Calling `step_brain` after it reuses that sample and advances the clock once. The isolated interface selects an installed registration and leaves the other behaviors out of that mob's tick.
+
+Village activities share the generated priority, memory preconditions, schedule and durations. `village_sites.blood` searches loaded section palettes for homes, meeting points and workstations, then checks claims and navigation. `village_brain.blood` acts on those memories. The player progress tests exercise contested claims, gifts, pickup credit and raid victory in the server tick code.

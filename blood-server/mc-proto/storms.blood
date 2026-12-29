@@ -20,6 +20,9 @@ pub struct Bolt {
     /// Strikes nothing: the bolt that brings a skeleton horse.
     only_seen: bool = false
     changed: Vec<i32> = []
+    struck: Vec<i32> = []
+    fires: i32 = 0
+    cause: i32 = 0
 }
 
 /// The storm over the overworld.
@@ -217,10 +220,10 @@ priv fn strike_ground(mut host: WorldHost, at: mc_world.BlockPos) {
 }
 
 /// @derived net/minecraft/world/entity/LightningBolt.<init>
-priv fn summon_bolt(mut host: WorldHost, x: f64, y: f64, z: f64, only_seen: bool) -> i32 {
+priv fn summon_bolt(mut host: WorldHost, x: f64, y: f64, z: f64, only_seen: bool, cause: i32 = 0) -> i32 {
     let .Some(kind) = mc_tick.parse_mob_kind("lightning_bolt") else { return 0 }
     let eid: i32 = host.put_mob(kind, x, y, z, 0)
-    host.storm.bolts.push(Bolt { eid, flashes: java_next_int(mut host.dice, 3) + 1, only_seen })
+    host.storm.bolts.push(Bolt { eid, flashes: java_next_int(mut host.dice, 3) + 1, only_seen, cause })
     eid
 }
 
@@ -261,6 +264,7 @@ priv fn step_bolt(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64) {
     host.storm.bolts[bi].life -= 1
     if host.storm.bolts[bi].life < 0 {
         if host.storm.bolts[bi].flashes == 0 {
+            lightning_seen(mut slots, mut host, bi, [x,y,z])
             remove_mob_at(mut slots, mut host, mi)
             let _ = try host.storm.bolts.remove(bi)
             return
@@ -286,7 +290,9 @@ priv fn bolt_lights(mut host: WorldHost, bi: u64, x: f64, y: f64, z: f64, more: 
             let dy: i32 = java_next_int(mut host.dice, 3) - 1
             off(at, dx, dy, java_next_int(mut host.dice, 3) - 1)
         }
-        if empty_at(host, spot) && fire_can_stand(host, spot) { let _ = put_state(mut host, spot, fire_for(host, spot, 0u32), 3u32) }
+        if empty_at(host, spot) && fire_can_stand(host, spot) && put_state(mut host, spot, fire_for(host, spot, 0u32), 3u32) {
+            host.storm.bolts[bi].fires += 1
+        }
     }
 }
 
@@ -389,6 +395,15 @@ priv fn bolt_hits(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64, x: 
         if abs_f64(mv.x[mi] - x) >= wide || abs_f64(mv.z[mi] - z) >= wide || mv.y[mi] >= y + 9.0 || mv.y[mi] + mob_height(mv.kind[mi]) <= y - 3.0 { continue }
         near.push(mv.id[mi])
     }
+    let victims: Vec<Seen> = []
+    let channeler = slot_of(slots, host.storm.bolts[bi].cause)
+    for eid in near.view_of() {
+        if !host.storm.bolts[bi].struck.contains(eid) { host.storm.bolts[bi].struck.push(eid) }
+        if channeler.is_some() && host.mobs.find_index_by_id(eid) is .Some(mi) { victims.push(see_mob(mut host, mi)) }
+    }
+    if channeler is .Some(si) {
+        did(mut slots[si].conn, Feat { trigger: "channeled_lightning", who: [("victims", move victims)] })
+    }
     for eid in near.view_of() { if host.mobs.find_index_by_id(eid) is .Some(mi) { bolt_hits_mob(mut slots, mut host, bi, mi, eid) } }
     for di in 0u64..host.drops.items.len() {
         let d = host.drops.items[di]
@@ -457,4 +472,27 @@ priv fn bolt_hits_mob(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64,
     say_yes(mut out, 17u8)
     out.push_byte(0xffu8)
     send_to_mob_watchers(mut slots, now, S2C_SET_ENTITY_DATA, out.view_of())
+}
+
+/// @derived net/minecraft/world/entity/LightningBolt.tick
+priv fn lightning_seen(mut slots: Vec<SessionSlot>, mut host: WorldHost, bi: u64, at: [f64; 3]) {
+    let bolt = see_thing(mut host, "lightning_bolt", DIM_OVERWORLD, at[0], at[1], at[2])
+    bolt.set_on_fire = host.storm.bolts[bi].fires
+    let bystanders: Vec<Seen> = []
+    for mi in 0u64..host.mobs.len() {
+        let mv = host.mobs.mobs.view_of()
+        if mv.id[mi] == host.storm.bolts[bi].eid || mv.alive[mi] != mc_tick.MOB_LIVING { continue }
+        if host.storm.bolts[bi].struck.contains(mv.id[mi]) { bolt.struck.push(see_mob(mut host, mi)); continue }
+        let edge = 15.0 + mob_width(mv.kind[mi]) * 0.5
+        if abs_f64(mv.x[mi] - at[0]) < edge && abs_f64(mv.z[mi] - at[2]) < edge &&
+            mv.y[mi] < at[1] + 21.0 && mv.y[mi] + mob_height(mv.kind[mi]) > at[1] - 15.0 {
+            bystanders.push(see_mob(mut host, mi))
+        }
+    }
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD { continue }
+        if far_apart(at, [slots[si].conn.x, slots[si].conn.y, slots[si].conn.z]) < 65536.0 {
+            did(mut slots[si].conn, Feat { trigger: "lightning_strike", who: [("lightning", [bolt.clone()]), ("bystander", bystanders.clone())] })
+        }
+    }
 }

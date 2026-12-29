@@ -1,0 +1,228 @@
+/// Wave selection, group placement and the victory timer run in the overworld.
+namespace mc_proto
+
+priv fn raid_chunk_loaded(host: WorldHost, x: i32, z: i32) -> bool {
+    let cp = mc_world.ChunkPos { x: mc_world.floor_div_16(x), z: mc_world.floor_div_16(z) }
+    let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else { return false }
+    let loaded: bool = Shared.with_mutex(bucket.handle) { mut r => r.has_chunk(cp) }
+    bucket.release()
+    loaded
+}
+
+priv fn village_here(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    let section = [(pos.x >> 4), (pos.y >> 4), (pos.z >> 4)]
+    for p in home_points(host, pos, 55).view_of() {
+        if (p.x >> 4) >= section[0]-1 && (p.x >> 4) <= section[0]+1 &&
+            (p.y >> 4) >= section[1]-1 && (p.y >> 4) <= section[1]+1 &&
+            (p.z >> 4) >= section[2]-1 && (p.z >> 4) <= section[2]+1 { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.moveRaidCenterToNearbyVillageSection
+pub fn move_raid_center(mut host: WorldHost, ri: u64) {
+    let center = host.mech.raids[ri].center
+    let homes = home_points(host, center, 112)
+    if homes.is_empty() { return }
+    let nearest = 2147483647i64
+    let to = center
+    for dz in -2i32..=2i32 {
+        for dy in -2i32..=2i32 {
+            for dx in -2i32..=2i32 {
+                let sx = (center.x >> 4) + dx
+                let sy = (center.y >> 4) + dy
+                let sz = (center.z >> 4) + dz
+                let p = mc_world.BlockPos { x: sx * 16 + 8, y: sy * 16 + 8, z: sz * 16 + 8 }
+                let d = far_squared(p, center)
+                if d >= nearest { continue }
+                for home in homes.view_of() {
+                    if (home.x >> 4) < sx-1 || (home.x >> 4) > sx+1 || (home.y >> 4) < sy-1 || (home.y >> 4) > sy+1 || (home.z >> 4) < sz-1 || (home.z >> 4) > sz+1 { continue }
+                    nearest = d
+                    to = p
+                    break
+                }
+            }
+        }
+    }
+    host.mech.raids[ri].center = to
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.findRandomSpawnPos
+pub fn raid_spawn_position(mut host: WorldHost, ri: u64, ring: i32, tries: i32) -> Option<mc_world.BlockPos> {
+    let center = host.mech.raids[ri].center
+    let scale = (2 - ring).to_f32()
+    for _ in 0i32..tries {
+        let angle = next_float(mut host.dice) * 6.2831855f32
+        let x = center.x + floor_f64_i32((game_cos(angle) * 32.0f32 * scale).to_f64()) + java_next_int(mut host.dice, 5)
+        let z = center.z + floor_f64_i32((game_sin(angle) * 32.0f32 * scale).to_f64()) + java_next_int(mut host.dice, 5)
+        if !raid_chunk_loaded(host, x,z) { continue }
+        let p = mc_world.BlockPos { x, y: host.surface_y_at(x,z) + 1, z }
+        if ring < 2 && village_here(host,p) { continue }
+        if !raid_chunk_loaded(host,x-10,z-10) || !raid_chunk_loaded(host,x+10,z+10) ||
+            !raid_chunk_loaded(host,x-10,z+10) || !raid_chunk_loaded(host,x+10,z-10) { continue }
+        if placement_ok(host, p, 0, "ravager", false) || is_block(get_block_or_air(host, step(p,DOWN)), "snow") && empty_at(host,p) { return .Some(p) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.joinRaid
+pub fn raid_join_at(mut host: WorldHost, ri: u64, mi: u64, wave: i32, pos: mc_world.BlockPos, already_here: bool) {
+    raid_join(mut host, ri, mi, wave, true)
+    let mv = host.mobs.mobs.view_of_mut()
+    mv.idle[mi] = 0u16
+    if already_here { return }
+    mv.on_ground[mi] = 1u8
+    set_rider_at(mut host, mi, (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.0, pos.z.to_f64() + 0.5))
+    let _ = give_birth(mut host, mi, .Event, luck_now(host), .None)
+    host.entities_dirty = true
+}
+
+priv fn wave_member(mut host: WorldHost, ri: u64, name: str, wave: i32, at: mc_world.BlockPos, captain: bool) -> i32 {
+    let .Some(kind) = mc_tick.parse_mob_kind(name) else { return 0 }
+    let eid = host.put_mob(kind, at.x.to_f64() + 0.5, at.y.to_f64() + 1.0, at.z.to_f64() + 0.5, 0)
+    let .Some(mi) = host.mobs.find_index_by_id(eid) else { return 0 }
+    if captain { flag(mut host, mi, "PatrolLeader", true) }
+    raid_join_at(mut host, ri, mi, wave, at, false)
+    eid
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.spawnGroup
+pub fn raid_spawn_group(mut host: WorldHost, ri: u64, pos: mc_world.BlockPos) {
+    let wave = host.mech.raids[ri].groups + 1
+    let extra = wave > host.mech.raids[ri].waves && host.mech.raids[ri].omen > 1
+    let difficulty = host.rules.difficulty
+    let leader = false
+    host.mech.raids[ri].total = 0.0f32
+    for name in ["vindicator","evoker","pillager","witch","ravager"] {
+        let count = raid_default_spawns(name, difficulty, wave, extra) + raid_bonus_spawns(name, difficulty, wave, extra, mut host.mech.raids[ri].dice)
+        for index in 0i32..count {
+            let captain = !leader && name != "witch" && name != "ravager"
+            let id = wave_member(mut host, ri, name, wave, pos, captain)
+            if id == 0 { continue }
+            if captain { leader = true }
+            if name != "ravager" { continue }
+            let rider = if wave == 5 { "pillager" } else if wave >= 7 { if index == 0 { "evoker" } else { "vindicator" } } else { continue }
+            let passenger = wave_member(mut host, ri, rider, wave, pos, false)
+            if passenger != 0 { host.mech.riders.push((passenger, id)) }
+        }
+    }
+    host.mech.raids[ri].spawn = .None
+    host.mech.raids[ri].groups = wave
+    raid_bossbar(mut host, ri)
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.tick
+priv fn raid_victory(mut slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64) {
+    host.mech.raids[ri].status = "victory"
+    let level = std.num.max(0, host.mech.raids[ri].omen - 1)
+    for hero in host.mech.raids[ri].heroes.view_of() {
+        if hero.len() != 4u64 { continue }
+        let .Some(si) = player_with_uuid(slots, [hero[0],hero[1],hero[2],hero[3]]) else { continue }
+        if slots[si].conn.game_mode == 3 || slots[si].conn.is_dead || slots[si].conn.dimension != DIM_OVERWORLD { continue }
+        apply_effect(mut slots, si, ActiveEffect { id: EFFECT_HERO_OF_THE_VILLAGE, ticks: 48000, amplifier: level })
+        count(mut slots[si].conn, "raid_win", 1)
+        did(mut slots[si].conn, Feat { trigger: "hero_of_the_village" })
+    }
+}
+
+priv fn raid_players(slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64) {
+    host.mech.raids[ri].players.clear()
+    for s in slots.view_of() {
+        if !s.active || s.conn.phase != ConnPhase.Play || s.conn.dimension != DIM_OVERWORLD || s.conn.is_dead { continue }
+        if nearby_raid(host, falling_place(s.conn.x,s.conn.y,s.conn.z),9216) == .Some(ri) { host.mech.raids[ri].players.push(s.conn.entity_id) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/raid/Raid.tick
+pub fn raid_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost, ri: u64) {
+    if host.mech.raids[ri].status == "stopped" { return }
+    if host.mech.raids[ri].status != "ongoing" {
+        host.mech.raids[ri].celebration += 1
+        if host.mech.raids[ri].celebration >= 600 { raid_stop(mut host.mech.raids[ri]); return }
+        if host.mech.raids[ri].celebration % 20 == 0 {
+            raid_players(slots, mut host, ri)
+            let win = host.mech.raids[ri].status == "victory"
+            if win { host.mech.raids[ri].progress = 0.0f32 }
+            host.mech.raids[ri].bar_name = if win { "event.minecraft.raid.victory" } else { "event.minecraft.raid.defeat" }
+            host.mech.raids[ri].visible = true
+        }
+        return
+    }
+    let center = host.mech.raids[ri].center
+    if host.rules.difficulty == 0u8 { raid_stop(mut host.mech.raids[ri]); return }
+    let active = raid_chunk_loaded(host,center.x,center.z)
+    if active != host.mech.raids[ri].active {
+        host.mech.raids[ri].active = active
+        host.mech.raids[ri].visible = active
+    }
+    if !active { return }
+    if !village_here(host,center) {
+        move_raid_center(mut host, ri)
+        if !village_here(host,host.mech.raids[ri].center) {
+            if host.mech.raids[ri].groups == 0 { raid_stop(mut host.mech.raids[ri]) }
+            else { host.mech.raids[ri].status = "loss" }
+        }
+    }
+    host.mech.raids[ri].ticks += 1i64
+    if host.mech.raids[ri].ticks >= 48000i64 { raid_stop(mut host.mech.raids[ri]); return }
+    let empty = host.mech.raids[ri].members.is_empty()
+    let total = host.mech.raids[ri].waves + (if host.mech.raids[ri].omen > 1 { 1 } else { 0 })
+    if empty && host.mech.raids[ri].groups < total {
+        let left = host.mech.raids[ri].before
+        if left == 0 && host.mech.raids[ri].groups > 0 {
+            host.mech.raids[ri].before = 300
+            host.mech.raids[ri].bar_name = "event.minecraft.raid"
+            return
+        }
+        if left > 0 {
+            if host.mech.raids[ri].spawn.is_none() && left % 5 == 0 {
+                let ring = if left < 40 { 2 } else if left < 100 { 1 } else { 0 }
+                let spot = raid_spawn_position(mut host, ri, ring, 3)
+                host.mech.raids[ri].spawn = spot
+            }
+            if left == 300 || left % 20 == 0 { raid_players(slots, mut host, ri) }
+            host.mech.raids[ri].before -= 1
+            host.mech.raids[ri].progress = (301-left).to_f32() / 300.0f32
+        }
+    }
+    if host.mech.raids[ri].ticks % 20i64 == 0i64 {
+        raid_players(slots, mut host, ri)
+        raid_update_raiders(mut host, ri)
+        if !host.mech.raids[ri].members.is_empty() { raid_bossbar(mut host, ri) }
+    }
+    if host.mech.raids[ri].status != "ongoing" { return }
+    if empty && host.mech.raids[ri].groups < total && host.mech.raids[ri].before == 0 {
+        let spot = host.mech.raids[ri].spawn
+        for ring in 0i32..4i32 {
+            if spot.is_some() { break }
+            spot = raid_spawn_position(mut host, ri, ring, 20)
+        }
+        let .Some(pos) = spot else { raid_stop(mut host.mech.raids[ri]); return }
+        host.mech.raids[ri].started = true
+        raid_spawn_group(mut host, ri, pos)
+        block_sound(mut host, pos, sound_id("event.raid.horn"), 64.0f32, 1.0f32, 0)
+    }
+    if host.mech.raids[ri].started && empty && host.mech.raids[ri].groups >= total {
+        if host.mech.raids[ri].after < 40 { host.mech.raids[ri].after += 1 }
+        else { raid_victory(mut slots, mut host, ri) }
+    }
+}
+
+/// @derived net/minecraft/world/entity/raid/Raids.tick
+pub fn step_raids(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> Vec<VillageRaid> {
+    let removed: Vec<VillageRaid> = []
+    if host.mech.raids.is_empty() { return removed }
+    host.mech.raid_clock += 1
+    host.mech.raid_dirty = true
+    let ri = host.mech.raids.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        if host.rules.is_on("disableRaids") { raid_stop(mut host.mech.raids[ri]) }
+        if host.mech.raids[ri].status == "stopped" {
+            if (try host.mech.raids.remove(ri)) is .Ok(old) { removed.push(move old) }
+            continue
+        }
+        raid_tick(mut slots, mut host, ri)
+    }
+    removed
+}

@@ -182,6 +182,22 @@ fn sculk_step(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, pos
     sense_step(mut host, pos, state, [b.x, b.y, b.z], uuid.view_of(), true)
 }
 
+/// @derived net/minecraft/world/level/gameevent/vibrations/VibrationSystem$User.isValidVibration
+priv fn avoided_step(host: WorldHost, xyz: [f64; 3], ground: u32) -> bool {
+    let name = short_name(ground)
+    if name.ends_with("_wool") || name.ends_with("_carpet") { return false }
+    for i in host.block_entities.sensors.items_view() {
+        if host.block_entities.entries[i].removed { continue }
+        let p = host.block_entities.entries[i].pos
+        let state = get_block_or_air(host, p)
+        let kind = update_kind(state)
+        if kind != ACTS_SCULK && kind != ACTS_CALIBRATED { continue }
+        let distance = far_apart(xyz, [p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5])
+        if distance <= (if kind == ACTS_CALIBRATED { 256.0 } else { 64.0 }) { return true }
+    }
+    false
+}
+
 /// @derived net/minecraft/world/entity/Entity.vibrationAndSoundEffectsFromBlock
 /// @derived net/minecraft/world/level/gameevent/GameEventDispatcher.post
 priv fn audible_step(mut host: WorldHost, xyz: [f64; 3], ground: u32, uuid: [i32]) {
