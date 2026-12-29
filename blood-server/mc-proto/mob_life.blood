@@ -383,6 +383,29 @@ priv fn mob_footfall(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64) 
         return
     }
     let ground: u32 = mob_block(host, x, y - 0.2, z)
+    if mc_world.is_air_state(ground) {
+        // @derived net/minecraft/world/entity/Entity.getOnPos
+        let half: f64 = mob_width(kind) * age_scale(host, mi) / 2.0
+        let gy: i32 = floor_f64_i32(y - 0.2)
+        let x0: i32 = floor_f64_i32(x - half)
+        let x1: i32 = floor_f64_i32(x + half)
+        let z0: i32 = floor_f64_i32(z - half)
+        let z1: i32 = floor_f64_i32(z + half)
+        let best_d2: f64 = 1.0e9
+        for bx in x0..=x1 {
+            for bz in z0..=z1 {
+                let s: u32 = host.get_block_in_dim(DIM_OVERWORLD, mc_world.BlockPos { x: bx, y: gy, z: bz }) catch { _ => mc_world.AIR_STATE }
+                if mc_world.is_air_state(s) { continue }
+                let dx: f64 = bx.to_f64() + 0.5 - x
+                let dz: f64 = bz.to_f64() + 0.5 - z
+                let d2: f64 = dx * dx + dz * dz
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    ground = s
+                }
+            }
+        }
+    }
     if mc_world.is_air_state(ground) { return }
     let (name, loud, pitch) = step_sound(ground)
     play_named(mut slots, DIM_OVERWORLD, name, mob_sound_source(kind), x, y, z, loud * 0.15f32, pitch, 0)

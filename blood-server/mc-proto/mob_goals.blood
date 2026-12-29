@@ -704,7 +704,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         if m.goals[at].sort >= MELEE {
             let g = m.goals[at]
-            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == SQUID_SWIM || g.sort == SQUID_FLEE { approach_tick(slots, mut host, mi, mut m, mut g) }
+            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == SQUID_SWIM || g.sort == SQUID_FLEE || g.sort == GHAST_LOOK || g.sort == PHANTOM_CIRCLE { approach_tick(slots, mut host, mi, mut m, mut g) }
             m.goals[at] = g
             continue
         }
@@ -746,7 +746,7 @@ fn goal_holds(sort: u8) -> u8 {
         SLIME_ATTACK | SLIME_TURN => LOOKS,
         EAT_GRASS => MOVES | LOOKS | JUMPS,
         FLOAT | CLIMB_SNOW => JUMPS,
-        BUCK => MOVES,
+        BUCK | GHAST_FLOAT | PHANTOM_CIRCLE => MOVES,
         SIT_DOWN => MOVES | JUMPS,
         FLOCK | SQUID_SWIM | SQUID_FLEE => 0u8,
         STOMP_EGG => MOVES | JUMPS,
@@ -754,7 +754,7 @@ fn goal_holds(sort: u8) -> u8 {
         SWELL | MOVE_VILLAGE | CARAVAN | CAT_BED | CAT_SIT | FOLLOW_BOAT | PANDA_AVOID | BEE_FLOWER | DROWNED_BEACH | DROWNED_SWIM_UP => MOVES,
         OFFER_FLOWER | PANDA_BREED | TRIDENT | CAST_SPELL | SWIM_PLAYER | FOX_STALK => MOVES | LOOKS,
         BREATH_AIR | WITHER_IDLE | TRADE_PLAYER | FOX_FACEPLANT | FOX_POUNCE | FOX_SLEEP => MOVES | LOOKS | JUMPS,
-        BEG | LOOK_TRADER => LOOKS,
+        BEG | LOOK_TRADER | GHAST_LOOK => LOOKS,
         SHOULDER | CAT_RELAX | FIND_WATER | PANDA_LIE | PANDA_SNEEZE | BEE_HIVE | WOLOLO | BLINDNESS_SPELL | ENDERMAN_LEAVE | SILVERFISH_WAKE => 0u8,
         STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP => MOVES | JUMPS,
@@ -1069,7 +1069,13 @@ priv fn think_mobs(slots: [SessionSlot], mut host: WorldHost, first: u64, stop: 
             let mv_floats = host.mobs.mobs.view_of_mut()
             mv_floats.buoyed[mi] = 1u8
         }
-        let pitch: f32 = if grazes { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk)) }
+        let is_phantom: bool = mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "phantom"
+        if is_phantom {
+            let pyaw: f32 = host.mobs.mobs.view_of().yaw[mi]
+            m.head = pyaw
+            m.body = pyaw
+        }
+        let pitch: f32 = if grazes || is_phantom { host.mobs.mobs.view_of().pitch[mi] } else { turn_head(mut m, x, y, z, walks || hunts || !walk_done(m.walk)) }
         host.mech.minds[mi] = m
         let mv_set = host.mobs.mobs.view_of_mut()
         mv_set.pitch[mi] = pitch

@@ -81,6 +81,9 @@ priv const STRIDER_LAVA: u8 = 100u8
 priv const PUFFER_PUFF: u8 = 101u8
 priv const FOX_PERCH: u8 = 102u8
 priv const VEX_RANDOM: u8 = 103u8
+priv const GHAST_FLOAT: u8 = 104u8
+priv const GHAST_LOOK: u8 = 105u8
+priv const PHANTOM_CIRCLE: u8 = 106u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -164,6 +167,9 @@ priv fn approach_goal(class: str) -> u8 {
         "Pufferfish$$PufferfishPuffGoal" => PUFFER_PUFF,
         "Fox$$PerchAndSearchGoal" => FOX_PERCH,
         "Vex$$VexRandomMoveGoal" => VEX_RANDOM,
+        "Ghast$$RandomFloatAroundGoal" => GHAST_FLOAT,
+        "Ghast$$GhastLookGoal" => GHAST_LOOK,
+        "Phantom$$PhantomCircleAroundAnchorGoal" => PHANTOM_CIRCLE,
         _ => raider_goal(class),
     }
 }
@@ -188,6 +194,24 @@ priv fn rider_id(slots: [SessionSlot], host: WorldHost, id: i32) -> i32 {
     for s in slots { if s.active && s.conn.seated_on == id { return s.conn.entity_id } }
     for (rider, mount) in host.mech.riders.view_of() { if mount == id { return rider } }
     0
+}
+
+/// @derived net/minecraft/world/entity/monster/Phantom$PhantomCircleAroundAnchorGoal.selectNext
+priv fn phantom_select_next(mut host: WorldHost, mi: u64, mut w: Walk) {
+    if !w.phantom_has_anchor {
+        let p = feet_of(host, mi)
+        w.phantom_anchor = [p.x, p.y, p.z]
+        w.phantom_has_anchor = true
+        set_mob_tag(mut host, mi, "AX", anvil.NbtTag.Int { v: p.x })
+        set_mob_tag(mut host, mi, "AY", anvil.NbtTag.Int { v: p.y })
+        set_mob_tag(mut host, mi, "AZ", anvil.NbtTag.Int { v: p.z })
+    }
+    w.phantom_angle += w.phantom_cw * 15.0f32 * (std.f64.PI.to_f32() / 180.0f32)
+    let tx: f64 = w.phantom_anchor[0u64].to_f64() + (w.phantom_dist * game_cos(w.phantom_angle)).to_f64()
+    let ty: f64 = w.phantom_anchor[1u64].to_f64() + (-4.0f32 + w.phantom_height).to_f64()
+    let tz: f64 = w.phantom_anchor[2u64].to_f64() + (w.phantom_dist * game_sin(w.phantom_angle)).to_f64()
+    w.phantom_target = [tx, ty, tz]
+    w.phantom_has_target = true
 }
 
 /// @derived net/minecraft/world/entity/ai/goal/ClimbOnTopOfPowderSnowGoal.canUse
@@ -662,6 +686,37 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         m.grazing = 2
         return true
     }
+    if g.sort == GHAST_LOOK { return true }
+    if g.sort == PHANTOM_CIRCLE {
+        if !g.running {
+            m.walk.phantom_dist = 5.0f32 + next_float(mut dice) * 10.0f32
+            m.walk.phantom_height = -4.0f32 + next_float(mut dice) * 9.0f32
+            m.walk.phantom_cw = if java_next_int(mut dice, 2) != 0 { 1.0f32 } else { -1.0f32 }
+            phantom_select_next(mut host, mi, mut m.walk)
+        }
+        return true
+    }
+    if g.sort == GHAST_FLOAT {
+        if g.running { return false }
+        let mv = host.mobs.mobs.view_of()
+        let (gx, gy, gz): (f64, f64, f64) = (mv.x[mi], mv.y[mi], mv.z[mi])
+        let needs: bool = if m.walk.op != MOVE_TO {
+            true
+        } else {
+            let dx = m.walk.wanted[0u64] - gx
+            let dy = m.walk.wanted[1u64] - gy
+            let dz = m.walk.wanted[2u64] - gz
+            let d2 = dx * dx + dy * dy + dz * dz
+            d2 < 1.0 || d2 > 3600.0
+        }
+        if !needs { return false }
+        let rx = gx + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+        let ry = gy + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+        let rz = gz + ((next_float(mut dice) * 2.0f32 - 1.0f32) * 16.0f32).to_f64()
+        m.walk.wanted = [rx, ry, rz]
+        m.walk.op = MOVE_TO
+        return true
+    }
     if g.sort == CLIMB_SNOW { return climbs_snow(host, mi) }
     if g.sort == BUCK {
         let rider = rider_id(slots, host, m.id)
@@ -920,6 +975,52 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         return
     }
     if g.sort == MOVE_VILLAGE || g.sort == SHOULDER || g.sort == CAT_RELAX || g.sort == BREATH_AIR || g.sort == FOLLOW_BOAT || g.sort == PANDA_BREED || g.sort == PANDA_AVOID || g.sort == PANDA_LIE || g.sort == PANDA_SNEEZE || g.sort == BEE_HIVE || g.sort == BEE_FLOWER || g.sort == WITHER_IDLE || g.sort == TRIDENT || g.sort == DROWNED_BEACH || g.sort == DROWNED_SWIM_UP || g.sort == CAST_SPELL || g.sort == WOLOLO || g.sort == BLINDNESS_SPELL || g.sort == TRADE_PLAYER || g.sort == SWIM_PLAYER || g.sort == ENDERMAN_LEAVE || g.sort == FOX_FACEPLANT || g.sort == FOX_STALK || g.sort == FOX_POUNCE || g.sort == FOX_SLEEP || g.sort == SILVERFISH_WAKE || g.sort == BREAK_DOOR || g.sort == OPEN_DOOR || g.sort == MOVE_TARGET || g.sort == EVOKER_SPELL || g.sort == GUARDIAN_BEAM || g.sort == BLAZE_ATTACK || g.sort == GHAST_FIREBALL || g.sort == BOW_ATTACK || g.sort == DOLPHIN_TREASURE || g.sort == DOLPHIN_PLAY || g.sort == BEE_POLLINATE || g.sort == BEE_HIVE_GO || g.sort == BEE_CROP || g.sort == PANDA_SIT || g.sort == PANDA_ROLL || g.sort == FOX_ITEMS || g.sort == FOX_BERRIES || g.sort == CROSSBOW_ATTACK || g.sort == SHULKER_ATTACK || g.sort == SHULKER_PEEK || g.sort == VEX_CHARGE || g.sort == PHANTOM_ATTACK || g.sort == TURTLE_EGG || g.sort == TURTLE_WATER || g.sort == TURTLE_HOME || g.sort == TURTLE_TRAVEL || g.sort == RABBIT_GARDEN || g.sort == STRIDER_LAVA || g.sort == PUFFER_PUFF { return }
+    if g.sort == GHAST_LOOK {
+        let yaw_deg: f32 = if m.target != 0 && sighted_again(slots, host, m.target) is .Some(at) && far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 4096.0 {
+            let mv_l = host.mobs.mobs.view_of()
+            (0.0 - game_atan2(at.x - mv_l.x[mi], at.z - mv_l.z[mi]) * 57.2957763671875).to_f32()
+        } else {
+            let mv_l = host.mobs.mobs.view_of()
+            (0.0 - game_atan2(mv_l.vx[mi], mv_l.vz[mi]) * 57.2957763671875).to_f32()
+        }
+        let mv_y = host.mobs.mobs.view_of_mut()
+        mv_y.yaw[mi] = yaw_deg
+        m.body = yaw_deg
+        m.head = yaw_deg
+        return
+    }
+    if g.sort == PHANTOM_CIRCLE {
+        let dice = mob_dice(host, mi)
+        if java_next_int(mut dice, 350) == 0 {
+            m.walk.phantom_height = -4.0f32 + next_float(mut dice) * 9.0f32
+        }
+        if java_next_int(mut dice, 250) == 0 {
+            m.walk.phantom_dist += 1.0f32
+            if m.walk.phantom_dist > 15.0f32 {
+                m.walk.phantom_dist = 5.0f32
+                m.walk.phantom_cw = 0.0f32 - m.walk.phantom_cw
+            }
+        }
+        if java_next_int(mut dice, 450) == 0 {
+            m.walk.phantom_angle = next_float(mut dice) * 2.0f32 * std.f64.PI.to_f32()
+            phantom_select_next(mut host, mi, mut m.walk)
+        }
+        let pos = brain_feet(host, mi)
+        if far_apart(pos, m.walk.phantom_target) < 4.0 {
+            phantom_select_next(mut host, mi, mut m.walk)
+        }
+        if m.walk.phantom_target[1u64] < pos[1u64] && !mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: floor_f64_i32(pos[0u64]), y: floor_f64_i32(pos[1u64]) - 1, z: floor_f64_i32(pos[2u64]) })) {
+            m.walk.phantom_height = std.f32.max(1.0f32, m.walk.phantom_height)
+            phantom_select_next(mut host, mi, mut m.walk)
+        }
+        if m.walk.phantom_target[1u64] > pos[1u64] && !mc_world.is_air_state(get_block_or_air(host, mc_world.BlockPos { x: floor_f64_i32(pos[0u64]), y: floor_f64_i32(pos[1u64]) + 1, z: floor_f64_i32(pos[2u64]) })) {
+            m.walk.phantom_height = std.f32.min(-1.0f32, m.walk.phantom_height)
+            phantom_select_next(mut host, mi, mut m.walk)
+        }
+        keep_dice(mut host, mi, dice)
+        return
+    }
+    if g.sort == GHAST_FLOAT { return }
     if g.sort == CLIMB_SNOW { m.swim_jump = true; return }
     if g.sort == BUCK {
         if mob_roll(mut host, mi, 25) == 0 { m.bucking = g.seen }

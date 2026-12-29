@@ -28,6 +28,18 @@ pub struct Walk {
     pub up: f32 = 0.0f32
     /// The block the path was asked to.
     pub target: [i32; 3] = [0; 3]
+    /// Cooldown ticks for `GhastMoveControl`.
+    pub float_wait: i32 = 0
+    /// Orbit state for `PhantomCircleAroundAnchorGoal` and `PhantomMoveControl`.
+    pub phantom_angle: f32 = 0.0f32
+    pub phantom_dist: f32 = 0.0f32
+    pub phantom_height: f32 = 0.0f32
+    pub phantom_cw: f32 = 1.0f32
+    pub phantom_speed: f32 = 0.1f32
+    pub phantom_anchor: [i32; 3] = [0; 3]
+    pub phantom_has_anchor: bool = false
+    pub phantom_target: [f64; 3] = [0.0; 3]
+    pub phantom_has_target: bool = false
 }
 
 /// @derived net/minecraft/world/entity/ai/navigation/PathNavigation.isDone
@@ -406,6 +418,8 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
     let (x, y, z, kind): (f64, f64, f64, u8) = (mv.x[mi], mv.y[mi], mv.z[mi], mv.kind[mi])
     let yaw: f32 = mv.yaw[mi]
     let grounded: bool = mv.on_ground[mi] != 0u8
+    let wet_now: bool = mv.wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+    let young: bool = mv.age[mi] < 0
     let mob_name: str = mc_tick.mob_kind_name(kind)
     // @derived net/minecraft/world/entity/ai/control/FlyingMoveControl.tick
     if mob_name == "allay" || mob_name == "bee" || mob_name == "parrot" || mob_name == "wither" {
@@ -446,6 +460,119 @@ pub fn walk_steer(mut host: WorldHost, mut w: Walk, mi: u64) -> bool {
         } else {
             w.up = 0.0f32
         }
+        return false
+    }
+    // @derived net/minecraft/world/entity/monster/Phantom$PhantomMoveControl.tick
+    if mob_name == "phantom" {
+        w.up = 0.0f32
+        w.forward = 0.0f32
+        if w.phantom_has_target {
+            let fx: f32 = (w.phantom_target[0u64] - x).to_f32()
+            let fy: f32 = (w.phantom_target[1u64] - y).to_f32()
+            let fz: f32 = (w.phantom_target[2u64] - z).to_f32()
+            let d: f64 = std.f64.sqrt((fx * fx + fz * fz).to_f64())
+            if std.f64.abs(d) > 1.0e-5 {
+                let e: f64 = 1.0 - std.f64.abs(fy.to_f64()) * 0.699999988079071 / d
+                let f: f32 = (fx.to_f64() * e).to_f32()
+                let g: f32 = (fz.to_f64() * e).to_f32()
+                let d2: f64 = std.f64.sqrt((f * f + g * g).to_f64())
+                let h: f64 = std.f64.sqrt((f * f + g * g + fy * fy).to_f64())
+                let old_yaw: f32 = yaw
+                let k: f32 = game_atan2(g.to_f64(), f.to_f64()).to_f32()
+                let l: f32 = wrap_degrees(yaw + 90.0f32)
+                let mm: f32 = wrap_degrees(k * 57.2957763671875f32)
+                let new_yaw: f32 = turned_towards(l, mm, 4.0f32) - 90.0f32
+                let diff: f32 = std.f32.abs(wrap_degrees(new_yaw - old_yaw))
+                if diff < 3.0f32 {
+                    let step_s: f32 = 0.005f32 * (1.8f32 / w.phantom_speed)
+                    w.phantom_speed = if w.phantom_speed < 1.8f32 { std.f32.min(1.8f32, w.phantom_speed + step_s) } else { std.f32.max(1.8f32, w.phantom_speed - step_s) }
+                } else {
+                    w.phantom_speed = if w.phantom_speed < 0.2f32 { std.f32.min(0.2f32, w.phantom_speed + 0.025f32) } else { std.f32.max(0.2f32, w.phantom_speed - 0.025f32) }
+                }
+                let pitch_deg: f32 = (0.0 - game_atan2(0.0 - fy.to_f64(), d2) * 57.29577951308232).to_f32()
+                let o: f32 = new_yaw + 90.0f32
+                let rad: f32 = std.f64.PI.to_f32() / 180.0f32
+                let px: f64 = (w.phantom_speed * game_cos(o * rad)).to_f64() * std.f64.abs(f.to_f64() / h)
+                let pz: f64 = (w.phantom_speed * game_sin(o * rad)).to_f64() * std.f64.abs(g.to_f64() / h)
+                let py: f64 = (w.phantom_speed * game_sin(pitch_deg * rad)).to_f64() * std.f64.abs(fy.to_f64() / h)
+                let pmv = host.mobs.mobs.view_of_mut()
+                pmv.yaw[mi] = new_yaw
+                pmv.pitch[mi] = pitch_deg
+                pmv.vx[mi] += (px - pmv.vx[mi]) * 0.2
+                pmv.vy[mi] += (py - pmv.vy[mi]) * 0.2
+                pmv.vz[mi] += (pz - pmv.vz[mi]) * 0.2
+            }
+        }
+        return false
+    }
+    // @derived net/minecraft/world/entity/monster/Ghast$GhastMoveControl.tick
+    if mob_name == "ghast" {
+        w.up = 0.0f32
+        w.forward = 0.0f32
+        if w.op == MOVE_TO {
+            let due: bool = w.float_wait <= 0
+            w.float_wait -= 1
+            if due {
+                let dice = mob_dice(host, mi)
+                w.float_wait += java_next_int(mut dice, 5) + 2
+                keep_dice(mut host, mi, dice)
+                let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
+                let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                if d > 1.0e-7 {
+                    let (nx, ny, nz): (f64, f64, f64) = (dx / d, dy / d, dz / d)
+                    let steps: i32 = std.f64.ceil(d).to_i64().to_i32()
+                    let body: Box = box_at(x, y, z, mob_width(kind) / 2.0, mob_height(kind))
+                    let clear: bool = true
+                    for s in 1i32..steps {
+                        let shifted_box: Box = shifted(body, [nx * s.to_f64(), ny * s.to_f64(), nz * s.to_f64()])
+                        if !solids_in(host, DIM_OVERWORLD, shifted_box).is_empty() {
+                            clear = false
+                            break
+                        }
+                    }
+                    if clear {
+                        let push_g = host.mobs.mobs.view_of_mut()
+                        push_g.vx[mi] += nx * 0.1
+                        push_g.vy[mi] += ny * 0.1
+                        push_g.vz[mi] += nz * 0.1
+                    } else {
+                        w.op = MOVE_WAITS
+                    }
+                }
+            }
+        }
+        return false
+    }
+    // @derived net/minecraft/world/entity/animal/Turtle$TurtleMoveControl.tick
+    if mob_name == "turtle" {
+        w.up = 0.0f32
+        if wet_now {
+            let up = host.mobs.mobs.view_of_mut()
+            up.vy[mi] += 0.005
+            if young { w.forward = std.f32.max(w.forward / 3.0f32, 0.06f32) }
+        } else if grounded {
+            w.forward = std.f32.max(w.forward / 2.0f32, 0.06f32)
+        }
+        if w.op == MOVE_TO && !walk_done(w) {
+            w.op = MOVE_WAITS
+            let (dx, dy, dz): (f64, f64, f64) = (w.wanted[0u64] - x, w.wanted[1u64] - y, w.wanted[2u64] - z)
+            let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist < 1.0e-5 {
+                w.forward = 0.0f32
+                return false
+            }
+            let wanted: f32 = (game_atan2(dz, dx) * 57.2957763671875).to_f32() - 90.0f32
+            let turned: f32 = turned_towards(yaw, wanted, 90.0f32)
+            if turned < 0.0f32 { turned += 360.0f32 } else if turned > 360.0f32 { turned -= 360.0f32 }
+            let turn = host.mobs.mobs.view_of_mut()
+            turn.yaw[mi] = turned
+            w.forward = w.forward + (speed - w.forward) * 0.125f32
+            if wet_now {
+                turn.vy[mi] += w.forward.to_f64() * (dy / dist) * 0.1
+            }
+            return false
+        }
+        w.forward = 0.0f32
         return false
     }
     w.up = 0.0f32
