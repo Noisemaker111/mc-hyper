@@ -1,5 +1,6 @@
 // The packs door two is measured on, each installed once from its public download links and copied fresh for every run.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -22,10 +23,25 @@ export const packs = (): Pack[] => readdirSync(join(HERE, "packs")).sort().map((
 export type Recorded = { at: string; plan: Plan; runs: Seen[]; saved: [string, string][]; javaCpuSeconds: number };
 export const recordingOf = (pack: string) => join(HERE, "recordings", pack);
 
-/** The pack as its host installs it: downloads only, nothing any server has run on. */
+/** The pack as its host installs it: downloads only, nothing any server has run on. Validated by content stamp, not just name/eula. */
 export async function installed(pack: Pack): Promise<string> {
   const dir = join(CACHE, "packs", pack.name);
-  if (existsSync(join(dir, "eula.txt"))) return dir;
+  const stampFile = join(dir, ".pack-stamp");
+  const from = pack.files ? undefined : await resolvePack(`pack:${pack.from}`.slice(5));
+  const h = createHash("sha256").update(JSON.stringify(pack)).update("\0");
+  if (from) {
+    h.update(from).update("\0");
+    const modsDir = join(from, "mods");
+    if (existsSync(modsDir)) {
+      const names = pack.mods === "all" ? readdirSync(modsDir).sort() : [...(pack.mods ?? [])].sort();
+      for (const name of names) {
+        const p = join(modsDir, name);
+        h.update(name).update("\0").update(existsSync(p) ? String(statSync(p).size) : "missing").update("\0");
+      }
+    }
+  }
+  const stamp = h.digest("hex").slice(0, 20);
+  if (existsSync(join(dir, "eula.txt")) && existsSync(stampFile) && readFileSync(stampFile, "utf8") === stamp) return dir;
   const part = `${dir}.${process.pid}`;
   rmSync(part, { recursive: true, force: true });
   mkdirSync(join(part, "mods"), { recursive: true });
@@ -39,17 +55,18 @@ export async function installed(pack: Pack): Promise<string> {
     rmSync(manifest);
     writeFileSync(join(part, "fabric-server-launcher.properties"), "serverJar=server.jar\n");
   } else {
-    const from = await resolvePack(`pack:${pack.from}`.slice(5));
-    linkTree(join(from, "libraries"), join(part, "libraries"));
-    const names = pack.mods === "all" ? readdirSync(join(from, "mods")) : pack.mods!;
+    linkTree(join(from!, "libraries"), join(part, "libraries"));
+    const names = pack.mods === "all" ? readdirSync(join(from!, "mods")) : pack.mods!;
     const scratch = join(part, "all-mods");
-    linkTree(join(from, "mods"), scratch);
+    linkTree(join(from!, "mods"), scratch);
     for (const name of names) renameSync(join(scratch, name), join(part, "mods", name));
     rmSync(scratch, { recursive: true });
-    if (pack.mods === "all") for (const d of ["config", "defaultconfigs", "kubejs", "datapacks", "local"]) if (existsSync(join(from, d))) cpSync(join(from, d), join(part, d), { recursive: true });
+    if (pack.mods === "all") for (const d of ["config", "defaultconfigs", "kubejs", "datapacks", "local"]) if (existsSync(join(from!, d))) cpSync(join(from!, d), join(part, d), { recursive: true });
   }
   writeFileSync(join(part, "eula.txt"), "eula=true\n");
+  writeFileSync(join(part, ".pack-stamp"), stamp);
   mkdirSync(dirname(dir), { recursive: true });
+  rmSync(dir, { recursive: true, force: true });
   renameSync(part, dir);
   return dir;
 }

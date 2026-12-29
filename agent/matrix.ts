@@ -7,10 +7,10 @@
 //   bun agent/matrix.ts speed <target> [--pairs 2] [--jar path] [--out file.json] [--json]
 //   bun agent/matrix.ts sum <dir>
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { freemem, homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { folder, installed, javaFor, stacks, type Stack } from "../truth-pack/server/folders.ts";
@@ -18,6 +18,7 @@ import { packPrepare, resolvePack } from "../tools/lib/pack.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const PACKS_DIR = join(homedir(), ".mmt", "packs");
+const MATRIX_CACHE = join(homedir(), ".cache", "mc-hyper", "dropin-matrix");
 
 type TargetSpec =
   | { kind: "stack"; era: string; stack: () => Stack; heapGb: number; silenceSec: number }
@@ -60,16 +61,26 @@ const TARGETS: Record<string, TargetSpec> = {
   },
 };
 
-async function freePort(): Promise<number> {
-  for (let p = 26400; p < 26700; p++) {
+async function freePorts(count: number): Promise<number[]> {
+  const out: number[] = [];
+  for (let p = 26400; p < 26700 && out.length < count; p++) {
     const busy = await new Promise<boolean>((res) => {
       const s = connect({ host: "127.0.0.1", port: p });
       s.once("connect", () => { s.destroy(); res(true); });
       s.once("error", () => res(false));
     });
-    if (!busy) return p;
+    if (!busy) out.push(p);
   }
-  throw new Error("no free port in 26400-26699");
+  if (out.length < count) throw new Error(`need ${count} free port(s) in 26400-26699, found ${out.length}`);
+  return out;
+}
+
+function availableMemGb(): number {
+  try {
+    const m = /MemAvailable:\s+(\d+)/.exec(readFileSync("/proc/meminfo", "utf8"));
+    if (m) return Number(m[1]) / 1024 / 1024;
+  } catch { /* non-Linux */ }
+  return freemem() / (1024 ** 3);
 }
 
 function launchArgs(dir: string, loader: string): string[] {
@@ -137,19 +148,31 @@ async function fetchChecked(url: string, dest: string, sha1: string) {
   if (existsSync(dest)) return;
   mkdirSync(dirname(dest), { recursive: true });
   const part = `${dest}.${crypto.randomUUID()}`;
-  const r = spawnSync("curl", ["-fsSL", "--retry", "3", "-A", "mc-hyper/1.0 (https://github.com/Noisemaker111/mc-hyper)", "-o", part, url], { encoding: "utf8" });
-  if (r.status !== 0) throw new Error(`${url}: ${r.stderr}`);
+  const proc = Bun.spawn(["curl", "-fsSL", "--retry", "3", "-A", "mc-hyper/1.0 (https://github.com/Noisemaker111/mc-hyper)", "-o", part, url], { stdout: "ignore", stderr: "pipe" });
+  const code = await proc.exited;
+  if (code !== 0) {
+    const err = await new Response(proc.stderr).text();
+    rmSync(part, { force: true });
+    throw new Error(`${url}: ${err}`);
+  }
   const got = createHash("sha1").update(readFileSync(part)).digest("hex");
   if (got !== sha1) { rmSync(part, { force: true }); throw new Error(`${url}: sha1 ${got} != ${sha1}`); }
-  cpSync(part, dest);
-  rmSync(part, { force: true });
+  renameSync(part, dest);
+}
+
+async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) await fn(items[i++]!);
+  }));
 }
 
 /** Installs a Modrinth .mrpack Fabric server once into ~/.mmt/packs/<name>/server, verifying every file by SHA-1. */
 async function resolveMrpack(spec: Extract<TargetSpec, { kind: "mrpack" }>): Promise<string> {
   const base = join(PACKS_DIR, spec.pack);
   const server = join(base, "server");
-  if (existsSync(join(server, "fabric-server-launch.jar")) && existsSync(join(server, "mods"))) return server;
+  const stampFile = join(server, ".mrpack-stamp");
+  if (existsSync(join(server, "fabric-server-launch.jar")) && existsSync(stampFile) && readFileSync(stampFile, "utf8") === spec.sha1) return server;
   rmSync(server, { recursive: true, force: true });
   mkdirSync(server, { recursive: true });
   const mrpack = join(base, "pack.mrpack");
@@ -166,24 +189,51 @@ async function resolveMrpack(spec: Extract<TargetSpec, { kind: "mrpack" }>): Pro
     if (!fabricVer) throw new Error(`${spec.pack}: no fabric-loader dependency in modrinth.index.json`);
     const fabricBase = stacks()["fabric-1.21.1"]!;
     const installer = join(base, "fabric-installer.jar");
-    await fetchChecked(fabricBase.installer!.url, installer, fabricBase.installer!.hash);
-    await fetchChecked(fabricBase.server.url, join(server, "server.jar"), fabricBase.server.hash);
+    await Promise.all([
+      fetchChecked(fabricBase.installer!.url, installer, fabricBase.installer!.hash),
+      fetchChecked(fabricBase.server.url, join(server, "server.jar"), fabricBase.server.hash),
+    ]);
     const inst = spawnSync(javaFor(spec.mc), ["-jar", installer, "server", "-dir", server, "-mcversion", spec.mc, "-loader", fabricVer], { cwd: server, encoding: "utf8" });
     if (inst.status !== 0) throw new Error(`fabric installer failed:\n${(inst.stdout + inst.stderr).slice(-2000)}`);
-    for (const f of index.files) {
-      if (f.env?.server === "unsupported" || !f.downloads[0]) continue;
-      await fetchChecked(f.downloads[0], join(server, f.path), f.hashes.sha1);
-    }
+    const toFetch = index.files.filter((f) => f.env?.server !== "unsupported" && Boolean(f.downloads[0]));
+    await mapLimit(toFetch, 8, (f) => fetchChecked(f.downloads[0]!, join(server, f.path), f.hashes.sha1));
     for (const ov of ["overrides", "server-overrides"]) {
       if (existsSync(join(unpacked, ov))) cpSync(join(unpacked, ov), server, { recursive: true, force: true });
     }
+    writeFileSync(stampFile, spec.sha1);
   } finally {
     rmSync(unpacked, { recursive: true, force: true });
   }
   return server;
 }
 
-async function prepareDir(spec: TargetSpec, dir: string, port: number, jar?: string): Promise<{ java: string; launch: string[]; modCount: number }> {
+type PreparedBase = { srcDir?: string; java: string; loader: string; baseHash: string };
+
+/** Installs immutable pack/stack once before any server boot and returns a content hash for safe stock-baseline caching. */
+async function ensureBase(spec: TargetSpec): Promise<PreparedBase> {
+  if (spec.kind === "stack") {
+    const s = spec.stack();
+    installed(s);
+    const java = javaFor(s.mc);
+    const baseHash = createHash("sha256").update(JSON.stringify(s)).update("\0").update(java).digest("hex").slice(0, 20);
+    return { java, loader: s.loader, baseHash };
+  }
+  const srcDir = spec.kind === "pack" ? await resolvePack(spec.pack) : await resolveMrpack(spec);
+  const java = javaFor(spec.mc);
+  const h = createHash("sha256").update(spec.pack).update("\0").update(java).update("\0");
+  if (spec.kind === "mrpack") h.update(spec.sha1);
+  else {
+    const modsDir = join(srcDir, "mods");
+    if (existsSync(modsDir)) {
+      for (const f of readdirSync(modsDir).sort()) {
+        h.update(f).update("\0").update(String(statSync(join(modsDir, f)).size)).update("\0");
+      }
+    }
+  }
+  return { srcDir, java, loader: spec.kind === "mrpack" ? "fabric" : "neoforge", baseHash: h.digest("hex").slice(0, 20) };
+}
+
+async function prepareDir(spec: TargetSpec, base: PreparedBase, dir: string, port: number, jar?: string): Promise<{ java: string; launch: string[]; modCount: number }> {
   const settings: Record<string, string | number | boolean> = {
     "server-port": port,
     "server-ip": "127.0.0.1",
@@ -198,22 +248,13 @@ async function prepareDir(spec: TargetSpec, dir: string, port: number, jar?: str
     "max-players": 4,
     "sync-chunk-writes": false,
   };
-  let java: string;
-  let loader = "neoforge";
   if (spec.kind === "stack") {
-    const s = spec.stack();
-    loader = s.loader;
-    installed(s);
-    folder(s, dir, settings, "matrixBot");
-    java = javaFor(s.mc);
+    folder(spec.stack(), dir, settings, "matrixBot");
   } else {
-    const src = spec.kind === "pack" ? await resolvePack(spec.pack) : await resolveMrpack(spec);
-    loader = spec.kind === "mrpack" ? "fabric" : "neoforge";
     mkdirSync(dir, { recursive: true });
-    await packPrepare(src)(dir);
+    await packPrepare(base.srcDir!)(dir);
     writeFileSync(join(dir, "eula.txt"), "eula=true\n");
     writeFileSync(join(dir, "server.properties"), Object.entries(settings).map(([k, v]) => `${k}=${v}\n`).join(""));
-    java = javaFor(spec.mc);
   }
   mkdirSync(join(dir, "mods"), { recursive: true });
   const modCount = readdirSync(join(dir, "mods")).filter((f) => f.endsWith(".jar")).length;
@@ -221,14 +262,13 @@ async function prepareDir(spec: TargetSpec, dir: string, port: number, jar?: str
     // Drop the identical mc-hyper.jar directly into mods/ — NEVER pass -javaagent.
     cpSync(jar, join(dir, "mods", "mc-hyper.jar"));
   }
-  return { java, launch: launchArgs(dir, loader), modCount };
+  return { java: base.java, launch: launchArgs(dir, base.loader), modCount };
 }
 
-async function runOnce(name: string, spec: TargetSpec, mode: "stock" | "dropin", jar?: string, gameplay = false): Promise<{ run: SideRun; modCount: number }> {
+async function runOnce(name: string, spec: TargetSpec, base: PreparedBase, mode: "stock" | "dropin", port: number, jar?: string, gameplay = false): Promise<{ run: SideRun; modCount: number }> {
   const dir = mkdtempSync(join(tmpdir(), `mchyper-matrix-${name}-${mode}-`));
-  const port = await freePort();
   try {
-    const { java, launch, modCount } = await prepareDir(spec, dir, port, mode === "dropin" ? jar : undefined);
+    const { java, launch, modCount } = await prepareDir(spec, base, dir, port, mode === "dropin" ? jar : undefined);
     const argv = [java, `-Xms1G`, `-Xmx${spec.heapGb}G`, "-Djava.awt.headless=true", ...launch];
     const t0 = performance.now();
     const proc = Bun.spawn(argv, { cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -371,6 +411,7 @@ const { values: opts, positionals } = parseArgs({
     out: { type: "string" },
     pairs: { type: "string", default: "2" },
     json: { type: "boolean", default: false },
+    "no-cache": { type: "boolean", default: false },
   },
 });
 
@@ -410,9 +451,53 @@ const jarPath = resolve(opts.jar ?? process.env.MCHYPER_JAR ?? join(ROOT, "build
 if (!existsSync(jarPath)) throw new Error(`missing drop-in jar: ${jarPath} (run: bun agent/build.ts build)`);
 const jarSha1 = createHash("sha1").update(readFileSync(jarPath)).digest("hex").slice(0, 12);
 
+const base = await ensureBase(spec);
+
 if (cmd === "check") {
-  const { run: stock, modCount } = await runOnce(targetName!, spec, "stock");
-  const { run: dropin } = await runOnce(targetName!, spec, "dropin", jarPath);
+  // Stock baseline depends only on the immutable pack/stack + JDK, never on mc-hyper.jar; cache passing baselines across runs.
+  const noCache = Boolean(opts["no-cache"] || process.env.MATRIX_NO_CACHE);
+  const stockCacheKey = createHash("sha256").update(targetName!).update("\0").update(base.baseHash).update("\0").update(String(spec.heapGb)).digest("hex").slice(0, 20);
+  const stockCacheFile = join(MATRIX_CACHE, `stock-${targetName}-${stockCacheKey}.json`);
+  let cachedStock: { run: SideRun; modCount: number } | undefined;
+  if (!noCache && existsSync(stockCacheFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(stockCacheFile, "utf8")) as { run: SideRun; modCount: number };
+      if (parsed.run?.started && parsed.run?.stoppedCleanly) cachedStock = parsed;
+    } catch { /* ignore corrupt cache */ }
+  }
+  let stock: SideRun;
+  let dropin: SideRun;
+  let modCount: number;
+  if (cachedStock) {
+    const [dropPort] = await freePorts(1);
+    const d = await runOnce(targetName!, spec, base, "dropin", dropPort!, jarPath);
+    stock = cachedStock.run;
+    dropin = d.run;
+    modCount = d.modCount;
+  } else {
+    const [stockPort, dropPort] = await freePorts(2);
+    const parallel = availableMemGb() >= spec.heapGb * 2 + 1.5;
+    let sRes: { run: SideRun; modCount: number };
+    let dRes: { run: SideRun; modCount: number };
+    if (parallel) {
+      [sRes, dRes] = await Promise.all([
+        runOnce(targetName!, spec, base, "stock", stockPort!),
+        runOnce(targetName!, spec, base, "dropin", dropPort!, jarPath),
+      ]);
+    } else {
+      sRes = await runOnce(targetName!, spec, base, "stock", stockPort!);
+      dRes = await runOnce(targetName!, spec, base, "dropin", dropPort!, jarPath);
+    }
+    stock = sRes.run;
+    dropin = dRes.run;
+    modCount = sRes.modCount;
+    if (!noCache && stock.started && stock.stoppedCleanly) {
+      mkdirSync(MATRIX_CACHE, { recursive: true });
+      const tmp = `${stockCacheFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ run: stock, modCount }));
+      renameSync(tmp, stockCacheFile);
+    }
+  }
   const stockSet = new Set(stock.errors);
   const newErrors = dropin.errors.filter((e) => !stockSet.has(e));
   const attached = Boolean(dropin.startedFrom) && !dropin.notRunning && !dropin.engineOff;
@@ -461,8 +546,9 @@ if (cmd === "speed") {
   for (let i = 0; i < n; i++) {
     const first = i % 2 === 0 ? "stock" : "dropin";
     const second = first === "stock" ? "dropin" : "stock";
-    const r1 = await runOnce(targetName!, spec, first, jarPath, true);
-    const r2 = await runOnce(targetName!, spec, second, jarPath, true);
+    const [p1, p2] = await freePorts(2);
+    const r1 = await runOnce(targetName!, spec, base, first, p1!, jarPath, true);
+    const r2 = await runOnce(targetName!, spec, base, second, p2!, jarPath, true);
     modCount = r1.modCount;
     const stock = first === "stock" ? r1.run : r2.run;
     const dropin = first === "dropin" ? r1.run : r2.run;
