@@ -154,10 +154,21 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             .Some(Feat { trigger, item: held_item(held, host.books), who: [("entity", [move met])] })
         },
         "using_item" => {
-            let _ = asked_seen(mut host, who, 0.0)
-            if host.mobs.find_index_by_id(asked_helper(mut host, who, 0.0, 3.0)) is .Some(_) {}
+            let eid: i32 = asked_helper(mut host, who, 0.0, 3.0)
+            if eid != 0 && asked_word(words, "looked-at") == "1" {
+                let h: f64 = if mc_world.entity_number(who) is .Some(tid) { mc_world.kind_height(tid) } else { 1.0 }
+                let dy: f64 = (h * 0.5) - 1.62
+                slots[0u64].conn.yaw = 0.0f32
+                slots[0u64].conn.pitch = (-std.f64.atan2(dy, 3.0) * (180.0 / std.f64.PI)).to_f32()
+            }
             slots[0u64].conn.hotbar[0u64] = held
             .Some(Feat { trigger, item: held_item(held, host.books) })
+        },
+        "tame_animal" => {
+            let met: Seen = asked_seen(mut host, who, 2.0)
+            let coat: str = asked_word(words, "coat")
+            if !coat.is_empty() { met.tags.set("variant", anvil.NbtTag.String { v: "minecraft:$coat" }) }
+            .Some(Feat { trigger, who: [("entity", [move met])] })
         },
         "bred_animals" => {
             let kinds = who.split(",")
@@ -172,7 +183,14 @@ priv fn asked_feat(mut host: WorldHost, mut slots: Vec<SessionSlot>, words: Vec<
             let rides: str = asked_word(words, "rides")
             if !rides.is_empty() {
                 let eid: i32 = asked_helper(mut host, rides, 0.0, 0.0)
-                if eid != 0 { slots[0u64].conn.seated_on = eid }
+                if eid != 0 {
+                    slots[0u64].conn.seated_on = eid
+                    let with_mob: str = asked_word(words, "with")
+                    if !with_mob.is_empty() {
+                        let companion: i32 = asked_helper(mut host, with_mob, 0.0, 0.0)
+                        if companion != 0 { host.mech.riders.push((companion, eid)) }
+                    }
+                }
             }
             .Some(Feat { trigger })
         },
