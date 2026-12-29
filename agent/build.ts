@@ -116,14 +116,15 @@ async function dropin(engineJar: string): Promise<string> {
   fresh(classes);
   const javac = join(jdk(17), "bin", "javac");
   await $`${javac} --release 8 -Xlint:-options -nowarn -d ${stubs} ${javaFiles(join(src, "stubs"))}`;
-  // Boot runs on Java 8 as a -javaagent; the doors that start themselves need Java 16's Unix sockets.
-  await $`${javac} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${classes} -cp ${stubs} ${join(src, "launch", "mchyper", "launch", "Boot.java")}`;
+  // Boot and Forge 1.12.2 LaunchWrapper entrypoints run on Java 8; self-attach doors need Java 16+ Unix sockets.
+  await $`${javac} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${classes} -cp ${stubs} ${["Boot", "ForgeLegacyStart", "ForgeLegacyTransformer"].map((c) => join(src, "launch", "mchyper", "launch", `${c}.java`))}`;
   await $`${javac} --release 17 -encoding UTF-8 -nowarn -d ${classes} -cp ${classes}:${stubs} ${["Attach", "AttachFrom", "FabricStart", "ModLauncherStart"].map((c) => join(src, "launch", "mchyper", "launch", `${c}.java`))}`;
   cpSync(join(src, "launch-resources"), classes, { recursive: true });
   copyFileSync(engineJar, join(classes, "mc-hyper-engine.jar"));
   const mf = join(out, "mc-hyper.mf");
   writeFileSync(mf, [
     "Premain-Class: mchyper.launch.Boot", "Agent-Class: mchyper.launch.Boot", "Can-Retransform-Classes: true",
+    "FMLCorePlugin: mchyper.launch.ForgeLegacyStart", "FMLCorePluginContainsFMLMod: true",
     "Automatic-Module-Name: mchyper.launch", "Implementation-Title: mc-hyper", "",
   ].join("\n"));
   const jar = join(out, "mc-hyper.jar");
