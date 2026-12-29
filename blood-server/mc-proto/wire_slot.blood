@@ -70,6 +70,11 @@ priv fn is_bare_name(buf: [u8], pos: u64) -> bool fails { WireError } {
 ///
 /// @derived net/minecraft/world/item/ItemStack.createOptionalStreamCodec
 pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemStack, u64) fails { WireError } {
+    read_nested_stack(buf, pos, mut books, 0)?
+}
+
+priv fn read_nested_stack(buf: [u8], pos: u64, mut books: BookStore, depth: i32) -> (ItemStack, u64) fails { WireError } {
+    if depth > 32 { fail WireError.InvalidData }
     let data = ItemData {}
     let enchants: Vec<ItemEnchantment> = []
     let extras: Vec<(i32, Vec<u8>)> = []
@@ -127,11 +132,11 @@ pub fn read_wire_slot_full(buf: [u8], pos: u64, mut books: BookStore) -> (ItemSt
                 extras.push((comp_id, buf[from..cur].to_vec()))
             }
         } else if comp_id == COMPONENT_CHARGED_PROJECTILES {
-            let (shots, end) = read_wire_contents(buf, np1, mut books)?
+            let (shots, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
             books.load_shots(mut data, move shots)
             cur = end
         } else if comp_id == COMPONENT_CONTAINER {
-            let (held, end) = read_wire_contents(buf, np1, mut books)?
+            let (held, end) = read_wire_contents(buf, np1, mut books, depth + 1)?
             if books.extras.measuring && held.is_empty() {
                 extras.push((comp_id, buf[from..end].to_vec()))
             } else {

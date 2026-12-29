@@ -5,6 +5,8 @@ fn is_thrown(a: ArrowEntity) -> bool { a.thrown >= 0 || a.potion > 0 }
 
 fn shot_name(a: ArrowEntity) -> str {
     if a.trident { return "trident" }
+    if a.guidance is .Hook { .. } { return "fishing_bobber" }
+    if a.guidance is .Stronghold { .. } { return "eye_of_ender" }
     if !is_thrown(a) { return if a.glow_ticks > 0 { "spectral_arrow" } else { "arrow" } }
     if item_name_1211(a.item_id) == "fire_charge" { return "small_fireball" }
     if a.thrown == ENTITY_TYPE_THROWN_POTION || a.thrown < 0 && a.potion > 0 { return "potion" }
@@ -18,7 +20,7 @@ fn shot_type(a: ArrowEntity) -> i32 {
 }
 
 fn shown_projectile(a: ArrowEntity) -> Option<ItemStack> {
-    if !is_thrown(a) || shot_name(a) == "wind_charge" { return .None }
+    if a.guidance is .Hook { .. } || !is_thrown(a) || shot_name(a) == "wind_charge" { return .None }
     let data = a.held
     data.potion = a.potion
     .Some(ItemStack { item_id: a.item_id, count: 1, data })
@@ -26,13 +28,18 @@ fn shown_projectile(a: ArrowEntity) -> Option<ItemStack> {
 
 /// @derived net/minecraft/world/entity/projectile/ThrowableItemProjectile.defineSynchedData
 priv fn thrown_data(a: ArrowEntity, books: BookStore) -> Option<Vec<u8>> {
+    if a.guidance is .Hook { line } { return if line.hooked == 0 && line.bite == 0 { .None } else { .Some(hook_data(a.entity_id, line)) } }
     let .Some(stack) = shown_projectile(a) else { return .None }
     let out = std.bytes.Bytes.with_capacity(32u64)
     write_varint(mut out, a.entity_id)
     out.push_byte(8u8)
     write_varint(mut out, 7)
     write_wire_slot(mut out, stack, books)
-    if a.fuse > 0 {
+    if a.guidance is .Glider {
+        out.push_byte(9u8)
+        write_varint(mut out, 20)
+        write_varint(mut out, a.owner + 1)
+    } else if a.fuse > 0 {
         out.push_byte(10u8)
         write_varint(mut out, 8)
         out.push_byte(1u8)

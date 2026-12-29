@@ -1,0 +1,312 @@
+/// A rod owns one hook. Only the cast uses up the thrower's statistic. Wear is decided when reeling in.
+namespace mc_proto
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub hooked: i32 = 0
+    pub floating: bool = false
+    pub luck: f32 = 0.0f32
+    pub lure: i32 = 0
+    pub wait: i32 = 0
+    pub approach: i32 = 0
+    pub bite: i32 = 0
+    pub open: bool = true
+    pub dry: i32 = 0
+    pub grounded: i32 = 0
+}
+
+/// @derived net/minecraft/world/item/FishingRodItem.use
+/// @derived net/minecraft/world/entity/projectile/FishingHook
+priv fn use_rod(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, held: ItemStack) -> str {
+    let owner = slots[si].conn.entity_id
+    let dim = slots[si].conn.dimension
+    for ai in 0u64..host.mech.arrows.len() {
+        let a = host.mech.arrows[ai]
+        if a.owner != owner { continue }
+        let .Hook { line } = a.guidance else { continue }
+        let cost = if near_hook(slots[si].conn, a) { reel_in(mut slots, si, mut host, a, held, line) } else { 0 }
+        wear_held(mut slots[si].conn, cost, a.entity_id, host.books)
+        remove_shot(mut slots, mut host, ai)
+        let pitch = 0.4f32 / (next_float(mut host.dice) * 0.4f32 + 0.8f32)
+        sound_at_player(mut slots, si, "entity.fishing_bobber.retrieve", SOURCE_NEUTRAL, 1.0f32, pitch)
+        return "CONSUME"
+    }
+    let .Some(kind) = mc_world.entity_number("fishing_bobber") else { return "FAIL" }
+    if host.mech.arrows.len() >= MAX_PROJECTILES { return "FAIL" }
+    let pitch = 0.4f32 / (next_float(mut host.dice) * 0.4f32 + 0.8f32)
+    sound_at_player(mut slots, si, "entity.fishing_bobber.throw", SOURCE_NEUTRAL, 0.5f32, pitch)
+    let line = Line {
+        lure: (20.0f32 * weapon_gives(mut host, held, "fishing_time_reduction", 0.0f32)).to_i32(),
+        luck: weapon_gives(mut host, held, "fishing_luck_bonus", 0.0f32),
+    }
+    let yaw = slots[si].conn.yaw.to_f64() * DEG
+    let tilt = slots[si].conn.pitch.to_f64() * DEG
+    let dx = -std.f64.sin(yaw)
+    let dy = std.num.clamp(-std.f64.sin(tilt) / std.f64.cos(tilt), -5.0, 5.0)
+    let dz = std.f64.cos(yaw)
+    let speed = 0.6 / std.f64.sqrt(1.0 + dy * dy) + 0.5
+    let r = world_random(mut host.mech)
+    let eye = match slots[si].conn.shown_pose { 1 | 3 | 4 => 0.4, 5 => 1.27, _ => 1.62 }
+    shoot_arrow(mut slots, mut host, ArrowEntity {
+        entity_id: 0, dim, owner, active: true, age_ticks: 0u16, pickup: 0u8, thrown: kind, item_id: held.item_id,
+        x: slots[si].conn.x + dx * 0.3, y: slots[si].conn.y + eye, z: slots[si].conn.z + dz * 0.3,
+        vx: dx * scattered(mut r, speed, 0.0103365), vy: dy * scattered(mut r, speed, 0.0103365),
+        vz: dz * scattered(mut r, speed, 0.0103365), guidance: .Hook { line },
+    })
+    used(mut slots[si].conn, held)
+    "CONSUME"
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.shouldStopFishing
+priv fn near_hook(c: ConnState, a: ArrowEntity) -> bool {
+    if c.is_dead || c.dimension != a.dim { return false }
+    if item_name_1211(held_stack(c).item_id) != "fishing_rod" && item_name_1211(c.offhand.item_id) != "fishing_rod" { return false }
+    let x = c.x - a.x
+    let y = c.y - a.y
+    let z = c.z - a.z
+    x * x + y * y + z * z <= 1024.0
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.retrieve
+priv fn reel_in(mut slots: Vec<SessionSlot>, si: u64, mut host: WorldHost, a: ArrowEntity, rod: ItemStack, line: Line) -> i32 {
+    let x = slots[si].conn.x - a.x
+    let y = slots[si].conn.y - a.y
+    let z = slots[si].conn.z - a.z
+    let wear: i32 = 0
+    if line.hooked != 0 {
+        let caught = pull_hooked(mut slots, mut host, line.hooked, [x * 0.1, y * 0.1, z * 0.1])
+        if caught is .Some((cost, seen, stacks)) {
+            did(mut slots[si].conn, Feat { trigger: "fishing_rod_hooked", item: held_item(rod, host.books), who: [("entity", [move seen])], items: move stacks })
+            wear = cost
+        }
+    } else if line.bite > 0 {
+        let ctx = LootContext { rng: host.dice, tool: rod, luck: line.luck, open_water: line.open }
+        let catch_items = host.loot.roll_with(mut host.books.extras, "minecraft:gameplay/fishing", 0i64, mut ctx)
+        let fish = tagged_items(host.books, "fishes") ?? []
+        for st in catch_items.view_of() {
+            host.drops.spawn_stack(mut host.dice, mut host.mobs.next_entity_id, st, a.x, a.y, a.z)
+            let i = host.drops.items.len() - 1u64
+            host.drops.items[i].vx = x * 0.1
+            host.drops.items[i].vy = y * 0.1 + std.f64.sqrt(std.f64.sqrt(x * x + y * y + z * z)) * 0.08
+            host.drops.items[i].vz = z * 0.1
+            broadcast_item_drop_spawn(mut slots, host.drops.last_in(a.dim), mut host.mob_pkt_scratch, host.books)
+            let xp = java_next_int(mut host.dice, 6) + 1
+            drop_orb(mut host.mech, mut host.mobs.next_entity_id, a.dim, slots[si].conn.x, slots[si].conn.y + 0.5, slots[si].conn.z + 0.5, xp)
+            if fish.contains(st.item_id) { count(mut slots[si].conn, "fish_caught", 1) }
+        }
+        let bobber = see_thing(mut host, "fishing_bobber", a.dim, a.x, a.y, a.z)
+        did(mut slots[si].conn, Feat { trigger: "fishing_rod_hooked", item: held_item(rod, host.books), who: [("entity", [move bobber])], items: move catch_items })
+        wear = 1
+    }
+    if a.stuck { 2 } else { wear }
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.pullEntity
+priv fn pull_hooked(mut slots: Vec<SessionSlot>, mut host: WorldHost, id: i32, by: [f64; 3]) -> Option<(i32, Seen, Vec<ItemStack>)> {
+    if slot_of(slots, id) is .Some(si) {
+        for axis in 0u64..3u64 { slots[si].conn.speed[axis] += by[axis] }
+        let v = slots[si].conn.speed
+        send_packet(mut slots[si].conn, S2C_SET_ENTITY_MOTION, encode_set_entity_motion(id, v[0], v[1], v[2]).view_of())
+        return .Some((5, see_player(slots[si].conn, mut host), []))
+    }
+    if mob_with_id(host, id) is .Some(mi) {
+        push_mob(mut slots, mut host, mi, by[0], by[1], by[2])
+        return .Some((5, see_mob(mut host, mi), []))
+    }
+    for i in 0u64..host.drops.items.len() {
+        let d = host.drops.items[i]
+        if d.entity_id != id { continue }
+        host.drops.items[i].vx += by[0]
+        host.drops.items[i].vy += by[1]
+        host.drops.items[i].vz += by[2]
+        return .Some((3, see_thing(mut host, "item", d.dimension, d.x, d.y, d.z), [dropped_stack(d)]))
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.calculateOpenWater
+priv fn fishing_water(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    let air = false
+    for y in -1i32..=2i32 {
+        let dry = false
+        for x in -2i32..=2i32 {
+            for z in -2i32..=2i32 {
+                let p = mc_world.BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+                let st = get_block_or_air(host, p)
+                let above = mc_world.is_air_state(st) || short_name(st) == "lily_pad"
+                if x == -2 && z == -2 { dry = above }
+                if dry != above { return false }
+                if above { continue }
+                let liquid = fluid_of(st)
+                if !liquid.source || liquid.kind != FLUID_WATER { return false }
+                let boxes: Vec<Box> = []
+                push_boxes(mut boxes, host.books.pack.facts, st, p, false)
+                if !boxes.is_empty() { return false }
+            }
+        }
+        if dry && y == -1 || air && !dry { return false }
+        air = dry
+    }
+    true
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.defineSynchedData
+priv fn hook_data(id: i32, line: Line) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_varint(mut out, id)
+    out.push_byte(8u8)
+    write_varint(mut out, 1)
+    write_varint(mut out, if line.hooked == 0 { 0 } else { line.hooked + 1 })
+    out.push_byte(9u8)
+    write_varint(mut out, 8)
+    out.push_byte(if line.bite > 0 { 1u8 } else { 0u8 })
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.catchingFish
+priv fn wait_for_fish(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowEntity, pos: mc_world.BlockPos, mut line: Line) {
+    let rate: i32 = 1
+    if next_float(mut host.dice) < 0.25f32 && rained_on(host, pos) { rate += 1 }
+    if next_float(mut host.dice) < 0.5f32 && !sees_sky(host, pos) { rate -= 1 }
+    if line.bite > 0 {
+        line.bite -= 1
+    } else if line.approach > 0 {
+        line.approach -= rate
+        if line.approach <= 0 {
+            let pitch = 1.0f32 + (next_float(mut host.dice) - next_float(mut host.dice)) * 0.4f32
+            play_named(mut slots, a.dim, "entity.fishing_bobber.splash", SOURCE_NEUTRAL, a.x, a.y, a.z, 0.25f32, pitch, 0)
+            line.bite = 20 + java_next_int(mut host.dice, 21)
+        }
+    } else if line.wait > 0 {
+        line.wait -= rate
+        if line.wait <= 0 { line.approach = 20 + java_next_int(mut host.dice, 61) }
+    } else { line.wait = 100 + java_next_int(mut host.dice, 501) - line.lure }
+}
+
+priv fn follows_catch(slots: Vec<SessionSlot>, host: WorldHost, mut a: ArrowEntity, id: i32) -> bool {
+    if slot_of(slots, id) is .Some(si) {
+        if slots[si].conn.dimension != a.dim || slots[si].conn.is_dead { return false }
+        a.x = slots[si].conn.x
+        a.y = slots[si].conn.y + 1.44
+        a.z = slots[si].conn.z
+        return true
+    }
+    if mob_with_id(host, id) is .Some(mi) {
+        let mv = host.mobs.mobs.view_of()
+        if mv.alive[mi] != mc_tick.MOB_LIVING { return false }
+        a.x = mv.x[mi]
+        a.y = mv.y[mi] + mob_height(mv.kind[mi]) * 0.8
+        a.z = mv.z[mi]
+        return true
+    }
+    for d in host.drops.items.view_of() {
+        if d.entity_id == id && d.dimension == a.dim {
+            a.x = d.x
+            a.y = d.y + 0.2
+            a.z = d.z
+            return true
+        }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/entity/projectile/FishingHook.tick
+priv fn step_hook(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, mut line: Line) -> bool {
+    let .Some(si) = slot_of(slots, a.owner) else { return true }
+    if !near_hook(slots[si].conn, a) { return true }
+    if line.hooked != 0 {
+        if !follows_catch(slots, host, mut a, line.hooked) { line.hooked = 0 }
+        return false
+    }
+    let pos = mc_world.BlockPos { x: floor_f64_i32(a.x), y: floor_f64_i32(a.y), z: floor_f64_i32(a.z) }
+    let fluid = fluid_of(get_block_or_air(host, pos))
+    let wet = fluid.kind == FLUID_WATER
+    if wet && !line.floating {
+        line.floating = true
+        a.vx *= 0.3
+        a.vy *= 0.2
+        a.vz *= 0.3
+        return false
+    }
+    if line.floating {
+        let height = if wet { fluid.amount.to_f64() / 9.0 } else { 0.0 }
+        let offset = a.y + a.vy - pos.y.to_f64() - height
+        if std.f64.abs(offset) < 0.01 { offset += if offset < 0.0 { -0.1 } else { 0.1 } }
+        a.vx *= 0.9
+        a.vz *= 0.9
+        a.vy -= offset * next_float(mut host.dice).to_f64() * 0.2
+        if line.bite <= 0 && line.approach <= 0 { line.open = true } else {
+            line.open = line.open && line.dry < 10 && fishing_water(host, pos)
+        }
+        if wet {
+            line.dry = std.num.max(0, line.dry - 1)
+            let biting = line.bite > 0
+            if biting { a.vy -= 0.1 * next_double(mut host.dice) * next_double(mut host.dice) }
+            wait_for_fish(mut slots, mut host, a, pos, mut line)
+            if !biting && line.bite > 0 { a.vy = -0.4 * (0.6 + next_double(mut host.dice) * 0.4) }
+        } else { line.dry = std.num.min(10, line.dry + 1) }
+    }
+    if !wet { a.vy -= 0.03 }
+    let way = [a.vx, a.vy, a.vz]
+    let body = Box { lo: [a.x - 0.125, a.y, a.z - 0.125], hi: [a.x + 0.125, a.y + 0.25, a.z + 0.125] }
+    let moved = moved_among(host, a.dim, body, way, a.stuck)
+    let to = a
+    to.x += moved[0]
+    to.y += moved[1]
+    to.z += moved[2]
+    if !line.floating {
+        let (nearest, player, mob) = first_body(slots, host, a, to)
+        if mob is .Some(mi) { line.hooked = host.mobs.mobs.view_of().id[mi] } else if player is .Some(ti) { line.hooked = slots[ti].conn.entity_id }
+        for d in host.drops.items.view_of() {
+            if d.dimension != a.dim { continue }
+            if enters_body(a, to, d.x, d.y, d.z, 0.25, 0.25) is .Some(distance) && distance < nearest {
+                nearest = distance
+                line.hooked = d.entity_id
+            }
+        }
+    }
+    a.x = to.x
+    a.y = to.y
+    a.z = to.z
+    a.stuck = moved[1] != way[1] && way[1] < 0.0
+    line.grounded = if a.stuck { line.grounded + 1 } else { 0 }
+    if line.hooked != 0 || !line.floating && (a.stuck || moved[0] != way[0] || moved[2] != way[2]) {
+        a.vx = 0.0
+        a.vy = 0.0
+        a.vz = 0.0
+    } else {
+        a.vx *= 0.92
+        a.vy *= 0.92
+        a.vz *= 0.92
+    }
+    line.grounded >= 1200
+}
+
+test "a cast belongs to its rod user and reeling in a hooked item pulls it" {
+    let host = WorldHost.generate(0, 1u64)
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].active = true
+    slots[0].conn.phase = ConnPhase.Play
+    slots[0].conn.entity_id = 101
+    slots[0].conn.game_mode = 0
+    slots[0].conn.y = 110.0
+    slots[0].conn.x = 0.0
+    slots[0].conn.z = 0.0
+    slots[0].conn.hotbar[0] = stack_named("fishing_rod", 1)
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    assert shot_name(host.mech.arrows[0]) == "fishing_bobber"
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    assert host.mech.arrows.is_empty() && slots[0].conn.hotbar[0].data.damage == 0
+    note_drop(mut host, stack_named("leather", 1), 0.0, 111.55, 1.2)
+    host.drops.items[0].vz = 0.0
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    step_arrows(mut slots, mut host)
+    let .Hook { line } = host.mech.arrows[0].guidance else { host.release(); assert false; return }
+    assert line.hooked == host.drops.items[0].entity_id
+    step_arrows(mut slots, mut host)
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    assert host.drops.items[0].vz < 0.0
+    assert host.mech.arrows.is_empty() && slots[0].conn.hotbar[0].data.damage == 3
+    host.release()
+}

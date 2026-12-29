@@ -45,6 +45,8 @@ priv fn send_bolt(mut slots: Vec<SessionSlot>, mut host: WorldHost, stack: ItemS
     arrow.item_id = stack.item_id
     if item_name_1211(stack.item_id) == "firework_rocket" {
         let .Some(rocket) = as_projectile(stack, shot.dim, [shot.x, shot.y, shot.z], [0, 0, 0], mut host.dice) else { return }
+        arrow.crit = false
+        arrow.fired_from = 0
         arrow.thrown = rocket.thrown
         arrow.held = stack.data
         arrow.fuse = rocket.fuse
@@ -54,4 +56,39 @@ priv fn send_bolt(mut slots: Vec<SessionSlot>, mut host: WorldHost, stack: ItemS
         if item_name_1211(stack.item_id) == "spectral_arrow" { arrow.glow_ticks = 200 }
     }
     shoot_arrow(mut slots, mut host, arrow)
+}
+
+test "a loaded crossbow keeps mixed ammunition through packets saves and firing" {
+    let host = WorldHost.generate(0, 1u64)
+    let bow = stack_named("crossbow", 1)
+    let tipped = stack_named("tipped_arrow", 1)
+    tipped.data.potion = potion_by_name("minecraft:poison")
+    let rocket = stack_named("firework_rocket", 1)
+    rocket.data.fire_meta = rocket_meta(2u64, 0u64)
+    let spectral = stack_named("spectral_arrow", 1)
+    host.books.load_shots(mut bow.data, [spectral, tipped, rocket])
+    let wire = std.bytes.Bytes.new()
+    write_wire_slot(mut wire, bow, host.books)
+    let saved = anvil.NbtCompound.new()
+    push_item_data(mut saved, bow, host.books)
+    let read = read_item_data(saved, mut host.books)
+    assert read == bow.data
+    let .Ok((back, end)) = try read_wire_slot_full(wire.view_of(), 0u64, mut host.books) else {
+        host.release()
+        assert false
+        return
+    }
+    assert end == wire.len() && back == bow
+    assert host.books.volleys.len() == 1u64
+    let slots: Vec<SessionSlot> = [empty_session_slot()]
+    slots[0].conn.game_mode = 0
+    slots[0].conn.hotbar[0] = back
+    assert use_in_hand(mut slots, 0u64, mut host) == .Some("CONSUME")
+    assert slots[0].conn.hotbar[0].data.loaded == 0 && slots[0].conn.hotbar[0].data.volley == 0
+    assert host.mech.arrows.len() == 3u64
+    assert host.mech.arrows[0].glow_ticks == 200 && host.mech.arrows[0].ammo == spectral
+    assert host.mech.arrows[1].ammo == tipped
+    assert host.mech.arrows[2].fuse >= 30 && shown_projectile(host.mech.arrows[2]) == .Some(rocket)
+    assert arrow_data(host.mech.arrows[2]).is_none()
+    host.release()
 }

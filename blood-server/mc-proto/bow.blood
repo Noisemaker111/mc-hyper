@@ -493,7 +493,7 @@ priv fn arrow_tags(a: ArrowEntity, books: BookStore) -> anvil.NbtCompound {
         if a.fuse > 0 {
             out.push("Life", anvil.NbtTag.Int { v: a.age_ticks.to_i32() })
             out.push("LifeTime", anvil.NbtTag.Int { v: a.fuse })
-            out.push("ShotAtAngle", anvil.NbtTag.Byte { v: 1i8 })
+            out.push("ShotAtAngle", anvil.NbtTag.Byte { v: if a.guidance is .Glider { 0i8 } else { 1i8 } })
         }
         let name = shot_name(a)
         if name == "wind_charge" || name == "small_fireball" {
@@ -662,10 +662,8 @@ priv fn shot_follows(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: ArrowE
 /// arrow as the tick began, where a bottle bursts.
 ///
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.onHitEntity
-priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, at: ArrowEntity, last: ArrowEntity, from: ArrowEntity) -> Met {
-    let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
-    let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
-
+priv fn first_body(slots: Vec<SessionSlot>, host: WorldHost, last: ArrowEntity, at: ArrowEntity) -> (f64, Option<u64>, Option<u64>) {
+    let a = last
     // Whichever body it reaches first, mob or player.
     let nearest: f64 = 2.0
     let struck_player: Option<u64> = .None
@@ -692,6 +690,14 @@ priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             }
         }
     }
+    (nearest, struck_player, found)
+}
+
+priv fn hit_living(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity, at: ArrowEntity, last: ArrowEntity, from: ArrowEntity) -> Met {
+    let flat: f64 = std.f64.sqrt(a.vx * a.vx + a.vz * a.vz)
+    let push: f64 = if flat > 0.0001 { 0.4 / flat } else { 0.0 }
+
+    let (_, struck_player, found) = first_body(slots, host, last, at)
     let target: i32 = if found is .Some(mi) { host.mobs.mobs.view_of().id[mi] } else if struck_player is .Some(ti) { slots[ti].conn.entity_id } else { return .Nobody }
     if is_thrown(a) {
         thrown_impact(mut slots, mut host, from, target)
@@ -879,6 +885,16 @@ priv fn arrow_strikes(mut slots: Vec<SessionSlot>, mut host: WorldHost, a: Arrow
 priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: ArrowEntity) -> bool {
     if a.seen.id == 0 { a.seen = Tracked.of(a.entity_id, shot_now(a), 20) }
     look_and_tell(mut slots, a.dim, mut a.seen, shot_now(a))
+    if a.guidance is .Hook { line } {
+        let before = line
+        if a.age_ticks < 1200u16 { a.age_ticks += 1u16 }
+        if step_hook(mut slots, mut host, mut a, mut line) { return true }
+        if before.hooked != line.hooked || (before.bite > 0) != (line.bite > 0) {
+            send_in_dim(mut slots, a.dim, S2C_SET_ENTITY_DATA, hook_data(a.entity_id, line).view_of())
+        }
+        a.guidance = .Hook { line }
+        return false
+    }
     a.age_ticks += 1u16
     // A trident someone may collect waits for them.
     if a.trident && a.pickup == ARROW_PICKUP_ALLOWED && a.age_ticks >= ARROW_LIFE_TICKS { a.age_ticks = ARROW_SHAKE_TICKS }
@@ -894,7 +910,13 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
             return return_trident(mut slots, mut host, mut a, si)
         }
     }
+    if a.guidance is .Stronghold { target, survives } { return follow_eye(mut slots, mut host, mut a, target, survives) }
+    if a.fuse > 0 && a.age_ticks == 1u16 {
+        play_named(mut slots, a.dim, "entity.firework_rocket.launch", 8, a.x, a.y, a.z, 3.0f32, 1.0f32, 0)
+    }
+    if a.guidance is .Glider && follow_glider(mut slots, mut a) { return true }
     if a.fuse > 0 && a.age_ticks.to_i32() > a.fuse { star_burst(mut slots, mut host, a); return true }
+    if a.guidance is .Glider { return false }
     if a.stuck {
         // It falls again when what held it is gone.
         if !open_air(host, a.in_x.to_f64() + 0.5, a.in_y.to_f64() + 0.5, a.in_z.to_f64() + 0.5) {
@@ -1040,6 +1062,18 @@ priv fn step_arrow(mut slots: Vec<SessionSlot>, mut host: WorldHost, mut a: Arro
     false
 }
 
+priv fn remove_shot(mut slots: Vec<SessionSlot>, mut host: WorldHost, ai: u64) {
+    let a = host.mech.arrows[ai]
+    let dim = a.dim
+    let rem = encode_remove_entity(a.entity_id)
+    send_in_dim(mut slots, dim, S2C_REMOVE_ENTITIES, rem.view_of())
+    let last: u64 = host.mech.arrows.len() - 1u64
+    if ai != last { host.mech.arrows[ai] = host.mech.arrows[last] }
+    let _popped: ArrowEntity = host.mech.arrows.pop() catch {
+        NotFound { .. } => a,
+    }
+}
+
 /// Draws bows one tick further and flies every arrow in the dimension it is in.
 ///
 /// @derived net/minecraft/server/level/ServerLevel.tickNonPassenger
@@ -1058,13 +1092,7 @@ pub fn step_arrows(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         let gone: bool = step_arrow(mut slots, mut host, mut a)
         host.swap_dim(dim)
         if gone {
-            let rem = encode_remove_entity(a.entity_id)
-            send_in_dim(mut slots, dim, S2C_REMOVE_ENTITIES, rem.view_of())
-            let last: u64 = host.mech.arrows.len() - 1u64
-            if ai != last { host.mech.arrows[ai] = host.mech.arrows[last] }
-            let _popped: ArrowEntity = host.mech.arrows.pop() catch {
-                NotFound { .. } => a,
-            }
+            remove_shot(mut slots, mut host, ai)
         } else {
             host.mech.arrows[ai] = a
         }
