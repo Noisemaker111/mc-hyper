@@ -60,6 +60,8 @@ pub struct LootContext {
     pub unbuilt: Vec<str> = []
     /// Nobody did it: a block that fell apart by itself.
     pub nobody: bool = false
+    pub pot: u64 = 0u64
+    pub occupants: Option<anvil.NbtTag> = .None
     /// The dye of an unshorn sheep, and the name an old release's table gave the item in hand.
     pub wool: str = ""
     pub old_item: str = ""
@@ -964,7 +966,23 @@ priv fn apply(data: LootData, f: std.json.Cursor, mut st: ItemStack, mut ctx: Lo
                 }
             }
         },
-        "copy_components" | "copy_name" | "copy_nbt" | "set_contents" => {},
+        "copy_components" => {
+            if f.opt_field("include")? is .Some(included) {
+                let names = included
+                loop {
+                    let .Some(key) = names.next_elem()? else { break }
+                    match plain_name(key.as_str()?) {
+                        "pot_decorations" => st.data.pot = ctx.pot,
+                        "bees" => if ctx.occupants is .Some(tag) {
+                            let bees = tag.clone()
+                            carry(mut st, mut ctx, "bees", move bees)
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        "copy_name" | "copy_nbt" | "set_contents" => {},
         other => { ctx.unbuilt.push("function $other") },
     }
 }
@@ -1067,6 +1085,16 @@ priv fn roll_once(data: LootData, pool: std.json.Cursor, mut ctx: LootContext, m
                 .Some(item) => hand_out(data, ItemStack { item_id: item, count: 1 }, mut ctx, mut out)?,
                 .None => { ctx.unbuilt.push("item $name") },
             }
+        },
+        "dynamic" => {
+            let key = plain_name(entry.field("name")?.as_str()?)
+            if key == "sherds" && is_block(ctx.block, "decorated_pot") {
+                for i in 0u64..4u64 {
+                    let part = ((ctx.pot >> (i * 16u64)) & 65535u64).to_i32()
+                    let st = if part == 0 { stack_named("brick", 1) } else { ItemStack { item_id: part, count: 1 } }
+                    hand_out(data, st, mut ctx, mut out)?
+                }
+            } else { ctx.unbuilt.push("dynamic $key") }
         },
         "tag" => {
             if picks[chosen].item > 0 {
@@ -1178,7 +1206,7 @@ priv fn LootData.rolled(mut data: LootData, id: str, seed: i64, mut ctx: LootCon
 /// item the block leaves most often.
 ///
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDrops
-pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: ItemStack, explosion: f32, nobody: bool) -> Vec<ItemStack> {
+pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: ItemStack, explosion: f32, nobody: bool, kept: Harvest = Harvest {}) -> Vec<ItemStack> {
     // @derived net/minecraft/block/BlockTallGrass.getItemDropped
     if state == mc_world.SHRUB_STATE && host.begun_in < NAMED_SINCE {
         if tool.item_id == (item_id_1211("shears") ?? 0i32) { return [shrub_item(mut host.books)] }
@@ -1192,6 +1220,10 @@ pub fn block_loot(mut host: WorldHost, state: u32, around: (u32, u32), tool: Ite
     if table == "minecraft:empty" { return [] }
     let ctx = LootContext {
         rng: world_random(mut host.mech), block: state, above: around.0, below: around.1, tool, explosion, nobody,
+    }
+    ctx.pot = kept.pot
+    if host.books.extras.at(kept.bees) is .Some(i) && host.books.extras.all[i].saved.get_view("minecraft:bees") is .Some(tag) {
+        ctx.occupants = .Some(tag.to_owned())
     }
     host.loot.roll_with(mut host.books.extras, table, 0i64, mut ctx)
 }

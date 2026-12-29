@@ -1,0 +1,100 @@
+namespace mc_proto
+
+test "a hive keeps its bees and honey when picked up, sent over the wire and placed" {
+    let host = WorldHost.generate(0, 1u64)
+    let pos = mc_world.BlockPos { x: 8, y: 199, z: 8 }
+    let state = shape_with(block_named("beehive"), "honey_level", "5")
+    let i = host.block_entities.ensure_at(pos, .Beehive)
+    let tag = read_snbt("{bees:[{entity_data:{id:\"minecraft:bee\",HasNectar:1b},ticks_in_hive:310,min_ticks_in_hive:2400}]}") ?? anvil.NbtCompound.new()
+    host.block_entities.entries[i].named = move tag
+    let _ = before_break(mut host, pos, state, ItemStack.empty(), true, true)
+    assert host.drops.items.len() == 1u64
+    let st = dropped_stack(host.drops.items[0])
+    let bytes = std.bytes.Bytes.new()
+    write_wire_slot(mut bytes, st, host.books)
+    let read = try read_wire_slot_full(bytes.view_of(), 0u64, mut host.books)
+    assert read is .Ok(_)
+    if read is .Ok((received, end)) {
+        assert end == bytes.len()
+        assert held_properties(host.books, received, block_named("beehive")) == state
+        let place = step(pos, NORTH)
+        let _ = try host.set_block(place, state)
+        let _ = block_data_in_dim(mut host, place, received, false)
+        let kept = harvest_at(mut host, DIM_OVERWORLD, place, state)
+        assert kept.bees != 0
+        if host.books.extras.at(kept.bees) is .Some(row) {
+            let bees = list_of(host.books.extras.all[row].saved, "minecraft:bees")
+            assert bees.len() == 1u64
+            assert bees[0] is .Compound { compound: bee } && pd_int(bee, "ticks_in_hive") == .Some(310i64)
+        }
+    }
+    host.release()
+}
+
+test "a trial spawner detects a player, tracks its mob and opens after the last kill" {
+    provide { std.sys.Host } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = ConnPhase.Play
+        slots[0].conn.game_mode = 0
+        slots[0].conn.x = 11.5
+        slots[0].conn.y = 200.0
+        slots[0].conn.z = 8.5
+        let pos = mc_world.BlockPos { x: 8, y: 200, z: 8 }
+        let state = block_named("trial_spawner")
+        let _ = try host.set_block(pos, state)
+        let i = host.block_entities.ensure_at(pos, .TrialSpawner)
+        let data = read_snbt("{normal_config:{total_mobs:1f},spawn_data:{entity:{id:\"pig\",Pos:[10.5d,200.0d,8.5d]}}}") ?? anvil.NbtCompound.new()
+        host.block_entities.entries[i].named = trial_tags(data)
+        step_kept_block(mut slots, mut host, i)
+        assert shape_prop(get_block_or_air(host, pos), "trial_spawner_state") == "waiting_for_players"
+        for n in 1i64..=20i64 { host.world_age = n; step_kept_block(mut slots, mut host, i) }
+        assert shape_prop(get_block_or_air(host, pos), "trial_spawner_state") == "active"
+        let due = pd_int(host.block_entities.entries[i].named, "next_mob_spawns_at") ?? -1i64
+        assert due >= 41i64 && due <= 60i64
+        host.world_age = due
+        let before = host.mobs.len()
+        step_kept_block(mut slots, mut host, i)
+        assert host.mobs.len() == before + 1u64
+        assert list_of(host.block_entities.entries[i].named, "current_mobs").len() == 1u64
+        host.mobs.discard(before)
+        host.world_age += 1i64
+        step_kept_block(mut slots, mut host, i)
+        assert shape_prop(get_block_or_air(host, pos), "trial_spawner_state") == "waiting_for_reward_ejection"
+        host.world_age += 40i64
+        step_kept_block(mut slots, mut host, i)
+        assert shape_prop(get_block_or_air(host, pos), "trial_spawner_state") == "ejecting_reward"
+        host.release()
+    }
+}
+
+test "a catalyst blooms and spends charge on the soil under a death" {
+    provide { std.sys.Host } {
+        let host = WorldHost.generate(0, 1u64)
+        let pos = mc_world.BlockPos { x: 8, y: 199, z: 8 }
+        let soil = step(pos, EAST)
+        let _ = try host.set_block(pos, block_named("sculk_catalyst"))
+        let _ = try host.set_block(soil, block_named("stone"))
+        let i = host.block_entities.ensure_at(pos, .SculkCatalyst)
+        host.loot.files.insert("minecraft:tags/block/sculk_replaceable", std.bytes.of_str("{\"values\":[\"minecraft:stone\"]}"))
+        assert catalyst_death(mut host, 9.5, 200.0, 8.5, 5)
+        assert is_on(get_block_or_air(host, pos), "bloom")
+        let slots: Vec<SessionSlot> = []
+        step_kept_block(mut slots, mut host, i)
+        assert is_block(get_block_or_air(host, soil), "sculk")
+        let cursors = list_of(host.block_entities.entries[i].named, "cursors")
+        assert cursors.len() == 1u64
+        assert cursors[0] is .Compound { compound: cursor } && pd_int(cursor, "charge") == .Some(4i64)
+        host.release()
+    }
+}
+
+test "wire extras without harvested block data still intern the same patch" {
+    let extras = ItemExtras {}
+    let parts: Vec<(i32, Vec<u8>)> = [(53, [53u8, 0u8])]
+    let id = extras.sent(mut parts)
+    assert id > 0
+    let removed: Vec<i32> = []
+    assert id == extras.sent_with_removed(mut parts, mut removed, [])
+}

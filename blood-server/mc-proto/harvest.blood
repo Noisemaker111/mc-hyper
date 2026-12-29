@@ -1,0 +1,146 @@
+namespace mc_proto
+
+/// A pot's four sides and the inhabitants of a hive belong to the block entity.
+/// Capture them before the container is emptied or removed.
+/// @derived net/minecraft/world/level/block/entity/BlockEntity.collectComponents
+@derive(Copy)
+pub struct Harvest {
+    pub pot: u64 = 0u64
+    pub bees: i32 = 0
+}
+
+fn harvest_at(mut host: WorldHost, dim: u8, pos: mc_world.BlockPos, state: u32) -> Harvest {
+    if !is_block(state, "decorated_pot") && !is_block(state, "beehive") && !is_block(state, "bee_nest") { return Harvest {} }
+    let swap = dim != host.tick_sched.dim
+    if swap { host.swap_dim(dim) }
+    let kept = Harvest {}
+    if host.block_entities.get_index(pos) is .Some(i) {
+        let held = host.block_entities.entries[i].named
+        if held.get_view("sherds") is .Some(tag) {
+            let comps = anvil.NbtCompound.new()
+            comps.push("minecraft:pot_decorations", tag.to_owned())
+            let data = ItemData {}
+            read_decor_nbt(comps, mut data)
+            kept.pot = data.pot
+        }
+        if held.get_view("bees") is .Some(.List { list }) && !list.items.is_empty() {
+            let comps = anvil.NbtCompound.new()
+            comps.push("minecraft:bees", .List { list: list.clone() })
+            kept.bees = host.books.extras.stored(comps)
+        }
+    }
+    if swap { host.swap_dim(dim) }
+    kept
+}
+
+/// @derived net/minecraft/world/level/block/DecoratedPotBlock.playerWillDestroy
+priv fn cracks_pot(data: LootData, tool: ItemStack) -> bool {
+    if tool.is_empty() || is_silken(tool) { return false }
+    let tools: Vec<str> = []
+    let _ = try tag_names(data, "item", "breaks_decorated_pots", mut tools)
+    tools.contains("minecraft:${item_name_1211(tool.item_id)}")
+}
+
+/// @derived net/minecraft/world/level/block/BeehiveBlock.playerWillDestroy
+priv fn keep_hive(mut host: WorldHost, pos: mc_world.BlockPos, state: u32) {
+    if !host.rules.is_on("doTileDrops") { return }
+    let kept = harvest_at(mut host, host.tick_sched.dim, pos, state)
+    let honey = number_prop(state, "honey_level")
+    if honey == 0 && kept.bees == 0 { return }
+    let stack = stack_named(short_name(state), 1)
+    let comps = if host.books.extras.at(kept.bees) is .Some(i) { host.books.extras.all[i].saved.clone() } else { anvil.NbtCompound.new() }
+    let props = anvil.NbtCompound.new()
+    props.push("honey_level", nbt_word("$honey"))
+    comps.push("minecraft:block_state", .Compound { compound: move props })
+    stack.data.extra = host.books.extras.stored(comps)
+    note_drop(mut host, stack, pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+}
+
+/// @derived net/minecraft/world/item/component/BlockItemStateProperties.apply
+priv fn held_properties(books: BookStore, stack: ItemStack, state: u32) -> u32 {
+    let .Some(i) = books.extras.at(stack.data.extra) else { return state }
+    let .Some(.Compound { compound }) = books.extras.all[i].saved.get_view("minecraft:block_state") else { return state }
+    let next = state
+    for e in compound.entries.view_of() {
+        if e.tag is .String { v } { next = shape_with(next, e.name, v) }
+    }
+    next
+}
+
+/// @derived net/minecraft/core/component/DataComponents
+const COMPONENT_BLOCK_PROPERTIES: i32 = 53
+const COMPONENT_BEES: i32 = 54
+
+/// @derived net/minecraft/world/item/component/BlockItemStateProperties.STREAM_CODEC
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity$Occupant.STREAM_CODEC
+fn write_harvest(mut out: std.bytes.Bytes, saved: anvil.NbtCompound) -> i32 {
+    let count: i32 = 0
+    if saved.get_view("minecraft:block_state") is .Some(.Compound { compound }) {
+        let valid = true
+        for field in compound.entries.view_of() { if !(field.tag is .String { .. }) { valid = false } }
+        if valid {
+            write_varint(mut out, COMPONENT_BLOCK_PROPERTIES)
+            write_varint(mut out, compound.entries.len().to_i32())
+            for e in compound.entries.view_of() {
+                if e.tag is .String { v } { write_string(mut out, e.name); write_string(mut out, v) }
+            }
+            count += 1
+        }
+    }
+    if saved.get_view("minecraft:bees") is .Some(.List { list }) {
+        let bees = std.bytes.Bytes.new()
+        let n: i32 = 0
+        for row in list.items.view_of() {
+            let .Compound { compound: bee } = row else { continue }
+            let .Some(.Compound { compound: entity }) = bee.get_view("entity_data") else { continue }
+            write_wire_tag(mut bees, .Compound { compound: entity.clone() })
+            write_varint(mut bees, (pd_int(bee, "ticks_in_hive") ?? 0i64).to_i32())
+            write_varint(mut bees, (pd_int(bee, "min_ticks_in_hive") ?? 0i64).to_i32())
+            n += 1
+        }
+        write_varint(mut out, COMPONENT_BEES)
+        write_varint(mut out, n)
+        out.push_bytes(bees.view_of())
+        count += 1
+    }
+    count
+}
+
+/// @derived net/minecraft/world/item/component/BlockItemStateProperties.STREAM_CODEC
+/// @derived net/minecraft/world/level/block/entity/BeehiveBlockEntity$Occupant.STREAM_CODEC
+fn read_harvest(mut saved: anvil.NbtCompound, buf: [u8], at: u64, id: i32) -> u64 fails { WireError } {
+    let (count, cur) = read_varint(buf, at)?
+    if count < 0 || count.to_u64() > buf.len() - cur { fail WireError.InvalidData }
+    if id == COMPONENT_BLOCK_PROPERTIES {
+        let props = anvil.NbtCompound.new()
+        for _ in 0i32..count {
+            let (name, start) = read_string(buf, cur)?
+            let (value, end) = read_string(buf, start)?
+            props.set(name, nbt_word(value))
+            cur = end
+        }
+        saved.set("minecraft:block_state", .Compound { compound: move props })
+    } else {
+        let bees: Vec<anvil.NbtTag> = []
+        for _ in 0i32..count {
+            let (kind, start) = read_u8(buf, cur)?
+            if kind != anvil.TAG_COMPOUND { fail WireError.InvalidData }
+            let end = skip_anon_nbt_tag(buf, start, kind)?
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_byte(kind)
+            bytes.push_u16_be(0u16)
+            bytes.push_bytes(buf[start..end])
+            let .Ok(root) = try anvil.decode_nbt(bytes.view_of()) else { fail WireError.InvalidData }
+            let (elapsed, p) = read_varint(buf, end)?
+            let (minimum, next) = read_varint(buf, p)?
+            let bee = anvil.NbtCompound.with_capacity(3u64)
+            bee.push("entity_data", .Compound { compound: root.value.clone() })
+            bee.push("ticks_in_hive", .Int { v: elapsed })
+            bee.push("min_ticks_in_hive", .Int { v: minimum })
+            bees.push(.Compound { compound: move bee })
+            cur = next
+        }
+        saved.set("minecraft:bees", .List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move bees) })
+    }
+    cur
+}
