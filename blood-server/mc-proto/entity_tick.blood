@@ -174,7 +174,10 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
         play_named(mut slots, DIM_OVERWORLD, "entity.generic.burn", mob_sound_source(mkind), x, y, z, 0.4f32, pitch, 0)
         let hit = MobHit { target_eid: eid, dmg: 4.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_LAVA, cause_eid: 0, direct_eid: 0 }
         let _ = strike_thing(mut slots, mut host, mi, hit, .None)
-        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE { return }
+        if host.mobs.mobs.view_of().alive[mi] == mc_tick.MOB_GONE {
+            if boat { let mv_dead = host.mobs.mobs.view_of_mut(); mv_dead.vy[mi] = -0.04 }
+            return
+        }
     } else if beat && boat {
         let hit = MobHit { target_eid: eid, dmg: 1.0f32, kb_x: 0.0, kb_y: 0.0, kb_z: 0.0, source: DAMAGE_TYPE_ON_FIRE, cause_eid: 0, direct_eid: 0 }
         let _ = strike_thing(mut slots, mut host, mi, hit, .None)
@@ -182,12 +185,13 @@ priv fn tick_lifeless_entity(mut slots: Vec<SessionSlot>, mut host: WorldHost, m
     }
 
     let mv2 = host.mobs.mobs.view_of()
-    let vy: f64 = mv2.vy[mi] - (if boat { 0.04 } else { 0.02 })
+    let raw_vy: f64 = mv2.vy[mi] - (if boat { 0.04 } else if wet { 0.005 } else { 0.04 })
+    let vy: f64 = if cart && grounded { raw_vy * 0.5 } else { raw_vy }
     let body: Box = box_at(x, y, z, mob_width(mkind) / 2.0, mob_height(mkind))
     let got: [f64; 3] = moved_among(host, DIM_OVERWORLD, body, [mv2.vx[mi], vy, mv2.vz[mi]], grounded)
     let lands: bool = got[1u64] != vy && vy < 0.0
     let ny: f64 = y + got[1u64]
-    let next_vy: f64 = if boat && e.lava_depth > 0.0 { -0.04 } else if lands { 0.0 } else if cart { vy * 0.95 } else { vy }
+    let next_vy: f64 = if lands { 0.0 } else if cart { vy * 0.95 } else { vy }
     let mv_set = host.mobs.mobs.view_of_mut()
     mv_set.y[mi] = ny
     mv_set.vy[mi] = next_vy

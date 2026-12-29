@@ -12,6 +12,9 @@ priv const RANGED: u8 = 26u8
 priv const FLOCK: u8 = 32u8
 priv const STOMP_EGG: u8 = 33u8
 priv const STALK: u8 = 34u8
+priv const SWELL: u8 = 35u8
+priv const SQUID_SWIM: u8 = 36u8
+priv const SQUID_FLEE: u8 = 37u8
 
 priv fn approach_goal(class: str) -> u8 {
     match class {
@@ -26,6 +29,9 @@ priv fn approach_goal(class: str) -> u8 {
         "FollowFlockLeaderGoal" => FLOCK,
         "Zombie$$ZombieAttackTurtleEggGoal" => STOMP_EGG,
         "OcelotAttackGoal" => STALK,
+        "SwellGoal" => SWELL,
+        "Squid$$SquidRandomMovementGoal" => SQUID_SWIM,
+        "Squid$$SquidFleeGoal" => SQUID_FLEE,
         _ => raider_goal(class),
     }
 }
@@ -147,6 +153,28 @@ priv fn approaches(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m: Mi
         g.seen = m.target
         g.cooldown = 0
         return true
+    }
+    if g.sort == SWELL {
+        if g.running { return true }
+        if m.swell_dir > 0 { return true }
+        if m.target == 0 { return false }
+        let .Some(at) = sighted_again(slots, host, m.target) else { return false }
+        if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 9.0 {
+            g.seen = m.target
+            return true
+        }
+        return false
+    }
+    if g.sort == SQUID_SWIM { return true }
+    if g.sort == SQUID_FLEE {
+        let hurter: i32 = host.mobs.mobs.view_of().hurt_by[mi]
+        if hurter == 0 { return false }
+        let .Some(at) = sighted_again(slots, host, hurter) else { return false }
+        if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) < 100.0 {
+            if !g.running { g.age = 0; g.seen = hurter }
+            return true
+        }
+        return false
     }
     if g.sort == CLIMB_SNOW { return climbs_snow(host, mi) }
     if g.sort == BUCK {
@@ -271,6 +299,63 @@ priv fn approach_tick(slots: [SessionSlot], mut host: WorldHost, mi: u64, mut m:
         if d1 <= d0 && g.cooldown <= 0 {
             g.cooldown = 20
             m.strike = at.id
+        }
+        return
+    }
+    if g.sort == SWELL {
+        let dir: i32 = -1
+        if m.target != 0 {
+            if sighted_again(slots, host, m.target) is .Some(at) {
+                if far_apart(brain_feet(host, mi), [at.x, at.y, at.z]) <= 49.0 && aim_sees(host, mi, m.eyes, at) {
+                    dir = 1
+                }
+            }
+        }
+        if dir != m.swell_dir {
+            m.swell_dir = dir
+            m.swell_dir_changed = true
+            if dir > 0 && m.swell == 0 { m.swell_primed = true }
+        }
+        m.swell += m.swell_dir
+        if m.swell < 0 { m.swell = 0 }
+        if m.swell >= 30 {
+            m.swell = 30
+            m.swell_boom = true
+        }
+        return
+    }
+    if g.sort == SQUID_SWIM {
+        let wet: bool = host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+        if mob_roll(mut host, mi, 25) == 0 || !wet {
+            let dice = mob_dice(host, mi)
+            let ang: f64 = next_float(mut dice).to_f64() * 6.283185307179586
+            let ty: f64 = -0.1 + next_float(mut dice).to_f64() * 0.2
+            keep_dice(mut host, mi, dice)
+            if wet {
+                let mv_set = host.mobs.mobs.view_of_mut()
+                mv_set.vx[mi] = std.f64.cos(ang) * 0.2
+                mv_set.vy[mi] = ty
+                mv_set.vz[mi] = std.f64.sin(ang) * 0.2
+            }
+        }
+        return
+    }
+    if g.sort == SQUID_FLEE {
+        g.age += 1
+        let wet: bool = host.mobs.mobs.view_of().wall_flags[mi] & mc_tick.WALL_FLAG_IN_WATER != 0u8
+        if !wet || g.age > 100 { return }
+        if g.age % 10 == 0 {
+            if sighted_again(slots, host, g.seen) is .Some(at) {
+                let p = brain_feet(host, mi)
+                let (dx, dy, dz): (f64, f64, f64) = (p[0] - at.x, p[1] - at.y, p[2] - at.z)
+                let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                if d > 0.0001 {
+                    let mv_set = host.mobs.mobs.view_of_mut()
+                    mv_set.vx[mi] = dx / d * 0.2
+                    mv_set.vy[mi] = dy / d * 0.2
+                    mv_set.vz[mi] = dz / d * 0.2
+                }
+            }
         }
         return
     }

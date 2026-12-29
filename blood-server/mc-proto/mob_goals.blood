@@ -87,6 +87,14 @@ pub struct Mind {
     pub max_pitch: f32 = HEAD_TILT
     pub max_yaw: f32 = HEAD_OFF_BODY
     pub neutral: bool = false
+    pub had_target: bool = false
+    pub anger_sound_in: i32 = 0
+    pub anger_sound: bool = false
+    pub swell: i32 = 0
+    pub swell_dir: i32 = -1
+    pub swell_dir_changed: bool = false
+    pub swell_primed: bool = false
+    pub swell_boom: bool = false
     pub mouth_open: i32 = 0
     pub standing: i32 = 0
     pub stand_sound: bool = false
@@ -620,7 +628,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
             if held { continue }
             let starts: bool = match goal.sort {
                 PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE | HOLD_GROUND => can_raid(slots, mut host, mi, mut m, mut goal, mut dice),
-                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER | FLOCK | STOMP_EGG | STALK => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
+                MELEE | RANGED | BUCK | CLIMB_SNOW | SIT_DOWN | FOLLOW_OWNER | FLOCK | STOMP_EGG | STALK | SWELL | SQUID_SWIM | SQUID_FLEE => approaches(slots, mut host, mi, mut m, mut goal, mut dice),
                 SLIME_FLOAT | SLIME_TURN | SLIME_ATTACK | SLIME_JUMP => slime_ready(slots, host, mi, m, mut goal),
                 EAT_GRASS => wants_grass(host, mi, mut dice),
                 LEAP => can_leap(slots, host, m, mut goal, mut dice, mi),
@@ -694,7 +702,7 @@ priv fn run_goals(slots: [SessionSlot], mut host: WorldHost, mut m: Mind, mi: u6
         }
         if m.goals[at].sort >= MELEE {
             let g = m.goals[at]
-            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK { approach_tick(slots, mut host, mi, mut m, mut g) }
+            if full || g.sort == MELEE || g.sort == RANGED || g.sort == CLIMB_SNOW || g.sort == STALK || g.sort == SWELL || g.sort == SQUID_SWIM || g.sort == SQUID_FLEE { approach_tick(slots, mut host, mi, mut m, mut g) }
             m.goals[at] = g
             continue
         }
@@ -738,9 +746,10 @@ fn goal_holds(sort: u8) -> u8 {
         FLOAT | CLIMB_SNOW => JUMPS,
         BUCK => MOVES,
         SIT_DOWN => MOVES | JUMPS,
-        FLOCK => 0u8,
+        FLOCK | SQUID_SWIM | SQUID_FLEE => 0u8,
         STOMP_EGG => MOVES | JUMPS,
         STALK => MOVES | LOOKS,
+        SWELL => MOVES,
         STROLL | PANIC | AVOID | RETURN_HOME | FLEE_SUN | PATROL | TAKE_BANNER | RAID_MARCH | RAID_HOMES | CELEBRATE => MOVES,
         LEAP => MOVES | JUMPS,
         RESTRICT_SUN | STAND => 0u8,
@@ -754,7 +763,7 @@ fn goal_holds(sort: u8) -> u8 {
 /// @derived net/minecraft/world/entity/ai/goal/TemptGoal.stop
 priv fn ends(mut host: WorldHost, mi: u64, mut m: Mind, mut goal: Goal) {
     if goal.sort == MELEE { show_attack(mut host, mi, mut m, false) }
-    if goal.sort == MELEE || goal.sort == FOLLOW_OWNER || goal.sort == STALK { walk_stop(mut m.walk) }
+    if goal.sort == MELEE || goal.sort == FOLLOW_OWNER || goal.sort == STALK || goal.sort == SWELL { walk_stop(mut m.walk) }
     if goal.sort == STALK && m.crouching { m.crouching = false; m.changed_crouch = true }
     if goal.sort == SIT_DOWN { m.sitting = false; m.relook = true }
     goal.running = false

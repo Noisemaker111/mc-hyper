@@ -253,6 +253,33 @@ priv fn finish_minds(mut slots: Vec<SessionSlot>, mut host: WorldHost, first: u6
             let sound: str = mob_idle_voice(mut host, mi)
             mob_says(mut slots, mut host, mi, sound)
         }
+        if host.mech.minds[mi].anger_sound {
+            host.mech.minds[mi].anger_sound = false
+            let (vol, pitch) = mob_pitch(mut host, mi)
+            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.zombified_piglin.angry", mob_sound_source(kind), x, y, z, vol * 2.0f32, pitch * 1.8f32, 0)
+        }
+        if host.mech.minds[mi].swell_dir_changed {
+            host.mech.minds[mi].swell_dir_changed = false
+            let sdir: i32 = host.mech.minds[mi].swell_dir
+            let meta = std.bytes.Bytes.with_capacity(12u64)
+            write_varint(mut meta, eid)
+            meta.push_byte(16u8)
+            write_varint(mut meta, 1)
+            write_varint(mut meta, sdir)
+            meta.push_byte(255u8)
+            send_in_dim(mut slots, DIM_OVERWORLD, S2C_SET_ENTITY_DATA, meta.view_of())
+        }
+        if host.mech.minds[mi].swell_primed {
+            host.mech.minds[mi].swell_primed = false
+            play_named_on(mut slots, DIM_OVERWORLD, eid, "entity.creeper.primed", mob_sound_source(kind), x, y, z, 1.0f32, 0.5f32, 0)
+        }
+        if host.mech.minds[mi].swell_boom {
+            host.mech.minds[mi].swell_boom = false
+            let power: f32 = if has_tag(host, mi, "powered") { 6.0f32 } else { 3.0f32 }
+            host.mech.blasts.push(Blast { dim: DIM_OVERWORLD, x, y, z, power, source: eid, by_block: false })
+            step_explosions(mut slots, mut host)
+            remove_mob(mut slots, mut host, eid)
+        }
         if host.mech.minds[mi].laid {
             host.mech.minds[mi].laid = false
             let dice = mob_dice(host, mi)
