@@ -113,6 +113,12 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
         conn.invulnerable = .None
         if conn.game_mode != 1 && conn.game_mode != 3 { conn.flying = false }
     }
+    send_play_state(mut conn, cfg, mut host)
+}
+
+/// Re-entering play resends the world and inventory without allocating a new
+/// player or reading the saved inventory over the live one.
+fn send_play_state(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) needs { std.sys.Fs } {
     let join_cx: i32 = mc_world.floor_div_16(floor_f64_i32(conn.x))
     let join_cz: i32 = mc_world.floor_div_16(floor_f64_i32(conn.z))
 
@@ -362,6 +368,15 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         let (line, end) = read_string(payload, at)?
         if end != payload.len() { fail WireError.InvalidLength }
         actions.push(ClientAction.Complete { id, line })
+    } else if packet_id == C2S_CHAT_ACK {
+        let _offset = chat_ack(payload)?
+    } else if packet_id == C2S_CHAT_SESSION {
+        let _unverified = chat_session(payload)?
+    } else if packet_id == C2S_SIGNED_COMMAND {
+        let cmd = signed_command(payload)?
+        actions.push(ClientAction.ChatCommand { cmd })
+    } else if packet_id == C2S_DEBUG_SUBSCRIBE {
+        subscribe_samples(mut conn, host, payload)?
     } else if packet_id == C2S_CHAT_COMMAND {
         let (cmd, _end) = read_string(payload, 0u64)?
         actions.push(ClientAction.ChatCommand { cmd })
@@ -534,7 +549,10 @@ pub fn process_conn_rx(
                 ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
                 ConnPhase.ConfigByPack => pass_to_pack(mut conn, frame.packet_id, raw_payload, cfg, mut host, mut actions)?,
-                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host)?,
+                ConnPhase.Play => {
+                    if frame.packet_id == 12 { configuration_ack(mut conn, raw_payload, cfg, shared)? }
+                    else { handle_play(mut conn, frame.packet_id, raw_payload, mut actions, mut host)? }
+                },
                 ConnPhase.Closed => { conn.should_close = true },
             }
             true
@@ -1448,7 +1466,9 @@ pub fn step_server_tick(
     }
     host.metrics.record(work_ns, interval_ns, visible_pairs)
     // Paper runs its scheduler inside the server's tick, so whatever drives the server ticks the plugins too.
+    let before_plugins = std.perf.now_ns()
     plugins_tick(mut host, mut slots, t0 + host.tick_rate.period())
+    step_samples(mut slots, host, interval_ns, work_ns, std.perf.now_ns() - before_plugins)
 }
 
 /// The commands the client may complete, as this player may run them. A pack's own list holds what

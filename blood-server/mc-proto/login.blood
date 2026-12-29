@@ -42,8 +42,13 @@ priv fn handle_config(
         else { finish_configuration(mut conn) }
     } else if conn.phase == .ConfigWaitFinishAck && packet_id == 3 {
         conn.phase = .Play
-        emit_play_join_burst(mut conn, cfg, mut host)
-        actions.push(ClientAction.EnteredPlay)
+        if conn.reconfiguring {
+            conn.reconfiguring = false
+            send_play_state(mut conn, cfg, mut host)
+        } else {
+            emit_play_join_burst(mut conn, cfg, mut host)
+            actions.push(ClientAction.EnteredPlay)
+        }
     }
 }
 
@@ -56,4 +61,18 @@ fn status_payload(motd: str, players: Option<(i32, i32)>, version: Option<(str, 
     let out = std.bytes.Bytes.new()
     write_string(mut out, "{${std.text.join(fields, ",")}}")
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.switchToConfig
+pub fn request_configuration(mut c: ConnState) -> bool {
+    if c.phase != .Play || c.reconfiguring { return false }
+    c.reconfiguring = true
+    send_packet(mut c, 105, [])
+    true
+}
+
+/// @derived net/minecraft/server/network/ServerGamePacketListenerImpl.handleConfigurationAcknowledged
+fn configuration_ack(mut c: ConnState, payload: [u8], cfg: ServerConfig, shared: SharedPayloads) fails { WireError } {
+    if !payload.is_empty() || !c.reconfiguring || c.phase != .Play { fail WireError.InvalidData }
+    begin_configuration(mut c, cfg, shared)
 }

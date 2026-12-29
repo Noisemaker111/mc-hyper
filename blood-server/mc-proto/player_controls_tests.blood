@@ -24,3 +24,64 @@ test "a spectator can visit a player by UUID and other modes cannot" {
         host.release()
     }
 }
+
+test "command envelopes reject truncated signatures and only ops may subscribe to tick times" {
+    provide { std.sys.Host, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let slots: Vec<SessionSlot> = [empty_session_slot()]
+        slots[0].active = true
+        slots[0].conn.phase = .Play
+        let body = std.bytes.Bytes.new()
+        write_string(mut body, "say hi")
+        write_i64_be(mut body, 1000i64)
+        write_i64_be(mut body, 7i64)
+        write_varint(mut body, 1)
+        write_string(mut body, "message")
+        assert (try signed_command(body.view_of())) is .Err(_)
+        for _ in 0u64..260u64 { body.push_byte(0u8) }
+        let .Ok(cmd) = try signed_command(body.view_of()) else { assert false; host.release(); return }
+        assert cmd == "say hi"
+        host.local_only = false
+        let guest = try subscribe_samples(mut slots[0].conn, host, [0u8])
+        assert guest is .Ok(_) && slots[0].conn.samples.is_none()
+        host.local_only = true
+        let owner = try subscribe_samples(mut slots[0].conn, host, [0u8])
+        assert owner is .Ok(_) && slots[0].conn.samples.is_some()
+        step_samples(mut slots, host, 100u64, 71u64, 4u64)
+        assert slots[0].conn.packets_out == 1u64
+        host.local_only = false
+        step_samples(mut slots, host, 100u64, 71u64, 4u64)
+        assert slots[0].conn.packets_out == 1u64 && slots[0].conn.samples.is_none()
+        host.release()
+    }
+}
+
+test "a login query is single use and reconfiguration keeps the live player" {
+    provide { std.sys.Host, std.sys.FsSys, jvm.AotBridgeC, jvm.HostLibs.None } {
+        let host = WorldHost.generate(0, 1u64)
+        let shared = build_shared_payloads()
+        let cfg = ServerConfig.default()
+        let c = new_conn_state(1u64, 42, 8.0, 90.0, 2.5)
+        c.phase = .Login
+        c.login.step = .Verifying
+        assert login_query(mut c, 9, "pack:check", [4u8])
+        assert !login_query(mut c, 10, "pack:again", [])
+        assert (try answer_login_query(mut c, [9u8,1u8,3u8])) is .Ok(_)
+        assert c.login.query_answer is .Some(bytes) && bytes.len() == 1u64 && bytes[0] == 3u8
+        assert c.login.pending_query.is_none()
+        c.phase = .Play
+        c.uuid = offline_player_uuid("Alex")
+        c.hotbar[0] = stack_named("stone", 22)
+        let actions: Vec<ClientAction> = []
+        assert (try configuration_ack(mut c, [], cfg, shared)) is .Err(_)
+        assert request_configuration(mut c)
+        assert !request_configuration(mut c)
+        assert (try configuration_ack(mut c, [], cfg, shared)) is .Ok(_)
+        assert c.phase == .ConfigWaitKnownPacks
+        assert (try handle_config(mut c, 7, [0u8], cfg, shared, mut host, mut actions)) is .Ok(_)
+        assert (try handle_config(mut c, 3, [], cfg, shared, mut host, mut actions)) is .Ok(_)
+        assert c.phase == .Play && !c.reconfiguring && actions.is_empty()
+        assert c.hotbar[0].count == 22 && c.x == 8.0 && c.entity_id == 42
+        host.release()
+    }
+}
