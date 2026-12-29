@@ -132,6 +132,31 @@ priv fn answer_to_client_packet(key: str, words: Vec<str>, mut host: WorldHost, 
             send_level_info(mut c, host)
             packet_find_frame(c.tx.view_of(), S2C_INITIALIZE_BORDER, mut out)
         },
+        "play/to-client/set_border_center" | "play/to-client/set_border_size" | "play/to-client/set_border_warning_delay" | "play/to-client/set_border_warning_distance" => {
+            let cfg = ServerConfig.default()
+            if slots.len() < 2u64 { asked_scene(mut host, mut slots, 1i64) }
+            host.border = WorldBorder {}
+            slots[1u64].conn.tx.clear()
+            let (cmd, pid): (str, i32) = match key {
+                "play/to-client/set_border_center" => { host.border.x = 1.0; ("worldborder center 0 0", 0x4d) },
+                "play/to-client/set_border_size" => { host.border.size = 100.0; ("worldborder set 59999968", 0x4f) },
+                "play/to-client/set_border_warning_delay" => { host.border.seconds = 0; ("worldborder warning time 15", 0x50) },
+                _ => { host.border.warning = 0; ("worldborder warning distance 5", 0x51) },
+            }
+            let _ = execute_admin_command(.Some(1u64), cmd, cfg, mut slots, mut host)
+            host.border = WorldBorder {}
+            packet_find_frame(slots[1u64].conn.tx.view_of(), pid, mut out)
+        },
+        "play/to-client/set_default_spawn_position" => {
+            let pos = packet_parse_pos(words, "pos")
+            let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
+            host.spawn_x = pos.x.to_f64() + 0.5
+            host.spawn_y = pos.y.to_f64()
+            host.spawn_z = pos.z.to_f64() + 0.5
+            host.spawn_angle = packet_parse_f64(words, "angle").to_f32()
+            send_spawn_point(mut c, host)
+            packet_first_frame(c.tx.view_of(), mut out)
+        },
         "play/to-client/player_combat_enter" => {
             let c = new_conn_state(1u64, 1, 0.0, 0.0, 0.0)
             record_damage(mut c, true)
