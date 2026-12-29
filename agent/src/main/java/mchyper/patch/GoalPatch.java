@@ -75,7 +75,7 @@ public final class GoalPatch extends FamilyPatch implements Opcodes {
                         continue;
                     }
                     String[] m = one.split(" ");
-                    String why = Hooks.pinned(loader, in, name, m[0], m[1], Arrays.asList(m[2].split("\\|")));
+                    String why = Hooks.verified(loader, in, name, m[0], m[1], Arrays.asList(m[2].split("\\|")));
                     if (!why.isEmpty()) throw new Exception(why);
                 }
                 String how = patch(c, name);

@@ -120,17 +120,17 @@ public final class LightPatch extends FamilyPatch {
     private static boolean lamps(ClassLoader loader, String name, byte[] in) {
         if (name.equals(ACCESS)) {
             boolean mojangs = true;
-            for (String[] p : MOJANGS) mojangs &= Hooks.pinned(loader, in, name, p[1], p[2], p[3]).isEmpty();
+            for (String[] p : MOJANGS) mojangs &= Hooks.verified(loader, in, name, p[1], p[2], p[3]).isEmpty();
             Light.standing = !mojangs;
             if (mojangs) return true;
         }
         if (name.endsWith("ImposterProtoChunk")) { // hands on to the chunk it stands for, by whichever of the two there is
-            String why = Hooks.pinned(loader, in, name, "findBlocks", FIND, "82a94df665cc949c");
+            String why = Hooks.verified(loader, in, name, "findBlocks", FIND, "82a94df665cc949c");
             if (!why.isEmpty()) { Light.refuseLamps("ImposterProtoChunk: " + why); return false; }
             if (Hooks.method(Hooks.node(in), LAMPS[4][1], LAMPS[4][2]) == null) return true;
         }
         for (String[] p : LAMPS) if (p[0].equals(name)) {
-            String why = Hooks.pinned(loader, in, name, p[1], p[2], p[3]);
+            String why = Hooks.verified(loader, in, name, p[1], p[2], p[3]);
             if (!why.isEmpty()) { Light.refuseLamps(name.substring(name.lastIndexOf('/') + 1) + ": " + why); return false; }
         }
         return true;

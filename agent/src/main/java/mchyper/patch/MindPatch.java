@@ -46,7 +46,7 @@ public final class MindPatch extends FamilyPatch implements Opcodes {
         try {
             if (!SHAPES.get(name).isEmpty()) for (String one : SHAPES.get(name).split(";;(?=[\\w<])")) {
                 String[] p = one.split(" ");
-                String why = Hooks.pinned(loader, in, name, p[0], p[1], p[2]);
+                String why = Hooks.verified(loader, in, name, p[0], p[1], p[2]);
                 if (!why.isEmpty()) throw new Exception(why);
             }
             ClassNode c = Hooks.node(in);
