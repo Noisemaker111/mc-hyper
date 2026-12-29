@@ -99,7 +99,7 @@ pub fn mob_idle_voice(mut host: WorldHost, mi: u64) -> str {
             keep_dice(mut host, mi, dice)
             if purrs { "entity.cat.purreow" } else { "entity.cat.ambient" }
         },
-        "piglin" => if mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED) != 0u8 { "entity.piglin.ambient" } else if mob_target(host, mi) != 0 { "" } else { plain },
+        "piglin" => if mob_target(host, mi) != 0 { "" } else if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) == 0u8 && !tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.piglin.retreat" } else { plain },
         "zoglin" | "piglin_brute" => if mob_target(host, mi) != 0 { "entity.${mc_tick.mob_kind_name(mv.kind[mi])}.angry" } else { plain },
         "zombified_piglin" => if mob_target(host, mi) != 0 || (pd_int(mob_tags(host, mi), "AngerTime") ?? 0i64) > 0i64 { "entity.zombified_piglin.angry" } else { plain },
         "hoglin" => if (mv.no_ai[mi] & (mc_tick.STILL_TOLD | mc_tick.STILL_FIXED)) != 0u8 || tag_is_on(mob_tags(host, mi), "IsImmuneToZombification") { "entity.hoglin.ambient" } else { "entity.hoglin.retreat" },
@@ -266,7 +266,8 @@ fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e
     if !silent && e.splash_pitch > 0.0f32 {
         let volume: f32 = std.num.min(1.0f32, speed * 0.2f32)
         let kind_name: str = mc_tick.mob_kind_name(mv.kind[mi])
-        let sound: str = if kind_name == "axolotl" { "entity.axolotl.splash" } else if kind_name == "dolphin" { "entity.dolphin.splash" } else if source == SOURCE_HOSTILE && volume < 0.25f32 { "entity.hostile.splash" } else { "entity.generic.splash" }
+        let is_monster_splash: bool = source == SOURCE_HOSTILE && kind_name != "slime" && kind_name != "magma_cube" && kind_name != "ghast" && kind_name != "phantom" && kind_name != "shulker" && kind_name != "hoglin" && kind_name != "zoglin" && kind_name != "ender_dragon"
+        let sound: str = if kind_name == "axolotl" { "entity.axolotl.splash" } else if kind_name == "dolphin" { "entity.dolphin.splash" } else if is_monster_splash && volume < 0.25f32 { "entity.hostile.splash" } else { "entity.generic.splash" }
         play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, volume, e.splash_pitch, 0)
     }
     if !silent && e.stroke_pitch > 0.0f32 {
@@ -276,6 +277,7 @@ fn water_sounds(mut slots: Vec<SessionSlot>, mut host: WorldHost, mi: u64, mut e
             "dolphin" => "entity.dolphin.swim",
             "cod" | "salmon" | "pufferfish" | "tropical_fish" | "tadpole" => "entity.fish.swim",
             "turtle" => "entity.turtle.swim",
+            "slime" | "magma_cube" | "ghast" | "phantom" | "shulker" | "hoglin" | "zoglin" | "ender_dragon" => "entity.generic.swim",
             _ => if source == SOURCE_HOSTILE { "entity.hostile.swim" } else { "entity.generic.swim" },
         }
         play_named(mut slots, DIM_OVERWORLD, sound, source, x, y, z, std.num.min(1.0f32, speed * 0.35f32), e.stroke_pitch, 0)

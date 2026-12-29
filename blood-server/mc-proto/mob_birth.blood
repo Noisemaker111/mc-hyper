@@ -491,10 +491,10 @@ priv fn Newborn.is_born(mut b: Newborn, why: Birth, given: Option<Litter>, at: m
             if java_next_int(mut b.world, 30) == 0 {
                 b.passenger = .Some(("zombified_piglin", next_float(mut b.world) < 0.05f32))
                 b.flag("Saddle", true)
-                l = Litter { young: 0.0f32 }
+                return .Some(Litter { young: 0.0f32 })
             } else if java_next_int(mut b.world, 10) == 0 {
                 b.passenger = .Some(("strider", true))
-                l = Litter { young: 0.0f32 }
+                return .Some(Litter { young: 0.0f32 })
             } else {
                 l = Litter { young: 0.5f32 }
             }
@@ -704,6 +704,16 @@ pub fn be_as_tagged(mut host: WorldHost, mi: u64, move tags: anvil.NbtCompound) 
     if pd_float(tags, "Health") is .Some(h) { mv.health[mi] = h.to_f32() }
     mv.own_speed[mi] = 0.0f32
     host.preserved_entity_nbt.insert(eid, anvil.encode_nbt(anvil.NbtRoot.unnamed(move tags)))
+}
+
+/// Applies saved NBT as `Mob.readAdditionalSaveData` does, including kind-specific clamps.
+///
+/// @derived net/minecraft/world/entity/npc/WanderingTrader.readAdditionalSaveData
+pub fn read_mob_saved_tags(mut host: WorldHost, mi: u64, move tags: anvil.NbtCompound) {
+    if mc_tick.mob_kind_name(host.mobs.mobs.view_of().kind[mi]) == "wandering_trader" && (pd_int(tags, "Age") ?? 0i64) < 0i64 {
+        tags.set("Age", anvil.NbtTag.Int { v: 0 })
+    }
+    be_as_tagged(mut host, mi, move tags)
 }
 
 /// Gives a mob just made what its kind starts with, and what each rolls for itself before anything else happens to it.
