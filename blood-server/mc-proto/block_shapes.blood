@@ -72,6 +72,11 @@ fn clip_boxes(boxes: [Box], from: [f64; 3], way: [f64; 3]) -> Option<(f64, u64)>
 ///
 /// @derived net/minecraft/world/level/BlockGetter.clip
 pub fn first_block_met(host: WorldHost, dim: u8, from: [f64; 3], way: [f64; 3], sources: bool) -> Option<RayHit> {
+    trace_blocks(host, dim, from, way, sources, false)
+}
+
+/// Vibration occlusion follows the same cell traversal, testing only wool.
+priv fn trace_blocks(host: WorldHost, dim: u8, from: [f64; 3], way: [f64; 3], sources: bool, vibration: bool) -> Option<RayHit> {
     let cell: [i32; 3] = [floor_f64_i32(from[0u64]), floor_f64_i32(from[1u64]), floor_f64_i32(from[2u64])]
     let next: [f64; 3] = [2.0; 3]
     for axis in 0u64..3u64 {
@@ -82,23 +87,27 @@ pub fn first_block_met(host: WorldHost, dim: u8, from: [f64; 3], way: [f64; 3], 
     loop {
         let pos = mc_world.BlockPos { x: cell[0u64], y: cell[1u64], z: cell[2u64] }
         let state: u32 = peek(host, dim, pos)
-        let boxes: Vec<Box> = []
-        push_boxes(mut boxes, host.books.pack.facts, state, pos, true)
-        let inside: [f64; 3] = [from[0u64] + way[0u64] * 0.001, from[1u64] + way[1u64] * 0.001, from[2u64] + way[2u64] * 0.001]
-        // From within a block the ray meets it at once, on the side it comes from.
-        for b in boxes.view_of() {
-            if holds_point(b, inside) { return .Some(RayHit { pos, side: opposite(looks_toward(way)), at: inside }) }
-        }
-        if sources && fluid_of(state).source {
-            let top: f64 = if fluid_of(peek(host, dim, step(pos, UP))).kind == fluid_of(state).kind { 1.0 } else { 8.0 / 9.0 }
-            let base: [f64; 3] = [pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64()]
-            let water = Box { lo: base, hi: [base[0u64] + 1.0, base[1u64] + top, base[2u64] + 1.0] }
-            if holds_point(water, inside) { return .Some(RayHit { pos, side: opposite(looks_toward(way)), at: inside }) }
-            boxes.push(water)
-        }
-        if clip_boxes(boxes.view_of(), from, way) is .Some((t, side)) {
-            let at = [from[0] + t * way[0], from[1] + t * way[1], from[2] + t * way[2]]
-            return .Some(RayHit { pos, side, at })
+        if vibration {
+            if short_name(state).ends_with("_wool") { return .Some(RayHit { pos, side: NO_SIDE, at: from }) }
+        } else {
+            let boxes: Vec<Box> = []
+            push_boxes(mut boxes, host.books.pack.facts, state, pos, true)
+            let inside: [f64; 3] = [from[0u64] + way[0u64] * 0.001, from[1u64] + way[1u64] * 0.001, from[2u64] + way[2u64] * 0.001]
+            // From within a block the ray meets it at once, on the side it comes from.
+            for b in boxes.view_of() {
+                if holds_point(b, inside) { return .Some(RayHit { pos, side: opposite(looks_toward(way)), at: inside }) }
+            }
+            if sources && fluid_of(state).source {
+                let top: f64 = if fluid_of(peek(host, dim, step(pos, UP))).kind == fluid_of(state).kind { 1.0 } else { 8.0 / 9.0 }
+                let base: [f64; 3] = [pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64()]
+                let water = Box { lo: base, hi: [base[0u64] + 1.0, base[1u64] + top, base[2u64] + 1.0] }
+                if holds_point(water, inside) { return .Some(RayHit { pos, side: opposite(looks_toward(way)), at: inside }) }
+                boxes.push(water)
+            }
+            if clip_boxes(boxes.view_of(), from, way) is .Some((t, side)) {
+                let at = [from[0] + t * way[0], from[1] + t * way[1], from[2] + t * way[2]]
+                return .Some(RayHit { pos, side, at })
+            }
         }
         let axis: u64 = if next[0u64] < next[1u64] {
             if next[0u64] < next[2u64] { 0u64 } else { 2u64 }

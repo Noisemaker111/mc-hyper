@@ -139,3 +139,46 @@ test "transfers follow the furnace and brewer faces and spread across enabled cr
     assert crafter_signal(host, step(pos, SOUTH)) == 4
     host.release()
 }
+
+/// A hopper takes the part of an item entity's stack that fits. Only complete
+/// collection is a successful transfer as far as the eight-tick delay is concerned.
+/// @derived net/minecraft/world/level/block/entity/Hopper.getSuckAabb
+/// @derived net/minecraft/world/level/block/entity/HopperBlockEntity.addItem
+priv fn collect_drop(mut host: WorldHost, at: u64, di: u64) -> bool {
+    let d = host.drops.items[di]
+    if d.dimension != host.tick_sched.dim || d.count <= 0 || d.health <= 0 { return false }
+    let pos = host.block_entities.entries[at].pos
+    if d.x + 0.125 <= pos.x.to_f64() || d.x - 0.125 >= pos.x.to_f64() + 1.0 || d.z + 0.125 <= pos.z.to_f64() || d.z - 0.125 >= pos.z.to_f64() + 1.0 { return false }
+    if d.y + 0.25 <= pos.y.to_f64() + 0.6875 || d.y >= pos.y.to_f64() + 2.0 { return false }
+    let left = d.count
+    let stack = dropped_stack(d)
+    for n in 0u64..host.block_entities.entries[at].slots.len() {
+        let old = host.block_entities.entries[at].slots[n]
+        if !old.is_empty() && !same_item(old, stack) { continue }
+        let have = if old.is_empty() { 0 } else { old.count }
+        let add = std.num.min(left, std.num.min(stack.limit(), container_limit(.Hopper)) - have)
+        if add <= 0 { continue }
+        stack.count = have + add
+        write_container_slot(mut host, at, n, stack)
+        left -= add
+        if left == 0 { break }
+    }
+    if left == d.count { return false }
+    host.drops.items[di].count = left
+    host.drops.items[di].restacked = true
+    host.entities_dirty = true
+    host.mark_chunk_dirty_save(pos.chunk_pos())
+    if left != 0 { update_readers(mut host, pos, get_block_or_air(host, pos)) }
+    left == 0
+}
+
+/// @derived net/minecraft/world/level/block/entity/HopperBlockEntity.entityInside
+priv fn hopper_contact(mut host: WorldHost, pos: mc_world.BlockPos, state: u32, di: u64) {
+    let .Some(at) = host.block_entities.get_index(pos) else { return }
+    let (enabled, _) = mc_world.hopper_props(state)
+    if !enabled || host.block_entities.entries[at].kind != .Hopper || host.block_entities.entries[at].transfer_cooldown > 0 { return }
+    if !collect_drop(mut host, at, di) { return }
+    host.block_entities.entries[at].transfer_cooldown = HOPPER_TRANSFER_COOLDOWN
+    host.mech.hopper_transfers_total += 1u64
+    update_readers(mut host, pos, state)
+}

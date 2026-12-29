@@ -1,0 +1,87 @@
+namespace mc_proto
+
+/// The immunity countdown reaches zero before an entity catches. Players start
+/// at -20 and other bodies at -1. Ongoing contact extends a fire one tick.
+/// @derived net/minecraft/world/level/block/BaseFireBlock.entityInside
+priv fn touch_flame(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, heat: f32) {
+    if mc_world.entity_is(b.kind, "i") { return }
+    if b.drop is .Some(i) && heat_resistant(host.drops.items[i]) { return }
+    let was = body_fire(slots, host, b)
+    let ticks = if was == 0 && b.player.is_none() { 0 } else { was + 1 }
+    if ticks == 0 {
+        ticks = if b.player is .Some(i) { burns_for(slots[i].conn, 160) } else { 160 }
+    }
+    body_heat(mut slots, mut host, b, ticks)
+    if was <= 0 && ticks > 0 && b.mob is .Some(mi) { show_flames(mut slots, host.mobs.mobs.view_of().id[mi], true) }
+    if b.player is .Some(i) { burn(mut slots, i, heat, DAMAGE_TYPE_IN_FIRE, "went up in flames", host.rules.is_on("fireDamage")) }
+    else { block_hurts(mut slots, mut host, b, heat, DAMAGE_TYPE_IN_FIRE, "went up in flames") }
+}
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.onAboveBubbleCol
+struct BoatBubbles {
+    id: i32
+    down: bool
+    left: i32
+    above: bool
+}
+
+fn bubble_time(host: WorldHost, mi: u64) -> i32 {
+    if host.mech.bubbles.lookup(mi) is .Some(b) && b.id == host.mobs.mobs.view_of().id[mi] { return b.left }
+    0
+}
+
+priv fn bubble_packet(mut slots: Vec<SessionSlot>, id: i32, left: i32) {
+    let data = std.bytes.Bytes.new()
+    write_varint(mut data, id)
+    data.push_byte(14u8)
+    write_varint(mut data, 1)
+    write_varint(mut data, left)
+    data.push_byte(255u8)
+    broadcast_to_all_play(mut slots, S2C_SET_ENTITY_DATA, data.view_of())
+}
+
+/// @derived net/minecraft/world/entity/Entity.onAboveBubbleCol
+/// @derived net/minecraft/world/entity/Entity.onInsideBubbleColumn
+priv fn bubbles_push(mut slots: Vec<SessionSlot>, mut host: WorldHost, b: Standing, pos: mc_world.BlockPos, state: u32) {
+    let down = is_on(state, "drag")
+    let surface = mc_world.is_air_state(get_block_or_air(host, step(pos, UP)))
+    if surface && b.mob is .Some(mi) && is_boat(body_name(host, b)) {
+        let id = host.mobs.mobs.view_of().id[mi]
+        let time = bubble_time(host, mi)
+        if time == 0 { bubble_packet(mut slots, id, 60) }
+        host.mech.bubbles.insert(mi, BoatBubbles { id, down, left: if time == 0 { 60 } else { time }, above: true })
+        return
+    }
+    let v = body_speed(slots, host, b)
+    if down { v[1] = std.num.max(if surface { -0.9 } else { -0.3 }, v[1] - 0.03) }
+    else { v[1] = std.num.min(if surface { 1.8 } else { 0.7 }, v[1] + (if surface { 0.1 } else { 0.06 })) }
+    body_moves(mut slots, mut host, b, v)
+    if !surface { forget_fall(mut slots, mut host, b) }
+}
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.tickBubbleColumn
+fn step_boat_bubbles(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if host.mech.bubbles.is_empty() { return }
+    let active = std.mem.take(mut host.mech.bubbles)
+    for mi in active.keys_view() {
+        let .Some(b) = active.lookup(mi) else { continue }
+        if mi >= host.mobs.len() || host.mobs.mobs.view_of().id[mi] != b.id { continue }
+        b.left = if b.above { b.left - 1 } else { 0 }
+        bubble_packet(mut slots, b.id, b.left)
+        if b.left == 0 {
+            if b.above {
+                let rider = false
+                for si in 0u64..slots.len() {
+                    if !slots[si].active || slots[si].conn.seated_on != b.id { continue }
+                    rider = true
+                    if b.down { leave_seat(mut slots, si) }
+                }
+                let v = host.mobs.mobs.view_of_mut()
+                v.vy[mi] = if b.down { v.vy[mi] - 0.7 } else if rider { 2.7 } else { 0.6 }
+            }
+        } else {
+            b.above = false
+            host.mech.bubbles.insert(mi, b)
+        }
+    }
+}

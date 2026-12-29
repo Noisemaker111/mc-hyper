@@ -301,6 +301,7 @@ pub struct BlockEntityStore {
     /// The world's saved maps; only the Overworld's store holds them.
     pub maps: MapStore
     pub entries: Vec<LiveBlockEntity>
+    sensors: Set<u64> = Set.new<u64>()
     pub pos_index: Map<mc_world.BlockPos, u64>
     pub disk_loaded_count: u64
 }
@@ -333,6 +334,8 @@ pub fn BlockEntityStore.ensure_at(
         if !store.entries[idx].removed && store.entries[idx].kind == kind {
             return idx
         }
+        let _ = store.sensors.remove(idx)
+        if kind == .SculkSensor || kind == .CalibratedSensor { let _ = store.sensors.insert(idx) }
         store.entries[idx] = make_empty_be(pos, kind)
         store.entries[idx].dirty_save = true
         return idx
@@ -342,6 +345,7 @@ pub fn BlockEntityStore.ensure_at(
     be.dirty_save = true
     store.entries.push(move be)
     store.pos_index.insert(pos, idx)
+    if kind == .SculkSensor || kind == .CalibratedSensor { let _ = store.sensors.insert(idx) }
     idx
 }
 
@@ -360,6 +364,7 @@ pub fn BlockEntityStore.remove_at(mut store: BlockEntityStore, pos: mc_world.Blo
             store.entries[idx].slots[i] = ItemStack.empty()
         }
     }
+    let _ = store.sensors.remove(idx)
     store.entries[idx].removed = true
     store.entries[idx].dirty_save = true
     dropped
@@ -429,6 +434,7 @@ pub fn BlockEntityStore.hydrate_from_disk(
         let idx: u64 = store.entries.len()
         store.entries.push(move be)
         store.pos_index.insert(pos, idx)
+        if kind == .SculkSensor || kind == .CalibratedSensor { let _ = store.sensors.insert(idx) }
         loaded += 1u64
     }
     store.disk_loaded_count += loaded
